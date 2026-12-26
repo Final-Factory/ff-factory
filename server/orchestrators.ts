@@ -117,8 +117,8 @@ import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { declineHold, declineLine, declineMatches, declineNotes, type Decline } from './declines.ts';
 import { CardReviews, CARD_REVIEW_TAG, type ReviewInput } from './cardReview.ts';
-import { verbatimParts, wholeSentences } from './cardGates.ts';
-import { approvalKey, cardReviewMode, flagKey, questionKey, standingCard } from '../shared/cardReview.ts';
+import { sameQuestionAs, sharesSubject, verbatimParts, wholeSentences } from './cardGates.ts';
+import { approvalKey, cardReviewMode, flagKey, holding, questionKey, standingCard } from '../shared/cardReview.ts';
 import { alreadySent, asksSame, block as needsYouBlock, howToAnswer, matchedAsk, needsYouDigestText, needsYouRecord, needsYouText, whoOf, workersNamedBy, type NeedsYouWait } from './needsYou.ts';
 import { asksANoteAnswers, asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import { holdsItsPlace, stoppedOffline } from '../shared/agentState.ts';
@@ -209,6 +209,15 @@ const ANSWER_MARKS = [ANSWER_MARK, NOTE_MARK];
 const verbatimOf = (note: string, messages: readonly string[]) => {
   const verbatim = verbatimParts(note, (words) => messages.some((m) => wholeSentences(words, personPart(m))));
   return verbatim.length ? { verbatim } : {};
+};
+/** When the person of `w`'s open question had it before them (w11569): never yet while it is in review. Undefined: nothing is open. */
+const askedSince = (w: WorkItem): number | undefined => {
+  const n = w.needsYou && !w.needsYou.answered ? w.needsYou : undefined;
+  const at = n?.at ?? w.flag?.at ?? w.question?.at;
+  if (!at) return undefined;
+  if (n?.held || holding(w)) return Infinity;
+  const shown = w.cardReview?.mode === 'on' && w.cardReview.doneAt && (!n || w.cardReview.key === n.key) ? Date.parse(w.cardReview.doneAt) : 0;
+  return Math.max(Date.parse(at), shown);
 };
 const REVIEW_MARKS = [ORCHESTRATOR_ANSWER_MARK, `${CARD_REVIEW_TAG} `];
 const carriesAnswer = (note: string) => ANSWER_MARKS.some((m) => note.startsWith(m));
@@ -1391,18 +1400,20 @@ export class Orchestrators {
     this.store.putWork(w);
   }
 
-  /** waiting_on_person withdraw: the worker no longer needs the answer. How many of its questions closed. */
-  withdrawCards(sid: string, why: string, request?: string): string[] {
-    const out: string[] = [];
-    for (const w of this.store.work.values()) {
-      if (request && w.id !== request) continue;
-      for (const r of this.cardsOf(w, sid)) {
-        if (r.sharedWith) continue;
-        this.closeCard(w, r, `worker ${sid}`, `its worker withdrew it: ${clip(why, 300)}`);
-        out.push(w.id);
-      }
-    }
-    return out;
+  /**
+   * waiting_on_person withdraw: the worker no longer needs the answer. The requests whose question closed. With several open
+   * it closes only the one `which` names (its words); none named, it closes nothing and says which there are.
+   */
+  withdrawCards(sid: string, why: string, request?: string, which = ''): string[] {
+    const open = [...this.store.work.values()].filter((w) => !request || w.id === request).flatMap((w) => this.cardsOf(w, sid).filter((r) => !r.sharedWith).map((r) => ({ w, r })));
+    const flat = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const asked = flat(which);
+    const lines = (r: WorkNeedsYou) => [r.question, ...(r.asks ?? []).map((a) => a.question), ...(r.asWritten?.split('\n').map((l) => l.replace(/ \([^()]*\)$/, '')) ?? [])].map(flat).filter(Boolean);
+    const named = open.filter(({ r }) => asked.length >= 8 && lines(r).some((l) => l === asked || l.startsWith(asked)));
+    if (open.length > 1 && named.length !== 1) throw new Error(`you have ${open.length} open questions${request ? ` on ${request}` : ''}: ${open.map(({ w, r }) => `"${clip(r.question.replace(/\s+/g, ' '), 160)}" (${w.id})`).join('; ')}. Nothing was withdrawn: call again with what set to the exact words of the one you no longer need`);
+    const gone = open.length > 1 ? named : open;
+    for (const { w, r } of gone) this.closeCard(w, r, `worker ${sid}`, `its worker withdrew it: ${clip(why, 300)}`);
+    return gone.map(({ w }) => w.id);
   }
 
   /**
@@ -2072,18 +2083,27 @@ export class Orchestrators {
    */
   private keepsPlace(r: WorkNeedsYou, next: Pick<WorkNeedsYou, 'worker' | 'kind' | 'question' | 'asks'>): boolean {
     if (!r.standing || r.answered || r.sharedWith) return false;
-    return r.worker !== next.worker || (r.kind === 'declared' && next.kind === 'declared' && !this.sameCard(r, next));
+    if (r.worker !== next.worker) return true;
+    if (this.sameCard(r, next)) return false;
+    if (r.kind === 'declared' && next.kind === 'declared') return true;
+    // A report's line and the question it became are worded apart: one that shares its subject is the same wait.
+    return next.kind !== 'question' && r.kind !== 'question' && !sharesSubject(r, next);
   }
 
   /** Whether card `next` asks every question of card `r` (again). */
   private sameCard(r: Pick<WorkNeedsYou, 'question' | 'asks' | 'asWritten'>, next: Pick<WorkNeedsYou, 'question' | 'asks' | 'asWritten'>): boolean {
     const asks = r.asks?.length ? r.asks : [{ question: r.question }];
-    return asks.every((a) => asksSame(a, next) || asksSame({ question: next.question }, { question: a.question }) || !!r.asWritten?.split('\n').some((l) => (next.asks ?? [next]).some((n) => l === n.question || l.startsWith(`${n.question} (`))));
+    return asks.every((a) => (next.asks?.length ? [...next.asks, { question: next.question }] : [{ question: next.question }]).some((n) => sameQuestionAs(a, n)) || !!r.asWritten?.split('\n').some((l) => (next.asks ?? [next]).some((n) => l === n.question || l.startsWith(`${n.question} (`))));
+  }
+
+  /** Whether worker `sid` has a question open for a person on any request. */
+  hasOpenQuestion(sid: string): boolean {
+    return [...this.store.work.values()].some((w) => this.cardsOf(w, sid).some((r) => !r.sharedWith));
   }
 
   /** The questions worker `sid` has open that `next` does not ask again (w11569): its tool answers with them. */
   otherQuestions(sid: string, next: Pick<WorkNeedsYou, 'question' | 'asks'>): { id: string; question: string; who: string[] }[] {
-    return [...this.store.work.values()].flatMap((w) => (isOpen(w) ? this.cardsOf(w, sid) : []).filter((r) => r.kind === 'declared' && !r.sharedWith && !this.sameCard(r, next)).map((r) => ({ id: w.id, question: clip(r.question.replace(/\s+/g, ' '), 160), who: r.who })));
+    return [...this.store.work.values()].flatMap((w) => (isOpen(w) ? this.cardsOf(w, sid) : []).filter((r) => r.kind !== 'question' && !r.sharedWith && this.keepsPlace(r, { ...next, worker: sid, kind: 'declared' })).map((r) => ({ id: w.id, question: clip(r.question.replace(/\s+/g, ' '), 160), who: r.who })));
   }
 
   /**
@@ -4449,7 +4469,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const forOwner = !isFor(w, owner.userId) && !holdsQuestion && this.ownerActsForOwner(chat, owner, w, input);
     if (!isFor(w, owner.userId) && !holdsQuestion && !forOwner) return this.closeForOther(chat, owner, w, input);
     const asked = questionFor(w);
-    const note = input.note?.trim();
+    let note = input.note?.trim();
     if (!note && !input.priority && !input.close && !input.reopen && !input.assign_to && !input.question_for && !input.hold) throw new Error('give a note, a priority, close, assign_to, question_for, hold or reopen');
     const problem = updateProblem(w, input, this.now().getTime());
     if (problem) throw new Error(problem);
@@ -4476,8 +4496,20 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     }
     // What the person asks now is what the dispatcher acts on: it counts as theirs only when said in their own turn, and
     // in a turn a relayed message joined only with their words quoted (w5507).
-    this.markAsked(w, this.turnOwnWords(chat, input.words));
+    const mine = this.turnOwnWords(chat, input.words);
     const what: string[] = [];
+    // w11569: words from an earlier message of theirs answer an open question only when they were written after its person
+    // had it, and then the answer is those words, never this note's account of them.
+    if (note && mine.earlier) {
+      const since = askedSince(w);
+      if (since === undefined || Date.parse(mine.at!) > since) {
+        if (since !== undefined) note = wholeSentences(input.words!, personPart(mine.message!)) ? input.words!.trim() : personPart(mine.message!).trim();
+      } else {
+        mine.own = false;
+        what.push(`the words quoted are from before ${owner.displayName} had the question, so they do not answer it`);
+      }
+    }
+    this.markAsked(w, mine);
     if (needsLine) what.push(needsLine);
     // w6931: a note of its person's that says it needs a game sandbox ("re-mark it needs game", lothsahn on w5403) marks it so.
     else if (note && needsOf(w) === 'agent' && noteAsksGame(note) && isFor(w, owner.userId)) what.push(this.setNeeds(w, 'game', owner.displayName, `their note: ${note}`));
@@ -4516,7 +4548,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (note) {
       what.push(`note: ${note}`);
       // Kept whole for the workers' briefs (w496); the log line is clipped.
-      w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: owner.displayName, text: note.slice(0, 2000), own: !!w.humanAsked, ...(w.humanAsked ? verbatimOf(note.slice(0, 2000), this.turnPersonMessages(chat)) : {}), ...(forOwner && answering && w.humanAsked ? { for: asked.map((r) => r.displayName) } : {}) }].slice(-20);
+      w.notes = [...(w.notes ?? []), { at: this.now().toISOString(), by: owner.displayName, text: note.slice(0, 2000), own: !!w.humanAsked, ...(w.humanAsked ? verbatimOf(note.slice(0, 2000), [...this.turnPersonMessages(chat), ...(mine.message ? [mine.message] : [])]) : {}), ...(forOwner && answering && w.humanAsked ? { for: asked.map((r) => r.displayName) } : {}) }].slice(-20);
       if (keeps) what.push(`the question stays with ${names(keeps.for!)} (handed by ${keeps.by ?? 'the dispatcher'}): it waits on their answer, nothing to decide meanwhile`);
       // w3161: only the person's own words answer the question (ACTING above). A note outside their turn (their orchestrator's
       // "Hold w3155 until Ben says he's ready", relayed on a [needs you]) adds to it: before, it put the request back to `new`
@@ -5225,7 +5257,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * `quoted` is found verbatim in a message of theirs in this turn. A turn the harness started is never theirs here
    * (reactionTurn adds a click). `words` is the record to keep for a quote; `hint` says why a relayed turn fell short.
    */
-  turnOwnWords(chat: SessionHandle, quoted?: string, o: { thisTurn?: boolean } = {}): { own: boolean; words?: string; hint: string; earlier?: boolean } {
+  turnOwnWords(chat: SessionHandle, quoted?: string, o: { thisTurn?: boolean } = {}): { own: boolean; words?: string; hint: string; earlier?: boolean; at?: string; message?: string } {
     const theirs = (chat.turnFrom ?? chat.lastFrom) === 'human';
     if (theirs && !chat.turnRelayed) return { own: true, hint: '' };
     const n = this.ownerOf(chat.info)?.displayName ?? 'your person';
@@ -5237,7 +5269,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     // a relay quoting or claiming them matches nothing.
     const owner = this.ownerOf(chat.info);
     const earlier = q && owner && !o.thisTurn ? this.earlierPersonWords(chat, q) : undefined;
-    if (earlier?.at) return { own: true, earlier: true, words: `"${clip(q!, 300)}" (${n}'s message of ${earlier.at.slice(0, 16).replace('T', ' ')} UTC)`, hint: '' };
+    if (earlier?.at) return { own: true, earlier: true, at: earlier.at, message: earlier.text, words: `"${clip(q!, 300)}" (${n}'s message of ${earlier.at.slice(0, 16).replace('T', ' ')} UTC)`, hint: '' };
     const why = theirs
       ? `another person's or a relayed text (an FFBox hand-over, a person message) joined ${n}'s turn`
       : `this turn is the harness's (a check-in, a timer, a worker update or a relayed message), not one ${n} started`;
@@ -5266,7 +5298,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * 'human' only: their typed messages and their FFBox operator turns). `at` is the newest such message's time; `short`
    * says it was found but has fewer than DECISION_WORDS_MIN words, too short to stand for a decision out of its turn.
    */
-  private earlierPersonWords(chat: SessionHandle, quoted: string): { at?: string; short?: boolean } | undefined {
+  private earlierPersonWords(chat: SessionHandle, quoted: string): { at?: string; text?: string; short?: boolean } | undefined {
     const since = this.now().getTime() - DECISION_WORDS_HOURS * 3_600_000;
     const mine = this.store
       .readTranscript(chat.info.id, 4000)
@@ -5274,7 +5306,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const hit = mine.findLast((e) => inPersonWords(quoted, [e.text]));
     if (!hit) return undefined;
     const words = quoted.replace(/^["'\s]+|["'\s.,;!]+$/g, '').split(/\s+/).filter(Boolean).length;
-    return words >= DECISION_WORDS_MIN ? { at: hit.t } : { short: true };
+    return words >= DECISION_WORDS_MIN ? { at: hit.t, text: hit.text } : { short: true };
   }
 
   /**

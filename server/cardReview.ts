@@ -15,8 +15,7 @@
 import { CARD_REVIEW_GATHER_MS, CARD_REVIEW_MS, CARD_REVIEW_ROUNDS, CARD_REVIEW_ROUNDS_MS, CARD_REVIEW_URGENT_MS, CARD_REVIEWS_KEPT, approvalKey, flagKey, type CardReviewMode } from '../shared/cardReview.ts';
 import { checkAsks } from '../shared/questionCard.ts';
 import type { CardReviewState, Requester, WorkCardReview, WorkItem, WorkNeedsYou } from '../shared/types.ts';
-import { formProblem, gatedTexts, gateProblem, licenceProblem, quotedNote, sameSubject, WRONG, type Wrong } from './cardGates.ts';
-import { asksSame } from './needsYou.ts';
+import { againstQuote, formProblem, gatedTexts, gateProblem, licenceProblem, quotedNote, sameQuestionAs, sameSubject, WRONG, type Wrong } from './cardGates.ts';
 
 export const CARD_REVIEW_TAG = '[card review]';
 
@@ -90,8 +89,9 @@ const names = (p: readonly Requester[]) => p.map((x) => x.displayName).join(', '
 const DAY_MS = 24 * 3_600_000;
 /** Whether card `n` asks what review `x` was about. */
 const sameQuestion = (n: WorkNeedsYou, x: WorkCardReview) => {
-  const was = x.card ?? { question: x.question, asks: undefined };
-  return (n.asks?.length ? n.asks : [{ question: n.question }]).some((a) => asksSame(a, was)) || asksSame({ question: n.question }, was);
+  const was: Pick<WorkNeedsYou, 'question' | 'asks'> = x.card ?? { question: x.question };
+  const all = (r: { question: string; asks?: WorkNeedsYou['asks'] }) => (r.asks?.length ? [...r.asks, { question: r.question }] : [{ question: r.question }]);
+  return all(n).some((a) => all(was).some((b) => sameQuestionAs(a, b)));
 };
 const STATE_OF: Record<ReviewOutcome, CardReviewState> = { pass: 'passed', correct: 'corrected', return: 'returned', answer: 'answered', moot: 'moot' };
 
@@ -130,6 +130,8 @@ export class CardReviews {
       if (old.kind === card.kind || old.mode === 'log') this.finish(w, 'overtaken', 'a newer card took its place');
       else this.release(w, 'timed-out', 'another card came on the same request before its review');
     }
+    // Asked again while in review, it keeps the first one's clock: its person never waits longer for a rewording.
+    const first = old && old.kind === card.kind && old.mode === mode && old.worker === card.worker ? old : undefined;
     const now = this.host.now();
     const urgent = w.priority === 'urgent' || w.priority === 'frantic';
     const reviewer = this.host.reviewerOf(w);
@@ -138,8 +140,8 @@ export class CardReviews {
       kind: card.kind,
       mode,
       state: 'held',
-      at: now.toISOString(),
-      due: new Date(now.getTime() + (urgent ? CARD_REVIEW_URGENT_MS : CARD_REVIEW_MS)).toISOString(),
+      at: first?.at ?? now.toISOString(),
+      due: new Date(Math.min(first ? Date.parse(first.due) : Infinity, now.getTime() + (urgent ? CARD_REVIEW_URGENT_MS : CARD_REVIEW_MS))).toISOString(),
       ...(urgent ? { urgent } : {}),
       reviewer: reviewer ?? { userId: '', displayName: 'nobody' },
       to: card.to.map((p) => ({ userId: p.userId, displayName: p.displayName })),
@@ -351,7 +353,7 @@ export class CardReviews {
       const form = gate ? undefined : this.form(w, r);
       const facts = [
         `${w.id}${r.urgent ? ' (URGENT)' : ''}: for ${names(r.to)}, asked by ${r.worker ? `worker ${r.worker}` : r.kind === 'approval' ? 'the intake' : 'the dispatcher'}.`,
-        gate ? `You cannot answer it: ${gate}.` : `You may answer it${others || form ? `, but only with ${names(r.to)}'s own earlier words (basis their_words, with the quote)${form ? `: ${form}` : ''}` : ''}.`,
+        gate ? `You cannot answer it: ${gate}.` : `You may answer it${others || form ? `, but only with ${names(r.to)}'s own earlier words (basis their_words, with the quote)${form ? `: ${form}` : ''}. To send it back, give wrong` : ''}.`,
         ...(r.kind === 'approval' ? [] : left > 0 ? [] : ['It was sent back or closed twice today: pass, correct or answer it now.']),
       ];
       // Fenced, titles too, and every "<" taken out, so nothing inside can close the fence and speak as FF Factory.
@@ -409,9 +411,10 @@ export class CardReviews {
       if (held.kind === 'approval') throw new Error('an intake approval has nobody to go back to: pass it on');
       if (this.rounds(w, held) >= CARD_REVIEW_ROUNDS) throw new Error(`its cards on ${w.id} were sent back or closed ${CARD_REVIEW_ROUNDS} times in the last day already: pass it, correct it or answer it`);
       const wrong = [...new Set(input.wrong ?? [])].filter((x) => x in WRONG).map((x) => WRONG[x]);
-      // Where only a person decides, whatever is written freely could decide it for them.
-      const fixed = !!this.gate(w, held);
-      if (fixed && !wrong.length) throw new Error(`it is on what only a person decides, so who asked hears only what is wrong with it, in fixed words: give wrong, one or more of ${Object.keys(WRONG).join(', ')}. Your reason goes to the log`);
+      // Where the reviewer may not answer, whatever is written freely could answer it all the same.
+      const why = this.gate(w, held) ?? this.form(w, held) ?? (held.to.some((p) => !same(p.userId, caller.userId)) ? `it asks ${names(held.to)}` : undefined);
+      const fixed = !!why;
+      if (fixed && !wrong.length) throw new Error(`you may not answer it yourself (${why}), so who asked hears only what is wrong with it, in fixed words: give wrong, one or more of ${Object.keys(WRONG).join(', ')}. Your reason goes to the log`);
       const licence = fixed ? undefined : licenceProblem([reason, input.text ?? ''].join('\n'));
       if (licence) throw new Error(`what you send back tells who asked to do something: ${licence}. Say only what is wrong with the question, or pass it on`);
       if (log) return recorded();
@@ -452,12 +455,13 @@ export class CardReviews {
           const notes = items.flatMap((x) => x.notes ?? []).filter((n) => same(n.by, p.displayName) || same(n.by, p.userId));
           if (!quotedNote(input.quote, notes, (words) => this.host.said(p, words))) throw new Error(`quote: ${p.displayName}'s own words, exactly as a note of theirs on ${w.id} or a request related to it has them (whole sentences, 12 characters or more, no question, words they wrote themselves, not their orchestrator's account of them). None matches: pass it on`);
         }
+        if (againstQuote(input.quote!, answer)) throw new Error(`quote: it says no, or asks to be asked first, and the answer goes on all the same: pass it on`);
       }
       const kept = { answer: clip(answer, 2000), basis: input.basis, ...(input.basis === 'their_words' ? { quote: line(input.quote!, 300) } : {}) };
       if (log) return recorded(kept);
       const snapshot = { ...held, ...(w.needsYou?.key === held.key ? { card: structuredClone({ ...w.needsYou, held: undefined }) } : {}) };
       this.hold(w, false);
-      const done = this.host.answer(w, held, clip(answer, 2000), caller);
+      const done = this.host.answer(w, held, `${clip(answer, 2000)}${kept.quote ? `\n\nWhat ${names(others.length ? others : held.to)} wrote earlier, which this rests on: "${kept.quote}". If that does not say it, ask again.` : ''}\n\nIf acting on this would delete or overwrite anything, spend, publish, release, or change a setting, a computer or who has access, it is no go for that: ask again and say so.`, caller);
       if ('problem' in done) {
         w.cardReview = held;
         this.hold(w, true);
@@ -491,6 +495,8 @@ export class CardReviews {
     if (others.length) throw new Error(`it asks ${names(others)}, not your person: only they or who asked can say nothing is left to decide. Pass it on, or return it saying what is wrong`);
     const gate = this.gate(w, r);
     if (gate) throw new Error(`you cannot close this one: ${gate}. Pass it on, or return it saying what is wrong`);
+    const form = this.form(w, r);
+    if (form) throw new Error(`you cannot close this one: ${form}. Pass it on, or return it saying what is wrong`);
     if (this.rounds(w, r) >= CARD_REVIEW_ROUNDS) throw new Error(`its cards on ${w.id} were sent back or closed ${CARD_REVIEW_ROUNDS} times in the last day already: pass it, correct it or answer it`);
   }
 
@@ -553,12 +559,9 @@ export class CardReviews {
     const had = w.needsYou!.asks?.length ?? 0;
     if (!checked && (had || !text)) throw new Error('questions: every question of the card as it should read, each with its 2 to 4 answers');
     if (checked && had > 1 && checked.asks.length !== had) throw new Error(`questions: all ${had} of the card, in their order (it has ${had}, you gave ${checked.asks.length})`);
-    // Nor may new answers bring in what only a person decides.
-    const labels = (asks: NonNullable<WorkNeedsYou['asks']>) => asks.map((a) => a.options.map((o) => o.label.toLowerCase().replace(/\W+/g, ' ').trim()).sort().join('|')).join('||');
-    if (checked && had && labels(checked.asks) !== labels(w.needsYou!.asks!)) {
-      const gate = this.gate(w, r, checked.asks.flatMap((a) => [a.question, ...a.options.flatMap((o) => [o.label, o.description])]));
-      if (gate) throw new Error(`you cannot change the answers of this one: ${gate}. Keep its answers and correct the rest, or return it`);
-    }
+    // Nor may new wording bring in what only a person decides.
+    const gate = this.gate(w, r, [text, ...(checked?.asks ?? []).flatMap((a) => [a.question, ...a.options.flatMap((o) => [o.label, o.description])])]);
+    if (gate) throw new Error(`your wording brings in what the card did not ask: ${gate}. Leave that out, or return the card`);
     const written = clip([w.needsYou!.question, ...(w.needsYou!.asks ?? []).map((a) => `${a.question} (${a.options.map((o) => o.label).join(' / ')})`)].filter((s, i, all) => all.indexOf(s) === i).join('\n'), 1500);
     return () => {
       const ask = checked?.asks;

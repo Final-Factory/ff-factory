@@ -2593,9 +2593,10 @@ export class Agents {
     const withdraw = typeof a.withdraw === 'string' ? a.withdraw.replace(/\s+/g, ' ').trim() : '';
     if (withdraw) {
       const on = typeof a.request === 'string' && /^w\d+$/i.test(a.request.trim()) ? a.request.trim().toLowerCase() : undefined;
-      const closed = this.orchestrators.withdrawCards(sessionId, withdraw, on);
+      const closed = this.orchestrators.withdrawCards(sessionId, withdraw, on, String(a.what ?? ''));
       const info = this.sessions.get(sessionId).info;
-      const declared = info.waitingOn && (!on || !info.waitingOn.request || info.waitingOn.request === on);
+      // Its declared wait goes with its last open question, not with one of several.
+      const declared = info.waitingOn && (!on || !info.waitingOn.request || info.waitingOn.request === on) && !this.orchestrators.hasOpenQuestion(sessionId);
       if (declared) {
         delete info.waitingOn;
         this.store.putSession(info);
@@ -13530,12 +13531,12 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         'review_card',
-        `Decide a card a [card review] message brought you, before its person sees it (w11569). pass: it needs its person as it is. correct: pass it with your wording (questions: every question with its answers, one marked recommended; or text for one without buttons; on what only a person decides, text alone, shown as your addition under the question as asked). return: send it back to who asked, reason or text saying what is wrong, never leave to do something; on what only a person decides give wrong instead, from its list (with moot, at most twice a day per worker and request). answer: you know the answer and may give it: answer, plus basis. their_words needs quote, whole sentences copied from the person's own earlier note about it, on this or a related request; facts and safe_undoable are for your own person's cards only, and only a plain question or a step that changes nothing. It is recorded as yours under their standing delegation, never as their words, and they can undo it. Refused for what only a person decides (data loss, money, publishing, releases, settings, machines and holds, approvals, security, taste, another person's decision): pass those. moot: nothing is left to decide (answered elsewhere, overtaken); also for an open card already shown, never because its person is slow.`,
+        `Decide a card a [card review] message brought you, before its person sees it (w11569). pass: it needs its person as it is. correct: pass it with your wording (questions: every question with its answers, one marked recommended; or text for one without buttons; on what only a person decides, text alone, shown as your addition under the question as asked). return: send it back to who asked, reason or text saying what is wrong, never leave to do something; on a card you could not answer from facts give wrong instead, from its list (with moot, at most twice a day per worker and request). answer: you know the answer and may give it: answer, plus basis. their_words needs quote, whole sentences copied from the person's own earlier note about it, on this or a related request; facts and safe_undoable are for your own person's cards only, and only a plain question or a step that changes nothing. It is recorded as yours under their standing delegation, never as their words, and they can undo it. Refused for what only a person decides (data loss, money, publishing, releases, settings, machines and holds, approvals, security, taste, another person's decision): pass those. moot: nothing is left to decide (answered elsewhere, overtaken); also for an open card already shown, never because its person is slow.`,
         {
           request: z.string().min(2).max(16).describe('The card\'s request, e.g. "w5196".'),
           outcome: z.enum(['pass', 'correct', 'return', 'answer', 'moot']),
           reason: z.string().min(1).max(300).describe('One plain line on why; for return, what is wrong and what to do.'),
-          wrong: z.array(z.enum(['facts', 'one_decision', 'options', 'unclear', 'research', 'asked_before'])).max(6).optional().describe('With return, needed on a card only a person decides: facts wrong or unsourced, more than one decision, answers not real choices, not plain words, research could settle part of it, asked before.'),
+          wrong: z.array(z.enum(['facts', 'one_decision', 'options', 'unclear', 'research', 'asked_before'])).max(6).optional().describe('With return, needed on a card you could not answer from facts yourself: facts wrong or unsourced, more than one decision, answers not real choices, not plain words, research could settle part of it, asked before.'),
           questions: z.unknown().optional().describe('With correct: every question of the card as it should read, [{question, options: [{label, description?, recommended?}]}], 2 to 4 options each.'),
           text: z.string().max(2000).optional().describe('With correct: the wording of a card that has no buttons, or your addition to one only a person decides. With return: what is wrong, at length.'),
           answer: z.string().max(2000).optional().describe('With answer: the answer itself, complete, as the worker should act on it.'),

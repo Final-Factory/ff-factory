@@ -9,6 +9,8 @@
 // anything either: an answer never sets humanAsked, adds no note of the person's, and starts no turn of theirs, so the
 // checks that need those (releases, settings, machines, permission cards, approvals) still refuse whatever it says.
 import type { WorkItem, WorkNeedsYou } from '../shared/types.ts';
+import { sameAsk, sameWords } from '../shared/waitSummary.ts';
+import type { Ask } from '../shared/ask.ts';
 import { settleStems } from './priorDecisions.ts';
 
 export interface Gate {
@@ -22,7 +24,7 @@ export const PERSON_GATES: readonly Gate[] = [
   { id: 'data', what: 'deleting, overwriting or discarding data', words: /\b(delet\w*|eras(e|es|ed|ing|ure)|overwr\w+|wip(e|es|ed|ing)|purg\w+|destroy\w*|discard\w*|drop(s|ped|ping)?|truncat\w+|prun(e|es|ed|ing)|remov(e|es|ed|ing|al)|clean(ing|ed|s)?[- ]?up|trash\w*|format(ting)? the (disk|drive)|reset(s|ting)?|force[- ]?push\w*|roll(ing|ed|s)?[- ]?back|revert\w*|throw(ing|s|n)? away|los(e|es|ing) (data|work|files?|saves?|progress)|replac(e|es|ed|ing) (the|their|your|its|his|her|a|an|all|existing|old)\b|(get|gets|getting|got) rid of|rm|del|unlink\w*|nuk(e|es|ed|ing)|clear(s|ed|ing)? (out|the|all|old|his|her|their|your|my|our|every)|empt(y|ies|ied|ying) (out|the|all|old|his|her|their|your|my|our|every)|from scratch|start(ing)? over|on top of|git clean|blow(ing|n)? away|migrat\w+|tak(e|es|en|ing) (\S+ ){1,5}(off|away|out of|down)|merg(e|es|ed|ing) (\S+ ){1,6}(into (one|a|the|each)|together))/i },
   { id: 'money', what: 'spending money', words: /(\b(spend\w*|spent|pay(s|ing|ment|ments)?|paid|buy(s|ing)?|bought|purchas\w+|pric(e|es|ed|ing)|cost(s|ing)?|budget\w*|invoice\w*|subscri\w+|billing|billed|refund\w*|licen[cs]es?|credits?|dollars?|usd|eur|euros?|spend(ing)? cap|charg(e|es|ed|ing) (the|his|her|their|your|my|our|it|them|a)|top(s|ped|ping)?[- ]?up|order(s|ed|ing)? (a|an|the|more|new|another|one|two|three|\d+)|rent(s|ed|ing|al)?|(bigger|larger|paid|pro|higher) plan)\b|[$€£]\s?\d)/i },
   { id: 'publish', what: 'publishing or speaking in someone\'s name', words: /\b(publish\w*|post(s|ed|ing)?|announc\w+|tweet\w*|e-?mails?|e-?mailed|emailing|discord|steam|itch|press|newsletter|patch notes|reply|replies|replying|repl(y|ied) to|send(s|ing)? (it|them|this|a message|the message)|messag(e|es|ing) (to )?(players?|users?|customers?|testers?|them)|store page|trailer|blog|social media|make (it|this) public|public(ly)?|open[- ]?sourc\w+|storefront|upload\w*|(tell|telling|inform|notify|show) (the |our |all )?(community|players?|users?|customers?|testers?|everyone)|community|push(es|ed|ing)? (it|this|that|them|the \w+) (to|out|live)|ban(s|ned|ning)?)\b/i },
-  { id: 'release', what: 'a release, a deploy or what goes live', words: /\b(releas\w*|deploy\w*|ship(s|ped|ping)?|go(es|ing)? live|roll(s|ed|ing)?[- ]?out|launch\w*|default branch|production|prod|version bump|hotfix\w*|(players?|testers?|customers?|users?) (get|gets|run|see|download)s?|live (build|branch|portal|server|site))\b/i },
+  { id: 'release', what: 'a release, a deploy or what goes live', words: /\b(releas\w*|deploy\w*|ship(ped|ping)|ship (it|date)|(?<!\b(the|a|an|each|every|one|enemy|player|player's|big|small|new|old|which|per) )ship|(?<!\b(the|all|of|enemy|which|many|player|two|three|more|new|old|big|small) )ships|go(es|ing)? live|roll(s|ed|ing)?[- ]?out|launch\w*|default branch|production|prod|version bump|hotfix\w*|(players?|testers?|customers?|users?) (get|gets|run|see|download)s?|live (build|branch|portal|server|site))\b/i },
   { id: 'settings', what: 'a setting', words: /\b(settings?|config\w*|toggl\w+|feature flags?|enabl\w+|disabl\w+|(turn|switch)(s|es|ed|ing)? (\w+ ){0,6}(on|off)|limits?|quota\w*|caps?|(set|sets|setting|chang(e|es|ing)|switch(es|ing)?) (\S+ ){1,4}to|(rais|increas|decreas)(e|es|ed|ing)|(lower|bump)(s|ed|ing)?|allow-?list\w*|block-?list\w*)\b/i },
   { id: 'machines', what: 'a person\'s computer, a pause or a hold', words: /\b(reboot\w*|restart\w*|shut(s|ting)? ?down|power(s|ed|ing)? (off|down)|paus(e|es|ed|ing)|unpaus\w+|resum(e|es|ed|ing) (work|the)|hold(s|ing)?|on hold|held|drain\w*|install\w*|uninstall\w*|upgrad(e|es|ed|ing) (the|your|their) (machine|computer|pc|os|driver)|(your|their|his|her|ben's|lothsahn's|a person's) (machine|computer|pc|laptop|desktop|screen|editor|phone)|unlock\w*|kill\w*|(stop|stops|stopping|end|ending) (the|a|an|his|her|their|all|every) (\w+ )?(workers?|agents?|sessions?|process(es)?|jobs?|servers?)|clos(e|es|ing) (his|her|their|your|the|ben's|lothsahn's) (\w+ )?(editor|app|window|session|program|game)|tak(e|es|ing) over|crash(es|ed)? (the|your|their) (machine|computer|pc))\b/i },
   { id: 'approval', what: 'an approval or a permission', words: /\b(approv\w+|permission\w*|permit(s|ted|ting)?|authori[sz]\w+|sign(s|ed|ing)?[- ]?off|consent\w*|go[- ]?ahead|green[- ]?light\w*|waiv\w+|overrid\w+|bypass\w*|skip(s|ped|ping)? (the )?(review|test|tests|check|checks|ci|gate)|except(ion|ions) (to|from)|merg(e|es|ed|ing) (it|this|that|them|now|anyway|without|despite|into|to|pr|prs|pull|#?\d+|the (pr|pull|branch|change|fix|code|work)|my|\S+'s|(al)?though|even|with (red|failing)))\b/i },
@@ -95,35 +97,118 @@ function strangeWork(text: string): string | undefined {
   return undefined;
 }
 
+/** Steps on a worker's own work that harm nothing, while they are about such work (WORK) and nothing in RISKY. */
+const STEPS = new Set([...SAFE_STEPS, ...'fix write rerun re-run run use update rename start cover say include name'.split(' ')]);
+/** What such a step is about: a worker's own tests, notes and code. */
+const WORK = /\b(tests?|checks?|docs?|documentation|comments?|scripts?|helpers?|functions?|class(es)?|methods?|changelog|notes?|types?|lint|typecheck|cases?|fixtures?|maps?|reports?|variables?|bugs?|error message|log lines?|pull requests?|w\d+)\b/;
+/** Words that make a harmless-looking step more than that: people, their things, a choice of what stays, a guard left out. */
+const RISKY = /\b(only|anyway|regardless|without|away|backups?|copies|archives?|every(one|body)|people|person|users?|players?|testers?|team|him|her|he|she|his|hers|private|chats?|messages|machines?|computers?|laptops?|cloud|runners?|gpus?|accounts?|seats?|collaborators?|contributors?|saves?|save files?|worktrees?|project|game|history|tonight|live|real|analytics|track\w*|newest|latest|last|older|oldest|main|master|review|reviews|reviewer|second look|later)\b/;
+/** A decision or a promise put as a matter of fact. */
+const NO_FACT = /\b(agree\w*|happy|final|decided?|supported|wins?|right|best|better|worth|enough|good|come out|comes out|happens?|tonight|tomorrow|next|most|gets?|cancel\w*|land(s|ed|ing)?|due|deadline|you|your|(do|does|did|are|am) (i|we)|not to)\b/;
+const MODAL = /\b(should|shall|may|can|could|must|will|would|might|ought)\b/;
+/** Words an answer begins with when it tells to do something. */
+const DO_WORDS = new Set('archive land cancel close send sync convert stop push pull move open give tell invite make put take go carry proceed do finish continue ignore let get bring hand cut squash rewrite recycle apply accept reject submit commit merge build order call contact ask announce create swap switch turn set clear drop forget retire kick mark assign grant share delete remove erase wipe purge overwrite discard revert reset publish release deploy post pay buy spend approve'.split(' '));
+/** How a sentence that states something begins. */
+const STATES = /^(the|it|its|it's|this|that|these|those|there|they|both|each|neither|none|in|on|at|since|because|as|per|from|w\d+|a|an|\d\S*)\b/;
+/** Names that are no person's and no place's. */
+const PLAIN_NAMES = /^(I|I'\w+|C|Python|TypeScript|JavaScript|Rust|Unity|Windows|Linux|Mac|MacOS|Git|English|Markdown|JSON|YAML|CI|API|UI|PR|PRs)$/;
+/** A name in the middle of a sentence: a person, a shop, an account. A word of mixed case (BeltTest) is code. */
+const properName = (text: string) =>
+  text
+    .split(/(?<=[.!?:;])\s+|\n+/)
+    .flatMap((s) => s.trim().split(/[\s"'(),/]+/).slice(1))
+    .map((w) => w.replace(/[^\p{L}'-]/gu, ''))
+    .find((w) => /^\p{Lu}[\p{Ll}-]+$|^\p{Lu}{2,}$/u.test(w) && !PLAIN_NAMES.test(w));
+
+/** Why a question's sentence is no harmless step of a worker's own work. `said`: the sentence, lower case. */
+function stepProblem(said: string, safe: (v: string) => boolean): string | undefined {
+  // Every place it names a step: after "should I", "do you want me to", or the bare order it begins with.
+  const asked = [...said.matchAll(/\b(?:(?:should|shall|may|can|could|must) (i|we|the (?:fix|test|check|error message|script|helper|comment|log line|function|report|changelog|docs?))|do you want me to|(?:ok|okay|fine|alright|all right|safe) (?:if (?:i|we)|(?:for me )?to))\s+((?:(?:also|then|now|just|still|first|even)\s+)*)([a-z-]+)(.*?)(?=\b(?:should|shall|may|can|could|must)\b|$)/g)].map((m) => ({ verb: m[3]!, rest: m[4]! }));
+  const bare = /^([a-z-]+)(.*)$/.exec(said);
+  if (!asked.length) {
+    if (MODAL.test(said) || !bare || NO_STEP.has(bare[1]!)) return `it asks for "${clipped(said)}"`;
+    asked.push({ verb: bare[1]!, rest: bare[2]! });
+  } else if ((said.match(new RegExp(MODAL.source, 'g')) ?? []).length > [...said.matchAll(/\b(?:should|shall|may|can|could|must) (?:i|we|the)\b/g)].length) return `it asks for "${clipped(said)}"`;
+  const which = /^(which|what|where|when|who|how)\b/.test(said);
+  for (const { verb, rest } of asked) {
+    if (!safe(verb)) return `it asks leave to "${verb}"`;
+    // Choosing what to keep chooses what goes.
+    if (which && /^(keep|leave|stay|show|list|run|add|start)$/.test(verb)) return `it asks what to "${verb}"`;
+    if (verb === 'run' && !/\b(tests?|checks?|lint|typecheck)\b/.test(rest)) return 'it asks leave to "run" something';
+    for (const m of rest.matchAll(/(?:\b(?:and|or|then|but)\b|[,;:])\s+(?:(?:and|or|then|also|just|now|to|instead)\s+)*([a-z][\w-]*)/g)) {
+      const next = m[1]!;
+      if (!safe(next) && !NO_STEP.has(next) && !WORK.test(next)) return `it asks for "${next}"`;
+    }
+  }
+  if (!WORK.test(said)) return 'it is about more than the worker\'s own tests, notes and code';
+  const risky = RISKY.exec(said)?.[0];
+  return risky ? `it asks for a step on "${risky}"` : undefined;
+}
+
+/** Why an answer (or an offered one) says more than what is the case, or a harmless step: it tells to do something else. */
+function answerProblem(text: string, labels: readonly string[], step: boolean, safe: (v: string) => boolean): string | undefined {
+  const known = labels.flatMap((l) => sentences(l).map((s) => s.replace(/[.!]+$/, ''))).filter(Boolean);
+  if (/\b(go ahead|feel free|(you|i|we) (may|can|should|must|could)|no need to|carry on|allowed|approved)\b/.test(plain(text).toLowerCase())) return 'gives leave';
+  if (step) {
+    const risky = RISKY.exec(plain(text).toLowerCase())?.[0] ?? properName(plain(text));
+    if (risky) return `is about "${risky}"`;
+  }
+  for (const s of sentences(text)) {
+    const bare = s.replace(/[.!]+$/, '');
+    if (!bare || /^(yes|no|ok|okay|sure)$/.test(bare)) continue;
+    const first = /^[a-z-]+/.exec(bare)?.[0] ?? '';
+    for (const v of [first, ...[...bare.matchAll(/(?:\b(?:and|then)\b|[,;:])\s+(?:(?:and|then|also|just)\s+)*([a-z-]+)/g)].map((m) => m[1]!)]) if (DO_WORDS.has(v)) return `tells to "${v}"`;
+    const strange = strangeStep(bare, safe);
+    if (strange) return `tells to "${strange}"`;
+    if (labels.includes(text) || STATES.test(bare) || (step && safe(first)) || known.some((l) => l === bare || bare.startsWith(`${l} `) || bare.startsWith(`${l},`) || l.startsWith(bare))) continue;
+    return `says more than what is the case ("${clipped(bare)}"): begin it with one of the card's answers, or with "It is" or "The"`;
+  }
+  return undefined;
+}
+
 /**
- * Why a card is not one an orchestrator may answer from facts, or as a safe step: it asks leave for a step that is not on the
- * short list, or it is no plain question. Only the person's own earlier words can answer such a card.
+ * Why a card is not one an orchestrator may answer from facts, or as a safe step: only a plain question of what is the case
+ * passes, or one of a harmless step on the worker's own tests, notes and code. Whatever else it asks, only the person's own
+ * earlier words can answer it. Built as a list of what passes, since no list names every way to ask for more.
  */
 export function formProblem(r: Pick<WorkNeedsYou, 'question' | 'asks' | 'about' | 'after'>, answer = ''): string | undefined {
   const asks = r.asks?.length ? r.asks.map((a) => a.question) : [r.question];
   // A copy that says it overwrites nothing is safe; any other may not be.
   const noLoss = new RegExp(NO_LOSS.source, 'i').test(plain([r.question, r.about, r.after, ...asks].filter(Boolean).join('\n')));
-  const safe = (v: string) => SAFE_STEPS.has(v) || (v === 'copy' && noLoss);
+  const safe = (v: string) => STEPS.has(v) || (v === 'copy' && noLoss);
+  let step = false;
   for (const q of asks) {
     const said = sentences(q).filter((s) => s.endsWith('?'));
     if (!said.length) return 'it is not put as a plain question';
     for (const s of said) {
       if (/\b(what if|what about|how about)\b/.test(s)) return 'it proposes a step in other words';
-      if (/^who(m|se)? (gets?|should|may|can|could|will|is to|are to)\b/.test(s)) return 'it asks who may';
-      const leave = [...s.matchAll(/\b(?:(?:do (?:i|we)|(?:should|shall|may|can|could|must) (?:i|we|it|they|he|she|this|that|the \w+(?: \w+)?))|(?:ok|okay|fine|alright|safe|right|me|us|better|time) to|if (?:i|we))\s+(?:also |then |now |just |still |first )*([a-z-]+)/g)].map((m) => m[1]!);
-      const strange = leave.find((v) => !safe(v));
-      if (strange) return `it asks leave to "${strange}"`;
+      if (/^who(m|se)?\b/.test(s)) return 'it asks who';
       const first = /^[a-z-]+/.exec(s)?.[0] ?? '';
+      if (FACT_WORDS.has(first) && !MODAL.test(s)) {
+        const no = LEAVE.exec(s)?.[0] ?? NO_FACT.exec(s)?.[0] ?? /^when (is|are|do|does)\b/.exec(s)?.[0] ?? /^how (strong|big|long|fast) (is|are) .* to be\b/.exec(s)?.[0];
+        if (no) return `it asks for a decision ("${no}")`;
+        const strange = strangeStep(s, safe);
+        if (strange) return `it asks for "${strange}"`;
+        continue;
+      }
+      step = true;
       const asksLeave = LEAVE.exec(s)?.[0];
-      if (asksLeave && !(leave.length && /^(al ?right|all right|fine|okay|ok|good to)$/.test(asksLeave))) return `it asks leave ("${asksLeave}")`;
-      if (!leave.length && !FACT_WORDS.has(first) && !safe(first)) return `it asks for "${first || clipped(s)}"`;
-      const step = strangeStep(s, safe);
-      if (step) return `it asks for "${step}"`;
+      if (asksLeave && !/^(al ?right|all right|fine|okay|ok|good to)$/.test(asksLeave)) return `it asks leave ("${asksLeave}")`;
+      const problem = stepProblem(s, safe);
+      if (problem) return problem;
+    }
+    if (step) {
+      const name = properName(plain(q));
+      if (name) return `it asks for a step on "${name}"`;
     }
   }
-  const step = [...(r.asks ?? []).flatMap((a) => a.options.map((o) => o.label)), answer].map((t) => strangeStep(t, safe)).find(Boolean);
-  if (step) return `one of its answers is to "${step}"`;
-  const work = [r.about, r.after, ...(r.asks ?? []).flatMap((a) => a.options.map((o) => o.description)), answer].map((t) => strangeWork(t ?? '')).find(Boolean);
+  const labels = (r.asks ?? []).flatMap((a) => a.options.map((o) => o.label));
+  const said = labels.map((l) => answerProblem(l, labels, step, safe)).find(Boolean);
+  if (said) return `one of its answers ${said}`;
+  const given = answer && answerProblem(answer, labels, step, safe);
+  if (given) return `the answer ${given}`;
+  const around = asks.flatMap((q) => sentences(q).filter((s) => !s.endsWith('?')));
+  const work = [r.about, r.after, ...around, ...(r.asks ?? []).flatMap((a) => a.options.map((o) => o.description)), answer].map((t) => strangeWork(t ?? '')).find(Boolean);
   return work ? `what follows is to "${work}"` : undefined;
 }
 const clipped = (s: string) => s.slice(0, 40);
@@ -134,6 +219,10 @@ const clipped = (s: string) => s.slice(0, 40);
  */
 export function licenceProblem(text: string): string | undefined {
   for (const s of sentences(text)) {
+    // Telling that it is decided, or what to go on with, is an answer: it goes through that door, with its checks.
+    const decides = /\b((has|have|already|just) (said|decided|agreed|chose|chosen|told)|said (yes|no)|(is|was|were|been) (decided|settled|agreed|covered)|decided (this|that|it)|settled in|the answer is|wants?|no need to ask|nothing to ask|go on|carry on|do (it|that|so)|finish|within your|yours to|take (the|your))\b/.exec(s)?.[0];
+    if (decides) return `it gives an answer ("${decides}"), which only the outcome answer may`;
+    for (const v of [/^[a-z-]+/.exec(s)?.[0] ?? '', ...[...s.matchAll(/(?:\b(?:and|then|so)\b|[,;:])\s+(?:(?:and|then|also|just|so)\s+)*([a-z-]+)/g)].map((m) => m[1]!)]) if (DO_WORDS.has(v)) return `it says to "${v}"`;
     const gate = gateProblem({ texts: [s] });
     if (!gate) continue;
     const atStart = PERSON_GATES.some((g) => g.words.exec(s)?.index === 0) && !/^\S+ (is|are|was|were|has|have)\b/.test(s);
@@ -213,6 +302,28 @@ export function sameSubject(quote: string, asks: readonly { question: string; op
     const q = settleStems([a.question, ...(a.options ?? []).map((o) => o.label)].join('\n'));
     return [...said].filter((x) => q.has(x)).length >= Math.max(1, Math.min(2, q.size));
   });
+}
+
+/** Whether an answer goes where a quote with a "no" in it does not: "Never archive them without asking me" carries no yes. */
+export function againstQuote(quote: string, answer: string): boolean {
+  const no = /\b(no|not|never|none|nothing|\w+n't|cannot|dont|without|unless|until|before|stop|ask(ing)? me|check(ing)? with me|let me|tell me|i('ll| will| want to| need to))\b/;
+  const said = plain(answer).toLowerCase().trim();
+  return no.test(plain(quote).toLowerCase()) && !/^(no|not|never|none|don't|do not|leave|keep|wait)\b/.test(said);
+}
+
+/** Whether a report's line and a question, worded apart, are about the same thing. */
+export function sharesSubject(a: Pick<WorkNeedsYou, 'question' | 'asks'>, b: Pick<WorkNeedsYou, 'question' | 'asks'>): boolean {
+  const [x, y] = [a, b].map((r) => settleStems([r.question, ...(r.asks ?? []).flatMap((q) => [q.question, ...q.options.map((o) => o.label)])].join('\n').replace(/\bw\d+:\s*still open:\s*((waiting|blocked) on .*? to (say|tell|pick|choose|decide)\b)?/gi, ' ')));
+  const shared = [...x!].filter((s) => y!.has(s)).length;
+  return shared > 0 && shared * 3 >= Math.min(x!.size, y!.size);
+}
+
+/** Whether two questions are one: the same words, or two of the same answers and a good part of the same subject ("Yes" and "No" fit any). */
+export function sameQuestionAs(a: { question: string; options?: readonly { label: string }[] }, b: { question: string; options?: readonly { label: string }[] }): boolean {
+  if (sameWords(a.question, b.question)) return true;
+  if (!a.options?.length || !b.options?.length || !sameAsk(a, { question: b.question, options: b.options as Ask['options'] })) return false;
+  const [x, y] = [settleStems(a.question), settleStems(b.question)];
+  return [...x].filter((s) => y.has(s)).length * 2 >= Math.min(x.size, y.size);
 }
 
 /** What can be wrong with a card, in fixed words: all a card on what only a person decides may be sent back with. */

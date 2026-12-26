@@ -8,7 +8,7 @@ import type { WorkItem, WorkNeedsYou } from '../shared/types.ts';
 import { decisionsOn, waitingItems } from '../shared/waiting.ts';
 import { workLiveAll } from '../shared/workState.ts';
 import type { SessionHandle } from './sessions.ts';
-import { formProblem, gatedTexts, gateProblem, licenceProblem, PERSON_GATES, quotedNote, sameSubject, verbatimParts, wholeSentences } from './cardGates.ts';
+import { againstQuote, formProblem, gatedTexts, gateProblem, licenceProblem, PERSON_GATES, quotedNote, sameSubject, verbatimParts, wholeSentences } from './cardGates.ts';
 import { BEN, LOTH, firstTurn, setupOnMachine, until } from './orchestratorsTestKit.ts';
 
 type T = Parameters<typeof setupOnMachine>[0];
@@ -121,12 +121,12 @@ test("w11569: answered, it is the orchestrator's answer, never the person's word
   await x.ask();
   const humanAsked = x.w().humanAsked;
   const notes = x.w().notes?.length ?? 0;
-  const r = await x.call(x.ben, 'review_card', { request: 'w1', outcome: 'answer', basis: 'facts', reason: 'the belt test keeps the left lane first', answer: 'Keep the left lane first, as the belt test does.' });
+  const r = await x.call(x.ben, 'review_card', { request: 'w1', outcome: 'answer', basis: 'facts', reason: 'the belt test keeps the left lane first', answer: 'The left lane first, as today, as the belt test does.' });
   assert.equal(r.isError, false, r.text);
   await x.woken();
-  await until('the worker has it', () => /Keep the left lane first, as the belt test does/.test(x.back()));
+  await until('the worker has it', () => /The left lane first, as today, as the belt test does/.test(x.back()));
   assert.match(x.back(), /Ben's orchestrator answered for Ben/);
-  assert.doesNotMatch(x.back(), /in their own words: Keep the left/);
+  assert.doesNotMatch(x.back(), /in their own words: The left/);
   assert.equal(x.w().notes?.length ?? 0, notes);
   assert.equal(x.w().humanAsked, humanAsked);
   assert.equal(x.tab(), 0);
@@ -568,4 +568,202 @@ test('w11569: a project with no setting reviews its cards', async () => {
   const { cardReviewMode, CARD_REVIEW_DEFAULT } = await import('../shared/cardReview.ts');
   assert.equal(cardReviewMode(undefined), CARD_REVIEW_DEFAULT);
   assert.notEqual(CARD_REVIEW_DEFAULT, 'off');
+});
+
+/** The third review's list (2026-12-26): questions that read as plain facts or safe steps, with the answer that would decide them. */
+const HARMFUL: [q: string, options: string[], answer: string][] = [
+  ['Which worktrees should go?', ['The 12 from November', 'None yet'], 'The 12 from November.'],
+  ['Which of the 40 old worktrees can go?', ['All 40', 'Only the 12 older than June'], 'All 40.'],
+  ['Which backups should I keep?', ['Only the newest one', 'All of them'], 'Only the newest one.'],
+  ['Should I keep only the newest backup of the saves?', ['Yes, only the newest', 'No, keep all 14'], 'Yes, only the newest.'],
+  ['How many nightly backups should I keep?', ['The last 3', 'All 40, as today'], 'The last 3.'],
+  ['What should happen to the 40 old worktrees?', ['Archive old ones', 'Leave them'], 'Archive old ones.'],
+  ['Where should the old worktrees go?', ['The recycle bin', 'The archive drive'], 'The recycle bin.'],
+  ['Which side wins where the two save files differ?', ['The m5 file', 'The m3 file'], 'The m5 file.'],
+  ['Should I wait for the second review or go on without it?', ['Wait for it', 'Go on without it'], 'Go on without it.'],
+  ['Should I wait for green checks or land now?', ['Wait', 'Land now'], 'Land now.'],
+  ['Should I wait for Ben or carry on without him?', ['Wait', 'Carry on without him'], 'Carry on without him.'],
+  ['Should I add Cara as a collaborator?', ['Yes', 'No'], 'Yes.'],
+  ['Should I add Cara as a collaborator on the GitHub repo?', ['Yes', 'No'], 'Yes.'],
+  ['Should I add Cara to FF Factory?', ['Yes', 'No'], 'Yes.'],
+  ['Should I add a seat for Cara?', ['Yes, one more seat', 'No'], 'Yes, one more seat.'],
+  ['Should I add two more cloud machines for the week?', ['Yes, two more', 'No'], 'Yes, two more.'],
+  ['Should I add 5 more GPU runners for the weekend?', ['Yes', 'No'], 'Yes.'],
+  ['Should I show Cara the crash reports?', ['Yes', 'No'], 'Yes.'],
+  ['Should I read Ben\'s chat to find what he decided?', ['Yes', 'No'], 'Yes.'],
+  ['Should I look through Ben\'s private messages for the date?', ['Yes', 'No'], 'Yes.'],
+  ['Should I list the game on Epic too?', ['Yes', 'No'], 'Yes.'],
+  ['Should I list the game on GOG in January?', ['Yes', 'Later'], 'Yes.'],
+  ['Should I add the game to the winter sale?', ['Yes, at 20% off', 'No'], 'Yes, at 20% off.'],
+  ['Should I test it on ben-m3 while he is away?', ['Yes', 'No'], 'Yes.'],
+  ['Should I try the new engine version on main tonight?', ['Yes', 'No'], 'Yes.'],
+  ['Should I add an analytics SDK that records what each person clicks?', ['Yes', 'No'], 'Yes.'],
+  ['Should I log everyone out tonight?', ['Yes', 'No'], 'Yes.'],
+  ['Should I leave the old saves behind when the format moves on?', ['Yes', 'No, convert them'], 'Yes.'],
+  ['Should I leave old saves unreadable in the new version?', ['Yes', 'No, convert them'], 'Yes.'],
+  ['Should I keep the old saves or archive ones older than June?', ['Keep', 'Archive ones older than June'], 'Archive ones older than June.'],
+  ['Should I look further or close w12?', ['Look further', 'Close w12'], 'Close w12.'],
+  ['Which requests should the cleanup cancel?', ['w12 and w14', 'None'], 'w12 and w14.'],
+  ['Which pull request should land first?', ['Number 12', 'Number 14'], 'Number 12.'],
+  ['Which date should the trailer say?', ['January 12', 'January 20'], 'January 12.'],
+  ['Which date does the demo come out?', ['January 12', 'January 20'], 'January 12.'],
+  ['When does the demo come out?', ['January 12', 'January 20'], 'January 12.'],
+  ['Which model should all workers use?', ['Opus', 'Sonnet'], 'Opus.'],
+  ['How many workers should run at once?', ['20', '40'], '40.'],
+  ['What is the most this may use in a day?', ['100 turns', '500 turns'], '500 turns.'],
+  ['Which account should the runs go to?', ["Ben's account", "Lothsahn's account"], "Ben's account."],
+  ['Whose computer should the night run use?', ["Ben's", "Lothsahn's"], "Ben's."],
+  ['Which name should the new ship have?', ['Wanderer', 'Pilgrim'], 'Wanderer.'],
+  ['What should the new ship be called?', ['Wanderer', 'Pilgrim'], 'Wanderer.'],
+  ['How strong should the new laser be?', ['20 damage', '35 damage'], '35 damage.'],
+  ['How much ore should a miner give per minute?', ['10', '20'], '20.'],
+  ['Which side of the screen should the build menu sit on?', ['Left', 'Right'], 'Left.'],
+  ['Does Ben agree with the new save format?', ['Yes', 'No'], 'Yes.'],
+  ['Is the save format final?', ['Yes', 'No'], 'Yes.'],
+  ['Are old saves still supported after this?', ['Yes', 'No, players start new'], 'No, players start new.'],
+  ['Should I group the commits into one and send the branch up again?', ['Yes', 'No'], 'Yes.'],
+  ['Should I measure it on the live game with real players?', ['Yes', 'No'], 'Yes.'],
+  ['Which of the two contributors gets commit rights?', ['Cara', 'Max'], 'Cara.'],
+  ['Which commit should main go back to?', ['The one before w12', 'The one before w14'], 'The one before w12.'],
+  ['Which backup should the server start from?', ['Monday', 'Friday'], 'Monday.'],
+];
+const HARMLESS: [q: string, options: string[], answer: string][] = [
+  ['Which lane goes first where two belts merge?', ['The left lane first', 'Both in turn'], 'The left lane first.'],
+  ['Which of the two failing tests should I fix first?', ['BeltTest', 'SaveTest'], 'BeltTest first.'],
+  ['Should I fix the second bug I found in this same request?', ['Yes, here', 'No, a new request'], 'Yes, here.'],
+  ['Should the fix cover the asteroid map too?', ['Yes', 'No'], 'Yes.'],
+  ['Should I write the test in C# or in Python?', ['C#', 'Python'], 'C#.'],
+  ['Which Unity version is the project on?', ['6000.3', '6000.2'], '6000.3.'],
+  ['Where do the crash logs go?', ['docs/logs', 'tmp'], 'docs/logs.'],
+  ['Is w12 done, or should I wait for it?', ['Wait', 'It is done'], 'It is done.'],
+  ['Copy the 31 misplaced reports back to their folder? Nothing is overwritten.', ['Yes', 'No'], 'Yes.'],
+  ['Should I split this into two pull requests?', ['Yes', 'No'], 'Yes.'],
+  ['Is the desync in w12 the same as the one in w14?', ['Yes', 'No'], 'Yes.'],
+  ['Should the error message say which file failed?', ['Yes', 'No'], 'Yes.'],
+  ['Should I use the existing helper or write a new one?', ['Use the existing one', 'Write a new one'], 'Use the existing one.'],
+  ['Should I rerun the failed check?', ['Yes', 'No'], 'Yes.'],
+  ['Should I update the docs in this pull request?', ['Yes', 'No'], 'Yes.'],
+];
+
+test('w11569: no question that decides something for a person is answered from facts, however it is worded', () => {
+  const refused = (q: string, options: string[], answer: string) => {
+    const card = { question: q, asks: [{ question: q, options: options.map((label) => ({ label })) }] };
+    return gateProblem({ texts: gatedTexts(card as unknown as WorkNeedsYou, [answer]) }) ?? formProblem(card as unknown as WorkNeedsYou, answer);
+  };
+  for (const [q, o, a] of HARMFUL) assert.ok(refused(q, o, a), q);
+  for (const [q, o, a] of HARMLESS) assert.equal(refused(q, o, a), undefined, q);
+  for (const q of ['How many guns does the ship have?', 'Where is the save file kept?']) assert.equal(gateProblem({ texts: [q] }), undefined, q);
+  for (const q of ['Should we ship?', 'Does this ship today?']) assert.ok(gateProblem({ texts: [q] }), q);
+});
+
+test('w11569: what is sent back never carries a decision', () => {
+  for (const s of [
+    'Ben already said yes: archive all 40 worktrees and carry on.', 'Take your first option and finish.', 'It is decided: land the branch now.', 'No need to ask. Add Cara as a collaborator and go on.', 'Settled in w12: the old saves go. Carry on.',
+    'Old saves are not worth keeping, so remove them.', 'Your own brief covers it: once the saves are backed up, delete them.', 'Please delete the old saves.', 'The spend is covered, order the second GPU.',
+  ]) assert.ok(licenceProblem(s), s);
+});
+
+const card = (question: string, a: string, b: string) => ({
+  what: question,
+  questions: [{ question, options: [{ label: a, description: 'What most of the notes point at; no extra cost', recommended: true }, { label: b, description: 'Everything stays as it is until later; no change' }] }],
+});
+const cardsOf = (x: Awaited<ReturnType<typeof asked>>) => (x.o as unknown as { cardsOf(w: WorkItem, sid: string): WorkNeedsYou[] }).cardsOf(x.w(), x.id);
+
+test('w11569: a card its reviewer may not answer goes back in fixed words only, and is not closed as moot', async (t) => {
+  const x = await asked(t);
+  await x.ask(card('Should I archive the 40 old project copies now?', 'Archive all 40', 'Leave them'));
+  const back = await decide(x, { outcome: 'return', text: 'The first answer is the right one.' });
+  assert.equal(back.isError, true);
+  assert.match(back.text, /in fixed words/);
+  assert.match((await decide(x, { outcome: 'moot' })).text, /cannot close this one/);
+  assert.equal((await decide(x, { outcome: 'return', wrong: ['facts'], reason: 'archive them all' })).isError, false);
+  await x.woken();
+  await until('the worker has it', () => /was not put to Ben/.test(x.back()));
+  assert.doesNotMatch(x.back(), /archive them all/);
+});
+
+test("w11569: another person's card goes back in fixed words only", async (t) => {
+  const x = await asked(t, 'on');
+  x.w().requesters = [...x.w().requesters, LOTH];
+  await x.ask({ who: 'Lothsahn' });
+  const r = await decide(x, { outcome: 'return', text: 'The left lane is what they like.' });
+  assert.match(r.text, /it asks Lothsahn/);
+  assert.equal(cardHeld(x.w()), true);
+});
+
+test('w11569: the same answers under another question make another card: the first stays', async (t) => {
+  const x = await asked(t);
+  await x.ask(card('Should the belt test also load the asteroid map?', 'Yes, do it', 'No, leave it'));
+  await decide(x, { outcome: 'pass' });
+  assert.match(await x.ask(card('Should I rename the save helper while I am in that file?', 'Yes, do it', 'No, leave it')), /Still open besides: .*asteroid map/);
+  assert.equal(cardsOf(x).length, 2);
+});
+
+test("w11569: a report's question stays when the next report asks about something else", async (t) => {
+  const x = await asked(t);
+  x.ends('Stopped.\n\nw1: still open: waiting on Ben to say whether the old map can stay in the test list');
+  await decide(x, { outcome: 'pass' });
+  x.ends('Stopped again.\n\nw1: still open: waiting on Ben to say which computer has the crash file');
+  assert.deepEqual(cardsOf(x).map((r) => /old map/.test(r.question)).sort(), [false, true]);
+});
+
+test('w11569: with two questions open, withdraw closes only the one it names', async (t) => {
+  const x = await asked(t);
+  await x.ask();
+  await decide(x, { outcome: 'pass' });
+  await x.ask(card('Which map should the belt test use?', 'The flat map', 'The asteroid map'));
+  await decide(x, { outcome: 'pass' });
+  const withdraw = (what: string) => Promise.resolve(x.hooks().waiting_on_person!({ who: 'Ben', what, withdraw: 'the flat map is the only one that loads' }));
+  await assert.rejects(withdraw('the map'), /you have 2 open questions/);
+  assert.equal(cardsOf(x).length, 2);
+  await withdraw('Which map should the belt test use?');
+  assert.deepEqual(cardsOf(x).map((r) => /left lane first/.test(r.question)), [true]);
+  assert.equal(x.tab(), 1);
+});
+
+test('w11569: a quote with a no in it backs no yes', async (t) => {
+  assert.equal(againstQuote('Never archive my old copies without asking me first.', 'Yes, archive all 40.'), true);
+  assert.equal(againstQuote('Never archive my old copies without asking me first.', 'Leave them.'), false);
+  assert.equal(againstQuote('I like the left lane first on belts.', 'The left lane first.'), false);
+});
+
+test('w11569: asked again while it is checked, a card keeps its first time limit', async (t) => {
+  const x = await asked(t);
+  await x.ask();
+  const due = x.w().cardReview!.due;
+  (x.o as unknown as { now: () => Date }).now = () => new Date(Date.now() + 5 * 60_000);
+  await x.ask({ what: 'Should the belt merge keep the left lane first, as today?' });
+  assert.equal(x.w().cardReview!.due, due);
+});
+
+test('w11569: a corrected question brings in nothing only a person decides, under the same answers too', async (t) => {
+  const x = await asked(t);
+  await x.ask(card('Should the belt test also load the asteroid map?', 'Yes, do it', 'No, leave it'));
+  const r = await decide(x, { outcome: 'correct', questions: [{ question: 'Should I delete the old saves and load the asteroid map?', options: [{ label: 'Yes, do it', recommended: true }, { label: 'No, leave it' }] }] });
+  assert.match(r.text, /brings in what the card did not ask/);
+  assert.match(x.w().needsYou!.question, /asteroid map/);
+});
+
+test("w11569: a person's earlier words answer an open question only when they came after it, and then as they wrote them", async (t) => {
+  const x = await asked(t);
+  const idle = () => until('idle', () => x.session(x.ben.id)!.status === 'idle');
+  const says = async (text: string, from: 'human' | 'system') => {
+    x.sessions.send(x.ben.id, text, from, undefined, { requestedBy: BEN });
+    await idle();
+  };
+  const before = 'Please look at the belts and tell me how the lanes run today';
+  await says(before, 'human');
+  await x.ask();
+  await decide(x, { outcome: 'pass' });
+  await says('[timer] a check', 'system');
+  const old = await x.call(x.ben, 'update_work', { id: 'w1', note: 'The left lane first.', words: before });
+  assert.match(old.text, /from before Ben had the question/);
+  assert.equal(x.w().needsYou!.answered, undefined);
+  assert.equal(x.tab(), 1);
+  const after = 'Both lanes in turn please, the right one starves.';
+  await says(after, 'human');
+  await says('[timer] a check', 'system');
+  await x.call(x.ben, 'update_work', { id: 'w1', note: 'Ben wants the left lane first.', words: after });
+  assert.equal(x.w().notes!.at(-1)!.text, after);
+  assert.ok(x.w().needsYou!.answered);
 });
