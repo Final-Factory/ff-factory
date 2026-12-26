@@ -70,8 +70,8 @@ import type { Borrowers } from '../server/borrowers.ts';
 import { type SlotCacheEnv, type SlotServerAddr, FFU_CACHE_SHARE_VAR, compileCacheLines, ffuSharedCargoHome, ffuSharedSccacheDir, slotCacheEnv, stopSlotServer } from './compileCache.ts';
 import { slotSocketRoot } from './compileCachePorts.ts';
 import { shimNode } from '../server/agentNode.ts';
-import { heavyBarReader } from './heavyBar.ts';
-import { HEAVY_WORK_CARRY_ON } from '../shared/workSettings.ts';
+import { heavyBars } from './heavyBar.ts';
+import { HEAVY_WORK_CARRY_ON, HEAVY_WORK_WAIT } from '../shared/workSettings.ts';
 import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, FFU_LONG_SESSION_GB, FFU_WARM_TARGET_MIN_GB, GROWTH_BUILD_GB, GROWTH_WALK_MS, admissionLine, admissionNeedGB, growthNow, judgeAdmission, liveAdmissionMode, measuredBuildGB, pendingGB, targetSizeGB, type SlotGrowth, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
 import { RPC_ENV, TOKEN_ENV, RpcDropped, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
 import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, SLEEPERS_DIR, dropPlace, grantEnds, grantedAt, grantedSlot, keepPlace, leftSlotLine, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleptLately, sleepsInLine, standingRefusal, withSetAsides, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
@@ -2487,8 +2487,16 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
 /** w11267: this computer hands this worker no new slot (noNewHeavyWork). Not a NoFreeSlot: waiting for one gets it nothing. */
 export class HeavyWorkOff extends Error {}
 
+/** w11596: the same with an end: the line is kept as it is, so waiting for one in it (asleep) is right. */
+export class SlotLineKept extends HeavyWorkOff {}
+const LINE_KEPT = 'the slot line on this computer is kept as it is';
+
 function refuseNewSlot(d: FfuSlotDeps): void {
-  const why = d.session ? heavyBarReader(d.root, d.now())(d.session) : undefined;
+  const { why, keeps } = (d.session && heavyBars(d.root, d.now()).get(d.session)) || {};
+  if (why && keeps) {
+    keepPlace(slotsBase(d.root), d.session, d.now(), WAITER_KEEP_MS);
+    throw new SlotLineKept(`no new build slot is handed out on this computer ${keeps} (${why}); ${LINE_KEPT}. ${HEAVY_WORK_WAIT}`);
+  }
   if (why) throw new HeavyWorkOff(`no new build slot on this computer: it takes no new heavy work (${why}). Do not wait for one. ${HEAVY_WORK_CARRY_ON}`);
 }
 
@@ -2713,8 +2721,21 @@ function lineOf(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
     .sort((a, b) => r(b) - r(a) || t(a.since) - t(b.since) || (a.session < b.session ? -1 : 1));
 }
 
+/** heavyBars, read at most once a second per look: a line asks it for each waiter. */
+const barsRead = new WeakMap<FfuSlotDeps, { at: number; bars: ReturnType<typeof heavyBars> }>();
+function barredNow(d: FfuSlotDeps): ReturnType<typeof heavyBars> {
+  const now = d.now();
+  const had = barsRead.get(d);
+  if (had && now >= had.at && now - had.at < 1000) return had.bars;
+  const bars = heavyBars(d.root, now);
+  barsRead.set(d, { at: now, bars });
+  return bars;
+}
+
 /** Whether a waiter in line asks for a slot now: seen lately, or asleep there until the portal resumes it (w10898); one refused for disk only while it asks. */
-const asksNow = (d: FfuSlotDeps, w: FfuWaiter): boolean => d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS || (!w.disk && sleepsInLine(d.facts, w.session, d.now()));
+// w11596: never one that gets no new slot here for now (heavyBars): it keeps its place, and holds no slot back from who may have one.
+const asksNow = (d: FfuSlotDeps, w: FfuWaiter): boolean => !barredNow(d).has(w.session) && asksAt(d, w);
+const asksAt = (d: FfuSlotDeps, w: FfuWaiter): boolean => d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS || (!w.disk && sleepsInLine(d.facts, w.session, d.now()));
 
 /**
  * w8597: whether another worker asks for a slot now (`asking`: this take; else a waiter still asking in line), and one read of
@@ -2806,7 +2827,7 @@ function reservedFor(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
   for (const [session, x] of Object.entries(d.facts?.setAside ?? {})) if (!word.has(session)) word.set(session, x.since); // w11593: the other portal's
   const lost = [...word].flatMap(([session, since]) => (known.has(session) ? [] : [{ session, since, seen: since }]));
   const all = lost.length ? { ...st, waiters: [...(st.waiters ?? []), ...lost] } : st;
-  return lineOf(d, all).filter((w) => !w.disk && grantedSlot(d.facts, st, w.session, now));
+  return lineOf(d, all).filter((w) => !w.disk && !barredNow(d).has(w.session) && grantedSlot(d.facts, st, w.session, now));
 }
 
 const setAsideText = (d: FfuSlotDeps, w: FfuWaiter): string => `set aside for ${w.session} until ${new Date(grantEnds(d.facts, w.session)).toISOString().slice(11, 16)} UTC (resumed to take it)`;
@@ -3941,7 +3962,7 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
     d.say(`ffu-slot: ${(e as Error).message}\n`);
     // w5616 (review w7766 2): the daemon's one-try take, refused only by a busy lock, tries again within the worker's wait.
     if (e instanceof LockBusy && process.env[FFU_SLOT_LEASE_VAR] === 'run') return FFU_BROKER_LOCK_BUSY;
-    return e instanceof NoFreeSlot ? 4 : 3;
+    return e instanceof NoFreeSlot || e instanceof SlotLineKept ? 4 : 3;
   }
 }
 
@@ -4398,7 +4419,7 @@ export async function brokeredTake(o: { argv: string[]; waitMin: number; signal?
     // Review w7786 1: the slots the session held before this look; a take may answer one of them ("or keep the one held").
     const before = (await o.held?.()) ?? [];
     const a = await o.once(o.argv);
-    const again = (a.code === 4 || a.code === FFU_BROKER_LOCK_BUSY) && o.waitMin > 0 && !o.signal?.aborted && o.now() + WAIT_POLL_MS <= until;
+    const again = (a.code === 4 || a.code === FFU_BROKER_LOCK_BUSY) && o.waitMin > 0 && !a.say.includes(LINE_KEPT) && !o.signal?.aborted && o.now() + WAIT_POLL_MS <= until;
     const lines = a.say.split('\n');
     if (!again) {
       const rest = fresh(lines);

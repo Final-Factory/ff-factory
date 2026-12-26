@@ -14,7 +14,7 @@ import { FFU_WAITER_ACTIVE_MS } from './agentBudget.ts';
 import { FFU_MOVE_AFTER_MS, FFU_WAITER_GONE_MS } from './ffuSlots.ts';
 import { slotsToHandOut, slotsToMake } from './ffuSlotCount.ts';
 import { affirmedMention, ownWords } from './mentions.ts';
-import { workBarText, workSettingOf, type WorkBar, type WorkBars } from './workSettings.ts';
+import { heavyPauseOf, workBarText, workSettingOf, type WorkBar, type WorkBars } from './workSettings.ts';
 import type { AgentIntegrity, FfuSlotsReport, PairPlayer, PlayerCacheReport, WorkItem, WorkPair } from './types.ts';
 
 /**
@@ -700,6 +700,8 @@ export interface FfuMoveOffer {
   since: string;
   branch?: string;
   to: string[];
+  /** w11596: it is asleep in a line that is kept: no new slot is handed out there for now. */
+  paused?: true;
 }
 
 /**
@@ -707,12 +709,22 @@ export interface FfuMoveOffer {
  * FFU_WAITER_GONE_MS), holding no slot on any computer, while another online computer with room shows a slot to take
  * (Computer.ffuSlotFree, which counts the FFU workers placed there since its report). Each computer's report is its daemon's
  * `ffu-slot list --json` (every 2 min). Every computer that reports slots runs ffu with the toolchain ffu-slot pins (Rust
- * 1.94.0), so any of them can build it. `to` goes most slots to take first.
+ * 1.94.0), so any of them can build it. `to` goes most slots to take first. w11596: `paused`, the workers asleep in a line that
+ * hands out nothing for now (SlotWait.paused), the first in line first: offered at once and before the rest, seen lately or not.
  */
-export function ffuMoveOffers(places: readonly { id: string; online: boolean; room: boolean; ffuSlotFree?: boolean; report?: FfuSlotsReport }[], now: number): FfuMoveOffer[] {
+export function ffuMoveOffers(places: readonly { id: string; online: boolean; room: boolean; ffuSlotFree?: boolean; report?: FfuSlotsReport; paused?: readonly { session: string; since: string }[] }[], now: number): FfuMoveOffer[] {
   const holders = new Set(places.flatMap((p) => p.report?.slots.map((s) => s.holder).filter((h): h is string => !!h) ?? []));
   const open = places.filter((p) => p.online && p.room && p.ffuSlotFree && p.report).sort((a, b) => ffuSlotsToTake(b.report!) - ffuSlotsToTake(a.report!));
   const out: FfuMoveOffer[] = [];
+  for (const p of places) {
+    const to = open.filter((x) => x.id !== p.id).map((x) => x.id);
+    if (!to.length) continue;
+    for (const w of p.paused ?? []) {
+      if (holders.has(w.session) || out.some((o) => o.session === w.session)) continue;
+      const line = p.report?.waiters?.find((x) => x.session === w.session);
+      out.push({ session: w.session, from: p.id, since: line?.since ?? w.since, ...(line?.branch ? { branch: line.branch } : {}), to, paused: true });
+    }
+  }
   for (const p of places) {
     for (const w of p.report?.waiters ?? []) {
       if (holders.has(w.session) || out.some((o) => o.session === w.session)) continue;
@@ -965,6 +977,9 @@ export const heavyBarredOn = (w: WorkItem, id: string): string | undefined => (h
  * since a slot is the worker's and not a request's. The one rule of the portal's slot line, blocked_on and the daemon's bar.
  */
 export const heavyBarredFor = (ws: readonly WorkItem[], id: string): string | undefined => (ws.some((w) => heavyWorkYesOf(w, id)) ? undefined : workSettingOf(id, 'noNewHeavyWork'));
+
+/** w11596: with heavyBarredFor, why and until when the slot line of `id` keeps a worker on `ws` in its place; undefined: it is not barred, or it is released. */
+export const heavyPausedFor = (ws: readonly WorkItem[], id: string, now: number): { why: string; ends: string } | undefined => (heavyBarredFor(ws, id) ? heavyPauseOf(id, now) : undefined);
 
 /** w11267: `places` as work of `ws` may use them: a computer whose noNewHeavyWork an owner lifted for every heavy one of `ws` reads as without it. */
 export const heavyLetIn = <P extends { id: string; noNewHeavyWork?: string }>(ws: readonly WorkItem[], places: readonly P[]): P[] =>

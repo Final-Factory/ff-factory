@@ -327,6 +327,8 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // with files outside every repository, as before; an older portal sends neither, and this daemon then copies nothing.
 // w11267 (no bump): `heavyBar?` on `bench_priorities` (portal to daemon, optional): the portal's workers that take no new build slot
 // there. An older daemon ignores it and hands out slots as before; an older portal never sends it, and this daemon then bars nobody.
+// w11596 (no bump): `heavyBar.keeps?` (portal to daemon, optional): the slot line is kept, and until when. An older daemon ignores
+// it and refuses a take with exit 3, as for a bar with no end; an older portal never sends it, and this daemon then does the same.
 // w11174 (no bump): `mayReturn?` on `welcome` and `resumable` (portal to daemon, optional). An older daemon ignores it; an older
 // portal omits it, and this daemon then ends no program of a closed worker by nodePass.
 // w11336 (no bump): `gh_merge` removed (pair testing retired). An older daemon still sending `gh_merge` gets "not available to

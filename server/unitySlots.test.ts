@@ -338,6 +338,8 @@ test('unity slots: a crashed holder (process gone) or a silent one (no heartbeat
   })();
   assert.ok(fs.existsSync(grantFile(dir, crash.id!)));
   dead.add(4242);
+  // Twice, as below: the first may join a look under way that found the holder alive (w11596).
+  await slots.tick();
   await slots.tick();
   assert.equal(fs.existsSync(reqFile(dir, crash.id!)), false);
   assert.equal(fs.existsSync(grantFile(dir, crash.id!)), false);

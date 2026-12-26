@@ -84,7 +84,7 @@ import { ffuTimedLeg, PINNED_STUCK_MS, TIMED_LEG_WAIT_MS, unavailableText, bigFa
 import type { LegStep, Occupant } from './timedLegPlace.ts';
 import { findWork, missingWork, unreadWork } from './peerLedger.ts';
 import { barredWorkOf, heavyBarredFor, heavyWorkYesOf, loadTestYesOf, loadTestYesText, isCargoRepo, isFfuCargoWork, minPriorityText } from '../shared/capacity.ts';
-import { HEAVY_WORK_CARRY_ON, noLoadTestsOf, workBarText, workBarsOf, workSettingOf } from '../shared/workSettings.ts';
+import { HEAVY_WORK_CARRY_ON, heavyPauseOf, slotPausedText, slotWaitWhat, noLoadTestsOf, workBarText, workBarsOf, workSettingOf } from '../shared/workSettings.ts';
 import { findLoadTestYes, findNeedsYouLoadTestYes, yesNeeds, type YesKind } from './loadTestYes.ts';
 import { isLight } from '../shared/sandboxKind.ts';
 import { repoSlug } from './ciReadHealth.ts';
@@ -680,7 +680,7 @@ export interface OrchestratorsDeps {
   /** How long cards raised together are gathered before their review is sent (w11569; tests shorten it). */
   cardReviewGatherMs?: number;
   /** w11593: whether the slot set aside for a resumed worker (or, that run out, a free one) is its to take now; 'unsure' until its computer has it on file. */
-  slotStands?: (machine: string, sessionId: string, slot: { since: string; at: string }) => boolean | 'unsure';
+  slotStands?: (machine: string, sessionId: string, slot: { since: string; at: string }) => boolean | 'unsure' | 'paused';
   /**
    * The Claude pool a usage gate's ref names (w1126, server/usageGate.ts): the label the ledger keeps and when its hold lifts;
    * undefined for a ref no pool or account answers to.
@@ -7405,22 +7405,23 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (stands === undefined) return undefined;
     if (stands === 'unsure') return { hold: `${slot.machine} has not confirmed yet that it keeps an ffu build slot for it` };
     const others = (w.slotGrants ?? []).filter((g) => g !== had);
-    if (stands) {
+    if (stands === true) {
       w.slotGrants = [...others, { session: sid, machine: slot.machine, since: slot.since, at: now.toISOString(), first: had?.first ?? had?.at ?? slot.since }];
       this.store.putWork(w);
       this.d.slotGranted?.();
       return undefined;
     }
+    const lost = stands === 'paused' ? 'was taken back (noNewHeavyWork: none is handed out there now)' : 'went to another worker';
     w.slotGrants = others.length ? others : undefined;
     w.blocked = this.makeGate({ kind: 'ffuslot', ref: slot.machine, what: `an ffu build slot on ${slot.machine}` }, slot.since, `worker ${sid}`);
     w.alsoBlocked = undefined;
     w.status = 'blocked';
-    w.heldCheckIns = [...(w.heldCheckIns ?? []).filter((h) => h.session !== sid), { session: sid, at: now.toISOString(), note: withoutSlotPromise(note, slot.machine), resume: true }];
+    w.heldCheckIns = [...(w.heldCheckIns ?? []).filter((h) => h.session !== sid), { session: sid, at: now.toISOString(), note: withoutSlotPromise(note, slot.machine, lost), resume: true }];
     this.dropResume(w, sid);
-    this.stamp(w, `the ffu build slot on ${slot.machine} went to another worker before worker ${sid} could start: Blocked on one again, its place in line kept (w11593)`);
+    this.stamp(w, `the ffu build slot on ${slot.machine} ${lost} before worker ${sid} could start: Blocked on one again, its place in line kept (w11593)`);
     this.store.putWork(w);
     this.d.slotGranted?.();
-    return { drop: `the ffu build slot on ${slot.machine} it was for went to another worker before it could start; ${w.id} waits for one again, its place in line kept` };
+    return { drop: `the ffu build slot on ${slot.machine} it was for ${lost} before it could start; ${w.id} waits for one again, its place in line kept` };
   }
 
   /** w11593: the resume resumeNow let go was refused by its computer: the set-aside runs from its first moment again, so no slot stays idle for a worker that cannot start. */
@@ -7509,6 +7510,23 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       }
       if (changed) this.store.putWork(w);
     }
+  }
+
+  /**
+   * w11596: whether the slot line that worker `sid` of request `id` waits in is kept and hands out nothing (`paused`: until when),
+   * kept in the words of its gate, so every view of the request says it, and said in its log as it changes. The time it lasts
+   * counts for nothing against the gate (heldUntil).
+   */
+  noteSlotPause(id: string, sid: string, machine: string, paused: string | undefined) {
+    const w = this.store.work.get(id);
+    const g = w?.status === 'blocked' ? gatesOf(w).find((x) => x.kind === 'ffuslot' && x.ref === machine && gateSetter(x) === sid) : undefined;
+    if (!w || !g) return;
+    if (paused) g.heldUntil = this.now().toISOString();
+    const what = slotWaitWhat(g.what, paused);
+    if (g.what === what) return;
+    g.what = what;
+    this.stamp(w, paused ? `worker ${sid} still waits for ${what}` : `new build slots are handed out on ${machine} again: worker ${sid} waits in its place in line`);
+    this.store.putWork(w);
   }
 
   /**
@@ -9890,6 +9908,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (capacity) throw new Error(capacity);
     const now = this.now();
     const asked: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[] = [];
+    let paused: string | undefined; // w11596: the slot line it joins hands out nothing for now
     for (const id of a.requests ?? []) asked.push({ kind: 'request', ref: id.trim(), what: `${id.trim().toLowerCase()} finishing` });
     // w1841 (w1818 needed w1761's stills): files or results another request's worker makes: its next report clears it.
     for (const id of a.reports ?? []) asked.push({ kind: 'request', ref: id.trim(), on: 'report', what: `${id.trim().toLowerCase()}'s worker reporting` });
@@ -9922,13 +9941,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const report = m ? this.d.ffuSlots?.(m) : undefined;
       if (!m || !report) throw new Error(`ffu_slot: ${m ?? 'your computer'} has reported no ffu build slots, so none can be waited on: run \`ffu-slot take --wait 9 --branch <your branch>\``);
       const heavy = heavyBarredFor([...this.store.work.values()].filter((x) => x.id === w.id || (isWith(x, sessionId) && isOpen(x))), m);
-      if (heavy) throw new Error(`ffu_slot: no new build slot is handed out on ${m}: it takes no new heavy work (${heavy}). ${HEAVY_WORK_CARRY_ON}`);
+      // w11596: with an end, the line is kept: it waits in its place and is resumed in its turn after it.
+      const pause = heavy ? heavyPauseOf(m, now.getTime()) : undefined;
+      if (heavy && !pause) throw new Error(`ffu_slot: no new build slot is handed out on ${m}: it takes no new heavy work (${heavy}). ${HEAVY_WORK_CARRY_ON}`);
       const mine = report.slots.find((s) => s.holder === sessionId);
       if (mine) throw new Error(`ffu_slot: you hold ${mine.id} on ${m} already${mine.branch ? ` (${mine.branch})` : ''}: build there. For another branch, push this one and run \`ffu-slot release\`, then take again`);
       asked.push({ kind: 'ffuslot', ref: m, what: `an ffu build slot on ${m}` });
+      paused = pause && slotPausedText(m, pause.ends);
     }
     if (!asked.length) throw new Error('name what it waits for: requests (ids), reports (ids of requests whose worker must report first), prs (owner/repo#123 or a github.com link), deploys ("portal" or a machine id) and/or disk (true: free disk space on your machine). A person is waiting_on_person; a time is wake_me');
-    asked[0] = { ...asked[0], what: clip(what, 200) };
+    asked[0] = { ...asked[0], what: slotWaitWhat(clip(what, 200), paused) };
     const facts = { now: now.getTime(), work: (id: string) => findWork(this.store, id), whose: (id: string) => this.store.whose?.(id), ...(this.store.peer ? { unread: (id: string) => unreadWork(this.store, id) } : {}), ...(this.d.machineOnline ? { online: this.d.machineOnline } : {}), ...(this.d.machinePaused ? { paused: (id: string) => !!this.d.machinePaused!(id) } : {}) };
     for (const b of asked) {
       const problem = blockerProblem(b, w.id, facts) ?? this.reportedAlready(b, w, this.store.sessions.get(sessionId));

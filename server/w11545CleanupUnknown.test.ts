@@ -11,7 +11,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Daemon } from '../machine/daemon.ts';
 import { slotFree, takeSlot, readSlotState, slotCheckout } from '../machine/ffuSlots.ts';
-import { closedWorkWhy, neverDelete, runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
+import { closedWorkWhy, failGitForTests, neverDelete, runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
 import { judgeSession, judgeWithGit, type CleanupFacts } from './cleanupFolders.ts';
 import { at, own, world as slotWorld, NOW } from './ffuSlotsTestKit.ts';
 import { HostWatch, type HostWatchDeps } from '../machine/hostWatch.ts';
@@ -227,7 +227,10 @@ test('w11545: a git that runs out of time keeps the clone', async (t) => {
   const w = place(t);
   const c = clone(w, '0000dd01', 'clean');
   assert.equal(await closedWorkWhy(c.clone, 60_000), undefined, 'the control');
-  assert.ok(await closedWorkWhy(c.clone, 1), 'no answer in time is work');
+  // The error of a call ended at its time limit, not a limit of 1 ms: a git that is done by then has answered (w11596).
+  failGitForTests(() => Object.assign(new Error('late'), { killed: true, signal: 'SIGTERM', code: null }));
+  t.after(() => failGitForTests());
+  assert.match((await closedWorkWhy(c.clone, 60_000)) ?? '', /git did not answer in time/, 'no answer in time is work');
 });
 
 test('w11545: a worker with requests in both portals is not judged finished by either rule, also after its DONE here', (t) => {

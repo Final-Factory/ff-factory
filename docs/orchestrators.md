@@ -795,7 +795,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      **`noNewHeavyWork`** (w11267) keeps new heavy work (FFU or Unity builds, editors, play, timings) off a computer while light
      agents still start there. Set it, never a note on a request, when an owner asks for that: automatic placement reads no
      notes. The dispatcher passes the owner's open request as `work_id`; it lifts itself when that request closes, or give
-     `until` (a time) or `until_request`. For one request that must run there anyway, ask an owner on a card ("May w123 run its
+     `until` (a time) or `until_request`. FFU workers waiting there for a slot keep their places for up to a day (w11596). For one request that must run there anyway, ask an owner on a card ("May w123 run its
      heavy work on m5?"); their orchestrator records their words with `update_work` `heavy_work_yes`.
      An owner who wants one load test on a computer with noLoadTests on does not need the setting changed: ask them on a card
      ("May w123 run its load test on beast?"), then their orchestrator records their own words with `update_work`

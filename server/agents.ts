@@ -56,7 +56,7 @@ import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { ciWaitGates } from './resumable.ts';
 import { sweepEnded } from './heavyWork.ts';
 import { findWork, missingWork, unreadWork } from './peerLedger.ts';
-import { openWorkBySession, slotLineRank, NO_SLOT_COMING, slotSleepers, slotTurn, slotUnconfirmed, slotWaitsOf, slotsSetAsideElsewhere, type SlotWait } from './ffuSlotWait.ts';
+import { openWorkBySession, type SlotTurn, slotLineRank, NO_SLOT_COMING, slotSleepers, slotTurn, slotUnconfirmed, slotWaitsOf, slotsSetAsideElsewhere, type SlotWait } from './ffuSlotWait.ts';
 import type { FfuSlotsReport } from '../shared/types.ts';
 import { inlineReviewMedia, MEDIA_FILE, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
@@ -109,7 +109,7 @@ import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf
 import { ciRunnersText } from './ciRunners.ts';
 import { FFU_SLOT_SETTING, FFU_SLOTS_DEFAULT_MAX, FFU_SLOTS_MOST, ffuSlotCountArg, ffuSlotCountLine, ffuSlotCountOf } from '../shared/ffuSlotCount.ts';
 import { CI_MEMORY_SETTING, ciMemoryArg, ciMemoryLine, ciMemoryOf } from '../shared/ciMemorySetting.ts';
-import { HEAVY_WORK_CARRY_ON, WORK_SETTINGS, WORK_SETTING_DEFAULTS, type HeavyBar, kindBarOf, untilText, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
+import { HEAVY_WORK_CARRY_ON, HEAVY_WORK_WAIT, heavyPauseOf, slotPausedText, WORK_SETTINGS, WORK_SETTING_DEFAULTS, type HeavyBar, kindBarOf, untilText, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
 import { LIGHT_CAP_FLOOR, lightCapOf } from './lightCap.ts';
 /** What machine_settings changes: the on/off work settings, and the agent limit, a number (w10894). */
 const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING, CI_MEMORY_SETTING] as const;
@@ -187,7 +187,7 @@ import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarity
 import { cardReviewMode } from '../shared/cardReview.ts';
 import type { ReviewInput } from './cardReview.ts';
 import { DECISIONS, appendWorkLog, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
-import { barredWorkOf, heavyBarredFor, heavyLetIn, loadTestYesText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedOneLeg, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuComing, isStartedBuildsWhy, ffuLegsStartable, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
+import { barredWorkOf, heavyBarredFor, heavyPausedFor, heavyLetIn, loadTestYesText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedOneLeg, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuComing, isStartedBuildsWhy, ffuLegsStartable, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { ciHoldsPass, editorWaitPass, type CiHolds } from './editorWait.ts';
 import { SymbolOwners } from './symbolOwners.ts';
@@ -1555,6 +1555,7 @@ export class Agents {
         })),
       slotGranted: () => this.machines.tellOwnersSoon(),
       slotStands: (machine, session, slot) => {
+        if (this.ffuSlotTurn(machine, session, slot).paused) return 'paused'; // w11596: its computer sets none aside for it now, so confirms none
         if (slotUnconfirmed(this.machines.statsOf(machine)?.ffuSlots, session, Date.parse(slot.at) || 0, Date.now())) return 'unsure';
         const turn = this.ffuSlotTurn(machine, session, slot);
         return turn.ready && !turn.why.startsWith(NO_SLOT_COMING);
@@ -2011,13 +2012,19 @@ export class Agents {
    * ciReleaseWhy), and it is resumed when the checks finish (Orchestrators.unblock).
    */
   /** w10898: whether an ffu build slot on `machine` is worker `session`'s to take now (server/ffuSlotWait.ts). */
-  ffuSlotTurn(machine: string, session: string, standing?: { since: string; at: string }): { ready: boolean; why: string } {
+  ffuSlotTurn(machine: string, session: string, standing?: { since: string; at: string }): SlotTurn {
     // w11435: index store.openWork once per call instead of scanning all ~11k store.work via workOf(sid) per session.
     const bySession = openWorkBySession(this.store.openWork.values());
     // w11267: no slot is coming to it there, so it is woken to be told so, not left asleep in a line that gives it nothing.
     const mine = (bySession.get(session) ?? []).filter((w) => isWith(w, session) && isOpen(w));
     const off = mine.length ? heavyBarredFor(mine, machine) : undefined;
-    if (off) return { ready: true, why: `${NO_SLOT_COMING}: ${machine} takes no new heavy work now (${off}). ${HEAVY_WORK_CARRY_ON}` };
+    // w11596: unless the setting has an end: then the line is kept and nobody in it is woken. One that holds a slot has what it waits for.
+    const pause = off ? heavyPausedFor(mine, machine, Date.now()) : undefined;
+    if (pause && !this.machines.statsOf(machine)?.ffuSlots?.slots.some((s) => s.holder === session)) {
+      const paused = slotPausedText(machine, pause.ends);
+      return { ready: false, why: `${paused} (${pause.why})`, paused };
+    }
+    if (off && !pause) return { ready: true, why: `${NO_SLOT_COMING}: ${machine} takes no new heavy work now (${off}). ${HEAVY_WORK_CARRY_ON}` };
     const disk = this.machines.diskRoom(machine);
     const ranks = new Map<string, number>();
     const rankOf = (sid: string) => {
@@ -6266,7 +6273,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         return open.length ? !!heavyBarredFor(open, machine) : s.status !== 'stopped';
       })
       .map((s) => s.id);
-    return { why, ...(until ? { until } : {}), sessions };
+    const pause = heavyPauseOf(machine, Date.now());
+    return { why, ...(until ? { until } : {}), sessions, ...(pause ? { keeps: pause.ends } : {}) };
   }
 
   /**
@@ -8695,8 +8703,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /** w7581: offer the dispatcher the move of a long ffu slot waiter to a computer with a free slot (server/ffuMove.ts). */
   ffuMovePass(now: number): string[] {
+    let paused: SlotWait[] | undefined;
     return ffuMovePass(
       {
+        pausedOn: (id) => (paused ??= slotWaitsOf(this.store.openWork.values(), now).filter((w) => w.paused && !w.granted).sort((a, b) => b.rank - a.rank || Date.parse(a.since) - Date.parse(b.since))).filter((w) => w.machine === placeId(id)),
         // w10866: places(), not placesNow: alone, that worked each machine's claims out again for every sandbox (0.8-1.1 s each minute).
         places: this.places(),
         statsOf: (id) => this.machines.statsOf(id),
@@ -9420,7 +9430,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w8420: a worker on a computer that takes no build or test work is told so in its first words
     const nbWhy = noBuildWorkOf(m);
     const bars = workBarsOf(m);
-    const heavyLine = !light && bars.noNewHeavyWork ? `\n\n**This computer takes no new heavy work** (noNewHeavyWork, w11267: ${bars.noNewHeavyWork}). No new ffu or Unity build slot and no new editor is handed out here unless an owner let your request through. ${HEAVY_WORK_CARRY_ON}.` : '';
+    const heavyLine = !light && bars.noNewHeavyWork ? `\n\n**This computer takes no new heavy work** (noNewHeavyWork, w11267: ${bars.noNewHeavyWork}). No new ffu or Unity build slot and no new editor is handed out here unless an owner let your request through. ${heavyPauseOf(m, Date.now()) ? HEAVY_WORK_WAIT : HEAVY_WORK_CARRY_ON}.` : '';
     const noBuildLine = heavyLine + (nbWhy ? `\n\n**This computer takes no build or test work** (w8420: ${nbWhy}). Work here only by reading: no build (cargo, Unity, npm run build, a player), no test run (npm test, cargo test, EditMode or PlayMode tests), no timing or bench run, no game player and nothing that draws a window. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '') + (!nbWhy && bars.noGpuWork ? `\n\n**This computer takes no GPU work** (noGpuWork, w8509: ${bars.noGpuWork}). CPU builds and tests, cargo and npm builds and tests are fine here. Nothing that runs on its GPU: no Unity editor (a game sandbox, play mode, EditMode or PlayMode tests in an editor), no game player or FFU window, no player build, no screenshot, capture or window, no timed or bench run. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '') + (!nbWhy && bars.noLoadTests ? `\n\n**This computer takes no load tests** (noLoadTests, w8509: ${bars.noLoadTests}). No load, stress, soak or CPU-saturation test, no busy loop or repeat loop that pins every core. Ordinary builds and tests are fine. A step that needs one goes to another computer: say so in your report, or hand_up_requests it.` : '');
     const hostLine = m.local
       ? `\n- This ${mac} is also FF Factory's own host: it runs the portal (the dashboard) and ${extra.length ? `the protected paths ${extra.map((p) => `\`${p}\``).join(', ')} (among them the live multiplayer game other agents are playing)` : 'other work'}. Never read-modify-write a protected path, never touch its Unity editor or its processes, and never stop FF Factory's processes (node, claude): the harness blocks writes and shell commands that name them.`
@@ -12696,7 +12706,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         'machine_settings',
-        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there), noNewHeavyWork (w11267: no new work that builds or tests FFU or Unity, opens an editor, plays or takes timings; work that needs only an agent slot still starts there, no new build slot is handed out there, and it lifts itself at until or when until_request closes. An owner's to set or lift: the dispatcher passes work_id. Use it, never a note on a request, to keep heavy work off a computer: placement reads no notes). list_machines shows them for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. Another setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. agentLimit (w10894) is how many agents may run on the computer at once: a whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, and stops nobody: a computer over its limit starts nothing until it is under it. ${CI_MEMORY_SETTING} (w10898), holds workers' builds back while a CI job runs there: "8/12" pauses them below 8 GB available and lets one go on when its share of the 4 GB between the marks fits; off never holds them. Default 8/12 on biscuit, off elsewhere; it takes effect at once. With only machine it reads all of them back, the agent limit, the slot count and the marks each beside what the computer really uses, and its folder limit (light agent folders kept on disk), which follows the agent limit.`,
+        `Read or change a computer's work settings (w8509; lothsahn: "you should be able to control all 3 settings ... so you can adjust load on machines dynamically as things change"): noBuildWork (no build or test work at all: only read-only agent work goes there), noLoadTests (no load, stress, soak or CPU-saturation test; timed runs are GPU work, not load tests), noGpuWork (nothing on its GPU: no Unity editor or game-repo work, no game player or pair leg, no player build, no window or capture, no timed run; CPU builds and tests, FFU cargo work and headless agent work still go there), noNewHeavyWork (w11267: no new work that builds or tests FFU or Unity, opens an editor, plays or takes timings; work that needs only an agent slot still starts there, no new build slot is handed out there (FFU slot waiters keep their places in line until it ends, a day at most; past that they are woken to go on without a slot), and it lifts itself at until or when until_request closes. An owner's to set or lift: the dispatcher passes work_id. Use it, never a note on a request, to keep heavy work off a computer: placement reads no notes). list_machines shows them for every computer. A change is kept on the machine record (it survives portal restarts), logged with who and why, and steers new work from the next placement on; it never ends or moves a worker already there. Defaults where nothing is set: LothLaptop noLoadTests and noGpuWork, BEAST noLoadTests. Another setting, ${FFU_SLOT_SETTING} (w10899), is how many FFU build slots the computer may have: 1 to ${FFU_SLOTS_MOST}, default ${FFU_SLOTS_DEFAULT_MAX} everywhere. It takes effect without a restart: lower, no new claim goes above it, and a held slot above it finishes, then the daemon saves unsaved work and removes it; higher, the slots come back by themselves. agentLimit (w10894) is how many agents may run on the computer at once: a whole number from 1 to 64; every agent takes one slot, in a game sandbox, in a light folder or standing. It holds at once for new starts and resumes, needs no restart, and stops nobody: a computer over its limit starts nothing until it is under it. ${CI_MEMORY_SETTING} (w10898), holds workers' builds back while a CI job runs there: "8/12" pauses them below 8 GB available and lets one go on when its share of the 4 GB between the marks fits; off never holds them. Default 8/12 on biscuit, off elsewhere; it takes effect at once. With only machine it reads all of them back, the agent limit, the slot count and the marks each beside what the computer really uses, and its folder limit (light agent folders kept on disk), which follows the agent limit.`,
         {
           machine: z.string(),
           setting: z.enum(MACHINE_SETTINGS).optional().describe('Which setting to change; absent: read them back.'),

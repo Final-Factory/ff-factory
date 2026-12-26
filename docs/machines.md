@@ -2766,9 +2766,22 @@ which reads no notes. While it is on:
   cover two projects, set it in each portal. CI runners are not touched (`ci_runners`).
 - Only a person with the owner role sets or lifts it (`Agents.heavyWorkRight`): through their own orchestrator, or by the
   dispatcher with `work_id`, an open request an owner asked for; the entry records both. The machine record names no owner of its own.
-- No new build slot is handed out there. The portal wakes a worker asleep in the computer's ffu slot line and tells it why and
-  how to go on: push the branch and let CI build and test it, or push and ask for another computer. `blocked_on` with
-  `ffu_slot` is refused the same way. The daemon hears which of this portal's workers are barred (`heavyBar` in
+- No new build slot is handed out there. What happens to the workers waiting asleep in the computer's ffu slot line depends on
+  when the setting ends (w11596, `linePauseEnd` in `shared/workSettings.ts`):
+  - **It has an end** (`until` or `until_request`): the line is kept. Nobody in it is woken, `blocked_on` with `ffu_slot` still
+    joins it, and slots go out in the same order when the setting ends. Each waiting request says "paused: no new slot is
+    handed out on m5 until ..." with the end, after its worker's own words. A waiter that another computer with a free slot
+    may take is offered to the dispatcher at once (`ffuMoveOffers`), not after 20 minutes in line.
+  - **It keeps the line for a day at most**, counted from when it was set, so nobody waits for days unseen. An `until` past that
+    day, with no `until_request`, releases the waiters at once; a setting still on after the day, for example because its request
+    is still open, releases them then. An entry with no end releases them at once too.
+  - **Released** means the portal wakes the worker and tells it why and how to go on: push the branch and let CI build and test
+    it, or push and ask for another computer. `blocked_on` with `ffu_slot` is then refused the same way.
+  - The time a line is paused does not count toward the day after which a slot wait is shown as stuck; two days of waiting in
+    all does. The setting, the waits and the daemon's line are all on disk, so a portal restart changes none of it. On a
+    computer two projects share, only the project that set it waits: its sleepers keep their places and hold no slot back
+    from the other project's workers.
+  The daemon hears which of this portal's workers are barred (`heavyBar` in
   `bench_priorities`, kept in `<root>/no-new-heavy-work.<project>.json`, `machine/heavyBar.ts`), so `ffu-slot take` and a Unity
   batch run are refused a **new** slot with the same words, and the `unity` and `live_view` tools start no new editor. A slot a
   worker holds stays its own, an editor that is up may be restarted, a worker whose editor or run holds a Unity slot may take more, and a session no portal named is refused nothing. An older daemon ignores the field and goes on handing out slots.
@@ -2787,7 +2800,7 @@ which reads no notes. While it is on:
 
 On: `machine_settings {machine: "m5", setting: "noNewHeavyWork", value: "on", why: "...", work_id: "w11226"}`, with
 `until: "2026-12-25T15:00:00Z"` or `until_request: "w11226"` for another end. Tests: `server/w11267NoNewHeavyWork.test.ts`,
-`server/w11267HeavyWorkEnds.test.ts`.
+`server/w11267HeavyWorkEnds.test.ts`, `server/w11596HeavyPauseLine.test.ts`.
 
 The dispatcher and a person's orchestrator change them at runtime with **`machine_settings`** (machine, setting, value
 `on`, `off` or `default`, why): an entry is kept on the machine record (`Machine.workSettings`, saved with the store's
