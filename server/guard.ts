@@ -22,7 +22,8 @@ import { checkGameRepoClone } from './cloneGuard.ts';
 import { checkPrivateFfuTarget } from './ffuTargetGuard.ts';
 import { checkFfuBuildOutsideSlot } from './ffuSlotBuildGuard.ts';
 import { checkFfuSlotGitWrite } from './ffuSlotGitGuard.ts';
-import { heldSlots, readSlotState, slotDir, slotWriteRefusal } from '../machine/ffuSlots.ts';
+import { heldSlots, readSlotState, slotCheckout, slotDir, slotWriteRefusal } from '../machine/ffuSlots.ts';
+import { ffuSlotReadings, withoutRequired } from './ffuSlotLine.ts';
 import { checkTimedAsk, type TimedAskState } from './timedAsk.ts';
 import { checkDetachedBench } from './benchDetachGuard.ts';
 import { checkWinDetachedConsole } from './winDetachedConsoleGuard.ts';
@@ -396,7 +397,7 @@ export function sandboxGuard(opts: {
     }
     if (tool === 'Monitor' && opts.ownerOnlyRepos?.length) {
       const cmd = String(args.command ?? '');
-      const monitorReason = await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ownerOnly: opts.ownerOnlyRepos });
+      const monitorReason = await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ownerOnly: opts.ownerOnlyRepos, ...sessionFfuSlots(opts.workerRoot, opts.session) });
       if (monitorReason) return deny(monitorReason);
     }
     // w10789: every tool that runs a shell command meets the machine's work bars, whichever provider's it is (the Monitor
@@ -412,7 +413,7 @@ export function sandboxGuard(opts: {
       // first: it may ask the portal whether the runner's machine went down (w4136), which is async.
       const flakyRerun = await checkFlakyRerun(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, reader: opts.rerunJobs, drops: opts.machineDrops });
       const reason =
-        (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ...(opts.ownerOnlyRepos?.length ? { ownerOnly: opts.ownerOnlyRepos } : {}), shell: tool })) ??
+        (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ...(opts.ownerOnlyRepos?.length ? { ownerOnly: opts.ownerOnlyRepos, ...sessionFfuSlots(opts.workerRoot, opts.session) } : {}), shell: tool })) ??
         (opts.privacy ? checkPrivacyShell(withoutTextArgs(cmd), { ...opts.privacy, cwd: input.cwd || opts.sandboxPath }) : undefined) ??
         (opts.workerSsh ? checkWorkerSsh(withoutTextArgs(cmd), 0, cmd) : undefined) ??
         (opts.editorRunning?.() ? checkEditorSwitch(cmd, input.cwd || opts.sandboxPath, opts.sandboxPath, opts.env) : undefined) ??
@@ -1260,6 +1261,23 @@ export interface ShellContext {
   ownerOnly?: string[];
   /** w11588: the tool that runs the command. For `ownerOnly`, PowerShell's is read by its own rules (server/powershellPaths.ts). Absent: Bash. */
   shell?: 'Bash' | 'PowerShell';
+  /** w11598: the checkouts `ffu-slot where` or `take` may enter for this session, for `ownerOnly` (server/ffuSlotLine.ts). Absent: the line is not read. */
+  ffuSlots?: (verb: 'where' | 'take') => string[];
+}
+
+/**
+ * w11598: ShellContext.ffuSlots from the machine's slot state. `where` names a slot the session holds. `take` may hand over
+ * any slot on the machine (one it makes new is a clone of ffu, and a slot that changes hands has its git config reset).
+ */
+export function sessionFfuSlots(root: string | undefined, session: string | undefined): Pick<ShellContext, 'ffuSlots'> {
+  if (!root || !session) return {};
+  return {
+    ffuSlots: (verb) => {
+      const st = readSlotState(root);
+      const dirs = (verb === 'where' ? heldSlots(st, session) : st.slots).map((s) => slotCheckout(root, s.id));
+      return verb === 'where' ? dirs : dirs.filter((d) => fs.existsSync(d));
+    },
+  };
 }
 
 /** w6815: one remote branch delete a shell command makes: by `git push` (its remote, in dir) or the GitHub API (its repo). */
@@ -1544,6 +1562,9 @@ const PUSH_AIM = 'The shell returns to your sandbox after every command: to push
 /** w11588: the form the repo guard reads in every shell, for its refusals of a target it could not read. */
 const PLAIN_FORM =
   'The form this check reads: `cd <full path of the clone>; ff-pr merge <N>`, with the path written out as the first command (git and gh the same way). For a repository this worker may change, a retry in this form is the intended route, not a way around this check.';
+/** w11598: the same, for a refused command that names an ffu slot. */
+const FFU_FORM =
+  'The form this check reads for your own ffu slot: `eval "$(ffu-slot where)"; cd "${FFU_DIR:?no ffu slot}" || exit 1; git push origin HEAD` (ff-pr and gh the same way), as the first lines of the command, exactly as written, with nothing else that sets FFU_DIR, and only while you hold a slot (`ffu-slot where` shows it). Or write the path out: `cd <the FFU_DIR it prints>; git push origin HEAD`. For a repository this worker may change, a retry in this form is the intended route, not a way around this check.';
 /** The same, for a `gh api` endpoint. */
 const API_FORM =
   'The form this check reads: `gh api "repos/<owner>/<repo>/<path>"` with the owner and repository written out. A variable may stand later in the path of a read (in double quotes in Bash) and nowhere else in the call; write out the whole path of a write. For a repository this worker may change, a retry in this form is the intended route, not a way around this check.';
@@ -2285,6 +2306,19 @@ export const RUNTIME_DIR_IN_TEMP = (v: string) =>
   `Pointing XDG_RUNTIME_DIR at a temp folder (${v}) is blocked (w5285): a desktop session started there (dbus-run-session, gnome-shell, a GTK app) has gvfsd-fuse and the document portal mount FUSE file systems inside it (<dir>/gvfs, <dir>/doc), which outlive their daemons and stop clean-up from deleting the folder. Keep XDG_RUNTIME_DIR at /run/user/$(id -u). For a private headless desktop run the ff-agents editor-ops scripts/private_desktop.sh, which keeps the real runtime folder and turns those mounts off; \`ff-leftovers end\` ends it and unmounts what is left.`;
 
 export function checkShell(command: string, ctx?: ShellContext): string | undefined {
+  if (ctx?.shell === 'PowerShell') return checkShellText(command, ctx);
+  // w11598: `eval "$(ffu-slot where)"; cd "${FFU_DIR:?}"` is read once for each way it can end, and any refusal refuses.
+  const readings = (ctx?.ownerOnly?.length ? ffuSlotReadings(command, ctx.ffuSlots, ctx.env) : undefined) ?? [command];
+  let refused: string | undefined;
+  for (const text of readings) {
+    if (ctx?.deletes) ctx.deletes.length = 0; // one audit line for a delete, not one per reading
+    refused = checkShellText(withoutRequired(text), ctx);
+    if (refused) break;
+  }
+  return refused && /\bFFU_DIR\b|\bffu-slot\b/.test(command) ? refused.replace(PLAIN_FORM, () => FFU_FORM) : refused;
+}
+
+function checkShellText(command: string, ctx?: ShellContext): string | undefined {
   // w8934: a worker that may not change an owner-only repo is read strictly first (ownerOnlyStrict).
   if (ctx?.ownerOnly?.length && ctx.shell === 'PowerShell') {
     // w11588: PowerShell's by its own rules, twice, and either reading refuses: with backslashes dropped and backticks as
