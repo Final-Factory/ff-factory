@@ -27,6 +27,16 @@ export const ROUTE_REPLY_MAX = 6000;
 export const ROUTE_FOLLOWUP_WINDOW_MS = 30 * 60_000;
 /** w10807: max async follow-up turns delivered per route id. */
 export const ROUTE_FOLLOWUP_MAX = 5;
+/** w11599: how long a routed message is still watched, more slowly, after "no reply yet" and after its thread closed. */
+export const ROUTE_LATE_MS = 12 * 60 * 60_000;
+/** w11599: how often a first reply that is late is looked for, and a closed thread's. */
+export const ROUTE_LATE_POLL_MS = 60_000;
+export const ROUTE_CLOSED_POLL_MS = 5 * 60_000;
+/** w11599: closed threads still watched per chat and project, and how many follow-ups one thread sends at most (a loop's end). */
+export const ROUTE_CLOSED_MAX = 20;
+export const ROUTE_THREAD_MAX = 20;
+/** w11599: how many transcript lines are searched for a routed message that is no longer in the usual tail. */
+export const ROUTE_WIDE_TAIL = 5000;
 
 export interface RouteBody {
   id: string;
@@ -166,6 +176,33 @@ export function routeReplyBody(events: readonly TranscriptEvent[], b: Pick<Route
   const reply = routeReplyTo(events, b.id);
   const seq = reply.done ? routeReplySeq(events, b.id) : undefined;
   return seq !== undefined ? { ...reply, seq } : reply;
+}
+
+/**
+ * `routeReplyBody` over the transcript's last `lines` events (w11599). A long turn pushes the routed message out of them
+ * before it ends: once a turn ended in them, its first reply is looked for further back. `gone`: ids not found there
+ * either, so that they are not searched for again at every poll.
+ */
+export function routeReplyRead(
+  read: (lines: number) => readonly TranscriptEvent[],
+  lines: number,
+  b: Pick<RouteBody, 'id' | 'afterSeq'>,
+  gone: Set<string>,
+): AskReply & { seq?: number } {
+  const tail = read(lines);
+  const body = routeReplyBody(tail, b);
+  if (b.afterSeq !== undefined) return body;
+  if (!body.missing) {
+    gone.delete(b.id);
+    return body;
+  }
+  if (gone.has(b.id) || !tail.some((e) => e.kind === 'result')) return body;
+  const wide = routeReplyBody(read(ROUTE_WIDE_TAIL), b);
+  if (wide.missing) {
+    if (gone.size >= 1000) gone.clear();
+    gone.add(b.id);
+  }
+  return wide;
 }
 
 /**

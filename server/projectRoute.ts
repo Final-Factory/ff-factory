@@ -5,16 +5,22 @@
 // reply polls to disk so they survive hub restarts/deploys, attach harness-signed `personWords` proof for verified
 // human-originated hops, poll for its initial reply and async follow-up turns referencing `id`, and hand them back.
 // One turn of the target orchestrator often answers several routed messages: everything open between one asker and one
-// project (a lane) is read together, and the turn is handed back once, naming every id it answers (w11599).
+// project (a lane) is read together, and the turn is handed back once, naming every id it answers (w11599). A first reply
+// that takes longer than the wait, and a turn that names only closed threads, still arrive for ROUTE_LATE_MS, read slowly.
 
 import crypto from 'node:crypto';
 import path from 'node:path';
 import type { AskReply } from '../shared/projectAsk.ts';
 import type { PersonWordsProof } from '../shared/masterMessage.ts';
 import {
+  ROUTE_CLOSED_MAX,
+  ROUTE_CLOSED_POLL_MS,
   ROUTE_FOLLOWUP_MAX,
   ROUTE_FOLLOWUP_WINDOW_MS,
+  ROUTE_LATE_MS,
+  ROUTE_LATE_POLL_MS,
   ROUTE_POLL_MS,
+  ROUTE_THREAD_MAX,
   ROUTE_WAIT_MS,
   routeNoAnswer,
   routeReplyLine,
@@ -58,6 +64,10 @@ export interface PendingProjectRoute {
   deliveredSeq?: number;
   followUpUntil?: number;
   followUpCount?: number;
+  /** w11599: "no reply yet" was said at `until`; its reply is still watched for, and it no longer counts as in flight. */
+  late?: boolean;
+  /** w11599: the thread closed then. Only a turn whose own text names it, and that answers no open one, is still handed back. */
+  closedAt?: number;
 }
 
 /** w11599: a reply already handed to an asker, so that a copy of it (another id's, or after a restart) is known. */
@@ -84,8 +94,8 @@ interface FoundTurn {
   text: string;
 }
 
-/** How long, and how many, handed replies are remembered: longer than a thread stays open (its wait and its follow-ups). */
-const HANDED_KEEP_MS = 2 * 60 * 60_000;
+/** How long, and how many, handed replies are remembered: longer than a late or closed thread is watched. */
+const HANDED_KEEP_MS = ROUTE_LATE_MS + 2 * 60 * 60_000;
 const HANDED_MAX = 60;
 
 const laneOf = (q: PendingProjectRoute) => JSON.stringify([q.askerSession, q.username, q.project.id, q.local]);
@@ -123,6 +133,8 @@ export class ProjectRoutes {
   private readonly active = new Map<string, PendingProjectRoute>();
   /** Lanes with a poll scheduled or running (w11599). */
   private readonly polling = new Set<string>();
+  /** When a late or closed thread is read next; none: at the lane's next step. */
+  private readonly readAt = new Map<string, number>();
   private handed: HandedReply[] = [];
   private readonly d: ProjectRouteDeps;
   private readonly file?: string;
@@ -154,7 +166,7 @@ export class ProjectRoutes {
         for (const entry of saved.active) {
           if (!entry || typeof entry.id !== 'string' || typeof entry.askerSession !== 'string') continue;
           this.active.set(entry.id, entry);
-          if (entry.deliveredSeq === undefined) {
+          if (entry.deliveredSeq === undefined && !entry.late) {
             this.inFlight.set(entry.askerSession, (this.inFlight.get(entry.askerSession) ?? 0) + 1);
           }
           this.d.log?.(`w10807: resumed ProjectRoutes poll for ${entry.id} (${entry.project.id}${entry.deliveredSeq !== undefined ? ', follow-up watch' : ''})`);
@@ -334,9 +346,9 @@ export class ProjectRoutes {
     // w11553: routed in-process before its project moved to a cell. What the old chat here says is no answer of that project.
     if (first.local && !this.d.tabs(first.username).some((t) => t.id === first.project.id && t.builtIn)) {
       for (const q of open) {
-        this.active.delete(q.id);
+        this.drop(q);
         if (q.deliveredSeq !== undefined) continue;
-        this.decInFlight(q.askerSession);
+        if (!q.late) this.decInFlight(q.askerSession);
         this.d.send(q.askerSession, routeReplyLine({ id: q.id, project: q.project.name, problem: `${q.project.name} moved to its own portal after this was routed, so its orchestrator there never got it. Route it again if it still matters.` }));
       }
       this.save();
@@ -345,12 +357,15 @@ export class ProjectRoutes {
 
     // Read until a whole pass finds nothing new: a turn that ends during a pass is then found for every id it answers.
     const found: FoundTurn[] = [];
+    const slow = (q: PendingProjectRoute) => q.late || q.closedAt !== undefined;
+    let due = open.filter((q) => !slow(q) || this.now() >= (this.readAt.get(q.id) ?? 0));
+    if (!due.length) return;
     const cursor = new Map(open.map((q) => [q.id, q.deliveredSeq]));
     const answered = new Set<string>();
     const soFar = new Map<string, string>();
     const settled = new Set<string>();
     for (let pass = 0; pass <= ROUTE_FOLLOWUP_MAX; pass++) {
-      const asked = open.filter((q) => !settled.has(q.id));
+      const asked = due.filter((q) => !settled.has(q.id));
       const got = await Promise.all(asked.map((q) => this.read(q, cursor.get(q.id))));
       let any = false;
       asked.forEach((q, i) => {
@@ -368,6 +383,7 @@ export class ProjectRoutes {
         else settled.add(q.id);
       });
       if (!any) break;
+      due = open; // a turn ended: what it says to the slowly read ones belongs in the same line
     }
 
     // One turn, one group: by its `result` event, or by its words when the cell names none.
@@ -383,19 +399,28 @@ export class ProjectRoutes {
     let changed = found.length > 0;
     for (const q of open) {
       const seq = cursor.get(q.id);
+      if (due.includes(q)) this.readAt.set(q.id, now + (q.closedAt !== undefined ? ROUTE_CLOSED_POLL_MS : ROUTE_LATE_POLL_MS));
       if (q.deliveredSeq === undefined && (seq !== undefined || settled.has(q.id))) {
-        this.decInFlight(q.askerSession);
+        if (!q.late) this.decInFlight(q.askerSession);
+        q.late = undefined;
         q.followUpUntil = now + ROUTE_FOLLOWUP_WINDOW_MS;
         q.followUpCount ??= 0;
       }
       q.deliveredSeq = seq;
       if (settled.has(q.id)) {
-        this.active.delete(q.id);
+        this.drop(q);
       } else if (seq === undefined) {
         if (now < q.until) continue;
-        this.d.log?.(`w9008: route_to_project ${q.id}: no reply from ${q.project.id} in time`);
+        if (q.late) {
+          if (!this.over(now, q.until + ROUTE_LATE_MS, answered.has(q.id))) continue;
+          this.d.log?.(`w11599: route_to_project ${q.id}: no reply from ${q.project.id} in ${ROUTE_LATE_MS / 3_600_000} hours; no longer watched`);
+          this.drop(q);
+          changed = true;
+          continue;
+        }
+        this.d.log?.(`w9008: route_to_project ${q.id}: no reply from ${q.project.id} in time; still watched`);
         this.decInFlight(q.askerSession);
-        this.active.delete(q.id);
+        q.late = true;
         changed = true;
         const text = soFar.get(q.id);
         this.d.send(
@@ -403,20 +428,37 @@ export class ProjectRoutes {
           routeReplyLine({
             id: q.id,
             project: q.project.name,
-            problem: `Its orchestrator did not finish a turn on it in ${Math.round(ROUTE_WAIT_MS / 60_000)} minutes${text ? `; what it had said so far: ${text.slice(0, 600)}` : ''}.`,
+            problem: `Its orchestrator did not finish a turn on it in ${Math.round(ROUTE_WAIT_MS / 60_000)} minutes${text ? `; what it had said so far: ${text.slice(0, 600)}` : ''}. This is said once. The reply still comes here by itself if that turn ends within ${ROUTE_LATE_MS / 3_600_000} hours: do not send the message again.`,
           }),
         );
       } else {
-        // Closed after its window was read to the end, so what came while the hub or the cell was down still arrives; a cell
-        // that stays down holds it open for one more wait.
-        const until = q.followUpUntil ?? 0;
-        const over = now >= until && (answered.has(q.id) || now >= until + ROUTE_WAIT_MS);
-        if (!over && (q.followUpCount ?? 0) < ROUTE_FOLLOWUP_MAX) continue;
-        this.active.delete(q.id);
+        const sent = q.followUpCount ?? 0;
+        if (q.closedAt === undefined) {
+          if (!this.over(now, q.followUpUntil ?? 0, answered.has(q.id)) && sent < ROUTE_FOLLOWUP_MAX) continue;
+          q.closedAt = now;
+          this.readAt.set(q.id, now + ROUTE_CLOSED_POLL_MS);
+        } else if (this.over(now, q.closedAt + ROUTE_LATE_MS, answered.has(q.id)) || sent >= ROUTE_THREAD_MAX) {
+          this.drop(q);
+        } else continue;
         changed = true;
       }
     }
+    const closed = this.laneEntries(lane).filter((q) => q.closedAt !== undefined);
+    for (const q of closed.sort((a, b) => a.closedAt! - b.closedAt!).slice(0, -ROUTE_CLOSED_MAX)) this.drop(q);
     if (changed) this.save();
+  }
+
+  /**
+   * Whether a watch until `until` ends now: only once it was read to its end, so what came while the hub or the cell was
+   * down still arrives; a cell that stays down holds it for one more wait.
+   */
+  private over(now: number, until: number, answered: boolean): boolean {
+    return now >= until && (answered || now >= until + ROUTE_WAIT_MS);
+  }
+
+  private drop(q: PendingProjectRoute): void {
+    this.active.delete(q.id);
+    this.readAt.delete(q.id);
   }
 
   /** Hand one turn back: once, under the newest routed message it answers, naming the others. */
@@ -438,7 +480,10 @@ export class ProjectRoutes {
     const newestFirst = [...this.active.keys()].reverse();
     const byAge = (a: FoundTurn, b: FoundTurn) => newestFirst.indexOf(a.q.id) - newestFirst.indexOf(b.q.id);
     const replies = turn.filter((f) => f.initial).sort(byAge);
-    const followUps = turn.filter((f) => !f.initial).sort(byAge);
+    const open = turn.filter((f) => !f.initial && f.q.closedAt === undefined).sort(byAge);
+    // A closed thread collects nothing: it only carries a turn that names it itself and that no open one gets.
+    const closed = replies.length || open.length ? [] : turn.filter((f) => f.q.closedAt !== undefined && text.includes(f.q.id)).sort(byAge);
+    const followUps = [...open, ...closed];
     const seq = turn[0]!.seq;
     const { project, askerSession } = turn[0]!.q;
     const empty = routeNoAnswer(text);
