@@ -166,6 +166,7 @@ on:
       - 'server/remoteGuard.ts'
       - 'server/republish.test.ts'
       - 'server/safeGit.ts'
+      - 'server/fenceGuard.ts'
       - 'server/fencedFiles.ts'
       - 'server/saveWork.ts'
       - 'server/switchBranch.ts'
