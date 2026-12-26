@@ -1,0 +1,1 @@
+- `fff-migrate-h4` and its test keep their temporary files under `TMPDIR` on macOS too (w11547).

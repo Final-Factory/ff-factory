@@ -760,8 +760,8 @@ export interface DaemonConfig {
   testReposAsideMode?: 'off' | 'warn' | 'on';
   /**
    * w11194: daemon.json `closedTempPackMode`, every OS: what a clean-up pass does with what is left of a closed worker's temp folder
-   * that no other rule could save or remove for two days (machine/closedTempPack.ts). on: save it as one checked archive in
-   * <root>/backups/closed-temp, kept for good, then remove the folder; warn (the default): only log it; off: neither. Takes effect at the next start.
+   * that no other rule could save or remove for two days (machine/closedTempPack.ts). on (the default): save it as one checked archive in
+   * <root>/backups/closed-temp, kept for good, then remove the folder; warn: only log it; off: neither. Takes effect at the next start.
    */
   closedTempPackMode?: 'off' | 'warn' | 'on';
   /**
@@ -4392,7 +4392,8 @@ export class Daemon {
     const mode = closedTempPackMode(this.cfg.closedTempPackMode);
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
     const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
-    const act = mode === 'on' && !dryRun;
+    // w11545: stale output on dry-run keeps every worker's folder; `guard` says so of each.
+    const act = mode === 'on' && !dryRun && !this.workerTempsKept();
     const done = await packClosedTemp({
       root,
       tempRoots: this.agentTempRoots(),

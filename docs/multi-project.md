@@ -639,6 +639,9 @@ the project archived at the hub.
   stopped. It gives it the cap `memory-for` works out (or the one asked for, within what the VM can spare), clears systemd's
   failed state and the watchdog's count, starts it and waits for `/api/health`. Port, name, config, key and data stay; nothing
   is repaired. A start request older than 15 minutes is refused.
+  An owner can also click **Start** on the stopped project's page (`POST /api/projects/<id>/start`): the hub writes the same
+  request, with the computed cap. It takes only the owner's own signed-in click (`auth.ownClickRefusal`; `portal_action` is
+  refused), only for a cell on this server that does not answer, and never replaces a request root has not finished.
 - **Its agents (no fallback).** `create` makes the cell's agents' account `fff-<id>-agent` (nologin, its own group,
   never sharing a uid or group with `fff`, `fff-<id>` or `fff-agent`), its folder `/srv/fff-cell-agents/<id>` (the
   agents' working folder and home, 0700) and three units in `/etc/systemd/system`: `fff-<id>-agent.socket`
