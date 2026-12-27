@@ -232,7 +232,13 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   start: { allowed: [], changes: [''] },
   'tailscale-join': { allowed: [], changes: [''] },
   'gh-login': { allowed: [], changes: [''] },
-  'base-clone': { allowed: [], changes: [''] },
+  // w11649: is anything in the main portal's clone of the game repo only there (check), and its removal once a person said so.
+  'base-clone': {
+    allowed: ['check'],
+    changes: ['', 'save', 'remove', 'restore'],
+    ops: ['save', 'remove', 'restore'],
+    grant: 'check reads only and prints a plan ID; save and remove take --plan ID --by ben|lothsahn, restore --by ben|lothsahn: only once that person said to, on a request',
+  },
   backup: { allowed: [], changes: [''] },
   'backup-config': { allowed: [], changes: [''] },
   // The restore drill (w5529): fetch sends a whole encrypted backup to stdout, drill unpacks one as root and writes its result.
@@ -263,7 +269,7 @@ function confSetProblem(key: string | undefined, value: string | undefined): str
 }
 
 /** The commands whose first word after them is a form: the guard checks that word (fff-ops-priv checks every word). */
-const FFFCTL_FORM_WORD = ['vault', 'machine-credential', 'migrate', 'migrate-h4', 'apikey', 'scrub-secrets', 'user', 'cell'];
+const FFFCTL_FORM_WORD = ['vault', 'machine-credential', 'migrate', 'migrate-h4', 'apikey', 'scrub-secrets', 'user', 'cell', 'base-clone'];
 
 /** scp's and sftp's options that take a value (OpenSSH's getopt strings). */
 const COPY_VALUE_OPTS = { scp: 'cDFiJloPSX', sftp: 'BbcDFiJloPRSX' };
@@ -790,6 +796,7 @@ What you have:
 - \`fffctl config\` / \`--check\`: read portal config.json (no secrets); changing settings is not yours.
 - \`fffctl conf [get <KEY> | set <KEY> <VALUE>]\`: read/set /etc/fff/fff.conf (only when Lothsahn or Ben asks; credentials, repo URLs, VM layout and OPS_* fences are refused; never type secrets).
 - \`fffctl agy-cap [--percent N] [--json]\`: read-only weekly Gemini cap status per Antigravity sign-in.
+- \`fffctl base-clone check\` (w11649): read-only; does the main portal's clone of the game repo hold anything that is not on GitHub, and may it go. \`save\` and \`remove\` (\`--plan ID --by ben|lothsahn\`) and \`restore --by\` change it: only when that person said so on a request, and \`remove\` only with the plan of a check you just read.
 - \`fffctl disk-usage\` (w2267): where the VM's disk went (read-only; takes a few minutes on a full disk).
 - \`fffctl approvals --since YYYY-MM-DD --split YYYY-MM-DD\` (w1097): the permission prompts a person answered, as counts only (read-only).
 - \`fffctl status|state|units [--check]|vault list [--names]|vault help|machine-credential list|migrate --help|logs [N]|logs migrate-h4 [N]|credential list\`: read-only portal checks. \`fffctl credential issue <machine id> --to <ssh target>\`: writes a new machine credential directly to a remote file (drops running daemon within 20 s; issue only for (re)installs, then pass \`--credential-file\`/\`-CredentialFile\` and delete the file).

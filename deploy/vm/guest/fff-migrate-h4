@@ -409,6 +409,10 @@ preflight_checks() {
   else
     check_pass "hub not split yet"
   fi
+  # The split copies the hub's clone of the game repo into the cell (h4FinalFactoryCell.ts); w11649 removed it on purpose.
+  if [ -e "$DATA/base-clone-none.json" ] && [ ! -e "$FFF_ROOT/base/.git" ]; then
+    check_fail "the hub has no clone of the game repo to give the cell: fffctl base-clone restore --by ben|lothsahn first"
+  fi
   # The hub's secret for the cell: an earlier try's is reused (idempotent); fff-cell copy_secret refuses anything else.
   sec=$FFF_ROOT/secrets/cells/$FF_CELL_ID
   if [ -L "$sec" ]; then
