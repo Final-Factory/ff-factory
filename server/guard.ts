@@ -21,7 +21,7 @@ import type { ShellBars } from '../shared/workSettings.ts';
 import { checkGameRepoClone } from './cloneGuard.ts';
 import { checkPrivateFfuTarget } from './ffuTargetGuard.ts';
 import { checkFfuBuildOutsideSlot } from './ffuSlotBuildGuard.ts';
-import { checkFfuSlotGitWrite } from './ffuSlotGitGuard.ts';
+import { checkFfuSlotGitWrite, fullPath, ownRescueBranch } from './ffuSlotGitGuard.ts';
 import { heldSlots, readSlotState, slotCheckout, slotDir, slotWriteRefusal } from '../machine/ffuSlots.ts';
 import { ffuSlotReadings, withoutRequired } from './ffuSlotLine.ts';
 import { checkTimedAsk, type TimedAskState } from './timedAsk.ts';
@@ -32,7 +32,8 @@ import { checkFlakyRerun, type MachineDropReader, type RerunReader } from './rer
 import { checkSearchTool, checkWholeDiskSearch, type WholeDiskContext } from './wholeDiskSearch.ts';
 import { checkPrivacyRead, checkPrivacyShell, type PrivacyContext } from './privacyGuard.ts';
 import { checkWorkerSsh } from './workerSsh.ts';
-import { judgeBranchDelete } from './protectedBranches.ts';
+import { isSafetyCopy, judgeBranchDelete } from './protectedBranches.ts';
+import { withLiteralVars } from './shellLiterals.ts';
 import os from 'node:os';
 import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
@@ -162,6 +163,8 @@ export function sandboxGuard(opts: {
    * or "warn", the recovery switch) only warns. A walk that runs out of budget warns either way.
    */
   junctionRmEnforce?: boolean;
+  /** w11653: whether a rescue branch's commits are on another pushed branch. Default: rescueKept. */
+  rescueProof?: (dir: string, url: string, branch: string) => Promise<RescueProof>;
   /** w6815: reads the sha a remote branch points at for the delete's audit line. Default: branchSha (git ls-remote). */
   branchSha?: (url: string, branch: string, env?: Record<string, string | undefined>) => Promise<string | undefined>;
   /** w6815: reads which of some refs a remote has (a plain-name push delete must be a branch, not a tag). Default: lsRemoteRefs. */
@@ -279,9 +282,12 @@ export function sandboxGuard(opts: {
   let pinned = false;
   const daemon = opts.daemonReads ? { ...opts.daemonReads, ...(opts.home ? { home: opts.home } : {}), ...(opts.platform ? { platform: opts.platform } : {}) } : undefined;
 
-  const deny = (reason: string) => ({
-    hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: reason },
-  });
+  const deny = (reason: string) => {
+    // w11653: one line per refusal of these kinds, so they can be counted from the log. Never the command: it may hold a secret.
+    const kind = refusalKind(reason);
+    if (kind) log(`w11653 guard refusal [${kind}] session ${opts.session ?? '-'}`);
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: reason } };
+  };
   const timing = (tool: string, args: Record<string, unknown>, cwd: string) =>
     opts.timingHold
       ? checkTiming(tool, args, { project: opts.sandboxPath, cwd, env: opts.env, root: opts.workerRoot, session: opts.session, sandbox: opts.sandboxId, host: opts.host, ownHold: opts.timingHold })
@@ -398,7 +404,7 @@ export function sandboxGuard(opts: {
     }
     if (tool === 'Monitor' && opts.ownerOnlyRepos?.length) {
       const cmd = String(args.command ?? '');
-      const monitorReason = await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ownerOnly: opts.ownerOnlyRepos, ...sessionFfuSlots(opts.workerRoot, opts.session) });
+      const monitorReason = await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ownerOnly: opts.ownerOnlyRepos, ...sessionFfuSlots(opts.workerRoot, opts.session), noRepo: inNoRepository, session: opts.session, rescueProof: opts.rescueProof ?? ((dir, url, branch) => rescueKept(dir, url, branch, opts.env)) });
       if (monitorReason) return deny(monitorReason);
     }
     // w10789: every tool that runs a shell command meets the machine's work bars, whichever provider's it is (the Monitor
@@ -414,7 +420,7 @@ export function sandboxGuard(opts: {
       // first: it may ask the portal whether the runner's machine went down (w4136), which is async.
       const flakyRerun = await checkFlakyRerun(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, reader: opts.rerunJobs, drops: opts.machineDrops });
       const reason =
-        (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ...(opts.ownerOnlyRepos?.length ? { ownerOnly: opts.ownerOnlyRepos, ...sessionFfuSlots(opts.workerRoot, opts.session) } : {}), shell: tool })) ??
+        (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ...(opts.ownerOnlyRepos?.length ? { ownerOnly: opts.ownerOnlyRepos, ...sessionFfuSlots(opts.workerRoot, opts.session), noRepo: inNoRepository } : {}), session: opts.session, rescueProof: opts.rescueProof ?? ((dir, url, branch) => rescueKept(dir, url, branch, opts.env)), shell: tool })) ??
         (opts.privacy ? checkPrivacyShell(withoutTextArgs(cmd), { ...opts.privacy, cwd: input.cwd || opts.sandboxPath }) : undefined) ??
         (opts.workerSsh ? checkWorkerSsh(withoutTextArgs(cmd), 0, cmd) : undefined) ??
         (opts.editorRunning?.() ? checkEditorSwitch(cmd, input.cwd || opts.sandboxPath, opts.sandboxPath, opts.env) : undefined) ??
@@ -1262,6 +1268,16 @@ export interface ShellContext {
   ownerOnly?: string[];
   /** w11588: the tool that runs the command. For `ownerOnly`, PowerShell's is read by its own rules (server/powershellPaths.ts). Absent: Bash. */
   shell?: 'Bash' | 'PowerShell';
+  /** w11653: the worker's session id, for its own rescue branches. */
+  session?: string;
+  /** w11653: the command as the tool was given it, set by checkShell. */
+  whole?: string;
+  /** w11653: the OS whose paths a rescue branch's delete may name. Default: this process's. */
+  platform?: NodeJS.Platform;
+  /** w11653: whether a rescue branch's commits are on another pushed branch (rescueKept). Absent: its delete is refused. */
+  rescueProof?: (dir: string, url: string, branch: string) => Maybe<RescueProof>;
+  /** w11653: whether a folder is in no git repository (inNoRepository). Absent: not known. */
+  noRepo?: (dir: string) => boolean;
   /** w11598: the checkouts `ffu-slot where` or `take` may enter for this session, for `ownerOnly` (server/ffuSlotLine.ts). Absent: the line is not read. */
   ffuSlots?: (verb: 'where' | 'take') => string[];
 }
@@ -1279,6 +1295,76 @@ export function sessionFfuSlots(root: string | undefined, session: string | unde
       return verb === 'where' ? dirs : dirs.filter((d) => fs.existsSync(d));
     },
   };
+}
+
+/** w11653: whether `dir` is a folder with no repository in it or above it, so git, gh and ff-pr find none from there. */
+export function inNoRepository(dir: string): boolean {
+  try {
+    const p = /^\/[a-zA-Z]\//.test(dir) && process.platform === 'win32' ? `${dir[1]}:${dir.slice(2)}` : dir;
+    if (!path.isAbsolute(p)) return false;
+    const starts = [path.resolve(p), fs.realpathSync(p)];
+    for (const start of starts)
+      for (let d = start; ; d = path.dirname(d)) {
+        // `.git` is a clone's or a worktree's; HEAD beside objects is a bare repository.
+        if (fs.existsSync(path.join(d, '.git')) || (fs.existsSync(path.join(d, 'HEAD')) && fs.existsSync(path.join(d, 'objects')))) return false;
+        if (path.dirname(d) === d) break;
+      }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** w11653: the branch that keeps a rescue branch's commits, or why none is known to. */
+export type RescueProof = { sha: string; on: string } | { why: string };
+
+/**
+ * w11653: whether the commit a rescue branch points at on the remote is also on another branch there that is not a safety copy
+ * itself. The remote's branches are read now (git ls-remote, no GitHub API call); containment is read from this clone's
+ * tracking refs, and only a ref that still stands where the remote's branch does counts. Anything unread is no proof.
+ */
+export async function rescueKept(dir: string, url: string, branch: string, env?: Record<string, string | undefined>): Promise<RescueProof> {
+  const run = (args: string[]) => gitOffThread(['-c', 'core.commitGraph=false', ...args], { cwd: dir, bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 10_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_GRAFT_FILE: os.devNull, GIT_NO_REPLACE_OBJECTS: '1' } });
+  try {
+    // A second push address, or one that is not where the branches are read from, would delete where nothing was proved.
+    const [push, fetch] = [await run(['remote', 'get-url', '--push', '--all', 'origin']), await run(['remote', 'get-url', '--all', 'origin'])].map((r) => (r.code === 0 ? (r.stdout ?? '').split(/\r?\n/).filter(Boolean) : []));
+    if (push.length !== 1 || fetch.length !== 1 || push[0] !== fetch[0] || push[0] !== url) return { why: 'origin does not read from and push to one and the same address here' };
+    // By its name, as the push will: git may read a written-out address as another remote's name, or rewrite it once more.
+    const heads = await run(['ls-remote', 'origin', 'refs/heads/*']);
+    if (heads.code !== 0) return { why: 'the remote could not be read' };
+    const live = new Map([...(heads.stdout ?? '').matchAll(/^([0-9a-f]{40})\s+refs\/heads\/(\S+)$/gm)].map((m) => [m[2], m[1]] as const));
+    const sha = live.get(branch);
+    if (!sha) return { why: 'the remote has no branch of that name' };
+    const refs = await run(['for-each-ref', `--contains=${sha}`, '--format=%(objectname) %(refname)', 'refs/remotes/origin/']);
+    if (refs.code !== 0) return { why: `this clone does not have its commit ${sha.slice(0, 8)}` };
+    for (const m of (refs.stdout ?? '').matchAll(/^([0-9a-f]{40}) refs\/remotes\/[^/\s]+\/(\S+)$/gm)) {
+      if (m[2] !== branch && live.get(m[2]) === m[1] && !isSafetyCopy(m[2]) && !/^(?:rescue|backup|ff-backup|ff-saved)/i.test(m[2])) return { sha, on: m[2] };
+    }
+    return { why: `no other pushed branch this clone knows as it stands on the remote contains its commit ${sha.slice(0, 8)} (a squash, a rebase or a cherry-pick makes new commits, which do not count)` };
+  } catch {
+    return { why: 'git could not be run' };
+  }
+}
+
+/**
+ * The whole of a command that deletes one rescue branch. Nothing may stand beside it: another command could move the branch
+ * the proof rests on, or change where the push goes, between the proof (read before the command runs) and the delete.
+ */
+const rescueDelete = (platform?: NodeJS.Platform) => new RegExp(String.raw`^\s*(?:cd[ \t]+${fullPath(platform)}[ \t]*&&[ \t]*)?git[ \t]+(?:-C[ \t]+${fullPath(platform)}[ \t]+)?push[ \t]+origin[ \t]+--delete[ \t]+(?:refs/heads/)?(rescue/[\w./-]+)\s*$`);
+
+/** w11653: a delete of the session's own rescue branch: what the proof says, or undefined for any other delete. */
+function ownRescueDelete(ctx: ShellContext | undefined, deleted: string, dir: string | undefined): { sha: string } | { refused: string } | undefined {
+  const branch = deleted.replace(/^refs\/heads\//, '');
+  if (!isSafetyCopy(branch)) return undefined;
+  const form = `A worker may delete its own rescue branch once its commits are on another pushed branch, and only so: \`git fetch origin\` as a command of its own first (the proof is read before a command runs), then \`git push origin --delete refs/heads/rescue/<name with your session id${ctx?.session ? ` ${ctx.session}` : ''}>\` as the whole command, with at most \`cd <full path> &&\` before it or \`git -C <full path>\` (forward slashes, no space and no \`..\`, on Windows from the drive: \`F:/...\`) (w11653). Otherwise leave it: it costs nothing.`;
+  if (!ownRescueBranch(branch, ctx?.session)) return { refused: form };
+  const pointed = Object.entries({ ...process.env, ...ctx?.env }).some(([k, v]) => /^GIT_(?:DIR|WORK_TREE|COMMON_DIR)$/i.test(k) && v);
+  if (pointed || rescueDelete(ctx?.platform).exec(ctx?.whole ?? '')?.[1] !== branch) return { refused: form };
+  const url = dir && ctx ? now(ctx.remotes(dir))?.get('origin') : undefined;
+  if (!dir || !url || !ctx?.rescueProof) return { refused: `The remote could not be read from here. ${form}` };
+  const proof = now(ctx.rescueProof(dir, url, branch));
+  if (!proof) return { refused: `Not deleted: there is no proof. ${form}` };
+  return 'why' in proof ? { refused: `Not deleted: ${proof.why}. ${form}` } : { sha: proof.sha };
 }
 
 /** w6815: one remote branch delete a shell command makes: by `git push` (its remote, in dir) or the GitHub API (its repo). */
@@ -1456,6 +1542,7 @@ export async function checkShellAsync(command: string, ctx?: ShellContext): Prom
     ...ctx,
     remotes: settled(ctx.remotes, seen, 'remotes'),
     ...(ctx.remoteRefs ? { remoteRefs: settled(ctx.remoteRefs, seen, 'remoteRefs') } : {}),
+    ...(ctx.rescueProof ? { rescueProof: settled(ctx.rescueProof, seen, 'rescueProof') } : {}),
     ...(ctx.prBase ? { prBase: settled(ctx.prBase, seen, 'prBase') } : {}),
     ...(ctx.evidence ? { evidence: settled(ctx.evidence, seen, 'evidence') } : {}),
     ...(pub ? { publicIdentity: { ...pub, pushedEmails: settled(pub.pushedEmails ?? gitPushedEmails, seen, 'emails'), isPublic: settled(pub.isPublic ?? ((k: string) => repoIsPublic(k)), seen, 'public') } } : {}),
@@ -1568,7 +1655,7 @@ const FFU_FORM =
   'The form this check reads for your own ffu slot: `eval "$(ffu-slot where)"; cd "${FFU_DIR:?no ffu slot}" || exit 1; git push origin HEAD` (ff-pr and gh the same way), as the first lines of the command, exactly as written, with nothing else that sets FFU_DIR, and only while you hold a slot (`ffu-slot where` shows it). Or write the path out: `cd <the FFU_DIR it prints>; git push origin HEAD`. For a repository this worker may change, a retry in this form is the intended route, not a way around this check.';
 /** The same, for a `gh api` endpoint. */
 const API_FORM =
-  'The form this check reads: `gh api "repos/<owner>/<repo>/<path>"` with the owner and repository written out. A variable may stand later in the path of a read (in double quotes in Bash) and nowhere else in the call; write out the whole path of a write. For a repository this worker may change, a retry in this form is the intended route, not a way around this check.';
+  'The form this check reads: `gh api "repos/<owner>/<repo>/<path>"` with the owner and repository written out. A variable may stand later in the path of a read (in double quotes in Bash) and nowhere else in the call; write out the whole path of a write. A header goes in as text, `gh api -H "Accept: <type>" "repos/<owner>/<repo>/<path>"`, or in Bash from a plain assignment of its own just before: `H=\'Accept: <type>\'; gh api -H "$H" "repos/<owner>/<repo>/<path>"` (w11653). For a repository this worker may change, a retry in this form is the intended route, not a way around this check.';
 
 /**
  * w8934: why this worker may not run `what` against an owner-only repo (ShellContext.ownerOnly), else undefined. `named` is
@@ -1579,7 +1666,7 @@ const API_FORM =
 function ownerOnlyRefusal(ctx: ShellContext | undefined, what: string, named: string | undefined, dir: string | undefined, lost: string | undefined, gh = false): string | undefined {
   const only = new Set((ctx?.ownerOnly ?? []).map(repoKey));
   if (!ctx || !only.size) return undefined;
-  if (named?.includes('$') || named?.includes('%')) return `${what} \`${named}\` (a variable the check cannot read) is refused for this worker (w8934): it might be FF Factory's own repository, which only an owner's worker changes. Name the remote or repository as written. ${PLAIN_FORM}`;
+  if (named?.includes('$') || named?.includes('%')) return `${what} \`${named}\` (a variable the check cannot read) is refused for this worker (w8934): it might be FF Factory's own repository, which only an owner's worker changes. Name the remote or repository as written${/\bgh pr edit\b/.test(what) ? ': `gh pr edit <number> -R <owner>/<repo> --body-file <file>`' : ''}. ${PLAIN_FORM}`;
   if (named && (gh || /[/:\\]/.test(named))) {
     const key = repoKey(gh ? named : plainUrl(named));
     // Also by its owner and name on any host (an IP address of github.com, a proxy).
@@ -1806,6 +1893,21 @@ function ghWrites(g: { sub: string; group: string; rest: string[] }): boolean {
   if (g.sub === 'repo deploy-key' || g.sub === 'repo autolink') return ['add', 'create', 'delete', 'remove'].includes(third);
   if (g.sub === 'repo set-default') return !g.rest.some((w) => /^(?:-v|--view)$/i.test(w));
   return false;
+}
+
+/**
+ * w11653: which of the seven refusals (docs/github-authority.md, "Safe forms") a reason is, for the log line that counts them.
+ * Undefined for every other refusal.
+ */
+export function refusalKind(reason: string): string | undefined {
+  if (/A worker may delete its own rescue branch/.test(reason)) return 'rescue-delete';
+  if (/which no session holds/.test(reason)) return 'released-slot';
+  if (reason.includes(FFU_FORM)) return 'ffu-dir';
+  if (reason.includes(API_FORM)) return 'gh-api-variable';
+  if (/\bgh pr edit\b/.test(reason) && reason.includes(PLAIN_FORM)) return 'pr-edit-variable';
+  if (/`ff-leftovers end <pid>`/.test(reason)) return 'process-end';
+  if (/daemon's folder/.test(reason) && /read/i.test(reason)) return 'daemon-read';
+  return undefined;
 }
 
 /** w8934: one git, gh, ff-pr or HTTP command in the strict pass, its program word first. */
@@ -2307,9 +2409,12 @@ export const RUNTIME_DIR_IN_TEMP = (v: string) =>
   `Pointing XDG_RUNTIME_DIR at a temp folder (${v}) is blocked (w5285): a desktop session started there (dbus-run-session, gnome-shell, a GTK app) has gvfsd-fuse and the document portal mount FUSE file systems inside it (<dir>/gvfs, <dir>/doc), which outlive their daemons and stop clean-up from deleting the folder. Keep XDG_RUNTIME_DIR at /run/user/$(id -u). For a private headless desktop run the ff-agents editor-ops scripts/private_desktop.sh, which keeps the real runtime folder and turns those mounts off; \`ff-leftovers end\` ends it and unmounts what is left.`;
 
 export function checkShell(command: string, ctx?: ShellContext): string | undefined {
+  if (ctx) ctx = { ...ctx, whole: ctx.whole ?? command };
   if (ctx?.shell === 'PowerShell') return checkShellText(command, ctx);
+  // w11653: `H='Accept: ...'; gh api -H "$H" ...` is judged with the value in the variable's place, for the repo guard.
+  if (ctx?.ownerOnly?.length) command = withLiteralVars(command);
   // w11598: `eval "$(ffu-slot where)"; cd "${FFU_DIR:?}"` is read once for each way it can end, and any refusal refuses.
-  const readings = (ctx?.ownerOnly?.length ? ffuSlotReadings(command, ctx.ffuSlots, ctx.env) : undefined) ?? [command];
+  const readings = (ctx?.ownerOnly?.length ? ffuSlotReadings(command, ctx.ffuSlots, ctx.env, () => !!ctx.cwd && !!ctx.noRepo?.(ctx.cwd)) : undefined) ?? [command];
   let refused: string | undefined;
   for (const text of readings) {
     if (ctx?.deletes) ctx.deletes.length = 0; // one audit line for a delete, not one per reading
@@ -2409,7 +2514,12 @@ function checkShellText(command: string, ctx?: ShellContext): string | undefined
         const deleted = w.startsWith(':') ? rw.slice(1) : deleting && !w.startsWith('-') && positional >= 2 ? rw : undefined;
         if (deleted !== undefined) {
           const refused = judgeBranchDelete(deleted);
-          if (refused) return refused;
+          if (refused) {
+            const own = ownRescueDelete(ctx, deleted, pushDir);
+            if (!own || 'refused' in own) return own ? `${refused} ${own.refused}` : refused;
+            ctx?.deletes?.push({ route: 'git push', dir: pushDir, remote: 'origin', branch: deleted.replace(/^refs\/heads\//i, ''), sha: own.sha });
+            continue;
+          }
           const target = remoteBranchOf(ctx, deleted, positionals[0] ?? 'origin', pushDir);
           if (typeof target === 'string') return target;
           ctx?.deletes?.push({ route: 'git push', dir: pushDir, remote: positionals[0] ?? 'origin', branch: deleted.replace(/^refs\/heads\//i, ''), sha: target.sha });
@@ -2549,7 +2659,7 @@ function checkShellText(command: string, ctx?: ShellContext): string | undefined
   if (/schtasks(\.exe)?\s+[^;&|]*\/(end|delete|change)\b[^;&|]*fffactory|schtasks(\.exe)?\s+[^;&|]*fffactory[^;&|]*\/(end|delete|change)\b/.test(lc)) return "Ending, changing or deleting the FF Factory daemon's scheduled task is blocked.";
   if (/(stop|disable|unregister|set)-scheduledtask\b[^;&]*fffactory|fffactory[^;&]*\|\s*(stop|disable|unregister|set)-scheduledtask\b/.test(lc)) return "Ending, changing or deleting the FF Factory daemon's scheduled task is blocked.";
   if (killer && all.some((w) => /unity|node|claude|powershell|pwsh|tailscale|supervise/.test(w))) {
-    return 'Killing Unity, node, claude or PowerShell processes by hand is blocked: other sandboxes and the live co-op game share this machine. Use mcp__machine__unity (action restart; force: true for a frozen editor) to stop or restart your own editor.';
+    return 'Killing Unity, node, claude or PowerShell processes by hand is blocked: other sandboxes and the live co-op game share this machine. Use mcp__machine__unity (action restart; force: true for a frozen editor) to stop or restart your own editor. Processes you started yourself: `ff-leftovers list` names them (it works where `ps` is not permitted), `ff-leftovers end <pid>` ends just that one, and `ff-leftovers end` ends them all.';
   }
   return undefined;
 }

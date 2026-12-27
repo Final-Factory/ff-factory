@@ -10,7 +10,23 @@
 # holder file yet. FF Factory's own git (ffu-slot, ff-pr, the daemon) runs with core.hooksPath on server/gitHooks and never
 # reaches this; ff-pr checks the same in machine/ffuSlots.ts slotWriteRefusal.
 
-# ffu_slot_guard <what>: prints the refusal and returns 1, or returns 0.
+# ffu_slot_rescue: reads a pre-push hook's lines and returns 0 when they only add one new rescue branch of this session's from a
+# full commit id (w11653): nothing in the checkout or on another branch changes. server/ffuSlotGitGuard.ts isRescuePush.
+ffu_slot_rescue() {
+  _fsg_n=0
+  while read -r _fsg_lr _fsg_ls _fsg_rr _fsg_rs; do
+    [ "${#_fsg_lr}" -eq 40 ] && [ "$_fsg_lr" = "$_fsg_ls" ] || return 1
+    case $_fsg_ls in *[!0]*) ;; *) return 1 ;; esac
+    case $_fsg_rs in *[!0]*) return 1 ;; esac
+    case "$_fsg_rr/" in
+      refs/heads/rescue/*[/-]"$FF_SESSION_ID"[/-]* | refs/heads/rescue/"$FF_SESSION_ID"[/-]*) _fsg_n=$((_fsg_n + 1)) ;;
+      *) return 1 ;;
+    esac
+  done
+  [ "$_fsg_n" -eq 1 ]
+}
+
+# ffu_slot_guard <what> [rescue]: with `rescue` (pre-push), a slot no session holds lets ffu_slot_rescue's push through. Prints the refusal and returns 1, or returns 0.
 ffu_slot_guard() {
   [ -n "${FF_SESSION_ID:-}" ] || return 0
   case "$PWD" in
@@ -34,6 +50,7 @@ ffu_slot_guard() {
     if [ -n "$_fsg_holder" ]; then
       echo "ffu-slot: refused: $1 in ffu slot $_fsg_slot ($PWD), which session $_fsg_holder holds on branch $_fsg_on; you are session $FF_SESSION_ID. That is another worker's checkout. $_fsg_fix" >&2
     else
+      if [ "${2:-}" = rescue ] && ffu_slot_rescue; then return 0; fi
       echo "ffu-slot: refused: $1 in ffu slot $_fsg_slot ($PWD), which no session holds (released; last on branch $_fsg_on); you are session $FF_SESSION_ID. $_fsg_fix" >&2
     fi
     return 1

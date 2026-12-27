@@ -1629,7 +1629,8 @@ worker within a minute or two; the portal stops a worker whose requests are clos
 `LEFTOVER` in `machine/leftovers.ts`. The pending check-ins come from the portal with the resumable sessions
 (`resumable`/`welcome` `wakes`, no protocol bump: an older daemon ignores them).
 
-**A worker's own teardown.** `ff-leftovers list` and `ff-leftovers end` (written beside `unity-slot`, first on agents' PATH)
+**A worker's own teardown.** `ff-leftovers list` and `ff-leftovers end` (or `end <pid>...` for some of them, w11653: a pid that is
+not the session's own refuses the whole call; written beside `unity-slot`, first on agents' PATH)
 list and end what the caller's own session started that still runs, never its own chain, the agent process, claude's MCP
 servers or an interactive editor. Every worker's brief (`PROCESS_HYGIENE`) asks for it before DONE, with a quit timer on every
 player. The agent process is found two ways (w1222): up the parent chain from the command, and from the environment, as the
