@@ -889,6 +889,32 @@ test('w11705: a wait that lasts for hours (a stalled request) is told once, and 
   }
 });
 
+test('w11705: a worker that came back to its folder for hours begins a new wait: nothing is told and the limit does not take it', async () => {
+  let now = NOW;
+  const w = worker('d', { machineSandbox: 'agent1' });
+  const retired: string[] = [];
+  let asked = 0;
+  const k = kit([w], [light('agent1', { sessionIds: ['d'], createdAt: iso(NOW - 300 * MIN) })], {
+    now: () => now,
+    workOver: () => 'its request is closed',
+    lightCap: () => ({ mode: 'on', cap: 0 }),
+    retireLight: async (_m, id) => (retired.push(id), 'Deleted'),
+    dropLight: async () => (asked++, Promise.reject(new Error(`delete refused: light folder agent1: its worker closed less than 30 min ago; nothing was deleted; ${SWEEP_WAITS}`))),
+  });
+  const tick = async () => {
+    k.p.tick();
+    await new Promise((r) => setTimeout(r, 5));
+  };
+  await tick();
+  now += 7 * 60 * MIN;
+  w.lastActivityAt = iso(now - MIN);
+  await tick();
+  assert.equal(asked, 2);
+  now += MIN;
+  await tick();
+  assert.deepEqual([k.reports, retired], [[], []]);
+});
+
 test('w11250: no folder is asked about while its daemon is updated, and one cut off by a restart is asked again in an hour, not six', async () => {
   let now = NOW;
   let updating = true;

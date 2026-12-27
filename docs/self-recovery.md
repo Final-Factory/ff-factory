@@ -1327,7 +1327,7 @@ What frees a light folder that was kept, so that none pile up:
 | Kept because | Goes |
 |---|---|
 | its worker closed, or something was written, under 30 minutes ago; something uses it | the sweep asks again every 10 minutes (`LIGHT_WAITS_MS`), so within about 10 minutes of the wait's end. Nobody is told, and its worker keeps its place in it |
-| the same for 6 hours (`LIGHT_WAITS_SAY_MS`): its worker's request is stalled, or a program nobody ends works in it | said once in the portal's report. It is still asked about every 10 minutes and goes once the request closes or the program ends; from then on `lightFolderCap` may retire it too, by its own checks |
+| the same for 6 hours (`LIGHT_WAITS_SAY_MS`): its worker's request is stalled, or a program nobody ends works in it | said once in the portal's report. It is still asked about every 10 minutes and goes once the request closes or the program ends; from then on `lightFolderCap` may retire it too, by its own checks. The 6 hours start again when its worker works in it again, or when the portal restarts |
 | list-only (`dry-run`) | within about 10 minutes of the switch going back to `on`. Until then finished workers' folders do add up |
 | it holds unsaved work or files | one request is filed to save or drop them (`folderSaves`, w10896), and its DONE clears that state for the next sweep. With `folderSaves` off, a worker or a person clears it; it is asked about every 6 hours |
 | part of it could not be read, or a remote did not answer | asked again after 1 or 6 hours |

@@ -1842,14 +1842,14 @@ export class LightFolders {
   }
 
   private async move(from: string, to: string): Promise<void> {
-    if (!(this.o.fenced && (await fencedFiles([{ op: 'move', path: from, to }])))) fs.renameSync(from, to);
+    if (!(this.o.fenced && (await fencedFiles([{ op: 'move', path: from, to }])))) await fs.promises.rename(from, to);
   }
 
   /** `look`, a whole folder, under its name `p` again: how, or undefined when that did not work now. A scanner may hold a file in it for a moment, so it is tried a few times. */
   private async putBack(p: string, look: string): Promise<string | undefined> {
     for (let i = 0; i < PUT_BACK_TRIES; i++) {
       if (i) await new Promise((r) => setTimeout(r, PUT_BACK_MS));
-      if (this.o.fenced && !fs.existsSync(p) && (await this.move(look, p).then(() => true, () => false))) return 'put back after its rename';
+      if (this.o.fenced && !(await fs.promises.lstat(p).catch(() => undefined)) && (await this.move(look, p).then(() => true, () => false))) return 'put back after its rename';
       const how = await putBackInto(p, look);
       if (how) return how;
     }
@@ -1881,12 +1881,15 @@ export class LightFolders {
         continue; // a link leads out of its place: left alone
       }
       try {
+        // sync-ok: one rename, at start before the folders are listed, and rarely after a cut-short look
         if (fs.existsSync(p)) throw new Error('its folder was made again');
+        // sync-ok: as above
         if (!(this.o.fenced && fencedFilesSync([{ op: 'move', path: look, to: p }]))) fs.renameSync(look, p);
         this.freed(id);
         back.push(p);
       } catch {
         this.stuck.add(id);
+        // sync-ok: as above, for one that could not be put back
         this.deleting.set(id, { ...this.entry(d, id, fs.statSync(look, { throwIfNoEntry: false })), status: 'deleting' });
         later.push({ id, p, look });
       }

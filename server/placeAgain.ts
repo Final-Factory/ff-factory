@@ -121,6 +121,9 @@ interface LightRefusal {
   told?: true;
 }
 
+/** w11705: `r` is of this folder, and none of its workers `here` has worked since. */
+const sameWait = (r: LightRefusal, sb: MachineSandbox, here: SessionInfo[]): boolean => r.createdAt === sb.createdAt && !here.some((s) => workedAt(s) > r.at);
+
 /** w10895: why a light folder stays; `unsaved` when it holds work or files that are nowhere else. */
 export interface LightKept {
   why: string;
@@ -1526,7 +1529,8 @@ export class PlaceAgain {
         const were = here.filter((s) => !s.placeReleased || !madeAfter(sb, s.placeReleased.at));
         const sweep = { workers: were.map((s) => s.id), left: were.filter((s) => leftLightFolder(s, this.d.isLive(s.id), now, sb)).map((s) => s.id) };
         const before = this.dropRefused.get(key);
-        const waiting = before?.waits && before.createdAt === sb.createdAt ? before : undefined;
+        // A worker that worked in it since began a new wait.
+        const waiting = before?.waits && sameWait(before, sb, here) ? before : undefined;
         const marks: [SessionInfo, SessionInfo['placeReleased']][] = [];
         for (const s of here) {
           if (s.placeReleased) continue;
@@ -1813,7 +1817,7 @@ export class PlaceAgain {
     const key = `${machine}/${sb.id}`;
     // w11705: one the sweep has waited for in vain for hours (its request stalled) is the limit's too, like a waiting worker's.
     const drop = this.dropRefused.get(key);
-    const inVain = drop?.told && drop.createdAt === sb.createdAt;
+    const inVain = drop?.told && sameWait(drop, sb, here);
     for (const asked of inVain ? [this.retireRefused] : [this.retireRefused, this.dropRefused]) if (this.refusedNow(asked, key, sb, here, now, early)) return keptOf(asked.get(key)!);
     // Else the sweep's, by the clean-up's rules (its wait, its switch): the limit is for those of waiting workers.
     if (!inVain && here.some((s) => !s.placeReleased) && here.every((s) => !this.d.isLive(s.id) && (s.placeReleased || this.d.workOver(s)))) return { why: 'the work of its worker is over: the sweep of finished folders deletes it' };
