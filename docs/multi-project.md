@@ -322,7 +322,10 @@ attachment is written, always hold. The table is what `on` gives:
   - *Its file calls* are wrapped at one place, server/fenceGuard.ts: each `node:fs` call that changes a path a run can write
     (`workersReach`) is made, with the same arguments and answer, by one small node inside the fence, which stays for a
     minute after its last call. New code needs nothing for it, except to open files for writing with `fs.promises.open`:
-    `openSync` and `createWriteStream` are refused there, and said once in the log.
+    `openSync` and `createWriteStream` are refused there, and said once in the log. Where the runs write is remembered and
+    looked at again every ten seconds off the event loop (machine/diskLook.ts, w11743); where the call's own path really
+    leads is asked anew each time, off the loop too for a call that answers later (`fs.promises`, a callback). A `*Sync`
+    call and `createWriteStream` still ask in place, so on a slow disk prefer the others.
   - *What such a program is given:* a node gets a short list of plain variables and nothing else. `git` loses every variable
     whose name looks like a credential's, the daemon's own token first, since a program planted in a clone inherits them. It
     keeps the GitHub login it fetches with, which a run that is lent one has itself.
