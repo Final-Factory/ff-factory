@@ -3771,6 +3771,8 @@ export interface GateResume {
   /** Its transcript's last sequence number when it was resumed: the message comes after it. */
   seq: number;
   tries: number;
+  /** w11625: when it was first resumed (ISO), once the sweep sent it again and `at` moved on. */
+  first?: string;
   /** w11593: the ffu build slot it was resumed for: judged again as the message goes out (Orchestrators.resumeNow). */
   slot?: { machine: string; since: string };
 }

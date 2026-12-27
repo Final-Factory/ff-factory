@@ -408,6 +408,8 @@ export function useWorkLive(app: AppState, work: readonly WorkItem[], now: numbe
       ...(app.roomSlots ? { roomSlots: app.roomSlots } : {}),
       ...(holds ? { buildHold: (id: string) => holds[id] } : {}),
       away: Object.fromEntries(app.machines.flatMap((m) => { const a = unavailableAs(m); return a ? [[m.id, a] as const] : []; })),
+      // w11625: the page is not told of an update that runs; a computer it takes down reads offline.
+      notNow: (id: string) => (app.machines.some((m) => m.id === id && !m.online) ? `${id} is offline` : undefined),
       benchLock: (id: string) => locks.get(id),
       queueWaits: waits,
       now,

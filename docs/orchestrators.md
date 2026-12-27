@@ -1567,7 +1567,14 @@ without one means it is off or failing, worth a person's look.
   4. *The sweep.* Each resume is recorded on the request (`WorkItem.gateResumes`) until the worker's transcript shows the
      message. A worker with nothing pending for it 5 minutes later (`RESUME_SWEEP_MS`; no check-in waiting to fire, no
      message waiting for a sandbox, no turn running) is resumed again. Each retry logs `ledger: SWEEP: …` as a warning and
-     adds a line to the request's log. After 3 tries the dispatcher is told. A request still Blocked on CI that finished
+     adds a line to the request's log. After 3 tries the dispatcher is told.
+     Until the worker takes it, the request is **Blocked** on that computer ("pc is being updated", "pc is offline", or
+     "the message has not reached it"), not Stalled, and nothing that waits on it gets a `may wait forever` notice
+     (w11625, `resumeComing`). That holds for 25 minutes from the first resume (`RESUME_LATE_MS`): on 2026-12-26 a
+     computer's update took 16 s to 16 min 4 s, with its link down for 2 s to 3 min 26 s (portal journal). Past that, or
+     once the 3 tries are used up, it is Stalled and the notices go. A try made while FF Factory updates that computer
+     does not count, so the resume still goes afterwards. A resume that finds the computer offline waits in the send queue
+     and goes when its daemon is back. A request still Blocked on CI that finished
      more than 5 minutes ago is logged as `blocker watch: SWEEP: …` too. One request that throws no longer ends the
      watch's look for the others, and the first look after a restart no longer crashes (the journal at 03:01Z showed
      `Cannot access 'usage' before initialization`).

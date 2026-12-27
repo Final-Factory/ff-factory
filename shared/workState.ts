@@ -45,7 +45,7 @@ import { needsAwayText } from './availability.ts';
 import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Requester, type SessionInfo, type WorkItem } from './types.ts';
 import { agentState, comesBackByItself, holdsSandbox, hostFailureText } from './agentState.ts';
 import { isFetchingDetail } from './attachments.ts';
-import { gatesName, gatesOf, onRequest, waitElsewhere } from './blockers.ts';
+import { gatesName, gatesOf, onRequest, resumeComing, waitElsewhere } from './blockers.ts';
 import { admitsPriority, ffuMissingText, ffuSlotsPass, holdLetsThrough, isFfuCargoWork, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
 import type { QueueWait } from './queueWaits.ts';
 import { lostLine, lostStands } from './lostCheckIn.ts';
@@ -162,6 +162,8 @@ export interface WorkLiveFacts {
   agentRoom?: readonly string[];
   /** Computers that take no work now (shared/availability.ts): offline past the blip grace, or paused. */
   away?: Readonly<Record<string, 'offline' | 'paused'>>;
+  /** w11625: why a computer takes no message this moment ("m3 is being updated", "m3 is offline"), or undefined; unlike `away`, at once. */
+  notNow?: (machineId: string) => string | undefined;
   /**
    * Computers with room that a placement hold keeps work off (w1089), with who and why: a Queued request says so. `except`
    * (w6876): the requests the hold lets through, for which that computer is room.
@@ -1461,6 +1463,15 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
     const age = (id: string) => (f.roomSince ? f.now - (f.roomSince[`${kind}:${id}`] ?? f.now) : Infinity);
     const elsewhere = fits.filter((id) => id.toLowerCase() !== held.s.machineId?.toLowerCase() && age(id) >= ROOM_STAND_MS);
     return elsewhere.length ? { state: 'queued', why: `${why}, but ${elsewhere.join(', ')} ${elsewhere.length > 1 ? 'have' : 'has'} ${kind === 'agent' ? 'an agent slot' : 'room'}: it should move there (w2046)`, roomOn: elsewhere } : { state: 'queued', why };
+  }
+
+  // w11625: its gate cleared and the resume has not reached its worker (its computer was updating, or its link dropped with the
+  // message on it): the sweep sends it again by itself. Past RESUME_LATE_MS, or once the sweep gave up, it is Stalled below.
+  const late = serving.filter((s) => !s.noResume).map((s) => ({ s, r: resumeComing(w, s, f.now) })).find((x) => x.r);
+  if (late) {
+    const on = late.s.machineId ?? 'its computer';
+    const why = (late.s.machineId && f.notNow?.(late.s.machineId)) ?? `the message has not reached it on ${on}`;
+    return { state: 'blocked', why: `its wait cleared ${ago(late.r!.first ?? late.r!.at, f.now)} and ${late.s.id} is being resumed, but ${why}: FF Factory sends it again by itself (w11625)`, waitsOn: [on] };
   }
 
   // Blocked on a thing (w643): the blocker it records.

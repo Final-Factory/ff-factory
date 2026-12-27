@@ -1565,6 +1565,7 @@ export class Agents {
         if (!i?.machineId || isMidTurn(i)) return undefined;
         return this.machines.isOnline(i.machineId) ? this.machineHoldOf(i) : `${i.machineId} is offline`;
       },
+      daemonUpdating: (id) => this.rollout.updating(id),
       timersOf: (id) =>
         this.timers.list(id).map((t) => ({
           id: t.id,
@@ -14092,6 +14093,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       queuedSend: (id) => queued.find((q) => q.id === id)?.why,
       ...(room === 'read' ? readRoom() : room === 'asked' ? { readRoom } : {}),
       away: Object.fromEntries([...this.store.machines.keys()].flatMap((id) => { const a = this.longAwayOf(id)?.away.kind; return a ? [[id, a] as const] : []; })),
+      notNow: (id) => (this.rollout.updating(id) ? `${id} is being updated` : this.machines.isOnline(id) ? undefined : `${id} is offline`),
       // w2358: room start_agent refuses single game work for (a pair run's or timed work's hold) is not its room.
       roomHeld: (id, w) => (w.pair || needsOf(w) !== 'game' ? undefined : this.heldFor(id, w)),
       // A person's game and a coming build are short holds (placement(false) leaves them out): a pair waiting out one is Queued.
