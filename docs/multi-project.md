@@ -1037,6 +1037,12 @@ the page used to show a login form for it, a second sign-in that could not work.
     daemon has a worker of that id (about one pair in four billion); that message fails with words to start a new worker. While
     the project its host is labelled with has not said its list yet, the portal queues the message again. A worker that moved
     to another portal, or is in both (`partKnown`), is no clash.
+  - **Whose login a call has** (w11567, `server/projectRun.ts`): the login of the daemon's own `git` and `gh`, the launcher that starts
+    git inside the worker fence, the fence its file calls go through and the workers' Claude Code folder are one record per project.
+    What a portal's message starts finds that project's record in all it awaits, its timers too; other work finds the process's own,
+    the only one while a daemon has one portal. The daemon writes no login into its own environment once it runs: a light child keeps
+    the project's token in that record and gives it to its git, its `gh`, its agent hosts and its ffu slot runs. Before a second
+    project moves inside, work started outside a message (start-up, timers) must name its project too.
   - **A child that hangs as it starts** (w11614) leaves in its log: `connecting to <url>`; `start: the main loop turns` at once,
     after 10 s and after 60 s, written past the log thread; and the freeze watch thread's own `its thread runs` and, a minute
     on, when the main loop last beat. The missing lines name the part that hung. The parent's "said no hello" report quotes

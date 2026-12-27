@@ -77,7 +77,7 @@ test('w11633: a daemon git call that reaches a remote carries the token; a local
     import { useVaultGithub, ownGithub } from './machine/vaultGithub.ts';
     import { gitFenceSync } from './server/safeGit.ts';
     useVaultGithub(() => {});
-    ownGithub.set({ token: 'ghp_FAKEvalue3', label: 'x' });
+    ownGithub().set({ token: 'ghp_FAKEvalue3', label: 'x' });
     const env = (a) => gitFenceSync(a, { cwd: process.cwd() }).env?.GH_TOKEN ?? null;
     console.log(JSON.stringify([env(['fetch', 'origin']), env(['push', 'origin', 'HEAD']), env(['status'])]));`;
   const env = { ...process.env };
