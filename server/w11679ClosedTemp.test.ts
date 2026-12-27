@@ -4,9 +4,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import { runCleanup } from './cleanup.ts';
 import { planInstallLeftovers } from './installLeftovers.ts';
-import { MIN, A, B, C, place, item, there, type P, go, peer, g, repo, age, posix, afterRename, removal, commit } from './test/closedTemp.fixtures.ts';
+import { MIN, A, B, C, place, item, there, type P, go, peer, g, repo, age, lately, posix, afterRename, removal, commit } from './test/closedTemp.fixtures.ts';
 
 const LATE: [string, RegExp, (p: P, moved: string, dir: string) => void][] = [
   ['a program that names it', /a program works in it/, (p, _, dir) => { p.i.freshProcs = async () => [{ pid: 7, ppid: 1, cmd: `node ${path.join(dir, 'run.js')}` }]; }],
@@ -37,8 +38,15 @@ const LINKED: [string, (dir: string, origin: string) => void][] = [
 for (const [name, make] of LINKED) test(`w11679: a folder with ${name} of a clone in it goes in one pass`, async (t) => {
   const p = place(t); const dir = p.folder(A); repo(p, dir); make(dir, path.join(path.dirname(p.temp), 'origin.git')); age(dir); p.pass(60);
   const r = await go(p, dir);
-  assert.deepEqual(r.failed, []);
+  assert.deepEqual([r.failed, there(dir) ? lately(dir) : []], [[], []]);
   assert.deepEqual(fs.readdirSync(p.temp), []);
+});
+test('w11720: a folder\'s times are set back again when something in it is still written', (t) => {
+  const p = place(t); const dir = p.folder(A); const lock = path.join(dir, 'x.lock'); fs.writeFileSync(lock, '');
+  const late = new Worker(`const { workerData: f } = require('node:worker_threads'); setTimeout(() => require('node:fs').rmSync(f), 150);`, { eval: true, workerData: lock });
+  t.after(() => late.terminate());
+  while (there(lock)) age(dir, 400);
+  assert.deepEqual(lately(dir), []);
 });
 const HIDDEN: [string, (w: string) => string][] = [
   ...['target/bench.csv', 'build/.env', 'dist/notes.md'].map((f): [string, (w: string) => string] => [`${f} in an ignored build folder`, (w) => {
