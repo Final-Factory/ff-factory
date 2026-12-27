@@ -194,6 +194,16 @@ get the whole check. No git hook is installed: a sandbox is a worktree, so a hoo
 worktree and the person's own clone share, and would run on pushes nobody asked it for. `scripts/prepush.test.ts` plants a
 shellcheck finding, a fake key and a personal email, and fails if the check misses any.
 
+### No new synchronous call on the daemon's loop (w10397)
+
+`scripts/check-sync-calls.ts` runs in CI's checks job on every pull request, and in `prepush`. It counts the `...Sync(` calls
+in the changed files that `machine/daemon.ts` loads and fails when the branch adds more than it takes away: each one stops
+the whole daemon while the disk is slow (LothDesktop: up to 62.9 s). Use `fs.promises`, or a check on a thread
+(`startCheck` in `server/startChecks.ts`, `offLoop` in `server/fsChecks.ts`) when several calls must be one step. Where a
+synchronous call is right (a thread, a helper process, start-up, a step nothing may come between), write why on its line or
+the line above, `// sync-ok: <why>`, or once for a file that never runs on the loop, `// sync-ok-file: <why>`. It compares with
+main as it is, not with a kept list, so main itself cannot fail it.
+
 ## npm audit
 
 The `Secret scan and commit identities` job runs `node scripts/audit-gate.ts` on every pull request and every push to

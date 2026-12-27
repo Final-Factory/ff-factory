@@ -10,7 +10,8 @@
  *   typecheck   `tsc -p .`, and the web UI's when web/node_modules is installed;
  *   shellcheck  deploy/vm/test/lint.sh --shellcheck-only (bash -n and shellcheck on the VM scripts, as CI does);
  *   gitleaks    the commits in origin/main..HEAD;
- *   identity    scripts/check-identity.ts origin/main..HEAD, the noreply rule as CI applies it.
+ *   identity    scripts/check-identity.ts origin/main..HEAD, the noreply rule as CI applies it;
+ *   sync-calls  scripts/check-sync-calls.ts: no new synchronous call on the daemon's loop (w10397).
  * A missing bash, shellcheck or gitleaks skips its step with a loud SKIPPED line, never a failure. Exit 1 when any step
  * failed.
  */
@@ -68,6 +69,13 @@ export const steps: Step[] = [
   {
     name: 'identity',
     run: (cwd, base) => result(sh(process.execPath, [path.join(ROOT, 'scripts', 'check-identity.ts'), `${base}..HEAD`], cwd).status),
+  },
+  {
+    name: 'sync-calls',
+    run: (cwd, base) => {
+      const from = sh('git', ['merge-base', base, 'HEAD'], cwd, true).stdout?.trim();
+      return from ? result(sh(process.execPath, [path.join(cwd, 'scripts', 'check-sync-calls.ts'), from], cwd).status) : { status: 'failed', note: `no commit shared with ${base}` };
+    },
   },
 ];
 

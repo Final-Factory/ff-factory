@@ -221,7 +221,7 @@ test("a person's build beside the turn is listed, the holder's own is not (w1151
 
 const lookOf = (ticket: string, running: QuietLook['running'] = []): QuietLook => ({ holder: holderOf(ticket), procs: [], running, paused: [] });
 
-test('the record goes on after a restart, names the time nobody looked, and joins a build seen again at once (w11514)', () => {
+test('the record goes on after a restart, names the time nobody looked, and joins a build seen again at once (w11514)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w11514-'));
   try {
     const dir = path.join(root, 'daemon', 'bench.queue', 't00000001');
@@ -258,7 +258,7 @@ test('the record goes on after a restart, names the time nobody looked, and join
     assert.match(overlapLines({ v: 1, first: now / 1000 - 60, last: now / 1000, items: [], gaps: [] }, now)[0], /^quiet to its end/);
     assert.match(overlapLines(undefined, now)[0], /^NOT RECORDED/);
 
-    assert.equal(writeQuietWatch(root, T0), undefined);
+    assert.equal(await writeQuietWatch(root, T0), undefined);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'daemon', 'bench.queue', QUIET_WATCH_FILE), 'utf8')), { ts: T0 / 1000 });
     // a ticket let go meanwhile is not made again, and no other name is a path
     assert.ok(writeOverlap(root, 't00000002', r));

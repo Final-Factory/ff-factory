@@ -23,6 +23,9 @@ export const SHARED_ROOT = {
   MAX_AGE_MS: 90_000,
   /** How long one read of the other's file answers for. */
   READ_MS: 1000,
+  /** w10397: how often the daemon reads the other's file (and the light folders) off its loop, and how long one such read answers for. */
+  LOOK_MS: 3000,
+  LOOK_KEPT_MS: 8000,
   /** w11579: how long a project's daemon waits for the main daemon to say anything about its fence, and how often it looks. */
   FENCE_WAIT_MS: 180_000,
   FENCE_LOOK_MS: 1000,
@@ -105,7 +108,15 @@ export interface SharedRootPeer {
 
 export function readSharedRootFacts(file: string): SharedRootFacts | undefined {
   try {
-    const f = JSON.parse(fs.readFileSync(file, 'utf8')) as SharedRootFacts;
+    return factsOf(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+function factsOf(text: string): SharedRootFacts | undefined {
+  try {
+    const f = JSON.parse(text) as SharedRootFacts;
     const lists = [f?.live, f?.sessions, f?.folders, f?.resumable, f?.wakes];
     return lists.every(Array.isArray) && Number.isFinite(Date.parse(f.at)) ? f : undefined;
   } catch {
@@ -128,8 +139,43 @@ export function mainFence(f: SharedRootFacts | undefined, alive: (pid: number) =
   return { why: f.fence.state === 'off' ? 'the main daemon\'s worker fence is off' : `the main daemon's worker fence failed: ${f.fence.why ?? 'no reason given'}` };
 }
 
+/** The writes of each facts file: how many were asked for, the newest facts, and the off-loop write that is going on. */
+const factWrites = new Map<string, { n: number; last: SharedRootFacts; busy?: Promise<void> }>();
+function asked(file: string, f: SharedRootFacts) {
+  const w = factWrites.get(file) ?? { n: 0, last: f };
+  w.n++;
+  w.last = f;
+  factWrites.set(file, w);
+  return w;
+}
+
+/**
+ * w10397: writeSharedRootFacts off the daemon's loop, for the write every WRITE_MS. One at a time; when newer facts were
+ * asked for meanwhile, by either function, they are written after it, so the file always ends with the newest.
+ */
+export function writeSharedRootFactsSoon(file: string, f: SharedRootFacts): Promise<void> {
+  const w = asked(file, f);
+  const run = async () => {
+    const tmp = `${file}.${process.pid}.soon.tmp`;
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    let n: number;
+    do {
+      n = w.n;
+      await fs.promises.writeFile(tmp, JSON.stringify(w.last), { mode: 0o600 });
+      if (w.n === n) await fs.promises.rename(tmp, file);
+    } while (w.n !== n);
+  };
+  return (w.busy ??= run().finally(() => (w.busy = undefined)));
+}
+
+/** Once no off-loop write of `file` is going on: what is written then is not replaced by older facts, not even for a moment. */
+export async function sharedRootFactsSettled(file: string): Promise<void> {
+  for (let busy = factWrites.get(file)?.busy; busy; busy = factWrites.get(file)?.busy) await busy.catch(() => undefined);
+}
+
 /** Atomic: the other daemon reads whole facts or the last ones. */
 export function writeSharedRootFacts(file: string, f: SharedRootFacts): void {
+  asked(file, f);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(f), { mode: 0o600 });
@@ -178,7 +224,7 @@ export interface PeerView {
   ffuQueued: number[];
 }
 
-export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
+export function peerView(peers: SharedRootPeer[], now = Date.now(), read: (file: string) => SharedRootFacts | undefined = readSharedRootFacts): PeerView {
   const v: PeerView = {
     live: new Set(),
     sessions: new Set(),
@@ -201,7 +247,7 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
     ffuQueued: [],
   };
   for (const p of peers) {
-    const f = readSharedRootFacts(p.file);
+    const f = read(p.file);
     if (!f) {
       v.unknown ??= `the other daemon on this root has not said what it holds (${p.file})`;
       // Of one unassigned nothing runs any more: it uses no folder now, whatever is finished.
@@ -264,11 +310,21 @@ export function peerView(peers: SharedRootPeer[], now = Date.now()): PeerView {
   return v;
 }
 
-/** The view, read again at most once a second (one clean-up pass asks for it hundreds of times). */
+/**
+ * The view, made again at most once a second (one clean-up pass asks for it hundreds of times). w10397: from what `refresh`
+ * last read off the loop, while that is LOOK_KEPT_MS young, or MAX_AGE_MS while a read is going on (a computer whose files hang must not hang
+ * the daemon too); each word's age is judged anew, so one kept too long turns old like any other. Else it reads the files here.
+ */
 export class SharedRootPeers {
   private memo?: { at: number; key: string; view: PeerView };
   private readonly peers: () => SharedRootPeer[];
   private readonly now: () => number;
+  /** What refresh read, and the read going on; `gen` drops one that began before a reread. */
+  private kept?: { at: number; key: string; facts: Map<string, SharedRootFacts | undefined> };
+  private reading?: Promise<void>;
+  private gen = 0;
+  /** When the read the view is of began (performance.now). */
+  private from = -1;
 
   constructor(peers: () => SharedRootPeer[], now: () => number = Date.now) {
     this.peers = peers;
@@ -277,7 +333,39 @@ export class SharedRootPeers {
 
   /** w11580: the next view reads the files, however young the last one is. */
   reread(): void {
+    this.gen++;
+    this.kept = undefined;
     this.memo = undefined;
+  }
+
+  /** Whether the next view is of files read after `t` (performance.now). */
+  readAfter(t: number): boolean {
+    return !!this.kept && this.from > t;
+  }
+
+  /** Read the files off the loop, for the views until the next one. Never throws. */
+  refresh(): Promise<void> {
+    return (this.reading ??= this.readSoon().finally(() => (this.reading = undefined)));
+  }
+
+  private async readSoon(): Promise<void> {
+    const peers = this.peers();
+    if (!peers.length) return;
+    const gen = this.gen;
+    const from = performance.now();
+    const at = this.now();
+    const facts = new Map(await Promise.all(peers.map(async (p) => [p.file, await fs.promises.readFile(p.file, 'utf8').then(factsOf, () => undefined)] as const)));
+    if (gen !== this.gen) return;
+    this.kept = { at, key: keyOf(peers), facts };
+    this.from = from;
+    this.memo = undefined;
+  }
+
+  private look(peers: SharedRootPeer[], key: string, now: number): PeerView {
+    const k = this.kept;
+    if (k?.key === key && now >= k.at && now - k.at < (this.reading ? SHARED_ROOT.MAX_AGE_MS : SHARED_ROOT.LOOK_KEPT_MS)) return peerView(peers, now, (file) => k.facts.get(file));
+    this.kept = undefined;
+    return peerView(peers, now);
   }
 
   /** Undefined: this daemon has its root to itself. */
@@ -285,8 +373,10 @@ export class SharedRootPeers {
     const peers = this.peers();
     if (!peers.length) return undefined;
     const now = this.now();
-    const key = peers.map((p) => `${p.file}|${!!p.retired}`).join('\n');
-    if (this.memo?.key !== key || now - this.memo.at >= SHARED_ROOT.READ_MS || now < this.memo.at) this.memo = { at: now, key, view: peerView(peers, now) };
+    const key = keyOf(peers);
+    if (this.memo?.key !== key || now - this.memo.at >= SHARED_ROOT.READ_MS || now < this.memo.at) this.memo = { at: now, key, view: this.look(peers, key, now) };
     return this.memo.view;
   }
 }
+
+const keyOf = (peers: SharedRootPeer[]) => peers.map((p) => `${p.file}|${!!p.retired}`).join('\n');
