@@ -1203,6 +1203,10 @@ the pass would remove (stale output included) with sizes and why, and what it wo
 nothing. Every pass is logged in full (path, size, why) on the computer (`cleanup-log.jsonl`) and, for a machine, on
 the portal too (`data/cleanup/<machine>/cleanup-log.jsonl`); `cleanup_log` shows a computer's newest passes.
 
+**Named ffu slots only (w11640).** `machine_cleanup` with `ffu_slots: ["slot1", "slot2"]` runs no pass: it removes the whole
+`target/` of those released ffu slots, warm or not, and looks at nothing else ([ffu-sandboxes.md](ffu-sandboxes.md#named-slots-only-w11640)).
+It works while the computer's clean-up is list-only (`staleOutput` `dry-run`) and leaves that setting alone.
+
 **Settings**: `hostGuard.cleanup.staleOutput` (this host) and `machines.cleanup.staleOutput` (every machine), with
 `set_app_config`, applied at once: `mode` (`on` default, `dry-run`: measured and reported, nothing removed, or
 `off`), `everyHours` (24), `untouchedHours` (24), `shaBuildDays` (2), `runRetentionDays` (14), `logRetentionDays`
@@ -1266,6 +1270,20 @@ newest 2 (below): a resumed worker needs at most its newest builds. And once suc
 the newest builds included (w1719, below), and while the disk is below its soft threshold after 15 minutes, a whole Library apart (w1813):
 the folder and the work in it stay, a resumed worker rebuilds the rest.
 
+**When a stopped worker's folder may go, and the last question before it does (w11194).** Every rule of the daemon's clean-up that takes
+a closed worker's temp folder counts its wait (30 minutes) from the later of two moments: the last write in the folder, and when the
+daemon first saw the worker closed (`machine/closedSince.ts`). That second clock is in memory, reads who has a folder here every half
+minute, and starts again when the daemon restarts, the computer slept, or nobody looked for 10 minutes: a wait may be too long, never
+too short. A worker with a queued message, a cut-off turn or a check-in is not closed, nor is one the portal says nothing of. A pass can
+take an hour, so each delete asks again whether the worker is still closed: before the folder is measured, before it is renamed, and
+once more under its new name, where a yes puts it back. Not asked are the rules that take rebuildable caches from running workers by
+design. While the portal is not connected, no closed worker's folder goes. A standing agent may always start again, so its folder stays.
+This holds for the main daemon and a project's own, on every OS. A worker the portal removes loses its folder without the wait, but
+keeps it while a request that is not closed, a check-in or the other daemon on the root holds it; the portal no longer knows such a
+worker, so no later pass takes the folder. The first pass after a daemon starts finds every wait at its start, so the second comes as
+soon as the wait can be over. The portal host's own clean-up of the system temp folder does not ask yet: it only matters for a daemon
+there with no `temp_dir`.
+
 **A worker that said DONE itself: its temp folder is erased, unpushed work in it too (w11194).** lothsahn (2026-12-25): "can we just
 give the workers clear instructions that when they are done that the temp folder is going to be erased and everything they need saved
 must be pushed to the branch?" Every worker's instructions say so (`server/agents.ts` DISK_HYGIENE), and `ff-leftovers list` and
@@ -1301,7 +1319,7 @@ without the files; a pass tries again for a running worker. daemon.json `pausedC
 stayed with no age limit when a commit or stash in it was on no remote; on m3 one held 3.95 GB for twelve edited files. Each pass now
 takes those unused for 24 hours (6 while the disk is low) (`machine/closedCloneRescue.ts`, every OS): the edits,
 untracked files, and the local branches and stashes the remote lacks are pushed to `rescue/move/closed-<session>-…` branches of the clone's own repository
-with the machine's gh login, by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
+with the daemon's vault GitHub token (w11633), by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
 repository is not known to be private, when the push fails, when anything in it changed during the push, when only a tag, a note or a ref of its own holds a
 commit, when it holds ignored files other than whole build folders (`target/`, `node_modules/` and the like; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files or git turns line endings in a binary one, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
 fails), or when it has submodules, worktrees that stay, or another clone in the install folder that needs it.
@@ -1629,7 +1647,8 @@ worker within a minute or two; the portal stops a worker whose requests are clos
 `LEFTOVER` in `machine/leftovers.ts`. The pending check-ins come from the portal with the resumable sessions
 (`resumable`/`welcome` `wakes`, no protocol bump: an older daemon ignores them).
 
-**A worker's own teardown.** `ff-leftovers list` and `ff-leftovers end` (written beside `unity-slot`, first on agents' PATH)
+**A worker's own teardown.** `ff-leftovers list` and `ff-leftovers end` (or `end <pid>...` for some of them, w11653: a pid that is
+not the session's own refuses the whole call; written beside `unity-slot`, first on agents' PATH)
 list and end what the caller's own session started that still runs, never its own chain, the agent process, claude's MCP
 servers or an interactive editor. Every worker's brief (`PROCESS_HYGIENE`) asks for it before DONE, with a quit timer on every
 player. The agent process is found two ways (w1222): up the parent chain from the command, and from the environment, as the

@@ -1,7 +1,7 @@
 import { WORK_PRIORITIES, type AgentIntegrity, type BenchLock, type BenchQueueReport, type PlayerCacheReport, type UnitySlotsReport, type WorkItem, type WorkPair, type WorkPriority } from '../shared/types.ts';
 import type { SteamClient } from '../shared/steam.ts';
 import { windowLacks, type DesktopSession } from '../shared/desktop.ts';
-import { admitsPriority, ffuSlotsPass, holdLetsThrough, minPriorityText, MIN_PRIORITIES, reservedText, pairRoom, ROOM_STAND_MS, unfitWhy, legacyUnfitWhy, type MinPriority, type ReservedRoom, type RoomFit } from '../shared/capacity.ts';
+import { admitsPriority, ffuSlotsPass, holdLetsThrough, isFfuCargoWork, minPriorityText, MIN_PRIORITIES, reservedText, pairRoom, ROOM_STAND_MS, unfitWhy, legacyUnfitWhy, type MinPriority, type ReservedRoom, type RoomFit } from '../shared/capacity.ts';
 import { AGENT_RAM_CRITICAL_PCT, ramPauseAt } from '../shared/agentBudget.ts';
 import { unityMemShort } from '../shared/unityMemory.ts';
 
@@ -38,6 +38,8 @@ export interface Computer {
    * projects' agents, and new workers whose first message is held.
    */
   midTurn: number;
+  /** w11648: places counted in midTurn that are kept free for another project: they count against the agent limit, and are no load (workingOn). */
+  kept?: number;
   /** The agents that count against its agent limit as its starts are held to it (Machines.runningOn, w10894): shown, not placed by. */
   running?: number;
   /** Its agent limit (server/machines.ts agentCap, w10894): every agent takes one slot. Also sets sizeClass and timedRank. */
@@ -70,14 +72,6 @@ export interface Computer {
    * folders there now and how many hold a worker.
    */
   light?: { folders: number; inUse: number };
-  /**
-   * Whether work placed here may push a change to .github/workflows (w1463): its machine's gh login has the `workflow` scope
-   * (true), lacks it (false), or nobody knows (undefined: no report, or a fine-grained login). For one person's work, a vault
-   * GitHub token given there (machines.githubFromVault, docs/vault.md section 13) counts as true.
-   */
-  workflows?: boolean;
-  /** Its gh login as the notes name it ("bryding (gist, read:org, repo)"; shared/ghLogin.ts ghLoginLabel). */
-  gh?: string;
   /**
    * Its bench lock while a timed run holds it (w1600, MachineStats.benchLock): who holds it and since when. A Live view editor
    * started meanwhile would spoil that run's numbers, so a worker with Live view work waits for it before it starts one.
@@ -155,6 +149,10 @@ export interface Computer {
   idleEditors?: number;
   /** Its CPU use over the last minute, % (w2054, Machines.cpuOf): the mean of its daemon's 15 s reports; undefined when none came. */
   cpuPct?: number;
+  /** w11648 (steadyFfu): it runs no FFU build, has a slot to take and its memory pressure is normal: its CPU alone bars no FFU work (forFirstFfu). */
+  firstFfuBuild?: true;
+  /** w11648: read for that build (forFirstFfu): swampedWhy says nothing. */
+  cpuWaived?: true;
 }
 
 
@@ -426,16 +424,20 @@ export const memPct = (p: Pick<Computer, 'memUsedBytes' | 'memTotalBytes'>): num
 /** CPU over the last minute, %, at which a computer counts as swamped once half its agents are mid-turn (w10397). */
 export const CPU_FULL_PCT = 95;
 
+/** w11648: the agents mid-turn that load a computer: midTurn without the places kept free there. */
+const workingOn = (p: Pick<Computer, 'midTurn' | 'kept'>): number => p.midTurn - (p.kept ?? 0);
+
 /**
  * w10397: why a computer is swamped, or undefined: its CPU has been at CPU_FULL_PCT or more over the last minute AND at least
  * half its agent cap is mid-turn. More work there only slows what runs: on 2026-12-23 placement took lothdesktop from 6 to 21
  * agents mid-turn in 40 minutes at 100% CPU, and its daemon stalled up to 25.7 s. CPU alone is no reason: one cargo build fills
  * every core, and a computer with few agents still takes work then (w10073, lothsahn: speed is the measure).
  */
-export function swampedWhy(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents'>): string | undefined {
+export function swampedWhy(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'kept' | 'maxAgents' | 'cpuWaived'>): string | undefined {
+  if (p.cpuWaived) return undefined;
   const cap = p.maxAgents;
-  if (p.cpuPct === undefined || p.cpuPct < CPU_FULL_PCT || p.midTurn < Math.max(1, Math.ceil(cap / 2))) return undefined;
-  return `CPU ${p.cpuPct}% over the last minute with ${p.midTurn} of ${cap} agents mid-turn: new work waits until it eases (w10397)`;
+  if (p.cpuPct === undefined || p.cpuPct < CPU_FULL_PCT || workingOn(p) < Math.max(1, Math.ceil(cap / 2))) return undefined;
+  return `CPU ${p.cpuPct}% over the last minute with ${workingOn(p)} of ${cap} agents mid-turn: new work waits until it eases (w10397)`;
 }
 
 /**
@@ -511,10 +513,16 @@ export function agentBusyReasons(p: Computer): string[] {
   }
   const pct = memPct(p);
   if (pct !== undefined && pct >= AGENT_RAM_CRITICAL_PCT) out.push(`RAM ${pct}% used`);
-  else if (pct !== undefined && pct >= RAM_BUSY_PCT && p.midTurn >= ramPauseAt(p.maxAgents)) out.push(`RAM ${pct}% used with ${p.midTurn} of ${p.maxAgents} agents mid-turn`);
+  else if (pct !== undefined && pct >= RAM_BUSY_PCT && workingOn(p) >= ramPauseAt(p.maxAgents)) out.push(`RAM ${pct}% used with ${workingOn(p)} of ${p.maxAgents} agents mid-turn`);
   if (p.agentSeats !== undefined && p.agentSeats <= 0) out.push('no agent seat in any sandbox');
   return out;
 }
+
+/**
+ * w11648: `p` as FFU work reads it. The one FFU build of a computer with steadyFfu does not wait for the CPU other agents' test
+ * runs fill: on m3 CPU at 95% or more with half its cap mid-turn was 6% of two days. Every other reason stands.
+ */
+export const forFirstFfu = (p: Computer): Computer => (p.firstFfuBuild && !p.cpuWaived ? { ...p, cpuWaived: true } : p);
 
 /** An agent slot for work that needs no editor (w1098). */
 export const hasAgentRoom = (p: Computer) => agentBusyReasons(p).length === 0;
@@ -534,6 +542,8 @@ export const hasRoomFor = (p: Computer, kind: NeedKind) => (kind === 'game' ? ha
 export interface RoomNow {
   game: string[];
   agent: string[];
+  /** w11648: computers with an agent place for FFU work alone (forFirstFfu): only their CPU bars the rest. */
+  ffuAgent?: string[];
   /** `except` (w6876): the requests the hold lets through (holdLetsThrough); for them that computer is room (roomIds). */
   held: { id: string; why: string; for: NeedKind[]; except?: string[] }[];
   /**
@@ -666,6 +676,12 @@ export function roomNow(places: readonly Computer[], prefs: PlacementPrefs = {})
   for (const p of places) {
     const kinds = (['game', 'agent'] as const).filter((k) => hasRoomFor(p, k));
     if (!kinds.length) {
+      if (p.firstFfuBuild && !p.noBuildWork && !p.noNewHeavyWork && !hold.has(p.id) && !min.has(p.id) && hasAgentRoom(forFirstFfu(p))) {
+        (out.ffuAgent ??= []).push(p.id);
+        out.slots![`agent:${p.id}`] = 1;
+        out.fit![p.id] = fitOf(p);
+        continue;
+      }
       // w10898: no room for want of memory alone: a Queued FFU request says so (ffuMissingText)
       const busy = agentBusyReasons(p);
       if (busy.length && busy.every((b) => b.startsWith('RAM '))) out.fit![p.id] = { ...fitOf(p), memShort: busy[0] };
@@ -769,9 +785,9 @@ export const RAM_LOAD_FLOOR_PCT = 70;
  * - its CPU use over the last minute,
  * - its RAM % when >= RAM_LOAD_FLOOR_PCT (70%).
  */
-export function loadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes'>): number {
+export function loadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'kept' | 'maxAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes'>): number {
   const cap = p.maxAgents;
-  const agents = cap > 0 ? Math.round((100 * p.midTurn) / cap) : 100;
+  const agents = cap > 0 ? Math.round((100 * workingOn(p)) / cap) : 100;
   const ci = (p.ciBusy ?? 0) * CI_BUSY_LOAD_PCT;
   const ram = memPct(p);
   const ramLoad = ram !== undefined && ram >= RAM_LOAD_FLOOR_PCT ? ram : 0;
@@ -782,7 +798,7 @@ export function loadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'c
  * Effective load for FFU work (w10073): factors FFU build-slot utilization (used / max) into loadOf so new FFU builds
  * spread across computers with free FFU slots before any box saturates its slots and Rust compiler CPU/RAM.
  */
-export function ffuLoadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes' | 'ffuSlotsFree' | 'ffuSlotsMax'>): number {
+export function ffuLoadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'kept' | 'maxAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes' | 'ffuSlotsFree' | 'ffuSlotsMax'>): number {
   const base = loadOf(p);
   if (!p.ffuSlotsMax || p.ffuSlotsMax <= 0 || p.ffuSlotsFree === undefined) return base;
   const used = Math.max(0, p.ffuSlotsMax - p.ffuSlotsFree);
@@ -868,22 +884,23 @@ function spread(open: Computer[], last: string | undefined, kind: NeedKind): { p
  * (prefs.hold, w1089) is never picked. `kind`: game work needs a game sandbox and an editor's worth of RAM, other work
  * (w1098) only an agent slot; both go through hasRoomFor.
  */
-export function pickComputer(places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}, kind: NeedKind = 'game', workflows = false, live: boolean | FirstKind = false): { pick: Computer; why: string } | undefined {
+export function pickComputer(places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}, kind: NeedKind = 'game', live: boolean | FirstKind = false): { pick: Computer; why: string } | undefined {
   if (kind === 'agent' || prefs.ffu) {
     // w8420: placement never picks a computer that takes no build or test work (its noBuildWork setting, w8509), for any work: most agent work
     // runs a repo's tests, and a move or a lost worker's restart does not know whether its work is read-only. Read-only
     // agent work goes there only when it is started there by name (start_agent with its sandbox); game work never has room.
     const never = places.filter((p) => p.noBuildWork);
     if (never.length) {
-      const p = pickComputer(places.filter((x) => !x.noBuildWork), last, prefs, kind, workflows, live);
+      const p = pickComputer(places.filter((x) => !x.noBuildWork), last, prefs, kind, live);
       return p && { pick: p.pick, why: `${p.why}; ${never.length} computer(s) that take no build or test work left out (w8420)` };
     }
   }
   if (prefs.ffu) {
+    if (kind === 'agent') places = places.map(forFirstFfu); // w11648
     // w11267: nor FFU work on one that takes no new heavy work; other agent work still goes there.
     const no = places.filter((p) => p.noNewHeavyWork);
     if (no.length) {
-      const p = pickComputer(places.filter((x) => !x.noNewHeavyWork), last, prefs, kind, workflows, live);
+      const p = pickComputer(places.filter((x) => !x.noNewHeavyWork), last, prefs, kind, live);
       return p && { pick: p.pick, why: `${p.why}; ${no.map((x) => x.id).join(', ')} left out: no new heavy work there (w11267)` };
     }
     // w7548/w10073: count free ffu build slots (and disk admission) as capacity before placing FFU work.
@@ -892,7 +909,7 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
     const full = places.filter((p) => p.ffuSlotsFull || p.cargoShort);
     if (full.length) {
       const avail = places.filter((x) => !x.ffuSlotsFull && !x.cargoShort);
-      const p = avail.length ? pickComputer(avail, last, prefs, kind, workflows, live) : undefined;
+      const p = avail.length ? pickComputer(avail, last, prefs, kind, live) : undefined;
       if (!p) return undefined;
       const hold = holdOf(prefs);
       const avoid = avoidOf(prefs);
@@ -908,7 +925,7 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
     const t = pickTimed(places, prefs, firstKind as TimedKind);
     if (t) return t;
     // Never on a computer that takes no timed runs (w1861): with none other open the work waits.
-    const rest = pickComputer(places.filter((p) => !p.noTimedRuns), last, prefs, kind, workflows);
+    const rest = pickComputer(places.filter((p) => !p.noTimedRuns), last, prefs, kind);
     return rest && { pick: rest.pick, why: `timed work, but no computer${firstKind === 'timed' ? '' : ` on ${firstKind.slice(6)}`} has room; so the general placement: ${rest.why}${noTimedNote(places)}${timedSkipped(places, prefs, firstKind === 'timed' ? undefined : firstKind.slice(6))}` };
   }
   if ((firstKind === 'live' || firstKind === 'build') && kind === 'game') {
@@ -928,18 +945,8 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
       else if (!hasRoom(p)) skipped.push(`${id} is busy (${busyReasons(p).join('; ')})${firstKind === 'build' && p.online ? ': an urgent release clears it first (build_plan coming with its work_id), then goes there' : ''}`);
       else return { pick: p, why: `${f.label} goes to the first with room in ${f.key} (${first.join(' > ')}; ${f.why})${p.benchQueue && firstKind === 'build' ? `; it ${timedText(p.benchQueue)}: the release's exclusive tickets go first after the leg running now` : ''}${p.benchLock ? `; ${benchText(p.benchLock)}: its worker waits for it before it starts its ${firstKind === 'live' ? 'editor' : 'build'}` : ''}` };
     }
-    const rest = pickComputer(places, last, prefs, kind, workflows);
-    return rest && { pick: rest.pick, why: `${f.label}, but ${skipped.join(', ')}; so the general placement: ${rest.why}` };
-  }
-  if (workflows) {
-    // Work that changes .github/workflows (w1463): first among the computers whose gh may push it, then as any other work.
-    const able = places.filter((p) => p.workflows === true);
-    const p = pickComputer(able, last, prefs, kind);
-    if (p) return { pick: p.pick, why: `its gh token may push .github/workflows (w1463); ${p.why}` };
     const rest = pickComputer(places, last, prefs, kind);
-    if (!rest) return undefined;
-    const none = able.length ? `every computer whose gh may push .github/workflows (${able.map((x) => x.id).join(', ')}) is busy or held` : 'no computer reports a gh token with the workflow scope';
-    return { pick: rest.pick, why: `${none}, so its workflow push must go from elsewhere; ${rest.why}` };
+    return rest && { pick: rest.pick, why: `${f.label}, but ${skipped.join(', ')}; so the general placement: ${rest.why}` };
   }
   const hold = holdOf(prefs);
   const avoid = avoidOf(prefs);
@@ -1077,7 +1084,7 @@ export function nonGameLine(places: readonly Computer[], last?: string, prefs: P
  */
 export function liveLine(places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}): string | undefined {
   if (places.length < 2) return undefined;
-  const p = pickComputer(places, last, prefs, 'game', false, true);
+  const p = pickComputer(places, last, prefs, 'game', true);
   if (!p) return `No computer has room for Live view work now${heldNote(places, prefs, 'game')}.`;
   return `Next Live view work (game work whose worker streams a Live view, w1600): ${p.pick.id} (${p.why}).`;
 }
@@ -1089,7 +1096,7 @@ export function liveLine(places: readonly Computer[], last?: string, prefs: Plac
 /** Where the next timed work goes (w1628), or undefined with fewer than two computers. */
 export function timedLine(places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}): string | undefined {
   if (places.length < 2) return undefined;
-  const p = pickComputer(places, last, prefs, 'game', false, 'timed');
+  const p = pickComputer(places, last, prefs, 'game', 'timed');
   // w1863: legs promised a named computer come before new timed work there, and are said whichever computer is next.
   const hold = holdOf(prefs);
   const legs = places
@@ -1109,21 +1116,9 @@ export function timedLine(places: readonly Computer[], last?: string, prefs: Pla
 
 export function buildLine(places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}): string | undefined {
   if (places.length < 2) return undefined;
-  const p = pickComputer(places, last, prefs, 'game', false, 'build');
+  const p = pickComputer(places, last, prefs, 'game', 'build');
   if (!p) return `No computer has room for urgent release work now${heldNote(places, prefs, 'game')}.`;
   return `Next urgent release work (a quick or urgent release, w1639; a normal release is FFBox's and needs none): ${p.pick.id} (${p.why}); its build runs in ${p.pick.id}/slot1 (w1668): start it there when FREE, else anywhere there and build_plan moves it in.`;
-}
-
-/**
- * Where the next piece of work that changes .github/workflows goes (w1463: four pushes of a workflow file were refused for a
- * machine's gh token without the `workflow` scope), and each computer's gh login; undefined when no daemon reported one yet.
- * Such work needs no editor, so it is placed by agent slot; a game request that also changes a workflow file is noted at start_agent.
- */
-export function workflowLine(places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}): string | undefined {
-  if (!places.some((p) => p.gh)) return undefined;
-  const p = pickComputer(places, last, prefs, 'agent', true);
-  const each = places.map((x) => `${x.id} ${x.gh ?? 'not reported'}: ${x.workflows === true ? 'yes' : x.workflows === false ? 'no' : 'unknown'}`).join('; ');
-  return `Next work that changes .github/workflows (its push needs a gh token with the workflow scope, w1463): ${p ? `${p.pick.id} (${p.why})` : 'no computer has an agent slot now'}. Each computer's gh login may push it: ${each}. A person's vault GitHub token, where machines.githubFromVault is on, takes the login's place for their work.`;
 }
 
 /**
@@ -1175,14 +1170,13 @@ export function capacityLines(places: readonly Computer[], last?: string, prefs:
   const base = { ...prefs, priority: undefined };
   const next = preferLine(places, last, base);
   const how = prefer.length || avoid.size || hold.size || min.size ? `placement.prefer first${prefer.length && spillOf(prefs) < 100 ? `, spilling to the next under ${spillOf(prefs)}% load (placement.spillAtPercent, w2054)` : ''}, avoided last${hold.size ? ', held never' : ''}${min.size ? ', reserved only for the work they take' : ''}, the rest spread by room` : 'game-repo work is spread by room';
-  const wf = workflowLine(places, last, base);
   const live = liveLine(places, last, base);
   const build = buildLine(places, last, base);
   const timed = timedLine(places, last, base);
   const reserved = reservedLine(places, last, base);
   const window = windowLine(places, last, base);
   const ffu = ffuLine(places, last, base);
-  return [`## Capacity (${how}; docs/machines.md, "Placing work")`, ...lines, ...(next ? [next] : []), ...(live ? [live] : []), ...(build ? [build] : []), ...(timed ? [timed] : []), nonGameLine(places, last, base), ...(window ? [window] : []), ...(ffu ? [ffu] : []), ...(wf ? [wf] : []), ...(reserved ? [reserved] : [])];
+  return [`## Capacity (${how}; docs/machines.md, "Placing work")`, ...lines, ...(next ? [next] : []), ...(live ? [live] : []), ...(build ? [build] : []), ...(timed ? [timed] : []), nonGameLine(places, last, base), ...(window ? [window] : []), ...(ffu ? [ffu] : []), ...(reserved ? [reserved] : [])];
 }
 
 /**
@@ -1214,16 +1208,10 @@ export const pinnedWork = (reviewRoot?: string) =>
  * or undefined. A soft hint: the work may need this computer (pinnedWork), and a worker
  * going on in its own sandbox stays there.
  */
-export function placementHint(target: string, places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}, reviewRoot?: string, kind: NeedKind = 'game', workflows = false, live: boolean | FirstKind = false): string | undefined {
+export function placementHint(target: string, places: readonly Computer[], last?: string, prefs: PlacementPrefs = {}, reviewRoot?: string, kind: NeedKind = 'game', live: boolean | FirstKind = false): string | undefined {
   const here = places.find((p) => p.id === target);
   if (!here) return undefined;
-  const p = pickComputer(places, last, prefs, kind, workflows, live);
-  // Work that changes .github/workflows on a computer whose gh may not push it (w1463): said even when nothing better has room.
-  if (workflows && here.workflows !== true) {
-    const lacks = here.workflows === false ? 'lacks the workflow scope, so GitHub will refuse its push of a workflow file' : 'may not be able to push a workflow file (its scopes are unknown)';
-    const better = p && p.pick.id !== target && p.pick.workflows === true ? `; ${p.pick.id}'s gh may push it (${p.pick.gh ?? '?'}; ${p.why}): put this work there unless it needs ${target}` : '; no computer whose gh may push it has room now: the worker pushes the rest and hands the workflow file on (its brief says so)';
-    return ` Note: this work changes .github/workflows, and ${target}'s gh token (${here.gh ?? 'not reported yet'}) ${lacks}${better}.`;
-  }
+  const p = pickComputer(places, last, prefs, kind, live);
   if (!p || p.pick.id === target) return undefined;
   const avoided = avoidOf(prefs).get(target);
   const held = holdOf(prefs).get(target);
@@ -1248,7 +1236,8 @@ export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'b
   const want = needs?.map((n) => n.toLowerCase());
   const ids: string[] = [];
   const unfit: { id: string; why: string }[] = [];
-  for (const id of roomIds(r, w.needs ?? 'game', w.priority, w.id)) {
+  const first = r.ffuAgent?.length && w.needs === 'agent' && !w.pair && isFfuCargoWork(w) ? r.ffuAgent : []; // w11648
+  for (const id of [...roomIds(r, w.needs ?? 'game', w.priority, w.id), ...first]) {
     if (want?.length && !want.includes(id.toLowerCase())) continue;
     const why = unfitWhy(w, id, r.fit, needs);
     if (why) unfit.push({ id, why });

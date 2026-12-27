@@ -117,8 +117,8 @@ GET /api/for-me?after=<seq>
   of the person's in that project, above the last line held when the message was posted, takes the oldest message
   waiting there. A send the project answers with a note (`/compact`) or as a repeat leaves no line to wait for, so it
   is taken off at once. The "Sent to" note under the box is for a message the router placed, with its reason, for 8 s;
-  a message the person placed needs none. The view draws its own toasts: the project's page, with the app's, is hidden
-  under it, so before this a failed send said nothing here.
+  a message the person placed needs none. Toasts are the whole page's, drawn once over
+  this view and every project (w11644, `web/src/toasts.ts`): a failed send says so here too.
 
 - **The first read is capped (w8980).** The view draws nothing of the projects ("Reading your projects…") until every
   project's first /for-me has answered, or 2 s have passed and at least one has (`FIRST_READ_CAP_MS`, `stillWaiting` in
@@ -258,8 +258,9 @@ it.
   they were.
 - **What a probe of the live portal found (w8938).** Three small things, each with one answer; `e2e/masterLiveFindings.spec.ts`
   has the tests. (1) On a phone a toast lay over the message box. Up to 899 px, the width at which this view is one
-  pane, toasts show at the top: under the tab bar, and in this view under its Chat / Waiting switch too
-  (`body:has(.master-switch) .toasts`), and a tap goes through one. A toast may lie over a page's first line for its few
+  pane, toasts show at the top, under the page's bars (the tab bar, this view's Chat / Waiting switch, a page's header with
+  its menu button, its tabs: `components/Toasts.tsx` measures where they end), and a tap goes through one, as a click
+  does on a desktop. A confirmation goes 3 s after it appears; an error stays with a Dismiss button (w11644). A toast may lie over a page's first line for its few
   seconds, never over the message box or the bars. There a stack is one note, not cards laid over the chat: the toasts
   are joined (no gap, square corners where two meet, one hairline between them); the note is `--border-2` with a
   `--grey` edge, lighter than a card and than the person's own bubble (the first try's fill was 1 apart from the

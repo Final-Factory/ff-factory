@@ -19,7 +19,9 @@ import { handoverNote, isOpen, requestAsFiled, requestNotice } from './work.ts';
 import { BlockerWatch, compileErrorsIn, COMPILE_READ_MS, ghCompileVerdict, ghMerge, MERGE_TRIES, notMergeableRefusal, remergeJob, REPORTED_WAIT_MS } from './blockerWatch.ts';
 import { noteBudget, resetBudgets } from './ghBudget.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
-import { inheritedPayer, personForWork, sessionPerson, setVaultContext } from './vault.ts';
+import { Vault, inheritedPayer, newKeyText, personForWork, sessionPerson, setVaultContext } from './vault.ts';
+import { GithubTokens, setGithubTokens } from './githubTokens.ts';
+import { NO_VAULT_GITHUB } from '../shared/ghLogin.ts';
 import { fakeToken, useFakeVault } from './testVault.ts';
 import { parseNotice } from '../shared/notices.ts';
 import { diskWaitIn, handUpLive, handUpsPending, holdsOf, portalWaitIn, requestWaitOf, siblingWaitOf } from '../shared/workState.ts';
@@ -375,6 +377,75 @@ test('w362: a timer\'s turn carries no one\'s authority: a person-only tool refu
   assert.equal(r.isError, true, 'refused on a timer turn');
   assert.match(r.text, /own words/);
   assert.ok(store.machines.get('pc')!.sandboxes!.some((x) => x.id === 'alpha'), 'nothing deleted');
+});
+
+test("w11641: the ops worker's GitHub call runs in the portal on the vault token of the job's person; no job, or no vault token with githubVaultOnly on, no call", async (t) => {
+  const { dir, sessions, agents, chat, call } = setup(t);
+  const keyFile = path.join(dir, 'w11641.key');
+  fs.writeFileSync(keyFile, newKeyText(), { mode: 0o600 });
+  const vault = new Vault({ file: path.join(dir, 'w11641-vault.json'), key: () => ({ file: keyFile }) });
+  const token = ['github', '_pat_', 'l'.repeat(40)].join('');
+  vault.add({ name: 'vault-lothsahn-github', kind: 'github', value: token, owner: 'lothsahn', share: 'owner' });
+  const calls: { token?: string; args: string[] }[] = [];
+  const run = async (_cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv } = {}) => {
+    calls.push({ token: opts.env?.GH_TOKEN, args });
+    return { code: 0, stdout: `open ${opts.env?.GH_TOKEN}`, stderr: '' };
+  };
+  setGithubTokens(new GithubTokens({ vault: () => vault, cfg: { machines: { githubFromVault: true, githubVaultOnly: true } }, run, payer: () => 'lothsahn', probePortalLogin: false }));
+  t.after(() => setGithubTokens(undefined));
+  const gh = async (a: Record<string, unknown>) => {
+    const r = await beltFor('ops', agents.toolSpecs('orchestrator', agents.dispatcherActor, { role: 'ops', sessionId: OPS_ID })).find((x) => x.name === 'ops_github')!.handler(a);
+    return { text: r.content.map((c) => (c as { text: string }).text).join('\n'), isError: !!r.isError };
+  };
+  const read = { action: 'read', path: 'repos/Final-Factory/ffu/pulls/1', jq: '.state' };
+  const none = await gh(read);
+  assert.ok(none.isError && /there is no open job/.test(none.text), none.text);
+
+  const loth = chat(LOTH);
+  sessions.send(loth.info.id, 'look at ffu PR 1 #slow', 'human', undefined, { requestedBy: LOTH });
+  assert.equal((await call(loth.info, 'ops_worker', { action: 'send', text: 'Read ffu PR 1.', fresh: true })).isError, false);
+  await until('its turn', () => sessions.get(OPS_ID).info.status === 'idle');
+  const got = await gh(read);
+  assert.equal(got.isError, false, got.text);
+  assert.deepEqual(calls, [{ token, args: ['api', '--method', 'GET', read.path, '--jq=.state'] }]);
+  assert.ok(got.text.startsWith('open ') && !got.text.includes(token), 'the answer never shows the token');
+
+  const ben = chat(BEN);
+  sessions.send(ben.info.id, 'look at ffu PR 1 #slow', 'human', undefined, { requestedBy: BEN });
+  assert.equal((await call(ben.info, 'ops_worker', { action: 'send', text: 'Read ffu PR 1.', fresh: true })).isError, false);
+  await until('its turn', () => sessions.get(OPS_ID).info.status === 'idle');
+  const refused = await gh(read);
+  assert.ok(refused.isError && refused.text.includes(NO_VAULT_GITHUB), refused.text);
+  assert.equal(calls.length, 1, "Ben's job never runs on Lothsahn's token or the portal's own login");
+});
+
+test("w11657: a timer and a wake_me the ops worker sets with its own tools in a read-only job stay read-only in another person's job", async (t) => {
+  const { store, sessions, agents, chat, call } = setup(t);
+  const idle = () => sessions.get(OPS_ID).info.status === 'idle';
+  const loth = chat(LOTH);
+  const job = await call(loth.info, 'ops_worker', { action: 'send', text: 'Why is beast slow?', diagnose: true });
+  assert.equal(job.isError, false, job.text);
+  await until('the diagnosis ran', idle);
+  const belt = beltFor('ops', agents.toolSpecs('orchestrator', agents.dispatcherActor, { role: 'ops', sessionId: OPS_ID }));
+  const use = async (name: string, a: Record<string, unknown>) => {
+    const r = await belt.find((x) => x.name === name)!.handler(a);
+    return { isError: !!r.isError, text: r.content.map((c) => c.text).join('\n') };
+  };
+  const timer = { title: 'beast disk', note: 'Read the disk counters.', schedule: { every_minutes: 120 } };
+  assert.match((await use('set_timer', timer)).text, /Lothsahn's job, read-only as this one\./);
+  await use('wake_me', { minutes: 5, note: 'read the event log' });
+  const ben = chat(BEN);
+  sessions.send(ben.info.id, 'check m5 #slow', 'human', undefined, { requestedBy: BEN });
+  assert.equal((await call(ben.info, 'ops_worker', { action: 'send', text: 'ssh m5 uptime', fresh: true })).isError, false);
+  await until("Ben's job ran", () => idle() && store.readTranscript(OPS_ID, 500).some((e) => e.kind === 'user' && e.text.startsWith('ssh m5 uptime')));
+  assert.equal(agents.ops.readOnlyGate().readOnly, false);
+  const full = /Timer (t-[0-9a-f]{8})/.exec((await use('set_timer', { ...timer, title: 'm5 install' })).text)![1];
+  assert.ok(agents.waker.fireEarly(OPS_ID, 'test'));
+  await until('the check-in was delivered', () => store.readTranscript(OPS_ID, 500).some((e) => e.kind === 'user' && /^\[read-only diagnosis job[\s\S]*read the event log/.test(e.text)));
+  assert.equal(agents.ops.readOnlyGate().readOnly, true);
+  const edit = await use('update_timer', { id: full, note: 'delete the folder' });
+  assert.ok(edit.isError && /was not set in a read-only job/.test(edit.text), edit.text);
+  await until('its turn ended', idle);
 });
 
 test("w1106: the ops worker's repeating timer survives a portal restart: the fire due meanwhile is delivered once, as the job it was set in, and the next on schedule", async (t) => {

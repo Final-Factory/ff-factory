@@ -35,6 +35,7 @@ export type { DataGuardConfig, Footprint };
 import { TAIL_FILE_BYTES, writeTailFile, type Store } from './store.ts';
 import { filePieces, lineBlocks } from './filePieces.ts';
 import { mediaHolds } from './mediaRetention.ts';
+import { whileCleaning } from './whileCleaning.ts';
 
 const gzipAsync = promisify(zlib.gzip);
 const yieldNow = () => new Promise<void>((r) => setImmediate(r));
@@ -374,62 +375,67 @@ export async function runDataGuard(o: {
     run.held = { why: paused, chats: ids.length, bytes: ids.reduce((a, id) => a + bytesOf.get(id)!, 0) };
     return run;
   }
-  const due: { id: string; pictures: Picture[] }[] = [];
-  for (const id of ids) {
-    try {
-      due.push({ id, pictures: await picturesOf(path.join(uploads, id)) });
-    } catch (e) {
-      run.error = `the pictures of ${id} could not be listed, so it stays: ${(e as Error).message}`;
-    }
-  }
-  // Pictures something still names stay when their chat goes: an open request, a waiting card, or an orchestrator's own chat.
-  const names = new NamedPictures(due.flatMap((d) => d.pictures.map((p) => p.id)));
-  let unread = false;
-  if (due.some((d) => d.pictures.length)) {
-    names.read(holds.text);
-    const going = new Set(ids);
-    for (const id of bytesOf.keys()) {
-      const kind = o.store.sessions.get(id)?.kind;
-      const role = o.spend.session(id)?.role;
-      if (going.has(id) || !((kind && kind !== 'worker') || (role && role !== 'worker'))) continue;
+  if (!ids.length) return run;
+  // w11651: a chat's pictures go with it, so never beside another that deletes these files; the next pass does it.
+  const turn = await whileCleaning(path.dirname(uploads), 'data guard', async () => {
+    const due: { id: string; pictures: Picture[] }[] = [];
+    for (const id of ids) {
       try {
-        await names.readTranscript(path.join(o.dir, `${id}.jsonl`));
+        due.push({ id, pictures: await picturesOf(path.join(uploads, id)) });
       } catch (e) {
-        unread = true;
-        run.error = `the orchestrator chat ${id} could not be read (${(e as Error).message}): old chats with pictures stay until it can be, because it may name them`;
-        break;
+        run.error = `the pictures of ${id} could not be listed, so it stays: ${(e as Error).message}`;
       }
     }
-  }
-  for (const { id, pictures } of due) {
-    if (unread && pictures.length) continue;
-    // Written to, or its session started again, since the plan (w11167).
-    if (fileWrites.busy(path.join(o.dir, `${id}.jsonl`)) || live(id)) continue;
-    const kept = pictures.filter((p) => names.named.has(p.id));
-    const gone = pictures.filter((p) => !names.named.has(p.id));
-    const bytes = bytesOf.get(id)!;
-    const pictureBytes = gone.reduce((a, p) => a + p.bytes, 0);
-    try {
-      // Written first: a stop half way leaves a line too many, never a deletion nobody can explain.
-      await recordDeleted(record, { at: run.at, id, bytes, pictures: gone.map((p) => p.name), pictureBytes, ...(kept.length ? { kept: kept.map((p) => p.name) } : {}) });
-    } catch (e) {
-      // A disk too full to write to must not stop what frees it.
-      run.error = `${record} could not be written: ${(e as Error).message}`;
+    // Pictures something still names stay when their chat goes: an open request, a waiting card, or an orchestrator's own chat.
+    const names = new NamedPictures(due.flatMap((d) => d.pictures.map((p) => p.id)));
+    let unread = false;
+    if (due.some((d) => d.pictures.length)) {
+      names.read(holds.text);
+      const going = new Set(ids);
+      for (const id of bytesOf.keys()) {
+        const kind = o.store.sessions.get(id)?.kind;
+        const role = o.spend.session(id)?.role;
+        if (going.has(id) || !((kind && kind !== 'worker') || (role && role !== 'worker'))) continue;
+        try {
+          await names.readTranscript(path.join(o.dir, `${id}.jsonl`));
+        } catch (e) {
+          unread = true;
+          run.error = `the orchestrator chat ${id} could not be read (${(e as Error).message}): old chats with pictures stay until it can be, because it may name them`;
+          break;
+        }
+      }
     }
-    try {
-      await removeTranscript(o.dir, id);
-      run.pruned++;
-      run.prunedBytes += bytes;
-      o.spend.setTranscript(id, { state: 'pruned', prunedAt: run.at });
-      if (kept.length) for (const p of gone) await fileWrites.remove(path.join(uploads, id, p.name));
-      else await fileWrites.removeTree(path.join(uploads, id));
-      run.pictures += gone.length;
-      run.pictureBytes += pictureBytes;
-      run.picturesKept += kept.length;
-    } catch (e) {
-      run.error = (e as Error).message;
+    for (const { id, pictures } of due) {
+      if (unread && pictures.length) continue;
+      // Written to, or its session started again, since the plan (w11167).
+      if (fileWrites.busy(path.join(o.dir, `${id}.jsonl`)) || live(id)) continue;
+      const kept = pictures.filter((p) => names.named.has(p.id));
+      const gone = pictures.filter((p) => !names.named.has(p.id));
+      const bytes = bytesOf.get(id)!;
+      const pictureBytes = gone.reduce((a, p) => a + p.bytes, 0);
+      try {
+        // Written first: a stop half way leaves a line too many, never a deletion nobody can explain.
+        await recordDeleted(record, { at: run.at, id, bytes, pictures: gone.map((p) => p.name), pictureBytes, ...(kept.length ? { kept: kept.map((p) => p.name) } : {}) });
+      } catch (e) {
+        // A disk too full to write to must not stop what frees it.
+        run.error = `${record} could not be written: ${(e as Error).message}`;
+      }
+      try {
+        await removeTranscript(o.dir, id);
+        run.pruned++;
+        run.prunedBytes += bytes;
+        o.spend.setTranscript(id, { state: 'pruned', prunedAt: run.at });
+        if (kept.length) for (const p of gone) await fileWrites.remove(path.join(uploads, id, p.name));
+        else await fileWrites.removeTree(path.join(uploads, id));
+        run.pictures += gone.length;
+        run.pictureBytes += pictureBytes;
+        run.picturesKept += kept.length;
+      } catch (e) {
+        run.error = (e as Error).message;
+      }
     }
-  }
+  });
+  if ('held' in turn) run.held = { why: `${turn.held} is deleting files`, chats: ids.length, bytes: ids.reduce((a, id) => a + bytesOf.get(id)!, 0) };
   return run;
 }
 

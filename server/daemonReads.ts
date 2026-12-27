@@ -217,7 +217,9 @@ export function daemonShell(cmd: string, r: DaemonReads): { named: boolean; why?
     why:
       `Refused in the FF Factory daemon's folder ${r.dir}: ${why}. A worker only reads there (w3670): cat, head, tail, less, wc, zcat, grep, rg, ls, find (no -exec or -delete), ` +
       `Get-Content, Select-String, Get-ChildItem, and read-only git in its src folder, of ${DAEMON_READ_ALLOW.join(', ')}, and ${HOST_READ_ALLOW.join(', ')} beside it. ` +
-      'Writing, deleting, moving or running anything there stays refused; copy a log into your $TMPDIR with `tail -n 2000 <log> > "$TMPDIR/daemon.log"` to work on it.',
+      'Writing, deleting, moving or running anything there stays refused; copy a log into your $TMPDIR with `tail -n 2000 <log> > "$TMPDIR/daemon.log"` to work on it. ' +
+      // w11653: the exact form, and where another daemon's log is read.
+      `The form that works, as a command of its own: \`tail -n 200 "${r.dir.replace(/\\/g, '/')}/logs/daemon.log"\`. For the portal's events, or another install's daemon, use mcp__machine__portal_logs.`,
   });
   // A word as the path it names: home spellings to "~", a flag's inline value (-Path:x, --file=x) to x.
   const asPath = (w: string) => {

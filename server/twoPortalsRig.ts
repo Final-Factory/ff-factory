@@ -76,6 +76,7 @@ export interface Look {
   ended: number[];
   /** The workers whose request it knows to be open. */
   owned: string[];
+  mayReturn: string[];
   scalesRunners: boolean;
   watchesDisk: boolean;
 }
@@ -134,6 +135,7 @@ export class Rig {
     this.hub = makePortal(path.join(this.scratch, 'hubdata'), () => url);
     this.cell = makePortal(path.join(this.scratch, 'celldata'), () => `${url}/p/${PROJECT}`);
     this.hub.mm.projectsFor = () => (this.share ? [{ project: PROJECT, ...this.share, profile: 'full' as const }] : []);
+    this.hub.mm.projectsGone = () => (this.share ? [] : [PROJECT]);
     this.token = this.hub.mm.register({
       id: MACHINE,
       host: MACHINE,
@@ -309,15 +311,17 @@ export class Rig {
   /** The project daemon is not started yet because the main portal's workers are still in the game sandboxes. */
   waitsForSandboxes = () => /waits for this computer's game sandboxes/.test(this.logOf('hub'));
   /** The hub's half of a disconnect. */
-  unassign(): void {
+  unassign(force = false): void {
     this.share = undefined;
-    this.hub.mm.post(MACHINE, { type: 'project_unassign', project: PROJECT } satisfies ToDaemon, false);
+    this.hub.mm.post(MACHINE, { type: 'project_unassign', project: PROJECT, ...(force ? { force } : {}) } satisfies ToDaemon, false);
   }
   cellDown = () =>
     until('the project daemon stopped', async () => {
       if (await this.up('cell')) await this.tick('cell').catch(() => undefined);
       return !this.cell.mm.isOnline(MACHINE) && !(await this.up('cell'));
     }, () => this.tail('hub') + this.tail('cell'));
+  /** The disconnect is over: the sandboxes are the main daemon's again. */
+  gone = () => until('the project gone from this computer', () => /unassigned from project \S+; its folder .* stays, and the game sandboxes are the hub's again/.test(this.logOf('hub')), () => this.tail('hub'));
   tick = (side: Side) => this.op(side, 'tick');
   /** Each daemon that is up says what it holds. */
   async tickBoth(): Promise<void> {
@@ -388,8 +392,14 @@ export class Rig {
     p.sessions.get(w.id)?.stop?.();
     await until('it stopped', async () => !(await this.look(w.side)).live.includes(w.id));
     p.store.putWork({ ...p.store.work.get(w.request)!, status: 'done' } as WorkItem);
-    this.tellWork(w.side);
-    await until('its daemon told that its request is closed', async () => !(await this.look(w.side)).owned.includes(w.id));
+    // It ran as a standing agent only to need no sandbox, and a standing agent never counts as finished (w11194).
+    p.store.sessions.get(w.id)!.kind = 'worker';
+    // Told again until it holds: the portal may still wait for word that its message arrived, and the worker counts as one that may return.
+    await until('its daemon told that its request is closed and nothing brings it back', async () => {
+      this.tellWork(w.side);
+      const l = await this.look(w.side);
+      return !l.owned.includes(w.id) && !l.mayReturn.includes(w.id);
+    });
   }
   /** What the portal says of its workers, told to its daemon now rather than at the next heartbeat. */
   tellWork(side: Side): void {
@@ -488,6 +498,7 @@ export class Rig {
     };
     old();
     await this.tickBoth();
+    await this.op(side, 'waits');
     const plan = await this.ask<'cleanup_result'>(side, { type: 'cleanup_now', dryRun: true });
     for (const x of plan.summary?.planned ?? []) {
       const rel = path.relative(this.scratch, x.path);
@@ -541,6 +552,7 @@ export class Rig {
     }
     // To look at a failure: RIG_LOGS names a folder that gets both daemons' logs.
     const logs = process.env.RIG_LOGS;
+    if (logs) fs.mkdirSync(logs, { recursive: true });
     if (logs) for (const s of ['hub', 'cell'] as const) if (fs.existsSync(path.join(this.appDir(s), 'rig.log'))) fs.copyFileSync(path.join(this.appDir(s), 'rig.log'), path.join(logs, `${path.basename(this.scratch)}-${s}.log`));
     this.server.closeAllConnections();
     this.server.close();

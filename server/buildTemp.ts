@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { RunResult } from './proc.ts';
+import { parseStartTimes, startTimesQuery } from '../machine/processStart.ts';
+import { run, type RunResult } from './proc.ts';
 
 /**
  * The tracked files a build changes for its own use while it runs (w11620). The game's scripts/nightly/build_player.sh
@@ -50,14 +51,41 @@ export function parseBuildTemp(text: string): BuildTemp | undefined {
   return out.pid > 0 && out.startedMs > 0 ? out : undefined;
 }
 
-export function buildRuns(b: BuildTemp, now = Date.now()): boolean {
-  if (now - b.startedMs > BUILD_MAX_MS) return false;
+/**
+ * The build's own shell writes `started` (`date +%s`, build_temp.sh), so its process is always the older of the two; but
+ * `started` is cut to the whole second, so that process can seem up to a second younger. Past that it is another one: on
+ * a GitHub runner a killed build's pid was a bash's 1.3 s after `started`. Within it the two cannot be told apart, and
+ * the files are left alone until the next save.
+ */
+const START_ROUNDING_MS = 1_000;
+
+function pidAnswers(pid: number): boolean {
   try {
-    process.kill(b.pid, 0);
+    process.kill(pid, 0);
     return true;
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === 'EPERM';
   }
+}
+
+async function startOf(pid: number): Promise<number | undefined> {
+  const q = startTimesQuery([pid]);
+  // The program can be refused (a sandboxed Mac's ps, EPERM): then the start is unknown, and the save goes on.
+  const r = await run(q.cmd, q.args, { env: q.env, timeoutMs: 30_000 }).catch(() => undefined);
+  return r && parseStartTimes(r.stdout).get(pid);
+}
+
+/**
+ * Whether the build still runs. A pid that answers is not enough (w11645): Windows gives a dead process's number out
+ * again within a second or two, and the save then took the killed build for a running one and left its settings in the
+ * sandbox. A process that started after the build declared itself is another one. One whose start cannot be read counts
+ * as the build while its pid answers: files a running build still reads must not change under it.
+ */
+export async function buildRuns(b: BuildTemp, now = Date.now(), startTime = startOf, answers = pidAnswers): Promise<boolean> {
+  if (now - b.startedMs > BUILD_MAX_MS || !answers(b.pid)) return false;
+  const born = await startTime(b.pid);
+  if (born !== undefined) return born <= b.startedMs + START_ROUNDING_MS;
+  return answers(b.pid);
 }
 
 type Git = (args: string[], env?: NodeJS.ProcessEnv) => Promise<RunResult>;
@@ -99,7 +127,7 @@ export async function takeOutBuildTemp(o: {
     return undefined;
   }
   if (!build) return undefined;
-  const running = buildRuns(build);
+  const running = await buildRuns(build);
   const declared = new Map(build.files.map((f) => [f.path, f]));
   const changed = (await must(['diff', 'HEAD', '--name-only', '-z', '--diff-filter=M', '--no-renames'], "listing the build's changes")).split('\0').filter(Boolean);
 

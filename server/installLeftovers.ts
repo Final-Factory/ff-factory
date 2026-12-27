@@ -3,7 +3,7 @@ import { hasCleanSuffix, packUnchecked, withoutCleanSuffix } from './renameAway.
 import os from 'node:os';
 import path from 'node:path';
 import type { FfuFloorMode } from './ffuFloor.ts';
-import { GIT_NOT_RUN, GIT_REFUSED, dropNested, hasRealCommits, localWorkWhy, isRepoAt, neverDelete, emptyRepo, reposUnder, unpushedWorkWhy, closedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
+import { CLOSED_LATELY, GIT_NOT_RUN, GIT_REFUSED, dropNested, hasRealCommits, localWorkWhy, isRepoAt, neverDelete, emptyRepo, reposUnder, unpushedWorkWhy, closedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
 import { expandShortNamesAsync, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
@@ -1401,7 +1401,7 @@ export function gitIgnoredEvidence(repo: string, timeoutMs = 60_000): Promise<st
  * Why a rebuildable cache stays for a git repo in it, at any depth (w11008), or undefined. A bare repository there is as a rule a
  * tool's download (cargo's git/db), so only what no remote has keeps it.
  */
-async function repoInCache(p: string, unpushedWork: (dir: string, gone?: string) => Promise<unknown>): Promise<string | undefined> {
+export async function repoInCache(p: string, unpushedWork: (dir: string, gone?: string) => Promise<unknown>): Promise<string | undefined> {
   const { repos, unread } = await reposUnder(p);
   for (const { repo, bare } of repos) if (!bare || (await unpushedWork(repo, p))) return `holds a git repo (${repo})`;
   return unread && `not every folder in it could be searched for git repos (${unread})`;
@@ -1805,6 +1805,8 @@ export async function planInstallLeftovers(o: {
    * none waits for them; the daemon's closedSessionDirs). Absent: the portal has not said, and none is judged closed.
    */
   closed?: string[];
+  /** w11194: those of `closed` whose worker counts as closed for less than closedSessionMinutes: they wait, however long nothing was written. */
+  closedLately?: string[];
   /**
    * w11194: those of `closed` whose worker was told that its temp folder is erased after its DONE and said DONE itself on every
    * request (server/saidDone.ts): they go with no check for unsaved work. Absent: none, and every folder keeps the check.
@@ -1887,6 +1889,7 @@ export async function planInstallLeftovers(o: {
   /** What keeps a finished worker's clone (w11545): uncommitted and untracked files too, not only commits and stashes. */
   const closedWorkOf = o.closedWork ?? o.unpushedWork ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('unpushed', d, () => closedWorkWhy(d, 60_000, 0, gone), now) : (d: string, gone?: string) => closedWorkWhy(d, 60_000, 0, gone));
   const closed = new Set((o.closed ?? []).map(norm));
+  const closedLately = new Set((o.closedLately ?? []).map(norm));
   const saidDone = new Set((o.saidDone ?? []).map(norm));
   const items = new Map<string, CleanupItem>();
   const listed = new Map<string, string>();
@@ -2036,13 +2039,17 @@ export async function planInstallLeftovers(o: {
   /**
    * The folder of a stopped worker whose requests all closed (w3656, lothsahn, 2026-11-08: "once a request closes, why
    * doesn't its temp directory get cleaned up?"): it goes whole once nothing in it was written for closedSessionMinutes,
-   * on every pass, hourly ones included. A clone with commits on no remote, a stash, uncommitted or untracked files (w11545),
+   * and its worker counts as closed for as long (o.closedLately, w11194), on every pass, hourly ones included. A clone with commits on no remote, a stash, uncommitted or untracked files (w11545),
    * or one git cannot judge stays, listed (cleanup.ts closedWorkWhy). A live session, a process naming the folder,
    * or an unknown process list keeps it all; Windows' rename before the delete skips a folder with a file open in it.
    * True when the folder was judged here.
    */
   const closedSession = async (dir: string, t: string): Promise<boolean> => {
     if (!closed.has(norm(dir))) return false;
+    if (closedLately.has(norm(dir))) {
+      closedKept.set(dir, `${CLOSED_LATELY} ${s.closedSessionMinutes || 15} min`);
+      return true;
+    }
     if (live(dir)) {
       closedKept.set(dir, 'in use: a live session or sandbox holds it');
       return false;
@@ -2059,6 +2066,11 @@ export async function planInstallLeftovers(o: {
     const mins = s.closedSessionMinutes || 15;
     // w11194: it was told that its folder is erased, and said DONE itself: nothing in it is asked about unsaved work.
     const erase = saidDone.has(norm(dir));
+    // w11194: the wait counts from the last write anywhere in it, so nothing older in it goes before that.
+    if (!erase && (await touchedWhy(dir, now - mins * 60_000)) === 'changed') {
+      closedKept.set(dir, 'changed recently');
+      return true;
+    }
     await takeApart(dir, t, erase ? `the temp folder of a worker that said DONE itself, erased as it was told, untouched for ${mins} min (w11194)` : `the temp folder of a stopped worker whose requests all closed, untouched for ${mins} min (w3656)`, mins * 60_000, 0, true, erase);
     return true;
   };

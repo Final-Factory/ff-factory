@@ -12,6 +12,9 @@ import http from 'node:http';
  *
  * A reserve is a floor only while its project has work waiting (a refused start in the last WAITING_MS): the last free
  * slots go to a project under its reserve with a start waiting. Nothing running is stopped.
+ *
+ * w11648: on a computer with `steadyFfu` the reserve of each running child is a floor at all times. A project's portal reads the
+ * computer as full and sends no start, so no refusal ever said that it had work waiting, and the last place went to others.
  */
 export const ADMISSION = {
   /** A start admitted but not yet in its child's census holds its slot this long. */
@@ -50,6 +53,8 @@ export interface MachineHolds {
   total: number;
   /** The parent's own agents mid-turn (Final Factory's). */
   parentUsed: number;
+  /** w11648: the computer's memory pressure when it is not normal: no project whose places are kept at all times starts anything then. */
+  pressure?: 'warn' | 'critical';
 }
 
 interface ProjectState extends ProjectShare {
@@ -64,6 +69,27 @@ interface ProjectState extends ProjectShare {
 /** The parent's admission over its children (pure: no clock or I/O of its own). Exported for tests. */
 export class Admission {
   private readonly projects = new Map<string, ProjectState>();
+  /** w11648: whether this project's reserve is kept at all times (steadyFfu, and its child runs). */
+  private readonly steady: (project: string) => boolean;
+
+  constructor(steady: (project: string) => boolean = () => false) {
+    this.steady = steady;
+  }
+
+  /**
+   * w11648: the places kept now for a project whose reserve holds at all times, over what it uses. One place of the computer is never
+   * kept: with a total of 1 the parent could start nothing, ever.
+   */
+  kept(project: string, now: number, total: number): number {
+    let left = total - 1;
+    for (const [id, p] of this.projects) {
+      if (!this.steady(id)) continue;
+      const n = Math.max(0, Math.min(left, p.reserve) - this.usedOf(p, now).size);
+      if (id === project) return n;
+      left -= Math.min(left, p.reserve);
+    }
+    return 0;
+  }
 
   /** Take on a project's share, or change it (its census kept). */
   set(project: string, share: ProjectShare): void {
@@ -106,12 +132,13 @@ export class Admission {
     return new Set([...p.counted, ...p.pending.keys()]);
   }
 
-  /** The slots the reserves of projects with work waiting still claim, leaving out `except`. */
-  private owed(now: number, except?: string): number {
+  /** The slots the reserves of projects with work waiting (w11648: or kept at all times) still claim, leaving out `except`. */
+  private owed(now: number, total: number, except?: string): number {
     let n = 0;
     for (const [id, p] of this.projects) {
-      if (id === except || p.refusedAt === undefined || now - p.refusedAt > ADMISSION.WAITING_MS) continue;
-      n += Math.max(0, p.reserve - this.usedOf(p, now).size);
+      if (id === except) continue;
+      const waiting = p.refusedAt !== undefined && now - p.refusedAt <= ADMISSION.WAITING_MS;
+      n += waiting ? Math.max(0, p.reserve - this.usedOf(p, now).size) : this.kept(id, now, total);
     }
     return n;
   }
@@ -122,7 +149,8 @@ export class Admission {
     if (!p) return `this machine is not assigned to project ${project} ${ADMISSION_TAG}`;
     const why = this.refusal(project, p, sessionId, holds, now);
     if (why) {
-      p.refusedAt = now;
+      // w11648: one refused for memory pressure alone waits for the pressure, so it claims no place from the others
+      p.refusedAt = holds.pressure && this.steady(project) ? undefined : now;
       return why;
     }
     p.refusedAt = undefined;
@@ -139,13 +167,14 @@ export class Admission {
     if (holds.agentsHold) return `this machine is held for agents: ${holds.agentsHold}; send again when the hold is lifted ${ADMISSION_TAG}`;
     if (holds.guard) return `this machine starts no agent now: ${holds.guard}; send again when that is over ${ADMISSION_TAG}`;
     if (holds.bench) return `this machine is held by an exclusive bench ticket (${holds.bench}); send again when it ends ${ADMISSION_TAG}`;
+    if (holds.pressure && this.steady(project)) return `this machine's memory pressure is ${holds.pressure}: it starts no more of project ${project}'s agents until that eases (w11648) ${ADMISSION_TAG}`;
     if (mine.size >= p.cap) return `already ${mine.size} agents mid-turn for project ${project} on this machine (its cap ${p.cap}) ${ADMISSION_TAG}`;
     const all = holds.parentUsed + this.childrenUsed(now);
     const free = holds.total - all;
     if (free <= 0) return `already ${all} agents mid-turn on this machine, every project's together (its total ${holds.total}) ${ADMISSION_TAG}`;
     // Under its own reserve it takes a free slot; at or over it, only one no waiting project's reserve still claims.
     if (mine.size >= p.reserve) {
-      const owed = this.owed(now, project);
+      const owed = this.owed(now, holds.total, project);
       if (free <= owed) return `already ${all} agents mid-turn on this machine; its last ${free} free slot(s) are held for other projects under their reserve ${ADMISSION_TAG}`;
     }
     return undefined;
@@ -160,7 +189,7 @@ export class Admission {
     const all = parentUsed + this.childrenUsed(now);
     const free = total - all;
     if (free <= 0) return `already ${all} agents mid-turn on this machine, every project's together (its total ${total}) ${ADMISSION_TAG}`;
-    const owed = this.owed(now);
+    const owed = this.owed(now, total);
     if (free <= owed) return `already ${all} agents mid-turn on this machine; its last ${free} free slot(s) are held for other projects under their reserve ${ADMISSION_TAG}`;
     return undefined;
   }
@@ -185,6 +214,30 @@ export interface ChildReport {
   holding?: boolean;
   /** w11545: asked to leave (ChildReportReply.leaving), and nothing of it runs here any more: no worker, no agent host, no sandbox work. */
   drained?: boolean;
+  /** w11573: asked to leave and not yet drained: what still runs of it here. */
+  running?: LeavingRun[];
+}
+
+/** w11573: one worker (or one other thing) that holds up a project's disconnect. Never what it works on. */
+export interface LeavingRun {
+  /** Its session id. */
+  id: string;
+  sandbox?: string;
+  /** "its turn runs", in a few words. */
+  what: string;
+}
+
+/** At most this many are named. */
+export const LEAVING_RUNS_MAX = 40;
+
+/** From another process: only what has the right shape, cut to length. */
+export function leavingRuns(v: unknown): LeavingRun[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  return v.slice(0, LEAVING_RUNS_MAX).flatMap((x) => {
+    const r = x as Partial<LeavingRun> | null;
+    if (!r || typeof r.id !== 'string' || !r.id || typeof r.what !== 'string') return [];
+    return [{ id: r.id.slice(0, 80), ...(typeof r.sandbox === 'string' && r.sandbox ? { sandbox: r.sandbox.slice(0, 80) } : {}), what: r.what.slice(0, 120) }];
+  });
 }
 
 /** w8946: parent state returned in POST /report answers so a shared-root child stays in sync with parent pause/grow/sessions. */
@@ -269,6 +322,7 @@ export function startAdmissionServer(d: AdmissionServerDeps, port = 0): Promise<
           ...(typeof body.unityEditors === 'number' && Number.isInteger(body.unityEditors) && body.unityEditors >= 0 ? { unityEditors: body.unityEditors } : {}),
           ...(body.holding === true ? { holding: true } : {}),
           ...(body.drained === true ? { drained: true } : {}),
+          ...(Array.isArray(body.running) ? { running: leavingRuns(body.running) } : {}),
         });
         const extra = d.reportReply?.(project) ?? {};
         return reply(200, { ok: true, ...extra });

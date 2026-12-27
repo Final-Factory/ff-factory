@@ -14,7 +14,6 @@ import type { AccountIdentity } from './usage.ts';
 import type { StaleContext } from './staleOutput.ts';
 import type { SessionOwner } from './resumable.ts';
 import type { RemoteVoiceStatus } from '../shared/voice.ts';
-import type { GhLogin } from '../shared/ghLogin.ts';
 import type { SteamClient } from '../shared/steam.ts';
 import type { SelfRebootInfo } from '../shared/selfReboot.ts';
 import type { DesktopSession } from '../shared/desktop.ts';
@@ -24,6 +23,7 @@ import type { BenchHourRow } from '../shared/benchHours.ts';
 import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import type { UsageSample } from '../shared/usageHistory.ts';
 import type { HeavyBar, ShellBars } from '../shared/workSettings.ts';
+import type { FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import type { AttachmentRef, BenchLock, FfuSlotsReport, BenchPriority, BenchQueueReport, NoTimedRuns, TimedAskMark, BenchState, BenchWarning, CompactionTrigger, CleanupSummary, HostHealth, HostStats, ImageFile, ImageInput, Machine, MachinePause, LiveStageStep, MachineSandbox, PermissionMode, PersonPlayReport, PlayerCacheReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, TranscriptEvent, UnitySlotsReport, WorkerFenceReport } from '../shared/types.ts';
 
 /**
@@ -37,6 +37,8 @@ export interface ProjectOccupancy {
   cap: number;
   reserve: number;
   running: boolean;
+  /** w11648: the places its parent keeps free for it now (steadyFfu), over `workers`; absent: none. They count as taken for everyone else. */
+  kept?: number;
 }
 
 /**
@@ -64,7 +66,8 @@ export interface ProjectOccupancy {
  * ignores, and `transcribe`/`voice_warm`, which the portal sends only to a daemon that offered it.
  * Also (w656, no bump): `saveWork` in the hello and `save_work`, sent only to a daemon that offered it, answered by
  * `save_result`, which an older portal never asks for and drops.
- * Also (w1463, no bump): `gh_login`, the machine's gh account and scope names, which an older portal drops.
+ * Also (w11633, no bump): `ownGithub` in the hello and `own_github`, the daemon's own vault GitHub token, sent only to a daemon
+ * that offered it. The `gh_login` an older daemon still sends (w1463) is dropped.
  * Also (w2459, no bump): `steam_client`, the machine's Steam client and signed-in account, which an older portal drops.
  * Also (w6792, no bump): `self_reboot`, whether the machine may reboot itself when its daemon stays stuck and when it last
  * did (or would have), which an older portal drops.
@@ -462,6 +465,11 @@ export type ToDaemon =
    * carrying the pass's summary; `dryRun`: plan only, nothing removed (older daemons ignore both and run a real pass).
    */
   | { type: 'cleanup_now'; id?: string; dryRun?: boolean }
+  /**
+   * w11640: remove the build output (`target/`) of these released ffu slots and nothing else, answered by an `ffu_slots_cleared`.
+   * A message of its own, not a field on `cleanup_now`: an older daemon would ignore the field and run a whole real pass.
+   */
+  | { type: 'ffu_slots_clear'; id: string; slots: string[]; dryRun?: boolean; by: string }
   /** w10337: FFU work was just refused there for disk space: a low-space pass now, unless one runs or ran minutes ago, or a timed run holds it. An older daemon ignores it. */
   | { type: 'cleanup_room'; why: string }
   /** w8518: run `worker.ts prompt-rules --remove-gone` now (a worker's firewall_remove_gone), answered by a `remove_gone_result`. */
@@ -559,6 +567,12 @@ export type ToDaemon =
   /** GitHub App installation tokens for this machine's runs (w1519, docs/github-apps.md): the whole set, each time it changes. */
   | { type: 'gh_app_tokens'; tokens: GhAppToken[] }
   /**
+   * The vault GitHub token the daemon's own git and gh use (w11633, machine/vaultGithub.ts), after each hello that offered
+   * `ownGithub` and whenever it changes. `label` is its vault name and last four; `missing` says why there is none;
+   * `vaultOnly` is config machines.githubVaultOnly there: with no token, refuse rather than use the computer's own login.
+   */
+  | { type: 'own_github'; token?: string; label?: string; missing?: string; vaultOnly?: boolean }
+  /**
    * A live view (w1398, docs/live-view.md), answered by `live_result`. start: stream the sandbox's running game to the
    * portal at /machine/live/<liveId>; stop; command: one of the game's live commands (look.material.list|set|reset), with
    * `note` (who moved which knob) written into the session's conversation, held for its next message and counted as
@@ -596,12 +610,13 @@ export type ToDaemon =
    */
   | { type: 'project_assign'; project: string; cap: number; reserve: number; token: string; profile?: 'light' | 'full' }
   /** w8913 S3: the assignment is over: the child daemon stops; its folder stays. Sent only to a daemon that offered `childDaemons`. */
-  | { type: 'project_unassign'; project: string }
+  | { type: 'project_unassign'; project: string; /** w11573: do not wait for its workers: end those that still run. Sent only to a daemon that offered `projectForce`. */ force?: boolean }
   /**
-   * w8913 S3: every project this machine is assigned to, at each welcome: a child of a project not listed stops (unassigned
-   * while the link was down); a listed one takes its cap and reserve. Sent only to a daemon that offered `childDaemons`.
+   * w8913 S3: every project this machine is assigned to, at each welcome: a listed one takes its cap and reserve. A child of a
+   * project in `gone` stops (unassigned while the link was down). One in neither list goes on (w11567); a daemon from before that
+   * stops every child not in `projects`. Sent only to a daemon that offered `childDaemons`.
    */
-  | { type: 'project_sync'; projects: { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[] }
+  | { type: 'project_sync'; projects: { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[]; gone?: string[] }
   /**
    * w8913 S5a (docs/multi-project.md §4.6): the hub's secret for a remote cell this machine runs (an instance put under the
    * hub in place). The daemon keeps it in `<root>/secrets/cells/<project>/hub-secret` (machine/cellSecrets.ts), the file the
@@ -671,6 +686,8 @@ export type FromDaemon =
       liveViews?: DaemonLiveView[];
       /** It keeps GitHub App installation tokens for its runs (w1519, `gh_app_tokens`). An older portal ignores it. */
       ghApp?: boolean;
+      /** Its own git and gh run on a vault token the portal sends (w11633, `own_github`). An older portal ignores it. */
+      ownGithub?: boolean;
       /** It compacts an idle agent's conversation on request (w1469, `compact`) and says a compaction's turn end in `signal` `meta`. An older portal ignores it. */
       compact?: boolean;
       /** It runs timed runs on a play-only machine (w1946, `timed_run`), and the ones it holds now, running first. An older portal ignores both. */
@@ -698,6 +715,8 @@ export type FromDaemon =
       fullProfileChild?: boolean;
       /** w11545: this daemon and a full-profile child know each other's workers on the root they share. The hub assigns a full profile only to a daemon that says so. */
       fullProfileShared?: boolean;
+      /** w11573: it can carry out a disconnect by force (`project_unassign` with `force`). */
+      projectForce?: boolean;
       /** w8913 S5a: it keeps the hub's secret of a remote cell on this machine (`cell_secret`). An older portal ignores it. */
       cellSecrets?: boolean;
       /** Its owner's pause (w1532, machine/pause.ts): from its tray, its schedule or a person's input. An older portal ignores it. */
@@ -734,6 +753,8 @@ export type FromDaemon =
    * rollout of that project on this machine, which fails nothing of the parent's), or an assignment it could not carry out.
    */
   | { type: 'project_rollout'; project: string; ok: boolean; why?: string }
+  /** w11573: a project_unassign waits: what of the project still runs on this machine (session ids and sandboxes, never what they work on). An older portal ignores it. */
+  | { type: 'project_leaving'; project: string; since?: string; running: { id: string; sandbox?: string; what: string }[] }
   /** w11545: a project_unassign is carried out: nothing of the project runs here, and its credential can go. */
   | { type: 'project_unassigned'; project: string }
   /** w8913 S5a: whether it kept a remote cell's secret (`cell_secret`): the file it wrote, or why not. */
@@ -808,6 +829,8 @@ export type FromDaemon =
   | { type: 'usage_history_sync'; samples: UsageSample[] }
   /** The answer to a `cleanup_now` with an id (w459). */
   | { type: 'cleanup_result'; id: string; ok: boolean; summary?: CleanupSummary; error?: string }
+  /** w11640: the answer to an `ffu_slots_clear`: what went (or would go) and why each other slot stayed. */
+  | { type: 'ffu_slots_cleared'; id: string; ok: boolean; result?: FfuSlotClearResult; error?: string }
   /** w8518: the answer to a `remove_gone_now`: the run's whole output (both lists, every removed: and kept line). */
   | { type: 'remove_gone_result'; id: string; ok: boolean; output: string; error?: string }
   /** The answer to a `disk_usage_now` (w8091): the last breakdown kept, and the scan running now. */
@@ -853,11 +876,6 @@ export type FromDaemon =
   | { type: 'steam_start_result'; id: string; ok: boolean; state: 'already' | 'started' | 'refused' | 'failed'; text: string }
   /** The answer to an `ffu_runner_adopt` (w7650): adopted, already, refused or failed, and what the daemon did. */
   | { type: 'ffu_runner_adopt_result'; id: string; ok: boolean; state: 'adopted' | 'already' | 'refused' | 'failed'; text: string }
-  /**
-   * The machine's own gh login (w1463, machine/ghLogin.ts): the account and its token's scope names, never the token. After
-   * each reading (at start, every 30 minutes, when gh's hosts file changes) and after each hello. An older portal drops it.
-   */
-  | { type: 'gh_login'; gh: GhLogin }
   /**
    * The machine's Steam client (w2459, machine/steamClient.ts): installed, running, the signed-in account id and display
    * name, never its login name, and its desktop session (locked or not: shared/desktop.ts). After each reading that changed

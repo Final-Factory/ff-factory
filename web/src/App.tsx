@@ -18,6 +18,7 @@ import { Toasts } from './components/Toasts';
 import { reloadNow, useNewVersion } from './freshness';
 import { altPortalLink } from './altUrl';
 import { BASE } from './base';
+import { allWaiting } from '../../shared/waiting';
 import { getState, PageBaseContext, personalOrchestrators, sessionIndex, setDrawer, toast, toastError, useMountedPages, useProject, useStore, wantSession } from './store';
 import { sessionRoute } from './attention';
 import { displayName, fmtBytes, fmtClock, href, navigate, useMediaQuery, useRoute, type Route } from './util';
@@ -45,9 +46,12 @@ const PanelFallback = (
 export function App() {
   // w8913: the project tab bar, over whatever the page shows (none for a login with one project).
   return (
-    <ProjectTabs>
-      <ProjectPage />
-    </ProjectTabs>
+    <>
+      <ProjectTabs>
+        <ProjectPage />
+      </ProjectTabs>
+      <Toasts />
+    </>
   );
 }
 
@@ -113,7 +117,10 @@ function Page() {
 
 /** The browser tab's title, with the Waiting on you count in front (w6825: the same count as the panel and the bell). */
 function BrowserTitle({ brand }: { brand: string }) {
-  const waiting = useAttention().length;
+  const here = useAttention().length;
+  // w11643: on a portal-only hub this page is All projects: its title counts what that tab counts.
+  const all = useStore((s) => (s.tabsCurrent === 'portal' && BASE === '' && s.tabsPortal && s.tabs ? allWaiting(s.tabs, here).n : undefined));
+  const waiting = all ?? here;
   useEffect(() => {
     document.title = waiting ? `(${waiting}) ${brand}` : brand;
   }, [waiting, brand]);
@@ -185,7 +192,6 @@ function Shell({ app }: { app: AppState }) {
         {newStanding && <StandingAgentModal app={app} onClose={() => setNewStanding(false)} />}
         {newMachine && <AddMachineModal app={app} onClose={() => setNewMachine(false)} />}
       </Suspense>
-      <Toasts />
     </div>
   );
 }
@@ -260,7 +266,6 @@ function ConnectingSplash() {
           </div>
         )}
       </div>
-      <Toasts />
     </div>
   );
 }
@@ -413,11 +418,6 @@ const HostBanner = memo(function HostBanner({ host, app }: { host?: HostStatus; 
     // A GitHub token that lacks a requirement (w904): its fix is on github.com; Re-check now reads it again at once.
     if (w.kind === 'github-token') {
       bars.push({ key: `token-${w.id}`, kind: 'warn', lead: 'A GitHub token needs updating.', rest: w.text, action: { label: 'Re-check now', onClick: () => void recheckGithub() } });
-      continue;
-    }
-    // A machine's own gh login that GitHub refuses (w5932): a person signs gh in again at that computer.
-    if (w.kind === 'gh-login') {
-      bars.push({ key: `token-${w.id}`, kind: 'warn', lead: 'GitHub refuses a computer\'s gh login.', rest: w.text });
       continue;
     }
     // GitHub's rate limit on a token's account (w1186): no permission is missing, so nothing to edit on github.com.

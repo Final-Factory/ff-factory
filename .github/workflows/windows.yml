@@ -77,6 +77,10 @@ on:
       - 'server/w11194ClosedTempPack.test.ts'
       - 'machine/closedTempPack.ts'
       - 'server/w11194SaidDone.test.ts'
+      - 'server/w11194ClosedWait.test.ts'
+      - 'machine/closedSince.ts'
+      - 'server/sessionSweep.ts'
+      - 'server/gitBashPath.ts'
       - 'server/saidDone.ts'
       - 'server/installLeftovers.ts'
       - 'scripts/cleanupTurnsTestKit.ts'
@@ -108,6 +112,9 @@ on:
       - 'server/firefox.test.ts'
       - 'server/hostWatch.test.ts'
       - 'server/ffuSlotLease.test.ts'
+      - 'server/w11639FfuTakeSavesWork.test.ts'
+      - 'server/w11639FfuTakeRefuses.test.ts'
+      - 'server/w11639TestKit.ts'
       - 'server/junctionDelete.test.ts'
       - 'server/junctionRmWarn.test.ts'
       - 'server/junctionRmWarn.ts'
@@ -215,6 +222,7 @@ on:
       - 'server/w5630MacEditorFence.test.ts'
       - 'server/w7019RunnerMove.test.ts'
       - 'server/w9161AgyMcpRelay.test.ts'
+      - 'server/w11567LeftHosts.test.ts'
       - 'server/agyQuery.ts'
       - 'server/agyMcpRelay.mjs'
       - '.github/windows-tests.txt'
@@ -252,13 +260,16 @@ jobs:
     # its 900 s (runs 48270546835, 48514262061, 48520748743, 48524147438, 2026-12-09/10) and the watchdog ended shard 2
     # with no test failing on three of the four; server/ffuSlots.test.ts alone took 706-764 s on the runner (real git, 99
     # tests one after another), so no shard count gets the shard that holds it under 15 min with room.
-    name: Windows tests (${{ (github.event_name == 'schedule' || inputs.all) && 'the whole suite, ' || '' }}${{ matrix.shard }}/${{ (github.event_name == 'schedule' || inputs.all) && 6 || 4 }})
+    # w11650: the listed files in six shards too. The list had grown to 157 files, and a quarter's whole job took 4.3-8.6 min
+    # on green pull requests of 2026-12-27 against the step's 8 min watchdog, which ended a shard with no test failing (run
+    # 52066325235).
+    name: Windows tests (${{ (github.event_name == 'schedule' || inputs.all) && 'the whole suite, ' || '' }}${{ matrix.shard }}/6)
     runs-on: windows-latest
     timeout-minutes: 27
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON((github.event_name == 'schedule' || inputs.all) && '[1, 2, 3, 4, 5, 6]' || '[1, 2, 3, 4]') }}
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -289,7 +300,7 @@ jobs:
           ALL: ${{ github.event_name == 'schedule' || inputs.all }}
           FF_TEST_FILE_TIMES: ${{ runner.temp }}/file-times.json
         run: |
-          shard=(--test-shard=${{ matrix.shard }}/$([ "$ALL" = true ] && echo 6 || echo 4))
+          shard=(--test-shard=${{ matrix.shard }}/6)
           if [ "$ALL" = true ]; then
             files=(server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts)
           else

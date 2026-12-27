@@ -197,29 +197,29 @@ test('w1600: Live view work goes to BEAST first when it has room; other game wor
   assert.deepEqual(DEFAULT_LIVE, ['beast']);
   const cs = [idle('beast', 6), idle('lothdesktop', 5), idle('m5', 3)];
   assert.equal(pickComputer(cs, undefined, M5_FIRST)!.pick.id, 'm5', 'game work: placement.prefer as before');
-  const live = pickComputer(cs, undefined, M5_FIRST, 'game', false, true)!;
+  const live = pickComputer(cs, undefined, M5_FIRST, 'game', true)!;
   assert.equal(live.pick.id, 'beast');
   assert.match(live.why, /^Live view work goes to the first with room in placement\.live \(beast; w1600/);
   // Work that needs no editor never streams a Live view: the flag changes nothing for it.
-  assert.equal(pickComputer(cs, undefined, M5_FIRST, 'agent', false, true)!.pick.id, 'm5');
+  assert.equal(pickComputer(cs, undefined, M5_FIRST, 'agent', true)!.pick.id, 'm5');
   // placement.live set: its order wins.
-  assert.equal(pickComputer(cs, undefined, { ...M5_FIRST, live: ['LothDesktop', 'beast'] }, 'game', false, true)!.pick.id, 'lothdesktop');
+  assert.equal(pickComputer(cs, undefined, { ...M5_FIRST, live: ['LothDesktop', 'beast'] }, 'game', true)!.pick.id, 'lothdesktop');
 });
 
 test('w1600: BEAST full, held or avoided: Live view work falls back to the general placement, and says why', () => {
   const full: Computer = { ...idle('beast', 6), live: 6, midTurn: 6 };
   const cs = [full, idle('lothdesktop', 5), idle('m5', 3)];
-  const p = pickComputer(cs, undefined, M5_FIRST, 'game', false, true)!;
+  const p = pickComputer(cs, undefined, M5_FIRST, 'game', true)!;
   assert.equal(p.pick.id, 'm5');
   assert.match(p.why, /^Live view work, but beast is busy \(6 agents mid-turn of 6\); so the general placement: first with room in placement\.prefer \(m5 > lothdesktop\)/);
-  const held = pickComputer([idle('beast', 6), idle('m5', 3)], undefined, { ...M5_FIRST, hold: { beast: 'Ben testing' } }, 'game', false, true)!;
+  const held = pickComputer([idle('beast', 6), idle('m5', 3)], undefined, { ...M5_FIRST, hold: { beast: 'Ben testing' } }, 'game', true)!;
   assert.equal(held.pick.id, 'm5');
   assert.match(held.why, /beast is held \(Ben testing\)/);
-  const avoided = pickComputer([idle('beast', 6), idle('m5', 3)], undefined, { avoid: { beast: 'unstable' } }, 'game', false, true)!;
+  const avoided = pickComputer([idle('beast', 6), idle('m5', 3)], undefined, { avoid: { beast: 'unstable' } }, 'game', true)!;
   assert.equal(avoided.pick.id, 'm5');
   assert.match(avoided.why, /beast is avoided \(unstable\)/);
   // Nothing has room at all: no pick, and the line says so.
-  assert.equal(pickComputer([full], undefined, {}, 'game', false, true), undefined);
+  assert.equal(pickComputer([full], undefined, {}, 'game', true), undefined);
   assert.equal(liveLine([full, { ...idle('m5', 3), live: 3, midTurn: 3 }], undefined, {}), 'No computer has room for Live view work now.');
   assert.equal(liveLine([idle('beast', 6)], undefined, {}), undefined, 'one computer: no line, like preferLine');
 });
@@ -235,9 +235,9 @@ test('w1600: the capacity block names where the next Live view work goes, with B
   assert.match(lines[7], /^Next timed work /);
   assert.match(lines[8], /^Next non-game work/);
   // start_agent's note for Live view work placed elsewhere names BEAST; for other game work, the m5.
-  assert.match(placementHint('lothdesktop', cs, undefined, M5_FIRST, undefined, 'game', false, true) ?? '', /^ Note: lothdesktop has \d+% room; the next new Live view work goes to beast \(Live view work goes to/);
+  assert.match(placementHint('lothdesktop', cs, undefined, M5_FIRST, undefined, 'game', true) ?? '', /^ Note: lothdesktop has \d+% room; the next new Live view work goes to beast \(Live view work goes to/);
   assert.match(placementHint('lothdesktop', cs, undefined, M5_FIRST) ?? '', /the next new game-repo work goes to m5/);
-  assert.equal(placementHint('beast', cs, undefined, M5_FIRST, undefined, 'game', false, true), undefined);
+  assert.equal(placementHint('beast', cs, undefined, M5_FIRST, undefined, 'game', true), undefined);
 });
 
 /**
@@ -247,17 +247,17 @@ test('w1600: the capacity block names where the next Live view work goes, with B
 test('w1606: build work goes to placement.build first (beast), falls back when it is held for a coming build, and says so', () => {
   assert.deepEqual(DEFAULT_BUILD, ['beast', 'lothdesktop'], 'w1639, lothsahn: "beast, if offline, LothDesktop"');
   const cs = [idle('beast', 6), idle('lothdesktop', 5), idle('m5', 3)];
-  const b = pickComputer(cs, undefined, M5_FIRST, 'game', false, 'build')!;
+  const b = pickComputer(cs, undefined, M5_FIRST, 'game', 'build')!;
   assert.equal(b.pick.id, 'beast');
   assert.match(b.why, /^Urgent release work goes to the first with room in placement\.build \(beast > lothdesktop; w1639: "beast, if offline, LothDesktop"\)/);
-  assert.equal(pickComputer(cs, undefined, { ...M5_FIRST, build: ['m5'] }, 'game', false, 'build')!.pick.id, 'm5', 'placement.build set: its order wins');
-  assert.equal(pickComputer(cs, undefined, { ...M5_FIRST, live: ['lothdesktop'] }, 'game', false, 'build')!.pick.id, 'beast', 'placement.live is the Live views\' list, not the builds\'');
+  assert.equal(pickComputer(cs, undefined, { ...M5_FIRST, build: ['m5'] }, 'game', 'build')!.pick.id, 'm5', 'placement.build set: its order wins');
+  assert.equal(pickComputer(cs, undefined, { ...M5_FIRST, live: ['lothdesktop'] }, 'game', 'build')!.pick.id, 'beast', 'placement.live is the Live views\' list, not the builds\'');
   // A build coming to BEAST holds it (Agents.placement() adds BuildPlans.holds()): new build work goes elsewhere, saying why.
-  const held = pickComputer(cs, undefined, { ...M5_FIRST, hold: { beast: 'a build is coming at 05:10Z (0.50.0.112, worker abc; w1606): no new work until it is done' } }, 'game', false, 'build')!;
+  const held = pickComputer(cs, undefined, { ...M5_FIRST, hold: { beast: 'a build is coming at 05:10Z (0.50.0.112, worker abc; w1606): no new work until it is done' } }, 'game', 'build')!;
   assert.equal(held.pick.id, 'lothdesktop', 'the next in placement.build');
   assert.match(held.why, /^Urgent release work goes to the first with room in placement\.build/);
   assert.match(buildLine(cs, undefined, M5_FIRST) ?? '', /^Next urgent release work \(a quick or urgent release, w1639; .*\): beast/);
-  assert.match(placementHint('m5', cs, undefined, M5_FIRST, undefined, 'game', false, 'build') ?? '', /the next new urgent release work goes to beast/);
+  assert.match(placementHint('m5', cs, undefined, M5_FIRST, undefined, 'game', 'build') ?? '', /the next new urgent release work goes to beast/);
 });
 
 /**

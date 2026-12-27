@@ -3,7 +3,6 @@
 // can both load it.
 import type { TurnUsage } from './spend.ts';
 import type { GithubPermissionId } from './githubRequirements.ts';
-import type { GhLogin } from './ghLogin.ts';
 import type { SteamClient } from './steam.ts';
 import type { SelfRebootInfo } from './selfReboot.ts';
 import type { DesktopSession } from './desktop.ts';
@@ -913,6 +912,8 @@ export interface FfuSlotsReport {
   pendingGB?: number;
   /** w10337: the GB one build here was measured to add to a slot, only when that is more than a cold build's 14 (machine/ffuSlotAdmission.ts measuredBuildGB). */
   buildGB?: number;
+  /** w11648: what a build in a warm target was measured to add here (measuredBuildGB), only with the pool's steadyFfu and enough measurements. */
+  warmGB?: number;
   /** w10337: the sessions that gave their slot back in the last 30 minutes and took none since: they are not about to build. */
   released?: string[];
   /**
@@ -1546,6 +1547,8 @@ export interface Machine {
   librarySeedGB?: number;
   /** Its sandbox editors run at below-normal priority. Off is the standard on every machine (w10397). */
   unityBelowNormal?: boolean;
+  /** w11648: this computer keeps one FFU build and its agent going (docs/ffu-sandboxes.md, "A computer that always builds"). Absent: off. */
+  steadyFfu?: boolean;
   /** w10397: unityBelowNormal is a choice made since off became the standard, so the portal's one-time change to off is done here. */
   unityPriorityChosen?: true;
   /**
@@ -1625,8 +1628,6 @@ export interface Machine {
   /** Reported by the daemon. */
   /** baseline (w6603, shared/machineBaseline.ts): its tools' versions and feature keys, for the per-OS drift check. */
   info?: { hostname: string; os: string; node: string; claude?: string; daemon: string; platform?: MachinePlatform; baseline?: MachineBaseline; machineConfig?: MachineConfigReport; terminalWindows?: number };
-  /** Its own gh login as its daemon last read it (w1463, shared/ghLogin.ts): the account and scope names, never the token. */
-  gh?: GhLogin;
   /** Its Steam client as its daemon last read it (w2459, shared/steam.ts): installed, running, the signed-in account id and name. */
   steam?: SteamClient;
   /** Whether it reboots itself when its daemon stays stuck, and when it last did or (warn only) would have (w6792, shared/selfReboot.ts). */
@@ -1669,6 +1670,8 @@ export interface MachineSandbox {
   madeHere?: boolean;
   /** w11587: a light folder of another portal on this computer (its own daemon made it): no worker of this portal starts there, and it is neither counted nor cleaned up here. Sent by the daemon. */
   otherPortal?: true;
+  /** w11573: with `otherPortal`: the project it belongs to was disconnected from this computer and left it. An admin may free it; nothing does so by itself. */
+  leftBy?: string;
   git?: GitStatus;
   /**
    * Old agent hosts whose process trees still run here while the daemon stops them (w799): the sandbox is not free
@@ -1750,6 +1753,8 @@ export interface SandboxPoolSettings {
   librarySeedGB?: number;
   /** Protocol 6: start sandbox editors at below-normal priority. */
   belowNormal?: boolean;
+  /** w11648: keep one FFU build and its agent going here (Machine.steadyFfu); an older daemon ignores it. */
+  steadyFfu?: boolean;
   /** w7026: cap on a timed leg's player frame rate (Machine.playerMaxFps); an older daemon ignores it. */
   playerMaxFps?: number;
   /** w7026: launch flags no timed leg's player on this computer starts with (Machine.playerRefusedArgs); an older daemon ignores it. */
@@ -2285,10 +2290,9 @@ export interface TokenWarning {
    * exhausted: every token of the person is used up; held: every token is at a limit (new work waits); reserve: runs are
    * inside the dispatcher's buffer; ci-read: the portal's GitHub token cannot read CI on pull requests (w889); github-token:
    * a GitHub token lacks a required repository or permission, or nears its expiry (w904); github-rate-limit: GitHub is rate
-   * limiting a token's account, which says nothing about the token's permissions (w1186); gh-login: GitHub refuses a
-   * machine's own gh login with 401 (w5932).
+   * limiting a token's account, which says nothing about the token's permissions (w1186).
    */
-  kind: 'exhausted' | 'held' | 'reserve' | 'ci-read' | 'github-token' | 'github-rate-limit' | 'gh-login';
+  kind: 'exhausted' | 'held' | 'reserve' | 'ci-read' | 'github-token' | 'github-rate-limit';
   /** The user id whose pool it is: only that person's pages show it (server/index.ts hostForUser). Absent: for everyone. */
   person?: string;
   /** The owners see it too, besides `person` (w904: a GitHub token that lacks a requirement). */
@@ -3614,6 +3618,8 @@ export interface WorkNeedsYou {
   added?: string;
   /** w11569: its person had this same question before it was asked again: it is not reviewed a second time. */
   shown?: boolean;
+  /** w11569: its person's orchestrator has this question open to them already (that chat's ask_person card): one card, that one, while it is open. */
+  foldedInto?: { sessionId: string; seq: number };
   /** w11569: when its person first had this very question, however often it was asked again since: their words after it count. */
   since?: string;
   /** w11569: when its worker was asked, once, whether it still needs the answer (its report no longer waited on it). */
@@ -4089,6 +4095,8 @@ export interface TrunkBreak {
   bases: string[];
   /** The runs and branches it was read from (the first two/three set the hold). */
   runs: number[];
+  /** w11660: runs read failing on it once its hold had cleared (they held the trunk from before its fix). */
+  lateRuns?: number[];
   branches: string[];
   /** The pull request heads whose gate failed on it: a CI wait on one of them is held, not woken (it failed on the trunk). */
   heads?: string[];
@@ -4960,6 +4968,14 @@ export interface VaultEntryMeta {
   /** kind github-app: uninstall the app from accounts not in appOwners (DELETE /app/installations/{id}); default off. */
   uninstallOthers?: boolean;
   disabled?: boolean;
+  /**
+   * w9742: whether this entry is personal (stored under `/etc/fff-vm/secrets/people/<id>/` on the FFBox host) or global
+   * (shared / build / release account under `vault-extra/`, or VM-only for `github-app`). Derived by `vaultScopeOf`
+   * (matching w9741's host sync rules), never from `owner` alone.
+   */
+  scope?: 'personal' | 'global';
+  /** w9742: relative host storage path (`people/<id>/...`, `vault-extra/<name>`, or `vm-only` for `github-app`). */
+  hostPath?: string;
   /**
    * w8926 (docs/vault.md §17): a Claude entry the main portal lends this project's cell, its owner's own, kept in step
    * with the main portal's vault while the owner allows it. id is the entry's id there; adopted: the cell held the same

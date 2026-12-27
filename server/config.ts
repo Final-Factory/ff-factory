@@ -630,6 +630,13 @@ export interface Config {
      */
     githubFromVault?: boolean | Record<string, boolean>;
     /**
+     * Only vault GitHub tokens (w11633, docs/vault.md section 13.9; default false): what happens where a GitHub call has no
+     * usable vault token. false: the computer's own gh login answers, and the log says once per use that this rule would have
+     * refused it ("log only, w11633"). true: the call is refused with a plain message. Same shape as githubFromVault, the
+     * machine id "portal" for the portal's own calls.
+     */
+    githubVaultOnly?: boolean | Record<string, boolean>;
+    /**
      * Each machine daemon's own clean-up (docs/self-recovery.md): a pass every `everyMinutes` (default 60) and
      * sooner below `softFreeGB` (default 20, w1951). A number for every machine, or per machine with "*" for the rest.
      */
@@ -1617,11 +1624,13 @@ export function checkAccountConfig(cfg: Pick<Config, 'claudeAccounts' | 'machine
       if (v !== 'vault') throw new Error(`config claudeAccounts.${role} is "vault" (a person's own vault pool)${VAULT_PINNED_ROLES.includes(role) ? ', "vault:<entry name>" (one named vault token) or "pool:<login>" (one person\'s pool)' : ''}: every Claude process runs on a vault token (w1078)`);
     }
   }
-  const u: unknown = cfg.machines?.githubFromVault;
-  if (u === undefined || typeof u === 'boolean') return;
-  if (typeof u !== 'object' || u === null || Array.isArray(u)) throw new Error('config machines.githubFromVault is true, false or { "<machine id>" | "*": true | false }');
-  for (const [id, v] of Object.entries(u)) {
-    if (typeof v !== 'boolean') throw new Error(`config machines.githubFromVault.${id} is true or false`);
+  for (const key of ['githubFromVault', 'githubVaultOnly'] as const) {
+    const u: unknown = cfg.machines?.[key];
+    if (u === undefined || typeof u === 'boolean') continue;
+    if (typeof u !== 'object' || u === null || Array.isArray(u)) throw new Error(`config machines.${key} is true, false or { "<machine id>" | "*": true | false }`);
+    for (const [id, v] of Object.entries(u)) {
+      if (typeof v !== 'boolean') throw new Error(`config machines.${key}.${id} is true or false`);
+    }
   }
 }
 

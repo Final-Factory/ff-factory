@@ -19,7 +19,9 @@ import { HUB_PROJECT } from './auth.ts';
 import { FF_ONLY_DATA_FILES, H4_REPORT, buildSplitData, listDirs, listFiles, readReportFile, splitHubConfig, splitSpend, type AgyOwner, type StateFileRaw, type StateRecord, type VaultEntryRaw, type VaultFileRaw } from './h4FinalFactoryCell.ts';
 import { COPIED_FILE, FREED_SUFFIX } from './h4Files.ts';
 import { KEEP_RECORD, KEEP_REQUEST } from './h4KeepSettings.ts';
+import { ownerOf } from './h4Reports.ts';
 import { H4JoinRefusal, isObj, joinTranscripts, newerSide, rejoin, rewriteJson, rewriter, unionLines, type Prefer, type RejoinCtx, type Renumbered } from './h4Rejoin.ts';
+import { lockMedia, MEDIA_LOCK } from './mediaLock.ts';
 import { readTombstone, TOMBSTONE } from './mediaRetention.ts';
 import { numbersProblem, type ProjectNumbers } from './requestNumbers.ts';
 import { checkState } from './store.ts';
@@ -321,12 +323,46 @@ export function joinH4Cell(hubRoot: string, ffCellRoot: string, opts: H4JoinOpti
       if (fs.existsSync(path.join(root, 'data', 'alive.json'))) throw new H4JoinRefusal(`${who} seems to be running (its data/alive.json exists): stop it first`);
     }
   }
+  if (opts.onCopy) return join(hubRoot, ffCellRoot, opts);
+  // free-originals deletes the hub's files for the cell's: not while this counts on either.
+  let release: () => void;
+  try {
+    release = lockMedia([hubRoot, ffCellRoot].map((r) => path.join(r, 'data')).map((d) => [d, ownerOf(d)]), 'rollback');
+  } catch (e) {
+    throw new H4JoinRefusal((e as Error).message);
+  }
+  try {
+    return join(hubRoot, ffCellRoot, opts);
+  } finally {
+    release();
+  }
+}
+
+const SPARE_BYTES = 256 * 1024 ** 2;
+
+/** What of the cell's large files the hub lacks, in bytes, and what the disk has. */
+function mediaToCopy(hubRoot: string, cellRoot: string): { need: number; free: number } {
+  let need = 0;
+  const walk = (rel: string) => {
+    for (const d of listDirs(path.join(cellRoot, rel))) walk(`${rel}/${d}`);
+    for (const f of listFiles(path.join(cellRoot, rel))) if (!exists(path.join(hubRoot, rel, f))) need += fs.lstatSync(path.join(cellRoot, rel, f), { throwIfNoEntry: false })?.size ?? 0;
+  };
+  for (const d of ['data/uploads', 'data/attachments/blobs', 'review']) if (exists(path.join(cellRoot, d))) walk(d);
+  const disk = fs.statfsSync(hubRoot);
+  return { need, free: disk.bavail * disk.bsize };
+}
+
+function join(hubRoot: string, ffCellRoot: string, opts: H4JoinOptions): H4JoinResult {
   // w11564: the hub would drop, at its start, the attachments this join brings back to it.
   const imports = path.join(hubRoot, 'data', 'attachments', 'import');
   if (fs.existsSync(imports) && fs.readdirSync(imports).some((d) => !d.startsWith('.') && d.endsWith(FREED_SUFFIX))) {
     throw new H4JoinRefusal('the hub has not yet dropped the attachments free-originals listed: let its portal run a minute, then try again');
   }
-  clearCutOff(hubRoot);
+  clearCutOff(hubRoot); // First: what a dead join had staged is room.
+  if (!opts.onCopy) {
+    const { need, free } = mediaToCopy(hubRoot, ffCellRoot);
+    if (need && free < need + SPARE_BYTES) throw new H4JoinRefusal(`the chat pictures, attachments and report media only the cell has take ${need} bytes and the disk has ${free} free: make room first`);
+  }
   const base = readMarker(hubRoot);
   const at = opts.now ?? new Date();
   const stamp = at.toISOString().replace(/[-:.]/g, '');
@@ -348,7 +384,7 @@ function stageJoin(hubRoot: string, cellRoot: string, base: Baseline, stage: Sta
   const splitAt = mtime(path.join(hubRoot, MARKER));
   const conflicts = new Set<string>();
   const leftInCell: string[] = [];
-  const consumed = new Set<string>(['work.json', 'state.json', 'vault.json', 'vault-picks.json', 'api-keys.json', 'timers.json', 'wakes.json', 'spend.json', 'spend-days.json', 'declines.json', 'attachments', 'transcripts', 'meters', 'transcript-seals', 'reports', 'orchestrator-memory', 'orchestrator-inbox', 'providers', 'uploads', 'agy-home', 'test-history.db', COPIED_FILE, KEEP_RECORD, KEEP_REQUEST, ...LOG_DIRS]);
+  const consumed = new Set<string>(['work.json', 'state.json', 'vault.json', 'vault-picks.json', 'api-keys.json', 'timers.json', 'wakes.json', 'spend.json', 'spend-days.json', 'declines.json', 'attachments', 'transcripts', 'meters', 'transcript-seals', 'reports', 'orchestrator-memory', 'orchestrator-inbox', 'providers', 'uploads', 'agy-home', 'test-history.db', COPIED_FILE, KEEP_RECORD, KEEP_REQUEST, MEDIA_LOCK, ...LOG_DIRS]);
 
   const hubJson = <T>(rel: string) => readStrict<T>(path.join(hubData, rel), `the hub's ${rel}`);
   const cellRaw = <T>(rel: string) => readStrict<T>(path.join(cellData, rel), `the cell's ${rel}`);

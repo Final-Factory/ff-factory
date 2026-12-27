@@ -409,7 +409,7 @@ export const BLOCKER_KIND_HELP: Record<WorkBlockerKind, string> = {
   deploy: "a deploy (ref: a machine id for that machine's daemon update; none for the portal): clears when a different commit runs there",
   machine: 'a machine offline or asleep (ref: its id): clears when it is online',
   usage: "a Claude account's usage limit or pool hold (ref: the vault token's name as the pool shows it, \"vault-lothsahn-1\" or \"vault-lothsahn-1 …EAAA\", or the person whose pool it is, \"lothsahn\"; another account by its email or label; until: when the hold ends, optional, the pool's first reset is filled in): clears when that pool can serve a worker again or at until, whichever comes first, and the request's worker is resumed then (w1126)",
-  lock: 'a shared lock such as the nightly lab.lock (ref: its name; holder: the request holding it, if one does; until: when to look again): clears when the holder closes or reports, the nightly lab next reports, or at until',
+  lock: 'a shared lock or named hold (ref: its name; holder: the request holding it; until: when to look again): clears when the holder closes or reports, at until, or, ref "lab.lock" only, when the nightly lab reports; else by hand',
   time: 'a time (until: ISO): clears when it passes',
   ci: 'CI or checks on a pull request (ref: "owner/repo#123"): clears when no check is still running, or the PR merged or closed',
   pr: 'a pull request MERGING (ref: "owner/repo#123"): clears when it merges; one closed without merging asks the requester. Use it for "wait for #1291 to merge"; ci clears when the checks finish, merged or not',
@@ -559,6 +559,28 @@ export function reviewsPr(w: Pick<WorkItem, 'id' | 'title' | 'brief' | 'relatedI
 
 const firstLine = (s: string | undefined) => (s ?? '').split('\n').map((l) => l.trim()).find(Boolean)?.slice(0, 160) ?? '';
 
+/**
+ * w11654: whether a lock gate is on the nightly lab itself ("lab.lock", "the nightly lab", "nightly-report"): its whole name
+ * is made of the nightly's own words. A hold that only mentions it ("not-before-nightly-fix") is a hold of its own. On
+ * 2026-12-27 the nightly's report cleared every lock gate, among them holds that waited on lothsahn's go.
+ */
+export function onNightly(b: Pick<WorkBlocker, 'kind' | 'ref'>): boolean {
+  if (b.kind !== 'lock') return false;
+  const words = (b.ref ?? '').toLowerCase().replace(/['\u2019]s\b/g, '').split(/[^a-z0-9]+/).filter(Boolean);
+  const own = new Set(['the', 'next', 'nightly', 'lab', 'lock', 'e2e', 'run', 'report', 'results']);
+  return words.every((w) => own.has(w)) && (words.includes('nightly') || (words.includes('lab') && words.includes('lock')));
+}
+
+/**
+ * w11654: whether nothing FF Factory can check ends this gate, so the requester's orchestrator, the dispatcher or a person
+ * must: a named hold with no holder and no time, not on the nightly, or a time gate whose time cannot be read. list_work
+ * shows it as waiting on them (shared/workState.ts blockedLive).
+ */
+export function clearedByHand(b: Pick<WorkBlocker, 'kind' | 'ref' | 'holder' | 'until'>): boolean {
+  const timed = Number.isFinite(Date.parse(b.until ?? ''));
+  return b.kind === 'time' ? !timed : b.kind === 'lock' && !b.holder && !timed && !onNightly(b);
+}
+
 /** Whether a blocker has cleared, is still open, or is stuck, and why. `waiter`: the request it blocks. */
 export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string): BlockerVerdict {
   const at = Date.parse(b.at) || f.now;
@@ -650,13 +672,19 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       if (h && !['new', 'question', 'queued', 'blocked', 'active'].includes(h.status)) return { state: 'clear', why: `${h.id}, which held ${b.ref ?? 'it'}, is ${h.status}` };
       // w2446: a turn the holder ended with a check-in pending (its timed run still holds the lock) is no report that it let go
       if (h && f.reportedSince?.(h, at, { notCheckIn: true })) return { state: 'clear', why: `${h.id}, which held ${b.ref ?? 'it'}, reported` };
-      if (f.nightlyAt && f.nightlyAt > at) return { state: 'clear', why: `the nightly lab reported since (${new Date(f.nightlyAt).toISOString().slice(0, 16).replace('T', ' ')} UTC)` };
+      // w11654: only a wait on the nightly itself; any other lock is a hold somebody named, which its report says nothing about.
+      if (onNightly(b) && f.nightlyAt && f.nightlyAt > at) return { state: 'clear', why: `the nightly lab reported since (${new Date(f.nightlyAt).toISOString().slice(0, 16).replace('T', ' ')} UTC)` };
       if (b.until && f.now >= Date.parse(b.until)) return { state: 'clear', why: `time to look again at ${b.ref ?? 'the lock'} (${utc(b.until, f.now)})` };
+      // w11654: a hold only somebody can clear stays until they do, and one with a time ahead until that time: neither is stuck.
+      if (clearedByHand(b)) return { state: 'open', why: `${b.ref ?? 'the hold'} stays until somebody clears it` };
+      if (b.until && Number.isFinite(Date.parse(b.until))) return { state: 'open', why: `${b.ref ?? 'the lock'} is held${h ? ` by ${h.id}` : ''} until ${utc(b.until, f.now)}` };
       return late(`${b.ref ?? 'the lock'} is held${h ? ` by ${h.id}` : ''}`);
     }
     case 'time': {
       const t = Date.parse(b.until ?? '');
-      if (!Number.isFinite(t) || f.now >= t) return { state: 'clear', why: `it is past ${utc(b.until, f.now)}` };
+      // w11654: a time that cannot be read is no time that passed: it waits for somebody (clearedByHand).
+      if (!Number.isFinite(t)) return { state: 'open', why: 'it has no time that can be read, so it stays until somebody clears it' };
+      if (f.now >= t) return { state: 'clear', why: `it is past ${utc(b.until, f.now)}` };
       return { state: 'open', why: `until ${utc(b.until, f.now)}` };
     }
     case 'ci': {

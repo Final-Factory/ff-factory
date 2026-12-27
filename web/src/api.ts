@@ -176,13 +176,15 @@ export type AdminProject = { id: string; name: string; builtIn?: true; archived?
 export type CellState = { pending?: 'create' | 'archive' | 'start'; last?: { action: 'create' | 'archive' | 'start'; ok: boolean; error?: string; at: string } };
 /** w8986: an enrolled computer, and why it cannot take a project now (offline, no child daemons). */
 export type EnrolledMachine = { id: string; refusal?: string };
+/** w11573: what a project being disconnected from a computer still runs there; `force`: the computer can end it now. */
+export type ProjectLeaving = { since?: string; running?: { id: string; sandbox?: string; what: string }[]; force?: true };
 /** links: until when a one-time link made off the page (a CLI, an orchestrator) waits here for the admin to send on (w10947). */
-export type PeopleView = { people: Account[]; links?: Record<string, number>; projects: AdminProject[]; cells?: Record<string, CellState>; machines?: EnrolledMachine[]; ownerMachines?: OwnerMachinesSetting };
+export type PeopleView = { people: Account[]; links?: Record<string, number>; projects: AdminProject[]; leaving?: Record<string, Record<string, ProjectLeaving>>; cells?: Record<string, CellState>; machines?: EnrolledMachine[]; ownerMachines?: OwnerMachinesSetting };
 /** w11546: whether project owners connect computers to their own project, and whose each computer is (server/ownerMachines.ts). */
 export type OwnerMachinesMode = 'off' | 'own' | 'all';
 export type OwnerMachinesSetting = { mode: OwnerMachinesMode; owners: Record<string, string> };
 /** w11546: a computer as a project's owner sees it: theirs to use, what the project has there, and the room others leave. */
-export type ProjectComputer = { id: string; name?: string; online: boolean; usable: boolean; share?: { cap: number; reserve: number; profile?: 'light' | 'full'; lapsed?: true; pendingAssign?: true }; room?: { slots: number; maxCap: number; maxReserve: number }; refusal?: string };
+export type ProjectComputer = { id: string; name?: string; online: boolean; usable: boolean; share?: { cap: number; reserve: number; profile?: 'light' | 'full'; lapsed?: true; pendingAssign?: true; leaving?: true }; running?: ProjectLeaving['running']; room?: { slots: number; maxCap: number; maxReserve: number }; refusal?: string };
 export type ProjectComputers = { on: boolean; profile?: 'light' | 'full'; machines: ProjectComputer[] };
 
 /** One of a machine's sandboxes (the portal holds none itself, w510; a machine alone, its main clone, is refused, w536). */
@@ -255,7 +257,9 @@ export const api = {
   hubMe: () => request<Me>('GET', hub('/api/me')),
   /** The projects this login can open, for the tab bar (w8913, server/projects.ts tabsFor). */
   /** `user`: the login the hub answered, which the page keeps the bar's copy under (shared/tabsCopy.ts, w8938). */
-  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean; portal?: boolean; user?: string }>('GET', hub('/api/projects')),
+  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean; portal?: boolean; portalWaiting?: number; mark?: string; user?: string }>('GET', hub('/api/projects')),
+  /** w11643: a mark that moves when a count on the tab bar may have (cheap: asked every few seconds). */
+  projectsMark: () => request<{ mark: string }>('GET', hub('/api/projects/waiting')),
   /** w8913 (docs/multi-project.md): the people of every project and their grants; admins only (403 otherwise). */
   people: () => request<PeopleView>('GET', hub('/api/admin/people')),
   /** A new login with its grants; the answer carries a one-time link to set its password. */
@@ -273,7 +277,7 @@ export const api = {
   updateProject: (id: string, p: { name?: string; archived?: boolean }) => request<{ project: AdminProject }>('PUT', hub(`/api/admin/projects/${enc(id)}`), p),
   // w8913 S3: a machine assigned to a project (its child daemon starts there) with its cap and reserve, or unassigned.
   assignMachine: (id: string, machine: string, share: { cap?: number; reserve?: number; profile?: 'light' | 'full' }) => request<{ project: AdminProject; warning?: string; pendingAssign?: boolean }>('PUT', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`), share),
-  unassignMachine: (id: string, machine: string) => request<{ project: AdminProject; warning?: string; leaving?: boolean }>('DELETE', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`)),
+  unassignMachine: (id: string, machine: string, force = false) => request<{ project: AdminProject; warning?: string; leaving?: boolean }>('DELETE', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}${force ? '?force=1' : ''}`)),
   projectComputers: (id: string) => request<ProjectComputers>('GET', hub(`/api/admin/projects/${enc(id)}/machines`)),
   setOwnerMachines: (body: { mode?: OwnerMachinesMode; owners?: Record<string, string | null> }) => request<{ ownerMachines: OwnerMachinesSetting }>('PUT', hub('/api/admin/owner-machines'), body),
   personLink: (username: string) => request<{ link: string; expires: number }>('POST', hub(`/api/admin/people/${enc(username)}/link`)),
@@ -415,6 +419,8 @@ export const api = {
   /** w10946: an owner's decision on a computer's changed ssh host key; `change` is the one the page showed. */
   decideSshKey: (id: string, change: string, verdict: 'confirm' | 'reject') => request<Machine>('POST', at(`/api/machines/${enc(id)}/ssh-key/${verdict}`), { change }),
   removeMachine: (id: string) => request<{ note: string }>('DELETE', at(`/api/machines/${enc(id)}`)),
+  /** w11573: free a light folder a disconnected project left. */
+  freeLeftFolder: (machine: string, folder: string) => request<{ note: string }>('DELETE', at(`/api/machines/${enc(machine)}/left-folders/${enc(folder)}`)),
   machineSandboxUnity: (machine: string, sandbox: string, action: 'start' | 'stop') =>
     request<{ note: string }>('POST', at(`/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/unity`), { action }),
   // w6993: a sandbox's every agent (the page's state names only those at work).

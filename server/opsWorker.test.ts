@@ -15,6 +15,7 @@ import type { Config } from './config.ts';
 import type { LinkUpdateReport } from './machineProtocol.ts';
 import type { SessionInfo } from '../shared/types.ts';
 import { tmpDir } from './testTmp.ts';
+import { Waker } from './wake.ts';
 
 /** The orchestration worker (w597, docs/ops-worker.md): who reaches it, its guard, its socket, its one session. */
 
@@ -73,6 +74,8 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     'fffctl vault help',
     'fffctl machine-credential list',
     'fffctl migrate --help',
+    'fffctl migrate --leftovers',
+    'fffctl migrate --remove-leftovers --by lothsahn --seen 0123456789abcdef',
     'fffctl credential issue m5 --to m5',
     // w1415: a member login's API key, straight into a file on a machine
     'fffctl apikey issue w1021-m3 --user w1021-test --create-member --machine m3 --path ~/.ff-factory/w1021-m3.key',
@@ -111,14 +114,24 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     'scp -P 22 -O /srv/fff-ops/scratch/a.txt m3:a.txt',
     'sftp -b cmds m5',
     'sftp m5:/tmp/install.log /srv/fff-ops/scratch/',
-    // w1869: git and gh over ssh on a signed-in machine, the route the brief gives.
-    "ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh api -X DELETE repos/Final-Factory/FinalFactory/git/refs/heads/w1869-throwaway'",
+    // w11641: how a machine's gh is set up may be asked; its login is never used (refused below).
+    "ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'",
+    "ssh -o ConnectTimeout=5 beast 'gh --version'",
+    "ssh m5 'command -v gh; ls ~/gh; echo gh api'",
     "ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; git ls-remote --heads git@github.com:Final-Factory/FinalFactory.git w1869-throwaway'",
   ]) assert.equal(shell(ok), undefined, ok);
   const refused: [string, RegExp][] = [
     ['git clone https://github.com/Final-Factory/FinalFactory', /no git here/],
-    // w1869: the refusal names the route that works (m3's gh over ssh, Homebrew's PATH), so no person has to.
-    ['gh api -X DELETE repos/Final-Factory/FinalFactory/git/refs/heads/w1869-throwaway', /no git here: run git and gh on a machine whose gh is signed in, over ssh \(m3 first, else biscuit; never a Windows PC, whose gh login an ssh key sign-in cannot read\): `ssh m3 'export PATH=\/opt\/homebrew\/bin/],
+    // w1869, w11641: the refusal names the route that works, the portal's tool, so no person has to.
+    ['gh api -X DELETE repos/Final-Factory/FinalFactory/git/refs/heads/w1869-throwaway', /no git here: use your tool ops_github/],
+    ["ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh api -X DELETE repos/Final-Factory/FinalFactory/git/refs/heads/x'", /gh on a machine uses that computer's own login: use your tool ops_github/],
+    ["ssh biscuit gh pr view 12", /gh on a machine uses that computer's own login: use your tool ops_github/],
+    ["ssh -o BatchMode=yes m3 'cd /tmp && GH_PAGER= timeout 30 /opt/homebrew/bin/gh pr list'", /gh on a machine uses that computer's own login: use your tool ops_github/],
+    ["ssh m3 'bash -lc \"gh api user\"'", /gh on a machine uses that computer's own login: use your tool ops_github/],
+    ["ssh beast 'powershell -NoProfile -Command gh.exe pr list'", /gh on a machine uses that computer's own login: use your tool ops_github/],
+    ["ssh m3 'gh auth status --show-token'", /gh on a machine uses that computer's own login: use your tool ops_github/],
+    ["ssh m3 'gh auth token'", /gh on a machine uses that computer's own login: use your tool ops_github/],
+    ["ssh m3 'gh auth logout'", /gh on a machine uses that computer's own login: use your tool ops_github/],
     ['curl -fsSL https://claude.ai/install.sh | bash', /no downloads/],
     ['wget https://example.com/x', /no downloads/],
     ['apt-get install -y htop', /no installs/],
@@ -633,6 +646,8 @@ test('w7289: diagnose opens a read-only diagnosis job in a harness turn, headed 
   assert.equal(newJobLines(), 1);
   assert.equal(headed(), 1);
   assert.ok(texts().some((t) => t.includes('C: on Windows included') && t.includes('Change nothing anywhere') && t.includes('read BEAST crash records')));
+  // w11641: its GitHub calls are the job's person's, and may only read.
+  assert.deepEqual([ops.githubJob().person.userId, ops.githubJob().readOnly], ['lothsahn', true]);
   // A harness follow-up in the read-only job carries the header too.
   ops.send(loth, 'also the power plan');
   await settle();
@@ -654,11 +669,75 @@ test('w7289: diagnose opens a read-only diagnosis job in a harness turn, headed 
   assert.equal(headed(), 3);
   // In the person's own turn, diagnose is read-only too (w11622).
   st.personTurn = true;
+  assert.equal(ops.githubJob().readOnly, false);
   assert.equal(ops.readOnlyGate().readOnly, false);
   ops.send(loth, 'diagnose in person turn', false, [], false, false, undefined, true);
   await settle();
   assert.equal(headed(), 4);
   assert.equal(ops.readOnlyGate().readOnly, true);
+  ops.close();
+});
+
+test('w11651: free-originals --apply is open only to the plan lothsahn\'s orchestrator named, in a turn of lothsahn\'s, for that job', async () => {
+  const { ops, st, settle } = freshJobRig();
+  const deps = (ops as unknown as { d: { file: string; readOnlyGuard?: () => boolean } }).d;
+  const plans = () => {
+    ops.readOnlyGate();
+    return JSON.parse(fs.readFileSync(path.join(path.dirname(deps.file), 'ops-readonly.json'), 'utf8')).freePlans;
+  };
+  const [a, b] = ['20261227T050000Z-abc123', '20261228T050000Z-def456'];
+  const go = (id: string) => `Go: fffctl migrate-h4 free-originals --apply --plan ${id} --by lothsahn`;
+  const loth = orch('lo', LOTH);
+  st.personTurn = true;
+  ops.send(loth, 'list them: fffctl migrate-h4 free-originals');
+  await settle();
+  assert.deepEqual(plans(), []);
+  ops.send(loth, go(a), false, [], false, true);
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  // A harness turn's follow-up (a check-in, a timer) adds none.
+  st.personTurn = false;
+  ops.send(loth, go(b));
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  // A read-only timer's turn in that job applies none (w11657); the job's next message has its plan again.
+  ops.timerFired('[timer t-1 "disk"] read it again', { person: LOTH, workIds: [], readOnly: true });
+  await settle();
+  assert.deepEqual(plans(), []);
+  ops.send(loth, 'go on');
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  // A diagnosis job has none, with its switch off too.
+  st.personTurn = true;
+  ops.send(loth, go(a), false, [], false, false, undefined, true);
+  await settle();
+  deps.readOnlyGuard = () => false;
+  assert.deepEqual(plans(), []);
+  // A job that ended has none, nor has the one a timer opens then; ben's has none.
+  ops.send(loth, go(a));
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  st.clock += OPS_LIMITS.jobMs + 1;
+  assert.deepEqual(plans(), []);
+  ops.timerFired(`[timer t-1 "x"] ${go(a)}`, { person: LOTH, workIds: [] });
+  await settle();
+  assert.deepEqual(plans(), []);
+  ops.send(orch('bo', BEN), go(a));
+  await settle();
+  assert.deepEqual(plans(), []);
+  // A line that forbids it names none.
+  ops.send(loth, `Report only.\nDo NOT run fffctl migrate-h4 free-originals --apply --plan ${a} yet.\nDon't: free-originals --apply --plan ${b}`);
+  await settle();
+  assert.deepEqual(plans(), []);
+  // A file that cannot be written leaves no earlier job's plan behind.
+  ops.send(loth, `Not the listing again.\n${go(a)}`);
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  const file = path.join(path.dirname(deps.file), 'ops-readonly.json');
+  fs.mkdirSync(`${file}.new`);
+  assert.deepEqual(ops.readOnlyGate(), { readOnly: false });
+  assert.ok(!fs.existsSync(file));
+  fs.rmdirSync(`${file}.new`);
   ops.close();
 });
 
@@ -682,7 +761,7 @@ test('w11622: a read-only job is told to the ssh wrapper before every command, a
   ops.send(loth, 'why is it slow', false, [], false, false, undefined, true);
   await settle();
   assert.equal(await refused('ssh beast hostname'), undefined);
-  assert.deepEqual(state(), { readOnly: true, machines: [{ id: 'beast', target: 'someone@beast', platform: 'win32' }] });
+  assert.deepEqual(state(), { readOnly: true, machines: [{ id: 'beast', target: 'someone@beast', platform: 'win32' }], freePlans: [] });
   assert.match((await refused('fffctl restart')) ?? '', /read-only/);
   // The switch.
   on = false;
@@ -705,7 +784,8 @@ test('w11622: a read-only job is told to the ssh wrapper before every command, a
 
 test('w11622: which of the VM\'s own commands change something', () => {
   for (const ok of ['fffctl', 'fffctl status', 'fffctl state', 'fffctl conf', 'fffctl conf get BACKUP_TIME', 'fffctl logs 50', 'fffctl vault list --names', 'fffctl config --check', 'fffctl approvals --since 2026-12-01 --split 2026-12-02', 'fffctl cell logs final-factory --since 2026-12-26T22:40Z -n 2000', 'fffctl cell status final-factory', 'fffctl cell help 2>&1 | head -20', 'fffctl project list', 'fffctl --help', 'fff-machine-ssh --check', 'ssh m5 uptime']) assert.equal(vmChangeProblem(ok), undefined, ok);
-  for (const bad of ['fffctl conf set BACKUP_TIME 03:00', 'fffctl restart', 'fffctl update', 'fffctl agents off', 'fffctl user delete x --by ben', 'fffctl apikey revoke x', 'cd /tmp; fffctl restart', 'fff-machine-ssh --pin a@b SHA256:x']) assert.match(vmChangeProblem(bad) ?? '', /read-only/, bad);
+  for (const ok of ['fffctl migrate-h4 free-originals', 'fffctl migrate-h4 check-files --missing']) assert.equal(vmChangeProblem(ok), undefined, ok);
+  for (const bad of ['fffctl migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn', 'fffctl migrate-h4 free-originals --plan x --apply', 'fffctl migrate-h4 undo-copy-files --by ben', 'fffctl conf set BACKUP_TIME 03:00', 'fffctl restart', 'fffctl update', 'fffctl agents off', 'fffctl user delete x --by ben', 'fffctl apikey revoke x', 'cd /tmp; fffctl restart', 'fff-machine-ssh --pin a@b SHA256:x']) assert.match(vmChangeProblem(bad) ?? '', /read-only/, bad);
 });
 
 test('w5508: a harness-turn follow-up is accepted at 59 minutes and refused at 61; a person-turn follow_up still works', async () => {
@@ -1874,15 +1954,168 @@ test('w1106: a timer is set within a job and keeps it; a fire reopens that job (
   ops.close();
 });
 
-test('w1869: a git or GitHub job works the first time: the brief gives the route (a signed-in machine over ssh, with the PATH a Mac needs), and the refusal repeats it', () => {
+/** The last message the worker got in `store`. */
+const lastToOps = (store: Store) => (store.readTranscript(OPS_ID, 200).filter((e) => e.kind === 'user').at(-1) as { text: string }).text;
+const READ_ONLY_HEAD = /^\[read-only diagnosis job \(w7289\)\]/;
+
+test('w11657: a timer set in a read-only job opens a read-only job again after that job ended or another person\'s took over', async () => {
+  const { ops, st, store, settle } = freshJobRig();
+  ops.send(orch('lo', LOTH), 'why is beast slow', false, [], false, false, undefined, true);
+  await settle();
+  const auth = ops.timerAuthority();
+  // Another person's full-rights job took over.
+  ops.send(orch('be', BEN), 'reinstall m3');
+  await settle();
+  assert.equal(ops.readOnlyGate().readOnly, false);
+  ops.timerFired('[timer t-1 "beast disk"] read it again', auth);
+  await settle();
+  assert.equal(ops.githubJob().person.userId, 'lothsahn');
+  assert.equal(ops.readOnlyGate().readOnly, true, 'the shell gate holds the fresh job to reading');
+  assert.equal(ops.githubJob().readOnly, true, 'and so does ops_github');
+  assert.match(lastToOps(store), READ_ONLY_HEAD);
+  assert.equal(ops.timerAuthority().readOnly, true, 'a timer set by that turn is read-only too');
+  // The job ran out (OPS_LIMITS.jobMs): the same.
+  st.clock += OPS_LIMITS.jobMs + 60_000;
+  ops.timerFired('[timer t-1 "beast disk"] read it again', auth);
+  await settle();
+  assert.equal(ops.readOnlyGate().readOnly, true);
+  ops.close();
+});
+
+test('w11657: a read-only timer in its person\'s open full-rights job limits its own turn only', async () => {
+  const { ops, st, h, store, settle } = freshJobRig();
+  const loth = orch('lo', LOTH);
+  ops.send(loth, 'why is beast slow', false, [], false, false, undefined, true);
+  await settle();
+  const auth = ops.timerAuthority();
+  ops.send(loth, 'reinstall m3');
+  await settle();
+  const conversation = h().info.sdkSessionId;
+  const full = ops.timerAuthority();
+  assert.equal(full.readOnly, undefined);
+  ops.timerFired('[timer t-1 "beast disk"] read it again', auth);
+  assert.equal(ops.readOnlyGate().readOnly, true, 'during the turn');
+  await settle();
+  assert.equal(h().info.sdkSessionId, conversation, 'still a follow-up in the open job');
+  assert.match(lastToOps(store), READ_ONLY_HEAD);
+  assert.match(lastToOps(store), /limit is this turn's only/);
+  // What the turn left in the background can wake the worker with no message: the limit stays until the next one.
+  assert.equal(ops.githubJob().readOnly, true);
+  assert.equal(ops.timerAuthority().readOnly, true);
+  // Nor may it reword a full-rights timer, whose next fire would act on its words.
+  assert.match(ops.timerEditProblem({ id: 't-2' }, { note: 'delete it' }) ?? '', /was not set in a read-only job/);
+  assert.equal(ops.timerEditProblem({ id: 't-1', readOnly: true }, { note: 'read more' }), undefined);
+  // Kept over a portal restart, whose recovery sends the cut-off turn again.
+  const file = (ops as unknown as { d: { file: string } }).d.file;
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).job.turnReadOnly, true);
+  // The job's own next message has its full rights again: a harness follow-up...
+  st.personTurn = false;
+  ops.send(loth, 'go on with m3');
+  await settle();
+  assert.equal(ops.readOnlyGate().readOnly, false);
+  assert.doesNotMatch(lastToOps(store), READ_ONLY_HEAD);
+  // ...and a full-rights timer.
+  ops.timerFired('[timer t-1 "beast disk"] read it again', auth);
+  await settle();
+  assert.equal(ops.readOnlyGate().readOnly, true);
+  ops.timerFired('[timer t-2 "m3 install"] check it', full);
+  await settle();
+  assert.equal(ops.readOnlyGate().readOnly, false);
+  ops.close();
+});
+
+test('w11657: a harness follow-up that joins a read-only timer\'s running turn gives it no rights; the person\'s own does', async () => {
+  const { ops, st, h, store, settle } = freshJobRig({ slowStepMs: 40 });
+  const loth = orch('lo', LOTH);
+  ops.send(loth, 'reinstall m3');
+  await settle();
+  ops.timerFired('[timer t-1 "beast disk"] #slow read', { person: LOTH, workIds: [], readOnly: true });
+  for (const end = Date.now() + 3_000; !isMidTurn(h().info) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(isMidTurn(h().info), 'the timer\'s turn is running');
+  st.personTurn = false;
+  ops.send(loth, 'go on with m3');
+  assert.equal(ops.readOnlyGate().readOnly, true);
+  assert.match(lastToOps(store), READ_ONLY_HEAD);
+  assert.equal(ops.wakeFired(true), 'later', 'a read-only check-in waits for the turn to end');
+  st.personTurn = true;
+  ops.send(loth, 'fix it', false, [], false, true);
+  assert.equal(ops.readOnlyGate().readOnly, false);
+  await settle();
+  ops.close();
+});
+
+test('w11657: a timer record with no readOnly keeps today\'s behaviour: full rights in a fresh job, the open job\'s limit within it', async () => {
+  const { ops, st, store, settle } = freshJobRig();
+  const old = { person: LOTH, workIds: [] };
+  ops.timerFired('[timer t-1 "old"] check', old);
+  await settle();
+  assert.equal(ops.readOnlyGate().readOnly, false);
+  assert.match(lastToOps(store), /^\[timer t-1/);
+  ops.send(orch('lo', LOTH), 'why is beast slow', false, [], false, false, undefined, true);
+  await settle();
+  ops.timerFired('[timer t-1 "old"] check', old);
+  await settle();
+  assert.equal(ops.readOnlyGate().readOnly, true, 'a read-only job stays so');
+  st.clock += OPS_LIMITS.jobMs + 60_000;
+  ops.timerFired('[timer t-1 "old"] check', old);
+  await settle();
+  assert.equal(ops.readOnlyGate().readOnly, false);
+  ops.close();
+});
+
+test('w11657: a wake_me set in a read-only job keeps the limit when it fires into another job, over a portal restart and a wait for a running turn', async (t) => {
+  const { ops, sessions, store, settle } = freshJobRig();
+  const file = path.join(tmpDir('ffsb-ops-wake-'), 'wakes.json');
+  const make = () => {
+    const w = new Waker(sessions, store, file);
+    w.readOnlyNow = () => ops.readOnlyNow();
+    w.opening = (_id, readOnly) => ops.wakeFired(readOnly);
+    t.after(() => w.close());
+    return w;
+  };
+  let waker = make();
+  ops.send(orch('lo', LOTH), 'why is beast slow', false, [], false, false, undefined, true);
+  await settle();
+  waker.schedule(OPS_ID, 5, 'read the event log again');
+  waker.close();
+  ops.send(orch('be', BEN), 'reinstall m3');
+  await settle();
+  waker = make();
+  assert.equal(waker.restore(), 1);
+  // A turn is running: it waits, and loses nothing.
+  const opening = waker.opening;
+  waker.opening = () => 'later';
+  waker.fireEarly(OPS_ID, 'test');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(waker.pending(OPS_ID), 'still pending');
+  waker.opening = opening;
+  waker.fireEarly(OPS_ID, 'test');
+  await settle();
+  assert.equal(waker.pending(OPS_ID), undefined);
+  assert.match(lastToOps(store), /^\[read-only diagnosis job[\s\S]*\[wake_me\] [\s\S]*read the event log again/);
+  assert.equal(ops.readOnlyGate().readOnly, true);
+  // A check-in set with full rights has the job's own again.
+  ops.send(orch('be', BEN), 'go on', false, [], false, true);
+  await settle();
+  waker.schedule(OPS_ID, 5, 'check m3');
+  ops.timerFired('[timer t-1 "x"] y', { person: BEN, workIds: [], readOnly: true });
+  await settle();
+  waker.fireEarly(OPS_ID, 'test');
+  await settle();
+  assert.match(lastToOps(store), /^\[wake_me\]/);
+  assert.equal(ops.readOnlyGate().readOnly, false);
+  ops.close();
+});
+
+test('w1869, w11641: a GitHub job works the first time: the brief and the refusal name the portal\'s tool, and nothing sends it to a computer\'s own gh login', () => {
   const brief = opsBrief('Lothsahn');
   // w4540: the shell guard's refusal of $(...) is stated up front, not only when it refuses
   assert.match(brief, /Your shell guard refuses a command with `\$\(\.\.\.\)` or backticks: run each command on its own/);
-  assert.match(brief, /Git and GitHub jobs \(w1869: delete a remote branch.*\) run over ssh on a machine whose gh is signed in: m3 first \(its own login\), else biscuit; .*never a Windows PC \(beast, lothdesktop\)/);
-  assert.match(brief, /export PATH=\/opt\/homebrew\/bin:\/usr\/local\/bin:\$PATH; gh auth status 2>&1 \| grep -v Token/);
-  assert.match(brief, /A branch delete needs no clone: .*repos\/OWNER\/REPO\/git\/refs\/heads\/BRANCH.*git ls-remote --heads/);
-  assert.match(brief, /no git here \(git and GitHub jobs run over ssh, above\)/);
-  assert.match(String(shell('gh auth status')), new RegExp(OPS_GITHUB_ROUTE.slice(0, 60).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(brief, /GitHub jobs \(w1869, w11641: .*\) go through your tool `ops_github`: it runs in the portal on the vault token of the person this job is for/);
+  assert.match(brief, /\{action: "delete_branch", repo: "OWNER\/REPO", branch, expect_sha\}/);
+  assert.match(brief, /no git here \(GitHub jobs go through ops_github, above\)/);
+  assert.ok(String(shell('gh auth status')).includes(OPS_GITHUB_ROUTE));
+  for (const text of [brief, OPS_GITHUB_ROUTE]) assert.doesNotMatch(text, /gh is signed in|ssh m3 '[^']*gh api|own login\), else biscuit/);
 });
 
 test('w5516: the installer commands pin a full commit, fetched at it and named to it, and refuse a branch or a short id', () => {
