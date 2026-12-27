@@ -2856,11 +2856,11 @@ export class MachineManager {
    * w11131: the seats taken on `id`, for placement and start_agent: runningOn and the new workers whose first message is
    * held; and per sandbox. The send check compares the same count (capFull).
    */
-  seatsOn(id: string): { total: number; held: number; inSandbox: ReadonlyMap<string | undefined, number> } {
+  seatsOn(id: string): { total: number; held: number; kept: number; inSandbox: ReadonlyMap<string | undefined, number> } {
     const c = this.liveCountsOf(id);
     const inSandbox = new Map(c.bySandbox);
     for (const [sb, n] of c.heldBySandbox) inSandbox.set(sb, (inSandbox.get(sb) ?? 0) + n);
-    return { total: c.total + c.held + this.othersCounted(id), held: c.held, inSandbox };
+    return { total: c.total + c.held + this.othersCounted(id), held: c.held, kept: this.countOthers ? this.occupancy.keptOn(id, Date.now()) : 0, inSandbox };
   }
 
   /**
@@ -5117,13 +5117,14 @@ export class MachineManager {
    * line it is judged by, its pool's disk_warn_gb from the machine's record here. Not the daemon's own level: a daemon that
    * just started judges by its daemon.json's number (50 GB on lothdesktop, 80 on beast) until the portal's welcome brings the
    * pool's (15), so its level flips low and fine again at the same free space. Undefined when the machine has no pool or
-   * its daemon has not reported yet. `floorGB` (w11648, steadyFfu alone): what a new FFU worker needs there, in place of cargoFloorGB.
+   * its daemon has not reported yet. `floorGB` (w11648, steadyFfu alone, and only while memory pressure reads normal): what a new FFU worker needs there, in place of cargoFloorGB.
    */
   diskRoom(id: string): { freeBytes: number; warnGB: number; floorGB?: number } | undefined {
     const m = this.store.machines.get(id.toLowerCase());
     const pool = m ? poolSettingsOf(m) : undefined;
     const free = this.disks.get(id.toLowerCase())?.freeBytes;
-    return pool && free !== undefined ? { freeBytes: free, warnGB: pool.diskWarnGB, ...(pool.steadyFfu ? { floorGB: steadyFloorGB(pool.diskWarnGB, this.stats.get(id.toLowerCase())?.ffuSlots) } : {}) } : undefined;
+    const stats = this.statsOf(id.toLowerCase());
+    return pool && free !== undefined ? { freeBytes: free, warnGB: pool.diskWarnGB, ...(pool.steadyFfu && stats?.memPressure === 'normal' ? { floorGB: steadyFloorGB(pool.diskWarnGB, stats.ffuSlots) } : {}) } : undefined;
   }
 
   /** A machine's sandbox by id or name. */

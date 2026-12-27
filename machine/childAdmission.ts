@@ -53,7 +53,7 @@ export interface MachineHolds {
   total: number;
   /** The parent's own agents mid-turn (Final Factory's). */
   parentUsed: number;
-  /** w11648: the computer's memory pressure when it is not normal: no start takes a place kept at all times then. */
+  /** w11648: the computer's memory pressure when it is not normal: no project whose places are kept at all times starts anything then. */
   pressure?: 'warn' | 'critical';
 }
 
@@ -76,10 +76,19 @@ export class Admission {
     this.steady = steady;
   }
 
-  /** w11648: the places kept now for a project whose reserve holds at all times, over what it uses. */
-  kept(project: string, now: number): number {
-    const p = this.projects.get(project);
-    return p && this.steady(project) ? Math.max(0, p.reserve - this.usedOf(p, now).size) : 0;
+  /**
+   * w11648: the places kept now for a project whose reserve holds at all times, over what it uses. One place of the computer is never
+   * kept: with a total of 1 the parent could start nothing, ever.
+   */
+  kept(project: string, now: number, total: number): number {
+    let left = total - 1;
+    for (const [id, p] of this.projects) {
+      if (!this.steady(id)) continue;
+      const n = Math.max(0, Math.min(left, p.reserve) - this.usedOf(p, now).size);
+      if (id === project) return n;
+      left -= Math.min(left, p.reserve);
+    }
+    return 0;
   }
 
   /** Take on a project's share, or change it (its census kept). */
@@ -124,11 +133,12 @@ export class Admission {
   }
 
   /** The slots the reserves of projects with work waiting (w11648: or kept at all times) still claim, leaving out `except`. */
-  private owed(now: number, except?: string): number {
+  private owed(now: number, total: number, except?: string): number {
     let n = 0;
     for (const [id, p] of this.projects) {
-      if (id === except || (!this.steady(id) && (p.refusedAt === undefined || now - p.refusedAt > ADMISSION.WAITING_MS))) continue;
-      n += Math.max(0, p.reserve - this.usedOf(p, now).size);
+      if (id === except) continue;
+      const waiting = p.refusedAt !== undefined && now - p.refusedAt <= ADMISSION.WAITING_MS;
+      n += waiting ? Math.max(0, p.reserve - this.usedOf(p, now).size) : this.kept(id, now, total);
     }
     return n;
   }
@@ -139,7 +149,8 @@ export class Admission {
     if (!p) return `this machine is not assigned to project ${project} ${ADMISSION_TAG}`;
     const why = this.refusal(project, p, sessionId, holds, now);
     if (why) {
-      p.refusedAt = now;
+      // w11648: one refused for memory pressure alone waits for the pressure, so it claims no place from the others
+      p.refusedAt = holds.pressure && this.steady(project) ? undefined : now;
       return why;
     }
     p.refusedAt = undefined;
@@ -156,16 +167,15 @@ export class Admission {
     if (holds.agentsHold) return `this machine is held for agents: ${holds.agentsHold}; send again when the hold is lifted ${ADMISSION_TAG}`;
     if (holds.guard) return `this machine starts no agent now: ${holds.guard}; send again when that is over ${ADMISSION_TAG}`;
     if (holds.bench) return `this machine is held by an exclusive bench ticket (${holds.bench}); send again when it ends ${ADMISSION_TAG}`;
+    if (holds.pressure && this.steady(project)) return `this machine's memory pressure is ${holds.pressure}: it starts no more of project ${project}'s agents until that eases (w11648) ${ADMISSION_TAG}`;
     if (mine.size >= p.cap) return `already ${mine.size} agents mid-turn for project ${project} on this machine (its cap ${p.cap}) ${ADMISSION_TAG}`;
     const all = holds.parentUsed + this.childrenUsed(now);
     const free = holds.total - all;
     if (free <= 0) return `already ${all} agents mid-turn on this machine, every project's together (its total ${holds.total}) ${ADMISSION_TAG}`;
     // Under its own reserve it takes a free slot; at or over it, only one no waiting project's reserve still claims.
     if (mine.size >= p.reserve) {
-      const owed = this.owed(now, project);
+      const owed = this.owed(now, holds.total, project);
       if (free <= owed) return `already ${all} agents mid-turn on this machine; its last ${free} free slot(s) are held for other projects under their reserve ${ADMISSION_TAG}`;
-    } else if (holds.pressure && this.steady(project)) {
-      return `this machine's memory pressure is ${holds.pressure}: its kept place takes no start until that eases (w11648) ${ADMISSION_TAG}`;
     }
     return undefined;
   }
@@ -179,7 +189,7 @@ export class Admission {
     const all = parentUsed + this.childrenUsed(now);
     const free = total - all;
     if (free <= 0) return `already ${all} agents mid-turn on this machine, every project's together (its total ${total}) ${ADMISSION_TAG}`;
-    const owed = this.owed(now);
+    const owed = this.owed(now, total);
     if (free <= owed) return `already ${all} agents mid-turn on this machine; its last ${free} free slot(s) are held for other projects under their reserve ${ADMISSION_TAG}`;
     return undefined;
   }

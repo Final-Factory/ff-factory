@@ -685,7 +685,7 @@ export interface OrchestratorsDeps {
   /** How long cards raised together are gathered before their review is sent (w11569; tests shorten it). */
   cardReviewGatherMs?: number;
   /** w11593: whether the slot set aside for a resumed worker (or, that run out, a free one) is its to take now; 'unsure' until its computer has it on file. */
-  slotStands?: (machine: string, sessionId: string, slot: { since: string; at: string }) => boolean | 'unsure' | 'paused';
+  slotStands?: (machine: string, sessionId: string, slot: { since: string; at: string }) => boolean | 'unsure' | 'paused' | 'pressed';
   /**
    * The Claude pool a usage gate's ref names (w1126, server/usageGate.ts): the label the ledger keeps and when its hold lifts;
    * undefined for a ref no pool or account answers to.
@@ -7606,7 +7606,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.d.slotGranted?.();
       return undefined;
     }
-    const lost = stands === 'paused' ? 'was taken back (noNewHeavyWork: none is handed out there now)' : 'went to another worker';
+    const lost = stands === 'paused' ? 'was taken back (noNewHeavyWork: none is handed out there now)' : stands === 'pressed' ? 'was taken back (the computer is short of memory: no build starts there until that eases, w11648)' : 'went to another worker';
     w.slotGrants = others.length ? others : undefined;
     w.blocked = this.makeGate({ kind: 'ffuslot', ref: slot.machine, what: `an ffu build slot on ${slot.machine}` }, slot.since, `worker ${sid}`);
     w.alsoBlocked = undefined;

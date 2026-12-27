@@ -1577,7 +1577,9 @@ export class Agents {
         })),
       slotGranted: () => this.machines.tellOwnersSoon(),
       slotStands: (machine, session, slot) => {
-        if (this.ffuSlotTurn(machine, session, slot).paused) return 'paused'; // w11596: its computer sets none aside for it now, so confirms none
+        const now = this.ffuSlotTurn(machine, session, slot);
+        if (now.paused) return 'paused'; // w11596: its computer sets none aside for it now, so confirms none
+        if (now.pressed) return 'pressed'; // w11648
         if (slotUnconfirmed(this.machines.statsOf(machine)?.ffuSlots, session, Date.parse(slot.at) || 0, Date.now())) return 'unsure';
         const turn = this.ffuSlotTurn(machine, session, slot);
         return turn.ready && !turn.why.startsWith(NO_SLOT_COMING);
@@ -2049,6 +2051,9 @@ export class Agents {
       return { ready: false, why: `${paused} (${pause.why})`, paused };
     }
     if (off && !pause) return { ready: true, why: `${NO_SLOT_COMING}: ${machine} takes no new heavy work now (${off}). ${HEAVY_WORK_CARRY_ON}` };
+    // w11648: a worker resumed for a slot starts a build: not under memory pressure. One that holds a slot has its build already.
+    const pressed = this.ffuPressed(machine);
+    if (pressed && !this.machines.statsOf(machine)?.ffuSlots?.slots.some((s) => s.holder === session)) return { ready: false, why: pressed, pressed };
     const disk = this.machines.diskRoom(machine);
     const ranks = new Map<string, number>();
     const rankOf = (sid: string) => {
@@ -8252,7 +8257,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (pressed) return pressed;
     const awaitingFfu = !st?.ffuSlots && this.machines.isOnline(machineId) && this.machines.expectsFfuSlots(machineId);
     const placed = Math.max(0, (p?.ffuPlaced ?? 0) - (this.ffuStarting.get(excludeFfuStart) === mid ? 1 : 0));
-    return ffuSlotsFullOf(st?.ffuSlots, placed, dr?.freeBytes, dr?.warnGB, awaitingFfu);
+    return ffuSlotsFullOf(st?.ffuSlots, placed, dr?.freeBytes, dr?.warnGB, awaitingFfu, dr?.floorGB);
   }
 
   /**
@@ -10890,6 +10895,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         // w8913 S4: the other projects' agents there count against its cap too (their parent daemon refuses a start past it).
         // w10894: those waiting in a local queue (ffu-slot, bench, Unity slot) count too; queueWaiting says how many.
         midTurn: seats.total,
+        ...(seats.kept ? { kept: seats.kept } : {}),
         running: this.machines.runningOn(m.id),
         maxAgents: agentCap(m),
         ...(waitingCount > 0 ? { queueWaiting: waitingCount } : {}),
@@ -10938,11 +10944,12 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           const pressed = this.ffuPressed(m.id);
           // w11318: after a daemon that reports ffuSlots links, unknown slots count as held until its first report arrives.
           const awaitingFfu = !st?.ffuSlots && this.machines.isOnline(m.id) && this.machines.expectsFfuSlots(m.id);
-          const full = pressed ?? ffuSlotsFullOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB, awaitingFfu);
+          const full = pressed ?? ffuSlotsFullOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB, awaitingFfu, dr?.floorGB);
           if (full && isStartedBuildsWhy(full)) this.machines.ffuDiskHeld?.(m.id, `${full}${ffuNext.length ? `; no slot yet: ${ffuNext.join(', ')}` : ''}`);
           const free = !pressed && ffuSlotFreeOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB, dr?.floorGB);
-          // w11648: only with pressure read as normal: unknown waives nothing
-          const first = !!m.steadyFfu && free && !cs && !ffuPlaced && st?.memPressure === 'normal' && !st.ffuSlots?.slots.some((s) => s.holder);
+          // w11648: only with pressure read as normal: unknown waives nothing. And only for the project its places are kept for: a
+          // portal with other projects there does not see a build one of them started just now, so two would start on a full CPU.
+          const first = !!m.steadyFfu && !this.machines.othersCounted(m.id) && free && !cs && !ffuPlaced && st?.memPressure === 'normal' && !st.ffuSlots?.slots.some((s) => s.holder);
           const slotsFree = st?.ffuSlots ? Math.max(0, ffuSlotsToTake(st.ffuSlots, dr?.freeBytes) - ffuPlaced) : awaitingFfu ? 0 : undefined;
           return {
             ...(cs ? { cargoShort: cs } : {}),

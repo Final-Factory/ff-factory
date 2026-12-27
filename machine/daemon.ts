@@ -206,7 +206,7 @@ import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn,
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
 import { cloneStranger, SandboxWorkers, UNRECORDED, everyWorkerNoted, workersNoted } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
-import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
+import { FfuSlotAutoSweep, slotGivenBack } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
 import { agentNodePathDir, pinnedPosixNode, shimNode } from '../server/agentNode.ts';
 import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
@@ -1606,6 +1606,11 @@ export class Daemon {
       this.keepCheckoutPin(),
       this.sharedWrite(() => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: liveFfuSlotMax(this.cfg.root!), checkoutPin: this.checkoutPinMode() }), ffuSlotOwnedPaths(this.cfg.root!))
     ),
+    // w11648: on warn too, the released and saved slots above the count a person set.
+    retire: () => (
+      this.keepCheckoutPin(),
+      this.sharedWrite(() => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: liveFfuSlotMax(this.cfg.root!), checkoutPin: this.checkoutPinMode(), overCount: true }), ffuSlotOwnedPaths(this.cfg.root!))
+    ),
     log,
   });
   /** w10397: git's own maintenance of the slots' shared clone, daily, which the slots' git no longer runs under their lock. */
@@ -2315,7 +2320,7 @@ export class Daemon {
         nodeArgs: hostNodeArgs(),
         version: readVersion(),
         holds: () => this.machineHolds(),
-        steady: () => !!this.currentPool()?.steadyFfu,
+        steady: () => !!this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure !== undefined,
         locks: () => ({ sharedLock: this.sharedLock, storeLock: this.storeLock.locked ? 'on' : 'off' }),
         reportReply: (project) => ({
           paused: this.pause.current(),
@@ -5386,7 +5391,7 @@ export class Daemon {
       ...(this.pool.isSettled && this.currentPool()?.diskCriticalGB !== undefined ? { criticalFreeGB: this.currentPool()!.diskCriticalGB } : {}),
       // w8726: the pool's warning line; an ffu-slot take keeps a cold build from taking free disk below it (ffuSlotAdmission.ts).
       ...(this.pool.isSettled && this.currentPool()?.diskWarnGB !== undefined ? { warnFreeGB: this.currentPool()!.diskWarnGB } : {}),
-      ...(this.pool.isSettled && this.currentPool()?.steadyFfu && !this.memPressed() ? { steadyFfu: true } : {}), // w11648: the usual rules under memory pressure
+      ...(this.pool.isSettled && this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure === 'normal' ? { steadyFfu: true } : {}), // w11648: the usual rules under memory pressure, and while it is not known
       ...(this.timed ? { timedRuns: this.timed.active() } : {}),
       // w5280: the pool's Library seed, whose stale cache entries ff-leftovers lists (cleanupFolders.ts judgeSeedLibraryPath).
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
@@ -7174,7 +7179,8 @@ export class Daemon {
   private refreshFfuReport() {
     // w11555: ffu-slot starts its git in a process of its own, outside a light child's fence, and a light project has no ffu slots.
     if (fencesAll(this.cfg)) return;
-    if (!this.cfg.root || this.ffuReporting || Date.now() - this.ffuReportAt < FFU_REPORT_MS) return;
+    if (!this.cfg.root || this.ffuReporting) return;
+    if (Date.now() - this.ffuReportAt < FFU_REPORT_MS) return void this.lookForFreedSlot(this.cfg.root);
     this.ffuReporting = true;
     this.ffuReportAt = Date.now();
     const root = this.cfg.root;
@@ -7189,6 +7195,23 @@ export class Daemon {
         void this.dropRetired();
       })
       .finally(() => void (this.ffuReporting = false));
+  }
+
+  private slotLooking = false;
+  /** w11648: a slot given back since the last report is reported now, so the next worker in line is woken. One small read, off the event loop. */
+  private async lookForFreedSlot(root: string): Promise<void> {
+    if (this.slotLooking || !this.ffuReport?.slots.some((s) => s.holder)) return;
+    this.slotLooking = true;
+    try {
+      const { slots } = JSON.parse(await fs.promises.readFile(path.join(root, FFU_SLOTS_DIR, 'slots.json'), 'utf8')) as { slots?: { id: string; holder?: string }[] };
+      if (!Array.isArray(slots) || this.ffuReporting || !slotGivenBack(this.ffuReport, slots)) return;
+      this.ffuReportAt = 0;
+      this.refreshFfuReport();
+    } catch {
+      // Being written, or gone: the next look or the next report says it.
+    } finally {
+      this.slotLooking = false;
+    }
   }
 
   private droppingRetired = false;

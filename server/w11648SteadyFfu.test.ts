@@ -1,15 +1,17 @@
 import { NOW, at, own, world, type Owners } from './ffuSlotsTestKit.ts';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
+import { CHILDREN, ChildDaemons } from '../machine/childDaemons.ts';
 import { ADMISSION_TAG, Admission, type MachineHolds } from '../machine/childAdmission.ts';
 import { FFU_COLD_BUILD_GB, FFU_HANDOVER_GB, FFU_WARM_TARGET_MIN_GB, admissionNeedGB, judgeAdmission } from '../machine/ffuSlotAdmission.ts';
-import { ffuSlotMain, readSlotState, releaseSlot, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
-import { FFU_WARM_TARGET_GB, cargoShortOf, ffuSlotFreeOf, steadyFloorGB } from '../shared/capacity.ts';
+import { ffuSlotMain, readSlotState, releaseSlot, slotTarget, slotsReport, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { FFU_WARM_TARGET_GB, cargoFloorGB, cargoShortOf, ffuSlotFreeOf, steadyFloorGB } from '../shared/capacity.ts';
 import { priorityRank, type FfuSlotView, type FfuSlotsReport } from '../shared/types.ts';
 import { slotTurn, type SlotWait } from './ffuSlotWait.ts';
 import { Occupancy, agentOthersLine, occupancyOf } from './machineCensus.ts';
-import { agentBusyReasons, busyReasons, forFfu, forFirstFfu, pickComputer, roomForWork, roomNow, type Computer } from './placement.ts';
+import { agentBusyReasons, busyReasons, forFfu, forFirstFfu, pickComputer, loadOf, roomForWork, roomNow, swampedWhy, type Computer } from './placement.ts';
 
 /**
  * w11648: m3 (18 GB RAM, one ffu build slot, 15 to 30 GB free) stood without an FFU build for hours while FFU work waited: its
@@ -64,6 +66,16 @@ test('w11648: one still asking for disk is not passed', (t) => {
   assert.equal(ffuSlotMain(['take', '--branch', 'feat'], as('cccc3333', 2, 15.5)), 4);
 });
 
+test('w11648: a take that waited for the lock reads the setting again under it', (t) => {
+  const { as, asleep } = line(t, true);
+  const c = as('cccc3333', 3, 15.5, asleep);
+  const { steadyFfu: _, ...pressed } = c.facts!;
+  let reads = 0;
+  c.readFacts = () => (reads++, pressed as typeof c.facts);
+  assert.equal(ffuSlotMain(['take', '--branch', 'feat'], c), 4, c.said.join(''));
+  assert.ok(reads > 0);
+});
+
 test('w11648: a worker resumed for the room has the slot set aside until it asks', (t) => {
   const { as } = line(t, true);
   const woken: Owners = { bbbb2222: { ...own('active'), slotWait: iso(2), slotGranted: iso(8) } };
@@ -88,9 +100,9 @@ const turn = (r: FfuSlotsReport, freeGB: number, steady: boolean) =>
   slotTurn({ machine: 'm3', session: 'bbbb', waits, report: r, freeBytes: freeGB * GB, warnGB: 10, ...(steady ? { floorGB: steadyFloorGB(10, r) } : {}), rankOf: () => priorityRank('normal') }).ready;
 
 test('w11648: a worker asleep since a refusal for disk is woken once the room is there, and not before', () => {
-  const r = report({ warmGB: 11, waiters: [{ session: 'bbbb', since: iso(1), seen: iso(9), disk: true }] });
-  assert.equal(turn(r, 20.5, true), false, 'under 10 + 11');
-  assert.equal(turn(r, 21.5, true), true);
+  const r = report({ warmGB: 11, pendingGB: 3, waiters: [{ session: 'bbbb', since: iso(1), seen: iso(9), disk: true }] });
+  assert.equal(turn(r, 23.5, true), false, 'under 10 + 11 and the 3 another build still writes');
+  assert.equal(turn(r, 24.5, true), true);
   assert.equal(turn(r, 29, false), false, 'without it: 30 GB');
   assert.equal(turn(r, 40, false), false, 'without it: its own disk wait bars it');
 });
@@ -116,12 +128,35 @@ test('w11648: a warm slot is charged what builds there measured, a cold one a co
 
 test('w11648: placement\'s floor follows the line of the computer and what its slot still needs', () => {
   assert.equal(FFU_WARM_TARGET_GB, FFU_WARM_TARGET_MIN_GB);
-  assert.equal(steadyFloorGB(10, report({ warmGB: 11 })), 21);
+  assert.equal(steadyFloorGB(10, report({ warmGB: 11, pendingGB: 3 })), 21, 'beside another build: as measured');
+  assert.equal(steadyFloorGB(10, report({ warmGB: 11 })), 20, 'alone: never more than the fixed figure, as the take');
+  assert.equal(steadyFloorGB(10, report({ warmGB: 4 })), 16, 'measured less, and the 14 - 8 the target lacks');
+  assert.equal(steadyFloorGB(15, report({ warmGB: 18, pendingGB: 3 })), cargoFloorGB(15), 'never over the usual floor');
   assert.equal(steadyFloorGB(10, undefined), 10 + FFU_COLD_BUILD_GB);
   const r = report({ warmGB: 11 });
   assert.equal(ffuSlotFreeOf(r, 0, 22 * GB, 10, steadyFloorGB(10, r)), true);
   assert.equal(ffuSlotFreeOf(r, 0, 22 * GB, 10), false);
   assert.match(cargoShortOf(20 * GB, 10, 21) ?? '', /21/);
+});
+
+test('w11648: a release records the size of what was built, and the report gives it', (t) => {
+  for (const steady of [true, false]) {
+    const { root, remote } = world(t);
+    const as = (min: number, gb: number) => {
+      const d = at(root, 'aaaa1111', NOW + min * MIN, { live, max: 1, owners: { aaaa1111: own('active') } });
+      Object.assign(d.facts!, { warnFreeGB: 5, ...(steady ? { steadyFfu: true } : {}) });
+      d.freeGB = () => 100;
+      d.admission = { mode: () => 'on', sizeOf: () => ({ gb, whole: true }), log: () => undefined };
+      return d;
+    };
+    takeSlot(as(0, 0), { remote });
+    fs.mkdirSync(slotTarget(root, 'slot1'), { recursive: true });
+    releaseSlot(as(20, 9));
+    const s = slotsReport(as(21, 9)).slots[0];
+    assert.deepEqual([s.targetBytes, s.sizedAt], steady ? [9 * GB, iso(20)] : [undefined, undefined], `steady ${steady}`);
+    fs.renameSync(slotTarget(root, 'slot1'), path.join(root, 'moved-aside'));
+    assert.equal(slotsReport(as(22, 9)).slots[0].targetBytes, steady ? 0 : undefined, 'its target is gone: cold');
+  }
 });
 
 // ---- the CPU rule (server/placement.ts)
@@ -146,6 +181,15 @@ test('w11648: a full CPU does not bar the first FFU build, and still bars everyt
   assert.deepEqual(roomForWork(roomNow([m3()]), ffuWork).ids, [], 'not flagged');
 });
 
+test('w11648: a kept place counts against the agent limit, and is no load', () => {
+  const p = { midTurn: 2, maxAgents: 4, cpuPct: 99, memTotalBytes: 100, memUsedBytes: 10 };
+  assert.match(swampedWhy(p) ?? '', /2 of 4/);
+  assert.equal(swampedWhy({ ...p, kept: 1 }), undefined);
+  assert.equal(loadOf({ ...p, cpuPct: 0, kept: 1 }), 25);
+  assert.equal(loadOf({ ...p, cpuPct: 0 }), 50);
+  assert.equal(roomNow([m3({ cpuPct: 5, midTurn: 4, kept: 1 })]).agent.length, 0, 'the limit counts it');
+});
+
 test('w11648: every other reason still bars the first FFU build', () => {
   for (const over of [{ midTurn: 4 }, { online: false }, { agentSeats: 0 }, { memTotalBytes: 18 * GB, memUsedBytes: 17.9 * GB }] as Partial<Computer>[]) {
     assert.equal(roomNow([m3({ firstFfuBuild: true, ...over })]).ffuAgent, undefined, JSON.stringify(over));
@@ -166,14 +210,14 @@ const admission = (steady: boolean) => {
 
 test('w11648: the last place of the computer stays free for a project that has not asked', () => {
   const a = admission(true);
-  assert.equal(a.kept('ff', T0), 1);
+  assert.equal(a.kept('ff', T0, 3), 1);
   assert.match(a.parentRefusal(2, 3, T0) ?? '', /held for other projects under their reserve/);
   assert.match(a.admit('gizmo', 'g1', holds(2), T0) ?? '', /held for other projects/);
   assert.equal(a.parentRefusal(1, 3, T0), undefined);
   assert.equal(a.admit('ff', 'f1', holds(2), T0), undefined);
-  assert.equal(a.kept('ff', T0), 0);
+  assert.equal(a.kept('ff', T0, 3), 0);
   const b = admission(false);
-  assert.equal(b.kept('ff', T0), 0);
+  assert.equal(b.kept('ff', T0, 3), 0);
   assert.equal(b.parentRefusal(2, 3, T0), undefined);
 });
 
@@ -184,8 +228,44 @@ test('w11648: the kept place takes no start under memory pressure, and stays kep
     assert.match(why, new RegExp(`memory pressure is ${pressure}`));
     assert.ok(why.includes(ADMISSION_TAG), 'it goes back to the queue');
   }
-  assert.equal(a.kept('ff', T0), 1);
+  assert.equal(a.kept('ff', T0, 3), 1);
   assert.equal(admission(false).admit('ff', 'f1', holds(0, { pressure: 'warn' }), T0), undefined, 'without it: as before');
+});
+
+test('w11648: under memory pressure the project starts nothing there, under its reserve or over it', () => {
+  const a = admission(true);
+  assert.equal(a.admit('ff', 'f1', holds(0), T0), undefined);
+  assert.match(a.admit('ff', 'f2', holds(0, { pressure: 'warn' }), T0) ?? '', /memory pressure is warn/);
+  assert.equal(a.admit('gizmo', 'g1', holds(0, { pressure: 'warn' }), T0), undefined, 'a project it keeps nothing for: as before');
+  const one = admission(true);
+  assert.ok(one.admit('ff', 'f1', holds(0, { total: 1, pressure: 'warn' }), T0));
+  assert.equal(one.parentRefusal(0, 1, T0), undefined, 'it waits for the pressure, and holds nobody back');
+});
+
+test('w11648: the last place of a computer is never kept', () => {
+  const a = admission(true);
+  assert.equal(a.kept('ff', T0, 1), 0);
+  assert.equal(a.parentRefusal(0, 1, T0), undefined);
+  a.set('ff', { cap: 3, reserve: 3 });
+  assert.equal(a.kept('ff', T0, 3), 2);
+  assert.equal(a.parentRefusal(0, 3, T0), undefined);
+});
+
+test('w11648: a project\'s place outlasts a restart of its daemon by 5 minutes, and a leaving one keeps none', () => {
+  let now = T0;
+  const kids = new ChildDaemons({ cfg: {}, appDir: 'nowhere', script: '', nodeArgs: [], version: '', holds: () => holds(0), send: () => undefined, log: () => undefined, steady: () => true, now: () => now } as unknown as ConstructorParameters<typeof ChildDaemons>[0]);
+  const child = { rec: { project: 'ff', cap: 2, reserve: 1 } as { project: string; leaving?: unknown }, attempts: 0, endedAt: T0, proc: undefined as unknown };
+  (kids as unknown as { children: Map<string, unknown> }).children.set('ff', child);
+  kids.admission.set('ff', { cap: 2, reserve: 1 });
+  const kept = () => kids.admission.kept('ff', now, 3);
+  now = T0 + CHILDREN.KEEP_PLACES_MS - 1;
+  assert.equal(kept(), 1);
+  now += 1;
+  assert.equal(kept(), 0, 'it does not come back');
+  child.proc = {};
+  assert.equal(kept(), 1);
+  child.rec.leaving = { at: iso(0) };
+  assert.equal(kept(), 0);
 });
 
 test('w11648: the other portal counts the kept place as taken, and shows only the agents that run', () => {

@@ -934,7 +934,7 @@ the page used to show a login form for it, a second sign-in that could not work.
   against the machine's agent limit (`agentLimit`), each project's cap and reserve, and the holds. A reserve is a
   floor only while the project has work waiting: when a slot frees, a project under its reserve with a start waiting
   gets it first. Nothing running is stopped. A refused start goes back to its dispatcher's queue with the reason.
-  With `steadyFfu` on the computer (w11648, off by default) the reserve of each running child is a floor at all times: a
+  With `steadyFfu` on the computer (w11648, off by default) the reserve of each running child is a floor at all times (never the computer's last place, and no start of it under memory pressure): a
   project whose portal reads the computer as full sends no start, so no refusal says that it waits.
 - **Sweeps.** Children's roots are siblings, so the parent's clean-up, leftovers and disk scan never walk them. The
   leftover reaper compares worker roots exactly (`sameRoot`, machine/leftovers.ts:956), so another root's processes

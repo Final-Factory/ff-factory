@@ -479,7 +479,8 @@ every 2 min, `FFU_REPORT_MS`): when it names a stale slot, the stale-output sett
   stale slots by themselves."). The portal's `machines.cleanup.staleOutput.ffuSlotSweep` set to `warn` or `off` takes it
   back on every machine at its next settings push, with nobody at the machine.
 - `warn`: daemon.log says `ffu slots: auto sweep (warn-only, ffuSlotSweep warn): would free
-  <slot> on <branch>: <why>`, once per slot and holder; nothing is freed.
+  <slot> on <branch>: <why>`, once per slot and holder; nothing is freed. A released slot above the computer's set count goes
+  all the same (w11648).
 - `on`: the daemon runs `ffu-slot sweep` as its own process (`runFfuSlotSweep`, no session), the same rule, lock and rescue
   as a worker's sweep, and logs each line it printed as `ffu slots: auto sweep: ...`. A failure is one log line
   (`auto sweep failed: ...`) and never stops the daemon. It is not killed on a timer: killed inside the lock it would leave
@@ -587,8 +588,8 @@ nobody cleans up. No build work at all on a computer is its `noBuildWork` settin
   `<worker root>/ffu-slot-count.json`, which every `ffu-slot` run reads: a running agent's next take, and a `take --wait` in
   progress, use the new count. No file: `FF_FFU_SLOTS_MAX`, else 4.
 - **Lowered.** Slots with a number above the count are handed to nobody. A held one stays its holder's until it is released,
-  and uses up one of the count meanwhile. A released one is removed by the daemon's sweep (`ffuSlotSweep`; on `warn` it is
-  only said), once nothing runs in it: uncommitted changes, and every commit of its branches and stashes that is on no
+  and uses up one of the count meanwhile. A released one is removed by the daemon's sweep (`ffuSlotSweep`; on `warn`
+  only one with nothing left to save, by `ffu-slot sweep --over-count`, w11648: a count under the default is a person's own choice; one that cannot go is tried again after 30 minutes), once nothing runs in it: uncommitted changes, and every commit of its branches and stashes that is on no
   branch of origin, first go to `rescue/ffu-slot/...` branches in the shared clone, pushed when they can be. Files git
   ignores are not saved, but a git repository somebody made anywhere in the slot, outside its checkout's own and cargo's, keeps the
   slot until it is gone (w10337): the clean-up, which asks git about unsaved work, takes cargo output with one in it, and one
@@ -714,7 +715,7 @@ when it was last used, its target's size, and whether the hold is **stale**. Sta
 held slot `slotFree` calls free (its holder is gone with its work pushed, or stopped or waiting past `FFU_SLOT_WAIT_GRACE_MS`, or idle
 past `FFU_SLOT_IDLE_MS`, w5885); the next `take`, or the daemon's auto sweep with `ffuSlotSweep` on (w6484), frees it, so the page has no action.
 
-- The daemon runs `ffu-slot list --json` (`slotsReport`) in a child process every 2 minutes (`FFU_REPORT_MS`,
+- The daemon runs `ffu-slot list --json` (`slotsReport`) in a child process every 2 minutes, and within about 30 seconds of a slot being given back (`slotGivenBack`, w11648), so the next worker in line is woken without waiting for the 2 minutes (`FFU_REPORT_MS`,
   `readFfuSlotsReport`), so the `git rev-parse` and `git status` in each checkout never block it, and sends the result in its
   15-second stats (`MachineStats.ffuSlots`). A machine with no `slots.json` sends none.
 - A target's size is the one the clean-up pass last measured (the `ffuSized` hook of `planInstallLeftovers`, hourly or on
@@ -733,14 +734,19 @@ computer. It was made for m3 (18 GB RAM, usually 15 to 40 GB free, one build slo
 - **What a warm slot is charged.** What builds in warm targets on this computer measured (`measuredBuildGB`), also when that
   is under the fixed 10 GB (`FFU_HANDOVER_GB`), and never less than what its target lacks of a cold build's 14 GB.
 - **Where new FFU work may start.** With free disk of the warning line (`disk_warn_gb`) plus that charge, in place of 30 GB
-  (`shared/capacity.ts` `steadyFloorGB`). With a line of 10 GB and builds measured at 11 GB that is 21 GB; cold, 24 GB.
+  (`shared/capacity.ts` `steadyFloorGB`), and never more than 30 GB asks. With a line of 10 GB and builds measured at 11 GB that is
+  21 GB beside another build, on top of what that one may still write, 20 GB with none writing (the take then asks its fixed figures at most), and 24 GB for a cold slot.
+  The size comes from the clean-up passes, or from the take and the release (`sized` in `slots.json`), whichever is newer: a project's own daemon runs no pass.
 - **CPU.** The computer's first FFU build does not wait for a CPU that other agents fill (`server/placement.ts` `forFirstFfu`).
-  Other work, and a second FFU build, wait as before.
+  Other work, and a second FFU build, wait as before, and so does a portal that counts another project's agents there.
 - **The agent place.** The main daemon keeps each project's reserve free at all times, not only for 5 minutes after it refused
-  a start (docs/multi-project.md §5). One place therefore stays empty while the project has nothing to do there.
+  a start (docs/multi-project.md §5). One place therefore stays empty while the project has nothing to do there. It counts against
+  the computer's agent limit and not as load. The computer's last place is never kept, a restart of the project's daemon loses it
+  only after 5 minutes (`CHILDREN.KEEP_PLACES_MS`), and a project that leaves the computer keeps none.
 - **Memory pressure.** While the Mac reports `warn` or `critical`, none of this lets anything through: no new FFU build is
-  placed there, the kept place takes no start, and the disk is judged by the usual rules (up to 30 seconds later, when the
-  daemon writes its facts). Pressure that was not reported waives no CPU rule.
+  placed there, nobody asleep in the slot line is woken, the main daemon starts none of the agents (FFU work or not) of a project
+  whose places it keeps, and the disk is judged by the usual rules. A take reads the pressure itself. Only a Mac reports memory
+  pressure, and unknown never counts as normal: on Windows and Linux the setting changes nothing.
 
 It does not change the slot count, the 40 GB a new slot needs, or the clean-up's own lines.
 

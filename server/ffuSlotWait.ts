@@ -147,6 +147,8 @@ export interface SlotTurn {
   ready: boolean;
   why: string;
   paused?: string;
+  /** w11648: no build starts there while the computer's memory pressure is not normal (steadyFfu). */
+  pressed?: string;
 }
 
 /** How a worker is told that its computer gives it none (w11267). */

@@ -78,7 +78,12 @@ export class Occupancy {
 
   /** w11648: and the places kept free there for those projects: what a computer's agent limit counts as taken. */
   takenOn(id: string, now: number): number {
-    return this.listOn(id, now).reduce((n, p) => n + p.workers + (p.kept ?? 0), 0);
+    return this.workersOn(id, now) + this.keptOn(id, now);
+  }
+
+  /** w11648: those kept places alone: nothing runs in them, so they are no load. */
+  keptOn(id: string, now: number): number {
+    return this.listOn(id, now).reduce((n, p) => n + (p.kept ?? 0), 0);
   }
 }
 

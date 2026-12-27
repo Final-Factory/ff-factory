@@ -1388,6 +1388,7 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
       // fourth review: a slot freed on the contended limits and still unused, for the daemon's sweep to mark checked
       ...(!s.holder && s.freedContended && s.freedFrom && j.free ? { recheck: true } : {}),
       ...(held ? { waits: held.waits } : {}),
+      ...(d.facts?.steadyFfu ? sizeReported(d, s) : {}), // w11648: a project's own daemon runs no clean-up pass that measures
       why: held ? `${j.why}; ${held.why}` : j.why,
     };
   });
@@ -2459,6 +2460,21 @@ export const FFU_FIRST_CLEANUP_RPC = 'ffu/first-cleanup';
 /** How long a refused take waits for that step before it answers without it. */
 export const ADMISSION_ASK_WAIT_MS = 90_000;
 
+const targetMtime = (root: string, id: string): number => {
+  try {
+    return fs.statSync(slotTarget(root, id)).mtimeMs;
+  } catch {
+    return -1;
+  }
+};
+/** w11648: the size a report gives: the one on file while the target is the one measured, 0 once it is gone (moved aside or cleaned up). */
+function sizeReported(d: FfuSlotDeps, s: FfuSlot): { targetBytes?: number; sizedAt?: string } {
+  const mtime = targetMtime(d.root, s.id);
+  if (mtime < 0) return { targetBytes: 0, sizedAt: new Date(d.now()).toISOString() };
+  return s.sized?.mtime === mtime ? { targetBytes: Math.round(s.sized.gb * 1024 ** 3), sizedAt: s.sized.at } : {};
+}
+const sizedAs = (m: TargetSize, now: number, mtime: number) => ({ gb: Math.round((m.whole ? m.gb : Math.max(m.gb, FFU_COLD_BUILD_GB)) * 10) / 10, whole: m.whole, at: new Date(now).toISOString(), mtime });
+
 /**
  * w8726: a slot's target size, kept on the slot. A size is used again for ADMISSION_SIZE_FRESH_MS while the target folder's
  * own mtime is the same: a clean-up that removed or emptied it (the first step a refused take asks for) measures again, as
@@ -2466,22 +2482,14 @@ export const ADMISSION_ASK_WAIT_MS = 90_000;
  */
 function admissionSizer(d: FfuSlotDeps, a: FfuSlotDeps['admission']): (s: FfuSlot) => TargetSize {
   const now = d.now();
-  const mtimeOf = (dir: string) => {
-    try {
-      return fs.statSync(dir).mtimeMs;
-    } catch {
-      return -1;
-    }
-  };
   return (s) => {
     const at = Date.parse(s.sized?.at ?? '') || 0;
     const dir = slotTarget(d.root, s.id);
-    const mtime = mtimeOf(dir);
+    const mtime = targetMtime(d.root, s.id);
     if (s.sized && now >= at && now - at < ADMISSION_SIZE_FRESH_MS && s.sized.mtime === mtime) return s.sized;
     if (judgeLate(d)) return s.sized ?? { gb: 0, whole: false }; // w10397: no walk of a target after a list's deadline
     const m = (a?.sizeOf ?? targetSizeGB)(dir);
-    s.sized = { gb: Math.round((m.whole ? m.gb : Math.max(m.gb, FFU_COLD_BUILD_GB)) * 10) / 10, whole: m.whole, at: new Date(now).toISOString(), mtime };
-    return s.sized;
+    return (s.sized = sizedAs(m, now, mtime));
   };
 }
 
@@ -2802,6 +2810,8 @@ function takeUnderLock(
   l: { standing: (st: FfuSlotState, inLine: boolean) => string | undefined; judged?: { why: string; key: string }; current: () => boolean; stay: () => void },
 ): string {
   return withLock(d, () => {
+    // w11648: the wait for the lock can last minutes, and the setting is off while the computer is short of memory
+    if (d.facts?.steadyFfu) d.facts = d.readFacts?.() ?? d.facts;
     // w10397: again under the lock: another look may have judged the slots meanwhile. This one then only joins the line.
     const st = readSlotLine(d.root);
     const still = l.standing(st, false);
@@ -3518,6 +3528,23 @@ export function sweepSlots(d: FfuSlotDeps): string[] {
   });
 }
 
+/** w11648: why a slot above the count stays while the sweep is on warn. */
+const NOT_SAVED = 'it holds work that is saved nowhere else, and ffuSlotSweep warn saves none';
+
+/**
+ * w11648: the count is a person's own choice, so it is reached with `ffuSlotSweep` on warn too: the daemon removes the released
+ * slots above a count lowered for this computer (under the default, which the portal sends to every one), and only one with nothing
+ * left to save. No holder's slot is judged or freed and no rescue is made or pushed. On 2026-12-27 m3's count went from 2 to 1 and slot2's 17.5 GB stayed.
+ */
+export function retireSavedSlots(d: FfuSlotDeps): void {
+  if (d.session || d.partialView?.() || (liveCountFile(d.root) ?? FFU_SLOTS_DEFAULT_MAX) >= FFU_SLOTS_DEFAULT_MAX) return;
+  withLock(d, () => {
+    const st = readSlotLine(d.root);
+    retireSlots(d, st, true);
+    writeSlotState(d.root, st);
+  });
+}
+
 /** w10899: where a retired slot's folder waits for its delete, out of every take's way (`<slot>-<ms>`). */
 const RETIRED_DIR = 'retired';
 /** In a retired slot's folder that was put back for a clone that borrows from it (dropRetiredSlots). */
@@ -3534,7 +3561,7 @@ const RETIRED_NAME = /^slot\d+-\d+$/;
  * git repository somebody made anywhere in the slot (w10337) keeps it: only the checkout is rescued. The clean-up, which asks git
  * about such a repository, takes cargo output with one in it; one elsewhere stays until somebody removes it.
  */
-function retireSlots(d: FfuSlotDeps, st: FfuSlotState): void {
+function retireSlots(d: FfuSlotDeps, st: FfuSlotState, savedOnly = false): void {
   st.slots.push(...lentSlots(d, st));
   for (const s of st.slots.filter((x) => !x.holder && overSlotCount(x.id, d.max))) {
     try {
@@ -3547,11 +3574,12 @@ function retireSlots(d: FfuSlotDeps, st: FfuSlotState): void {
         if (!v.free) throw new Error(v.why);
         const use = slotInUse(d, s, procs);
         if (use) throw new Error(use === 'unknown' ? 'the process list cannot be read' : use);
+        if (savedOnly) saveSlotWork(d, st, s, true); // it saves nothing, only refuses: before the walk below, which takes seconds
         // All of the slot but its checkout's own .git and what cargo and sccache keep for it (cargo's git clones are downloads).
         const inside = (at: string, not: RegExp) => (fs.existsSync(at) ? fs.readdirSync(at).filter((n) => !not.test(n)).map((n) => path.join(at, n)) : []);
         const repo = repoInside([...inside(dir, /^(ffu|cargo|sccache-tmp)$/i), ...inside(slotCheckout(d.root, s.id), /^\.git$/i)]);
         if (repo) throw new Error(`${repo}: the slot stays until that is gone (the clean-up takes cargo output with one in it once its work is saved)`);
-        saveSlotWork(d, st, s);
+        saveSlotWork(d, st, s, savedOnly);
         const gone = path.join(slotsBase(d.root), RETIRED_DIR, `${s.id}-${d.now()}`);
         fs.mkdirSync(path.dirname(gone), { recursive: true });
         stopCacheServers(d, [s.id]);
@@ -3612,7 +3640,7 @@ function repoInside(dirs: readonly string[]): string | undefined {
 }
 
 /** w10899: save all a slot's checkout holds that is nowhere else (retireSlots). Throws when any of it cannot be saved. */
-function saveSlotWork(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot): void {
+function saveSlotWork(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot, savedOnly = false): void {
   const wt = slotCheckout(d.root, s.id);
   // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
   const kept = fs.existsSync(slotDir(d.root, s.id)) ? fs.readdirSync(slotDir(d.root, s.id)).find((n) => n.startsWith(KEPT_CHECKOUT)) : undefined;
@@ -3625,6 +3653,7 @@ function saveSlotWork(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot): void {
   }
   const repo = repoDir(d.root);
   if (checkoutWork(d, s.id)) {
+    if (savedOnly) throw new Error(NOT_SAVED);
     rescueInto(d, st, s.freedFrom ? s : { ...s, freedFrom: s.lastHolder ?? 'released' });
     writeSlotState(d.root, st);
   }
@@ -3635,9 +3664,14 @@ function saveSlotWork(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot): void {
   const lines = (args: string[], what: string) => must(d.git(args, wt, env), what).split('\n').map((l) => l.trim()).filter(Boolean);
   const replaces = lines(['for-each-ref', '--format=%(refname)', 'refs/replace'], 'git for-each-ref');
   if (replaces.length) throw new Error(`its checkout has ${replaces.length} replace ref(s) (${replaces[0]}), which slot retirement does not rescue`);
-  const tips = lines(['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads'], 'git for-each-ref').map((l) => ({ sha: l.split(' ')[0]!, from: l.slice(l.indexOf(' ') + 1) }));
+  let tips = lines(['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads'], 'git for-each-ref').map((l) => ({ sha: l.split(' ')[0]!, from: l.slice(l.indexOf(' ') + 1) }));
+  if (savedOnly) {
+    // w11648: one git for all branches (a slot has over 100, and saveTips asks 0.4 s for each): a tip origin lacks is itself in this list
+    const ahead = new Set(lines(['rev-list', '--branches', '--not', '--remotes'], 'git rev-list'));
+    tips = tips.filter((x) => ahead.has(x.sha));
+  }
   tips.push(...stashTips(d, wt, env));
-  saveTips(d, st, s, tips, 'retired', wt, env);
+  saveTips(d, st, s, tips, 'retired', wt, env, savedOnly);
 }
 
 interface Tip {
@@ -3652,13 +3686,14 @@ function stashTips(d: FfuSlotDeps, wt: string, env: NodeJS.ProcessEnv): Tip[] {
 }
 
 /** Each of a slot clone's commits that neither origin nor a rescue has, on a rescue branch `<slot>-<kind>-<sha8>` of its own. */
-function saveTips(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot, tips: Tip[], kind: 'retired' | 'stash', wt: string, env: NodeJS.ProcessEnv): void {
+function saveTips(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot, tips: Tip[], kind: 'retired' | 'stash', wt: string, env: NodeJS.ProcessEnv, savedOnly = false): void {
   const repo = repoDir(d.root);
   const lines = (args: string[], what: string) => must(d.git(args, wt, env), what).split('\n').map((l) => l.trim()).filter(Boolean);
   for (const { sha, from } of tips) {
     if (!lines(['rev-list', '-n', '1', sha, '--not', '--remotes'], 'git rev-list').length) continue;
     const kept = d.git(['rev-list', '-n', '1', sha, '--not', '--remotes', '--glob=refs/heads/rescue/*'], repo);
     if (kept.code === 0 && !kept.out.trim()) continue;
+    if (savedOnly) throw new Error(NOT_SAVED);
     const branch = `rescue/ffu-slot/${s.id}-${kind}-${sha.slice(0, 8)}`;
     must(d.git(['branch', '-f', branch, sha], wt, env), 'git branch');
     must(d.git(['fetch', '--quiet', '--no-tags', wt, `+refs/heads/${branch}:refs/heads/${branch}`], repo), 'git fetch (the rescue into the shared clone)');
@@ -3720,13 +3755,14 @@ function setReleased(st: FfuSlotState, list: NonNullable<FfuSlotState['released'
  * walk's, unless it already grew by the most that counts; and a holder that built nothing. What the clean-up took meanwhile
  * lowers the figure, never raises it over what was written.
  */
-function growthOf(d: FfuSlotDeps, slots: FfuSlot[]): Map<string, { take: string; gb: number }> {
+function growthOf(d: FfuSlotDeps, slots: FfuSlot[], sizes?: ReadonlyMap<string, TargetSize>): Map<string, { take: string; gb: number }> {
   const out = new Map<string, { take: string; gb: number }>();
   for (const s of slots) {
     const m = s.admitted;
     if (!m || m.holder !== s.holder || !m.whole || m.targetGB === undefined || m.targetGB < FFU_WARM_TARGET_MIN_GB || !(m.gb > 0)) continue;
     const dir = slotTarget(d.root, s.id);
-    const t = d.admission?.sizeOf ? d.admission.sizeOf(dir) : targetSizeGB(dir, { budgetMs: GROWTH_WALK_MS, stopGB: m.targetGB + FFU_LONG_SESSION_GB });
+    const known = sizes?.get(s.id);
+    const t = known?.whole ? known : d.admission?.sizeOf ? d.admission.sizeOf(dir) : targetSizeGB(dir, { budgetMs: GROWTH_WALK_MS, stopGB: m.targetGB + FFU_LONG_SESSION_GB });
     const gb = Math.min(FFU_LONG_SESSION_GB, Math.round((t.gb - m.targetGB) * 10) / 10);
     if (gb >= GROWTH_BUILD_GB && (t.whole || gb >= FFU_LONG_SESSION_GB)) out.set(s.id, { take: m.at, gb });
   }
@@ -3739,7 +3775,10 @@ function growthOf(d: FfuSlotDeps, slots: FfuSlot[]): Map<string, { take: string;
  */
 export function releaseSlot(d: FfuSlotDeps, which: { branch?: string; slot?: string } = {}): string[] {
   const asked = (st: FfuSlotState) => heldSlots(st, d.session).filter((s) => (!which.slot || s.id === which.slot) && (!which.branch || s.branch === which.branch));
-  const grew = growthOf(d, asked(readSlotState(d.root))); // before the lock: a walk of a big target takes seconds
+  const giving = asked(readSlotState(d.root));
+  // w11648: what is left in it, so the portal knows a warm slot from a cold one: else a slot first built in reads as empty until the next take.
+  const sizes = new Map(d.facts?.steadyFfu ? giving.map((s) => [s.id, (d.admission?.sizeOf ?? ((x: string) => targetSizeGB(x, { budgetMs: GROWTH_WALK_MS })))(slotTarget(d.root, s.id))] as const) : []);
+  const grew = growthOf(d, giving, sizes); // before the lock: a walk of a big target takes seconds
   return withLock(d, () => {
     const st = readSlotLine(d.root);
     const mine = asked(st);
@@ -3757,6 +3796,8 @@ export function releaseSlot(d: FfuSlotDeps, which: { branch?: string; slot?: str
       delete s.holder;
       s.usedAt = new Date(d.now()).toISOString();
       out.push(s.id);
+      const size = sizes.get(s.id);
+      if (size) s.sized = sizedAs(size, d.now(), targetMtime(d.root, s.id));
       const g = grew.get(s.id);
       if (g && g.take === s.admitted?.at) st.growth = growthNow([...(st.growth ?? []), { slot: s.id, gb: g.gb, at: s.usedAt }], d.now());
       // w8814: the slot's target is throwaway under the shared caches; whoever ran the release deletes it after the lock (dropTargets)
@@ -4009,6 +4050,7 @@ export const USAGE = `usage: ffu-slot take [--branch <b>] [--base <b>] [--wait <
   leave: step out of the ffu build slot line when you no longer need a build slot
   list: every slot, its holder, branch and whether it is free
   sweep: free every slot whose holder finished or left it unused past its limit, saving its work on a rescue branch first
+    --over-count: only remove the released slots above this computer's set count whose work is saved already (the daemon's)
   --help or -h with any subcommand prints this and changes nothing; a flag a subcommand does not take changes nothing (exit 2)
 `;
 
@@ -4022,7 +4064,7 @@ const SLOT_FLAGS: Record<string, Record<string, boolean>> = {
   release: { '--branch': true, '--slot': true },
   leave: {},
   list: { '--json': false },
-  sweep: {},
+  sweep: { '--over-count': false },
 };
 const HELP_WORDS = new Set(['--help', '-h', '-?', 'help']);
 
@@ -4163,6 +4205,10 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
       for (const r of st.rescues ?? []) d.write(`rescue\t${r.branch}\t${r.at}\t${r.holder}'s work from ${r.slot}${r.pushed ? `, pushed to origin${r.pushedAs ? ` as ${r.pushedAs}` : ''}` : `, in the shared clone only${r.pushError ? ` (${r.refused ? 'refused for good, not tried again' : 'push failed'}: ${r.pushError})` : ''}`}${r.leftOut?.length ? `; left out, on the local branch only: ${leftOutText(r.leftOut)}` : ''}\n`);
       return 0;
     }
+    if (cmd === 'sweep' && opts.has('--over-count')) {
+      retireSavedSlots(d);
+      return 0;
+    }
     if (cmd === 'sweep') {
       const ids = sweepSlots(d);
       stopCacheServers(d, ids);
@@ -4286,11 +4332,18 @@ export function liveTakeSweepMode(root: string, env: NodeJS.ProcessEnv = process
   }
 }
 
+/** w11648: whether this Mac's memory pressure reads normal now (server/system.ts parsePressure). */
+const pressureNormal = (): boolean => {
+  const r = spawnSync('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'], { encoding: 'utf8', timeout: 5000 });
+  return r.status === 0 && r.stdout.trim() === '1';
+};
+
 export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDeps {
   const readFacts = () => {
     try {
       if (!env.FF_CLEANUP_FACTS) return undefined;
       const f = JSON.parse(fs.readFileSync(env.FF_CLEANUP_FACTS, 'utf8')) as CleanupFacts;
+      if (f.steadyFfu && process.platform === 'darwin' && !pressureNormal()) delete f.steadyFfu; // w11648: the file is up to 30 s old
       const at = env.FF_WORKER_ROOT || f.root;
       return at ? withSetAsides(f, slotsBase(at), Date.now()) : f;
     } catch {
@@ -4398,7 +4451,7 @@ export function readFfuSlotsReport(o: { root: string; factsFile: string; max: nu
         const r = JSON.parse(stdout) as FfuSlotsReport;
         for (const s of r.slots) {
           const z = o.sizes?.get(s.id);
-          if (z) Object.assign(s, { targetBytes: z.bytes, sizedAt: z.at });
+          if (z && !(s.sizedAt && s.sizedAt > z.at)) Object.assign(s, { targetBytes: z.bytes, sizedAt: z.at });
         }
         resolve(r);
       } catch (e) {
@@ -4420,12 +4473,12 @@ export function readFfuSlotsReport(o: { root: string; factsFile: string; max: nu
 /** No kill timer on the daemon's sweep (0: never killed), for the reason above; a test holds it so. */
 export const FFU_SLOT_SWEEP_KILL_MS = 0;
 
-export function runFfuSlotSweep(o: { root: string; factsFile: string; max: number; script?: string; timeoutMs?: number; checkoutPin?: CheckoutPinMode }): Promise<{ ok: boolean; out: string }> {
+export function runFfuSlotSweep(o: { root: string; factsFile: string; max: number; script?: string; timeoutMs?: number; checkoutPin?: CheckoutPinMode; overCount?: boolean }): Promise<{ ok: boolean; out: string }> {
   const env: NodeJS.ProcessEnv = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '', [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn' };
   // w8105: none of the compile cache's either: the sweep is the daemon's, unfenced, and its stop of a freed slot's server would run
   // FF_SCCACHE, the worker root's tools/ copy a fenced worker may swap (the take that comes next stops one it finds anyway)
   for (const k of Object.keys(env)) if (/^FF_SCCACHE|^FF_COMPILE_CACHE_/i.test(k)) delete env[k];
-  const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, 'sweep'];
+  const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, 'sweep', ...(o.overCount ? ['--over-count'] : [])];
   return new Promise((resolve) => {
     // w6639: from the spawn thread, as readFfuSlotsReport.
     execFileOffThread(process.execPath, args, { env, timeout: o.timeoutMs ?? FFU_SLOT_SWEEP_KILL_MS, windowsHide: true, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
