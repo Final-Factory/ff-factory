@@ -44,7 +44,7 @@ export async function offeredDir(root: string | undefined): Promise<string | und
 /** Hashes by (name, size, mtime), so a listing only reads a file that is new or changed. */
 const hashed = new Map<string, string>();
 
-async function sha256Of(file: string): Promise<string> {
+export async function sha256Of(file: string): Promise<string> {
   const h = createHash('sha256');
   await pipeline(fs.createReadStream(file), async function* (src: AsyncIterable<Buffer>) {
     for await (const c of src) h.update(c);

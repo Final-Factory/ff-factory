@@ -53,6 +53,21 @@ interface Item {
   inode: string;
 }
 
+/** A large file kept outside this portal's folders, judged by the same uses (server/computerFiles.ts, w11680). */
+export interface OtherItem {
+  name: string;
+  bytes: number;
+  changedMs: number;
+  ownAt: number;
+  tokens: string[];
+  held?: string;
+}
+export interface OtherVerdict {
+  why: 'due' | 'young' | 'in use' | 'unknown';
+  /** When its last use ended. */
+  at?: number;
+}
+
 /** A file on the list: what a batch may delete. */
 export interface DueFile {
   place: Place;
@@ -454,6 +469,18 @@ export class LargeFiles {
   }
 
   // ---------------------------------------------------------------- what is in use
+
+  /** Whether files kept elsewhere have been unused for `retention.days`. `deleting` asks for what a batch asks: the other portal's word of the last hours. */
+  judgeOther(items: OtherItem[], deleting: boolean): Promise<{ verdicts: OtherVerdict[]; unread: string[] }> {
+    return this.alone(async () => {
+      const { judge, unread } = await this.judging(this.now(), deleting ? SAID_DELETE_MS : SAID_LIST_MS);
+      const days = this.d.settings().days;
+      return {
+        verdicts: items.map((i) => judge({ place: 'attachments', file: i.name, name: i.name, bytes: i.bytes, mtimeMs: i.changedMs, ownAt: i.ownAt, tokens: i.tokens, ...(i.held ? { held: i.held } : {}), nlink: 1, inode: '' }, days)),
+        unread,
+      };
+    });
+  }
 
   /** `again` reads the uses once more into the same judge, and returns what could not be read. */
   private async judging(now: number, saidMs: number): Promise<{ judge: Judge; unread: string[]; again: () => Promise<string[]> }> {

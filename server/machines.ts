@@ -12,6 +12,7 @@ import { ciMemoryOf } from '../shared/ciMemorySetting.ts';
 import { ciReadingOldMs, ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
 import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
+import type { ComputerFileOrder, ComputerFilesAnswer } from '../shared/computerFiles.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
 import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, matchMachineToken, readMachineTokensCached, replacedKey, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
@@ -1681,6 +1682,8 @@ export class MachineManager {
   private readonly removeGoneCalls = new Map<string, { resolve: (a: { ok: boolean; output: string; error?: string }) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** w8091: disk_usage_now calls waiting for their disk_usage_result. */
   private readonly diskUsageCalls = new Map<string, { resolve: (a: DiskUsageAnswer) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  /** w11680: computer_files_now calls waiting for their computer_files_result. */
+  private readonly computerFilesCalls = new Map<string, { machineId: string; resolve: (a: ComputerFilesAnswer) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** A machine's clean-up could not get above its soft threshold (wired by index.ts: the orchestrator and a push). */
   cleanupNotice?: (machineId: string, text: string) => void;
   /** A machine was paused or unpaused from its tray app, schedule or a person's input (w1532; wired by Agents: the hand-back). */
@@ -2009,6 +2012,28 @@ export class MachineManager {
     const ids = [...this.links.keys()];
     for (const id of ids) this.post(id, { type: 'usage_now' }, false);
     return ids.length;
+  }
+
+  /** w11680: the attachment copies and lab fixtures a machine holds, or the removal of one (server/computerFiles.ts). */
+  computerFiles(machineId: string, req: { fixtures?: boolean; remove?: ComputerFileOrder }, timeoutMs = 120_000): Promise<ComputerFilesAnswer> {
+    const m = this.require(machineId);
+    if (m.local) return Promise.reject(new Error('this host has no daemon'));
+    if (!this.links.has(m.id)) return Promise.reject(new Error('offline'));
+    const id = randomUUID();
+    return new Promise<ComputerFilesAnswer>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.computerFilesCalls.delete(id);
+        reject(new Error(`no answer within ${Math.round(timeoutMs / 1000)} s (its daemon may be from before w11680)`));
+      }, timeoutMs);
+      this.computerFilesCalls.set(id, { machineId: m.id, resolve, reject, timer });
+      try {
+        this.post(m.id, { type: 'computer_files_now', id, ...req });
+      } catch (e) {
+        clearTimeout(timer);
+        this.computerFilesCalls.delete(id);
+        reject(e as Error);
+      }
+    });
   }
 
   /**
@@ -5131,6 +5156,15 @@ export class MachineManager {
           for (const s of msg.samples.slice(-144)) if (s && typeof s === 'object') this.usageSample?.(id, s);
         }
         return;
+      case 'computer_files_result': {
+        const call = this.computerFilesCalls.get(msg.id);
+        if (!call || call.machineId !== id) return;
+        clearTimeout(call.timer);
+        this.computerFilesCalls.delete(msg.id);
+        if (msg.ok && msg.answer) call.resolve(msg.answer);
+        else call.reject(new Error(msg.error ?? `${id}: its files could not be listed`));
+        return;
+      }
       case 'disk_usage_result': {
         const call = this.diskUsageCalls.get(msg.id);
         if (!call) return;
