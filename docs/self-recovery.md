@@ -1142,27 +1142,8 @@ machine (`{ "*": 80, "m3": 40 }` in config.json). The ages are in `hostGuard.cle
 `playtestDays`, `libraryReportDays`, `libraryDeleteDays`, `cloneOlderThanDays`). The machines use the
 defaults.
 
-**Media retention** (w2268; lothsahn: "delete pictures and videos from transcripts older than 14 days"; `server/mediaRetention.ts`).
-Each host pass (`server/index.ts`, the host cleanup `pass`) also removes the pictures and videos (png, jpg, gif, webp,
-svg, mp4, m4v, webm, mov) older than `hostGuard.cleanup.mediaDays` (default 14; 0 = never; `set_app_config`) from the
-two places they live: the chat pictures in `data/uploads/<session>/` and the review folder (`review.root`) with its
-`.preview/` copies. Nothing else is touched: transcript text, logs, the ledger, attachments (their own
-`attachments.retentionDays`, docs/attachments.md) and the `data:` pictures inside a message's text stay.
-
-- **Age**: a worker's picture counts from the later of its file time and the session's last activity, so a transcript
-  goes only when it has been idle that long; a coordinator, standing or ops chat never goes idle, so its picture counts
-  from its own time. A review file counts from when it was published (its file time).
-- **Kept whatever its age**: a session that is live, waiting on a person or has open asks; every session of an open or
-  stalled request; a review topic named for an open request (`w2268-...`); and any file whose name (an upload's id, a
-  review file's `topic/name`) appears as a whole word in an open request's fields or a pending question.
-- **Placeholder**: each folder keeps a `.media-removed.json` tombstone (name, when, days, bytes). `/api/uploads` serves
-  a removed picture as an SVG reading "[image removed after 14 days]"; `/api/image` does the same for a review still
-  and answers 410 "[video removed after 14 days]" for a video, which the dashboard's players show as that text
-  (`web/src/components/Images.tsx` `MediaRemoved`). A file that was never there stays a 404.
-- **Log**: one item per folder in `cleanup-log.jsonl` (rule `media`, bytes, why), and the pass's `media` summary: the
-  inventory before, what was kept as referenced or newer, files removed and bytes freed. `portal_logs` source
-  `cleanup` shows it as the pass's "media retention (14 days): removed N picture/video file(s), X MB freed; ..." line.
-  A dry run (`host_recovery` "cleanup" with `dryRun`) measures and removes nothing.
+**Pictures, videos and attachments** are not this pass's any more (w11647): one rule covers every large file nothing has used for 30 days,
+and it only lists until `retention.delete` is on. See [retention.md](retention.md). `cleanup-log.jsonl` keeps the older passes' `media` lines.
 
 ### Stale build and run output (w459)
 
@@ -1281,8 +1262,14 @@ design. While the portal is not connected, no closed worker's folder goes. A sta
 This holds for the main daemon and a project's own, on every OS. A worker the portal removes loses its folder without the wait, but
 keeps it while a request that is not closed, a check-in or the other daemon on the root holds it; the portal no longer knows such a
 worker, so no later pass takes the folder. The first pass after a daemon starts finds every wait at its start, so the second comes as
-soon as the wait can be over. The portal host's own clean-up of the system temp folder does not ask yet: it only matters for a daemon
-there with no `temp_dir`.
+soon as the wait can be over. The portal host's own clean-up of the system temp folder follows the same rule (w11652,
+`server/hostWorkerTemps.ts`), from the portal's own records (`server/machines.ts` `notClosed`): it matters for a daemon there with no
+`temp_dir`. A session removed from the portal no longer loses its folder there at once: the same pass takes it,
+by the same rule (an open request, a check-in, a queued message or requests in the other portal still hold it), and keeps one with
+unpushed work. `data/removed-worker-temps.json` remembers such sessions over a restart, since a folder of a worker the portal does
+not know stays. A daemon there still removes a removed worker's folder itself, as above.
+A project's own portal runs no such pass, and the hub's keeps the folders of that project's workers, which it does not know: a daemon of
+a project on the portal's host needs a `temp_dir`.
 
 **A worker that said DONE itself: its temp folder is erased, unpushed work in it too (w11194).** lothsahn (2026-12-25): "can we just
 give the workers clear instructions that when they are done that the temp folder is going to be erased and everything they need saved

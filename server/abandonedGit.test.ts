@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { deletable, lightClones, FETCH_DIR, isDownload, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
-import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, FILES_AGAIN_MS, FIRST_SUMMARY_MS, isGit, lookCount, type LookCount, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
+import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, FILES_AGAIN_MS, FILES_EVERY_MS, FIRST_SUMMARY_MS, isGit, lookCount, type LookCount, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
 import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
 import { childConfig, fullChildConfig } from '../machine/childDaemons.ts';
 import type { DaemonConfig } from '../machine/daemon.ts';
@@ -334,9 +334,14 @@ test('w11147: a computer too busy to say what the daemon sees is asked again, an
   Object.assign(s, { blind: undefined, blindRead: true });
   await f.tick();
   assert.ok(s.reads > 0);
+  assert.equal(s.lines.filter((l) => /can be read now/.test(l)).length, 1);
+  await f.tick();
+  assert.equal(s.lines.filter((l) => /can be read now/.test(l)).length, 1);
   const whoami = (code: number, stdout: string) => cmdlinePartialViewAsync('win32', async () => ({ code, stdout, stderr: '' }));
   assert.equal((await whoami(-1, '')).read, false);
-  assert.match((await whoami(-1, '')).why!, /unread/);
+  assert.match((await whoami(-1, '')).why!, /unread.*whoami ended with -1/);
+  assert.match((await whoami(0, 'x')).why!, /unread.*no level/);
+  assert.match((await cmdlinePartialViewAsync('win32', async () => ({ code: -1, stdout: '', stderr: '', timedOut: true }))).why!, /did not answer in 15 s/);
   assert.deepEqual(await whoami(0, 'Mandatory Label\\Medium Mandatory Level Label S-1-16-8192'), { why: undefined, read: true });
   assert.match((await whoami(0, 'Mandatory Label\\Low Mandatory Level Label S-1-16-4096')).why!, /low/);
 });
@@ -574,6 +579,26 @@ test('w11147: files: the first day only logs, has a count of its own, and starts
   s.now += 6 * 60 * 60_000;
   await next.tick();
   assert.ok(!(await c.found()).some((n) => n.startsWith('tmp_pack_')), s.lines.join('\n'));
+});
+
+test('w11147: files: a look that waits for a git to end is not counted once the last one is overdue', async (t) => {
+  const { c, s } = deleting(t);
+  const count = lookCount({ root: c.root }, '.files');
+  s.filesCount = count;
+  const { f } = finder('end', 'set', s);
+  const quiet = s.procs;
+  await f.tick();
+  assert.equal(count.read(), 1);
+  s.procs = [...quiet, { pid: 9, ppid: 4, cmd: 'git fetch', name: 'git.exe', at: T }];
+  s.now += FILES_EVERY_MS - 1;
+  await f.tick();
+  assert.equal(count.read(), 2, 'not due yet: a git that runs changes nothing');
+  s.now += 1;
+  for (let i = 0; i < 3; i++) await f.tick();
+  assert.equal(count.read(), 2);
+  s.procs = quiet;
+  await f.tick();
+  assert.equal(count.read(), 3);
 });
 
 test('w11147: which programs count as a git', () => {

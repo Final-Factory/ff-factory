@@ -15,7 +15,8 @@
 //                             because everything left is inside the retention window or is not a transcript: it never
 //                             deletes inside the window, so a person decides (a bigger disk, a shorter window).
 //
-// Nothing is deleted while dataGuard.deleteChats is false, nor while a project's move is open (w11603, server/moveHold.ts);
+// w11647 (lothsahn: "Keep all transcript text"): nothing is deleted unless a person sets dataGuard.deleteChats to true, which is no
+// default anywhere; the prune step above then only says what it would have been. Nor is anything deleted while a project's move is open (w11603, server/moveHold.ts);
 // compressing and the notice go on. Every chat deleted is a line in data/data-guard-deleted.jsonl, and a picture that an open
 // request, a waiting card or an orchestrator's chat still names stays when its chat goes.
 //
@@ -39,7 +40,7 @@ import { whileCleaning } from './whileCleaning.ts';
 
 const gzipAsync = promisify(zlib.gzip);
 const yieldNow = () => new Promise<void>((r) => setImmediate(r));
-export const DATA_GUARD_DEFAULTS: DataGuardConfig = { retainDays: 7, gzipAtUsedPercent: 50, pruneAtUsedPercent: 75, alertAtUsedPercent: 90, gzipIdleHours: 24, everyMinutes: 60, deleteChats: true, movePauseDays: 14 };
+export const DATA_GUARD_DEFAULTS: DataGuardConfig = { retainDays: 7, gzipAtUsedPercent: 50, pruneAtUsedPercent: 75, alertAtUsedPercent: 90, gzipIdleHours: 24, everyMinutes: 60, deleteChats: false, movePauseDays: 14 };
 /** A prune stops this many points of disk below pruneAtUsedPercent, so it does not run again an hour later. */
 export const PRUNE_MARGIN = 5;
 
@@ -53,8 +54,8 @@ export function dataGuardSettings(c: { dataGuard?: Partial<DataGuardConfig> } | 
     alertAtUsedPercent: num(g.alertAtUsedPercent, 90, 20, 99),
     gzipIdleHours: num(g.gzipIdleHours, 24, 0, 24 * 365),
     everyMinutes: num(g.everyMinutes, 60, 5, 1440),
-    // Anything but true written there by hand (a "false" in quotes) means: do not delete.
-    deleteChats: (g.deleteChats ?? true) === true,
+    // w11647: off unless someone wrote true (never a "true" in quotes): transcript text is kept with no time limit.
+    deleteChats: g.deleteChats === true,
     movePauseDays: num(g.movePauseDays, 14, 0, 60),
   };
   // The steps keep their order.
@@ -111,7 +112,7 @@ export function planGuard(files: readonly TranscriptFile[], disk: { usedBytes: n
     }
     if (paused && used >= c.alertAtUsedPercent) {
       plan.level = 'alert';
-      plan.alert = `the portal's data disk is ${used.toFixed(0)}% used (${gb(disk.usedBytes)} of ${gb(disk.totalBytes)}) and the guard deletes nothing: ${paused}. It could free ${gb(plan.freeing)} of old chats. Free space elsewhere on that disk, enlarge it, or let the guard delete again (set_app_config).`;
+      plan.alert = `the portal's data disk is ${used.toFixed(0)}% used (${gb(disk.usedBytes)} of ${gb(disk.totalBytes)}) and the guard deletes nothing: ${paused}. It could free ${gb(plan.freeing)} of old chats. Free space elsewhere on that disk (large files nothing uses: retention, docs/retention.md) or enlarge it.`;
     } else if (used >= c.alertAtUsedPercent && plan.freeing < need) {
       plan.level = 'alert';
       plan.alert = `the portal's data disk is ${used.toFixed(0)}% used (${gb(disk.usedBytes)} of ${gb(disk.totalBytes)}); the guard can free ${gb(plan.freeing)} of the ${gb(need)} it needs, because the other transcripts (${gb(protectedBytes)}) are inside their ${c.retainDays}-day retention. It deletes nothing inside it: free space elsewhere on that disk, enlarge it, or shorten dataGuard.retainDays.`;
@@ -306,7 +307,7 @@ class NamedPictures {
 
 /** Why the guard deletes nothing now, or undefined when it may. `move`: a project's move is open until then (moveHold.ts). */
 export function guardPause(c: DataGuardConfig, move?: { until: number }): string | undefined {
-  if (!c.deleteChats) return 'deleting is off (dataGuard.deleteChats is false)';
+  if (!c.deleteChats) return 'chats are kept with no time limit (dataGuard.deleteChats is not true)';
   return move ? `deleting is paused until ${new Date(move.until).toISOString()} because a project's move is not finished (dataGuard.movePauseDays)` : undefined;
 }
 
@@ -559,7 +560,7 @@ export async function sampleGzipRatioAsync(dir: string, maxFiles = 8, maxBytes =
 /** The footprint as text for the spend_report tool. */
 export function renderFootprint(f: Footprint, c: DataGuardConfig): string {
   const lines = [`Transcripts: ${f.files} plain file(s), ${gb(f.bytes)}; ${f.gzFiles} compressed, ${gb(f.gzBytes)}.`];
-  if (f.disk) lines.push(`Disk holding data/: ${gb(f.disk.usedBytes)} of ${gb(f.disk.totalBytes)} used (${((f.disk.usedBytes / f.disk.totalBytes) * 100).toFixed(0)}%). Guard: compress idle transcripts from ${c.gzipAtUsedPercent}%, delete those more than ${c.retainDays} days past their request's close from ${c.pruneAtUsedPercent}%, say so from ${c.alertAtUsedPercent}%.${c.deleteChats ? '' : ' Deleting is off (dataGuard.deleteChats).'}`);
+  if (f.disk) lines.push(`Disk holding data/: ${gb(f.disk.usedBytes)} of ${gb(f.disk.totalBytes)} used (${((f.disk.usedBytes / f.disk.totalBytes) * 100).toFixed(0)}%). Guard: compress idle transcripts from ${c.gzipAtUsedPercent}%, delete those more than ${c.retainDays} days past their request's close from ${c.pruneAtUsedPercent}%, say so from ${c.alertAtUsedPercent}%.${c.deleteChats ? '' : ' No chat is deleted (dataGuard.deleteChats is not true): text is kept with no time limit.'}`);
   if (f.perDay.length) lines.push(`Started per day (file birth time): ${f.perDay.slice(0, 8).map((d) => `${d.day} ${d.files} file(s) ${gb(d.bytes)}`).join('; ')}. Average ${gb(f.growthPerDay)} a day.`);
   lines.push(`In 7 days, if nothing is removed: ${gb(f.projected7d.plain)} plain${f.gzipRatio ? `; compressed at the measured ratio ${f.gzipRatio.toFixed(2)}: ${gb(f.projected7d.compressed)}` : ''}.`);
   if (f.biggest.length) lines.push(`Biggest: ${f.biggest.map((b) => `${b.id} ${gb(b.bytes)}`).join(', ')}.`);

@@ -231,6 +231,8 @@ export interface LinkUpdateFlags {
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616: daemon.json `slotFence`, off (the default), warn or on: the per-slot write and signal fence, macOS and Linux only in effect, any OS writes it; on is not built yet, the daemon runs it as warn; unset: carried. A daemon that predates it ignores it. */
   slotFence?: 'off' | 'warn' | 'on';
+  /** w11556: one project's rules on this computer, merged into daemon.json `childRuleModes` (shared/projectRules.ts has the form), any OS; unset: carried. A daemon that predates it ignores it. */
+  projectRules?: string;
   /** w11505: daemon.json `ownTemp`, off (the default), warn or on, every OS; unset: carried. A daemon that predates it ignores it. each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
   ownTemp?: 'off' | 'warn' | 'on';
   /** w11589, Windows: daemon.json `sandboxRootLock`: whether a worker may make files and folders right in <root>/sandboxes and its agent-work, beside the other workers' folders (machine/sandboxRootLock.ts). warn (the default) changes no label and the sandbox root audit counts what on would refuse; on labels those two folders so that only the daemon makes things in them, and puts the old label back if its own check fails; off is the way back and stops the audit. Unset: carried. A daemon that predates it ignores it. */
@@ -355,7 +357,11 @@ export type ToDaemon =
    */
   /** `removed` (w11545): sessions the portal removed here, some maybe while this computer was offline: any that still runs is stopped. */
   /** `timedSent` (w11175): the timed runs whose results from this machine the portal holds. */
-  | { type: 'welcome'; machineId: string; removed?: string[]; timedSent?: string[]; maxSessions: number; agentLimit?: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; mayReturn?: string[]; saidDone?: string[]; partKnown?: string[]; ffuQueued?: number[]; lightLimit?: number }
+  /** w11647: the daemon's `mark` answered: its first `n` transcript lines are on the portal's disk. */
+  /** `not`: sessions some of whose text it could not store. */
+  | { type: 'marked'; n: number; not?: string[] }
+  /** `marks` (w11647): this portal answers `mark`. */
+  | { type: 'welcome'; marks?: true; machineId: string; removed?: string[]; timedSent?: string[]; maxSessions: number; agentLimit?: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; mayReturn?: string[]; saidDone?: string[]; partKnown?: string[]; ffuQueued?: number[]; lightLimit?: number }
   /**
    * The sessions here whose temp folder must survive while they are stopped: a request they are on still waits for them
    * (server/resumable.ts, w1097). Sent in the welcome and again whenever the set changes; the daemon's sweep and clean-up
@@ -768,6 +774,8 @@ export type FromDaemon =
   /** The session's current record (the daemon's AgentSession changed it). */
   | { type: 'session'; info: SessionInfo; live: boolean }
   | { type: 'event'; sessionId: string; event: TranscriptEvent }
+  /** w11647: it has sent `n` transcript lines (`event`, `amend`); answered by `marked` once they are on the portal's disk (machine/delivery.ts). */
+  | { type: 'mark'; n: number }
   | { type: 'amend'; sessionId: string; seq: number; patch: Partial<TranscriptEvent> }
   | { type: 'delta'; sessionId: string; text: string }
   /**

@@ -64,6 +64,8 @@ export class CiRunnerScale {
   private known: { root: string; name: string }[] = [];
   private started = new Map<string, number>();
   private busyTick = false;
+  /** w11667: the runner folders were found since this daemon started, so scaledOff() is an answer and not a guess. */
+  private looked = false;
 
   private readonly d: CiRunnerScaleDeps;
 
@@ -93,6 +95,10 @@ export class CiRunnerScale {
       return;
     }
     const was = this.kept?.plan;
+    // w11667: a runner the new plan does not name at all (one of GitHub's lists failed as the portal read them) stays off:
+    // only a plan that says "on" turns it on again
+    const named = new Set([...plan.on, ...plan.off].map((n) => n.toLowerCase()));
+    plan.off.push(...(was?.off ?? []).filter((n) => !named.has(n.toLowerCase())));
     const same = was && JSON.stringify({ ...was, why: '' }) === JSON.stringify({ ...plan, why: '' });
     this.kept = { plan, at: same && this.kept ? this.kept.at : new Date(this.d.now()).toISOString() };
     if (!same) {
@@ -116,13 +122,36 @@ export class CiRunnerScale {
     return this.offRoots.has(key(root));
   }
 
+  /**
+   * w11667: whether scaledOff() can be relied on. A restarted daemon reads the kept plan at once but knows the plan's names
+   * by folder only after a look at the runners; until then scaledOff() is false for every folder, and the load gate resumed
+   * each runner that was off (LothLaptop, 2026-12-27 08:14Z: it took a job). The gate asks this before it resumes anything.
+   */
+  async ready(): Promise<boolean> {
+    if (!this.looked) await this.look();
+    return this.looked;
+  }
+
   private refreshOff() {
     const off = new Set((this.kept?.plan.off ?? []).map((n) => n.toLowerCase()));
     this.offRoots = new Set(this.known.filter((r) => off.has(r.name.toLowerCase())).map((r) => key(r.root)));
   }
 
   private async nameOf(root: string): Promise<string> {
-    return (await this.d.agentName(root)) ?? path.basename(flat(root));
+    // w11667: a .runner that cannot be read just now keeps the name it had, so its runner is not turned on by it
+    return (await this.d.agentName(root)) ?? this.known.find((r) => key(r.root) === key(root))?.name ?? path.basename(flat(root));
+  }
+
+  /** Find the runners here and which of them the plan turns off. */
+  private async look(): Promise<RunnerCensus> {
+    const census = await this.d.census();
+    const roots = new Map<string, string>();
+    for (const l of [...census.listeners, ...census.workers]) roots.set(key(l.root), flat(l.root));
+    for (const f of await this.d.folders()) if (!roots.has(key(f))) roots.set(key(f), flat(f));
+    this.known = (await Promise.all([...roots.values()].map(async (root) => ({ root, name: await this.nameOf(root) })))).sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }));
+    this.refreshOff();
+    this.looked = true;
+    return census;
   }
 
   /** Find the runners, refresh what is scaled off, start what the plan turns on and finds stopped; answers the report. */
@@ -130,12 +159,7 @@ export class CiRunnerScale {
     if (this.busyTick) return undefined;
     this.busyTick = true;
     try {
-      const census = await this.d.census();
-      const roots = new Map<string, string>();
-      for (const l of [...census.listeners, ...census.workers]) roots.set(key(l.root), flat(l.root));
-      for (const f of await this.d.folders()) if (!roots.has(key(f))) roots.set(key(f), flat(f));
-      this.known = (await Promise.all([...roots.values()].map(async (root) => ({ root, name: await this.nameOf(root) })))).sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }));
-      this.refreshOff();
+      const census = await this.look();
       const plan = this.kept?.plan;
       const on = new Set((plan?.on ?? []).map((n) => n.toLowerCase()));
       const start = new Set((plan?.start ?? []).map((n) => n.toLowerCase()));

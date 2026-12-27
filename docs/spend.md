@@ -941,6 +941,9 @@ and S1 then passed 1/1 ($0.21) and 5/5 here.
 
 ## Transcripts: how long they are kept
 
+**With no time limit** (w11647, lothsahn: "Keep all transcript text, though"): nothing deletes a chat unless `dataGuard.deleteChats` is set
+to `true`, which is no default anywhere. The rest of this section is what that setting would do.
+
 **Seven days after the request closes**, a request that is open keeps them as long as it is open, a reopened request keeps them again.
 (Lothsahn's note said "at least 7 days"; counting from the close rather than from the last write means a long request's
 first worker is not pruned while the request still runs, and a short one is kept a week after it ended. `dataGuard.retainDays`.)
@@ -969,7 +972,7 @@ restart; `null` is the default again. The other values are read from `config.jso
 
 | Key | Default | |
 |---|---|---|
-| `dataGuard.deleteChats` | `true` | `false`: no chat and no picture is deleted by the guard, on either path, however full the disk; it still compresses and still tells from 90%. |
+| `dataGuard.deleteChats` | `false` | no chat and no picture is deleted by the guard, on either path, however full the disk; it still compresses and still tells from 90%. Only `true` lets it delete. |
 | `dataGuard.retainDays` | 7 | 1 to 3650 |
 | `dataGuard.pruneAtUsedPercent` | 75 | from `gzipAtUsedPercent` to 98 |
 | `dataGuard.movePauseDays` | 14 | the pause below, 0 to 60; 0 ends it now |
@@ -981,7 +984,7 @@ files were still being copied. Nothing ever says a move is over (a rollback stay
 removes it; the hub's word of it in the project's), a split under way, and in the project's portal the last copying of files. A step whose
 time cannot be read counts from when the portal first saw it (`data/data-guard.json`). Every pass logs the pause, its end and what would
 go without it; the owners are told once per step; the 90% notice goes on and says that deleting is paused. When the pause ends, chats past
-their retention go again, those restored from a backup too: set `deleteChats` false first to keep them.
+their retention go only where `deleteChats` is `true`, those restored from a backup too.
 
 **What it deleted.** Every pass logs one line:
 
@@ -997,8 +1000,8 @@ deleted by the guard since w11603: before it, nothing was recorded.
 
 **Pictures still named** stay when their chat goes: by an open or stalled request, a waiting card or open question, or any orchestrator's,
 standing agent's or ops worker's chat (read about 1 MB at a time, and only when a chat with pictures is due). If one of those chats cannot be
-read, chats with pictures stay until it can, and the log says which one. The media retention (`hostGuard.cleanup.mediaDays`) is a rule of
-its own and still applies to what stayed.
+read, chats with pictures stay until it can, and the log says which one. The rule for large files (docs/retention.md) is
+one of its own and still applies to what stayed.
 
 The percentages are guesses: nothing in the portal's data says what a good number is, and the disk is 95 GB. They rest on
 (measured) beast's own Claude Code transcripts, which are the nearest thing to the portal's on hand: **0.26 GB a day**

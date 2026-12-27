@@ -1,4 +1,5 @@
 import { gitOffThread } from './safeGit.ts';
+import type { RunResult } from './proc.ts';
 import { runOffThread } from './hostProbe.ts';
 import { ghOffThread } from './guardGh.ts';
 import { STALE_EVIDENCE, TRUSTED_GIT, checkoutScript, evidenceGated, evidenceRefusal, evidenceVerdict, noScriptRefusal, refreshTrustedCheckout, trustedAgentsCheckout, trustedAppDir, trustedEvidenceRun, trustedGit } from '../machine/evidenceGate.ts';
@@ -370,6 +371,9 @@ export function sandboxGuard(opts: {
     return note ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, additionalContext: note } } : r;
   };
 
+  // w11676: agy names every shell call Bash, and on Windows its shell is PowerShell; agyQuery says so beside the tool's name.
+  const shellOf = (input: { tool_name?: string; shell?: unknown }): 'Bash' | 'PowerShell' => (input.tool_name === 'PowerShell' || input.shell === 'PowerShell' ? 'PowerShell' : 'Bash');
+
   const check: HookCallback = async (input, toolUseID) => {
     if (input.hook_event_name !== 'PreToolUse') return {};
     const tool = input.tool_name;
@@ -404,7 +408,7 @@ export function sandboxGuard(opts: {
     }
     if (tool === 'Monitor' && opts.ownerOnlyRepos?.length) {
       const cmd = String(args.command ?? '');
-      const monitorReason = await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ownerOnly: opts.ownerOnlyRepos, ...sessionFfuSlots(opts.workerRoot, opts.session), noRepo: inNoRepository, session: opts.session, rescueProof: opts.rescueProof ?? ((dir, url, branch) => rescueKept(dir, url, branch, opts.env)) });
+      const monitorReason = await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], ...(opts.remotes ? { remotes: opts.remotes } : remoteLookup()), branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ownerOnly: opts.ownerOnlyRepos, ...sessionFfuSlots(opts.workerRoot, opts.session), noRepo: inNoRepository, session: opts.session, rescueProof: opts.rescueProof ?? ((dir, url, branch) => rescueKept(dir, url, branch, opts.env)) });
       if (monitorReason) return deny(monitorReason);
     }
     // w10789: every tool that runs a shell command meets the machine's work bars, whichever provider's it is (the Monitor
@@ -420,7 +424,7 @@ export function sandboxGuard(opts: {
       // first: it may ask the portal whether the runner's machine went down (w4136), which is async.
       const flakyRerun = await checkFlakyRerun(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, reader: opts.rerunJobs, drops: opts.machineDrops });
       const reason =
-        (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ...(opts.ownerOnlyRepos?.length ? { ownerOnly: opts.ownerOnlyRepos, ...sessionFfuSlots(opts.workerRoot, opts.session), noRepo: inNoRepository } : {}), session: opts.session, rescueProof: opts.rescueProof ?? ((dir, url, branch) => rescueKept(dir, url, branch, opts.env)), shell: tool })) ??
+        (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], ...(opts.remotes ? { remotes: opts.remotes } : remoteLookup()), branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ...(opts.ownerOnlyRepos?.length ? { ownerOnly: opts.ownerOnlyRepos, ...sessionFfuSlots(opts.workerRoot, opts.session), noRepo: inNoRepository } : {}), session: opts.session, rescueProof: opts.rescueProof ?? ((dir, url, branch) => rescueKept(dir, url, branch, opts.env)), shell: shellOf(input) })) ??
         (opts.privacy ? checkPrivacyShell(withoutTextArgs(cmd), { ...opts.privacy, cwd: input.cwd || opts.sandboxPath }) : undefined) ??
         (opts.workerSsh ? checkWorkerSsh(withoutTextArgs(cmd), 0, cmd) : undefined) ??
         (opts.editorRunning?.() ? checkEditorSwitch(cmd, input.cwd || opts.sandboxPath, opts.sandboxPath, opts.env) : undefined) ??
@@ -1143,16 +1147,69 @@ async function trustedGitOut(args: string[], timeoutMs: number): Promise<string 
   }
 }
 
-export const gitRemotes: RemoteResolver = async (dir) => {
-  const out = await trustedGitOut(['-C', dir, 'remote', '-v'], 5000);
-  if (out === undefined) return undefined;
-  const m = new Map<string, string>();
-  for (const line of out.split('\n')) {
-    const [name, url, kind] = line.trim().split(/\s+/);
-    if (name && url && kind === '(push)') m.set(name, url);
+/** w11676: why git could not say what a folder's remotes are, when that is not "no repository here". */
+export interface RemotesUnread {
+  /** Git gave no answer in time (a busy computer): the same command may pass a minute later. */
+  busy: boolean;
+  why: string;
+}
+
+/** The first call's limit, and the second's when the first ran out of time (w11676: a loaded computer). */
+const REMOTES_TIMEOUT_MS = [5_000, 20_000];
+
+/**
+ * A folder's remotes, and why they are unknown when git failed for any reason but "not a repository". Every failure used
+ * to read as "not a git repo", so a worker whose computer was slow for a moment met a dead end (w11676). Unknown stays
+ * unknown here: the caller refuses either way, and only its words differ.
+ */
+export async function readRemotes(dir: string, git: (args: string[], timeoutMs: number) => Promise<RunResult> = (args, timeoutMs) => gitOffThread(args, { bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs })): Promise<{ remotes?: Map<string, string>; unread?: RemotesUnread }> {
+  let unread: RemotesUnread | undefined;
+  for (const limit of REMOTES_TIMEOUT_MS) {
+    let r: RunResult;
+    try {
+      r = await git(['-C', dir, 'remote', '-v'], limit);
+    } catch (e) {
+      r = { code: -1, stdout: '', stderr: (e as Error).message };
+    }
+    if (r.code === 0) {
+      const m = new Map<string, string>();
+      for (const line of r.stdout.split('\n')) {
+        const [name, url, kind] = line.trim().split(/\s+/);
+        if (name && url && kind === '(push)') m.set(name, url);
+      }
+      return { remotes: m };
+    }
+    if (/not a git repository|cannot change to .*no such file or directory/i.test(r.stderr)) return {};
+    // No exit (-1) with no time-out is git that never started or a probe thread that ended: also the computer, not the folder.
+    unread = { busy: !!r.timedOut || (r.code < 0 && !/ENOENT/.test(r.stderr)) || /\btimed out\b/i.test(r.stderr), why: r.stderr.trim().split('\n')[0].slice(0, 300) || `git ended with ${r.code}` };
+    if (!unread.busy) break;
   }
-  return m;
-};
+  return { unread };
+}
+
+export const gitRemotes: RemoteResolver = async (dir) => (await readRemotes(dir)).remotes;
+
+/** One check's lookup of remotes, which keeps why a folder's could not be read for the refusal's words (w11676). */
+function remoteLookup(): Pick<ShellContext, 'remotes' | 'unread'> {
+  const failed = new Map<string, RemotesUnread>();
+  return {
+    remotes: async (dir) => {
+      const r = await readRemotes(dir);
+      if (r.unread) failed.set(dir, r.unread);
+      return r.remotes;
+    },
+    unread: (dir) => failed.get(dir),
+  };
+}
+
+/** Why `dir`'s remotes are unknown, as a refusal says it. */
+function unreadWhy(ctx: ShellContext, dir: string, plain: string): string {
+  const u = ctx.unread?.(dir);
+  if (!u) return plain;
+  return u.busy
+    ? `git gave no answer about ${dir} in time (${u.why}): this computer is busy or restarting something, and the command itself may be fine. Wait a minute and run the same command again`
+    : `git could not read ${dir}: ${u.why}`;
+}
 
 /** One spelling per repo: "github.com/owner/name" for every GitHub URL form and gh's OWNER/REPO, else the normalised URL or path. */
 export function repoKey(url: string): string {
@@ -1255,6 +1312,8 @@ export interface ShellContext {
   remoteRefs?: (url: string, refs: string[]) => Maybe<Map<string, string> | undefined>;
   gameRepos: string[];
   remotes: RemoteResolver;
+  /** w11676: why `remotes` answered undefined for a folder, when git failed rather than found no repository. Read after it. */
+  unread?: (dir: string) => RemotesUnread | undefined;
   /** w3111: the branch checked out in a folder (`git push origin HEAD` pushes it under its own name). Absent: HEAD is not resolved. */
   branch?: (dir: string) => string | undefined;
   /** w1166: reads a PR's base for `gh pr merge` and `gh api .../pulls/<n>/merge`, so a merge into the retired develop is refused. Absent: not checked. */
@@ -1632,7 +1691,7 @@ function pushTarget(ctx: ShellContext | undefined, remote: string | undefined, d
   }
   if (!dir) return unknown(`remote ${remote} could not be read: the directory it runs in could not be followed${lost ? ` (\`${lost}\` has a variable the shell does not have, or runs a command)` : ' (no directory is known for it)'}`);
   const remotes = now(ctx.remotes(dir));
-  if (!remotes) return unknown(`remote ${remote} could not be read: ${dir} is not a git repo`);
+  if (!remotes) return unknown(`remote ${remote} could not be read: ${unreadWhy(ctx, dir, `${dir} is not a git repo`)}`);
   const url = remotes.get(remote);
   if (!url) return unknown(`remote ${remote} could not be read: ${dir} has remotes ${[...remotes].map(([n, u]) => `${n}=${plainUrl(u)}`).join(', ') || '(none)'}`);
   const key = repoKey(plainUrl(url));
@@ -1686,7 +1745,8 @@ function ownerOnlyRefusal(ctx: ShellContext | undefined, what: string, named: st
   }
   const remotes = dir ? now(ctx.remotes(dir)) : undefined;
   if (!remotes) {
-    const why = dir ? `${dir} is not a git repo it could read` : lost ? `\`${lost}\` ${/[$%`~(]/.test(lost) ? 'has a variable the shell does not have, or runs a command' : 'is not a path it could follow'}` : 'no directory is known for it';
+    if (dir && ctx.unread?.(dir)?.busy) return `${what} is refused for now (w8934): ${unreadWhy(ctx, dir, '')}. Until git answers, this check cannot tell which repository it would change. If it still fails after a few tries, end your turn with this message as what blocks you.`;
+    const why = dir ? unreadWhy(ctx, dir, `${dir} is not a git repo it could read`) : lost ? `\`${lost}\` ${/[$%`~(]/.test(lost) ? 'has a variable the shell does not have, or runs a command' : 'is not a path it could follow'}` : 'no directory is known for it';
     return `${what} a repository this check could not read (${why}) is refused for this worker (w8934): it might be FF Factory's own, which only an owner's worker changes. Run it in the clone itself, or name the repository (a URL, or gh -R <owner>/<repo>). ${PLAIN_FORM}`;
   }
   // A remote name the folder does not have (one this same command adds, say) is refused: its URL cannot be read.

@@ -92,7 +92,7 @@ describe('w11564: chats back from the backup', () => {
     assert.deepEqual(names, { toRestore: ['s-gz', 's-listed', 's-plain', 's-tail'], notInBackup: ['s-never'], unexplained: ['s-hand', 's-old'], picturesToRestore: [], picturesNotInBackup: [] });
     assert.deepEqual(
       { ...counts, bytes: undefined },
-      { chatsInBackup: 8, deletedSinceSplit: 4, listedWithoutChat: 1, alreadyThere: 0, toRestore: 4, bytes: undefined, notInBackup: 1, unexplained: 2, picturesMissing: 0, picturesToRestore: 0, pictureBytes: 0, picturesNotInBackup: 0, guardMayDelete: true },
+      { chatsInBackup: 8, deletedSinceSplit: 4, listedWithoutChat: 1, alreadyThere: 0, toRestore: 4, bytes: undefined, notInBackup: 1, unexplained: 2, picturesMissing: 0, picturesToRestore: 0, pictureBytes: 0, picturesNotInBackup: 0, guardMayDelete: false }, // w11647: chats are kept unless the setting says otherwise
     );
     assert.deepEqual(fs.readdirSync(base, { recursive: true }).sort(), before);
   });
@@ -104,6 +104,7 @@ describe('w11564: chats back from the backup', () => {
   });
 
   it('refuses while the guard may delete, and on a short disk', async () => {
+    put(cell, 'config/config.json', { dataGuard: { deleteChats: true } });
     await assert.rejects(planH4Chats(hub, cell, scratch, { freeBytes: SAFE.freeBytes }), refused(/may still delete chats/));
     await assert.rejects(restoreH4Chats(hub, cell, scratch, 'ben', { freeBytes: SAFE.freeBytes }), refused(/may still delete chats/));
     await assert.rejects(restoreH4Chats(hub, cell, scratch, 'ben', { ...SAFE, freeBytes: () => 2 * GB }), refused(/must stay free/));
