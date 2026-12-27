@@ -115,6 +115,7 @@ export const PORTAL_ACTIONS: readonly PortalActionRule[] = [
   { method: 'POST', pattern: '/api/machines/([\\w-]+)/activity-pause', what: "Machines: hold a machine's work while its person uses it, or let it go", cls: 'act' },
   { method: 'POST', pattern: '/api/machines/([\\w-]+)/bench/(t\\d{8})/stop', what: 'Machines: stop a bench ticket', cls: 'act' },
   { method: 'POST', pattern: '/api/machines/([\\w-]+)/label', what: "Machines: a machine's label", cls: 'act' },
+  { method: 'DELETE', pattern: '/api/machines/([\\w-]+)/left-folders/([\\w-]+)', what: 'Machines: free a light folder that a disconnected project left on a machine (admin; refused while it holds unsaved work)', cls: 'own-turn' },
   { method: 'DELETE', pattern: '/api/machines/([\\w-]+)', what: 'Machines: remove a machine', cls: 'own-turn' },
   { method: 'POST', pattern: '/api/voice/warm', what: 'Voice: warm the speech models', cls: 'act' },
   { method: 'POST', pattern: '/api/voice/install', what: 'Voice: install the speech models', cls: 'act' },

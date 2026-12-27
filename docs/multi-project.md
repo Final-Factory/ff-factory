@@ -967,7 +967,9 @@ the page used to show a login form for it, a second sign-in that could not work.
     child, takes the game sandboxes back and answers `project_unassigned`; only then does the hub revoke and forget it. An
     offline computer is asked at its next hello (`project_sync` leaves the share out of both its lists). Assigning it again meanwhile takes
     the mark away. The admin asking a second time, of a computer that is offline or whose program is too old to answer,
-    ends it at once.
+    ends it at once. **While it waits (w11573)** the daemon says which workers still run (`project_leaving`), and the page names
+    them. An admin can end them with `DELETE ...?force=1`, offered where the daemon's hello says `projectForce`: they are ended
+    and no file is deleted. The cases are in docs/two-portals-first-connection.md, "The rare cases".
   - Archiving a project unassigns its machines' children. Bringing it back needs a new assign.
   - At each hello that offers `childDaemons`, the hub sends `project_sync` with the machine's projects, and in
     `gone` those whose own record no longer gives them the machine. A child of a project in `gone` stops. A child in

@@ -22,7 +22,8 @@ import { editorSystemTempEnv } from './daemonTemp.ts';
 import { copyTree, lowerPriority, removeTree, run, type RunResult } from '../server/proc.ts';
 import { LIBRARY_CACHES, staleUnityLibraries } from '../server/cleanup.ts';
 import { TRIM_DEFAULTS, projectOpen, trimLibraryCaches, type TrimPolicy, type TrimResult } from '../server/cacheTrim.ts';
-import { checkArray, readJsonDurable, writeJsonDurable, UnreadableNow } from '../server/durable.ts';
+import { writeJsonDurable, UnreadableNow } from '../server/durable.ts';
+import { readSandboxList } from './sandboxList.ts';
 import { armScriptReimport, REIMPORT_FOLDER } from './scriptReimport.ts';
 import { daemonGit } from './storeLock.ts';
 import { fetchStoreOrigin, storeNet, StoreFetcher, type StoreNet } from './storeFetch.ts';
@@ -728,7 +729,9 @@ export class SandboxPool {
     // would forget its sandboxes, and the portal their labels and agents with them (w424).
     let rows: Rec[] | undefined;
     try {
-      rows = readJsonDurable<Rec[]>(this.o.stateFile, { check: checkArray, inPlace: true, strict: true });
+      const read = readSandboxList(this.o.stateFile);
+      rows = read.rows as Rec[] | undefined;
+      if (read.said) this.o.onEvent({ text: `this computer's ${read.said}` });
       this.unread = undefined;
     } catch (e) {
       if (e instanceof UnreadableNow) {
