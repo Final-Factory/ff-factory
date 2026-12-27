@@ -18,7 +18,7 @@ export interface FfuSlotClearResult {
 
 /** The parameter as both machine_cleanup tools describe it. */
 export const FFU_SLOTS_PARAM =
-  'Names of released FFU build slots on that computer, e.g. ["slot1","slot2"]: remove only their target folders (all build output, a warm one too), instead of a pass. Works while its clean-up is list-only. A slot held, in use or being taken is kept, with the reason; an unknown name refuses the whole call. With dry_run: what would go, with sizes.';
+  'Released FFU slots, e.g. ["slot1"]: remove only their whole target folders, no pass; works on a list-only computer too. A slot held or in use stays, with why; an unknown name refuses the call.';
 
 /**
  * The `ffu_slots` a caller gave, each once, or undefined when it gave none (a whole pass). Names only: anything that is not
