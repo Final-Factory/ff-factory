@@ -166,6 +166,7 @@ server/w11706HiddenWork.test.ts | machine/closedCloneRescue.ts, machine/closedTe
 server/w11706LastLook.test.ts | machine/daemon.ts, machine/workerFilesLook.ts | the last look before a delete and after its rename, by NTFS change times (w11706)
 server/w11706AfterRename.test.ts | machine/daemon.ts, machine/workerFilesLook.ts | the last look before a delete and after its rename, by NTFS change times (w11706)
 server/w11712PlayerBuilds.test.ts | server/savedInBuild.ts, server/installLeftovers.ts | files saved in a game player build stay and a plain Windows, Linux or Mac build goes (w11712)
+server/w11741SandboxBuilds.test.ts | server/savedInBuild.ts, server/cleanup.ts, server/staleOutput.ts, server/installLeftovers.ts | files saved in a sandbox's player builds stay and a plain build goes, renamed on NTFS (w11741)
 server/w11194Worktrees.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
 server/w11194WorktreesGone.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
 server/w11194WorktreesKept.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
