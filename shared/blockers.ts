@@ -450,8 +450,8 @@ export interface BlockerFacts {
   online?: (machineId: string) => boolean | undefined;
   /** w2443: whether a machine is paused from its tray app (a pause gate waits for both online and not paused). */
   paused?: (machineId: string) => boolean;
-  /** Whether a Claude account's meters are clear; undefined when unknown. */
-  usageClear?: (account: string) => boolean | undefined;
+  /** Whether work waiting on a Claude account's limit may go on; undefined when unknown. `gate` and `waiter` (the blocked request) say whose work it is (w11701). */
+  usageClear?: (account: string, gate?: WorkBlocker, waiter?: string) => boolean | undefined;
   /** When the nightly lab last posted its results (ms), if ever. */
   nightlyAt?: number;
   /** A pull request's checks: done (none still running, or it merged or closed) and a line saying how. */
@@ -668,7 +668,7 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
     case 'usage': {
       // w1126: whichever comes first, the pool having room again (each usage poll moves it) or the hold's own end (`until`,
       // the pool's first reset when it was blocked): a reading that lags its reset does not keep the work waiting.
-      if (b.ref && f.usageClear?.(b.ref) === true) return { state: 'clear', why: `${b.ref}'s usage meters are clear` };
+      if (b.ref && f.usageClear?.(b.ref, b, waiter) === true) return { state: 'clear', why: `an account it may use has room (it waited on ${b.ref}'s usage limit)` };
       if (b.until && f.now >= Date.parse(b.until)) return { state: 'clear', why: `the hold on ${b.ref ?? 'the account'} ended at ${utc(b.until, f.now)}` };
       return late(`${b.ref ?? 'the account'} is still at its limit${b.until ? ` (until ${utc(b.until, f.now)})` : ''}`);
     }

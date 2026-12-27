@@ -400,7 +400,7 @@ export function gateRefs(w: WorkItem): string[] {
 export const LOTH_TOKEN = 'vault-lothsahn-1 …EAAA';
 export const POOL_HELD_UNTIL = '2026-10-12T12:50:00.000Z';
 
-/** Lothsahn's pool as the usage gate reads it (index.ts gatePools): held until 12:50Z, or serving. */
+/** Lothsahn's pool as the usage gate reads it (index.ts gateFacts): held until 12:50Z, or serving. */
 export function lothPool() {
   const pool = { serving: false };
   const pools = (): [string, GatePoolToken[]][] => [

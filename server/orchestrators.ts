@@ -131,6 +131,7 @@ import { OPS_ID, OPS_PEOPLE } from './opsWorker.ts';
 import type { FolderSaveRequest } from './folderSaves.ts';
 import { poolWords } from '../shared/poolChoices.ts';
 import type { ActsOn } from './prefSource.ts';
+import type { GateWho } from './usageGate.ts';
 import { githubPersonForWork, inheritedPayer, isSamePerson, personForWork, sessionGithubPerson, sessionPerson, tokenPersonForWork, unattributedKind, vaultContext, workRepoSlug } from './vault.ts';
 import { MERGE_ON_GREEN_MARK } from './mergeOnGreen.ts';
 import { cancelOf, isHeldBackText } from './ciQueue.ts';
@@ -693,9 +694,9 @@ export interface OrchestratorsDeps {
    * The Claude pool a usage gate's ref names (w1126, server/usageGate.ts): the label the ledger keeps and when its hold lifts;
    * undefined for a ref no pool or account answers to.
    */
-  usageRef?: (ref: string) => { ref: string; until?: string } | undefined;
+  usageRef?: (ref: string, who?: GateWho) => { ref: string; until?: string } | undefined;
   /** w8685: the vault pool a usage gate's ref names, with its person and whether it can serve a worker now (usageGate.ts poolForRef). */
-  usagePool?: (ref: string) => { person: string; ref: string; serves: boolean; until?: string } | undefined;
+  usagePool?: (ref: string, who?: GateWho) => { person: string; ref: string; serves: boolean; until?: string; theirs?: boolean } | undefined;
   /** w8737: the token-out marks (w1745) that hold now, and a clear of one or all (UsageTracker.outsList, clearOuts). */
   tokenMarks?: { list: () => { label: string; field: 'session' | 'weekly'; until: number; why: string; at?: number; refused?: true }[]; clear: (which: string, by: string) => { label: string; field: 'session' | 'weekly'; until: number; why: string; at?: number; refused?: true }[] };
   /** w8685: whose Claude pool a person's work runs on now (their pool setting, w1717; Agents.poolOf). */
@@ -3601,6 +3602,25 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   sessionPersonOf(sessionId: string): string | undefined {
     const { held, served } = this.inHand(sessionId);
     return sessionPerson(this.d.cfg, held, served, this.store.sessions.get(sessionId)?.ranFor);
+  }
+
+  /**
+   * Whose accounts request `id` goes on with when a usage gate of it clears (w11701), and on which machine: those of the worker
+   * its end resumes (gateOwnerOf). The person is the request's (vault.ts personForWork), but the one that worker runs for when
+   * it holds two people's requests (sessionPerson). Undefined for a request the ledger does not have.
+   */
+  gateWho(id: string | undefined, gate?: Pick<WorkBlocker, 'by' | 'setBy'>): GateWho | undefined {
+    const w = id ? this.store.work.get(id) : undefined;
+    const person = w && personForWork(this.d.cfg, w);
+    if (!w || !person) return undefined;
+    const sid = this.gateOwner(w, [{ by: 'dispatcher', ...gate, kind: 'usage', what: '', at: '' }])?.sid;
+    const s = sid ? this.store.sessions.get(sid) : undefined;
+    if (!sid || !s) return { person };
+    const on = s.machineId ? { machineId: s.machineId } : {};
+    // The ledger is read through only when the two differ: the watch asks this of every usage gate at each look.
+    if (!s.ranFor || isSamePerson(s.ranFor, person)) return { person, ...on };
+    const { held, served } = this.inHand(sid);
+    return { person: held.some((x) => x.id === w.id) ? (sessionPerson(this.d.cfg, held, served, s.ranFor) ?? person) : person, ...on };
   }
 
   /**
@@ -7253,7 +7273,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       }
       const strangers = (input.session_ids ?? []).map((x) => x.trim().toLowerCase()).filter((x) => x && !w.sessionIds.some((sid) => onRequest(w, sid) && sid.startsWith(x)));
       if (strangers.length) throw new Error(`block's session_ids name the workers the blocker is about, and ${strangers.join(', ')} ${strangers.length > 1 ? 'are not workers' : 'is not a worker'} of ${w.id} (its workers: ${w.sessionIds.map((x) => x.slice(0, 8)).join(', ') || 'none'})`);
-      const fresh = keepMergeOnGreen(kept, asked.map((b) => this.makeGate(this.usageGateOf(b), now.toISOString(), 'dispatcher')));
+      const fresh = keepMergeOnGreen(kept, asked.map((b) => this.makeGate(this.usageGateOf(b, w), now.toISOString(), 'dispatcher')));
       // Without a new gate, it blocks again on the ones it kept through a hold (w754). A single blocker replaces what it
       // waited on, unless add_blocker: then it joins the gates it has, and the request starts when all have cleared.
       const gates = !fresh.length ? kept : input.add_blocker && !input.blockers?.length ? [...kept.filter((k) => !fresh.some((f) => sameGate(f, k))), ...fresh] : fresh.filter((g, i) => fresh.findIndex((x) => sameGate(x, g)) === i);
@@ -7361,9 +7381,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * "lothsahn" their pool's token) and, unless one is given, the hold's end, so it clears when the pool has room or at that
    * time, whichever comes first. A ref no pool or account answers to is refused: such a gate could never clear.
    */
-  private usageGateOf<B extends Omit<WorkBlocker, 'at' | 'by' | 'sha'>>(b: B): B {
+  private usageGateOf<B extends Omit<WorkBlocker, 'at' | 'by' | 'sha'>>(b: B, w: WorkItem): B {
     if (b.kind !== 'usage' || !b.ref?.trim() || !this.d.usageRef) return b;
-    const u = this.d.usageRef(b.ref);
+    const u = this.d.usageRef(b.ref, this.gateWho(w.id));
     if (!u) throw new Error(`no Claude account or vault pool is called "${b.ref.trim()}": give the vault token's name as the pool shows it ("vault-lothsahn-1") or the person whose pool it is ("lothsahn")`);
     return { ...b, ref: u.ref, ...(!b.until && u.until ? { until: u.until } : {}) };
   }
@@ -11181,7 +11201,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     for (const id of holdsOf(sessionId, items).held) {
       const w = this.store.work.get(id);
       if (!w || w.status !== 'active' || !only(w)) continue;
-      const until = this.d.usageRef?.(a.ref)?.until ?? a.until;
+      const until = this.d.usageRef?.(a.ref, this.gateWho(id, { by: `worker ${sessionId}` }))?.until ?? a.until;
       const gate = this.makeGate({ kind: 'usage', ref: a.ref, what: a.what, ...(until ? { until } : {}) }, now.toISOString(), `worker ${sessionId}`);
       w.blocked = gate;
       w.alsoBlocked = undefined;
@@ -11214,8 +11234,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * w8685 (lothsahn, 2026-12-06: "Move my work to my own pool now", then "Restart the usage limit blocked workers on my
    * pool"): a person's pool setting changed, and each of their Blocked requests is looked at again at once. On 2026-12-06
    * set_pool "self" at 16:16Z left about 40 of lothsahn's requests Blocked on ben's token's usage limit: the gate's ref names
-   * the token of the pool that held the worker's start (poolHoldBlocked), and the watch asks only whether THAT pool serves
-   * (index.ts usageClear), so they would have waited for ben's weekly reset while lothsahn's own pool sat at 0%.
+   * the token of the pool that held the worker's start (poolHoldBlocked), and the watch asked only whether THAT pool serves
+   * (until w11701), so they would have waited for ben's weekly reset while lothsahn's own pool sat at 0%.
    *
    * A usage gate naming a pool its request's person no longer runs on is stale. When the pool they run on now can serve, it
    * is cleared like any gate (unblock, or gatesCleared beside other gates): the worker is resumed and its parked message
@@ -11247,11 +11267,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const pool = poolOf(who);
       const gates = gatesOf(w);
       const stale = gates.filter((g) => {
-        const p = g.kind === 'usage' && g.ref ? usagePool(g.ref) : undefined;
-        return !!p && !isSamePerson(p.person, pool);
+        const p = g.kind === 'usage' && g.ref ? usagePool(g.ref, this.gateWho(w.id, g)) : undefined;
+        // w11701: at a start, a shared account their setting still offers is no leftover of a switch: the watch judges that gate.
+        return !!p && !isSamePerson(p.person, pool) && !(o.quiet && p.theirs);
       });
       if (!stale.length) continue;
-      const to = usagePool(pool);
+      const to = usagePool(pool, this.gateWho(w.id, stale[0]));
       if (!to) continue;
       const theirs = poolWords(pool, who, true);
       const was = gatesName(stale, now.getTime());

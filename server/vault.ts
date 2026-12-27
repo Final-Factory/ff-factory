@@ -1641,13 +1641,15 @@ export class Vault {
    * w10804: a person's effective Claude pool (their own entries + shared `share: 'anyone'` portal pool entries,
    * respecting `poolPref` and `ownPoolOnly`), ranked and judged by `pickPool` / `rankPoolTokens`.
    * Unlike `pools()` (which groups by owner for display), this includes shared portal pool tokens for invited members
-   * with zero personal vault entries.
+   * with zero personal vault entries. With `on` (w11701), only the tokens granted to that role and machine, as `forRun` starts
+   * a run there (no machine: any the role has); without it the grants are not read.
    */
   claudePoolFor(
     person: string | undefined,
     o: {
       poolPref?: string;
       ownPoolOnly?: boolean;
+      on?: { role: VaultRole | 'ops'; machineId?: string };
       usageOf?: (fp: string) => PlanUsage | undefined;
       liveOn?: (fp: string, except?: string) => number;
       limits?: PoolLimitsOf;
@@ -1665,7 +1667,8 @@ export class Vault {
       ...(o.poolPref ? { claudeOwner: o.poolPref } : {}),
       ...(o.ownPoolOnly ? { ownPoolOnly: true } : {}),
     };
-    const entries = this.data.entries.filter((e) => e.kind === 'claude' && eligible(e, run));
+    const granted = (e: VaultEntryMeta) => !o.on || eligible(e, { ...run, role: o.on.role, machineId: o.on.machineId ?? e.machines[0] ?? '*' });
+    const entries = this.data.entries.filter((e) => e.kind === 'claude' && eligible(e, run) && granted(e));
     if (!entries.length) return [];
     const list = entries.map((e) => ({ e, t: this.poolToken(e, o.usageOf, o.liveOn, undefined, now, o.reservedFor, limits) }));
     const pick = pickPool(list.map((x) => x.t), { orchestrator: false, limits, preferOwner: person, now });

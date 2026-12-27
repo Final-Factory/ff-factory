@@ -115,6 +115,8 @@ export interface TokenSwitchDeps {
   tellOwner?: (account: string, line: string) => void;
   /** w11685: whose account it is, for a line people read. */
   ownerOf?: (account: string) => string | undefined;
+  /** w11701: whose accounts the agent runs on, for the row of a request that waits. */
+  personOf?: (s: SessionInfo) => string | undefined;
   /** w11685: a line in the agent's own chat. */
   say?: (s: SessionInfo, line: string) => void;
 }
@@ -352,7 +354,7 @@ export class TokenSwitch {
     const dispatcher = s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher';
     const reason = (dispatcher ? this.d.dispatcherWait?.() : undefined) ?? 'no token in its pool has room';
     if (s.kind === 'worker') {
-      const blocked = this.d.hold(s, label, `${label} ran out and ${reason}`);
+      const blocked = this.d.hold(s, label, `${this.owned(account, label)} ran out and ${this.noRoom(s) ?? reason}`);
       this.d.log(`token switch (w1745): ${who} stopped on ${label}, which is out, and ${reason}: ${blocked.length ? `${blocked.join(', ')} blocked on its usage limit, resumed when a token of the pool has room` : 'nothing to block'}`);
     } else {
       this.d.log(`token switch (w1745): ${who} stopped on ${label}, which is out, and ${reason}: it waits (its next message or run starts when a token has room)`);
@@ -421,7 +423,7 @@ export class TokenSwitch {
     const whose = this.d.ownerOf?.(account);
     this.d.say?.(s, `${label}${whose ? ` (${whose}'s account)` : ''} is refused by Claude: "${line}". No other account this ${s.kind === 'worker' ? 'worker' : 'chat'} may use has room, so it waits; it never moves to an account outside its person's Account pool setting. It goes on when ${whose ?? 'its owner'} renews the plan or rotates the token (then Refresh usage, or FF Factory's own check every few hours), or when the setting names another account (w11685).${s.kind === 'orchestrator' ? ' Every message not yet answered is kept and runs again then.' : ''}`);
     if (s.kind === 'worker') {
-      const blocked = this.d.hold(s, label, `Claude refuses ${label} and no other token in its pool has room`);
+      const blocked = this.d.hold(s, label, `Claude refuses ${this.owned(account, label)} and ${this.noRoom(s) ?? 'no other token in its pool has room'}`);
       this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses, and no token in its pool has room: ${blocked.length ? `${blocked.join(', ')} blocked on its usage limit` : 'nothing to block'}`);
     } else {
       this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses, and no token in its pool has room: it waits`);
@@ -453,6 +455,18 @@ export class TokenSwitch {
     const st = this.streaks.get(sessionId);
     const until = st ? this.untilOf(st) : 0;
     return st && until > this.now() ? `rate-limited on ${st.label} until ${hhmm(until)}` : undefined;
+  }
+
+  /** w11701: the token with whose account it is, for the row of a request that waits. */
+  private owned(account: string, label: string): string {
+    const owner = this.d.ownerOf?.(account);
+    return owner ? `${label} (${owner}'s account)` : label;
+  }
+
+  /** w11701: "no other account ann's work may use has room", or undefined when nobody says whose work it is. */
+  private noRoom(s: SessionInfo): string | undefined {
+    const person = this.d.personOf?.(s);
+    return person ? `no other account ${person}'s work may use has room` : undefined;
   }
 
   /** Count a turn of an orchestrator that ended on the limit on `account`; the streak once it reaches LIMIT_STREAK and is not alerted yet. */

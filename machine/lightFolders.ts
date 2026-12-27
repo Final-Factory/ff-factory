@@ -1861,7 +1861,7 @@ export class LightFolders {
   }
 
   private async move(from: string, to: string): Promise<void> {
-    if (!(this.o.fenced && (await fencedFiles([{ op: 'move', path: from, to }])))) await fs.promises.rename(from, to);
+    if (!(this.o.fenced && (await fencedFiles([{ op: 'move', path: from, to }])))) fs.renameSync(from, to);
   }
 
   /** `look`, a whole folder, under its name `p` again: how, or undefined when that did not work now. A scanner may hold a file in it for a moment, so it is tried a few times. */
