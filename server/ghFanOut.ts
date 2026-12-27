@@ -39,9 +39,6 @@ const SHELL = /^(?:bash|sh|zsh|dash|ksh)$/i;
 const READS = /^(?:echo|printf|e?grep|fgrep|rg|ag|cat|head|tail|less|jq|wc|sort|uniq|cut|diff|cmp|ls|test|\[|which|type|git|gh|ff-pr|sed|[gmn]?awk|cp|mv|rm|mkdir|touch|chmod|ln|stat|file|du|tee|read)$/i;
 const MAX_NESTED = 4;
 
-/** An interpreter named anywhere in a text. */
-const INTERPRETER_WORD = /(?:^|[\s/;|&])(?:python[\d.]*|py|node|(?:ba|z)?sh|pwsh|powershell|ruby|perl|deno|bun|tsx|ts-node)(?=\s|$)/i;
-
 const nameOf = (w: string) => w.replace(/\\/g, '/').split('/').pop()!.replace(/\.exe$/i, '');
 
 /** A program and the words handed to it: `by` its file, `-` for standard input, else `text`, the program itself. */
@@ -85,9 +82,9 @@ const startsOther = (text: string): boolean =>
  * from parts. Quotes and brackets are taken out rather than followed, once as spaces and once with brackets as separators.
  */
 function awkStarts(program: string): string[] {
-  if (!/\bsystem\s*\(|\|/.test(program)) return [];
-  const bare = program.replace(/\\?["'`,]/g, ' ');
-  return [' ', ' ; '].map((by) => bare.replace(/[(){}[\]]/g, by)).filter((t) => INTERPRETER_WORD.test(t));
+  if (!/\bsystem\s*\(|(?<!\|)\|(?!\|)/.test(program)) return [];
+  const bare = program.replace(/\bsystem\s*\(/g, ' ; ').replace(/\\?["'`,]/g, ' ');
+  return [' ', ' ; '].map((by) => bare.replace(/[(){}[\]]/g, by));
 }
 
 const MAX_MODULES = 20;
