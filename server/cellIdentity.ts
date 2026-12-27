@@ -365,6 +365,8 @@ export interface CellInternalDeps {
   userPrefs?: (body: unknown) => { status: number; body: unknown };
   /** w11534 (server/peerLedger.ts): POST /internal/ledger, what each half of the split ledger asks of the other, and its answers. */
   ledger?: (body: unknown) => { status: number; body: unknown };
+  /** w11630 (server/testHistoryCell.ts): POST /internal/test-history, a test_history query of the hub's, answered from this cell's history. */
+  testHistory?: (body: unknown) => Promise<{ status: number; body: unknown }>;
 }
 
 /** The answer to an /internal call this cell's code does not have; the hub tells an older cell by it (CellProxy.triggerCellUpdate, w10938). */
@@ -464,6 +466,10 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   }
   if (pathname === '/internal/ledger' && req.method === 'POST' && d.ledger) {
     const r = d.ledger(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/test-history' && req.method === 'POST' && d.testHistory) {
+    const r = await d.testHistory(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {

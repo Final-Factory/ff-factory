@@ -14,7 +14,7 @@ import type { Projects } from './projects.ts';
 import { tailnetOnly } from './remoteChat.ts';
 
 /** Legacy Final-Factory-only authenticated /api/* paths forwarded during the grace period. */
-export const LEGACY_FF_API = /^\/api\/(providers\/ffbox|max|intake|review|reports\/r\d+|timed-runs|builds|test-history)(\/|$)/;
+export const LEGACY_FF_API = /^\/api\/(providers\/ffbox|max|intake|review|reports\/r\d+|timed-runs|builds|test-history|ci-metrics)(\/|$)/;
 
 const HIT_LOG_INTERVAL_MS = 10 * 60_000;
 const UNBOUND_LOG_INTERVAL_MS = 60 * 60_000;

@@ -49,6 +49,7 @@ import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
+import { TEST_HISTORY_CALL, cellTestHistoryAnswer, hubTestHistoryQuery, type TestHistoryQuery } from './testHistoryCell.ts';
 import { TestHistory, FFU_REPO, repoNamed, localRunKey, localRunTags, parseLocalRecord, queryTestHistory, recentPrGateTestFailures, recentTestPasses, trunkRunTestFailures, type QueryArgs } from './testHistory.ts';
 import { buildScoreboard, deriveMainBreaks } from './ciMetrics.ts';
 import { TestHistoryCi, testHistorySettings } from './testHistoryCi.ts';
@@ -1469,7 +1470,17 @@ machines.benchHours = (id, rows) => {
 // The per-test history (w4922, docs/test-history.md): every worker's local test run, sent by its daemon, and CI's runs
 // (server/testHistoryCi.ts); the test_history tool reads it.
 const testHistory = new TestHistory({ dataDir: cfg.dataDir });
-agents.testHistoryQuery = (a, by) => queryTestHistory(testHistory, a as unknown as QueryArgs, Date.now(), by, spend, (repo, pr) => ciMetricsCollector.fetchPr(repo, pr));
+const ownTestHistory: TestHistoryQuery = (a, by) => queryTestHistory(testHistory, a as unknown as QueryArgs, Date.now(), by, spend, (repo, pr) => ciMetricsCollector.fetchPr(repo, pr));
+// w11630: a portal-only hub collects no CI, so the Final Factory cell's history answers there, never the hub's old copy.
+agents.testHistoryQuery = isPortalOnlyHub(cfg)
+  ? hubTestHistoryQuery({
+      call: (body) => {
+        const cell = projects.cellOf(HUB_PROJECT);
+        return cell && cellProxy?.call(cell, 'POST', '/internal/test-history', body, true, TEST_HISTORY_CALL);
+      },
+      own: ownTestHistory,
+    })
+  : ownTestHistory;
 machines.testHistory = (id, sandbox, file, record) => {
   const r = parseLocalRecord(record);
   if (!r) return { ok: false, error: 'not a test history record (version 1)' };
@@ -4853,6 +4864,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           return { status: 200, body: routeReplyRead((n) => store.readTranscript(mine.info.id, n), CHAT_TAIL, b, routesGone) };
         },
         // w9232: read-only open/recent ask_person cards and timers for a person in this cell, for cross-chat duplicate checks.
+        ...(ownsGameCi(cfg) ? { testHistory: (body: unknown) => cellTestHistoryAnswer(ownTestHistory, body) } : {}),
         personAsks: (body) => {
           const person = typeof (body as { person?: unknown })?.person === 'string' ? (body as { person: string }).person.trim() : '';
           if (!person) return { status: 400, body: { error: 'person required' } };
