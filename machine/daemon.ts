@@ -181,6 +181,7 @@ import { Borrowers } from '../server/borrowers.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
 import { FfuBusyRetry } from './ffuBusyRetry.ts';
 import { clearFfuSlots } from './ffuSlotClear.ts';
+import { SteadySlotTrim, steadySlotTrimMode } from './steadySlotTrim.ts';
 import type { FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import { FfuFloorRetry } from './ffuFloorRetry.ts';
 import { SlotGrowthStop, slotGrowthStopLine, slotGrowthStopMode } from './slotGrowthStop.ts';
@@ -1654,6 +1655,7 @@ export class Daemon {
   readonly diskUsage: DiskUsage;
   private ffuRetry?: FfuBusyRetry;
   private ffuFloorRetry?: FfuFloorRetry;
+  private steadySlotTrim?: SteadySlotTrim;
   private slotGrowthStop?: SlotGrowthStop;
   /** The shared uv cache's daily `uv cache prune` (w5281); only with a worker root. */
   private uvPruner?: UvCachePruner;
@@ -1679,7 +1681,7 @@ export class Daemon {
   private ownersAt?: string;
   /** w10073: priority ranks of open Queued FFU requests on the portal that can run here. */
   private ffuQueued: number[] = [];
-  private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
+  private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; steadySlotTrim?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
 
   /**
    * w7100: what a checkout pin's warning does on this machine (server/checkoutPin.ts): the portal's checkoutPin setting, pushed
@@ -3790,6 +3792,7 @@ export class Daemon {
     if (cfg.root) this.mediumUvPruner = new UvCachePruner({ dir: mediumUvCacheDir(cfg.root), uv: () => this.pinnedUvDecision()?.uv ?? findUv(), run: runQuiet, log, around: pruneAround(mediumUvCacheDir(cfg.root)) });
     this.ffuRetry = this.makeFfuRetry();
     this.ffuFloorRetry = this.makeFfuFloorRetry();
+    this.steadySlotTrim = this.makeSteadySlotTrim();
     this.slotGrowthStop = this.makeSlotGrowthStop();
     this.diskUsage = new DiskUsage({
       machine: cfg.id,
@@ -4111,6 +4114,47 @@ export class Daemon {
         appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
+    });
+  }
+
+  /** w11648: why the released slots' old build output is not trimmed here (machine/steadySlotTrim.ts), or undefined when it is. */
+  private steadyTrimOff(): string | undefined {
+    if (!this.cleansRoot()) return "this computer's disk is cleaned by its main daemon";
+    if (this.pool.listUnread) return this.pool.listUnread;
+    if (!this.currentPool()?.steadyFfu) return 'steady_ffu is not on for this computer';
+    if (steadySlotTrimMode(this.cleanupSettings.steadySlotTrim) !== 'on') return 'machines.cleanup.steadySlotTrim is off';
+    return staleOutputSettings(this.cleanupSettings.staleOutput).mode === 'off' ? 'machines.cleanup.staleOutput is off' : undefined;
+  }
+
+  /** w11648: with steadyFfu, a released ffu slot's old build output goes when the disk is low or refused a take, dry-run or not. */
+  private makeSteadySlotTrim(): SteadySlotTrim | undefined {
+    const root = this.cfg.root;
+    if (!root) return undefined;
+    return new SteadySlotTrim({
+      root,
+      off: () => this.steadyTrimOff(),
+      waits: async () => {
+        // In dry-run a pass removes nothing of a slot, and one can run for an hour: only one that removes is waited for.
+        if (this.clearingFfuSlots || this.ffuRetry?.busy || (this.cleaner.inPass && staleOutputSettings(this.cleanupSettings.staleOutput).mode === 'on')) return true;
+        const hold = this.timedHoldBytes();
+        return hold !== undefined && ((await this.sandboxFree()) ?? 0) >= hold;
+      },
+      low: () => !!this.cleaner.last?.belowSoft || this.pool.diskState().level !== 'ok',
+      plan: async (slots) => {
+        const p = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard: this.cleanupGuard(), procs: await (this.freshProcs ?? this.procs)().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-busy-retry', slots, low: true, ffuSized: this.ffuSized, settings: runnerFirstSettings(this.cfg) });
+        return fenceToRoot(p.items, [root]).inside;
+      },
+      remove: (items, busy) => {
+        const own = this.cleanupBusyNow();
+        return runCleanup(items, this.cleanupGuard(), async (it) => (await busy(it)) ?? (await own(it)) ?? busy(it));
+      },
+      around: (folders, f) => asDaemonWrite(this.sharedWrites, root, [...folders, ...ffuSlotOwnedPaths(root)], f),
+      record: (e) => {
+        appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
+        this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
+      },
+      trimmed: () => void (this.ffuReportAt = 0),
+      log,
     });
   }
 
@@ -6386,6 +6430,7 @@ export class Daemon {
       this.timers.push(setInterval(this.timerFn('ffuRetry.tick', () => void this.ffuRetry?.maybeTick().catch((e) => log(`clean-up: ffu busy re-check failed (w6290): ${(e as Error).message}`))), 60_000));
       this.timers.push(setInterval(this.timerFn('ffuFloorRetry.tick', () => void this.ffuFloorRetry?.maybeTick().catch((e) => log(`clean-up: ffu floor re-check failed (w10337): ${(e as Error).message}`))), 60_000));
       this.timers.push(setInterval(this.timerFn('slotGrowthStop.tick', () => void this.slotGrowthStop?.tick().catch((e) => log(`slot growth check failed (w10337): ${(e as Error).message}`))), 15_000));
+      this.timers.push(setInterval(this.timerFn('steadySlotTrim.tick', () => void this.steadySlotTrim?.maybeTick().catch((e) => log(`ffu slot trim failed (w11648): ${(e as Error).message}`))), 60_000));
     } else log(`clean-up: the disk of ${this.cfg.root ?? 'this root'} is the parent daemon's to free; this project's daemon runs no pass of its own (w11545)`);
     // Its own logs (w2038): every run's kept, the old ones gzipped, the folder capped (machine/logRetention.ts).
     const logsDir = path.join(appDirOfConfig(this.cfg), 'logs');

@@ -1,0 +1,243 @@
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { Daemon } from './daemon.ts';
+import { SteadySlotTrim, STEADY_TRIM_EVERY_MS, STEADY_TRIM_IDLE_MS, steadySlotTrimMode, trimItems, type SteadySlotTrimDeps } from './steadySlotTrim.ts';
+import { holdSlotsLock } from './ffuSlots.ts';
+import { runCleanup, type CleanupItem } from '../server/cleanup.ts';
+import { machineCleanupSettings, type Config } from '../server/config.ts';
+import { normalizeSetting } from '../server/appConfig.ts';
+import { portalStoredValue, portalValueProblem } from '../shared/machineConfig.ts';
+import { planInstallLeftovers, type ProcLite } from '../server/installLeftovers.ts';
+import { tmpDir } from '../server/testTmp.ts';
+import { unitTarget } from '../server/ffuSlotsTestKit.ts';
+
+/** w11648: with steadyFfu, a released slot's old build output goes while staleOutput only lists, and nothing else does. */
+
+const ME: ProcLite = { pid: process.pid, ppid: 1, cmd: 'daemon' };
+const base = (root: string) => path.join(root, 'ffu-sandboxes');
+const target = (root: string, id: string) => path.join(base(root), id, 'target');
+const ASK = { session: 'cccc3333', since: new Date().toISOString(), seen: new Date().toISOString(), disk: true };
+const setSlots = (root: string, slots: object[], waiters: object[] = [ASK]) => {
+  fs.mkdirSync(base(root), { recursive: true });
+  fs.writeFileSync(path.join(base(root), 'slots.json'), JSON.stringify({ slots, waiters }));
+};
+const hashes = (dir: string) => fs.readdirSync(path.join(dir, 'debug', 'deps')).join(' ');
+const OLD = '4444444444444444'; // unitTarget's stale unit
+const NEW = '3333333333333333';
+const stale = (root: string, id: string) => hashes(target(root, id)).includes(OLD);
+
+function rootOf(t: TestContext, slots: object[] = [{ id: 'slot1' }], waiters?: object[]) {
+  const root = fs.realpathSync.native(tmpDir('w11648t-', t));
+  setSlots(root, slots, waiters);
+  for (const s of slots as { id: string }[]) unitTarget(root, s.id);
+  return root;
+}
+
+/** The trim alone, over the real plan and the real removal. */
+function rig(root: string, o: Partial<SteadySlotTrimDeps> = {}) {
+  const said: string[] = [];
+  const records: Record<string, unknown>[] = [];
+  const guard = { keep: [], inUse: [], home: path.join(root, 'home') };
+  const d: SteadySlotTrimDeps = {
+    root,
+    off: () => undefined,
+    waits: async () => false,
+    low: () => false,
+    plan: async (slots) => (await planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard, procs: [ME], places: [], self: [process.pid], scope: 'ffu-busy-retry', slots, low: true })).items,
+    remove: (items, busy) => runCleanup(items, guard, busy),
+    record: (e) => void records.push(e),
+    log: (l) => void said.push(l),
+    lockWaitMs: 50,
+    ...o,
+  };
+  return { trim: new SteadySlotTrim(d), said, records, d };
+}
+
+test('a released slot loses its stale units and keeps the current ones; the log and record name slot, size and reason', async (t) => {
+  const root = rootOf(t);
+  const r = rig(root);
+  const run = await r.trim.maybeTick();
+  assert.ok(run && run.removed.length && run.bytes > 0, JSON.stringify([run, r.said]));
+  assert.ok(!stale(root, 'slot1') && hashes(target(root, 'slot1')).includes(NEW));
+  assert.match(r.said.join('\n'), /slot1: [\d.]+ GB removed, because the disk refused the take of worker cccc3333: /);
+  assert.equal(r.records[0]!.trigger, 'steady-slot-trim');
+  const hold = await holdSlotsLock(root, 'test', { waitMs: 50 });
+  assert.ok(!('why' in hold), 'the lock was given back');
+  await hold.release();
+});
+
+test('a held slot is kept, whoever holds it: this portal, another portal, or a session nobody knows', async (t) => {
+  for (const holder of ['aaaa1111', 'ffffffff', 'not-a-session']) {
+    const root = rootOf(t, [{ id: 'slot1', holder, takenAt: '2026-12-01T00:00:00Z' }]);
+    let planned = 0;
+    const r = rig(root, { plan: async () => (planned++, []) });
+    assert.equal(await r.trim.maybeTick(), undefined);
+    assert.ok(stale(root, 'slot1') && planned === 0, holder);
+  }
+});
+
+test('a slot list that cannot be read, or does not name the slot, keeps everything', async (t) => {
+  const root = rootOf(t);
+  fs.writeFileSync(path.join(base(root), 'slots.json'), '{ "slots": [');
+  const r = rig(root, { low: () => true });
+  await r.trim.maybeTick();
+  assert.ok(stale(root, 'slot1'));
+  assert.match(r.said.join('\n'), /could not be read/);
+  setSlots(root, [{ id: 'slot2' }]);
+  await rig(root).trim.maybeTick();
+  assert.ok(stale(root, 'slot1'));
+});
+
+test('a slot taken, or taken and released, after the plan is kept; so is one whose lock another has', async (t) => {
+  for (const now of [{ id: 'slot1', holder: 'ffffffff', takenAt: new Date().toISOString() }, { id: 'slot1', takenAt: new Date().toISOString(), usedAt: new Date().toISOString() }]) {
+    const root = rootOf(t);
+    const r = rig(root);
+    const plan = r.d.plan;
+    r.d.plan = async (s) => {
+      const items = await plan(s);
+      assert.ok(items.length);
+      setSlots(root, [now]);
+      return items;
+    };
+    const run = await r.trim.maybeTick();
+    assert.ok(stale(root, 'slot1') && run!.removed.length === 0 && run!.failed.length > 0, JSON.stringify(run));
+  }
+  const root = rootOf(t);
+  const hold = await holdSlotsLock(root, 'a take', { waitMs: 50 });
+  assert.ok(!('why' in hold));
+  await rig(root).trim.maybeTick();
+  assert.ok(stale(root, 'slot1'));
+  await hold.release();
+});
+
+test('only entries inside the target are ever taken from a plan', () => {
+  const T = path.resolve('/r/ffu-sandboxes/slot1/target');
+  const it = (p: string, rule: string, members?: string[]) => ({ path: p, rule, why: '', bytes: 1, ...(members ? { members } : {}) }) as unknown as CleanupItem;
+  const ok = [it(T, 'ffu-slot-target', [path.join(T, 'debug', 'x')]), it(path.join(T, 'debug', 'incremental'), 'ffu-slot-target'), it(path.join(T, 'nested'), 'ffu-slot-nested-target')];
+  const no = [
+    it(T, 'ffu-slot-target'), // whole
+    it(T, 'ffu-slot-target', []),
+    it(T, 'ffu-slot-target', [path.join(T, 'a'), path.join(T, '..', 'ffu', 'src')]), // a member outside
+    it(path.join(T, '..', 'ffu', 'target'), 'ffu-slot-target'),
+    it(path.join(T, '..', 'target.gone-1'), 'ffu-slot-target'),
+    it(path.join(T, '..', '..', 'slot2', 'target', 'debug'), 'ffu-slot-target'),
+    it(path.join(T, 'debug'), 'session-temp'),
+  ];
+  assert.deepEqual(trimItems([...no, ...ok], T), ok);
+});
+
+test('spacing: 5 minutes after a trim, 15 after nothing to take, none without a reason or while it must wait', async (t) => {
+  const root = rootOf(t);
+  let at = Date.now();
+  let plans = 0;
+  let waits = true;
+  const r = rig(root, { now: () => at, waits: async () => waits });
+  const plan = r.d.plan;
+  r.d.plan = async (s) => (plans++, plan(s));
+  await r.trim.maybeTick();
+  assert.equal(plans, 0);
+  waits = false;
+  await r.trim.maybeTick();
+  assert.equal(plans, 1);
+  at += STEADY_TRIM_EVERY_MS - 1;
+  await r.trim.maybeTick();
+  assert.equal(plans, 1);
+  at += 1;
+  await r.trim.maybeTick(); // nothing left
+  assert.equal(plans, 2);
+  at += STEADY_TRIM_IDLE_MS - 1;
+  await r.trim.maybeTick();
+  assert.equal(plans, 2);
+  setSlots(root, [{ id: 'slot1' }], [{ ...ASK, disk: undefined }]);
+  at += 60_000;
+  assert.equal(await r.trim.maybeTick(), undefined, 'a waiter the disk did not refuse is no reason');
+  assert.equal(plans, 2);
+});
+
+function daemon(t: TestContext, root: string, app: string, extra: object = {}) {
+  fs.mkdirSync(app, { recursive: true });
+  const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'box', token: 't', repoPath: path.join(root, 'repo'), appDir: app, root, tempDir: path.join(root, 'tmp'), claude: 'definitely-not-a-claude', ...extra } as ConstructorParameters<typeof Daemon>[0]);
+  t.after(() => d.shutdown());
+  const i = d as unknown as { freshProcs: unknown; procPlaces: unknown; cleanupSettings: Record<string, unknown>; out(m: object): void; currentPool(): object; steadySlotTrim: { maybeTick(): Promise<{ removed: unknown[]; failed: { why: string }[] } | undefined>; nextAt: number } };
+  i.freshProcs = async () => [ME];
+  i.procPlaces = async () => [];
+  i.cleanupSettings = { ...i.cleanupSettings, staleOutput: { mode: 'dry-run' } };
+  const pool = { steadyFfu: true };
+  const was = i.currentPool.bind(i);
+  i.currentPool = () => ({ ...was(), ...pool });
+  const sent: Record<string, any>[] = [];
+  i.out = (m) => void sent.push(m as Record<string, any>);
+  return { i, pool, sent };
+}
+
+test('the daemon, staleOutput in dry-run: the released slot is trimmed, everything else stays', async (t) => {
+  const root = rootOf(t, [{ id: 'slot1' }, { id: 'slot2', holder: 'ffffffff', takenAt: '2026-12-01T00:00:00Z' }]);
+  const old = new Date(Date.now() - 30 * 86_400_000);
+  const others = [path.join(base(root), 'slot1', 'ffu', 'target', 'debug', 'a.o'), path.join(base(root), 'slot1', 'target-old', 'debug', 'a.o'), path.join(root, 'tmp', 'ffa-dead0001', 'a.txt'), path.join(base(root), 'slot9', 'target', 'debug', 'a.o')];
+  for (const f of others) {
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, 'x');
+    for (const p of [f, path.dirname(f), path.dirname(path.dirname(f))]) fs.utimesSync(p, old, old);
+  }
+  const d = daemon(t, root, path.join(root, 'daemon'));
+  const run = await d.i.steadySlotTrim.maybeTick();
+  assert.ok(run?.removed.length, JSON.stringify(run));
+  assert.ok(!stale(root, 'slot1') && stale(root, 'slot2'));
+  for (const f of others) assert.ok(fs.existsSync(f), f);
+  const entry = d.sent.find((x) => x.type === 'cleanup_log')!.entry;
+  assert.equal(entry.trigger, 'steady-slot-trim');
+  assert.deepEqual(d.i.cleanupSettings.staleOutput, { mode: 'dry-run' });
+});
+
+test("the daemon keeps the slot: steady_ffu off, its own setting off, staleOutput off, a project's daemon, a process in the target, an unreadable process list", async (t) => {
+  type D = ReturnType<typeof daemon>;
+  const cases: [string, (d: D, root: string) => void, object?][] = [
+    ['steady off', (d) => void (d.pool.steadyFfu = false)],
+    ['setting off', (d) => void (d.i.cleanupSettings.steadySlotTrim = 'off')],
+    ['stale output off', (d) => void (d.i.cleanupSettings.staleOutput = { mode: 'off' })],
+    ['child', () => undefined, { parentAdmission: 'x', sharedRoot: true, project: 'final-factory' }],
+    ['a process runs from it', (d, root) => void (d.i.freshProcs = async () => [ME, { pid: 999_999, ppid: 1, cmd: `${path.join(target(root, 'slot1'), 'debug', 'ffu-headless')} serve` }])],
+    ['processes unreadable', (d) => void (d.i.freshProcs = async () => undefined)],
+  ];
+  for (const [name, set, extra] of cases) {
+    const root = rootOf(t);
+    const d = daemon(t, root, path.join(root, 'daemon'), extra ? { ...extra, ...('parentAdmission' in extra ? { parentAdmission: path.join(root, 'daemon', 'channel.json') } : {}) } : {});
+    set(d, root);
+    await d.i.steadySlotTrim?.maybeTick();
+    assert.ok(stale(root, 'slot1'), name);
+  }
+});
+
+test('a link inside target/ that leads elsewhere: what it points at is never touched', async (t) => {
+  const root = rootOf(t);
+  const out = path.join(root, 'elsewhere');
+  fs.mkdirSync(path.join(out, 'deps'), { recursive: true });
+  fs.cpSync(path.join(target(root, 'slot1'), 'debug'), out, { recursive: true, preserveTimestamps: true });
+  fs.rmSync(path.join(target(root, 'slot1'), 'debug'), { recursive: true });
+  fs.symlinkSync(out, path.join(target(root, 'slot1'), 'debug'), 'junction');
+  const before = fs.readdirSync(path.join(out, 'deps')).sort();
+  const d = daemon(t, root, path.join(root, 'daemon'));
+  const run = await d.i.steadySlotTrim.maybeTick();
+  assert.equal(run?.removed.length ?? 0, 0, JSON.stringify(run));
+  assert.deepEqual(fs.readdirSync(path.join(out, 'deps')).sort(), before);
+
+  // the target itself a link
+  const root2 = rootOf(t);
+  const real = path.join(root2, 'real-target');
+  fs.renameSync(target(root2, 'slot1'), real);
+  fs.symlinkSync(real, target(root2, 'slot1'), 'junction');
+  await daemon(t, root2, path.join(root2, 'daemon')).i.steadySlotTrim.maybeTick();
+  assert.ok(hashes(real).includes(OLD));
+});
+
+test('the setting: on when unset, off for anything else, per machine, and never kept in a machine file', () => {
+  assert.deepEqual([undefined, 'on', 'off', 'dry-run', 1].map(steadySlotTrimMode), ['on', 'on', 'off', 'off', 'off']);
+  const of = (v: unknown, id = 'm3') => machineCleanupSettings({ machines: { cleanup: { steadySlotTrim: v } } } as unknown as Config, id).steadySlotTrim;
+  assert.deepEqual([of(undefined), of('off'), of({ m3: 'off' }), of({ m3: 'off' }, 'beast'), of({ '*': 'off', m3: 'on' }), of('x')], ['on', 'off', 'off', 'on', 'on', 'off']);
+  assert.throws(() => normalizeSetting('machines.cleanup.steadySlotTrim', 'dry-run'), /"on".*"off"/);
+  const v = { everyMinutes: 60, softFreeGB: 20, steadySlotTrim: 'off' };
+  assert.equal(portalValueProblem('cleanup', v), undefined);
+  assert.deepEqual(portalStoredValue('cleanup', v), { everyMinutes: 60, softFreeGB: 20 });
+});

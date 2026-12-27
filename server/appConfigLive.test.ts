@@ -45,6 +45,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'dataGuard.movePauseDays': 3,
   'machines.cleanup.everyMinutes': 45,
   'machines.cleanup.softFreeGB': 70,
+  'machines.cleanup.steadySlotTrim': 'off',
   'hostGuard.cleanup.staleOutput': { tempHours: 12 },
   'machines.cleanup.staleOutput': { tempHours: 12 },
   usagePollMinutes: 30,
