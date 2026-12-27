@@ -1,5 +1,5 @@
 import type { APIRequestContext, Locator, Page } from '@playwright/test';
-import type { TranscriptEvent } from '../shared/types.ts';
+import type { ServerEvent, TranscriptEvent } from '../shared/types.ts';
 import { ALPHA, appState, asLogin, expect, go, openSandbox, sendMessage, sendToChat, startWorker, test, uniq } from './fixtures.ts';
 
 /**
@@ -193,6 +193,16 @@ test('the Requests list keeps its scroll position across the Dispatcher conversa
   const before = (await events()).at(-1)?.seq ?? 0;
   await sendMessage(page.request, me.orchestratorId, `#tool request_work ${JSON.stringify({ title: `Keep the list ${tag}`, brief: `Nothing ${tag}.` })}`);
   await expect.poll(async () => (await events()).some((e) => e.seq > before && e.kind === 'assistant' && e.text.startsWith('Called request_work:')), { timeout: 15_000 }).toBe(true);
+  // Other files file requests meanwhile, and each new row at the top moves the list by its 57 px (w11659): this page keeps
+  // the ones it loads with.
+  await page.routeWebSocket(/\/ws/, (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((raw) => {
+      if ((JSON.parse(String(raw)) as ServerEvent).type !== 'work') ws.send(raw);
+    });
+    ws.onMessage((m) => server.send(m));
+  });
+  await page.reload();
   await go(page, '#/dispatcher');
   const panel = page.locator('.dispatcher-panel');
   await expect(panel.locator('.sa-scroll')).toBeVisible();
@@ -203,6 +213,36 @@ test('the Requests list keeps its scroll position across the Dispatcher conversa
   await expect(panel.locator('.sa-scroll')).toHaveCount(0);
   await panel.getByRole('tab', { name: /Requests/ }).click();
   await expect.poll(() => list.evaluate((el) => Math.round(el.scrollTop))).toBe(at);
+});
+
+// w11659: a request's cost comes after its row, and made the row 0.56 px taller: Chromium's scroll anchoring moved the list
+// put back at 500 to 500.73, and the test above read 501 (CI, mobile-chrome, twice in a row).
+test.describe('costs', () => {
+  // The service worker answers /api/spend/summary before page.route sees it on WebKit.
+  test.use({ serviceWorkers: 'block' });
+
+  test('a cost that comes after its row leaves the row as tall as it was', async ({ authed: page }) => {
+    const me = await appState(page.request);
+    const title = `Cost comes late ${uniq('rq')}`;
+    let costs!: () => void;
+    const held = new Promise<void>((r) => (costs = r));
+    await page.route('**/api/spend/summary', async (route) => {
+      await held;
+      const cost = { usd: 0.12, in: 0, out: 120, cr: 0, cw: 0, sessions: 1, estimatedUsd: 0, coordinationUsd: 0.07 };
+      const { work } = await appState(page.request);
+      await route.fulfill({ json: { requests: Object.fromEntries((work ?? []).map((w) => [w.id, cost])) } });
+    });
+    await sendMessage(page.request, me.orchestratorId, `#tool request_work ${JSON.stringify({ title, brief: `Nothing: ${title}.` })}`);
+    await go(page, '#/dispatcher');
+    const row = page.locator('.dispatcher-panel .work-row', { hasText: title });
+    await expect(row).toBeVisible({ timeout: 15_000 });
+    const height = () => row.evaluate((el) => el.getBoundingClientRect().height);
+    await expect(row.locator('[data-testid^="cost-"]')).toHaveCount(0);
+    const before = await height();
+    costs();
+    await expect(row.locator('[data-testid^="cost-"]')).toBeAttached();
+    expect(await height()).toBe(before);
+  });
 });
 
 // w1641: on WebKit (no scroll anchoring) a block above the view drawn smaller pulls scrollTop down to the new end, and a

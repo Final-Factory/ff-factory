@@ -4631,6 +4631,12 @@ button.react-chip:hover {
   font-size: var(--fs-sm);
 }
 
+/* A request's cost comes after its row (components/Spend.tsx CostChip): its font sits lower on the line and made each row
+   0.56 px taller as it came, so the list moved under its reader (w11659). It takes the line's height as it is. */
+.work-sub .mono {
+  line-height: 0;
+}
+
 /* The request's number above its age (w2143): a column that never shrinks, so a phone shows it whatever the state line holds. */
 .work-side {
   flex: none;
