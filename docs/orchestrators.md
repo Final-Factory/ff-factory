@@ -4647,7 +4647,10 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   theirs (`from` 'human') in this chat in the last `DECISION_WORDS_HOURS` (72) hours, when the quote has at least
   `DECISION_WORDS_MIN` (4) words (`earlierPersonWords`); the record names that message's time. The window is time, never a
   count of events (w11613: the last 4,000 events of a busy chat were under 16 hours): read any such window with
-  `Store.personMessagesBack`, not `readTranscript(id, n)`. lothsahn's 2026-11-25
+  `Store.personMessagesBack`, not `readTranscript(id, n)`. The other gates on quoted words (a conditional decision,
+  `grant_bench_turn`, `clear_crash_hold`, a card review's quote, an owner's load-test yes) read the same window
+  (`recentMessage`, `ownerMessages`), a turn is read back to the message that opened it (`turnEvents`), and a refusal
+  says whether the quote was not found or was found but is too old (`missedWords`; it looks 30 days back) (w11623). lothsahn's 2026-11-25
   22:08 "Hold new work on LothDesktop and let the running workers finish" is the case: quoted in `words`, it now
   applies the hold hours later. A relay is never `from` 'human', so a relayed message quoting or claiming the person
   matches nothing (the attack test in `orchestratorsPeople.test.ts`). The one exception is a machine hold or lift, which

@@ -152,6 +152,8 @@ export interface YesAsk {
   now: number;
   /** Words written before this time (ms) no longer count: the request's last reopen, or the end of an earlier yes. */
   since?: number;
+  /** w11623: when they wrote a message holding these words too long ago to count, for the refusal. */
+  olderAt?: (quoted: string) => string | undefined;
 }
 
 export type YesFound = { words: string; at: string } | { refused: string };
@@ -167,6 +169,8 @@ export function findLoadTestYes(a: YesAsk): YesFound {
     return r ? [{ ...r, at: m.at }] : [];
   });
   const quotes = read.filter((r) => norm(r.own) === q || (q.split(' ').length >= QUOTE_MIN_WORDS && norm(r.own).includes(q)));
+  const old = quotes.length ? undefined : a.olderAt?.(a.quoted);
+  if (old) return { refused: `"${a.quoted.trim().slice(0, 120)}" is in a message they wrote at ${old.slice(0, 16).replace('T', ' ')} UTC, older than the last ${YES_HOURS} hours: found, but too old to count, so ask them again` };
   if (!quotes.length) return { refused: `"${a.quoted.trim().slice(0, 120)}" is not in the own words of a message they wrote in this chat in the last ${YES_HOURS} hours${a.since ? ' (and since the request was reopened, or its earlier yes ended)' : ''}: a card's question, a quoted message, a note, a report or your summary is not theirs` };
   let why = '';
   for (const r of [...quotes].reverse()) {

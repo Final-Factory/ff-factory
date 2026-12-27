@@ -1421,6 +1421,7 @@ test('w11613: words decided 16 hours and thousands of events ago still count; pa
   fs.writeFileSync(file, `${old.join('\n')}\n${fs.readFileSync(file, 'utf8')}`);
   const tryWords = (words: string) => call(loth.info, 'set_app_config', { key: 'intake.reviewers', value: ['ben', 'lothsahn'], user_asked: true, words });
   assert.doesNotMatch((await tryWords("Please hook up the machines to Final Factory now as I'm admin")).text, /a setting changes only on/);
-  for (const words of ['Please let every tester join the pool now', 'hold every machine we have today', 'delete all the old sandboxes today'])
+  assert.match((await tryWords('Please let every tester join the pool now')).text, /older than the 72 hours one counts for \(found, but too old/);
+  for (const words of ['hold every machine we have today', 'delete all the old sandboxes today'])
     assert.match((await tryWords(words)).text, /is not in any message of Lothsahn's own in this chat in the last 72 hours/, words);
 });
