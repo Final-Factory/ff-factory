@@ -98,7 +98,7 @@ test("live Windows: under ownTemp on a worker's temp files go in its own folder 
   assert.equal(fs.existsSync(late), false);
   low(`mkdir "${late}"`);
   assert.equal(fs.existsSync(late), false);
-  remakeOwnTemp([late], say);
+  await remakeOwnTemp([late], say);
   assert.ok(wrote());
 
   // Not closed by this (docs/worker-fence.md "Own temp folder only"): all workers are one Windows user at one level.

@@ -9187,7 +9187,7 @@ export class Daemon {
     // A worker that removes its own folder cannot make it again in a closed temp root, so the daemon does.
     if (process.platform === 'win32' && this.tempRootLock().mode === 'on') {
       const own = () => [...this.entries].filter(([, e]) => e.s.live && e.spec?.sandbox).map(([id]) => sessionTempDir(agentTempRoot(this.cfg.tempDir), id));
-      this.timers.push(setInterval(this.timerFn('ownTempRemake', () => remakeOwnTemp(own(), log)), OWN_TEMP_REMAKE_MS));
+      this.timers.push(setInterval(this.timerFn('ownTempRemake', () => void remakeOwnTemp(own(), log)), OWN_TEMP_REMAKE_MS));
     }
     const look = () =>
       void tempAudit({

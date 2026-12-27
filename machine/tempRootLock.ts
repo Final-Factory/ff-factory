@@ -29,6 +29,7 @@ export const applyTempRootLock = (d: Omit<RootLockDeps, 'sandboxRoot' | 'name' |
     name: 'own temp',
     places: [d.tempRoot],
     make: () => {
+      // sync-ok: three folders, once at the daemon's start
       for (const n of SHARED_TEMP) fs.mkdirSync(path.join(d.tempRoot, n), { recursive: true });
     },
   });
@@ -36,13 +37,13 @@ export const applyTempRootLock = (d: Omit<RootLockDeps, 'sandboxRoot' | 'name' |
 export const OWN_TEMP_REMAKE_MS = 15_000;
 
 /** Makes the running workers' own temp folders that are gone: in a closed temp root a worker that removed its own cannot. */
-export function remakeOwnTemp(own: readonly string[], log: (line: string) => void): void {
+export async function remakeOwnTemp(own: readonly string[], log: (line: string) => void): Promise<void> {
   for (const d of own) {
-    if (fs.existsSync(d)) continue;
     try {
-      fs.mkdirSync(d); // never the root with it
+      await fs.promises.mkdir(d); // never the root with it
       log(`own temp: made ${path.basename(d)} again: its worker removed it`);
     } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') continue;
       log(`own temp: ${path.basename(d)} is gone and could not be made again: ${(e as Error).message}`);
     }
   }

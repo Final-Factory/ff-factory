@@ -55,16 +55,16 @@ test('w11505: on makes the shared folders and closes the temp root alone; warn a
   assert.equal(state.locked, false);
 });
 
-test("w11505: a running worker's own folder that is gone is made again, never the root with it", (t) => {
+test("w11505: a running worker's own folder that is gone is made again, never the root with it", async (t) => {
   const { root, logs, log } = setup(t);
   const [a, b] = ['ffa-a', 'ffa-b'].map((n) => path.join(root, n)) as [string, string];
   fs.mkdirSync(a);
-  remakeOwnTemp([a, b], log);
+  await remakeOwnTemp([a, b], log);
   assert.ok(fs.existsSync(b));
   assert.deepEqual(logs.length, 1);
-  remakeOwnTemp([a, b], log);
+  await remakeOwnTemp([a, b], log);
   assert.equal(logs.length, 1);
-  remakeOwnTemp([path.join(root, 'gone', 'ffa-c')], log);
+  await remakeOwnTemp([path.join(root, 'gone', 'ffa-c')], log);
   assert.equal(fs.existsSync(path.join(root, 'gone')), false);
   assert.match(logs.at(-1)!, /could not be made again/);
 });
