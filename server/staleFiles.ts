@@ -15,6 +15,7 @@
  * It costs one gate run, once per pull request on each route, never a refusal for good: machine/clashGate.ts (`ff-pr merge`,
  * local git) and server/blockerWatch.ts (merge on green at its recheck cap, checkStaleAtCap). Both fail open.
  */
+import { ffuConflictRpc } from './ffuConflicts.ts';
 import { clashRpc, oneLine, rpcPr, type ClashRoute, type ClashRpcDeps } from './clashCheck.ts';
 import { mergeTrunkIn, trunkSinceGreen, type FreshCheckResult } from './freshBeforeMerge.ts';
 import type { Runner } from './githubTokens.ts';
@@ -72,10 +73,12 @@ export interface MergeCheckRpcDeps extends ClashRpcDeps {
 
 /**
  * `pr_clash` whole: clashRpc's operations, with this check's own answer in `ask`'s `stale` (an older portal sends none, and
- * ff-pr then skips this check), and `stale` (a hold) and `stale-open` (a check that failed) for its log lines.
+ * ff-pr then skips this check), `conflict` (w11720, server/ffuConflicts.ts), and `stale` (a hold) and
+ * `stale-open` (a check that failed) for its log lines.
  */
 export function mergeCheckRpc(args: Record<string, unknown>, d: MergeCheckRpcDeps): string {
   const { op } = args;
+  if (op === 'conflict') return ffuConflictRpc(args, d);
   const ref = rpcPr(args);
   const text = (v: unknown) => (typeof v === 'string' ? v : '');
   if (op === 'ask') {

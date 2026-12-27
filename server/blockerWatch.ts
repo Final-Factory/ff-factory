@@ -19,6 +19,7 @@
 import fs from 'node:fs';
 import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
+import { conflictWakeLine, remergeHint } from './ffuConflicts.ts';
 import { run as runProc, type RunOptions, type RunResult } from './proc.ts';
 import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, resumeComing, RESUME_SWEEP_MS, sameCommit, waitCycles, waitElsewhere, type BlockerFacts, type BlockerVerdict, CI_RERUN_WAIT_MS, CANCEL_RAN_MIN, ranLongNote, type PrHealth } from '../shared/blockers.ts';
 import { conditionalVerdict } from '../shared/conditional.ts';
@@ -1259,6 +1260,8 @@ export class BlockerWatch {
   private afterRefusal(w: WorkItem, g: WorkBlocker, said: string): string {
     if (!notMergeableRefusal(said) || !this.d.orchestrators.keepMergeReport) return 'Merge it yourself (ff-pr merge), then report; the report you left with merge_on_green was not filed';
     this.d.orchestrators.keepMergeReport(w.id, g, said);
+    const line = conflictWakeLine('merge-on-green', g.ref!, w.id, [w.id]);
+    if (line) console.log(line);
     return remergeJob(g.ref!, g.head ?? g.mergeOnGreen?.head);
   }
 
@@ -1550,9 +1553,13 @@ export class BlockerWatch {
         continue;
       }
       const whose = owners.includes(pick) ? `It is ${pick.id}'s` : `It is ${owners.length ? `${owners.map((w) => w.id).join(', ')}'s, which has no worker now, and` : ''} one step of ${pick.id} (its Part of: line), so it is yours`;
-      const text = `${prLabel(ref)} (${ref}) conflicts with ${h.conflict.base}, so it cannot merge and CI cannot run on it; ${waiters.join(', ')} wait for it to merge. ${whose}: merge ${h.conflict.base} into its branch, resolve, push, and wait on its CI again. The requests waiting on it stay Blocked and do not touch it.`;
+      const text = `${prLabel(ref)} (${ref}) conflicts with ${h.conflict.base}, so it cannot merge and CI cannot run on it; ${waiters.join(', ')} wait for it to merge. ${whose}: merge ${h.conflict.base} into its branch, resolve${remergeHint(ref.split('#')[0])}, push, and wait on its CI again. The requests waiting on it stay Blocked and do not touch it.`;
       try {
-        if (this.d.orchestrators.tellPrConflict?.(pick.id, { mark: `${ref} conflicts at ${(h.head ?? 'its head').slice(0, 7)}`, text })) did.push([pick.id, `told: ${prLabel(ref)} conflicts with ${h.conflict.base} (w3572)`]);
+        if (this.d.orchestrators.tellPrConflict?.(pick.id, { mark: `${ref} conflicts at ${(h.head ?? 'its head').slice(0, 7)}`, text })) {
+          did.push([pick.id, `told: ${prLabel(ref)} conflicts with ${h.conflict.base} (w3572)`]);
+          const line = conflictWakeLine('waited-on', ref, pick.id, [pick.id]);
+          if (line) console.log(line);
+        }
         this.conflictTold.add(key);
       } catch (e) {
         console.warn(`blocker watch: ${pick.id}: telling it ${ref} conflicts: ${(e as Error).message}`);
@@ -2047,15 +2054,14 @@ export function transientMergeError(said: string): boolean {
 
 /**
  * w3906: the one job a worker gets when its merge on green was refused as not mergeable: ff-pr push merges the base in and
- * names the conflicted files; in ffu, its marked sorted lists resolve with tools/keep_sorted.py --remerge (ffu #602, #607).
+ * names the conflicted files; in ffu it runs tools/keep_sorted.py --remerge on them first (ffu #602, #607, w11720).
  * "not mergeable as it stands" also keeps the resume from saying "Run ff-pr merge now" (Orchestrators.resumeGatedWorker).
  */
 export function remergeJob(ref: string, head?: string): string {
   const repo = CI_REF.exec(ref)?.[1] ?? '';
-  const ffu = /\/ffu$/i.test(repo);
   return (
     `GitHub says ${ref} is not mergeable as it stands${head ? ` at ${head.slice(0, 12)}` : ''}: its base moved under it and conflicts. FF Factory kept the report you left with merge_on_green (w3906). ` +
-    `Your one job: run ff-pr push, which merges the base in when it conflicts (\`--merge-base\` merges it anyway) and names the files in conflict; resolve them${ffu ? ` (for a conflict in a keep-sorted list, run tools/keep_sorted.py --remerge <file> on it before git add, ffu #602)` : ''}, build and run the checks the merge touches, commit, and ff-pr push again. ` +
+    `Your one job: run ff-pr push, which merges the base in when it conflicts (\`--merge-base\` merges it anyway) and names the files in conflict; resolve them${remergeHint(repo)}, build and run the checks the merge touches, commit, and ff-pr push again. ` +
     `Then call blocked_on with the same prs, the new head, and no merge_on_green: FF Factory re-arms the merge on green with the report it kept. Do not write that report again, and end your turn with only the still-open line.`
   );
 }

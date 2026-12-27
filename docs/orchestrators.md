@@ -2164,6 +2164,20 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
     is admitted at a time; queued rechecks no longer use that place up. (On 2026-12-24 nothing held back was admitted from
     11:03Z to past 13:00Z: each clock started again when the other took over, and any queued recheck used the place up.)
   - *Instant-off switch:* config key `ciOnceGreenFirst` (owner-only, read live): `"on"` (default) or `"off"`, the rules before.
+- **ffu's sorted-list script before a worker's turn (w11720):**
+  - *What it does:* when `ff-pr push` merges the trunk into an ffu branch and git stops on conflicts, it runs the trunk's own
+    `tools/keep_sorted.py --remerge` on each conflicted file before anything is staged (`machine/ffuRemerge.ts`). Nothing left
+    in conflict: the merge is committed and **not pushed**, and the worker compiles, runs the tests and runs `ff-pr push`
+    again. Otherwise the settled files are staged and only the files still in conflict are named. It never runs on a merge
+    that was already under way (it would undo what was resolved by hand), and a trunk without the script changes nothing.
+  - *The wake:* the early, admission and merge-on-green conflict wakes for an ffu pull request name the command.
+  - *Log:* `ffu conflict:` lines in the journal of the portal that runs the project (`server/ffuConflicts.ts`):
+    `route=ff-pr-push … settled=<all|some|none|not-run> places=<before>-><after> merge=<sha> left=<n> files=…` for each
+    conflict, `route=script-merge-pushed … merge=<sha> head=<sha>` when a merge the script settled whole is pushed, and
+    `route=<early|admission|merge-on-green|waited-on> … woke=<requests|nobody>` for each wake. They join on `pr=`; GitHub does
+    not name the conflicted files, so a wake line has none.
+  - *Rollout beside w10812 (keeping ffu main breaks low; plans `ciEarlyConflictFront` at 20):* this one goes live first and is
+    measured for 3 days with that setting unchanged. If the setting moves sooner, count the days before and after it apart.
 - **Clash check before an ffu merge (w11479):**
   - *What it looks for:* a type changed on one side and used in the other side's new code, in the text of the pull request's
     diff and of the trunk's since its green gate run was created (`server/clashCheck.ts`): a new enum variant against 2 or more
