@@ -237,6 +237,8 @@ async function main() {
     /** The 30 minutes a closed worker's folder waits pass, looked at each minute as its own timer does (w11194). */
     waits: async () => {
       await me.lookTempIds?.();
+      // What the other daemon said last is remembered this long; the looks below all come within a moment.
+      await new Promise((r) => setTimeout(r, (shared?.SHARED_ROOT?.READ_MS ?? 0) + 50));
       for (let i = 0; i <= 31; i++) {
         me.noteClosed?.();
         if (i < 31) waited += 60_000;
