@@ -1,10 +1,10 @@
 /** w11022: the repositories whose remote is a folder (w11022LocalRemotes.test.ts, w11022LocalRemoteKinds.test.ts). */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { localWorkWhy, unpushedWorkWhy } from '../cleanup.ts';
 import { NO_CONFIG } from '../testGitConfig.ts';
+import { tmpDir } from '../testTmp.ts';
 
 const REAL = 'Dev <1+dev@users.noreply.github.com>';
 export const git = (cwd: string, ...a: string[]) => {
@@ -16,8 +16,7 @@ export const both = [unpushedWorkWhy, localWorkWhy];
 
 /** A worker's temp folder `s` and a folder beside it for what stays. */
 export function place(t: { after: (fn: () => void) => void }): { root: string; s: string; out: string } {
-  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w11022-')));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const root = fs.realpathSync.native(tmpDir('ffw-w11022-', t));
   const s = path.join(root, 'tmp', 'ffa-0a1b2c3d');
   const out = path.join(root, 'out');
   fs.mkdirSync(s, { recursive: true });

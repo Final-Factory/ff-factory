@@ -136,6 +136,7 @@ server/w11008RareClones.test.ts | server/cleanup.ts | real repositories read by 
 server/w11008RareSubmodules.test.ts | server/cleanup.ts | real repositories read by Git for Windows: a worktree's record by its Windows path, bare repositories, and paths git and node spell differently (w11008)
 server/w11008RareDepths.test.ts | server/cleanup.ts | real repositories read by Git for Windows: a worktree's record by its Windows path, bare repositories, and paths git and node spell differently (w11008)
 server/w11008DamagedClones.test.ts | server/cleanup.ts | real repositories read by Git for Windows: a worktree whose commit or HEAD is damaged, a submodule's git folder, and bare repositories (w11008)
+server/w11008DamagedBare.test.ts | server/cleanup.ts | real repositories read by Git for Windows: a worktree whose commit or HEAD is damaged, a submodule's git folder, and bare repositories (w11008)
 server/w11022LocalRemotes.test.ts | server/cleanup.ts | remotes that are folders, named by a Windows path, a relative one and a file URL, told to lie inside the folder removed or outside it (w11022)
 server/w11022LocalRemoteKinds.test.ts | server/cleanup.ts | remotes that are folders, named by a Windows path, a relative one and a file URL, told to lie inside the folder removed or outside it (w11022)
 server/w11039GitFailsOnce.test.ts | server/cleanup.ts, server/safeGit.ts | Git for Windows failing any one call once, over every place unpushed work can lie (w11039)
