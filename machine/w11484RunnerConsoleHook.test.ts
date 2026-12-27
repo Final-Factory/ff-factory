@@ -5,9 +5,8 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { HOOK_RETRY_MS, HOOK_VAR, RUNNER_CONSOLE_HOOK_CS, RunnerConsoleHook, hookFile, hookLoads, type HookRun } from './runnerConsoleHook.ts';
+import { HOOK_RETRY_MS, HOOK_VAR, REFS, RUNNER_CONSOLE_HOOK_CS, RunnerConsoleHook, hookFile, hookLoads, type HookRun } from './runnerConsoleHook.ts';
 import { defaultCsc } from './csHelper.ts';
-const RETRY_CS = RUNNER_CONSOLE_HOOK_CS.replace('&& NoConsole()) AttachConsole(0xFFFFFFFF);', ') for (int i = 0; i < 200 && NoConsole() && !AttachConsole(0xFFFFFFFF); i++) System.Threading.Thread.Sleep(10);');
 
 const OK = 'Unhandled exception. System.ArgumentOutOfRangeException: at GitHub.Runner.Sdk.ArgUtil.Equal[T]';
 const BAD = "Unhandled exception. System.ArgumentException: Startup hook assembly 'x' failed to load.";
@@ -115,66 +114,26 @@ test('w11484: after a cancel the process has its hidden console again, and witho
   assert.equal(none.code, 2, `without it: no console, so the next program would open a window (${none.code}) ${none.out}`);
   const hook = await run(exe, ['parent', 'hook']);
   assert.equal(hook.code, 1, `with it: the hidden console is back (${hook.code}) ${hook.out}`);
+  // w11709: with several at once a single AttachConsole failed about 1 in 13 times
+  const codes: unknown[] = [];
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    for (let i = 0; i < 20; i++) codes.push((await run(exe, ['parent', 'hook'])).code);
+  }));
+  assert.deepEqual(codes.filter((c) => c !== 1), [], 'the hidden console is back every time on a busy computer');
 });
 
-const PROBE = `using System; using System.Diagnostics; using System.Runtime.InteropServices; using System.Threading;
-static class Probe {
-  [DllImport("kernel32.dll", SetLastError = true)] static extern bool FreeConsole();
-  [DllImport("kernel32.dll", SetLastError = true)] static extern bool AttachConsole(uint pid);
-  [DllImport("kernel32.dll", SetLastError = true)] static extern uint GetConsoleProcessList(uint[] pids, uint count);
-  static string Count() { uint n = GetConsoleProcessList(new uint[1], 1); int e = Marshal.GetLastWin32Error(); return n + (n == 0 ? "/e" + e : ""); }
-  static int Main(string[] a) {
-    if (a[0] == "parent") {
-      var i = new ProcessStartInfo(typeof(Probe).Assembly.Location, "child " + a[1]) { UseShellExecute = false };
-      using (var p = Process.Start(i)) { p.WaitForExit(); return p.ExitCode; }
-    }
-    string s = "start=" + Count();
-    s += " free=" + FreeConsole() + " after=" + Count();
-    var w = Stopwatch.StartNew(); int tries = 0; string errs = "";
-    while (true) {
-      tries++;
-      bool ok = AttachConsole(0xFFFFFFFF); int e = Marshal.GetLastWin32Error();
-      string c = Count();
-      if (ok && c[0] != '0') break;
-      if (tries < 6) errs += " [ok=" + ok + " e=" + e + " count=" + c + "]";
-      if (w.ElapsedMilliseconds > 5000) { errs += " GAVE UP"; break; }
-      Thread.Sleep(1);
-    }
-    System.IO.File.WriteAllText(a[1], "PROBE tries=" + tries + " ms=" + w.ElapsedMilliseconds + " " + s + errs);
-    return tries == 1 ? 0 : 3;
-  }
-}`;
-
-test('w11709 probe: what AttachConsole says when the hidden console does not come back', { skip: process.platform === 'win32' ? false : 'Windows only' }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w11709-cs-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }));
-  fs.writeFileSync(path.join(dir, 'probe.cs'), PROBE);
-  fs.writeFileSync(path.join(dir, 'hook.cs'), RUNNER_CONSOLE_HOOK_CS);
-  fs.writeFileSync(path.join(dir, 'driver.cs'), DRIVER);
-  const run = (cmd: string, args: string[]) =>
-    new Promise<{ code: unknown; out: string }>((done) => execFile(cmd, args, { cwd: dir, windowsHide: true, timeout: 60_000 }, (e, so, se) => done({ code: e ? e.code : 0, out: so + se })));
-  assert.notEqual(RETRY_CS, RUNNER_CONSOLE_HOOK_CS);
-  fs.writeFileSync(path.join(dir, 'retry.cs'), RETRY_CS);
-  let n = 0;
-  for (const [out, ...src] of [['retry.exe', 'driver.cs', 'retry.cs'], ['probe.exe', 'probe.cs'], ['driver.exe', 'driver.cs', 'hook.cs']]) {
-    const b = await run(defaultCsc(), ['/nologo', '/noconfig', '/target:exe', '/r:System.dll', `/out:${out}`, ...src]);
-    assert.equal(b.code, 0, b.out);
-  }
-  for (const wide of [4, 16]) {
-    for (const [name, exe, args, good] of [['probe', 'probe.exe', ['parent'], 0], ['retry', 'retry.exe', ['parent', 'hook'], 1], ['driver', 'driver.exe', ['parent', 'hook'], 1]] as const) {
-      const codes = new Map<string, number>();
-      const until = Date.now() + 10_000;
-      let shown = 0;
-      await Promise.all(Array.from({ length: wide }, async () => {
-        while (Date.now() < until) {
-          const file = path.join(dir, `r${n++}.txt`);
-          const r = await run(path.join(dir, exe), name === 'probe' ? [...args, file] : [...args]);
-          if (fs.existsSync(file)) r.out = fs.readFileSync(file, 'utf8');
-          codes.set(String(r.code), (codes.get(String(r.code)) ?? 0) + 1);
-          if (r.code !== good && shown++ < 12) console.log(`W11709 ${name} x${wide} code=${r.code} ${r.out.trim().slice(0, 600)}`);
-        }
-      }));
-      console.log(`W11709 SUM ${name} x${wide} ${JSON.stringify([...codes])}`);
-    }
-  }
+// PowerShell 7 carries the same .NET libraries as the runner. A library that does not compile against them would leave every
+// runner without it, with only a line in the daemon's log.
+const PWSH = path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'PowerShell', '7');
+const noPwsh = process.platform !== 'win32' ? 'Windows only' : fs.existsSync(path.join(PWSH, `${REFS[0]}.dll`)) ? false : 'no PowerShell 7 here';
+test('w11709: the library compiles against the .NET a runner brings', { skip: noPwsh }, async (t) => {
+  const h = setup(t);
+  for (const r of REFS) fs.copyFileSync(path.join(PWSH, `${r}.dll`), path.join(h.runner, 'bin', `${r}.dll`));
+  const run: HookRun = (cmd, args) =>
+    cmd.endsWith('Runner.PluginHost.exe')
+      ? Promise.resolve({ code: 1, out: OK })
+      : new Promise((done) => execFile(cmd, args, { windowsHide: true, timeout: 60_000 }, (e, so, se) => done({ code: e ? 1 : 0, out: so + se })));
+  const lines: string[] = [];
+  const hook = new RunnerConsoleHook({ root: h.root, log: (l) => lines.push(l), run });
+  assert.deepEqual(await hook.env(h.runner, new Map()), [[HOOK_VAR, hookFile(h.root)]], lines.join('\n'));
 });
