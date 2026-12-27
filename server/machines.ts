@@ -40,7 +40,7 @@ import type { RemoteVoiceStatus } from '../shared/voice.ts';
 import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import type { UsageSample } from '../shared/usageHistory.ts';
 import { AnsweredCalls } from './answeredCalls.ts';
-import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, NOT_RUNNING, RELOCATE_FALLBACK_MINUTES, RELOCATE_PROTOCOL, SANDBOX_PROTOCOL, protocolProblem, relocateProblem, type DaemonLiveView, type DaemonSandbox, type FromDaemon, type LinkUpdateFlags, type SignalPos, type LinkUpdateReport, type ToDaemon } from './machineProtocol.ts';
+import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, NOT_RUNNING, RELOCATE_FALLBACK_MINUTES, RELOCATE_PROTOCOL, SANDBOX_PROTOCOL, STOPPED_BEFORE_START, protocolProblem, relocateProblem, type DaemonLiveView, type DaemonSandbox, type FromDaemon, type LinkUpdateFlags, type SignalPos, type LinkUpdateReport, type ToDaemon } from './machineProtocol.ts';
 import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, THIN_REFUSED, type UpdateBundle, UpdateBundles, UpdateNotReached, UpdateScanTimedOut, unwaitedAnswer, updateRefused } from './machineLink.ts';
 import type { OutsideWatchConfig } from '../machine/outsideWatch.ts';
 import type { PortalPinStatus } from '../machine/portalPin.ts';
@@ -616,6 +616,8 @@ export class RemoteSession implements SessionHandle {
   seenLive = false;
   /** w11146: when the portal last stopped its process on purpose (epoch ms): an update meanwhile did not end it. */
   stoppedAt = 0;
+  /** w11745: stopped on purpose while its start was on its way to its daemon, and sent nothing since. */
+  stoppedStarting = false;
   private readonly link: MachineManager;
 
   constructor(info: SessionInfo, link: MachineManager) {
@@ -630,6 +632,7 @@ export class RemoteSession implements SessionHandle {
   send(text: string, from: 'human' | 'orchestrator' | 'system' = 'human', uuid: string = randomUUID(), images: ImageInput[] = [], requestedBy?: Requester, attachments: DeliveredAttachment[] = []): string {
     if (requestedBy && from !== 'system') this.info.lastRequestedBy = requestedBy;
     this.link.dispatchSend(this, text, from, uuid, images, requestedBy, attachments);
+    this.stoppedStarting = false;
     this.lastFrom = from;
     // A new turn ends what it declared about the last one (w691): it says again if a person is still needed.
     if (this.info.waitingOn) {
@@ -689,6 +692,7 @@ export class RemoteSession implements SessionHandle {
   stop(onPurpose = true) {
     // Not one its connected daemon had already lost: that one ended before this stop.
     if (onPurpose && (this.liveFlag || !this.link.isOnline(this.info.machineId!))) this.stoppedAt = Date.now();
+    if (onPurpose && this.link.isStarting(this)) this.stoppedStarting = true;
     if (onPurpose) this.link.stoppedOnPurpose(this);
     // A worker stopped on purpose (stop_agent, the UI) keeps its sandbox only until the release pass saves and releases
     // it (w656): new work never starts on its branch or its files, and it is placed again when it resumes.
@@ -696,7 +700,7 @@ export class RemoteSession implements SessionHandle {
       this.info.releaseDue = { at: new Date().toISOString(), why: 'it was stopped on purpose' };
       this.link.touch(this);
     }
-    this.link.post(this.info.machineId!, { type: 'stop', sessionId: this.info.id }, false);
+    this.link.post(this.info.machineId!, { type: 'stop', sessionId: this.info.id, ...(onPurpose ? { pending: true } : {}) }, false);
   }
 
   decide(requestId: string, allow: boolean, message?: string) {
@@ -1448,6 +1452,8 @@ export class MachineManager {
   capRefused?: (machineId: string, why: string) => void;
   /** w5942: a start its daemon took went through (its first mid-turn report): its count had room. */
   capStarted?: (machineId: string) => void;
+  /** w11745: a worker stopped on purpose, and sent nothing since, begins a turn: its start was on its way. Set by Agents. */
+  strayBegan?: (sessionId: string) => void;
   /** Why the next drop of a machine's link is expected (a forced redeploy, a daemon restart); false: do not resume. */
   private readonly dropWhy = new Map<string, string | false>();
 
@@ -2884,6 +2890,11 @@ export class MachineManager {
   isStarting(s: SessionHandle) {
     const st = this.starting.get(s.info.id);
     return !!st && Date.now() - st.at < START_COUNT_MS;
+  }
+
+  /** w11745: the messages handed to `s`'s daemon with its start, which no report of it has answered yet. */
+  startSends(s: SessionHandle): UnreportedSend[] {
+    return this.isStarting(s) ? this.unreported.of(s.info.id) : [];
   }
 
   /** w11604: whether a turn sent to `id` has no report from its daemon yet: it may still refuse it. */
@@ -4751,6 +4762,7 @@ export class MachineManager {
         if (reported !== undefined && reported !== s.info.account && this.handedAccounts.get(s.info.id)?.has(reported)) s.info.account = reported;
         // w11194: a turn that began by itself (a background job's notice) after its DONE: that DONE says nothing of it.
         if (s.info.saidDone && run.turnOpenSince && run.turnOpenSince > s.info.saidDone.at) delete s.info.saidDone;
+        const wasMid = isMidTurn(s.info);
         const openTurn = s.info.turnOpenSince;
         // By the results before this message: it may bring that turn's own result, and then the turn was not cut off.
         const cutAt = openTurn && cutOffAt(s.info, openTurn);
@@ -4767,6 +4779,7 @@ export class MachineManager {
         if (msg.live) s.seenLive = true;
         if (msg.live) delete s.info.heldSince;
         this.store.putSession(s.info);
+        if (!wasMid && isMidTurn(s.info) && s.info.stoppedOnPurpose && s.info.kind === 'worker') this.strayBegan?.(s.info.id);
         // w10691: whether or not it was live to the portal: a new host that dies as it starts never reported live.
         if (!msg.live && !this.diedBeforeTaking(id, s) && wasLive) this.hostDied(id, s);
         return;
@@ -4821,6 +4834,25 @@ export class MachineManager {
       case 'failed': {
         const s = this.handle(msg.sessionId);
         if (!s || s.info.machineId !== id) return;
+        // w11745: a start its stop caught on the way, or one its daemon refused after that stop: it is over, neither queued again
+        // nor a failure. A message sent since the stop has its own uuid (and cleared stoppedStarting): it goes on.
+        const caught = msg.error === STOPPED_BEFORE_START;
+        if (caught || (s instanceof RemoteSession && s.stoppedStarting && !s.live && this.starting.has(msg.sessionId))) {
+          const now = this.starting.get(msg.sessionId);
+          if (!caught || !msg.uuid || !now || now.uuid === msg.uuid) {
+            this.starting.delete(msg.sessionId);
+            if (s instanceof RemoteSession) s.stoppedStarting = false;
+            if (!s.live && isMidTurn(s.info)) {
+              s.info.status = 'stopped';
+              delete s.info.statusDetail;
+            }
+          }
+          if (msg.uuid) this.unreported.drop(msg.uuid);
+          this.store.append(s.info.id, { kind: 'system', text: `Stopped before its message reached it, so nothing started on ${id}${caught ? '' : ` (which refused it as well: ${msg.error})`} (w11745).` });
+          console.log(`machine ${id}: ${s.info.id} was stopped before it started${caught ? '' : `; its daemon refused it: ${msg.error}`} (w11745)`);
+          this.store.putSession(s.info);
+          return;
+        }
         // w11735: its process had ended by the time the message came: the record says so, and the message starts it on an account
         // its person's setting allows (dispatchSend asks modelFor for a stopped worker). Before the rest: a start sent since is
         // not what was refused.
