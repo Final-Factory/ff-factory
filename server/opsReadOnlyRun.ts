@@ -47,17 +47,20 @@ const psq = (s: string) => `'${s.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')
 export const MAC_PROFILE = [
   '(version 1)(allow default)(deny file-write*)',
   '(allow file-write* (regex #"^/private/tmp/(sh-thd|zsh)") (regex #"^/private/var/(tmp|folders/.*/T)/(sh-thd|zsh)") (regex #"^/dev/"))',
+  // bash asks whether it may write the folder itself before it makes a here-document's file there.
+  '(allow file-write-data (literal "/private/tmp") (literal "/private/var/tmp") (regex #"^/private/var/folders/[^/]+/[^/]+/T$"))',
   '(allow process-exec* (with no-sandbox) (literal "/bin/ps") (literal "/usr/bin/top") (literal "/bin/launchctl") (literal "/usr/bin/log"))',
 ].join('');
 
 const NO_BWRAP = 'read-only job: this machine has no working bubblewrap, so only the check of the text applied';
 const POSIX_LIMIT = `s=\${SHELL:-/bin/sh}
-if [ -x /usr/bin/sandbox-exec ]; then exec /usr/bin/sandbox-exec -p "$2" "$s" -c "$1"; fi
-set -- "$1" --ro-bind / / --dev /dev --proc /proc --setenv TMPDIR /dev/shm --die-with-parent
-c=$1; shift
-if bwrap "$@" true </dev/null >/dev/null 2>&1; then exec bwrap "$@" "$s" -c "$c"; fi
+p=$2
+if [ -n "$1" ]; then set -- "$s" -c "$1"; else set -- "$s"; fi
+if [ -x /usr/bin/sandbox-exec ]; then exec /usr/bin/sandbox-exec -p "$p" "$@"; fi
+b='--ro-bind / / --dev /dev --proc /proc --setenv TMPDIR /dev/shm --die-with-parent'
+if bwrap $b true </dev/null >/dev/null 2>&1; then exec bwrap $b "$@"; fi
 echo ${shq(NO_BWRAP)} >&2
-exec "$s" -c "$c"`;
+exec "$@"`;
 
 const SFTP_POSIX =
   'for f in /usr/libexec/sftp-server /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server; do [ -x "$f" ] && exec "$f" -R; done; echo "read-only job: no sftp-server on this machine; use ssh and cat" >&2; exit 1';
@@ -118,9 +121,10 @@ if ($?) { exit 0 } else { exit 1 }`;
 /** A command line for the machine's own shell: cmd, or PowerShell where its sshd is set to that. */
 const RUN_LINE = `
 $shell = (Get-ItemProperty 'HKLM:\\SOFTWARE\\OpenSSH' -ErrorAction SilentlyContinue).DefaultShell
-if ($shell -match 'powershell|pwsh' -and !$ffCmdOnly) {${RUN_SCRIPT}
+if ($shell -match 'powershell|pwsh' -and $args[0] -and !$ffCmdOnly) {${RUN_SCRIPT}
 }
-$start = New-Object Diagnostics.ProcessStartInfo "$env:SystemRoot\\System32\\cmd.exe", ('/d /s /c "' + $args[0] + '"')
+$cmd = "$env:SystemRoot\\System32\\cmd.exe"
+$start = if ($args[0]) { New-Object Diagnostics.ProcessStartInfo $cmd, ('/d /s /c "' + $args[0] + '"') } elseif ($shell) { New-Object Diagnostics.ProcessStartInfo $shell } else { New-Object Diagnostics.ProcessStartInfo $cmd, '/d /q' }
 $start.UseShellExecute = $false
 $child = [Diagnostics.Process]::Start($start)
 $child.WaitForExit()

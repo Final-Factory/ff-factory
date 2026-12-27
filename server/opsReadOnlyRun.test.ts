@@ -60,6 +60,7 @@ test('a delete that gets past the check still deletes nothing: every route, insi
         ['cmd inline', `echo ran & del /q ${victim}`],
         ['cmd /c', `cmd /c "echo ran & del /q ${victim}"`],
         ['cmd stdin', 'cmd /q', `echo ran\r\ndel /q ${victim}\r\n`],
+        ['no command', '', `echo ran\r\ndel /q ${victim}\r\n`],
         ['cmd writes', `echo ran & echo x > ${fresh}`],
         ['node -e', `node -e "${js.replace(/`/g, "'").replace('String.raw', '').replace(/\\/g, '\\\\')}"`],
         ['node stdin', 'node -', js],
@@ -140,14 +141,14 @@ test("the machine's system comes from the portal's list, then from the command (
   const state: ReadOnlyState = {
     readOnly: true,
     machines: [
-      { id: 'beast', target: 'rydin@beast.tail1.ts.net', platform: 'win32' },
-      { id: 'm5', target: 'ben@m5', platform: 'darwin' },
+      { id: 'beast', target: 'user@beast.tail1.ts.net', platform: 'win32' },
+      { id: 'm5', target: 'user@m5', platform: 'darwin' },
       { id: 'box', target: 'me@100.64.0.7', platform: 'linux' },
     ],
   };
   assert.equal(osOf(state, 'beast', 'whoami'), 'win32');
-  assert.equal(osOf(state, 'rydin@BEAST', 'whoami'), 'win32');
-  assert.equal(osOf(state, 'ben@m5', 'whoami'), 'darwin');
+  assert.equal(osOf(state, 'user@BEAST', 'whoami'), 'win32');
+  assert.equal(osOf(state, 'user@m5', 'whoami'), 'darwin');
   assert.equal(osOf(state, 'other@100.64.0.7', 'whoami'), 'linux');
   assert.equal(osOf(state, 'new', 'powershell -Command "1"'), 'win32');
   assert.equal(osOf(state, 'new', 'uptime'), undefined);
