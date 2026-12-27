@@ -452,7 +452,7 @@ export interface BlockerFacts {
   /** A pull request's checks: done (none still running, or it merged or closed) and a line saying how. */
   /** w3786: `head`, the commit the gate waits on, when it names one; the reading's `head` is the commit it is of. */
   /** w10890: `queued`: FF Factory's CI queue holds its run back, so nothing runs and no time limit counts. */
-  ci?: (ref: string, head?: string) => { done: boolean; text: string; none?: boolean; head?: string; cancelled?: true; ranLong?: true; queued?: true } | undefined;
+  ci?: (ref: string, head?: string) => { done: boolean; text: string; none?: boolean; head?: string; cancelled?: true; ranLong?: true; queued?: true; said?: string } | undefined;
   /** w10890: why a worker cannot run now (its computer on hold, paused or offline), or undefined when it can. */
   workerAway?: (sessionId: string) => string | undefined;
   /**
@@ -711,9 +711,9 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
         if (c.cancelled && c.ranLong) return { state: 'clear', why: `${c.text} (${b.afterHold.text}). If its log says it hit its time limit, it hung, and that is yours to fix; otherwise re-run its cancelled runs once (if one still shows in progress, wait for it to end first: gh run watch <run>) and block on its CI again` };
         if (c.cancelled && after < CI_RERUN_WAIT_MS) return { state: 'open', why: `${b.afterHold.text}; waiting for ${prLabel(b.ref)}'s cancelled runs to be re-run (its worker is woken to re-run them once if none starts by ${utc(new Date((Date.parse(b.afterHold.at) || at) + CI_RERUN_WAIT_MS).toISOString(), f.now)})` };
         if (c.cancelled) return { state: 'clear', why: `${b.afterHold.text}. ${c.text}, and no run of it started in the ${CI_RERUN_WAIT_MS / 60_000} min since the hold gave this wait back: re-run its cancelled runs once (gh run list --commit <head>, then gh run rerun <run>; if one still shows in progress, wait for it to end first: gh run watch <run>), then block on its CI again. A job that hit its time limit reads cancelled too: if its log says so, it hung, and that is yours to fix first` };
-        return { state: 'clear', why: `${c.text} (${b.afterHold.text})` };
+        return { state: 'clear', why: `${c.text} (${b.afterHold.text})${c.said ?? ''}` };
       }
-      if (c?.done) return { state: 'clear', why: c.text };
+      if (c?.done) return { state: 'clear', why: `${c.text}${c.said ?? ''}` };
       // w10890: held back in FF Factory's own CI queue: no run exists to be late or missing, however long it waits there
       // (nine ffu pull requests lost their place on 2026-12-23, their 6 h spent in the queue and their workers on hold).
       if (c?.queued) return { state: 'open', why: c.text };

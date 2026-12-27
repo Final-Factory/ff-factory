@@ -157,6 +157,7 @@ const KNOWN: Record<string, [number, string]> = {
   'server/ffuSlotsTestKit.ts': [1, 'the ffu-slot tests fixture folders in the test run temp (w8972)'],
   'server/orchestratorsTestKit.ts': [1, 'the orchestrator tests\' data folder (w5826)'],
   'server/w11491PlacedTestKit.ts': [1, 'the light folder tests\' fixture folders in the test run temp (w11491)'],
+  'server/test/closedTemp.fixtures.ts': [1, 'test kit: the folder of the clean-up tests, in the test run\'s temp (w11679)'],
   'server/test/machineDeployWin.fixtures.ts': [1, 'the Windows script tests\' working directory, the test run\'s temp (w11306)'],
   'server/testPorts.ts': [1, 'the portal\'s test ports'],
   'server/testTmp.ts': [1, 'a test\'s own folder, removed when it is done (w6476)'],

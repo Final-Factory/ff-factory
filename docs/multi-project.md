@@ -1027,6 +1027,16 @@ the page used to show a login form for it, a second sign-in that could not work.
     nothing. A sender that waits for an answer gets one. While each daemon has one portal, only a thing labelled as another
     project's can be refused; a project's own daemon logs which types it still gets that the main daemon would refuse, and those
     need another way before a project moves inside. What a light child refuses (`lightChildRefusal`) stays refused in every mode.
+  - **What each portal said** (w11567, `machine/portalFacts.ts`): its lists of workers, check-ins, owners and closed workers, its
+    limits and pool settings, what is not sent to it yet and the tool calls that wait for it are one record per project. A
+    question for the whole computer reads all of them and fails closed: not welcomed until every portal said so, owners not known
+    until every portal sent them, no worker a stranger or removed while any portal lists it. A daemon has one portal today and
+    refuses a second; a step that has not been told which portal it means throws with several.
+  - **One id is one worker** (w11567, `idTaken`): a worker's id is eight characters its portal draws, and its host folder, temp
+    folder, notes and slots go by it alone. So that they need no new names, a start is refused when another portal of the same
+    daemon has a worker of that id (about one pair in four billion); that message fails with words to start a new worker. While
+    the project its host is labelled with has not said its list yet, the portal queues the message again. A worker that moved
+    to another portal, or is in both (`partKnown`), is no clash.
   - **A child that hangs as it starts** (w11614) leaves in its log: `connecting to <url>`; `start: the main loop turns` at once,
     after 10 s and after 60 s, written past the log thread; and the freeze watch thread's own `its thread runs` and, a minute
     on, when the main loop last beat. The missing lines name the part that hung. The parent's "said no hello" report quotes

@@ -34,7 +34,7 @@ test('w10234 freshBeforeMerge: test_suites.txt is not a FULL workspace file, and
     { sha: 'feat_head', parents: [{ sha: 'ancient_main_2_days_ago' }] },
   ];
   const r = firstParentRange(commits);
-  assert.deepEqual(r, { base: 'main_before_green', tip: 'main_tip', count: 2 });
+  assert.deepEqual(r, { base: 'main_before_green', tip: 'main_tip', count: 2, merges: 1 });
 });
 
 test('w10234 ciQueue: trunkFix goes first (ahead of anti-starvation) and never cancels; recheck never cancels', () => {

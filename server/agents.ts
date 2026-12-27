@@ -78,11 +78,13 @@ import type { AppSettings, PrefChange, PrefKind } from '../shared/types.ts';
 import { byTool, changeText, prefChangeOf, prefGuard, sourceText, withPrefChange, type PrefSource } from './prefSource.ts';
 import type { DispatcherAccount, DispatcherFallback } from './tokenSwitch.ts';
 import { PoolHeldError, SUBSCRIPTION_KINDS, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, poolPreferenceOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
+import { mergeHubPrefs, type HubUserPrefsPayload } from './accountBroker.ts';
 import { opsGithub } from './opsGithub.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens, githubVaultOnly } from './githubTokens.ts';
 import { ghRpc } from './ghThrottleHub.ts';
-import { clashCheckOn, clashRpc } from './clashCheck.ts';
+import { clashCheckOn } from './clashCheck.ts';
+import { mergeCheckRpc, staleFilesOn } from './staleFiles.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
 import { CONTEXT_PORTAL_EVENTS, readPortalLogs, readTranscriptTail, realJournal, type PortalLogsDeps, type PortalLogsInput } from './portalLogs.ts';
@@ -119,7 +121,8 @@ import { LIGHT_CAP_FLOOR, lightCapOf } from './lightCap.ts';
 /** What machine_settings changes: the on/off work settings, and the agent limit, a number (w10894). */
 const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING, CI_MEMORY_SETTING] as const;
 type MachineSettingKey = (typeof MACHINE_SETTINGS)[number];
-import { MAIN_CLONE_NO_AGENTS, agentCap, defaultAgentLimit, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
+import { NIGHT_MAX_MS } from '../machine/switchHolds.ts';
+import { MAIN_CLONE_NO_AGENTS, agentCap, defaultAgentLimit, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, UNSURE_ACCOUNT_MS, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
 import { searchTranscripts } from './search.ts';
 import { describeTurnTimings, turnTimings } from './turnTiming.ts';
@@ -1791,10 +1794,13 @@ export class Agents {
         }),
       clashRpc: (info, args) => {
         const work = [...this.workOf(info.id)];
-        return clashRpc(args, {
+        const open = work.filter((w) => WORK_OPEN.includes(w.status));
+        return mergeCheckRpc(args, {
           on: () => clashCheckOn(this.cfg.ciClashCheck),
+          staleOn: () => staleFilesOn(this.cfg.ciStaleFilesCheck),
+          redFix: (repo, pr, headRef) => this.orchestrators.isOwnTrunkFix(open, repo, pr, headRef),
           paused: (repo) => this.orchestrators.ciQueuePaused(repo),
-          request: work.find((w) => WORK_OPEN.includes(w.status))?.id,
+          request: open[0]?.id,
           log: (line) => console.log(line),
         });
       },
@@ -1987,7 +1993,7 @@ export class Agents {
     const job = i.machineId && !this.workOver(i) ? this.machines.busyJobOf(i.machineId, i.id) : undefined;
     if (job) return `its own background job is still at work on ${i.machineId} (${job.pids.length} process(es), ${job.cpuSec} s of CPU a minute: ${job.what})`;
     // w8417: a night runs under its process (its daemon's stats, machine/longRunHold.ts); stopping the process ends it.
-    const night = i.machineId ? this.machines.longRunOf(i.machineId, i.id) : undefined;
+    const night = i.machineId ? this.machines.nightOrUnsure(i.machineId, i.id) : undefined;
     if (night) return `${night} runs under its process (w8417)`;
     if (this.sessions.hasQueued(i.id)) return 'a message to it is queued';
     // w10897: until its daemon reports the turn it still reads idle, and a stop on purpose drops the message for good.
@@ -4953,9 +4959,22 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * stopped for a move to `onto`: the night lives in that process's tree (on Windows its job, which lets nothing break
    * away), and stopping it ended the nights of w6962, w7915, w7932 and w8414. Its message goes to the process it has, on the
    * code and account it started on; the move comes with its first message after the night ends. Logged once per night.
+   * w11689: held too while its machine has not said (Machines.longRunUnsure): a move can wait, a night cannot start over.
    */
-  private nightHolds(i: SessionInfo, onto: string): boolean {
+  private nightHolds(i: SessionInfo, onto: string, unsureMs = NIGHT_MAX_MS): boolean {
     const night = i.machineId ? this.machines.longRunOf(i.machineId, i.id) : undefined;
+    const unsure = !night && i.machineId ? this.machines.longRunUnsure(i.machineId) : undefined;
+    if (unsure && this.machines.longRunUnsureFor(i.machineId!) > unsureMs) {
+      console.warn(`sessions: worker ${i.id} is moved onto ${onto} although a night may run under its process: ${unsure}, for over ${unsureMs / 60_000} min (w11689)`);
+      return false;
+    }
+    if (unsure) {
+      if (this.nightSaid.get(i.id) !== 'unsure') {
+        this.nightSaid.set(i.id, 'unsure');
+        console.warn(`sessions: worker ${i.id} is not moved onto ${onto}: ${unsure}, so a night may run under its process: its message goes to the process it has (w11689)`);
+      }
+      return true;
+    }
     if (!night) {
       this.nightSaid.delete(i.id);
       return false;
@@ -5093,7 +5112,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (i.kind !== 'worker' || !i.machineId || !s.live || i.backgroundTasks || isMidTurn(i)) return undefined;
     const plan = this.modelPlan(i, undefined, { live: true });
     if (!plan) return undefined;
-    if (ask ? this.machines.longRunOf(i.machineId, i.id) : this.nightHolds(i, `${plan.model} (w8703)`)) return undefined;
+    if (ask ? this.machines.nightOrUnsure(i.machineId, i.id) : this.nightHolds(i, `${plan.model} (w8703)`)) return undefined;
     return `its process runs on ${i.model ?? 'another model'} and ${plan.why}, so it restarts on ${plan.model} before this turn (w8703)`;
   }
 
@@ -5198,7 +5217,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         const hand = [...new Set([...[...new Set([...h.held, ...h.paused.keys()])].sort(), ...[...new Set(h.served)].sort()])].flatMap((id) => byId.get(id) ?? []);
         const plan = this.modelPlan(i, hand, { live: this.sessions.sessions.get(i.id)?.live ?? false });
         if (!plan) continue;
-        const wait = isMidTurn(i) ? 'mid-turn: after this turn' : i.backgroundTasks ? 'a background task runs: after it' : this.machines.longRunOf(i.machineId, i.id) ? 'a night runs under it: after it (w8417)' : undefined;
+        const wait = isMidTurn(i) ? 'mid-turn: after this turn' : i.backgroundTasks ? 'a background task runs: after it' : this.machines.longRunOf(i.machineId, i.id) ? 'a night runs under it: after it (w8417)' : this.machines.nightOrUnsure(i.machineId, i.id) ? 'a night may run under it: once its computer says (w11689)' : undefined;
         out.push({ sessionId: i.id, from: i.model ?? 'unknown', to: plan.model, ...(plan.person ? { person: plan.person } : {}), ...(plan.owner ? { owner: plan.owner } : {}), ...(!plan.person && !plan.auto ? { reason: plan.why } : {}), requests: plan.requests, ...(wait ? { wait } : {}) });
       }
     } finally {
@@ -5272,7 +5291,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const why = this.accountMoveWhy(s);
     // w8417: not while a night runs under it. Here and not in accountMoveWhy, which autoCompact also asks (its "about to
     // move" keeps a /compact off a used-up token, w1745), and only between turns, so the log names the move it holds.
-    if (why && why !== OWNER_ONLY_MOVE && s.info.kind === 'worker' && !isMidTurn(s.info) && this.nightHolds(s.info, 'another Claude account (w1076)')) return undefined;
+    if (why && why !== OWNER_ONLY_MOVE && s.info.kind === 'worker' && !isMidTurn(s.info) && this.nightHolds(s.info, 'another Claude account (w1076)', UNSURE_ACCOUNT_MS)) return undefined;
     // w1745: remember the token it leaves, so the start that follows is logged as a switch (server/tokenSwitch.ts).
     if (why) this.accountMoving?.(s.info, why);
     return why;
@@ -5326,8 +5345,39 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w1717: the person's pool setting changed since the process started (to another person's pool, or back to the portal pool).
     const pool = this.poolOf(want);
     const owner = i.account ? this.tokenOwner?.(i.account) : undefined;
+    const back = isMidTurn(i) ? undefined : this.ownAccountBack(i, want, 'workers', i.machineId);
+    if (back) return `${back}, so it restarts there before this turn (w11685)`;
     if (!owner || isSamePerson(owner, pool) || this.tokenServes?.(i.account!, want)) return undefined;
     return `its process runs on ${owner}'s Claude pool and ${want}'s work runs on ${poolWords(pool, want, true)} now (their pool setting), so it restarts there before this turn (w1717)`;
+  }
+
+  /** w11685: the own account `person`'s run would start on now under "Use my own accounts first" (Vault.ownFirstPick), else undefined. */
+  private ownFirstPick(i: SessionInfo, person: string, role: 'workers' | 'orchestrator', machineId: string) {
+    const ctx = vaultContext();
+    return ctx?.vault.ownFirstPick?.(
+      { machineId, role, userId: person, claudeOwner: this.poolOf(person), sessionId: i.id },
+      { usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, reservedFor: ctx.reservedFor, now: ctx.now },
+    );
+  }
+
+  /**
+   * w11685: why a process on somebody else's shared account goes back to one of `person`'s own: their setting is "Use my own
+   * accounts first" and a start would get one of theirs now. The same pick decides, so its restart lands there.
+   */
+  private ownAccountBack(i: SessionInfo, person: string, role: 'workers' | 'orchestrator', machineId: string): string | undefined {
+    if (!i.account?.startsWith('token:') || isSamePerson(this.tokenOwner?.(i.account) ?? '', person)) return undefined;
+    const own = this.ownFirstPick(i, person, role, machineId);
+    return own ? `its process runs on ${this.tokenLabel?.(i.account) ?? 'a shared account'}, and ${person}'s setting is their own accounts first, where ${own.name} has room again` : undefined;
+  }
+
+  /** w11685: `account`'s name, owner and refusal while Claude refuses it (UsageTracker.markRefused), else undefined. */
+  private refusedAccount(account: string): string | undefined {
+    const ctx = vaultContext();
+    if (!account.startsWith('token:')) return undefined;
+    const r = ctx?.usageOf?.((ctx.vault.currentKey?.(account) ?? account).slice('token:'.length))?.refused;
+    if (!r) return undefined;
+    const owner = this.tokenOwner?.(account);
+    return `${this.tokenLabel?.(account) ?? 'a vault token'}${owner ? ` (${owner}'s account)` : ''}, which Claude refuses (${r.why})`;
   }
 
   /** w10804: a Google sign-in that is capped or unhealthy, while another one `person` may use has room. */
@@ -5357,7 +5407,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private replacedMove(i: SessionInfo): string | undefined {
     if (!i.account || !this.tokenReplaced?.(i.account)) return undefined;
     const said = (i.lastResult || i.statusDetail || '').trim();
-    if (!authRefused(said) && !(onGoogle(i.account) && said.length <= 400 && GOOGLE_REFUSED.test(said))) return undefined;
+    if ((i.lastResultOk || !authRefused(said)) && !(onGoogle(i.account) && said.length <= 400 && GOOGLE_REFUSED.test(said))) return undefined;
     return `its process started with an earlier value of its ${onGoogle(i.account) ? 'Google sign-in' : 'Claude token'}, which was refused, so it restarts on the new one before this turn (w11675)`;
   }
 
@@ -5374,21 +5424,32 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w11700: before this message, not up to 30 s later (applyAccountConfig): a turn on the Claude token would be refused.
     const gemini = this.toGemini(i);
     if (gemini) return `its model list picks ${gemini} now, so it restarts there before this message (w11700)`;
+    // w11685: also when no other account has room: no pick gives a refused one, so its next start waits instead of spending
+    // another turn on the same refusal.
+    const refused = this.refusedAccount(i.account);
+    if (refused) return `its process runs on ${refused}, so it restarts on an account it may use, or waits for one, before this message (w11685)`;
     // w11675: a dispatcher on a Google sign-in is not on a Claude pool: dispatcherAccountMove, which knows Claude tokens only,
     // called its account "no longer in the vault" and restarted it before every message.
     if (!owner && i.orchestratorRole === 'dispatcher' && onGoogle(i.account)) {
       if (this.tokenGone?.(i.account)) return `its process runs on ${goneAccount(i.account)}, so it restarts on one it may use before this message (w10805)`;
-      const payer = this.identity.systemPayer().userId;
-      const withdrawn = this.cfg.orchestrator.agySignIn ? undefined : this.googleWithdrawn(i.account, payer, this.dispatcherGooglePool());
-      if (withdrawn) return `${withdrawn}, so it restarts on one it may use before this message (w11700)`;
-      const held = this.cfg.orchestrator.agySignIn ? undefined : this.googleHeld(i.account, payer);
+      const payer = this.cfg.orchestrator.agySignIn ? undefined : this.identity.systemPayer().userId;
+      const withdrawn = payer && this.googleWithdrawn(i.account, payer, this.dispatcherGooglePool());
+      if (withdrawn) return `${withdrawn}, so it restarts on one they may use before this message (w11685)`;
+      const held = payer ? this.googleHeld(i.account, payer) : undefined;
       return held ? `${held} before this message (w10804)` : this.replacedMove(i);
     }
     // w5921: the dispatcher follows its own config (a pinned token, one person's pool, or the payer's), and moves within its
     // pool off a token that is out; index.ts reads the vault for it.
     if (!owner && i.orchestratorRole === 'dispatcher' && this.dispatcherAccountMove) {
       const move = this.dispatcherAccountMove(i.account);
+      // w11685: with no account of its own in its config it follows the system payer's setting, own accounts first included.
+      const payer = dispatcherOwnAccount(this.cfg) ? undefined : this.identity.systemPayer().userId;
+      if (!move && payer) {
+        const back = this.ownAccountBack(i, payer, 'orchestrator', 'portal');
+        return back && `${back}, so it restarts there before this message (w11685)`;
+      }
       if (!move?.out) return move?.why;
+      if (payer && this.ownFirstPick(i, payer, 'orchestrator', 'portal')?.fingerprint === i.account.slice('token:'.length)) return undefined;
       // Off a token that is out: once. Its restart may land on the same token (the pool's pick keeps a sticky capped one when
       // nothing else passes its caps): not moved again for 30 min, so no restart loop (review of #1312).
       const now = Date.now();
@@ -5412,7 +5473,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w1745: its token is out (used up, refused by Claude, or retired) and the pool its work runs on has a token that is not:
     // it restarts there before this message.
     const out = i.orchestratorRole === 'dispatcher' ? undefined : this.orchestratorTokenOut?.(i.account, pool, person);
-    if (out) return `its process runs on ${out}, so it restarts on a token with room in ${poolWords(pool, person)} before this message (w1745)`;
+    // w11685: under own accounts first a start keeps an own account that still has room, whatever a shared one has: no move
+    // that would land on it again.
+    const stays = !!out && this.ownFirstPick(i, person, 'orchestrator', 'portal')?.fingerprint === i.account.slice('token:'.length);
+    if (out && !stays) return `its process runs on ${out}, so it restarts on a token with room in ${poolWords(pool, person)} before this message (w1745)`;
+    const back = owner && this.ownAccountBack(i, person, 'orchestrator', 'portal');
+    if (back) return `${back}, so it restarts there before this message (w11685)`;
     const on = this.tokenOwner?.(i.account);
     if (!on || isSamePerson(on, pool) || this.tokenServes?.(i.account, person)) return undefined;
     return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${poolWords(pool, person, true)} now, so it restarts there before this message (w1717)`;
@@ -5448,10 +5514,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         moved.push(i.id);
         continue;
       }
-      if (onAgy) continue; // its sign-in is config orchestrator.agySignIn's, whose pool settings do not move it
       const dispatcher = i.orchestratorRole === 'dispatcher' && !this.orchestrators.ownerOf(i);
-      const move = dispatcher ? this.dispatcherAccountMove?.(i.account) : undefined;
-      const why = dispatcher ? (move && !move.out ? move.why : undefined) : this.personPoolMove(h);
+      const move = dispatcher && !onAgy ? this.dispatcherAccountMove?.(i.account) : undefined;
+      // On Google (w11685): as coordinatorAgyRun picks its sign-in: config orchestrator.agySignIn's while that applies, else its
+      // person's (the dispatcher's: the system payer's) by their setting.
+      const google = () => {
+        const run = this.coordinatorAgyRun(dispatcher ? undefined : this.orchestrators.ownerOf(i)?.userId);
+        return run.signIn ? undefined : this.googleWithdrawn(i.account!, run.payer, run.poolPref);
+      };
+      const why = onAgy ? google() : dispatcher ? (move && !move.out ? move.why : undefined) : this.personPoolMove(h);
       if (!why) continue;
       const who = dispatcher ? 'the dispatcher' : `orchestrator ${i.id}`;
       console.log(`token move (w5921): ${who} restarts between turns: ${why} (${cause})`);
@@ -5528,14 +5599,38 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const after = this.poolOf(person);
     if (moved) {
       console.log(`pool setting (w1717): ${person}'s account pool is now ${poolText(this.poolChoiceOf(person))} (was ${was}), set by ${sourceText(src)}`);
-      // w5921: their orchestrator (and the dispatcher, when it runs on the payer's pool) moves now, not at its next message.
-      this.applyAccountConfig(`${person}'s pool setting changed`);
-      // w8685: their requests Blocked on the old pool's usage limit are released now (the new pool has room: their workers
-      // start there) or follow the setting to the new pool's limit.
-      this.orchestrators.poolChanged(person);
+      this.poolSettingMoved(person);
     }
     this.onPrefsChanged?.();
     return after;
+  }
+
+  /** What follows a change of `person`'s pool setting, made here or on the main portal (w11685: one path for both). */
+  private poolSettingMoved(person: string) {
+    // w5921: their orchestrator (and the dispatcher, when it runs on the payer's pool) moves now, not at its next message.
+    this.applyAccountConfig(`${person}'s pool setting changed`);
+    // w8685: their requests Blocked on the old pool's usage limit are released now (the new pool has room: their workers
+    // start there) or follow the setting to the new pool's limit.
+    this.orchestrators.poolChanged(person);
+  }
+
+  /**
+   * A cell's copy of its people's preferences from the main portal (PUT /internal/user-prefs, mergeHubPrefs): kept, logged,
+   * and applied exactly as a save on this portal's own Settings page (w11685: a pool change was only stored, so an idle
+   * orchestrator stayed on the old account until a later check). `kept` names each pool setting that stays another here.
+   */
+  takeHubPrefs(prefs: HubUserPrefsPayload): { changed: boolean; kept: string[] } {
+    const { patch, changes, poolPeople, kept } = mergeHubPrefs(this.store.settings, prefs);
+    if (Object.keys(patch).length) this.store.putSettings(patch);
+    if (changes.length) console.log(`w10805: preferences from the hub: ${changes.join('; ')}`);
+    for (const person of poolPeople) {
+      try {
+        this.poolSettingMoved(person);
+      } catch (e) {
+        console.warn(`w11685: ${person}'s new pool setting is stored, but applying it failed: ${(e as Error).message}`);
+      }
+    }
+    return { changed: changes.length > 0, kept };
   }
 
   /** `person`'s pool setting as their Settings page shows it (w11462). */
@@ -5579,8 +5674,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * (server/prefSource.ts prefGuard): their page change stands until they type that they want another. `chatId`: the
    * caller's chat with its person, none for a remote client. The dispatcher's list is any owner's own.
    */
-  private guardPrefs(kinds: readonly PrefKind[], person: string, by: Requester, chatId: string | undefined, words: string | undefined) {
-    const ask = chatId ? this.orchestrators.settingAsk(chatId, words) : {};
+  private guardPrefs(kinds: readonly PrefKind[], person: string, by: Requester, chatId: string | undefined, words: string | undefined, o: { allowRouted?: boolean } = {}) {
+    const ask = chatId ? this.orchestrators.settingAsk(chatId, words, o) : {};
     for (const kind of new Set(kinds)) {
       const p = this.prefNow(kind, person);
       const why = prefGuard({ change: p.change, chosen: p.chosen, acts: ask.acts, quoted: ask.quoted, ownPerson: kind === 'dispatcher' || isSamePerson(person, by.userId), now: Date.now() });
@@ -5975,7 +6070,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (pool.toLowerCase().startsWith('vault:')) return pin(pool.slice(6).trim(), `${payer}'s pool setting`);
     if (!isSpecialPool(pool) && !isSamePerson(pool, payer)) return { pool, named: false };
     // A payer who owns no Claude token (a cell on lent ones): the portal pool is what is shared with them, as their start took.
-    return { pool: payer, named: false, ...(vaultContext()?.vault.hasClaudeFor?.(payer) === false ? { shared: true } : {}) };
+    return { pool: payer, named: false, ...(vaultContext()?.vault.hasClaudeFor?.(payer) === false ? { shared: true, words: `the accounts shared with ${payer}` } : {}) };
   }
 
   /** w11700: the Google pool of the dispatcher with no orchestrator.agySignIn: the system payer's, by their pool setting unless claudeAccounts.dispatcher overrides it. */
@@ -6029,11 +6124,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /** w8996, w9100: whose Google sign-in a coordinator of `owner` runs on: config orchestrator.agySignIn's, else their pool setting's (the dispatcher's: the system payer's). */
-  private coordinatorAgyRun(owner: string | undefined): { signIn?: string | null; payer: string; pool?: string } {
+  private coordinatorAgyRun(owner: string | undefined): { signIn?: string | null; payer: string; poolPref?: string } {
     const signIn = this.coordinatorSignIn(owner);
     if (signIn) return { signIn, payer: this.identity.systemPayer().userId };
-    if (!owner) return { payer: this.identity.systemPayer().userId, pool: this.dispatcherGooglePool() };
-    return { payer: owner, pool: this.poolOf(owner) };
+    if (!owner) return { payer: this.identity.systemPayer().userId, poolPref: this.dispatcherGooglePool() };
+    return { payer: owner, poolPref: this.poolOf(owner) };
   }
 
   /**
@@ -7882,7 +7977,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       canSave: this.machines.canSaveWork(info.machineId!),
       benchHeld: !r && !!sb?.path && benchLockIn(this.machines.statsOf(info.machineId!)?.benchLock, sb.path),
       ...(() => {
-        const night = this.machines.longRunOf(info.machineId!, info.id);
+        const night = this.machines.nightOrUnsure(info.machineId!, info.id);
         // Its name only ("night 2026-12-05 (w8398)"): the step and attempt change through the night, and the stay line with them
         // would log and save the queue again at each step.
         return night ? { longRun: night.split(',')[0] } : {};
@@ -8565,7 +8660,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (info.turns === 0 && !info.sdkSessionId) return { stays: 'it is starting' };
     if (this.roomMoving.has(info.id) || this.handing.has(`${info.machineId}/${sb.id}`)) return { stays: 'it is being moved already' };
     // w8425: before the release of a worker with no request left: a stop ends a night under its process (w8414).
-    const night = this.machines.longRunOf(info.machineId!, info.id);
+    const night = this.machines.nightOrUnsure(info.machineId!, info.id);
     if (night) return { stays: `${night.split(',')[0]} runs under its process (w8425)` };
     const reqs = this.openWorkOf(info);
     const special = reqs.find((w) => w.timedLeg || w.pair);
@@ -8676,7 +8771,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (ex) return ex === 'approved' ? `${info.id} has a person-approved bench turn` : `${info.id} is the nightly`;
     if (this.liveHub?.running(info.id)) return `${info.id}'s Live view is up`;
     // w8425: its sandbox is not reclaimed while a night runs under its process (keepIdle would refuse the stop anyway).
-    const night = this.machines.longRunOf(info.machineId!, info.id);
+    const night = this.machines.nightOrUnsure(info.machineId!, info.id);
     if (night) return `${night.split(',')[0]} runs under ${info.id}'s process (w8425)`;
     const st = this.machines.statsOf(info.machineId!);
     if (sb.path && benchLockIn(st?.benchLock, sb.path)) return 'a timed run from it holds the bench lock';
@@ -9796,7 +9891,7 @@ When you wait ONLY on other requests, PR merges, reports, or deploys, call \`mcp
 You cannot file a request. Send follow-up briefs (staged builds, requested follow-ups) to \`mcp__machine__hand_up_requests\` (one item each); your DONE closes once they are filed or dropped. To wait on one, end with \`wNNN: still open: blocked on the follow-up I handed up\` (resumes on close; read_work shows status). Never write "someone needs to file" instead.
 
 ${project.integration === 'pull-request' ? `## Waiting on CI
-Do not poll CI with \`wake_me\` or \`gh pr checks\`/\`gh run view\`. Commit, then run \`ff-pr push\` (first time with \`--base <branch> --title "<title>" --body-file <file>\`): it merges origin/<base> only on conflict (never merge base just to refresh CI), pushes, opens the PR, verifies the push landed, and prints \`head\` and \`prs\`; on exit 1 fix what it names. Stop your Unity editor if unused (\`mcp__machine__unity\` stop), call \`mcp__machine__blocked_on\` with \`head\`, \`prs: ["ci:<owner/repo>#<n>"]\` and what, and end with \`wNNN: still open: blocked on CI on <PR>\`. FF Factory checks CI every 2 min and resumes you on green or red; then \`ff-pr merge\` merges on green (\`--match-head-commit\`) or names the failed run (\`gh run view <run> --log-failed\`); \`ff-pr status\` reads without merging. Without \`ff-pr\`, use git/gh and verify \`git rev-parse HEAD\` matches \`gh pr view <n> --json headRefOid,mergeable\`. With editor stopped and work pushed, your sandbox takes other work while you wait. A message that your CI is held (the trunk does not build, or an operator's mass merge) means: do not re-run, re-push or merge the base for it, end your turn; you are woken once when it lifts, to run \`ff-pr push --merge-base\`. A CI wait that reads \"held back in FF Factory's CI queue\" waits for a free runner, taken by request priority then age: FF Factory starts it on today's base by itself (a re-run, or the base merged into your branch on GitHub, after which your next \`ff-pr push\` merges that commit in first), so do not re-run or re-push it; end your turn. Only a conflict merging the base wakes you, to resolve it, \`ff-pr push\` and block on CI again (you keep your place). Merging a batch of pull requests for an operator (lothsahn or ben asked for a mass merge): docs/orchestrators.md "Mass merge mode"; your orchestrator turns it on before your first merge and marks it merged after your last.
+Do not poll CI with \`wake_me\` or \`gh pr checks\`/\`gh run view\`. Commit, then run \`ff-pr push\` (first time with \`--base <branch> --title "<title>" --body-file <file>\`): it merges origin/<base> only on conflict (never merge base just to refresh CI), pushes, opens the PR, verifies the push landed, and prints \`head\` and \`prs\`; on exit 1 fix what it names. Stop your Unity editor if unused (\`mcp__machine__unity\` stop), call \`mcp__machine__blocked_on\` with \`head\`, \`prs: ["ci:<owner/repo>#<n>"]\` and what, and end with \`wNNN: still open: blocked on CI on <PR>\`. FF Factory checks CI every 2 min and resumes you on green or red; then \`ff-pr merge\` merges on green (\`--match-head-commit\`) or names the failed run (\`gh run view <run> --log-failed\`); \`ff-pr status\` reads without merging. Without \`ff-pr\`, use git/gh and verify \`git rev-parse HEAD\` matches \`gh pr view <n> --json headRefOid,mergeable\`. With editor stopped and work pushed, your sandbox takes other work while you wait. A message that your CI is held (the trunk does not build, or an operator's mass merge) means: do not re-run, re-push or merge the base for it, end your turn; FF Factory takes it up when it lifts and wakes you if you must act. A CI wait that reads \"held back in FF Factory's CI queue\" waits for a free runner, taken by request priority then age: FF Factory starts it on today's base by itself (a re-run, or the base merged into your branch on GitHub, after which your next \`ff-pr push\` merges that commit in first), so do not re-run or re-push it; end your turn. Only a conflict merging the base wakes you, to resolve it, \`ff-pr push\` and block on CI again (you keep your place). Merging a batch of pull requests for an operator (lothsahn or ben asked for a mass merge): docs/orchestrators.md "Mass merge mode"; your orchestrator turns it on before your first merge and marks it merged after your last.
 ` : ''}
 ## Coming back later
 Plain \`sleep\` and Monitor do NOT resume you after a turn ends. For long waits (import, build, test; CI uses "Waiting on CI" above), call \`mcp__machine__wake_me\` with minutes and a note, then end your turn. Wait in the foreground only in one call of up to 10 minutes (Fewer model calls below); longer than that is a check-in. A check-in over ${RELEASE_AFTER_MS / 60_000} min away releases a clean sandbox (you resume on your branch, possibly in another sandbox on this ${mac}); keep it within ${RELEASE_AFTER_MS / 60_000} min if your editor or run must stay untouched.
@@ -12255,7 +12350,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             const next = off ? null : (minutes ?? 15);
             const before = this.prefNow('heartbeat', who.userId);
             if (before.now === heartbeatText(next)) return `Nothing changed: the heartbeat is already ${before.now}, ${changeText(before.change)}.`;
-            this.guardPrefs(['heartbeat'], who.userId, who, personChat(), words);
+            this.guardPrefs(['heartbeat'], who.userId, who, personChat(), words, { allowRouted: true });
             this.setHeartbeat(who.userId, next, byTool(who, 'set_heartbeat'));
             return `${next ? `Heartbeat every ${next} min while ${who.displayName}'s workers are busy.` : 'Heartbeat off.'} It was ${before.now}, ${changeText(before.change)}.`;
           }),
@@ -12293,7 +12388,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           wrap(async ({ pool, person, words }) => {
             if (ctx.role === 'personal') {
               const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
-              if (caller && !this.personTurn(caller.id, words)) throw new Error(`the pool setting changes only on ${ctx.owner?.displayName ?? 'your person'}'s own words: ${this.personTurnNeed(caller.id, words)}`);
+              if (caller && !this.personTurn(caller.id, words, { allowRouted: true })) throw new Error(`the pool setting changes only on ${ctx.owner?.displayName ?? 'your person'}'s own words: ${this.personTurnNeed(caller.id, words, { allowRouted: true })}`);
             }
             const by = ctx.owner ?? actor();
             // An owner may set another login's (w13): a member with no Claude token of their own gets no orchestrator until an
@@ -12305,7 +12400,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             const to = toolPoolValue(pool, whose);
             const before = this.prefNow('pool', whose);
             if (isSamePerson(this.poolChoiceOf(whose).value, to)) return `Nothing changed: ${before.what} is already ${before.now}, ${changeText(before.change)}.`;
-            this.guardPrefs(['pool'], whose, by, personChat(), words);
+            this.guardPrefs(['pool'], whose, by, personChat(), words, { allowRouted: true });
             this.setPool(whose, to, byTool(by, 'set_pool'));
             const now = this.poolChoiceOf(whose);
             return `${before.what} is now ${poolText(now)}: ${now.meaning}. It was ${before.now}, ${changeText(before.change)}. It applies from each process's next start (${other ? 'their orchestrator' : 'this orchestrator'}'s at the next message after this turn).`;
@@ -12330,7 +12425,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             if (!named.length && model === undefined && gemini_model === undefined) throw new Error('name chat, workers, small_workers, dispatcher, model or gemini_model');
             if (ctx.role === 'personal') {
               const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
-              if (caller && !this.personTurn(caller.id, words)) throw new Error(`the model lists change only on ${ctx.owner?.displayName ?? 'your person'}'s own words: ${this.personTurnNeed(caller.id, words)}`);
+              if (caller && !this.personTurn(caller.id, words, { allowRouted: true })) throw new Error(`the model lists change only on ${ctx.owner?.displayName ?? 'your person'}'s own words: ${this.personTurnNeed(caller.id, words, { allowRouted: true })}`);
             }
             const by = ctx.owner ?? actor();
             const owner = this.identity.get(by.userId)?.role === 'owner';
@@ -12355,7 +12450,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             // A list named as it already is undoes nothing, so it needs no words.
             const asked = new Map(named.map(([k, v]) => [k, normalizeModelTiers(asList(v))] as const));
             const moves = before.filter(({ k, now }) => (model !== undefined && k !== 'dispatcher') || (gemini_model !== undefined && k === 'worker') || now !== listText(asked.get(k) ? { tiers: asked.get(k)!, auto: false } : { ...this.modelList(k, undefined), auto: true }));
-            this.guardPrefs(moves.map((m) => m.k), canon, by, personChat(), words);
+            this.guardPrefs(moves.map((m) => m.k), canon, by, personChat(), words, { allowRouted: true });
             const out: string[] = [];
             if (model !== undefined) out.push(`all lists ${this.setModelPref(who, 'claude', model, from)}`);
             if (gemini_model !== undefined) out.push(`Gemini ${this.setModelPref(who, 'gemini', gemini_model, from)}`);
@@ -13861,14 +13956,16 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           const pathname = a.path.split('?')[0];
           const hit = matchAction(a.method, pathname, this.portalActConsts);
           if (hit.refused) throw new Error(hit.refused);
+          const isAccountSettings = a.method === 'POST' && pathname === '/api/settings';
           if (hit.rule) {
             if (hit.rule.cls === 'own-turn' && (c.turnFrom ?? c.lastFrom) !== 'human') throw new Error(`${hit.rule.what}: only in a turn ${owner.displayName} started with a message of their own; a check-in, a timer or a relayed message is not one`);
-            if (!this.personTurn(c.info.id, a.words)) throw new Error(`${hit.rule.what} is done only on ${owner.displayName}'s own words: ${this.personTurnNeed(c.info.id, a.words)}`);
+            const turnOpt = isAccountSettings ? { allowRouted: true } : {};
+            if (!this.personTurn(c.info.id, a.words, turnOpt)) throw new Error(`${hit.rule.what} is done only on ${owner.displayName}'s own words: ${this.personTurnNeed(c.info.id, a.words, turnOpt)}`);
           }
           // w11462: the Settings page's own route: a choice of the person's own there stands here as it does for set_pool.
-          if (a.method === 'POST' && pathname === '/api/settings') {
+          if (isAccountSettings) {
             if (typeof a.body?.pool === 'string') toolPoolValue(a.body.pool, owner.userId);
-            this.guardPrefs(settingsKinds(a.body ?? {}), owner.userId, owner, c.info.id, a.words);
+            this.guardPrefs(settingsKinds(a.body ?? {}), owner.userId, owner, c.info.id, a.words, { allowRouted: true });
           }
           const r = await this.portalAct(owner.userId, a.method, a.path, a.body);
           if (hit.rule) console.log(`portal_action: ${a.method} ${pathname} for ${owner.userId} by their orchestrator ${c.info.id} -> ${r.status}${a.words ? ` (their words: ${JSON.stringify(a.words.slice(0, 200))})` : ''}`);
@@ -14839,7 +14936,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
    * Whether this orchestrator's current turn is its person's (the dispatcher has none: nobody writes to it), which
    * memory writes need (server/orchestratorMemory.ts): a turn the harness started may be relaying injected text.
    */
-  private personTurn(id: string, words?: string, o: { thisTurn?: boolean } = {}): boolean {
+  private personTurn(id: string, words?: string, o: { thisTurn?: boolean; allowRouted?: boolean } = {}): boolean {
     const h = this.sessions.sessions.get(id);
     // w5507: a turn a relayed message joined (SessionHandle.turnRelayed) is theirs only with their words quoted; w5896: or
     // their earlier words that decided it, quoted (Orchestrators.turnOwnWords).
@@ -14847,7 +14944,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
   }
 
   /** w5896: what would pass a gate reserved for the person's own words in this chat now (Orchestrators.ownWordsNeed). */
-  private personTurnNeed(id: string, words?: string, o: { thisTurn?: boolean } = {}): string {
+  private personTurnNeed(id: string, words?: string, o: { thisTurn?: boolean; allowRouted?: boolean } = {}): string {
     return this.orchestrators.ownWordsNeed(id, words, o) ?? 'their own words';
   }
 

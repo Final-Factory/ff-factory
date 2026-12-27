@@ -37,11 +37,14 @@ import { steamShortIn } from '../shared/capacity.ts';
 import { awayLabels, awayLabelsOf, awayNote, failedNote, isAwayLeg, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, offlineByMachine, type Leg, type Runner as AwayRunner } from '../machine/awayRunners.ts';
 import { mergeTimeProblem } from './mergeOwner.ts';
 import type { GithubStatusRead } from './githubStatus.ts';
+import { checkStaleAtCap, staleHeldLine, type StaleCheckResult } from './staleFiles.ts';
 import { checkClashAtCap, clashFlagLine, clashTypes, type ClashCheckResult } from './clashCheck.ts';
-import { checkPreMergeFreshness, MAX_FRESH_RECHECKS, type FreshCheckResult } from './freshBeforeMerge.ts';
-import { ciQueueScaleMode, isHeldBackText } from './ciQueue.ts';
+import { assessPreMergeFreshness, checkPreMergeFreshness, MAX_FRESH_RECHECKS, type FreshAssessResult, type FreshCheckResult } from './freshBeforeMerge.ts';
+import { ciQueueScaleMode, IN_USE_WAKE_MS, isHeldBackText } from './ciQueue.ts';
 import { repoCi } from './repoCi.ts';
 import { PLACES_SLICE, runSliced, runWhole } from './slices.ts';
+import { fixesState, openFixes, readRedLogs, waitsFixText, type RedLogs } from './redRun.ts';
+import { capLines, notThisPrs, verdictLines } from '../shared/ciVerdict.ts';
 
 const EVERY_MS = 60_000;
 /** How often the workers asleep for an ffu build slot are looked at, apart from the look at GitHub (w10898, slotLook). */
@@ -86,7 +89,12 @@ export const GATE_SLICE_MS = 25;
  * Final-Factory/ffu: the cancelled queued jobs of the 15:53Z clear-out have no runner_name, and their started_at is their
  * created_at, up to 80 min before the cancel).
  */
-export type CiState = { done: boolean; text: string; none?: boolean; green?: true; failed?: string; head?: string; cancelled?: true; ranLong?: true; cancelId?: string; queued?: true; merged?: true };
+export type CiState = { done: boolean; text: string; none?: boolean; green?: true; failed?: string; head?: string; cancelled?: true; ranLong?: true; cancelId?: string; queued?: true; merged?: true; said?: string };
+
+/** w11691: red runs whose logs are read in one look (a few GitHub calls each); the others are read, and wake their workers, a look later. */
+const RED_READS_PER_LOOK = 4;
+/** w11691: how long a red run's log lines are kept, for a wake that did not go through at once. */
+const RED_KEPT_MS = 10 * 60_000;
 
 /** w7945: a cancelled job that ran on a runner this long may have hit its time limit (ranLong). */
 export const CANCEL_RAN_MS = CANCEL_RAN_MIN * 60_000;
@@ -105,7 +113,7 @@ const ownMerge = (g: { kind: string; mergeOnGreen?: { head: string; merging?: { 
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerMoving' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'mergeBegun' | 'sweepKeptCheckIns' | 'noteSlotPause' | 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork'>>;
+    Partial<Pick<Orchestrators, 'mergeBegun' | 'sweepKeptCheckIns' | 'noteSlotPause' | 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork' | 'recordCiCancel' | 'noteOnWork' | 'branchInUse'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -139,6 +147,8 @@ export interface BlockerWatchDeps {
    * waiting on it is for, w868; server/githubTokens.ts). Throws (or answers undefined) when they cannot be read.
    */
   ci?: (ref: string, person?: string, head?: string) => Promise<CiState | undefined>;
+  /** w11691: the logs of a red head's failed jobs (server/redRun.ts); default gh, unless `ci` is injected. */
+  redLogs?: (ref: string, head: string, person?: string) => Promise<RedLogs>;
   /**
    * w7760: GitHub's status page (server/githubStatus.ts GithubStatus.read, cached and timed out there), read only while a
    * ci gate's head has no run: its open Actions or Webhooks incidents hold the "no CI run" wake. Absent or undefined: as before.
@@ -152,10 +162,16 @@ export interface BlockerWatchDeps {
   merge?: (ref: string, head: string, person?: string) => Promise<void>;
   /** w10154: pre-merge freshness check for merge-on-green; default checkPreMergeFreshness on repos with freshBeforeMerge. */
   freshCheck?: (ref: string, head: string, person?: string) => Promise<FreshCheckResult>;
+  /** w11691: the same check without moving the branch, for one whose worker is using it; default gh. */
+  freshAssess?: (ref: string, head: string, person?: string) => Promise<FreshAssessResult>;
   /** w11479: live config ciClashCheck; false: no clash check at the recheck cap. Absent: on. */
   clashCheckOn?: () => boolean;
   /** w11479: the clash check at the recheck cap (server/clashCheck.ts); default checkClashAtCap, unless freshCheck is injected. */
   clashCheck?: (ref: string, head: string, person?: string) => Promise<ClashCheckResult>;
+  /** w11697: live config ciStaleFilesCheck; false: no stale-files check at the recheck cap. Absent: on. */
+  staleFilesOn?: () => boolean;
+  /** w11697: the stale-files check at the recheck cap (server/staleFiles.ts); default checkStaleAtCap, unless freshCheck is injected. */
+  staleCheck?: (ref: string, head: string, person?: string) => Promise<StaleCheckResult>;
   /**
    * w3110: where the default merge finds pr_evidence.py. The portal passes its own checkout (machine/evidenceGate.ts
    * portalPrEvidence): this runs on the portal, which has no plugin cache or FF_SKILLS. Default: findLocalPrEvidence.
@@ -238,6 +254,10 @@ export class BlockerWatch {
   private readonly ranLongSeen = new Map<string, number>();
   /** w1094: requests the sweep has said are still Blocked on finished CI ("<id>@<ref>"), so it says each once. */
   private readonly swept = new Set<string>();
+  /** w11691: what the log of each red run said (its failure lines, and its tests when none is the pull request's), and when it was read. */
+  /** w11691: since when a green merge waits for its worker's turn or unpushed commits, per request and pull request. */
+  private readonly freshInUse = new Map<string, { at: number; head: string }>();
+  private readonly redSeen = new Map<string, { at: number; lines: string[]; tests?: string[] }>();
   /** w829: pull requests whose checks could not be read: since when, why, and when that was last logged. */
   private readonly ciFailing = new Map<string, Failing>();
   private readonly healthSeen = new Map<string, { at: number; state?: PrHealth }>();
@@ -813,6 +833,10 @@ export class BlockerWatch {
         if (isMergedCi(r, hl)) return { done: true, merged: true as const, ...(r?.head ? { head: r.head } : {}) };
         return (hl && (hl.state !== 'open' || hl.conflict)) || (r?.ranLong && !heldCancel(r, g)) ? undefined : r;
       }) ?? []) did.set(id, why);
+      // w11691: a red run says what failed in its worker's wake, or waits asleep for the open fix of tests that are not its own.
+      this.phase = 'red runs';
+      await this.readReds(ci, health);
+      this.phase = 'judge';
       // w1094: what each pull request's checks say now, on its gates, so a gate still open says why in the ledger.
       for (const [key, state] of ci) {
         if (!state) continue;
@@ -1112,7 +1136,8 @@ export class BlockerWatch {
    * `why` (w11156) says why without a further recheck and how many it used, for the one journal line of the merge
    * (logUnchecked), and is absent for a repo without the check.
    * w11479: at the recheck cap a text check of both diffs (server/clashCheck.ts) may still ask for one recheck more, once:
-   * the count then stands above the cap.
+   * the count then stands above the cap. w11697: so may the same source files changed by a trunk 3 or more merges on
+   * (server/staleFiles.ts); the two share that one recheck.
    * Throws on a merge conflict so afterRefusal keeps the report and wakes the worker to resolve it.
    */
   private async checkFreshBeforeMerge(w: WorkItem, g: { ref?: string; head?: string; mergeOnGreen?: { head: string; headRef?: string; rechecks?: number } }): Promise<{ defer: true } | { defer: false; why?: string }> {
@@ -1129,22 +1154,49 @@ export class BlockerWatch {
     if (this.d.orchestrators.isTrunkFixWork?.(w, m[1], Number(m[2]), g.mergeOnGreen.headRef)) return mergeNow('it fixes a red trunk');
     if (!maxRechecks) return mergeNow('automatic rechecks are off (ciFreshRecheckMax 0)');
     const atCap = n >= maxRechecks;
-    if (n > maxRechecks || (atCap && this.d.clashCheckOn?.() === false)) return mergeNow('the recheck cap is reached');
+    if (n > maxRechecks) return mergeNow('the recheck cap is reached');
     const person = this.d.githubPerson?.(w);
     const head = g.mergeOnGreen.head;
     const pr = Number(m[2]);
-    let res: ClashCheckResult;
+    // w11691: this may merge the trunk into the branch, which never moves under its worker: the merge waits for it.
+    const use = this.d.orchestrators.branchInUse?.(g.ref!, head);
+    if (use) {
+      const was = this.freshInUse.get(key);
+      const since = was && sameCommit(was.head, head) ? was.at : undefined;
+      if (since === undefined) {
+        // Nothing to merge in: no branch moves, so nothing waits. Read once, as the wait starts.
+        const fresh = atCap ? undefined : this.d.freshAssess ? await this.d.freshAssess(g.ref!, head, person) : this.d.freshCheck ? undefined : await assessPreMergeFreshness(ghRunner(person, `freshness check of ${g.ref}`), c!, pr, head);
+        if (fresh?.action === 'merge') return mergeNow(fresh.why ?? 'the freshness check found nothing stale');
+        this.freshInUse.set(key, { at: this.now(), head });
+        console.log(`blocker watch: ${w.id}: ${g.ref} is green and stale, and ${use.why}: its merge waits for that`);
+        return { defer: true };
+      }
+      if (this.now() - since < IN_USE_WAKE_MS) return { defer: true };
+      this.freshInUse.delete(key);
+      throw new Error(`not merged: ${use.why}, for an hour now; push them or finish, then merge`);
+    }
+    this.freshInUse.delete(key);
+    let res: ClashCheckResult & StaleCheckResult = { action: 'merge' };
     if (!atCap) res = this.d.freshCheck ? await this.d.freshCheck(g.ref!, head, person) : await checkPreMergeFreshness(ghRunner(person, `freshness check of ${g.ref}`), c!, pr, head);
-    else if (this.d.clashCheck) res = await this.d.clashCheck(g.ref!, head, person);
-    else res = this.d.freshCheck ? { action: 'merge' } : await checkClashAtCap(ghRunner(person, `clash check of ${g.ref}`), c!, pr, head);
+    else {
+      if (this.d.clashCheckOn?.() !== false) {
+        if (this.d.clashCheck) res = await this.d.clashCheck(g.ref!, head, person);
+        else if (!this.d.freshCheck) res = await checkClashAtCap(ghRunner(person, `clash check of ${g.ref}`), c!, pr, head);
+      }
+      if (res.action === 'merge' && !res.clashes?.length && this.d.staleFilesOn?.() !== false) {
+        if (this.d.staleCheck) res = await this.d.staleCheck(g.ref!, head, person);
+        else if (!this.d.freshCheck) res = await checkStaleAtCap(ghRunner(person, `stale files check of ${g.ref}`), c!, pr, head);
+      }
+    }
     if (res.clashes?.length) console.log(clashFlagLine({ route: 'merge-on-green', pr: g.ref!, head, types: clashTypes(res.clashes), request: w.id, detail: res.clashes.map((x) => x.text).join('; ') }));
+    if (res.stale) console.log(staleHeldLine({ route: 'merge-on-green', pr: g.ref!, head, request: w.id, ...res.stale }));
     if (atCap && res.action === 'merge') return mergeNow('the recheck cap is reached');
     if (res.action === 'merge') return mergeNow(res.why ?? 'the freshness check found nothing stale');
     if (res.action === 'conflict') throw new Error(`not merged: Pull request is not mergeable (${res.why})`);
     if (!this.d.orchestrators.moveCiHead) return mergeNow(`stale (${res.why}), but its CI wait cannot be moved to the new head`);
     this.freshRechecks.set(key, n + 1);
     this.d.orchestrators.moveCiHead(g.ref!, g.mergeOnGreen.head, res.newHead, { by: 'fresh-before-merge', recheck: true });
-    console.log(`blocker watch: ${w.id}: ${g.ref} stale before merge (${res.why}); merged trunk -> ${res.newHead.slice(0, 10)} for fast recheck (${n + 1}/${maxRechecks}${atCap ? ', one more for a possible type clash' : ''})`);
+    console.log(`blocker watch: ${w.id}: ${g.ref} stale before merge (${res.why}); merged trunk -> ${res.newHead.slice(0, 10)} for fast recheck (${n + 1}/${maxRechecks}${atCap ? `, one more for ${res.stale ? 'the same source files changed' : 'a possible type clash'}` : ''})`);
     return { defer: true };
   }
 
@@ -1609,6 +1661,109 @@ export class BlockerWatch {
    * A pull request's checks, read at most every CI_EVERY_MS. A read that fails is remembered (ciUnreadable) and logged, the
    * first time and every 30 minutes after (w829: it failed in silence for hours), and so is its recovery.
    */
+  /**
+   * w11691: before a red run wakes its worker: its log is read once, so the wake names what failed (`said`), not only the run.
+   * When every failure is not the pull request's by its gate's own verdicts, and an open request fixes each of those tests,
+   * the worker sleeps on instead (`waitsFix`) until the fixes merge; the CI queue then merges today's trunk in and starts one
+   * run. A failure nobody is fixing is never run again here: it wakes the worker. A log that cannot be read changes nothing.
+   */
+  private async readReds(ci: Map<string, CiState | undefined>, health: ReadonlyMap<string, PrHealth | undefined>): Promise<void> {
+    const read = this.d.redLogs ?? (this.d.ci ? undefined : (ref: string, head: string, person?: string) => readRedLogs(ghRunner(person, `the failed tests of ${ref}`), ref.split('#')[0], head));
+    if (!read) return;
+    const now = this.now();
+    for (const [k, v] of this.redSeen) if (now - v.at > RED_KEPT_MS || !ci.get(k)?.done) this.redSeen.delete(k);
+    const work = this.d.store.work;
+    const gatesAt = (key: string) => [...work.values()].filter((w) => w.status === 'blocked').flatMap((w) => gatesOf(w).filter((g) => g.kind === 'ci' && g.ref && ciKey(g.ref, g.head) === key).map((g) => ({ w, g })));
+    const keys = new Set([...work.values()].filter((w) => w.status === 'blocked').flatMap((w) => gatesOf(w)).filter((g) => g.kind === 'ci' && g.ref).map((g) => ciKey(g.ref!, g.head)));
+    let left = RED_READS_PER_LOOK;
+    const one = async (key: string): Promise<void> => {
+      const r = ci.get(key);
+      let on = gatesAt(key);
+      if (!r || !on.length) return;
+      const ref = on[0].g.ref!;
+      const hl = health.get(ref);
+      const note = (line: string, set: (g: WorkBlocker) => void) => {
+        for (const { w, g } of on) {
+          set(g);
+          this.d.orchestrators.noteOnWork?.(w, line);
+        }
+      };
+      // It runs again (a person's re-run): what it waited for was the old run's failure.
+      if (!r.done && !r.none && on.some(({ g }) => g.waitsFix)) note(`CI on ${ref} runs again: it no longer waits for a fix`, (g) => delete g.waitsFix);
+      if (!r.done || !r.failed || r.cancelled || r.merged || (hl && (hl.state !== 'open' || hl.conflict))) return;
+      const head = hl?.head && sameCommit(hl.head, r.head ?? on[0].g.head) ? hl.head : (r.head ?? on[0].g.head);
+      if (!head) return;
+      const repo = ref.split('#')[0];
+      const held = on.map(({ g }) => g.waitsFix).find((x) => x && sameCommit(x.head, head));
+      let ended = '';
+      if (held) {
+        const s = fixesState(work, repo, held, now);
+        if (s === 'open') {
+          for (const { w, g } of on) if (!g.waitsFix) (g.waitsFix = held), this.d.orchestrators.noteOnWork?.(w, waitsFixText(ref, held));
+          ci.set(key, { done: false, text: waitsFixText(ref, held), queued: true, head });
+          return;
+        }
+        const waited = (g: WorkBlocker) => {
+          delete g.waitsFix;
+          g.fixWaited = [...new Set([...(g.fixWaited ?? []), ...held.tests])];
+        };
+        const ids = held.fixes.map((f) => f.id).join(', ');
+        if (s === 'merged' && this.d.ciQueue && this.d.orchestrators.recordCiCancel) {
+          this.d.orchestrators.recordCiCancel(repo, { ref, head, run: 0, since: on.map(({ g }) => g.at).sort()[0], why: `${ids} merged the fix of the tests it failed on`, moot: true });
+          const text = `${ids} merged the fix CI on ${ref} waited for: FF Factory's CI queue runs it again on today's trunk`;
+          note(text, waited);
+          ci.set(key, { done: false, text, queued: true, head });
+          return;
+        }
+        ended = ` It waited for a fix of ${held.tests.join(', ')}, but ${s === 'merged' ? `FF Factory's CI queue is off, so it does not run it again` : typeof s === 'object' ? s.ended : ''}.`;
+        note(`CI on ${ref} stops waiting for a fix:${ended}`, waited);
+      }
+      let red = this.redSeen.get(key);
+      if (!red) {
+        if (left-- <= 0) {
+          ci.set(key, { done: false, text: `${r.text}; FF Factory reads what failed`, head });
+          return;
+        }
+        red = { at: now, lines: [] };
+        try {
+          const got = await read(ref, head, this.d.githubPerson?.(on[0].w));
+          red.lines = capLines(got.logs.flatMap(verdictLines));
+          const tests = got.logs.map(notThisPrs);
+          if (got.all && tests.length && tests.every((t) => t)) red.tests = [...new Set(tests.flatMap((t) => t!))];
+        } catch (e) {
+          console.warn(`blocker watch: ${ref}: its red run's log could not be read, so its wake names only the run: ${clipLine((e as Error).message, 200)}`);
+        }
+        this.redSeen.set(key, red);
+        // The ledger may have moved while GitHub answered.
+        on = gatesAt(key);
+        if (!on.length) return;
+      }
+      const c = repoCi(repo);
+      const tests = red.tests;
+      if (tests && !ended && c?.lang === 'rust' && c.queue.mode === 'on' && this.d.ciQueue && this.d.orchestrators.recordCiCancel) {
+        const again = on.flatMap(({ g }) => g.fixWaited ?? []).filter((t) => tests.includes(t));
+        const owners = [...work.values()].filter((w) => w.prs?.some((p) => `${p.repo}#${p.number}`.toLowerCase() === ref.toLowerCase()));
+        const fixes = again.length ? undefined : openFixes(work, repo, tests, [...new Set([...on.map((x) => x.w), ...owners])]);
+        if (fixes) {
+          const x = { at: new Date(now).toISOString(), head, tests, fixes };
+          note(waitsFixText(ref, x), (g) => (g.waitsFix = x));
+          ci.set(key, { done: false, text: waitsFixText(ref, x), queued: true, head });
+          return;
+        }
+        if (again.length) ended = ` ${again.join(', ')} failed again after the fix it waited for.`;
+      }
+      if (ended || red.lines.length) ci.set(key, { ...r, said: `${ended}${red.lines.length ? ` Its log says: ${(on.some(({ w }) => gatesOf(w).length > 1) ? red.lines.slice(0, 2).map((l) => clipLine(l, 120)) : red.lines).join(' | ')}` : ''}` });
+    };
+    for (const key of keys) {
+      const r = ci.get(key);
+      // One that throws wakes its worker as before, and stops no other request's look.
+      await one(key).catch((e: unknown) => {
+        console.warn(`blocker watch: ${key}: its red run was not looked into: ${clipLine((e as Error).message, 200)}`);
+        ci.set(key, r);
+      });
+    }
+  }
+
   private async ciOf(ref: string, person?: string, health?: PrHealth, head?: string, fastActive = false): Promise<CiState | undefined> {
     const seen = this.ciSeen.get(ciKey(ref, head));
     const now = this.now();

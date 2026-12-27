@@ -2293,6 +2293,8 @@ test('w5515: every field a daemon report may set is a SessionInfo field the port
   for (const k of portalOwned) assert.equal((DAEMON_RUN_FIELDS as readonly string[]).includes(k), false, `${k} is the portal's`);
   const run = daemonRunState({ id: 'x', kind: 'worker', status: 'idle', costUsd: 1, requestedBy: { userId: 'u', displayName: 'u' } } as unknown as SessionInfo);
   assert.deepEqual(run, { status: 'idle', costUsd: 1 });
+  // w11685: without it a good report that quotes Claude's refusal marks a worker's healthy account refused.
+  assert.deepEqual(daemonRunState({ id: 'x', lastResult: 'r', lastResultOk: true } as unknown as SessionInfo), { lastResult: 'r', lastResultOk: true });
 });
 
 test('w5515: a Mac agent reporting an account the portal never handed it keeps the account the portal recorded', async (t) => {

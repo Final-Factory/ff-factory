@@ -141,6 +141,7 @@ export const SETTABLE_KEYS = [
   'ciFreshRecheckMax',
   // w11479: the text check for a changed type the other side's new code uses, before an ffu merge ("on" unset; "off" disables at once).
   'ciClashCheck',
+  'ciStaleFilesCheck',
   'lightFolderCap',
   'folderSaves',
   'looseAttachments',
@@ -297,7 +298,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['cardReview', 'opsReadOnlyGuard', 'live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'machines.githubVaultOnly', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['cardReview', 'opsReadOnlyGuard', 'live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'machines.githubVaultOnly', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'ciStaleFilesCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -808,6 +809,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'off') return value;
       throw new Error('ciClashCheck is "on" (default: before an ffu merge, a type changed on one side and used in the other side\'s new code costs one more gate run, at most once per pull request on each merge route) or "off" (no such check, at once); null puts back "on" (w11479)');
+    }
+    case 'ciStaleFilesCheck': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'off') return value;
+      throw new Error('ciStaleFilesCheck is "on" (default: before an ffu merge, a main that took 3 or more merges since the green gate and changed 2 or more of the same source files costs one more gate run, at most once per pull request on each merge route) or "off" (no such check, at once); null puts back "on" (w11697)');
     }
     case 'folderSaves': {
       if (value === undefined || value === null) return undefined;
@@ -1482,6 +1488,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'ciEarlyConflictFront') cfg.ciEarlyConflictFront = v as 'off' | 'on' | number | undefined;
   else if (key === 'ciFreshRecheckMax') cfg.ciFreshRecheckMax = v as number | undefined;
   else if (key === 'ciClashCheck') cfg.ciClashCheck = v as 'off' | 'on' | undefined;
+  else if (key === 'ciStaleFilesCheck') cfg.ciStaleFilesCheck = v as 'off' | 'on' | undefined;
   else if (key === 'privacyGuards') {
     if (v === undefined) delete cfg.privacyGuards;
     else cfg.privacyGuards = v as boolean;

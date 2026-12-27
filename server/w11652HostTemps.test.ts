@@ -14,6 +14,7 @@ import { Auth } from './auth.ts';
 import type { Config } from './config.ts';
 import { HostWorkerTemps } from './hostWorkerTemps.ts';
 import { MachineManager } from './machines.ts';
+import type { ProcPlace } from './procPlaces.ts';
 import { removeTree } from './renameAway.ts';
 import { SessionManager, type SessionHandle } from './sessions.ts';
 import { cleanupPass } from './staleOutput.ts';
@@ -22,6 +23,7 @@ import { bus, Store } from './store.ts';
 const MIN = 60_000;
 const A = '04aee803';
 const B = '9f5a37ab';
+const CACHE = path.join('node-compile-cache', 'a');
 const iso = (min: number) => new Date(Date.now() + min * MIN).toISOString();
 
 const made: string[] = [];
@@ -32,14 +34,18 @@ const tmp = (name: string) => {
   return d;
 };
 
-/** An ffa-<id> folder last written in `min` minutes ago. */
+/** An ffa-<id> folder last written in `min` minutes ago, with only what a program makes again, so that nothing but what a test adds keeps it. */
 function folderIn(temp: string, id: string, min = 600): string {
   const dir = path.join(temp, `ffa-${id}`);
-  fs.mkdirSync(dir);
-  fs.writeFileSync(path.join(dir, 'notes.txt'), 'x');
-  const when = new Date(Date.now() - min * MIN);
-  for (const p of [path.join(dir, 'notes.txt'), dir]) fs.utimesSync(p, when, when);
+  fs.mkdirSync(path.dirname(path.join(dir, CACHE)), { recursive: true });
+  fs.writeFileSync(path.join(dir, CACHE), 'x');
+  age(dir, min);
   return dir;
+}
+function age(dir: string, min = 600) {
+  const when = new Date(Date.now() - min * MIN);
+  for (const f of fs.readdirSync(dir, { recursive: true, encoding: 'utf8' })) fs.utimesSync(path.join(dir, f), when, when);
+  fs.utimesSync(dir, when, when);
 }
 
 const worker = (id: string, more: Partial<SessionInfo> = {}) => ({ id, kind: 'worker', title: 'w', status: 'stopped', permissionMode: 'default', createdAt: iso(-900), lastActivityAt: iso(-600), turns: 1, costUsd: 0, pendingPermissions: [], ...more }) as unknown as SessionInfo;
@@ -63,8 +69,9 @@ function place(t: TestContext) {
     await store.saved();
   });
   for (const id of [A, B]) store.putSession(worker(id));
+  const programs = { procs: [] as { cmd: string }[], places: [] as ProcPlace[] | undefined };
   let now = Date.now();
-  const start = () => new HostWorkerTemps({ roots: [temp, temp2], file: path.join(data, 'removed-worker-temps.json'), notClosed: (ids, removed) => machines.notClosed(ids, removed), log: (l) => void logs.push(l), now: () => now });
+  const start = () => new HostWorkerTemps({ roots: [temp, temp2], file: path.join(data, 'removed-worker-temps.json'), notClosed: (ids, removed) => machines.notClosed(ids, removed), saidDone: (id, removed) => machines.saidDone(id, removed), procs: async () => programs.procs, places: async () => programs.places, log: (l) => void logs.push(l), now: () => now });
   let temps: HostWorkerTemps;
   const guard = (): CleanupGuard => ({ keep: [], inUse: temps.waitingDirs(), home: root });
   temps = start();
@@ -76,6 +83,7 @@ function place(t: TestContext) {
     temp2,
     data,
     logs,
+    programs,
     guard,
     temps: () => temps,
     restart: () => void (temps = start()),
@@ -150,7 +158,7 @@ for (const [what, on, why] of waits) {
         return p.temps().busyNow(it);
       });
       assert.equal(asked, when);
-      assert.equal(fs.readFileSync(path.join(dir, 'notes.txt'), 'utf8'), 'x');
+      assert.equal(fs.readFileSync(path.join(dir, CACHE), 'utf8'), 'x');
       assert.deepEqual(r.removed.map((x) => x.path), [other]);
     });
   }
@@ -230,15 +238,126 @@ test('w11652: a removed session\'s folder with a commit on no remote stays', asy
   git('init', '-q');
   git('remote', 'add', 'origin', 'https://github.com/x/y.git');
   git('-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', 'commit', '-q', '--allow-empty', '-m', 'only here');
-  const old = new Date(Date.now() - 600 * MIN);
-  for (const f of fs.readdirSync(dir, { recursive: true, encoding: 'utf8' })) fs.utimesSync(path.join(dir, f), old, old);
-  fs.utimesSync(dir, old, old);
+  age(dir);
   remove(p, A);
   await p.pass(31);
-  assert.equal(await p.temps().busyNow(item(dir)), undefined, 'only its repository keeps it');
+  assert.match((await p.temps().busyNow(item(dir))) ?? '', /git repo with work that may be nowhere else/);
   assert.deepEqual((await p.clean()).removed, []);
   assert.equal(fs.existsSync(path.join(dir, '.git', 'HEAD')), true);
 });
+
+/** A clone in worker folder `dir`, with everything pushed; it ignores secret/. */
+function clone(p: Place, dir: string): string {
+  const root = path.dirname(p.temp);
+  const git = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'init.defaultBranch=main', '-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com', ...a], { cwd, stdio: 'ignore' });
+  const origin = path.join(root, 'origin.git');
+  if (!fs.existsSync(origin)) {
+    git(root, 'init', '-q', '--bare', origin);
+    const seed = path.join(root, 'seed');
+    git(root, 'clone', '-q', origin, seed);
+    fs.writeFileSync(path.join(seed, '.gitignore'), 'secret/\n');
+    git(seed, 'add', '.');
+    git(seed, 'commit', '-qm', 'x');
+    git(seed, 'push', '-q', 'origin', 'HEAD:main');
+  }
+  git(dir, 'clone', '-q', `file://${origin}`, 'clone');
+  return path.join(dir, 'clone');
+}
+const put = (file: string) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'x');
+};
+
+const WEEKS = 30 * 24 * 60;
+
+// What only this folder holds, or not, for a stopped worker and for one the portal removed.
+const holds: [string, (p: Place, dir: string) => void, RegExp | undefined][] = [
+  ['a loose file', (_, dir) => put(path.join(dir, 'notes.txt')), /files in no git repository \(notes\.txt\)/],
+  ['a loose file beside a clean clone', (p, dir) => (clone(p, dir), put(path.join(dir, 'out', 'notes.txt'))), /files in no git repository/],
+  ['a file git ignores', (p, dir) => put(path.join(clone(p, dir), 'secret', 'key')), /ignore.*in clone/],
+  ['a file not committed', (p, dir) => put(path.join(clone(p, dir), 'new.txt')), /git repo with work/],
+  ['a clean clone', (p, dir) => void clone(p, dir), undefined],
+  ['only caches', () => undefined, undefined],
+];
+for (const gone of [false, true]) {
+  for (const [what, make, why] of holds) {
+    test(`w11686: ${gone ? "a removed session's" : "a closed worker's"} folder with ${what} ${why ? 'stays' : 'goes'}`, async (t) => {
+      const p = place(t);
+      const dir = p.folder(A);
+      make(p, dir);
+      age(dir, WEEKS); // the pass plans a folder with a clone in it by its rule for old entries only (temp-old)
+      if (gone) remove(p, A);
+      await p.pass(31);
+      const r = await p.clean();
+      assert.deepEqual(r.removed.map((x) => x.path), why ? [] : [dir]);
+      assert.equal(fs.existsSync(path.join(dir, CACHE)), !!why);
+      if (why) assert.match((await p.temps().busyNow(item(dir))) ?? '', why);
+    });
+  }
+
+  for (const when of [2, 3]) {
+    test(`w11686: a file written into ${gone ? "a removed session's" : "a closed worker's"} folder before question ${when} keeps it, with an old date too`, async (t) => {
+      const p = place(t);
+      const dir = p.folder(A);
+      clone(p, dir);
+      age(dir);
+      if (gone) remove(p, A);
+      await p.pass(31);
+      let asked = 0;
+      const r = await runCleanup([item(dir)], p.guard(), async (it) => {
+        if (++asked === when) {
+          const at = it.movedTo ?? it.path;
+          assert.equal(!!it.movedTo, when === 3);
+          put(path.join(at, 'late.txt'));
+          age(at);
+        }
+        return p.temps().busyNow(it);
+      });
+      assert.equal(asked, when);
+      assert.deepEqual(r.removed, []);
+      assert.match(r.failed[0]?.why ?? '', /written lately/);
+      assert.equal(fs.readFileSync(path.join(dir, 'late.txt'), 'utf8'), 'x', 'under its own name');
+    });
+  }
+}
+
+test('w11686: a program in the folder keeps it, and so does a list of programs that cannot be read', async (t) => {
+  const p = place(t);
+  const dir = p.folder(A);
+  await p.pass(31);
+  p.programs.procs = [{ cmd: `node ${path.join(dir, 'x.mjs')}` }];
+  assert.match((await p.temps().busyNow(item(dir))) ?? '', /a program works in it: node/);
+  p.programs.procs = [];
+  p.programs.places = [{ pid: 7, cwd: dir }];
+  assert.match((await p.temps().busyNow(item(dir))) ?? '', /process 7, working in/);
+  p.programs.places = undefined;
+  assert.deepEqual((await p.clean()).removed, []);
+  p.programs.places = [];
+  assert.deepEqual((await p.clean()).removed.map((x) => x.path), [dir]);
+});
+
+for (const gone of [false, true]) {
+  test(`w11686: a worker that said DONE itself loses loose files as before (w11194)${gone ? ', removed and over a restart too' : ''}`, async (t) => {
+    const p = place(t);
+    const dir = p.folder(A);
+    put(path.join(dir, 'notes.txt'));
+    age(dir);
+    const at = iso(-60);
+    p.store.putWork(request('done', { done: { [A]: { at } } } as unknown as Partial<WorkItem>));
+    p.store.putSession(worker(A, { eraseTold: true, saidDone: { at, on: ['w9001'] } }));
+    assert.equal(p.machines.saidDone(A), true);
+    if (gone) {
+      remove(p, A);
+      p.restart();
+    }
+    await p.pass(31);
+    // Its request reopened and closed by a person: no DONE of its own stands for it any more.
+    p.store.putWork(request('done'));
+    assert.match((await p.temps().busyNow(item(dir))) ?? '', /files in no git repository/);
+    p.store.putWork(request('done', { done: { [A]: { at } } } as unknown as Partial<WorkItem>));
+    assert.deepEqual((await p.clean()).removed.map((x) => x.path), [dir]);
+  });
+}
 
 test('w11652: a delete cut off before its session was removed is finished by a pass', async (t) => {
   const p = place(t);
@@ -300,6 +419,7 @@ test('w11652: the portal\'s own pass asks it, and it looks every half minute', (
   assert.match(src, /await hostTemps\.look\(\);\s+const guard = hostCleanupGuard\(\);/);
   assert.match(src, /setInterval\(\(\) => void hostTemps\.look\(\).*, 30_000\)\.unref\(\);/);
   assert.match(src, /busyNow: hostTemps\.busyNow,/);
+  assert.match(src, /saidDone: \(id, removed\) => machines\.saidDone\(id, removed\),\s+procs: .*\.procs\(\),\s+places: \(\) => procPlaces\(\),/);
   assert.match(src, /\.\.\.hostTemps\.waitingDirs\(\)\]/);
 });
 
@@ -338,6 +458,6 @@ test('w11652: the real server keeps the temp folder of a session it removes, for
   const res = await fetch(`${url}/api/sessions/${A}`, { method: 'DELETE', headers: { origin: url, cookie } });
   assert.equal(res.status, 200, await res.text());
   await new Promise((r) => setTimeout(r, 1000));
-  assert.equal(fs.existsSync(path.join(dir, 'notes.txt')), true, 'not removed at once');
+  assert.equal(fs.existsSync(path.join(dir, CACHE)), true, 'not removed at once');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dirs.data!, 'removed-worker-temps.json'), 'utf8')), { [A]: { createdAt: made0.createdAt } });
 });

@@ -50,7 +50,7 @@ import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
-import { CELL_AGENTS_CALL, cellAgentLines, cellAgentRows } from './cellAgents.ts';
+import { CELL_AGENTS_CALL, cellAgentLines, cellAgentRows, cellCardReview } from './cellAgents.ts';
 import { TEST_HISTORY_CALL, cellTestHistoryAnswer, hubTestHistoryQuery, type TestHistoryQuery } from './testHistoryCell.ts';
 import { LOCAL_RUN_BODY_MAX, LOCAL_RUN_CALL, cellLocalRunAnswer, dropOldMoveBackup, moveLocalRuns, noteLocalRunStart, recordLocalRun, sendLocalRun, type LocalRunAsk, type LocalRunsDeps } from './testHistoryLocal.ts';
 import { TestHistory, FFU_REPO, repoNamed, queryTestHistory, recentPrGateTestFailures, recentTestPasses, trunkRunTestFailures, type QueryArgs } from './testHistory.ts';
@@ -60,6 +60,7 @@ import { CiMetricsCollector } from './ciMetricsCollect.ts';
 import { CiMetricsDailyJob } from './ciMetricsDaily.ts';
 import { ciFreshRecheckMaxOf } from './freshBeforeMerge.ts';
 import { clashCheckOn } from './clashCheck.ts';
+import { staleFilesOn } from './staleFiles.ts';
 import { GateTuningJob } from './gateTuning.ts';
 import { runWaitsMigration } from './waitsMigration.ts';
 import { moveOne, runPortalLedgerMigration } from './w8945PortalLedger.ts';
@@ -123,7 +124,7 @@ import { portalGitAccess } from './portalGit.ts';
 import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
 import { ModelSwitches } from './modelSwitch.ts';
 import { agentsOnLine, autoWorkerModel } from './workerModel.ts';
-import { TokenSwitch, dispatcherMove, dispatcherRoom, dispatcherRoomFrom, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
+import { TokenSwitch, endedTurn, dispatcherMove, dispatcherRoom, dispatcherRoomFrom, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
 import { accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
 import { dataSizes } from './dataSizes.ts';
 import { logMemory } from './memoryLog.ts';
@@ -162,6 +163,8 @@ import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { fileWrites } from './writeLane.ts';
 import { checkoutPinMode } from './checkoutPin.ts';
 import { HostWorkerTemps } from './hostWorkerTemps.ts';
+import { procPlaces } from './procPlaces.ts';
+import { realDeps as realUnityDeps } from '../machine/unity.ts';
 import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, staleOutputSettings, hostSceneArchives, type StalePlace } from './staleOutput.ts';
 import { TASK_NAME, checkElevation } from './elevation.ts';
 import { Drainer, clearPendingRestart, describeUncleanStop, isBusy, mayRecoverUnclean, parseRestartRequest, readAlive, survivesRestart, systemdSupervised, takePendingRestart, takeResumeFile, writeAlive, writePendingRestart, writeResumeFile, writeUpdateWanted, type RestartRequest } from './restart.ts';
@@ -199,7 +202,6 @@ import {
   HubOccupancyTracker,
   checkHubAccountState,
   checkUserPrefsBody,
-  mergeHubPrefs,
   type HubAccountStatePayload,
   type HubUserPrefsPayload,
 } from './accountBroker.ts';
@@ -1895,6 +1897,9 @@ const hostTemps = new HostWorkerTemps({
   roots: [os.tmpdir(), cleanupEnv.tmp],
   file: path.join(cfg.dataDir, 'removed-worker-temps.json'),
   notClosed: (ids, removed) => machines.notClosed(ids, removed),
+  saidDone: (id, removed) => machines.saidDone(id, removed),
+  procs: () => realUnityDeps(process.platform === 'win32' || process.platform === 'linux' ? process.platform : 'darwin').procs(),
+  places: () => procPlaces(),
   log: (line) => console.log(line),
 });
 bus.on('event', hostTemps.heard);
@@ -2228,6 +2233,7 @@ const blockerWatch = new BlockerWatch({
   scaleMode: () => cfg.ciQueueScale,
   freshRecheckMax: () => ciFreshRecheckMaxOf(cfg.ciFreshRecheckMax),
   clashCheckOn: () => clashCheckOn(cfg.ciClashCheck),
+  staleFilesOn: () => staleFilesOn(cfg.ciStaleFilesCheck),
   portalSha: () => appVersion().sha,
   daemonSha: (id) => agents.daemonSha?.(id),
   // w2474: online once its daemon has said hello on this link, not when the socket opens: the hello lifts the waits of
@@ -4975,20 +4981,10 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         userPrefs: (body) => {
           const prefs = checkUserPrefsBody(body);
           if (typeof prefs === 'string') return { status: 400, body: { error: prefs } };
-          const { patch, changes, poolChanged } = mergeHubPrefs(store.settings, prefs);
-          if (Object.keys(patch).length) store.putSettings(patch);
-          if (changes.length) {
-            console.log(`w10805: preferences from the hub: ${changes.join('; ')}`);
-            broadcast({ type: 'settings', settings: store.settings });
-          }
-          if (poolChanged) {
-            try {
-              agents.orchestrators.poolChanged(undefined, { quiet: true });
-            } catch {
-              // best effort
-            }
-          }
-          return { status: 200, body: { ok: true, changed: changes.length > 0 } };
+          // w11685: applied as a save on this portal's own Settings page is; `kept` goes back for the hub's log.
+          const { changed, kept } = agents.takeHubPrefs(prefs);
+          if (changed) broadcast({ type: 'settings', settings: store.settings });
+          return { status: 200, body: { ok: true, changed, kept } };
         },
         // w8913 S4: the hub's machine census (server/machineCensus.ts).
         // w8936 (shared/projectAsk.ts): a question from a person's orchestrator at the hub, for the same person's own
@@ -5036,6 +5032,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         agentAccounts: () => ({
           status: 200,
           body: {
+            cardReview: cellCardReview(cfg.cardReview),
             agents: cellAgentRows({
               sessions: () => store.nonStoppedSessions.values(),
               keyNow: () => vault.keyNow(),
@@ -6703,7 +6700,7 @@ function dispatcherMoveWhy(on: string): { why: string; out: boolean } | undefine
   const c = dispatcherAccountCfg();
   const from = c.pinned ? { room: false, atStop: false } : dispatcherRoomFrom(dispatcherTokens(c).map(tokenView), dispatcherMeters, account);
   const pools = c.shared ? [[c.pool, dispatcherTokens(c).map(tokenView)] as const] : poolViews();
-  return dispatcherMove(c, pools, account, { label: tokenLabel(account), owner: agents.tokenOwner?.(account), serves: c.shared && agents.tokenServes?.(account, c.pool), ...from });
+  return dispatcherMove(c, pools, account, { label: tokenLabel(account), owner: agents.tokenOwner?.(account), serves: c.shared ? agents.tokenServes?.(account, c.pool) : undefined, ...from });
 }
 agents.dispatcherAccountMove = dispatcherMoveWhy;
 agents.tokenLabel = tokenLabel;
@@ -6746,7 +6743,7 @@ const tokenSwitch = new TokenSwitch({
   },
   resume: (s, text) => {
     try {
-      if (s.kind === 'standing' && s.standingId) agents.standing.runNow(s.standingId, 'manual', text);
+      if (s.kind === 'standing' && s.standingId) agents.standing.rerun(s.standingId, text, s.requestedBy);
       else void sessions.send(s.id, text, 'system');
     } catch (e) {
       console.warn(`token switch (w1745): could not resume ${s.kind} ${s.id}: ${(e as Error).message}`);
@@ -6773,6 +6770,8 @@ const tokenSwitch = new TokenSwitch({
     if (newly) cellAccountEvents?.record({ kind: 'markRefused', key: account, ...(label ? { label } : {}), refusal: r });
     return newly;
   },
+  ownerOf: (account) => agents.tokenOwner?.(account),
+  say: (s, line) => store.append(s.id, { kind: 'system', text: line }),
   tellOwner: (account, line) => {
     const owner = agents.tokenOwner?.(account);
     const to = owner ? identity.list().filter((u) => u.userId.toLowerCase() === owner.toLowerCase()) : [];
@@ -6913,10 +6912,10 @@ if (!isDryRun) {
   sessions.events.on('rateLimit', (s: { info: SessionInfo }, info: RateLimitInfo) => tokenSwitch.rateLimit(s.info, info));
   // A machine's session reports its last result beside the turn's end: read it a moment later, from the store.
   sessions.events.on('turnEnd', (s: { info: SessionInfo }) => {
-    const id = s.info.id;
+    const { id, account, requestedBy, lastResult, lastResultOk } = s.info;
     setTimeout(() => {
       const info = store.sessions.get(id);
-      if (info) tokenSwitch.turnEnded(info);
+      if (info) tokenSwitch.turnEnded(endedTurn({ account, requestedBy, lastResult, lastResultOk }, info));
     }, 3_000).unref();
   });
   bus.on('event', (e: ServerEvent) => {

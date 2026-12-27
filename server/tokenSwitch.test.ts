@@ -15,7 +15,7 @@ import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { UsageTracker, withOut } from './usage.ts';
 import { authRefused } from './ledgerRules.ts';
 import { poolLabel } from './tokenPool.ts';
-import { TokenSwitch, dispatcherMove, dispatcherRoom, dispatcherRoomFrom, dispatcherWait, orchestratorOut, refusedWindow, type DispatcherAccount, type TokenSwitchDeps } from './tokenSwitch.ts';
+import { TokenSwitch, endedTurn, dispatcherMove, dispatcherRoom, dispatcherRoomFrom, dispatcherWait, orchestratorOut, refusedWindow, type DispatcherAccount, type TokenSwitchDeps } from './tokenSwitch.ts';
 import type { Config } from './config.ts';
 import type { PlanUsage, SessionInfo, UserInfo } from '../shared/types.ts';
 
@@ -130,6 +130,7 @@ function world(t: { after: (fn: () => void | Promise<void>) => void }) {
   const held: { id: string; ref: string; what: string }[] = [];
   const notes: string[] = [];
   const told: { owner?: string; line: string }[] = [];
+  const said: string[] = [];
   const deps: TokenSwitchDeps = {
     label,
     meters: (account) => usage.usageOf(account),
@@ -155,6 +156,7 @@ function world(t: { after: (fn: () => void | Promise<void>) => void }) {
     // w8924, as server/index.ts wires them.
     markRefused: (account, r, l) => usage.markRefused(account, r, l),
     tellOwner: (account, line) => told.push({ owner: ownerOf(account), line }),
+    say: (_s, line) => said.push(line),
   };
   const sw = new TokenSwitch(deps);
   agents.accountMoving = (i, why) => sw.moving(i, why);
@@ -176,7 +178,7 @@ function world(t: { after: (fn: () => void | Promise<void>) => void }) {
   deps.serves = (s) => (s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher' ? !!s.account && !!agents.dispatcherAccountMove?.(s.account) : dispatcherServes(s));
   deps.dispatcherWait = () => dispatcherWait(dispatcherCfg.now, [...pools()].find(([p]) => p === dispatcherCfg.now.pool)?.[1].map((x) => ({ label: `${x.entry.name} …${x.entry.last4}`, until: x.view.until ? Date.parse(x.view.until) : undefined })) ?? [], Date.now());
   const pin = (token: string) => ({ pinned: { name: label(key(token))!.split(' ')[0], key: key(token), label: label(key(token)) }, pool: '', named: false });
-  return { dir, cfg, store, sessions, agents, usage, meter, sw, deps, add, runEnv, resumed, held, notes, logs, poolSetting, views, label, dispatcherCfg, pin, told, pools };
+  return { dir, cfg, store, sessions, agents, usage, meter, sw, deps, add, runEnv, resumed, held, notes, logs, poolSetting, views, label, dispatcherCfg, pin, told, said, pools };
 }
 
 const worker = (id: string, account: string, over: Partial<SessionInfo> = {}): SessionInfo =>
@@ -720,6 +722,11 @@ test('w8924: authRefused knows auth and entitlement refusals, never a rate or us
     'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}',
     'API Error: 403 {"type":"error","error":{"type":"permission_error","message":"Your organization has been disabled."}}',
     'Your subscription has been cancelled.',
+    // w11685: Claude Code's wording for an ended plan or a late payment (2026-12-27), and its error code.
+    "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly)",
+    'Claude Code can\u2019t use your Claude subscription, usually because your plan has ended',
+    'API Error: 403 {"type":"error","error":{"type":"oauth_org_not_allowed","message":"OAuth authentication is not allowed for this organization."}}',
+    'oauth_org_not_allowed',
     'Failed to authenticate. API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}',
   ])
     assert.ok(authRefused(line), line);
@@ -734,6 +741,11 @@ test('w8924: authRefused knows auth and entitlement refusals, never a rate or us
     `${ORG_DISABLED}\n${'more of a long report '.repeat(30)}`,
   ])
     assert.ok(!authRefused(line), line);
+});
+
+test('w11685: the refusal codes as the API and the CLI word them', () => {
+  for (const line of ['Failed to authenticate. API Error: 401 Invalid bearer token', 'Failed to authenticate: OAuth token revoked. Set CLAUDE_CODE_OAUTH_TOKEN', 'Failed to authenticate: oauth_org_not_allowed', 'API Error: 400 {"error":{"type":"invalid_request_error","message":"oauth_org_not_allowed"}}']) assert.equal(authRefused(line), true, line);
+  assert.equal(authRefused('API Error: 400 {"error":{"type":"invalid_request_error","message":"prompt is too long"}}'), false);
 });
 
 test('w8924: a turn ending on an auth refusal marks the token unusable with the reason, for every job, across a restart', (t) => {
@@ -776,7 +788,7 @@ test('w8924: the refused turn runs again on the next token of the pool, in the s
   w.sw.turnEnded(h.info);
   assert.equal(w.resumed.length, 1);
   assert.match(w.resumed[0].text, /^\[token refused\] Your last turn did not run: Claude refused vault token vault-ben-1 …\w{4} \("Your organization has disabled/);
-  assert.match(w.resumed[0].text, /Do now what the message before this one asked, from its start/);
+  assert.match(w.resumed[0].text, ASKS_ALL);
   assert.equal(h.stops, 1, 'its process on the refused token stops first');
   assert.equal(h.sent.length, 0, 'the turn does not run on the refused token again');
   const env = w.runEnv('w-a', 'ben');
@@ -805,7 +817,7 @@ test('w8924: the refused state shows in system_status and on the vault page', (t
   w.sw.turnEnded(h.info);
   const status = w.sw.statusLines(w.usage.outsNow(), () => ['worker w-a'], w.usage.refusedNow()).join('\n');
   assert.match(status, /Token refused \(w8924\): vault-ben-1 …\w{4}: Claude refuses it since \d{4}-\d\d-\d\d \d\d:\d\dZ: "Your organization has disabled Claude subscription access/);
-  assert.match(status, /Unusable for every job until an owner clears the mark/);
+  assert.match(status, /Unusable for every job until Claude answers it again .*an owner clears the mark/);
   assert.match(status, /Still on it: worker w-a/);
   // The vault page and the pool lines read the pool's label and line (index.ts vaultClaudeStates, system_status's pool lines).
   const list = [...w.pools().values()].flat();
@@ -816,6 +828,40 @@ test('w8924: the refused state shows in system_status and on the vault page', (t
   assert.equal(b1.priority, false, 'never the priority token');
   assert.equal(poolLabel(b2.view, b2.priority), 'pool:ok priority');
   for (const line of [status, b1.view.shown, ...w.logs]) assert.ok(!line.includes(B1) && !line.includes(fingerprintOf(B1)), 'no token or key');
+});
+
+const ASKS_ALL = /Do now what every message you have not answered asked: each one since your last answer that did not end in Claude's refusal .*in the order they came/;
+
+test('w11703: two messages both refused are asked again by one re-run, once the account moves', (t) => {
+  const w = world(t);
+  w.meter(B1, reading(5, 10));
+  w.meter(B2, reading(30, 40));
+  const h = w.add(worker('w-a', key(B1), { lastResult: ORG_DISABLED, turns: 1 }));
+  // The second message was already on its way: it has started the next turn when the first one's end is read.
+  w.sw.turnEnded({ ...h.info, status: 'running' });
+  assert.equal(w.resumed.length, 0, 'not while the second is running');
+  w.sw.turnEnded(h.info);
+  assert.equal(w.resumed.length, 1);
+  assert.match(w.resumed[0].text, ASKS_ALL);
+  w.runEnv('w-a', 'ben');
+  assert.equal(w.sessions.drain(), 1);
+  assert.equal(h.sent.length, 1, 'one re-run reaches the new process');
+  assert.match(h.sent[0], ASKS_ALL);
+  assert.equal(w.sessions.drain(), 0);
+});
+
+test('w11703: two refused turns of a waiting orchestrator queue one re-run that asks for both', (t) => {
+  const w = world(t);
+  w.meter(B1, reading(5, 10));
+  w.meter(B2, reading(10, 100));
+  const h = w.add({ ...worker('o-ben', key(B1), { lastResult: ORG_DISABLED }), kind: 'orchestrator', orchestratorRole: 'personal', machineId: undefined } as SessionInfo);
+  w.sw.turnEnded(h.info);
+  w.sw.turnEnded(h.info);
+  assert.equal(w.resumed.length, 1, 'the second refusal queues no second re-run');
+  assert.match(w.resumed[0].text, /It waited until .*\(w11685\)/);
+  assert.match(w.resumed[0].text, ASKS_ALL);
+  assert.match(w.said[0] ?? '', /Every message not yet answered is kept and runs again then/);
+  assert.equal(w.said.length, 1);
 });
 
 test("w8924: the token's owner's orchestrator is told once, however many turns the token refuses", (t) => {
@@ -875,4 +921,56 @@ test("w11700: the dispatcher's token lookup: a held token is room off a used-up,
   const move = (on: string) => dispatcherMove(c, [['ben', list]], on, { owner: 'ben', ...dispatcherRoomFrom(list, meters(), on) });
   assert.equal(move('token:a')?.out, true);
   assert.equal(move('token:b'), undefined);
+});
+
+test("w11685: the dispatcher on the system payer's setting stays on any account that setting allows", () => {
+  const c: DispatcherAccount = { pool: 'own-first', named: false, words: "ben's own accounts first" };
+  const on = { label: 'a …1111', owner: 'ben', room: true };
+  assert.equal(dispatcherMove(c, [], 'token:a', { ...on, serves: true }), undefined, 'no restart before every message');
+  assert.equal(dispatcherMove({ pool: 'ben', named: false }, [], 'token:a', { ...on, owner: 'lothsahn', serves: true }), undefined, 'an account shared with everyone');
+  assert.match(dispatcherMove(c, [], 'token:a', { ...on, owner: 'lothsahn', serves: false })!.why, /names ben's own accounts first now/);
+  const view = (key: string, state: string) => ({ key, label: key, state, why: state });
+  assert.equal(dispatcherMove(c, [['own-first', [view('token:a', 'exhausted'), view('token:b', 'ok')]]], 'token:a', { ...on, serves: true })!.out, true, 'off a used-up one, within the setting');
+  assert.match(dispatcherWait(c, [], Date.now()), /every token of ben's own accounts first/);
+});
+
+test("w11685: a turn that ended well and only quotes Claude's refusal marks nothing", (t) => {
+  const w = world(t);
+  const line = 'Your organization has disabled Claude subscription access for Claude Code';
+  w.add(worker('w-a', key(B1)));
+  w.sw.turnEnded(worker('w-a', key(B1), { lastResult: line, lastResultOk: true }));
+  assert.equal(w.usage.refusedOf(key(B1)), undefined);
+  w.sw.turnEnded(worker('w-a', key(B1), { lastResult: line, lastResultOk: false }));
+  assert.ok(w.usage.refusedOf(key(B1)));
+});
+
+test("w11685: another person's run that starts just after a refusal is neither marked nor given the refused run", (t) => {
+  const w = world(t);
+  const ann = { userId: 'ann', displayName: 'Ann' };
+  const bo = { userId: 'bo', displayName: 'Bo' };
+  const line = 'Your organization has disabled Claude subscription access for Claude Code';
+  // Bo's run took the session, on Bo's account, before the turn's end was read; the last result is still that of Ann's.
+  const now = { ...worker('st-1', key(B2)), kind: 'standing' as const, standingId: 'a1', status: 'running' as const, requestedBy: bo, lastResult: line, lastResultOk: false };
+  w.add(now);
+  const ended = endedTurn({ account: key(B1), requestedBy: ann, lastResult: line, lastResultOk: false }, now);
+  assert.deepEqual([ended.account, ended.requestedBy, ended.status], [key(B1), ann, 'idle']);
+  w.sw.turnEnded(ended);
+  assert.ok(w.usage.refusedOf(key(B1)));
+  assert.equal(w.usage.refusedOf(key(B2)), undefined);
+  assert.equal(now.requestedBy, bo, "the session's own record is untouched");
+  assert.equal(endedTurn({ account: key(B1), requestedBy: bo }, now).status, 'running', 'the same person: the run goes on');
+});
+
+test('w11685: a turn that ended well is not blamed for the refusal of the process that started just after it', (t) => {
+  const line = 'Your organization has disabled Claude subscription access for Claude Code';
+  for (const kind of ['standing', 'worker', 'orchestrator'] as const) {
+    const w = world(t);
+    const now = { ...worker('x-1', key(B2)), kind, lastResult: line, lastResultOk: false };
+    w.add(now);
+    w.sw.turnEnded(endedTurn({ account: key(B1), requestedBy: now.requestedBy, lastResult: 'All done.', lastResultOk: true }, now));
+    assert.equal(w.usage.refusedOf(key(B1)), undefined, kind);
+    // The same account: a machine's result that comes a moment after the turn's end is read.
+    w.sw.turnEnded(endedTurn({ account: key(B2), requestedBy: now.requestedBy }, now));
+    assert.ok(w.usage.refusedOf(key(B2)), kind);
+  }
 });

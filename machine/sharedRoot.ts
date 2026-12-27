@@ -23,6 +23,10 @@ export const SHARED_ROOT = {
   MAX_AGE_MS: 90_000,
   /** w11573: a word dated further ahead than this is not taken for a new one: the computer's clock was set back since. */
   AHEAD_MS: 5000,
+  /** w11679: a delete in a worker's temp folder goes by no word older than two writes: one missed write may be a slow disk, two are not. */
+  DELETE_AGE_MS: 30_000,
+  /** How long that delete waits for the read of the other's file. */
+  DELETE_READ_MS: 10_000,
   /** How long one read of the other's file answers for. */
   READ_MS: 1000,
   /** w10397: how often the daemon reads the other's file (and the light folders) off its loop, and how long one such read answers for. */
@@ -385,6 +389,34 @@ export class SharedRootPeers {
   /** Read the files off the loop, for the views until the next one. Never throws. */
   refresh(): Promise<void> {
     return (this.reading ??= this.readSoon().finally(() => (this.reading = undefined)));
+  }
+
+  /**
+   * w11679: before a delete: the files read anew, by a read that began now, and why what they say cannot be gone by, or undefined.
+   * The views that follow are of this read.
+   */
+  async readForDelete(): Promise<string | undefined> {
+    if (!this.peers().length) return undefined;
+    this.reread();
+    const read = this.readSoon();
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<'late'>((r) => (timer = setTimeout(() => r('late'), SHARED_ROOT.DELETE_READ_MS)));
+    const got = await Promise.race([read, late]).finally(() => clearTimeout(timer));
+    return got === 'late' ? "the other daemon's word on this root could not be read in time" : this.tooOld();
+  }
+
+  /** The same for a caller that cannot wait: the files are read here. */
+  readForDeleteNow(): string | undefined {
+    if (!this.peers().length) return undefined;
+    this.reread();
+    return this.tooOld();
+  }
+
+  private tooOld(): string | undefined {
+    const v = this.view();
+    if (!v) return undefined;
+    if (v.unknown) return v.unknown;
+    return v.at !== undefined && this.now() - v.at > SHARED_ROOT.DELETE_AGE_MS ? `the other daemon on this root last said what it holds ${Math.round((this.now() - v.at) / 1000)} s ago` : undefined;
   }
 
   private async readSoon(): Promise<void> {

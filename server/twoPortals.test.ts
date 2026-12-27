@@ -57,11 +57,13 @@ async function keepers(r: Rig, sides: Side[] = ['hub', 'cell']): Promise<Folder[
   for (const make of [add, addClone]) make('a worker no portal here knows', path.join(r.root, 'tmp', `ffa-5c0ff${String(++strangers).padStart(3, '0')}`));
   return all;
 }
+/** A cache: a loose file would keep the folder of a worker that said no DONE (w11679). */
+const FILE = 'node-compile-cache/a';
 /** A finished worker of `side`, with nothing unsaved: its own portal's clean-up removes this one, so the pass did look. */
 async function finished(r: Rig, side: Side): Promise<Worker> {
   const w = await r.worker(side);
   await until('its turn over', () => r.info(w).turns === 1);
-  r.files(w.temp, { 'scratch.txt': 'x' });
+  r.files(w.temp, { [FILE]: 'x' });
   await r.finish(w);
   return w;
 }
@@ -83,10 +85,10 @@ computer('clean-up keeps the other portal\'s workers\' folders', { limit: 60 }, 
       const one = await r.oneCleaner();
       const cleaner = one ? 'hub' : side;
       const did = await r.cleanup(cleaner);
-      const why = has(mine.temp, 'scratch.txt') ? `; ${mine.id} stayed: ${JSON.stringify(await r.op(cleaner, 'whyKept'))} ${JSON.stringify(did)}`.slice(0, 4000) : '';
+      const why = has(mine.temp, FILE) ? `; ${mine.id} stayed: ${JSON.stringify(await r.op(cleaner, 'whyKept'))} ${JSON.stringify(did)}`.slice(0, 4000) : '';
       // With one cleaner for both portals, a finished worker's folder of either is its to remove.
-      assertKept([...keep, ...(one ? [] : [{ what: `${SAY[other[side]]} finished worker's, which its own portal cleans`, dir: theirs.temp, files: ['scratch.txt'] }])]);
-      assert.ok(!has(mine.temp, 'scratch.txt'), `its own finished worker's folder went: the pass did look at these folders${why}`);
+      assertKept([...keep, ...(one ? [] : [{ what: `${SAY[other[side]]} finished worker's, which its own portal cleans`, dir: theirs.temp, files: [FILE] }])]);
+      assert.ok(!has(mine.temp, FILE), `its own finished worker's folder went: the pass did look at these folders${why}`);
     });
     await sub(`${SAY[side]} clean-up keeps its own finished worker's uncommitted and untracked work`, async () => {
       const w = await finished(r, side);

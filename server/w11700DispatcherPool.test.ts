@@ -88,7 +88,7 @@ function legal(t: { after: (fn: () => void) => void }, o: { dispatcher?: string;
   const move = (name: string) => {
     const account = keyOf(name);
     const c = agents.dispatcherAccount();
-    return dispatcherMove(c, [], account, { serves: agents.tokenServes?.(account, c.pool), label: name, owner: vault.accountEntry(account)?.owner, room: false });
+    return dispatcherMove(c, [], account, { serves: c.shared ? agents.tokenServes?.(account, c.pool) : undefined, label: name, owner: vault.accountEntry(account)?.owner, room: false });
   };
   const keyOf = (name: string) => `${name.includes('gemini') ? 'agy' : 'token'}:${[...nameOf].find(([, n]) => n === name)![0]}`;
   agents.tokenUnusable = (a) => (refused.has(nameOf.get(a.split(':')[1])!) ? 'refused' : undefined);
