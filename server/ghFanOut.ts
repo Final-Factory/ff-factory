@@ -63,25 +63,60 @@ const SHELL_LIKE = /\.(?:sh|ps1|rb|pl)$/i;
 /**
  * Whether a program may run a file it is given: it reads its arguments and starts code other than a named reader (`git`, `rg`).
  * One that names a way to start programs, but shows no start this knows, may.
- * `texts`: the program and the modules it imports. Each is judged alone, so a start this knows in one hides none in another.
+ * `texts`: the program and the modules it imports. A start this knows in one hides none in another.
  */
 export function mayRunItsArguments(texts: readonly string[], shellLike = false): boolean {
-  return texts.some((t) => TAKES_ARGS.test(t)) && (shellLike || texts.some(startsCode));
+  if (!texts.some((t) => TAKES_ARGS.test(t))) return false;
+  if (shellLike || texts.some((t) => LOADS_CODE.test(t))) return true;
+  const starters = texts.filter((t) => STARTER.test(t));
+  return starters.some((t) => !startsOf(t).length) || (starters.length > 0 && texts.some(startsOther));
 }
 
-function startsCode(text: string): boolean {
-  if (LOADS_CODE.test(text)) return true;
-  if (!STARTER.test(text)) return false;
-  const starts = [...text.matchAll(STARTS)];
-  return !starts.length || starts.some((m) => !(m[1] && READS.test(nameOf(m[1]))) || /[;&|]/.test(m[2] ?? '') || INTO_INTERPRETER.test(text.slice(m.index, m.index + 400)));
+const startsOf = (text: string) => [...text.matchAll(STARTS)];
+/** A start of code other than a named reader; the module that names the starter may be another one (a helper's own `run`). */
+const startsOther = (text: string): boolean =>
+  startsOf(text).some((m) => !(m[1] && READS.test(nameOf(m[1]))) || /[;&|]/.test(m[2] ?? '') || INTO_INTERPRETER.test(text.slice(m.index, m.index + 400)));
+
+/** Where the awk string that opens at `i` closes: its quote or the end of the program. */
+function awkStringEnd(p: string, i: number): number {
+  for (i++; i < p.length && p[i] !== '"'; i++) if (p[i] === '\\') i++;
+  return i;
 }
 
 /** What an awk program hands a shell: all of a `system(…)`, whose parts awk joins, and its strings when it pipes to or from a command. */
 function awkStarts(program: string): string[] {
   const plain = (t: string) => t.replace(/\\?["'`,[\]()]/g, ' ');
-  const calls = [...program.matchAll(/\bsystem\s*\(((?:"(?:\\.|[^"\\]){0,2000}"|\([^()]*\)|[^()])*)/g)].map((m) => plain(m[1]));
-  const pipes = /(?<!\|)\|&?\s*(?:getline\b|\\?")/.test(program);
-  return pipes ? [...calls, ...[...program.matchAll(/"((?:\\.|[^"\\]){0,2000})"/g)].map((m) => plain(m[1]))] : calls;
+  const out: string[] = [];
+  const call = /\bsystem\s*\(/g;
+  for (let m = call.exec(program); m; m = call.exec(program)) {
+    let i = call.lastIndex;
+    for (let depth = 1; i < program.length; i++) {
+      if (program[i] === '"') i = awkStringEnd(program, i);
+      else if (program[i] === '(') depth++;
+      else if (program[i] === ')' && !--depth) break;
+    }
+    out.push(plain(program.slice(call.lastIndex, i)));
+    call.lastIndex = i;
+  }
+  const into: string[] = [];
+  let read = 0;
+  for (const m of program.matchAll(/(?<!\|)\|&?\s*\\?"/g)) {
+    const quote = m.index + m[0].length - 1;
+    if (quote < read) continue; // inside the string read last
+    read = awkStringEnd(program, quote);
+    into.push(program.slice(quote + 1, read));
+  }
+  if (!into.length && !/\|&?\s*getline\b/.test(program)) return out;
+  out.push(...into.map(plain));
+  // A file's name alone is data (`$1 == "a.ts"`), unless it is the command itself or a shell reads what is printed.
+  const shell = into.some((c) => /^\s*(?:\S*\/)?(?:ba|z|da|k)?sh\b/.test(c));
+  for (let i = program.indexOf('"'); i >= 0; i = program.indexOf('"', i + 1)) {
+    const end = awkStringEnd(program, i);
+    const text = program.slice(i + 1, end);
+    if (shell || /\S\s+\S/.test(text) || /^\s*\|&?\s*getline\b/.test(program.slice(end + 1, end + 40))) out.push(plain(text));
+    i = end;
+  }
+  return out;
 }
 
 const MAX_MODULES = 20;
@@ -90,7 +125,7 @@ const MAX_LOOKUPS = 400;
 function modulesOf(text: string, dir: string, python: boolean): string[] {
   if (!python) return [...text.matchAll(/(?:\bfrom|\bimport|\brequire\s*\()\s*["'](\.{1,2}\/[^"'\n]+)["']/g)].flatMap((m) => (SCRIPT.test(m[1]) ? [m[1]] : ['.js', '.ts', '.mjs', '.cjs', '/index.js', '/index.ts'].map((e) => m[1] + e))).map((f) => dir + f);
   const names: string[] = [];
-  for (const m of text.matchAll(/(?:^|;)[ \t]*(?:from[ \t]+([\w.]+)[ \t]+import[ \t]+\(?([\w, \t]*)|import[ \t]+([\w., \t]+))/gm)) {
+  for (const m of text.matchAll(/(?:^|[;:])[ \t]*(?:from[ \t]+([\w.]+)[ \t]+import[ \t]+\(?([\w, \t]*)|import[ \t]+([\w., \t]+))/gm)) {
     const listed = (m[2] ?? m[3]).split(',').map((n) => n.trim().split(/\s/)[0]).filter(Boolean).slice(0, MAX_LOOKUPS);
     const from = m[1]?.replace(/^\.+/, '');
     if (from === undefined) names.push(...listed);
