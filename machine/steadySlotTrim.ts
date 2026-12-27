@@ -78,6 +78,8 @@ const gb = (b: number) => `${(b / 1024 ** 3).toFixed(1)} GB`;
 export class SteadySlotTrim {
   private ticking = false;
   private nextAt = 0;
+  /** After a trim for a start (`startShort`) found nothing: only that reason waits, never a take the disk refuses meanwhile. */
+  private startNextAt = 0;
   private said = '';
   private d: SteadySlotTrimDeps;
   constructor(d: SteadySlotTrimDeps) {
@@ -109,8 +111,9 @@ export class SteadySlotTrim {
       }
       const asks = state.waiters?.filter((w) => w.disk) ?? [];
       const waiter = asks.find((w) => now() - (Date.parse(w.seen) || 0) < STEADY_TRIM_ASK_MS) ?? (asks.length && (await this.d.short()) ? asks[0] : undefined);
-      const released = state.slots.some((s) => !s.holder);
-      const why = waiter ? `the disk refused the take of worker ${waiter.session}` : this.d.low() ? 'the disk is low' : released ? await this.d.startShort() : undefined;
+      const asked = waiter ? `the disk refused the take of worker ${waiter.session}` : this.d.low() ? 'the disk is low' : undefined;
+      const forStart = !asked && now() >= this.startNextAt && state.slots.some((s) => !s.holder);
+      const why = asked ?? (forStart ? await this.d.startShort() : undefined);
       if (!why) return undefined;
       const freed = state.slots.filter((s) => !s.holder && s.freedContended);
       if (freed.length) this.once(`ffu slot trim (w11648): ${freed.map((s) => `${s.id}: kept though ${why}: freed from ${s.freedFrom ?? 'a worker'}, which may still build there`).join('; ')}`);
@@ -125,7 +128,9 @@ export class SteadySlotTrim {
         for (const r of run.removed) this.d.log(`ffu slot trim (w11648): ${s.id}: ${gb(r.bytes)} removed, because ${why}: ${r.why}`);
         if (run.failed.length) this.once(`ffu slot trim (w11648): ${s.id}: ${run.removed.length ? 'the rest is kept' : 'kept'}: ${run.failed.map((f) => f.why).join('; ')}`);
       }
-      this.nextAt = now() + (out.removed.length || out.failed.length ? STEADY_TRIM_EVERY_MS : STEADY_TRIM_IDLE_MS);
+      const idle = !out.removed.length && !out.failed.length;
+      if (idle && forStart) this.startNextAt = now() + STEADY_TRIM_IDLE_MS;
+      else this.nextAt = now() + (idle ? STEADY_TRIM_IDLE_MS : STEADY_TRIM_EVERY_MS);
       if (out.removed.length) {
         this.said = '';
         this.d.record({ at: new Date(now()).toISOString(), trigger: 'steady-slot-trim', why, removed: out.removed.length, freedBytes: out.bytes, removedAll: out.removed, failed: out.failed.length, failedAll: out.failed });

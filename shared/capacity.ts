@@ -572,8 +572,8 @@ export const steadyFloorGB = (warnGB: number, r?: FfuSlotsReport): number => Mat
 /** The same uncapped; `beside` other builds that still write, the take charges what was measured, however much that is. */
 function steadyNeedGB(warnGB: number, r: FfuSlotsReport | undefined, beside: boolean): number {
   const sizes = (free: boolean) => (r?.slots ?? []).filter((s) => !free || s.free).map((s) => (s.targetBytes ?? 0) / 1024 ** 3);
-  // m3, 2026-12-27: its one slot held, 13 starts were refused under 24 GB, a cold build's, while its takes were charged 7 or 9 GB.
-  const allHeld = !!r && r.slots.length > 0 && r.slots.length >= r.max && !r.slots.some((s) => s.free);
+  // m3, 2026-12-27: starts were refused under 24 GB, a cold build's, while its takes were charged 7 or 9 GB. A held slot still refuses them (ffuSlotsFullOf), by its own name.
+  const allHeld = !!r && r.slots.length > 0 && slotsToMake(r.slots, r.max) === 0 && !r.slots.some((s) => s.free);
   const warm = allHeld ? Math.min(...sizes(false)) : Math.max(0, ...sizes(true));
   const isWarm = warm >= FFU_WARM_TARGET_GB;
   const lacks = FFU_COLD_BUILD_GB - warm;

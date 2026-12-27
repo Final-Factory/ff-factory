@@ -1,3 +1,3 @@
-- **FFU starts on a small computer ask for the disk they need** (w11648): with `steady_ffu` and every build slot held, a new FFU
-  worker is judged by the slot it will get, not as a cold build (19 GB in place of 24 on m3), and a released slot's old build
-  output is trimmed once free disk is under that figure, also when nobody stands in line.
+- **A small computer makes room for the next FFU start by itself** (w11648): with `steady_ffu`, a released slot's old build output
+  is trimmed once free disk is under what a new FFU worker needs there, also when nobody stands in line. With every build slot
+  held, the disk check no longer asks for a cold build's space (24 GB on m3), so a start is refused for the held slot, not the disk.

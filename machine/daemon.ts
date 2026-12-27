@@ -4270,7 +4270,7 @@ export class Daemon {
     return staleOutputSettings(this.cleanupSettings.staleOutput).mode === 'off' ? 'machines.cleanup.staleOutput is off' : undefined;
   }
 
-  /** w11648: with steadyFfu, a released ffu slot's old build output goes when the disk is low or refused a take, dry-run or not. */
+  /** w11648: with steadyFfu, a released ffu slot's old build output goes when the disk is low, refused a take or is too short for a new FFU start, dry-run or not. */
   private makeSteadySlotTrim(): SteadySlotTrim | undefined {
     const root = this.cfg.root;
     if (!root) return undefined;
