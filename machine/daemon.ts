@@ -251,6 +251,7 @@ import { TerminalWindowsPass } from './terminalWindows.ts';
 import { daemonTempDir } from './daemonTemp.ts';
 import { FolderLock } from './folderLock.ts';
 import { labelTempFolder, scopeOf } from './scopeLabel.ts';
+import { doorHolds, doorMode, doorRefusal, type DoorLink, type Owners } from './door.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode } from './runnerStart.ts';
@@ -12165,6 +12166,37 @@ export class Daemon {
     }
   }
 
+  private readonly labels: Owners = {
+    session: (id) => hostPlace(path.join(this.hostsRoot, id))?.scope,
+    sandbox: (id) => this.pool.scopeOf(id),
+    file: (file) => this.pool.scopeAt(file),
+    call: (id) => {
+      const session = this.calls.sessionOf(id);
+      return session && this.labels.session(session);
+    },
+  };
+  private readonly doorSaid = new Set<string>();
+
+  /** w11567 step 2: whether what this portal asks is its own to ask (machine/door.ts); what it is not is logged, and refused once FF_LINK_DOOR says so. */
+  private throughDoor(msg: ToDaemon): boolean {
+    const mode = doorMode(process.env.FF_LINK_DOOR);
+    if (mode === 'off') return true;
+    const link: DoorLink = { scope: scopeOf(this.cfg), main: !isChild(this.cfg), game: !isLightChild(this.cfg), alone: true };
+    const no = doorRefusal(msg, link, this.labels);
+    if (!no) return true;
+    if (doorHolds(mode, no, link)) {
+      log(`${shown(msg.type)}: refused: ${no.why}`);
+      const reply = refusalReply(msg, no.why);
+      if (reply) this.send(reply as unknown as Parameters<Daemon['send']>[0]);
+      return false;
+    }
+    const key = `${msg.type} ${no.foreign ? no.why : no.class}`;
+    if (this.doorSaid.has(key) || this.doorSaid.size >= 500) return true;
+    this.doorSaid.add(key);
+    log(`door: ${shown(msg.type)}: ${no.foreign ? 'FF_LINK_DOOR "on" would refuse it' : 'done as always; inside the main daemon it would be refused'}: ${no.why}`);
+    return true;
+  }
+
   private onMessage(msg: ToDaemon) {
     // w11566: first of all, in every daemon: no name a portal sends can stand for another folder than its own.
     const bad = portalValueProblem(msg);
@@ -12181,6 +12213,7 @@ export class Daemon {
       if (no.reply) this.send(no.reply as unknown as Parameters<Daemon['send']>[0]);
       return;
     }
+    if (!this.throughDoor(msg)) return;
     switch (msg.type) {
       case 'machine_config_portal': {
         const values = sanitizePortalWrite(msg.values);
@@ -12498,7 +12531,8 @@ export class Daemon {
         for (const id of [...this.portalSessions, ...this.partKnown]) this.removedHere.delete(id);
         // w11545: before anything below writes who this portal knows. One it does not name that still runs may belong to a project's own
         // portal by now: not this portal's to stop, so it runs on, and where it works stays taken (lingeringHosts), until a person ends it.
-        for (const id of msg.removed ?? []) if (!this.portalSessions.has(id)) this.removedHere.add(id); // its `remove` may have found this computer offline: stopped below
+        const runsHere = (id: string) => this.entries.has(id) || this.hostSessions.has(id);
+        for (const id of msg.removed ?? []) if (!this.portalSessions.has(id) && (!runsHere(id) || this.throughDoor({ type: 'remove', sessionId: id }))) this.removedHere.add(id); // its `remove` may have found this computer offline: stopped below
         const wereStrange = new Set(this.strangers);
         this.strangers.clear();
         for (const [id, e] of this.entries) if (!this.portalSessions.has(id) && !this.removedHere.has(id) && (e.s.live || this.hostSessions.get(id)?.followed)) this.strangers.add(id);
