@@ -349,5 +349,6 @@ test("w11709: an account with room that the worker's start cannot use does not c
     }
     assert.equal(w.w1().status, 'blocked', unusable);
     assert.deepEqual(w.w1().log, log, `${unusable}: blocked once, not again at each pass`);
+    if (unusable === 'granted to another computer') assert.ok(w.agents.claudePool('lothsahn', false, { worker: true, machine: 'pc' }).out, 'Claude is out for it on that computer, so another provider with room takes it');
   }
 });

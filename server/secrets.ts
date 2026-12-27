@@ -7,6 +7,7 @@ import { tokenKey, usageEnv } from './usage.ts';
 import { poolLimits, reserveOf, reserveReason, type PoolLimits, type Reserve } from './tokenPool.ts';
 import { noSessionLimit, type PlanUsage } from '../shared/types.ts';
 import { maybeTokenShape, redactTokenShapes, secretEnvNames } from '../shared/secretShapes.ts';
+import { projectNow, type ProjectRun } from './projectRun.ts';
 
 /**
  * Secrets agents may set but nobody may read back (set_app_config's write-only keys): FFBox's connector token (the Claude
@@ -42,9 +43,15 @@ const lastFour = (m: string) => m.slice(-4);
 export const MIN_SECRET_LENGTH = 8;
 /** From this length a mask shows the value's last four characters; a shorter value's mask shows none (4 of 8 is half of it). */
 export const SHOW_LAST4_FROM = 16;
-/** Values kept: the newest first. Each daemon learns a run's secrets at every launch, so the set is small (tens). */
+/** Values kept for each project: the newest first. Each daemon learns a run's secrets at every launch, so the set is small (tens). */
 const MAX_VALUES = 2000;
 
+/**
+ * What each project taught (w11567, step 3e; the process's own record while it has one): one project's many values never push out
+ * another's. Text is masked by all of them, whoever's it is: a log or a file of the computer may hold any project's.
+ */
+const byProject = new Map<ProjectRun, string[]>();
+/** The values of every project. */
 let knownValues: string[] = [];
 /** Bumped whenever a value is learnt that was not known: the transcript scrubbers (server/cliScrub.ts) scan again for it. */
 let valuesVersion = 0;
@@ -87,7 +94,8 @@ function valueMatcher() {
 
 function setValues(values: string[], recent = false) {
   const before = new Set(knownValues);
-  knownValues = values;
+  byProject.set(projectNow(), values);
+  knownValues = byProject.size === 1 ? values : [...new Set([...byProject.values()].flat())];
   matcher = byteMatcher = null;
   const fresh = values.filter((v) => !before.has(v));
   if (fresh.length) {
@@ -100,7 +108,7 @@ function setValues(values: string[], recent = false) {
 
 const usable = (v: unknown): v is string => typeof v === 'string' && v.length >= MIN_SECRET_LENGTH;
 
-/** The values to redact, replacing the ones known (the portal, from its vault at each load and change). */
+/** The values to redact, replacing the ones this project taught (the portal, from its vault at each load and change). */
 export function registerSecretValues(values: readonly string[]) {
   setValues([...new Set(values.filter(usable))].slice(0, MAX_VALUES));
 }
@@ -111,8 +119,9 @@ export function registerSecretValues(values: readonly string[]) {
  * and the scrubbers need not look back for them.
  */
 export function addSecretValues(values: readonly string[], o: { recent?: boolean } = {}): number {
-  const fresh = [...new Set(values.filter(usable))].filter((v) => !knownValues.includes(v));
-  return fresh.length ? setValues([...fresh, ...knownValues].slice(0, MAX_VALUES), o.recent) : 0;
+  const own = byProject.get(projectNow()) ?? [];
+  const fresh = [...new Set(values.filter(usable))].filter((v) => !own.includes(v));
+  return fresh.length ? setValues([...fresh, ...own].slice(0, MAX_VALUES), o.recent) : 0;
 }
 
 /**
@@ -494,7 +503,7 @@ export function agySessionEnv(person: string | undefined, what: string, ctx: Vau
 /**
  * w8996, w10804: the environment of a coordinator (a person's orchestrator, a portal chat, the dispatcher) on Gemini through agy, for
  * config orchestrator.gemini: the one sign-in orchestrator.agySignIn names (or ranked multi-account pick for `pool:<login>` or
- * unpinned pools), whoever it is for, that model, the portal's agy, and `home`, the folder its agy conversations are kept in across processes.
+ * unpinned pools: `payer`'s, by `pool`, their pool setting, w11696), whoever it is for, that model, the portal's agy, and `home`, the folder its agy conversations are kept in across processes.
  * Throws PoolHeldError with the reason when it cannot (no such sign-in, all capped/exhausted/unhealthy, agy not in place): the caller then runs it on Claude.
  */
 export function coordinatorAgyEnv(run: { model: string; signIn?: string | null; payer?: string; /** `payer`'s pool setting (w11685). */ poolPref?: string; home: string }, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } {
@@ -621,7 +630,9 @@ export function poolRunEnv(run: { role: 'orchestrator' | 'ops'; personId: string
     const a = agySessionEnv(run.personId, run.dispatcher || run.ownPool ? 'the dispatcher' : 'an orchestrator', ctx, true, undefined, agyPool);
     return { env: { ...hostBaseEnv(), ...a.env }, account: a.account };
   }
-  const what = run.ownPool ? 'the dispatcher (claudeAccounts.dispatcher names this pool)' : run.role === 'ops' ? 'the orchestration worker' : 'an orchestrator';
+  // w11700: `dispatcher` beside `ownPool`: the system payer's pool, which no config names.
+  const named = run.dispatcher ? "the system payer's" : 'which claudeAccounts.dispatcher names';
+  const what = run.ownPool ? (run.dispatcher ? "the dispatcher (on the system payer's pool)" : 'the dispatcher (claudeAccounts.dispatcher names this pool)') : run.role === 'ops' ? 'the orchestration worker' : 'an orchestrator';
   if (!run.personId) throw new PoolHeldError(noTokenWhy(undefined, { problems: [] }, what));
   // w5891: the dispatcher on "pool:<login>" runs on that person's own pool, whatever their pool setting names: never another.
   const pool = run.ownPool ? run.personId : (ctx.poolOf?.(run.personId) ?? run.personId);
@@ -632,10 +643,10 @@ export function poolRunEnv(run: { role: 'orchestrator' | 'ops'; personId: string
     { claude: true, usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, reservedFor: ctx.reservedFor, now: ctx.now },
   );
   for (const p of s.problems) ctx.onProblem?.(p);
-  if (s.claude) return { env: { ...hostBaseEnv(), CLAUDE_CODE_OAUTH_TOKEN: s.claude.token }, account: run.ownPool ? `vault token ${s.claude.entry.name} …${s.claude.entry.last4} (the dispatcher's, from ${pool}'s pool: claudeAccounts.dispatcher "pool:${pool}", docs/vault.md)` : poolAccount(s.claude, pool, run.personId, other ? run.personId : undefined) };
+  if (s.claude) return { env: { ...hostBaseEnv(), CLAUDE_CODE_OAUTH_TOKEN: s.claude.token }, account: run.ownPool ? `vault token ${s.claude.entry.name} …${s.claude.entry.last4} (the dispatcher's, from ${pool}'s pool: ${run.dispatcher ? "the system payer's" : `claudeAccounts.dispatcher "pool:${pool}"`}, docs/vault.md)` : poolAccount(s.claude, pool, run.personId, other ? run.personId : undefined) };
   // Only a pool whose every token is used up gets here (pickPool's use-it-up for both roles): Claude would refuse them all.
   if (s.claudeHold) {
-    if (run.ownPool) throw new PoolHeldError(`${pool}'s Claude token pool, which claudeAccounts.dispatcher names, is ${s.claudeHold.refused ? 'held' : 'used up'}, so the dispatcher waits ${s.claudeHold.refused ? 'until one is renewed or rotated' : 'for its first token to reset'} (w5921: never another pool): ${s.claudeHold.why}`, s.claudeHold.next, true, holdOf(s.claudeHold, run.personId));
+    if (run.ownPool) throw new PoolHeldError(`${pool}'s Claude token pool, ${named}, is ${s.claudeHold.refused ? 'held' : 'used up'}, so the dispatcher waits ${s.claudeHold.refused ? 'until one is renewed or rotated' : 'for its first token to reset'} (w5921: never another pool): ${s.claudeHold.why}`, s.claudeHold.next, true, holdOf(s.claudeHold, run.personId));
     const stop = run.role === 'ops' ? ", so the orchestration worker cannot start until a token resets (Claude refuses a used-up token; the pool's limits never hold it, w1112)" : '';
     const forWhom = other ? ` (${run.personId}'s work runs on ${pool}'s pool: their pool setting, w1717)` : '';
     throw new PoolHeldError(`${heldWords(pool, run.personId, s.claudeHold.refused ? 'held' : 'used up')}${forWhom}${stop}: ${s.claudeHold.why}`, s.claudeHold.next, true, holdOf(s.claudeHold, run.personId));

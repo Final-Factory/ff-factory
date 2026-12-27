@@ -32,7 +32,7 @@ const NOISE = /^##\[error\]Process completed with exit code \d+|^##\[error\]fp-m
 const FAILED_LINE = /^##\[error\]|^error(\[[^\]]*\]|\([^)]*\))?:|^test (?!result:).* FAILED|^temp leak check: the command left/;
 
 /** One log line without what `gh run view --log-failed` ("job<TAB>step<TAB>") and GitHub (its timestamp) put before it, and without colours. */
-function bare(line: string): string {
+export function bareLine(line: string): string {
   return line
     .replace(/^[^\t]*\t[^\t]*\t(?=\uFEFF?\d{4}-\d\d-\d\dT)/, '')
     .replace(/^\uFEFF/, '')
@@ -53,7 +53,7 @@ const verdictOf = (line: string): TestVerdict | undefined => {
 };
 
 /** The lines of a log worth a closer look: a log is tens of thousands of lines, and this runs in the portal's process. */
-const toldLines = (log: string): string[] => log.split('\n').filter((l) => /##\[|error|FAILED|inherited:|temp leak check:/.test(l)).map(bare);
+const toldLines = (log: string): string[] => log.split('\n').filter((l) => /##\[|error|FAILED|inherited:|temp leak check:/.test(l)).map(bareLine);
 
 /** The failure lines of a log, each once, in order (a test's running time does not make it another line). */
 function failureLines(log: string): string[] {

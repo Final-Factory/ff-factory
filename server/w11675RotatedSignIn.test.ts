@@ -216,7 +216,7 @@ test('w11675: a dispatcher on a Google sign-in is not restarted by the Claude po
   assert.match(dispatcher(started) ?? 'no move', /rotates to other/);
   w.hub.remove('acct');
   assert.match(dispatcher(started) ?? 'no move', /a Google sign-in/);
-  assert.match(dispatcher('token:000000000000') ?? 'no move', /no longer in the vault/, 'on Claude: its own rule, as before');
+  assert.match(dispatcher('token:000000000000') ?? 'no move', /its model list picks gemini-4-neon now/, 'on a Claude token, with none in the vault: it goes on to Gemini (w11700)');
 });
 
 test('w11675: under config orchestrator.agySignIn an orchestrator is not sent off the sign-in its restart would land on', (t) => {
