@@ -1038,7 +1038,8 @@ refused with EPERM).
   SecurityServer alone still hung; both refused the write in 2 s with no dialog, and git over HTTPS, gh, codesign,
   python, uv, node, curl, the Claude CLI and a Unity batch run (licence updated) all passed. Never ship the Keychains read
   deny without both. The preference-write deny refused `defaults write` cleanly, and Unity ran under it.
-- **The gh login reaches only runs with no vault token** (w5548): the daemon reads it with `gh auth token` outside the
+- **The gh login reaches only runs with no vault token** (w5548), and none once `machines.githubVaultOnly` is on (w11633,
+  [vault.md](vault.md) 13.9): the daemon reads it with `gh auth token` outside the
   fence and gives it to such a run as `GH_TOKEN` (`machineGh`, re-read every 30 minutes). A run that holds a token gets
   `GH_CONFIG_DIR=<root>/gh-worker`, an empty folder, since gh will not start when its config folder is unreadable
   ("failed to load config ... operation not permitted", measured). Only a run with no token at all (the daemon read none)
@@ -1102,7 +1103,7 @@ refused with EPERM).
     label and no note). The enforce stage (w6569's second PR) moved `beast` into `OWNER_LABEL_ON_SYSTEM_DRIVE` and emptied
     `OWNER_LABEL_WARN_ONLY`: in `on` BEAST runs w5749's move on its gh folder alone. Its way back is the same:
     the read fence to `warn`, or a revert of the enforce change (BEAST back in the warn-only set runs the way back).
-  - Runs with no vault token get the machine login's token as `GH_TOKEN` (`machineGh`, read by the Medium daemon from
+  - While `machines.githubVaultOnly` is off, runs with no vault token get the machine login's token as `GH_TOKEN` (`machineGh`, read by the Medium daemon from
     `hosts.yml` once moved), never the labelled folder. `lowGhSelfTest` now tests that same route at Low.
   - **Browser profiles stay open, even on LothDesktop**: Chrome and Edge grant their network service's AppContainer
     Modify on each profile's `Network` folder (measured on LothDesktop 2026-11-25: icacls shows an `S-1-15-3-1024-...`

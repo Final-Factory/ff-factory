@@ -321,6 +321,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // uncounted is only laxer than its portal, which holds the limit.
 // w10940 (no bump): `reason?: 'scan-timeout'` on `self_update_ack` (daemon to portal, optional). An older portal ignores it and
 // treats the refusal as before; an older daemon omits it, and the portal reads its old text (machineLink.ts updateRefused).
+// w11634 (no bump): `planWhy?` and `via?: 'main'` on `ci_runners`' report (daemon to portal), both optional, and a project's daemon now
+// sends the main daemon's report. An older portal drops the two fields and shows the state; an older daemon sends neither, and a
+// project's portal marks the reading it has as old.
 // w11175 (no bump): `timedSent?: string[]` on `welcome` (portal to daemon, optional). An older daemon ignores it; an older portal omits it,
 // and the daemon then keeps every old timed run (server/smallLeavings.ts).
 // w10897 (no bump): optional `looseFor` and `loose` on the light folder delete. An older daemon ignores both and refuses a folder
@@ -368,10 +371,13 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // "the portal" asked, and saves with the computer's own git login.
 // w11617 (no bump): `noPlayers?` in `workBars` of `bench_priorities` (portal to daemon), the no-game-players hold. An older
 // daemon ignores the field (its guard then lets a player started by hand through, as before) and an older portal never sends it.
+// w11633 (no bump): `own_github` (portal to daemon), the vault token for the daemon's own git and gh, sent only to a daemon whose
+// hello offered `ownGithub`; an older portal ignores the offer and sends none, and the daemon then uses the computer's login and
+// says so in its log. `gh_login` (daemon to portal) is gone: this portal drops an older daemon's, an older portal misses it.
 // w11640 (no bump): `ffu_slots_clear` (portal to daemon) and its answer `ffu_slots_cleared`: machine_cleanup's ffu_slots. A new message, not
 // a field of `cleanup_now`, so that an older daemon ignores it and removes nothing (the call times out and says so) instead of running a
 // whole pass; an older portal never sends it.
-const DECIDED = { protocol: 9, fingerprint: '2c946ffaa9e775ce' };
+const DECIDED = { protocol: 9, fingerprint: 'd579f2f9d59ee1bc' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

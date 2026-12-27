@@ -108,6 +108,6 @@ test('w1643: start_agent\'s note for new work on a reserved computer names the r
   assert.match(placementHint('beast', cs, undefined, forPriority(prefs, 'normal'))!, /^ Note: beast is held \(reserved for urgent and frantic work only \(placement\.minPriority urgent; this work is normal\)\); the next new game-repo work goes to lothdesktop/);
   assert.equal(placementHint('beast', cs, undefined, forPriority(prefs, 'urgent')), undefined, 'urgent work: BEAST is next');
   // Live view and release build work keep their first lists among the computers the work may use (placement.live: beast).
-  assert.match(pickComputer(cs, undefined, forPriority(prefs, 'normal'), 'game', false, 'live')!.why, /beast is held \(reserved for urgent and frantic work only/);
-  assert.equal(pickComputer(cs, undefined, forPriority(prefs, 'urgent'), 'game', false, 'build')!.pick.id, 'beast');
+  assert.match(pickComputer(cs, undefined, forPriority(prefs, 'normal'), 'game', 'live')!.why, /beast is held \(reserved for urgent and frantic work only/);
+  assert.equal(pickComputer(cs, undefined, forPriority(prefs, 'urgent'), 'game', 'build')!.pick.id, 'beast');
 });

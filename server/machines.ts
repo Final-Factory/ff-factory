@@ -8,7 +8,7 @@ import { heavyEndOf } from './heavyWork.ts';
 import { findWork, unreadWork } from './peerLedger.ts';
 import { ffuSlotCountOf, limitFfuReport } from '../shared/ffuSlotCount.ts';
 import { ciMemoryOf } from '../shared/ciMemorySetting.ts';
-import { ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
+import { ciReadingOldMs, ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
 import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
@@ -18,6 +18,7 @@ import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLim
 import fs from 'node:fs';
 import { gitExecFileSync } from './safeGit.ts';
 import type { SaveResult } from './saveWork.ts';
+import type { LocalRunAnswer } from './testHistoryLocal.ts';
 import type { MoveRescueReport } from './moveRescue.ts';
 import type { CheckoutPinMode } from './checkoutPin.ts';
 import path from 'node:path';
@@ -52,7 +53,6 @@ import { ownersIn, resumableIn, resumableIndex, type ResumableIndex, type Sessio
 import { liveLostNote, movedNote, neverRan, savedNote, workerBranch } from './placeAgain.ts';
 import { safeImage } from './images.ts';
 import { hostStartFailed, offlineDetail } from '../shared/agentState.ts';
-import { ghLoginLabel, sanitizeGhLogin } from '../shared/ghLogin.ts';
 import { sanitizeSteamClient, steamLabel } from '../shared/steam.ts';
 import { sanitizeSelfReboot, selfRebootEligibility, selfRebootEventLine, type SelfRebootInfo } from '../shared/selfReboot.ts';
 import { desktopLabel, sanitizeDesktop } from '../shared/desktop.ts';
@@ -1724,6 +1724,7 @@ export class MachineManager {
     for (const id of this.links.keys()) {
       if (only && id !== only) continue;
       this.syncAgentsHold(id, false, now);
+      if (this.runnersElsewhere(id)) continue;
       const why = this.runnerHoldFor?.(id) ?? null;
       const last = this.runnerHoldSent.get(id);
       if (last && last.why === why && (why === null || now - last.at < RUNNER_HOLD_REPEAT_MS)) continue;
@@ -1752,10 +1753,24 @@ export class MachineManager {
   /** What each linked daemon was last sent of its ci_runners plan, and when. */
   private ciPlanSent = new Map<string, { key: string; at: number }>();
 
+  /**
+   * w11634: whether `id`'s CI runners are run by the computer's main daemon for the main portal: this portal is a project's,
+   * or the daemon linked here is a project's. This portal then only shows them: it sends no plan and no hold for them.
+   */
+  runnersElsewhere(id: string): boolean {
+    return !!this.cfg.cellMode || this.isChildManaged(id);
+  }
+
+  /** w11634: how old `id`'s CI runner reading is when it is not the state now (shared/ciRunnerCounts.ts ciReadingOldMs), else undefined. */
+  ciReadingOld(id: string, now = Date.now()): number | undefined {
+    const r = this.store.machines.get(id)?.ciRunners;
+    return r && ciReadingOldMs(r, now, this.isOnline(id) && !this.runnersElsewhere(id));
+  }
+
   /** w9551: machine `id`'s ci_runners plan now, or undefined until its daemon reported its runners and GitHub was read. */
   ciRunnerPlanOf(id: string): CiRunnerPlan | undefined {
     const m = this.store.machines.get(id);
-    return this.ciGithub && m ? planFor(id, m.ciRunners, m.ciRunnerCounts, this.ciGithub) : undefined;
+    return this.ciGithub && m && !this.runnersElsewhere(id) ? planFor(id, m.ciRunners, m.ciRunnerCounts, this.ciGithub) : undefined;
   }
 
   /**
@@ -2302,7 +2317,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; cellSecrets?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; ownGithub?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; cellSecrets?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -3758,6 +3773,25 @@ export class MachineManager {
     }
   }
 
+  /** The vault GitHub token of a daemon's own git and gh (w11633, server/githubTokens.ts daemonToken), set by server/index.ts. */
+  ownGithubFor?: (machineId: string) => { token?: string; label?: string; missing?: string; vaultOnly?: boolean };
+  /** What each connected daemon was last sent, as a hash: a push says nothing where nothing changed. */
+  private readonly ownGithubSent = new Map<string, string>();
+
+  /** Send `machineId` (`fresh`: at its hello, whatever it had), or every connected daemon whose answer changed, its vault token. */
+  pushOwnGithub(machineId?: string, fresh = false) {
+    if (!this.ownGithubFor) return;
+    for (const id of machineId ? [machineId] : [...this.links.keys()]) {
+      if (!this.hellos.get(id)?.ownGithub) continue;
+      const { token, label, missing, vaultOnly } = this.ownGithubFor(id);
+      const msg = { type: 'own_github' as const, ...(token ? { token } : {}), ...(label ? { label } : {}), ...(missing ? { missing } : {}), ...(vaultOnly ? { vaultOnly } : {}) };
+      const key = createHash('sha256').update(JSON.stringify(msg)).digest('hex');
+      if (!fresh && this.ownGithubSent.get(id) === key) continue;
+      this.ownGithubSent.set(id, key);
+      this.post(id, msg, false);
+    }
+  }
+
   post(machineId: string, msg: ToDaemon, must = true) {
     const link = this.links.get(machineId);
     if (!link) {
@@ -4169,7 +4203,7 @@ export class MachineManager {
       .catch((e: Error) => console.warn(`machine ${id}: portal ssh audit config: ${e.message}`));
     this.syncAgentsHold(id, true); // w11545: before any project's daemon may start an agent there
     // w5916: its hold, at every connect (null too: a hold lifted while the link was down lifts now)
-    if (this.runnerHoldFor) {
+    if (this.runnerHoldFor && !this.runnersElsewhere(id)) {
       const why = this.runnerHoldFor(id) ?? null;
       this.runnerHoldSent.set(id, { why, at: Date.now() });
       ws.send(JSON.stringify({ type: 'runner_hold', why } satisfies ToDaemon));
@@ -4360,9 +4394,11 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.ownGithub ? { ownGithub: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
+        // And one that runs its own git and gh on the vault its token (w11633).
+        this.pushOwnGithub(id, true);
         // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
         // unassigned while the link was down stops.
         if (msg.childDaemons && this.projectsFor) this.links.get(id)?.ws.send(JSON.stringify({ type: 'project_sync', projects: this.projectsFor(id) } satisfies ToDaemon));
@@ -4822,15 +4858,6 @@ export class MachineManager {
       case 'live_staged':
         this.onLiveStaged?.(id, msg);
         return;
-      case 'gh_login': {
-        // Names only (w1463): sanitizeGhLogin keeps an account, scope names and a source, so nothing else a daemon sends lands here.
-        const gh = sanitizeGhLogin(msg.gh);
-        if (!gh) return;
-        const was = m.gh ? ghLoginLabel(m.gh) : undefined;
-        this.update(id, { gh });
-        if (ghLoginLabel(gh) !== was) console.log(`machine ${id}: gh login ${ghLoginLabel(gh)}`);
-        return;
-      }
       case 'steam_client': {
         // w2459: the account id and display name only (sanitizeSteamClient); placement of a Steam pair run reads it.
         const steam = sanitizeSteamClient(msg.steam);
@@ -5017,13 +5044,17 @@ export class MachineManager {
         const file = String(msg.file ?? '').slice(0, 80);
         const sandbox = String(msg.sandbox ?? '').slice(0, 80);
         if (!this.testHistory) return;
-        // Answered once the run is stored (w6415: the portal records it in its writer thread), or with why not.
-        const refused = (e: unknown) => ({ ok: false, error: String((e as Error)?.message ?? e).slice(0, 200) });
-        const answer = (ack: { ok: boolean; error?: string }) => this.post(id, { type: 'test_history_ack', sandbox, file, ...ack }, false);
+        // Answered once the run is stored (w6415: the portal records it in its writer thread), or refused for good. A run that
+        // could not be stored now gets no answer (w11632): the daemon deletes the file on any answer, a refusal too, and
+        // sends it again after half an hour without one.
+        const unstored = (e: unknown) => console.warn(`test history: ${sandbox}/${file} of ${id} was not stored, its daemon sends it again: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
         try {
-          void Promise.resolve(this.testHistory(id, sandbox, file, String(msg.record ?? ''))).then(answer, (e) => answer(refused(e)));
+          void Promise.resolve(this.testHistory(id, sandbox, file, String(msg.record ?? ''))).then((a) => {
+            if (a.retry) unstored(a.error);
+            else this.post(id, { type: 'test_history_ack', sandbox, file, ok: a.ok, ...(a.error ? { error: a.error } : {}) }, false);
+          }, unstored);
         } catch (e) {
-          answer(refused(e));
+          unstored(e);
         }
         return;
       }
@@ -5401,8 +5432,8 @@ export class MachineManager {
   benchHours?: (machineId: string, rows: unknown) => void;
   /** w8920: what an ff-eval run spent (machine/evalRuns.ts), for a session on that machine: charged to its request. */
   evalCost?: (sessionId: string, msg: Extract<FromDaemon, { type: 'eval_cost' }>) => void;
-  /** w4922: a sandbox's local test run (server/testHistory.ts); answers what to tell the daemon (ok: keep no more). */
-  testHistory?: (machineId: string, sandbox: string, file: string, record: string) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
+  /** w4922: a sandbox's local test run (server/testHistory.ts); answers what to tell the daemon (ok: keep no more; retry: tell it nothing). */
+  testHistory?: (machineId: string, sandbox: string, file: string, record: string) => LocalRunAnswer | Promise<LocalRunAnswer>;
   testHistoryStarted?: (machineId: string, sandbox: string, file: string) => void;
   timedReport?: (machineId: string, msg: Extract<FromDaemon, { type: 'timed_run_status' | 'timed_run_done' | 'timed_run_result' }>) => void;
 

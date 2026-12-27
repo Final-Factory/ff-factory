@@ -1029,6 +1029,11 @@ Departures from the plan above:
   slots and writes their mode files (`ffu-take-sweep.json`, `ffu-take-admission.json`, `checkout-pin.json`,
   `ffu-rescue-refusals.json`). A hold set in the project's portal stops no runner: set it in the main one. The parent never
   gives the runners up, so a disconnect hands nothing back (machine/ciRunnerOwner.ts and its test).
+  **What the project's portal shows of them (w11634)** is the parent's word: each answer to a full-profile child's 15 s report
+  carries the parent's last look, its plan and what a hold does, and the child passes it to its portal when it changes and
+  every 5 minutes (machine/mainRunners.ts). The project's portal sends that computer no plan and no hold for the runners,
+  refuses a `ci_runners` count, and marks a reading over 15 minutes old `OLD READING` with its age; placement ignores one. A
+  light child gets none. The copy of the main portal's records made at the move leaves the runners' state and counts out.
 - **The limits of one computer count both daemons (w11584)** where a full-profile child shares the parent's root. Each daemon
   keeps its own queue of Unity starts and says in its `shared-root-facts.json` who waits there for memory, which slots it
   granted whose Unity has not shown yet, and its portal's bench marks (machine/sharedRoot.ts, machine/sharedLimits.test.ts):
@@ -1210,7 +1215,8 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
       redirect) goes through `switchProject`.
     - A later page that is no one project's (a view across projects) is one more path for the tab bar and this
       switch, not a second way to move.
-  - Each tab shows how many things wait on you there (`.project-tab-badge`, S2c), asked again every minute.
+  - Each tab shows how many things wait on you there (`.project-tab-badge`, S2c), kept current within seconds
+    ("The tab bar's counts", below). All projects shows the sum, outlined, and its hover text says where they wait.
   - **On a narrow screen the strip scrolls sideways, and an arrow says so** (w8938: a phone showed "W" for Wingman
     and nothing said the bar goes on). Names stay whole. `ProjectTabs.tsx` measures the strip (a passive scroll
     listener and a ResizeObserver; state is set only when a flag flips): more at the start once the first tab is cut
@@ -1288,6 +1294,8 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
   a key reaches no other project. Refusing it at the hub too would cut off the one unbound key in use (the journal
   logs 1 at each start) and protect nothing more. Issue it again as a key bound to its person when that person next
   needs a change.
+  Each use of it is logged (w11601): `portal_logs {source: "journal", grep: "has no person (w11601)"}` shows the key's
+  name, address, path and client. Once an owner says it is replaced and removed, such keys are refused.
 - **A cell's notices reach the phones** (`server/cellNotices.ts`). People subscribe at the hub, so a cell pushes to no
   phone: in cell mode `Notifier.fired` keeps each notice and who it is for in a log of 200 (`NoticeLog`). Every 5
   seconds the hub asks each cell `POST /internal/notices` `{boot, after}` and gets at most 50 newer ones. A hub that
@@ -1303,6 +1311,17 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
   `/api/projects` and `/api/me` add `waiting` to each tab: the hub's own project counted at once, a cell's from its
   last answer, and none when that is over 2 minutes old. The page asks again every minute while it is visible and
   when its window comes back.
+  - **On a portal-only hub Final Factory is a cell too** (w11643, `server/tabCounts.ts`): its tab shows its cell's count.
+    The portal's own cards are no project's: `/api/projects` gives them as `portalWaiting` to who holds the portal, and
+    only All projects counts them (`allWaiting`). Before, they stood on Final Factory's tab and its own cards nowhere.
+  - **A card that opens or closes shows within about ten seconds, with no reload** (w11643). Each `POST /internal/notices`
+    answer (every 5 s) carries `waits`, a hash of the open cards from field reads alone (`waitMark`); when it moves, the
+    hub asks that cell's badge at once. A visible page asks `GET /api/projects/waiting` (`{mark}`) every 5 s and reads
+    `/api/projects` when the mark moved. The shown page's own count comes from its live state and stands over the hub's
+    answer, so a card answered there leaves its number at once. A wait only the live state shows (a report's "waiting on")
+    is found by the 15 s and one minute polls.
+  - The other-chats lookup (`POST /internal/person-asks`) carries the same list's requests as `cards`, Final Factory's
+    included, and names a project it could not read.
 
 ### 8.1 Portal settings, and the hub that is not a project (w8937)
 

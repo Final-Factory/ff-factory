@@ -155,6 +155,7 @@ const LOOKS: { [T in ToDaemon['type']]: Look<T> } = {
   ffu_slot_count: null,
   ffu_slots_clear: null,
   gh_app_tokens: null,
+  own_github: null,
   outside_watch: null,
   portal_ssh: null,
   relocate: null,

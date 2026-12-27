@@ -108,6 +108,8 @@ flag `diskCleanup` (WorkItem.diskCleanup, `{ machine, by, at }`), and its worker
   LaunchSpec when a request it serves, open or stalled, is a clean-up of that machine; the daemon's `startRefusal`
   (machine/daemon.ts) passes it to the guard's `blockReason('agent', { diskCleanup })` (server/hostHealth.ts). An older
   daemon ignores the field, and the worker waits as before.
+- **Past `noNewHeavyWork` too** (w11636): the flag also lets the request start on that machine while it takes no new heavy
+  work, unless the request is marked as building something (docs/machines.md, "noNewHeavyWork").
 - **The floor**: `DISK_CLEANUP_FLOOR_GB`, 3 GB (shared/types.ts). Below it on any low volume (for a Dev Drive's host
   volume, the room its file can still grow), even a clean-up worker waits, with "disk space is below the clean-up
   floor". Why 3: a fresh worker with one clone wrote 68 MB to its temp folder (measured on BEAST, 2026-11-06), so 3 GB
@@ -1020,6 +1022,12 @@ Now the host guard and every machine daemon clean up by themselves (`server/clea
     then (`removed`, `freedBytes`, before w8603 always 0) and the log line (`text`): on 2026-12-06 m3's and m5's passes cut
     off by deploy restarts showed in no portal log, and finding why took a worker on each machine (`cutOffEntry`,
     `server/cleanup.ts`).
+  - Since w11635 that entry also names what the pass had deleted (`removedAll`: path, size, rule, why, when; at most 1,000,
+    300 in the portal's copy, `removedMore` for the rest). On 2026-12-25 BEAST's cut-off pass had removed 62 items (28.8 GB) and
+    nobody could say which. Each delete is a line in `cleanup-pass-removed.jsonl` beside the marker before it starts
+    (`server/cleanupJournal.ts`; no fsync, so it survives the daemon's end, not a power cut), and a second line when it
+    ends; one with no second line reads "its delete had not ended". A resumed pass goes on with the same list and names the
+    first part's in its own entry (`earlierAll`). A sweep of many entries in one folder is one line, with their number.
   - The summary and the log carry `passMs` and `phasesMs`, which time each step: `regular`, `stale` or `cap`, `own`,
     `listed` (sizing what is kept for a person), `remove` and `ownRemove`.
   - **The `listed` step is bounded** (w8623). It only measures what the pass keeps for a person. On m3 on 2026-12-06 it
@@ -1297,7 +1305,7 @@ without the files; a pass tries again for a running worker. daemon.json `pausedC
 stayed with no age limit when a commit or stash in it was on no remote; on m3 one held 3.95 GB for twelve edited files. Each pass now
 takes those unused for 24 hours (6 while the disk is low) (`machine/closedCloneRescue.ts`, every OS): the edits,
 untracked files, and the local branches and stashes the remote lacks are pushed to `rescue/move/closed-<session>-…` branches of the clone's own repository
-with the machine's gh login, by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
+with the daemon's vault GitHub token (w11633), by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
 repository is not known to be private, when the push fails, when anything in it changed during the push, when only a tag, a note or a ref of its own holds a
 commit, when it holds ignored files other than whole build folders (`target/`, `node_modules/` and the like; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files or git turns line endings in a binary one, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
 fails), or when it has submodules, worktrees that stay, or another clone in the install folder that needs it.

@@ -45,6 +45,7 @@ import { csHelperAsync } from './csHelper.ts';
 import { cscOffThread } from './cscOffThread.ts';
 import { readRegularFile } from '../server/fsLink.ts';
 import { noCiRunnersWhy } from './noCiRunners.ts';
+import { ownGhEnv } from '../server/ownGh.ts';
 
 /** The installer, as ffu main has it at a pinned commit; the daemon runs it only when its SHA-256 matches. */
 export const ADOPT_SCRIPT = {
@@ -1187,19 +1188,19 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
   const exec: Exec = (c, a, x) => runAsync(c === 'icacls' ? icacls : c, a, { timeoutMs: x?.timeoutMs ?? 60_000 });
   const args = ['api', '-H', 'Accept: application/vnd.github.raw+json', `repos/${ADOPT_SCRIPT.repo}/contents/${ADOPT_SCRIPT.path}?ref=${ADOPT_SCRIPT.commit}`];
   const gh = (token?: string) =>
-    runAsync(trustedGh(o.root, o.appDir), args, { cwd: o.appDir, timeoutMs: 60_000, env: { ...process.env, GH_PROMPT_DISABLED: '1', ...(token ? { GH_TOKEN: token } : {}) } });
+    runAsync(trustedGh(o.root, o.appDir), args, { cwd: o.appDir, timeoutMs: 60_000, env: { ...process.env, GH_PROMPT_DISABLED: '1', ...(token ? { GH_TOKEN: token } : ownGhEnv('gh api (the runner installer)')) } });
   return {
     machine: o.machine,
     root: o.root,
     async fetchScript(githubToken) {
-      // The machine's gh login, then a GitHub App token the portal gave this daemon, then the person's vault token it sent.
-      let r = await gh();
-      if (r.code !== 0) {
+      // The person's vault token the portal sent, then a GitHub App token it gave this daemon, then the daemon's own (w11633).
+      let r = githubToken ? await gh(githubToken) : undefined;
+      if (r?.code !== 0) {
         const tokens = readGhAppTokens(ghAppPaths(o.appDir).file);
         const app = appTokenFor(tokens, ADOPT_SCRIPT.repo.toLowerCase(), [...new Set(tokens.map((t) => t.app))], Date.now())?.token;
         if (app) r = await gh(app);
       }
-      if (r.code !== 0 && githubToken) r = await gh(githubToken);
+      if (r?.code !== 0) r = await gh();
       return r.code === 0 ? { text: r.stdout } : { error: `gh api ${ADOPT_SCRIPT.path}: ${(r.stderr || `exit ${r.code}`).replace(/\s+/g, ' ').trim().slice(0, 200)}` };
     },
     async runScript(script, labels, name, env, timeoutMs) {

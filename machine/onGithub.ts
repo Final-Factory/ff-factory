@@ -21,6 +21,7 @@ import { GITHUB_LATER } from '../shared/folderState.ts';
 import { appTokenFor } from '../shared/githubAppRoute.ts';
 import { trustedAppDir, trustedGh } from './evidenceGate.ts';
 import { ghAppPaths, readGhAppTokens } from './ghApp.ts';
+import { ownGhEnv } from '../server/ownGh.ts';
 
 export { GITHUB_LATER };
 
@@ -47,9 +48,9 @@ export function githubSlug(url: string): string | undefined {
 
 type RunGh = (args: string[]) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>;
 const realGh: RunGh = async (args) => {
-  const go = (env: Record<string, string> = {}) => run(trustedGh(), args, { timeoutMs: 20_000, env: { ...process.env, GH_PROMPT_DISABLED: '1', ...env } });
+  const go = (env: Record<string, string> = {}) => run(trustedGh(), args, { timeoutMs: 20_000, env: { ...process.env, GH_PROMPT_DISABLED: '1', ...(env.GH_TOKEN ? env : ownGhEnv('gh api (is work on GitHub)')) } });
   const r = await go();
-  // No login here, or one that is not shown the repository: the GitHub App's token, if the portal gave one (as machine/benchQueue.ts does).
+  // No token here, or one that is not shown the repository: the GitHub App's token, if the portal gave one (as machine/benchQueue.ts does).
   if (r.code === 0 || r.timedOut || !/HTTP 40[14]|gh auth login|GH_TOKEN/i.test(r.stderr)) return r;
   const tokens = readGhAppTokens(ghAppPaths(trustedAppDir()).file);
   const token = appTokenFor(tokens, /^repos\/([^/]+\/[^/]+)\//.exec(args.at(-1) ?? '')?.[1], [...new Set(tokens.map((t) => t.app))], Date.now())?.token;

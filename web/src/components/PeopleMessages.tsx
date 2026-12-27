@@ -6,6 +6,7 @@ import { api } from '../api';
 import { holdReload } from '../freshness';
 import { useKeptState } from '../keep';
 import { attempt, focusEvent, hidePersonMessages, setPendingClear, startReply, useStore } from '../store';
+import { TOAST_MS } from '../toasts';
 import { fmtClock, fmtRelative, navigate, useNow } from '../util';
 import { onScreenKeyboard } from '../viewport';
 import { useTextareaDictation } from '../voice/useTextareaDictation';
@@ -49,7 +50,7 @@ export function unreadHere(list: readonly BubbleItem[] | undefined, clearing: re
 }
 
 /** How long "Sent to <name>" stays in the bubble after a reply (w1831). */
-export const SENT_MS = 4000;
+export const SENT_MS = TOAST_MS;
 
 /** After Undo, Clear all comes back where Undo was: a second tap there in this time does nothing. */
 const UNDO_SETTLE_MS = 700;
@@ -77,7 +78,14 @@ export const PeopleMessages = memo(function PeopleMessages({ session }: { sessio
   // lay over the message box on a phone), and the bubble stays for it when that message was the last one.
   const [sent, setSent] = useState<string | null>(null);
   const sentTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => () => clearTimeout(sentTimer.current), []);
+  // Hidden for another project's tab, the page keeps its state and ends its effects: the note goes with its timer (w11644).
+  useEffect(
+    () => () => {
+      clearTimeout(sentTimer.current);
+      setSent(null);
+    },
+    [],
+  );
   const replied = (name: string) => {
     setReplying(null);
     setSent(name);

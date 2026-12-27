@@ -116,7 +116,7 @@ export async function untilTurns(what: string, cond: () => boolean, turns = 500)
   }
 }
 
-export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number; autoDispatch?: 'off' | 'shadow' | 'live'; portalOnly?: boolean; cardReview?: 'off' | 'log' | 'on' } = {}) {
+export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number; autoDispatch?: 'off' | 'shadow' | 'live'; portalOnly?: boolean; project?: string; cardReview?: 'off' | 'log' | 'on' } = {}) {
   useFakeVault();
   t.after(() => setVaultContext(undefined));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-orch-'));
@@ -137,6 +137,7 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
     // w11569: production reviews cards; the tests about something else see them as they are raised.
     cardReview: opts.cardReview ?? 'off',
     ...(opts.portalOnly ? { hub: { finalFactoryCell: true } } : {}),
+    ...(opts.project ? { cellMode: { project: opts.project, hubPeer: 'loopback', secretFile: path.join(dir, 'cell-secret') } } : {}),
   } as unknown as Config;
   if (opts.legacy) {
     // The one shared orchestrator from before, with a conversation and the global heartbeat.

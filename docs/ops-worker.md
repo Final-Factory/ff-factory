@@ -220,12 +220,14 @@ machine's own GitHub login over ssh is the intended route. First choice: m3 ... 
 
 The VM keeps no git and no GitHub token of its own: its network reaches only Anthropic's API and the tailnet
 (`fff-ops@.service` `IPAddressDeny=any`), and a token there would be one more secret in a shell that people's
-orchestrators drive. The route is the machines' own logins, over the ssh the worker already has:
+orchestrators drive. The route is the machines' own logins, over the ssh the worker already has. It is the one
+use of a computer's own login w11633 left ("We should only use GitHub from the vault"); a portal tool on a vault token is to
+replace it:
 
 - **Where**: m3 first (its gh login), else biscuit; never a machine on hold or one the job rules out, and never a
   Windows PC (beast, lothdesktop). gh on Windows keeps its login in Credential Manager, which an ssh session signed in
   with a key cannot read: gh then sends no token and says "The token in default is invalid" (HTTP 401) while the login
-  is good (w5546, 2026-11-26; docs/machines.md, "A login GitHub refuses"). Check first: `ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'`
+  is good (w5546, 2026-11-26; docs/machines.md, "A 401 over ssh is not a bad login"). Check first: `ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'`
   and `gh api repos/OWNER/REPO --jq .permissions`. A Mac's non-interactive ssh shell has no Homebrew on its PATH, hence the
   export.
 - **A branch delete** needs no clone: `gh api repos/OWNER/REPO/branches/BRANCH --jq .commit.sha` (it is there),

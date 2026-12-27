@@ -57,7 +57,6 @@ export const PAGE_OMITTED_WORK_FIELDS = [
   'ledgerRead',
   'spendRead',
   'mainCloneAccess',
-  'diskCleanup',
   'holdAsk',
   'dispatcherAsk',
   'fanOut',

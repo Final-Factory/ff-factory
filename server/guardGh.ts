@@ -4,6 +4,7 @@
 // planted in the clone could not already read or do.
 import { trustedGh } from '../machine/evidenceGate.ts';
 import { type OffThreadOptions, runOffThread } from './hostProbe.ts';
+import { ownGhEnv } from './ownGh.ts';
 import type { RunResult } from './proc.ts';
 import { launchedProgram } from './safeGit.ts';
 
@@ -16,6 +17,8 @@ export function fencedGh(gh: string, args: string[], env: NodeJS.ProcessEnv): { 
 }
 
 export async function ghOffThread(args: string[], timeoutMs: number, opts: OffThreadOptions = {}): Promise<RunResult> {
+  // The caller's own environment (its run's) wins; else this process's vault token (w11633).
+  if (!opts.env) opts = { ...opts, env: { ...process.env, ...ownGhEnv(`gh ${args.slice(0, 2).join(' ')} (a guard's check)`) } };
   let p: ReturnType<typeof fencedGh>;
   try {
     p = fencedGh(trustedGh(), args, opts.env ?? process.env);

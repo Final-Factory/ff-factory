@@ -987,7 +987,7 @@ export async function cloneRepo(l: Pick<Layout, 'repo'>, url: string, relative =
         const tail = (r.stderr || r.stdout).trim().split('\n').slice(-2).join(' ');
         throw new Error(
           /could not read Username|Authentication failed|terminal prompts disabled|Repository not found/i.test(tail) && !env
-            ? `git clone failed (${r.code}): this computer has no GitHub login that can read ${url}, and the portal sent no GitHub token with the join (machines.githubFromVault is off for this machine, or its person has no usable vault GitHub token): ${tail}`
+            ? `git clone failed (${r.code}): the portal sent no GitHub token with the join, and ${url} is private (its person has no usable GitHub token in the vault, or machines.githubFromVault is off for this machine: add one on the Token vault page, then join again): ${tail}`
             : `git clone failed (${r.code}): ${tail}`,
         );
       }
@@ -1003,14 +1003,14 @@ export async function cloneRepo(l: Pick<Layout, 'repo'>, url: string, relative =
   // (BEAST, w596): set it here, so symlinks check out as plain files the way a person's clone has them.
   if (isWin) await must('git config', 'git', ['-C', l.repo, 'config', 'core.symlinks', 'false']);
   await must('git lfs install', 'git', ['-C', l.repo, 'lfs', 'install', '--local']);
-  // An update (w613) fetches nothing: the clone is there, and the daemon fetches with the user's own credentials when it
-  // next makes a sandbox. Over ssh a Mac's keychain is out of reach and git fetch fails there (m5, 2026-10-07).
-  if (!fetchOrigin) return void say(`Kept the root's clone of the game repo as it is (no fetch: the daemon fetches with your own credentials when it next makes a sandbox).`);
+  // An update (w613) fetches nothing: the clone is there, and the daemon fetches with the portal's vault token when it
+  // next makes a sandbox (w11633). Over ssh a Mac's keychain is out of reach and git fetch fails there (m5, 2026-10-07).
+  if (!fetchOrigin) return void say(`Kept the root's clone of the game repo as it is (no fetch: the daemon fetches with the vault's GitHub token when it next makes a sandbox).`);
   say('Fetching origin...');
   // With the join's GitHub token too (w58): a private repo's fetch fails without it, as the clone would have.
   if (!seedFrom) return void (await must('git fetch', 'git', [...lowSpeedGit, '-C', l.repo, 'fetch', '--prune', '--progress', 'origin'], { live: true, ...(cloneEnv(process.env) ? { env: cloneEnv(process.env) } : {}) }));
   const r = await exec('git', ['-c', 'credential.interactive=never', ...lowSpeedGit, '-C', l.repo, 'fetch', '--prune', 'origin'], { env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }, timeoutMs: 10 * 60_000 });
-  if (r.code !== 0) say(`(Could not fetch origin here: ${(r.stderr || r.stdout).trim().split('\n').pop()}. The seed is enough; the daemon fetches with the user's own credentials when it next makes a sandbox.)`);
+  if (r.code !== 0) say(`(Could not fetch origin here: ${(r.stderr || r.stdout).trim().split('\n').pop()}. The seed is enough; the daemon fetches with the vault's GitHub token when it next makes a sandbox.)`);
 }
 
 /**
@@ -1024,10 +1024,10 @@ export async function repoIsPrivate(url: string): Promise<boolean> {
 
 /**
  * The clone of a private repo is fetched again after the install (w58): by the daemon when it makes a sandbox
- * (machine/sandboxes.ts) and by git in the sandboxes. On a computer whose own GitHub login cannot read it (cassidy-pc), each
+ * (machine/sandboxes.ts) and by git in the sandboxes. With no login that can read it (cassidy-pc), each
  * of those failed "could not read Username", so the token the join brought (FF_INSTALL_GH_TOKEN) is kept owner-only in
  * <secrets>/github-token, and the clone's own config, which its worktrees share, names a helper that answers it for
- * github.com. A public repo keeps none: the computer's own login, as before, and an earlier helper is taken away. A
+ * github.com. A public repo keeps none (it asks for no login), and an earlier helper is taken away. A
  * session's own token (the daemon's githubNetEnv) comes after the clone's config in git's order and still wins. With no
  * token (an update) it changes nothing. Answers whether a helper is kept. Exported for tests.
  */

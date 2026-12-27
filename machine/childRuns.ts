@@ -297,6 +297,7 @@ const LIGHT_CHILD_DOES: Record<ToDaemon['type'], boolean> = {
   ffu_slot_count: true,
   fs: true,
   gh_app_tokens: true,
+  own_github: true,
   interrupt: true,
   machine_config_portal: true,
   mode: true,

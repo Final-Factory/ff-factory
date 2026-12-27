@@ -5572,9 +5572,19 @@ button.react-chip:hover {
   display: grid;
   gap: var(--s-2);
   max-width: min(420px, calc(100vw - 32px));
+  /* w11644: a click goes through a toast to what it lies over; only Dismiss takes one. */
+  pointer-events: none;
+}
+
+/* The menu drawer (39, 40) opens over the toasts, not under them. */
+.toasts.under-drawer {
+  z-index: 38;
 }
 
 .toast {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-2);
   padding: 10px 14px;
   border-radius: var(--radius);
   background: var(--panel-3);
@@ -5585,15 +5595,35 @@ button.react-chip:hover {
   overflow-wrap: anywhere;
 }
 
+.toast-text {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 44 px to tap, in the toast's own padding, so a one-line error is no taller than a one-line note. */
+.toast-x {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  margin: -12px -14px -12px 0;
+  padding: 0;
+  color: inherit;
+  pointer-events: auto;
+}
+
 .toast-error {
   border-color: rgba(255, 95, 95, 0.45);
   color: #ffc4c4;
 }
 
+.toast-warn {
+  border-color: var(--accent);
+}
+
 /* w8938: on a phone a toast at the foot lay over the message box (a live probe's still: two "Sent to your orchestrator
-   in …" over the box's first line). Up to the width at which the All projects view is one pane, toasts show at the top:
-   under the project tab bar (38 px) when there is one, and in the All projects view under its Chat / Waiting switch too
-   (48 px: e2e/masterLiveFindings.spec.ts measures both). A tap goes through one. It may lie over the first line of a
+   in …" over the box's first line). Up to the width at which the All projects view is one pane, toasts show at the top,
+   under the page's bars: the tab bar, a switch, the page's header with its menu button, its tabs (w11644: they lay over
+   the header; components/Toasts.tsx measures where the bars end and sets `top`). A tap goes through one. It may lie over the first line of a
    page for its few seconds, never over what a person types in or the bars they steer with. This replaces the phone rule
    that lifted them 80 px off the foot: that cleared a one-line message box and no taller one.
 
@@ -5610,7 +5640,6 @@ button.react-chip:hover {
     left: var(--s-3);
     right: var(--s-3);
     max-width: none;
-    pointer-events: none;
     gap: 0;
     border-radius: var(--radius);
   }
@@ -5620,7 +5649,6 @@ button.react-chip:hover {
   }
 
   .toast {
-    pointer-events: none;
     background: var(--border-2);
     border-color: var(--grey);
     box-shadow: none;
@@ -5637,17 +5665,14 @@ button.react-chip:hover {
     border-bottom-right-radius: 0;
   }
 
+  .toast-warn {
+    position: relative;
+    border-color: var(--accent);
+  }
+
   .toast-error {
     position: relative;
     border-color: rgba(255, 95, 95, 0.6);
-  }
-
-  body:has(.project-tabs) .toasts {
-    top: calc(env(safe-area-inset-top, 0px) + 38px + var(--s-2));
-  }
-
-  body:has(.master-switch) .toasts {
-    top: calc(env(safe-area-inset-top, 0px) + 38px + 48px + var(--s-2));
   }
 }
 
@@ -9630,6 +9655,13 @@ a.wc-pr:hover {
   font-weight: 700;
   line-height: 18px;
   text-align: center;
+}
+
+/* w11643: All projects' number is the sum of the others, not one more card of its own: an outline, its title says where. */
+.project-tab-badge.sum {
+  background: transparent;
+  color: inherit;
+  box-shadow: inset 0 0 0 1.5px var(--accent);
 }
 
 .tabs-body {
