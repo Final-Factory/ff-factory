@@ -4922,6 +4922,7 @@ export class Daemon {
   /** What reads the repositories in a removed worker's temp folder; a test names another. */
   private tempGit: GitRun | undefined;
   private removalRetryMs = 5000;
+  private removalUserMs = 2000;
 
   /**
    * w11194: what still waits for a worker the portal removes, or undefined: the folder of one that said DONE goes unlooked at, so
@@ -4954,7 +4955,7 @@ export class Daemon {
         // The worker was stopped a moment ago: what it started gets some seconds to end.
         let user = await this.programIn(temp);
         for (let n = 0; user && n < 5; n++) {
-          await new Promise((r) => setTimeout(r, 2000));
+          await new Promise((r) => setTimeout(r, this.removalUserMs));
           user = await this.programIn(temp);
         }
         if (user) return kept(user);

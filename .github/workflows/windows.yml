@@ -83,6 +83,8 @@ on:
       - 'server/w11194SaidDone.test.ts'
       - 'server/w11194ClosedWait.test.ts'
       - 'server/w11677Review.test.ts'
+      - 'server/w11679ClosedTemp.test.ts'
+      - 'server/test/closedTemp.fixtures.ts'
       - 'machine/closedTempUnsaved.ts'
       - 'machine/closedSince.ts'
       - 'server/sessionSweep.ts'
