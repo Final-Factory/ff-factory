@@ -171,6 +171,7 @@ machine/w11595ProjectTools.test.ts | machine/daemon.ts, server/agentGit.ts | a l
 server/w11620BuildTemp.test.ts | server/buildTemp.ts, server/saveWork.ts | a build's process looked up and found gone by Windows, and its settings told from a worker's edit in a checkout with CRLF files (w11620)
 server/w11567LeftHosts.test.ts | machine/leftHosts.ts, machine/daemon.ts | a starting host's folder kept and taken back, and a host of another protocol left alone mid-turn, with real processes and Windows' folder rules (w11567)
 server/w11567Door.test.ts | machine/door.ts, machine/portalCalls.ts | whose worker, sandbox and file a portal's message names, read from the labels under Windows' paths (w11567)
+server/w11567PortalFacts.test.ts | machine/portalFacts.ts | what each portal said is kept per project, and read across them it fails closed (w11567)
 server/w11567FolderLock.test.ts | machine/folderLock.ts | the folder lock by Windows' share mode, with a hung and a killed process and a child it left (w11567)
 server/w11567InsideRecord.test.ts | machine/childInside.ts, machine/handoverCode.ts, scripts/worker/codeHeal.ts, machine/childDaemons.ts | the check before a put-back finds app.old's files where Windows keeps them, and refuses before the rollback script runs (w11567)
 server/w11567ScopeLabels.test.ts | machine/scopeLabel.ts, machine/sandboxWorkers.ts | whose each folder is, written beside it with Windows' paths and renames (w11567)

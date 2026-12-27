@@ -89,7 +89,7 @@ export const LOG_SOURCES: Record<string, SourceDef> = {
   // w11695: a project's log is not another project's to read, so these two answer only the ops worker and a hub owner's own
   // orchestrator (server/cellAgents.ts mayReadCells, asked by Agents.portalLogsFor); every other session is refused.
   cell: { kind: 'cell_log', what: "one project cell's own journal (fff-cell@<id>.service; project: its id), for the ops worker and a hub owner's own orchestrator only" },
-  cell_agents: { kind: 'cell_agents', what: "one project cell's live agents (project: its id): each one's id, role, person, and the account it runs on (name, last four characters, owner) with whether that account is refused or used up, for the ops worker and a hub owner's own orchestrator only" },
+  cell_agents: { kind: 'cell_agents', what: "one project cell's live agents (project: its id): each one's id, role, person, and the account it runs on (name, last four characters, owner) with whether that account is refused or used up, after a first line with the project's card review mode, for the ops worker and a hub owner's own orchestrator only" },
   cleanup: { kind: 'cleanup', what: "a computer's clean-up passes as the portal keeps them (data/cleanup/<machine>/cleanup-log.jsonl; no machine: this host's own), one line per pass, per item removed, kept or planned" },
   update_result: { kind: 'doc', file: 'update.result.json', what: "data/update.result.json: how the last portal update ended (ok or the error, the commit before and after)" },
   update_verified: { kind: 'doc', file: 'update.verified.json', what: 'data/update.verified.json: the last update the VM verified healthy (its commit); the machines are updated after it' },

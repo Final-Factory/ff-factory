@@ -136,7 +136,7 @@ export const CAP_REFUSED_HOLD_MS = 60_000;
  * Whether a start was refused because the worker's person's Claude pool is held (w1129: PoolHeldError from machineRunEnv,
  * every token over its caps or used up until a reset), not because it has no token at all, which no waiting cures.
  */
-export const poolHeld = (e: unknown) => (e as Error)?.name === 'PoolHeldError' && (!!(e as { next?: string }).next || /token pool is (held|used up)/.test((e as Error).message));
+export const poolHeld = (e: unknown) => (e as Error)?.name === 'PoolHeldError' && !!(e as { waits?: boolean }).waits;
 
 
 /** The prompt stream for one query(): messages pushed here become user turns, in order. */
@@ -1501,7 +1501,7 @@ export class AgentSession implements SessionHandle {
         });
         this.lastTurnText = text;
         const spent = this.costBase + total;
-        this.update({ turns: this.info.turns + 1, costUsd: spent, ...this.sdkTotal(total), lastResult: reportClip(text), lastResultAt: new Date().toISOString(), lastTurnCostUsd: Math.max(0, spent - this.costAtTurnOpen) });
+        this.update({ turns: this.info.turns + 1, costUsd: spent, ...this.sdkTotal(total), lastResult: reportClip(text), lastResultOk: m.subtype === 'success' && !m.is_error, lastResultAt: new Date().toISOString(), lastTurnCostUsd: Math.max(0, spent - this.costAtTurnOpen) });
         this.events.emit('result', this, m.subtype);
         if (!this.stateEvents) {
           // Older CLI without state events: best effort from the result itself.
@@ -2954,8 +2954,9 @@ export class SessionManager {
       const why = (e as Error).message;
       this.deliverError = why;
       if (q.resumeOf) this.resumeRefused?.(q.resumeOf.work, q.id);
-      // w5921: the dispatcher waits for its pool's reset like a worker (a weekly reset can be days away), but parks nothing.
-      const pool = (s.info.kind === 'worker' || (s.info.kind === 'orchestrator' && s.info.orchestratorRole === 'dispatcher')) && poolHeld(e);
+      // w5921: the dispatcher waits for its pool's reset like a worker (a weekly reset can be days away), but parks nothing;
+      // w11685: so does a person's orchestrator.
+      const pool = (s.info.kind === 'worker' || s.info.kind === 'orchestrator') && poolHeld(e);
       if (pool !== (q.on === 'pool')) {
         q.on = pool ? 'pool' : 'machine';
         this.saveQueue();
@@ -3006,7 +3007,7 @@ export class SessionManager {
     if (marked) return this.queue.find((q) => q.id === id && q.from === from && q.text === text)?.uuid ?? queue(marked, 'machine');
     // A worker whose person's Claude pool is held (w1129): its message waits for the pool, never refused or dropped. On
     // 2026-10-12 every wake-up, gate resume and dispatcher follow-up to lothsahn's workers was refused this way for hours.
-    const pooled = (e: unknown) => s.info.kind === 'worker' && poolHeld(e);
+    const pooled = (e: unknown) => (s.info.kind === 'worker' || s.info.kind === 'orchestrator') && poolHeld(e);
     // w2231: a worker whose request is Blocked on its pool's usage limit: a harness message waits parked with the rest (no
     // placement, no start); a person's or an orchestrator's tries again now, its parked ones first.
     // w8685: the same for one whose parked messages are kept (its usage gate was released without starting it): a check-in

@@ -252,6 +252,8 @@ export class CellProxy {
   /** w10805: cells that answered PUT /internal/account-state or PUT /internal/user-prefs with 404 (older than w10805), logged once each. */
   private readonly noAccountStateRoute = new Set<string>();
   private readonly noUserPrefsRoute = new Set<string>();
+  /** The pool settings a cell last said it holds another value of (w11685), by cell id. */
+  private readonly prefsKept = new Map<string, string>();
   /**
    * The cells that answered the hub's `{probe: true}` with a 200 since it last saw them fail: only they are sent a token.
    * A cell older than w8926 (404) or one whose vault key is missing (503) never is.
@@ -929,7 +931,18 @@ export class CellProxy {
       if (r.status >= 200 && r.status < 300) {
         this.sent.set(key, { at: now, body: text });
         if (p === '/internal/account-state') this.noAccountStateRoute.delete(cell.id);
-        if (p === '/internal/user-prefs') this.noUserPrefsRoute.delete(cell.id);
+        if (p === '/internal/user-prefs') {
+          this.noUserPrefsRoute.delete(cell.id);
+          // w11685: whether the project took a changed setting, and which it holds another value of, so a setting that does
+          // not reach a project shows in this portal's log (on 2026-12-27 nothing said why one had not).
+          const a = parsed(r.body) as { changed?: unknown; kept?: unknown } | undefined;
+          const kept = Array.isArray(a?.kept) ? a.kept.filter((x): x is string => typeof x === 'string').slice(0, 20).map((x) => x.slice(0, 200)).join('; ') : '';
+          if (a?.changed === true) this.log(`cell ${cell.id}: took the people's changed preferences`);
+          if (kept !== (this.prefsKept.get(cell.id) ?? '')) {
+            this.prefsKept.set(cell.id, kept);
+            this.log(`cell ${cell.id}: ${kept ? `its own pool setting stays for ${kept} (set there; it follows the next change made on the main portal)` : "every pool setting is the main portal's again"}`);
+          }
+        }
         if (p === '/internal/project') {
           const n = (parsed(r.body) as { requestNumbers?: { from?: unknown; usedBefore?: unknown } } | undefined)?.requestNumbers;
           if (typeof n?.from === 'number' && typeof n.usedBefore === 'number') this.d.tookNumbers?.(cell.id, n.from, n.usedBefore);

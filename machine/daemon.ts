@@ -89,7 +89,6 @@ import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
 import { SelfUpdater, readJson as readJsonFile, type PublishedOrigin } from './selfUpdate.ts';
 import { installSshOf } from './installSsh.ts';
 import { PortalPin, hostOf, onPortalRedirect, pinnedHosts } from './portalPin.ts';
-import { Delivery } from './delivery.ts';
 import { LEFT_HOSTS, LeftHosts } from './leftHosts.ts';
 import { HOST_WATCH, HostWatch, endHostTree, folderLastWrite, hostIdentity, lingeringRefusal, realHostProcs, removeHostDir, trimOutbox, unsentBytes, type HostProcs, type LingeringHost } from './hostWatch.ts';
 /** The exit code of a daemon that ends for a newer one of its machine: its supervisor stops instead of starting it again. */
@@ -124,8 +123,8 @@ import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, swee
 import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
 import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
-import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } from './switchHolds.ts';
-import { longRunHolds, type LongRunHold } from './longRunHold.ts';
+import { batchUnityIn, holdKey, holdParts, nightsOf, runningNights, slotRunsFor, switchHoldRefusal, type NightState } from './switchHolds.ts';
+import { longRunHolds, nightWords, type LongRunHold } from './longRunHold.ts';
 import { liveRunGuardModeOf } from './liveRunGuard.ts';
 import { ReadLog, readLogModeOf } from './readLog.ts';
 import { gitPackagesModeOf } from './gitPackages.ts';
@@ -155,7 +154,7 @@ import { lowStart } from '../server/lowStart.ts';
 import { LOOP_RENAME, heldPartLine, makeSessionGit, probeSessionTmp, sessionGitParent, sweepSessionGits, type SessionGitMode } from '../server/sessionGit.ts';
 import { readImage } from '../server/images.ts';
 import { publishFromMachine } from './review.ts';
-import { PortalCalls } from './portalCalls.ts';
+import { PortalFacts, Portals } from './portalFacts.ts';
 import { LOG_MAINTAIN_EVERY_MS, maintainLogs, maintenanceLine } from './logRetention.ts';
 import { DEV_TIER_SNIPPET, LiveSession, ProcessBirths, gameCommand, type LiveDeps } from './live.ts';
 import { backupScenes, idleCloseEditor, idleClosedDetail, idleReopenNote, putBackMats, snapshotMats, type MatSnapshot } from './liveIdle.ts';
@@ -1309,11 +1308,6 @@ const USAGE_DEFAULT_MINUTES = 15;
 // Never a Claude OAuth token in the daemon log (the launch spec carries the host's, server/secrets.ts).
 const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a.map((x) => (typeof x === 'string' ? redactSecrets(x) : redactValue(x))));
 
-/** The portal's pending check-ins by session (ISO times) as ms; an unreadable one is left out. */
-function wakesOf(w: Record<string, string>): Map<string, number> {
-  return new Map(Object.entries(w).map(([id, at]) => [id, Date.parse(at)] as [string, number]).filter(([, t]) => Number.isFinite(t)));
-}
-
 /** w10397: a start prepared longer ago than this is checked again by runSpec: its folders may have changed since. */
 const PREPARED_RUN_MS = 60_000;
 interface PreparedRun {
@@ -1358,15 +1352,15 @@ export class Daemon {
   /** The processes running now (the pool's cached listing). */
   private readonly procs: () => Promise<{ pid: number; ppid: number; cmd: string }[]>;
   private readonly events = new EventEmitter();
-  private outbox: string[] = [];
-  /** w11647: which transcript lines the portal has on its disk. */
-  private readonly delivery = new Delivery((n) => this.send({ type: 'mark', n }));
-  /** Tool calls to the portal; the ones that set a request's wait are held across an outage (w2422, machine/portalCalls.ts). */
-  private readonly calls = new PortalCalls({
-    open: () => this.ws?.readyState === WebSocket.OPEN,
-    send: (msg) => this.send(msg as FromDaemon),
-    log: (line) => log(line),
-  });
+  /** What each portal said and what waits for it, by project (w11567, machine/portalFacts.ts); one portal today. */
+  private readonly portals = new Portals(
+    new PortalFacts(() => scopeOf(this.cfg), {
+      open: () => this.ws?.readyState === WebSocket.OPEN,
+      send: (msg) => this.send(msg as FromDaemon),
+      mark: (n) => this.send({ type: 'mark', n }),
+      log: (line) => log(line),
+    }),
+  );
   /** Per session, the sends still fetching their attachments: later messages wait for them, so the order holds. */
   private readonly sending = new Map<string, Promise<void>>();
   private attempt = 0;
@@ -1383,10 +1377,6 @@ export class Daemon {
   private stopped = false;
   /** What keeps the machine awake while agents run: caffeinate on a Mac, a PowerShell holding SetThreadExecutionState on Windows. */
   private caffeinate?: PipedChild;
-  /** The machine's agent cap (the portal's welcome.maxSessions, w536): its sandboxes' and standing agents mid-turn together. */
-  private maxSessions = 3;
-  /** w10894: its agent limit as the portal means it (welcome.agentLimit); undefined from an older portal. */
-  private agentLimit?: number;
   private readonly timers: NodeJS.Timeout[] = [];
   private readonly makeSession: SessionFactory;
   /** Agents run in agent hosts (cfg.agentHosts; tests that give a session factory run them in this process). */
@@ -1523,13 +1513,9 @@ export class Daemon {
   private benchPassed?: Record<string, PassedMark>;
   private benchWritten = '';
   private benchRaised = '';
-  /** The pending wake_me check-ins of this machine's sessions (ms), as the portal last said (welcome, `resumable`; w1196). */
-  private wakesOwn = new Map<string, number>();
   /** w10895: what deleted light folders left under the worker root (machine/slotLeavings.ts), and what of it stays. */
   private leavings?: SlotLeavings;
   private leavingsKept: Leaving[] = [];
-  /** The machine's limit on light folders while they are retired there, as the portal last said. */
-  private lightLimit?: number;
   /** The machine's Steam client: installed, running, signed in, as which account (w2459, machine/steamClient.ts). */
   private steamClient?: SteamClientWatch;
   /** What it last sent of the supervisor's self-reboot file (w6792), as JSON: sent again only when it changes, and after each hello. */
@@ -1547,12 +1533,6 @@ export class Daemon {
   private cliScrub?: CliScrubber;
   /** The secrets named so far as too short to mask by value (logged once each, by name). */
   private skippedNamed = new Set<string>();
-  /** The sessions the portal's last welcome listed for this machine: a process of one of them is this machine's. */
-  private portalSessions = new Set<string>();
-  /** w11545: workers some of whose requests are in another portal (the welcome's `partKnown`): what they left is not this portal's to judge. */
-  private partKnown = new Set<string>();
-  /** The portal's welcome came since this daemon started: until then who is live or waited for is not known (w1196). */
-  private welcomed = false;
   /** Where the `unity-slot` commands are, once written (first on agents' PATH). */
   private slotBin?: string;
   /** w5838: the Low copies of claude, node, gh and uv, checked against their sources before each run (lowIntegrity.ts LowCopies). */
@@ -1673,21 +1653,6 @@ export class Daemon {
   private closedSince = new ClosedSince();
   /** Likewise since when each is finished or closed (finishedSessionDirs), for the bulk of a finished worker's folder. */
   private doneSince = new ClosedSince();
-  /**
-   * Sessions here that a request still waits for, as the portal last said (welcome, `resumable`; server/resumable.ts, w1097):
-   * their temp folders stay while they are stopped. A portal from before w1097 sends none, and the sweep works as before.
-   */
-  private resumableOwn = new Set<string>();
-  /** Every session here with a request not closed, and its requests, as the portal last said (w1379); undefined: it never did. */
-  private ownersOwn?: Record<string, SessionOwner>;
-  /** w11174: sessions that may start again though no request or check-in names them; undefined: this portal does not say. */
-  private mayReturnOwn?: Set<string>;
-  /** w11194: closed workers that said DONE themselves, told that their temp folder is erased then (server/saidDone.ts); empty: this portal names none. */
-  private saidDoneOwn = new Set<string>();
-  /** w9027: when the portal last sent owners (cleanup facts' ownersAt). */
-  private ownersAt?: string;
-  /** w10073: priority ranks of open Queued FFU requests on the portal that can run here. */
-  private ffuQueued: number[] = [];
   private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; steadySlotTrim?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
 
   /**
@@ -1739,6 +1704,116 @@ export class Daemon {
     }
     return this.children?.sharedRootPeers() ?? [];
   }
+  // Each portal's facts (this.portals): what is read for the whole computer joins every portal's; the rest is the one portal's.
+  private get welcomed(): boolean {
+    return this.portals.welcomed;
+  }
+  private set welcomed(x: boolean) {
+    this.portals.only.welcomed = x;
+  }
+  private get portalSessions(): Set<string> {
+    return this.portals.sessions;
+  }
+  private set portalSessions(x: Set<string>) {
+    this.portals.only.sessions = x;
+  }
+  private get partKnown(): Set<string> {
+    return this.portals.partKnown;
+  }
+  private set partKnown(x: Set<string>) {
+    this.portals.only.partKnown = x;
+  }
+  private get strangers(): Set<string> {
+    return this.portals.strangers;
+  }
+  private get removedHere(): Set<string> {
+    return this.portals.removed;
+  }
+  private get resumableOwn(): Set<string> {
+    return this.portals.resumable;
+  }
+  private set resumableOwn(x: Set<string>) {
+    this.portals.only.resumable = x;
+  }
+  private get wakesOwn(): Map<string, number> {
+    return this.portals.wakes;
+  }
+  private set wakesOwn(x: Map<string, number>) {
+    this.portals.only.wakes = x;
+  }
+  private get ownersOwn(): Record<string, SessionOwner> | undefined {
+    return this.portals.owners;
+  }
+  private set ownersOwn(x: Record<string, SessionOwner> | undefined) {
+    this.portals.only.owners = x;
+  }
+  private get ownersAt(): string | undefined {
+    return this.portals.ownersAt;
+  }
+  private set ownersAt(x: string | undefined) {
+    this.portals.only.ownersAt = x;
+  }
+  private get mayReturnOwn(): Set<string> | undefined {
+    return this.portals.mayReturn;
+  }
+  private set mayReturnOwn(x: Set<string> | undefined) {
+    this.portals.only.mayReturn = x;
+  }
+  private get saidDoneOwn(): Set<string> {
+    return this.portals.saidDone;
+  }
+  private set saidDoneOwn(x: Set<string>) {
+    this.portals.only.saidDone = x;
+  }
+  private get ffuQueued(): number[] {
+    return this.portals.ffuQueued;
+  }
+  private set ffuQueued(x: number[]) {
+    this.portals.only.ffuQueued = x;
+  }
+  private get timedSent(): ReadonlySet<string> | undefined {
+    return this.portals.timedSent;
+  }
+  private set timedSent(x: ReadonlySet<string> | undefined) {
+    this.portals.only.timedSent = x;
+  }
+  private get maxSessions(): number {
+    return this.portals.only.maxSessions;
+  }
+  private set maxSessions(x: number) {
+    this.portals.only.maxSessions = x;
+  }
+  private get agentLimit(): number | undefined {
+    return this.portals.only.agentLimit;
+  }
+  private set agentLimit(x: number | undefined) {
+    this.portals.only.agentLimit = x;
+  }
+  private get lightLimit(): number | undefined {
+    return this.portals.only.lightLimit;
+  }
+  private set lightLimit(x: number | undefined) {
+    this.portals.only.lightLimit = x;
+  }
+  private get poolSettings(): SandboxPoolSettings | null | undefined {
+    return this.portals.only.poolSettings;
+  }
+  private set poolSettings(x: SandboxPoolSettings | null | undefined) {
+    this.portals.only.poolSettings = x;
+  }
+  private get outbox(): string[] {
+    return this.portals.only.outbox;
+  }
+  private set outbox(x: string[]) {
+    this.portals.only.outbox = x;
+  }
+  private get delivery(): PortalFacts['delivery'] {
+    return this.portals.only.delivery;
+  }
+  private get calls(): PortalFacts['calls'] {
+    return this.portals.only.calls;
+  }
+
   private get resumable(): Set<string> {
     const v = this.rootPeers.view();
     return v ? new Set([...this.resumableOwn, ...v.resumable]) : this.resumableOwn;
@@ -3761,6 +3836,7 @@ export class Daemon {
         if (jl) log(jl);
         // w7104: where an agent host's signal came from, so the portal drops one the next daemon reads again.
         const pos = takeSignalPos(s, name);
+        if (name === 'turnEnd') this.sendLongRuns();
         this.out({ type: 'signal', name, sessionId: s.info.id, arg: name === 'permission' ? undefined : arg, ...(meta?.compaction ? { meta: { compaction: meta.compaction } } : {}), ...(pos ? { pos } : {}) });
         this.awake();
       });
@@ -4819,13 +4895,8 @@ export class Daemon {
     return this.portalSessions.has(id) || this.entries.has(id) || is(this.portalSessions) || is(this.entries.keys());
   }
 
-  /** w11545: agents running here that the last welcome did not name. They run on, and nothing of theirs is judged finished. */
-  private readonly strangers = new Set<string>();
 
-  /** w11545: sessions the portal had removed here: their hosts are this daemon's to end (hostWatch), known or not. */
-  private readonly removedHere = new Set<string>();
-
-  /** w11687: those of them that may have left a temp folder here, kept over a restart: only packClosedTemp asks. */
+  /** w11687: the workers this portal removed that may have left a temp folder here, kept over a restart: only packClosedTemp asks. */
   private removedRecord?: RemovedWorkers;
   private get removedWorkers(): RemovedWorkers {
     return (this.removedRecord ??= new RemovedWorkers(path.join(appDirOfConfig(this.cfg), 'removed-workers.json'), (line) => log(`clean-up: ${line} (w11687)`)));
@@ -7620,6 +7691,7 @@ export class Daemon {
 
   /** This Mac's CPU, RAM, GPU and disk (the disk holding the clone), for the portal's meters (protocol 4), with its Unity editors (w469). */
   private async reportStats() {
+    this.sendLongRuns();
     // The GPU Whisper gives its VRAM back to the editors even while the link is down (w615).
     if (this.ws?.readyState !== WebSocket.OPEN && !this.voice) return;
     try {
@@ -7650,7 +7722,7 @@ export class Daemon {
       this.refreshFfuReport();
       const ffuSlots = this.ffuReport;
       // w8417: its live agents a night runs under (machine/longRunHold.ts): the portal moves none of them between turns.
-      this.send({ type: 'stats', stats, ciMemory: this.ciMemoryNow(), ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), longRuns: this.longRunHolds(), ...(this.children?.active() ? { projects: this.children.occupancy() } : {}) });
+      this.send({ type: 'stats', stats, ciMemory: this.ciMemoryNow(), ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), ...this.longRunReport(), ...(this.children?.active() ? { projects: this.children.occupancy() } : {}) });
     } catch (e) {
       log('stats:', (e as Error).message);
     }
@@ -8799,8 +8871,6 @@ export class Daemon {
   }
   /** w11175: sandboxes being renamed: the old name's homes move after its record has the new one. */
   private renaming = new Set<string>();
-  /** w11175: the timed runs whose results the portal holds (welcome); undefined: a portal that does not say. */
-  private timedSent?: ReadonlySet<string>;
   /** w10379: the clones a starting worker's light folder lacks (slotCaches.ts ensureStart), within the create op's time. */
   private async startClones(sandbox: string): Promise<void> {
     try {
@@ -11617,7 +11687,7 @@ export class Daemon {
       // w8417: a night running in its checkout keeps its agent from a restage, which would end the night with it.
       longRun: () => {
         const cwd = holder.e?.spec?.cwd;
-        return cwd ? longRunHolds([{ session: info.id, cwd, live: true }], (c) => this.nightsUnder(c))[0]?.what : undefined;
+        return cwd ? longRunHolds([{ session: info.id, cwd, live: true }], (c) => this.nightsUnder(c, info.id))[0]?.what : undefined;
       },
       editorUp: () => {
         const sb = holder.e?.spec?.sandbox;
@@ -11839,11 +11909,54 @@ export class Daemon {
     return [...this.entries.values()].filter((e) => e.s.live).length;
   }
 
-  /** w8417: the nights running in a checkout, from this machine's nightly roots (any OS). */
-  private nightsUnder(checkout: string) {
+  /** longRunHolds as the portal gets it. */
+  private longRunReport(): { longRuns: LongRunHold[]; longRunsUnknown?: string } {
+    const longRuns = this.longRunHolds();
+    return { longRuns, ...(this.nightsUnknown ? { longRunsUnknown: this.nightsUnknown } : {}) };
+  }
+
+  /**
+   * w11689: the same in a message of its own: before each stats report, whose other readings may fail, and before a turn's
+   * end, at which the portal may move the worker at once: a night started in that turn is known by then.
+   */
+  private sendLongRuns() {
+    if (this.ws?.readyState === WebSocket.OPEN) this.send({ type: 'long_runs', ...this.longRunReport() });
+  }
+
+  /** w11689: each night's state file as last read (switchHolds.ts NightReads.seen), and what was logged about them, once each. */
+  private readonly nightsSeen = new Map<string, NightState>();
+  private readonly nightsSaid = new Set<string>();
+  private lastLongRuns: LongRunHold[] = [];
+  /** Why the last longRunHolds may leave a night out; undefined when it read everything. */
+  private nightsUnknown?: string;
+
+  private sayNight(line: string) {
+    if (this.nightsSaid.has(line)) return;
+    if (this.nightsSaid.size >= 200) this.nightsSaid.clear();
+    this.nightsSaid.add(line);
+    log(line);
+  }
+
+  /**
+   * How a hold reads this machine's nights (any OS). w11689: the default folders count beside configured ones, so a
+   * nightlyRoots that names another folder, or lost every entry to withoutBadRoots, hides no night.
+   */
+  private nightReads() {
     const platform = machinePlatformOf(process.platform);
-    const roots = staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? defaultNightlyRoots(this.cfg.root);
-    return nightsIn({ roots, checkout, platform, alive: isAlive, now: Date.now() });
+    const all = [...(staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? []), ...defaultNightlyRoots(this.cfg.root)];
+    const roots = [...new Map(all.map((r) => [holdKey(r, platform), r])).values()];
+    return { roots, platform, alive: isAlive, now: Date.now(), boot: bootedAtMs(), seen: this.nightsSeen, problem: (what: string, unknown: boolean) => {
+      this.sayNight(`nights (w11689): cannot read ${what}`);
+      if (unknown) this.nightsUnknown = `a night's state could not be read (${what.slice(0, 200)})`;
+    } };
+  }
+
+  /** w8417: the nights running in a checkout: also one a worker of it started (w11689), `session` among them. */
+  private nightsUnder(checkout: string, session?: string, nights = runningNights(this.nightReads())) {
+    const platform = machinePlatformOf(process.platform);
+    const key = holdKey(checkout, platform);
+    const sessions = [...this.entries].filter(([, e]) => e.spec?.cwd && holdKey(e.spec.cwd, platform) === key).map(([id]) => id);
+    return nightsOf(nights, { platform, checkout, sessions: session ? [...sessions, session] : sessions });
   }
 
   /**
@@ -11851,23 +11964,34 @@ export class Daemon {
    * (w1166 new code, w1076 another account, which a w1745 token switch's resend takes) that would stop their process and the night with it.
    */
   private longRunHolds(): LongRunHold[] {
+    this.nightsUnknown = undefined;
     try {
+      const nights = runningNights(this.nightReads()); // read once for all of them (w11689)
       // w10826: memoize nightsUnder by cwd within a single stats tick so agents sharing a checkout scan nightly state once.
       const byCwd = new Map<string, ReturnType<Daemon['nightsUnder']>>();
-      return longRunHolds(
+      const holds = longRunHolds(
         [...this.entries].map(([session, e]) => ({ session, cwd: e.spec?.cwd, live: e.s.live })),
         (cwd) => {
           let hit = byCwd.get(cwd);
           if (!hit) {
-            hit = this.nightsUnder(cwd);
+            hit = this.nightsUnder(cwd, undefined, nights);
             byCwd.set(cwd, hit);
           }
           return hit;
         },
       );
+      // w11689: a night no live worker here is tied to is held by nothing: said once, so a hold that misses one shows.
+      const held = holds.map((h) => h.what).join('; ');
+      for (const n of nights) {
+        if (!held.includes(`pid ${n.pid}`)) this.sayNight(`long-run holds (w11689): night ${n.tag ?? n.date ?? n.file}, attempt ${n.attempt ?? 1}, pid ${n.pid ?? 'unknown'} runs under no live worker of this daemon (its worker ${n.workerSession || 'unnamed'}, checkout ${n.checkout || 'unnamed'}): no worker's moves wait for it here`);
+      }
+      this.lastLongRuns = holds;
+      return holds;
     } catch (e) {
-      log(`long-run holds (w8417): ${(e as Error).message}`);
-      return [];
+      // w11689: not knowing is no "no night": the last answer stands for the workers still live.
+      log(`long-run holds (w8417): ${(e as Error).message}; the last answer stands (${this.lastLongRuns.length} held)`);
+      this.nightsUnknown = `its nights could not be read (${(e as Error).message.slice(0, 200)})`;
+      return this.lastLongRuns.filter((h) => this.entries.get(h.session)?.s.live);
     }
   }
 
@@ -11878,8 +12002,7 @@ export class Daemon {
   private async liveRunIn(id: string, sandboxPath: string): Promise<string[]> {
     if (liveRunGuardModeOf(this.cfg.liveRunGuard) === 'off') return [];
     const platform = machinePlatformOf(process.platform);
-    const roots = staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? defaultNightlyRoots(this.cfg.root);
-    const nights = nightsIn({ roots, checkout: sandboxPath, platform, alive: isAlive, now: Date.now() });
+    const nights = this.nightsUnder(sandboxPath);
     const holds = await this.slots.holds();
     return holdParts({ nights, runs: slotRunsFor(holds.reqs, id, sandboxPath, platform), batch: batchUnityIn(holds.unity, sandboxPath, platform) });
   }
@@ -11897,8 +12020,7 @@ export class Daemon {
   /** switchHold's check from holds already read (the slot cache refresh reads them once per tick and fails closed). */
   private switchHoldIn(sb: { id: string; path: string }, holds: Awaited<ReturnType<UnitySlots['holds']>>): string | undefined {
     const platform = machinePlatformOf(process.platform);
-    const roots = staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? defaultNightlyRoots(this.cfg.root);
-    const nights = nightsIn({ roots, checkout: sb.path, platform, alive: isAlive, now: Date.now() });
+    const nights = this.nightsUnder(sb.path);
     return switchHoldRefusal(sb.id, { nights, runs: slotRunsFor(holds.reqs, sb.id, sb.path, platform), batch: batchUnityIn(holds.unity, sb.path, platform) });
   }
 
@@ -12215,8 +12337,6 @@ export class Daemon {
     return agentLimitRefusal(this.census().midTurn, this.effectiveTotalCap());
   }
 
-  /** The pool settings the portal last sent (welcome). */
-  private poolSettings?: SandboxPoolSettings | null;
 
   /**
    * Keep the machine from idle-sleeping while any agent process is live: `caffeinate -i` on a Mac; on Windows a
@@ -12719,17 +12839,8 @@ export class Daemon {
           .then((a) => this.out({ type: 'remove_gone_result', id: msg.id, ...a }));
         return;
       case 'resumable':
-        this.resumable = new Set(msg.sessionIds);
-        this.lightLimit = msg.lightLimit;
-        if (msg.wakes) this.wakes = wakesOf(msg.wakes);
-        this.mayReturn = msg.mayReturn && new Set(msg.mayReturn);
-        this.saidDone = new Set(msg.saidDone);
-        if (msg.owners) {
-          this.owners = msg.owners;
-          this.ownersAt = new Date().toISOString();
-        }
+        this.portals.only.takeResumable(msg);
         this.noteClosed();
-        this.ffuQueued = msg.ffuQueued ?? [];
         this.writeSetAsides();
         this.writeSharedRootFacts();
         this.writeCleanupFacts();
@@ -12738,37 +12849,16 @@ export class Daemon {
         this.delivery.confirm(msg.n, msg.not);
         return;
       case 'welcome': {
-        this.delivery.welcomed(msg.marks === true);
-        this.timedSent = msg.timedSent && new Set(msg.timedSent);
-        // The machine's agent cap (w536; a portal before it sent the old main-clone max_agents here).
-        this.maxSessions = msg.maxSessions;
-        this.agentLimit = msg.agentLimit;
-        this.lightLimit = msg.lightLimit;
-        if (msg.resumable) this.resumable = new Set(msg.resumable);
-        if (msg.wakes) this.wakes = wakesOf(msg.wakes);
-        this.mayReturn = msg.mayReturn && new Set(msg.mayReturn);
-        this.saidDone = new Set(msg.saidDone);
-        if (msg.owners) {
-          this.owners = msg.owners;
-          this.ownersAt = new Date().toISOString();
-        }
-        this.ffuQueued = msg.ffuQueued ?? [];
-        this.portalSessions = new Set(msg.sessions.map((s) => s.id));
-        this.partKnown = new Set(msg.partKnown);
-        // w11563: restored since, so it is no longer this portal's to end once it moves to another
-        for (const id of [...this.portalSessions, ...this.partKnown]) this.removedHere.delete(id);
-        // w11545: before anything below writes who this portal knows. One it does not name that still runs may belong to a project's own
-        // portal by now: not this portal's to stop, so it runs on, and where it works stays taken (lingeringHosts), until a person ends it.
-        const runsHere = (id: string) => this.entries.has(id) || this.hostSessions.has(id);
-        for (const id of msg.removed ?? []) if (!this.portalSessions.has(id) && (!runsHere(id) || this.throughDoor({ type: 'remove', sessionId: id }))) this.removedHere.add(id); // its `remove` may have found this computer offline: stopped below
+        const portal = this.portals.only;
+        const { strange, dropped } = portal.takeWelcome(msg, {
+          here: [...this.entries.keys()].filter((id) => !this.portals.another(portal, this.labels.session(id))),
+          runs: (id) => !!this.entries.get(id)?.s.live || !!this.hostSessions.get(id)?.followed,
+          mayRemove: (id) => (!this.entries.has(id) && !this.hostSessions.has(id)) || this.throughDoor({ type: 'remove', sessionId: id }),
+        });
+        for (const id of strange) log(`agent ${id} runs here, but this computer's portal does not list it (w11545): left running, and its folder and sandbox stay its own`);
         // w11687: only this portal's own removals are in that list, never a worker that moved to another portal
-        this.removedWorkers.add((msg.removed ?? []).filter((id) => this.removedHere.has(id)));
+        this.removedWorkers.add((msg.removed ?? []).filter((id) => portal.removed.has(id)));
         this.removedWorkers.forget([...this.portalSessions, ...this.partKnown]);
-        const wereStrange = new Set(this.strangers);
-        this.strangers.clear();
-        for (const [id, e] of this.entries) if (!this.portalSessions.has(id) && !this.removedHere.has(id) && (e.s.live || this.hostSessions.get(id)?.followed)) this.strangers.add(id);
-        for (const id of this.strangers) if (!wereStrange.has(id)) log(`agent ${id} runs here, but this computer's portal does not list it (w11545): left running, and its folder and sandbox stay its own`);
-        this.welcomed = true;
         this.welcomedLink = this.ws;
         this.noteClosed();
         this.portalUnreachable = undefined;
@@ -12804,22 +12894,25 @@ export class Daemon {
         this.writeSharedRootFacts();
         this.writeCleanupFacts(); // w10337: with the portal's pool settings and owners at once, not at the next pass
         this.sayUnknownRule();
-        const known = this.portalSessions;
-        let dropped = [...this.strangers].filter((id) => !wereStrange.has(id)).length;
-        for (const [id, e] of this.entries) {
-          if (!known.has(id) && !this.strangers.has(id)) {
-            e.s.stop();
-            e.s.dispose?.();
-            this.entries.delete(id);
-            dropped++;
-          }
+        for (const id of dropped) {
+          const e = this.entries.get(id);
+          e?.s.stop();
+          e?.s.dispose?.();
+          this.entries.delete(id);
         }
         // A dropped session's host closes in a moment; its sandbox is not free until it has (w799).
-        if (dropped) this.reportSandboxes();
+        if (dropped.length || strange.length) this.reportSandboxes();
         return;
       }
       case 'send': {
         const id = msg.info.id;
+        const portal = this.portals.only;
+        const taken = this.portals.idTaken(portal, id, this.labels.session(id));
+        if (taken) {
+          log(`start of ${id} refused: ${taken}`);
+          this.out({ type: 'failed', sessionId: id, error: taken });
+          return;
+        }
         const mine = this.childSpec(msg.spec, id);
         if ('refuse' in mine) {
           log(`start of ${id} refused: ${mine.refuse}`);
@@ -12827,8 +12920,9 @@ export class Daemon {
           return;
         }
         msg.spec = mine;
-        this.strangers.delete(id);
-        this.removedHere.delete(id);
+        portal.sentTo.add(id);
+        portal.strangers.delete(id);
+        portal.removed.delete(id);
         this.removedWorkers.forget([id]);
         if (isLightId(msg.spec.sandbox)) this.lightSent.set(msg.spec.sandbox!, Date.now());
         // w8913 S3: a child's start also needs its parent's admission (asked below, before delivery); its refusal goes back to
@@ -13237,13 +13331,15 @@ export class Daemon {
         return;
       case 'remove': {
         const e = this.entries.get(msg.sessionId);
-        if (msg.split) this.partKnown.add(msg.sessionId);
+        const portal = this.portals.only;
+        if (msg.split) portal.partKnown.add(msg.sessionId);
         const erase = !this.notErasable(msg.sessionId); // w11194: asked before it is let go too
         const known = this.ownPortalKnows(msg.sessionId); // w11545: asked before it is let go; what another portal's worker left stays
         const waits = this.removalWaits(msg.sessionId); // w11194: likewise
-        this.strangers.delete(msg.sessionId);
-        if (!this.partKnown.has(msg.sessionId)) this.removedHere.add(msg.sessionId); // w11563: one the other portal has too stays that portal's
-        if (known && !this.partKnown.has(msg.sessionId)) this.removedWorkers.add([msg.sessionId]); // w11687
+        portal.sentTo.delete(msg.sessionId);
+        portal.strangers.delete(msg.sessionId);
+        if (!portal.partKnown.has(msg.sessionId)) portal.removed.add(msg.sessionId); // w11563: one the other portal has too stays that portal's
+        if (known && !portal.partKnown.has(msg.sessionId)) this.removedWorkers.add([msg.sessionId]); // w11687
         e?.s.stop();
         e?.s.dispose?.();
         this.entries.delete(msg.sessionId);

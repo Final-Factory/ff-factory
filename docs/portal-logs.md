@@ -53,7 +53,10 @@ portal_logs {source: "cell", project: "final-factory", since: "2026-12-26T18:00:
 portal_logs {source: "cell_agents", project: "final-factory", grep: "state: refused"}
 ```
 
-`cell_agents` gives one line per agent that is neither stopped nor failed: its id, role, person, account (name and last
+The first line of `cell_agents` is the project's card review mode (w11569): `card review: log (default)`, or `(set in this
+project)` when it has its own `cardReview` setting.
+
+Then `cell_agents` gives one line per agent that is neither stopped nor failed: its id, role, person, account (name and last
 four characters), the account's owner, and a state: `ok`, `refused` (Claude refused the account itself), `used up` (with
 the time it has room again), `unusable` (the pool gives it no work, with why) or `unknown` (no account recorded, or one
 that project's vault does not hold). The state is what the cell itself knows, so a mark only the hub holds is not in it.
