@@ -3657,7 +3657,7 @@ LothDesktop and Beast, not just when BEAST is full").
     `.github/workflows`. A vault token can push the same files from every computer, so placement has nothing to choose.
   - **A 401 over ssh is not a bad login** (w5546): a Windows ssh session with key sign-in cannot read Credential Manager, and
     a Mac's ssh cannot read the login Keychain, so gh there sends no token ("The token in default is invalid", HTTP 401).
-    This still matters for the ops worker's route ([ops-worker.md](ops-worker.md), "Git and GitHub jobs").
+    The ops worker no longer uses a computer's login (w11641; [ops-worker.md](ops-worker.md), "Git and GitHub jobs").
 - **Work that needs a Live view goes to BEAST first** (w1600, Ben, 2026-10-19: "can you prioritize beast for stuff that
   needs live view? live view is often too slow"; the w1466 Siege Carapace view had run at about 3 fps on lothdesktop). A
   Live view streams the sandbox editor's game to a person ([live-view.md](live-view.md)), so the editor's machine sets its
