@@ -3797,9 +3797,9 @@ export class Daemon {
       repoPath: cfg.repoPath,
       git: (args) =>
         new Promise((resolve, reject) =>
-          gitExecFile(['-C', cfg.repoPath, ...args], { timeout: 60_000, windowsHide: true, maxBuffer: 8 << 20, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' } }, (err, stdout) => {
+          gitExecFile(['-C', cfg.repoPath, ...args], { timeout: 60_000, windowsHide: true, maxBuffer: 8 << 20, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' } }, (err, stdout, stderr) => {
             const code = err ? (err as { code?: unknown }).code : 0;
-            if (typeof code === 'number') resolve({ code, out: stdout });
+            if (typeof code === 'number') resolve({ code, out: stdout, err: stderr });
             else reject(new Error(`git ${args[0]}: ${err!.message.slice(0, 300)}`));
           }),
         ),

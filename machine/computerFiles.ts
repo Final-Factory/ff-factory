@@ -12,14 +12,16 @@ import type { ComputerFile, ComputerFileOrder, ComputerFilesAnswer } from '../sh
 import { INBOX_DIR } from '../shared/attachments.ts';
 import { fixturesDir, onDriveC, sha256Of } from './labFixtures.ts';
 
-export const INBOX_COPY = /^att_[a-z0-9]{12}-[^/\\:\0]+$/;
+export const INBOX_COPY = /^att_[a-z0-9]{12}-[^/\\:\u0000-\u001f\u007f]+$/;
 export const FIXTURE_FILE = /^[a-z0-9][a-z0-9._-]*$/i;
 
 const DAY = 86_400_000;
 /** The clone must have fetched this lately for "no test names it" to mean anything. */
 const FETCHED_MS = 2 * DAY;
+/** An order older than this is not carried out: the portal gives up on it after 120 s (server/machines.ts) and may have changed its mind. */
+const ORDER_MS = 90_000;
 /** Branches whose tests run on a schedule or before a release. */
-const TEST_BRANCH = /^refs\/remotes\/origin\/(?:master|main|develop|release.*|pre.*)$/;
+const TEST_BRANCH = /^refs\/remotes\/origin\/(?:master|main|develop|(?:release|pre|hotfix|urgent).*)$/;
 const TEST_PATHS = ['scripts', '.github'];
 
 export interface ComputerFilesDeps {
@@ -30,9 +32,11 @@ export interface ComputerFilesDeps {
   /** The main clone of the game, read for the names its tests use; nothing in it is ever removed. */
   repoPath?: string;
   /** Read-only git in that clone. Resolves with git's exit code; rejects when git could not run. */
-  git(args: string[]): Promise<{ code: number; out: string }>;
+  git(args: string[]): Promise<{ code: number; out: string; err: string }>;
   log(line: string): void;
   now?: () => number;
+  /** A clock that only runs on, for an order's age. */
+  ticks?: () => number;
 }
 
 const inside = (parent: string, child: string) => {
@@ -53,8 +57,10 @@ export class ComputerFiles {
 
   /** One at a time: what is there, or one removal. */
   answer(o: { fixtures?: boolean; remove?: ComputerFileOrder }): Promise<ComputerFilesAnswer> {
+    const ticks = this.d.ticks ?? (() => performance.now());
+    const came = ticks();
     const next = this.busy.then(async (): Promise<ComputerFilesAnswer> => {
-      if (o.remove) return { files: [], unread: [], removed: await this.remove(o.remove) };
+      if (o.remove) return { files: [], unread: [], removed: await this.remove(o.remove, () => ticks() - came > ORDER_MS) };
       return this.list(!!o.fixtures);
     });
     this.busy = next.catch(() => {});
@@ -118,6 +124,8 @@ export class ComputerFiles {
       if (code(e) === 'ENOENT') return undefined;
       throw e;
     }
+    // A junction or a link that lstat did not show: the folder is really somewhere else.
+    if (real.toLowerCase() !== path.join(await fsp.realpath(path.dirname(dir)), path.basename(dir)).toLowerCase()) throw new Error('it is a link to another folder');
     if (onDriveC(real)) throw new Error('it is on drive C:');
     if (!inside(root, real)) throw new Error('it is outside the worker install folder');
     if (this.d.repoPath) {
@@ -133,7 +141,8 @@ export class ComputerFiles {
   private async look(place: ComputerFile['place'], folder: string, dir: string, name: string): Promise<ComputerFile | undefined> {
     const st = await fsp.lstat(path.join(dir, name));
     if (!st.isFile()) return undefined;
-    return { place, folder, name, bytes: st.size, changedMs: Math.max(st.mtimeMs, st.birthtimeMs || 0), ...(st.nlink > 1 ? { linked: true as const } : {}) };
+    return { place, folder, name, bytes: st.size, // A save moved here keeps its dates but not its ctime. Not for copies: a computer's fence renews theirs.
+      changedMs: Math.max(st.mtimeMs, st.birthtimeMs || 0, place === 'fixture' ? st.ctimeMs : 0), ...(st.nlink > 1 ? { linked: true as const } : {}) };
   }
 
   private async contentOf(file: string, f: ComputerFile): Promise<string> {
@@ -150,12 +159,14 @@ export class ComputerFiles {
     if (!this.d.repoPath) throw new Error('this computer has no clone of the game');
     const git = async (args: string[]) => {
       const r = await this.d.git(args);
-      if (r.code !== 0) throw new Error(`git ${args[0]} ended with ${r.code}`);
+      if (r.code !== 0 || r.err.trim()) throw new Error(`git ${args[0]} ended with ${r.code}: ${r.err.trim().slice(0, 200)}`);
       return r.out.trim();
     };
     const fetched = path.resolve(this.d.repoPath, await git(['rev-parse', '--git-path', 'FETCH_HEAD']));
     const age = (this.d.now ?? Date.now)() - (await fsp.stat(fetched)).mtimeMs;
-    if (!(age <= FETCHED_MS)) throw new Error(`the clone was last fetched ${Math.round(age / DAY)} days ago`);
+    if (!(age >= 0 && age <= FETCHED_MS)) throw new Error(`the clone was last fetched ${Math.round(age / DAY)} days ago`);
+    // A fetch that failed leaves the file new and empty.
+    if (!/\tbranch 'master' of /.test(await fsp.readFile(fetched, 'utf8'))) throw new Error("the clone's last fetch did not bring master");
     const refs = (await git(['for-each-ref', '--format=%(refname)', 'refs/remotes/origin'])).split('\n').filter((r) => TEST_BRANCH.test(r));
     if (!refs.includes('refs/remotes/origin/master')) throw new Error('the clone has no origin/master');
     if ((await git(['cat-file', '-t', 'refs/remotes/origin/master:scripts/nightly'])) !== 'tree') throw new Error('origin/master has no scripts/nightly');
@@ -165,12 +176,14 @@ export class ComputerFiles {
   /** Whether a test script names it, with or without its extension. */
   private async named(name: string, refs: string[]): Promise<boolean> {
     const stem = name.replace(/\.[a-z0-9]+$/i, '') || name;
-    const r = await this.d.git(['grep', '-q', '-I', '-i', '-F', '-e', stem, ...refs, '--', ...TEST_PATHS]);
-    if (r.code !== 0 && r.code !== 1) throw new Error(`git grep ended with ${r.code}`);
-    return r.code === 0;
+    const r = await this.d.git(['grep', '-q', '-a', '-i', '-F', '-e', stem, ...refs, '--', ...TEST_PATHS]);
+    if (r.code === 0) return true;
+    // It ends with 1 for "none" also when it could not read some of the files, and says so only in words.
+    if (r.code !== 1 || r.err.trim()) throw new Error(`git grep ended with ${r.code}: ${r.err.trim().slice(0, 200)}`);
+    return false;
   }
 
-  private async remove(o: ComputerFileOrder): Promise<{ freed: number } | { kept: string }> {
+  private async remove(o: ComputerFileOrder, late: () => boolean): Promise<{ freed: number } | { kept: string }> {
     const kept = (why: string) => {
       this.d.log(`large files: kept ${o.place} ${o.folder} ${o.name}: ${why}`);
       return { kept: why };
@@ -193,6 +206,7 @@ export class ComputerFiles {
       if ((await this.dir(o.place, o.folder)) !== dir) return kept('its folder moved');
       const f = await same();
       if (!f) return kept('it changed just now');
+      if (late()) return kept('the order came too long ago');
       await fsp.unlink(file);
       const freed = f.linked ? 0 : f.bytes;
       this.d.log(`large files: removed ${file} (${f.bytes} bytes, last changed ${new Date(f.changedMs).toISOString()})`);

@@ -20,8 +20,6 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 /** A list older than this removes nothing. */
 const LIST_GOOD_MS = 26 * HOUR;
-/** How long one judgement of the uses holds while a batch works through a computer's files. */
-const JUDGED_MS = 60_000;
 
 export interface ComputerFilesRequest {
   fixtures?: boolean;
@@ -30,7 +28,7 @@ export interface ComputerFilesRequest {
 
 export interface ComputerFilesDeps {
   dataDir: string;
-  attachments: Pick<AttachmentStore, 'get' | 'bySha' | 'blobPath' | 'isPinned' | 'removedByRule'>;
+  attachments: Pick<AttachmentStore, 'get' | 'all' | 'blobPath' | 'isPinned' | 'removedByRule'>;
   /** Whether what uses these files has ended (LargeFiles.judgeOther); `deleting`: by what is known now, not today's list. */
   judge(items: OtherItem[], deleting: boolean): Promise<{ verdicts: OtherVerdict[]; unread: string[] }>;
   machines(): { id: string; online: boolean }[];
@@ -171,34 +169,38 @@ export class ComputerFiles {
         this.d.log(`computer files: ${machine} was not cleaned: ${message(e)}`);
         continue;
       }
-      let judged: { at: number; verdicts: Map<ComputerFile, Verdict> } | undefined;
-      for (const [n, file] of files.entries()) {
+      for (const file of files) {
         const total = { files: lately.files + done.files, bytes: lately.bytes + done.bytes };
         if (total.files >= s.batchFiles) return this.ended(done);
         // A single file over the cap goes alone.
         if (total.bytes + file.bytes > s.batchBytes && (total.files > 0 || s.batchBytes === 0)) continue;
-        if (!judged || !(Math.abs(this.now() - judged.at) < JUDGED_MS)) {
-          const rest = files.slice(n);
-          const { verdicts } = await this.judge(rest, true);
-          judged = { at: this.now(), verdicts: new Map(rest.map((f, i) => [f, verdicts[i]])) };
-        }
-        const v = judged.verdicts.get(file)!;
+        // What uses it may have changed since the batch began: read again before each file.
+        const [v] = (await this.judge([file], true)).verdicts;
         if ('kept' in v) continue;
+        // No removal without its line in the log: the caps count from it.
+        await fsp.appendFile(this.removedFile, '');
         if (on()?.days !== s.days) return this.ended(done);
-        const sha256 = file.sha256 ?? this.d.attachments.get(file.name.slice(0, 16))?.sha256;
+        const id = file.name.slice(0, 16);
+        const record = file.place === 'inbox' ? this.d.attachments.get(id) : undefined;
+        if (record && (this.d.attachments.isPinned(id) || time(record.lastUsedAt) > v.due)) continue;
+        const sha256 = file.sha256 ?? record?.sha256 ?? this.d.attachments.removedByRule(id)?.sha256;
+        if (!sha256) continue;
+        let answer: ComputerFilesAnswer;
         try {
-          const { removed } = await this.d.ask(machine, { remove: { ...file, ...(sha256 ? { sha256 } : {}) } });
-          if (!removed || 'kept' in removed) {
-            this.d.log(`computer files: ${machine} kept ${file.folder} ${file.name}: ${removed?.kept ?? 'it did not say'}`);
-            continue;
-          }
-          add(done, file.bytes);
-          await fsp.appendFile(this.removedFile, `${JSON.stringify({ at: new Date(this.now()).toISOString(), machine, ...file, freed: removed.freed, usedAt: new Date(v.due).toISOString() })}\n`);
+          answer = await this.d.ask(machine, { remove: { ...file, sha256 } });
         } catch (e) {
           // It may have been removed all the same: its own log says so. No more there this hour.
           this.d.log(`computer files: ${machine} did not finish removing ${file.folder} ${file.name}: ${message(e)}`);
           break;
         }
+        const { removed } = answer;
+        if (!removed || 'kept' in removed) {
+          this.d.log(`computer files: ${machine} kept ${file.folder} ${file.name}: ${removed?.kept ?? 'it did not say'}`);
+          continue;
+        }
+        add(done, file.bytes);
+        // A line that cannot be written ends the whole batch.
+        await fsp.appendFile(this.removedFile, `${JSON.stringify({ at: new Date(this.now()).toISOString(), machine, ...file, freed: removed.freed, usedAt: new Date(v.due).toISOString() })}\n`);
       }
     }
     return this.ended(done);
@@ -260,6 +262,7 @@ export class ComputerFiles {
     }
     const gone = this.d.attachments.removedByRule(id);
     if (!gone) return { kept: 'this portal has no record of the attachment' };
+    if (!gone.sha256) return { kept: 'the portal removed it without noting its content' };
     if (f.bytes !== gone.size) return { kept: 'not the file the portal had: changed on the computer' };
     // It had been unused for its days when it was removed.
     return { ...base, ownAt: time(gone.at) - gone.days * DAY, tokens: [`a:${id}`] };
@@ -270,10 +273,11 @@ export class ComputerFiles {
     if (f.named !== false) return { kept: 'whether a scheduled test names it could not be told' };
     // Uses are found by large files' names: another kind of name would look unused.
     if (!LARGE_FILE.test(f.name)) return { kept: 'a name whose uses are not read' };
-    const r = f.sha256 ? this.d.attachments.bySha(f.sha256) : undefined;
+    const all = f.sha256 ? this.d.attachments.all().filter((a) => a.sha256 === f.sha256) : [];
+    const r = all[0];
     if (!r || r.size !== f.bytes || !(await this.hasContent(r))) return { kept: 'the portal has no copy of it' };
     // The record's own last use says nothing: the portal renews it whenever the computer says hello.
-    return { name: f.name, bytes: f.bytes, changedMs: f.changedMs, ownAt: 0, tokens: [`n:${f.name.toLowerCase()}`, `a:${r.id}`], ...(this.d.attachments.isPinned(r.id) ? { held: 'in use now' } : {}) };
+    return { name: f.name, bytes: f.bytes, changedMs: f.changedMs, ownAt: 0, tokens: [`n:${f.name.toLowerCase()}`, ...all.map((a) => `a:${a.id}`)], ...(all.some((a) => this.d.attachments.isPinned(a.id)) ? { held: 'in use now' } : {}) };
   }
 }
 

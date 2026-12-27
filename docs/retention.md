@@ -154,7 +154,7 @@ computers. The days and the batch's caps are those of the table above; `attachme
 | Place | Goes after `retention.days` when | Always kept when |
 |---|---|---|
 | `Inbox/<id>-<name>` in a sandbox or light folder: a copy of an attachment | this portal has the attachment and its file, or removed it by this rule | an open request, an unfinished worker or anything else in "What is in use" names it; the portal has no record of it; it is not the portal's file (size, and SHA-256 before a removal) |
-| `<worker root>/nightly-history/fixtures`: the nightly lab's saves | this portal has the same content (SHA-256), and no test script names it | a file in `scripts` or `.github` of origin's master, main, develop, release* or pre* names it; the computer's clone was last fetched over 2 days ago, or git fails |
+| `<worker root>/nightly-history/fixtures`: the nightly lab's saves | this portal has the same content (SHA-256), and no test script names it | a file in `scripts` or `.github` of origin's master, main, develop, release*, pre*, hotfix* or urgent* names it; the computer's clone did not fetch master in the last 2 days, or git fails |
 
 The days count from the later of the file's last change, its arrival on the computer and the end of its last use.
 
@@ -162,11 +162,14 @@ The days count from the later of the file's last change, its arrival on the comp
   `computer files:` lines in the log. Each kept group has its reason. A computer that is offline or has an older daemon is named there.
 - A batch every hour while the switch is on: it asks the computer again, judges the uses again, and names one file at a time. The daemon
   makes the path itself and checks once more: inside the worker install folder, no link, not the main clone, not drive C:, the same size
-  and date as listed, the same content, and for a fixture that no test names it.
+  and date as listed, the same content (SHA-256), and for a fixture that no test names it. An order that waited over 90 seconds is not
+  carried out.
 - Each removal is a line of `data/large-files/computers-removed.jsonl`, and a `large files: removed` line in the computer's daemon log.
 - Each portal judges only its own attachments. A copy whose attachment belongs to the other portal reads "no record" here and is due there.
 
 Limits:
+- "In use" is the rule's own meaning (`server/inUse.ts`): the chat of an orchestrator, an ops worker or a standing agent holds no file.
+- A request that names a fixture without its extension, or only by its SHA-256, does not hold it: `fetch_lab_fixture` brings it back.
 - Before w11647 the clean-up after 30 days left no note, so a copy of an attachment it removed reads "no record of the attachment" and
   stays. The list counts those apart; removing them needs a person's decision.
 - Once a computer's fixture is gone, the portal's copy is an ordinary attachment and follows the rule for those.
