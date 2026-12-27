@@ -1190,6 +1190,7 @@ function holderState(f: CleanupFacts, holder: string): 'finished' | 'waiting' | 
  */
 function neededBy(d: FfuSlotDeps, s: FfuSlot): string | undefined {
   const last = s.holder ?? s.freedFrom ?? s.lastHolder;
+  // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
   if (d.share || !d.facts || !last || last === d.session || !['waiting', 'working'].includes(holderState(d.facts, last)) || !fs.existsSync(slotTarget(d.root, s.id))) return undefined;
   const open = d.facts.owners![last]!.requests.filter((r) => ['new', 'question', 'queued', 'blocked', 'active', 'stalled'].includes(r.status)).map((r) => r.id);
   return `${last}'s work on ${open.join(', ')}${s.branch ? ` (${s.branch})` : ''}`;
@@ -1502,12 +1503,14 @@ function refThere(r: Ran, ref: string): boolean {
  */
 function showMarkedFiles(d: FfuSlotDeps, id: string): void {
   const wt = slotCheckout(d.root, id);
+  // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
   if (!fs.existsSync(path.join(wt, '.git'))) return;
   const env = { ...NO_GIT_REWRITES, ...readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)) };
   const marked = must(d.git(['ls-files', '-v', '-z'], wt, env), 'git ls-files')
     .split('\0')
     .filter((l) => /^[a-zS] /.test(l))
     .map((l) => l.slice(2))
+    // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
     .filter((p) => fs.lstatSync(path.join(wt, p), { throwIfNoEntry: false }));
   for (let i = 0; i < marked.length; i += 100) {
     const some = marked.slice(i, i + 100);
@@ -1528,8 +1531,10 @@ function saveBeforeReset(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot, branch: s
   const wt = slotCheckout(d.root, s.id);
   if (!fs.existsSync(path.join(wt, '.git'))) {
     // a `.git.new` is a take's own, cut off: prepareCheckout finishes it or makes it again
+    // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
     if (!fs.existsSync(wt) || fs.existsSync(path.join(wt, '.git.new')) || !fs.readdirSync(wt).length) return 'no checkout there yet';
     const aside = path.join(slotDir(d.root, s.id), `${KEPT_CHECKOUT}${d.now()}`);
+    // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
     fs.renameSync(wt, aside);
     return `files and no .git, so what they are is not known; moved to ${fwd(aside)}`;
   }
@@ -1998,6 +2003,7 @@ export function refreshSlotCargoConfigs(root: string, st: FfuSlotState = readSlo
 function pinBarred(d: FfuSlotDeps, id: string): string | undefined {
   if (d.pinMode !== 'enforce') return undefined;
   const wt = slotCheckout(d.root, id);
+  // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
   if (!fs.existsSync(path.join(wt, '.git'))) return undefined;
   const { warning } = checkoutPin({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root));
   return warning ? pinRefusal(warning, 'it was skipped, its checkout neither rescued nor reset') : undefined;
@@ -2148,6 +2154,7 @@ export function slotBranchName(b: string): boolean {
  */
 function makeSlotClone(d: FfuSlotDeps, wt: string, base: string, halfMade: boolean): void {
   const repo = repoDir(d.root);
+  // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
   if (!halfMade && fs.existsSync(wt) && fs.readdirSync(wt).length) throw new Error(`${fwd(wt)} has files and no .git, so what they are is not known: nothing there was changed`);
   fs.rmSync(wt, { recursive: true, force: true });
   fs.mkdirSync(wt, { recursive: true });
@@ -3600,9 +3607,11 @@ function repoInside(dirs: readonly string[]): string | undefined {
 /** w10899: save all a slot's checkout holds that is nowhere else (retireSlots). Throws when any of it cannot be saved. */
 function saveSlotWork(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot): void {
   const wt = slotCheckout(d.root, s.id);
+  // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
   const kept = fs.existsSync(slotDir(d.root, s.id)) ? fs.readdirSync(slotDir(d.root, s.id)).find((n) => n.startsWith(KEPT_CHECKOUT)) : undefined;
   if (kept) throw new Error(`${fwd(path.join(slotDir(d.root, s.id), kept))} has files a take moved aside (w11639)`);
   if (!fs.existsSync(wt)) return;
+  // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
   if (!fs.existsSync(path.join(wt, '.git'))) {
     if (fs.readdirSync(wt).length) throw new Error('its checkout has files and no .git, so what they are is not known');
     return;
