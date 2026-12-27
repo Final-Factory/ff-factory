@@ -5730,7 +5730,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const poolKey = `${person.toLowerCase()}|${poolPref.toLowerCase()}|${ownPool ? '1' : '0'}|${opts.except ?? ''}|${opts.worker ? `workers@${opts.machine?.toLowerCase() ?? ''}` : ''}`;
     const live = ctx.liveOnNow?.() ?? ctx.liveOn;
     const liveOn = live && opts.except ? (fp: string, except?: string) => live(fp, except ?? opts.except) : live;
-    let list: { entry: { name: string; roles?: readonly string[]; machines?: readonly string[] }; view: import('./tokenPool.ts').PoolView }[];
+    let list: { entry: { name: string }; view: import('./tokenPool.ts').PoolView }[];
     if (typeof ctx.vault.claudePoolFor === 'function') {
       const cached = this.claudePoolForPassMemo?.get(poolKey);
       if (cached) {
