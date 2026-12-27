@@ -5,6 +5,7 @@
 //
 // Never on the list: a login of the computer's or of the daemon's own (GH_TOKEN is projectEnv's, a Claude token the launch's).
 import { projectNow, type ProjectRun } from '../server/projectRun.ts';
+import { RPC_ENV, TOKEN_ENV } from './daemonRpc.ts';
 
 type Env = Record<string, string | undefined>;
 
@@ -27,14 +28,14 @@ export const HOST_ENV_NAMES: readonly string[] = [
   ...names(`CARGO_HOME RUSTUP_HOME RUSTUP_TOOLCHAIN SCCACHE_DIR SCCACHE_CONF SCCACHE_BASEDIRS SCCACHE_LOCAL_RW_MODE DOTNET_ROOT
     DOTNET_CLI_HOME NUGET_PACKAGES NVM_DIR NVM_HOME NVM_SYMLINK NPM_CONFIG_CACHE NPM_CONFIG_PREFIX NPM_CONFIG_USERCONFIG
     COREPACK_ENABLE_AUTO_PIN PIP_CACHE_DIR PLAYWRIGHT_BROWSERS_PATH UV_CACHE_DIR UV_PYTHON_INSTALL_DIR UV_TOOL_BIN_DIR UV_TOOL_DIR
-    ASSETSTORE_CACHE_PATH UPM_CACHE_ROOT UNITY_MCP_STATUS_DIR CHOCOLATEYINSTALL HOMEBREW_* VULKAN_SDK VK_* JAVA_HOME EDITOR PAGER
+    ASSETSTORE_CACHE_PATH UPM_CACHE_ROOT UNITY_MCP_STATUS_DIR CHOCOLATEYINSTALL PSEXECUTIONPOLICYPREFERENCE HOMEBREW_* VULKAN_SDK VK_* JAVA_HOME EDITOR PAGER
     NODEFAULTCURRENTDIRECTORYINEXEPATH NODE_V8_COVERAGE`),
   // git and gh: their settings, and the project's own token (projectEnv).
   ...names(`GH_TOKEN GITHUB_TOKEN GH_CONFIG_DIR GH_NO_UPDATE_NOTIFIER GH_PROMPT_DISABLED GIT_CONFIG_* GIT_CEILING_DIRECTORIES
     GIT_TERMINAL_PROMPT GIT_SSH_COMMAND GIT_SSH_VARIANT GIT_EDITOR GCM_INTERACTIVE`),
   // Claude Code's settings that hold no login.
   ...names('CLAUDE_CONFIG_DIR CLAUDE_CODE_GIT_BASH_PATH CLAUDE_CODE_TMPDIR DISABLE_AUTOUPDATER MCP_TIMEOUT'),
-  // FF Factory's folders and switches: this daemon's own, never one session's, and not its call token (rpcEnv gives each host one).
+  // FF Factory's folders and switches: this daemon's own, never one session's, and never its call token (DAEMON_CALL).
   ...names(`FF_WORKER_ROOT FF_APP_DIR FF_GAME_DATA_DIR FF_PLAYER_HOME FF_PLAYER_SLOT_ROOT FF_PLAYER_BROKER FF_PLAYER_CACHE
     FF_UNITY_SLOTS FF_UNITY_EDITOR_HOME FF_UNITY_EDITOR_ROOT FF_UNITY_MCP_EDITOR_STATUS_DIR FF_TEST_HISTORY_DIR FF_NIGHTLY_ROOT
     FF_DETERMINISM_AUDIT_DIR FF_SYSTEM_TMPDIR FF_PINNED_RUST_BIN FF_PINNED_RUST_WHY FF_RUSTUP_HOME_BEFORE FF_COMPILE_CACHE_* FF_SCCACHE
@@ -63,8 +64,17 @@ export function hostEnvMode(v: string | undefined): HostEnvMode {
 /** The names each project's log has said already: once each, however many hosts start. */
 const said = new WeakMap<ProjectRun, Set<string>>();
 
+/**
+ * The daemon's own call token and address (daemonRpc.ts). No host needs them: each agent gets its own in its LaunchSpec, and a
+ * worker that reads its host's environment could otherwise call as the daemon. Left out whatever FF_HOST_ENV says.
+ */
+const DAEMON_CALL = new Set([RPC_ENV, TOKEN_ENV]);
+const withoutDaemonCall = (env: Env): Env =>
+  Object.keys(env).some((k) => DAEMON_CALL.has(k.toUpperCase())) ? Object.fromEntries(Object.entries(env).filter(([k]) => !DAEMON_CALL.has(k.toUpperCase()))) : env;
+
 /** `env` as a new host of the project whose work this is starts with it. Names what is not on the list, never a value. */
-export function listedHostEnv(env: Env, log: (line: string) => void, mode: HostEnvMode = hostEnvMode(process.env.FF_HOST_ENV)): Env {
+export function listedHostEnv(all: Env, log: (line: string) => void, mode: HostEnvMode = hostEnvMode(process.env.FF_HOST_ENV)): Env {
+  const env = withoutDaemonCall(all);
   if (mode === 'off') return env;
   const p = projectNow();
   const out = Object.keys(env).filter((k) => env[k] !== undefined && !hostGets(k, p.envNames));

@@ -1050,8 +1050,10 @@ the page used to show a login form for it, a second sign-in that could not work.
     session, tool caches, git's settings, FF Factory's own), what the project's daemon.json names in `env`, and what the launch gives.
     `FF_HOST_ENV` (daemon.json `env`) is `warn` when unset: a host still gets everything, and the log says once per name what is on
     neither (`host environment: …`, never a value). `on` leaves those out for hosts started from then on, `off` looks at nothing.
-    A name the log shows that agents need goes on the list, or in that computer's `env`, before `on`. The daemon's own call token and
-    the computer's logins (`SSH_AUTH_SOCK` among them) are not on it.
+    A name the log shows that agents need goes on the list, or in that computer's `env`, before `on`. The computer's logins
+    (`SSH_AUTH_SOCK` among them) are not on it.
+    The daemon's own call token (`FF_DAEMON_TOKEN`, `FF_DAEMON_RPC`) is left out under every setting: each agent has its own, and a
+    worker able to read its host's environment could otherwise call as the daemon.
   - **What is masked, and whose a call is** (w11567): each project keeps its own 2,000 newest secret values, so one project's many never
     push out another's; every text is masked by all of them. The daemon's calls (`machine/daemonRpc.ts`) take one key per project
     (`RpcKeys`): the key a token was signed with says whose the caller is, and the call runs as that project's. A key file that is
