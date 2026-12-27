@@ -323,7 +323,7 @@ import { readChildFence } from './childFence.ts';
 import { projectToolsFlag, projectToolsLogLine, stampedLfsDir, type ProjectToolLooks } from './projectTools.ts';
 import { bringMovedNotes } from './movedNotes.ts';
 import { sharedBench, type BenchSent, type BenchWord } from './sharedBench.ts';
-import { PEER_OWNS, SHARED_ROOT, SharedRootPeers, mainFence, readSharedRootFacts, sharedRootFactsFile, withLastWord, writeSharedRootFacts, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
+import { PEER_OWNS, SHARED_ROOT, SharedRootPeers, mainFence, readSharedRootFacts, sharedRootFactsFile, sharedRootFactsSettled, withLastWord, writeSharedRootFacts, writeSharedRootFactsSoon, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { saveCellSecret } from './cellSecrets.ts';
 
 /**
@@ -1894,8 +1894,30 @@ export class Daemon {
   }
 
   private peerFolders = '';
-  private sharedRootTick(): void {
-    this.writeSharedRootFacts();
+  /** w10397: the light folders, then the other daemons' words, read off the loop for all who ask in the next seconds (ownLight needs that order). */
+  private async sharedLook(): Promise<void> {
+    await this.light.refresh();
+    await this.rootPeers.refresh();
+  }
+
+  /** sharedRootTick with its reads and its write off the loop. A look that hangs with the disk holds it for 10 s at most: it then goes by what was read last. */
+  private sharedRootPassing = false;
+  private async sharedRootPass(): Promise<void> {
+    if (this.sharedRootPassing) return;
+    this.sharedRootPassing = true;
+    try {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([this.sharedLook(), new Promise<void>((done) => (timer = setTimeout(done, 10_000)))]).finally(() => clearTimeout(timer));
+      this.sharedRootTick(true);
+    } catch (e) {
+      log(`shared root: ${(e as Error).message}`);
+    } finally {
+      this.sharedRootPassing = false;
+    }
+  }
+
+  private sharedRootTick(soon = false): void {
+    this.writeSharedRootFacts(soon);
     if (this.cleansRoot()) void this.clonesForPeers();
     // The portal places no worker in a light folder the other project's worker is in: told when that changes.
     const now = [...this.light.list().filter((l) => this.peerHoldsFolder(l.id)).map((l) => `${l.id}${this.peerOwnsLight(l.id) ? '*' : ''}`), ...this.handingOver()].join(' ');
@@ -1982,10 +2004,11 @@ export class Daemon {
     const own = this.lightMade();
     if (!this.cleansRoot()) return [...own];
     const there = this.light.list().map((l) => l.id);
-    this.rootPeers.reread();
+    if (!this.rootPeers.readAfter(this.light.readAt)) this.rootPeers.reread();
     const v = this.rootPeers.view();
     if (v && !v.madeUnknown) for (const id of there) if (v.made.has(id)) own.delete(id); else own.add(id);
-    for (const id of own) if (!this.lightClaims.has(id) && this.light.onDisk(id) === false) own.delete(id);
+    const listed = new Set(there);
+    for (const id of own) if (!listed.has(id) && !this.lightClaims.has(id) && this.light.onDisk(id) === false) own.delete(id);
     return [...own];
   }
 
@@ -2012,6 +2035,8 @@ export class Daemon {
    * are read: of two daemons that make one number at the same moment, at least one sees the other and gives it up.
    */
   private async makeOwnLight(id: string): Promise<string> {
+    // Its claim below must stay on file: no older facts may land on it (w10397).
+    await sharedRootFactsSettled(sharedRootFactsFile(appDirOfConfig(this.cfg)));
     if (!this.rootPeers.view() || this.light.onDisk(id) !== false) return this.createLight(id);
     const own = this.lightMade();
     this.lightClaims.add(id);
@@ -2075,7 +2100,7 @@ export class Daemon {
   }
 
   /** This daemon's own word for the others on this root: never the merged view (machine/sharedRoot.ts). */
-  private writeSharedRootFacts(): void {
+  private writeSharedRootFacts(soon = false): void {
     // Its sandboxes are not known yet: the others go by its last word, and keep all once that is old.
     if (this.pool?.listUnread) return;
     if (!this.cfg.root || !(this.cfg.parentAdmission ? this.cfg.sharedRoot : this.children?.hasFullProfile())) return;
@@ -2086,6 +2111,7 @@ export class Daemon {
     const file = sharedRootFactsFile(appDirOfConfig(this.cfg));
     const unity = this.slots.forPeers();
     const bench = this.benchWord();
+    const failed = (e: Error) => log(`shared root: could not write ${file}: ${e.message}`);
     try {
       const own: SharedRootFacts = {
         at: new Date().toISOString(),
@@ -2110,9 +2136,11 @@ export class Daemon {
         ...(unity ? { unity } : {}),
         ...(bench ? { bench } : {}),
       };
-      writeSharedRootFacts(file, withLastWord(own, this.lastWord(file)));
+      const facts = withLastWord(own, this.lastWord(file));
+      if (soon) void writeSharedRootFactsSoon(file, facts).catch(failed);
+      else writeSharedRootFacts(file, facts);
     } catch (e) {
-      log(`shared root: could not write ${file}: ${(e as Error).message}`);
+      failed(e as Error);
     }
   }
   /** Each place's Unity MCP status folder, kept holding only its own editor (machine/unityMcp.ts). */
@@ -2835,8 +2863,7 @@ export class Daemon {
       onWatch: () => {
         if (!machineReal || !cfg.root || Date.now() - watchedAt < OVERLAP_WRITE_MS) return;
         watchedAt = Date.now();
-        const err = writeQuietWatch(cfg.root, watchedAt);
-        if (err) log(`bench quiet: quiet-watch.json not written: ${err}`);
+        void writeQuietWatch(cfg.root, watchedAt).then((err) => err && log(`bench quiet: quiet-watch.json not written: ${err}`));
       },
       // SIGSTOP and SIGCONT, NtSuspendProcess and NtResumeProcess on Windows, each process checked to be the one listed (w8095)
       ...(machineReal ? { signal: quietSignal(), read: () => (cfg.root ? readQuietFile(cfg.root) : undefined), write: (st: QuietState) => (cfg.root ? writeQuietFile(cfg.root, st, log) : true), ...(cfg.root ? { lock: fileQuietLock(cfg.root), orphans: fileQuietOrphans(cfg.root, log) } : {}) } : {}),
@@ -5944,7 +5971,8 @@ export class Daemon {
     // The ledger facts for a clean-up worker's deletes (w1379): written every 30 s, so a stale file means a daemon that is not running.
     this.timers.push(setInterval(this.timerFn('writeCleanupFacts', () => this.writeCleanupFacts()), 30_000));
     // w11545: also while paused, or the other daemon on this root could judge nothing
-    this.timers.push(setInterval(this.timerFn('writeSharedRootFacts', () => this.sharedRootTick()), SHARED_ROOT.WRITE_MS));
+    this.timers.push(setInterval(this.timerFn('writeSharedRootFacts', () => void this.sharedRootPass()), SHARED_ROOT.WRITE_MS));
+    this.timers.push(setInterval(this.timerFn('sharedLook', () => void this.sharedLook().catch((e: Error) => log(`shared root: ${e.message}`))), SHARED_ROOT.LOOK_MS));
     this.writeSharedRootFacts();
     if (!this.pause.paused) this.writeCleanupFacts();
     // Agent hosts nobody follows (w799): an orphan is stopped, a gone host's folder removed after a while.
@@ -7338,7 +7366,7 @@ export class Daemon {
   private async slotTick() {
     let pending = false;
     try {
-      pending = fs.readdirSync(this.slots.dir).some((n) => n.startsWith('req-'));
+      pending = (await fs.promises.readdir(this.slots.dir)).some((n) => n.startsWith('req-'));
     } catch {
       // not made yet: the look makes it
     }

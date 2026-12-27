@@ -126,7 +126,6 @@ export class CiJobMemory {
       }
     }
     if (running.length && (fresh || now - this.tempsAt >= every)) this.readTemps(procs, new Set(running.flatMap((w) => tree(w.pid))), now);
-    if (changed) this.save();
     const out: CiJobsMem = { jobs: workers.length, growGB: 0, heldGB: 0, parkedGB: 0 };
     for (const w of workers) {
       if (w.parked) {
@@ -137,6 +136,7 @@ export class CiJobMemory {
       out.growGB += Math.max(0, this.peakOf(l.kind) - l.held);
       out.heldGB += l.held;
     }
+    if (changed) await this.save();
     return out;
   }
 
@@ -212,13 +212,15 @@ export class CiJobMemory {
     return (this.kept = kept);
   }
 
-  private save() {
-    try {
-      fs.mkdirSync(path.dirname(this.d.stateFile), { recursive: true });
-      fs.writeFileSync(`${this.d.stateFile}.new`, JSON.stringify(this.kept));
-      fs.renameSync(`${this.d.stateFile}.new`, this.d.stateFile);
-    } catch {
-      // only a restart reads it
-    }
+  /** Off the loop (w10397), one after the other. */
+  private saving: Promise<void> = Promise.resolve();
+  private save(): Promise<void> {
+    return (this.saving = this.saving
+      .then(async () => {
+        await fs.promises.mkdir(path.dirname(this.d.stateFile), { recursive: true });
+        await fs.promises.writeFile(`${this.d.stateFile}.new`, JSON.stringify(this.kept));
+        await fs.promises.rename(`${this.d.stateFile}.new`, this.d.stateFile);
+      })
+      .catch(() => undefined)); // only a restart reads it
   }
 }

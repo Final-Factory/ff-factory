@@ -1401,6 +1401,11 @@ function savedLooseMap(list: SavedLooseFile[] | undefined): Map<string, SavedLoo
   return out;
 }
 
+/** w10397: how long the folders `refresh` read are listed (the daemon refreshes every SHARED_ROOT.LOOK_MS). */
+const LIST_KEPT_MS = 8000;
+/** And how long while the next read is going on: a disk that hangs must not hang the daemon with it. */
+const LIST_HUNG_MS = 90_000;
+
 export class LightFolders {
   /** Folders being deleted, as last listed. Each keeps its id until the delete is over: a new folder never gets it before. */
   private readonly deleting = new Map<string, DaemonSandbox>();
@@ -1408,6 +1413,13 @@ export class LightFolders {
   /** The folders at the last good read, and when each id was last made here: NTFS gives a name made again within seconds its old creation time. */
   private last: DaemonSandbox[] = [];
   private readonly made = new Map<string, number>();
+
+  /** w10397: when `refresh` read the folder `d` into `last`, and the read going on; `gen` drops one that began before a folder was made or deleted here. */
+  private kept?: { at: number; d: string };
+  private reading?: Promise<void>;
+  private gen = 0;
+  /** When the read `last` is of ended (performance.now). */
+  readAt = 0;
 
   private readonly o: LightOptions;
 
@@ -1438,32 +1450,69 @@ export class LightFolders {
   /**
    * Every light folder on disk, as the portal sees sandboxes (kind "light": no branch, no editor, never git status). Folders
    * that cannot be read are listed as they last were: one missing from the list is gone to the portal, and its worker moves.
+   * w10397: as `refresh` last read them off the loop, while that is LIST_KEPT_MS young (LIST_HUNG_MS while a read is going on), and no folder was
+   * made or deleted here since; else it reads them here.
    */
   list(): DaemonSandbox[] {
     const d = this.dir();
     if (!d) return [];
-    const names = this.read(d);
-    if (names) this.last = this.ready(d, names);
+    const k = this.kept;
+    if (k?.d !== d || !(Math.abs(Date.now() - k.at) < (this.reading ? LIST_HUNG_MS : LIST_KEPT_MS))) {
+      const names = this.read(d);
+      if (names) this.last = this.ready(d, names);
+      this.readAt = performance.now();
+    }
     return this.last
+      .map((s) => ({ ...s, unity: { ...s.unity } }))
       .filter((s) => !this.deleting.has(s.id))
       .concat([...this.deleting.values()])
       .sort((a, b) => Number(a.id.slice(5)) - Number(b.id.slice(5)));
   }
 
+  /** Read the folders off the loop, for the lists until the next one. Never throws. */
+  refresh(): Promise<void> {
+    return (this.reading ??= this.readSoon().finally(() => (this.reading = undefined)));
+  }
+
+  private async readSoon(): Promise<void> {
+    const d = this.dir();
+    if (!d) return;
+    const gen = this.gen;
+    const names = await fs.promises.readdir(d, { withFileTypes: true }).catch((e: NodeJS.ErrnoException) =>
+      e.code === 'ENOENT' ? fs.promises.access(path.dirname(d)).then((): fs.Dirent[] => [], () => undefined) : undefined,
+    );
+    const now = names && (await Promise.all(this.lightOnes(names).map(async (id) => this.entry(d, id, await fs.promises.stat(path.join(d, id)).catch(() => undefined)))));
+    if (gen !== this.gen) return;
+    if (now) this.last = now;
+    this.kept = { at: Date.now(), d };
+    this.readAt = performance.now();
+  }
+
+  /** A folder was made or deleted here: what was read before is not listed any more. */
+  private changed(): void {
+    this.gen++;
+    this.kept = undefined;
+  }
+
+  private lightOnes(names: fs.Dirent[]): string[] {
+    return names.filter((n) => n.isDirectory() && isLightId(n.name) && !this.deleting.has(n.name)).map((n) => n.name);
+  }
+
   private ready(d: string, names: fs.Dirent[]): DaemonSandbox[] {
-    return names
-      .filter((n) => n.isDirectory() && isLightId(n.name) && !this.deleting.has(n.name))
-      .map((n) => {
-        const p = path.join(d, n.name);
-        let createdAt = new Date(0).toISOString();
-        try {
-          const st = fs.statSync(p);
-          createdAt = new Date(Math.max(st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs, this.made.get(n.name) ?? 0)).toISOString();
-        } catch {
-          /* listed a moment ago */
-        }
-        return { id: n.name, kind: 'light' as const, branch: '', base: '', path: p, createdAt, status: 'ready' as const, unity: { state: 'stopped' as const } };
-      });
+    return this.lightOnes(names).map((id) => {
+      let st: fs.Stats | undefined;
+      try {
+        st = fs.statSync(path.join(d, id));
+      } catch {
+        /* listed a moment ago */
+      }
+      return this.entry(d, id, st);
+    });
+  }
+
+  private entry(d: string, id: string, st: fs.Stats | undefined): DaemonSandbox {
+    const createdAt = new Date(st ? Math.max(st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs, this.made.get(id) ?? 0) : 0).toISOString();
+    return { id, kind: 'light', branch: '', base: '', path: path.join(d, id), createdAt, status: 'ready', unity: { state: 'stopped' } };
   }
 
   has(id: string): boolean {
@@ -1479,6 +1528,7 @@ export class LightFolders {
     this.o.check?.(p);
     const had = fs.existsSync(p);
     if (!had && !(this.o.fenced && fencedFilesSync([{ op: 'dir', path: p }]))) fs.mkdirSync(p, { recursive: true });
+    this.changed();
     if (!had) this.made.set(id, Math.floor(fs.statSync(p).mtimeMs));
     this.o.onChange?.();
     return had ? `Light folder ${id} at ${p} is there already; kept as it is.` : `Made light folder ${id} at ${p}.`;
@@ -1684,6 +1734,7 @@ export class LightFolders {
       // Refused after the copy: the folder still has the files.
       if (copy) await dropCopy(copy);
       this.deleting.delete(id);
+      this.changed();
       this.o.onChange?.();
     }
   }

@@ -60,6 +60,14 @@ jobs:
         run: npm run typecheck
       - name: Typecheck (web)
         run: npm --prefix web run typecheck
+      # w10397: the pull request's merge commit against its first parent, main as it is now. By hand: `npm run prepush`.
+      - name: No new synchronous call on the daemon's loop
+        if: github.event_name == 'pull_request'
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          git fetch --quiet --no-tags --depth=2 origin "$SHA"
+          node scripts/check-sync-calls.ts "$SHA^1"
       - name: Build the web UI
         if: github.event_name != 'push'
         run: npm --prefix web run build

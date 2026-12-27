@@ -135,10 +135,15 @@ export class StoreFetcher {
     this.next = o.now() + (o.firstMs ?? STORE_FETCH_FIRST_MS);
   }
 
+  /** Whether maybeRun would start one now: asked before anything is looked up on disk (w10397). */
+  due(): boolean {
+    return !this.running && this.o.now() >= this.next;
+  }
+
   /** From the pool's tick: starts a fetch when one is due and none runs; never waits for it and never throws. */
   maybeRun(): Promise<StoreFetchResult> | undefined {
     const now = this.o.now();
-    if (this.running || now < this.next) return undefined;
+    if (!this.due()) return undefined;
     this.next = now + (this.o.everyMs ?? STORE_FETCH_MS);
     const p = this.o
       .lock(async () => {

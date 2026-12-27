@@ -243,10 +243,21 @@ export function writeOverlap(root: string, ticket: string, r: OverlapRecord): st
 }
 
 /** "A daemon looks at this queue's turns": a new turn waits for its first look before it says "time now". */
-export function writeQuietWatch(root: string, now: number): string | void {
+export async function writeQuietWatch(root: string, now: number): Promise<string | void> {
   const dir = queueDir(root);
-  if (isLink(dir) || !fs.existsSync(dir)) return;
-  return writeWhole(path.join(dir, QUIET_WATCH_FILE), { ts: secs(now) });
+  const file = path.join(dir, QUIET_WATCH_FILE);
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    // off the loop (w10397): every OVERLAP_WRITE_MS on every machine. isLink's two questions, asked async.
+    if (!(await fs.promises.lstat(dir).catch(() => undefined))?.isDirectory()) return;
+    const [real, parent] = await Promise.all([fs.promises.realpath(dir), fs.promises.realpath(path.dirname(dir))]);
+    if (real.toLowerCase() !== path.join(parent, path.basename(dir)).toLowerCase()) return;
+    await fs.promises.writeFile(tmp, JSON.stringify({ ts: secs(now) }));
+    await fs.promises.rename(tmp, file);
+  } catch (e) {
+    await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+    return (e as Error).message;
+  }
 }
 
 const hms = (s: number) => `${new Date(s * 1000).toISOString().slice(11, 19)}Z`;

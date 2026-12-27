@@ -2346,7 +2346,7 @@ export class SandboxPool {
    */
   private fetchStore() {
     const every = this.o.storeFetchMs ?? 0;
-    if (!(every > 0) || !this.settings || !fs.existsSync(this.o.repoPath)) return;
+    if (!(every > 0) || !this.settings || this.storeFetcher?.due() === false || !fs.existsSync(this.o.repoPath)) return;
     this.storeFetcher ??= new StoreFetcher({
       git: (args, opts) => this.d.git(args, opts),
       net: () => this.storeNet(),

@@ -27,6 +27,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   parentReport: 'keep',
   // What the other daemon on this root keeps its hands off; once it is old, that one stops judging at all (w11545).
   writeSharedRootFacts: 'keep',
+  sharedLook: 'keep',
   trayState: 'keep',
   bootAnchor: 'keep',
   offerSelfUpdate: 'keep',

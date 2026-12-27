@@ -1031,7 +1031,7 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       const roots = c.listeners.map((l) => path.normalize(l.root));
       const base = path.join(workerRoot, 'ffu-runners');
       try {
-        for (const d of fs.readdirSync(base)) if (fs.existsSync(path.join(base, d, '.runner'))) roots.push(path.join(base, d));
+        for (const d of await fs.promises.readdir(base)) if (await fs.promises.access(path.join(base, d, '.runner')).then(() => true, () => false)) roots.push(path.join(base, d));
       } catch {
         // no ffu-runners folder here
       }
