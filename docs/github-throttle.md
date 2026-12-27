@@ -69,7 +69,9 @@ another through gh. Only `Final-Factory/*` repositories.
 `server/ghFanOut.ts` refuses a worker's Bash command that calls GitHub in parallel, in the command or in a script file it
 runs: thread or process pools, `concurrent.futures`, `multiprocessing`, asyncio gathers, `aiohttp`, `Promise.all`,
 `xargs -P`, GNU parallel, PowerShell jobs, and `gh … &` in a loop. That is the shape of 2026-12-18 that goes around gh
-(urllib on `api.github.com`), so the gh shim alone could not catch it. The refusal names ff-runs. The same hook now shares
+(urllib on `api.github.com`), so the gh shim alone could not catch it. The refusal names ff-runs. A script handed to another script is judged too
+when that one may run it: it reads its arguments and starts code, or its text cannot be read (w11665). A program that only
+reads the file, or starts a named reader such as `git log` on it, is let through. The same hook now shares
 one `/rate_limit` read per token among a process's workers for 2 seconds.
 
 ## Routing gh through the throttle, and why a shim
