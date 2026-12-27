@@ -156,10 +156,11 @@ import { whileCleaning } from './whileCleaning.ts';
 import { MEDIA_FILE, placeholderSvg, removedMedia, removedText } from './mediaRetention.ts';
 import { EXCHANGE_MAX_BYTES, LargeFiles, startLargeFiles, swapWords } from './largeFiles.ts';
 import { retentionSettings } from './retention.ts';
-import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
+import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat, type CleanupGuard } from './cleanup.ts';
 import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { fileWrites } from './writeLane.ts';
 import { checkoutPinMode } from './checkoutPin.ts';
+import { HostWorkerTemps } from './hostWorkerTemps.ts';
 import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, staleOutputSettings, hostSceneArchives, type StalePlace } from './staleOutput.ts';
 import { TASK_NAME, checkElevation } from './elevation.ts';
 import { Drainer, clearPendingRestart, describeUncleanStop, isBusy, mayRecoverUnclean, parseRestartRequest, readAlive, survivesRestart, systemdSupervised, takePendingRestart, takeResumeFile, writeAlive, writePendingRestart, writeResumeFile, writeUpdateWanted, type RestartRequest } from './restart.ts';
@@ -1867,12 +1868,22 @@ const cleanupEnv = { ...hostCleanupEnv(), sandboxRoots: [cfg.sandboxRoot], cache
  * What clean-up never touches here: the sandbox root (this host's own daemon's), the old standing agents' folders, the
  * base clone, this app and its data, and the temp folders of agents running now.
  */
-const hostCleanupGuard = () => ({
+const hostCleanupGuard = (): CleanupGuard => ({
   keep: [...cfg.protectedPaths, cfg.sandboxRoot, cfg.standingRoot, cfg.repo.basePath, ROOT, cfg.dataDir, cfg.hostGuard.devDriveVhdx].filter(Boolean),
   // The orchestrators, and the agents this host's own daemon runs (they get their temp folder under the same %TEMP%).
-  inUse: [...sessions.sessions.values()].filter((s) => s.live && (!s.info.machineId || store.machines.get(s.info.machineId)?.local)).map((s) => sessionTempDir(os.tmpdir(), s.info.id)),
+  // And those of stopped ones that are not closed, or not for 30 minutes yet (w11652).
+  inUse: [...[...sessions.sessions.values()].filter((s) => s.live && (!s.info.machineId || store.machines.get(s.info.machineId)?.local)).map((s) => sessionTempDir(os.tmpdir(), s.info.id)), ...hostTemps.waitingDirs()],
   home: cleanupEnv.home,
 });
+/** w11652: the temp folders of workers in this host's system temp folder, by the daemon's rule for a closed worker's. */
+const hostTemps = new HostWorkerTemps({
+  roots: [os.tmpdir(), cleanupEnv.tmp],
+  file: path.join(cfg.dataDir, 'removed-worker-temps.json'),
+  notClosed: (ids, removed) => machines.notClosed(ids, removed),
+  log: (line) => console.log(line),
+});
+bus.on('event', hostTemps.heard);
+setInterval(() => void hostTemps.look().catch((e) => console.log(`worker temp folders here: ${(e as Error).message}`)), 30_000).unref();
 /**
  * Where agents work on this host, for the stale-output rules (w459): its own daemon's sandboxes (that daemon cleans
  * nothing itself, machines.cleanupFor), each with whether its editor is known to be stopped, and the base clone.
@@ -1914,6 +1925,7 @@ const hostHealth = new HostHealthMonitor({
   runHelper: async (action) => ({ action, ok: false, at: new Date().toISOString(), detail: 'the portal has no sandbox drive (w510)' }),
   cleanup: {
     pass: async (low, opts) => {
+      await hostTemps.look();
       const guard = hostCleanupGuard();
       const libraries = cfg.hostGuard.cleanup.libraryDeleteDays > 0 ? { roots: [cleanupEnv.home], deleteDays: cfg.hostGuard.cleanup.libraryDeleteDays } : undefined;
       const settings = staleOutputSettings(cfg.hostGuard.cleanup.staleOutput);
@@ -1926,6 +1938,7 @@ const hostHealth = new HostHealthMonitor({
         mode: settings.mode,
         regular: () => planCleanup({ rules: cleanupRules(env, cfg.hostGuard.cleanup), guard, low, critical: opts.critical, libraries }),
         stale: () => planStaleOutput({ places: hostStalePlaces(), nightlyRoots: settings.nightlyRoots ?? defaultNightlyRoots(), ctx: staleContextOf(store.work.values()), settings, guard }),
+        busyNow: hostTemps.busyNow,
       });
     },
     consumers: () => biggestConsumers(cleanupEnv, [cfg.hostGuard.devDriveVhdx].filter(Boolean)),
@@ -5831,10 +5844,8 @@ bus.on('event', (e: ServerEvent) => {
   if (!atWorkDue.size) setTimeout(sendAtWorkMoved, AT_WORK_COALESCE_MS).unref();
   atWorkDue.add(e.session.machineId);
 });
-// A removed session's own temp folder goes with it (docs/self-recovery.md "Per-agent hygiene").
 bus.on('event', (e: ServerEvent) => {
   if (e.type === 'session_removed') void liveHub.sessionGone(e.id);
-  if (e.type === 'session_removed') void fs.promises.rm(sessionTempDir(os.tmpdir(), e.id), { recursive: true, force: true, maxRetries: 2 }).catch(() => undefined);
 });
 // The images an agent's message shows are copied into the transcript's store as it arrives (server/inlineImages.ts).
 bus.on('event', (e: ServerEvent) => {

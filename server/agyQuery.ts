@@ -449,13 +449,21 @@ export function emptyTurnNudge(refusals: readonly string[]): string {
   return 'Your previous turn ended with no final reply. Continue your work if anything remains, or write your final report now.';
 }
 
+/**
+ * w11676: the shell agy runs a command in where that is not the one the tool's name says. toolNameOf calls every shell call
+ * Bash, but on Windows agy's shell is PowerShell, whose paths and `Set-Location -Path` the repo guard misread by Bash's rules.
+ */
+export function agyShell(name: string, platform: NodeJS.Platform = process.platform): 'PowerShell' | undefined {
+  return name === 'Bash' && platform === 'win32' ? 'PowerShell' : undefined;
+}
+
 /** The PreToolUse hooks the session's options carry (the portal's guards), run as Claude Code would before a tool. */
-async function preToolUse(options: Options | undefined, name: string, input: Record<string, unknown>, ids: { sessionId: string; toolUseID: string; cwd: string }, signal: AbortSignal): Promise<{ deny?: string }> {
+async function preToolUse(options: Options | undefined, name: string, input: Record<string, unknown>, ids: { sessionId: string; toolUseID: string; cwd: string; shell?: 'PowerShell' }, signal: AbortSignal): Promise<{ deny?: string }> {
   const matchers = (options?.hooks?.PreToolUse ?? []) as HookCallbackMatcher[];
   for (const m of matchers) {
     if (m.matcher && !new RegExp(`^(?:${m.matcher})$`).test(name)) continue;
     for (const h of m.hooks) {
-      const r = (await h({ hook_event_name: 'PreToolUse', tool_name: name, tool_input: input, session_id: ids.sessionId, transcript_path: '', cwd: ids.cwd, tool_use_id: ids.toolUseID } as never, ids.toolUseID, { signal })) as Json | undefined;
+      const r = (await h({ hook_event_name: 'PreToolUse', tool_name: name, tool_input: input, session_id: ids.sessionId, transcript_path: '', cwd: ids.cwd, tool_use_id: ids.toolUseID, ...(ids.shell ? { shell: ids.shell } : {}) } as never, ids.toolUseID, { signal })) as Json | undefined;
       const spec = r?.hookSpecificOutput as Json | undefined;
       if (spec?.permissionDecision === 'deny') return { deny: String(spec.permissionDecisionReason ?? 'refused by a guard') };
       if (r?.decision === 'block') return { deny: String(r.reason ?? 'refused by a guard') };
@@ -490,6 +498,8 @@ export interface AgyQueryDeps {
   spawn?: (cmd: string, args: string[], o: { cwd: string; env: Record<string, string> }) => ChildProcess;
   /** Where the private sign-in folders go (default the OS temp folder). */
   tmpDir?: string;
+  /** Tests: the system agy runs on. */
+  platform?: NodeJS.Platform;
   /** Tests: override the Node binary passed to bridgeMcp for agyMcpRelay.mjs. */
   relayNode?: string;
 }
@@ -981,7 +991,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       // w8996: a session limited to some built-in tools (options.tools, a coordinator's Read/Glob/Grep/Write/Edit) gets no other
       // of agy's: no shell, no web. MCP tools are the allowed and disallowed rules' and the hooks' to judge.
       const outside = Array.isArray(options?.tools) && !name.startsWith('mcp__') && !(options.tools as string[]).includes(name);
-      const hook = outside ? { deny: `${name} is not among this session's tools` } : await preToolUse(options, name, input, { sessionId, toolUseID, cwd }, abort.signal);
+      const hook = outside ? { deny: `${name} is not among this session's tools` } : await preToolUse(options, name, input, { sessionId, toolUseID, cwd, shell: agyShell(name, deps.platform) }, abort.signal);
       const rule = hook.deny ? undefined : permissionRule(name, options);
       let decision: PermissionResult = hook.deny
         ? { behavior: 'deny', message: hook.deny }

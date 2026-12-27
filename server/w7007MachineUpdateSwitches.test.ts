@@ -42,8 +42,8 @@ const WIN_NOT_SETTINGS = ['Root', 'PortalUrl', 'Slots', 'Service', 'Instance', '
 // --machine-config-file (w7001) is a fresh install's own machine config file path, passed to worker.ts install only.
 const SH_NOT_SETTINGS = ['--root', '--portal-url', '--slots', '--service', '--instance', '--claude-config-dir', '--unity-slots-dir', '--firewall-suffix', '--source', '--ref', '--machine-config-file', '--repo-url', '--absolute-worktrees', '--no-cleanup', '--no-ssh', '--no-unity', '--ssh-host', '--voice-whisper', '--credential-file', '--update', '--tools', '--reinstall', '--daemon-ref'];
 /** The settings that are not an on/off/warn switch: the limits, the Dev Drive and the Windows helpers. */
-const WIN_OTHER_SETTINGS = ['MaxSandboxes', 'MaxAgentsPerSandbox', 'MaxUnity', 'DevDrive', 'MoveToDevDrive', 'DevDriveMaxGB', 'InstallHelpers', 'RustBuildJobs'];
-const SH_OTHER_SETTINGS = ['--max-sandboxes', '--max-agents-per-sandbox', '--max-unity', '--rust-build-jobs'];
+const WIN_OTHER_SETTINGS = ['MaxSandboxes', 'MaxAgentsPerSandbox', 'MaxUnity', 'DevDrive', 'MoveToDevDrive', 'DevDriveMaxGB', 'InstallHelpers', 'RustBuildJobs', 'ProjectRules'];
+const SH_OTHER_SETTINGS = ['--max-sandboxes', '--max-agents-per-sandbox', '--max-unity', '--rust-build-jobs', '--project-rules'];
 
 const snakeOfWin = (p: string) => p.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
 const snakeOfSh = (o: string) => o.slice(2).replace(/-/g, '_');
@@ -113,7 +113,7 @@ test('w7007: ops_worker machine_update carries every daemon.json switch the upda
           assert.ok(t instanceof z.ZodEnum, `${k}: an enum`);
           assert.deepEqual([...(t as z.ZodEnum).options].sort(), [...v].sort(), `${os} ${k}: the values the installer takes`);
           all.set(k, v.at(-1));
-        } else all.set(k, t instanceof z.ZodBoolean ? true : 3);
+        } else all.set(k, t instanceof z.ZodBoolean ? true : t instanceof z.ZodString ? 'demo:fence=on+github=warn' : 3);
       }
     }
 
@@ -141,7 +141,7 @@ test('w7007: ops_worker machine_update carries every daemon.json switch the upda
     const winFlags = [...machineUpdateSshFlags('win32', o), ...machineUpdateSshFlags('win32', { ...o, moveToDevDrive: false })].join(' ');
     for (const [k, v] of s.win32) {
       const p = [...winParams.keys()].find((n) => snakeOfWin(n) === k)!;
-      const want = Array.isArray(v) || v === 'int' ? `-${p} ${o[camel(k) as keyof MachineUpdateSettings]}` : `-${p}`;
+      const want = Array.isArray(v) || v === 'int' || v === 'string' ? `-${p} ${o[camel(k) as keyof MachineUpdateSettings]}` : `-${p}`;
       assert.ok(new RegExp(`(^| )${want.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}( |$)`).test(winFlags), `Windows: ${want} in "${winFlags}"`);
     }
     for (const f of winFlags.match(/(?<=(^| )-)[A-Za-z]+/g)!) assert.ok(winParams.has(f), `Windows: install.ps1 takes -${f}`);

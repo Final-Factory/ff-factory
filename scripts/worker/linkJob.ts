@@ -35,6 +35,7 @@ import { jobSection, settingsOfLog, trimLog } from '../../server/updateLog.ts';
 import { SLEEP_DEFER_MS, asleepBeforeStart, awakeClock, powerState } from './sleepAware.ts';
 import { readJson, scrub, updateFiles, writeJson, type UpdateJob } from '../../machine/selfUpdate.ts';
 import { sameCommit, withStandardPaths, type UpdateFlags, type WhoAmI } from './worker.ts';
+import { parseProjectRules } from '../../shared/projectRules.ts';
 
 /**
  * How long the code put back gets to be seen online, and when it is restarted once meanwhile. w7646: a daemon still starting
@@ -346,6 +347,8 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.readLog === 'off' || f.readLog === 'warn' ? { readLog: f.readLog } : {}),
     ...(f.editorGitPackages === 'off' || f.editorGitPackages === 'warn' || f.editorGitPackages === 'on' ? { editorGitPackages: f.editorGitPackages } : {}),
     ...(f.slotFence === 'off' || f.slotFence === 'warn' || f.slotFence === 'on' ? { slotFence: f.slotFence } : {}),
+    // w11556: one project's rules; anything that is not exactly the form is dropped.
+    ...(parseProjectRules(f.projectRules) ? { projectRules: f.projectRules } : {}),
     ...(f.ownTemp === 'off' || f.ownTemp === 'warn' || f.ownTemp === 'on' ? { ownTemp: f.ownTemp } : {}),
     ...(f.sandboxRootLock === 'off' || f.sandboxRootLock === 'warn' || f.sandboxRootLock === 'on' ? { sandboxRootLock: f.sandboxRootLock } : {}),
     ...(f.ffuSlotsLock === 'off' || f.ffuSlotsLock === 'warn' || f.ffuSlotsLock === 'on' ? { ffuSlotsLock: f.ffuSlotsLock } : {}),

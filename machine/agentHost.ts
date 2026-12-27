@@ -471,6 +471,8 @@ export interface HostDeps {
    * records its hash at start (lockenv.sha); an idle agent whose host started on another one is restaged (restageMode).
    */
   lockEnv?: () => Record<string, string>;
+  /** w11567: whose host it is ('hub' or the project), written in its place file (machine/scopeLabel.ts). */
+  scope?: string;
   /** w6287: daemon.json `hostRestage`; unset: warn (lothsahn's lockout rule: only a log line until a reviewed switch). */
   restageMode?: () => RestageMode;
   /** w8417: the night running in its checkout, in words, or undefined: a restage would end it with the agent, so none comes. */
@@ -914,7 +916,7 @@ export class HostedSession implements SessionHandle {
     this.tail = undefined; // the old folder's: an end before the new one is followed must not use its position (w11647)
     const spec = this.deps.spec();
     const lockEnv = this.deps.lockEnv ? lockEnvOf(this.deps.lockEnv()) : undefined;
-    const place = placeText(spec);
+    const place = placeText(spec, this.deps.scope);
     this.creds = credsOf(spec.env, ownGitEnvNow());
     this.restaged = undefined;
     this.n = 0;
@@ -1919,9 +1921,9 @@ async function workerCapsFor(dir: string, env: Record<string, string | undefined
 }
 
 /** What the daemon writes into a host folder's place file (hostPlace) as it starts the host. */
-export function placeText(spec: LaunchSpec): string {
+export function placeText(spec: LaunchSpec, scope?: string): string {
   const pathKey = Object.keys(spec.env ?? {}).find((k) => k.toUpperCase() === 'PATH');
-  return JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.childFenced ? { childFenced: true } : {}), ...(spec.gitLaunch ? { gitFenced: true } : {}), ...(spec.rootFence ? { rootFence: spec.rootFence } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' });
+  return JSON.stringify({ cwd: spec.cwd, ...(scope ? { scope } : {}), ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.childFenced ? { childFenced: true } : {}), ...(spec.gitLaunch ? { gitFenced: true } : {}), ...(spec.rootFence ? { rootFence: spec.rootFence } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' });
 }
 
 /**
@@ -1931,7 +1933,7 @@ export function placeText(spec: LaunchSpec): string {
  * (w5899): the PATH its agent started with ('' for none), so moving the shims waits for those that still name the old
  * folder. Missing on a host older than w5899. `childFenced` (w11548): a project's light child started it inside the fence; `gitFenced` (w11555): and gave it a launcher for its own git.
  */
-export const hostPlace = (dir: string) => readJson<{ cwd: string; sandbox?: string; childFenced?: boolean; gitFenced?: boolean; rootFence?: string; transcriptsHeld?: boolean; path?: string }>(hostFiles(dir).place);
+export const hostPlace = (dir: string) => readJson<{ cwd: string; scope?: string; sandbox?: string; childFenced?: boolean; gitFenced?: boolean; rootFence?: string; transcriptsHeld?: boolean; path?: string }>(hostFiles(dir).place);
 
 /**
  * w5899, w5872's review: the running agents, fenced or not, whose PATH names `dir` (the old shims folder), by session id.
