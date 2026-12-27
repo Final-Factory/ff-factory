@@ -11,6 +11,7 @@ import { AttachmentStore } from './attachments.ts';
 import { Auth, HUB_PROJECT } from './auth.ts';
 import { cellInternal, type CellInternalDeps } from './cellIdentity.ts';
 import { CellProxy } from './cellProxy.ts';
+import { copyH4Files, readRuns } from './h4Files.ts';
 import { describeList, LARGE_FILES_CALL, LargeFiles, swapWords, type MovedFiles } from './largeFiles.ts';
 import { takeMediaLock } from './mediaLock.ts';
 import { readTombstone } from './mediaRetention.ts';
@@ -367,7 +368,7 @@ test('w11647: a file the move gave a new date counts from the date of the main p
   cell.use.work = [cell.request('w5', 'active', 1, { title: 'see w5-used.png' })];
 
   // Attachments: the main portal's records keep their dates, the copies were made "used" by the run.
-  const kinds = ['old', 'sent-on', 'gone-from-main', 'made-again'];
+  const kinds = ['old', 'sent-on', 'gone-from-main', 'made-again', 'other-record'];
   for (const k of kinds) {
     const body = randomBytes(160);
     const at = NOW - 45 * DAY;
@@ -378,9 +379,11 @@ test('w11647: a file the move gave a new date counts from the date of the main p
     const rec = cell.attachments.all().find((r) => r.id === b.id)!;
     rec.lastUsedAt = run.at;
     run.attachments.push(b.id);
+    // The copy keeps the ids.
+    if (k !== 'other-record') hub.attachments.all().find((r) => r.id === a.id)!.id = b.id;
     if (k === 'sent-on') cell.attachments.touch([b.id]);
     if (k === 'made-again') await cell.upload(`${k}.zip`, body);
-    if (k === 'gone-from-main') hub.attachments.all().find((r) => r.id === a.id)!.sha256 = 'f'.repeat(64);
+    if (k === 'gone-from-main') hub.attachments.all().find((r) => r.id === b.id)!.sha256 = 'f'.repeat(64);
   }
 
   const call = async (body: unknown) => {
@@ -401,11 +404,11 @@ test('w11647: a file the move gave a new date counts from the date of the main p
   const sha = cell.attachments.all().find((r) => r.name === 'old.zip')!.sha256;
   assert.deepEqual(names(l).sort(), [sha, 'old.png'].sort());
   assert.deepEqual([l.places.review.byAge['30-60'].files, l.places.review.dated.files, l.places.review.undated.files], [1, 3, 3]);
-  assert.deepEqual([l.places.attachments.dated.files, l.places.attachments.undated.files], [1, 1]);
+  assert.deepEqual([l.places.attachments.dated.files, l.places.attachments.undated.files], [1, 2]);
   assert.equal(l.places.review.weeks[1], 150, 'younger.png in ten days');
   const said = describeList(l, retentionSettings(cell.cfg)).join('\n');
-  assert.match(said, /the move gave new dates to 8 file\(s\).*: 4 file\(s\).* count from the date of the other portal's copy, 4 file\(s\).* from the move/);
-  assert.match(said, /the other portal has a copy of 8 file\(s\).*; 1 file\(s\).* are in use here/);
+  assert.match(said, /the move gave new dates to 9 file\(s\).*: 4 file\(s\).* count from the date of the other portal's copy, 5 file\(s\).* from the move/);
+  assert.match(said, /the other portal has a copy of 9 file\(s\).*; 1 file\(s\).* are in use here/);
 
   // Nothing is dated earlier when the move's own time or record is not known.
   splitAt = Infinity;
@@ -419,6 +422,74 @@ test('w11647: a file the move gave a new date counts from the date of the main p
   await cell.files.batch();
   assert.equal(cell.deleted().length, 2);
   assert.ok(fs.existsSync(path.join(cell.root, 'review/misc/w5-used.png')) && !fs.existsSync(path.join(cell.root, 'review/misc/old.png')));
+});
+
+test('w11647: an attachment the real copy moved: its own record in the main portal dates it, and a send while a batch runs keeps it', async (t) => {
+  const runAt = NOW - 2 * DAY;
+  /** Both portals after the real copy of attachment `a` (made 60 days ago), with `b` of the same content in the main portal only. */
+  const moved = async (usedAt: number) => {
+    const hub = portal(t, {}, 'the Final Factory portal');
+    const cell = portal(t, { retention: { delete: true } }, 'the main portal', { splitAt: () => runAt, runs: () => readRuns(cell.data) });
+    const body = randomBytes(170);
+    hub.clock.now = NOW - 90 * DAY;
+    await hub.upload('b.zip', body);
+    hub.clock.now = NOW - 60 * DAY;
+    const { id } = await hub.upload('a.zip', body);
+    hub.clock.now = usedAt;
+    hub.attachments.touch([id]);
+    hub.clock.now = NOW;
+    const saved = path.join(hub.data, 'attachments', 'index.json');
+    while (!fs.existsSync(saved) || !fs.readFileSync(saved, 'utf8').includes(new Date(usedAt).toISOString())) await new Promise((r) => setTimeout(r, 5));
+    fs.writeFileSync(path.join(cell.data, 'work.json'), JSON.stringify({ items: [{ id: 'w1', title: 'x', description: id, sessionIds: [] }] }));
+    assert.equal((await copyH4Files(hub.root, cell.root, { ownerOf: () => 'ff', now: new Date(runAt) })).copied.attachments, 1);
+    await cell.attachments.takeImports();
+    assert.equal(cell.attachments.all().find((r) => r.id === id)!.lastUsedAt, new Date(runAt).toISOString());
+    const swapped = async () => {
+      for (const p of [hub, cell]) await p.files.refresh();
+      for (const p of [hub, cell]) await p.files.compare();
+      for (let n = 0; n < 2; n++) {
+        await swapWords(hub.files, async (b) => {
+          const bad = await cell.files.take(b);
+          return bad ? { status: 400, body: bad } : { status: 200, body: JSON.stringify((await cell.files.word()) ?? {}) };
+        });
+        for (const p of [hub, cell]) await p.files.refresh();
+      }
+    };
+    await swapped();
+    return { hub, cell, id, swapped };
+  };
+
+  // Used 45 days ago: due. Sent on after the batch read the files: stays.
+  const sent = await moved(NOW - 45 * DAY);
+  assert.deepEqual((await sent.cell.files.list()).due.map((d) => d.usedAt), [new Date(NOW - 45 * DAY).toISOString()]);
+  const files = sent.cell.files as unknown as { items(): Promise<unknown> };
+  const items = files.items.bind(files);
+  files.items = async () => {
+    const all = await items();
+    sent.cell.attachments.touch([sent.id]);
+    return all;
+  };
+  await sent.cell.files.batch();
+  assert.ok(sent.cell.attachments.get(sent.id) && !sent.cell.deleted().length);
+
+  // Control: with no send it goes.
+  const old = await moved(NOW - 45 * DAY);
+  await old.cell.files.list();
+  await old.cell.files.batch();
+  assert.equal(old.cell.deleted().length, 1);
+
+  // Used 7 days ago, and the main portal then drops that record: the older one of the same content says nothing about it.
+  const gone = await moved(NOW - 7 * DAY);
+  assert.equal((await gone.cell.files.list()).due.length, 0);
+  gone.hub.attachments.forget([gone.id]);
+  await gone.swapped();
+  const l = await gone.cell.files.list();
+  assert.deepEqual([l.due.length, l.places.attachments.undated.files], [0, 1]);
+
+  // A record of the copy that is half right: nothing is dated earlier, and the list is still made.
+  fs.writeFileSync(path.join(old.cell.data, 'h4-files-copied.json'), JSON.stringify({ runs: [{ at: new Date(runAt).toISOString() }] }));
+  assert.equal((await old.cell.files.list()).due.length, 0);
+  assert.match(old.cell.lines.join('\n'), /what the move copied cannot be read/);
 });
 
 test('w11647: over the real call to the cell, a word that names thousands of files arrives whole', async (t) => {
