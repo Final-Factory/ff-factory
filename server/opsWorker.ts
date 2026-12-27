@@ -1625,7 +1625,11 @@ export class OpsWorker {
       this.job.callerSessionId = caller.id;
     }
     if (this.job && theirTurn && !this.job.readOnly && person.userId.toLowerCase() === 'lothsahn') {
-      const plans = [...body.matchAll(/\bfree-originals\s+--apply\s+--plan\s+(\d{8}T\d{6}Z-[a-f0-9]{6})\b/g)].map((m) => m[1]);
+      // A line that says not to names none: a needless refusal costs a message, the other mistake costs the files.
+      const plans = body
+        .split('\n')
+        .filter((line) => !/\b(?:not|never|no)\b|n['\u2019]?t\b/i.test(line.replace(/--\S+/g, '')))
+        .flatMap((line) => [...line.matchAll(/\bfree-originals\s+--apply\s+--plan\s+(\d{8}T\d{6}Z-[a-f0-9]{6})\b/g)].map((m) => m[1]));
       if (plans.length) this.job.freePlans = [...new Set([...(this.job.freePlans ?? []), ...plans])];
     }
     // w7289: a read-only job says so on every message, until the person's own follow-up lifts it.
@@ -1661,8 +1665,17 @@ export class OpsWorker {
       fs.renameSync(`${file}.new`, file);
       return { readOnly };
     } catch (e) {
+      // What an earlier job was allowed must not stand for this one: with no file, fff-ops-priv refuses the deletion.
+      let stale = readOnly;
+      if (!readOnly) {
+        try {
+          fs.rmSync(file, { force: true });
+        } catch {
+          stale = true;
+        }
+      }
       console.warn(`ops-worker: cannot write ${file}: ${e instanceof Error ? e.message : String(e)}`);
-      return { readOnly, ...(readOnly ? { problem: 'this is a read-only diagnosis job, and the file that tells the ssh wrapper so could not be written: nothing was run' } : {}) };
+      return { readOnly, ...(stale ? { problem: `${readOnly ? 'this is a read-only diagnosis job, and ' : ''}the file that tells the ssh wrapper ${readOnly ? 'so' : 'what this job may do'} could not be written: nothing was run` } : {}) };
     }
   }
 

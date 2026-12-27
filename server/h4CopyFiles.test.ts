@@ -98,8 +98,12 @@ function live() {
   }
 }
 
+let tests = 0;
 beforeEach(() => {
-  base = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11564-'));
+  // Numbers only: a random name may hold a picture's ("p2"), and what names a path then names the picture.
+  base = path.join(os.tmpdir(), `ff-w11564-${process.pid}-${(tests += 1)}`);
+  fs.rmSync(base, { recursive: true, force: true });
+  fs.mkdirSync(base);
   hub = path.join(base, 'hub');
   cell = path.join(hub, 'projects', 'final-factory');
 });

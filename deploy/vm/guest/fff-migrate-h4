@@ -704,7 +704,7 @@ put_hub_back() {
   # know what went. Before the moves, so that a cut-off leaves the log in both or in the one still to be put back; a hard
   # link, so that a full disk does not stop it.
   local freed="$DATA/h4-duplicates/removed.jsonl" kept="$UNDO_DIR/data/h4-duplicates/removed.jsonl"
-  if [ -d "$UNDO_DIR/data" ] && [ -s "$freed" ] && ! cmp -s "$freed" "$kept"; then
+  if [ -d "$UNDO_DIR/data" ] && [ ! -L "${kept%/*}" ] && [ -s "$freed" ] && ! cmp -s "$freed" "$kept"; then
     if [ ! -d "${kept%/*}" ]; then
       mkdir -- "${kept%/*}" && chown --reference="${freed%/*}" -- "${kept%/*}" && chmod --reference="${freed%/*}" -- "${kept%/*}" || return 1
     fi
@@ -749,6 +749,12 @@ wait_media_locks() {
       sleep "${FFF_MEDIA_POLL:-2}"
     done
   done
+}
+
+# refuse_freed: a backup does not bring back what free-originals deleted here.
+refuse_freed() {
+  [ ! -s "$DATA/h4-duplicates/removed.jsonl" ] ||
+    die "free-originals deleted files here that only $FF_CELL_ROOT still has (data/h4-duplicates/removed.jsonl names them), and --restore-backup does not bring them back: use a plain rollback, or add --without-freed-files and keep $FF_CELL_ROOT"
 }
 
 # ---- commands ----
@@ -1168,9 +1174,7 @@ cmd_rollback() {
     return 0
   fi
 
-  if [ -n "$backup_dir" ] && [ "$without_freed" = 0 ] && [ -s "$DATA/h4-duplicates/removed.jsonl" ]; then
-    die "free-originals deleted files here that only $FF_CELL_ROOT still has (data/h4-duplicates/removed.jsonl names them), and --restore-backup does not bring them back: use a plain rollback, or add --without-freed-files and keep $FF_CELL_ROOT"
-  fi
+  [ -z "$backup_dir" ] || [ "$without_freed" = 1 ] || refuse_freed
   ! sc is-active --quiet fff-portal.service || die "stop fff-portal.service before rollback"
   ! sc is-active --quiet "fff-cell@$FF_CELL_ID.service" || die "stop fff-cell@$FF_CELL_ID.service before rollback"
   rm -f "$DATA/alive.json" "$FF_CELL_ROOT/data/alive.json" # both services are stopped (checked above)
@@ -1182,6 +1186,8 @@ cmd_rollback() {
   SPLIT_STARTED=1
   STAGE=rollback-wait-deletion
   wait_media_locks
+  # Again: the batch waited for may have been the first.
+  [ -z "$backup_dir" ] || [ "$without_freed" = 1 ] || refuse_freed
   STAGE=rollback
   if [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ]; then
     "$FFF_LIB/fff-cell" archive "$FF_CELL_ID"

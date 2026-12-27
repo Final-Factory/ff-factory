@@ -702,6 +702,19 @@ test('w11651: free-originals --apply is open only to the plan lothsahn\'s orches
   ops.send(orch('bo', BEN), go(a));
   await settle();
   assert.deepEqual(plans(), []);
+  // A line that forbids it names none.
+  ops.send(loth, `Report only.\nDo NOT run fffctl migrate-h4 free-originals --apply --plan ${a} yet.\nDon't: free-originals --apply --plan ${b}`);
+  await settle();
+  assert.deepEqual(plans(), []);
+  // A file that cannot be written leaves no earlier job's plan behind.
+  ops.send(loth, `Not the listing again.\n${go(a)}`);
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  const file = path.join(path.dirname(deps.file), 'ops-readonly.json');
+  fs.mkdirSync(`${file}.new`);
+  assert.deepEqual(ops.readOnlyGate(), { readOnly: false });
+  assert.ok(!fs.existsSync(file));
+  fs.rmdirSync(`${file}.new`);
   ops.close();
 });
 

@@ -616,7 +616,22 @@ printf '%s\n' "$out" | matches -F "use a plain rollback, or add --without-freed-
 if [ "$sum0" != "$(hub_sum)" ] || matches -E "^(stop|start) " "$W/sc.log"; then fail "a refused --restore-backup changed something"; fi
 if out=$(h4 rollback --restore-backup "$W/old-backup" --without-freed-files --by ben); then fail "--restore-backup ran beside the portal: $out"; fi
 printf '%s\n' "$out" | matches -F "stop fff-portal.service before rollback" || fail "--without-freed-files did not lift the refusal: $out"
+# Asked again after the wait: the batch that it waited for was the first to delete anything.
+rm -r "$W/srv/fff/data/h4-duplicates"
+sum0=$(hub_sum)
+echo from-backup >"$W/old-backup/data/from-backup.txt"
+mv "$W/units/fff-portal.service" "$W/portal.unit"
+sleep 300 & held=$!
+printf '{"who":"free-originals","pid":%s}' "$held" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
+{ log_when_held; kill "$held"; } & logs=$!
+if out=$(FFF_MEDIA_WAIT=60 FFF_MEDIA_POLL=1 h4 rollback --restore-backup "$W/old-backup" --by ben); then fail "--restore-backup ran after the batch it waited for: $out"; fi
+wait "$logs"
+wait "$held" 2>/dev/null || true
+printf '%s\n' "$out" | matches -F "use a plain rollback, or add --without-freed-files" || fail "--restore-backup does not say why it refuses after its wait: $out"
+[ ! -e "$W/srv/fff/data/from-backup.txt" ] && [ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] || fail "--restore-backup wrote the backup or lost the log after its wait: $out"
 rm -r "$W/srv/fff/data/h4-duplicates" "$W/old-backup"
+[ "$sum0" = "$(hub_sum)" ] || fail "a --restore-backup refused after its wait changed the hub"
+mv "$W/portal.unit" "$W/units/fff-portal.service"
 echo "ok: --restore-backup refuses after free-originals, unless told to leave the freed files"
 
 # rollback --no-wait + run-request: --join, the cell archived, the portal back, the watchdog resumed.
