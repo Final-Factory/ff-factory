@@ -519,14 +519,15 @@ case "${1:-help}" in
         exec "$FFFCTL" migrate-h4 "$2" --by "$4"
         ;;
       free-originals)
-        # w11564, w11651: lists the files both portals have; --apply deletes the main portal's of one plan, only after that person said so.
+        # w11564, w11651: lists the files both portals have; --apply deletes the main portal's of one plan, only after
+        # lothsahn's written go on w11651, so no other name is taken here.
         if [ $# -eq 2 ]; then exec "$FFFCTL" migrate-h4 free-originals; fi
-        [[ ( $# -eq 7 || $# -eq 9 ) && $3 == --apply && $4 == --plan && $5 =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ && $6 == --by && ( $7 == ben || $7 == lothsahn ) ]] || refuse "migrate-h4 free-originals [--apply --plan ID --by ben|lothsahn [--batches N]]"
-        [[ $# -eq 7 || ( $8 == --batches && $9 =~ ^[1-9][0-9]{0,3}$ ) ]] || refuse "migrate-h4 free-originals [--apply --plan ID --by ben|lothsahn [--batches N]]"
+        [[ ( $# -eq 7 || $# -eq 9 ) && $3 == --apply && $4 == --plan && $5 =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ && $6 == --by && $7 == lothsahn ]] || refuse "migrate-h4 free-originals [--apply --plan ID --by lothsahn [--batches N]]"
+        [[ $# -eq 7 || ( $8 == --batches && $9 =~ ^[1-9][0-9]{0,3}$ ) ]] || refuse "migrate-h4 free-originals [--apply --plan ID --by lothsahn [--batches N]]"
         shift
         exec "$FFFCTL" migrate-h4 "$@"
         ;;
-      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn | check-files [--missing] | copy-files --by ben|lothsahn | undo-copy-files --by ben|lothsahn | free-originals [--apply --plan ID --by ben|lothsahn [--batches N]] | check-chats [--missing] | restore-chats --by ben|lothsahn | undo-restore-chats --by ben|lothsahn" ;;
+      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn | check-files [--missing] | copy-files --by ben|lothsahn | undo-copy-files --by ben|lothsahn | free-originals [--apply --plan ID --by lothsahn [--batches N]] | check-chats [--missing] | restore-chats --by ben|lothsahn | undo-restore-chats --by ben|lothsahn" ;;
     esac
     ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;

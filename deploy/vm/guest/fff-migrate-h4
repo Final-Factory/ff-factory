@@ -33,6 +33,8 @@
 #       Safe on a live portal (w11547): copies the hub's and the cell's data into a scratch folder (writes capped like the
 #       dry run's), runs the rollback's join there, verifies the joined vault, and prints the counts, the request and
 #       report ids both sides gave out with their new ids, and why it would refuse. Never contents. Removes the copies.
+#       It copies neither attachments nor report media, so it says nothing about those: after free-originals --apply only
+#       the cell has them, and the real rollback copies them back, which takes the disk space that freed.
 #   fff-migrate-h4 check-reports
 #   fff-migrate-h4 restore-reports --by LOGIN
 #       Both on a live portal (w11551, server/h4Reports.ts): the split sent the main portal's own reports to the cell.

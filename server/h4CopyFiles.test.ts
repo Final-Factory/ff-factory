@@ -599,6 +599,9 @@ describe('w11564: a new split and its rollback', () => {
 
   it('a rollback after the originals were freed has every file again', async () => {
     await applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
+    for (const side of [hub, cell]) put(side, 'review/w91-look/r.png', 'a review picture');
+    const hubConfig = JSON.parse(fs.readFileSync(path.join(hub, 'config/config.json'), 'utf8')) as Record<string, unknown>;
+    put(hub, 'config/config.json', { ...hubConfig, review: { root: path.join(hub, 'review') } }); // as the live main portal
     const before = tree(at(hub, 'uploads'));
     const past = new Date(Date.now() - 60_000);
     for (const rel of Object.keys(tree(hub, cell))) if (!rel.endsWith(H4_REPORT)) fs.utimesSync(path.join(hub, rel), past, past);
@@ -612,12 +615,27 @@ describe('w11564: a new split and its rollback', () => {
     await portal.pruneSoon();
     fileWrites.settleSync();
     assert.ok(!has(hub, 'uploads/s-ff/p1.png') && !has(hub, blob('bytes of work')));
+    assert.ok(!fs.existsSync(path.join(hub, 'review/w91-look/r.png')));
 
     joinH4Cell(hub, cell, { onCopy: true });
     assert.deepEqual(tree(at(hub, 'uploads')), before);
+    assert.equal(fs.readFileSync(path.join(hub, 'review/w91-look/r.png'), 'utf8'), 'a review picture');
     const joined = new AttachmentStore(path.join(hub, 'data'));
     await joined.takeImports();
     for (const n of ['work', 'old', 'person', 'other', 'hubs', 'hidden']) assert.equal(fs.readFileSync(joined.pathOf(joined.get(id(n))!), 'utf8'), `bytes of ${n}`);
+  });
+
+  // w11651: the deletion runs only from a command someone types with a plan's id. A caller added anywhere else (a unit, a
+  // timer, the update, the portal's start) fails here.
+  it('nothing in the portal, its units or its update starts the deletion', () => {
+    const repo = path.join(import.meta.dirname, '..');
+    const files = ['server', 'deploy', 'scripts'].flatMap((d) => (fs.existsSync(path.join(repo, d)) ? fs.readdirSync(path.join(repo, d), { recursive: true, withFileTypes: true }) : []))
+      .filter((e) => e.isFile() && !e.parentPath.includes('node_modules') && !/\.test\.|\.md$/.test(e.name));
+    const callers = files.map((e) => path.join(e.parentPath, e.name))
+      .filter((f) => /free-originals|cmd_free\b|free(H4)?Originals\b|h4CopyFiles/.test(fs.readFileSync(f, 'utf8').replace(/^\s*(#|\/\/).*$/gm, '')))
+      .map((f) => path.relative(repo, f).split(path.sep).join('/')).sort();
+    assert.deepEqual(callers, ['deploy/vm/guest/fff-migrate-h4', 'deploy/vm/guest/fff-ops-priv', 'server/h4Chats.ts', 'server/h4CopyFiles.ts', 'server/h4FreeOriginals.ts', 'server/h4Join.ts', 'server/opsWorker.ts'].sort());
+    assert.ok(files.some((e) => e.name.endsWith('.timer.in')) && files.some((e) => e.name === 'index.ts'));
   });
 
   it('a rollback before the cell took them in, or after an undo, loses none', async () => {
