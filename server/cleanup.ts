@@ -499,6 +499,31 @@ export async function hasLocalWork(dir: string, timeoutMs = 15_000, gone?: strin
   return (await localWorkWhy(dir, timeoutMs, 0, gone)) !== undefined;
 }
 
+/** What git leaves in its folder while a rebase, merge, cherry-pick, revert or bisect is half-way: status can read clean beside them. */
+export const UNFINISHED = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'sequencer'];
+
+/**
+ * w11706: that a git operation in one of the git folders `dirs` stopped half-way, or undefined. A halted `git rebase --autostash` keeps
+ * the edits it set aside in rebase-merge/autostash alone: no status, stash or ref names them.
+ */
+export async function unfinishedWhy(...dirs: string[]): Promise<string | undefined> {
+  for (const d of dirs) {
+    const half = (await fs.promises.readdir(d)).filter((n) => UNFINISHED.includes(n));
+    if (half.length) return `an unfinished git operation (${half.join(', ')})`;
+  }
+  return undefined;
+}
+
+/** The git folders that a clone keeps for its linked worktrees. */
+async function worktreeGitDirs(common: string): Promise<string[]> {
+  const at = path.join(common, 'worktrees');
+  const names = await fs.promises.readdir(at, { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  });
+  return names.filter((n) => n.isDirectory()).map((n) => path.join(at, n.name));
+}
+
 /**
  * What work a clone holds that exists nowhere else, in words ("3 uncommitted changes, 2 commits on no remote, 1 stash"), or
  * undefined when it holds none. Unknown counts as work. A stash counts (w1387): it is work set aside, and no remote has it.
@@ -512,7 +537,7 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0, g
   if (isBareRepo(dir)) return unpushedWorkWhy(dir, timeoutMs, depth, gone);
   try {
     const work: string[] = [];
-    const status = await git('status', '--porcelain');
+    const status = await git('status', '--porcelain', '--untracked-files=normal'); // a clone may be set to say nothing of new files (w11706)
     const changes = status ? await realChanges(dir, status.split('\n'), Math.max(timeoutMs, 60_000)) : 0;
     if (changes) work.push(n(changes, 'uncommitted change'));
     const proof = await remoteProof(dir, git, timeoutMs, gone ?? dir);
@@ -523,6 +548,8 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0, g
     if (ahead > 0) ahead = await aheadOfRemotesNow(dir, ahead, git, timeoutMs, proof);
     if (ahead > 0) work.push(n(ahead, 'commit', 'commits') + ' on no remote');
     const [gitDir, common] = (await git('rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')).split('\n');
+    const half = await unfinishedWhy(gitDir!, ...(gitDir === common ? await worktreeGitDirs(gitDir!) : []));
+    if (half) work.push(half);
     if (gitDir === common) {
       const stashes = await git('stash', 'list');
       if (stashes) work.push(n(stashes.split('\n').length, 'stash', 'stashes'));
@@ -1269,6 +1296,8 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
       // w11424: a local replace ref in a submodule git folder (including deinit'ed ones under .git/modules) is work only this clone has.
       const replaces = (await run(['--git-dir', gd], 'for-each-ref', '--format=%(refname)', 'refs/replace')).split(/\r?\n/).filter(Boolean);
       if (replaces.length) n.push(`${replaces.length} replace ref${replaces.length === 1 ? '' : 's'} (${replaces[0]}) on no remote`);
+      const half = await unfinishedWhy(gd, ...(await worktreeGitDirs(gd)));
+      if (half) n.push(half);
       if (n.length && proof.cut) n.push(GIT_NOT_RUN);
       if (n.length) work.push(`${name}: ${n.join(', ')}`);
     }, gd);
