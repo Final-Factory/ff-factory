@@ -64,7 +64,7 @@ export function loadRpcKey(file: string, read: (f: string) => Buffer = (f) => fs
   const k = randomBytes(32);
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, k, { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  fs.renameSync(tmp, file); // sync-ok: once, at the first start on a computer
   return k;
 }
 

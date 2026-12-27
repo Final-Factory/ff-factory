@@ -237,6 +237,7 @@ on:
       - 'server/w11567ProjectSecrets.test.ts'
       - 'server/w11567HostEnv.test.ts'
       - 'server/projectRun.ts'
+      - 'server/secrets.ts'
       - 'server/w11567FolderLock.test.ts'
       - 'server/w11567InsideRecord.test.ts'
       - 'server/w11567LeftHosts.test.ts'
