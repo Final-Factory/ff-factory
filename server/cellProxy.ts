@@ -975,6 +975,8 @@ export class CellProxy {
   private readonly accountEventsAt = new Map<string, { boot: string; seq: number }>();
   /** w10694: settable handler for polled master-outbox messages (wired once MasterInbox exists). */
   onMasterMessage?: (id: string, name: string, msg: OutboxMasterMessage) => Promise<void> | void;
+  /** w11643: each cell's mark of what waits there, as of its last counts. */
+  private readonly waitsAt = new Map<string, string>();
   /** Per cell, its people's "waiting on you" counts, and when the hub got them. */
   private readonly badges = new Map<string, { at: number; counts: Record<string, number>; provider?: CellProviderReport }>();
   /** w8984: when each cell last did not answer its badge poll at all (unreachable, or a 502 to 504 in front of it). */
@@ -998,9 +1000,9 @@ export class CellProxy {
     }
   }
 
-  private async poll(kind: 'notices' | 'badge' | 'census' | 'master' | 'accounts' | 'ledger', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
+  private async poll(kind: 'notices' | 'badge' | 'census' | 'master' | 'accounts' | 'ledger', only: string | undefined, each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
     await Promise.all(
-      this.d.projects.cells().map(async (cell) => {
+      this.d.projects.cells().filter((c) => only === undefined || c.id === only).map(async (cell) => {
         const key = `${cell.id} ${kind}`;
         if (this.polling.has(key)) return;
         this.polling.add(key);
@@ -1020,7 +1022,7 @@ export class CellProxy {
    * not sent.
    */
   pollNotices(): Promise<void> {
-    return this.poll('notices', async (cell) => {
+    return this.poll('notices', undefined, async (cell) => {
       const at = this.noticeAt.get(cell.id);
       const r = await this.call(cell, 'POST', '/internal/notices', at ? { boot: at.boot, after: at.seq } : {}, true);
       if (r.status !== 200) return `POST /internal/notices failed (${r.status || 'unreachable'})`;
@@ -1030,6 +1032,15 @@ export class CellProxy {
       const now = this.now();
       for (const n of a.notices) if (now - n.at < NOTICE_MAX_AGE_MS) this.d.relay?.(cell.id, relayedNotice(cell.id, name, n.notice), n.users);
       this.noticeAt.set(cell.id, { boot: a.boot, seq: a.seq });
+      // w11643: a card opened or closed there: its counts are asked for now, not at the next 15 s poll.
+      if (a.waits !== undefined && a.waits !== this.waitsAt.get(cell.id)) {
+        const before = this.badges.get(cell.id);
+        await this.pollBadges(cell.id);
+        // Not when it failed, or a badge poll was under way already (it may have been answered before the change): the next
+        // ask tries again.
+        const now = this.badges.get(cell.id);
+        if (now && now !== before) this.waitsAt.set(cell.id, a.waits);
+      }
       return undefined;
     });
   }
@@ -1042,7 +1053,7 @@ export class CellProxy {
   pollMasterOutbox(): Promise<void> {
     const handler = this.onMasterMessage ?? this.d.relayMaster;
     if (!handler) return Promise.resolve();
-    return this.poll('master', async (cell) => {
+    return this.poll('master', undefined, async (cell) => {
       const at = this.masterOutboxAt.get(cell.id);
       const r = await this.call(cell, 'POST', '/internal/master-outbox', at ? { boot: at.boot, after: at.seq } : {}, true);
       if (r.status === 404) return undefined;
@@ -1068,7 +1079,7 @@ export class CellProxy {
    */
   pollAccountEvents(): Promise<void> {
     if (!this.d.onAccountEvents) return Promise.resolve();
-    return this.poll('accounts', async (cell) => {
+    return this.poll('accounts', undefined, async (cell) => {
       const at = this.accountEventsAt.get(cell.id);
       const r = await this.call(cell, 'POST', '/internal/account-events', at ? { boot: at.boot, after: at.seq } : {}, true);
       if (r.status === 404) return undefined;
@@ -1086,7 +1097,7 @@ export class CellProxy {
    * their ids are their own. A cell that is down, or of a release without the call, leaves its requests not read here.
    */
   exchangeLedger(peer: PeerLedger, own: () => OwnLedger, /** w11545: the workers in both portals (server/splitWorkers.ts). */ split?: () => SplitWord): Promise<void> {
-    return this.poll('ledger', async (cell) => {
+    return this.poll('ledger', undefined, async (cell) => {
       if (cell.id !== 'final-factory') return undefined;
       const r = await this.call(cell, 'POST', '/internal/ledger', { ...peer.message(own()), ...(split ? { split: split() } : {}) }, true);
       if (r.status !== 200) {
@@ -1098,9 +1109,9 @@ export class CellProxy {
     });
   }
 
-  /** Ask every cell for its people's "waiting on you" counts (the tab bar's badges). */
-  pollBadges(): Promise<void> {
-    return this.poll('badge', async (cell) => {
+  /** Ask every cell for its people's "waiting on you" counts (the tab bar's badges); `only`: one cell. */
+  pollBadges(only?: string): Promise<void> {
+    return this.poll('badge', only, async (cell) => {
       const r = await this.call(cell, 'POST', '/internal/badge', {}, true);
       const silent = r.status === 0 || (r.status >= 502 && r.status <= 504);
       this.answers.set(cell.id, !silent);
@@ -1126,7 +1137,7 @@ export class CellProxy {
    * that does not answer is logged once, as the polls are.
    */
   pushCensus(bodyFor: (cell: string, people: string[]) => unknown): Promise<void> {
-    return this.poll('census', async (cell) => {
+    return this.poll('census', undefined, async (cell) => {
       const r = await this.call(cell, 'PUT', '/internal/census', bodyFor(cell.id, this.peopleOf(cell.id).map((p) => p.userId)));
       return r.status >= 200 && r.status < 300 ? undefined : `PUT /internal/census failed (${r.status || 'unreachable'})`;
     });

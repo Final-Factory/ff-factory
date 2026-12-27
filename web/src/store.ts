@@ -43,6 +43,8 @@ export interface StoreState {
   tabsPortal?: boolean;
   /** w8946: what /api/projects reports as `current` ('portal' on a portal-only hub, else the hub's built-in project id). */
   tabsCurrent?: string;
+  /** w11643: what waits on this login in the portal's own list, on a portal-only hub: no project's tab holds it. */
+  portalWaiting?: number;
   app: AppState | null;
   /** w6763: `app` is the copy saved at this time (Date.now()), drawn while the first live state is on its way; null once live. */
   shell: number | null;
@@ -713,7 +715,7 @@ setUnauthorizedHandler(() => {
   // w8938: the login is gone, and so is its tab bar: whoever signs in next is asked for theirs.
   forgetTabs();
   forgetPortalUrls();
-  set({ auth: 'needed', shell: null, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined });
+  set({ auth: 'needed', shell: null, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined, portalWaiting: undefined });
 });
 
 // w8913: a good login with no grant to this project (removed while the page was open, or never given): no socket, no state;
@@ -765,9 +767,30 @@ function loadTabs() {
 
 /** w8913 S2c: ask again for the tab bar's counts (what waits on you in each project) every minute, and when the page comes back. */
 let tabsTimer: ReturnType<typeof setInterval> | undefined;
+const TABS_MARK_MS = 5000;
+/** The mark that came with the bar's counts (GET /api/projects). */
+let tabsMark: string | undefined;
+let markAsked = false;
+function checkTabsMark() {
+  if (markAsked || !state.tabs || state.auth === 'needed') return;
+  markAsked = true;
+  api
+    .projectsMark()
+    .then(
+      (r) => {
+        // The bar's own answer brings its mark, so one that fails is asked for again.
+        if (r.mark !== tabsMark) refreshTabs();
+      },
+      // An older hub, or none just now: the minute's poll still asks.
+      () => undefined,
+    )
+    .finally(() => (markAsked = false));
+}
 function refreshTabsLater() {
   if (tabsTimer) return;
   tabsTimer = setInterval(() => document.visibilityState === 'visible' && refreshTabs(), 60_000);
+  // w11643 (lothsahn: "Still says 1"): a card answered or closed in another project shows here within seconds.
+  setInterval(() => document.visibilityState === 'visible' && checkTabsMark(), TABS_MARK_MS);
   window.addEventListener('focus', () => refreshTabs());
 }
 
@@ -777,10 +800,25 @@ function refreshTabsLater() {
  * so its tab badge moves with the cards, not at the next minute's poll. `base` is the page's PageBaseContext ('' for the hub).
  */
 export function setTabWaiting(base: string, waiting: number) {
-  set((s) => {
-    const tabs = tabsWithWaiting(s.tabs, base, waiting);
-    return tabs ? { tabs } : {};
-  });
+  shownWaiting = { base, waiting };
+  set((s) => withShownWaiting(s));
+}
+
+/** The page that said it is no longer shown: the hub's count stands for it again. */
+export function forgetTabWaiting(base: string) {
+  if (shownWaiting?.base === base) shownWaiting = undefined;
+}
+
+/** The shown page's own count, kept so an answer of the hub that was on its way before a click does not bring the old one back. */
+let shownWaiting: { base: string; waiting: number } | undefined;
+
+/** `s` with the shown page's count in place of the hub's: its project's tab, or (w11643) the portal's own on a portal-only hub. */
+function withShownWaiting(s: Pick<StoreState, 'tabs' | 'tabsCurrent' | 'tabsPortal' | 'portalWaiting'>): Partial<StoreState> {
+  if (!shownWaiting) return {};
+  const { base, waiting } = shownWaiting;
+  if (base === '' && s.tabsCurrent === 'portal') return s.tabsPortal && s.portalWaiting !== waiting ? { portalWaiting: waiting } : {};
+  const tabs = tabsWithWaiting(s.tabs, base, waiting);
+  return tabs ? { tabs } : {};
 }
 
 export function refreshTabs() {
@@ -791,7 +829,9 @@ export function refreshTabs() {
       // Not on a page that signed out meanwhile, or that someone else signed in to since: an answer still on its way
       // is the last person's.
       if (my !== tabsEpoch || state.auth === 'needed') return;
-      set({ tabs: r.projects, tabsAdmin: !!r.admin, tabsPortal: !!r.portal, tabsCurrent: r.current });
+      if (r.mark) tabsMark = r.mark;
+      const bar = { tabs: r.projects, tabsAdmin: !!r.admin, tabsPortal: !!r.portal, tabsCurrent: r.current, portalWaiting: r.portalWaiting };
+      set({ ...bar, ...withShownWaiting(bar) });
       saveTabs(r.user);
       if (r.user) readAhead(r.projects, r.user);
       forgetProjects(new Set(r.projects.map((p) => p.id)));
@@ -1267,6 +1307,7 @@ function returnTo(live: LivePage) {
     tabsAdmin: state.tabsAdmin,
     tabsPortal: state.tabsPortal,
     tabsCurrent: state.tabsCurrent,
+    portalWaiting: state.portalWaiting,
     ws: 'closed',
     drawer: false,
     shell: live.state.shell ?? live.leftAt,
@@ -1368,7 +1409,7 @@ export async function logout() {
     forgetPageCache(true);
     forgetTabs();
     forgetPortalUrls();
-    set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
+    set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined, portalWaiting: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
   }
 }
 

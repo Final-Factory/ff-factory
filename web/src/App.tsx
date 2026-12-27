@@ -18,6 +18,7 @@ import { Toasts } from './components/Toasts';
 import { reloadNow, useNewVersion } from './freshness';
 import { altPortalLink } from './altUrl';
 import { BASE } from './base';
+import { allWaiting } from '../../shared/waiting';
 import { getState, PageBaseContext, personalOrchestrators, sessionIndex, setDrawer, toast, toastError, useMountedPages, useProject, useStore, wantSession } from './store';
 import { sessionRoute } from './attention';
 import { displayName, fmtBytes, fmtClock, href, navigate, useMediaQuery, useRoute, type Route } from './util';
@@ -113,7 +114,10 @@ function Page() {
 
 /** The browser tab's title, with the Waiting on you count in front (w6825: the same count as the panel and the bell). */
 function BrowserTitle({ brand }: { brand: string }) {
-  const waiting = useAttention().length;
+  const here = useAttention().length;
+  // w11643: on a portal-only hub this page is All projects: its title counts what that tab counts.
+  const all = useStore((s) => (s.tabsCurrent === 'portal' && BASE === '' && s.tabsPortal && s.tabs ? allWaiting(s.tabs, here).n : undefined));
+  const waiting = all ?? here;
   useEffect(() => {
     document.title = waiting ? `(${waiting}) ${brand}` : brand;
   }, [waiting, brand]);
