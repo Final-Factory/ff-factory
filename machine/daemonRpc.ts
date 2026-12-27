@@ -16,6 +16,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { loopRun } from '../server/loopWatch.ts';
+import { inProject, projectNow, type ProjectRun } from '../server/projectRun.ts';
 
 /** Who called: the session the token was made for, and the sandbox it ran in (none for a standing agent or the daemon's own). */
 export interface Caller {
@@ -47,17 +48,23 @@ export const rpcKeyFile = (root: string) => path.join(root, 'secrets', 'daemon-r
 export const RPC_ENV = 'FF_DAEMON_RPC';
 export const TOKEN_ENV = 'FF_DAEMON_TOKEN';
 
-/** The signing key: made once (32 random bytes, owner-only) and kept, so tokens in running agents outlive a daemon restart. */
-export function loadRpcKey(file: string): Buffer {
+/**
+ * The signing key: made once (32 random bytes, owner-only) and kept, so tokens in running agents outlive a daemon restart. One
+ * that is there and cannot be read throws (w11567): a new one in its place would shut every running agent out for good.
+ */
+export function loadRpcKey(file: string, read: (f: string) => Buffer = (f) => fs.readFileSync(f)): Buffer {
   try {
-    const k = fs.readFileSync(file);
+    const k = read(file);
     if (k.length >= 32) return k;
-  } catch {
-    // first start
+    // Cut short as it was first written: it never signed anything.
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const k = randomBytes(32);
-  fs.writeFileSync(file, k, { mode: 0o600 });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, k, { mode: 0o600 });
+  fs.renameSync(tmp, file);
   return k;
 }
 
@@ -88,6 +95,41 @@ export function readToken(key: Buffer, token: string | undefined): Caller | unde
   }
 }
 
+/**
+ * The key of each project this daemon serves (w11567, step 3e): a token is signed with its own project's and says by that whose it
+ * is, so one project's worker cannot make another's, whatever session it names. A project whose key cannot be read has none: its
+ * agents get no token and none of theirs is taken, and the others' go on.
+ */
+export class RpcKeys {
+  private readonly keys = new Map<ProjectRun, Buffer>();
+
+  /** Reads (or makes) `p`'s key. Throws, and `p` has none, when it cannot be read or is another project's. */
+  load(p: ProjectRun, file: string, read?: (f: string) => Buffer): void {
+    this.keys.delete(p);
+    const key = loadRpcKey(file, read);
+    if ([...this.keys.values()].some((k) => k.equals(key))) throw new Error(`${file} holds another project's key`);
+    this.keys.set(p, key);
+  }
+
+  get any(): boolean {
+    return this.keys.size > 0;
+  }
+
+  /** A token of the project whose work this is; undefined when it has no key. */
+  token(c: Caller): string | undefined {
+    const key = this.keys.get(projectNow());
+    return key && makeToken(key, c);
+  }
+
+  read(token: string | undefined): { caller: Caller; project: ProjectRun } | undefined {
+    for (const [project, key] of this.keys) {
+      const caller = readToken(key, token);
+      if (caller) return { caller, project };
+    }
+    return undefined;
+  }
+}
+
 /** A refusal the caller hears as is (HTTP 400 or 403). */
 export class RpcRefused extends Error {
   readonly status: number;
@@ -104,7 +146,8 @@ export class RpcRefused extends Error {
 export type RpcHandler = (caller: Caller, body: Record<string, unknown>, signal?: AbortSignal) => unknown;
 
 export interface DaemonRpcOptions {
-  key: Buffer;
+  /** The daemon's keys; one key alone is the process's own project's. */
+  key: RpcKeys | Buffer;
   /** Where rpc.json goes (the daemon's folder). */
   infoFile: string;
   /** The same written here too (w5546: legacyRpcInfoFile), for agents that still name it. */
@@ -166,8 +209,9 @@ export class DaemonRpc {
     const handler = m ? this.o.handlers[m[1]] : undefined;
     if (req.method !== 'POST' || !handler) return answer(404, { ok: false, error: `no such call: ${req.method} ${req.url}` });
     const auth = /^Bearer (\S+)$/.exec(String(req.headers.authorization ?? ''));
-    const caller = readToken(this.o.key, auth?.[1]);
-    if (!caller) return answer(403, { ok: false, error: `no valid ${TOKEN_ENV}: only FF Factory's own agents and the processes they start may ask` });
+    const by = this.o.key instanceof RpcKeys ? this.o.key.read(auth?.[1]) : { caller: readToken(this.o.key, auth?.[1]), project: projectNow() };
+    const caller = by?.caller;
+    if (!by || !caller) return answer(403, { ok: false, error: `no valid ${TOKEN_ENV}: only FF Factory's own agents and the processes they start may ask` });
     let raw = '';
     try {
       for await (const chunk of req) {
@@ -181,7 +225,7 @@ export class DaemonRpc {
       res.on('close', () => {
         if (!res.writableFinished) gone.abort();
       });
-      const out = await loopRun(`rpc ${m![1]}`, () => handler(caller, body as Record<string, unknown>, gone.signal));
+      const out = await loopRun(`rpc ${m![1]}`, () => inProject(by.project, () => handler(caller, body as Record<string, unknown>, gone.signal)));
       answer(200, { ok: true, ...(out && typeof out === 'object' ? out : {}) });
     } catch (e) {
       const err = e as Error;

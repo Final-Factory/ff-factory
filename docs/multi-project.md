@@ -1049,6 +1049,12 @@ the page used to show a login form for it, a second sign-in that could not work.
     neither (`host environment: …`, never a value). `on` leaves those out for hosts started from then on, `off` looks at nothing.
     A name the log shows that agents need goes on the list, or in that computer's `env`, before `on`. The daemon's own call token and
     the computer's logins (`SSH_AUTH_SOCK` among them) are not on it.
+  - **What is masked, and whose a call is** (w11567): each project keeps its own 2,000 newest secret values, so one project's many never
+    push out another's; every text is masked by all of them. The daemon's calls (`machine/daemonRpc.ts`) take one key per project
+    (`RpcKeys`): the key a token was signed with says whose the caller is, and the call runs as that project's. A key file that is
+    there and cannot be read is no longer replaced by a new one, which shut every running agent out for good: that project's agents
+    get no token until the daemon starts again and can read it, and the others' go on. A project that moves inside brings its key file
+    and its `rpc.json` with it, so its running agents' tokens stay good.
   - **A child that hangs as it starts** (w11614) leaves in its log: `connecting to <url>`; `start: the main loop turns` at once,
     after 10 s and after 60 s, written past the log thread; and the freeze watch thread's own `its thread runs` and, a minute
     on, when the main loop last beat. The missing lines name the part that hung. The parent's "said no hello" report quotes
