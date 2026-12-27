@@ -31,16 +31,38 @@ const CMD_VALUED = /\/(?:affinity|node|machine)$/i;
 const SWITCHES = ['wait', 'nonewwindow', 'passthru', 'loaduserprofile', 'usenewenvironment', 'whatif', 'confirm', 'verbose', 'debug'];
 /** What may stand before a command's first word: a keyword, a wrapper or its option, a variable set for it. */
 const BEFORE_COMMAND = /^(?:return|then|do|else|if|while|until|call|time|nohup|env|command|exec|sudo|!|\.|-\S*|\w+=.*)$/i;
+/** Programs that run the rest of their words, whatever stands between: `sudo -u me bash`, `timeout 9 bash`. */
+const RUNS_REST = /^(?:sudo|doas|env|timeout|nice|ionice|nohup|time|stdbuf|setsid|unbuffer|winpty|busybox|wsl|command|exec|builtin)$/;
+/** Programs that hand on what they read, whole or in part. */
+const PASSES_ON = /^(?:cat|tac|tee|sort|uniq|head|tail|sed|tr|grep|envsubst|iconv|dos2unix|pv|gc|get-content|out-string|tee-object|select-object|where-object|foreach-object|%|\?)$/;
+/** A shell's options that take the next word. */
+const SHELL_VALUED = /^(?:[-+][a-z]*[oO]|--(?:rcfile|init-file))$/;
+const POWERSHELL_VALUED = ['executionpolicy', 'workingdirectory', 'outputformat', 'inputformat', 'configurationname', 'configurationfile', 'custompipename', 'windowstyle', 'version', 'psconsolefile', 'settingsfile'];
 const TEXT_WORD = new RegExp(`^(?:${TEXT_FLAG})$`);
 const TEXT_WORD_EQUALS = new RegExp(`^((?:${TEXT_FLAG})=)`);
 const TOPLEVEL = /^\s*git\s+rev-parse\s+--show-toplevel\s*$/;
 const MAX_DEPTH = 12;
+/** The characters of kept and piped text startedSteps reads for one command: text built from itself doubles with every step. */
+const MAX_TEXT = 1_000_000;
+let textRead = 0;
+/** Whether startedSteps reads as it did before w11721, which guard.ts judges too: what that refused stays refused. */
+let older = false;
+const spend = (texts: readonly string[]) => {
+  for (const t of texts) textRead += t.length;
+  if (textRead > MAX_TEXT) throw new TooMuch();
+};
+const fits = (texts: readonly string[]) => {
+  let n = textRead;
+  for (const t of texts) if ((n += t.length) > MAX_TEXT) throw new TooMuch();
+};
 
 /** The text does not parse: an open quote, or nesting deeper than anything a worker writes. */
 class Unread extends Error {}
 
 /** Commands that start commands, nested deeper than MAX_DEPTH. */
 class TooDeep extends Error {}
+/** Kept and piped text past MAX_TEXT. */
+class TooMuch extends Error {}
 
 const programOf = (w: string) => w.toLowerCase().replace(/^.*[\\/]/, '').replace(/\.exe$/, '');
 
@@ -57,13 +79,16 @@ export function shellSteps(command: string, shell: 'Bash' | 'PowerShell' = 'Bash
 /**
  * w11681: a second reading, judged beside shellSteps' own, never in its place: a program or job that a command starts is a
  * step of its own, in the folder it is told to run in, and what PowerShell assigns or returns is a command. `'too deep'`
- * when they nest further than this follows.
+ * when they nest further than this follows, `'too much'` when the texts they are given add up to more than it reads.
  */
-export function startedSteps(command: string, shell: 'Bash' | 'PowerShell' = 'Bash'): ShellStep[] | 'too deep' | undefined {
+export function startedSteps(command: string, shell: 'Bash' | 'PowerShell' = 'Bash', asBefore = false): ShellStep[] | 'too deep' | 'too much' | undefined {
+  textRead = 0;
+  older = asBefore;
   try {
     return shell === 'PowerShell' ? new PowerShellReader(command.replace(HERE_CALL, '$PWD'), 0, true).read() : new BashReader(command, 0, true).read();
   } catch (e) {
     if (e instanceof TooDeep) return 'too deep';
+    if (e instanceof TooMuch) return 'too much';
     if (e instanceof Unread) return undefined;
     throw e;
   }
@@ -73,9 +98,113 @@ export function startedSteps(command: string, shell: 'Bash' | 'PowerShell' = 'Ba
 const HERE_CALL = /\$?\((?:get-location|gl|pwd)\)(?:\.(?:provider)?path)?/gi;
 const HERE = /^(?:\$(?:pwd|\{pwd\})(?:\.(?:provider)?path)?|%cd%)$/i;
 
+/** A folder a shell was in, or the text of one that could not be read. */
+export interface Place {
+  dir?: string;
+  lost?: string;
+}
+
+const MOVES = /^(?:cd|chdir|sl|set-location)$/;
+const PUSHES = /^(?:pushd|push-location)$/;
+const POPS = /^(?:popd|pop-location)$/;
+
+/** w11721: whether these steps can take a shell back to a folder it was in before. */
+export const goesBack = (steps: readonly ShellStep[]) =>
+  steps.some(({ words }) => words.some((w) => PUSHES.test(programOf(w)) || POPS.test(programOf(w))) || (words.some((w) => MOVES.test(programOf(w))) && words.some((w) => /^(?:-|\+|~[-+]?\d*)$/.test(w))));
+
+/** w11721: the folders a shell can go back to: its stack (`pushd`, `popd`; PowerShell names several) and where it was before (`cd -`). */
+export class FolderTrail {
+  private stacks = new Map<string, Place[]>();
+  private current = '';
+  private before: Place[] = [];
+  private ahead: Place[] = [];
+  private readonly ps: boolean;
+
+  constructor(ps: boolean) {
+    this.ps = ps;
+  }
+
+  /** For a subshell, whose moves this one does not see. */
+  copy(): FolderTrail {
+    const t = new FolderTrail(this.ps);
+    t.stacks = new Map([...this.stacks].map(([k, v]) => [k, [...v]]));
+    t.current = this.current;
+    t.before = [...this.before];
+    t.ahead = [...this.ahead];
+    return t;
+  }
+
+  /** Where the command leaves a shell that is at `here`, or undefined when it moves nowhere. `to` reads a folder's text. */
+  move(command: readonly string[], here: Place, to: (folder: string) => Place): Place | undefined {
+    const words = command.slice(commandAt(command));
+    const name = programOf(words[0] ?? '');
+    const pops = POPS.test(name);
+    const pushes = PUSHES.test(name);
+    const ps = this.ps || name.endsWith('-location');
+    if (!pops && !pushes && !MOVES.test(name)) return undefined;
+    let target: string | undefined;
+    let stackName: string | undefined;
+    let stay = false;
+    let counted: string | undefined;
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      const p = ps ? parameter(w) : undefined;
+      if (p && names(p.name, 'stackname')) stackName = (p.value ?? words[++i] ?? '').toLowerCase();
+      else if (p) target ??= p.value;
+      else if (!ps && (pushes || pops) && w === '-n') stay = true;
+      else if (!ps && (pushes || pops) && /^[-+]\d+$/.test(w)) counted = w;
+      else if (!/^-[A-Za-z@-]/.test(w) && w !== '--') target ??= w;
+    }
+    const key = stackName ?? this.current;
+    let stack = this.stacks.get(key);
+    if (!stack) this.stacks.set(key, (stack = []));
+    const go = (place: Place): Place => {
+      this.before.push(here);
+      return place;
+    };
+    if (counted !== undefined) {
+      // An entry by its number: the stack is not followed past it.
+      const lost = `${name} ${counted}`;
+      if (pushes) stack.push(here);
+      stack.fill({ lost });
+      return stay ? undefined : go({ lost });
+    }
+    if (pops) {
+      const top = stack.pop();
+      return top && !stay ? go(top) : undefined;
+    }
+    if (target === undefined) {
+      if (pushes && !ps && stack.length) {
+        const top = stack.pop()!;
+        stack.push(here);
+        return go(top);
+      }
+      if (pushes && ps) stack.push(here);
+      else if (stackName !== undefined) this.current = stackName;
+      return undefined;
+    }
+    if (stay) {
+      stack.push(to(target));
+      return undefined;
+    }
+    if (pushes) stack.push(here);
+    if (target === '-' || (!ps && target === '~-')) {
+      const last = this.before.pop() ?? { lost: target };
+      if (ps) this.ahead.push(here);
+      else this.before.push(here);
+      return last;
+    }
+    if (ps && target === '+') return go(this.ahead.pop() ?? { lost: target });
+    if (!ps && target === '~+') return go(here);
+    if (!ps && /^~[-+]?\d+$/.test(target)) return go({ lost: target });
+    return go(target === '.' ? here : to(target));
+  }
+}
+
 abstract class Reader {
+  abstract read(): ShellStep[];
   protected i = 0;
-  protected readonly out: ShellStep[] = [];
+  readonly out: ShellStep[] = [];
   protected words: string[] = [];
   protected bare = new Set<string>();
   private quotedWords: boolean[] = [];
@@ -87,6 +216,18 @@ abstract class Reader {
   protected bareWord = false;
   protected readonly s: string;
   protected readonly depth: number;
+  /** What the command being read gets on its standard input, when the text shows it: each way it can be read. */
+  protected input: readonly string[] | undefined;
+  /** What the shell itself gets there, for a command in a group that reads it. */
+  protected stdin: readonly string[] | undefined;
+  /** What the command read last prints. */
+  private printed: readonly string[] | undefined;
+  /** What everything read so far prints, for a group of commands that is piped as one. */
+  protected readonly said: string[] = [];
+  /** What the brackets of the command being read print, and in PowerShell its quoted texts, which print themselves. */
+  protected held: string[] = [];
+  /** PowerShell's variables given a text in this command. */
+  protected texts = new Map<string, string>();
   /** Whether this is startedSteps' reading. */
   protected readonly started: boolean;
 
@@ -100,6 +241,32 @@ abstract class Reader {
   protected add(text: string): void {
     this.word += text;
     this.has = true;
+  }
+
+  /** After the command before a `|`: what it prints is the next one's input. */
+  protected pipe(): void {
+    if (!this.started || older) return;
+    this.input = this.printed ?? (this.held.length ? [this.held.join('\n')] : undefined);
+    this.printed = undefined;
+    this.held = [];
+  }
+
+  /** After a `;`: the next command is in no pipe with what came before. */
+  protected endPipe(): void {
+    this.held = [];
+    this.input = undefined;
+  }
+
+  /** A reader of brackets in this text begins with what this one knows. */
+  protected readingIn(r: Reader): void {
+    r.stdin = this.input ?? this.stdin;
+    r.texts = this.texts;
+  }
+
+  /** What the brackets just read print belongs to the command they stand in. */
+  protected readOut(r: Reader): void {
+    for (const t of r.said) this.held.push(t);
+    this.printed = undefined;
   }
 
   protected endWord(): void {
@@ -121,6 +288,10 @@ abstract class Reader {
     const from = this.from;
     this.from = this.out.length;
     if (!words.length) return;
+    const input = this.input ?? this.stdin;
+    const held = this.held;
+    this.input = this.printed = undefined;
+    this.held = [];
     if (data) {
       this.from = this.out.push({ words, bare, data });
       return;
@@ -136,13 +307,66 @@ abstract class Reader {
     if (this.started) {
       const { steps, folder } = this.nested(this.parts(raw).at(-1)!.words, 0);
       // The blocks a command was given run in its folder too.
-      const own = [...this.out.splice(folder === undefined ? this.out.length : from), ...this.parts(step), ...steps];
+      const own = [...this.out.splice(folder === undefined ? this.out.length : from), ...this.parts(step), ...steps, ...this.fed(raw.words, input)];
       append(this.out, folder === undefined ? own : inFolder(folder, own));
+      this.prints(raw.words, quotedWords, held, input);
     } else {
       this.push(step);
       append(this.out, this.nestedShell(raw.words));
     }
     this.from = this.out.length;
+  }
+
+  /** Keeps what a command prints, when its text shows it. */
+  private prints(all: readonly string[], quoted: readonly boolean[], held: readonly string[], input: readonly string[] | undefined): void {
+    if (older) return;
+    // `{ …` and `while …` give their commands what they read; after `}` or `done` the whole group's texts are piped.
+    if (input && /^(?:\{|while|until|if|for)$/.test(all[0])) this.stdin = input;
+    if (all.length === 1 && /^(?:\}|done|fi|esac)$/.test(all[0])) {
+      this.printed = this.said.length ? [this.said.join('\n')] : undefined;
+      spend(this.printed ?? []);
+      return;
+    }
+    const first = commandAt(all);
+    const words = all.slice(first);
+    const name = programOf(words[0] ?? '');
+    const kept = this.assigned(words, quoted.slice(first), held);
+    if (kept) {
+      // `$x = 'text' | pwsh` pipes the text: what is piped on is the right side, which prints nothing by itself.
+      this.printed = [...new Set(kept)].filter((t) => t.trim());
+      spend(this.printed);
+      return;
+    }
+    const texts = this.printedText(words, quoted[first] && (!first || /^return$/i.test(all[first - 1])), held);
+    const echoed = /^(?:echo|write|write-output)$/.test(name) ? echoText(words.slice(1)) : name === 'printf' ? [printfText(words.slice(1))] : undefined;
+    // What brackets in it print; PowerShell prints each value on a line of its own.
+    if (echoed && held.length) echoed.push(held.join('\n'));
+    const out = texts ?? echoed ?? (PASSES_ON.test(name) ? input : undefined);
+    this.printed = out && [...new Set(out)].filter((t) => t.trim());
+    if (!texts && !echoed) return;
+    spend(this.printed!);
+    if (this.printed!.length) this.said.push(this.printed![0]);
+  }
+
+  /** What a PowerShell assignment hands on to a pipe, and keeps in its variable. */
+  protected assigned(_words: readonly string[], _quoted: readonly boolean[], _held: readonly string[]): string[] | undefined {
+    return undefined;
+  }
+
+  /** What a PowerShell command that is only a value prints. */
+  protected printedText(_words: readonly string[], _literal: boolean, _held: readonly string[]): string[] | undefined {
+    return undefined;
+  }
+
+  /** The commands a shell reads from its standard input: `echo "…" | bash`, `"…" | pwsh -WorkingDirectory <dir>`, `… | iex`. */
+  private fed(words: readonly string[], input: readonly string[] | undefined): ShellStep[] {
+    const name = !older && input && readsInput(words);
+    if (!name) return [];
+    spend(input);
+    const shell = SHELLS.test(name) ? 'Bash' : 'PowerShell';
+    const read = [...input].reverse().map((t) => this.sub(name === 'cmd' ? t.replace(/\\/g, '/') : t, shell));
+    // iex runs it in this shell, whose folder it can move.
+    return read.flatMap((steps, i) => (name === 'iex' && i === read.length - 1 ? steps : [mark('open'), ...steps, mark('close')]));
   }
 
   protected push(step: ShellStep): void {
@@ -201,10 +425,12 @@ abstract class Reader {
 
   private sub(text: string, shell: 'Bash' | 'PowerShell'): ShellStep[] {
     if (this.started && this.depth >= MAX_DEPTH) throw new TooDeep();
+    const reader = shell === 'PowerShell' ? new PowerShellReader(text, this.depth + 1, this.started) : new BashReader(text, this.depth + 1, this.started);
     try {
-      return shell === 'PowerShell' ? new PowerShellReader(text, this.depth + 1, this.started).read() : new BashReader(text, this.depth + 1, this.started).read();
+      return reader.read();
     } catch (e) {
-      if (e instanceof Unread) return []; // the text reading still judges it
+      // The text reading still judges it. w11721: Bash runs the commands before the one that does not parse; PowerShell runs none, which the older reading covers.
+      if (e instanceof Unread) return this.started && !older ? reader.out : [];
       throw e;
     }
   }
@@ -214,6 +440,74 @@ abstract class Reader {
 const append = (out: ShellStep[], steps: readonly ShellStep[]) => {
   for (const s of steps) out.push(s);
 };
+
+/** Where a command's own first word stands, past `do`, `{`, `sudo` and the like. */
+const commandAt = (words: readonly string[]) => {
+  const at = words.findIndex((w) => !BEFORE_COMMAND.test(w) && !/^(?:\{|builtin)$/.test(w));
+  return at < 0 ? words.length : at;
+};
+
+/** The shell a command starts to run what it reads from its input (`iex` for PowerShell's own), if it does. */
+function readsInput(words: readonly string[]): string | undefined {
+  let at = commandAt(words);
+  const wrapped = words.slice(0, at + 1).some((w) => RUNS_REST.test(programOf(w)));
+  const isShell = (w: string) => SHELLS.test(programOf(w)) || POWERSHELLS.test(programOf(w)) || programOf(w) === 'cmd';
+  if (wrapped) at = words.findIndex(isShell);
+  if (at < 0 || at >= words.length) return undefined;
+  const name = programOf(words[at]);
+  const rest = words.slice(at + 1);
+  if (/^(?:iex|invoke-expression)$/.test(name)) return rest.every((w) => /^\$(?:_|input|psitem)$/i.test(w)) ? 'iex' : undefined;
+  if (!isShell(name)) return undefined;
+  if (name === 'cmd') return rest.some((w) => /^\/{1,2}[ck]/i.test(w)) ? undefined : name;
+  const ps = POWERSHELLS.test(name);
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i];
+    if (w === '-' || w === '/dev/stdin') return name;
+    if (!ps) {
+      if (/^-[a-z]*c[a-z]*$/.test(w)) return undefined;
+      if (/^-[a-z]*s[a-z]*$/.test(w)) return name;
+      if (SHELL_VALUED.test(w)) i++;
+      else if (!/^[-+]/.test(w)) return undefined;
+      continue;
+    }
+    const p = parameter(w.replace(/^(?:--|\/)(?=[a-z]+$)/i, '-'));
+    if (!p) return undefined; // a script's file, or a command
+    if (names(p.name, 'command') || names(p.name, 'file')) return (p.value ?? rest[i + 1] ?? '-') === '-' ? name : undefined;
+    if (p.name === 'cwa' || names(p.name, 'commandwithargs', 8) || names(p.name, 'encodedcommand') || p.name === 'ec') return undefined;
+    if (p.value === undefined && (/^(?:wd|ep|ex|o|of|inp|if|w)$/.test(p.name) || POWERSHELL_VALUED.some((v) => names(p.name, v, 2)))) i++;
+  }
+  return name;
+}
+
+/** Text with echo's and printf's backslash escapes read. */
+const unescaped = (t: string) =>
+  t.replace(/\\(?:x([\da-fA-F]{1,2})|0?([0-7]{1,3})|([\s\S]))/g, (m, hex: string, oct: string, c: string) => (hex || oct ? String.fromCharCode(parseInt(hex ?? oct, hex ? 16 : 8)) : c === '\\' ? c : ANSI[c] ?? m));
+
+/** What `echo` prints: as given, and with its escapes read, since shells differ. */
+function echoText(args: readonly string[]): string[] {
+  let i = 0;
+  while (/^-[neE]+$|^-(?:inputobject|noenumerate)$/i.test(args[i] ?? '')) i++;
+  const text = args.slice(i).join(' ');
+  return args.slice(0, i).some((w) => /^-[nE]*e/.test(w)) ? [unescaped(text), text] : [text, unescaped(text)];
+}
+
+/** What `printf <format> <arguments>` prints: the format again for as long as arguments are left. */
+function printfText(args: readonly string[]): string {
+  const [format = '', ...values] = args[0] === '--' ? args.slice(1) : args;
+  let out = '';
+  let used = 0;
+  do {
+    const before = used;
+    out += unescaped(format).replace(/%(?:%|[-+ #0]*[\d*]*(?:\.[\d*]+)?([a-zA-Z]))/g, (m, kind?: string) => {
+      if (!kind) return '%';
+      const v = values[used++] ?? '';
+      return kind === 'b' ? unescaped(v) : v;
+    });
+    if (used === before) break;
+    if (out.length > MAX_TEXT) throw new TooMuch();
+  } while (used < values.length);
+  return out;
+}
 
 /** What `cmd /c` was given, as text: a word that was quoted keeps its quotes, unless it is a command line itself. */
 const cmdText = (words: readonly string[]) => (words.length > 1 ? words.map((w) => (/\s/.test(w) && !/[&|"]/.test(w) ? `"${w}"` : w)) : words).join(' ').replace(/\\/g, '/');
@@ -359,11 +653,18 @@ class BashReader extends Reader {
         this.i++;
       } else if (c === '#' && !this.has) {
         while (this.i < s.length && s[this.i] !== '\n') this.i++;
+      } else if (c === '|') {
+        this.endCommand();
+        const next = s[this.i + 1];
+        if (next === '|') this.endPipe();
+        else this.pipe();
+        this.i += next === '|' || next === '&' ? 2 : 1;
       } else if (c === "'") this.single();
       else if (c === '"') this.double();
       else if (c === '$' || c === '`') this.dollar(false);
-      else if (c === ';' || c === '|' || (c === '&' && s[this.i + 1] !== '>')) {
+      else if (c === ';' || (c === '&' && s[this.i + 1] !== '>')) {
         this.endCommand();
+        this.endPipe();
         this.i++;
       } else if (c === '<' || c === '>' || c === '&') this.redirect();
       else if (c === ')') {
@@ -396,9 +697,13 @@ class BashReader extends Reader {
   private inner(end: ')', data = false): void {
     const r = new BashReader(this.s, this.depth + 1, this.started);
     r.i = this.i;
+    this.readingIn(r);
     r.list(end, data);
     this.i = r.i;
-    this.out.push(mark('open'), ...r.out, mark('close'));
+    this.readOut(r);
+    this.out.push(mark('open'));
+    append(this.out, r.out);
+    this.out.push(mark('close'));
   }
 
   private single(): void {
@@ -497,7 +802,9 @@ class BashReader extends Reader {
 
   private output(text: string, inDouble: boolean): void {
     const r = new BashReader(text, this.depth + 1, this.started);
+    this.readingIn(r);
     this.out.push(mark('open'), ...r.read(), mark('close'));
+    this.readOut(r);
     this.add(TOPLEVEL.test(text) ? this.toplevel() : OUTPUT);
     if (!inDouble) this.bareWord = true;
   }
@@ -568,8 +875,24 @@ class BashReader extends Reader {
     this.i = target.i;
     this.out.push(...target.out);
     if (op === '<<' || op === '<<-') {
-      this.heredocs.push({ delim: target.word, quoted: target.quoted || /\\/.test(s.slice(this.i - target.word.length - 1, this.i)), tabs: op === '<<-', shell: this.words.some((w) => SHELLS.test(programOf(w))) });
+      const shell = this.words.some((w) => SHELLS.test(programOf(w)));
+      if (this.started && !shell) this.input = [this.bodyAhead(target.word, op === '<<-')];
+      this.heredocs.push({ delim: target.word, quoted: target.quoted || /\\/.test(s.slice(this.i - target.word.length - 1, this.i)), tabs: op === '<<-', shell });
+    } else if (op === '<<<' && this.started) this.input = [target.word];
+  }
+
+  /** The body of the heredoc just named, before the line it is on ends; the ones named before it come first. */
+  private bodyAhead(delim: string, tabs: boolean): string {
+    const lines = this.s.slice(this.i).split('\n').slice(1);
+    const ends = (line: string, h: { delim: string; tabs: boolean }) => (h.tabs ? line.replace(/^\t+/, '') : line).replace(/\r$/, '') === h.delim;
+    let from = 0;
+    for (const h of this.heredocs) {
+      const e = lines.findIndex((l, i) => i >= from && ends(l, h));
+      if (e < 0) return '';
+      from = e + 1;
     }
+    const e = lines.findIndex((l, i) => i >= from && ends(l, { delim, tabs }));
+    return lines.slice(from, e < 0 ? lines.length : e).join('\n');
   }
 
   private oneWord(): void {
@@ -611,14 +934,18 @@ class BashReader extends Reader {
           else if (body[r.i] === '`' || (body[r.i] === '$' && body[r.i + 1] === '(')) r.dollar(true);
           else r.i++;
         }
-        this.out.push(...r.out);
+        append(this.out, r.out);
       }
     }
   }
 }
 
+/** The backtick escapes that end a line or a word. */
+const PS_ESCAPES: Record<string, string> = { n: '\n', r: '\r', t: '\t' };
 const PS_SINGLE = /['‘’‚‛]/;
 const PS_DOUBLE = /["“”„]/;
+
+const textKey = (w: string) => w.replace(/[{}]/g, '').toLowerCase();
 
 class PowerShellReader extends Reader {
   read(): ShellStep[] {
@@ -646,10 +973,42 @@ class PowerShellReader extends Reader {
       const at = /^[$[]/.test(words[0]) ? words.findIndex((w) => w.includes('=')) : -1;
       const glued = at < 0 ? '' : words[at].slice(words[at].indexOf('=') + 1);
       const right = [...(glued ? [glued] : []), ...words.slice(at + 1)];
-      if (at < 0 || right.length < 2) return [...parts, { words, bare }];
+      if (at < 0 || (right.length < 2 && (older || !POPS.test(programOf(right[0] ?? ''))))) return [...parts, { words, bare }];
       parts.push({ words: words.slice(0, glued ? at + 1 : at + 2), bare });
       words = right;
     }
+  }
+
+  protected override assigned(words: readonly string[], quoted: readonly boolean[], held: readonly string[]): string[] | undefined {
+    const glued = /^(\$[\w:{}]+)(\+?)=([\s\S]*)$/.exec(words[0] ?? '');
+    const name = glued?.[1] ?? (/^\+?=$/.test(words[1] ?? '') ? words[0] : '');
+    if (!/^\$[\w:{}]+$/.test(name)) return undefined;
+    const text = held.join('\n');
+    const all = glued?.[2] || (!glued && words[1] === '+=') ? (this.texts.get(textKey(name)) ?? '') + text : text;
+    fits([all]);
+    spend([text]);
+    const at = glued ? (glued[3] ? 0 : 1) : 2;
+    const right = glued?.[3] ? [glued[3], ...words.slice(1)] : words.slice(at);
+    const value = this.value(right, !!glued?.[3] || quoted[at], held);
+    this.texts.set(textKey(name), all);
+    return value;
+  }
+
+  /** What the right side of an assignment prints. */
+  private value(words: readonly string[], literal: boolean, held: readonly string[]): string[] {
+    const echoed = /^(?:echo|write|write-output)$/i.test(words[0] ?? '') ? echoText(words.slice(1)) : [];
+    return [...(this.printedText(words, literal, held) ?? []), ...echoed];
+  }
+
+  protected override printedText(words: readonly string[], literal: boolean, held: readonly string[]): string[] | undefined {
+    const at = /^\$[\w:{}]+$/.test(words[0] ?? '');
+    const known = words.map((w) => this.texts.get(textKey(w)) || undefined);
+    if (known.some((t) => t !== undefined) && (at || /^(?:echo|write|write-output)$/i.test(words[0]))) {
+      const said = words.map((w, i) => known[i] ?? w).slice(at ? 0 : 1);
+      fits(said);
+      return [said.join(' ')];
+    }
+    return literal || (words[0]?.startsWith(OUTPUT) && held.length) ? [held.join('\n'), held.join(''), words.join(' ')].filter((t) => !t.startsWith(OUTPUT)) : undefined;
   }
 
   private list(end: ')' | '}' | undefined): void {
@@ -691,6 +1050,9 @@ class PowerShellReader extends Reader {
         return;
       } else if (c === ';' || c === '|' || c === '&' || c === ')' || c === '}') {
         this.endCommand();
+        if (two === '||') this.i++;
+        if (two === '||' || c === ';') this.endPipe();
+        else if (c === '|') this.pipe();
         this.i++;
       } else if (c === '>' || c === '<') {
         if (/^[\d*]$/.test(this.word)) {
@@ -729,13 +1091,21 @@ class PowerShellReader extends Reader {
   private inner(end: ')' | '}'): void {
     const r = new PowerShellReader(this.s, this.depth + 1, this.started);
     r.i = this.i;
+    this.readingIn(r);
     r.list(end);
     this.i = r.i;
-    this.out.push(...r.out);
+    this.readOut(r);
+    append(this.out, r.out);
+  }
+
+  /** Keeps the quoted text that began at `from` in the word. */
+  private hold(from: number): void {
+    if (this.started) this.held.push(this.word.slice(from));
   }
 
   private single(): void {
     const { s } = this;
+    const from = this.word.length;
     this.i++;
     this.quoted = true;
     this.add('');
@@ -744,6 +1114,7 @@ class PowerShellReader extends Reader {
       if (PS_SINGLE.test(s[this.i])) {
         if (!PS_SINGLE.test(s[this.i + 1] ?? '')) {
           this.i++;
+          this.hold(from);
           return;
         }
         this.i++;
@@ -753,6 +1124,7 @@ class PowerShellReader extends Reader {
   }
 
   private double(): void {
+    const from = this.word.length;
     this.i++;
     this.quoted = true;
     this.add('');
@@ -761,6 +1133,7 @@ class PowerShellReader extends Reader {
       if (PS_DOUBLE.test(this.s[this.i])) {
         if (!PS_DOUBLE.test(this.s[this.i + 1] ?? '')) {
           this.i++;
+          this.hold(from);
           return;
         }
         this.i++;
@@ -773,7 +1146,8 @@ class PowerShellReader extends Reader {
   private inText(): void {
     const { s } = this;
     if (s[this.i] === '`') {
-      this.add(s[this.i + 1] ?? '');
+      const next = s[this.i + 1] ?? '';
+      this.add((this.started && !older && PS_ESCAPES[next]) || next);
       this.i += 2;
     } else if (s[this.i] === '$' && s[this.i + 1] === '(') {
       this.i += 2;
@@ -792,10 +1166,12 @@ class PowerShellReader extends Reader {
     const m = close.exec(s);
     if (!m) throw new Unread();
     this.quoted = true;
+    const start = this.word.length;
     this.add('');
     this.i = from + 1;
     if (literal) this.add(s.slice(this.i, m.index));
     else while (this.i < m.index) this.inText();
     this.i = m.index + m[0].length;
+    this.hold(start);
   }
 }
