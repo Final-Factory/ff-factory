@@ -496,6 +496,14 @@ my default pool for another operator (ben) and then all my billing goes there, o
 - **A pool setting of the other kind moves a worker too (w11685).** A Google worker whose person now allows only Claude
   accounts, or the other way round, starts fresh with its hand-over on what the setting allows, at its next message, live or
   stopped. With no room there the message waits and goes on by itself; before, a Google worker stopped with an error.
+- **A message to a busy worker after such a change (w11735).** A worker mid-turn, or with a background task, keeps its process
+  and its account until that is over. A message to it needs no new account, so it goes to the running process
+  (`LaunchSpec.liveOnly`: the daemon starts nothing from it), and the worker moves at its next message after that. Before, the
+  portal still asked for an account of the old kind for it and refused the message again and again. When the daemon runs no
+  process for it any more, the message comes back and starts the worker on what the setting allows. An older daemon gets no such
+  message: it waits at the portal until the turn ends. A worker whose model a person named (`modelPinned`) stays on it and waits.
+  A request that waits like this is Blocked with the reason: the setting, that the pinned account is of the other kind (or is
+  not in the vault), and what has no room.
 - **Under `own-first`, back to an own account (w11685).** A worker or a person's orchestrator that went to a shared account while
   its person's own had no room goes back at its next message once one has (`Vault.ownFirstPick`, the pick a start would
   make). Before, it stayed on the shared one until its process ended.
