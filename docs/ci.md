@@ -105,6 +105,17 @@ Known causes, so a future failure can be named at once:
   (`pointerdown`/`mousedown` on the button, `mouseup` on the block, `click` on `body`, no chooser, and Playwright says
   "click action done"), and a local stress of both files lost a click on Send the same way once in 80. The file's owner-tab
   tests run on a login of their own (`attacher`, e2e/server.ts).
+- **`scrollKeep` "the Requests list keeps its scroll position" (mobile-chrome) and `toastHides` "the menus are clear"
+  (mobile-safari)** (w11659, runs 52070257121, 52066379268, 52072316183), read from the traces in the run's
+  `playwright-report-*` artifact:
+  - `scrollKeep` read 501 for 500: a page bug. The new request's cost came just after the list was put back, its mono font
+    made the row 0.56 px taller, and Chromium's scroll anchoring moved the list by 2 device pixels (500.73). `.work-sub
+    .mono` no longer adds height. A request another file filed at that moment moved it a whole row (57 px), so the test's
+    page takes no `work` events.
+  - `toastHides`: the toast was in place. The phone's back arrow opens the owner's chat, by then 350 messages of other
+    files, and drawing it held WebKit for 3.3 s: the one check inside the 1 s limit answered "clear" too late. The test's
+    page gets the chat's last 6 events.
+  - A limit on what the page does (here 1 s) also counts what the page is busy with: keep other files' data out of it.
 - **Traps of a new e2e test** (w1831, PR #550; w6863, PR #1595):
   - `page.goto('/#/x')` on a page already at `/` only changes the hash: no load, so a speech fake or any other
     `addInitScript` added since never runs (w1831: the mic found no fake voice). `page.reload()` after it.

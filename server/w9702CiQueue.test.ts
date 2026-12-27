@@ -15,12 +15,12 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
-import { ADMIT_OLDEST_EVERY, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_FRONT_DEFAULT, EARLY_CONFLICT_MAX_WAKES, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, RECHECK_ALONE_MS, admitRetryMs, ciEarlyConflictFrontLimit, ciOnceGreenFirstOn, ciQueueConflictsMode, ciQueueScaleMode, heldBackText, heldSinceOf, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand } from './ciQueue.ts';
+import { ADMIT_OLDEST_EVERY, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_FRONT_DEFAULT, EARLY_CONFLICT_MAX_WAKES, FRANTIC_ALONE_MS, QUEUE_FLOOR, QUEUE_STALE_MS, RECHECK_ALONE_MS, admitRetryMs, ciEarlyConflictFrontLimit, ciOnceGreenFirstOn, ciQueueConflictsMode, ciQueueScaleMode, heldBackText, heldSinceOf, placeOf, poolOf, queueAlive, queueOrder, queuePlan, type QueueCand, pickText } from './ciQueue.ts';
 import { onceGreen, repoCi, type ActionsRun, type ActionsRunner } from './repoCi.ts';
 import { gatesOf } from '../shared/blockers.ts';
 import { isTemporaryGithubError, type Runner } from './githubTokens.ts';
 import type { Config } from './config.ts';
-import type { Requester, SessionInfo, UserInfo, WorkItem, WorkPriority } from '../shared/types.ts';
+import type { CiHold, Requester, SessionInfo, UserInfo, WorkItem, WorkPriority } from '../shared/types.ts';
 
 const MIN = 60_000;
 const T0 = Date.parse('2026-12-18T09:00:00Z');
@@ -1098,12 +1098,97 @@ test('w10758: onceGreen follows only GitHub\'s merges of the trunk back to a pas
   gh.merges.set('mergeda', 'own1111');
   done(1, 'own1111', 'success');
   done(2, 'mergeda', 'cancelled');
-  assert.equal(await onceGreen(gh.gh, c, 'mergedb'), true, 'through a held-back run');
-  assert.equal(await onceGreen(gh.gh, c, 'f00f00f'), false, "a worker's own commit is a first gate");
+  assert.deepEqual(await onceGreen(gh.gh, c, 'mergedb'), { green: true }, 'through a held-back run');
+  assert.deepEqual(await onceGreen(gh.gh, c, 'f00f00f'), { green: false }, "a worker's own commit is a first gate");
   done(3, 'mergeda', 'failure');
-  assert.equal(await onceGreen(gh.gh, c, 'mergedb'), false, 'its content failed on a later trunk');
+  assert.deepEqual(await onceGreen(gh.gh, c, 'mergedb'), { green: false, failed: 3 }, 'its content failed on a later trunk');
   gh.readFails = /commits/;
   await assert.rejects(onceGreen(gh.gh, c, 'mergedb'), /502/);
+});
+
+test("w11660: a gate that failed on the trunk's own break does not clear the green mark; one that failed on its own content, and a worker's commit, do", async () => {
+  const gh = new FakeGitHub();
+  const c = repoCi(FFU)!;
+  gh.merges.set('mergedb', 'mergeda');
+  gh.merges.set('mergeda', 'own1111');
+  gh.gate(1, 'own1111', 'completed', { conclusion: 'success' });
+  gh.gate(2, 'mergeda', 'completed', { conclusion: 'failure' });
+  assert.deepEqual(await onceGreen(gh.gh, c, 'mergedb', new Set([2])), { green: true });
+  assert.deepEqual(await onceGreen(gh.gh, c, 'mergedb', new Set([99])), { green: false, failed: 2 });
+  gh.gate(3, 'mergeda', 'completed', { conclusion: 'failure' });
+  assert.deepEqual(await onceGreen(gh.gh, c, 'mergedb', new Set([2])), { green: false, failed: 3 }, 'a second failure, its own');
+  // ffu#3588, 2026-12-27: green, then a worker's commit whose gate failed on main's break, then main merged in.
+  gh.merges.set('mergedc', 'f00f00f');
+  gh.gate(4, 'f00f00f', 'completed', { conclusion: 'failure' });
+  assert.deepEqual(await onceGreen(gh.gh, c, 'mergedc', new Set([4])), { green: false });
+});
+
+test("w11660 watch: a green mark lost to the trunk's break comes back once the break is known, and reads GitHub again only then", async (t) => {
+  const s = await setup(t);
+  s.gh.pool(0, 2);
+  s.waiter('w0', 100, 'aaa0000', 'frantic', -5);
+  s.waiter('w1', 101, 'aaa1111', 'normal', -40);
+  s.waiter('w3', 103, 'mergedb', 'normal', -20);
+  s.gh.merges.set('mergedb', 'mergeda');
+  s.gh.merges.set('mergeda', 'own3333');
+  s.gh.gate(8, 'own3333', 'completed', { conclusion: 'success' });
+  s.gh.gate(9, 'mergeda', 'completed', { conclusion: 'failure' });
+  for (const [i, h] of ['aaa0000', 'aaa1111', 'mergedb'].entries()) s.gh.gate(10 + i, h);
+  let reads = 0;
+  const gh = s.gh.gh;
+  s.gh.gh = async (cmd, args) => {
+    if (args.some((a) => /commits\/mergedb$/.test(a))) reads++;
+    return gh(cmd, args);
+  };
+  const mark = () => queueState(s)?.entries.find((e) => e.ref === `${FFU}#103`)?.onceGreen;
+  await s.run(1, 3);
+  assert.deepEqual(s.gh.cancelled.sort(), [11, 12]);
+  assert.equal(mark(), undefined, 'a "no" that rests on a failure is not kept on the entry');
+  assert.equal(reads, 1);
+  s.o.putRepoCiHold({
+    id: 'ffu-trunk-1', repo: FFU, prs: [], by: 'FF Factory', why: 'main does not build', at: at(0), kind: 'trunk-red', cleared: { at: at(MIN), why: 'fixed' },
+    trunk: { key: 'a.rs:1:1 error', file: 'a.rs', error: 'error', bases: [], runs: [7], lateRuns: [9], branches: [] },
+  } as unknown as CiHold);
+  await s.run(4, 5);
+  assert.equal(mark(), true);
+  assert.equal(reads, 2);
+  starts(s, 10);
+  await s.run(6, 6);
+  assert.deepEqual(s.gh.reran, [12]);
+  assert.match(s.lines.find((l) => l.includes(`admit ${FFU}#103`))!, /picked over Final-Factory\/ffu#101: green before$/);
+});
+
+test('w11660: every pick has the rule that decided it, and the pull request it was picked over', () => {
+  const held = (n: number, priority: WorkPriority, sinceMin: number, more: Partial<QueueCand> = {}) => cand(`#${n}`, priority, sinceMin, { queued: false, ...more });
+  const base = { idle: 0, otherQueued: 0, pending: 0, jobs: 1, floor: 1 };
+  const picks = (cands: QueueCand[], more: Partial<Parameters<typeof queuePlan>[0]> = {}) => {
+    const p = queuePlan({ ...base, cands, ...more });
+    assert.deepEqual([...p.why.keys()], p.admit, 'one reason a pick');
+    return p.admit.map((c) => `${c.ref}${pickText(p.why.get(c))}`);
+  };
+  const old = held(1, 'normal', -90);
+  const older = held(2, 'low', -200);
+  const green = held(3, 'normal', -10, { onceGreen: true });
+  assert.deepEqual(picks([old, held(4, 'normal', 0, { trunkFix: true })]), ['#4; picked over #1: main fix']);
+  assert.deepEqual(picks([old, held(4, 'normal', 0, { recheck: true })]), ['#4; picked over #1: recheck']);
+  assert.deepEqual(picks([old, held(4, 'high', 0)]), ['#4; picked over #1: priority']);
+  assert.deepEqual(picks([old, green]), ['#3; picked over #1: green before']);
+  assert.deepEqual(picks([old, held(4, 'normal', 0)]), ['#1; picked over #4: longest waiting']);
+  assert.deepEqual(picks([old]), ['#1; picked: only one waiting']);
+  const fair = { admittedSoFar: ADMIT_OLDEST_EVERY - 1 };
+  assert.deepEqual(picks([old, older, green], fair), ['#2; picked over #3: fairness place']);
+  assert.deepEqual(picks([old, held(4, 'normal', 0)], fair), ['#1; picked over #4: longest waiting'], 'the place for the oldest changed nothing');
+  // Several places in one look: each against those left; runs already in GitHub's queue are nobody's next.
+  assert.deepEqual(picks([old, older, green, cand('#9', 'urgent', 0)], { floor: 3 }), ['#3; picked over #1: green before', '#1; picked over #2: priority']);
+  // One GitHub failed to start a moment ago is out of the pick, so nothing was picked over it.
+  assert.deepEqual(picks([old, held(4, 'urgent', 0, { backoff: true })]), ['#1; picked: only one waiting']);
+  const overlap = { conflictAware: true, inFlightFiles: new Set(['a.rs']) };
+  assert.deepEqual(picks([held(1, 'normal', -90, { files: ['a.rs'] }), held(4, 'normal', 0, { files: ['b.rs'] })], overlap), ['#4; picked over #1: overlap pass-over']);
+  assert.deepEqual(picks([old, green], overlap), ['#3; picked over #1: green before']);
+  // The one place past the frantic limit goes by once-green and age, whatever the priority.
+  const frantic = cand('#8', 'frantic', -50);
+  assert.deepEqual(picks([frantic, held(4, 'high', -5), green], { aloneFor: FRANTIC_ALONE_MS }), ['#3; picked over #4: green before']);
+  assert.deepEqual(picks([frantic, old, green], { aloneFor: FRANTIC_ALONE_MS, ...fair }), ['#1; picked over #3: fairness place']);
 });
 
 /** #101 (oldest) and #102 first gates, #103 (youngest) a merge of the trunk on a commit that passed, whose wait lost its mark: all held back. */
@@ -1129,6 +1214,7 @@ test('w10758 watch: a held-back pull request that passed before is started first
   starts(on, 10);
   await on.run(2, 2);
   assert.deepEqual(on.gh.reran, [13]);
+  assert.deepEqual(on.lines.filter((l) => /^(ci queue: )?admit /.test(l)).map((l) => l.replace(/^ci queue: /, '')), [`admit ${FFU}#103 w3 (normal): re-ran run 13, its branch holds main's tip; picked over ${FFU}#101: green before`]);
 });
 
 test('w10758 watch: ciOnceGreenFirst "off" starts the oldest and reads nothing for it', async (t) => {
@@ -1137,6 +1223,7 @@ test('w10758 watch: ciOnceGreenFirst "off" starts the oldest and reads nothing f
   starts(off, 10);
   await off.run(2, 2);
   assert.deepEqual(off.gh.reran, [11]);
+  assert.match(off.lines.find((l) => l.includes(`admit ${FFU}#101`))!, /; picked over Final-Factory\/ffu#102: longest waiting$/);
 });
 
 for (const mode of ['on', 'off'] as const)

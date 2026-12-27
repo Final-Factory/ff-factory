@@ -89,6 +89,7 @@ import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
 import { SelfUpdater, readJson as readJsonFile, type PublishedOrigin } from './selfUpdate.ts';
 import { installSshOf } from './installSsh.ts';
 import { PortalPin, hostOf, onPortalRedirect, pinnedHosts } from './portalPin.ts';
+import { LEFT_HOSTS, LeftHosts } from './leftHosts.ts';
 import { HOST_WATCH, HostWatch, endHostTree, folderLastWrite, hostIdentity, lingeringRefusal, realHostProcs, removeHostDir, type HostProcs, type LingeringHost } from './hostWatch.ts';
 /** The exit code of a daemon that ends for a newer one of its machine: its supervisor stops instead of starting it again. */
 export const DAEMON_YIELD_EXIT = 75;
@@ -6099,7 +6100,7 @@ export class Daemon {
         procs: realHostProcs(),
         folders: () => hostFolders(this.hostsRoot),
         protocol: HOST_PROTOCOL,
-        followed: (id) => !!this.hostSessions.get(id)?.followed,
+        followed: (id) => !!this.hostSessions.get(id)?.followed || this.leftHosts.isStarting(id),
         stranger: (id) => this.hostStranger(id),
         sandboxOf: (dir) => hostPlace(dir)?.sandbox,
         lastWrite: folderLastWrite,
@@ -6355,6 +6356,7 @@ export class Daemon {
 
   shutdown() {
     this.stopped = true;
+    this.leftHosts.stop();
     // w8913 S3: the children stop with their parent (their agents run on in their hosts, as the parent's do).
     void this.children?.stopAll();
     // w8095 finding 2: the build tools an exclusive bench turn paused run again (exitWhenWritten waits for it)
@@ -11162,7 +11164,7 @@ export class Daemon {
       const rec = readJsonFile<{ pid: number; startedAt: string }>(path.join(dir, 'host.json'));
       return !rec?.startedAt || !this.hostPidReused(rec);
     }
-    return look === 'starting' && Date.now() - (folderLastWrite(dir) ?? 0) < 5 * 60_000;
+    return look === 'starting' && Date.now() - (folderLastWrite(dir) ?? 0) < LEFT_HOSTS.STARTING_MS;
   }
 
   /** Where agent hosts keep their files (machine/agentHost.ts). */
@@ -11279,54 +11281,89 @@ export class Daemon {
     let kept = 0;
     let gone = 0;
     for (const h of hostFolders(this.hostsRoot)) {
-      if (h.record && h.record.hostProtocol !== HOST_PROTOCOL) {
-        // w11548: one the fence was not seen on is never left running in a project's light child, whatever it speaks.
-        const outside = this.hostOutsideFence(hostPlace(h.dir));
-        if (outside && pidAlive(h.record.pid)) {
-          log(`agent host ${h.sessionId} (pid ${h.record.pid}): ${outside}: ended`);
-          // Only when the pid is still that host's (its start time): an old record's may be another program's by now.
-          void endHostTree(realHostProcs(), h.record.pid, h.record.startedAt).then((r) => log(`agent host ${h.sessionId}: ${r.what} (w11548)`)).catch((e) => log(`agent host ${h.sessionId}: could not end it: ${(e as Error).message}`));
-          continue;
-        }
-        this.leftoverWouldSay(h.sessionId, hostPlace(h.dir));
-        log(`agent host ${h.sessionId} (pid ${h.record.pid}) speaks host protocol ${h.record.hostProtocol}, this daemon ${HOST_PROTOCOL}: left running, not adopted`);
-        continue;
-      }
-      const state = readHostState(h.dir);
-      if (!state) {
-        // Never got going (no record yet): nothing it did can be lost. One whose process still runs, or a folder Windows
-        // still holds, is the host watch's (w799); a failure here never keeps the other hosts from being taken back.
-        if (!h.record || !pidAlive(h.record.pid)) {
-          try {
-            fs.rmSync(h.dir, { recursive: true, force: true });
-          } catch (e) {
-            log(`agent host ${h.sessionId}: could not remove its folder yet: ${(e as Error).message}`);
-          }
-        }
-        continue;
-      }
-      const place = hostPlace(h.dir);
-      const holder: { e?: Entry } = {};
-      const s = this.hostedSession({ ...state.info, pendingPermissions: [] }, 0, holder);
-      const e: Entry = { s, seq: 0, ...(place ? { spec: place as LaunchSpec } : {}) };
-      holder.e = e;
-      this.entries.set(h.sessionId, e);
-      if (s.adopt()) {
-        e.seq = s.seq;
-        kept++;
-        // w11548: one an older daemon started, or started with the fence off, carries no mark and ends here; its next message starts it inside.
-        const outside = this.hostOutsideFence(place);
-        if (outside) {
-          log(`agent host ${h.sessionId}: ${outside}: stopped; its next message starts it inside`);
-          s.stop(false); // not a person's stop: its waiting messages and its open turn stay for the portal
-        } else this.leftoverWouldSay(h.sessionId, place);
-        log(`agent host ${h.sessionId} (pid ${h.record?.pid}) adopted: ${s.info.status}${s.live ? ', live' : ''}`);
-      } else {
-        this.entries.delete(h.sessionId);
-        gone++;
-      }
+      const r = this.adoptHost(h);
+      if (r === 'adopted') kept++;
+      else if (r === 'gone') gone++;
     }
     if (kept || gone) log(`agent hosts: ${kept} adopted, ${gone} gone (their sessions are resumed by the portal if they were mid-turn)`);
+  }
+
+  /** w11567: agent hosts found at start that run or may run, but could not be taken back yet. */
+  private readonly leftHosts = new LeftHosts({
+    procs: () => realHostProcs(),
+    lastWrite: folderLastWrite,
+    settled: (id) => this.adoptLate(id),
+    idle: (dir) => {
+      const info = readHostState(dir)?.info;
+      return info?.status ? !isMidTurn(info) : undefined;
+    },
+    tag: ADMISSION_TAG,
+    log: (line) => log(line),
+  });
+
+  /** w11567: a host that was still starting when this daemon did: looked at again, and the portal told once it is taken back. */
+  private adoptLate(id: string) {
+    if (this.stopped || this.entries.has(id) || this.removedHere.has(id)) return;
+    const h = hostFolders(this.hostsRoot).find((f) => f.sessionId === id);
+    if (!h || this.adoptHost(h) !== 'adopted') return;
+    const e = this.entries.get(id)!;
+    this.out({ type: 'session', info: e.s.info, live: e.s.live });
+    this.awake();
+  }
+
+  private adoptHost(h: ReturnType<typeof hostFolders>[number]): 'adopted' | 'gone' | undefined {
+    if (h.record && h.record.hostProtocol !== HOST_PROTOCOL) {
+      // w11548: one the fence was not seen on is never left running in a project's light child, whatever it speaks.
+      const outside = this.hostOutsideFence(hostPlace(h.dir));
+      if (outside && pidAlive(h.record.pid)) {
+        log(`agent host ${h.sessionId} (pid ${h.record.pid}): ${outside}: ended`);
+        // Only when the pid is still that host's (its start time): an old record's may be another program's by now.
+        void endHostTree(realHostProcs(), h.record.pid, h.record.startedAt).then((r) => log(`agent host ${h.sessionId}: ${r.what} (w11548)`)).catch((e) => log(`agent host ${h.sessionId}: could not end it: ${(e as Error).message}`));
+        return undefined;
+      }
+      this.leftoverWouldSay(h.sessionId, hostPlace(h.dir));
+      log(`agent host ${h.sessionId} (pid ${h.record.pid}) speaks host protocol ${h.record.hostProtocol}, this daemon ${HOST_PROTOCOL}: left running, not adopted`);
+      if (pidAlive(h.record.pid)) this.leftHosts.addLeft(h);
+      return undefined;
+    }
+    const state = readHostState(h.dir);
+    if (!state) {
+      // w11567: its folder already holds the session's first message.
+      if ((!h.record || pidAlive(h.record.pid)) && this.leftHosts.young(h.dir)) {
+        this.leftHosts.addStarting(h);
+        return undefined;
+      }
+      // Never got going (no record yet): nothing it did can be lost. One whose process still runs, or a folder Windows
+      // still holds, is the host watch's (w799); a failure here never keeps the other hosts from being taken back.
+      if (!h.record || !pidAlive(h.record.pid)) {
+        try {
+          fs.rmSync(h.dir, { recursive: true, force: true });
+        } catch (e) {
+          log(`agent host ${h.sessionId}: could not remove its folder yet: ${(e as Error).message}`);
+        }
+      }
+      return undefined;
+    }
+    const place = hostPlace(h.dir);
+    const holder: { e?: Entry } = {};
+    const s = this.hostedSession({ ...state.info, pendingPermissions: [] }, 0, holder);
+    const e: Entry = { s, seq: 0, ...(place ? { spec: place as LaunchSpec } : {}) };
+    holder.e = e;
+    this.entries.set(h.sessionId, e);
+    if (s.adopt()) {
+      e.seq = s.seq;
+      // w11548: one an older daemon started, or started with the fence off, carries no mark and ends here; its next message starts it inside.
+      const outside = this.hostOutsideFence(place);
+      if (outside) {
+        log(`agent host ${h.sessionId}: ${outside}: stopped; its next message starts it inside`);
+        s.stop(false); // not a person's stop: its waiting messages and its open turn stay for the portal
+      } else this.leftoverWouldSay(h.sessionId, place);
+      log(`agent host ${h.sessionId} (pid ${h.record?.pid}) adopted: ${s.info.status}${s.live ? ', live' : ''}`);
+    } else {
+      this.entries.delete(h.sessionId);
+      return 'gone';
+    }
+    return 'adopted';
   }
 
   /** Tell each agent host whether its sandbox's editor is up, when that changes (the guard there asks). */
@@ -11717,6 +11754,8 @@ export class Daemon {
     if (lingering) return lingering;
     const kept = spec.sandbox && this.workersOf.startRefusal(spec.sandbox, sessionId);
     if (kept) return kept;
+    const left = this.leftHosts.refusal(sessionId);
+    if (left) return left;
     // This session's own earlier host, dropped by the portal, still closing: its folder is in use until it is gone.
     const old = this.hostSessions.get(sessionId);
     if (old?.followed && this.entries.get(sessionId)?.s !== old) return `its previous agent host (pid ${old.hostPid ?? '?'}) is still being stopped; send again in a minute`;
@@ -12384,6 +12423,7 @@ export class Daemon {
         if (into && !this.entries.get(id)?.s.live && this.workersOf.unknown(into)) {
           before = (before ?? Promise.resolve()).then(async () => void (await this.workersOf.check(into)));
         }
+        if (this.leftHosts.holds(id)) before = (before ?? Promise.resolve()).then(() => this.leftHosts.settle(id));
         const parentFile = this.cfg.parentAdmission;
         if (parentFile && !this.entries.get(id)?.s.live) {
           before = (before ?? Promise.resolve()).then(async () => {
@@ -12447,7 +12487,7 @@ export class Daemon {
         void this.children?.unassign(msg.project, msg.force === true).catch((e) => log(`child daemons: could not unassign ${msg.project}: ${(e as Error).message}`));
         return;
       case 'project_sync':
-        if (Array.isArray(msg.projects)) void this.children?.sync(msg.projects).catch((e) => log(`child daemons: could not sync: ${(e as Error).message}`));
+        if (Array.isArray(msg.projects)) void this.children?.sync(msg.projects, msg.gone).catch((e) => log(`child daemons: could not sync: ${(e as Error).message}`));
         return;
       // w8913 S5a: the hub's secret of a remote cell on this machine (an instance under the hub); never logged.
       case 'cell_secret': {

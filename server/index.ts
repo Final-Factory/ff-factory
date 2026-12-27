@@ -132,6 +132,7 @@ import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, pool
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, servesPerson, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { vaultScopeOf } from '../shared/vaultScope.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
@@ -1071,6 +1072,7 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
 // and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
 if (!cfg.cellMode) {
   machines.projectsFor = (id) => projects.assignedTo(id);
+  machines.projectsGone = (id) => projects.notOn(id);
   console.log(fullAssignmentsLine(projects.list()));
   // w8946: when a machine reconnects advertising fullProfileChild, automatically issue credentials & send project_assign
   // for any pending full-profile (or offline-queued) assignments on it.
@@ -3447,7 +3449,10 @@ const requireOwner = (req: http.IncomingMessage) => {
 };
 const vaultView = () => ({
   status: vault.status(),
-  entries: vault.list(),
+  entries: vault.list().map((e) => {
+    const s = vaultScopeOf(e);
+    return { ...e, scope: s.scope, hostPath: s.hostPath };
+  }),
   kinds: VAULT_KINDS,
   roles: VAULT_ROLES,
   people: identity.list().map((u) => ({ userId: u.userId, displayName: u.displayName })),

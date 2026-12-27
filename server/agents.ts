@@ -1254,6 +1254,9 @@ export class Agents {
     this.waker.onChange = () => this.syncWaiting();
     // w6768: a due check-in nothing can deliver (its worker gone, its computer away past the grace) is said on its requests.
     this.waker.onLost = (sid, wake, why) => void this.lostCheckIn(sid, wake, why);
+    // w11657: a check-in the orchestration worker set in a read-only job only reads, whatever job is open when it fires.
+    this.waker.readOnlyNow = (sid) => sid === OPS_ID && this.ops.readOnlyNow();
+    this.waker.opening = (sid, readOnly) => (sid === OPS_ID ? this.ops.wakeFired(readOnly) : '');
     this.waker.awayOf = (sid) => {
       const i = this.store.sessions.get(sid);
       const a = i?.machineId ? this.longAwayOf(i.machineId) : undefined;
@@ -11957,7 +11960,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
               const { work_ids, ...input } = a as typeof a & { work_ids?: string[] };
               const auth = this.ops.timerAuthority(work_ids);
               const t = this.timers.create(owner, input, auth.person.userId, auth);
-              return `Timer ${t.id} "${t.title}": ${scheduleText(t.schedule)}, next at ${t.nextFireAt}${t.until ? `, until ${t.until}` : ''}${t.maxFires ? `, at most ${t.maxFires} fires` : ''}; each fire comes back as ${auth.person.displayName}'s job${auth.workIds.length ? ` for ${auth.workIds.join(', ')}` : ''}.${overlapNote(t)}`;
+              return `Timer ${t.id} "${t.title}": ${scheduleText(t.schedule)}, next at ${t.nextFireAt}${t.until ? `, until ${t.until}` : ''}${t.maxFires ? `, at most ${t.maxFires} fires` : ''}; each fire comes back as ${auth.person.displayName}'s job${auth.workIds.length ? ` for ${auth.workIds.join(', ')}` : ''}${auth.readOnly ? ', read-only as this one' : ''}.${overlapNote(t)}`;
             }
             // Its orchestrator's own: made by that orchestrator, for its person (the dispatcher's for nobody in particular).
             const t = this.timers.create(owner, a, ctx.owner?.userId ?? (ctx.role === 'dispatcher' ? 'dispatcher' : 'orchestrator'));
@@ -11993,6 +11996,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             enabled: z.boolean().optional().describe('false pauses it, true resumes it.'),
           },
           wrap(async ({ id, ...rest }) => {
+            const no = ctx.role === 'ops' ? this.ops.timerEditProblem(this.timers.list(OPS_ID).find((x) => x.id === id), rest) : undefined;
+            if (no) throw new Error(no);
             const t = this.timers.update(timerOwner(), id, rest);
             return `Timer ${t.id} "${t.title}": ${t.enabled ? `${scheduleText(t.schedule)}, next at ${t.nextFireAt}` : 'paused'}.`;
           }),

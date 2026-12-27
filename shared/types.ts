@@ -4095,6 +4095,8 @@ export interface TrunkBreak {
   bases: string[];
   /** The runs and branches it was read from (the first two/three set the hold). */
   runs: number[];
+  /** w11660: runs read failing on it once its hold had cleared (they held the trunk from before its fix). */
+  lateRuns?: number[];
   branches: string[];
   /** The pull request heads whose gate failed on it: a CI wait on one of them is held, not woken (it failed on the trunk). */
   heads?: string[];
@@ -4966,6 +4968,14 @@ export interface VaultEntryMeta {
   /** kind github-app: uninstall the app from accounts not in appOwners (DELETE /app/installations/{id}); default off. */
   uninstallOthers?: boolean;
   disabled?: boolean;
+  /**
+   * w9742: whether this entry is personal (stored under `/etc/fff-vm/secrets/people/<id>/` on the FFBox host) or global
+   * (shared / build / release account under `vault-extra/`, or VM-only for `github-app`). Derived by `vaultScopeOf`
+   * (matching w9741's host sync rules), never from `owner` alone.
+   */
+  scope?: 'personal' | 'global';
+  /** w9742: relative host storage path (`people/<id>/...`, `vault-extra/<name>`, or `vm-only` for `github-app`). */
+  hostPath?: string;
   /**
    * w8926 (docs/vault.md §17): a Claude entry the main portal lends this project's cell, its owner's own, kept in step
    * with the main portal's vault while the owner allows it. id is the entry's id there; adopted: the cell held the same

@@ -965,14 +965,16 @@ the page used to show a login form for it, a second sign-in that could not work.
     `project_unassign`. The computer starts nothing more of the project, waits until its workers' turns have ended (a job an
     idle worker left running gets up to an hour, and a portal that is away up to 15 minutes to take their last words), stops the
     child, takes the game sandboxes back and answers `project_unassigned`; only then does the hub revoke and forget it. An
-    offline computer is asked at its next hello (`project_sync` leaves the share out). Assigning it again meanwhile takes
+    offline computer is asked at its next hello (`project_sync` leaves the share out of both its lists). Assigning it again meanwhile takes
     the mark away. The admin asking a second time, of a computer that is offline or whose program is too old to answer,
     ends it at once. **While it waits (w11573)** the daemon says which workers still run (`project_leaving`), and the page names
     them. An admin can end them with `DELETE ...?force=1`, offered where the daemon's hello says `projectForce`: they are ended
     and no file is deleted. The cases are in docs/two-portals-first-connection.md, "The rare cases".
   - Archiving a project unassigns its machines' children. Bringing it back needs a new assign.
-  - At each hello that offers `childDaemons`, the hub sends `project_sync` with the machine's projects. A child whose
-    project is not listed stops.
+  - At each hello that offers `childDaemons`, the hub sends `project_sync` with the machine's projects, and in
+    `gone` those whose own record no longer gives them the machine. A child of a project in `gone` stops. A child in
+    neither list goes on (w11567), so a list cut short, or a hub that lost its records, ends no project's workers; the daemon
+    logs it. A daemon from before w11567 stops every child not listed.
 - **The parent:** `machine/childDaemons.ts`. It writes `<parent of root>/ff-<id>/daemon/daemon.json` (`childConfig`) and
   the credential, in a secrets folder locked to the owner (icacls on Windows, 0700 elsewhere). It keeps
   `daemon/children.json` (no tokens), and it starts `node <its app folder>/machine/daemon.ts <that config>`. The child's
@@ -1021,7 +1023,7 @@ the page used to show a login form for it, a second sign-in that could not work.
   has; only the child's own daemon holds its admission token (the fence above keeps runs from it), and a child that
   lied could as well ignore its own cap, so the parent does not police it further.
 - **No project assigned changes nothing.** No file, folder, process or port is made, and the parent's starts are
-  decided as before. The only difference is the hello's `childDaemons: true`, and the hub's `project_sync []` is a
+  decided as before. The only difference is the hello's `childDaemons: true`, and the hub's empty `project_sync` is a
   no-op (machine/childDaemons.test.ts).
 
 Departures from the plan above:

@@ -134,6 +134,7 @@ export class Rig {
     this.hub = makePortal(path.join(this.scratch, 'hubdata'), () => url);
     this.cell = makePortal(path.join(this.scratch, 'celldata'), () => `${url}/p/${PROJECT}`);
     this.hub.mm.projectsFor = () => (this.share ? [{ project: PROJECT, ...this.share, profile: 'full' as const }] : []);
+    this.hub.mm.projectsGone = () => (this.share ? [] : [PROJECT]);
     this.token = this.hub.mm.register({
       id: MACHINE,
       host: MACHINE,
