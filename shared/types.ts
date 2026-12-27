@@ -304,6 +304,8 @@ export interface SessionInfo {
   pendingPermissions: PendingPermission[];
   /** Last assistant text of the most recent finished turn, trimmed; for cards and summaries. */
   lastResult?: string;
+  /** Whether that turn ended well; false on an error result (w11685: a refusal by Claude is one, a report quoting it is not). */
+  lastResultOk?: boolean;
   /** When that turn ended (w1504): a person-wait its report names is settled by a note or a merge after it. Absent on sessions older than this field and not backfilled (Store.backfillResultTimes). */
   lastResultAt?: string;
   /**
@@ -2612,8 +2614,8 @@ export interface PlanUsage {
   reading?: { kind: 'persisted' | 'stale'; asOf: string; ageMs: number; why: string };
   /**
    * w8924: Claude refused the token itself (an auth or entitlement refusal: organization disabled, subscription revoked, an
-   * invalid or revoked token), as UsageTracker.markRefused recorded it: unusable for every job until a person clears the mark
-   * (clear_token_mark, the Refresh usage button) or the token is rotated. Never stored with the reading; added when read.
+   * invalid or revoked token), as UsageTracker.markRefused recorded it: unusable for every job until a re-check is
+   * served (w11685), a person clears the mark (clear_token_mark, the Refresh usage button) or the token is rotated. Never stored with the reading; added when read.
    */
   refused?: { at: string; why: string };
 }
