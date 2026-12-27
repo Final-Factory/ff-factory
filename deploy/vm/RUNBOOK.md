@@ -512,7 +512,7 @@ lines to read first, in the order they help (`portal_logs` for a worker, `fffctl
 
 - `event loop: blocked for N s` (the portal, since w1377): its one thread was held; the lines just before it name what ran.
   `/api/health` carries the last minute's worst lag as `loopLagMs`.
-- `before the restart: load …, … available, the portal's cgroup … MB; its processes, busiest first: …` (fff-health): which
+- `before the restart: load …, … available, the portal's own memory (anon) … MB and file cache … MB; its processes, busiest first: …` (fff-health): which
   process was busy, node or a Claude, when it gave up on the portal.
 - `fff-portal.service: Consumed X CPU time over Y wall clock time`: X above Y means more than a core the whole run (the
   cgroup's total, its Claude processes included); on 10-15 every run of the loop was about 5 min in 4.
@@ -529,7 +529,7 @@ A project other than Final Factory runs as a cell: its own portal, account (`fff
 
 ```bash
 sudo fffctl cell list                                   # id, port, recorded state, the unit's state, name
-sudo fffctl cell status ID                              # the record, unit, folder and key owners and modes, health
+sudo fffctl cell status ID                              # the record, unit, folder and key owners and modes, health; own memory apart from file cache
 sudo fffctl cell logs ID --since 2026-12-25T22:40Z -n 500  # its journal, redacted, then the kernel's OOM kills in it (--oom: those alone)
 sudo fffctl cell files ID  # what it keeps, and the chats its guard deleted (--deleted: each one; --find review/TOPIC/FILE: one file)
 sudo fffctl cell create ID --port 7411 --name 'Light Tree' --public-url https://fff.tailedfcad.ts.net/p/ID

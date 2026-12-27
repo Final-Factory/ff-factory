@@ -722,6 +722,11 @@ the project archived at the hub.
   - The portal logs its own peak (`memory: this process peaked at …`, `server/memoryLog.ts`) 2 minutes after a start and
     when it has grown by 100 MB. systemd's "memory peak" and `memory.peak` count the file cache too, which the kernel takes
     back at the cap, so they read as high as the cap on a healthy cell.
+  - `fffctl cell status <id>` shows the programs' own memory (`anon` in the cgroup's `memory.stat`) apart from the file cache
+    and the total. Its act-now line, two thirds of the cap (*a guess*), is about own memory alone: on 2026-12-27 a total of
+    4,695 MB was taken for a leak while own memory was 1,545 MB (*measured*). fff-health's line before a restart of the hub
+    names the same two. No alert is sent on a memory reading: the watchdog's and the hub's alerts go by a cell that is down
+    or killed.
   - `fff-cell memory-for <id>` gives the cap: 1 GB, plus 256 MB per 1,000 sessions, at most 3 GB or half of the VM's room,
     whichever is more (*a guess*: headroom over the 3 GB the live one was killed at), and never more than the VM's memory
     less 4.25 GB for the hub (`CELL_HUB_RESERVE_MB`; its

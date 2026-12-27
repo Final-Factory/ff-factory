@@ -85,6 +85,8 @@ fresh() {
   echo '{"attempts":3,"nextAt":1766700000,"healthySince":0,"downSince":1766690000,"missSince":0}' >"$WD"
   echo 1048576000 >"$W/cgroup/cell/memory.current"
   echo 1572864000 >"$W/cgroup/cell/memory.peak"
+  # The lines whose names start like the two read, too: neither may be taken for them.
+  printf 'anon 314572800\nfile 681574400\nanon_thp 1048576\nfile_mapped 2097152\n' >"$W/cgroup/cell/memory.stat"
   echo failed >"$FAKE/state"
   echo active >"$FAKE/starts"
   echo enabled >"$FAKE/enabled"
@@ -205,7 +207,12 @@ out=$(cell apply) || fail "apply: $out"
 [ ! -e "$REQ/shop.json" ] || fail "apply kept the request"
 matches -x 'MemoryMax=2G' "$CAP" || fail "apply left the request's cap out"
 out=$(cell status shop)
-printf '%s' "$out" | matches 'memory:  cap 2048 MB; now 1000 MB, peak since it started 1500 MB' || fail "status: memory: $out"
+printf '%s' "$out" | matches 'memory:  own memory (anon) 300 MB, cap 2048 MB; act now when own memory is over 1365 MB' || fail "status: own memory: $out"
+printf '%s' "$out" | matches 'memory:  file cache 650 MB,' || fail "status: file cache: $out"
+printf '%s' "$out" | matches 'memory:  total now 1000 MB, peak total since it started 1500 MB; both count the file cache' || fail "status: total memory: $out"
+rm "$W/cgroup/cell/memory.stat"
+out=$(cell status shop) || fail "status without memory.stat: $out"
+printf '%s' "$out" | matches 'own memory (anon) unknown, cap 2048 MB' || fail "status without memory.stat: $out"
 printf '%s' "$out" | matches 'by lothsahn: it answered' || fail "status: the last start: $out"
 fresh
 echo failed >"$FAKE/starts"
