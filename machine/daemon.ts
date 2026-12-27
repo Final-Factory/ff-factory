@@ -307,6 +307,7 @@ import { trayView } from './pauseRules.ts';
 import { TrayHost, trayInstance } from './tray.ts';
 import { FirefoxCloser, closeFirefox, firefoxFile, winFirefoxDeps } from './firefox.ts';
 import { ownGithub, useVaultGithub } from './vaultGithub.ts';
+import { claudeDirNow, inProject, setProjectToken } from '../server/projectRun.ts';
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
 import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
@@ -6817,7 +6818,7 @@ export class Daemon {
       this.lastPong = Date.now();
       try {
         const m = JSON.parse(String(d)) as ToDaemon;
-        loopRun(`link ${m.type}`, () => this.onMessage(m));
+        loopRun(`link ${m.type}`, () => inProject(this.portals.only.project, () => this.onMessage(m)));
       } catch (e) {
         log('bad message:', (e as Error).message);
       }
@@ -8878,8 +8879,8 @@ export class Daemon {
     // w5553/w5560: the owner's secrets (gh login, ~/.ssh, browser profiles, the Keychain) are closed with the read fence,
     // on its own off switch; the gh folder stays open only to a run with no GitHub token at all (ownerReadDenied).
     // w5747: wired in ownerSecrets.ts ownerRunWiring, whose test pins what follows the switch and what follows the token.
-    const ow = ownerRunWiring({ sandbox: !!spec.sandbox, enforced: !readOff, platform: process.platform, home: os.homedir(), env: process.env, specEnv: spec.env, root: this.cfg.root, machineGh: () => this.machineGh(), child: lendsNoLogin(this.cfg) || ownGithub.vaultOnly });
-    if (!hasOwnGithub(spec.env) && !lendsNoLogin(this.cfg)) ownGithub.note(`agent ${info.id}`);
+    const ow = ownerRunWiring({ sandbox: !!spec.sandbox, enforced: !readOff, platform: process.platform, home: os.homedir(), env: process.env, specEnv: spec.env, root: this.cfg.root, machineGh: () => this.machineGh(), child: lendsNoLogin(this.cfg) || ownGithub().vaultOnly });
+    if (!hasOwnGithub(spec.env) && !lendsNoLogin(this.cfg)) ownGithub().note(`agent ${info.id}`);
     const { ghMachine, owner } = ow;
     const lock = lockArgs ? { writeLock: readOff ? lockArgs : [...lockArgs, ...this.readLock, ...owner.flatMap((o) => ['--no-read', o]), ...(owner.length ? ownerSocketDenyArgs(process.env.XDG_RUNTIME_DIR) : []), ...(ownDir ? ['--read', ownDir] : [])], ...(this.lockMemo?.transcripts ? { writeLockTranscripts: this.lockMemo.transcripts } : {}), ...(scope ? { writeLockSlotClaude: { sandbox: scope.sandbox, claudeHome: scope.claudeHome, claudeDir: scope.claudeDir } } : {}) } : {};
     const unslotted = spec.sandbox ? this.workerFence : undefined;
@@ -9152,11 +9153,12 @@ export class Daemon {
 
   /** The GitHub token of the daemon's own work `what`: the vault's (w11633), else the machine login's while that is allowed. */
   private async machineGhRead(what: string): Promise<Record<string, string>> {
-    await ownGithub.ready();
-    if (ownGithub.token) return { GH_TOKEN: ownGithub.token };
+    await ownGithub().ready();
+    const { token } = ownGithub();
+    if (token) return { GH_TOKEN: token };
     if (lendsNoLogin(this.cfg)) return {}; // w11548
-    ownGithub.note(what);
-    if (ownGithub.vaultOnly) return {};
+    ownGithub().note(what);
+    if (ownGithub().vaultOnly) return {};
     if (!this.ghMemo || Date.now() - this.ghMemo.at > 30 * 60_000) await this.readMachineGh();
     return machineGhEnv({}, this.ghMemo?.token);
   }
@@ -10783,7 +10785,7 @@ export class Daemon {
    * conversation labelled Low (launch.ts lowTranscriptSpawner).
    */
   private async lowTranscripts(root: string, exec: (cmd: string, args: string[], o?: { timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>, say: (l: string) => void): Promise<boolean> {
-    const projects = path.join(process.env.CLAUDE_CONFIG_DIR || workerClaudeDir(root), 'projects');
+    const projects = path.join(claudeDirNow() || workerClaudeDir(root), 'projects');
 
     // The pinned conversations, in the daemon's own folder: a Low worker can write anywhere in the Claude home (w5774).
     const pins = path.join(appDirOfConfig(this.cfg), 'transcript-pins.json');
@@ -10845,7 +10847,7 @@ export class Daemon {
       // w5749: test the route a run with no vault token takes (ownerRunWiring): the machine login's token as GH_TOKEN when
       // the daemon read one, which is the only route left once the owner's gh folder carries No-Read-Up; else the folder.
       const token = (await this.machineGhRead('the Low gh self-test')).GH_TOKEN;
-      if (!token && ownGithub.vaultOnly) return loud(NO_VAULT_GITHUB);
+      if (!token && ownGithub().vaultOnly) return loud(NO_VAULT_GITHUB);
       const env = { ...bareEnv(), ...pickEnv(['USERPROFILE']), ...lowEnv(root, undefined, 'PATH', process.env.PATH, token ? undefined : gh), GH_TOKEN: token ?? '', GITHUB_TOKEN: '', GH_NO_UPDATE_NOTIFIER: '1', GH_PROMPT_DISABLED: '1' };
       const r = await run(copy, ['auth', 'status', '--hostname', 'github.com'], { timeoutMs: 60_000, env });
       const said = `${r.stdout}\n${r.stderr}`.split(/\r?\n/).filter((l) => l.trim() && !/token:/i.test(l));
@@ -11408,7 +11410,7 @@ export class Daemon {
         waits = this.cfg.transcriptLock === 'on' ? this.transcriptMoveWaits(this.cfg.root) : [];
         if (waits.length) log(`transcript lock: on, but waiting to move the transcripts until ${waits.length} sandbox agent${waits.length === 1 ? '' : 's'} locked without the transcripts folder end${waits.length === 1 ? 's' : ''} (${waits.join(', ')}): the move would cut them off from their own (w5718); until then workers write the transcripts folder whole, as with the switch off`);
         // w11555: a move is made inside the fence, once there is one (finishInFence).
-        const unmoved = fencesAll(this.cfg) && !transcriptsLinked(this.cfg.root, process.env.CLAUDE_CONFIG_DIR ?? '');
+        const unmoved = fencesAll(this.cfg) && !transcriptsLinked(this.cfg.root, claudeDirNow() ?? '');
         transcripts = this.cfg.transcriptLock === 'on' && !waits.length && !unmoved ? this.lockTranscripts(this.cfg.root) : undefined;
         args = this.lockRules(this.cfg.root, os.homedir(), !!transcripts, (f, why) => log(`write lock: left out the extra writable folder ${f}: ${why} (w5899)`));
         // w5546: the given-back folders exist before any run, so Landlock grants them (it skips a path that is not there).
@@ -11445,7 +11447,7 @@ export class Daemon {
    * it is there. Empty when the transcripts are already linked or no such host runs.
    */
   private transcriptMoveWaits(root: string): string[] {
-    const home = process.env.CLAUDE_CONFIG_DIR;
+    const home = claudeDirNow();
     if (!home || transcriptsLinked(root, home)) return [];
     // w11579: only the main daemon moves them, and not under a project's running agents either.
     if (!this.cleansRoot()) return ['the main daemon moves them'];
@@ -11454,7 +11456,7 @@ export class Daemon {
   }
 
   private lockTranscripts(root: string): string | undefined {
-    const home = process.env.CLAUDE_CONFIG_DIR;
+    const home = claudeDirNow();
     const r = path.resolve(root);
     if (!home || path.resolve(home) !== path.join(r, 'claude')) {
       log(`transcript lock: the agents' Claude home (${home ?? 'unset'}) is not in the root ${r}; transcripts stay open to workers`);
@@ -12285,7 +12287,7 @@ export class Daemon {
     if (!lendsNoLogin(this.cfg)) return spec;
     // The daemon's own git (it asks a worker folder's remote what is pushed) uses the project's token, never the computer's login.
     // A run sent without one leaves the last: it is the project's too.
-    if (this.ownGitEnv && hasOwnGithub(spec.env)) process.env.GH_TOKEN = spec.env!.GH_TOKEN!;
+    if (this.ownGitEnv && hasOwnGithub(spec.env)) setProjectToken(spec.env!.GH_TOKEN!);
     if (!hasOwnGithub(spec.env) && !this.githubNoteSaid.has(session)) {
       this.githubNoteSaid.add(session);
       log(`agent ${session}: no GitHub login: ${NO_PROJECT_GITHUB} (w11548)`);
@@ -12983,9 +12985,10 @@ export class Daemon {
       case 'own_github': {
         // The vault token of this daemon's own git and gh (w11633): set() teaches it to redaction first; memory only.
         const s = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
-        ownGithub.set({ token: s(msg.token), label: s(msg.label), missing: s(msg.missing), vaultOnly: msg.vaultOnly === true });
+        ownGithub().set({ token: s(msg.token), label: s(msg.label), missing: s(msg.missing), vaultOnly: msg.vaultOnly === true });
         // A child that finds no login of the computer's (useChildLogins) reads the project's token here.
-        if (this.ownGitEnv && ownGithub.token) process.env.GH_TOKEN = ownGithub.token;
+        const { token } = ownGithub();
+        if (this.ownGitEnv && token) setProjectToken(token);
         break;
       }
       case 'gh_app_tokens': {

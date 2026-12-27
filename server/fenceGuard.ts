@@ -26,6 +26,7 @@ import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { MessageChannel, type MessagePort, receiveMessageOnPort, Worker } from 'node:worker_threads';
 import { laneFence } from './checkLane.ts';
+import { projectNow, type ProjectRun } from './projectRun.ts';
 import { type GitLaunch, gitLauncherNow, type GitRefusal, launchedProgram, setGitLauncher, workersReach } from './safeGit.ts';
 
 /** The calls that change something by path, and which of their arguments name what they change. */
@@ -151,6 +152,7 @@ interface Answer {
 }
 
 interface Lane {
+  project: ProjectRun;
   key: string;
   worker: Worker;
   port: MessagePort;
@@ -166,7 +168,8 @@ interface Lane {
   ended?: boolean;
 }
 
-let lane: Lane | undefined;
+/** One for each project, whose fence it is in (projectRun.ts). */
+const lanes = new Map<ProjectRun, Lane>();
 let nextId = 0;
 
 const eperm = (what: string, p: string, why: string): Error => Object.assign(new Error(`EPERM: ${what} '${p}': ${why} (w11555)`), { code: 'EPERM', syscall: what, path: p });
@@ -174,6 +177,8 @@ const eperm = (what: string, p: string, why: string): Error => Object.assign(new
 function laneNow(): Lane {
   const p = launchedProgram(process.execPath, ['-e', HELPER])!;
   const key = JSON.stringify([p.cmd, p.args]);
+  const project = projectNow();
+  const lane = lanes.get(project);
   if (lane && Atomics.load(lane.flag, 1)) lane.gone = true; // its end is told to the loop, which a run of *Sync calls holds
   if (lane && !lane.gone && lane.key === key) return lane;
   if (lane && !lane.gone) retire(lane); // the fence's rules changed: what it still does it does under those it began with
@@ -181,7 +186,7 @@ function laneNow(): Lane {
   const flag = new Int32Array(new SharedArrayBuffer(8));
   // A string source and an empty execArgv: the thread takes nothing from how this process was started.
   const worker = new Worker(LANE, { eval: true, execArgv: [], workerData: { cmd: p.cmd, args: p.args, env: p.env, port: port2, flag, max: LINE_MAX }, transferList: [port2] });
-  const l: Lane = { key, worker, port: port1, flag, waiting: new Map(), held: 0 };
+  const l: Lane = { project, key, worker, port: port1, flag, waiting: new Map(), held: 0 };
   const lost = (why: string) => {
     l.gone = l.ended = true;
     clearTimeout(l.idle);
@@ -193,7 +198,8 @@ function laneNow(): Lane {
   worker.on('exit', () => lost('ended'));
   worker.unref();
   port1.unref();
-  return (lane = l);
+  lanes.set(project, l);
+  return l;
 }
 
 function retire(l: Lane): void {
@@ -211,7 +217,7 @@ function rest(l: Lane): void {
   l.idle = setTimeout(() => {
     if (l.waiting.size) return;
     retire(l);
-    if (lane === l) lane = undefined;
+    if (lanes.get(l.project) === l) lanes.delete(l.project);
   }, IDLE_MS);
   l.idle.unref();
 }
@@ -771,8 +777,8 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
     laneFence(undefined);
     for (const [on, name, plain] of was) on[name] = plain;
     syncBuiltinESMExports();
-    if (lane && !lane.gone) retire(lane);
-    lane = undefined;
+    for (const l of lanes.values()) if (!l.gone) retire(l);
+    lanes.clear();
     undo = undefined;
   });
 }
