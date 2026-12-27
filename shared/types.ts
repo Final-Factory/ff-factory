@@ -3026,9 +3026,10 @@ export interface WorkItem {
   askedFromRecord?: boolean;
   /**
    * w11674: not humanAsked, but its person's own words from All projects ask for it, by the hub's signature. It opens
-   * add_machine for a computer's settings (Agents.userAskedProblem) and nothing else; every later change of the ask clears it.
+   * add_machine for a computer's settings (Agents.userAskedProblem) and nothing else, for 72 hours from `at`, when they wrote it. The next
+   * note, filing or hand-off, or another person's change, clears it. `said`: all the signed words `words` were quoted from.
    */
-  portalAsk?: { at: string; words: string; by: string };
+  portalAsk?: { at: string; words: string; said: string; by: string; userId: string };
   status: WorkStatus;
   createdAt: string;
   updatedAt: string;

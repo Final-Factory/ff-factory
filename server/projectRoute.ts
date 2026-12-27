@@ -240,7 +240,7 @@ export class ProjectRoutes {
     const now = this.now();
     const id = `r${crypto.randomBytes(5).toString('hex')}`;
     const trimmedWords = a.personWords?.trim() ? a.personWords : undefined;
-    const unverified = trimmedWords && !a.verifiedPersonWords && !a.wordsWrote ? ` person_words were NOT verified, so they open no gate there: they are not one verbatim quote, of at least a few words, from a single message ${a.displayName} wrote in this chat in the last 72 hours. Route it again with such a quote if a gate needs their words.` : '';
+    const unverified = trimmedWords && !a.verifiedPersonWords && !a.wordsWrote ? ` person_words were NOT verified, so they open no gate there: they are not one verbatim quote of whole sentences, at least 4 words, from a single message ${a.displayName} wrote in this chat in the last 72 hours. Route it again with such a quote if a gate needs their words.` : '';
     if (isBuiltIn) {
       if (!this.d.localRoute || !this.d.localReply) {
         return `not routed to ${p.name}: local hub routing is not wired.`;

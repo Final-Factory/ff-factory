@@ -4181,7 +4181,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       log: [],
     };
     w.overlaps = findOverlaps({ keys: w.keys, title: w.title }, this.pool(id));
-    const wordsLine = human ? '' : this.markPortalAsk(chat, owner, w, input.words, mine.hint);
+    const relayedTurn = !human && (chat.turnFrom ?? chat.lastFrom) === 'human';
+    const wordsLine = human ? '' : this.markPortalAsk(chat, owner, w, input.words, relayedTurn ? '' : mine.hint);
     if (mineDeclined.length) this.stamp(w, `filed although ${owner.displayName} declined it before (${mineDeclined.map((m) => m.d.id).join(', ')}): override_decline "${clip(override, 300)}" (w7316)`);
     if (failure && priority !== (input.priority ?? 'normal')) this.stamp(w, failureLine(failure, input.priority ?? 'normal'));
     this.stamp(w, `filed by ${owner.displayName}${w.humanAsked ? '' : ' (not in a turn of theirs)'}; needs ${placed.needs === 'agent' ? 'an agent slot only (no editor, no game sandbox)' : 'a game sandbox'} (${placed.how})${w.ledgerRead ? '; its workers may read the ledger' : ''}${w.spendRead ? '; its workers may export the spend record' : ''}${w.report ? `; its result is a report (${w.report.kind}${w.report.asked === false ? ', not asked by a person: a worker note' : ''})` : ''}${cloneMachine ? `; its workers may work in ${cloneMachine}'s main clone` : ''}`);
@@ -4191,9 +4192,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.dispatchOrGather(w, 'work_request', owner, requestNotice(w, this.blockingOverlaps(w)));
     const overlap = `${w.overlaps.length ? ` Possible overlap: ${w.overlaps.slice(0, 3).map(overlapLine).join('; ')}. Tell ${owner.displayName}; the dispatcher decides.` : ''}${declinedLines.length && !mineDeclined.length ? ` ${declinedLines.join(' ')} Tell ${owner.displayName}.` : ''}`;
     const urgent = failure && priority !== (input.priority ?? 'normal') ? ` Filed urgent: it is a ${failure.kind} (${failure.why}); desyncs, crashes and hangs are urgent (w4810). Lower it with update_work only if it is not one.` : '';
-    const relayed = !human && (chat.turnFrom ?? chat.lastFrom) === 'human' ? ` Filed as not ${owner.displayName}'s own ask${mine.hint} (w5507): the tools that need their ask refuse it until update_work with their words.` : '';
+    const relayed = relayedTurn && !w.portalAsk ? ` Filed as not ${owner.displayName}'s own ask${mine.hint} (w5507): the tools that need their ask refuse it until update_work with their words.` : '';
     this.lastFiled = id;
-    return `${relayed ? relayed.trim() + ' ' : ''}Filed ${id} with the dispatcher${w.report ? (w.report.asked === false ? `; marked ${w.report.kind}, but not asked by a person: a worker note, no report for people and no DONE gate (w5223; mark it from a turn of their own words)` : `; its result is a report (${w.report.kind}), which its worker files with file_report`) : ''}.${overlap} You get a [dispatch] message with its decision.${urgent}${relayed && !w.portalAsk ? '' : wordsLine}`;
+    return `${relayed ? relayed.trim() + ' ' : ''}Filed ${id} with the dispatcher${w.report ? (w.report.asked === false ? `; marked ${w.report.kind}, but not asked by a person: a worker note, no report for people and no DONE gate (w5223; mark it from a turn of their own words)` : `; its result is a report (${w.report.kind}), which its worker files with file_report`) : ''}.${overlap} You get a [dispatch] message with its decision.${urgent}${wordsLine}`;
   }
 
   /**
@@ -4481,6 +4482,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (same(to.userId, from.userId)) throw new Error(`${w.id} is already ${from.displayName}'s: name the person it goes to`);
     const target = asRequester(to);
     const already = isFor(w, target.userId);
+    delete w.portalAsk;
     // They take the place of the one handing it over, so the order of the requesters is kept.
     w.requesters = already ? w.requesters.filter((r) => !same(r.userId, from.userId)) : w.requesters.map((r) => (same(r.userId, from.userId) ? target : r));
     // The filer's place goes with it: its workers run for the person who filed it.
@@ -5584,19 +5586,18 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * w11674: `quoted` in the words `owner` wrote in All projects that the hub signed and routed here, or why it does not count.
    * The hub looked it up in their own messages there (wroteWordsAt); what an agent says they wrote carries no signature.
    */
-  private portalAskOf(chat: SessionHandle, owner: Requester, quoted: string): { words: string; at: string } | { why: string } {
+  private portalAskOf(chat: SessionHandle, owner: Requester, quoted: string): { words: string; at: string; said: string } | { why: string } {
     const n = owner.displayName;
     if (wordCount(quoted) < DECISION_WORDS_MIN) return { why: `a quote from All projects needs at least ${DECISION_WORDS_MIN} words` };
     const since = this.wordsSince();
-    const time = (r: { at: string; wrote?: string }) => r.wrote ?? r.at;
-    const kept = (chat.info.routedWords ?? []).filter((r) => same(r.userId, owner.userId));
-    const found = kept.filter((r) => inPersonWords(quoted, [r.words]));
-    const live = found.find((r) => Date.parse(time(r)) >= since);
-    if (live) return { words: clip(quoted, 300), at: time(live) };
-    if (found.length) return { why: `it is ${tooOld(n, time(found.at(-1)!))}` };
+    // Whole sentences: a piece cut out of one can say the opposite of it.
+    const found = (chat.info.routedWords ?? []).filter((r) => same(r.userId, owner.userId) && wholeSentences(quoted, r.words)).flatMap((r) => (r.wrote ? [{ at: r.wrote, said: r.words }] : []));
+    const live = found.findLast((r) => Date.parse(r.at) >= since);
+    if (live) return { words: clip(quoted, 300), ...live };
+    if (found.length) return { why: `it is ${tooOld(n, found.at(-1)!.at)}` };
     const heard = this.hubHeardAt?.();
     const quiet = heard !== undefined && this.now().getTime() - heard > HUB_QUIET_MS ? ` The main portal has not reached this project since ${new Date(heard).toISOString().slice(0, 16).replace('T', ' ')} UTC, so their words there cannot be checked now.` : '';
-    return { why: `it is in none of the words from All projects that the main portal verified as ${n}'s and routed here in the last ${DECISION_WORDS_HOURS} hours (altered, someone else's, an agent's, or not routed with route_to_project person_words as one verbatim quote).${quiet}` };
+    return { why: `it is in none of the words from All projects that the main portal verified as ${n}'s and routed here in the last ${DECISION_WORDS_HOURS} hours (altered, cut out of a sentence, someone else's, an agent's, or not routed with route_to_project person_words as one verbatim quote).${quiet}` };
   }
 
   /**
@@ -5610,9 +5611,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     // An All projects chat is the main portal's own: turnOwnWords searched it already.
     const r = chat.info.portal ? undefined : isFor(w, owner.userId) ? this.portalAskOf(chat, owner, q) : { why: `${w.id} is not ${owner.displayName}'s request` };
     if (r && 'words' in r) {
-      w.portalAsk = { at: r.at, words: r.words, by: owner.displayName };
+      w.portalAsk = { ...r, by: owner.displayName, userId: owner.userId };
       this.stamp(w, `${owner.displayName}'s verified words from All projects of ${r.at.slice(0, 16).replace('T', ' ')} UTC: "${r.words}" (w11674)`);
-      return ` The words are ${owner.displayName}'s own from All projects (verified): the dispatcher may change a computer's settings with add_machine for ${w.id}, and nothing else rests on them.`;
+      return ` The words are ${owner.displayName}'s own from All projects (verified): the dispatcher may change settings of a computer they name with add_machine for ${w.id}, and nothing else rests on them.`;
     }
     return ` The words do not count as ${owner.displayName}'s ask${hint}.${r ? ` Nor as their words from All projects: ${r.why}` : ''}`;
   }
@@ -5698,6 +5699,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const mine = this.personalFor(me, false);
     this.sessions.send(mine.info.id, routeLine({ id: a.id, message: a.message, personWords: a.personWords, displayName: me.displayName, personWordsVerified: verified, ...(wrote ? { wroteAt: new Date(wrote).toISOString() } : {}) }), 'system', undefined, { requestedBy: me });
     if ((verified || wrote) && a.personWords?.trim()) {
+      const was = this.routedWordsOf(mine).find((r) => r.id === a.id);
+      // The same message again, its live proof aged out on the way: what the first one proved stays.
+      if (was && !was.earlier && !verified) return mine;
       const kept = this.routedWordsOf(mine).filter((r) => r.id !== a.id);
       const all = [...kept, { id: a.id, at: this.now().toISOString(), userId: me.userId, words: a.personWords, ...(wrote ? { wrote: new Date(wrote).toISOString() } : {}), ...(verified ? {} : { earlier: true }) }];
       let chars = 0;
@@ -5743,12 +5747,13 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
 
   /**
    * w11674: when the person wrote `quoted` (epoch ms): the newest message of their own in this chat in the last
-   * DECISION_WORDS_HOURS that holds it verbatim, with at least DECISION_WORDS_MIN words of it; else undefined.
+   * DECISION_WORDS_HOURS that holds it as whole sentences, verbatim, of at least DECISION_WORDS_MIN words; else undefined.
    */
   wroteWordsAt(chatId: string, quoted: string): number | undefined {
     const chat = this.sessions.sessions.get(chatId);
-    const at = chat && quoted.trim() ? this.earlierPersonWords(chat, quoted.trim())?.at : undefined;
-    return at ? Date.parse(at) : undefined;
+    if (!chat || wordCount(quoted) < DECISION_WORDS_MIN) return undefined;
+    for (const e of this.store.personMessagesBack(chat.info.id, this.wordsSince())) if (wholeSentences(quoted, personPart(e.text))) return Date.parse(e.t);
+    return undefined;
   }
 
   /**
@@ -6562,6 +6567,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!this.isOwnerRole(by.userId)) throw new Error(`${refused}; only an owner closes or reopens another person's request, or adds a note to another owner's`);
     if (input.priority) throw new Error(`${refused}: its priority stays its people's to change`);
     if (input.question_for) throw new Error(`${refused}: its question stays with whoever it waits on (between owners, an owner moves it in their own turn: w3606)`);
+    delete w.portalAsk;
     if (!input.close && !input.reopen) return this.noteForOther(chat, by, w, input.note, input.words);
     if (input.close && input.reopen) throw new Error('close or reopen, not both');
     // Between owners (w677, Lothsahn: "I don't want that guard between me and ben"): another owner's request closes or

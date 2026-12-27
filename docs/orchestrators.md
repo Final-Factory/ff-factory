@@ -4681,16 +4681,19 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
 - **Words written in All projects open a computer's settings in a project's own portal** (w11674). A project's portal has
   only its own chats, and it never calls the main portal, so the check runs where the words are: `route_to_project` looks
   `person_words` up in the person's own messages (`from` 'human') in that All projects chat over the same 72 hours
-  (`wroteWordsAt`; one verbatim quote of one message, at least 4 words) and signs them with the time of that message
-  (`WroteProof`, `signWrote`), in any turn. The answer says so when they do not verify. The project checks the signature
-  (`routeWordsWrote`: this project, route, person, time and words) and keeps the words. `request_work` and `update_work`
-  with `words` from them set `portalAsk` on the request, never `humanAsked`; the next change of the ask clears it
-  (`markAsked`). It opens `add_machine` alone, on a computer with a worker install, for `PORTAL_ASK_SETTINGS`
-  (`server/agents.ts`: limits, disk guards, `steady_ffu`); every other tool of `USER_ASKED_TOOLS`, and holds, stay as they
-  were. The 72 hours run from when the person wrote the words. Altered, joined, relayed or agent-written words and another
-  person's match nothing and are refused, and so are words that never arrived; the answer of `update_work`/`request_work`
-  says which, and says when the main portal has not polled the project for a minute (`hubHeardAt`). Tests:
-  `server/w11674PortalWords.test.ts`.
+  (`wroteWordsAt`: one verbatim quote of whole sentences of one message, at least 4 words; a piece cut out of a sentence
+  can say the opposite) and signs them with the time of that message (`WroteProof`, `signWrote`), in any turn. Its answer
+  says so when they do not verify. The project checks the signature (`routeWordsWrote`: this project, route, person, time
+  and words) and keeps the words. `request_work` and `update_work` whose `words` quote whole sentences of them set
+  `portalAsk` on the request, never `humanAsked`. It opens `add_machine` alone (`portalAskProblem`): for a computer with a
+  worker install that the signed words name, for `PORTAL_ASK_SETTINGS` (limits, disk guards, `steady_ffu`), never a disk
+  line over its present or default value nor `max_unity: 0`, which could stop its work. It ends 72 hours after the person
+  wrote the words, and with the next note, repeat filing, hand-off or another person's change. The rest of
+  `USER_ASKED_TOOLS` is as it was, and so are holds. As with a quote from the chat itself, the server proves who wrote the
+  words and that they name the computer, not that they mean this setting: the request's log carries the quote. Altered,
+  joined, relayed or agent-written words, another person's, and words that never arrived are refused; the answer of
+  `update_work`/`request_work` says why, and says when the main portal has not polled the project for a minute
+  (`hubHeardAt`). Tests: `server/w11674PortalWords.test.ts`.
 - **`lose_words` on `delete_sandbox`** (w11600): deleting a sandbox's unsaved work with it takes a sentence of a person's own
   message (`from` 'human', the last 72 hours, never a relay) that names the sandbox and says to delete it and lose the
   files; a question or a "don't" does not pass (`loseWordsProblem`). Without it the work is saved first or the delete is
