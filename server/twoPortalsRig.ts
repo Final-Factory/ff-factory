@@ -76,6 +76,7 @@ export interface Look {
   ended: number[];
   /** The workers whose request it knows to be open. */
   owned: string[];
+  mayReturn: string[];
   scalesRunners: boolean;
   watchesDisk: boolean;
 }
@@ -389,8 +390,14 @@ export class Rig {
     p.sessions.get(w.id)?.stop?.();
     await until('it stopped', async () => !(await this.look(w.side)).live.includes(w.id));
     p.store.putWork({ ...p.store.work.get(w.request)!, status: 'done' } as WorkItem);
-    this.tellWork(w.side);
-    await until('its daemon told that its request is closed', async () => !(await this.look(w.side)).owned.includes(w.id));
+    // It ran as a standing agent only to need no sandbox, and a standing agent never counts as finished (w11194).
+    p.store.sessions.get(w.id)!.kind = 'worker';
+    // Told again until it holds: the portal may still wait for word that its message arrived, and the worker counts as one that may return.
+    await until('its daemon told that its request is closed and nothing brings it back', async () => {
+      this.tellWork(w.side);
+      const l = await this.look(w.side);
+      return !l.owned.includes(w.id) && !l.mayReturn.includes(w.id);
+    });
   }
   /** What the portal says of its workers, told to its daemon now rather than at the next heartbeat. */
   tellWork(side: Side): void {
@@ -489,6 +496,7 @@ export class Rig {
     };
     old();
     await this.tickBoth();
+    await this.op(side, 'waits');
     const plan = await this.ask<'cleanup_result'>(side, { type: 'cleanup_now', dryRun: true });
     for (const x of plan.summary?.planned ?? []) {
       const rel = path.relative(this.scratch, x.path);
@@ -542,6 +550,7 @@ export class Rig {
     }
     // To look at a failure: RIG_LOGS names a folder that gets both daemons' logs.
     const logs = process.env.RIG_LOGS;
+    if (logs) fs.mkdirSync(logs, { recursive: true });
     if (logs) for (const s of ['hub', 'cell'] as const) if (fs.existsSync(path.join(this.appDir(s), 'rig.log'))) fs.copyFileSync(path.join(this.appDir(s), 'rig.log'), path.join(logs, `${path.basename(this.scratch)}-${s}.log`));
     this.server.closeAllConnections();
     this.server.close();

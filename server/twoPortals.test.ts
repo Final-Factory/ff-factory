@@ -80,10 +80,12 @@ computer('clean-up keeps the other portal\'s workers\' folders', { limit: 60 }, 
       const mine = await finished(r, side);
       const theirs = await finished(r, other[side]);
       const one = await r.oneCleaner();
-      await r.cleanup(one ? 'hub' : side);
+      const cleaner = one ? 'hub' : side;
+      const did = await r.cleanup(cleaner);
+      const why = has(mine.temp, 'scratch.txt') ? `; ${mine.id} stayed: ${JSON.stringify(await r.op(cleaner, 'whyKept'))} ${JSON.stringify(did)}`.slice(0, 4000) : '';
       // With one cleaner for both portals, a finished worker's folder of either is its to remove.
       assertKept([...keep, ...(one ? [] : [{ what: `${SAY[other[side]]} finished worker's, which its own portal cleans`, dir: theirs.temp, files: ['scratch.txt'] }])]);
-      assert.ok(!has(mine.temp, 'scratch.txt'), 'its own finished worker\'s folder went: the pass did look at these folders');
+      assert.ok(!has(mine.temp, 'scratch.txt'), `its own finished worker's folder went: the pass did look at these folders${why}`);
     });
     await sub(`${SAY[side]} clean-up keeps its own finished worker's uncommitted and untracked work`, async () => {
       const w = await finished(r, side);
