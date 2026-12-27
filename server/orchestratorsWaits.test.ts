@@ -1805,6 +1805,20 @@ test('w1166: a worker whose process outlived a daemon update restarts on the new
   assert.match(move({ ranOn: undefined }) ?? '', /started on FF Factory from before w1166/, 'a process from before ranOn was recorded counts as other code');
   hello.daemon = undefined;
   assert.equal(move({}), undefined, 'the machine did not say what it runs: nothing to compare');
+
+  // w11665: a worker's guard keeps the guardErrors its process started with, so a change restarts it too.
+  const { cfg } = sessions as unknown as { cfg: { guardErrors?: 'warn' | 'on' } };
+  cfg.guardErrors = 'warn';
+  assert.match(move({}) ?? '', /an owner set guardErrors to "warn"/);
+  assert.equal(move({ backgroundTasks: 1 }), undefined, 'a background task runs');
+  w.info.backgroundTasks = 1;
+  w.send('A note while it works.', 'system');
+  await until('the note ran', () => w.info.status === 'idle' && store.readTranscript(id).some((e) => e.kind === 'user' && (e as { text: string }).text.includes('A note while it works.')));
+  assert.ok(w.live, 'the note went to the running process');
+  assert.match(move({ backgroundTasks: 0 }) ?? '', /an owner set guardErrors to "warn"/, 'a message to the running process does not count as its restart');
+  w.info.backgroundTasks = undefined;
+  cfg.guardErrors = 'on';
+  assert.equal(move({}), undefined, 'unset and "on" are the same mode');
 });
 
 test('w8417: a worker a night runs under is not restarted onto new code (w1166) while the night runs; its message goes to the process it has, and the move comes once the night is over', async (t) => {

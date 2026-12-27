@@ -648,8 +648,8 @@ the guard judges before the command runs, and the note now skips a command that 
 folders named `slotN/ffu`. Its true hits were 4 ordered measurement legs, which the opt-out covers.
 
 Left alone (the escapes): a machine with no `ffu-sandboxes` folder, or no `ffu-slot` command on the worker's PATH; an agent
-outside the worker fences (`FF_MEDIUM_AGENT_CACHES` "on", whose `take` exits 5 and which builds in its own temp folder); a
-guard that throws (the command runs).
+outside the worker fences (`FF_MEDIUM_AGENT_CACHES` "on", whose `take` exits 5 and which builds in its own temp folder). A
+guard that throws refuses the command since w11665 ([worker-fence.md](worker-fence.md#an-error-in-the-guard-itself-w11665)).
 
 **The recovery switch, which needs nobody at the machine:** config `ffuSlotFence`, an owner's key (`set_app_config` or the
 portal's settings). `"on"` (unset) refuses; `"warn"` stops refusing, and only w5885's after-the-run note stays

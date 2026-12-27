@@ -54,6 +54,8 @@ async function until(what: string, cond: () => boolean, ms = 5000) {
 function setup(t: { after: (fn: () => void | Promise<void>) => void }, ledger: Config['ledger'] = {}, now = NOW) {
   const dir = tmpDir('ffsb-ledger-');
   const cfg = {
+    // w11569: the clean-up's own cards, as their person gets them; the review before that has its own tests.
+    cardReview: 'log',
     dataDir: dir,
     sandboxRoot: dir,
     standingRoot: path.join(dir, '_agents'),

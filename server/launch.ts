@@ -8,6 +8,7 @@ import { WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import os from 'node:os';
 import path from 'node:path';
 import { denyRules } from './ownTempDelete.ts';
+import { failClosed } from './failClosed.ts';
 import { sandboxGuard } from './guard.ts';
 import { factoryInstalls, type PrivacyContext } from './privacyGuard.ts';
 import { portalDropReader } from './rerunGuard.ts';
@@ -212,6 +213,8 @@ export interface LaunchSpec {
     tmpWriteFence?: 'warn' | 'on';
     /** w5920: "on" refuses a slotless worker's cargo build of ffu outside ffu-sandboxes (server/ffuSlotBuildGuard.ts); "warn" or absent (an older portal) only notes it. */
     ffuSlotFence?: 'warn' | 'on';
+    /** w11665: "on" or absent refuses a call whose check hit an error of its own (server/failClosed.ts); "warn" lets it through with a log line. */
+    guardErrors?: 'warn' | 'on';
     /** w8067: "on" refuses a Windows worker's `rm -r` of a folder holding a junction (server/junctionRmWarn.ts); "warn" or absent (an older portal) only warns. */
     junctionRmFence?: 'warn' | 'on';
     /**
@@ -783,7 +786,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
   // w9813: and its commands that would fan GitHub calls out in parallel are refused (server/ghFanOut.ts).
   const spend = spec.env?.GH_TOKEN ? ghSpendHooks(rateLimitReader(spec.env.GH_TOKEN), Date.now, { env: agentEnv }) : undefined;
   const hooks = [
-    sandboxGuard({
+    failClosed('command', sandboxGuard({
       sandboxId: g.id,
       sandboxPath: g.ownPath,
       protectedPaths: g.protectedPaths,
@@ -823,9 +826,9 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       ...(g.workerRoot ? { timingHold: () => ownTimedHold(g.workerRoot, agentEnv.FF_SESSION_ID), session: agentEnv.FF_SESSION_ID, host: os.hostname().split('.')[0].toLowerCase() } : {}),
       // w1969: on a big computer, no exclusive timing ticket before the worker asked timed_place where its leg runs.
       ...(g.workerRoot ? { timedAsk: () => readTimedAsk(g.workerRoot, agentEnv.FF_SESSION_ID) } : {}),
-    }),
-    ...(g.standing ? [standingGuard(g.standing)] : []),
-    ...(spend ? [spend.pre] : []),
+    }), g.guardErrors),
+    ...(g.standing ? [failClosed('standing-worker', standingGuard(g.standing), g.guardErrors)] : []),
+    ...(spend ? [failClosed('GitHub spend', spend.pre, g.guardErrors)] : []),
   ];
   // w1628: a sandbox's editor compiles, imports and runs tests only in its turn in the machine's bench queue, never
   // beside a timed leg (machine/editorBenchGate.ts). Its own matcher, so it may wait longer than a plain hook. Its tickets

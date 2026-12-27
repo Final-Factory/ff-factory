@@ -335,6 +335,7 @@ test('manager: budgets — the run cap reaches the SDK, a run over it is stopped
   const s = port.get(a.sessionId);
   st.runNow(a.id);
   assert.equal(st.spec(a).maxBudgetUsd, 1, 'per-run cap passed as maxBudgetUsd');
+  assert.equal(st.spec(a).guard?.guardErrors, 'on', 'its guard hears the recovery switch (w11665)');
 
   s.finishTurn('partial', 1.2, 'success');
   let run = st.require(a.id).runs.at(-1)!;

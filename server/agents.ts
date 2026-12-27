@@ -4897,6 +4897,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /** w8934: whether each session's latest launch spec let it change the owner-only repos (machineSandboxSpec). */
   private readonly launchedAuthority = new Map<string, boolean>();
+  /** The guardErrors each worker's process started with (codeMove, w11665). */
+  private readonly launchedGuardErrors = new Map<string, 'warn' | 'on'>();
   /** w8934: everyone who has messaged each session (sticky, in memory), so one member's message keeps the rule on it. */
   private readonly drivers = new Map<string, Set<string>>();
   private noteDriver(sessionId: string, userId: string): void {
@@ -5277,6 +5279,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private codeMove(s: SessionHandle): string | undefined {
     const i = s.info;
     if (i.kind !== 'worker' || !i.machineId || !s.live || i.backgroundTasks || isMidTurn(i)) return undefined;
+    // w11665: its hooks keep the guardErrors they started with, so a change reaches it by a restart. A process from before
+    // this portal's start is not known: it restarts for "warn", the recovery switch, only.
+    const mode = this.cfg.guardErrors ?? 'on';
+    if ((this.launchedGuardErrors.get(i.id) ?? 'on') !== mode && !this.nightHolds(i, `guardErrors "${mode}" (w11665)`))
+      return `an owner set guardErrors to "${mode}", which its guard reads when its process starts (w11665)`;
     const now = this.machines.daemonCommit(i.machineId);
     if (!now || (i.ranOn && sameCommit(i.ranOn, now))) return undefined;
     if (this.nightHolds(i, 'new code (w1166)')) return undefined;
@@ -10064,6 +10071,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     this.launchedGitEmail.set(info.id, publicGit.email);
     const authority = this.githubAuthority(info);
     this.launchedAuthority.set(info.id, authority);
+    // A spec is built for every message, also one to a process that runs or is starting, which keeps the mode it started with.
+    const had = this.sessions.sessions.get(info.id);
+    if (!had || !(had.live || this.machines.isStarting(had))) this.launchedGuardErrors.set(info.id, this.cfg.guardErrors ?? 'on');
     const clone = this.mainCloneGrantOf(info, m);
     const cleanup = this.diskCleanupOf(info, m).length > 0;
     // w10337: only until its first turn has ended. A worker resumed later (its CI, a merge, a report, a new token) takes a slot itself
@@ -10150,6 +10160,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         tmpWriteFence: this.cfg.tmpWriteFence ?? 'on',
         // w5920: a slotless worker's cargo build of ffu outside its slots is refused (config ffuSlotFence "warn" is the recovery switch).
         ffuSlotFence: this.cfg.ffuSlotFence ?? 'on',
+        // w11665: a call whose guard hit an error of its own is refused (config guardErrors "warn" is the recovery switch).
+        guardErrors: this.cfg.guardErrors ?? 'on',
         // w8067: a Windows worker's rm -r of a folder holding a junction is refused (config junctionRmFence "warn" is the recovery switch).
         junctionRmFence: this.cfg.junctionRmFence ?? 'on',
         // w3670: it reads the daemon's logs and other non-secret files in that protected folder (server/daemonReads.ts).
