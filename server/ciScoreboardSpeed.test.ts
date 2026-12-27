@@ -37,13 +37,15 @@ async function withFixture(run: (h: TestHistory) => Promise<void>, scale = 0.1) 
  * to move a figure sets these anew; one that means to make it faster must not. Set anew by w10400 (the green marks' figures
  * only) and w10758 (added gates_per_merged_pr and backlogThroughput),
  * and by w10822 (added the breaks a merge caused; no other figure moved), and ffu's by w11155 (a break with no established
- * culprit is no longer a clash because of the head merge's gate: one break went from clash to gate-missed, nothing else moved).
+ * culprit is no longer a clash because of the head merge's gate: one break went from clash to gate-missed, nothing else moved),
+ * and by w11699 (a request's spend is shared by its merged pull requests, and agent_other_turns_per_pr is new: of 3,152 figures only
+ * the agent's turns and tokens moved).
  */
 const BEFORE = [
-  { repo: FFU_REPO, comparePr: undefined, sha: 'a2e54aa5c75f7e6c' },
-  { repo: FFU_REPO, comparePr: 300, sha: 'f92df580f0267653' },
-  { repo: GAME_REPO, comparePr: undefined, sha: '9db1728a625b6718' },
-  { repo: GAME_REPO, comparePr: 90, sha: 'e097198fb172ef65' },
+  { repo: FFU_REPO, comparePr: undefined, sha: '6b4c565c7699a4b6' },
+  { repo: FFU_REPO, comparePr: 300, sha: '8199712918ad2bae' },
+  { repo: GAME_REPO, comparePr: undefined, sha: 'ade22ff490cd9676' },
+  { repo: GAME_REPO, comparePr: 90, sha: '3080a44fdb5d8429' },
 ];
 
 test('w10318: every figure of the scoreboard is what it was before its queries were made fast', () =>

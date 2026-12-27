@@ -407,8 +407,12 @@ export async function deriveWindowSnapshot(
   let otherTurns = 0;
   if (opts.spend) {
     // w11699: a request's spend is shared by all its merged pull requests; whole for each, one with 26 counted 26 times.
+    const requests = [...new Set(prRows.map((p) => p.request as string | null).filter((id): id is string => !!id))];
     const prsOf = new Map(
-      (await read('SELECT request, COUNT(*) AS n FROM ci_prs WHERE merged_at IS NOT NULL AND request IS NOT NULL GROUP BY request')).map((r) => [String(r.request), Number(r.n)]),
+      (requests.length
+        ? await read(`SELECT request, COUNT(*) AS n FROM ci_prs WHERE request IN (${requests.map(() => '?').join(',')}) AND merged_at IS NOT NULL GROUP BY request`, ...requests)
+        : []
+      ).map((r) => [String(r.request), Number(r.n)]),
     );
     for (const p of prRows) {
       const reqId = p.request as string | null;
