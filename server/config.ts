@@ -467,6 +467,12 @@ export interface Config {
    */
   ciClashCheck?: 'off' | 'on';
   /**
+   * w11697 (server/staleFiles.ts, machine/clashGate.ts): before an ffu merge, a trunk that took 3 or more merges since the
+   * green gate and changed 2 or more of the pull request's own source files costs one more gate run (unset = "on"; "off"
+   * turns it off at once on both routes). Read live.
+   */
+  ciStaleFilesCheck?: 'off' | 'on';
+  /**
    * w10659 (server/lightCap.ts, PlaceAgain.lightRetire): the limit on light agent folders per computer. Unset is on
    * everywhere, each computer's limit its agent limit (agentCap). `machines` gives a computer its own
    * mode or its own limit; "warn" journals what would be retired, "off" is the way back. Read live.

@@ -8315,9 +8315,26 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (requestIds.has(w.id)) return true;
     if (pr !== undefined && prs.has(pr)) return true;
     const red = facts.red();
+    if (pr !== undefined && red?.trunk?.fixPr === pr) return true;
+    return this.fixesTrunkItself(w, red);
+  }
+
+  /**
+   * w11697: the part of isTrunkFixWork that is about this work itself: a revert, the active hold's own fix, a request marked as
+   * a red-trunk fix. No request that is only linked to one, which with no hold on counts whole groups of ordinary pull requests.
+   */
+  isOwnTrunkFix(works: readonly WorkItem[], repo: string, pr?: number, headRef?: string): boolean {
+    const facts = this.trunkFixFacts(repo);
+    if (isRevertBranch(headRef)) return true;
+    if (pr !== undefined && facts.reverts().includes(pr)) return true;
+    const red = facts.red();
+    if (pr !== undefined && red?.trunk?.fixPr === pr) return true;
+    return works.some((w) => this.fixesTrunkItself(w, red) || (w.keys ?? []).some((k) => k.startsWith('trunk-break:') || k.startsWith('master-batch:')));
+  }
+
+  private fixesTrunkItself(w: WorkItem, red: CiHold | undefined): boolean {
     if (red?.trunk) {
       if (red.trunk.fixRequest === w.id) return true;
-      if (pr !== undefined && red.trunk.fixPr === pr) return true;
       const title = (w.title ?? '').toLowerCase();
       if (red.trunk.test) {
         const { shortName, modName } = testNameNeedles(red.trunk.test);
