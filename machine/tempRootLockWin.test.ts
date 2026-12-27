@@ -144,7 +144,10 @@ test('live Windows: a token with a restricting SID loses https, so no fence may 
   assert.match(script, /SA\[\] rs/);
   const probe = lowRunner(path.join(base, 'plain'))('echo ran');
   if (!/ran/.test(probe.out)) return t.skip(`no worker token here: ${probe.launch ?? probe.out}`);
-  const r = lowRunner(path.join(base, 'run'), script)(TLS[1]![1]);
+  const run = lowRunner(path.join(base, 'run'), script);
+  let r = run(TLS[1]![1]);
+  // The network may fail before TLS starts.
+  for (let i = 0; i < 2 && r.status !== 0 && !/SEC_E_NO_CREDENTIALS|0x8009030e/i.test(r.out); i++) r = run(TLS[1]![1]);
   assert.notEqual(r.status, 0, `Windows now gives such a token credentials: ${r.out}`);
   assert.match(r.out, /SEC_E_NO_CREDENTIALS|0x8009030e/i, r.launch ?? r.out);
 });

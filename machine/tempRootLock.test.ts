@@ -6,7 +6,7 @@ import { test, type TestContext } from 'node:test';
 import type { Exec } from './lowIntegrity.ts';
 import { LOCKED_SDDL, PROBE_NAME } from './sandboxRootLock.ts';
 import { expectedInRoot } from './tempAudit.ts';
-import { applyTempRootLock, remakeOwnTemp, tempRootLockMode } from './tempRootLock.ts';
+import { applyTempRootLock, remakeOwnTemp, sharedTempDirs, tempRootLockMode } from './tempRootLock.ts';
 
 const label = (io: string) => `Mandatory Label\\Low Mandatory Level:(OI)(CI)${io}(NW)`;
 
@@ -69,6 +69,12 @@ test("w11505: a running worker's own folder that is gone is made again, never th
   await remakeOwnTemp([path.join(root, 'gone', 'ffa-c')], log);
   assert.equal(fs.existsSync(path.join(root, 'gone')), false);
   assert.match(logs.at(-1)!, /could not be made again/);
+  const failed = new Set<string>();
+  const before = logs.length;
+  for (let i = 0; i < 3; i++) await remakeOwnTemp([path.join(root, 'gone', 'ffa-c')], log, undefined, failed);
+  assert.equal(logs.length, before + 1, 'a lasting failure is one line');
+  await remakeOwnTemp(sharedTempDirs(root), log);
+  assert.ok(sharedTempDirs(root).every((d) => fs.existsSync(d)), 'the shared folders the clean-up took are back');
 });
 
 test("w11505: the temp audit does not count a daemon's start check", () => {

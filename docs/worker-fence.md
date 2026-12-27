@@ -1293,7 +1293,7 @@ what is left would each need a Windows account per worker or an AppContainer, wh
 | path | why |
 |---|---|
 | `tmp/unity` (Windows) | the sandbox editors' temp folder is shared, and a worker's batch Unity run uses it too |
-| `tmp/bench-status`, `tmp/bench.queue` | bench tickets, which every worker on the machine reads and writes |
+| `tmp/bench-status`, `tmp/bench.queue` | the bench tools' status files and timing lines when they run without a session folder or a daemon (tickets are in `daemon/bench.queue`) |
 | `tmp/editor-<own sandbox>` (macOS, Linux) | its own editor's temp files and sockets |
 | build slots, player slots, compile caches, the attachment store, locks | not temp files: they are outside `tmp` and keep their own rules |
 | CI runners' `_tmp`, `runner-tmp`, the daemon's `tmp-daemon` | not written by workers |
@@ -1313,6 +1313,9 @@ with the shape of their names: `portal_logs source=cleanup machine=<id>`, trigge
 
 **The way back**: `ops_worker machine_update own_temp=warn` (or `off`). On Windows the daemon puts the old label back as it starts, at once
 for workers that run; elsewhere new workers start without it.
+
+A Windows worker started under the first version's token (beast, 2026-12-27, 10:00Z to 10:07Z) keeps it, and its broken https,
+until its claude process starts again; no update or setting changes a running token.
 
 ## Remote branch deletes: feature branches yes, master and release branches no (w6815)
 

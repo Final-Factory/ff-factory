@@ -62,7 +62,7 @@ import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
 import { isOwnTempDir, ownTempLine, ownTempMode } from './ownTemp.ts';
-import { OWN_TEMP_REMAKE_MS, applyTempRootLock, remakeOwnTemp, tempRootLockMode } from './tempRootLock.ts';
+import { OWN_TEMP_REMAKE_MS, TEMP_LOCK_RETRY_MS, applyTempRootLock, remakeOwnTemp, sharedTempDirs, tempRootLockMode } from './tempRootLock.ts';
 import { TEMP_AUDIT_MS, auditPlaces, tempAudit } from './tempAudit.ts';
 import { ROOT_AUDIT_MS, SandboxRootAudit, applySandboxRootLock, inMadeFolders, sandboxRootMode, type SandboxRootMode } from './sandboxRootLock.ts';
 import { installMktempShim } from './mktempShim.ts';
@@ -9190,14 +9190,20 @@ export class Daemon {
     const line = ownTempLine(mode);
     if (line) log(line);
     if (mode === 'off' || !this.realRun) return;
-    // A worker that removes its own folder cannot make it again in a closed temp root, so the daemon does.
+    // In a closed temp root no worker can make a folder that is gone (its own, or a shared one the clean-up took), so the daemon does.
     if (process.platform === 'win32' && this.tempRootLock().mode === 'on') {
       const own = () => [...this.entries].filter(([, e]) => e.s.live && e.spec?.sandbox).map(([id]) => [sessionTempDir(agentTempRoot(this.cfg.tempDir), id), id] as const);
-      const look = () => {
+      const failed = new Set<string>();
+      const again = () => {
         const ids = new Map(own());
-        void remakeOwnTemp([...ids.keys()], log, (d) => labelTempFolder(d, ids.get(d)!, scopeOf(this.cfg)));
+        const shared = this.cfg.tempDir ? sharedTempDirs(this.cfg.tempDir) : [];
+        void remakeOwnTemp([...ids.keys(), ...shared], log, async (d) => void (ids.has(d) && (await labelTempFolder(d, ids.get(d)!, scopeOf(this.cfg)))), failed);
+        if (this.tempLockFailedAt && Date.now() - this.tempLockFailedAt >= TEMP_LOCK_RETRY_MS) {
+          this.tempLockFailedAt = 0;
+          void this.lockTempRoot().catch((e: Error) => log(`own temp: WARNING: ${e.message}`));
+        }
       };
-      this.timers.push(setInterval(this.timerFn('ownTempRemake', look), OWN_TEMP_REMAKE_MS));
+      this.timers.push(setInterval(this.timerFn('ownTempRemake', again), OWN_TEMP_REMAKE_MS));
     }
     const look = () =>
       void tempAudit({
@@ -9243,6 +9249,8 @@ export class Daemon {
   private tempRootLock(): ReturnType<typeof tempRootLockMode> {
     return tempRootLockMode(this.cfg.ownTemp, { fencesAll: fencesAll(this.cfg) });
   }
+  /** When the temp root's lock last failed to hold under "on"; 0 while it holds or a try runs. */
+  private tempLockFailedAt = 0;
   /** w11505: the label of the worker temp root, after the same setup; it acts at once on workers that already run. */
   private async lockTempRoot(): Promise<void> {
     const tempRoot = this.cfg.tempDir;
@@ -9254,13 +9262,14 @@ export class Daemon {
       return;
     }
     const node = mode === 'on' ? await this.lowMakeAsync(process.execPath) : undefined;
-    await applyTempRootLock({
+    const held = await applyTempRootLock({
       mode,
       tempRoot,
       exec: (cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000 }),
       reach: async (w) => (node ? this.lowReach(node, w, 'the check of the temp root') : { ok: false, why: 'no Low node copy' }),
       log,
     });
+    if (mode === 'on' && !held) this.tempLockFailedAt = Date.now();
   }
   /** w11592: the label of `<root>\ffu-sandboxes`, after the same setup. */
   private async lockFfuSlots(): Promise<void> {

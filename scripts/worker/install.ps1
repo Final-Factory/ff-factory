@@ -117,7 +117,7 @@
 .PARAMETER OwnTemp
   With -Update (w11505): set daemon.json's ownTemp, as ops_worker machine_update own_temp does, every OS: each worker writes
   temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would
-  refuse, refusing nothing; on refuses it (on Windows the worker starts under a write-restricted token); off (the default) is
+  refuse, refusing nothing; on refuses it (on Windows the temp root takes no new file or folder from a worker); off (the default) is
   the way back. It applies to workers started after it. Left out: the install keeps what it has.
 .PARAMETER SlotClaudeHome
   With -Update (w5616): set daemon.json's slotClaudeHome, as ops_worker machine_update slot_claude_home does: each sandbox
