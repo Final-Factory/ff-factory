@@ -108,6 +108,7 @@ import { diskCriticalNotice, gatesOf } from '../shared/blockers.ts';
 import { withOutsideText } from '../shared/outsideText.ts';
 import { CELL_DOWN_FILE, CellDownAlert, type WatchedCell } from './cellDownAlert.ts';
 import { NO_COMPUTERS_FILE, NoComputersAlert } from './noComputersAlert.ts';
+import { CLOSED_PACKS_FILE, ClosedPacksAlert } from './closedPacks.ts';
 import { UNIT_WATCHDOG_FILE, UnitWatchdogMonitor, fileUnitWatchdog } from './unitWatchdog.ts';
 import { backupStatusLines } from './backupStatus.ts';
 import { ActScope, NOT_YOURS, type ActPolicy } from '../shared/actAccess.ts';
@@ -858,6 +859,28 @@ machines.cleanupNotice = (machineId, text) => {
   notifier.host(`Disk space on ${machineId}`, text);
   machines.report?.(withOutsideText(`[machine ${machineId}] Clean-up cannot free enough disk space.`, { kind: 'computer', id: machineId }, text));
 };
+const closedPacksFile = path.join(cfg.dataDir, CLOSED_PACKS_FILE);
+const closedPacks = new ClosedPacksAlert({
+  load: () => {
+    try {
+      return JSON.parse(fs.readFileSync(closedPacksFile, 'utf8'));
+    } catch {
+      return undefined;
+    }
+  },
+  save: (v) => {
+    try {
+      writeJsonDurable(closedPacksFile, v);
+    } catch (e) {
+      console.warn(`closed packs alert: could not write ${CLOSED_PACKS_FILE}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  },
+  notice: (machineId, text) => {
+    notifier.host(`Kept worker folders on ${machineId}`, text);
+    machines.report?.(withOutsideText(`[machine ${machineId}] Closed workers' temp folders need a look.`, { kind: 'computer', id: machineId }, text));
+  },
+});
+machines.closedPacks = (machineId, packs) => closedPacks.note(machineId, packs);
 // The outside watchdog (docs/self-recovery.md): a Mac watches this host and alerts the user's phone through ntfy.
 const outside = loadOutsideWatchState(cfg.dataDir);
 const outsideConfiguredMachine = isPortalOnlyHub(cfg) && cfg.outsideWatch?.machine === providers.id ? undefined : cfg.outsideWatch?.machine;

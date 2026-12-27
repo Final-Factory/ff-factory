@@ -1731,6 +1731,8 @@ export class MachineManager {
   private readonly computerFilesCalls = new Map<string, { machineId: string; resolve: (a: ComputerFilesAnswer) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** A machine's clean-up could not get above its soft threshold (wired by index.ts: the orchestrator and a push). */
   cleanupNotice?: (machineId: string, text: string) => void;
+  /** w11707: what a pass said of folders that can never be archived, as the computer sent it (server/closedPacks.ts). */
+  closedPacks?: (machineId: string, packs: unknown) => void;
   /** A machine was paused or unpaused from its tray app, schedule or a person's input (w1532; wired by Agents: the hand-back). */
   onPause?: (machineId: string, pause: MachinePause, was: MachinePause | undefined) => void;
   /** Machine `id`'s activity pause (config machines.activityPause, w1574): sent at connect and when it changes. */
@@ -5204,6 +5206,7 @@ export class MachineManager {
         m.lastCleanup = msg.summary;
         this.store.putMachine(m);
         if (msg.notice) this.cleanupNotice?.(id, msg.notice);
+        this.closedPacks?.(id, msg.summary?.packs);
         return;
       case 'cleanup_log':
         if (msg.entry && typeof msg.entry === 'object') this.cleanupLog?.(id, msg.entry);

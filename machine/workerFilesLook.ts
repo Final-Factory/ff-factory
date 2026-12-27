@@ -17,7 +17,11 @@ export async function folderUserOf(dir: string, procs: Procs, readPlaces: () => 
   if (named) return named;
   const places = await readPlaces();
   if (!places) throw new Error('where the running processes run from could not be read');
-  const real = await fs.promises.realpath(dir);
+  // The pack asks of a folder's own name after its rename too (w11687): a throw there put every folder back, so none was ever packed.
+  const real = await fs.promises.realpath(dir).catch(async (e: NodeJS.ErrnoException) => {
+    if (e.code !== 'ENOENT') throw e;
+    return path.join(await fs.promises.realpath(path.dirname(dir)), path.basename(dir));
+  });
   const p = places.find((x) => [x.cwd, x.exe].some((at) => at && (pathIn(at, dir) || pathIn(at, real))));
   return p && `process ${p.pid}, ${p.cwd && (pathIn(p.cwd, dir) || pathIn(p.cwd, real)) ? `working in ${p.cwd}` : `running ${p.exe}`}`;
 }

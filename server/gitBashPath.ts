@@ -91,7 +91,7 @@ const strayWork = async (p: string): Promise<string | undefined> => {
  *
  * w11679: with the checks a closed worker's own temp folder gets, before its rename and again after it: work and files that are
  * nowhere else keep it, and so does what `user` finds. Without `user` nothing says whether a program is in it, so nothing goes.
- * No archive is made of what lies here, so what is kept stays, listed.
+ * What is kept for that is archived later, as in the temp root itself (machine/closedTempPack.ts, w11687).
  */
 export async function sweepGitBashStray(stray: string, top: string, closed: (sid: string) => boolean, dryRun = false, borrowers?: Pick<Borrowers, 'of'>, user?: StrayUser): Promise<StraySweep> {
   const out: StraySweep = { removed: [], kept: [], emptied: [] };
