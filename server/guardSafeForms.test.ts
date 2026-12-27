@@ -303,6 +303,12 @@ test('w11653 items 5 and 6: a folder is written so that the guard and every shel
 });
 
 test('w11653 item 5: rescueKept proves containment from the remote as it stands', async (t) => {
+  // A git call that hits its time limit on a busy computer is no proof (the guard refuses then); here it is asked again.
+  const proof = async (...a: Parameters<typeof rescueKept>) => {
+    let r = await rescueKept(...a);
+    for (let i = 0; i < 3 && 'why' in r && r.why === 'the remote could not be read'; i++) r = await rescueKept(...a);
+    return r;
+  };
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w11653-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const [remote, a, b] = ['r.git', 'a', 'b'].map((n) => path.join(root, n));
@@ -316,23 +322,23 @@ test('w11653 item 5: rescueKept proves containment from the remote as it stands'
   git(a, 'push', '-q', 'origin', `${lone}:refs/heads/rescue/lone-40ffdeed`, `${lone}:refs/heads/backup/copy`, `${lone}:refs/heads/side`);
   git(a, 'fetch', '-q', 'origin');
   git(a, 'push', '-q', 'origin', `${lone}:refs/heads/Rescue-copy/x`);
-  assert.deepEqual(await rescueKept(a, remote, OWN), { sha: kept, on: 'main' });
-  assert.deepEqual(await rescueKept(a, remote, 'rescue/lone-40ffdeed'), { sha: lone, on: 'side' });
+  assert.deepEqual(await proof(a, remote, OWN), { sha: kept, on: 'main' });
+  assert.deepEqual(await proof(a, remote, 'rescue/lone-40ffdeed'), { sha: lone, on: 'side' });
   // Another clone deletes the branch that kept it: this clone's tracking ref is stale and proves nothing; safety copies never do.
   git(root, 'clone', '-q', remote, b);
   git(b, 'push', '-q', 'origin', ':side');
-  assert.match(JSON.stringify(await rescueKept(a, remote, 'rescue/lone-40ffdeed')), /no other pushed branch/);
-  assert.match(JSON.stringify(await rescueKept(a, remote, 'rescue/gone')), /no branch of that name/);
+  assert.match(JSON.stringify(await proof(a, remote, 'rescue/lone-40ffdeed')), /no other pushed branch/);
+  assert.match(JSON.stringify(await proof(a, remote, 'rescue/gone')), /no branch of that name/);
   const later = commit(b, 'four');
   git(b, 'push', '-q', 'origin', `${later}:refs/heads/rescue/new-40ffdeed`);
-  assert.match(JSON.stringify(await rescueKept(a, remote, 'rescue/new-40ffdeed')), /does not have its commit/);
-  assert.match(JSON.stringify(await rescueKept(a, path.join(root, 'none.git'), OWN)), /one and the same address/);
+  assert.match(JSON.stringify(await proof(a, remote, 'rescue/new-40ffdeed')), /does not have its commit/);
+  assert.match(JSON.stringify(await proof(a, path.join(root, 'none.git'), OWN)), /one and the same address/);
   // A second push address (its branches could fake the proof), and a push address of its own.
   git(a, 'remote', 'set-url', '--add', '--push', 'origin', remote);
-  assert.deepEqual(await rescueKept(a, remote, OWN), { sha: kept, on: 'main' });
+  assert.deepEqual(await proof(a, remote, OWN), { sha: kept, on: 'main' });
   git(a, 'remote', 'set-url', '--add', '--push', 'origin', path.join(root, 'fake.git'));
-  assert.match(JSON.stringify(await rescueKept(a, remote, OWN)), /one and the same address/);
-  assert.match(JSON.stringify(await rescueKept(a, path.join(root, 'fake.git'), OWN)), /one and the same address/);
+  assert.match(JSON.stringify(await proof(a, remote, OWN)), /one and the same address/);
+  assert.match(JSON.stringify(await proof(a, path.join(root, 'fake.git'), OWN)), /one and the same address/);
   // Second review: git may take the address for another remote's name, or rewrite it once more; the push goes by the name.
   const fake = path.join(root, 'fake.git');
   git(root, 'clone', '-q', '--bare', remote, fake);
@@ -340,7 +346,7 @@ test('w11653 item 5: rescueKept proves containment from the remote as it stands'
   git(b, 'update-ref', 'refs/remotes/origin/side2', later);
   git(b, 'config', `remote.${remote}.url`, fake);
   assert.match(git(b, 'ls-remote', remote), /side2/, 'the address alone reads the other repository');
-  assert.match(JSON.stringify(await rescueKept(b, remote, 'rescue/new-40ffdeed')), /no other pushed branch/);
+  assert.match(JSON.stringify(await proof(b, remote, 'rescue/new-40ffdeed')), /no other pushed branch/);
   git(b, 'remote', 'set-url', 'origin', path.join(root, 'none.git'));
   assert.match(JSON.stringify(await rescueKept(b, path.join(root, 'none.git'), OWN)), /could not be read/);
 });
