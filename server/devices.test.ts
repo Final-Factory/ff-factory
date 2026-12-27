@@ -36,7 +36,7 @@ test('off (the default): a member signs in with the password alone, as before', 
   const { a, cfg, told } = await setup(t, 'off');
   const r = await a.login(req(), 'cassidy', 'cassidys own password');
   assert.ok(r.ok);
-  assert.equal(r.deviceCookie, undefined, 'no device cookie while approval is off');
+  assert.ok(r.deviceCookie, 'it is known at its next sign-in (w10947), and no request is made');
   assert.equal(a.user(req({ cookie: cookieOf(r.cookie) })), 'cassidy');
   assert.deepEqual(a.deviceList(), []);
   assert.equal(told.length, 0);

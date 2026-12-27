@@ -207,6 +207,14 @@ export class CellIdentity {
     return { ok: true, user, reach: reach as Reach };
   }
 
+  /**
+   * Whether the hub signed a request for /api/health, for a person or as its own call (w10947). verify() takes the hub's own
+   * name only on /internal, so its call is checked as one; the signature covers the path that was really asked for.
+   */
+  fromHub(req: http.IncomingMessage): boolean {
+    return this.verify(req, req.headers['x-ff-user'] === HUB_USER ? '/internal/health' : '/api/health').ok;
+  }
+
   /** The person a verified request is for (undefined: not verified, or a machine link or the hub's own call). */
   signed(req: http.IncomingMessage): string | undefined {
     const v = this.verified.get(req);

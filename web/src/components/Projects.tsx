@@ -420,13 +420,16 @@ export function PeopleSettings() {
       setBusy(null);
     }
   };
-  const newLink = async (a: Account) => {
+  const showLink = async (a: Account, from: (username: string) => Promise<{ link: string; expires: number }>, waits = false) => {
     setBusy(a.userId);
     try {
-      const r = await api.personLink(a.userId);
-      setLink({ userId: a.userId, who: a.displayName, link: r.link, expires: r.expires });
+      const r = await from(a.userId);
+      setLink({ userId: a.userId, who: a.displayName, link: r.link, expires: r.expires, waits });
+      // A new link ends the one that waited.
+      if (!waits) await load();
     } catch (e) {
       toastError(e);
+      if (waits) await load();
     } finally {
       setBusy(null);
     }
@@ -454,7 +457,7 @@ export function PeopleSettings() {
                 <input type="checkbox" data-testid={`person-portal-${a.userId}`} checked={a.admin || a.portal} disabled={busy !== null || a.admin} onChange={(e) => void save(a, { portal: e.target.checked })} />
                 Portal
               </label>
-              <button type="button" className="btn btn-sm btn-outline" disabled={busy !== null} onClick={() => void newLink(a)}>
+              <button type="button" className="btn btn-sm btn-outline" disabled={busy !== null} onClick={() => void showLink(a, api.personLink)}>
                 Password link
               </button>
             </div>
@@ -465,6 +468,14 @@ export function PeopleSettings() {
                 {projects.map((p) => (
                   <RoleSelect key={p.id} project={p.name} label={`${a.displayName} in ${p.name}`} value={a.projects[p.id] ?? ''} disabled={busy !== null} onChange={(role) => setRole(a, p.id, role)} />
                 ))}
+              </div>
+            )}
+            {view.links?.[a.userId] !== undefined && link?.userId !== a.userId && (
+              <div className="people-link" data-testid={`waiting-link-${a.userId}`}>
+                <p className="small">A one-time password link made for {a.displayName} waits here until {new Date(view.links[a.userId]).toLocaleString()}.</p>
+                <button type="button" className="btn btn-sm" disabled={busy !== null} onClick={() => void showLink(a, api.waitingLink, true)}>
+                  Show the waiting link
+                </button>
               </div>
             )}
             {link?.userId === a.userId && <PasswordLink link={link} onDone={() => setLink(null)} />}
@@ -517,6 +528,8 @@ interface PersonLink {
   who: string;
   link: string;
   expires: number;
+  /** Made off the page and still kept there: it can be shown again until it is used (w10947). */
+  waits?: boolean;
 }
 
 /** A person's role in one project, named by the project: "no access", member or owner. */
@@ -547,7 +560,7 @@ function PasswordLink({ link, onDone }: { link: PersonLink; onDone: () => void }
   return (
     <div className="people-link" role="status" ref={box} data-testid="person-link">
       <p className="small">
-        Send {link.who} this one-time link to set their password (until {new Date(link.expires).toLocaleString()}). It is shown once.
+        Send {link.who} this one-time link to set their password (until {new Date(link.expires).toLocaleString()}). {link.waits ? 'It opens once.' : 'It is shown once.'}
       </p>
       <input readOnly className="input input-sm mono" aria-label={`${link.who}'s one-time link`} value={link.link} onFocus={(e) => e.target.select()} />
       <button type="button" className="btn btn-sm" onClick={() => void navigator.clipboard?.writeText(link.link).then(() => toast('Copied'))}>

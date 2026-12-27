@@ -15,7 +15,7 @@ worker then runs on that person's Claude account when FF Factory holds one for t
   with its role there (`projects` in its record, `server/auth.ts`); the portal's **admin** (`admin: true`, Ben) holds every
   project as owner, creates logins and sets grants on Settings > Projects & People (the ops worker: `fffctl user add ID --projects IDS
   --name NAME --by ben`, a member of projects other than Final Factory, and `fffctl user link ID --by ben`, its one-time
-  set-password link, printed for the admin who asked and sent on by them from their chat; or `node server/user.ts <login>
+  set-password link, which waits on that page for the admin to send on and is never printed (w10947); or `node server/user.ts <login>
   --admin` or `fffctl user admin <login> --by <login>` in the VM, `--projects "final-factory=owner,wingman=member"`). A login of Final Factory sits in `data/users.json`; a login
   of other projects only sits in `data/people.json`, which code from before projects never reads, so rolling the portal
   back past w8913 locks those logins out instead of letting them into Final Factory (review F5). A `users.json` record
@@ -31,10 +31,15 @@ worker then runs on that person's Claude account when FF Factory holds one for t
   time, nonce, reach, method and path; `server/cellIdentity.ts`). A cell refuses an unsigned or replayed request, answers
   its login, password, API-key, device and intake routes 404, and takes the hub's `x-ff-reach` in place of judging the
   address itself. The hub signs only a person granted the project, and answers everyone else the same 401 or 404.
-- Failed logins are throttled per attempted username and per client address, never globally (w5521,
-  `server/loginThrottle.ts`): an address (an IPv6 /64) is refused for 15 minutes after 5 failures; a username, from
-  any address, after 10, with a backoff of 1 s that doubles on each further failure and stops at 60 s, so its owner
-  waits at most a minute. Both tables hold at most 10,000 entries (keys cut to 64 characters, about 3 MB each when
+- Failed logins are throttled per username at one client address, per client address and, as a wider backstop, per
+  attempted username, never globally (w5521, w10947, `server/loginThrottle.ts`): a username at one address (an IPv6 /64)
+  is refused for 15 minutes after 5 failures, and so is the address, whose count a sign-in under any name clears (the
+  pair's it does not); a username, from any address, after 10, with a backoff of 1 s that doubles on each further failure
+  and stops at 60 s, so its owner waits at most a minute. A browser that signed in as that username before
+  (`data/signed-in-browsers.json`: SHA-256s of device cookies, 50 per login, 400 days; a new password, or an owner's
+  Deny or Revoke, forgets them) is not held by the username's backoff, only by one of its own. Two passwords are checked at
+  a time and the rest queue, 32 deep (8 from one address), known browsers in a line of their own that goes first; only past
+  that is a sign-in answered "Busy". Each table holds at most 10,000 entries (keys cut to 64 characters, about 3 MB each when
   full, measured) and are swept every minute; an evicted entry's count stays in a fixed table of 65,536 salted
   hash buckets, so flooding the table with made-up names cannot reset a targeted name's backoff. Every login answer
   (unknown name, wrong or right password, throttled) is held to one time, measured on the machine: the slowest of
@@ -71,11 +76,24 @@ worker then runs on that person's Claude account when FF Factory holds one for t
   `<publicUrl>/set-password#t=<token>` to `data/password-link-<name>.txt` (0600, never printed). The page sets the
   password once, before its hours run out, logs that browser in and signs the login out everywhere else. Only the
   token's SHA-256 is kept (`data/password-links.json`), a newer link replaces the older one, and a wrong token counts as a
-  failed login (server/auth.ts `usePasswordLink`). A member login's link may pass through one chat since w8913: `fffctl
-  user link ID --by ben` (server/userCli.ts) prints it for the admin who asked, in their chat, and they send it on to its
-  person (Ben, 2026-12-09: "give me the link yourself so i can send it to kyle, stop telling me to click in the UI for
-  this stuff"). It refuses an owner's and the admin's login, whose passwords stay their own, and its log line names the
-  login, never the token.
+  failed login (server/auth.ts `usePasswordLink`).
+  **No link passes through a transcript** (w10947, Ben and Lothsahn; from w8913 until then `fffctl user link` printed it).
+  The usual way is Settings > Projects & People, a person's **Password link**, which shows the admin the link once. A link
+  made anywhere else (`fffctl user link ID --by ben`, server/userCli.ts; `node server/user.ts <name> --link`; the admin's
+  orchestrator through `portal_action`) goes only into that file, and the person's card on the same page says one waits:
+  **Show the waiting link** (`GET /api/admin/people/<id>/link`, the admin's own session only, 403 for an orchestrator).
+  The file goes when the link is used, replaced or runs out. `fffctl user link` refuses an owner's and the admin's login,
+  whose passwords stay their own.
+- **Session and device cookies** (w10947). Over HTTPS they are `__Host-ffsb_session` and `__Host-ffsb_device`: a browser
+  takes such a name only from this exact host, `Secure`, for `/` and with no `Domain`, so another host under the same
+  tailnet domain cannot plant one, and the plain names are not read there. Over plain HTTP (a portal on this computer) the
+  names have no prefix, which needs HTTPS. The change signed everyone out once. A browser an owner had approved or refused
+  for a login keeps that answer: its old device id is taken over at its next sign-in. Rolling the portal back past
+  w10947 signs everyone out once more and loses nothing: the old names and data files are unchanged.
+- **Locked out?** On the portal's computer (in the VM as the portal's account), with `FFSB_CONFIG` naming the portal's config:
+  `node server/user.ts <name> --link` writes a link that works at once, whatever the throttle holds for the name, and logs
+  that browser in; `node server/user.ts <name>` sets a new password. The throttle's counts are in memory: 15 minutes, or a
+  restart, clears them.
   The file keeps the `publicUrl` of when the link was made, while the token works at any address that reaches the
   portal: when the address changes (Lens Scout's w7 moved `:8443` to the no-port Funnel address), hand on the link with
   the new address in front of `/set-password`, or set `publicUrl` before minting. A portal behind Tailscale Funnel also
@@ -86,7 +104,7 @@ worker then runs on that person's Claude account when FF Factory holds one for t
   the owners get a push notice ("Cassidy asks to sign in from a new device"), and every owner's page shows a bar with
   the browser ("Safari on iPhone"), its address and **Approve** / **Deny**. The member's login page asks again every 10
   seconds for up to 30 minutes and signs in once an owner approves. This setting never holds an owner (owners: "Owner device approval" below).
-  - A browser is known by a random 256-bit id in its own cookie (`ffsb_device`, HttpOnly, SameSite=Strict, 400 days);
+  - A browser is known by a random 256-bit id in its own cookie (`ffsb_device`, `__Host-ffsb_device` over HTTPS, HttpOnly, SameSite=Strict, 400 days);
     only its SHA-256 is kept, per login, in `data/devices.json` (`server/devices.ts`). Clearing the cookies, a private
     window or another browser is a new device.
   - The browser that redeems a set-password link is approved by it: the owner minted the link for that person.
@@ -121,7 +139,7 @@ worker then runs on that person's Claude account when FF Factory holds one for t
     header, and a tailnet or local address: `server/remoteChat.ts` `tailnetOnly`, the same test `/mcp` uses) is never
     held: it approves its browser (`decidedBy` "tailnet login"), even one an owner denied, and is not logged. So a
     browser an owner signs in on once over the tailnet is known when it later comes through Funnel.
-  - The device cookie is the members' one (`ffsb_device`, HttpOnly, SameSite=Strict, Secure behind HTTPS, 400 days):
+  - The device cookie is the members' one (`__Host-ffsb_device` behind HTTPS, HttpOnly, SameSite=Strict, Secure, 400 days):
     a random 256-bit id, of which the portal keeps only the SHA-256. It cannot be forged without the portal's file: an id
     the portal has no record of is a new device, so it needs no signature on top.
   - **Seeing who would be locked out.** Settings (This device) > **Devices**, for owners only: every browser approved,
