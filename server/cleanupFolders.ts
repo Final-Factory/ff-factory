@@ -1222,7 +1222,7 @@ async function unlessUnsaved(r: FolderRow, f: CleanupFacts, unsaved: (dir: strin
   if (await absent(dir).catch(() => false)) return r;
   const { why, unread } = await unsaved(dir);
   const says = why ? `${why}, saved nowhere else` : unread;
-  return says ? { ...r, verdict: 'keep', why: `${norm(dir) === norm(r.path) ? '' : `in its worker's folder ${dir}: `}${says}; the daemon's own pass keeps the whole folder for that and archives it later (w11679, w11687). The ledger alone said: ${r.why}` } : r;
+  return says ? { ...r, verdict: 'keep', why: `${norm(dir) === norm(r.path) ? '' : `in its worker's folder ${dir}: `}${says}; the daemon's own pass keeps the whole folder for that and archives it later if it is within the limits (w11679, w11687, w11707). The ledger alone said: ${r.why}` } : r;
 }
 
 /** w11176: a DELETE row the daemon's pass keeps for a clone that borrows from it (w11049) is KEEP, with the pass's own reason. */

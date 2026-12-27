@@ -2487,6 +2487,18 @@ export interface MediaSummary {
   dryRun?: boolean;
 }
 
+/** w11707: what machine/closedTempPack.ts can never archive on one computer, and how full its archive store is. */
+export interface ClosedPacks {
+  /** `bytes` is absent when the store could not be read. */
+  store: { path: string; bytes?: number; limitBytes: number };
+  /** The biggest 50, biggest first. `atLeast`: not all of it was measured. */
+  never: { path: string; bytes: number; entries: number; atLeast?: boolean; why: string }[];
+  neverCount: number;
+  neverBytes: number;
+  /** Closed workers' folders no pass has looked at yet since the daemon started. */
+  unjudged?: number;
+}
+
 export interface CleanupSummary {
   at: string;
   /** hourly: the regular pass; low-space: below the soft threshold; critical: the host guard's critical level; asked: by hand. */
@@ -2519,6 +2531,8 @@ export interface CleanupSummary {
   listed?: { path: string; bytes: number; why: string }[];
   /** Rebuildable caches a low pass saw in a worker's temp folder and kept, with the check that kept them (w1813). */
   held?: { path: string; bytes: number; why: string }[];
+  /** Closed workers' folders that can never be archived, and the archive store (w11707). Absent: an older daemon, or the rule did not run. */
+  packs?: ClosedPacks;
   /** When it could not get above the soft threshold: the biggest remaining consumers. */
   consumers?: { path: string; bytes: number }[];
   /** Unity Libraries of projects not opened for a long time: reported, removed only past a longer age. */

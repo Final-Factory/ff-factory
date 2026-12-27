@@ -1306,6 +1306,12 @@ said no DONE, the sweep of stopped workers' folders, a removed worker's folder, 
 - **Git Bash leftovers on Windows** (w3707, `server/gitBashPath.ts` `sweepGitBashStray`): a folder an agent made under a wrongly read
   path gets the same questions, before and after a rename. Those that stay are listed, and archived whole by the same
   rules as a removed worker's folder (w11687): into the install's own archive folder, never through a link.
+- **Folders that can never be archived are listed, and the operators told once (w11707).** Past 1 GB, past 200,000 files and folders, or when the
+  5 GB of archives have no room left, a folder stays for good, and only a log line said so. Now every pass that packs says which they are, with the
+  measured size and the reason, and how full the archive store is: in a dry run of `machine_cleanup`, in the clean-up log, and as one sentence in the computer's last clean-up
+  (`server/closedPacks.ts`). The operators get one notice per computer when the archives pass 80% of their limit, and one when such folders together
+  pass 5 GB; another comes only after the figure fell a tenth below its line and rose again. What was told is in the portal's `data/closed-packs-told.json`, so
+  a restart does not repeat it. Nothing is deleted for it: a person or a worker looks at the folder, or moves old archives away.
 - **Not counted as work: commits only the reflog names**, such as those a `git reset --hard` or a deleted branch left behind. They go with
   the clone, 30 minutes after the worker closed. Git keeps them only for a time itself, and nearly every rebase and amend leaves some, so
   counting them would keep nearly every clone. A commit worth keeping needs a branch, a tag or a stash.

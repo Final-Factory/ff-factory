@@ -327,7 +327,7 @@ import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
-import { ANOTHER_PROJECT, DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, withStandardDiskLines, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
+import { ANOTHER_PROJECT, DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, withStandardDiskLines, type AttachmentRef, type BenchPriority, type ClosedPacks, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
 import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
@@ -4006,6 +4006,7 @@ export class Daemon {
         }).finally(() => (this.dryPass = false));
       },
       // w1755: on Windows only the install drive is measured (biggestConsumers' root).
+      packs: () => this.closedPacks,
       consumers: () => biggestConsumers(env, [], { root: this.cfg.root }),
       root: () => this.cfg.root,
       staleAt: staleAtOffLoop(appDirOfConfig(cfg), log),
@@ -5499,6 +5500,8 @@ export class Daemon {
 
   private readonly packSeen: PackMemo = new Map();
   private packHeldSaid = false;
+  /** w11707: what the last look at the closed workers' folders found that can never be archived, for the pass's summary. */
+  private closedPacks?: ClosedPacks;
 
   /** w11561: where runs are fenced, `work` reads what they can write inside their fence too; `own`: the daemon's folders it reads itself. */
   private async closedReads<T>(own: string[], work: () => Promise<T>): Promise<T> {
@@ -5507,6 +5510,7 @@ export class Daemon {
 
   /** w11194: what is left of a closed worker's temp folder is saved as one archive, then goes (machine/closedTempPack.ts has the rule). */
   private async packClosedTemp(low: boolean, dryRun?: boolean): Promise<CleanupRun['removed']> {
+    this.closedPacks = undefined;
     const root = this.cfg.root;
     const mode = closedTempPackMode(this.cfg.closedTempPackMode);
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
@@ -5545,8 +5549,9 @@ export class Daemon {
       ...(this.unlock ? { unlock: this.unlock } : {}),
       log: (line) => log(`clean-up: ${line} (w11194)`),
       act,
-      // A dry run takes no folder's turn.
-      ...(dryRun ? {} : { seen: this.packSeen }),
+      // A dry run takes no folder's turn, and asks of each again.
+      seen: dryRun ? new Map([...this.packSeen].map(([k, v]) => [k, { ...v, later: 0 }])) : this.packSeen,
+      found: (x) => void (this.closedPacks = x),
       until: Date.now() + 3 * 60_000,
     })).catch((e) => (log(`clean-up: closed workers' temp folders could not be packed: ${(e as Error).message} (w11194)`), []));
     return act ? done.map((x) => ({ path: x.dir, bytes: x.bytes, rule: 'closed-temp-packed', why: `a closed worker's temp folder, all of it saved in ${x.archive}` })) : [];
