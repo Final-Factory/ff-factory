@@ -869,7 +869,7 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'guardErrors': {
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'warn') return value;
-      throw new Error('guardErrors is "on" (refuse a worker\'s call whose guard hit an error of its own) or "warn" (let it through with a log line: the recovery switch); null puts back "on" (w11665)');
+      throw new Error('guardErrors is "on" (refuse a call whose guard hit an error of its own) or "warn" (let it through with a log line: the recovery switch); null puts back "on" (w11665)');
     }
     case 'ffuSlotFence': {
       if (value === undefined || value === null) return undefined;
