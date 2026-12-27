@@ -9,6 +9,15 @@ function Step($what, [scriptblock]$cmd) {
   & $cmd
   if ($LASTEXITCODE -ne 0) { throw "$what failed (exit $LASTEXITCODE)" }
 }
+# A git command that talks to GitHub (w11642, docs/vault.md 13.10): with the portal's vault token, then, logged, with this
+# computer's own login (server/githubStep.ts). If that script itself cannot run, git runs as before.
+function GitHubStep($what, [string[]]$gitArgs) {
+  node server/githubStep.ts "portal: $what" -- git @gitArgs
+  if ($LASTEXITCODE -ne 0) {
+    "github login: portal: ${what}: FALLBACK to plain git: the step failed (w11642)"
+    git @gitArgs
+  }
+}
 # Installs must never leave tracked files modified (that blocks the next pull); discard any that did.
 Step 'reset generated files' { git checkout -- package.json package-lock.json web/package.json web/package-lock.json }
 # The GitHub repo was renamed ff-sandboxes -> ff-factory (2026-09-23). GitHub redirects the old URL, but once the
@@ -19,7 +28,7 @@ if ($origin -match 'Final-Factory/ff-sandboxes(\.git)?/?$') {
   $new = 'https://github.com/Final-Factory/ff-factory.git'
   $env:GIT_TERMINAL_PROMPT = '0'
   $env:GCM_INTERACTIVE = 'never'
-  git ls-remote --heads $new *> $null
+  GitHubStep 'look for the new name' @('ls-remote', '--heads', $new) | Where-Object { $_ -like 'github login:*' }
   if ($LASTEXITCODE -eq 0) {
     git remote set-url origin $new
     "== origin repointed to $new"
@@ -30,7 +39,7 @@ if ($origin -match 'Final-Factory/ff-sandboxes(\.git)?/?$') {
 # the upstream shares no commit with this checkout and a fast-forward pull can never work. Move to it only
 # when nothing tracked is modified here: reset --hard keeps ignored state (config.json, data/, node_modules),
 # and the old HEAD stays on a pre-republish-<time> branch.
-Step 'git fetch' { git fetch origin }
+Step 'git fetch' { GitHubStep 'git fetch' @('fetch', 'origin') }
 git merge-base HEAD '@{u}' *> $null
 if ($LASTEXITCODE -eq 1) {
   $dirty = git status --porcelain --untracked-files=no
@@ -56,7 +65,7 @@ if ($LASTEXITCODE -eq 1) {
   Step 'move to the rewritten upstream' { git reset --hard '@{u}' }
 }
 $global:LASTEXITCODE = 0
-Step 'git pull' { git pull --ff-only }
+Step 'git pull' { GitHubStep 'git pull' @('pull', '--ff-only') }
 Step 'npm ci' { npm.cmd ci --no-audit --no-fund }
 Push-Location web
 try {

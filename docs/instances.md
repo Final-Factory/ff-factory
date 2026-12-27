@@ -233,3 +233,6 @@ The running task is not touched.
 
 `node scripts/instance/new.ts` makes one, adds it to the list and prints what is left for the owner (docs/project.md,
 "A new instance is one command"). Try it with `--dry-run` first.
+
+It has no vault yet, so its clones use this computer's own GitHub login, and the log says so. `--vault-from <config.json>`
+takes the vault token of a portal already on this computer instead ([vault.md](vault.md) 13.10).

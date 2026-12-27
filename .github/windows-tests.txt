@@ -16,6 +16,7 @@ server/supervisorWinHold.test.ts | server/machineDeployWin.ts, server/supervisor
 server/supervisorWinReboot.test.ts | server/machineDeployWin.ts, server/supervisorWinRig.ts | the self-reboot under Windows PowerShell 5.1: its stuck episode, its guards, the live stage's fake reboots and its eligibility check (w6792)
 server/machineDialogs.test.ts | server/watchdog.ts, scripts/unity-windows.ps1 | real WinForms windows listed and closed
 server/republish.test.ts | scripts/republish-public.ps1, scripts/common.ps1 | Windows PowerShell 5.1 with Win32_Process (Get-Supervisor) and .cmd shims
+server/githubStep.test.ts | server/githubStep.ts, server/deployToken.ts, shared/gitCredential.ts | the vault token handed over on file descriptor 3 and git for Windows' own shell running the credential helper (w11642)
 server/updateSteps.test.ts | scripts/update-steps.ps1 | the portal host's updater under Windows PowerShell 5.1 with the real npm.cmd (Linux runs it under pwsh 7)
 server/machineSandboxesEditors.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS
 server/machineSandboxesWaitLoop.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesEditors.test.ts: w7767)

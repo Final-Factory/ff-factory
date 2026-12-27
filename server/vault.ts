@@ -775,7 +775,7 @@ function checkVaultPicks(v: unknown): string | undefined {
 }
 
 /** Shape-check of a vault file: entries with the fields the code reads. */
-function checkVault(v: unknown): string | undefined {
+export function checkVault(v: unknown): string | undefined {
   const c = checkObject(v);
   if (c) return c;
   const f = v as Partial<VaultFile>;
