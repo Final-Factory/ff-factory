@@ -176,6 +176,7 @@ import { DEFAULT_WAIT_SECONDS, MAX_SEND_CHARS, MAX_TOOL_FILE_BYTES, MAX_WAIT_SEC
 import { agentProcessOptions } from './agentAccount.ts';
 import { OPS_ID, OPS_LIMITS, OPS_PATHS, OPS_PEOPLE, OPS_REFUSED, OpsWorker, opsAllowedOrchestrator, opsBrief, opsGuard, opsSpawner } from './opsWorker.ts';
 import { deleteMemoryFile, MEMORY_TRASH_DAYS, memoryDirFor, memoryGuard, memoryKey, memoryRootOf, memoryTrashDir, restoreMemoryFile } from './orchestratorMemory.ts';
+import { failClosed } from './failClosed.ts';
 import { ownerDataReads, portalSecretRules, secretFilesOf, secretReadGuard, type SecretRules } from './secretGuard.ts';
 import { readableConfigFiles } from './configMigration.ts';
 import { conditionalLine, HELD_MARK } from '../shared/conditional.ts';
@@ -15136,7 +15137,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       // No ToolSearch in its tools, so all of its few tools load in every call; the manifest marks them always (w1163).
       mcpServers: { portal: createSdkMcpServer({ name: 'portal', version: '1.0.0', tools: belt.map((t) => sdkTool(t.name, branded(t.description, this.cfg), inputSchemaOf(t), t.handler, sdkExtras('ops', t.name))) }) },
       settings: { autoMemoryEnabled: false, disableClaudeAiConnectors: true, cleanupPeriodDays: KEEP_TRANSCRIPT_DAYS },
-      hooks: { PreToolUse: [{ hooks: [opsGuard(undefined, undefined, undefined, (target) => this.machines.sshTargetProblem(target), () => this.ops.readOnlyGate())] }] },
+      hooks: { PreToolUse: [{ hooks: [failClosed('operations worker', opsGuard(undefined, undefined, undefined, (target) => this.machines.sshTargetProblem(target), () => this.ops.readOnlyGate()), () => this.cfg.guardErrors, undefined, 'ops')] }] },
       maxBudgetUsd: OPS_LIMITS.budgetUsd,
       // The worker runs on the pool of the person whose orchestrator gave it this job (w738, w1078: nothing else), picked at each
       // process start; OpsWorker.send starts a fresh process for every new job and every change of caller.
@@ -15177,7 +15178,18 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       // files from, and for Lothsahn's and Ben's own data/'s reports, logs and state (w650); Write and Edit only in its
       // memory folder.
       // w11564: a Read of an old review path (/srv/fff/review/...) opens this portal's own copy.
-      hooks: { PreToolUse: [{ hooks: [secretReadGuard(this.orchestratorSecrets(memory, info), cwd), oldReviewReads(() => reviewRootOf(this.cfg), !agy), memoryGuard(memory, () => this.personStartedTurn(info.id))] }] },
+      // w11670: each refuses a call it breaks on; the setting is read live, since these hooks run in the portal's own process.
+      hooks: {
+        PreToolUse: [
+          {
+            hooks: [
+              failClosed('secret read', secretReadGuard(this.orchestratorSecrets(memory, info), cwd), () => this.cfg.guardErrors, undefined, 'orchestrator'),
+              failClosed('review path', oldReviewReads(() => reviewRootOf(this.cfg), !agy), () => this.cfg.guardErrors, undefined, 'orchestrator'),
+              failClosed('memory write', memoryGuard(memory, () => this.personStartedTurn(info.id)), () => this.cfg.guardErrors, undefined, 'orchestrator'),
+            ],
+          },
+        ],
+      },
       // Who pays (docs/orchestrators.md, docs/accounts.md): a person's own orchestrator runs on their own vault pool; the
       // dispatcher on the vault token config claudeAccounts.dispatcher pins (w996), else on the system payer's pool (w1078).
       env,

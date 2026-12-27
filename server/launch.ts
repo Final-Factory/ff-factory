@@ -872,7 +872,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     mcpServers,
     ...(spec.maxBudgetUsd !== undefined ? { maxBudgetUsd: spec.maxBudgetUsd } : {}),
     hooks: {
-      PreToolUse: [{ hooks }, ...(editorGate ? [{ matcher: 'mcp__UnityMCP__.*', hooks: [editorGate.hook], timeout: GATE_HOOK_TIMEOUT_S }] : [])],
+      PreToolUse: [{ hooks }, ...(editorGate ? [{ matcher: 'mcp__UnityMCP__.*', hooks: [failClosed('editor queue', editorGate.hook, g.guardErrors, undefined, 'editor')], timeout: GATE_HOOK_TIMEOUT_S }] : [])],
       // w2014: the read-chain pilot's one line after five reads or searches in a row.
       ...(spec.readChainNudge || spend ? { PostToolUse: [{ hooks: [...(spec.readChainNudge ? [readChainHook()] : []), ...(spend ? [spend.post] : [])] }] } : {}),
     },
