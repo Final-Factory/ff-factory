@@ -100,3 +100,11 @@ export async function staysWhole(t: TestContext, cases: [string, (w: ReturnType<
       assert.equal(fs.existsSync(path.join(gitDirOf(w.tree), SAVED_MARK)), false);
     });
 }
+
+/** dt-b stands on the commit dt-ffu's rescue pushes, and its own edits are on no remote: the closed workers' rule must keep it. */
+export const second = (w: ReturnType<typeof world>) => {
+  const b = path.join(w.session, 'dt-b');
+  git(w.main, 'worktree', 'add', '-q', '--detach', b);
+  put(path.join(b, 'only-b.txt'));
+  return b;
+};
