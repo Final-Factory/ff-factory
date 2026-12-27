@@ -567,13 +567,15 @@ export const cargoFloorGB = (warnGB?: number, buildGB?: number): number => (warn
  * warning line and what a take there is charged on another branch (machine/ffuSlotAdmission.ts judgeAdmission) in the fullest of its
  * free warm slots, else a cold build. With no other build writing the take asks no more than the fixed figures (its `alone`), so neither does this.
  */
-export function steadyFloorGB(warnGB: number, r?: FfuSlotsReport): number {
+export const steadyFloorGB = (warnGB: number, r?: FfuSlotsReport): number => Math.min(cargoFloorGB(warnGB), steadyNeedGB(warnGB, r, !!r?.pendingGB));
+/** The same uncapped; `beside` other builds that still write, the take charges what was measured, however much that is. */
+function steadyNeedGB(warnGB: number, r: FfuSlotsReport | undefined, beside: boolean): number {
   const warm = Math.max(0, ...(r?.slots ?? []).filter((s) => s.free).map((s) => (s.targetBytes ?? 0) / 1024 ** 3));
   const isWarm = warm >= FFU_WARM_TARGET_GB;
   const lacks = FFU_COLD_BUILD_GB - warm;
   const measured = isWarm ? Math.max(r?.warmGB ?? 10, lacks) : ffuBuildGB(r?.buildGB);
   const fixed = isWarm ? Math.max(10, lacks) : FFU_COLD_BUILD_GB;
-  return Math.min(cargoFloorGB(warnGB), Math.ceil(warnGB + (r?.pendingGB ? measured : Math.min(measured, fixed))));
+  return Math.ceil(warnGB + (beside ? measured : Math.min(measured, fixed)));
 }
 /** A target under this is cold (machine/ffuSlotAdmission.ts FFU_WARM_TARGET_MIN_GB; w11648SteadyFfu.test.ts holds them equal). */
 export const FFU_WARM_TARGET_GB = 3.5;
@@ -614,13 +616,14 @@ const diskWaiterAsking = (r: FfuSlotsReport): boolean => !!r.waiters?.some((w) =
  * w10337: why the FFU builds already started on a computer leave no room for one more, or undefined: its free space less what
  * the holders' builds still have to write (FfuSlotsReport.pendingGB) and a build (ffuBuildGB) for each of the `placed` workers that hold
  * no slot yet is under the floor (cargoFloorGB). Free space alone is cargoShortOf's. On m3, 2026-12-24 03:20Z, three workers were
- * placed within 6 seconds on the same 39 GB, and their builds took it to 8 GB. w11648: `floorGB` is steadyFloorGB's, on a computer with `steadyFfu`.
+ * placed within 6 seconds on the same 39 GB, and their builds took it to 8 GB. w11648: `steady` (a computer with `steadyFfu`) takes steadyNeedGB beside those builds.
  */
-function startedBuildsShortOf(r: FfuSlotsReport, placed: number, freeBytes?: number, warnGB?: number, floorGB = cargoFloorGB(warnGB, r.buildGB)): string | undefined {
+function startedBuildsShortOf(r: FfuSlotsReport, placed: number, freeBytes?: number, warnGB?: number, steady = false): string | undefined {
   const pending = r.pendingGB ?? 0;
   const reserved = pending + placed * ffuBuildGB(r.buildGB);
   if (freeBytes === undefined || !reserved) return undefined;
   const free = freeBytes / 1024 ** 3;
+  const floorGB = steady && warnGB !== undefined ? steadyNeedGB(warnGB, r, true) : cargoFloorGB(warnGB, r.buildGB);
   if (free - reserved >= floorGB) return undefined;
   return `its ${free.toFixed(1)} GB free less ${reserved.toFixed(1)} GB for the FFU builds already started there (${pending.toFixed(1)} GB still to write in held slots, ${placed} worker${placed === 1 ? '' : 's'} with no slot yet) is under the ${floorGB} GB a new FFU worker needs, so it waits for them (w10337)`;
 }
@@ -636,7 +639,7 @@ export function ffuSlotsFullOf(r: FfuSlotsReport | undefined, placed = 0, freeBy
   // w10073: if a live waiter is already blocked on w8726 disk admission, new FFU workers placed here would wait on disk too.
   if (diskWaiterAsking(r)) return `a worker there is already waiting on FFU disk admission (w8726), so a new FFU worker there would wait too (w10073)`;
   const take = ffuSlotsToTake(r, freeBytes);
-  if (take > placed) return startedBuildsShortOf(r, placed, freeBytes, warnGB, floorGB);
+  if (take > placed) return startedBuildsShortOf(r, placed, freeBytes, warnGB, floorGB !== undefined);
   if (!take) {
     if (slotsToMake(r.slots, r.max) > 0 && freeBytes !== undefined && freeBytes < FFU_NEW_SLOT_MIN_FREE_GB * 1024 ** 3) {
       return `all ${r.slots.length} of its ffu build slots are held (cannot make slot ${r.slots.length + 1} with ${(freeBytes / 1024 ** 3).toFixed(1)} GB free, under ${FFU_NEW_SLOT_MIN_FREE_GB} GB), so a new FFU worker there waits for one (w10073)`;

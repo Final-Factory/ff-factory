@@ -7,7 +7,7 @@ import { CHILDREN, ChildDaemons } from '../machine/childDaemons.ts';
 import { ADMISSION_TAG, Admission, type MachineHolds } from '../machine/childAdmission.ts';
 import { FFU_COLD_BUILD_GB, FFU_HANDOVER_GB, FFU_WARM_TARGET_MIN_GB, admissionNeedGB, judgeAdmission } from '../machine/ffuSlotAdmission.ts';
 import { ffuSlotMain, readSlotState, releaseSlot, slotTarget, slotsReport, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
-import { FFU_WARM_TARGET_GB, cargoFloorGB, cargoShortOf, ffuSlotFreeOf, steadyFloorGB } from '../shared/capacity.ts';
+import { FFU_WARM_TARGET_GB, cargoFloorGB, cargoShortOf, ffuSlotFreeOf, ffuSlotsFullOf, steadyFloorGB } from '../shared/capacity.ts';
 import { priorityRank, type FfuSlotView, type FfuSlotsReport } from '../shared/types.ts';
 import { slotTurn, type SlotWait } from './ffuSlotWait.ts';
 import { Occupancy, agentOthersLine, occupancyOf } from './machineCensus.ts';
@@ -105,6 +105,18 @@ test('w11648: a worker asleep since a refusal for disk is woken once the room is
   assert.equal(turn(r, 24.5, true), true);
   assert.equal(turn(r, 29, false), false, 'without it: 30 GB');
   assert.equal(turn(r, 40, false), false, 'without it: its own disk wait bars it');
+});
+
+test('w11648: beside other builds the measured size counts in full, so none is let in that the take refuses', () => {
+  const big = { max: 2, slots: [view(1), view(2)], buildGB: 24, warmGB: 24 };
+  const full = (over: Partial<FfuSlotsReport>, placed: number, freeGB: number) => {
+    const r = report({ ...big, ...over });
+    return !!ffuSlotsFullOf(r, placed, freeGB * GB, 10, false, steadyFloorGB(10, r));
+  };
+  assert.equal(full({}, 1, 50), true, '50 less the placed one is under 10 + 24');
+  assert.equal(full({}, 1, 58), false);
+  assert.equal(full({ pendingGB: 9 }, 0, 40), true, '31 is under 10 + 24');
+  assert.equal(full({ pendingGB: 9 }, 0, 43), false);
 });
 
 test('w11648: one still asking for disk ahead of it is woken for no one else', () => {
