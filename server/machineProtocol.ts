@@ -3,6 +3,7 @@
 import type { RunnerHoldReport } from '../shared/runnerHold.ts';
 import type { CiRunnerPlan, CiRunnersReport } from '../shared/ciRunnerCounts.ts';
 import type { DiskUsageAnswer as DiskUsageAnswerWire } from '../shared/diskUsage.ts';
+import type { ComputerFileOrder, ComputerFilesAnswer } from '../shared/computerFiles.ts';
 import type { MachineConfigReport } from '../shared/machineConfig.ts';
 import type { AgentCensus } from './agentCensus.ts';
 import type { LongRunHold } from '../machine/longRunHold.ts';
@@ -487,6 +488,11 @@ export type ToDaemon =
    */
   | { type: 'disk_usage_now'; id: string; refresh?: boolean }
   /**
+   * w11680: the attachment copies and (with `fixtures`) lab fixtures this computer holds, answered by `computer_files_result`; with
+   * `remove`, that one file is removed if it is still the one listed (machine/computerFiles.ts). An older daemon never answers.
+   */
+  | { type: 'computer_files_now'; id: string; fixtures?: boolean; remove?: ComputerFileOrder }
+  /**
    * w10137: run a minimal 1-turn Claude Code smoke session on this daemon's active `claude` binary (`server/claudeSmoke.ts`)
    * to verify the CLI starts and reports its resolved model id; sent only to a daemon whose hello offered `claudeSmoke`,
    * answered by `claude_smoke_result`.
@@ -843,6 +849,8 @@ export type FromDaemon =
   | { type: 'remove_gone_result'; id: string; ok: boolean; output: string; error?: string }
   /** The answer to a `disk_usage_now` (w8091): the last breakdown kept, and the scan running now. */
   | { type: 'disk_usage_result'; id: string; ok: boolean; answer?: DiskUsageAnswerWire; error?: string }
+  /** The answer to a `computer_files_now` (w11680). */
+  | { type: 'computer_files_result'; id: string; ok: boolean; answer?: ComputerFilesAnswer; error?: string }
   /** w10137: the answer to a `claude_smoke` health check. An older portal drops it. */
   | { type: 'claude_smoke_result'; id: string; ok: boolean; cliVersion?: string; sdkVersion?: string; modelId?: string; error?: string; durationMs?: number }
   /** A timed run's progress, its end (the table, the legs, the logs' size and hash) and the logs' attachment (w1946). */
