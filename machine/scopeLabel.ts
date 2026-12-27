@@ -22,8 +22,11 @@ export const TEMP_LABEL = '.ff-owner.json';
  */
 export async function labelTempFolder(dir: string | undefined, session: string, scope: string): Promise<void> {
   if (!dir || path.basename(dir) !== sessionTempDir('', session)) return;
+  const file = path.join(dir, TEMP_LABEL);
   try {
-    await fs.writeFile(path.join(dir, TEMP_LABEL), JSON.stringify({ session, scope }), { flag: 'wx' });
+    // Windows follows a link that points at nothing even with 'wx' (macOS and Linux refuse it), so the name itself is looked at first
+    if (await fs.lstat(file).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? undefined : Promise.reject(e)))) return;
+    await fs.writeFile(file, JSON.stringify({ session, scope }), { flag: 'wx' });
   } catch {
     // there already, or not writable: no label, so it is kept as today
   }
