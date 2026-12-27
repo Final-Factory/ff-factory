@@ -8,7 +8,8 @@ import { SET_ASIDE_DIR, keepSetAsides, readSetAsides, withSetAsides } from '../m
 import { ffuSlotMain, readSlotState, realFfuSlotDeps, releaseSlot, slotsBase, slotsReport, takeSlot } from '../machine/ffuSlots.ts';
 import { priorityRank, type FfuSlotView, type FfuSlotsReport } from '../shared/types.ts';
 import { BlockerWatch } from './blockerWatch.ts';
-import { SLOT_CONFIRM_MS, SLOT_GRANT_MS, slotPromise, slotTurn, slotsSetAsideElsewhere } from './ffuSlotWait.ts';
+import { SLOT_CONFIRM_MS, SLOT_GRANT_MS, slotPromise, slotTurn, slotWaitsOf, slotsSetAsideElsewhere } from './ffuSlotWait.ts';
+import { ownersOf } from './resumable.ts';
 import { agentsRoom, firstTurn, putRequests, setupOnMachine } from './orchestratorsTestKit.ts';
 
 /**
@@ -87,7 +88,7 @@ test('w11593: each daemon keeps its own portal\'s set-asides on file and leaves 
   assert.deepEqual(readSetAsides(base, now), {}, 'a clock gone wrong');
 });
 
-test('w11593: a daemon puts its portal\'s set-asides on file as it hears of them, and reports at once', (t) => {
+test('w11593: a daemon puts its portal\'s set-asides on file as it hears of them, and reports at once', async (t) => {
   const { root } = world(t);
   const app = path.join(root, 'app');
   fs.mkdirSync(app);
@@ -95,11 +96,17 @@ test('w11593: a daemon puts its portal\'s set-asides on file as it hears of them
   const inner = d as unknown as { onMessage(m: unknown): void; ffuReportAt: number };
   const say = (owners: Owners) => inner.onMessage({ type: 'resumable', ids: [], owners });
   const on = () => Object.keys(readSetAsides(slotsBase(root), Date.now()));
+  // Written off the loop (w10397)
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 1000 && !ok(); i++) await new Promise((r) => setTimeout(r, 20));
+  };
   inner.ffuReportAt = Date.now();
   say({ bbbb2222: { ...own('active'), slotWait: iso(0), slotGranted: new Date().toISOString() } });
+  await until(() => inner.ffuReportAt === 0);
   assert.deepEqual(on(), ['bbbb2222']);
   assert.equal(inner.ffuReportAt, 0);
   say({ bbbb2222: own('active') });
+  await until(() => !on().length);
   assert.deepEqual(on(), []);
 });
 
@@ -221,6 +228,24 @@ test('w11593: a start its computer refuses does not prolong the set-aside', asyn
   r.sessions.requeueRefused(r.id, { uuid: 'u', text: r.sent[0], from: 'system' }, '20 agents mid-turn on pc');
   assert.deepEqual(r.w.slotGrants?.map((g) => [g.at, g.first]), [[new Date(r.cleared).toISOString(), undefined]]);
   assert.equal(r.queued().length, 1);
+});
+
+test('w10397: a worker whose computer refuses its start past the end of its set-aside keeps its place in line, and no slot', async (t) => {
+  const r = await resumed(t);
+  const owner = () => ownersOf([r.store.sessions.get(r.id)!], [r.w])[r.id]!;
+  const place = owner().slotWait;
+  assert.ok(place && Date.parse(place) < r.cleared);
+  r.go();
+  r.sessions.requeueRefused(r.id, { uuid: 'u', text: r.sent[0], from: 'system' }, 'an exclusive bench hold on pc');
+  for (const min of [5, 15, 60]) {
+    r.tick(min);
+    const o = owner();
+    assert.equal(o.slotWait, place, `after ${min} more minutes`);
+    assert.ok(Date.parse(o.slotGranted!) <= r.cleared, 'the set-aside is not prolonged');
+  }
+  assert.equal(slotWaitsOf([r.w], Date.parse(r.at())).length, 0, 'no slot is kept for it');
+  r.o.sweepResumes(() => false);
+  assert.equal(owner().slotWait, undefined, 'its resume was taken: it asks for itself now');
 });
 
 test('w11593: the message waits until the computer has the set-aside on file, and no longer than 3 minutes', async (t) => {

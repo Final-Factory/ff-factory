@@ -130,6 +130,25 @@ export function slotWaitsOf(items: Iterable<WorkItem>, now: number, bySession?: 
 }
 
 /**
+ * w10397: the place of a worker resumed for a slot whose computer keeps refusing its start (an exclusive bench hold, the agent
+ * limit) past the end of its set-aside: no slot is kept for it, but its resume is still on its way, so it has not left the line.
+ * On 2026-12-27 a wait of 65 minutes had begun again behind workers that asked later. `slotGranted` is the set-aside that ran out, by
+ * which a daemon knows that nothing is held back for it; undefined while that one still runs (slotWaitsOf says it) or when none waits.
+ */
+export function resumeOnItsWay(mine: Iterable<WorkItem>, session: string, now: number): { slotWait: string; slotGranted: string } | undefined {
+  let out: { slotWait: string; slotGranted: string } | undefined;
+  for (const w of mine) {
+    if (w.status !== 'active' || w.movedOff?.[session]) continue;
+    const r = w.gateResumes?.find((x) => x.session === session && x.slot);
+    if (!r?.slot) continue;
+    const at = w.slotGrants?.find((g) => g.session === session && g.machine.toLowerCase() === r.slot!.machine.toLowerCase())?.at ?? r.slot.since;
+    if (now - (Date.parse(at) || 0) < SLOT_GRANT_MS) continue;
+    if (!out || Date.parse(r.slot.since) < Date.parse(out.slotWait)) out = { slotWait: r.slot.since, slotGranted: at };
+  }
+  return out;
+}
+
+/**
  * w11593: the workers `machine` keeps a slot for by another portal's word: two portals can share a computer, and each knows only
  * its own requests. `known`: this portal's own worker, whose request says better than the report whether its set-aside stands.
  */

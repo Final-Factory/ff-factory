@@ -1581,6 +1581,34 @@ export class LowCopies {
    * cannot be made again: the caller does not run it.
    */
   check(copy: string): string | undefined {
+    return this.drive(this.checkSteps(copy));
+  }
+
+  /**
+   * w10397: check, with its reads and programs off the daemon's event loop: a sandbox agent's start held it for 6.9 s and 5.3 s
+   * (LothDesktop, 2026-12-26 and 2026-12-27). `stillThe` tells the start itself whether the copy is the one checked.
+   */
+  async checkAsync(copy: string): Promise<{ path: string; key: string } | undefined> {
+    const ok = await this.driveAsync(this.checkSteps(copy, true));
+    const key = ok && this.checkedKey.get(ok);
+    return ok && key ? { path: ok, key } : undefined;
+  }
+
+  /** Whether a copy checkAsync passed moments ago is still that file, unwritten (statKey), of a source unchanged. */
+  stillThe(c: { path: string; key: string }): boolean {
+    const source = this.copies.get(c.path)?.source;
+    try {
+      return !!source && !this.folderOpen && statKey(c.path) === c.key && this.sources.get(source)?.key === statKey(source);
+    } catch {
+      return false;
+    }
+  }
+
+  /** What checkAsync's copies showed before their bytes were read: a write during or after the read shows as another key. */
+  private readonly checkedKey = new Map<string, string>();
+
+  private *checkSteps(copy: string, note = false): Generator<Step, string | undefined, Ran> {
+    if (note) this.checkedKey.delete(copy);
     const c = this.copies.get(copy);
     if (!c) return undefined;
     try {
@@ -1588,12 +1616,17 @@ export class LowCopies {
       // BEAST). Its stat is no proof: a worker that could write it can put its times back after a same-size rewrite.
       if (this.folderOpen) this.sweep(path.dirname(copy));
       const sourceSame = this.sources.get(c.source)?.key === statKey(c.source);
-      if (sourceSame && this.hash(copy) === this.drive(this.sourceHash(c.source))) return copy;
+      const key = note ? statKey(copy) : '';
+      if (sourceSame && (yield { file: 'hash', path: copy }).stdout === (yield* this.sourceHash(c.source))) {
+        if (note) this.checkedKey.set(copy, key);
+        return copy;
+      }
       if (sourceSame) this.say(`worker integrity: WARNING: the Low copy ${copy} was changed since it was made from ${c.source}; made again before this run (w5838)`);
     } catch (e) {
       this.say(`worker integrity: WARNING: the Low copy ${copy} could not be checked (${(e as Error).message}); made again before this run (w5838)`);
     }
-    return this.make(c.source);
+    // One made again has no key: the start checks it itself.
+    return yield* this.makeSteps(c.source);
   }
 
 }

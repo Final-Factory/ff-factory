@@ -90,6 +90,26 @@ test('w10397: a worker whose set-aside ran out before it could start keeps its p
   assert.equal(readSlotState(root).waiters?.[0].session, 'bbbb2222');
 });
 
+test('w10397: a worker whose start is refused for two hours keeps its place, and holds back nobody meanwhile', (t) => {
+  const { root, base, as, take, keep, since, free, working } = line(t);
+  keep('ff', { bbbb2222: asleep() }, 60);
+  const late = { bbbb2222: { ...own('active'), slotWait: iso(1), slotGranted: iso(61) } };
+  keepSetAsides(base, 'ff', late, NOW + 61 * MIN);
+  const facts = { owners: { ...working, ...late } };
+  for (let m = 61; m <= 180; m += 2) {
+    keep('ff', late, m);
+    age(root, 'slot1', NOW + m * MIN); // its holder still builds
+    sweepSlots(as('', m, facts));
+  }
+  assert.equal(readSleepers(base, NOW + 180 * MIN).bbbb2222.asleep, false);
+  assert.equal(since('bbbb2222'), iso(1));
+  free(181);
+  assert.equal(take('cccc3333', 182, facts), 0, 'the free slot goes to one that can start');
+  assert.equal(take('bbbb2222', 183, { ...facts, live: ['bbbb2222', 'cccc3333'] }), 4);
+  assert.equal(readSlotState(root).waiters?.[0].session, 'bbbb2222');
+  assert.equal(since('bbbb2222'), iso(1));
+});
+
 test('w10397: a sleeper that finished or waits for something else leaves the line at once', (t) => {
   const { root, base, as, keep, since, working } = line(t);
   keep('ff', { bbbb2222: asleep() }, 60);
@@ -133,21 +153,24 @@ test('w10397: each daemon writes its own sleepers, the oldest time stands, and o
   assert.deepEqual(on(60 + 25 * 60), {}, 'a daemon gone for a day');
 });
 
-test('w10397: a daemon puts its portal\'s sleepers on file only while linked, and none that got its slot', (t) => {
+test('w10397: a daemon puts its portal\'s sleepers on file only while linked, and none that got its slot', async (t) => {
   const { root } = world(t);
   const app = path.join(root, 'app');
   fs.mkdirSync(app);
   const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w10397-box', token: 't', repoPath: path.join(root, 'repo'), appDir: app, root, tempDir: path.join(root, 'tmp'), claude: 'definitely-not-a-claude' } as never, undefined, undefined, undefined, undefined as never);
-  const inner = d as unknown as { onMessage(m: unknown): void; ws: unknown; welcomed: boolean };
-  const say = () => inner.onMessage({ type: 'resumable', ids: [], owners: { bbbb2222: asleep(-5) } });
+  const inner = d as unknown as { slotWordWriting?: Promise<void>; onMessage(m: unknown): void; ws: unknown; welcomed: boolean };
+  const say = async () => {
+    inner.onMessage({ type: 'resumable', ids: [], owners: { bbbb2222: asleep(-5) } });
+    await inner.slotWordWriting; // off the loop
+  };
   const on = () => Object.keys(readSleepers(slotsBase(root), Date.now()));
-  say();
+  await say();
   assert.deepEqual(on(), []);
   Object.assign(inner, { ws: { readyState: WebSocket.OPEN, send: () => undefined }, welcomed: true });
-  say();
+  await say();
   assert.deepEqual(on(), ['bbbb2222']);
   fs.mkdirSync(slotsBase(root), { recursive: true });
   fs.writeFileSync(path.join(slotsBase(root), 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1', holder: 'bbbb2222', takenAt: iso(-1) }] }));
-  say();
+  await say();
   assert.deepEqual(on(), []);
 });
