@@ -95,7 +95,8 @@ an unsafe one. These forms pass. Each is judged as the shell will run it, and th
 | Work left in an FFU slot you released (`server/ffuSlotGitGuard.ts`, `machine/ffuSlotHooks`) | `git -C <slot> format-patch --stdout <base>..<sha> > <file>`; `git -C <slot> push origin <full sha>:refs/heads/rescue/ffu-slot/<name>-<session>` as the whole command (or after `cd <slot> &&`) while no session holds the slot | the push while a session holds it, any other write, `--force`, `--no-verify`, a rescue branch that already stands |
 
 **Counting refusals.** `sandboxGuard` logs `w11653 guard refusal [<kind>] session <id>`, never the command, which may hold a
-secret. Kinds: `gh-api-variable`, `pr-edit-variable`, `ffu-dir`, `process-end`, `rescue-delete`, `released-slot`,
+secret. The line reaches that computer's `daemon.log` and the portal's journal (the `junctionRm` signal,
+`SIGNAL_LINE_PREFIXES` in `server/junctionRmWarn.ts`, w11672). Kinds: `gh-api-variable`, `pr-edit-variable`, `ffu-dir`, `process-end`, `rescue-delete`, `released-slot`,
 `daemon-read`. A Mac's `ps` is refused by the fence, not the guard, so it is not counted
 ([worker-fence.md](worker-fence.md#setuid-programs-ps-top-w5397)).
 

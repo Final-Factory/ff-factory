@@ -1172,7 +1172,7 @@ export interface DataGuardConfig {
   gzipIdleHours: number;
   /** How often the guard runs, in minutes (default 60). */
   everyMinutes: number;
-  /** false: it deletes no chat at all, and goes on compressing and telling (default true, w11603). */
+  /** false: it deletes no chat at all, and goes on compressing and telling (the default, w11647). */
   deleteChats: boolean;
   /** Days after the last step of a project's move to its own portal in which it deletes nothing (default 14, 0: no pause). */
   movePauseDays: number;

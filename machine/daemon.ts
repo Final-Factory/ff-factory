@@ -89,8 +89,9 @@ import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
 import { SelfUpdater, readJson as readJsonFile, type PublishedOrigin } from './selfUpdate.ts';
 import { installSshOf } from './installSsh.ts';
 import { PortalPin, hostOf, onPortalRedirect, pinnedHosts } from './portalPin.ts';
+import { Delivery } from './delivery.ts';
 import { LEFT_HOSTS, LeftHosts } from './leftHosts.ts';
-import { HOST_WATCH, HostWatch, endHostTree, folderLastWrite, hostIdentity, lingeringRefusal, realHostProcs, removeHostDir, type HostProcs, type LingeringHost } from './hostWatch.ts';
+import { HOST_WATCH, HostWatch, endHostTree, folderLastWrite, hostIdentity, lingeringRefusal, realHostProcs, removeHostDir, trimOutbox, unsentBytes, type HostProcs, type LingeringHost } from './hostWatch.ts';
 /** The exit code of a daemon that ends for a newer one of its machine: its supervisor stops instead of starting it again. */
 export const DAEMON_YIELD_EXIT = 75;
 import { MachineGuard, realGuardEffects, runnerRestartScript, type MachineGuardEffects, type MachineGuardSettings } from './hostGuard.ts';
@@ -1349,7 +1350,9 @@ export class Daemon {
   /** The processes running now (the pool's cached listing). */
   private readonly procs: () => Promise<{ pid: number; ppid: number; cmd: string }[]>;
   private readonly events = new EventEmitter();
-  private readonly outbox: string[] = [];
+  private outbox: string[] = [];
+  /** w11647: which transcript lines the portal has on its disk. */
+  private readonly delivery = new Delivery((n) => this.send({ type: 'mark', n }));
   /** Tool calls to the portal; the ones that set a request's wait are held across an outage (w2422, machine/portalCalls.ts). */
   private readonly calls = new PortalCalls({
     open: () => this.ws?.readyState === WebSocket.OPEN,
@@ -1901,7 +1904,10 @@ export class Daemon {
     this.quietSince ??= Date.now();
     // The pool's own look every 30 s begins no new wait.
     if (this.pool.inFlight()) return false;
-    if (this.welcomed && this.ws?.readyState === WebSocket.OPEN && !this.outbox.length && !this.ws.bufferedAmount) return true;
+    if (this.welcomed && this.ws?.readyState === WebSocket.OPEN && !this.outbox.length && !this.ws.bufferedAmount) {
+      if (!this.delivery.waiting) return true;
+      this.delivery.ask(); // w11647: its last words are not known to be there yet
+    }
     if (Date.now() - this.quietSince < LEAVE_OUTBOX_MS) return false;
     log(`shared root: this project's portal has been away for ${Math.round(LEAVE_OUTBOX_MS / 60_000)} min: it leaves with ${this.outbox.length} messages not delivered`);
     return true;
@@ -2910,6 +2916,7 @@ export class Daemon {
       owns: (root) => !machineReal || owners.mine(root, 'bench runners'),
       // w5916: a listener the load gate or a hold suspended stays the gate's: a turn's end never continues it
       othersPaused: () => new Set(this.loadGate.state().suspended.map((p) => p.pid)),
+      takeOver: (pid, root) => this.loadGate.takeOver(pid, root),
       // w9960: a CI job that starts inside the turn marks its ticket, which bench_queue.py timed warns its holder of
       flag: (ticket, mark) => (machineReal && cfg.root ? writeCiStarted(cfg.root, ticket, mark) : 'not a real daemon'),
       read: () => (runnerStateRoot ? readRunnersFile(runnerStateRoot) : undefined),
@@ -3039,6 +3046,9 @@ export class Daemon {
       // w9551: the runners the ci_runners setting scaled down drain like a hold's
       scaledOff: (root) => !!this.ciRunnerScale?.scaledOff(root),
       scaledAny: () => !!this.ciRunnerScale?.scaledAny(),
+      // w11667: after a restart, not before the runners are found: until then none of them reads as scaled down
+      scaleReady: async () => (await this.ciRunnerScale?.ready()) ?? true,
+      scalePlanned: () => !this.ciRunnerScale || !!this.ciRunnerScale.plan(),
       ...(winStart
         ? {
             start: async (root: string) => {
@@ -6226,6 +6236,7 @@ export class Daemon {
         lastWrite: folderLastWrite,
         // A gone host's caps lines outlast its folder, in daemon.log (w5768).
         removeDir: (dir) => (keepCapsLines(dir, (line) => log(line)), removeHostDir(dir)),
+        unsent: unsentBytes,
         lingering: (l, on) => this.setLingering(l, on),
         log: (line) => log(line),
         event: (text, sandbox) => this.send({ type: 'sandbox_event', text, ...(sandbox ? { sandbox } : {}) }),
@@ -6603,6 +6614,7 @@ export class Daemon {
     };
     ws.on('open', () => {
       opened = true;
+      this.outbox = this.delivery.linkDown().concat(this.outbox);
       this.attempt = 0;
       this.dials = 0;
       this.downSince = 0;
@@ -6655,6 +6667,7 @@ export class Daemon {
       this.ws = undefined;
       this.selfUpdate.linkDown();
       this.calls.linkDown();
+      this.outbox = this.delivery.linkDown().concat(this.outbox);
       if (this.stopped) return;
       // Sleep, wake, a network change or a portal restart: try again, forever. For the first two minutes
       // every ~2 s (a portal restart takes 20-60 s), then back off to 30 s.
@@ -6738,6 +6751,7 @@ export class Daemon {
       return;
     }
     ws.ping();
+    this.delivery.ask();
   }
 
   /** The machine config report last sent (w7038), so a resend goes only when it changes. */
@@ -6943,17 +6957,30 @@ export class Daemon {
   /** Session records and transcript events are queued while disconnected, so a short outage loses nothing. */
   private out(msg: FromDaemon) {
     const data = JSON.stringify(msg);
+    this.delivery.made(data);
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.flush();
       this.ws.send(data);
+      this.delivery.wrote(data);
     } else if (msg.type !== 'delta') {
       this.outbox.push(data);
-      if (this.outbox.length > 20_000) this.outbox.splice(0, this.outbox.length - 20_000);
+      trimOutbox(this.outbox);
     }
   }
 
   private flush() {
-    while (this.outbox.length && this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.outbox.shift()!);
+    const waited = this.outbox.length > 0;
+    // by index and cut once: taking each from the front of a long queue held the loop for seconds (w11647)
+    let i = 0;
+    try {
+      for (; i < this.outbox.length && this.ws?.readyState === WebSocket.OPEN; i++) {
+        this.ws.send(this.outbox[i]);
+        this.delivery.wrote(this.outbox[i]);
+      }
+    } finally {
+      if (i) this.outbox = this.outbox.slice(i);
+    }
+    if (waited) this.delivery.ask();
   }
 
   /**
@@ -11297,6 +11324,8 @@ export class Daemon {
     const s = new HostedSession(info, seq, {
       root: this.hostsRoot,
       out: (m) => this.out(m),
+      delivery: this.delivery,
+      replaced: () => (this.hostSessions.get(info.id) ?? s) !== s,
       events: this.events,
       handlers: () => this.handlers(info.id),
       spec: (look) => this.runSpec(info, holder.e!.spec!, look),
@@ -11459,7 +11488,7 @@ export class Daemon {
       }
       // Never got going (no record yet): nothing it did can be lost. One whose process still runs, or a folder Windows
       // still holds, is the host watch's (w799); a failure here never keeps the other hosts from being taken back.
-      if (!h.record || !pidAlive(h.record.pid)) {
+      if ((!h.record || !pidAlive(h.record.pid)) && !unsentBytes(h.dir)) {
         try {
           fs.rmSync(h.dir, { recursive: true, force: true });
         } catch (e) {
@@ -12386,7 +12415,11 @@ export class Daemon {
         this.writeSharedRootFacts();
         this.writeCleanupFacts();
         return;
+      case 'marked':
+        this.delivery.confirm(msg.n, msg.not);
+        return;
       case 'welcome': {
+        this.delivery.welcomed(msg.marks === true);
         this.timedSent = msg.timedSent && new Set(msg.timedSent);
         // The machine's agent cap (w536; a portal before it sent the old main-clone max_agents here).
         this.maxSessions = msg.maxSessions;

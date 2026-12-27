@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { denyRules, ownTempDelete } from './ownTempDelete.ts';
 import { sandboxGuard } from './guard.ts';
+import { junctionRmSignalLine } from './junctionRmWarn.ts';
 
 const slash = (p: string) => p.replace(/\\/g, '/');
 const root = slash(fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'w11186-'))));
@@ -176,7 +177,11 @@ test('w11186: through the whole guard: rewritten, refused with a reason, or left
   };
   const rules = { denyRules: () => RULES };
   if (process.platform !== 'win32') {
-    const ran = await call('rm -rf "$TMPDIR/ffc"', rules);
+    const lines: string[] = [];
+    const ran = await call('rm -rf "$TMPDIR/ffc"', { ...rules, log: (l: string) => lines.push(l) });
+    // w11672: the guard's line for it is one the host's signal keeps.
+    assert.deepEqual(lines, ["w11186 own temp delete let past the owner's rule: session=aaaa1111 sandbox=agent1"]);
+    assert.equal(junctionRmSignalLine({ line: lines[0] }), lines[0]);
     assert.deepEqual(ran?.updatedInput, { command: del(tmp, ['ffc']), timeout: 5 });
     assert.equal(ran?.permissionDecision, undefined);
   }

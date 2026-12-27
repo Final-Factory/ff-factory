@@ -346,6 +346,7 @@ const LIGHT_CHILD_DOES: Record<ToDaemon['type'], boolean> = {
   usage_config: true,
   usage_now: true,
   voice_warm: true,
+  marked: true,
   welcome: true,
   bench_revoke: false,
   ci_runner_plan: false,

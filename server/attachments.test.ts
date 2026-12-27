@@ -177,33 +177,38 @@ test('copy into an Inbox: <folder>/Inbox/<id>-<name>, byte for byte, never seen 
   await assert.rejects(prepareInbox(repo, { id: '../../evil', name: 'x' }), /not an attachment id/);
 });
 
-test('retention: unused past retentionDays goes, with its stored file unless another record shares it; old unfinished uploads go', async (t) => {
+test('w11647: the store itself deletes only unnamed files and old unfinished uploads; expire takes every record of one file or none', async (t) => {
   const { dir, store, clock } = setup(t, { retentionDays: 30 });
   const shared = randomBytes(1000);
-  const old = await upload(store, 'old.zip', randomBytes(1000));
-  const oldShared = await upload(store, 'a.log', shared);
+  const a = await upload(store, 'a.log', shared);
   const { uploadId } = store.begin({ name: 'never-finished.zip', size: 10 });
-  clock.now += 20 * DAY;
-  const fresh = await upload(store, 'b.log', shared);
-  store.touch([oldShared.id]);
-  clock.now += 15 * DAY;
-  // An unfinished upload is aged by its file's mtime, against the store's clock (aging it from the real clock made this
-  // test fail once the real date passed the fake one, 2026-11-07, w3305).
+  const b = await upload(store, 'b.log', shared);
+  clock.now += 400 * DAY;
+  // An unfinished upload is aged by its file's mtime, against the store's clock (w3305).
   const partial = path.join(dir, 'data', 'attachments', 'partial', uploadId);
   const longAgo = new Date(clock.now - 2 * DAY);
   fs.utimesSync(partial, longAgo, longAgo);
   fs.utimesSync(`${partial}.json`, longAgo, longAgo);
-  const r = store.prune();
-  assert.deepEqual(r, { records: 1, blobs: 1, partials: 1 });
-  assert.equal(store.get(old.id), undefined);
-  assert.equal(fs.existsSync(store.blobPath(old.sha256)), false);
-  assert.ok(store.get(oldShared.id), 'touched 15 days ago: kept');
-  assert.ok(store.get(fresh.id));
-  assert.equal(fs.existsSync(store.pathOf(fresh)), true);
+  const stray = store.blobPath('ab'.repeat(32));
+  fs.mkdirSync(path.dirname(stray), { recursive: true });
+  fs.writeFileSync(stray, 'x');
+  fs.utimesSync(stray, longAgo, longAgo);
+  assert.deepEqual(store.prune(), { records: 0, blobs: 1, partials: 1 }, 'no record goes by age');
   assert.throws(() => store.status(uploadId), /no such upload/);
-  clock.now += 31 * DAY;
-  assert.deepEqual(store.prune(), { records: 2, blobs: 1, partials: 0 });
-  assert.equal(store.usage().files, 0);
+
+  const gone = { at: '2027-11-06T10:00:00.000Z', days: 30 };
+  assert.equal(await store.expire([a.id], () => true, gone), false, 'another record has the same file');
+  assert.equal(await store.expire([a.id, b.id], (rs) => rs.every((r) => r.id === a.id), gone), false, 'one of them is still used');
+  assert.ok(store.get(a.id) && store.get(b.id) && fs.existsSync(store.blobPath(a.sha256)));
+  assert.throws(() => store.resolve(['att_k2m9x0q7p3a1']), (e: AttachmentError) => e.status === 404);
+
+  assert.equal(await store.expire([a.id, b.id], () => true, gone), true);
+  assert.equal(fs.existsSync(store.blobPath(a.sha256)), false);
+  const again = new AttachmentStore(path.join(dir, 'data'), () => ({}), () => clock.now);
+  for (const s of [store, again]) assert.throws(() => s.resolve([b.id]), (e: AttachmentError) => e.status === 410 && e.message.includes('[attachment removed: b.log, 6 Nov 2027, unused for 30 days]'));
+  // Sent again: a new attachment, and the old link still says what happened.
+  const c = await upload(store, 'a.log', shared);
+  assert.ok(store.resolve([c.id]));
 });
 
 test('machines fetch only what they were handed, for a while: GET /machine/attachments/<id> and fetch_attachment', async (t) => {
@@ -358,7 +363,7 @@ test('w4613: a packed game player from a machine has its own cap (3 GiB) and is 
   clock.now += 3 * DAY;
   store.prune();
   assert.equal(store.get(player.id), undefined, 'a player is kept 2 days');
-  assert.ok(store.get(log.id), 'everything else keeps retentionDays');
+  assert.ok(store.get(log.id), 'everything else is the one retention rule\'s (largeFiles.ts)');
 });
 
 test('w4613 (w4622): a packed player an open pair run names is kept however long the run waits; once it closes, retention takes it', async (t) => {
@@ -381,7 +386,7 @@ test('w4613 (w4622): a packed player an open pair run names is kept however long
   work[0].status = 'done';
   store.prune();
   assert.equal(store.get(held.id), undefined, 'once its run closes');
-  assert.throws(() => store.resolve(['att_k2m9x0q7p3a1']), /a packed game player once no open pair run names it/);
+  assert.throws(() => store.resolve(['att_k2m9x0q7p3a1']), /a packed game player is deleted once no open pair run names it/);
 });
 
 test('w9241: attachmentDownloadId extracts ids from portal download paths and ignores other URLs and local paths', () => {
@@ -443,18 +448,33 @@ test('w11175: the timed runs whose results are stored, by the archive name, unti
   await upload(store, 'my-timed-tr_other.tar.gz', Buffer.from('a file'));
   assert.deepEqual(store.timedResults('lothdesktop'), ['tr_71f0a0562c']);
   clock.now += 31 * DAY;
-  store.prune();
+  const same = store.all().filter((r) => r.sha256 === sha(Buffer.from('results'))).map((r) => r.id);
+  assert.equal(await store.expire(same, () => true, { at: new Date(clock.now).toISOString(), days: 30 }), true);
   assert.deepEqual(store.timedResults('lothdesktop'), []);
 });
 
-test('w11545: a record from before the portal was split never goes by age, a later one does', async (t) => {
-  const { store, clock } = setup(t, { retentionDays: 30 });
-  const before = await upload(store, 'save.zip', randomBytes(1000));
-  store.keepBefore = clock.now;
-  clock.now += DAY;
-  const after = await upload(store, 'later.zip', randomBytes(1000));
-  clock.now += 90 * DAY;
-  assert.deepEqual(store.prune(), { records: 1, blobs: 1, partials: 0 });
-  assert.ok(store.get(before.id) && fs.existsSync(store.blobPath(before.sha256)));
-  assert.equal(store.get(after.id), undefined);
+test('w11647: a damaged or missing index.json never costs the files it named, also after the next restart', async (t) => {
+  for (const harm of ['damaged', 'missing'] as const) {
+    const dir = tmpDir('att-lost-', t);
+    const first = new AttachmentStore(dir);
+    const body = randomBytes(50);
+    const { uploadId } = first.begin({ name: 'save.zip', size: body.length, uploadedBy: 'x' } as never);
+    const a = (await first.append(uploadId, 0, Readable.from([body]))).attachment!;
+    const root = path.join(dir, 'attachments');
+    for (const f of fs.readdirSync(root).filter((n) => n.startsWith('index.json'))) fs.rmSync(path.join(root, f));
+    if (harm === 'damaged') fs.writeFileSync(path.join(root, 'index.json'), Buffer.alloc(500));
+    for (let start = 0; start < 2; start++) {
+      const s = new AttachmentStore(dir);
+      s.prune();
+      await s.pruneSoon();
+      assert.ok(fs.existsSync(first.blobPath(a.sha256)), `${harm}, start ${start}`);
+      fs.writeFileSync(path.join(root, 'index.json'), JSON.stringify({ records: [] }));
+    }
+    // A file nobody listed later still goes.
+    const stray = 'ab'.repeat(32);
+    fs.mkdirSync(path.dirname(first.blobPath(stray)), { recursive: true });
+    fs.writeFileSync(first.blobPath(stray), 'x');
+    new AttachmentStore(dir).prune();
+    assert.ok(!fs.existsSync(first.blobPath(stray)));
+  }
 });

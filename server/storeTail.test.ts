@@ -101,3 +101,15 @@ test('w1504: a worker of an open request saved without lastResultAt gets its tra
   assert.equal(again.sessions.get('closed')?.lastResultAt, undefined, 'a closed request\'s worker is left alone');
   assert.equal(again.backfillResultTimes(), 0, 'once');
 });
+
+test('w11647: a request the ledger forgets leaves its workers the day it closed', (t) => {
+  const f = fixture(1);
+  t.after(f.done);
+  for (const id of ['on', 'moved']) f.store.putSession({ id, kind: 'worker', status: 'stopped', title: id, pendingPermissions: [] } as unknown as SessionInfo);
+  const put = (id: string, updatedAt: string) => f.store.putWork({ id, title: id, status: 'merged', sessionIds: ['on', 'gone'], movedOff: { moved: updatedAt }, updatedAt } as unknown as WorkItem);
+  put('w1', '2026-10-02T00:00:00.000Z');
+  put('w2', '2026-10-01T00:00:00.000Z');
+  f.store.dropWork(['w1', 'w2', 'w3']);
+  assert.deepEqual(['on', 'moved'].map((id) => f.store.sessions.get(id)!.requestsClosedAt), ['2026-10-02T00:00:00.000Z', '2026-10-02T00:00:00.000Z']);
+  assert.equal(f.store.work.size, 0);
+});
