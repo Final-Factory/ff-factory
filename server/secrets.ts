@@ -366,18 +366,32 @@ const NO_VAULT = 'the token vault is not loaded on this portal, and every Claude
  * Why a person's pool gave no token (w1078): their tokens do not open, or they have none. Every Claude process runs on a vault
  * token, so the run does not start; it never falls back to another credential.
  */
-function noTokenWhy(person: string | undefined, s: { poolSize?: number; problems: string[] }, what: string, pool?: string): string {
+function noTokenWhy(person: string | undefined, s: { poolSize?: number; problems: string[] }, what: string, pool?: string, pinned?: VaultEntryMeta): string {
   if (!person) return `${what} is for nobody, so it has no vault pool to run on (config vault.unattributed names whose tokens work nobody asked for runs on, docs/vault.md)`;
   if ((s.poolSize ?? 0) > 0) return `${person}'s Claude token pool cannot serve ${what}: ${s.problems.join('; ') || 'none of their tokens opens'}. It never runs on another credential; fix the vault (docs/vault.md) and it starts`;
   // w11685: the setting itself leaves nothing, whatever the vault holds: the way out is the setting, or an account it allows.
   if (excludes(pool)) {
-    const none = pool!.trim().toLowerCase().startsWith('vault:') ? 'the account it pins is not in the vault, or not one they may use' : "the vault has no account of theirs that may serve it, and none shared with everyone. Another person's account that is lent for that person's own work is never used under this setting";
+    const none = pool!.trim().toLowerCase().startsWith('vault:') ? pinWhy(pinned, 'claude') : "the vault has no account of theirs that may serve it, and none shared with everyone. Another person's account that is lent for that person's own work is never used under this setting";
     return `${person}'s Account pool setting is "${poolChoice(poolValue(pool, '')).label}", and it leaves no Claude account for ${what}: ${none}. It starts by itself once ${person} picks another setting or the vault has such an account (docs/vault.md)`;
   }
   return `${person} has no Claude token in the vault, so ${what} cannot start: add one with \`sudo fffctl vault add-claude ${person}\` (docs/vault.md, section 4), or bill ${person}'s work to another person's pool (their Settings, "Account pool", or an owner's orchestrator: set_pool with person "${person}", w13). No Claude account is lent to this project or shared with everyone either: once an account's owner switches this project on under "Your Claude and Google sign-ins in the projects" (the main portal's Vault page), or sets the account to "any run (portal pool)", every member runs on it with no other step (w10805). It never runs on another credential (w1078)`;
 }
 
 /** Whether a setting can rule out every account the vault holds for the person (own accounts first, a pin; w11685). */
+/** The vault entry a pin names, or undefined (another setting, or no such entry). */
+function pinnedEntry(ctx: VaultContext, pool: string | undefined): VaultEntryMeta | undefined {
+  const pin = pool?.trim().toLowerCase().startsWith('vault:') ? pool.trim().slice(6).trim().toLowerCase() : undefined;
+  return pin ? ctx.vault.list?.().find((e) => e.name.toLowerCase() === pin) : undefined;
+}
+
+/** w11735: why a pin gives a run no account of `kind`: the account is of the other kind, gone from the vault, or not theirs to use here. */
+function pinWhy(e: VaultEntryMeta | undefined, kind: 'claude' | 'antigravity'): string {
+  if (!e) return 'the account it pins is not in the vault';
+  if (e.kind !== kind && e.kind === 'antigravity') return 'the account it pins is a Google sign-in, which runs only Gemini';
+  if (e.kind !== kind && e.kind === 'claude') return 'the account it pins is a Claude account, which runs no Gemini';
+  return 'the account it pins may not serve this run (it is off, or not one they may use there)';
+}
+
 const excludes = (pool: string | undefined) => !!pool && isSpecialPool(pool) && poolValue(pool, '') !== PORTAL_POOL;
 
 /** Whose pool a run's words name: the person the setting names, else (the portal pool, own-first, a pin) the run's own person. */
@@ -484,7 +498,7 @@ export function agySessionEnv(person: string | undefined, what: string, ctx: Vau
     // w11685: a pin, or own accounts first, that leaves no Google sign-in: another setting or account cures it, so the message is
     // kept (as for Claude). A pin to a Claude account is no fault of the vault's, so only the other is reported as one.
     if (excludes(pool) && !pool?.toLowerCase().startsWith('vault:')) ctx.onProblem?.(`the vault holds no Google sign-in ${whose.replace(/'s$/, '')} may use for ${what}`);
-    if (excludes(pool)) throw new PoolHeldError(`${person ?? 'its person'}'s Account pool setting is "${poolChoice(poolValue(pool, '')).label}", and it leaves no Google sign-in for ${what}. It starts by itself once an account that setting allows has room, or ${person ?? 'its person'} picks another setting (docs/vault.md)`, undefined, true);
+    if (excludes(pool)) throw new PoolHeldError(`${person ?? 'its person'}'s Account pool setting is "${poolChoice(poolValue(pool, '')).label}", and it leaves no Google sign-in for ${what}${pool!.trim().toLowerCase().startsWith('vault:') ? `: ${pinWhy(pinnedEntry(ctx, pool), 'antigravity')}` : ''}. It starts by itself once an account that setting allows has room, or ${person ?? 'its person'} picks another setting (docs/vault.md)`, undefined, true, undefined, true);
     const why = `${what} runs on the Antigravity CLI (config agentProvider), and the vault holds no Antigravity sign-in of ${whose} or shared with anyone: sign one in on the vault page (docs/vault.md section 16)`;
     ctx.onProblem?.(why);
     throw new PoolHeldError(why);
@@ -609,9 +623,9 @@ export function machineRunEnv(
   // Every token of the pool is over its caps or used up: the run waits for the first to free up (w739); never on another pool.
   const forWhom = other ? ` (${person}'s work runs on ${pool}'s pool: their pool setting, w1717)` : '';
   if (s.claudeHold) throw new PoolHeldError(`${heldWords(pool, person, 'held')}${forWhom}: ${s.claudeHold.why}`, s.claudeHold.next, true, holdOf(s.claudeHold, person));
-  const why = noTokenWhy(poolPerson(pool, person), s, `a ${run.role} run on ${refId(machine)}${other ? ` for ${person}` : ''}`, pool) + (other ? `; ${person}'s pool setting picks ${pool}'s pool (w1717): set it to Portal pool in Settings` : settingNote(pool));
+  const why = noTokenWhy(poolPerson(pool, person), s, `a ${run.role} run on ${refId(machine)}${other ? ` for ${person}` : ''}`, pool, pinnedEntry(ctx, pool)) + (other ? `; ${person}'s pool setting picks ${pool}'s pool (w1717): set it to Portal pool in Settings` : settingNote(pool));
   ctx.onProblem?.(why);
-  throw new PoolHeldError(why, undefined, excludes(pool) && !s.poolSize);
+  throw new PoolHeldError(why, undefined, excludes(pool) && !s.poolSize, undefined, excludes(pool) && !s.poolSize);
 }
 
 /**
@@ -655,9 +669,9 @@ export function poolRunEnv(run: { role: 'orchestrator' | 'ops'; personId: string
     const forWhom = other ? ` (${run.personId}'s work runs on ${pool}'s pool: their pool setting, w1717)` : '';
     throw new PoolHeldError(`${heldWords(pool, run.personId, s.claudeHold.refused ? 'held' : 'used up')}${forWhom}${stop}: ${s.claudeHold.why}`, s.claudeHold.next, true, holdOf(s.claudeHold, run.personId));
   }
-  const why = noTokenWhy(poolPerson(pool, run.personId), s, `${what}${other ? ` for ${run.personId}` : ''}`, pool) + (other ? `; ${run.personId}'s pool setting picks ${pool}'s pool (w1717): set it to Portal pool in Settings` : settingNote(pool));
+  const why = noTokenWhy(poolPerson(pool, run.personId), s, `${what}${other ? ` for ${run.personId}` : ''}`, pool, pinnedEntry(ctx, pool)) + (other ? `; ${run.personId}'s pool setting picks ${pool}'s pool (w1717): set it to Portal pool in Settings` : settingNote(pool));
   ctx.onProblem?.(why);
-  throw new PoolHeldError(why, undefined, excludes(pool) && !s.poolSize);
+  throw new PoolHeldError(why, undefined, excludes(pool) && !s.poolSize, undefined, excludes(pool) && !s.poolSize);
 }
 
 // ---------------------------------------------------------------- the dispatcher's reserve (w739)

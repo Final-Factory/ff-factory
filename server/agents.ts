@@ -5079,6 +5079,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const person = (w ? this.modelPersonFor(w.id, undefined) : undefined) ?? i.ranFor ?? i.requestedBy?.userId;
     let out = fromProvider.workerOut(person, { live: opts?.live, info: i, except: i.id, machine: i.machineId }); // its own one-at-a-time slot is no reason to move it
     let picked: { model: string; engine: ModelEngine } | undefined;
+    // w11735: a model a person named stays when it is their Account pool setting that leaves its provider no account: the worker
+    // waits, and its request says so (settingWait).
+    if (out?.excluded && this.handSet(i, hand)) return undefined;
     if (out) {
       picked = this.pickFallbackModel(fromEngine, person, i.modelList === 'small', { allowHeldTarget: out.cap, machine: i.machineId });
     } else if (person && this.ownFirst(person) && !i.modelPinned && !hand.some((x) => startedAsked(x.log, i.id)) && i.account && isSamePerson(vaultContext()?.vault.accountEntry?.(i.account)?.owner, person)) {
@@ -5106,6 +5109,34 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       ...(i.sdkSessionId ? { fresh: true as const } : {}),
       ...(handOffOpening ? { handOffOpening } : {}),
     };
+  }
+
+  /** w11735: whether `person`'s Account pool setting names accounts (own accounts first, or a pin), so it can leave a provider none. */
+  private settingExcludes(person: string | undefined): boolean {
+    return ['own-first', 'pin'].includes(poolPreferenceOf(this.store.settings.pool, person).mode);
+  }
+
+  /** Whether a person named the model `i` runs on (SessionInfo.modelPinned, or its start line from before w8703). */
+  private handSet(i: SessionInfo, hand: readonly WorkItem[]): boolean {
+    return i.modelPinned === 'asked' || hand.some((x) => startedAsked(x.log, i.id));
+  }
+
+  /**
+   * w11735: what a worker waits for when its person's Account pool setting leaves its provider no account and it was not handed
+   * over (providerFallbackPlan): its model was named by a person, or the other provider has no room. First in the refusal, as
+   * the request's row clips a long one.
+   */
+  private settingWait(i: SessionInfo): string {
+    const from = engineOf(i.model ?? autoWorkerModel(this.cfg));
+    const words = (e: ModelEngine) => (e === 'agy' ? 'Gemini' : 'Claude');
+    if (this.handSet(i, this.orchestrators?.requestsInHand(i.id) ?? [])) return `it stays on ${i.model}, the model a person named for it, and the Account pool setting allows no ${words(from)} account`;
+    const person = this.tokenUserOf(i.id) ?? i.ranFor ?? i.requestedBy?.userId;
+    for (const e of MODEL_ENGINES) {
+      if (e === from) continue;
+      const out = this.providerOf(e)?.workerOut(person, { live: false, machine: i.machineId });
+      if (out) return `the setting allows no ${words(from)} account, and ${words(e)} has no room: ${clip(out.why, 120)}`;
+    }
+    return `the setting allows no ${words(from)} account`;
   }
 
   /** w9491, w9590: the hand-off that opens a worker's new conversation after a cross-provider move. */
@@ -5757,7 +5788,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * used up/refused/capped, or for a worker (`opts.worker`) every one held/retired/reserved/slot-taken so `machineRunEnv`
    * would throw PoolHeldError), else the winning token from `vault.pools` with its `score`, `resetsAt`, and `hasSessionLimit`.
    */
-  claudePool(person: string | undefined, ownPool = false, opts: { worker?: boolean; except?: string; machine?: string } = {}): ModelState {
+  claudePool(person: string | undefined, ownPool = false, opts: { worker?: boolean; except?: string; machine?: string } = {}): ModelState & { none?: true } {
     const ctx = vaultContext();
     if (!ctx || typeof ctx.vault.pools !== 'function') return {}; // no vault (tests, a dry run): nothing to judge, so Claude is not skipped
     if (!person) return { out: 'no pool' };
@@ -5792,7 +5823,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       list = pools.get(poolPref.toLowerCase()) ?? [];
     }
     const poolLabel = poolValue(poolPref, person) === poolPref ? poolWords(poolPref, person) : `${poolPref.toLowerCase()}'s Claude pool`;
-    if (!list.length) return { out: `${poolLabel}: no Claude token` };
+    if (!list.length) return { out: `${poolLabel}: no Claude token`, none: true };
     const avail = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
     if (!avail.length) {
       const allRefused = list.every((t) => t.view.refused);
@@ -5837,7 +5868,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private providerOf(engine: ModelEngine): {
     engine: ModelEngine;
     label: string;
-    workerOut: (person: string | undefined, opts: { live?: boolean; ownPool?: boolean; except?: string; machine?: string; info?: SessionInfo }) => { why: string; cap?: boolean } | undefined;
+    workerOut: (person: string | undefined, opts: { live?: boolean; ownPool?: boolean; except?: string; machine?: string; info?: SessionInfo }) => { why: string; cap?: boolean; excluded?: boolean } | undefined;
     defaultModel: (person: string | undefined, small: boolean) => string;
   } | undefined {
     switch (engine) {
@@ -5860,7 +5891,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
             // w10804: allow idle Claude workers on 5-hour holds (and retired/exhausted/refused pools) to shift to
             // Gemini when Gemini has headroom (pickFallbackModel only moves when another provider has room).
             const st = this.claudePool(person, !!opts.ownPool, { worker: true, except: opts.except, machine: opts.machine });
-            return st.out ? { why: st.out } : undefined;
+            return st.out ? { why: st.out, ...(st.none && this.settingExcludes(person) ? { excluded: true } : {}) } : undefined;
           },
           defaultModel: (_person, small) => {
             if (small) return 'sonnet';
@@ -5891,7 +5922,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
                 const picked = this.cachedPickAgy(ctx, person, poolPref, !!opts.ownPool);
                 // w11685, w11696: a pool setting other than the portal pool that leaves no Google sign-in: no run of this worker can
                 // start there, so it goes on where the setting has an account. On the portal pool it keeps its conversation (w9304).
-                if (!picked && person && poolPreferenceOf(this.store.settings.pool, person).mode !== 'pool') return { why: `Gemini is unavailable (${NO_AGY_SIGN_IN} ${poolWords(poolPref, person)})` };
+                if (!picked && person && poolPreferenceOf(this.store.settings.pool, person).mode !== 'pool') return { why: `Gemini is unavailable (${NO_AGY_SIGN_IN} ${poolWords(poolPref, person)})`, ...(this.settingExcludes(person) ? { excluded: true } : {}) };
                 if (picked) {
                   if (!picked.entry) {
                     return { why: `Gemini is unavailable (${clip(picked.held?.why ?? 'no Google sign-in available', 160)})` };
@@ -10109,16 +10140,36 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     // w8946: a worker started on a Gemini model runs on the Antigravity CLI (docs/agy-runtime.md "One worker on agy").
     const githubUser = this.githubUserOf(info.id);
     const githubPerson = githubUser ?? info.requestedBy?.userId;
-    const run = machineRunEnv(this.cfg, m, { role: 'workers', requestedBy: info.requestedBy, sessionId: info.id, tokenUser: this.tokenUserOf(info.id), githubUser, ...(isGeminiModel(info.model) ? { geminiModel: info.model!.trim().toLowerCase() } : {}) });
+    // A spec is built for every message, also one to a process that runs or is starting, which keeps the mode and the account it started with.
+    const had = this.sessions.sessions.get(info.id);
+    const running = !!had && (had.live || this.machines.isStarting(had) || isMidTurn(info));
+    let run: ReturnType<typeof machineRunEnv>;
+    let liveOnly = false;
+    try {
+      run = machineRunEnv(this.cfg, m, { role: 'workers', requestedBy: info.requestedBy, sessionId: info.id, tokenUser: this.tokenUserOf(info.id), githubUser, ...(isGeminiModel(info.model) ? { geminiModel: info.model!.trim().toLowerCase() } : {}) });
+    } catch (e) {
+      if (!(e instanceof PoolHeldError) || !e.excluded) throw e;
+      // w11735: the setting changed under a running process (mid-turn, or with a background task): the message needs no new
+      // account, so it reaches that process, and the worker is handed over at the next message once it is idle. The spec
+      // carries no account, and its daemon starts nothing from it.
+      if (!running || !this.machines.knowsLiveOnly(m.id)) throw new PoolHeldError(`${this.settingWait(info)}. ${e.message}`, e.next, e.waits, e.hold, true);
+      liveOnly = true;
+      run = { env: {}, login: true, account: info.ranAs ?? 'the account it started on', secretEnv: [] };
+    }
     const publicGit = this.publicGit(githubPerson, info.id);
-    this.launchedAs.set(info.id, run.account);
-    this.launchedFor.set(info.id, run.person);
-    this.launchedGithubFor.set(info.id, githubPerson);
-    this.launchedGitEmail.set(info.id, publicGit.email);
+    if (!liveOnly) {
+      this.launchedAs.set(info.id, run.account);
+      this.launchedFor.set(info.id, run.person);
+      this.launchedGithubFor.set(info.id, githubPerson);
+      this.launchedGitEmail.set(info.id, publicGit.email);
+    } else {
+      // What the portal knew of it, also after the portal restarted (these maps are not kept).
+      if (info.ranAs) this.launchedAs.set(info.id, info.ranAs);
+      this.launchedFor.set(info.id, info.ranFor);
+      this.launchedGithubFor.set(info.id, info.ranGithubFor);
+    }
     const authority = this.githubAuthority(info);
     this.launchedAuthority.set(info.id, authority);
-    // A spec is built for every message, also one to a process that runs or is starting, which keeps the mode it started with.
-    const had = this.sessions.sessions.get(info.id);
     if (!had || !(had.live || this.machines.isStarting(had))) this.launchedGuardErrors.set(info.id, this.cfg.guardErrors ?? 'on');
     const clone = this.mainCloneGrantOf(info, m);
     const cleanup = this.diskCleanupOf(info, m).length > 0;
@@ -10129,6 +10180,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     return {
       cwd: sb.path,
       sandbox: sb.id,
+      ...(liveOnly ? { liveOnly: true as const } : {}),
       // w3328: a disk clean-up request of this machine's: its low-disk gate lets the worker start (an older daemon ignores it).
       ...(cleanup ? { diskCleanup: true } : {}),
       // w5616 (lease stage 3): an ffu request's worker; under ffuSlotLease "start" its daemon takes it an ffu slot before it starts.

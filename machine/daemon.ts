@@ -33,7 +33,7 @@ import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newSt
 import { agentGitBash, agentGitPathDir, agentGitProblem, gitBashPath } from '../server/agentGit.ts';
 import { createRequire } from 'node:module';
 import { CATALOG, buildOptions, githubCredentialEnv, type CatalogTool, type LaunchSpec, type ToolHandler } from '../server/launch.ts';
-import { type LightSweepAsk, MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
+import { type LightSweepAsk, MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, NOT_RUNNING, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
 import { writeFileDurable } from '../server/durable.ts';
 import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts';
 import { LoopTally, StallProfiler } from '../server/stallProfile.ts';
@@ -7638,6 +7638,8 @@ export class Daemon {
       ...(this.ghApp ? { ghApp: true } : {}),
       // Its own git and gh run on a vault token the portal sends (w11633, own_github).
       ownGithub: true,
+      // A message for a running process never starts one (w11735, LaunchSpec.liveOnly).
+      liveOnly: true,
       // It streams a sandbox's running game for a live view (w1398, docs/live-view.md), and says which views run (w1509).
       liveView: true,
       liveIdleClose: true,
@@ -13062,7 +13064,9 @@ export class Daemon {
         // w10894: a live agent with no turn running takes a slot with this message, so it needs a free one too. Only when the portal
         // saw it so as well (msg.info): it keeps the message of such a send, and queues it again on this refusal.
         const wakes = () => !isMidTurn(this.entries.get(id)!.s.info) && !isMidTurn(msg.info);
-        const refusal = () => this.placeMoved(msg.spec) ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal() : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy)) ?? this.runPlace(msg.spec, id);
+        // w11735: a message that may only go to a running process: with none here, it goes back and the portal starts it anew.
+        const gone = () => (msg.spec.liveOnly && !this.entries.get(id)?.s.live ? `${id} ${NOT_RUNNING}` : undefined);
+        const refusal = () => gone() ?? this.placeMoved(msg.spec) ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal() : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy)) ?? this.runPlace(msg.spec, id);
         const deliver = (attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
           try {
             const why = refusal();
@@ -13093,7 +13097,7 @@ export class Daemon {
             if ((msg.fresh || moved) && !e.s.live) delete e.s.info.sdkSessionId;
             if (moved) this.copyRunNotes(moved, msg.spec.cwd);
             this.movedRuns.delete(id);
-            e.spec = msg.spec;
+            if (!msg.spec.liveOnly || !e.spec) e.spec = msg.spec; // w11735: a spec with no account never replaces the one it runs on
             // w7160 (the w7163 review, P2): when this worker was first placed in its sandbox, the move rescue's anchor.
             notePlacement(appDirOfConfig(this.cfg), id, msg.spec.sandbox);
             // The vault's secrets for this run (docs/vault.md): this daemon's log redacts them by value too.
@@ -13116,7 +13120,7 @@ export class Daemon {
             e.s.send(notes ? `${notes}\n\n${text}` : text, msg.from, msg.uuid, msg.images, msg.requestedBy, attachments);
             if (msg.uuid) (e.handed ??= new Map()).set(msg.uuid, now);
           } catch (err) {
-            this.out({ type: 'failed', sessionId: id, error: (err as Error).message });
+            this.out({ type: 'failed', sessionId: id, error: (err as Error).message, ...(msg.spec.liveOnly && msg.uuid ? { uuid: msg.uuid } : {}) });
           }
           this.awake();
         };

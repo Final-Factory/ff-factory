@@ -237,6 +237,11 @@ export interface LaunchSpec {
    */
   secretEnv?: string[];
   /**
+   * w11735: only for a process that runs already: its person's Account pool setting leaves no account of its kind, so `env` holds
+   * none and no process may start from this spec. Sent only to a daemon that says it knows it (hello `liveOnly`).
+   */
+  liveOnly?: true;
+  /**
    * Run on the computer's stored claude.ai login (docs/accounts.md): credentials in the process environment it
    * starts from are dropped (usage.ts AUTH_ENV), so only a token in `env` (a person's own) can override the login.
    */

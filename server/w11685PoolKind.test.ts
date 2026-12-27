@@ -277,3 +277,105 @@ for (const [what, name, hold, free, model] of [
     assert.match(said(env.store, id), /Carry on\./, 'the message itself is delivered');
   });
 }
+
+// w11735: the same setting change while the worker's process is busy, or its model was named by a person.
+const KINDS = [
+  { from: 'Claude', to: 'Google', models: ['opus'], model: 'opus', name: 'agy-ben', next: 'gemini-4-neon', full: (e: Env) => e.setAgy({ weeklyPct: 85, capPct: 80 }) },
+  { from: 'Google', to: 'Claude', models: ['gemini-4-neon'], model: 'gemini-4-neon', name: 'vault-ben-1', next: 'opus', full: (e: Env) => e.setClaude(meter(100, 100), meter(5, 5)) },
+] as const;
+const refusals = (store: Store, id: string) => store.readTranscript(id).filter((e) => (e.kind === 'system' || e.kind === 'error') && /leaves no|allows no/.test(JSON.stringify(e))).map((e) => JSON.stringify(e));
+const handedOver = (env: Env, s: { info: SessionInfo }, id: string, next: string, text: string) => () => s.info.model === next && s.info.status === 'idle' && said(env.store, id).includes(text);
+const row = (env: Env, wid: string) => env.agents.workLive().get(wid)!;
+
+for (const k of KINDS) {
+  test(`w11735: a ${k.from} worker mid-turn when the setting names one ${k.to} account finishes its turn, then goes on there and stays`, async (t) => {
+    const env = await setup(t, { withMachine: true });
+    const { id, s, sdk } = await started(env, 'w110', [...k.models], k.model);
+    env.sessions.send(id, 'Work on. #wait 2', 'orchestrator');
+    await until('mid-turn', () => s.info.status === 'running');
+    pin(env, k.name);
+    env.sessions.send(id, 'Carry on.', 'orchestrator');
+    await until('both messages answered', () => s.info.status === 'idle' && /Carry on\./.test(said(env.store, id)));
+    assert.match(said(env.store, id), /Waited 2 s\./, 'the running turn was not cut off');
+    env.sessions.send(id, 'And the rest.', 'orchestrator');
+    await until('its next turn on the other kind', handedOver(env, s, id, k.next, 'And the rest.'));
+    assert.notEqual(s.info.sdkSessionId, sdk, 'a new conversation');
+    assert.deepEqual(refusals(env.store, id), []);
+    // No bounce: with the old kind allowed again, it keeps its new conversation.
+    const now = s.info.sdkSessionId;
+    env.store.putSettings({ pool: { lothsahn: 'ben' } });
+    env.sessions.send(id, 'One more thing.', 'orchestrator');
+    await until('its turn after the setting went back', () => s.info.status === 'idle' && said(env.store, id).includes('One more thing.'));
+    assert.equal(s.info.model, k.next);
+    assert.equal(s.info.sdkSessionId, now, 'the same conversation');
+  });
+
+  test(`w11735: a ${k.from} worker with a background task when the setting names one ${k.to} account keeps its process, and the message reaches it`, async (t) => {
+    const env = await setup(t, { withMachine: true });
+    const { id, s, sdk } = await started(env, 'w111', [...k.models], k.model);
+    env.sessions.send(id, 'Build it. #bg', 'orchestrator');
+    await until('its background task', () => s.info.status === 'idle' && !!s.info.backgroundTasks);
+    pin(env, k.name);
+    env.sessions.send(id, 'Carry on.', 'orchestrator');
+    await until('the message reaches its process', () => s.info.status === 'idle' && /Carry on\./.test(said(env.store, id)));
+    assert.equal(s.info.model, k.model);
+    assert.equal(s.info.sdkSessionId, sdk, 'the same conversation');
+    assert.deepEqual(refusals(env.store, id), []);
+  });
+
+  test(`w11735: a ${k.from} worker the portal still has mid-turn, whose process is gone, goes on on the ${k.to} account the setting names`, async (t) => {
+    const env = await setup(t, { withMachine: true });
+    const { id, s, sdk } = await started(env, 'w112', [...k.models], k.model);
+    s.stop();
+    await until('stopped', () => !s.live && s.info.status === 'stopped');
+    pin(env, k.name);
+    s.info.status = 'running'; // as after a cut link or a portal restart
+    env.sessions.send(id, 'Carry on.', 'orchestrator');
+    await until('its next turn on the other kind', handedOver(env, s, id, k.next, 'Carry on.'), 20_000);
+    assert.notEqual(s.info.sdkSessionId, sdk, 'a new conversation');
+    assert.deepEqual(refusals(env.store, id), []);
+  });
+
+  test(`w11735: on a daemon that does not know liveOnly, a ${k.from} worker's mid-turn message waits and goes on on the ${k.to} account after the turn`, async (t) => {
+    const env = await setup(t, { withMachine: true });
+    const { id, s } = await started(env, 'w115', [...k.models], k.model);
+    env.machines.knowsLiveOnly = () => false;
+    env.sessions.send(id, 'Work on. #wait 2', 'orchestrator');
+    await until('mid-turn', () => s.info.status === 'running');
+    pin(env, k.name);
+    env.sessions.send(id, 'Carry on.', 'orchestrator');
+    await until('its next turn on the other kind', handedOver(env, s, id, k.next, 'Carry on.'));
+    assert.match(said(env.store, id), /Waited 2 s\./, 'the running turn was not cut off');
+  });
+
+  test(`w11735: a ${k.from} worker whose model a person named waits when the setting names one ${k.to} account, and its request says why`, async (t) => {
+    const env = await setup(t, { withMachine: true });
+    const { id, s } = await started(env, 'w113', [...k.models], k.model);
+    s.info.modelPinned = 'asked';
+    s.stop();
+    await until('stopped', () => !s.live && s.info.status === 'stopped');
+    pin(env, k.name);
+    env.sessions.send(id, 'Carry on.', 'orchestrator');
+    await until('its request says so', () => /it stays on \S+, the model a person named for it/.test(row(env, 'w113').why ?? ''));
+    assert.equal(row(env, 'w113').state, 'blocked');
+    assert.equal(s.info.model, k.model);
+    assert.equal(replies(env.store, id), 1);
+    env.store.putSettings({ pool: { lothsahn: 'ben' } });
+    await until('its turn once the setting allows it', () => s.info.status === 'idle' && replies(env.store, id) === 2);
+    assert.equal(s.info.model, k.model);
+  });
+
+  test(`w11735: with no room on the one ${k.to} account the setting names, a ${k.from} worker's request says what it waits for`, async (t) => {
+    const env = await setup(t, { withMachine: true });
+    const { id, s } = await started(env, 'w114', [...k.models], k.model);
+    s.stop();
+    await until('stopped', () => !s.live && s.info.status === 'stopped');
+    pin(env, k.name);
+    k.full(env);
+    env.sessions.send(id, 'Carry on.', 'orchestrator');
+    await until('its request says so', () => /allows no (Claude|Gemini) account, and (Claude|Gemini) has no room/.test(row(env, 'w114').why ?? ''));
+    assert.equal(row(env, 'w114').state, 'blocked');
+    assert.equal(replies(env.store, id), 1);
+    assert.match(refusals(env.store, id).join('\n'), k.to === 'Google' ? /it pins is a Google sign-in, which runs only Gemini/ : /it pins is a Claude account, which runs no Gemini/);
+  });
+}

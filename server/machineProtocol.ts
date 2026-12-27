@@ -306,6 +306,9 @@ export interface LinkUpdateReport {
 }
 
 /** What the daemon reports of a sandbox; the portal adds purpose and sessionIds (MachineSandbox). */
+/** w11735: a daemon's answer to a message that may only go to a running process (LaunchSpec.liveOnly), when none runs. */
+export const NOT_RUNNING = 'does not run here now, and this message may not start it (w11735)';
+
 export type DaemonSandbox = Omit<MachineSandbox, 'purpose' | 'sessionIds'>;
 
 /**
@@ -707,6 +710,8 @@ export type FromDaemon =
       liveViews?: DaemonLiveView[];
       /** It keeps GitHub App installation tokens for its runs (w1519, `gh_app_tokens`). An older portal ignores it. */
       ghApp?: boolean;
+      /** It starts no process from a spec marked `liveOnly` (w11735, launch.ts): the message then goes back. An older portal ignores it. */
+      liveOnly?: boolean;
       /** Its own git and gh run on a vault token the portal sends (w11633, `own_github`). An older portal ignores it. */
       ownGithub?: boolean;
       /** It compacts an idle agent's conversation on request (w1469, `compact`) and says a compaction's turn end in `signal` `meta`. An older portal ignores it. */
@@ -801,7 +806,7 @@ export type FromDaemon =
    */
   | { type: 'signal'; name: SignalName; sessionId: string; arg?: unknown; meta?: { compaction?: CompactionTrigger }; pos?: SignalPos }
   /** A send the daemon could not carry out (limit, bad spec). `host_start` (w691): no agent host could be started for it. */
-  | { type: 'failed'; sessionId: string; error: string; reason?: 'host_start' }
+  | { type: 'failed'; sessionId: string; error: string; reason?: 'host_start'; uuid?: string }
   /** An MCP tool call to be answered by the portal. */
   // w9813: or one of the GitHub throttle's calls (server/ghThrottleHub.ts GH_RPC_METHODS), or ff-pr merge's clash check
   // (server/staleFiles.ts mergeCheckRpc, w11479 and w11697), which no MCP tool has.

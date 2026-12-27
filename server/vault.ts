@@ -745,12 +745,15 @@ export class PoolHeldError extends Error {
   readonly waits: boolean;
   /** Whose run is held and on which account (w11709), for the row of its request; absent when there is no account to name. */
   readonly hold?: PoolHold;
-  constructor(message: string, next?: string, waits = !!next, hold?: PoolHold) {
+  /** w11735: the person's Account pool setting itself leaves no account of the kind the run needs, whatever room others have. */
+  readonly excluded: boolean;
+  constructor(message: string, next?: string, waits = !!next, hold?: PoolHold, excluded = false) {
     super(message);
     this.name = 'PoolHeldError';
     this.next = next;
     this.waits = waits;
     this.hold = hold;
+    this.excluded = excluded;
   }
 }
 
