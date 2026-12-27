@@ -3956,7 +3956,7 @@ export class Daemon {
           firstSweep: this.ffuFirstSweep(low, guard, !!opts.critical),
           // w9564: dead slot caches pruned right after ownRemove and before the long regular/stale walks (when deadSlotCacheMode is "on").
           deadSlotCaches: this.slotCachesMemo ? () => this.slotCachesMemo!.runGoneNow() : undefined,
-          busyNow: (it) => this.cleanupBusyNow()(it),
+          busyNow: this.cleanupBusyNow(),
           notRemoved: (items) => this.noteNotRemoved(items),
           // w6314: removals inside the shared-lock folders (a player slot nobody holds, a cache seed) are the daemon's writes.
           // w6316 finding 3: only the batch's locked items are marked, each its own path.
