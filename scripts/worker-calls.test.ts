@@ -11,8 +11,19 @@ test('sessionPhases: a call is charged to the phase it ran in; its tools move th
     { usd: 4, tools: [{ name: 'Edit', input: { file_path: 'a' }, id: '4' }, { name: 'Bash', input: { command: 'git push' }, id: '5' }] },
     { usd: 5, tools: [] },
   ]);
-  assert.deepEqual(r, { usd: { research: 3, implement: 3, 'after-push': 9 }, pushes: 2 });
-  assert.equal(phaseText({ usd: r.usd, sessions: 1, pushes: 2, pushesMedian: 2, pushesP90: 2 }), 'research before the first edit $3 (20%), implementing $3 (20%), after the first push $9 (60%); 1 sessions, 2 pushes (a session: median 2, p90 2)');
+  assert.deepEqual(r, { usd: { research: 3, implement: 3, 'after-push': 9, 'other-pr': 0 }, pushes: 2 });
+  assert.equal(phaseText({ usd: r.usd, sessions: 1, pushes: 2, pushesMedian: 2, pushesP90: 2 }), 'research before the first edit $3 (20%), implementing $3 (20%), after the first push $9 (60%), after its merge or on another PR $0 (0%); 1 sessions, 2 pushes (a session: median 2, p90 2)');
+});
+
+test('w11699: sessionPhases charges the calls after a merge, and on another branch, apart', () => {
+  const bash = (id: string, command: string, text?: string) => ({ name: 'Bash', input: { command }, id, ...(text === undefined ? {} : { result: { text, isError: false } }) });
+  const r = sessionPhases([
+    { usd: 1, tools: [bash('1', 'git checkout -b a && git push -u origin a')] },
+    { usd: 2, tools: [bash('2', 'gh pr merge 1 --merge', '')] },
+    { usd: 4, tools: [bash('3', 'git checkout -b b')] },
+    { usd: 8, tools: [] },
+  ]);
+  assert.deepEqual(r.usd, { research: 1, implement: 0, 'after-push': 2, 'other-pr': 12 });
 });
 
 test('requestOf: the brief\'s Request line, an [about] line, else the first request id it names', () => {
