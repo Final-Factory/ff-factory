@@ -1037,6 +1037,18 @@ the page used to show a login form for it, a second sign-in that could not work.
     daemon has a worker of that id (about one pair in four billion); that message fails with words to start a new worker. While
     the project its host is labelled with has not said its list yet, the portal queues the message again. A worker that moved
     to another portal, or is in both (`partKnown`), is no clash.
+  - **Whose login a call has** (w11567, `server/projectRun.ts`): the login of the daemon's own `git` and `gh`, the launcher that starts
+    git inside the worker fence, the fence its file calls go through and the workers' Claude Code folder are one record per project.
+    What a portal's message starts finds that project's record in all it awaits, its timers too; other work finds the process's own,
+    the only one while a daemon has one portal. The daemon writes no login into its own environment once it runs: a light child keeps
+    the project's token in that record and gives it to its git, its `gh`, its agent hosts and its ffu slot runs. Before a second
+    project moves inside, work started outside a message (start-up, timers) must name its project too.
+  - **What an agent host gets of the daemon's environment** (w11567, `machine/hostEnvList.ts`): a list of names (folders, the desktop
+    session, tool caches, git's settings, FF Factory's own), what the project's daemon.json names in `env`, and what the launch gives.
+    `FF_HOST_ENV` (daemon.json `env`) is `warn` when unset: a host still gets everything, and the log says once per name what is on
+    neither (`host environment: …`, never a value). `on` leaves those out for hosts started from then on, `off` looks at nothing.
+    A name the log shows that agents need goes on the list, or in that computer's `env`, before `on`. The daemon's own call token and
+    the computer's logins (`SSH_AUTH_SOCK` among them) are not on it.
   - **A child that hangs as it starts** (w11614) leaves in its log: `connecting to <url>`; `start: the main loop turns` at once,
     after 10 s and after 60 s, written past the log thread; and the freeze watch thread's own `its thread runs` and, a minute
     on, when the main loop last beat. The missing lines name the part that hung. The parent's "said no hello" report quotes

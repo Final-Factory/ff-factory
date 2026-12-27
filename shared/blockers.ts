@@ -34,6 +34,8 @@ export const BLOCKER_STUCK_MS: Record<WorkBlockerKind, number | undefined> = {
   disk: DAY,
   // w10898: a day in line for a build slot is worth a person's look at that computer.
   ffuslot: DAY,
+  // w11690: over the limit is working as asked; Orchestrators.openPrPass releases it, with no count too.
+  openprs: undefined,
 };
 
 /**
@@ -267,6 +269,8 @@ export function blockerName(b: Pick<WorkBlocker, 'kind' | 'ref' | 'on' | 'until'
       return `disk space on ${b.ref ?? 'its machine'}`;
     case 'ffuslot':
       return `an ffu build slot on ${b.ref ?? 'its machine'}`;
+    case 'openprs':
+      return `fewer open pull requests in ${b.ref ?? 'its repository'}`;
   }
 }
 
@@ -417,6 +421,7 @@ export const BLOCKER_KIND_HELP: Record<WorkBlockerKind, string> = {
   worker: "another worker of the same request (w2476; ref: its session id): clears when it says DONE for its part or stops with a final report (no still-open line); FF Factory sets it from a stopped worker's report that waits on it",
   disk: `free disk space (ref: a machine id; w3338): clears ${DISK_RESUME_MARGIN_GB} GB above its warning line; refused if above it`,
   ffuslot: 'an ffu build slot on its worker\'s computer (w10898; ref: the machine id): clears when one is that worker\'s to take, in line order; only the worker sets it (blocked_on ffu_slot)',
+  openprs: 'its repository having fewer open pull requests than placement.openPrLimit (w11690; ref: the repository): clears when there is room for its turn; only FF Factory sets it, on requests no worker has started',
 };
 
 export interface BlockerFacts {
@@ -445,8 +450,8 @@ export interface BlockerFacts {
   online?: (machineId: string) => boolean | undefined;
   /** w2443: whether a machine is paused from its tray app (a pause gate waits for both online and not paused). */
   paused?: (machineId: string) => boolean;
-  /** Whether a Claude account's meters are clear; undefined when unknown. */
-  usageClear?: (account: string) => boolean | undefined;
+  /** Whether work waiting on a Claude account's limit may go on; undefined when unknown. `gate` and `waiter` (the blocked request) say whose work it is (w11701). */
+  usageClear?: (account: string, gate?: WorkBlocker, waiter?: string) => boolean | undefined;
   /** When the nightly lab last posted its results (ms), if ever. */
   nightlyAt?: number;
   /** A pull request's checks: done (none still running, or it merged or closed) and a line saying how. */
@@ -663,7 +668,7 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
     case 'usage': {
       // w1126: whichever comes first, the pool having room again (each usage poll moves it) or the hold's own end (`until`,
       // the pool's first reset when it was blocked): a reading that lags its reset does not keep the work waiting.
-      if (b.ref && f.usageClear?.(b.ref) === true) return { state: 'clear', why: `${b.ref}'s usage meters are clear` };
+      if (b.ref && f.usageClear?.(b.ref, b, waiter) === true) return { state: 'clear', why: `an account it may use has room (it waited on ${b.ref}'s usage limit)` };
       if (b.until && f.now >= Date.parse(b.until)) return { state: 'clear', why: `the hold on ${b.ref ?? 'the account'} ended at ${utc(b.until, f.now)}` };
       return late(`${b.ref ?? 'the account'} is still at its limit${b.until ? ` (until ${utc(b.until, f.now)})` : ''}`);
     }
@@ -774,6 +779,8 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
         return { state: 'clear', why: `${b.ref} is ${waiter}'s own pull request, which nothing merges but its worker (w8060): wait on its CI (ci:${b.ref}) and merge it yourself on green` };
       return late(p?.text ?? `PR ${b.ref} is open`);
     }
+    case 'openprs':
+      return { state: 'open', why: b.what };
     case 'steam': {
       // w2459: clears once enough computers are signed in to different Steam accounts for the pair run (busy or offline
       // ones count: what is left is capacity, and the request goes back to the dispatcher to queue or start).
@@ -1003,6 +1010,8 @@ export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | '
       const t = f.work(self);
       return b.ref && t && onRequest(t, b.ref) ? undefined : `blocker.ref: a worker's session id on ${self} (w2476)`;
     }
+    case 'openprs':
+      return 'FF Factory alone sets an openprs gate (placement.openPrLimit, w11690)';
     case 'ffuslot':
       return b.ref ? undefined : 'blocker.ref: the machine id';
     case 'disk':

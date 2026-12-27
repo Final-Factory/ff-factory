@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import type { LaunchSpec } from '../server/launch.ts';
+import { inProject, projectEnv } from '../server/projectRun.ts';
 import { gitExecFile, gitSpawnSync, setOwnGitEnv, setGitLauncher } from '../server/safeGit.ts';
 import type { SessionHandle } from '../server/sessions.ts';
 import type { FromDaemon, ToDaemon } from '../server/machineProtocol.ts';
@@ -598,9 +599,12 @@ test("a real child's own git keeps the project's token when another run is sent 
   t.after(() => void (was === undefined ? delete process.env.GH_TOKEN : (process.env.GH_TOKEN = was)));
   process.env.GH_TOKEN = NO_GITHUB_TOKEN;
   x.ownGitEnv = true;
-  x.childSpec(specOf({}), 's-1');
-  assert.equal(process.env.GH_TOKEN, NO_GITHUB_TOKEN);
-  x.childSpec(specOf({ env: { GH_TOKEN: 'the-projects' } }), 's-2');
-  x.childSpec(specOf({}), 's-3');
-  assert.equal(process.env.GH_TOKEN, 'the-projects');
+  inProject({}, () => {
+    x.childSpec(specOf({}), 's-1');
+    assert.equal(projectEnv().GH_TOKEN, NO_GITHUB_TOKEN);
+    x.childSpec(specOf({ env: { GH_TOKEN: 'the-projects' } }), 's-2');
+    x.childSpec(specOf({}), 's-3');
+    assert.equal(projectEnv().GH_TOKEN, 'the-projects');
+    assert.equal(process.env.GH_TOKEN, NO_GITHUB_TOKEN, 'the environment every project shares holds no login (w11567)');
+  });
 });

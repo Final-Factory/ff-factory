@@ -16,6 +16,7 @@ import { CLOSED_LATELY, sessionTempDir, type CleanupItem } from './cleanup.ts';
 import { readJsonDurable, writeJsonDurable } from './durable.ts';
 import { INSTALL_LEFTOVER_DEFAULTS } from './installLeftovers.ts';
 import type { ProcPlace } from './procPlaces.ts';
+import { savedInBuildWhy } from './savedInBuild.ts';
 
 const CLOSED_MINUTES = INSTALL_LEFTOVER_DEFAULTS.closedSessionMinutes;
 
@@ -98,7 +99,9 @@ export class HostWorkerTemps {
   /** Why the worker whose temp folder `it` is or lies in keeps it now, or undefined (runCleanup's busyNow). */
   busyNow = async (it: CleanupItem): Promise<string | undefined> => {
     const of = workerFolderOf(it.path, this.roots);
-    if (!of || it.inSession) return undefined;
+    if (!of) return undefined;
+    // A cache goes by its own rule; a file saved in it since the plan keeps it (w11706), as in the daemon's workerBusyNow.
+    if (it.inSession) return savedInBuildWhy(it.movedTo ?? it.path, path.basename(it.path));
     const id = of.id.toLowerCase();
     const waits = () => this.d.notClosed([id], this.gone).get(id) ?? this.closedLately(id);
     // The looks take time: its worker may be back since.

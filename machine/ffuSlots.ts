@@ -39,6 +39,7 @@
  * cargo home another slot builds with. `where` and `list` still run here (they write nothing). docs/ffu-sandboxes.md.
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { projectEnv } from '../server/projectRun.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -4537,7 +4538,7 @@ export function installFfuSlotShim(bin: string, factsFile: string, max: number, 
  */
 export function readFfuSlotsReport(o: { root: string; factsFile: string; max: number; sizes?: ReadonlyMap<string, { bytes: number; at: string }>; log?: (s: string) => void; script?: string }): Promise<FfuSlotsReport | undefined> {
   if (!fs.existsSync(stateFile(o.root))) return Promise.resolve(undefined);
-  const env = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '' };
+  const env = { ...projectEnv(), FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '' };
   const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, 'list', '--json'];
   return new Promise((resolve) => {
     // w6639: started from the spawn thread (its start held BEAST's daemon loop 16.4 s, 2026-11-28 01:08Z).
@@ -4573,7 +4574,7 @@ export function readFfuSlotsReport(o: { root: string; factsFile: string; max: nu
 export const FFU_SLOT_SWEEP_KILL_MS = 0;
 
 export function runFfuSlotSweep(o: { root: string; factsFile: string; max: number; script?: string; timeoutMs?: number; checkoutPin?: CheckoutPinMode; overCount?: boolean }): Promise<{ ok: boolean; out: string }> {
-  const env: NodeJS.ProcessEnv = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '', [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn' };
+  const env: NodeJS.ProcessEnv = { ...projectEnv(), FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '', [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn' };
   // w8105: none of the compile cache's either: the sweep is the daemon's, unfenced, and its stop of a freed slot's server would run
   // FF_SCCACHE, the worker root's tools/ copy a fenced worker may swap (the take that comes next stops one it finds anyway)
   for (const k of Object.keys(env)) if (/^FF_SCCACHE|^FF_COMPILE_CACHE_/i.test(k)) delete env[k];
@@ -4694,7 +4695,7 @@ export const slotOfEnvLines = (out: string) => /^export FFU_SLOT='(slot\d+)'$/m.
  * not kill it (brokeredTake stops asking and gives back what it took).
  */
 export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; scope?: string; argv: string[]; checkoutPin?: CheckoutPinMode; share?: boolean; shareCargo?: boolean; script?: string; timeoutMs?: number; runLimitMs?: number; killTree?: (pid: number) => Promise<void> }): Promise<BrokeredAnswer> {
-  const env: NodeJS.ProcessEnv = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: o.session, [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn', [FFU_SLOT_LEASE_VAR]: 'run' };
+  const env: NodeJS.ProcessEnv = { ...projectEnv(), FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: o.session, [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn', [FFU_SLOT_LEASE_VAR]: 'run' };
   if (o.scope) env.FF_DAEMON_SCOPE = o.scope;
   else delete env.FF_DAEMON_SCOPE;
   // Review w7796 2: the run's own limit (armRunWatchdog), a minute past the daemon's, for when the daemon is gone.

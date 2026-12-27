@@ -14,7 +14,7 @@ const BEN_TOKEN = 'vault-ben-1 …CAAA';
 type Env = Awaited<ReturnType<typeof setupOnMachine>>;
 
 /**
- * Ben's and lothsahn's pools, each serving or held as `serving` says: as the usage gate reads them (index.ts gatePools) and
+ * Ben's and lothsahn's pools, each serving or held as `serving` says: as the usage gate reads them (index.ts gateFacts) and
  * as the vault answers a run (a held pool's run waits: machineRunEnv throws PoolHeldError). `asked` is the pool of each run
  * the vault gave a token to. Lothsahn's work starts on ben's pool, his setting on the morning of 2026-12-06.
  */

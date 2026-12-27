@@ -3585,6 +3585,9 @@ LothDesktop and Beast, not just when BEAST is full").
     - **A timed run's pause is left to it.** A listener the bench paused (w3112) counts as stopped and is not touched; a turn's
       end never continues one the hold suspended. Tests: `server/w5916RunnerHold.test.ts`; the real suspend, crash and lift on
       a fake `Runner.Listener.exe`: the PR's evidence.
+- **A repository may have a limit on its open pull requests** (w11690): `placement.openPrLimit` (25 for
+  `Final-Factory/ffu`, none for others) holds unstarted requests while the repository is at it
+  ([orchestrators.md](orchestrators.md#the-open-pull-request-limit)).
 - **A computer can be reserved for higher work** (w1643, lothsahn, 2026-10-20: "Instead of a single setting, let's make
   the setting the minimum priority work that can go to a machine. If normal (all work), if high, high and urgent, if
   urgent, urgent only"). `placement.minPriority`, set with `set_app_config` and kept across restarts, names each computer's

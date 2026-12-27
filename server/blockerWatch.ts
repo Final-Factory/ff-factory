@@ -113,7 +113,7 @@ const ownMerge = (g: { kind: string; mergeOnGreen?: { head: string; merging?: { 
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerMoving' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'mergeBegun' | 'sweepKeptCheckIns' | 'noteSlotPause' | 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork' | 'recordCiCancel' | 'noteOnWork' | 'branchInUse'>>;
+    Partial<Pick<Orchestrators, 'mergeBegun' | 'sweepKeptCheckIns' | 'noteSlotPause' | 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'openPrPass' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork' | 'recordCiCancel' | 'noteOnWork' | 'branchInUse'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -134,8 +134,8 @@ export interface BlockerWatchDeps {
   paused?: (machineId: string) => boolean;
   /** w10890: why a worker cannot run now (its computer on hold, paused or offline), or undefined. */
   workerAway?: (sessionId: string) => string | undefined;
-  /** Whether a Claude account's meters are clear (by its email or label); undefined when unknown. */
-  usageClear?: (account: string) => boolean | undefined;
+  /** Whether request `waiter`, blocked by `gate` on a Claude account's limit (its email or label), may go on; undefined when unknown (w11701). */
+  usageClear?: BlockerFacts['usageClear'];
   /** w10898: whether an ffu build slot on a machine is this worker's to take now (server/ffuSlotWait.ts slotTurn). */
   ffuSlot?: BlockerFacts['ffuSlot'];
   /** w3338: a machine's sandbox volume, its free bytes and its warning line (Machines.diskRoom); undefined when unknown. */
@@ -636,6 +636,13 @@ export class BlockerWatch {
       // w9702: the CI queue holds back and admits PR gate runs, after the holds (a hold pauses it).
       this.phase = 'ciQueue';
       await this.d.ciQueue?.tick().catch((e: Error) => console.log(`ci queue: ${e.message}`));
+      // w11690: requests over their repository's open pull request limit are held, and those whose turn it is start.
+      this.phase = 'openPrs';
+      try {
+        for (const [id, why] of this.d.orchestrators.openPrPass?.() ?? []) did.set(id, why);
+      } catch (e) {
+        console.warn(`open pull request limit: ${e instanceof Error ? e.stack ?? e.message : String(e)}`);
+      }
       this.phase = 'blockedReads';
       const scaleMode = ciQueueScaleMode(this.d.scaleMode?.());
       // w10758: PRs whose in-progress gate run just disappeared from unfinishedRuns get their cache invalidated

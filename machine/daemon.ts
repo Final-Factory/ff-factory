@@ -100,6 +100,7 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { type GitRun, isLightId, LightFolders, looseFiles, scanRepos, unsavedWork } from './lightFolders.ts';
 import { absent, lookBegins, unsavedFiles } from './closedTempUnsaved.ts';
+import { savedInBuildWhy } from '../server/savedInBuild.ts';
 import { WorkerFilesLook, folderUserOf } from './workerFilesLook.ts';
 import { DeleteLog, lastCommits } from './deleteLog.ts';
 import { DeleteJournal } from '../server/cleanupJournal.ts';
@@ -112,6 +113,7 @@ import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
 import { CloneLedger } from './cloneLedger.ts';
+import { RemovedWorkers } from './removedWorkers.ts';
 import { ShutRounds, openShut, settleShut, shutHelper, unlockDoomed, type ShutFoldersDeps } from './shutFolders.ts';
 import { renameAway, type Unlock } from '../server/renameAway.ts';
 import { closedPackStore, closedTempPackMode, closedTempPackModeLine, packClosedTemp, packStore, type PackMemo } from './closedTempPack.ts';
@@ -307,6 +309,7 @@ import { trayView } from './pauseRules.ts';
 import { TrayHost, trayInstance } from './tray.ts';
 import { FirefoxCloser, closeFirefox, firefoxFile, winFirefoxDeps } from './firefox.ts';
 import { ownGithub, useVaultGithub } from './vaultGithub.ts';
+import { claudeDirNow, inProject, projectNow, setProjectToken } from '../server/projectRun.ts';
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
 import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
@@ -326,7 +329,7 @@ import { noFollowDelete } from './noFollowDelete.ts';
 import { holdDir, makeLabelledDir } from './uvDirWin.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { PINNED_RUST } from '../server/rustPin.ts';
-import { ANOTHER_PROJECT, DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, withStandardDiskLines, type AttachmentRef, type BenchPriority, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
+import { ANOTHER_PROJECT, DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, withStandardDiskLines, type AttachmentRef, type BenchPriority, type ClosedPacks, type FfuSlotsReport, type CompactionTrigger, type HostHealth, type HostStats, type NoTimedRuns, type TimedAskMark, type PersonPlayReport, type SandboxPoolSettings, type SessionInfo, type TranscriptEvent } from '../shared/types.ts';
 import { isMainModule } from './isMain.ts';
 import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
@@ -4082,6 +4085,7 @@ export class Daemon {
         }).finally(() => (this.dryPass = false));
       },
       // w1755: on Windows only the install drive is measured (biggestConsumers' root).
+      packs: () => this.closedPacks,
       consumers: () => biggestConsumers(env, [], { root: this.cfg.root }),
       root: () => this.cfg.root,
       staleAt: staleAtOffLoop(appDirOfConfig(cfg), log),
@@ -4895,6 +4899,51 @@ export class Daemon {
   }
 
 
+  /** w11687: the workers this portal removed that may have left a temp folder here, kept over a restart: only packClosedTemp asks. */
+  private removedRecord?: RemovedWorkers;
+  private get removedWorkers(): RemovedWorkers {
+    return (this.removedRecord ??= new RemovedWorkers(path.join(appDirOfConfig(this.cfg), 'removed-workers.json'), (line) => log(`clean-up: ${line} (w11687)`)));
+  }
+  /** The workers whose folder removeSessionTemp is at work on now (lower case). */
+  private readonly removing = new Set<string>();
+
+  /** w11687: whether this portal removed worker `id`, and no portal of this computer knows it now. */
+  private wasRemoved(id: string): boolean {
+    const is = (ids: Iterable<string>) => [...ids].some((x) => x.toLowerCase() === id.toLowerCase());
+    return this.removedWorkers.when(id) !== undefined && !is(this.strangers) && !is(this.partKnown) && !this.rootPeers.view()?.partKnown.has(id.toLowerCase()) && !this.portalKnows(id);
+  }
+
+  /** w11687: closedLongEnough for a worker the portal removed: nothing waits for it at this moment, and it was removed closedSessionMinutes ago. */
+  private removedLongEnough(id: string): boolean {
+    return !this.rootPeers.readForDeleteNow() && this.wasRemoved(id) && !this.removing.has(id.toLowerCase()) && !this.sessionNotClosed(id, true) && !this.heldByPeer(id)
+      && !this.hostSessions.get(id)?.hostRunning && Date.now() - this.removedWorkers.when(id)! >= this.closedMinutes() * 60_000;
+  }
+
+  /**
+   * w11687: what the pack takes beside the closed workers' own folders: those of removed workers, the renamed copies a cut-off delete
+   * left of them, and on Windows closed and removed workers' folders at Git Bash's spelling of the temp root. Workers with nothing
+   * left here go off the record, unless a folder could not be listed.
+   */
+  private async leftToPack(): Promise<{ removed: string[]; cutOff: string[]; strays?: { dirs: string[]; root: string; top: string } }> {
+    const stray = process.platform === 'win32' ? gitBashStrayRoot(agentTempRoot(this.cfg.tempDir)) : undefined;
+    let all = true;
+    const named = async (root: string) => {
+      const names = await fs.promises.readdir(root).catch((e: NodeJS.ErrnoException) => {
+        if (e.code !== 'ENOENT') all = false;
+        return [] as string[];
+      });
+      return names.flatMap((n) => {
+        const id = /^ffa-([\w-]+?)(?:\.ffclean-\d+)*$/i.exec(n)?.[1];
+        return id ? [{ at: path.join(root, n), id, whole: n.length === id.length + 4 }] : [];
+      });
+    };
+    const here = (await Promise.all(this.agentTempRoots().map(named))).flat();
+    const there = stray ? await named(stray) : [];
+    if (all) this.removedWorkers.prune(new Set([...here, ...there].map((x) => x.id.toLowerCase())));
+    const removed = here.filter((x) => this.wasRemoved(x.id));
+    const dirs = there.filter((x) => x.whole && (this.sessionClosed(x.id) || this.wasRemoved(x.id))).map((x) => x.at);
+    return { removed: removed.filter((x) => x.whole).map((x) => x.at), cutOff: removed.filter((x) => !x.whole).map((x) => x.at), ...(stray && dirs.length ? { strays: { dirs, root: stray, top: gitBashStrayTop(stray) } } : {}) };
+  }
 
   /** w11545: why the host watch leaves session `id`'s host and its folder, or undefined when it is this portal's to end. */
   private hostStranger(id: string): string | undefined {
@@ -5064,11 +5113,13 @@ export class Daemon {
    * w11600: the temp folder of a worker the portal removed: erased unlooked at only when its worker said DONE itself and its requests
    * closed (w11194, `erase`), else kept while a repository in it holds work saved nowhere else, while that could not be looked
    * at, or while a program works in it. Files in no repository and files git ignores keep it too, as for every closed worker (w11679).
-   * What is kept then stays until a person looks: the portal no longer knows its worker, so no later pass takes it or packs it.
+   * What is kept then is archived whole by a later pass, 48 h after its last write (machine/closedTempPack.ts, w11687): no other rule
+   * takes it, for the portal no longer knows its worker.
    */
   private async removeSessionTemp(id: string, temp: string, erase: boolean, by: string, waits?: string): Promise<void> {
     const f = { path: temp, whose: id, by };
     const kept = (why: string) => this.deleteLog.kept({ ...f, why });
+    this.removing.add(id.toLowerCase());
     try {
       if (!fs.existsSync(temp)) return;
       if (this.workerTempsKept()) return kept('the clean-up of stale output is on dry-run, which keeps every worker\'s temp folder');
@@ -5093,7 +5144,7 @@ export class Daemon {
         if (unread) unsaved.push('part of it could not be read');
         if (unsaved.length) return kept(`it holds work saved nowhere else (${unsaved.join('; ')})`);
         const files = await unsavedFiles(temp);
-        if (files.why ?? files.unread) return kept(`${files.why ?? files.unread}; no later pass takes it, for the portal no longer knows its worker (w11679)`);
+        if (files.why ?? files.unread) return kept(`${files.why ?? files.unread}; a later pass archives it whole (w11679, w11687)`);
         checked = `nothing unsaved in its ${scan.repos.length + inner.length} git repositories, and no file outside them`;
       }
       // Its place is looked at again: the checks took time (w11566).
@@ -5102,7 +5153,7 @@ export class Daemon {
       // w11194: and so is its worker
       const waitsNow = async () => (await this.rootPeers.readForDelete()) ?? (this.sessionLive(id) ? 'its worker runs again' : this.removalWaits(id));
       let back = await waitsNow();
-      // No later pass asks for this folder again, so another daemon in the middle of its restart gets some time to write (w11679).
+      // Later only the pack asks for this folder again, so another daemon in the middle of its restart gets some time to write (w11679).
       for (let n = 0; back && n < 4; n++) {
         await new Promise((r) => setTimeout(r, this.removalRetryMs));
         back = await waitsNow();
@@ -5119,6 +5170,8 @@ export class Daemon {
       this.deleteLog.deleted({ ...f, checked, last });
     } catch (e) {
       kept(`it could not be checked or deleted: ${(e as Error).message}`);
+    } finally {
+      this.removing.delete(id.toLowerCase());
     }
   }
 
@@ -5260,7 +5313,8 @@ export class Daemon {
     const id = of.id.toLowerCase();
     // One runaway output file between two turns: the disk's guard, also for a standing agent, which never counts as closed.
     if (it.rule === 'oversize-output') return this.sessionLive(id) || this.sending.has(id) ? 'its worker runs' : undefined;
-    if (it.inSession && it.rule !== 'finished-session-bulk') return undefined;
+    // A cache of a worker that may be back goes by its own rule; a file saved in it since the plan keeps it (w11706).
+    if (it.inSession && it.rule !== 'finished-session-bulk') return savedInBuildWhy(it.movedTo ?? it.path, path.basename(it.path));
     const waits = async () => (await this.rootPeers.readForDelete()) ?? (it.rule === 'finished-session-bulk' ? this.finishedBusyNow(id) : (this.notClosedNow(id) ?? this.closedLately(id)));
     // Of a finished worker's bulk only caches, frames and published files are planned beside clones.
     const files = () => this.filesLook.busyNow(it, of.rest, { unsaved: (repos) => it.rule !== 'finished-session-bulk' || (!!repos && !this.saidDone.has(of.id)) });
@@ -5350,16 +5404,17 @@ export class Daemon {
   /**
    * w11174: why worker `id` may still come back to what it left running, or undefined once its work is closed. Stricter than
    * sessionClosed, for ending programs: only on the portal's word over a link that is up now, and with no check-in, queued
-   * message or standing agent (server/machines.ts mayReturnOf) and no agent host that may still run.
+   * message or standing agent (server/machines.ts mayReturnOf) and no agent host that may still run. `removed` (w11687): asked of a
+   * worker the portal removed, which it does not know any more.
    */
-  private sessionNotClosed(id: string): string | undefined {
+  private sessionNotClosed(id: string, removed = false): string | undefined {
     if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed || this.welcomedLink !== this.ws) return 'the portal is not connected';
     if (!this.owners || !this.mayReturn) return 'the portal does not say which workers may come back';
     if (this.sessionLive(id)) return 'it runs';
     if (this.sending.has(id)) return 'a message to it is on its way';
     if ((this.comingUp.get(id) ?? 0) > Date.now()) return 'it is starting';
     if (!/^[\w-]+$/.test(id)) return 'its id is not a worker id';
-    if (!this.portalKnows(id)) return unknownWorkerWhy(id);
+    if (!removed && !this.portalKnows(id)) return unknownWorkerWhy(id);
     if (this.owners[id]) return 'it is on a request that is not closed';
     if (this.resumable.has(id)) return 'a request still waits for it';
     if (this.wakes.has(id)) return 'it has a check-in set';
@@ -5461,6 +5516,8 @@ export class Daemon {
 
   private readonly packSeen: PackMemo = new Map();
   private packHeldSaid = false;
+  /** w11707: what the last look at the closed workers' folders found that can never be archived, for the pass's summary. */
+  private closedPacks?: ClosedPacks;
 
   /** w11561: where runs are fenced, `work` reads what they can write inside their fence too; `own`: the daemon's folders it reads itself. */
   private async closedReads<T>(own: string[], work: () => Promise<T>): Promise<T> {
@@ -5469,6 +5526,7 @@ export class Daemon {
 
   /** w11194: what is left of a closed worker's temp folder is saved as one archive, then goes (machine/closedTempPack.ts has the rule). */
   private async packClosedTemp(low: boolean, dryRun?: boolean): Promise<CleanupRun['removed']> {
+    this.closedPacks = undefined;
     const root = this.cfg.root;
     const mode = closedTempPackMode(this.cfg.closedTempPackMode);
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
@@ -5484,23 +5542,32 @@ export class Daemon {
     const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
     // w11545: stale output on dry-run keeps every worker's folder; `guard` says so of each.
     const act = mode === 'on' && !dryRun && !this.workerTempsKept();
+    const left = await this.leftToPack();
+    // A removed worker is unknown to the portal, which keeps its folder from every rule but this one (w11687).
+    const guard = () => {
+      const g = this.cleanupGuard();
+      return g.workerTemps ? { ...g, workerTemps: { ...g.workerTemps, known: (id: string) => g.workerTemps!.known(id) || this.wasRemoved(id) } } : g;
+    };
     const done = await this.closedReads([store], () => packClosedTemp({
       root,
       store,
       tempRoots: this.agentTempRoots(),
-      closed: this.closedSessionDirs().filter((d) => this.notErasable(idOf(d))),
+      closed: [...this.closedSessionDirs().filter((d) => this.notErasable(idOf(d))), ...left.removed],
+      cutOff: left.cutOff,
+      ...(left.strays ? { strays: left.strays } : {}),
       low,
-      still: (dir) => this.closedLongEnough(idOf(dir)),
+      still: (dir) => this.closedLongEnough(idOf(dir)) || this.removedLongEnough(idOf(dir)),
       user: (dir) => readPlain(() => this.folderUser(dir)),
-      guard: (dir) => readPlain(() => neverDelete(dir, this.cleanupGuard())),
+      guard: (dir) => readPlain(() => neverDelete(dir, guard())),
       borrowers: readsPlain(this.borrowers),
       // It changes rights on Windows from outside the fence.
       ...(fenced ? {} : { open: (dir: string) => this.openWhole(dir) }),
       ...(this.unlock ? { unlock: this.unlock } : {}),
       log: (line) => log(`clean-up: ${line} (w11194)`),
       act,
-      // A dry run takes no folder's turn.
-      ...(dryRun ? {} : { seen: this.packSeen }),
+      // A dry run takes no folder's turn, and asks of each again.
+      seen: dryRun ? new Map([...this.packSeen].map(([k, v]) => [k, { ...v, later: 0 }])) : this.packSeen,
+      found: (x) => void (this.closedPacks = x),
       until: Date.now() + 3 * 60_000,
     })).catch((e) => (log(`clean-up: closed workers' temp folders could not be packed: ${(e as Error).message} (w11194)`), []));
     return act ? done.map((x) => ({ path: x.dir, bytes: x.bytes, rule: 'closed-temp-packed', why: `a closed worker's temp folder, all of it saved in ${x.archive}` })) : [];
@@ -6817,7 +6884,7 @@ export class Daemon {
       this.lastPong = Date.now();
       try {
         const m = JSON.parse(String(d)) as ToDaemon;
-        loopRun(`link ${m.type}`, () => this.onMessage(m));
+        loopRun(`link ${m.type}`, () => inProject(this.portals.only.project, () => this.onMessage(m)));
       } catch (e) {
         log('bad message:', (e as Error).message);
       }
@@ -8878,8 +8945,8 @@ export class Daemon {
     // w5553/w5560: the owner's secrets (gh login, ~/.ssh, browser profiles, the Keychain) are closed with the read fence,
     // on its own off switch; the gh folder stays open only to a run with no GitHub token at all (ownerReadDenied).
     // w5747: wired in ownerSecrets.ts ownerRunWiring, whose test pins what follows the switch and what follows the token.
-    const ow = ownerRunWiring({ sandbox: !!spec.sandbox, enforced: !readOff, platform: process.platform, home: os.homedir(), env: process.env, specEnv: spec.env, root: this.cfg.root, machineGh: () => this.machineGh(), child: lendsNoLogin(this.cfg) || ownGithub.vaultOnly });
-    if (!hasOwnGithub(spec.env) && !lendsNoLogin(this.cfg)) ownGithub.note(`agent ${info.id}`);
+    const ow = ownerRunWiring({ sandbox: !!spec.sandbox, enforced: !readOff, platform: process.platform, home: os.homedir(), env: process.env, specEnv: spec.env, root: this.cfg.root, machineGh: () => this.machineGh(), child: lendsNoLogin(this.cfg) || ownGithub().vaultOnly });
+    if (!hasOwnGithub(spec.env) && !lendsNoLogin(this.cfg)) ownGithub().note(`agent ${info.id}`);
     const { ghMachine, owner } = ow;
     const lock = lockArgs ? { writeLock: readOff ? lockArgs : [...lockArgs, ...this.readLock, ...owner.flatMap((o) => ['--no-read', o]), ...(owner.length ? ownerSocketDenyArgs(process.env.XDG_RUNTIME_DIR) : []), ...(ownDir ? ['--read', ownDir] : [])], ...(this.lockMemo?.transcripts ? { writeLockTranscripts: this.lockMemo.transcripts } : {}), ...(scope ? { writeLockSlotClaude: { sandbox: scope.sandbox, claudeHome: scope.claudeHome, claudeDir: scope.claudeDir } } : {}) } : {};
     const unslotted = spec.sandbox ? this.workerFence : undefined;
@@ -9152,11 +9219,12 @@ export class Daemon {
 
   /** The GitHub token of the daemon's own work `what`: the vault's (w11633), else the machine login's while that is allowed. */
   private async machineGhRead(what: string): Promise<Record<string, string>> {
-    await ownGithub.ready();
-    if (ownGithub.token) return { GH_TOKEN: ownGithub.token };
+    await ownGithub().ready();
+    const { token } = ownGithub();
+    if (token) return { GH_TOKEN: token };
     if (lendsNoLogin(this.cfg)) return {}; // w11548
-    ownGithub.note(what);
-    if (ownGithub.vaultOnly) return {};
+    ownGithub().note(what);
+    if (ownGithub().vaultOnly) return {};
     if (!this.ghMemo || Date.now() - this.ghMemo.at > 30 * 60_000) await this.readMachineGh();
     return machineGhEnv({}, this.ghMemo?.token);
   }
@@ -10783,7 +10851,7 @@ export class Daemon {
    * conversation labelled Low (launch.ts lowTranscriptSpawner).
    */
   private async lowTranscripts(root: string, exec: (cmd: string, args: string[], o?: { timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>, say: (l: string) => void): Promise<boolean> {
-    const projects = path.join(process.env.CLAUDE_CONFIG_DIR || workerClaudeDir(root), 'projects');
+    const projects = path.join(claudeDirNow() || workerClaudeDir(root), 'projects');
 
     // The pinned conversations, in the daemon's own folder: a Low worker can write anywhere in the Claude home (w5774).
     const pins = path.join(appDirOfConfig(this.cfg), 'transcript-pins.json');
@@ -10845,7 +10913,7 @@ export class Daemon {
       // w5749: test the route a run with no vault token takes (ownerRunWiring): the machine login's token as GH_TOKEN when
       // the daemon read one, which is the only route left once the owner's gh folder carries No-Read-Up; else the folder.
       const token = (await this.machineGhRead('the Low gh self-test')).GH_TOKEN;
-      if (!token && ownGithub.vaultOnly) return loud(NO_VAULT_GITHUB);
+      if (!token && ownGithub().vaultOnly) return loud(NO_VAULT_GITHUB);
       const env = { ...bareEnv(), ...pickEnv(['USERPROFILE']), ...lowEnv(root, undefined, 'PATH', process.env.PATH, token ? undefined : gh), GH_TOKEN: token ?? '', GITHUB_TOKEN: '', GH_NO_UPDATE_NOTIFIER: '1', GH_PROMPT_DISABLED: '1' };
       const r = await run(copy, ['auth', 'status', '--hostname', 'github.com'], { timeoutMs: 60_000, env });
       const said = `${r.stdout}\n${r.stderr}`.split(/\r?\n/).filter((l) => l.trim() && !/token:/i.test(l));
@@ -11408,7 +11476,7 @@ export class Daemon {
         waits = this.cfg.transcriptLock === 'on' ? this.transcriptMoveWaits(this.cfg.root) : [];
         if (waits.length) log(`transcript lock: on, but waiting to move the transcripts until ${waits.length} sandbox agent${waits.length === 1 ? '' : 's'} locked without the transcripts folder end${waits.length === 1 ? 's' : ''} (${waits.join(', ')}): the move would cut them off from their own (w5718); until then workers write the transcripts folder whole, as with the switch off`);
         // w11555: a move is made inside the fence, once there is one (finishInFence).
-        const unmoved = fencesAll(this.cfg) && !transcriptsLinked(this.cfg.root, process.env.CLAUDE_CONFIG_DIR ?? '');
+        const unmoved = fencesAll(this.cfg) && !transcriptsLinked(this.cfg.root, claudeDirNow() ?? '');
         transcripts = this.cfg.transcriptLock === 'on' && !waits.length && !unmoved ? this.lockTranscripts(this.cfg.root) : undefined;
         args = this.lockRules(this.cfg.root, os.homedir(), !!transcripts, (f, why) => log(`write lock: left out the extra writable folder ${f}: ${why} (w5899)`));
         // w5546: the given-back folders exist before any run, so Landlock grants them (it skips a path that is not there).
@@ -11445,7 +11513,7 @@ export class Daemon {
    * it is there. Empty when the transcripts are already linked or no such host runs.
    */
   private transcriptMoveWaits(root: string): string[] {
-    const home = process.env.CLAUDE_CONFIG_DIR;
+    const home = claudeDirNow();
     if (!home || transcriptsLinked(root, home)) return [];
     // w11579: only the main daemon moves them, and not under a project's running agents either.
     if (!this.cleansRoot()) return ['the main daemon moves them'];
@@ -11454,7 +11522,7 @@ export class Daemon {
   }
 
   private lockTranscripts(root: string): string | undefined {
-    const home = process.env.CLAUDE_CONFIG_DIR;
+    const home = claudeDirNow();
     const r = path.resolve(root);
     if (!home || path.resolve(home) !== path.join(r, 'claude')) {
       log(`transcript lock: the agents' Claude home (${home ?? 'unset'}) is not in the root ${r}; transcripts stay open to workers`);
@@ -12285,7 +12353,7 @@ export class Daemon {
     if (!lendsNoLogin(this.cfg)) return spec;
     // The daemon's own git (it asks a worker folder's remote what is pushed) uses the project's token, never the computer's login.
     // A run sent without one leaves the last: it is the project's too.
-    if (this.ownGitEnv && hasOwnGithub(spec.env)) process.env.GH_TOKEN = spec.env!.GH_TOKEN!;
+    if (this.ownGitEnv && hasOwnGithub(spec.env)) setProjectToken(spec.env!.GH_TOKEN!);
     if (!hasOwnGithub(spec.env) && !this.githubNoteSaid.has(session)) {
       this.githubNoteSaid.add(session);
       log(`agent ${session}: no GitHub login: ${NO_PROJECT_GITHUB} (w11548)`);
@@ -12734,6 +12802,9 @@ export class Daemon {
           mayRemove: (id) => (!this.entries.has(id) && !this.hostSessions.has(id)) || this.throughDoor({ type: 'remove', sessionId: id }),
         });
         for (const id of strange) log(`agent ${id} runs here, but this computer's portal does not list it (w11545): left running, and its folder and sandbox stay its own`);
+        // w11687: only this portal's own removals are in that list, never a worker that moved to another portal
+        this.removedWorkers.add((msg.removed ?? []).filter((id) => portal.removed.has(id)));
+        this.removedWorkers.forget([...this.portalSessions, ...this.partKnown]);
         this.welcomedLink = this.ws;
         this.noteClosed();
         this.portalUnreachable = undefined;
@@ -12798,6 +12869,7 @@ export class Daemon {
         portal.sentTo.add(id);
         portal.strangers.delete(id);
         portal.removed.delete(id);
+        this.removedWorkers.forget([id]);
         if (isLightId(msg.spec.sandbox)) this.lightSent.set(msg.spec.sandbox!, Date.now());
         // w8913 S3: a child's start also needs its parent's admission (asked below, before delivery); its refusal goes back to
         // the queue like a cap's (server/machines.ts AGENT_CAP_REFUSAL).
@@ -12983,9 +13055,10 @@ export class Daemon {
       case 'own_github': {
         // The vault token of this daemon's own git and gh (w11633): set() teaches it to redaction first; memory only.
         const s = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
-        ownGithub.set({ token: s(msg.token), label: s(msg.label), missing: s(msg.missing), vaultOnly: msg.vaultOnly === true });
+        ownGithub().set({ token: s(msg.token), label: s(msg.label), missing: s(msg.missing), vaultOnly: msg.vaultOnly === true });
         // A child that finds no login of the computer's (useChildLogins) reads the project's token here.
-        if (this.ownGitEnv && ownGithub.token) process.env.GH_TOKEN = ownGithub.token;
+        const { token } = ownGithub();
+        if (this.ownGitEnv && token) setProjectToken(token);
         break;
       }
       case 'gh_app_tokens': {
@@ -13213,6 +13286,7 @@ export class Daemon {
         portal.sentTo.delete(msg.sessionId);
         portal.strangers.delete(msg.sessionId);
         if (!portal.partKnown.has(msg.sessionId)) portal.removed.add(msg.sessionId); // w11563: one the other portal has too stays that portal's
+        if (known && !portal.partKnown.has(msg.sessionId)) this.removedWorkers.add([msg.sessionId]); // w11687
         e?.s.stop();
         e?.s.dispose?.();
         this.entries.delete(msg.sessionId);
@@ -13470,6 +13544,7 @@ if (isMainModule(import.meta.filename)) {
   const cfg: DaemonConfig = withRootDefaults({ ...JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text), configFile: file });
   cfg.token = readToken(cfg);
   for (const [k, v] of daemonJsonEnv(cfg.env)) process.env[k] = v;
+  projectNow().envNames = daemonJsonEnv(cfg.env).map(([k]) => k);
   // w11548: a project's child reads and lends no GitHub login of this computer, in its own git and gh either.
   useChildLogins(cfg);
   // w11127: FF_LOG_THREAD=off (daemon.json "env") writes the log on the loop again.

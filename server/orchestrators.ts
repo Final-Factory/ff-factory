@@ -131,6 +131,7 @@ import { OPS_ID, OPS_PEOPLE } from './opsWorker.ts';
 import type { FolderSaveRequest } from './folderSaves.ts';
 import { poolWords } from '../shared/poolChoices.ts';
 import type { ActsOn } from './prefSource.ts';
+import type { GateWho } from './usageGate.ts';
 import { githubPersonForWork, inheritedPayer, isSamePerson, personForWork, sessionGithubPerson, sessionPerson, tokenPersonForWork, unattributedKind, vaultContext, workRepoSlug } from './vault.ts';
 import { MERGE_ON_GREEN_MARK } from './mergeOnGreen.ts';
 import { cancelOf, isHeldBackText } from './ciQueue.ts';
@@ -141,6 +142,7 @@ import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, result
 import { SLOT_GRANT_MS, promisesSlot, withoutSlotPromise } from './ffuSlotWait.ts';
 import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
+import { firstStart, hadWorker, limitedRepoOf, OPEN_PR_RELEASES, OPEN_PR_TURN_MS, openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, waitedOnByStarted, type OpenPrCount, type OpenPrPlan } from './openPrLimit.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
 import { LET_GO, PLACES_SLICE, runSliced, runWhole, type Steps } from './slices.ts';
@@ -668,6 +670,8 @@ export interface OrchestratorsDeps {
   holdAskState?: (a: HoldInput) => 'same' | 'except' | 'open';
   /** w9223: deterministic auto-dispatch tracker (shadow comparison & live counters) and planner/executor. */
   autoDispatch?: AutoDispatchTracker;
+  /** w11690: why a start of the request is under way now (Agents.startUnderWay). */
+  startUnderWay?: (id: string) => string | undefined;
   autoAssessAndRun?: (w: WorkItem, trigger: AutoDispatchTrigger) => Promise<'handled' | 'wake_model'>;
   /** w10772: its synchronous half: the outcome, or the start or queueing it planned, to call outside autoAssessOnce (Agents.assessAutoDispatch). */
   autoAssess?: (w: WorkItem, trigger: AutoDispatchTrigger) => 'handled' | 'wake_model' | (() => Promise<'handled' | 'wake_model'>);
@@ -690,9 +694,9 @@ export interface OrchestratorsDeps {
    * The Claude pool a usage gate's ref names (w1126, server/usageGate.ts): the label the ledger keeps and when its hold lifts;
    * undefined for a ref no pool or account answers to.
    */
-  usageRef?: (ref: string) => { ref: string; until?: string } | undefined;
+  usageRef?: (ref: string, who?: GateWho) => { ref: string; until?: string } | undefined;
   /** w8685: the vault pool a usage gate's ref names, with its person and whether it can serve a worker now (usageGate.ts poolForRef). */
-  usagePool?: (ref: string) => { person: string; ref: string; serves: boolean; until?: string } | undefined;
+  usagePool?: (ref: string, who?: GateWho) => { person: string; ref: string; serves: boolean; until?: string; theirs?: boolean } | undefined;
   /** w8737: the token-out marks (w1745) that hold now, and a clear of one or all (UsageTracker.outsList, clearOuts). */
   tokenMarks?: { list: () => { label: string; field: 'session' | 'weekly'; until: number; why: string; at?: number; refused?: true }[]; clear: (which: string, by: string) => { label: string; field: 'session' | 'weekly'; until: number; why: string; at?: number; refused?: true }[] };
   /** w8685: whose Claude pool a person's work runs on now (their pool setting, w1717; Agents.poolOf). */
@@ -2044,6 +2048,7 @@ export class Orchestrators {
    * In `live` mode, skips `gatherForDispatcher` when code handles the request; falls back on defer or error.
    */
   private dispatchOrGather(w: WorkItem, trigger: AutoDispatchTrigger, by: Requester, text: string) {
+    if (this.openPrStart(w, { tell: true })) return;
     const mode = autoDispatchMode(this.d.cfg.orchestrator.autoDispatch);
     const run = this.d.autoAssessAndRun;
     if (mode === 'off' || !run) {
@@ -2070,6 +2075,7 @@ export class Orchestrators {
    * Mirrors `dispatchOrGather`, but falls back to `toDispatcher` directly.
    */
   private dispatchOrSend(w: WorkItem, trigger: AutoDispatchTrigger, by: Requester, text: string) {
+    if (this.openPrStart(w)) return;
     const mode = autoDispatchMode(this.d.cfg.orchestrator.autoDispatch);
     const run = this.d.autoAssessAndRun;
     if (mode === 'off' || !run) {
@@ -3596,6 +3602,25 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   sessionPersonOf(sessionId: string): string | undefined {
     const { held, served } = this.inHand(sessionId);
     return sessionPerson(this.d.cfg, held, served, this.store.sessions.get(sessionId)?.ranFor);
+  }
+
+  /**
+   * Whose accounts request `id` goes on with when a usage gate of it clears (w11701), and on which machine: those of the worker
+   * its end resumes (gateOwnerOf). The person is the request's (vault.ts personForWork), but the one that worker runs for when
+   * it holds two people's requests (sessionPerson). Undefined for a request the ledger does not have.
+   */
+  gateWho(id: string | undefined, gate?: Pick<WorkBlocker, 'by' | 'setBy'>): GateWho | undefined {
+    const w = id ? this.store.work.get(id) : undefined;
+    const person = w && personForWork(this.d.cfg, w);
+    if (!w || !person) return undefined;
+    const sid = this.gateOwner(w, [{ by: 'dispatcher', ...gate, kind: 'usage', what: '', at: '' }])?.sid;
+    const s = sid ? this.store.sessions.get(sid) : undefined;
+    if (!sid || !s) return { person };
+    const on = s.machineId ? { machineId: s.machineId } : {};
+    // The ledger is read through only when the two differ: the watch asks this of every usage gate at each look.
+    if (!s.ranFor || isSamePerson(s.ranFor, person)) return { person, ...on };
+    const { held, served } = this.inHand(sid);
+    return { person: held.some((x) => x.id === w.id) ? (sessionPerson(this.d.cfg, held, served, s.ranFor) ?? person) : person, ...on };
   }
 
   /**
@@ -7120,6 +7145,20 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // A gated request is not waiting for capacity (w754): queueing it would drop the gates.
       const gated = this.gateProblem(w, input.override_gate);
       if (gated) throw new Error(`${gated} It waits for those, not for capacity: leave it blocked.`);
+      if (input.override_gate?.trim() && gatesOf(w).every((g) => g.kind === 'openprs')) this.passOpenPrLimit(w, `a person ("${clip(input.override_gate.trim(), 120)}")`);
+      // w1945: a two-machine run filed by hand (w1936, Ben's sync run for PR #2340) is marked a pair as it is queued, so its room,
+      // its WRONG flag and the hold read all its legs; a worker's request_pair marks its own.
+      if (input.pair_legs !== undefined && !(Number.isInteger(input.pair_legs) && input.pair_legs >= 1 && input.pair_legs <= PAIR_MAX_LEGS)) throw new Error(`pair_legs is the number of legs of a pair run, 1 to ${PAIR_MAX_LEGS}, not ${input.pair_legs}`);
+      const marked = input.pair_legs && !w.pair?.started ? { ...(w.pair ?? {}), legs: input.pair_legs, legsSaid: true as const } : w.pair;
+      // w2459: a pair run filed by hand whose words say it needs Steam (a lobby, a Steam join) gets the Steam mark too.
+      const steamed = marked && !marked.steam && !marked.noSteam && !marked.started && input.pair_legs && mentionsSteam(w.title, w.brief) ? { ...marked, steam: STEAM_READ } : marked;
+      const pair = steamed && !steamed.menus && !steamed.noMenus && !steamed.steam && !steamed.started && input.pair_legs && mentionsMenus(w.title, w.brief) ? { ...steamed, menus: MENUS_READ } : steamed;
+      const overPrs = this.openPrStart(w, { starting: true, needs: [...new Set((input.needs ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean))] });
+      if (overPrs && pair) {
+        w.pair = pair;
+        this.store.putWork(w);
+      }
+      if (overPrs) return `${w.id} is not queued: ${overPrs}. That is no capacity wait; it starts by itself when there is room.`;
       // Queued is capacity only (w643): with a computer that could take it free, it is started or blocked, not queued.
       const needs = [...new Set((input.needs ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean))];
       // w2521: work that must run on one computer (its constraints: "must run on LothLaptop") waits there and nowhere else:
@@ -7138,13 +7177,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (noTimed) throw new Error(noTimed);
       const kind = needsOf(w);
       const facts = this.roomNow();
-      // w1945: a two-machine run filed by hand (w1936, Ben's sync run for PR #2340) is marked a pair as it is queued, so its room,
-      // its WRONG flag and the hold read all its legs; a worker's request_pair marks its own.
-      if (input.pair_legs !== undefined && !(Number.isInteger(input.pair_legs) && input.pair_legs >= 1 && input.pair_legs <= PAIR_MAX_LEGS)) throw new Error(`pair_legs is the number of legs of a pair run, 1 to ${PAIR_MAX_LEGS}, not ${input.pair_legs}`);
-      const marked = input.pair_legs && !w.pair?.started ? { ...(w.pair ?? {}), legs: input.pair_legs, legsSaid: true as const } : w.pair;
-      // w2459: a pair run filed by hand whose words say it needs Steam (a lobby, a Steam join) gets the Steam mark too.
-      const steamed = marked && !marked.steam && !marked.noSteam && !marked.started && input.pair_legs && mentionsSteam(w.title, w.brief) ? { ...marked, steam: STEAM_READ } : marked;
-      const pair = steamed && !steamed.menus && !steamed.noMenus && !steamed.steam && !steamed.started && input.pair_legs && mentionsMenus(w.title, w.brief) ? { ...steamed, menus: MENUS_READ } : steamed;
       // w2459: on a fleet with too few computers signed in to different Steam accounts it waits for no capacity: Blocked.
       const steamShort = pair && !pair.started ? this.steamShortOf(pair) : undefined;
       if (pair && steamShort) {
@@ -7241,7 +7273,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       }
       const strangers = (input.session_ids ?? []).map((x) => x.trim().toLowerCase()).filter((x) => x && !w.sessionIds.some((sid) => onRequest(w, sid) && sid.startsWith(x)));
       if (strangers.length) throw new Error(`block's session_ids name the workers the blocker is about, and ${strangers.join(', ')} ${strangers.length > 1 ? 'are not workers' : 'is not a worker'} of ${w.id} (its workers: ${w.sessionIds.map((x) => x.slice(0, 8)).join(', ') || 'none'})`);
-      const fresh = keepMergeOnGreen(kept, asked.map((b) => this.makeGate(this.usageGateOf(b), now.toISOString(), 'dispatcher')));
+      const fresh = keepMergeOnGreen(kept, asked.map((b) => this.makeGate(this.usageGateOf(b, w), now.toISOString(), 'dispatcher')));
       // Without a new gate, it blocks again on the ones it kept through a hold (w754). A single blocker replaces what it
       // waited on, unless add_blocker: then it joins the gates it has, and the request starts when all have cleared.
       const gates = !fresh.length ? kept : input.add_blocker && !input.blockers?.length ? [...kept.filter((k) => !fresh.some((f) => sameGate(f, k))), ...fresh] : fresh.filter((g, i) => fresh.findIndex((x) => sameGate(x, g)) === i);
@@ -7349,9 +7381,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * "lothsahn" their pool's token) and, unless one is given, the hold's end, so it clears when the pool has room or at that
    * time, whichever comes first. A ref no pool or account answers to is refused: such a gate could never clear.
    */
-  private usageGateOf<B extends Omit<WorkBlocker, 'at' | 'by' | 'sha'>>(b: B): B {
+  private usageGateOf<B extends Omit<WorkBlocker, 'at' | 'by' | 'sha'>>(b: B, w: WorkItem): B {
     if (b.kind !== 'usage' || !b.ref?.trim() || !this.d.usageRef) return b;
-    const u = this.d.usageRef(b.ref);
+    const u = this.d.usageRef(b.ref, this.gateWho(w.id));
     if (!u) throw new Error(`no Claude account or vault pool is called "${b.ref.trim()}": give the vault token's name as the pool shows it ("vault-lothsahn-1") or the person whose pool it is ("lothsahn")`);
     return { ...b, ref: u.ref, ...(!b.until && u.until ? { until: u.until } : {}) };
   }
@@ -9213,6 +9245,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   gateProblem(w: WorkItem, override?: string, others: readonly WorkBlocker[] = []): string | undefined {
     const open = gatesOf(w).filter((g) => !others.includes(g) && this.gateOpen(g));
     if (!open.length || override?.trim()) return undefined;
+    if (open.every((g) => g.kind === 'openprs')) return `${w.id} is held: ${open[0].what} (w11690). It starts by itself, by priority then age, when there is room. Start it now only on a person's own word to start this request: override_gate, with their words.`;
     // w11654: nothing clears a named hold by itself, so the refusal says how it is cleared.
     if (open.every(clearedByHand)) return `${w.id} is held on ${gatesName(open, this.now().getTime())} (${open.map((g) => g.what).join('; ')}), which nothing clears by itself. Once what it names has happened (for a person's go: that person said so), start it with override_gate saying who cleared it and why; otherwise leave it blocked (decide_work block with no new blocker blocks it again on these).`;
     return `${w.id} is gated on ${gatesName(open, this.now().getTime())} (${open.map((g) => g.what).join('; ')}), which has not cleared. A hold lifted or a "go" does not lift a gate: it starts by itself when they clear, and what people add meanwhile is kept for its worker. Start it anyway only on a person's own word to do so, passing it as override_gate; otherwise leave it blocked (decide_work block with no new blocker blocks it again on these).`;
@@ -11168,7 +11201,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     for (const id of holdsOf(sessionId, items).held) {
       const w = this.store.work.get(id);
       if (!w || w.status !== 'active' || !only(w)) continue;
-      const until = this.d.usageRef?.(a.ref)?.until ?? a.until;
+      const until = this.d.usageRef?.(a.ref, this.gateWho(id, { by: `worker ${sessionId}` }))?.until ?? a.until;
       const gate = this.makeGate({ kind: 'usage', ref: a.ref, what: a.what, ...(until ? { until } : {}) }, now.toISOString(), `worker ${sessionId}`);
       w.blocked = gate;
       w.alsoBlocked = undefined;
@@ -11201,8 +11234,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * w8685 (lothsahn, 2026-12-06: "Move my work to my own pool now", then "Restart the usage limit blocked workers on my
    * pool"): a person's pool setting changed, and each of their Blocked requests is looked at again at once. On 2026-12-06
    * set_pool "self" at 16:16Z left about 40 of lothsahn's requests Blocked on ben's token's usage limit: the gate's ref names
-   * the token of the pool that held the worker's start (poolHoldBlocked), and the watch asks only whether THAT pool serves
-   * (index.ts usageClear), so they would have waited for ben's weekly reset while lothsahn's own pool sat at 0%.
+   * the token of the pool that held the worker's start (poolHoldBlocked), and the watch asked only whether THAT pool serves
+   * (until w11701), so they would have waited for ben's weekly reset while lothsahn's own pool sat at 0%.
    *
    * A usage gate naming a pool its request's person no longer runs on is stale. When the pool they run on now can serve, it
    * is cleared like any gate (unblock, or gatesCleared beside other gates): the worker is resumed and its parked message
@@ -11234,11 +11267,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const pool = poolOf(who);
       const gates = gatesOf(w);
       const stale = gates.filter((g) => {
-        const p = g.kind === 'usage' && g.ref ? usagePool(g.ref) : undefined;
-        return !!p && !isSamePerson(p.person, pool);
+        const p = g.kind === 'usage' && g.ref ? usagePool(g.ref, this.gateWho(w.id, g)) : undefined;
+        // w11701: at a start, a shared account their setting still offers is no leftover of a switch: the watch judges that gate.
+        return !!p && !isSamePerson(p.person, pool) && !(o.quiet && p.theirs);
       });
       if (!stale.length) continue;
-      const to = usagePool(pool);
+      const to = usagePool(pool, this.gateWho(w.id, stale[0]));
       if (!to) continue;
       const theirs = poolWords(pool, who, true);
       const was = gatesName(stale, now.getTime());
@@ -11354,6 +11388,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const wasOn = onRequest(w, s.id);
     const settled = !wasOn ? this.settleQuestion(w, 'the dispatcher') : undefined;
     if (settled) what += `; ${settled.line}`;
+    if (!hadWorker(w)) w.firstStartAt = this.now().toISOString();
+    w.openPrTurnLogged = undefined;
+    w.openPrTurnTold = undefined;
+    w.openPrHeld = undefined;
     w.sessionIds = [...new Set([...w.sessionIds, s.id])];
     w.links = { ...w.links, [s.id]: { at: this.now().toISOString(), how: 'sent' } };
     // w8545: started or placed on it on purpose, so it holds the request as any worker does (Agents marks a rescue session
@@ -12551,6 +12589,213 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return (r === game || r.endsWith(`/${game}`) || r.endsWith(`:${game}`) || game.endsWith(`/${r}`));
   }
 
+  // ---------------------------------------------------------------- the open pull request limit (w11690, server/openPrLimit.ts)
+
+  /** A repository's open pull requests as last counted (server/index.ts sets it); unset or 'off', nothing counts them and no limit holds. */
+  openPrCount?: (repo: string) => OpenPrCount | 'off' | undefined;
+  /** How long each request has been free to start under the limit without starting. */
+  private readonly openPrTurns = new Map<string, number>();
+  /** When each had its turn, or was last let go. */
+  private readonly openPrLast = new Map<string, number>();
+  private openPrPassAt?: number;
+  private readonly openPrSaid = new Map<string, string>();
+
+  /**
+   * What each limited repository may start now, worked out afresh; undefined when nothing counts open pull requests here.
+   * `starting`: a request whose other gates its start already passed.
+   */
+  private openPrPlans(starting?: string): { of: (w: WorkItem) => { plan: OpenPrPlan; candidate: boolean; exempt?: string } | undefined; all: Map<string, { plan: OpenPrPlan; candidates: WorkItem[] }> } | undefined {
+    const count = this.openPrCount;
+    if (!count) return undefined;
+    const limits = openPrLimits(this.d.cfg.placement?.openPrLimit);
+    const counts = new Map<string, OpenPrCount | undefined>();
+    for (const [key, { repo }] of limits) {
+      const c = count(repo);
+      if (c === 'off') limits.delete(key);
+      else counts.set(key, c);
+    }
+    const open = [...this.store.openWork.values()];
+    const keys = new Map<string, string>();
+    const byRepo = new Map<string, WorkItem[]>();
+    for (const w of limits.size ? open : []) {
+      const key = limitedRepoOf(w, limits);
+      if (!key) continue;
+      keys.set(w.id, key);
+      const of = byRepo.get(key);
+      if (of) of.push(w);
+      else byRepo.set(key, [w]);
+    }
+    let waited: Set<string> | undefined;
+    const waitedOn = () => (waited ??= waitedOnByStarted(open, (id) => this.store.work.get(id.trim().toLowerCase())));
+    const underWay = (id: string) => !!this.d.startUnderWay?.(id);
+    const exempt = new Map<string, string | undefined>();
+    const all = new Map<string, { plan: OpenPrPlan; candidates: WorkItem[] }>();
+    for (const [key, limit] of limits) {
+      const of = byRepo.get(key) ?? [];
+      const facts = this.trunkFixFacts(limit.repo);
+      for (const w of of) exempt.set(w.id, openPrExempt(w, { waitedOn, fixesTrunk: () => this.isTrunkFixWork(w, limit.repo, undefined, undefined, facts) }));
+      const candidates = of.filter((w) => !exempt.get(w.id) && (w.id === starting || openPrCandidate(w)) && !underWay(w.id));
+      const plan = planOpenPrs({ key, limit, count: counts.get(key), now: this.now().getTime(), of, candidates, underWay, turns: this.openPrTurns, last: this.openPrLast });
+      all.set(key, { plan, candidates });
+    }
+    return {
+      all,
+      of: (w) => {
+        const at = all.get(keys.get(w.id) ?? '');
+        return at && { plan: at.plan, candidate: at.candidates.some((c) => c.id === w.id), exempt: exempt.get(w.id) };
+      },
+    };
+  }
+
+  /**
+   * Why unstarted request `w` may not start now under its repository's limit, held on it (Blocked) by this call; undefined
+   * when it may. Every automatic start asks it right before it starts, so starts made together never pass the limit.
+   * `tell`: say so to the people who asked, for a request just filed. `starting`: a start whose check of its other gates
+   * passed (each cleared, or overridden), so those neither excuse it nor stay on it. `needs`: the computers to queue it for.
+   */
+  openPrStart(w: WorkItem, opts: { tell?: boolean; starting?: boolean; needs?: string[] } = {}): string | undefined {
+    if (hadWorker(w)) return undefined;
+    const at = this.openPrPlans(opts.starting ? w.id : undefined)?.of(w);
+    if (!at || at.exempt) return undefined;
+    // A question keeps its status: its answer brings it back here.
+    if (w.status === 'question') return at.plan.room > 0 ? undefined : at.plan.what;
+    if (!at.candidate || (at.plan.room > 0 && at.plan.free.has(w.id))) return undefined;
+    const before = gatesOf(w).length;
+    const what = this.holdOnOpenPrs(w, at.plan);
+    if (opts.needs) {
+      w.openPrHeld = { queued: true, ...(opts.needs.length ? { needs: opts.needs } : {}) };
+      this.store.putWork(w);
+    }
+    if (opts.tell && !before) this.toPeople(w.requesters, dispatchNotice(w, `it waits: ${what}. It starts by itself when there is room, by priority then age; say to start ${w.id} now, and it starts anyway`));
+    return what;
+  }
+
+  private holdOnOpenPrs(w: WorkItem, plan: OpenPrPlan): string {
+    const had = gatesOf(w).find((g) => g.kind === 'openprs');
+    const gate = this.makeGate({ kind: 'openprs', ref: plan.repo, what: plan.what }, had?.at ?? this.now().toISOString(), 'FF Factory');
+    if (had?.what === gate.what && gatesOf(w).length === 1) return gate.what;
+    w.blocked = gate;
+    w.alsoBlocked = undefined;
+    if (!had) {
+      w.openPrHeld = w.status === 'queued' ? { queued: true, ...(w.queuedFor?.needs?.length ? { needs: w.queuedFor.needs } : {}) } : undefined;
+      w.queuedFor = undefined;
+      w.stalled = undefined;
+      w.status = 'blocked';
+      this.roomFlags.delete(w.id);
+      if (!w.openPrTurnLogged) this.stamp(w, `FF Factory: blocked: ${gate.what} (w11690)`);
+      console.log(`ledger: ${w.id}: blocked: ${gate.what}`);
+    }
+    this.store.putWork(w);
+    return gate.what;
+  }
+
+  /** `w` loses its limit gate and keeps any other; with none left it is Queued or New, as before, for its caller to dispatch. */
+  private dropOpenPrGate(w: WorkItem, why: string, turn = false) {
+    const gates = gatesOf(w);
+    const rest = gates.filter((g) => g.kind !== 'openprs');
+    if (rest.length === gates.length) return;
+    w.blocked = rest[0];
+    w.alsoBlocked = rest.length > 1 ? rest.slice(1) : undefined;
+    const held = w.openPrHeld;
+    w.openPrHeld = undefined;
+    if (!rest.length && w.status === 'blocked') {
+      w.status = held?.queued ? 'queued' : 'new';
+      // Undecided from now: the store would count from updatedAt, which a turn leaves alone, and call it stalled.
+      if (!held?.queued) w.undecided = { since: this.now().toISOString() };
+      if (held?.queued) w.queuedFor = { at: this.now().toISOString(), ...(held.needs ? { needs: held.needs } : {}) };
+      w.gateEndedAt = this.now().getTime();
+    }
+    // Its log keeps 40 lines: only the first hold and the first turn are written, not each time the count crosses the limit.
+    if (!turn || !w.openPrTurnLogged) this.stamp(w, `no longer held on open pull requests: ${why}${turn ? ' (later holds and turns are not logged)' : ''}${rest.length ? `; still blocked on ${gatesName(rest, this.now().getTime())}` : ''}`);
+    this.store.putWork(w);
+  }
+
+  /** The release: auto-dispatch places it, as capacity freed when it was triaged into the queue before the hold. */
+  private releaseOpenPr(w: WorkItem, why: string, turn = false) {
+    if (hadWorker(w)) return this.unblock(w.id, why);
+    this.dropOpenPrGate(w, why, turn);
+    console.log(`ledger: ${w.id}: no longer held on open pull requests: ${why}`);
+    const overlaps = w.overlaps.filter((o) => o.kind === 'work').map((o) => o.ref).slice(0, 8);
+    this.dispatchOrSend(
+      w,
+      w.status === 'queued' ? 'capacity_freed' : 'start_now',
+      w.requestedBy,
+      `[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) is no longer held on open pull requests: ${why}.${w.queuedFor?.needs?.length ? ` It was queued for ${w.queuedFor.needs.join(' or ')}.` : ''}${overlaps.length ? ` It overlaps ${overlaps.join(', ')}: read them first.` : ''} Start it if any place fits (start_agent with its work_id); if none does, decide_work queue.`,
+    );
+    // After the dispatch: with its computers all away, only its first turn tells the dispatcher (assessAutoDispatchNow).
+    const x = turn ? this.store.openWork.get(w.id) : undefined;
+    if (x && !hadWorker(x) && !(x.openPrTurnLogged && x.openPrTurnTold)) {
+      x.openPrTurnLogged = true;
+      // One held again at once told nobody.
+      if (x.status !== 'blocked') x.openPrTurnTold = true;
+      this.store.putWork(x);
+    }
+  }
+
+  /** A person asked to start this request by name: the limit holds it no more. */
+  passOpenPrLimit(w: WorkItem, by: string) {
+    if (hadWorker(w) || w.openPrPass || !this.openPrPlans()?.of(w)) return;
+    w.openPrPass = { at: this.now().toISOString(), by };
+    this.store.putWork(w);
+    this.dropOpenPrGate(w, `${by} asked to start it`);
+  }
+
+  /**
+   * The blocker watch's minute look (w11690): unstarted requests over their repository's limit are held, those whose turn
+   * it is are released to auto-dispatch, and a held one's words follow the count. Answers each release: at most
+   * OPEN_PR_RELEASES a look, since each works the plans out again (a raised limit that freed 400 at once took 6.5 s).
+   */
+  openPrPass(): [string, string][] {
+    const plans = this.openPrPlans() ?? { of: () => undefined, all: new Map<string, { plan: OpenPrPlan; candidates: WorkItem[] }>() };
+    const now = this.now().getTime();
+    const since = Math.min(OPEN_PR_TURN_MS / 10, Math.max(0, now - (this.openPrPassAt ?? now)));
+    this.openPrPassAt = now;
+    // Kept through a start under way: one that fails would otherwise count as never tried, and take the place again and again.
+    for (const turns of [this.openPrTurns, this.openPrLast]) for (const id of turns.keys()) {
+      const w = this.store.openWork.get(id);
+      if (!w || hadWorker(w)) turns.delete(id);
+    }
+    for (const w of this.store.openWork.values()) {
+      const at = hadWorker(w) && !w.firstStartAt ? firstStart(w) : undefined;
+      if (at === undefined || !plans.of(w)) continue;
+      w.firstStartAt = new Date(at).toISOString();
+      this.store.putWork(w);
+    }
+    for (const [key, { plan, candidates: of }] of plans.all) {
+      for (const w of of) {
+        if (!plan.free.has(w.id)) this.holdOnOpenPrs(w, plan);
+        else if (w.status !== 'blocked') {
+          const had = this.openPrTurns.get(w.id) ?? 0;
+          if (had < OPEN_PR_TURN_MS && had + since >= OPEN_PR_TURN_MS) this.openPrLast.set(w.id, now);
+          this.openPrTurns.set(w.id, had + since);
+        }
+      }
+      const said = plan.unknown ?? plan.what;
+      if (this.openPrSaid.get(key) === said) continue;
+      this.openPrSaid.set(key, said);
+      const line = `open pull request limit: ${plan.what}. Room for ${plan.room}; ${of.length - plan.free.size} held, ${plan.free.size} free to start`;
+      if (plan.unknown) console.warn(`${line}. Without a count, work neither stops for good nor starts all at once`);
+      else console.log(line);
+    }
+    const did: [string, string][] = [];
+    const held = [...this.store.openWork.values()].filter((w) => w.status === 'blocked' && gatesOf(w).some((g) => g.kind === 'openprs')).sort(capacityOrder);
+    for (const w of held) {
+      if (did.length >= OPEN_PR_RELEASES) break;
+      const gates = gatesOf(w);
+      const at = plans.of(w);
+      if (gates.length > 1) this.dropOpenPrGate(w, 'it waits on something else first; the limit is looked at again after that');
+      else if (!at || at.exempt || !at.candidate) this.releaseOpenPr(w, at?.exempt ?? 'no limit applies to it now');
+      else if (at.plan.free.has(w.id)) {
+        this.openPrLast.set(w.id, now);
+        this.openPrTurns.set(w.id, (this.openPrTurns.get(w.id) ?? 0) + 60_000);
+        this.releaseOpenPr(w, `it is its turn: ${at.plan.what}`, true);
+      }
+      else continue;
+      did.push([w.id, `no longer held on open pull requests${at?.exempt ? ` (${at.exempt})` : ''}`]);
+    }
+    return did;
+  }
+
   bumpWork(id: string, by: Requester): WorkItem {
     const w = this.requireWork(id);
     if (!isOpen(w)) throw new Error(`${w.id} is ${w.status}: nothing to start`);
@@ -12559,6 +12804,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (!atLeast(was, 'urgent')) w.priority = 'urgent';
     this.stamp(w, `${by.displayName} asked to start it now${w.priority !== was ? ` (priority ${was} → urgent)` : ''}`);
     this.takeOver(w, by, `${by.displayName} pressed "Start now"`);
+    this.passOpenPrLimit(w, by.displayName);
     this.store.putWork(w);
     this.dispatchOrGather(w, 'start_now', w.requestedBy, updateNotice(w, by, `start it now: ${by.displayName} pressed "Start now" on the dashboard. Start it ahead of other queued work if any place fits (start_agent with its work_id); if nothing fits, keep it queued first in line and say why.`));
     return w;
@@ -14306,7 +14552,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const worker = newestFirst(w).find((sid) => this.store.sessions.get(sid));
     const workerSession = worker ? this.store.sessions.get(worker) : undefined;
     const workerOffline = !!workerSession?.machineId && this.d.machineOnline?.(workerSession.machineId) === false;
-    this.toPeople(w.requesters, dispatchNotice(w, `unblocked: it waited on ${name} (${b.what}), and ${why}; the dispatcher starts it next`));
+    // w11690: a turn under the open pull request limit is no news to its people; its start is.
+    if (!gates.every((g) => g.kind === 'openprs')) this.toPeople(w.requesters, dispatchNotice(w, `unblocked: it waited on ${name} (${b.what}), and ${why}; the dispatcher starts it next`));
     const msg = `[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) is unblocked: it waited on ${name} (${b.what}), and ${why}.${workerOffline ? ` Its worker ${worker} is on offline machine ${workerSession!.machineId}.` : ''} Start it now: start_agent with work_id "${w.id}"${worker && !workerOffline ? `, or message_agent with work_id to its worker ${worker}` : ''}. If no computer that can take it has room, decide_work queue it; if it still waits on something, decide_work block it on that.`;
     if (worker && !workerOffline) this.toDispatcher(msg, w.requestedBy);
     else this.dispatchOrSend(w, 'start_now', w.requestedBy, msg);
@@ -14505,7 +14752,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     for (const w of this.store.work.values()) {
       if (w.status !== 'blocked') continue;
       const gates = gatesOf(w);
-      if (!gates.length || gates.some((g) => g.by === 'ledger cleanup' || g.kind === 'steam' || !capacityWaitIn(g.what))) continue;
+      if (!gates.length || gates.some((g) => g.by === 'ledger cleanup' || g.kind === 'steam' || g.kind === 'openprs' || !capacityWaitIn(g.what))) continue;
       const first = gates[0];
       const what = gates.map((g) => g.what).join('; ');
       w.status = 'queued';

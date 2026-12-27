@@ -163,7 +163,11 @@ test('w2223: ff-leftovers folders lists a finished worker\'s bulk as DELETE insi
   };
   const rows = await planFolders(facts, { now: NOW, sizes: 'none', published });
   const del = rows.filter((r) => r.verdict === 'delete').map((r) => rel(done, r.path)).sort();
-  assert.deepEqual(del, EXPECTED);
+  // The facts do not say who was told that their files go, so the list is the daemon's for a worker that was not (w11687).
+  const guard: CleanupGuard = { keep: [], inUse: [], resumable: [done, open], home: path.join(root, 'home') };
+  const untold = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [tmp], guard, procs: [], settings, now: NOW, finished: [done], finishedTold: [], published });
+  assert.deepEqual(del, untold.items.filter((i) => i.inSession === done).map((i) => rel(done, i.path)).sort());
+  assert.ok(del.includes('w2093-head') && !del.includes('bench.log'), 'a pushed clone goes, a loose log stays');
   assert.ok(rows.some((r) => r.path === done && r.verdict === 'keep'));
   assert.ok(rows.some((r) => r.path === open && r.verdict === 'keep'));
   assert.ok(!rows.some((r) => within(r.path, open) && r.path !== open));

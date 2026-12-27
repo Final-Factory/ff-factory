@@ -321,7 +321,7 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   `modelSwitches` and the request's ledger log. Live idle Claude workers are left alone under a 5-hour hold so their warm
   prompt cache is not discarded; once a worker moves to a fallback provider, it stays there when the original provider frees
   up (no context-losing bounce). Requests already Blocked on a held Claude pool's usage gate also wake up once any other
-  configured provider has room (`ownerPoolServes` -> `otherProviderHasRoom`). A coordinator takes its Chat or
+  configured provider has room (`gateServes` -> `otherProviderHasRoom`). A coordinator takes its Chat or
   Dispatcher pick at its next turn (`chatForcedModel`), moves between Claude and agy between turns (`coordinatorGemini`,
   `applyAccountConfig`), and falls back to agy in `orchestratorEnv` if its Claude pool is completely exhausted/refused even on
   a Claude-only list (`w9590`). An ops job takes the Workers list's Claude pick (`opsModelFor`).
@@ -631,8 +631,9 @@ code and covered by `server/tokenSwitch.test.ts`:
   stopped`, which waits in the send queue while its process restarts on the new token. A standing agent gets a new run with
   that text; a person's orchestrator the same message.
 - **No token with room: held, as before.** A worker's open requests are **Blocked** on the out token's usage gate
-  (`Orchestrators.tokenStopBlocked`, the w1109 gate; its people are told why), and the blocker watch resumes it when a token of
-  that pool has room (`ownerPoolServes`), on that token. The ledger cleanup no longer stalls a blocked request for its worker's
+  (`Orchestrators.tokenStopBlocked`, the w1109 gate; its people are told why), and the blocker watch resumes it when an
+  account its person's work may use has room (`gateServes`, w11701, below), on that account. The row names the account, its
+  owner and why ("Claude refuses vault-ben-1 …nQAA (ben's account) and no other account lothsahn's work may use has room"). The ledger cleanup no longer stalls a blocked request for its worker's
   cut-off (`cutOffStep`): its blocker resumes it. An orchestrator stays where it is (the pool banner says why); a standing run
   waits for its pool (w1126). A worker whose process could not move (a background task kept it) and is refused again within
   two hours is not resumed at once, nor held on a gate that would clear at once: it moves at its first message once nothing
@@ -895,12 +896,21 @@ and covered by `server/dispatcherStop.test.ts`:
 - **Then its requests are Blocked** on that token's limit (`Orchestrators.tokenStopBlocked`): a `usage` gate naming the token
   ("vault-lothsahn-1 …EAAA's usage limit"), set as the worker's own, once its turn has ended (asked and finished, or
   interrupted). Blocked, not Queued: a usage limit is a thing, not capacity (docs/orchestrators.md, "Waiting, Queued, Blocked";
-  w1089 keeps Queued for a free place only). The gate clears when the token's owner's pool can serve a worker again
-  (`ownerPoolServes` in `server/index.ts`: some token of that pool is the one `pickPool` would hand a new worker), which is at
-  once when another of the person's tokens has room, else at the reset that frees one. The blocker watch then resumes that worker
+  w1089 keeps Queued for a free place only). The gate clears when an account the waiting request's person may use can serve a
+  worker again (`gateServes` in `server/usageGate.ts`: some token of their pool is the one `pickPool` would hand a new worker),
+  which is at once when another of those tokens has room, else at the reset that frees one. The blocker watch then resumes that worker
   (`resumeGatedWorker`), and since its idle process still runs on the stopped token, `Agents.accountMove` stops it first and the
   message starts a new process in the same conversation on a token with room. A usage gate naming any vault token clears this
-  way (the pool's answer); a usage gate naming another account (an email) still clears when its meters are under 90%.
+  way (the pool's answer), also one rotated, disabled or removed since when the person is known (w11701); a usage gate naming another account (an email) still clears when its meters are under 90%.
+- **Whose pool a usage gate asks (w11701).** The waiting request's person's, as their pool setting picks it (`personPool`: their
+  own, with the shared accounts it offers, or the pool or account they chose), never the named token's owner's. Until w11701 it
+  asked the owner's: ann's worker, stopped on bo's shared account when Claude refused it or it was used up, waited for BO's
+  accounts while ann's own had room, and was started with none to run on when only bo's own-work-only account was free. The
+  gate's end (`until`) is the first reset among the same accounts. The person is the request's (`personForWork`: for work nobody
+  asked for by name, the person `vault.unattributed` bills), or the one the worker its end resumes runs for when that worker
+  holds two people's requests (`Orchestrators.gateWho`). An account not granted to workers, or not to that worker's computer,
+  is no room: the start would only be held again. Someone whose setting offers no
+  account waits, unless another provider has room for them. A gate with no known person asks the owner's pool, as before.
 - **No new job on the token from the same reading.** A meter at the stop line counts as **inside the dispatcher's reserve**
   (`reserveOf`: `stopWeekly`, `stopSession`), so the token is `pool:reserved`: no worker or standing agent is handed it (they
   move to another token of the person's, or are held when none has room), and the person's own orchestrator still takes it when

@@ -5,6 +5,7 @@
  * Read across projects, a question fails closed: what one portal has not said yet is not known, and a worker one portal lists is no
  * stranger and not removed, whatever another says.
  */
+import { projectNow, type ProjectRun } from '../server/projectRun.ts';
 import type { SandboxPoolSettings } from '../shared/types.ts';
 import type { ToDaemon } from '../server/machineProtocol.ts';
 import type { SessionOwner } from '../server/resumable.ts';
@@ -68,9 +69,12 @@ export class PortalFacts {
   readonly calls: PortalCalls;
 
   readonly scope: () => string;
+  /** Its login, fence and Claude Code folder: what it asks for is done as this project's work. */
+  readonly project: ProjectRun;
 
-  constructor(scope: () => string, link: PortalLink & { mark: (n: number) => void }) {
+  constructor(scope: () => string, link: PortalLink & { mark: (n: number) => void }, project = projectNow()) {
     this.scope = scope;
+    this.project = project;
     this.delivery = new Delivery(link.mark);
     this.calls = new PortalCalls(link);
   }
