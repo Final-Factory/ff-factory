@@ -174,11 +174,17 @@ function thingsOf(msg: ToDaemon): Thing[] {
 /** What may name a thing nobody has a label for: it makes that thing, or finds nothing to act on. */
 const makesIt = (msg: ToDaemon) => msg.type === 'send' || msg.type === 'rpc_result' || (msg.type === 'sandbox' && msg.op === 'create');
 
+/** What finds nothing to act on once its agent has ended here; `remove` only when no file of the agent's is left either. */
+const NEEDS_AGENT: ReadonlySet<ToDaemon['type']> = new Set(['stop', 'interrupt', 'compact', 'mode', 'decide', 'remove']);
+
+/** Whether agent `id` does not run here, and with `files`, that nothing of it is on the disk. */
+export type Gone = (id: string, files: boolean) => boolean;
+
 const KIND: Record<keyof Owners, string> = { session: 'agent', sandbox: 'sandbox', file: 'file', call: 'call' };
 const named = (id: string) => id.replace(/[^\w.:/\\ -]/g, '?').slice(0, 120);
 
 /** Why `msg` is not this portal's to send; undefined when it is. */
-export function doorRefusal(msg: ToDaemon, link: DoorLink, owners: Owners): DoorRefusal | undefined {
+export function doorRefusal(msg: ToDaemon, link: DoorLink, owners: Owners, gone: Gone = () => false): DoorRefusal | undefined {
   const cls = Object.hasOwn(DOOR, msg.type) ? DOOR[msg.type] : undefined;
   const no = (why: string, foreign = false): DoorRefusal => ({ class: cls ?? 'unknown', why: `${why} (w11567)`, foreign });
   if (!cls) return link.main ? undefined : no('this computer does not know what it does');
@@ -192,6 +198,7 @@ export function doorRefusal(msg: ToDaemon, link: DoorLink, owners: Owners): Door
     const whose = t.kind === 'session' && !SESSION_ID.test(t.id) ? undefined : owners[t.kind](t.id);
     if (whose !== undefined && whose !== link.scope) return no(`${KIND[t.kind]} ${named(t.id)} is ${whose === 'hub' ? "the main portal's" : `project ${named(whose)}'s`}, not ${link.scope === 'hub' ? "the main portal's" : `project ${link.scope}'s`}`, true);
     if (whose !== undefined) known = true;
+    else if (NEEDS_AGENT.has(msg.type) && SESSION_ID.test(t.id) && gone(t.id, msg.type === 'remove')) continue;
     else unknown ??= `nothing says whose ${KIND[t.kind]} ${named(t.id)} is`;
   }
   // A file of a worker's lies in its temp folder, which is in no sandbox: that it is this project's worker says enough.
