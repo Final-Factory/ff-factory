@@ -345,6 +345,8 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // portal omits it, and this daemon then checks every closed worker's temp folder for unsaved work, as before.
 // w11505 (no bump): `ownTemp`, optional, in the update flags (portal to daemon) and in LaunchSpec (daemon
 // to its own agent host). An older daemon ignores the setting and its workers start as before; an older portal never sends it.
+// Later (no bump): the LaunchSpec field is gone again (the temp root's label does it, machine/tempRootLock.ts). Only a daemon and its own
+// agent hosts used it; a host that still runs keeps what it started with. The update flag is unchanged.
 // w11589 (no bump): `sandboxRootLock`, optional, in the update flags (portal to daemon). An older daemon ignores it and its sandboxes
 // root stays as it is; an older portal never sends it, and the daemon keeps its own setting (warn when unset).
 // w11592 (no bump): `ffuSlotsLock`, optional, in the update flags (portal to daemon): the same for `<root>/ffu-sandboxes`.
@@ -391,7 +393,7 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // a child the list lacks (its credential is revoked at the portal all the same).
 // w11648 (no bump): `steadySlotTrim` on `cleanup_config`, optional. An older daemon ignores it and has no such trim; an older portal
 // never sends it, and a newer daemon then takes it as "on", which does something only with steady_ffu.
-const DECIDED = { protocol: 9, fingerprint: '2f9c08ec6e7182ff' };
+const DECIDED = { protocol: 9, fingerprint: '0ac10b3009b6e60e' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
