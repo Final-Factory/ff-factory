@@ -10019,18 +10019,19 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /**
    * w11722: a leg whose words rule out the computer it is pinned to tells its person's orchestrator in the first pass that
    * sees it: w11354 waited over 12 h on one with only a line in its log. Once per contradiction, and once more when a newer
-   * note names the computer and did not lift it.
+   * note seems to allow the computer and did not lift it.
    */
   private notePinConflict(w: WorkItem, conflict: PinConflict | undefined): void {
     if (!w.timedLeg || !conflict) return;
-    const key = `${conflict.why}${conflict.noteAt ? ` [${conflict.noteAt}]` : ''}`;
-    if (w.timedLeg.conflictTold === key) return;
-    w.timedLeg = { ...w.timedLeg, conflictTold: key };
+    const told = w.timedLeg.conflictTold;
+    if (told?.why === conflict.why && !(Date.parse(conflict.noteAt ?? '') > Date.parse(told.at))) return;
+    w.timedLeg = { ...w.timedLeg, conflictTold: { why: conflict.why, at: this.now().toISOString() } };
     this.stamp(w, `ledger: PIN CONTRADICTED (w11722): ${conflict.why}. It waits; its orchestrator was told`);
     this.store.putWork(w);
+    const note = `a note on ${w.id} (update_work) that says only "It may run on ${conflict.on}." and nothing more`;
     const settle = conflict.person
-      ? `Those are a person's words: ask them. If they allow it, their words "It may run on ${conflict.on}." go in a note on ${w.id} (update_work)`
-      : `If it may run there, add a note to ${w.id} (update_work) with the sentence "It may run on ${conflict.on}."`;
+      ? `Those are a person's words: ask them. If they allow it, add ${note}, with their message that says so in words: no other note lifts it`
+      : `If it may run there, add ${note}: no other wording lifts it`;
     this.toPeople(
       w.requesters.length ? w.requesters : [w.requestedBy],
       `[ledger] Timed leg ${w.id} "${clip(w.title, 80)}" can start nowhere, PIN CONTRADICTED (w11722): ${conflict.why}. It waits until you settle it. ${settle}. If it must stay off, have the dispatcher pin it to another computer or lift the pin.`,

@@ -17,7 +17,6 @@ test('w11722: a "not" or "no" about something else rules no computer out', () =>
   for (const text of [
     W11354,
     W10603,
-    'It never did before, and biscuit is the only one that shows it.',
     'Not stalled, it waits for its turn on LothDesktop',
     'not ready as it is queued on LothDesktop',
     'It was not measured on biscuit yet',
@@ -28,7 +27,6 @@ test('w11722: a "not" or "no" about something else rules no computer out', () =>
     'Do not run it anywhere but biscuit or BEAST',
     'not excluded from BEAST',
     'no longer ruled out: BEAST',
-    'Not stalled: it waits for a turn on LothDesktop, so the numbers hold, and should start after w1',
     'No worker was started on biscuit',
     'Not stuck: it is queued on m5 behind w1',
     'do not avoid BEAST',
@@ -59,7 +57,6 @@ test('w11722: every real exclusion still rules its computers out', () => {
     ['not on BEAST, only on LothDesktop', ['beast']],
     ['not on BEAST, use biscuit', ['beast']],
     ['Not stalled, but never on BEAST', ['beast']],
-    ['Not stalled: it waits on LothDesktop, not on BEAST', ['beast']],
     ['no save has 30 ms on biscuit; keep it off biscuit', ['biscuit']],
     ['avoid m5', ['m5']],
     ['Not ready: it runs on BEAST but must not', ['beast']],
@@ -72,6 +69,7 @@ test('w11722: every real exclusion still rules its computers out', () => {
 
 test('w11722: words that only look like a report or a new clause keep the computer out (the independent review\'s sentences)', () => {
   for (const text of [
+    'Not stalled: it waits on LothDesktop, not on BEAST',
     'Never have it on BEAST',
     'Do not have this run on BEAST',
     'I would rather not have it on BEAST',
@@ -119,6 +117,36 @@ test('w11722: words that only look like a report or a new clause keep the comput
     'Do not place it as it runs on BEAST',
     'Do not do the following: it must run on BEAST',
     'not on m3, use BEAST only for builds',
+    "If biscuit is not free use any computer except BEAST",
+    "When m3 is not available use any computer except BEAST",
+    "If that does not work try any computer except BEAST",
+    "As long as biscuit is not up any machine except BEAST is fine",
+    "Not tied to a machine use any computer except BEAST",
+    "Do not queue it if any computer except BEAST is idle",
+    "Make sure the run was not started on BEAST",
+    "Check that it was not run on BEAST",
+    "Only accept numbers that were not measured on BEAST",
+    "Results that were not measured on BEAST",
+    "The leg is invalid unless it was not run on BEAST",
+    "Make sure:\nIt was not run on BEAST",
+    "It was not run on BEAST: Ben forbade it",
+    "It was not run on BEAST as Ben asked",
+    "It was not run on BEAST, remember: Ben plays there",
+    "It was not run on BEAST (CPU trouble)",
+    "It was not run on BEAST deliberately",
+    "It was not run on BEAST, prefer biscuit",
+    "No worker was started on BEAST on Ben's order",
+    "No leg had 3 clean samples on BEAST, go to biscuit",
+    "Not running, it must run on BEAST only after a CPU swap",
+    "Not started because it runs on BEAST too slowly",
+    "Never started, it runs on BEAST at half speed, unusable",
+    "Not stalled, it waits as nothing goes to BEAST",
+    "Not ready: it is waiting for BEAST to be excluded",
+    "No action: it waits for a slot on BEAST which is wrong",
+    "Never did, and BEAST is no place for it",
+    "Never had: BEAST is broken",
+    "Not barred from m3, BEAST is",
+    "Not only on m3, on BEAST likewise",
   ]) assert.ok(out(text).includes('beast'), text);
 });
 
@@ -127,7 +155,8 @@ test('w11722: a later note lifts an earlier exclusion only in words that say so,
     assert.deepEqual(liftedMachinesFromText(text, KNOWN), ['beast'], text);
   for (const text of ['It ran well on BEAST', 'It may not run on BEAST', 'may run on BEAST? No: not on BEAST', 'BEAST is not allowed', 'If the CPU is replaced it may run on BEAST', 'BEAST is allowed only for builds',
     'BEAST is fine as a build computer', 'BEAST is fine, it answered the ping.', 'BEAST is allowed to sleep', 'It may run on BEAST, which would be a disaster', 'May run on BEAST, so pin it elsewhere', 'It may run on BEAST tomorrow',
-    'BEAST is not excluded in the config and that is wrong', "It must run on BEAST's successor", 'May run on BEAST-2'])
+    'BEAST is not excluded in the config and that is wrong', "It must run on BEAST's successor", 'May run on BEAST-2',
+    'It may run on BEAST. Wait, no.', 'It may run on BEAST. But only for builds.', 'If Ben agrees:\nIt may run on BEAST.', 'It may run on BEAST.\nOnly after Friday.', 'Is this true?\nIt may run on BEAST.', '> It may run on BEAST.'])
     assert.deepEqual(liftedMachinesFromText(text, KNOWN), [], text);
   const at = (n: number) => new Date(Date.parse(T0) + n * 60_000).toISOString();
   const w = (notes: [number, string][]) => ({ id: 'w2', brief: 'Do not run on BEAST.', createdAt: at(1), notes: notes.map(([n, text]) => ({ at: at(n), by: 'Lothsahn', text })) });
@@ -138,7 +167,7 @@ test('w11722: a later note lifts an earlier exclusion only in words that say so,
   assert.deepEqual(ids(w([[2, 'BEAST is allowed again.']]), { ...w([[3, 'never on BEAST']]), id: 'w1' }), ['beast'], "its asker's later note counts");
   const x = { ...w([]), brief: 'Time it.' };
   const no = { at: at(2), by: 'Ben', text: 'Not on BEAST.', own: true };
-  const yes = { at: at(3), by: 'Ben', text: 'It may run on BEAST.', own: false };
+  const yes = { at: at(3), by: 'Ben', text: 'It may run on BEAST.', own: true };
   assert.deepEqual(ids({ ...x, notes: [no, yes] }), ['beast'], "an orchestrator's words lift nothing a person said");
   assert.deepEqual(ids({ ...x, notes: [no, { ...yes, verbatim: ['It may run on BEAST.'] }] } as typeof x), [], "the person's very words do");
   assert.deepEqual(ids({ ...w([]), notes: [yes] }), [], "it lifts the brief's");
@@ -187,10 +216,14 @@ test('w11722: w11354\'s note no longer keeps its pinned leg from starting; a rea
   assert.equal(store.work.get('w3')!.status, 'queued');
   assert.ok(portal.every((x) => x === false), "sent for the leg's own ledger, not w11722's");
   const w3 = store.work.get('w3')!;
-  store.putWork({ ...w3, notes: [{ at: new Date(Date.parse(T0) + 90_000).toISOString(), by: 'Lothsahn', text: 'I think pc would do.' }] });
+  (o as unknown as { now: () => Date }).now = () => new Date(Date.parse(T0) + 91_000);
+  store.putWork({ ...w3, notes: [{ at: new Date(Date.parse(T0) + 90_000).toISOString(), by: 'Lothsahn', text: 'I think pc is fine.' }] });
   o.timedLegBound();
   o.timedLegBound();
-  assert.equal(told.filter((x) => /w3/.test(x)).length, 2, 'a note that names the computer and lifts nothing is told once');
+  assert.equal(told.filter((x) => /w3/.test(x)).length, 2, 'a failed correction is told once');
+  store.putWork({ ...store.work.get('w3')!, notes: [{ at: new Date(Date.parse(T0) + 92_000).toISOString(), by: 'Lothsahn', text: 'status: pc busy' }] });
+  o.timedLegBound();
+  assert.equal(told.filter((x) => /w3/.test(x)).length, 2, 'a note that only names it is not');
   store.putWork({ ...store.work.get('w3')!, notes: [{ at: new Date(Date.parse(T0) + 95_000).toISOString(), by: 'Lothsahn', text: 'It may run on pc.' }] });
   assert.equal(step('w3').conflict, undefined);
 });

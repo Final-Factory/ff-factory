@@ -229,7 +229,7 @@ import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { decideTimedPlace, fleetLoad, isSmallTimed, smallTimedStates, timedAskMark, timedTooLong, unavailableWait, TIMED_VERDICT_MS, TIMED_WAIT_IDLE_MIN } from './timedAsk.ts';
 import { machinePinOf, pinFromText, pinRefusal, type MachinePin } from './machinePin.ts';
 import { awayLead, awayLine, awayOf, longAway, namesMachine, type Away, type AwayFacts } from './machineAway.ts';
-import { exclusionText, lastNoteNaming, textExclusions, type PinConflict, type TextExclusion } from './machineWords.ts';
+import { exclusionText, lastNoteAllowing, textExclusions, type PinConflict, type TextExclusion } from './machineWords.ts';
 import { notIdle, pinnedLegHold, pinnedLegStep, reachesBig, timedEligible, timedLegStep, timedRelocateStep, timedStartProblem, type LegStep, type Occupant, type PinnedLeg } from './timedLegPlace.ts';
 import { machineAskProblem, placementForkProblem } from '../shared/machineAsk.ts';
 import { releaseBranchAskProblem } from '../shared/releaseBranchAsk.ts';
@@ -8873,7 +8873,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       why: `it is pinned to ${pin.ids.join(' or ')} (${pin.why}), and ${byWords.map((id) => `${words[id]!.request}'s ${exclusionText(id, words[id]!)}`).join('; ')}`,
       on: byWords[0]!,
       person: words[byWords[0]!]!.person,
-      ...(lastNoteNaming(w, byWords) ? { noteAt: lastNoteNaming(w, byWords) } : {}),
+      ...(lastNoteAllowing(w, byWords) ? { noteAt: lastNoteAllowing(w, byWords) } : {}),
     };
   }
 

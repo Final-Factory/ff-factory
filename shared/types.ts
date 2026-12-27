@@ -3400,7 +3400,7 @@ export interface WorkItem {
    * `stuckNotedAt` (w10795): when its log last said which condition a pinned leg still waits on.
    * `conflictTold` (w11722): the contradiction between its pin and its words its orchestrator was told of.
    */
-  timedLeg?: { for: string; forSession: string; from: string; small: string[]; widened?: string; platform?: string; ask?: string; stuckNotedAt?: string; conflictTold?: string };
+  timedLeg?: { for: string; forSession: string; from: string; small: string[]; widened?: string; platform?: string; ask?: string; stuckNotedAt?: string; conflictTold?: { why: string; at: string } };
   /**
    * w2521: the computers this work must run on, for a hardware reason (a display, a GPU, an OS), and why: set by timed_place's
    * `machine` on the leg it files. It goes there or waits for them, never elsewhere (server/machinePin.ts; a request's

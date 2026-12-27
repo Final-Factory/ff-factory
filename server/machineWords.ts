@@ -37,45 +37,43 @@ const BUT = String.raw`(?:except|but|besides|other\s+than|apart\s+from)(?:\s+(?:
 const NEGATION = new RegExp(String.raw`\b(?:not|never|no|avoid|except|without|off)\b|\b(${ANY_COMPUTER}\s+(?:but|other\s+than|besides|apart\s+from))\b`, 'gi');
 const SEP = String.raw`(?:[,:(—–]|\s-\s)`;
 
-/** Words after the name that turn a report, or a "not only", into a ban or the reason for one: with any of them the computer stays out. */
-const BAN_AFTER =
-  /\b(?:so|since|because|reasons?|design|purpose|not|never|no|nor|or|only|too|also|well|avoid|away|another|elsewhere|instead|must|should|may|stays?|keep|leave|off|out|use|until|limits|bans?|barred|banned|forbidden|crash\w*|fail\w*|dies|badly|breaks?|hangs?|for)\b|n['’]t\b/i;
-/** The fewer such words that count after a form that is plain by itself ("Not stalled: it waits on"). */
-const PLAIN_BAN_AFTER =
-  /\b(?:never|avoid|away|another|elsewhere|instead|off|bans?|barred|banned|forbidden|crash\w*|fail\w*|dies|badly|breaks?|hangs?|(?:must|should|may|do|does|can|will|is|are)\s+not|cannot)\b|n['’]t\b/i;
+/**
+ * What may follow the name for a sentence to be read as about something else: nothing, or a harmless ending ("yet", "after
+ * w12"). Anything more could be the ban itself ("not run on BEAST as Ben asked"), and no list of such words is complete.
+ */
+const ENDS_THERE = /^["'”’*_`)]*(?:\s+(?:yet|so\s+far|now|today|already|again|at\s+all|before))?(?:\s*,?\s*(?:after|behind)\s+w\d+(?:\s*(?:,|and|,\s*and)\s*w\d+)*)?\s*!?\s*$/i;
+/** A sentence that asks for something or sets a condition is no report: "make sure it was not run on BEAST". */
+const ASKS = /\b(?:if|when|while|unless|until|once|as\s+long\s+as|sure|ensure|check|verify|only|use|pick|choose|accept|require[sd]?|needs?|wants?|that|which|whose|who|counts?|because|so)\b/i;
 /** Words that allow or forbid: a sentence with one is no plain report. */
-const PERMIT = /\b(?:to|allowed|permitted|permission|approv\w*|may|must|should|shall|can|could|will|would|be|business|leave|welcome|wanted|meant|intended|supposed|safe|that|which|who|if|when)\b/i;
+const PERMIT = /\b(?:to|allowed|permitted|permission|approv\w*|may|must|should|shall|can|could|will|would|be|business|leave|wanted|meant|intended|supposed|that|which|who|if|when)\b/i;
+/** Where a clause of its own begins: the start of the sentence, or after a break. */
+const CLAUSE = String.raw`(?:^|${SEP})\s*(?:[-*>]\s+)?(?:(?:but|and)\s+)?`;
+const CLAUSE_START = new RegExp(`${CLAUSE}$`, 'i');
 const DONE_THERE = '(?:measured|timed|run|ran|started|tested|reproduced|seen|built|checked|tried|shown|installed|updated)';
-/** "was not measured on", "has never been run on". */
-const WAS_BEFORE = /\b(?:was|were|has|have|had|did)\s+$/i;
+/** "It was", "The fix has", "w12 was" before "not measured on", "never run on". */
+const IT_WAS = new RegExp(String.raw`${CLAUSE}(?:it|they|w\d+|the\s+[\w-]+)\s+(?:was|were|has|have|had|did)\s+$`, 'i');
 const NOT_DONE = new RegExp(String.raw`^\s+(?:yet\s+|been\s+)?${DONE_THERE}\s+(?:yet\s+)?(?:on|at)\s+(?:the\s+)?$`, 'i');
-/** "never did before, and". */
-const NEVER_DID = /^\s+(?:did|had|has|was)(?:\s+before)?\s*[,:;]/i;
 /** "no save has a median of about 30 ms on", "no worker was started on". */
 const NONE_DID = new RegExp(String.raw`^\s+(?:[\w-]+\s+){1,3}?(?:(?:has|have|had|shows?|showed)\s[^,:()]*\d[^,:()]*|(?:was|were|has\s+been|had\s+been)\s+${DONE_THERE})\s+(?:on|at)\s+(?:the\s+)?$`, 'i');
 
 /** "Not stalled: it waits for a quiet turn on": the negation says how the work stands, and a new clause where it goes. */
 const STANDS_AND_GOES = new RegExp(
-  String.raw`^\s+(?:(?:yet|really|at\s+all)\s+)?(?:stalled|stuck|blocked|ready|done|started|urgent|idle|abandoned|dead|lost|broken|late|finished|forgotten|dropped|cancell?ed|hung|failed|held|paused|over|complete|running|an?\s+(?:stall|problem|fault|bug)|(?:action|change|problem|stall|rush|hurry|news)s?)(?:\s+(?:yet|anymore|any\s+more|needed|required))?` +
+  String.raw`^\s+(?:yet\s+)?(?:stalled|stuck|blocked|ready|done|started|urgent|idle|abandoned|dead|lost|broken|late|finished|forgotten|dropped|cancell?ed|hung|failed|held|paused|over|complete|running|an?\s+(?:stall|problem|fault|bug)|(?:action|change|problem|stall|rush|hurry|news)s?)(?:\s+(?:yet|anymore|needed|required))?` +
     String.raw`(?:\s*${SEP}\s*(?:but\s+|and\s+|as\s+|because\s+|since\s+)?|\s+(?:but|as|because|since)\s+)(?:it|this|(?:the|this)\s+(?:timed\s+)?(?:leg|run|request|work))\s+` +
-    String.raw`(?:(?:waits?|(?:is|are)\s+(?:now\s+|still\s+|just\s+)?(?:waiting|queued|pinned))\b(?:(?!\b(?:or|nor)\b)[^,()])*?|(?:runs?|goes|starts?|(?:must|will|should|may)\s+(?:run|start|go|wait))(?:\s+(?:there|only|now|next|again|first|alone))?)` +
-    String.raw`\s+(?:on|for|at|to)\s+(?:the\s+)?$`,
+    String.raw`(?:(?:waits|(?:is|must|will)\s+(?:now\s+|still\s+|just\s+)?(?:wait|waiting|queued|pinned))(?:\s+there)?(?:\s+for\s+(?:an?|its|the)\s+(?:[\w-]+\s+){0,3}?[\w-]+)?|(?:runs|goes|starts|(?:must|will)\s+(?:run|start|go))(?:\s+(?:now|next|first|alone))?)` +
+    String.raw`\s+(?:on|for|to)\s+(?:the\s+)?$`,
   'i',
 );
-/** An order before the negation ("do not just run it on"): the words after it are the thing forbidden, not a state. */
-const ORDER_BEFORE = /\b(?:do|does|must|should|shall|may|can|could|will|would|let|please|rather)\s+$/i;
 const ONLY_THERE = /^\s+(?:only|just|merely)\s+(?:on|at)\s+(?:the\s+)?$/i;
 
 const BARRED = String.raw`(?:excluded?|ruled?\s+out|barred|banned|forbidden|prohibited|avoid(?:ed)?|kept\s+off)`;
 /** "not excluded from", "no longer ruled out:", "do not avoid", right before the name. */
 const NOT_BARRED = new RegExp(String.raw`^\s+(?:longer\s+)?(?:be\s+)?${BARRED}(?:\s+(?:from|on))?(?:\s+running\s+on)?\s*:?\s+(?:the\s+)?$`, 'i');
-const JUST_NEGATED = /\b(?:not|never|no\s+longer)\s+(?:be\s+|kept\s+)?$/i;
 /** "never on any computer except", "do not run it anywhere but": what follows is where the work may go. */
-const EXCEPTION = new RegExp(String.raw`\b(?:not|never)\b((?:(?!${SEP})[^.;\n])*?)\b(?:(?:on|to|at|use|using)\s+)?${ANY_COMPUTER}\s+${BUT}\s+$`, 'i');
-/** A "not" about something else than where the work runs: "I do not mind where, any computer except". */
-const NOT_ABOUT_PLACE = /\b(?:mind|matter|matters|care|picky|need|needed|urgent|fussy|sure|know|so|but|and|then|exclu\w+)\b/i;
-/** The name is said to be out by the words after it, whatever the negation before it was about. */
-const OUT_AFTER = new RegExp(String.raw`^\s+(?:is|are|stays?|remains?)\s+(?:still\s+)?(?:${BARRED}|out|off)\b`, 'i');
+const EXCEPTION = new RegExp(
+  String.raw`${CLAUSE}(?:(?:it|this|the\s+[\w-]+|you|please)\s+)?(?:(?:do|must|should|may|can|shall)\s+)?(?:not|never)\s+(?:(?:run|use|place|start|put|queue|time|build|test|go|measure)\s+)?(?:(?:it|this|them|the\s+(?:leg|run|work))\s+)?(?:(?:on|to|at|use)\s+)?${ANY_COMPUTER}\s+${BUT}\s+$`,
+  'i',
+);
 
 const escaped = (id: string) => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const anyOf = (ids: readonly string[]) => `(?:${[...ids].sort((a, b) => b.length - a.length).map(escaped).join('|')})`;
@@ -89,6 +87,7 @@ function namePatterns(names: string) {
     list,
     /** "BEAST, LothLaptop or " before a name: it is one more of the same list. */
     listBefore: new RegExp(String.raw`\b(?:${names}\b\s*(?:[,/&]|\b(?:or|and|nor)\b)\s*(?:(?:or|and|nor|on|the)\s+)*)+$`, 'i'),
+    listAfter: new RegExp(String.raw`^(?:\s*(?:[,/&]|\b(?:or|and|nor)\b)\s*(?:(?:or|and|nor|on|the)\s+)*${names}\b(?![-'’]))+`, 'i'),
     /** "on BEAST, use ", "elsewhere, only on ": the negation has its own computers, and the name is where to go instead. */
     instead: new RegExp(
       String.raw`^\s*(?:elsewhere|anywhere\s+else|(?:run\s+|start\s+)?(?:it\s+)?(?:on\s+|at\s+|to\s+)?(?:the\s+)?${list})\s*${SEP}\s*(?:but\s+|and\s+|then\s+|instead\s+)?` +
@@ -110,24 +109,22 @@ function patternsFor(ids: readonly string[]): NamePatterns {
 }
 
 /**
- * Whether a negation keeps work off the computer named `between` characters after it. Each exemption is a form known to be
- * about something else; any other words keep the computer out. `before` and `after` stay within the sentence.
+ * Whether a negation keeps work off the computer named `between` characters after it. Each exemption is a whole form known
+ * to be about something else, ending at the name; any other words keep the computer out. `before` and `after` are the rest
+ * of the sentence.
  */
 function governs(before: string, negation: string, between: string, after: string, p: NamePatterns): boolean {
-  if (OUT_AFTER.test(after)) return true;
+  if (!ENDS_THERE.test(after.replace(p.listAfter, '')) || ASKS.test(before)) return true;
   const gap = between.replace(p.listBefore, '');
-  const exception = EXCEPTION.exec(before + negation + gap);
-  if (exception && !NOT_ABOUT_PLACE.test(exception[1]!)) return false;
-  if (/^(?:avoid|off)$/i.test(negation)) return !(JUST_NEGATED.test(before) && /^\s+(?:the\s+)?$/i.test(gap));
+  if (EXCEPTION.test(before + negation + gap)) return false;
+  if (/^avoid$/i.test(negation)) return !(/\b(?:not|never)\s+$/i.test(before) && /^\s+(?:the\s+)?$/.test(gap));
   if (!/^(?:not|never|no)$/i.test(negation)) return true;
-  if (!PLAIN_BAN_AFTER.test(after) && (NEVER_DID.test(gap) || (!ORDER_BEFORE.test(before) && STANDS_AND_GOES.test(gap)))) return false;
-  if (BAN_AFTER.test(after)) return true;
   if (NOT_BARRED.test(gap) || p.instead.test(gap)) return false;
-  if (ORDER_BEFORE.test(before)) return true;
-  if (ONLY_THERE.test(gap)) return false;
+  if (CLAUSE_START.test(before) && !/^never$/i.test(negation) && STANDS_AND_GOES.test(gap)) return false;
+  if (/^not$/i.test(negation) && ONLY_THERE.test(gap)) return !(CLAUSE_START.test(before) || /\b(?:runs?|is|it)\s+$/i.test(before));
   if (PERMIT.test(gap)) return true;
-  if (/^no$/i.test(negation)) return !NONE_DID.test(gap);
-  return !(WAS_BEFORE.test(before) && NOT_DONE.test(gap));
+  if (/^no$/i.test(negation)) return !(CLAUSE_START.test(before) && NONE_DID.test(gap));
+  return !(IT_WAS.test(before) && NOT_DONE.test(gap));
 }
 
 export interface Exclusion {
@@ -136,6 +133,18 @@ export interface Exclusion {
   words: string;
   /** Where the name stands in the text that was read. */
   at: number;
+}
+
+const WINDOW = 200;
+/** How far along its line a "crash hold" is looked for: a brief can be one long line. */
+const LINE_WINDOW = 2_000;
+/** The sentence up to `at`, with the line before it when that line leads into it ("Make sure:"); "that …" when it is cut. */
+function sentenceBefore(body: string, at: number): string {
+  const from = Math.max(0, at - WINDOW);
+  const near = body.slice(from, at);
+  const own = /[^.;\n]*$/.exec(near)![0];
+  if (own.length === near.length && from > 0) return `that ${own}`;
+  return /[:?]\s*$/.test(near.slice(0, near.length - own.length)) ? `that ${own}` : own;
 }
 
 /** Every mention in `body` that rules a computer out. */
@@ -148,19 +157,19 @@ function exclusionsIn(body: string, ids: readonly string[], crashHoldLines = fal
   for (const n of body.matchAll(p.name)) {
     while (near < negations.length && negations[near]!.end < n.index - REACH) near++;
     const end = n.index + n[0].length;
-    const after = /^[^.;\n]*/.exec(body.slice(end, end + 200))![0];
+    const after = /^[^.;\n]*/.exec(body.slice(end, end + WINDOW))![0];
     let by: (typeof negations)[number] | undefined;
     for (let i = near; !by && i < negations.length && negations[i]!.end <= n.index; i++) {
       const g = negations[i]!;
       const between = body.slice(g.end, n.index);
       if (/[.;\n]/.test(between) || (g.anywhereBut && !/^\s*(?:(?:on|the)\s+)*$/i.test(between.replace(p.listBefore, '')))) continue;
-      const before = /[^.;\n]*$/.exec(body.slice(Math.max(0, g.at - 80), g.at))![0];
+      const before = sentenceBefore(body, g.at);
       if (governs(before, g.word, between, after, p)) by = g;
     }
     if (!by) continue;
     if (!crashHoldLines) {
-      const eol = body.indexOf('\n', n.index);
-      if (/\bcrash\s+hold\b/i.test(body.slice(body.lastIndexOf('\n', by.at) + 1, eol === -1 ? body.length : eol))) continue;
+      const line = `${body.slice(Math.max(0, by.at - LINE_WINDOW), by.at).split('\n').at(-1)}${body.slice(by.at, end + LINE_WINDOW).split('\n')[0]}`;
+      if (/\bcrash\s+hold\b/i.test(line)) continue;
     }
     out.push({ id: placeId(n[0]), words: body.slice(by.at, end).replace(/\s+/g, ' ').trim().slice(0, 80), at: n.index });
   }
@@ -189,15 +198,15 @@ export function namesMachine(text: string | undefined, id: string, known: readon
 }
 
 /**
- * The computers a note allows again (w11722), only in a sentence that says that and nothing more: "It may run on BEAST.",
- * "BEAST is allowed again", "BEAST is no longer ruled out". A text that also rules the computer out allows nothing.
+ * The computers a note allows again (w11722), only when the note says that and nothing more: "It may run on BEAST.", "BEAST
+ * is allowed again", "BEAST is no longer ruled out". Another sentence beside it could take it back or set a condition.
  */
 export function liftedMachinesFromText(text: string | undefined, known: readonly string[]): string[] {
   const ids = idsOf(known);
   if (!text?.trim() || !ids.length) return [];
   const { list, name } = patternsFor(ids);
   const IT = String.raw`(?:it|this|(?:this|the)\s+(?:timed\s+)?(?:leg|run|request|work))`;
-  const LEAD = String.raw`^(?:[-*•>]\s*)?(?:(?:yes|ok|okay|correction|update|settled|confirmed|decided)\b(?:\s+(?:with|by)\s+[\w-]+)?\s*[,:]\s*)?`;
+  const LEAD = String.raw`^(?:[-*•]\s*)?(?:(?:yes|ok|okay|correction|update|settled|confirmed|decided)\b(?:\s+(?:with|by)\s+[\w-]+)?\s*[,:]\s*)?`;
   const END = String.raw`(?:\s+(?:now|again|too|after\s+all|as\s+well))*\s*[.!]?$`;
   const forms = [
     String.raw`(?:${IT}\s+)?(?:may|can|must|has\s+to|needs\s+to)\s+(?:now\s+)?(?:be\s+)?(?:run|start|go|timed|measured|placed|queued)\s+on\s+(?:the\s+)?(${list})`,
@@ -209,12 +218,11 @@ export function liftedMachinesFromText(text: string | undefined, known: readonly
     String.raw`(?:${IT}\s+is\s+)?(?:not|no\s+longer)\s+${BARRED}(?:\s+(?:from|on))?\s*:?\s+(${list})`,
   ].map((f) => new RegExp(LEAD + f + END, 'i'));
   const lifted = new Set<string>();
-  for (const s of text.split(/(?<=[.;!?])\s+|\n/).map((x) => x.trim().replace(/;$/, ''))) {
-    if (s.length > 200) continue;
-    const said = forms.map((f) => f.exec(s)?.[1]).find(Boolean);
-    for (const n of said?.matchAll(name) ?? []) lifted.add(placeId(n[0]));
+  for (const s of text.split(/(?<=[.;!?])\s+|\n/).map((x) => x.trim().replace(/;$/, '')).filter(Boolean)) {
+    const said = s.length <= WINDOW ? forms.map((f) => f.exec(s)?.[1]).find(Boolean) : undefined;
+    if (!said) return [];
+    for (const n of said.matchAll(name)) lifted.add(placeId(n[0]));
   }
-  if (lifted.size) for (const e of exclusionsIn(bodyOf(text), ids, true)) lifted.delete(e.id);
   return [...lifted];
 }
 
@@ -236,7 +244,8 @@ const isFactory = (by: string | undefined) => /^FF Factory\b/.test(by ?? '');
 /**
  * The computers the words of `w`, and of the request it is for, rule out, read oldest first (w11722): a later exclusion
  * stands, and a later note that allows the computer again lifts it. A note on `parent` speaks of `parent`, so it lifts only
- * what `parent`'s own words ruled out; a note in an orchestrator's words (`own: false`) lifts nothing a person said.
+ * what `parent`'s own words ruled out. What a person said is lifted only by a person's very words (`verbatim`): `own` alone says
+ * whose turn the note was written in, not whose sentence it is.
  * `briefs: false` reads constraints and notes only; `crashHoldLines` counts a line that cites a crash hold too (the audit's
  * reading of a person's words, w6687).
  */
@@ -258,7 +267,7 @@ export function textExclusions(w: Worded, parent: Worded | undefined, known: rea
     if (!t.text?.trim()) continue;
     if (t.source === 'note' && !isFactory(t.by)) {
       const lifts = liftedMachinesFromText(t.text, ids);
-      const theirs = new Set(t.person ? lifts : (t.verbatim ?? []).flatMap((v) => liftedMachinesFromText(v, ids)));
+      const theirs = new Set((t.verbatim ?? []).flatMap((v) => liftedMachinesFromText(v, ids)));
       standing = standing.filter((e) => !(lifts.includes(e.id) && (t.x === w || e.request === t.x.id) && (theirs.has(e.id) || !e.person)));
     }
     for (const e of exclusionsIn(bodyOf(t.text), ids, o.crashHoldLines))
@@ -277,10 +286,10 @@ export interface PinConflict {
   noteAt?: string;
 }
 
-/** When a note on `w` last named one of `ids`: a correction that lifted nothing is told as new. */
-export function lastNoteNaming(w: Pick<WorkItem, 'notes'>, ids: readonly string[]): string | undefined {
+/** When a note on `w` last seemed to allow one of `ids`: one that lifted nothing is told as a failed correction. */
+export function lastNoteAllowing(w: Pick<WorkItem, 'notes'>, ids: readonly string[]): string | undefined {
   const name = new RegExp(String.raw`\b${anyOf(ids)}\b`, 'i');
-  return (w.notes ?? []).filter((n) => !isFactory(n.by) && name.test(n.text)).at(-1)?.at;
+  return (w.notes ?? []).filter((n) => !isFactory(n.by) && name.test(n.text) && /\b(?:may|can|allow\w*|ok|okay|fine|use|lift\w*)\b/i.test(n.text)).at(-1)?.at;
 }
 
 /** An exclusion as a request's log says it: `brief rules out beast: "not on BEAST"`. */
