@@ -52,3 +52,51 @@ export function poolForRef(ref: string, pools: Iterable<[string, readonly GatePo
   for (const [who, list] of all) if (who.toLowerCase() === person) return answer(who, list, list[0]);
   return undefined;
 }
+
+/** What the gate asks besides the pools by owner (w11701): the accounts one person's work may run on, and the other providers. */
+export interface GateFacts {
+  /** Every owner's pool, which a ref is looked up in. */
+  pools: () => Iterable<[string, readonly GatePoolToken[]]>;
+  /** The Claude accounts a worker of `person`'s may run on now, on `machineId` when it is known: their pool setting's, as granted (index.ts personPool). */
+  personPool: (person: string, machineId?: string) => readonly GatePoolToken[];
+  /** w9590: whether another provider has room for a person's work; `ownPool`: from their own sign-ins, whatever their setting. */
+  otherProvider: (person: string, o: { ownPool?: boolean }) => boolean;
+}
+
+/** Whose work a usage gate holds: its person, and the machine of the worker its end resumes (Orchestrators.gateWho). */
+export interface GateWho {
+  person: string;
+  machineId?: string;
+}
+
+/** A vault token's label as a gate keeps it, "vault-ben-1 …nQAA": the name in it. */
+const LABEL = /^(\S+) …\S{4}$/;
+
+/**
+ * The pool a gate's ref names, answered for the person whose work waits (w11701): `serves` and `until` are those of the
+ * accounts THEIR pool setting offers, not of the named account's owner, so a worker of ann's that stopped on bo's shared
+ * account waits for an account ann's work may use. `theirs`: whether the named account is one of those. A token rotated since (its last
+ * four changed) is found by its name. With no person it is poolForRef's answer, the owner's pool.
+ */
+export function gatePool(ref: string, who: GateWho | undefined, d: Pick<GateFacts, 'pools' | 'personPool'>): (UsagePool & { theirs?: boolean }) | undefined {
+  const pools = [...d.pools()];
+  const p = poolForRef(ref, pools);
+  if (!who) return p;
+  const name = LABEL.exec(loose(ref))?.[1];
+  const named = p ?? (name ? poolForRef(name, pools) : undefined);
+  if (!named) return undefined;
+  const list = d.personPool(who.person, who.machineId);
+  const serves = list.some((t) => t.priority);
+  const until = serves ? undefined : firstFree(list.map((t) => t.view as PoolView));
+  return { person: named.person, ref: named.ref, serves, ...(until ? { until } : {}), theirs: list.some((t) => `${t.name} …${t.last4}` === named.ref) };
+}
+
+/** Whether work blocked on the usage gate `ref` may go on now, for `who` (gatePool); undefined when the ref names no vault pool. */
+export function gateServes(ref: string, who: GateWho | undefined, d: GateFacts): boolean | undefined {
+  const p = gatePool(ref, who, d);
+  // A token disabled or removed since is in no pool: what the person's work may use still decides, else the gate waits out its 8 days.
+  if (!p && who && LABEL.test(loose(ref))) return d.personPool(who.person, who.machineId).some((t) => t.priority) || d.otherProvider(who.person, {});
+  if (!p) return undefined;
+  // w9590: a request blocked on a Claude pool's usage limit can go on with any other configured provider with room.
+  return p.serves || (who ? d.otherProvider(who.person, {}) : d.otherProvider(p.person, { ownPool: true }));
+}

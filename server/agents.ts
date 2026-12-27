@@ -77,6 +77,7 @@ import { OWN_FIRST, PORTAL_POOL, poolChoice, poolChoices, poolText, poolValue, p
 import type { AppSettings, PrefChange, PrefKind } from '../shared/types.ts';
 import { byTool, changeText, prefChangeOf, prefGuard, sourceText, withPrefChange, type PrefSource } from './prefSource.ts';
 import { mergeHubPrefs, type HubUserPrefsPayload } from './accountBroker.ts';
+import type { GateWho } from './usageGate.ts';
 import { PoolHeldError, SUBSCRIPTION_KINDS, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { opsGithub } from './opsGithub.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
@@ -1027,11 +1028,12 @@ export class Agents {
   hasPool?: (userId: string) => boolean;
   /**
    * The Claude pool a usage gate's ref names (w1126, server/usageGate.ts poolForRef over the vault's pools, else an account):
-   * the label the ledger keeps and when its hold lifts; undefined when nothing answers to it. Wired by index.ts.
+   * the label the ledger keeps and when its hold lifts; undefined when nothing answers to it. With `who`, the hold's end is that of
+   * the accounts their work may use (w11701). Wired by index.ts.
    */
-  usageRef?: (ref: string) => { ref: string; until?: string } | undefined;
+  usageRef?: (ref: string, who?: GateWho) => { ref: string; until?: string } | undefined;
   /** w8685: the vault pool a usage gate's ref names, its person and whether it serves now (usageGate.ts poolForRef); wired by index.ts. */
-  usagePool?: (ref: string) => { person: string; ref: string; serves: boolean; until?: string } | undefined;
+  usagePool?: (ref: string, who?: GateWho) => { person: string; ref: string; serves: boolean; until?: string; theirs?: boolean } | undefined;
   /** w8737: the token-out marks (w1745) that hold now, and a person's clear of one ("all", a label, a vault name, the last four); wired by index.ts. */
   tokenMarks?: { list: () => { label: string; field: 'session' | 'weekly'; until: number; why: string; at?: number; refused?: true }[]; clear: (which: string, by: string) => { label: string; field: 'session' | 'weekly'; until: number; why: string; at?: number; refused?: true }[] };
   /** One load line per machine (wired by index.ts). */
@@ -1621,8 +1623,8 @@ export class Agents {
           return false;
         }
       },
-      usageRef: (ref) => this.usageRef?.(ref),
-      usagePool: (ref) => this.usagePool?.(ref),
+      usageRef: (ref, who) => this.usageRef?.(ref, who),
+      usagePool: (ref, who) => this.usagePool?.(ref, who),
       tokenMarks: { list: () => this.tokenMarks?.list() ?? [], clear: (which, by) => this.tokenMarks?.clear(which, by) ?? [] },
       poolOf: (person) => this.poolOf(person),
       keepParked: (id) => this.sessions.keepParked(id),
@@ -2136,7 +2138,7 @@ export class Agents {
     const person = /^(\S+)'s Claude token pool is (?:held|used up)/.exec(why)?.[1];
     const r = person ? this.usageRef?.(person) : undefined;
     if (!person || !r) return [];
-    return this.orchestrators.poolHoldBlocked(s.info.id, { ref: r.ref, what: `${person}'s Claude pool: ${why.replace(/^\S+'s Claude token pool is /, '')}`, ...(next && !r.until ? { until: next } : {}) });
+    return this.orchestrators.poolHoldBlocked(s.info.id, { ref: r.ref, what: `${person}'s Claude pool: ${why.replace(/^\S+'s Claude token pool is /, '')}`, ...(next ? { until: next } : {}) });
   }
 
   /**

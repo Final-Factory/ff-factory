@@ -133,8 +133,8 @@ export interface BlockerWatchDeps {
   paused?: (machineId: string) => boolean;
   /** w10890: why a worker cannot run now (its computer on hold, paused or offline), or undefined. */
   workerAway?: (sessionId: string) => string | undefined;
-  /** Whether a Claude account's meters are clear (by its email or label); undefined when unknown. */
-  usageClear?: (account: string) => boolean | undefined;
+  /** Whether request `waiter`, blocked by `gate` on a Claude account's limit (its email or label), may go on; undefined when unknown (w11701). */
+  usageClear?: BlockerFacts['usageClear'];
   /** w10898: whether an ffu build slot on a machine is this worker's to take now (server/ffuSlotWait.ts slotTurn). */
   ffuSlot?: BlockerFacts['ffuSlot'];
   /** w3338: a machine's sandbox volume, its free bytes and its warning line (Machines.diskRoom); undefined when unknown. */
