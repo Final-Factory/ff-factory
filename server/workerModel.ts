@@ -4,6 +4,7 @@
 // the reason goes into the request's log and the start reply. docs/orchestrators.md "Which model a worker starts on".
 
 import { isAskedReason } from './modelPrefs.ts';
+import { engineOf } from '../shared/modelPriority.ts';
 
 /** What start_agent says when an orchestrator names another model with no reason. */
 export const MODEL_REASON_HELP =
@@ -63,6 +64,12 @@ export function liveDefaultNote(cfg: { models: string[]; defaultModel: string },
   if (isSmallReason(reason)) return smallNote(now ?? autoSmallModel(cfg), reason, who, !now);
   const whose = who ? `${who}'s` : "the person's";
   return now ? ` on ${now} (${whose} default model)` : ` on ${autoWorkerModel(cfg)} (${whose} default model is Auto now)`;
+}
+
+/** w11711: the start line's model words for a worker its start moved to another provider (startWorker): what it runs on too. */
+export function movedAtStartNote(runsOn: string | undefined, note: string): string {
+  const named = /^ on (\S+)/.exec(note)?.[1];
+  return named && runsOn && engineOf(named) !== engineOf(runsOn) ? `${note}, moved at its start to ${runsOn}` : note;
 }
 
 /** At most this many characters of a reason are kept in the log. */

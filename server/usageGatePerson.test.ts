@@ -11,11 +11,15 @@ import { BlockerWatch } from './blockerWatch.ts';
 import { TokenSwitch } from './tokenSwitch.ts';
 import { UsageTracker } from './usage.ts';
 import { gatePool, gateServes, usagePoolOf, type GateFacts, type GatePoolToken } from './usageGate.ts';
-import { Vault, fingerprintOf, newKeyText, setVaultContext, type KeySource } from './vault.ts';
+import { Vault, fingerprintOf, newKeyText, setVaultContext, vaultContext, type KeySource } from './vault.ts';
+import { setAgyQueryForTesting } from './sessions.ts';
+import { fakeQuery } from '../e2e/fakeAgent.ts';
 import type { PoolView } from './tokenPool.ts';
 import type { PlanUsage, SessionInfo } from '../shared/types.ts';
-import { agentsRoom, page, putRequests, setupOnMachine, startedFor } from './orchestratorsTestKit.ts';
+import { agentsRoom, page, putRequests, setupOnMachine, startedFor, until } from './orchestratorsTestKit.ts';
 
+setAgyQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+const AGY_BUNDLE = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': Buffer.from('{}').toString('base64') } });
 const LOTH_PC = { person: 'lothsahn', machineId: 'pc' };
 const HOUR = 3_600_000;
 const NOW = Date.now();
@@ -329,17 +333,20 @@ for (const same of [true, false]) {
   });
 }
 
+/** The account `name` does not open with this vault's key (it was sealed with another). */
+function sealed(w: StartWorld, name: string) {
+  const v = w.vault as unknown as { open(key: Buffer, e: { name: string }): string | undefined };
+  const open = v.open.bind(v);
+  v.open = (k, e) => (e.name === name ? undefined : open(k, e));
+}
+
 test("w11709: an account with room that the worker's start cannot use does not clear its gate", async (t) => {
   for (const unusable of ['granted to another computer', 'sealed with another key']) {
     const w = await startWorld(t, 'own-first');
     full(w, [LOTH1, 20]);
     w.meter(BEN1, reading(0));
     if (unusable === 'granted to another computer') w.vault.update('vault-ben-1', { machines: ['otherpc'] });
-    else {
-      const v = w.vault as unknown as { open(key: Buffer, e: { name: string }): string | undefined };
-      const open = v.open.bind(v);
-      v.open = (k, e) => (e.name === 'vault-ben-1' ? undefined : open(k, e));
-    }
+    else sealed(w, 'vault-ben-1');
     await w.message();
     assert.match(w.w1().blocked!.what, /^vault-lothsahn-1 /, unusable);
     const { log } = w.w1();
@@ -352,3 +359,33 @@ test("w11709: an account with room that the worker's start cannot use does not c
     if (unusable === 'granted to another computer') assert.ok(w.agents.claudePool('lothsahn', false, { worker: true, machine: 'pc' }).out, 'Claude is out for it on that computer, so another provider with room takes it');
   }
 });
+
+for (const [unusable, arrange] of [
+  ['granted to another computer', (w: StartWorld) => void w.vault.update('vault-ben-1', { machines: ['otherpc'] })],
+  ['sealed with another key', (w: StartWorld) => sealed(w, 'vault-ben-1')],
+] as const) {
+  test(`w11711: with another provider having room, a held worker goes there and is not held again by an account ${unusable}`, async (t) => {
+    const w = await startWorld(t, 'own-first');
+    vaultContext()!.agyPath = () => '/opt/agy';
+    full(w, [LOTH1, 20]);
+    w.meter(BEN1, reading(0));
+    arrange(w);
+    await w.message();
+    assert.equal(w.w1().status, 'blocked');
+    const blocks = () => w.w1().log.filter((l) => /blocked/i.test(l) && /is held and no other account/.test(l)).length;
+    assert.equal(blocks(), 1);
+    w.vault.add({ name: 'agy-ben', kind: 'antigravity', value: AGY_BUNDLE, owner: 'ben', share: 'anyone' });
+    w.facts.otherProvider = (person, o) => w.agents.otherProviderHasRoom('claude', person, o);
+    for (let pass = 0; pass < 2; pass++) {
+      await w.watch.tick();
+      await w.agents.waker.fireEarly(w.a.id, 'test');
+      w.sessions.drain();
+      await until('its message went, or it is held again', () => w.w1().status === 'blocked' || w.store.sessions.get(w.a.id)!.model === 'gemini-4-neon');
+      assert.equal(w.w1().status, 'active', JSON.stringify(w.w1().blocked));
+      w.clock.now += 60_000;
+    }
+    assert.equal(blocks(), 1, 'no second block');
+    assert.equal(w.store.sessions.get(w.a.id)!.model, 'gemini-4-neon');
+    assert.equal(w.sessions.parked(w.a.id).length, 0);
+  });
+}
