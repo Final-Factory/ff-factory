@@ -55,17 +55,18 @@ test('a folder whose files could not be looked at is never listed as DELETE', as
 
 // ---- the record
 
-test('the record of removed workers outlives a restart, keeps the first time, and drops who has nothing here', (t) => {
+test('the record of removed workers outlives a restart, keeps the first time, and drops who has nothing here', async (t) => {
   const p = place(t);
   const file = path.join(path.dirname(p.temp), 'r.json');
   const said: string[] = [];
   const open = () => new RemovedWorkers(file, (l) => said.push(l));
-  open().add([A.toUpperCase(), B], 5);
-  open().add([A], 9);
+  const change = (f: (r: RemovedWorkers) => void) => { const r = open(); f(r); return r.saved(); };
+  await change((r) => { r.add([A.toUpperCase()], 5); r.add([B], 5); });
+  await change((r) => r.add([A], 9));
   assert.deepEqual([open().when(A), open().when(B), open().when(C)], [5, 5, undefined]);
-  open().prune(new Set([A]));
+  await change((r) => r.prune(new Set([A])));
   assert.deepEqual([open().when(A), open().when(B)], [5, undefined]);
-  open().forget([A]);
+  await change((r) => r.forget([A]));
   assert.equal(open().when(A), undefined);
   assert.deepEqual(said, []);
   fs.writeFileSync(file, '{');
@@ -88,8 +89,7 @@ const pack = async (t: TestContext, p: P, later = 2 * PACK_IDLE_MS, low = false)
 /** As the portal's `remove` leaves it: gone from what the portal knows at the next welcome, and on the record since `ago`. */
 const removed = (p: P, id: string, ago = 60 * MIN) => {
   p.i.portalSessions.delete(id);
-  const r = new RemovedWorkers(path.join(path.dirname(p.temp), 'daemon', 'removed-workers.json'), () => undefined);
-  r.add([id], Date.now() - ago);
+  fs.writeFileSync(path.join(path.dirname(p.temp), 'daemon', 'removed-workers.json'), JSON.stringify({ removed: { [id]: Date.now() - ago } }));
   inner(p).removedRecord = undefined; // read again, as after a restart
 };
 
@@ -105,6 +105,7 @@ test("a removed worker's folder kept for a loose file is archived whole 48 h aft
     assert.equal(archives(p).length, 1);
     await pack(t, p, idle + 10 * MIN, low);
     assert.equal(inner(p).removedRecord!.when(A), undefined, 'nothing of it is here any more');
+    await inner(p).removedRecord!.saved();
   }
 });
 
@@ -116,8 +117,10 @@ test('the portal\'s own remove puts the worker on the record, and its next start
   p.i.onMessage({ type: 'remove', sessionId: C });
   const file = path.join(path.dirname(p.temp), 'daemon', 'removed-workers.json');
   const on = () => Object.keys((JSON.parse(fs.readFileSync(file, 'utf8')) as { removed: object }).removed);
+  await inner(p).removedRecord!.saved();
   assert.deepEqual(on(), [A], 'one this portal does not know is not');
   p.i.onMessage({ type: 'send', sessionId: A, text: 'x', from: 'test', info: { id: A }, spec: { cwd: dir, env: {} }, attachments: [{ id: 'att_zzzzzzzzzzzz', name: 'a', size: 1, sha256: '0'.repeat(64) }] });
+  await inner(p).removedRecord!.saved();
   assert.deepEqual(on(), []);
   assert.ok(there(path.join(dir, 'notes.md')));
 });

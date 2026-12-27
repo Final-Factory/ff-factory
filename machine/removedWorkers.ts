@@ -14,6 +14,7 @@ export class RemovedWorkers {
   private readonly file: string;
   private readonly log: (line: string) => void;
   private at?: Map<string, number>;
+  private writing: Promise<void> = Promise.resolve();
 
   constructor(file: string, log: (line: string) => void) {
     this.file = file;
@@ -24,6 +25,7 @@ export class RemovedWorkers {
     if (this.at) return this.at;
     this.at = new Map();
     try {
+      // sync-ok: one small file, once per daemon run; its callers decide in the same step
       const o = JSON.parse(fs.readFileSync(this.file, 'utf8')) as { removed?: Record<string, unknown> };
       for (const [id, ms] of Object.entries(o.removed ?? {})) if (typeof ms === 'number' && Number.isFinite(ms)) this.at.set(id, ms);
     } catch (e) {
@@ -55,14 +57,22 @@ export class RemovedWorkers {
     this.forget([...this.all().keys()].filter((id) => !here.has(id)));
   }
 
+  /** Resolves once every change so far is on the disk (or its failure is logged). */
+  saved(): Promise<void> {
+    return this.writing;
+  }
+
+  /** Off the loop, one after the other, each with the record as it is then. A write lost to a crash only keeps a folder. */
   private save(): void {
-    const tmp = `${this.file}.tmp-${process.pid}`;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify({ version: 1, removed: Object.fromEntries(this.all()) }), { flush: true });
-      fs.renameSync(tmp, this.file);
-    } catch (e) {
-      fs.rmSync(tmp, { force: true });
-      this.log(`the record of removed workers could not be written (${(e as Error).message})`);
-    }
+    this.writing = this.writing.then(async () => {
+      const tmp = `${this.file}.tmp-${process.pid}`;
+      try {
+        await fs.promises.writeFile(tmp, JSON.stringify({ version: 1, removed: Object.fromEntries(this.all()) }), { flush: true });
+        await fs.promises.rename(tmp, this.file);
+      } catch (e) {
+        await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+        this.log(`the record of removed workers could not be written (${(e as Error).message})`);
+      }
+    });
   }
 }
