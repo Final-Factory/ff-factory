@@ -398,7 +398,7 @@ tokens of that day. Only another `fffctl migrate` would use it: no backup, and n
 
 ```bash
 sudo fffctl migrate --leftovers          # read only; --all lists every file that is nowhere else
-sudo fffctl migrate --remove-leftovers --by <login> --seen <ID it printed> [--lose <N files only there>]
+sudo fffctl migrate --remove-leftovers --by <login> --seen <ID it printed> [--archive <N files only there> | --lose <N>]
 ```
 
 A file counts as held when a portal has the same file, all its lines or all its records, or deleted it by its own rules;
@@ -406,6 +406,12 @@ Claude Code's own file of a conversation counts as held when a portal has that c
 `data/backups` do not count: they go one day too. The removal compares again first, and removes nothing when anything
 differs from what was seen, when it finds a link, a mount or another disk in the folder, or while a dry run or a split is
 pending. It touches nothing else in `/srv/fff/migrate`.
+
+`--archive N` first copies the N files that are only there to `/srv/fff/data/archive/beast-move-<ID>` (the portal account's,
+folders 0700, files 0600), reads each back against its original and lists them in `archive.json` there; when a copy fails, nothing is
+removed. `--lose N` removes them for good. An old login file counts as superseded, and is not kept, when the main portal's own is
+newer and the portals' files have an entry for everything it names (settings, logins, keys, machines), or all its sessions
+expired; the check never prints a value.
 
 ### Rollback
 

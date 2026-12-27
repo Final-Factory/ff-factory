@@ -34,6 +34,7 @@ id=0123456789abcdef
 starts 'leftovers: ' --leftovers
 starts 'leftovers: --all' --leftovers --all
 starts "leftovers: --remove --by ben --seen $id --lose 1" --remove-leftovers --by ben --seen "$id" --lose 1
+starts "leftovers: --remove --by ben --seen $id --archive 2" --remove-leftovers --by ben --seen "$id" --archive 2
 # The check can never become the removal.
 for bad in "--leftovers --remove --by ben --seen $id" '--leftovers x' '--leftovers --all --remove'; do
   # shellcheck disable=SC2086 # the words are the arguments

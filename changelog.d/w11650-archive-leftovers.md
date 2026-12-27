@@ -1,0 +1,1 @@
+- **VM**: `fffctl migrate --remove-leftovers ... --archive N` keeps the N files that only BEAST's old copy has (chats, records, notes) in `/srv/fff/data/archive`, each compared with its original, before it removes the copy. `--leftovers` now tells an old login file the portal's own supersedes from one it does not, in counts only (w11650).

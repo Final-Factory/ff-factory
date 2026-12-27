@@ -109,7 +109,7 @@ test('what no portal has is named, with what of it is missing, and no text', asy
     'transcripts/lost.jsonl': 'no portal has it',
     'work.json': '1 records: items/w2',
     [blob('new attachment')]: 'no portal has it',
-    'users.json': 'it may hold secrets: not looked into, and no portal has the same file',
+    'users.json': 'it may hold secrets: the portal has no such file of its own now',
     'claude/-srv-fff/nobody.jsonl': 'no portal knows its conversation',
     'uploads/hub1/a.png': 'no portal has it',
   });
@@ -133,6 +133,94 @@ test('the comparison writes nothing; the removal takes the stage and nothing bes
   assert.deepEqual(tree(), before);
   assert.equal(await compareLeftovers(root), undefined);
   await assert.rejects(removeLeftovers(root, { seen: again.seen, lose: 2 }), /nothing to remove/);
+});
+
+test('--archive keeps what is only there, whole and closed, before the stage goes', async () => {
+  put(`${B}/transcripts/lost.jsonl`, event(1));
+  put(`${B}/work.json.1`, { items: [{ id: 'w2' }] });
+  put('data/work.json', { items: [{ id: 'w1' }] });
+  put(`${B}/transcripts/kept.jsonl`, event(2));
+  put('data/transcripts/kept.jsonl', event(2));
+  const before = tree();
+  const l = (await compareLeftovers(root))!;
+  const only = onlyHere(l);
+  assert.equal(only.length, 2);
+  await assert.rejects(removeLeftovers(root, { seen: l.seen, archive: 1 }), /--archive says 1/);
+  await assert.rejects(removeLeftovers(root, { seen: l.seen, archive: 2, lose: 2 }), /not both/);
+  assert.deepEqual(tree(), before);
+  // What a stopped run left is no copy: it is made again.
+  put(`data/archive/beast-move-${l.seen}.partial/files/beast/data/transcripts/lost.jsonl`, event(1));
+  assert.equal((await compareLeftovers(root))!.seen, l.seen);
+  const r = await removeLeftovers(root, { seen: l.seen, archive: 2, by: 'lothsahn' });
+  const at = path.join(root, 'data/archive', `beast-move-${l.seen}`);
+  assert.equal(r.archived, at);
+  assert.equal(fs.readFileSync(path.join(at, 'files/beast/data/transcripts/lost.jsonl'), 'utf8'), event(1));
+  assert.equal(fs.readFileSync(path.join(at, 'files/beast/data/work.json.1'), 'utf8'), JSON.stringify({ items: [{ id: 'w2' }] }));
+  assert.ok(!fs.existsSync(path.join(at, 'files/beast/data/transcripts/kept.jsonl')));
+  const list = JSON.parse(fs.readFileSync(path.join(at, 'archive.json'), 'utf8'));
+  assert.equal(list.by, 'lothsahn');
+  assert.deepEqual(list.files.map((f: { path: string }) => f.path).sort(), only.map((f) => f.rel).sort());
+  assert.deepEqual(fs.readdirSync(path.dirname(at)), [path.basename(at)]);
+  for (const f of only) assert.equal(Math.round(fs.statSync(path.join(at, 'files', f.rel)).mtimeMs / 1000), Math.round(f.mtimeMs / 1000));
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(at).mode & 0o777, 0o700);
+    for (const p of fs.readdirSync(at, { recursive: true }) as string[]) assert.equal(fs.statSync(path.join(at, p)).mode & 0o077, 0, p);
+  }
+  assert.ok(!fs.existsSync(path.join(root, 'migrate/stage')));
+  assert.deepEqual(tree().filter((p) => !p.startsWith(path.join('data', 'archive'))), before);
+});
+
+test('a failed archive removes nothing', async () => {
+  put(`${B}/transcripts/lost.jsonl`, event(1));
+  const l = (await compareLeftovers(root))!;
+  const refused = (why: RegExp) => assert.rejects(removeLeftovers(root, { seen: l.seen, archive: 1 }), why);
+  put('data/archive', 'a file');
+  await refused(/nothing was removed: the archive failed: .*not a plain folder/);
+  fs.rmSync(path.join(root, 'data/archive'));
+  put(`data/archive/beast-move-${l.seen}/x`, 'x');
+  await refused(/nothing was removed: the archive failed: .*is there already/);
+  assert.equal(fs.readFileSync(path.join(root, B, 'transcripts/lost.jsonl'), 'utf8'), event(1));
+  assert.deepEqual(fs.readdirSync(path.join(root, `data/archive/beast-move-${l.seen}`)), ['x']);
+});
+
+test('an old login file goes only when the portal\'s own is newer and has all it names', async () => {
+  const old = (rel: string, v: unknown) => {
+    put(`${B}/${rel}`, v);
+    fs.utimesSync(path.join(root, B, rel), 1e9, 1e9);
+  };
+  put('config/config.json', { fff: { url: SECRET }, port: 2 });
+  put('data/users.json', [{ username: 'ben', hash: 'n' }]);
+  put(`${CELL}/users.json`, [{ username: 'kyled', hash: 'n' }]);
+  put('data/api-keys.json', [{ name: 'a', sha256: 'n' }]);
+  put('data/machine-tokens.json', { beast: 'n' });
+  put('data/auth-sessions.json', {});
+  put('data/push-subscriptions.json', []);
+  put('migrate/stage/beast/config.json', { fff: { url: 'old' } });
+  fs.utimesSync(path.join(root, 'migrate/stage/beast/config.json'), 1e9, 1e9);
+  old('users.json', [{ username: 'ben', hash: SECRET }, { username: 'kyled', hash: SECRET }]);
+  old('users.json.1', [{ username: 'gone', hash: SECRET }]);
+  old('api-keys.json', [{ name: 'a', sha256: SECRET }, { name: 'revoked', sha256: SECRET }]);
+  old('machine-tokens.json', { beast: SECRET, 'was:m9': SECRET });
+  old('auth-sessions.json', { [SECRET]: { username: 'ben', expires: 5 } });
+  old('auth-sessions.json.1', { [SECRET]: { username: 'ben', expires: Date.now() + 1e9 } });
+  old('push-subscriptions.json', [{ endpoint: SECRET }]);
+  old('outside-watch.json', { topic: SECRET });
+  put('data/vapid.json', { publicKey: 'n' });
+  old('vapid.json', { publicKey: SECRET });
+  const l = (await compareLeftovers(root))!;
+  const by = Object.fromEntries(l.files.map((f) => [f.rel.replace(/^beast\/(data\/)?/, ''), f.why ?? f.held]));
+  delete by['state.json'];
+  const kept = (w: string) => `it may hold secrets: ${w}`;
+  assert.deepEqual(by, {
+    'config.json': 'login', 'users.json': 'login', 'machine-tokens.json': 'login', 'auth-sessions.json': 'login',
+    'users.json.1': kept('1 of its 1 entries are in no portal\'s file now'),
+    'api-keys.json': kept('1 of its 2 entries are in no portal\'s file now'),
+    'auth-sessions.json.1': kept('1 of its 1 entries are in no portal\'s file now'),
+    'push-subscriptions.json': kept('1 of its 1 entries are in no portal\'s file now'),
+    'vapid.json': kept('nothing here can tell whether it is superseded'),
+    'outside-watch.json': kept('the portal has no such file of its own now'),
+  });
+  assert.ok(!describe(l, true).join('\n').includes(SECRET));
 });
 
 test('it is not removed while a portal lost what the comparison saw there', async () => {

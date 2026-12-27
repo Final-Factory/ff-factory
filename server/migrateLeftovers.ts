@@ -3,8 +3,9 @@
 // removes that one folder, only for the state of it a person has seen the comparison of.
 //
 //   node server/migrateLeftovers.ts <root> [--all]                          compares, writes nothing
-//   node server/migrateLeftovers.ts <root> --remove --by LOGIN --seen ID [--lose N]
+//   node server/migrateLeftovers.ts <root> --remove --by LOGIN --seen ID [--lose N | --archive N]
 //
+// --archive keeps the N files that are only in the stage, in <root>/data/archive/beast-move-<ID>, before it removes the stage.
 // It prints paths, sizes, dates, counts and record ids: never a file's text, and of a file that holds secrets only its path.
 // The December split's undo data (data/backups, .h4-*) is not read as a portal's own copy: it goes one day too.
 import { createHash } from 'node:crypto';
@@ -14,6 +15,7 @@ import zlib from 'node:zlib';
 import { ATTACHMENT_DEFAULTS, type AttachmentRecord } from './attachments.ts';
 import { guardRecord } from './h4Chats.ts';
 import { lstat, plainSize } from './h4Files.ts';
+import { copyFile, ownerOf } from './h4Reports.ts';
 import { readTombstone } from './mediaRetention.ts';
 import { redactSecrets } from './secrets.ts';
 import { SECRET_FILES } from './vmMigration.ts';
@@ -27,6 +29,7 @@ export const HELD = {
   deleted: 'a portal deleted it by its own rules (old chats, pictures, attachments)',
   resume: 'Claude Code\'s own file of a conversation whose history a portal has, or deleted by its rules',
   tool: 'the move\'s own list, or a shortcut made from a file beside it',
+  login: 'an old login file: the portal\'s current one is newer and has every entry it names, or it expired',
   only: 'ONLY HERE',
 } as const;
 export type Held = keyof typeof HELD;
@@ -151,7 +154,10 @@ class Live {
     const own = portals(root);
     this.datas = own.map((r) => path.join(r, 'data'));
     for (const r of own) {
+      const archives = path.join(r, 'data', 'archive');
       const skip = new Set([path.join(r, 'data', 'backups')]);
+      // A copy that stopped half way is no copy.
+      if (lstat(archives)?.isDirectory()) for (const n of fs.readdirSync(archives)) if (n.endsWith(PARTIAL)) skip.add(path.join(archives, n));
       for (const top of ['config', 'data', 'review', 'secrets', path.join('home', '.claude')]) {
         for (const { file, size } of plainFiles(path.join(r, top), skip)) {
           if (sizes.has(size)) this.bySize.set(size, [...(this.bySize.get(size) ?? []), file]);
@@ -324,6 +330,53 @@ export function recordsIn(v: unknown): Set<string> {
   return out;
 }
 
+// ---------------------------------------------------------------- the login files
+
+/** The settings in a config by their place (`fff/url`), never their value. */
+function settingsIn(v: unknown, at = ''): string[] {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return [at];
+  return Object.entries(v).flatMap(([k, x]) => settingsIn(x, `${at}/${JSON.stringify(k)}`));
+}
+/** Each entry's name; undefined when one has none: then nothing can be said of the file. */
+const names = (v: unknown, key: string) => {
+  if (!Array.isArray(v)) return undefined;
+  const out = v.map((x) => (x as Record<string, unknown> | null)?.[key]);
+  return out.every((n): n is string => typeof n === 'string' && n !== '') ? out : undefined;
+};
+const isMap = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** What a login file has entries for, by a name that is no secret; undefined when it is not such a file. `now`: expired ones are none. */
+const LOGIN_ENTRIES: Record<string, (v: unknown, now: number) => string[] | undefined> = {
+  'config.json': (v) => (isMap(v) ? settingsIn(v) : undefined),
+  'users.json': (v) => names(v, 'username'),
+  'api-keys.json': (v) => names(v, 'name'),
+  // `next:` and `was:` are a deploy's, not a machine's (server/machineTokens.ts).
+  'machine-tokens.json': (v) => (isMap(v) ? Object.keys(v).filter((k) => !k.includes(':')) : undefined),
+  'push-subscriptions.json': (v) => names(v, 'endpoint'),
+  'outside-watch.json': (v) => (isMap(v) ? Object.keys(v) : undefined),
+  // A session has no name but its own key: a copy is superseded when all of them expired.
+  'auth-sessions.json': (v, now) => (isMap(v) ? Object.entries(v).filter(([, s]) => !(Number((s as { expires?: unknown } | null)?.expires) <= now)).map(([k]) => k) : undefined),
+};
+
+/**
+ * Whether the main portal's current file supersedes this copy of a login file: it is whole, written later, and it or the
+ * same file of a cell has an entry for each of the copy's. Answers why not, in counts only.
+ */
+function loginKept(file: string, st: fs.Stats, name: string, root: string, datas: string[], now: number): string | undefined {
+  const entries = LOGIN_ENTRIES[name];
+  if (!entries) return 'nothing here can tell whether it is superseded';
+  const place = (data: string) => (name === 'config.json' ? path.join(path.dirname(data), 'config', name) : path.join(data, name));
+  const main = place(path.join(root, 'data'));
+  const current = lstat(main);
+  if (!current?.isFile() || !entries(readJson(main), now)) return 'the portal has no such file of its own now';
+  if (current.mtimeMs <= st.mtimeMs) return 'the portal\'s own is not newer';
+  const old = entries(readJson(file), now);
+  if (!old) return 'it is not whole';
+  const have = new Set(datas.flatMap((d) => (lstat(place(d))?.isFile() ? (entries(readJson(place(d)), now) ?? []) : [])));
+  const lost = old.filter((e) => !have.has(e)).length;
+  return lost ? `${lost} of its ${old.length} entries are in no portal's file now` : undefined;
+}
+
 // ---------------------------------------------------------------- the comparison
 
 const TEXT = /\.(jsonl|log|md|txt|ndjson)(\.\d+)?(\.gz)?$/;
@@ -369,7 +422,11 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
     if (sha === undefined) return { held: 'only', why: 'it cannot be read' };
     if (await live.has(st.size, sha)) return { held: 'same' };
     // Its text is not looked into, so that nothing of it can be printed.
-    if (secret.has(rel.replace(/(\.json)\..*$/, '$1'))) return { held: 'only', why: 'it may hold secrets: not looked into, and no portal has the same file' };
+    const login = rel.replace(/(\.json)\..*$/, '$1');
+    if (secret.has(login)) {
+      const why = loginKept(file, st, path.posix.basename(login), root, live.datas, now);
+      return why === undefined ? { held: 'login' } : { held: 'only', why: `it may hold secrets: ${why}` };
+    }
 
     if (rel.startsWith('claude/')) {
       const id = rel.split('/')[2]?.replace(/\.jsonl$/, '') ?? '';
@@ -425,24 +482,102 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
 
 export const onlyHere = (l: Leftovers) => l.files.filter((f) => f.held === 'only');
 
-/** Removes the stage and nothing else; the reasons it does not are the error. */
-export async function removeLeftovers(root: string, o: { seen: string; lose: number }): Promise<{ stage: string; files: number; freedBytes: number }> {
+const PARTIAL = '.partial';
+const archiveOf = (root: string, seen: string) => path.join(root, 'data', 'archive', `beast-move-${seen}`);
+
+/**
+ * Copies what is only in the stage to the portal's data folder, each file read back and compared, before the stage goes.
+ * The folder appears under its name only when it is whole. Written as the data folder's owner, who alone may read it: root
+ * writes nothing in a folder another account could put a link in.
+ */
+async function archiveOnly(root: string, l: Leftovers, by: string): Promise<string> {
+  const to = archiveOf(root, l.seen);
+  const part = `${to}${PARTIAL}`;
+  const asOwner = ownerOf(path.join(root, 'data'));
+  const plain = (d: string) => {
+    if (!lstat(d)?.isDirectory()) throw new Error(`${d} is not a plain folder`);
+  };
+  const only: (StageFile & { sha256: string })[] = [];
+  for (const f of onlyHere(l)) {
+    const sha256 = await hashStart(path.join(l.stage, f.rel));
+    if (sha256 === undefined) throw new Error(`${f.rel} cannot be read`);
+    only.push({ ...f, sha256 });
+  }
+  asOwner(() => {
+    const parent = path.dirname(to);
+    if (!lstat(parent)) fs.mkdirSync(parent, { mode: 0o700 });
+    plain(parent);
+    if (lstat(to)) throw new Error(`${to} is there already`);
+    if (lstat(part)) {
+      plain(part);
+      fs.rmSync(part, { recursive: true });
+    }
+    fs.mkdirSync(part, { mode: 0o700 });
+  });
+  const sync = (p: string) => {
+    if (!posix) return; // Windows opens no folder
+    const fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+  const dirs = new Set([part]);
+  for (const f of only) {
+    const dst = path.join(part, 'files', f.rel);
+    asOwner(() => fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 }));
+    for (let d = path.dirname(dst); d !== part; d = path.dirname(d)) dirs.add(d);
+    copyFile(path.join(l.stage, f.rel), dst, asOwner);
+    asOwner(() => {
+      fs.chmodSync(dst, 0o600);
+      const h = createHash('sha256').update(fs.readFileSync(dst)).digest('hex');
+      if (h !== f.sha256) throw new Error(`the copy of ${f.rel} is not the same file`);
+      sync(dst);
+    });
+  }
+  asOwner(() => {
+    const list = path.join(part, 'archive.json');
+    const what = 'What only BEAST\'s copy of October 2026 (migrate/stage) had when it was removed (w11650, RUNBOOK.md "What the cut-over leaves")';
+    fs.writeFileSync(list, `${JSON.stringify({ what, by, at: new Date().toISOString(), files: only.map((f) => ({ path: f.rel, bytes: f.bytes, modified: new Date(f.mtimeMs).toISOString(), sha256: f.sha256 })) }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    sync(list);
+    for (const d of dirs) sync(d);
+    fs.renameSync(part, to);
+    sync(path.dirname(to));
+    const n = (fs.readdirSync(path.join(to, 'files'), { recursive: true, withFileTypes: true }) as fs.Dirent[]).filter((e) => e.isFile()).length;
+    if (n !== only.length) throw new Error(`${to} has ${n} files, not ${only.length}`);
+  });
+  return to;
+}
+
+/** Removes the stage and nothing else, after it archived what is only there when `archive` says so; the reasons it does not are the error. */
+export async function removeLeftovers(root: string, o: { seen: string; lose?: number; archive?: number; by?: string }): Promise<{ stage: string; files: number; freedBytes: number; archived?: string }> {
   const l = await compareLeftovers(root);
   if (!l) throw new Error('there is no migrate/stage: nothing to remove');
   if (l.problems.length) throw new Error(`nothing was removed: ${l.problems.join('; ')}`);
   if (l.seen !== o.seen) throw new Error(`nothing was removed: the folder, or what is only in it, is not what was seen (${o.seen}; now ${l.seen}): compare again`);
   const only = onlyHere(l).length;
-  if (only !== o.lose) throw new Error(`nothing was removed: ${only} files are only here, and --lose says ${o.lose}`);
+  const [word, n] = o.archive === undefined ? ['--lose', o.lose ?? 0] : ['--archive', o.archive];
+  if (o.archive !== undefined && o.lose !== undefined) throw new Error('nothing was removed: --lose or --archive, not both');
+  if (only !== n) throw new Error(`nothing was removed: ${only} files are only here, and ${word} says ${n}`);
   const free = () => {
     const s = fs.statfsSync(path.dirname(l.stage));
     return s.bavail * s.bsize;
   };
   const beside = () => fs.readdirSync(path.dirname(l.stage)).filter((n) => n !== 'stage').sort().join('\n');
   const [before, siblings] = [free(), beside()];
+  let archived: string | undefined;
+  if (o.archive) {
+    try {
+      archived = await archiveOnly(path.resolve(root), l, o.by ?? '');
+    } catch (e) {
+      throw new Error(`nothing was removed: the archive failed: ${(e as Error).message}`);
+    }
+  }
   fs.rmSync(l.stage, { recursive: true }); // removes a link itself, never what it points at
   if (lstat(l.stage)) throw new Error('the stage is still there');
   if (beside() !== siblings) throw new Error('the stage is removed, and what is beside it changed meanwhile: look at the migrate folder');
-  return { stage: l.stage, files: l.files.length, freedBytes: free() - before };
+  return { stage: l.stage, files: l.files.length, freedBytes: free() - before, archived };
 }
 
 // ---------------------------------------------------------------- the command
@@ -475,12 +610,13 @@ export function describe(l: Leftovers, all = false): string[] {
   if (only.length) out.push('', 'Only here:');
   for (const f of all ? only : only.slice(0, SHOWN)) out.push(`  ${f.rel} (${size(f.bytes)}, ${day(f.mtimeMs)}): ${all || (f.why ?? '').length <= WHY_CHARS ? f.why : `${f.why!.slice(0, WHY_CHARS)} ... (--all lists them)`}`);
   if (!all && only.length > SHOWN) out.push(`  and ${only.length - SHOWN} more (--all lists them)`);
+  if (only.length) out.push('', `The removal with --archive ${only.length} would keep these in ${path.join(path.resolve(l.stage, '../..'), 'data', 'archive', `beast-move-${l.seen}`)}.`);
   if (l.problems.length) out.push('', 'It would not be removed now:', ...l.problems.map((p) => `  ${p}`));
   out.push('', `Seen: ${l.seen}, only here: ${only.length}. Nothing was changed.`);
   return out.map(redactSecrets);
 }
 
-const USAGE = 'Usage: node server/migrateLeftovers.ts <root> [--all] | <root> --remove --by LOGIN --seen ID [--lose N]';
+const USAGE = 'Usage: node server/migrateLeftovers.ts <root> [--all] | <root> --remove --by LOGIN --seen ID [--lose N | --archive N]';
 
 async function main(argv: string[]) {
   const [root, ...rest] = argv;
@@ -490,12 +626,13 @@ async function main(argv: string[]) {
     console.log(l ? describe(l, words === '--all').join('\n') : 'There is no migrate/stage: nothing is left over.');
     return;
   }
-  const m = /^--remove --by ([A-Za-z0-9_-]{1,64}) --seen ([0-9a-f]{16})(?: --lose (\d{1,6}))?$/.exec(words);
+  const m = /^--remove --by ([A-Za-z0-9_-]{1,64}) --seen ([0-9a-f]{16})(?: --(lose|archive) (\d{1,6}))?$/.exec(words);
   if (!root || root.startsWith('-') || !m) {
     console.error(USAGE);
     process.exit(2);
   }
-  const r = await removeLeftovers(root, { seen: m[2], lose: Number(m[3] ?? 0) });
+  const r = await removeLeftovers(root, { seen: m[2], by: m[1], ...(m[3] === 'archive' ? { archive: Number(m[4]) } : { lose: Number(m[4] ?? 0) }) });
+  if (r.archived) console.log(`Archived ${m[4]} files that were only there in ${r.archived}, each compared with its original.`);
   console.log(`Removed ${r.stage}: ${r.files} files, by ${m[1]}. The disk has ${size(r.freedBytes)} more free.`);
 }
 
