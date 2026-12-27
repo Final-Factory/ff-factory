@@ -388,6 +388,8 @@ export class Rig {
     p.sessions.get(w.id)?.stop?.();
     await until('it stopped', async () => !(await this.look(w.side)).live.includes(w.id));
     p.store.putWork({ ...p.store.work.get(w.request)!, status: 'done' } as WorkItem);
+    // It ran as a standing agent only to need no sandbox, and a standing agent never counts as finished (w11194).
+    p.store.sessions.get(w.id)!.kind = 'worker';
     this.tellWork(w.side);
     await until('its daemon told that its request is closed', async () => !(await this.look(w.side)).owned.includes(w.id));
   }
@@ -488,6 +490,7 @@ export class Rig {
     };
     old();
     await this.tickBoth();
+    await this.op(side, 'waits');
     const plan = await this.ask<'cleanup_result'>(side, { type: 'cleanup_now', dryRun: true });
     for (const x of plan.summary?.planned ?? []) {
       const rel = path.relative(this.scratch, x.path);

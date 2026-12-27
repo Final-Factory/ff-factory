@@ -87,6 +87,10 @@ interface Inside {
   pause: { command(paused: boolean): void };
   cfg: { parentAdmission?: unknown };
   reportToParent(linked: boolean): void;
+  closedSince?: object;
+  doneSince?: object;
+  noteClosed?(): void;
+  lookTempIds?(): Promise<void>;
   /** Only a daemon that shares its worker root with another says these (w11545). */
   sharedRootTick?(): void;
   entries: Map<string, { s: SessionHandle }>;
@@ -173,6 +177,8 @@ async function main() {
     procs: () => [],
   });
   me.awake = () => undefined;
+  let waited = 0;
+  for (const c of [me.closedSince, me.doneSince]) if (c) Object.assign(c, { now: () => Date.now() + waited });
   if (me.children) Object.assign(me.children.d, { script: import.meta.filename, nodeArgs: ['--no-warnings'] });
 
   // A message's answer goes to whoever asked: the test when it handed the message in here, else the portal.
@@ -227,6 +233,14 @@ async function main() {
         await me.leftovers.tick();
       }
       return ended;
+    },
+    /** The 30 minutes a closed worker's folder waits pass, looked at each minute as its own timer does (w11194). */
+    waits: async () => {
+      await me.lookTempIds?.();
+      for (let i = 0; i <= 31; i++) {
+        me.noteClosed?.();
+        if (i < 31) waited += 60_000;
+      }
     },
     /** Whether `session` would be given FFU slot `slot` now, judged on the facts this daemon wrote for its workers. */
     slot: ({ slot, session }: { slot: string; session: string }) => {

@@ -4560,7 +4560,8 @@ export class Daemon {
       openWhole: (dir) => this.openWhole(dir),
       // Before the portal's welcome nobody knows which stopped workers a request waits for (w1379): every worker folder stays.
       // w11545: and so before the other daemon's word.
-      resumable: this.welcomed && !peer?.unknown ? [...this.resumable].flatMap((id) => this.sessionTemps(id)) : this.agentTempRoots(),
+      // w11194: one that may be started again (a standing agent, a queued message) is waited for too, so no plan names its folder.
+      resumable: this.welcomed && !peer?.unknown ? [...new Set([...this.resumable, ...(this.mayReturn ?? [])])].flatMap((id) => this.sessionTemps(id)) : this.agentTempRoots(),
       ...(this.welcomed && this.owners ? {} : { waitersUnknown: true }),
       workerTemps: { roots: this.agentTempRoots(), known: (id) => this.portalKnows(id), ...(this.workerTempsKept() ? { keepAll: true } : {}) },
       keptSandboxes: this.rootSandboxes().flatMap((s) => {

@@ -2,7 +2,7 @@
  * w11194: a closed worker's folder waits from the later of its last write and the moment this daemon first saw the worker closed;
  * a queued message or a cut-off turn keeps a worker from counting as closed; and each delete asks once more right before it.
  */
-import { test, type TestContext } from 'node:test';
+import { after, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -82,9 +82,14 @@ interface Inner {
   ensureBashTmp(): Promise<void>;
 }
 
+// What a daemon still wrote as its own test ended.
+const roots: string[] = [];
+after(() => roots.forEach((r) => removeTree(r)));
+
 /** A real daemon over an open link, told of A and B, both stopped with their requests closed; `pass` moves its closed clock. */
 function place(t: TestContext) {
   const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'ff-wait-'));
+  roots.push(root);
   const temp = path.join(root, 'tmp');
   const app = path.join(root, 'daemon');
   for (const d of [temp, app]) fs.mkdirSync(d);
@@ -308,7 +313,7 @@ for (const [rule, min] of [['agent-temp', 600], ['temp-old', 9 * 24 * 60]] as co
     i.ws = { ...(i.ws as object), readyState: 1 };
     i.welcomedLink = i.ws;
     i.mayReturn = new Set([A]); // a standing agent is always in it
-    assert.equal((await general(i, temp)).run.removed.length, 0);
+    assert.deepEqual((await general(i, temp)).rules, [], 'not even planned, so a list-only pass promises nothing');
     assert.ok(fs.existsSync(dir));
     i.mayReturn = new Set();
     assert.equal((await general(i, temp)).run.removed.length, 1);

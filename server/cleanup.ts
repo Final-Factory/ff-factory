@@ -340,7 +340,7 @@ export function neverDelete(p: string, g: CleanupGuard, opts: { claudeWorktrees?
   for (const k of g.keptSandboxes ?? []) if (within(p, k.path) || within(k.path, p)) return `${k.path}: ${k.why}`;
   for (const k of g.keep) if (k && (within(p, k) || within(k, p))) return `kept (${k})`;
   for (const k of g.inUse) if (k && (within(p, k) || within(k, p))) return `in use by a running agent (${k})`;
-  for (const k of g.resumable ?? []) if (k && (within(p, k) || within(k, p))) return `a stopped session's folder that its open request will resume (${k})`;
+  for (const k of g.resumable ?? []) if (k && (within(p, k) || within(k, p))) return `a stopped session's folder that its open request will resume, or that may be started again (${k})`;
   if (within(p, `${g.home}/torque`)) return 'torque';
   const seg = protectedSegment(parts, opts.claudeWorktrees);
   if (seg) return seg;
@@ -3002,9 +3002,9 @@ const NESTED_RULE = 'ffu-slot-nested-target';
 const RECHECK_RULES = new Set([NESTED_RULE, 'ffu-runner-temp', 'ffu-slot-gone-target', 'old-tool-copy', 'player-cache-old', 'small-leaving', 'leftover']);
 /**
  * w11194: in the temp folder of a worker that may come back while a pass works through its list, whatever the rule. Not what a rule
- * takes from a running or waiting worker by design (inSession), but for the bulk of a finished one.
+ * takes from a running or waiting worker by design (inSession), but for the bulk of a finished one. An ffu slot lies in none: it has its own checks.
  */
-const inWorkerTemp = (it: CleanupItem) => (!it.inSession || it.rule === 'finished-session-bulk') && /(^|[\\/])ffa-[^\\/]/i.test(it.path);
+const inWorkerTemp = (it: CleanupItem) => !it.ffuSlot && (!it.inSession || it.rule === 'finished-session-bulk') && /(^|[\\/])ffa-[^\\/]/i.test(it.path);
 /** What the clean-up says of a worker that has not counted as closed for long enough (w11194), before the minutes. */
 export const CLOSED_LATELY = 'its worker counts as closed for less than';
 const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
