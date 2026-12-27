@@ -23,6 +23,7 @@ import { ghSpendHooks, rateLimitReader } from './ghSpendHook.ts';
 import { readChainHook } from './readChainHook.ts';
 import { gitIdentityEnv } from './publicGit.ts';
 import { usageEnv } from './usage.ts';
+import { FFU_SLOTS_PARAM } from '../shared/ffuSlotClear.ts';
 import type { StandingToolGroup } from '../shared/types.ts';
 import { WORK_LIVE_STATES, type WorkLiveState } from '../shared/workState.ts';
 import type { SecretRules } from './secretGuard.ts';
@@ -310,6 +311,7 @@ export const CATALOG = {
   /** w5929: a clean-up worker asks its own machine's daemon for one clean-up pass now (Agents.workerCleanup). */
   machine_cleanup: {
     dry_run: z.boolean().optional().describe('List what the pass would remove and what it would keep, removing nothing.'),
+    ffu_slots: z.array(z.string()).optional().describe(FFU_SLOTS_PARAM),
   },
   /** w8518: a worker asks its own Windows machine's daemon to run prompt-rules --remove-gone (Agents.workerRemoveGone). */
   firewall_remove_gone: {},

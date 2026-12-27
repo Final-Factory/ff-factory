@@ -1195,6 +1195,10 @@ the pass would remove (stale output included) with sizes and why, and what it wo
 nothing. Every pass is logged in full (path, size, why) on the computer (`cleanup-log.jsonl`) and, for a machine, on
 the portal too (`data/cleanup/<machine>/cleanup-log.jsonl`); `cleanup_log` shows a computer's newest passes.
 
+**Named ffu slots only (w11640).** `machine_cleanup` with `ffu_slots: ["slot1", "slot2"]` runs no pass: it removes the whole
+`target/` of those released ffu slots, warm or not, and looks at nothing else ([ffu-sandboxes.md](ffu-sandboxes.md#named-slots-only-w11640)).
+It works while the computer's clean-up is list-only (`staleOutput` `dry-run`) and leaves that setting alone.
+
 **Settings**: `hostGuard.cleanup.staleOutput` (this host) and `machines.cleanup.staleOutput` (every machine), with
 `set_app_config`, applied at once: `mode` (`on` default, `dry-run`: measured and reported, nothing removed, or
 `off`), `everyHours` (24), `untouchedHours` (24), `shaBuildDays` (2), `runRetentionDays` (14), `logRetentionDays`

@@ -24,6 +24,7 @@ import type { BenchHourRow } from '../shared/benchHours.ts';
 import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import type { UsageSample } from '../shared/usageHistory.ts';
 import type { HeavyBar, ShellBars } from '../shared/workSettings.ts';
+import type { FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import type { AttachmentRef, BenchLock, FfuSlotsReport, BenchPriority, BenchQueueReport, NoTimedRuns, TimedAskMark, BenchState, BenchWarning, CompactionTrigger, CleanupSummary, HostHealth, HostStats, ImageFile, ImageInput, Machine, MachinePause, LiveStageStep, MachineSandbox, PermissionMode, PersonPlayReport, PlayerCacheReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, TranscriptEvent, UnitySlotsReport, WorkerFenceReport } from '../shared/types.ts';
 
 /**
@@ -462,6 +463,11 @@ export type ToDaemon =
    * carrying the pass's summary; `dryRun`: plan only, nothing removed (older daemons ignore both and run a real pass).
    */
   | { type: 'cleanup_now'; id?: string; dryRun?: boolean }
+  /**
+   * w11640: remove the build output (`target/`) of these released ffu slots and nothing else, answered by an `ffu_slots_cleared`.
+   * A message of its own, not a field on `cleanup_now`: an older daemon would ignore the field and run a whole real pass.
+   */
+  | { type: 'ffu_slots_clear'; id: string; slots: string[]; dryRun?: boolean; by: string }
   /** w10337: FFU work was just refused there for disk space: a low-space pass now, unless one runs or ran minutes ago, or a timed run holds it. An older daemon ignores it. */
   | { type: 'cleanup_room'; why: string }
   /** w8518: run `worker.ts prompt-rules --remove-gone` now (a worker's firewall_remove_gone), answered by a `remove_gone_result`. */
@@ -808,6 +814,8 @@ export type FromDaemon =
   | { type: 'usage_history_sync'; samples: UsageSample[] }
   /** The answer to a `cleanup_now` with an id (w459). */
   | { type: 'cleanup_result'; id: string; ok: boolean; summary?: CleanupSummary; error?: string }
+  /** w11640: the answer to an `ffu_slots_clear`: what went (or would go) and why each other slot stayed. */
+  | { type: 'ffu_slots_cleared'; id: string; ok: boolean; result?: FfuSlotClearResult; error?: string }
   /** w8518: the answer to a `remove_gone_now`: the run's whole output (both lists, every removed: and kept line). */
   | { type: 'remove_gone_result'; id: string; ok: boolean; output: string; error?: string }
   /** The answer to a `disk_usage_now` (w8091): the last breakdown kept, and the scan running now. */

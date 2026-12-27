@@ -1101,6 +1101,27 @@ the slot (cargo reads `.cargo/config.toml` from the working folder up, not from 
 named `$repo/target/<dir>` itself (before ffu PR #1154 the three scripts above did). LothDesktop, 2026-11-25: 828 MB to
 1.9 GB in three held slots, two untouched for 9 days. Tests: `ffuSlots.test.ts`, `ffuSlotCheck.test.ts` (w5796).
 
+### Named slots only (w11640)
+
+`machine_cleanup {machine: "biscuit", ffu_slots: ["slot1", "slot2"], dry_run: true}` (`machine/ffuSlotClear.ts`; a disk
+clean-up worker leaves `machine` out, its own is meant) removes the whole `target/` of the named slots and touches nothing
+else: not the checkout, cargo's home, the stashes, another slot, nor any other rule's folders. It is a person's choice of
+slots, so the warm-slot keep rule does not apply, and the slot's next take builds cold.
+
+- **Names only.** A path, an empty list, or one name that is no slot on that computer refuses the whole call.
+- **Checked right before the delete, under the slots' lock** (`.lock`, the one each take holds), which stays held until the
+  delete ends: the slot is released, no take, release or sweep is under way, no process runs from it, its `target` is a plain
+  folder, and no git repo lies in it (a bare one with everything pushed may). The checks run again after the size walk and after the rename to its
+  `.ffdel` name; a slot that fails one stays (put back if it was renamed), and the answer gives the reason. A lock left by a
+  stopped process is never taken over here: the next take clears it.
+- **Links.** On Linux and macOS a link inside `target` goes as a link and what it leads to stays. On Windows a link or
+  junction that leads out of `target` keeps the slot, with its path in the reason.
+- **List-only computers.** It works with `staleOutput` `dry-run` and does not change it. `dry_run: true` lists what the real
+  run would remove, with sizes.
+- **Log.** Each run is one `ffu-slots` entry in the clean-up log: each folder with its size, and who asked.
+- A project's own portal still answers that the main portal must be asked (w11545). A daemon older than w11640 ignores the
+  message and removes nothing.
+
 ## Seven crates unoptimised (w10332)
 
 A slot builds `ffu-server`, `ffu-client`, `ffu-headless`, `ffu-agent`, `ffu-bots`, `ffu-gateway` and `ffu-mcp` at opt-level 0

@@ -368,7 +368,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // "the portal" asked, and saves with the computer's own git login.
 // w11617 (no bump): `noPlayers?` in `workBars` of `bench_priorities` (portal to daemon), the no-game-players hold. An older
 // daemon ignores the field (its guard then lets a player started by hand through, as before) and an older portal never sends it.
-const DECIDED = { protocol: 9, fingerprint: '942d5339f754f456' };
+// w11640 (no bump): `ffu_slots_clear` (portal to daemon) and its answer `ffu_slots_cleared`: machine_cleanup's ffu_slots. A new message, not
+// a field of `cleanup_now`, so that an older daemon ignores it and removes nothing (the call times out and says so) instead of running a
+// whole pass; an older portal never sends it.
+const DECIDED = { protocol: 9, fingerprint: '2c946ffaa9e775ce' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

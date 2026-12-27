@@ -58,6 +58,7 @@ import { ciWaitGates } from './resumable.ts';
 import { sweepEnded } from './heavyWork.ts';
 import { findWork, missingWork, unreadWork } from './peerLedger.ts';
 import { openWorkBySession, type SlotTurn, slotLineRank, NO_SLOT_COMING, slotSleepers, slotTurn, slotUnconfirmed, slotWaitsOf, slotsSetAsideElsewhere, type SlotWait } from './ffuSlotWait.ts';
+import { FFU_SLOTS_PARAM, describeFfuSlotClear, ffuSlotsAsked } from '../shared/ffuSlotClear.ts';
 import type { FfuSlotsReport } from '../shared/types.ts';
 import { inlineReviewMedia, MEDIA_FILE, oldReviewReads, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
@@ -424,7 +425,7 @@ export const noTimedWaitNotice = (id: string, line: string, machine: string, why
 export const WORKER_REMOVE_GONE_TOOL = "Windows worker installs only: ask this machine's daemon to run `worker.ts prompt-rules --remove-gone` (for when your account cannot read root.json). Prints Before allow rules, runs firewall.ps1 -RemoveGone via one UAC prompt on the desktop (ask the person with waiting_on_person to click), then prints After. Deletes only allow rules on finalfactory.exe/unity.exe whose binary is gone from a fixed local drive; keeps present/unknown/group/block/port-22 rules. Allowed only when your request names remove-gone (or this tool) and this machine's id; 15 min cooldown after any run. Runs in background (up to 20 min) and returns output as a [remove-gone] message (also logged in remove-gone-*.log).";
 
 /** w5929: the worker's machine_cleanup (Agents.workerCleanup). */
-export const WORKER_CLEANUP_TOOL = "Only on a disk clean-up request of this machine (filed with disk_cleanup; refused otherwise): ask this machine's daemon for one low-disk clean-up pass inside the install folder. Takes FF Factory leftovers idle 15 min, prunes stale cargo target units in idle FFU runner workspaces, and deletes whole idle runner workspaces only below disk_critical_gb or after 14 days untouched (never while a job runs). Runs in background (minutes) and replies via [clean-up] message. dry_run: preview without deleting.";
+export const WORKER_CLEANUP_TOOL = "Only on a disk clean-up request of this machine (filed with disk_cleanup; refused otherwise): ask this machine's daemon for one low-disk clean-up pass inside the install folder. Takes FF Factory leftovers idle 15 min, prunes stale cargo target units in idle FFU runner workspaces, and deletes whole idle runner workspaces only below disk_critical_gb or after 14 days untouched (never while a job runs). Runs in background (minutes) and replies via [clean-up] message. dry_run: preview without deleting. ffu_slots [\"slot1\"]: no pass; only those released FFU slots' target folders go.";
 
 /**
  * w7865 (lothsahn: FF1 reference stills "stop queueing for hours behind LothDesktop's game sandboxes"): w7836's stills
@@ -1784,7 +1785,7 @@ export class Agents {
             blocked_on: async (a) => this.declareBlocked(info.id, a),
             request_pair: async (a) => this.requestPair(info.id, a),
             hand_up_requests: async (a) => this.orchestrators.handUp(info.id, a as { items: HandUpItem[]; request?: string }),
-            machine_cleanup: async (a) => this.workerCleanup(info, m, a.dry_run === true),
+            machine_cleanup: async (a) => this.workerCleanup(info, m, a.dry_run === true, ffuSlotsAsked(a.ffu_slots)),
             firewall_remove_gone: async () => this.workerRemoveGone(info, m),
             message_pair: async (a) => this.messagePair(info, a),
             unity: async (a) => {
@@ -9596,13 +9597,14 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * for any other worker, and for another machine. The pass walks the whole disk (153 s on m3, w5222), so its result comes back
    * as a message, as the dispatcher's does (w5278).
    */
-  async workerCleanup(info: SessionInfo, m: Machine, dryRun: boolean): Promise<string> {
-    if (!this.diskCleanupOf(info, m).length) {
+  async workerCleanup(info: SessionInfo, m: Machine, dryRun: boolean, ffuSlots?: string[]): Promise<string> {
+    const cleanupIds = this.diskCleanupOf(info, m);
+    if (!cleanupIds.length) {
       throw new Error(`machine_cleanup is for a disk clean-up request of ${m.id} (one filed with disk_cleanup "${m.id}"), and none you are on is one. The daemon runs its own pass every hour; an FFU runner's job folder it keeps (14 days untouched, or 15 min on a critically low disk) goes in your report for the dispatcher's machine_cleanup on ${m.id}`);
     }
     if (m.local) throw new Error(`${m.id} is the portal's own host: its clean-up is the host guard's (host_recovery), not a daemon's; say so in your report`);
     if (this.workerCleanups.has(m.id)) return `A clean-up pass a worker started on ${m.id} is still running; its result comes to that worker as a [clean-up] message. Go on meanwhile.`;
-    const what = dryRun ? 'dry-run clean-up pass' : 'clean-up pass';
+    const what = ffuSlots ? `${dryRun ? 'dry run of the ' : ''}clean-up of ${ffuSlots.join(', ')}` : dryRun ? 'dry-run clean-up pass' : 'clean-up pass';
     this.workerCleanups.add(m.id);
     const tell = (text: string) => {
       try {
@@ -9611,13 +9613,14 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         console.warn(`machine_cleanup: could not tell ${info.id}: ${(e as Error).message}`);
       }
     };
-    this.machines
-      .cleanupNow(m.id, { dryRun })
+    const by = `worker ${info.id} on ${cleanupIds.join(', ')}${info.requestedBy ? `, for ${info.requestedBy.displayName}` : ''}`;
+    (ffuSlots ? this.machines.clearFfuSlots(m.id, { slots: ffuSlots, dryRun, by }).then(describeFfuSlotClear) : this.machines.cleanupNow(m.id, { dryRun }).then((r) => describeCleanupItems(r)))
       .then(
-        (r) => tell(`finished:\n${describeCleanupItems(r)}`),
+        (text) => tell(`finished:\n${text}`),
         (e) => tell(`failed: ${(e as Error)?.message ?? String(e)}`),
       )
       .finally(() => this.workerCleanups.delete(m.id));
+    if (ffuSlots) return `The ${what} on ${m.id} is running (only those slots' target folders). Its result comes to you as a [clean-up] message; go on meanwhile, or end your turn and it resumes you.`;
     return `The ${what} on ${m.id} is running (it walks the whole disk: minutes). Its result comes to you as a [clean-up] message; go on meanwhile, or end your turn and it resumes you. Then run \`ff-leftovers folders\` again to see what is left.`;
   }
 
@@ -12864,17 +12867,21 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         {
           machine: z.string(),
           dry_run: z.boolean().optional().describe('List what the pass would remove and what it would keep for a person, with sizes and why, removing nothing.'),
+          ffu_slots: z.array(z.string()).optional().describe(FFU_SLOTS_PARAM),
         },
-        wrap(async ({ machine, dry_run }) => {
-          if (ctx.role !== 'dispatcher') return describeCleanupItems(await mm.cleanupNow(machine, { dryRun: !!dry_run }));
+        wrap(async ({ machine, dry_run, ffu_slots }) => {
+          const slots = ffuSlotsAsked(ffu_slots);
+          const by = ctx.owner ? `${ctx.owner.displayName}'s orchestrator` : ctx.role === 'dispatcher' ? 'the dispatcher' : 'an /mcp client';
+          const pass = async (id: string) => (slots ? describeFfuSlotClear(await mm.clearFfuSlots(id, { slots, dryRun: !!dry_run, by })) : describeCleanupItems(await mm.cleanupNow(id, { dryRun: !!dry_run })));
+          if (ctx.role !== 'dispatcher') return pass(machine);
           // w5278: a pass walks the whole disk (153 s on m3, measured in w5222); the dispatcher goes on and gets its result as a message.
           const m = mm.require(machine);
-          const what = dry_run ? 'dry-run clean-up pass' : 'clean-up pass';
-          mm.cleanupNow(m.id, { dryRun: !!dry_run }).then(
-            (r) => this.notifyDispatcher(`[clean-up] The ${what} you started on ${m.id} finished:\n${describeCleanupItems(r)}`),
+          const what = slots ? `${dry_run ? 'dry run of the ' : ''}clean-up of ${slots.join(', ')}` : dry_run ? 'dry-run clean-up pass' : 'clean-up pass';
+          pass(m.id).then(
+            (text) => this.notifyDispatcher(`[clean-up] The ${what} you started on ${m.id} finished:\n${text}`),
             (e) => this.notifyDispatcher(`[clean-up] The ${what} you started on ${m.id} failed: ${(e as Error)?.message ?? String(e)}`),
           );
-          return `The ${what} on ${m.id} is running (it walks the whole disk: minutes); its result comes to you as a [clean-up] message, so go on meanwhile (w5278).`;
+          return `The ${what} on ${m.id} is running (${slots ? "only those slots' target folders" : 'it walks the whole disk: minutes'}); its result comes to you as a [clean-up] message, so go on meanwhile (w5278).`;
         }),
       ),
       tool(
