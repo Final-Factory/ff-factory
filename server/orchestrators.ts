@@ -14,7 +14,7 @@ import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
 import { LOOP_GUARD_RANGE, isPortalOnlyHub, type Config } from './config.ts';
 import type { Store } from './store.ts';
-import { isWith, gateOwnerOf, blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, gateWaitsOn, isHandedGate, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
+import { clearedByHand, isWith, gateOwnerOf, blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, gateWaitsOn, isHandedGate, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
 import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, LOST_CONVERSATION, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
@@ -9024,6 +9024,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   gateProblem(w: WorkItem, override?: string, others: readonly WorkBlocker[] = []): string | undefined {
     const open = gatesOf(w).filter((g) => !others.includes(g) && this.gateOpen(g));
     if (!open.length || override?.trim()) return undefined;
+    // w11654: nothing clears a named hold by itself, so the refusal says how it is cleared.
+    if (open.every(clearedByHand)) return `${w.id} is held on ${gatesName(open, this.now().getTime())} (${open.map((g) => g.what).join('; ')}), which nothing clears by itself. Once what it names has happened (for a person's go: that person said so), start it with override_gate saying who cleared it and why; otherwise leave it blocked (decide_work block with no new blocker blocks it again on these).`;
     return `${w.id} is gated on ${gatesName(open, this.now().getTime())} (${open.map((g) => g.what).join('; ')}), which has not cleared. A hold lifted or a "go" does not lift a gate: it starts by itself when they clear, and what people add meanwhile is kept for its worker. Start it anyway only on a person's own word to do so, passing it as override_gate; otherwise leave it blocked (decide_work block with no new blocker blocks it again on these).`;
   }
 

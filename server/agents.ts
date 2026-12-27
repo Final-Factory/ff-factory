@@ -385,7 +385,7 @@ const OVERRIDE_GATE = z
   .string()
   .max(300)
   .optional()
-  .describe("Only when a person said in their own words to start this request although a gate (decide_work block) is still open: their words. A lifted hold or a plain \"go\" does not lift a gate; refused without it while one is open.");
+  .describe("Only when a person said in their own words to start this request although a gate (decide_work block) is still open: their words. A lifted hold or a plain \"go\" does not lift a gate; refused without it while one is open. For a named hold that nothing clears by itself: who cleared it and why.");
 
 /** decide_work's blocker (w643), also one of its blockers (w754). */
 const BLOCKER_SHAPE = z.object({

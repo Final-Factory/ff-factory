@@ -181,6 +181,13 @@ test('w643: Blocked names its blocker, for every kind; a message held for its ma
   assert.equal(one(item('w9', { status: 'blocked', blocked: cases[0][0], sessionIds: ['a'] }), [session('a', { status: 'running' })])?.state, 'working');
 });
 
+test('w11654: a hold nothing clears by itself says who must clear it', () => {
+  const l = one(item('w9', { status: 'blocked', blocked: { kind: 'lock', ref: 'lothsahn-ffu-steam-setup-go', what: "lothsahn's go", at: ago(48), by: 'dispatcher' } }));
+  const who = item('w9', {}).requestedBy.displayName;
+  assert.deepEqual([l?.state, l?.waitsOn], ['blocked', [`${who}'s orchestrator or the dispatcher to clear lothsahn-ffu-steam-setup-go`]]);
+  assert.match(l!.why, /never clears by itself/);
+});
+
 test('workState: merged, follow-up pending, with the cleanup\'s reason', () => {
   const pr = { repo: 'Final-Factory/FinalFactory', number: 1024, state: 'merged' as const, at: ago(4) };
   const w = item('w342', { sessionIds: ['a'], prs: [pr], log: ['01:50 PR #1024 merged; still open: its brief asks for a step after the merge (a check, an audit, a verification)'] });
