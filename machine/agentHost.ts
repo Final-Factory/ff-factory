@@ -52,6 +52,7 @@ import { BEAT_STALE_MS, hostFiles, hostLook, readJson, type HostLook, type HostR
 import { startCheck } from '../server/startChecks.ts';
 import { setOwnGhEnv } from '../server/ownGh.ts';
 import { projectEnv } from '../server/projectRun.ts';
+import { listedHostEnv } from './hostEnvList.ts';
 
 export { pidAlive };
 export { BEAT_STALE_MS, hostFiles, hostLook, type HostLook, type HostRecord } from './hostLook.ts';
@@ -981,7 +982,7 @@ export class HostedSession implements SessionHandle {
     };
     let pid: number | Promise<number>;
     try {
-      pid = this.deps.launch ? this.deps.launch(f.dir, start) : launchHost(f.dir, start, hostEnv(start.spec), setup);
+      pid = this.deps.launch ? this.deps.launch(f.dir, start) : launchHost(f.dir, start, listedHostEnv(hostEnv(start.spec), this.deps.log), setup);
     } catch (e) {
       failed(e);
       return false;
