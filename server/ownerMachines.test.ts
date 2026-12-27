@@ -16,6 +16,7 @@ import { changeOwnerMachines, inScope, profileProblem, readOwnerMachines, roomFo
 import { matchAction } from './portalAct.ts';
 import { Projects, type ProjectRecord } from './projects.ts';
 import { Store } from './store.ts';
+import { removeTmp } from './testTmp.ts';
 import type { Machine } from '../shared/types.ts';
 
 const PW = 'correct horse battery staple';
@@ -112,7 +113,6 @@ test('w11546: no set_app_config key reaches the setting, and portal_action runs 
 
 test('w11546: a real hub: the admin, an owner, another project\'s owner and a member, with the setting off, own and all', { timeout: 120_000 }, async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w11546-'));
-  t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
   const data = path.join(base, 'data');
   const repo = path.join(base, 'repo');
   const home = path.join(base, 'home');
@@ -204,6 +204,8 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
   t.after(async () => {
     if (child.exitCode === null) child.kill();
     await exited;
+    // Only now: hooks run in the order they were added, and Windows removes no folder a live server holds (w11713).
+    removeTmp(base);
   });
   let log = '';
   child.stdout.on('data', (d) => (log += d));

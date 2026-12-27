@@ -505,6 +505,13 @@ export interface Config {
    */
   ffuSlotFence?: 'warn' | 'on';
   /**
+   * w11665 (server/failClosed.ts): a call whose guard hit an error of its own. "on" (unset) refuses it; "warn" lets it
+   * through with a log line, the recovery switch for a broken guard. A refusal the guard gives stays one either way. Read
+   * when a worker's process starts, so a change reaches each worker at its next turn; orchestrators and the operations
+   * worker hear it at their next call (w11670).
+   */
+  guardErrors?: 'warn' | 'on';
+  /**
    * w8067 (server/junctionRmWarn.ts): a Windows worker's Bash `rm -r` of a folder that holds a junction or other link (Git Bash's
    * rm deletes through a junction into its target). "on" (unset) refuses it in the PreToolUse guard and names
    * `cmd //c rd //s //q "..."`; "warn" only warns and lets it run (the w6266 stage: the recovery switch). Read when a worker's

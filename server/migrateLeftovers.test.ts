@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { archiveFiles } from './leftoversArchive.ts';
+import { each } from './leftoversUnused.ts';
 import { compareLeftovers, describe, onlyHere, onlyMasked, recordsIn, removeLeftovers } from './migrateLeftovers.ts';
 
 const SECRET = `ghp_${'b'.repeat(36)}`;
@@ -108,7 +109,7 @@ test('what no portal has is named, with what of it is missing, and no text', asy
     'transcripts/hub1.jsonl': '1 of 3 lines',
     'transcripts/lost.jsonl': 'no portal has it',
     'work.json': '1 records: items/w2',
-    [blob('new attachment')]: 'no portal has it',
+    [blob('new attachment')]: 'no portal has it, and the list of attachments beside it cannot be read',
     'users.json': 'it may hold secrets: the portal has no such file of its own now',
     'claude/-srv-fff/nobody.jsonl': 'no portal has it',
     'uploads/hub1/a.png': 'no portal has it',
@@ -158,7 +159,7 @@ test('text that is in no portal is kept, whatever a portal deleted or renamed', 
     'transcripts/reworded.jsonl': '1 of 2 lines', 'transcripts/end.jsonl.gz': '1 of 2 lines', 'transcripts/damaged.jsonl.gz': 'it cannot be unpacked',
     'claude:sdk1.jsonl': 'no portal has it', 'claude:sdk1/subagents/agent.jsonl': 'no portal has it',
     'work.json': 'an older version: a portal has every record it names, their text was not compared',
-    [blob('kept attachment')]: 'no portal has it', 'transcripts/recovered.jsonl': 'no portal has it',
+    [blob('kept attachment')]: 'no portal has it, and its record is not whole', 'transcripts/recovered.jsonl': 'no portal has it',
   });
 });
 
@@ -411,6 +412,214 @@ test('--archive keeps what is only there, whole and closed, before the stage goe
   assert.ok(!fs.existsSync(path.join(root, 'migrate/stage')));
   assert.deepEqual(tree().filter((p) => !p.startsWith(path.join('data', 'archive'))), before);
 });
+
+const PIC = (n: number) => `0000000${n}-1111-4222-8333-444444444444`;
+/** Puts a file of the stage with the date of the move. */
+const then = (rel: string, v: unknown, day = '2026-10-01') => {
+  put(`${B}/${rel}`, v);
+  fs.utimesSync(path.join(root, B, rel), new Date(day), new Date(day));
+};
+const NOW = Date.parse('2026-12-27T00:00:00Z');
+const look = async () => {
+  const l = (await compareLeftovers(root, NOW))!;
+  return { l, by: Object.fromEntries(l.files.map((f) => [f.rel.replace(/^beast\/data\/(uploads\/gone1\/)?/, ''), f.held === 'only' ? f.why : f.held])) };
+};
+
+test('a picture is unused only when it is old and no text of a portal names it', async () => {
+  for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) then(`uploads/gone1/${PIC(n)}.png`, `picture ${n}`);
+  then(`uploads/gone1/${PIC(9)}.png`, 'young', '2026-12-10');
+  then('uploads/gone1/a-sheet.png', 'a name that is no id');
+  then(`uploads/gone1/${PIC(1)}.md`, 'a text');
+  const listed = `beast/data/uploads/gone1/${PIC(1)}.png (1.0 kB, 2026-10-01): x`;
+  // The list this comparison prints, across two parts of a long text, and a name cut by the parts' border.
+  const pad = (n: number) => 'x'.repeat(n);
+  put('data/transcripts/hub1.jsonl', `${event(1, `${listed}, no portal has it`)}${pad((1 << 20) - 700)}${listed}${pad(2 << 20)}`);
+  put(`${CELL}/transcripts/cell1.jsonl`, `${pad((1 << 20) - 20)}${PIC(2).toUpperCase()}`);
+  put('data/transcripts/packed.jsonl.gz', zlib.gzipSync(event(1, `uploads/gone1/${PIC(3)}.png`)));
+  put('data/reports/r1.html', `<img src="${PIC(4)}.png">`);
+  put('projects/final-factory/config/notes.md', PIC(5));
+  // No lasting text of a portal: what the guard deleted, an older generation, the split's undo data, a rule's list.
+  put('data/data-guard-deleted.jsonl.1', `${JSON.stringify({ id: 'x', names: [PIC(6)] })}\n`);
+  put('data/orchestrator-memory/p/plan.old.md', PIC(8));
+  put('data/backups/h4/state.json', [PIC(7)]);
+  put('data/large-files/list.json', [PIC(7)]);
+  // A portal still knows its chat, and that names no picture.
+  then(`uploads/hub1/${PIC(1)}.webp`, 'of a chat that is there');
+  then(`uploads/hub1/${PIC(2)}.webp`, 'named by its path');
+  put('review/w1/index.html', `<img src="${PIC(1).replace('1111', '2222')}.png">`);
+  then(`uploads/gone1/${PIC(1).replace('1111', '2222')}.png`, 'on a review page');
+  put('projects/final-factory/agents/x/NOTES.md', PIC(1).replace('1111', '3333'));
+  then(`uploads/gone1/${PIC(1).replace('1111', '3333')}.png`, 'in an agent\'s notes');
+  const { l, by } = await look();
+  const chat = 'no portal has it, and a chat kept now names it';
+  const note = 'no portal has it, and a record or a note kept now names it';
+  assert.deepEqual(by, {
+    [`${PIC(1)}.png`]: 'unused', [`${PIC(2)}.png`]: chat, [`${PIC(3)}.png`]: chat, [`${PIC(4)}.png`]: note, [`${PIC(5)}.png`]: note,
+    [`${PIC(6)}.png`]: 'unused', [`${PIC(7)}.png`]: 'unused', [`${PIC(8)}.png`]: note, [`uploads/hub1/${PIC(2)}.webp`]: chat,
+    [`${PIC(1).replace('1111', '2222')}.png`]: note, [`${PIC(1).replace('1111', '3333')}.png`]: note,
+    [`${PIC(9)}.png`]: 'used in the last 30 days', 'a-sheet.png': 'no portal has it', [`${PIC(1)}.md`]: 'no portal has it',
+    [`uploads/hub1/${PIC(1)}.webp`]: 'unused', 'state.json': 'same',
+  });
+  assert.deepEqual(l.notes, []);
+  const text = describe(l, true, 1000).join('\n');
+  assert.match(text, /Would go for good: 4 files.*: 4 pictures and 0 attachments/);
+  assert.match(text, new RegExp(`--seen ${l.seen} --archive 11 --unused 4\\n`));
+  assert.match(text, /only here: 11, unused: 4\. Nothing was changed/);
+});
+
+test('a longer or an unreadable retention.days keeps the pictures, and a text that cannot be read is told', async () => {
+  then(`uploads/gone1/${PIC(1)}.png`, 'picture');
+  const is = async () => (await look()).by[`${PIC(1)}.png`];
+  assert.equal(await is(), 'unused');
+  const config = 'projects/final-factory/config/config.json';
+  put(config, { ...KEEPS, retention: { days: 365 } });
+  assert.equal(await is(), 'used in the last 365 days');
+  put(config, { ...KEEPS, retention: { days: 'a year' } });
+  assert.equal(await is(), 'a portal\'s retention.days cannot be read');
+  put(config, { ...KEEPS, hostGuard: { cleanup: { mediaDays: 0 } } });
+  const before = await look();
+  assert.deepEqual(before.l.notes, ['projects/final-factory keeps its own pictures with no time limit (hostGuard.cleanup.mediaDays)']);
+  put('data/transcripts/a.partial.gz', zlib.gzipSync(event(1).repeat(50)).subarray(0, 40));
+  assert.equal((await look()).l.seen, before.l.seen);
+  put('data/transcripts/torn.jsonl.gz', zlib.gzipSync(event(1).repeat(50)).subarray(0, 40));
+  const { l, by } = await look();
+  assert.match(by[`${PIC(1)}.png`]!, /a text of a portal could not be read to its end/);
+  assert.ok(l.notes.includes('it could not be read to its end, so what it names is not known: data/transcripts/torn.jsonl.gz'));
+  assert.notEqual(l.seen, before.l.seen);
+  fs.rmSync(path.join(root, 'data/transcripts/torn.jsonl.gz'));
+  // A test's file in a repository an agent checked out, and an empty one, say nothing; the same file elsewhere may be a note.
+  put('data/transcripts/empty.jsonl.gz', '');
+  put('agents/a1/repo/.git/HEAD', 'ref');
+  put('agents/a1/repo/test/cut.bin.gz', zlib.gzipSync(event(1).repeat(50)).subarray(0, 40));
+  assert.equal(await is(), 'unused');
+  for (const note of ['agents/a1/notes.md.gz', 'agents/a1/repo/chat.jsonl.gz']) {
+    put(note, zlib.gzipSync(event(1).repeat(50)).subarray(0, 40));
+    assert.match((await is())!, /could not be read to its end/, note);
+    fs.rmSync(path.join(root, note));
+  }
+  // A folder that cannot be listed, whatever its name.
+  for (const name of ['plain', 'odd.save', 'x.tmp']) {
+    const dir = path.join(root, 'data/notes', name);
+    fs.mkdirSync(dir, { recursive: true });
+    const read = fs.readdirSync;
+    const m = mock.method(fs, 'readdirSync', (...a: Parameters<typeof read>) => {
+      if (a[0] === dir) throw Object.assign(new Error('no'), { code: 'EIO' });
+      return read(...a);
+    });
+    try {
+      assert.match((await is())!, /could not be read to its end/, name);
+    } finally {
+      m.mock.restore();
+    }
+  }
+});
+
+test('a packed text is read whatever its name, and a folder setting that is a file is a text', async () => {
+  then(`uploads/gone1/${PIC(1)}.png`, 'picture');
+  const is = async () => (await look()).by[`${PIC(1)}.png`];
+  put('projects/a-file', 'x');
+  assert.equal(await is(), 'unused');
+  for (const name of ['a.jsonl.gz.bak', 'portal.log.2026-12-01.gz', 'page.html.gz']) {
+    put(`data/logs/${name}`, zlib.gzipSync(event(1, PIC(1))));
+    assert.equal(await is(), 'no portal has it, and a record or a note kept now names it', name);
+    fs.rmSync(path.join(root, 'data/logs', name));
+  }
+  put('standing', PIC(1));
+  put('projects/final-factory/config/config.json', { ...KEEPS, standingRoot: path.join(root, 'standing') });
+  assert.equal(await is(), 'no portal has it, and a record or a note kept now names it');
+});
+
+test('an attachment is unused only with a whole old record, and when no portal has one', async () => {
+  const id = (n: number) => `att_aaaaaaaaaaa${n}`;
+  const records = [1, 2, 3, 4, 5].map((n) => ({ id: id(n), sha256: sha(`file ${n}`), createdAt: '2026-10-01T00:00:00Z', lastUsedAt: '2026-10-02T00:00:00Z' }));
+  records[1].lastUsedAt = '2026-12-20T00:00:00Z';
+  for (const n of [1, 2, 3, 4, 5, 6]) then(blob(`file ${n}`), `file ${n}`);
+  then(blob('file 7'), 'other content');
+  put(`${B}/attachments/index.json`, { records });
+  put(`${CELL}/attachments/index.json`, { records: [{ ...records[2], id: 'att_zzzzzzzzzzzz' }] });
+  put('data/work.json', { items: [{ id: 'w1', attachments: [id(4)] }] });
+  // The line this comparison prints of an older list of attachments.
+  put('data/transcripts/hub1.jsonl', event(1, `  beast/data/attachments/index.json (1.0 kB, 2026-10-01): 2 records: records/${id(1)}, records/${id(5)}`));
+  const { l, by } = await look();
+  assert.deepEqual([1, 2, 3, 4, 5, 6, 7].map((n) => by[blob(`file ${n}`)]), [
+    'unused', 'used in the last 30 days', 'no portal has it, and a portal\'s list of attachments names it',
+    'no portal has it, and a record or a note kept now names it', 'unused', 'no portal has it, and no record of the time names it',
+    'no portal has it, and its content is not what its name says',
+  ]);
+  assert.match(describe(l).join('\n'), /: 0 pictures and 2 attachments/);
+  // A list longer than what is looked back at, and the portal's own list of what its rule removed.
+  const many = Array.from({ length: 400 }, (_, i) => `records/att_b${String(i).padStart(11, '0')}`);
+  put('data/transcripts/hub1.jsonl', event(1, `(1.0 kB, 2026-10-01): 402 records: ${[...many, `records/${id(1)}`, `records/${id(5)}`].join(', ')}`));
+  put('data/attachments/removed.json', { records: [{ id: id(1), sha256: sha('file 1') }] });
+  assert.equal((await look()).by[blob('file 1')], 'unused');
+  assert.equal((await look()).by[blob('file 5')], 'unused');
+  put(`${CELL}/attachments/index.json`, '{');
+  assert.equal((await look()).by[blob('file 1')], 'a portal\'s list of attachments cannot be read');
+});
+
+test('unused files go only when --unused says how many, and are not archived', async () => {
+  then(`uploads/gone1/${PIC(1)}.png`, 'picture');
+  then('transcripts/gone1.jsonl', event(1));
+  const before = tree();
+  const l = (await compareLeftovers(root))!;
+  await assert.rejects(removeLeftovers(root, { seen: l.seen, archive: 1 }), /1 unused .* --unused says 0/);
+  await assert.rejects(removeLeftovers(root, { seen: l.seen, archive: 1, unused: 2 }), /--unused says 2/);
+  await assert.rejects(removeLeftovers(root, { seen: l.seen, archive: 2, unused: 1 }), /--archive says 2/);
+  assert.deepEqual(tree(), before);
+  const r = await removeLeftovers(root, { seen: l.seen, archive: 1, unused: 1 });
+  const list = JSON.parse(fs.readFileSync(path.join(r.archived!, 'archive.json'), 'utf8')) as { files: { path: string }[] };
+  assert.deepEqual(list.files.map((f) => f.path), ['beast/data/transcripts/gone1.jsonl']);
+});
+
+test('--archive with both counts keeps the unused files too', async () => {
+  then(`uploads/gone1/${PIC(1)}.png`, 'picture');
+  then('transcripts/gone1.jsonl', event(1));
+  const l = (await compareLeftovers(root))!;
+  // A chat that names it meanwhile is no reason: it is archived.
+  const rename = fs.renameSync;
+  const m = mock.method(fs, 'renameSync', (from: string, to: string) => {
+    rename(from, to);
+    put('data/transcripts/new.jsonl', event(1, PIC(1)));
+  });
+  const r = await removeLeftovers(root, { seen: l.seen, archive: 2 }).finally(() => m.mock.restore());
+  assert.equal(unpacked(path.join(r.archived!, `files/beast/data/uploads/gone1/${PIC(1)}.png.gz`)), 'picture');
+});
+
+test('ids are found whatever the parts a text comes in', async () => {
+  const s = sha('x');
+  const listed = `beast/data/uploads/s/${PIC(3)}.png (1.0 kB, 2026-10-01): x`;
+  const text = Buffer.from(`${PIC(1)} é%2F${s.toUpperCase()}" att_abcdefghijk1/b ${listed} ${'ab'.repeat(3000)} a${PIC(2)} ${listed}beast/data/uploads/s/${PIC(4)}.png`);
+  for (const size of [1, 7, 64, 159, 161, 500, 4095, 4097, 1e6]) {
+    const got: string[] = [];
+    await each((async function* () {
+      for (let i = 0; i < text.length; i += size) yield text.subarray(i, i + size);
+    })(), (i) => got.push(i));
+    assert.deepEqual(got.filter((i) => !/^[ab]+$/.test(i) && !i.startsWith('2f')), [PIC(1), s, 'att_abcdefghijk1', PIC(2), PIC(4)], `in parts of ${size}`);
+  }
+});
+
+test('a picture that a chat names while the archive is made stops the removal', async () => {
+  then(`uploads/gone1/${PIC(1)}.png`, 'picture');
+  then('transcripts/gone1.jsonl', event(1));
+  for (const [file, text] of [['data/transcripts/new.jsonl', event(1, PIC(1))], ['data/transcripts/torn.jsonl.gz', zlib.gzipSync(event(1).repeat(50)).subarray(0, 40)]] as const) {
+    const l = (await compareLeftovers(root))!;
+    put(file, text);
+    assert.deepEqual(await l.lost(), [`beast/data/uploads/gone1/${PIC(1)}.png`]);
+    fs.rmSync(path.join(root, file));
+    assert.deepEqual(await l.lost(), []);
+  }
+});
+
+test('a conversation that Claude Code wrote on is archived, and says so', async () => {
+  put(`${C}/s1.jsonl`, cli('u1'));
+  put(`${C}/s2.jsonl`, cli('u2'));
+  put('home/.claude/projects/-srv-fff-base/s1.jsonl', cli('u1') + cli('u3'));
+  put('home/.claude/projects/-srv-fff-base/s2.jsonl', cli('u4') + cli('u2'));
+  const why = Object.fromEntries(onlyHere((await compareLeftovers(root))!).map((f) => [path.posix.basename(f.rel), f.why]));
+  assert.match(why['s1.jsonl']!, /has all of it, as the start of the same conversation/);
+  assert.equal(why['s2.jsonl'], 'no portal has it');
+});
+
 
 test('the removal names the five largest files it removed, and how many more there were', async () => {
   const script = path.join(import.meta.dirname, 'migrateLeftovers.ts');

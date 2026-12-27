@@ -7,7 +7,7 @@ import { questionShareKey } from './workState.ts';
 
 export type CardReviewMode = 'off' | 'log' | 'on';
 /** What a project with no `cardReview` setting does, a new one included. */
-export const CARD_REVIEW_DEFAULT: CardReviewMode = 'log';
+export const CARD_REVIEW_DEFAULT: CardReviewMode = 'on';
 export const cardReviewMode = (v: unknown): CardReviewMode => (v === 'off' || v === 'log' || v === 'on' ? v : CARD_REVIEW_DEFAULT);
 
 /**

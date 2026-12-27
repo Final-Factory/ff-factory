@@ -146,7 +146,7 @@ test("w11573 case 1: with a project connected, the older copy of this computer's
   t.after(() => d.shutdown());
   const ended: number[] = [];
   d.yieldToNewer = (pid) => void ended.push(pid);
-  d.children.children.set(P, { root: path.join(root, 'x'), proc: { pid: 777 }, rec: { project: P, cap: 1, reserve: 0, profile: 'full', assignedAt: '', handedOver: true } });
+  d.children.children.set(P, { root: path.join(root, 'x'), proc: { pid: 777, kill: () => true }, rec: { project: P, cap: 1, reserve: 0, profile: 'full', assignedAt: '', handedOver: true } });
   assert.equal(d.gameOwner(), false, 'the state the case is about');
   assert.equal(d.newerTwin(777), false);
   assert.deepEqual(ended, [], "the project's daemon is no newer copy");

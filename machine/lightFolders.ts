@@ -3,12 +3,13 @@ import path from 'node:path';
 import { gitFolderOf, objectsOf } from '../server/isolatedFetch.ts';
 import type { Borrowers } from '../server/borrowers.ts';
 import { fencedFiles, fencedFilesSync } from '../server/fencedFiles.ts';
+import { putBackInto } from '../server/cleanup.ts';
 import { removeTree, run } from '../server/proc.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
 import { RETIRED_HELD } from '../server/lightCap.ts';
 import { copyLoose, dropCopy, LOOSE_FILES_MAX, type LooseCopy } from './looseCopy.ts';
 import { ATTACHMENT_ID, INBOX_DIR } from '../shared/attachments.ts';
-import { UNCHECKED, withFolderState } from '../shared/folderState.ts';
+import { SWEEP_WAITS, UNCHECKED, withFolderState } from '../shared/folderState.ts';
 import { isLink } from '../server/fsLink.ts';
 import { FETCH_DIR, SCAN_DEPTH, SKIP } from './gitLeftFiles.ts';
 import { folderMark, unsavedItems } from './folderState.ts';
@@ -1368,6 +1369,23 @@ export async function reposHeld(dir: string, git: GitRun = realGit): Promise<str
 
 /** What `remove` renames a folder to before it deletes anything in it. */
 const TRASH = /^\.trash-agent\d{1,3}-\d+$/;
+/** What the sweep renames a folder to while it looks once more whether anything uses it (w11705): it is still whole, so it is put back, never deleted, when that look was cut short. */
+const LOOKED_AT = /^\.trash-(agent\d{1,3})-\d+\.look$/;
+const PUT_BACK_TRIES = 4;
+const PUT_BACK_MS = 300;
+
+/**
+ * w11705: what the sweep of finished workers' folders asks of a folder besides its unsaved work: the closed workers' temp folder
+ * clean-up's own checks (w11679), which the daemon gives.
+ */
+export interface SweepChecks {
+  /** What the folder at `p` holds that no question about commits finds; `saved`: a file the portal has in its attachment store. Left out where every worker of it said DONE. */
+  files?: (p: string, saved: (at: string) => boolean) => Promise<{ why?: string; unread?: string }>;
+  /** The moment before a look at a folder (lookBegins). */
+  begins: () => Promise<number>;
+  /** Why the folder now at `at` (`gone`: its path before its rename) must stay for what uses it, what was written since `since`, or a worker that is back. */
+  again: (at: string, gone: string | undefined, since: number) => Promise<string | undefined>;
+}
 
 interface LightOptions {
   root: () => string | undefined;
@@ -1575,8 +1593,11 @@ export class LightFolders {
    *
    * `loose` (w10897), with `retire`: files outside every repository do not refuse it when they are all there is. They are copied
    * into `to`, its one waiting worker's temp folder, before the folder is touched, and the answer names the copy. With `warn` the refusal says what would be copied.
+   *
+   * `sweep` (w11705): the portal's sweep asks, not a person: files that git ignores keep it too, and it is looked at again right before its rename and
+   * under its new name, where it is put back if anything uses it. The copy then has a name `emptyTrash` does not take, so that a daemon that ends in between deletes nothing.
    */
-  async remove(id: string, o: { force?: boolean; retire?: boolean; over?: true | 'warn'; saved?: string; loose?: { to: string; warn: boolean }; savedLoose?: SavedLooseFile[]; busy?: () => number } = {}): Promise<string> {
+  async remove(id: string, o: { force?: boolean; retire?: boolean; over?: true | 'warn'; saved?: string; loose?: { to: string; warn: boolean }; savedLoose?: SavedLooseFile[]; busy?: () => number; sweep?: SweepChecks } = {}): Promise<string> {
     const p = this.pathOf(id);
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is being deleted already`);
     if (p && !this.read(path.dirname(p))) throw new Error(`delete refused: the folder light folder ${id} is in could not be read; nothing was deleted`);
@@ -1585,13 +1606,14 @@ export class LightFolders {
     const asIs = this.o.git ?? realGit;
     const relied = new Map<string, Set<string>>();
     const git: GitRun = noRewrites(
-      Object.assign((...a: Parameters<GitRun>) => asIs(...a), {
+      Object.assign((...[cwd, args, env]: Parameters<GitRun>) => asIs(cwd, args, o.sweep ? { GIT_OPTIONAL_LOCKS: '0', ...env } : env), {
         ...(asIs.github ? { github: asIs.github } : {}),
         relied: (repo: string, tip: string) => void relied.set(repo, (relied.get(repo) ?? new Set()).add(tip)),
         ...(o.force ? {} : { until: checkUntil(this.o.checkMs) }),
       }),
     );
     const over = !!o.over && !o.retire && !o.force;
+    const soon = o.sweep ? `; ${SWEEP_WAITS}` : '';
     // Taken before the checks: what is written while they run is then not in it, and a later delete by this mark refuses.
     const mark = o.force ? undefined : ((await folderMark(p, git)) ?? (await folderMark(p, git)));
     const cleared = !!o.saved && !o.retire && mark === o.saved;
@@ -1605,7 +1627,7 @@ export class LightFolders {
     const unchanged = async () => {
       // Without a mark nobody can tell whether something was written meanwhile.
       if (!mark && !o.force) throw new Error(`delete refused: light folder ${id} could not be read to the end; ${UNCHECKED}`);
-      if (mark && (await folderMark(p, git)) !== mark) throw new Error(`delete refused: light folder ${id} changed while it was checked; nothing was deleted`);
+      if (mark && (await folderMark(p, git)) !== mark) throw new Error(`delete refused: light folder ${id} changed while it was checked; nothing was deleted${soon}`);
     };
     /** w11491: what a refusal adds when only where repositories are keeps the folder. It decides nothing: the folder stays either way. */
     const verdict = async (found: string[], placed: Placed, rest?: (git: GitRun) => Promise<string[]>): Promise<string> => {
@@ -1668,6 +1690,15 @@ export class LightFolders {
       if (!loose.length) e.message += await verdict(only, placed);
       throw e;
     }
+    const since = o.sweep ? await o.sweep.begins() : 0;
+    if (o.sweep?.files && !cleared) {
+      const has = new Set(matchedLoose.map((m) => m.path));
+      const { why, unread } = await o.sweep.files(p, (at) => has.has(at));
+      const text = `delete refused: light folder ${id} holds what a new clone would lack (${why ?? unread}); `;
+      if (why) throw new Error(over && mark ? withFolderState(`${text}nothing was deleted`, { mark, items: [why] }) : `${text}nothing was deleted`);
+      if (unread) throw new Error(`${text}${UNCHECKED}`);
+    }
+    const waits = (why: string) => new Error(`delete refused: light folder ${id}: ${why}; nothing was deleted${soon}`);
     const state = await startCheck('sweep', 'looseState', p, loose);
     if (typeof state === 'string') throw lack([outside(loose, ` (not copied: ${state})`)]);
     if (loose.length && o.loose?.warn) throw lack([outside(loose, ` (would copy ${loose.length} file(s), ${(state.bytes / 1e6).toFixed(1)} MB, to ${o.loose.to}: lightFolderCap loose "warn", w10897)`)]);
@@ -1680,14 +1711,15 @@ export class LightFolders {
     const places = o.force ? [] : await (this.o.places ?? procPlaces)().catch(() => undefined);
     if (!places) throw new Error(`delete refused: the programs running in light folder ${id} could not be read; nothing was deleted`);
     const pids = processesIn(p, places ?? []);
-    if (pids.length) throw new Error(`delete refused: ${pids.length} program(s) run in light folder ${id} now (pid ${pids.slice(0, 5).join(', ')}); nothing was deleted`);
+    if (pids.length) throw new Error(`delete refused: ${pids.length} program(s) run in light folder ${id} now (pid ${pids.slice(0, 5).join(', ')}); nothing was deleted${soon}`);
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is being deleted already`);
     const live = o.busy?.() ?? 0;
-    if (live) throw new Error(`delete refused: ${live} agent(s) run in light folder ${id} now; nothing was deleted`);
+    if (live) throw new Error(`delete refused: ${live} agent(s) run in light folder ${id} now; nothing was deleted${soon}`);
     const as = this.list().find((s) => s.id === id);
     if (!as) return `no light folder ${id}; nothing to delete`;
     this.deleting.set(id, { ...as, status: 'deleting' });
     this.o.onChange?.();
+    let stuck = false;
     let copy: LooseCopy | undefined;
     try {
       if (loose.length) {
@@ -1739,16 +1771,33 @@ export class LightFolders {
         if (relied.size) await stillListed();
         await unchanged();
         const runs = await (this.o.places ?? procPlaces)().catch(() => undefined);
-        if (runs && processesIn(p, runs).length) throw new Error(`delete refused: a program runs in light folder ${id} now; nothing was deleted`);
+        if (runs && processesIn(p, runs).length) throw o.sweep ? waits('a program runs in it now') : new Error(`delete refused: a program runs in light folder ${id} now; nothing was deleted`);
         const now = o.busy?.() ?? 0;
-        if (now) throw new Error(`delete refused: ${now} agent(s) run in light folder ${id} now; nothing was deleted`);
+        if (now) throw o.sweep ? waits(`${now} agent(s) run in it now`) : new Error(`delete refused: ${now} agent(s) run in light folder ${id} now; nothing was deleted`);
       }
       const trash = path.join(path.dirname(p), `.trash-${id}-${Date.now()}`);
+      const usedNow = async (at: string, gone?: string) => {
+        const used = await o.sweep!.again(at, gone, since).catch((e: Error) => `it could not be looked at again (${e.message})`);
+        return used ?? (o.busy?.() ? 'an agent runs in it, or a message to one is on its way' : undefined);
+      };
+      const used = o.sweep && (await usedNow(p));
+      if (used) throw waits(used);
       this.o.check?.(p);
       try {
-        if (!(this.o.fenced && (await fencedFiles([{ op: 'move', path: p, to: trash }])))) fs.renameSync(p, trash);
+        const look = `${trash}.look`;
+        await this.move(p, o.sweep ? look : trash);
+        if (o.sweep) {
+          const back = (await usedNow(look, p)) ?? (await this.move(look, trash).then(() => undefined, (e: Error) => `its copy could not be renamed (${e.message})`));
+          if (back) {
+            const how = await this.putBack(p, look);
+            stuck = !how;
+            throw Object.assign(waits(`${back} (${how ?? `it could not be put back yet from ${look}`})`), { said: true });
+          }
+        }
       } catch (e) {
-        throw new Error(`delete refused: light folder ${id} could not be moved aside (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}): a program may have it open; nothing was deleted`);
+        if ((e as { said?: true }).said) throw e;
+        const why = `could not be moved aside (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}): a program may have it open`;
+        throw o.sweep ? waits(`it ${why}`) : new Error(`delete refused: light folder ${id} ${why}; nothing was deleted`);
       }
       if (copy) held.unshift(`${loose.length} file(s) outside any repository, copied to ${copy.dir}`);
       copy = undefined;
@@ -1760,7 +1809,9 @@ export class LightFolders {
     } finally {
       // Refused after the copy: the folder still has the files.
       if (copy) await dropCopy(copy);
-      this.deleting.delete(id);
+      // Not back under its name yet: its number stays taken until `restoreLooked` has put it back.
+      if (stuck) this.stuck.add(id);
+      else this.deleting.delete(id);
       this.changed();
       this.o.onChange?.();
     }
@@ -1807,6 +1858,74 @@ export class LightFolders {
       rawHashed.length === rawLooseCount &&
       onlyWhy[0]!.startsWith('file(s) outside any repository:');
     throw new LightDeleteRefused(msg, !savedByPath.size && rawHashed.length ? { looseFiles: rawHashed, onlyLoose } : undefined);
+  }
+
+  private async move(from: string, to: string): Promise<void> {
+    if (!(this.o.fenced && (await fencedFiles([{ op: 'move', path: from, to }])))) fs.renameSync(from, to);
+  }
+
+  /** `look`, a whole folder, under its name `p` again: how, or undefined when that did not work now. A scanner may hold a file in it for a moment, so it is tried a few times. */
+  private async putBack(p: string, look: string): Promise<string | undefined> {
+    for (let i = 0; i < PUT_BACK_TRIES; i++) {
+      if (i) await new Promise((r) => setTimeout(r, PUT_BACK_MS));
+      if (this.o.fenced && !(await fs.promises.lstat(p).catch(() => undefined)) && (await this.move(look, p).then(() => true, () => false))) return 'put back after its rename';
+      const how = await putBackInto(p, look);
+      if (how) return how;
+    }
+    return undefined;
+  }
+
+  /** Folders whose copy under the sweep's look name could not be put back yet: in `deleting`, so that nothing is made or started under their number. */
+  private readonly stuck = new Set<string>();
+
+  /**
+   * w11705: put back every folder the sweep had renamed for its last look when it was cut short (a daemon that ended, a rename Windows
+   * refused): it was not deleted, so it is whole. Before its first wait it does what one rename can, so a starting daemon lists them at once.
+   */
+  async restoreLooked(): Promise<string[]> {
+    const d = this.dir();
+    const back: string[] = [];
+    const later: { id: string; p: string; look: string }[] = [];
+    const names = d ? this.read(d) : undefined;
+    // Put back or deleted by the other daemon on this root, or by hand: its number is free again.
+    if (names) for (const id of [...this.stuck]) if (!names.some(({ name }) => LOOKED_AT.exec(name)?.[1] === id)) this.freed(id);
+    for (const { name } of names ?? []) {
+      const id = LOOKED_AT.exec(name)?.[1];
+      if (!d || !id || (this.deleting.has(id) && !this.stuck.has(id))) continue;
+      const p = path.join(d, id);
+      const look = path.join(d, name);
+      try {
+        this.o.check?.(look);
+      } catch {
+        continue; // a link leads out of its place: left alone
+      }
+      try {
+        // sync-ok: one rename, at start before the folders are listed, and rarely after a cut-short look
+        if (fs.existsSync(p)) throw new Error('its folder was made again');
+        // sync-ok: as above
+        if (!(this.o.fenced && fencedFilesSync([{ op: 'move', path: look, to: p }]))) fs.renameSync(look, p);
+        this.freed(id);
+        back.push(p);
+      } catch {
+        this.stuck.add(id);
+        // sync-ok: as above, for one that could not be put back
+        this.deleting.set(id, { ...this.entry(d, id, fs.statSync(look, { throwIfNoEntry: false })), status: 'deleting' });
+        later.push({ id, p, look });
+      }
+    }
+    for (const { id, p, look } of later) {
+      if (!(await this.putBack(p, look))) continue;
+      this.freed(id);
+      back.push(p);
+    }
+    return back;
+  }
+
+  private freed(id: string): void {
+    this.stuck.delete(id);
+    this.deleting.delete(id);
+    this.changed();
+    this.o.onChange?.();
   }
 
   /** Whether light folder `id` is on disk; undefined: the folder they are in cannot be read now. */

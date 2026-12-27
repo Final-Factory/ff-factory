@@ -74,6 +74,8 @@ function fleet(t: { after(fn: () => void): void }, o: { ahead?: number; retentio
     },
     log: (l) => lines.push(l),
     ticks: () => ticks.now,
+    // The runner's temp folder is on C:, where the rule touches nothing (labFixtures.test.ts tests that).
+    onDriveC: () => false,
   });
   const hook: { ask?: (req: ComputerFilesRequest) => void } = {};
   const files = new ComputerFiles({
@@ -438,6 +440,7 @@ test('w11680: with real git: a name in a script marked binary counts, a failed f
       return { code: r.status!, out: r.stdout, err: r.stderr };
     },
     log: () => {},
+    onDriveC: () => false,
   });
   const named = async () => (await c.answer({ fixtures: true })).files[0].named;
   assert.equal(await named(), undefined, 'never fetched since it was cloned');

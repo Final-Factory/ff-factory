@@ -40,6 +40,12 @@ interface Item {
   mtimeMs: number;
   /** The file's own last use: its date, an attachment's last sending. */
   ownAt: number;
+  /** Its date before the move, from the other portal's copy: `mtimeMs` and `ownAt` are the move's. */
+  before?: number;
+  /** Its records as listed. */
+  stamp?: string;
+  /** The move gave it its date. */
+  moved?: true;
   tokens: string[];
   /** What it belongs to, a session or a request; one that no portal knows any more counts from when that was first seen. */
   owner?: string;
@@ -108,14 +114,19 @@ export interface PlaceList {
   ownerGone: Tally;
   /** Of the due ones, those with another name on this disk that stays: deleting this name frees nothing. */
   linked: Tally;
-  /** Stored in the last 7 days. */
+  /** Stored, or an attachment last sent, in the last 7 days. */
   newLast7Days: Tally;
   /** With the same content in the other portal; undefined: not compared yet. */
   alsoInOther?: Tally;
+  /** Of those, the ones in use here. */
+  copiesInUse?: Tally;
   /** Bytes that come due in each of the next 4 weeks (the first with everything due already). */
   weeks: number[];
   /** The same without files whose content the other portal has too. */
   weeksWithoutCopies?: number[];
+  /** Files the move gave a new date: those whose date before it is known, and those that count from the move. */
+  dated: Tally;
+  undated: Tally;
 }
 
 export interface LargeFileList {
@@ -143,6 +154,8 @@ interface Said {
   restarted?: number;
   /** `<size>:<sha256>` of its files; missing until they are all read. */
   contents?: string[];
+  /** The main portal only: file (its place and path, an attachment's hash), content, own date. */
+  dates?: [string, string, number][];
 }
 const HORIZON_DAYS = 120;
 /** How long a use that ended is remembered, and longer when the rule's days are. */
@@ -153,6 +166,8 @@ const CAP_WINDOW_MS = 55 * 60_000;
 const SAID_LIST_MS = 26 * 3_600_000;
 const SAID_DELETE_MS = 3 * 3_600_000;
 export const EXCHANGE_MAX_BYTES = 32 * 1024 * 1024;
+/** How the main portal asks: the other's word names the content of every file, far over what a cell's answer may hold otherwise (64 KB). */
+export const LARGE_FILES_CALL = { deadlineMs: 120_000, maxBytes: EXCHANGE_MAX_BYTES };
 
 const gzip = promisify(zlib.gzip);
 const gunzip = promisify(zlib.gunzip);
@@ -174,6 +189,13 @@ interface Memory {
   restarted?: number;
 }
 
+export interface MovedFiles {
+  /** When the split was made; a file changed later has a date of its own. Undefined or Infinity: not known. */
+  splitAt(): number | undefined;
+  /** The later copies of attachments: each made these last used at `at`. */
+  runs(): { at: string; attachments: string[]; undone?: string }[];
+}
+
 export interface LargeFilesDeps {
   dataDir: string;
   uploadsDir: string;
@@ -184,6 +206,8 @@ export interface LargeFilesDeps {
   settings(): RetentionSettings;
   /** The other half of a split portal: its word is needed before anything goes. */
   other?: string;
+  /** In the portal the files were moved to: what the move dated (its copies did not keep the dates). */
+  moved?: MovedFiles;
   /** Free bytes of the data disk. */
   free?(): Promise<number | undefined>;
   log(line: string): void;
@@ -207,7 +231,7 @@ export class LargeFiles {
   private readonly dir: string;
   private readonly scans = new TranscriptScans();
   private memory?: Memory;
-  private said?: { at: number; said: Said; uses: Uses; contents?: Set<string> };
+  private said?: { at: number; said: Said; uses: Uses; contents?: Set<string>; dates?: Map<string, number> };
   private mine?: Said;
   private hashes?: Record<string, { bytes: number; mtimeMs: number; sha: string }>;
   private contents?: string[];
@@ -261,8 +285,8 @@ export class LargeFiles {
     const places = {} as Record<Place, PlaceList>;
     const others = this.said?.contents;
     for (const p of PLACES) {
-      places[p] = { all: none(), due: none(), byAge: {}, heldBySetting: none(), young: none(), inUse: none(), unknown: none(), ownerGone: none(), linked: none(), newLast7Days: none(), weeks: Array(WEEKS).fill(0) as number[] };
-      if (others && this.contents) Object.assign(places[p], { alsoInOther: none(), weeksWithoutCopies: Array(WEEKS).fill(0) as number[] });
+      places[p] = { all: none(), due: none(), byAge: {}, heldBySetting: none(), young: none(), inUse: none(), unknown: none(), ownerGone: none(), linked: none(), newLast7Days: none(), dated: none(), undated: none(), weeks: Array(WEEKS).fill(0) as number[] };
+      if (others && this.contents) Object.assign(places[p], { alsoInOther: none(), copiesInUse: none(), weeksWithoutCopies: Array(WEEKS).fill(0) as number[] });
     }
     const due: DueFile[] = [];
     const verdicts = items.map((i) => ({ i, v: judge(i, daysFor(i.place, s)) }));
@@ -274,9 +298,11 @@ export class LargeFiles {
       const p = places[i.place];
       const bytes = i.bytes + (i.with?.bytes ?? 0);
       add(p.all, bytes);
-      if (i.mtimeMs > now - 7 * DAY) add(p.newLast7Days, bytes);
+      if ((i.before ?? i.mtimeMs) > now - 7 * DAY) add(p.newLast7Days, bytes);
+      if (i.moved) add(i.before === undefined ? p.undated : p.dated, bytes);
       const copy = !!others && this.hasCopy(i, others);
       if (copy && p.alsoInOther) add(p.alsoInOther, bytes);
+      if (copy && p.copiesInUse && v.why === 'in use') add(p.copiesInUse, bytes);
       if (v.at !== undefined) {
         const week = Math.max(0, Math.ceil((v.at + daysFor(i.place, s) * DAY - now) / (7 * DAY)) - 1);
         if (week < WEEKS && i.nlink === 1) {
@@ -401,7 +427,10 @@ export class LargeFiles {
     if (i.ids) {
       // Each record is judged as it is now: a send since the walk keeps them all.
       const ok = await this.d.attachments.expire(i.ids, (records) => {
-        const [v, now] = [judge(attachmentItem(records, i), days), this.d.settings()];
+        const fresh = attachmentItem(records, i);
+        // The date before the move was for the records as listed: one used since counts from that use.
+        if (stamp(records) !== i.stamp) delete fresh.before;
+        const [v, now] = [judge(fresh, days), this.d.settings()];
         return now.delete && v.why === 'due' && !heldBySetting(i.place, v.at!, now, this.now());
       }, { at, days });
       return ok ? (i.nlink > 1 ? 0 : i.bytes) : undefined;
@@ -507,7 +536,7 @@ export class LargeFiles {
     const firstGone = (owner: string) => (m.gone[owner] ??= now);
     const judge: Judge = (i, days) => {
       let gone = false;
-      let at = Math.max(i.ownAt, i.mtimeMs, m.restarted ?? 0, this.said?.said.restarted ?? 0);
+      let at = Math.max(i.before ?? Math.max(i.ownAt, i.mtimeMs), m.restarted ?? 0, this.said?.said.restarted ?? 0);
       for (const t of i.tokens) at = Math.max(at, uses.get(t) ?? 0, theirs?.get(t) ?? 0);
       if (i.owner && !own.uses.has(i.owner) && !theirs?.has(i.owner) && !unread.length) {
         gone = true;
@@ -590,7 +619,7 @@ export class LargeFiles {
   /** This portal's word for the other: what it uses, and the contents of its files. Undefined before its first list. */
   async word(): Promise<{ gz: string } | undefined> {
     if (!this.mine) return undefined;
-    const said: Said = { ...this.mine, ...(this.contents ? { contents: this.contents } : {}) };
+    const said: Said = { ...this.mine, ...(this.contents ? { contents: this.contents, ...(this.d.moved ? {} : { dates: this.dates() }) } : {}) };
     return { gz: (await gzip(JSON.stringify(said))).toString('base64') };
   }
 
@@ -617,6 +646,65 @@ export class LargeFiles {
       uses.set(t, end === -1 ? IN_USE : end);
     }
     this.said = { at: Math.min(said.at, this.now()), said, uses, ...(Array.isArray(said.contents) ? { contents: new Set(said.contents) } : {}) };
+    if (this.d.moved && Array.isArray(said.dates)) this.said.dates = new Map(said.dates.filter(([f, c, at]) => typeof f === 'string' && typeof c === 'string' && at > 0 && at <= this.now()).map(([f, c, at]) => [`${f}\n${c}`, at]));
+    delete said.dates;
+  }
+
+  /** The date of each file here, for the portal that has a copy with the move's date. */
+  private dates(): NonNullable<Said['dates']> {
+    const out: NonNullable<Said['dates']> = Object.entries(this.hashes ?? {}).map(([file, h]) => [this.placeOf(file), `${h.bytes}:${h.sha}`, h.mtimeMs]);
+    const used = new Map<string, [number, number]>();
+    for (const r of this.d.attachments.all()) used.set(r.sha256, [r.size, Math.max(used.get(r.sha256)?.[1] ?? 0, lastUse(r))]);
+    // By record: one that is gone here may have been used later than another of the same content.
+    for (const r of this.d.attachments.all()) {
+      const [bytes, at] = used.get(r.sha256)!;
+      if (at !== IN_USE) out.push([`attachments/${r.id}`, `${bytes}:${r.sha256}`, at]);
+    }
+    return out;
+  }
+
+  /** A file's place and path in it: the same in both halves of a split portal. */
+  private placeOf(file: string): string {
+    for (const [name, root] of [['uploads', this.d.uploadsDir], ['review', this.d.reviewRoot], ['reports', this.d.reportsRoot]]) {
+      const rel = path.relative(root, file);
+      if (!rel.startsWith('..') && !path.isAbsolute(rel)) return `${name}/${rel}`;
+    }
+    return '';
+  }
+
+  /**
+   * The move wrote its copies with the day's date. Where the other portal still has the same file, in the same place and with the same
+   * content, that one's date counts instead; any other keeps the move's, the later one. So does a file changed after the move, and an
+   * attachment one of whose records was sent on, or made, since, was copied more than once, or is not in the other portal.
+   */
+  private dateMoved(items: Item[]): void {
+    const moved = this.d.moved;
+    if (!moved) return;
+    const split = moved.splitAt();
+    const runs = new Map<string, Set<string>>();
+    try {
+      // Copied again, or undone: what used it here in between is not known.
+      const again = new Set<string>();
+      for (const r of moved.runs()) for (const id of r.attachments) {
+        if (r.undone || runs.has(id)) again.add(id);
+        runs.set(id, new Set([r.at]));
+      }
+      for (const id of again) runs.delete(id);
+    } catch (e) {
+      runs.clear();
+      this.d.log(`large files: the record of what the move copied cannot be read, its attachments count from the move: ${(e as Error).message}`);
+    }
+    const records = new Map(this.d.attachments.all().map((r) => [r.id, r]));
+    for (const i of items) {
+      const ofIt = i.ids?.map((id) => records.get(id));
+      if (ofIt ? !ofIt.every((r) => r && Date.parse(r.lastUsedAt) && runs.get(r.id)?.has(r.lastUsedAt)) : !(split !== undefined && Number.isFinite(split) && i.mtimeMs <= split)) continue;
+      i.moved = true;
+      const sha = ofIt ? path.basename(i.file) : this.hashes?.[i.file]?.mtimeMs === i.mtimeMs ? this.hashes[i.file].sha : undefined;
+      const places = i.ids?.map((id) => `attachments/${id}`) ?? [this.placeOf(i.file)];
+      const theirs = places.map((p) => (sha && this.said?.dates?.get(`${p}\n${i.bytes}:${sha}`)) || IN_USE);
+      const before = Math.max(...theirs, ...(ofIt ?? []).map((r) => Date.parse(r!.createdAt) || IN_USE));
+      if (before < Math.max(i.ownAt, i.mtimeMs)) i.before = before;
+    }
   }
 
   private async loadSaid() {
@@ -738,20 +826,25 @@ export class LargeFiles {
 
     const voice = path.join(this.d.dataDir, 'voice-debug');
     for (const name of await files(voice)) await see('voice recordings', voice, name, []);
+    this.dateMoved(out);
     return out;
   }
 }
 
 type Judge = (i: Item, days: number) => { why: 'due' | 'young' | 'in use' | 'unknown'; at?: number; gone?: boolean };
 
+const lastUse = (r: AttachmentRecord) => Math.max(Date.parse(r.createdAt) || IN_USE, Date.parse(r.lastUsedAt) || IN_USE);
+
+const stamp = (records: AttachmentRecord[]) => records.map((r) => `${r.id} ${r.createdAt} ${r.lastUsedAt}`).sort().join('\n');
+
 /** An attachment's stored file, as every record of it says. */
 function attachmentItem(records: AttachmentRecord[], base: Item): Item {
-  const at = (s: string) => Date.parse(s) || IN_USE;
   return {
     ...base,
     name: records.map((r) => r.name).join(', '),
     ids: records.map((r) => r.id),
-    ownAt: Math.max(...records.flatMap((r) => [at(r.createdAt), at(r.lastUsedAt)])),
+    ownAt: Math.max(...records.map(lastUse)),
+    ...(base.stamp === undefined ? { stamp: stamp(records) } : {}),
     tokens: records.flatMap((r) => [`a:${r.id}`, ...(sourceSession(r) ? [`s:${sourceSession(r)}`] : [])]),
   };
 }
@@ -798,11 +891,14 @@ export function describeList(l: LargeFileList, s: RetentionSettings): string[] {
     if (!p.all.files) continue;
     const ages = AGES.filter((a) => p.byAge[a]).map((a) => `${a} days ${say(p.byAge[a])}`);
     out.push(
-      `large files: ${name}: ${s.delete ? 'to remove' : 'would remove'} ${say(p.due)}${ages.length ? ` (${ages.join(', ')})` : ''}; of those this portal's own setting keeps ${say(p.heldBySetting)}; in use ${say(p.inUse)}, newer ${say(p.young)}${p.ownerGone.files ? ` (${say(p.ownerGone)} of a session or request that is gone, counted from when that was first seen)` : ''}, not known ${say(p.unknown)}; all ${say(p.all)}; stored in the last 7 days ${say(p.newLast7Days)}${p.linked.files ? `; ${p.linked.files} have another name on this disk and free nothing` : ''}${p.alsoInOther ? `; the other portal has the same ${say(p.alsoInOther)}` : ''}`,
+      `large files: ${name}: ${s.delete ? 'to remove' : 'would remove'} ${say(p.due)}${ages.length ? ` (${ages.join(', ')})` : ''}; of those this portal's own setting keeps ${say(p.heldBySetting)}; in use ${say(p.inUse)}, newer ${say(p.young)}${p.ownerGone.files ? ` (${say(p.ownerGone)} of a session or request that is gone, counted from when that was first seen)` : ''}, not known ${say(p.unknown)}; all ${say(p.all)}; stored or last sent in the last 7 days ${say(p.newLast7Days)}${p.linked.files ? `; ${p.linked.files} have another name on this disk and free nothing` : ''}${p.alsoInOther ? `; the other portal has the same ${say(p.alsoInOther)}` : ''}`,
     );
   }
   out.push(`large files: comes due in each of the next ${WEEKS} weeks (the first with what is due already; own settings aside): ${weeks((p) => p.weeks)}`);
   if (all.some((p) => p.weeksWithoutCopies)) out.push(`large files: the same without files the other portal has too: ${weeks((p) => p.weeksWithoutCopies)}`);
+  if (all.some((p) => p.alsoInOther)) out.push(`large files: the other portal has a copy of ${say(sum((p) => p.alsoInOther))} of these; ${say(sum((p) => p.copiesInUse))} of them are in use here`);
+  const [dated, undated] = [sum((p) => p.dated), sum((p) => p.undated)];
+  if (dated.files || undated.files) out.push(`large files: the move gave new dates to ${say(sum((p) => ({ files: p.dated.files + p.undated.files, bytes: p.dated.bytes + p.undated.bytes })))}: ${say(dated)} count from the date of the other portal's copy, ${say(undated)} from the move`);
   if (l.unread.length) out.push(`large files: nothing can go until this is known: ${l.unread.join('; ')}`);
   return out;
 }
@@ -812,7 +908,7 @@ export async function swapWords(files: LargeFiles, call: (body: unknown) => Prom
   const mine = await files.word();
   if (!mine) return;
   const r = await call(mine);
-  if (r.status !== 200) throw new Error(`the other portal did not take what this one uses (${r.status || 'unreachable'})`);
+  if (r.status !== 200) throw new Error(`the other portal did not take what this one uses (${r.status || 'no answer'}: ${r.body.slice(0, 200)})`);
   const answer = JSON.parse(r.body) as { gz?: string };
   if (!answer.gz) return; // it has made no list yet
   const bad = await files.take(answer);

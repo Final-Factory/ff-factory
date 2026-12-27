@@ -6,7 +6,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Daemon } from '../machine/daemon.ts';
@@ -19,7 +18,7 @@ import { MachineManager } from './machines.ts';
 import type { Machine } from '../shared/types.ts';
 import { planWorktrees } from './ownLeftovers.ts';
 import { installLeftoverSettings, planInstallLeftovers } from './installLeftovers.ts';
-import { removeTree } from './renameAway.ts';
+import { tmpDir } from './testTmp.ts';
 import { PeerSplit, splitTime, splitWord, splitWorkers } from './splitWorkers.ts';
 import { H4_REPORT } from './h4FinalFactoryCell.ts';
 
@@ -33,8 +32,7 @@ const git = (cwd: string, ...a: string[]) =>
   execFileSync('git', ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', '-c', 'user.name=Dev', '-c', 'user.email=1+dev@users.noreply.github.com', ...a], { cwd, env: { ...process.env, GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8' });
 
 function place(t: TestContext) {
-  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'ff-unknown-'));
-  t.after(() => removeTree(root));
+  const root = fs.realpathSync.native(tmpDir('ff-unknown-', t));
   const temp = path.join(root, 'tmp');
   fs.mkdirSync(temp);
   const age = (p: string, min = 45) => {

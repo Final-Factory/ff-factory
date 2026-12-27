@@ -12,6 +12,8 @@ import type { GitLaunch, GitRefusal, NetGitEnv } from './safeGit.ts';
 type Env = Record<string, string | undefined>;
 
 export interface ProjectRun {
+  /** Its id, as the labels have it (scopeOf): whose work the daemon says it handles (machine/handling.ts). */
+  name?: string;
   gitLauncher?: () => GitLaunch | GitRefusal;
   gitEnv?: Env;
   netGitEnv?: NetGitEnv;

@@ -59,6 +59,20 @@ export function readSetAsides(base: string, now: number): SetAsides {
 }
 
 /**
+ * w11648: since when the portals could have resumed another worker asleep in line, for the time a sleeper may hold a released slot
+ * (ffuSlots.ts SLEEPER_HOLD_MS). `note` is called with each write of the facts, about every 30 seconds: time under memory pressure (nobody is
+ * resumed then) and time a slot was set aside for one resumed worker do not count against the next. A daemon's restart starts it anew.
+ */
+export class SleeperClock {
+  private from: number | undefined;
+  note(steady: boolean, base: string, now: number): string | undefined {
+    if (!steady) return void (this.from = undefined);
+    if (this.from === undefined || Object.keys(readSetAsides(base, now)).length) this.from = now;
+    return new Date(this.from).toISOString();
+  }
+}
+
+/**
  * Make the folder say what `by`'s portal says (`owners`: its own word, never the merged one): its set-asides written, those it
  * ended or that ran out removed; another daemon's are left alone until they run out. True when anything changed.
  */

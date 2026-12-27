@@ -35,6 +35,8 @@ export interface ComputerFilesDeps {
   git(args: string[]): Promise<{ code: number; out: string; err: string }>;
   log(line: string): void;
   now?: () => number;
+  /** Whether a folder is on Windows' drive C: (a test's own temp folder may be). */
+  onDriveC?: (p: string) => boolean;
   /** A clock that only runs on, for an order's age. */
   ticks?: () => number;
 }
@@ -130,7 +132,7 @@ export class ComputerFiles {
     }
     // A junction or a link that lstat did not show: the folder is really somewhere else.
     if (real.toLowerCase() !== path.join(await fsp.realpath(path.dirname(dir)), path.basename(dir)).toLowerCase()) throw new Error('it is a link to another folder');
-    if (onDriveC(real)) throw new Error('it is on drive C:');
+    if ((this.d.onDriveC ?? onDriveC)(real)) throw new Error('it is on drive C:');
     if (!inside(root, real)) throw new Error('it is outside the worker install folder');
     if (this.d.repoPath) {
       const repo = await fsp.realpath(this.d.repoPath).catch((e) => {

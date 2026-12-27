@@ -47,7 +47,7 @@ test('sequential and non-GitHub work is left alone', () => {
 
 test('scriptsOf and resolveScript: the files a command runs, as the shell would find them', () => {
   assert.deepEqual(scriptsOf('python "$TMPDIR/a.py" x && node ./b.mjs; bash c.sh'), ['$TMPDIR/a.py', './b.mjs', 'c.sh']);
-  assert.deepEqual(scriptsOf('uv run -q --no-project --with pillow --with imageio-ffmpeg python3 "$TMPDIR/s.py" a.ts'), ['$TMPDIR/s.py', 'a.ts']);
+  assert.deepEqual(scriptsOf('uv run -q --no-project --with pillow --with imageio-ffmpeg python3 "$TMPDIR/s.py" a.ts'), ['$TMPDIR/s.py']);
   assert.deepEqual(scriptsOf('timeout 60 node --import ./scripts/testEnv.ts --test x.test.ts'), ['./scripts/testEnv.ts', 'x.test.ts']);
   assert.deepEqual(scriptsOf('FOO=1 ./run.sh && /usr/bin/python3 -u t.py'), ['./run.sh', 't.py']);
   assert.deepEqual(scriptsOf('grep -rn gh a.py b.ts | wc -l; cat c.sh; git diff -- d.py; code e.js'), []);

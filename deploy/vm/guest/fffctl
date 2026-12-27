@@ -157,7 +157,7 @@
 #                                       move the portal from BEAST into this VM, pulling its config, data and conversations
 #                                       over ssh (deploy/vm/RUNBOOK.md "Dry run" and "Cut-over"; fffctl migrate --help)
 #   fffctl migrate --leftovers [--all]  what the cut-over left in /srv/fff/migrate/stage, compared with the portals (w11650);
-#                                       read only. --remove-leftovers --by LOGIN --seen ID [--lose N | --archive N] removes that one folder
+#                                       read only. --remove-leftovers --by LOGIN --seen ID [--lose N | --archive N] [--unused M] removes that one folder
 set -o errexit -o nounset -o pipefail
 # Not root: the same command again through sudo (the VM's admin account has it without a password).
 if [ "$(id -u)" -ne 0 ] && [ "${FFF_TEST_NOROOT:-}" != 1 ]; then exec sudo -- "$0" "$@"; fi
