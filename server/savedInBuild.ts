@@ -31,13 +31,23 @@ const CARGO_DIR = /^(?:debug|release|doc|package|tmp|criterion|nextest|flycheck\
 /** What marks a folder as one that cargo builds a profile in, whatever its name. */
 const CARGO_PROFILE = new Set(['.fingerprint', '.cargo-lock', 'deps', 'incremental']);
 /** Folders in a build's output that hold copies of packages or a program's own parts. */
-const PRODUCT_DIR = /^(?:node_modules|site-packages|__pycache__|cmakefiles|_deps|lib|bdist\..*|temp\..*|lib\..*|.*_data|.*\.app|.*\.dsym|.*\.egg-info|.*\.dist-info|monobleedingedge|d3d12|.*_donotship|.*_backupthisfolder.*|\..*)$/i;
+const PRODUCT_DIR = /^(?:node_modules|site-packages|__pycache__|cmakefiles|_deps|lib|bdist\..*|temp\..*|lib\..*|.*_data|.*\.dsym|.*\.egg-info|.*\.dist-info|monobleedingedge|d3d12|.*_donotship|.*_backupthisfolder.*|\..*)$/i;
 /** How a package cache names its parts ("archive-v0", "wheels-v5", "3.12"). */
 const CACHE_PART = /(?:^|[-_.])v?\d+$/i;
 
-type Kind = 'cargo' | 'output' | 'cache' | 'editor' | 'top' | 'tool';
+/**
+ * A game player build (installLeftovers.ts isPlayerBuild finds them), whatever its folder is called. What the build itself puts beside
+ * its program was read from real builds (w11712): `AgentKit/`, the kit of notes and skills AgentKitPostBuild.cs copies into every Windows
+ * build, and `Localization/*.csv`, which a release gets. Counted, they would keep every such build for good.
+ */
+const isPlayer = (name: string, names: string[]) => /\.app$/i.test(name) || names.includes('UnityPlayer.dll') || names.includes('UnityPlayer.so');
+/** At the top of a player build: the folders its build fills (`Contents` is a Mac bundle's whole program). */
+const PLAYER_DIR = /^(?:contents|agentkit)$/i;
+
+type Kind = 'player' | 'cargo' | 'output' | 'cache' | 'editor' | 'top' | 'tool';
 /** Which kind of build folder `name` with `names` in it is, or undefined when it is none. */
 function kindOf(name: string, names: string[]): Kind | undefined {
+  if (isPlayer(name, names)) return 'player';
   if (/^target$/i.test(name) || names.includes('.rustc_info.json')) return 'cargo';
   if (/^(?:build|builds|dist)$/i.test(name)) return 'output';
   if (/^library$/i.test(name)) return 'editor';
@@ -67,7 +77,7 @@ export async function savedInBuildFolder(dir: string, o: { name?: string; max?: 
     if ((entries += es.length) > MAX_ENTRIES) throw new Error(`more than ${MAX_ENTRIES.toLocaleString('en-US')} entries in a build folder`);
     return es;
   };
-  const walk = async (d: string, rel: string, kind: Kind, es: fs.Dirent[], inBundle = false): Promise<void> => {
+  const walk = async (d: string, rel: string, kind: Kind, es: fs.Dirent[], inBundle = false, top = true, texts = false): Promise<void> => {
     const has = (n: string) => es.some((e) => e.name === n);
     if (rel && (has('.git') || (has('HEAD') && has('objects') && has('refs')))) return;
     // A web page's own pictures and data lie beside it, so in such a bundle only notes and tables say that somebody saved them.
@@ -75,15 +85,18 @@ export async function savedInBuildFolder(dir: string, o: { name?: string; max?: 
     const counts = kind === 'tool' || bundle ? note : kind === 'editor' ? (n: string) => note(n) || (result(n) && !/\.(?:json|db|log|ya?ml)$/i.test(n)) : result;
     for (const e of es) {
       if (found.length >= max) return;
-      if (e.isFile() && counts(e.name)) found.push(`${rel}${e.name}`);
+      if (e.isFile() && counts(e.name) && !(texts && /\.csv$/i.test(e.name))) found.push(`${rel}${e.name}`);
       if (!e.isDirectory() || kind === 'top' || kind === 'tool' || kind === 'editor') continue;
       if (PRODUCT_DIR.test(e.name)) continue;
+      if (kind === 'player' && top && PLAYER_DIR.test(e.name)) continue;
       if (kind === 'cargo' && CARGO_DIR.test(e.name)) continue;
       if (kind === 'cache' && CACHE_PART.test(e.name)) continue;
       const p = path.join(d, e.name);
       const inside = await list(p);
       if (kind === 'cargo' && inside.some((x) => CARGO_PROFILE.has(x.name))) continue;
-      await walk(p, `${rel}${e.name}/`, kind, inside, bundle);
+      // A player build inside a build folder (build/win/) is read as one too.
+      const player = isPlayer(e.name, inside.map((x) => x.name));
+      await walk(p, `${rel}${e.name}/`, player ? 'player' : kind, inside, bundle, player, kind === 'player' && top && /^localization$/i.test(e.name));
     }
   };
   const es = await list(dir);

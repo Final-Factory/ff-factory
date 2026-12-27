@@ -1297,6 +1297,7 @@ notes, tables, results, logs, pictures, clips, scripts, archives, saves and secr
 | Folder | Where it looks |
 |---|---|
 | a cargo `target` (by name, or by what cargo writes in it) | the top, and every folder in it that cargo, its plugins or ffu's scripts do not make |
+| a game player build, whatever its name (a folder holding `UnityPlayer.dll` or `.so`, or an `.app`), also inside a `build` folder (w11712) | all of it but the program's own parts: `*_Data`, `MonoBleedingEdge`, `D3D12`, `*_DoNotShip`, `*_BackUpThisFolder*`, a Mac bundle's `Contents`, and what the game's build steps add (`AgentKit/`, the `.csv` files at the top of `Localization/`) |
 | `build`, `builds`, `dist` | all of it but copied packages and a program's own parts; beside a web page's `index.html` only notes, tables, archives, patches and secrets count |
 | another folder with a `CACHEDIR.TAG`, in no repository | the top, and every folder in it not named like a cache's version (`wheels-v5`) |
 | `Library`, `obj`, `node_modules`, `.venv`, `venv` | the top |
@@ -1306,7 +1307,9 @@ notes, tables, results, logs, pictures, clips, scripts, archives, saves and secr
 
 - anything inside a target's `debug/`, `release/`, `doc/`, `package/`, `tmp/`, `criterion/`, `coverage/`, `dxc/`, `play/`, `steamos/` or a folder cargo builds a profile in;
 - anything below the top of `Library`, `obj`, `node_modules`, a virtual environment or a tool's cache, and `lib/`, `_deps/`, `CMakeFiles/`, `*_Data/`,
-  `*.app` and folders whose name begins with a dot in a build folder;
+  and folders whose name begins with a dot in a build folder;
+- in a game player build: anything inside the parts the table names, so a file saved in `finalfactory_Data/`, in `AgentKit/` or in a Mac
+  bundle's `Contents/`, and a `.csv` edited or added in `Localization/`. The build writes the same types there, and counting them would keep every build;
 - a file whose type is not in the list (`target/notes`, with no ending, or `target/a.bin`), or whose name a tool uses too: `README*`, `LICENSE*`,
   `CHANGELOG*`, `package.json`, `manifest.json`, `CMakeCache.txt`, `ffu-test-mem.json`, `ffu-test-times.json`;
 - a picture, page or JSON file beside a web build's `index.html`, and a JSON or log file at the top of a Unity `Library`;
