@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { HOOK_RETRY_MS, HOOK_VAR, RUNNER_CONSOLE_HOOK_CS, RunnerConsoleHook, hookFile, hookLoads, type HookRun } from './runnerConsoleHook.ts';
 import { defaultCsc } from './csHelper.ts';
+const RETRY_CS = RUNNER_CONSOLE_HOOK_CS.replace('&& NoConsole()) AttachConsole(0xFFFFFFFF);', ') for (int i = 0; i < 200 && NoConsole() && !AttachConsole(0xFFFFFFFF); i++) System.Threading.Thread.Sleep(10);');
 
 const OK = 'Unhandled exception. System.ArgumentOutOfRangeException: at GitHub.Runner.Sdk.ArgUtil.Equal[T]';
 const BAD = "Unhandled exception. System.ArgumentException: Startup hook assembly 'x' failed to load.";
@@ -123,8 +124,8 @@ static class Probe {
   [DllImport("kernel32.dll", SetLastError = true)] static extern uint GetConsoleProcessList(uint[] pids, uint count);
   static string Count() { uint n = GetConsoleProcessList(new uint[1], 1); int e = Marshal.GetLastWin32Error(); return n + (n == 0 ? "/e" + e : ""); }
   static int Main(string[] a) {
-    if (a.Length == 0) {
-      var i = new ProcessStartInfo(typeof(Probe).Assembly.Location, "child") { UseShellExecute = false };
+    if (a[0] == "parent") {
+      var i = new ProcessStartInfo(typeof(Probe).Assembly.Location, "child " + a[1]) { UseShellExecute = false };
       using (var p = Process.Start(i)) { p.WaitForExit(); return p.ExitCode; }
     }
     string s = "start=" + Count();
@@ -139,7 +140,7 @@ static class Probe {
       if (w.ElapsedMilliseconds > 5000) { errs += " GAVE UP"; break; }
       Thread.Sleep(1);
     }
-    Console.WriteLine("PROBE tries=" + tries + " ms=" + w.ElapsedMilliseconds + " " + s + errs);
+    System.IO.File.WriteAllText(a[1], "PROBE tries=" + tries + " ms=" + w.ElapsedMilliseconds + " " + s + errs);
     return tries == 1 ? 0 : 3;
   }
 }`;
@@ -152,18 +153,23 @@ test('w11709 probe: what AttachConsole says when the hidden console does not com
   fs.writeFileSync(path.join(dir, 'driver.cs'), DRIVER);
   const run = (cmd: string, args: string[]) =>
     new Promise<{ code: unknown; out: string }>((done) => execFile(cmd, args, { cwd: dir, windowsHide: true, timeout: 60_000 }, (e, so, se) => done({ code: e ? e.code : 0, out: so + se })));
-  for (const [out, ...src] of [['probe.exe', 'probe.cs'], ['driver.exe', 'driver.cs', 'hook.cs']]) {
+  assert.notEqual(RETRY_CS, RUNNER_CONSOLE_HOOK_CS);
+  fs.writeFileSync(path.join(dir, 'retry.cs'), RETRY_CS);
+  let n = 0;
+  for (const [out, ...src] of [['retry.exe', 'driver.cs', 'retry.cs'], ['probe.exe', 'probe.cs'], ['driver.exe', 'driver.cs', 'hook.cs']]) {
     const b = await run(defaultCsc(), ['/nologo', '/noconfig', '/target:exe', '/r:System.dll', `/out:${out}`, ...src]);
     assert.equal(b.code, 0, b.out);
   }
-  for (const wide of [1, 4, 16]) {
-    for (const [name, exe, args, good] of [['probe', 'probe.exe', [], 0], ['driver', 'driver.exe', ['parent', 'hook'], 1]] as const) {
+  for (const wide of [4, 16]) {
+    for (const [name, exe, args, good] of [['probe', 'probe.exe', ['parent'], 0], ['retry', 'retry.exe', ['parent', 'hook'], 1], ['driver', 'driver.exe', ['parent', 'hook'], 1]] as const) {
       const codes = new Map<string, number>();
-      const until = Date.now() + 12_000;
+      const until = Date.now() + 10_000;
       let shown = 0;
       await Promise.all(Array.from({ length: wide }, async () => {
         while (Date.now() < until) {
-          const r = await run(path.join(dir, exe), [...args]);
+          const file = path.join(dir, `r${n++}.txt`);
+          const r = await run(path.join(dir, exe), name === 'probe' ? [...args, file] : [...args]);
+          if (fs.existsSync(file)) r.out = fs.readFileSync(file, 'utf8');
           codes.set(String(r.code), (codes.get(String(r.code)) ?? 0) + 1);
           if (r.code !== good && shown++ < 12) console.log(`W11709 ${name} x${wide} code=${r.code} ${r.out.trim().slice(0, 600)}`);
         }
