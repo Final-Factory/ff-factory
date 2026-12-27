@@ -4894,17 +4894,20 @@ export class Daemon {
    * workers with a folder here are asked about: a portal knows thousands, and one whose folder is made later starts its wait then.
    */
   private noteClosed(): void {
-    const stray = process.platform === 'win32' ? gitBashStrayRoot(agentTempRoot(this.cfg.tempDir)) : undefined;
-    const ids = [...this.agentTempRoots(), ...(stray ? [stray] : [])].flatMap((r) => {
-      try {
-        return fs.readdirSync(r).flatMap((n) => /^ffa-(.+?)(?:\.ffclean-\d+)*$/i.exec(n)?.[1] ?? []);
-      } catch {
-        return [];
-      }
-    });
-    const closed = [...new Set(ids)].filter((id) => this.sessionClosed(id));
+    const closed = [...this.tempIds].filter((id) => this.sessionClosed(id));
     this.closedSince.note(closed);
     this.doneSince.note([...closed, ...this.finishedIds()]);
+  }
+
+  /** The workers with a folder here, as the last half minute's look read them: one not in it yet only waits longer. */
+  private tempIds = new Set<string>();
+  private tempIdsLook?: Promise<void>;
+  private lookTempIds(): Promise<void> {
+    return (this.tempIdsLook ??= (async () => {
+      const stray = process.platform === 'win32' ? gitBashStrayRoot(agentTempRoot(this.cfg.tempDir)) : undefined;
+      const names = await Promise.all([...this.agentTempRoots(), ...(stray ? [stray] : [])].map((r) => fs.promises.readdir(r).catch(() => [] as string[])));
+      this.tempIds = new Set(names.flat().flatMap((n) => /^ffa-(.+?)(?:\.ffclean-\d+)*$/i.exec(n)?.[1] ?? []));
+    })().finally(() => (this.tempIdsLook = undefined)));
   }
 
   private closedMinutes(): number {
@@ -6224,7 +6227,7 @@ export class Daemon {
       this.timers.push(setTimeout(leavingsTick, LEAVINGS_FIRST_MS).unref());
       this.timers.push(setInterval(leavingsTick, LEAVINGS_MS).unref());
       // A stopped worker's temp folder (w913): swept a few minutes after its process ended, its clones after six hours.
-      this.timers.push(setInterval(this.timerFn('sweeper.tick', () => void (this.noteClosed(), this.sweeper.tick()).catch((e) => log(`session sweep failed: ${(e as Error).message}`))), 30_000));
+      this.timers.push(setInterval(this.timerFn('sweeper.tick', () => void this.lookTempIds().then(() => (this.noteClosed(), this.sweeper.tick())).catch((e) => log(`session sweep failed: ${(e as Error).message}`))), 30_000));
       // Clean-up: every minute it looks whether a pass is due (every everyMinutes, sooner below softFreeGB).
       // w1946: not while a timed run plays here (its disk work would be in the legs' numbers); the pass comes after it.
       // A timed run defers the clean-up (its legs measure the disk), but not below disk_warn_gb + 5 GB (w3700: CleanupRunnerDeps.hold).

@@ -483,6 +483,9 @@ test("w11194: the packer never packs the folder of a worker this portal does not
   // Its worker has counted as closed for the 30 minutes (w11194).
   (d as unknown as { closedSince: object }).closedSince = { note: () => undefined, drop: () => undefined, closedMs: () => 72 * 3600_000 };
   d.partKnown = new Set(['238732e7']);
+  // Its link is up (w11194: a cut one packs nothing).
+  const link = { readyState: 1, bufferedAmount: 0, send: () => undefined, close: () => undefined, terminate: () => undefined, on: () => undefined, once: () => undefined, removeAllListeners: () => undefined };
+  Object.assign(d, { ws: link, welcomedLink: link });
   d.folderUser = async () => undefined;
   const store = path.join(w.root, 'backups', 'closed-temp');
   const packed = () => (fs.existsSync(store) ? fs.readdirSync(store) : []);

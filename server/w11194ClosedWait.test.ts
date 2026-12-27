@@ -70,6 +70,8 @@ interface Inner {
   sweeper: SessionSweeper;
   cleanupSettings: { staleOutput?: object };
   noteClosed(): void;
+  tempIds: Set<string>;
+  lookTempIds(): Promise<void>;
   sessionClosed(id: string): boolean;
   closedLatelyDirs(): string[];
   closedSessionDirs(): string[];
@@ -112,6 +114,7 @@ function place(t: TestContext) {
   const folder = (id: string, min = 600) => {
     const dir = path.join(temp, `ffa-${id}`);
     fs.mkdirSync(dir);
+    i.tempIds.add(id); // lookTempIds's, read each half minute
     fs.writeFileSync(path.join(dir, 'notes.txt'), 'x');
     const when = new Date(Date.now() - min * MIN);
     for (const p of [path.join(dir, 'notes.txt'), dir]) fs.utimesSync(p, when, when);
@@ -423,4 +426,14 @@ test('w11194: test repositories, packing and the rescue of clones wait for the l
   assert.equal(x.closedLongEnough(A), true);
   i.ws = { ...(i.ws as object), readyState: 3 };
   assert.equal(x.closedLongEnough(A), false);
+});
+
+test('w11194: the half-minute look finds the workers with a folder here, also under a name of a cut-off delete', async (t) => {
+  const { i, folder, temp } = place(t);
+  folder(A);
+  fs.renameSync(folder(B), path.join(temp, `ffa-${B}.ffclean-1.ffclean-2`));
+  fs.mkdirSync(path.join(temp, 'other'));
+  i.tempIds = new Set();
+  await i.lookTempIds();
+  assert.deepEqual([...i.tempIds].sort(), [A, B].sort());
 });
