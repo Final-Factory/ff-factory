@@ -42,10 +42,10 @@ const VERSION = (() => {
   }
 })();
 
-const until = async (what: string, cond: () => boolean, ms = 20_000) => {
+const until = async (what: string, cond: () => boolean, ms = 20_000, more = () => '') => {
   const end = Date.now() + ms;
   while (!cond()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}${more()}`);
     await new Promise((r) => setTimeout(r, 25));
   }
 };
@@ -428,7 +428,7 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   holds.paused = 'paused from the tray';
   const a = cell.mm.createSession('mx', { kind: 'standing', title: 'a', permissionMode: 'default' });
   cell.sessions.send(a.info.id, 'hello');
-  await until('requeued', () => cell.sessions.queued().some((q) => q.id === a.info.id));
+  await until('requeued', () => cell.sessions.queued().some((q) => q.id === a.info.id), 20_000, () => `: ${JSON.stringify([a.info, cell.sessions.queued()])}\n${logs.slice(-15).join('\n')}`);
   assert.match(cell.sessions.queued().find((q) => q.id === a.info.id)!.why, /^mx is paused: paused from the tray$/);
   assert.notEqual(a.info.status, 'error');
 
