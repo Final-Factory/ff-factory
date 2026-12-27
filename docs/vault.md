@@ -905,7 +905,7 @@ and covered by `server/dispatcherStop.test.ts`:
   `own-first` or one pinned account, could stay Queued with no row. A setting that leaves no account at all (a pinned
   account no longer in the vault, or not granted to that computer) has none to name: that message stays Queued with the reason, as does a pair run's.
   An account not granted to the worker's computer, or that does not open with this vault key, is no room for the gate
-  (`claudePoolFor` with `on`) nor for the move to another provider (`Agents.claudePool` for a worker): the start would be held again.
+  (`claudePoolFor` with `on`): the start would be held again.
 - **No new job on the token from the same reading.** A meter at the stop line counts as **inside the dispatcher's reserve**
   (`reserveOf`: `stopWeekly`, `stopSession`), so the token is `pool:reserved`: no worker or standing agent is handed it (they
   move to another token of the person's, or are held when none has room), and the person's own orchestrator still takes it when

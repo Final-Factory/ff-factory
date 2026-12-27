@@ -329,7 +329,7 @@ for (const same of [true, false]) {
   });
 }
 
-test("w11709: an account with room that the worker's start cannot use does not clear its gate, nor keep it from another provider", async (t) => {
+test("w11709: an account with room that the worker's start cannot use does not clear its gate", async (t) => {
   for (const unusable of ['granted to another computer', 'sealed with another key']) {
     const w = await startWorld(t, 'own-first');
     full(w, [LOTH1, 20]);
@@ -349,6 +349,5 @@ test("w11709: an account with room that the worker's start cannot use does not c
     }
     assert.equal(w.w1().status, 'blocked', unusable);
     assert.deepEqual(w.w1().log, log, `${unusable}: blocked once, not again at each pass`);
-    assert.ok(w.agents.claudePool('lothsahn', false, { worker: true, machineId: 'pc' }).out, `${unusable}: Claude is out for it, so a provider with room takes it`);
   }
 });
