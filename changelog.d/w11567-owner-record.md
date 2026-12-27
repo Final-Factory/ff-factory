@@ -1,0 +1,1 @@
+- Each worker program writes down which agents and light folders are its own, also those from before owner labels existed, so that one program can later serve several projects without refusing a project its own older work (w11567).

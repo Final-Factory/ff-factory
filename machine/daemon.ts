@@ -114,6 +114,7 @@ import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
 import { CloneLedger } from './cloneLedger.ts';
+import { OwnerRecord } from './ownerRecord.ts';
 import { RemovedWorkers } from './removedWorkers.ts';
 import { ShutRounds, openShut, settleShut, shutHelper, unlockDoomed, type ShutFoldersDeps } from './shutFolders.ts';
 import { renameAway, type Unlock } from '../server/renameAway.ts';
@@ -2113,6 +2114,7 @@ export class Daemon {
       let timer: NodeJS.Timeout | undefined;
       await Promise.race([this.sharedLook(), new Promise<void>((done) => (timer = setTimeout(done, 10_000)))]).finally(() => clearTimeout(timer));
       this.sharedRootTick(true);
+      this.recordLightHere();
     } catch (e) {
       log(`shared root: ${(e as Error).message}`);
     } finally {
@@ -4941,6 +4943,32 @@ export class Daemon {
   private get removedWorkers(): RemovedWorkers {
     return (this.removedRecord ??= new RemovedWorkers(path.join(appDirOfConfig(this.cfg), 'removed-workers.json'), (line) => log(`clean-up: ${line} (w11687)`)));
   }
+  /** w11567 step 4: whose the agents and light folders are that carry no label. */
+  private ownerRecordMemo?: OwnerRecord;
+  private get ownerRecord(): OwnerRecord {
+    return (this.ownerRecordMemo ??= new OwnerRecord(path.join(appDirOfConfig(this.cfg), 'owners.json'), (line) => log(`owners: ${line} (w11567)`)));
+  }
+
+  /** At start: every agent this daemon's folder holds is its own project's, unless its label says otherwise. */
+  private recordAgentsHere(): void {
+    const here = hostFolders(this.hostsRoot).map((h) => ({ id: h.sessionId, scope: hostPlace(h.dir)?.scope }));
+    const unlabelled = here.filter((h) => !h.scope && !this.ownerRecord.agentOf(h.id)).length;
+    for (const h of here) this.ownerRecord.agents([h.id], h.scope ?? scopeOf(this.cfg));
+    this.ownerRecord.prune(new Set(here.map((h) => h.id.toLowerCase())));
+    if (unlabelled) log(`owners: ${unlabelled} agent(s) from before the labels written down as ${scopeOf(this.cfg)}'s (w11567)`);
+  }
+
+  /** The light folders that are this daemon's own: on a root it shares, those it made (ownLight); on its own root, all of them. */
+  private recordLightHere(): void {
+    const scope = scopeOf(this.cfg);
+    const own = new Set(this.rootShared() ? this.ownLight() : this.light.list().map((l) => l.id));
+    const listed = this.light.list();
+    const seen = new Set(listed.map((l) => path.resolve(l.path)));
+    // One not listed may be on a disk that is away: it stays on record until its folder is known to be gone.
+    const away = this.ownerRecord.lightsOf(scope).filter((p) => !seen.has(p) && (this.light.pathOf(path.basename(p)) !== p || this.light.onDisk(path.basename(p)) !== false));
+    this.ownerRecord.lights([...listed.filter((l) => own.has(l.id)).map((l) => l.path), ...away], scope);
+  }
+
   /** The workers whose folder removeSessionTemp is at work on now (lower case). */
   private readonly removing = new Set<string>();
 
@@ -6309,6 +6337,12 @@ export class Daemon {
     this.handling = startHandling(appDirOfConfig(this.cfg), (line) => log(line));
     void this.light.restoreLooked().then((back) => back.length && log(`light folders: put back what a sweep cut short had renamed for its last look: ${back.join(', ')} (w11705)`));
     void this.light.emptyTrash().then((gone) => gone.length && log(`light folders: removed what a delete cut short left: ${gone.join(', ')}`));
+    // Before adoptHosts: it removes the folders of the agents that ended.
+    try {
+      this.recordAgentsHere();
+    } catch (e) {
+      log(`owners: the agents here were not written down: ${(e as Error).message} (w11567)`);
+    }
     // The agents the daemon before this one left running (w605), before the hello names the live ones.
     try {
       this.adoptHosts();
@@ -11891,6 +11925,7 @@ export class Daemon {
       e = { s, seq: lastSeq };
       holder.e = e;
       this.entries.set(info.id, e);
+      this.ownerRecord.agents([info.id], scopeOf(this.cfg));
       this.dropClosed(info.id);
     } else if (!e.s.live) {
       // The portal owns naming, model and mode; a resume id only if this daemon has none (it restarted).
@@ -12666,7 +12701,7 @@ export class Daemon {
   }
 
   private readonly labels: Owners = {
-    session: (id) => hostPlace(path.join(this.hostsRoot, id))?.scope,
+    session: (id) => hostPlace(path.join(this.hostsRoot, id))?.scope ?? this.ownerRecord.agentOf(id),
     sandbox: (id) => this.pool.scopeOf(id),
     file: (file) => this.pool.scopeAt(file),
     call: (id) => {
