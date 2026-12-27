@@ -41,7 +41,7 @@ beforeEach(() => {
   put('migrate/report-cut-over-1.txt', 'x');
   put('data/state.json', { sessions: [{ id: 'hub1' }, { id: 'raw' }] });
   put(`${CELL}/state.json`, { sessions: [{ id: 'cell1' }] });
-  for (const at of [`${B}/state.json`, 'data/state.json.3']) put(at, { sessions: [{ id: 'hub1' }, { id: 'cell1' }] });
+  for (const at of [`${B}/state.json`, 'data/kept/state.json']) put(at, { sessions: [{ id: 'hub1' }, { id: 'cell1' }] });
   for (const at of ['data', CELL]) put(`${at}/attachments/index.json`, { records: [] });
   put('data/data-guard-deleted.jsonl', `${JSON.stringify({ id: 'gone1', at: '2026-11-01T00:00:00Z', pictures: ['c.png'] })}\n`);
 });
@@ -52,7 +52,7 @@ test('each kind of file is found where a portal has it now', async () => {
   put(`${B}/uploads/hub1/a.png`, 'picture a');
   put('data/uploads/hub1/a.png', 'picture a');
   put(`${B}/uploads/cell1/b.png`, 'picture b');
-  put('projects/final-factory/review/moved.png', 'picture b');
+  put(`${CELL}/kept/moved.png`, 'picture b');
   // Histories: grown since, packed since, a secret taken out since, and the last line cut short in both.
   put(`${B}/transcripts/hub1.jsonl`, event(1, 'h') + event(2));
   put('data/transcripts/hub1.jsonl', event(1, 'h') + event(2) + event(3));
@@ -65,16 +65,12 @@ test('each kind of file is found where a portal has it now', async () => {
   put(`${B}/transcripts/packed.jsonl.gz`, zlib.gzipSync(event(1)));
   put(`${B}/transcripts/packed.jsonl.gz.tail`, tail(event(1)));
   put('data/transcripts/packed.jsonl', event(1) + event(2));
-  // Pictures and attachments a portal's own rules deleted.
+  // Pictures a portal's own rules deleted.
   put(`${B}/uploads/hub1/old.png`, 'an old picture');
   put('data/uploads/hub1/.media-removed.json', { 'old.png': { at: '2026-11-01', days: 14, bytes: 3 } });
   put(`${B}/uploads/gone1/c.png`, 'picture c');
-  put(`${B}/${blob('old attachment')}`, 'old attachment');
   put(`${B}/attachments/index.json`, { records: [{ id: 'att_1', sha256: sha('old attachment'), lastUsedAt: '2026-10-01T00:00:00Z' }] });
   put('data/old/index.json', fs.readFileSync(path.join(root, B, 'attachments/index.json')));
-  // Claude Code's own file, grown.
-  put(`${C}/sdk1.jsonl`, cli('u1'));
-  put('home/.claude/projects/-srv-fff/sdk1.jsonl', cli('u1') + cli('u2'));
   put('migrate/stage/beast.manifest.json', []);
   const l = (await compareLeftovers(root))!;
   assert.deepEqual(l.problems, []);
@@ -82,8 +78,7 @@ test('each kind of file is found where a portal has it now', async () => {
     'uploads/hub1/a.png': 'same', 'uploads/cell1/b.png': 'same',
     'transcripts/hub1.jsonl': 'text', 'transcripts/cell1.jsonl': 'text', 'transcripts/scrubbed.jsonl': 'changed', 'transcripts/cut.jsonl': 'text',
     'transcripts/packed.jsonl.gz': 'text', 'transcripts/packed.jsonl.gz.tail': 'text',
-    'uploads/hub1/old.png': 'deleted', 'uploads/gone1/c.png': 'deleted', [blob('old attachment')]: 'deleted', 'attachments/index.json': 'same',
-    'claude:sdk1.jsonl': 'text',
+    'uploads/hub1/old.png': 'deleted', 'uploads/gone1/c.png': 'deleted', 'attachments/index.json': 'same',
     'beast.manifest.json': 'tool', 'state.json': 'same',
   });
   const text = describe(l, true).join('\n');
@@ -144,7 +139,7 @@ test('text that is in no portal is kept, whatever a portal deleted or renamed', 
   put('data/work.json', { items: [{ id: 'w1', text: 'after' }], notes: ['a private note'] });
   put(`${B}/max.json`, { notes: ['another private note'] });
   put('data/max.json', { notes: [] });
-  // An old attachment a portal still has a record of.
+  // An old attachment, whether a portal has a record of it or not: nothing says that a portal deleted it.
   put(`${B}/${blob('kept attachment')}`, 'kept attachment');
   const records = { records: [{ id: 'att_2', sha256: sha('kept attachment'), lastUsedAt: '2026-10-01T00:00:00Z' }] };
   put(`${B}/attachments/index.json`, records);
@@ -162,11 +157,6 @@ test('text that is in no portal is kept, whatever a portal deleted or renamed', 
     'work.json': 'an older version: a portal has every record it names, their text was not compared',
     [blob('kept attachment')]: 'no portal has it', 'transcripts/recovered.jsonl': 'no portal has it',
   });
-  // Without a readable list of a portal's attachments nothing says one was deleted.
-  put(`${CELL}/attachments/index.json`, { records: [] });
-  assert.equal((await why())[blob('kept attachment')], undefined);
-  put('data/attachments/index.json', 'x');
-  assert.equal((await why())[blob('kept attachment')], 'no portal has it');
 });
 
 test('onlyMasked: a masked secret and nothing else', () => {
@@ -190,11 +180,17 @@ test('a tail file is its chat\'s last lines: held only when a portal has them', 
   put('data/transcripts/nohead.jsonl', event(1));
   put(`${t('same')}.tail`, tail(event(4)));
   put('data/transcripts/same.jsonl.gz.tail', tail(event(4)));
+  // A header counts as one only in the first line, and with nothing else in it.
+  put(`${t('late')}.tail`, tail(tail('')));
+  put('data/transcripts/late.jsonl', event(1));
+  put(`${t('odd')}.tail`, `${JSON.stringify({ of: 5, whole: true, text: 'words' })}\n${event(1)}`);
+  put('data/transcripts/odd.jsonl', event(1));
   const why = Object.fromEntries((await compareLeftovers(root))!.files.map((f) => [path.basename(f.rel), f.why ?? f.held]));
   delete why['state.json'];
   assert.deepEqual(why, {
     'cut.jsonl.gz': 'it cannot be unpacked', 'cut.jsonl.gz.tail': '1 of 2 lines', 'alone.jsonl.gz.tail': 'no portal has it',
-    'nohead.jsonl.gz.tail': '1 of 1 lines', 'same.jsonl.gz.tail': 'same',
+    'nohead.jsonl.gz.tail': '1 of 1 lines', 'same.jsonl.gz.tail': 'no portal has it',
+    'late.jsonl.gz.tail': '1 of 1 lines', 'odd.jsonl.gz.tail': '1 of 2 lines',
   });
 });
 
@@ -209,6 +205,29 @@ test('an unfinished copy and the undo data of a portal hold nothing', async () =
   }
   const l = (await compareLeftovers(root))!;
   assert.deepEqual(l.files.filter((f) => f.held !== 'only').map((f) => f.rel), ['beast/data/state.json']);
+});
+
+test('a copy that a portal deletes or overwrites by itself, or set aside, holds nothing', async () => {
+  const at = ['data/work.json.3', 'data/orchestrator-memory.backup/2/n.md', 'data/orchestrator-memory.backup/trash/n.md', 'data/transcripts/x.jsonl.1', 'data/n.tmp-12',
+    'review/n.md', 'home/.claude/projects/-srv-fff/n.jsonl', 'projects/final-factory.failed-20261226T000000Z/data/n.md', 'projects/.new/data/n.md'];
+  for (const [i, rel] of at.entries()) {
+    put(`${B}/n${i}.md`, `note ${i}\n`);
+    put(rel, `note ${i}\n`);
+  }
+  put(`${B}/transcripts/r.jsonl`, event(1));
+  put('data/transcripts/r.jsonl.1', event(1) + event(2));
+  put(`${C}/sdk.jsonl`, cli('u1'));
+  put('home/.claude/projects/-srv-fff/sdk.jsonl', cli('u1') + cli('u2'));
+  assert.deepEqual((await compareLeftovers(root))!.files.filter((f) => f.held !== 'only').map((f) => f.rel), ['beast/data/state.json']);
+});
+
+test('a note is held only in its own order', async () => {
+  put(`${B}/notes/a.md`, 'Do\nx\nNever\ny\n');
+  put('data/notes/a.md', 'Do\ny\nNever\nx\n');
+  put(`${B}/notes/b.md`, 'Do\nx\n');
+  put('data/notes/b.md', 'Do\nx\nmore\n');
+  const l = (await compareLeftovers(root))!;
+  assert.deepEqual(l.files.filter((f) => f.rel.includes('notes/')).map((f) => f.why ?? f.held), ['its lines are in no portal\'s file in this order', 'text']);
 });
 
 test('only what has the shape of an id is printed', async () => {
@@ -227,7 +246,9 @@ test('nothing is removed when a copy is damaged, or a portal lost its own, while
   put('migrate/stage/beast/config.json', { url: 'old' });
   fs.utimesSync(path.join(root, 'migrate/stage/beast/config.json'), 1e9, 1e9);
   const fresh = () => {
-    put('data/transcripts/t.jsonl', event(1, 't'));
+    fs.rmSync(path.join(root, 'data/transcripts/t.jsonl.gz'), { force: true });
+    // It went on since: held by its lines.
+    put('data/transcripts/t.jsonl', event(1, 't') + event(2));
     put('data/uploads/hub1/a.png', 'picture a');
     put('config/config.json', { url: 'new' });
   };
@@ -249,14 +270,25 @@ test('nothing is removed when a copy is damaged, or a portal lost its own, while
   const live = (rel: string) => path.join(root, rel);
   await assert.rejects(during((at) => fs.writeFileSync(path.join(at, 'files/beast/data/transcripts/lost.jsonl.gz'), zlib.gzipSync('x'))), /is not the same file/);
   for (const rel of ['data/transcripts/t.jsonl', 'data/uploads/hub1/a.png']) {
-    await assert.rejects(during(() => fs.rmSync(live(rel))), /a portal changed 1 files meanwhile/, rel);
-    await assert.rejects(during(() => fs.writeFileSync(live(rel), 'x')), /a portal changed 1 files meanwhile/, rel);
+    for (const what of [() => fs.rmSync(live(rel)), () => fs.writeFileSync(live(rel), 'x'), () => fs.writeFileSync(live(rel), 'other words, and more of them than before. '.repeat(9))]) {
+      await assert.rejects(during(what), /changed or deleted its own copy of 1 files meanwhile/, rel);
+    }
+    // Another file in its place, longer.
+    await assert.rejects(during(() => {
+      fs.writeFileSync(live(`${rel}.new`), 'z'.repeat(999));
+      fs.rmSync(live(rel));
+      fs.cpSync(live(`${rel}.new`), live(rel));
+      fs.rmSync(live(`${rel}.new`));
+    }), /changed or deleted its own copy of 1 files/, rel);
   }
-  await assert.rejects(during(() => fs.writeFileSync(live('data/uploads/hub1/a.png'), 'another, longer picture')), /a portal changed 1 files/);
-  await assert.rejects(during(() => put('config/config.json', { url: '' })), /what replaced beast\/config\.json/);
+  await assert.rejects(during(() => put('config/config.json', { url: '' })), /meanwhile \(beast\/config\.json\)/);
   assert.ok(fs.existsSync(live(`${B}/transcripts/t.jsonl`)));
-  // A chat that only went on is no reason.
-  await during(() => fs.appendFileSync(live('data/transcripts/t.jsonl'), event(2)));
+  // A chat that only went on, and was packed, is no reason; nor is a picture written again as it was.
+  await during(() => {
+    fs.writeFileSync(live('data/transcripts/t.jsonl.gz'), zlib.gzipSync(event(1, 't') + event(2)));
+    fs.rmSync(live('data/transcripts/t.jsonl'));
+    put('data/uploads/hub1/a.png', 'picture a');
+  });
   assert.ok(!fs.existsSync(live('migrate/stage')));
 });
 
@@ -370,6 +402,9 @@ test('an old login file goes only when the portal\'s own is newer and has all it
   fs.utimesSync(path.join(root, B, 'users.json.2'), new Date(), new Date(Date.now() + 60_000));
   put('migrate/stage/beast/config.json.1', { fff: { url: 'old' }, pools: [{ id: 'one' }, { id: 'two' }], prompt: 'words' });
   fs.utimesSync(path.join(root, 'migrate/stage/beast/config.json.1'), 1e9, 1e9);
+  // Another account in the same place of a list.
+  put('migrate/stage/beast/config.json.2', { port: 2, pools: [{ id: 'other', x: 1 }] });
+  fs.utimesSync(path.join(root, 'migrate/stage/beast/config.json.2'), 1e9, 1e9);
   old('users.json.1', [{ username: 'gone', hash: SECRET }]);
   old('api-keys.json', [{ name: 'a', sha256: SECRET }, { name: 'revoked', sha256: SECRET }]);
   old('machine-tokens.json', { beast: SECRET, 'was:m9': SECRET });
@@ -387,6 +422,7 @@ test('an old login file goes only when the portal\'s own is newer and has all it
   assert.deepEqual(by, {
     'config.json': 'login', 'users.json': 'login', 'machine-tokens.json': 'login', 'auth-sessions.json': 'login',
     'users.json.2': kept('the portal\'s own is not newer'),
+    'config.json.2': kept('2 of its 3 entries are in no portal\'s file now'),
     'config.json.1': kept('2 of its 4 entries are in no portal\'s file now'),
     'users.json.1': kept('1 of its 1 entries are in no portal\'s file now'),
     'api-keys.json': kept('1 of its 2 entries are in no portal\'s file now'),
