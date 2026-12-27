@@ -364,6 +364,19 @@ export class StandingAgents {
     return this.enqueue(a, trigger, this.now(), text === undefined ? undefined : this.said(text, requestedBy), requestedBy);
   }
 
+  /**
+   * w11685: the harness runs a run again whose turn Claude's refusal or limit ended (server/tokenSwitch.ts), for the person that
+   * run was for: with nobody named it was billed to the system payer. `text` is FF Factory's, so it is not headed as theirs.
+   */
+  rerun(id: string, text: string, requestedBy?: Requester): string {
+    const a = this.require(id);
+    refuseInDryRun(`a run of ${a.name}`);
+    if (!a.machineId) throw new Error(`${a.name}: ${STANDING_NEEDS_MACHINE}`);
+    if (this.active.has(a.id)) throw new Error(`${a.name} is already running`);
+    if (a.pending) return this.runNow(id, 'message', text, a.pending.requestedBy);
+    return this.enqueue(a, 'manual', this.now(), text, requestedBy);
+  }
+
   /** A person's note to a run, headed with who wrote it. */
   private said(text: string, by: Requester | undefined) {
     return `${by?.displayName ?? this.cfg.ownerName ?? 'The user'} says:\n${text}`;

@@ -741,6 +741,11 @@ test('w8924: authRefused knows auth and entitlement refusals, never a rate or us
     assert.ok(!authRefused(line), line);
 });
 
+test('w11685: the refusal codes as the API and the CLI word them', () => {
+  for (const line of ['Failed to authenticate: oauth_org_not_allowed', 'API Error: 400 {"error":{"type":"invalid_request_error","message":"oauth_org_not_allowed"}}']) assert.equal(authRefused(line), true, line);
+  assert.equal(authRefused('API Error: 400 {"error":{"type":"invalid_request_error","message":"prompt is too long"}}'), false);
+});
+
 test('w8924: a turn ending on an auth refusal marks the token unusable with the reason, for every job, across a restart', (t) => {
   const w = world(t);
   w.meter(B1, reading(5, 10));
@@ -853,4 +858,25 @@ test('w8924: a rate or usage limit is never marked refused; it stays a used-up w
   assert.ok(w.usage.outOf(key(B1)), 'the limit path marks it out until its reset, as before');
   const v = [...w.pools().values()].flat().find((x) => x.entry.name === 'vault-ben-1')!.view;
   assert.equal(poolLabel(v), 'pool:exhausted');
+});
+
+test("w11685: the dispatcher on the system payer's setting stays on any account that setting allows", () => {
+  const c: DispatcherAccount = { pool: 'own-first', named: false, words: "ben's own accounts first" };
+  const on = { label: 'a …1111', owner: 'ben', room: true };
+  assert.equal(dispatcherMove(c, [], 'token:a', { ...on, serves: true }), undefined, 'no restart before every message');
+  assert.equal(dispatcherMove({ pool: 'ben', named: false }, [], 'token:a', { ...on, owner: 'lothsahn', serves: true }), undefined, 'an account shared with everyone');
+  assert.match(dispatcherMove(c, [], 'token:a', { ...on, owner: 'lothsahn', serves: false })!.why, /names ben's own accounts first now/);
+  const view = (key: string, state: string) => ({ key, label: key, state, why: state });
+  assert.equal(dispatcherMove(c, [['own-first', [view('token:a', 'exhausted'), view('token:b', 'ok')]]], 'token:a', { ...on, serves: true })!.out, true, 'off a used-up one, within the setting');
+  assert.match(dispatcherWait(c, [], Date.now()), /every token of ben's own accounts first/);
+});
+
+test("w11685: a turn that ended well and only quotes Claude's refusal marks nothing", (t) => {
+  const w = world(t);
+  const line = 'Your organization has disabled Claude subscription access for Claude Code';
+  w.add(worker('w-a', key(B1)));
+  w.sw.turnEnded(worker('w-a', key(B1), { lastResult: line, lastResultOk: true }));
+  assert.equal(w.usage.refusedOf(key(B1)), undefined);
+  w.sw.turnEnded(worker('w-a', key(B1), { lastResult: line, lastResultOk: false }));
+  assert.ok(w.usage.refusedOf(key(B1)));
 });

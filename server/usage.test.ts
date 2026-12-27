@@ -996,13 +996,18 @@ test('w11685: a refused token is asked again every few hours; served or only lim
   };
   await again.recheckRefusals(at + 2 * REFUSAL_RECHECK_MS);
   assert.ok(again.refusedOf(key), 'unreachable says nothing about the account');
-  // In a project, an account the main portal keeps is asked there.
-  again.skipPollKey = (k) => k === key;
-  await again.recheckRefusals(at + 3 * REFUSAL_RECHECK_MS);
-  assert.equal(asked.length, 2);
-  again.skipPollKey = undefined;
+  // A bare 429 names no plan limit: the API was only busy.
   answer = async () => ({ ok: false });
   await again.recheckRefusals(at + 3 * REFUSAL_RECHECK_MS);
+  assert.ok(again.refusedOf(key), 'a bare 429 says nothing about the account');
+  // In a project, an account the main portal keeps is asked there.
+  again.skipPollKey = (k) => k === key;
+  await again.recheckRefusals(at + 4 * REFUSAL_RECHECK_MS);
+  assert.equal(asked.length, 3);
+  again.skipPollKey = undefined;
+  answer = async () => ({ ok: false, field: 'weekly', resetAt: at + 5 * REFUSAL_RECHECK_MS } as never);
+  await again.recheckRefusals(at + 4 * REFUSAL_RECHECK_MS);
   assert.equal(again.refusedOf(key), undefined, 'a plan limit is an answer: the plan works');
+  assert.equal(again.outOf(key, at + 4 * REFUSAL_RECHECK_MS)?.field, 'weekly', 'and the limit it named holds instead');
   again.stop();
 });

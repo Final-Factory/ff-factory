@@ -189,7 +189,11 @@ export interface DispatcherAccount {
   pinned?: { name: string; key?: string; label?: string };
   pool: string;
   named: boolean;
+  /** The words for `pool` when it is no person's login (own accounts first, a pinned account; w11685). */
+  words?: string;
 }
+
+const poolSaid = (c: DispatcherAccount) => c.words ?? `${c.pool}'s pool`;
 
 /**
  * w5921: why the dispatcher's process on `account` restarts on another token before its next turn, else undefined (lothsahn,
@@ -200,19 +204,21 @@ export interface DispatcherAccount {
  * it may move to (`room`, the caller's one rule, shared with the stop line: review of #1312); it moves at its next message
  * or turn's end. A pin the vault lacks: it stays (its start would fail). Only that one pool is read.
  */
-export function dispatcherMove(c: DispatcherAccount, pools: Iterable<readonly [string, readonly PoolTokenView[]]>, account: string, on: { label?: string; owner?: string; room: boolean; atStop?: boolean }): { why: string; out: boolean } | undefined {
+export function dispatcherMove(c: DispatcherAccount, pools: Iterable<readonly [string, readonly PoolTokenView[]]>, account: string, on: { label?: string; owner?: string; /** Whether the token may serve the system payer under their setting (Vault.claudeServes, w11685); absent: its owner is `pool`. */ serves?: boolean; room: boolean; atStop?: boolean }): { why: string; out: boolean } | undefined {
   const label = on.label ?? 'a token no longer in the vault';
   if (c.pinned) {
     if (!c.pinned.key || c.pinned.key === account) return undefined;
     return { why: `its process runs on vault token ${label} and claudeAccounts.dispatcher pins vault token ${c.pinned.label ?? c.pinned.name} now, so it restarts there (w5921)`, out: false };
   }
-  if (!on.owner || on.owner.trim().toLowerCase() !== c.pool.trim().toLowerCase()) {
-    return { why: `its process runs on vault token ${label}${on.owner ? ` (${on.owner}'s pool)` : ''} and ${c.named ? `claudeAccounts.dispatcher names ${c.pool}'s pool` : `it runs on the system payer's pool, ${c.pool}'s by their pool setting`} now, so it restarts on a token of that pool (w5921)`, out: false };
+  // w11685: by the payer's setting itself: compared with `pool`, an account shared with everyone, or any account under own
+  // accounts first or a pin, never matched, so it restarted before every message.
+  if (!(on.serves ?? on.owner?.trim().toLowerCase() === c.pool.trim().toLowerCase())) {
+    return { why: `its process runs on vault token ${label}${on.owner ? ` (${on.owner}'s pool)` : ''} and ${c.named ? `claudeAccounts.dispatcher names ${c.pool}'s pool` : (c.words ? `the system payer's pool setting names ${c.words}` : `it runs on the system payer's pool, ${c.pool}'s by their pool setting`)} now, so it restarts on a token of that pool (w5921)`, out: false };
   }
   if (!on.room) return undefined;
   const out = orchestratorOut(pools, account, c.pool);
-  if (out) return { why: `its process runs on ${out}, so it restarts on a token with room in ${c.pool}'s pool (w5921; never another pool)`, out: true };
-  if (on.atStop) return { why: `its process runs on vault token ${label}, at the dispatcher's stop line, so it restarts on a token with room in ${c.pool}'s pool (w5921; never another pool)`, out: true };
+  if (out) return { why: `its process runs on ${out}, so it restarts on a token with room in ${poolSaid(c)} (w5921; never another pool)`, out: true };
+  if (on.atStop) return { why: `its process runs on vault token ${label}, at the dispatcher's stop line, so it restarts on a token with room in ${poolSaid(c)} (w5921; never another pool)`, out: true };
   return undefined;
 }
 
@@ -222,7 +228,7 @@ export function dispatcherWait(c: DispatcherAccount, tokens: readonly { label: s
   let first: { at: number; label: string } | undefined;
   for (const t of tokens) if (t.until !== undefined && Number.isFinite(t.until) && t.until > now && (!first || t.until < first.at)) first = { at: t.until, label: t.label };
   const when = first ? `; the first to reset is ${first.label}, at ${hhmm(first.at)}` : '';
-  return `every token of ${c.pool}'s pool (${c.named ? 'claudeAccounts.dispatcher' : "the system payer's"}) is out, so it waits and never runs on another pool${when}`;
+  return `every token of ${poolSaid(c)} (${c.named ? 'claudeAccounts.dispatcher' : "the system payer's"}) is out, so it waits and never runs on another pool${when}`;
 }
 
 const hhmm = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + 'Z';
@@ -344,7 +350,8 @@ export class TokenSwitch {
   private authEnded(s: SessionInfo): boolean {
     const account = s.account;
     const text = (s.lastResult ?? '').trim();
-    if (!account || !this.d.markRefused || !authRefused(text)) return false;
+    // w11685: Claude's refusal ends the turn as an error; a turn that ended well and only quotes one is the agent's own words.
+    if (!account || !this.d.markRefused || s.lastResultOk || !authRefused(text)) return false;
     const label = this.d.label(account);
     if (!label) return false;
     const line = text.replace(/\s+/g, ' ').slice(0, 160);
@@ -353,7 +360,7 @@ export class TokenSwitch {
     const replaced = !!this.d.replaced?.(account);
     const fresh = !replaced && this.d.markRefused(account, { at: this.now(), why: `"${line}" (${who}'s turn)` }, label);
     if (fresh) {
-      const owner = `[token refused] Claude refuses your vault token ${label}: ${who}'s turn ended on "${line}". FF Factory marked it unusable (w8924): no job of any role starts on it, and the agents on it move to the next token of the pool. It stays unusable until the account works again and an owner clears the mark (clear_token_mark, or Refresh usage on the portal), or the token is rotated or removed from the vault. (system_status, "Token refused"; the Vault page)`;
+      const owner = `[token refused] Claude refuses your vault token ${label}: ${who}'s turn ended on "${line}". FF Factory marked it unusable (w8924): no job of any role starts on it, and the agents on it move to the next token of the pool. It stays unusable until the account works again: FF Factory asks again every 6 hours, or an owner clears the mark at once (clear_token_mark, or Refresh usage on the portal), or the token is rotated or removed from the vault. (system_status, "Token refused"; the Vault page)`;
       try {
         this.d.tellOwner?.(account, owner);
       } catch (e) {
@@ -390,11 +397,16 @@ export class TokenSwitch {
     }
     // w11685: said in its chat too: a person saw only Claude's own words, turn after turn, with no account named.
     const whose = this.d.ownerOf?.(account);
-    this.d.say?.(s, `${label}${whose ? ` (${whose}'s account)` : ''} is refused by Claude: "${line}". No other account this ${s.kind === 'worker' ? 'worker' : 'chat'} may use has room, so it waits; it never moves to an account outside its person's Account pool setting. It goes on when ${whose ?? 'its owner'} renews the plan or rotates the token (then Refresh usage, or FF Factory's own check every few hours), or when the setting names another account (w11685).`);
+    this.d.say?.(s, `${label}${whose ? ` (${whose}'s account)` : ''} is refused by Claude: "${line}". No other account this ${s.kind === 'worker' ? 'worker' : 'chat'} may use has room, so it waits; it never moves to an account outside its person's Account pool setting. It goes on when ${whose ?? 'its owner'} renews the plan or rotates the token (then Refresh usage, or FF Factory's own check every few hours), or when the setting names another account (w11685).${s.kind === 'orchestrator' ? ' The message this turn was for is kept and runs again then.' : ''}`);
     if (s.kind === 'worker') {
       const blocked = this.d.hold(s, label, `Claude refuses ${label} and no other token in its pool has room`);
       this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses, and no token in its pool has room: ${blocked.length ? `${blocked.join(', ')} blocked on its usage limit` : 'nothing to block'}`);
-    } else this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses, and no token in its pool has room: it waits`);
+    } else {
+      this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses, and no token in its pool has room: it waits`);
+      // Its turn is asked again now: its process stops first (orchestratorPoolMove) and the start waits for the pool with it.
+      this.resumed.set(s.id, { account, at: this.now() });
+      this.d.resume(s, `[token refused] Your last turn did not run: ${why}. It waited until an account of your person's Account pool setting worked again (w11685); your conversation is as you left it. Do now what the message before this one asked, from its start.`);
+    }
     return true;
   }
 

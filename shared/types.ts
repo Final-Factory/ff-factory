@@ -303,6 +303,8 @@ export interface SessionInfo {
   pendingPermissions: PendingPermission[];
   /** Last assistant text of the most recent finished turn, trimmed; for cards and summaries. */
   lastResult?: string;
+  /** Whether that turn ended well; false on an error result (w11685: a refusal by Claude is one, a report quoting it is not). */
+  lastResultOk?: boolean;
   /** When that turn ended (w1504): a person-wait its report names is settled by a note or a merge after it. Absent on sessions older than this field and not backfilled (Store.backfillResultTimes). */
   lastResultAt?: string;
   /**

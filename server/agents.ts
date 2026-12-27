@@ -5367,14 +5367,24 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // called its account "no longer in the vault" and restarted it before every message.
     if (!owner && i.orchestratorRole === 'dispatcher' && onGoogle(i.account)) {
       if (this.tokenGone?.(i.account)) return `its process runs on ${goneAccount(i.account)}, so it restarts on one it may use before this message (w10805)`;
-      const held = this.cfg.orchestrator.agySignIn ? undefined : this.googleHeld(i.account, this.identity.systemPayer().userId);
+      const payer = this.cfg.orchestrator.agySignIn ? undefined : this.identity.systemPayer().userId;
+      const withdrawn = this.googleWithdrawn(i.account, payer);
+      if (withdrawn) return `${withdrawn}, so it restarts on one they may use before this message (w11685)`;
+      const held = payer ? this.googleHeld(i.account, payer) : undefined;
       return held ? `${held} before this message (w10804)` : this.replacedMove(i);
     }
     // w5921: the dispatcher follows its own config (a pinned token, one person's pool, or the payer's), and moves within its
     // pool off a token that is out; index.ts reads the vault for it.
     if (!owner && i.orchestratorRole === 'dispatcher' && this.dispatcherAccountMove) {
       const move = this.dispatcherAccountMove(i.account);
+      // w11685: with no account of its own in its config it follows the system payer's setting, own accounts first included.
+      const payer = dispatcherOwnAccount(this.cfg) ? undefined : this.identity.systemPayer().userId;
+      if (!move && payer) {
+        const back = this.ownAccountBack(i, payer, 'orchestrator', 'portal');
+        return back && `${back}, so it restarts there before this message (w11685)`;
+      }
       if (!move?.out) return move?.why;
+      if (payer && this.ownFirstPick(i, payer, 'orchestrator', 'portal')?.fingerprint === i.account.slice('token:'.length)) return undefined;
       // Off a token that is out: once. Its restart may land on the same token (the pool's pick keeps a sticky capped one when
       // nothing else passes its caps): not moved again for 30 min, so no restart loop (review of #1312).
       const now = Date.now();
@@ -5438,10 +5448,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         moved.push(i.id);
         continue;
       }
-      if (onAgy) continue; // its sign-in is config orchestrator.agySignIn's, whose pool settings do not move it
       const dispatcher = i.orchestratorRole === 'dispatcher' && !this.orchestrators.ownerOf(i);
-      const move = dispatcher ? this.dispatcherAccountMove?.(i.account) : undefined;
-      const why = dispatcher ? (move && !move.out ? move.why : undefined) : this.personPoolMove(h);
+      const move = dispatcher && !onAgy ? this.dispatcherAccountMove?.(i.account) : undefined;
+      // On Google (w11685): its sign-in is config orchestrator.agySignIn's when set, which no pool setting moves, else its
+      // person's (the dispatcher's: the system payer's) by their setting.
+      const google = () => (this.cfg.orchestrator.agySignIn ? undefined : this.googleWithdrawn(i.account!, dispatcher ? this.identity.systemPayer().userId : this.orchestrators.ownerOf(i)?.userId));
+      const why = onAgy ? google() : dispatcher ? (move && !move.out ? move.why : undefined) : this.personPoolMove(h);
       if (!why) continue;
       const who = dispatcher ? 'the dispatcher' : `orchestrator ${i.id}`;
       console.log(`token move (w5921): ${who} restarts between turns: ${why} (${cause})`);
@@ -14797,7 +14809,8 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     // system payer's.
     const ctx = vaultContext();
     const pin = this.cfg.orchestrator.agySignIn;
-    const run = pin || !owner ? { signIn: pin, payer: this.identity.systemPayer().userId } : { payer: owner, poolPref: ctx?.poolOf?.(owner) };
+    const payer = owner ?? this.identity.systemPayer().userId;
+    const run = pin ? { signIn: pin, payer } : { payer, poolPref: ctx?.poolOf?.(payer) };
     try {
       return coordinatorAgyEnv({ model, ...run, home: path.join(this.cfg.dataDir, 'agy-home', sessionId) }).env;
     } catch (e) {
@@ -14844,7 +14857,8 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
           const model = coordinatorGeminiModel(this.cfg.orchestrator.gemini) ?? 'gemini-4-neon';
           const ctx = vaultContext();
           const pin = this.cfg.orchestrator.agySignIn;
-          const run = pin || !owner ? { signIn: pin, payer: this.identity.systemPayer().userId } : { payer: owner.userId, poolPref: ctx?.poolOf?.(owner.userId) };
+          const payer = owner?.userId ?? this.identity.systemPayer().userId;
+          const run = pin ? { signIn: pin, payer } : { payer, poolPref: ctx?.poolOf?.(payer) };
           try {
             const fb = coordinatorAgyEnv({ model, ...run, home: path.join(this.cfg.dataDir, 'agy-home', sessionId) }).env;
             const line = `Claude pool unavailable (${clip(e.message.replace(/\s+/g, ' '), 180)}): answering on ${model} (the Antigravity CLI) until Claude has room (w9590).`;

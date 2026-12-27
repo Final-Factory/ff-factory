@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { Store } from './store.ts';
 import { removeTmp, tmpDir } from './testTmp.ts';
-import { SessionManager, setAgyQueryForTesting, setQueryForTesting } from './sessions.ts';
+import { SessionManager, poolHeld, setAgyQueryForTesting, setQueryForTesting } from './sessions.ts';
 import { MachineManager } from './machines.ts';
 import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
@@ -392,14 +392,19 @@ test('w11685: with every account it may use refused, the orchestrator waits and 
   const chat = () => w.store.readTranscript(o.info.id).map((e) => ('text' in e ? String(e.text) : '')).join('\n');
   await until('the line in the chat', () => /own-1 .*invitee.*refused by Claude.*your plan has ended/s.test(chat()));
   const before = w.store.readTranscript(o.info.id).filter((e) => e.kind === 'result').length;
-  try {
-    w.sessions.send(o.info.id, 'second', 'human');
-  } catch {
-    // a refusal may also be thrown at the sender
-  }
+  // The refused turn itself waits, and a message sent meanwhile waits behind it: neither is thrown back or spends a turn.
+  await until('the refused turn waiting', () => w.sessions.queued().filter((q) => q.id === o.info.id).length === 1);
+  w.sessions.send(o.info.id, 'second', 'human');
   await new Promise((r) => setTimeout(r, 300));
+  assert.equal(w.sessions.queued().filter((q) => q.id === o.info.id).length, 2);
   assert.equal(w.store.readTranscript(o.info.id).filter((e) => e.kind === 'result').length, before, 'no further turn on the refused account');
   assert.notEqual(o.info.account, tokenKey(PRIVATE), "and never on another person's");
+  // Its owner renews the plan and the mark goes: both are delivered by themselves, on the account the setting names.
+  refusedByClaude.clear();
+  w.refusals.clear();
+  w.sessions.drain();
+  await until('the kept messages answered', () => !w.sessions.queued().filter((q) => q.id === o.info.id).length && o.info.status === 'idle' && /^Echo/.test(o.info.lastResult ?? ''));
+  assert.equal(o.info.account, tokenKey(LOTH));
 });
 
 test("w11685: a pool change pushed by the main portal releases the person's requests as a save on this portal does", (t) => {
@@ -449,4 +454,42 @@ test("w11685: with own accounts first, the orchestrator never runs on another pe
   const o = w.agents.orchestrators.personalFor(INVITEE);
   await w.say(o.info.id, 'first');
   assert.equal(o.info.account, tokenKey(LOTH));
+});
+
+test("w11685: a Google sign-in serves a person exactly when their setting's pick offers it", (t) => {
+  const w = world(t);
+  w.cell.add({ name: 'own-google', kind: 'antigravity', owner: 'invitee', value: GOOGLE, share: 'owner' });
+  const own = w.cell.list().find((e) => e.name === 'own-google')!;
+  const key = `agy:${own.fingerprint}`;
+  for (const pref of [undefined, 'pool', 'own-first', 'invitee', 'vault:own-google', 'ben', 'vault:other']) {
+    const offered = w.cell.agyCandidatesFor('invitee', { poolPref: pref }).some((x) => x.entry.name === 'own-google');
+    assert.equal(w.cell.agyServes(key, 'invitee', pref), offered, String(pref));
+    assert.equal(offered, pref !== 'ben' && pref !== 'vault:other', String(pref));
+  }
+});
+
+test('w11685: a setting that leaves no account keeps the message and says so; no token at all is still refused at once', (t) => {
+  const w = world(t);
+  w.hub.add({ name: 'ben-1', kind: 'claude', owner: 'ben', value: PRIVATE, share: 'owner' });
+  w.hubPush();
+  const start = () => {
+    try {
+      w.agents.orchestratorEnv(INVITEE);
+    } catch (e) {
+      return e as Error;
+    }
+    return undefined;
+  };
+  for (const [pool, why] of [['own-first', /never used under this setting/], ['vault:gone', /the account it pins is not in the vault/]] as const) {
+    w.store.putSettings({ pool: { invitee: pool } });
+    const e = start();
+    assert.ok(poolHeld(e), pool);
+    assert.match(e!.message, why);
+    assert.doesNotMatch(e!.message, /No Claude account is lent/);
+  }
+  w.cell.remove('ben-1');
+  w.store.putSettings({ pool: { invitee: 'pool' } });
+  const none = start();
+  assert.match(none!.message, /has no Claude token in the vault/);
+  assert.equal(poolHeld(none), false);
 });

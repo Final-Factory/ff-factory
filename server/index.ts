@@ -123,7 +123,8 @@ import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
 import { ModelSwitches } from './modelSwitch.ts';
 import { agentsOnLine, autoWorkerModel } from './workerModel.ts';
 import { TokenSwitch, dispatcherMove, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
-import { accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
+import { poolWords } from '../shared/poolChoices.ts';
+import { isSpecialPool, accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
 import { dataSizes } from './dataSizes.ts';
 import { logMemory } from './memoryLog.ts';
 import { scrubAtStart } from './scrubSecrets.ts';
@@ -6579,7 +6580,7 @@ function dispatcherToken(): { key: string; name: string; owner?: string } | unde
     const on = dispatcherAccount();
     const mine = poolTokensOf(pool).find((t) => `token:${t.entry.fingerprint}` === on);
     if (!on || !mine) return undefined;
-    return dispatcherRoomIn(pool, on) ? undefined : { key: on, name: `${mine.entry.name} …${mine.entry.last4}`, owner: pool };
+    return dispatcherRoomIn(poolTokensOf(pool), on) ? undefined : { key: on, name: `${mine.entry.name} …${mine.entry.last4}`, owner: pool };
   }
   const pinned = pinnedDispatcherEntry(cfg);
   const got = pinned !== undefined ? vault.claudeByName(pinned) : undefined;
@@ -6648,8 +6649,9 @@ agents.orchestratorTokenOut = (account, pool, person) => (person ? personTokenOu
  * out, and below the dispatcher's stop line. The one rule for a move off a token that is out and for the stop line (review of
  * #1312: a capped or held token counted as room there and moved nothing, so the stop never fired and nothing moved).
  */
-function dispatcherRoomIn(pool: string, except?: string) {
-  return poolTokensOf(pool).find((t) => {
+type GateToken = ReturnType<typeof poolTokensOf>[number];
+function dispatcherRoomIn(pool: readonly GateToken[], except?: string) {
+  return pool.find((t) => {
     const k = `token:${t.entry.fingerprint}`;
     return k !== except && !usage.outOf(k) && !['exhausted', 'retired', 'held'].includes(t.view.state) && !t.view.capped && !stopMeters(usage.usageOf(k), poolLimits(cfg)).length;
   });
@@ -6658,14 +6660,17 @@ function dispatcherRoomIn(pool: string, except?: string) {
 function dispatcherHasRoom(): boolean {
   const c = dispatcherAccountCfg();
   if (c.pinned) return !!c.pinned.key && !usage.outOf(c.pinned.key) && !agents.tokenUnusable?.(c.pinned.key);
-  return !!dispatcherRoomIn(c.pool);
+  return !!dispatcherRoomIn(dispatcherTokens(c));
 }
 /** w5921: why the dispatcher's process on `account` restarts on another token, else undefined (dispatcherMove). */
 function dispatcherMoveWhy(on: string): { why: string; out: boolean } | undefined {
   const account = vault.currentKey(on);
   const c = dispatcherAccountCfg();
-  const room = !c.pinned && !!dispatcherRoomIn(c.pool, account);
-  return dispatcherMove(c, poolViews(), account, { label: tokenLabel(account), owner: agents.tokenOwner?.(account), room, atStop: room && stopMeters(usage.usageOf(account), poolLimits(cfg)).length > 0 });
+  const mine = dispatcherTokens(c);
+  const room = !!dispatcherRoomIn(mine, account);
+  const views = [[c.pool, mine.map(tokenView)] as const, ...poolViews().filter(([who]) => who.toLowerCase() !== c.pool.toLowerCase())];
+  const serves = c.pinned || c.named ? undefined : vault.claudeServes(account, identity.systemPayer().userId, agents.poolOf(identity.systemPayer().userId));
+  return dispatcherMove(c, views, account, { serves, label: tokenLabel(account), owner: agents.tokenOwner?.(account), room, atStop: room && stopMeters(usage.usageOf(account), poolLimits(cfg)).length > 0 });
 }
 agents.dispatcherAccountMove = dispatcherMoveWhy;
 agents.tokenLabel = tokenLabel;
@@ -6679,12 +6684,19 @@ function dispatcherAccountCfg(): DispatcherAccount {
     return { pinned: { name: pinned, key: got ? `token:${got.entry.fingerprint}` : undefined, label: got ? `${got.entry.name} …${got.entry.last4}` : undefined }, pool: '', named: false };
   }
   const named = dispatcherPoolPerson(cfg);
-  return { pool: named ?? agents.poolOf(identity.systemPayer().userId), named: named !== undefined };
+  if (named !== undefined) return { pool: named, named: true };
+  const payer = identity.systemPayer().userId;
+  const pool = agents.poolOf(payer);
+  return { pool, named: false, ...(isSpecialPool(pool) ? { words: poolWords(pool, payer) } : {}) };
+}
+/** The tokens the dispatcher may run on: the pool its config names, else what the system payer's own setting offers them (w11685). */
+function dispatcherTokens(c: DispatcherAccount) {
+  return c.pinned ? [] : c.named ? poolTokensOf(c.pool) : personPool(identity.systemPayer().userId);
 }
 /** w5921: why the dispatcher waits when no token it may run on has room, with the first reset. */
 function dispatcherWaitWhy(): string {
   const c = dispatcherAccountCfg();
-  const tokens = c.pinned ? [] : poolTokensOf(c.pool).map((t) => ({ label: `${t.entry.name} …${t.entry.last4}`, until: usage.outOf(`token:${t.entry.fingerprint}`)?.until ?? (t.view.until ? Date.parse(t.view.until) : undefined) }));
+  const tokens = dispatcherTokens(c).map((t) => ({ label: `${t.entry.name} …${t.entry.last4}`, until: usage.outOf(`token:${t.entry.fingerprint}`)?.until ?? (t.view.until ? Date.parse(t.view.until) : undefined) }));
   return dispatcherWait(c, tokens, Date.now());
 }
 // w8703: the log of workers moved to their person's default model, kept like the token switches.
@@ -6712,7 +6724,7 @@ const tokenSwitch = new TokenSwitch({
   },
   resume: (s, text) => {
     try {
-      if (s.kind === 'standing' && s.standingId) agents.standing.runNow(s.standingId, 'manual', text);
+      if (s.kind === 'standing' && s.standingId) agents.standing.rerun(s.standingId, text, s.requestedBy);
       else void sessions.send(s.id, text, 'system');
     } catch (e) {
       console.warn(`token switch (w1745): could not resume ${s.kind} ${s.id}: ${(e as Error).message}`);

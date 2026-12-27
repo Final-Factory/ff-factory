@@ -134,7 +134,7 @@ export const CAP_REFUSED_HOLD_MS = 60_000;
  * Whether a start was refused because the worker's person's Claude pool is held (w1129: PoolHeldError from machineRunEnv,
  * every token over its caps or used up until a reset), not because it has no token at all, which no waiting cures.
  */
-export const poolHeld = (e: unknown) => (e as Error)?.name === 'PoolHeldError' && (!!(e as { next?: string }).next || /(token pool is|'s work.* are|the dispatcher is pinned to .* which is) (held|used up|refused by Claude)/.test((e as Error).message));
+export const poolHeld = (e: unknown) => (e as Error)?.name === 'PoolHeldError' && !!(e as { waits?: boolean }).waits;
 
 
 /** The prompt stream for one query(): messages pushed here become user turns, in order. */
@@ -1498,7 +1498,7 @@ export class AgentSession implements SessionHandle {
         });
         this.lastTurnText = text;
         const spent = this.costBase + total;
-        this.update({ turns: this.info.turns + 1, costUsd: spent, ...this.sdkTotal(total), lastResult: reportClip(text), lastResultAt: new Date().toISOString(), lastTurnCostUsd: Math.max(0, spent - this.costAtTurnOpen) });
+        this.update({ turns: this.info.turns + 1, costUsd: spent, ...this.sdkTotal(total), lastResult: reportClip(text), lastResultOk: m.subtype === 'success' && !m.is_error, lastResultAt: new Date().toISOString(), lastTurnCostUsd: Math.max(0, spent - this.costAtTurnOpen) });
         this.events.emit('result', this, m.subtype);
         if (!this.stateEvents) {
           // Older CLI without state events: best effort from the result itself.

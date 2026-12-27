@@ -1003,6 +1003,7 @@ export class UsageTracker {
   }
 
   private refusalTimer?: ReturnType<typeof setTimeout>;
+  private stopped = false;
 
   /** When a refusal is next asked again. */
   private refusalDue = (r: TokenRefusal) => (r.checkedAt ?? r.at) + REFUSAL_RECHECK_MS;
@@ -1011,10 +1012,11 @@ export class UsageTracker {
   private armRefusalRecheck() {
     clearTimeout(this.refusalTimer);
     this.refusalTimer = undefined;
-    if (!this.refusals.size) return;
+    // A dry run asks nothing of any account, and a check still in flight at stop() arms no other.
+    if (!this.refusals.size || this.stopped || dryRun()) return;
     // A token the hub keeps is asked there: this portal only looks again an interval later, in case it is no longer the hub's.
     const next = Math.min(...[...this.refusals].map(([k, r]) => (this.skipPollKey?.(k) ? Date.now() + REFUSAL_RECHECK_MS : this.refusalDue(r))));
-    this.refusalTimer = setTimeout(() => void this.recheckRefusals(), Math.max(REFUSAL_RECHECK_MIN_MS, next - Date.now()));
+    this.refusalTimer = setTimeout(() => void this.recheckRefusals(), Math.min(2 ** 31 - 1, Math.max(REFUSAL_RECHECK_MIN_MS, next - Date.now())));
     this.refusalTimer.unref();
   }
 
@@ -1025,6 +1027,7 @@ export class UsageTracker {
    * job's turn, and never a token the hub keeps for this project (skipPollKey: the hub asks, and its answer comes with the state).
    */
   async recheckRefusals(now: number = Date.now()): Promise<void> {
+    if (dryRun()) return;
     const due = [...this.refusals].filter(([k, r]) => this.refusalDue(r) <= now && !this.skipPollKey?.(k));
     let changed = false;
     await Promise.all(
@@ -1035,10 +1038,13 @@ export class UsageTracker {
         if (!token) return;
         const label = this.outLabel(key);
         try {
-          await this.probe(token);
+          const p = await this.probe(token);
           if (this.refusals.get(key) !== r) return;
+          // A 429 that names no plan window says nothing of the plan (a busy API answers it before it reads the account).
+          if (!p.ok && !p.field && !p.resetAt) return this.log(`usage: ${label} stays refused (w11685): the re-check was only rate-limited, with no plan limit named; asked again in ${REFUSAL_RECHECK_MS / 3_600_000} hours`);
           this.refusals.delete(key);
           changed = true;
+          if (!p.ok && p.field && p.resetAt && p.resetAt > now) this.markOut(key, { field: p.field, until: p.resetAt, at: now, why: 'its plan works again, and Claude answered the re-check of its refusal with this limit (w11685)' }, label);
           this.log(`usage: ${label} is no longer refused (w11685): Claude answered its re-check, so its mark (${r.why}) has ended; a refusal marks it again`);
         } catch (e) {
           const status = e instanceof UsageFetchError ? e.status : undefined;
@@ -1238,6 +1244,7 @@ export class UsageTracker {
     // A dry run (server/dryRun.ts) sends no account's token anywhere to poll it.
     if (dryRun()) return;
     this.started = true;
+    this.stopped = false;
     void this.refresh();
     setInterval(() => {
       if (this.tokensKey() !== this.tokenSeen) this.poke();
@@ -1295,6 +1302,7 @@ export class UsageTracker {
     clearTimeout(this.next);
     clearTimeout(this.soon);
     this.soon = undefined;
+    this.stopped = true;
     clearTimeout(this.refusalTimer);
   }
 

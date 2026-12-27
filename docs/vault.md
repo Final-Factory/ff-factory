@@ -671,15 +671,19 @@ so every new job of Ben's would have gone to it and failed the same way. Such a 
   Claude refuses it since ...` line with who is still on it. The vault page (in Portal settings (Settings at the end of the project tab bar) → Token vault) shows each Claude
   token's pool label and line under it, the refusal in red.
 - **Asked again every 6 hours (w11685).** `UsageTracker.recheckRefusals` sends one one-token request per refused token, so a renewed
-  plan serves again with nobody clearing the mark. An answer, or a plan limit (429), ends the mark; a 401, a 403 or no
-  connection keeps it. A project's cell leaves the hub's tokens to the hub, whose answer comes with the account state.
+  plan serves again with nobody clearing the mark. An answer ends the mark, and so does a plan limit (a 429 that names the
+  limit and its reset; the token is then out until that reset). A 401, a 403, a bare 429 or no connection keeps it. A project's cell leaves the hub's tokens to the hub, whose answer comes with the account state.
 - **An ended plan counts, and a chat never stays on it (w11685).** On 2026-12-27 lothsahn's orchestrator in the Final Factory
   project ran on Ben's ended account from 11:44Z to 11:58Z, each turn ending on "Claude Code can't use your Claude
   subscription, usually because your plan has ended or a payment is past due" (`oauth_org_not_allowed`), wording
   `authRefused` did not know, so nothing was marked. It is known now. An orchestrator or the dispatcher on a refused account
   restarts before its next message even when no other account has room: no pick gives a refused one, and a dispatcher pinned
-  to one (`claudeAccounts.dispatcher`) waits too. The messages wait, and the chat names the account, its owner and Claude's
-  words. No agent moves to an account outside its person's pool setting.
+  to one (`claudeAccounts.dispatcher`) waits too. The messages wait, the refused turn's own message among them, and
+  the chat names the account, its owner and Claude's words. No agent moves to an account outside its person's pool setting.
+- **A setting that leaves no account waits; it never borrows (w11685).** An orchestrator whose person's setting offers no
+  usable account keeps its messages, says so in the chat and runs them when one is usable. The dispatcher follows the
+  setting of the person whose accounts pay for it, on Claude and Google, and a standing agent's re-run after a refusal is
+  billed to the person who asked for that run.
 - **Its owner is told once.** The token's owner's orchestrator (the vault entry's `owner`; only one that exists) gets one
   `[token refused]` message per mark, naming the token by vault name and last four only, what refused it and what clears it.
 

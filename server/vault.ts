@@ -712,17 +712,29 @@ export function eligible(e: VaultEntryMeta, run: VaultRun): boolean {
   return e.share === 'anyone' || same(e.owner, run.userId);
 }
 
+/** Whether a Google sign-in is one `person`'s setting `poolPref` offers: the one rule a pick and a running process go by (w11685). */
+function agyOffered(e: VaultEntryMeta, person: string | undefined, poolPref: string | undefined): boolean {
+  const pref = poolPref?.trim();
+  if (pref?.toLowerCase().startsWith('vault:')) return same(e.name, pref.slice(6).trim()) && servesPerson(e, person);
+  if (pref && pref.toLowerCase() !== 'pool' && !isOwnFirst(pref) && !same(pref, person)) return same(e.owner, pref);
+  return servesUnder(e, person, pref);
+}
+
 /**
  * A run that may not start now because its person's Claude pool has no token that may serve it (every one over its caps or
  * used up): a worker waits (queued with this reason), an orchestrator or the ops worker stops (every token used up). `next` is when the first
- * token frees up (ISO). Never holds a token's value.
+ * token frees up (ISO). `waits` (w11685): the start can work later with nothing changed in the run itself (a reset, a renewed
+ * plan, the person's setting), so its message is kept and tried again; false when no waiting cures it (no token at all).
+ * Never holds a token's value.
  */
 export class PoolHeldError extends Error {
   readonly next?: string;
-  constructor(message: string, next?: string) {
+  readonly waits: boolean;
+  constructor(message: string, next?: string, waits = !!next) {
     super(message);
     this.name = 'PoolHeldError';
     this.next = next;
+    this.waits = waits;
   }
 }
 
@@ -1409,15 +1421,7 @@ export class Vault {
   ): { entry: VaultEntryMeta; token: string }[] {
     const all = this.agySignIns();
     if (opts?.ownPoolOnly) return all.filter((x) => same(x.entry.owner, person));
-    const pref = opts?.poolPref?.trim();
-    if (pref && pref.toLowerCase().startsWith('vault:')) {
-      const pin = pref.slice(6).trim();
-      return all.filter((x) => same(x.entry.name, pin) && servesPerson(x.entry, person));
-    }
-    if (pref && pref.toLowerCase() !== 'pool' && !isOwnFirst(pref) && !same(pref, person)) {
-      return all.filter((x) => same(x.entry.owner, pref));
-    }
-    return all.filter((x) => servesUnder(x.entry, person, pref));
+    return all.filter((x) => agyOffered(x.entry, person, opts?.poolPref));
   }
 
   /**
@@ -1722,7 +1726,7 @@ export class Vault {
   agyServes(account: string, person: string, poolPref?: string): boolean {
     this.reload();
     const e = this.entryOf(account);
-    return !e || same(e.owner, person) || (!!poolPref && same(e.owner, poolPref)) || servesUnder(e, person, poolPref);
+    return !e || agyOffered(e, person, poolPref);
   }
 
   /**

@@ -231,6 +231,21 @@ test('manager: a scheduled run starts at its slot, sleeps after its turn, and bo
   assert.equal(after.spend.usd, 0.4);
 });
 
+test('w11685: a run Claude refused runs again for the person it was for, never for nobody', (t) => {
+  const { st, port, advance, cleanup } = setup();
+  t.after(cleanup);
+  const a = st.create({ ...def });
+  const by = { userId: 'lothsahn', displayName: 'Lothsahn' };
+  st.runNow(a.id, 'manual', undefined, by);
+  const s = port.get(a.sessionId);
+  s.finishTurn('Claude refused it', 0);
+  advance(1);
+  st.rerun(a.id, '[token refused] again', by);
+  assert.deepEqual(st.require(a.id).runs.at(-1)!.requestedBy, by);
+  assert.match(s.sent.at(-1)!, /\[token refused\] again/);
+  assert.doesNotMatch(s.sent.at(-1)!, /says:/);
+});
+
 test('manager: no overlap — a slot that comes due mid-run is skipped, and Run now refuses', (t) => {
   const { st, port, advance, cleanup } = setup();
   t.after(cleanup);
