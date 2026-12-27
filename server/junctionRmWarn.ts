@@ -619,11 +619,19 @@ export function junctionRmUnfinishedNote(unfinished: string[]): string {
  * The line a 'junctionRm' signal carries (arg { line }), or undefined when it is not one: it crossed a machine link, so it is
  * checked, kept to one line and capped.
  */
-const SIGNAL_LINE_PREFIXES = ['junction rm warn (w6266, warn): ', 'junction rm (w8067, refused): ', 'junction rm (w8067, warn): ', 'w6815 remote branch delete allowed: '];
+// Every line sandboxGuard (server/guard.ts) gives its one log is named here: a line that is not is dropped, and reaches neither
+// daemon.log nor the portal's journal (w11672).
+const SIGNAL_LINE_PREFIXES = [
+  'junction rm warn (w6266, warn): ',
+  'junction rm (w8067, refused): ',
+  'junction rm (w8067, warn): ',
+  'w6815 remote branch delete allowed: ',
+  'w11653 guard refusal [',
+  "w11186 own temp delete let past the owner's rule: ",
+];
 
 export function junctionRmSignalLine(arg: unknown): string | undefined {
   const line = arg && typeof arg === 'object' ? (arg as { line?: unknown }).line : undefined;
-  // w6815: the guard's remote branch delete audit line rides the same signal (sandboxGuard's one log), so it is kept too.
   if (typeof line !== 'string' || !SIGNAL_LINE_PREFIXES.some((p) => line.startsWith(p))) return undefined;
   return line.replace(/[\r\n]+/g, ' ').slice(0, 4000);
 }
