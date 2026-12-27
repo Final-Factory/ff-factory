@@ -72,6 +72,11 @@ green on every merge while the full batch stays red):
   another runner, so a test that fails for what one job's machine lacks passes there. `limited_checks` (2026-12-24) needed a
   `python3` that pull request gates put on PATH and main's `test` job did not.
 - **A step time-limit hit is its own cause (`ran out of time`), excluded from caused-by-a-merge** (w11419). The collector reads the runner's or GitHub Actions' own time-limit message (`ci_runs.step_timeout`, JSON: never from duration alone), along with the test programs/tests still running when cut off. Consecutive red runs with the same step and same cause collapse into one break unless a green full run lies between them (even when another job had a test that failed and then passed alone). A true hang caused by a merge is not hidden: if the same test or program is cut off in two consecutive runs, or a named test failed before the limit, it stays a real break.
+- **A cause is read from the step that failed, never from a test that passed** (w11744, `shared/ciLog.ts`). Tests print faults
+  on purpose ("ffu: the GPU is out of memory", a planted golden difference), so what a test program printed counts for nothing
+  once it says `test result: ok`, and only the failed step's lines count when the job's step times or the log's exit code mark
+  say which one failed. ffu's temp leak check (`tools/check_temp_leaks.sh`) is a cause of its own, with the entries it named
+  (`ci_runs.temp_leak`: null = not read yet, empty = none). When no line tells, the cause is said to be not known.
 - **A full or hung graphics card is infrastructure** (w11629). ffu's test runner writes `FFU_ENVIRONMENT_FAILURE gpu-out-of-memory:`
   or `gpu-hung-on-a-full-card:` under a GPU test program that failed for its machine. The collector keeps which tests failed only
   in such programs (`ci_runs.environment`, JSON: null = not read yet, empty = none). Those tests are not blamed, and a red run

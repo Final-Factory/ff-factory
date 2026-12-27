@@ -9,7 +9,8 @@ import { HOST_ENV_NAMES, hostEnvMode, hostGets, listedHostEnv } from '../machine
 import { childOwnEnv } from '../machine/childRuns.ts';
 import { inProject, type ProjectRun } from './projectRun.ts';
 
-const env = { Path: '/bin', GH_TOKEN: 'project', FF_WORKER_ROOT: '/r', OTHER_PASSWORD: 'hunter2-value', FF_DAEMON_TOKEN: 'v1.daemon' };
+const env = { Path: '/bin', GH_TOKEN: 'project', FF_WORKER_ROOT: '/r', OTHER_PASSWORD: 'hunter2-value' };
+const daemons = { ...env, FF_DAEMON_TOKEN: 'v1.daemon', Ff_Daemon_Rpc: 'http://127.0.0.1:1' };
 
 test('the list holds all the daemon sets for its hosts, and no login of the computer or the daemon', () => {
   for (const p of ['darwin', 'linux', 'win32'] as const) for (const k of Object.keys(rootEnv(path.resolve('/r'), p))) assert.ok(hostGets(k), `${k} (${p})`);
@@ -28,16 +29,25 @@ test('unset it only logs: the host gets all it got, and the log has each name on
     assert.equal(lines.length, 1);
     listedHostEnv({ ...env, LATER: '1' }, (l) => lines.push(l), 'warn');
   });
-  assert.match(lines[0], /would leave out, FF_DAEMON_TOKEN, OTHER_PASSWORD \(/);
+  assert.match(lines[0], /would leave out, OTHER_PASSWORD \(/);
   assert.match(lines[1], /would leave out, LATER \(/);
-  assert.doesNotMatch(lines.join(), /hunter2|v1\.daemon/);
+  assert.doesNotMatch(lines.join(), /hunter2/);
   assert.deepEqual([undefined, 'yes', ' ON ', 'off'].map(hostEnvMode), ['warn', 'warn', 'on', 'off']);
+});
+
+test('no host gets the daemon\'s own call token, whatever the setting says', () => {
+  for (const mode of ['off', 'warn', 'on'] as const) {
+    const got = inProject({ envNames: ['FF_DAEMON_TOKEN'] }, () => listedHostEnv(daemons, () => {}, mode));
+    assert.deepEqual(Object.keys(got).filter((k) => /^ff_daemon_(token|rpc)$/i.test(k)), [], mode);
+    assert.equal(got.GH_TOKEN, 'project');
+  }
+  assert.equal(daemons.FF_DAEMON_TOKEN, 'v1.daemon', 'the daemon keeps its own');
 });
 
 test('on, a host gets the list and what its own project named, never what another project named', () => {
   const a: ProjectRun = { envNames: ['other_password'] };
   const lines: string[] = [];
-  const got = (p: ProjectRun) => Object.keys(inProject(p, () => listedHostEnv(env, (l) => lines.push(l), 'on'))).sort();
+  const got = (p: ProjectRun) => Object.keys(inProject(p, () => listedHostEnv({ ...env, STRAY: '1' }, (l) => lines.push(l), 'on'))).sort();
   assert.deepEqual(got(a), ['FF_WORKER_ROOT', 'GH_TOKEN', 'OTHER_PASSWORD', 'Path']);
   assert.deepEqual(got({}), ['FF_WORKER_ROOT', 'GH_TOKEN', 'Path']);
   assert.equal(lines.length, 2, 'each project is told its own');

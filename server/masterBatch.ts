@@ -246,7 +246,8 @@ export interface RunJob {
   startedAt?: string | null;
   completedAt: string | null;
   runAttempt?: number;
-  steps?: { name: string; status?: string; conclusion: string | null }[];
+  /** Their times (w11744) find a step's lines in the job's log. */
+  steps?: { name: string; status?: string; conclusion: string | null; startedAt?: string; completedAt?: string }[];
 }
 
 /** The jobs of a run, each checked; a bad entry is dropped. */
@@ -265,6 +266,8 @@ export function parseJobs(body: unknown): RunJob[] {
             name: s.name as string,
             ...(typeof s.status === 'string' ? { status: s.status } : {}),
             conclusion: typeof s.conclusion === 'string' ? s.conclusion : null,
+            ...(typeof s.started_at === 'string' ? { startedAt: s.started_at } : {}),
+            ...(typeof s.completed_at === 'string' ? { completedAt: s.completed_at } : {}),
           }))
       : undefined;
     out.push({

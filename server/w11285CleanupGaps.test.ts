@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { leftFiles, lightClones, removeLeft, STALE_MS } from '../machine/gitLeftFiles.ts';
+import { leftFiles, lightClones, removeLeft } from '../machine/gitLeftFiles.ts';
 import { canFetchFrom, LIGHT_DIR, LightFolders, onlyHere, reposIn, type GitRun } from '../machine/lightFolders.ts';
 import { copyLoose, dropCopy, looseState } from '../machine/looseCopy.ts';
 import { pinnedOps } from './fsLink.ts';
@@ -141,7 +141,7 @@ test('w11285: a folder above a clone that became a link since leads the look now
     fs.mkdirSync(pack(d), { recursive: true });
     fs.writeFileSync(path.join(pack(d), 'tmp_pack_abcdef'), Buffer.from('PACK\0\0\0\x02\0\0\x01\0\x90', 'latin1'));
   }
-  const o = { now: Date.now() + 2 * STALE_MS, host: 'h', alive: () => false };
+  const o = { now: Date.now() + 8 * 86_400_000, host: 'h', alive: () => false };
   const [clone] = await lightClones(work);
   const left = await leftFiles(clone!, o);
   assert.equal(left.length, 1);

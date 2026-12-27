@@ -48,6 +48,7 @@ import { REAL_FAILURE, classifyMachineFailure, type MachineFailure } from './rer
 import { OPS_PEOPLE } from './opsWorker.ts';
 import type { BatchReverts } from './batchRevert.ts';
 import type { Requester, WorkItem } from '../shared/types.ts';
+import { verdictLines } from '../shared/ciVerdict.ts';
 
 const EVERY_MS = 3 * 60_000;
 /** The job of ffu's ci.yml whose log holds the verdict (its key; the job has no `name:`). */
@@ -624,6 +625,8 @@ export class FfuPostMergeWatch {
       // w10285, w11392: classify each candidate leg (real red vs manual cancel vs timeout vs machine kill) before alarming.
       const realRed: RunJob[] = [];
       const infraKills: { job: RunJob; fault: MachineFailure }[] = [];
+      /** What each red job's log says failed (w11744); absent when it says nothing known. */
+      const causes = new Map<RunJob, string>();
       for (const j of red) {
         let log: string | { missing: true } | undefined;
         if (j.id && this.gh.jobLogById) {
@@ -640,7 +643,11 @@ export class FfuPostMergeWatch {
         if (isCancelArtifactFailure(j, run, log)) continue;
         const fault = classifyMachineFailure(j, log);
         if (fault) infraKills.push({ job: j, fault });
-        else realRed.push(j);
+        else {
+          realRed.push(j);
+          const said = typeof log === 'string' ? verdictLines(log)[0] : undefined;
+          if (said) causes.set(j, said);
+        }
       }
       if (!realRed.length && !infraKills.length) {
         if (run.status === 'completed' && run.conclusion === 'cancelled') {
@@ -706,10 +713,11 @@ export class FfuPostMergeWatch {
       const first = realRed[0]!;
       const at = first.completedAt ? ` at ${first.completedAt.slice(11, 16)}Z` : '';
       const legs = realRed.map((j) => cleanLine(j.name, 60)).join(', ');
+      const why = realRed.map((j) => `${cleanLine(j.name, 60)}: ${causes.has(j) ? cleanLine(causes.get(j)!, 200) : 'cause not known'}`).join('; ');
       const people = OPS_PEOPLE.map((id) => this.d.identity.requester(id)).filter((r): r is Requester => !!r);
       const to = people.length ? people : [this.d.identity.systemPayer()];
       const text =
-        `[ffu main RED] ffu ${BRANCH} is red: run ${run.id} (${short(run.sha)}) failed ${legs}, the first${at}. ` +
+        `[ffu main RED] ffu ${BRANCH} is red: run ${run.id} (${short(run.sha)}) failed ${legs}, the first${at}. What its log says: ${why}. ` +
         `Its culprit bisect starts in culprit.yml as soon as check (Linux), check-oracle and check-release are done (a Windows-only or crosscompare red when the run ends), and FF Factory opens the revert once it names a merge. ` +
         `Until then every merge lands on a red main.${run.url ? ` Run: ${run.url}` : ''}`;
       console.warn(`ffu post-merge: ${text}`);

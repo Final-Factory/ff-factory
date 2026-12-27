@@ -985,6 +985,11 @@ the page used to show a login form for it, a second sign-in that could not work.
     `.ff-workers`; `label` (with the session it is for) on an ffu slot in `slots.json`; and `.ff-owner.json` in a worker's temp
     folder. Nothing acts on it yet. No label means "not known", never the hub's: older code writes none and drops the one in a
     note it rewrites, and what is not known is kept. A worker can write the last two, so they are a hint, never a permission.
+  - **Whose what has no label is** (w11567, `machine/ownerRecord.ts`): an agent from before the labels, one whose host folder is
+    gone, and every light folder. Each daemon writes its own down in `owners.json` in its app folder, which no worker can write
+    to: at its start every agent in its hosts folder, then each agent it starts, and every 15 s its light folders (on a root it
+    shares, those it made). An agent two scopes claim counts as nobody's. An agent not seen for 60 days leaves it. What is asked
+    of an agent (`machine/door.ts`) goes by its label, else by this record.
 - **The parent:** `machine/childDaemons.ts`. It writes `<parent of root>/ff-<id>/daemon/daemon.json` (`childConfig`) and
   the credential, in a secrets folder locked to the owner (icacls on Windows, 0700 elsewhere). It keeps
   `daemon/children.json` (no tokens), and it starts `node <its app folder>/machine/daemon.ts <that config>`. The child's
@@ -1050,8 +1055,10 @@ the page used to show a login form for it, a second sign-in that could not work.
     session, tool caches, git's settings, FF Factory's own), what the project's daemon.json names in `env`, and what the launch gives.
     `FF_HOST_ENV` (daemon.json `env`) is `warn` when unset: a host still gets everything, and the log says once per name what is on
     neither (`host environment: …`, never a value). `on` leaves those out for hosts started from then on, `off` looks at nothing.
-    A name the log shows that agents need goes on the list, or in that computer's `env`, before `on`. The daemon's own call token and
-    the computer's logins (`SSH_AUTH_SOCK` among them) are not on it.
+    A name the log shows that agents need goes on the list, or in that computer's `env`, before `on`. The computer's logins
+    (`SSH_AUTH_SOCK` among them) are not on it.
+    The daemon's own call token (`FF_DAEMON_TOKEN`, `FF_DAEMON_RPC`) is left out under every setting: each agent has its own, and a
+    worker able to read its host's environment could otherwise call as the daemon.
   - **What is masked, and whose a call is** (w11567): each project keeps its own 2,000 newest secret values, so one project's many never
     push out another's; every text is masked by all of them. The daemon's calls (`machine/daemonRpc.ts`) take one key per project
     (`RpcKeys`): the key a token was signed with says whose the caller is, and the call runs as that project's. A key file that is
