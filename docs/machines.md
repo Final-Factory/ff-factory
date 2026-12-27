@@ -4246,6 +4246,7 @@ LothDesktop and Beast, not just when BEAST is full").
     `scripts/nightly/build_player.sh` declares them in `ff-build-temp` in the worktree's own git dir (its pid, the folders
     it rewrites, and each file's blob before and after its change) and removes that once they are back. A file that holds
     just what the build wrote is left out: put back to HEAD when the build's process is gone, untouched while it runs. A
+    process that started after the declaration only got the build's pid, so the build is gone (w11645). A
     file a worker edited too is saved with only the build's change taken out; where the two overlap, or the build was
     killed before it declared a file in its folders, the file goes to the side branch `ff-saved/<branch>-build-<id>`,
     which the commit message and the notes name. A save that finds only a running build's settings is refused, so the

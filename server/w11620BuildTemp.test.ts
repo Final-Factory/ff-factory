@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { BUILD_MAX_MS, BUILD_TEMP_FILE, buildRuns, parseBuildTemp } from './buildTemp.ts';
 import { saveWork } from './saveWork.ts';
 
@@ -16,8 +16,11 @@ const MSG = 'FF Factory: saved the uncommitted work left in lothdesktop/slot2 (w
 const burst = (x64: number, optimizeFor = 1, safety = false) =>
   `{\n  "MonoBehaviour": {\n    "Version": 4,\n    "EnableSafetyChecks": ${safety},\n    "DebugDataKind": 0,\n    "CpuMinTargetX64": 0,\n    "CpuMaxTargetX64": 0,\n    "CpuTargetsX32": 6,\n    "CpuTargetsX64": ${x64},\n    "OptimizeFor": ${optimizeFor}\n  }\n}\n`;
 
-/** A pid whose process has ended. */
-const gonePid = () => spawnSync(process.execPath, ['-e', '']).pid;
+/**
+ * A pid no process has: past every system's highest. Not one that has just ended (w11645): Windows gave that number to
+ * the next git or bash within 2 s, and 9 of 180 runs then found "the build" running.
+ */
+const GONE_PID = 2 ** 31 - 4;
 
 function sandbox(t: TestContext, crlf = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-buildtemp-'));
@@ -68,7 +71,7 @@ function sandbox(t: TestContext, crlf = false) {
 for (const crlf of [false, true])
   test(`w11620 a killed build's Burst setting is put back, not committed (autocrlf ${crlf})`, async (t) => {
     const s = sandbox(t, crlf);
-    s.build(gonePid());
+    s.build(GONE_PID);
     const res = await s.save();
     assert.equal(res.sha, undefined);
     assert.equal(s.git('rev-parse', 'HEAD'), s.head);
@@ -81,7 +84,7 @@ for (const crlf of [false, true])
 
 test('w11620 other work beside a killed build is saved, without the setting', async (t) => {
   const s = sandbox(t);
-  s.build(gonePid());
+  s.build(GONE_PID);
   s.git('add', '-A'); // staged, too
   s.write('a.cs', 'edited\n');
   const res = await s.save();
@@ -90,9 +93,33 @@ test('w11620 other work beside a killed build is saved, without the setting', as
   assert.equal(s.git('status', '--porcelain'), '');
 });
 
+test("w11645 a killed build whose pid another process got counts as gone, and its setting is put back", async (t) => {
+  const s = sandbox(t);
+  const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120_000)'], { stdio: 'ignore' });
+  t.after(() => other.kill());
+  s.build(other.pid!, Date.now() - 60_000); // the build declared itself a minute before this process started
+  s.write('a.cs', 'edited\n');
+  await s.save();
+  assert.equal(other.exitCode, null, 'the pid still answers');
+  assert.equal(s.read(BURST), burst(24));
+  assert.equal(s.git('status', '--porcelain'), '');
+  assert.equal(fs.existsSync(s.marker), false);
+});
+
+test('w11645 a pid that answers is the build only when its process started before the declaration', async () => {
+  const b = { pid: 42, startedMs: 1_000_000, scopes: [], files: [] };
+  const runs = (born: number | undefined, ...answers: boolean[]) => buildRuns(b, 1_010_000, async () => born, () => answers.shift()!);
+  assert.equal(await runs(990_000, true), true);
+  assert.equal(await runs(1_000_900, true), true, 'whole seconds');
+  assert.equal(await runs(1_006_000, true), false, 'another process');
+  assert.equal(await runs(undefined, true, true), true, 'unreadable: left alone');
+  assert.equal(await runs(undefined, true, false), false, 'ended during the look');
+  assert.equal(await runs(990_000, false), false);
+});
+
 test("w11620 a worker's own edit of the same file is saved without the build's change", async (t) => {
   const s = sandbox(t);
-  s.build(gonePid());
+  s.build(GONE_PID);
   s.write(BURST, burst(16, 1, true));
   const res = await s.save();
   assert.equal(res.files, 1);
@@ -104,7 +131,7 @@ test("w11620 a worker's own edit of the same file is saved without the build's c
 
 test('w11620 an edit that overlaps the build goes to a side branch the commit names', async (t) => {
   const s = sandbox(t);
-  s.build(gonePid());
+  s.build(GONE_PID);
   s.write(BURST, burst(16, 2)); // the line below the build's
   s.write('a.cs', 'edited\n');
   await s.save();
@@ -119,7 +146,7 @@ test('w11620 an edit that overlaps the build goes to a side branch the commit na
 
 test('w11620 a settings change no one declared, after a build was killed, goes to a side branch', async (t) => {
   const s = sandbox(t);
-  s.build(gonePid());
+  s.build(GONE_PID);
   s.write(SETTINGS, 'defines: A;BUILD\n');
   const res = await s.save();
   assert.equal(res.sha, undefined);
@@ -132,7 +159,7 @@ test('w11620 a settings change no one declared, after a build was killed, goes t
 
 test('w11620 a side branch that cannot be pushed refuses the save and changes nothing', async (t) => {
   const s = sandbox(t);
-  s.build(gonePid());
+  s.build(GONE_PID);
   s.write(SETTINGS, 'defines: A;BUILD\n');
   s.git('remote', 'set-url', 'origin', path.join(s.work, 'gone.git'));
   await assert.rejects(s.save(), /pushing the side branch ff-saved\/.* failed/);
@@ -174,17 +201,18 @@ test('w11620 saves of a running build push one overlapping edit once', async (t)
 
 test('w11620 with no declaration, or one cut short, the change is saved as before', async (t) => {
   const s = sandbox(t);
-  s.build(gonePid());
+  s.build(GONE_PID);
   fs.writeFileSync(s.marker, 'v1\npid 12\n');
   assert.equal((await s.save()).files, 1);
   assert.equal(s.showOrigin(BRANCH, BURST), burst(16));
 });
 
-test('w11620 a declaration is read with CRLF and spaces in a path; an old one counts as gone', () => {
+test('w11620 a declaration is read with CRLF and spaces in a path; an old one counts as gone', async () => {
   const id = 'a'.repeat(40);
   const b = parseBuildTemp(`v1\r\npid ${process.pid}\r\nstarted 1000\r\nscope ProjectSettings/\r\nfile ${id} ${id} Assets/My File.asset\r\n`);
   assert.deepEqual(b, { pid: process.pid, startedMs: 1_000_000, scopes: ['ProjectSettings/'], files: [{ before: id, after: id, path: 'Assets/My File.asset' }] });
-  assert.equal(buildRuns(b!, 1_000_000 + BUILD_MAX_MS), true);
-  assert.equal(buildRuns(b!, 1_000_001 + BUILD_MAX_MS), false);
+  const born = async () => 999_000;
+  assert.equal(await buildRuns(b!, 1_000_000 + BUILD_MAX_MS, born), true);
+  assert.equal(await buildRuns(b!, 1_000_001 + BUILD_MAX_MS, born), false);
   assert.equal(parseBuildTemp('v2\npid 1\nstarted 1\n'), undefined);
 });
