@@ -90,7 +90,14 @@ export function localStale(d: Pick<PrDeps, 'run'>, head: string, m: TrunkMove): 
   const git = gitOf(d);
   const merges = Number(git('rev-list', '--first-parent', '--merges', '--count', `${m.base}..${m.tip}`).trim());
   if (merges < STALE_MIN_MERGES) return undefined;
-  const changed = (from: string, to: string) => git('diff', '--name-only', '--no-renames', '--no-ext-diff', '-z', from, to, '--', 'crates').split('\0').filter(Boolean);
+  const changed = (from: string, to: string) =>
+    new Map(
+      git('diff', '--numstat', '--no-renames', '--no-ext-diff', '-z', from, to, '--', 'crates')
+        .split('\0')
+        .filter(Boolean)
+        .map((l) => l.split('\t'))
+        .map(([added, removed, file]) => [file, Number(added) + Number(removed)] as const),
+    );
   return staleFilesOf(changed(m.forkPoint, head), changed(m.base, m.tip), merges);
 }
 
@@ -184,9 +191,9 @@ export function heldBeforeMerge(d: PrDeps, pr: ClashPr, runs: readonly WorkflowR
     key: `ff-pr.stale${pr.number}`,
     openOp: 'stale-open',
     find: (m) => localStale(d, pr.head, m),
-    log: (s) => ['stale', { merges: s.merges, files: s.files }],
+    log: (s) => ['stale', { merges: s.merges, files: s.files, lines: s.lines }],
     say: (s) =>
-      `ff-pr: not merged: ${pr.base} took ${s.merges} merges since the green gate of ${ref} and changed ${s.files.length} of the same source files (w11697):\n` +
+      `ff-pr: not merged: ${pr.base} took ${s.merges} merges since the green gate of ${ref} and changed ${s.files.length} of the same source files, ${s.lines} or more lines on each side (w11697):\n` +
       s.files.slice(0, 10).map((f) => `  - ${f}\n`).join('') +
       (s.files.length > 10 ? `  - and ${s.files.length - 10} more\n` : ''),
   };

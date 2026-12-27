@@ -146,7 +146,7 @@ export function prOfRun(r: ActionsRun): number | undefined {
   return r.pull_requests?.[0]?.number;
 }
 
-async function ghJson<T>(gh: Runner, args: string[]): Promise<T> {
+export async function ghJson<T>(gh: Runner, args: string[]): Promise<T> {
   const r = await gh('gh', ['api', ...args]);
   if (r.code !== 0) throw new Error(`gh api ${args[args.length - 1]}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
   return JSON.parse(r.stdout) as T;

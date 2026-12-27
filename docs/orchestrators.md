@@ -2108,14 +2108,16 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
   - *Instant-off switch:* config key `ciClashCheck` (owner-only, read live by both routes): `"on"` (default) or `"off"`.
 - **Stale files check before an ffu merge (w11697):**
   - *What it looks for:* since the green gate run was created the trunk took 3 or more merges (first-parent), and 2 or more of
-    the same `crates/*/src/**/*.rs` files changed on both sides (`server/staleFiles.ts`). Paths with `locale` in them and files
+    the same `crates/*/src/**/*.rs` files changed on both sides, by 75 or more lines in them on each side
+    (`server/staleFiles.ts`; 8 of the last 100 merges on 2026-12-27, 16 without the line count). Paths with `locale` in them and files
     named `main.rs`, `lib.rs` or `mod.rs` do not count.
   - *What it costs:* one more gate run, at most once per pull request on each route, as the clash check above. `ff-pr merge`
     reads local git, exits 3 and says to run `ff-pr push --merge-base` and wait on CI again. Merge on green runs it only at
     `ciFreshRecheckMax`, and the two checks share the one recheck above that cap (none when it is 0).
   - *Never held:* a revert (`revert-<n>` branch), a red-trunk fix, a repo with a CI hold. An error, an older portal or an older
     daemon merges as before.
-  - *Log:* `stale files: held route=<ff-pr-merge|merge-on-green> pr=<repo>#<n> merges=<n> files=<n> head=<sha> request=<id>:
+  - *Log:* `stale files: held route=<ff-pr-merge|merge-on-green> pr=<repo>#<n> merges=<n> files=<n> lines=<n> head=<sha>
+    request=<id>:
     <files>`, one line per hold; `stale files: not checked` when it could not tell.
   - *Instant-off switch:* config key `ciStaleFilesCheck` (owner-only, read live by both routes): `"on"` (default) or `"off"`.
 - **Never held back:** PRs no request waits on (Ben's own pushes, FFBox, Dependabot, a worker that has not blocked on CI

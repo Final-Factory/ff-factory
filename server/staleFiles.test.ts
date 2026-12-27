@@ -17,21 +17,29 @@ import { tmpDir } from './testTmp.ts';
 const A = 'crates/ffu-sim/src/ff1power.rs';
 const B = 'crates/ffu-sim/src/sector/assemblers.rs';
 const FFU = 'Final-Factory/ffu';
+/** Each file with `lines` changed lines. */
+const by = (lines: number, ...files: string[]) => new Map(files.map((f) => [f, lines]));
 
 test('w11697: the three real breaks of 2026-12-26/27 are stale, by the files both sides changed', () => {
   // The shared files and first-parent merges of ffu#3673, #3644 and #3748, read from their merge commits 61bc9484a, 9d20e58b8, c50090568.
-  const real: [number, string[]][] = [
-    [14, ['crates/ffu-client/src/route.rs', 'crates/ffu-client/src/view.rs', 'crates/ffu-client/src/world_orders/tests.rs', 'crates/ffu-sim/src/world.rs']],
-    [5, ['crates/ffu-client/src/fog.rs', 'crates/ffu-client/src/minimap.rs', 'crates/ffu-client/src/packs.rs', 'crates/ffu-client/src/scene.rs']],
-    [3, [A, B]],
+  // The lines are the pull request's and main's in the shared files.
+  const real: [number, number, number, string[]][] = [
+    [14, 278, 1614, ['crates/ffu-client/src/route.rs', 'crates/ffu-client/src/view.rs', 'crates/ffu-client/src/world_orders/tests.rs', 'crates/ffu-sim/src/world.rs']],
+    [5, 225, 89, ['crates/ffu-client/src/fog.rs', 'crates/ffu-client/src/minimap.rs', 'crates/ffu-client/src/packs.rs', 'crates/ffu-client/src/scene.rs']],
+    [3, 139, 282, [A, B]],
   ];
-  for (const [merges, files] of real) assert.deepEqual(staleFilesOf([...files, 'docs/a.md'], ['crates/ffu-sim/src/other.rs', ...files], merges), { merges, files });
+  for (const [merges, pr, main, files] of real) {
+    const side = (n: number, extra: string) => new Map([[files[0], n], ...files.slice(1).map((f) => [f, 0] as const), [extra, 9]]);
+    assert.deepEqual(staleFilesOf(side(pr, 'docs/a.md'), side(main, 'crates/ffu-sim/src/other.rs'), merges), { merges, files, lines: Math.min(pr, main) });
+  }
 });
 
-test('w11697: fewer than 3 merges, fewer than 2 shared files, or only files every pull request edits is not stale', () => {
-  assert.equal(staleFilesOf([A, B], [A, B], 2), undefined);
-  assert.equal(staleFilesOf([A, B], [A], 9), undefined);
-  assert.equal(staleFilesOf([A, A], [A, A], 9), undefined, 'one file named twice is one');
+test('w11697: fewer than 3 merges, fewer than 2 shared files, few changed lines, or only files every pull request edits is not stale', () => {
+  assert.equal(staleFilesOf(by(50, A, B), by(50, A, B), 2), undefined);
+  assert.equal(staleFilesOf(by(50, A, B), by(50, A), 9), undefined);
+  assert.equal(staleFilesOf(by(37, A, B), by(500, A, B), 9), undefined, '74 lines on one side');
+  assert.equal(staleFilesOf(by(500, A, B), by(37, A, B), 9), undefined, '74 lines on the other');
+  assert.throws(() => staleFilesOf(by(NaN, A, B), by(50, A, B), 9), /not read/);
   for (const f of [
     'crates/ffu-ui/src/locale/de.rs',
     'crates/ffu-ui/src/locales.rs',
@@ -43,8 +51,8 @@ test('w11697: fewer than 3 merges, fewer than 2 shared files, or only files ever
     'crates/ffu-sim/Cargo.toml',
     'tools/x/src/a.rs',
   ])
-    assert.equal(staleFilesOf([A, f], [A, f], 9), undefined, f);
-  assert.ok(staleFilesOf([A, 'crates/ffu-sim/src/domain.rs'], [A, 'crates/ffu-sim/src/domain.rs'], 3), 'a name that only ends in main.rs counts');
+    assert.equal(staleFilesOf(by(50, A, f), by(50, A, f), 9), undefined, f);
+  assert.ok(staleFilesOf(by(50, A, 'crates/ffu-sim/src/domain.rs'), by(50, A, 'crates/ffu-sim/src/domain.rs'), 3), 'a name that only ends in main.rs counts');
 });
 
 test('w11697: the portal answers by the live switch, a hold, a revert and a red-trunk fix, and logs each hold as one line', () => {
@@ -64,11 +72,11 @@ test('w11697: the portal answers by the live switch, a hold, a revert and a red-
   stale = undefined;
   clash = 'off';
   assert.deepEqual([ask(7).on, ask(7).stale.on], [false, true], 'each check has its own switch');
-  mergeCheckRpc({ op: 'stale', repo: FFU, pr: 7, head: 'a'.repeat(40), merges: 3, files: [A, `${B}\nstale files: held`, 5] }, d);
+  mergeCheckRpc({ op: 'stale', repo: FFU, pr: 7, head: 'a'.repeat(40), merges: 3, lines: 80, files: [A, `${B}\nstale files: held`, 5] }, d);
   mergeCheckRpc({ op: 'stale-open', repo: FFU, pr: 7, why: 'no\ngit' }, d);
   mergeCheckRpc({ op: 'open', repo: FFU, pr: 7, why: 'x' }, d);
   assert.deepEqual(lines, [
-    `stale files: held route=ff-pr-merge pr=${FFU}#7 merges=3 files=2 head=aaaaaaaaaa request=w1: ${A}, ${B} stale files: held`,
+    `stale files: held route=ff-pr-merge pr=${FFU}#7 merges=3 files=2 lines=80 head=aaaaaaaaaa request=w1: ${A}, ${B} stale files: held`,
     `stale files: not checked route=ff-pr-merge pr=${FFU}#7 (fail open): no git`,
     `clash check: not checked route=ff-pr-merge pr=${FFU}#7 (fail open): x`,
   ]);
@@ -102,7 +110,7 @@ const silent = (t: { after: (f: () => void) => void }) => {
 };
 
 /** GitHub with `merges` merges on main since the gate. */
-function github(merges: number, prFiles: string[], mainFiles: string[], fail?: string) {
+function github(merges: number, prFiles: string[], mainFiles: string[], fail?: string, mainLines: number | undefined = 30) {
   const calls: string[] = [];
   const chain = Array.from({ length: merges }, (_, i) => sha('cdef'[i]));
   const gh: Runner = async (_cmd, args) => {
@@ -112,8 +120,8 @@ function github(merges: number, prFiles: string[], mainFiles: string[], fail?: s
     if (fail && line.includes(fail)) return { code: 1, stdout: '', stderr: 'HTTP 502' };
     if (line.includes('/actions/workflows/ci.yml/runs')) return ok({ workflow_runs: [{ id: 1, head_sha: HEAD, created_at: '2026-12-27T10:04:15Z', conclusion: 'success' }] });
     if (line.includes('/commits?sha=main')) return ok(chain.map((s, i) => ({ sha: s, parents: [{ sha: chain[i + 1] ?? BASE }, { sha: sha('9') }] })));
-    if (line.includes(`compare/${BASE}...`)) return ok({ files: mainFiles.map((filename) => ({ filename })) });
-    if (line.startsWith('pr view')) return ok({ files: prFiles.map((p) => ({ path: p })), labels: [], title: 'x' });
+    if (line.includes(`compare/${BASE}...`)) return ok({ files: mainFiles.map((p) => ({ path: p, additions: mainLines, deletions: 20 })) });
+    if (line.startsWith('pr view')) return ok({ files: prFiles.map((p) => ({ path: p, additions: 25, deletions: 20 })), labels: [], title: 'x' });
     if (line.includes('update-branch')) return ok({});
     return ok({ state: 'open', head: calls.some((l) => l.includes('update-branch')) ? NEXT : HEAD });
   };
@@ -127,13 +135,15 @@ test('w11697: at the cap a stale pull request gets the trunk merged in; not stal
     return { action: res.action, stale: res.stale, updates: g.calls.filter((l) => l.includes('update-branch')).length };
   };
   const merge = { action: 'merge', stale: undefined, updates: 0 };
-  assert.deepEqual(await run(github(3, [A, B], [B, A])), { action: 'recheck', stale: { merges: 3, files: [A, B] }, updates: 1 });
+  assert.deepEqual(await run(github(3, [A, B], [B, A])), { action: 'recheck', stale: { merges: 3, files: [A, B], lines: 90 }, updates: 1 });
   assert.deepEqual(await run(github(2, [A, B], [B, A])), merge);
   assert.deepEqual(await run(github(3, [A, B], [B])), merge);
+  assert.deepEqual(await run(github(3, [A, B], [B, A], undefined, 1)), merge, 'main changed 42 lines');
   assert.equal(lines.length, 0);
   for (const at of ['/runs', '/commits?', 'compare/', 'pr view']) assert.deepEqual(await run(github(3, [A, B], [B, A], at)), merge, at);
   assert.deepEqual(await run(github(3, [A, B], Array.from({ length: 300 }, (_, i) => `docs/${i}.md`))), merge);
-  assert.deepEqual(lines.map((l) => l.startsWith(`stale files: not checked route=merge-on-green pr=${FFU}#7 (fail open): `)), Array(5).fill(true));
+  assert.deepEqual(await run(github(3, [A, B], [B, A], undefined, NaN)), merge, 'no line counts');
+  assert.deepEqual(lines.map((l) => l.startsWith(`stale files: not checked route=merge-on-green pr=${FFU}#7 (fail open): `)), Array(6).fill(true));
 });
 
 function watchAt(t: Parameters<typeof setup>[0], rechecks: number, over: Partial<BlockerWatchDeps> = {}, request: Record<string, unknown> = {}) {
@@ -156,7 +166,7 @@ function watchAt(t: Parameters<typeof setup>[0], rechecks: number, over: Partial
     staleCheck: async () => {
       checks++;
       head = head === HEAD ? NEXT : sha('3');
-      return { action: 'recheck', newHead: head, crates: [], why: 'main moved', stale: { merges: 3, files: [A, B] } };
+      return { action: 'recheck', newHead: head, crates: [], why: 'main moved', stale: { merges: 3, files: [A, B], lines: 90 } };
     },
     ...over,
   });
@@ -175,7 +185,7 @@ test('w11697: merge on green takes one recheck above its cap, then merges though
   await s.look();
   await s.look();
   assert.deepEqual([s.merges, s.checks()], [[NEXT], 1]);
-  assert.deepEqual(lines.filter((l) => l.startsWith('stale files:')), [staleHeldLine({ route: 'merge-on-green', pr: `${FFU}#7`, head: HEAD, request: 'w9001', merges: 3, files: [A, B] })]);
+  assert.deepEqual(lines.filter((l) => l.startsWith('stale files:')), [staleHeldLine({ route: 'merge-on-green', pr: `${FFU}#7`, head: HEAD, request: 'w9001', merges: 3, files: [A, B], lines: 90 })]);
 });
 
 test('w11697: no stale-files check below the cap, switched off, with rechecks off, for a red-trunk fix, or after a clash took the recheck', async (t) => {
@@ -198,8 +208,8 @@ test('w11697: no stale-files check below the cap, switched off, with rechecks of
 // ---------------------------------------------------------------- ff-pr merge, on a real clone
 
 /** A clone whose origin's main took `merges` merges after the pull request's gate, with gh and the portal faked. */
-function clone(t: { after: (f: () => void) => void }, o: { merges?: number; mainFiles?: string[]; portal?: PrDeps['clashPortal']; repo?: string } = {}) {
-  const { merges = 3, mainFiles = [A, B], portal = () => ({ on: true, stale: { on: true } }), repo = FFU } = o;
+function clone(t: { after: (f: () => void) => void }, o: { merges?: number; mainFiles?: string[]; block?: number; portal?: PrDeps['clashPortal']; repo?: string } = {}) {
+  const { merges = 3, mainFiles = [A, B], block = 40, portal = () => ({ on: true, stale: { on: true } }), repo = FFU } = o;
   const dir = tmpDir('stale-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const origin = path.join(dir, 'origin.git');
@@ -214,7 +224,8 @@ function clone(t: { after: (f: () => void) => void }, o: { merges?: number; main
     return r.out.trim();
   };
   // The whole history in one `git fast-import`: a git process per commit made this file minutes long on a busy computer.
-  const text = (first: string, last: string) => `// ${first}\n\n\n\n\n\n\n\n// ${last}\n`;
+  // `block` lines at the top, which main changes, and as many at the end, which the pull request changes.
+  const text = (first: string, last: string) => `${`// ${first}\n`.repeat(block)}\n\n\n\n\n\n\n${`// ${last}\n`.repeat(block)}`;
   const commit = (ref: string, mark: number, min: number, from: string, put: string[], body: string) =>
     `commit ${ref}\nmark :${mark}\ncommitter t <t@example.com> ${Date.parse('2026-12-27T10:00:00Z') / 1000 + min * 60} +0000\ndata 1\nx\n${from}` + put.map((f) => `M 100644 inline ${f}\ndata ${body.length}\n${body}\n`).join('') + '\n';
   let history = commit('refs/heads/main', 1, 0, '', [...new Set([A, B, ...mainFiles])], text('a', 'z')) + commit('refs/heads/pr', 2, 1, 'from :1\n', [A, B], text('a', 'pr'));
@@ -275,7 +286,7 @@ test('w11697: ff-pr merge holds a stale pull request until its head moves, once,
   const shape = (l: string) => l.replace(/[0-9a-f]{40}/g, 'SHA');
   assert.deepEqual(c.ghCalls.slice(0, calls).map(shape), off.ghCalls.slice(0, calls).map(shape), 'no GitHub call of its own');
   assert.deepEqual(c.asked.map((a) => a.op), ['ask', 'stale', 'ask'], 'one hold, logged once');
-  assert.deepEqual([c.asked[1].merges, c.asked[1].files], [3, [A, B]]);
+  assert.deepEqual([c.asked[1].merges, c.asked[1].files, c.asked[1].lines], [3, [A, B], 160]);
   c.must(['commit', '-q', '--allow-empty', '-m', 'merged main']);
   const last = c.merge();
   assert.deepEqual([last.code, last.merged], [0, 1], last.said);
@@ -283,7 +294,7 @@ test('w11697: ff-pr merge holds a stale pull request until its head moves, once,
 });
 
 test('w11697: ff-pr merge merges when not stale, switched off, on an older portal, outside ffu, and on any error', (t) => {
-  for (const o of [{ merges: 2 }, { mainFiles: [A] }, { mainFiles: [A, 'crates/ffu-sim/src/lib.rs'] }]) {
+  for (const o of [{ merges: 2 }, { block: 10 }, { mainFiles: [A] }, { mainFiles: [A, 'crates/ffu-sim/src/lib.rs'] }]) {
     const r = clone(t, o).merge();
     assert.deepEqual([r.code, r.merged], [0, 1], r.said);
     assert.doesNotMatch(r.said, /stale files check/);

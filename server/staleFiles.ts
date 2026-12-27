@@ -6,9 +6,11 @@
  * a signature nor behaviour, `ff-pr merge` never asks server/freshBeforeMerge.ts, and #3748 had used up its rechecks.
  *
  * Stale: since the green gate run was created the trunk took STALE_MIN_MERGES or more first-parent merges, and it and the
- * pull request both changed STALE_MIN_FILES or more of the same crates/<crate>/src/ .rs files, leaving out what nearly every
- * pull request edits (a path with "locale" in it, main.rs, lib.rs, mod.rs). Fitted to those 3 breaks (27 of that day's 150
- * merges, w10812), so its catch rate on new ones is a guess.
+ * pull request both changed STALE_MIN_FILES or more of the same crates/<crate>/src/ .rs files, STALE_MIN_LINES or more lines
+ * in them on each side, leaving out what nearly every pull request edits (a path with "locale" in it, main.rs, lib.rs, mod.rs).
+ * Replayed on the last 100 merges to 2026-12-27 13:18Z: 8 held, 16 without the line count, the 3 breaks in both (their
+ * smaller side: 89, 139 and 278 lines). Fitted to those 3, so its catch rate on new ones is a guess. Functions both sides
+ * touched would not do: 2 of the 3 breaks share none.
  *
  * It costs one gate run, once per pull request on each route, never a refusal for good: machine/clashGate.ts (`ff-pr merge`,
  * local git) and server/blockerWatch.ts (merge on green at its recheck cap, checkStaleAtCap). Both fail open.
@@ -16,11 +18,12 @@
 import { clashRpc, oneLine, rpcPr, type ClashRoute, type ClashRpcDeps } from './clashCheck.ts';
 import { mergeTrunkIn, trunkSinceGreen, type FreshCheckResult } from './freshBeforeMerge.ts';
 import type { Runner } from './githubTokens.ts';
-import { changedFiles, prFacts, type RepoCi } from './repoCi.ts';
+import { ghJson, type RepoCi } from './repoCi.ts';
 import { isRevertBranch } from './trunkHold.ts';
 
 export const STALE_MIN_MERGES = 3;
 export const STALE_MIN_FILES = 2;
+export const STALE_MIN_LINES = 75;
 /** GitHub lists no more files than these (the trunk's compare, gh's list of a pull request), and does not say it cut a list. */
 const COMPARE_MAX_FILES = 300;
 const PR_MAX_FILES = 100;
@@ -33,21 +36,28 @@ export interface StaleFiles {
   merges: number;
   /** The files both sides changed. */
   files: string[];
+  /** Lines added and removed in those files, on the side with fewer. */
+  lines: number;
 }
+
+/** A side's changed files, each with its lines added and removed. */
+export type ChangedLines = ReadonlyMap<string, number>;
 
 const counts = (f: string) => /^crates\/[^/]+\/src\/(?:.+\/)?[^/]+\.rs$/.test(f) && !f.includes('locale') && !/\/(?:main|lib|mod)\.rs$/.test(f);
 
 /** What makes a pull request stale, or undefined when it is not. */
-export function staleFilesOf(prFiles: readonly string[], trunkFiles: readonly string[], merges: number): StaleFiles | undefined {
+export function staleFilesOf(pr: ChangedLines, trunk: ChangedLines, merges: number): StaleFiles | undefined {
   if (merges < STALE_MIN_MERGES) return undefined;
-  const trunk = new Set(trunkFiles);
-  const files = [...new Set(prFiles)].filter((f) => counts(f) && trunk.has(f)).sort();
-  return files.length >= STALE_MIN_FILES ? { merges, files } : undefined;
+  const files = [...pr.keys()].filter((f) => counts(f) && trunk.has(f)).sort();
+  if (files.length < STALE_MIN_FILES) return undefined;
+  const lines = Math.min(...[pr, trunk].map((side) => files.reduce((n, f) => n + side.get(f)!, 0)));
+  if (!Number.isFinite(lines)) throw new Error('the changed lines were not read');
+  return lines >= STALE_MIN_LINES ? { merges, files, lines } : undefined;
 }
 
 /** The one journal line of a hold (w10812 counts them: grep "stale files: held"). */
 export function staleHeldLine(h: { route: ClashRoute; pr: string; head: string; request?: string } & StaleFiles): string {
-  return `stale files: held route=${h.route} pr=${h.pr} merges=${h.merges} files=${h.files.length} head=${h.head.slice(0, 10)} request=${h.request ?? 'none'}: ${oneLine(h.files.join(', '), 1000)}`;
+  return `stale files: held route=${h.route} pr=${h.pr} merges=${h.merges} files=${h.files.length} lines=${h.lines} head=${h.head.slice(0, 10)} request=${h.request ?? 'none'}: ${oneLine(h.files.join(', '), 1000)}`;
 }
 
 export const staleOpenLine = (route: ClashRoute, pr: string, why: string) => `stale files: not checked route=${route} pr=${pr} (fail open): ${oneLine(why, 300)}`;
@@ -84,7 +94,7 @@ export function mergeCheckRpc(args: Record<string, unknown>, d: MergeCheckRpcDep
   if (op === 'stale') {
     const files = Array.isArray(args.files) ? args.files.filter((f): f is string => typeof f === 'string').slice(0, 200) : [];
     const head = /^[0-9a-f]{40}$/.test(text(args.head)) ? text(args.head) : 'unknown';
-    d.log(staleHeldLine({ route: 'ff-pr-merge', pr: ref, head, merges: Number(args.merges) || 0, files, request: d.request }));
+    d.log(staleHeldLine({ route: 'ff-pr-merge', pr: ref, head, merges: Number(args.merges) || 0, files, lines: Number(args.lines) || 0, request: d.request }));
     return '{}';
   }
   if (op === 'stale-open') {
@@ -96,6 +106,17 @@ export function mergeCheckRpc(args: Record<string, unknown>, d: MergeCheckRpcDep
 
 // ---------------------------------------------------------------- merge on green at its recheck cap (server/blockerWatch.ts)
 
+interface GhFiles {
+  files?: { path: string; additions?: number; deletions?: number }[];
+}
+const linesOf = (j: GhFiles): ChangedLines => new Map((j.files ?? []).map((f) => [f.path, (f.additions ?? NaN) + (f.deletions ?? NaN)]));
+
+async function prView(gh: Runner, c: RepoCi, pr: number): Promise<GhFiles> {
+  const r = await gh('gh', ['pr', 'view', String(pr), '-R', c.repo, '--json', 'files']);
+  if (r.code !== 0) throw new Error(`gh pr view ${pr}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
+  return JSON.parse(r.stdout) as GhFiles;
+}
+
 export type StaleCheckResult = FreshCheckResult & { stale?: StaleFiles };
 
 /** Merge on green's look at the recheck cap: stale merges the trunk in for one more gate run; not stale, or any error, merges. */
@@ -106,11 +127,11 @@ export async function checkStaleAtCap(gh: Runner, c: RepoCi, pr: number, head: s
     const { base, tip, merges } = since;
     if (merges < STALE_MIN_MERGES) return { action: 'merge' };
     if (!base || !tip) throw new Error(`where ${c.trunk} stood at the green gate was not read`);
-    const trunkFiles = await changedFiles(gh, c, base, tip);
-    const prFiles = (await prFacts(gh, c, pr)).files;
+    const trunkFiles = linesOf(await ghJson<GhFiles>(gh, [`repos/${c.repo}/compare/${base}...${tip}`, '--jq', '{files: [.files[] | {path: .filename, additions, deletions}]}']));
+    const prFiles = linesOf(await prView(gh, c, pr));
     const stale = staleFilesOf(prFiles, trunkFiles, merges);
     if (!stale) {
-      if (trunkFiles.length >= COMPARE_MAX_FILES || prFiles.length >= PR_MAX_FILES) throw new Error('GitHub may have cut the list of changed files');
+      if (trunkFiles.size >= COMPARE_MAX_FILES || prFiles.size >= PR_MAX_FILES) throw new Error('GitHub may have cut the list of changed files');
       return { action: 'merge' };
     }
     const why = `${c.trunk} took ${merges} merges since the green gate and changed ${stale.files.length} of the same source files`;
