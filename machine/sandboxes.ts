@@ -30,7 +30,7 @@ import { fetchStoreOrigin, storeNet, StoreFetcher, type StoreNet } from './store
 import type { RawGit } from '../server/isolatedFetch.ts';
 import { lfsUnlinkWords, unlinkLfsObjects } from './lfsUnlink.ts';
 import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, isSlotRepo, isWorktree, keepSlotBranches, makeSlotRepo, storeGitDir, takeStoreBranch } from './slotRepo.ts';
-import { isLowFence, MacUnity, MacUnityWatch, realDeps, type EditorFence, type Proc, type UnityDeps, type UnityLocation } from './unity.ts';
+import { lowFenceWanted, MacUnity, MacUnityWatch, realDeps, type EditorFence, type Proc, type UnityDeps, type UnityLocation } from './unity.ts';
 import { GitPackages, type GitPackagesMode } from './gitPackages.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
 import { linkedProblem, placeProblem } from './portalValues.ts';
@@ -472,7 +472,7 @@ export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: s
     log,
     git: (args, opts = {}) => daemonGit(run('git', args, { timeoutMs: opts.timeoutMs ?? 120_000, env: ENV })),
   });
-  const lowFenced = () => platform === 'win32' && isLowFence(fence?.());
+  const lowFenced = () => platform === 'win32' && lowFenceWanted(fence);
   // One process listing serves every sandbox's watch in a look (a CIM query costs seconds on Windows).
   // w10826: coalesce concurrent callers while a listing is in flight, stamp expiry on resolve (not start), and never cache rejections.
   const base = realDeps(platform, log);
