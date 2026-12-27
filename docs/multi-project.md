@@ -243,8 +243,12 @@ into every child's at its start: `childFenceMode` (a light child's fence, folder
 and `childGithubMode` (the computer's `gh` login). `warn`, the default, changes nothing for a run: the child's log says once per
 run what `on` would do (`... (warn only, w11548)`: which runs are outside the fence, which would be refused, which variables
 would go, which have no project token). `on` enforces it. To go live: read those lines on each connected computer, give the
-projects they name a token, then set the keys to `on` and restart that computer's daemon. To go back, set `warn` and restart. The
-computer's machine config file never moves either key; an update copies them into it. The first start with the fence rule `on`
+projects they name a token, then set the keys to `on` and restart that computer's daemon. To go back, set `warn` and restart.
+One project can differ from its computer (w11556): `childRuleModes` in the same file goes first for the projects it names, so
+`"childGithubMode": "on", "childRuleModes": { "demo": { "childGithubMode": "warn" } }` turns the rule on for all but
+`demo`, say while its vault has no token. A project or rule it does not name follows the two keys. The computer's daemon logs a
+project's own rules at each start of that project's daemon; a misspelled project id is not logged, so check `project rules: ...`. The
+computer's machine config file never moves any of these keys; an update copies them into it. The first start with the fence rule `on`
 ends each agent still running from before once, and an agent from before the GitHub rule keeps the old logins in its guard until
 its next message, which starts it anew. The start-up line
 `project rules: ...` says which hold. The checks for a planted link before a light folder is made or deleted, and before an
