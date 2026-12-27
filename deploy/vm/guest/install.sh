@@ -324,7 +324,11 @@ if [ -n "$c" ] || ! systemctl is-active --quiet fff-ops.socket; then run_cmd sys
 # Its Claude Code: the portal's own Agent SDK binary (fff-portal.service runs this again at each start).
 run_cmd "$FFF_LIB/fff-ops-sync" || warn "fff-ops-sync failed: the orchestration worker cannot start until the portal's next start copies its Claude Code"
 # Its Antigravity CLI (w11734), the version this release pins. Never fatal: without it the worker runs on Claude Code.
-run_cmd "$FFF_LIB/fff-ops-agy" "$here/../../../server/uvGhPin.ts" || warn "fff-ops-agy failed: the orchestration worker runs on Claude Code only until the next fffctl update installs its Antigravity CLI"
+# On an update this script is in the new release, whose pin counts; on the first install it is a copy of the guest folder
+# alone, and the pin is the current release's.
+agy_pins=$here/../../../server/uvGhPin.ts
+[ -r "$agy_pins" ] || agy_pins=$CURRENT/server/uvGhPin.ts
+run_cmd "$FFF_LIB/fff-ops-agy" "$agy_pins" || warn "fff-ops-agy failed: the orchestration worker runs on Claude Code only until the next fffctl update installs its Antigravity CLI"
 
 log "9/10 (b) the portal's agents (w5598, docs/vault.md \"In the VM\"): account $AGENT_USER, fff-agent.socket"
 # Never fatal: whatever fails here, the portal starts its agents as $FFF_USER, as before, and alerts its owners
