@@ -1766,8 +1766,9 @@ work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrato
   one merge frees one start. Places go by priority, then age. A request free to start for 30 minutes that found no computer
   stops keeping the next one from trying, and stays Queued itself while there is any room; every start checks the limit
   again, so many Queued never start past it. With no room left all are held again. When there is room
-  again, those that had their turn go by priority, then the least recently let go, beside those that had none; one
-  two hours past its turn or last release also goes, least recently let go first, in no other's place, so none waits for
+  again, those that had their turn go by priority, then the least recently let go, beside those that had none. Those
+  still held also go, least recently let go first, in no other's place: at once into a place no never-tried request uses,
+  else two hours after their turn or last release, at most as many as there is room for in 30 minutes. So none waits for
   good behind one that cannot start. A request's
   log has its first hold and first turn only. One look, each minute, lets at most 25 go, so a raised limit or `"off"` never
   starts everything at once.

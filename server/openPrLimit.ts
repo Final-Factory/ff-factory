@@ -221,9 +221,12 @@ export function planOpenPrs(x: {
   for (const w of order.filter((o) => had(o) && heldOn(o)).sort((a, b) => priorityRank(b.priority) - priorityRank(a.priority) || (x.last.get(a.id) ?? 0) - (x.last.get(b.id) ?? 0))) {
     if (kept.filter((k) => atLeast(k.priority, w.priority)).length + again.length < room) again.push(w);
   }
-  // Held two hours since: beside the others, never in the place of one that had no turn yet.
-  const overdue = order.filter((w) => had(w) && heldOn(w) && now - (x.last.get(w.id) ?? 0) >= OPEN_PR_TURN_AGAIN_MS)
-    .sort((a, b) => (x.last.get(a.id) ?? 0) - (x.last.get(b.id) ?? 0)).slice(0, Math.max(0, room - kept.filter((k) => now - (x.last.get(k.id) ?? 0) < OPEN_PR_TURN_MS).length));
-  const free = new Set([...order.filter((w) => !had(w)).slice(0, room), ...kept, ...again, ...overdue].map((w) => w.id));
+  const fresh = order.filter((w) => !had(w)).slice(0, room);
+  const recent = kept.filter((k) => now - (x.last.get(k.id) ?? 0) < OPEN_PR_TURN_MS).length;
+  // Beside the others, never in the place of one that had no turn yet: those held two hours, and as many more as there are
+  // places no never-tried one uses. At most `room` in OPEN_PR_TURN_MS, or each look would let another go.
+  const waiting = order.filter((w) => had(w) && heldOn(w) && !again.includes(w)).sort((a, b) => (x.last.get(a.id) ?? 0) - (x.last.get(b.id) ?? 0));
+  const overdue = waiting.slice(0, Math.max(0, room - recent)).filter((w, n) => n < room - fresh.length || now - (x.last.get(w.id) ?? 0) >= OPEN_PR_TURN_AGAIN_MS);
+  const free = new Set([...fresh, ...kept, ...again, ...overdue].map((w) => w.id));
   return { repo, limit, room, free, what, ...(unknown ? { unknown } : {}) };
 }

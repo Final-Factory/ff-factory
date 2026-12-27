@@ -317,7 +317,7 @@ test('w11690: messages to a started worker neither stop the trickle nor keep its
   assert.deepEqual(f.o.openPrPass().map(([id]) => id), ['w2']);
 });
 
-test('w11690: when all have had their turn the turns begin again for those held since, so none waits for good', (t) => {
+test('w11690: when all have had their turn those held since are let go again in turn, so none waits for good', (t) => {
   const e = counted(t, 24);
   putRequests(e.store, [row(1), row(2), row(3)]);
   const pass = (minutes: number) => {
@@ -336,8 +336,9 @@ test('w11690: when all have had their turn the turns begin again for those held 
   pass(1);
   assert.deepEqual(['w1', 'w2', 'w3'].map(e.status), ['blocked', 'blocked', 'blocked']);
   e.at.open = 24;
-  assert.equal(e.o.openPrPass().length, 1, 'one place, one release');
-  const again = pass(240);
+  const again = pass(1);
+  assert.equal(again.size, 2, 'the first by priority, and the least recently let go');
+  for (const id of pass(240)) again.add(id);
   assert.ok(again.has('w2') && again.has('w3'), `tried again: ${[...again].join()}`);
 });
 
@@ -510,8 +511,8 @@ test('w11690: an urgent request that had its turn is let go at every place, howe
 
 test('w11690: ordinary requests kept free by a busy computer do not keep an urgent one held, though room never runs out', (t) => {
   const e = minutes(t, 25);
-  putRequests(e.store, [row(1, { priority: 'urgent' }), row(2), row(3), row(4)]);
-  for (let n = 0; n < 130; n++) e.look(24);
+  putRequests(e.store, [row(1, { priority: 'urgent' }), ...Array.from({ length: 11 }, (_, i) => row(i + 20))]);
+  for (let n = 0; n < 31 * 12; n++) e.look(24);
   e.look(25);
   const w1 = e.store.work.get('w1')!;
   e.store.putWork({ ...w1, priority: 'normal' });
@@ -591,4 +592,36 @@ test('w11690: a request let go every hour is still found superseded by finished 
   t.after(() => sweep.close());
   await sweep.run();
   assert.deepEqual([e.status('w1'), e.store.work.get('w1')!.stalled?.kind], ['stalled', 'superseded']);
+});
+
+test('w11690: with no never-tried request waiting, one that had its turn is let go beside a higher one that cannot start', (t) => {
+  const e = minutes(t, 24);
+  putRequests(e.store, [row(1, { priority: 'urgent' }), row(2)]);
+  for (let n = 0; n < 62; n++) e.look(24);
+  for (let c = 0; c < 12; c++) {
+    e.look(25);
+    assert.ok(e.look(24).includes('w2'), `place ${c}`);
+  }
+});
+
+test('w11690: a place that stays open lets those that had their turn go one in 30 minutes, not one a look', (t) => {
+  const e = minutes(t, 24);
+  putRequests(e.store, Array.from({ length: 10 }, (_, i) => row(i + 1)));
+  for (let n = 0; n < 31 * 10; n++) e.look(24);
+  e.look(25);
+  const went = Array.from({ length: 29 }, () => e.look(24)).flat();
+  assert.equal(went.length, 2, `the first by priority and the least recently let go: ${went.join()}`);
+});
+
+test('w11690: a start that keeps failing does not count as never tried, so the next request gets its place', (t) => {
+  const e = minutes(t, 24);
+  putRequests(e.store, [row(1), row(2)]);
+  let trying = false;
+  (e.o as unknown as { d: { startUnderWay?: (id: string) => boolean } }).d.startUnderWay = (id) => trying && id === 'w1';
+  let n = 0;
+  for (; n < 120 && e.status('w2') !== 'queued' || n === 0; n++) {
+    trying = n % 10 >= 7;
+    e.look(24);
+  }
+  assert.ok(n <= 60, `w2 was free after ${n} min`);
 });

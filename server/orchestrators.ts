@@ -12652,8 +12652,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const now = this.now().getTime();
     const since = Math.min(OPEN_PR_TURN_MS / 10, Math.max(0, now - (this.openPrPassAt ?? now)));
     this.openPrPassAt = now;
-    const candidates = new Set([...plans.all.values()].flatMap((x) => x.candidates.map((w) => w.id)));
-    for (const turns of [this.openPrTurns, this.openPrLast]) for (const id of turns.keys()) if (!candidates.has(id)) turns.delete(id);
+    // Kept through a start under way: one that fails would otherwise count as never tried, and take the place again and again.
+    for (const turns of [this.openPrTurns, this.openPrLast]) for (const id of turns.keys()) {
+      const w = this.store.openWork.get(id);
+      if (!w || hadWorker(w)) turns.delete(id);
+    }
     for (const w of this.store.openWork.values()) {
       const at = hadWorker(w) && !w.firstStartAt ? firstStart(w) : undefined;
       if (at === undefined || !plans.of(w)) continue;
