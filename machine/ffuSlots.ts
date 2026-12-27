@@ -2462,6 +2462,7 @@ export const ADMISSION_ASK_WAIT_MS = 90_000;
 
 const targetMtime = (root: string, id: string): number => {
   try {
+    // sync-ok: a take, a sweep or the daemon's `list --json`, each a process of its own (readFfuSlotsReport)
     return fs.statSync(slotTarget(root, id)).mtimeMs;
   } catch {
     return -1;
@@ -4334,6 +4335,7 @@ export function liveTakeSweepMode(root: string, env: NodeJS.ProcessEnv = process
 
 /** w11648: whether this Mac's memory pressure reads normal now (server/system.ts parsePressure). */
 const pressureNormal = (): boolean => {
+  // sync-ok: a take, a sweep or a list, each a process of its own (runFfuSlotBrokered, readFfuSlotsReport)
   const r = spawnSync('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'], { encoding: 'utf8', timeout: 5000 });
   return r.status === 0 && r.stdout.trim() === '1';
 };
