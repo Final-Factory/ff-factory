@@ -15,7 +15,7 @@ import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { UsageTracker, withOut } from './usage.ts';
 import { authRefused } from './ledgerRules.ts';
 import { poolLabel } from './tokenPool.ts';
-import { TokenSwitch, dispatcherMove, dispatcherWait, orchestratorOut, refusedWindow, type DispatcherAccount, type TokenSwitchDeps } from './tokenSwitch.ts';
+import { TokenSwitch, endedTurn, dispatcherMove, dispatcherWait, orchestratorOut, refusedWindow, type DispatcherAccount, type TokenSwitchDeps } from './tokenSwitch.ts';
 import type { Config } from './config.ts';
 import type { PlanUsage, SessionInfo, UserInfo } from '../shared/types.ts';
 
@@ -879,4 +879,21 @@ test("w11685: a turn that ended well and only quotes Claude's refusal marks noth
   assert.equal(w.usage.refusedOf(key(B1)), undefined);
   w.sw.turnEnded(worker('w-a', key(B1), { lastResult: line, lastResultOk: false }));
   assert.ok(w.usage.refusedOf(key(B1)));
+});
+
+test("w11685: another person's run that starts just after a refusal is neither marked nor given the refused run", (t) => {
+  const w = world(t);
+  const ann = { userId: 'ann', displayName: 'Ann' };
+  const bo = { userId: 'bo', displayName: 'Bo' };
+  const line = 'Your organization has disabled Claude subscription access for Claude Code';
+  // Bo's run took the session, on Bo's account, before the turn's end was read; the last result is still that of Ann's.
+  const now = { ...worker('st-1', key(B2)), kind: 'standing' as const, standingId: 'a1', status: 'running' as const, requestedBy: bo, lastResult: line, lastResultOk: false };
+  w.add(now);
+  const ended = endedTurn({ account: key(B1), requestedBy: ann }, now);
+  assert.deepEqual([ended.account, ended.requestedBy, ended.status], [key(B1), ann, 'idle']);
+  w.sw.turnEnded(ended);
+  assert.ok(w.usage.refusedOf(key(B1)));
+  assert.equal(w.usage.refusedOf(key(B2)), undefined);
+  assert.equal(now.requestedBy, bo, "the session's own record is untouched");
+  assert.equal(endedTurn({ account: key(B1), requestedBy: bo }, now).status, 'running', 'the same person: the run goes on');
 });

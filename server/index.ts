@@ -122,7 +122,7 @@ import { portalGitAccess } from './portalGit.ts';
 import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
 import { ModelSwitches } from './modelSwitch.ts';
 import { agentsOnLine, autoWorkerModel } from './workerModel.ts';
-import { TokenSwitch, dispatcherMove, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
+import { TokenSwitch, endedTurn, dispatcherMove, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
 import { poolWords } from '../shared/poolChoices.ts';
 import { isSpecialPool, accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
 import { dataSizes } from './dataSizes.ts';
@@ -6893,10 +6893,10 @@ if (!isDryRun) {
   sessions.events.on('rateLimit', (s: { info: SessionInfo }, info: RateLimitInfo) => tokenSwitch.rateLimit(s.info, info));
   // A machine's session reports its last result beside the turn's end: read it a moment later, from the store.
   sessions.events.on('turnEnd', (s: { info: SessionInfo }) => {
-    const id = s.info.id;
+    const { id, account, requestedBy } = s.info;
     setTimeout(() => {
       const info = store.sessions.get(id);
-      if (info) tokenSwitch.turnEnded(info);
+      if (info) tokenSwitch.turnEnded(endedTurn({ account, requestedBy }, info));
     }, 3_000).unref();
   });
   bus.on('event', (e: ServerEvent) => {

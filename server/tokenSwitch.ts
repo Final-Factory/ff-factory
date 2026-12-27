@@ -233,6 +233,16 @@ export function dispatcherWait(c: DispatcherAccount, tokens: readonly { label: s
 
 const hhmm = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + 'Z';
 
+/**
+ * w11685: a session as its turn ended, read a moment later (`now`, which has the turn's result): on the account and for the person
+ * it had `then`. Another person's run on the same standing agent may have started since: read as theirs, their healthy account was
+ * marked refused, or the refused run was billed to them. That run is not this turn going on, so the turn reads as over.
+ */
+export function endedTurn(then: Pick<SessionInfo, 'account' | 'requestedBy'>, now: SessionInfo): SessionInfo {
+  const other = now.kind === 'standing' && then.requestedBy?.userId !== now.requestedBy?.userId;
+  return { ...now, account: then.account, requestedBy: then.requestedBy, ...(other && MID_TURN.has(now.status) ? { status: 'idle' as const } : {}) };
+}
+
 export class TokenSwitch {
   private readonly d: TokenSwitchDeps;
   private readonly now: () => number;
