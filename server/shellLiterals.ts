@@ -9,6 +9,9 @@
  * the command's start to the call is plain assignments and a few simple commands, in the grammar below, one after another.
  * The first thing outside it (a backslash, `$(`, `${x:=y}`, `#`, `&`, a bracket, `if`, `printf`, `eval`) ends the reading, and
  * the guard refuses the variables from there on as before. Bash and zsh (the Bash tool on a Mac) read this grammar the same.
+ *
+ * One bracket is read (w11666): `( gh api "repos/$R/x" )`, a single `gh api` read alone in a subshell, which may end in `&`. It
+ * starts with the values set before it and can change none of the shell's own, so the reading goes on after it.
  */
 
 /** `$NAME` or `${NAME}`. zsh reads `$H[1]` and `$H:h` as more than the name, and `$Hé` as another name. */
@@ -20,11 +23,16 @@ const CHAR = String.raw`[\w./:@%+,=-]`;
 /** One statement: words, `>` redirections and a line carried on by a backslash after a blank. */
 const STATEMENT = new RegExp(String.raw`(?:${SINGLE}|${DOUBLE}|${VAR}|\d?>>?(?:&\d)?|${CHAR}|[ \t]|(?<=[ \t])\\\n)+`, 'y');
 const SEPARATOR = /(?:;(?!;)|&&|\|\|?(?!&)|\n|$)/y;
+/** What may follow a subshell: a separator, or the `&` that runs it beside the rest (not `&>`, nor zsh's `&|` and `&!`). */
+const AFTER_SUBSHELL = /[ \t]*(?:;(?![;&|])|&&|\|\|?(?!&)|&(?![&>|!])|\n|$)/y;
 const ASSIGNMENT = new RegExp(String.raw`([A-Za-z_]\w*)=((?:${SINGLE}|${DOUBLE}|${VAR}|${CHAR})*)(?:[ \t]+|$)`, 'y');
 const EXPANDED = new RegExp(`${SINGLE}|${DOUBLE}|${VAR}`, 'g');
 
 /** The calls whose variables are filled in. */
 const CALL = /^gh[ \t]+(?:api|pr[ \t]+edit)(?=[ \t])/;
+/** The one call read in a subshell: `gh api` with no flag that writes. */
+const API_CALL = /^gh[ \t]+api(?=[ \t])/;
+const WRITE_FLAG = /(?:^|[\s'"])(?:-(?!-)\S*[xf]|--(?:method|field|raw-field|input))/i;
 /** Commands that may stand before the call: in the grammar above none can set a shell variable. */
 const HARMLESS = /^(?:cd|gh|git|ff-pr|echo|cat|head|tail|grep|jq|ls|wc|date|sleep|mkdir|true|false)(?=[ \t]|$)/;
 const PLAIN_SET = /^set[ \t]+[-+][eux]+(?:o[ \t]+pipefail)?$/;
@@ -76,15 +84,30 @@ export function withLiteralVars(command: string): string {
   let sure = true; // the statement before, joined by `&&`, cannot have failed
   for (let i = 0; i < s.length; ) {
     while (/[ \t\n]/.test(s[i] ?? '')) i++;
+    const open = s[i] === '(';
+    if (open) do i++; while (/[ \t]/.test(s[i] ?? ''));
     STATEMENT.lastIndex = i;
     const m = STATEMENT.exec(s);
     if (!m) break;
     const end = i + m[0].length;
+    const text = m[0].trimEnd();
+    if (open) {
+      const call = filled(m[0], known);
+      if (s[end] !== ')' || !API_CALL.test(text) || WRITE_FLAG.test(call)) break;
+      AFTER_SUBSHELL.lastIndex = end + 1;
+      const next = AFTER_SUBSHELL.exec(s);
+      if (!next) break;
+      out += s.slice(at, i) + call;
+      at = end;
+      sure = false;
+      before = next[0].trim() || next[0].slice(-1);
+      i = end + 1 + next[0].length;
+      continue;
+    }
     SEPARATOR.lastIndex = end;
     const sep = SEPARATOR.exec(s);
     if (!sep) break;
     const after = sep[0];
-    const text = m[0].trimEnd();
     const set = assignments(text);
     if (set) {
       if (set.some((a) => SPECIAL.test(a.name))) break;
