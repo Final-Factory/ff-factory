@@ -195,7 +195,7 @@ portal_logs {source: "cell_agents", project: "final-factory"}                   
 ```
 
 `cell_agents` lists each live agent's id, role, person, and the account it runs on (name, last four characters, owner)
-with whether that account is refused or used up. Only this worker and a hub owner's own orchestrator may read the two;
+with whether that account is refused or used up, after a first line with the project's card review mode (w11569). Only this worker and a hub owner's own orchestrator may read the two;
 every other session is refused. Secrets are masked as in every `portal_logs` source, and no token is ever sent. The rest
 (the states, the caller check, an older cell) is in
 [portal-logs.md](portal-logs.md#cell-and-cell_agents-one-project-cells-log-and-accounts-w11695). `fffctl cell logs ID` still works, and
