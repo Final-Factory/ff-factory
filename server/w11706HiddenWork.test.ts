@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runCleanup } from './cleanup.ts';
 import { A, place, there, g, repo, age, commit } from './test/closedTemp.fixtures.ts';
-import { put, ign, survives } from './test/hiddenWork.fixtures.ts';
-survives([
+import { put, ign, survives, type HiddenCase } from './test/hiddenWork.fixtures.ts';
+const CASES: HiddenCase[] = [
   ['tag-only commit', (w) => { g(w, 'checkout', '-q', '--detach'); commit(w); g(w, 'tag', 'keep'); g(w, 'checkout', '-q', 'main'); return 'clone/.git/refs/tags/keep'; }],
   ['own ref commit', (w) => { g(w, 'checkout', '-q', '--detach'); commit(w); g(w, 'update-ref', 'refs/mine/x', 'HEAD'); g(w, 'checkout', '-q', 'main'); return 'clone/.git/refs/mine/x'; }],
   ['git note', (w) => { g(w, 'notes', 'add', '-m', 'finding'); return 'clone/.git/refs/notes/commits'; }],
@@ -24,7 +24,8 @@ survives([
   ['scratchpad file', (_w, d) => { put(path.join(d, 'claude-1000/-p/sess/scratchpad/n.md')); return 'claude-1000/-p/sess/scratchpad/n.md'; }],
   ['file named (unreadable)', (_w, d) => { put(path.join(d, 'note (unreadable)')); return 'note (unreadable)'; }],
   ['repo without commits, ignored', (_w, d) => { const r = path.join(d, 'r'); fs.mkdirSync(r); g(r, 'init', '-q'); ign(r, 'o'); put(path.join(r, 'o')); return 'r/o'; }],
-]);
+];
+for (const [name, make] of CASES) test(`W: ${name}`, survives(make));
 test('control: clean clone goes', async (t) => {
   const p = place(t); const dir = p.folder(A); repo(p, dir); age(dir); p.pass(60);
   await runCleanup((await p.plan()).items, p.i.cleanupGuard(), p.i.cleanupBusyNow());
