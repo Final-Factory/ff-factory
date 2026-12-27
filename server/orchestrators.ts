@@ -1060,6 +1060,8 @@ const wordCount = (quoted: string) => quoted.replace(/^["'\s]+|["'\s.,;!]+$/g, '
 const OLDER_WORDS_DAYS = 30;
 /** w11585: how many characters of verified routed messages' words a chat keeps, the newest first; their age is what ends them. */
 const ROUTED_WORDS_CHARS = 400_000;
+/** w11674: how long the hub, which polls every 5 seconds, may be silent before a refusal says it is not reaching this project. */
+const HUB_QUIET_MS = 60_000;
 
 /** w10866: Orchestrators.trunkFixFacts. */
 interface TrunkFixFacts {
@@ -4097,11 +4099,12 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       // Filed again in the person's own turn: they asked for it themselves now, which the destructive tools need.
       const confirmed = human && !repeat.humanAsked;
       if (confirmed) this.markAsked(repeat, mine);
+      const wordsLine = human || repeat.humanAsked ? '' : this.markPortalAsk(chat, owner, repeat, input.words, mine.hint);
       if (human) this.takeOver(repeat, owner, `${owner.displayName} filed it again`);
       this.store.putWork(repeat);
       if (confirmed) this.gatherForDispatcher(owner, updateNotice(repeat, owner, 'asked for it again in their own words'));
       this.lastFiled = repeat.id;
-      return `Already filed as ${repeat.id} (${repeat.status}); the new text is in its log. To change what it asks for, use update_work with a note${cloneMachine ? ` (and main_clone: "${cloneMachine}" for the main-clone grant)` : ''}.`;
+      return `Already filed as ${repeat.id} (${repeat.status}); the new text is in its log. To change what it asks for, use update_work with a note${cloneMachine ? ` (and main_clone: "${cloneMachine}" for the main-clone grant)` : ''}.${wordsLine}`;
     }
     // w7316: something its person decided against, held until their own words ask for it (override_decline); anyone else's, noted.
     const relatedIn = (input.related_ids ?? []).map((x) => String(x).trim()).filter(Boolean);
@@ -4178,6 +4181,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       log: [],
     };
     w.overlaps = findOverlaps({ keys: w.keys, title: w.title }, this.pool(id));
+    const wordsLine = human ? '' : this.markPortalAsk(chat, owner, w, input.words, mine.hint);
     if (mineDeclined.length) this.stamp(w, `filed although ${owner.displayName} declined it before (${mineDeclined.map((m) => m.d.id).join(', ')}): override_decline "${clip(override, 300)}" (w7316)`);
     if (failure && priority !== (input.priority ?? 'normal')) this.stamp(w, failureLine(failure, input.priority ?? 'normal'));
     this.stamp(w, `filed by ${owner.displayName}${w.humanAsked ? '' : ' (not in a turn of theirs)'}; needs ${placed.needs === 'agent' ? 'an agent slot only (no editor, no game sandbox)' : 'a game sandbox'} (${placed.how})${w.ledgerRead ? '; its workers may read the ledger' : ''}${w.spendRead ? '; its workers may export the spend record' : ''}${w.report ? `; its result is a report (${w.report.kind}${w.report.asked === false ? ', not asked by a person: a worker note' : ''})` : ''}${cloneMachine ? `; its workers may work in ${cloneMachine}'s main clone` : ''}`);
@@ -4189,7 +4193,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const urgent = failure && priority !== (input.priority ?? 'normal') ? ` Filed urgent: it is a ${failure.kind} (${failure.why}); desyncs, crashes and hangs are urgent (w4810). Lower it with update_work only if it is not one.` : '';
     const relayed = !human && (chat.turnFrom ?? chat.lastFrom) === 'human' ? ` Filed as not ${owner.displayName}'s own ask${mine.hint} (w5507): the tools that need their ask refuse it until update_work with their words.` : '';
     this.lastFiled = id;
-    return `${relayed ? relayed.trim() + ' ' : ''}Filed ${id} with the dispatcher${w.report ? (w.report.asked === false ? `; marked ${w.report.kind}, but not asked by a person: a worker note, no report for people and no DONE gate (w5223; mark it from a turn of their own words)` : `; its result is a report (${w.report.kind}), which its worker files with file_report`) : ''}.${overlap} You get a [dispatch] message with its decision.${urgent}`;
+    return `${relayed ? relayed.trim() + ' ' : ''}Filed ${id} with the dispatcher${w.report ? (w.report.asked === false ? `; marked ${w.report.kind}, but not asked by a person: a worker note, no report for people and no DONE gate (w5223; mark it from a turn of their own words)` : `; its result is a report (${w.report.kind}), which its worker files with file_report`) : ''}.${overlap} You get a [dispatch] message with its decision.${urgent}${relayed && !w.portalAsk ? '' : wordsLine}`;
   }
 
   /**
@@ -4743,6 +4747,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     // What the person asks now is what the dispatcher acts on: it counts as theirs only when said in their own turn, and
     // in a turn a relayed message joined only with their words quoted (w5507).
     const mine = this.turnOwnWords(chat, input.words);
+    const theirs = mine.own;
     const what: string[] = [];
     // w11569: their words answer the question they are about, and only when they came after its person had it. A click says so
     // itself, and its answer or an earlier message's words are the answer, never this note's account of them. A note that
@@ -4781,6 +4786,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (mine.own) to.spent?.();
     }
     this.markAsked(w, mine);
+    // w11674: a hold's words are its own ask (holdAsked).
+    const wordsLine = theirs || input.hold ? '' : this.markPortalAsk(chat, owner, w, input.words, mine.hint);
     if (needsLine) what.push(needsLine);
     // w6931: a note of its person's that says it needs a game sandbox ("re-mark it needs game", lothsahn on w5403) marks it so.
     else if (note && needsOf(w) === 'agent' && noteAsksGame(note) && isFor(w, owner.userId)) what.push(this.setNeeds(w, 'game', owner.displayName, `their note: ${note}`));
@@ -4906,7 +4913,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       const hint = input.close === 'cancelled' && live.length ? ` Its workers ${live.join(', ')} are still working: stop or redirect them.` : '';
       this.gatherForDispatcher(owner, updateNotice(w, owner, `${what.join('; ')}.${hint}`));
     }
-    return `${readLine ? `${readLine} ` : ''}${subjectLine ? `${subjectLine} ` : ''}${w.id} is ${w.status}: ${what.join('; ')}.`;
+    return `${readLine ? `${readLine} ` : ''}${subjectLine ? `${subjectLine} ` : ''}${w.id} is ${w.status}: ${what.join('; ')}.${wordsLine}`;
   }
 
   // ---------------------------------------------------------------- replies and reactions (w866)
@@ -5567,6 +5574,47 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     w.humanAsked = mine.own;
     if (mine.own && mine.earlier) w.askedFromRecord = true;
     else delete w.askedFromRecord;
+    delete w.portalAsk;
+  }
+
+  /** w11674: when the hub last called this project (epoch ms); set by index.ts on a project's own portal only. */
+  hubHeardAt?: () => number;
+
+  /**
+   * w11674: `quoted` in the words `owner` wrote in All projects that the hub signed and routed here, or why it does not count.
+   * The hub looked it up in their own messages there (wroteWordsAt); what an agent says they wrote carries no signature.
+   */
+  private portalAskOf(chat: SessionHandle, owner: Requester, quoted: string): { words: string; at: string } | { why: string } {
+    const n = owner.displayName;
+    if (wordCount(quoted) < DECISION_WORDS_MIN) return { why: `a quote from All projects needs at least ${DECISION_WORDS_MIN} words` };
+    const since = this.wordsSince();
+    const time = (r: { at: string; wrote?: string }) => r.wrote ?? r.at;
+    const kept = (chat.info.routedWords ?? []).filter((r) => same(r.userId, owner.userId));
+    const found = kept.filter((r) => inPersonWords(quoted, [r.words]));
+    const live = found.find((r) => Date.parse(time(r)) >= since);
+    if (live) return { words: clip(quoted, 300), at: time(live) };
+    if (found.length) return { why: `it is ${tooOld(n, time(found.at(-1)!))}` };
+    const heard = this.hubHeardAt?.();
+    const quiet = heard !== undefined && this.now().getTime() - heard > HUB_QUIET_MS ? ` The main portal has not reached this project since ${new Date(heard).toISOString().slice(0, 16).replace('T', ' ')} UTC, so their words there cannot be checked now.` : '';
+    return { why: `it is in none of the words from All projects that the main portal verified as ${n}'s and routed here in the last ${DECISION_WORDS_HOURS} hours (altered, someone else's, an agent's, or not routed with route_to_project person_words as one verbatim quote).${quiet}` };
+  }
+
+  /**
+   * w11674: records on `w` that its person's words from All projects ask for it, when `quoted` is in verified ones, and
+   * answers the line that tells the caller what the words did; '' without words. Never sets humanAsked.
+   */
+  private markPortalAsk(chat: SessionHandle, owner: Requester, w: WorkItem, quoted: string | undefined, hint: string): string {
+    delete w.portalAsk;
+    const q = quoted?.trim();
+    if (!q) return '';
+    // An All projects chat is the main portal's own: turnOwnWords searched it already.
+    const r = chat.info.portal ? undefined : isFor(w, owner.userId) ? this.portalAskOf(chat, owner, q) : { why: `${w.id} is not ${owner.displayName}'s request` };
+    if (r && 'words' in r) {
+      w.portalAsk = { at: r.at, words: r.words, by: owner.displayName };
+      this.stamp(w, `${owner.displayName}'s verified words from All projects of ${r.at.slice(0, 16).replace('T', ' ')} UTC: "${r.words}" (w11674)`);
+      return ` The words are ${owner.displayName}'s own from All projects (verified): the dispatcher may change a computer's settings with add_machine for ${w.id}, and nothing else rests on them.`;
+    }
+    return ` The words do not count as ${owner.displayName}'s ask${hint}.${r ? ` Nor as their words from All projects: ${r.why}` : ''}`;
   }
 
   /**
@@ -5643,14 +5691,15 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
 
   /**
    * w9008, w11585: a message routed from person `me`'s All projects chat, to their own orchestrator here. `verified`: the
-   * hub's signature shows they wrote `personWords` there (routeWordsVerified); only then are the words kept as theirs.
+   * hub's signature shows they wrote `personWords` there in that turn (routeWordsVerified). `wrote`: when they wrote them, by
+   * the hub's signature (routeWordsWrote, w11674). Only with one of the two are the words kept as theirs.
    */
-  deliverRouted(me: Requester, a: { id: string; message: string; personWords?: string }, verified: boolean): SessionHandle {
+  deliverRouted(me: Requester, a: { id: string; message: string; personWords?: string }, verified: boolean, wrote?: number): SessionHandle {
     const mine = this.personalFor(me, false);
-    this.sessions.send(mine.info.id, routeLine({ id: a.id, message: a.message, personWords: a.personWords, displayName: me.displayName, personWordsVerified: verified }), 'system', undefined, { requestedBy: me });
-    if (verified && a.personWords?.trim()) {
+    this.sessions.send(mine.info.id, routeLine({ id: a.id, message: a.message, personWords: a.personWords, displayName: me.displayName, personWordsVerified: verified, ...(wrote ? { wroteAt: new Date(wrote).toISOString() } : {}) }), 'system', undefined, { requestedBy: me });
+    if ((verified || wrote) && a.personWords?.trim()) {
       const kept = this.routedWordsOf(mine).filter((r) => r.id !== a.id);
-      const all = [...kept, { id: a.id, at: this.now().toISOString(), userId: me.userId, words: a.personWords }];
+      const all = [...kept, { id: a.id, at: this.now().toISOString(), userId: me.userId, words: a.personWords, ...(wrote ? { wrote: new Date(wrote).toISOString() } : {}), ...(verified ? {} : { earlier: true }) }];
       let chars = 0;
       const from = all.findLastIndex((r) => (chars += r.words.length) > ROUTED_WORDS_CHARS);
       mine.info.routedWords = all.slice(from + 1);
@@ -5667,10 +5716,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
 
   /**
    * w11585: whether `quoted` is in words `owner` wrote in All projects, by the hub's signature. Read by machine holds alone:
-   * every other gate still takes only their messages in this chat (turnOwnWords).
+   * every other gate still takes only their messages in this chat (turnOwnWords), but for a computer's settings (portalAskOf).
    */
   private routedPersonWords(chat: SessionHandle, owner: Requester, quoted: string): boolean {
-    return wordCount(quoted) >= DECISION_WORDS_MIN && this.routedWordsOf(chat).some((r) => same(r.userId, owner.userId) && inPersonWords(quoted, [r.words]));
+    return wordCount(quoted) >= DECISION_WORDS_MIN && this.routedWordsOf(chat).some((r) => !r.earlier && same(r.userId, owner.userId) && inPersonWords(quoted, [r.words]));
   }
 
   /** Whether a message routed from All projects opened this turn. */
@@ -5690,6 +5739,16 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!chat) return 'no such chat';
     const r = this.turnOwnWords(chat, quoted, o);
     return r.own ? undefined : r.hint.replace(/^; /, '');
+  }
+
+  /**
+   * w11674: when the person wrote `quoted` (epoch ms): the newest message of their own in this chat in the last
+   * DECISION_WORDS_HOURS that holds it verbatim, with at least DECISION_WORDS_MIN words of it; else undefined.
+   */
+  wroteWordsAt(chatId: string, quoted: string): number | undefined {
+    const chat = this.sessions.sessions.get(chatId);
+    const at = chat && quoted.trim() ? this.earlierPersonWords(chat, quoted.trim())?.at : undefined;
+    return at ? Date.parse(at) : undefined;
   }
 
   /**
@@ -13798,7 +13857,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.status = 'new';
     w.flag = undefined;
     w.question = undefined;
-    w.humanAsked = false;
+    this.markAsked(w, { own: false });
     this.stamp(w, `${person.displayName} answered on FFBox: ${what.join('; ')} (not in a turn of theirs)`);
     this.takeOver(w, person, `${person.displayName} answered the question on FFBox`);
     this.store.putWork(w);

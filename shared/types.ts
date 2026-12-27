@@ -337,7 +337,17 @@ export interface SessionInfo {
    */
   displayDigest?: string[];
   /** w11585: words this chat's person wrote in All projects, routed here with the hub's signed proof (Orchestrators.deliverRouted). */
-  routedWords?: { id: string; at: string; userId: string; words: string }[];
+  routedWords?: {
+    id: string;
+    /** When they arrived. */
+    at: string;
+    userId: string;
+    words: string;
+    /** w11674: when the person wrote them, by the hub's signature. */
+    wrote?: string;
+    /** w11674: the hub signed only when they were written, not that it was the turn that routed them: no hold rests on them. */
+    earlier?: boolean;
+  }[];
   /** w9224: how many older displayDigest lines were dropped after hitting MAX_DISPLAY_DIGEST. */
   displayDigestOmitted?: number;
   /**
@@ -3014,6 +3024,11 @@ export interface WorkItem {
    * dispatcher's destructive tools (DESTRUCTIVE_TOOLS, server/belts.ts) still need their words in a turn of their own.
    */
   askedFromRecord?: boolean;
+  /**
+   * w11674: not humanAsked, but its person's own words from All projects ask for it, by the hub's signature. It opens
+   * add_machine for a computer's settings (Agents.userAskedProblem) and nothing else; every later change of the ask clears it.
+   */
+  portalAsk?: { at: string; words: string; by: string };
   status: WorkStatus;
   createdAt: string;
   updatedAt: string;

@@ -215,7 +215,7 @@ import { movedChatNotice } from '../shared/movedChat.ts';
 import { checkMasterReplyBody, masterFollowUpTo, masterReplySeq, masterReplyTo } from '../shared/masterMessage.ts';
 import { accessView } from '../shared/portalAccess.ts';
 import { ProjectAsks } from './projectAsk.ts';
-import { ProjectRoutes, routeWordsVerified } from './projectRoute.ts';
+import { ProjectRoutes, routeWordsVerified, routeWordsWrote, signWrote } from './projectRoute.ts';
 import { MasterInbox, MasterOutbox, signPersonWordsProof, verifyPersonWordsProof } from './masterMessage.ts';
 import { REFUSED_HEADER, type ToDaemon } from './machineProtocol.ts';
 import { checkCellLogins, importCellLogins, loginImportLine, type LoginImport } from './cellLogins.ts';
@@ -4941,7 +4941,8 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           const me = auth.userInfo(b.person);
           if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
           const verified = routeWordsVerified(readCellModeSecret(cfg.cellMode?.secretFile), cfg.cellMode?.project, b);
-          const mine = agents.orchestrators.deliverRouted(me, b, verified);
+          const wrote = routeWordsWrote(readCellModeSecret(cfg.cellMode?.secretFile), cfg.cellMode?.project, b);
+          const mine = agents.orchestrators.deliverRouted(me, b, verified, wrote);
           console.log(`w9008: routed ${b.id} from ${me.userId}'s master orchestrator at the hub, to their orchestrator ${mine.info.id}`);
           return { status: 200, body: { ok: true } };
         },
@@ -6254,10 +6255,17 @@ if (cellProxy) {
         return undefined;
       }
     },
+    signWrote: (project, a) => {
+      try {
+        return signWrote(cellSecret(secretsDirOf(configPath()), project), { project, ...a });
+      } catch {
+        return undefined;
+      }
+    },
     localRoute: (a) => {
       const me = auth.userInfo(a.person);
       if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
-      agents.orchestrators.deliverRouted(me, a, !!a.personWordsVerified);
+      agents.orchestrators.deliverRouted(me, a, !!a.personWordsVerified, a.wrote);
       return { status: 200, body: { ok: true } };
     },
     localReply: (a) => {
@@ -6382,6 +6390,7 @@ if (cellProxy) {
 }
 if (masterOutbox) {
   agents.messageMaster = (a) => masterOutbox.enqueue(a);
+  agents.orchestrators.hubHeardAt = () => masterOutbox.hubHeardAt;
   agents.orchestrators.onPersonWrote = (sid) => masterOutbox.personWrote(sid);
 }
 // w7474: ownerDeviceApproval set to "enforce" (set_app_config) ends the owner sessions enforce would not have let in.

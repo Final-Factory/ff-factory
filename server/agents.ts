@@ -361,6 +361,22 @@ function settingsKinds(b: Record<string, unknown>): PrefKind[] {
   ];
 }
 
+/**
+ * w11674: what add_machine may change for a request that rests on its person's verified words from All projects: limits and
+ * switches of a computer that is set up already. Never a folder, an address, a protected path, an install or a redeploy.
+ */
+const PORTAL_ASK_IDS = ['id', 'work_id', 'user_asked'];
+const PORTAL_ASK_SETTINGS: ReadonlySet<string> = new Set([
+  ...PORTAL_ASK_IDS,
+  'max_sandboxes',
+  'max_agents_per_sandbox',
+  'max_unity',
+  'agent_limit',
+  'disk_warn_gb',
+  'disk_critical_gb',
+  'steady_ffu',
+  'unity_below_normal',
+]);
 const OWN_WORDS = z
   .string()
   .max(500)
@@ -937,6 +953,8 @@ export class Agents {
     message: string;
     personWords?: string;
     verifiedPersonWords?: boolean;
+    /** w11674: when they wrote personWords, in a message of theirs in that chat (Orchestrators.wroteWordsAt). */
+    wordsWrote?: number;
   }) => Promise<string>;
   /**
    * w10694: message_master, direct messaging from a person's project-cell (or built-in hub project) orchestrator to
@@ -13360,8 +13378,17 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       } else if (w.holdAsk.action === 'hold' ? this.holdAskState(w.holdAsk) !== 'except' : !(drain && drain.at > w.holdAsk.at)) return undefined;
     }
     const n = w.requestedBy.displayName;
+    // w11674: their words from All projects, by the hub's signature, open a computer's settings and nothing else.
+    if (!w.humanAsked && w.portalAsk && tool === 'add_machine') {
+      const m = typeof args?.id === 'string' ? this.store.machines.get(placeId(args.id)) : undefined;
+      if (!m?.root) return `${w.id}'s ask rests on ${n}'s words from All projects, which open add_machine only to change settings of a computer with a worker install, and ${String(args?.id ?? 'none')} is not one. What passes: ${n} asks for it in this project's own chat`;
+      const over = Object.keys(args!).filter((k) => args![k] !== undefined && !PORTAL_ASK_SETTINGS.has(k));
+      if (over.length) return `${w.id}'s ask rests on ${n}'s words from All projects, which open only these add_machine settings: ${[...PORTAL_ASK_SETTINGS].filter((k) => !PORTAL_ASK_IDS.includes(k)).join(', ')}. Not ${over.join(', ')}: for that ${n} asks in this project's own chat`;
+      return undefined;
+    }
     // w5896: what would pass, said exactly.
-    if (!w.humanAsked) return `${w.id} was last filed or changed outside a turn of ${n}'s, so ${tool} cannot run for it. What passes: ${n}'s orchestrator changes it with update_work in a turn ${n} started, or with ${n}'s own words that decided it quoted verbatim in update_work's \`words\` (from a message of theirs in the last ${DECISION_WORDS_HOURS} hours, at least ${DECISION_WORDS_MIN} words); else ask them (decide_work ask)`;
+    const fromPortal = !this.cfg.cellMode ? '' : tool === 'add_machine' ? `, or, for a computer's settings, from words of theirs in All projects that the main portal verified and routed here (route_to_project person_words)` : `; words from All projects do not count for ${tool}`;
+    if (!w.humanAsked) return `${w.id} was last filed or changed outside a turn of ${n}'s, so ${tool} cannot run for it. What passes: ${n}'s orchestrator changes it with update_work in a turn ${n} started, or with ${n}'s own words that decided it quoted verbatim in update_work's \`words\` (from a message of theirs in their chat with that orchestrator in the last ${DECISION_WORDS_HOURS} hours, one verbatim quote of at least ${DECISION_WORDS_MIN} words${fromPortal}); else ask them (decide_work ask)`;
     if (w.askedFromRecord && DESTRUCTIVE_TOOLS.has(tool)) return `${tool} deletes or removes, so it runs only for a request ${n} asked for in a turn of their own, and ${w.id}'s ask rests on an earlier message of theirs quoted later (w5896). What passes: ${n}'s orchestrator changes it with update_work in a turn ${n} started with a message of their own; else ask them (decide_work ask)`;
     return undefined;
   }
@@ -13626,7 +13653,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         {
           project: z.string().min(2).max(64).describe("The target project id or name, e.g. \"final-factory\" or \"wingman\" (portal_action GET /api/projects lists your person's projects)."),
           message: z.string().min(1).max(6000).describe('The self-contained instruction or part of the message for that project orchestrator to act on.'),
-          person_words: z.string().max(4000).optional().describe("Optional verbatim excerpt of your person's own words from this chat (important when relaying approvals or exact requirements)."),
+          person_words: z.string().max(4000).optional().describe("Optional: your person's own words from this chat, as ONE verbatim quote of ONE message of theirs (at least 4 words, from the last 72 hours); never two messages joined, never edited. FF Factory checks them; the answer says when they did not verify. A project's gate that needs their words (a machine hold, a computer's settings) takes only verified ones: route once per quote."),
         },
         wrap(async (a) => {
           const c = chat();
@@ -13642,6 +13669,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             message: a.message,
             personWords: a.person_words,
             verifiedPersonWords: a.person_words?.trim() ? o.verifyHumanWords(c.info.id, a.person_words) : false,
+            wordsWrote: a.person_words?.trim() ? o.wroteWordsAt(c.info.id, a.person_words) : undefined,
           });
         }),
       ),
