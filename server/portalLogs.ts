@@ -82,6 +82,8 @@ export const LOG_SOURCES: Record<string, SourceDef> = {
   // w1420: the Funnel outages of 2026-10-13..17 could not be traced because only a person could read this journal.
   tailscaled: { kind: 'journal', units: ['tailscaled.service'], what: "the portal VM's Tailscale daemon (tailscaled.service): its control connection (PollNetMap, dial plan), link changes, DERP, Funnel hand-offs (peerapi, ingress) and the packet filter's Drop lines" },
   // w9538: H4 cut-over migration service journal, so any worker or ops-worker can diagnose backup or split failures.
+  // w11642: its `github login: base: fetch` line is the one that shows GitHub taking the vault's token (docs/vault.md 13.10).
+  base_refresh: { kind: 'journal', units: ['fff-base-refresh.service'], what: "the refresh of the base clone the orchestrators read, every 15 minutes (fff-base-refresh.service): the commit it moved to, and which GitHub login its fetch used" },
   migrate_h4: { kind: 'journal', units: ['fff-migrate-h4.service'], what: 'the H4 migration service (fff-migrate-h4.service): off-VM backup, split, verification and rollback' },
   // w11542: the kernel's lines are parsed (server/cellOom.ts) and nothing else of them is shown, so any
   // session may read it. A cell's own journal is `cell` below, behind a caller check.

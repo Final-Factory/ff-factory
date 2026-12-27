@@ -564,7 +564,7 @@ export const onlyHere = (l: Leftovers) => l.files.filter((f) => f.held === 'only
 const archiveName = (seen: string) => `beast-move-${seen}`;
 
 /** Removes the stage and nothing else, after it archived what is only there when `archive` says so; the reasons it does not are the error. */
-export async function removeLeftovers(root: string, o: { seen: string; lose?: number; archive?: number; by?: string }): Promise<{ stage: string; files: number; freedBytes: number; archived?: string }> {
+export async function removeLeftovers(root: string, o: { seen: string; lose?: number; archive?: number; by?: string }): Promise<{ stage: string; files: number; freedBytes: number; archived?: string; removed: StageFile[] }> {
   const l = await compareLeftovers(root);
   if (!l) throw new Error('there is no migrate/stage: nothing to remove');
   if (l.problems.length) throw new Error(`nothing was removed: ${l.problems.join('; ')}`);
@@ -593,7 +593,7 @@ export async function removeLeftovers(root: string, o: { seen: string; lose?: nu
   fs.rmSync(l.stage, { recursive: true }); // removes a link itself, never what it points at
   if (lstat(l.stage)) throw new Error('the stage is still there');
   if (beside() !== siblings) throw new Error('the stage is removed, and what is beside it changed meanwhile: look at the migrate folder');
-  return { stage: l.stage, files: l.files.length, freedBytes: free() - before, archived };
+  return { stage: l.stage, files: l.files.length, freedBytes: free() - before, archived, removed: l.files };
 }
 
 // ---------------------------------------------------------------- the command
@@ -607,6 +607,14 @@ const span = (l: StageFile[]) => {
 };
 const SHOWN = 60;
 const WHY_CHARS = 600;
+const NAMED = 5;
+
+/** A few of what a removal took, the largest first. */
+function largest(files: StageFile[]): string[] {
+  const out = [...files].sort((a, b) => b.bytes - a.bytes).slice(0, NAMED).map((f) => `  ${f.rel} (${size(f.bytes)})`);
+  if (files.length > NAMED) out.push(`  and ${files.length - NAMED} more`);
+  return out.map(redactSecrets);
+}
 
 export function describe(l: Leftovers, all = false): string[] {
   const out = [`${l.stage}: ${l.files.length} files, ${sum(l.files)}, ${size(l.diskBytes)} on the disk${l.files.length ? `, ${span(l.files)}` : ''}`, '', 'By folder:'];
@@ -650,6 +658,7 @@ async function main(argv: string[]) {
   const r = await removeLeftovers(root, { seen: m[2], by: m[1], ...(m[3] === 'archive' ? { archive: Number(m[4]) } : { lose: Number(m[4] ?? 0) }) });
   if (r.archived) console.log(`Archived ${m[4]} files that were only there, or may be, in ${r.archived}, each compared with its original.`);
   console.log(`Removed ${r.stage}: ${r.files} files, by ${m[1]}. The disk has ${size(r.freedBytes)} more free.`);
+  for (const line of largest(r.removed)) console.log(line);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {
