@@ -66,7 +66,8 @@ const api = http.createServer((req, res) => {
     }
     if (!ours) return sse(res, [{ type: 'text', text: 'ok' }], 'end_turn');
     if (slow) return; // never answered: the interrupt or the portal's stop ends it
-    const last = (b.messages ?? []).at(-1);
+    // Not a system note Claude Code adds after the prompt ("Is a git repository: false (was true)", w11649).
+    const last = (b.messages ?? []).filter((m) => m.role !== 'system').at(-1);
     const lastText = JSON.stringify(last?.content ?? '');
     if (lastText.includes('ci-step-resume')) return sse(res, [{ type: 'text', text: 'ci-resumed' }], 'end_turn');
     if (lastText.includes('ci-pong')) return sse(res, [{ type: 'tool_use', name: 'Write', input: { file_path: note, content: 'written by the CI agent turn (w5651)\n' } }], 'tool_use');
