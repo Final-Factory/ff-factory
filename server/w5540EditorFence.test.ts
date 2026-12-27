@@ -39,7 +39,7 @@ function fakeWin(junction: boolean, fenced: boolean) {
   return { world, u: new MacUnity(REPO, deps, () => BIN, 'win32', {}, { fence: () => FENCE }) };
 }
 
-test('w5540: a Windows sandbox editor starts at Low through the junction with the Low licensing channel; without a junction it starts unfenced and says why', async () => {
+test('w5540: a Windows sandbox editor starts at Low through the junction with the Low licensing channel; without a junction it is held and says why (w11732)', async () => {
   const a = fakeWin(true, true);
   const said = await a.u.start();
   assert.equal(a.world.plain.length, 0, 'never the unfenced launch');
@@ -49,11 +49,8 @@ test('w5540: a Windows sandbox editor starts at Low through the junction with th
   assert.deepEqual(a.u.fenced, { on: true });
 
   const b = fakeWin(false, true);
-  const saidB = await b.u.start();
-  assert.equal(b.world.low.length, 0);
-  assert.equal(b.world.plain[0][0], BIN, 'the install\'s own path, Medium as before');
-  assert.ok(!b.world.plain[0].includes('-licensingIpc'));
-  assert.match(saidB, /unfenced \(no junction/);
+  await assert.rejects(b.u.start(), /no junction under .*sandbox editors are held.*editor_fence false/);
+  assert.deepEqual([b.world.low.length, b.world.plain.length], [0, 0], 'started neither way');
 });
 
 test('w5540: the daemon reads bridge status from every status folder; the newest file for a project answers', () => {

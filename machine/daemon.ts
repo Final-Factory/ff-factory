@@ -1569,7 +1569,7 @@ export class Daemon {
   }
   private lowMake(exe: string): string | undefined {
     const copies = this.lowCopiesNow();
-    return copies && this.cfg.root ? this.asLowWrite([lowToolsDir(this.lowRoot)], () => copies.make(exe)) : undefined;
+    return copies && this.cfg.root ? this.asLowWrite([lowToolsDir(this.lowRoot)], () => readPlain(() => copies.make(exe))) : undefined;
   }
   /**
    * w6479: lowMake with the copy's programs (PowerShell, icacls) run off the event loop (LowCopies.makeAsync), its write to
@@ -1581,7 +1581,7 @@ export class Daemon {
     if (!copies || !this.cfg.root) return undefined;
     const end = this.sharedWrites.begin([lowToolsDir(this.lowRoot)]);
     try {
-      return await copies.makeAsync(exe);
+      return await readPlain(() => copies.makeAsync(exe));
     } finally {
       end?.();
     }
@@ -1589,8 +1589,8 @@ export class Daemon {
   private lowCheck(copy: string): string | undefined {
     const copies = this.lowCopiesNow();
     const passed = this.lowPassed.get(copy);
-    if (passed && Date.now() - passed.at < PREPARED_RUN_MS && copies?.stillThe(passed)) return copy;
-    return copies && this.cfg.root ? this.asLowWrite([lowToolsDir(this.lowRoot)], () => copies.check(copy)) : undefined;
+    if (passed && Date.now() - passed.at < PREPARED_RUN_MS && readPlain(() => copies?.stillThe(passed))) return copy;
+    return copies && this.cfg.root ? this.asLowWrite([lowToolsDir(this.lowRoot)], () => readPlain(() => copies.check(copy))) : undefined;
   }
   /** w10397: the copies lowCheckAsync passed: lowCheck takes one for as long as neither it nor its source was written since. */
   private readonly lowPassed = new Map<string, { path: string; key: string; at: number }>();
@@ -1601,7 +1601,7 @@ export class Daemon {
     const at = Date.now();
     const end = this.sharedWrites.begin([lowToolsDir(this.lowRoot)]);
     try {
-      const passed = await copies.checkAsync(copy);
+      const passed = await readPlain(() => copies.checkAsync(copy));
       if (passed) this.lowPassed.set(copy, { ...passed, at });
       else this.lowPassed.delete(copy);
       return !!passed;
@@ -10454,7 +10454,7 @@ export class Daemon {
   }
 
   /** The Windows Low fence once set up (lowSetup): the Low claude and agy copies, the root's Git and Unity junction folder. */
-  private low?: { claude: string; agy?: string; git?: string; unity?: string; gh?: string; editor?: LowEditorFence; transcripts?: boolean };
+  private low?: { claude: string; agy?: string; git?: string; unity?: string; gh?: string; editor?: LowEditorFence; /** w11732: why editors that should start Low cannot. */ editorHeld?: string; transcripts?: boolean };
   private lowStarted = false;
   /** Why lowSetup left the Low fence off (w5555): the fence gate's failure and the portal's alert say it. */
   private lowWhy?: string;
@@ -10608,17 +10608,28 @@ export class Daemon {
     if (process.platform === 'darwin') return this.macEditorFence(sandbox);
     if (process.platform === 'linux') return this.linuxEditorFence(sandbox);
     const ed = this.low?.editor;
-    if (!ed) return undefined;
-    // w5838: the launcher is checked against the daemon's node before each editor start; one that cannot be checked or made
-    // again leaves that editor Medium, as before the fence (warn-only), and never runs the replaced program.
-    const launcher = this.lowCheck(ed.launcher);
-    if (!launcher) {
-      log(`worker integrity: WARNING: the Low node launcher ${ed.launcher} could not be checked or made again; this editor starts Medium (w5838)`);
+    if (!ed) {
+      // w11732: held while the fence is wanted and not there, as sandbox workers are; off on purpose starts them as before.
+      if (this.low?.editorHeld) throw this.editorHold(this.low.editorHeld);
+      const { state, why } = this.fence.state;
+      if (state === 'failed') throw this.editorHold(`the worker fence failed (${why ?? 'no reason given'})`);
+      if (state === 'setting_up') throw this.editorHold('the worker fence is still being set up, so start the editor again in a few minutes');
       return undefined;
     }
+    // w5838: the launcher is checked against the daemon's node before each editor start. w11732: one that cannot be checked or
+    // made again holds that start, as it holds a sandbox run; it was started Medium, outside the fence, with a WARNING alone.
+    const launcher = this.lowCheck(ed.launcher);
+    if (!launcher) throw this.editorHold(`the Low node launcher ${ed.launcher} could not be checked or made again`);
     ed.launcher = launcher;
     const home = this.cfg.root ? this.ownEditorHome(this.cfg.root, sandbox) : undefined;
     return home ? lowEditorFenceIn(ed, home) : ed;
+  }
+
+  /** w11732: why a sandbox editor does not start; the log says it too, for the start's asker may be a worker. */
+  private editorHold(why: string): Error {
+    const line = `worker integrity: ${why}; sandbox editors are held, never started outside the worker fence (w11732). The daemon log says what failed; machine_update editor_fence false starts them outside it`;
+    log(line);
+    return new Error(line);
   }
 
   private editorHomeLogged = new Map<string, string>();
@@ -10899,10 +10910,10 @@ export class Daemon {
       }
       const versions = await lowUnityJunctions(root, found, exec, say);
       const gh = ghConfigDirFor(process.env);
-      const editor = versions.length && this.cfg.editorFence !== false ? await this.lowEditorFence(root, exec, say) : undefined;
+      const editor = await this.lowEditors(versions.length > 0, root, exec, say);
       const transcripts = await this.lowTranscripts(root, exec, say);
-      this.low = { claude, ...(agy ? { agy } : {}), ...(git ? { git } : {}), ...(versions.length ? { unity: lowUnityDir(root) } : {}), ...(gh ? { gh } : {}), ...(editor ? { editor } : {}), ...(transcripts ? { transcripts } : {}) };
-      log(`worker integrity: Low is on for sandbox agents (claude ${claude}; agy ${agy ?? 'none'}; git ${git ?? 'none'}; Unity junctions ${versions.join(', ') || 'none'}; gh login ${gh ?? 'none'}); sandbox editors ${editor ? `start at Low too (launcher ${editor.launcher}), from their next start` : this.cfg.editorFence === false ? 'stay Medium (editorFence false)' : 'stay Medium (no Low launcher or no Unity junction)'}`);
+      this.low = { claude, ...(agy ? { agy } : {}), ...(git ? { git } : {}), ...(versions.length ? { unity: lowUnityDir(root) } : {}), ...(gh ? { gh } : {}), ...editor, ...(transcripts ? { transcripts } : {}) };
+      log(`worker integrity: Low is on for sandbox agents (claude ${claude}; agy ${agy ?? 'none'}; git ${git ?? 'none'}; Unity junctions ${versions.join(', ') || 'none'}; gh login ${gh ?? 'none'}); sandbox editors ${editor.editor ? `start at Low too (launcher ${editor.editor.launcher}), from their next start` : editor.editorHeld ? `are held (${editor.editorHeld})` : this.cfg.editorFence === false ? 'stay Medium (editorFence false)' : 'stay Medium (editorFence is false)'}`);
       await this.lowGhSelfTest(root, gh, exec, say);
       // w5717: the agent Git sits in a folder Low workers write, so its bash runs here with nothing of the daemon's
       // environment (it starts at Low anyway, by its label).
@@ -10939,6 +10950,13 @@ export class Daemon {
     } catch (e) {
       this.lowFail((e as Error).message);
     }
+  }
+
+  /** w11732: how this daemon's sandbox editors start: Low, held with the reason, or neither when editorFence is false (Medium on purpose). */
+  private async lowEditors(junctions: boolean, root: string, exec: Exec, say: (l: string) => void): Promise<{ editor?: LowEditorFence; editorHeld?: string }> {
+    if (this.cfg.editorFence === false) return {};
+    if (!junctions) return { editorHeld: `no Unity install had a junction under ${lowUnityDir(root)} when the daemon started` };
+    return this.lowEditorFence(root, exec, say);
   }
 
   private lowClaudeSource(): string {
@@ -11003,9 +11021,9 @@ export class Daemon {
       const git = this.agentGitDir();
       const unity = fs.existsSync(lowUnityDir(root)) && fs.readdirSync(lowUnityDir(root)).length ? lowUnityDir(root) : undefined;
       const gh = ghConfigDirFor(process.env);
-      const editor = unity && this.cfg.editorFence !== false ? await this.lowEditorFence(root, exec, say) : undefined;
-      this.low = { ...own, ...(git ? { git } : {}), ...(unity ? { unity } : {}), ...(gh ? { gh } : {}), ...(editor ? { editor } : {}), ...(this.cfg.workerTranscriptLabels ? { transcripts: true } : {}) };
-      log(`worker integrity: Low is on for this project's sandbox agents (claude ${own.claude}; agy ${own.agy ?? 'none'}; git ${git ?? 'none'}; Unity ${unity ?? 'none'}; editors ${editor ? 'Low' : 'Medium'}), in the folders the main daemon labelled (w11579)`);
+      const editor = await this.lowEditors(!!unity, root, exec, say);
+      this.low = { ...own, ...(git ? { git } : {}), ...(unity ? { unity } : {}), ...(gh ? { gh } : {}), ...editor, ...(this.cfg.workerTranscriptLabels ? { transcripts: true } : {}) };
+      log(`worker integrity: Low is on for this project's sandbox agents (claude ${own.claude}; agy ${own.agy ?? 'none'}; git ${git ?? 'none'}; Unity ${unity ?? 'none'}; editors ${editor.editor ? 'Low' : editor.editorHeld ? `held: ${editor.editorHeld}` : 'Medium'}), in the folders the main daemon labelled (w11579)`);
       await this.checkMaxEventsAtLow(git);
     } catch (e) {
       this.lowFail((e as Error).message);
@@ -11036,18 +11054,14 @@ export class Daemon {
 
   /**
    * w5540: the fence for sandbox editors: a Low copy of the daemon's node as the launcher (lowCopy), checked to run, and the
-   * editor's environment (machine/unity.ts EditorFence). Undefined, and editors stay Medium, when the copy cannot be made or
-   * run. Its bridge status folder is read by the daemon from now on (addMcpStatusDir), the shared one and (w5616) each sandbox's own
+   * editor's environment (machine/unity.ts EditorFence); why editors are held (w11732) when the copy cannot be made or run. Its bridge status folder is read by the daemon from now on (addMcpStatusDir), the shared one and (w5616) each sandbox's own
    * (ownEditorHome, at each start; the ones already there now).
    */
-  private async lowEditorFence(root: string, exec: (cmd: string, args: string[], o?: { timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>, say: (l: string) => void): Promise<LowEditorFence | undefined> {
+  private async lowEditorFence(root: string, exec: (cmd: string, args: string[], o?: { timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>, say: (l: string) => void): Promise<{ editor?: LowEditorFence; editorHeld?: string }> {
     const launcher = await this.lowMakeAsync(process.execPath);
-    if (!launcher) return undefined;
+    if (!launcher) return { editorHeld: 'no Low copy of node could be made to start them with' };
     const probe = await this.bareProbeAsync([launcher, '-e', '0'], 'the Low node launcher');
-    if (!probe.ok) {
-      log(`worker integrity: the Low node launcher could not run (${probe.why}); sandbox editors stay Medium`);
-      return undefined;
-    }
+    if (!probe.ok) return { editorHeld: `the Low node launcher could not run (${probe.why})` };
     const { APPDATA, LOCALAPPDATA } = lowEnv(root, undefined, 'PATH', undefined);
     const status = path.join(root, 'home', '.unity-mcp');
     fs.mkdirSync(status, { recursive: true });
@@ -11056,7 +11070,7 @@ export class Daemon {
     const user = process.env.USERNAME || process.env.USER || 'worker';
     // w6412: the workers' Git, for a Package Manager fetch from the daemon's git-package mirrors (machine/gitPackages.ts).
     const gitDir = this.agentGitDir();
-    return { launcher, unityDir: lowUnityDir(root), licensingIpc: `LicenseClient-${user}-low`, env: { APPDATA, LOCALAPPDATA, USERPROFILE: path.join(root, 'home'), UNITY_MCP_STATUS_DIR: status }, ...(gitDir ? { gitDir } : {}) };
+    return { editor: { launcher, unityDir: lowUnityDir(root), licensingIpc: `LicenseClient-${user}-low`, env: { APPDATA, LOCALAPPDATA, USERPROFILE: path.join(root, 'home'), UNITY_MCP_STATUS_DIR: status }, ...(gitDir ? { gitDir } : {}) } };
   }
 
   /**
@@ -11546,12 +11560,16 @@ export class Daemon {
       // w10397: hashed again off the loop while it is still the file that passed; one that no longer passes is checked here, next.
       const passed = this.lowPassed?.get(n.copy);
       if (!n.bad && passed && Date.now() - n.at < GIT_NODE_KEEP_MS && this.lowCopies?.stillThe(passed)) {
-        n.again ??= this.lowCheckAsync(n.copy)
-          .catch(() => false)
-          .then((ok) => {
-            n.at = ok ? Date.now() : 0;
-            n.again = undefined;
-          });
+        if (!n.again) {
+          // w11732: set before it starts: the check's thread is asked with the fence as it is now (checkLane.ts), which asks for this node.
+          n.again = Promise.resolve();
+          n.again = this.lowCheckAsync(n.copy)
+            .catch(() => false)
+            .then((ok) => {
+              n.at = ok ? Date.now() : 0;
+              n.again = undefined;
+            });
+        }
         return n.copy;
       }
       // Set first: the check's own file work asks for this node again. One that fails is tried again a minute later.
@@ -11568,6 +11586,10 @@ export class Daemon {
 
   /** w11555: how a light child starts git, with its workers' rules as they are now, or with those of `run` for its agent host (childGit.ts). */
   childGit(run?: LaunchSpec): GitLaunch | GitRefusal {
+    // w11732: how to start in the fence is worked out outside it: a look made through the fence (readFenced) asks for this answer again.
+    return readPlain(() => this.childGitNow(run));
+  }
+  private childGitNow(run?: LaunchSpec): GitLaunch | GitRefusal {
     const root = this.cfg.root!;
     const work = [this.cfg.tempDir, this.sandboxRoot(), this.slotMailbox, ...(this.cfg.extraRoots ?? []), ...(this.cfg.writeLockExtra ?? [])];
     // The fence's rules are being made, by calls that ask for it: they get where the runs write, and nothing is started.
