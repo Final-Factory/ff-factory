@@ -266,6 +266,7 @@ import { HOOK_FILES, HookRefresh, gitBlobId, hookInstallMode, hookRefreshMode, r
 import { RunnerOwnership, ownedUnits, readInstall } from './runnerOwner.ts';
 import { RunnerCacheFiles } from './runnerCacheFile.ts';
 import { CI_FIRST, CiFirst, linuxReads, parseScopeList, parseScopeShow } from './ciFirst.ts';
+import { NightlyPlayers } from './nightlyPlayers.ts';
 import { WinCiFirst, machineBusyMs, readLowered, winCiFirstSettings, writeLoweredOffLoop } from './ciFirstWin.ts';
 import { formatThrottleNote, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
@@ -1406,6 +1407,8 @@ export class Daemon {
   /** Pauses this machine's idle CI runners and ends CI leftovers while a timed run holds the bench lock (w3112). */
   readonly benchRunners: BenchRunners;
   readonly benchQuiet: BenchQuiet;
+  /** w11662: the nightly play tests' own players get their CPU before the machine's other work. */
+  private readonly nightlyPlayers: NightlyPlayers;
   /** w8095: resolves once shutdown() resumed what benchQuiet paused. */
   private quietReleased: Promise<void> = Promise.resolve();
   /** w8814: the seeding of the one shared cargo home (ffuCacheShare), a take at a time. */
@@ -3505,6 +3508,16 @@ export class Daemon {
         // w6728: the time its host record says it started, so the helper takes the pid only for the process that started then
         return { session, pid: h.hostPid!, startedAt: hostStartedAt(h.dir), ...(sandbox ? { sandbox } : {}) };
       }),
+      log: (line) => log(line),
+    });
+    this.nightlyPlayers = new NightlyPlayers({
+      enabled: machineReal && process.platform === 'win32',
+      holder: () => this.nightlyQuietHolderHere(),
+      procs: () => pd.procs(),
+      priorityOf: (pid) => priorityOf(pid),
+      setPriority: (pid, priority) => setPriorityOf(pid, priority),
+      pausedSessions: () => this.benchQuiet.pausedNow().map((p) => p.session),
+      now: () => Date.now(),
       log: (line) => log(line),
     });
     // w6110 / w11403: on Windows, one CI-first rule for every computer, controlled by daemon.json `winCiFirst` (off/warn/enforce)
@@ -5928,6 +5941,7 @@ export class Daemon {
     this.timers.push(setInterval(this.timerFn('benchTurn.tick', () => void this.benchTurn.tick()), 5_000));
     this.timers.push(setInterval(this.timerFn('benchRunners.tick', () => void this.benchRunners.tick()), 5_000));
     this.timers.push(setInterval(this.timerFn('benchQuiet.tick', () => void this.benchQuiet.tick()), 5_000));
+    this.timers.push(setInterval(this.timerFn('nightlyPlayers.tick', () => void this.nightlyPlayers.tick()), 5_000));
     this.timers.push(setInterval(this.timerFn('loadGate.tick', () => void this.loadGate.tick().then(() => this.runnersLooked())), 5_000));
     this.timers.push(setInterval(this.timerFn('runnerUnits.tick', () => void this.runnerUnits.tick()), 60_000));
     this.timers.push(setInterval(this.timerFn('machineConfig', () => this.sendMachineConfig()), 60_000));
