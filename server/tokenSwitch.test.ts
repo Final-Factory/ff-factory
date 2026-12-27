@@ -130,6 +130,7 @@ function world(t: { after: (fn: () => void | Promise<void>) => void }) {
   const held: { id: string; ref: string; what: string }[] = [];
   const notes: string[] = [];
   const told: { owner?: string; line: string }[] = [];
+  const said: string[] = [];
   const deps: TokenSwitchDeps = {
     label,
     meters: (account) => usage.usageOf(account),
@@ -155,6 +156,7 @@ function world(t: { after: (fn: () => void | Promise<void>) => void }) {
     // w8924, as server/index.ts wires them.
     markRefused: (account, r, l) => usage.markRefused(account, r, l),
     tellOwner: (account, line) => told.push({ owner: ownerOf(account), line }),
+    say: (_s, line) => said.push(line),
   };
   const sw = new TokenSwitch(deps);
   agents.accountMoving = (i, why) => sw.moving(i, why);
@@ -176,7 +178,7 @@ function world(t: { after: (fn: () => void | Promise<void>) => void }) {
   deps.serves = (s) => (s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher' ? !!s.account && !!agents.dispatcherAccountMove?.(s.account) : dispatcherServes(s));
   deps.dispatcherWait = () => dispatcherWait(dispatcherCfg.now, [...pools()].find(([p]) => p === dispatcherCfg.now.pool)?.[1].map((x) => ({ label: `${x.entry.name} …${x.entry.last4}`, until: x.view.until ? Date.parse(x.view.until) : undefined })) ?? [], Date.now());
   const pin = (token: string) => ({ pinned: { name: label(key(token))!.split(' ')[0], key: key(token), label: label(key(token)) }, pool: '', named: false });
-  return { dir, cfg, store, sessions, agents, usage, meter, sw, deps, add, runEnv, resumed, held, notes, logs, poolSetting, views, label, dispatcherCfg, pin, told, pools };
+  return { dir, cfg, store, sessions, agents, usage, meter, sw, deps, add, runEnv, resumed, held, notes, logs, poolSetting, views, label, dispatcherCfg, pin, told, said, pools };
 }
 
 const worker = (id: string, account: string, over: Partial<SessionInfo> = {}): SessionInfo =>
@@ -786,7 +788,7 @@ test('w8924: the refused turn runs again on the next token of the pool, in the s
   w.sw.turnEnded(h.info);
   assert.equal(w.resumed.length, 1);
   assert.match(w.resumed[0].text, /^\[token refused\] Your last turn did not run: Claude refused vault token vault-ben-1 …\w{4} \("Your organization has disabled/);
-  assert.match(w.resumed[0].text, /Do now what the message before this one asked, from its start/);
+  assert.match(w.resumed[0].text, ASKS_ALL);
   assert.equal(h.stops, 1, 'its process on the refused token stops first');
   assert.equal(h.sent.length, 0, 'the turn does not run on the refused token again');
   const env = w.runEnv('w-a', 'ben');
@@ -826,6 +828,40 @@ test('w8924: the refused state shows in system_status and on the vault page', (t
   assert.equal(b1.priority, false, 'never the priority token');
   assert.equal(poolLabel(b2.view, b2.priority), 'pool:ok priority');
   for (const line of [status, b1.view.shown, ...w.logs]) assert.ok(!line.includes(B1) && !line.includes(fingerprintOf(B1)), 'no token or key');
+});
+
+const ASKS_ALL = /Do now what every message you have not answered asked: each one since your last answer that did not end in Claude's refusal .*in the order they came/;
+
+test('w11703: two messages both refused are asked again by one re-run, once the account moves', (t) => {
+  const w = world(t);
+  w.meter(B1, reading(5, 10));
+  w.meter(B2, reading(30, 40));
+  const h = w.add(worker('w-a', key(B1), { lastResult: ORG_DISABLED, turns: 1 }));
+  // The second message was already on its way: it has started the next turn when the first one's end is read.
+  w.sw.turnEnded({ ...h.info, status: 'running' });
+  assert.equal(w.resumed.length, 0, 'not while the second is running');
+  w.sw.turnEnded(h.info);
+  assert.equal(w.resumed.length, 1);
+  assert.match(w.resumed[0].text, ASKS_ALL);
+  w.runEnv('w-a', 'ben');
+  assert.equal(w.sessions.drain(), 1);
+  assert.equal(h.sent.length, 1, 'one re-run reaches the new process');
+  assert.match(h.sent[0], ASKS_ALL);
+  assert.equal(w.sessions.drain(), 0);
+});
+
+test('w11703: two refused turns of a waiting orchestrator queue one re-run that asks for both', (t) => {
+  const w = world(t);
+  w.meter(B1, reading(5, 10));
+  w.meter(B2, reading(10, 100));
+  const h = w.add({ ...worker('o-ben', key(B1), { lastResult: ORG_DISABLED }), kind: 'orchestrator', orchestratorRole: 'personal', machineId: undefined } as SessionInfo);
+  w.sw.turnEnded(h.info);
+  w.sw.turnEnded(h.info);
+  assert.equal(w.resumed.length, 1, 'the second refusal queues no second re-run');
+  assert.match(w.resumed[0].text, /It waited until .*\(w11685\)/);
+  assert.match(w.resumed[0].text, ASKS_ALL);
+  assert.match(w.said[0] ?? '', /Every message not yet answered is kept and runs again then/);
+  assert.equal(w.said.length, 1);
 });
 
 test("w8924: the token's owner's orchestrator is told once, however many turns the token refuses", (t) => {

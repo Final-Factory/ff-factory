@@ -1268,7 +1268,13 @@ soon as the wait can be over. The portal host's own clean-up of the system temp 
 `temp_dir`. A session removed from the portal no longer loses its folder there at once: the same pass takes it,
 by the same rule (an open request, a check-in, a queued message or requests in the other portal still hold it), and keeps one with
 unpushed work. `data/removed-worker-temps.json` remembers such sessions over a restart, since a folder of a worker the portal does
-not know stays. A daemon there still removes a removed worker's folder itself, as above.
+not know stays. Since w11686 that pass also asks what the daemon asks of the files (`machine/workerFilesLook.ts`, one class for both):
+before the rename whether a program uses the folder, whether anything was written within the 30 minutes, whether a repository in it has
+work, and whether it holds loose files or files git ignores (next paragraph); right before the rename and after it only programs and what
+changed since. A removed session's folder gets the same. A worker that said DONE itself (`mayErase`, below) is not asked for unsaved work,
+removed or not; `removed-worker-temps.json` keeps its DONE. **Nothing archives what is kept there**: `machine/closedTempPack.ts` runs in a daemon, over that daemon's own
+temp folders. A daemon there with an install `root` and no `temp_dir` has the same system temp folder, and packs the folder of a worker its portal still knows,
+or removed from that daemon (w11687, below); that of any other removed session stays, with the reason in the clean-up log, until a person looks and deletes it. A daemon there still removes a removed worker's folder itself, as above.
 A project's own portal runs no such pass, and the hub's keeps the folders of that project's workers, which it does not know: a daemon of
 a project on the portal's host needs a `temp_dir`.
 

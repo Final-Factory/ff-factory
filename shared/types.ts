@@ -4880,8 +4880,8 @@ export type ServerEvent =
   | { type: 'state'; state: AppState }
   | { type: 'live'; views: LiveViewInfo[] }
   | { type: 'session'; session: SessionInfo }
-  /** `wakeAt`: the check-in it still had (w11652). */
-  | { type: 'session_removed'; id: string; createdAt?: string; wakeAt?: string }
+  /** `wakeAt`: the check-in it still had (w11652). `saidDone`: that of a worker told that its temp folder goes on its DONE (w11686). */
+  | { type: 'session_removed'; id: string; createdAt?: string; wakeAt?: string; saidDone?: SessionInfo['saidDone'] }
   | { type: 'report'; report: ReportSummary }
   | { type: 'standing'; agent: StandingAgent }
   | { type: 'standing_removed'; id: string }

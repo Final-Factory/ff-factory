@@ -136,6 +136,12 @@ interface LimitStreak {
   alerted?: boolean;
 }
 
+/**
+ * w11703: what a re-run after a refusal asks. More than one message can have ended on it (one already on its way when the
+ * account was marked), and only one re-run is queued, so it names them all rather than the one before it.
+ */
+const ASK_UNANSWERED = "Do now what every message you have not answered asked: each one since your last answer that did not end in Claude's refusal (the refusal answered none of them, and there may be more than one), in the order they came, without repeating anything already done.";
+
 const MID_TURN = new Set(['running', 'starting', 'waiting_permission']);
 
 /** Which window a refusal is about: the rate-limit type, else the limit line's words, else the fuller meter. */
@@ -404,7 +410,7 @@ export class TokenSwitch {
       this.moving(s, why);
       this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses; its turn runs again on the next token of its pool`);
       const same = s.kind === 'worker' ? 'your conversation, sandbox and requests are as you left them' : 'your conversation is as you left it';
-      this.d.resume(s, `[token refused] Your last turn did not run: ${why}. FF Factory marked that token unusable and moved you to the next Claude token of the same pool (w8924, docs/vault.md "When Claude refuses a token"); ${same}. Do now what the message before this one asked, from its start.`);
+      this.d.resume(s, `[token refused] Your last turn did not run: ${why}. FF Factory marked that token unusable and moved you to the next Claude token of the same pool (w8924, docs/vault.md "When Claude refuses a token"); ${same}. ${ASK_UNANSWERED}`);
       return true;
     }
     if (stuck) {
@@ -413,7 +419,7 @@ export class TokenSwitch {
     }
     // w11685: said in its chat too: a person saw only Claude's own words, turn after turn, with no account named.
     const whose = this.d.ownerOf?.(account);
-    this.d.say?.(s, `${label}${whose ? ` (${whose}'s account)` : ''} is refused by Claude: "${line}". No other account this ${s.kind === 'worker' ? 'worker' : 'chat'} may use has room, so it waits; it never moves to an account outside its person's Account pool setting. It goes on when ${whose ?? 'its owner'} renews the plan or rotates the token (then Refresh usage, or FF Factory's own check every few hours), or when the setting names another account (w11685).${s.kind === 'orchestrator' ? ' The message this turn was for is kept and runs again then.' : ''}`);
+    this.d.say?.(s, `${label}${whose ? ` (${whose}'s account)` : ''} is refused by Claude: "${line}". No other account this ${s.kind === 'worker' ? 'worker' : 'chat'} may use has room, so it waits; it never moves to an account outside its person's Account pool setting. It goes on when ${whose ?? 'its owner'} renews the plan or rotates the token (then Refresh usage, or FF Factory's own check every few hours), or when the setting names another account (w11685).${s.kind === 'orchestrator' ? ' Every message not yet answered is kept and runs again then.' : ''}`);
     if (s.kind === 'worker') {
       const blocked = this.d.hold(s, label, `Claude refuses ${label} and no other token in its pool has room`);
       this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses, and no token in its pool has room: ${blocked.length ? `${blocked.join(', ')} blocked on its usage limit` : 'nothing to block'}`);
@@ -421,7 +427,7 @@ export class TokenSwitch {
       this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses, and no token in its pool has room: it waits`);
       // Its turn is asked again now: its process stops first (orchestratorPoolMove) and the start waits for the pool with it.
       this.resumed.set(s.id, { account, at: this.now() });
-      this.d.resume(s, `[token refused] Your last turn did not run: ${why}. It waited until an account of your person's Account pool setting worked again (w11685); your conversation is as you left it. Do now what the message before this one asked, from its start.`);
+      this.d.resume(s, `[token refused] Your last turn did not run: ${why}. It waited until an account of your person's Account pool setting worked again (w11685); your conversation is as you left it. ${ASK_UNANSWERED}`);
     }
     return true;
   }
