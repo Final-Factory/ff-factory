@@ -2271,6 +2271,23 @@ test('w5515: a daemon report carrying forged identity, authorization and account
   assert.equal(after.lastResult, 'done');
 });
 
+test("w11694: an older daemon's report of the full id its process runs on leaves the name the session was asked for", async (t) => {
+  const { store, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon();
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info);
+  const report = (asked: string | undefined, model: string) => {
+    const h = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default', model: asked });
+    const msg = { type: 'session', info: { ...h.info, model, activeModel: model, status: 'idle' }, live: true };
+    (mm as unknown as { onMessage(id: string, msg: unknown): void }).onMessage('mx', msg);
+    const { model: kept, activeModel } = store.sessions.get(h.info.id)!;
+    return [kept, activeModel];
+  };
+  assert.deepEqual(report('opus', 'claude-opus-5-5'), ['opus', 'claude-opus-5-5']);
+  assert.deepEqual(report('claude-opus-5-5', 'claude-opus-5-5'), ['claude-opus-5-5', 'claude-opus-5-5'], 'an id a person named');
+  assert.deepEqual(report('fable', 'claude-opus-5-5'), ['opus', 'claude-opus-5-5'], 'another model than asked');
+});
+
 test('w5515: every field a daemon report may set is a SessionInfo field the portal does not own', () => {
   const portalOwned = ['id', 'kind', 'machineId', 'standingId', 'sandboxId', 'title', 'createdAt', 'label', 'labelAt', 'requestedBy', 'lastRequestedBy', 'orchestratorRole', 'account', 'ranAs', 'ranFor', 'ranOn', 'permissionMode', 'effort', 'followUpOn', 'openAsks', 'personMessages', 'forYou', 'peopleMessaged', 'waitingOn', 'wakeAt', 'wakeNote', 'queuedSend', 'queuedOn', 'timedVerdict', 'activeTool', 'hostFailure'];
   for (const k of portalOwned) assert.equal((DAEMON_RUN_FIELDS as readonly string[]).includes(k), false, `${k} is the portal's`);

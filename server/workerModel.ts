@@ -123,7 +123,7 @@ export function workerModelChoice(
 
 /**
  * The family a model names ("fable" for "fable", "claude-fable-5-2" and "claude-fable-5-2[1m]"), else the name itself in
- * lower case. A session's `model` is the alias it was started with until its process reports the full id (w8703).
+ * lower case. A session's `model` is the name it was started with (keptModel), its `activeModel` the full id that answers.
  */
 export function modelFamily(model: string | undefined): string {
   const m = (model ?? '').trim().toLowerCase().replace(/\[[^\]]*\]$/, '');
@@ -132,6 +132,62 @@ export function modelFamily(model: string | undefined): string {
 
 /** Whether two model names are the same family ("opus" and "claude-opus-5-5"). */
 export const sameModel = (a: string | undefined, b: string | undefined) => !!a && !!b && modelFamily(a) === modelFamily(b);
+
+/**
+ * w11694: a versioned Claude id as its alias ("claude-opus-5-5[1m]" is "opus[1m]"), which Claude Code resolves to the
+ * newest version it knows at each start. An alias and a Gemini name stay as they are.
+ */
+export function unversioned(model: string): string {
+  const m = /^claude-(opus|sonnet|haiku|fable|mythos)-[\w.-]+(\[[^\]]*\])?$/i.exec(model.trim());
+  return m ? `${m[1]}${m[2] ?? ''}`.toLowerCase() : model;
+}
+
+/**
+ * w11694: the `model` a session keeps once its process reports the id it runs on. The next start passes `model` again, so
+ * keeping the reported id held a resumed session on the version of its first start for good. The name it was asked for
+ * stays (an alias, or an id someone named); a process that reports another model leaves that model's alias. The version
+ * that answers is `activeModel`.
+ */
+export function keptModel(asked: string | undefined, reported: string | undefined): string | undefined {
+  if (!reported) return asked;
+  return sameModel(asked, reported) ? asked : unversioned(reported);
+}
+
+/**
+ * w11694, once: the sessions saved before keptModel hold the id their process reported. Each goes back to its alias, so its
+ * next start is on the latest version, unless someone named that id: its start line in a request's log does ("started
+ * worker <id> ... on claude-opus-5-5"), or `named` does (its standing agent's or the config's own model). A worker whose
+ * model a person picked, with no start line left to read, keeps its id too. Changes the sessions in place; says which.
+ */
+export function unversionSessions(
+  sessions: Iterable<{ id: string; model?: string; modelPinned?: 'asked' | 'auto'; modelAuto?: string }>,
+  logs: Iterable<readonly string[] | undefined>,
+  named: (id: string) => string | undefined,
+): { moved: string[]; kept: string[] } {
+  const starts = new Map<string, string[]>();
+  for (const log of logs) {
+    for (const l of log ?? []) {
+      const id = /\bstarted worker (\S+) /.exec(l)?.[1];
+      if (id) starts.set(id, [...(starts.get(id) ?? []), l]);
+    }
+  }
+  const moved: string[] = [];
+  const kept: string[] = [];
+  for (const s of sessions) {
+    const id = s.model;
+    if (!id || unversioned(id) === id) continue;
+    const lines = starts.get(s.id);
+    const inLine = lines?.some((l) => l.split(' on ').some((rest) => rest.startsWith(id) && !/^[\w[-]/.test(rest.slice(id.length))));
+    if (named(s.id) === id || inLine || (s.modelPinned === 'asked' && !lines)) {
+      kept.push(`${s.id} (${id})`);
+      continue;
+    }
+    s.model = unversioned(id);
+    if (s.modelAuto) s.modelAuto = unversioned(s.modelAuto);
+    moved.push(`${s.id} (${id})`);
+  }
+  return { moved, kept };
+}
 
 /**
  * w8703 (lothsahn, 2026-12-06: "Can we switch the workers to fable?", "When the model is switched on the UI it should
