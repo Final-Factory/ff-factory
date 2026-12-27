@@ -87,10 +87,16 @@ separate files, not hard links (a second copy each): each portal judges its own,
 The main portal sends the other what it uses, and gets the same back, every hour (`POST /internal/large-files`, with the cell's secret). No
 word for 26 hours, or 3 hours for a deletion: nothing goes.
 
+**Dates after the move.** The split and the later copies gave each file in the Final Factory portal the day of the copy as its date (an
+attachment's "last used" too), so by itself nothing there comes due before late January. The main portal's word therefore also names the
+date of each of its files. Where it still has the same file (same place and path, same content), that date counts instead. A file the main
+portal no longer has, one changed after the split and an attachment sent on or added again since keep the later date. Uses count as for any
+other file. The list says how much counts from which date. The main portal's own files kept their dates.
+
 ## What it writes
 
 Every pass logs lines that start with `large files:` (`portal_logs` grep "large files:"): the total, then each place with ages, what is in
-use, what is newer, what is not known, what this portal's own setting holds, what the other portal has too, and what comes due in each of
+use, what is newer, what is not known, what this portal's own setting holds, what the other portal has too (also in total, with how much of it is in use here), and what comes due in each of
 the next 4 weeks. The whole list is `data/large-files/list.json`.
 
 - A list a quarter of an hour after the start, then daily. The first one is made again once the contents were compared with the other

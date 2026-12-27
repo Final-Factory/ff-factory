@@ -158,6 +158,7 @@ import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { whileCleaning } from './whileCleaning.ts';
 import { MEDIA_FILE, placeholderSvg, removedMedia, removedText } from './mediaRetention.ts';
+import { readRuns } from './h4Files.ts';
 import { EXCHANGE_MAX_BYTES, LARGE_FILES_CALL, LargeFiles, startLargeFiles, swapWords } from './largeFiles.ts';
 import { retentionSettings } from './retention.ts';
 import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat, type CleanupGuard } from './cleanup.ts';
@@ -1651,6 +1652,7 @@ const largeFiles = new LargeFiles({
   },
   settings: () => retentionSettings(cfg),
   ...(store.peer || splitAtNow() !== undefined ? { other: cfg.cellMode ? 'the main portal' : 'the Final Factory portal' } : {}),
+  ...(peerSplit ? { moved: { splitAt: peerSplit.at, runs: () => readRuns(cfg.dataDir) } } : {}),
   free: async () => (await volumeStat(cfg.dataDir))?.free,
   log: (line) => console.log(line),
 });

@@ -11,7 +11,7 @@ import { AttachmentStore } from './attachments.ts';
 import { Auth, HUB_PROJECT } from './auth.ts';
 import { cellInternal, type CellInternalDeps } from './cellIdentity.ts';
 import { CellProxy } from './cellProxy.ts';
-import { describeList, LARGE_FILES_CALL, LargeFiles, swapWords } from './largeFiles.ts';
+import { describeList, LARGE_FILES_CALL, LargeFiles, swapWords, type MovedFiles } from './largeFiles.ts';
 import { takeMediaLock } from './mediaLock.ts';
 import { readTombstone } from './mediaRetention.ts';
 import { Projects } from './projects.ts';
@@ -21,7 +21,7 @@ const DAY = 86_400_000;
 const NOW = Date.parse('2027-01-27T12:00:00Z');
 type Cfg = NonNullable<Parameters<typeof retentionSettings>[0]>;
 
-function portal(t: { after(fn: () => void): void }, cfg: Cfg = {}, other?: string) {
+function portal(t: { after(fn: () => void): void }, cfg: Cfg = {}, other?: string, moved?: MovedFiles) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'large-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, 'data');
@@ -49,6 +49,7 @@ function portal(t: { after(fn: () => void): void }, cfg: Cfg = {}, other?: strin
       },
       settings: () => retentionSettings(cfg),
       ...(other ? { other } : {}),
+      ...(moved ? { moved } : {}),
       log: (l) => lines.push(l),
       now: () => clock.now,
       readRate: 1e12,
@@ -336,6 +337,88 @@ test('w11647: the two halves of a split portal: nothing goes until the other has
   hub.put('review/misc/late.png', 90);
   l = await hub.files.list();
   assert.deepEqual([l.due.length, l.places.review.unknown.files], [0, 2]);
+});
+
+test('w11647: a file the move gave a new date counts from the date of the main portal’s copy, only where that is the same file', async (t) => {
+  const run = { at: new Date(NOW - 2 * DAY).toISOString(), attachments: [] as string[] };
+  let splitAt: number | undefined = NOW - 2 * DAY;
+  let unreadable = false;
+  const hub = portal(t, {}, 'the Final Factory portal');
+  const cell = portal(t, { retention: { delete: true } }, 'the main portal', {
+    splitAt: () => splitAt,
+    runs: () => {
+      if (unreadable) throw new Error('half a file');
+      return [run];
+    },
+  });
+  const both = (name: string, main: number, here: number, other?: Buffer) => {
+    const b = randomBytes(150);
+    hub.put(`review/misc/${name}`, main, b);
+    cell.put(`review/misc/${name}`, here, other ?? b);
+  };
+  both('old.png', 50, 3);
+  both('younger.png', 20, 3);
+  both('after-the-move.png', 50, 1);
+  both('other-content.png', 50, 3, randomBytes(150));
+  both('w5-used.png', 50, 3);
+  cell.put('review/misc/only-here.png', 3, 151);
+  hub.put('review/elsewhere/same.png', 50, Buffer.alloc(152, 7));
+  cell.put('review/misc/same.png', 3, Buffer.alloc(152, 7));
+  cell.use.work = [cell.request('w5', 'active', 1, { title: 'see w5-used.png' })];
+
+  // Attachments: the main portal's records keep their dates, the copies were made "used" by the run.
+  const kinds = ['old', 'sent-on', 'gone-from-main', 'made-again'];
+  for (const k of kinds) {
+    const body = randomBytes(160);
+    const at = NOW - 45 * DAY;
+    hub.clock.now = cell.clock.now = at;
+    const a = await hub.upload(`${k}.zip`, body);
+    const b = await cell.upload(`${k}.zip`, body);
+    hub.clock.now = cell.clock.now = NOW;
+    const rec = cell.attachments.all().find((r) => r.id === b.id)!;
+    rec.lastUsedAt = run.at;
+    run.attachments.push(b.id);
+    if (k === 'sent-on') cell.attachments.touch([b.id]);
+    if (k === 'made-again') await cell.upload(`${k}.zip`, body);
+    if (k === 'gone-from-main') hub.attachments.all().find((r) => r.id === a.id)!.sha256 = 'f'.repeat(64);
+  }
+
+  const call = async (body: unknown) => {
+    const bad = await cell.files.take(body);
+    return bad ? { status: 400, body: bad } : { status: 200, body: JSON.stringify((await cell.files.word()) ?? {}) };
+  };
+  const swapped = async () => {
+    for (const p of [hub, cell]) await p.files.refresh();
+    await swapWords(hub.files, call);
+    for (const p of [hub, cell]) await p.files.refresh();
+    await swapWords(hub.files, call);
+  };
+  await swapped();
+  assert.deepEqual(names(await cell.files.list()), [], 'no dates before the main portal compared');
+  for (const p of [hub, cell]) await p.files.compare();
+  await swapped();
+  const l = await cell.files.list();
+  const sha = cell.attachments.all().find((r) => r.name === 'old.zip')!.sha256;
+  assert.deepEqual(names(l).sort(), [sha, 'old.png'].sort());
+  assert.deepEqual([l.places.review.byAge['30-60'].files, l.places.review.dated.files, l.places.review.undated.files], [1, 3, 3]);
+  assert.deepEqual([l.places.attachments.dated.files, l.places.attachments.undated.files], [1, 1]);
+  assert.equal(l.places.review.weeks[1], 150, 'younger.png in ten days');
+  const said = describeList(l, retentionSettings(cell.cfg)).join('\n');
+  assert.match(said, /the move gave new dates to 8 file\(s\).*: 4 file\(s\).* count from the date of the other portal's copy, 4 file\(s\).* from the move/);
+  assert.match(said, /the other portal has a copy of 8 file\(s\).*; 1 file\(s\).* are in use here/);
+
+  // Nothing is dated earlier when the move's own time or record is not known.
+  splitAt = Infinity;
+  unreadable = true;
+  assert.deepEqual(names(await cell.files.list()), []);
+  splitAt = undefined;
+  assert.deepEqual(names(await cell.files.list()), []);
+  assert.match(cell.lines.join('\n'), /what the move copied cannot be read/);
+  [splitAt, unreadable] = [NOW - 2 * DAY, false];
+  await cell.files.list();
+  await cell.files.batch();
+  assert.equal(cell.deleted().length, 2);
+  assert.ok(fs.existsSync(path.join(cell.root, 'review/misc/w5-used.png')) && !fs.existsSync(path.join(cell.root, 'review/misc/old.png')));
 });
 
 test('w11647: over the real call to the cell, a word that names thousands of files arrives whole', async (t) => {
