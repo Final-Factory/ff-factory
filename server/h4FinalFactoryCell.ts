@@ -402,7 +402,8 @@ export function buildSplitData(hubRoot: string, agyOwner: AgyOwner) {
 
   const ffMachines: StateRecord[] = [];
   for (const m of asIdList(stateRaw.machines)) {
-    const { ssh: _ssh, sshPending: _sp, daemonExtras: _de, ...rest } = m;
+    // w11634: the CI runners stay the main portal's: a copy of their state or counts would never be refreshed there
+    const { ssh: _ssh, sshPending: _sp, daemonExtras: _de, ciRunners: _cr, ciRunnerCounts: _cc, runnerHold: _rh, ...rest } = m;
     ffMachines.push({ ...rest, id: m.id, online: false });
   }
 

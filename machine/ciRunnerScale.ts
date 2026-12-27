@@ -157,7 +157,7 @@ export class CiRunnerScale {
         runners.push({ name: r.name, root: r.root, state, ...(by ? { by } : {}), ...(word ? { plan: word } : {}), ...(health ? { health } : {}) });
         if (state === 'stopped' && start.has(lower) && this.d.start) await this.startOne(r);
       }
-      return { runners, at: new Date(this.d.now()).toISOString(), ...(this.kept ? { planAt: this.kept.at } : {}) };
+      return { runners, at: new Date(this.d.now()).toISOString(), ...(this.kept ? { planAt: this.kept.at, ...(this.kept.plan.why ? { planWhy: this.kept.plan.why } : {}) } : {}) };
     } finally {
       this.busyTick = false;
     }

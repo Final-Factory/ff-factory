@@ -29,6 +29,7 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
     assert.ok(LEGACY_FF_API.test('/api/max/activity'));
     assert.ok(LEGACY_FF_API.test('/api/providers/ffbox/conversations'));
     assert.ok(LEGACY_FF_API.test('/api/reports/r441'));
+    for (const p of ['scoreboard', 'breaks', 'markers']) assert.ok(LEGACY_FF_API.test(`/api/ci-metrics/${p}`));
     assert.equal(LEGACY_FF_API.test('/api/me'), false);
     assert.equal(LEGACY_FF_API.test('/api/projects'), false);
   });

@@ -49,7 +49,9 @@ import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
-import { TestHistory, FFU_REPO, repoNamed, localRunKey, localRunTags, parseLocalRecord, queryTestHistory, recentPrGateTestFailures, recentTestPasses, trunkRunTestFailures, type QueryArgs } from './testHistory.ts';
+import { TEST_HISTORY_CALL, cellTestHistoryAnswer, hubTestHistoryQuery, type TestHistoryQuery } from './testHistoryCell.ts';
+import { LOCAL_RUN_BODY_MAX, LOCAL_RUN_CALL, cellLocalRunAnswer, dropOldMoveBackup, moveLocalRuns, noteLocalRunStart, recordLocalRun, sendLocalRun, type LocalRunAsk, type LocalRunsDeps } from './testHistoryLocal.ts';
+import { TestHistory, FFU_REPO, repoNamed, queryTestHistory, recentPrGateTestFailures, recentTestPasses, trunkRunTestFailures, type QueryArgs } from './testHistory.ts';
 import { buildScoreboard, deriveMainBreaks } from './ciMetrics.ts';
 import { TestHistoryCi, testHistorySettings } from './testHistoryCi.ts';
 import { CiMetricsCollector } from './ciMetricsCollect.ts';
@@ -1479,32 +1481,52 @@ machines.benchHours = (id, rows) => {
 // The per-test history (w4922, docs/test-history.md): every worker's local test run, sent by its daemon, and CI's runs
 // (server/testHistoryCi.ts); the test_history tool reads it.
 const testHistory = new TestHistory({ dataDir: cfg.dataDir });
-agents.testHistoryQuery = (a, by) => queryTestHistory(testHistory, a as unknown as QueryArgs, Date.now(), by, spend, (repo, pr) => ciMetricsCollector.fetchPr(repo, pr));
-machines.testHistory = (id, sandbox, file, record) => {
-  const r = parseLocalRecord(record);
-  if (!r) return { ok: false, error: 'not a test history record (version 1)' };
-  // A finished run with no test ran nothing; a run that never finished is kept even empty: it was started.
-  if (!r.tests.length && !r.running) return { ok: true };
-  const key = localRunKey(id, sandbox, file);
-  const tags = localRunTags(agents, id, sandbox, r.session, testHistory.startTags(key));
-  // In the writer thread (w6415: 13.2 s on the loop on 2026-11-27); the daemon is answered once the run is committed, and
-  // sends the file again later when it is not.
-  return testHistory
-    // w7904: an ffu record names its repository (Final-Factory/ffu); the game's recorder names none.
-    .addRunApart({ ...r.info, source: 'local', key, repo: r.info.repo ?? testHistorySettings(cfg).repo, machine: id, sandbox: sandbox || undefined, ...tags }, r.tests)
-    .then(() => ({ ok: true }));
-};
-// A run's workers as it starts: the daemon sends its finished file later, maybe after the worker has left the sandbox.
-machines.testHistoryStarted = (id, sandbox, file) => {
-  const tags = localRunTags(agents, id, sandbox);
-  if (tags.tagged !== 'none') {
-    const key = localRunKey(id, sandbox, file);
-    void testHistory
-      .idle()
-      .then(() => testHistory.noteStart(key, tags))
-      .catch((e: Error) => console.warn(`test history start of ${id}: ${e.message}`));
+const ownTestHistory: TestHistoryQuery = (a, by) => queryTestHistory(testHistory, a as unknown as QueryArgs, Date.now(), by, spend, (repo, pr) => ciMetricsCollector.fetchPr(repo, pr));
+// w11630: a portal-only hub collects no CI, so the Final Factory cell's history answers there, never the hub's old copy.
+agents.testHistoryQuery = isPortalOnlyHub(cfg)
+  ? hubTestHistoryQuery({
+      call: (body) => {
+        const cell = projects.cellOf(HUB_PROJECT);
+        return cell && cellProxy?.call(cell, 'POST', '/internal/test-history', body, true, TEST_HISTORY_CALL);
+      },
+    })
+  : ownTestHistory;
+// w11632: a portal-only hub keeps no local run: Final Factory's workers and history are the cell's (server/testHistoryLocal.ts).
+const localRuns: LocalRunsDeps = { history: testHistory, tags: agents, repo: () => testHistorySettings(cfg).repo };
+if (isPortalOnlyHub(cfg)) {
+  const ask: LocalRunAsk = (body) => {
+    const cell = projects.cellOf(HUB_PROJECT);
+    return cell && cellProxy?.call(cell, 'POST', '/internal/test-history-run', body, true, LOCAL_RUN_CALL);
+  };
+  machines.testHistory = (machine, sandbox, file, record) => sendLocalRun(ask, { kind: 'record', machine, sandbox, file, record });
+  machines.testHistoryStarted = (machine, sandbox, file) => {
+    void sendLocalRun(ask, { kind: 'started', machine, sandbox, file }).then((a) => a.ok || console.warn(`test history start of ${machine}: ${a.error}`));
+  };
+  // The runs this hub kept between the split and now, once; tried again until the cell has them all.
+  const move = () => {
+    const at = splitAtNow();
+    // Not split, or not known when: the next try reads it again.
+    const moved = at !== undefined && Number.isFinite(at) ? moveLocalRuns(testHistory, at, ask) : Promise.reject(new Error('when this portal was split is not known'));
+    void moved.then(
+      (r) => r && console.log(`test history: this hub's local runs since the split are in the Final Factory cell: ${r.added} added, ${r.had} it had already (w11632)`),
+      (e: Error) => {
+        console.warn(`test history: this hub's local runs are not all in the Final Factory cell yet, tried again in 10 minutes: ${e.message} (w11632)`);
+        setTimeout(move, 10 * 60_000).unref();
+      },
+    );
+  };
+  setTimeout(move, 60_000).unref();
+} else {
+  machines.testHistory = (id, sandbox, file, record) => recordLocalRun(localRuns, id, sandbox, file, record);
+  machines.testHistoryStarted = (id, sandbox, file) => {
+    void noteLocalRunStart(localRuns, id, sandbox, file).catch((e: Error) => console.warn(`test history start of ${id}: ${e.message}`));
+  };
+  try {
+    if (dropOldMoveBackup(testHistory)) console.log('test history: the two-week-old copy from before the hub\'s local runs came was removed (w11632)');
+  } catch (e) {
+    console.warn(`test history: ${(e as Error).message}`);
   }
-};
+}
 setInterval(() => {
   try {
     timedRuns.tick();
@@ -4750,7 +4772,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         },
         closeUser: closeCellUser,
         applySettings: applyCellSettings,
-        readJson: (r) => readJson(r, 256 * 1024),
+        readJson: (r, maxBytes = 256 * 1024) => readJson(r, maxBytes),
         send,
         // w8913 S3: the credentials of the machines the hub assigns to this project (server/cellMachines.ts).
         machineCredential: (body) => machineCredential(cellMachineDeps(), cellIdentity!.project, body),
@@ -4863,6 +4885,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           return { status: 200, body: routeReplyRead((n) => store.readTranscript(mine.info.id, n), CHAT_TAIL, b, routesGone) };
         },
         // w9232: read-only open/recent ask_person cards and timers for a person in this cell, for cross-chat duplicate checks.
+        ...(ownsGameCi(cfg) ? { testHistory: (body: unknown) => cellTestHistoryAnswer(ownTestHistory, body), testHistoryRun: { maxBytes: LOCAL_RUN_BODY_MAX, answer: (body: unknown) => cellLocalRunAnswer(localRuns, body) } } : {}),
         personAsks: (body) => {
           const person = typeof (body as { person?: unknown })?.person === 'string' ? (body as { person: string }).person.trim() : '';
           if (!person) return { status: 400, body: { error: 'person required' } };

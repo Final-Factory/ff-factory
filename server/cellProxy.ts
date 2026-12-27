@@ -134,7 +134,7 @@ const PROVIDER_AUTH = /^Bearer\s+\S+$/;
 
 /** How long the hub waits for a cell to connect and answer (its status and headers), and for a 101 (S2a review, M3). */
 const CELL_HEADERS_MS = 60_000;
-/** The most an /internal answer may hold, and the longest an /internal call may take (S2a review, H3). */
+/** The most an /internal answer may hold, and the longest an /internal call may take (S2a review, H3), unless the call names its own. */
 const CALL_BODY_MAX = 64 * 1024;
 const CALL_DEADLINE_MS = 15_000;
 /**
@@ -724,7 +724,14 @@ export class CellProxy {
    * One /internal call to a cell, signed as the hub. Resolves to the status (0: unreachable) and the answer's first 500
    * characters, or all of it (at most CALL_BODY_MAX bytes) when `whole`.
    */
-  call(cell: CellTarget, method: string, p: string, body: unknown, whole = false): Promise<{ status: number; body: string }> {
+  call(
+    cell: CellTarget,
+    method: string,
+    p: string,
+    body: unknown,
+    whole = false,
+    { maxBytes = CALL_BODY_MAX, deadlineMs = CALL_DEADLINE_MS }: { maxBytes?: number; deadlineMs?: number } = {},
+  ): Promise<{ status: number; body: string }> {
     return new Promise((resolve) => {
       const json = JSON.stringify(body);
       let headers: http.OutgoingHttpHeaders;
@@ -747,17 +754,17 @@ export class CellProxy {
       const deadline = setTimeout(() => {
         out.destroy(new Error('timed out'));
         finish({ status: 0, body: 'timed out' });
-      }, CALL_DEADLINE_MS);
+      }, deadlineMs);
       deadline.unref?.();
       out.on('response', (r) => {
         const chunks: Buffer[] = [];
         let size = 0;
         r.on('data', (c: Buffer) => {
           size += c.length;
-          if (size > CALL_BODY_MAX) {
+          if (size > maxBytes) {
             r.destroy();
             out.destroy();
-            finish({ status: 0, body: `an answer over ${CALL_BODY_MAX} bytes` });
+            finish({ status: 0, body: `an answer over ${maxBytes} bytes` });
             return;
           }
           chunks.push(c);

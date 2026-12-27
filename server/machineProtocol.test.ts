@@ -321,6 +321,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // uncounted is only laxer than its portal, which holds the limit.
 // w10940 (no bump): `reason?: 'scan-timeout'` on `self_update_ack` (daemon to portal, optional). An older portal ignores it and
 // treats the refusal as before; an older daemon omits it, and the portal reads its old text (machineLink.ts updateRefused).
+// w11634 (no bump): `planWhy?` and `via?: 'main'` on `ci_runners`' report (daemon to portal), both optional, and a project's daemon now
+// sends the main daemon's report. An older portal drops the two fields and shows the state; an older daemon sends neither, and a
+// project's portal marks the reading it has as old.
 // w11175 (no bump): `timedSent?: string[]` on `welcome` (portal to daemon, optional). An older daemon ignores it; an older portal omits it,
 // and the daemon then keeps every old timed run (server/smallLeavings.ts).
 // w10897 (no bump): optional `looseFor` and `loose` on the light folder delete. An older daemon ignores both and refuses a folder

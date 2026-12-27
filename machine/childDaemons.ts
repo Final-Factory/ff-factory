@@ -510,6 +510,10 @@ export class ChildDaemons {
     return undefined;
   }
 
+  isFull(project: string): boolean {
+    return this.children.get(project)?.rec.profile === 'full';
+  }
+
   leaving(project: string): { leaving: boolean; leavingSince?: string } {
     const rec = this.children.get(project)?.rec;
     return { leaving: !!rec?.leaving, ...(rec?.leavingSince ? { leavingSince: rec.leavingSince } : {}) };

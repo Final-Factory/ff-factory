@@ -2,6 +2,12 @@
 
 The portal automatically collects every completed GitHub Actions workflow run's jobs, steps, and PR metadata for both **`Final-Factory/ffu`** and **`Final-Factory/FinalFactory`** into the existing per-test SQLite database (`<dataDir>/test-history.db`, [test-history.md](test-history.md)). No agent or model turn is needed to record runs.
 
+**After the split (H4) the numbers live in the Final Factory cell (w11630).** The collector runs where the project
+features run: on a portal-only hub that is the `final-factory` cell, whose `test-history.db` it fills. The hub's
+`test_history` tool asks that cell (`POST /internal/test-history`, `server/testHistoryCell.ts`) and the hub's
+`/api/ci-metrics/*` go on to it (`server/h4Forward.ts`). If the cell does not answer, the tool says so; it never shows the
+hub's old copy, which ends at the split.
+
 ## One-line query for orchestrators and workers
 
 Use the existing `test_history` tool:
@@ -66,6 +72,15 @@ green on every merge while the full batch stays red):
   another runner, so a test that fails for what one job's machine lacks passes there. `limited_checks` (2026-12-24) needed a
   `python3` that pull request gates put on PATH and main's `test` job did not.
 - **A step time-limit hit is its own cause (`ran out of time`), excluded from caused-by-a-merge** (w11419). The collector reads the runner's or GitHub Actions' own time-limit message (`ci_runs.step_timeout`, JSON: never from duration alone), along with the test programs/tests still running when cut off. Consecutive red runs with the same step and same cause collapse into one break unless a green full run lies between them (even when another job had a test that failed and then passed alone). A true hang caused by a merge is not hidden: if the same test or program is cut off in two consecutive runs, or a named test failed before the limit, it stays a real break.
+- **A full or hung graphics card is infrastructure** (w11629). ffu's test runner writes `FFU_ENVIRONMENT_FAILURE gpu-out-of-memory:`
+  or `gpu-hung-on-a-full-card:` under a GPU test program that failed for its machine. The collector keeps which tests failed only
+  in such programs (`ci_runs.environment`, JSON: null = not read yet, empty = none). Those tests are not blamed, and a red run
+  with nothing else failing is infrastructure. It stays a code break when the same test also failed without the marker in another
+  job, or when the job has another failure the marker does not explain (another test program, doctests, a second failed step);
+  the break then names that failure. The suite's own time limit beside the marker is not another failure: the hang used up the
+  time. A compile error counts whatever the marker says. A test only the card failed neither starts nor ends a break, so one that
+  was broken before stays one break. If a log of the run cannot be read, the result is the one without this rule and the row says
+  `log not readable`. This changes blame only: main still counts as red, and no merge gate, hold or alert reads the cause.
 - **Two counts, side by side** (w10822, w11419): `breaks_per_merged_pr_pct` counts every red cause, as before;
   `merge_breaks_per_merged_pr_pct` leaves out flaky tests, infrastructure, and step time-limit hits. The second is lower because of how it counts, not
   because main got better: compare each only with itself.

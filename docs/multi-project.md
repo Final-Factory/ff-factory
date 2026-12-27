@@ -1029,6 +1029,11 @@ Departures from the plan above:
   slots and writes their mode files (`ffu-take-sweep.json`, `ffu-take-admission.json`, `checkout-pin.json`,
   `ffu-rescue-refusals.json`). A hold set in the project's portal stops no runner: set it in the main one. The parent never
   gives the runners up, so a disconnect hands nothing back (machine/ciRunnerOwner.ts and its test).
+  **What the project's portal shows of them (w11634)** is the parent's word: each answer to a full-profile child's 15 s report
+  carries the parent's last look, its plan and what a hold does, and the child passes it to its portal when it changes and
+  every 5 minutes (machine/mainRunners.ts). The project's portal sends that computer no plan and no hold for the runners,
+  refuses a `ci_runners` count, and marks a reading over 15 minutes old `OLD READING` with its age; placement ignores one. A
+  light child gets none. The copy of the main portal's records made at the move leaves the runners' state and counts out.
 - **The limits of one computer count both daemons (w11584)** where a full-profile child shares the parent's root. Each daemon
   keeps its own queue of Unity starts and says in its `shared-root-facts.json` who waits there for memory, which slots it
   granted whose Unity has not shown yet, and its portal's bench marks (machine/sharedRoot.ts, machine/sharedLimits.test.ts):
@@ -1288,6 +1293,8 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
   a key reaches no other project. Refusing it at the hub too would cut off the one unbound key in use (the journal
   logs 1 at each start) and protect nothing more. Issue it again as a key bound to its person when that person next
   needs a change.
+  Each use of it is logged (w11601): `portal_logs {source: "journal", grep: "has no person (w11601)"}` shows the key's
+  name, address, path and client. Once an owner says it is replaced and removed, such keys are refused.
 - **A cell's notices reach the phones** (`server/cellNotices.ts`). People subscribe at the hub, so a cell pushes to no
   phone: in cell mode `Notifier.fired` keeps each notice and who it is for in a log of 200 (`NoticeLog`). Every 5
   seconds the hub asks each cell `POST /internal/notices` `{boot, after}` and gets at most 50 newer ones. A hub that

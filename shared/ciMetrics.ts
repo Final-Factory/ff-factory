@@ -234,6 +234,8 @@ export interface MainBreakSummary {
   redRuns: number;
   /** It began before the window asked for (w10304): shown, but counted in the window it began in. */
   carriedIn?: boolean;
+  /** A failed job's log of one of its red runs could not be read (w11629), so the cause may miss what only the log says. */
+  logUnreadable?: boolean;
 }
 
 export interface CostCauseRow {

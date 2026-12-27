@@ -107,7 +107,7 @@ import { gameSandboxes, isLight, lightFolders, lightUseText, ownLightFolders } f
 import { isLightId } from '../machine/lightFolders.ts';
 import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
 import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
-import { ciRunnersText } from './ciRunners.ts';
+import { ciRunnersText, RUNNERS_ELSEWHERE } from './ciRunners.ts';
 import { FFU_SLOT_SETTING, FFU_SLOTS_DEFAULT_MAX, FFU_SLOTS_MOST, ffuSlotCountArg, ffuSlotCountLine, ffuSlotCountOf } from '../shared/ffuSlotCount.ts';
 import { CI_MEMORY_SETTING, ciMemoryArg, ciMemoryLine, ciMemoryOf } from '../shared/ciMemorySetting.ts';
 import { HEAVY_WORK_CARRY_ON, HEAVY_WORK_WAIT, heavyPauseOf, slotPausedText, WORK_SETTINGS, WORK_SETTING_DEFAULTS, type HeavyBar, kindBarOf, untilText, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
@@ -6137,7 +6137,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const m = this.store.machines.get(placeId(id));
     const gh = this.machines.ciGithub ?? { get: () => undefined, readAt: () => undefined };
     const d = drainOf(m, this.orchestrators?.now().getTime() ?? Date.now());
-    return ciRunnersText(placeId(id), m?.ciRunners, m?.ciRunnerCounts, gh, undefined, { stops: this.machines.runnerHoldFor?.(placeId(id)), ...(d && scopeOf(d) === 'agents' ? { agentsOnly: drainHold(d) } : {}) });
+    const oldMs = this.machines.ciReadingOld(placeId(id));
+    if (this.machines.runnersElsewhere(placeId(id))) return ciRunnersText(placeId(id), m?.ciRunners, undefined, gh, undefined, { elsewhere: true, oldMs, ...(m?.runnerHold && !m.runnerHold.pause ? { stops: m.runnerHold.why } : {}) });
+    return ciRunnersText(placeId(id), m?.ciRunners, m?.ciRunnerCounts, gh, undefined, { oldMs, stops: this.machines.runnerHoldFor?.(placeId(id)), ...(d && scopeOf(d) === 'agents' ? { agentsOnly: drainHold(d) } : {}) });
   }
 
   /**
@@ -6153,6 +6155,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const mm = this.machines;
     const m = mm.require(placeId(a.machine));
     if (a.kind === undefined && a.count === undefined) return this.ciRunnersLine(m.id);
+    if (mm.runnersElsewhere(m.id)) throw new Error(`ci_runners: ${m.id}'s CI runners are not this portal's to scale: ${RUNNERS_ELSEWHERE}. Set it there. Nothing was changed.`);
     if (!a.kind || a.count === undefined) throw new Error('ci_runners: a change takes kind and count (a number, all or default); with neither it reads them back');
     if (!a.why?.trim()) throw new Error("ci_runners: a change needs why: the reason, and whose words asked for it if a person did");
     if (typeof a.count === 'number' && (!Number.isInteger(a.count) || a.count < 0 || a.count > MAX_CI_RUNNER_COUNT)) throw new Error(`ci_runners: count must be a whole number from 0 to ${MAX_CI_RUNNER_COUNT}, all or default`);
@@ -6421,7 +6424,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       mm.update(m.id, { drain: d });
       mm.syncRunnerHolds(m.id); // w5916: its CI runners drain; w11510: or go on (scope agents)
       console.log(`[machines] ${m.id} drained by ${by}: ${d.who}: "${d.words}"${d.until ? ` until ${d.until}` : ''}${d.except ? `, except ${d.except.join(', ')}` : ''}, resumes ${d.resumes}, scope ${scopeOf(d)}${was ? ` (was ${scopeOf(was)}, held throughout)` : ''} (w5878, w5895, w11510)`);
-      said = `${m.id} is drained: no new work, move or pair leg goes there${d.except ? ` (except ${d.except.join(', ')})` : ''}; the ${running.length} worker(s) running there finish${d.resumes === 'running' ? ', and the others there do not resume until it is lifted or set again with resumes all (w5937)' : ', and the others there resume as before'}.${d.until ? ` It lifts by itself at ${d.until.slice(0, 16)}Z.` : ' hold_machine lift ends it.'}${scopeOf(d) === 'agents' && this.personHeld(m.id).config ? ` But config placement.hold holds ${m.id} too, and it stops the CI runners: they go on once set_app_config placement.hold is set without ${m.id}.` : ''}`;
+      const ciGoesOn = scopeOf(d) !== 'agents' && mm.runnersElsewhere(m.id) ? ` Its CI runners go on: ${RUNNERS_ELSEWHERE}.` : '';
+      said = `${m.id} is drained: no new work, move or pair leg goes there${d.except ? ` (except ${d.except.join(', ')})` : ''}; the ${running.length} worker(s) running there finish${d.resumes === 'running' ? ', and the others there do not resume until it is lifted or set again with resumes all (w5937)' : ', and the others there resume as before'}.${d.until ? ` It lifts by itself at ${d.until.slice(0, 16)}Z.` : ' hold_machine lift ends it.'}${scopeOf(d) === 'agents' && this.personHeld(m.id).config ? ` But config placement.hold holds ${m.id} too, and it stops the CI runners: they go on once set_app_config placement.hold is set without ${m.id}.` : ''}${ciGoesOn}`;
     }
     this.markHoldAsksSet(m.id, a.action, by, workId);
     return `${said}\nRead back live: ${this.holdReadbackOf(m.id)}`;
@@ -10610,6 +10614,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * the daemon has not answered yet. w9235: with no hold, what the machine's own pause does to them. Undefined with neither.
    */
   private runnerHoldLine(m: Machine): string | undefined {
+    if (this.machines.runnersElsewhere(m.id)) {
+      const main = runnerHoldText(m.runnerHold);
+      if (main) return `${main} (the main portal's)`;
+      return this.machines.runnerHoldFor?.(m.id) ? 'runners: go on (a hold in this portal stops no CI runner: hold the computer in the main portal for that)' : undefined;
+    }
     if (!this.machines.runnerHoldFor?.(m.id)) {
       if (m.runnerHold?.pause) return runnerHoldText(m.runnerHold);
       const d = drainOf(m, this.orchestrators?.now().getTime() ?? Date.now());
@@ -10930,7 +10939,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         // Its CPU use over the last minute (w2054): placement spills past it at placement.spillAtPercent.
         ...(this.machines.cpuOf(m.id) !== undefined ? { cpuPct: this.machines.cpuOf(m.id) } : {}),
         // w10073: busy CI runners on this computer (Machine.ciRunners) count toward loadOf so local builds avoid CI-busy boxes.
-        ...(m.ciRunners?.runners.filter((r) => r.state === 'busy').length ? { ciBusy: m.ciRunners.runners.filter((r) => r.state === 'busy').length } : {}),
+        // w11634: never from an old reading, whose jobs ended long ago
+        ...(this.machines.ciReadingOld(m.id) === undefined && m.ciRunners?.runners.filter((r) => r.state === 'busy').length ? { ciBusy: m.ciRunners.runners.filter((r) => r.state === 'busy').length } : {}),
         ...(legsHere.length ? { legs: legsHere } : {}),
         // It takes no timed runs (w1861), or runs no game players, which a timed leg runs (w4621): timed work goes elsewhere.
         ...(timedPlacementRefusalOf(m) ? { noTimedRuns: timedPlacementRefusalOf(m) } : {}),
@@ -14860,7 +14870,9 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     const pinOn = this.machineOf(a.sandbox, a.machine);
     // w8420: build or test work never starts on a computer that takes none (LothLaptop), named or not; read-only agent
     // work still does. Refused before a pin or a clean-up mark is saved, so a refused start leaves no pin there.
-    const noBuild = !pinOn ? undefined : a.pair_sandboxes?.length ? kindBarOf(pinOn, 'players') : barredWorkOf(workBarsOf(pinOn), w ? { ...w, needs } : { needs, title: '', brief: '', notes: [] }, a.prompt, pinOn);
+    // w11636: disk_cleanup on this very start counts here, before it is saved.
+    const cleans = a.disk_cleanup && pinOn ? { diskCleanup: { machine: pinOn, by: 'the dispatcher', at: new Date().toISOString() } } : {};
+    const noBuild = !pinOn ? undefined : a.pair_sandboxes?.length ? kindBarOf(pinOn, 'players') : barredWorkOf(workBarsOf(pinOn), w ? { ...w, needs, ...cleans } : { needs, title: '', brief: '', notes: [] }, a.prompt, pinOn);
     if (noBuild) throw new Error(`${workBarText(pinOn!, noBuild)}. Start it on another computer, or leave it Queued (decide_work queue): it waits for one.`);
     if (a.pin_words?.trim()) {
       if (!w || !pinOn) throw new Error('pin_words goes with a work_id and the sandbox the person named');

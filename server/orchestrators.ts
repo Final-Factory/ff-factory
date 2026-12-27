@@ -6293,6 +6293,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   markDiskCleanup(w: WorkItem, machine: string, by: string): string {
     if (w.diskCleanup && same(w.diskCleanup.machine, machine)) return `${w.id} is already a disk clean-up of ${machine}.`;
     w.diskCleanup = { machine, by, at: this.now().toISOString() };
+    this.roomFlags.delete(w.id);
     this.stamp(w, `${by}: a disk clean-up of ${machine}: its workers there start past the low-disk gate (down to ${DISK_CLEANUP_FLOOR_GB} GB free)`);
     this.store.putWork(w);
     return `${w.id}: marked a disk clean-up of ${machine}; its workers there start past the low-disk gate, down to ${DISK_CLEANUP_FLOOR_GB} GB free.`;
@@ -6302,6 +6303,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (!w.diskCleanup) return `${w.id} is not marked a disk clean-up.`;
     const was = w.diskCleanup.machine;
     w.diskCleanup = undefined;
+    this.roomFlags.delete(w.id);
     this.stamp(w, `${by}: no longer a disk clean-up of ${was}`);
     this.store.putWork(w);
     return `${w.id}: no longer a disk clean-up of ${was}; its workers wait at the low-disk gate like any other.`;
