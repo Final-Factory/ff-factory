@@ -244,6 +244,16 @@ test('w11696: a worker does not count itself in the one-at-a-time slot of its ow
   assert.equal(plan(), undefined, 'the slot is its own');
   env.live.set('own-claude-1', ['s2']);
   assert.equal(plan()?.model, NEON, 'another worker has it');
+  // The same with a second token that serves another computer only, on own-first and on the portal pool.
+  for (const pool of ['own-first', undefined]) {
+    const two = setup(t, [OWN_1, OWN_2, OWN_G], pool);
+    two.lists(['opus'], [NEON]);
+    two.pct.set('own-claude-1', { weekly: 96 });
+    two.vault.update('own-claude-2', { machines: ['other'] });
+    two.live.set('own-claude-1', ['s1']);
+    const at = { ...i, account: two.keyOf('own-claude-1') } as SessionInfo;
+    assert.equal((two.agents as unknown as { modelPlan(i: SessionInfo, h: WorkItem[]): unknown }).modelPlan(at, []), undefined, String(pool));
+  }
 });
 
 test('w11696: an own Claude token for some computers or other roles is room only for a worker it serves', (t) => {

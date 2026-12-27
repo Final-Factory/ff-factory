@@ -5041,7 +5041,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const starting = first && isOpen(first) && !first.movedOff?.[i.id] ? first : undefined;
     const w = (i.ranFor && hand.length > 1 ? hand.find((x) => isSamePerson(personForWork(this.cfg, x), i.ranFor!)) : undefined) ?? hand[0] ?? starting;
     const person = (w ? this.modelPersonFor(w.id, undefined) : undefined) ?? i.ranFor ?? i.requestedBy?.userId;
-    let out = fromProvider.workerOut(person, { live: opts?.live, info: i, machine: i.machineId });
+    let out = fromProvider.workerOut(person, { live: opts?.live, info: i, except: i.id, machine: i.machineId }); // its own one-at-a-time slot is no reason to move it
     let picked: { model: string; engine: ModelEngine } | undefined;
     if (out) {
       picked = this.pickFallbackModel(fromEngine, person, i.modelList === 'small', { allowHeldTarget: out.cap, machine: i.machineId });
@@ -10415,14 +10415,16 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       const others = legs.map((x, k) => `leg ${k + 1}${k ? '' : ' (host)'} ${x.label}`).join(', ');
       const role = `\n\n## Your leg of this pair run (w1945)\n${legs.length === 1 ? `You are the only leg of this pair run, in ${l.label}: run the host and the client on this computer, side by side (an ffnightly.py MP scenario on the default lab starts both), the host held at 20 fps with --slow-host 20 (w4596). No other leg or worker is waiting for you, so there is nobody to message_pair.` : `You are leg ${i + 1} of ${legs.length}${i ? ', a client: join the host once it says it listens' : ', the host: start the run and say where it listens'}, in ${l.label}. The legs, all started together just now: ${others}. Talk to the other legs with \`mcp__machine__message_pair\` (each message reaches every other leg's worker; theirs come back to you as messages, and a message resumes a leg that ended its turn): the host says its address and port once it listens, a client says when it has joined. Wait for each other in one call (an until loop) or end your turn; never poll with short check-ins. Build and run the same commit on every leg.`} ${PLAYERS_IN_SANDBOX}${w.pair?.for ? `. The host leg ends with the result in a line "For ${w.pair.for}:" (what ran, the commit every leg ran, what the check compared and found, any desync report files), which resumes ${w.pair.for}'s worker` : ''}. ${legs.length > 1 ? 'A leg that fails says so to the others with message_pair before it ends. ' : ''}Every leg ends with DONE: ${w.id} once the run is over (Learned: as the request rules say).${this.cachedPlayerLine(w, l.machine) || this.fetchPlayerLine(w, l.machine)}`;
       const prompt = `${a.prompt}${role}${requestAsFiled(w, a.prompt)}${this.handoverFor(w, this.target(l.ref), handed.branch)}${w.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(l.ref))) : ''}${requestLineRule(w)}`;
-      const s = this.startWorker({ sandbox: l.ref, prompt, title: jobTitle(w.id, `${a.title} (leg ${i + 1}/${legs.length})`, { clip: true }), model: this.startModel(picked, legForced, legPerson, small, l.machine), ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w.id });
+      const legModel = this.startModel(picked, legForced, legPerson, small, l.machine);
+      const s = this.startWorker({ sandbox: l.ref, prompt, title: jobTitle(w.id, `${a.title} (leg ${i + 1}/${legs.length})`, { clip: true }), model: legModel, ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w.id });
       if (s.info.status === 'error') {
         for (const x of started) this.sessions.get(x.session)?.stop();
         throw new Error(`leg ${i + 1} on ${l.label} did not start: ${s.info.statusDetail}.${started.length ? ` The leg${started.length > 1 ? 's' : ''} started before it (${started.map((x) => x.session).join(', ')}) ${started.length > 1 ? 'were' : 'was'} stopped, so no sandbox waits for a pair that is not running.` : ''} Start the pair again on free sandboxes, or queue it.`);
       }
       this.lastPlaced = l.machine;
       started.push({ session: s.info.id, sandbox: l.label });
-      this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${picked.note} as leg ${i + 1} of its pair run${why}`, { overrideGate: a.override_gate });
+      const legNote = legModel ? picked.note : liveDefaultNote(this.cfg, picked.note, legForced, this.workerForcedModel(legPerson, small, undefined, l.machine), legPerson && this.identity.get(legPerson)?.displayName || legPerson, a.model_reason);
+      this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${legNote} as leg ${i + 1} of its pair run${why}`, { overrideGate: a.override_gate });
       lines.push(`leg ${i + 1}${i ? '' : ' (host)'}: agent ${s.info.id} in ${l.label}${handed.note}${this.queuedLine(s.info.id)}`);
     }
     this.orchestrators.pairStarted(w.id, started, crossOs ? { crossOs } : {});
