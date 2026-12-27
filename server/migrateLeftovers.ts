@@ -16,7 +16,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { PROJECT_ID } from './auth.ts';
 import { DELETED_FILE } from './dataGuard.ts';
-import { RECOVERED_DIR, lstat, plainSize } from './h4Files.ts';
+import { RECOVERED_DIR, lstat as lstatOf, plainSize } from './h4Files.ts';
 import { guardDeletes } from './h4KeepSettings.ts';
 import { archiveFiles, packedBytes } from './leftoversArchive.ts';
 import { candidate, isPacked, ownTimes, Texts, unusedDays, usedBy, type Candidate } from './leftoversUnused.ts';
@@ -64,6 +64,15 @@ export interface Leftovers {
 
 const slash = (p: string) => p.split(path.sep).join('/');
 const posix = process.platform !== 'win32';
+/** Nothing is there when what is above it is a file, too (Linux fails on that). */
+const lstat = (f: string) => {
+  try {
+    return lstatOf(f);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOTDIR') return undefined;
+    throw e;
+  }
+};
 
 // ---------------------------------------------------------------- the folder itself
 
