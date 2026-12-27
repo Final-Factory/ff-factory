@@ -213,7 +213,11 @@ export function planOpenPrs(x: {
   // One let go before stays free while there is any room: held again for the next one's turn, it would go back and forth
   // between Blocked and Queued for as long as every computer is busy.
   const kept = room ? order.filter((w) => had(w) && !heldOn(w)) : [];
-  const again = order.filter((w) => had(w) && heldOn(w)).slice(0, Math.max(0, room - kept.length));
+  // The least tried goes first (each release adds to its turn), or the first of them would take every place left.
+  const again = order
+    .filter((w) => had(w) && heldOn(w))
+    .sort((a, b) => x.turns.get(a.id)! - x.turns.get(b.id)!)
+    .slice(0, Math.max(0, room - kept.length));
   const free = new Set([...order.filter((w) => !had(w)).slice(0, room), ...kept, ...again].map((w) => w.id));
   return { repo, limit, room, free, what, ...(unknown ? { unknown } : {}) };
 }

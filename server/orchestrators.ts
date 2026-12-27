@@ -7074,11 +7074,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const gated = this.gateProblem(w, input.override_gate);
       if (gated) throw new Error(`${gated} It waits for those, not for capacity: leave it blocked.`);
       if (input.override_gate?.trim() && gatesOf(w).every((g) => g.kind === 'openprs')) this.passOpenPrLimit(w, `a person ("${clip(input.override_gate.trim(), 120)}")`);
-      const legs = w.pair?.started ? undefined : input.pair_legs;
-      if (legs !== undefined && !(Number.isInteger(legs) && legs >= 1 && legs <= PAIR_MAX_LEGS)) throw new Error(`pair_legs is the number of legs of a pair run, 1 to ${PAIR_MAX_LEGS}, not ${legs}`);
+      // w1945: a two-machine run filed by hand (w1936, Ben's sync run for PR #2340) is marked a pair as it is queued, so its room,
+      // its WRONG flag and the hold read all its legs; a worker's request_pair marks its own.
+      if (input.pair_legs !== undefined && !(Number.isInteger(input.pair_legs) && input.pair_legs >= 1 && input.pair_legs <= PAIR_MAX_LEGS)) throw new Error(`pair_legs is the number of legs of a pair run, 1 to ${PAIR_MAX_LEGS}, not ${input.pair_legs}`);
+      const marked = input.pair_legs && !w.pair?.started ? { ...(w.pair ?? {}), legs: input.pair_legs, legsSaid: true as const } : w.pair;
+      // w2459: a pair run filed by hand whose words say it needs Steam (a lobby, a Steam join) gets the Steam mark too.
+      const steamed = marked && !marked.steam && !marked.noSteam && !marked.started && input.pair_legs && mentionsSteam(w.title, w.brief) ? { ...marked, steam: STEAM_READ } : marked;
+      const pair = steamed && !steamed.menus && !steamed.noMenus && !steamed.steam && !steamed.started && input.pair_legs && mentionsMenus(w.title, w.brief) ? { ...steamed, menus: MENUS_READ } : steamed;
       const overPrs = this.openPrStart(w, { starting: true, needs: [...new Set((input.needs ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean))] });
-      if (overPrs && legs) {
-        w.pair = { ...(w.pair ?? {}), legs, legsSaid: true };
+      if (overPrs && pair) {
+        w.pair = pair;
         this.store.putWork(w);
       }
       if (overPrs) return `${w.id} is not queued: ${overPrs}. That is no capacity wait; it starts by itself when there is room.`;
@@ -7100,13 +7105,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (noTimed) throw new Error(noTimed);
       const kind = needsOf(w);
       const facts = this.roomNow();
-      // w1945: a two-machine run filed by hand (w1936, Ben's sync run for PR #2340) is marked a pair as it is queued, so its room,
-      // its WRONG flag and the hold read all its legs; a worker's request_pair marks its own.
-      if (input.pair_legs !== undefined && !(Number.isInteger(input.pair_legs) && input.pair_legs >= 1 && input.pair_legs <= PAIR_MAX_LEGS)) throw new Error(`pair_legs is the number of legs of a pair run, 1 to ${PAIR_MAX_LEGS}, not ${input.pair_legs}`);
-      const marked = input.pair_legs && !w.pair?.started ? { ...(w.pair ?? {}), legs: input.pair_legs, legsSaid: true as const } : w.pair;
-      // w2459: a pair run filed by hand whose words say it needs Steam (a lobby, a Steam join) gets the Steam mark too.
-      const steamed = marked && !marked.steam && !marked.noSteam && !marked.started && input.pair_legs && mentionsSteam(w.title, w.brief) ? { ...marked, steam: STEAM_READ } : marked;
-      const pair = steamed && !steamed.menus && !steamed.noMenus && !steamed.steam && !steamed.started && input.pair_legs && mentionsMenus(w.title, w.brief) ? { ...steamed, menus: MENUS_READ } : steamed;
       // w2459: on a fleet with too few computers signed in to different Steam accounts it waits for no capacity: Blocked.
       const steamShort = pair && !pair.started ? this.steamShortOf(pair) : undefined;
       if (pair && steamShort) {
@@ -12581,6 +12579,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.openPrHeld = undefined;
     if (!rest.length && w.status === 'blocked') {
       w.status = held?.queued ? 'queued' : 'new';
+      // Undecided from now: the store would count from updatedAt, which a turn leaves alone, and call it stalled.
+      if (!held?.queued) w.undecided = { since: this.now().toISOString() };
       if (held?.queued) w.queuedFor = { at: this.now().toISOString(), ...(held.needs ? { needs: held.needs } : {}) };
       w.gateEndedAt = this.now().getTime();
     }
@@ -12635,7 +12635,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (of.every((w) => (this.openPrTurns.get(w.id) ?? 0) >= OPEN_PR_TURN_MS)) for (const w of of) if (w.status === 'blocked') this.openPrTurns.delete(w.id);
       for (const w of of) {
         if (!plan.free.has(w.id)) this.holdOnOpenPrs(w, plan);
-        else if (w.status !== 'blocked') this.openPrTurns.set(w.id, (this.openPrTurns.get(w.id) ?? 0) + since);
+        else if (w.status !== 'blocked') {
+          // Time counts up to one turn: past it only releases add, so those that had theirs alternate.
+          const had = this.openPrTurns.get(w.id) ?? 0;
+          if (had < OPEN_PR_TURN_MS) this.openPrTurns.set(w.id, Math.min(OPEN_PR_TURN_MS, had + since));
+        }
       }
       const said = plan.unknown ?? plan.what;
       if (this.openPrSaid.get(key) === said) continue;
@@ -12652,7 +12656,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const at = plans.of(w);
       if (gates.length > 1) this.dropOpenPrGate(w, 'it waits on something else first; the limit is looked at again after that');
       else if (!at || at.exempt || !at.candidate) this.releaseOpenPr(w, at?.exempt ?? 'no limit applies to it now');
-      else if (at.plan.free.has(w.id)) this.releaseOpenPr(w, `it is its turn: ${at.plan.what}`, true);
+      else if (at.plan.free.has(w.id)) {
+        this.openPrTurns.set(w.id, (this.openPrTurns.get(w.id) ?? 0) + 60_000);
+        this.releaseOpenPr(w, `it is its turn: ${at.plan.what}`, true);
+      }
       else continue;
       did.push([w.id, `no longer held on open pull requests${at?.exempt ? ` (${at.exempt})` : ''}`]);
     }

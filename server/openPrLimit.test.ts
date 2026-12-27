@@ -429,11 +429,45 @@ test('w11690: a person\'s words start a request with no other gate at the first 
 
 test('w11690: a pair run queued over the limit keeps its legs', async (t) => {
   const e = counted(t, 25);
-  putRequests(e.store, [row(1, { status: 'new', queuedFor: undefined })]);
+  putRequests(e.store, [row(1, { status: 'new', queuedFor: undefined, brief: 'Join over a Steam lobby.' })]);
   const r = await e.call(e.dispatcher().info, 'decide_work', { id: 'w1', action: 'queue', pair_legs: 2, note: 'a pair run' });
   assert.match(r.text, /w1 is not queued/);
   assert.equal(e.store.work.get('w1')!.pair?.legs, 2);
+  assert.ok(e.store.work.get('w1')!.pair?.steam, 'its Steam mark too');
   e.at.open = 20;
   e.o.openPrPass();
   assert.deepEqual([e.status('w1'), e.store.work.get('w1')!.pair?.legs], ['queued', 2]);
+});
+
+test('w11690: of two urgent requests that had their turn, neither stays held behind the other while a backlog waits', (t) => {
+  const e = counted(t, 24);
+  putRequests(e.store, [row(1, { priority: 'urgent' }), row(2, { priority: 'urgent' }), ...Array.from({ length: 20 }, (_, i) => row(i + 3))]);
+  const look = (open: number) => {
+    e.at.open = open;
+    e.at.countAt = e.at.now += MIN;
+    return e.o.openPrPass().map(([id]) => id);
+  };
+  for (let n = 0; n < 70; n++) look(24);
+  const again: string[] = [];
+  for (let n = 0; n < 4; n++) {
+    look(25);
+    assert.deepEqual([e.status('w1'), e.status('w2')], ['blocked', 'blocked']);
+    again.push(...look(24).filter((id) => id === 'w1' || id === 'w2'));
+  }
+  assert.ok(again.includes('w1') && again.includes('w2'), `each gets a place in turn: ${again.join()}`);
+});
+
+test('w11690: a New request let go again counts as undecided from then, not from before its hold', (t) => {
+  const e = counted(t, 25);
+  putRequests(e.store, [row(1, { status: 'new', queuedFor: undefined })]);
+  e.o.openPrPass();
+  for (let n = 0; n < 2; n++) {
+    e.at.open = 25;
+    e.o.openPrPass();
+    assert.equal(e.status('w1'), 'blocked');
+    e.at.countAt = e.at.now += 3 * 60 * MIN;
+    e.at.open = 20;
+    e.o.openPrPass();
+    assert.deepEqual([e.status('w1'), Date.parse(e.store.work.get('w1')!.undecided!.since)], ['new', e.at.now]);
+  }
 });
