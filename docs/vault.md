@@ -186,7 +186,8 @@ the portal is `anyone` unless its adder says otherwise (w10804); any other kind,
 An `owner` entry serves work its owner asked for; a `claude` or `github` one also serves the work of a person whose pool
 setting names that owner (w1717, section 4: lothsahn's work runs on ben's pool this way), so naming a pool is not a second
 permission its owner gives. In a project's cell, an entry the hub lent there serves every member on the portal pool (w10805, section 17); under `own-first` an `owner` one still serves only its owner (w11685). A pool setting of `vault:<name>` reaches an `owner` entry only for its own owner. One exception
-is the portal's own setting: `orchestrator.agySignIn` (section 16) puts every coordinator on the one Google sign-in it names.
+is the portal's own setting: `orchestrator.agySignIn` (section 16) puts the dispatcher, and the
+orchestrator of everyone on the portal pool, on the one Google sign-in it names.
 
 **Who changes an entry's sharing (w10948).** Only the entry's owner or the admin changes its owner, `share`, roles or machines,
 or switches it back on (`PATCH /api/vault/<name>`, `sharingChanges` in `server/vault.ts`): another portal owner gets a 403
@@ -287,12 +288,26 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   slot-taken on `one-at-a-time`); its candidate is the pool's winning token (`Vault.pools`),
   carrying its `score`, `resetsAt`, and `hasSessionLimit` (`!noSessionLimit`). A pinned dispatcher token (`claudeAccounts.dispatcher: "vault:<name>"`)
   is also checked so a refused or exhausted pin is skipped in favour of its fallback (`w9590`). A Gemini model can run when the Antigravity
-  sign-in it would use is in the vault (config `orchestrator.agySignIn` for every coordinator when set, w8996; else the
+  sign-in it would use is in the vault (config `orchestrator.agySignIn` when set, for the dispatcher and people on the portal pool, w8996, w11696; else the
   person's pool's, the system payer's for the dispatcher), the portal's agy is in place, its coordinator is not in an agy
   fall-back window, and that sign-in's last `agy usage` check (AgyAccounts, `agyGeminiQuota`) shows no Gemini window at 100%;
   its score uses both the Gemini weekly meter and the 5-hour meter (a missing or already-reset 5-hour meter counts as 0% used
   = full `1.0×` room; a 5-hour-only group with no weekly meter scores over its 5-hour window with offset 0). A skip is silent
   in the chat and shown in Settings ("X skipped: why").
+- **The pool setting comes before the list (w11696).** lothsahn, 2026-12-27: "it's about fully using all my own subs first
+  before falling back. The pool setting should have priority over the model selection." The setting (the choices table
+  below) says which accounts may be used; the list then picks a model among those. Under `own-first` the whole list,
+  Primary then Fallback, is resolved on the person's own accounts of every provider first (`Agents.resolveModels`), and on
+  the shared ones only when none of its models can run on an own account; so a later model on an own account comes before
+  the first model on a shared one. When no listed model can run on any own account the list is resolved on the shared
+  accounts: the setting never adds a model the person did not list. A stopped or idle worker on an own account follows the
+  same rule when every own account of its provider is out: it moves to another provider's own account with a hand-off
+  (`providerFallbackPlan`), except one whose model a person named; one already on a shared account stays there. A person who
+  chose a pool (own-first, a pin, another person's) has their own orchestrator on that pool too: config
+  `orchestrator.agySignIn` is the sign-in of the dispatcher and of people on the portal pool.
+  "Has room" is the pool's own rule: a worker's Claude account below its 5-hour hold, weekly retirement and caps; an
+  orchestrator's Claude account until it is used up, refused or capped; a Google account below the portal's weekly cap,
+  healthy and not used up.
 - **Where it applies.** Every worker start reads the list then (`workerForcedModel`); an Auto list that picks its first entry
   keeps the w8628 and w8703 rules (Auto, routine turns, a small start's own Sonnet). A running worker follows a list change at
   its next turn within its engine only: a Claude worker never moves to agy or back (`runsOn`) for a normal preference change,
@@ -437,7 +452,7 @@ my default pool for another operator (ben) and then all my billing goes there, o
   | Value | Label | Whose accounts |
   |---|---|---|
   | `pool` (no key stored, the default) | Portal pool (shared accounts) | every account that serves the person: their own and the shared ones |
-  | `own-first` | Use my own accounts first | their own while one has room, then those shared with anyone; never another person's `owner` one, lent by the hub or not (w11685) |
+  | `own-first` | Use my own accounts first | every account of their own, whatever model it runs, until none has room; only then those shared with anyone; never another person's `owner` one, lent by the hub or not (w11685) |
   | another login | <Name>'s pool | that person's accounts, with their limits |
   | `vault:<account>` | Pin: <account> | that account only |
 
@@ -598,7 +613,7 @@ code and covered by `server/tokenSwitch.test.ts`:
   room, and never on another pool's (lothsahn, 2026-11-26: "If it's out of quota it should pick another sub within that pool. It
   shouldn't use a different pool"); with none, it waits, and its log and alert say "every token of ben's pool ... is out, so it
   waits and never runs on another pool; the first to reset is <token>, at <time>" (`dispatcherWait`). Pinned to one token
-  (`"vault:<name>"`) it waits for that token's reset. The ops worker starts a fresh process for every job.
+  (`"vault:<name>"`) it waits for that token's reset. Before it waits it goes on to its list's Gemini model (w11700, below). The ops worker starts a fresh process for every job.
 - **A config change applies at once, between turns** (w5921, lothsahn: "Changing that config should take effect immediately.
   If it requires a restart the dispatcher should be restarted."). `Agents.applyAccountConfig` runs right after
   `set_app_config claudeAccounts.dispatcher`, at the end of `set_pool`, and every 30 s (`server/index.ts`): each live, idle
@@ -774,7 +789,7 @@ used up):
 | The **ops worker** (w1112) | **Never held by the caps** (lothsahn, 2026-10-12: "The ops worker should not hold based on tokens, just like the dispatcher"): like the orchestrator below, it runs on the person's token with the most room while any is only past its caps, one at a time not binding it, but it takes the dispatcher's reserved token **last**, after every other token not used up. Once every token is used up (100%: Claude refuses them) it does not start: "<person>'s Claude token pool is used up, so the orchestration worker cannot start until a token resets (...)" with the reset (`poolRunEnv`). Its job is short and rare (a deploy, a restart, a machine update) and a person asked for it in their own words, so a cap that keeps workers from eating the person's own use has nothing to keep here |
 | A person's own **orchestrator** | **Uses the pool up**: while some token is only past its caps (held, one-at-a-time, retired) but not used up, it runs on the one with the most room (the soonest reset on a tie), and the one-at-a-time rule does not bind it. A token inside the dispatcher's reserve (next section) is used before any of those, and only when no other token passes its caps. Once every token is used up it **stops** with the reason and the next reset on the dashboard; there is no override and no fallback |
 | A token **inside the dispatcher's reserve**, when no other token of the person has room (w971) | A worker or a standing agent is **held** like at any limit (the reason names the buffer and when it lifts); the person's orchestrator runs on it, as it did before; the ops worker runs on the person's other tokens past their caps first and on it only when it is the last one not used up (w1112) |
-| The **dispatcher** | The token `claudeAccounts.dispatcher` pins (w996, "The dispatcher on a vault token" below) and is never held; unpinned, the system payer's pool like an orchestrator (w1078). A pinned token the vault cannot give stops it with the reason |
+| The **dispatcher** | The token `claudeAccounts.dispatcher` pins (w996, "The dispatcher on a vault token" below) and is never held; unpinned, the system payer's pool setting: their own tokens, the one it pins, or the person's it names, never a shared or lent one unless the payer has no enabled Claude token of their own (w1078, w11700). A pinned token the vault cannot give stops it with the reason |
 
 **What a token at the one-at-a-time limit is (w747, relabelled w979).** A token at 95% weekly is not over its cap: it still
 works, one process at a time, until 99%. Under each pooled token the portal's accounts list, `system_status` ("Claude token
@@ -918,8 +933,19 @@ config check refuses the value for the orchestrator. What it changes, each point
   `server/agents.ts`), at each process start; since w5921 a change restarts it between turns (`applyAccountConfig`, above). The entry
   needs no role or machine grant, and does not have to be the dispatcher's person's: the setting is the consent.
 - **Unpinned (w1078).** With no pin (`claudeAccounts.dispatcher` unset, or `"vault"`, which `set_app_config` stores as no key),
-  the dispatcher runs on the system payer's pool (`poolRunEnv` with `identity.systemPayer()`), picked like an orchestrator's.
+  the dispatcher runs on the system payer's pool (`poolRunEnv` with `identity.systemPayer()`).
   Before w1078 it stayed on the token file or the host token.
+- **One rule for the accounts it may use, and Gemini before it waits (w11700).** `Agents.dispatcherAccount` says which Claude
+  tokens those are: the config's pin or pool; else, by the system payer's pool setting, the token it pins, the tokens owned
+  by the person it names, or the payer's own (portal pool and own-first). A token somebody shares or lends is never one of
+  them, except for a payer with no enabled Claude token of their own (a portal on lent ones): then what is shared with them is. A pin
+  to a token no longer shared with the payer gives it none. Its model list, its start (`orchestratorEnv`) and its move and wait (`dispatcherMove`, `dispatcherWait`) all read it.
+  *Why:* on 2026-12-27 a portal's own Claude tokens were all refused while a lent one had room; the list and the start
+  counted the lent one, the move check stopped the dispatcher for it, and its Gemini fallback was never tried. With no room
+  under the rule the list goes on to its Gemini entry (a list with none: w9590's fallback), and it returns to Claude at the
+  next 30-second pass after a token has room. When Gemini cannot run either, the waiting line and alert end with "no
+  fallback was used: gemini-4-neon: <why>". A payer pinned to a Claude account has no Google account by that pin, so there the
+  fallback needs `orchestrator.agySignIn` or a `claudeAccounts.dispatcher` value.
 - **The reserve moves with it** (`reservedCredentials` in `server/secrets.ts`). The 5%-a-day weekly and 20% 5-hour buffer
   (the numbers above, `vault.pool.reservePerDayPercent` / `reserveSessionPercent`) is kept on that token from the next look,
   matched by its fingerprint. So the rule holds on the pinned token: no new worker, standing agent, ops worker or orchestrator while the
@@ -2042,10 +2068,16 @@ script gets it from `deployToken.ts` over file descriptor 3; run by hand, that p
 | `this computer's own login` | the fallback worked |
 | `failed with this computer's own login too` | the step failed; the script's own error follows |
 
-(The VM's scripts write "machine" for "computer".) In the VM: `journalctl -u fff-update -u fff-base-refresh | grep w11642`,
-or `portal_logs` with `w11642`. A deploy starts with the scripts the deploy before it installed, so the deploy that brings
-w11642 writes no `app:` line; the next one does. `fff-base-refresh` writes `base: fetch` from its first run after that
-deploy, and as the game's repository is private, that line shows the token really used.
+(The VM's scripts write "machine" for "computer".) In the VM: `journalctl -u fff-update -u fff-base-refresh | grep w11642`.
+With `portal_logs`, search for `w11642` in two sources: `updater` for the `app:` steps and `base_refresh` for `base: fetch`
+(`journal` does not include it).
+
+A deploy starts with the scripts the deploy before it installed, then runs the new release's own `install.sh`, which fetches
+once more with the new scripts. So the deploy that brought w11642 (2026-12-27, a3097fa) wrote one `app: fetch`: `FALLBACK …: no
+current release that can read the vault`, since the release still running was older, then `no login asked for (a public
+repository)`, so no login was used. From the next deploy on, `app:` steps can read the vault. They still prove little, as
+ff-factory is public. The proof is `base: fetch`: the game's repository is private, so `vault token …` there means GitHub took
+the vault's token. A portal with no base clone (`fffctl base-clone remove`) writes no such line.
 
 **A new portal has no vault yet.** Its first clones say `FALLBACK …: first-time set-up: …` and use the login the computer has:
 in the VM the one `fffctl gh-login` gives it (the installer asks for it, deploy/vm/RUNBOOK.md); elsewhere the person's `gh auth login`.
@@ -2298,7 +2330,8 @@ how it was read: pools (`Vault.pools`, system_status, `fffctl vault list`) liste
   pool, and system_status has one line per pool that holds one, marking the sign-in the coordinators run on. Metadata
   only: no value leaves the vault through either.
 - `orchestrator.agySignIn` takes `vault:<entry name>`, `pool:<login>` (the oldest sign-in that person owns; never someone
-  else's shared one) or the bare name. `Vault.agyForPin` reads it for every coordinator (`coordinatorAgyEnv`).
+  else's shared one) or the bare name. `Vault.agyForPin` reads it for every coordinator (`coordinatorAgyEnv`); since w11696
+  that is the dispatcher and people on the portal pool, and a person who chose a pool runs on that pool's Google account.
 - Nothing migrates: the live file needed no change, so the deploy rewrites no byte of it, and a rollback reads it as
   before (tested on a copy of the live layout, `server/vaultSubscriptions.test.ts`). The live setting stays `agy-ben`, and
   `agy-ben` keeps `share: anyone`. Routing is unchanged: every coordinator on Gemini still runs on Ben's sign-in, and a

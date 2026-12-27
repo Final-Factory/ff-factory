@@ -602,6 +602,24 @@ test('a conversation that Claude Code wrote on is archived, and says so', async 
   assert.equal(why['s2.jsonl'], 'no portal has it');
 });
 
+
+test('the removal names the five largest files it removed, and how many more there were', async () => {
+  const script = path.join(import.meta.dirname, 'migrateLeftovers.ts');
+  for (const n of [0, 3, 8]) {
+    fs.rmSync(path.join(root, 'migrate/stage'), { recursive: true, force: true });
+    fs.mkdirSync(path.join(root, 'migrate/stage'), { recursive: true, mode: 0o700 });
+    // File i is i kB, so the order by name is not the order by size.
+    for (let i = 1; i <= n; i++) put(`${B}/transcripts/f${i}.jsonl`, 'x'.repeat(i * 1000));
+    const { seen } = (await compareLeftovers(root))!;
+    const r = spawnSync(process.execPath, [script, root, '--remove', '--by', 'ben', '--seen', seen, '--lose', String(n)], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    const [totals, ...named] = r.stdout.trimEnd().split('\n');
+    assert.match(totals, new RegExp(`^Removed .*: ${n} files, by ben\\.`));
+    const want = Array.from({ length: Math.min(n, 5) }, (_, k) => `  beast/data/transcripts/f${n - k}.jsonl (${n - k}.0 kB)`);
+    assert.deepEqual(named, n > 5 ? [...want, `  and ${n - 5} more`] : want);
+  }
+});
+
 test('a failed archive removes nothing', async () => {
   put(`${B}/transcripts/lost.jsonl`, event(1));
   const l = (await compareLeftovers(root))!;
