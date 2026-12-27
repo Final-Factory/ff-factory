@@ -74,11 +74,12 @@ test('w11567: a hung daemon keeps the lock, the next one says so and goes on, an
   fs.renameSync(path.join(appDir, 'app'), path.join(appDir, 'app.old'));
 
   p.kill('SIGKILL');
-  await until('the lock', () => lock.taken);
+  await until('the lock', () => said.length > 1);
+  assert.equal(lock.taken, true);
   assert.doesNotThrow(() => process.kill(left, 0), 'what the killed one started runs on and holds no lock');
   assert.match(said[1], /taken, after another process had it for \d+ s/);
   assert.equal(said.length, 2, 'held is said once');
-  await until('its holder', () => fs.readFileSync(path.join(lockFolder(appDir), HOLDER_FILE), 'utf8').includes(`"pid":${process.pid},`));
+  assert.match(fs.readFileSync(path.join(lockFolder(appDir), HOLDER_FILE), 'utf8'), new RegExp(`"pid":${process.pid},`));
 });
 
 test('w11567: a lock whose file is deleted is said and taken again', { skip: process.platform === 'win32' && 'Windows deletes no file that is open this way' }, async (t) => {
