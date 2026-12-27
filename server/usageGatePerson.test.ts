@@ -151,7 +151,6 @@ test("w11701: with no known person the gate asks the account's owner's pool, as 
 test("w11701: a worker holding two people's requests is judged by the person it runs for", async (t) => {
   const w = await world(t);
   putRequests(w.store, [{ id: 'w2' }]);
-  w.sessions.drain();
   const w2 = w.store.work.get('w2')!;
   Object.assign(w2, { status: 'active', sessionIds: [w.a.id], links: { ...w.w1().links }, runsFor: { userId: 'ben', at: iso(NOW) } });
   w.store.putWork(w2);
@@ -329,3 +328,27 @@ for (const same of [true, false]) {
     assert.equal(w2.blocked!.what, w.w1().blocked!.what);
   });
 }
+
+test("w11709: an account with room that the worker's start cannot use does not clear its gate, nor keep it from another provider", async (t) => {
+  for (const unusable of ['granted to another computer', 'sealed with another key']) {
+    const w = await startWorld(t, 'own-first');
+    full(w, [LOTH1, 20]);
+    w.meter(BEN1, reading(0));
+    if (unusable === 'granted to another computer') w.vault.update('vault-ben-1', { machines: ['otherpc'] });
+    else {
+      const v = w.vault as unknown as { open(key: Buffer, e: { name: string }): string | undefined };
+      const open = v.open.bind(v);
+      v.open = (k, e) => (e.name === 'vault-ben-1' ? undefined : open(k, e));
+    }
+    await w.message();
+    assert.match(w.w1().blocked!.what, /^vault-lothsahn-1 /, unusable);
+    const { log } = w.w1();
+    for (let pass = 0; pass < 2; pass++) {
+      await w.watch.tick();
+      w.sessions.drain();
+    }
+    assert.equal(w.w1().status, 'blocked', unusable);
+    assert.deepEqual(w.w1().log, log, `${unusable}: blocked once, not again at each pass`);
+    assert.ok(w.agents.claudePool('lothsahn', false, { worker: true, machineId: 'pc' }).out, `${unusable}: Claude is out for it, so a provider with room takes it`);
+  }
+});

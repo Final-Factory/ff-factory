@@ -5696,12 +5696,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * used up/refused/capped, or for a worker (`opts.worker`) every one held/retired/reserved/slot-taken so `machineRunEnv`
    * would throw PoolHeldError), else the winning token from `vault.pools` with its `score`, `resetsAt`, and `hasSessionLimit`.
    */
-  claudePool(person: string | undefined, ownPool = false, opts: { worker?: boolean } = {}): ModelState {
+  claudePool(person: string | undefined, ownPool = false, opts: { worker?: boolean; machineId?: string } = {}): ModelState {
     const ctx = vaultContext();
     if (!ctx || typeof ctx.vault.pools !== 'function') return {}; // no vault (tests, a dry run): nothing to judge, so Claude is not skipped
     if (!person) return { out: 'no pool' };
     const poolPref = ownPool ? person : (ctx.poolOf?.(person) ?? person);
-    const poolKey = `${person.toLowerCase()}|${poolPref.toLowerCase()}|${ownPool ? '1' : '0'}`;
+    // w11709: a worker has only the accounts its start may use on its computer; any other is no room (gateServes reads the same).
+    const on = opts.worker ? { role: 'workers' as const, machineId: opts.machineId } : undefined;
+    const poolKey = `${person.toLowerCase()}|${poolPref.toLowerCase()}|${ownPool ? '1' : '0'}|${on ? `workers@${on.machineId ?? ''}` : ''}`;
     let list: { entry: { name: string }; view: import('./tokenPool.ts').PoolView }[];
     if (typeof ctx.vault.claudePoolFor === 'function') {
       const cached = this.claudePoolForPassMemo?.get(poolKey);
@@ -5710,6 +5712,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       } else {
         const computed = ctx.vault.claudePoolFor(person, {
           poolPref,
+          on,
           ownPoolOnly: ownPool,
           usageOf: ctx.usageOf,
           liveOn: ctx.liveOnNow?.() ?? ctx.liveOn,
@@ -5792,7 +5795,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
             if (!person) return undefined;
             // w10804: allow idle Claude workers on 5-hour holds (and retired/exhausted/refused pools) to shift to
             // Gemini when Gemini has headroom (pickFallbackModel only moves when another provider has room).
-            const st = this.claudePool(person, !!opts.ownPool, { worker: true });
+            const st = this.claudePool(person, !!opts.ownPool, { worker: true, machineId: opts.info?.machineId });
             return st.out ? { why: st.out } : undefined;
           },
           defaultModel: (_person, small) => {
