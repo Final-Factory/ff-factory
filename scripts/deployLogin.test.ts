@@ -27,13 +27,14 @@ const ALLOWED: { file: string; has: string; why: string }[] = [
   { file: 'scripts/instance/update-all.ts', has: "d.git(selfDir, ['fetch'", why: "realDeps' git makes every fetch a githubStepSync" },
   { file: 'scripts/instance/update-all.ts', has: "{ step: `${own?.name", why: "the step's own name, in that githubStepSync" },
   { file: 'server/setup.ts', has: "const args = ['clone'", why: 'the arguments of the step below it: mustGithub(...)' },
+  { file: 'server/baseCloneRemoval.ts', has: "['git', 'ls-remote',", why: 'fffctl base-clone check|save|remove, run by hand (w11649): only asks GitHub which commits it has; its git starts as the portal account through safeGit, which takes every token out of the environment' },
   { file: 'scripts/update-steps.ps1', has: 'git @gitArgs', why: 'GitHubStep itself: plain git when server/githubStep.ts cannot run, and says so' },
   { file: 'scripts/republish-public.ps1', has: '', why: "run once by hand by the repositories' owner, who renames and creates repositories: no deploy, and no worker token may do it" },
 ];
 
 function scripts(): string[] {
   const under = (dir: string) => (fs.readdirSync(path.join(ROOT, dir), { recursive: true, encoding: 'utf8' }) as string[]).map((f) => path.posix.join(dir, f.replaceAll('\\', '/')));
-  return [...under('deploy/vm/guest'), ...under('deploy/vm/host'), ...under('scripts/instance'), ...fs.readdirSync(path.join(ROOT, 'scripts')).filter((f) => f.endsWith('.ps1')).map((f) => `scripts/${f}`), 'server/setup.ts'].filter((f) => fs.statSync(path.join(ROOT, f)).isFile());
+  return [...under('deploy/vm/guest'), ...under('deploy/vm/host'), ...under('scripts/instance'), ...fs.readdirSync(path.join(ROOT, 'scripts')).filter((f) => f.endsWith('.ps1')).map((f) => `scripts/${f}`), 'server/setup.ts', 'server/baseCloneRemoval.ts'].filter((f) => fs.statSync(path.join(ROOT, f)).isFile());
 }
 
 const REMOTE = '(?:clone|fetch|pull|push|ls-remote)';
