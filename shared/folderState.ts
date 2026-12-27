@@ -39,7 +39,8 @@ export const UNCHECKED = 'part of it could not be checked now; nothing was delet
 
 /**
  * w11705: how the refusal of a finished worker's light folder ends when only time, or a switch, keeps it (its worker closed a moment
- * ago, something uses it, the clean-up only lists): nothing in it needs a person or a request, and the portal asks again soon.
+ * ago, something uses it, the clean-up only lists): nothing in it needs a request, and the portal asks again soon. One that
+ * lasts for hours is told once.
  */
 export const SWEEP_WAITS = 'it is asked about again within minutes (w11705)';
 

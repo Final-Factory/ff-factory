@@ -145,6 +145,58 @@ test('w11705: with folderSaves off, a file saved in a build folder or a loose on
   assert.ok(b.ok, b.text);
 });
 
+test('w11705: a loose log keeps the folder of a worker that never said DONE, and goes with it after a DONE', async (t) => {
+  const f = light(t);
+  fs.writeFileSync(path.join(f.dir, 'run.log'), 'x');
+  age(f.dir);
+  await f.ask();
+  f.pass(40);
+  const a = await f.ask();
+  assert.equal(a.ok, false);
+  assert.match(a.text, /run\.log/);
+  f.inside.saidDone = new Set([A]);
+  const b = await f.ask();
+  assert.ok(b.ok, b.text);
+});
+
+test('w11705: a folder whose last write cannot be read is unchecked, not "not yet": time does not help it', async (t) => {
+  const f = light(t);
+  await f.ask();
+  f.pass(40);
+  f.inside.programIn = async () => Promise.reject(new Error('EACCES'));
+  const a = await f.ask();
+  assert.match(a.text, /could not be told \(EACCES\)/);
+  assert.ok(a.text.endsWith(UNCHECKED), a.text);
+});
+
+test('w11705: one that could not be put back keeps its number until a later pass puts it back, or its copy is gone', async (t) => {
+  const f = light(t);
+  await f.ask();
+  f.pass(40);
+  const l = f.inside.light as LightFolders;
+  const inside = l as unknown as { putBack: (p: string, look: string) => Promise<string | undefined> };
+  const real = inside.putBack;
+  const status = () => l.list().map((x) => [x.id, x.status]);
+  const fail = async () => {
+    inside.putBack = async () => undefined;
+    atLook(f, 3, () => void (f.inside.programIn = async () => 'process 7 runs in it'));
+    waits(await f.ask(), /could not be put back yet/);
+    inside.putBack = real;
+    delete f.inside.programIn;
+    delete f.inside.folderInUse;
+    assert.match(f.list().join(), /^\.trash-agent1-\d+\.look$/);
+    assert.deepEqual(status(), [['agent1', 'deleting']]);
+  };
+  await fail();
+  assert.deepEqual(await l.restoreLooked(), [f.dir]);
+  assert.deepEqual(f.list(), ['agent1']);
+  assert.notEqual(status()[0]?.[1], 'deleting');
+  await fail();
+  fs.rmSync(path.join(path.dirname(f.dir), f.list()[0]!), { recursive: true });
+  await l.restoreLooked();
+  assert.deepEqual(status(), []);
+});
+
 test('w11705: what cannot be read is said as unchecked, never as "not yet"', async (t) => {
   const f = light(t);
   await f.ask();

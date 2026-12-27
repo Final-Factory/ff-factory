@@ -102,7 +102,7 @@ import { type GitRun, isLightId, LightFolders, type SweepChecks, looseFiles, sca
 import { absent, lookBegins, unsavedFiles } from './closedTempUnsaved.ts';
 import { DeleteLog, lastCommits } from './deleteLog.ts';
 import { DeleteJournal } from '../server/cleanupJournal.ts';
-import { splitFolderState, SWEEP_WAITS } from '../shared/folderState.ts';
+import { splitFolderState, SWEEP_WAITS, UNCHECKED } from '../shared/folderState.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
 import { childGitHomeDir, childGitLaunch, runPlaces, socketFenceProblem } from './childGit.ts';
@@ -5280,7 +5280,9 @@ export class Daemon {
     const early = await waits();
     if (early) throw stays(early);
     if (this.workerTempsKept()) throw stays('the clean-up of stale output is on dry-run here, so it is only listed as one that would go (machines.cleanup.staleOutput)');
-    const used = await this.folderInUse(p).catch((e: Error) => `whether something uses it could not be told (${e.message})`);
+    const used = await this.folderInUse(p).catch((e: Error) => `whether something uses it ${UNTOLD} (${e.message})`);
+    // Time alone does not make it readable: said as every other look that got no answer.
+    if (used?.includes(UNTOLD)) throw new Error(`delete refused: light folder ${id}: ${used}; ${UNCHECKED}`);
     if (used) throw stays(used);
     const saidDone = of.size > 0 && [...of.keys()].every((w) => this.saidDone.has(w));
     return {
@@ -5373,7 +5375,7 @@ export class Daemon {
     const user = await this.programIn(at, gone);
     if (user) return user;
     const touched = await touchedWhy(at, since ?? Date.now() - this.closedMinutes() * 60_000, Daemon.LOOK_ENTRIES, since !== undefined);
-    return touched && (touched === 'changed' ? 'something in it was written lately' : `when it was last written cannot be told (${touched})`);
+    return touched && (touched === 'changed' ? 'something in it was written lately' : `when it was last written ${UNTOLD} (${touched})`);
   }
 
   /**
@@ -13534,6 +13536,8 @@ export function useChildLogins(cfg: DaemonConfig): void {
 
 /** w11705: how a worker is with a light folder it was in (Daemon.lightWorkersOf). */
 type LightHold = 'here' | 'left' | 'moved';
+/** In the answer of folderInUse: the folder could not be read. */
+const UNTOLD = 'could not be told';
 const lightKey = (p: string, id: string): string => `${p}\0${id}`;
 
 /** w11555: moveClaudeHome's carry of settings.json, which had no fence to write in yet at the start: tried until it is done, half an hour at most. */

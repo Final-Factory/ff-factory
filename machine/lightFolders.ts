@@ -1752,9 +1752,9 @@ export class LightFolders {
         if (relied.size) await stillListed();
         await unchanged();
         const runs = await (this.o.places ?? procPlaces)().catch(() => undefined);
-        if (runs && processesIn(p, runs).length) throw new Error(`delete refused: a program runs in light folder ${id} now; nothing was deleted`);
+        if (runs && processesIn(p, runs).length) throw o.sweep ? waits('a program runs in it now') : new Error(`delete refused: a program runs in light folder ${id} now; nothing was deleted`);
         const now = o.busy?.() ?? 0;
-        if (now) throw new Error(`delete refused: ${now} agent(s) run in light folder ${id} now; nothing was deleted`);
+        if (now) throw o.sweep ? waits(`${now} agent(s) run in it now`) : new Error(`delete refused: ${now} agent(s) run in light folder ${id} now; nothing was deleted`);
       }
       const trash = path.join(path.dirname(p), `.trash-${id}-${Date.now()}`);
       const usedNow = async (at: string, gone?: string) => {
@@ -1777,7 +1777,8 @@ export class LightFolders {
         }
       } catch (e) {
         if ((e as { said?: true }).said) throw e;
-        throw new Error(`delete refused: light folder ${id} could not be moved aside (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}): a program may have it open; nothing was deleted`);
+        const why = `could not be moved aside (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}): a program may have it open`;
+        throw o.sweep ? waits(`it ${why}`) : new Error(`delete refused: light folder ${id} ${why}; nothing was deleted`);
       }
       if (copy) held.unshift(`${loose.length} file(s) outside any repository, copied to ${copy.dir}`);
       copy = undefined;
@@ -1866,7 +1867,10 @@ export class LightFolders {
     const d = this.dir();
     const back: string[] = [];
     const later: { id: string; p: string; look: string }[] = [];
-    for (const { name } of d ? (this.read(d) ?? []) : []) {
+    const names = d ? this.read(d) : undefined;
+    // Put back or deleted by the other daemon on this root, or by hand: its number is free again.
+    if (names) for (const id of [...this.stuck]) if (!names.some(({ name }) => LOOKED_AT.exec(name)?.[1] === id)) this.freed(id);
+    for (const { name } of names ?? []) {
       const id = LOOKED_AT.exec(name)?.[1];
       if (!d || !id || (this.deleting.has(id) && !this.stuck.has(id))) continue;
       const p = path.join(d, id);

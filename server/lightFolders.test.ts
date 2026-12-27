@@ -823,7 +823,7 @@ test('w11705: "not yet" from the daemon: its worker keeps its place, nobody is t
     workOver: () => 'its request is closed (w1 done)',
     // Over its limit too: the limit takes no finished worker's folder past the sweep's wait.
     lightCap: () => ({ mode: 'on', cap: 0 }),
-    retireLight: async (_m, id) => void retired.push(id),
+    retireLight: async (_m, id) => (retired.push(id), 'Deleted'),
     dropLight: async (_m, _id, sweep) => {
       asked.push(sweep);
       if (refusal) throw new Error(refusal);
@@ -857,6 +857,36 @@ test('w11705: "not yet" from the daemon: its worker keeps its place, nobody is t
   refusal = undefined;
   await pass(400);
   assert.equal(sbs.length, 0);
+});
+
+test('w11705: a wait that lasts for hours (a stalled request) is told once, and the folder limit may then take the folder; a clean-up that only lists is never told', async () => {
+  for (const [why, told] of [['its worker d is not done with it: it is on a request that is not closed', true], ['the clean-up only lists (machines.cleanup.staleOutput)', false]] as const) {
+    let now = NOW;
+    const retired: string[] = [];
+    const k = kit([worker('d', { machineSandbox: 'agent1' })], [light('agent1', { sessionIds: ['d'], createdAt: iso(NOW - 300 * MIN) })], {
+      now: () => now,
+      workOver: () => 'its request is stalled',
+      lightCap: () => ({ mode: 'on', cap: 0 }),
+      retireLight: async (_m, id) => (retired.push(id), 'Deleted'),
+      dropLight: async () => Promise.reject(new Error(`delete refused: light folder agent1: ${why}; nothing was deleted; ${SWEEP_WAITS}`)),
+    });
+    const pass = async (min: number) => {
+      for (let i = 0; i < min; i += 11) {
+        now += 11 * MIN;
+        k.p.tick();
+        await new Promise((r) => setTimeout(r, 2));
+      }
+    };
+    await pass(340);
+    assert.deepEqual([k.reports, retired], [[], []]);
+    await pass(60);
+    assert.equal(k.reports.length, told ? 1 : 0);
+    now += MIN;
+    k.p.tick();
+    assert.deepEqual(retired.slice(0, 1), told ? ['agent1'] : []);
+    await pass(120);
+    assert.equal(k.reports.filter((r) => /could not be deleted for/.test(r)).length, told ? 1 : 0);
+  }
 });
 
 test('w11250: no folder is asked about while its daemon is updated, and one cut off by a restart is asked again in an hour, not six', async () => {
