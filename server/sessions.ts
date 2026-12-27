@@ -18,6 +18,7 @@ import { checkObject, readJsonDurable } from './durable.ts';
 import { saveJsonSoon } from './writeLane.ts';
 import { dryRun, dryRunStartRefusal } from './dryRun.ts';
 import { selfAnswer, type SelfAnswer } from './selfAnswer.ts';
+import type { PoolHold } from './vault.ts';
 import { MESSAGE_WHILE_WAITING, SHELL_TOOLS, TURN_ENDED_WHILE_WAITING, commandOf, insistedReason, noRouteReason, nudgeKey, nudgeMessage, nudges, routeKey } from './bashNudge.ts';
 import { isRealModelId } from '../shared/models.ts';
 import { ContextMeter, IMAGE_CHARS, MIN_BASE, carriedTotals, type Cumulative, type MeterState, type TurnUsage } from '../shared/spend.ts';
@@ -104,6 +105,8 @@ export interface QueuedSend {
    * limit (SessionManager.poolBlock), so it neither claims a sandbox nor counts as queued (queued()) until the block clears.
    */
   parked?: boolean;
+  /** With `parked` (w11709): the account that held its start, for a request linked to the worker while it is parked. */
+  hold?: PoolHold;
   /**
    * w8685: a parked message whose usage gate FF Factory released without starting its worker (Orchestrators.poolChanged, the
    * quiet pass at a start): it stays parked after the gate is gone, and goes with the worker's next message (unpark).
@@ -2200,7 +2203,7 @@ export class SessionManager {
    * released (Agents.waitOn) and the gate's clearing resumes it. Returns the ids blocked; none: the message waits as before
    * (w1129). Set by Agents.
    */
-  poolBlock?: (s: SessionHandle, why: string, next?: string) => string[];
+  poolBlock?: (s: SessionHandle, hold: PoolHold | undefined) => string[];
   /**
    * Why a worker's messages stay parked (w2231), or undefined: one of the requests it holds is Blocked on a usage gate. A
    * parked message is not placed (it claims no sandbox) and does not count as queued; it goes once the gate clears (the
@@ -2399,12 +2402,14 @@ export class SessionManager {
    * blocked any, its waiting messages are parked. Returns whether they were.
    */
   private parkOnPool(s: SessionHandle, e: unknown): boolean {
-    const blocked = this.poolBlock?.(s, (e as Error).message, (e as { next?: string }).next) ?? [];
+    const hold = (e as { hold?: PoolHold }).hold;
+    const blocked = this.poolBlock?.(s, hold) ?? [];
     if (!blocked.length && !this.poolWait?.(s)) return false;
     let did = false;
     for (const q of this.queue) {
       if (q.id !== s.info.id || q.parked) continue;
       q.parked = true;
+      q.hold = hold;
       q.on = 'pool';
       did = true;
     }
@@ -2422,6 +2427,7 @@ export class SessionManager {
     for (const q of this.queue) {
       if (q.id !== id || !q.parked) continue;
       q.parked = undefined;
+      q.hold = undefined;
       q.keep = undefined;
       did = true;
     }

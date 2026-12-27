@@ -720,6 +720,19 @@ function agyOffered(e: VaultEntryMeta, person: string | undefined, poolPref: str
   return servesUnder(e, person, pref);
 }
 
+/** A Claude account that holds a run (w11709): its label ("vault-ben-1 …nQAA"), whose it is, why it serves nothing now, and when that lifts (ISO). */
+export interface HeldAccount {
+  label: string;
+  owner?: string;
+  why: string;
+  until?: string;
+}
+
+/** The account a held run waits for (tokenPool.ts firstHeld) and the person whose work it is, who need not own it. */
+export interface PoolHold extends HeldAccount {
+  person?: string;
+}
+
 /**
  * A run that may not start now because its person's Claude pool has no token that may serve it (every one over its caps or
  * used up): a worker waits (queued with this reason), an orchestrator or the ops worker stops (every token used up). `next` is when the first
@@ -730,11 +743,14 @@ function agyOffered(e: VaultEntryMeta, person: string | undefined, poolPref: str
 export class PoolHeldError extends Error {
   readonly next?: string;
   readonly waits: boolean;
-  constructor(message: string, next?: string, waits = !!next) {
+  /** Whose run is held and on which account (w11709), for the row of its request; absent when there is no account to name. */
+  readonly hold?: PoolHold;
+  constructor(message: string, next?: string, waits = !!next, hold?: PoolHold) {
     super(message);
     this.name = 'PoolHeldError';
     this.next = next;
     this.waits = waits;
+    this.hold = hold;
   }
 }
 
@@ -785,7 +801,7 @@ export interface RunSecrets {
    * The run's person has Claude tokens in the vault and none may serve this run now (every one over its caps or used up):
    * the run is held (a worker) or stopped (an orchestrator or the ops worker: every token used up), with this reason and when the first frees up.
    */
-  claudeHold?: { why: string; next?: string; /** Every one is refused by Claude (w11685). */ refused?: true };
+  claudeHold?: { why: string; next?: string; /** Every one is refused by Claude (w11685). */ refused?: true; /** The one the run waits for (w11709). */ account?: HeldAccount };
   /** How many Claude tokens the run's person has (enabled, granted to the run): 0 is the transition, today's account. */
   poolSize?: number;
   /** With `github`: the GitHub entry given as GH_TOKEN (w868), never its value. */
@@ -1813,7 +1829,10 @@ export class Vault {
           if (!tokens.length) return false;
           const pick = pickPool(tokens, { orchestrator: run.role === 'orchestrator', ops: run.role === 'ops', limits, sticky, preferOwner: run.userId, now });
           if (!pick.token) {
-            out.claudeHold = pick.held;
+            const { token: heldId, ...hold } = pick.held!;
+            const on = heldId ? this.byId(heldId) : undefined;
+            const view = heldId ? pick.views.get(heldId) : undefined;
+            out.claudeHold = { ...hold, ...(on && view ? { account: { label: `${on.name} …${on.last4}`, ...(on.owner ? { owner: on.owner } : {}), why: view.why, ...(view.until ? { until: view.until } : {}) } } : {}) };
             return false;
           }
           const e = this.byId(pick.token.id)!;

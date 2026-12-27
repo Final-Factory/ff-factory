@@ -79,7 +79,7 @@ import type { AppSettings, PrefChange, PrefKind } from '../shared/types.ts';
 import { byTool, changeText, prefChangeOf, prefGuard, sourceText, withPrefChange, type PrefSource } from './prefSource.ts';
 import { mergeHubPrefs, type HubUserPrefsPayload } from './accountBroker.ts';
 import type { GateWho } from './usageGate.ts';
-import { PoolHeldError, SUBSCRIPTION_KINDS, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
+import { PoolHeldError, SUBSCRIPTION_KINDS, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool, type PoolHold } from './vault.ts';
 import { opsGithub } from './opsGithub.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens, githubVaultOnly } from './githubTokens.ts';
@@ -1263,7 +1263,7 @@ export class Agents {
     sessions.staleResume = (work, sid, note) => this.orchestrators?.staleResume(work, sid, note);
     sessions.resumeNow = (work, sid, note) => this.orchestrators?.resumeNow(work, sid, note);
     sessions.resumeRefused = (work, sid) => this.orchestrators?.resumeRefused(work, sid);
-    sessions.poolBlock = (s, why, next) => this.poolBlock(s, why, next);
+    sessions.poolBlock = (s, hold) => this.poolBlock(s, hold);
     sessions.poolWait = (s) => this.poolWait(s.info);
     sessions.benchHolder = (s) => this.benchHeld(s.info).length > 0;
     sessions.ranks = () => {
@@ -2138,14 +2138,16 @@ export class Agents {
    * A worker whose process could not start because its person's Claude pool is held (w2231; sessions.ts parkOnPool, from the
    * PoolHeldError machineRunEnv throws): each request it holds is Blocked on that pool's usage limit (Orchestrators
    * poolHoldBlocked), so its sandbox is released (waitOn) and the gate's clearing resumes it. Never a worker mid-turn (one has a
-   * process). Returns the requests blocked, or [] (not a worker, no pool named in `why`, or nothing to block: it stays Queued).
+   * process). `hold` is the error's own (w11709), so the row names the account the start waits for and whose it is, whatever
+   * the person's pool setting. Returns the requests blocked, or [] (not a worker, no account to name, or nothing to block: it
+   * stays Queued).
    */
-  private poolBlock(s: SessionHandle, why: string, next?: string): string[] {
-    if (s.info.kind !== 'worker' || isMidTurn(s.info) || !this.orchestrators) return [];
-    const person = /^(\S+)'s Claude token pool is (?:held|used up)/.exec(why)?.[1];
-    const r = person ? this.usageRef?.(person) : undefined;
-    if (!person || !r) return [];
-    return this.orchestrators.poolHoldBlocked(s.info.id, { ref: r.ref, what: `${person}'s Claude pool: ${why.replace(/^\S+'s Claude token pool is /, '')}`, ...(next ? { until: next } : {}) });
+  private poolBlock(s: SessionHandle, hold: PoolHold | undefined): string[] {
+    if (!hold || s.info.kind !== 'worker' || isMidTurn(s.info) || !this.orchestrators) return [];
+    const { person, label, owner, why, until } = hold;
+    // The reason last: the ledger clips a long row, and a refusal's can be longer than it.
+    const what = `${label}${owner ? ` (${owner}'s account)` : ''} is held and no other account ${person ? `${person}'s` : 'this'} work may use has room: ${why}`;
+    return this.orchestrators.poolHoldBlocked(s.info.id, { ref: label, what, ...(until ? { until } : {}) });
   }
 
   /**
@@ -11842,7 +11844,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
               const parked = this.sessions.parked(session_id);
               if (!(linked && parked.length)) this.orchestrators.linkWorker(work_id, w.info, `sent to ${this.orchestrators.workerLine(w.info.id)}, already on it`, { overrideGate: override_gate });
               if (rescue) this.orchestrators.markRescue(item!, w.info.id, `the same session, put back by a message for it after ${item!.id} was moved off it, beside a worker still on it`);
-              if (!linked && parked.length) this.poolBlock(this.sessions.get(session_id), parked[parked.length - 1].why);
+              if (!linked && parked.length) this.poolBlock(this.sessions.get(session_id), parked[parked.length - 1].hold);
             }
             if (newTitle) this.sessions.setTitle(session_id, newTitle);
             return `Sent, for ${requestedBy.displayName}${work_id ? ` (${work_id})` : ''}${sent(files.length)}.${why ? ` Same session (${why}).` : ''}${newTitle ? ` It is now "${newTitle}".` : ''}${Agents.goneLine(files)}${this.queuedLine(session_id)}${before ? this.resumeWhere(session_id, before) : ''}`;

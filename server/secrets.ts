@@ -1,7 +1,7 @@
 import { HOST_ROLES, PROVIDER_ROLES, dispatcherPoolOf, pinnedVaultEntry, type ClaudeAccount, type Config, type HostRole, type ProviderRole } from './config.ts';
 import type { Requester, SessionInfo, SessionKind } from '../shared/types.ts';
 import { PORTAL_POOL, poolChoice, poolValue } from '../shared/poolChoices.ts';
-import { PoolHeldError, isSamePerson, vaultContext, type VaultContext, type VaultEntryMeta, type VaultRole } from './vault.ts';
+import { PoolHeldError, isSamePerson, vaultContext, type PoolHold, type RunSecrets, type VaultContext, type VaultEntryMeta, type VaultRole } from './vault.ts';
 import { githubFromVault, githubVaultOnly } from './githubTokens.ts';
 import { tokenKey, usageEnv } from './usage.ts';
 import { poolLimits, reserveOf, reserveReason, type PoolLimits, type Reserve } from './tokenPool.ts';
@@ -377,8 +377,11 @@ const poolPerson = (pool: string | undefined, person: string | undefined) => (is
 /** ` (their setting "Use my own accounts first")` for a setting that names accounts rather than a person, else nothing (w11462). */
 const settingNote = (pool: string | undefined) => (isSpecialPool(pool) ? ` (their setting "${poolChoice(poolValue(pool, '')).label}")` : '');
 
+/** The account that holds a run of `person`'s, as PoolHeldError carries it (w11709). */
+const holdOf = (h: NonNullable<RunSecrets['claudeHold']>, person: string | undefined): PoolHold | undefined => h.account && { ...(person ? { person } : {}), ...h.account };
+
 /**
- * What a held run waits for: "ben's Claude token pool is held" (Agents.poolBlock reads it), or for own-first and a pin the
+ * What a held run waits for, for people to read: "ben's Claude token pool is held", or for own-first and a pin the
  * person's accounts, never "own-first's pool" as if the choice were a person (w11462).
  */
 const heldWords = (pool: string | undefined, person: string | undefined, how: 'held' | 'used up') =>
@@ -592,7 +595,7 @@ export function machineRunEnv(
   if (s.claude) return { env: { ...s.env, CLAUDE_CODE_OAUTH_TOKEN: s.claude.token }, login: true, account: poolAccount(s.claude, pool, person, other ? person : undefined), secretEnv, ...github, ...(person ? { person } : {}), ...(other ? { pool } : {}) };
   // Every token of the pool is over its caps or used up: the run waits for the first to free up (w739); never on another pool.
   const forWhom = other ? ` (${person}'s work runs on ${pool}'s pool: their pool setting, w1717)` : '';
-  if (s.claudeHold) throw new PoolHeldError(`${heldWords(pool, person, 'held')}${forWhom}: ${s.claudeHold.why}`, s.claudeHold.next, true);
+  if (s.claudeHold) throw new PoolHeldError(`${heldWords(pool, person, 'held')}${forWhom}: ${s.claudeHold.why}`, s.claudeHold.next, true, holdOf(s.claudeHold, person));
   const why = noTokenWhy(poolPerson(pool, person), s, `a ${run.role} run on ${refId(machine)}${other ? ` for ${person}` : ''}`, pool) + (other ? `; ${person}'s pool setting picks ${pool}'s pool (w1717): set it to Portal pool in Settings` : settingNote(pool));
   ctx.onProblem?.(why);
   throw new PoolHeldError(why, undefined, excludes(pool) && !s.poolSize);
@@ -632,10 +635,10 @@ export function poolRunEnv(run: { role: 'orchestrator' | 'ops'; personId: string
   if (s.claude) return { env: { ...hostBaseEnv(), CLAUDE_CODE_OAUTH_TOKEN: s.claude.token }, account: run.ownPool ? `vault token ${s.claude.entry.name} …${s.claude.entry.last4} (the dispatcher's, from ${pool}'s pool: claudeAccounts.dispatcher "pool:${pool}", docs/vault.md)` : poolAccount(s.claude, pool, run.personId, other ? run.personId : undefined) };
   // Only a pool whose every token is used up gets here (pickPool's use-it-up for both roles): Claude would refuse them all.
   if (s.claudeHold) {
-    if (run.ownPool) throw new PoolHeldError(`${pool}'s Claude token pool, which claudeAccounts.dispatcher names, is ${s.claudeHold.refused ? 'held' : 'used up'}, so the dispatcher waits ${s.claudeHold.refused ? 'until one is renewed or rotated' : 'for its first token to reset'} (w5921: never another pool): ${s.claudeHold.why}`, s.claudeHold.next, true);
+    if (run.ownPool) throw new PoolHeldError(`${pool}'s Claude token pool, which claudeAccounts.dispatcher names, is ${s.claudeHold.refused ? 'held' : 'used up'}, so the dispatcher waits ${s.claudeHold.refused ? 'until one is renewed or rotated' : 'for its first token to reset'} (w5921: never another pool): ${s.claudeHold.why}`, s.claudeHold.next, true, holdOf(s.claudeHold, run.personId));
     const stop = run.role === 'ops' ? ", so the orchestration worker cannot start until a token resets (Claude refuses a used-up token; the pool's limits never hold it, w1112)" : '';
     const forWhom = other ? ` (${run.personId}'s work runs on ${pool}'s pool: their pool setting, w1717)` : '';
-    throw new PoolHeldError(`${heldWords(pool, run.personId, s.claudeHold.refused ? 'held' : 'used up')}${forWhom}${stop}: ${s.claudeHold.why}`, s.claudeHold.next, true);
+    throw new PoolHeldError(`${heldWords(pool, run.personId, s.claudeHold.refused ? 'held' : 'used up')}${forWhom}${stop}: ${s.claudeHold.why}`, s.claudeHold.next, true, holdOf(s.claudeHold, run.personId));
   }
   const why = noTokenWhy(poolPerson(pool, run.personId), s, `${what}${other ? ` for ${run.personId}` : ''}`, pool) + (other ? `; ${run.personId}'s pool setting picks ${pool}'s pool (w1717): set it to Portal pool in Settings` : settingNote(pool));
   ctx.onProblem?.(why);

@@ -295,6 +295,8 @@ test('w1129: a message to a worker while its Claude pool is held is queued, not 
   agentsRoom(agents, ['pc']);
   putRequests(store, [{ id: 'w1' }]);
   const a = await startedFor(env, 'w1');
+  // A pair run: the one kind of request a pool hold leaves Queued (any other is Blocked on the held account, w2231, w11709).
+  store.putWork({ ...store.work.get('w1')!, pair: { legs: 2 } as never });
   held.on = true;
   // The dispatcher's follow-up (it was refused: "lothsahn's Claude token pool is held").
   const sent = await call(dispatcher().info, 'message_agent', { session_id: a.id, work_id: 'w1', text: 'Fix the Test Runner failure on #1552.' });

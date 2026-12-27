@@ -418,7 +418,7 @@ export function heldVault(t: { after: (fn: () => void) => void }) {
     vault: {
       forRun: ((run: { userId?: string }, o: { claude: boolean }) =>
         held.on && o.claude
-          ? { env: {}, problems: [], claudeHold: { why: 'every token is at a limit (vault-lothsahn-1: 5-hour 92% (>= 80): held until Mon 12:50Z): the first frees up Mon 12:50Z', next: POOL_HELD_UNTIL } }
+          ? { env: {}, problems: [], claudeHold: { why: 'every token is at a limit (vault-lothsahn-1: 5-hour 92% (>= 80): held until Mon 12:50Z): the first frees up Mon 12:50Z', next: POOL_HELD_UNTIL, account: { label: LOTH_TOKEN, owner: 'lothsahn', why: '5-hour 92% (>= 80): held until Mon 12:50Z', until: POOL_HELD_UNTIL } } }
           : forRun(run as never, o as never)),
     } as never,
   });
