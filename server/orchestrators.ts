@@ -5541,7 +5541,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * `quoted` is found verbatim in a message of theirs in this turn. A turn the harness started is never theirs here
    * (reactionTurn adds a click). `words` is the record to keep for a quote; `hint` says why a relayed turn fell short.
    */
-  turnOwnWords(chat: SessionHandle, quoted?: string, o: { thisTurn?: boolean } = {}): { own: boolean; words?: string; hint: string; earlier?: boolean; at?: string; message?: string } {
+  turnOwnWords(chat: SessionHandle, quoted?: string, o: { thisTurn?: boolean; allowRouted?: boolean } = {}): { own: boolean; words?: string; hint: string; earlier?: boolean; at?: string; message?: string } {
     const theirs = (chat.turnFrom ?? chat.lastFrom) === 'human';
     if (theirs && !chat.turnRelayed) return { own: true, hint: '' };
     const n = this.ownerOf(chat.info)?.displayName ?? 'your person';
@@ -5554,19 +5554,34 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const owner = this.ownerOf(chat.info);
     const earlier = q && owner && !o.thisTurn ? this.earlierPersonWords(chat, q) : undefined;
     if (earlier?.at) return { own: true, earlier: true, at: earlier.at, message: earlier.text, words: `"${clip(q!, 300)}" (${n}'s message of ${earlier.at.slice(0, 16).replace('T', ' ')} UTC)`, hint: '' };
+    // w11708: for gates that opt in (account/model settings on project cells), honor a hub-signed human-turn proof
+    // (`!r.earlier`, verified via routeWordsVerified / personWordsVerified on a `[routed from All projects <id>]` turn).
+    if (o.allowRouted && owner) {
+      const cur = this.currentTurnVerifiedRoute(chat);
+      if (!q && !chat.turnRelayed && cur) return { own: true, words: `"${clip(cur.words, 300)}" (${n}'s verified words from All projects)`, hint: '' };
+      if (q) {
+        const matched = o.thisTurn
+          ? (cur && inPersonWords(q, [cur.words]) ? cur : undefined)
+          : this.verifiedRoutedMatch(chat, owner, q);
+        if (matched) return { own: true, words: `"${clip(q, 300)}" (${n}'s verified words from All projects)`, hint: '' };
+      }
+    }
     const why = theirs
       ? `another person's or a relayed text (an FFBox hand-over, a person message) joined ${n}'s turn`
       : `this turn is the harness's (a check-in, a timer, a worker update or a relayed message), not one ${n} started`;
     const pass = o.thisTurn
       ? `${n}'s own words for this from their message in this turn quoted verbatim in \`words\` (at least a few words), or their click on a card; else ask them`
       : `${n}'s own words that decided this quoted verbatim in \`words\`, from their message in this turn or a message of theirs in this chat in the last ${DECISION_WORDS_HOURS} hours (at least ${DECISION_WORDS_MIN} words, e.g. the message an update_work note quotes; w5896), or their click on a card; else ask them`;
-    if (!q) return { own: false, hint: `; ${why}, so what passes is ${pass}` };
+    const routedHint = o.allowRouted && this.turnIsRouted(chat)
+      ? `; words routed from All projects pass only when they came as verified verbatim words (route_to_project person_words, sent in the turn ${n} wrote them in)`
+      : '';
+    if (!q) return { own: false, hint: `; ${why}, so what passes is ${pass}${routedHint}` };
     const miss = earlier?.short
       ? `"${clip(q, 120)}" is in a message of ${n}'s but before this turn, and a decision from an earlier message needs at least ${DECISION_WORDS_MIN} words of it`
       : o.thisTurn
         ? `words "${clip(q, 120)}" is not in ${n}'s own message in this turn`
         : this.missedWords(chat, q, n);
-    return { own: false, hint: `; ${why}, and ${miss}: what passes is ${pass}, never your summary, a note's paraphrase or a relayed message's text` };
+    return { own: false, hint: `; ${why}, and ${miss}: what passes is ${pass}, never your summary, a note's paraphrase or a relayed message's text${routedHint}` };
   }
 
   /**
@@ -5730,19 +5745,50 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return wordCount(quoted) >= DECISION_WORDS_MIN && this.routedWordsOf(chat).some((r) => !r.earlier && same(r.userId, owner.userId) && inPersonWords(quoted, [r.words]));
   }
 
-  /** Whether a message routed from All projects opened this turn. */
-  private turnIsRouted(chat: SessionHandle): boolean {
-    if (!chat.turnId) return false;
+  /** The route id of the `[routed from All projects <id>]` message that opened this turn, if any. */
+  private turnRoutedId(chat: SessionHandle): string | undefined {
+    if (!chat.turnId) return undefined;
     const { events, start } = this.turnEvents(chat);
     const e = events[start];
-    return e?.kind === 'user' && e.from === 'system' && e.text.startsWith(ROUTED_TAG);
+    if (e?.kind !== 'user' || e.from !== 'system' || !e.text.startsWith(ROUTED_TAG)) return undefined;
+    const rest = e.text.slice(ROUTED_TAG.length);
+    const end = rest.indexOf(']');
+    return end > 0 ? rest.slice(0, end) : undefined;
+  }
+
+  /** Whether a message routed from All projects opened this turn. */
+  private turnIsRouted(chat: SessionHandle): boolean {
+    return this.turnRoutedId(chat) !== undefined;
+  }
+
+  /**
+   * w11708: the hub-verified (`!earlier`) routedWords record for the `[routed from All projects <id>]` message
+   * that opened this turn, when it belongs to this chat's owner and is still within DECISION_WORDS_HOURS.
+   */
+  private currentTurnVerifiedRoute(chat: SessionHandle) {
+    const owner = this.ownerOf(chat.info);
+    const id = owner ? this.turnRoutedId(chat) : undefined;
+    if (!owner || !id) return undefined;
+    return this.routedWordsOf(chat).findLast((r) => r.id === id && !r.earlier && same(r.userId, owner.userId));
+  }
+
+  /**
+   * w11708: the newest hub-verified (`!earlier`) routedWords record matching `quoted` for `owner`:
+   * in the current `[routed from All projects <id>]` turn, any verbatim substring of that route's verified words passes;
+   * in a later turn (within DECISION_WORDS_HOURS), requires at least DECISION_WORDS_MIN words.
+   */
+  private verifiedRoutedMatch(chat: SessionHandle, owner: Requester, quoted: string) {
+    const cur = this.currentTurnVerifiedRoute(chat);
+    if (cur && inPersonWords(quoted, [cur.words])) return cur;
+    if (wordCount(quoted) < DECISION_WORDS_MIN) return undefined;
+    return this.routedWordsOf(chat).findLast((r) => !r.earlier && same(r.userId, owner.userId) && inPersonWords(quoted, [r.words]));
   }
 
   /**
    * What a gate tells its caller about this turn (w5896): undefined when it is the person's own, else exactly what would
    * pass it (turnOwnWords' hint, without its leading "; ").
    */
-  ownWordsNeed(chatId: string, quoted?: string, o: { thisTurn?: boolean } = {}): string | undefined {
+  ownWordsNeed(chatId: string, quoted?: string, o: { thisTurn?: boolean; allowRouted?: boolean } = {}): string | undefined {
     const chat = this.sessions.sessions.get(chatId);
     if (!chat) return 'no such chat';
     const r = this.turnOwnWords(chat, quoted, o);
@@ -5811,7 +5857,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * this turn), and `quoted`, the newest that holds `quoted` verbatim, a typed one before a click. A click on a card's
    * option is stored as a reply quoting the card with the option's label as its words, so it is told from a typed reply here.
    */
-  settingAsk(chatId: string, quoted?: string): { acts?: ActsOn; quoted?: ActsOn } {
+  settingAsk(chatId: string, quoted?: string, o: { allowRouted?: boolean } = {}): { acts?: ActsOn; quoted?: ActsOn } {
     const chat = this.sessions.sessions.get(chatId);
     if (!chat) return {};
     const { events, start } = this.turnEvents(chat, 4000);
@@ -5834,8 +5880,14 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (m.typed || !found) found = m;
       if (m.typed) break;
     }
+    if (!found && o.allowRouted && q) {
+      const owner = this.ownerOf(chat.info);
+      const r = owner ? this.verifiedRoutedMatch(chat, owner, q) : undefined;
+      if (r) found = { at: r.wrote ?? r.at, typed: true };
+    }
     const last = (chat.turnFrom ?? chat.lastFrom) === 'human' ? mine.findLast((e) => start < 0 || e.seq >= events[start].seq) : undefined;
-    return { acts: found ?? (last && read(last)), quoted: found };
+    const routedLast = !last && o.allowRouted ? this.currentTurnVerifiedRoute(chat) : undefined;
+    return { acts: found ?? (last ? read(last) : routedLast ? { at: routedLast.wrote ?? routedLast.at, typed: true } : undefined), quoted: found };
   }
 
   /** Whether a click of the person's covers `need` now, spending it: the ops worker's gates (server/opsWorker.ts) ask this. */
