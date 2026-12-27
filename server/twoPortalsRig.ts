@@ -309,15 +309,17 @@ export class Rig {
   /** The project daemon is not started yet because the main portal's workers are still in the game sandboxes. */
   waitsForSandboxes = () => /waits for this computer's game sandboxes/.test(this.logOf('hub'));
   /** The hub's half of a disconnect. */
-  unassign(): void {
+  unassign(force = false): void {
     this.share = undefined;
-    this.hub.mm.post(MACHINE, { type: 'project_unassign', project: PROJECT } satisfies ToDaemon, false);
+    this.hub.mm.post(MACHINE, { type: 'project_unassign', project: PROJECT, ...(force ? { force } : {}) } satisfies ToDaemon, false);
   }
   cellDown = () =>
     until('the project daemon stopped', async () => {
       if (await this.up('cell')) await this.tick('cell').catch(() => undefined);
       return !this.cell.mm.isOnline(MACHINE) && !(await this.up('cell'));
     }, () => this.tail('hub') + this.tail('cell'));
+  /** The disconnect is over: the sandboxes are the main daemon's again. */
+  gone = () => until('the project gone from this computer', () => /unassigned from project \S+; its folder .* stays, and the game sandboxes are the hub's again/.test(this.logOf('hub')), () => this.tail('hub'));
   tick = (side: Side) => this.op(side, 'tick');
   /** Each daemon that is up says what it holds. */
   async tickBoth(): Promise<void> {

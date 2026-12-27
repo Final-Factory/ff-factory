@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { hostFiles, pidAlive } from '../machine/agentHost.ts';
-import { Rig, until, type RigOptions, type Worker } from './twoPortalsRig.ts';
+import { MACHINE, PROJECT, Rig, until, type RigOptions, type Worker } from './twoPortalsRig.ts';
 import { CAP_REFUSED_HOLD_MS } from './sessions.ts';
 
 const OPEN: Record<string, string> = {};
@@ -265,6 +265,24 @@ computer('light folders', { limit: 20 }, async (r, sub) => {
     assert.equal(b.ok, false, b.text);
     await r.cleanup('hub');
     assert.ok(has(two, 'notes.md'));
+  });
+  await sub('one a disconnected project left is named to the main portal, stays while it holds unsaved work, and a person can delete it after (w11573)', async () => {
+    const two = path.join(path.dirname(one), 'agent2');
+    r.clone(path.join(two, 'work'), true);
+    r.unassign();
+    await r.gone();
+    const left = () => r.hub.store.machines.get(MACHINE)?.sandboxes?.find((s) => s.leftBy === PROJECT);
+    await until('the folder left', left, () => r.tail('hub'));
+    assert.equal(left()!.id, 'agent2');
+    await r.cleanup('hub');
+    await assert.rejects(r.hub.mm.deleteLightFolder(MACHINE, 'agent2'));
+    await assert.rejects(r.hub.mm.deleteLightFolder(MACHINE, 'agent2', true), 'nor by force');
+    assert.ok(has(two, 'work', 'untracked.txt'));
+    fs.rmSync(path.join(two, 'work'), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(path.join(two, 'notes.md'), { force: true });
+    await r.hub.mm.deleteLightFolder(MACHINE, 'agent2');
+    assert.ok(!has(two), 'freed');
+    assert.ok(has(one, 'half-written.md'), "the main portal's own stays");
   });
 });
 
@@ -542,6 +560,8 @@ computer('connect, disconnect, reconnect', { limit: 20 }, async (r, sub) => {
     for (let i = 0; i < 40; i++) await r.look('hub');
     await new Promise((res) => setTimeout(res, 1500));
     assert.equal(r.info(c).status, 'running', 'cut off mid-turn');
+    // w11573: the main portal knows which worker it waits for.
+    await until('what the disconnect waits for', () => r.hub.mm.projectLeaving(MACHINE, PROJECT)?.running.some((x) => x.id === c.id), () => r.tail('hub'));
     await r.endTurn(c);
     await r.cellDown();
     await goesOn();
@@ -563,6 +583,27 @@ computer('connect, disconnect, reconnect', { limit: 20 }, async (r, sub) => {
   await sub('a restart of the computer\'s daemon brings the project daemon back, with every folder', async () => {
     await r.restart();
     assert.ok(has(c.temp, 'work', 'untracked.txt') && has(h.temp, 'notes.txt'));
+  });
+});
+
+// ---------------------------------------------------------------- a disconnect that cannot wait (w11573)
+
+computer('a disconnect by force', { config: { agentHosts: true } }, async (r, sub) => {
+  const h = await r.worker('hub', { text: '#wait 600' });
+  await r.running(h);
+  await r.connect(5);
+  const c = await r.worker('cell', { text: '#wait 600' });
+  await r.running(c);
+  const host = await until('its host', () => (JSON.parse(fs.readFileSync(hostFiles(path.join(r.appDir('cell'), 'hosts', c.id)).host, 'utf8')) as { pid?: number }).pid, () => r.tail('cell'));
+  r.files(c.temp, { 'unsaved.txt': 'x' });
+  await sub('a worker that never ends is ended, its files stay, and the main portal\'s worker goes on', async () => {
+    r.unassign();
+    await until('what the disconnect waits for', () => r.hub.mm.projectLeaving(MACHINE, PROJECT)?.running.some((x) => x.id === c.id), () => r.tail('hub'));
+    r.unassign(true);
+    await r.gone();
+    assert.ok(!pidAlive(host), 'its process is gone');
+    assert.ok(has(c.temp, 'unsaved.txt'));
+    assert.equal(r.info(h).status, 'running');
   });
 });
 

@@ -59,6 +59,8 @@ export interface CleanupFacts {
   resumable: string[];
   /** w11545: every worker of this machine that the daemon's own portal knows, running or finished; empty before the welcome, absent from an older daemon: none is known, so none is judged finished. */
   known?: string[];
+  /** w11573: workers of projects disconnected from this machine, whom no portal connected to it knows: what they hold is judged by its use alone. */
+  retired?: string[];
   /** w11563: `known` as portal `portal` last said it, kept while a restarted daemon waits for its welcome: a reinstall asks whose folders these are (worker.ts strangersLeft). */
   lastKnown?: { portal: string; ids: string[] };
   /** Every session of the machine with a request not closed, and the requests it is on (server/resumable.ts ownersOf); absent: the portal never said, and nothing is deletable. */

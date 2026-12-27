@@ -89,7 +89,7 @@ import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
 import { SelfUpdater, readJson as readJsonFile, type PublishedOrigin } from './selfUpdate.ts';
 import { installSshOf } from './installSsh.ts';
 import { PortalPin, hostOf, onPortalRedirect, pinnedHosts } from './portalPin.ts';
-import { HOST_WATCH, HostWatch, endHostTree, folderLastWrite, lingeringRefusal, realHostProcs, removeHostDir, type LingeringHost } from './hostWatch.ts';
+import { HOST_WATCH, HostWatch, endHostTree, folderLastWrite, hostIdentity, lingeringRefusal, realHostProcs, removeHostDir, type HostProcs, type LingeringHost } from './hostWatch.ts';
 /** The exit code of a daemon that ends for a newer one of its machine: its supervisor stops instead of starting it again. */
 export const DAEMON_YIELD_EXIT = 75;
 import { MachineGuard, realGuardEffects, runnerRestartScript, type MachineGuardEffects, type MachineGuardSettings } from './hostGuard.ts';
@@ -317,13 +317,13 @@ import { ANOTHER_PROJECT, DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, withStand
 import { isMainModule } from './isMain.ts';
 import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
-import { ADMISSION_TAG, askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
-import { ChildDaemons } from './childDaemons.ts';
+import { ADMISSION_TAG, LEAVING_RUNS_MAX, askAdmission, reportToParentFull, type LeavingRun, type MachineHolds } from './childAdmission.ts';
+import { ChildDaemons, type HostRun } from './childDaemons.ts';
 import { readChildFence } from './childFence.ts';
 import { projectToolsFlag, projectToolsLogLine, stampedLfsDir, type ProjectToolLooks } from './projectTools.ts';
 import { bringMovedNotes } from './movedNotes.ts';
 import { sharedBench, type BenchSent, type BenchWord } from './sharedBench.ts';
-import { PEER_OWNS, SHARED_ROOT, SharedRootPeers, mainFence, readSharedRootFacts, sharedRootFactsFile, sharedRootFactsSettled, withLastWord, writeSharedRootFacts, writeSharedRootFactsSoon, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
+import { PEER_OWNS, SHARED_ROOT, SharedRootPeers, forgetLightFolder, mainFence, readSharedRootFacts, sharedRootFactsFile, sharedRootFactsSettled, withLastWord, writeSharedRootFacts, writeSharedRootFactsSoon, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { saveCellSecret } from './cellSecrets.ts';
 
 /**
@@ -1134,8 +1134,11 @@ export const cleanupConfigFile = (appDir: string) => path.join(appDir, 'cleanup.
 /** w11545: how long the full-profile child holds its starts after a Dev Drive grow last asked for it (the guard looks each minute). */
 const GROW_ASK_MS = 3 * 60_000;
 
-/** w11545: whether an agent host runs in `hostsRoot`; one that cannot be read counts as running. */
-export function liveHosts(hostsRoot: string): boolean {
+/**
+ * w11545: the agent hosts that run in `hostsRoot`; one that cannot be read counts as running. w11573: a process that got an
+ * ended host's id is not that host (hostIdentity); where the computer cannot say, it counts.
+ */
+export async function liveHosts(hostsRoot: string, procs: Pick<HostProcs, 'alive' | 'startedAt'> = realHostProcs()): Promise<HostRun[]> {
   // Not hostFolders: it takes what it cannot read for nothing there.
   const orNone = <T>(read: () => T): T | undefined => {
     try {
@@ -1145,22 +1148,35 @@ export function liveHosts(hostsRoot: string): boolean {
       throw e;
     }
   };
-  try {
-    return (orNone(() => fs.readdirSync(hostsRoot)) ?? []).some((n) => {
-      const text = orNone(() => fs.readFileSync(path.join(hostsRoot, n, 'host.json'), 'utf8'));
-      if (text === undefined) return false;
-      let pid: number | undefined;
+  const look = async (id: string): Promise<HostRun | undefined> => {
+    const dir = path.join(hostsRoot, id);
+    let sandbox: string | undefined;
+    try {
+      sandbox = hostPlace(dir)?.sandbox;
+      const text = orNone(() => fs.readFileSync(path.join(dir, 'host.json'), 'utf8'));
+      if (text === undefined) return undefined;
+      const named = { id, ...(sandbox ? { sandbox } : {}) };
+      let rec: { pid?: number; startedAt?: string } | null;
       try {
-        pid = (JSON.parse(text) as { pid?: number }).pid;
+        rec = JSON.parse(text) as typeof rec;
       } catch {
         // Half written, or what a power cut left: its host runs if it wrote there lately (its heartbeat), and holds nothing for ever.
-        return ['host.json', 'beat'].some((f) => Date.now() - (orNone(() => fs.statSync(path.join(hostsRoot, n, f)).mtimeMs) ?? 0) < 5 * 60_000);
+        return ['host.json', 'beat'].some((f) => Date.now() - (orNone(() => fs.statSync(path.join(dir, f)).mtimeMs) ?? 0) < 5 * 60_000) ? named : undefined;
       }
-      return !!pid && pidAlive(pid);
-    });
+      if (!rec?.pid || !procs.alive(rec.pid)) return undefined;
+      if (rec.startedAt && ['gone', 'other'].includes(await hostIdentity(procs, rec.pid, rec.startedAt))) return undefined;
+      return { ...named, pid: rec.pid, ...(rec.startedAt ? { startedAt: rec.startedAt } : {}) };
+    } catch {
+      return { id, ...(sandbox ? { sandbox } : {}) };
+    }
+  };
+  let ids: string[];
+  try {
+    ids = orNone(() => fs.readdirSync(hostsRoot)) ?? [];
   } catch {
-    return true;
+    return [{ id: 'unknown' }];
   }
+  return (await Promise.all(ids.map(look))).filter((h) => h !== undefined);
 }
 
 export const cleanupFactsFile = (appDir: string) => path.join(appDir, 'cleanup-facts.json');
@@ -1875,6 +1891,42 @@ export class Daemon {
     );
   }
 
+  /** w11573: what keeps it from being drained(), for the page of a disconnect that waits. */
+  private leavingRuns(): LeavingRun[] {
+    const out = new Map<string, LeavingRun>();
+    const mid = new Set(this.census().midTurn.map((a) => a.id));
+    const add = (id: string, what: string, sandbox?: string) => {
+      if (!out.has(id)) out.set(id, { id, ...(sandbox ? { sandbox } : {}), what });
+    };
+    const place = (id: string) => this.entries.get(id)?.spec?.sandbox ?? hostPlace(path.join(this.hostsRoot, id))?.sandbox;
+    const live = [...[...this.entries.keys()].filter((id) => this.sessionLiveOwn(id)), ...[...this.hostSessions].filter(([, h]) => h.live).map(([id]) => id)];
+    for (const id of live) add(id, mid.has(id) ? 'its turn runs' : 'its agent has not ended yet', place(id));
+    for (const l of this.lingeringHosts()) add(l.sessionId, 'its agent is still closing', l.sandbox);
+    const timed = this.timed?.active() ?? [];
+    if (timed.length) add('timed runs', `${timed.length} timed run${timed.length === 1 ? '' : 's'} not over yet`);
+    if (!out.size) {
+      const pool = this.pool.inFlight();
+      if (pool) add('sandboxes', pool);
+      else if (this.outbox.length) add('messages', `${this.outbox.length} message${this.outbox.length === 1 ? '' : 's'} wait for its portal (${Math.round(LEAVE_OUTBOX_MS / 60_000)} min at most)`);
+    }
+    return [...out.values()].slice(0, LEAVING_RUNS_MAX);
+  }
+
+  /** w11573: the verdict on each host record whose process id runs, by record: once another program's, always. */
+  private readonly pidJudged = new Map<string, { other: boolean; at: number }>();
+  /** w11573: whether the process under a host's id is known to be another program: the host has ended. Asked off the loop; no until then. */
+  private hostPidReused(h: { pid: number; startedAt: string }): boolean {
+    const key = `${h.pid} ${h.startedAt}`;
+    const was = this.pidJudged.get(key);
+    if (was?.other || (was && Date.now() - was.at < 60_000)) return was.other;
+    if (this.pidJudged.size > 500) this.pidJudged.clear();
+    this.pidJudged.set(key, { other: false, at: Date.now() });
+    void hostIdentity(realHostProcs(), h.pid, h.startedAt).then((who) => {
+      if (who === 'other') this.pidJudged.set(key, { other: true, at: Date.now() });
+    });
+    return false;
+  }
+
   /** w11545: when the Dev Drive's grow last asked the full-profile child to start nothing. */
   private growAskedAt = 0;
   private otherGrowHolds(): string | undefined {
@@ -2021,6 +2073,17 @@ export class Daemon {
     if (this.peerSaysItsLight(id)) return true;
     const v = isLightId(id) ? this.rootPeers.view() : undefined;
     return !!v?.madeUnknown && !this.lightMade().has(id) && this.light.onDisk(id) !== false;
+  }
+
+  /** w11573: the disconnected project that light folder `id` was left by, when no connected one holds it. */
+  private leftBy(id: string): string | undefined {
+    return isLightId(id) ? this.rootPeers.view()?.left.get(id.toLowerCase()) : undefined;
+  }
+
+  /** w11573: a folder a disconnected project left is gone: nothing keeps its number any more. */
+  private forgetLeft(id: string): void {
+    for (const p of this.sharedRootPeers()) if (p.retired) forgetLightFolder(p.file, id);
+    this.rootPeers.reread();
   }
 
   /** peerOwnsLight, and not only for want of the other daemon's word: so for good. */
@@ -2214,6 +2277,13 @@ export class Daemon {
     return Promise.race([Promise.all(hosted.map((s) => s.flushed())).then(() => undefined), cap]).finally(() => clearTimeout(timer));
   }
 
+  /** w11573: whether the newer process that answers this machine's Unity slots is a newer copy of this daemon, for which this one ends: not a project's own daemon. */
+  private newerTwin(pid: number): boolean {
+    if (this.children?.runs(pid)) return false;
+    this.yieldToNewer(pid);
+    return true;
+  }
+
   /** After shutdown(): at least 500 ms as before, and until the hosts' commands are written (capped). */
   exitWhenWritten(): Promise<void> {
     return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500)), this.quietResumed()]).then(() => undefined);
@@ -2328,6 +2398,7 @@ export class Daemon {
         handoverHolders: () => this.handoverHolders(),
         onHandoverWait: () => this.reportSandboxes(),
         hostsRun: (appDir) => liveHosts(path.join(appDir, 'hosts')),
+        endHost: (h) => endHostTree(realHostProcs(), h.pid, h.startedAt),
         linked: () => this.linkedNow(),
         send: (msg) => this.send(msg),
         log: (line) => log(line),
@@ -2447,7 +2518,7 @@ export class Daemon {
       // A test's daemon (poolDeps given) shares no mailbox with a real one and never ends its process. Windows only: its
       // supervisor stops on DAEMON_YIELD_EXIT, where launchd or systemd would start the older one again, newest then, and
       // the two would take turns ending.
-      ...(poolDeps || process.platform !== 'win32' ? {} : { onNewerTwin: (pid: number) => { if (this.gameOwner()) this.yieldToNewer(pid); } }),
+      ...(poolDeps || process.platform !== 'win32' ? {} : { onNewerTwin: (pid: number) => this.newerTwin(pid) }),
     });
     // A test's daemon (poolDeps given) never kills real processes: its reaper sees none unless the test hands it deps.
     const reaperHands = {
@@ -5359,6 +5430,7 @@ export class Daemon {
       // w11545: only once the portal has said who it has; until then no worker is known, so none is judged finished.
       known: this.welcomed ? [...new Set([...this.portalSessions, ...this.entries.keys(), ...(peer?.known ?? [])])].filter((id) => this.portalKnows(id)) : [],
       ...(this.lastKnown() ? { lastKnown: this.lastKnown() } : {}),
+      ...(peer?.retired.size && this.welcomed ? { retired: [...peer.retired].filter((id) => !this.portalKnows(id)) } : {}),
       open: this.staleCtx?.open ?? [],
       closed: this.sweepCtx()?.closed ?? [],
       ...(this.staleCtx ? { contextAt: this.staleCtx.at } : {}),
@@ -6966,7 +7038,7 @@ export class Daemon {
       // w10659: its light folder delete takes `retire` (refuses what a new clone would lack, answers what the folder held).
       lightRetire: true,
       // w8913 S3 / w8946: it runs child daemons (light and full-profile) for projects the hub assigns this machine to.
-      ...(this.children ? { childDaemons: true, fullProfileChild: true, fullProfileShared: true } : {}),
+      ...(this.children ? { childDaemons: true, fullProfileChild: true, fullProfileShared: true, projectForce: true } : {}),
       // w10802: this daemon is a child daemon managed and rolled by its parent daemon on the hub.
       ...(this.cfg.parentAdmission ? { childManaged: true } : {}),
       // w8913 S5a: it keeps the hub's secret of a remote cell on this machine (machine/cellSecrets.ts); a parent only.
@@ -7520,7 +7592,8 @@ export class Daemon {
       // w11545: nor is a light folder where the other project's worker is
       if (this.peerHoldsFolder(sb.id)) here.push({ sessionId: ANOTHER_PROJECT, pid: 0, since: sb.createdAt });
       // w11587: kept out of the portal's counts and clean-up, and named as the other portal's
-      const other = this.peerOwnsLight(sb.id) ? { otherPortal: true as const } : {};
+      const leftBy = this.leftBy(sb.id);
+      const other = this.peerOwnsLight(sb.id) || leftBy ? { otherPortal: true as const, ...(leftBy ? { leftBy } : {}) } : {};
       return here.length ? { ...sb, lingering: here, ...other } : sb;
     });
     this.send({ type: 'sandboxes', list: [...list, ...light], disk: this.pool.diskState(), ...(this.children?.sandboxOwner?.() ? { handedOver: this.children.sandboxOwner() } : {}), ...(this.leavingsKept.length ? { leavings: this.leavingsKept } : {}) });
@@ -7539,7 +7612,7 @@ export class Daemon {
     }
     // w11545: a host this daemon could not take over, of a worker its portal does not know: left running, so its sandbox is not free.
     for (const h of hostFolders(this.hostsRoot)) {
-      if (out.has(h.sessionId) || this.hostSessions.get(h.sessionId)?.followed || this.entries.has(h.sessionId) || !h.record || !pidAlive(h.record.pid) || !this.hostStranger(h.sessionId)) continue;
+      if (out.has(h.sessionId) || this.hostSessions.get(h.sessionId)?.followed || this.entries.has(h.sessionId) || !h.record || !pidAlive(h.record.pid) || !this.hostStranger(h.sessionId) || this.hostPidReused(h.record)) continue;
       const sandbox = hostPlace(h.dir)?.sandbox;
       if (sandbox) out.set(h.sessionId, { sessionId: h.sessionId, pid: h.record.pid, sandbox, since: h.record.startedAt });
     }
@@ -11001,7 +11074,11 @@ export class Daemon {
     const dir = path.join(this.hostsRoot, id);
     if (!fs.existsSync(dir)) return false;
     const look = hostLook(dir);
-    if (look === 'alive' || look === 'stale') return true;
+    if (look === 'alive') return true;
+    if (look === 'stale') {
+      const rec = readJsonFile<{ pid: number; startedAt: string }>(path.join(dir, 'host.json'));
+      return !rec?.startedAt || !this.hostPidReused(rec);
+    }
     return look === 'starting' && Date.now() - (folderLastWrite(dir) ?? 0) < 5 * 60_000;
   }
 
@@ -11284,7 +11361,7 @@ export class Daemon {
    * to it since `since` (its process may not be up yet).
    */
   private lightBusy(id: string, since: number): number {
-    return this.liveIn(id) + (this.peerHoldsFolder(id) ? 1 : 0) + this.lingeringHosts().filter((l) => l.sandbox === id).length + ((this.lightSent.get(id) ?? 0) >= since ? 1 : 0);
+    return this.liveIn(id) + (this.peerHoldsFolder(id) && !this.leftBy(id) ? 1 : 0) + this.lingeringHosts().filter((l) => l.sandbox === id).length + ((this.lightSent.get(id) ?? 0) >= since ? 1 : 0);
   }
 
   /**
@@ -11482,7 +11559,7 @@ export class Daemon {
       ...(idleForGrow !== undefined ? { idleForGrow } : {}),
       ...(liveEditors !== undefined ? { unityEditors: liveEditors } : {}),
       ...(this.cfg.sharedRoot && this.parentDevDriveHold ? { holding: true } : {}),
-      ...(this.leavingRoot && this.drained() ? { drained: true } : {}),
+      ...(this.leavingRoot ? (this.drained() ? { drained: true } : { running: this.leavingRuns() }) : {}),
     }).then((reply) => {
       if (!reply) {
         if (linked) log("admission: the parent daemon did not take this child's report; it says so again in 15 s");
@@ -12262,7 +12339,7 @@ export class Daemon {
         else this.send({ type: 'project_rollout', project: msg.project, ok: false, why: 'this daemon runs no child daemons (a worker root install does)' });
         return;
       case 'project_unassign':
-        void this.children?.unassign(msg.project).catch((e) => log(`child daemons: could not unassign ${msg.project}: ${(e as Error).message}`));
+        void this.children?.unassign(msg.project, msg.force === true).catch((e) => log(`child daemons: could not unassign ${msg.project}: ${(e as Error).message}`));
         return;
       case 'project_sync':
         if (Array.isArray(msg.projects)) void this.children?.sync(msg.projects).catch((e) => log(`child daemons: could not sync: ${(e as Error).message}`));
@@ -12360,8 +12437,11 @@ export class Daemon {
         // w5924: a light agent folder (an id agent1, agent2, ...): a plain folder, no worktree, no Library, no editor.
         if (isLightId(msg.sandbox) && (msg.op === 'create' || msg.op === 'delete' || msg.op === 'release' || msg.op === 'log')) {
           const live = msg.op === 'create' || msg.op === 'log' ? 0 : this.liveIn(msg.sandbox);
+          // w11573: one only a disconnected project holds: a person may free it, by a delete that finds nothing unsaved.
+          if (msg.op === 'create' && this.leftBy(msg.sandbox) && this.light.onDisk(msg.sandbox) === false) this.forgetLeft(msg.sandbox);
+          const left = msg.op === 'delete' && msg.retire !== true && !!this.leftBy(msg.sandbox);
           if (msg.op === 'create' && this.peerSaysItsLight(msg.sandbox)) reply(Promise.reject(new Error(`light folder ${msg.sandbox} ${PEER_OWNS}; nothing was made`)));
-          else if (msg.op !== 'log' && (msg.op === 'create' || this.cleansRoot() ? this.peerHoldsFolder(msg.sandbox) : this.peerWorksIn(msg.sandbox))) reply(Promise.reject(new Error(`light folder ${msg.sandbox} is, or may be, in use by another project's worker on this machine`)));
+          else if (!left && msg.op !== 'log' && (msg.op === 'create' || this.cleansRoot() ? this.peerHoldsFolder(msg.sandbox) : this.peerWorksIn(msg.sandbox))) reply(Promise.reject(new Error(`light folder ${msg.sandbox} is, or may be, in use by another project's worker on this machine`)));
           else if (live) reply(Promise.reject(new Error(`${live} agent(s) still run in light folder ${msg.sandbox}; stop them first`)));
           else if ((msg.op === 'delete' || msg.op === 'release') && !this.cleansRoot() && !this.lightMade().has(msg.sandbox)) reply(Promise.reject(new Error(`light folder ${msg.sandbox} was not made by this project: it is another portal's on this machine, and only that portal deletes it; nothing was deleted`)));
           else if (msg.op === 'create') {
@@ -12375,7 +12455,7 @@ export class Daemon {
             if (linked) return reply(Promise.reject(new Error(`delete refused: ${linked}; nothing was deleted`)));
             // w11563: nobody may give up, or pack, work of a worker this portal does not know: only a delete whose checks find nothing unsaved.
             // Where two portals share the root, one nobody is noted in may be the other portal's, so it is not forced either.
-            const given = this.workersOf.unknown(msg.sandbox) || (this.rootShared() && !workersNoted(this.light.pathOf(msg.sandbox) ?? msg.sandbox)?.length)
+            const given = left || this.workersOf.unknown(msg.sandbox) || (this.rootShared() && !workersNoted(this.light.pathOf(msg.sandbox) ?? msg.sandbox)?.length)
               ? msg.retire === true ? { retire: true } : { over: 'warn' as const }
               : {
                   force: msg.force === true,
@@ -12402,6 +12482,10 @@ export class Daemon {
             }).then((text) => {
               void this.dropLightCache(msg.sandbox);
               if (this.lightMade().delete(msg.sandbox)) this.writeSharedRootFacts();
+              if (left) {
+                this.forgetLeft(msg.sandbox);
+                this.reportSandboxes();
+              }
               return text;
             }));
           }

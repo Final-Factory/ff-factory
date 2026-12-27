@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { ApiError, api, type Account, type AdminProject, type CellState, type EnrolledMachine, type PeopleView } from '../api';
+import { ApiError, api, type Account, type AdminProject, type CellState, type EnrolledMachine, type PeopleView, type ProjectLeaving } from '../api';
+import { leavingText } from '../util';
 import { PAGE_PATH } from '../base';
 import { logout, switchProject, toast, toastError, useStore } from '../store';
 import { OwnerMachinesAdmin } from './OwnerMachines';
@@ -166,7 +167,7 @@ function cellLabel(p: AdminProject, c: CellState | undefined): string {
  * on it, beside Final Factory's; unassigning stops that daemon and leaves its folder. w11545: Final Factory itself needs the
  * full profile (its game sandboxes and Unity editors); the server refuses it a light one.
  */
-function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () => Promise<void>; enrolled?: EnrolledMachine[] }) {
+function ProjectMachines({ p, reload, enrolled, leaving }: { p: AdminProject; reload: () => Promise<void>; enrolled?: EnrolledMachine[]; leaving?: Record<string, ProjectLeaving> }) {
   const [busy, setBusy] = useState(false);
   const [machine, setMachine] = useState('');
   const [cap, setCap] = useState(2);
@@ -218,6 +219,28 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
               >
                 Unassign
               </button>
+              {/* w11573: what it waits for, so a person can end that worker, and the way on when its portal is gone. */}
+              {s.leaving && leaving?.[m] && (
+                <>
+                  {leaving[m].running && (
+                    <small className="dim" data-testid={`machine-leaving-${p.id}-${m}`}>
+                      {leavingText(leaving[m].running)}
+                    </small>
+                  )}
+                  {leaving[m].force && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost danger-hover"
+                      disabled={busy}
+                      onClick={() => {
+                        if (confirm(`End ${p.name}'s workers on ${m} now? Their turns stop where they are. Files they have not saved stay in their folders on ${m}.`)) void act(() => api.unassignMachine(p.id, m, true), `${p.name}'s workers on ${m} are being ended`);
+                      }}
+                    >
+                      End them now
+                    </button>
+                  )}
+                </>
+              )}
             </li>
           ))}
         </ul>
@@ -319,7 +342,7 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
                 </button>
               )}
             </div>
-            {!p.builtIn && !p.archived && <ProjectMachines p={p} reload={reload} enrolled={view.machines} />}
+            {!p.builtIn && !p.archived && <ProjectMachines p={p} reload={reload} enrolled={view.machines} leaving={view.leaving?.[p.id]} />}
           </li>
         ))}
       </ul>

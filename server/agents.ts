@@ -10600,6 +10600,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   }
 
   private describeLightFolder(m: Machine, sb: MachineSandbox) {
+    if (sb.leftBy) return `- ${m.id}/${sb.id} (light folder the project "${sb.leftBy}" left when it was disconnected from this computer: kept until a person asks to delete it, which is refused while it holds unsaved work): ${sb.path}`;
     if (sb.otherPortal) return `- ${m.id}/${sb.id} (light folder of another portal on this computer: no worker of this portal starts in it, and this portal does not delete it): ${sb.path}`;
     const kept = this.placeAgain.lightKept(m.id, sb);
     return [`- ${m.id}/${sb.id} (light folder${this.lightBusy(sb) ? '' : ', empty: deleted once no open request holds it'}): ${sb.status}; ${sb.path}${kept ? `; not deleted: ${kept.why}` : ''}`, this.agentsPart(sb.sessionIds, true)].join('\n');

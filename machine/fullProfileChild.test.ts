@@ -460,8 +460,8 @@ describe('w11545: a full-profile project is disconnected', () => {
     const r = rig(t);
     const main = path.join(r.appDir, 'sandboxes.json');
     const its = path.join(r.childApp, 'sandboxes.json');
-    fs.writeFileSync(main, '[{"id":"now"}]');
-    fs.writeFileSync(`${main}.1`, '[{"id":"old"}]');
+    fs.writeFileSync(main, '[{"id":"now","path":"/sb/now"}]');
+    fs.writeFileSync(`${main}.1`, '[{"id":"old","path":"/sb/old"}]');
     const { readFileSync } = fs;
     let locked = true;
     t.after(() => void Object.assign(fs, { readFileSync }));
@@ -476,12 +476,12 @@ describe('w11545: a full-profile project is disconnected', () => {
     assert.ok(!r.o.seen.includes('child starts'));
     locked = false;
     await r.until(() => r.o.seen.includes('child starts'));
-    assert.deepEqual(JSON.parse(fs.readFileSync(its, 'utf8')), [{ id: 'now' }]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(its, 'utf8')), [{ id: 'now', path: '/sb/now' }]);
   });
 
   it('the list of sandboxes is on disk before it changes hands, either way, and an older one of the child is never read', async (t) => {
     const r = rig(t);
-    const list = (...ids: string[]) => ids.map((id) => ({ id }));
+    const list = (...ids: string[]) => ids.map((id) => ({ id, path: `/sb/${id}` }));
     const [main, its] = [r.appDir, r.childApp].map((d) => path.join(d, 'sandboxes.json')) as [string, string];
     fs.writeFileSync(main, JSON.stringify(list('alpha', 'beta')));
     fs.mkdirSync(r.childApp, { recursive: true });

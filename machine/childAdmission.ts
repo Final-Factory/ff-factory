@@ -183,6 +183,30 @@ export interface ChildReport {
   holding?: boolean;
   /** w11545: asked to leave (ChildReportReply.leaving), and nothing of it runs here any more: no worker, no agent host, no sandbox work. */
   drained?: boolean;
+  /** w11573: asked to leave and not yet drained: what still runs of it here. */
+  running?: LeavingRun[];
+}
+
+/** w11573: one worker (or one other thing) that holds up a project's disconnect. Never what it works on. */
+export interface LeavingRun {
+  /** Its session id. */
+  id: string;
+  sandbox?: string;
+  /** "its turn runs", in a few words. */
+  what: string;
+}
+
+/** At most this many are named. */
+export const LEAVING_RUNS_MAX = 40;
+
+/** From another process: only what has the right shape, cut to length. */
+export function leavingRuns(v: unknown): LeavingRun[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  return v.slice(0, LEAVING_RUNS_MAX).flatMap((x) => {
+    const r = x as Partial<LeavingRun> | null;
+    if (!r || typeof r.id !== 'string' || !r.id || typeof r.what !== 'string') return [];
+    return [{ id: r.id.slice(0, 80), ...(typeof r.sandbox === 'string' && r.sandbox ? { sandbox: r.sandbox.slice(0, 80) } : {}), what: r.what.slice(0, 120) }];
+  });
 }
 
 /** w8946: parent state returned in POST /report answers so a shared-root child stays in sync with parent pause/grow/sessions. */
@@ -263,6 +287,7 @@ export function startAdmissionServer(d: AdmissionServerDeps, port = 0): Promise<
           ...(typeof body.unityEditors === 'number' && Number.isInteger(body.unityEditors) && body.unityEditors >= 0 ? { unityEditors: body.unityEditors } : {}),
           ...(body.holding === true ? { holding: true } : {}),
           ...(body.drained === true ? { drained: true } : {}),
+          ...(Array.isArray(body.running) ? { running: leavingRuns(body.running) } : {}),
         });
         const extra = d.reportReply?.(project) ?? {};
         return reply(200, { ok: true, ...extra });

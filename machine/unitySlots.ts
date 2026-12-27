@@ -1081,7 +1081,7 @@ export interface ArbiterDeps {
    * A newer live daemon of the same machine answers this mailbox (w1918: three daemons answered LothLaptop's after its
    * updates): this one should end, so one stays. Without it the other is only reported.
    */
-  onNewerTwin?(pid: number): void;
+  onNewerTwin?(pid: number): boolean | void;
   /** Something the orchestrator should hear of: over the limit and back, a refusal, a crashed holder's slots freed. */
   onEvent?(text: string): void;
   log?(line: string): void;
@@ -1329,11 +1329,11 @@ export class UnitySlots {
       const other = !!cur?.instance && cur.instance !== this.instance && now - Date.parse(cur.at) <= ARBITER_FRESH_MS && this.d.alive(cur.pid);
       if (other && this.d.onNewerTwin && this.d.machine && cur!.machine === this.d.machine && cur!.startedAt && Date.parse(cur!.startedAt) > this.started) {
         // The same machine's newer daemon (an update started it beside this one): it keeps the mailbox, this one ends.
-        if (!this.yielded) {
+        // w11573: false: that process is no newer copy of this daemon, so both answer, and that is said below.
+        if (this.yielded || this.d.onNewerTwin(cur!.pid) !== false) {
           this.yielded = true;
-          this.d.onNewerTwin(cur!.pid);
+          return false;
         }
-        return false;
       }
       if (other && !this.foreign.has(cur!.instance!)) {
         this.foreign.add(cur!.instance!);

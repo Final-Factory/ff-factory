@@ -19,6 +19,7 @@
 // <root>/secrets/machine-token (owner-only) and never printed or put on a command line.
 
 import type { ChildRecord } from '../../machine/childDaemons.ts';
+import { HANDOVER_FILE, handoverProblem } from '../../machine/handoverCode.ts';
 import { UNRECORDED, workersNoted } from '../../machine/sandboxWorkers.ts';
 import type { CleanupFacts } from '../../server/cleanupFolders.ts';
 import { ISOLATION_VALUES, type IsolationValue } from '../../server/workerIsolation.ts';
@@ -3857,10 +3858,14 @@ export async function portalSha(portalUrl: string, fetcher: typeof fetch = fetch
  * The daemon code for an update, in the root's installer checkout (<root>/daemon/src): `--source`, a local checkout, as
  * it is; else ff-factory's public repo, fetched anonymously (no keychain, no credential manager, no prompt), at the
  * portal's own commit by default, so the daemon is never newer or older than its portal. Returns the checkout and its commit.
+ * w11573: refused while a full-profile project is connected here and the code is from before two portals could share a computer.
+ * Exported for tests.
  */
-async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promise<{ from: string; commit: string }> {
+export async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promise<{ from: string; commit: string }> {
   if (f.source) {
     if (!fs.existsSync(path.join(f.source, 'machine', 'daemon.ts'))) throw new Error(`--source ${f.source} is not an ff-factory checkout (no machine/daemon.ts)`);
+    const old = await handoverProblem(l.daemon, `--source ${f.source}`, () => fs.existsSync(path.join(f.source!, HANDOVER_FILE)));
+    if (old) throw new Error(old);
     return { from: f.source, commit: (await must('git rev-parse', 'git', ['-C', f.source, 'rev-parse', 'HEAD'])).trim() };
   }
   let want = f.ref ?? 'portal';
@@ -3886,6 +3891,8 @@ async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promi
     const onMain = await exec('git', ['-C', l.src, 'merge-base', '--is-ancestor', commit, 'refs/remotes/github/main']);
     if (onMain.code !== 0) throw new Error(`ff-factory ${commit.slice(0, 12)} is not on ff-factory's main (fetched from ${FF_FACTORY}): refusing to install it, nothing was changed`);
   }
+  const old = await handoverProblem(l.daemon, `ff-factory ${commit.slice(0, 12)}`, async () => (await must('git ls-tree', 'git', ['-C', l.src, 'ls-tree', '--name-only', commit, '--', HANDOVER_FILE])).trim() !== '');
+  if (old) throw new Error(old);
   await must('checking out the daemon code', 'git', ['-C', l.src, '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--force', '--detach', commit]);
   return { from: l.src, commit };
 }
