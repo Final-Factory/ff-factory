@@ -398,14 +398,33 @@ tokens of that day. Only another `fffctl migrate` would use it: no backup, and n
 
 ```bash
 sudo fffctl migrate --leftovers          # read only; --all lists every file that is nowhere else
-sudo fffctl migrate --remove-leftovers --by <login> --seen <ID it printed> [--lose <N files only there>]
+sudo fffctl migrate --remove-leftovers --by <login> --seen <ID it printed> [--archive <N files only there> | --lose <N>]
 ```
 
-A file counts as held when a portal has the same file, all its lines or all its records, or deleted it by its own rules;
-Claude Code's own file of a conversation counts as held when a portal has that chat's history. The split's backups under
-`data/backups` do not count: they go one day too. The removal compares again first, and removes nothing when anything
-differs from what was seen, when it finds a link, a mount or another disk in the folder, or while a dry run or a split is
-pending. It touches nothing else in `/srv/fff/migrate`.
+A file counts as held only when that is shown: a lasting file of a portal is the same, or has all its lines (a line may differ
+by a masked secret; a note must be whole and in its order), or the portal's own record says it deleted that old picture.
+Anything else counts as only there: a chat the portals deleted, an attachment no portal has, an older `state.json` or
+`work.json` whose records are all in a newer one (their text is not compared). A copy that a portal overwrites or deletes by
+itself shows nothing: older generations (`work.json.3`), rotated logs, `orchestrator-memory.backup`, `review`, Claude Code's own
+folder, hidden and unfinished folders, a cell set aside (`projects/final-factory.failed-<time>`), the split's copies
+(`data/backups`, `data/h4-recovered`) and `data/archive`. Nor does a portal's chat while its data guard may delete old chats
+(`dataGuard.deleteChats` is not `false` in that portal's `config.json`; a move's pause ends by itself and is not enough): those
+chats are archived too, so set it to `false` in both portals first, or the archive holds most of the 2.3 GB.
+
+The removal compares again first, and removes nothing when anything differs from what was seen, when it finds a link, a mount
+or another disk in the folder, or while a dry run or a split is pending. It touches nothing else in `/srv/fff/migrate`.
+
+`--archive N` first copies the N files that are only there to `/srv/fff/data/archive/beast-move-<ID>/files/<path>.gz` (the
+portal account's, folders 0700, files 0600; `archive.json` lists them with their SHA-256), then reads every copy back, unpacked,
+and compares it with its original. When a copy differs or the disk is short, nothing is removed. The portals go on meanwhile:
+each of their files the comparison rests on that changed is compared again just before the removal, and when one no longer has
+what it had, nothing is removed (compare again then). A run that stopped after the copies can be started again with the same
+words. The portal's backups take the archive in, and its secret scrub masks tokens in it, so a chat's SHA-256 may differ later.
+`--lose N` removes the N files for good.
+
+An old login file counts as superseded, and is not kept, when the main portal's own is newer and the portals' files have an
+entry for everything it names (settings that are not empty, logins, keys, machines), or all its sessions expired; the check
+never prints a value.
 
 ### Rollback
 

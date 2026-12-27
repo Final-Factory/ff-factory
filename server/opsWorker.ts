@@ -220,7 +220,7 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
     allowed: ['--help', '--leftovers'],
     changes: ['--key', '--dry-run-copy', '--rollback-dry-run', '--cut-over', '--remove-leftovers'],
     ops: ['--remove-leftovers'],
-    grant: '--remove-leftovers --by ben|lothsahn --seen ID [--lose N], only after that person said to remove it and saw what --leftovers prints (its ID; N files are nowhere else); it removes /srv/fff/migrate/stage and nothing else (w11650)',
+    grant: '--remove-leftovers --by ben|lothsahn --seen ID [--lose N | --archive N], only after that person said to remove it and saw what --leftovers prints (its ID; N files are nowhere else: --archive keeps them in /srv/fff/data/archive, --lose does not); it removes /srv/fff/migrate/stage and nothing else (w11650)',
   },
   // w8946 H4: dry-run, status and help are read-only; apply and rollback (--join) run asynchronously via fff-migrate-h4.service (--by ben) with verified off-VM backup, watchdog pause, and portal stop/start.
   'migrate-h4': {
