@@ -1539,6 +1539,22 @@ function settled<A extends unknown[], R>(f: (...a: A) => Maybe<R>, seen: Map<str
   };
 }
 
+/** The same context, each of its lookups answering a question once: the readings of one command (w11665) ask it again. */
+function askingOnce(ctx: ShellContext): ShellContext {
+  const seen = new Map<string, unknown>();
+  const pub = ctx.publicIdentity;
+  return {
+    ...ctx,
+    remotes: settled(ctx.remotes, seen, 'remotes'),
+    ...(ctx.remoteRefs ? { remoteRefs: settled(ctx.remoteRefs, seen, 'remoteRefs') } : {}),
+    ...(ctx.rescueProof ? { rescueProof: settled(ctx.rescueProof, seen, 'rescueProof') } : {}),
+    ...(ctx.noRepo ? { noRepo: settled(ctx.noRepo, seen, 'noRepo') } : {}),
+    ...(ctx.prBase ? { prBase: settled(ctx.prBase, seen, 'prBase') } : {}),
+    ...(ctx.evidence ? { evidence: settled(ctx.evidence, seen, 'evidence') } : {}),
+    ...(pub ? { publicIdentity: { ...pub, pushedEmails: settled(pub.pushedEmails ?? gitPushedEmails, seen, 'emails'), isPublic: settled(pub.isPublic ?? ((k: string) => repoIsPublic(k)), seen, 'public') } } : {}),
+  };
+}
+
 /** The folders, remotes and pull requests one command may make the check look up, one after another. */
 const MAX_LOOKUPS = 100;
 const TOO_MANY_LOOKUPS = `This command names more than ${MAX_LOOKUPS} folders, remotes or pull requests to look up, more than the check reads for one command (w11665), so it is refused unread. Split it into several commands of at most ${MAX_LOOKUPS / 2} each; every part is then judged as usual.`;
@@ -1550,18 +1566,7 @@ const TOO_MANY_LOOKUPS = `This command names more than ${MAX_LOOKUPS} folders, r
  */
 export async function checkShellAsync(command: string, ctx?: ShellContext): Promise<string | undefined> {
   if (!ctx) return checkShell(command);
-  const seen = new Map<string, unknown>();
-  const pub = ctx.publicIdentity;
-  const c: ShellContext = {
-    ...ctx,
-    remotes: settled(ctx.remotes, seen, 'remotes'),
-    ...(ctx.remoteRefs ? { remoteRefs: settled(ctx.remoteRefs, seen, 'remoteRefs') } : {}),
-    ...(ctx.rescueProof ? { rescueProof: settled(ctx.rescueProof, seen, 'rescueProof') } : {}),
-    ...(ctx.noRepo ? { noRepo: settled(ctx.noRepo, seen, 'noRepo') } : {}),
-    ...(ctx.prBase ? { prBase: settled(ctx.prBase, seen, 'prBase') } : {}),
-    ...(ctx.evidence ? { evidence: settled(ctx.evidence, seen, 'evidence') } : {}),
-    ...(pub ? { publicIdentity: { ...pub, pushedEmails: settled(pub.pushedEmails ?? gitPushedEmails, seen, 'emails'), isPublic: settled(pub.isPublic ?? ((k: string) => repoIsPublic(k)), seen, 'public') } } : {}),
-  };
+  const c = askingOnce(ctx);
   for (let round = 0; ; round++) {
     try {
       if (c.deletes) c.deletes.length = 0;
@@ -2557,7 +2562,7 @@ function lineReadings(command: string, ps: boolean): string[] {
 }
 
 export function checkShell(command: string, ctx?: ShellContext): string | undefined {
-  if (ctx) ctx = { ...ctx, whole: ctx.whole ?? command };
+  if (ctx) ctx = { ...askingOnce(ctx), whole: ctx.whole ?? command };
   const ps = ctx?.shell === 'PowerShell';
   for (const written of lineReadings(command, ps)) {
     const refused = checkReading(written, ctx, ps);
