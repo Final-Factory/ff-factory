@@ -168,4 +168,5 @@ server/w11614LeftoverDaemon.test.ts | machine/childRunning.ts, machine/childDaem
 machine/w11595ProjectTools.test.ts | machine/daemon.ts, server/agentGit.ts | a light project daemon gives its workers the main install's Git, and reads NOT READY without one (w11612)
 server/w11620BuildTemp.test.ts | server/buildTemp.ts, server/saveWork.ts | a build's process looked up and found gone by Windows, and its settings told from a worker's edit in a checkout with CRLF files (w11620)
 server/w11567LeftHosts.test.ts | machine/leftHosts.ts, machine/daemon.ts | a starting host's folder kept and taken back, and a host of another protocol left alone mid-turn, with real processes and Windows' folder rules (w11567)
+server/w11567FolderLock.test.ts | machine/folderLock.ts | the folder lock by Windows' share mode, with a hung and a killed process and a child it left (w11567)
 server/w11567ScopeLabels.test.ts | machine/scopeLabel.ts, machine/sandboxWorkers.ts | whose each folder is, written beside it with Windows' paths and renames (w11567)
