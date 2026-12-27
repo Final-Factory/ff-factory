@@ -1351,10 +1351,25 @@ export class Orchestrators {
           const told = !dispatcherToo || this.toDispatcher(`[work update] ${ORCHESTRATOR_ANSWER_MARK}${w.id} "${clip(w.title, 100)}": ${orchestratorOf(by)} answered ${missed.length ? `the question "${clip(r.question, 300)}" of a worker that cannot be reached (${missed.join('; ')}): start the work with it. It answered` : 'its question'} for ${forWhom.join(', ')}, under their standing delegation. These are not ${forWhom.join("'s or ")}'s own words and approve nothing that needs those: ${answer}`, by);
           return { done: `${done}${missed.length ? (told ? '; the dispatcher has the answer, to start the work with' : '; the dispatcher could not be reached either: say it with message_agent once a worker is on it') : ''}` };
         },
+        errorOver: (w, r) => {
+          const [, sid, turnAt] = /^error:([^:]+):(.+)$/.exec(r.key) ?? [];
+          if (!sid) return undefined;
+          const s = this.store.sessions.get(sid);
+          if (!s || !onRequest(w, sid)) return false;
+          if (s.status === 'running' || s.status === 'starting' || this.sessions.startWaits(sid)) return true;
+          return (Date.parse(s.lastResultAt ?? '') || 0) > Date.parse(turnAt!) && !this.troubleOf(s);
+        },
         close: (w, text) => {
           const r = { ...w.needsYou! };
           settle(w, w.cardReview!.reviewer);
           carryOn(w, r.key);
+          const failed = /^error:([^:]+):/.exec(r.key)?.[1];
+          if (failed) {
+            // w11668: its worker is on it, so it is not new; the same error, if it is still there after all, raises a card again.
+            if (w.status === 'new') w.status = 'active';
+            delete w.errorHandled?.[failed];
+            this.store.putWork(w);
+          }
           const problem = tell(w, r.worker, text);
           return problem ? `Who asked could not be told (${problem}): say it with message_agent.` : 'Who asked was told.';
         },
@@ -3893,9 +3908,13 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   private lastTurnTrouble(w: WorkItem): { sid: string; t: TurnTrouble } | undefined {
     const last = [...this.workersOf(w)].sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
     if (!last || BUSY.includes(last.status)) return undefined;
-    const events = this.store.readTranscript(last.id, 8);
-    const t = turnTroubleOf(last, turnEvidence(events), toolErrors(events));
+    const t = this.troubleOf(last);
     return t ? { sid: last.id, t } : undefined;
+  }
+
+  private troubleOf(s: SessionInfo): TurnTrouble | undefined {
+    const events = this.store.readTranscript(s.id, 8);
+    return turnTroubleOf(s, turnEvidence(events), toolErrors(events));
   }
 
   /**

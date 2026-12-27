@@ -66,6 +66,7 @@ interface Inner {
   sayUnknownRule(): void;
   resumable: Set<string>;
   owners?: Record<string, unknown>;
+  mayReturn?: Set<string>;
   welcomed: boolean;
 }
 
@@ -78,6 +79,7 @@ function daemon(t: TestContext, root: string, known: string[], mode: string): In
   const i = d as unknown as Inner;
   i.portalSessions = new Set(known);
   i.owners = {};
+  i.mayReturn = new Set();
   i.welcomed = true;
   i.cleanupSettings = { ...i.cleanupSettings, staleOutput: { ...i.cleanupSettings.staleOutput, mode } };
   return i;
@@ -478,7 +480,12 @@ test("w11194: the packer never packs the folder of a worker this portal does not
   const real = Date.now;
   t.mock.method(Date, 'now', () => real.call(Date) + 72 * 3600_000);
   const d = daemon(t, w.root, ['b27e1b00', '238732e7'], 'dry-run') as Inner & { packClosedTemp(low: boolean, dryRun?: boolean): Promise<{ path: string }[]>; folderUser: () => Promise<undefined> };
+  // Its worker has counted as closed for the 30 minutes (w11194).
+  (d as unknown as { closedSince: object }).closedSince = { note: () => undefined, drop: () => undefined, closedMs: () => 72 * 3600_000 };
   d.partKnown = new Set(['238732e7']);
+  // Its link is up (w11194: a cut one packs nothing).
+  const link = { readyState: 1, bufferedAmount: 0, send: () => undefined, close: () => undefined, terminate: () => undefined, on: () => undefined, once: () => undefined, removeAllListeners: () => undefined };
+  Object.assign(d, { ws: link, welcomedLink: link });
   d.folderUser = async () => undefined;
   const store = path.join(w.root, 'backups', 'closed-temp');
   const packed = () => (fs.existsSync(store) ? fs.readdirSync(store) : []);

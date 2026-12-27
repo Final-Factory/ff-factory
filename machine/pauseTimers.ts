@@ -89,6 +89,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'benchTurn.tick': 'skip-when-paused-quiet',
   'benchRunners.tick': 'skip-when-paused-quiet',
   'benchQuiet.tick': 'skip-when-paused-quiet',
+  'nightlyPlayers.tick': 'skip-when-paused-quiet',
   'readLog.tick': 'skip-when-paused-quiet',
   'winCiFirst.tick': 'skip-when-paused-quiet',
   'winCiFirst.held': 'skip-when-paused-quiet',

@@ -91,6 +91,8 @@ export interface LedgerSweepDeps {
   viewPr?: (repo: string, number: number) => Promise<PrRecord | undefined>;
   /** Send a stopped worker a message, which resumes it. */
   resume?: (sessionId: string, text: string) => void;
+  /** w11668: whether a message to it waits in the send queue because its computer did not take the start yet. */
+  startWaits?: (sessionId: string) => boolean;
   /** Whether the Claude account a worker ran on has room again (no meter near its limit), or undefined when unknown. */
   limitsClear?: (s: SessionInfo) => boolean | undefined;
   /** The intake's merged-branch rule (server/intake.ts checkMerged), run in a full pass; returns the ids it closed. */
@@ -284,6 +286,8 @@ export class LedgerSweep {
         try {
           if (prs && (await this.prStep(live, workers, prs, acts, reporters))) continue;
           if (!full) continue;
+          // w11668: the pull request step can have sent a worker on, and its computer not have taken it yet: it waits, as above.
+          if (workers.some((s) => this.d.startWaits?.(s.id))) continue;
           // An errored or interrupted turn acted on now ends the request's pass; one handled before still lets it be asked
           // about or stall after its quiet day (it reaches its person), but never closes it.
           const trouble = this.troubleStep(live, workers, acts);
@@ -843,6 +847,9 @@ export class LedgerSweep {
     // What waits on a person, or a request no longer open, is held but not acted on.
     if (!isOpen(w) || w.question || w.flag) return 'held';
     const { s, t, lines } = tr;
+    // w11668: its message goes by itself once its computer takes it (a bench ticket, a full computer): nothing for a person,
+    // nor a second resume. Read now, not at the pass's start: a pull request read in between can have sent it.
+    if (this.d.startWaits?.(s.id)) return 'held';
     if (t.kind === 'error' && (t.cause === 'limit' || t.cause === 'restart') && !t.needs) {
       // A blocked request waits on its blocker (w643), a usage gate included (w1745).
       if (w.status === 'blocked') return 'held';

@@ -45,12 +45,22 @@ export function MachineSandboxPanel({ app, machine: m, sandbox: sb, sessionId, o
   const [switchOpen, setSwitchOpen] = useState(false);
   const [unityBusy, setUnityBusy] = useState(false);
   const [details, setDetails] = useDetailsOpen('msandbox');
+  // w11573: a light folder a disconnected project left: an owner sees the button; the server lets only the admin through, and says who that is.
+  const owner = useStore((s) => s.app?.me?.role === 'owner');
+  const [freeing, setFreeing] = useState(false);
+  const free = async () => {
+    if (!confirm(`Delete ${ref} on ${m.name ?? m.id}? It is refused while the folder holds work saved nowhere else.`)) return;
+    setFreeing(true);
+    const r = await attempt(api.freeLeftFolder(m.id, sb.id));
+    setFreeing(false);
+    if (r) navigate({ view: 'machine', machineId: m.id });
+  };
 
   const ref = `${m.id}/${sb.id}`;
   const u = sb.unity.state;
   const unityOn = u === 'running' || u === 'starting';
   const ready = sb.status === 'ready';
-  const reachable = ready && m.online;
+  const reachable = ready && m.online && !sb.leftBy;
   const glance = machineSandboxGlance(sb, sessions);
   const waiting = sessions.find((s) => s.pendingPermissions.length > 0);
   const pick = (id: string) => navigate({ view: 'msandbox', machineId: m.id, sandboxId: sb.id, sessionId: id }, true);
@@ -109,6 +119,16 @@ export function MachineSandboxPanel({ app, machine: m, sandbox: sb, sessionId, o
       {sb.status === 'error' && (
         <div className="banner banner-error">
           <b>This sandbox could not be set up.</b> {sb.statusDetail}
+        </div>
+      )}
+      {sb.leftBy && (
+        <div className="banner banner-warn" data-testid="left-folder">
+          The project {sb.leftBy} left this folder when it was disconnected from this computer. Nothing deletes it by itself.{' '}
+          {owner && (
+            <button type="button" className="btn btn-xs btn-outline" disabled={freeing || !m.online} onClick={() => void free()}>
+              Delete the folder
+            </button>
+          )}
         </div>
       )}
       {!m.online && <div className="banner banner-warn">{m.name ?? m.id} is offline{m.lastSeen ? ` (seen ${fmtRelative(m.lastSeen, now)})` : ''}: its editor and agents cannot be reached until it is back.</div>}

@@ -296,10 +296,13 @@ test.describe('w11545 Final Factory\'s computers', () => {
         ...view.projects.filter((p) => !(p.id in machines)),
         ...Object.entries(machines).map(([id, m]) => ({ id, name: id === 'wingman' ? 'Wingman' : 'Final Factory', cell: { port: 7412 }, machines: m })),
       ];
-      await r.fulfill({ response: res, json: { ...view, projects, machines: [{ id: 'den-pc' }, { id: 'studio' }, { id: 'later' }] } });
+      // w11573: what the leaving one waits for, from a computer whose daemon can end it.
+      const leaving = machines['final-factory']!['den-pc']?.leaving ? { 'final-factory': { 'den-pc': { running: [{ id: 'abcd1234-5', sandbox: 'alpha', what: 'its turn' }], force: true } } } : {};
+      await r.fulfill({ response: res, json: { ...view, projects, leaving, machines: [{ id: 'den-pc' }, { id: 'studio' }, { id: 'later' }] } });
     });
     const sent: unknown[] = [];
-    await page.route('**/api/admin/projects/*/machines/*', async (r) => {
+    const forced: string[] = [];
+    await page.route(/\/api\/admin\/projects\/[^/]+\/machines\/[^/]+$/, async (r) => {
       const [, id, m] = /projects\/([^/]+)\/machines\/([^/?]+)/.exec(r.request().url())!;
       if (r.request().method() === 'PUT') {
         const body = r.request().postDataJSON() as Share;
@@ -307,6 +310,7 @@ test.describe('w11545 Final Factory\'s computers', () => {
         machines[id!]![m!] = body;
         return r.fulfill({ json: { project: { id, name: id, machines: machines[id!] } } });
       }
+      if (new URL(r.request().url()).searchParams.get('force') === '1') forced.push(m!);
       machines[id!]![m!]!.leaving = true;
       return r.fulfill({ json: { project: { id, name: id, machines: machines[id!] }, leaving: true } });
     });
@@ -332,5 +336,13 @@ test.describe('w11545 Final Factory\'s computers', () => {
     });
     await ff.locator('li', { hasText: 'den-pc' }).getByRole('button', { name: 'Unassign' }).click();
     await expect(ff).toContainText('leaving: its workers there finish first');
+    await expect(ff.getByTestId('machine-leaving-final-factory-den-pc')).toHaveText('waits for worker abcd1234 in alpha (its turn)');
+    expect(forced).toEqual([]);
+    page.once('dialog', (d) => {
+      expect(d.message()).toContain('Files they have not saved stay in their folders');
+      void d.accept();
+    });
+    await ff.getByRole('button', { name: 'End them now' }).click();
+    await expect.poll(() => forced).toEqual(['den-pc']);
   });
 });

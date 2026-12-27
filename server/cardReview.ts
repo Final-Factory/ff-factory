@@ -74,6 +74,8 @@ export interface CardReviewHost {
   openAskOn(w: WorkItem, person: Requester): { sessionId: string; seq: number } | undefined;
   /** Give the card this answer; what became of it, or why it could not be. */
   answer(w: WorkItem, r: WorkCardReview, answer: string, by: Requester): { done: string } | { problem: string };
+  /** Whether the worker whose errored turn the ledger cleanup made this card of is past that error; undefined for any other card. */
+  errorOver(w: WorkItem, r: WorkCardReview): boolean | undefined;
   /** Close the card and tell who asked; what became of it. */
   close(w: WorkItem, text: string): string;
   /** Put an answered or closed card back before its people. */
@@ -617,7 +619,9 @@ export class CardReviews {
     if (others.length) throw new Error(`it asks ${names(others)}, not your person: only they or who asked can say nothing is left to decide. Pass it on, or return it saying what is wrong`);
     const gate = this.gate(w, r);
     if (gate) throw new Error(`you cannot close this one: ${gate}. Pass it on, or return it saying what is wrong`);
-    const form = this.form(w, r);
+    // w11668: the cleanup's own card on an errored turn is no worded question; it is moot once its worker got past that error.
+    const over = this.host.errorOver(w, r);
+    const form = over ? undefined : over === false ? 'the worker it is about has not gone on since that error' : this.form(w, r);
     if (form) throw new Error(`you cannot close this one: ${form}. Pass it on, or return it saying what is wrong`);
     if (this.rounds(w, r) >= CARD_REVIEW_ROUNDS) throw new Error(`its cards on ${w.id} were sent back or closed ${CARD_REVIEW_ROUNDS} times in the last day already: pass it, correct it or answer it`);
   }

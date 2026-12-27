@@ -1670,6 +1670,8 @@ export interface MachineSandbox {
   madeHere?: boolean;
   /** w11587: a light folder of another portal on this computer (its own daemon made it): no worker of this portal starts there, and it is neither counted nor cleaned up here. Sent by the daemon. */
   otherPortal?: true;
+  /** w11573: with `otherPortal`: the project it belongs to was disconnected from this computer and left it. An admin may free it; nothing does so by itself. */
+  leftBy?: string;
   git?: GitStatus;
   /**
    * Old agent hosts whose process trees still run here while the daemon stops them (w799): the sandbox is not free

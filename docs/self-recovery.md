@@ -1270,6 +1270,20 @@ newest 2 (below): a resumed worker needs at most its newest builds. And once suc
 the newest builds included (w1719, below), and while the disk is below its soft threshold after 15 minutes, a whole Library apart (w1813):
 the folder and the work in it stay, a resumed worker rebuilds the rest.
 
+**When a stopped worker's folder may go, and the last question before it does (w11194).** Every rule of the daemon's clean-up that takes
+a closed worker's temp folder counts its wait (30 minutes) from the later of two moments: the last write in the folder, and when the
+daemon first saw the worker closed (`machine/closedSince.ts`). That second clock is in memory, reads who has a folder here every half
+minute, and starts again when the daemon restarts, the computer slept, or nobody looked for 10 minutes: a wait may be too long, never
+too short. A worker with a queued message, a cut-off turn or a check-in is not closed, nor is one the portal says nothing of. A pass can
+take an hour, so each delete asks again whether the worker is still closed: before the folder is measured, before it is renamed, and
+once more under its new name, where a yes puts it back. Not asked are the rules that take rebuildable caches from running workers by
+design. While the portal is not connected, no closed worker's folder goes. A standing agent may always start again, so its folder stays.
+This holds for the main daemon and a project's own, on every OS. A worker the portal removes loses its folder without the wait, but
+keeps it while a request that is not closed, a check-in or the other daemon on the root holds it; the portal no longer knows such a
+worker, so no later pass takes the folder. The first pass after a daemon starts finds every wait at its start, so the second comes as
+soon as the wait can be over. The portal host's own clean-up of the system temp folder does not ask yet: it only matters for a daemon
+there with no `temp_dir`.
+
 **A worker that said DONE itself: its temp folder is erased, unpushed work in it too (w11194).** lothsahn (2026-12-25): "can we just
 give the workers clear instructions that when they are done that the temp folder is going to be erased and everything they need saved
 must be pushed to the branch?" Every worker's instructions say so (`server/agents.ts` DISK_HYGIENE), and `ff-leftovers list` and
