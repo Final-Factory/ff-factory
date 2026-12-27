@@ -767,7 +767,7 @@ test('w11656: which messages allow a free-originals plan, and which take it back
   }
   assert.deepEqual(namedFreePlans(`${cmd(a)}\n${cmd(b)}`), [a, b]);
   assert.deepEqual(namedFreePlans(`free-originals --apply\n--plan ${a}`), [], 'over two lines');
-  const no = ['do not run', 'never', 'no:', 'you cannot run', "don't run", 'don\u2019t run', 'dont run', 'wont run', 'cant run', "isn't it time for", 'you shouldnt run', 'you mustnt run', 'this isnt a go for', "--don't", '--not', 'Stop.', 'Wait for me:', 'Cancel', 'Hold', 'Only later:'];
+  const no = ['do not run', 'never', 'no:', 'you cannot run', "don't run", 'don\u2019t run', 'dont run', 'wont run', 'cant run', "isn't it time for", 'you shouldnt run', 'you mustnt run', 'this isnt a go for', "--don't", '--not', 'Stop.', 'Wait for me:', 'Cancel', 'Hold', 'Only later:', 'Look at the list without running', 'Before running this, ask me:', 'Once I confirm, run', 'Skip', 'Avoid', 'Postpone', '--wait for my ok:', '--hold off:', 'don\u2018t run', 'don`t run', 'don\u00b4t run'];
   for (const line of no) {
     assert.deepEqual(namedFreePlans(`${line} ${cmd(a)}`), [], line);
     assert.deepEqual(namedFreePlans(`${line}\n${cmd(a)}`), [], `${line} (the line before)`);

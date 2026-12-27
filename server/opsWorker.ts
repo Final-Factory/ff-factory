@@ -1241,9 +1241,9 @@ interface DevDriveWatch {
 
 /** The words that hold a deletion back, with and without their apostrophe. */
 const HOLDS_BACK =
-  /\b(?:not|never|no|cannot|stop|wait|hold|cancel|abort|pause|until|unless|later|forbid(?:den|s)?|refuse[ds]?|revoke[ds]?|withdraw[ns]?|(?:do|does|did|is|are|was|were|has|have|had|could|should|would|must|need|might|ought)nt|wont|cant|shant|aint)\b|n['\u2019]t\b/i;
-/** An option (--no-wait) is no such word; "--don't" and "--not" are no options. */
-const OPTION = /(^|\s)--(?!(?:don|dont|not|no|never|stop|cancel)(?![\w-]))[a-z][\w-]*/gi;
+  /\b(?:not|never|no|cannot|stop|wait|hold|cancel|abort|pause|until|unless|later|without|before|once|skip|avoid|postpone|delay|forbid(?:den|s)?|refuse[ds]?|revoke[ds]?|withdraw[ns]?|(?:do|does|did|is|are|was|were|has|have|had|could|should|would|must|need|might|ought)nt|wont|cant|shant|aint)\b|n['\u2019\u2018\u00b4`]t\b/i;
+/** An option like --no-wait is no such word; "--not", "--wait for my ok" and "--hold off" stay ones. */
+const OPTION = /(^|\s)--no-[a-z][\w-]*/gi;
 
 /**
  * Whether a message says anywhere not to do something (w11651, w11656). It is judged whole, not by the line: "Not yet:" stands on

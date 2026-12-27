@@ -741,6 +741,7 @@ undo_unlock() { exec 8>&-; }
 keep_freed_log() {
   local freed="$DATA/h4-duplicates/removed.jsonl" dir="$UNDO_DIR/data/h4-duplicates" live p base into="" rel=""
   [ -d "$UNDO_DIR/data" ] && [ -s "$freed" ] || return 0
+  if [ -L "$freed" ]; then warn "undo: $freed is a link, not the list free-originals writes: left with the split's data"; return 0; fi
   if [ -L "$dir" ]; then
     # A link made by hand (w11656): the log goes to the same real place in the snapshot, or stays where it is when that is
     # outside what is put back. Where the snapshot has no such place, a folder takes the link's.
@@ -759,16 +760,18 @@ keep_freed_log() {
   if [ ! -d "$dir" ]; then
     mkdir -- "$dir" && chown --reference="${freed%/*}" -- "$dir" && chmod --reference="${freed%/*}" -- "$dir" || return 1
   fi
-  if [ ! -s "$dir/removed.jsonl" ]; then ln -f -- "$freed" "$dir/removed.jsonl" || return 1; return 0; fi
+  if [ -L "$dir/removed.jsonl" ] || [ ! -s "$dir/removed.jsonl" ]; then ln -f -- "$freed" "$dir/removed.jsonl" || return 1; return 0; fi
   merge_freed_log "$freed" "$dir"
 }
 
 # merge_freed_log LOG DIR: the lines of LOG that DIR/removed.jsonl lacks are added to it, and none it has is lost (w11656): a
-# backup's older log may be the live one. Always a new file: the old one can have other hard links.
+# backup's older log may be the live one. Always a new file: the old one can have other hard links. Never through a link: root
+# would copy a file only it may read into one the portal's account reads.
 merge_freed_log() {
   local log=$1 dir=$2 new rc=0
+  [ ! -L "$log" ] && [ ! -L "$dir/removed.jsonl" ] || return 1
   new=$(mktemp "$UNDO_DIR/freed.XXXXXX") || return 1
-  grep -vxFf "$dir/removed.jsonl" -- "$log" >"$new.more" || rc=$?
+  LC_ALL=C grep -avxFf "$dir/removed.jsonl" -- "$log" >"$new.more" || rc=$?
   [ "$rc" -le 1 ] || return 1
   if [ -s "$new.more" ]; then
     awk 1 "$dir/removed.jsonl" "$new.more" >"$new" || return 1 # awk ends a last line that was cut off
@@ -784,7 +787,7 @@ put_hub_back() {
   [ -n "$UNDO_DIR" ] && [ -d "$UNDO_DIR" ] || return 1
   undo_lock 60 || return 1
   keep_freed_log || return 1
-  mark_join_undo || return 1
+  mark_join_undo || warn "undo: $UNDO_DIR got no marker: until this ends, only $HOLD_FILE holds the portal"
   for p in "${UNDO_PARTS[@]}"; do
     [ -e "$UNDO_DIR/$p" ] || continue
     if [ -e "$FFF_ROOT/$p" ]; then mv_as "$FFF_ROOT/$p" "$UNDO_DIR/$p.failed" || return 1; fi
@@ -801,8 +804,10 @@ put_hub_back() {
 
 # mark_join_undo: the snapshot has no marker, so with it back the portal could start while --join-undo still works outside
 # config/ and data/ (w11656). Then it gets one, which holds the portal until that is done too (finish_join_undo after a kill).
+# A hard link of the live marker first: a full disk does not stop it.
 mark_join_undo() {
   if ! compgen -G "$FFF_ROOT/.h4-join-*" >/dev/null || [ ! -d "$UNDO_DIR/data" ] || [ -e "$UNDO_DIR/data/$MARK_NAME" ]; then return 0; fi
+  if [ "$(marked_undo)" = "$UNDO_DIR" ] && ln -- "$MARK_FILE" "$UNDO_DIR/data/$MARK_NAME"; then return 0; fi
   marker_json rollback "$UNDO_DIR" >"$UNDO_DIR/marker.new" || return 1
   chmod 0644 "$UNDO_DIR/marker.new"
   mv_as "$UNDO_DIR/marker.new" "$UNDO_DIR/data/$MARK_NAME" && sync "$UNDO_DIR/data/$MARK_NAME"
@@ -818,8 +823,13 @@ finish_join_undo() {
     undo_ok "$snap" && [ ! -e "$snap/data" ] && [ -d "$snap/data.failed" ] || continue
     log "rollback: a put-back was cut off before the join's files outside config/ and data/ were taken back: doing that first"
     (cd "$CURRENT" && node server/h4FinalFactoryCell.ts --join-undo "$FFF_ROOT" --snapshot "$snap") || fail_req "could not take back what the join of $snap wrote"
-    [ "$(marked_undo)" != "$snap" ] || release_portal
   done
+  # A put-back cut off after its last step, before the marker went: all is back, only the hold is left.
+  snap=$(marked_undo)
+  if undo_ok "$snap" && [ ! -e "$snap/data" ] && [ -d "$snap/data.failed" ] && [ -f "$DATA/vault.json" ]; then
+    release_portal
+    [ -f "$DATA/h4-final-factory-cell.md" ] || OLD_UNDO_WHOLE=1
+  fi
 }
 
 # Test hook (w11656, never set in a unit): stop between the two moves of data/, for the test's SIGKILL.
@@ -1341,6 +1351,7 @@ cmd_rollback() {
   fi
 
   [ -z "$backup_dir" ] || [ "$without_freed" = 1 ] || refuse_freed
+  [ -z "$backup_dir" ] || [ ! -L "$DATA/h4-duplicates/removed.jsonl" ] || die "$DATA/h4-duplicates/removed.jsonl is a link, not the list free-originals writes: look at it first"
   ! sc is-active --quiet fff-portal.service || die "stop fff-portal.service before rollback"
   ! sc is-active --quiet "fff-cell@$FF_CELL_ID.service" || die "stop fff-cell@$FF_CELL_ID.service before rollback"
   rm -f "$DATA/alive.json" "$FF_CELL_ROOT/data/alive.json" # both services are stopped (checked above)
@@ -1348,7 +1359,8 @@ cmd_rollback() {
   if [ -e "$MARK_FILE" ]; then HELD_BEFORE=1; fi # should this step fail
   finish_join_undo
   finish_old_undo
-  if waiting_says whole; then OLD_UNDO_WHOLE=1; fi
+  # The marker is fff's to write: a hub that says it is split is never taken for whole.
+  if waiting_says whole && [ ! -e "$DATA/h4-final-factory-cell.md" ]; then OLD_UNDO_WHOLE=1; fi
   if [ -e "$MARK_FILE" ] && ! waiting_mark; then HELD_BEFORE=1; else HELD_BEFORE=0; fi
   # Hold, wait, then the snapshot (w11656): free-originals looks for the marker before each batch, so the one under way is its
   # last, and nothing deletes a file while the snapshot links it. The snapshot is without our marker, as if taken before it.
@@ -1526,7 +1538,7 @@ cmd_after_stop() {
       # Only a cell that ran before: one a cut-off split left half made must not start.
       if waiting_says cellRan; then why="$why, or start fff-cell@$FF_CELL_ID.service and then fffctl start"; else why="$why; do not start fff-cell@$FF_CELL_ID.service, its data may be half made"; fi
     else
-      why="$why; live data may be half changed, so the portal is HELD: roll back (fffctl migrate-h4 rollback --by ben), or put back the undo snapshot the marker names ($(jq -r '.undo // "none"' "$MARK_FILE" 2>/dev/null)), or fffctl start once the data is known to be good"
+      why="$why; live data may be half changed, so the portal is HELD: roll back (fffctl migrate-h4 rollback --by ben)$(snap=$(marked_undo); [ -z "$snap" ] || [ ! -d "$snap/data" ] || echo ", or put back the undo snapshot the marker names ($snap)"), or fffctl start once the data is known to be good"
     fi
   else
     log "after-stop: no split had started; starting fff-portal.service again"

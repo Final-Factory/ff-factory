@@ -140,8 +140,12 @@ case "${1:-}" in
   server/h4FinalFactoryCell.ts)
     if [ "${2:-}" = --join-undo ]; then
       [ -z "${FAKE_UNDO_HANG:-}" ] || { touch "$FAKE_UNDO_HANG"; sleep 30; }
-      rm -rf "$3"/.h4-join-*
-      [ ! -e "$3/home/joined.txt" ] || rm "$3/home/joined.txt"
+      for j in "$3"/.h4-join-*/journal.json; do # only what ran on that snapshot, and the journal stays, as in h4Join.ts
+        if [ ! -f "$j" ] || [ "$(jq -r .snapshot "$j")" != "$5" ] || [ "$(jq -r .phase "$j")" = undone ]; then continue; fi
+        rm -f "$3/home/joined.txt"
+        jq '.phase = "undone"' "$j" >"$j.new"
+        mv "$j.new" "$j"
+      done
       exit 0
     fi
     if [ "${2:-}" = --join ]; then
@@ -1060,6 +1064,84 @@ out=$(h4 run-request) || fail "kill-join-undo: the next rollback failed: $out"
 [ ! -e "$W/srv/fff/home/joined.txt" ] || fail "kill-join-undo: the next rollback left the join's files: $out"
 { [ -f "$W/units/fff-portal.service" ] && [ ! -e "$(mark_of)" ] && portal_condition; } || fail "kill-join-undo: still held after the rollback: $out"
 echo "ok: a SIGKILL while the join's own files are taken back keeps the portal held, and the next rollback finishes that"
+
+# A put-back beside the journal of an earlier, finished join, cut off after its last move: the next rollback only lets go.
+applied kill-old-journal
+mkdir -p "$W/srv/fff/.h4-join-old"
+printf '{"phase":"done","snapshot":"%s"}' "$W/srv/fff/.h4-undo.old000" >"$W/srv/fff/.h4-join-old/journal.json"
+h4 rollback --no-wait --by ben >/dev/null
+bg_run "$W/undo-hang" FAKE_VERIFY_FAIL_LIVE=1 FAKE_UNDO_HANG="$W/undo-hang"
+kill_all "$KID"
+wait "$BG" 2>/dev/null || true
+after_stop signal killed KILL >/dev/null || fail "kill-old-journal: after-stop failed"
+jq -r .error "$W/srv/fff/data/migrate-h4.result.json" | matches -F "put back the undo snapshot" && fail "kill-old-journal: after-stop offers a snapshot that is already back"
+undo=$(jq -r .undo "$(mark_of)" 2>/dev/null) || fail "kill-old-journal: no marker: the test proves nothing: $(cat "$W/bg.out")"
+{ [ ! -e "$undo/data" ] && [ -d "$undo/data.failed" ]; } || fail "kill-old-journal: the kill was not after the last move"
+h4 rollback --no-wait --by ben >/dev/null
+out=$(h4 run-request) || fail "kill-old-journal: the next rollback failed: $out"
+{ [ -f "$W/units/fff-portal.service" ] && [ ! -e "$(mark_of)" ] && portal_condition; } || fail "kill-old-journal: still held after the rollback: $out"
+echo "ok: a put-back cut off after its last move, beside an older join's journal, leaves nothing held after the next rollback"
+
+# A split apply cut off at the same place: the hub is whole, so the next rollback joins nothing.
+world kill-old-journal-apply
+mkdir -p "$W/srv/fff/.h4-join-old"
+printf '{"phase":"done","snapshot":"%s"}' "$W/srv/fff/.h4-undo.old000" >"$W/srv/fff/.h4-join-old/journal.json"
+h4 apply --no-wait --backup-target biscuit --by ben >/dev/null
+bg_run "$W/undo-hang" FAKE_SPLIT_FAIL=partial FAKE_UNDO_HANG="$W/undo-hang"
+kill_all "$KID"
+wait "$BG" 2>/dev/null || true
+after_stop signal killed KILL >/dev/null || fail "kill-old-journal-apply: after-stop failed"
+[ -e "$(mark_of)" ] || fail "kill-old-journal-apply: no marker: the test proves nothing: $(cat "$W/bg.out")"
+: >"$W/node.log"
+h4 rollback --no-wait --by ben >/dev/null
+out=$(h4 run-request) || fail "kill-old-journal-apply: the next rollback failed: $out"
+if grep -e '--join ' "$W/node.log" | matches -vF .h4-dryrun; then fail "kill-old-journal-apply: a whole hub was joined"; fi
+{ [ -f "$W/units/fff-portal.service" ] && [ ! -e "$(mark_of)" ] && portal_condition; } || fail "kill-old-journal-apply: still held after the rollback: $out"
+echo "ok: an apply's put-back cut off after its last move is finished by the next rollback, with nothing joined"
+
+# No room for the marker: the put-back goes on.
+applied full-disk-mark
+mkdir -p "$W/srv/fff/.h4-join-old"
+echo '{"phase":"done","snapshot":"x"}' >"$W/srv/fff/.h4-join-old/journal.json"
+printf '#!/bin/bash\ncase "$*" in *migrate-h4.mutating*) exit 1 ;; esac\nexec /bin/ln "$@"\n' >"$tmp/bin/ln"
+printf '#!/bin/bash\ncase "$*" in *marker.new*) echo "$*" >>"%s"; exit 1 ;; esac\nexec "%s" "$@"\n' "$W/mark-failed" "$(PATH="$tmp/bin:$PATH" command -v mv)" >"$tmp/mv.fake"
+MV=$tmp/bin/mv # a link to the GNU one on a Mac: moved aside, never written through
+if [ -e "$MV" ] || [ -L "$MV" ]; then mv "$MV" "$tmp/mv.real"; sed -i.bak "s#^exec .*#exec \"$tmp/mv.real\" \"\$@\"#" "$tmp/mv.fake"; fi
+cp "$tmp/mv.fake" "$MV"
+/bin/chmod +x "$tmp/bin/ln" "$MV"
+h4 rollback --no-wait --by ben >/dev/null
+if out=$(FAKE_VERIFY_FAIL_LIVE=1 h4 run-request); then fail "full-disk-mark: passed though the vault does not verify"; fi
+/bin/rm "$tmp/bin/ln" "$MV"
+[ ! -e "$tmp/mv.real" ] && [ ! -L "$tmp/mv.real" ] || /bin/mv "$tmp/mv.real" "$MV"
+[ -s "$W/mark-failed" ] || fail "full-disk-mark: the marker did not fail: the test proves nothing: $out"
+[ "$sum0" = "$(hub_sum)" ] || fail "full-disk-mark: the hub was not put back: $out"
+printf '%s\n' "$out" | matches -F "are back as before the split" || fail "full-disk-mark: the put-back stopped: $out"
+echo "ok: a snapshot that cannot get its marker (a full disk) is put back all the same"
+
+# A forged "whole": a hub that says it is split is joined.
+applied forged-whole
+echo '{"action":"rollback","undo":"","waiting":true,"cellRan":true,"whole":true}' >"$(mark_of)"
+rm -f "$W/units/"*
+: >"$W/node.log"
+out=$(h4 rollback --by ben) || fail "forged-whole: rollback failed: $out"
+grep -e '--join ' "$W/node.log" | matches -vF .h4-dryrun || fail "forged-whole: a split hub was archived without the join: $out"
+echo "ok: a marker that calls a split hub whole does not skip the join"
+
+# The list as a link: root never copies what it points at.
+applied linked-log
+rm -f "$W/units/"*
+mkdir -p "$W/bk/data" "$W/srv/fff/data/h4-duplicates"
+echo '{"entries":{}}' >"$W/bk/data/vault.json"
+echo root-only >"$W/secret"
+ln -s "$W/secret" "$W/srv/fff/data/h4-duplicates/removed.jsonl"
+if out=$(h4 rollback --restore-backup "$W/bk" --without-freed-files --by ben); then fail "linked-log: a link was taken for the list"; fi
+printf '%s\n' "$out" | matches -F "is a link" || fail "linked-log: does not say why: $out"
+[ ! -s "$W/cell.log" ] || fail "linked-log: the cell was touched: $(cat "$W/cell.log")"
+h4 rollback --no-wait --by ben >/dev/null
+if out=$(FAKE_VERIFY_FAIL_LIVE=1 h4 run-request); then fail "linked-log: passed though the vault does not verify"; fi
+[ "$sum0" != "" ] && [ ! -e "$(mark_of)" ] || fail "linked-log: the put-back stopped at the link: $out"
+if find "$W/srv/fff" -type f -name 'removed.jsonl*' -exec grep -l root-only {} + | matches .; then fail "linked-log: the file behind the link was copied"; fi
+echo "ok: a list of deleted originals that is a link is refused, never read through"
 
 # The marker is fff's to write: a path through .. or a link in it is no snapshot.
 applied marker-path
