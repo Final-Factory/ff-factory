@@ -15,6 +15,7 @@ const isRow = (r: unknown): r is SandboxRow => {
 /** Every entry of one older version; none from one that cannot be read. */
 function rowsOf(file: string): SandboxRow[] {
   try {
+    // sync-ok: only once the list was found damaged, in the same step as its own (synchronous) read, before the pool uses it
     const l = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
     return Array.isArray(l) ? l.filter(isRow) : [];
   } catch {
@@ -37,6 +38,7 @@ export function readSandboxList(file: string): { rows?: SandboxRow[]; said?: str
   const back: string[] = [];
   for (const k of [1, 2, 3])
     for (const r of rowsOf(generationPath(file, k)))
+      // sync-ok: as in rowsOf; one look for each sandbox the damaged list lost
       if (!ids.has(r.id) && fs.existsSync(r.path)) {
         ids.add(r.id);
         back.push(r.id);
