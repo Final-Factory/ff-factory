@@ -372,7 +372,8 @@ export function fakeQuery(fake: FakeOptions = {}) {
           yield result(uuid, true, `Did ${did} steps.`);
         } else if (/#fail\b/i.test(words)) {
           yield text('Something went wrong.');
-          yield result(uuid, false, 'failed');
+          // "#fail agy": as agy's session ends a turn its nudges could not carry on (server/agyQuery.ts _agyStop, w11728)
+          yield { ...result(uuid, false, 'failed'), ...(/#fail agy\b/i.test(words) ? { _agyStop: '(agy ended the turn;\nDONE: w1)' } : {}) } as SDKMessage;
         } else {
           const reply = `Echo: ${words.trim()}${images ? ` (${images} image${images > 1 ? 's' : ''})` : ''}`;
           const pieces = /#slow\b/i.test(words) ? 40 : 3;

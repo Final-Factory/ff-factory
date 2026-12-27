@@ -30,6 +30,8 @@ const update = (sessionId, u) => send({ method: 'session/update', params: { sess
 let cancel;
 let mcpServers = [];
 let sessions = 0;
+let script = [];
+let scripted = 0;
 
 // w9497: FAKE_ACP_NO_MODEL=<n> → the first n prompts get agy's "no model" warning as their text and end_turn, as agy did on beast
 let noModelLeft = Number(process.env.FAKE_ACP_NO_MODEL ?? 0);
@@ -172,6 +174,32 @@ async function prompt(id, p) {
     const read = { toolCallId: 'r2', title: 'Read', kind: 'read', status: 'pending', rawInput: { Path: '/Users/benryding/ffw/ffu-sandboxes/slot2/ffu/CLAUDE.md' } };
     update(sid, { sessionUpdate: 'tool_call', ...read });
     update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'r2', status: 'failed' });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  // w11728: "script <steps>" plays one letter per prompt, the nudges included: R a refused call, F a refused call of new
+  // words each time, G a call that succeeds and then a refused one, T text and then a refused call, N text and then one of new words, E nothing at all,
+  // S text and then a wait for session/cancel, D the final report. The last letter repeats.
+  if (text.startsWith('script ')) script = [...text.slice(7)];
+  if (script.length) {
+    const step = script.length > 1 ? script.shift() : script[0];
+    const n = ++scripted;
+    const call = async (name, command) => {
+      const c = { toolCallId: `${name}${n}`, title: command, kind: 'execute', status: 'pending', rawInput: { command } };
+      update(sid, { sessionUpdate: 'tool_call', ...c });
+      const r = await ask('session/request_permission', { sessionId: sid, toolCall: c, options: [{ optionId: 'a', name: 'Allow', kind: 'allow_once' }, { optionId: 'r', name: 'Reject', kind: 'reject_once' }] });
+      const ok = r.outcome?.optionId === 'a';
+      update(sid, { sessionUpdate: 'tool_call_update', toolCallId: c.toolCallId, status: ok ? 'completed' : 'failed', content: [{ type: 'content', content: { type: 'text', text: ok ? 'fine' : 'user denied permission' } }] });
+    };
+    const say = (t) => update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t } });
+    if (step === 'D') { script = []; say('final report'); return send({ id, result: { stopReason: 'end_turn' } }); }
+    if (step === 'S') {
+      script = [];
+      say('working');
+      return void (cancel = () => send({ id, result: { stopReason: 'cancelled' } }));
+    }
+    if (step === 'T' || step === 'N') say('Let me try that. ');
+    if (step === 'G') await call('g', 'git status');
+    if (step !== 'E') await call('x', step === 'F' || step === 'N' ? `forbidden ${n}` : 'forbidden');
     return send({ id, result: { stopReason: 'end_turn' } });
   }
   if (text.startsWith('Your previous turn ended with no final reply')) {

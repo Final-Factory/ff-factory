@@ -1478,7 +1478,10 @@ export class AgentSession implements SessionHandle {
         }
         // A message queued behind this one is a turn of its own in the same CLI turn (w2007): its budget starts here.
         this.resetTurnBudget();
-        const text = m.subtype === 'success' ? m.result : `stopped: ${m.subtype}`;
+        // w11728: agy's failed turn says why (agyQuery's _agyStop: the last guard refusal), on the same line, so no words in it
+        // read as a report's own DONE or still-open line.
+        const why = (m as { _agyStop?: string })._agyStop;
+        const text = m.subtype === 'success' ? m.result : `stopped: ${m.subtype}${why ? `: ${why.replace(/\s+/g, ' ').trim()}` : ''}`;
         // w11193: the turn was kept open for a message and this result passed it over: it was read before, or never will be.
         // A result that names none is a turn the CLI started itself (a background task's): the messages still wait.
         const passed = answered.length && this.kept && !answered.includes(this.kept.uuid) ? [this.kept.uuid] : [];

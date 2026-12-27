@@ -3,7 +3,7 @@
 // pure: server/ledgerSweep.ts gathers the facts and applies the result.
 import type { SessionInfo, TranscriptEvent, WorkErrorHandled, WorkItem, WorkPr } from '../shared/types.ts';
 import type { Config } from './config.ts';
-import { handUpsPending, requestWaitOf } from '../shared/workState.ts';
+import { agySilentEnd, handUpsPending, requestWaitOf } from '../shared/workState.ts';
 import { discordThreadsIn, mergedText } from './mergedIntake.ts';
 import { afterReopen, requestDonesOf } from './work.ts';
 import { onRequest } from '../shared/blockers.ts';
@@ -416,7 +416,7 @@ const NEEDS_PERSON: readonly [RegExp, string][] = [
  */
 export type TurnTrouble =
   | { kind: 'interrupt'; reason: string; turnAt: string }
-  | { kind: 'error'; cause: 'error' | 'limit' | 'restart' | 'refused' | 'crash'; reason: string; turnAt: string; needs?: string };
+  | { kind: 'error'; cause: 'error' | 'limit' | 'restart' | 'refused' | 'crash'; reason: string; turnAt: string; needs?: string; /** agySilentEnd's (w11728). */ silent?: true };
 
 export function turnTroubleOf(
   s: Pick<SessionInfo, 'status' | 'statusDetail' | 'turnOpenSince' | 'stoppedOnPurpose' | 'lastActivityAt' | 'lastResultAt'> & { lastResult?: string },
@@ -433,8 +433,13 @@ export function turnTroubleOf(
   if (reported && s.status !== 'error') return undefined;
   const text = [s.statusDetail ?? '', ...tools, ...evidence, result].join('\n');
   const needs = NEEDS_PERSON.find(([re]) => re.test(text))?.[1];
-  const onPurpose = !!s.stoppedOnPurpose || evidence.some((e) => INTERRUPTED.test(e.trim()));
+  // w11728: an interrupted agy turn leaves no result, so the silent end of an earlier turn stays the last one: only an
+  // "Interrupted." after it is this turn's.
+  const from = agySilentEnd(result) ? evidence.findLastIndex((e) => agySilentEnd(e)) + 1 : 0;
+  const onPurpose = !!s.stoppedOnPurpose || evidence.slice(from).some((e) => INTERRUPTED.test(e.trim()));
   if (stopped && onPurpose) return { kind: 'interrupt', reason: `its turn was interrupted on purpose (${stopped})`, turnAt };
+  const silent = s.turnOpenSince || s.status === 'error' ? undefined : agySilentEnd(result);
+  if (silent) return { kind: 'error', cause: 'error', reason: `its last turn ended in ${stopped}: ${silent.replace(/\s+/g, ' ').slice(0, 400)}`, turnAt, silent: true };
   const cut = reported ? undefined : cutOffOf(s, evidence);
   if (cut) return { kind: 'error', cause: cut.kind, reason: cut.reason, turnAt, ...(needs ? { needs } : {}) };
   if (stopped) {

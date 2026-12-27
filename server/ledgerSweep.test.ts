@@ -1745,6 +1745,47 @@ test('w1870: the merged-PR close and the deploy close, on an errored last turn: 
   assert.equal(get('w1').log.filter((l) => /escalated by the ledger cleanup/.test(l)).length, 1);
 });
 
+test('w11728: a worker agy left silent after its nudges is resumed once with the refusal by the five-minute pass, then escalated on the same end', async (t) => {
+  const { dir, request, worker, world, sweep, get, store } = setup(t);
+  // The refusal's words read as a refused tool and as a login a person gives: the worker can go another way all the same.
+  const result = 'stopped: error_during_execution: (agy ended the turn with no final text after 2 nudges; last guard refusal: blocked by guard: never run gh auth login (w3784))';
+  const end = (hours: number) => {
+    lastTurn(dir, 's1', ago(hours), [{ kind: 'tool_result', text: 'blocked by guard: never run gh auth login (w3784)' }, { kind: 'result', text: result }]);
+    return { lastResult: result, lastResultAt: ago(hours), lastActivityAt: ago(hours) };
+  };
+  request('w1', { sessionIds: ['s1'] });
+  worker('s1', end(0.1));
+  // Another error waits for the full pass, as before.
+  request('w2', { sessionIds: ['s2'] });
+  worker('s2', { lastResult: 'stopped: error_during_execution', lastResultAt: ago(1), lastActivityAt: ago(1) });
+  await sweep.checkPrs();
+  assert.equal(world.resumed.length, 0, 'not within ten minutes of its end');
+  store.putSession({ ...store.sessions.get('s1')!, ...end(0.5) });
+  await sweep.checkPrs();
+  await sweep.checkPrs();
+  assert.deepEqual(world.resumed.map((r) => r.id), ['s1'], 'once');
+  assert.match(world.resumed[0].text, /last guard refusal: blocked by guard: never run gh auth login \(w3784\)/);
+  store.putSession({ ...store.sessions.get('s1')!, ...end(0.2) });
+  await sweep.checkPrs();
+  assert.equal(world.resumed.length, 1, 'not resumed a second time');
+  assert.equal(get('w1').flag?.kind, 'error');
+  assert.match(get('w1').flag!.text, /last guard refusal: blocked by guard/);
+});
+
+test('w11728: the five-minute pass leaves a worker interrupted, open or crashed after an agy silent end to the full pass', async (t) => {
+  const { dir, request, worker, world, sweep, get } = setup(t);
+  const lastResult = 'stopped: error_during_execution: (agy ended the turn with no final text after 2 nudges; last guard refusal: forbidden)';
+  const since = { s1: { stoppedOnPurpose: true }, s2: {}, s3: { turnOpenSince: ago(0.5) }, s4: { status: 'error' as const } };
+  for (const [i, [sid, extra]] of Object.entries(since).entries()) {
+    lastTurn(dir, sid, ago(1), [{ kind: 'result', text: lastResult }, ...(sid === 's2' ? [{ kind: 'system' as const, text: 'Interrupted.' }] : [])]);
+    request(`w${i + 1}`, { sessionIds: [sid] });
+    worker(sid, { lastResult, lastResultAt: ago(1), lastActivityAt: ago(0.1), ...extra });
+  }
+  await sweep.checkPrs();
+  assert.equal(world.resumed.length, 0);
+  for (const id of ['w1', 'w2', 'w3', 'w4']) assert.deepEqual([get(id).errorHandled, get(id).flag], [undefined, undefined], id);
+});
+
 test('w1870: an error only a person can clear (a permission) is escalated at once; a refused DONE whose worker errored since is not closed on the merge', async (t) => {
   const { dir, request, worker, pr, world, sweep, get } = setup(t);
   request('w1', { sessionIds: ['s1'] });
