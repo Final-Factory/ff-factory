@@ -3,10 +3,10 @@ import path from 'node:path';
 import { gitExecFile } from './safeGit.ts';
 import { isLink } from './fsLink.ts';
 import { knowsWorker, unknownWorkerWhy } from './knownWorker.ts';
-import { freeableBytes, closedWorkWhy, localWorkWhy, norm, volumeStat, OUTSIDE_ROOT_WHY, reposUnder, within } from './cleanup.ts';
+import { freeableBytes, closedWorkWhy, localWorkWhy, norm, sizeOf, touchedWhy, volumeStat, OUTSIDE_ROOT_WHY, reposUnder, within } from './cleanup.ts';
 import { requestIdsIn, CONTEXT_MAX_AGE_HOURS } from './staleOutput.ts';
 import type { SessionOwner } from './resumable.ts';
-import { finishedBulkIn, GONE_SLOT_TARGET, INSTALL_LEFTOVER_DEFAULTS, goneSlotTargetFresh, isCargoTarget, isGoneSlotTarget, isSlotCargoTarget, newestTopWrite, newestWrite, OLD_CACHE_COPY, OLD_TOOL_COPY, OLD_TOOL_MIN_AGE_MS, RUNNER_KEPT, RUNNER_TEMP_IDLE_AGE_MS, RUNNER_TEMP_INTERNAL, runnerJobWhy, runnerTempCutoff, runnerWorkRoute, type ProcLite } from './installLeftovers.ts';
+import { finishedBulkIn, GONE_SLOT_TARGET, INSTALL_LEFTOVER_DEFAULTS, goneSlotTargetFresh, isCargoTarget, isGoneSlotTarget, isSlotCargoTarget, newestFirst, newestTopWrite, newestWrite, OLD_CACHE_COPY, OLD_TOOL_COPY, OLD_TOOL_MIN_AGE_MS, RUNNER_KEPT, RUNNER_TEMP_IDLE_AGE_MS, RUNNER_TEMP_INTERNAL, runnerJobWhy, runnerTempCutoff, runnerWorkRoute, type ProcLite } from './installLeftovers.ts';
 import { idleJitEntries, LIBRARY_CACHES, projectOpen, staleCacheEntries, type StaleEntry } from './cacheTrim.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { judgePlayerCache } from './playerCacheRule.ts';
@@ -474,6 +474,8 @@ export async function judgeFfuSlotPath(p: string, f: CleanupFacts, now: number, 
   // the daemon's sweep trims that over the slot cap (installLeftovers.ts; a rebuild is 22 s longer, w3426), and without this row
   // biscuit's finished workers' targets (slot1 5.9 GB of 18.5 GB) stayed KEEP between jobs and filled the disk.
   const rebuildable = rel[1] === 'target' && rel[2] === 'debug' && rel[3] === 'incremental';
+  // w11372: the pass takes no empty one (installLeftovers.ts, trim), so it is no DELETE row, and `folders` leaves it out.
+  if (rebuildable && rel.length === 4 && !(await sizeOf(p))) return row('keep', `the debug/incremental cache of ${what} is empty: nothing to free, and the daemon's pass leaves it`);
   if (up && rebuildable && !is([...f.live, ...(ctx?.hosts ?? []), ...(ctx?.self ? [ctx.self] : [])])) {
     if (!ctx?.procs) return row('keep', `${what}: the running processes could not be read to see that nothing builds in or runs from the slot`);
     const user = ctx.procs.find((c) => mentions(c, slot));
@@ -506,6 +508,34 @@ export async function judgeFfuSlotPath(p: string, f: CleanupFacts, now: number, 
     return row('keep', `${what}, a slot ${held}: a warm cache for the next build, last written ${agoMin(now - newest)} ago. The daemon's own passes narrow it (stale units, the size cap) and take it whole once idle for ${idleDays} days or when the disk is short (rule ffu-slot-target, w10337); never a worker's delete before that`);
   const inside = norm(p) === norm(target) ? '' : `inside ${what}: `;
   return row('delete', `${inside}${what}, a slot ${held}, no running process names the slot and nothing in it was written for ${agoMin(now - newest)}; the next build in the slot rebuilds it (rule ffu-slot-target)`);
+}
+
+/**
+ * A sandbox's cached player builds (`Builds/cache`, `.nightly-builds/cache`) by the pass's own rule (installLeftovers.ts
+ * keepNewest, build-cache): its newest keepBuilds stay whatever their age, the others go once untouched for
+ * buildUntouchedHours. Undefined for any other path. Until w11372 the whole cache folder was a DELETE row once its sandbox was
+ * free: LothLaptop's slot1 held one build (2.0 GB) that no pass ever takes.
+ */
+export async function judgeBuildCachePath(p: string, f: CleanupFacts, now: number): Promise<FolderRow | undefined> {
+  if (factsProblem(f, now)) return undefined;
+  const sb = f.sandboxes.find((s) => within(p, s.path));
+  if (!sb) return undefined;
+  const rel = norm(p).slice(norm(sb.path).length + 1).split('/');
+  if (!['builds', '.nightly-builds'].includes(rel[0]!.toLowerCase()) || rel[1]?.toLowerCase() !== 'cache') return undefined;
+  const row = (verdict: FolderRow['verdict'], why: string): FolderRow => ({ path: p, kind: 'sandbox-output', verdict, why });
+  const owner = judgeSandbox(sb.id, f);
+  if (owner.verdict === 'keep') return row('keep', owner.why);
+  const { keepBuilds, buildUntouchedHours } = INSTALL_LEFTOVER_DEFAULTS;
+  const rule = `the daemon's pass keeps the newest ${keepBuilds} builds of it and takes the others once untouched for ${buildUntouchedHours} h (rule build-cache)`;
+  if (rel.length === 2) return row('keep', `${sb.id}'s cached builds: ${rule}; only a build in it is a candidate, never the folder`);
+  if (rel.length > 3) return row('keep', `inside a cached build of ${sb.id} (${rel[2]}): only the whole build is a candidate, never part of it`);
+  const cache = path.dirname(path.resolve(p));
+  const at = isLink(cache) ? -1 : (await newestFirst(cache)).findIndex((e) => norm(path.join(cache, e.name)) === norm(p));
+  if (at < 0) return row('keep', `not a build folder of ${sb.id}'s cache: ${rule}`);
+  if (at < keepBuilds) return row('keep', `one of the newest ${keepBuilds} cached builds of ${sb.id}: ${rule}`);
+  const touched = await touchedWhy(p, now - buildUntouchedHours * 3_600_000);
+  if (touched) return row('keep', `a cached build of ${sb.id}, ${touched === 'changed' ? `written in the last ${buildUntouchedHours} h` : touched === 'unreadable' ? 'a folder in it could not be read' : 'too many entries to judge its age'}: ${rule}`);
+  return row('delete', `${owner.why}; a cached build beyond the newest ${keepBuilds}, untouched for ${buildUntouchedHours} h (rebuildable, rule build-cache)`);
 }
 
 /**
@@ -1162,7 +1192,7 @@ const unlessRunning = async <R extends FolderRow>(r: R, slots: SlotContext | und
  * closedWorkWhy: uncommitted files too since w11545); every other DELETE row by any local work (localWorkWhy).
  */
 export async function judgeWithGit(p: string, f: CleanupFacts, now: number, slots?: SlotContext, o: { localWork?: (dir: string, gone?: string) => Promise<string | undefined>; unpushedWork?: (dir: string, gone?: string) => Promise<string | undefined> } = {}): Promise<FolderRow> {
-  const judged = (await judgeFfuSlotPath(p, f, now, slots)) ?? (await judgeParrelClonePath(p, f, now, slots)) ?? (await judgeSandboxCicdPath(p, f, now, slots)) ?? (await judgeSandboxLibraryPath(p, f, slots, now)) ?? (await judgeSeedLibraryPath(p, f, slots, now)) ?? (await judgeRunnerWorkPath(p, f, now, slots)) ?? (await judgePlayerCachePath(p, f, now, slots)) ?? (await judgeOldToolPath(p, f, now, slots)) ?? judgePath(p, f, now, slots);
+  const judged = (await judgeFfuSlotPath(p, f, now, slots)) ?? (await judgeParrelClonePath(p, f, now, slots)) ?? (await judgeSandboxCicdPath(p, f, now, slots)) ?? (await judgeSandboxLibraryPath(p, f, slots, now)) ?? (await judgeSeedLibraryPath(p, f, slots, now)) ?? (await judgeRunnerWorkPath(p, f, now, slots)) ?? (await judgePlayerCachePath(p, f, now, slots)) ?? (await judgeOldToolPath(p, f, now, slots)) ?? (await judgeBuildCachePath(p, f, now)) ?? judgePath(p, f, now, slots);
   // A runner's checkout is CI's own scratch (w5235): actions/checkout (clean: true, its default) runs git clean -ffdx and
   // git reset --hard before every job, so its uncommitted files are a build's leftovers that the next job wipes anyway.
   if (judged.kind === 'ffu-runner-work') return unlessRunning(judged, slots);
@@ -1254,7 +1284,12 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
   for (const sb of f.sandboxes) {
     // w5240: a sandbox's stale Library cache entries, only while it is idle and closed.
     if (judgeSandbox(sb.id, f).verdict === 'delete' && !projectOpen(sb.path)) for (const e of await stale('sandbox', sb.path, () => sandboxLibraryStale(sb.path))) paths.push(e.path);
-    for (const top of ['Builds', '.nightly-builds']) for (const e of entries(path.join(sb.path, top))) paths.push(path.join(sb.path, top, e.name));
+    for (const top of ['Builds', '.nightly-builds']) for (const e of entries(path.join(sb.path, top))) {
+      const at = path.join(sb.path, top, e.name);
+      // w11372: a build cache is judged build by build (judgeBuildCachePath), as the pass takes it.
+      if (e.isDirectory() && e.name.toLowerCase() === 'cache') paths.push(...entries(at).filter((b) => b.isDirectory()).map((b) => path.join(at, b.name)));
+      else paths.push(at);
+    }
     // w9542: a local release lane's output (judgeSandboxCicdPath) and the sandbox's ParrelSync clones beside it (judgeParrelClonePath).
     for (const e of entries(path.join(sb.path, 'cicd', 'builds'))) paths.push(path.join(sb.path, 'cicd', 'builds', e.name));
     for (const e of entries(path.join(sb.path, 'cicd'))) if (e.isFile() && /^build-.*\.log$/i.test(e.name)) paths.push(path.join(sb.path, 'cicd', e.name));

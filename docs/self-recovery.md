@@ -1438,7 +1438,7 @@ the daemon do a nightly cleanup for anything the worker missed"):
 
 | What | Where | Goes when |
 |---|---|---|
-| per-commit builds | each sandbox's `.nightly-builds/cache/*` and `Builds/cache/*` | beyond the newest 2 (by last activity), once idle 6 h |
+| per-commit builds | each sandbox's `.nightly-builds/cache/*` and `Builds/cache/*` | beyond the newest 2 (by last activity), once idle 6 h; `ff-leftovers` judges each build by the same rule (w11372) |
 | benchmark builds, captures | `Builds/bench*`; `.nightly-builds/clips`, `shots` | untouched 2 / 3 days |
 | the nightly lab | `<root>/nightly`: `builds/*` beyond the newest 2, `runs/*` but the newest, `rehearsals/*`, `logs/*` | idle 6 h / 3 days / 2 days / 3 days |
 | the timed runner's folders (w3502) | `<root>/timing/builds/*` (the builds a timed run lays out) and, **only while free space is below the soft threshold**, `<root>/timing/cache/*` (its build pieces; machine/timedRunner.ts trims them to 8 GB after a run). `timing/runs` stays (the runner keeps 10). `timing/projects/<project>` is a project's daemon's own such folder on a shared worker root (w11576): it trims it itself, and this clean-up only reports it as kept. Only while no bench ticket with reason `timing` (or `timed_run`) is held or waiting in `<root>/tmp/bench.queue` with its helper alive, and the daemon's TimedRunner is not busy (`timingHeld`); otherwise a low pass logs them as `kept` with the ticket. On LothDesktop on 2026-11-07 they held 8.9 + 3.6 GB of a V: at 14.2 GB free, freed by hand (w3482). The next run fetches or lays them out again | builds untouched 24 h (`timingBuildHours`), or 15 min (`lowCacheSettleMinutes`) in a low pass; cache pieces untouched 15 min in a low pass. Rules `timing-build`, `timing-cache` |

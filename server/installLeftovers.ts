@@ -1577,6 +1577,13 @@ async function lastActivity(dir: string): Promise<number> {
   return Math.max(await mtimeOf(dir), await mtimeOf(path.join(dir, 'build.log')), await mtimeOf(path.join(dir, 'build-manifest.json')));
 }
 
+/** The entries of `dir` (its folders, or what `only` lets through), newest first by last activity: what keepNewest keeps the first of. */
+export async function newestFirst(dir: string, only?: (e: fs.Dirent) => boolean): Promise<fs.Dirent[]> {
+  const es = (await children(dir)).filter((e) => (only ? only(e) : e.isDirectory()));
+  const dated = await Promise.all(es.map(async (e) => ({ e, at: await lastActivity(path.join(dir, e.name)) })));
+  return dated.sort((a, b) => b.at - a.at).map((x) => x.e);
+}
+
 /** The processes that are `pid` or below it. */
 export function descendants(procs: ProcLite[], pid: number): ProcLite[] {
   const out: ProcLite[] = [];
@@ -2319,12 +2326,6 @@ export async function planInstallLeftovers(o: {
     let bytes = 0;
     for (const c of caches) bytes += await sizeOf(c.path, 300_000);
     if (bytes >= (o.heldMinBytes ?? 256 * 1024 ** 2)) held.push({ path: at, bytes, why: `${caches.length} rebuildable cache(s) kept: ${why}` });
-  };
-  /** The entries of `dir`, newest first (by last activity). */
-  const newestFirst = async (dir: string, only?: (e: fs.Dirent) => boolean) => {
-    const es = (await children(dir)).filter((e) => (only ? only(e) : e.isDirectory()));
-    const dated = await Promise.all(es.map(async (e) => ({ e, at: await lastActivity(path.join(dir, e.name)) })));
-    return dated.sort((a, b) => b.at - a.at).map((x) => x.e);
   };
   /** Keep the newest `keepBuilds` entries of `dir`; the others go once idle for buildUntouchedHours. */
   const keepNewest = async (dir: string, base: string, rule: string, what: string) => {

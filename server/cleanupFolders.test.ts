@@ -127,14 +127,16 @@ test("w1379: scratch folders are judged by the requests in their names; a sandbo
   assert.equal(v('scratch/w77-gone')!.verdict, 'delete');
   assert.equal(v('scratch/loose')!.verdict, 'keep', 'names no request: cannot be attributed');
   // slot1 holds a735f37c's request (stalled, stopped): its build cache stays. slot2 has d2d2d2d2 running.
-  assert.equal(v('slot1/Builds/cache')!.verdict, 'keep');
-  assert.match(v('slot1/Builds/cache')!.why, /w1332/);
-  assert.equal(v('slot2/.nightly-builds/cache')!.verdict, 'keep');
+  assert.equal(v('slot1/Builds/cache/abc')!.verdict, 'keep');
+  assert.match(v('slot1/Builds/cache/abc')!.why, /w1332/);
+  assert.equal(v('slot2/.nightly-builds/cache/def')!.verdict, 'keep');
   assert.ok(!rows.some((r) => r.path.replace(/\\/g, '/').includes('/Library')), 'Library is never a candidate');
-  // The same sandbox once its worker's request closed.
+  // The same sandbox once its worker's request closed: other build output goes, the newest cached builds stay (w11372).
+  fs.mkdirSync(path.join(facts.root!, 'sandboxes', 'slot1', 'Builds', 'other'));
   const closed = { ...facts, owners: ownersOf([{ id: 'a735f37c', machineSandbox: 'slot1' }], [item('w1332', 'done', ['a735f37c'])]), live: [], resumable: [] };
   const again = await planFolders(closed);
-  assert.equal(again.find((r) => r.path.replace(/\\/g, '/').endsWith('slot1/Builds/cache'))!.verdict, 'delete');
+  assert.equal(again.find((r) => r.path.replace(/\\/g, '/').endsWith('slot1/Builds/other'))!.verdict, 'delete');
+  assert.match(again.find((r) => r.path.replace(/\\/g, '/').endsWith('slot1/Builds/cache/abc'))!.why, /one of the newest 2/);
 });
 
 test('w1379: nothing is deleted on facts that are missing, old, offline, without owners, or for a path outside the install folder', async (t) => {
@@ -538,10 +540,11 @@ test("w1387: a sandbox's ignored build output stays deletable though the sandbox
   fs.renameSync(sb, held);
   pushedClone(remotes, sb);
   fs.renameSync(path.join(held, 'Builds'), path.join(sb, 'Builds'));
+  fs.mkdirSync(path.join(sb, 'Builds', 'other'));
   fs.writeFileSync(path.join(sb, 'a.txt'), 'in progress\n');
   const closed = { ...facts, owners: ownersOf([{ id: 'a735f37c', machineSandbox: 'slot1' }], [item('w1332', 'done', ['a735f37c'])]), live: [], resumable: [] };
   const rows = await planFolders(closed);
-  assert.equal(rows.find((r) => norm(r.path).endsWith('slot1/builds/cache'))!.verdict, 'delete');
+  assert.equal(rows.find((r) => norm(r.path).endsWith('slot1/builds/other'))!.verdict, 'delete');
 });
 
 test('w1755: on a Windows install, ff-leftovers check keeps a path on C: without looking at it', async (t) => {
