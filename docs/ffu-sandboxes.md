@@ -751,8 +751,9 @@ computer. It was made for m3 (18 GB RAM, usually 15 to 40 GB free, one build slo
 - **Old build output.** Every minute the main daemon looks whether the disk is low or refused a worker's take (any project's: the
   refused take stands in `slots.json`). If so, it removes the stale build output inside the `target` of a slot nobody holds, by the
   low pass's own rule below and at most every 5 minutes, also while `machines.cleanup.staleOutput` is in `dry-run`
-  (`machine/steadySlotTrim.ts`). It never takes a whole target, a checkout or a temp folder. A slot with a holder, a slot
-  `slots.json` does not name, or one it cannot read is kept whole. It stops as soon as a worker asks for a slot. Each trim is
+  (`machine/steadySlotTrim.ts`). It never takes a whole target, a checkout or a temp folder. A slot with a holder, one freed from a
+  worker while others waited, one `slots.json` does not name, or one it cannot read is kept whole. A take that waits ends it at
+  its next check. A refused take counts for 20 minutes, longer only while the disk is still short. Each trim is
   in the daemon's log ("ffu slot trim") and the clean-up log (trigger `steady-slot-trim`) with the slot, the GB and why.
   `machines.cleanup.steadySlotTrim: "off"` (`set_app_config`, for one machine or all) stops it, and so does `staleOutput` `off`.
 

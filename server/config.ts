@@ -1389,7 +1389,7 @@ export function machinePersonPlay(cfg: Pick<Config, 'machines'>, id: string): { 
 /** What machine `id`'s daemon runs its clean-up with (config machines.cleanup, else the defaults). */
 export function machineCleanupSettings(cfg: Pick<Config, 'machines'>, id: string): { everyMinutes: number; softFreeGB: number; staleOutput: StaleOutputSettings; steadySlotTrim: 'on' | 'off' } {
   const c = cfg.machines?.cleanup;
-  const trim = typeof c?.steadySlotTrim === 'object' ? (c.steadySlotTrim[id] ?? c.steadySlotTrim['*']) : c?.steadySlotTrim;
+  const trim = typeof c?.steadySlotTrim === 'object' && c.steadySlotTrim ? (c.steadySlotTrim[id] ?? c.steadySlotTrim['*']) : c?.steadySlotTrim;
   return {
     everyMinutes: perMachine(c?.everyMinutes, id) ?? MACHINE_CLEANUP_DEFAULTS.everyMinutes,
     softFreeGB: perMachine(c?.softFreeGB, id) ?? MACHINE_CLEANUP_DEFAULTS.softFreeGB,

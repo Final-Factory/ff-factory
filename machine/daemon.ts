@@ -3956,7 +3956,7 @@ export class Daemon {
           firstSweep: this.ffuFirstSweep(low, guard, !!opts.critical),
           // w9564: dead slot caches pruned right after ownRemove and before the long regular/stale walks (when deadSlotCacheMode is "on").
           deadSlotCaches: this.slotCachesMemo ? () => this.slotCachesMemo!.runGoneNow() : undefined,
-          busyNow: this.cleanupBusyNow(),
+          busyNow: (it) => this.cleanupBusyNow()(it),
           notRemoved: (items) => this.noteNotRemoved(items),
           // w6314: removals inside the shared-lock folders (a player slot nobody holds, a cache seed) are the daemon's writes.
           // w6316 finding 3: only the batch's locked items are marked, each its own path.
@@ -4139,6 +4139,12 @@ export class Daemon {
         const hold = this.timedHoldBytes();
         return hold !== undefined && ((await this.sandboxFree()) ?? 0) >= hold;
       },
+      short: async () => {
+        const free = await this.sandboxFree();
+        const warn = this.currentPool()?.diskWarnGB;
+        return free !== undefined && warn !== undefined && free < cargoFloorGB(warn) * 1024 ** 3;
+      },
+      busyNow: (it) => this.cleanupBusyNow()(it),
       low: () => !!this.cleaner.last?.belowSoft || this.pool.diskState().level !== 'ok',
       plan: async (slots) => {
         const p = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard: this.cleanupGuard(), procs: await (this.freshProcs ?? this.procs)().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-busy-retry', slots, low: true, ffuSized: this.ffuSized, settings: runnerFirstSettings(this.cfg) });
@@ -4331,7 +4337,7 @@ export class Daemon {
       root: this.cfg.root ? [this.cfg.root, ...(this.cfg.extraRoots ?? [])] : undefined,
       guard,
       first: this.ffuFirstStep(true, guard, `, alone ${why ?? `during a ${duringLow ? 'low pass past its own first step (w8603)' : 'pass that is not low'}`} (${trigger}${mode === 'on' ? '' : ', report-only'})`, trigger === 'critical'),
-      busyNow: this.cleanupBusyNow(),
+      busyNow: (it) => this.cleanupBusyNow()(it),
     });
     // The w6142 review: what the step alone frees shows in the clean-up history, not only in its log line.
     if (run && run.removed.length > 0) {

@@ -45,6 +45,8 @@ function rig(root: string, o: Partial<SteadySlotTrimDeps> = {}) {
     off: () => undefined,
     waits: async () => false,
     low: () => false,
+    short: async () => false,
+    busyNow: async () => undefined,
     plan: async (slots) => (await planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard, procs: [ME], places: [], self: [process.pid], scope: 'ffu-busy-retry', slots, low: true })).items,
     remove: (items, busy) => runCleanup(items, guard, busy),
     record: (e) => void records.push(e),
@@ -110,6 +112,48 @@ test('a slot taken, or taken and released, after the plan is kept; so is one who
   await rig(root).trim.maybeTick();
   assert.ok(stale(root, 'slot1'));
   await hold.release();
+});
+
+test('a slot freed from its worker because others waited is kept: that worker may still build there', async (t) => {
+  const freed = { id: 'slot1', freedContended: true, freedFrom: 'aaaa1111', freedAt: new Date().toISOString() };
+  const root = rootOf(t, [freed]);
+  assert.equal(await rig(root).trim.maybeTick(), undefined);
+  assert.ok(stale(root, 'slot1'));
+});
+
+test('an old refusal asks only while the disk is still short', async (t) => {
+  const root = rootOf(t, undefined, [{ ...ASK, seen: new Date(Date.now() - 3_600_000).toISOString() }]);
+  assert.equal(await rig(root).trim.maybeTick(), undefined);
+  assert.ok(stale(root, 'slot1'));
+  await rig(root, { short: async () => true }).trim.maybeTick();
+  assert.ok(!stale(root, 'slot1'));
+});
+
+test("busy by the daemon's checks: kept without the lock; a take that comes while it removes ends it", async (t) => {
+  const root = rootOf(t);
+  let removes = 0;
+  const run = await rig(root, { busyNow: async () => 'cargo builds in it', remove: async () => (removes++, { removed: [], failed: [], bytes: 0 }) }).trim.maybeTick();
+  assert.equal(removes, 0);
+  assert.equal(run!.failed[0]!.why, 'cargo builds in it');
+  const why: (string | undefined)[] = [];
+  await rig(root, {
+    remove: async (items, busy) => {
+      why.push(await busy(items[0]!));
+      setSlots(root, [{ id: 'slot1', holder: 'ffffffff', takenAt: new Date().toISOString() }]);
+      why.push(await busy(items[0]!));
+      return { removed: [], failed: [], bytes: 0 };
+    },
+  }).trim.maybeTick();
+  assert.equal(why[0], undefined);
+  assert.match(why[1]!, /taken by ffffffff/);
+});
+
+test('a plan of the whole target takes nothing and says so', async (t) => {
+  const root = rootOf(t);
+  const r = rig(root, { plan: async () => [{ path: target(root, 'slot1'), rule: 'ffu-slot-target', why: 'unused 8 days', bytes: 1 } as unknown as CleanupItem] });
+  assert.equal((await r.trim.maybeTick())!.removed.length, 0);
+  assert.ok(stale(root, 'slot1'));
+  assert.match(r.said.join(), /would take more than old build output/);
 });
 
 test('only entries inside the target are ever taken from a plan', () => {
@@ -205,8 +249,11 @@ test("the daemon keeps the slot: steady_ffu off, its own setting off, staleOutpu
     const root = rootOf(t);
     const d = daemon(t, root, path.join(root, 'daemon'), extra ? { ...extra, ...('parentAdmission' in extra ? { parentAdmission: path.join(root, 'daemon', 'channel.json') } : {}) } : {});
     set(d, root);
-    await d.i.steadySlotTrim?.maybeTick();
+    assert.ok(d.i.steadySlotTrim, name);
+    const run = await d.i.steadySlotTrim.maybeTick();
     assert.ok(stale(root, 'slot1'), name);
+    // The first four never start; the last two do and find nothing they may take.
+    assert.equal(run === undefined, cases.findIndex((c) => c[0] === name) < 4, `${name}: ${JSON.stringify(run)}`);
   }
 });
 
@@ -222,6 +269,18 @@ test('a link inside target/ that leads elsewhere: what it points at is never tou
   const run = await d.i.steadySlotTrim.maybeTick();
   assert.equal(run?.removed.length ?? 0, 0, JSON.stringify(run));
   assert.deepEqual(fs.readdirSync(path.join(out, 'deps')).sort(), before);
+
+  // a planned entry that is itself a link: whatever else goes, the folder it leads to stays whole
+  const root3 = rootOf(t);
+  const fp = path.join(target(root3, 'slot1'), 'debug', '.fingerprint');
+  const unit = fs.readdirSync(fp).find((n) => n.includes(OLD))!;
+  const far = path.join(root3, 'far');
+  fs.renameSync(path.join(fp, unit), far);
+  fs.symlinkSync(far, path.join(fp, unit), 'junction');
+  const kept = fs.readdirSync(far).sort();
+  const run3 = await daemon(t, root3, path.join(root3, 'daemon')).i.steadySlotTrim.maybeTick();
+  assert.deepEqual(fs.readdirSync(far).sort(), kept, JSON.stringify(run3));
+  assert.ok(kept.length > 0);
 
   // the target itself a link
   const root2 = rootOf(t);

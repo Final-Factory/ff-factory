@@ -5,8 +5,9 @@
  *
  * What it takes is what a low pass's own slot rule plans (server/installLeftovers.ts, scope 'ffu-busy-retry') and only entries INSIDE
  * `ffu-sandboxes/slotN/target`: never a whole target, a checkout, a stray target or anything else that rule may name. A slot with any
- * holder, whichever portal's worker it is, a slot slots.json does not name, and a state that cannot be read are left whole. The
- * removal runs under the slots' lock with every check asked again while it goes, and ends as soon as a take wants the lock.
+ * holder, whichever portal's worker it is, a slot freed from a worker because others waited (it is not told, and may still build
+ * there), a slot slots.json does not name, and a state that cannot be read are left whole. The checks are asked before the slots'
+ * lock is taken and again under it while the removal goes; at the next one a waiting take ends it.
  *
  * It runs by the minute in the root's own daemon. A take the disk refused stands in the shared slots.json as a waiter marked `disk`,
  * from every project's workers, so that mark is the whole request: nothing else can be asked for through it.
@@ -24,6 +25,8 @@ export const steadySlotTrimMode = (v: unknown): SteadySlotTrimMode => (v === und
 /** Between two trims, and after one that found nothing to take. */
 export const STEADY_TRIM_EVERY_MS = 5 * 60_000;
 export const STEADY_TRIM_IDLE_MS = 15 * 60_000;
+/** A refused take asks for a trim this long after it was last seen; older, only while the disk still is short (`short`): its worker may be gone. */
+export const STEADY_TRIM_ASK_MS = 20 * 60_000;
 
 export interface SteadySlotTrimDeps {
   root: string;
@@ -33,8 +36,12 @@ export interface SteadySlotTrimDeps {
   waits: () => Promise<boolean>;
   /** The disk is low by the clean-up's own lines. */
   low: () => boolean;
+  /** Free disk is under what new FFU work asks at most. Unknown is not short. */
+  short: () => Promise<boolean>;
   /** The slot rule's plan of a low pass, for these slots only. */
   plan: (slots: string[]) => Promise<CleanupItem[]>;
+  /** The daemon's own busy checks of one item, asked before the slots' lock is taken, so a take never waits for the slow first one. */
+  busyNow: (it: CleanupItem) => Promise<string | undefined>;
   /** runCleanup with the daemon's guard; `busy` asks this module's checks and then the daemon's own. */
   remove: (items: CleanupItem[], busy: (it: CleanupItem) => Promise<string | undefined>) => Promise<CleanupRun>;
   /** Marks the deletes as the daemon's own writes (asDaemonWrite). */
@@ -95,10 +102,11 @@ export class SteadySlotTrim {
         this.once(`ffu slot trim (w11648): nothing trimmed: which slots are held could not be read (${(e as Error).message})`);
         return undefined;
       }
-      const waiter = state.waiters?.find((w) => w.disk);
+      const asks = state.waiters?.filter((w) => w.disk) ?? [];
+      const waiter = asks.find((w) => now() - (Date.parse(w.seen) || 0) < STEADY_TRIM_ASK_MS) ?? (asks.length && (await this.d.short()) ? asks[0] : undefined);
       const why = waiter ? `the disk refused the take of worker ${waiter.session}` : this.d.low() ? 'the disk is low' : undefined;
       if (!why) return undefined;
-      const free = state.slots.filter((s) => !s.holder && /^slot\d+$/.test(s.id));
+      const free = state.slots.filter((s) => !s.holder && !s.freedContended && /^slot\d+$/.test(s.id));
       if (!free.length || (await this.d.waits())) return undefined;
       const out: CleanupRun = { removed: [], failed: [], bytes: 0 };
       for (const s of free) {
@@ -133,6 +141,7 @@ export class SteadySlotTrim {
     }
     if (!s) return 'the slot is gone from slots.json';
     if (s.holder) return `taken by ${s.holder}: only a released slot is trimmed`;
+    if (s.freedContended) return 'freed from a worker that may still build there';
     if (ffuSlotMark(s) !== mark) return 'the slot was taken and released since the plan';
     return slotTakeUnderWay(this.d.root, { ours });
   }
@@ -143,8 +152,16 @@ export class SteadySlotTrim {
     const kept = (w: string): CleanupRun => ({ ...none, failed: [{ path: target, why: w }] });
     const link = await linkOnPath(this.d.root, target, false);
     if (link) return kept(link);
-    const items = trimItems(await this.d.plan([id]), target).map((it) => ({ ...it, why: `${it.why} (w11648: released slot, ${why})` }));
-    if (!items.length) return none;
+    const plan = await this.d.plan([id]);
+    const items = trimItems(plan, target).map((it) => ({ ...it, why: `${it.why} (w11648: released slot, ${why})` }));
+    if (!items.length) {
+      if (plan.length) this.once(`ffu slot trim (w11648): ${id}: nothing trimmed though ${why}: the clean-up's rule would take more than old build output there, which this never does (${plan.map((it) => `${path.basename(it.path)}: ${it.why}`).join('; ').slice(0, 300)})`);
+      return none;
+    }
+    for (const it of items) {
+      const busy = await this.d.busyNow(it);
+      if (busy) return kept(busy);
+    }
     const around = this.d.around ?? ((_folders, f) => f());
     return around([target], async () => {
       const hold = await holdSlotsLock(this.d.root, 'clean-up', { waitMs: this.d.lockWaitMs ?? 5_000 });
