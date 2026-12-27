@@ -4121,6 +4121,15 @@ export class MachineManager {
   }
 
   /**
+   * w11686: whether worker `id` said DONE itself, so that its temp folder goes with no check for unsaved work (server/saidDone.ts mayErase),
+   * for the portal host's own clean-up. `removed`: what the portal kept of it when it was removed.
+   */
+  saidDone(id: string, removed?: Pick<SessionInfo, 'saidDone'>): boolean {
+    const s = this.store.sessions.get(id) ?? (removed?.saidDone && { id, kind: 'worker' as const, eraseTold: true as const, saidDone: removed.saidDone });
+    return mayErase(s, this.store.work);
+  }
+
+  /**
    * w11652: which of `ids` do not count as closed, each with why: what a daemon is told of its sessions (resumableNow) and asks
    * before it removes a temp folder (machine/daemon.ts sessionNotClosed), for the portal host's own clean-up. `removed`: those
    * the portal removed, with when each was made and its check-in. Such a one is held by what still names it: a request, a check-in, a message.
