@@ -218,6 +218,7 @@ on:
       - 'server/w5630MacEditorFence.test.ts'
       - 'server/w7019RunnerMove.test.ts'
       - 'server/w9161AgyMcpRelay.test.ts'
+      - 'server/w11567LeftHosts.test.ts'
       - 'server/agyQuery.ts'
       - 'server/agyMcpRelay.mjs'
       - '.github/windows-tests.txt'

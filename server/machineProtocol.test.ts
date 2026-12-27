@@ -380,7 +380,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w11647 (no bump): `mark` (daemon to portal) and `marked` (portal to daemon), and `marks?` on `welcome`: transcript lines the portal has on
 // its disk. An older portal sends no `marks`, and this daemon then sends no `mark` and counts a line as delivered once sent, as before; an
 // older daemon ignores `marks` and never sends a `mark`, so it is never answered.
-const DECIDED = { protocol: 9, fingerprint: '4c5dde7486c6383b' };
+// w11567 (no bump): `gone` on `project_sync`, optional: the projects the portal says this machine no longer serves. An older
+// daemon ignores it and unassigns what the list lacks, as before; an older portal never sends it, and a newer daemon then keeps
+// a child the list lacks (its credential is revoked at the portal all the same).
+const DECIDED = { protocol: 9, fingerprint: '4e955cb67df0168c' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
