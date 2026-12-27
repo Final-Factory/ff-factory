@@ -298,7 +298,8 @@ runner writes `clr-debug-pipe-*`, `dotnet-diagnostic-*` or a job's scratch into 
   It also gets `DOTNET_STARTUP_HOOKS`, a small library in `<root>\tools\runner-console` (w11484,
   `machine/runnerConsoleHook.ts`). To cancel a step the runner gives up its hidden console and never takes it back, so
   each program its clean-up steps then start opened a visible terminal window: 11 a cancelled FFU gate job, 204 on
-  LothLaptop on 2026-12-25 (measured). The library takes the hidden console back as the cancelled step ends. .NET starts
+  LothLaptop on 2026-12-25 (measured). The library takes the hidden console back as the cancelled step ends. On a busy computer Windows
+  refuses that for a moment (error 1; 17 of 222 single tries, measured 2026-12-27), so it tries for a few seconds (w11709). .NET starts
   no program whose hook file is missing, so the daemon sets the variable only after it built the library and a program of
   that runner started with it, looks at both on every pass, and empties the variable when either fails. A hook somebody
   else put in that `.env` stays.

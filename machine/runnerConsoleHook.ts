@@ -17,6 +17,11 @@ import { defaultCsc } from './csHelper.ts';
  * OperationCanceledException, on every path and before the next step starts; the library sees that throw and, when the
  * process has no console, attaches the listener's hidden one again.
  *
+ * w11709: on a busy computer AttachConsole fails for a moment with error 1 (ERROR_INVALID_FUNCTION) right after a
+ * FreeConsole, and works on the 2nd to 4th try (measured 2026-12-27 on GitHub's Windows runner: one try failed 17 of 222
+ * with 4 at once and 47 of 265 with 16 at once; tried again, 0 of 458). So that error is tried again for a few seconds; any
+ * other (6: the parent has no console, 87: it is gone) is final.
+ *
  * .NET ends a program whose startup hook file is missing or does not load, which would fail every job. So the variable is
  * set only once the library was built here and a program of that very runner has started with it, both looked at again on
  * every pass; and it is emptied (which .NET takes as no hook) when that no longer holds.
@@ -30,7 +35,7 @@ using System.Runtime.InteropServices;
 internal class StartupHook
 {
     [DllImport("kernel32.dll")] static extern uint GetConsoleProcessList(uint[] pids, uint count);
-    [DllImport("kernel32.dll")] static extern bool AttachConsole(uint pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AttachConsole(uint pid);
     static bool NoConsole() { return GetConsoleProcessList(new uint[1], 1) == 0; }
     public static void Initialize()
     {
@@ -44,13 +49,18 @@ internal class StartupHook
     }
     static void OnException(object sender, FirstChanceExceptionEventArgs e)
     {
-        if (e.Exception is OperationCanceledException && NoConsole()) AttachConsole(0xFFFFFFFF);
+        if (!(e.Exception is OperationCanceledException)) return;
+        for (int i = 0; i < 200 && NoConsole(); i++)
+        {
+            if (AttachConsole(0xFFFFFFFF) || Marshal.GetLastWin32Error() != 1) return;
+            System.Threading.Thread.Sleep(10);
+        }
     }
 }
 `;
 
 /** The runner's own .NET libraries the hook is compiled against. */
-const REFS = ['System.Private.CoreLib', 'System.Runtime', 'System.Runtime.Extensions', 'System.Runtime.InteropServices', 'System.Threading.Thread'];
+export const REFS = ['System.Private.CoreLib', 'System.Runtime', 'System.Runtime.Extensions', 'System.Runtime.InteropServices', 'System.Threading.Thread'];
 /** How long a build or a check that failed is left alone. */
 export const HOOK_RETRY_MS = 30 * 60_000;
 
