@@ -182,7 +182,7 @@ test('w5916: the runner hold text and the portal\'s check of a daemon\'s report'
 test('w5916: the portal tells a daemon its hold when it changes and every 10 minutes, and its lift at once', () => {
   const sent: { id: string; msg: unknown }[] = [];
   const m = Object.create(MachineManager.prototype) as MachineManager;
-  Object.assign(m, { links: new Map([['lothdesktop', {}], ['beast', {}]]), runnerHoldSent: new Map(), agentsHoldSent: new Map(), store: { machines: new Map() } });
+  Object.assign(m, { cfg: {}, hellos: new Map(), links: new Map([['lothdesktop', {}], ['beast', {}]]), runnerHoldSent: new Map(), agentsHoldSent: new Map(), store: { machines: new Map() } });
   // The hold on new agents goes with it, in a message of its own (w11545).
   m.post = (id, msg) => void (msg.type !== 'agents_hold' && sent.push({ id, msg }));
   let hold: string | undefined = WHY;

@@ -1300,6 +1300,9 @@ restarts, each entry with who set it, when and why), and the daemon applies it o
   it on the machine first (an organization admin), then raise the count.
 - The daemon reports its runners (`ci_runners`, every 15 s when they change); its lines start `ci runners:` in the daemon
   log, the portal's `[machines] <id> ci_runners plan:`. Tests: `server/w9551CiRunners.test.ts`.
+- **In a project's portal** (w11634) the runners are only shown: its read-back names the main daemon's plan, or says
+  `OLD READING` with the age. Set counts and holds in the main portal ([multi-project.md](multi-project.md)). In the main
+  portal the `daemon` time is the last change, since a linked daemon reports every change; an offline one's reading turns old.
 
 
 ### Setting up a Windows PC (for its owner)

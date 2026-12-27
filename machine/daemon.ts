@@ -318,6 +318,8 @@ import { ANOTHER_PROJECT, DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, withStand
 import { isMainModule } from './isMain.ts';
 import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
+import { MainRunners } from './mainRunners.ts';
+import type { CiRunnersReport } from '../shared/ciRunnerCounts.ts';
 import { ADMISSION_TAG, askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons } from './childDaemons.ts';
 import { readChildFence } from './childFence.ts';
@@ -2320,6 +2322,8 @@ export class Daemon {
           devDriveHold: Date.now() - this.growAskedAt < GROW_ASK_MS || !!this.guard?.blockReason('agent')?.toLowerCase().includes('grow'),
           ...(this.children?.leaving(project) ?? { leaving: false }),
           hubSessions: [...new Set([...this.entries.keys(), ...this.hostSessions.keys()])],
+          // w11634: only a full-profile project is shown the runners' names and folders
+          ...(this.children?.isFull(project) ? { ...(this.ciRunnersLast ? { ciRunners: this.ciRunnersLast } : {}), runnerHold: this.loadGate.holdReport() ?? null } : {}),
         }),
         onFullProfileChange: (active) => {
           log(`full-profile child ${active ? 'active: parent yielding game sandboxes and Unity slots' : 'inactive: parent resuming game sandboxes and Unity slots'}`);
@@ -2484,6 +2488,7 @@ export class Daemon {
     // w8946: machine-wide CI runner managers run ONLY in the parent daemon, never in a child daemon.
     // w11583: that is every one of them, and the state files they keep in the worker root, which a full-profile child shares.
     const runnersMine = ownsCiRunners(cfg);
+    if (!runnersMine) this.mainRunners = new MainRunners();
     const machineReal = real && runnersMine;
     const runnerStateRoot = runnersMine ? cfg.root : undefined;
     this.realRun = real;
@@ -6541,7 +6546,7 @@ export class Daemon {
 
   /** w5916: tell the portal what a hold does to this machine's CI runners (draining, stopped), when that changes. */
   sendRunnerHold() {
-    const report = this.loadGate.holdReport() ?? null;
+    const report = this.mainRunners ? this.mainRunners.hold(Date.now()) : (this.loadGate.holdReport() ?? null);
     const key = JSON.stringify(report);
     if (key === this.runnerHoldKey || this.ws?.readyState !== WebSocket.OPEN) return;
     this.runnerHoldKey = key;
@@ -6565,13 +6570,23 @@ export class Daemon {
 
   /** The last ci_runners report sent on this link (w9551), without its time, so it goes only when it changes. */
   private ciRunnersKey?: string;
+  /** The last look's report, for a full-profile child's portal (w11634). */
+  private ciRunnersLast?: CiRunnersReport;
+  /** w11634: a project's daemon only: the main daemon's word on the runners, for this daemon's portal. */
+  private mainRunners?: MainRunners;
 
   /** w9551: look at the CI runners (machine/ciRunnerScale.ts) and tell the portal their state when it changed. */
   async sendCiRunners() {
+    if (this.mainRunners) {
+      const passed = this.ws?.readyState === WebSocket.OPEN ? this.mainRunners.next(Date.now()) : undefined;
+      if (passed) this.send({ type: 'ci_runners', report: passed });
+      return;
+    }
     const report = await this.ciRunnerScale?.tick().catch((e: unknown) => {
       log(`ci runners: the look failed: ${(e as Error).message}`);
       return undefined;
     });
+    if (report) this.ciRunnersLast = report;
     if (!report || this.ws?.readyState !== WebSocket.OPEN) return;
     const key = JSON.stringify({ ...report, at: '' });
     if (key === this.ciRunnersKey) return;
@@ -11509,6 +11524,9 @@ export class Daemon {
         this.leaveRoot(reply.leaving === true, reply.leavingSince);
         if (reply.hubSessions) this.parentHubSessions = new Set(reply.hubSessions);
       }
+      this.mainRunners?.take(reply, Date.now());
+      this.sendRunnerHold();
+      void this.sendCiRunners();
     });
   }
 
@@ -11831,6 +11849,7 @@ export class Daemon {
         return;
       case 'runner_hold':
         // w5916: a person's hold on this machine (placement.hold or a drain): its CI runners drain, and start again on the lift
+        if (!ownsCiRunners(this.cfg)) return; // w11634: a project's hold is no hold on the computer's runners
         void this.loadGate.setHold(typeof msg.why === 'string' && msg.why.trim() ? msg.why.trim() : undefined).then(() => this.sendRunnerHold());
         return;
       case 'portal_ssh': {
@@ -12094,6 +12113,7 @@ export class Daemon {
         this.sendRunnerHold();
         // w9551: the CI runners' state, again for this link
         this.ciRunnersKey = undefined;
+        this.mainRunners?.relinked();
         void this.sendCiRunners();
         // A portal from before protocol 5 sends no pool settings: keep daemon.json's. So does a worker root install
         // (w513) whose record has no pool yet (an enrollment, never deployed from the portal): its hello tells it.

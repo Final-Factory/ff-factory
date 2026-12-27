@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { ciRunnersReportOf, type CiRunnersReport } from '../shared/ciRunnerCounts.ts';
+import { runnerHoldReportOf, type RunnerHoldReport } from '../shared/runnerHold.ts';
 import fs from 'node:fs';
 import http from 'node:http';
 
@@ -195,6 +197,10 @@ export interface ChildReportReply {
   leaving?: boolean;
   /** Since when (ISO), across restarts of either daemon. */
   leavingSince?: string;
+  /** w11634: the computer's CI runners as the main daemon last looked, for a full-profile child's portal to show. */
+  ciRunners?: CiRunnersReport;
+  /** w11634: what a hold or a pause does to them; null: none. */
+  runnerHold?: RunnerHoldReport | null;
 }
 
 export interface AdmissionServerDeps {
@@ -308,8 +314,12 @@ async function call(file: string, what: '/admit' | '/report', body: unknown, tim
   });
   const j = (await r.json().catch(() => ({}))) as Record<string, unknown>;
   if (r.status !== 200) throw new Error(`the parent answered ${r.status}${typeof j.why === 'string' ? `: ${j.why}` : ''}`);
+  const ciRunners = ciRunnersReportOf(j.ciRunners);
+  const runnerHold = runnerHoldReportOf(j.runnerHold);
   return {
     ok: j.ok === true,
+    ...(ciRunners ? { ciRunners } : {}),
+    ...(runnerHold !== undefined ? { runnerHold } : {}),
     ...(typeof j.why === 'string' ? { why: j.why } : {}),
     ...(j.paused && typeof j.paused === 'object' ? { paused: j.paused as ChildReportReply['paused'] } : {}),
     ...(typeof j.devDriveHold === 'boolean' ? { devDriveHold: j.devDriveHold } : {}),
