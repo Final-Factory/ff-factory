@@ -189,6 +189,32 @@ export interface DispatcherAccount {
   shared?: boolean;
 }
 
+/** What the dispatcher's token lookup reads of a token beside its pool state: marked out (`out`), at the dispatcher's stop line (`atStop`). */
+export interface DispatcherMeters {
+  out: (key: string) => boolean;
+  atStop: (key: string) => boolean;
+}
+
+/**
+ * w5921: a token of `tokens` other than `except` the dispatcher may move to now: not used up, retired, capped or held, not
+ * marked out, and below the dispatcher's stop line. The one rule for a move off a token that is out and for the stop line
+ * (review of #1312: a capped or held token counted as room there and moved nothing, so the stop never fired and nothing
+ * moved). `held` (w11700): off a used-up token, or for a start, a token held or at its weekly line is room, as the start takes it.
+ */
+export function dispatcherRoom<T extends PoolTokenView>(tokens: readonly T[], m: DispatcherMeters, except?: string, held = false): T | undefined {
+  return tokens.find((t) => {
+    if (t.key === except || m.out(t.key) || t.state === 'exhausted' || t.capped) return false;
+    return held || (t.state !== 'retired' && t.state !== 'held' && !m.atStop(t.key));
+  });
+}
+
+/** w11700: for dispatcherMove, whether `tokens` has one to move to from `account`, and whether `account` is at the stop line with one below it. */
+export function dispatcherRoomFrom(tokens: readonly PoolTokenView[], m: DispatcherMeters, account: string): { room: boolean; atStop: boolean } {
+  const room = !!dispatcherRoom(tokens, m, account);
+  const usedUp = m.out(account) || tokens.some((t) => t.key === account && (t.state === 'exhausted' || !!t.capped));
+  return { room: room || (usedUp && !!dispatcherRoom(tokens, m, account, true)), atStop: room && m.atStop(account) };
+}
+
 /**
  * w5921: why the dispatcher's process on `account` restarts on another token before its next turn, else undefined (lothsahn,
  * 2026-11-26: "The dispatcher should obey its pool config... If it's out of quota it should pick another sub within that

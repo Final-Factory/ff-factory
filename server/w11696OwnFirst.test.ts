@@ -11,6 +11,7 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { Vault, newKeyText, setVaultContext, type VaultContext } from './vault.ts';
 import { agySessionEnv, machineRunEnv } from './secrets.ts';
+import { workerModelChoice } from './workerModel.ts';
 import type { Config } from './config.ts';
 import type { ModelListKind } from '../shared/modelPriority.ts';
 import type { PlanUsage, Requester, SessionInfo, UserInfo, WorkItem } from '../shared/types.ts';
@@ -263,4 +264,58 @@ test('w11692: a small start on a pin that is used up waits for Sonnet, not for a
   assert.equal(env.agents.workerForcedModel('lothsahn', true, undefined, 'pc'), undefined, 'Auto: the small start\'s own default, Sonnet');
   env.lists([NEON], ['sonnet']);
   assert.equal(env.agents.workerForcedModel('lothsahn', true, undefined, 'pc'), 'sonnet');
+});
+
+/** The model and pin a start on `machine` gives its session, by the two steps start_agent and a pair leg take. */
+const started = (env: ReturnType<typeof setup>, machine: string, a: { model?: string; model_reason?: string }) => {
+  const agents = env.agents as unknown as {
+    target: unknown;
+    machines: Record<string, unknown>;
+    startModel(p: { model?: string; asked?: true }, forced: string | undefined, person: string, small: boolean, machine: string): string | undefined;
+    startWorker(r: Record<string, unknown>): unknown;
+  };
+  let got: { model?: string; modelPinned?: string } = {};
+  agents.target = () => ({ machine, machineSandbox: 'sb' });
+  agents.machines.require = () => ({ id: machine, status: 'online' });
+  agents.machines.requireSandbox = () => ({ id: 'sb', status: 'ready' });
+  agents.machines.createSession = (_m: string, o: typeof got) => {
+    got = o;
+    throw new Error('captured');
+  };
+  const small = Agents.smallStart(a.model_reason);
+  const forced = env.agents.workerForcedModel('lothsahn', small);
+  const picked = workerModelChoice({ models: ['opus', 'sonnet', 'fable', 'haiku'], defaultModel: 'opus' }, a, 'orchestrator', forced);
+  const model = agents.startModel(picked, forced, 'lothsahn', small, machine);
+  assert.throws(() => agents.startWorker({ prompt: 'x', from: 'orchestrator', requestedBy: LOTH, model, small, ...(picked.asked ? { modelPinned: 'asked' } : {}) }), /captured/);
+  return [got.model, got.modelPinned];
+};
+
+test('w11696: a start picks again for its computer, where an own Claude token may not serve; a model a person asked for stays', (t) => {
+  const env = setup(t, [OWN_1, OWN_G, SHARED_C], 'own-first');
+  env.vault.update('own-claude-1', { machines: ['pc'] });
+  // Auto, and Gemini scores low: Claude is its pick where the own token serves.
+  env.agents.agyQuota = () => ({ resetsAt: new Date(Date.now() + 3 * DAY).toISOString(), score: 0.001, hasSessionLimit: true });
+  const small = { model_reason: 'small: one line' };
+  assert.deepEqual(started(env, 'pc', small), ['sonnet', undefined]);
+  for (const a of [small, { ...small, model: 'sonnet' }, { ...small, model: 'haiku' }, {}, { model: 'opus' }]) {
+    assert.deepEqual(started(env, 'other', a), [NEON, undefined], JSON.stringify(a));
+  }
+  env.lists(['opus'], [NEON]);
+  assert.deepEqual(started(env, 'other', { model: 'opus', model_reason: 'asked: use opus' }), ['opus', 'asked']);
+  assert.deepEqual(started(env, 'other', {}), [NEON, undefined]);
+});
+
+test('w11696: a Claude token for other computers or roles is no fallback for a worker either, in every pass and pool', (t) => {
+  for (const pool of ['own-first', undefined]) {
+    const env = setup(t, [OWN_1, SHARED_G], pool);
+    env.lists(['opus'], [NEON]);
+    env.vault.update('own-claude-1', { machines: ['pc'] });
+    const plan = (machineId: string) => (env.agents as unknown as { modelPlan(i: SessionInfo, h: WorkItem[]): { model: string } | undefined }).modelPlan({ id: 's1', kind: 'worker', machineId, status: 'idle', model: NEON, account: env.keyOf('shared-google'), requestedBy: LOTH, sdkSessionId: 'c1' } as SessionInfo, []);
+    assert.equal(env.agents.resolveModels('worker', 'lothsahn', undefined, 'other').model, NEON, String(pool));
+    // Used up, not held by the portal's weekly cap: a worker leaves a capped account whatever else has room (w9590).
+    env.agents.agyCapHeldFor = undefined;
+    env.fill('shared-google');
+    assert.equal(plan('other'), undefined, 'no token of theirs runs there: it waits for Google');
+    assert.equal(plan('pc')?.model, 'opus', 'the token serves this computer: it moves');
+  }
 });

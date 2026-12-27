@@ -5041,7 +5041,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const starting = first && isOpen(first) && !first.movedOff?.[i.id] ? first : undefined;
     const w = (i.ranFor && hand.length > 1 ? hand.find((x) => isSamePerson(personForWork(this.cfg, x), i.ranFor!)) : undefined) ?? hand[0] ?? starting;
     const person = (w ? this.modelPersonFor(w.id, undefined) : undefined) ?? i.ranFor ?? i.requestedBy?.userId;
-    let out = fromProvider.workerOut(person, { live: opts?.live, info: i });
+    let out = fromProvider.workerOut(person, { live: opts?.live, info: i, machine: i.machineId });
     let picked: { model: string; engine: ModelEngine } | undefined;
     if (out) {
       picked = this.pickFallbackModel(fromEngine, person, i.modelList === 'small', { allowHeldTarget: out.cap, machine: i.machineId });
@@ -5645,9 +5645,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       list = pools.get(poolPref.toLowerCase()) ?? [];
     }
     const poolLabel = poolValue(poolPref, person) === poolPref ? poolWords(poolPref, person) : `${poolPref.toLowerCase()}'s Claude pool`;
-    // w11696: an own token granted to other roles, or not to the computer the worker runs on, is no room for it. The computer
+    // w11696: a token granted to other roles, or not to the computer the worker runs on, is no room for it. The computer
     // not known yet (a list shown before placement): the token counts, and the start asks again with it.
-    if (ownPool && opts.worker) list = list.filter(({ entry: e }) => (e.roles?.includes('workers') ?? true) && (!opts.machine || !e.machines || e.machines.some((m) => m === '*' || m.toLowerCase() === opts.machine!.toLowerCase())));
+    if (opts.worker) list = list.filter(({ entry: e }) => (e.roles?.includes('workers') ?? true) && (!opts.machine || !e.machines || e.machines.some((m) => m === '*' || m.toLowerCase() === opts.machine!.toLowerCase())));
     if (!list.length) return { out: `${poolLabel}: no Claude token` };
     const avail = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
     if (!avail.length) {
@@ -5801,7 +5801,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     for (const eng of others) {
       const p = this.providerOf(eng);
       if (!p) continue;
-      if (!p.workerOut(person, { live: false })) {
+      if (!p.workerOut(person, { live: false, machine: opts.machine })) {
         const model = listed.find((m) => engineOf(m) === eng) ?? p.defaultModel(person, small);
         return { model, engine: eng };
       }
@@ -5945,7 +5945,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return resolveModelTiers(
       tiers,
       (_m, engine) =>
-        ask(() => (engine === 'agy' ? this.gemini({ person, dispatcher, coordinator: dispatcher || kind === 'chat', sessionId }) : mine?.pinned ? this.pinnedDispatcherClaudeState(mine.pinned) : this.claudePool(mine ? mine.pool : person, !!mine && !mine.shared, { worker }))),
+        ask(() => (engine === 'agy' ? this.gemini({ person, dispatcher, coordinator: dispatcher || kind === 'chat', sessionId }) : mine?.pinned ? this.pinnedDispatcherClaudeState(mine.pinned) : this.claudePool(mine ? mine.pool : person, !!mine && !mine.shared, { worker, machine }))),
       auto,
       now,
     );
@@ -6034,6 +6034,18 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (signIn) return { signIn, payer: this.identity.systemPayer().userId };
     if (!owner) return { payer: this.identity.systemPayer().userId, pool: this.dispatcherGooglePool() };
     return { payer: owner, pool: this.poolOf(owner) };
+  }
+
+  /**
+   * w11696: the model a start hands to startWorker, given what workerModelChoice picked. Only a model a person asked for
+   * is fixed here (the default `forced` too, when they asked for that one). Any other is left unset when it is just the
+   * default, or when the person's lists force another on `machine`: startWorker picks again knowing the computer, where an
+   * own Claude token limited to other computers is no room.
+   */
+  private startModel(picked: { model?: string; asked?: true }, forced: string | undefined, person: string | undefined, small: boolean, machine: string | undefined): string | undefined {
+    if (picked.asked) return picked.model ?? forced;
+    if (!picked.model || sameModel(picked.model, small ? autoSmallModel(this.cfg) : autoWorkerModel(this.cfg))) return undefined;
+    return this.workerForcedModel(person, small, undefined, machine) ? undefined : picked.model;
   }
 
   /**
@@ -10294,7 +10306,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     why: string,
   ): Promise<string> {
     const small = Agents.smallStart(a.model_reason);
-    const picked = workerModelChoice(this.cfg, a, from, this.workerForcedModel(this.modelPersonFor(w.id, requestedBy.userId), small));
+    const legPerson = this.modelPersonFor(w.id, requestedBy.userId);
+    const legForced = this.workerForcedModel(legPerson, small);
+    const picked = workerModelChoice(this.cfg, a, from, legForced);
     const crossOs = w.pair?.crossOs;
     const want = w.pair?.legs;
     const refs = [a.sandbox, ...(a.pair_sandboxes ?? [])].filter((x): x is string => !!x?.trim());
@@ -10401,7 +10415,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       const others = legs.map((x, k) => `leg ${k + 1}${k ? '' : ' (host)'} ${x.label}`).join(', ');
       const role = `\n\n## Your leg of this pair run (w1945)\n${legs.length === 1 ? `You are the only leg of this pair run, in ${l.label}: run the host and the client on this computer, side by side (an ffnightly.py MP scenario on the default lab starts both), the host held at 20 fps with --slow-host 20 (w4596). No other leg or worker is waiting for you, so there is nobody to message_pair.` : `You are leg ${i + 1} of ${legs.length}${i ? ', a client: join the host once it says it listens' : ', the host: start the run and say where it listens'}, in ${l.label}. The legs, all started together just now: ${others}. Talk to the other legs with \`mcp__machine__message_pair\` (each message reaches every other leg's worker; theirs come back to you as messages, and a message resumes a leg that ended its turn): the host says its address and port once it listens, a client says when it has joined. Wait for each other in one call (an until loop) or end your turn; never poll with short check-ins. Build and run the same commit on every leg.`} ${PLAYERS_IN_SANDBOX}${w.pair?.for ? `. The host leg ends with the result in a line "For ${w.pair.for}:" (what ran, the commit every leg ran, what the check compared and found, any desync report files), which resumes ${w.pair.for}'s worker` : ''}. ${legs.length > 1 ? 'A leg that fails says so to the others with message_pair before it ends. ' : ''}Every leg ends with DONE: ${w.id} once the run is over (Learned: as the request rules say).${this.cachedPlayerLine(w, l.machine) || this.fetchPlayerLine(w, l.machine)}`;
       const prompt = `${a.prompt}${role}${requestAsFiled(w, a.prompt)}${this.handoverFor(w, this.target(l.ref), handed.branch)}${w.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(l.ref))) : ''}${requestLineRule(w)}`;
-      const s = this.startWorker({ sandbox: l.ref, prompt, title: jobTitle(w.id, `${a.title} (leg ${i + 1}/${legs.length})`, { clip: true }), model: picked.model, ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w.id });
+      const s = this.startWorker({ sandbox: l.ref, prompt, title: jobTitle(w.id, `${a.title} (leg ${i + 1}/${legs.length})`, { clip: true }), model: this.startModel(picked, legForced, legPerson, small, l.machine), ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w.id });
       if (s.info.status === 'error') {
         for (const x of started) this.sessions.get(x.session)?.stop();
         throw new Error(`leg ${i + 1} on ${l.label} did not start: ${s.info.statusDetail}.${started.length ? ` The leg${started.length > 1 ? 's' : ''} started before it (${started.map((x) => x.session).join(', ')}) ${started.length > 1 ? 'were' : 'was'} stopped, so no sandbox waits for a pair that is not running.` : ''} Start the pair again on free sandboxes, or queue it.`);
@@ -15362,8 +15376,9 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       // w8888: a model that only follows the person's default is left to startWorker, which reads it live: the default
       // read above can be a minute old by now (w8872 started on fable at 09:04:31Z on 2026-12-07, 23 s after lothsahn
       // set Auto in Settings, from a copy read at its start_agent call before the light folder was made).
-      const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: picked.model ?? (picked.asked ? forcedModel : undefined), ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
-      const modelNote = picked.model || picked.asked ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.workerForcedModel(modelPerson, small), modelWho, a.model_reason);
+      const startModel = this.startModel(picked, forcedModel, modelPerson, small, this.target(a.sandbox, a.machine).machine);
+      const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: startModel, ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
+      const modelNote = startModel ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.workerForcedModel(modelPerson, small, undefined, s.info.machineId), modelWho, a.model_reason);
       const where = `in sandbox ${s.info.machineId}/${s.info.machineSandbox}`;
       if (s.info.status === 'error') return `Created agent ${s.info.id} ${where}, but it did not start: ${s.info.statusDetail}`;
       if (newOn) this.lastPlaced = newOn;

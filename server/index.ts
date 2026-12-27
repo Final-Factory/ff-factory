@@ -123,7 +123,7 @@ import { portalGitAccess } from './portalGit.ts';
 import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
 import { ModelSwitches } from './modelSwitch.ts';
 import { agentsOnLine, autoWorkerModel } from './workerModel.ts';
-import { TokenSwitch, dispatcherMove, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
+import { TokenSwitch, dispatcherMove, dispatcherRoom, dispatcherRoomFrom, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
 import { accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
 import { dataSizes } from './dataSizes.ts';
 import { logMemory } from './memoryLog.ts';
@@ -6682,19 +6682,9 @@ const personTokenOut = (on: string, person: string) => {
   return orchestratorOut([[pool, personPool(person).map(tokenView)] as const, ...others], account, pool);
 };
 agents.orchestratorTokenOut = (account, pool, person) => (person ? personTokenOut(account, person) : orchestratorOut(poolViews(), vault.currentKey(account), pool));
-/**
- * w5921: a token of `pool` other than `except` the dispatcher may move to now: not used up, retired, capped or held, not marked
- * out, and below the dispatcher's stop line. The one rule for a move off a token that is out and for the stop line (review of
- * #1312: a capped or held token counted as room there and moved nothing, so the stop never fired and nothing moved).
- */
-function dispatcherRoomIn(c: DispatcherAccount, except?: string, held = false) {
-  return dispatcherTokens(c).find((t) => {
-    const k = `token:${t.entry.fingerprint}`;
-    // w11700 (`held`): off a used-up token, or for a start, a token held or at its weekly line is room, as the start takes it.
-    if (held) return k !== except && !usage.outOf(k) && t.view.state !== 'exhausted' && !t.view.capped;
-    return k !== except && !usage.outOf(k) && !['exhausted', 'retired', 'held'].includes(t.view.state) && !t.view.capped && !stopMeters(usage.usageOf(k), poolLimits(cfg)).length;
-  });
-}
+const dispatcherMeters = { out: (key: string) => !!usage.outOf(key), atStop: (key: string) => stopMeters(usage.usageOf(key), poolLimits(cfg)).length > 0 };
+/** A token the dispatcher may move to (dispatcherRoom, the one rule) of those `c` lets it use. */
+const dispatcherRoomIn = (c: DispatcherAccount, except?: string, held = false) => dispatcherRoom(dispatcherTokens(c).map(tokenView), dispatcherMeters, except, held);
 /** The tokens of the pool the dispatcher may use: that person's own, or what is shared with a payer who owns none (w11700). */
 function dispatcherTokens(c: DispatcherAccount) {
   return c.shared ? personPool(c.pool) : poolTokensOf(c.pool);
@@ -6711,10 +6701,9 @@ const dispatcherCanStart = () => dispatcherHasRoom() || !agents.resolveModels('d
 function dispatcherMoveWhy(on: string): { why: string; out: boolean } | undefined {
   const account = vault.currentKey(on);
   const c = dispatcherAccountCfg();
-  const room = !c.pinned && !!dispatcherRoomIn(c, account);
-  const usedUp = !c.pinned && (!!usage.outOf(account) || dispatcherTokens(c).some((t) => `token:${t.entry.fingerprint}` === account && (t.view.state === 'exhausted' || t.view.capped)));
+  const from = c.pinned ? { room: false, atStop: false } : dispatcherRoomFrom(dispatcherTokens(c).map(tokenView), dispatcherMeters, account);
   const pools = c.shared ? [[c.pool, dispatcherTokens(c).map(tokenView)] as const] : poolViews();
-  return dispatcherMove(c, pools, account, { label: tokenLabel(account), owner: agents.tokenOwner?.(account), serves: c.shared && agents.tokenServes?.(account, c.pool), room: room || (usedUp && !!dispatcherRoomIn(c, account, true)), atStop: room && stopMeters(usage.usageOf(account), poolLimits(cfg)).length > 0 });
+  return dispatcherMove(c, pools, account, { label: tokenLabel(account), owner: agents.tokenOwner?.(account), serves: c.shared && agents.tokenServes?.(account, c.pool), ...from });
 }
 agents.dispatcherAccountMove = dispatcherMoveWhy;
 agents.tokenLabel = tokenLabel;

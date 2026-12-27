@@ -15,7 +15,7 @@ import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { UsageTracker, withOut } from './usage.ts';
 import { authRefused } from './ledgerRules.ts';
 import { poolLabel } from './tokenPool.ts';
-import { TokenSwitch, dispatcherMove, dispatcherWait, orchestratorOut, refusedWindow, type DispatcherAccount, type TokenSwitchDeps } from './tokenSwitch.ts';
+import { TokenSwitch, dispatcherMove, dispatcherRoom, dispatcherRoomFrom, dispatcherWait, orchestratorOut, refusedWindow, type DispatcherAccount, type TokenSwitchDeps } from './tokenSwitch.ts';
 import type { Config } from './config.ts';
 import type { PlanUsage, SessionInfo, UserInfo } from '../shared/types.ts';
 
@@ -848,4 +848,31 @@ test('w8924: a rate or usage limit is never marked refused; it stays a used-up w
   assert.ok(w.usage.outOf(key(B1)), 'the limit path marks it out until its reset, as before');
   const v = [...w.pools().values()].flat().find((x) => x.entry.name === 'vault-ben-1')!.view;
   assert.equal(poolLabel(v), 'pool:exhausted');
+});
+
+test("w11700: the dispatcher's token lookup: a held token is room off a used-up, capped or refused one and for a start, not off one that works", () => {
+  const tok = (key: string, state: string, capped = false) => ({ key, label: key, state, why: state, capped });
+  const meters = (out: string[] = [], stop: string[] = []) => ({ out: (k: string) => out.includes(k), atStop: (k: string) => stop.includes(k) });
+  const from = (a: string, b: string, o: { aCapped?: boolean; bCapped?: boolean; out?: string[]; stop?: string[] } = {}) =>
+    dispatcherRoomFrom([tok('a', a, o.aCapped), tok('b', b, o.bCapped)], meters(o.out, o.stop), 'a');
+  const NO = { room: false, atStop: false };
+  const ROOM = { room: true, atStop: false };
+  assert.deepEqual(from('ok', 'ok'), ROOM);
+  assert.deepEqual(from('ok', 'ok', { stop: ['a'] }), { room: true, atStop: true });
+  assert.deepEqual(from('ok', 'held', { stop: ['a'] }), NO, 'at its stop line a held token is no better');
+  assert.deepEqual(from('retired', 'held'), NO);
+  assert.deepEqual(from('exhausted', 'held'), ROOM);
+  assert.deepEqual(from('retired', 'held', { aCapped: true }), ROOM);
+  assert.deepEqual(from('ok', 'held', { out: ['a'] }), ROOM, 'refused or marked out');
+  assert.deepEqual(from('exhausted', 'ok', { stop: ['b'] }), ROOM);
+  for (const o of [{ out: ['b'] }, { bCapped: true }]) assert.deepEqual(from('exhausted', 'held', o), NO, 'nothing to go to');
+  assert.deepEqual(from('exhausted', 'exhausted'), NO);
+  assert.equal(dispatcherRoom([tok('a', 'held')], meters(), undefined, true)?.key, 'a', 'a start takes it');
+  assert.equal(dispatcherRoom([tok('a', 'held')], meters()), undefined);
+  // The move itself, on the held sibling: away from the used-up token, and no way back.
+  const c: DispatcherAccount = { pool: 'ben', named: false };
+  const list = [tok('token:a', 'exhausted'), tok('token:b', 'held')];
+  const move = (on: string) => dispatcherMove(c, [['ben', list]], on, { owner: 'ben', ...dispatcherRoomFrom(list, meters(), on) });
+  assert.equal(move('token:a')?.out, true);
+  assert.equal(move('token:b'), undefined);
 });
