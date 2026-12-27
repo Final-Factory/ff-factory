@@ -1,0 +1,1 @@
+- Fixed the Requests list moving slightly when the requests' costs load: a cost no longer makes its row taller (w11659). Two flaky browser tests, the list's kept scroll position and the toast clear of the menus, no longer depend on what other tests write.
