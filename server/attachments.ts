@@ -55,6 +55,8 @@ export interface ExpiredAttachment {
   size: number;
   at: string;
   days: number;
+  /** Its content, for the copies on the computers (w11680). */
+  sha256?: string;
 }
 
 /** The worker session that published it: its own field, or what an older record's source says. */
@@ -580,6 +582,11 @@ export class AttachmentStore {
     return [...this.records.values()];
   }
 
+  /** What the retention rule removed under this id: its name, size and when. */
+  removedByRule(id: string): Readonly<ExpiredAttachment> | undefined {
+    return Object.hasOwn(this.expired, id) ? this.expired[id] : undefined;
+  }
+
   isPinned(id: string): boolean {
     return this.pinned.has(id);
   }
@@ -596,7 +603,7 @@ export class AttachmentStore {
       return now.length > 0 && now.every((r) => ids.includes(r.id) && !this.pinned.has(r.id)) && due(now);
     };
     if (!sha || !may()) return false;
-    for (const r of mine()) this.expired[r.id] = { name: r.name, size: r.size, at: gone.at, days: gone.days };
+    for (const r of mine()) this.expired[r.id] = { name: r.name, size: r.size, at: gone.at, days: gone.days, sha256: r.sha256 };
     const undo = () => {
       for (const id of ids) delete this.expired[id];
       return fileWrites.writeJson(this.expiredFile, this.expired);

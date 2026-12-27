@@ -92,6 +92,7 @@ import { keepMessageImages } from './inlineImages.ts';
 import { AttachmentError, AttachmentStore, downloadDisposition, machineAttachment, machineUploadHttp, pairPlayerIds, publicRef } from './attachments.ts';
 import { TimedRuns } from './timedRuns.ts';
 import { LabFixtures } from './labFixtures.ts';
+import { ComputerFiles, startComputerFiles } from './computerFiles.ts';
 import { BenchHoursStore } from './benchHoursStore.ts';
 import { rememberLinkedProjects } from './secretGuard.ts';
 import { REVIEW_DEFAULTS, ReviewStore, reviewHttp } from './review.ts';
@@ -1468,6 +1469,22 @@ setInterval(() => {
 // w1996: a computer timing another worker's run hosts more than its own worker, so its bench queue keeps the turn limits
 machines.timedRunsOn = (id) => timedRuns.runsOn(id).length;
 machines.timedSent = (id) => attachments.timedResults(id);
+// w11680: the same rule for attachment copies and lab fixtures on the computers. Lists only, until retention.deleteOnComputers.
+if (!isDryRun) {
+  const computers = () => machines.list().filter((m) => !m.local).map((m) => ({ id: m.id, online: machines.isOnline(m.id) }));
+  const computerFiles = new ComputerFiles({
+    dataDir: cfg.dataDir,
+    attachments,
+    judge: (items, deleting) => largeFiles.judgeOther(items, deleting),
+    machines: computers,
+    ask: (id, req) => machines.computerFiles(id, req),
+    fixtures: !projectFeatureSkips('lab fixtures'),
+    settings: () => retentionSettings(cfg),
+    log: (line) => console.log(line),
+  });
+  startComputerFiles(computerFiles, { settings: () => retentionSettings(cfg), machines: computers, log: (line) => console.warn(line) });
+}
+
 machines.timedHello = (id, active, bootedAt) => timedRuns.onHello(id, active, bootedAt);
 machines.timedReport = (id, msg) => timedRuns.onReport(id, msg);
 // The nightly lab's fixtures for workers on any computer (w3939): the portal's attachment store caches them, copied from the
