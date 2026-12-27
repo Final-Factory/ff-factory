@@ -241,18 +241,18 @@ is 401 (no or a wrong token) or 404.
                              leaves the main portal a list of records to drop there
 ```
 
-An attachment's retention clock restarts whenever it is uploaded, sent with a message or handed to an agent. One unused
-for config `attachments.retentionDays` (default 30) is deleted with its stored file, unless another record shares the
-file. An upload left unfinished for a day is deleted. Retention runs a minute after start and then hourly. Copies in
-sandboxes go with their sandbox; on a machine, with the clone's own clean-up or by hand. The host's media retention
-(w2268, docs/self-recovery.md) leaves attachments alone: they keep this clock even when they are pictures or videos.
+An attachment's retention clock restarts whenever it is uploaded, sent with a message or handed to an agent. The one rule for large files
+([retention.md](retention.md), w11647) removes one unused for 30 days with its stored file, never while an open request, a card or
+anything else in use names it or another record of the same content; it only lists until `retention.delete` is on. Its link then says
+"[attachment removed: save.zip, 27 Jan 2027, unused for 30 days]". An upload left unfinished for a day is deleted, checked a minute after
+start and then hourly. Copies in sandboxes go with their sandbox; on a machine, with the clone's own clean-up or by hand.
 
 ## Config
 
 | key | default | what |
 |---|---|---|
 | `attachments.maxMB` | 200 | the largest file a person may attach (1-4096) |
-| `attachments.retentionDays` | 30 | days an attachment nobody sent on is kept (1-3650) |
+| `attachments.retentionDays` | none | this portal's own days for attachments in place of `retention.days` (1-3650; docs/retention.md) |
 | `attachments.maxPerMessage` | 25 | the most files in one message, and attachment ids in one tool call (request_work, start_agent, message_agent, update_work, orchestrator_attach's list); 1-100 (w3558) |
 
 All three are settable with `set_app_config` and apply at once in the server's checks. The tools' list limit (`maxItems`) is

@@ -351,6 +351,13 @@ export interface SessionInfo {
    * process dies with the server, so a crash cannot make a mid-turn agent look finished.
    */
   turnOpenSince?: string;
+  /**
+   * w11647: when the turn began (or its last result came, if later) that its computer's link, or a portal restart, cut off. Kept when turnOpenSince goes, so its files
+   * count as in use (server/inUse.ts) until a later turn ends (lastResultAt) or it is stopped on purpose.
+   */
+  cutOffSince?: string;
+  /** w11647: when the last of its requests the ledger has since forgotten had closed (Store.dropWork): it is finished, not unknown. */
+  requestsClosedAt?: string;
   /** Background tasks (a background command, a watcher) still open: they would have re-invoked it; a restart ends them. */
   backgroundTasks?: number;
   /** Its pending wake_me (w475): when it comes due (ISO). Kept in step by the server (Agents.syncWaiting). */

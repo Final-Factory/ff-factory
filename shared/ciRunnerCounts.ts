@@ -259,11 +259,15 @@ export interface CiRunnerGithub {
   labels: string[];
 }
 
-/** One runner's live state in a few words: "ffu-beast-2 (ffu): busy, plan on, GitHub online busy". `hold`: the hold on its machine, named for a runner it stopped (w11510). */
-export function ciRunnerStateText(r: CiRunnerLocal, gh: CiRunnerGithub | undefined, hold?: string): string {
+/** One runner's live state in a few words: "ffu-beast-2 (ffu): busy, plan on, GitHub online busy". `hold`: the hold on its machine, named for a runner it stopped (w11510). `ghAge`: how old the GitHub reading is ("2 min old"; w11667). */
+export function ciRunnerStateText(r: CiRunnerLocal, gh: CiRunnerGithub | undefined, hold?: string, ghAge?: string): string {
   const local = r.state === 'suspended' ? `suspended${r.by ? ` (${r.by === 'scaled' ? 'scaled down' : r.by === 'hold' ? `stopped by the hold${hold ? `: ${hold}` : ''}` : r.by === 'pause' ? "stopped by the computer's pause" : r.by === 'timed' ? 'timed run' : 'CPU gate'})` : ''}` : r.state;
   const kind = gh ? runnerKindOf(gh.labels) : undefined;
-  const github = gh ? `GitHub ${gh.status}${gh.busy ? ' busy' : ''}` : 'GitHub not read';
+  // w11667: GitHub's side lags (it is read every few minutes, and GitHub itself notices a stopped listener late): where it
+  // and the computer's own look disagree, say so, or "suspended, GitHub offline busy" reads as a job cut off
+  const stale = !gh ? '' : gh.busy && r.state !== 'busy' ? 'STALE or late: the computer sees no job on it' : gh.status === 'online' && (r.state === 'suspended' || r.state === 'stopped') ? `STALE or late: it is ${r.state} on the computer` : '';
+  const note = [ghAge ?? '', stale].filter(Boolean).join('; ');
+  const github = gh ? `GitHub ${gh.status}${gh.busy ? ' busy' : ''}${note ? ` (${note})` : ''}` : 'GitHub not read';
   const heal = r.health
     ? (() => {
         const h = r.health;

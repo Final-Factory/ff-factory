@@ -581,7 +581,7 @@ base_clone_make() {
   if [ -d "$BASE_PATH/.git" ]; then echo "base clone exists at $BASE_PATH ($(as_fff git -C "$BASE_PATH" log -1 --format='%h %cr'))"; return 0; fi
   install -d -m 0700 -o "$FFF_USER" -g "$FFF_USER" "$(dirname "$BASE_PATH")"
   echo "cloning $BASE_REPO_URL ($BASE_BRANCH) into $BASE_PATH without LFS files"
-  as_fff git clone --quiet --branch "$BASE_BRANCH" "$BASE_REPO_URL" "$BASE_PATH"
+  github_step "base: first clone" as_fff git clone --quiet --branch "$BASE_BRANCH" "$BASE_REPO_URL" "$BASE_PATH"
   as_fff git -C "$BASE_PATH" checkout --quiet --detach "origin/$BASE_BRANCH"
   rm -f "$DATA/base-clone-none.json" # it is back: from now on a missing clone is a fault again (server/baseClone.ts)
   systemctl start fff-base-refresh.timer

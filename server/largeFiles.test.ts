@@ -1,0 +1,609 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { Readable } from 'node:stream';
+import { AttachmentStore } from './attachments.ts';
+import { cellInternal, type CellInternalDeps } from './cellIdentity.ts';
+import { describeList, LargeFiles, swapWords } from './largeFiles.ts';
+import { takeMediaLock } from './mediaLock.ts';
+import { readTombstone } from './mediaRetention.ts';
+import { retentionSettings } from './retention.ts';
+
+const DAY = 86_400_000;
+const NOW = Date.parse('2027-01-27T12:00:00Z');
+type Cfg = NonNullable<Parameters<typeof retentionSettings>[0]>;
+
+function portal(t: { after(fn: () => void): void }, cfg: Cfg = {}, other?: string) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'large-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const data = path.join(root, 'data');
+  fs.mkdirSync(data);
+  const clock = { now: NOW };
+  const use = { sessions: [] as object[], work: [] as object[], standing: [] as object[], reports: [] as object[], kept: [] as string[] };
+  const lines: string[] = [];
+  const attachments = new AttachmentStore(data, () => ({}), () => clock.now);
+  const make = () =>
+    new LargeFiles({
+      dataDir: data,
+      uploadsDir: path.join(data, 'uploads'),
+      reviewRoot: path.join(root, 'review'),
+      reportsRoot: path.join(data, 'reports'),
+      attachments,
+      uses: {
+        sessions: () => use.sessions as never,
+        work: () => use.work as never,
+        standing: () => use.standing,
+        reports: () => use.reports as never,
+        keptAttachments: () => use.kept,
+        jsonFiles: [path.join(data, 'timers.json')],
+        memoryRoots: [path.join(data, 'memory')],
+        transcript: (id) => path.join(data, 'transcripts', `${id}.jsonl`),
+      },
+      settings: () => retentionSettings(cfg),
+      ...(other ? { other } : {}),
+      log: (l) => lines.push(l),
+      now: () => clock.now,
+      readRate: 1e12,
+    });
+  const put = (rel: string, age: number, bytes: number | Buffer = 100) => {
+    const f = path.join(root, rel);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, typeof bytes === 'number' ? Buffer.alloc(bytes, 1) : bytes);
+    const at = new Date(clock.now - age * DAY);
+    fs.utimesSync(f, at, at);
+    return f;
+  };
+  const upload = async (name: string, body: Buffer, extra: object = {}) => {
+    const { uploadId } = attachments.begin({ name, size: body.length, uploadedBy: 'x', ...extra } as never);
+    return (await attachments.append(uploadId, 0, Readable.from([body]))).attachment!;
+  };
+  const worker = (id: string, age: number, over: object = {}) => ({ id, kind: 'worker', status: 'idle', lastActivityAt: new Date(NOW - age * DAY).toISOString(), ...over });
+  const request = (id: string, status: string, age: number, over: object = {}) => ({ id, status, sessionIds: [], updatedAt: new Date(NOW - age * DAY).toISOString(), ...over });
+  return { root, data, cfg, clock, use, lines, attachments, files: make(), make, put, upload, worker, request, deleted: () => (fs.existsSync(path.join(data, 'large-files', 'deleted.jsonl')) ? fs.readFileSync(path.join(data, 'large-files', 'deleted.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []) };
+}
+const every = (root: string) => (fs.readdirSync(root, { recursive: true }) as string[]).filter((f) => !f.includes('large-files') && fs.statSync(path.join(root, f)).isFile()).sort();
+const names = (l: { due: { file: string }[] }) => l.due.map((d) => path.basename(d.file));
+
+test('w11647: list-only by default: says what 30 days would remove, by place and age, and touches nothing', async (t) => {
+  const p = portal(t);
+  p.use.sessions = [p.worker('s1', 40), p.worker('s2', 5)];
+  p.use.work = [p.request('w9', 'done', 100)];
+  p.use.reports = [{ id: 'r1', workId: 'w9', updatedAt: new Date(NOW - 95 * DAY).toISOString() }];
+  p.put('data/uploads/s1/a.png', 50);
+  p.put('data/uploads/s2/b.png', 50);
+  p.put('data/uploads/s1/notes.txt', 300);
+  p.put('review/w9-x/clip.webm', 100, 700);
+  p.put('review/w9-x/.preview/clip.webm.mp4', 100, 300);
+  p.put('review/w9-x/notes.md', 300);
+  p.put('data/reports/r1/media/pic.png', 95);
+  p.put('data/voice-debug/v.wav', 200);
+  p.clock.now = NOW - 45 * DAY;
+  const a = await p.upload('old.zip', randomBytes(50));
+  p.clock.now = NOW;
+  fs.utimesSync(p.attachments.blobPath(a.sha256), new Date(NOW - 45 * DAY), new Date(NOW - 45 * DAY));
+  const before = every(p.root);
+  const l = await p.files.list();
+  assert.equal(await p.files.batch(), undefined);
+  assert.deepEqual(every(p.root), before);
+  assert.deepEqual(names(l), ['v.wav', 'pic.png', 'clip.webm', a.sha256, 'a.png'].sort((x, y) => names(l).indexOf(x) - names(l).indexOf(y)));
+  assert.equal(l.due.length, 5);
+  assert.equal(l.places.review.due.bytes, 1000, 'a video with its preview');
+  assert.deepEqual(l.places.review.byAge, { '90-180': { files: 1, bytes: 1000 } });
+  assert.deepEqual(l.places.uploads.young, { files: 1, bytes: 100 }, 'its worker spoke 5 days ago');
+  assert.deepEqual(l.places.uploads.weeks.slice(0, 1), [100]);
+  assert.equal(l.places.uploads.weeks[3], 100, 'b.png comes due in 25 days');
+  assert.match(p.lines[0], /^large files: would remove \(list only, nothing is deleted\): 5 file\(s\)/);
+});
+
+test('w11647: the keep-everything values (mediaDays 0, retentionDays 3650) delete nothing, even with deleting switched on', async (t) => {
+  const p = portal(t, { retention: { delete: true }, hostGuard: { cleanup: { mediaDays: 0 } }, attachments: { retentionDays: 3650 } });
+  p.use.sessions = [p.worker('s1', 400)];
+  p.put('data/uploads/s1/a.png', 400);
+  p.put('review/topic/b.mp4', 400);
+  p.put('data/voice-debug/v.wav', 400);
+  p.clock.now = NOW - 400 * DAY;
+  const a = await p.upload('old.zip', randomBytes(50));
+  p.clock.now = NOW;
+  const at = new Date(NOW - 400 * DAY);
+  fs.utimesSync(p.attachments.blobPath(a.sha256), at, at);
+  const before = every(p.root);
+  const l = await p.files.list();
+  assert.equal(l.due.length, 4, 'the list still says what 30 days would clear');
+  assert.ok(l.due.every((d) => d.held));
+  assert.equal(await p.files.batch(), undefined);
+  p.attachments.prune();
+  assert.deepEqual(every(p.root), before);
+  assert.ok(p.attachments.get(a.id));
+  // Only the attachments' own value lifted: only attachments go.
+  delete p.cfg.attachments;
+  assert.deepEqual([(await p.files.batch())?.files, p.deleted().map((d) => d.place)], [1, ['attachments']]);
+  assert.throws(() => p.attachments.resolve([a.id]), /\[attachment removed: old\.zip, 27 Jan 2027, unused for 30 days\]/);
+});
+
+test('w11647: an own value: longer keeps until then, shorter lists earlier', async (t) => {
+  const p = portal(t, { retention: { delete: true }, hostGuard: { cleanup: { mediaDays: 60 } } });
+  p.put('review/topic/a.png', 50);
+  p.put('review/topic/b.png', 70);
+  assert.deepEqual((await p.files.list()).due.map((d) => [path.basename(d.file), d.held]), [['b.png', undefined], ['a.png', true]]);
+  await p.files.batch();
+  assert.deepEqual(p.deleted().map((d) => d.name), ['b.png']);
+  p.cfg.hostGuard = { cleanup: { mediaDays: 14 } };
+  p.put('review/topic/c.png', 20);
+  assert.deepEqual(names(await p.files.list()), ['a.png', 'c.png']);
+});
+
+test('w11647: every kind of use keeps its files with deleting on', async (t) => {
+  const p = portal(t, { retention: { delete: true } });
+  p.use.sessions = [p.worker('run', 90, { status: 'running' }), p.worker('ofopen', 90), p.worker('done', 90), p.worker('ask', 90, { openAsks: [{ id: 'q', question: 'this? review/asked/f.mp4' }] })];
+  p.use.work = [p.request('w1', 'active', 90, { sessionIds: ['ofopen'], text: 'see review/named/f.png' }), p.request('w2', 'stalled', 90), p.request('w3', 'blocked', 90), p.request('w4', 'merged', 90, { text: 'review/closed/f.png' })];
+  p.use.standing = [{ brief: 'review/standing/f.png' }];
+  p.use.reports = [{ id: 'r1', workId: 'w1', updatedAt: new Date(NOW - 90 * DAY).toISOString() }, { id: 'r2', workId: 'w4', updatedAt: new Date(NOW - 90 * DAY).toISOString() }];
+  fs.writeFileSync(path.join(p.data, 'timers.json'), JSON.stringify([{ text: 'review/timer/f.png' }]));
+  fs.mkdirSync(path.join(p.data, 'memory'));
+  fs.writeFileSync(path.join(p.data, 'memory', 'm.md'), 'review/memory/f.png');
+  fs.mkdirSync(path.join(p.data, 'transcripts'));
+  fs.writeFileSync(path.join(p.data, 'transcripts', 'run.jsonl'), '{"text":"/api/image?path=%2Fx%2Freview%2Fshown%2Ff.png"}\n');
+  const kept = ['data/uploads/run/a.png', 'data/uploads/ofopen/a.png', 'data/uploads/ask/a.png', 'review/w1-x/a.png', 'review/w2-x/a.png', 'review/w3-x/a.png', 'data/reports/r1/media/a.png', 'review/asked/f.mp4', ...['named', 'standing', 'timer', 'memory', 'shown'].map((n) => `review/${n}/f.png`), 'review/named/its-neighbour.png'].map((f) => p.put(f, 90));
+  const gone = ['data/uploads/done/a.png', 'review/w4-x/a.png', 'data/reports/r2/media/a.png', 'review/closed/f.png', 'review/misc/plain.png'].map((f) => p.put(f, 90));
+  await p.files.list();
+  await p.files.batch();
+  assert.deepEqual(kept.filter((f) => !fs.existsSync(f)), []);
+  assert.deepEqual(gone.filter((f) => fs.existsSync(f)), []);
+});
+
+test('w11647: 30 days from the end of the use, when that is later than the file; also for a use nothing dates', async (t) => {
+  const p = portal(t, { retention: { delete: true } });
+  p.use.work = [p.request('w4', 'done', 29)];
+  p.use.standing = [{ brief: 'review/misc/s.png' }];
+  p.put('review/w4-x/a.png', 200);
+  p.put('review/misc/s.png', 200);
+  assert.deepEqual(names(await p.files.list()), []);
+  p.use.standing = []; // its agent dropped it today; also across a restart
+  p.clock.now += 20 * DAY;
+  p.files = p.make();
+  assert.deepEqual(names(await p.files.list()), ['a.png']);
+  p.clock.now += 11 * DAY;
+  assert.deepEqual(names(await p.files.list()).sort(), ['a.png', 's.png']);
+});
+
+test('w11647: what cannot be told is kept: an unreadable source, an owner no portal knows, a lost memory', async (t) => {
+  const p = portal(t, { retention: { delete: true } });
+  const f = p.put('data/uploads/nobody/a.png', 90);
+  p.put('review/misc/b.png', 90);
+  let l = await p.files.list();
+  assert.deepEqual(names(l), ['b.png'], 'a session nobody knows counts from when that was first seen');
+  assert.equal(l.places.uploads.ownerGone.files, 1);
+  fs.writeFileSync(path.join(p.data, 'timers.json'), '{half');
+  const r = await p.files.batch();
+  assert.match(r!.stopped!, /timers\.json/);
+  l = await p.files.list();
+  assert.deepEqual([l.due.length, l.places.review.unknown.files], [0, 1]);
+  assert.match(p.lines.at(-1)!, /nothing can go until this is known: timers\.json/);
+  assert.equal(p.deleted().length, 0);
+  fs.rmSync(path.join(p.data, 'timers.json'));
+  p.clock.now += 31 * DAY;
+  assert.ok(names(await p.files.list()).includes(path.basename(f)));
+  fs.writeFileSync(path.join(p.data, 'large-files', 'in-use.json'), '{half');
+  p.files = p.make();
+  assert.deepEqual(names(await p.files.list()), [], 'the record of uses is lost: 30 days from now');
+  assert.ok(p.lines.some((x) => /what was in use before is lost/.test(x)));
+});
+
+test('w11647: a file several places share goes only when none needs it, and a hard link frees nothing until its last name', async (t) => {
+  const p = portal(t, { retention: { delete: true } });
+  p.use.work = [p.request('w1', 'active', 90, { text: '' })];
+  p.clock.now = NOW - 90 * DAY;
+  const body = randomBytes(500);
+  const a = await p.upload('a.zip', body);
+  const b = await p.upload('b.zip', body);
+  p.clock.now = NOW;
+  const blob = p.attachments.blobPath(a.sha256);
+  const old = new Date(NOW - 90 * DAY);
+  fs.utimesSync(blob, old, old);
+  (p.use.work[0] as { text: string }).text = b.id;
+  const x = p.put('review/one/x.png', 90, 400);
+  fs.mkdirSync(path.join(p.root, 'review', 'two'));
+  fs.linkSync(x, path.join(p.root, 'review', 'two', 'x.png'));
+  const lone = p.put('review/one/y.png', 90, 300);
+  fs.linkSync(lone, path.join(p.root, 'the-other-portals-y.png'));
+  const l = await p.files.list();
+  assert.equal(l.places.attachments.inUse.files, 1, 'one record of it is in an open request');
+  assert.equal(l.places.review.due.bytes, 400, 'two names here, counted once; one with a name elsewhere, not at all');
+  assert.deepEqual(l.places.review.linked, { files: 1, bytes: 300 });
+  const r = await p.files.batch();
+  assert.deepEqual([r!.files, r!.bytes], [3, 400]);
+  assert.ok(fs.existsSync(path.join(p.root, 'the-other-portals-y.png')) && fs.existsSync(blob));
+});
+
+test('w11647: a batch: oldest first, up to its cap, a bigger file alone; each file logged; the first pass is exactly the list', async (t) => {
+  const p = portal(t, { retention: { delete: true, batchMB: 1, batchFiles: 3 } });
+  const MB = 1024 * 1024;
+  for (const [n, age, bytes] of [['a', 90, 1.5 * MB], ['b', 80, 0.6 * MB], ['c', 70, 0.6 * MB], ['d', 60, 10], ['e', 50, 10], ['f', 40, 10]] as const) p.put(`review/t/${n}.png`, age, Math.round(bytes));
+  const l = await p.files.list();
+  assert.deepEqual(names(l), ['a.png', 'b.png', 'c.png', 'd.png', 'e.png', 'f.png']);
+  const passes: string[][] = [];
+  for (let n = 0; n < 4; n++) {
+    const had = p.deleted().length;
+    await p.files.batch();
+    p.clock.now += 3_600_000;
+    passes.push(p.deleted().slice(had).map((d) => d.name));
+  }
+  assert.deepEqual(passes, [['a.png'], ['b.png'], ['c.png', 'd.png', 'e.png'], ['f.png']]);
+  assert.deepEqual(p.deleted().map((d) => [path.join(p.data, d.file), d.bytes]), l.due.map((d) => [d.file, d.bytes]));
+  assert.equal(readTombstone(path.join(p.root, 'review', 't'))['a.png'].days, 30);
+  assert.equal((await p.files.list()).due.length, 0);
+});
+
+test('w11647: the switch off stops a batch between two files; a held media lock, a changed file, a new use and other days stop it too', async (t) => {
+  const p = portal(t, { retention: { delete: true } });
+  p.put('review/t/a.png', 90);
+  p.put('review/u/b.png', 80);
+  p.put('review/t/c.png', 70);
+  await p.files.list();
+  const release = takeMediaLock(p.data, 'the duplicates pass', p.clock.now)!;
+  assert.equal(await p.files.batch(), undefined);
+  assert.match(p.lines.at(-1)!, /no batch this hour, .*the duplicates pass/);
+  release();
+  p.cfg.retention!.days = 45;
+  assert.equal(await p.files.batch(), undefined, 'the list was made for other days');
+  p.cfg.retention!.days = 30;
+  p.put('review/t/a.png', 90, 555); // written again since the list
+  p.use.standing = [{ brief: 'review/u/b.png' }];
+  const r = await p.files.batch();
+  assert.deepEqual([r!.files, r!.skipped, p.deleted().map((d) => d.name)], [1, 2, ['c.png']]);
+  p.use.standing = [];
+  p.put('review/t/d.png', 90);
+  p.put('review/t/e.png', 89);
+  await p.files.list();
+  const append = fs.promises.appendFile;
+  t.after(() => void (fs.promises.appendFile = append));
+  fs.promises.appendFile = (async (...a: Parameters<typeof append>) => {
+    await append(...a);
+    p.cfg.retention!.delete = false;
+  }) as typeof append;
+  const s = await p.files.batch();
+  assert.deepEqual([s!.files, s!.stopped], [1, 'the setting changed']);
+});
+
+test('w11647: a symlinked folder or file is never followed', async (t) => {
+  const p = portal(t, { retention: { delete: true } });
+  const out = p.put('elsewhere/a.png', 90);
+  fs.mkdirSync(path.join(p.root, 'review', 'real'), { recursive: true });
+  fs.symlinkSync(path.join(p.root, 'elsewhere'), path.join(p.root, 'review', 'linked'), 'junction');
+  if (process.platform !== 'win32') fs.symlinkSync(out, path.join(p.root, 'review', 'real', 'a.png'));
+  assert.deepEqual(names(await p.files.list()), []);
+  await p.files.batch();
+  assert.ok(fs.existsSync(out));
+});
+
+test('w11647: the two halves of a split portal: nothing goes until the other has said what it uses, and what it uses stays', async (t) => {
+  const hub = portal(t, { retention: { delete: true } }, 'the Final Factory portal');
+  const cell = portal(t, {}, 'the main portal');
+  const pic = randomBytes(200);
+  for (const p of [hub, cell]) {
+    p.put('data/uploads/moved/a.png', 90, pic);
+    p.put('review/w5-x/b.png', 90);
+    p.put('review/misc/c.png', 90);
+  }
+  hub.put('review/misc/only-here.png', 90, 77);
+  cell.use.sessions = [cell.worker('moved', 90)];
+  cell.use.work = [cell.request('w5', 'active', 90)];
+  let l = await hub.files.list();
+  assert.equal(l.due.length, 0);
+  assert.match(l.unread.join(), /the Final Factory portal has not said lately/);
+
+  const call = async (body: unknown) => {
+    const bad = await cell.files.take(body);
+    return bad ? { status: 400, body: JSON.stringify({ error: bad }) } : { status: 200, body: JSON.stringify((await cell.files.word()) ?? {}) };
+  };
+  await swapWords(hub.files, call); // the cell has no word yet
+  assert.equal((await hub.files.list()).due.length, 0);
+  await cell.files.list();
+  await hub.files.compare();
+  await cell.files.compare();
+  await swapWords(hub.files, call);
+  l = await hub.files.list();
+  assert.deepEqual(names(l).sort(), ['a.png', 'c.png', 'only-here.png'], 'w5 is open there; the moved session is known there and long idle');
+  assert.deepEqual([l.places.review.alsoInOther?.files, l.places.review.weeksWithoutCopies?.[0]], [2, 77]);
+  assert.match(describeList(l, retentionSettings(hub.cfg)).join('\n'), /the same without files the other portal has too/);
+
+  // Its word survives a restart, but is good for a deletion for 3 hours only.
+  hub.files = hub.make();
+  assert.equal((await hub.files.list()).due.length, 3);
+  hub.clock.now += 4 * 3_600_000;
+  assert.match((await hub.files.batch())!.stopped!, /has not said lately/);
+  cell.clock.now = hub.clock.now;
+  await cell.files.refresh();
+  await hub.files.refresh();
+  await swapWords(hub.files, call);
+  await hub.files.batch();
+  assert.ok(fs.existsSync(path.join(hub.root, 'review/w5-x/b.png')));
+  assert.equal(hub.deleted().length, 3);
+  assert.equal(await hub.files.take({ gz: 'AAAA' }) === undefined, false, 'garbage is refused');
+
+  // The other cannot read one of its own sources: nothing goes here either.
+  fs.writeFileSync(path.join(cell.data, 'timers.json'), '{half');
+  await cell.files.refresh();
+  await swapWords(hub.files, call);
+  hub.put('review/misc/late.png', 90);
+  l = await hub.files.list();
+  assert.deepEqual([l.due.length, l.places.review.unknown.files], [0, 2]);
+});
+
+test('w11647: with deleting on in both portals, what a stopped worker that did not finish or an open, blocked or stalled request points at stays in both, and goes once that ends', async (t) => {
+  const main = portal(t, { retention: { delete: true } }, 'the Final Factory portal');
+  const ff = portal(t, { retention: { delete: true } }, 'the main portal');
+  const ago = (days: number) => new Date(NOW - days * DAY).toISOString();
+  const sides = [
+    { p: main, n: 'm', w: 1 },
+    { p: ff, n: 'f', w: 2 },
+  ];
+  const kept: string[] = [];
+  const free: string[] = [];
+  const attached: string[] = [];
+  for (const { p, n } of sides) {
+    p.clock.now = NOW - 200 * DAY;
+    const a = await p.upload(`${n}-save.zip`, randomBytes(40));
+    p.clock.now = NOW;
+    fs.utimesSync(p.attachments.blobPath(a.sha256), new Date(ago(200)), new Date(ago(200)));
+    kept.push(p.attachments.blobPath(a.sha256));
+    attached.push(a.id);
+  }
+  const say = (p: (typeof sides)[0]['p'], id: string, folder: string) => {
+    fs.mkdirSync(path.join(p.data, 'transcripts'), { recursive: true });
+    fs.writeFileSync(path.join(p.data, 'transcripts', `${id}.jsonl`), `${JSON.stringify({ text: `/api/image?path=%2Fx%2Freview%2F${folder}%2Ff.png and the picture ${folder}-alone.png` })}\n`);
+  };
+  const open = ['active', 'blocked', 'stalled'];
+  // Stopped, and not finished: a turn cut off (its mark is gone since the link dropped), or on no request and never said it is done.
+  const unfinished = ['cut', 'none', 'failed'];
+  // Finished: every request of it is closed, it said DONE, or a person stopped it.
+  const over = ['over', 'done', 'told'];
+  for (const { p, n, w } of sides) {
+    p.use.work = open.map((s, i) => p.request(`w${w}${i}`, s, 200, { sessionIds: [`${n}-${s}`], text: `see review/${n}-${s}-named/f.png` }));
+    p.use.work.push(p.request(`w${w}8`, 'merged', 200, { sessionIds: [`${n}-over`, `${n}-cut`] }));
+    if (n === 'm') p.use.work.push(p.request('w17', 'blocked', 200, { sessionIds: ['both'], text: `needs ${attached.join(' and ')}` }));
+    p.use.reports = [
+      { id: `r${w}1`, workId: `w${w}0`, updatedAt: ago(200) },
+      { id: `r${w}2`, workId: `w${w}8`, updatedAt: ago(200) },
+    ];
+    p.use.sessions = [
+      p.worker(`${n}-active`, 200, { status: 'stopped' }),
+      p.worker(`${n}-blocked`, 200, { status: 'error' }),
+      p.worker(`${n}-stalled`, 200, { status: 'stopped', stoppedOnPurpose: true }),
+      p.worker(`${n}-cut`, 200, { status: 'stopped', cutOffSince: ago(200), lastResultAt: ago(201) }),
+      p.worker(`${n}-none`, 200, { status: 'stopped' }),
+      p.worker(`${n}-failed`, 200, { status: 'error' }),
+      p.worker(`${n}-over`, 200, { status: 'stopped' }),
+      p.worker(`${n}-done`, 200, { status: 'stopped', saidDone: true }),
+      p.worker(`${n}-told`, 200, { status: 'stopped', stoppedOnPurpose: true }),
+      p.worker('both', 200, { status: 'stopped', stoppedOnPurpose: true }), // both portals know it; its open request is in main only
+    ];
+    for (const s of [...open, ...unfinished, ...over]) say(p, `${n}-${s}`, `${n}-${s}-shown`);
+    say(p, 'both', `both-${n}-shown`);
+  }
+  // Every file is in both portals: what one side's worker or request points at must stay on the other side too.
+  for (const { p } of sides) {
+    kept.push(p.put('data/uploads/both/a.png', 200));
+    for (const { n, w } of sides) {
+      for (const s of [...open, ...unfinished, ...over]) {
+        const to = over.includes(s) ? free : kept;
+        to.push(p.put(`data/uploads/${n}-${s}/a.png`, 200), p.put(`review/${n}-${s}-shown/f.png`, 200), p.put(`review/loose-${n}-${s}/${n}-${s}-shown-alone.png`, 200));
+      }
+      kept.push(p.put(`review/both-${n}-shown/f.png`, 200), p.put(`review/loose-both-${n}/both-${n}-shown-alone.png`, 200));
+      for (const s of open) kept.push(p.put(`review/${n}-${s}-named/f.png`, 200));
+      for (let i = 0; i < 3; i++) kept.push(p.put(`review/w${w}${i}-x/a.png`, 200));
+      kept.push(p.put(`data/reports/r${w}1/media/pic.png`, 200));
+      // A finished report only the other portal has: this one counts its copy from the day it first missed the report.
+      (p === sides[w - 1].p ? free : kept).push(p.put(`data/reports/r${w}2/media/pic.png`, 200));
+    }
+  }
+  const call = async (body: unknown) => {
+    const bad = await ff.files.take(body);
+    return bad ? { status: 400, body: JSON.stringify({ error: bad }) } : { status: 200, body: JSON.stringify((await ff.files.word()) ?? {}) };
+  };
+  const hours = async (n: number) => {
+    for (let i = 0; i < n; i++) {
+      for (const { p } of sides) await p.files.refresh();
+      await swapWords(main.files, call);
+      for (const { p } of sides) {
+        await p.files.list();
+        await p.files.batch();
+      }
+    }
+  };
+  await hours(1);
+  assert.deepEqual([...main.deleted(), ...ff.deleted()], [], 'neither has read its own transcripts of the other’s workers yet');
+  await hours(3);
+  assert.deepEqual(kept.filter((f) => !fs.existsSync(f)), []);
+  assert.deepEqual(free.filter((f) => fs.existsSync(f)), [], 'deleting was on: what only finished workers showed is gone');
+
+  // All of it ends now. 29 days on everything is still there; 31 days on it goes, in both: neither holds a worker for the other for good.
+  for (const { p } of sides) {
+    for (const w of p.use.work as { status: string; updatedAt: string }[]) Object.assign(w, { status: 'merged', updatedAt: ago(0) });
+    for (const s of p.use.sessions) Object.assign(s, { saidDone: true, cutOffSince: undefined });
+    p.clock.now = NOW + 29 * DAY;
+  }
+  await hours(3);
+  assert.deepEqual(kept.filter((f) => !fs.existsSync(f)), []);
+  for (const { p } of sides) p.clock.now = NOW + 61 * DAY;
+  await hours(3);
+  assert.deepEqual(kept.filter((f) => fs.existsSync(f)), []);
+});
+
+test('w11647: a packed game player and an attachment in use right now are not this rule’s', async (t) => {
+  const p = portal(t, { retention: { delete: true } });
+  p.clock.now = NOW - 90 * DAY;
+  const player = await p.upload(`player-${'b'.repeat(40)}-win.tar.gz`, randomBytes(60));
+  p.clock.now = NOW;
+  const at = new Date(NOW - 90 * DAY);
+  fs.utimesSync(p.attachments.blobPath(player.sha256), at, at);
+  const l = await p.files.list();
+  assert.deepEqual([l.due.length, l.places.attachments.inUse.files], [0, 1]);
+});
+
+test('w11647: the project portal answers POST /internal/large-files, and nothing else on that path', async () => {
+  const sent: { status: number; body: unknown }[] = [];
+  let read: number | undefined;
+  const deps: CellInternalDeps = {
+    project: 'final-factory',
+    writePeople: () => ({ removed: [], changed: false }),
+    closeUser: () => undefined,
+    applySettings: () => undefined,
+    readJson: async (_req: unknown, max?: number) => ((read = max), { words: ['a'] }),
+    send: (_res, status, body) => void sent.push({ status, body }),
+    largeFiles: { maxBytes: 7, answer: async (body) => ({ status: 200, body: { got: body } }) },
+  };
+  const call = (d: CellInternalDeps, method: string) => cellInternal(d, { method } as never, {} as never, '/internal/large-files');
+  await call(deps, 'POST');
+  await call(deps, 'GET');
+  await call({ ...deps, largeFiles: undefined }, 'POST');
+  assert.equal(read, 7);
+  assert.deepEqual(sent.map((s) => s.status), [200, 404, 404]);
+  assert.deepEqual(sent[0].body, { got: { words: ['a'] } });
+});
+
+const ON: Cfg = { retention: { delete: true } };
+
+test('w11647: an open request keeps the review folders its workers published to, and a picture any text names alone', async (t) => {
+  const p = portal(t, ON);
+  p.put('review/look-a/1.png', 60);
+  p.put('review/look-b/before.png', 60);
+  p.put('review/look-c/other.png', 60);
+  p.use.work = [p.request('w5', 'active', 60, { reviewTopics: ['Look-A'], note: 'compare with before.png' })];
+  assert.deepEqual(names(await p.files.list()), ['other.png']);
+});
+
+test('w11647: a use that starts during a batch keeps its file', async (t) => {
+  const p = portal(t, ON);
+  const [first, second] = [p.put('review/x/1.png', 61), p.put('review/x/2.png', 60)];
+  await p.files.list();
+  let reads = 0;
+  const work = p.request('w5', 'active', 0, { note: 'x/2.png' });
+  // The request is filed once the first file has gone.
+  Object.defineProperty(p.use, 'work', { get: () => (reads++, fs.existsSync(first) ? [] : [work]) });
+  const b = await p.files.batch();
+  assert.deepEqual([fs.existsSync(first), fs.existsSync(second), b!.files, b!.skipped], [false, true, 1, 1]);
+  assert.ok(reads >= 3, 'before each file');
+});
+
+test('w11647: what a worker showed counts to its end, also when it ended before the first list or while the portal was down', async (t) => {
+  const p = portal(t, ON);
+  const say = (id: string, text: string) => p.put(`data/transcripts/${id}.jsonl`, 0, Buffer.from(JSON.stringify({ text })));
+  p.put('review/x/late.png', 60);
+  p.put('review/x/early.png', 60);
+  p.put('review/x/down.png', 60);
+  say('s1', 'x/late.png');
+  say('s2', 'x/early.png');
+  p.use.sessions = [p.worker('s1', 10), p.worker('s2', 45)];
+  assert.deepEqual(names(await p.files.list()).sort(), ['down.png', 'early.png']);
+  say('s3', 'x/down.png');
+  p.use.sessions.push(p.worker('s3', 2));
+  assert.deepEqual(names(await p.make().list()), ['early.png'], 'a worker that came and went between two starts');
+  p.clock.now += 25 * DAY;
+  assert.deepEqual(names(await p.make().list()).sort(), ['early.png', 'late.png'], '30 days after its end');
+});
+
+test('w11647: a finished worker whose transcript cannot be read keeps everything', async (t) => {
+  const p = portal(t, ON);
+  const f = p.put('review/x/1.png', 60);
+  p.use.sessions = [p.worker('s1', 3)];
+  fs.mkdirSync(path.join(p.data, 'transcripts', 's1.jsonl'), { recursive: true });
+  const l = await p.files.list();
+  assert.ok(l.unread.some((u) => /transcript of s1/.test(u)));
+  await p.files.batch();
+  assert.ok(fs.existsSync(f));
+});
+
+test('w11647: the hour’s cap holds across a restart', async (t) => {
+  const p = portal(t, { retention: { delete: true, batchFiles: 2 } });
+  for (let i = 0; i < 6; i++) p.put(`review/x/${i}.png`, 60 + i);
+  await p.files.list();
+  assert.equal((await p.files.batch())!.files, 2);
+  assert.equal((await p.make().batch())!.files, 0, 'the same hour');
+  p.clock.now += 3_600_000;
+  assert.equal((await p.make().batch())!.files, 2);
+});
+
+test('w11647: a removal the log cannot take is in the portal’s log, and is the last one', async (t) => {
+  const p = portal(t, ON);
+  const [a, b] = [p.put('review/x/1.png', 61), p.put('review/x/2.png', 60)];
+  await p.files.list();
+  const append = fs.promises.appendFile;
+  t.after(() => void (fs.promises.appendFile = append));
+  fs.promises.appendFile = () => Promise.reject(new Error('ENOSPC'));
+  const r = await p.files.batch();
+  assert.deepEqual([fs.existsSync(a), fs.existsSync(b), r!.files, r!.failed], [false, true, 1, 0]);
+  assert.ok(p.lines.some((l) => /removed \{.*1\.png.*ENOSPC/.test(l)));
+});
+
+test('w11647: the other portal lost its memory of uses: every file counts from then', async (t) => {
+  const [hub, cell] = [portal(t, ON, 'the cell'), portal(t, ON, 'the hub')];
+  hub.put('review/x/1.png', 60);
+  fs.mkdirSync(path.join(cell.data, 'large-files'), { recursive: true });
+  fs.writeFileSync(path.join(cell.data, 'large-files', 'in-use.json'), 'damaged');
+  await cell.files.refresh();
+  assert.equal(await hub.files.take(await cell.files.word()), undefined);
+  assert.deepEqual(names(await hub.files.list()), []);
+});
+
+test('w11647: a stopped worker is judged by every request it was on: one it was moved off, one the ledger has forgotten', async (t) => {
+  const p = portal(t, { retention: { delete: true } });
+  const ago = (days: number) => new Date(NOW - days * DAY).toISOString();
+  p.use.work = [
+    ...['active', 'blocked', 'stalled'].map((s, i) => p.request(`w5${i}`, s, 200, { movedOff: { [`moved-${s}`]: ago(200) } })),
+    p.request('w53', 'merged', 200, { movedOff: { 'moved-merged': ago(200) } }),
+    p.request('w54', 'merged', 200),
+  ];
+  const stop = { status: 'stopped' };
+  p.use.sessions = [
+    ...['active', 'blocked', 'stalled'].map((s) => p.worker(`moved-${s}`, 200, { ...stop, stoppedOnPurpose: true })),
+    p.worker('moved-merged', 200, stop),
+    p.worker('closed', 200, { ...stop, requestsClosedAt: ago(40) }),
+    p.worker('closed-lately', 200, { ...stop, requestsClosedAt: ago(10) }),
+    p.worker('forgotten', 200, { ...stop, title: 'w12: an old thing' }), // the ledger is past w12 and forgets closed ones only
+    p.worker('newer', 200, { ...stop, title: 'w99: not here yet' }),
+    p.worker('unknown', 200, { ...stop, title: 'help with w12' }),
+  ];
+  const at = Object.fromEntries((p.use.sessions as { id: string }[]).map(({ id }) => [id, p.put(`data/uploads/${id}/a.png`, 200)]));
+  await p.files.list();
+  await p.files.batch();
+  assert.deepEqual(Object.keys(at).filter((id) => !fs.existsSync(at[id])).sort(), ['closed', 'forgotten', 'moved-merged']);
+});
+
+test('w11647: a worker both portals know runs again: nothing goes until the other has read its own transcript of it', async (t) => {
+  const main = portal(t, { retention: { delete: true } }, 'the Final Factory portal');
+  const ff = portal(t, { retention: { delete: true } }, 'the main portal');
+  const idle = main.worker('both', 200, { status: 'stopped', saidDone: { at: '', on: [] } });
+  main.use.sessions = [idle];
+  ff.use.sessions = [{ ...idle }];
+  fs.mkdirSync(path.join(ff.data, 'transcripts'));
+  fs.writeFileSync(path.join(ff.data, 'transcripts', 'both.jsonl'), `${JSON.stringify({ text: '/api/image?path=%2Fx%2Freview%2Fin-ff%2Ff.png' })}\n`);
+  const call = async (body: unknown) => {
+    const bad = await ff.files.take(body);
+    return bad ? { status: 400, body: JSON.stringify({ error: bad }) } : { status: 200, body: JSON.stringify((await ff.files.word()) ?? {}) };
+  };
+  const hour = async () => {
+    for (const p of [main, ff]) p.clock.now += 3_600_000;
+    for (const p of [ff, main]) await p.files.refresh();
+    await swapWords(main.files, call);
+  };
+  await hour();
+  await hour();
+  await hour();
+  const named = main.put('review/in-ff/f.png', 200);
+  const other = main.put('review/topic/g.png', 200);
+  main.use.sessions = [{ ...idle, status: 'running', saidDone: undefined }];
+  await hour();
+  main.files = main.make(); // a restart forgets nothing of this
+  assert.match((await main.files.list()).unread.join(), /has not yet read its own transcripts/);
+  await main.files.batch();
+  assert.ok(fs.existsSync(named) && fs.existsSync(other));
+  await hour();
+  await hour();
+  await main.files.list();
+  await main.files.batch();
+  assert.deepEqual([fs.existsSync(named), fs.existsSync(other)], [true, false]);
+});

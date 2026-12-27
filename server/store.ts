@@ -349,6 +349,9 @@ const BUF_NEXT_ARR_ITEM = Buffer.from(',\n    ', 'utf8');
 const BUF_CLOSE_ARR = Buffer.from('\n  ]', 'utf8');
 const BUF_EMPTY_ARR = Buffer.from('[]', 'utf8');
 
+/** A line of a computer kept under another number than it was sent with, `sentAs` (w11647, takeRemote). */
+type Sent = TranscriptEvent & { sentAs?: number };
+
 /**
  * The durable record: sandboxes and session metadata in one JSON file (rewritten whole), transcripts as one
  * append-only JSONL per session. No database, so no native modules to build on the Windows host. The JSON files are
@@ -694,7 +697,17 @@ export class Store {
 
   /** Forget work items (pruning closed ones); no event: pages drop them at their next state. */
   dropWork(ids: string[]) {
-    for (const id of ids) this.work.delete(id);
+    for (const id of ids) {
+      const w = this.work.get(id);
+      // Its workers' files count their days from this (w11647, server/inUse.ts): without it they would be on no request, unknown.
+      for (const sid of w ? [...w.sessionIds, ...Object.keys(w.movedOff ?? {})] : []) {
+        const s = this.sessions.get(sid);
+        if (!s || (s.requestsClosedAt ?? '') >= w!.updatedAt) continue;
+        s.requestsClosedAt = w!.updatedAt;
+        this.putSession(s);
+      }
+      this.work.delete(id);
+    }
     if (ids.length) this.workRev++;
     if (ids.length) this.saveWork();
   }
@@ -732,6 +745,71 @@ export class Store {
     emit({ type: 'transcript', sessionId, event: e });
     this.noteActivity(sessionId, e);
     this.observe(sessionId, e);
+  }
+
+  /**
+   * w11647: an event a computer sent. One whose seq is on file is that event again (sent once more after a link died), or another one:
+   * the portal wrote a line of its own while the link was down. That one is kept under the next free seq, never dropped.
+   */
+  appendRemote(sessionId: string, e: TranscriptEvent) {
+    if (!this.again.has(sessionId) && e.seq > this.lastSeq(sessionId)) return this.appendFull(sessionId, e);
+    this.laterRemote(sessionId, { e });
+  }
+
+  /** An amend a computer sent, after the events of that session that are still being looked up. */
+  amendRemote(sessionId: string, seq: number, patch: Partial<TranscriptEvent>) {
+    if (this.again.has(sessionId)) return this.laterRemote(sessionId, { seq, patch });
+    this.amend(sessionId, seq, patch, { sent: true });
+  }
+
+  private readonly again = new Map<string, { e?: TranscriptEvent; seq?: number; patch?: Partial<TranscriptEvent> }[]>();
+  private readonly againRun = new Map<string, Promise<void>>();
+  /** Sessions that lost a line or a change to a disk that refused it: never confirmed to a computer. */
+  private readonly lostText = new Set<string>();
+
+  private laterRemote(sessionId: string, m: { e?: TranscriptEvent; seq?: number; patch?: Partial<TranscriptEvent> }) {
+    const waiting = this.again.get(sessionId);
+    if (waiting) return void waiting.push(m);
+    this.again.set(sessionId, [m]);
+    this.againRun.set(
+      sessionId,
+      // those that came with it are looked up together
+      new Promise<void>((r) => setImmediate(r))
+        .then(() => fileWrites.landed(this.transcriptPath(sessionId)))
+        .then(() => this.takeRemote(sessionId))
+        .catch((err: Error) => {
+          this.lostText.add(sessionId);
+          console.error(`store: lines of ${sessionId} sent again were not compared: ${err.message}`);
+        })
+        .finally(() => {
+          this.again.delete(sessionId);
+          this.againRun.delete(sessionId);
+        }),
+    );
+  }
+
+  /** A line kept under another number carries the computer's own (`sentAs`): that, its time and its kind say which line it is. */
+  private takeRemote(sessionId: string) {
+    const all = this.again.get(sessionId)!;
+    const first = all.reduce((n, m) => (m.e ? Math.min(n, m.e.seq) : n), Infinity);
+    const last = this.lastSeq(sessionId);
+    // A line is never kept under a lower number than it was sent with, so none before `first` can be one of these.
+    const have: Sent[] = first <= last ? this.readTranscript(sessionId, last - first + 1) : [];
+    // Its text may have been changed since (an amend, a hidden token), its time and kind never are.
+    const key = (seq: number, e: TranscriptEvent) => `${seq} ${e.t} ${e.kind}`;
+    const known = new Set(have.map((h) => key(h.sentAs ?? h.seq, h)));
+    for (const m of all) {
+      if (!m.e) {
+        this.amend(sessionId, m.seq!, m.patch!, { sent: true });
+        continue;
+      }
+      const e = m.e;
+      const k = key(e.seq, e);
+      if (known.has(k)) continue;
+      known.add(k);
+      const end = this.lastSeq(sessionId);
+      this.appendFull(sessionId, e.seq > end ? e : ({ ...e, seq: end + 1, sentAs: e.seq } as Sent));
+    }
   }
 
   /** Told of every event written to a transcript, whether the session runs here or on a machine (the spend record, w859). */
@@ -972,8 +1050,11 @@ export class Store {
     return full;
   }
 
-  /** Rewrite one already-persisted event (used to record a permission decision). */
-  amend(sessionId: string, seq: number, patch: Partial<TranscriptEvent>, again = false) {
+  /** Changes that wait for lines on their way (amend). */
+  private readonly amending = new Map<string, Promise<void>>();
+
+  /** Rewrite one already-persisted event (used to record a permission decision). `sent`: `seq` is the number its computer gave it. */
+  amend(sessionId: string, seq: number, patch: Partial<TranscriptEvent>, how: { again?: boolean; sent?: boolean } = {}) {
     const f = this.transcriptPath(sessionId);
     const p = fileWrites.pending(f);
     const disk = p?.whole === undefined ? this.textOnDisk(f) : undefined;
@@ -981,15 +1062,25 @@ export class Store {
     // w11167: this writes the file whole, so what was read must be all of it. Only lines on their way, and not the session's first:
     // what is on disk could not be read just now.
     if (p && p.whole === undefined && disk === undefined && all.length && all[0].seq !== 1) {
-      if (again) console.error(`store: a change in ${sessionId} was not saved: its transcript could not be read`);
-      else void fileWrites.landed(f).then(() => this.amend(sessionId, seq, patch, true));
+      if (how.again) {
+        this.lostText.add(sessionId);
+        console.error(`store: a change in ${sessionId} was not saved: its transcript could not be read`);
+      } else {
+        const later = fileWrites.landed(f).then(() => this.amend(sessionId, seq, patch, { ...how, again: true }));
+        this.amending.set(sessionId, later);
+        void later.finally(() => this.amending.get(sessionId) === later && this.amending.delete(sessionId));
+      }
       return;
     }
-    const i = all.findIndex((e) => e.seq === seq);
+    const moved = how.sent ? all.findLastIndex((e: Sent) => e.sentAs === seq) : -1;
+    const i = moved >= 0 ? moved : all.findIndex((e) => e.seq === seq);
     if (i < 0) return;
     all[i] = redactValue({ ...all[i], ...patch } as TranscriptEvent);
     this.transcriptRewrites++;
-    fileWrites.rewrite(f, all.map((e) => JSON.stringify(e)).join('\n') + '\n').catch((e: Error) => console.error(`store: a change in ${sessionId} was not saved: ${e.message}`));
+    fileWrites.rewrite(f, all.map((e) => JSON.stringify(e)).join('\n') + '\n').catch((e: Error) => {
+      this.lostText.add(sessionId);
+      console.error(`store: a change in ${sessionId} was not saved: ${e.message}`);
+    });
     emit({ type: 'transcript', sessionId, event: all[i] });
   }
 
@@ -1244,7 +1335,17 @@ export class Store {
    * read here adds it (fileWrites.pending).
    */
   private appendLine(sessionId: string, line: string) {
-    fileWrites.appendLines(this.transcriptPath(sessionId), line + '\n').catch((e: Error) => console.error(`store: a line of ${sessionId} was not saved: ${e.message}`));
+    fileWrites.appendLines(this.transcriptPath(sessionId), line + '\n').catch((e: Error) => {
+      this.lostText.add(sessionId);
+      console.error(`store: a line of ${sessionId} was not saved: ${e.message}`);
+    });
+  }
+
+  /** w11647: whether every line its transcript got so far is on disk: false while the disk refuses one, and once it lost one. */
+  async transcriptSaved(sessionId: string): Promise<boolean> {
+    await this.againRun.get(sessionId);
+    await this.amending.get(sessionId);
+    return (await fileWrites.saved(this.transcriptPath(sessionId))) && !this.lostText.has(sessionId);
   }
 
   deleteTranscript(sessionId: string) {

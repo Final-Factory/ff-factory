@@ -82,6 +82,11 @@ function makePortal(t: { after: (fn: () => void | Promise<void>) => void }) {
     agents.close();
     sessions.stopAll();
     await new Promise((r) => setTimeout(r, 60));
+    // A background save of the store may still be writing into dir: wait for it, or the rm meets a file made mid-way
+    // (ENOTEMPTY on Linux CI, w11662).
+    await store.saved();
+    store.flush();
+    await store.saved();
     fs.rmSync(dir, { recursive: true, force: true });
   });
   return { dir, cfg, store, sessions, machines, agents, o };

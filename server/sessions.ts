@@ -2493,6 +2493,11 @@ export class SessionManager {
     return q.uuid;
   }
 
+  /** w11668: a message to it waits because its computer refused the start, and goes by itself ("do not resume" ones do not). */
+  startWaits(id: string): boolean {
+    return !this.sessions.get(id)?.info.noResume && this.queue.some((q) => q.id === id && !!q.refusedAt);
+  }
+
   private clearCapRefused() {
     for (const q of this.queue) delete q.capRefusedAt;
   }
@@ -3075,11 +3080,11 @@ export class SessionManager {
     s.dispose?.(by);
     this.sessions.delete(id);
     this.store.removeSession(id);
-    // The transcript outlives its session while its request's spend is being looked at (w859): the data guard deletes it then.
+    // The transcript outlives its session (w859), with no time limit (w11647) unless dataGuard.deleteChats is true.
     if (!this.keepTranscript?.(id)) this.store.deleteTranscript(id);
   }
 
-  /** Whether a removed session's transcript must stay for now (its request closed less than the retention ago): wired by index.ts. */
+  /** Whether a removed session's transcript stays: always, unless this portal deletes chats (dataGuard.deleteChats, w11647). Wired by index.ts. */
   keepTranscript?: (sessionId: string) => boolean;
 
   /**

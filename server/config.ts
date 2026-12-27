@@ -3,6 +3,7 @@ import type { LightFolderCapConfig } from './lightCap.ts';
 import type { CheckoutPinConfig } from './checkoutPin.ts';
 import type { PortalSshConfig } from './machineSsh.ts';
 import type { AttachmentConfig } from './attachments.ts';
+import type { RetentionConfig } from './retention.ts';
 import type { ReviewConfig } from './review.ts';
 import type { DevRequestsConfig } from './devRequests.ts';
 import type { CellModeConfig } from './cellIdentity.ts';
@@ -791,10 +792,10 @@ export interface Config {
   /** Where state.json and transcripts live. */
   dataDir: string;
   /**
-   * The data folder's disk guard (w859, server/dataGuard.ts, docs/spend.md "Data guard"): transcripts are kept `retainDays`
-   * (default 7) after the last request they served closed; from `gzipAtUsedPercent` (50) of the disk used, idle ones are
+   * The data folder's disk guard (w859, server/dataGuard.ts, docs/spend.md "Data guard"): transcripts are kept with no time
+   * limit (w11647); with `deleteChats` true, `retainDays` (default 7) after the last request they served closed; from `gzipAtUsedPercent` (50) of the disk used, idle ones are
    * compressed, from `pruneAtUsedPercent` (75) those past their retention are deleted, and from `alertAtUsedPercent` (90)
-   * it says so when it cannot get below. `gzipIdleHours` (24), `everyMinutes` (60). `deleteChats` false: it deletes nothing (w11603);
+   * it says so when it cannot get below. `gzipIdleHours` (24), `everyMinutes` (60). `deleteChats` false (the default): it deletes nothing;
    * `movePauseDays` (14, 0: no pause): nor for that long after a project's move to its own portal. set_app_config sets
    * retainDays, pruneAtUsedPercent, deleteChats and movePauseDays from the next pass on; the others in config.json.
    */
@@ -867,10 +868,16 @@ export interface Config {
   /** Folders (relative to a sandbox or a machine's clone; `*` = any one folder) the Screenshots gallery lists. See server/images.ts. */
   screenshotDirs?: string[];
   /**
-   * Files people attach to chat messages (docs/attachments.md): the largest one in MB (default 200) and how many days
-   * one nobody sent on is kept (default 30). Settable with set_app_config.
+   * Files people attach to chat messages (docs/attachments.md): the largest one in MB (default 200) and, as this portal's own value
+   * in place of `retention.days`, how many days an unused one is kept. Settable with set_app_config.
    */
   attachments?: Partial<AttachmentConfig>;
+  /**
+   * w11647 (docs/retention.md): large files nothing uses go after `days` (30), at most `batchMB` (250) and `batchFiles` (200) an hour,
+   * oldest first. `delete` is false until a person switches it on: the rule then only lists what would go. Setting it false stops a
+   * running batch at the next file. All settable with set_app_config, live.
+   */
+  retention?: RetentionConfig;
   /**
    * Review media workers publish with publish_review (docs/review.md): `root` (default `<sandboxRoot>/_review`), and the
    * caps `maxFileMB` (200), `maxCallMB` (500), `maxFiles` (40).
@@ -1292,10 +1299,10 @@ export interface CleanupPolicy {
   /** The game's PlaytestSessions (playtest screenshots and recordings) go once untouched this many days. */
   playtestDays: number;
   /**
-   * The portal's own host only (w2268, server/mediaRetention.ts): the pictures and videos of conversations idle this many
-   * days go from data/uploads and the review folder; the transcript text stays. 0: never.
+   * This portal's own days for pictures, videos and recordings, in place of `retention.days` (w11647, server/retention.ts). 0: never.
+   * No default: a portal without it follows the one rule.
    */
-  mediaDays: number;
+  mediaDays?: number;
   /** Claude Code's task output folders (<temp>/claude/<project>/<session>) go once untouched this many days. */
   claudeTempDays: number;
   /** A GitHub Actions runner's job folders (_work in the actions-runner folders) go once untouched this many days. */
@@ -1323,7 +1330,6 @@ export const DEFAULT_CLEANUP: CleanupPolicy = {
   tempAnyOlderThanDays: 7,
   buildsOlderThanDays: 7,
   playtestDays: 14,
-  mediaDays: 14,
   claudeTempDays: 3,
   runnerWorkDays: 14,
   libraryReportDays: 30,
