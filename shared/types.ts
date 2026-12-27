@@ -1,6 +1,7 @@
 // The wire contract between the server and the web UI. Both sides import this file; keep it
 // free of runtime code other than constants so the browser bundle and Node's type stripping
 // can both load it.
+import type { HeldNotice } from './heldNotices.ts';
 import type { TurnUsage } from './spend.ts';
 import type { GithubPermissionId } from './githubRequirements.ts';
 import type { SteamClient } from './steam.ts';
@@ -348,6 +349,11 @@ export interface SessionInfo {
     /** w11674: the hub signed only when they were written, not that it was the turn that routed them: no hold rests on them. */
     earlier?: boolean;
   }[];
+  /**
+   * w11698: notices this sleeping worker can do nothing about yet, oldest first (SessionManager.holdNotice). They go above the
+   * next message that wakes it, in one block, and are then cleared. Saved with the session, so a portal restart keeps them.
+   */
+  heldNotices?: HeldNotice[];
   /** w9224: how many older displayDigest lines were dropped after hitting MAX_DISPLAY_DIGEST. */
   displayDigestOmitted?: number;
   /**

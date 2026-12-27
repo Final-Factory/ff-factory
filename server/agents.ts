@@ -4255,7 +4255,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const c = peers.shift();
       if (!c || this.closed) return;
       try {
-        this.orchestrators.tellPrConflict(c.id!, { mark: `ffu files shared with ${w.id} (w5197)`, text: peerFilesNote(w.id, c.files) });
+        this.orchestrators.tellPrConflict(c.id!, { mark: `ffu files shared with ${w.id} (w5197)`, text: peerFilesNote(w.id, c.files), canWait: true });
       } catch (e) {
         console.warn(`ffu overlap check: ${c.id} not told of ${w.id}: ${(e as Error).message}`);
       }
@@ -4331,7 +4331,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // The machine's daemon fetches the files into the place's Inbox before the prompt goes on (docs/attachments.md).
     // A daemon that is outdated or offline (w496): the brief waits in the send queue and goes first once it can,
     // never replaced by a later message. Until then it was written to the transcript only, and lost.
-    this.sessions.send(s.info.id, req.prompt, req.from, undefined, { requestedBy: req.requestedBy, attachments: files, hold: true });
+    // w11698: a session that replaces another gets the notices held for that one above its first message.
+    const uncarry = req.workId ? this.orchestrators.carryHeld(req.workId, s.info.id) : undefined;
+    try {
+      this.sessions.send(s.info.id, req.prompt, req.from, undefined, { requestedBy: req.requestedBy, attachments: files, hold: true });
+    } catch (e) {
+      uncarry?.();
+      throw e;
+    }
+    if (s.info.status === 'error') uncarry?.();
     return s;
   }
 
