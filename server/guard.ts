@@ -40,7 +40,7 @@ import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import type { CrashHoldMark } from '../shared/types.ts';
 import { ownerOnlyWhy } from './githubAuthority.ts';
-import { FROM_INPUT, shellSteps, startedSteps, type ShellStep } from './shellSteps.ts';
+import { FolderTrail, FROM_INPUT, goesBack, shellSteps, startedSteps, type ShellStep } from './shellSteps.ts';
 import { TEXT_FLAG, powershellDir, powershellEnv, powershellReadable, powershellWithoutText, type ShellEnv } from './powershellPaths.ts';
 
 /**
@@ -2024,9 +2024,9 @@ function githubApiPath(w: string): string | undefined {
  * the API to a repo it cannot name (`repositories/<id>`, GraphQL by node id), and call the REST API's writes by hand.
  * Reads stay open. Still a seatbelt: docs/github-authority.md, "What this does not stop".
  * With `steps` (w11665, server/shellSteps.ts) it judges those instead of the text's pieces; the rules on the whole text
- * have run by then.
+ * have run by then. `follow` (w11721): and goes back to the folders the shell was in before.
  */
-function ownerOnlyStrict(command: string, ctx: ShellContext, steps?: readonly ShellStep[]): string | undefined {
+function ownerOnlyStrict(command: string, ctx: ShellContext, steps?: readonly ShellStep[], follow = false): string | undefined {
   const only = ctx.ownerOnly!.map(repoKey);
   const ps = ctx.shell === 'PowerShell';
   const blank = ps ? powershellWithoutText : withoutTextArgs;
@@ -2035,7 +2035,8 @@ function ownerOnlyStrict(command: string, ctx: ShellContext, steps?: readonly Sh
   let env: ShellEnv = ps ? powershellEnv(command, ctx.env) : { ...ctx.env };
   let dir = ctx.cwd;
   let lost: string | undefined;
-  const scopes: { dir?: string; lost?: string; env: ShellEnv }[] = [];
+  const scopes: { dir?: string; lost?: string; env: ShellEnv; trail?: FolderTrail }[] = [];
+  let trail = follow ? new FolderTrail(ctx?.shell === 'PowerShell') : undefined;
   const refuse = (what: string) =>
     `${what} is refused for this worker (w8934): it could change where a push or a write goes, or reach FF Factory's own repository, which only a worker every one of whose people is an owner of Final Factory changes. Say so in your report: an owner of Final Factory files it, or takes the request over.`;
   // GraphQL is judged on the command as written (its query is quoted text the strict pass takes apart): a mutation, or a
@@ -2049,12 +2050,13 @@ function ownerOnlyStrict(command: string, ctx: ShellContext, steps?: readonly Sh
     const step = typeof piece === 'string' ? undefined : piece;
     if (step?.data) continue;
     if (step?.scope === 'open') {
-      scopes.push({ dir, lost, env });
+      scopes.push({ dir, lost, env, trail });
       env = { ...env };
+      trail = trail?.copy();
       continue;
     }
     if (step?.scope === 'close') {
-      ({ dir, lost, env } = scopes.pop()!);
+      ({ dir, lost, env, trail } = scopes.pop()!);
       continue;
     }
     const seg = step?.words ?? (piece as string);
@@ -2069,7 +2071,16 @@ function ownerOnlyStrict(command: string, ctx: ShellContext, steps?: readonly Sh
     const words = strictWords(!lists ? seg : typeof seg === 'string' ? seg.replace(/,/g, ' ') : seg.flatMap((w) => w.split(/[,\s]+/).filter(Boolean)), env);
     const lower = words.map((w) => w.toLowerCase());
     const head = baseWord(lower[0] ?? '');
-    if (['cd', 'pushd', 'chdir', 'set-location', 'sl', 'push-location'].includes(head)) {
+    if (trail) {
+      const at = trail.move(words, { dir, lost }, (p) => {
+        const d = resolveDir(dir, p, env, ps);
+        return { dir: d, lost: d === undefined ? p : undefined };
+      });
+      if (at) {
+        ({ dir, lost } = at);
+        continue;
+      }
+    } else if (['cd', 'pushd', 'chdir', 'set-location', 'sl', 'push-location'].includes(head)) {
       // Past -P/-L and PowerShell's -Path/-LiteralPath.
       const to = words.slice(1).find((w) => !/^-(?:[pl]|path|literalpath)$/i.test(w));
       if (to !== undefined && to !== '.') {
@@ -2668,9 +2679,9 @@ function checkReading(command: string, ctx: ShellContext | undefined, ps: boolea
     if (other) return other;
     const refused = checkShellText(steps ? withDirSpaces(text, ctx?.shell === 'PowerShell') : text, ctx);
     if (refused || !steps) return refused;
-    const again = (read: ShellStep[]): string | undefined => {
+    const again = (read: ShellStep[], follow = false): string | undefined => {
       const before = ctx?.deletes?.splice(0) ?? [];
-      const answer = checkShellText(text, ctx, read);
+      const answer = checkShellText(text, ctx, read, follow);
       if (ctx?.deletes && !ctx.deletes.length) ctx.deletes.push(...before);
       return answer;
     };
@@ -2679,7 +2690,8 @@ function checkReading(command: string, ctx: ShellContext | undefined, ps: boolea
     // w11681: and with what it starts, in the folder it starts it in.
     const started = startedSteps(text, ctx?.shell);
     if (started === 'too deep') return 'A command that starts commands more than 12 deep is refused (w11681): the check does not follow it that far. Run the inner command on its own.';
-    return started && !sameSteps(started, steps) ? again(started) : undefined;
+    // w11721: and back in the folders it returns to.
+    return started && (!sameSteps(started, steps) || goesBack(started)) ? again(started, true) : undefined;
   };
   if (ps) return judge(command);
   // w11653: `H='Accept: ...'; gh api -H "$H" ...` is judged with the value in the variable's place, for the repo guard.
@@ -2695,10 +2707,10 @@ function checkReading(command: string, ctx: ShellContext | undefined, ps: boolea
 }
 
 /** `steps`: the same command word by word (w11665, server/shellSteps.ts), judged instead of its text's pieces. */
-function checkShellText(command: string, ctx?: ShellContext, steps?: readonly ShellStep[]): string | undefined {
+function checkShellText(command: string, ctx?: ShellContext, steps?: readonly ShellStep[], follow = false): string | undefined {
   // w8934: a worker that may not change an owner-only repo is read strictly first (ownerOnlyStrict).
   if (steps) {
-    const strict = ctx?.ownerOnly?.length ? ownerOnlyStrict(command, ctx, steps) : undefined;
+    const strict = ctx?.ownerOnly?.length ? ownerOnlyStrict(command, ctx, steps, follow) : undefined;
     if (strict) return strict;
   } else if (ctx?.ownerOnly?.length && ctx.shell === 'PowerShell') {
     // w11588: PowerShell's by its own rules, twice, and either reading refuses: with backslashes dropped and backticks as
@@ -2718,7 +2730,8 @@ function checkShellText(command: string, ctx?: ShellContext, steps?: readonly Sh
   let lost: string | undefined;
   // The worker's shell variables, plus the plain `NAME=value` assignments seen earlier in this command.
   let env: ShellEnv = { ...ctx?.env };
-  const scopes: { dir?: string; lost?: string; env: ShellEnv }[] = [];
+  const scopes: { dir?: string; lost?: string; env: ShellEnv; trail?: FolderTrail }[] = [];
+  let trail = follow ? new FolderTrail(ctx?.shell === 'PowerShell') : undefined;
   const move = (base: string | undefined, p: string | undefined) => {
     const d = resolveDir(base, p, env, !!steps && ctx?.shell === 'PowerShell');
     lost = d === undefined ? p : undefined;
@@ -2729,12 +2742,13 @@ function checkShellText(command: string, ctx?: ShellContext, steps?: readonly Sh
     const step = typeof piece === 'string' ? undefined : piece;
     if (step?.data) continue;
     if (step?.scope === 'open') {
-      scopes.push({ dir, lost, env });
+      scopes.push({ dir, lost, env, trail });
       env = { ...env };
+      trail = trail?.copy();
       continue;
     }
     if (step?.scope === 'close') {
-      ({ dir, lost, env } = scopes.pop()!);
+      ({ dir, lost, env, trail } = scopes.pop()!);
       continue;
     }
     const seg = step?.words ?? (piece as string);
@@ -2744,7 +2758,13 @@ function checkShellText(command: string, ctx?: ShellContext, steps?: readonly Sh
     const raw = step ? words : words.map((w) => w.replace(/^["']|["']$/g, ''));
     const lower = raw.map((w) => w.toLowerCase());
     // `cd "$(git rev-parse --show-toplevel)"` stays in the same repo (w8934: its remotes are the folder's).
-    if (['cd', 'pushd', 'chdir', 'set-location', 'sl'].includes(lower[0] ?? '') && !(typeof seg === 'string' && TOPLEVEL_CD.test(seg))) dir = move(dir, step ? raw.slice(1).find((w) => !/^-(?:[pl]|path|literalpath)$/i.test(w)) : raw[1]);
+    if (trail) {
+      const at = trail.move(raw, { dir, lost }, (p) => {
+        const d = resolveDir(dir, p, env, ctx?.shell === 'PowerShell');
+        return { dir: d, lost: d === undefined ? p : undefined };
+      });
+      if (at) ({ dir, lost } = at);
+    } else if (['cd', 'pushd', 'chdir', 'set-location', 'sl'].includes(lower[0] ?? '') && !(typeof seg === 'string' && TOPLEVEL_CD.test(seg))) dir = move(dir, step ? raw.slice(1).find((w) => !/^-(?:[pl]|path|literalpath)$/i.test(w)) : raw[1]);
     if (step && !words.length) {
       for (const [k, v] of Object.entries(before)) env[k] = expandVars(v ?? '', env);
     }

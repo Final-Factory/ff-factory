@@ -161,3 +161,48 @@ test('w11681: starts within starts are followed to a limit, and refused past it'
   checkShell(`${'$a = '.repeat(5000)}git status`, ctx);
   assert.deepEqual(refused(['cmd /c start pwsh -c "git status"']), []);
 });
+
+const inBash = (cmds: string[]) => cmds.filter((c) => checkShell(c, { ...ctx, shell: 'Bash' }));
+
+test('w11721: a write is judged in the folder a shell returns to', () => {
+  judgedByRepo([
+    'cd V:/w/@; pushd V:/w/ffu; popd; ff-pr push',
+    'pushd V:/w/@; pushd V:/w/ffu; popd; git push origin HEAD',
+    'Set-Location V:/w/@; Push-Location V:/w/ffu; Pop-Location; ff-pr push',
+    'Set-Location "V:/w/my @"; Push-Location V:/w/ffu; Pop-Location; git push origin HEAD',
+    'cd V:/w/@; Push-Location V:/w/ffu -StackName a; Pop-Location -StackName a; ff-pr push',
+  ]);
+  const back = (r: string) => [`cd V:/w/${r} && pushd V:/w/ffu && popd && git push origin HEAD`, `cd V:/w/${r}; cd V:/w/ffu; cd -; ff-pr push`];
+  assert.deepEqual(inBash(back('ff')), back('ff'));
+  assert.deepEqual(inBash(['cd V:/w/ffu && pushd V:/w/ffu && popd && git push origin HEAD']), []);
+});
+
+test('w11721: a return to a folder that cannot be read refuses a write in it, and only a write', () => {
+  assert.deepEqual(passing(['cd $X; pushd V:/w/ffu; popd; git push origin HEAD', 'cd $X; Push-Location V:/w/ffu; Pop-Location; ff-pr push']), []);
+  assert.deepEqual(refused(['cd $X; pushd V:/w/ffu; popd; git status', 'pushd V:/w/ffu; git log -3; popd; git push origin HEAD', 'pushd V:/w/ff; git status; popd; git status']), []);
+  assert.deepEqual(inBash(['pushd V:/w/ffu && git log -3 && popd && git push origin HEAD', 'pushd V:/w/ff && git log -3 && popd && git status']), []);
+});
+
+test('w11721: text fed to a shell is judged as its commands', () => {
+  judgedByRepo([
+    'echo "cd V:/w/@; ff-pr push" | pwsh',
+    "'git push origin HEAD' | pwsh -WorkingDirectory V:/w/@",
+    "'ff-pr push' | pwsh -NoProfile -wd V:/w/@ -Command -",
+    'echo "cd V:/w/@ && git push origin HEAD" | bash',
+  ]);
+  assert.deepEqual(passing(["@('cd V:/w/ff','ff-pr push') | pwsh"]), []);
+  assert.deepEqual(refused(["@('cd V:/w/ffu','ff-pr push') | pwsh"]), []);
+  const fed = (r: string) => [`printf 'cd V:/w/${r}\\nff-pr push\\n' | bash -s`, `bash <<< "cd V:/w/${r}; ff-pr push"`, `echo "cd V:/w/${r}; ff-pr push" | tee log.txt | bash`];
+  assert.deepEqual(inBash(fed('ff')), fed('ff'));
+  assert.deepEqual(inBash(fed('ffu')), []);
+});
+
+test('w11721: text piped to any other program stays text', () => {
+  const said = 'echo "cd V:/w/ff; ff-pr push"';
+  assert.deepEqual(inBash([`${said} | tee notes.txt`, `${said} | grep push`, `${said} | python3 x.py`, `${said} | bash script.sh`, `${said} || bash`, 'echo "git status" | bash', 'cat notes.txt | bash']), []);
+  assert.deepEqual(refused(["'git status' | pwsh -wd V:/w/ff", 'echo hello | pwsh -File a.ps1']), []);
+});
+
+test('w11721: long chains of returns and pipes are read to the end', () => {
+  for (const c of [`echo "git status" ${'| cat '.repeat(2000)}| bash`, `${'pushd a; '.repeat(500)}${'popd; '.repeat(500)}`, `echo "git status" ${'| bash '.repeat(500)}`]) assert.deepEqual([...inBash([c]), ...refused([c])], []);
+});

@@ -121,6 +121,11 @@ none away. One thing passes that did not: a quoted folder with a space, once ref
 - **With what it starts** (w11681, `startedSteps`), judged beside the two above: the program of `Start-Process`, `Start-Job`,
   `pwsh -WorkingDirectory` or cmd's `start /d`, in the folder it is told to run in, and what PowerShell assigns or returns
   (`$x = cd <folder>` moves the folder). A folder that cannot be read refuses a write in it, and starts more than 12 deep are refused.
+- **Back in an earlier folder, and text fed to a shell** (w11721), in that same reading. `popd`, `Pop-Location` and `cd -` go
+  back to the folder the shell would go back to, and a write there is judged by that folder; when the way back cannot be
+  followed, the folder counts as unreadable. Text a command prints into a shell that reads its commands from its input
+  (`bash`, `pwsh`, also with `-WorkingDirectory`) is judged as commands of that shell. Text piped to any other program stays
+  text, and so does what the guard cannot see: a file's content or a download.
 
 What follows from it:
 
@@ -129,6 +134,8 @@ What follows from it:
 | `gh api` | judged by its own endpoint, `..` resolved, whatever a header, a title or a body mentions | a method-override header counts as a write |
 | A variable outside quotes, or a whole extra word, beside `-R` in a `gh` write | as a flag's value or the pull request's number (`gh pr merge $N -R <repo> --match-head-commit $SHA`) | anywhere else, where it could add a second `-R`: write the flag out. Files to upload to a release and the numbers of `gh issue edit` may be quoted variables |
 | A push whose branches come from its input (`xargs`, `parallel`, a deletion inside `ForEach-Object`) | reading commands fed the same way | the push: name the branches |
+| `pushd` / `popd`, `Push-Location` / `Pop-Location` | between repositories you may write to, and reads anywhere | a write after returning to the owner-only repository or to a folder that cannot be read. The word-by-word reading knows no way back, so a write after a visit to the owner-only repository is refused as before: make it a call of its own |
+| `echo` piped on | into a program that is no shell (`tee`, `grep`, `python3`), or into a shell that is given a script file | into a shell, when the text is a command that is refused when typed |
 | `ff-leftovers end` | your own session, `ff-leftovers list` for any | with another session's `FF_SESSION_ID` |
 | More than 100 folders, remotes or pull requests to look up in one command | split into several commands | the whole command |
 
