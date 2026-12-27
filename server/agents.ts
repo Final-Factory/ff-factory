@@ -59,6 +59,7 @@ import { sweepEnded } from './heavyWork.ts';
 import { findWork, missingWork, unreadWork } from './peerLedger.ts';
 import { openWorkBySession, type SlotTurn, slotLineRank, NO_SLOT_COMING, slotSleepers, slotTurn, slotUnconfirmed, slotWaitsOf, slotsSetAsideElsewhere, type SlotWait } from './ffuSlotWait.ts';
 import { FFU_SLOTS_PARAM, describeFfuSlotClear, ffuSlotsAsked } from '../shared/ffuSlotClear.ts';
+import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
 import type { FfuSlotsReport } from '../shared/types.ts';
 import { inlineReviewMedia, MEDIA_FILE, oldReviewReads, outsideReview, publishedCopy, reviewRootOf } from './reviewMedia.ts';
 import { visualAskCheck } from './visualAsk.ts';
@@ -361,6 +362,12 @@ function settingsKinds(b: Record<string, unknown>): PrefKind[] {
   ];
 }
 
+/**
+ * w11674: what add_machine may change for a request that rests on its person's verified words from All projects: limits and
+ * switches of a computer that is set up already. Never a folder, an address, a protected path, an install or a redeploy.
+ */
+const PORTAL_ASK_IDS = ['id', 'work_id', 'user_asked'];
+const PORTAL_ASK_SETTINGS = ['max_agents_per_sandbox', 'max_unity', 'agent_limit', 'disk_warn_gb', 'disk_critical_gb', 'steady_ffu', 'unity_below_normal'];
 const OWN_WORDS = z
   .string()
   .max(500)
@@ -942,6 +949,8 @@ export class Agents {
     message: string;
     personWords?: string;
     verifiedPersonWords?: boolean;
+    /** w11674: when they wrote personWords, in a message of theirs in that chat (Orchestrators.wroteWordsAt). */
+    wordsWrote?: number;
   }) => Promise<string>;
   /**
    * w10694: message_master, direct messaging from a person's project-cell (or built-in hub project) orchestrator to
@@ -13404,9 +13413,38 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       } else if (w.holdAsk.action === 'hold' ? this.holdAskState(w.holdAsk) !== 'except' : !(drain && drain.at > w.holdAsk.at)) return undefined;
     }
     const n = w.requestedBy.displayName;
+    // w11674: their words from All projects, by the hub's signature, open a computer's settings and nothing else.
+    if (!w.humanAsked && w.portalAsk && tool === 'add_machine') return this.portalAskProblem(w, w.portalAsk, args ?? {});
     // w5896: what would pass, said exactly.
-    if (!w.humanAsked) return `${w.id} was last filed or changed outside a turn of ${n}'s, so ${tool} cannot run for it. What passes: ${n}'s orchestrator changes it with update_work in a turn ${n} started, or with ${n}'s own words that decided it quoted verbatim in update_work's \`words\` (from a message of theirs in the last ${DECISION_WORDS_HOURS} hours, at least ${DECISION_WORDS_MIN} words); else ask them (decide_work ask)`;
+    const fromPortal = !this.cfg.cellMode ? '' : tool === 'add_machine' ? `, or, for a computer's settings, whole sentences of theirs in All projects that name it and that the main portal verified and routed here (route_to_project person_words)` : tool === 'hold_machine' ? '; words from All projects set a hold through update_work `hold`, when routed here in the turn they were written' : `; words from All projects do not count for ${tool}`;
+    if (!w.humanAsked) return `${w.id} was last filed or changed outside a turn of ${n}'s, so ${tool} cannot run for it. What passes: ${n}'s orchestrator changes it with update_work in a turn ${n} started, or with ${n}'s own words that decided it quoted verbatim in update_work's \`words\` (from a message of theirs in their chat with that orchestrator in the last ${DECISION_WORDS_HOURS} hours, one verbatim quote of at least ${DECISION_WORDS_MIN} words${fromPortal}); else ask them (decide_work ask)`;
     if (w.askedFromRecord && DESTRUCTIVE_TOOLS.has(tool)) return `${tool} deletes or removes, so it runs only for a request ${n} asked for in a turn of their own, and ${w.id}'s ask rests on an earlier message of theirs quoted later (w5896). What passes: ${n}'s orchestrator changes it with update_work in a turn ${n} started with a message of their own; else ask them (decide_work ask)`;
+    return undefined;
+  }
+
+  /**
+   * w11674: why add_machine may not run for `w` on its person's verified words from All projects, or undefined when it may:
+   * the settings of PORTAL_ASK_SETTINGS, on a set-up computer those words name, and none that would stop its work.
+   */
+  private portalAskProblem(w: WorkItem, ask: NonNullable<WorkItem['portalAsk']>, args: Record<string, unknown>): string | undefined {
+    const head = `${w.id}'s ask rests on ${ask.by}'s words from All projects of ${ask.at.slice(0, 16).replace('T', ' ')} UTC`;
+    const other = `For anything else ${ask.by} asks in this project's own chat`;
+    if (!isFor(w, ask.userId)) return `${head}, and ${w.id} is no longer theirs`;
+    if (this.orchestrators.now().getTime() - Date.parse(ask.at) > DECISION_WORDS_HOURS * 3_600_000) return `${head}, older than the ${DECISION_WORDS_HOURS} hours they count for: ask them again`;
+    const id = typeof args.id === 'string' ? args.id : '';
+    const m = this.store.machines.get(placeId(id));
+    if (!m?.root) return `${head}, which open add_machine only for a computer with a worker install, and ${id || 'none'} is not one. ${other}`;
+    const said = ask.said.toLowerCase().split(/[^a-z0-9-]+/);
+    if (!said.includes(m.id) && !said.includes((m.name ?? m.id).toLowerCase())) return `${head}, which do not name ${m.name ?? m.id}: "${ask.words}". What passes: their words that name it, routed here with route_to_project and quoted in update_work's \`words\``;
+    const over = Object.keys(args).filter((k) => args[k] !== undefined && !PORTAL_ASK_IDS.includes(k) && !PORTAL_ASK_SETTINGS.includes(k));
+    if (over.length) return `${head}, which open only these add_machine settings: ${PORTAL_ASK_SETTINGS.join(', ')}. Not ${over.join(', ')}. ${other}`;
+    // A disk line over the free space stops its editors and agents, as a hold does; so does allowing no editor at all.
+    const lines = [['disk_warn_gb', m.diskWarnGB ?? DISK_WARN_GB_DEFAULT], ['disk_critical_gb', m.diskCriticalGB ?? DISK_CRITICAL_GB_DEFAULT]] as const;
+    for (const [k, most] of lines) {
+      const v = args[k];
+      if (typeof v === 'number' && v > most) return `${head}, which set ${k} to ${most} at most (a higher line can stop its work). ${other}`;
+    }
+    if (args.max_unity === 0) return `${head}, which do not turn its editors off (max_unity 0). ${other}`;
     return undefined;
   }
 
@@ -13670,7 +13708,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         {
           project: z.string().min(2).max(64).describe("The target project id or name, e.g. \"final-factory\" or \"wingman\" (portal_action GET /api/projects lists your person's projects)."),
           message: z.string().min(1).max(6000).describe('The self-contained instruction or part of the message for that project orchestrator to act on.'),
-          person_words: z.string().max(4000).optional().describe("Optional verbatim excerpt of your person's own words from this chat (important when relaying approvals or exact requirements)."),
+          person_words: z.string().max(4000).optional().describe("Optional: your person's own words from this chat, as ONE verbatim quote of whole sentences of ONE message of theirs (at least 4 words, from the last 72 hours); never two messages joined, never edited. FF Factory checks them; the answer says when they did not verify. A project's gate that needs their words (a machine hold, a computer's settings) takes only verified ones: route once per quote."),
         },
         wrap(async (a) => {
           const c = chat();
@@ -13686,6 +13724,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             message: a.message,
             personWords: a.person_words,
             verifiedPersonWords: a.person_words?.trim() ? o.verifyHumanWords(c.info.id, a.person_words) : false,
+            wordsWrote: c.info.portal && a.person_words?.trim() ? o.wroteWordsAt(c.info.id, a.person_words) : undefined,
           });
         }),
       ),

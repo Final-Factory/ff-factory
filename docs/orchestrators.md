@@ -4673,11 +4673,27 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   says whether the quote was not found or was found but is too old (`missedWords`; it looks 30 days back) (w11623). lothsahn's 2026-11-25
   22:08 "Hold new work on LothDesktop and let the running workers finish" is the case: quoted in `words`, it now
   applies the hold hours later. A relay is never `from` 'human', so a relayed message quoting or claiming the person
-  matches nothing (the attack test in `orchestratorsPeople.test.ts`). The one exception is a machine hold or lift, which
-  also takes words the hub signed (w11585, `routedPersonWords`). Not carried: `delete_memory`/`restore_memory`
+  matches nothing (the attack test in `orchestratorsPeople.test.ts`). One exception is a machine hold or lift, which
+  also takes words the hub signed (w11585, `routedPersonWords`); a computer's settings are the other (w11674, next). Not carried: `delete_memory`/`restore_memory`
   (`thisTurn`), and the dispatcher's deleting tools (`DESTRUCTIVE_TOOLS` in `server/belts.ts`: `delete_sandbox`,
   `remove_machine`, `delete_standing_agent`) for a request whose ask rests only on such a quote (`askedFromRecord` on the
   WorkItem, set by `markAsked`): those need the person's words in a turn of theirs.
+- **Words written in All projects open a computer's settings in a project's own portal** (w11674). A project's portal has
+  only its own chats, and it never calls the main portal, so the check runs where the words are: `route_to_project` looks
+  `person_words` up in the person's own messages (`from` 'human') in that All projects chat over the same 72 hours
+  (`wroteWordsAt`: one verbatim quote of whole sentences of one message, at least 4 words; a piece cut out of a sentence
+  can say the opposite) and signs them with the time of that message (`WroteProof`, `signWrote`), in any turn. Its answer
+  says so when they do not verify, or serve a machine hold alone (a piece quoted in the turn it was written). The project checks the signature (`routeWordsWrote`: this project, route, person, time
+  and words) and keeps the words. `request_work` and `update_work` whose `words` quote whole sentences of them set
+  `portalAsk` on the request, never `humanAsked`. It opens `add_machine` alone (`portalAskProblem`): for a computer with a
+  worker install named in a quoted sentence that is no question and no "don't", for `PORTAL_ASK_SETTINGS` (limits, disk guards, `steady_ffu`), never a disk
+  line over its present value (the default when it has none) nor `max_unity: 0`, which could stop its work. It ends 72 hours after the person
+  wrote the words, and with the next note, repeat filing, hand-off or another owner's note, close or reopen. The rest of
+  `USER_ASKED_TOOLS` is as it was, and so are holds. As with a quote from the chat itself, the server proves who wrote the
+  words and that they name the computer, not that they mean this setting: the request's log carries the quote. Altered,
+  joined, relayed or agent-written words, another person's, and words that never arrived are refused; the answer of
+  `update_work`/`request_work` says why, and says when the main portal has not polled the project for a minute
+  (`hubHeardAt`). Tests: `server/w11674PortalWords.test.ts`.
 - **`lose_words` on `delete_sandbox`** (w11600): deleting a sandbox's unsaved work with it takes a sentence of a person's own
   message (`from` 'human', the last 72 hours, never a relay) that names the sandbox and says to delete it and lose the
   files; a question or a "don't" does not pass (`loseWordsProblem`). Without it the work is saved first or the delete is

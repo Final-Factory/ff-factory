@@ -25,6 +25,8 @@ import {
   routeNoAnswer,
   routeReplyLine,
   type RouteBody,
+  type WroteProof,
+  wroteSignedString,
 } from '../shared/projectRoute.ts';
 import { readJsonDurable } from './durable.ts';
 import { errorOf, KEEP_MS, KEPT_MAX, KEPT_RETRY_MS, KeptSends, mayHaveArrived, whyNot, type Attempt, type Kept } from './keptSends.ts';
@@ -41,6 +43,26 @@ export function routeWordsVerified(secret: string | undefined, project: string |
   return verifyPersonWordsProof(secret, { project, id: b.id, person: b.person, personWords: b.personWords, proof: b.personWordsProof }, now);
 }
 
+const wroteMac = (secretHex: string, a: Parameters<typeof wroteSignedString>[0]) =>
+  crypto.createHmac('sha256', Buffer.from(secretHex, 'hex')).update(wroteSignedString(a), 'utf8').digest();
+
+/** w11674: the hub's signed word on when the person wrote `personWords` (shared/projectRoute.ts WroteProof). */
+export function signWrote(secretHex: string, a: { project: string; id: string; person: string; wrote: number; personWords: string }): WroteProof {
+  return { v: 1, wrote: a.wrote, sig: wroteMac(secretHex, a).toString('hex') };
+}
+
+/** How far ahead of this portal's clock the hub's may be. */
+const CLOCK_SKEW_MS = 60_000;
+
+/** w11674: when the person wrote a routed message's `personWords`, by the hub's signature for this project; else undefined. */
+export function routeWordsWrote(secret: string | undefined, project: string | undefined, b: RouteBody, now = Date.now()): number | undefined {
+  const p = b.personWordsWrote;
+  if (!secret || !/^[0-9a-f]{64}$/.test(secret) || !project || !b.personWords?.trim() || !p || p.wrote > now + CLOCK_SKEW_MS) return undefined;
+  const expected = wroteMac(secret, { project, id: b.id, person: b.person, wrote: p.wrote, personWords: b.personWords });
+  const got = Buffer.from(p.sig, 'hex');
+  return got.length === expected.length && crypto.timingSafeEqual(got, expected) ? p.wrote : undefined;
+}
+
 /** A routed message, as it is kept while its cell does not take it. */
 interface RouteSend {
   project: { id: string; name: string };
@@ -51,6 +73,8 @@ interface RouteSend {
   personWords?: string;
   /** The sending harness verified `personWords` against the person's own message. */
   verified?: boolean;
+  /** w11674: when the person wrote `personWords`, as the sending harness found them in a message of theirs (epoch ms). */
+  wrote?: number;
 }
 
 export interface PendingProjectRoute {
@@ -109,8 +133,10 @@ export interface ProjectRouteDeps {
   call(project: string, path: string, body: unknown): Promise<{ status: number; body: string }>;
   /** w10807: sign harness-verified human-turn `personWords` with the target cell's shared secret. */
   signPersonWords?: (project: string, a: { id: string; person: string; at: number; personWords: string }) => PersonWordsProof | undefined;
+  /** w11674: sign when the person wrote `personWords`, with the target cell's shared secret. */
+  signWrote?: (project: string, a: { id: string; person: string; wrote: number; personWords: string }) => WroteProof | undefined;
   /** In-process delivery to the built-in hub project's personal orchestrator (legacy non-portal-only hub). */
-  localRoute?: (a: { id: string; person: string; message: string; personWords?: string; personWordsVerified?: boolean }) => { status: number; body: unknown };
+  localRoute?: (a: { id: string; person: string; message: string; personWords?: string; personWordsVerified?: boolean; wrote?: number }) => { status: number; body: unknown };
   /** In-process reply read from the built-in hub project's personal orchestrator. */
   localReply?: (a: { id: string; person: string }) => AskReply;
   /** w10807: in-process initial reply seq for built-in hub project follow-up polling. */
@@ -193,6 +219,8 @@ export class ProjectRoutes {
     personWords?: string;
     /** w10807: true only when the sending harness verified `personWords` verbatim against a `from: 'human'` message in this turn. */
     verifiedPersonWords?: boolean;
+    /** w11674: when the person wrote `personWords`, found by the sending harness in a message of their own (epoch ms). */
+    wordsWrote?: number;
   }): Promise<string> {
     const tabs = this.d.tabs(a.username);
     const key = a.project.trim().toLowerCase();
@@ -212,6 +240,7 @@ export class ProjectRoutes {
     const now = this.now();
     const id = `r${crypto.randomBytes(5).toString('hex')}`;
     const trimmedWords = a.personWords?.trim() ? a.personWords : undefined;
+    const unverified = trimmedWords && !a.verifiedPersonWords && !a.wordsWrote ? ` person_words were NOT verified, so they open no gate there: they are not one verbatim quote of whole sentences, at least 4 words, from a single message ${a.displayName} wrote in this chat in the last 72 hours. Route it again with such a quote if a gate needs their words.` : trimmedWords && !a.wordsWrote ? ` person_words can set a machine hold there, but NOT open a computer's settings: for that they must be whole sentences, at least 4 words, of a message ${a.displayName} wrote in their All projects chat.` : '';
     if (isBuiltIn) {
       if (!this.d.localRoute || !this.d.localReply) {
         return `not routed to ${p.name}: local hub routing is not wired.`;
@@ -222,6 +251,7 @@ export class ProjectRoutes {
         message: a.message,
         ...(trimmedWords ? { personWords: trimmedWords } : {}),
         ...(trimmedWords && a.verifiedPersonWords ? { personWordsVerified: true } : {}),
+        ...(trimmedWords && a.wordsWrote ? { wrote: a.wordsWrote } : {}),
       });
       if (r.status !== 200) {
         return `not routed to ${p.name}: refused (${r.status}): ${errorOf(JSON.stringify(r.body))}.`;
@@ -232,7 +262,7 @@ export class ProjectRoutes {
       this.active.set(entry.id, entry);
       this.save();
       this.poll(entry);
-      return `routed to ${a.displayName}'s own orchestrator in ${p.name} as ${id}. Its reply comes back as a [routed reply ${id}] line once it finishes its turn.`;
+      return `routed to ${a.displayName}'s own orchestrator in ${p.name} as ${id}. Its reply comes back as a [routed reply ${id}] line once it finishes its turn.${unverified}`;
     }
     const data: RouteSend = {
       project: { id: p.id, name: p.name },
@@ -242,27 +272,30 @@ export class ProjectRoutes {
       message: a.message,
       ...(trimmedWords ? { personWords: trimmedWords } : {}),
       ...(trimmedWords && a.verifiedPersonWords ? { verified: true } : {}),
+      ...(trimmedWords && a.wordsWrote ? { wrote: a.wordsWrote } : {}),
     };
     const r = await this.sendToCell(id, now, data);
     if (r.status !== 200) {
       const why = whyNot(r, 'route_to_project');
       if (!this.kept.hasRoom(a.askerSession)) return `not routed to ${p.name}: ${why}. Not kept either: ${KEPT_MAX} messages of yours already wait to be delivered.`;
       this.kept.keep({ id, sender: a.askerSession, since: now, why, data });
-      return `NOT delivered to ${p.name} yet: ${why}. The message is kept as ${id} and tried again every ${KEPT_RETRY_MS / 1000} seconds for ${KEEP_MS / 3_600_000} hours, across portal restarts: do not send it again. Nobody in ${p.name} has seen it, so tell ${a.displayName} that. Its reply comes back as a [routed reply ${id}] line once it is delivered and answered; if it never is, a line says so.`;
+      return `NOT delivered to ${p.name} yet: ${why}. The message is kept as ${id} and tried again every ${KEPT_RETRY_MS / 1000} seconds for ${KEEP_MS / 3_600_000} hours, across portal restarts: do not send it again. Nobody in ${p.name} has seen it, so tell ${a.displayName} that. Its reply comes back as a [routed reply ${id}] line once it is delivered and answered; if it never is, a line says so.${unverified}`;
     }
     this.delivered(id, data);
-    return `routed to ${a.displayName}'s own orchestrator in ${p.name} as ${id}. Its reply comes back as a [routed reply ${id}] line once it finishes its turn.`;
+    return `routed to ${a.displayName}'s own orchestrator in ${p.name} as ${id}. Its reply comes back as a [routed reply ${id}] line once it finishes its turn.${unverified}`;
   }
 
   /** One try at the project's cell. `at`: when it was first sent; its words' proof keeps that time, so it ages as it waits. */
   private sendToCell(id: string, at: number, m: RouteSend): Promise<{ status: number; body: string }> {
     const personWordsProof = m.personWords && m.verified ? this.d.signPersonWords?.(m.project.id, { id, person: m.username, at, personWords: m.personWords }) : undefined;
+    const personWordsWrote = m.personWords && m.wrote ? this.d.signWrote?.(m.project.id, { id, person: m.username, wrote: m.wrote, personWords: m.personWords }) : undefined;
     return this.d.call(m.project.id, '/internal/route', {
       id,
       person: m.username,
       message: m.message,
       ...(m.personWords ? { personWords: m.personWords } : {}),
       ...(personWordsProof ? { personWordsProof } : {}),
+      ...(personWordsWrote ? { personWordsWrote } : {}),
     });
   }
 
