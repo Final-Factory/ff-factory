@@ -42,6 +42,8 @@ interface Item {
   ownAt: number;
   /** Its date before the move, from the other portal's copy: `mtimeMs` and `ownAt` are the move's. */
   before?: number;
+  /** Its records as listed. */
+  stamp?: string;
   /** The move gave it its date. */
   moved?: true;
   tokens: string[];
@@ -427,7 +429,7 @@ export class LargeFiles {
       const ok = await this.d.attachments.expire(i.ids, (records) => {
         const fresh = attachmentItem(records, i);
         // The date before the move was for the records as listed: one used since counts from that use.
-        if (fresh.ownAt !== i.ownAt) delete fresh.before;
+        if (stamp(records) !== i.stamp) delete fresh.before;
         const [v, now] = [judge(fresh, days), this.d.settings()];
         return now.delete && v.why === 'due' && !heldBySetting(i.place, v.at!, now, this.now());
       }, { at, days });
@@ -673,7 +675,7 @@ export class LargeFiles {
   /**
    * The move wrote its copies with the day's date. Where the other portal still has the same file, in the same place and with the same
    * content, that one's date counts instead; any other keeps the move's, the later one. So does a file changed after the move, and an
-   * attachment one of whose records was sent on, or made, since, or is not in the other portal.
+   * attachment one of whose records was sent on, or made, since, was copied more than once, or is not in the other portal.
    */
   private dateMoved(items: Item[]): void {
     const moved = this.d.moved;
@@ -681,7 +683,13 @@ export class LargeFiles {
     const split = moved.splitAt();
     const runs = new Map<string, Set<string>>();
     try {
-      for (const r of moved.runs()) if (!r.undone) for (const id of r.attachments) runs.set(id, (runs.get(id) ?? new Set()).add(r.at));
+      // Copied again, or undone: what used it here in between is not known.
+      const again = new Set<string>();
+      for (const r of moved.runs()) for (const id of r.attachments) {
+        if (r.undone || runs.has(id)) again.add(id);
+        runs.set(id, new Set([r.at]));
+      }
+      for (const id of again) runs.delete(id);
     } catch (e) {
       runs.clear();
       this.d.log(`large files: the record of what the move copied cannot be read, its attachments count from the move: ${(e as Error).message}`);
@@ -689,7 +697,7 @@ export class LargeFiles {
     const records = new Map(this.d.attachments.all().map((r) => [r.id, r]));
     for (const i of items) {
       const ofIt = i.ids?.map((id) => records.get(id));
-      if (ofIt ? !ofIt.every((r) => r && runs.get(r.id)?.has(r.lastUsedAt)) : !(split !== undefined && Number.isFinite(split) && i.mtimeMs <= split)) continue;
+      if (ofIt ? !ofIt.every((r) => r && Date.parse(r.lastUsedAt) && runs.get(r.id)?.has(r.lastUsedAt)) : !(split !== undefined && Number.isFinite(split) && i.mtimeMs <= split)) continue;
       i.moved = true;
       const sha = ofIt ? path.basename(i.file) : this.hashes?.[i.file]?.mtimeMs === i.mtimeMs ? this.hashes[i.file].sha : undefined;
       const places = i.ids?.map((id) => `attachments/${id}`) ?? [this.placeOf(i.file)];
@@ -827,6 +835,8 @@ type Judge = (i: Item, days: number) => { why: 'due' | 'young' | 'in use' | 'unk
 
 const lastUse = (r: AttachmentRecord) => Math.max(Date.parse(r.createdAt) || IN_USE, Date.parse(r.lastUsedAt) || IN_USE);
 
+const stamp = (records: AttachmentRecord[]) => records.map((r) => `${r.id} ${r.createdAt} ${r.lastUsedAt}`).sort().join('\n');
+
 /** An attachment's stored file, as every record of it says. */
 function attachmentItem(records: AttachmentRecord[], base: Item): Item {
   return {
@@ -834,6 +844,7 @@ function attachmentItem(records: AttachmentRecord[], base: Item): Item {
     name: records.map((r) => r.name).join(', '),
     ids: records.map((r) => r.id),
     ownAt: Math.max(...records.map(lastUse)),
+    ...(base.stamp === undefined ? { stamp: stamp(records) } : {}),
     tokens: records.flatMap((r) => [`a:${r.id}`, ...(sourceSession(r) ? [`s:${sourceSession(r)}`] : [])]),
   };
 }

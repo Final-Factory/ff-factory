@@ -90,8 +90,8 @@ word for 26 hours, or 3 hours for a deletion: nothing goes.
 **Dates after the move.** The split and the later copies gave each file in the Final Factory portal the day of the copy as its date (an
 attachment's "last used" too), so by itself nothing there comes due before late January. The main portal's word therefore also names the
 date of each of its files. Where it still has the same file (same place and path, same content; for an attachment every record of it), that
-date counts instead. A file the main portal no longer has, one changed after the split and an attachment sent on or added again since keep
-the later date. Uses count as for any
+date counts instead. A file the main portal no longer has, one changed after the split and an attachment sent on, added again or copied more than once
+since keep the later date. Uses count as for any
 other file. The list says how much counts from which date. The main portal's own files kept their dates.
 
 ## What it writes

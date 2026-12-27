@@ -486,6 +486,31 @@ test('w11647: an attachment the real copy moved: its own record in the main port
   const l = await gone.cell.files.list();
   assert.deepEqual([l.due.length, l.places.attachments.undated.files], [0, 1]);
 
+  // Copied, undone and copied again: a use in between is not known.
+  const twice = await moved(NOW - 45 * DAY);
+  assert.equal((await twice.cell.files.list()).due.length, 1);
+  const file = path.join(twice.cell.data, 'h4-files-copied.json');
+  const { runs } = JSON.parse(fs.readFileSync(file, 'utf8')) as { runs: object[] };
+  const first = { ...runs[0], at: new Date(NOW - 20 * DAY).toISOString() };
+  for (const earlier of [{ ...first, undone: new Date(NOW - 3 * DAY).toISOString() }, first]) {
+    fs.writeFileSync(file, JSON.stringify({ runs: [earlier, ...runs] }));
+    assert.equal((await twice.cell.files.list()).due.length, 0);
+  }
+
+  // Any change of a record during the batch counts, also with a clock that was behind the copy's.
+  const two = await moved(NOW - 45 * DAY);
+  await two.cell.files.list();
+  const rec = two.cell.attachments.all().find((r) => r.id === two.id)!;
+  const twoFiles = two.cell.files as unknown as { items(): Promise<unknown> };
+  const read = twoFiles.items.bind(twoFiles);
+  twoFiles.items = async () => {
+    const all = await read();
+    rec.lastUsedAt = new Date(runAt - 1).toISOString();
+    return all;
+  };
+  await two.cell.files.batch();
+  assert.equal(two.cell.deleted().length, 0);
+
   // A record of the copy that is half right: nothing is dated earlier, and the list is still made.
   fs.writeFileSync(path.join(old.cell.data, 'h4-files-copied.json'), JSON.stringify({ runs: [{ at: new Date(runAt).toISOString() }] }));
   assert.equal((await old.cell.files.list()).due.length, 0);
