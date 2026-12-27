@@ -366,6 +366,9 @@ unit_cgroup() {
   p=$(unit_get "$1" ControlGroup)
   case $p in /?*) echo "${FFF_CGROUP_ROOT:-/sys/fs/cgroup}$p" ;; esac
 }
+# cg_stat_mb FOLDER KEY: KEY of the cgroup's memory.stat in whole MB (anon: its programs' own memory; file: file cache, which
+# the kernel takes back), or nothing when it cannot be read.
+cg_stat_mb() { awk -v k="$2" '$1 == k { printf "%d", $2 / 1048576 }' "$1/memory.stat" 2>/dev/null || true; }
 # enable_state_ok STATE: UnitFileState values that start at boot (static and indirect units are pulled in by another).
 enable_state_ok() { case "$1" in enabled | enabled-runtime | static | indirect | generated | alias | transient) return 0 ;; *) return 1 ;; esac; }
 

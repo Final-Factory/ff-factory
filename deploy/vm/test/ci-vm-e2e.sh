@@ -887,7 +887,7 @@ echo "MEASURE the start answer: $res"
 g 'curl -fsS -m 10 http://127.0.0.1:7411/api/health' | matches . || fail "the started cell does not answer its /api/health"
 [ "$(g 'sudo sha256sum /srv/fff/projects/e2e-cell/config/config.json /etc/fff/cells/e2e-cell/vault.key')" = "$before" ] || fail "the start changed the cell's config or key"
 out=$(g 'sudo -u fff-ops /usr/local/lib/fff/ops-bin/fffctl cell status e2e-cell') || fail "the worker's cell status: $out"
-printf '%s' "$out" | matches 'memory:  cap [0-9]* MB; now [0-9]* MB, peak since it started [0-9]* MB' || fail "cell status shows no memory: $out"
+printf '%s' "$out" | matches 'memory:  own memory (anon) [0-9]* MB, cap [0-9]* MB; act now' || fail "cell status shows no memory: $out"
 printf '%s' "$out" | matches 'by ci: it answered' || fail "cell status does not show the start: $out"
 echo "ok: a stopped project cell is started by the worker's fffctl from its own sandbox, only with a grant for it, and its config and key stay"
 seen=$(cell_answers e2e-cell | wc -l)

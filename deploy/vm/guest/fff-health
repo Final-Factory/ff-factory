@@ -69,20 +69,21 @@ fi
 needed=$(health_fails_needed "$recent")
 
 # portal_diag: one line of what the portal's processes do (each one's CPU over its life, resident memory, age, command name;
-# never its arguments, which can carry a token), its cgroup's memory, the VM's load and available memory.
+# never its arguments, which can carry a token), its cgroup's own memory and file cache apart (w11540), the VM's load and available memory.
 portal_diag() {
-  local cg procs="" mem="?" load avail
+  local cg procs="" own="" cache="" load avail
   cg=$(sc show -p ControlGroup --value fff-portal.service 2>/dev/null || true)
   if [ -n "$cg" ] && [ -r "${FFF_CGROUP_ROOT:-/sys/fs/cgroup}$cg/cgroup.procs" ]; then
     procs=$(paste -sd, "${FFF_CGROUP_ROOT:-/sys/fs/cgroup}$cg/cgroup.procs")
-    mem=$(awk '{printf "%.0f MB", $1 / 1048576}' "${FFF_CGROUP_ROOT:-/sys/fs/cgroup}$cg/memory.current" 2>/dev/null || echo "?")
+    own=$(cg_stat_mb "${FFF_CGROUP_ROOT:-/sys/fs/cgroup}$cg" anon)
+    cache=$(cg_stat_mb "${FFF_CGROUP_ROOT:-/sys/fs/cgroup}$cg" file)
   fi
   load=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo "?")
   avail=$(awk '/^MemAvailable:/ {printf "%.0f MB", $2 / 1024}' /proc/meminfo 2>/dev/null || echo "?")
   local top="?"
   [ -z "$procs" ] || top=$(ps -o pid=,pcpu=,rss=,etimes=,comm= -p "$procs" 2>/dev/null | sort -k2 -rn | head -n 6 |
     awk '{printf "%s%s pid %s %s%% cpu %.0f MB %s s", (NR > 1 ? "; " : ""), $5, $1, $2, $3 / 1024, $4}')
-  echo "load ${load}, ${avail} available, the portal's cgroup ${mem}; its processes, busiest first: ${top:-none}"
+  echo "load ${load}, ${avail} available, the portal's own memory (anon) ${own:-?} MB and file cache ${cache:-?} MB; its processes, busiest first: ${top:-none}"
 }
 
 fails=$(($(cat "$state" 2>/dev/null || echo 0) + 1))
