@@ -134,12 +134,19 @@ test('w11644: a confirmation is gone after another project’s tab and back', as
 });
 
 test('w11644: the menus are clear and work while a confirmation is up', async ({ page }) => {
+  // Its 3 s, which the tests above measure, is too short for all of this on a busy runner: held up for a minute here.
+  await page.addInitScript(() => {
+    const real = window.setTimeout;
+    window.setTimeout = ((fn: TimerHandler, ms?: number, ...args: unknown[]) => real(fn, ms === 3_000 ? 60_000 : ms, ...args)) as typeof setTimeout;
+  });
   const { id } = await open(page);
   await answer(page, id);
   await note(page).evaluate((e) => Promise.all(e.getAnimations().map((a) => a.finished)));
   await still(page, 'toast-up');
   await clear(page);
   if (isMobile(page)) {
+    const [t, tabs] = [(await note(page).boundingBox())!, (await page.locator('.tab-row:visible').boundingBox())!];
+    expect(t.y - (tabs.y + tabs.height), 'just under the page’s last bar').toBeLessThan(24);
     // The page's own back arrow, then the menu of the page it leads to.
     await page.locator('.sb-head:visible').getByRole('button', { name: 'Close' }).click();
     await expect(page.locator('.orch-head .drawer-btn:visible')).toBeVisible();

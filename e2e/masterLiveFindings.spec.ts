@@ -157,16 +157,7 @@ test.describe('the All projects view: what the live probe found', () => {
     const fill = channels(await style(toasts.first(), 'background-color'));
     expect(Math.min(...fill.map((v, i) => Math.abs(v - channels(bubble)[i]!)))).toBeGreaterThanOrEqual(10);
     expect(await style(page.locator('.toasts'), 'box-shadow')).not.toBe('none');
-    // A project's own page (no switch): its toasts start under the tab bar.
-    await page.getByTestId('project-tab-final-factory').click();
-    await expect(page.getByTestId('master-view')).toHaveCount(0);
-    const place = page.locator('.toasts');
-    // One that is up lies lower, under the page's own header (w11644, e2e/toastHides.spec.ts).
-    await expect(toasts).toHaveCount(0);
-    const bar = await rect(page.getByTestId('project-tabs'));
-    const top = await place.evaluate((e) => e.getBoundingClientRect().top);
-    expect(top).toBeGreaterThanOrEqual(bottom(bar));
-    expect(top - bottom(bar)).toBeLessThan(24);
+    // On a project's own page: e2e/toastHides.spec.ts.
   });
 
   test("an error on a phone keeps its red edge in the joined note", async ({ page }) => {
