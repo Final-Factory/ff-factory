@@ -326,6 +326,12 @@ export async function trunkMergeBase(gh: Runner, c: RepoCi, head: string): Promi
   return j.committer?.login === 'web-flow' && j.parents?.length === 2 && first && j.commit?.message?.startsWith(`Merge branch '${c.trunk}' into `) ? first : undefined;
 }
 
+/** What onceGreen read; `failed`: the failed gate run a "no" rests on. */
+export interface OnceGreen {
+  green: boolean;
+  failed?: number;
+}
+
 /** w10758: how many merges of the trunk `onceGreen` follows back from a head. */
 const ONCE_GREEN_STEPS = 8;
 
@@ -333,18 +339,20 @@ const ONCE_GREEN_STEPS = 8;
  * w10758: whether the pull request's own content at `head` has passed its gate before: only GitHub's merges of the trunk lie
  * between `head` and a commit whose pull request gate succeeded, and no gate of that content failed since. Read from GitHub,
  * so it holds however the wait lost its mark. It decides the queue's order only: the run on today's trunk is still made.
+ * w11660: a failure in `trunkBroke` (runs that failed on the trunk's own break) says nothing about the content: passed by.
  */
-export async function onceGreen(gh: Runner, c: RepoCi, head: string): Promise<boolean> {
+export async function onceGreen(gh: Runner, c: RepoCi, head: string, trunkBroke?: ReadonlySet<number>): Promise<OnceGreen> {
   let at = head;
   for (let i = 0; i < ONCE_GREEN_STEPS; i++) {
     const from = await trunkMergeBase(gh, c, at);
-    if (!from) return false;
+    if (!from) return { green: false };
     const gates = (await runsOfHead(gh, c, from)).filter((r) => r.event === 'pull_request' && workflowOf(r) === c.gateWorkflow);
-    if (gates.some((r) => r.conclusion === 'failure')) return false;
-    if (gates.some((r) => r.conclusion === 'success')) return true;
+    const failed = gates.find((r) => r.conclusion === 'failure' && !trunkBroke?.has(r.id));
+    if (failed) return { green: false, failed: failed.id };
+    if (gates.some((r) => r.conclusion === 'success')) return { green: true };
     at = from;
   }
-  return false;
+  return { green: false };
 }
 
 /**
