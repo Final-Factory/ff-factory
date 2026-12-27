@@ -53,13 +53,13 @@ import { ownersIn, resumableIn, resumableIndex, type ResumableIndex, type Sessio
 import { liveLostNote, movedNote, neverRan, savedNote, workerBranch } from './placeAgain.ts';
 import { safeImage } from './images.ts';
 import { hostStartFailed, offlineDetail } from '../shared/agentState.ts';
-import { ghLoginLabel, sanitizeGhLogin } from '../shared/ghLogin.ts';
 import { sanitizeSteamClient, steamLabel } from '../shared/steam.ts';
 import { sanitizeSelfReboot, selfRebootEligibility, selfRebootEventLine, type SelfRebootInfo } from '../shared/selfReboot.ts';
 import { desktopLabel, sanitizeDesktop } from '../shared/desktop.ts';
 import { isFetchingDetail } from '../shared/attachments.ts';
 import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './usage.ts';
 import type { AttachmentStore } from './attachments.ts';
+import { ffuSlotsAsked, type FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import type { ComputerCapacity, BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, FfuSlotsReport, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
 import { ffuSlotFreeOf, keptFfuReport } from '../shared/capacity.ts';
@@ -1644,6 +1644,8 @@ export class MachineManager {
   /** w9691: 10-minute machine usage sample from a daemon, kept on the portal for usage_history (wired by index.ts). */
   usageSample?: (machineId: string, sample: UsageSample) => void;
   private readonly cleanupCalls = new Map<string, { resolve: (s: CleanupSummary) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  /** w11640: ffu_slots clean-ups waiting for their daemon's ffu_slots_cleared. */
+  private readonly ffuSlotClearCalls = new Map<string, { resolve: (r: FfuSlotClearResult) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** w8518: firewall_remove_gone runs waiting for their daemon's remove_gone_result. */
   private readonly removeGoneCalls = new Map<string, { resolve: (a: { ok: boolean; output: string; error?: string }) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** w8091: disk_usage_now calls waiting for their disk_usage_result. */
@@ -2060,6 +2062,33 @@ export class MachineManager {
   }
 
   /**
+   * w11640: remove the build output of the named, released ffu slots on the machine and nothing else (machine/ffuSlotClear.ts). A
+   * daemon from before w11640 ignores the message and removes nothing.
+   */
+  async clearFfuSlots(machineId: string, opts: { slots: string[]; dryRun?: boolean; by: string; timeoutMs?: number }): Promise<FfuSlotClearResult> {
+    const m = this.require(machineId);
+    const slots = ffuSlotsAsked(opts.slots) ?? ffuSlotsAsked([])!;
+    if (m.local) throw new Error(`${m.id} is this host: its disk is cleaned by this host's guard (host_recovery "cleanup"), not by its daemon`);
+    if (!this.links.has(m.id)) throw new Error(`machine ${m.id} is offline`);
+    const id = randomUUID();
+    const ms = opts.timeoutMs ?? 30 * 60_000;
+    return new Promise<FfuSlotClearResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.ffuSlotClearCalls.delete(id);
+        reject(new Error(`${m.id} did not answer within ${Math.round(ms / 60_000)} min: its daemon is from before w11640 (then nothing was removed; it must update first), or the link dropped or the delete goes on (cleanup_log shows each slot it removed)`));
+      }, ms);
+      this.ffuSlotClearCalls.set(id, { resolve, reject, timer });
+      try {
+        this.post(m.id, { type: 'ffu_slots_clear', id, slots, ...(opts.dryRun ? { dryRun: true } : {}), by: opts.by });
+      } catch (e) {
+        clearTimeout(timer);
+        this.ffuSlotClearCalls.delete(id);
+        reject(e as Error);
+      }
+    });
+  }
+
+  /**
    * w8518 (lothsahn, for w8483): ask a Windows worker install's daemon to run `worker.ts prompt-rules --remove-gone` (it reads
    * root.json, which an agent account may not) and answer its whole output. The daemon's own limit is 20 min (one UAC prompt);
    * this waits a little longer. A daemon from before w8518 ignores the message, and the call ends at the limit.
@@ -2288,7 +2317,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; cellSecrets?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; ownGithub?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; cellSecrets?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -3744,6 +3773,25 @@ export class MachineManager {
     }
   }
 
+  /** The vault GitHub token of a daemon's own git and gh (w11633, server/githubTokens.ts daemonToken), set by server/index.ts. */
+  ownGithubFor?: (machineId: string) => { token?: string; label?: string; missing?: string; vaultOnly?: boolean };
+  /** What each connected daemon was last sent, as a hash: a push says nothing where nothing changed. */
+  private readonly ownGithubSent = new Map<string, string>();
+
+  /** Send `machineId` (`fresh`: at its hello, whatever it had), or every connected daemon whose answer changed, its vault token. */
+  pushOwnGithub(machineId?: string, fresh = false) {
+    if (!this.ownGithubFor) return;
+    for (const id of machineId ? [machineId] : [...this.links.keys()]) {
+      if (!this.hellos.get(id)?.ownGithub) continue;
+      const { token, label, missing, vaultOnly } = this.ownGithubFor(id);
+      const msg = { type: 'own_github' as const, ...(token ? { token } : {}), ...(label ? { label } : {}), ...(missing ? { missing } : {}), ...(vaultOnly ? { vaultOnly } : {}) };
+      const key = createHash('sha256').update(JSON.stringify(msg)).digest('hex');
+      if (!fresh && this.ownGithubSent.get(id) === key) continue;
+      this.ownGithubSent.set(id, key);
+      this.post(id, msg, false);
+    }
+  }
+
   post(machineId: string, msg: ToDaemon, must = true) {
     const link = this.links.get(machineId);
     if (!link) {
@@ -4346,9 +4394,11 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.ownGithub ? { ownGithub: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
+        // And one that runs its own git and gh on the vault its token (w11633).
+        this.pushOwnGithub(id, true);
         // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
         // unassigned while the link was down stops.
         if (msg.childDaemons && this.projectsFor) this.links.get(id)?.ws.send(JSON.stringify({ type: 'project_sync', projects: this.projectsFor(id) } satisfies ToDaemon));
@@ -4808,15 +4858,6 @@ export class MachineManager {
       case 'live_staged':
         this.onLiveStaged?.(id, msg);
         return;
-      case 'gh_login': {
-        // Names only (w1463): sanitizeGhLogin keeps an account, scope names and a source, so nothing else a daemon sends lands here.
-        const gh = sanitizeGhLogin(msg.gh);
-        if (!gh) return;
-        const was = m.gh ? ghLoginLabel(m.gh) : undefined;
-        this.update(id, { gh });
-        if (ghLoginLabel(gh) !== was) console.log(`machine ${id}: gh login ${ghLoginLabel(gh)}`);
-        return;
-      }
       case 'steam_client': {
         // w2459: the account id and display name only (sanitizeSteamClient); placement of a Steam pair run reads it.
         const steam = sanitizeSteamClient(msg.steam);
@@ -4957,6 +4998,15 @@ export class MachineManager {
         this.cleanupCalls.delete(msg.id);
         if (msg.ok && msg.summary) call.resolve(msg.summary);
         else call.reject(new Error(msg.error ?? `${id}: the clean-up pass failed`));
+        return;
+      }
+      case 'ffu_slots_cleared': {
+        const call = this.ffuSlotClearCalls.get(msg.id);
+        if (!call) return;
+        clearTimeout(call.timer);
+        this.ffuSlotClearCalls.delete(msg.id);
+        if (msg.ok && msg.result) call.resolve(msg.result);
+        else call.reject(new Error(msg.error ?? `${id}: the ffu slots' clean-up failed`));
         return;
       }
       case 'remove_gone_result': {

@@ -1,5 +1,6 @@
 import { execFileOffThread } from './spawnThread.ts';
 import { runOffThread } from './hostProbe.ts';
+import { ownGhEnv } from './ownGh.ts';
 
 /**
  * Which GitHub repos are public, and the git settings that make agents commit with the public identity in every
@@ -11,7 +12,7 @@ type Run = (cmd: string, args: string[]) => string | undefined | Promise<string 
 
 /** w6237: on the probe thread (server/hostProbe.ts): the guard asks this inside the portal, whose loop a spawn would hold. */
 const runOff: Run = async (cmd, args) => {
-  const r = await runOffThread(cmd, args, 10_000);
+  const r = await runOffThread(cmd, args, 10_000, cmd === 'gh' ? { env: { ...process.env, ...ownGhEnv('gh api (is a repository public)') } } : {});
   return r.code === 0 ? r.stdout : undefined;
 };
 
@@ -63,7 +64,7 @@ export function publicReposOf(owners: string[], now = Date.now()): string[] {
     if (hit?.refreshing || (hit && now - hit.at < HOUR)) continue;
     const entry = { repos: hit?.repos ?? [], at: hit?.at ?? 0, refreshing: true };
     owned.set(o, entry);
-    execFileOffThread('gh', ['repo', 'list', o, '--visibility', 'public', '--limit', '500', '--json', 'nameWithOwner', '--jq', '.[].nameWithOwner'], { timeout: 30_000, windowsHide: true }, (err, stdout) => {
+    execFileOffThread('gh', ['repo', 'list', o, '--visibility', 'public', '--limit', '500', '--json', 'nameWithOwner', '--jq', '.[].nameWithOwner'], { timeout: 30_000, windowsHide: true, env: { ...process.env, ...ownGhEnv('gh repo list (public repositories)') } }, (err, stdout) => {
       entry.refreshing = false;
       if (err) return; // try again on the next launch
       entry.repos = stdout.split('\n').map((l) => l.trim()).filter(Boolean);

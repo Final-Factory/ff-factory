@@ -752,6 +752,43 @@ test("w5929: a disk clean-up request's worker runs machine_cleanup on its own ma
   assert.deepEqual(asked.at(-1), { id: 'pc', dryRun: true });
 });
 
+test('w11640: machine_cleanup with ffu_slots asks for those slots only, never a pass, from a clean-up worker and the dispatcher; the worker gate stays', async (t) => {
+  const { store, machines, dispatcher, chat, call, heard } = await setupOnMachine(t);
+  const ben = chat(BEN);
+  const m = store.machines.get('pc')!;
+  const passes = t.mock.method(machines, 'cleanupNow', async () => assert.fail('a whole pass was started'));
+  const asked: Record<string, unknown>[] = [];
+  t.mock.method(machines, 'clearFfuSlots', async (id: string, o: { slots: string[]; dryRun?: boolean; by: string }) => {
+    asked.push({ id, ...o });
+    return { at: new Date().toISOString(), by: o.by, dryRun: o.dryRun, rows: o.slots.map((slot) => ({ slot, path: `/ffw/ffu-sandboxes/${slot}/target`, outcome: 'would-remove' as const, bytes: 2 ** 30 })) };
+  });
+  const startOn = async (id: string) => {
+    const r = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'go', title: `${id}: job`, work_id: id, override_duplicate: 'separate test request', extra_agent: true });
+    const info = store.sessions.get(/Started agent (\w+)/.exec(r.text)![1])!;
+    return { info, tool: async (a: Record<string, unknown>) => machines.hooks!.handlersFor(info, m)!.machine_cleanup!(a) };
+  };
+  await call(ben.info, 'request_work', { title: 'Something else', brief: 'Not a clean-up.', needs: 'agent' });
+  await assert.rejects((await startOn('w1')).tool({ ffu_slots: ['slot1'] }), /machine_cleanup is for a disk clean-up request of pc/);
+  await call(ben.info, 'request_work', { title: 'pc: clean-up', brief: 'Free disk space on pc.', needs: 'agent', disk_cleanup: 'pc' });
+  const w = await startOn('w2');
+  await assert.rejects(w.tool({ ffu_slots: [] }), /at least one/);
+  await assert.rejects(w.tool({ ffu_slots: ['/ffw/ffu-sandboxes/slot1'] }), /slot names only/);
+  assert.equal(asked.length, 0);
+
+  assert.match(String(await w.tool({ ffu_slots: ['slot1', 'slot2'], dry_run: true })), /dry run of the clean-up of slot1, slot2 on pc is running/);
+  await until('the worker hears it', () => heard(w.info.id, '[clean-up]').length === 1);
+  assert.match(heard(w.info.id, '[clean-up]')[0]!.text, /slot2: would remove/);
+  assert.deepEqual({ ...asked[0], by: '' }, { id: 'pc', slots: ['slot1', 'slot2'], dryRun: true, by: '' });
+  assert.match(String(asked[0]!.by), new RegExp(`^worker ${w.info.id} on w2, for `));
+
+  const d = await call(dispatcher().info, 'machine_cleanup', { machine: 'pc', ffu_slots: ['slot1'] });
+  assert.match(d.text, /clean-up of slot1 on pc is running/);
+  assert.deepEqual(asked[1], { id: 'pc', slots: ['slot1'], dryRun: false, by: 'the dispatcher' });
+  assert.equal((await call(dispatcher().info, 'machine_cleanup', { machine: 'pc', ffu_slots: [] })).isError, true);
+  assert.equal(asked.length, 2);
+  assert.equal(passes.mock.callCount(), 0);
+});
+
 test('w3338: a worker that paused for low disk is Blocked on disk space on its machine and resumed only once that disk is back above its warning line plus the margin; blocked_on disk does the same; a clean-up request is never gated on it', async (t) => {
   const { store, agents, o, dispatcher, call, machines } = await setupOnMachine(t);
   agentsRoom(agents, ['pc']);

@@ -66,6 +66,8 @@ import { handUpsPending, holdsOf, servedBy } from '../shared/workState.ts';
 import { BLOCKER_STUCK_MS, onRequest } from '../shared/blockers.ts';
 import { holdsItsPlace } from '../shared/agentState.ts';
 import { appVersion } from './version.ts';
+import { baseCloneNone } from './baseClone.ts';
+import { repoSlug } from './ciReadHealth.ts';
 
 const CHECK_EVERY_MS = 5 * 60_000;
 /** How long a full pass waits for a running pass to end before giving up this turn. */
@@ -347,8 +349,13 @@ export class LedgerSweep {
     if (this.d.repos) return this.d.repos();
     if (this.repoCache) return this.repoCache;
     const given = this.settings.repos;
-    this.repoCache = given ?? [...new Set([await slugOf(this.d.cfg.repo.basePath), await this.appSlug()].filter((x): x is string => !!x))];
+    this.repoCache = given ?? [...new Set([(await slugOf(this.d.cfg.repo.basePath)) ?? this.noCloneSlug(), await this.appSlug()].filter((x): x is string => !!x))];
     return this.repoCache;
+  }
+
+  /** With no clone on purpose (w11649) the game repo's name comes from config, so its pull requests still count. */
+  private noCloneSlug(): string | undefined {
+    return baseCloneNone(this.d.cfg) ? repoSlug(this.d.cfg.repo.url) : undefined;
   }
 
   private appSlugCache?: string | null;

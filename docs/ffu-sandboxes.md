@@ -115,8 +115,10 @@ slot of yours with no work switches to the branch, as before; when all of yours 
 as yours and the others by their real holders. The guards (`server/ffuTargetGuard.ts`, `server/strayWrite.ts`) open every
 slot you hold. Test: `server/ffuSlots.test.ts`, "one worker, two branches".
 
-`take` keeps the slot you already hold on that branch (with no `--branch`, the one you used last). Otherwise it picks a free slot: first one last used on your branch, then the
-one used most recently (the warmest target), a slot with no work to save before one whose holder's work must be rescued.
+`take` keeps the slot you already hold on that branch (with no `--branch`, the one you used last). Otherwise it picks a free slot: first one last used on your branch, then
+one whose build output no other open request comes back to (its last holder's request is still open: w11639), then the one
+used most recently (the warmest target), a slot with no work to save before one whose holder's work must be rescued. When
+only a slot another open request comes back to is left, you get it and `take` says whose build output it holds.
 It makes a new slot (a cold target) only when no slot is free. Exit 4 means no slot can be had now: all
 of the computer's slots are held (its count: "How many slots a computer has" below), the drive has under 40 GB free, or (admission `on`, w8726, below) the disk cannot hold
 the cold build the hand-over would start. Exit 3 is any other failure.
@@ -505,6 +507,23 @@ tags only, so the push starts nothing). If the commit fails, the take fails and 
 never resets or cleans a checkout that still holds uncommitted or untracked changes (w7295): changes in a slot someone
 released (and wrote in after) are saved the same way, as `rescue/ffu-slot/<slot>-released-<sha8>`, and `prepare` itself
 refuses the reset while `git status` shows any change or cannot be read.
+
+**What a take looks for before the reset** (w11639, `saveBeforeReset`; tests: `server/w11639FfuTakeSavesWork.test.ts`, `server/w11639FfuTakeRefuses.test.ts`):
+
+| Left in the slot | What the take does |
+| --- | --- |
+| modified, staged or untracked files | committed to a rescue branch |
+| edits marked `assume-unchanged` or `skip-worktree`, which `git status` passes over | the marks are cleared, then as above |
+| commits origin lacks, on a branch or a detached HEAD | a rescue branch; when the take is for that very branch, they stay on it |
+| stashes | `rescue/ffu-slot/<slot>-stash-<sha8>` when the slot changes hands, and they stay in the slot |
+| files but no `.git` | the folder is moved to `<slot>/ffu.kept-<ms>`; a slot with one is never retired |
+| files git ignores (build output) | not saved |
+| a look, a save or the read-back that fails or times out | the take is refused and the files stay |
+
+Each rescue is read back from the shared clone before anything moves. A push to origin that fails refuses nothing: the rescue
+stays in the shared clone and is pushed again later. Every take prints one line, and logs it in
+`ffu-sandboxes/take-sweep.log`: `checkout before the take (w11639): slot3, last <worker>'s on <branch>: clean, nothing to save`,
+or what was there and where it is saved. Your own slot taken again is not reset.
 
 The rescue's git and the take's reset, clean and checkout run pinned to the slot's own folders (w7089,
 `server/checkoutPin.ts`, shared with saveWork): `GIT_WORK_TREE` always, and `GIT_DIR`/`GIT_COMMON_DIR` when the slot's `.git`
@@ -1100,6 +1119,27 @@ one. It is a build that missed the slot's own target, not its warm cache: a buil
 the slot (cargo reads `.cargo/config.toml` from the working folder up, not from the manifest's), or an ffu script that
 named `$repo/target/<dir>` itself (before ffu PR #1154 the three scripts above did). LothDesktop, 2026-11-25: 828 MB to
 1.9 GB in three held slots, two untouched for 9 days. Tests: `ffuSlots.test.ts`, `ffuSlotCheck.test.ts` (w5796).
+
+### Named slots only (w11640)
+
+`machine_cleanup {machine: "biscuit", ffu_slots: ["slot1", "slot2"], dry_run: true}` (`machine/ffuSlotClear.ts`; a disk
+clean-up worker leaves `machine` out, its own is meant) removes the whole `target/` of the named slots and touches nothing
+else: not the checkout, cargo's home, the stashes, another slot, nor any other rule's folders. It is a person's choice of
+slots, so the warm-slot keep rule does not apply, and the slot's next take builds cold.
+
+- **Names only.** A path, an empty list, or one name that is no slot on that computer refuses the whole call.
+- **Checked right before the delete, under the slots' lock** (`.lock`, the one each take holds), which stays held until the
+  delete ends: the slot is released, no take, release or sweep is under way, no process runs from it, its `target` is a plain
+  folder, and no git repo lies in it (a bare one with everything pushed may). The checks run again after the size walk and after the rename to its
+  `.ffdel` name; a slot that fails one stays (put back if it was renamed), and the answer gives the reason. A lock left by a
+  stopped process is never taken over here: the next take clears it.
+- **Links.** On Linux and macOS a link inside `target` goes as a link and what it leads to stays. On Windows a link or
+  junction that leads out of `target` keeps the slot, with its path in the reason.
+- **List-only computers.** It works with `staleOutput` `dry-run` and does not change it. `dry_run: true` lists what the real
+  run would remove, with sizes.
+- **Log.** Each run is one `ffu-slots` entry in the clean-up log: each folder with its size, and who asked.
+- A project's own portal still answers that the main portal must be asked (w11545). A daemon older than w11640 ignores the
+  message and removes nothing.
 
 ## Seven crates unoptimised (w10332)
 

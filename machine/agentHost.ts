@@ -49,6 +49,7 @@ import { pushCapNote } from '../server/workerCapNotes.ts';
 import { isMainModule } from './isMain.ts';
 import { BEAT_STALE_MS, hostFiles, hostLook, readJson, type HostLook, type HostRecord } from './hostLook.ts';
 import { startCheck } from '../server/startChecks.ts';
+import { setOwnGhEnv } from '../server/ownGh.ts';
 
 export { pidAlive };
 export { BEAT_STALE_MS, hostFiles, hostLook, type HostLook, type HostRecord } from './hostLook.ts';
@@ -1798,6 +1799,9 @@ export function hostGit(spec: Pick<LaunchSpec, 'childFenced' | 'gitLaunch'>): vo
 export async function runHost(dir: string, start: HostStart): Promise<void> {
   if (start.gitEnv) setOwnGitEnv(start.gitEnv); // before anything here runs git
   hostGit(start.spec);
+  // The guard's own gh asks with the run's GitHub token (w11633); a run without one was said, or refused, by its daemon.
+  const gh = start.spec.env?.GH_TOKEN;
+  if (gh) setOwnGhEnv(() => ({ GH_TOKEN: gh }));
   const f = hostFiles(dir);
   const id = start.info.id;
   // The run's secrets, whatever they are called (w1688): the spec's secretEnv names what the vault gave, SECRET_ENV the rest.

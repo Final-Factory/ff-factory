@@ -334,6 +334,21 @@ EOF
     if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
   done
   echo "ok: fff-ops-priv disk-usage reaches fffctl with no option; any other word is refused"
+  # base-clone (w11649): check alone; save and remove with a plan and a name, restore with a name; never the bare clone.
+  [ "$(upriv base-clone check)" = "FFFCTL [base-clone] [check]" ] || fail "priv: base-clone check: $(upriv base-clone check)"
+  for w in save remove; do
+    [ "$(upriv base-clone $w --plan 0123456789ab --by lothsahn)" = "FFFCTL [base-clone] [$w] [--plan] [0123456789ab] [--by] [lothsahn]" ] || fail "priv: base-clone $w: $(upriv base-clone $w --plan 0123456789ab --by lothsahn)"
+  done
+  [ "$(upriv base-clone restore --by ben)" = "FFFCTL [base-clone] [restore] [--by] [ben]" ] || fail "priv: base-clone restore: $(upriv base-clone restore --by ben)"
+  for bad in 'base-clone' 'base-clone check /srv/fff' 'base-clone remove' 'base-clone remove --by lothsahn' 'base-clone remove --plan 0123456789ab' 'base-clone remove --plan 0123456789ab --by kyle' \
+    'base-clone remove --plan ../../etc --by ben' 'base-clone remove --plan 0123456789ab --by ben /srv/fff/projects' 'base-clone remove --by ben --plan 0123456789ab' 'base-clone save --by ben' 'base-clone restore' 'base-clone restore --by' 'base-clone delete'; do
+    rc=0
+    # shellcheck disable=SC2086 # the words are the arguments
+    out=$(upriv $bad) || rc=$?
+    [ "$rc" -eq 2 ] || fail "priv: '$bad' was not refused (exit $rc): $out"
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
+  done
+  echo "ok: fff-ops-priv base-clone: check alone, save and remove with check's plan and a name, restore with a name; no path"
   # agy-cap (w9491): read only; --json and --percent N (a number) only.
   [ "$(upriv agy-cap)" = "FFFCTL [agy-cap]" ] || fail "priv: agy-cap: $(upriv agy-cap)"
   [ "$(upriv agy-cap --percent 50 --json)" = "FFFCTL [agy-cap] [--percent] [50] [--json]" ] || fail "priv: agy-cap --percent 50 --json: $(upriv agy-cap --percent 50 --json)"

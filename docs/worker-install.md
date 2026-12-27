@@ -2423,7 +2423,8 @@ What was run (2026-10-06):
 1. The root is any folder; nothing assumes a drive.
 2. The daemon runs as the user who installs it.
 3. No HOME override: tools keep their files in the home folder, listed above.
-4. GitHub access through a token the portal hands out (w512), else the user's own gh login.
+4. GitHub access through a vault token the portal hands out (w512, w11633): the join brings one for the clone on every OS, and
+   the daemon gets its own after it connects. Nobody runs `gh auth login` for a worker computer.
 5. The game's save and data folder stays where the game puts it.
 6. Slot names: `slotK-0` and `slotK-1` for sandbox slotK, K = 1..N, N the sandbox count (w576, replacing
    `slot0..slotN-1`).

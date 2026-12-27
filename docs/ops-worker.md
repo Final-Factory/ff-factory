@@ -67,6 +67,7 @@ fffctl cell logs ID --since 2026-12-25T22:40Z --until 2026-12-25T23:10Z -n 500  
 fffctl cell files ID [--deleted | --find review/TOPIC/FILE]  # what a project cell keeps: files, bytes, its deleting settings, the chats its guard deleted; --find: one file's size, date, SHA-256 (w11564)
 fffctl config --check                           # config.json and its saved versions hold no secret; FFBox's hash file (w1078)
 fffctl fence-check                              # as fff: the vault key and the portal's environ, mem, fd refused (w5506)
+fffctl base-clone check      # may the main portal's clone of the game repo go; prints a plan ID (w11649)
 fffctl disk-usage            # where the VM's disk went: sizes, counts, dates and paths only (w2267)
 fffctl approvals --since 2026-10-05 --split 2026-10-13  # the permission prompts people answered, counts only (w1097)
 fff-machine-ssh --check                         # the portal's ssh to each machine, then its key line (w676)
@@ -181,7 +182,7 @@ machine takes the update and grows; the pause gates neither ([worker-install.md]
 
 Its `ssh`, `scp`, `sftp`, `fffctl` and `fff-machine-ssh` are wrappers on its PATH (`/usr/local/lib/fff/ops-bin`).
 `fffctl machine-ssh-check` still works: it is `fff-machine-ssh --check`. It also has `list_machines`,
-`list_sandboxes` and `system_status` (read only), its own `wake_me`, and its own timers (`set_timer`, `list_timers`,
+`list_sandboxes` and `system_status` (read only), `ops_github` ([GitHub jobs](#git-and-github-jobs-w1869)), its own `wake_me`, and its own timers (`set_timer`, `list_timers`,
 `update_timer`, `cancel_timer`; [Polls and waits](#polls-and-waits-timers-w1106)). `ops_worker status` lists its timers.
 
 ### Starting Steam on a Windows PC (w6727)
@@ -213,33 +214,40 @@ runners of each kind (`game`, `ffu`, `ffu-gpu`, `ffu-world`, `other`) run, live,
 
 ## Git and GitHub jobs (w1869)
 
-lothsahn, 2026-10-23: "Analyze your recent tool failures and make it so they don't happen in the future." The job that
-deleted w1788's three branches first failed: the worker tried `gh` in the VM, its guard refused it ("no git here"), and it
-reported that the VM has no GitHub access. A follow-up from lothsahn's orchestrator had to name the route ("using a worker
-machine's own GitHub login over ssh is the intended route. First choice: m3 ... else beast").
+lothsahn, w11633: "We should only use GitHub from the vault". Since w11641 the worker's GitHub calls go through its portal tool
+`ops_github` (`server/opsGithub.ts`). The portal makes the call in its own process, on the vault token of the person the
+open job is for (`GithubTokens.runner`, [vault.md](vault.md) section 13), so no token enters the worker's shell and no
+computer's own `gh` login is used. The person comes from the job, never from the tool's arguments, and with no open job the
+call is refused. With no usable vault token it follows `machines.githubVaultOnly` ([vault.md](vault.md) 13.9).
 
-The VM keeps no git and no GitHub token of its own: its network reaches only Anthropic's API and the tailnet
-(`fff-ops@.service` `IPAddressDeny=any`), and a token there would be one more secret in a shell that people's
-orchestrators drive. The route is the machines' own logins, over the ssh the worker already has:
+Until then these jobs ran over ssh on m3's or biscuit's own gh login (w1869, after the job that deleted w1788's three branches
+failed on "no git here"). The VM still has no git: its network reaches only Anthropic's API and the tailnet.
 
-- **Where**: m3 first (its gh login), else biscuit; never a machine on hold or one the job rules out, and never a
-  Windows PC (beast, lothdesktop). gh on Windows keeps its login in Credential Manager, which an ssh session signed in
-  with a key cannot read: gh then sends no token and says "The token in default is invalid" (HTTP 401) while the login
-  is good (w5546, 2026-11-26; docs/machines.md, "A login GitHub refuses"). Check first: `ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'`
-  and `gh api repos/OWNER/REPO --jq .permissions`. A Mac's non-interactive ssh shell has no Homebrew on its PATH, hence the
-  export.
-- **A branch delete** needs no clone: `gh api repos/OWNER/REPO/branches/BRANCH --jq .commit.sha` (it is there),
-  `gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH`, then `git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH`
-  prints nothing. This is the sequence the w1788 job ran (the portal's journal, 2026-10-23 15:16Z).
-  Since w6815 (2026-11-28) a sandbox worker deletes a feature branch itself, by the same API call or `git push origin
-  --delete`, so such a job comes here only when no worker holds the request. Master, main and the release branches in
-  `server/protectedBranches.ts` are refused to workers; deleting one is a person's call, made in their words.
-- **A job that needs a clone** makes it in a new `mktemp -d` folder on the machine, never in a person's clone or a sandbox.
-- Only what the job names is deleted, closed or merged; no token is printed (`grep -v Token` on `gh auth status`).
+It does what the worker's jobs were measured to need (the portal's journal of 2026-12-25 and 26, and transcripts back to
+November), which was almost only reads:
 
-Where it is said: the worker's brief (`opsBrief`, `server/opsWorker.ts`), the guard's refusal of `git`, `gh` and `git-lfs`
-in the VM (`OPS_GITHUB_ROUTE`: it names the same route, so a worker that tries locally learns it at once), and the
-`ops_worker` tool's description. Test: `server/opsWorker.test.ts` (w1869).
+- **`read`**: one REST GET. `repos/Final-Factory/<repo>/…` (contents, git refs and trees, branches, commits, compare, pulls,
+  issues, releases, activity, Actions runs, jobs, a job's log, runners), `orgs/Final-Factory/repos` and `actions/runners`,
+  `search/issues`, `search/code` and `search/commits` scoped to the organisation, and `rate_limit`. `as: "raw"` gives a file's text and
+  `"diff"` a pull request's diff. `jq` cuts the answer, `match` keeps the lines that hold a text, and an answer over 20,000
+  characters comes in pages; the next page (`offset`) comes from the portal's memory for 10 minutes and costs no call.
+  A jq filter with `env` in it is refused, since gh's jq can read the environment that holds the token. Answers pass
+  through `redactSecrets`.
+- **`delete_branch`**: one feature branch the job names. It reads the branch's commit first, stops if `expect_sha` says another,
+  deletes, and answers the commit, so the report says how to restore it. Refused: the protected and release branches of
+  `server/protectedBranches.ts` (the same list as the sandbox workers'), a tag or another ref, any branch in a read-only
+  diagnosis job, and a branch of FF Factory's own repository when someone the job is for has no portal grant
+  ([github-authority.md](github-authority.md)). Each delete is a line in the portal's journal: `ops-worker: deleted the branch …`.
+- **Not here**: a merge, a pull request change, a push and a clone are a sandbox worker's; the worker says in its report what
+  is needed. A sandbox worker also deletes its own feature branches (w6815). A CI runner's registration token is a secret, so
+  runners are set up by `ops_worker runner_adopt`. Deleting a protected branch is a person's own act on GitHub.
+
+The guard refuses `gh`, `git` and `git-lfs` in the VM, and `gh` in the command it sends a machine over ssh, with the tool's name
+in the refusal (`OPS_GITHUB_ROUTE`). `gh auth status` and `gh --version` still pass over ssh, to see how a machine is set up.
+It reads the plain forms, not the text of a script file it runs there. The worker signs no computer out of gh.
+
+Where it is said: the brief (`opsBrief`), the refusal, and the `ops_worker` and `ops_github` descriptions. Tests:
+`server/opsGithub.test.ts`, `server/opsWorker.test.ts` (w1869, w11641).
 
 ## A new machine
 
@@ -530,6 +538,7 @@ process of the portal: it would get the portal's account and everything that acc
 | read the portal's config and check it holds no secret (w1078) | `fffctl config` and `fffctl config --check` (`fff-ops-priv config`, `FFFCTL_FORMS` in `server/opsWorker.ts`; exactly these two forms, anything else is refused with exit 2). `fffctl config` prints config.json as `jq` (`cmd_config`, `deploy/vm/guest/fffctl`): every setting, a value that looks like a secret as "[not shown]", the retired keys left out, so even a config the new release has not started on shows none. `fffctl config --check` (`config_check`) says, by key names and last four characters only, whether config.json and each saved version beside it hold a secret, FFBox's connector hash file (its path, mode and owner, last four characters; missing or not `0600` counts as a failure), and whether the retired Claude token file is gone; it exits 1 while a file holds a secret or the hash file is wrong. Changing a setting is not the worker's: it reports it. The checklist for the w1078 deploy is [accounts.md](accounts.md), "After the w1078 deploy: the check" |
 | check that no process of the portal's account reads the vault key or the portal's memory (w5506) | `fffctl fence-check` (`fff-ops-priv fence-check`, `FFFCTL_FORMS` in `server/opsWorker.ts`; no argument, anything else is refused with exit 2). As `fff` and outside the portal's process tree (`cmd_fence_check`, `deploy/vm/guest/fffctl`), it opens the vault key, systemd's credentials folder and the portal's `/proc/<pid>/environ`, `mem` and `fd` and prints `refused` with the kernel's reason or `OPENED`, reading nothing; for each other `fff` process it names the credential variables its environment holds, never their values. Ends `fence: holds`, or `fence: OPEN` and exit 1 when the key, the portal's memory or a Claude token is open. [vault.md](vault.md), "In the VM" |
 | read and change the VM's own settings, `/etc/fff/fff.conf`, when a person asks (w1537) | `fffctl conf`, `fffctl conf get KEY` and `fffctl conf set KEY VALUE` (`fff-ops-priv conf`; `FFFCTL_FORMS.conf` in `server/opsWorker.ts`). [fff.conf settings](#fffconf-settings-w1537) below: what it refuses and why, what it prints, and when each setting takes effect |
+| check whether the main portal's clone of the game repo may go, and, once Ben or Lothsahn said so on a request, save what is only there, remove it or bring it back (w11649) | `fffctl base-clone check`, `save --plan ID --by ben\|lothsahn`, `remove --plan ID --by ben\|lothsahn`, `restore --by ben\|lothsahn` (`server/baseCloneRemoval.ts`; no path is ever taken). From its unit `fffctl` starts itself again as a transient unit (`systemd-run --wait`): the worker's unit has no way to GitHub and does not see `/home`, where another clone might borrow this one's objects. `check` writes no file. [The main portal without a clone](portal-on-ffbox-host.md#the-main-portal-without-a-clone) |
 | see where the VM's disk went (w2267) | `fffctl disk-usage` (`fff-ops-priv disk-usage`, `FFFCTL_FORMS` in `server/opsWorker.ts`; no option, anything else is refused with exit 2). `cmd_disk_usage` (`deploy/vm/guest/fffctl`) runs as root at low CPU and I/O priority and writes nothing: `df -h`; `du -xh --max-depth=3 /srv/fff`, the 30 biggest; each child of `/srv/fff` and of `data/` with its size, files' count and oldest and newest modification dates (does it grow); each release under `app/releases` with its `node_modules` and whether it is current, previous or prepared; `repo.git`; the portal account's `.claude` and its 15 biggest projects; files of 200 MB or more; `/var/log` and `journalctl --disk-usage`; and `auth.log`'s and `syslog`'s lines (with their rotations) counted per day by the program that wrote them, auth.log's PAM sessions by service and its sudo lines by who ran them and the command's path, never a line's text or a command's arguments. Tests: `deploy/vm/test/fff-disk-usage.test.sh` (a fixture tree and logs holding a secret that must not show), `deploy/vm/test/fff-ops.test.sh` |
 | count the permission prompts people answered (w1097) | `fffctl approvals [--since YYYY-MM-DD] [--split YYYY-MM-DD]` (`fff-ops-priv approvals`, `FFFCTL_FORMS` in `server/opsWorker.ts`; only those two options, each once, each with a date, anything else is refused with exit 2). `cmd_approvals` (`deploy/vm/guest/fffctl`) runs the current release's `scripts/cleanup-approvals.ts` over the portal's transcripts as the portal's account, so the worker reads no transcript and runs no `node` itself (its guard refuses both). It prints counts only: per day the prompts a person answered and the clean-up ones by kind, then every prompt by kind before and after the split day (UTC): Claude Code's reason when the transcript kept one (from w1097 on), the command's shape before; a reason is shown only as its leading plain words (`reasonWords`), never a command, a path or a value. The before-and-after number for a change meant to drop prompts (w913, w1097). Tests: `scripts/cleanup-approvals.test.ts` (nothing from a transcript is printed), `server/configAccess.test.ts`, `deploy/vm/test/fff-ops.test.sh` |
 | read the portal's critical units (w743) | `fffctl units` and `fffctl units --check` (its PATH's `fffctl` is `sudo -n fff-ops-priv`; the worker types no `sudo`, which its guard refuses). Both are `fffctl units` as root and read only: every critical unit's active and enabled state, the watchdog's verdict and its last restarts; `--check` prints `down: unit=state ...` and exits 1 when one is not active and enabled, else prints that every unit is and exits 0. `fff-ops-priv` passes exactly those two forms: `units --fix`, `units --check extra`, any other word and every `fffctl watchdog` form (run, pause, resume, reset) are refused with exit 2, and the unit restarts stay a person's. CI runs the allowed and refused forms against a fake `fffctl` (`deploy/vm/test/fff-ops.test.sh`) |

@@ -45,7 +45,6 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'cleaner.tick': 'keep',
 
   // ---- Skip immediately while paused: background maintenance, disk walks, CI/runner watches ----
-  'ghLogin.tick': 'skip-when-paused',
   'steamClient.tick': 'skip-when-paused',
   resendBaseline: 'skip-when-paused',
   recheckProjectTools: 'skip-when-paused',

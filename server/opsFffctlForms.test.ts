@@ -43,6 +43,7 @@ const discovered: Record<string, string[]> = {
     ...[...file('server/vaultCli.ts').matchAll(/^if \(cmd === '([a-z-]+)'\)/gm)].map((m) => m[1]).filter((x) => x !== 'machine-credential'),
   ],
   'machine-credential': [...file('server/vaultCli.ts').matchAll(/sub === '([a-z-]+)'/g)].map((m) => m[1]),
+  'base-clone': ['', ...['check', 'save', 'remove', 'restore'].filter((w) => fffctl.slice(fffctl.indexOf('cmd_base_clone() {'), fffctl.indexOf('base_clone_js() {')).includes(w))],
   apikey: [...file('server/memberKeyCli.ts').matchAll(/sub === '([a-z-]+)'/g)].map((m) => m[1]),
   user: [...file('server/userCli.ts').matchAll(/sub === '([a-z-]+)'/g)].map((m) => m[1]),
   cell: labels(file('deploy/vm/guest/fff-cell'), /^case "\$\{1:-help\}" in\n/m, '  ').filter((x) => /^[a-z]/.test(x) || x === '--help'),

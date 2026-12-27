@@ -3172,7 +3172,7 @@ On a phone under 520 px wide the box takes the whole width, with the mic and Sen
   has it in context and answers in a line. The page draws the words as their bubble, the quote above it, and a
   "Sent to <name>" tag under it (`splitSent`, `Transcript.tsx`). `inPersonWords` stops at `SENT_MARK`, so FF Factory's
   note is never taken for the person's own words. The answered message is read: it leaves the bubble, which says
-  "Sent to <name>: it is in your chat too." on its status line for 4 s (`SENT_MS`), where Clear's Undo shows (a toast
+  "Sent to <name>: it is in your chat too." on its status line for 3 s (`SENT_MS`), where Clear's Undo shows (a toast
   lay over the message box on a phone, w1831's first critic).
 - A message cleared or answered meanwhile (another tab, the phone) is refused with 409, and nothing is sent.
 
@@ -3978,6 +3978,7 @@ with `review_card`:
 | `pass` | the person gets the card as it was asked |
 | `correct` | the person gets it with the orchestrator's wording and answers, and can open what was asked before; who asked is told both. Wording that brings in something only a person decides is refused. On what only a person decides nothing asked is reworded: the orchestrator may only add a line of its own (`text`), shown as its addition |
 | `return` | who asked hears what is wrong and carries on; nobody saw the card. On a card the orchestrator may not answer from facts itself (what only a person decides, a step not on the list, another person's card) who asked hears only fixed sentences (`wrong`: facts, one_decision, options, unclear, research, asked_before), and the reason stays on the log; `text` may only name the wrong part, copied from the card; elsewhere a text that gives an answer or leave ("it is decided", "go on") is refused. With `moot`, at most 2 times a day per asker and request |
+| `return` with `asked_before`, while the orchestrator's own `ask_person` card on that request is open to the same person | nobody is woken: the two are one card, the orchestrator's (`WorkNeedsYou.foldedInto`), and who asked waits on its answer. If that card closes without an answer, the worker's card shows. Logged as `passed`, "one card with ..." |
 | `answer` | who asked gets the answer, said as the orchestrator's under the person's standing delegation |
 | `moot` | it closes with the reason (answered elsewhere, or overtaken) on the log; who asked hears only that nothing was left to decide. Only a card still in review that the orchestrator could answer from facts, and with the review on log, none. A card its person already has is refused: whoever asked can take it back |
 

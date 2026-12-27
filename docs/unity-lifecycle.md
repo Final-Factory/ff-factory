@@ -473,7 +473,7 @@ node cannot take the OS file locks the queue lives on):
 **The daemon and the agent host run only a trusted copy** (w5572, from w5542's audit): the tickets they take themselves
 (a timed run's exclusive ticket, an editor's boot ticket, the editor bench gate's shared ones) run the game repo's master
 `bench_queue.py`, kept in the daemon's folder at `<appDir>/trusted/bench/bench_queue.py`, which no worker can write
-(`machine/benchQueue.ts` trustedBenchTicket, refreshTrustedBench). It is fetched with `gh api` (the machine's gh login,
+(`machine/benchQueue.ts` trustedBenchTicket, refreshTrustedBench). It is fetched with `gh api` (the daemon's vault token, w11633,
 else a GitHub App token the portal gave the daemon) when missing or older than 10 minutes, a failed fetch keeping the copy
 it had, and runs under `python -s`, no `PYTHON*` setting, a PATH with no worker-root folder, its own folder as working
 directory and `core.fsmonitor=false` for the git it runs in a sandbox. Before it, they took the sandbox copy of the

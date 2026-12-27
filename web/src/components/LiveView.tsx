@@ -2,14 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import type { AppState, LiveViewInfo, SessionInfo } from '../../../shared/types';
 import { liveReady } from '../../../shared/liveReady';
 import { sessionRoute } from '../attention';
+import { TOAST_MS } from '../toasts';
 import { navigate } from '../util';
 import { LiveKnobs } from './LiveKnobs';
 import { LiveStage } from './LiveStage';
 import { AttentionStrip } from './PanelChrome';
 import { SessionView } from './SessionView';
 import { Icon, StateText } from './ui';
-
-const TOAST_MS = 3000;
 
 /**
  * A session's live view (docs/live-view.md): the game's own render of the asset, with the asset's knobs, beside the
@@ -21,7 +20,14 @@ export function LiveView({ app, session, view, wide }: { app: AppState; session:
   const [toast, setToast] = useState<string>();
   const [sheet, setSheet] = useState(false);
   const toastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => () => clearTimeout(toastTimer.current), []);
+  // Hidden for another project's tab, the page keeps its state and ends its effects: the note goes with its timer (w11644).
+  useEffect(
+    () => () => {
+      clearTimeout(toastTimer.current);
+      setToast(undefined);
+    },
+    [],
+  );
   const onMoved = (text: string) => {
     setToast(text);
     clearTimeout(toastTimer.current);

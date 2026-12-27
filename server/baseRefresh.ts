@@ -4,6 +4,7 @@ import { writeFileDurableAsync } from './durable.ts';
 import { run, type RunResult } from './proc.ts';
 import { withBaseRepoLock } from './sandboxes.ts';
 import { fetchBaseClone } from './baseFetch.ts';
+import { baseCloneNone } from './baseClone.ts';
 
 /**
  * Keep the base clone the orchestrators read on origin's newest code (w467, change 11 of docs/portal-on-ffbox-host.md).
@@ -166,6 +167,8 @@ export async function refreshTick(cfg: BaseRefreshConfig, alert: { fetched(): un
   if (/^no base clone at /.test(line)) {
     // A project with no repository has no clone to keep.
     if (!cfg.repo.url) return undefined;
+    // Removed on purpose from a main portal (w11649).
+    if (baseCloneNone(cfg)) return undefined;
     await alert?.failed(line);
   } else if (/^((fetch|refresh|git status) failed: |checkout of .* failed: |modified files could not be saved)/.test(line)) await alert?.failed(line);
   else await alert?.fetched();
