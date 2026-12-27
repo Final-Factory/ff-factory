@@ -188,6 +188,24 @@ test('everything that is only there is named, saved, and only then may the clone
   assert.ok(fs.existsSync(path.join(dir, 'MANIFEST.json')), 'the copy stays');
 });
 
+test('a branch that moved on at GitHub after the last fetch: its older commits are not only here, one made here still is', { skip }, (t) => {
+  const r = rig(t);
+  const merged = commit(r.work, 'm.txt', 'merged');
+  git(r.work, 'push', '-q');
+  git(r.base, 'fetch', '-q');
+  git(r.base, 'checkout', '-q', '--detach', 'origin/develop');
+  commit(r.work, 'n.txt', 'merged later');
+  git(r.work, 'push', '-q');
+  const objects = () => git(r.base, 'count-objects', '-v');
+  const before = objects();
+  const c = checkBaseClone(r.target);
+  assert.deepEqual([c.doubts, c.unsaved], [[], []]);
+  assert.equal(objects(), before, 'the check fetched nothing into the clone');
+  const mine = commit(r.base, 'o.txt', 'made here');
+  assert.deepEqual(checkBaseClone(r.target).unsaved.map((u) => u.id), [mine]);
+  assert.notEqual(merged, mine);
+});
+
 test('a dropped stash is found; a branch deleted on GitHub that was only fetched is a note', { skip }, (t) => {
   const r = rig(t);
   git(r.work, 'switch', '-q', '-c', 'theirs');

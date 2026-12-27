@@ -222,18 +222,55 @@ function gameCloneDoubts(t: BaseCloneTarget, c: Clone): string[] {
 
 const STASH_SUBJECT = /^(WIP on |index on |untracked files on |On [^ ]+: |ff-factory: )/;
 
+/**
+ * Those of `commits` that GitHub's `newer` branch tips do not hold. A branch that moved on since this clone last fetched has a
+ * tip the clone lacks, so its own history says nothing about the commits below. The tips are fetched into a throwaway
+ * repository that borrows this clone's objects through the environment: nothing in the clone changes, and no alternates file
+ * is there for the search for borrowers. When GitHub does not hand them over, all of `commits` count as only here.
+ */
+function notIn(c: Clone, commits: string[], newer: string[], notes: string[]): string[] {
+  const made = c.run(['mktemp', '-d']);
+  const dir = made.stdout.trim();
+  if (made.code !== 0 || !path.isAbsolute(dir)) throw new Error(`no temp folder to compare with GitHub's newer branches: ${made.stderr.trim()}`);
+  try {
+    const env = { GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(c.gitDir, 'objects') };
+    const git = (args: string[], input?: string) => c.run(['git', '-C', dir, ...args], { env, input });
+    const steps = [
+      () => git(['init', '-q', '--bare']),
+      () => git(['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'fetch', '-q', '--no-tags', '--stdin', c.t.url], `${newer.join('\n')}\n`),
+      () => git(['rev-list', '--no-walk=unsorted', '--stdin'], `${[...commits, ...newer.map((s) => `^${s}`)].join('\n')}\n`),
+    ];
+    let r: Out = { code: 0, stdout: '', stderr: '' };
+    for (const step of steps) {
+      r = step();
+      if (r.code !== 0) {
+        notes.push(`GitHub's ${newer.length} newer branch tips could not be compared: ${r.stderr.trim().split('\n')[0]}`);
+        return commits;
+      }
+    }
+    return lines(r.stdout);
+  } finally {
+    c.run(['rm', '-rf', dir]);
+  }
+}
+
 /** Commits and tags that are not on GitHub. Asks GitHub itself: this clone's own copy of its branches can be old. */
 function unsavedCommits(c: Clone, notes: string[], doubts: string[]): Unsaved[] {
   // Not from inside the clone: its own config could send the question elsewhere.
   const ls = c.run(['git', 'ls-remote', c.t.url]);
-  const onGitHub = lines(ls.stdout).map((l) => l.split(/\s/)[0]);
+  const listed = lines(ls.stdout).map((l) => l.split(/\s+/));
+  const onGitHub = listed.map(([sha]) => sha);
   if (ls.code !== 0 || !onGitHub.length) {
     doubts.push(`GitHub did not say which commits it has (${ls.stderr.trim().split('\n')[0] || 'no branches'})`);
     return [];
   }
   const known = c.present(onGitHub);
   const not = known.map((s) => `^${s}`);
-  const missing = (tips: string[]) => (tips.length ? lines(c.git(['rev-list', '--stdin'], `${[...tips, ...not].join('\n')}\n`)) : []);
+  const newer = listed.filter(([sha, name]) => name?.startsWith('refs/heads/') && !known.includes(sha)).map(([sha]) => sha);
+  const missing = (tips: string[]) => {
+    const here = tips.length ? lines(c.git(['rev-list', '--stdin'], `${[...tips, ...not].join('\n')}\n`)) : [];
+    return here.length && newer.length ? notIn(c, here, newer, notes) : here;
+  };
 
   const refs = lines(c.git(['for-each-ref', '--format=%(objectname) %(objecttype) %(refname)'])).map((l) => {
     const [sha, type, ...name] = l.split(' ');
