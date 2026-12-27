@@ -61,7 +61,7 @@ export function nightOf(n: NightState, session: string): boolean {
 
 const mtimeOf = (file: string, otherwise: number) => {
   try {
-    return fs.statSync(file).mtimeMs;
+    return fs.statSync(file).mtimeMs; // sync-ok: only after a failed read, in the one step a turn's end waits for (w11689)
   } catch {
     return otherwise;
   }
@@ -126,7 +126,12 @@ export function runningNights(opts: NightReads): (NightState & { file: string })
  * is one of `sessions` (the workers of that checkout).
  */
 export function nightsIn(opts: NightReads & { checkout: string; sessions?: string[] }): (NightState & { file: string })[] {
-  return runningNights(opts).filter((st) => {
+  return nightsOf(runningNights(opts), opts);
+}
+
+/** Of `nights` already read, those of a checkout (nightsIn). */
+export function nightsOf<N extends NightState>(nights: N[], opts: { checkout: string; sessions?: string[]; platform: UnityPlatform }): N[] {
+  return nights.filter((st) => {
     const where = typeof st.checkout === 'string' && st.checkout ? st.checkout : typeof st.builds === 'string' && st.builds ? st.builds : undefined;
     return (!!where && inside(where, opts.checkout, opts.platform)) || !!opts.sessions?.some((id) => nightOf(st, id));
   });

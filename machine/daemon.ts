@@ -122,7 +122,7 @@ import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, swee
 import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
 import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
-import { batchUnityIn, holdKey, holdParts, nightsIn, runningNights, slotRunsFor, switchHoldRefusal, type NightState } from './switchHolds.ts';
+import { batchUnityIn, holdKey, holdParts, nightsOf, runningNights, slotRunsFor, switchHoldRefusal, type NightState } from './switchHolds.ts';
 import { longRunHolds, nightWords, type LongRunHold } from './longRunHold.ts';
 import { liveRunGuardModeOf } from './liveRunGuard.ts';
 import { ReadLog, readLogModeOf } from './readLog.ts';
@@ -11628,11 +11628,11 @@ export class Daemon {
   }
 
   /** w8417: the nights running in a checkout: also one a worker of it started (w11689), `session` among them. */
-  private nightsUnder(checkout: string, session?: string) {
-    const reads = this.nightReads();
-    const key = holdKey(checkout, reads.platform);
-    const sessions = [...this.entries].filter(([, e]) => e.spec?.cwd && holdKey(e.spec.cwd, reads.platform) === key).map(([id]) => id);
-    return nightsIn({ ...reads, checkout, sessions: session ? [...sessions, session] : sessions });
+  private nightsUnder(checkout: string, session?: string, nights = runningNights(this.nightReads())) {
+    const platform = machinePlatformOf(process.platform);
+    const key = holdKey(checkout, platform);
+    const sessions = [...this.entries].filter(([, e]) => e.spec?.cwd && holdKey(e.spec.cwd, platform) === key).map(([id]) => id);
+    return nightsOf(nights, { platform, checkout, sessions: session ? [...sessions, session] : sessions });
   }
 
   /**
@@ -11642,6 +11642,7 @@ export class Daemon {
   private longRunHolds(): LongRunHold[] {
     this.nightsUnknown = undefined;
     try {
+      const nights = runningNights(this.nightReads()); // read once for all of them (w11689)
       // w10826: memoize nightsUnder by cwd within a single stats tick so agents sharing a checkout scan nightly state once.
       const byCwd = new Map<string, ReturnType<Daemon['nightsUnder']>>();
       const holds = longRunHolds(
@@ -11649,7 +11650,7 @@ export class Daemon {
         (cwd) => {
           let hit = byCwd.get(cwd);
           if (!hit) {
-            hit = this.nightsUnder(cwd);
+            hit = this.nightsUnder(cwd, undefined, nights);
             byCwd.set(cwd, hit);
           }
           return hit;
@@ -11657,7 +11658,7 @@ export class Daemon {
       );
       // w11689: a night no live worker here is tied to is held by nothing: said once, so a hold that misses one shows.
       const held = holds.map((h) => h.what).join('; ');
-      for (const n of runningNights(this.nightReads())) {
+      for (const n of nights) {
         if (!held.includes(`pid ${n.pid}`)) this.sayNight(`long-run holds (w11689): night ${n.tag ?? n.date ?? n.file}, attempt ${n.attempt ?? 1}, pid ${n.pid ?? 'unknown'} runs under no live worker of this daemon (its worker ${n.workerSession || 'unnamed'}, checkout ${n.checkout || 'unnamed'}): no worker's moves wait for it here`);
       }
       this.lastLongRuns = holds;
