@@ -1172,6 +1172,9 @@ cmd_rollback() {
   SPLIT_STARTED=1
   STAGE=rollback-wait-deletion
   wait_media_locks
+  # The batch waited for may have begun the log after the undo snapshot: put back, the hub must still know what went.
+  local freed="$DATA/h4-duplicates/removed.jsonl" kept="$UNDO_DIR/data/h4-duplicates/removed.jsonl"
+  if [ -s "$freed" ] && ! cmp -s "$freed" "$kept"; then mkdir -p "${kept%/*}" && cp -p -- "$freed" "$kept.new" && mv -- "$kept.new" "$kept"; fi
   STAGE=rollback
   if [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ]; then
     "$FFF_LIB/fff-cell" archive "$FF_CELL_ID"

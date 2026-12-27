@@ -611,6 +611,9 @@ describe('w11564: files a finished split left behind', () => {
       assert.match((takeToClean(dir, 'media') as { held: string }).held, /^free-originals/);
       release();
       assert.deepEqual(takeToClean(dir, 'media'), { lock: '' });
+      // One whose process is dead holds nothing.
+      write(at(hub, MEDIA_LOCK), JSON.stringify({ who: 'free-originals', pid: spawnSync(process.execPath, ['-e', '0']).pid, at: new Date().toISOString() }));
+      assert.deepEqual(takeToClean(dir, 'media'), { lock: '' });
     } finally {
       (fs as any).writeFileSync = write;
     }

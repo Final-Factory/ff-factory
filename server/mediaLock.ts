@@ -120,7 +120,7 @@ export type CleanTurn = { lock: string } | { held: string };
 
 /**
  * The lock for a clean-up of the running portal. A full disk has no room for a lock and needs the clean-up most: it goes on
- * without one while nobody holds it. The deletion of originals writes to the same disk, so it cannot begin there.
+ * without one while nobody alive holds it. The deletion of originals writes to the same disk, so it cannot begin there.
  */
 export function takeToClean(dataDir: string, who: string): CleanTurn {
   const file = path.join(dataDir, MEDIA_LOCK);
@@ -129,7 +129,8 @@ export function takeToClean(dataDir: string, who: string): CleanTurn {
     return lock ? { lock } : { held: mediaLockHolder(dataDir) };
   } catch (e) {
     if (!['ENOSPC', 'EDQUOT'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
-    return readText(file) === undefined ? { lock: '' } : { held: mediaLockHolder(dataDir) };
+    const text = readText(file);
+    return text === undefined || stale(file, text, Date.now()) ? { lock: '' } : { held: mediaLockHolder(dataDir) };
   }
 }
 

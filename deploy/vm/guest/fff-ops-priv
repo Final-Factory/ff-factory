@@ -524,6 +524,9 @@ case "${1:-help}" in
         if [ $# -eq 2 ]; then exec "$FFFCTL" migrate-h4 free-originals; fi
         [[ ( $# -eq 7 || $# -eq 9 ) && $3 == --apply && $4 == --plan && $5 =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ && $6 == --by && $7 == lothsahn ]] || refuse "migrate-h4 free-originals [--apply --plan ID --by lothsahn [--batches N]]"
         [[ $# -eq 7 || ( $8 == --batches && $9 =~ ^[1-9][0-9]{0,3}$ ) ]] || refuse "migrate-h4 free-originals [--apply --plan ID --by lothsahn [--batches N]]"
+        # Never in a read-only job, which opens with no person's words: the portal writes this before every command of the
+        # worker (w11622), so however the command was wrapped, it is read here. No such word, no deletion.
+        [ "$(jq -r .readOnly "$DATA/ops-readonly.json" 2>/dev/null || true)" = false ] || refuse "this is a read-only diagnosis job, or nothing says that it is not: free-originals --apply waits for a job lothsahn asks for"
         shift
         exec "$FFFCTL" migrate-h4 "$@"
         ;;

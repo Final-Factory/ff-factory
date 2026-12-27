@@ -488,7 +488,7 @@ export function vmChangeProblem(cmd: string): string | undefined {
     if (i < 0) continue;
     const [sub = 'status', form = ''] = words.slice(i + 1);
     const forms = path.posix.basename(words[i]) === 'fffctl' ? FFFCTL_FORMS[sub] : undefined;
-    const changes = path.posix.basename(words[i]) === 'fffctl' ? (forms ? !forms.allowed.length || forms.changes.includes(form) : !/^(-h|--help)$/.test(sub)) : sub === '--pin';
+    const changes = path.posix.basename(words[i]) === 'fffctl' ? (forms ? !forms.allowed.length || forms.changes.some((c) => c.split(' ').every((w, n) => (n ? words.includes(w, i + 3) : w === form))) : !/^(-h|--help)$/.test(sub)) : sub === '--pin';
     if (changes) return `this is a read-only diagnosis job, and ${words.slice(i, i + 3).join(' ')} changes something: report what is needed; it waits for a job the person asks for`;
   }
   return undefined;

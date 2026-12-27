@@ -705,7 +705,8 @@ test('w11622: a read-only job is told to the ssh wrapper before every command, a
 
 test('w11622: which of the VM\'s own commands change something', () => {
   for (const ok of ['fffctl', 'fffctl status', 'fffctl state', 'fffctl conf', 'fffctl conf get BACKUP_TIME', 'fffctl logs 50', 'fffctl vault list --names', 'fffctl config --check', 'fffctl approvals --since 2026-12-01 --split 2026-12-02', 'fffctl cell logs final-factory --since 2026-12-26T22:40Z -n 2000', 'fffctl cell status final-factory', 'fffctl cell help 2>&1 | head -20', 'fffctl project list', 'fffctl --help', 'fff-machine-ssh --check', 'ssh m5 uptime']) assert.equal(vmChangeProblem(ok), undefined, ok);
-  for (const bad of ['fffctl conf set BACKUP_TIME 03:00', 'fffctl restart', 'fffctl update', 'fffctl agents off', 'fffctl user delete x --by ben', 'fffctl apikey revoke x', 'cd /tmp; fffctl restart', 'fff-machine-ssh --pin a@b SHA256:x']) assert.match(vmChangeProblem(bad) ?? '', /read-only/, bad);
+  for (const ok of ['fffctl migrate-h4 free-originals', 'fffctl migrate-h4 check-files --missing']) assert.equal(vmChangeProblem(ok), undefined, ok);
+  for (const bad of ['fffctl migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn', 'fffctl migrate-h4 free-originals --plan x --apply', 'fffctl migrate-h4 undo-copy-files --by ben', 'fffctl conf set BACKUP_TIME 03:00', 'fffctl restart', 'fffctl update', 'fffctl agents off', 'fffctl user delete x --by ben', 'fffctl apikey revoke x', 'cd /tmp; fffctl restart', 'fff-machine-ssh --pin a@b SHA256:x']) assert.match(vmChangeProblem(bad) ?? '', /read-only/, bad);
 });
 
 test('w5508: a harness-turn follow-up is accepted at 59 minutes and refused at 61; a person-turn follow_up still works', async () => {

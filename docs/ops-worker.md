@@ -470,7 +470,8 @@ every `REFUSED` and every `not judged`.
 **How the job reaches the wrapper.** Before every command of the worker the portal writes `data/ops-readonly.json` (is this
 job read-only, and each machine's system); `fff-ops-ssh`, which every `ssh`, `scp` and `sftp` of the worker goes
 through, reads it. A file it cannot read, or a check that cannot start, runs nothing. In such a job the VM's own changing
-commands (`fffctl restart`, `fffctl conf set`, `fff-machine-ssh --pin`) are refused too. The person's own follow-up lifts
+commands (`fffctl restart`, `fffctl conf set`, `fff-machine-ssh --pin`) are refused too; `fffctl migrate-h4 free-originals
+--apply`, which deletes files, by `fff-ops-priv` itself, however the command is wrapped, also when the file is missing. The person's own follow-up lifts
 all of it for that job.
 
 **The switch.** `opsReadOnlyGuard` in the portal's `config.json`: `on` (the default) or `off`, for an owner, applied without

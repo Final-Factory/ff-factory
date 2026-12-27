@@ -559,6 +559,18 @@ h4 rollback --no-wait --by ben >/dev/null || fail "rollback beside a deletion: r
 if out=$(FFF_MEDIA_WAIT=0 h4 run-request); then fail "a rollback ran beside free-originals: $out"; fi
 printf '%s\n' "$out" | matches -F "still deletes files: roll back after it" || fail "the rollback does not say what it waited for: $out"
 [ "$sum0" = "$(hub_sum)" ] || fail "a rollback held off changed the hub"
+# A batch that begins the log of what went while the rollback waits for it: put back, the hub still has that log.
+sleep 300 & held=$!
+printf '{"who":"free-originals","pid":%s}' "$held" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
+( n=0; until compgen -G "$W/srv/fff/.h4-undo.*/data" >/dev/null && [ -e "$W/run/portal.hold" ] || [ $((n += 1)) -gt 600 ]; do sleep 0.1; done
+  mkdir -p "$W/srv/fff/data/h4-duplicates"; echo '{"state":"removed"}' >"$W/srv/fff/data/h4-duplicates/removed.jsonl"; kill "$held" ) &
+h4 rollback --no-wait --by ben >/dev/null || fail "rollback beside a first batch: request failed"
+if out=$(FFF_MEDIA_WAIT=60 FFF_MEDIA_POLL=1 FAKE_JOIN_FAIL=live h4 run-request); then fail "a rollback passed though its join died: $out"; fi
+wait
+[ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] || fail "a rollback put back lost the log of the files that went: $out"
+rm -r "$W/srv/fff/data/h4-duplicates"
+[ "$sum0" = "$(hub_sum)" ] || fail "a rollback put back after a first batch changed more than its log"
+echo "ok: a rollback put back keeps the log of a deletion that began while it waited"
 printf '{"who":"free-originals","pid":%s,"began":"1"}' "$$" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
 echo "ok: a rollback waits for a deletion at work, then gives up and puts the hub back"
 
@@ -569,7 +581,7 @@ sum0=$(hub_sum)
 : >"$W/sc.log"
 if out=$(h4 rollback --restore-backup "$W/old-backup" --by ben); then fail "--restore-backup ran after free-originals: $out"; fi
 printf '%s\n' "$out" | matches -F "use a plain rollback, or add --without-freed-files" || fail "--restore-backup does not say why it refuses: $out"
-[ "$sum0" = "$(hub_sum)" ] && ! matches -E "^(stop|start) " "$W/sc.log" || fail "a refused --restore-backup changed something"
+if [ "$sum0" != "$(hub_sum)" ] || matches -E "^(stop|start) " "$W/sc.log"; then fail "a refused --restore-backup changed something"; fi
 if out=$(h4 rollback --restore-backup "$W/old-backup" --without-freed-files --by ben); then fail "--restore-backup ran beside the portal: $out"; fi
 printf '%s\n' "$out" | matches -F "stop fff-portal.service before rollback" || fail "--without-freed-files did not lift the refusal: $out"
 rm -r "$W/srv/fff/data/h4-duplicates" "$W/old-backup"
