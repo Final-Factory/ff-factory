@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, RESCUE_UNFINISHED, localRemotePath, norm, rescueMarkDirs, unpushedWorkWhy, unsavedCounter } from '../server/cleanup.ts';
 import { Borrowers, type GitWalk, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
+import { journaled } from '../server/cleanupJournal.ts';
 import { SAVED_MARK, gitDirOf, hasCleanSuffix, removeTree, renameAway, withoutCleanSuffix, type Unlock } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { type GitRun, savedScans } from './lightFolders.ts';
@@ -760,7 +761,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
       d.log(`removing ${what}; its work is on ${refs}`);
       // Gone before the first file is: half a clone, should the daemon stop now, is never given its name back.
       if (!tree) fs.rmSync(path.join(doomed, '.git', SAVED_MARK), { force: true });
-      await removeTree(doomed, process.platform, d.unlock);
+      await journaled({ path: dir, bytes, rule: 'closed-clone', why: `a closed worker's clone; its work is on ${refs}` }, () => removeTree(doomed, process.platform, d.unlock));
       done.push({ dir, bytes });
     } finally {
       settling.delete(norm(dir));

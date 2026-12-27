@@ -99,6 +99,7 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { type GitRun, isLightId, LightFolders, looseFiles, scanRepos, unsavedWork } from './lightFolders.ts';
 import { DeleteLog, lastCommits } from './deleteLog.ts';
+import { DeleteJournal } from '../server/cleanupJournal.ts';
 import { splitFolderState } from '../shared/folderState.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
@@ -1122,10 +1123,18 @@ export function cliTempFolders(tempRoot: string): string[] {
 }
 
 /** The clean-up settings the portal last sent, kept in the daemon's folder so they hold while it is down. */
-/** A clean-up log entry for the portal: its item lists cut to 300 each, so one frame stays small. */
+/** A clean-up log entry for the portal: its item lists cut to 300 each, so one frame stays small; how many removed items that left out is said (w11635). */
 export function trimLogEntry(e: object): Record<string, unknown> {
   const out: Record<string, unknown> = { ...(e as Record<string, unknown>) };
-  for (const k of ['removedAll', 'failedAll', 'plannedAll', 'listedAll', 'heldAll', 'planned', 'listed', 'held']) if (Array.isArray(out[k])) out[k] = (out[k] as unknown[]).slice(0, 300);
+  for (const [k, more] of [['removedAll', 'removedMore'], ['earlierAll', 'earlierMore']]) {
+    const all = out[k];
+    if (Array.isArray(all) && all.length > 300) {
+      // The biggest, and what did not end: a cut-off pass's list has them first already.
+      if (k === 'removedAll' && !out.cutOff) out[k] = [...(all as { bytes: number }[])].sort((a, b) => b.bytes - a.bytes);
+      out[more] = (Number(out[more]) || 0) + all.length - 300;
+    }
+  }
+  for (const k of ['removedAll', 'earlierAll', 'failedAll', 'plannedAll', 'listedAll', 'heldAll', 'planned', 'listed', 'held']) if (Array.isArray(out[k])) out[k] = (out[k] as unknown[]).slice(0, 300);
   return out;
 }
 
@@ -3863,6 +3872,7 @@ export class Daemon {
       },
       // w5795: a pass a restart cuts off said at the next start, and every start said, so the log shows passes lost to restarts.
       marker: passMarkerOffLoop(appDirOfConfig(cfg), log),
+      journal: new DeleteJournal(appDirOfConfig(cfg), log),
       started: (trigger, low) => log(`clean-up (${trigger}): pass started${low ? ', below the soft threshold' : ''}`),
       // w8603: the portal keeps it too (portal_logs cleanup), with the step, the time and what went, sent once linked (out's outbox).
       cutOff: (text, m) => {

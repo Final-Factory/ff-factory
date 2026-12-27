@@ -18,6 +18,7 @@ import { clearDeadMounts } from './deadMounts.ts';
 import { isLink, removeLink } from './fsLink.ts';
 import { startCheck } from './startChecks.ts';
 import { AFTER_BORROWERS, borrowersFirst, type Borrowers } from './borrowers.ts';
+import { boundedDeletes, journaled, passJournal, type DeleteJournal, type JournalItem } from './cleanupJournal.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
 import { daemonTempDir, systemTempDir, systemTempEnv } from '../machine/daemonTemp.ts';
 
@@ -3082,14 +3083,16 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
         out.failed.push({ path: it.path, why: 'kept: it is no link any more' });
         return false;
       }
-      if (workersReach(it.path)) await fencedFiles([{ op: 'remove', path: it.path }]);
-      else removeLink(it.path);
+      await journaled({ path: it.path, bytes: 0, rule: it.rule, why: it.why }, async () => {
+        if (workersReach(it.path)) await fencedFiles([{ op: 'remove', path: it.path }]);
+        else removeLink(it.path);
+      }, true);
       out.removed.push({ path: it.path, bytes: 0, rule: it.rule, why: it.why });
       return true;
     }
     // A scene archive is one file: unlinked where it is, so it either goes whole or stays whole, never a renamed half (w10378).
     if (it.archiveAt !== undefined) {
-      await safeUnlink(it.path);
+      await journaled({ path: it.path, bytes, rule: it.rule, why: it.why }, () => safeUnlink(it.path), true);
       out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
       out.bytes += bytes;
       return true;
@@ -3112,7 +3115,7 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
     return false;
   }
   try {
-    await removeTree(doomed, process.platform, unlock);
+    await journaled({ path: it.path, bytes, rule: it.rule, why: it.why }, () => removeTree(doomed, process.platform, unlock));
     if (nested) await noteOurDelete(it.path, times);
     await restoreFolderTimes(times);
     out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
@@ -3171,6 +3174,13 @@ export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: 
   const times: FolderTimes = new Map();
   let nextAsk = Date.now() + recheckMs;
   let stopped: string | undefined;
+  // One line for the lot (a target's stale units are tens of thousands), and one for each whole target nested in it.
+  const journal = passJournal();
+  let lot: number | undefined;
+  let lotSaid = Date.now();
+  const begins = async () => {
+    if (journal) lot ??= await journal.begins({ path: it.path, bytes: 0, rule: it.rule, why: `${it.why}; ${it.members!.length} entries in it` });
+  };
   for (const m of it.members ?? []) {
     if (!within(m, it.path) || norm(m) === norm(it.path)) continue;
     if (busyNow && Date.now() >= nextAsk) {
@@ -3195,9 +3205,18 @@ export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: 
           await noteOurDelete(m, times);
           throw new Error(used);
         }
-        await removeTree(doomed);
-      } else await safeUnlink(m);
+        await begins();
+        if (it.recheck?.includes(m)) await journaled({ path: m, bytes: size, rule: NESTED_RULE, why: it.why, inside: true }, () => removeTree(doomed));
+        else await removeTree(doomed);
+      } else {
+        await begins();
+        await safeUnlink(m);
+      }
       bytes += size;
+      if (lot !== undefined && Date.now() - lotSaid >= 1_000) {
+        lotSaid = Date.now();
+        journal!.ends(lot, 'part', bytes);
+      }
       await noteOurDelete(m, times);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue; // gone meanwhile (w5284)
@@ -3207,6 +3226,7 @@ export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: 
     }
   }
   await restoreFolderTimes(times);
+  if (lot !== undefined) journal!.ends(lot, bytes ? 'gone' : skipped ? 'part' : 'stayed', bytes);
   if (bytes) {
     // The plan's line names the nested targets it meant to take: say which ones stayed (w10356).
     out.removed.push({ path: it.path, bytes, rule: it.rule, why: keptNested.length ? `${it.why}; kept after all: ${keptNested.join(', ')}` : it.why });
@@ -3455,7 +3475,12 @@ export interface PassMarker {
   critical?: boolean;
   /** When the daemon's own steps, before cleanupPass's, last began (w11194). */
   ownAt?: number;
+  /** What it deleted, and what the passes it resumed did (w11635, cleanupJournal.ts); set when a start finds the pass cut off, not kept in the marker. */
+  deleted?: JournalItem[];
 }
+
+/** w11635: a cut-off pass's log entry names this many deletes, the biggest first. */
+export const CUT_OFF_NAMES = 1_000;
 
 /** w9569: a cut-off pass marker newer than this is resumed on the next pass after a daemon restart. */
 export const RESUME_MAX_AGE_MS = 2 * 60 * 60_000;
@@ -3494,9 +3519,13 @@ export function describeCutOff(m: PassMarker, now: number): string {
  * w8603: the clean-up history entry for a pass a restart cut off, for the machine's cleanup-log.jsonl and the portal's
  * (portal_logs cleanup). Before w8603 only the machine's own log had it, with removed 0 whatever the pass had removed, so
  * from the portal a machine whose passes a deploy restart cut off showed no pass at all (m5 and m3, 2026-12-06). It
- * carries the step the pass was in, how long it ran, the steps it had finished and what it had removed by then.
+ * carries the step the pass was in, how long it ran, the steps it had finished and what it had removed by then,
+ * and (w11635) names each item, at most CUT_OFF_NAMES, with `removedMore` for those it leaves out.
  */
 export function cutOffEntry(m: PassMarker, now: number): Record<string, unknown> {
+  const named = boundedDeletes(m.deleted ?? [], CUT_OFF_NAMES);
+  // Counted in the marker and in no journal (its disk took no line).
+  const more = named.more + Math.max(0, (m.soFar?.removed ?? 0) - endedOf(m.deleted ?? []).removed);
   return {
     at: new Date(now).toISOString(),
     trigger: m.trigger,
@@ -3508,8 +3537,22 @@ export function cutOffEntry(m: PassMarker, now: number): Record<string, unknown>
     ...(m.done && Object.keys(m.done).length ? { phasesMs: m.done } : {}),
     removed: m.soFar?.removed ?? 0,
     freedBytes: m.soFar?.bytes ?? 0,
+    ...(named.items.length ? { removedAll: named.items } : {}),
+    ...(more ? { removedMore: more } : {}),
     text: describeCutOff(m, now),
   };
+}
+
+/** For the log entry of a pass that resumed one: what that one had deleted (w11635). */
+function earlierDeletes(resume: PassMarker | undefined): Record<string, unknown> {
+  const { items, more } = boundedDeletes(resume?.deleted ?? [], CUT_OFF_NAMES);
+  return { ...(items.length ? { earlierAll: items } : {}), ...(more ? { earlierMore: more } : {}) };
+}
+
+/** The deletes that ended, as a pass counts them. */
+function endedOf(items: readonly JournalItem[]): PassSoFar {
+  const ended = items.filter((x) => !x.part && !x.inside);
+  return { removed: ended.length, bytes: ended.reduce((n, x) => n + x.bytes, 0) };
 }
 
 // ---------------------------------------------------------------- the runner
@@ -3690,6 +3733,8 @@ export interface CleanupRunnerDeps {
    * not tracked.
    */
   marker?: { load(): PassMarker | undefined; save(m: PassMarker): void; clear(): void };
+  /** What the pass in flight deletes, named as it goes (w11635), so that the next start can say it of a pass cut off. Read only with `marker`. */
+  journal?: DeleteJournal;
   /** A pass starts (not a dry run): said, so a pass a restart cuts off still shows in the log (w5795). */
   started?(trigger: CleanupSummary['trigger'], low: boolean): void;
   /** The words for a pass this start found cut off (describeCutOff), said once at construction. */
@@ -3754,6 +3799,13 @@ export class CleanupRunner {
     if (kept === undefined) deps.staleAt?.save(this.lastStaleAt);
     const cut = deps.marker?.load();
     if (cut) {
+      const deleted = deps.journal?.load(cut.startedAt) ?? [];
+      if (deleted.length) {
+        // The marker's count is of the last step's start.
+        const ended = endedOf(deleted);
+        cut.deleted = deleted;
+        if (ended.removed) cut.soFar = { removed: Math.max(ended.removed, cut.soFar?.removed ?? 0), bytes: Math.max(ended.bytes, cut.soFar?.bytes ?? 0) };
+      }
       deps.cutOff?.(describeCutOff(cut, this.now()), cut);
       deps.marker?.clear();
       const age = this.now() - cut.startedAt;
@@ -3927,6 +3979,7 @@ export class CleanupRunner {
       const startedAt = this.now();
       if (!dryRun) {
         this.d.started?.(trigger, low);
+        await this.d.journal?.begin(startedAt, !!resume);
         this.d.marker?.save({ startedAt, trigger });
       }
       // Each step said in the marker, with the steps done (w5795): a pass cut off mid-plan then names the step that held it.
@@ -3954,7 +4007,8 @@ export class CleanupRunner {
       const passResume: PassResume | undefined = resume ? { done: resume.done ?? {}, ...(resume.soFar ? { soFar: resume.soFar } : {}), ...(ownAt === undefined || this.now() - ownAt >= OWN_STEPS_MS ? { own: true } : {}) } : undefined;
       // No report-only quick plan first any more (w5795): on LothDesktop it took 21 min of a low pass before anything was
       // removed, and no pass that ran it ever finished to report it. Each step of the pass removes its own plan at once.
-      const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step, ownBegun: () => void (ownAt = this.now()) } : {}), ...(passResume ? { resume: passResume } : {}) });
+      const pass = () => this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step, ownBegun: () => void (ownAt = this.now()) } : {}), ...(passResume ? { resume: passResume } : {}) });
+      const r = await (this.d.journal && !dryRun ? this.d.journal.run(pass) : pass());
       const passMs = this.now() - t0;
       const vols = await this.volumes();
       let after = vols.free;
@@ -4032,7 +4086,7 @@ export class CleanupRunner {
           notice = describeShortfall(summary);
         } else this.noticeAt = 0;
       }
-      this.d.log({ ...summary, freeBeforeBytes: before, removedAll: r.removed, failedAll: r.failed.slice(0, 50), plannedAll: r.planned, listedAll: r.listed, heldAll: r.held });
+      this.d.log({ ...summary, freeBeforeBytes: before, removedAll: r.removed, ...earlierDeletes(resume), failedAll: r.failed.slice(0, 50), plannedAll: r.planned, listedAll: r.listed, heldAll: r.held });
       this.last = summary;
       this.freeSamples = summary.freeBytes !== undefined ? [{ at: this.now(), freeBytes: summary.freeBytes }] : [];
       this.d.done(summary, notice);
@@ -4043,6 +4097,7 @@ export class CleanupRunner {
         // so a pass that ran longer than LOW_PASS_MINUTES on a low disk never triggers back-to-back passes with zero gap.
         this.lastPassAt = this.now();
         this.d.marker?.clear();
+        await this.d.journal?.end();
         this.lastEndAt = this.now();
       }
       this.running = false;
@@ -4084,7 +4139,9 @@ export class CleanupRunner {
     let answer: unknown;
     const done = (async () => {
       try {
-        answer = await this.d.firstAlone!(trigger, duringLow, why);
+        const step = () => this.d.firstAlone!(trigger, duringLow, why);
+        // Beside a pass, a cut names what it took too.
+        answer = await (this.d.journal && this.running ? this.d.journal.run(step) : step());
       } catch {
         // its own log line says it; the pass in flight goes on
       } finally {
