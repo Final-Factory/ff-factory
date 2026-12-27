@@ -997,6 +997,90 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T, waiting?: () => void, kind: ty
   }
 }
 
+/**
+ * w11640: why a take, a release or a sweep is under way now, or undefined: a live process holds or waits for the slots' lock or the
+ * looks' lock. `ours`: the owner text of a lock the caller holds itself. A lock or ticket of a stopped process counts only for the
+ * slots' lock, which nobody can hold until the next take clears it.
+ */
+export async function slotTakeUnderWay(root: string, o: { ours?: string; now?: () => number; runs?: (pid: number) => boolean } = {}): Promise<string | undefined> {
+  const now = o.now ?? Date.now;
+  const runs = o.runs ?? pidRuns;
+  const base = slotsBase(root);
+  for (const kind of [SLOTS_LOCK, LOOK_LOCK]) {
+    const lock = path.join(base, kind.lock);
+    const st = await fs.promises.stat(lock).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? undefined : e));
+    if (st instanceof Error) return `${kind.lock} could not be read (${(st as NodeJS.ErrnoException).code ?? st.message})`;
+    if (st) {
+      const text = await fs.promises.readFile(path.join(lock, 'owner'), 'utf8').catch(() => '');
+      const pid = /\bpid=(\d+)\b/.exec(text)?.[1];
+      const dead = now() - st.mtimeMs > LOCK_STALE_MS || (pid !== undefined && !runs(Number(pid)));
+      const who = text.trim() || 'a process not named yet';
+      if (!(o.ours && text === o.ours)) {
+        if (!dead) return `a take, a release or a sweep is under way (${kind.lock} held by ${who})`;
+        if (kind === SLOTS_LOCK) return `the slots' lock was left behind by a stopped process (${who}); the next ffu-slot take or sweep clears it`;
+      }
+    }
+    for (const t of await fs.promises.readdir(path.join(base, kind.line)).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? [] : [e]))) {
+      if (typeof t !== 'string') return `${kind.line} could not be read (${t.code ?? t.message})`;
+      const full = path.join(base, kind.line, t);
+      const seen = await fs.promises.stat(full).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? undefined : { mtimeMs: now() }));
+      const pid = /^\d+-(\d+)-/.exec(t)?.[1];
+      if (seen && pid && runs(Number(pid)) && now() - seen.mtimeMs <= TICKET_FRESH_MS) return `a take, a release or a sweep is under way (process ${Number(pid)} waits in ${kind.line})`;
+    }
+  }
+  return undefined;
+}
+
+export interface SlotsLockHold {
+  /** The owner text this hold wrote, for slotTakeUnderWay. */
+  ours: string;
+  /** Whether the lock is still this hold's. */
+  holds: () => Promise<boolean>;
+  release: () => Promise<void>;
+}
+
+/**
+ * w11640: the slots' lock held by the daemon across an async delete (withLock blocks its thread, which on the daemon's loop would
+ * stop everything). It never takes over a lock and never goes before a waiting take: it waits up to `waitMs` for all of them to be
+ * done, then says why it did not get it. The lock's time is kept fresh while it is held, so no take calls it stale.
+ */
+export async function holdSlotsLock(root: string, who: string, o: { waitMs?: number; pid?: number; runs?: (pid: number) => boolean } = {}): Promise<SlotsLockHold | { why: string }> {
+  const lock = path.join(slotsBase(root), SLOTS_LOCK.lock);
+  const ownerFile = path.join(lock, 'owner');
+  const until = Date.now() + (o.waitMs ?? 30_000);
+  for (;;) {
+    let why = await slotTakeUnderWay(root, { runs: o.runs });
+    if (!why) {
+      const ours = `${who} ${new Date().toISOString()} pid=${o.pid ?? process.pid}\n`;
+      try {
+        await fs.promises.mkdir(lock);
+        try {
+          await fs.promises.writeFile(ownerFile, ours);
+        } catch (e) {
+          await fs.promises.rm(lock, { recursive: true, force: true }).catch(() => {});
+          throw e;
+        }
+        const holds = async () => (await fs.promises.readFile(ownerFile, 'utf8').catch(() => '')) === ours;
+        const beat = setInterval(() => void holds().then((mine) => (mine ? fs.promises.utimes(lock, new Date(), new Date()) : undefined)).catch(() => {}), 60_000);
+        beat.unref();
+        return {
+          ours,
+          holds,
+          release: async () => {
+            clearInterval(beat);
+            if (await holds()) await fs.promises.rm(lock, { recursive: true, force: true, maxRetries: 5 });
+          },
+        };
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST' && !fileBusy(e)) throw e;
+        why = `the slots' lock could not be taken (${(e as NodeJS.ErrnoException).code})`;
+      }
+    }
+    if (Date.now() >= until) return { why };
+    await new Promise((r) => setTimeout(r, LOCK_POLL_MS));
+  }
+}
+
 /** Why a slot's checkout holds work no one else may take over, or undefined when it holds none. */
 export function checkoutWork(d: FfuSlotDeps, id: string): string | undefined {
   const wt = slotCheckout(d.root, id);

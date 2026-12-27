@@ -60,6 +60,7 @@ import { desktopLabel, sanitizeDesktop } from '../shared/desktop.ts';
 import { isFetchingDetail } from '../shared/attachments.ts';
 import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './usage.ts';
 import type { AttachmentStore } from './attachments.ts';
+import { ffuSlotsAsked, type FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import type { ComputerCapacity, BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, FfuSlotsReport, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
 import { ffuSlotFreeOf, keptFfuReport } from '../shared/capacity.ts';
@@ -1650,6 +1651,8 @@ export class MachineManager {
   /** w9691: 10-minute machine usage sample from a daemon, kept on the portal for usage_history (wired by index.ts). */
   usageSample?: (machineId: string, sample: UsageSample) => void;
   private readonly cleanupCalls = new Map<string, { resolve: (s: CleanupSummary) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  /** w11640: ffu_slots clean-ups waiting for their daemon's ffu_slots_cleared. */
+  private readonly ffuSlotClearCalls = new Map<string, { resolve: (r: FfuSlotClearResult) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** w8518: firewall_remove_gone runs waiting for their daemon's remove_gone_result. */
   private readonly removeGoneCalls = new Map<string, { resolve: (a: { ok: boolean; output: string; error?: string }) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** w8091: disk_usage_now calls waiting for their disk_usage_result. */
@@ -2060,6 +2063,33 @@ export class MachineManager {
       } catch (e) {
         clearTimeout(timer);
         this.cleanupCalls.delete(id);
+        reject(e as Error);
+      }
+    });
+  }
+
+  /**
+   * w11640: remove the build output of the named, released ffu slots on the machine and nothing else (machine/ffuSlotClear.ts). A
+   * daemon from before w11640 ignores the message and removes nothing.
+   */
+  async clearFfuSlots(machineId: string, opts: { slots: string[]; dryRun?: boolean; by: string; timeoutMs?: number }): Promise<FfuSlotClearResult> {
+    const m = this.require(machineId);
+    const slots = ffuSlotsAsked(opts.slots) ?? ffuSlotsAsked([])!;
+    if (m.local) throw new Error(`${m.id} is this host: its disk is cleaned by this host's guard (host_recovery "cleanup"), not by its daemon`);
+    if (!this.links.has(m.id)) throw new Error(`machine ${m.id} is offline`);
+    const id = randomUUID();
+    const ms = opts.timeoutMs ?? 30 * 60_000;
+    return new Promise<FfuSlotClearResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.ffuSlotClearCalls.delete(id);
+        reject(new Error(`${m.id} did not answer within ${Math.round(ms / 60_000)} min: its daemon is from before w11640 (then nothing was removed; it must update first), or the link dropped or the delete goes on (cleanup_log shows each slot it removed)`));
+      }, ms);
+      this.ffuSlotClearCalls.set(id, { resolve, reject, timer });
+      try {
+        this.post(m.id, { type: 'ffu_slots_clear', id, slots, ...(opts.dryRun ? { dryRun: true } : {}), by: opts.by });
+      } catch (e) {
+        clearTimeout(timer);
+        this.ffuSlotClearCalls.delete(id);
         reject(e as Error);
       }
     });
@@ -4989,6 +5019,15 @@ export class MachineManager {
         this.cleanupCalls.delete(msg.id);
         if (msg.ok && msg.summary) call.resolve(msg.summary);
         else call.reject(new Error(msg.error ?? `${id}: the clean-up pass failed`));
+        return;
+      }
+      case 'ffu_slots_cleared': {
+        const call = this.ffuSlotClearCalls.get(msg.id);
+        if (!call) return;
+        clearTimeout(call.timer);
+        this.ffuSlotClearCalls.delete(msg.id);
+        if (msg.ok && msg.result) call.resolve(msg.result);
+        else call.reject(new Error(msg.error ?? `${id}: the ffu slots' clean-up failed`));
         return;
       }
       case 'remove_gone_result': {

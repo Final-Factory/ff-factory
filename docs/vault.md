@@ -1811,7 +1811,8 @@ signs it out, and nothing of FF Factory's needs it.
   - The daemon's git makes no second try on the computer's login when its vault token lacks a repository. The portal's own
     calls do, while the switch is off.
   - A project's child daemon with `childGithubMode` on lends no login whatever this switch says (docs/multi-project.md 3.2).
-  - The ops worker's GitHub jobs still go over ssh on m3's or biscuit's own login ([ops-worker.md](ops-worker.md)).
+  - The ops worker's GitHub jobs run in the portal on the job's person's vault token (`ops_github`, w11641;
+    [ops-worker.md](ops-worker.md#git-and-github-jobs-w1869)), so the switch's `portal` key covers them.
 
 ## Decisions
 

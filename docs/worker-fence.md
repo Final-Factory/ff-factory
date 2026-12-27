@@ -1360,8 +1360,8 @@ deletion up and an orchestrator had to find a machine with a working gh login (w
   branches have no such rule, so the guard is their one layer.
 - **A mistaken refusal** (a feature branch matched by a pattern) is fixed with no one at a machine: any worker edits
   `server/protectedBranches.ts` and its cases in `server/branchDelete.test.ts` in its own clone of FF Factory, merges on
-  green CI, and the deploy reaches the machines by itself. Meanwhile the ops worker's route (docs/ops-worker.md, "Git and
-  GitHub jobs") deletes it from a machine's own gh login, which this guard does not run on.
+  green CI, and the deploy reaches the machines by itself. Meanwhile a person
+  deletes it on GitHub: the ops worker's `ops_github` refuses by the same list (w11641).
 
 Code: `checkShell` and `ghApiBranchDelete` in `server/guard.ts`, the list in `server/protectedBranches.ts`. Tests:
 `server/branchDelete.test.ts`.

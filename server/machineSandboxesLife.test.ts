@@ -279,4 +279,22 @@ test('stale output on a machine: the portal sends the ledger facts, a dry run co
   assert.equal(logged[0].machine, 'pc');
   assert.ok((logged.find((l) => l.entry.dryRun)!.entry.plannedAll as unknown[]).length >= 1);
   await assert.rejects(mm.cleanupNow('nosuch'), /no machine|unknown|not found/i);
+
+  // w11640: named ffu slots over the same link: the result and a refusal both come back, and the delete is logged here.
+  const slots = path.join(r.root, 'ffu-sandboxes');
+  fs.mkdirSync(path.join(slots, 'slot1', 'target', 'debug'), { recursive: true });
+  fs.writeFileSync(path.join(slots, 'slot1', 'target', 'debug', 'x'), 'x'.repeat(1000));
+  fs.writeFileSync(path.join(slots, 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1' }] }));
+  const inside = daemon as unknown as { cfg: { root?: string }; freshProcs: unknown; procPlaces: unknown };
+  inside.freshProcs = async () => [{ pid: process.pid, ppid: 1, cmd: 'node' }];
+  inside.procPlaces = async () => [];
+  await assert.rejects(mm.clearFfuSlots('pc', { slots: ['slot1'], by: 'Test' }), /install folder|root/i);
+  inside.cfg.root = r.root;
+  await assert.rejects(mm.clearFfuSlots('pc', { slots: ['slot2'], by: 'Test' }), /slot2: no such ffu slot/);
+  const dryClear = await mm.clearFfuSlots('pc', { slots: ['slot1'], dryRun: true, by: 'Test' });
+  assert.equal(dryClear.rows[0]!.outcome, 'would-remove', JSON.stringify(dryClear));
+  const cleared = await mm.clearFfuSlots('pc', { slots: ['slot1'], by: 'Test' });
+  assert.equal(cleared.rows[0]!.outcome, 'removed', JSON.stringify(cleared));
+  assert.ok(!fs.existsSync(path.join(slots, 'slot1', 'target')));
+  await until('the delete logged on the portal', () => logged.some((l) => l.entry.trigger === 'ffu-slots' && l.entry.by === 'Test' && Number(l.entry.freedBytes) >= 1000));
 });

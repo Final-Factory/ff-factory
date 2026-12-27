@@ -377,7 +377,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w11633 (no bump): `own_github` (portal to daemon), the vault token for the daemon's own git and gh, sent only to a daemon whose
 // hello offered `ownGithub`; an older portal ignores the offer and sends none, and the daemon then uses the computer's login and
 // says so in its log. `gh_login` (daemon to portal) is gone: this portal drops an older daemon's, an older portal misses it.
-const DECIDED = { protocol: 9, fingerprint: 'd4d5d666727cf9c9' };
+// w11640 (no bump): `ffu_slots_clear` (portal to daemon) and its answer `ffu_slots_cleared`: machine_cleanup's ffu_slots. A new message, not
+// a field of `cleanup_now`, so that an older daemon ignores it and removes nothing (the call times out and says so) instead of running a
+// whole pass; an older portal never sends it.
+const DECIDED = { protocol: 9, fingerprint: '906edef767e50f9c' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
