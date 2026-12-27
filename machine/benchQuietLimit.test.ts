@@ -314,12 +314,37 @@ for (const o of OSES) {
   });
 }
 
+for (const o of OSES) {
+  test(`${o.os}: the shared worlds right under the worker folder are standing servers (w11514, t00000814)`, async () => {
+    const at = (w: string) => (o.os === 'win32' ? `D:\\ffw\\${w}\\bin\\ffu-server.exe` : `/home/u/ffw/${w}/bin/ffu-server`);
+    const [main, ff1] = [at('ffu-world'), at('ffu-world-ff1')];
+    const m = machine(o, {
+      procs: [
+        { pid: 500, ppid: 1, cmd: `${main} --dir x/ffu-world/sector --start factory:2000:1 --tps 16 --listen 100.64.0.1:7777` },
+        { pid: 501, ppid: 500, cmd: `${main} --ffu-crash-monitor @ffu-crash-500-1 x/crashes ffu-server 500` },
+        { pid: 600, ppid: 1, cmd: `${ff1} --dir x/ffu-world-ff1/sector --start world-file:x/start.world --tps 16 --listen 100.64.0.1:7778` },
+        { pid: 601, ppid: 600, cmd: `${ff1} --ffu-crash-monitor @ffu-crash-600-1 x/crashes ffu-server 600` },
+      ],
+      envs: {},
+      holder: holderOf('t00000814'),
+    });
+    await m.tick();
+    assert.deepEqual(m.w.looks[0].running, []);
+    assert.deepEqual(m.w.looks[0].standing, [main, ff1].map((p) => p.replace(/\\/g, '/')));
+    assert.deepEqual([...m.w.stopped], []);
+  });
+}
+
 test('a server from a cargo target, a worker install or a session is no standing one (w11514)', async () => {
   const none = () => false;
   for (const cmd of [
     '/home/u/src/ffu/target/release/ffu-server --listen :1',
     '/home/u/ffw/ffu-slots/2/bin/ffu-server --listen :1',
     'D:\\ffw\\ffu-slots\\2\\bin\\ffu-server.exe --listen :1',
+    '/home/u/ffw/sandboxes/agent-work/a/ffu-world/bin/ffu-server --listen :1',
+    '/home/u/ffw/tmp/ffa-1/ffu-world/bin/ffu-server --listen :1',
+    '/home/u/ffw/ffu-worlds/bin/ffu-server --listen :1',
+    '/home/u/ffw/ffu-world/target/release/bin/ffu-server --listen :1',
     '/home/u/ffu-world/bin/ffu-headless serve',
     'ffu-server --listen :1',
   ])

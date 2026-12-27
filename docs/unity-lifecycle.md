@@ -617,7 +617,7 @@ w1832), the daemon:
 - **writes down what ran beside a timed turn (w11514)**: `machine/benchOverlap.ts` keeps
   `<root>/daemon/bench.queue/<ticket>/overlap.json`: the builds that ran (past the cap, or a person's, which is never
   paused), the CI jobs that ran, each with its times and why, and the times nobody looked (over 60 s, a daemon restart).
-  An installed FFU server of no session (biscuit's `ffu-world` services, `<world>/bin/ffu-server`) runs beside every turn alike:
+  An installed FFU server of no session (biscuit's `ffu-world` services, `<worker root>/ffu-world[-ff1]/bin/ffu-server`) runs beside every turn alike:
   the result names it as a standing server and does not call the turn disturbed for it (`standingServer`). The
   game repo's `bench_queue.py` prints it in the turn's result ("quiet to its end", "NOT QUIET: ...", "NOT RECORDED ..."), and
   a `timed_run` has it in its summary, `contention.txt` and `run.json` (`beside`). In a turn's last 5 minutes the daemon also
