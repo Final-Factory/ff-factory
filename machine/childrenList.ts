@@ -26,6 +26,8 @@ export interface ChildRecord {
   leavingSince?: string;
   /** w11573: an admin asked for it without waiting: its daemon stops and the workers still running here are ended. No file is deleted. */
   forced?: true;
+  /** w11567: its work runs inside the main daemon: no daemon of its own is started (childInside.ts). Nothing writes it yet. */
+  inside?: unknown;
 }
 
 /** The parent's list of its children: `<parent appDir>/children.json`. */
