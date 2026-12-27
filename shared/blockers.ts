@@ -409,7 +409,7 @@ export const BLOCKER_KIND_HELP: Record<WorkBlockerKind, string> = {
   deploy: "a deploy (ref: a machine id for that machine's daemon update; none for the portal): clears when a different commit runs there",
   machine: 'a machine offline or asleep (ref: its id): clears when it is online',
   usage: "a Claude account's usage limit or pool hold (ref: the vault token's name as the pool shows it, \"vault-lothsahn-1\" or \"vault-lothsahn-1 …EAAA\", or the person whose pool it is, \"lothsahn\"; another account by its email or label; until: when the hold ends, optional, the pool's first reset is filled in): clears when that pool can serve a worker again or at until, whichever comes first, and the request's worker is resumed then (w1126)",
-  lock: 'a shared lock or a named hold (ref: its name, "lab.lock" for the nightly lab; holder: the request holding it, if one does; until: when to look again): clears when the holder closes or reports, at until, or, for lab.lock only, when the nightly lab next reports. With no holder or until, any other name stays until somebody clears it',
+  lock: 'a shared lock or named hold (ref: its name; holder: the request holding it; until: when to look again): clears when the holder closes or reports, at until, or, ref "lab.lock" only, when the nightly lab reports; else by hand',
   time: 'a time (until: ISO): clears when it passes',
   ci: 'CI or checks on a pull request (ref: "owner/repo#123"): clears when no check is still running, or the PR merged or closed',
   pr: 'a pull request MERGING (ref: "owner/repo#123"): clears when it merges; one closed without merging asks the requester. Use it for "wait for #1291 to merge"; ci clears when the checks finish, merged or not',
