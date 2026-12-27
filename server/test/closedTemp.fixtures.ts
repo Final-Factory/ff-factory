@@ -32,6 +32,7 @@ export interface Inner {
   sending: Map<string, Promise<void>>;
   closedSince: ClosedSince;
   doneSince: ClosedSince;
+  lightSince: ClosedSince;
   sweeper: SessionSweeper;
   cleanupSettings: { staleOutput?: object };
   noteClosed(): void;
@@ -79,6 +80,7 @@ export function place(t: TestContext, programs = false) {
   let now = Date.now();
   i.closedSince = new ClosedSince(() => now);
   i.doneSince = new ClosedSince(() => now);
+  i.lightSince = new ClosedSince(() => now);
   const pass = (min: number) => {
     for (let n = 0; n < min; n++) {
       now += MIN;

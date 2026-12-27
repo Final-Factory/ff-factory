@@ -1184,7 +1184,9 @@ function Watch-RebootStep($daemonPid) {
   if (-not $stuckSince) { return }
   $mins = [int](((Get-Date).ToUniversalTime() - $stuckSince).TotalMinutes)
   $script:portalHold = $null
-  if ($daemonPid) {
+  # w11685: the daemon swaps its heartbeat in, and a read in the swap finds none or finds it busy (Put-File's note): read again,
+  # up to 20 tries 50 ms apart. One failed read dropped the hold below, and the machine rebooted.
+  for ($try = 1; $daemonPid -and $try -le 20; $try++) {
     try {
       $a = Get-Content -LiteralPath $aliveFile -Raw -ErrorAction Stop | ConvertFrom-Json
       # Written since the stuck state began: with supervisor-warn-only a stuck daemon keeps its pid, and its last heartbeat,
@@ -1198,7 +1200,8 @@ function Watch-RebootStep($daemonPid) {
         $u = $a.portalUnreachable
         if ($u -and $u.at -and ((Get-Date).ToUniversalTime() - (To-Utc $u.at)).TotalSeconds -le $portalHoldS) { $script:portalHold = [string]$u.why }
       }
-    } catch { }
+      break
+    } catch { if ($try -lt 20) { Start-Sleep -Milliseconds 50 } }
   }
   if ($rebootSaid -or ((Get-Date).ToUniversalTime() - $stuckSince).TotalSeconds -lt $rebootAfterS) { return }
   $skip = Reboot-Skip $daemonPid

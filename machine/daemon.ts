@@ -33,7 +33,7 @@ import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newSt
 import { agentGitBash, agentGitPathDir, agentGitProblem, gitBashPath } from '../server/agentGit.ts';
 import { createRequire } from 'node:module';
 import { CATALOG, buildOptions, githubCredentialEnv, type CatalogTool, type LaunchSpec, type ToolHandler } from '../server/launch.ts';
-import { MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
+import { type LightSweepAsk, MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
 import { writeFileDurable } from '../server/durable.ts';
 import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts';
 import { LoopTally, StallProfiler } from '../server/stallProfile.ts';
@@ -45,6 +45,7 @@ import { logOffLoop } from './logThread.ts';
 import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
 import { raiseDaemonPriority } from './daemonPriority.ts';
 import { startLinkBeat, type LinkBeat } from './linkBeat.ts';
+import { startHandling, type Handling } from './handling.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfRebootAsync, writeAliveAsync, type PortalUnreachable } from './selfReboot.ts';
 import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
@@ -98,13 +99,13 @@ import { editorOfNoProject } from '../server/staleLock.ts';
 import { TRIM_DEFAULTS, projectOpen, staleCacheEntries, trimLibraryCaches, type TrimPolicy } from '../server/cacheTrim.ts';
 import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
-import { type GitRun, isLightId, LightFolders, looseFiles, scanRepos, unsavedWork } from './lightFolders.ts';
+import { type GitRun, isLightId, LightFolders, type SweepChecks, looseFiles, scanRepos, unsavedWork } from './lightFolders.ts';
 import { absent, lookBegins, unsavedFiles } from './closedTempUnsaved.ts';
+import { UNTOLD, WorkerFilesLook, folderUserOf } from './workerFilesLook.ts';
 import { savedInBuildWhy } from '../server/savedInBuild.ts';
-import { WorkerFilesLook, folderUserOf } from './workerFilesLook.ts';
 import { DeleteLog, lastCommits } from './deleteLog.ts';
 import { DeleteJournal } from '../server/cleanupJournal.ts';
-import { splitFolderState } from '../shared/folderState.ts';
+import { splitFolderState, SWEEP_WAITS, UNCHECKED } from '../shared/folderState.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
 import { childGitHomeDir, childGitLaunch, runPlaces, socketFenceProblem } from './childGit.ts';
@@ -211,7 +212,7 @@ import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
-import { keepSetAsides, keepSleepers } from './ffuSlotPlaces.ts';
+import { SleeperClock, keepSetAsides, keepSleepers } from './ffuSlotPlaces.ts';
 import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, sessionPriority, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase, type FfuSlotState } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
 import { cloneStranger, SandboxWorkers, UNRECORDED, everyWorkerNoted, workersNoted } from './sandboxWorkers.ts';
@@ -253,7 +254,7 @@ import { runnerCpuMode } from './runnerCpu.ts';
 import { RunnerConsoleHook } from './runnerConsoleHook.ts';
 import { TerminalWindowsPass } from './terminalWindows.ts';
 import { daemonTempDir } from './daemonTemp.ts';
-import { FolderLock } from './folderLock.ts';
+import { FolderLock, folderLockMode } from './folderLock.ts';
 import { labelTempFolder, scopeOf } from './scopeLabel.ts';
 import { doorHolds, doorMode, doorRefusal, type DoorLink, type Owners } from './door.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
@@ -1375,6 +1376,8 @@ export class Daemon {
   private stallProfiler?: StallProfiler;
   /** w6555: the thread that sees the loop frozen while it is frozen (the loop watch can say so only after). */
   private freezeWatch?: FreezeWatch;
+  /** w11567: whose message is being handled, on disk for the daemon after a death. */
+  private handling?: Handling;
   /** w8416: the side beat thread (machine/linkBeat.ts): keeps the portal link while one long file call holds the main loop. */
   private linkBeat?: LinkBeat;
   private stopped = false;
@@ -1656,6 +1659,10 @@ export class Daemon {
   private closedSince = new ClosedSince();
   /** Likewise since when each is finished or closed (finishedSessionDirs), for the bulk of a finished worker's folder. */
   private doneSince = new ClosedSince();
+  /** w11705: likewise since when each worker of a light folder is over it (lightNotOver). */
+  private lightSince = new ClosedSince();
+  /** w11705: the workers of each light folder here, by its path, with how each is with it: those noted in it, and those the portal's sweep named. */
+  private readonly lightWorkers = new Map<string, Map<string, LightHold>>();
   private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; steadySlotTrim?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
 
   /**
@@ -4915,7 +4922,7 @@ export class Daemon {
 
   /** w11687: closedLongEnough for a worker the portal removed: nothing waits for it at this moment, and it was removed closedSessionMinutes ago. */
   private removedLongEnough(id: string): boolean {
-    return !this.rootPeers.readForDeleteNow() && this.wasRemoved(id) && !this.removing.has(id.toLowerCase()) && !this.sessionNotClosed(id, true) && !this.heldByPeer(id)
+    return !this.rootPeers.readForDeleteNow() && this.wasRemoved(id) && !this.removing.has(id.toLowerCase()) && !this.sessionNotClosed(id, 'removed') && !this.heldByPeer(id)
       && !this.hostSessions.get(id)?.hostRunning && Date.now() - this.removedWorkers.when(id)! >= this.closedMinutes() * 60_000;
   }
 
@@ -5259,6 +5266,88 @@ export class Daemon {
     const closed = [...this.tempIds].filter((id) => this.sessionClosed(id));
     this.closedSince.note(closed);
     this.doneSince.note([...closed, ...this.finishedIds()]);
+    this.noteLightOver();
+  }
+
+  /** Worker `id` runs again: every wait for it starts anew once it is closed again. */
+  private dropClosed(id: string): void {
+    this.closedSince.drop(id);
+    this.doneSince.drop(id);
+    for (const p of this.lightWorkers.keys()) this.lightSince.drop(lightKey(p, id));
+  }
+
+  /** w11705: as noteClosed, for the workers of the light folders here: most have a temp folder here too, but not all. */
+  private noteLightOver(): void {
+    const paths = new Set<string>();
+    for (const { path: p } of this.light.list()) {
+      paths.add(p);
+      this.lightWorkersOf(p);
+    }
+    for (const p of this.lightWorkers.keys()) if (!paths.has(p)) this.lightWorkers.delete(p);
+    this.lightSince.note([...this.lightWorkers].flatMap(([p, of]) => [...of].flatMap(([id, how]) => (this.lightNotOver(id, how) ? [] : [lightKey(p, id)]))));
+  }
+
+  /**
+   * The workers of the light folder at `p`: 'here', or 'left' where the portal's sweep said so (`ask`). One noted in it that the sweep
+   * does not name is recorded in another folder by now ('moved').
+   */
+  private lightWorkersOf(p: string, ask?: LightSweepAsk): Map<string, LightHold> {
+    const of = ask ? new Map(ask.workers.map((w): [string, LightHold] => [w, ask.left.includes(w) ? 'left' : 'here'])) : (this.lightWorkers.get(p) ?? new Map<string, LightHold>());
+    for (const w of workersNoted(p) ?? []) if (!of.has(w)) of.set(w, ask ? 'moved' : 'here');
+    this.lightWorkers.set(p, of);
+    return of;
+  }
+
+  /**
+   * w11705: why worker `id` may come back to its light folder, or undefined. As for a closed worker's temp folder, but that requests
+   * other workers took over do not hold it: the portal places it anew. One that left the folder resumes in another whatever waits for it, so
+   * only what runs or starts counts; one that moved may even run, in its other folder.
+   */
+  private lightNotOver(id: string, how: LightHold): string | undefined {
+    if (this.heldByPeer(id)) return 'the other daemon on this root holds its worker';
+    if (how === 'moved') return undefined;
+    const on = this.owners?.[id]?.requests ?? [];
+    const but = how === 'left' ? 'left' : on.length && on.every((r) => !r.with) ? 'handed over' : undefined;
+    return this.sessionNotClosed(id, but) ?? (this.hostSessions.get(id)?.hostRunning ? 'its agent host may still run' : undefined);
+  }
+
+  /** w11705: why light folder `id` must stay for its workers, for now: one runs, starts or may come back to it, or is over it for less than the wait of a closed worker's folder. */
+  private async lightWaits(id: string, p: string, of: Map<string, LightHold>, since: number): Promise<string | undefined> {
+    const peers = await this.rootPeers.readForDelete();
+    if (peers) return peers;
+    if ((this.startingIn.get(id.toLowerCase()) ?? 0) > Date.now()) return 'a worker is starting in it';
+    if (this.lightBusy(id, since)) return 'an agent runs in it, or a message to one is on its way';
+    if (this.ws?.readyState !== WebSocket.OPEN || this.welcomedLink !== this.ws) return 'the portal is not connected';
+    for (const [w, how] of of) {
+      const why = this.lightNotOver(w, how);
+      if (why) return `its worker ${w} is not done with it: ${why}`;
+    }
+    const mins = this.closedMinutes();
+    return [...of].some(([w, how]) => how !== 'moved' && this.lightSince.closedMs(lightKey(p, w)) < mins * 60_000) ? `${CLOSED_LATELY} ${mins} min` : undefined;
+  }
+
+  /**
+   * w11705: what the portal's sweep of finished workers' light folders asks here, with the checks of the closed workers' temp folder
+   * clean-up (w11679): throws while the folder must wait, before anything asks git or a remote; answers what `LightFolders.remove` asks later.
+   */
+  private async lightSweepChecks(id: string, p: string, ask: LightSweepAsk, since: number): Promise<SweepChecks> {
+    const stays = (why: string) => new Error(`delete refused: light folder ${id}: ${why}; nothing was deleted; ${SWEEP_WAITS}`);
+    const of = this.lightWorkersOf(p, ask);
+    this.noteLightOver(); // one named here for the first time starts its wait now
+    const waits = () => this.lightWaits(id, p, of, since);
+    const early = await waits();
+    if (early) throw stays(early);
+    if (this.workerTempsKept()) throw stays('the clean-up of stale output is on dry-run here, so it is only listed as one that would go (machines.cleanup.staleOutput)');
+    const used = await this.filesLook.inUse(p).catch((e: Error) => `whether something uses it ${UNTOLD} (${e.message})`);
+    // Time alone does not make it readable: said as every other look that got no answer.
+    if (used?.includes(UNTOLD)) throw new Error(`delete refused: light folder ${id}: ${used}; ${UNCHECKED}`);
+    if (used) throw stays(used);
+    const saidDone = of.size > 0 && [...of.keys()].every((w) => this.saidDone.has(w));
+    return {
+      ...(saidDone ? {} : { files: (at, saved) => unsavedFiles(at, '', undefined, saved) }),
+      begins: lookBegins,
+      again: async (at, gone, from) => (await waits()) ?? (await this.filesLook.inUse(at, gone, from)) ?? (await waits()), // the look between took time
+    };
   }
 
   /** The workers with a folder here, as the last half minute's look read them: one not in it yet only waits longer. */
@@ -5404,21 +5493,23 @@ export class Daemon {
   /**
    * w11174: why worker `id` may still come back to what it left running, or undefined once its work is closed. Stricter than
    * sessionClosed, for ending programs: only on the portal's word over a link that is up now, and with no check-in, queued
-   * message or standing agent (server/machines.ts mayReturnOf) and no agent host that may still run. `removed` (w11687): asked of a
-   * worker the portal removed, which it does not know any more.
+   * message or standing agent (server/machines.ts mayReturnOf) and no agent host that may still run. `but`: its requests are all with
+   * other workers now ('handed over'), it resumes elsewhere whatever waits for it ('left'; both w11705, lightNotOver), or the portal
+   * removed it and does not know it any more ('removed', w11687).
    */
-  private sessionNotClosed(id: string, removed = false): string | undefined {
+  private sessionNotClosed(id: string, but?: 'handed over' | 'left' | 'removed'): string | undefined {
     if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed || this.welcomedLink !== this.ws) return 'the portal is not connected';
     if (!this.owners || !this.mayReturn) return 'the portal does not say which workers may come back';
     if (this.sessionLive(id)) return 'it runs';
     if (this.sending.has(id)) return 'a message to it is on its way';
     if ((this.comingUp.get(id) ?? 0) > Date.now()) return 'it is starting';
     if (!/^[\w-]+$/.test(id)) return 'its id is not a worker id';
-    if (!removed && !this.portalKnows(id)) return unknownWorkerWhy(id);
-    if (this.owners[id]) return 'it is on a request that is not closed';
-    if (this.resumable.has(id)) return 'a request still waits for it';
-    if (this.wakes.has(id)) return 'it has a check-in set';
-    if (this.mayReturn.has(id)) return 'it may be started again (a queued message, a standing agent, a cut-off turn or a build that paused it)';
+    if (but !== 'removed' && !this.portalKnows(id)) return unknownWorkerWhy(id);
+    const elsewhere = but === 'handed over' || but === 'left';
+    if (!elsewhere && this.owners[id]) return 'it is on a request that is not closed';
+    if (!elsewhere && this.resumable.has(id)) return 'a request still waits for it';
+    if (but !== 'left' && this.wakes.has(id)) return 'it has a check-in set';
+    if (but !== 'left' && this.mayReturn.has(id)) return 'it may be started again (a queued message, a standing agent, a cut-off turn or a build that paused it)';
     const host = path.join(this.hostsRoot, id);
     if (this.hosted && fs.existsSync(host) && hostLook(host) !== 'gone') return 'its agent host may still run';
     return undefined;
@@ -5842,6 +5933,8 @@ export class Daemon {
 
   /** What a clean-up worker may delete is judged by the ledger's facts, not by a list in its brief (server/cleanupFolders.ts, w1379). */
   private cleanupFacts(): CleanupFacts {
+    const steady = this.pool.isSettled && !!this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure === 'normal'; // w11648: the usual rules under memory pressure, and while it is not known
+    const sleepersSince = this.sleeperClock.note(steady && this.ws?.readyState === WebSocket.OPEN && this.welcomed, path.join(this.cfg.root ?? '', FFU_SLOTS_DIR), Date.now());
     const c = this.cfg;
     const peer = this.rootPeers.view();
     // w3217: a session whose agent host runs counts even with no entry here (one not adopted, or not yet listed).
@@ -5876,7 +5969,8 @@ export class Daemon {
       ...(this.pool.isSettled && this.currentPool()?.diskCriticalGB !== undefined ? { criticalFreeGB: this.currentPool()!.diskCriticalGB } : {}),
       // w8726: the pool's warning line; an ffu-slot take keeps a cold build from taking free disk below it (ffuSlotAdmission.ts).
       ...(this.pool.isSettled && this.currentPool()?.diskWarnGB !== undefined ? { warnFreeGB: this.currentPool()!.diskWarnGB } : {}),
-      ...(this.pool.isSettled && this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure === 'normal' ? { steadyFfu: true } : {}), // w11648: the usual rules under memory pressure, and while it is not known
+      ...(steady ? { steadyFfu: true } : {}),
+      ...(sleepersSince ? { sleepersSince } : {}),
       ...(this.timed ? { timedRuns: this.timed.active() } : {}),
       // w5280: the pool's Library seed, whose stale cache entries ff-leftovers lists (cleanupFolders.ts judgeSeedLibraryPath).
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
@@ -5896,6 +5990,9 @@ export class Daemon {
 
   /** w8518: one removal at a time on this machine (a second ask while one runs is answered at once). */
   private removeGoneRunning = false;
+
+  /** w11648: since when the portal could have resumed a worker asleep in the slot line. */
+  private readonly sleeperClock = new SleeperClock();
 
   /**
    * w8518 (lothsahn, for w8483): `worker.ts prompt-rules --remove-gone` on this worker install, run by the daemon for a worker
@@ -6170,6 +6267,9 @@ export class Daemon {
   }
 
   start() {
+    this.portals.only.project.name = scopeOf(this.cfg);
+    this.handling = startHandling(appDirOfConfig(this.cfg), (line) => log(line));
+    void this.light.restoreLooked().then((back) => back.length && log(`light folders: put back what a sweep cut short had renamed for its last look: ${back.join(', ')} (w11705)`));
     void this.light.emptyTrash().then((gone) => gone.length && log(`light folders: removed what a delete cut short left: ${gone.join(', ')}`));
     // The agents the daemon before this one left running (w605), before the hello names the live ones.
     try {
@@ -6720,6 +6820,7 @@ export class Daemon {
       bodyLimits: { 'eval/run': EVAL_BODY_LIMIT },
       ...(this.cfg.root ? { benchLock: benchLockDir(this.cfg.root) } : {}),
       log: (line) => log(line),
+      handling: this.handling,
     });
     this.rpc.start().catch((e: Error) => log(`daemon rpc: could not listen: ${e.message}; unity-slot and bench calls run ungated`));
   }
@@ -6764,6 +6865,7 @@ export class Daemon {
     this.loopWatch?.stop();
     this.stallProfiler?.stop();
     this.freezeWatch?.stop();
+    this.handling?.stop();
     this.linkBeat?.stop();
     this.slots.close();
     // Not on purpose (a redeploy, a restart, logging off): each agent keeps its restart marks (turnOpenSince), so the
@@ -6885,7 +6987,9 @@ export class Daemon {
       this.lastPong = Date.now();
       try {
         const m = JSON.parse(String(d)) as ToDaemon;
-        loopRun(`link ${m.type}`, () => inProject(this.portals.only.project, () => this.onMessage(m)));
+        const what = `link ${m.type}`;
+        const handle = () => this.onMessage(m);
+        loopRun(what, () => inProject(this.portals.only.project, () => (this.handling ? this.handling.run(what, handle) : handle())));
       } catch (e) {
         log('bad message:', (e as Error).message);
       }
@@ -11686,13 +11790,11 @@ export class Daemon {
       e = { s, seq: lastSeq };
       holder.e = e;
       this.entries.set(info.id, e);
-      this.closedSince.drop(info.id);
-      this.doneSince.drop(info.id);
+      this.dropClosed(info.id);
     } else if (!e.s.live) {
       // The portal owns naming, model and mode; a resume id only if this daemon has none (it restarted).
       Object.assign(e.s.info, { title: info.title, model: info.model, permissionMode: info.permissionMode, sdkSessionId: e.s.info.sdkSessionId ?? info.sdkSessionId });
-      this.closedSince.drop(info.id); // w11194: also when it ends again before the next look
-      this.doneSince.drop(info.id);
+      this.dropClosed(info.id); // w11194: also when it ends again before the next look
     }
     e.seq = Math.max(e.seq, lastSeq);
     if (e.s instanceof HostedSession) e.s.seq = Math.max(e.s.seq, lastSeq);
@@ -11801,8 +11903,7 @@ export class Daemon {
     const e: Entry = { s, seq: 0, ...(place ? { spec: place as LaunchSpec } : {}) };
     holder.e = e;
     this.entries.set(h.sessionId, e);
-    this.closedSince.drop(h.sessionId);
-    this.doneSince.drop(h.sessionId);
+    this.dropClosed(h.sessionId);
     if (s.adopt()) {
       e.seq = s.seq;
       // w11548: one an older daemon started, or started with the fence off, carries no mark and ends here; its next message starts it inside.
@@ -12080,6 +12181,8 @@ export class Daemon {
   private async sweepLeavings() {
     await this.retryLowCopies().catch((e: Error) => log(`tools/low: the old copies could not be tried again: ${e.message} (w11175)`));
     if (!this.leavings || !this.welcomed) return;
+    const back = await this.light.restoreLooked();
+    if (back.length) log(`light folders: put back what the sweep had renamed for its last look: ${back.join(', ')} (w11705)`);
     const trash = await this.light.emptyTrash();
     const pass = await this.leavings.sweep(this.lightLimit);
     const removed = [...trash, ...pass.removed];
@@ -13157,8 +13260,10 @@ export class Daemon {
               if (runs) throw new Error(`light folder ${msg.sandbox}: ${runs}`);
               const at = this.light.pathOf(msg.sandbox);
               const there = !!at && fs.existsSync(at);
+              // w11705: the portal's sweep, not a person or the folder limit.
+              const sweep = there && msg.sweep && msg.force !== true && msg.retire !== true ? await this.lightSweepChecks(msg.sandbox, at, msg.sweep, since) : undefined;
               const last = there ? await lastCommits(at) : '';
-              const text = await this.light.remove(msg.sandbox, { ...given, busy: () => this.lightBusy(msg.sandbox, since) });
+              const text = await this.light.remove(msg.sandbox, { ...given, ...(sweep ? { sweep } : {}), busy: () => this.lightBusy(msg.sandbox, since) });
               if (there && !fs.existsSync(at)) report({ checked, last });
               return text;
             }).then((text) => {
@@ -13528,6 +13633,10 @@ export function useChildLogins(cfg: DaemonConfig): void {
   guardFiles((line) => log(line));
 }
 
+/** w11705: how a worker is with a light folder it was in (Daemon.lightWorkersOf). */
+type LightHold = 'here' | 'left' | 'moved';
+const lightKey = (p: string, id: string): string => `${p}\0${id}`;
+
 /** w11555: moveClaudeHome's carry of settings.json, which had no fence to write in yet at the start: tried until it is done, half an hour at most. */
 function carryWhenFenced(env: NodeJS.ProcessEnv, say: (line: string) => void, left = 60): void {
   const [legacy, dir] = [env[LEGACY_VAR], env[WORKER_VAR]];
@@ -13551,8 +13660,6 @@ if (isMainModule(import.meta.filename)) {
   // w11127: FF_LOG_THREAD=off (daemon.json "env") writes the log on the loop again.
   const logThread = process.env.FF_LOG_THREAD !== 'off' && logOffLoop();
   log(`log thread: ${logThread ? 'on' : 'off'} (w11127)`);
-  // w11567: whether another daemon runs from this folder: said, never waited for. FF_FOLDER_LOCK=off (daemon.json "env") takes no lock.
-  if (process.env.FF_FOLDER_LOCK !== 'off') void new FolderLock({ appDir: appDirOfConfig(cfg), log: (line) => log(line) }).start();
   // w11633: the daemon's own git and gh ask the vault token its portal sends, from the first call on.
   useVaultGithub((line) => log(line));
   // w6077: programs start from a thread of their own, not the loop (server/spawnThread.ts): starting one PowerShell held BEAST's
@@ -13566,6 +13673,26 @@ if (isMainModule(import.meta.filename)) {
   // w11174: a stopped worker's programs that run the daemon's own node: FF_NODE_ORPHANS=off|log|end (machine/nodeOrphans.ts).
   log(`node orphans: ${nodeOrphanMode(process.env.FF_NODE_ORPHANS)} (w11174)`);
   log(`probe guard: ${useProbeGuard(process.env.FF_PROBE_GUARD, (line) => log(line))} (w6784)`);
+  // w11567: after the line above, by which an update knows a daemon that is starting, and before anything on disk is touched.
+  void folderIsOurs(cfg).then(() => runDaemon(cfg));
+}
+
+/** w11567: waits while another daemon runs from this folder (machine/folderLock.ts). No top-level await: a module that imports this one would wait too. */
+async function folderIsOurs(cfg: DaemonConfig): Promise<void> {
+  const mode = folderLockMode(process.env.FF_FOLDER_LOCK);
+  if (mode === 'off') return;
+  const lock = new FolderLock({ appDir: appDirOfConfig(cfg), log: (line) => log(line) });
+  if (mode === 'log') return void lock.start();
+  // A child whose parent goes meanwhile has nothing to start for.
+  const parentGone = () => process.exit(0);
+  const stdin = cfg.parentAdmission ? process.stdin : undefined;
+  stdin?.once('end', parentGone).once('close', parentGone).resume();
+  await lock.wait();
+  stdin?.off('end', parentGone).off('close', parentGone);
+}
+
+/** The daemon's start proper, once its folder is its own. */
+function runDaemon(cfg: DaemonConfig): void {
   // w11147: the git helpers a timeout or a restart leaves behind: FF_ABANDONED_GIT=off|log|end, and their files: FF_ABANDONED_GIT_FILES=log|delete (server/gitTree.ts).
   markDaemonGit(gitMark(cfg));
   const notLooked = abandonedGitNotLooked(cfg);

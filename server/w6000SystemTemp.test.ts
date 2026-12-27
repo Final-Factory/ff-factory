@@ -184,8 +184,6 @@ const CENSUS: Record<string, [number, string]> = {
   'server/index.ts': [3, 'the portal\'s own local sessions\' temp folders: the portal VM only (deploy/vm), whose agents get TMPDIR=/tmp/ffa-<session> there'],
   'server/machineDeploy.ts': [2, 'the portal\'s deploy bundle staging (scpBundle): the portal VM only'],
   'server/ffuSlotGitGuard.ts': [1, 'a comment of the released-slot rule: why a slot path on Windows starts from the drive (w11653)'],
-  'server/ffuSlotsTestKit.ts': [2, 'test kit: the test run TMPDIR (w8972)'],
-  'server/orchestratorsTestKit.ts': [2, 'test kit: the test run\'s TMPDIR'],
   'server/w11491PlacedTestKit.ts': [2, 'test kit: the test run TMPDIR (w11491)'],
   'server/test/closedTemp.fixtures.ts': [2, 'test kit: a mkdtemp of the clean-up tests in the test run\'s TMPDIR, removed after them (w11679)'],
   'server/test/machineDeployWin.fixtures.ts': [1, 'test kit: the working directory of the scripts it runs, the test run\'s TMPDIR (w11306)'],

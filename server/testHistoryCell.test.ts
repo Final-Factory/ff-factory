@@ -11,6 +11,7 @@ import { isPortalOnlyHub, projectFeaturesOn } from './config.ts';
 import { Projects, cellSecret } from './projects.ts';
 import { FFU_REPO, TestHistory, queryTestHistory, type QueryArgs } from './testHistory.ts';
 import { TEST_HISTORY_CALL, cellTestHistoryAnswer, hubTestHistoryQuery, type TestHistoryQuery } from './testHistoryCell.ts';
+import { removeTmp } from './testTmp.ts';
 
 const send = (res: http.ServerResponse, status: number, body: unknown) => {
   res.writeHead(status, { 'content-type': 'application/json' });
@@ -87,7 +88,7 @@ describe('w11630: a hub without project features answers test_history from the c
     await new Promise((r) => server.close(r));
     hub.close();
     cell.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTmp(dir);
   });
 
   it('is the case of a portal-only hub, whose collector does not run', () => {

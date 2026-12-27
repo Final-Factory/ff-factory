@@ -1,8 +1,8 @@
 /**
  * w11567 step 1c: one worker program per daemon folder, said by a lock of the operating system, so it goes by itself with the
- * process that held it, however that ends, and no program it started holds it on. Report only for now: a daemon that finds
- * the lock held says so and starts all the same, then says when it got it. Nothing here may stop or delay a start: with no lock, all
- * work on the computer would stop, and its supervisor would restart it without end.
+ * process that held it, however that ends, and no program it started holds it on. A daemon that finds the lock held waits for it
+ * before it touches anything, WAIT_MS at most, and then starts all the same: a start this lock stopped for good would stop all work on
+ * the computer. A computer that gives no lock never waits.
  *
  * Node has no call for such a lock, but its open passes the flags that take one: O_EXLOCK on macOS, share mode 0 on Windows. On
  * Linux `flock` (util-linux) takes it on the open file it is handed, which stays locked while this process has it open.
@@ -26,7 +26,13 @@ export const LOCK_FILE = 'lock';
 export const HOLDER_FILE = 'holder.json';
 
 export const FOLDER_LOCK = {
-  /** How often a held lock is tried again, for the first SOON_MS and after. */
+  /** The longest wait of a start: past the 3 minutes after which a hung daemon ends itself (freezeWatch.ts). */
+  WAIT_MS: 5 * 60_000,
+  /** While a start waits: how often the lock is tried, and how often the log says so (an update takes a daemon whose log is
+   * still for minutes for one that failed: scripts/worker/codeHeal.ts daemonLogWatch). */
+  WAIT_RETRY_MS: 1_000,
+  WAIT_SAY_MS: 15_000,
+  /** How often a held lock is tried again after that, for the first SOON_MS and after. */
   RETRY_MS: 5_000,
   LATER_MS: 60_000,
   SOON_MS: 5 * 60_000,
@@ -74,6 +80,9 @@ export interface FolderLockOptions {
   take?: (file: string) => Promise<Take>;
 }
 
+/** FF_FOLDER_LOCK (daemon.json "env"): 'off' takes no lock, 'log' only says that it is held, anything else waits for it. */
+export const folderLockMode = (v: string | undefined): 'off' | 'log' | 'wait' => (v === 'off' || v === 'log' ? v : 'wait');
+
 export class FolderLock {
   private readonly o: FolderLockOptions;
   private readonly dir: string;
@@ -82,6 +91,7 @@ export class FolderLock {
   private heldSince?: number;
   private timer?: NodeJS.Timeout;
   private stopped = false;
+  private waiting = false;
 
   constructor(o: FolderLockOptions) {
     this.o = o;
@@ -93,13 +103,33 @@ export class FolderLock {
     return this.fd !== undefined;
   }
 
+  /** Takes it, waiting while another process has it, WAIT_MS at most; goes on by itself from there. Never throws. */
+  async wait(): Promise<void> {
+    // Not the clock on the wall: a computer's sleep is no waiting.
+    const began = performance.now();
+    const waited = () => performance.now() - began;
+    this.waiting = true;
+    await this.start();
+    let said = 0;
+    while (this.heldSince !== undefined && !this.stopped && waited() < FOLDER_LOCK.WAIT_MS) {
+      if (waited() - said >= FOLDER_LOCK.WAIT_SAY_MS) {
+        said = waited();
+        this.say(`still waiting for the other process, ${Math.round(said / 1000)} s so far`);
+      }
+      // A timer that keeps the process alive: nothing else does yet.
+      await new Promise((r) => setTimeout(r, FOLDER_LOCK.WAIT_RETRY_MS / 4));
+    }
+    this.waiting = false;
+    if (this.heldSince !== undefined && !this.stopped) this.say(`waited ${Math.round(waited() / 1000)} s and another process still has it: starting without it`);
+  }
+
   /** One try; it goes on by itself from there. Never throws. */
   async start(): Promise<void> {
     try {
       await fs.promises.mkdir(this.dir, { recursive: true });
       const got = await (this.o.take ?? takeLock)(this.file);
       if (got === 'held') return await this.held();
-      if ('failed' in got) return this.say(`not taken, going on without it: ${got.failed}`);
+      if ('failed' in got) return this.without(got.failed);
       if (this.stopped) return await close(got.fd);
       this.fd = got.fd;
       const me = { pid: process.pid, startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() };
@@ -108,8 +138,13 @@ export class FolderLock {
       this.heldSince = undefined;
       this.next(() => this.check(), FOLDER_LOCK.CHECK_MS);
     } catch (e) {
-      this.say(`not taken, going on without it: ${(e as Error).message}`);
+      this.without((e as Error).message);
     }
+  }
+
+  private without(why: string): void {
+    this.heldSince = undefined;
+    this.say(`not taken, going on without it: ${why}`);
   }
 
   /** Lets go of it. A daemon needs no call: its end does the same. */
@@ -123,9 +158,9 @@ export class FolderLock {
     if (this.heldSince === undefined) {
       this.heldSince = Date.now();
       const who = await fs.promises.readFile(path.join(this.dir, HOLDER_FILE), 'utf8').catch(() => 'not written down');
-      this.say(`another process has it (report only: this daemon goes on). Last taken by: ${who.slice(0, 200)}`);
+      this.say(`another process has it (${this.waiting ? `waiting for it, ${Math.round(FOLDER_LOCK.WAIT_MS / 1000)} s at most` : 'this daemon goes on'}). Last taken by: ${who.slice(0, 200)}`);
     }
-    this.next(() => this.start(), Date.now() - this.heldSince < FOLDER_LOCK.SOON_MS ? FOLDER_LOCK.RETRY_MS : FOLDER_LOCK.LATER_MS);
+    this.next(() => this.start(), this.waiting ? FOLDER_LOCK.WAIT_RETRY_MS : Date.now() - this.heldSince < FOLDER_LOCK.SOON_MS ? FOLDER_LOCK.RETRY_MS : FOLDER_LOCK.LATER_MS);
   }
 
   /** A lock on a file that was deleted or replaced keeps nobody out: said, and taken again on the file that is there. */

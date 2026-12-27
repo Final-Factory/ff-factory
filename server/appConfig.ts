@@ -114,6 +114,9 @@ export const SETTABLE_KEYS = [
   'portalSsh',
   'tmpWriteFence',
   'ffuSlotFence',
+  // w11665: a worker's call whose guard hit an error of its own: "on" (unset: refused) or "warn" (let through: the recovery
+  // switch); null puts back "on".
+  'guardErrors',
   // w8067: a Windows worker's rm -r of a folder holding a junction: "on" (unset: refused, with the rd command) or "warn"
   // (only warned: the recovery switch); null puts back "on".
   'junctionRmFence',
@@ -302,7 +305,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['cardReview', 'opsReadOnlyGuard', 'live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'machines.githubVaultOnly', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'ciStaleFilesCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['cardReview', 'opsReadOnlyGuard', 'live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'machines.githubVaultOnly', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'guardErrors', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'ciStaleFilesCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -862,6 +865,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'warn') return value;
       throw new Error('tmpWriteFence is "on" (refuse a worker shell write into /tmp or a system temp folder outside its own folders) or "warn" (only note it after it ran: the recovery switch); null puts back "on"');
+    }
+    case 'guardErrors': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'warn') return value;
+      throw new Error('guardErrors is "on" (refuse a call whose guard hit an error of its own) or "warn" (let it through with a log line: the recovery switch); null puts back "on" (w11665)');
     }
     case 'ffuSlotFence': {
       if (value === undefined || value === null) return undefined;
@@ -1479,6 +1487,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   // enforce that locks the portal out) takes effect at once, with no restart.
   else if (key === 'portalSsh') cfg.portalSsh = v as PortalSshConfig | undefined;
   else if (key === 'tmpWriteFence') cfg.tmpWriteFence = v as 'warn' | 'on' | undefined;
+  else if (key === 'guardErrors') cfg.guardErrors = v as 'warn' | 'on' | undefined;
   else if (key === 'ffuSlotFence') cfg.ffuSlotFence = v as 'warn' | 'on' | undefined;
   else if (key === 'opsReadOnlyGuard') cfg.opsReadOnlyGuard = v as 'on' | 'off' | undefined;
   else if (key === 'junctionRmFence') cfg.junctionRmFence = v as 'warn' | 'on' | undefined;

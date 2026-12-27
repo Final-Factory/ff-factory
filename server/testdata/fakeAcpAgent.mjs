@@ -1,6 +1,7 @@
 // w8912: a fake `agy acp` for server/agyQuery.test.ts: ACP over stdio, scripted by the prompt's text.
 //   "hello"      → two message chunks, a usage update, end_turn
 //   "tool"       → a tool call that asks permission; on allow it completes, on reject it fails
+//   "shell {…}" → the same with that raw input (w11681)
 //   "slow"       → a chunk, then waits for session/cancel and answers stopReason cancelled
 //   "mcp"        → starts the session's first stdio MCP server, lists its tools, and says their names
 //   compaction (w8996): the portal's summary ask → a summary (none when its focus is "nothing"); the seed of the new
@@ -47,9 +48,11 @@ async function prompt(id, p) {
     update(sid, { sessionUpdate: 'usage_update', used: 1234, size: 1000000, cost: { amount: 0, currency: 'USD' } });
     return send({ id, result: { stopReason: 'end_turn' } });
   }
-  if (text === 'tool' || text === 'mcptool') {
+  if (text === 'tool' || text === 'mcptool' || text.startsWith('shell ')) {
     // agy 1.5.23 titles an MCP tool call "Run mcp_<server>_<tool>" and adds a toolSummary to its input (w8946).
-    const call = text === 'tool'
+    const call = text.startsWith('shell ')
+      ? { toolCallId: 't1', title: 'Run it', kind: 'execute', status: 'pending', rawInput: JSON.parse(text.slice(6)) }
+      : text === 'tool'
       ? { toolCallId: 't1', title: 'git status', kind: 'execute', status: 'pending', rawInput: { command: 'git status' } }
       : { toolCallId: 't1', title: 'Run mcp_machine_read_work', kind: 'other', status: 'pending', rawInput: { id: 'w8946', toolSummary: 'Read w8946 request details' } };
     update(sid, { sessionUpdate: 'tool_call', ...call });

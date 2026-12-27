@@ -27,7 +27,14 @@ const q = path.join(path.dirname(opt('--lock')), 'bench.queue');
 const up = (p) => { try { process.kill(p, 0); return true; } catch { return false; } };
 const json = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return undefined; } };
 const status = opt('--status'), owner = Number(opt('--owner-pid')), mode = opt('--mode'), again = opt('--resume');
-const say = (s) => { fs.writeFileSync(status + '.tmp', s); fs.renameSync(status + '.tmp', status); };
+// As bench_queue.py's own replace: Windows refuses a rename over a file somebody is reading, so it is tried again for 2 s (w11713).
+const put = (f, s) => {
+  fs.writeFileSync(f + '.tmp', s);
+  for (const end = Date.now() + 2000; ; ) {
+    try { return fs.renameSync(f + '.tmp', f); } catch (e) { if (Date.now() > end) throw e; }
+  }
+};
+const say = (s) => put(status, s);
 const names = () => fs.readdirSync(q).filter((n) => /^t\\d{8}$/.test(n)).sort();
 const live = (n) => {
   const i = json(path.join(q, n, 'info.json'));
@@ -41,8 +48,7 @@ if (again) {
   const i = live(again);
   if (!i || fs.existsSync(path.join(q, again, 'revoked'))) { say('gave up: ' + again + ' cannot be held again'); process.exit(80); }
   const f = path.join(q, again, 'info.json');
-  fs.writeFileSync(f + '.tmp', JSON.stringify({ ...i, pid: process.pid }));
-  fs.renameSync(f + '.tmp', f);
+  put(f, JSON.stringify({ ...i, pid: process.pid }));
 } else {
   name = 't' + String(Number((names().pop() || 't0').slice(1)) + 1).padStart(8, '0');
   fs.mkdirSync(path.join(q, name));

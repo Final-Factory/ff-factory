@@ -1,0 +1,1 @@
+- **A second worker program waits for the first** (w11567, step 1c): a daemon that finds another one running from its folder waits for it to end, 5 minutes at most, before it touches anything. `FF_FOLDER_LOCK=log` only logs it, as before. [docs/multi-project.md](docs/multi-project.md)

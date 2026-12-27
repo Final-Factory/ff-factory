@@ -6,6 +6,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { tmpDir } from './testTmp.ts';
 import { deletable, lightClones, FETCH_DIR, isDownload, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
 import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, FILES_AGAIN_MS, FILES_EVERY_MS, FIRST_SUMMARY_MS, isGit, lookCount, type LookCount, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
 import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
@@ -612,7 +613,7 @@ test('w11147: which programs count as a git', () => {
 async function silent(t: TestContext) {
   const srv = http.createServer(() => {});
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w11147-'));
+  const dir = tmpDir('w11147-');
   t.after(() => {
     srv.closeAllConnections();
     srv.close();

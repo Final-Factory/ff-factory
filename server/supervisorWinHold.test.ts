@@ -23,7 +23,11 @@ test('windows (real PowerShell): a daemon that works but cannot reach the portal
   fs.writeFileSync(path.join(r.dir, 'portal-down.txt'), '');
   const done = r.run({ noKill: true });
   await until('portal held', () => r.log().includes('no reboot: the daemon works but cannot reach the portal (no link: test: ECONNREFUSED); a reboot would not bring the portal back'));
-  await new Promise((res) => setTimeout(res, 1500));
+  // w11685: a heartbeat the supervisor cannot read for a moment (the daemon swaps the file) is read again: one failed read
+  // dropped the hold, and it rebooted.
+  fs.writeFileSync(path.join(r.dir, 'blink.txt'), '');
+  await new Promise((res) => setTimeout(res, 3000));
+  fs.rmSync(path.join(r.dir, 'blink.txt'));
   assert.ok(!fs.existsSync(path.join(r.dir, 'shutdown.txt')), 'held while the portal is down');
   await until('portal held in the state', () => /cannot reach the portal/.test(skipWhy(r.dir)));
   // The portal answers again but this daemon never links: its last failed try ages out, and the reboot goes ahead.

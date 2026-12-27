@@ -4176,7 +4176,8 @@ next report no longer waits on it, the worker is asked once whether it still nee
 list in its own turn), a question a person handed to another, and a hand-up card.
 
 **The setting**, one per portal, owner-only, read live: `cardReview` `"on"`, `"log"` (cards shown as before; the review only
-recorded) or `"off"`. Turned down while a card is held, the card is shown at once. Unset is the code default (`CARD_REVIEW_DEFAULT`), so a new project has it too.
+recorded) or `"off"`. Turned down while a card is held, the card is shown at once. Unset is the code default (`CARD_REVIEW_DEFAULT`, `"on"`), so every project has it, a new one too.
+A project's owner can still set `"log"` or `"off"` for that project.
 
 **Reading it:** each outcome is one server log line, `ledger: [card review] <request> <state> after <s> s (mode …, reviewer …,
 for …): <reason>`. Tests: `server/cardReview.test.ts`.

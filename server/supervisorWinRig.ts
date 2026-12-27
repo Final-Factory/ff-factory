@@ -45,8 +45,10 @@ if (what === 'linkedstuck') {
 // the last one once it is gone (machine/daemon.ts portalUnreachable).
 if (what === 'unreachable') {
   let at = new Date().toISOString();
+  // blink.txt: every other 300 ms there is no heartbeat file, longer than the supervisor's step, as in a swap it reads during.
   setInterval(() => {
     if (fs.existsSync(path.join(dir, 'portal-down.txt'))) at = new Date().toISOString();
+    if (fs.existsSync(path.join(dir, 'blink.txt')) && Math.floor(Date.now() / 300) % 2) return fs.rmSync(path.join(dir, 'logs', '${DAEMON_ALIVE}'), { force: true });
     alive({ pid: process.pid, at: new Date().toISOString(), linked: false, portalUnreachable: { at, why: 'no link: test: ECONNREFUSED' } });
   }, 100);
 }

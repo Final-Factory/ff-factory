@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { isOwnTempDir, ownTempLine, ownTempMode } from './ownTemp.ts';
 import { TEMP_AUDIT_MS, expectedInRoot, nameShape, systemShape, tempAudit } from './tempAudit.ts';
+import { tmpDir } from '../server/testTmp.ts';
 
 test('w11505: only warn and on are modes; a typo is off', () => {
   assert.deepEqual(['warn', 'on', 'ON', true, undefined].map(ownTempMode), ['warn', 'on', 'off', 'off', 'off']);
@@ -37,8 +37,8 @@ test('w11505: names are reported by shape', () => {
   assert.deepEqual(['ffa-1', 'editor-slot1', 'unity', 'bench.queue', 'agent15', 'p5'].map(expectedInRoot), [true, true, true, true, false, false]);
 });
 
-test('w11505: the audit: a baseline, then what is new by folder, kept across restarts, said again when quiet for six hours', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ta-'));
+test('w11505: the audit: a baseline, then what is new by folder, kept across restarts, said again when quiet for six hours', async (t) => {
+  const dir = tmpDir('ta-', t);
   const there: Record<string, string[]> = { '/r/tmp': ['ffa-1', 'old'], '/t': ['a'] };
   const sent: string[] = [];
   const logs: string[] = [];
@@ -57,10 +57,10 @@ test('w11505: the audit: a baseline, then what is new by folder, kept across res
   assert.equal(sent.length, 2, 'quiet hours are logged only');
   await look();
   assert.equal(sent.length, 3, 'and said every six hours');
-  const t = there['/t']!;
+  const had = there['/t']!;
   delete there['/t'];
   assert.match((await look())!, /\/t: not read \(EACCES\)/);
-  there['/t'] = [...t, 'z'];
+  there['/t'] = [...had, 'z'];
   assert.match((await look())!, /\/t: 1 new \(<other> x1\)/, 'compared with its last list');
   assert.equal(await tempAudit({ mode: 'off', file: '', places: async () => [], log: () => {}, send: () => {} }), undefined);
 });

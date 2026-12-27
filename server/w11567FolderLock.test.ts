@@ -6,10 +6,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
-import { FOLDER_LOCK, FolderLock, HOLDER_FILE, LOCK_FILE, lockFolder, type Take } from '../machine/folderLock.ts';
+import { FOLDER_LOCK, FolderLock, folderLockMode, HOLDER_FILE, LOCK_FILE, lockFolder, type Take } from '../machine/folderLock.ts';
 import { removeTree } from './renameAway.ts';
 
 FOLDER_LOCK.RETRY_MS = 100;
+FOLDER_LOCK.WAIT_RETRY_MS = 100;
+FOLDER_LOCK.WAIT_SAY_MS = 200;
 FOLDER_LOCK.CHECK_MS = 100;
 
 const locks: FolderLock[] = [];
@@ -104,4 +106,65 @@ test('w11567: a computer that gives no lock is said once, and nothing throws', a
   await blocked.lock.start();
   assert.equal(blocked.said.length, 1);
   assert.match(blocked.said[0], /not taken, going on without it: .*EEXIST/);
+});
+
+test('w11567: a start waits for the lock while another process has it, says so in the log, and goes on once that one ends', async (t) => {
+  const appDir = tmp(t);
+  const { p } = await hungHolder(t, appDir);
+  const { lock, said } = lockOf(appDir);
+  let started = false;
+  const start = lock.wait().then(() => (started = true));
+  await until('a word that it waits', () => said.length > 2);
+  assert.equal(started, false);
+  assert.match(said[0], /another process has it \(waiting for it, 300 s at most\)/);
+  assert.match(said[1], /still waiting for the other process, \d+ s so far/);
+  p.kill('SIGKILL');
+  await start;
+  assert.equal(lock.taken, true);
+  assert.match(said.at(-1)!, /taken, after another process had it for \d+ s/);
+});
+
+test('w11567: a start waits for no lock that stays held, or that the computer stops giving', async (t) => {
+  const whole = FOLDER_LOCK.WAIT_MS;
+  t.after(() => (FOLDER_LOCK.WAIT_MS = whole));
+  FOLDER_LOCK.WAIT_MS = 500;
+  let answer: Take = 'held';
+  const { lock, said } = lockOf(tmp(t), async () => answer);
+  await lock.wait();
+  assert.match(said.at(-1)!, /another process still has it: starting without it/);
+  answer = { failed: 'operation not supported' };
+  await until('the next try', () => /not taken/.test(said.at(-1)!));
+
+  FOLDER_LOCK.WAIT_MS = whole;
+  const answers: Take[] = ['held', { failed: 'operation not supported' }];
+  const gone = lockOf(tmp(t), async () => answers.shift()!);
+  await gone.lock.wait();
+  assert.match(gone.said.at(-1)!, /not taken, going on without it: operation not supported/);
+});
+
+test('w11567: FF_FOLDER_LOCK', () => {
+  assert.deepEqual([undefined, '', 'on', 'log', 'off'].map(folderLockMode), ['wait', 'wait', 'wait', 'log', 'off']);
+});
+
+test('w11567: the daemon itself does nothing while its folder is held, and ends with its parent', async (t) => {
+  const home = tmp(t);
+  const { lock } = lockOf(home);
+  await lock.start();
+  assert.equal(lock.taken, true);
+  const config = path.join(home, 'daemon.json');
+  fs.writeFileSync(config, JSON.stringify({ id: 'w11567', portalUrl: 'http://127.0.0.1:1', token: 'none', appDir: home, repoPath: path.join(home, 'repo'), parentAdmission: path.join(home, 'channel.json') }));
+  const p = spawn(process.execPath, [path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), config], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, HOME: home, USERPROFILE: home, FF_FOLDER_LOCK: '' } });
+  t.after(() => p.kill('SIGKILL'));
+  let out = '';
+  p.stdout.on('data', (b) => (out += b));
+  p.stderr.on('data', (b) => (out += b));
+  const ended = once(p, 'exit');
+  await until('the daemon to wait', () => /folder lock: another process has it \(waiting|abandoned git: /.test(out) || p.exitCode !== null);
+  assert.match(out, /folder lock: another process has it \(waiting/);
+  await new Promise((r) => setTimeout(r, 1_000));
+  assert.equal(p.exitCode, null, out);
+  assert.match(out, /probe guard: /, 'the line an update knows a start by comes first');
+  assert.doesNotMatch(out, /abandoned git: |FF Factory daemon for machine/);
+  p.stdin.end();
+  assert.deepEqual(await ended, [0, null], out);
 });
