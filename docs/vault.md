@@ -2042,10 +2042,16 @@ script gets it from `deployToken.ts` over file descriptor 3; run by hand, that p
 | `this computer's own login` | the fallback worked |
 | `failed with this computer's own login too` | the step failed; the script's own error follows |
 
-(The VM's scripts write "machine" for "computer".) In the VM: `journalctl -u fff-update -u fff-base-refresh | grep w11642`,
-or `portal_logs` with `w11642`. A deploy starts with the scripts the deploy before it installed, so the deploy that brings
-w11642 writes no `app:` line; the next one does. `fff-base-refresh` writes `base: fetch` from its first run after that
-deploy, and as the game's repository is private, that line shows the token really used.
+(The VM's scripts write "machine" for "computer".) In the VM: `journalctl -u fff-update -u fff-base-refresh | grep w11642`.
+With `portal_logs`, search for `w11642` in two sources: `updater` for the `app:` steps and `base_refresh` for `base: fetch`
+(`journal` does not include it).
+
+A deploy starts with the scripts the deploy before it installed, then runs the new release's own `install.sh`, which fetches
+once more with the new scripts. So the deploy that brought w11642 (2026-12-27, a3097fa) wrote one `app: fetch`: `FALLBACK …: no
+current release that can read the vault`, since the release still running was older, then `no login asked for (a public
+repository)`, so no login was used. From the next deploy on, `app:` steps can read the vault. They still prove little, as
+ff-factory is public. The proof is `base: fetch`: the game's repository is private, so `vault token …` there means GitHub took
+the vault's token. A portal with no base clone (`fffctl base-clone remove`) writes no such line.
 
 **A new portal has no vault yet.** Its first clones say `FALLBACK …: first-time set-up: …` and use the login the computer has:
 in the VM the one `fffctl gh-login` gives it (the installer asks for it, deploy/vm/RUNBOOK.md); elsewhere the person's `gh auth login`.
