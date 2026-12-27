@@ -9,7 +9,7 @@ import { SessionManager, type SessionHandle } from './sessions.ts';
 import { MachineManager } from './machines.ts';
 import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
-import { Vault, newKeyText, setVaultContext, type VaultContext } from './vault.ts';
+import { Vault, newKeyText, setVaultContext, vaultContext, type VaultContext } from './vault.ts';
 import { dispatcherMove, dispatcherWait } from './tokenSwitch.ts';
 import type { Config } from './config.ts';
 import type { PlanUsage, SessionInfo, UserInfo } from '../shared/types.ts';
@@ -30,7 +30,7 @@ const NEON = 'gemini-4-neon';
 const claudeToken = (n: string) => `sk-ant-oat01-${n}-`.padEnd(70, 'x');
 const bundle = (n: string) => JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': Buffer.from(JSON.stringify({ n })).toString('base64') } });
 
-function legal(t: { after: (fn: () => void) => void }, o: { dispatcher?: string; benPool?: string; list?: { primary: string[]; fallback: string[] } | null; own?: boolean; extra?: readonly (readonly ['vault-lothsahn-gemini-1', 'antigravity', 'lothsahn', 'anyone'])[] } = {}) {
+function legal(t: { after: (fn: () => void) => void }, o: { dispatcher?: string; benPool?: string; list?: { primary: string[]; fallback: string[] } | null; own?: boolean; extra?: readonly (readonly ['vault-lothsahn-gemini-1' | 'vault-ben-gemini-2', 'antigravity', 'lothsahn' | 'ben', 'anyone'])[] } = {}) {
   const dir = tmpDir('ffsb-w11700-');
   const keyFile = path.join(dir, 'vault.key');
   fs.writeFileSync(keyFile, newKeyText(), { mode: 0o600 });
@@ -263,4 +263,11 @@ test('w11700: a payer who owns no Claude token (a portal on lent ones): the disp
   assert.equal(w.move('vault-lothsahn-1'), undefined);
   w.refused.add('vault-lothsahn-1');
   assert.equal(w.start(), `${NEON} on vault-ben-gemini-1`);
+});
+
+test("w11700: a dispatcher whose config names a pool rotates off a held Google account inside that pool, whatever the payer's own setting", (t) => {
+  const w = legal(t, { dispatcher: 'pool:ben', benPool: 'lothsahn', extra: [['vault-ben-gemini-2', 'antigravity', 'ben', 'anyone']] });
+  vaultContext()!.agyHeld = (n) => (n === 'vault-ben-gemini-1' ? { why: 'weekly cap' } : undefined);
+  assert.equal(w.start(), `${NEON} on vault-ben-gemini-2`);
+  assert.match(w.nextMessage(w.live('vault-ben-gemini-1')) ?? '', /weekly cap.* rotates to vault-ben-gemini-2/);
 });

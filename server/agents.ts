@@ -5381,13 +5381,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /** w10804: a Google sign-in that is capped or unhealthy, while another one `person` may use has room. */
-  private googleHeld(account: string, person: string | undefined): string | undefined {
+  private googleHeld(account: string, person: string | undefined, pool?: string): string | undefined {
     const ctx = vaultContext();
     const fp = (ctx?.vault.currentKey?.(account) ?? account).slice(4);
     const cur = ctx?.vault.agySignIns?.().find((x) => x.entry.fingerprint === fp);
     const held = cur && (ctx!.agyHeld?.(cur.entry.name) || ctx!.agyInfo?.(cur.entry.name)?.unhealthy);
     if (!cur || !held) return undefined;
-    const next = this.cachedPickAgy(ctx!, person, person ? (ctx!.poolOf?.(person) ?? person) : undefined);
+    const next = this.cachedPickAgy(ctx!, person, pool ?? (person ? (ctx!.poolOf?.(person) ?? person) : undefined));
     if (!next?.entry || next.entry.name === cur.entry.name) return undefined;
     return `its Google sign-in ${cur.entry.name} is unavailable (${held.why}), so it rotates to ${next.entry.name}`;
   }
@@ -5435,7 +5435,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const payer = this.cfg.orchestrator.agySignIn ? undefined : this.identity.systemPayer().userId;
       const withdrawn = payer && this.googleWithdrawn(i.account, payer, this.dispatcherGooglePool());
       if (withdrawn) return `${withdrawn}, so it restarts on one they may use before this message (w11685)`;
-      const held = payer ? this.googleHeld(i.account, payer) : undefined;
+      const held = payer ? this.googleHeld(i.account, payer, this.dispatcherGooglePool()) : undefined;
       return held ? `${held} before this message (w10804)` : this.replacedMove(i);
     }
     // w5921: the dispatcher follows its own config (a pinned token, one person's pool, or the payer's), and moves within its
