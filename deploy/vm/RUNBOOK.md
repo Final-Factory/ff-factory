@@ -440,6 +440,28 @@ A host installed before 2026-10-06 (w537) has the older `fff-vm`, which restarts
 update the host's scripts once, `sudo git -C /opt/ff-factory pull && sudo /opt/ff-factory/deploy/vm/host/install.sh --host-only
 --yes` (it leaves the running VM alone).
 
+### Growing the VM's disk (w11624)
+
+`vm-grow-disk.sh` grows the ZFS volume, the running VM's view of it, the guest's partition and its file system, online: no
+restart, and the portal keeps answering. `VM_DISK_GB` in `fff-vm.conf` alone does nothing to a disk that exists.
+
+```bash
+sudo git -C /opt/ff-factory pull --ff-only
+cd /opt/ff-factory
+sudo deploy/vm/host/vm-grow-disk.sh --check              # read only: sizes, the pool's free space, the largest --to
+sudo deploy/vm/host/vm-grow-disk.sh --dry-run --to 220   # every check, and what it would run; 220 is the new total
+sudo deploy/vm/host/vm-grow-disk.sh --yes --to 220       # last line: "done: ... the portal answers, nothing was restarted"
+```
+
+- It refuses to shrink, and refuses a size the pool has no room for: twice the added size (the reservation, then the
+  snapshots of it once it is full), what the snapshot it takes first needs, and 20 GiB kept free.
+- Stopped half way, the same command goes on from there.
+- **There is no way back to a smaller disk that keeps the data.** Snapshots from before the grow stay, and each keeps the
+  size the disk had then: `vm-rollback.sh` to one brings back the smaller disk with that day's data. Run the grow again after
+  it. As after any rollback, the volume then has no reservation (`--check` warns).
+- It takes `fff-before-grow-<time>` first, while the VM runs (as after a power cut). It counts as one of the nightly's
+  `SNAPSHOTS_KEEP` and is pruned with them.
+
 ## 8. /tmp on the VM's disk (a VM installed before 2026-10-06)
 
 Ubuntu 26.04 keeps `/tmp` in RAM, half of it: 1.9 GiB in the 4 GiB VM. The portal's clean-up counts that as its free
