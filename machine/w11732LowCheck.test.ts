@@ -10,7 +10,8 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { stopLanesForTests } from '../server/checkLane.ts';
 import { guardFiles, readFenced } from '../server/fenceGuard.ts';
-import { setGitLauncher } from '../server/safeGit.ts';
+import { LOW_START_SCRIPT } from '../server/lowStart.ts';
+import { launchedProgram, setGitLauncher } from '../server/safeGit.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { Daemon } from './daemon.ts';
 import { LowCopies, type ExecSync } from './lowIntegrity.ts';
@@ -88,4 +89,20 @@ test('w11732: the same while the daemon reads inside the fence (a clean-up pass)
   assert.equal('cmd' in launch ? launch.cmd : launch.refuse, copy);
   await d.gitNode.again;
   assert.deepEqual({ checks: checks(), said, bad: d.gitNode.bad }, { checks: 1, said: [], bad: undefined });
+});
+
+test('w11732: fenced node work on Windows runs the Low node copy directly instead of spawning process.execPath', async (t) => {
+  const { copy } = await child(t);
+  const direct = launchedProgram(process.execPath, ['-e', 'console.log(1)', '--', 'arg'])!;
+  assert.deepEqual([direct.cmd, direct.args], [copy, ['-e', 'console.log(1)', '--', 'arg']]);
+  const other = launchedProgram('cmd.exe', ['/c', 'echo', 'hi'])!;
+  assert.deepEqual([other.cmd, other.args], [copy, ['-e', LOW_START_SCRIPT, '--', 'cmd.exe', '/c', 'echo', 'hi']]);
+  // A custom launcher whose pre is not LOW_START_SCRIPT keeps its wrapper even for process.execPath (e.g. fenceGuard tests).
+  setGitLauncher(() => ({ cmd: copy, pre: ['-e', 'process.exit(3)', '--'] }));
+  try {
+    const custom = launchedProgram(process.execPath, ['-e', '0'])!;
+    assert.deepEqual([custom.cmd, custom.args], [copy, ['-e', 'process.exit(3)', '--', process.execPath, '-e', '0']]);
+  } finally {
+    setGitLauncher(undefined);
+  }
 });
