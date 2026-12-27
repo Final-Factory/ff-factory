@@ -726,6 +726,7 @@ test('w11563: ff-leftovers keeps the build output of an unknown worker: its ffu 
   const extra = path.join(slot, 'target-mine');
   for (const d of [build, incremental, extra, path.join(clone, 'Library')]) fs.mkdirSync(d, { recursive: true });
   for (const d of ['target', 'target-mine']) fs.writeFileSync(path.join(slot, d, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n');
+  fs.writeFileSync(path.join(incremental, 'query-cache.bin'), 'x'); // an empty one is no candidate (w11372)
   fs.writeFileSync(path.join(clone, '.clone'), '');
   const later = Date.now() + 60 * 86_400_000;
   const facts = { ...i.cleanupFacts(), at: new Date(later).toISOString(), connected: true, owners: {}, root };
