@@ -27,14 +27,14 @@ export interface CatalogModel {
   /** What lists store and what a session is started with: a Claude alias, or the agy `--model` id. */
   id: string;
   engine: ModelEngine;
-  /** The Settings label. */
+  /** The Settings label: for Claude the family alone, for Gemini the model the id names. */
   label: string;
-  /** The full model id, for the note under it. */
-  full: string;
 }
 
 /**
- * The models a list may hold. The Gemini ids are the ones the Gemini API lists for Google AI Ultra accounts (measured by
+ * The models a list may hold. A Claude entry is an alias and always means the latest version of its family, so it is named
+ * without one (lothsahn, 2026-12-27, w11694: "remove the versions there then. Using the latest without specifying a version
+ * is intended"); a Gemini number stays, it is part of the id that is picked. The Gemini ids are the ones the Gemini API lists for Google AI Ultra accounts (measured by
  * w8013 on 2026-12-03: models/gemini-4-argon, -carbon, -hydrogen, -neon) and agy takes as `--model` (agy 1.5.23,
  * https://antigravity.google/docs/models names "Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini 4 Argon",
  * and "gemini-4-neon-xhigh" for Neon's extra-high level). w9877: Gemini Helium (released 2026-12-18) is "gemini-helium" in the
@@ -42,16 +42,16 @@ export interface CatalogModel {
  * `--model` (https://antigravity.google/docs/models); it draws on the same shared Gemini quota as Neon.
  */
 export const MODEL_CATALOG: readonly CatalogModel[] = [
-  { id: 'fable', engine: 'claude', label: 'Fable 5.2', full: 'claude-fable-5-2' },
-  { id: 'opus', engine: 'claude', label: 'Opus 5.5', full: 'claude-opus-5-5' },
-  { id: 'sonnet', engine: 'claude', label: 'Sonnet 5.5', full: 'claude-sonnet-5-5' },
-  { id: 'gemini-4-neon', engine: 'agy', label: 'Gemini 4 Neon', full: 'gemini-4-neon' },
-  { id: 'gemini-4-neon-xhigh', engine: 'agy', label: 'Gemini 4 Neon, extra-high effort', full: 'gemini-4-neon-xhigh' },
-  { id: 'gemini-helium', engine: 'agy', label: 'Gemini Helium', full: 'gemini-helium' },
-  { id: 'gemini-helium-xhigh', engine: 'agy', label: 'Gemini Helium, extra-high effort', full: 'gemini-helium-xhigh' },
-  { id: 'gemini-4-carbon', engine: 'agy', label: 'Gemini 4 Carbon', full: 'gemini-4-carbon' },
-  { id: 'gemini-4-argon', engine: 'agy', label: 'Gemini 4 Argon', full: 'gemini-4-argon' },
-  { id: 'gemini-4-hydrogen', engine: 'agy', label: 'Gemini 4 Hydrogen', full: 'gemini-4-hydrogen' },
+  { id: 'fable', engine: 'claude', label: 'Fable' },
+  { id: 'opus', engine: 'claude', label: 'Opus' },
+  { id: 'sonnet', engine: 'claude', label: 'Sonnet' },
+  { id: 'gemini-4-neon', engine: 'agy', label: 'Gemini 4 Neon' },
+  { id: 'gemini-4-neon-xhigh', engine: 'agy', label: 'Gemini 4 Neon, extra-high effort' },
+  { id: 'gemini-helium', engine: 'agy', label: 'Gemini Helium' },
+  { id: 'gemini-helium-xhigh', engine: 'agy', label: 'Gemini Helium, extra-high effort' },
+  { id: 'gemini-4-carbon', engine: 'agy', label: 'Gemini 4 Carbon' },
+  { id: 'gemini-4-argon', engine: 'agy', label: 'Gemini 4 Argon' },
+  { id: 'gemini-4-hydrogen', engine: 'agy', label: 'Gemini 4 Hydrogen' },
 ];
 
 export const catalogModel = (id: string | undefined): CatalogModel | undefined => MODEL_CATALOG.find((m) => m.id === (id ?? '').trim().toLowerCase());

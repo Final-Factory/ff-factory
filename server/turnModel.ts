@@ -84,7 +84,7 @@ export class TurnModels {
       return opens || kind === 'person' ? { model: forced, kind } : undefined;
     }
     // Its own model is the config's (every coordinator is created on it): info.model follows the live process (its init
-    // message), so after a routine turn it names the routine model.
+    // message, by the alias it was asked for, w11694), so after a routine turn it names the routine model.
     const own = cfg.orchestrator.model;
     const role = info.orchestratorRole === 'dispatcher' ? 'dispatcher' : 'personal';
     const kind = turnKind(role, from, text);

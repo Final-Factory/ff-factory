@@ -2720,6 +2720,8 @@ export interface AppSettings {
    * Auto. Replaces `model` and `geminiModel`, migrated into it once at load (migrateModelSettings) and not read after.
    */
   modelLists?: Record<string, { chat?: ModelTiers; worker?: ModelTiers; small?: ModelTiers }>;
+  /** w11694: the saved sessions' versioned model ids were turned back into aliases (server/workerModel.ts unversionSessions). */
+  sessionModelsUnversioned?: boolean;
   /** w9100: the dispatcher's model list, for the whole portal (owners set it); absent: Auto. */
   dispatcherModels?: ModelTiers;
   /**

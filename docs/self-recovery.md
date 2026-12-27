@@ -1137,7 +1137,8 @@ per episode and at most once a day while it lasts. Passes that are fine say noth
 soft threshold, else 15-1440), `hostGuard.cleanup.softFreeGB` (above `criticalFreeGB`; default `warnFreeGB`),
 `hostGuard.warnFreeGB` and `hostGuard.criticalFreeGB` (the portal's own levels, critical below warn; w1101), and for the machines
 `machines.cleanup.everyMinutes` / `machines.cleanup.softFreeGB`, optionally with `machine` for one
-machine (`{ "*": 80, "m3": 40 }` in config.json). The ages are in `hostGuard.cleanup` in config.json
+machine (`{ "*": 80, "m3": 40 }` in config.json), and `machines.cleanup.steadySlotTrim` (`on` by default, or `off`; only for a
+computer with `steady_ffu`, [ffu-sandboxes.md](ffu-sandboxes.md#a-computer-that-always-builds)). The ages are in `hostGuard.cleanup` in config.json
 (`tempAnyOlderThanDays`, `sessionTempHours`, `claudeTempDays`, `runnerWorkDays`, `buildsOlderThanDays`,
 `playtestDays`, `libraryReportDays`, `libraryDeleteDays`, `cloneOlderThanDays`). The machines use the
 defaults.

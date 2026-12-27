@@ -78,6 +78,7 @@ import { drainHold, drainOf } from './machineDrain.ts';
 import { runnerHoldReportOf } from '../shared/runnerHold.ts';
 import { movedAwayMode } from './movedAwayEnforce.ts';
 import { DiskRefusals } from './diskRefusals.ts';
+import { keptModel } from './workerModel.ts';
 import { DAEMON_START_HOLD_MS, daemonStartingSince } from './daemonStartLog.ts';
 import { keptBySideBeat, parseSideBeat, type SideBeat } from './sideBeat.ts';
 
@@ -1662,7 +1663,7 @@ export class MachineManager {
   }
 
   /** A machine's clean-up settings (config machines.cleanup; wired by index.ts). */
-  cleanupFor?: (machineId: string) => { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; checkoutPin?: CheckoutPinMode };
+  cleanupFor?: (machineId: string) => { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; steadySlotTrim?: 'on' | 'off'; checkoutPin?: CheckoutPinMode };
   /** w7722: what a machine's daemon audits the portal's ssh key against (ToDaemon portal_ssh), or undefined: no audit. */
   portalSshFor?: (machineId: string) => Promise<Extract<ToDaemon, { type: 'portal_ssh' }> | undefined>;
   /** w7722: each machine's last audit line, so the portal logs a line only when it changes (and every 24 h). */
@@ -4667,6 +4668,8 @@ export class MachineManager {
         // it is, who it works for or what it may do. The fields above were each dropped for a reason of their own (the portal
         // owns identity, naming and placement; ranAs/ranFor w1076; the check-in w2255; timedVerdict w3663); none is listed.
         const run = daemonRunState(msg.info);
+        // w11694: a daemon from before keptModel reports the id its process runs on, which the next start would pass again.
+        if (run.model) run.model = keptModel(s.info.model, run.model);
         // The portal sees the daemon's events as they come (Store.noteActivity): never step activity back.
         if (run.lastActivityAt && s.info.lastActivityAt && run.lastActivityAt < s.info.lastActivityAt) run.lastActivityAt = s.info.lastActivityAt;
         // The account its process started on: "the login of the computer it runs on" is this Mac's login, not this host's

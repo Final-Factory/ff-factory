@@ -1,0 +1,1 @@
+- **timed_place text for LothLaptop** (w11702): the tool text and docs no longer say LothLaptop takes no timed runs or load tests; its dedicated GPU may run them, its integrated GPU never (lothsahn, w9857). Text only.

@@ -15,7 +15,7 @@ import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
 import { crashHoldsLine, liveCrashHoldList } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
-import { autoWorkerModel, isGeminiModel, liveDefaultNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel } from './workerModel.ts';
+import { autoWorkerModel, isGeminiModel, liveDefaultNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel, unversionSessions } from './workerModel.ts';
 import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -447,7 +447,7 @@ export const FF1_STILLS_RULE = `FF1 reference stills (w7865: FF1 at High for an 
 const HAND_UP_TOOL = `Hand up follow-up requests (you cannot file directly): pass one item per request (title + full brief, its repo when it is not your request's, and attachments: the ids of the files it needs) for staged work, requested follow-ups, or new scope. Your requester's orchestrator files each (or asks its person first); your DONE closes once they are filed or dropped. To wait on one, end with "<id>: still open: blocked on the follow-up I handed up": once filed it blocks your request and resumes you on close (or at once if already closed); read_work shows their ids and states. Never write "someone needs to file" instead.`;
 const REQUEST_PAIR_TOOL = `Request a multi-machine check (host + clients started together once enough computers have room). Files one pair request and Blocks your request on its report: commit and push, then end with "wNNN: still open: blocked on <pair request>". Your sandbox frees while you wait; the host's "For wNNN:" report resumes you. Fields: what (one line); brief (branch/commit, scenario, pass criteria, output; for ffnightly.py PR runs pass --scenarios-from <commit>; Linux relay clients need a headless relay lab like lab.pair-m5-relay-linux.json); legs (default 1 for single-machine host+client MP scenarios on Windows or Linux only, never a Mac — run locally on Windows/Linux if you already built the player — or 2 when cross_os, steam, timed, split, pair lab lab.pair-*, or pair_relay is named); cross_os (only when needed; Macs only host leg 1 and cannot run MP clients); timed (never on m5); steam (requires distinct signed-in Steam accounts; "none" opts out); pr/commit (defaults to your open PR; deduplicates open/finished runs on the same commit unless retry: true); avoid (machines that failed). One open pair run per request unless spent or retry: true. Never ask an orchestrator in prose for a pair run.`;
 
-export const TIMED_PLACE_TOOL = `Ask where a timed leg runs BEFORE taking an exclusive bench ticket. Timing classes by agent slots: small 1 agent slot, medium 2-3, large 4-6, xlarge 7+ (never a machine that takes no timed runs or no players). On a large or xlarge computer the harness refuses bench_queue.py timed, --timed, bench_lock --timing, unity-slot --bench exclusive and bench scripts until you asked; a small or medium one needs no ask. Answers "here" (holds 12 h) or "elsewhere": for Windows player A/B (via "timed_run"), build both players here under shared tickets and call timed_run on the named computer; for anything else timed (via "leg": editor snippet, Performance test, profiler, Mac player), FF Factory files a queued leg on small computers and Blocks your request on its report (commit, push, end turn). Fields: what (one line), brief (branches/commits, save, script, what to report), platform (windows|mac), machine (hardware-pinned machine, never lothlaptop), same_machine (only when one A/B side already ran here, with why), via (timed_run|leg), cancel (tr_... id + what reason), status (tr_... id to check queue wait).`;
+export const TIMED_PLACE_TOOL = `Ask where a timed leg runs BEFORE taking an exclusive bench ticket. Timing classes by agent slots: small 1 agent slot, medium 2-3, large 4-6, xlarge 7+ (never a machine that takes no timed runs or no players). On a large or xlarge computer the harness refuses bench_queue.py timed, --timed, bench_lock --timing, unity-slot --bench exclusive and bench scripts until you asked; a small or medium one needs no ask. Answers "here" (holds 12 h) or "elsewhere": for Windows player A/B (via "timed_run"), build both players here under shared tickets and call timed_run on the named computer; for anything else timed (via "leg": editor snippet, Performance test, profiler, Mac player), FF Factory files a queued leg on small computers and Blocks your request on its report (commit, push, end turn). Fields: what (one line), brief (branches/commits, save, script, what to report), platform (windows|mac), machine (hardware-pinned machine; lothlaptop: dedicated GPU only), same_machine (only when one A/B side already ran here, with why), via (timed_run|leg), cancel (tr_... id + what reason), status (tr_... id to check queue wait).`;
 
 const MESSAGE_PAIR_TOOL = `For a leg of a pair run: send a message to the other legs' workers (host address/commit, client joined, failure). Resumes a leg that ended its turn; their messages arrive the same way.`;
 
@@ -3712,11 +3712,25 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return JSON.stringify({ text: f.text, refs: f.records.map(publicRef) });
   }
 
+  /** w11694: the saved sessions' reported ids become aliases, once (unversionSessions). */
+  private unversionOnce() {
+    if (this.store.settings.sessionModelsUnversioned) return;
+    const { moved, kept } = unversionSessions(this.store.sessions.values(), [...this.store.work.values()].map((w) => w.log), (id) => {
+      const s = this.store.sessions.get(id);
+      if (s?.kind === 'standing') return this.store.standing.get(s.standingId ?? '')?.model;
+      return s?.kind === 'worker' ? undefined : this.cfg.orchestrator.model;
+    });
+    this.store.putSettings({ sessionModelsUnversioned: true });
+    if (moved.length) console.log(`models (w11694): ${moved.length} session(s) start on the latest version of their model from their next start: ${moved.join(', ')}`);
+    if (kept.length) console.log(`models (w11694): ${kept.length} session(s) keep the version someone named: ${kept.join(', ')}`);
+  }
+
   /**
    * Restore persisted sessions and make sure the dispatcher exists (a shared orchestrator from before becomes it,
    * docs/orchestrators.md). Returns sessions a crash cut off mid-turn.
    */
   boot(): SessionInfo[] {
+    this.unversionOnce(); // before any session is restored
     const cutOff = this.sessions.restore(
       // A worker of a host sandbox from before w510 has no process to come back to: it is not restored.
       (info) => (info.kind === 'orchestrator' ? this.orchestratorOptions : info.kind === 'ops' ? this.opsOptions : info.kind === 'standing' ? this.standing.noMachineOptions : undefined),

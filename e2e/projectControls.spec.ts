@@ -61,7 +61,11 @@ test('the model lists: model names, and a line on what each list uses now (w9100
   const sidebar = await openSidebar(page);
   await sidebar.getByRole('button', { name: 'Settings' }).click();
   const lists = page.getByRole('dialog').getByTestId('model-lists');
-  await expect(lists.getByTestId('model-add-worker-primary').locator('option')).toContainText(['Add a model…', 'Fable 5.2', 'Sonnet 5.5']);
+  // w11694: a Claude model is its family alone (the alias means the latest version), a Gemini one keeps its number
+  const options = await lists.getByTestId('model-add-worker-primary').locator('option').allTextContents();
+  expect(options.slice(0, 3)).toEqual(['Add a model…', 'Fable', 'Sonnet']);
+  expect(options).toContain('Gemini 4 Carbon');
+  await expect(lists).not.toContainText(/(Fable|Opus|Sonnet) \d|claude-/);
   await expect(lists.getByTestId('model-list-worker-now')).toContainText('Opus');
   await expect(lists.getByTestId('model-list-chat-now')).not.toBeEmpty();
 });

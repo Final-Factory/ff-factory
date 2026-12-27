@@ -182,6 +182,7 @@ import { Borrowers } from '../server/borrowers.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
 import { FfuBusyRetry } from './ffuBusyRetry.ts';
 import { clearFfuSlots } from './ffuSlotClear.ts';
+import { SteadySlotTrim, steadySlotTrimMode } from './steadySlotTrim.ts';
 import type { FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import { FfuFloorRetry } from './ffuFloorRetry.ts';
 import { SlotGrowthStop, slotGrowthStopLine, slotGrowthStopMode } from './slotGrowthStop.ts';
@@ -251,6 +252,7 @@ import { TerminalWindowsPass } from './terminalWindows.ts';
 import { daemonTempDir } from './daemonTemp.ts';
 import { FolderLock } from './folderLock.ts';
 import { labelTempFolder, scopeOf } from './scopeLabel.ts';
+import { doorHolds, doorMode, doorRefusal, type DoorLink, type Owners } from './door.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode } from './runnerStart.ts';
@@ -1658,6 +1660,7 @@ export class Daemon {
   readonly diskUsage: DiskUsage;
   private ffuRetry?: FfuBusyRetry;
   private ffuFloorRetry?: FfuFloorRetry;
+  private steadySlotTrim?: SteadySlotTrim;
   private slotGrowthStop?: SlotGrowthStop;
   /** The shared uv cache's daily `uv cache prune` (w5281); only with a worker root. */
   private uvPruner?: UvCachePruner;
@@ -1683,7 +1686,7 @@ export class Daemon {
   private ownersAt?: string;
   /** w10073: priority ranks of open Queued FFU requests on the portal that can run here. */
   private ffuQueued: number[] = [];
-  private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
+  private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; steadySlotTrim?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
 
   /**
    * w7100: what a checkout pin's warning does on this machine (server/checkoutPin.ts): the portal's checkoutPin setting, pushed
@@ -3794,6 +3797,7 @@ export class Daemon {
     if (cfg.root) this.mediumUvPruner = new UvCachePruner({ dir: mediumUvCacheDir(cfg.root), uv: () => this.pinnedUvDecision()?.uv ?? findUv(), run: runQuiet, log, around: pruneAround(mediumUvCacheDir(cfg.root)) });
     this.ffuRetry = this.makeFfuRetry();
     this.ffuFloorRetry = this.makeFfuFloorRetry();
+    this.steadySlotTrim = this.makeSteadySlotTrim();
     this.slotGrowthStop = this.makeSlotGrowthStop();
     this.computerFiles = new ComputerFiles({
       root: cfg.root,
@@ -4129,6 +4133,53 @@ export class Daemon {
         appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
+    });
+  }
+
+  /** w11648: why the released slots' old build output is not trimmed here (machine/steadySlotTrim.ts), or undefined when it is. */
+  private steadyTrimOff(): string | undefined {
+    if (!this.cleansRoot()) return "this computer's disk is cleaned by its main daemon";
+    if (this.pool.listUnread) return this.pool.listUnread;
+    if (!this.currentPool()?.steadyFfu) return 'steady_ffu is not on for this computer';
+    if (steadySlotTrimMode(this.cleanupSettings.steadySlotTrim) !== 'on') return 'machines.cleanup.steadySlotTrim is off';
+    return staleOutputSettings(this.cleanupSettings.staleOutput).mode === 'off' ? 'machines.cleanup.staleOutput is off' : undefined;
+  }
+
+  /** w11648: with steadyFfu, a released ffu slot's old build output goes when the disk is low or refused a take, dry-run or not. */
+  private makeSteadySlotTrim(): SteadySlotTrim | undefined {
+    const root = this.cfg.root;
+    if (!root) return undefined;
+    return new SteadySlotTrim({
+      root,
+      off: () => this.steadyTrimOff(),
+      waits: async () => {
+        // In dry-run a pass removes nothing of a slot, and one can run for an hour: only one that removes is waited for.
+        if (this.clearingFfuSlots || this.ffuRetry?.busy || (this.cleaner.inPass && staleOutputSettings(this.cleanupSettings.staleOutput).mode === 'on')) return true;
+        const hold = this.timedHoldBytes();
+        return hold !== undefined && ((await this.sandboxFree()) ?? 0) >= hold;
+      },
+      short: async () => {
+        const free = await this.sandboxFree();
+        const warn = this.currentPool()?.diskWarnGB;
+        return free !== undefined && warn !== undefined && free < cargoFloorGB(warn) * 1024 ** 3;
+      },
+      busyNow: (it) => this.cleanupBusyNow()(it),
+      low: () => !!this.cleaner.last?.belowSoft || this.pool.diskState().level !== 'ok',
+      plan: async (slots) => {
+        const p = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard: this.cleanupGuard(), procs: await (this.freshProcs ?? this.procs)().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-busy-retry', slots, low: true, ffuSized: this.ffuSized, settings: runnerFirstSettings(this.cfg) });
+        return fenceToRoot(p.items, [root]).inside;
+      },
+      remove: (items, busy) => {
+        const own = this.cleanupBusyNow();
+        return runCleanup(items, this.cleanupGuard(), async (it) => (await busy(it)) ?? (await own(it)) ?? busy(it));
+      },
+      around: (folders, f) => asDaemonWrite(this.sharedWrites, root, [...folders, ...ffuSlotOwnedPaths(root)], f),
+      record: (e) => {
+        appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
+        this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
+      },
+      trimmed: () => void (this.ffuReportAt = 0),
+      log,
     });
   }
 
@@ -6404,6 +6455,7 @@ export class Daemon {
       this.timers.push(setInterval(this.timerFn('ffuRetry.tick', () => void this.ffuRetry?.maybeTick().catch((e) => log(`clean-up: ffu busy re-check failed (w6290): ${(e as Error).message}`))), 60_000));
       this.timers.push(setInterval(this.timerFn('ffuFloorRetry.tick', () => void this.ffuFloorRetry?.maybeTick().catch((e) => log(`clean-up: ffu floor re-check failed (w10337): ${(e as Error).message}`))), 60_000));
       this.timers.push(setInterval(this.timerFn('slotGrowthStop.tick', () => void this.slotGrowthStop?.tick().catch((e) => log(`slot growth check failed (w10337): ${(e as Error).message}`))), 15_000));
+      this.timers.push(setInterval(this.timerFn('steadySlotTrim.tick', () => void this.steadySlotTrim?.maybeTick().catch((e) => log(`ffu slot trim failed (w11648): ${(e as Error).message}`))), 60_000));
     } else log(`clean-up: the disk of ${this.cfg.root ?? 'this root'} is the parent daemon's to free; this project's daemon runs no pass of its own (w11545)`);
     // Its own logs (w2038): every run's kept, the old ones gzipped, the folder capped (machine/logRetention.ts).
     const logsDir = path.join(appDirOfConfig(this.cfg), 'logs');
@@ -12165,6 +12217,37 @@ export class Daemon {
     }
   }
 
+  private readonly labels: Owners = {
+    session: (id) => hostPlace(path.join(this.hostsRoot, id))?.scope,
+    sandbox: (id) => this.pool.scopeOf(id),
+    file: (file) => this.pool.scopeAt(file),
+    call: (id) => {
+      const session = this.calls.sessionOf(id);
+      return session && this.labels.session(session);
+    },
+  };
+  private readonly doorSaid = new Set<string>();
+
+  /** w11567 step 2: whether what this portal asks is its own to ask (machine/door.ts); what it is not is logged, and refused once FF_LINK_DOOR says so. */
+  private throughDoor(msg: ToDaemon): boolean {
+    const mode = doorMode(process.env.FF_LINK_DOOR);
+    if (mode === 'off') return true;
+    const link: DoorLink = { scope: scopeOf(this.cfg), main: !isChild(this.cfg), game: !isLightChild(this.cfg), alone: true };
+    const no = doorRefusal(msg, link, this.labels);
+    if (!no) return true;
+    if (doorHolds(mode, no, link)) {
+      log(`${shown(msg.type)}: refused: ${no.why}`);
+      const reply = refusalReply(msg, no.why);
+      if (reply) this.send(reply as unknown as Parameters<Daemon['send']>[0]);
+      return false;
+    }
+    const key = `${msg.type} ${no.foreign ? no.why : no.class}`;
+    if (this.doorSaid.has(key) || this.doorSaid.size >= 500) return true;
+    this.doorSaid.add(key);
+    log(`door: ${shown(msg.type)}: ${no.foreign ? 'FF_LINK_DOOR "on" would refuse it' : 'done as always; inside the main daemon it would be refused'}: ${no.why}`);
+    return true;
+  }
+
   private onMessage(msg: ToDaemon) {
     // w11566: first of all, in every daemon: no name a portal sends can stand for another folder than its own.
     const bad = portalValueProblem(msg);
@@ -12181,6 +12264,7 @@ export class Daemon {
       if (no.reply) this.send(no.reply as unknown as Parameters<Daemon['send']>[0]);
       return;
     }
+    if (!this.throughDoor(msg)) return;
     switch (msg.type) {
       case 'machine_config_portal': {
         const values = sanitizePortalWrite(msg.values);
@@ -12498,7 +12582,8 @@ export class Daemon {
         for (const id of [...this.portalSessions, ...this.partKnown]) this.removedHere.delete(id);
         // w11545: before anything below writes who this portal knows. One it does not name that still runs may belong to a project's own
         // portal by now: not this portal's to stop, so it runs on, and where it works stays taken (lingeringHosts), until a person ends it.
-        for (const id of msg.removed ?? []) if (!this.portalSessions.has(id)) this.removedHere.add(id); // its `remove` may have found this computer offline: stopped below
+        const runsHere = (id: string) => this.entries.has(id) || this.hostSessions.has(id);
+        for (const id of msg.removed ?? []) if (!this.portalSessions.has(id) && (!runsHere(id) || this.throughDoor({ type: 'remove', sessionId: id }))) this.removedHere.add(id); // its `remove` may have found this computer offline: stopped below
         const wereStrange = new Set(this.strangers);
         this.strangers.clear();
         for (const [id, e] of this.entries) if (!this.portalSessions.has(id) && !this.removedHere.has(id) && (e.s.live || this.hostSessions.get(id)?.followed)) this.strangers.add(id);

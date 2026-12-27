@@ -127,7 +127,7 @@ loses its words or w-number: move a rarely needed rule into a topic, or defer a 
 
 lothsahn, w1158: "2) Do it, use sonnet" (a cheaper model for routine coordinator turns), and "5) Do not do this" to
 Sonnet for workers. A coordinator's turn that no person's own message started runs on `orchestrator.routineModel`
-(default `claude-sonnet-5-5`); a turn a person's own words started runs on `orchestrator.model` (Opus). Workers,
+(default `sonnet`, the latest Sonnet); a turn a person's own words started runs on `orchestrator.model` (Opus). Workers,
 standing agents and the ops worker are never switched (`server/turnModel.ts` returns nothing for them).
 
 With `orchestrator.gemini` set (w8996), every coordinator runs on that Gemini model through the Antigravity CLI and this
@@ -185,6 +185,10 @@ next message on, with no restart; `orchestrator.routineAfterMinutes` (0-1440) ch
 `server/turnModel.test.ts` (every tag above, the window, workers untouched, the live switch).
 
 ### Which model a worker starts on (w2010)
+
+A session keeps the name it was asked for (`opus`) in `SessionInfo.model`, never the full id its process reports, so
+each start and resume runs the latest version Claude Code knows (w11694, `keptModel` in `server/workerModel.ts`). The
+version that answers is `activeModel`. An id a person named (`claude-opus-5-5`) is kept as asked.
 
 lothsahn, 2026-10-24: "workers should be opus medium thinking", then "if the dispatcher is confident the task is
 small, it can start a sonnet worker directly". A worker starts on its person's own default model when they set one
@@ -789,7 +793,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      orchestrator turn `noBuildWork` (no build or test work), `noLoadTests` (no load, stress, soak or CPU-saturation test)
      or `noGpuWork` (no Unity editor, game player, player build, window, capture or timed run; CPU builds, tests and FFU
      work still go) `on` or `off` for a computer with a `why` (quote the person's words when a person asked), or back to its
-     `default` (LothLaptop: noLoadTests and noGpuWork; BEAST: noLoadTests). It persists across portal restarts, is logged with
+     `default` (LothLaptop: noLoadTests and noGpuWork, both set off since 2026-12-19, w9857: dedicated GPU only; BEAST: noLoadTests). It persists across portal restarts, is logged with
      who and why, steers only new work and never ends a running worker; `list_machines` shows them for every computer,
      and `machine_settings` with only `machine` reads them back ([machines.md](machines.md), "A computer's work settings").
      **`noNewHeavyWork`** (w11267) keeps new heavy work (FFU or Unity builds, editors, play, timings) off a computer while light
