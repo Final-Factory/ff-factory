@@ -15533,8 +15533,8 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     this.autoDispatch.recordWorkPlan(fresh.id, trigger, plan, mode);
     if (mode !== 'live') return 'wake_model';
 
-    // w11690: the open pull request limit lets it go again at each free place; with its computers all away there is nothing to decide.
-    if (fresh.openPrTurnLogged && fresh.status === 'queued' && plan.decision === 'defer_to_model' && plan.reason.startsWith('pinned_away:')) return 'handled';
+    // w11690: the open pull request limit lets it go again at each free place; with its computers all away, the first time told the dispatcher.
+    if (trigger === 'capacity_freed' && fresh.openPrTurnLogged && fresh.status === 'queued' && plan.decision === 'defer_to_model' && plan.reason.startsWith('pinned_away:')) return 'handled';
     if (plan.decision === 'defer_to_model') return 'wake_model';
     if (plan.decision === 'noop_stay_queued') return 'handled';
 

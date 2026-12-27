@@ -638,13 +638,29 @@ test('w11690: one that had its turn is let go at each place though filings take 
   }
 });
 
-test('w11690: let go again with its computers all away, a request does not wake the dispatcher', async (t) => {
+test('w11690: with its computers all away, a request wakes the dispatcher at its first turn and at a "Start now", not at each turn', async (t) => {
   const e = await setupOnMachine(t, { autoDispatch: 'live' });
   putRequests(e.store, [{ id: 'w1', status: 'queued', needs: 'agent', repo: FFU, queuedFor: { at: ago(0), needs: ['pc'] } }]);
-  const agents = e.agents as unknown as { awayProblem: () => string; assessAndRunAutoDispatch(w: WorkItem, trigger: string): Promise<string> };
-  agents.awayProblem = () => 'pc is offline';
-  const assess = () => agents.assessAndRunAutoDispatch(e.store.work.get('w1')!, 'capacity_freed');
-  assert.equal(await assess(), 'wake_model', 'never held on the limit: as before');
-  e.store.putWork({ ...e.store.work.get('w1')!, openPrTurnLogged: true });
-  assert.equal(await assess(), 'handled');
+  (e.agents as unknown as { awayProblem: () => string }).awayProblem = () => 'pc is on hold';
+  const told: string[] = [];
+  const o = e.o as unknown as { toDispatcher: (text: string) => void; gatherForDispatcher: (by: unknown, text: string) => void };
+  o.toDispatcher = (text) => void told.push(text);
+  o.gatherForDispatcher = (_by, text) => void told.push(text);
+  let open = 25;
+  e.o.openPrCount = () => ({ at: new Date().toISOString(), open, newest: 10 });
+  const turn = async () => {
+    open = 25;
+    e.o.openPrPass();
+    assert.equal(e.store.work.get('w1')!.status, 'blocked');
+    open = 24;
+    e.o.openPrPass();
+    assert.equal(e.store.work.get('w1')!.status, 'queued');
+    await new Promise((r) => setImmediate(r));
+    return told.splice(0).filter((x) => x.includes('w1')).length;
+  };
+  assert.equal(await turn(), 1, 'the first turn');
+  assert.equal(await turn(), 0, 'a later one');
+  e.o.bumpWork('w1', LOTH);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(told.filter((x) => x.includes('Start now')).length, 1);
 });

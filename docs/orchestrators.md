@@ -1770,7 +1770,8 @@ work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrato
   still held also go, least recently let go first, in no other's place: while room lasts, at most as many as there is room
   for in 30 minutes. So none waits for good behind one that cannot start, unless that one has a start under way at every
   look; a lower priority can take the place first when its computer is free sooner. A request's
-  log has its first hold and first turn only. One look, each minute, lets at most 25 go, so a raised limit or `"off"` never
+  log has its holds and its release up to its first turn, not the later turns; one queued for computers that are all away
+  wakes the dispatcher at its first turn only. One look, each minute, lets at most 25 go, so a raised limit or `"off"` never
   starts everything at once.
 - **The count** is read by the CI metrics collector (`server/ciMetricsCollect.ts`) at its look every 5 minutes, one page
   after another with ETags, and kept in the test history database. With no count, or one over an hour old, one request

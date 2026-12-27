@@ -12616,7 +12616,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     // Its log keeps 40 lines: only the first hold and the first turn are written, not each time the count crosses the limit.
     if (!turn || !w.openPrTurnLogged) this.stamp(w, `no longer held on open pull requests: ${why}${turn ? ' (later holds and turns are not logged)' : ''}${rest.length ? `; still blocked on ${gatesName(rest, this.now().getTime())}` : ''}`);
-    if (turn) w.openPrTurnLogged = true;
     this.store.putWork(w);
   }
 
@@ -12632,6 +12631,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       w.requestedBy,
       `[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) is no longer held on open pull requests: ${why}.${w.queuedFor?.needs?.length ? ` It was queued for ${w.queuedFor.needs.join(' or ')}.` : ''}${overlaps.length ? ` It overlaps ${overlaps.join(', ')}: read them first.` : ''} Start it if any place fits (start_agent with its work_id); if none does, decide_work queue.`,
     );
+    // After the dispatch: with its computers all away, only its first turn tells the dispatcher (assessAutoDispatchNow).
+    const x = turn ? this.store.openWork.get(w.id) : undefined;
+    if (x && x.status !== 'blocked' && !hadWorker(x) && !x.openPrTurnLogged) {
+      x.openPrTurnLogged = true;
+      this.store.putWork(x);
+    }
   }
 
   /** A person asked to start this request by name: the limit holds it no more. */
