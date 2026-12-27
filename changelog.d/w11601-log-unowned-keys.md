@@ -1,0 +1,1 @@
+- **Each use of an API key that names no person is logged** (w11601, approved by ben and lothsahn): the portal's journal gets one line per request with the key's name, address, path and client, never the key itself. Nothing is refused yet: such keys are refused later, once an owner has replaced the one still in use. [docs/multi-project.md](docs/multi-project.md).

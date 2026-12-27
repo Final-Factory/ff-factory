@@ -286,6 +286,8 @@ export class Auth {
   readonly loginTimer = new LoginTimer();
   private readonly now: () => number;
   private readonly keyFailures = new Map<string, number[]>();
+  /** Requests whose unowned key is already logged: one /mcp request is checked by server/h4Forward.ts, then by routeMcp. */
+  private readonly unownedKeyLogged = new WeakSet<http.IncomingMessage>();
   private hashing = 0;
   /** Set-password links waiting for a new look at the files. */
   private linksWaiting = 0;
@@ -810,6 +812,7 @@ export class Auth {
         console.warn(`API key "${hit.name}" from ${ip} refused: its login "${hit.user}" no longer exists`);
         return { ok: false, status: 401 };
       }
+      if (hit.user === undefined && !hit.scope) this.logUnownedKey(req, hit.name, ip);
       return { ok: true, name: hit.name, ...(hit.user ? { user: hit.user } : {}), ...(hit.scope ? { scope: hit.scope } : {}) };
     }
     const locked = recent.length >= 10;
@@ -818,6 +821,19 @@ export class Auth {
     if (locked) return { ok: false, status: 429 };
     console.warn(`bad API key from ${ip}`);
     return { ok: false, status: 401 };
+  }
+
+  /**
+   * w11601 (audit F3): each use of a key that names no person, so an owner can find the tool that holds it before such
+   * keys are refused. By the key's name, never its value; the path goes without its query. Scoped keys (nightly, ffbox)
+   * name no person by design and are not logged.
+   */
+  private logUnownedKey(req: http.IncomingMessage, name: string, ip: string) {
+    if (this.unownedKeyLogged.has(req)) return;
+    this.unownedKeyLogged.add(req);
+    const route = quoteForLog((req.url ?? '').split('?')[0]);
+    const client = quoteForLog(String(req.headers['user-agent'] ?? ''));
+    console.warn(`API key "${name}" has no person (w11601): used from ${ip}, ${req.method ?? '?'} ${route}, client ${client}`);
   }
 
   private get trustProxy() {
