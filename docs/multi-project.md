@@ -1027,6 +1027,11 @@ the page used to show a login form for it, a second sign-in that could not work.
     nothing. A sender that waits for an answer gets one. While each daemon has one portal, only a thing labelled as another
     project's can be refused; a project's own daemon logs which types it still gets that the main daemon would refuse, and those
     need another way before a project moves inside. What a light child refuses (`lightChildRefusal`) stays refused in every mode.
+  - **What each portal said** (w11567, `machine/portalFacts.ts`): its lists of workers, check-ins, owners and closed workers, its
+    limits and pool settings, what is not sent to it yet and the tool calls that wait for it are one record per project. A
+    question for the whole computer reads all of them and fails closed: not welcomed until every portal said so, owners not known
+    until every portal sent them, no worker a stranger or removed while any portal lists it. A daemon has one portal today and
+    refuses a second; a step that has not been told which portal it means throws with several.
   - **A child that hangs as it starts** (w11614) leaves in its log: `connecting to <url>`; `start: the main loop turns` at once,
     after 10 s and after 60 s, written past the log thread; and the freeze watch thread's own `its thread runs` and, a minute
     on, when the main loop last beat. The missing lines name the part that hung. The parent's "said no hello" report quotes
