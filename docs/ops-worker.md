@@ -476,8 +476,11 @@ every `REFUSED` and every `not judged`.
 **How the job reaches the wrapper.** Before every command of the worker the portal writes `data/ops-readonly.json` (is this
 job read-only, and each machine's system); `fff-ops-ssh`, which every `ssh`, `scp` and `sftp` of the worker goes
 through, reads it. A file it cannot read, or a check that cannot start, runs nothing. In such a job the VM's own changing
-commands (`fffctl restart`, `fffctl conf set`, `fff-machine-ssh --pin`) are refused too. The person's own follow-up lifts
-all of it for that job.
+commands (`fffctl restart`, `fffctl conf set`, `fff-machine-ssh --pin`) are refused too; `fffctl migrate-h4 free-originals
+--apply`, which deletes files, by `fff-ops-priv` itself, however the command is wrapped, in every job but one whose message
+from lothsahn's orchestrator names that plan (`freePlans` in the same file, empty in a read-only turn). The person's own
+follow-up lifts the read-only limit for that job. A timer or a `wake_me` set in the job keeps the limit when it fires,
+whatever job is open then ([Polls and waits](#polls-and-waits-timers-w1106), w11657).
 
 **The switch.** `opsReadOnlyGuard` in the portal's `config.json`: `on` (the default) or `off`, for an owner, applied without
 a restart. `off` leaves the header's words, as before.
@@ -619,7 +622,7 @@ lothsahn, 2026-10-12: "Every time you call the ops worker with a new request, yo
 | `send` with `follow_up: true` | within the caller's own open job (12 hours) | **a follow-up**: same conversation, same process, same token; its `work_ids` are added to the job |
 | `send` with `follow_up: true` | no job, the job ended, or the open job is the other person's | refused: there is nothing of theirs to continue. Send it again in full as a new job |
 | `send` from a check-in, a timer or a relayed `[ops worker]` report | within the caller's open job | **a follow-up**, with no flag (these turns cannot open a job) |
-| a timer firing (w1106) | within its person's open job, else not | a follow-up, else a new job on a fresh conversation, as before |
+| a timer firing (w1106) | within its person's open job, else not | a follow-up, else a new job on a fresh conversation, as before; one set in a read-only job only reads in both (w11657) |
 | a new job (any of the first four) | the worker is mid-turn on the open job | refused as busy: wait for its `[ops worker]` report, `follow_up`, `interrupt`, or (`send` only) `fresh: true` |
 | `fresh: true` | any `send` in the person's turn | a new job that also cuts off a turn the worker is still in. Rarely needed now |
 
@@ -659,6 +662,17 @@ So **a poll or a wait is a timer, never a background shell loop or a sleep loop 
   approved for that request, and its `DONE:` lines close it. It carries nothing more: deploys and restarts still need a
   person's own turn (the grants), and a request that has closed since is named in the message, not carried. The turn's
   end goes to that person's orchestrator, as a job's always does. Fires of two people's timers never share a message.
+- **A read-only job's timer stays read-only (w11657).** A timer set in a [read-only diagnosis job](#read-only-diagnosis-jobs)
+  keeps that limit in its record (`readOnly`), and its fires never share a message with a full-rights timer's. A fire that
+  opens the job again opens it read-only, with the header. A fire within that person's open full-rights job limits its own
+  turn only (`turnReadOnly` in `data/ops-worker.json`): the header says so, and the job has its rights again with its next
+  message. The limit stays until that message, not only to the turn's end, because a background command the turn left can
+  wake the worker with no message; a harness follow-up that joins the running turn does not lift it, the person's own does.
+  A timer such a turn sets is read-only too, and it may not reword a timer that is not. A full-rights timer that fires in
+  an open read-only job reads only, as before. Records from before w11657 have no `readOnly` and fire as they did.
+  The worker's own `wake_me` had the same gap, since a check-in belongs to no job: one set in a read-only job keeps the
+  limit in `data/wakes.json`, limits its turn in whatever job is open then, and waits for a running turn to end instead
+  of joining it.
 - **The note stands alone**, since a fire may open a fresh conversation: the exact command, the condition, the action on
   it and what to report. When the condition is met and the action done, or the request closes, the worker cancels it.
 - **The guard** (`pollProblem` in `server/opsWorker.ts`) refuses a Bash command sent to the background (the tool's

@@ -445,7 +445,7 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
     if (await live.has(st.size, sha)) return { held: 'same' };
     // Its text is not looked into, so that nothing of it can be printed.
     const login = rel.replace(/(\.json)\..*$/, '$1');
-    if (secret.has(login)) {
+    if (secret.has(login) || login.startsWith('beast/data/password-link')) {
       const why = loginKept(file, st, path.posix.basename(login), root, live.datas, now);
       return why === undefined ? { held: 'login' } : { held: 'only', why: `it may hold secrets: ${why}` };
     }

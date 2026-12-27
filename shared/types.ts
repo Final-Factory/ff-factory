@@ -4093,6 +4093,8 @@ export interface TrunkBreak {
   bases: string[];
   /** The runs and branches it was read from (the first two/three set the hold). */
   runs: number[];
+  /** w11660: runs read failing on it once its hold had cleared (they held the trunk from before its fix). */
+  lateRuns?: number[];
   branches: string[];
   /** The pull request heads whose gate failed on it: a CI wait on one of them is held, not woken (it failed on the trunk). */
   heads?: string[];

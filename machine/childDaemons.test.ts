@@ -381,7 +381,7 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   const holds: MachineHolds = { total: 3, parentUsed: 0 };
   const locked: string[] = [];
   const kids = new ChildDaemons({
-    cfg: { ...parentCfg(parentRoot, cell.url), childFenceMode: 'on', childGithubMode: 'on', projectsWithoutSocketFence: true },
+    cfg: { ...parentCfg(parentRoot, cell.url), childFenceMode: 'on', childGithubMode: 'warn', childRuleModes: { wingman: { childGithubMode: 'on' } }, projectsWithoutSocketFence: true },
     appDir: path.join(parentRoot, 'daemon'),
     script: SCRIPT,
     nodeArgs: ['--no-warnings'],
@@ -394,7 +394,7 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
       locked.push(dir);
       fs.mkdirSync(dir, { recursive: true });
     },
-    env: { FF_WORKER_ROOT: parentRoot, PATH: process.env.PATH ?? '' },
+    env: { FF_WORKER_ROOT: parentRoot, PATH: process.env.PATH ?? '', GH_TOKEN: 'the-computers-own' },
   });
   t.after(() => kids.stopAll());
 
@@ -405,6 +405,8 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   assert.equal(made[0].opts.cwd, REPO);
   assert.deepEqual(made[0].opts.stdio?.slice(0, 1), ['pipe'], 'its stdin is how its parent stops it');
   assert.equal((made[0].opts.env as Record<string, string>).FF_WORKER_ROOT, undefined);
+  assert.equal((made[0].opts.env as Record<string, string>).GH_TOKEN, undefined, "the project's own rule goes before the computer's");
+  assert.ok(logs.some((l) => /project wingman: its own rules.*childGithubMode on/.test(l)), logs.join('\n'));
   assert.deepEqual(locked, [f.secrets], 'the secrets folder locked before the credential is in it');
   assert.equal(fs.readFileSync(f.token, 'utf8').trim(), token);
   assert.ok(!logs.some((l) => l.includes(token)), 'the credential is never logged');

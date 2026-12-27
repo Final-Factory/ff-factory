@@ -56,6 +56,14 @@ async function open(page: Page) {
     const projects = [...body.projects.filter((p) => p.id !== 'wingman'), { id: 'wingman', name: 'Wingman', path: '/p/wingman/', role: 'member', down: true }];
     await route.fulfill({ response: res, json: { ...body, projects } });
   });
+  // The chat the phone's back arrow leads to is the owner's, which every file writes to: by this file's turn it held 350
+  // messages, 50 pictures and 4 diagrams, and drawing them kept a CI runner's WebKit from answering for 3.3 s, longer than
+  // the toast is given to be clear of the new page's bars (w11659). Its last few are enough here.
+  await page.route('**/api/sessions/*/events?**', async (route) => {
+    const res = await route.fetch();
+    if (!res.ok()) return route.fulfill({ response: res });
+    await route.fulfill({ response: res, json: ((await res.json()) as unknown[]).slice(-6) });
+  });
   // When each toast came and went, by the page's own clock.
   await page.addInitScript(() => {
     const seen: { text: string; at: number; gone?: number }[] = [];

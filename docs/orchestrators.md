@@ -946,7 +946,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
 | `deploy` | none for the portal; a machine id for that machine's daemon update | a different commit runs there than when it was blocked (`version.ts` `appVersion`, the daemon's). Any different one: not necessarily one that carries the merge it waits for (w1870 was woken on b9c0c09, cut one commit before its #571), so the worker checks `git merge-base --is-ancestor <its merge> <the running commit>` before its after-deploy check, and blocks again when it is not in | 7 days |
 | `machine` | the machine | it is online | 3 days |
 | `usage` | the vault token ("vault-lothsahn-1" or "vault-lothsahn-1 …EAAA") or the person whose Claude pool it is ("lothsahn", "lothsahn's pool"); another account by its email or label. Kept as the token's label; a ref nothing answers to is refused (w1126). `until`: the hold's end, filled in from the pool's first reset | that pool can serve a worker again (looked at each minute and on each usage reading), or `until` passes, whichever comes first; the request's worker is resumed then (w1126); another account when its meters are under 90% | 8 days |
-| `lock` | its name ("lab.lock"); `holder`: the request holding it; `until`: when to look again | the holder closes or reports, the nightly lab posts its next results (its run let go of the lock), or `until` passes | 1 day |
+| `lock` | a lock's or a hold's name ("lab.lock"); `holder`: the request holding it; `until`: when to look again | the holder closes or reports, `until` passes, or, only for a name that is the nightly's own ("lab.lock", "nightly lab"), the nightly lab posts its next results. A hold with any other name, no holder and no `until` stays until the orchestrator, the dispatcher or a person clears it, and list_work says it waits on them (w11654) | 1 day; never with an `until` ahead, or for such a hold |
 | `time` | none; `until` | `until` passes | never |
 | `ci` | the pull request, "owner/repo#123" | none of its checks is still running (it says which failed: a failed, timed-out or cancelled run is finished too; runs that were only cancelled are told "cancelled, not failed", and a repo-wide CI hold parks the wait, w7945, "A repo-wide CI hold"), or it merged or closed (`gh pr view`, at most every 2 minutes, w846; where GitHub refuses the checks, its head commit's Actions runs, w829). Checks it cannot read for 15 minutes clear it too, and its worker looks itself | 6 hours: it clears, and its worker looks at the hung run (w1094) |
 | `pr` (w754) | the pull request, "owner/repo#123" | it MERGED (`gh pr view`, at most every 2 minutes). Closed without merging: it asks its requester. For "wait for #1291 to merge"; `ci` also clears when the checks finish unmerged, and a request closes later than its PR merges | 7 days |
@@ -2083,6 +2083,12 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
     of first gates of its priority (it passes about 9 times in 10 and in less time). Every 4th place stays the oldest's. The
     queue reads this from GitHub (`onceGreen` in `server/repoCi.ts`), so a wait that was cleared and set again keeps it.
     It changes the order only: the run on today's trunk is still made.
+  - *What clears the mark (w11660):* a commit of the worker's own (a merge of the trunk they pushed themselves included), or a
+    gate that failed on the pull request's own content. The queue's merges of the trunk never do, nor a gate that failed on the
+    trunk's own break: one a trunk-red hold recorded, also when it finished after the hold cleared (`lateRuns`). A break only
+    one pull request failed on makes no hold, so it still clears the mark.
+  - *In the log (w11660):* each `admit` line ends with why it was picked: `; picked over <pull request>: ` and `main fix`,
+    `recheck`, `priority`, `green before`, `longest waiting`, `fairness place` (the oldest's 4th place) or `overlap pass-over`.
   - *A place for those held back:* while frantic runs, trunk fixes or queued rechecks have the places, one clock runs over all
     of them (`aloneSince`). After 45 min with a frantic run or trunk fix waiting, 30 min with rechecks alone, one held-back PR
     is admitted at a time; queued rechecks no longer use that place up. (On 2026-12-24 nothing held back was admitted from

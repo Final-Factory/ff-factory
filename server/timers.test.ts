@@ -231,6 +231,23 @@ test("w1106: the orchestration worker's timers keep their job: each fire carries
   assert.match(sent[2].text, /1 fire\(s\) missed while FF Factory was down/);
 });
 
+test('w11657: a timer set in a read-only job says so on every fire, over a restart, and never shares a message with a full-rights one', (t) => {
+  const { make, sent, advance, file } = setup(t);
+  const LOTH = { userId: 'lothsahn', displayName: 'Lothsahn' };
+  let ts = make();
+  ts.create('orch', { title: 'event log', note: 'Read it.', schedule: { every_minutes: 120 } }, 'lothsahn', { person: LOTH, workIds: ['w1'], readOnly: true });
+  ts.create('orch', { title: 'install', note: 'Finish it.', schedule: { every_minutes: 120 } }, 'lothsahn', { person: LOTH, workIds: ['w1'] });
+  ts.stop();
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).timers.map((x: { readOnly?: boolean }) => x.readOnly), [true, undefined]);
+  ts = make();
+  ts.start();
+  advance(120 * MIN);
+  ts.tick();
+  ts.turnEnded('orch');
+  ts.stop();
+  assert.deepEqual(sent.map((s) => s.authority), [{ person: LOTH, workIds: ['w1'], readOnly: true }, { person: LOTH, workIds: ['w1'] }]);
+});
+
 test('w9197: every_minutes enforces 10080 max and monthly schedule fires on day-of-month with short-month clamping', (t) => {
   const { make, sent, clock } = setup(t);
   const ts = make();

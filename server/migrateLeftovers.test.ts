@@ -290,6 +290,7 @@ test('an old login file goes only when the portal\'s own is newer and has all it
   old('outside-watch.json', { topic: SECRET });
   put('data/vapid.json', { publicKey: 'n' });
   old('vapid.json', { publicKey: SECRET });
+  old('password-links.json', { [SECRET]: {} });
   const l = (await compareLeftovers(root))!;
   const by = Object.fromEntries(l.files.map((f) => [f.rel.replace(/^beast\/(data\/)?/, ''), f.why ?? f.held]));
   delete by['state.json'];
@@ -301,6 +302,7 @@ test('an old login file goes only when the portal\'s own is newer and has all it
     'auth-sessions.json.1': kept('1 of its 1 entries are in no portal\'s file now'),
     'push-subscriptions.json': kept('1 of its 1 entries are in no portal\'s file now'),
     'vapid.json': kept('nothing here can tell whether it is superseded'),
+    'password-links.json': kept('nothing here can tell whether it is superseded'),
     'outside-watch.json': kept('the portal has no such file of its own now'),
   });
   assert.ok(!describe(l, true).join('\n').includes(SECRET));
