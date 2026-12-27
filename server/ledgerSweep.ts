@@ -1076,6 +1076,8 @@ export class LedgerSweep {
     if (y) return this.stall(w, 'superseded', `probably superseded by ${y.id} "${clip(y.title, 80)}", which is done`, acts, y.id);
     // The dispatcher put it in line for a computer: it waits for capacity, however long (w11219; w527 for delegations).
     if (w.status === 'queued') return;
+    // A release under the open pull request limit leaves updatedAt alone (w11690).
+    if (this.now() - (w.gateEndedAt ?? 0) < STALL_AFTER_MS) return;
     const last = this.latest(workers);
     const days = idle >= 2 * 86_400_000 ? `${Math.floor(idle / 86_400_000)} days` : `${Math.floor(idle / 3_600_000)} hours`;
     // Its worker said what is left, in so many words (w631): that is the reason, not a guess from the report.

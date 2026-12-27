@@ -67,8 +67,7 @@ export async function unsavedFiles(p: string, rel = '', gone?: string, saved?: (
     const bare = new Set(under.repos.filter((r) => r.bare).map((r) => r.repo));
     const repos = [...new Set([...(isRepoAt(p) ? [p] : []), ...scan.repos, ...under.repos.map((r) => r.repo)])];
     const found = await looseFiles(p, repos, MAX, (_, at) => own(at) || rebuiltIn(rel) || !!saved?.(path.relative(p, at).split(path.sep).join('/')));
-    const loose = found.loose.filter((f) => !f.endsWith(' (unreadable)'));
-    if (loose.length) return { why: `it holds files in no git repository (${some(loose)})` };
+    if (found.loose.length) return { why: `it holds files in no git repository (${some(found.loose)})` };
     if (found.hidden.length >= MAX) return { unread: 'more repositories inside others than one look reads' };
     const hidden = found.hidden.map((h) => path.join(p, h));
     for (const r of hidden) {

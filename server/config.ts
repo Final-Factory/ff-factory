@@ -906,9 +906,11 @@ export interface Config {
    * all work). Set with placement.minPriority. `spillAtPercent` (w2054): the load past which new work spills down the list
    * (placement.ts SPILL_AT_PCT, 50 when unset). Set with placement.spillAtPercent. `exclusions` (w6754): what FF Factory
    * does with a machine exclusion that cites no live reason (server/exclusionAudit.ts): warn (log it, the default), enforce
-   * (drop it and re-queue) or off. Set with placement.exclusions.
+   * (drop it and re-queue) or off. Set with placement.exclusions. `openPrLimit` (w11690): repository to the open pull requests at
+   * which no new request starts there, or "off"; unset: Final-Factory/ffu 25, every other repository none
+   * (server/openPrLimit.ts). Set with placement.openPrLimit.
    */
-  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number; exclusions?: ExclusionMode };
+  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number; exclusions?: ExclusionMode; openPrLimit?: Record<string, number | 'off'> };
   /** Paths no sandbox agent may write to or mention in a shell command (e.g. the live co-op checkout). */
   protectedPaths: string[];
   limits: {

@@ -2422,7 +2422,11 @@ if (!projectFeatureSkips('ffu post-merge watch')) ffuPostMerge.start();
 const testHistoryCi = new TestHistoryCi({ cfg, history: testHistory, identity, log: (line) => console.log(line) });
 if (!projectFeatureSkips('CI test history')) testHistoryCi.start();
 const ciMetricsCollector = new CiMetricsCollector({ cfg, history: testHistory, store, identity, log: (line) => console.log(line) });
-if (!projectFeatureSkips('CI metrics collector')) ciMetricsCollector.start();
+if (!projectFeatureSkips('CI metrics collector')) {
+  ciMetricsCollector.start();
+  // w11690: a portal that counts no pull requests has no limit on them.
+  agents.orchestrators.openPrCount = (repo) => ciMetricsCollector.openPrs(repo);
+}
 const ciMetricsDaily = new CiMetricsDailyJob({
   cfg,
   history: testHistory,

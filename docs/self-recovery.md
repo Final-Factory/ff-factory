@@ -1281,11 +1281,38 @@ a project on the portal's host needs a `temp_dir`.
 **What keeps the folder of a closed worker that never said DONE (w11679).** An independent review (w11677) showed that a clean clone was
 enough for its folder to go, with the notes beside it. Now it stays, with the reason in the log, while it holds a **loose file** (one in no
 repository) or a **file git ignores** (`machine/closedTempUnsaved.ts`), at any depth. What a tool makes again does not count: build
-folders, package caches, Claude Code's own files. A file somebody saved at the top of a build folder does (`target/bench.csv`, `build/.env`,
-`dist/notes.md`), and so does an edited file git was told to see no change in (`--assume-unchanged`, `--skip-worktree`). A folder that cannot be read
+folders, package caches, Claude Code's own files. A file somebody saved in a build folder does (next paragraph), and so does an edited file git
+was told to see no change in (`--assume-unchanged`, `--skip-worktree`), and a rebase, merge, cherry-pick, revert or bisect that stopped
+half-way (w11706: `git rebase --autostash` keeps the edits it set aside in `.git/rebase-merge/autostash` alone). A folder that cannot be read
 stays. The rule that packs what is left (w11194, below) saves such a folder whole after 48 hours, 24 while the disk is low, and only then
 deletes it; not one over its limit of 1 GB, a removed worker's, or a Git Bash leftover: those stay until a person looks. The same check guards the bulk of a finished worker that
 said no DONE, the sweep of stopped workers' folders, a removed worker's folder, and the Git Bash leftovers on Windows.
+
+**Files somebody saved in a build folder (w11706).** One check, `server/savedInBuild.ts`, answers this for every rule that takes such a folder: a
+closed worker's clone or loose cache, and the idle caches, the running worker's idle target, the two size caps and the finished workers' bulk below. A cargo
+target with such a file loses only its `debug/` and `release/`; any other build folder stays whole, with the file named in the log. It counts
+notes, tables, results, logs, pictures, clips, scripts, archives, saves and secrets by their type (`target/results/bench.csv`, `target/plot.png`,
+`build/report.html`, `builds/run1/result.txt`):
+
+| Folder | Where it looks |
+|---|---|
+| a cargo `target` (by name, or by what cargo writes in it) | the top, and every folder in it that cargo, its plugins or ffu's scripts do not make |
+| `build`, `builds`, `dist` | all of it but copied packages and a program's own parts; beside a web page's `index.html` only notes, tables, archives, patches and secrets count |
+| another folder with a `CACHEDIR.TAG`, in no repository | the top, and every folder in it not named like a cache's version (`wheels-v5`) |
+| `Library`, `obj`, `node_modules`, `.venv`, `venv` | the top |
+| `.vs`, `.gradle`, `.turbo`, `.vite`, `.next`, `__pycache__` and the caches of pytest, mypy and ruff | the top, notes, tables, archives, patches and secrets only |
+
+**What is still not kept.** A result belongs beside the code or in the worker's own folder, not in these places, which go unlooked at:
+
+- anything inside a target's `debug/`, `release/`, `doc/`, `package/`, `tmp/`, `criterion/`, `coverage/`, `dxc/`, `play/`, `steamos/` or a folder cargo builds a profile in;
+- anything below the top of `Library`, `obj`, `node_modules`, a virtual environment or a tool's cache, and `lib/`, `_deps/`, `CMakeFiles/`, `*_Data/`,
+  `*.app` and folders whose name begins with a dot in a build folder;
+- a file whose type is not in the list (`target/notes`, with no ending, or `target/a.bin`), or whose name a tool uses too: `README*`, `LICENSE*`,
+  `CHANGELOG*`, `package.json`, `manifest.json`, `CMakeCache.txt`, `ffu-test-mem.json`, `ffu-test-times.json`;
+- a picture, page or JSON file beside a web build's `index.html`, and a JSON or log file at the top of a Unity `Library`;
+- a Unity project's `Temp` and `Logs`, once its worker's folder is idle or its requests closed;
+- the files of a worker that said DONE itself: it was told that its folder is erased;
+- commits only the reflog names (below).
 
 - **The last question looks at the files too.** Before the rename the daemon asks whether a program works in the folder or names it, whether
   anything was written within the 30 minutes, whether a repository in it has work, and whether it holds unsaved files. Right before the
@@ -1376,7 +1403,7 @@ takes those unused for 24 hours (6 while the disk is low) (`machine/closedCloneR
 untracked files, and the local branches and stashes the remote lacks are pushed to `rescue/move/closed-<session>-…` branches of the clone's own repository
 with the daemon's vault GitHub token (w11633), by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
 repository is not known to be private, when the push fails, when anything in it changed during the push, when only a tag, a note or a ref of its own holds a
-commit, when it holds ignored files other than build folders (`target/`, `node_modules/` and the like, unless somebody saved a file at the top of one, w11679; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files or git turns line endings in a binary one, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
+commit, when it holds ignored files other than build folders (`target/`, `node_modules/` and the like, unless somebody saved a file in one, w11706; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files or git turns line endings in a binary one, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
 fails), or when it has submodules, worktrees that stay, or another clone in the install folder that needs it.
 A push GitHub refuses for good (a file over 100 MB, a `GH0xx` rule) keeps the clone, is said once and is not sent again until what the clone holds changes (`.git/ff-rescue-refused`; w11177, `machines.cleanup.staleOutput.rescueRefusals` `off` puts the retries back).
 A linked worktree of a clone in the same worker's folder goes the same way, before the clone (w11194): its HEAD and its files are saved, then

@@ -321,6 +321,20 @@ for (const gone of [false, true]) {
   }
 }
 
+test('w11706: a file saved in a cache since the plan keeps the cache, before its rename and after it', async (t) => {
+  const p = await place(t);
+  const target = path.join(p.temp, `ffa-${A}`, 'target');
+  fs.mkdirSync(path.join(target, 'debug'), { recursive: true });
+  fs.writeFileSync(path.join(target, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n');
+  const cache = { ...item(target), rule: 'session-idle-cache', inSession: path.dirname(target) } as CleanupItem;
+  assert.equal(await p.temps().busyNow(cache), undefined, 'only cargo wrote in it');
+  fs.writeFileSync(path.join(target, 'notes.md'), 'mine');
+  assert.match((await p.temps().busyNow(cache)) ?? '', /notes\.md/);
+  const doomed = `${target}.doomed`;
+  fs.renameSync(target, doomed);
+  assert.match((await p.temps().busyNow({ ...cache, movedTo: doomed })) ?? '', /notes\.md/);
+});
+
 test('w11686: a program in the folder keeps it, and so does a list of programs that cannot be read', async (t) => {
   const p = place(t);
   const dir = p.folder(A);

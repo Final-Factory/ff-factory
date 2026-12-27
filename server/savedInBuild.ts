@@ -1,0 +1,112 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+/**
+ * w11706: the one answer to "did somebody save a file in this build folder?", asked by every rule that takes such a folder: with a
+ * closed worker's clone (machine/closedCloneRescue.ts), in no repository (machine/lightFolders.ts), or by itself, as an idle, a
+ * finished or a too-large cache (server/installLeftovers.ts). A worker saves its results where it builds (target/bench.csv,
+ * target/results/plot.png), git ignores them there, and until w11704's review only the top of a few folders was looked at.
+ *
+ * It names files of a type people save that the tool the folder belongs to does not write. What it does not see is listed in
+ * docs/self-recovery.md ("What is still not kept").
+ */
+
+/** Notes, tables, patches, secrets, saves and archives: hardly any build writes one, so these count in every build folder. */
+const NOTE = /^\.env|\.(?:md|txt|rtf|csv|tsv|xlsx?|docx?|zip|7z|rar|sav|save|patch|diff|pem|key)$/i;
+/** Results and scripts, which some tools write too. */
+const RESULT = /\.(?:json|jsonl|ndjson|ya?ml|log|html?|pdf|png|jpe?g|gif|webp|svg|bmp|tiff?|mp4|mkv|webm|mov|avi|wav|mp3|ogg|flac|db|sqlite3?|parquet|npy|npz|py|sh|ps1|bat|cmd|sql|ipynb|rs|cs|gz|tgz|tar|xz|zst)$/i;
+/** A package's own texts, copied beside what it builds. */
+const PACKAGE_TEXT = /^(?:readme|changelog|licen[cs]e|notice|copying|authors|third[-_]?party)/i;
+
+/** Files that a tool keeps at the top of its folder: cargo's and ffu's test runner's, CMake's, NuGet's, Unity's, pip's. */
+const TOOL_FILE =
+  /^(?:ffu-test-(?:mem|times)\.json|cmakecache\.txt|cmake_install\.cmake|compile_commands\.json|cmakelists\.txt|install_manifest.*\.txt|ctest.*|lasttest.*\.log|project\.assets\.json|.*\.nuget\..*|.*\.csproj\..*|.*\.filelistabsolute\.txt|.*\.(?:assemblyinfo|assemblyattributes|globalusings\.g)\.cs|.*\.sourcelink\.json|staticwebassets.*|rjsmcshtml.*|rjsmrazor.*|lastscenemanagersetup\.txt|pip-selfcheck\.json|package(?:-lock)?\.json|tsconfig.*\.json|(?:asset-)?manifest\.json|robots\.txt|steam_appid\.txt|top_level\.txt|.*\.licen[cs]e\.txt)$/i;
+export const toolFile = (name: string): boolean => TOOL_FILE.test(name) || PACKAGE_TEXT.test(name);
+
+const note = (n: string) => NOTE.test(n) && !toolFile(n);
+const result = (n: string) => note(n) || (!n.startsWith('.') && RESULT.test(n) && !toolFile(n));
+
+/** What cargo, its plugins and ffu's own scripts make in a target folder. */
+const CARGO_DIR = /^(?:debug|release|doc|package|tmp|criterion|nextest|flycheck\d*|llvm-cov.*|coverage|rust-analyzer|sccache|wasm-bindgen|wix|bundle|dxc|play|steamos|classes|generated.*|surefire-reports|maven-.*)$/i;
+/** What marks a folder as one that cargo builds a profile in, whatever its name. */
+const CARGO_PROFILE = new Set(['.fingerprint', '.cargo-lock', 'deps', 'incremental']);
+/** Folders in a build's output that hold copies of packages or a program's own parts. */
+const PRODUCT_DIR = /^(?:node_modules|site-packages|__pycache__|cmakefiles|_deps|lib|bdist\..*|temp\..*|lib\..*|.*_data|.*\.app|.*\.dsym|.*\.egg-info|.*\.dist-info|monobleedingedge|d3d12|.*_donotship|.*_backupthisfolder.*|\..*)$/i;
+/** How a package cache names its parts ("archive-v0", "wheels-v5", "3.12"). */
+const CACHE_PART = /(?:^|[-_.])v?\d+$/i;
+
+type Kind = 'cargo' | 'output' | 'cache' | 'editor' | 'top' | 'tool';
+/** Which kind of build folder `name` with `names` in it is, or undefined when it is none. */
+function kindOf(name: string, names: string[]): Kind | undefined {
+  if (/^target$/i.test(name) || names.includes('.rustc_info.json')) return 'cargo';
+  if (/^(?:build|builds|dist)$/i.test(name)) return 'output';
+  if (/^library$/i.test(name)) return 'editor';
+  if (/^(?:obj|node_modules|\.venv|venv)$/i.test(name)) return 'top';
+  if (/^(?:__pycache__|\.(?:vs|gradle|turbo|vite|next|parcel-cache|pytest_cache|mypy_cache|ruff_cache))$/i.test(name)) return 'tool';
+  if (names.includes('CACHEDIR.TAG')) return names.includes('debug') || names.includes('release') ? 'cargo' : 'cache';
+  return undefined;
+}
+
+/** More entries than any build folder a person saves in: past it nothing is known of the folder. */
+const MAX_ENTRIES = 200_000;
+
+/**
+ * The files somebody saved in the build folder `dir`, relative to it with '/', at most `max` of them; [] for a folder that is no build
+ * folder. `name`: what it is called, for one that was renamed for its delete. A repository in it is not entered: every caller judges
+ * those by themselves. Throws when a folder it must look in cannot be read, so that the caller keeps it.
+ */
+export async function savedInBuildFolder(dir: string, o: { name?: string; max?: number } = {}): Promise<string[]> {
+  const max = o.max ?? 50;
+  const found: string[] = [];
+  let entries = 0;
+  const list = async (d: string) => {
+    const es = await fs.promises.readdir(d, { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return [];
+      throw e;
+    });
+    if ((entries += es.length) > MAX_ENTRIES) throw new Error(`more than ${MAX_ENTRIES.toLocaleString('en-US')} entries in a build folder`);
+    return es;
+  };
+  const walk = async (d: string, rel: string, kind: Kind, es: fs.Dirent[], inBundle = false): Promise<void> => {
+    const has = (n: string) => es.some((e) => e.name === n);
+    if (rel && (has('.git') || (has('HEAD') && has('objects') && has('refs')))) return;
+    // A web page's own pictures and data lie beside it, so in such a bundle only notes and tables say that somebody saved them.
+    const bundle = inBundle || (kind === 'output' && has('index.html') && es.some((e) => (e.isDirectory() && /^(?:assets|js|css|static|_next)$/i.test(e.name)) || (e.isFile() && /\.(?:m?js|css)$/i.test(e.name))));
+    const counts = kind === 'tool' || bundle ? note : kind === 'editor' ? (n: string) => note(n) || (result(n) && !/\.(?:json|db|log|ya?ml)$/i.test(n)) : result;
+    for (const e of es) {
+      if (found.length >= max) return;
+      if (e.isFile() && counts(e.name)) found.push(`${rel}${e.name}`);
+      if (!e.isDirectory() || kind === 'top' || kind === 'tool' || kind === 'editor') continue;
+      if (PRODUCT_DIR.test(e.name)) continue;
+      if (kind === 'cargo' && CARGO_DIR.test(e.name)) continue;
+      if (kind === 'cache' && CACHE_PART.test(e.name)) continue;
+      const p = path.join(d, e.name);
+      const inside = await list(p);
+      if (kind === 'cargo' && inside.some((x) => CARGO_PROFILE.has(x.name))) continue;
+      await walk(p, `${rel}${e.name}/`, kind, inside, bundle);
+    }
+  };
+  const es = await list(dir);
+  const kind = kindOf(o.name ?? path.basename(dir), es.map((e) => e.name));
+  if (kind) await walk(dir, '', kind, es);
+  return found;
+}
+
+const some = (names: string[]) => `${names.slice(0, 3).join(', ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}`;
+
+/** Why the build folder `dir` must not go whole, or undefined: a file somebody saved in it, or a folder in it that cannot be read. */
+export async function savedInBuildWhy(dir: string, name?: string): Promise<string | undefined> {
+  try {
+    const saved = await savedInBuildFolder(dir, { name });
+    return saved.length ? `it holds files somebody saved in it (${some(saved)})` : undefined;
+  } catch (e) {
+    return `it could not be told whether somebody saved a file in it (${(e as Error).message.split('\n')[0]})`;
+  }
+}
+
+/** Of the cargo target `dir`, which does not go whole: the folders in it that only cargo writes in. */
+export async function cargoParts(dir: string): Promise<string[]> {
+  const parts: string[] = [];
+  for (const p of [path.join(dir, 'debug'), path.join(dir, 'release')]) if ((await fs.promises.lstat(p).catch(() => undefined))?.isDirectory()) parts.push(p);
+  return parts;
+}

@@ -3,6 +3,7 @@
 // Final-Factory/FinalFactory into the existing test-history.db (tables ci_runs, ci_jobs, ci_steps, ci_prs).
 // Plain code, no model turns, off-loop writes through testHistoryWriter.ts, conditional ETag reads via ghGet,
 // and day-sliced backfill (avoiding GitHub's 1,000-result pagination cap on actions/runs).
+import { openPrLimits, type OpenPrCount } from './openPrLimit.ts';
 import { blamesOf, compileErrorIn, jobEnvironmentIn, joinEnvironment, joinReruns, joinStepTimeouts, rerunVerdictsIn, stepTimeoutIn, type JobEnvironment, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
 import { classifyMachineFailure, REAL_FAILURE } from './rerunGuard.ts';
 import type { Config } from './config.ts';
@@ -316,6 +317,8 @@ export interface CiMetricsGh {
   jobs(repo: string, runId: number, attempt: number): Promise<RawGhJob[]>;
   /** Pull requests sorted by updated_at desc. */
   prs(repo: string, page: number): Promise<CiPrRecord[]>;
+  /** The numbers of the open pull requests, drafts included, 100 a page (w11690). */
+  openPrs?(repo: string, page: number): Promise<number[]>;
   /** Fetch a single pull request by number (for on-demand merge-time refresh). */
   pr?(repo: string, pr: number): Promise<CiPrRecord | undefined>;
   /** Commits reachable from `head`, newest first, 100 a page. */
@@ -468,6 +471,11 @@ export function ghCiMetrics(runnerFor: (what: string) => Runner, who?: () => str
       const q = `repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`;
       return parseGhPrs(repo, await get(`PRs of ${repo}`, q));
     },
+    openPrs: async (repo, page) => {
+      const got = await get(`open PRs of ${repo}`, `repos/${repo}/pulls?state=open&per_page=100&page=${page}`);
+      if (!Array.isArray(got)) throw new Error(`open PRs of ${repo}: not a list`);
+      return got.map((p: { number?: unknown }) => Number(p.number));
+    },
     pr: async (repo, pr) => {
       const q = `repos/${repo}/pulls/${pr}`;
       return parseGhPrs(repo, [await get(`PR #${pr} of ${repo}`, q)])[0];
@@ -493,7 +501,7 @@ export function ghCiMetrics(runnerFor: (what: string) => Runner, who?: () => str
 // ---------------------------------------------------------------- the collector
 
 export interface CiMetricsCollectorDeps {
-  cfg: Pick<Config, 'dataDir' | 'testHistory'>;
+  cfg: Pick<Config, 'dataDir' | 'testHistory' | 'placement'>;
   history: TestHistory;
   store?: Pick<Store, 'work'>;
   identity?: Pick<Identity, 'systemPayer'>;
@@ -508,6 +516,10 @@ function dayMinus(isoDay: string, days: number): string {
   const t = Date.parse(`${isoDay}T00:00:00Z`);
   return new Date(t - days * DAY_MS).toISOString().slice(0, 10);
 }
+
+/** More open pull requests than this many pages hold are over any limit already. */
+const OPEN_PR_PAGES = 10;
+const openPrMeta = (repo: string) => `open_prs:${repo.toLowerCase()}`;
 
 export class CiMetricsCollector {
   private timer?: NodeJS.Timeout;
@@ -564,6 +576,39 @@ export class CiMetricsCollector {
     }
   }
 
+  /**
+   * w11690: counts the open pull requests of each repository with a limit on them (placement.openPrLimit): a call or two per
+   * repository a look, kept across a restart. A failed read keeps the last count, whose age says so.
+   */
+  private async countOpenPrs() {
+    if (!this.gh.openPrs) return;
+    for (const { repo } of openPrLimits(this.d.cfg.placement?.openPrLimit).values()) {
+      try {
+        const numbers: number[] = [];
+        for (let page = 1; page <= OPEN_PR_PAGES; page++) {
+          const got = await this.gh.openPrs(repo, page);
+          numbers.push(...got);
+          if (got.length < 100) break;
+        }
+        const count: OpenPrCount = { at: new Date((this.d.now ?? Date.now)()).toISOString(), open: new Set(numbers).size, newest: Math.max(0, ...numbers) };
+        this.d.history.setMeta(openPrMeta(repo), JSON.stringify(count));
+      } catch (e) {
+        this.d.log?.(`open pull request limit: could not count ${repo}'s: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  /** The last count of a repository's open pull requests, whatever its age (w11690); 'off' with test history off, when none is taken. */
+  openPrs(repo: string): OpenPrCount | 'off' | undefined {
+    if (!testHistorySettings(this.d.cfg).enabled) return 'off';
+    try {
+      const c = JSON.parse(this.d.history.meta(openPrMeta(repo)) ?? 'null') as OpenPrCount | null;
+      return c && Number.isFinite(Date.parse(c.at)) && Number.isInteger(c.open) && Number.isInteger(c.newest) ? c : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** One collection pass: recent PRs, live completed runs, and bounded day-sliced backfill per repo. */
   async look(): Promise<{ runs: number; jobs: number; steps: number; prs: number } | undefined> {
     const s = testHistorySettings(this.d.cfg);
@@ -578,6 +623,7 @@ export class CiMetricsCollector {
         this.d.log?.(`ci metrics: skipped look (GitHub REST remaining ${b.remaining} < ${HARD_LOW_REMAINING})`);
         return totals;
       }
+      await this.countOpenPrs();
       const backfillLimit = backfillBudgetFor(b?.remaining);
       const backfillDays = Math.min(BACKFILL_MAX_DAYS, Math.max(1, this.d.backfillDays ?? Math.max(s.backfillDays, BACKFILL_DEFAULT_DAYS)));
       // Final-Factory/ffu first, then Final-Factory/FinalFactory with the same code.

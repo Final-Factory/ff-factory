@@ -3,6 +3,7 @@ import path from 'node:path';
 import { closedWorkWhy, reposUnder, touchedWhy, within as pathIn, type CleanupItem } from '../server/cleanup.ts';
 import { procNaming } from '../server/ownLeftovers.ts';
 import type { ProcPlace } from '../server/procPlaces.ts';
+import { savedInBuildWhy } from '../server/savedInBuild.ts';
 import { absent, lookBegins, unsavedFiles } from './closedTempUnsaved.ts';
 
 /** Entries a last look walks at most: a whole Library copy has several 100,000, and the plan judged it by its own clock. */
@@ -91,6 +92,8 @@ export class WorkerFilesLook {
       const work = await closedWorkWhy(repo, 60_000, 0, gone && path.join(gone, path.relative(at, repo)));
       if (work) return `it holds a git repo with work that may be nowhere else (${work})`;
     }
+    const saved = await savedInBuildWhy(at, path.basename(gone ?? at));
+    if (saved) return saved;
     if (unsaved && !unsaved(repos.length)) return undefined;
     const files = await unsavedFiles(at, rest, gone);
     return files.why ?? files.unread;
