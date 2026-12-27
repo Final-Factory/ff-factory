@@ -1192,6 +1192,8 @@ Permission denied. No worker may delete it, so it stays.
 `checkSystemTempWrite` on every Bash and PowerShell command before it runs. It refuses one that writes into a system temp
 folder outside the worker's own folders and names its own `$TMPDIR` (`tmpWriteMessage(..., 'refuse')`). The command does not run,
 so nothing is left behind.
+A Gemini worker's shell calls are all named Bash, but on Windows its shell is PowerShell: this check, the one for another worker's
+temp folder and the one for Git Bash's spelling of the worker root read them as PowerShell there (w11693, `shellOf`).
 
 `server/tmpWriteFence.ts` reads the command's text. The system temp folders are:
 - `/tmp`, `/var/tmp`, `/private/tmp` and `/var/folders`, on every OS (Git Bash's `/tmp` on Windows too);
