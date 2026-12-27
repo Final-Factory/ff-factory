@@ -961,6 +961,12 @@ interface OpsJob {
   workIds?: string[];
   /** w7289: a read-only diagnosis job (ops_worker send diagnose): it reads and changes nothing, enforced by readOnlyGate (w11622). */
   readOnly?: boolean;
+  /**
+   * w11657: the job's last message was a read-only timer or check-in (set in a read-only job) that fired in this full-rights
+   * job: its turn only reads. It stays until the job's next message, not only to the turn's end, since what that turn left in
+   * the background can wake the worker again with no message.
+   */
+  turnReadOnly?: boolean;
   /** w10800: originating orchestrator session id that opened or last followed up on this job. */
   callerSessionId?: string;
 }
@@ -973,6 +979,9 @@ interface OpsJob {
  */
 export const opsDiagnoseHeader = (who: string) =>
   `[read-only diagnosis job (w7289)] ${who}'s orchestrator opened this job to diagnose a problem, for reading only. Read anything you need on any machine, C: on Windows included: listings, logs, event logs, minidumps, crash and reliability records, config files, scheduled tasks, services, the registry. Change nothing anywhere: no write, copy into, move, rename or delete on a machine, no registry, task, service, power or setting change, no install, update, restart, kill or reboot, and no deploy. Run scripts inline (\`powershell -NoProfile -Command -\` fed over ssh), never as a script file on the machine. A check refuses a clear change with its line, and each machine runs your command where deletes and writes fail (w11622): on a refusal, read another way, never around it. If the fix needs a change, report it and stop: the change needs a job ${who} asks for.`;
+
+/** w11657: what follows that header when only this turn of a full-rights job is read-only (OpsJob.turnReadOnly). */
+export const OPS_TURN_READ_ONLY = `This limit is this turn's only: the timer or check-in below was set in a read-only job and fired in an open job that may change things. That job's own work waits for its next message.`;
 
 /** What the worker is told about the requests a job is for (w631). */
 export const opsWorkRule = (ids: readonly string[]) =>
@@ -1663,10 +1672,13 @@ export class OpsWorker {
       // A follow-up within the job adds requests to it; one in the person's own turn lifts a read-only job's limit (w7289).
       if (ids.length) this.job.workIds = [...new Set([...(this.job.workIds ?? []), ...ids])];
       if (theirTurn && this.job.readOnly) delete this.job.readOnly;
+      // w11657: the job has its own rights again after a read-only timer's turn. A harness follow-up that joins that turn while
+      // it runs gives it none; the person's own does.
+      if (theirTurn || !(isMidTurn(h.info) || this.recovering)) delete this.job.turnReadOnly;
       this.job.callerSessionId = caller.id;
     }
     // w7289: a read-only job says so on every message, until the person's own follow-up lifts it.
-    const header = this.job?.readOnly ? `${opsDiagnoseHeader(person.displayName)}\n\n` : '';
+    const header = this.readOnlyHeader(person);
     const fullText = `${header}${body}${ids.length ? opsWorkRule(ids) : ''}`;
     this.inFlight = {
       id: randomUUID(),
@@ -1683,6 +1695,17 @@ export class OpsWorker {
     return `Sent to the orchestration worker (${OPS_ID})${opening ? ` as a new job of ${person.displayName}'s, in a fresh conversation (it remembers nothing of earlier jobs, so the text must stand alone; to continue this job later, send with follow_up: true)` : ' as a follow-up in your open job'}. Its turn's end comes back to you as an [ops worker] message; its transcript is on the dashboard (Orchestration worker) and in agent_transcript ${OPS_ID}.`;
   }
 
+  /** Whether what it runs now may only read: the job is a diagnosis (w7289), or its turn is a read-only timer's (w11657). */
+  readOnlyNow(): boolean {
+    return !!this.job?.readOnly || !!this.job?.turnReadOnly;
+  }
+
+  /** The read-only rule in front of a message, or nothing. */
+  private readOnlyHeader(person: Requester): string {
+    if (!this.readOnlyNow()) return '';
+    return `${opsDiagnoseHeader(person.displayName)}${this.job?.readOnly ? '' : ` ${OPS_TURN_READ_ONLY}`}\n\n`;
+  }
+
   /**
    * Whom a GitHub call of its is for (ops_github, w11641): the person of the job it is on, whose vault token the call uses,
    * with the job's requests and whether it may only read. Refused with no job.
@@ -1690,7 +1713,7 @@ export class OpsWorker {
   githubJob(): { person: Requester; workIds: string[]; readOnly: boolean } {
     const job = this.job;
     if (!job || !OPS_PEOPLE.includes(job.by.userId.toLowerCase())) throw new Error("a GitHub call is made for a job's person, and there is no open job: ask the orchestrator that needs it to send one");
-    return { person: job.by, workIds: [...(job.workIds ?? [])], readOnly: !!job.readOnly && (this.d.readOnlyGuard?.() ?? true) };
+    return { person: job.by, workIds: [...(job.workIds ?? [])], readOnly: this.readOnlyNow() && (this.d.readOnlyGuard?.() ?? true) };
   }
 
   /**
@@ -1699,7 +1722,7 @@ export class OpsWorker {
    * every shell command. A read-only job whose file cannot be written runs nothing.
    */
   readOnlyGate(): { readOnly: boolean; problem?: string } {
-    const readOnly = !!this.job?.readOnly && (this.d.readOnlyGuard?.() ?? true);
+    const readOnly = this.readOnlyNow() && (this.d.readOnlyGuard?.() ?? true);
     const file = path.join(path.dirname(this.d.file), 'ops-readonly.json');
     try {
       fs.writeFileSync(`${file}.new`, `${JSON.stringify({ readOnly, machines: readOnly ? (this.d.machines?.() ?? []) : [] })}\n`, { mode: 0o600 });
@@ -2121,7 +2144,8 @@ Report to ${person.displayName}, in plain words: whether the project's portal an
 
   /**
    * What a timer it sets now carries (set_timer, w1106): the job it is set in, its person and the requests it serves
-   * (all of them, or the ones `workIds` names among them). Refused outside a job: a timer acts for someone.
+   * (all of them, or the ones `workIds` names among them), and its read-only limit (w11657). Refused outside a job: a timer
+   * acts for someone.
    */
   timerAuthority(workIds?: readonly string[]): TimerAuthority {
     const job = this.job;
@@ -2130,13 +2154,46 @@ Report to ${person.displayName}, in plain words: whether the project's portal an
     const asked = [...new Set((workIds ?? []).map((x) => x.trim().toLowerCase()).filter(Boolean))];
     const stray = asked.find((x) => !mine.includes(x));
     if (stray) throw new Error(`work_ids: ${stray} is not a request of this job (${mine.length ? mine.join(', ') : 'it names none'})`);
-    return { person: job.by, workIds: asked.length ? asked : [...mine], ...(job.callerSessionId ? { callerSessionId: job.callerSessionId } : {}) };
+    return { person: job.by, workIds: asked.length ? asked : [...mine], ...(job.callerSessionId ? { callerSessionId: job.callerSessionId } : {}), ...(this.readOnlyNow() ? { readOnly: true } : {}) };
+  }
+
+  /**
+   * w11657: why it may not reword a timer (update_timer): a turn that only reads would write the message of a later turn with
+   * full rights.
+   */
+  timerEditProblem(timer: { id: string; readOnly?: boolean } | undefined, input: { title?: string; note?: string }): string | undefined {
+    if (!timer || timer.readOnly || !this.readOnlyNow() || (input.title === undefined && input.note === undefined)) return undefined;
+    return `${timer.id} was not set in a read-only job, and this one only reads: its title and note stay as they are. Set a timer of your own (set_timer), which only reads too`;
+  }
+
+  /**
+   * w11657: its own check-in (wake_me) is due: what goes in front of the message, or 'later'. A check-in belongs to no job, so
+   * one set in a read-only job may come due in another, with full rights: its turn only reads, as a read-only timer's does,
+   * and it never joins a running turn. Any other runs with what the open job may do, as before.
+   */
+  wakeFired(readOnly: boolean): string | 'later' {
+    const h = this.handle();
+    const busy = isMidTurn(h.info) || this.recovering;
+    if (!readOnly) {
+      if (!busy && this.job?.turnReadOnly) {
+        delete this.job.turnReadOnly;
+        this.save();
+      }
+      return '';
+    }
+    if (busy) return 'later';
+    if (!this.job) throw new Error('a read-only check-in of the orchestration worker needs a job to run in');
+    if (!this.job.readOnly) this.job.turnReadOnly = true;
+    this.save();
+    return this.readOnlyHeader(this.job.by);
   }
 
   /**
    * One of its timers fired (server/timers.ts, w1106): the harness's message, as `authority`'s job. Within that person's
    * open job it is a follow-up (the requests are added to it); otherwise it opens their job again in a fresh conversation
    * and process, on their token, as any new job does (w738). Requests that have closed since are named, not carried.
+   * One set in a read-only job (`authority.readOnly`, w11657) only reads: the job it opens is read-only, and in an open job
+   * with full rights its own turn is (OpsJob.turnReadOnly), the job's next message having them again.
    * Throws (the timers try again on their next tick) mid-turn or for someone who may not use it.
    */
   timerFired(text: string, authority: TimerAuthority | undefined) {
@@ -2150,17 +2207,21 @@ Report to ${person.displayName}, in plain words: whether the project's portal an
     if (!jobOpen) {
       if (h.live) h.stop(true);
       delete h.info.sdkSessionId;
-      this.job = { by: person, at: new Date(this.now()).toISOString(), what: `a timer of ${person.displayName}'s job: ${text.split('\n')[0].slice(0, 100)}`, ...(open.length ? { workIds: open } : {}), ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}) };
+      this.job = { by: person, at: new Date(this.now()).toISOString(), what: `a timer of ${person.displayName}'s job: ${text.split('\n')[0].slice(0, 100)}`, ...(open.length ? { workIds: open } : {}), ...(authority.readOnly ? { readOnly: true } : {}), ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}) };
       h.info.requestedBy = person;
       this.d.store.putSession(h.info);
       this.d.store.append(OPS_ID, { kind: 'system', text: `A timer of ${person.displayName}'s job fired: a fresh conversation.` });
     } else if (open.some((id) => !this.job!.workIds?.includes(id))) {
       this.job!.workIds = [...new Set([...(this.job!.workIds ?? []), ...open])];
     }
+    if (jobOpen) {
+      if (authority.readOnly && !this.job!.readOnly) this.job!.turnReadOnly = true;
+      else delete this.job!.turnReadOnly;
+    }
     // Its turn's end goes to this person's orchestrator (turnEnded), even after another person's job.
     h.info.lastRequestedBy = person;
     const gone = closed.length ? `\n\n(${closed.join(', ')}: closed or unknown in the ledger now. If this timer's job was for ${closed.length > 1 ? 'them' : 'it'}, cancel_timer it and say so.)` : '';
-    const fullText = `${text}${open.length ? opsWorkRule(open) : ''}${gone}`;
+    const fullText = `${this.readOnlyHeader(person)}${text}${open.length ? opsWorkRule(open) : ''}${gone}`;
     const callerSessionId = authority.callerSessionId ?? this.job?.callerSessionId;
     this.inFlight = {
       id: randomUUID(),
