@@ -75,6 +75,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   privacyGuards: false,
   'claudeAccounts.dispatcher': 'pool:ben',
   'machines.githubFromVault': true,
+  'machines.githubVaultOnly': true,
   'machines.activityPause.enabled': true,
   'machines.activityPause.idleMinutes': 30,
   'machines.personPlay.enabled': false,
@@ -149,7 +150,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
 };
 
 /** Keys that take a machine id (they are kept per machine). */
-const PER_MACHINE = (k: SettableKey) => k === 'machines.githubFromVault' || k.startsWith('machines.activityPause.') || k.startsWith('machines.personPlay.') || (k.startsWith('machines.cleanup.') && k !== 'machines.cleanup.staleOutput');
+const PER_MACHINE = (k: SettableKey) => k === 'machines.githubFromVault' || k === 'machines.githubVaultOnly' || k.startsWith('machines.activityPause.') || k.startsWith('machines.personPlay.') || (k.startsWith('machines.cleanup.') && k !== 'machines.cleanup.staleOutput');
 
 const freshConfig = () => ({ voice: { vocabulary: [], ttsVoice: 'af_heart', device: 'auto' }, hostGuard: { cleanup: {} }, protectedPaths: ['C:/live/game'], sandboxRoot: 'F:/ffsb', standingRoot: 'F:/ffsb/_agents', dataDir: 'C:/app/data', repo: { basePath: 'C:/ffsb/_base' }, worker: {}, orchestrator: {} }) as unknown as Config;
 

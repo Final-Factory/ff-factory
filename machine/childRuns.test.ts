@@ -14,7 +14,7 @@ import { gitExecFile, gitSpawnSync, setOwnGitEnv, setGitLauncher } from '../serv
 import type { SessionHandle } from '../server/sessions.ts';
 import type { FromDaemon, ToDaemon } from '../server/machineProtocol.ts';
 import type { SandboxPoolSettings, SessionInfo } from '../shared/types.ts';
-import { ghBriefLine, LOGIN_NOT_LENT, NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
+import { ghBriefLine, NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { childConfig, childEnv, childFiles, fullChildConfig } from './childDaemons.ts';
 import { runPlaces } from './childGit.ts';
@@ -180,9 +180,9 @@ test('a run with no project token is told so, once, and so is the portal', () =>
   assert.equal(withGithubNote(told), told);
   const own = specOf({ env: { GH_TOKEN: 't' } });
   assert.equal(withGithubNote(own), own);
-  const gh = { checkedAt: '', ok: false, error: LOGIN_NOT_LENT };
-  assert.match(ghBriefLine('pc', gh, undefined, []), /GitHub token: none: this project has no GitHub token of its own/);
-  assert.match(ghBriefLine('pc', gh, 'vault-1', []), /use vault-1 from the vault/);
+  assert.match(ghBriefLine(undefined), /GitHub token: none: .*If GitHub refuses/);
+  assert.match(ghBriefLine(undefined, true), /do not work in this run until it has one/);
+  assert.match(ghBriefLine('vault-1'), /use vault-1 from the vault/);
 });
 
 test('messages that start a program outside the fence are refused in a light child, each with the answer its sender waits for', () => {

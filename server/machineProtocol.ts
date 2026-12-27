@@ -14,7 +14,6 @@ import type { AccountIdentity } from './usage.ts';
 import type { StaleContext } from './staleOutput.ts';
 import type { SessionOwner } from './resumable.ts';
 import type { RemoteVoiceStatus } from '../shared/voice.ts';
-import type { GhLogin } from '../shared/ghLogin.ts';
 import type { SteamClient } from '../shared/steam.ts';
 import type { SelfRebootInfo } from '../shared/selfReboot.ts';
 import type { DesktopSession } from '../shared/desktop.ts';
@@ -64,7 +63,8 @@ export interface ProjectOccupancy {
  * ignores, and `transcribe`/`voice_warm`, which the portal sends only to a daemon that offered it.
  * Also (w656, no bump): `saveWork` in the hello and `save_work`, sent only to a daemon that offered it, answered by
  * `save_result`, which an older portal never asks for and drops.
- * Also (w1463, no bump): `gh_login`, the machine's gh account and scope names, which an older portal drops.
+ * Also (w11633, no bump): `ownGithub` in the hello and `own_github`, the daemon's own vault GitHub token, sent only to a daemon
+ * that offered it. The `gh_login` an older daemon still sends (w1463) is dropped.
  * Also (w2459, no bump): `steam_client`, the machine's Steam client and signed-in account, which an older portal drops.
  * Also (w6792, no bump): `self_reboot`, whether the machine may reboot itself when its daemon stays stuck and when it last
  * did (or would have), which an older portal drops.
@@ -559,6 +559,12 @@ export type ToDaemon =
   /** GitHub App installation tokens for this machine's runs (w1519, docs/github-apps.md): the whole set, each time it changes. */
   | { type: 'gh_app_tokens'; tokens: GhAppToken[] }
   /**
+   * The vault GitHub token the daemon's own git and gh use (w11633, machine/vaultGithub.ts), after each hello that offered
+   * `ownGithub` and whenever it changes. `label` is its vault name and last four; `missing` says why there is none;
+   * `vaultOnly` is config machines.githubVaultOnly there: with no token, refuse rather than use the computer's own login.
+   */
+  | { type: 'own_github'; token?: string; label?: string; missing?: string; vaultOnly?: boolean }
+  /**
    * A live view (w1398, docs/live-view.md), answered by `live_result`. start: stream the sandbox's running game to the
    * portal at /machine/live/<liveId>; stop; command: one of the game's live commands (look.material.list|set|reset), with
    * `note` (who moved which knob) written into the session's conversation, held for its next message and counted as
@@ -671,6 +677,8 @@ export type FromDaemon =
       liveViews?: DaemonLiveView[];
       /** It keeps GitHub App installation tokens for its runs (w1519, `gh_app_tokens`). An older portal ignores it. */
       ghApp?: boolean;
+      /** Its own git and gh run on a vault token the portal sends (w11633, `own_github`). An older portal ignores it. */
+      ownGithub?: boolean;
       /** It compacts an idle agent's conversation on request (w1469, `compact`) and says a compaction's turn end in `signal` `meta`. An older portal ignores it. */
       compact?: boolean;
       /** It runs timed runs on a play-only machine (w1946, `timed_run`), and the ones it holds now, running first. An older portal ignores both. */
@@ -857,11 +865,6 @@ export type FromDaemon =
   | { type: 'steam_start_result'; id: string; ok: boolean; state: 'already' | 'started' | 'refused' | 'failed'; text: string }
   /** The answer to an `ffu_runner_adopt` (w7650): adopted, already, refused or failed, and what the daemon did. */
   | { type: 'ffu_runner_adopt_result'; id: string; ok: boolean; state: 'adopted' | 'already' | 'refused' | 'failed'; text: string }
-  /**
-   * The machine's own gh login (w1463, machine/ghLogin.ts): the account and its token's scope names, never the token. After
-   * each reading (at start, every 30 minutes, when gh's hosts file changes) and after each hello. An older portal drops it.
-   */
-  | { type: 'gh_login'; gh: GhLogin }
   /**
    * The machine's Steam client (w2459, machine/steamClient.ts): installed, running, the signed-in account id and display
    * name, never its login name, and its desktop session (locked or not: shared/desktop.ts). After each reading that changed

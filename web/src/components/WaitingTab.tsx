@@ -365,7 +365,7 @@ function HandUpCard({ w, mine, details, testId, summary }: { w: WorkItem; mine: 
     if (text === file!.label) {
       const r = await attempt(api.fileHandUps(w.id));
       if (r === undefined) return false;
-      toast(r.left ? `${w.id}: not all filed (${r.left} left): ${r.text.slice(0, 200)}` : `${w.id}'s follow-ups are filed.`);
+      toast(r.left ? `${w.id}: not all filed (${r.left} left): ${r.text.slice(0, 200)}` : `${w.id}'s follow-ups are filed.`, r.left ? 'warn' : 'info');
       return true;
     }
     const ok = await attempt(api.dropHandUps(w.id, text === drop!.label ? undefined : text.slice(0, 300)));

@@ -66,7 +66,7 @@ export function OwnerComputers() {
     setBusy(true);
     try {
       const r = await what();
-      toast(r.warning ? `${said}. ${r.warning}` : r.pendingAssign ? queued : said);
+      toast(r.warning ? `${said}. ${r.warning}` : r.pendingAssign ? queued : said, r.warning ? 'warn' : 'info');
       setEditing(undefined);
       setPick('');
     } catch (e) {

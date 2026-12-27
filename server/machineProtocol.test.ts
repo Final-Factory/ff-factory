@@ -374,7 +374,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w11573 (no bump): `projectForce?` on hello (daemon to portal), `force?` on `project_unassign` (portal to daemon, sent only to a
 // daemon that offered it) and `project_leaving` (daemon to portal, new: what a disconnect waits for). An older portal ignores the
 // first and the last and never sends `force`; an older daemon sends neither, and the page then offers no forced disconnect there.
-const DECIDED = { protocol: 9, fingerprint: 'b46691776adb678e' };
+// w11633 (no bump): `own_github` (portal to daemon), the vault token for the daemon's own git and gh, sent only to a daemon whose
+// hello offered `ownGithub`; an older portal ignores the offer and sends none, and the daemon then uses the computer's login and
+// says so in its log. `gh_login` (daemon to portal) is gone: this portal drops an older daemon's, an older portal misses it.
+const DECIDED = { protocol: 9, fingerprint: 'd4d5d666727cf9c9' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -1180,8 +1180,9 @@ with a `PoolHeldError` (`machineRunEnv`, section 4 "No token, no run"); a pool a
 Claude token in the vault at all kept a transition fallback, and a machine with `machines.claudeFromVault` off was outside these
 rules; both are gone.
 A GitHub token missing for the person (`machines.githubFromVault` on) gets a host notice, once per person, machine and day
-(`VaultContext.onGithubMissing`, `hostNotice`), besides the `system_status` line; the run still uses the machine's own gh login,
-so it pushes as that login, not as the person (decision 13.3: a push is not held for a token).
+(`VaultContext.onGithubMissing`, `hostNotice`), besides the `system_status` line; the run is not held (decision 13.3). While
+`machines.githubVaultOnly` is off it still uses the machine's own gh login, so it pushes as that login; on, its gh and push fail
+with a plain message (13.9).
 
 The token person changes only which vault entries a run gets. Who a request is billed to in the ledger, who hears
 about it, and the usage attribution stay as they are.
@@ -1521,10 +1522,10 @@ reached through a GitHub App that account installs, kind `github-app`: [github-a
 |---|---|---|
 | A worker's or standing agent's `gh` and `git push` | the machine's own gh login (on m3: `bryding`) | the request person's `vault-<person>-github` as `GH_TOKEN`, plus the credential helper (section 3) |
 | The daemon's push in `switch_branch`, and its push of a released worker's saved work (w656) | the machine's own login | that worker's person's token, sent with the `switch` / `save_work` message (`githubToken`); an older daemon ignores the field and uses its login |
-| The daemon's fetch for a new sandbox, the base refresh, a branch handover's push (`placeAgain`) | the machine's own login | unchanged: no request is behind them, and the handover pushes another worker's branch |
+| The daemon's fetch for a new sandbox, the base refresh, a branch handover's push (`placeAgain`) | the machine's own login | the daemon's own vault token (w11633, 13.9): no request is behind them |
 | The portal's blocker watch: `ci:` and `pr:` gates (`gh pr view`, the Actions runs) | the portal's own gh login (D7) | on `portal`: the person of the first request waiting on that PR (its requester, or the configured person for unnamed work, section 10) |
 | The portal's ledger sweep, intake's merged-PR reads, a sandbox's PR look, FFBox's PR summary | D7 | on `portal`: the system payer's token (work no request is behind) |
-| The orchestrator-memory push and the public-repo check (`server/memoryGit.ts`, `server/publicGit.ts`) | D7 | unchanged: D7 is the one with write on `ff-orchestrator-memory`, and the public-repo check reads the portal's own account |
+| The orchestrator-memory push and the public-repo check (`server/memoryGit.ts`, `server/publicGit.ts`) | D7 | on `portal`: the system payer's token (w11633). A memory push it is refused is made again on D7 while `machines.githubVaultOnly` is off |
 | A project's cell (`cellMode`, w11565): its base clone's fetch, its memory push, every read of its own | none: a cell's account never gets a GitHub login, and its fetches failed with "could not read Username for 'https://github.com'" | always the cell's own vault, whatever `machines.githubFromVault` says: a GitHub App's token for the repository, else the system payer's `vault-<person>-github` (`server/portalGit.ts`, `GithubTokens.gitAccess`). It goes in the environment of the one git call that talks to GitHub. With no usable token the failure says so; no other login is lent |
 
 **Where a rotated GitHub token is entered (w11565).** Each portal opens its own vault and nothing copies a GitHub entry from
@@ -1643,10 +1644,10 @@ measured from `gh repo list Final-Factory` and the repositories named in this re
   person's own (`share: owner`), as for every vault entry (`eligible`).
 - **None usable** (no entry, disabled, refused, expired): the caller keeps the credential it had before (the machine's
   gh login, D7 for the portal), and `system_status` says so ("no usable vault GitHub token for a workers run on m3 for
-  sam; it uses the machine's own gh login", 24 hours). Not held, unlike a Claude pool: a GitHub token has no capacity to
+  sam", 24 hours); with `machines.githubVaultOnly` on, the call fails instead (13.9). Not held, unlike a Claude pool: a GitHub token has no capacity to
   wait for, and the fallback is what ran until now. *Decision (reasoned):* holding a person's work until a token is rotated
   would stop every push for a typo; the alert is enough while the machine logins stay.
-- **401 (bad credentials, revoked, expired):** the portal's own call that got it is made again on D7 at once; the token is
+- **401 (bad credentials, revoked, expired):** the portal's own call that got it is made again on D7 at once (13.9: only while `machines.githubVaultOnly` is off); the token is
   marked "not used" and no run, push or read gets it until it is rotated (a new fingerprint) or the next probe passes.
 - **403 "Resource not accessible by personal access token":** a permission the token lacks. The portal's read is made
   again on D7 and the token's last error names the call; the token stays in use (other calls may be allowed). A refused
@@ -1701,10 +1702,8 @@ Nothing to install. The token reaches a worker in its launch spec (`spec.env.GH_
 `switch` or `save_work` message, over the authenticated daemon link, as Claude tokens do (section 3): never on disk, never
 in chat, redacted from transcripts and logs by pattern and by value (`addSecretValues`, the daemon learns a pushed one before
 use). A daemon from before w868 ignores `githubToken` and pushes on its own login; its workers get the token anyway (the
-spec is old). Keep each machine's own gh login: the fallback, and the daemon's own fetches (13.1). Each daemon reports that
-login's account and scope names (w1463, never the token; docs/machines.md, "Work that changes `.github/workflows`"), so
-list_machines, the briefs and placement know which machines may push a workflow file; where this switch is on, a person's
-vault token counts in its place for their work.
+spec is old). The daemon's own fetches have a vault token
+too, and a machine's own gh login is only the log-only fallback of 13.9: it is neither reported nor asked for.
 
 ### 13.6 The banner, the vault page and system_status
 
@@ -1784,6 +1783,35 @@ anyone sees is the new line on the vault page.
 `set_app_config machines.githubFromVault false machine: "<id>"` (or `"portal"`, or without `machine` for all): the next
 process start, push or read uses the login it had before. Nothing else to undo: the tokens can stay in the vault, given to
 nobody. To remove one for good: delete its host file, `sudo fff-vm vault-sync`, and revoke it on github.com.
+
+### 13.9 Only the vault: `machines.githubVaultOnly` (w11633)
+
+lothsahn: "We should only use GitHub from the vault". A computer's own `gh` login is its owner's, for their own use: nothing
+signs it out, and nothing of FF Factory's needs it.
+
+- **The daemon's own git and gh** (fetches, clones, clean-up's "is it pushed?" checks, rescue pushes, the bench script, the
+  CI runner installer, the guard's pull request and public-repository checks) run on one vault token. The portal picks it per
+  computer (`GithubTokens.daemonToken`): the person `vault.unattributed.intake` names (default `lothsahn`), else the system
+  payer. It goes to the daemon as `own_github` after its hello and when it changes (looked at every minute and at each vault
+  change), is kept in memory only, and reaches git as `GH_TOKEN` plus a credential helper (`machine/vaultGithub.ts`,
+  `server/safeGit.ts` `setNetGitEnv`). It is never lent to a run. A project's child daemon gets its own project's, from that
+  project's portal.
+- **No usable vault token.** `machines.githubVaultOnly` decides, per computer or for all; its key `portal` is for the portal's
+  own calls:
+  - **off (the default): log only.** The computer's own login answers as before, and the log says once per kind of call what
+    would have been refused. Each such line ends in `(log only, w11633)`: grep the daemon logs and the portal's journal for it.
+  - **on: refused.** The call fails with "FF Factory has no usable GitHub token in its vault for this, …", its line ends in
+    `(refused, w11633)`, and gh is given a placeholder token so it never looks in the keyring. Public repositories still
+    fetch: git asks for a login only after a 401.
+- **Switching it on:** first a day with no `(log only, w11633)` line on that computer, then
+  `set_app_config machines.githubVaultOnly true machine: "<id>"`. Back: `false`; it takes effect within a minute.
+- **Limits.**
+  - A daemon that starts while its portal is down waits up to 30 s for the first token, then goes on as "log only": the switch
+    is not kept on disk.
+  - The daemon's git makes no second try on the computer's login when its vault token lacks a repository. The portal's own
+    calls do, while the switch is off.
+  - A project's child daemon with `childGithubMode` on lends no login whatever this switch says (docs/multi-project.md 3.2).
+  - The ops worker's GitHub jobs still go over ssh on m3's or biscuit's own login ([ops-worker.md](ops-worker.md)).
 
 ## Decisions
 

@@ -79,7 +79,7 @@ export function NewProjectForm({ onAdded, onCancel, autoFocus }: { onAdded: (p: 
     setBusy(true);
     try {
       const r = await api.addProject({ id: slug, name: name.trim(), ...(remote ? { url: url.trim(), machine: machine.trim().toLowerCase() } : {}) });
-      toast(remote ? `Added ${r.project.name}: its logins come in once it answers as this portal's${r.warning ? `. ${r.warning}` : ''}` : `Added ${r.project.name}: its server is being made`);
+      toast(remote ? `Added ${r.project.name}: its logins come in once it answers as this portal's${r.warning ? `. ${r.warning}` : ''}` : `Added ${r.project.name}: its server is being made`, r.warning ? 'warn' : 'info');
       setName('');
       setId(null);
       setUrl('');
@@ -178,7 +178,7 @@ function ProjectMachines({ p, reload, enrolled, leaving }: { p: AdminProject; re
     try {
       const r = await what();
       const said = typeof saying === 'string' ? saying : saying(r);
-      toast(r.warning ? `${said}. ${r.warning}` : said);
+      toast(r.warning ? `${said}. ${r.warning}` : said, r.warning ? 'warn' : 'info');
       await reload();
     } catch (e) {
       toastError(e);
@@ -309,7 +309,7 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
       const said = [`${r.added.length} added${r.added.length ? ` (${r.added.join(', ')})` : ''}`];
       if (r.kept.length) said.push(`kept as they are here: ${r.kept.map((k) => k.username).join(', ')} (give them ${p.name} below if they are the same people)`);
       if (r.refused.length) said.push(`refused: ${r.refused.map((k) => `${k.username} (${k.why})`).join(', ')}`);
-      toast(`${p.name}'s logins: ${said.join('; ')}`);
+      toast(`${p.name}'s logins: ${said.join('; ')}`, r.kept.length || r.refused.length ? 'warn' : 'info');
       await reload();
     } catch (e) {
       toastError(e);

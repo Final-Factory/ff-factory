@@ -256,7 +256,9 @@ export const api = {
   hubMe: () => request<Me>('GET', hub('/api/me')),
   /** The projects this login can open, for the tab bar (w8913, server/projects.ts tabsFor). */
   /** `user`: the login the hub answered, which the page keeps the bar's copy under (shared/tabsCopy.ts, w8938). */
-  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean; portal?: boolean; user?: string }>('GET', hub('/api/projects')),
+  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean; portal?: boolean; portalWaiting?: number; mark?: string; user?: string }>('GET', hub('/api/projects')),
+  /** w11643: a mark that moves when a count on the tab bar may have (cheap: asked every few seconds). */
+  projectsMark: () => request<{ mark: string }>('GET', hub('/api/projects/waiting')),
   /** w8913 (docs/multi-project.md): the people of every project and their grants; admins only (403 otherwise). */
   people: () => request<PeopleView>('GET', hub('/api/admin/people')),
   /** A new login with its grants; the answer carries a one-time link to set its password. */
