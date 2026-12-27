@@ -380,10 +380,13 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w11640 (no bump): `ffu_slots_clear` (portal to daemon) and its answer `ffu_slots_cleared`: machine_cleanup's ffu_slots. A new message, not
 // a field of `cleanup_now`, so that an older daemon ignores it and removes nothing (the call times out and says so) instead of running a
 // whole pass; an older portal never sends it.
+// w11647 (no bump): `mark` (daemon to portal) and `marked` (portal to daemon), and `marks?` on `welcome`: transcript lines the portal has on
+// its disk. An older portal sends no `marks`, and this daemon then sends no `mark` and counts a line as delivered once sent, as before; an
+// older daemon ignores `marks` and never sends a `mark`, so it is never answered.
 // w11567 (no bump): `gone` on `project_sync`, optional: the projects the portal says this machine no longer serves. An older
 // daemon ignores it and unassigns what the list lacks, as before; an older portal never sends it, and a newer daemon then keeps
 // a child the list lacks (its credential is revoked at the portal all the same).
-const DECIDED = { protocol: 9, fingerprint: '9a834e8a59ef3772' };
+const DECIDED = { protocol: 9, fingerprint: 'efdfa24b46519708' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

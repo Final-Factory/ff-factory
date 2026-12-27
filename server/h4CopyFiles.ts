@@ -11,14 +11,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WorkItem } from '../shared/types.ts';
-import { ATTACHMENT_DEFAULTS } from './attachments.ts';
-import { DEFAULT_CLEANUP } from './config.ts';
+import { retentionSettings } from './retention.ts';
 import { classifySessions, listFiles } from './h4FinalFactoryCell.ts';
 import { freeOriginals, originalsRemoved, planFreeOriginals, type ApplyOptions, type FreeOptions } from './h4FreeOriginals.ts';
 import { copyH4Files, planH4Files, undoH4Files, type FileSide, type H4FilesOptions } from './h4Files.ts';
 import { readMarker } from './h4Join.ts';
 import { keepCellFiles, releaseCellFiles } from './h4KeepSettings.ts';
-import { ownerOf, splitTime } from './h4Reports.ts';
+import { ownerOf } from './asOwner.ts';
+import { splitTime } from './h4Reports.ts';
 import { readTombstone } from './mediaRetention.ts';
 
 type Sessions = Parameters<typeof classifySessions>[0];
@@ -85,8 +85,9 @@ function inReview(roots: string[], ids: readonly string[]) {
 
 /** After how many days each portal deletes attachments nobody used and pictures (0: never). */
 function cleanUpDays(root: string) {
-  const c = readJson<{ attachments?: { retentionDays?: number }; hostGuard?: { cleanup?: { mediaDays?: number } } }>(path.join(root, 'config', 'config.json'));
-  return { attachments: c?.attachments?.retentionDays ?? ATTACHMENT_DEFAULTS.retentionDays, pictures: c?.hostGuard?.cleanup?.mediaDays ?? DEFAULT_CLEANUP.mediaDays };
+  const s = retentionSettings(readJson<Parameters<typeof retentionSettings>[0]>(path.join(root, 'config', 'config.json')));
+  const rule = s.delete ? s.days : 0;
+  return { attachments: s.attachmentDays ?? rule, pictures: s.mediaDays ?? rule };
 }
 
 export async function checkH4CopyFiles(hubRoot: string, cellRoot: string) {

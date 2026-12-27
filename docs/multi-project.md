@@ -247,7 +247,12 @@ projects they name a token, then set the keys to `on` and restart that computer'
 One project can differ from its computer (w11556): `childRuleModes` in the same file goes first for the projects it names, so
 `"childGithubMode": "on", "childRuleModes": { "demo": { "childGithubMode": "warn" } }` turns the rule on for all but
 `demo`, say while its vault has no token. A project or rule it does not name follows the two keys. The computer's daemon logs a
-project's own rules at each start of that project's daemon; a misspelled project id is not logged, so check `project rules: ...`. The
+project's own rules at each start of that project's daemon; a misspelled project id is not logged, so check `project rules: ...`.
+`ops_worker machine_update project_rules` sets it without a hand edit, on Windows, macOS and Linux:
+`demo:fence=on+github=warn`, either rule or both, each `off`, `warn` or `on` (`off` enforces nothing and logs nothing). It is
+merged in: that project's other rule, the other projects and the two keys stay. The update restarts the daemon, and its report
+reads back from `daemon.json`, in two `Project rules` lines, the project's rules, whether it is connected to that computer, and the
+two keys. A successful report without those lines comes from a daemon older than the setting, which ignored it: update again. The
 computer's machine config file never moves any of these keys; an update copies them into it. The first start with the fence rule `on`
 ends each agent still running from before once, and an agent from before the GitHub rule keeps the old logins in its guard until
 its next message, which starts it anew. The start-up line
@@ -975,6 +980,11 @@ the page used to show a login form for it, a second sign-in that could not work.
     `gone` those whose own record no longer gives them the machine. A child of a project in `gone` stops. A child in
     neither list goes on (w11567), so a list cut short, or a hub that lost its records, ends no project's workers; the daemon
     logs it. A daemon from before w11567 stops every child not listed.
+  - **Whose a thing is** (w11567, `machine/scopeLabel.ts`): what a daemon makes carries its scope, `hub` or the project's id, as in
+    `FF_DAEMON_SCOPE`. It is `scope` in an agent host's `place.json`, in each sandbox of `sandboxes.json` and in a worker's note in
+    `.ff-workers`; `label` (with the session it is for) on an ffu slot in `slots.json`; and `.ff-owner.json` in a worker's temp
+    folder. Nothing acts on it yet. No label means "not known", never the hub's: older code writes none and drops the one in a
+    note it rewrites, and what is not known is kept. A worker can write the last two, so they are a hint, never a permission.
 - **The parent:** `machine/childDaemons.ts`. It writes `<parent of root>/ff-<id>/daemon/daemon.json` (`childConfig`) and
   the credential, in a secrets folder locked to the owner (icacls on Windows, 0700 elsewhere). It keeps
   `daemon/children.json` (no tokens), and it starts `node <its app folder>/machine/daemon.ts <that config>`. The child's

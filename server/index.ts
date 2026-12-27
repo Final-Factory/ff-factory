@@ -151,12 +151,15 @@ import { GITHUB_REQUIRED_REPOS } from '../shared/githubRequirements.ts';
 import { collectNetwork, loadOutsideWatchState, outsideWatchConfig, saveOutsideWatchState, watchedPortalUrl, watcherOf } from './outsideWatch.ts';
 import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
-import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
 import { whileCleaning } from './whileCleaning.ts';
-import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
+import { MEDIA_FILE, placeholderSvg, removedMedia, removedText } from './mediaRetention.ts';
+import { EXCHANGE_MAX_BYTES, LargeFiles, startLargeFiles, swapWords } from './largeFiles.ts';
+import { retentionSettings } from './retention.ts';
+import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat, type CleanupGuard } from './cleanup.ts';
 import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { fileWrites } from './writeLane.ts';
 import { checkoutPinMode } from './checkoutPin.ts';
+import { HostWorkerTemps } from './hostWorkerTemps.ts';
 import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, staleOutputSettings, hostSceneArchives, type StalePlace } from './staleOutput.ts';
 import { TASK_NAME, checkElevation } from './elevation.ts';
 import { Drainer, clearPendingRestart, describeUncleanStop, isBusy, mayRecoverUnclean, parseRestartRequest, readAlive, survivesRestart, systemdSupervised, takePendingRestart, takeResumeFile, writeAlive, writePendingRestart, writeResumeFile, writeUpdateWanted, type RestartRequest } from './restart.ts';
@@ -601,12 +604,14 @@ setTimeout(async () => {
 }, 5000);
 const sessions = new SessionManager(cfg, store);
 sessions.keepTranscript = (id) => {
+  // w11647: transcript text is kept with no time limit, whoever's chat it was, unless a person switched deleting on.
+  const guard = dataGuardSettings(cfg);
+  if (!guard.deleteChats) return true;
   // A removed chat (an orchestrator's or the ops worker's) goes with its session; a worker's stays while its request's numbers are looked at.
   const role = spend.session(id)?.role;
   if (role === 'dispatcher' || role === 'personal' || role === 'ops') return false;
   // The guard deletes it at its first pass past the retention (w11603: only it knows a move's pause, records what went and keeps
   // the pictures still named). One the spend record does not know goes now, unless nothing may be deleted.
-  const guard = dataGuardSettings(cfg);
   return spend.protectedUntil(id, guard.retainDays) !== undefined || !!guardPause(guard, moveHolds.now(guard.movePauseDays));
 };
 const machines = new MachineManager(cfg, store, sessions);
@@ -1567,8 +1572,40 @@ agents.reports = reports;
 }
 agents.onReport = (report) => broadcast({ type: 'report', report });
 // w4613: and the packed players open pair runs name, kept while the run waits for room (w4622).
-attachments.keepBefore = splitAtNow();
-attachments.keep = () => [...reports.attachmentIds(), ...pairPlayerIds(store.work.values(), isOpen)];
+const playersInUse = () => pairPlayerIds(store.work.values(), isOpen);
+attachments.keep = () => [...reports.attachmentIds(), ...playersInUse()];
+
+// The one retention rule for pictures, videos, attachments and recordings (w11647, docs/retention.md). It only lists until
+// `retention.delete` is on.
+const largeFiles = new LargeFiles({
+  dataDir: cfg.dataDir,
+  uploadsDir: store.uploadsDir,
+  reviewRoot: review.root,
+  reportsRoot: reports.root,
+  attachments,
+  uses: {
+    sessions: () => store.sessions.values(),
+    work: () => store.work.values(),
+    standing: () => store.standing.values(),
+    reports: () => reports.list(),
+    keptAttachments: playersInUse,
+    jsonFiles: ['timers.json', 'wakes.json', 'send-queue.json'].map((f) => path.join(cfg.dataDir, f)),
+    memoryRoots: [memoryRootOf(cfg), path.join(cfg.dataDir, 'orchestrator-inbox')],
+    transcript: (id) => path.join(store.transcriptsDir, `${id}.jsonl`),
+  },
+  settings: () => retentionSettings(cfg),
+  ...(store.peer || splitAtNow() !== undefined ? { other: cfg.cellMode ? 'the main portal' : 'the Final Factory portal' } : {}),
+  free: async () => (await volumeStat(cfg.dataDir))?.free,
+  log: (line) => console.log(line),
+});
+if (!isDryRun) {
+  const swap = async () => {
+    if (!isPortalOnlyHub(cfg)) return;
+    const cell = projects.cellOf(HUB_PROJECT);
+    if (cell && cellProxy) await swapWords(largeFiles, (body) => cellProxy.call(cell, 'POST', '/internal/large-files', body, true, LOCAL_RUN_CALL));
+  };
+  startLargeFiles(largeFiles, { swap, settings: () => retentionSettings(cfg), log: (line) => console.warn(line) });
+}
 
 /**
  * The signed-in person making this request, as work records them (a route only runs for a signed-in user). A session
@@ -1816,12 +1853,22 @@ const cleanupEnv = { ...hostCleanupEnv(), sandboxRoots: [cfg.sandboxRoot], cache
  * What clean-up never touches here: the sandbox root (this host's own daemon's), the old standing agents' folders, the
  * base clone, this app and its data, and the temp folders of agents running now.
  */
-const hostCleanupGuard = () => ({
+const hostCleanupGuard = (): CleanupGuard => ({
   keep: [...cfg.protectedPaths, cfg.sandboxRoot, cfg.standingRoot, cfg.repo.basePath, ROOT, cfg.dataDir, cfg.hostGuard.devDriveVhdx].filter(Boolean),
   // The orchestrators, and the agents this host's own daemon runs (they get their temp folder under the same %TEMP%).
-  inUse: [...sessions.sessions.values()].filter((s) => s.live && (!s.info.machineId || store.machines.get(s.info.machineId)?.local)).map((s) => sessionTempDir(os.tmpdir(), s.info.id)),
+  // And those of stopped ones that are not closed, or not for 30 minutes yet (w11652).
+  inUse: [...[...sessions.sessions.values()].filter((s) => s.live && (!s.info.machineId || store.machines.get(s.info.machineId)?.local)).map((s) => sessionTempDir(os.tmpdir(), s.info.id)), ...hostTemps.waitingDirs()],
   home: cleanupEnv.home,
 });
+/** w11652: the temp folders of workers in this host's system temp folder, by the daemon's rule for a closed worker's. */
+const hostTemps = new HostWorkerTemps({
+  roots: [os.tmpdir(), cleanupEnv.tmp],
+  file: path.join(cfg.dataDir, 'removed-worker-temps.json'),
+  notClosed: (ids, removed) => machines.notClosed(ids, removed),
+  log: (line) => console.log(line),
+});
+bus.on('event', hostTemps.heard);
+setInterval(() => void hostTemps.look().catch((e) => console.log(`worker temp folders here: ${(e as Error).message}`)), 30_000).unref();
 /**
  * Where agents work on this host, for the stale-output rules (w459): its own daemon's sandboxes (that daemon cleans
  * nothing itself, machines.cleanupFor), each with whether its editor is known to be stopped, and the base clone.
@@ -1863,25 +1910,21 @@ const hostHealth = new HostHealthMonitor({
   runHelper: async (action) => ({ action, ok: false, at: new Date().toISOString(), detail: 'the portal has no sandbox drive (w510)' }),
   cleanup: {
     pass: async (low, opts) => {
+      await hostTemps.look();
       const guard = hostCleanupGuard();
       const libraries = cfg.hostGuard.cleanup.libraryDeleteDays > 0 ? { roots: [cleanupEnv.home], deleteDays: cfg.hostGuard.cleanup.libraryDeleteDays } : undefined;
       const settings = staleOutputSettings(cfg.hostGuard.cleanup.staleOutput);
       // A sandbox's Builds/ is the stale-output rules' (attributed, or listed): the old 7-day age rule only when they are off.
       // Scene archives (w10378) are only listed here, never removed: the sandboxes are their own daemon's.
       const env = { ...cleanupEnv, ...(settings.mode === 'off' ? {} : { sandboxRoots: [] }), sceneArchives: hostSceneArchives(settings) };
-      const r = await cleanupPass({
+      return cleanupPass({
         opts,
         guard,
         mode: settings.mode,
         regular: () => planCleanup({ rules: cleanupRules(env, cfg.hostGuard.cleanup), guard, low, critical: opts.critical, libraries }),
         stale: () => planStaleOutput({ places: hostStalePlaces(), nightlyRoots: settings.nightlyRoots ?? defaultNightlyRoots(), ctx: staleContextOf(store.work.values()), settings, guard }),
+        busyNow: hostTemps.busyNow,
       });
-      // The pictures and videos of idle conversations (w2268, server/mediaRetention.ts): only inside data/uploads and the
-      // review folder, which the guard above keeps whole, so they get a pass of their own, logged with this one. A dry-run
-      // portal can share the real review folder: it removes nothing there.
-      const splitAt = splitAtNow();
-      const media = await runMediaRetention({ uploadDir: store.uploadsDir, reviewRoot: review.root, days: isDryRun ? 0 : cfg.hostGuard.cleanup.mediaDays, sessions: store.sessions.values(), work: store.work.values(), dryRun: opts.dryRun, split: splitAt === undefined ? undefined : { at: splitAt, part: (s) => store.split?.(s) ?? false } });
-      return withMedia(r, media, opts.dryRun);
     },
     consumers: () => biggestConsumers(cleanupEnv, [cfg.hostGuard.devDriveVhdx].filter(Boolean)),
     stale: async () => (await staleUnityLibraries([cleanupEnv.home], cfg.hostGuard.cleanup.libraryReportDays)).filter((l) => !neverDelete(l.path, hostCleanupGuard())),
@@ -4068,7 +4111,7 @@ route('GET', '/api/uploads/([\\w-]+)/([\\w-]+)', async (_r, [sessionId, imageId]
   if (!f) {
     // Removed by the media retention (w2268): its words where the picture was, never a broken image.
     const gone = store.removedImage(sessionId, imageId);
-    if (gone) return new FileReply('image/svg+xml', placeholderSvg(gone.days));
+    if (gone) return new FileReply('image/svg+xml', placeholderSvg(gone.name, gone));
     throw new HttpError(404, 'no such image');
   }
   await fileWrites.landed(f);
@@ -4145,8 +4188,8 @@ route('GET', '/api/image', async (_r, _p, url) => {
   } catch (e) {
     // A review file the media retention removed (w2268): a still gets its placeholder, a clip 410 with the words to show.
     const gone = review.contains(file) ? removedMedia(path.resolve(file)) : undefined;
-    if (gone && VIDEO_FILE.test(file)) throw new HttpError(410, removedText(file, gone.days));
-    if (gone) return new FileReply('image/svg+xml', placeholderSvg(gone.days));
+    if (gone && VIDEO_FILE.test(file)) throw new HttpError(410, removedText(file, gone));
+    if (gone) return new FileReply('image/svg+xml', placeholderSvg(file, gone));
     // w2576: what the page cannot show, in the journal (portal_logs grep "[image]").
     console.log(`[image] 404 ${file}${where.machine ? ` via ${where.machine}` : ''}: ${(e as Error).message}`);
     throw new HttpError(404, (e as Error).message);
@@ -4194,6 +4237,9 @@ route('GET', '/api/reports/(r[0-9]+)', async (_r, [id], url) => {
 });
 route('GET', '/api/reports/(r[0-9]+)/media/([^/]+)', async (_r, [id, name]) => {
   const file = reports.mediaFile(id, decodeURIComponent(name));
+  const lost = file ? undefined : reports.removedMedia(id, decodeURIComponent(name));
+  if (lost && (VIDEO_FILE.test(name) || !MEDIA_FILE.test(name))) throw new HttpError(410, removedText(name, lost));
+  if (lost) return new FileReply('image/svg+xml', placeholderSvg(decodeURIComponent(name), lost));
   if (!file) throw new HttpError(404, `${id} keeps no file ${name}`);
   try {
     if (VIDEO_FILE.test(file)) {
@@ -4973,10 +5019,21 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           const bad = store.peer.take(body);
           if (!bad && peerSplit) {
             peerSplit.take((body as { split?: unknown }).split);
-            attachments.keepBefore = splitAtNow();
           }
           return bad ? { status: 400, body: { error: bad } } : { status: 200, body: store.peer.message(blockerWatch.ownLedger()) };
         },
+        // w11647 (server/largeFiles.ts): what the main portal uses of the large files both halves of the split hold, and what this one does.
+        ...(peerSplit
+          ? {
+              largeFiles: {
+                maxBytes: EXCHANGE_MAX_BYTES,
+                answer: async (body: unknown) => {
+                  const bad = await largeFiles.take(body);
+                  return bad ? { status: 400, body: { error: bad } } : { status: 200, body: (await largeFiles.word()) ?? {} };
+                },
+              },
+            }
+          : {}),
         masterOutbox: (body) => masterOutbox?.answer(body) ?? { boot: 'none', seq: 0, messages: [] },
         masterReply: async (body) => {
           const b = checkMasterReplyBody(body);
@@ -5772,10 +5829,8 @@ bus.on('event', (e: ServerEvent) => {
   if (!atWorkDue.size) setTimeout(sendAtWorkMoved, AT_WORK_COALESCE_MS).unref();
   atWorkDue.add(e.session.machineId);
 });
-// A removed session's own temp folder goes with it (docs/self-recovery.md "Per-agent hygiene").
 bus.on('event', (e: ServerEvent) => {
   if (e.type === 'session_removed') void liveHub.sessionGone(e.id);
-  if (e.type === 'session_removed') void fs.promises.rm(sessionTempDir(os.tmpdir(), e.id), { recursive: true, force: true, maxRetries: 2 }).catch(() => undefined);
 });
 // The images an agent's message shows are copied into the transcript's store as it arrives (server/inlineImages.ts).
 bus.on('event', (e: ServerEvent) => {

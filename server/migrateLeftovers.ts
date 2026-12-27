@@ -3,17 +3,21 @@
 // removes that one folder, only for the state of it a person has seen the comparison of.
 //
 //   node server/migrateLeftovers.ts <root> [--all]                          compares, writes nothing
-//   node server/migrateLeftovers.ts <root> --remove --by LOGIN --seen ID [--lose N]
+//   node server/migrateLeftovers.ts <root> --remove --by LOGIN --seen ID [--lose N | --archive N]
 //
+// --archive keeps the N files that are only in the stage, in <root>/data/archive/beast-move-<ID>, before it removes the stage.
+// A file counts as held only when that is shown; in doubt it is `only`, so --archive keeps it.
 // It prints paths, sizes, dates, counts and record ids: never a file's text, and of a file that holds secrets only its path.
 // The December split's undo data (data/backups, .h4-*) is not read as a portal's own copy: it goes one day too.
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { ATTACHMENT_DEFAULTS, type AttachmentRecord } from './attachments.ts';
-import { guardRecord } from './h4Chats.ts';
-import { lstat, plainSize } from './h4Files.ts';
+import { PROJECT_ID } from './auth.ts';
+import { DELETED_FILE } from './dataGuard.ts';
+import { RECOVERED_DIR, lstat, plainSize } from './h4Files.ts';
+import { guardDeletes } from './h4KeepSettings.ts';
+import { archiveFiles } from './leftoversArchive.ts';
 import { readTombstone } from './mediaRetention.ts';
 import { redactSecrets } from './secrets.ts';
 import { SECRET_FILES } from './vmMigration.ts';
@@ -22,12 +26,11 @@ import { SECRET_FILES } from './vmMigration.ts';
 export const HELD = {
   same: 'the same file (SHA-256) is in a portal now',
   text: 'every line is in a portal\'s file now',
-  changed: 'every event is in a portal\'s file now, some reworded since (a secret taken out, a prompt answered)',
-  older: 'an older version: every record in it is in a portal\'s file now',
-  deleted: 'a portal deleted it by its own rules (old chats, pictures, attachments)',
-  resume: 'Claude Code\'s own file of a conversation whose history a portal has, or deleted by its rules',
-  tool: 'the move\'s own list, or a shortcut made from a file beside it',
-  only: 'ONLY HERE',
+  changed: 'every event is in a portal\'s file now, some with a secret masked since and nothing else changed',
+  deleted: 'a portal deleted it by its own rules (old pictures, never a chat or an attachment)',
+  tool: 'the move\'s own list of files',
+  login: 'an old login file: the portal\'s current one is newer and has every entry it names, or it expired',
+  only: 'ONLY HERE, or not shown to be anywhere else',
 } as const;
 export type Held = keyof typeof HELD;
 
@@ -50,6 +53,8 @@ export interface Leftovers {
   problems: string[];
   /** Names this state of the folder and what is only in it: --remove takes it. */
   seen: string;
+  /** The stage's files that no portal holds any more, of those whose portal files changed since they were read. */
+  lost: () => Promise<string[]>;
 }
 
 const slash = (p: string) => p.split(path.sep).join('/');
@@ -113,14 +118,20 @@ function pending(root: string): string[] {
 
 // ---------------------------------------------------------------- the portals now
 
-/** The main portal's and every cell's own folder. */
+/** The main portal's and every cell's own folder; a cell set aside (final-factory.failed-<time>) has no project's name. */
 function portals(root: string): string[] {
   const cells = path.join(root, 'projects');
-  const own = lstat(cells)?.isDirectory() ? fs.readdirSync(cells).map((n) => path.join(cells, n)) : [];
+  const own = lstat(cells)?.isDirectory() ? fs.readdirSync(cells).filter((n) => PROJECT_ID.test(n)).map((n) => path.join(cells, n)) : [];
   return [root, ...own].filter((r) => lstat(path.join(r, 'data'))?.isDirectory());
 }
 
-/** Plain files under `dir`, links not followed. */
+/**
+ * A name of a copy that a portal overwrites or deletes by itself: an older generation (work.json.3), a rotated log, a backup or
+ * its trash, an unfinished or set-aside file, a hidden folder, a packed chat's shortcut. What only such a copy has is as good as gone.
+ */
+const SHORT_LIVED = /^\.|^(tmp|cache|trash)$|\.(\d+|tmp|prev|bak|backup|old|partial|damaged|before|failed|trash)([.-]|$)|\.tail$/i;
+
+/** The lasting plain files under `dir`, links not followed. */
 function* plainFiles(dir: string, skip: ReadonlySet<string>): Generator<{ file: string; size: number }> {
   let list: fs.Dirent[];
   try {
@@ -130,7 +141,7 @@ function* plainFiles(dir: string, skip: ReadonlySet<string>): Generator<{ file: 
   }
   for (const e of list) {
     const file = path.join(dir, e.name);
-    if (skip.has(file)) continue;
+    if (skip.has(file) || SHORT_LIVED.test(e.name)) continue;
     if (e.isDirectory()) yield* plainFiles(file, skip);
     else if (e.isFile()) {
       const size = plainSize(file);
@@ -139,50 +150,72 @@ function* plainFiles(dir: string, skip: ReadonlySet<string>): Generator<{ file: 
   }
 }
 
+/** Folders of data/ that are not a portal's own: the split's undo data and what it recovered, and what --archive kept. */
+const NOT_LIVE = ['backups', 'archive', RECOVERED_DIR];
+
 class Live {
   readonly datas: string[];
   private readonly bySize = new Map<number, string[]>();
-  /** Claude Code's files by their name's start, the conversation's id. */
-  readonly claude = new Map<string, string[]>();
-  private readonly hashes = new Map<string, Promise<string | undefined>>();
+  private readonly hashes = new Map<string, { st: fs.Stats; sha: Promise<string | undefined> }>();
+  /** The files each answer rests on, as they were before they were read. */
+  readonly used = new Map<string, { f: string; st: fs.Stats }[]>();
+  /** `<chat>/<file name>` of each picture the data guard deleted. */
   readonly guarded = new Set<string>();
+  /** The chat folders of the portals whose data guard may delete old chats: no proof that a chat stays. */
+  private readonly deleting = new Set<string>();
 
   constructor(root: string, sizes: ReadonlySet<number>) {
     const own = portals(root);
     this.datas = own.map((r) => path.join(r, 'data'));
     for (const r of own) {
-      const skip = new Set([path.join(r, 'data', 'backups')]);
-      for (const top of ['config', 'data', 'review', 'secrets', path.join('home', '.claude')]) {
+      // Neither `review` (stills are pruned) nor Claude Code's own folder (it deletes old chats) is a lasting copy.
+      const chats = path.join(r, 'data', 'transcripts');
+      if (guardDeletes(r)) this.deleting.add(chats);
+      const skip = new Set([...NOT_LIVE.map((n) => path.join(r, 'data', n)), ...this.deleting]);
+      for (const top of ['config', 'data', 'secrets']) {
         for (const { file, size } of plainFiles(path.join(r, top), skip)) {
           if (sizes.has(size)) this.bySize.set(size, [...(this.bySize.get(size) ?? []), file]);
-          const conversation = top.endsWith('.claude') && /^([\w-]+)\.jsonl(\.|$)/.exec(path.basename(file))?.[1];
-          if (conversation) this.claude.set(conversation, [...(this.claude.get(conversation) ?? []), file]);
         }
       }
     }
-    for (const d of this.datas) {
-      for (const g of guardRecord(d)) this.guarded.add(g.id);
-      for (const id of prunedIn(readJson(path.join(d, 'spend.json')))) this.guarded.add(id);
-    }
+    for (const d of this.datas) for (const p of picturesDeleted(d)) this.guarded.add(p);
   }
 
-  async has(size: number, sha: string): Promise<boolean> {
+  async has(rel: string, size: number, sha: string): Promise<boolean> {
     for (const f of this.bySize.get(size) ?? []) {
-      if (!this.hashes.has(f)) this.hashes.set(f, hashStart(f));
-      if ((await this.hashes.get(f)) === sha) return true;
+      let h = this.hashes.get(f);
+      if (!h) {
+        const st = lstat(f);
+        if (!st) continue;
+        this.hashes.set(f, (h = { st, sha: hashStart(f) }));
+      }
+      if ((await h.sha) === sha) {
+        this.used.set(rel, [{ f, st: h.st }]);
+        return true;
+      }
     }
     return false;
   }
 
-  /** The files a portal keeps `rel` (under data/) in: itself, packed, and its older parts (a.log.1). */
-  versions(rel: string): string[] {
+  /** The stage's files whose portal files are not exactly as they were. */
+  touched(): string[] {
+    return [...this.used].filter(([, l]) => l.some(({ f, st }) => {
+      const now = lstat(f);
+      return !now?.isFile() || (['ino', 'birthtimeMs', 'size', 'mtimeMs', 'ctimeMs'] as const).some((k) => now[k] !== st[k]);
+    })).map(([rel]) => rel);
+  }
+
+  /** The files a portal keeps `rel` (under data/) in: itself and packed; with `any`, also those its data guard may delete. */
+  versions(rel: string, any = false): string[] {
+    const dirs = rel.split('/').slice(0, -1);
+    if (NOT_LIVE.includes(dirs[0]) || dirs.some((n) => SHORT_LIVED.test(n))) return [];
     const base = path.posix.basename(rel).replace(/\.gz$/, '');
     return this.datas.flatMap((d) => {
       const dir = path.join(d, path.posix.dirname(rel));
-      if (!lstat(dir)?.isDirectory()) return [];
+      if (!lstat(dir)?.isDirectory() || (!any && this.deleting.has(path.join(d, rel.split('/')[0])))) return [];
       return fs
         .readdirSync(dir)
-        .filter((n) => (n === base || n.startsWith(`${base}.`)) && !n.endsWith('.tail'))
+        .filter((n) => (n === base || n === `${base}.gz`))
         .map((n) => path.join(dir, n))
         .filter((f) => plainSize(f) !== undefined);
     });
@@ -197,13 +230,20 @@ const readJson = (file: string): unknown => {
   }
 };
 
-/** The sessions whose chat history the data guard deleted, by the spend record. */
-function prunedIn(spend: unknown): string[] {
-  const sessions = (spend as { sessions?: unknown } | undefined)?.sessions;
-  if (!sessions || typeof sessions !== 'object') return [];
-  return Object.entries(sessions)
-    .filter(([, s]) => (s as { transcript?: { state?: string } } | null)?.transcript?.state === 'pruned')
-    .map(([key, s]) => String((s as { id?: unknown }).id ?? key));
+/** The pictures the data guard's record says it deleted with their chat. */
+function picturesDeleted(data: string): string[] {
+  return [`${DELETED_FILE}.1`, DELETED_FILE].flatMap((n) => {
+    const file = path.join(data, n);
+    if (plainSize(file) === undefined) return [];
+    return fs.readFileSync(file, 'utf8').split('\n').flatMap((line) => {
+      try {
+        const d = JSON.parse(line) as { id?: unknown; pictures?: unknown };
+        return typeof d.id === 'string' && Array.isArray(d.pictures) ? d.pictures.map((p) => `${String(d.id)}/${String(p)}`) : [];
+      } catch {
+        return []; // an empty or a torn line
+      }
+    });
+  });
 }
 
 // ---------------------------------------------------------------- one file against another
@@ -213,6 +253,7 @@ function open(file: string): NodeJS.ReadableStream & AsyncIterable<Buffer> {
   if (!file.endsWith('.gz')) return raw as never;
   const z = zlib.createGunzip({ chunkSize: 1 << 20 });
   raw.on('error', (e) => z.destroy(e));
+  z.on('close', () => raw.destroy()); // a reader that stops early closes the file too
   return raw.pipe(z) as never;
 }
 
@@ -233,20 +274,20 @@ async function hashStart(file: string, bytes?: number): Promise<string | undefin
   return bytes !== undefined && left > 0 ? undefined : h.digest('hex');
 }
 
-/** A file's lines, unpacked; `whole` false: the last one, without its line end. */
-async function* linesOf(file: string): AsyncGenerator<{ line: Buffer; whole: boolean }> {
+/** A file's lines, unpacked; the last one may lack its line end. */
+async function* linesOf(file: string): AsyncGenerator<{ line: Buffer }> {
   let held: Buffer[] = [];
   for await (const chunk of open(file)) {
     let from = 0;
     for (let nl = chunk.indexOf(10); nl >= 0; nl = chunk.indexOf(10, from)) {
       const end = chunk.subarray(from, nl);
-      yield { line: held.length ? Buffer.concat([...held, end]) : end, whole: true };
+      yield { line: held.length ? Buffer.concat([...held, end]) : end };
       held = [];
       from = nl + 1;
     }
     if (from < chunk.length) held.push(Buffer.from(chunk.subarray(from)));
   }
-  if (held.length) yield { line: Buffer.concat(held), whole: false };
+  if (held.length) yield { line: Buffer.concat(held) };
 }
 
 const lineHash = (b: Buffer) => createHash('sha1').update(b).digest('base64');
@@ -262,45 +303,84 @@ function eventKey(b: Buffer): string | undefined {
   return undefined;
 }
 
+/** Whether `now` is `was` with secrets masked (server/secrets.ts) and not one other character changed; false in doubt. */
+export function onlyMasked(was: string, now: string): boolean {
+  // The masks (odd places) and what is around them.
+  const all = now.split(/(\[redacted[^\][\n]{0,80}\])/);
+  const masks = all.filter((_, i) => i % 2);
+  const [first, ...rest] = all.filter((_, i) => !(i % 2));
+  if (!rest.length || !was.startsWith(first)) return false;
+  let at = first.length;
+  for (const [i, part] of rest.entries()) {
+    const next = i === rest.length - 1 ? was.length - part.length : was.indexOf(part, at + 1);
+    // A mask names the last four characters it stands for (a short secret's does not: in doubt). A secret has no blank, no
+    // quote, no escape and no letter beyond ASCII in it, so it hides no words.
+    const end = / …([!-~]{4})\]$/.exec(masks[i])?.[1];
+    const gap = was.slice(at, next);
+    if (next <= at || !end || !gap.endsWith(end) || !was.startsWith(part, next) || !/^[!#-[\]-~]{4,2000}$/.test(gap)) return false;
+    at = next + part.length;
+  }
+  return true;
+}
+
+/** The first line of a tail file (server/store.ts writeTailFile), which is about the file and no line of the chat. */
+function isTailHeader(b: Buffer): boolean {
+  try {
+    const h = JSON.parse(b.toString('utf8')) as { of?: unknown; whole?: unknown };
+    return typeof h?.of === 'number' && typeof h.whole === 'boolean' && Object.keys(h).length === 2;
+  } catch {
+    return false;
+  }
+}
+
+/** A text whose order says something, unlike events with their number and time. */
+const NOTE = /\.(md|txt)(\.\d+)?(\.gz)?$/;
+/** How much of the lines no portal has is kept in memory to look for a masked secret in; what is beyond it counts as missing. */
+const LOST_BYTES = 64e6;
+
 /** Whether the live files together have every line of `file`; `missing` counts the lines they do not. */
 async function compareText(file: string, live: string[], size: number, sha: string): Promise<{ held: 'text' | 'changed' } | { missing: number; of: number }> {
   if (!file.endsWith('.gz')) {
     for (const f of live) if ((await hashStart(f, size)) === sha) return { held: 'text' };
   }
   const have = new Set<string>();
-  for (const f of live) {
-    try {
-      for await (const { line } of linesOf(f)) have.add(lineHash(line));
-    } catch {
-      // gone or cut short: what it gave counts
-    }
-  }
-  let of = 0;
-  const lost: (string | undefined)[] = [];
-  for await (const { line, whole } of linesOf(file)) {
-    if (!line.length) continue;
-    of++;
-    if (have.has(lineHash(line))) continue;
-    const key = eventKey(line);
-    // The copy was made while BEAST wrote: a last line cut in the middle is no event.
-    if (!whole && key === undefined) continue;
-    lost.push(key);
-  }
-  if (!lost.length) return { held: 'text' };
-  const want = new Set(lost.filter((k) => k !== undefined));
-  if (want.size) {
+  const each = async (fn: (line: Buffer) => void) => {
     for (const f of live) {
       try {
-        for await (const { line } of linesOf(f)) {
-          const k = eventKey(line);
-          if (k !== undefined) want.delete(k);
-        }
+        for await (const { line } of linesOf(f)) fn(line);
       } catch {
-        // as above
+        // gone or cut short: what it gave counts
       }
     }
+  };
+  await each((line) => have.add(lineHash(line)));
+  let of = 0;
+  let missing = 0;
+  const lost = new Map<string, string[]>();
+  let first = true;
+  let kept = 0;
+  for await (const { line } of linesOf(file)) {
+    const header = first && file.endsWith('.tail') && isTailHeader(line);
+    first = false;
+    if (!line.length || header) continue;
+    of++;
+    if (have.has(lineHash(line))) continue;
+    missing++;
+    const key = eventKey(line);
+    if (key !== undefined && (kept += line.length) <= LOST_BYTES) lost.set(key, [...(lost.get(key) ?? []), line.toString('utf8')]);
   }
-  const missing = lost.filter((k) => k === undefined || want.has(k)).length;
+  if (!missing) return NOTE.test(file) ? { missing, of } : { held: 'text' };
+  if (lost.size) {
+    await each((line) => {
+      const key = eventKey(line);
+      const was = key === undefined ? undefined : lost.get(key);
+      if (!was?.length) return;
+      const now = line.toString('utf8');
+      const left = was.filter((w) => !onlyMasked(w, now));
+      missing -= was.length - left.length;
+      lost.set(key!, left);
+    });
+  }
   return missing ? { missing, of } : { held: 'changed' };
 }
 
@@ -309,7 +389,7 @@ export function recordsIn(v: unknown): Set<string> {
   const out = new Set<string>();
   const list = (at: string, a: unknown[]) => {
     for (const x of a) {
-      const id = x && typeof x === 'object' ? ((x as { id?: unknown }).id ?? (x as { at?: unknown }).at) : x;
+      const id = x && typeof x === 'object' ? ((x as { id?: unknown }).id ?? (x as { at?: unknown }).at) : undefined; // a bare text may be anything: only its hash
       out.add(`${at}${typeof id === 'string' || typeof id === 'number' ? id : `#${createHash('sha1').update(JSON.stringify(x) ?? '').digest('hex').slice(0, 12)}`}`);
     }
   };
@@ -324,12 +404,68 @@ export function recordsIn(v: unknown): Set<string> {
   return out;
 }
 
+// ---------------------------------------------------------------- the login files
+
+/** The settings in a config by their place (`fff/url`), never their value; an empty one is none. A list's entry goes by its id or its hash. */
+function settingsIn(v: unknown, at = ''): string[] {
+  if (v === null || v === undefined || (typeof v === 'string' && !v.trim())) return [];
+  if (typeof v !== 'object') return [at];
+  if (Array.isArray(v)) {
+    return v.flatMap((x) => {
+      const id = isMap(x) ? [x.id, x.name, x.username].find((n) => typeof n === 'string' && n) : undefined;
+      return settingsIn(x, `${at}/${id === undefined ? createHash('sha256').update(JSON.stringify(x)).digest('hex') : JSON.stringify(id)}`);
+    });
+  }
+  return Object.entries(v).flatMap(([k, x]) => settingsIn(x, `${at}/${JSON.stringify(k)}`));
+}
+/** Each entry's name; undefined when one has none: then nothing can be said of the file. */
+const names = (v: unknown, key: string) => {
+  if (!Array.isArray(v)) return undefined;
+  const out = v.map((x) => (x as Record<string, unknown> | null)?.[key]);
+  return out.every((n): n is string => typeof n === 'string' && n !== '') ? out : undefined;
+};
+const isMap = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** What a login file has entries for, by a name that is no secret; undefined when it is not such a file. `now`: expired ones are none. */
+const LOGIN_ENTRIES: Record<string, (v: unknown, now: number) => string[] | undefined> = {
+  'config.json': (v) => (isMap(v) ? settingsIn(v) : undefined),
+  'users.json': (v) => names(v, 'username'),
+  'api-keys.json': (v) => names(v, 'name'),
+  // `next:` and `was:` are a deploy's, not a machine's (server/machineTokens.ts).
+  'machine-tokens.json': (v) => (isMap(v) ? Object.keys(v).filter((k) => !k.includes(':')) : undefined),
+  'push-subscriptions.json': (v) => names(v, 'endpoint'),
+  'outside-watch.json': (v) => (isMap(v) ? Object.keys(v) : undefined),
+  // A session has no name but its own key: a copy is superseded when all of them expired.
+  'auth-sessions.json': (v, now) => (isMap(v) ? Object.entries(v).filter(([, s]) => !(Number((s as { expires?: unknown } | null)?.expires) <= now)).map(([k]) => k) : undefined),
+};
+
+/**
+ * Whether the main portal's current file supersedes this copy of a login file: it is whole, written later, and it or the
+ * same file of a cell has an entry for each of the copy's. Answers why not, in counts only.
+ */
+function loginKept(file: string, st: fs.Stats, name: string, root: string, datas: string[], now: number): string | undefined {
+  const entries = LOGIN_ENTRIES[name];
+  if (!entries) return 'nothing here can tell whether it is superseded';
+  const place = (data: string) => (name === 'config.json' ? path.join(path.dirname(data), 'config', name) : path.join(data, name));
+  const main = place(path.join(root, 'data'));
+  const current = lstat(main);
+  if (!current?.isFile() || !entries(readJson(main), now)) return 'the portal has no such file of its own now';
+  if (current.mtimeMs <= st.mtimeMs) return 'the portal\'s own is not newer';
+  const old = entries(readJson(file), now);
+  if (!old) return 'it is not whole';
+  const have = new Set(datas.flatMap((d) => (lstat(place(d))?.isFile() ? (entries(readJson(place(d)), now) ?? []) : [])));
+  const lost = old.filter((e) => !have.has(e)).length;
+  return lost ? `${lost} of its ${old.length} entries are in no portal's file now` : undefined;
+}
+
 // ---------------------------------------------------------------- the comparison
 
 const TEXT = /\.(jsonl|log|md|txt|ndjson)(\.\d+)?(\.gz)?$/;
 const JSON_FILE = /^(.*\.json)(\.[\w.-]+)?$/;
-/** A record's id as it may be printed. */
-const shown = (r: string) => (/^[\w./:@ -]{1,120}$/.test(r) && redactSecrets(r) === r ? r : '(an id not shown)');
+const ID = String.raw`w\d+|[0-9a-f][0-9a-f-]{5,63}|att_[\w-]{1,64}|\d{4}-\d\d-\d\d(T[\d:.]+Z)?|\d{1,16}|#[0-9a-f]{12}`;
+const KEY = '[a-z][A-Za-z]{0,30}';
+/** A record's id as it may be printed: only what has an id's shape, or a key's name in the file; a name or a text may be a secret. */
+const shown = (r: string, inList: boolean) => (new RegExp(inList ? `^(${ID})$` : `^${KEY}(/(${ID}))?$`).test(r) && redactSecrets(r) === r ? r : '(an id not shown)');
 
 export async function compareLeftovers(rootArg: string, now = Date.now()): Promise<Leftovers | undefined> {
   const root = path.resolve(rootArg);
@@ -337,11 +473,11 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
   const { stage, files: found, diskBytes, there } = walkStage(root, problems);
   if (!there) return undefined;
   problems.push(...pending(root));
-  const live = new Live(root, new Set(found.map((f) => f.st.size)));
+  const sizes = new Set(found.map((f) => f.st.size));
+  let live = new Live(root, sizes);
   if (!live.datas.some((d) => path.resolve(d) === path.join(root, 'data'))) problems.push('the main portal has no data folder: nothing to compare with');
   if (!lstat(path.join(root, 'projects', 'final-factory', 'data'))?.isDirectory()) problems.push('Final Factory\'s own portal has no data folder here: nothing to compare with');
 
-  const beast = path.join(stage, 'beast', 'data');
   const liveRecords = new Map<string, Set<string>>();
   const recordsNow = (rel: string) => {
     let s = liveRecords.get(rel);
@@ -351,53 +487,46 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
     }
     return s;
   };
-  // Which chat each of Claude Code's conversations is, and when each attachment was last used, by the copy itself.
-  const chatOf = new Map<string, string>();
-  const state = readJson(path.join(beast, 'state.json')) as { sessions?: unknown } | undefined;
-  for (const s of Object.values(state?.sessions ?? {}) as { id?: string; sdkSessionId?: string }[]) if (s?.id && s.sdkSessionId) chatOf.set(s.sdkSessionId, s.id);
-  const lastUsed = new Map<string, number>();
-  const index = readJson(path.join(beast, 'attachments', 'index.json')) as { records?: AttachmentRecord[] } | undefined;
-  for (const r of index?.records ?? []) lastUsed.set(r.sha256, Math.max(lastUsed.get(r.sha256) ?? 0, Date.parse(r.lastUsedAt) || now));
-  const expired = (sha: string) => (lastUsed.get(sha) ?? now) < now - ATTACHMENT_DEFAULTS.retentionDays * 86_400_000;
-  const expiredIds = new Set((index?.records ?? []).filter((r) => expired(r.sha256)).map((r) => r.id));
-  const hasChat = (id: string) => live.guarded.has(id) || live.versions(`transcripts/${id}.jsonl`).length > 0;
   const secret = new Set(SECRET_FILES.map((f) => `beast/${f.replace(/^config\//, '')}`));
 
+  const textIn = async (rel: string, file: string, now: string[], size: number, sha: string): Promise<{ held: Held; why?: string }> => {
+    try {
+      const before = now.map((f) => ({ f, st: lstat(f) }));
+      const c = await compareText(file, now, size, sha);
+      if ('held' in c) live.used.set(rel, before.flatMap(({ f, st }) => (st ? [{ f, st }] : [])));
+      if ('missing' in c && !c.missing) return { held: 'only', why: 'its lines are in no portal\'s file in this order' };
+      return 'held' in c ? c : { held: 'only', why: `${c.missing} of ${c.of} lines` };
+    } catch {
+      return { held: 'only', why: 'it cannot be unpacked' };
+    }
+  };
+
   const judge = async (rel: string, file: string, st: fs.Stats): Promise<{ held: Held; why?: string }> => {
-    if (/^(beast|claude)\.manifest\.json$/.test(rel) || rel.endsWith('.jsonl.gz.tail')) return { held: 'tool' };
+    if (/^(beast|claude)\.manifest\.json$/.test(rel)) return { held: 'tool' };
     const sha = await hashStart(file);
     if (sha === undefined) return { held: 'only', why: 'it cannot be read' };
-    if (await live.has(st.size, sha)) return { held: 'same' };
+    if (await live.has(rel, st.size, sha)) return { held: 'same' };
     // Its text is not looked into, so that nothing of it can be printed.
-    if (secret.has(rel.replace(/(\.json)\..*$/, '$1'))) return { held: 'only', why: 'it may hold secrets: not looked into, and no portal has the same file' };
-
-    if (rel.startsWith('claude/')) {
-      const id = rel.split('/')[2]?.replace(/\.jsonl$/, '') ?? '';
-      let why = 'no portal knows its conversation';
-      if (/^claude\/[^/]+\/[^/]+\.jsonl$/.test(rel) && live.claude.has(id)) {
-        const c = await compareText(file, live.claude.get(id)!, st.size, sha);
-        if ('held' in c) return c;
-        why = `${c.missing} of ${c.of} lines`;
-      }
-      const chat = chatOf.get(id);
-      return chat && hasChat(chat) ? { held: 'resume' } : { held: 'only', why };
+    const login = rel.replace(/(\.json)\..*$/, '$1');
+    if (secret.has(login) || login.startsWith('beast/data/password-link')) {
+      const why = loginKept(file, st, path.posix.basename(login), root, live.datas, now);
+      return why === undefined ? { held: 'login' } : { held: 'only', why: `it may hold secrets: ${why}` };
     }
+
     if (!rel.startsWith('beast/data/')) return { held: 'only', why: 'no portal has it' };
     const data = rel.slice('beast/data/'.length);
-    const [top, second, third] = data.split('/');
+    const [top, second] = data.split('/');
 
-    if (live.datas.some((d) => readTombstone(path.join(d, path.posix.dirname(data)))[path.posix.basename(data)])) return { held: 'deleted' };
-    if (top === 'uploads' && live.guarded.has(second)) return { held: 'deleted' };
-    if (top === 'attachments' && second === 'blobs' && expired(path.posix.basename(data))) return { held: 'deleted' };
+    if (live.datas.some((d) => Object.hasOwn(readTombstone(path.join(d, path.posix.dirname(data))), path.posix.basename(data)))) return { held: 'deleted' };
+    if (top === 'uploads' && live.guarded.has(data.slice('uploads/'.length)) && !live.versions(`transcripts/${second}.jsonl`, true).length) return { held: 'deleted' };
 
-    if (TEXT.test(data)) {
-      const now = live.versions(data.replace(/(\.\d+)?(\.gz)?$/, ''));
-      const chat = top === 'transcripts' && !third ? second.replace(/\.jsonl(\.gz)?$/, '') : undefined;
-      if (now.length) {
-        const c = await compareText(file, now, st.size, sha);
-        return 'held' in c ? c : { held: 'only', why: `${c.missing} of ${c.of} lines` };
-      }
-      return chat && live.guarded.has(chat) ? { held: 'deleted' } : { held: 'only', why: 'no portal has it' };
+    // A tail file holds the last lines of its chat, and the packed chat beside it may be damaged or gone.
+    const text = data.replace(/\.gz\.tail$/, '');
+    if (TEXT.test(text)) {
+      const name = text.replace(/(\.\d+)?(\.gz)?$/, '');
+      const now = live.versions(name);
+      if (now.length) return textIn(rel, file, now, st.size, sha);
+      return { held: 'only', why: live.versions(name, true).length ? 'a portal has this chat and may delete it by age (dataGuard.deleteChats is not false there)' : 'no portal has it' };
     }
     const json = JSON_FILE.exec(data)?.[1];
     if (json && live.datas.some((d) => plainSize(path.join(d, json)) !== undefined)) {
@@ -405,13 +534,8 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
       if (v === undefined) return { held: 'only', why: 'it is not whole JSON' };
       const have = recordsNow(json);
       const gone = [...recordsIn(v)].filter((r) => !have.has(r));
-      const explained = (r: string) => {
-        const id = r.slice(r.indexOf('/') + 1);
-        return live.guarded.has(id) || (json === 'attachments/index.json' && expiredIds.has(id));
-      };
-      const lost = gone.filter((r) => !explained(r));
-      if (!lost.length) return { held: 'older' };
-      return { held: 'only', why: `${lost.length} records: ${lost.map(shown).join(', ')}` };
+      // Ids alone do not show that a record's text is the same.
+      return { held: 'only', why: gone.length ? `${gone.length} records: ${gone.map((r) => shown(r, Array.isArray(v))).join(', ')}` : 'an older version: a portal has every record it names, their text was not compared' };
     }
     return { held: 'only', why: 'no portal has it' };
   };
@@ -420,29 +544,56 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
   for (const f of found) files.push({ rel: f.rel, bytes: f.st.size, mtimeMs: f.st.mtimeMs, ...(await judge(f.rel, f.file, f.st)) });
   const h = createHash('sha256');
   for (const f of files) h.update(`${f.rel}\0${f.bytes}\0${f.mtimeMs}\0${f.held === 'only' ? f.why : ''}\n`);
-  return { stage, files, diskBytes, problems, seen: h.digest('hex').slice(0, 16) };
+  const lost = async () => {
+    const again = new Set([...live.touched(), ...files.filter((f) => f.held === 'login' || f.held === 'deleted').map((f) => f.rel)]);
+    if (!again.size) return [];
+    const before = live.used;
+    live = new Live(root, sizes);
+    for (const [rel, u] of before) if (!again.has(rel)) live.used.set(rel, u);
+    liveRecords.clear();
+    const out: string[] = [];
+    for (const f of found) if (again.has(f.rel) && (await judge(f.rel, f.file, f.st)).held === 'only') out.push(f.rel);
+    // This look took a while too: whatever changed during it is not shown to be there.
+    return [...new Set([...out, ...live.touched()])];
+  };
+  return { stage, files, diskBytes, problems, seen: h.digest('hex').slice(0, 16), lost };
 }
 
 export const onlyHere = (l: Leftovers) => l.files.filter((f) => f.held === 'only');
 
-/** Removes the stage and nothing else; the reasons it does not are the error. */
-export async function removeLeftovers(root: string, o: { seen: string; lose: number }): Promise<{ stage: string; files: number; freedBytes: number }> {
+const archiveName = (seen: string) => `beast-move-${seen}`;
+
+/** Removes the stage and nothing else, after it archived what is only there when `archive` says so; the reasons it does not are the error. */
+export async function removeLeftovers(root: string, o: { seen: string; lose?: number; archive?: number; by?: string }): Promise<{ stage: string; files: number; freedBytes: number; archived?: string }> {
   const l = await compareLeftovers(root);
   if (!l) throw new Error('there is no migrate/stage: nothing to remove');
   if (l.problems.length) throw new Error(`nothing was removed: ${l.problems.join('; ')}`);
   if (l.seen !== o.seen) throw new Error(`nothing was removed: the folder, or what is only in it, is not what was seen (${o.seen}; now ${l.seen}): compare again`);
   const only = onlyHere(l).length;
-  if (only !== o.lose) throw new Error(`nothing was removed: ${only} files are only here, and --lose says ${o.lose}`);
+  const [word, n] = o.archive === undefined ? ['--lose', o.lose ?? 0] : ['--archive', o.archive];
+  if (o.archive !== undefined && o.lose !== undefined) throw new Error('nothing was removed: --lose or --archive, not both');
+  if (only !== n) throw new Error(`nothing was removed: ${only} files are only here, and ${word} says ${n}`);
   const free = () => {
     const s = fs.statfsSync(path.dirname(l.stage));
     return s.bavail * s.bsize;
   };
   const beside = () => fs.readdirSync(path.dirname(l.stage)).filter((n) => n !== 'stage').sort().join('\n');
   const [before, siblings] = [free(), beside()];
+  let archived: string | undefined;
+  if (o.archive) {
+    try {
+      archived = await archiveFiles({ data: path.join(path.resolve(root), 'data'), stage: l.stage, name: archiveName(l.seen), files: onlyHere(l), by: o.by ?? '' });
+    } catch (e) {
+      throw new Error(`nothing was removed: the archive failed: ${(e as Error).message}`);
+    }
+  }
+  // The archive took a while: the portals went on writing and deleting.
+  const lost = await l.lost();
+  if (lost.length) throw new Error(`nothing was removed: a portal changed or deleted its own copy of ${lost.length} files meanwhile (${redactSecrets(lost.slice(0, 3).join(', '))}): compare again`);
   fs.rmSync(l.stage, { recursive: true }); // removes a link itself, never what it points at
   if (lstat(l.stage)) throw new Error('the stage is still there');
   if (beside() !== siblings) throw new Error('the stage is removed, and what is beside it changed meanwhile: look at the migrate folder');
-  return { stage: l.stage, files: l.files.length, freedBytes: free() - before };
+  return { stage: l.stage, files: l.files.length, freedBytes: free() - before, archived };
 }
 
 // ---------------------------------------------------------------- the command
@@ -475,12 +626,13 @@ export function describe(l: Leftovers, all = false): string[] {
   if (only.length) out.push('', 'Only here:');
   for (const f of all ? only : only.slice(0, SHOWN)) out.push(`  ${f.rel} (${size(f.bytes)}, ${day(f.mtimeMs)}): ${all || (f.why ?? '').length <= WHY_CHARS ? f.why : `${f.why!.slice(0, WHY_CHARS)} ... (--all lists them)`}`);
   if (!all && only.length > SHOWN) out.push(`  and ${only.length - SHOWN} more (--all lists them)`);
+  if (only.length) out.push('', `The removal with --archive ${only.length} would keep these in ${path.join(path.resolve(l.stage, '../..'), 'data', 'archive', archiveName(l.seen))}.`);
   if (l.problems.length) out.push('', 'It would not be removed now:', ...l.problems.map((p) => `  ${p}`));
   out.push('', `Seen: ${l.seen}, only here: ${only.length}. Nothing was changed.`);
   return out.map(redactSecrets);
 }
 
-const USAGE = 'Usage: node server/migrateLeftovers.ts <root> [--all] | <root> --remove --by LOGIN --seen ID [--lose N]';
+const USAGE = 'Usage: node server/migrateLeftovers.ts <root> [--all] | <root> --remove --by LOGIN --seen ID [--lose N | --archive N]';
 
 async function main(argv: string[]) {
   const [root, ...rest] = argv;
@@ -490,12 +642,13 @@ async function main(argv: string[]) {
     console.log(l ? describe(l, words === '--all').join('\n') : 'There is no migrate/stage: nothing is left over.');
     return;
   }
-  const m = /^--remove --by ([A-Za-z0-9_-]{1,64}) --seen ([0-9a-f]{16})(?: --lose (\d{1,6}))?$/.exec(words);
+  const m = /^--remove --by ([A-Za-z0-9_-]{1,64}) --seen ([0-9a-f]{16})(?: --(lose|archive) (\d{1,6}))?$/.exec(words);
   if (!root || root.startsWith('-') || !m) {
     console.error(USAGE);
     process.exit(2);
   }
-  const r = await removeLeftovers(root, { seen: m[2], lose: Number(m[3] ?? 0) });
+  const r = await removeLeftovers(root, { seen: m[2], by: m[1], ...(m[3] === 'archive' ? { archive: Number(m[4]) } : { lose: Number(m[4] ?? 0) }) });
+  if (r.archived) console.log(`Archived ${m[4]} files that were only there, or may be, in ${r.archived}, each compared with its original.`);
   console.log(`Removed ${r.stage}: ${r.files} files, by ${m[1]}. The disk has ${size(r.freedBytes)} more free.`);
 }
 

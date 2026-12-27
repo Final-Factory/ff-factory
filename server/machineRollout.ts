@@ -310,7 +310,7 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…`
  */
 export function installerSummary(out: string): string[] {
   const lines = out.replace(/\r/g, '').split('\n').map((l) => l.trimEnd()).filter((l) => l.trim());
-  const keep = lines.filter((l) => /^(Before:|After:|Settings|Dev Drive:|The portal sees|FAILED|Not updating|The portal does not|Credential:|Its log:)/.test(l) || /^\s+[+~-] \S+: /.test(l) || /^- /.test(l));
+  const keep = lines.filter((l) => /^(Before:|After:|Settings|Dev Drive:|The portal sees|FAILED|Not updating|The portal does not|Credential:|Its log:|Project rules )/.test(l) || /^\s+[+~-] \S+: /.test(l) || /^- /.test(l));
   // w9543: the Dev Drive report block is kept whole, after the rest: LothLaptop's baseline items pushed its Dev Drive lines out of the last 14.
   const dd = parseDevDriveReport(out)?.lines ?? [];
   return [...(keep.length ? keep : lines.slice(-6)).slice(-14).map((l) => clip(l.trim(), 240)), ...dd.map((l) => clip(l, 400))];

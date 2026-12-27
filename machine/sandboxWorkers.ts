@@ -32,6 +32,8 @@ export interface Place {
 }
 
 export interface SandboxWorkersDeps {
+  /** w11567: this daemon's own scope, noted with each worker it runs. */
+  scope?(): string;
   places(): Place[];
   /** Why this portal does not know worker `id`, or undefined when it does. */
   stranger(id: string): string | undefined;
@@ -98,6 +100,8 @@ interface Note {
   host?: string;
   /** When its daemon last saw it running (ms). */
   at: number;
+  /** w11567: whose daemon saw it run ('hub' or the project); missing: noted by older code, or from memory (machine/scopeLabel.ts). */
+  scope?: string;
   /** A look since found none of its files there, only what a delete would lose (onlyIn): whoever works there may go on. */
   clean?: boolean;
 }
@@ -405,7 +409,7 @@ export class SandboxWorkers {
       this.note(p);
       if (p.light && isEmpty(p.path)) for (const w of workersNoted(p.path)!) if (w === UNRECORDED || (this.strange(w) && w !== session && !this.notedRunning(p.path, w))) fs.rmSync(noteFile(p.path, w), { force: true });
       const empty = p.light && isEmpty(p.path);
-      writeWorkers(p.path, [session], { at: this.now(), ...(host ? { host } : {}) });
+      writeWorkers(p.path, [session], { at: this.now(), ...(host ? { host } : {}), ...(this.d.scope ? { scope: this.d.scope() } : {}) });
       if (empty) this.whole(p.path);
       this.unwritten.delete(id);
     } catch (e) {

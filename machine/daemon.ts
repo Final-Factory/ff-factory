@@ -89,8 +89,9 @@ import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
 import { SelfUpdater, readJson as readJsonFile, type PublishedOrigin } from './selfUpdate.ts';
 import { installSshOf } from './installSsh.ts';
 import { PortalPin, hostOf, onPortalRedirect, pinnedHosts } from './portalPin.ts';
+import { Delivery } from './delivery.ts';
 import { LEFT_HOSTS, LeftHosts } from './leftHosts.ts';
-import { HOST_WATCH, HostWatch, endHostTree, folderLastWrite, hostIdentity, lingeringRefusal, realHostProcs, removeHostDir, type HostProcs, type LingeringHost } from './hostWatch.ts';
+import { HOST_WATCH, HostWatch, endHostTree, folderLastWrite, hostIdentity, lingeringRefusal, realHostProcs, removeHostDir, trimOutbox, unsentBytes, type HostProcs, type LingeringHost } from './hostWatch.ts';
 /** The exit code of a daemon that ends for a newer one of its machine: its supervisor stops instead of starting it again. */
 export const DAEMON_YIELD_EXIT = 75;
 import { MachineGuard, realGuardEffects, runnerRestartScript, type MachineGuardEffects, type MachineGuardSettings } from './hostGuard.ts';
@@ -102,7 +103,7 @@ import { type GitRun, isLightId, LightFolders, looseFiles, scanRepos, unsavedWor
 import { DeleteLog, lastCommits } from './deleteLog.ts';
 import { DeleteJournal } from '../server/cleanupJournal.ts';
 import { splitFolderState } from '../shared/folderState.ts';
-import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
+import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
 import { childGitHomeDir, childGitLaunch, runPlaces, socketFenceProblem } from './childGit.ts';
 import { NO_GITHUB_TOKEN, NO_PROJECT_GITHUB, NO_VAULT_GITHUB } from '../shared/ghLogin.ts';
@@ -247,6 +248,7 @@ import { runnerCpuMode } from './runnerCpu.ts';
 import { RunnerConsoleHook } from './runnerConsoleHook.ts';
 import { TerminalWindowsPass } from './terminalWindows.ts';
 import { daemonTempDir } from './daemonTemp.ts';
+import { labelTempFolder, scopeOf } from './scopeLabel.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode } from './runnerStart.ts';
@@ -825,10 +827,11 @@ export interface DaemonConfig {
   closedTempPackMode?: 'off' | 'warn' | 'on';
   /**
    * w11548: this computer's two rules for the projects connected to it (machine/childRuns.ts), copied into each child's file:
-   * every run of a light child fenced to its root or refused; the computer's GitHub login never lent. "warn" (unset) only logs.
+   * every run of a light child fenced to its root or refused; the computer's GitHub login never lent. "warn" (unset) only logs,
+   * "off" does not even log.
    */
-  childFenceMode?: 'warn' | 'on';
-  childGithubMode?: 'warn' | 'on';
+  childFenceMode?: 'off' | 'warn' | 'on';
+  childGithubMode?: 'off' | 'warn' | 'on';
   /** w11556: the same two rules for one project of this computer, over the two above: `{ "<project>": { "childGithubMode": "warn" } }`. */
   childRuleModes?: Record<string, { childFenceMode?: 'warn' | 'on'; childGithubMode?: 'warn' | 'on' }>;
   /**
@@ -1349,7 +1352,9 @@ export class Daemon {
   /** The processes running now (the pool's cached listing). */
   private readonly procs: () => Promise<{ pid: number; ppid: number; cmd: string }[]>;
   private readonly events = new EventEmitter();
-  private readonly outbox: string[] = [];
+  private outbox: string[] = [];
+  /** w11647: which transcript lines the portal has on its disk. */
+  private readonly delivery = new Delivery((n) => this.send({ type: 'mark', n }));
   /** Tool calls to the portal; the ones that set a request's wait are held across an outage (w2422, machine/portalCalls.ts). */
   private readonly calls = new PortalCalls({
     open: () => this.ws?.readyState === WebSocket.OPEN,
@@ -1901,7 +1906,10 @@ export class Daemon {
     this.quietSince ??= Date.now();
     // The pool's own look every 30 s begins no new wait.
     if (this.pool.inFlight()) return false;
-    if (this.welcomed && this.ws?.readyState === WebSocket.OPEN && !this.outbox.length && !this.ws.bufferedAmount) return true;
+    if (this.welcomed && this.ws?.readyState === WebSocket.OPEN && !this.outbox.length && !this.ws.bufferedAmount) {
+      if (!this.delivery.waiting) return true;
+      this.delivery.ask(); // w11647: its last words are not known to be there yet
+    }
     if (Date.now() - this.quietSince < LEAVE_OUTBOX_MS) return false;
     log(`shared root: this project's portal has been away for ${Math.round(LEAVE_OUTBOX_MS / 60_000)} min: it leaves with ${this.outbox.length} messages not delivered`);
     return true;
@@ -2849,7 +2857,7 @@ export class Daemon {
     log(closedTempPackModeLine(cfg.closedTempPackMode));
     const rules = childRulesLine(cfg);
     if (rules) log(rules);
-    if (isChild(cfg) && !lendsNoLogin(cfg)) this.wouldOnce('own git', "this daemon's own git and gh, and its agents' guards, use this computer's logins; childGithubMode \"on\" would leave them the project's token or none");
+    if (isChild(cfg) && !lendsNoLogin(cfg)) this.wouldOnce('childGithubMode', 'own git', "this daemon's own git and gh, and its agents' guards, use this computer's logins; childGithubMode \"on\" would leave them the project's token or none");
     log(unusedSeedModeLine(cfg.unusedSeedMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     // w11583: both files are the root's, so its own daemon's: a full-profile child's "off" would switch them for every worker here.
@@ -3662,6 +3670,7 @@ export class Daemon {
       {
         repoPath: cfg.repoPath,
         stateFile: path.join(appDirOfConfig(cfg), 'sandboxes.json'),
+        scope: scopeOf(cfg),
         settings: withStandardDiskLines(cfg.sandboxes),
         awaitConfigure: true,
         idleStopMinutes: cfg.sandboxIdleStopMinutes,
@@ -4747,6 +4756,7 @@ export class Daemon {
 
   /** w11563: whose work each game sandbox and light folder may hold (machine/sandboxWorkers.ts). */
   private readonly workersOf = new SandboxWorkers({
+    scope: () => scopeOf(this.cfg),
     places: () => [...this.pool.list().map(({ id, path }) => ({ id, path })), ...this.light.list().map(({ id, path }) => ({ id, path, light: true }))],
     // One whose requests are partly in another portal, and that runs here now, may switch and save its own sandbox.
     stranger: (id) => (this.entries.get(id)?.s.live && !this.strangers.has(id) ? undefined : this.hostStranger(id)),
@@ -6230,6 +6240,7 @@ export class Daemon {
         lastWrite: folderLastWrite,
         // A gone host's caps lines outlast its folder, in daemon.log (w5768).
         removeDir: (dir) => (keepCapsLines(dir, (line) => log(line)), removeHostDir(dir)),
+        unsent: unsentBytes,
         lingering: (l, on) => this.setLingering(l, on),
         log: (line) => log(line),
         event: (text, sandbox) => this.send({ type: 'sandbox_event', text, ...(sandbox ? { sandbox } : {}) }),
@@ -6607,6 +6618,7 @@ export class Daemon {
     };
     ws.on('open', () => {
       opened = true;
+      this.outbox = this.delivery.linkDown().concat(this.outbox);
       this.attempt = 0;
       this.dials = 0;
       this.downSince = 0;
@@ -6659,6 +6671,7 @@ export class Daemon {
       this.ws = undefined;
       this.selfUpdate.linkDown();
       this.calls.linkDown();
+      this.outbox = this.delivery.linkDown().concat(this.outbox);
       if (this.stopped) return;
       // Sleep, wake, a network change or a portal restart: try again, forever. For the first two minutes
       // every ~2 s (a portal restart takes 20-60 s), then back off to 30 s.
@@ -6742,6 +6755,7 @@ export class Daemon {
       return;
     }
     ws.ping();
+    this.delivery.ask();
   }
 
   /** The machine config report last sent (w7038), so a resend goes only when it changes. */
@@ -6947,17 +6961,30 @@ export class Daemon {
   /** Session records and transcript events are queued while disconnected, so a short outage loses nothing. */
   private out(msg: FromDaemon) {
     const data = JSON.stringify(msg);
+    this.delivery.made(data);
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.flush();
       this.ws.send(data);
+      this.delivery.wrote(data);
     } else if (msg.type !== 'delta') {
       this.outbox.push(data);
-      if (this.outbox.length > 20_000) this.outbox.splice(0, this.outbox.length - 20_000);
+      trimOutbox(this.outbox);
     }
   }
 
   private flush() {
-    while (this.outbox.length && this.ws?.readyState === WebSocket.OPEN) this.ws.send(this.outbox.shift()!);
+    const waited = this.outbox.length > 0;
+    // by index and cut once: taking each from the front of a long queue held the loop for seconds (w11647)
+    let i = 0;
+    try {
+      for (; i < this.outbox.length && this.ws?.readyState === WebSocket.OPEN; i++) {
+        this.ws.send(this.outbox[i]);
+        this.delivery.wrote(this.outbox[i]);
+      }
+    } finally {
+      if (i) this.outbox = this.outbox.slice(i);
+    }
+    if (waited) this.delivery.ask();
   }
 
   /**
@@ -8349,7 +8376,7 @@ export class Daemon {
       if (ref.publishedPlayer === true && playerAttachmentOf(ref.name)) {
         // Its cache is a folder workers write, and this daemon unpacks into it outside the fence (w11548).
         if (fencesAll(this.cfg)) throw new Error("this is a project's daemon with light agent folders only: it keeps no game players (w11548)");
-        if (isLightChild(this.cfg)) this.wouldOnce('player', 'a game player for the shared player cache: childFenceMode "on" would refuse it');
+        if (isLightChild(this.cfg)) this.wouldOnce('childFenceMode', 'player', 'a game player for the shared player cache: childFenceMode "on" would refuse it');
         if (!ATTACHMENT_ID.test(ref.id) || path.basename(ref.name) !== ref.name) throw new Error('not an attachment of this portal: its id or name is not plain');
         const root = playerCacheRoot(this.cfg.root);
         if (!root) throw new Error('this computer has no player cache (no worker root and no FF_PLAYER_CACHE): build the player here instead');
@@ -8699,6 +8726,7 @@ export class Daemon {
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
     const tempEnv = this.agentTempEnv(info.id, !!spec.sandbox);
+    void labelTempFolder(tempEnv.TMPDIR, info.id, scopeOf(this.cfg));
     const ot = this.ownTempSpec(!!spec.sandbox, tempEnv.TMPDIR ?? tempEnv.TMP, fence, spec.cwd);
     const launch: LaunchSpec = { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(ot.fence ? { fence: ot.fence } : {}), ...(ot.ownTemp ? { ownTemp: ot.ownTemp } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...tempEnv, ...ot.env, ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && (this.cfg.ffuCacheShare === 'on' || this.cfg.ffuCacheShare === 'cargo') ? { [FFU_CACHE_SHARE_VAR]: this.cfg.ffuCacheShare } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...(agyExecutable ? { [AGY_PATH_ENV]: agyExecutable } : {}), ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
     // w11548: the last look, after everything above that builds it: no run of a project's light child leaves without its fence.
@@ -8717,7 +8745,7 @@ export class Daemon {
     const rootFence = spec.sandbox ? this.rootFenceMark() : undefined;
     if (rootFence) launch.rootFence = rootFence;
     else delete launch.rootFence;
-    if (!look && !!spec.sandbox && isLightChild(this.cfg) && !fencesAll(this.cfg) && !carriesFence(launch, !!low, process.platform)) this.wouldOnce(`bare ${info.id}`, `agent ${info.id}: it starts without this computer's worker fence; childFenceMode "on" would fence it or refuse it`);
+    if (!look && !!spec.sandbox && isLightChild(this.cfg) && !fencesAll(this.cfg) && !carriesFence(launch, !!low, process.platform)) this.wouldOnce('childFenceMode', `bare ${info.id}`, `agent ${info.id}: it starts without this computer's worker fence; childFenceMode "on" would fence it or refuse it`);
     return launch;
   }
 
@@ -8812,6 +8840,7 @@ export class Daemon {
     return {
       'ffu/slot': ffuSlotRpcHandler({
         root,
+        scope: scopeOf(this.cfg),
         leaseOn: () => ffuLeaseOn(this.cfg.ffuSlotLease),
         shareOn: () => this.cfg.ffuCacheShare === 'on',
         shareCargoOn: () => this.cfg.ffuCacheShare === 'cargo',
@@ -11301,12 +11330,15 @@ export class Daemon {
     const s = new HostedSession(info, seq, {
       root: this.hostsRoot,
       out: (m) => this.out(m),
+      delivery: this.delivery,
+      replaced: () => (this.hostSessions.get(info.id) ?? s) !== s,
       events: this.events,
       handlers: () => this.handlers(info.id),
       spec: (look) => this.runSpec(info, holder.e!.spec!, look),
       prepare: () => this.prepareRun(info.id, holder.e!.spec!),
       // w6287: an adopted host's agent keeps the sharedLock environment it started on; restaged between turns when on.
       lockEnv: () => this.lockEnvFor(holder.e?.spec?.sandbox),
+      scope: scopeOf(this.cfg),
       restageMode: () => restageModeOf(this.cfg.hostRestage),
       // w8417: a night running in its checkout keeps its agent from a restage, which would end the night with it.
       longRun: () => {
@@ -11463,7 +11495,7 @@ export class Daemon {
       }
       // Never got going (no record yet): nothing it did can be lost. One whose process still runs, or a folder Windows
       // still holds, is the host watch's (w799); a failure here never keeps the other hosts from being taken back.
-      if (!h.record || !pidAlive(h.record.pid)) {
+      if ((!h.record || !pidAlive(h.record.pid)) && !unsentBytes(h.dir)) {
         try {
           fs.rmSync(h.dir, { recursive: true, force: true });
         } catch (e) {
@@ -11943,7 +11975,7 @@ export class Daemon {
     const own = this.cfg.sandboxes?.root ?? path.join(this.cfg.root, 'sandboxes');
     const kept = childPoolSettings(sent, { sandboxRoot: own }) ?? null;
     if (!fencesAll(this.cfg)) {
-      if (sent && kept && kept.root !== sent.root) this.wouldOnce('pool', `its portal named the sandbox folder ${sent.root}: childFenceMode "on" would use this project's own, ${own}`);
+      if (sent && kept && kept.root !== sent.root) this.wouldOnce('childFenceMode', 'pool', `its portal named the sandbox folder ${sent.root}: childFenceMode "on" would use this project's own, ${own}`);
       return sent;
     }
     if (sent && kept && kept.root !== sent.root) log(`its portal named the sandbox folder ${sent.root}: this project's own, ${own}, is used (w11548)`);
@@ -11990,13 +12022,13 @@ export class Daemon {
   }
 
   private leftoverWouldSay(session: string, place: { childFenced?: boolean } | undefined): void {
-    if (isLightChild(this.cfg) && !fencesAll(this.cfg) && !place?.childFenced) this.wouldOnce(`left ${session}`, `agent host ${session}: it carries no mark of the fence; a daemon started with childFenceMode "on" would end it once, and its next message would start it inside`);
+    if (isLightChild(this.cfg) && !fencesAll(this.cfg) && !place?.childFenced) this.wouldOnce('childFenceMode', `left ${session}`, `agent host ${session}: it carries no mark of the fence; a daemon started with childFenceMode "on" would end it once, and its next message would start it inside`);
   }
 
   private readonly wouldSaid = new Set<string>();
-  /** A line for the log, once per `key`: what a rule in "warn" would have done (w11548). */
-  private wouldOnce(key: string, line: string): void {
-    if (this.wouldSaid.has(key) || this.wouldSaid.size >= 2000) return;
+  /** A line for the log, once per `key`: what a rule in "warn" would have done (w11548); none for a rule in "off" (w11556). */
+  private wouldOnce(rule: 'childFenceMode' | 'childGithubMode', key: string, line: string): void {
+    if (childRuleMode(this.cfg[rule]) === 'off' || this.wouldSaid.has(key) || this.wouldSaid.size >= 2000) return;
     this.wouldSaid.add(key);
     log(`${line} (warn only, w11548)`);
   }
@@ -12005,19 +12037,19 @@ export class Daemon {
   private childWouldSay(sent: LaunchSpec, session: string): void {
     try {
       if (!lendsNoLogin(this.cfg) && !hasOwnGithub(withGhToken(sent).env))
-        this.wouldOnce(`gh ${session}`, `agent ${session}: childGithubMode "on" would leave it without a GitHub login: its project sent no token, so today it can use this computer's`);
+        this.wouldOnce('childGithubMode', `gh ${session}`, `agent ${session}: childGithubMode "on" would leave it without a GitHub login: its project sent no token, so today it can use this computer's`);
       const { root } = this.cfg;
       if (!isLightChild(this.cfg) || fencesAll(this.cfg) || !root) return;
       const sandboxRoot = this.cfg.sandboxes?.root ?? path.join(root, 'sandboxes'); // the one "on" keeps to (childPool)
       const gap = this.socketGap(true);
-      if (gap) this.wouldOnce('sockets', `childFenceMode "on" would refuse every agent here: ${gap}`);
+      if (gap) this.wouldOnce('childFenceMode', 'sockets', `childFenceMode "on" would refuse every agent here: ${gap}`);
       const r = fencedChildSpec(sent, { session, project: this.cfg.project, root, sandboxRoot, platform: process.platform });
-      if ('refuse' in r) return this.wouldOnce(`run ${session}`, `agent ${session}: childFenceMode "on" would refuse it: ${r.refuse}`);
-      if (r.movedFrom) return this.wouldOnce(`run ${session}`, `agent ${session}: it runs outside the worker fence today; childFenceMode "on" would run it inside, in ${r.spec.cwd} instead of ${r.movedFrom}, with a new conversation`);
+      if ('refuse' in r) return this.wouldOnce('childFenceMode', `run ${session}`, `agent ${session}: childFenceMode "on" would refuse it: ${r.refuse}`);
+      if (r.movedFrom) return this.wouldOnce('childFenceMode', `run ${session}`, `agent ${session}: it runs outside the worker fence today; childFenceMode "on" would run it inside, in ${r.spec.cwd} instead of ${r.movedFrom}, with a new conversation`);
       const dropped = Object.keys(sent.env ?? {}).filter((k) => !(k in (r.spec.env ?? {})));
-      if (dropped.length) this.wouldOnce(`run ${session}`, `agent ${session}: childFenceMode "on" would drop these variables its portal set: ${dropped.slice(0, 20).join(', ')}`);
+      if (dropped.length) this.wouldOnce('childFenceMode', `run ${session}`, `agent ${session}: childFenceMode "on" would drop these variables its portal set: ${dropped.slice(0, 20).join(', ')}`);
     } catch (e) {
-      this.wouldOnce('failed', `could not tell what the project rules would change: ${(e as Error).message}`);
+      this.wouldOnce('childFenceMode', 'failed', `could not tell what the project rules would change: ${(e as Error).message}`);
     }
   }
 
@@ -12098,7 +12130,7 @@ export class Daemon {
       return;
     }
     const no = isLightChild(this.cfg) ? lightChildRefusal(msg) : undefined;
-    if (no && !fencesAll(this.cfg)) this.wouldOnce(`message ${msg.type}`, `${msg.type}: childFenceMode "on" would refuse it: ${no.refuse}`);
+    if (no && !fencesAll(this.cfg)) this.wouldOnce('childFenceMode', `message ${msg.type}`, `${msg.type}: childFenceMode "on" would refuse it: ${no.refuse}`);
     else if (no) {
       log(`${msg.type}: refused: ${no.refuse}`);
       if (no.reply) this.send(no.reply as unknown as Parameters<Daemon['send']>[0]);
@@ -12390,7 +12422,11 @@ export class Daemon {
         this.writeSharedRootFacts();
         this.writeCleanupFacts();
         return;
+      case 'marked':
+        this.delivery.confirm(msg.n, msg.not);
+        return;
       case 'welcome': {
+        this.delivery.welcomed(msg.marks === true);
         this.timedSent = msg.timedSent && new Set(msg.timedSent);
         // The machine's agent cap (w536; a portal before it sent the old main-clone max_agents here).
         this.maxSessions = msg.maxSessions;

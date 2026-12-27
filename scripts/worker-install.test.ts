@@ -19,7 +19,7 @@ import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, fromOf, tailnetNameOf, withAuthorizedKey, withStrictKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
 import { healKeep } from '../shared/machineStandard.ts';
-import { applyRustBuildJobs, rustBuildJobsFlag, healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applyOwnTemp, ownTempFlag, applySandboxRootLock, sandboxRootLockFlag, applyFfuSlotsLock, ffuSlotsLockFlag, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyFfuCacheShare, ffuCacheShareFlag, applySweepModes, sweepModeFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyEditorFence, applyWorkerPrefFence, editorFenceFlag, workerPrefFenceFlag, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { projectRulesFlag, applyRustBuildJobs, rustBuildJobsFlag, healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applyOwnTemp, ownTempFlag, applySandboxRootLock, sandboxRootLockFlag, applyFfuSlotsLock, ffuSlotsLockFlag, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyFfuCacheShare, ffuCacheShareFlag, applySweepModes, sweepModeFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyEditorFence, applyWorkerPrefFence, editorFenceFlag, workerPrefFenceFlag, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -1556,6 +1556,22 @@ test('w11505: worker update --own-temp writes ownTemp to daemon.json on every OS
   assert.equal(ownTempFlag(undefined), undefined);
   for (const m of ['off', 'warn', 'on']) assert.equal(ownTempFlag(m), m);
   for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => ownTempFlag(bad), /--own-temp is off, warn or on/);
+});
+
+test('w11556: worker update --project-rules merges one project into childRuleModes on every OS and moves nothing else', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-pr-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { projectRules?: string }, platform: NodeJS.Platform) => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  const had = { ...BEAST_CONFIG, childFenceMode: 'warn', childRuleModes: { demo: { childGithubMode: 'warn' }, other: { childFenceMode: 'on' } } };
+  for (const p of ['win32', 'linux', 'darwin'] as const) {
+    assert.equal('childRuleModes' in written(BEAST_CONFIG, {}, p), false, 'no key unless asked');
+    assert.deepEqual(written(had, {}, p).childRuleModes, had.childRuleModes, 'unset carries it');
+    const next = written(had, { projectRules: 'demo:fence=on' }, p);
+    assert.deepEqual(next, { ...written(had, {}, p), childRuleModes: { demo: { childGithubMode: 'warn', childFenceMode: 'on' }, other: { childFenceMode: 'on' } } }, p);
+  }
+  assert.equal(projectRulesFlag(undefined), undefined);
+  assert.equal(projectRulesFlag('demo:github=off'), 'demo:github=off');
+  for (const bad of ['', 'demo', 'demo:fence=yes']) assert.throws(() => projectRulesFlag(bad), /--project-rules is <project>:fence=/);
 });
 
 test('w11589: worker update --sandbox-root-lock writes sandboxRootLock to daemon.json; unset carries it; anything but off, warn or on is refused', () => {

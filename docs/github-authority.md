@@ -52,6 +52,12 @@ The guard knows which tool runs the command. For the PowerShell tool a backslash
 value, as the command leaves it (`$env:TEMP = ...` earlier in the command counts). A command it is not sure how to read
 keeps its paths as written, which stays refused. `$env:GH_REPO` and `$env:GIT_*` set in the command count as they do in
 Bash, except that one literal `$env:GH_REPO = 'owner/repo'` is read as that repository.
+A Gemini worker's shell calls are all named Bash, but on Windows its shell is PowerShell, so there they are read by these
+rules too (w11676, `agyShell` in [server/agyQuery.ts](../server/agyQuery.ts)).
+
+**A folder git could not answer about stays refused, and the refusal says why** (w11676, `readRemotes`). Git that runs out
+of time (a busy computer) is asked once more with a longer limit; then the worker is told to run the same command again
+in a minute. Any other failure is quoted. Only git's own "not a git repository", or a folder that does not exist, reads as "not a git repo".
 
 **The line that enters an ffu slot is read** (w11598, [server/ffuSlotLine.ts](../server/ffuSlotLine.ts)), for Bash and the
 Monitor tool: `eval "$(ffu-slot where)"; cd "${FFU_DIR:?no ffu slot}" || exit 1; git push origin HEAD`, or the same with
@@ -95,7 +101,8 @@ an unsafe one. These forms pass. Each is judged as the shell will run it, and th
 | Work left in an FFU slot you released (`server/ffuSlotGitGuard.ts`, `machine/ffuSlotHooks`) | `git -C <slot> format-patch --stdout <base>..<sha> > <file>`; `git -C <slot> push origin <full sha>:refs/heads/rescue/ffu-slot/<name>-<session>` as the whole command (or after `cd <slot> &&`) while no session holds the slot | the push while a session holds it, any other write, `--force`, `--no-verify`, a rescue branch that already stands |
 
 **Counting refusals.** `sandboxGuard` logs `w11653 guard refusal [<kind>] session <id>`, never the command, which may hold a
-secret. Kinds: `gh-api-variable`, `pr-edit-variable`, `ffu-dir`, `process-end`, `rescue-delete`, `released-slot`,
+secret. The line reaches that computer's `daemon.log` and the portal's journal (the `junctionRm` signal,
+`SIGNAL_LINE_PREFIXES` in `server/junctionRmWarn.ts`, w11672). Kinds: `gh-api-variable`, `pr-edit-variable`, `ffu-dir`, `process-end`, `rescue-delete`, `released-slot`,
 `daemon-read`. A Mac's `ps` is refused by the fence, not the guard, so it is not counted
 ([worker-fence.md](worker-fence.md#setuid-programs-ps-top-w5397)).
 
