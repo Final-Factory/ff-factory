@@ -12,7 +12,10 @@ import { readLoadGateFile } from './loadRunners.ts';
 import { readRunnersFile, writeRunnersFile } from './benchRunners.ts';
 import { takeSweepFile } from './ffuSlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
-import type { ToDaemon } from '../server/machineProtocol.ts';
+import { Admission, startAdmissionServer, type ChildReportReply } from './childAdmission.ts';
+import { MainRunners, PASS_ON_EVERY_MS } from './mainRunners.ts';
+import { CI_READING_OLD_MS } from '../shared/ciRunnerCounts.ts';
+import type { FromDaemon, ToDaemon } from '../server/machineProtocol.ts';
 
 process.env.FF_UNITY_SLOTS = tmpDir('w11583-slots-');
 
@@ -27,6 +30,18 @@ interface Passes {
   runnerPlace: { tick(): Promise<unknown> };
   runnerStart: { tick(): Promise<unknown> };
   hookRefresh: { tick(): Promise<unknown> };
+  onMessage(m: ToDaemon): unknown;
+}
+
+/** What passes between the two daemons and a portal (w11634). */
+interface Told {
+  cfg: DaemonConfig;
+  ws?: { readyState: number; send(s: string): void };
+  loadGate: { hold(): unknown };
+  ciRunnerScale?: { tick(): Promise<unknown> };
+  children: { children: Map<string, unknown>; d: { reportReply(project: string): Omit<ChildReportReply, 'ok'> } };
+  sendCiRunners(): Promise<void>;
+  reportToParent(linked: boolean): void;
   onMessage(m: ToDaemon): unknown;
 }
 
@@ -155,4 +170,74 @@ test('daemon.ts: every CI runner manager is the main daemon\'s alone (w11583)', 
     /runnerPriorityMode\(cfg\.id, process\.platform, machineReal, /,
     /\(machineReal \? \{ signal: quietSignal\(\)/,
   ]) assert.match(src, wiring);
+});
+
+test("the project's portal is told the runners as the main daemon sees them, and its own plan and hold change nothing (w11634)", async (t) => {
+  const pc = computer(t);
+  const parent = pc.parent() as unknown as Told;
+  const child = pc.child() as unknown as Told;
+  let state = 'busy';
+  let at = '2026-12-27T03:00:00.000Z';
+  parent.ciRunnerScale = { tick: async () => ({ at, planAt: '2026-12-27T02:15:42.000Z', planWhy: 'ffu 3 of 4 (3, set)', runners: [{ name: 'ffu-pc-1', root: pc.runner, state, plan: 'on' }] }) };
+  await parent.sendCiRunners();
+
+  let profile: 'full' | 'light' = 'full';
+  parent.children.children.set('game', { rec: { project: 'game', get profile() { return profile; } } });
+  const srv = await startAdmissionServer({
+    admission: new Admission(),
+    projectOf: (token) => (token === 'tok' ? 'game' : undefined),
+    holds: () => ({ total: 4, parentUsed: 0 }),
+    reportReply: (project) => parent.children.d.reportReply(project),
+    log: () => {},
+  });
+  t.after(() => srv.close());
+  fs.mkdirSync(path.dirname(child.cfg.parentAdmission!), { recursive: true });
+  fs.writeFileSync(child.cfg.parentAdmission!, JSON.stringify({ url: srv.url, token: 'tok' }));
+  const sent: FromDaemon[] = [];
+  child.ws = { readyState: 1, send: (s) => void sent.push(JSON.parse(s) as FromDaemon) };
+  const reports = () => sent.flatMap((m) => (m.type === 'ci_runners' ? [m.report] : []));
+  const holds = () => sent.flatMap((m) => (m.type === 'runner_hold' ? [m.report] : []));
+  const told = async (n: number) => {
+    child.reportToParent(false);
+    for (let i = 0; i < 200 && reports().length < n; i++) await new Promise((r) => setTimeout(r, 10));
+  };
+
+  await told(1);
+  assert.deepEqual(reports(), [{ at, planAt: '2026-12-27T02:15:42.000Z', planWhy: 'ffu 3 of 4 (3, set)', via: 'main', runners: [{ name: 'ffu-pc-1', root: pc.runner, state: 'busy', plan: 'on' }] }]);
+  assert.deepEqual(holds(), [null]);
+
+  // the project's own old plan (runner 1 off) and hold: nothing is acted on, and nothing of them is told back
+  child.onMessage({ type: 'ci_runner_plan', plan: { on: [], off: ['ffu-pc-1'], start: [], why: 'the old plan' } });
+  child.onMessage({ type: 'runner_hold', why: "the project's own hold" });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(child.loadGate.hold(), undefined);
+  assert.equal(readLoadGateFile(pc.root)?.hold, undefined);
+  assert.deepEqual([reports().length, holds()], [1, [null]]);
+
+  state = 'running';
+  at = '2026-12-27T03:00:15.000Z';
+  await parent.sendCiRunners();
+  await told(2);
+  assert.deepEqual([reports()[1].runners[0].state, reports()[1].at], ['running', at]);
+
+  profile = 'light';
+  const reply = parent.children.d.reportReply('game');
+  assert.deepEqual(['ciRunners' in reply, 'runnerHold' in reply], [false, false], "a light project is not shown another project's runners");
+});
+
+test("a project's daemon passes a recent look on every 5 minutes, and drops the hold of a main daemon gone silent (w11634)", () => {
+  const m = new MainRunners();
+  const report = (s: number) => ({ at: new Date(s * 1000).toISOString(), runners: [] });
+  const held = { why: 'h', since: 's', stopped: ['a'], busy: [], startOnLift: [] };
+  assert.equal(m.next(0), undefined);
+  m.take({ ciRunners: report(0), runnerHold: held }, 0);
+  assert.equal(m.next(0)?.via, 'main');
+  m.take({ ciRunners: report(60), runnerHold: held }, 60_000);
+  assert.equal(m.next(60_000), undefined);
+  assert.equal(m.next(PASS_ON_EVERY_MS)?.at, report(60).at);
+  assert.equal(m.next(3 * PASS_ON_EVERY_MS), undefined, 'the same look is not sent as a new one');
+  m.relinked();
+  assert.equal(m.next(3 * PASS_ON_EVERY_MS)?.at, report(60).at);
+  assert.deepEqual(m.hold(60_000 + CI_READING_OLD_MS), held);
+  assert.equal(m.hold(60_001 + CI_READING_OLD_MS), null);
 });

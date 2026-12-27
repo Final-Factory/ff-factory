@@ -191,7 +191,7 @@ export const settingSays = (key: WorkSettingKey) => SETTING_SAYS[key];
 export const LOAD_TEST_YES_HOW = "An owner can let one request's load test onto it with their own yes, which their orchestrator records (update_work load_test_yes with their words; w11163)";
 
 /** w11267: how an owner lets one request's heavy work through, in every noNewHeavyWork refusal. */
-export const HEAVY_WORK_YES_HOW = "It waits for another computer, or for the setting's end. An owner can let one request's heavy work onto it with their own yes, which their orchestrator records (update_work heavy_work_yes with their words)";
+export const HEAVY_WORK_YES_HOW = "It waits for another computer, or for the setting's end. An owner can let one request's heavy work onto it with their own yes, which their orchestrator records (update_work heavy_work_yes with their words). Work that builds nothing needs no yes, only its mark: a disk clean-up of this computer is marked disk_cleanup (request_work or update_work with the computer's id, or start_agent disk_cleanup true), other work that needs only an agent slot decide_work seat agent and ffu_build false";
 
 /** The one refusal line for work a machine's setting bars (w8420, w8509). */
 export const workBarText = (id: string, b: WorkBar) => `${id} ${SETTING_SAYS[b.key]} (${b.key}: ${b.why}), and this is ${b.what}: ${SETTING_ALLOWS[b.key]}${b.key === 'noLoadTests' ? `. ${LOAD_TEST_YES_HOW}` : b.key === 'noNewHeavyWork' ? `. ${HEAVY_WORK_YES_HOW}` : ''}`;

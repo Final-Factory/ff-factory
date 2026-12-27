@@ -319,7 +319,8 @@ export interface CellInternalDeps {
    * highest request number this portal used below its own, when the hub sent it its numbers.
    */
   applySettings(s: CellSettings): number | undefined;
-  readJson(req: http.IncomingMessage): Promise<unknown>;
+  /** maxBytes: for the one route whose body is a whole test run; the rest are small. */
+  readJson(req: http.IncomingMessage, maxBytes?: number): Promise<unknown>;
   send(res: http.ServerResponse, status: number, body: unknown): void;
   log?: (line: string) => void;
   /** w8913 S3: POST /internal/machine-credential, issue or revoke a machine's credential (server/cellMachines.ts). */
@@ -375,6 +376,8 @@ export interface CellInternalDeps {
   ledger?: (body: unknown) => { status: number; body: unknown };
   /** w11630 (server/testHistoryCell.ts): POST /internal/test-history, a test_history query of the hub's, answered from this cell's history. */
   testHistory?: (body: unknown) => Promise<{ status: number; body: unknown }>;
+  /** w11632 (server/testHistoryLocal.ts): POST /internal/test-history-run, a worker's local test run that reached the hub, recorded here. */
+  testHistoryRun?: { maxBytes: number; answer: (body: unknown) => Promise<{ status: number; body: unknown }> };
 }
 
 /** The answer to an /internal call this cell's code does not have; the hub tells an older cell by it (CellProxy.triggerCellUpdate, w10938). */
@@ -478,6 +481,10 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   }
   if (pathname === '/internal/test-history' && req.method === 'POST' && d.testHistory) {
     const r = await d.testHistory(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/test-history-run' && req.method === 'POST' && d.testHistoryRun) {
+    const r = await d.testHistoryRun.answer(await d.readJson(req, d.testHistoryRun.maxBytes));
     return d.send(res, r.status, r.body);
   }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {

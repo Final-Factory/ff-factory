@@ -87,6 +87,25 @@ is the sandbox; a link is not followed), then each sandbox's `Library/FFTestHist
 looks in all of them. The recorder side (it prefers `FF_TEST_HISTORY_DIR`) is a separate game repo change; until it lands,
 the recorder keeps writing the top folder, which the daemon still reads.
 
+### Local runs after the split (w11632)
+
+Since H4 a machine runs two daemons on one worker root: the hub's, and its full-profile child, the Final Factory cell's. Both
+read the same spool, so each run went to whichever looked first. The hub's got no request, as Final Factory's workers are the
+cell's. Now:
+
+- **The cell's daemon sends them.** The hub's daemon leaves the spool alone while a full-profile child runs
+  (`testHistoryTick`, `machine/daemon.ts`).
+- **What still reaches the hub goes on to the cell** (an older daemon, a machine without the cell's daemon): the signed
+  `POST /internal/test-history-run` (`server/testHistoryLocal.ts`), also for a run's start. The cell tags and stores it.
+- **A run that cannot be stored now gets no answer.** The daemon deletes a file on any answer, `ok: false` included, and sends
+  it again after 30 minutes without one. So `ok: false` is only for a record nothing can read; a cell that is down or older,
+  or a failed write, is answered with silence and a line in the portal's log.
+- **The hub's runs from between the split and this change move once.** A minute after its start the hub sends them (tried
+  again every 10 minutes) and then sets `local_runs_moved` in its `meta`. A run is added once per key. Before the first one the
+  cell copies its database to `test-history.db.before-w11632`; without room for that copy nothing is written. The copy is
+  removed at the cell's first start after two weeks. A moved run is tagged by its session, or by who was in the sandbox as it
+  started, else it stays `none`.
+
 ## FFU's tests (w7904)
 
 **Names.** An FFU test is named `<package>/<target>::<module path>::<test>`, for example
@@ -302,9 +321,8 @@ only; `set_label` is its one write.
 | `{query: "sql", sql: "SELECT ..."}` | one read-only SELECT (or WITH), at most 200 rows, stopped after 10 s |
 
 **On a portal-only hub (H4) every query and write goes to the Final Factory cell** (w11630, `server/testHistoryCell.ts`):
-CI's runs are recorded there, and the hub's own `test-history.db` stopped at the split. Some workers' local runs still reach
-only the hub, so `local_runs` adds the hub's list under the cell's, and the other queries that count local runs end with a
-note. A cell that is down or older than w11630 is an error, never an old answer.
+CI's runs and workers' local runs are recorded there, and the hub's own `test-history.db` stopped at the split. A cell that is
+down or older than w11630 is an error, never an old answer. [How local runs get there](#local-runs-after-the-split-w11632).
 
 `sources` limits any query to some sources (`["pr-gate", "master-batch"]`), and `days` sets the window (30).
 

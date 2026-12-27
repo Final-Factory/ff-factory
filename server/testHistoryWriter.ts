@@ -12,6 +12,7 @@ const h = new TestHistory({ dataDir: '', file: (workerData as { file: string }).
 function work(m: WriterAsk): unknown {
   if (m.op === 'addRun') return h.addRun(m.run, m.tests);
   if (m.op === 'prune') return h.prune(m.keepDays);
+  if (m.op === 'backupOnce') return h.backupOnce(m.to, m.mark);
   if (m.op === 'dedupeCiFiles') return h.dedupeCiFiles();
   if (m.op === 'addCiRuns') return h.addCiRuns(m.runs);
   if (m.op === 'relabelRechecks') return h.relabelRechecks(m.repo, m.after, m.limit);
