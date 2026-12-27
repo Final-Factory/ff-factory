@@ -973,6 +973,11 @@ the page used to show a login form for it, a second sign-in that could not work.
     `gone` those whose own record no longer gives them the machine. A child of a project in `gone` stops. A child in
     neither list goes on (w11567), so a list cut short, or a hub that lost its records, ends no project's workers; the daemon
     logs it. A daemon from before w11567 stops every child not listed.
+  - **Whose a thing is** (w11567, `machine/scopeLabel.ts`): what a daemon makes carries its scope, `hub` or the project's id, as in
+    `FF_DAEMON_SCOPE`. It is `scope` in an agent host's `place.json`, in each sandbox of `sandboxes.json` and in a worker's note in
+    `.ff-workers`; `label` (with the session it is for) on an ffu slot in `slots.json`; and `.ff-owner.json` in a worker's temp
+    folder. Nothing acts on it yet. No label means "not known", never the hub's: older code writes none and drops the one in a
+    note it rewrites, and what is not known is kept. A worker can write the last two, so they are a hint, never a permission.
 - **The parent:** `machine/childDaemons.ts`. It writes `<parent of root>/ff-<id>/daemon/daemon.json` (`childConfig`) and
   the credential, in a secrets folder locked to the owner (icacls on Windows, 0700 elsewhere). It keeps
   `daemon/children.json` (no tokens), and it starts `node <its app folder>/machine/daemon.ts <that config>`. The child's
