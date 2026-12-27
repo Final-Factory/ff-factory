@@ -131,7 +131,7 @@ import { junctionRmSignalLine } from './junctionRmWarn.ts';
 import { WORKER_READ_RULES_TOOL, workerRuleText } from './workerRules.ts';
 import { activityLine, describeBusy, Waker } from './wake.ts';
 import { TIMER_LIMITS, Timers, findOverlapsFor, findTimerOverlaps, scheduleText, type TimerView } from './timers.ts';
-import { EVEN_MARGIN, holdOf, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
+import { EVEN_MARGIN, holdOf, RAM_BUSY_PCT, agentBusyReasons, benchText, buildOf, busyReasons, capacityLines, classRank, forFirstFfu, forFfu, forPriority, forWork, hasRoom, hasRoomFor, exceptOf, holdReason, liveOf, loadText, lowestPriority, minOf, pairCanFinish, pairNoPlacement, pickComputer, pickFreeGameSandbox, fitOf, legacyFit, placeId, pinnedWork, placementHint, reservedReason, roomEnough, roomForWork, roomNow, timedFacts, timedKindOf, timedPinRefusal, voiceVram, type Computer, type FirstKind, type NeedKind, type PlacementPrefs, type RoomNow, type TimedKind } from './placement.ts';
 import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } from './machinePause.ts';
 import { drainOf, newDrain, heldOver, scopeOf, drainHold, drainHolds, drainWouldHold, EXCEPT_MAX, exceptProblem, holdReadback, isWorkerId, type HeldWorker, sameExcept } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
@@ -8219,6 +8219,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     };
   }
 
+  /** w11648: a computer with steadyFfu starts no new FFU build while its memory pressure is not normal, whatever else it lets through. */
+  private ffuPressed(machineId: string): string | undefined {
+    if (!this.store.machines.get(machineId.toLowerCase())?.steadyFfu) return undefined;
+    const p = this.machines.statsOf(machineId)?.memPressure;
+    return p === 'warn' || p === 'critical' ? `memory pressure ${p}: no new FFU build starts there until it eases (w11648)` : undefined;
+  }
+
   /**
    * w11318: unified FFU build-slot admission check shared by automatic start (assessAutoDispatchNow),
    * dispatcher start_agent (startAgentHeld), and post-await re-checks. Returns a refusal reason if
@@ -8239,8 +8246,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!excludeFfuStart) return p?.ffuSlotsFull;
     const st = this.machines.statsOf(machineId);
     const dr = this.machines.diskRoom(machineId);
-    const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB);
+    const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB, dr?.floorGB);
     if (cs) return cs;
+    const pressed = this.ffuPressed(machineId);
+    if (pressed) return pressed;
     const awaitingFfu = !st?.ffuSlots && this.machines.isOnline(machineId) && this.machines.expectsFfuSlots(machineId);
     const placed = Math.max(0, (p?.ffuPlaced ?? 0) - (this.ffuStarting.get(excludeFfuStart) === mid ? 1 : 0));
     return ffuSlotsFullOf(st?.ffuSlots, placed, dr?.freeBytes, dr?.warnGB, awaitingFfu);
@@ -8861,8 +8870,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w10073: check agent room (light folders) for agent-only workers instead of requiring a free Unity game sandbox,
     // and refuse moving FFU workers onto machines with full ffu slots or under FFU disk admission.
     const moveKind: NeedKind = reqs.length > 0 && reqs.every((w) => needsOf(w) === 'agent') ? 'agent' : 'game';
-    if (!hasRoomFor(place, moveKind)) {
-      const whyBusy = moveKind === 'game' ? busyReasons(place) : agentBusyReasons(place);
+    const seen = moveKind === 'agent' && reqs.every((w) => isFfuCargoWork(w)) ? forFirstFfu(place) : place; // w11648
+    if (!hasRoomFor(seen, moveKind)) {
+      const whyBusy = moveKind === 'game' ? busyReasons(place) : agentBusyReasons(seen);
       throw new Error(`${target} has no room for ${moveKind} work now (${whyBusy.join('; ')}): ${sessionId} stays on ${from}. Move it when list_sandboxes shows room there.`);
     }
     const ffuMove = reqs.some((w) => isFfuCargoWork(w) && !w.pair);
@@ -10924,17 +10934,21 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         // a drive under 40 GB (FFU_NEW_SLOT_MIN_FREE_GB) also cannot create a new ffu slot beyond those already made.
         ...(() => {
           const dr = this.machines.diskRoom(m.id);
-          const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB);
+          const cs = cargoShortOf(dr?.freeBytes, dr?.warnGB, dr?.floorGB);
+          const pressed = this.ffuPressed(m.id);
           // w11318: after a daemon that reports ffuSlots links, unknown slots count as held until its first report arrives.
           const awaitingFfu = !st?.ffuSlots && this.machines.isOnline(m.id) && this.machines.expectsFfuSlots(m.id);
-          const full = ffuSlotsFullOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB, awaitingFfu);
+          const full = pressed ?? ffuSlotsFullOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB, awaitingFfu);
           if (full && isStartedBuildsWhy(full)) this.machines.ffuDiskHeld?.(m.id, `${full}${ffuNext.length ? `; no slot yet: ${ffuNext.join(', ')}` : ''}`);
-          const free = ffuSlotFreeOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB);
+          const free = !pressed && ffuSlotFreeOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB, dr?.floorGB);
+          // w11648: only with pressure read as normal: unknown waives nothing
+          const first = !!m.steadyFfu && free && !cs && !ffuPlaced && st?.memPressure === 'normal' && !st.ffuSlots?.slots.some((s) => s.holder);
           const slotsFree = st?.ffuSlots ? Math.max(0, ffuSlotsToTake(st.ffuSlots, dr?.freeBytes) - ffuPlaced) : awaitingFfu ? 0 : undefined;
           return {
             ...(cs ? { cargoShort: cs } : {}),
             ...(full ? { ffuSlotsFull: full } : {}),
             ...(free ? { ffuSlotFree: true } : {}),
+            ...(first ? { firstFfuBuild: true as const } : {}),
             ...(ffuPlaced ? { ffuPlaced } : {}),
             ...(st?.ffuSlots ? { ffuSlotsFree: slotsFree, ffuSlotsMax: st.ffuSlots.max } : awaitingFfu ? { ffuSlotsFree: 0 } : {}),
           };
@@ -12408,7 +12422,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const lights = lightFolders(m.sandboxes);
     const lightPart = lights.length || this.machines.offersLight(m.id) ? `; light agent folders (w5924): ${this.lightUse(lights, this.machines.offersLight(m.id))}` : '';
     const sandboxes = pool
-      ? `  sandboxes: ${sandboxUseText(sbs.filter((s) => !this.free(s, m.id)).length, pool.maxSandboxes, sbs.length)}${lightPart} in ${pool.root} (${pool.maxUnity} editors at once; disk guard ${pool.diskWarnGB}/${pool.diskCriticalGB} GB${pool.librarySeed ? `; Library seed ${pool.librarySeed}${pool.librarySeedCopy === 'clone' ? ' (block clone)' : ''}` : ''}${pool.belowNormal ? '; editors below normal priority' : ''}${pool.playerMaxFps ? `; timed legs' players capped at ${pool.playerMaxFps} fps (w7026)` : ''}${pool.playerRefusedArgs?.length ? `; players never started with ${pool.playerRefusedArgs.join(' ')} (w7026)` : ''}${pool.slotRepos ? `; slot repos (${pool.slotRepos})` : ''}${pool.commitCheck === 'off' ? '; commit check off' : ''}): ${sbs.map((s) => s.id).join(', ') || 'none yet'} (list_sandboxes for details)`
+      ? `  sandboxes: ${sandboxUseText(sbs.filter((s) => !this.free(s, m.id)).length, pool.maxSandboxes, sbs.length)}${lightPart} in ${pool.root} (${pool.maxUnity} editors at once; disk guard ${pool.diskWarnGB}/${pool.diskCriticalGB} GB${pool.librarySeed ? `; Library seed ${pool.librarySeed}${pool.librarySeedCopy === 'clone' ? ' (block clone)' : ''}` : ''}${pool.belowNormal ? '; editors below normal priority' : ''}${pool.steadyFfu ? '; keeps one FFU build going (steady_ffu, w11648)' : ''}${pool.playerMaxFps ? `; timed legs' players capped at ${pool.playerMaxFps} fps (w7026)` : ''}${pool.playerRefusedArgs?.length ? `; players never started with ${pool.playerRefusedArgs.join(' ')} (w7026)` : ''}${pool.slotRepos ? `; slot repos (${pool.slotRepos})` : ''}${pool.commitCheck === 'off' ? '; commit check off' : ''}): ${sbs.map((s) => s.id).join(', ') || 'none yet'} (list_sandboxes for details)`
       : '  sandboxes: none (no sandbox_root)';
     // Its standing agents here; a sandbox's are under list_sandboxes.
     const standing = m.sessionIds.filter((id) => this.store.sessions.get(id)?.kind === 'standing');
@@ -12672,6 +12686,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           library_seed_copy: z.enum(['robocopy', 'clone']).optional().describe('How a Windows machine copies the seed: "clone" block-clones on a ReFS Dev Drive (seed and sandboxes on one volume), "robocopy" copies. Omitted: kept.'),
           slot_repos: z.enum(['new', 'all', 'off']).optional().describe('w5614: its NEW sandboxes are their own git repos borrowing the objects of the main clone (objects/info/alternates) instead of worktrees of it, so a commit of a worker writes nothing into the clone (docs/machines.md "Slot repos"). "new": new sandboxes only; "all": also each free, idle worktree sandbox, converted one at a time with its files untouched; "off": worktrees again for new ones (slot repos stay). Omitted: kept.'),
           commit_check: z.enum(['warn', 'off']).optional().describe("w6411: its daemon's commit-charge check on Windows, before an editor start or a unity-slot grant (room in RAM plus page file for an editor, a reserve and each running CI job). \"warn\" (the default): it logs what it would refuse and refuses nothing; \"off\": no check. Takes effect at the portal's next welcome, with nobody at the machine. Omitted: kept."),
+          steady_ffu: z.boolean().optional().describe('w11648: keep one FFU build and its agent going on this computer (docs/ffu-sandboxes.md, "A computer that always builds"): a running project keeps its reserved agent place, the first FFU build starts whatever the CPU reads (never under memory pressure), a warm build slot is judged by what a build there was measured to write, and a worker asleep in the disk line holds nobody back. Off by default. Set it on every portal that uses the computer. Omitted: kept.'),
           unity_below_normal: z.boolean().optional().describe('Start its sandbox editors at below-normal priority. Off is the standard on every computer (w10397): worker builds run at Normal. Omitted: kept.'),
           player_max_fps: z.number().int().min(0).max(1000).optional().describe("w7026: cap, in frames per second (30 to 1000), on the frame rate of every game player this computer's daemon starts for a timed run's legs (timed_run), appended as -ffFeelFps after the variant's own arguments (a variant asking for less keeps it); the legs say so in launch.txt and the run's summary. Set it where uncapped legs overheat the computer or power it off (w7026: LothLaptop). 0 clears it (no cap). Omitted: kept. An older daemon ignores it."),
           player_refused_args: z.array(z.string().max(64)).max(16).optional().describe('w7026: game launch flags this computer must never start a player with (each starts with "-", up to 64 characters, up to 16), e.g. ["-force-device-index"] where a leg on the integrated GPU powers the computer off (LothLaptop). The portal refuses a timed run whose variant holds one (case-insensitive, the flag token as given) and places no run there; its daemon refuses the leg too. [] clears it. Omitted: kept. An older daemon ignores it.'),
@@ -12749,6 +12764,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             librarySeed: a.library_seed === '' ? '' : a.library_seed === undefined ? undefined : machineDir(a.library_seed, 'library_seed'),
             librarySeedCopy: a.library_seed_copy,
             unityBelowNormal: a.unity_below_normal,
+            steadyFfu: a.steady_ffu,
             playerMaxFps: a.player_max_fps,
             playerRefusedArgs: a.player_refused_args,
             slotRepos: a.slot_repos,
@@ -14155,7 +14171,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     // on the clock the WRONG flag reads (Orchestrators.now).
     const now = this.orchestrators?.now().getTime() ?? Date.now();
     // w6876: and a held computer whose hold lets some request through: room for that request, so its room stands (roomStood).
-    const keys = new Set([...r.game.map((id) => `game:${id}`), ...r.agent.map((id) => `agent:${id}`), ...(r.reserved ?? []).flatMap((x) => x.for.map((k) => `${k}:${x.id}`)), ...r.held.filter((h) => h.except?.length).flatMap((h) => h.for.map((k) => `${k}:${h.id}`))]);
+    const keys = new Set([...r.game.map((id) => `game:${id}`), ...[...r.agent, ...(r.ffuAgent ?? [])].map((id) => `agent:${id}`), ...(r.reserved ?? []).flatMap((x) => x.for.map((k) => `${k}:${x.id}`)), ...r.held.filter((h) => h.except?.length).flatMap((h) => h.for.map((k) => `${k}:${h.id}`))]);
     // w10898: and since when it has had an ffu build slot to take (legHoldProblem's lapse).
     for (const [id, f] of Object.entries(r.fit ?? {})) if (f.ffuSlotFree) keys.add(`ffu:${id}`);
     for (const k of [...this.roomSeen.keys()]) if (!keys.has(k)) this.roomSeen.delete(k);
@@ -14916,7 +14932,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     const ffuCargo = !!w && isFfuCargoWork({ ...w, needs }, a.prompt);
     const cargoOn = role === 'dispatcher' && ffuCargo && !a.disk_cleanup ? (lightOn ?? this.newWorkOn(a.sandbox, a.machine)) : undefined;
     const cargoDisk = cargoOn ? this.machines.diskRoom(cargoOn) : undefined;
-    const cargoNo = cargoDisk ? cargoShortOf(cargoDisk.freeBytes, cargoDisk.warnGB) : undefined;
+    const cargoNo = cargoDisk ? cargoShortOf(cargoDisk.freeBytes, cargoDisk.warnGB, cargoDisk.floorGB) : undefined;
     if (cargoNo) this.machines.diskRefused(w!.id, cargoOn!, cargoNo);
     if (cargoNo) throw new Error(`${w!.id} is FFU (Rust) work and ${cargoOn}: ${cargoNo}. Leave it Queued: it starts there, or on a computer with room, once the clean-up frees the drive.`);
     // w11131: seats are counted at once, so of several starts in a row the one past the agent limit is refused here, not held.

@@ -562,14 +562,26 @@ export function saysNoFfuBuild(...texts: (string | undefined)[]): boolean {
 /** The free space (GB) a drive needs before a new FFU worker is placed there: one build (ffuBuildGB) on top of the pool's warn line (w3396, w10073). */
 export const cargoFloorGB = (warnGB?: number, buildGB?: number): number => (warnGB !== undefined ? Math.max(CARGO_MIN_FREE_GB, warnGB + ffuBuildGB(buildGB)) : CARGO_MIN_FREE_GB);
 
+/**
+ * w11648: the free space (GB) a new FFU worker needs on a computer with `steadyFfu`, in place of cargoFloorGB's 30: its warning line
+ * and what a take there is charged on another branch (machine/ffuSlotAdmission.ts admissionNeedGB) in the fullest of its free warm slots, else a cold build.
+ */
+export function steadyFloorGB(warnGB: number, r?: FfuSlotsReport): number {
+  const warm = Math.max(0, ...(r?.slots ?? []).filter((s) => s.free).map((s) => (s.targetBytes ?? 0) / 1024 ** 3));
+  const cold = ffuBuildGB(r?.buildGB);
+  return Math.ceil(warnGB + (warm < FFU_WARM_TARGET_GB ? cold : Math.max(r?.warmGB ?? 10, FFU_COLD_BUILD_GB - warm)));
+}
+/** A target under this is cold (machine/ffuSlotAdmission.ts FFU_WARM_TARGET_MIN_GB; w11648SteadyFfu.test.ts holds them equal). */
+export const FFU_WARM_TARGET_GB = 3.5;
+
 /** Whether a computer was ruled out by cargoShortOf, that is for disk space alone (w10337): unfitWhy puts the computer's id before it. */
 export const isCargoShortWhy = (why: string): boolean => /\bits sandbox drive has [\d.]+ GB free, under the \d+ GB a new FFU \(cargo\) worker needs\b/.test(why);
 
 /** The cargoShort reason for a drive with `freeBytes` free (w3396/w10073), or undefined when it has room. */
-export function cargoShortOf(freeBytes: number | undefined, warnGB?: number): string | undefined {
+export function cargoShortOf(freeBytes: number | undefined, warnGB?: number, floorGB?: number): string | undefined {
   if (freeBytes === undefined) return undefined;
   // w10073: count FFU disk admission (warnGB + 14 GB) so machines whose ffu-slot take would refuse on disk admission stay Queued.
-  const minGB = cargoFloorGB(warnGB);
+  const minGB = floorGB ?? cargoFloorGB(warnGB);
   if (freeBytes >= minGB * 1024 ** 3) return undefined;
   return `its sandbox drive has ${(freeBytes / 1024 ** 3).toFixed(1)} GB free, under the ${minGB} GB a new FFU (cargo) worker needs (w3396; work that builds no FFU checkout: decide_work ffu_build false)`;
 }
@@ -684,8 +696,8 @@ export const ffuPlacedSince = (r: FfuSlotsReport | undefined, workers: readonly 
  * disk floor a new FFU worker needs (cargoShortOf), as start_agent refuses it: m3's free slot woke the dispatcher for FFU work
  * that start_agent then refused for the disk.
  */
-export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number, warnGB?: number): boolean =>
-  !!r && !cargoShortOf(freeBytes, warnGB) && !ffuSlotsFullOf(r, placed, freeBytes, warnGB);
+export const ffuSlotFreeOf = (r: FfuSlotsReport | undefined, placed = 0, freeBytes?: number, warnGB?: number, floorGB?: number): boolean =>
+  !!r && !cargoShortOf(freeBytes, warnGB, floorGB) && !ffuSlotsFullOf(r, placed, freeBytes, warnGB);
 
 /**
  * w10898: how many of `legs` FFU legs waiting for a computer could start there now: no more than its ffu build slots to take,

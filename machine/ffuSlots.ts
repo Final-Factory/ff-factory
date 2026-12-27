@@ -1412,6 +1412,7 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
     setAside: reservedFor(d, st).map((w) => ({ session: w.session, at: new Date(grantedAt(d.facts, w.session)).toISOString() })),
     ...(pending ? { pendingGB: Math.round(pending * 10) / 10 } : {}),
     ...(measured > FFU_COLD_BUILD_GB ? { buildGB: measured } : {}),
+    ...(measured && d.facts?.steadyFfu ? { warmGB: measured } : {}), // w11648
     ...(released.length ? { released } : {}),
     ...(unpushed.length ? { unpushedRescues: unpushed.map((r) => ({ branch: r.branch, holder: r.holder, slot: r.slot, at: r.at, due: rescueDue(d, r), ...(r.refused ? { refused: true as const } : {}), ...(r.pushError ? { error: r.pushError } : {}) })) } : {}),
     ...(line.length ? { waiters: line.map((w) => ({ session: w.session, since: w.since, seen: w.seen, ...(w.branch ? { branch: w.branch } : {}), ...(w.disk ? { disk: true } : {}) })) } : {}),
@@ -2533,9 +2534,9 @@ function judgeHandOver(d: FfuSlotDeps, st: FfuSlotState, o: { slot?: FfuSlot; br
   const ownBranch = !!s && !!o.branch && s.branch === o.branch;
   const target = s ? o.size(s) : { gb: 0, whole: true };
   // No need (a warm slot of the own branch): the other holders' targets are not walked.
-  const needs = !s || admissionNeedGB({ targetGB: target.gb, ownBranch, measuredGB: o.measuredGB }) > 0;
+  const needs = !s || admissionNeedGB({ targetGB: target.gb, ownBranch, measuredGB: o.measuredGB, steady: d.facts?.steadyFfu }) > 0;
   const others = !needs ? [] : buildsPending(d, st, o.size, s);
-  return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target, ownBranch, freeGB: o.freeGB, others, warnGB: d.facts?.warnFreeGB, measuredGB: o.measuredGB });
+  return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target, ownBranch, freeGB: o.freeGB, others, warnGB: d.facts?.warnFreeGB, measuredGB: o.measuredGB, steady: d.facts?.steadyFfu });
 }
 
 /**
@@ -2971,6 +2972,8 @@ function limitContended(d: FfuSlotDeps, st: FfuSlotState, c: SlotJudging, verdic
 /**
  * w11473: the workers a slot is set aside for now (resumed for one, not taken yet), in the line's order. One the line on file has
  * lost counts too: the portal's word is the reservation. One refused for disk since holds none back: it waits for room, not a slot.
+ * w11648 (the pool's steadyFfu): one refused for disk before the portal resumed it is resumed for that room, so the slot is its
+ * until it asks again or the grant ends.
  */
 function reservedFor(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
   const now = d.now();
@@ -2979,7 +2982,8 @@ function reservedFor(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
   for (const [session, x] of Object.entries(d.facts?.setAside ?? {})) if (!word.has(session)) word.set(session, x.since); // w11593: the other portal's
   const lost = [...word].flatMap(([session, since]) => (known.has(session) ? [] : [{ session, since, seen: since }]));
   const all = lost.length ? { ...st, waiters: [...(st.waiters ?? []), ...lost] } : st;
-  return lineOf(d, all).filter((w) => !w.disk && !barredNow(d).has(w.session) && grantedSlot(d.facts, st, w.session, now));
+  const refusedSince = (w: FfuWaiter) => !!w.disk && (!d.facts?.steadyFfu || (Date.parse(w.seen) || 0) >= grantedAt(d.facts, w.session));
+  return lineOf(d, all).filter((w) => !refusedSince(w) && !barredNow(d).has(w.session) && grantedSlot(d.facts, st, w.session, now));
 }
 
 const setAsideText = (d: FfuSlotDeps, w: FfuWaiter): string => `set aside for ${w.session} until ${new Date(grantEnds(d.facts, w.session)).toISOString().slice(11, 16)} UTC (resumed to take it)`;
@@ -3024,12 +3028,15 @@ export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState, disk = false): Ff
     const rest = me < 0 ? line.filter((w) => rank(w.session) >= mine) : line.slice(0, me);
     return [...reserved, ...rest.filter((w) => w.session !== d.session && !w.disk && !granted(w.session) && asksNow(d, w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER)];
   }
+  // w11648: on a computer with steadyFfu a sleeper holds the room from nobody, not for 3 minutes either: the portal resumes it when there is room
+  // (server/ffuSlotWait.ts slotTurn), and its place in line stays. On m3 (2026-12-27 05:14Z) one held 15 GB from a 10 GB build.
+  const passSleepers = resumed || !!d.facts?.steadyFfu;
   const firstAsleep = line.findIndex(asleep);
   const behindSleeper = (w: FfuWaiter) => resumed && firstAsleep >= 0 && line.indexOf(w) > firstAsleep && !granted(w.session) && rank(w.session) <= mine;
   // One at its own cap (FFU_SLOTS_PER_WORKER) could take none of them, so it holds none back.
   // w8597 (review): one not in line yet goes in by its priority, so only the waiters of a priority at least its own are ahead
   return (me < 0 ? line.filter((w) => rank(w.session) >= mine) : line.slice(0, me)).filter(
-    (w) => w.session !== d.session && !!w.disk && asksNow(d, w) && !(resumed && asleep(w)) && !behindSleeper(w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER,
+    (w) => w.session !== d.session && !!w.disk && asksNow(d, w) && !(passSleepers && asleep(w)) && !behindSleeper(w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER,
   );
 }
 

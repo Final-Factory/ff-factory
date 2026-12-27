@@ -12,6 +12,9 @@ import http from 'node:http';
  *
  * A reserve is a floor only while its project has work waiting (a refused start in the last WAITING_MS): the last free
  * slots go to a project under its reserve with a start waiting. Nothing running is stopped.
+ *
+ * w11648: on a computer with `steadyFfu` the reserve of each running child is a floor at all times. A project's portal reads the
+ * computer as full and sends no start, so no refusal ever said that it had work waiting, and the last place went to others.
  */
 export const ADMISSION = {
   /** A start admitted but not yet in its child's census holds its slot this long. */
@@ -50,6 +53,8 @@ export interface MachineHolds {
   total: number;
   /** The parent's own agents mid-turn (Final Factory's). */
   parentUsed: number;
+  /** w11648: the computer's memory pressure when it is not normal: no start takes a place kept at all times then. */
+  pressure?: 'warn' | 'critical';
 }
 
 interface ProjectState extends ProjectShare {
@@ -64,6 +69,18 @@ interface ProjectState extends ProjectShare {
 /** The parent's admission over its children (pure: no clock or I/O of its own). Exported for tests. */
 export class Admission {
   private readonly projects = new Map<string, ProjectState>();
+  /** w11648: whether this project's reserve is kept at all times (steadyFfu, and its child runs). */
+  private readonly steady: (project: string) => boolean;
+
+  constructor(steady: (project: string) => boolean = () => false) {
+    this.steady = steady;
+  }
+
+  /** w11648: the places kept now for a project whose reserve holds at all times, over what it uses. */
+  kept(project: string, now: number): number {
+    const p = this.projects.get(project);
+    return p && this.steady(project) ? Math.max(0, p.reserve - this.usedOf(p, now).size) : 0;
+  }
 
   /** Take on a project's share, or change it (its census kept). */
   set(project: string, share: ProjectShare): void {
@@ -106,11 +123,11 @@ export class Admission {
     return new Set([...p.counted, ...p.pending.keys()]);
   }
 
-  /** The slots the reserves of projects with work waiting still claim, leaving out `except`. */
+  /** The slots the reserves of projects with work waiting (w11648: or kept at all times) still claim, leaving out `except`. */
   private owed(now: number, except?: string): number {
     let n = 0;
     for (const [id, p] of this.projects) {
-      if (id === except || p.refusedAt === undefined || now - p.refusedAt > ADMISSION.WAITING_MS) continue;
+      if (id === except || (!this.steady(id) && (p.refusedAt === undefined || now - p.refusedAt > ADMISSION.WAITING_MS))) continue;
       n += Math.max(0, p.reserve - this.usedOf(p, now).size);
     }
     return n;
@@ -147,6 +164,8 @@ export class Admission {
     if (mine.size >= p.reserve) {
       const owed = this.owed(now, project);
       if (free <= owed) return `already ${all} agents mid-turn on this machine; its last ${free} free slot(s) are held for other projects under their reserve ${ADMISSION_TAG}`;
+    } else if (holds.pressure && this.steady(project)) {
+      return `this machine's memory pressure is ${holds.pressure}: its kept place takes no start until that eases (w11648) ${ADMISSION_TAG}`;
     }
     return undefined;
   }

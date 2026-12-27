@@ -2315,6 +2315,7 @@ export class Daemon {
         nodeArgs: hostNodeArgs(),
         version: readVersion(),
         holds: () => this.machineHolds(),
+        steady: () => !!this.currentPool()?.steadyFfu,
         locks: () => ({ sharedLock: this.sharedLock, storeLock: this.storeLock.locked ? 'on' : 'off' }),
         reportReply: (project) => ({
           paused: this.pause.current(),
@@ -5385,6 +5386,7 @@ export class Daemon {
       ...(this.pool.isSettled && this.currentPool()?.diskCriticalGB !== undefined ? { criticalFreeGB: this.currentPool()!.diskCriticalGB } : {}),
       // w8726: the pool's warning line; an ffu-slot take keeps a cold build from taking free disk below it (ffuSlotAdmission.ts).
       ...(this.pool.isSettled && this.currentPool()?.diskWarnGB !== undefined ? { warnFreeGB: this.currentPool()!.diskWarnGB } : {}),
+      ...(this.pool.isSettled && this.currentPool()?.steadyFfu && !this.memPressed() ? { steadyFfu: true } : {}), // w11648: the usual rules under memory pressure
       ...(this.timed ? { timedRuns: this.timed.active() } : {}),
       // w5280: the pool's Library seed, whose stale cache entries ff-leftovers lists (cleanupFolders.ts judgeSeedLibraryPath).
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
@@ -7255,6 +7257,12 @@ export class Daemon {
     if (was === count) return;
     log(`ffu slots: this computer's count is ${count} now (was ${was}; machine_settings ffuBuildSlots, w10899)`);
     this.ffuReportAt = 0;
+  }
+
+  /** w11648: this computer's memory pressure as last read (a Mac says it), when it is not normal. */
+  private memPressed(): 'warn' | 'critical' | undefined {
+    const p = this.lastStats?.stats.memPressure;
+    return p === 'warn' || p === 'critical' ? p : undefined;
   }
 
   /** RAM in use, %: the last stats (a Mac's counts file cache as free), else Windows' own numbers; undefined: unknown. */
@@ -11495,7 +11503,8 @@ export class Daemon {
     const p = this.pause.current();
     const guard = this.guard?.blockReason('agent');
     const held = this.agentsHold();
-    return { ...(guard ? { guard } : {}), ...(held ? { agentsHold: held } : {}), ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.effectiveTotalCap(), parentUsed: this.census().midTurn.length };
+    const pressure = this.memPressed();
+    return { ...(pressure ? { pressure } : {}), ...(guard ? { guard } : {}), ...(held ? { agentsHold: held } : {}), ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.effectiveTotalCap(), parentUsed: this.census().midTurn.length };
   }
 
   /** w8913 S3 / w8946: a child's census + grow state to its parent; syncs parent pause, devDriveHold, and hubSessions. */

@@ -721,6 +721,33 @@ past `FFU_SLOT_IDLE_MS`, w5885); the next `take`, or the daemon's auto sweep wit
   a stale pass), never a `du` of its own; a slot not measured yet shows none.
 - The page state gets each slot without its `why` sentence (`pageStats`), which the tools keep.
 
+## A computer that always builds
+
+`steadyFfu` (w11648) keeps one FFU build and its agent going on a computer with little disk and few agent places. It is off
+on every computer until a person sets it: `add_machine` with `steady_ffu: true`, on the record of **each portal** that has the
+computer. It was made for m3 (18 GB RAM, usually 15 to 40 GB free, one build slot). It changes this there, and nothing elsewhere:
+
+- **The disk line.** A worker refused for disk that went to sleep holds the room from nobody. Without it, it does for 3 minutes
+  after its last ask. It keeps its place in line, and the portal resumes it once the disk has room (`server/ffuSlotWait.ts`
+  `slotTurn`); the slot is then set aside for it for 10 minutes, or until it asks. After that the next in line may take it.
+- **What a warm slot is charged.** What builds in warm targets on this computer measured (`measuredBuildGB`), also when that
+  is under the fixed 10 GB (`FFU_HANDOVER_GB`), and never less than what its target lacks of a cold build's 14 GB.
+- **Where new FFU work may start.** With free disk of the warning line (`disk_warn_gb`) plus that charge, in place of 30 GB
+  (`shared/capacity.ts` `steadyFloorGB`). With a line of 10 GB and builds measured at 11 GB that is 21 GB; cold, 24 GB.
+- **CPU.** The computer's first FFU build does not wait for a CPU that other agents fill (`server/placement.ts` `forFirstFfu`).
+  Other work, and a second FFU build, wait as before.
+- **The agent place.** The main daemon keeps each project's reserve free at all times, not only for 5 minutes after it refused
+  a start (docs/multi-project.md §5). One place therefore stays empty while the project has nothing to do there.
+- **Memory pressure.** While the Mac reports `warn` or `critical`, none of this lets anything through: no new FFU build is
+  placed there, the kept place takes no start, and the disk is judged by the usual rules (up to 30 seconds later, when the
+  daemon writes its facts). Pressure that was not reported waives no CPU rule.
+
+It does not change the slot count, the 40 GB a new slot needs, or the clean-up's own lines.
+
+With one slot the disk can still refuse the only build: under the warning line plus 10 GB for another branch in a warm target
+(plus the measured figure when that is less), and under the line plus 14 GB for a cold one. A warm target on its own branch is
+never refused.
+
 ## Clean-up (`server/installLeftovers.ts`, rule `ffu-slot-target`)
 
 The clean-up only ever deletes in a slot's `target`. It never touches the checkout, which may hold work, or the shared

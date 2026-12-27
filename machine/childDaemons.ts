@@ -372,6 +372,8 @@ export interface ChildDaemonsDeps {
   /** The parent's daemon version (a child on another one is not on the parent's commit). */
   version: string;
   holds(): MachineHolds;
+  /** w11648: whether this computer keeps each running child's reserve at all times (the pool's steadyFfu). */
+  steady?(): boolean;
   /** w11579: the locks on the shared folders as the parent decided them for this run, which a full-profile child takes over. */
   locks?(): Pick<DaemonConfig, 'sharedLock' | 'storeLock'>;
   /** w8946: parent control state piggybacked onto /report responses. */
@@ -447,7 +449,7 @@ function moveSandboxList(from: string, to: string, fresh: boolean): boolean {
 
 /** The parent's children: assign, unassign, keep running, and admission over them. */
 export class ChildDaemons {
-  readonly admission = new Admission();
+  readonly admission = new Admission((project) => !!this.d.steady?.() && this.runs(project));
   private readonly children = new Map<string, Child>();
   private server?: { url: string; close(): Promise<void> };
   private serving?: Promise<void>;
@@ -615,13 +617,22 @@ export class ChildDaemons {
    */
   occupancy(): ProjectOccupancy[] {
     const now = this.now();
-    return [...this.children.values()].map((c) => ({
-      project: c.rec.project,
-      workers: this.admission.used(c.rec.project, now),
-      cap: c.rec.cap,
-      reserve: c.rec.reserve,
-      running: !!c.proc && !c.stopping,
-    }));
+    return [...this.children.values()].map((c) => {
+      const kept = this.admission.kept(c.rec.project, now);
+      return {
+        project: c.rec.project,
+        workers: this.admission.used(c.rec.project, now),
+        cap: c.rec.cap,
+        reserve: c.rec.reserve,
+        running: this.runs(c.rec.project),
+        ...(kept ? { kept } : {}), // w11648
+      };
+    });
+  }
+
+  private runs(project: string): boolean {
+    const c = this.children.get(project);
+    return !!c?.proc && !c.stopping;
   }
 
   /** w11545: why the list of the children cannot be read; the game sandboxes are left alone until it can. */
