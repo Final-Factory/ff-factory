@@ -135,3 +135,17 @@ test('a light folder on a disk that is away stays on record', async (t) => {
   assert.equal(x.ownerRecord.lightOf(one), 'hub');
   await x.ownerRecord.saved();
 });
+
+test('the door knows a light folder and the files in it by their owner, from the moment it is made', async (t) => {
+  const { x, work } = daemon(t);
+  const d = x as unknown as { light: { refresh(): Promise<void>; create(id: string): string | Promise<string> }; createLight(id: string): Promise<string>; labels: { sandbox(id: string): string | undefined; file(p: string): string | undefined } };
+  const at = path.join(work, 'agent3');
+  x.ownerRecord.lights([at], 'demo');
+  assert.equal(d.labels.sandbox('agent3'), 'demo');
+  assert.match(await d.createLight('agent3'), /^Made /);
+  assert.deepEqual([d.labels.sandbox('agent3'), d.labels.sandbox('agent4'), d.labels.sandbox('alpha')], ['hub', undefined, undefined]);
+  assert.equal(d.labels.file(path.join(at, 'repo', 'a.png')), 'hub');
+  assert.equal(d.labels.file(path.join(at, '..odd', 'a.png')), 'hub');
+  for (const out of [`${at}0`, path.join(at, '..', 'agent4', 'a.png'), work]) assert.equal(d.labels.file(out), undefined, out);
+  await x.ownerRecord.saved();
+});
