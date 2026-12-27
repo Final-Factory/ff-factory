@@ -294,9 +294,9 @@ const afterRename = (p: P, then: (moved: string) => void) => {
 const LATE: [string, RegExp, (p: P, moved: string, dir: string) => void][] = [
   ['a program that names it', /a program works in it/, (p, _, dir) => { p.i.freshProcs = async () => [{ pid: 7, ppid: 1, cmd: `node ${path.join(dir, 'run.js')}` }]; }],
   ['a file just written', /written lately/, (_, moved) => fs.writeFileSync(path.join(moved, 'node-compile-cache', 'b'), 'x')],
-  ['an unpushed commit', /git repo with work/, (_, moved) => { commit(path.join(moved, 'clone')); age(moved); }],
-  ['a file in no repository', /no git repository \(late\.md\)/, (_, moved) => { fs.writeFileSync(path.join(moved, 'late.md'), 'x'); age(moved); }],
-  ['a file git ignores', /./, (_, moved) => { fs.mkdirSync(path.join(moved, 'clone', 'secret')); fs.writeFileSync(path.join(moved, 'clone', 'secret', 'r.csv'), 'x'); age(moved); }],
+  ['an unpushed commit', /written lately/, (_, moved) => { commit(path.join(moved, 'clone')); age(moved); }],
+  ['a file in no repository', /written lately/, (_, moved) => { fs.writeFileSync(path.join(moved, 'late.md'), 'x'); age(moved); }],
+  ['a file git ignores', /written lately/, (_, moved) => { fs.mkdirSync(path.join(moved, 'clone', 'secret')); fs.writeFileSync(path.join(moved, 'clone', 'secret', 'r.csv'), 'x'); age(moved); }],
 ];
 for (const [name, why, make] of LATE) test(`w11679: seen only once the folder is renamed, it gets its name back: ${name}`, async (t) => {
   const p = place(t); const dir = p.folder(A); repo(p, dir); age(dir); p.pass(60);
@@ -309,6 +309,75 @@ test('w11679: the same folder with nothing new goes', async (t) => {
   const p = place(t); const dir = p.folder(A); repo(p, dir); age(dir); p.pass(60);
   assert.equal((await go(p, dir)).removed.length, 1);
   assert.deepEqual(fs.readdirSync(p.temp), []);
+});
+/** Clones that git finds by a path: under another name of the folder such a one reads as damaged. */
+const LINKED: [string, (dir: string, origin: string) => void][] = [
+  ['a worktree', (dir) => g(path.join(dir, 'clone'), 'worktree', 'add', '-q', '--detach', path.join(dir, 'tree'))],
+  ['a clone with --reference', (dir, origin) => g(dir, 'clone', '-q', '--reference', path.join(dir, 'clone'), origin, 'second')],
+  ['a clone with --shared', (dir, origin) => { g(dir, 'clone', '-q', '--shared', 'clone', 'second'); g(path.join(dir, 'second'), 'remote', 'set-url', 'origin', origin); }],
+  ['a local clone', (dir) => g(dir, 'clone', '-q', 'clone', 'second')],
+];
+for (const [name, make] of LINKED) test(`w11679: a folder with ${name} of a clone in it goes in one pass`, async (t) => {
+  const p = place(t); const dir = p.folder(A); repo(p, dir); make(dir, path.join(path.dirname(p.temp), 'origin.git')); age(dir); p.pass(60);
+  const r = await go(p, dir);
+  assert.deepEqual(r.failed, []);
+  assert.deepEqual(fs.readdirSync(p.temp), []);
+});
+const HIDDEN: [string, (w: string) => string][] = [
+  ...['target/bench.csv', 'build/.env', 'dist/notes.md'].map((f): [string, (w: string) => string] => [`${f} in an ignored build folder`, (w) => {
+    fs.appendFileSync(path.join(w, '.git', 'info', 'exclude'), 'target/\nbuild/\ndist/\n');
+    fs.mkdirSync(path.dirname(path.join(w, f))); fs.writeFileSync(path.join(w, f), 'x');
+    return f;
+  }]),
+  ...['--assume-unchanged', '--skip-worktree'].map((flag): [string, (w: string) => string] => [`an edit git was told not to see (${flag})`, (w) => {
+    g(w, 'update-index', flag, 'f'); fs.writeFileSync(path.join(w, 'f'), 'mine');
+    return 'f';
+  }]),
+];
+for (const [name, make] of HIDDEN) test(`w11679: a closed worker's clone stays for ${name}`, async (t) => {
+  const p = place(t); const dir = p.folder(A); const file = make(repo(p, dir)); age(dir); p.pass(60);
+  assert.deepEqual((await p.plan()).items, []);
+  const r = await go(p, dir);
+  assert.ok((r.failed[0]?.why ?? '').includes(file), JSON.stringify(r.failed));
+  assert.ok(there(path.join(dir, 'clone', file)));
+});
+test('w11679: a clone with a build folder that holds only what a build makes goes', async (t) => {
+  const p = place(t); const dir = p.folder(A); const w = repo(p, dir);
+  fs.appendFileSync(path.join(w, '.git', 'info', 'exclude'), 'target/\n');
+  fs.mkdirSync(path.join(w, 'target', 'debug'), { recursive: true }); fs.writeFileSync(path.join(w, 'target', 'debug', 'x.o'), 'x'); age(dir); p.pass(60);
+  assert.equal((await go(p, dir)).removed.length, 1);
+});
+test("w11679: the other daemon resumes the worker while the last look goes through its files", async (t) => {
+  const p = place(t); const q = peer(p); const dir = p.folder(C); p.pass(60);
+  const r = await go(p, dir, afterRename(p, () => { p.i.freshProcs = async () => { q.write({ live: [C] }); return []; }; }));
+  assert.ok(there(dir), JSON.stringify(r));
+});
+const removal = (p: P) => p.i as unknown as { removeSessionTemp(id: string, temp: string, erase: boolean, by: string): Promise<void>; folderUser(at: string): Promise<string | undefined>; removalRetryMs: number };
+test("w11679: a removed worker's folder stays for a program in it, though it holds nothing", async (t) => {
+  const p = place(t); const dir = p.folder(A);
+  removal(p).folderUser = async () => 'process 7 runs in it';
+  await removal(p).removeSessionTemp(A, dir, false, 'test');
+  assert.ok(there(dir));
+});
+test("w11679: a removed worker's folder gets its name back for a file seen once it is renamed, and goes without one", async (t) => {
+  const p = place(t); const dir = p.folder(A);
+  removal(p).folderUser = async (at) => { if (at !== dir) fs.writeFileSync(path.join(at, 'late.md'), 'x'); return undefined; };
+  await removal(p).removeSessionTemp(A, dir, false, 'test');
+  assert.deepEqual([fs.readdirSync(p.temp), there(path.join(dir, 'late.md'))], [[path.basename(dir)], true]);
+  fs.rmSync(path.join(dir, 'late.md'));
+  removal(p).folderUser = async () => undefined;
+  await removal(p).removeSessionTemp(A, dir, false, 'test');
+  assert.deepEqual(fs.readdirSync(p.temp), []);
+});
+test("w11679: a removed worker's folder waits for the word of another daemon that restarts", async (t) => {
+  const p = place(t); const q = peer(p); const dir = p.folder(A);
+  removal(p).removalRetryMs = 50;
+  fs.rmSync(q.file);
+  await removal(p).removeSessionTemp(A, dir, false, 'test');
+  assert.ok(there(dir), 'no word at all');
+  setTimeout(() => q.write(), 60);
+  await removal(p).removeSessionTemp(A, dir, false, 'test');
+  assert.ok(!there(dir));
 });
 test('w11679: one that could not be put back is put back by a later pass, never taken for a leftover', posix, async (t) => {
   const p = place(t); const dir = p.folder(A); p.pass(60);
@@ -364,4 +433,8 @@ test('w11679: a worker a message or a start is coming for is live in the facts a
   i.writeSharedRootFacts();
   assert.deepEqual(live().sort(), [A, B].sort());
   p.i.sending.clear();
+  i.writeSharedRootFacts();
+  assert.deepEqual(live(), [A]);
+  p.i.onMessage({ type: 'send', sessionId: B, text: 'x', from: 'test', info: { id: B }, spec: { cwd: path.join(p.temp, `ffa-${B}`), env: {} }, attachments: [{ id: 'att_zzzzzzzzzzzz', name: 'a', size: 1, sha256: '0'.repeat(64) }] });
+  assert.ok(live().includes(B), 'a message that waits for its files');
 });

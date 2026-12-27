@@ -147,14 +147,14 @@ test('w11008: a closed worker\'s temp folder keeps what holds such a repository,
   git(path.join(s, 'only.git'), REAL, 'remote', 'remove', 'origin');
   pushed(s, path.join(s, 'done'), 'done');
   // The remote is a folder in the same session: with a real commit it is the only place that has it.
-  fs.mkdirSync(path.join(s, 'out'));
-  fs.writeFileSync(path.join(s, 'out', 'log.txt'), 'x');
+  fs.mkdirSync(path.join(s, 'node-compile-cache'));
+  fs.writeFileSync(path.join(s, 'node-compile-cache', 'a'), 'x');
   const p = await planInstallLeftovers({
     root: path.dirname(tmp), sandboxes: [], tempRoots: [tmp], guard: { keep: [], inUse: [], resumable: [], home: path.join(path.dirname(tmp), 'home') },
     procs: [], skipFfuSlots: true, closed: [s], settings: INSTALL_LEFTOVER_DEFAULTS, now: Date.now() + 48 * 3_600_000,
   });
   const gone = (f: string) => p.items.some((i) => path.join(s, f) === i.path || path.join(s, f).startsWith(i.path + path.sep));
-  assert.deepEqual(['out', 'done', 'only.git', 'done.git', path.relative(s, deep)].map(gone), [true, true, false, false, false]);
+  assert.deepEqual(['node-compile-cache', 'done', 'only.git', 'done.git', path.relative(s, deep)].map(gone), [true, true, false, false, false]);
   const why = (f: string) => p.listed.find((l) => l.path === path.join(s, f))?.why ?? '';
   assert.match(why('only.git'), /holds a git repo with work that may be nowhere else \(.+: /);
   assert.ok(p.listed.some((l) => l.why.includes(deep)), 'the deep one is named');

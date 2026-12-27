@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Borrowers } from './borrowers.ts';
-import { unsavedFiles } from '../machine/closedTempUnsaved.ts';
+import { lookBegins, unsavedFiles } from '../machine/closedTempUnsaved.ts';
 import { closedWorkWhy, putBackInto, reposUnder, sizeOf } from './cleanup.ts';
 import { removeTree } from './proc.ts';
 import { renameAway, withoutCleanSuffix } from './renameAway.ts';
@@ -69,17 +69,17 @@ export interface StraySweep {
   emptied: string[];
 }
 
-/** Why a stray folder must stay for what uses it, or undefined. `gone`: its path before its rename, once it has one. */
-export type StrayUser = (p: string, gone?: string) => Promise<string | undefined>;
+/** Why a stray folder must stay for what uses it, or undefined. `gone`: its path before its rename, once it has one; `since`: when the look before that began. */
+export type StrayUser = (p: string, gone?: string, since?: number) => Promise<string | undefined>;
 
-const strayWork = async (p: string, gone?: string): Promise<string | undefined> => {
+const strayWork = async (p: string): Promise<string | undefined> => {
   const { repos, unread } = await reposUnder(p);
   if (unread) return `not every folder in it could be searched for git repos (${unread})`;
   for (const { repo } of repos) {
-    const work = await closedWorkWhy(repo, 60_000, 0, gone && path.join(gone, path.relative(p, repo)));
+    const work = await closedWorkWhy(repo, 60_000);
     if (work) return `it holds a git repo with work that may be nowhere else (${work})`;
   }
-  const files = await unsavedFiles(p, '', gone);
+  const files = await unsavedFiles(p);
   return files.why ?? files.unread;
 };
 
@@ -117,8 +117,10 @@ export async function sweepGitBashStray(stray: string, top: string, closed: (sid
       out.kept.push({ path: p, why: `worker ${sid} is on a request that has not closed, or still runs` });
       continue;
     }
+    const since = await lookBegins();
+    // Under its new name git is not asked again (a worktree is found by its old path): only what changed since the first look.
     const look = async (at: string, gone?: string): Promise<string | undefined> => {
-      const why = (await borrowers?.of(at))?.why ?? (user ? await user(at, gone) : 'whether a program uses it was not asked') ?? (await strayWork(at, gone));
+      const why = (await borrowers?.of(at))?.why ?? (user ? await user(at, gone, gone ? since : undefined) : 'whether a program uses it was not asked') ?? (gone ? undefined : await strayWork(at));
       // w11194: the looks took time.
       return why ?? (closed(sid) ? undefined : `worker ${sid} came back`);
     };

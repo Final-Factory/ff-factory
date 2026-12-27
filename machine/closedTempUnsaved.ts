@@ -4,6 +4,16 @@ import { closedWorkWhy, isRepoAt, reposUnder } from '../server/cleanup.ts';
 import { ignoredWhy } from './closedCloneRescue.ts';
 import { looseFiles, rebuiltName, scanRepos } from './lightFolders.ts';
 
+/** Whether nothing is at `p`; a path that cannot be looked at throws, so that it counts as a doubt. */
+export const absent = (p: string) =>
+  fs.promises.lstat(p).then(
+    () => false,
+    (e: NodeJS.ErrnoException) => {
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return true;
+      throw e;
+    },
+  );
+
 /**
  * w11679: what a closed worker's temp folder holds that no question about commits finds: files in no repository, and files that git
  * ignores. A worker that never said DONE was never told in time that its folder goes, so such files keep the folder until
@@ -12,6 +22,16 @@ import { looseFiles, rebuiltName, scanRepos } from './lightFolders.ts';
  */
 
 const MAX = 1000;
+
+/**
+ * The moment before a look at a folder: what is dated later changed since. It waits out what a file system's clock may lag behind
+ * ours, so that nothing written after the look has an earlier date, and what was written meanwhile the look itself sees.
+ */
+export async function lookBegins(): Promise<number> {
+  const at = Date.now() + 1;
+  await new Promise((r) => setTimeout(r, 40));
+  return at;
+}
 
 /** What Claude Code and node keep in every worker's temp folder: a folder with nothing else in it is empty. `rel`: from the worker's folder. */
 export function harnessOwn(rel: string): boolean {
@@ -55,7 +75,7 @@ export async function unsavedFiles(p: string, rel = '', gone?: string): Promise<
       if (work) return { why: `it holds a repository inside another, with ${work} (${path.relative(p, r)})` };
     }
     for (const r of [...repos, ...hidden]) {
-      if (bare.has(r) || !fs.existsSync(path.join(r, '.git'))) continue;
+      if (bare.has(r) || (await absent(path.join(r, '.git')))) continue;
       const ignored = await ignoredWhy(r);
       if (ignored) return { why: `${ignored}, in ${path.relative(p, r) || path.basename(gone ?? p)}` };
     }

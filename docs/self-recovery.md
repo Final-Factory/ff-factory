@@ -1286,15 +1286,21 @@ there with no `temp_dir`.
 
 **What keeps the folder of a closed worker that never said DONE (w11679).** An independent review (w11677) showed that a clean clone was
 enough for its folder to go, with the notes beside it. Now it stays, with the reason in the log, while it holds a **loose file** (one in no
-repository) or a **file git ignores** (`machine/closedTempUnsaved.ts`), at any depth. What a tool makes again does not count: whole build
-folders, package caches, Claude Code's own files. A folder that cannot be read stays. The rule that packs what is left (w11194, below) saves such
-a folder whole after 48 hours, 24 while the disk is low, and only then deletes it. The same check guards the bulk of a finished worker that
+repository) or a **file git ignores** (`machine/closedTempUnsaved.ts`), at any depth. What a tool makes again does not count: build
+folders, package caches, Claude Code's own files. A file somebody saved at the top of a build folder does (`target/bench.csv`, `build/.env`,
+`dist/notes.md`), and so does a file git was told to see no change in (`--assume-unchanged`, `--skip-worktree`). A folder that cannot be read
+stays. The rule that packs what is left (w11194, below) saves such a folder whole after 48 hours, 24 while the disk is low, and only then
+deletes it; not one over its limit of 1 GB, a removed worker's, or a Git Bash leftover: those stay until a person looks. The same check guards the bulk of a finished worker that
 said no DONE, the sweep of stopped workers' folders, a removed worker's folder, and the Git Bash leftovers on Windows.
 
-- **The last question looks at the files too.** Before the rename and again under the new name the daemon asks whether a program works in the
-  folder or names it, whether anything was written since, whether a repository in it has work, and whether it holds unsaved files. Any
-  yes, or a look that fails, puts the folder back. Were the daemon stopped between the rename and that last look, a later pass
+- **The last question looks at the files too.** Before the rename the daemon asks whether a program works in the folder or names it, whether
+  anything was written within the 30 minutes, whether a repository in it has work, and whether it holds unsaved files. Right before the
+  rename, and again under the new name, it asks for programs and for anything that changed since that look began, by its change time too, so
+  a file with an old date counts. Git is not asked under the new name: a worktree, or a clone that borrows another's objects, names the old
+  path and would read as damaged. Any yes, or a look that fails, puts the folder back. Were the daemon stopped between the rename and that last look, a later pass
   asks only whether the worker is still closed and a program uses the leftover: the full look before the rename stands.
+- **A removed worker's folder** (`removeSessionTemp`) does not wait the 30 minutes, but gets the same looks before and after a rename. What
+  is kept is said in the log and stays for good: the portal no longer knows its worker, so no later pass takes or packs it.
 - **Two daemons on one root** (`machine/sharedRoot.ts`, `shared-root-facts.json`): each writes at once, before the process starts, that a
   worker gets a message or a start. Each last question reads the other's file again, and a delete takes only facts under 30 seconds
   old; older ones, or none, keep the folder. What is left is the few milliseconds between that read and the delete.
@@ -1343,7 +1349,7 @@ takes those unused for 24 hours (6 while the disk is low) (`machine/closedCloneR
 untracked files, and the local branches and stashes the remote lacks are pushed to `rescue/move/closed-<session>-…` branches of the clone's own repository
 with the daemon's vault GitHub token (w11633), by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
 repository is not known to be private, when the push fails, when anything in it changed during the push, when only a tag, a note or a ref of its own holds a
-commit, when it holds ignored files other than whole build folders (`target/`, `node_modules/` and the like; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files or git turns line endings in a binary one, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
+commit, when it holds ignored files other than build folders (`target/`, `node_modules/` and the like, unless somebody saved a file at the top of one, w11679; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files or git turns line endings in a binary one, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
 fails), or when it has submodules, worktrees that stay, or another clone in the install folder that needs it.
 A push GitHub refuses for good (a file over 100 MB, a `GH0xx` rule) keeps the clone, is said once and is not sent again until what the clone holds changes (`.git/ff-rescue-refused`; w11177, `machines.cleanup.staleOutput.rescueRefusals` `off` puts the retries back).
 A linked worktree of a clone in the same worker's folder goes the same way, before the clone (w11194): its HEAD and its files are saved, then

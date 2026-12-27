@@ -444,9 +444,10 @@ test("w11545: removing a worker whose requests are partly in another portal keep
   const mine = w.folder('04aee803');
   const d = daemon(t, w.root, ['e3fcc507', '04aee803'], 'on');
   d.partKnown = new Set(['e3fcc507']);
+  Object.assign(d, { freshProcs: async () => [] }); // `ps` is refused in some workers' sandboxes
   (d as unknown as { ensureBashTmp(): Promise<void> }).ensureBashTmp = async () => undefined;
   for (const sessionId of ['e3fcc507', '04aee803']) (d as unknown as { onMessage(m: unknown): void }).onMessage({ type: 'remove', sessionId });
-  for (let i = 0; i < 100 && fs.existsSync(mine); i++) await new Promise((r) => setTimeout(r, 20));
+  for (let i = 0; i < 500 && fs.existsSync(mine); i++) await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual([fs.existsSync(part), fs.existsSync(mine)], [true, false]);
 });
 

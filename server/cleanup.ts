@@ -2438,8 +2438,10 @@ async function lostRepoObjects(dir: string): Promise<boolean> {
  * touchedSince with its reason: 'changed' (something changed after the cutoff), 'unreadable' (a folder in it could not be read, w10985), 'too-big' (more than
  * `budget` entries and none of those changed: unknown), or undefined (nothing changed). w1575: a stopped session's folder of
  * 12 game clones (about 630,000 entries, 139 GB on beast) answered "changed recently" this way and was kept, unlisted, for good.
+ * `anyChange` (w11679) also counts a file whose content or name changed while its modified time was set back (its ctime). Not of a
+ * folder: a rename and an opened lock change that one's, and what is made or removed in it changes its modified time.
  */
-export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000): Promise<'changed' | 'unreadable' | 'too-big' | undefined> {
+export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000, anyChange = false): Promise<'changed' | 'unreadable' | 'too-big' | undefined> {
   const stack = [p];
   let seen = 0;
   while (stack.length) {
@@ -2451,7 +2453,7 @@ export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000):
       if (/^(?:ENOENT|ENOTDIR)$/.test((e as NodeJS.ErrnoException).code ?? '')) continue; // gone since it was listed
       return 'unreadable'; // w11194: a folder that may be listed and not passed through, off Windows
     }
-    if (st.mtimeMs > cutoffMs) return 'changed';
+    if (st.mtimeMs > cutoffMs || (anyChange && !st.isDirectory() && st.ctimeMs > cutoffMs)) return 'changed';
     if (++seen > budget) return 'too-big';
     if (!st.isDirectory()) continue;
     try {
