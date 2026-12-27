@@ -571,7 +571,7 @@ test("w11569: a project's own portal reviews its cards with its own orchestrator
 test('w11569: a project with no setting reviews its cards', async () => {
   const { cardReviewMode, CARD_REVIEW_DEFAULT } = await import('../shared/cardReview.ts');
   assert.equal(cardReviewMode(undefined), CARD_REVIEW_DEFAULT);
-  assert.notEqual(CARD_REVIEW_DEFAULT, 'off');
+  assert.equal(CARD_REVIEW_DEFAULT, 'on');
 });
 
 /** The third review's list (2026-12-26): questions that read as plain facts or safe steps, with the answer that would decide them. */
