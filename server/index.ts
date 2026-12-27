@@ -927,18 +927,20 @@ function localLiveAccounts(): { liveClaude: Record<string, number>; liveAgy: Rec
   const liveAgy: Record<string, number> = {};
   // w11384: liveCounter skips stopped/error sessions, so iterate nonStoppedSessions (~50–150) instead of activeSessions (~10k+).
   const active = [...store.nonStoppedSessions.values()];
-  const counter = liveCounter(active);
+  const now = vault.keyNow();
+  const counter = liveCounter(active, now);
   const seen = new Set<string>();
   for (const s of active) {
-    if (!s.account || seen.has(s.account)) continue;
-    seen.add(s.account);
-    if (s.account.startsWith('token:')) {
-      const n = counter(s.account);
-      if (n > 0) liveClaude[s.account] = n;
-    } else if (s.account.startsWith('agy:') || s.account.startsWith('account agy:')) {
-      const h = agyAccounts.signInOf(s.account);
+    const key = s.account && now(s.account);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    if (key.startsWith('token:')) {
+      const n = counter(key);
+      if (n > 0) liveClaude[key] = n;
+    } else if (key.startsWith('agy:') || key.startsWith('account agy:')) {
+      const h = agyAccounts.signInOf(key);
       if (h) {
-        const n = counter(s.account);
+        const n = counter(key);
         if (n > 0) liveAgy[h.name] = (liveAgy[h.name] ?? 0) + n;
       }
     }
@@ -5919,12 +5921,12 @@ if (cellProxy) agents.onPrefsChanged = () => void cellProxy.pushAll();
 /** Recent reasons a run did not get what the vault should give it (a fallback, an entry that would not open), newest last. */
 const vaultProblems: { at: string; line: string }[] = [];
 /** Live sessions whose process started on this credential key, not counting `except` (the asking session's own). */
-const liveOnKey = (key: string, except?: string) => liveOnAccount(store.nonStoppedSessions.values(), key, except);
+const liveOnKey = (key: string, except?: string) => liveOnAccount(store.nonStoppedSessions.values(), key, except, vault.keyNow());
 /** w6381, w10805: liveOn by fingerprint including cross-cell occupancy from hub broker. */
 const liveOnNow = () => {
   let count: ((key: string, except?: string) => number) | undefined;
   return (fp: string, except?: string) =>
-    (count ??= liveCounter(store.nonStoppedSessions.values()))(`token:${fp}`, except) +
+    (count ??= liveCounter(store.nonStoppedSessions.values(), vault.keyNow()))(`token:${fp}`, except) +
     (cellAccountBroker?.otherClaudeLive(fp) ?? hubOccupancy?.cellsClaudeLive(`token:${fp}`) ?? 0);
 };
 /** Whether a vault Claude token is the dispatcher's pinned one (w971, w996), and for whom its reserve is kept. */
@@ -5941,7 +5943,7 @@ if (!isDryRun) {
   const retire = setInterval(() => {
     const vaultKeys = new Set(vault.claudeTokens().map((v) => `token:${v.fingerprint}`));
     const pinned = pinnedDispatcherEntry(cfg);
-    const dispatcherOnVault = (pinned === undefined || !!vault.claudeByName(pinned)) && [...store.sessions.values()].some((s) => s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher' && !!s.account && vaultKeys.has(s.account));
+    const dispatcherOnVault = (pinned === undefined || !!vault.claudeByName(pinned)) && [...store.sessions.values()].some((s) => s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher' && !!s.account && vaultKeys.has(vault.currentKey(s.account)));
     try {
       const r = retireOldTokenFile({ configFile: configPath(), secretsDir: secretsDirOf(configPath()), dataDir: cfg.dataDir, sha: appVersion().sha, dispatcherOnVault });
       if (r.deleted) console.warn(`config: deleted the retired Claude token file ${r.deleted} (w1078): the deploy verified and the dispatcher runs on a vault token`);
@@ -6412,7 +6414,8 @@ function tokenReport(now = Date.now(), opts?: { warningsOnly?: boolean }): { lin
   const warningsOnly = !!opts?.warningsOnly;
   // w8703: each agent with the model it runs on, and the model its next turn starts on when its person's default moves it.
   const due = warningsOnly ? undefined : new Map(agents.modelMovesDue().map((d) => [d.sessionId, d.to]));
-  const agentsOn = (key: string) => [...store.sessions.values()].filter((s) => s.account === key && s.status !== 'stopped' && s.status !== 'error').map((s) => ({ title: s.title, model: s.activeModel ?? s.model, next: due?.get(s.id) }));
+  const keyNow = vault.keyNow();
+  const agentsOn = (key: string) => [...store.sessions.values()].filter((s) => !!s.account && s.status !== 'stopped' && s.status !== 'error' && (s.account === key || keyNow(s.account) === key)).map((s) => ({ title: s.title, model: s.activeModel ?? s.model, next: due?.get(s.id) }));
   const pools = vault.pools({ usageOf: (fp) => usageOfKey(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), now: () => now, reservedFor });
   const lines: string[] = [];
   const warnings: TokenWarning[] = [];
@@ -6455,7 +6458,7 @@ function tokenReport(now = Date.now(), opts?: { warningsOnly?: boolean }): { lin
   const stray = Object.keys(poolLimits(cfg).weeklyCaps ?? {}).filter((n) => !named.has(n));
   if (stray.length) lines.push(`WARNING: vault.pool.weeklyCapPercent names ${stray.join(', ')}, which ${stray.length === 1 ? 'is' : 'are'} no Claude token in the vault: that cap does nothing`);
   const others = (key: string, role: 'dispatcher') =>
-    role === 'dispatcher' ? [...store.sessions.values()].filter((s) => s.account === key && s.status !== 'stopped' && s.status !== 'error' && !(s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher')).length : 0;
+    role === 'dispatcher' ? [...store.sessions.values()].filter((s) => !!s.account && s.status !== 'stopped' && s.status !== 'error' && (s.account === key || keyNow(s.account) === key) && !(s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher')).length : 0;
   const reserves = reserveLines(cfg, usageOfKey, others, now);
   for (const r of reserves) lines.push(r.line);
   // Only for the person whose pool holds the dispatcher's token, else the owners (w1108).
@@ -6488,7 +6491,8 @@ setTimeout(refreshTokenWarnings, 8_000).unref();
 /** The credential key the dispatcher's process runs on (or last ran on), for its reserve on a pool (w5891). */
 function dispatcherAccount(): string | undefined {
   const id = agents.orchestrators.dispatcherId;
-  return id ? store.sessions.get(id)?.account : undefined;
+  const account = id ? store.sessions.get(id)?.account : undefined;
+  return account && vault.currentKey(account);
 }
 /** The enabled tokens of `person`'s own Claude pool as the gate reads them now (case-insensitive). */
 function poolTokensOf(person: string) {
@@ -6528,18 +6532,21 @@ const tokenStop = new DispatcherStop({
 });
 agents.tokenStopped = (account) => {
   const t = dispatcherToken();
-  return t && t.key === account && stopMeters(usage.usageOf(t.key), poolLimits(cfg)).length ? t.name : undefined;
+  return t && t.key === vault.currentKey(account) && stopMeters(usage.usageOf(t.key), poolLimits(cfg)).length ? t.name : undefined;
 };
 // w1375: a retired or used-up token is one the pool skips for every new job; a live worker process on it restarts on its person's usable account at its next message.
 // w1717: who owns the vault token a live process runs on, so a pool setting change moves an idle worker at its next message.
-agents.tokenOwner = (account) => vault.list().find((e) => e.kind === 'claude' && `token:${e.fingerprint}` === account)?.owner;
+// w11675: a process keeps the key of the value it started with; every lookup here goes through the vault, which knows a rotated entry's earlier values.
+agents.tokenOwner = (account) => (account.startsWith('token:') ? vault.accountEntry(account)?.owner : undefined);
 agents.tokenServes = (account, person) => vault.claudeServes(account, person, agents.poolOf(person));
 agents.tokenGone = (account) => vault.gone(account);
+agents.tokenReplaced = (account) => vault.currentKey(account) !== account;
 agents.hasPool = (userId) => vault.hasClaudeFor(userId) || vault.hasAgyFor(userId);
 agents.tokenUnusable = (account) => {
+  const key = vault.currentKey(account);
   for (const list of gatePoolsRaw().values()) {
     for (const t of list) {
-      if (`token:${t.entry.fingerprint}` !== account || !outOfPool(t.view)) continue;
+      if (`token:${t.entry.fingerprint}` !== key || !outOfPool(t.view)) continue;
       return `vault token ${t.entry.name} …${t.entry.last4} (${t.view.why})`;
     }
   }
@@ -6553,18 +6560,19 @@ agents.tokenUnusable = (account) => {
 // their next turn (accountMove above), one the limit stopped is resumed there at once, or held when the pool has no room, and
 // each switch is logged on the request and in system_status (server/tokenSwitch.ts, docs/vault.md "When a token runs out").
 const tokenLabel = (account: string) => {
-  const e = vault.list().find((x) => x.kind === 'claude' && `token:${x.fingerprint}` === account);
+  const e = account.startsWith('token:') ? vault.accountEntry(account) : undefined;
   return e ? `${e.name} …${e.last4}` : undefined;
 };
 const tokenView = (t: { entry: { name: string; last4: string; fingerprint: string }; view: PoolView }) => ({ key: `token:${t.entry.fingerprint}`, label: `${t.entry.name} …${t.entry.last4}`, state: t.view.state, why: t.view.why, ...(t.view.capped ? { capped: true } : {}) });
 const poolViews = () => [...gatePoolsRaw()].map(([person, list]) => [person, list.map(tokenView)] as const);
 // w10805: a person's orchestrator moves within every account it may run on (personPool), not only those one person owns.
-const personTokenOut = (account: string, person: string) => {
+const personTokenOut = (on: string, person: string) => {
+  const account = vault.currentKey(on);
   const pool = agents.poolOf(person);
   const others = poolViews().filter(([who]) => who.toLowerCase() !== pool.toLowerCase());
   return orchestratorOut([[pool, personPool(person).map(tokenView)] as const, ...others], account, pool);
 };
-agents.orchestratorTokenOut = (account, pool, person) => (person ? personTokenOut(account, person) : orchestratorOut(poolViews(), account, pool));
+agents.orchestratorTokenOut = (account, pool, person) => (person ? personTokenOut(account, person) : orchestratorOut(poolViews(), vault.currentKey(account), pool));
 /**
  * w5921: a token of `pool` other than `except` the dispatcher may move to now: not used up, retired, capped or held, not marked
  * out, and below the dispatcher's stop line. The one rule for a move off a token that is out and for the stop line (review of
@@ -6583,7 +6591,8 @@ function dispatcherHasRoom(): boolean {
   return !!dispatcherRoomIn(c.pool);
 }
 /** w5921: why the dispatcher's process on `account` restarts on another token, else undefined (dispatcherMove). */
-function dispatcherMoveWhy(account: string): { why: string; out: boolean } | undefined {
+function dispatcherMoveWhy(on: string): { why: string; out: boolean } | undefined {
+  const account = vault.currentKey(on);
   const c = dispatcherAccountCfg();
   const room = !c.pinned && !!dispatcherRoomIn(c.pool, account);
   return dispatcherMove(c, poolViews(), account, { label: tokenLabel(account), owner: agents.tokenOwner?.(account), room, atStop: room && stopMeters(usage.usageOf(account), poolLimits(cfg)).length > 0 });
@@ -6613,8 +6622,10 @@ agents.modelSwitches = new ModelSwitches({ file: path.join(cfg.dataDir, 'model-s
 const tokenSwitch = new TokenSwitch({
   file: path.join(cfg.dataDir, 'token-switches.json'),
   label: tokenLabel,
-  meters: (account) => usage.usageOf(account),
-  markOut: (account, mark, label) => {
+  meters: (account) => usage.usageOf(vault.currentKey(account)),
+  replaced: (account) => agents.tokenReplaced?.(account) ?? false,
+  markOut: (on, mark, label) => {
+    const account = vault.currentKey(on);
     usage.markOut(account, mark, label);
     cellAccountEvents?.record({ kind: 'markOut', key: account, ...(label ? { label } : {}), mark });
   },
@@ -6649,7 +6660,7 @@ const tokenSwitch = new TokenSwitch({
     agents.orchestrators.toPeople(to, line, true);
   },
   dispatcherId: () => agents.orchestrators.dispatcherId,
-  outUntil: (account) => usage.outOf(account)?.until,
+  outUntil: (account) => usage.outOf(vault.currentKey(account))?.until,
   dispatcherWait: dispatcherWaitWhy,
   // w8924: a token Claude refuses itself (organization disabled, subscription or token revoked) is unusable until a person
   // clears it; its owner's orchestrator is told once (only one that exists: telling starts none).
@@ -6813,7 +6824,7 @@ if (!isDryRun) {
 const tokenSwitchLines = () =>
   tokenSwitch.statusLines(
     usage.outsNow(),
-    (key) => [...store.sessions.values()].filter((s) => s.account === key && s.status !== 'stopped' && s.status !== 'error').map((s) => `${s.kind} ${s.id}`),
+    (key) => [...store.sessions.values()].filter((s) => !!s.account && s.status !== 'stopped' && s.status !== 'error' && (s.account === key || vault.currentKey(s.account) === key)).map((s) => `${s.kind} ${s.id}`),
     // w8924: only tokens still in the vault: a removed one's mark is kept for a rotation's sake but names nothing live.
     usage.refusedNow().filter(([k]) => !!tokenLabel(k)),
   );

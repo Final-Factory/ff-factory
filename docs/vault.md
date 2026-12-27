@@ -2274,6 +2274,14 @@ removes the entry from the cell with the next push, so its members stop there: a
 person's orchestrator or worker already running on it (`Vault.gone`) is stopped between turns; a turn under way finishes. So an owner who joins another project lends
 their `owner` entries to its members by default: they switch that project off to keep them out.
 
+**A rotated entry is the same account (w11675).** A process keeps the key of the value it started with (`SessionInfo.account`),
+while the entry gets a new value by itself whenever the hub's quota check saves Google's refreshed sign-in, and a cell gets it
+with the next push. Each entry therefore keeps the fingerprints of its earlier values (`former`: hash prefixes, at most 2000,
+in no listing), and every comparison of a process with an entry goes through `Vault.currentKey`, `keyNow` or `accountEntry`,
+never through `fingerprint` alone. So a rotation restarts nobody; removing or disabling the entry, ending its lending, or a
+Google sign-in no longer shared with the person still does, between turns. A process on an earlier value restarts on the new
+one only after a turn was refused. Changing the entry's email makes it another account: its earlier values are forgotten.
+
 Three things take an entry out: its **owner's own switch** for that project (any project, one they hold no role in included), the
 **admin's limit** on the project (`ProjectRecord.pool`: `off`, or an `allowlist` of entry names), and, for a cell on another
 machine, the entry's **machines** grant. The rest of this section is how it works, and why it was built.
