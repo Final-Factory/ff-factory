@@ -552,7 +552,7 @@ test('w1641: an answer after its call timed out is told with what the call was, 
 });
 
 /** A bundle server for the download tests: `plan(n, range)` says what its n-th request (from 1) does. */
-async function bundleServer(t: { after: (f: () => void) => void }, body: Buffer, plan: (n: number, range: string | undefined) => 'stall' | 'cut' | 'whole' | 'serve' | number) {
+async function bundleServer(t: { after: (f: () => void) => void }, body: Buffer, plan: (n: number, range: string | undefined) => 'stall' | 'cut' | 'whole' | 'serve' | number, cutNow?: Promise<void>) {
   const seen: (string | undefined)[] = [];
   const held: http.ServerResponse[] = [];
   const s = http.createServer((req, res) => {
@@ -563,9 +563,10 @@ async function bundleServer(t: { after: (f: () => void) => void }, body: Buffer,
     const from = what !== 'whole' && range ? Number(/^bytes=(\d+)-$/.exec(range)?.[1] ?? 0) : 0;
     res.writeHead(from ? 206 : 200, { 'content-length': String(body.length - from), ...(from ? { 'content-range': `bytes ${from}-${body.length - 1}/${body.length}` } : {}) });
     if (what === 'stall' || what === 'cut') {
-      // Half of what is left, then nothing more (the w1641 stall), or the connection cut.
+      // Half of what is left, then nothing more (the w1641 stall), or the connection cut once `cutNow` says the client has
+      // those bytes: cut on a timer, a busy CI runner had read only 65409 of them (w11675).
       res.write(body.subarray(from, from + Math.floor((body.length - from) / 2)));
-      if (what === 'cut') setTimeout(() => res.socket?.destroy(), 20);
+      if (what === 'cut') void cutNow?.then(() => res.socket?.destroy());
       else held.push(res);
       return;
     }
@@ -594,9 +595,11 @@ test('w1641: a bundle download that stalls or is cut resumes where it stopped, e
   assert.match(lines[0], /stalled \(no byte in 0 s\) at 100000 of 200000 bytes; attempt 2 of 6 resumes from there/);
 
   // A cut connection says why (the cause undici keeps behind "terminated").
-  const cut = await bundleServer(t, body, (n) => (n === 1 ? 'cut' : 'serve'));
+  let gotHalf = () => {};
+  const half = new Promise<void>((r) => (gotHalf = r));
+  const cut = await bundleServer(t, body, (n) => (n === 1 ? 'cut' : 'serve'), half);
   lines.length = 0;
-  await downloadBundle(cut.url, 'tok', b, path.join(dir, 'b'), fetch, { stallMs: 5000, log: (l) => lines.push(l) });
+  await downloadBundle(cut.url, 'tok', b, path.join(dir, 'b'), fetch, { stallMs: 5000, log: (l) => lines.push(l), counted: (size) => size === body.length / 2 && gotHalf() });
   assert.match(lines[0] ?? '', /broke: .+ at 100000 of 200000 bytes/);
 
   // A portal that answers a resume with the whole file: taken from 0, still the bundle it said.

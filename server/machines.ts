@@ -50,6 +50,7 @@ import { isLightId, lightName } from '../machine/lightFolders.ts';
 import { queueWaitingSessions } from '../shared/agentBudget.ts';
 import type { DaemonExtras, DeployOptions, DeployResult, MachineDirs } from './machineDeploy.ts';
 import { openPr } from './gitStatus.ts';
+import { unknownWorkerWhy } from './knownWorker.ts';
 import { ownersIn, resumableIn, resumableIndex, type ResumableIndex, type SessionOwner } from './resumable.ts';
 import { liveLostNote, movedNote, neverRan, savedNote, workerBranch } from './placeAgain.ts';
 import { safeImage } from './images.ts';
@@ -4081,12 +4082,47 @@ export class MachineManager {
    * a dead host cut off mid-turn, one a build paused. Its daemon ends no program of these (machine/leftovers.ts nodePass).
    */
   private mayReturnOf(m: Machine): string[] {
-    const waiting = new Set([...this.sessions.parked().map((q) => q.id), ...this.unreported.of().map((e) => e.id), ...(this.cutOff.get(m.id)?.sessions ?? []), ...(this.buildPaused?.(m.sessionIds) ?? [])]);
+    return this.mayReturnIn(m.sessionIds, this.cutOff.get(m.id)?.sessions);
+  }
+
+  private mayReturnIn(ids: string[], cutOff: string[] = []): string[] {
+    const waiting = new Set([...this.sessions.parked().map((q) => q.id), ...this.unreported.of().map((e) => e.id), ...cutOff, ...(this.buildPaused?.(ids) ?? [])]);
     const back = (id: string): boolean => {
       const i = this.store.sessions.get(id);
       return !!i && (i.kind === 'standing' || waiting.has(id) || this.sessions.hasQueued(id) || !!i.heldSince || (!!i.turnOpenSince && !i.stoppedOnPurpose && !['starting', 'running', 'idle'].includes(i.status)));
     };
-    return m.sessionIds.filter(back).sort();
+    return ids.filter(back).sort();
+  }
+
+  /**
+   * w11652: which of `ids` do not count as closed, each with why: what a daemon is told of its sessions (resumableNow) and asks
+   * before it removes a temp folder (machine/daemon.ts sessionNotClosed), for the portal host's own clean-up. `removed`: those
+   * the portal removed, with when each was made and its check-in. Such a one is held by what still names it: a request, a check-in, a message.
+   */
+  notClosed(ids: string[], removed: ReadonlyMap<string, { createdAt?: string; wakeAt?: string }> = new Map()): Map<string, string> {
+    const out = new Map<string, string>();
+    if (!ids.length) return out;
+    const index = resumableIndex(this.store.work.values());
+    const held = new Set(index.held.map((h) => h.session));
+    const queued = new Set([...this.sessions.queuedSessionIds(), ...this.sessions.parked().map((q) => q.id)]);
+    const back = new Set(this.mayReturnIn(ids, [...this.cutOff.values()].flatMap((c) => c.sessions)));
+    const why = (id: string): string | undefined => {
+      const info = this.store.sessions.get(id);
+      const gone = info ? undefined : removed.get(id);
+      if (this.sessions.sessions.get(id)?.live) return 'it runs';
+      if (!info && !gone) return unknownWorkerWhy(id);
+      if (this.store.split?.(info ?? { id, createdAt: gone?.createdAt })) return 'some of its requests are in another portal';
+      if (index.waited.has(id)) return 'it is on a request that is not closed';
+      if (held.has(id) || info?.wakeAt || Date.parse(gone?.wakeAt ?? '') > Date.now()) return 'it has a check-in set';
+      if (queued.has(id)) return 'a message waits for it';
+      if (back.has(id)) return 'it may be started again (a standing agent, a message on its way, a cut-off turn or a build that paused it)';
+      return undefined;
+    };
+    for (const id of ids) {
+      const w = why(id);
+      if (w) out.set(id, w);
+    }
+    return out;
   }
 
   /** w10073: priority ranks of open Queued FFU requests that can run on `machineId` (from the single-pass resumableIndex). */

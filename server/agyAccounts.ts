@@ -567,7 +567,9 @@ export class AgyAccounts {
     if (named) return all.find((h) => h.name.toLowerCase() === named.toLowerCase());
     const fp = account.replace(/^account /, "").replace(/^agy:/, "");
     if (fp && fp !== account) {
-      return all.find((h) => h.fingerprint === fp || this.prints.get(h.name)?.has(fp));
+      // w11675: the vault remembers the earlier values across portal restarts; this process's own memory covers the rest
+      const now = this.d.vault()?.currentKey?.(`agy:${fp}`).slice(4) ?? fp;
+      return all.find((h) => h.fingerprint === now || this.prints.get(h.name)?.has(fp));
     }
     return all.find((h) => h.name.toLowerCase() === account.toLowerCase());
   }
