@@ -569,7 +569,8 @@ a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched f
   person's orchestrator, as a read-only diagnosis that needs nobody's approval (`ops_worker send` with `diagnose: true`,
   w7289).
   `machine_cleanup` runs a pass now; the dispatcher's call answers at once and its result comes as a `[clean-up]` message
-  (w5278: a pass walks the whole disk, 153 s on m3), other callers wait for it.
+  (w5278: a pass walks the whole disk, 153 s on m3), other callers wait for it. `ffu_slots: ["slot1"]` clears only those
+  released ffu slots (w11640, [ffu-sandboxes.md](ffu-sandboxes.md#named-slots-only-w11640)).
 - **Standing agents** run on a machine and need one ([standing-agents.md](standing-agents.md)): their folder is `agents/<id>` in the daemon's folder
   (`~/.ff-factory/agents/<id>` by default) on that Mac, runs wait (like a full slot) while the machine is offline, and budgets work unchanged.
 

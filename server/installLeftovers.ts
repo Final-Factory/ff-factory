@@ -1401,7 +1401,7 @@ export function gitIgnoredEvidence(repo: string, timeoutMs = 60_000): Promise<st
  * Why a rebuildable cache stays for a git repo in it, at any depth (w11008), or undefined. A bare repository there is as a rule a
  * tool's download (cargo's git/db), so only what no remote has keeps it.
  */
-async function repoInCache(p: string, unpushedWork: (dir: string, gone?: string) => Promise<unknown>): Promise<string | undefined> {
+export async function repoInCache(p: string, unpushedWork: (dir: string, gone?: string) => Promise<unknown>): Promise<string | undefined> {
   const { repos, unread } = await reposUnder(p);
   for (const { repo, bare } of repos) if (!bare || (await unpushedWork(repo, p))) return `holds a git repo (${repo})`;
   return unread && `not every folder in it could be searched for git repos (${unread})`;
