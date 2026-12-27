@@ -117,8 +117,12 @@ test('a slot taken, or taken and released, after the plan is kept; so is one who
 test('a slot freed from its worker because others waited is kept: that worker may still build there', async (t) => {
   const freed = { id: 'slot1', freedContended: true, freedFrom: 'aaaa1111', freedAt: new Date().toISOString() };
   const root = rootOf(t, [freed]);
-  assert.equal(await rig(root).trim.maybeTick(), undefined);
+  const r = rig(root);
+  assert.equal(await r.trim.maybeTick(), undefined);
+  await r.trim.maybeTick();
   assert.ok(stale(root, 'slot1'));
+  assert.equal(r.said.length, 1, 'said once');
+  assert.match(r.said[0]!, /slot1: kept though .*freed from aaaa1111/);
 });
 
 test('an old refusal asks only while the disk is still short', async (t) => {

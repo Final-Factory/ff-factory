@@ -36,11 +36,11 @@ export interface SteadySlotTrimDeps {
   waits: () => Promise<boolean>;
   /** The disk is low by the clean-up's own lines. */
   low: () => boolean;
-  /** Free disk is under what new FFU work asks at most. Unknown is not short. */
+  /** Free disk is under the floor for new FFU work (cargoFloorGB). Unknown is not short. */
   short: () => Promise<boolean>;
   /** The slot rule's plan of a low pass, for these slots only. */
   plan: (slots: string[]) => Promise<CleanupItem[]>;
-  /** The daemon's own busy checks of one item, asked before the slots' lock is taken, so a take never waits for the slow first one. */
+  /** The daemon's own busy checks of one item, asked before the slots' lock is taken, so a busy slot never takes it. Under the lock they are asked again. */
   busyNow: (it: CleanupItem) => Promise<string | undefined>;
   /** runCleanup with the daemon's guard; `busy` asks this module's checks and then the daemon's own. */
   remove: (items: CleanupItem[], busy: (it: CleanupItem) => Promise<string | undefined>) => Promise<CleanupRun>;
@@ -106,6 +106,8 @@ export class SteadySlotTrim {
       const waiter = asks.find((w) => now() - (Date.parse(w.seen) || 0) < STEADY_TRIM_ASK_MS) ?? (asks.length && (await this.d.short()) ? asks[0] : undefined);
       const why = waiter ? `the disk refused the take of worker ${waiter.session}` : this.d.low() ? 'the disk is low' : undefined;
       if (!why) return undefined;
+      const freed = state.slots.filter((s) => !s.holder && s.freedContended);
+      if (freed.length) this.once(`ffu slot trim (w11648): ${freed.map((s) => `${s.id}: kept though ${why}: freed from ${s.freedFrom ?? 'a worker'}, which may still build there`).join('; ')}`);
       const free = state.slots.filter((s) => !s.holder && !s.freedContended && /^slot\d+$/.test(s.id));
       if (!free.length || (await this.d.waits())) return undefined;
       const out: CleanupRun = { removed: [], failed: [], bytes: 0 };
