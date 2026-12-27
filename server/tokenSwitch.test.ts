@@ -889,11 +889,25 @@ test("w11685: another person's run that starts just after a refusal is neither m
   // Bo's run took the session, on Bo's account, before the turn's end was read; the last result is still that of Ann's.
   const now = { ...worker('st-1', key(B2)), kind: 'standing' as const, standingId: 'a1', status: 'running' as const, requestedBy: bo, lastResult: line, lastResultOk: false };
   w.add(now);
-  const ended = endedTurn({ account: key(B1), requestedBy: ann }, now);
+  const ended = endedTurn({ account: key(B1), requestedBy: ann, lastResult: line, lastResultOk: false }, now);
   assert.deepEqual([ended.account, ended.requestedBy, ended.status], [key(B1), ann, 'idle']);
   w.sw.turnEnded(ended);
   assert.ok(w.usage.refusedOf(key(B1)));
   assert.equal(w.usage.refusedOf(key(B2)), undefined);
   assert.equal(now.requestedBy, bo, "the session's own record is untouched");
   assert.equal(endedTurn({ account: key(B1), requestedBy: bo }, now).status, 'running', 'the same person: the run goes on');
+});
+
+test('w11685: a turn that ended well is not blamed for the refusal of the process that started just after it', (t) => {
+  const line = 'Your organization has disabled Claude subscription access for Claude Code';
+  for (const kind of ['standing', 'worker', 'orchestrator'] as const) {
+    const w = world(t);
+    const now = { ...worker('x-1', key(B2)), kind, lastResult: line, lastResultOk: false };
+    w.add(now);
+    w.sw.turnEnded(endedTurn({ account: key(B1), requestedBy: now.requestedBy, lastResult: 'All done.', lastResultOk: true }, now));
+    assert.equal(w.usage.refusedOf(key(B1)), undefined, kind);
+    // The same account: a machine's result that comes a moment after the turn's end is read.
+    w.sw.turnEnded(endedTurn({ account: key(B2), requestedBy: now.requestedBy }, now));
+    assert.ok(w.usage.refusedOf(key(B2)), kind);
+  }
 });

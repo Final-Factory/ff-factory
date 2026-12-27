@@ -6893,10 +6893,10 @@ if (!isDryRun) {
   sessions.events.on('rateLimit', (s: { info: SessionInfo }, info: RateLimitInfo) => tokenSwitch.rateLimit(s.info, info));
   // A machine's session reports its last result beside the turn's end: read it a moment later, from the store.
   sessions.events.on('turnEnd', (s: { info: SessionInfo }) => {
-    const { id, account, requestedBy } = s.info;
+    const { id, account, requestedBy, lastResult, lastResultOk } = s.info;
     setTimeout(() => {
       const info = store.sessions.get(id);
-      if (info) tokenSwitch.turnEnded(endedTurn({ account, requestedBy }, info));
+      if (info) tokenSwitch.turnEnded(endedTurn({ account, requestedBy, lastResult, lastResultOk }, info));
     }, 3_000).unref();
   });
   bus.on('event', (e: ServerEvent) => {
