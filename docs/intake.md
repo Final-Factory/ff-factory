@@ -253,6 +253,10 @@ work is a desync, a crash or a hang is filed **urgent** by itself (`server/failu
 - **A hitch is not a hang.** A hang word (hangs, freezes, stops responding) with a hitch, stutter, lag, frame-time
   spike, fps, slowness or performance word in the title or the brief's opening files nothing urgent. "Hangar" is not a
   hang, and a request about this rule itself ("urgent by default") is not one either.
+- **The word is not enough** (w11690). "No crash or hang", "does not crash", "crash reports" as a feature and "hangs off",
+  "from" or "over" something name no failure. A real one named beside such a phrase still counts, and so does an unsure
+  phrase: "should not crash", "no longer crashes", "no crash on quit", "3 crash reports". The open pull request limit
+  exempts by the same check ([orchestrators.md](orchestrators.md)).
 - **Never lowers.** A request asked for at frantic stays frantic; one below urgent is raised.
 - **Urgent approves nothing.** An intake request that needs a person's approval is still filed `approval: pending` and
   waits for a reviewer; only its place in the queue moves.
