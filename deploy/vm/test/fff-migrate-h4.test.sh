@@ -36,6 +36,10 @@ for t in "${FFF_TEST_GNU_TAR:-}" tar gtar; do
   if "$t" --version 2>/dev/null | grep -qi 'gnu tar'; then gnu_tar=$(command -v "$t"); break; fi
 done
 if [ -n "$gnu_tar" ]; then ln -sf "$gnu_tar" "$tmp/bin/tar"; fi
+# GNU cp, chown and chmod (cp -al, --reference): on a Mac set FFF_TEST_GNU_COREUTILS to the folder that has them.
+for t in cp chown chmod; do
+  [ -z "${FFF_TEST_GNU_COREUTILS:-}" ] || ln -sf "$FFF_TEST_GNU_COREUTILS/$t" "$tmp/bin/$t"
+done
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required"
 
 # Fake ss: a listener only on $FAKE_SS_LISTEN.
@@ -138,7 +142,8 @@ case "${1:-}" in
     if [ "${2:-}" = --join ]; then
       case "$3 $*" in
         */.h4-dryrun.*/hub\ *--on-copy*) [ "${FAKE_JOIN_FAIL:-}" != copy ] || { echo "h4FinalFactoryCell: the cell's work.json cannot be read as JSON" >&2; exit 1; } ;;
-        *) [ "${FAKE_JOIN_FAIL:-}" != live ] || { mkdir -p "$3/.h4-join-x"; rm -f "$3/data/h4-final-factory-cell.md"; echo "fake join died" >&2; exit 1; } ;;
+        *) [ -z "${FAKE_JOIN_LOG:-}" ] || { mkdir -p "$3/data/h4-duplicates"; echo '{"state":"removed"}' >"$3/data/h4-duplicates/removed.jsonl"; }
+          [ "${FAKE_JOIN_FAIL:-}" != live ] || { mkdir -p "$3/.h4-join-x"; rm -f "$3/data/h4-final-factory-cell.md"; echo "fake join died" >&2; exit 1; } ;;
       esac
       exit 0
     fi
@@ -556,55 +561,128 @@ echo "ok: a join that dies is taken back, inside and outside config/ and data/, 
 sum0=$(hub_sum)
 printf '{"who":"free-originals","pid":%s}' "$$" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
 h4 rollback --no-wait --by ben >/dev/null || fail "rollback beside a deletion: request failed"
+: >"$W/cell.log"
 if out=$(FFF_MEDIA_WAIT=0 h4 run-request); then fail "a rollback ran beside free-originals: $out"; fi
 printf '%s\n' "$out" | matches -F "still deletes files: roll back after it" || fail "the rollback does not say what it waited for: $out"
 [ "$sum0" = "$(hub_sum)" ] || fail "a rollback held off changed the hub"
+# The hold is there while it waits, and no snapshot yet (w11656): one taken beside the batch could miss a file it deletes.
+no_early_snapshot() { [ ! -e "$W/early-snapshot" ] || fail "$1: the rollback took its snapshot while a deletion was at work: $(cat "$W/early-snapshot")"; }
+log_when_held() {
+  local n=0
+  until [ -e "$W/run/portal.hold" ] || [ $((n += 1)) -gt 600 ]; do sleep 0.1; done
+  sleep 0.5
+  ! compgen -G "$W/srv/fff/.h4-undo.*/data" >"$W/early-snapshot" || return 0
+  rm -f "$W/early-snapshot"
+  mkdir -p "$W/srv/fff/data/h4-duplicates"
+  echo '{"state":"removed"}' >"$W/srv/fff/data/h4-duplicates/removed.jsonl"
+}
+matches "^create final-factory --port " "$W/cell.log" && ! matches "^archive" "$W/cell.log" || fail "a rollback held off left the cell down"
+[ -f "$W/units/fff-portal.service" ] && [ ! -e "$W/run/portal.hold" ] && [ ! -e "$W/srv/fff/data/migrate-h4.mutating" ] || fail "a rollback held off left the portal down or held"
+! compgen -G "$W/srv/fff/.h4-undo.*/data" >/dev/null || fail "a rollback held off left a snapshot"
 # A batch that begins the log of what went while the rollback waits for it: put back, the hub still has that log.
 sleep 300 & held=$!
 printf '{"who":"free-originals","pid":%s}' "$held" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
-( n=0; until compgen -G "$W/srv/fff/.h4-undo.*/data" >/dev/null && [ -e "$W/run/portal.hold" ] || [ $((n += 1)) -gt 600 ]; do sleep 0.1; done
-  mkdir -p "$W/srv/fff/data/h4-duplicates"; echo '{"state":"removed"}' >"$W/srv/fff/data/h4-duplicates/removed.jsonl"; kill "$held" ) &
+{ log_when_held; kill "$held"; } &
 h4 rollback --no-wait --by ben >/dev/null || fail "rollback beside a first batch: request failed"
 if out=$(FFF_MEDIA_WAIT=60 FFF_MEDIA_POLL=1 FAKE_JOIN_FAIL=live h4 run-request); then fail "a rollback passed though its join died: $out"; fi
 wait
+no_early_snapshot "a first batch"
 [ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] || fail "a rollback put back lost the log of the files that went: $out"
 rm -r "$W/srv/fff/data/h4-duplicates"
 [ "$sum0" = "$(hub_sum)" ] || fail "a rollback put back after a first batch changed more than its log"
 # The same when the wait runs out while the batch is still at work.
-log_when_held() {
-  local n=0
-  until { compgen -G "$W/srv/fff/.h4-undo.*/data" >/dev/null && [ -e "$W/run/portal.hold" ]; } || [ $((n += 1)) -gt 600 ]; do sleep 0.1; done
-  mkdir -p "$W/srv/fff/data/h4-duplicates"
-  echo '{"state":"removed"}' >"$W/srv/fff/data/h4-duplicates/removed.jsonl"
-}
 sleep 300 & held=$!
 printf '{"who":"free-originals","pid":%s}' "$held" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
 log_when_held & logs=$!
 h4 rollback --no-wait --by ben >/dev/null || fail "rollback whose wait runs out: request failed"
 if out=$(FFF_MEDIA_WAIT=5 FFF_MEDIA_POLL=1 h4 run-request); then fail "a rollback ran beside a first batch: $out"; fi
 wait "$logs"
+no_early_snapshot "a wait that ran out"
 [ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] || fail "a rollback whose wait ran out lost the log of the files that went: $out"
 rm -r "$W/srv/fff/data/h4-duplicates"
 [ "$sum0" = "$(hub_sum)" ] || fail "a rollback whose wait ran out changed more than the log"
-# And when the rollback is killed in its wait: the batch ends after it, and the next rollback puts the old snapshot back first.
+# And when the rollback is killed in its wait: nothing is changed, the portal stays held, and the next rollback goes on.
 h4 rollback --no-wait --by ben >/dev/null || fail "rollback killed in its wait: request failed"
 (export FFF_MEDIA_WAIT=60 FFF_MEDIA_POLL=1; h4 run-request >"$W/killed.out" 2>&1) & bg=$!
 log_when_held
+no_early_snapshot "a rollback to kill"
 kid=$(pgrep -P "$bg" -f fff-migrate-h4 | head -n 1 || true)
 [ -n "$kid" ] || fail "no rollback to kill in its wait: $(cat "$W/killed.out")"
 kill -KILL "$kid"
 wait "$bg" 2>/dev/null || true
 kill "$held"
 wait "$held" 2>/dev/null || true
+jq -e '.action == "rollback" and .waiting == true and .undo == ""' "$W/srv/fff/data/migrate-h4.mutating" >/dev/null || fail "the marker of a rollback killed in its wait: $(cat "$W/srv/fff/data/migrate-h4.mutating")"
+out=$(SERVICE_RESULT=signal EXIT_CODE=killed EXIT_STATUS=KILL h4 after-stop) || fail "after-stop after a rollback killed in its wait: $out"
+[ -e "$W/run/portal.hold" ] || fail "after-stop let the portal start after a rollback killed in its wait"
+res .error | matches -F "had changed nothing" || fail "after-stop does not say that nothing was changed: $(res .error)"
 h4 rollback --no-wait --by ben >/dev/null || fail "rollback after a killed one: request failed"
 if out=$(FAKE_JOIN_FAIL=live h4 run-request); then fail "a rollback after a killed one passed though its join died: $out"; fi
-printf '%s\n' "$out" | matches -F "left the hub's data half changed; putting back" || fail "the killed rollback's snapshot was not put back: $out"
+[ -f "$W/units/fff-portal.service" ] && [ ! -e "$W/run/portal.hold" ] && [ ! -e "$W/srv/fff/data/migrate-h4.mutating" ] || fail "a rollback after a killed one left the portal down or held: $out"
 [ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] || fail "a rollback after a killed one lost the log of the files that went: $out"
 rm -r "$W/srv/fff/data/h4-duplicates"
 [ "$sum0" = "$(hub_sum)" ] || fail "a rollback after a killed one changed more than the log"
 echo "ok: a rollback put back keeps the log of a deletion that began while it waited"
 printf '{"who":"free-originals","pid":%s,"began":"1"}' "$$" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
 echo "ok: a rollback waits for a deletion at work, then gives up and puts the hub back"
+
+# What free-originals logs after the snapshot is carried into it, through a link made by hand too (w11656).
+died_after_log() { # NAME LINKTARGET REALFOLDER
+  ln -s "$2" "$W/srv/fff/data/h4-duplicates"
+  h4 rollback --no-wait --by ben >/dev/null || fail "$1: request failed"
+  if out=$(FAKE_JOIN_LOG=1 FAKE_JOIN_FAIL=live h4 run-request); then fail "$1: a rollback passed though its join died: $out"; fi
+  [ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] && [ -s "$3/removed.jsonl" ] || fail "$1: the log was lost: $out"
+  [ -L "$W/srv/fff/data/h4-duplicates" ] || fail "$1: the link is gone"
+  rm "$W/srv/fff/data/h4-duplicates" "$3/removed.jsonl"
+  [ "$sum0" = "$(hub_sum)" ] || fail "$1: more than the log changed"
+}
+rm -f "$W/srv/fff/projects/final-factory/data/media-deletion.lock"
+mkdir -p "$W/srv/fff/data/kept/dups" "$W/srv/fff/config/dups" "$W/outside"
+sum0=$(hub_sum)
+died_after_log "a relative link inside data/" kept/dups "$W/srv/fff/data/kept/dups"
+died_after_log "a relative link by data/'s own name" ../data/kept/dups "$W/srv/fff/data/kept/dups"
+died_after_log "an absolute link inside data/" "$W/srv/fff/data/kept/dups" "$W/srv/fff/data/kept/dups"
+died_after_log "a link into config/" ../config/dups "$W/srv/fff/config/dups"
+died_after_log "a link outside both" "$W/outside" "$W/outside"
+rm -r "$W/srv/fff/data/kept" "$W/srv/fff/config/dups" "$W/outside"
+h4 rollback --no-wait --by ben >/dev/null || fail "no link: request failed"
+if out=$(FAKE_JOIN_LOG=1 FAKE_JOIN_FAIL=live h4 run-request); then fail "a rollback passed though its join died: $out"; fi
+[ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] || fail "a log begun after the snapshot was lost: $out"
+rm -r "$W/srv/fff/data/h4-duplicates"
+[ "$sum0" = "$(hub_sum)" ] || fail "no link: more than the log changed: $out"
+echo "ok: a rollback put back carries the log, through a link made by hand too"
+
+# An earlier run left the portal held and its snapshot is gone: a rollback that fails too does not let the portal start (w11656).
+printf '{"action":"apply","by":"ben","undo":"%s"}' "$W/srv/fff/.h4-undo.gone00" >"$W/srv/fff/data/migrate-h4.mutating"
+h4 rollback --no-wait --by ben >/dev/null || fail "rollback of a held portal: request failed"
+if out=$(FAKE_JOIN_FAIL=live h4 run-request); then fail "a rollback passed though its join died: $out"; fi
+[ "$(jq -r .undo "$W/srv/fff/data/migrate-h4.mutating")" = "$W/srv/fff/.h4-undo.gone00" ] && [ -e "$W/run/portal.hold" ] || fail "a failed rollback dropped an earlier run's hold: $out"
+[ ! -f "$W/units/fff-portal.service" ] && [ "$(res .portal)" = held ] || fail "a failed rollback started a portal an earlier run left held: $out"
+rm "$W/srv/fff/data/migrate-h4.mutating" "$W/run/portal.hold"
+touch "$W/units/fff-portal.service"
+[ "$sum0" = "$(hub_sum)" ] || fail "a failed rollback of a held portal changed the hub"
+echo "ok: a rollback that fails leaves a portal held that an earlier run left held"
+
+# --restore-backup: a folder that is not there is seen before anything is archived or stopped (w11656); one that fails later
+# leaves the hub as it was, though the snapshot is hard links to the files it writes over (cp -a unlinks those first).
+mv "$W/units/fff-portal.service" "$W/portal.unit"
+cp "$W/etc/final-factory/cell.json" "$W/cell.before"
+: >"$W/cell.log"
+for bad in "$W/no-backup" ""; do
+  if out=$(h4 rollback --restore-backup "$bad" --by ben); then fail "--restore-backup '$bad' ran: $out"; fi
+  [ ! -s "$W/cell.log" ] && cmp -s "$W/cell.before" "$W/etc/final-factory/cell.json" || fail "--restore-backup '$bad' archived the cell before it looked for the folder: $out"
+  [ "$sum0" = "$(hub_sum)" ] && [ ! -e "$W/srv/fff/data/migrate-h4.mutating" ] || fail "--restore-backup '$bad' changed the hub: $out"
+done
+if PATH="$tmp/bin:$PATH" cp --version >/dev/null 2>&1; then
+  mkdir -p "$W/old-backup/data"
+  printf '{"entries":{"old":1}}\n' >"$W/old-backup/data/vault.json"
+  if out=$(FAKE_VERIFY_FAIL_LIVE=1 h4 rollback --restore-backup "$W/old-backup" --by ben); then fail "--restore-backup passed though the vault does not verify: $out"; fi
+  [ "$sum0" = "$(hub_sum)" ] || fail "a --restore-backup that failed left the hub changed: $out"
+  rm -r "$W/old-backup"
+fi
+cp "$W/cell.before" "$W/etc/final-factory/cell.json"
+mv "$W/portal.unit" "$W/units/fff-portal.service"
+echo "ok: --restore-backup looks for its folder first, and one that fails leaves the hub as it was"
 
 # A backup does not bring back what free-originals deleted (w11651): refused before anything is stopped or written.
 mkdir -p "$W/srv/fff/data/h4-duplicates" "$W/old-backup/data"
@@ -757,7 +835,7 @@ mark_of() { echo "$W/srv/fff/data/migrate-h4.mutating"; }
 # fff-portal.service's own ExecCondition, pointed at this world's folders.
 portal_condition() {
   local cond
-  cond=$(sed -n 's/^ExecCondition=+//p' "$G/units/fff-portal.service" | sed -e "s#/srv/fff/data#$W/srv/fff/data#g" -e "s#/run/fff#$W/run#g")
+  cond=$(sed -n 's/^ExecCondition=+//p' "$G/units/fff-portal.service" | sed -e "s#/srv/fff/data#$W/srv/fff/data#g" -e "s#/run/fff#$W/run#g" -e "s#/srv/fff/\.h4#$W/srv/fff/.h4#g" -e 's/\$\$/$/g')
   [ -n "$cond" ] || fail "fff-portal.service has no root ExecCondition"
   eval "$cond"
 }
@@ -840,6 +918,43 @@ out=$(after_stop timeout killed KILL) || fail "after-stop failed: $out"
 [ -e "$W/run/portal.hold" ] && [ ! -e "$W/run/watchdog.pause" ] || fail "kill-mid-split: hold dropped or watchdog paused"
 { res .error | matches -F "the portal is HELD" && res .error | matches -F ".h4-undo."; } || fail "kill-mid-split result: $(cat "$W/srv/fff/data/migrate-h4.result.json")"
 echo "ok: a SIGKILL mid-split: after-stop keeps the portal held, resumes the watchdog and names the undo snapshot"
+
+# A SIGKILL between a put-back's two moves of data/ (w11656): no data/ at all. The portal stays held over a reboot, and
+# after-stop or the next rollback takes the first move back and goes on.
+kill_between_moves() {
+  world "$1"
+  h4 apply --no-wait --backup-target biscuit --by ben >/dev/null
+  sum0=$(hub_sum)
+  bg_run "$W/between-moves" FAKE_SPLIT_FAIL=partial FFF_H4_TEST_HANG_MOVES="$W/between-moves"
+  local kids pid
+  kids=$(pgrep -P "$KID" || true)
+  kill -KILL "$KID" 2>/dev/null || true # it first: with its sleep gone it would go on to the second move
+  for pid in $kids; do kill -KILL "$pid" 2>/dev/null || true; done
+  wait "$BG" 2>/dev/null || true
+  [ ! -e "$W/srv/fff/data" ] && compgen -G "$W/srv/fff/.h4-undo.*/data.failed" >/dev/null || fail "$1: the kill was not between the two moves: $(cat "$W/bg.out")"
+}
+rolled_back() {
+  out=$(h4 rollback --no-wait --by ben) || fail "$1: rollback request failed: $out"
+  out=$(h4 run-request) || fail "$1: rollback failed: $out"
+  [ "$sum0" = "$(hub_sum)" ] || fail "$1: the hub is not as before the split: $out"
+  [ -f "$W/units/fff-portal.service" ] && [ ! -e "$(mark_of)" ] && [ ! -e "$W/run/portal.hold" ] || fail "$1: the rollback left the portal held: $out"
+  portal_condition || fail "$1: the portal's ExecCondition still refuses after the rollback"
+}
+kill_between_moves kill-between-moves
+rm -rf "$W/run/portal.hold" # the reboot
+if portal_condition; then fail "kill-between-moves: after a reboot the portal's ExecCondition lets it start without its data"; fi
+[ -e "$W/run/portal.hold" ] || fail "kill-between-moves: the ExecCondition did not put the hold back"
+mkdir -p "$W/srv/fff/data/orchestrator-inbox" # what a message to the dispatcher makes again
+echo hello >"$W/srv/fff/data/orchestrator-inbox/m.txt"
+if portal_condition; then fail "kill-between-moves: the portal may start on a data/ that only a message made"; fi
+rolled_back kill-between-moves
+[ "$(cat "$W/srv/fff"/.h4-stray-data.*/data/orchestrator-inbox/m.txt)" = hello ] || fail "kill-between-moves: the stray data/ was not kept"
+kill_between_moves kill-between-moves-stop
+out=$(after_stop signal killed KILL) || fail "after-stop failed: $out"
+[ -e "$(mark_of)" ] && [ -e "$W/run/portal.hold" ] && [ ! -e "$W/run/watchdog.pause" ] || fail "kill-between-moves: after-stop did not bring data/ back held: $out"
+res .error | matches -F "the portal is HELD" || fail "kill-between-moves result: $(cat "$W/srv/fff/data/migrate-h4.result.json")"
+rolled_back kill-between-moves-stop
+echo "ok: a SIGKILL between the two moves of data/: the portal stays held over a reboot, and the next rollback finishes by itself"
 
 # ---- 5c. the watch over the new cell (w11540) ----
 # expect_watch_undone NAME WORDS [ENV...]: the cell does not hold before the portal starts: undone, the cause in the result.

@@ -680,7 +680,7 @@ EOF
   for word in '' '{"readOnly":true,"freePlans":["20261227T050000Z-abc123"]}' 'torn {' '{"readOnly":false}' '{"readOnly":false,"freePlans":["20261227T050000Z-abc124"]}' '{"readOnly":false,"freePlans":"20261227T050000Z-abc123"}'; do
     rm -f "$ro"; [ -z "$word" ] || printf '%s' "$word" >"$ro"
     if out=$(kpriv migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn); then fail "priv: free-originals --apply ran with ops-readonly.json '$word'"; fi
-    printf '%s' "$out" | matches 'has not asked this job for it' || fail "priv: free-originals --apply with ops-readonly.json '$word' said: $out"
+    printf '%s' "$out" | matches 'has not asked this job for it.*whole on one line' || fail "priv: free-originals --apply with ops-readonly.json '$word' said: $out"
   done
   printf '{"readOnly":false,"freePlans":["20261227T050000Z-abc123"]}' >"$ro"
   kpriv migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn --batches 2 >/dev/null || fail "priv: migrate-h4 free-originals --apply failed"
@@ -692,5 +692,25 @@ EOF
   kpriv migrate-h4 apply --port 7411 --agy-owner hub --computers beast=12/6,lothlaptop=out --backup-target biscuit --backup-dir fff-h4-backups --by ben >/dev/null || fail "priv: migrate-h4 apply failed"
   kpriv migrate-h4 rollback --by ben >/dev/null || fail "priv: migrate-h4 rollback failed"
   [ "$(cat "$klib/fffctl.log")" = "$(printf 'migrate-h4 dry-run\nmigrate-h4 dry-run --port 7411 --agy-owner hub\nmigrate-h4 dry-run --backup-target m3 --backup-dir fff-h4-backups --measure-minutes 20\nmigrate-h4 rehearse-rollback\nmigrate-h4 check-reports\nmigrate-h4 restore-reports --by lothsahn\nmigrate-h4 check-files\nmigrate-h4 check-files --missing\nmigrate-h4 copy-files --by lothsahn\nmigrate-h4 undo-copy-files --by ben\nmigrate-h4 free-originals\nmigrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn --batches 2\nmigrate-h4 check-chats\nmigrate-h4 check-chats --missing\nmigrate-h4 restore-chats --by lothsahn\nmigrate-h4 undo-restore-chats --by ben\nmigrate-h4 status\nmigrate-h4 apply --no-wait --port 7411 --agy-owner hub --computers beast=12/6,lothlaptop=out --backup-target biscuit --backup-dir fff-h4-backups --by ben\nmigrate-h4 rollback --no-wait --by ben')" ] || fail "priv: migrate-h4 args: $(cat "$klib/fffctl.log")"
+  # w11656: in a read-only diagnosis job, or with a file that cannot be read, no changing form runs, however it was wrapped; the
+  # forms that only look do.
+  for word in '{"readOnly":true,"machines":[],"freePlans":[]}' 'torn {' '{}' '{"readOnly":false}{"readOnly":true}'; do
+    printf '%s' "$word" >"$ro"
+    for bad in 'apply --by ben' 'rollback --by ben' 'restore-reports --by ben' 'copy-files --by lothsahn' 'undo-copy-files --by ben' 'restore-chats --by ben' 'undo-restore-chats --by lothsahn' \
+      'free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn'; do
+      clear_logs
+      rc=0
+      # shellcheck disable=SC2086 # the words are the arguments
+      out=$(kpriv migrate-h4 $bad) || rc=$?
+      { [ "$rc" -eq 2 ] && [ -z "$(klogs)" ]; } || fail "priv: migrate-h4 $bad ran with ops-readonly.json '$word' (exit $rc): $out"
+      printf '%s' "$out" | matches 'read-only diagnosis job' || fail "priv: migrate-h4 $bad does not say why it refuses: $out"
+    done
+    for good in 'dry-run' 'status' 'rehearse-rollback' 'check-reports' 'check-files --missing' 'check-chats' 'free-originals'; do
+      # shellcheck disable=SC2086 # the words are the arguments
+      kpriv migrate-h4 $good >/dev/null || fail "priv: migrate-h4 $good was refused with ops-readonly.json '$word'"
+    done
+  done
+  rm -f "$ro"
+  echo "ok: fff-ops-priv refuses every changing migrate-h4 form in a read-only diagnosis job"
   echo "ok: fff-ops-priv migrate-h4 passes dry-run, status, apply --no-wait --by ben, and rollback --no-wait --by ben; refuses run-request and bad options"
 fi

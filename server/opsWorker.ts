@@ -1230,6 +1230,32 @@ interface DevDriveWatch {
   callerSessionId?: string;
 }
 
+const FREE_PLAN = /\b\d{8}T\d{6}Z-[a-f0-9]{6}\b/g;
+
+/** Whether a line says not to do something (w11651). An option (--no-wait) is no such word, nor is one that only ends in "nt". */
+const forbids = (line: string) => /\b(?:not|never|no|cannot|dont|wont|cant)\b|n['\u2019]t\b/i.test(line.replace(/--\S+/g, ''));
+
+/**
+ * The free-originals plans a message allows: the whole command on one line that does not say no. A needless refusal costs a
+ * message, the other mistake costs the files; so a plan another line of the message forbids is not allowed either (w11656).
+ */
+export function namedFreePlans(body: string): string[] {
+  const lines = body.split('\n');
+  const forbidden = new Set(lines.filter(forbids).flatMap((line) => line.match(FREE_PLAN) ?? []));
+  return lines
+    .filter((line) => !forbids(line))
+    .flatMap((line) => [...line.matchAll(/\bfree-originals\s+--apply\s+--plan\s+(\d{8}T\d{6}Z-[a-f0-9]{6})\b/g)].map((m) => m[1]))
+    .filter((id) => !forbidden.has(id));
+}
+
+/** What a follow-up leaves of the plans allowed before (w11656): a line that says no takes back the plans it names, or all when it speaks of free-originals and names none. */
+export function keepFreePlans(plans: string[], body: string): string[] {
+  const no = body.split('\n').filter(forbids);
+  if (no.some((line) => /\bfree-originals\b/i.test(line) && !line.match(FREE_PLAN))) return [];
+  const gone = new Set(no.flatMap((line) => line.match(FREE_PLAN) ?? []));
+  return plans.filter((id) => !gone.has(id));
+}
+
 export class OpsWorker {
   private readonly d: OpsDeps;
   private readonly now: () => number;
@@ -1668,14 +1694,11 @@ export class OpsWorker {
       // A follow-up within the job adds requests to it; one in the person's own turn lifts a read-only job's limit (w7289).
       if (ids.length) this.job.workIds = [...new Set([...(this.job.workIds ?? []), ...ids])];
       if (theirTurn && this.job.readOnly) delete this.job.readOnly;
+      if (this.job.freePlans) this.job.freePlans = keepFreePlans(this.job.freePlans, body);
       this.job.callerSessionId = caller.id;
     }
     if (this.job && theirTurn && !this.job.readOnly && person.userId.toLowerCase() === 'lothsahn') {
-      // A line that says not to names none: a needless refusal costs a message, the other mistake costs the files.
-      const plans = body
-        .split('\n')
-        .filter((line) => !/\b(?:not|never|no)\b|n['\u2019]?t\b/i.test(line.replace(/--\S+/g, '')))
-        .flatMap((line) => [...line.matchAll(/\bfree-originals\s+--apply\s+--plan\s+(\d{8}T\d{6}Z-[a-f0-9]{6})\b/g)].map((m) => m[1]));
+      const plans = namedFreePlans(body);
       if (plans.length) this.job.freePlans = [...new Set([...(this.job.freePlans ?? []), ...plans])];
     }
     // w7289: a read-only job says so on every message, until the person's own follow-up lifts it.
@@ -1709,7 +1732,7 @@ export class OpsWorker {
   /**
    * Whether the open job is a read-only diagnosis, told to the VM's ssh wrapper too (w11622): it writes ops-readonly.json beside
    * the job record, which deploy/vm/guest/fff-ops-ssh reads on every ssh, scp and sftp of the worker. The guard calls it before
-   * every shell command. A read-only job whose file cannot be written runs nothing.
+   * every shell command. A read-only job whose file cannot be written runs nothing, unless the file there already says the same.
    */
   readOnlyGate(): { readOnly: boolean; problem?: string } {
     const readOnly = !!this.job?.readOnly && (this.d.readOnlyGuard?.() ?? true);
@@ -1721,17 +1744,35 @@ export class OpsWorker {
       fs.renameSync(`${file}.new`, file);
       return { readOnly };
     } catch (e) {
-      // What an earlier job was allowed must not stand for this one: with no file, fff-ops-priv refuses the deletion.
-      let stale = readOnly;
-      if (!readOnly) {
+      // What an earlier job was allowed must not stand for this one: with no file, fff-ops-priv refuses the deletion. On a disk
+      // that takes no change at all, the file that stays may still say what is so (w11656), so that disk can be looked at.
+      let stale = false;
+      if (readOnly) stale = !this.staleGateFits(file, true);
+      else {
         try {
           fs.rmSync(file, { force: true });
         } catch {
-          stale = true;
+          stale = !this.staleGateFits(file, false);
         }
       }
       console.warn(`ops-worker: cannot write ${file}: ${e instanceof Error ? e.message : String(e)}`);
       return { readOnly, ...(stale ? { problem: `${readOnly ? 'this is a read-only diagnosis job, and ' : ''}the file that tells the ssh wrapper ${readOnly ? 'so' : 'what this job may do'} could not be written: nothing was run` } : {}) };
+    }
+  }
+
+  /**
+   * Whether the ops-readonly.json an earlier command left, which can be neither replaced nor removed, is safe for the open job
+   * (w11656). An ordinary job needs one that limits nothing and allows no deletion; a read-only one needs its own limit in it,
+   * for the ssh wrapper goes by the file. One that cannot be read fits none.
+   */
+  private staleGateFits(file: string, readOnly: boolean): boolean {
+    try {
+      const old = JSON.parse(fs.readFileSync(file, 'utf8')) as { readOnly?: unknown; machines?: unknown; freePlans?: unknown } | null;
+      if (!old || old.readOnly !== readOnly) return false;
+      if (old.freePlans !== undefined && !(Array.isArray(old.freePlans) && old.freePlans.length === 0)) return false;
+      return !readOnly || JSON.stringify(old.machines) === JSON.stringify(this.d.machines?.() ?? []);
+    } catch {
+      return false;
     }
   }
 

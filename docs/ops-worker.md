@@ -475,11 +475,20 @@ every `REFUSED` and every `not judged`.
 
 **How the job reaches the wrapper.** Before every command of the worker the portal writes `data/ops-readonly.json` (is this
 job read-only, and each machine's system); `fff-ops-ssh`, which every `ssh`, `scp` and `sftp` of the worker goes
-through, reads it. A file it cannot read, or a check that cannot start, runs nothing. In such a job the VM's own changing
-commands (`fffctl restart`, `fffctl conf set`, `fff-machine-ssh --pin`) are refused too; `fffctl migrate-h4 free-originals
---apply`, which deletes files, by `fff-ops-priv` itself, however the command is wrapped, in every job but one whose message
-from lothsahn's orchestrator names that plan (`freePlans` in the same file). The person's own follow-up lifts the read-only
-limit for that job.
+through, reads it. A file it cannot read, or a check that cannot start, runs nothing. When the disk takes no change, so that the
+file can be neither written nor removed, a job still runs what the file that is there allows it no more than its own would
+(w11656): an ordinary job when that file says `readOnly` false and names no plan, a read-only one when it says `readOnly` true
+for the same machines and names no plan. Any other job then runs nothing. In a read-only job the VM's own changing commands
+(`fffctl restart`, `fffctl conf set`, `fff-machine-ssh --pin`) are refused too. The changing forms of `fffctl migrate-h4`
+(`apply`, `rollback`, `restore-reports`, `copy-files`, `undo-copy-files`, `restore-chats`, `undo-restore-chats`) are refused by
+`fff-ops-priv` itself, as root, however the command is wrapped (w11656), and so when the file cannot be read as one record that
+says `readOnly` false. The person's own follow-up lifts the read-only limit for that job.
+
+`fffctl migrate-h4 free-originals --apply` deletes files, so `fff-ops-priv` refuses it in every job but one whose message from
+lothsahn's orchestrator, in a turn of lothsahn's own, names that plan (`freePlans` in the same file). The whole command, `free-originals --apply
+--plan <id>`, stands on one line of the message. A plan is not given when any line that names it also says not, never, no,
+cannot or a word like don't. A later message to the same job that names a plan on such a line takes it back, whoever's turn it
+is; one that says it of `free-originals` without a plan takes back every plan (w11656).
 
 **The switch.** `opsReadOnlyGuard` in the portal's `config.json`: `on` (the default) or `off`, for an owner, applied without
 a restart. `off` leaves the header's words, as before.
