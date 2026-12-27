@@ -46,6 +46,7 @@ import { portalPrEvidence } from '../machine/evidenceGate.ts';
 import { GithubStatus } from './githubStatus.ts';
 import { BlockerWatch, ghCompileVerdict, ghEvidenceRefusal, ghPrHealth } from './blockerWatch.ts';
 import { MasterBatchWatch } from './masterBatch.ts';
+import { ScheduledRunsWatch } from './scheduledRuns.ts';
 import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
@@ -2432,6 +2433,13 @@ if (!projectFeatureSkips('batch reverts')) batchReverts.start();
 // after FF Factory opened the revert (w1180, w7754, docs/intake.md).
 const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts });
 if (!projectFeatureSkips('master batch watch')) masterBatch.start();
+// w11716: a scheduled workflow red twice in a row on a trunk files one request, FF Factory's own repo included.
+const scheduledRuns = new ScheduledRunsWatch({
+  cfg,
+  orchestrators: agents.orchestrators,
+  gh: (repo) => ghRunner(identity.systemPayer().userId, `w11716 scheduled runs of ${repo}`),
+  who: () => identity.systemPayer().userId,
+}).start();
 // w5914: a worker's "no other route" for a shell command files a request to build that route, and the waiting cards are
 // denied with the route once it deploys (server/routeRequests.ts, docs/bash-nudge.md).
 const routeRequests = new RouteRequests({ store, sessions, orchestrators: agents.orchestrators, systemPayer: () => identity.systemPayer(), lookbackDays: () => intakeSettings(cfg).lookbackDays, portalSha: () => appVersion().sha }).start();
@@ -5986,6 +5994,7 @@ function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set(
   ledgerSweep.close();
   blockerWatch.close();
   masterBatch.close();
+  scheduledRuns.close();
   ffuPostMerge.close();
   batchReverts.close();
   testHistoryCi.close();
