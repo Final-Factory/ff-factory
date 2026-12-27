@@ -12835,6 +12835,13 @@ export class Daemon {
       }
       case 'send': {
         const id = msg.info.id;
+        const portal = this.portals.only;
+        const taken = this.portals.idTaken(portal, id, this.labels.session(id));
+        if (taken) {
+          log(`start of ${id} refused: ${taken}`);
+          this.out({ type: 'failed', sessionId: id, error: taken });
+          return;
+        }
         const mine = this.childSpec(msg.spec, id);
         if ('refuse' in mine) {
           log(`start of ${id} refused: ${mine.refuse}`);
@@ -12842,7 +12849,7 @@ export class Daemon {
           return;
         }
         msg.spec = mine;
-        const portal = this.portals.only;
+        portal.sentTo.add(id);
         portal.strangers.delete(id);
         portal.removed.delete(id);
         if (isLightId(msg.spec.sandbox)) this.lightSent.set(msg.spec.sandbox!, Date.now());
@@ -13257,6 +13264,7 @@ export class Daemon {
         const erase = !this.notErasable(msg.sessionId); // w11194: asked before it is let go too
         const known = this.ownPortalKnows(msg.sessionId); // w11545: asked before it is let go; what another portal's worker left stays
         const waits = this.removalWaits(msg.sessionId); // w11194: likewise
+        portal.sentTo.delete(msg.sessionId);
         portal.strangers.delete(msg.sessionId);
         if (!portal.partKnown.has(msg.sessionId)) portal.removed.add(msg.sessionId); // w11563: one the other portal has too stays that portal's
         e?.s.stop();
