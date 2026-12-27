@@ -9632,6 +9632,13 @@ a.wc-pr:hover {
   text-align: center;
 }
 
+/* w11643: All projects' number is the sum of the others, not one more card of its own: an outline, its title says where. */
+.project-tab-badge.sum {
+  background: transparent;
+  color: inherit;
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+
 .tabs-body {
   flex: 1;
   min-height: 0;

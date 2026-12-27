@@ -1215,7 +1215,8 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
       redirect) goes through `switchProject`.
     - A later page that is no one project's (a view across projects) is one more path for the tab bar and this
       switch, not a second way to move.
-  - Each tab shows how many things wait on you there (`.project-tab-badge`, S2c), asked again every minute.
+  - Each tab shows how many things wait on you there (`.project-tab-badge`, S2c), kept current within seconds
+    ("The tab bar's counts", below). All projects shows the sum, outlined, and its hover text says where they wait.
   - **On a narrow screen the strip scrolls sideways, and an arrow says so** (w8938: a phone showed "W" for Wingman
     and nothing said the bar goes on). Names stay whole. `ProjectTabs.tsx` measures the strip (a passive scroll
     listener and a ResizeObserver; state is set only when a flag flips): more at the start once the first tab is cut
@@ -1308,6 +1309,17 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
   `/api/projects` and `/api/me` add `waiting` to each tab: the hub's own project counted at once, a cell's from its
   last answer, and none when that is over 2 minutes old. The page asks again every minute while it is visible and
   when its window comes back.
+  - **On a portal-only hub Final Factory is a cell too** (w11643, `server/tabCounts.ts`): its tab shows its cell's count.
+    The portal's own cards are no project's: `/api/projects` gives them as `portalWaiting` to who holds the portal, and
+    only All projects counts them (`allWaiting`). Before, they stood on Final Factory's tab and its own cards nowhere.
+  - **A card that opens or closes shows within about ten seconds, with no reload** (w11643). Each `POST /internal/notices`
+    answer (every 5 s) carries `waits`, a hash of the open cards from field reads alone (`waitMark`); when it moves, the
+    hub asks that cell's badge at once. A visible page asks `GET /api/projects/waiting` (`{mark}`) every 5 s and reads
+    `/api/projects` when the mark moved. The shown page's own count comes from its live state and stands over the hub's
+    answer, so a card answered there leaves its number at once. A wait only the live state shows (a report's "waiting on")
+    is found by the 15 s and one minute polls.
+  - The other-chats lookup (`POST /internal/person-asks`) carries the same list's requests as `cards`, Final Factory's
+    included, and names a project it could not read.
 
 ### 8.1 Portal settings, and the hub that is not a project (w8937)
 

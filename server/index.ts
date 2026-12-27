@@ -5,7 +5,7 @@ import './reportStart.ts';
 import { TerminalRise } from './terminalRise.ts';
 import { readUsageHistory } from './usageHistoryStore.ts';
 import http from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -202,7 +202,9 @@ import { CardCritic, sdkCardCritic } from './cardCritic.ts';
 import { PORTAL_ENTRY, PORTAL_ENTRY_NAME, quickRoute, type RouteProject } from '../shared/masterRoute.ts';
 import { NoticeLog } from './cellNotices.ts';
 import { PeerLedger } from './peerLedger.ts';
-import type { OnYou } from '../shared/waiting.ts';
+import { waitMark, type OnYou } from '../shared/waiting.ts';
+import { remoteSnapshot, workerCardsOf } from '../shared/crossChatAsk.ts';
+import { withCounts } from './tabCounts.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
 import { checkRouteBody, routeFollowUpTo, routeReplyRead } from '../shared/projectRoute.ts';
@@ -1676,14 +1678,32 @@ function onYouOf(me: NonNullable<ReturnType<typeof auth.userInfo>>): OnYou {
   return waiting.onYou(me, agents.orchestrators.homeOf(me.userId)?.info.id);
 }
 
+const shortHash = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
+let lastWaitMark: string | undefined;
+/**
+ * w11643: a short mark of what waits on anyone here (shared/waiting.ts waitMark). When it moved, the kept inputs go, so the
+ * next count is of now and not up to WAITING_KEEP_MS old.
+ */
+function waitsNow(): string {
+  const mark = shortHash(waitMark({ sessions: [...store.sessions.values()], delegations: [...store.delegations.values()], work: store.work.values() }));
+  if (mark !== lastWaitMark) waiting.drop();
+  return (lastWaitMark = mark);
+}
+/** The mark of everything on `user`'s tab bar: the page asks for the counts again when it moves. */
+function tabsMark(user: string): string {
+  const cells = projects.tabsFor(auth, user).map((t) => `${t.id}:${cellProxy?.badgeOf(t.id, user) ?? '-'}:${cellProxy?.downOf(t.id) ? 1 : 0}`);
+  return shortHash([waitsNow(), ...cells].join('\n'));
+}
+
 /** The tab bar for `user` with each project's count of what waits on them (undefined: its cell has not said lately). */
 function tabsWithCounts(user: string) {
-  return projects.tabsFor(auth, user).map((t) => {
-    const waiting = t.id === HUB_PROJECT && !cfg.cellMode ? waitingCounts([user])[user] : cellProxy?.badgeOf(t.id, user);
-    // A project the hub has no way to (w8987), or whose cell has not answered lately (w8984): its tab says it is not running,
-    // and the All projects view does not read it.
-    const down = !cfg.cellMode && t.id !== HUB_PROJECT && (!projects.cellOf(t.id) || !!cellProxy?.downOf(t.id));
-    return { ...t, ...(waiting === undefined ? {} : { waiting }), ...(down ? { down: true as const } : {}) };
+  return withCounts(projects.tabsFor(auth, user), user, {
+    cellMode: !!cfg.cellMode,
+    portalOnly: isPortalOnlyHub(cfg),
+    own: (u) => waitingCounts([u])[u] ?? 0,
+    badgeOf: (id, u) => cellProxy?.badgeOf(id, u),
+    hasCell: (id) => !!projects.cellOf(id),
+    downOf: (id) => !!cellProxy?.downOf(id),
   });
 }
 // The portal VM's agents as their own OS account (w5598, server/agentAccount.ts): the owner's setting ("warn" while unset;
@@ -2722,9 +2742,16 @@ route('GET', '/api/projects', async (req) => {
   // admin, and (w8944) who holds the portal grant, apart from any project role (auth.ts portalRole).
   // w8938: `user` is whose bar this is. The page keeps a copy in its browser to draw with its first paint, under this
   // name, and draws it only for the same login (shared/tabsCopy.ts).
+  // w11643: before the counts, so a change while they are read shows as a new mark.
+  const mark = tabsMark(username);
   if (!cfg.cellMode) await waiting.ready(); // w11141
-  return { projects: tabsWithCounts(username), current: isPortalOnlyHub(cfg) ? PORTAL_ENTRY : HUB_PROJECT, admin: auth.isAdmin(username), portal: portalOwner(username), user: username };
+  const portal = portalOwner(username);
+  // w11643: on a portal-only hub the portal's own cards are no project's: a count of their own, for who has that page.
+  const portalWaiting = isPortalOnlyHub(cfg) && portal ? { portalWaiting: waitingCounts([username])[username] ?? 0 } : {};
+  return { projects: tabsWithCounts(username), current: isPortalOnlyHub(cfg) ? PORTAL_ENTRY : HUB_PROJECT, admin: auth.isAdmin(username), portal, ...portalWaiting, mark, user: username };
 });
+// w11643: asked every few seconds by each page in view: no live state is worked out for it.
+route('GET', '/api/projects/waiting', async (req) => ({ mark: tabsMark(auth.user(req)!) }));
 /** w8937/w8944: whether `username` manages the portal itself (the master settings): the admin, or a portal owner (§8.1 H2). */
 function portalOwner(username: string | undefined): boolean {
   return !cfg.cellMode && auth.ownsPortal(username);
@@ -4771,7 +4798,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         machineUpdateStatus: (body) => cellMachineUpdates!.status(body),
         // w10801: on-demand immediate --only <cell> update triggered by the hub right after deploy verifies (or admin).
         cellUpdate: (body) => cellUpdater!.trigger(body),
-        notices: (body) => noticeLog?.answer(body) ?? { boot: 'none', seq: 0, notices: [] },
+        notices: (body) => ({ ...(noticeLog?.answer(body) ?? { boot: 'none', seq: 0, notices: [] }), waits: waitsNow() }),
         badge: () => waitingCounts(auth.accounts().map((a) => a.userId)),
         provider: () => checkCellProvider(providers.summary()),
         // w8913 S5a: the logins this portal had before it became a cell, for the hub to bring in (§9.1 step 3).
@@ -4882,7 +4909,8 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           const me = auth.userInfo(person);
           if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
           const snap = agents.orchestrators.personAsksFor(me.userId);
-          return { status: 200, body: { snapshot: snap ?? null } };
+          // w11643: its requests' cards too (a worker's question), which no orchestrator chat holds: the list the count is made from.
+          return { status: 200, body: { snapshot: snap ?? null, cards: workerCardsOf(onYouOf(me).items) } };
         },
         // w10694 (shared/masterMessage.ts): project-orchestrator -> master-orchestrator outbox & reply delivery.
         // w11534 (server/peerLedger.ts): the hub's questions about this ledger, and its answers to this one's.
@@ -6288,25 +6316,16 @@ if (cellProxy) {
   agents.orchestrators.onPersonWrote = (sid) => masterInbox.personWroteLocal(sid);
   // w9232: fetch open/recent ask_person cards and timers for a person from their remote project cells (best-effort).
   agents.orchestrators.remotePersonAsks = async (userId) => {
-    const tabs = projects.tabsFor(auth, userId).filter((t) => t.id !== HUB_PROJECT);
+    // w11643: on a portal-only hub Final Factory is a cell like the others, and was left out here.
+    const tabs = projects.tabsFor(auth, userId).filter((t) => isPortalOnlyHub(cfg) || t.id !== HUB_PROJECT);
     if (!tabs.length) return [];
     const results = await Promise.all(
       tabs.map(async (t) => {
         const cell = projects.cellOf(t.id);
-        if (!cell) return undefined;
-        try {
-          const r = await proxy.call(cell, 'POST', '/internal/person-asks', { person: userId }, true);
-          if (r.status !== 200) return undefined;
-          const parsed = JSON.parse(r.body) as { snapshot?: { chat?: string; sessionId?: string; open?: unknown[]; recent?: unknown[]; timers?: unknown[] } | null };
-          const s = parsed?.snapshot;
-          if (!s || !Array.isArray(s.open) || !Array.isArray(s.recent) || !Array.isArray(s.timers)) return undefined;
-          return { ...s, chat: t.name || s.chat || t.id };
-        } catch {
-          return undefined;
-        }
+        return remoteSnapshot(t.name || t.id, cell && (await proxy.call(cell, 'POST', '/internal/person-asks', { person: userId }, true).catch(() => undefined)));
       }),
     );
-    return results.filter((x): x is NonNullable<typeof x> => !!x) as import('../shared/crossChatAsk.ts').CrossChatSnapshot[];
+    return results;
   };
 }
 if (masterOutbox) {
