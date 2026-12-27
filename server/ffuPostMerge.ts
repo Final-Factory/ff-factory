@@ -42,6 +42,7 @@ import { dryRun } from './dryRun.ts';
 import { ghRunner } from './githubTokens.ts';
 import { cleanLine } from './intakeRules.ts';
 import { requestIdsIn } from './ledgerRules.ts';
+import { ownLedgerIds, type LedgerFacts } from './otherLedger.ts';
 import { JOB_SKIPPED, ghMasterBatch, requestsForPr, type BatchRun, type MasterBatchGh, type RunJob } from './masterBatch.ts';
 import { REAL_FAILURE, classifyMachineFailure, type MachineFailure } from './rerunGuard.ts';
 import { OPS_PEOPLE } from './opsWorker.ts';
@@ -199,8 +200,8 @@ interface Persisted {
 }
 
 export interface FfuPostMergeDeps {
-  cfg: Pick<Config, 'dataDir' | 'ffuPostMerge'>;
-  store: Pick<Store, 'work'>;
+  cfg: Pick<Config, 'dataDir' | 'ffuPostMerge'> & LedgerFacts['cfg'];
+  store: Pick<Store, 'work'> & LedgerFacts['store'];
   identity: Pick<Identity, 'systemPayer' | 'requester'>;
   orchestrators: Pick<Orchestrators, 'tellPostMergeRevert' | 'toPeople'>;
   /** The GitHub reads; default gh on the system payer's token, the culprit job of ci.yml on main. */
@@ -568,14 +569,14 @@ export class FfuPostMergeWatch {
     return true;
   }
 
-  /** The requests this pull request belongs to: those listing it, else those its description names (`Request:`, `Part of:`); undefined when the PR could not be read. */
+  /** The requests this pull request belongs to: those listing it, else those its description names (`Request:`, `Part of:`), never the other ledger's of that number (w11746); undefined when the PR could not be read. */
   private async linkedTo(s: FfuPostMergeSettings, pr: number): Promise<WorkItem[] | undefined> {
     const found = requestsForPr(this.d.store.work.values(), s.repo, pr);
     if (found.length) return found;
     try {
       const p = await this.gh.pr(s.repo, pr);
       this.readOk(`pr ${pr}`);
-      return (p ? requestIdsIn(p.body) : []).map((id) => this.d.store.work.get(id)).filter((w): w is WorkItem => !!w && !w.mergedInto);
+      return ownLedgerIds(this.d, s.repo, p ? requestIdsIn(p.body) : []).map((id) => this.d.store.work.get(id)).filter((w): w is WorkItem => !!w && !w.mergedInto);
     } catch (e) {
       this.readFailed(`pr ${pr}`, `PR #${pr} of ${s.repo}`, e);
       return undefined;

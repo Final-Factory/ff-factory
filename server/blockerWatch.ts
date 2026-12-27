@@ -157,6 +157,8 @@ export interface BlockerWatchDeps {
   githubStatus?: () => Promise<GithubStatusRead | undefined>;
   /** A pull request's head and mergeability ("owner/repo#123", w907); default gh, as for ci. */
   prHealth?: (ref: string, person?: string) => Promise<PrHealth | undefined>;
+  /** w11746: marks in a health read the numbers that are another ledger's requests (server/otherLedger.ts); absent: one ledger. */
+  otherLedgers?: (ref: string, h: PrHealth) => PrHealth;
   /** A pull request's state ("owner/repo#123"); default gh, as for ci. */
   pr?: (ref: string, person?: string) => Promise<PrState | undefined>;
   /** w2045: merge a pull request at exactly this head (merge-on-green pilot); default gh, as for ci. Throws with what GitHub said. */
@@ -1580,6 +1582,7 @@ export class BlockerWatch {
     let why = 'no answer';
     try {
       state = await (this.d.prHealth ? this.d.prHealth(ref, person) : ghPrHealth(ref, ghRunner(person, `the head of ${ref}`)));
+      if (state && this.d.otherLedgers) state = this.d.otherLedgers(ref, state);
     } catch (e) {
       why = clipLine((e as Error).message, 300);
     }
