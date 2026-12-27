@@ -646,6 +646,11 @@ export interface Config {
       softFreeGB?: number | Record<string, number>;
       /** The stale build and run output rules on every machine (server/staleOutput.ts, w459); absent: their defaults (on). */
       staleOutput?: Partial<StaleOutputSettings>;
+      /**
+       * w11648 (machine/steadySlotTrim.ts): on a computer with steady_ffu, the old build output inside a released ffu slot's
+       * target goes when the disk is low or refused a take, also with staleOutput in dry-run. "off" stops it. Absent: on.
+       */
+      steadySlotTrim?: 'on' | 'off' | Record<string, 'on' | 'off'>;
     };
     /**
      * Backlog step 2 (docs/beast-machine.md), off by default: a portal restart or update leaves the agents daemons run
@@ -973,7 +978,7 @@ export interface Config {
     messagesPerPerson?: number;
     /**
      * The model of the coordinators' routine turns, those no person's own message started (w1158, server/turnModel.ts,
-     * docs/orchestrators.md "Which model answers a turn"). Default claude-sonnet-5-5; "off" keeps every turn on `model`.
+     * docs/orchestrators.md "Which model answers a turn"). Default sonnet (the latest); "off" keeps every turn on `model`.
      * Workers never use it.
      */
     routineModel?: string | null;
@@ -1145,7 +1150,7 @@ const DEFAULTS: Omit<Config, 'sandboxRoot' | 'standingRoot' | 'repo' | 'unity' |
   protectedPaths: [],
   limits: { minFreeRamGB: 10 },
   hostDiskPaths: [],
-  // claude-fable-5-2 by its id for the pickers (w5, Ben: the Lens Scout weighing on Fable 5.2); start_agent also takes
+  // claude-fable-5-2 by its id (w5, Ben: the Lens Scout weighing on Fable 5.2); the pickers offer the families only (w11694); start_agent also takes
   // any full id of a listed family (server/workerModel.ts modelAllowed).
   models: [...DEFAULT_CONFIG_MODELS],
   // The portal-wide default is Auto (w8744, lothsahn, 2026-12-06: "The global default should always be auto for both Claude
@@ -1382,12 +1387,14 @@ export function machinePersonPlay(cfg: Pick<Config, 'machines'>, id: string): { 
 }
 
 /** What machine `id`'s daemon runs its clean-up with (config machines.cleanup, else the defaults). */
-export function machineCleanupSettings(cfg: Pick<Config, 'machines'>, id: string): { everyMinutes: number; softFreeGB: number; staleOutput: StaleOutputSettings } {
+export function machineCleanupSettings(cfg: Pick<Config, 'machines'>, id: string): { everyMinutes: number; softFreeGB: number; staleOutput: StaleOutputSettings; steadySlotTrim: 'on' | 'off' } {
   const c = cfg.machines?.cleanup;
+  const trim = typeof c?.steadySlotTrim === 'object' && c.steadySlotTrim ? (c.steadySlotTrim[id] ?? c.steadySlotTrim['*']) : c?.steadySlotTrim;
   return {
     everyMinutes: perMachine(c?.everyMinutes, id) ?? MACHINE_CLEANUP_DEFAULTS.everyMinutes,
     softFreeGB: perMachine(c?.softFreeGB, id) ?? MACHINE_CLEANUP_DEFAULTS.softFreeGB,
     staleOutput: staleOutputSettings(c?.staleOutput),
+    steadySlotTrim: trim === undefined || trim === 'on' ? 'on' : 'off',
   };
 }
 

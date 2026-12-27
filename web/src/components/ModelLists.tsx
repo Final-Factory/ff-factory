@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { ModelListView, ModelTiers } from '../../../shared/types';
-import { MODEL_CATALOG, MODEL_LIST_INFO, MODEL_TIER_INFO, catalogModel, modelLabel, type AnyModelList } from '../../../shared/modelPriority';
+import { MODEL_CATALOG, MODEL_LIST_INFO, MODEL_TIER_INFO, modelLabel, type AnyModelList } from '../../../shared/modelPriority';
 import { api } from '../api';
 import { attempt, useStore } from '../store';
 
@@ -121,7 +121,7 @@ function ModelListCard({
     <ol className="model-tier" data-testid={`model-list-${kind}-${tier}`}>
       {tiers[tier].map((m, i) => (
         <li key={m} className={m === view.model && view.tier === tier && !view.none ? 'model-row model-row-now' : 'model-row'} data-testid={`model-row-${kind}-${m}`}>
-          <span className="model-row-name" title={catalogModel(m)?.full ?? m}>
+          <span className="model-row-name" title={m}>
             {modelLabel(m)}
           </span>
           <span className="model-row-tools">

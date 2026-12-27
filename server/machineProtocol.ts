@@ -435,7 +435,7 @@ export type ToDaemon =
   /** Watch this portal's host from outside (machine/outsideWatch.ts); null: this machine does not watch. Kept on the Mac. */
   | { type: 'outside_watch'; config: OutsideWatchConfig | null }
   /** The daemon's clean-up settings (server/cleanup.ts), at connect and when they change. Kept on the machine. */
-  | { type: 'cleanup_config'; config: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; /** w7100: unset (an older portal) is "warn". */ checkoutPin?: 'warn' | 'enforce' } }
+  | { type: 'cleanup_config'; config: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; /** w11648 (machine/steadySlotTrim.ts): unset is "on". */ steadySlotTrim?: 'on' | 'off'; /** w7100: unset (an older portal) is "warn". */ checkoutPin?: 'warn' | 'enforce' } }
   /** w10899: how many ffu build slots this machine may have (shared/ffuSlotCount.ts), at connect and when it changes. Kept on the machine. */
   | { type: 'ffu_slot_count'; count: number }
   /** w10898: its memory marks for builds beside a CI job, "8/12" or "off" (shared/ciMemorySetting.ts), at connect and when they change. Kept on the machine. */
