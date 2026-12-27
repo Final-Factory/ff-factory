@@ -1083,7 +1083,7 @@ the page used to show a login form for it, a second sign-in that could not work.
   - The child asks `/admit` before each worker start and reports its census every 15 s.
   - The parent decides against its pause, an exclusive bench ticket granted, its agent limit as the machine's total,
     each project's cap, and the reserves of projects with a start refused in the last 5 minutes (with `steadyFfu`: of every
-    running child; one takes no start in its kept place while memory pressure is `warn` or `critical`).
+    running child, and a place for the holder of an ffu build slot between its turns; no such project starts anything while memory pressure is `warn` or `critical`).
   - An admitted start holds its slot until the child counts it, or for 1 minute.
   - While it has children, the parent's own starts are counted against the same total.
   - A refusal ends `(the machine's admission)` and matches `AGENT_CAP_REFUSAL`, so the cell requeues it with the

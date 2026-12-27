@@ -749,6 +749,12 @@ computer. It was made for m3 (18 GB RAM, usually 15 to 40 GB free, one build slo
   a start (docs/multi-project.md §5). One place therefore stays empty while the project has nothing to do there. It counts against
   the computer's agent limit and not as load. The computer's last place is never kept, a restart of the project's daemon loses it
   only after 5 minutes (`CHILDREN.KEEP_PLACES_MS`), and a project that leaves the computer keeps none.
+- **The slot holder's place.** The reserve is met by any one worker of the project, so it did not help the worker that holds the
+  build slot: on m3 (2026-12-27 23:01Z) one was refused 30 starts in 14 minutes, "already 3 agents mid-turn", and lost the slot. Between two turns of
+  a slot's holder, whoever's worker it is, the main daemon now keeps one free place for it alone, for 10 minutes after its last turn, its take or its last
+  refused start (`ADMISSION.SLOT_SEAT_MS`; the 10 minutes are a judgement). Others are refused with "the last free place is kept for the worker
+  that holds the ffu build slot" and go back to the queue. The agent limit still holds: with every place in use the holder
+  waits for the next free one. The computer's last place is never kept, and none is under memory pressure.
 - **Memory pressure.** While the Mac reports `warn` or `critical`, none of this lets anything through: no new FFU build is
   placed there, nobody asleep in the slot line is woken, the main daemon starts none of the agents (FFU work or not) of a project
   whose places it keeps, and the disk is judged by the usual rules. A take reads the pressure itself. Only a Mac reports memory

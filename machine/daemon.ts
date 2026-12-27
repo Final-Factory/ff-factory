@@ -338,7 +338,7 @@ import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
 import { MainRunners } from './mainRunners.ts';
 import type { CiRunnersReport } from '../shared/ciRunnerCounts.ts';
-import { ADMISSION_TAG, LEAVING_RUNS_MAX, askAdmission, reportToParentFull, type LeavingRun, type MachineHolds } from './childAdmission.ts';
+import { ADMISSION_TAG, LEAVING_RUNS_MAX, askAdmission, reportToParentFull, slotHoldersOf, type LeavingRun, type MachineHolds, type SlotHolder } from './childAdmission.ts';
 import { ChildDaemons, type HostRun } from './childDaemons.ts';
 import { ChildFenceFile } from './childFence.ts';
 import { projectToolsFlag, projectToolsLogLine, stampedLfsDir, type ProjectToolLooks } from './projectTools.ts';
@@ -2537,6 +2537,7 @@ export class Daemon {
         version: readVersion(),
         holds: () => this.machineHolds(),
         steady: () => !!this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure !== undefined,
+        slotHolders: () => this.ffuSlotHolders(),
         locks: () => ({ sharedLock: this.sharedLock, storeLock: this.storeLock.locked ? 'on' : 'off' }),
         reportReply: (project) => ({
           paused: this.pause.current(),
@@ -12419,6 +12420,17 @@ export class Daemon {
     return { ...(pressure ? { pressure } : {}), ...(guard ? { guard } : {}), ...(held ? { agentsHold: held } : {}), ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.effectiveTotalCap(), parentUsed: this.census().midTurn.length };
   }
 
+  private slotHoldersRead?: { at: number; slots: ReturnType<typeof readSlotState>['slots'] };
+  /** w11648: who holds this computer's ffu build slots, for the place its admission keeps for them. One admission asks several times: slots.json is read at most every 2 s. */
+  private ffuSlotHolders(): SlotHolder[] {
+    const root = this.cfg.root;
+    if (!root) return [];
+    const mid = new Set(this.census().midTurn.map((a) => a.id));
+    const now = Date.now();
+    if (!this.slotHoldersRead || Math.abs(now - this.slotHoldersRead.at) > 2000) this.slotHoldersRead = { at: now, slots: readSlotState(root).slots };
+    return slotHoldersOf(this.slotHoldersRead.slots, mid);
+  }
+
   /** w8913 S3 / w8946: a child's census + grow state to its parent; syncs parent pause, devDriveHold, and hubSessions. */
   private reportToParent(linked: boolean): void {
     const file = this.cfg.parentAdmission;
@@ -12460,13 +12472,13 @@ export class Daemon {
     const why = this.localStartRefusal(spec, sessionId);
     if (why || !this.children?.active()) return why;
     // w8913 S3 (review F13): while this machine runs children, its own starts count theirs against the machine's total too.
-    return this.children.admission.parentRefusal(this.census().midTurn.length, this.effectiveTotalCap(), Date.now());
+    return this.children.admission.parentRefusal(this.census().midTurn.length, this.effectiveTotalCap(), Date.now(), sessionId);
   }
 
   /** Why no further agent may be mid-turn here: the machine's agent limit alone (w10894), its children's agents included. */
-  private limitRefusal(): string | undefined {
+  private limitRefusal(sessionId: string): string | undefined {
     const counted = this.census().midTurn;
-    return agentLimitRefusal(counted, this.effectiveTotalCap()) ?? (this.children?.active() ? this.children.admission.parentRefusal(counted.length, this.effectiveTotalCap(), Date.now()) : undefined);
+    return agentLimitRefusal(counted, this.effectiveTotalCap()) ?? (this.children?.active() ? this.children.admission.parentRefusal(counted.length, this.effectiveTotalCap(), Date.now(), sessionId) : undefined);
   }
 
   /** w11545: a folder where the other project's worker is, or a game sandbox that is about to be another project's. */
@@ -13124,7 +13136,7 @@ export class Daemon {
         const wakes = () => !isMidTurn(this.entries.get(id)!.s.info) && !isMidTurn(msg.info);
         // w11735: a message that may only go to a running process: with none here, it goes back and the portal starts it anew.
         const gone = () => (msg.spec.liveOnly && !this.entries.get(id)?.s.live ? `${id} ${NOT_RUNNING}` : undefined);
-        const refusal = () => gone() ?? this.placeMoved(msg.spec) ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal() : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy)) ?? this.runPlace(msg.spec, id);
+        const refusal = () => gone() ?? this.placeMoved(msg.spec) ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal(id) : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy)) ?? this.runPlace(msg.spec, id);
         const deliver = (attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
           try {
             const why = refusal();
