@@ -1281,8 +1281,12 @@ design. While the portal is not connected, no closed worker's folder goes. A sta
 This holds for the main daemon and a project's own, on every OS. A worker the portal removes loses its folder without the wait, but
 keeps it while a request that is not closed, a check-in or the other daemon on the root holds it; the portal no longer knows such a
 worker, so no later pass takes the folder. The first pass after a daemon starts finds every wait at its start, so the second comes as
-soon as the wait can be over. The portal host's own clean-up of the system temp folder does not ask yet: it only matters for a daemon
-there with no `temp_dir`.
+soon as the wait can be over. The portal host's own clean-up of the system temp folder follows the same rule (w11652,
+`server/hostWorkerTemps.ts`), from the portal's own records (`server/machines.ts` `notClosed`): it matters for a daemon there with no
+`temp_dir`. A session removed from the portal no longer loses its folder there at once: the same pass takes it,
+by the same rule (an open request, a check-in, a queued message or requests in the other portal still hold it), and keeps one with
+unpushed work. `data/removed-worker-temps.json` remembers such sessions over a restart, since a folder of a worker the portal does
+not know stays. A daemon there still removes a removed worker's folder itself, as above.
 
 **A worker that said DONE itself: its temp folder is erased, unpushed work in it too (w11194).** lothsahn (2026-12-25): "can we just
 give the workers clear instructions that when they are done that the temp folder is going to be erased and everything they need saved

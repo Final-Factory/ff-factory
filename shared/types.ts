@@ -4822,7 +4822,8 @@ export type ServerEvent =
   | { type: 'state'; state: AppState }
   | { type: 'live'; views: LiveViewInfo[] }
   | { type: 'session'; session: SessionInfo }
-  | { type: 'session_removed'; id: string }
+  /** `wakeAt`: the check-in it still had (w11652). */
+  | { type: 'session_removed'; id: string; createdAt?: string; wakeAt?: string }
   | { type: 'report'; report: ReportSummary }
   | { type: 'standing'; agent: StandingAgent }
   | { type: 'standing_removed'; id: string }

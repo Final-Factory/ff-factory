@@ -614,9 +614,10 @@ export class Store {
   }
 
   removeSession(id: string) {
+    const { wakeAt, createdAt } = this.sessions.get(id) ?? {};
     this.sessions.delete(id);
     this.save();
-    emit({ type: 'session_removed', id });
+    emit({ type: 'session_removed', id, ...(createdAt ? { createdAt } : {}), ...(wakeAt ? { wakeAt } : {}) });
   }
 
   putStanding(a: StandingAgent) {
