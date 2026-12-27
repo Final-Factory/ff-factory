@@ -3,10 +3,10 @@ import { gitSpawnSync } from './safeGit.ts'; // w6099: these checkouts' origins 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { FFU_SERVER_GROUP, FFU_SLOTS_DEFAULT_MAX, ffuServerExes, ffuSlotMain, readSlotState, slotCargoHome, slotFree, realFfuSlotDeps, slotBin, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, slotsReport, runFfuSlotSweep, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOT_CONTENDED_IDLE_MS, FFU_SLOT_CONTENDED_WAIT_MS, FREED_FRESH_MS, namesPath, slotInUse, FFU_SLOTS_PER_WORKER, RESCUE_GIT_IDENTITY, RESCUE_RETRY_MS, rescueIdentity, setAside, fileBusy, takeSlotWaiting, slotRunnerNode, slotRunnerProblem, cargoConfigRunnerNode, writeSlotCargoConfig, crlfCopies, sessionPriority, keptUpstream, slotBranchName, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { tmpDir } from './testTmp.ts';
 import type { CleanupGuard } from './cleanup.ts';
 import { installLeftoverSettings, planInstallLeftovers, type ProcLite } from './installLeftovers.ts';
 import { writeCargoUnit, type FakeUnit } from './cargoGraphFixture.ts';
@@ -49,8 +49,7 @@ export function git(args: string[], cwd?: string) {
 
 /** An install folder and an "origin" ffu repo with main and a branch `feat`. */
 export function world(t: { after: (fn: () => void) => void }) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w3764-'));
-  t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
+  const base = tmpDir('ff-w3764-', t);
   const work = path.join(base, 'src');
   fs.mkdirSync(work);
   git(['init', '-q', '-b', 'main'], work);

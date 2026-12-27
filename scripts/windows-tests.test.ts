@@ -80,6 +80,13 @@ test('windows tests: windows.yml runs when a pull request touches a listed test,
   assert.match(yml, /grep -vE '\^\\s\*\(#\|\$\)' \.github\/windows-tests\.txt/, 'the job runs the listed files');
 });
 
+test('windows tests: the daily run gives node the patterns npm test has, quoted, never the files one by one (w11713)', () => {
+  // Windows takes 32,767 characters on one command line; the 1,300 files' names passed that and no shard ran a test.
+  const quoted = /^ *files=\(('[^)]*')\)$/m.exec(yml)?.[1] ?? '';
+  const npm = (JSON.parse(readLf(path.join(ROOT, 'package.json'))) as { scripts: { test: string } }).scripts.test;
+  assert.deepEqual([...quoted.matchAll(/'([^']+)'/g)].map((m) => m[1]), npm.split(' ').filter((w) => w.endsWith('.test.ts')));
+});
+
 test('windows tests: the path filter reads globs as GitHub does', () => {
   assert.ok(globMatches('machine/**', 'machine/a/b.ts'));
   assert.ok(globMatches('**/*.ps1', 'scripts/worker/x.ps1'));

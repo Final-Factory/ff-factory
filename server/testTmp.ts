@@ -4,6 +4,8 @@
 // tmpDir(prefix, t) removes the folder after that test (t.after); tmpDir(prefix) removes it when the test file's process
 // exits, for a helper that has no test context. Either way a folder that cannot be removed fails the file, naming it: a
 // handle still open is a leak to fix, never a removal to skip.
+// w11713: a test's hooks run in the order they were added, so a daemon the test shuts down in a later hook could write its
+// state after the folder went, and leave it behind again. What is there when the process exits is removed then.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,12 +22,10 @@ export function removeTmp(dir: string): void {
 export function tmpDir(prefix: string, t?: { after: (fn: () => void) => void }): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   if (t) t.after(() => removeTmp(dir));
-  else {
-    atExit.add(dir);
-    if (!hooked) {
-      hooked = true;
-      process.on('exit', removeAtExit);
-    }
+  atExit.add(dir);
+  if (!hooked) {
+    hooked = true;
+    process.on('exit', removeAtExit);
   }
   return dir;
 }

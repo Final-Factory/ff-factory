@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
+import { tmpDir } from '../server/testTmp.ts';
 import { checkPlayerArchive } from './playerArchive.ts';
 import { cacheTarget, installPlayer, packPlayer } from './playerCache.ts';
 
@@ -14,9 +14,7 @@ const SHA = '670a034960aa11bb22cc33dd44ee55ff66778899';
 const here = cacheTarget()!;
 
 function tmp(t: { after: (f: () => void) => void }): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'w10944-'));
-  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
-  return d;
+  return tmpDir('w10944-', t);
 }
 
 interface M {

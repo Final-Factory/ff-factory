@@ -151,6 +151,17 @@ Known causes, so a future failure can be named at once:
   (`coordinatorContext`), a bench-queue stand-in left polling after a failed assert (the 15-minute hang of 2026-10-22), and
   w1755's C:-install rule (`installFolderFence`). A pull request runs only `.github/windows-tests.txt`; run the whole suite
   on a branch that touches shared test helpers: `gh workflow run windows.yml --ref <branch> -f all=true`.
+- **The daily whole-suite Windows run was red every day from 2026-12-17** (w11713). Until 12-24 it ran and one to a few
+  tests failed: `\` paths compared with `/`, a fake that did not know Windows' git flags, a test binary without `.exe`.
+  From 12-25 no shard started node ("Argument list too long", exit 126): the test files' names had outgrown Windows'
+  32,767 characters for one command line. The step gives node quoted patterns now (`scripts/windows-tests.test.ts`).
+  A red step may have run no test: look for the shard's `tests N` line before you read its failures.
+  Six shards then hit the 20-minute watchdog, so the whole suite has ten; a pull request's listed files keep six. To try a
+  fix on Windows in a few minutes, run only its files: `gh workflow run windows.yml --ref <branch> -f files="<file> <file>"`.
+  What had piled up: an absolute path given to `import()` or `--test-reporter` without `pathToFileURL`, and test folders
+  left in the temp folder. A test's `t.after` hooks run in the order they were added, so a daemon shut down in a later
+  hook wrote its state after the folder went; `tmpDir` (`server/testTmp.ts`) removes that at exit now. A child process must
+  have ended before its folder is removed.
 - **A Linux unit run that stalled whole** (once in 291 runs, 2026-10-22, run 39839493504 on main): the watchdog ended it
   at 10 minutes (a run takes 220 s median, 283 s at most) listing nearly every file's tests in flight since about 176 s
   in, so no single test hung; the cause is unknown (a guess: the runner itself stalled). Re-run it; if it comes back,

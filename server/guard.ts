@@ -40,7 +40,7 @@ import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import type { CrashHoldMark } from '../shared/types.ts';
 import { ownerOnlyWhy } from './githubAuthority.ts';
-import { FROM_INPUT, shellSteps, type ShellStep } from './shellSteps.ts';
+import { FROM_INPUT, shellSteps, startedSteps, type ShellStep } from './shellSteps.ts';
 import { TEXT_FLAG, powershellDir, powershellEnv, powershellReadable, powershellWithoutText, type ShellEnv } from './powershellPaths.ts';
 
 /**
@@ -459,7 +459,7 @@ export function sandboxGuard(opts: {
         checkWinDetachedConsole(cmd) ??
         checkWholeDiskSearch(cmd, disk(input.cwd || opts.sandboxPath)) ??
         (opts.workerRoot ? checkOutsideRootDelete(cmd, { root: opts.workerRoot, cwd: input.cwd || opts.sandboxPath, allow: [opts.sandboxPath], saveTag }) : undefined) ??
-        (tool === 'PowerShell' && opts.workerRoot ? checkGitBashPathInPowerShell(cmd, opts.workerRoot) : undefined) ??
+        (shellOf(input) === 'PowerShell' && opts.workerRoot ? checkGitBashPathInPowerShell(cmd, opts.workerRoot) : undefined) ??
         (opts.workerRoot ? checkOffDriveScan(cmd, { root: opts.workerRoot, cwd: input.cwd || opts.sandboxPath, allow: [opts.sandboxPath, ...(daemon ? [daemon.dir] : [])] }) : undefined);
       if (reason) return deny(reason);
       if (opts.tmpWriteEnforce) {
@@ -467,7 +467,7 @@ export function sandboxGuard(opts: {
         // command run: a bug in the fence must not lock a worker out of its shell.
         let tmp: string | undefined;
         try {
-          tmp = checkSystemTempWrite(cmd, { root: opts.workerRoot, temp: opts.env?.TMPDIR, sandbox: opts.sandboxPath, cwd: input.cwd || opts.sandboxPath, home: opts.home, env: opts.env, shell: tool, bashTmp: opts.gitBashTmp ?? (() => gitBashTmpSync(opts.env ?? process.env)) });
+          tmp = checkSystemTempWrite(cmd, { root: opts.workerRoot, temp: opts.env?.TMPDIR, sandbox: opts.sandboxPath, cwd: input.cwd || opts.sandboxPath, home: opts.home, env: opts.env, shell: shellOf(input), bashTmp: opts.gitBashTmp ?? (() => gitBashTmpSync(opts.env ?? process.env)) });
         } catch {
           tmp = undefined;
         }
@@ -478,7 +478,7 @@ export function sandboxGuard(opts: {
       if (opts.env?.[OWN_TEMP_VAR] === 'on') {
         let other: string | undefined;
         try {
-          other = checkOtherTempWrite(cmd, { root: opts.workerRoot, temp: opts.env.TMPDIR, sandbox: opts.sandboxPath, cwd: input.cwd || opts.sandboxPath, home: opts.home, env: opts.env, shell: tool, bashTmp: opts.gitBashTmp ?? (() => gitBashTmpSync(opts.env ?? process.env)) });
+          other = checkOtherTempWrite(cmd, { root: opts.workerRoot, temp: opts.env.TMPDIR, sandbox: opts.sandboxPath, cwd: input.cwd || opts.sandboxPath, home: opts.home, env: opts.env, shell: shellOf(input), bashTmp: opts.gitBashTmp ?? (() => gitBashTmpSync(opts.env ?? process.env)) });
         } catch {
           other = undefined;
         }
@@ -2656,6 +2656,9 @@ function endsAsAnother(text: string, steps: readonly ShellStep[] | undefined, se
   return 'Running `ff-leftovers end` with FF_SESSION_ID set to anything but your own session is refused (w11665): it would end what another worker started. Run `ff-leftovers end` as it is: your shell already has your session\'s id. If another session left something running, say so in your report; FF Factory ends it by itself.';
 }
 
+const sameSteps = (a: readonly ShellStep[], b: readonly ShellStep[]) =>
+  a.length === b.length && a.every((s, i) => s.scope === b[i].scope && s.words.length === b[i].words.length && s.words.every((w, k) => w === b[i].words[k]));
+
 /** One reading of a command (lineReadings), judged by its text and then word by word (server/shellSteps.ts): either refuses. */
 function checkReading(command: string, ctx: ShellContext | undefined, ps: boolean): string | undefined {
   const judge = (text: string): string | undefined => {
@@ -2665,10 +2668,18 @@ function checkReading(command: string, ctx: ShellContext | undefined, ps: boolea
     if (other) return other;
     const refused = checkShellText(steps ? withDirSpaces(text, ctx?.shell === 'PowerShell') : text, ctx);
     if (refused || !steps) return refused;
-    const asText = ctx?.deletes?.splice(0) ?? [];
-    const stepped = checkShellText(text, ctx, steps);
-    if (ctx?.deletes && !ctx.deletes.length) ctx.deletes.push(...asText);
-    return stepped;
+    const again = (read: ShellStep[]): string | undefined => {
+      const before = ctx?.deletes?.splice(0) ?? [];
+      const answer = checkShellText(text, ctx, read);
+      if (ctx?.deletes && !ctx.deletes.length) ctx.deletes.push(...before);
+      return answer;
+    };
+    const stepped = again(steps);
+    if (stepped) return stepped;
+    // w11681: and with what it starts, in the folder it starts it in.
+    const started = startedSteps(text, ctx?.shell);
+    if (started === 'too deep') return 'A command that starts commands more than 12 deep is refused (w11681): the check does not follow it that far. Run the inner command on its own.';
+    return started && !sameSteps(started, steps) ? again(started) : undefined;
   };
   if (ps) return judge(command);
   // w11653: `H='Accept: ...'; gh api -H "$H" ...` is judged with the value in the variable's place, for the repo guard.

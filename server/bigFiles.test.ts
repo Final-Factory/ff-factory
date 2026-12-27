@@ -165,7 +165,7 @@ test('w11540: a scan killed midway goes on where it stopped, and reads again onl
   // What a kill leaves: a and b finished (b had two), the line of c cut short, and a masked copy half written by a process now gone.
   fs.writeFileSync(
     path.join(dir, SCRUB_PROGRESS),
-    [JSON.stringify({ version: SCRUB_VERSION }), JSON.stringify(['transcripts/a.jsonl', stamp('a.jsonl'), 0]), JSON.stringify(['transcripts/b.jsonl', stamp('b.jsonl'), 2]), '["transcripts/c.js'].join('\n'),
+    [JSON.stringify({ version: SCRUB_VERSION }), JSON.stringify([path.join('transcripts', 'a.jsonl'), stamp('a.jsonl'), 0]), JSON.stringify([path.join('transcripts', 'b.jsonl'), stamp('b.jsonl'), 2]), '["transcripts/c.js'].join('\n'),
   );
   const gone = spawnSync(process.execPath, ['-e', '']).pid;
   fs.writeFileSync(path.join(tr, `c.jsonl.scrub-${gone}.tmp`), 'half');

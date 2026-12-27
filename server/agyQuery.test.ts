@@ -194,6 +194,28 @@ test('w11676: the guards are told that a shell call on Windows runs in PowerShel
   }
 });
 
+test('w11681: the guards judge every command and folder of a shell call, and one refusal refuses it', async (t) => {
+  for (const [raw, count, answer] of [
+    [{ CommandLine: 'ls', WaitMsBeforeAsync: 500 }, 1, 'ran it'],
+    [{ CommandLine: 'ls', command: 'bad' }, 2, 'not allowed'],
+    [{ CommandLine: 'ls', Cwd: 'fenced' }, 2, 'not allowed'],
+    [{ CommandLine: 'ls', Cwd: 'free' }, 2, 'ran it'],
+  ] as const) {
+    const seen: string[] = [];
+    const guard = async (i: unknown) => {
+      const { cwd, tool_input } = i as { cwd: string; tool_input: { command: string } };
+      seen.push(`${tool_input.command} in ${cwd}`);
+      return tool_input.command === 'bad' || path.basename(cwd) === 'fenced' ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: 'fenced' } } : {};
+    };
+    const r = run({ permissionMode: 'bypassPermissions', hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [guard] }] } });
+    t.after(() => r.q.close());
+    await r.until((m) => m.type === 'system');
+    r.input.push(`shell ${JSON.stringify(raw)}`);
+    assert.equal(textOf(await r.until(isResult)), answer);
+    assert.equal(seen.length, count);
+  }
+});
+
 test('a PreToolUse guard that denies stops the tool before canUseTool is asked', async () => {
   let asked = 0;
   const r = run({

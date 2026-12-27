@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { addEvent, check, lingerS, runLine, type FileTime, type RunTimes } from './test-file-times.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
@@ -44,7 +45,7 @@ test('w10337: a slow start is not a handle left open; a process that lives on af
   const out = path.join(dir, 'times.json');
   const env: NodeJS.ProcessEnv = { ...process.env, FF_TEST_FILE_TIMES: out };
   delete env.NODE_TEST_CONTEXT;
-  execFileSync(process.execPath, ['--test', `--test-reporter=${path.join(import.meta.dirname, 'test-file-times.ts')}`, 'start.test.mjs', 'linger.test.mjs'], { cwd: dir, env });
+  execFileSync(process.execPath, ['--test', `--test-reporter=${pathToFileURL(path.join(import.meta.dirname, 'test-file-times.ts')).href}`, 'start.test.mjs', 'linger.test.mjs'], { cwd: dir, env });
   const run = JSON.parse(fs.readFileSync(out, 'utf8')) as RunTimes;
   const rows = run.files;
   assert.ok(rows.every((r) => r.endMs! >= r.wallMs && r.endMs! <= run.endMs), JSON.stringify(run));

@@ -90,13 +90,14 @@ test('w10356: after a profile change (ffu split-debuginfo dropped, w10522) the o
   };
   const cgu = 'ffu_sim.abc123-cgu.0.rcgu';
   const old = [put(`ffu_sim-2222222222222222.${cgu}.dwo`, 8), put(`ffu_sim-2222222222222222.${cgu}.o`, 8), put('glam-1111111111111111.glam.abc123-cgu.0.rcgu.dwo', 9)];
-  const exeOld = put('it-2222222222222222', 8, 0o755);
+  const exe = process.platform === 'win32' ? '.exe' : ''; // Windows has no execute bit: cargo's name tells
+  const exeOld = put(`it-2222222222222222${exe}`, 8, 0o755);
   const o = { keepHours: 1, settleMs: 15 * 60_000, now: NOW };
 
   const half = await planCargoSweep(target, o);
   assert.ok(old.every((p) => !half.paths.includes(p)), 'its test binary is still the newest of its name: the old build stays until that is built again');
 
-  put('it-4444444444444444', 0.5, 0o755);
+  put(`it-4444444444444444${exe}`, 0.5, 0o755);
   const r = await planCargoSweep(target, o);
   for (const p of [...old, exeOld]) assert.ok(r.paths.includes(p), path.basename(p));
   assert.ok(!r.paths.some((p) => /-(3{16}|4{16})/.test(path.basename(p))), 'the new build stays whole');

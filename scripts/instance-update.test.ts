@@ -47,7 +47,7 @@ function world(names: string[], o: { headOf?: Record<string, string>; failBuild?
     },
     git(cwd, args) {
       const n = byApp(cwd);
-      calls.push(`${n}: git ${args.filter((a) => !a.startsWith('-') && a !== 'advice.detachedHead=false').join(' ')}`);
+      calls.push(`${n}: git ${args.filter((a) => !a.startsWith('-') && a !== 'advice.detachedHead=false' && a !== 'core.symlinks=false').join(' ')}`);
       if (args[0] === 'rev-parse' && args[1] === 'HEAD') return { code: 0, out: head[n] + '\n' };
       if (args[0] === 'rev-parse') return { code: 0, out: (args[3].startsWith('b') ? B : A) + '\n' };
       // An instance updated ahead of the lead: its HEAD is not an ancestor of the lead's commit.

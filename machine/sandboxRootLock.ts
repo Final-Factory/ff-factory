@@ -144,11 +144,12 @@ export interface RootAuditDeps {
 }
 
 /** Names the daemons make: light folders and their trash, slots (another project's daemon makes some here too) and their remakes. */
-const LIGHT_NAME = /^(agent\d{1,3}|\.trash-agent\d{1,3}-\d+|own-.+|.+\.ffclean-\d+)$/;
+const LIGHT_NAME = /^(agent\d{1,3}|\.trash-agent\d{1,3}-\d+(\.look)?|own-.+|.+\.ffclean-\d+)$/;
 const SLOT_NAME = /^slot\d+$/;
 /** The daemon's worker notes (sandboxWorkers.ts), what a move to a new root or a dev drive sets aside, a clean-up's aside name. */
 export const DAEMON_NAME = /^(\.ff-workers|\.ffw-rehome|.+\.before-dev-drive(-\d+)?|.+\.ffclean-\d+)$/;
-const shown = (n: string): string => JSON.stringify(n.slice(0, 80));
+/** The end of a long path: its last part is the name the line is about. */
+const shown = (n: string): string => JSON.stringify(n.slice(-80));
 
 /**
  * The minute-by-minute look at the two folders: names no daemon makes (what "on" refuses), and looks where the folder

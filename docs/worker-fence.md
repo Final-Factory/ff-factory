@@ -1192,6 +1192,8 @@ Permission denied. No worker may delete it, so it stays.
 `checkSystemTempWrite` on every Bash and PowerShell command before it runs. It refuses one that writes into a system temp
 folder outside the worker's own folders and names its own `$TMPDIR` (`tmpWriteMessage(..., 'refuse')`). The command does not run,
 so nothing is left behind.
+A Gemini worker's shell calls are all named Bash, but on Windows its shell is PowerShell: this check, the one for another worker's
+temp folder and the one for Git Bash's spelling of the worker root read them as PowerShell there (w11693, `shellOf`).
 
 `server/tmpWriteFence.ts` reads the command's text. The system temp folders are:
 - `/tmp`, `/var/tmp`, `/private/tmp` and `/var/folders`, on every OS (Git Bash's `/tmp` on Windows too);
@@ -1251,10 +1253,20 @@ commands that read a temp folder through the parser. All 13 writes were seen and
 
 ## An error in the guard itself (w11665)
 
-Claude Code lets a tool call go ahead when its PreToolUse hook throws. So a worker's guards (the command guard, a standing
-worker's guard and the GitHub spend check) run inside `failClosed` (`server/failClosed.ts`): their own error refuses that call.
+Claude Code lets a tool call go ahead when its PreToolUse hook throws. So every PreToolUse hook FF Factory registers runs
+inside `failClosed` (`server/failClosed.ts`): its own error refuses that call.
+
+| session | hooks | how it hears a changed `guardErrors` |
+|---|---|---|
+| worker, standing worker (`server/launch.ts`) | the command guard, the standing workers' guard, the GitHub spend check, the Unity editor's queue (w11670) | its process starts again (below) |
+| dispatcher and people's orchestrators (`server/agents.ts`, w11670) | the secret read guard, the old review paths, the memory guard | at its next call: they run in the portal and read the setting live |
+| operations worker (`server/agents.ts`, w11670) | its one guard | at its next call, the same way |
+
+A Gemini session (`server/agyQuery.ts`) has no hooks of its own: it runs the ones above from the same options. The portal's
+one-off Claude calls (the intake's readers, the card check and the like) register none.
+
 The refusal gives the error, says to send the call again and then in a simpler form, and names the switch below. The daemon log
-gets `w11665 <check> check error on <tool> (refused): <error type> <where in the code>`, never the command or the message.
+(the portal's, for orchestrators and the operations worker) gets `w11665 <check> check error on <tool> (refused): <error type> <where in the code>`, never the command or the message.
 
 **The way back, which needs nobody at the machine and no deploy:** config `guardErrors`, an owner's key (`set_app_config` or
 the portal's settings).
@@ -1264,14 +1276,23 @@ the portal's settings).
 
 The portal sends the mode in each worker's launch spec. An idle worker started with another mode restarts before its next
 message; one with background work running, or a night run, keeps its mode until that ends. A standing worker takes it at its
-next run. Every tool that is not
+next run. After a restart of the portal, which mode a running worker has is not known: it restarts for `"warn"`, but one
+started with `"warn"` keeps it until its process next starts. Every tool that is not
 judged by a broken check, and every worker's plain message, still works, so a worker can end its turn and say what broke.
+
+**A broken check cannot stop the change of the setting** (w11670). From an orchestrator, `set_app_config` with the key
+`guardErrors`, and the `ToolSearch` that loads that tool, go ahead when a check breaks on them, with a log line. Who may change
+it is still the tool's own check, and nothing else is let through. The operations worker cannot change config, so it reports.
+The portal's settings page runs no hook.
 
 - **Not the SDK's `onFailure: 'block'`:** it gives the worker no text, so no way back, and a Claude Code that does not know it
   refuses to start.
-- **A hook that hangs** blocks the call at its time limit already (Claude Code's default, 600 s); `"warn"` does not change that.
+- **A hook that hangs** blocks the call at its time limit already (Claude Code's default, 600 s); `"warn"` does not change that. A Gemini session has no such limit: the call stays waiting.
 - **An error the guard handles itself** (the temp write fence above, an unreadable remote) keeps its own rule.
-- **Not covered:** the unity editor's gate and the orchestrators' and operations worker's hooks.
+- **The editor's queue** (`machine/editorBenchGate.ts`) keeps its time limit and its answers: a wait that runs out is its own
+  "Queued" refusal, and no queue to ask (no script, no python, a failed ticket) still lets the call go, as designed.
+- **Not covered:** PostToolUse hooks, which run after the call and refuse nothing, and the hooks a repository's or a plugin's
+  own settings bring, which Claude Code runs itself. `scripts/promptEval.ts`, a test tool, has its own recorder.
 
 ## Own temp folder only (w11505, every OS)
 

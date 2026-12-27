@@ -102,6 +102,8 @@ export interface CleanupFacts {
   warnFreeGB?: number;
   /** w11648: the pool's steadyFfu: how `ffu-slot` judges a warm slot's disk and its disk line (machine/ffuSlots.ts). Absent: off. */
   steadyFfu?: boolean;
+  /** w11648: since when (ISO) the portal could have resumed a worker asleep in the slot line (machine/ffuSlotPlaces.ts SleeperClock). Absent: not known, so a sleeper is not passed. */
+  sleepersSince?: string;
   /**
    * w8391: the daemon trims the Library seed's stale cache entries itself on every clean-up pass (machine/daemon.ts
    * trimSeedLibrary). A worker's `remove` of one failed with EPERM on m3 (422 rows, 8.3 GB): the shared lock (w5615) keeps

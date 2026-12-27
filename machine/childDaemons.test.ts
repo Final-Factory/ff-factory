@@ -42,10 +42,10 @@ const VERSION = (() => {
   }
 })();
 
-const until = async (what: string, cond: () => boolean, ms = 20_000) => {
+const until = async (what: string, cond: () => boolean, ms = 20_000, more = () => '') => {
   const end = Date.now() + ms;
   while (!cond()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}${more()}`);
     await new Promise((r) => setTimeout(r, 25));
   }
 };
@@ -140,7 +140,8 @@ function daemonSpawn(made: { args: string[]; opts: SpawnOptions; d: Daemon; proc
     const file = args[args.length - 1];
     const cfg: DaemonConfig = withRootDefaults({ ...(JSON.parse(fs.readFileSync(file, 'utf8')) as DaemonConfig), configFile: file });
     cfg.token = readToken(cfg);
-    Object.assign(cfg, { claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null });
+    // A child always wants its fence, and Windows' needs a program to make the Low copy of: node stands in for claude (w11713).
+    Object.assign(cfg, { claude: process.platform === 'win32' ? process.execPath : 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null });
     const d = new Daemon(cfg, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
     d.start();
     const ev = new EventEmitter();
@@ -428,7 +429,7 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   holds.paused = 'paused from the tray';
   const a = cell.mm.createSession('mx', { kind: 'standing', title: 'a', permissionMode: 'default' });
   cell.sessions.send(a.info.id, 'hello');
-  await until('requeued', () => cell.sessions.queued().some((q) => q.id === a.info.id));
+  await until('requeued', () => cell.sessions.queued().some((q) => q.id === a.info.id), 20_000, () => `: ${JSON.stringify([a.info, cell.sessions.queued()])}\n${logs.slice(-15).join('\n')}`);
   assert.match(cell.sessions.queued().find((q) => q.id === a.info.id)!.why, /^mx is paused: paused from the tray$/);
   assert.notEqual(a.info.status, 'error');
 

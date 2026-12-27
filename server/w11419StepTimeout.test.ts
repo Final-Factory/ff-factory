@@ -11,6 +11,7 @@ import { buildScoreboard, deriveWindowSnapshot, formatScoreboardText } from './c
 import { CiMetricsCollector } from './ciMetricsCollect.ts';
 import { deriveMainBreaks } from './mainBreaks.ts';
 import { FFU_REPO, GAME_REPO, queryTestHistory, TestHistory } from './testHistory.ts';
+import { removeTmp } from './testTmp.ts';
 
 const SINCE = '2026-12-25T00:00:00Z';
 const UNTIL = '2026-12-25T13:00:00Z';
@@ -57,7 +58,7 @@ async function withHistory(run: (h: TestHistory) => Promise<void>) {
     await run(h);
   } finally {
     h.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTmp(dir);
   }
 }
 
