@@ -354,21 +354,25 @@ function Grant-DriveRootFullControl([string]$Root, [string]$Sid) {
   "gave $Sid full control of $Root ($([int]$t.Elapsed.TotalSeconds) s)"
 }
 
-# ---------------------------------------------------------------- live kernel dumps (w9489)
+# ---------------------------------------------------------------- live kernel dumps (w9489, w9528)
 # On 2026-12-16 LothDesktop's V: Dev Drive froze (every write stopped at 01:01:32Z; a power-button reset at 02:22Z). Windows saw
 # it: WerKernel's ResourceTimeout asked for a full live kernel dump three times at 01:04:32Z and was refused each time with
 # STATUS_ALLOTED_SPACE_EXCEEDED (0xC0000099), the same refusal its GPU watchdog dumps had met since 2026-12-14 (WerKernel
 # event 1001, measured). Windows keeps at most FullLiveReportsMax full live dumps on disk (default 1) and at most one per
 # 120 h system-wide and 168 h per component (WER settings, learn.microsoft.com/en-us/windows/win32/wer/wer-settings), so the
-# one dump that would have named the lock's holder was never written. A Dev Drive machine therefore keeps a few, writes them
-# beside the VHDX (never the Dev Drive, never C:), and the livedumps helper action keeps one per component (Select-LiveDumpPrune).
+# one dump that would have named the lock's holder was never written. A Dev Drive machine therefore keeps 3.
+# w9528 (lothsahn: "Please put it back to the default folder", "keep 3 snapshots instead of 1. Remove the daily cleanup task"):
+# the dumps stay in Windows' own folder (C:\Windows\LiveKernelReports). w9489 had pointed LiveKernelReportsPath at
+# <host folder>\livedumps and pruned it with the ffsb-helper-livedumps task; ensure now takes that value away where it is ours
+# (any other value is left alone), unregisters the task and removes the folder only if it is empty and not on the system drive.
 $LiveDumpMax = 3
 $LiveDumpComponentHours = 24
+$LiveDumpTask = 'ffsb-helper-livedumps'
 
 # What the live-dump settings must become. $Have: the current values (name -> value, $null where unset); $Root: the folder that
-# holds the VHDX. Returns one entry per value to change: { key, name, kind, have, want }. A root on the system drive keeps
-# Windows' own folder (C:\Windows\LiveKernelReports): the dumps never move onto C: by our hand.
-function Get-LiveDumpPlan([hashtable]$Have, [string]$Root, [string]$SystemDrive = $env:SystemDrive) {
+# holds the VHDX. Returns one entry per value to change: { key, name, kind, have, want }; want $null means remove the value
+# (only LiveKernelReportsPath, and only when it is the \??\<root>\livedumps w9489 set).
+function Get-LiveDumpPlan([hashtable]$Have, [string]$Root) {
   $full = 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl\FullLiveKernelReports'
   $lkr = 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl\LiveKernelReports'
   $want = [ordered]@{
@@ -377,20 +381,23 @@ function Get-LiveDumpPlan([hashtable]$Have, [string]$Root, [string]$SystemDrive 
     SystemThrottleThreshold = @($full, 'DWord', 0)
     ComponentThrottleThreshold = @($full, 'DWord', $LiveDumpComponentHours)
   }
-  $r = "$Root".TrimEnd('\')
-  if ($r -match '^[A-Za-z]:' -and $SystemDrive -and $r.Substring(0, 2).ToUpper() -ne $SystemDrive.Substring(0, 2).ToUpper()) {
-    # NT form, as Microsoft's example gives it ("\??\d:\livedumps"). The folder is not made here: "Do not manually create the
-    # folder as it is managed by the OS and will be created when the dump is triggered with the proper permissions"
-    # (learn.microsoft.com/en-us/windows-hardware/drivers/devtest/dtrace-live-dump).
-    $want.LiveKernelReportsPath = @($lkr, 'String', "\??\$r\livedumps")
-  }
   $out = @()
   foreach ($n in $want.Keys) {
     $w = $want[$n]
     $h = $Have[$n]
     if ($null -eq $h -or "$h" -ne "$($w[2])") { $out += [pscustomobject]@{ key = $w[0]; name = $n; kind = $w[1]; have = $h; want = $w[2] } }
   }
+  if (Test-OurLiveDumpPath $Have['LiveKernelReportsPath'] $Root) {
+    $out += [pscustomobject]@{ key = $lkr; name = 'LiveKernelReportsPath'; kind = 'String'; have = $Have['LiveKernelReportsPath']; want = $null }
+  }
   , $out
+}
+
+# True when $Value is the LiveKernelReportsPath w9489 set for this root: \??\<root>\livedumps (case and a trailing \ aside).
+function Test-OurLiveDumpPath([string]$Value, [string]$Root) {
+  $r = "$Root".TrimEnd('\')
+  if (-not $Value -or -not $r) { return $false }
+  [string]::Equals("$Value".TrimEnd('\'), "\??\$r\livedumps", [StringComparison]::OrdinalIgnoreCase)
 }
 
 # Applies Get-LiveDumpPlan to this Windows (elevated). Says what it changed, or that nothing needed to.
@@ -401,9 +408,15 @@ function Set-LiveDumpRetention([string]$Root) {
     if ($v) { foreach ($n in @('FullLiveReportsMax', 'SystemThrottleThreshold', 'ComponentThrottleThreshold', 'LiveKernelReportsPath')) { if ($null -ne $v.$n -and -not $have.ContainsKey($n)) { $have[$n] = $v.$n } } }
   }
   $plan = Get-LiveDumpPlan $have $Root
-  if (-not $plan.Count) { return "live kernel dumps (w9489): already kept ($LiveDumpMax full dumps, one per component a day$(if ($have.LiveKernelReportsPath) { ", in $($have.LiveKernelReportsPath)" }))" }
+  if (-not $plan.Count) { return "live kernel dumps (w9489): already kept ($LiveDumpMax full dumps, one per component a day, in Windows' own folder)" }
   $done = @()
   foreach ($c in $plan) {
+    if ($null -eq $c.want) {
+      # w9528: only this one value; the LiveKernelReports key and anything else in it stay.
+      Remove-ItemProperty -LiteralPath $c.key -Name $c.name -Force
+      $done += "$($c.name) $($c.have) removed (Windows' own folder again)"
+      continue
+    }
     if (-not (Test-Path -LiteralPath $c.key)) { New-Item -Path $c.key -Force | Out-Null }
     New-ItemProperty -LiteralPath $c.key -Name $c.name -PropertyType $c.kind -Value $c.want -Force | Out-Null
     $done += "$($c.name) $(if ($null -eq $c.have) { '(unset)' } else { $c.have }) -> $($c.want)"
@@ -411,43 +424,22 @@ function Set-LiveDumpRetention([string]$Root) {
   "live kernel dumps (w9489): $($done -join '; ')"
 }
 
-# Which dumps to delete so the next one has room: per component (the folder under the dumps' root: WATCHDOG, a ResourceTimeout's
-# own, ...) the newest stays and the rest go, and anything older than $Days goes. A file written in the last 15 minutes may still
-# be being written and is never touched. $Files: { path, component, at (UTC) }.
-function Select-LiveDumpPrune([object[]]$Files, [datetime]$Now = [datetime]::UtcNow, [int]$Days = 30) {
-  $gone = @()
-  foreach ($g in @($Files | Group-Object component)) {
-    $sorted = @($g.Group | Sort-Object { [datetime]$_.at } -Descending)
-    for ($i = 0; $i -lt $sorted.Count; $i++) {
-      $f = $sorted[$i]
-      $age = $Now - [datetime]$f.at
-      if ($age.TotalMinutes -lt 15) { continue }
-      if ($i -gt 0 -or $age.TotalDays -gt $Days) { $gone += $f.path }
+# w9528: takes away what w9489 left for its prune: the ffsb-helper-livedumps task and <root>\livedumps when that folder is empty.
+# Never a folder on the system drive, never one with anything in it. Says what it did, '' when there was nothing.
+function Remove-LiveDumpLeftovers([string]$Root, [string]$SystemDrive = $env:SystemDrive) {
+  $said = @()
+  if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
+    if (Get-ScheduledTask -TaskName $LiveDumpTask -ErrorAction SilentlyContinue) {
+      Unregister-ScheduledTask -TaskName $LiveDumpTask -Confirm:$false
+      $said += "removed the task $LiveDumpTask (w9528)"
     }
   }
-  , $gone
-}
-
-# The livedumps helper action: prunes the .dmp files under the live dumps' root (LiveKernelReportsPath, the folder Set-LiveDumpRetention
-# set). Never Windows' own folder or anything else on the system drive: C: is not ours to clean.
-function Invoke-LiveDumpPrune([string]$Dir) {
-  if (-not $Dir) { return 'live dumps: no folder of ours is set (LiveKernelReportsPath unset), nothing to prune' }
-  if ($env:SystemDrive -and $Dir.Substring(0, 2).ToUpper() -eq $env:SystemDrive.Substring(0, 2).ToUpper()) { return "live dumps: $Dir is on the system drive, not ours to clean; nothing pruned" }
-  if (-not (Test-Path -LiteralPath $Dir)) { return "live dumps: $Dir does not exist yet (Windows makes it with the first dump), nothing to prune" }
-  $files = @(Get-ChildItem -LiteralPath $Dir -Recurse -File -Filter '*.dmp' -ErrorAction SilentlyContinue | ForEach-Object {
-      $rel = $_.FullName.Substring($Dir.TrimEnd('\').Length).TrimStart('\', '/')
-      $comp = if ($rel -match '[\\/]') { ($rel -split '[\\/]')[0] } else { '(root)' }
-      [pscustomobject]@{ path = $_.FullName; component = $comp; at = $_.LastWriteTimeUtc; size = $_.Length }
-    })
-  $gone = Select-LiveDumpPrune $files
-  $freed = 0
-  foreach ($p in $gone) { $f = $files | Where-Object path -EQ $p; Remove-Item -LiteralPath $p -Force; $freed += $f.size }
-  "live dumps in $($Dir): $($files.Count) found, kept $($files.Count - $gone.Count), deleted $($gone.Count) ($([math]::Round($freed / 1GB, 1)) GB)"
-}
-
-# The dumps' root as Windows has it: LiveKernelReportsPath without its \??\ prefix, '' where unset.
-function Get-LiveDumpDir {
-  $v = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl\LiveKernelReports' -ErrorAction SilentlyContinue).LiveKernelReportsPath
-  if (-not $v) { return '' }
-  if ("$v".StartsWith('\??\')) { "$v".Substring(4) } else { "$v" }
+  $r = "$Root".TrimEnd('\')
+  $d = Join-Path $r 'livedumps'
+  $onSystem = $SystemDrive -and $r.Length -ge 2 -and $r.Substring(0, 2).ToUpper() -eq $SystemDrive.Substring(0, 2).ToUpper()
+  if ($r -and -not $onSystem -and (Test-Path -LiteralPath $d -PathType Container)) {
+    if (@(Get-ChildItem -LiteralPath $d -Force -ErrorAction Stop).Count) { $said += "left $d (not empty)" }
+    else { Remove-Item -LiteralPath $d -Force; $said += "removed the empty $d (w9528)" }
+  }
+  $said -join '; '
 }

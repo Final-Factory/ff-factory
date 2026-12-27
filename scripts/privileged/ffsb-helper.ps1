@@ -22,12 +22,8 @@
 # and on 2026-11-16 it left 54 GB of byte-identical files that predated its last run unshared, so the installer runs this
 # action weekly. Dedup runs on live files (the nightly job has done so since 2026-10-19); it skips files changed in the last
 # hour, as the schedule does, and takes at most half the CPU.
-#
-# livedumps (w9489) keeps the newest full live kernel dump per component in the folder devdrive.ps1 ensure pointed Windows at
-# (<root>\livedumps, Set-LiveDumpRetention in devdrive-lib.ps1) while it is under 30 days old, so a run of GPU watchdog dumps
-# cannot use up the slots a file-system hang's ResourceTimeout dump needs. It never cleans a folder on the system drive.
 param(
-  [Parameter(Mandatory)][ValidateSet('mount', 'trim', 'compact', 'detach', 'reboot', 'pagefile', 'grow', 'dedup', 'livedumps')][string]$Action,
+  [Parameter(Mandatory)][ValidateSet('mount', 'trim', 'compact', 'detach', 'reboot', 'pagefile', 'grow', 'dedup')][string]$Action,
   [Parameter(Mandatory)][string]$Vhdx,
   [Parameter(Mandatory)][ValidatePattern('^[A-Za-z]$')][string]$Letter,
   [Parameter(Mandatory)][string]$ResultDir,
@@ -113,8 +109,6 @@ function Test-DedupWatch {
 
 try {
   switch ($Action) {
-    # livedumps (w9489): daily and at boot, keep the newest live kernel dump per component so the next one has a slot.
-    'livedumps' { Done $true (Invoke-LiveDumpPrune (Get-LiveDumpDir)) }
     'mount' {
       if ($Flex) {
         # A worker install's drive: its letter is the one it last had (the state file), and "already there" means this
