@@ -33,6 +33,8 @@
 #       Safe on a live portal (w11547): copies the hub's and the cell's data into a scratch folder (writes capped like the
 #       dry run's), runs the rollback's join there, verifies the joined vault, and prints the counts, the request and
 #       report ids both sides gave out with their new ids, and why it would refuse. Never contents. Removes the copies.
+#       It copies neither attachments nor report media, so it says nothing about those: after free-originals --apply only
+#       the cell has them, and the real rollback copies them back, which takes the disk space that freed.
 #   fff-migrate-h4 check-reports
 #   fff-migrate-h4 restore-reports --by LOGIN
 #       Both on a live portal (w11551, server/h4Reports.ts): the split sent the main portal's own reports to the cell.
@@ -49,10 +51,13 @@
 #       undo-copy-files takes the copies back and puts those settings back. Files from a backup go into
 #       data/h4-recovered/{uploads,attachments} first, laid out as in data/.
 #   fff-migrate-h4 free-originals
-#   fff-migrate-h4 free-originals --apply --by LOGIN
-#       On a live portal (w11564, server/h4FreeOriginals.ts): the main portal's originals of what copy-files copied, which
-#       are on the disk twice. Alone it reads both files of each, compares their SHA-256, says how much would be freed and
-#       what stays and why, and writes nothing. --apply DELETES them, each checked again first; only the cell has them then.
+#   fff-migrate-h4 free-originals --apply --plan ID --by LOGIN [--batches N]
+#       On a live portal (w11564, w11651, server/h4FreeOriginals.ts): the chat pictures, attachments and report media both
+#       portals have, which are on the disk twice. Alone it reads both files of each, compares their SHA-256, says how much
+#       would be freed and what stays and why, lists identical chats (never deleted), and writes only that list, a plan with an
+#       id. --apply DELETES the main portal's files of that plan, one batch (1 GB or 2,000 files) unless --batches says more,
+#       each pair read again first; it stops at the first that is not as planned. data/h4-duplicates/removed.jsonl names
+#       every one. Only the cell has them then.
 #   fff-migrate-h4 check-chats [--missing]
 #   fff-migrate-h4 restore-chats --by LOGIN
 #   fff-migrate-h4 undo-restore-chats --by LOGIN
@@ -62,13 +67,15 @@
 #       chat or a picture that is there. It refuses while the cell's config.json does not turn its guard's deleting off
 #       (dataGuard.deleteChats false), when the archive is not the one the split made (SHA-256), and when the disk is short.
 #       undo-restore-chats takes back the ones that say what they said then (the cell's data/h4-chats-restored.json).
-#   fff-migrate-h4 rollback [--restore-backup DIR] [--by LOGIN] [--no-wait]
+#   fff-migrate-h4 rollback [--restore-backup DIR [--without-freed-files]] [--by LOGIN] [--no-wait]
 #       --no-wait: writes data/migrate-h4.request (action=rollback, using --join) and starts fff-migrate-h4.service, which
 #       runs the same join on copies first and stops nothing when that refuses.
 #       Without --no-wait: requires both fff-portal.service and fff-cell@final-factory.service stopped. Archives
 #       final-factory cell, runs h4FinalFactoryCell.ts --join, restores fff:fff ownership, verifies hub vault. After a
 #       run that was cut off it first puts back the undo snapshot that run left.
 #       --restore-backup DIR puts back DIR instead: everything BOTH sides wrote since that backup is lost.
+#       After free-originals deleted files it refuses, for it does not bring those back: a plain rollback does.
+#       --without-freed-files restores all the same; they are then only in the archived cell's folder.
 #   fff-migrate-h4 after-stop
 #       fff-migrate-h4.service's ExecStopPost (w9971): when the service ended without success and its exit trap never
 #       recorded the failure (a SIGKILL), starts fff-portal.service (or keeps it held when data/migrate-h4.mutating
@@ -697,6 +704,16 @@ take_undo() {
 put_hub_back() {
   local p
   [ -n "$UNDO_DIR" ] && [ -d "$UNDO_DIR" ] || return 1
+  # free-originals may have begun its log after the snapshot (a rollback waits for its batch): put back, the hub must still
+  # know what went. Before the moves, so that a cut-off leaves the log in both or in the one still to be put back; a hard
+  # link, so that a full disk does not stop it.
+  local freed="$DATA/h4-duplicates/removed.jsonl" kept="$UNDO_DIR/data/h4-duplicates/removed.jsonl"
+  if [ -d "$UNDO_DIR/data" ] && [ ! -L "${kept%/*}" ] && [ -s "$freed" ] && ! cmp -s "$freed" "$kept"; then
+    if [ ! -d "${kept%/*}" ]; then
+      mkdir -- "${kept%/*}" && chown --reference="${freed%/*}" -- "${kept%/*}" && chmod --reference="${freed%/*}" -- "${kept%/*}" || return 1
+    fi
+    ln -f -- "$freed" "$kept" || return 1
+  fi
   for p in "${UNDO_PARTS[@]}"; do
     [ -e "$UNDO_DIR/$p" ] || continue
     if [ -e "$FFF_ROOT/$p" ]; then mv -- "$FFF_ROOT/$p" "$UNDO_DIR/$p.failed" || return 1; fi
@@ -719,6 +736,30 @@ hold_portal() {
   touch "$HOLD_FILE"
 }
 release_portal() { rm -f "$HOLD_FILE" "$MARK_FILE"; }
+
+# wait_media_locks: until nothing deletes files of either portal (server/mediaLock.ts). free-originals looks for the hold
+# before each batch, so the one under way is its last.
+wait_media_locks() {
+  local f pid began now until=$(($(date +%s) + ${FFF_MEDIA_WAIT:-600}))
+  for f in "$DATA/media-deletion.lock" "$FF_CELL_ROOT/data/media-deletion.lock"; do
+    while [ -f "$f" ]; do
+      pid=$(jq -r '.pid // empty' "$f" 2>/dev/null) || pid=""
+      [[ $pid =~ ^[0-9]+$ ]] && [ -d "/proc/$pid" ] || break
+      # Another process may have its number by now.
+      began=$(jq -r '.began // empty' "$f" 2>/dev/null) || began=""
+      now=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f20) || now=""
+      [ -z "$began" ] || [ "$began" = "$now" ] || break
+      [ "$(date +%s)" -lt "$until" ] || die "$f: $(jq -r '.who // "something"' "$f" 2>/dev/null) (pid $pid) still deletes files: roll back after it"
+      sleep "${FFF_MEDIA_POLL:-2}"
+    done
+  done
+}
+
+# refuse_freed: a backup does not bring back what free-originals deleted here.
+refuse_freed() {
+  [ ! -s "$DATA/h4-duplicates/removed.jsonl" ] ||
+    die "free-originals deleted files here that only $FF_CELL_ROOT still has (data/h4-duplicates/removed.jsonl names them), and --restore-backup does not bring them back: use a plain rollback, or add --without-freed-files and keep $FF_CELL_ROOT"
+}
 
 # ---- commands ----
 
@@ -876,18 +917,26 @@ cmd_files() {
   esac
 }
 
-# cmd_free (w11564): the main portal's originals of what copy-files copied. Counts them; with --apply it deletes them.
+# cmd_free (w11564, w11651): the files both portals have. Lists them in a plan; with --apply it deletes the main portal's of one.
 cmd_free() {
-  local mode=--originals
-  if [ $# -gt 0 ]; then
-    [ $# -eq 3 ] && [ "$1" = --apply ] && [ "$2" = --by ] && [[ $3 =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "free-originals [--apply --by LOGIN]"
-    mode=--free-originals
-  fi
+  local plan="" by="" batches=1 usage="free-originals [--apply --plan ID --by LOGIN [--batches N]]"
   [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): finish or undo that first"
-  [ "$mode" = --originals ] || [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): run free-originals after it"
-  [ "$mode" = --originals ] || log "free-originals: deleting, by $3"
-  (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4CopyFiles.ts "$FFF_ROOT" "$FF_CELL_ROOT" "$mode")
-  if [ "$mode" = --originals ]; then log "free-originals: nothing was deleted"; else log "free-originals: done; the attachments' files go with the main portal's next hourly clean-up"; fi
+  if [ $# -eq 0 ]; then
+    (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4CopyFiles.ts "$FFF_ROOT" "$FF_CELL_ROOT" --originals)
+    log "free-originals: nothing was deleted; the plan's id is in the answer"
+    return 0
+  fi
+  { [ $# -eq 5 ] || [ $# -eq 7 ]; } && [ "$1" = --apply ] && [ "$2" = --plan ] && [ "$4" = --by ] || die "$usage"
+  plan=$3 by=$5
+  [[ $plan =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ && $by =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "$usage"
+  if [ $# -eq 7 ]; then
+    [ "$6" = --batches ] && [[ $7 =~ ^[1-9][0-9]{0,3}$ ]] || die "$usage"
+    batches=$7
+  fi
+  [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): run free-originals after it"
+  log "free-originals: deleting $batches batch(es) of plan $plan, by $by"
+  (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4CopyFiles.ts "$FFF_ROOT" "$FF_CELL_ROOT" --free-originals "$plan" "$by" "$batches") || die "free-originals: stopped; see above, and data/h4-duplicates/removed.jsonl for what went"
+  log "free-originals: done; the attachments' files go with the main portal's next hourly clean-up"
 }
 
 # archive_part N: the path of the split's off-VM backup part N on its machine, under the home there; checked, as it goes into
@@ -1108,10 +1157,11 @@ finish_old_undo() {
 }
 
 cmd_rollback() {
-  local backup_dir="" by="" no_wait=0
+  local backup_dir="" by="" no_wait=0 without_freed=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --restore-backup) backup_dir=${2:-}; shift ;;
+      --without-freed-files) without_freed=1 ;;
       --by) by=${2:-}; shift ;;
       --no-wait) no_wait=1 ;;
       *) die "unknown option $1" ;;
@@ -1128,6 +1178,7 @@ cmd_rollback() {
     return 0
   fi
 
+  [ -z "$backup_dir" ] || [ "$without_freed" = 1 ] || refuse_freed
   ! sc is-active --quiet fff-portal.service || die "stop fff-portal.service before rollback"
   ! sc is-active --quiet "fff-cell@$FF_CELL_ID.service" || die "stop fff-cell@$FF_CELL_ID.service before rollback"
   rm -f "$DATA/alive.json" "$FF_CELL_ROOT/data/alive.json" # both services are stopped (checked above)
@@ -1137,6 +1188,10 @@ cmd_rollback() {
   take_undo
   hold_portal rollback
   SPLIT_STARTED=1
+  STAGE=rollback-wait-deletion
+  wait_media_locks
+  # Again: the batch waited for may have been the first.
+  [ -z "$backup_dir" ] || [ "$without_freed" = 1 ] || refuse_freed
   STAGE=rollback
   if [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ]; then
     "$FFF_LIB/fff-cell" archive "$FF_CELL_ID"

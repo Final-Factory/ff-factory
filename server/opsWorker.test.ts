@@ -678,6 +678,69 @@ test('w7289: diagnose opens a read-only diagnosis job in a harness turn, headed 
   ops.close();
 });
 
+test('w11651: free-originals --apply is open only to the plan lothsahn\'s orchestrator named, in a turn of lothsahn\'s, for that job', async () => {
+  const { ops, st, settle } = freshJobRig();
+  const deps = (ops as unknown as { d: { file: string; readOnlyGuard?: () => boolean } }).d;
+  const plans = () => {
+    ops.readOnlyGate();
+    return JSON.parse(fs.readFileSync(path.join(path.dirname(deps.file), 'ops-readonly.json'), 'utf8')).freePlans;
+  };
+  const [a, b] = ['20261227T050000Z-abc123', '20261228T050000Z-def456'];
+  const go = (id: string) => `Go: fffctl migrate-h4 free-originals --apply --plan ${id} --by lothsahn`;
+  const loth = orch('lo', LOTH);
+  st.personTurn = true;
+  ops.send(loth, 'list them: fffctl migrate-h4 free-originals');
+  await settle();
+  assert.deepEqual(plans(), []);
+  ops.send(loth, go(a), false, [], false, true);
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  // A harness turn's follow-up (a check-in, a timer) adds none.
+  st.personTurn = false;
+  ops.send(loth, go(b));
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  // A read-only timer's turn in that job applies none (w11657); the job's next message has its plan again.
+  ops.timerFired('[timer t-1 "disk"] read it again', { person: LOTH, workIds: [], readOnly: true });
+  await settle();
+  assert.deepEqual(plans(), []);
+  ops.send(loth, 'go on');
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  // A diagnosis job has none, with its switch off too.
+  st.personTurn = true;
+  ops.send(loth, go(a), false, [], false, false, undefined, true);
+  await settle();
+  deps.readOnlyGuard = () => false;
+  assert.deepEqual(plans(), []);
+  // A job that ended has none, nor has the one a timer opens then; ben's has none.
+  ops.send(loth, go(a));
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  st.clock += OPS_LIMITS.jobMs + 1;
+  assert.deepEqual(plans(), []);
+  ops.timerFired(`[timer t-1 "x"] ${go(a)}`, { person: LOTH, workIds: [] });
+  await settle();
+  assert.deepEqual(plans(), []);
+  ops.send(orch('bo', BEN), go(a));
+  await settle();
+  assert.deepEqual(plans(), []);
+  // A line that forbids it names none.
+  ops.send(loth, `Report only.\nDo NOT run fffctl migrate-h4 free-originals --apply --plan ${a} yet.\nDon't: free-originals --apply --plan ${b}`);
+  await settle();
+  assert.deepEqual(plans(), []);
+  // A file that cannot be written leaves no earlier job's plan behind.
+  ops.send(loth, `Not the listing again.\n${go(a)}`);
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  const file = path.join(path.dirname(deps.file), 'ops-readonly.json');
+  fs.mkdirSync(`${file}.new`);
+  assert.deepEqual(ops.readOnlyGate(), { readOnly: false });
+  assert.ok(!fs.existsSync(file));
+  fs.rmdirSync(`${file}.new`);
+  ops.close();
+});
+
 test('w11622: a read-only job is told to the ssh wrapper before every command, and the VM\'s own changing commands are refused in it', async () => {
   const { ops, st, settle } = freshJobRig();
   const deps = (ops as unknown as { d: { file: string; machines?: () => { id: string; target?: string; platform?: string }[]; readOnlyGuard?: () => boolean } }).d;
@@ -698,7 +761,7 @@ test('w11622: a read-only job is told to the ssh wrapper before every command, a
   ops.send(loth, 'why is it slow', false, [], false, false, undefined, true);
   await settle();
   assert.equal(await refused('ssh beast hostname'), undefined);
-  assert.deepEqual(state(), { readOnly: true, machines: [{ id: 'beast', target: 'someone@beast', platform: 'win32' }] });
+  assert.deepEqual(state(), { readOnly: true, machines: [{ id: 'beast', target: 'someone@beast', platform: 'win32' }], freePlans: [] });
   assert.match((await refused('fffctl restart')) ?? '', /read-only/);
   // The switch.
   on = false;
@@ -721,7 +784,8 @@ test('w11622: a read-only job is told to the ssh wrapper before every command, a
 
 test('w11622: which of the VM\'s own commands change something', () => {
   for (const ok of ['fffctl', 'fffctl status', 'fffctl state', 'fffctl conf', 'fffctl conf get BACKUP_TIME', 'fffctl logs 50', 'fffctl vault list --names', 'fffctl config --check', 'fffctl approvals --since 2026-12-01 --split 2026-12-02', 'fffctl cell logs final-factory --since 2026-12-26T22:40Z -n 2000', 'fffctl cell status final-factory', 'fffctl cell help 2>&1 | head -20', 'fffctl project list', 'fffctl --help', 'fff-machine-ssh --check', 'ssh m5 uptime']) assert.equal(vmChangeProblem(ok), undefined, ok);
-  for (const bad of ['fffctl conf set BACKUP_TIME 03:00', 'fffctl restart', 'fffctl update', 'fffctl agents off', 'fffctl user delete x --by ben', 'fffctl apikey revoke x', 'cd /tmp; fffctl restart', 'fff-machine-ssh --pin a@b SHA256:x']) assert.match(vmChangeProblem(bad) ?? '', /read-only/, bad);
+  for (const ok of ['fffctl migrate-h4 free-originals', 'fffctl migrate-h4 check-files --missing']) assert.equal(vmChangeProblem(ok), undefined, ok);
+  for (const bad of ['fffctl migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn', 'fffctl migrate-h4 free-originals --plan x --apply', 'fffctl migrate-h4 undo-copy-files --by ben', 'fffctl conf set BACKUP_TIME 03:00', 'fffctl restart', 'fffctl update', 'fffctl agents off', 'fffctl user delete x --by ben', 'fffctl apikey revoke x', 'cd /tmp; fffctl restart', 'fff-machine-ssh --pin a@b SHA256:x']) assert.match(vmChangeProblem(bad) ?? '', /read-only/, bad);
 });
 
 test('w5508: a harness-turn follow-up is accepted at 59 minutes and refused at 61; a person-turn follow_up still works', async () => {

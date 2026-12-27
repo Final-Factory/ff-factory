@@ -45,7 +45,7 @@ import { needsAwayText } from './availability.ts';
 import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Requester, type SessionInfo, type WorkItem } from './types.ts';
 import { agentState, comesBackByItself, holdsSandbox, hostFailureText } from './agentState.ts';
 import { isFetchingDetail } from './attachments.ts';
-import { gatesName, gatesOf, onRequest, resumeComing, waitElsewhere } from './blockers.ts';
+import { clearedByHand, gatesName, gatesOf, onRequest, resumeComing, waitElsewhere } from './blockers.ts';
 import { admitsPriority, ffuMissingText, ffuSlotsPass, holdLetsThrough, isFfuCargoWork, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
 import type { QueueWait } from './queueWaits.ts';
 import { lostLine, lostStands } from './lostCheckIn.ts';
@@ -866,7 +866,7 @@ function sharedCiGates(w: WorkItem, workers: readonly SessionInfo[], items: Iter
 }
 
 /** Blocked on a thing (w643): the gates it records, each named, with what the first waits for and who set it. */
-function blockedLive(gates: readonly NonNullable<WorkItem['blocked']>[], now: number, where = '', unread?: (id: string) => string | undefined): WorkLive {
+function blockedLive(w: Pick<WorkItem, 'requestedBy'>, gates: readonly NonNullable<WorkItem['blocked']>[], now: number, where = '', unread?: (id: string) => string | undefined): WorkLive {
   const first = gates[0];
   const more = gates.length > 1 ? `; also ${gates.slice(1).map((g) => g.what).join('; ')}` : '';
   // w1094: what the blocker watch last read of a CI gate's checks, so a gate that is still open says why.
@@ -877,7 +877,11 @@ function blockedLive(gates: readonly NonNullable<WorkItem['blocked']>[], now: nu
   const lost = gates.map((g) => (g.kind === 'request' && g.ref ? unread?.(g.ref) : undefined)).find(Boolean);
   const held = gates.find((g) => g.kind === 'deploy' && g.held)?.held;
   const hold = held ? `${held.text} (since ${ago(held.at, now)}): ` : '';
-  return { state: 'blocked', why: `${hold}${first.what}${more} (since ${ago(first.at, now)}, set by ${first.by})${where}${ci}${lost ? `; ${lost}, so it keeps waiting` : ''}`, waitsOn: gates.map((g) => gatesName([g], now)) };
+  // w11654: a hold nothing clears by itself names who can, so it is not forgotten.
+  const who = `${w.requestedBy.displayName}'s orchestrator`;
+  const byHand = gates.filter(clearedByHand);
+  const hand = byHand.length ? `; ${byHand.map((g) => (g.kind === 'lock' && g.ref) || g.what).join(', ')} never clears by itself: ${who}, the dispatcher or ${w.requestedBy.displayName} must clear it` : '';
+  return { state: 'blocked', why: `${hold}${first.what}${more} (since ${ago(first.at, now)}, set by ${first.by})${where}${ci}${lost ? `; ${lost}, so it keeps waiting` : ''}${hand}`, waitsOn: gates.map((g) => (clearedByHand(g) ? `${who} or the dispatcher to clear ${(g.kind === 'lock' && g.ref) || g.what}` : gatesName([g], now))) };
 }
 
 /** w7751: a gate's Blocked line, with the follow-ups its worker handed up that still wait to be filed. */
@@ -1426,7 +1430,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // Blocked on its gates (w754): a request that waits on other requests or pull requests is Blocked, whatever check-ins its
   // worker left behind (w750 showed "Working" for an hour while its worker polled gh every 20 minutes). Nothing a worker
   // polls moves a gate. A job it runs meanwhile (CI, a build) is still work.
-  if (w.status === 'blocked' && gates.length && !(coming && coming.a.kind === 'job')) return withHandUp(blockedLive(gates, f.now, '', f.unread), handUp);
+  if (w.status === 'blocked' && gates.length && !(coming && coming.a.kind === 'job')) return withHandUp(blockedLive(w, gates, f.now, '', f.unread), handUp);
 
   // w6768: its worker's own check-in came due and nothing could deliver it (the worker gone, or its computer away past the
   // grace): Stalled with that reason, not Sleeping, "stopped until its check-in" or "Merged, follow-up pending", until a
@@ -1475,7 +1479,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   }
 
   // Blocked on a thing (w643): the blocker it records.
-  if (w.status === 'blocked' && gates.length) return blockedLive(gates, f.now, '', f.unread);
+  if (w.status === 'blocked' && gates.length) return blockedLive(w, gates, f.now, '', f.unread);
 
   // Not decided yet: the dispatcher has it (its [work request] went out when it was filed or reopened). w2217: past the bound
   // it was offered again (Orchestrators.undecidedBound); still undecided UNDECIDED_STALL_MS after that, it is Stalled.
@@ -1520,7 +1524,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // w10691: its worker waits on the CI of a pull request it shares with another request, and recorded the wait only there
   // (w10385 beside w10547 on ffu#3196 on 2026-12-23): the wait's end wakes the worker for both, so both are Blocked on it.
   const shared = sharedCiGates(w, workers, f.ledger?.near(workers.map((s) => s.id)) ?? f.items);
-  if (shared) return blockedLive(shared.gates, f.now, ` (recorded on ${shared.id}, the same worker's and pull request's)`, f.unread);
+  if (shared) return blockedLive(w, shared.gates, f.now, ` (recorded on ${shared.id}, the same worker's and pull request's)`, f.unread);
 
   // The cleanup stalled it: its own reason, which says more than anything derived here (w418: kept as it is).
   // w10691: not while its worker's wait on another of its requests is open (used below, after a wait on a person).
@@ -1563,7 +1567,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   if (orchLate) return orchestratorLive(w, orchLate.s.id, orchLate.l.line);
 
   // w10691: its worker waits on another of its requests, whose gate's end resumes it for this one too.
-  if (elsewhere) return blockedLive(gatesOf(elsewhere), f.now, ` (recorded on ${elsewhere.id}, which the same worker holds and which resumes it)`, f.unread);
+  if (elsewhere) return blockedLive(elsewhere, gatesOf(elsewhere), f.now, ` (recorded on ${elsewhere.id}, which the same worker holds and which resumes it)`, f.unread);
 
   // Merged, follow-up pending: its pull requests merged, none is open, and the request is still open.
   const prs = w.prs ?? [];
