@@ -486,6 +486,29 @@ test('a longer or an unreadable retention.days keeps the pictures, and a text th
   assert.match(by[`${PIC(1)}.png`]!, /a text of a portal could not be read to its end/);
   assert.ok(l.notes.includes('it could not be read to its end, so what it names is not known: data/transcripts/torn.jsonl.gz'));
   assert.notEqual(l.seen, before.l.seen);
+  fs.rmSync(path.join(root, 'data/transcripts/torn.jsonl.gz'));
+  // A test's file in a repository an agent checked out, and an empty one, say nothing; the same file elsewhere may be a note.
+  put('data/transcripts/empty.jsonl.gz', '');
+  put('agents/a1/repo/.git/HEAD', 'ref');
+  put('agents/a1/repo/test/cut.jsonl.gz', zlib.gzipSync(event(1).repeat(50)).subarray(0, 40));
+  assert.equal(await is(), 'unused');
+  put('agents/a1/notes.md.gz', zlib.gzipSync(event(1).repeat(50)).subarray(0, 40));
+  assert.match((await is())!, /could not be read to its end/);
+});
+
+test('a packed text is read whatever its name, and a folder setting that is a file is a text', async () => {
+  then(`uploads/gone1/${PIC(1)}.png`, 'picture');
+  const is = async () => (await look()).by[`${PIC(1)}.png`];
+  put('projects/a-file', 'x');
+  assert.equal(await is(), 'unused');
+  for (const name of ['a.jsonl.gz.bak', 'portal.log.2026-12-01.gz', 'page.html.gz']) {
+    put(`data/logs/${name}`, zlib.gzipSync(event(1, PIC(1))));
+    assert.equal(await is(), 'no portal has it, and a record or a note kept now names it', name);
+    fs.rmSync(path.join(root, 'data/logs', name));
+  }
+  put('standing', PIC(1));
+  put('projects/final-factory/config/config.json', { ...KEEPS, standingRoot: path.join(root, 'standing') });
+  assert.equal(await is(), 'no portal has it, and a record or a note kept now names it');
 });
 
 test('an attachment is unused only with a whole old record, and when no portal has one', async () => {
@@ -506,6 +529,12 @@ test('an attachment is unused only with a whole old record, and when no portal h
     'no portal has it, and its content is not what its name says',
   ]);
   assert.match(describe(l).join('\n'), /: 0 pictures and 2 attachments/);
+  // A list longer than what is looked back at, and the portal's own list of what its rule removed.
+  const many = Array.from({ length: 400 }, (_, i) => `records/att_b${String(i).padStart(11, '0')}`);
+  put('data/transcripts/hub1.jsonl', event(1, `(1.0 kB, 2026-10-01): 402 records: ${[...many, `records/${id(1)}`, `records/${id(5)}`].join(', ')}`));
+  put('data/attachments/removed.json', { records: [{ id: id(1), sha256: sha('file 1') }] });
+  assert.equal((await look()).by[blob('file 1')], 'unused');
+  assert.equal((await look()).by[blob('file 5')], 'unused');
   put(`${CELL}/attachments/index.json`, '{');
   assert.equal((await look()).by[blob('file 1')], 'a portal\'s list of attachments cannot be read');
 });
@@ -528,7 +557,13 @@ test('--archive with both counts keeps the unused files too', async () => {
   then(`uploads/gone1/${PIC(1)}.png`, 'picture');
   then('transcripts/gone1.jsonl', event(1));
   const l = (await compareLeftovers(root))!;
-  const r = await removeLeftovers(root, { seen: l.seen, archive: 2 });
+  // A chat that names it meanwhile is no reason: it is archived.
+  const rename = fs.renameSync;
+  const m = mock.method(fs, 'renameSync', (from: string, to: string) => {
+    rename(from, to);
+    put('data/transcripts/new.jsonl', event(1, PIC(1)));
+  });
+  const r = await removeLeftovers(root, { seen: l.seen, archive: 2 }).finally(() => m.mock.restore());
   assert.equal(unpacked(path.join(r.archived!, `files/beast/data/uploads/gone1/${PIC(1)}.png.gz`)), 'picture');
 });
 

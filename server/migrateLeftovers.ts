@@ -19,7 +19,7 @@ import { DELETED_FILE } from './dataGuard.ts';
 import { RECOVERED_DIR, lstat, plainSize } from './h4Files.ts';
 import { guardDeletes } from './h4KeepSettings.ts';
 import { archiveFiles, packedBytes } from './leftoversArchive.ts';
-import { candidate, ownTimes, Texts, unusedDays, usedBy, type Candidate } from './leftoversUnused.ts';
+import { candidate, isPacked, ownTimes, Texts, unusedDays, usedBy, type Candidate } from './leftoversUnused.ts';
 import { readTombstone } from './mediaRetention.ts';
 import { redactSecrets } from './secrets.ts';
 import { SECRET_FILES } from './vmMigration.ts';
@@ -155,14 +155,14 @@ function* plainFiles(dir: string, skip: ReadonlySet<string>): Generator<{ file: 
   }
 }
 
-/** Every plain file under `dir`, links not followed, but programs' packages, git's own files and the split's undo data. Fails when a folder cannot be read. */
+/** Every plain file under `dir`, links not followed, but programs' packages, git's own files and the split's undo data. A folder that cannot be read is given itself: reading it fails. */
 function* everyFile(dir: string, skip: ReadonlySet<string>): Generator<string> {
   let list: fs.Dirent[];
   try {
     list = fs.readdirSync(dir, { withFileTypes: true });
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw e;
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') yield dir;
+    return;
   }
   for (const e of list) {
     const file = path.join(dir, e.name);
@@ -298,9 +298,9 @@ function picturesDeleted(data: string): string[] {
 
 // ---------------------------------------------------------------- one file against another
 
-function open(file: string): NodeJS.ReadableStream & AsyncIterable<Buffer> {
+function open(file: string, packed = file.endsWith('.gz')): NodeJS.ReadableStream & AsyncIterable<Buffer> {
   const raw = fs.createReadStream(file, { highWaterMark: 1 << 20 });
-  if (!file.endsWith('.gz')) return raw as never;
+  if (!packed) return raw as never;
   const z = zlib.createGunzip({ chunkSize: 1 << 20 });
   raw.on('error', (e) => z.destroy(e));
   z.on('close', () => raw.destroy()); // a reader that stops early closes the file too
@@ -529,8 +529,8 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
   if (!lstat(path.join(root, 'projects', 'final-factory', 'data'))?.isDirectory()) problems.push('Final Factory\'s own portal has no data folder here: nothing to compare with');
 
   for (const n of lstat(path.join(root, 'projects'))?.isDirectory() ? fs.readdirSync(path.join(root, 'projects')) : []) {
-    const data = lstat(path.join(root, 'projects', n, 'data'));
-    if (lstat(path.join(root, 'projects', n))?.isSymbolicLink() || data?.isSymbolicLink()) problems.push(`projects/${n} is a link, or its data folder is: it is not compared with`);
+    const own = lstat(path.join(root, 'projects', n));
+    if (own?.isSymbolicLink() || (own?.isDirectory() && lstat(path.join(root, 'projects', n, 'data'))?.isSymbolicLink())) problems.push(`projects/${n} is a link, or its data folder is: it is not compared with`);
   }
   const liveRecords = new Map<string, Set<string>>();
   const recordsNow = (rel: string) => {
@@ -607,7 +607,7 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
     const files: (StageFile & { candidate?: Candidate })[] = [];
     for (const f of list) files.push({ rel: f.rel, bytes: f.st.size, mtimeMs: f.st.mtimeMs, ...(await judge(f.rel, f.file, f.st)) });
     const ids = new Set(files.flatMap((f) => f.candidate?.ids ?? []));
-    const named = await texts.named({ root, portals: live.own, ids, list: () => live.texts(), open });
+    const named = await texts.named({ root, portals: live.own, ids, list: () => live.texts(), open: (f) => open(f, isPacked(f)) });
     const days = unusedDays(live.own);
     for (const f of files) {
       if (!f.candidate) continue;
@@ -666,15 +666,17 @@ export async function removeLeftovers(root: string, o: { seen: string; lose?: nu
   const beside = () => fs.readdirSync(path.dirname(l.stage)).filter((n) => n !== 'stage').sort().join('\n');
   const [before, siblings] = [free(), beside()];
   let archived: string | undefined;
+  const kept = all ? [...onlyHere(l), ...unused(l)] : onlyHere(l);
   if (o.archive) {
     try {
-      archived = await archiveFiles({ data: path.join(path.resolve(root), 'data'), stage: l.stage, name: archiveName(l.seen), files: all ? l.files.filter((f) => f.held === 'only' || f.held === 'unused') : onlyHere(l), by: o.by ?? '' });
+      archived = await archiveFiles({ data: path.join(path.resolve(root), 'data'), stage: l.stage, name: archiveName(l.seen), files: kept, by: o.by ?? '' });
     } catch (e) {
       throw new Error(`nothing was removed: the archive failed: ${(e as Error).message}`);
     }
   }
   // The archive took a while: the portals went on writing and deleting.
-  const lost = await l.lost();
+  const safe = new Set(archived ? kept.map((f) => f.rel) : []);
+  const lost = (await l.lost()).filter((f) => !safe.has(f));
   if (lost.length) throw new Error(`nothing was removed: a portal changed or deleted its own copy of ${lost.length} files meanwhile (${redactSecrets(lost.slice(0, 3).join(', '))}): compare again`);
   fs.rmSync(l.stage, { recursive: true }); // removes a link itself, never what it points at
   if (lstat(l.stage)) throw new Error('the stage is still there');

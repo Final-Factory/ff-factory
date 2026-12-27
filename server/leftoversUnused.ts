@@ -21,14 +21,15 @@ const WHOLE_UUID = new RegExp(`^${UUID}$`);
  */
 const LISTED_BEFORE = /beast\/data\/(?:uploads\/[^/\s"\\]{1,80}|attachments\/blobs\/[0-9a-f]{2})\/$/;
 const LISTED_AFTER = /^(?:\.\w{1,8})? \([\d.]{1,12} (?:GB|MB|kB), \d{4}-\d\d-\d\d\)/;
-const RECORD_BEFORE = /\d records: (?:records\/att_[a-z0-9]{12}, )*records\/$/;
+const RECORD_BEFORE = /\d records: records\/$/;
+const RECORD_NEXT = ', records/';
 /** Kept of the text before, so that a name cut in two is read whole, with what is around it. */
 const OVERLAP = 4096;
 const AROUND = 160;
 /** A copy being written, or left unfinished. */
 const UNFINISHED = /\.(tmp|partial)([.-]|$)/i;
-/** Text a portal keeps packed. */
-const PACKED_TEXT = /\.(jsonl|log|md|txt|ndjson|json)(\.\d+)?\.gz$/i;
+/** What is packed may be a text, but for an archive of files. */
+const PACKED = /(?<!\.tar)\.gz$/i;
 
 export interface Candidate {
   rel: string;
@@ -59,6 +60,26 @@ type Rec = Record<string, unknown>;
 function recordList(v: unknown): Rec[] | undefined {
   const l = (v as { records?: unknown } | undefined)?.records;
   return Array.isArray(l) && l.every((r) => r && typeof r === 'object') ? (l as Rec[]) : undefined;
+}
+
+/** Packed by its first bytes, whatever its name says; by its name when it holds anything else, so that reading it fails. */
+export function isPacked(file: string): boolean {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const head = Buffer.alloc(2);
+    const n = fs.readSync(fd, head, 0, 2, 0);
+    return (n === 2 && head[0] === 0x1f && head[1] === 0x8b) || (n > 0 && /\.gz$/i.test(file));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Whether a packed file is part of a repository an agent checked out: a damaged one there is a test's file, no chat or note. */
+function inCheckout(file: string, portals: string[]): boolean {
+  const agents = portals.map((p) => path.join(p, 'agents')).find((a) => file.startsWith(a + path.sep));
+  if (!agents || !/\.gz$/i.test(file)) return false;
+  for (let d = path.dirname(file); d.startsWith(agents + path.sep); d = path.dirname(d)) if (fs.existsSync(path.join(d, '.git'))) return true;
+  return false;
 }
 
 function json(file: string): unknown {
@@ -122,7 +143,7 @@ export class Texts {
       this.read.clear();
     }
     const datas = o.portals.map((p) => path.join(p, 'data'));
-    const skipped = datas.flatMap((d) => [path.join(d, 'attachments', 'blobs'), path.join(d, 'attachments', 'index.json'), path.join(d, 'large-files')].map((f) => f + path.sep));
+    const skipped = datas.flatMap((d) => [path.join(d, 'attachments', 'blobs'), path.join(d, 'attachments', 'index.json'), path.join(d, 'attachments', 'removed.json'), path.join(d, 'large-files')].map((f) => f + path.sep));
     const chats = datas.map((d) => path.join(d, 'transcripts') + path.sep);
     let there: string[] = [];
     for (let more = true, turn = 0; more && turn < 5; turn++) {
@@ -130,7 +151,7 @@ export class Texts {
       there = [];
       for (const file of o.list()) {
         const name = path.basename(file);
-        if (name.startsWith(DELETED_FILE) || (LARGE.test(name) && !PACKED_TEXT.test(name)) || skipped.some((s) => `${file}${path.sep}`.startsWith(s))) continue;
+        if (name.startsWith(DELETED_FILE) || (LARGE.test(name) && !PACKED.test(name)) || skipped.some((s) => `${file}${path.sep}`.startsWith(s))) continue;
         const st = fs.lstatSync(file, { throwIfNoEntry: false });
         if (!st) continue;
         there.push(file);
@@ -145,7 +166,7 @@ export class Texts {
         } catch (e) {
           // A copy that was never finished is cut short by its nature: what it gave counts.
           if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
-          got.torn = !UNFINISHED.test(name);
+          got.torn = !UNFINISHED.test(name) && !inCheckout(file, o.portals);
         }
         this.read.set(file, got);
       }
@@ -170,12 +191,18 @@ export async function each(chunks: AsyncIterable<Buffer>, fn: (id: string) => vo
   let before: Buffer = Buffer.alloc(0);
   /** The first place of `now` where an id's end was not looked at yet. */
   let from = 0;
+  /** Where `now` starts in the whole text, and where the last id of a printed list of records ended in it. */
+  let base = 0;
+  let listed = -1;
   const look = (now: Buffer, to: number) => {
     const id = (at: number, end: number) => {
       const text = now.toString('latin1', at, end).toLowerCase();
       const pre = now.toString('latin1', Math.max(0, at - AROUND), at);
       if (LISTED_BEFORE.test(pre) && LISTED_AFTER.test(now.toString('latin1', end, end + AROUND))) return;
-      if (text.startsWith('att_') && RECORD_BEFORE.test(now.toString('latin1', Math.max(0, at - OVERLAP / 2), at))) return;
+      if (text.startsWith('att_') && (RECORD_BEFORE.test(pre) || (base + at - listed === RECORD_NEXT.length && pre.endsWith(RECORD_NEXT)))) {
+        listed = base + end;
+        return;
+      }
       fn(text);
     };
     // Back to where the run of hex digits that `from` is in began.
@@ -205,6 +232,7 @@ export async function each(chunks: AsyncIterable<Buffer>, fn: (id: string) => vo
     const keep = Math.min(from, Math.max(0, now.length - OVERLAP));
     before = Buffer.from(now.subarray(keep));
     from -= keep;
+    base += keep;
   }
   look(before, before.length);
 }
