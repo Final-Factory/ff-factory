@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { tmpDir } from './testTmp.ts';
-import { deletable, lightClones, FETCH_DIR, isDownload, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
+import { deletable, lightClones, FETCH_DIR, isDownload, leftFiles, removeLeft } from '../machine/gitLeftFiles.ts';
 import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, FILES_AGAIN_MS, FILES_EVERY_MS, FIRST_SUMMARY_MS, isGit, lookCount, type LookCount, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
 import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
 import { childConfig, fullChildConfig } from '../machine/childDaemons.ts';
