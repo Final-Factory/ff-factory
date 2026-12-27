@@ -130,6 +130,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'placement.minPriority': { m3: 'high' },
   'placement.spillAtPercent': 80,
   'placement.exclusions': 'enforce',
+  'placement.openPrLimit': { 'Final-Factory/ffu': 30 },
   'orchestrator.compactAtTokens': 200000,
   'orchestrator.compactAtTurnUsd': 5,
   'orchestrator.compactIdleSeconds': 300,
