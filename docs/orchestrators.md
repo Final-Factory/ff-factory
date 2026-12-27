@@ -20,7 +20,7 @@ claude.ai connectors (Gmail, Google Drive and the rest; config `claudeAiConnecto
 - its own `wake_me`, its own timers (`set_timer`, `list_timers`, `update_timer`, `cancel_timer`; [Timers](#timers)), and
   its person's heartbeat (`set_heartbeat`);
 - whose Claude pool all of its person's billing runs on, its own included (`set_pool`, w1717: the choices of
-  their Settings page, "Account pool"; only in a turn its person started, and never over a newer choice they made on the page,
+  their Settings page, "Account pool", one setting for all projects, w11736; only in a turn its person started, and never over a newer choice they made on the page,
   w11462, [vault.md](vault.md) section 4; `account_settings` reads what is set, who set it and when);
 - `message_agent`, only to its person's own workers: one they started, or one any of their requests is on (the
   dispatcher started it for the request, sent it the request with `work_id`, or linked it), whoever started it, while

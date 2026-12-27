@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { keptPools, poolChoice, poolChoices, poolValueOf, type ProjectPool } from '../../../shared/poolChoices';
+import { keptPools, poolChoice, poolChoices, poolValueOf, sourceText, type ProjectPool } from '../../../shared/poolChoices';
 import { NOTIFY_KINDS, type AppVersion } from '../../../shared/types';
 import { disablePush, enableInTab, enablePush, pushMode, setPref, testNotification, usePush } from '../notify';
 import { api } from '../api';
@@ -215,15 +215,22 @@ function PoolSettings() {
   const choices = poolChoices(me, { people, accounts, now: value });
   // The menu's value is spelled as its option is, whatever the case it was stored in.
   const shown = choices.find((c) => c.value.toLowerCase() === value.toLowerCase())?.value ?? value;
-  // No toast: the menu shows what the server kept (the settings event), and a refusal shows as an error.
-  const pick = (to: string) => void attempt(api.setPool(to));
+  // No toast: the menu shows what the server kept (the settings event), and a refusal shows as an error. In a project the
+  // main portal takes the change first (w11736), so the menu waits for it and never shows a value that is not saved.
+  const [saving, setSaving] = useState(false);
+  const pick = async (to: string) => {
+    setSaving(true);
+    await attempt(api.setPool(to));
+    setSaving(false);
+  };
+  const change = settings?.prefChanges?.[`pool:${me.toLowerCase()}`];
   return (
     <div className="field" data-testid="pool-settings">
       <span>Account pool</span>
       {choices.length > 1 && (
         <label className="voice-engine pool-pick">
           <span>Account preference</span>
-          <select className="input" value={shown} onChange={(e) => pick(e.target.value)}>
+          <select className="input" value={shown} disabled={saving} onChange={(e) => void pick(e.target.value)}>
             {choices.map((c) => (
               <option key={c.value} value={c.value} title={c.meaning}>
                 {c.label}
@@ -232,6 +239,22 @@ function PoolSettings() {
           </select>
         </label>
       )}
+      {/* Not under a main portal of a release before w11736, where a project's setting is still its own. */}
+      {(!settings?.hubPrefs || settings.hubPrefs.poolSet) && (
+        <p className="dim small" data-testid="pool-all-projects">
+          This is one setting for all projects: changing it here changes it in every project.
+        </p>
+      )}
+      {saving && (
+        <p className="dim small" role="status">
+          Saving…
+        </p>
+      )}
+      {change && (
+        <p className="dim small" data-testid="pool-source">
+          Set by {sourceText(change)}, {new Date(change.at).toLocaleString()}.
+        </p>
+      )}
       {choices.length > 1 && (
         <p className="dim small" data-testid="pool-rule">
           This decides which accounts your work may use; your model lists then choose among those. With “Use my own accounts
@@ -239,7 +262,7 @@ function PoolSettings() {
           accounts.
         </p>
       )}
-      <PoolDifferences me={me} value={value} />
+      <PoolDifferences me={me} value={value} saving={saving} pick={pick} />
     </div>
   );
 }
@@ -249,7 +272,7 @@ function PoolSettings() {
  * the project follow. On a project's page the main portal's value is the one it last sent (settings.hubPrefs); on the main
  * portal's page each project is asked. The server sets nothing when either value changed since it was shown.
  */
-function PoolDifferences({ me, value }: { me: string; value: string }) {
+function PoolDifferences({ me, value, saving, pick }: { me: string; value: string; saving: boolean; pick: (to: string) => Promise<void> }) {
   const people = useStore((s) => s.app?.poolPeople);
   const accounts = useStore((s) => s.app?.poolAccounts);
   const settings = useStore((s) => s.app?.settings);
@@ -283,13 +306,21 @@ function PoolDifferences({ me, value }: { me: string; value: string }) {
   if (main) {
     const mine = keptPools(settings?.pool, main).find((k) => k.person.toLowerCase() === me.toLowerCase());
     if (!mine) return null;
+    const one = !!settings?.hubPrefs?.poolSet;
     return (
       <div className="pool-differs" data-testid="pool-differs">
         <p className="dim">
-          This project keeps its own setting, “{label(mine.here)}”. Your setting on the main portal is “{label(mine.main)}”. It is used here only if you choose it here or change it there again.
+          {one
+            ? `This project still uses the setting you had here before, “${label(mine.here)}”. Your setting for all projects is “${label(mine.main)}”. Choose which one to use; until you do, this project keeps its own.`
+            : `This project keeps its own setting, “${label(mine.here)}”. Your setting on the main portal is “${label(mine.main)}”.`}
         </p>
-        <button type="button" className="btn small" disabled={busy} onClick={() => void follow({ here: mine.here, main: mine.main })}>
-          Use the main portal’s setting here
+        {one && (
+          <button type="button" className="btn small" disabled={saving || busy} onClick={() => void pick(mine.here)}>
+            Use “{label(mine.here)}” in all projects
+          </button>
+        )}{' '}
+        <button type="button" className="btn small" disabled={saving || busy} onClick={() => void follow({ here: mine.here, main: mine.main })}>
+          Use “{label(mine.main)}” here too
         </button>
       </div>
     );
@@ -303,7 +334,7 @@ function PoolDifferences({ me, value }: { me: string; value: string }) {
       ) : (
         <>
           <p className="dim">
-            {p.name} keeps its own setting, “{label(p.here)}”, so this one is not used there.
+            {p.name} still uses the setting you had there before, “{label(p.here)}”. It takes this one when you choose it below, or at your next change.
           </p>
           {button({ project: p.id, here: p.here, main: p.main })}
         </>

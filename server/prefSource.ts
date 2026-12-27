@@ -1,22 +1,18 @@
 // Who last changed a person's own setting, when, and by which route or tool (w11462). Settings the page and an orchestrator's
 // tool both change keep a PrefChange beside the value (AppSettings.prefChanges), so a tool can answer what it replaced and
 // never undoes a newer choice the person made on their page (prefGuard).
+import { sourceText } from '../shared/poolChoices.ts';
 import type { AppSettings, PrefChange, PrefKind } from '../shared/types.ts';
 
 /** Who makes a change: `via` is the page, a tool's name, or "hub" (a project cell taking the hub's value). */
-export type PrefSource = Pick<PrefChange, 'by' | 'name' | 'via'>;
+export type PrefSource = Pick<PrefChange, 'by' | 'name' | 'via' | 'where'>;
 
 /** A change on the signed-in person's own page. */
 export const onPage = (who: { userId: string; displayName: string }): PrefSource => ({ by: who.userId, name: who.displayName, via: 'page' });
 /** A change by a person's orchestrator (or an /mcp client acting for them), through `tool`. */
 export const byTool = (who: { userId: string; displayName: string }, tool: string): PrefSource => ({ by: who.userId, name: who.displayName, via: tool });
 
-/** "Lothsahn on the Settings page", "Lothsahn's orchestrator (set_pool)". */
-export function sourceText(s: PrefSource): string {
-  if (s.via === 'page') return `${s.name} on the Settings page`;
-  if (s.via === 'hub') return "the hub (their setting on the main portal)";
-  return `${s.name}'s orchestrator (${s.via})`;
-}
+export { sourceText } from '../shared/poolChoices.ts';
 
 const keyOf = (kind: PrefKind, person: string) => (kind === 'dispatcher' ? 'dispatcher' : `${kind}:${person.toLowerCase()}`);
 
@@ -24,7 +20,7 @@ export const prefChangeOf = (s: Pick<AppSettings, 'prefChanges'>, kind: PrefKind
 
 /** The records with this change added, for store.putSettings in the same patch as the value. */
 export function withPrefChange(s: Pick<AppSettings, 'prefChanges'>, kind: PrefKind, person: string, src: PrefSource, was: string, at: string): NonNullable<AppSettings['prefChanges']> {
-  return { ...s.prefChanges, [keyOf(kind, person)]: { at, by: src.by, name: src.name, via: src.via, was } };
+  return { ...s.prefChanges, [keyOf(kind, person)]: { at, by: src.by, name: src.name, via: src.via, was, ...(src.where ? { where: src.where } : {}) } };
 }
 
 /** The records without a deleted login's. */

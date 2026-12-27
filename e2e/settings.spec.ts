@@ -391,7 +391,7 @@ test.describe('a project with its own Account pool setting', () => {
     await (await openSidebar(page)).getByRole('button', { name: 'Settings' }).click();
     // The main portal's page.
     const row = page.getByRole('dialog').getByTestId('pool-differs-final-factory');
-    await expect(row).toContainText('Final Factory keeps its own setting, “Pin: vault-ben-gemini-1”, so this one is not used there.');
+    await expect(row).toContainText('Final Factory still uses the setting you had there before, “Pin: vault-ben-gemini-1”.');
     await row.scrollIntoViewIfNeeded();
     if (shots) await page.screenshot({ path: `${shots}/main-${test.info().project.name}.png` });
     await row.getByRole('button', { name: 'Use “Use my own accounts first” there too' }).click();
@@ -399,11 +399,18 @@ test.describe('a project with its own Account pool setting', () => {
     expect(asked).toEqual([{ project: 'final-factory', here: 'vault:vault-ben-gemini-1', main: 'own-first' }]);
   });
 
-  test("settings: a project's own page says its Account pool setting is not the main portal's, with one click to follow it (w11685)", async ({ page }) => {
+  // Under a main portal of a release before w11736 (no poolSet) a project's setting is still its own.
+  for (const one of [false, true]) test(`settings: a project's own page says its Account pool setting is not the main portal's, with ${one ? 'a button for each, in the one setting for all projects (w11736)' : 'one click to follow it (w11685)'}`, async ({ page }) => {
     const shots = process.env.POOL_SHOTS;
     const asked: unknown[] = [];
     await page.route('**/api/pool-follow', (r) => {
       asked.push(r.request().postDataJSON());
+      return r.fulfill({ json: {} });
+    });
+    const saved: unknown[] = [];
+    await page.route('**/api/settings', (r) => {
+      if (r.request().method() === 'GET') return r.fallback();
+      saved.push(r.request().postDataJSON());
       return r.fulfill({ json: {} });
     });
     // The state a project's portal sends: what the main portal last sent it (settings.hubPrefs).
@@ -414,7 +421,7 @@ test.describe('a project with its own Account pool setting', () => {
         const set = e.state?.settings ?? e.settings;
         if (set) {
           set.pool = { tester: 'vault:vault-ben-gemini-1' };
-          set.hubPrefs = { pool: { tester: 'vault:vault-lothsahn-1' }, modelLists: {}, dispatcherModels: null };
+          set.hubPrefs = { pool: { tester: 'vault:vault-lothsahn-1' }, modelLists: {}, dispatcherModels: null, ...(one && { poolSet: { tester: null } }) };
         }
         ws.send(JSON.stringify(e));
       });
@@ -423,10 +430,18 @@ test.describe('a project with its own Account pool setting', () => {
     await page.goto('/');
     await (await openSidebar(page)).getByRole('button', { name: 'Settings' }).click();
     const row = page.getByRole('dialog').getByTestId('pool-differs');
-    await expect(row).toContainText('This project keeps its own setting, “Pin: vault-ben-gemini-1”. Your setting on the main portal is “Pin: vault-lothsahn-1”.');
+    await expect(row).toContainText(one
+      ? 'This project still uses the setting you had here before, “Pin: vault-ben-gemini-1”. Your setting for all projects is “Pin: vault-lothsahn-1”.'
+      : 'This project keeps its own setting, “Pin: vault-ben-gemini-1”. Your setting on the main portal is “Pin: vault-lothsahn-1”.');
+    await expect(page.getByTestId('pool-all-projects')).toHaveCount(one ? 1 : 0);
     await row.scrollIntoViewIfNeeded();
-    if (shots) await page.screenshot({ path: `${shots}/project-${test.info().project.name}.png` });
-    await row.getByRole('button', { name: 'Use the main portal’s setting here' }).click();
+    if (shots) await page.screenshot({ path: `${shots}/project-${one ? 'one-' : ''}${test.info().project.name}.png` });
+    const everywhere = row.getByRole('button', { name: 'Use “Pin: vault-ben-gemini-1” in all projects' });
+    if (one) {
+      await everywhere.click();
+      await expect.poll(() => saved).toEqual([{ pool: 'vault:vault-ben-gemini-1' }]);
+    } else await expect(everywhere).toHaveCount(0);
+    await row.getByRole('button', { name: 'Use “Pin: vault-lothsahn-1” here too' }).click();
     await expect.poll(() => asked).toEqual([{ here: 'vault:vault-ben-gemini-1', main: 'vault:vault-lothsahn-1' }]);
   });
 });
