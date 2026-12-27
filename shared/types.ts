@@ -3027,7 +3027,8 @@ export interface WorkItem {
   /**
    * w11674: not humanAsked, but its person's own words from All projects ask for it, by the hub's signature. It opens
    * add_machine for a computer's settings (Agents.userAskedProblem) and nothing else, for 72 hours from `at`, when they wrote it. The next
-   * note, filing or hand-off, or another person's change, clears it. `said`: all the signed words `words` were quoted from.
+   * note, filing or hand-off, or another owner's note, close or reopen, clears it. `said`: the quoted sentences that are no
+   * question and no "don't"; the computer must be named in them.
    */
   portalAsk?: { at: string; words: string; said: string; by: string; userId: string };
   status: WorkStatus;

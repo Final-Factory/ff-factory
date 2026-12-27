@@ -204,6 +204,14 @@ const refused: [string, (s: Awaited<ReturnType<typeof twoPortals>>) => Promise<s
     assert.match((await s.route('m3 have a steady FFU build now.')).text, /NOT verified/);
     return 'm3 have a steady FFU build now.';
   }, /none of the words/],
+  ["a whole sentence that says not to", async (s) => {
+    await s.route(NOT);
+    return "Please don't let m3 go down to 20gb.";
+  }, /only ask something or say what not to do/],
+  ['a whole question', async (s) => {
+    await s.route(ASKS);
+    return ASKS;
+  }, /only ask something/],
   ['words changed on the way', async (s) => {
     s.net.tamper = (b) => ({ ...b, personWords: 'Let m3 go down to 1gb.' });
     await s.route(FIRST);
@@ -261,6 +269,21 @@ test('w11674: verified words open only a computer they name, and nothing that wo
   assert.match((await s.cell.add({ id: 'beast' })).text, /do not name m:/);
   assert.equal(s.cell.set.length, 0);
   assert.ok(!(await s.cell.add()).isError);
+});
+
+test('w11674: the computer must be named in the quoted sentence, not elsewhere in the message', async (t) => {
+  const both = 'Let m3 go down to 10gb. Leave beast alone, please.';
+  const s = await twoPortals(t, [{ text: both }]);
+  await s.route(both);
+  await s.update(QUOTE);
+  s.cell.store.putMachine({ ...s.cell.store.machines.get('beast')!, root: 'D:\\work\\ffw' });
+  assert.match((await s.cell.add({ id: 'beast' })).text, /do not name beast/);
+  assert.ok(!(await s.cell.add()).isError);
+  // The full message, whose other sentence has a "never", still opens it.
+  const f = await twoPortals(t);
+  await f.route(FIRST);
+  await f.update(FIRST);
+  assert.ok(!(await f.cell.add()).isError);
 });
 
 test('w11674: verified words end with a hand-off, another owner\'s note, and 72 hours', async (t) => {

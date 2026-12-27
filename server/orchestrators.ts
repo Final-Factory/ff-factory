@@ -4555,6 +4555,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   private handHandUp(chat: SessionHandle, w: WorkItem, from: Requester, to: Requester, note: string | undefined): string {
     const h = w.handedUp!;
     const at = this.now().toISOString();
+    delete w.portalAsk;
     if (note) w.notes = [...(w.notes ?? []), { at, by: from.displayName, text: note.slice(0, 2000) }].slice(-20);
     const was = handUpPerson(w);
     h.for = to;
@@ -5590,8 +5591,11 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const n = owner.displayName;
     if (wordCount(quoted) < DECISION_WORDS_MIN) return { why: `a quote from All projects needs at least ${DECISION_WORDS_MIN} words` };
     const since = this.wordsSince();
+    // A question or a "don't" asks for nothing; the computer must be named in a sentence that is neither (portalAskProblem).
+    const said = quoted.split(/(?<=[.!?])\s+|\n+/).filter((s) => !/\?["'”’)\s]*$/.test(s) && !/\b(don['’]?t|not|never|cannot|can['’]?t|won['’]?t)\b/i.test(s)).join('\n').trim();
+    if (!said) return { why: `they only ask something or say what not to do: quote the sentence of ${n}'s that asks for it` };
     // Whole sentences: a piece cut out of one can say the opposite of it.
-    const found = (chat.info.routedWords ?? []).filter((r) => same(r.userId, owner.userId) && wholeSentences(quoted, r.words)).flatMap((r) => (r.wrote ? [{ at: r.wrote, said: r.words }] : []));
+    const found = (chat.info.routedWords ?? []).filter((r) => same(r.userId, owner.userId) && wholeSentences(quoted, r.words)).flatMap((r) => (r.wrote ? [{ at: r.wrote, said }] : []));
     const live = found.findLast((r) => Date.parse(r.at) >= since);
     if (live) return { words: clip(quoted, 300), ...live };
     if (found.length) return { why: `it is ${tooOld(n, found.at(-1)!.at)}` };

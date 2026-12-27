@@ -4683,12 +4683,12 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   `person_words` up in the person's own messages (`from` 'human') in that All projects chat over the same 72 hours
   (`wroteWordsAt`: one verbatim quote of whole sentences of one message, at least 4 words; a piece cut out of a sentence
   can say the opposite) and signs them with the time of that message (`WroteProof`, `signWrote`), in any turn. Its answer
-  says so when they do not verify. The project checks the signature (`routeWordsWrote`: this project, route, person, time
+  says so when they do not verify, or serve a machine hold alone (a piece quoted in the turn it was written). The project checks the signature (`routeWordsWrote`: this project, route, person, time
   and words) and keeps the words. `request_work` and `update_work` whose `words` quote whole sentences of them set
   `portalAsk` on the request, never `humanAsked`. It opens `add_machine` alone (`portalAskProblem`): for a computer with a
-  worker install that the signed words name, for `PORTAL_ASK_SETTINGS` (limits, disk guards, `steady_ffu`), never a disk
-  line over its present or default value nor `max_unity: 0`, which could stop its work. It ends 72 hours after the person
-  wrote the words, and with the next note, repeat filing, hand-off or another person's change. The rest of
+  worker install named in a quoted sentence that is no question and no "don't", for `PORTAL_ASK_SETTINGS` (limits, disk guards, `steady_ffu`), never a disk
+  line over its present value (the default when it has none) nor `max_unity: 0`, which could stop its work. It ends 72 hours after the person
+  wrote the words, and with the next note, repeat filing, hand-off or another owner's note, close or reopen. The rest of
   `USER_ASKED_TOOLS` is as it was, and so are holds. As with a quote from the chat itself, the server proves who wrote the
   words and that they name the computer, not that they mean this setting: the request's log carries the quote. Altered,
   joined, relayed or agent-written words, another person's, and words that never arrived are refused; the answer of

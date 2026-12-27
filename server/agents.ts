@@ -13395,7 +13395,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const over = Object.keys(args).filter((k) => args[k] !== undefined && !PORTAL_ASK_IDS.includes(k) && !PORTAL_ASK_SETTINGS.includes(k));
     if (over.length) return `${head}, which open only these add_machine settings: ${PORTAL_ASK_SETTINGS.join(', ')}. Not ${over.join(', ')}. ${other}`;
     // A disk line over the free space stops its editors and agents, as a hold does; so does allowing no editor at all.
-    const lines = [['disk_warn_gb', Math.max(m.diskWarnGB ?? 0, DISK_WARN_GB_DEFAULT)], ['disk_critical_gb', Math.max(m.diskCriticalGB ?? 0, DISK_CRITICAL_GB_DEFAULT)]] as const;
+    const lines = [['disk_warn_gb', m.diskWarnGB ?? DISK_WARN_GB_DEFAULT], ['disk_critical_gb', m.diskCriticalGB ?? DISK_CRITICAL_GB_DEFAULT]] as const;
     for (const [k, most] of lines) {
       const v = args[k];
       if (typeof v === 'number' && v > most) return `${head}, which set ${k} to ${most} at most (a higher line can stop its work). ${other}`;
