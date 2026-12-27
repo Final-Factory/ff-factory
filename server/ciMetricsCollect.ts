@@ -3,7 +3,7 @@
 // Final-Factory/FinalFactory into the existing test-history.db (tables ci_runs, ci_jobs, ci_steps, ci_prs).
 // Plain code, no model turns, off-loop writes through testHistoryWriter.ts, conditional ETag reads via ghGet,
 // and day-sliced backfill (avoiding GitHub's 1,000-result pagination cap on actions/runs).
-import { blamesOf, compileErrorIn, joinReruns, joinStepTimeouts, rerunVerdictsIn, stepTimeoutIn, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
+import { blamesOf, compileErrorIn, jobEnvironmentIn, joinEnvironment, joinReruns, joinStepTimeouts, rerunVerdictsIn, stepTimeoutIn, type JobEnvironment, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
 import { classifyMachineFailure, REAL_FAILURE } from './rerunGuard.ts';
 import type { Config } from './config.ts';
 import type { Identity } from './identity.ts';
@@ -889,28 +889,42 @@ export class CiMetricsCollector {
       let sawRealFailure = false;
       let sawOtherJobRealFailure = false;
       const reruns: RerunVerdicts[] = [];
+      const envs: { env: JobEnvironment; excused?: boolean; green?: boolean }[] = [];
+      const unread = new Set(run.jobs);
       try {
         for (const id of run.jobs) {
           const log = (await jobLog(repo, id)) ?? '';
+          if (log.trim()) unread.delete(id);
           if (!error) error = compileErrorIn(log);
           if (error) break;
           reruns.push(rerunVerdictsIn(log));
+          const env = jobEnvironmentIn(log);
+          const mf = classifyMachineFailure({ conclusion: 'failure' }, log);
+          envs.push({ env, excused: !!mf && !REAL_FAILURE.test(log) });
           const st = stepTimeoutIn(log);
-          if (st) {
+          if (env.only) {
+            // w11629: the graphics card failed these tests, so they are no real failure beside another job's machine kill.
+            if (st) stepTimeout = stepTimeout ? joinStepTimeouts(stepTimeout, st) : st;
+          } else if (st) {
             stepTimeout = stepTimeout ? joinStepTimeouts(stepTimeout, st) : st;
             if (st.failedBeforeLimit) sawRealFailure = true;
           } else if (REAL_FAILURE.test(log)) {
             sawRealFailure = true;
             sawOtherJobRealFailure = true;
           }
-          if (!machineKill) {
-            const mf = classifyMachineFailure({ conclusion: 'failure' }, log);
-            if (mf) machineKill = `${mf.kind}: ${mf.reason}`;
-          }
+          if (!machineKill && mf && !env.only) machineKill = `${mf.kind}: ${mf.reason}`;
         }
         // w10822: on main a test that passes alone does not fail its job, so its verdict is in a green job's log.
         const green = repo === FFU_REPO && !error ? run.greenJobs.filter((j) => FFU_TEST_JOB_RE.test(j.name)) : [];
-        for (const j of green) reruns.push(rerunVerdictsIn((await jobLog(repo, j.id)) ?? ''));
+        const marked = envs.some((e) => e.env.reason);
+        if (marked) for (const j of green) unread.add(j.id);
+        for (const j of green) {
+          const log = (await jobLog(repo, j.id)) ?? '';
+          reruns.push(rerunVerdictsIn(log));
+          if (!log.trim()) continue;
+          unread.delete(j.id);
+          envs.push({ env: jobEnvironmentIn(log), green: true });
+        }
       } catch (e) {
         const tries = (this.logTries.get(key) ?? 0) + 1;
         this.logTries.set(key, tries);
@@ -922,6 +936,8 @@ export class CiMetricsCollector {
       await h.noteCompileErrorApart(repo, run.runId, run.attempt, error ?? '');
       await h.noteMachineKillApart(repo, run.runId, run.attempt, !error && !sawRealFailure && machineKill ? machineKill : '');
       await h.noteStepTimeoutApart(repo, run.runId, run.attempt, !error && stepTimeout ? JSON.stringify(stepTimeout) : '');
+      const environment = error ? null : joinEnvironment(envs, [...unread]);
+      await h.noteEnvironmentApart(repo, run.runId, run.attempt, environment ? JSON.stringify(environment) : '');
       const joined = joinReruns(reruns);
       await h.noteRerunsApart(repo, run.runId, run.attempt, joined.failed.length || Object.keys(joined.passed).length ? JSON.stringify(joined) : '');
     }

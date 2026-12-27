@@ -380,7 +380,7 @@ export function CiMetricsTab() {
                       <td>{MAIN_BREAK_CAUSE_LABEL[b.cause]}</td>
                       <td className="mono">{b.pr ? `#${b.pr}` : NO_CULPRIT_LABEL}</td>
                       <td className="mono">{b.redHours.toFixed(1)}h</td>
-                      <td className="mono dim" style={{ maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={b.test ?? ''}>{b.test ?? '—'}</td>
+                      <td className="mono dim" style={{ maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={b.test ?? ''}>{b.test ?? '—'}{b.logUnreadable ? ' (log not readable)' : ''}</td>
                     </tr>
                   ))}
                   {!breaks.length && (
