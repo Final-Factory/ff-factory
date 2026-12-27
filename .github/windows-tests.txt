@@ -199,4 +199,5 @@ server/w11567Handling.test.ts | machine/handling.ts | whose message a killed dae
 server/w11567HostEnv.test.ts | machine/hostEnvList.ts | the names an agent host gets of the daemon's environment, in Windows' upper and lower case, and node started with those alone (w11567)
 server/w11567FolderLock.test.ts | machine/folderLock.ts | the folder lock by Windows' share mode, with a hung and a killed process and a child it left (w11567)
 server/w11567InsideRecord.test.ts | machine/childInside.ts, machine/handoverCode.ts, scripts/worker/codeHeal.ts, machine/childDaemons.ts | the check before a put-back finds app.old's files where Windows keeps them, and refuses before the rollback script runs (w11567)
+server/w11567OwnerRecord.test.ts | machine/ownerRecord.ts | whose the agents and light folders without a label are, by Windows' paths and renames (w11567)
 server/w11567ScopeLabels.test.ts | machine/scopeLabel.ts, machine/sandboxWorkers.ts | whose each folder is, written beside it with Windows' paths and renames (w11567)
