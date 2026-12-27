@@ -156,7 +156,7 @@ export function isRescuePush(command: string, session: string | undefined, platf
 
 /** w11653: the forms that work, for a worker whose slot was released while it still needed a commit in it. */
 const releasedSlotNote = (session: string) =>
-  ` Work of yours still in it: go back with \`eval "$(ffu-slot take --branch <your branch>)"\`, or keep one commit from here with \`git -C <slot checkout> push origin <full 40-character sha>:refs/heads/rescue/ffu-slot/<name>-${session}\` (a new branch, this form only, as the whole command, the path with forward slashes) or \`git -C <slot checkout> format-patch --stdout <base>..<sha> > "$TMPDIR/work.patch"\` (w11653).`;
+  ` Work of yours still in it: go back with \`eval "$(ffu-slot take --branch <your branch>)"\`, or keep one commit from here with \`git -C <slot checkout> push origin <full 40-character sha>:refs/heads/rescue/ffu-slot/<name>-${session}\` (a new branch, this form only, as the whole command, the path in full with forward slashes, on Windows from the drive) or \`git -C <slot checkout> format-patch --stdout <base>..<sha> > "$TMPDIR/work.patch"\` (w11653).`;
 
 export function slotGitRefusalNote(sub: string): string {
   if (sub === 'format-patch') return ' (w11653: format-patch writes its files into the checkout. To read the commits, `git -C <slot checkout> format-patch --stdout <base>..<sha> > "$TMPDIR/work.patch"` runs from any session.)';

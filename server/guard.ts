@@ -1277,7 +1277,7 @@ export interface ShellContext {
   /** w11653: whether a rescue branch's commits are on another pushed branch (rescueKept). Absent: its delete is refused. */
   rescueProof?: (dir: string, url: string, branch: string) => Maybe<RescueProof>;
   /** w11653: whether a folder is in no git repository (inNoRepository). Absent: not known. */
-  noRepo?: (dir: string) => boolean;
+  noRepo?: (dir: string) => Maybe<boolean>;
   /** w11598: the checkouts `ffu-slot where` or `take` may enter for this session, for `ownerOnly` (server/ffuSlotLine.ts). Absent: the line is not read. */
   ffuSlots?: (verb: 'where' | 'take') => string[];
 }
@@ -1298,15 +1298,24 @@ export function sessionFfuSlots(root: string | undefined, session: string | unde
 }
 
 /** w11653: whether `dir` is a folder with no repository in it or above it, so git, gh and ff-pr find none from there. */
-export function inNoRepository(dir: string): boolean {
+export async function inNoRepository(dir: string): Promise<boolean> {
+  // Only "no such file" says it is not there: a folder that cannot be read may hold a repository.
+  const there = (p: string) =>
+    fs.promises.stat(p).then(
+      () => true,
+      (e: NodeJS.ErrnoException) => {
+        if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false;
+        throw e;
+      },
+    );
   try {
     const p = /^\/[a-zA-Z]\//.test(dir) && process.platform === 'win32' ? `${dir[1]}:${dir.slice(2)}` : dir;
     if (!path.isAbsolute(p)) return false;
-    const starts = [path.resolve(p), fs.realpathSync(p)];
+    const starts = [path.resolve(p), await fs.promises.realpath(p)];
     for (const start of starts)
       for (let d = start; ; d = path.dirname(d)) {
         // `.git` is a clone's or a worktree's; HEAD beside objects is a bare repository.
-        if (fs.existsSync(path.join(d, '.git')) || (fs.existsSync(path.join(d, 'HEAD')) && fs.existsSync(path.join(d, 'objects')))) return false;
+        if ((await there(path.join(d, '.git'))) || ((await there(path.join(d, 'HEAD'))) && (await there(path.join(d, 'objects'))))) return false;
         if (path.dirname(d) === d) break;
       }
     return true;
@@ -1324,7 +1333,7 @@ export type RescueProof = { sha: string; on: string } | { why: string };
  * tracking refs, and only a ref that still stands where the remote's branch does counts. Anything unread is no proof.
  */
 export async function rescueKept(dir: string, url: string, branch: string, env?: Record<string, string | undefined>): Promise<RescueProof> {
-  const run = (args: string[]) => gitOffThread(['-c', 'core.commitGraph=false', ...args], { cwd: dir, bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 10_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_GRAFT_FILE: os.devNull, GIT_NO_REPLACE_OBJECTS: '1' } });
+  const run = (args: string[]) => gitOffThread(['-c', 'core.commitGraph=false', ...args], { cwd: dir, bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 20_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_GRAFT_FILE: os.devNull, GIT_NO_REPLACE_OBJECTS: '1' } });
   try {
     // A second push address, or one that is not where the branches are read from, would delete where nothing was proved.
     const [push, fetch] = [await run(['remote', 'get-url', '--push', '--all', 'origin']), await run(['remote', 'get-url', '--all', 'origin'])].map((r) => (r.code === 0 ? (r.stdout ?? '').split(/\r?\n/).filter(Boolean) : []));
@@ -1438,7 +1447,7 @@ function remoteBranchOf(ctx: ShellContext | undefined, name: string, remote: str
  */
 export async function lsRemoteRefs(url: string, refs: string[], env?: Record<string, string | undefined>): Promise<Map<string, string> | undefined> {
   try {
-    const r = await gitOffThread(['ls-remote', url, ...refs], { bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 10_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
+    const r = await gitOffThread(['ls-remote', url, ...refs], { bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 20_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
     if (r.code !== 0) return undefined;
     const out = new Map<string, string>();
     for (const m of (r.stdout ?? '').matchAll(/^([0-9a-f]{40})\s+(\S+)$/gm)) if (refs.includes(m[2])) out.set(m[2], m[1]);
@@ -1474,7 +1483,7 @@ export function ghApiBranchDelete(raw: readonly string[], lower: readonly string
  */
 export async function branchSha(url: string, branch: string, env?: Record<string, string | undefined>): Promise<string | undefined> {
   try {
-    const r = await gitOffThread(['ls-remote', url, `refs/heads/${branch}`], { bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 10_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
+    const r = await gitOffThread(['ls-remote', url, `refs/heads/${branch}`], { bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 20_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
     return /^([0-9a-f]{40})\s/m.exec(r.stdout ?? '')?.[1];
   } catch {
     return undefined;
@@ -1543,6 +1552,7 @@ export async function checkShellAsync(command: string, ctx?: ShellContext): Prom
     remotes: settled(ctx.remotes, seen, 'remotes'),
     ...(ctx.remoteRefs ? { remoteRefs: settled(ctx.remoteRefs, seen, 'remoteRefs') } : {}),
     ...(ctx.rescueProof ? { rescueProof: settled(ctx.rescueProof, seen, 'rescueProof') } : {}),
+    ...(ctx.noRepo ? { noRepo: settled(ctx.noRepo, seen, 'noRepo') } : {}),
     ...(ctx.prBase ? { prBase: settled(ctx.prBase, seen, 'prBase') } : {}),
     ...(ctx.evidence ? { evidence: settled(ctx.evidence, seen, 'evidence') } : {}),
     ...(pub ? { publicIdentity: { ...pub, pushedEmails: settled(pub.pushedEmails ?? gitPushedEmails, seen, 'emails'), isPublic: settled(pub.isPublic ?? ((k: string) => repoIsPublic(k)), seen, 'public') } } : {}),
@@ -2414,7 +2424,7 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
   // w11653: `H='Accept: ...'; gh api -H "$H" ...` is judged with the value in the variable's place, for the repo guard.
   if (ctx?.ownerOnly?.length) command = withLiteralVars(command);
   // w11598: `eval "$(ffu-slot where)"; cd "${FFU_DIR:?}"` is read once for each way it can end, and any refusal refuses.
-  const readings = (ctx?.ownerOnly?.length ? ffuSlotReadings(command, ctx.ffuSlots, ctx.env, () => !!ctx.cwd && !!ctx.noRepo?.(ctx.cwd)) : undefined) ?? [command];
+  const readings = (ctx?.ownerOnly?.length ? ffuSlotReadings(command, ctx.ffuSlots, ctx.env, () => !!ctx.cwd && !!(ctx.noRepo && now(ctx.noRepo(ctx.cwd)))) : undefined) ?? [command];
   let refused: string | undefined;
   for (const text of readings) {
     if (ctx?.deletes) ctx.deletes.length = 0; // one audit line for a delete, not one per reading

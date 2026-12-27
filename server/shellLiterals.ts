@@ -30,8 +30,8 @@ const HARMLESS = /^(?:cd|gh|git|ff-pr|echo|cat|head|tail|grep|jq|ls|wc|date|slee
 const PLAIN_SET = /^set[ \t]+[-+][eux]+(?:o[ \t]+pipefail)?$/;
 
 /** The values that are filled in: one word of plain characters, or a header the GitHub API takes for a read. */
-const WORD = /^(?!=)[\w./:@+,=-]+$/;
-const HEADER = /^(?:Accept|X-GitHub-Api-Version): ?[\w.+-]+(?:\/[\w.+-]+)?(?:[,;] ?[\w.+=-]+(?:\/[\w.+-]+)?)*$/i;
+const WORD = /^(?![=-])[\w./:@+,=-]+$/;
+const HEADER = /^(?:Accept|X-GitHub-Api-Version): ?(?!-)[\w.+-]+(?:\/[\w.+-]+)?(?:[,;] ?(?!-)[\w.+=-]+(?:\/[\w.+-]+)?)*$/i;
 /** Values that make a call other than it looks: another path, another method, a word zsh expands (`a:=ls`). */
 const TURNS = /\.\.|:=|method-?override/i;
 /** Names a shell gives a meaning or a value of its own, or that change what gh and git do. */

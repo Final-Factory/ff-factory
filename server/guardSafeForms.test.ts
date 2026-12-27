@@ -129,6 +129,8 @@ test('w11653: withLiteralVars leaves every uncertain command as it was', () => {
     'A=x; gh api "$A\u00e9"',
     'A=x; gh api $A\u00e9',
     'A=o/r:=ls; gh api $A',
+    'A=-R; gh pr edit 5 --add-label "x $A o/r"',
+    "A='Accept: x, -R'; gh api -H \"$A\" x",
     "A='Accept: repos/Final-Factory/ffu/pulls/5'; gh api -H \"$A\" x",
   ];
   for (const c of same) assert.equal(withLiteralVars(c), c);
@@ -210,21 +212,26 @@ test('w11653 item 3: anywhere a failed line could reach another repository stays
   ]);
 });
 
-test('w11653 item 3: inNoRepository sees a clone, a worktree and a bare repository above the folder', (t) => {
+test('w11653 item 3: inNoRepository sees a clone, a worktree and a bare repository above the folder', async (t) => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'w11653-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const sub = path.join(root, 'a', 'b');
   fs.mkdirSync(sub, { recursive: true });
-  const base = inNoRepository(root); // false only where the temp folder itself is in a clone
-  assert.equal(inNoRepository(sub), base);
+  const base = await inNoRepository(root); // false only where the temp folder itself is in a clone
+  assert.equal(await inNoRepository(sub), base);
   fs.writeFileSync(path.join(root, 'a', '.git'), 'gitdir: x');
-  assert.equal(inNoRepository(sub), false);
+  assert.equal(await inNoRepository(sub), false);
   fs.rmSync(path.join(root, 'a', '.git'));
   fs.writeFileSync(path.join(root, 'a', 'HEAD'), 'ref: x');
   fs.mkdirSync(path.join(root, 'a', 'objects'));
-  assert.equal(inNoRepository(sub), false);
-  assert.equal(inNoRepository(path.join(root, 'missing')), false);
-  assert.equal(inNoRepository('relative'), false);
+  assert.equal(await inNoRepository(sub), false);
+  assert.equal(await inNoRepository(path.join(root, 'missing')), false);
+  assert.equal(await inNoRepository('relative'), false);
+  // The lookup answers later (never a blocking read in the daemon): the whole guard waits for it.
+  const line = `${WHERE}; cd "$FFU_DIR" && ff-pr push`;
+  assert.equal(await checkShellAsync(line, ctx({ noRepo: async () => true })), undefined);
+  assert.ok(await checkShellAsync(line, ctx({ noRepo: async () => false })));
+  assert.ok(await checkShellAsync(line, ctx({ noRepo: async () => Promise.reject(new Error('unread')) })));
 });
 
 const OWN = 'rescue/ffu-slot/slot2-40ffdeed-12345678';
