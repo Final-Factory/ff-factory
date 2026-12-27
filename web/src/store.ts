@@ -15,6 +15,7 @@ import { readTabsCopy, TABS_COPY_KEY, tabsCopy } from '../../shared/tabsCopy';
 import { partsHave } from '../../shared/pageParts';
 import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot, type PageCacheRecord } from '../../shared/pageCache';
 import { BUILD_META } from '../../shared/freshness';
+import { clearToasts, toast } from './toasts';
 import { clearPageCache, forgetPageCaches, readPageCache, writePageCache } from './pageCache';
 import { BASE, baseOf, keyProject, onBaseChange, PAGE_PATH, PROJECT, SCOPED_NAMES, setBase } from './base';
 
@@ -57,7 +58,6 @@ export interface StoreState {
   focusRequestId: string | null;
   /** A request on the Dispatcher's "Waiting on input" tab to scroll to (set by a "needs you" item, w1356). */
   focusWaitId: string | null;
-  toasts: Toast[];
   /** A transcript event to scroll to and flash (a search hit). */
   focusEvent: { sessionId: string; seq: number } | null;
   /** The full-size image viewer, when open. */
@@ -114,12 +114,6 @@ export interface LightboxItem {
   video?: boolean;
 }
 
-export interface Toast {
-  id: number;
-  text: string;
-  tone: 'error' | 'info';
-}
-
 let state: StoreState = {
   auth: 'unknown',
   app: null,
@@ -130,7 +124,6 @@ let state: StoreState = {
   loaded: {},
   focusRequestId: null,
   focusWaitId: null,
-  toasts: [],
   lightbox: null,
   focusEvent: null,
   focusDetails: null,
@@ -972,7 +965,11 @@ function forgetPageCache(signedOut = false) {
   // The other projects' pages kept mounted were this login's (w8989).
   forgetKeptLive();
   // The other projects' chats kept for a tab switch were this login's: the next one starts with none.
-  if (signedOut) forgetKeptChats();
+  if (signedOut) {
+    forgetKeptChats();
+    // And so were the errors still up.
+    clearToasts();
+  }
 }
 
 // A tab being hidden or closed saves what it shows now (the next load then lays the least on it); one coming back saves as it changes.
@@ -1508,12 +1505,7 @@ export function closeLightbox() {
   set({ lightbox: null });
 }
 
-let toastSeq = 0;
-export function toast(text: string, tone: Toast['tone'] = 'info') {
-  const id = ++toastSeq;
-  set((s) => ({ toasts: [...s.toasts, { id, text, tone }] }));
-  setTimeout(() => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })), tone === 'error' ? 7000 : 3500);
-}
+export { toast };
 
 export function toastError(e: unknown) {
   if (e instanceof UnauthorizedError) return;

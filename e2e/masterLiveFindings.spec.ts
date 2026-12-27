@@ -99,7 +99,7 @@ test.describe('the All projects view: what the live probe found', () => {
     await expect(page.getByTestId('master-project-wingman')).toHaveAttribute('title', /your orchestrator idle/);
     await say(page, 'ship the fix tonight');
 
-    const toasts = page.getByTestId('master-view').locator('.toast');
+    const toasts = page.locator('.toast');
     await expect(toasts).toHaveCount(2);
     // Each pops in over 0.2 s: measure where it comes to rest.
     await toasts.last().evaluate((e) => Promise.all(e.getAnimations().map((a) => a.finished)));
@@ -156,11 +156,13 @@ test.describe('the All projects view: what the live probe found', () => {
     const channels = (c: string) => (c.match(/\d+/g) ?? []).slice(0, 3).map(Number);
     const fill = channels(await style(toasts.first(), 'background-color'));
     expect(Math.min(...fill.map((v, i) => Math.abs(v - channels(bubble)[i]!)))).toBeGreaterThanOrEqual(10);
-    expect(await style(page.getByTestId('master-view').locator('.toasts'), 'box-shadow')).not.toBe('none');
+    expect(await style(page.locator('.toasts'), 'box-shadow')).not.toBe('none');
     // A project's own page (no switch): its toasts start under the tab bar.
     await page.getByTestId('project-tab-final-factory').click();
     await expect(page.getByTestId('master-view')).toHaveCount(0);
-    const place = page.locator('.toasts').first();
+    const place = page.locator('.toasts');
+    // One that is up lies lower, under the page's own header (w11644, e2e/toastHides.spec.ts).
+    await expect(toasts).toHaveCount(0);
     const bar = await rect(page.getByTestId('project-tabs'));
     const top = await place.evaluate((e) => e.getBoundingClientRect().top);
     expect(top).toBeGreaterThanOrEqual(bottom(bar));
@@ -182,7 +184,7 @@ test.describe('the All projects view: what the live probe found', () => {
     await expect(page.getByTestId('master-project-wingman')).toHaveAttribute('title', /your orchestrator idle/);
     await say(page, 'ship the fix tonight');
 
-    const toasts = page.getByTestId('master-view').locator('.toast');
+    const toasts = page.locator('.toast');
     await expect(toasts).toHaveCount(2);
     const error = toasts.nth(1);
     await expect(error).toHaveClass(/toast-error/);
