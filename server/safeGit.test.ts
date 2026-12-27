@@ -49,6 +49,7 @@ function sources(): string[] {
  * either fences git (calls gitFence or gitFenceSync in its file, as proc.ts, worker.ts and prFlow.ts do) or joins this list.
  */
 const NOT_GIT: Record<string, string> = {
+  'server/baseCloneRemoval.ts|exe': "mkdir, tar, tee, cp, mv, rm or find as the portal's account (runuser), in the main portal's own clone and its saved copy; its git goes through gitSpawnSync (Clone.run, w11649)",
   'machine/childRunning.ts|q.cmd': "ps, or Windows PowerShell's Get-CimInstance, by lookQuery: one process's start time and command line (w11614)",
   'server/twoPortalsRig.ts|process.execPath': "node running the two-portal test's daemons and its stand-in CI job, in the test's scratch folder (w11552; test-only)",
   'server/opsReadOnlyRun.ts|ssh': "the ssh client deploy/vm/guest/fff-ops-ssh names: a read-only ops job's checked command, to one machine (w11622)",
