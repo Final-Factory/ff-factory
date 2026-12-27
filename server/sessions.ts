@@ -9,6 +9,7 @@ import type { CompactionTrigger, DeliveredAttachment, EffortLevel, ImageInput, I
 import { attachmentBlock } from '../shared/attachments.ts';
 import { noResumeText } from '../shared/noResume.ts';
 import { formatDisplayDigest, MAX_DISPLAY_DIGEST } from '../shared/displayOnly.ts';
+import { formatHeldNotices, type HeldNotice } from '../shared/heldNotices.ts';
 import { JOINED_MARK, RELAYED_MARK } from '../shared/conditional.ts';
 import { emit } from './store.ts';
 import { accountKeyOf } from './usage.ts';
@@ -2517,6 +2518,7 @@ export class SessionManager {
    */
   requeueRefused(id: string, m: Pick<QueuedSend, 'uuid' | 'text' | 'from' | 'images' | 'requestedBy' | 'attachments'>, why: string, now = Date.now(), on: 'capacity' | 'machine' = 'capacity') {
     if (this.queue.some((q) => q.uuid === m.uuid)) return m.uuid;
+    m = { ...m, text: this.holdAgain(id, m.text) };
     const resumeOf = this.lastResumeOf.get(id);
     if (resumeOf) this.resumeRefused?.(resumeOf.work, id);
     const q: QueuedSend = { ...m, id, ...(resumeOf ? { resumeOf } : {}), at: new Date(now).toISOString(), why, on, capRefusedAt: new Date(now).toISOString(), refusedAt: new Date(now).toISOString() };
@@ -2551,6 +2553,55 @@ export class SessionManager {
     return true;
   }
 
+  /** w11698: the held notices the last message handed to each session's process carried, until its next one. */
+  private readonly lastHeld = new Map<string, { block: string; held: HeldNotice[] }>();
+
+  /**
+   * w11698: keep a notice a sleeping worker can do nothing about yet for its next real wake, instead of starting a turn for
+   * it. The caller has checked that it sleeps and that something will wake it (Orchestrators.sleeps). Its transcript shows
+   * the notice at once. False when it is no worker of this portal or is mid-turn: the caller sends it as before.
+   */
+  holdNotice(id: string, text: string, work?: string, now = new Date()): boolean {
+    const s = this.sessions.get(id);
+    if (!s || s.info.kind !== 'worker' || isMidTurn(s.info)) return false;
+    s.info.heldNotices = [...(s.info.heldNotices ?? []), { at: now.toISOString(), text, ...(work ? { work } : {}) }];
+    this.store.putSession(s.info);
+    this.store.append(id, { kind: 'system', text: `A notice is held for its next wake, since nothing waits on it (w11698): ${text}` });
+    console.log(`held notices (w11698): 1 held for ${id}, ${s.info.heldNotices.length} waiting${work ? ` (about ${work})` : ''}`);
+    return true;
+  }
+
+  /** Hand `text` to the session's process with its held notices above it. They are cleared only once `send` took the message. */
+  private withHeld(s: SessionHandle, text: string, send: (text: string) => string): string {
+    const held = s.info.heldNotices ?? [];
+    if (!held.length) {
+      const sent = send(text);
+      this.lastHeld.delete(s.info.id);
+      return sent;
+    }
+    const block = formatHeldNotices(held);
+    const sent = send(text ? `${block}\n\n${text}` : block);
+    delete s.info.heldNotices;
+    this.store.putSession(s.info);
+    this.lastHeld.set(s.info.id, { block, held });
+    console.log(`held notices (w11698): ${held.length} delivered to ${s.info.id} with its next message`);
+    return sent;
+  }
+
+  /**
+   * A message its machine did not take goes back in the queue without the held notices it carried: they are held again. So
+   * they survive that message being dropped (a resume gone stale), and what reads how a queued message starts is right.
+   */
+  private holdAgain(id: string, text: string): string {
+    const last = this.lastHeld.get(id);
+    const s = this.sessions.get(id);
+    if (!last || !s || !text.includes(last.block)) return text;
+    this.lastHeld.delete(id);
+    s.info.heldNotices = [...last.held, ...(s.info.heldNotices ?? [])];
+    this.store.putSession(s.info);
+    return text.replace(`${last.block}\n\n`, () => '').replace(last.block, () => '');
+  }
+
   /** The gate resume the message last handed to `id`'s process was for (w10691: kept with it until its transcript shows it). */
   resumeOfLast(id: string): QueuedSend['resumeOf'] {
     return this.lastResumeOf.get(id);
@@ -2562,7 +2613,7 @@ export class SessionManager {
    */
   sendAgain(m: Omit<QueuedSend, 'at' | 'why' | 'on'>, why: string, now = Date.now()): boolean {
     if (this.queue.some((x) => x.uuid === m.uuid)) return false;
-    const q: QueuedSend = { ...m, at: new Date(now).toISOString(), why, on: 'machine' };
+    const q: QueuedSend = { ...m, text: this.holdAgain(m.id, m.text), at: new Date(now).toISOString(), why, on: 'machine' };
     for (const k of ['images', 'requestedBy', 'attachments', 'resumeOf'] as const) if (q[k] === undefined || (Array.isArray(q[k]) && !q[k].length)) delete q[k];
     const at = this.queue.findIndex((x) => x.id === q.id);
     if (at < 0) this.queue.push(q);
@@ -2894,7 +2945,7 @@ export class SessionManager {
     }
     try {
       this.lastResumeOf.set(q.id, q.resumeOf);
-      s.send(q.text, q.from, q.uuid, q.images, q.requestedBy, q.attachments, !!q.relay);
+      this.withHeld(s, q.text, (text) => s.send(text, q.from, q.uuid, q.images, q.requestedBy, q.attachments, !!q.relay));
       drop();
       return true;
     } catch (e) {
@@ -3007,7 +3058,7 @@ export class SessionManager {
     if (waits) return queue(waits, 'machine');
     try {
       this.lastResumeOf.set(id, opts.resumeOf);
-      return s.send(text, from, undefined, images, opts.requestedBy, opts.attachments, !!opts.relay, !!opts.joins);
+      return this.withHeld(s, text, (said) => s.send(said, from, undefined, images, opts.requestedBy, opts.attachments, !!opts.relay, !!opts.joins));
     } catch (e) {
       if (opts.resumeOf) this.resumeRefused?.(opts.resumeOf.work, id);
       if (pooled(e)) {

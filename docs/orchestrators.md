@@ -851,7 +851,8 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      your branch only when it conflicts ...", w7947), the start_agent reply names the files and with whom, its log gets "ffu files shared
      with work in flight (w5197), started anyway: ...", and each other open request it shares files with has its worker told
      once (`Agents.tellFfuShared` through `tellPrConflict`, mark "ffu files shared with wNNN (w5197)"; a request whose worker
-     is stopped keeps the line in its log for its next turn). Nothing gates, queues or blocks on it, and override_duplicate
+     is stopped keeps the line in its log for its next turn; one asleep on wake_me or blocked_on gets it with its next real
+     wake, w11698, "Notices held for a sleeping worker"). Nothing gates, queues or blocks on it, and override_duplicate
      is not needed for it. A GitHub read that fails starts the row with no note (logged).
    - **Room that freed a moment ago is not yet WRONG** (w1944): the 21 flags came within seconds of the releases, before the
      ping (30 s quiet spell) had reached the dispatcher, which had started three by 22:15. `Agents.roomFacts` keeps since when
@@ -3328,6 +3329,38 @@ project and portal orchestrators, and every project cell on the multi-project po
     count) is persisted on `SessionInfo.displayDigest` (surviving portal restarts) and injected into the orchestrator's prompt at
     its next real turn under `[digest of routine updates shown in chat since your last turn]`, then cleared. The person's own
     transcript bubble stays clean.
+
+### Notices held for a sleeping worker (w11698)
+
+A notice a sleeping worker can do nothing about yet starts no turn: it waits for the worker's next real wake and rides above
+that message, several in one block (`shared/heldNotices.ts`, `SessionManager.holdNotice`, `Orchestrators.sleeps`). A worker
+sleeps when it is between turns, waits on no person, and something recorded will wake it: a `wake_me` still ahead, or a
+`blocked_on` of a request it serves whose clearing resumes it. Any other worker is told at once, as before. The caller opts in
+per notice (`canWait: true`), so a notice nobody has judged wakes the worker.
+
+| Notice | For a sleeping worker |
+| --- | --- |
+| Shared ffu files with a request that just started (w5197) | Can wait: held |
+| "FF Factory's code was updated" (`[updated]`) | Can wait: never started a turn, it only rides above another message |
+| A pull request's merge conflict | Needs action: wakes |
+| A person's message or note, a hold, a stop, a pause | Needs action: wakes |
+| A gate that cleared, red or green CI, `wake_me` | Its real wake |
+| DONE not accepted, a status or report ask, own-work and pair nudges | Needs action: wakes |
+| Bench ticket nudge, revoke or warning; a pair leg's message | Needs action: wakes |
+| Post-merge revert, master batch, clean-up and firewall results | Needs action, or it asked for it: wakes |
+
+What happens to held notices (`SessionInfo.heldNotices`):
+
+- **Portal restart**: kept, they are saved with the session.
+- **Refused or failed delivery**: held again, and they go with the next message that gets through.
+- **Request closed**: they stay on the session and go with any later message it gets.
+- **Session replaced** (fresh start, move, takeover): they move to the new session, above its first message. If that start
+  fails they go back to the old one.
+- **Session gone with no replacement, or its wait taken back**: nothing wakes for them alone. The full text is in the
+  request's log and in the worker's transcript from the moment it is held.
+
+The portal log has one line per step, to count them: `held notices (w11698): 1 held for <session>`, `N delivered to <session>`
+and `N about wNNN moved from <session> to <session>`.
 
 ## Evidence and labels
 
