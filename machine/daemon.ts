@@ -6057,14 +6057,16 @@ export class Daemon {
       // In place, not by rename (w5546 lockout review): a fenced worker's grant on this file (Landlock, by inode) and its
       // Windows read label stay on the file a rename would replace.
       // w10397: off the loop (its open alone held LothDesktop's daemon 44.7 s, 2026-12-23 08:11Z)
-      this.factsWriting = offLoop('writeInPlace', file, JSON.stringify(this.cleanupFacts()))
-        .catch((e: Error) => log(`clean-up facts: could not write ${file}: ${e.message}`))
-        .finally(() => {
-          this.factsWriting = undefined;
-          if (!this.factsAgain) return;
-          this.factsAgain = false;
-          this.writeCleanupFacts();
-        });
+      this.factsWriting = this.whileWriting(
+        offLoop('writeInPlace', file, JSON.stringify(this.cleanupFacts()))
+          .catch((e: Error) => log(`clean-up facts: could not write ${file}: ${e.message}`))
+          .finally(() => {
+            this.factsWriting = undefined;
+            if (!this.factsAgain) return;
+            this.factsAgain = false;
+            this.writeCleanupFacts();
+          }),
+      );
     } catch (e) {
       log(`clean-up facts: could not write ${file}: ${(e as Error).message}`);
     }
@@ -6886,6 +6888,25 @@ export class Daemon {
     }
     this.lives.clear();
     this.ws?.close();
+  }
+
+  /** The file work this daemon has under way on a thread, for written() (w11726). */
+  private readonly writing = new Set<Promise<unknown>>();
+  /** Counts `work` in what written() waits for. */
+  private whileWriting<T>(work: Promise<T>): Promise<T> {
+    const done = () => void this.writing.delete(work);
+    this.writing.add(work);
+    work.then(done, done);
+    return work;
+  }
+
+  /**
+   * After shutdown(): resolves once the threads that write in this daemon's app folder for it are done there (w11726). A
+   * process that exits needs no wait (each file is replaced whole); one that lives on and removes the folder (a test) does.
+   */
+  async written(): Promise<void> {
+    await this.handling?.ended();
+    while (this.writing.size) await Promise.allSettled([...this.writing]);
   }
 
   // ---------------------------------------------------------------- connection
@@ -13167,11 +13188,12 @@ export class Daemon {
       }
       case 'gh_app_tokens': {
         // GitHub App installation tokens (w1519): learnt by redaction first, then the file the runs' helper and gh shim read.
-        if (!this.ghApp || !Array.isArray(msg.tokens)) break;
+        // Once shut down, nothing new is written (w11726): the portal sends them again to the next daemon's hello.
+        if (this.stopped || !this.ghApp || !Array.isArray(msg.tokens)) break;
         addSecretValues(msg.tokens.map((t) => t.token), { recent: true });
         this.ghAppTokens = msg.tokens;
         // w5547: and each live run's own file, with its own apps' tokens only. w11127: on the thread, whose lane keeps the order.
-        void startCheck('notes', 'saveGhAppTokens', appDirOfConfig(this.cfg), msg.tokens, [...this.entries.keys()]).then(
+        void this.whileWriting(startCheck('notes', 'saveGhAppTokens', appDirOfConfig(this.cfg), msg.tokens, [...this.entries.keys()])).then(
           ({ said, removed }) => {
             for (const l of said) log(l);
             for (const id of removed) this.ghAppOwnFile(id, this.entries.get(id)?.spec?.env);

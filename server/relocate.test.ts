@@ -123,6 +123,8 @@ async function setup(t: { after: (fn: () => unknown) => void }) {
     b.server.close();
     // The link's close comes after the last update the daemon sent; then the saves land before the folder goes.
     await until('the daemon gone', () => !mm.isOnline('mx'), 5000).catch(() => undefined);
+    // Its threads write in this folder too (w11726): handling/<pid>.json and gh-app/tokens.json landed while it was removed.
+    for (const d of daemons) await d.written();
     store.flush();
     await store.saved();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -161,7 +163,7 @@ test('relocate: which URL a daemon dials, which URLs it takes, and its daemon.js
 test('relocate: a daemon follows the portal to its new URL with an agent mid-turn, which runs on; a restart dials the new URL too', async (t) => {
   const { store, sessions, mm, a, b, token, daemon, onDisk } = await setup(t);
   LongAgent.all = [];
-  daemon();
+  const first = daemon();
   // Its hello read, too: relocate needs the protocol it speaks (a link alone says 0).
   await until('online at A, its hello read', () => mm.isOnline('mx') && (mm.protocolOf('mx') ?? 0) > 0);
   const s = mm.createSession('mx', { kind: 'standing', title: 'w', permissionMode: 'default' });
@@ -187,10 +189,11 @@ test('relocate: a daemon follows the portal to its new URL with an agent mid-tur
   assert.equal(store.machines.get('mx')!.portalUrl, a.url, "the record's portal_url stays this portal's own address");
 
   // A daemon restart (a reboot) reads daemon.json: the new URL.
-  const before = mm.isOnline('mx');
-  assert.ok(before);
+  assert.ok(mm.isOnline('mx'));
+  first.shutdown();
+  await until('the first daemon gone', () => !mm.isOnline('mx'));
   daemon();
-  await until('a second daemon from the same daemon.json connects', () => mm.isOnline('mx'));
+  await until('a second daemon from the same daemon.json connects, its own hello read', () => mm.isOnline('mx') && (mm.protocolOf('mx') ?? 0) > 0);
 });
 
 test('relocate: a new URL that never answers sends the daemon back to the one before after the window; its agent runs on', async (t) => {
