@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { clearFfuSlots, type FfuSlotClearDeps } from './ffuSlotClear.ts';
-import { holdSlotsLock, readSlotState, releaseSlot, slotTakeUnderWay, slotTarget, takeSlot } from './ffuSlots.ts';
+import { holdSlotsLock, readSlotState, slotTakeUnderWay, slotTarget, takeSlot } from './ffuSlots.ts';
 import { Daemon } from './daemon.ts';
 import { runCleanup } from '../server/cleanup.ts';
 import { describeFfuSlotClear, ffuSlotsAsked } from '../shared/ffuSlotClear.ts';
@@ -182,11 +182,9 @@ test('w11640: a take under way keeps the slot: the slots\' lock, the looks\' loc
 
 test('w11640: a real take waits for the delete, then gets the slot', async (t) => {
   const { root, remote } = world(t);
-  const a = slotDeps(root, 'aaaa1111', { max: 1 });
-  takeSlot(a, { remote });
-  releaseSlot(a);
-  makeTarget(root, 'slot1', 0);
   const { d } = setup(t);
+  setSlots(root, [{ id: 'slot1' }]);
+  makeTarget(root, 'slot1', 0);
   let tried = false;
   const r = await clearFfuSlots(
     {
@@ -198,8 +196,8 @@ test('w11640: a real take waits for the delete, then gets the slot', async (t) =
           if (it.movedTo && !no) {
             tried = true;
             assert.match((await slotTakeUnderWay(root))!, /held by clean-up/);
-            let now = Date.now();
-            const b = { ...slotDeps(root, 'bbbb2222', { max: 1 }), now: () => (now += 5_000) };
+            let now = Date.now(); // moves only while the take waits, so the hold never looks stale to it
+            const b = { ...slotDeps(root, 'bbbb2222', { max: 1 }), now: () => now, sleep: () => void (now += 60_000) };
             assert.throws(() => takeSlot(b, { remote }), /lock/i);
             assert.equal(readSlotState(root).slots[0]!.holder, undefined);
           }
