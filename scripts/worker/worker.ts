@@ -44,7 +44,7 @@ import { rootBackupOf } from '../../machine/selfUpdate.ts';
 import { RUST_BUILD_JOBS_MAX } from '../../machine/rustBuildJobs.ts';
 import { pinnedClaude } from '../../machine/baseline.ts';
 import { LIGHT_DIR, isLightId, scanRepos } from '../../machine/lightFolders.ts';
-import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, moveSandboxes, ourLiveDumpPath, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
+import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, liveDumpRetireDecision, moveSandboxes, ourLiveDumpPath, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
 import { devDriveReportLines, devDriveSettingLine, type DevDriveOutcome, type DevDriveReading } from '../../server/devDriveReport.ts';
 import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJson, rebasePath, rebaseText, writeMoved } from './driveRoot.ts';
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
@@ -1814,21 +1814,22 @@ async function retireLiveDumpFolder(host: string, ensureArgs: string[], personRa
   let have = await left();
   if (!have.length) return void clearHelperAsk(host, `${task} (removal)`);
   const what = have.join(' and ');
-  if (!elevated() && !(await hasDesktop())) return void say(`Dev Drive: ${what} (w9489) should be gone (w9528), and this session has no desktop for the administrator prompt that removes it: it waits until an update from the PC, an administrator's ssh session or the installer.`);
-  const d = helperAskDecision(readHelperAsks(host), `${task} (removal)`, personRan || elevated());
-  if (!d.ask) return void say(`Dev Drive: ${what} (w9489) is still there: its removal's administrator prompt was declined or failed on ${d.declined.at.slice(0, 10)}, so an update over the daemon's link does not ask again (w6906). An update run at the PC or the installer asks once more.`);
-  say(`Dev Drive: removing ${what} (w9528, back to Windows' own live dump folder): one administrator prompt on this PC (waited for 5 minutes)...`);
-  let why = '';
-  try {
-    await devDriveEnsure(host, ensureArgs, 'ensure', 'devdrive', 5 * 60_000, true);
-  } catch (e) {
-    why = (e as Error).message;
+  // Second review: the update each computer runs by itself after a deploy (the daemon's link: not elevated, no console) only
+  // reports; it raises no administrator prompt. An elevated update (an administrator's ssh session) removed them already in
+  // its own ensure above; an update run at the PC asks once here.
+  const d = liveDumpRetireDecision({ elevated: elevated(), personRan });
+  if (d === 'report') return void say(`Dev Drive: ${what} (w9489) is still there; w9528 takes it away only in an update a person asks for: an administrator's ssh session (no prompt) or the update run at the PC (one administrator prompt). This update changes nothing.`);
+  if (d === 'prompt') {
+    say(`Dev Drive: removing ${what} (w9528, back to Windows' own live dump folder): one administrator prompt on this PC (waited for 5 minutes)...`);
+    try {
+      await devDriveEnsure(host, ensureArgs, 'ensure', 'devdrive', 5 * 60_000, true);
+    } catch (e) {
+      say(`Dev Drive: the administrator step did not finish (${(e as Error).message}).`);
+    }
+    have = await left();
   }
-  have = await left();
   if (!have.length) return void (clearHelperAsk(host, `${task} (removal)`), say('Dev Drive: live kernel dumps are back in Windows\' own folder and the prune task is gone (w9528).'));
-  why ||= `the administrator step ended and ${have.join(' and ')} is still there`;
-  noteHelperDeclined(host, `${task} (removal)`, why);
-  say(`Dev Drive: ${have.join(' and ')} was not removed (${why}). Updates over the daemon's link will not ask again (w6906); an update run at the PC or the installer asks once more.`);
+  say(`Dev Drive: ${have.join(' and ')} was not removed; the update carries on.`);
 }
 
 /**
