@@ -702,5 +702,5 @@ test('w11647: a full outbox drops the oldest messages but never a transcript lin
   }
   assert.deepEqual(box.filter((m) => m.includes('"event"')), Array.from({ length: 60 }, (_, n) => line(n)));
   assert.equal(box.filter((m) => m.includes('"amend"')).length, 60, 'nor a change to one');
-  assert.ok(box.length < 120 + 5, `the rest is trimmed: ${box.length}`);
+  assert.ok(box.length <= 120 + 20 + 2, `of the rest, 20 stay and up to a tenth more: ${box.length}`);
 });
