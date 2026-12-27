@@ -52,6 +52,12 @@ The guard knows which tool runs the command. For the PowerShell tool a backslash
 value, as the command leaves it (`$env:TEMP = ...` earlier in the command counts). A command it is not sure how to read
 keeps its paths as written, which stays refused. `$env:GH_REPO` and `$env:GIT_*` set in the command count as they do in
 Bash, except that one literal `$env:GH_REPO = 'owner/repo'` is read as that repository.
+A Gemini worker's shell calls are all named Bash, but on Windows its shell is PowerShell, so there they are read by these
+rules too (w11676, `agyShell` in [server/agyQuery.ts](../server/agyQuery.ts)).
+
+**A folder git could not answer about stays refused, and the refusal says why** (w11676, `readRemotes`). Git that runs out
+of time (a busy computer) is asked once more with a longer limit; then the worker is told to run the same command again
+in a minute. Any other failure is quoted. Only git's own "not a git repository" reads as "not a git repo".
 
 **The line that enters an ffu slot is read** (w11598, [server/ffuSlotLine.ts](../server/ffuSlotLine.ts)), for Bash and the
 Monitor tool: `eval "$(ffu-slot where)"; cd "${FFU_DIR:?no ffu slot}" || exit 1; git push origin HEAD`, or the same with
