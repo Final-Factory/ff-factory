@@ -1002,6 +1002,12 @@ the page used to show a login form for it, a second sign-in that could not work.
       agent hosts and both tell the portal of the same workers. The workers run on in their hosts meanwhile. It is
       logged, told to the portal with `project_rollout {ok:false}` (at most hourly) and tried again with the usual backoff.
     - An unassign, and giving the game sandboxes back, wait for its end too. One of a project no longer assigned is ended at the start.
+  - **One daemon per folder** (w11567, `machine/folderLock.ts`). Every daemon, the computer's own and each project's, takes an
+    operating-system lock on `<appDir>/daemon-lock/lock` as it starts. It ends with the process, however that ends, and no agent host
+    holds it on. **Report only:** a daemon that finds it held logs `folder lock: another process has it` with who took it last
+    (`holder.json` beside it), starts all the same, and logs when it got it. `not taken, going on without it` means this computer
+    or file system gives none. A release before this one takes no lock, so the checks by pid above stay. `FF_FOLDER_LOCK=off`
+    (daemon.json `env`) turns it off.
   - **A child that hangs as it starts** (w11614) leaves in its log: `connecting to <url>`; `start: the main loop turns` at once,
     after 10 s and after 60 s, written past the log thread; and the freeze watch thread's own `its thread runs` and, a minute
     on, when the main loop last beat. The missing lines name the part that hung. The parent's "said no hello" report quotes

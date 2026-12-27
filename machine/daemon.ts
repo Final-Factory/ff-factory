@@ -248,6 +248,7 @@ import { runnerCpuMode } from './runnerCpu.ts';
 import { RunnerConsoleHook } from './runnerConsoleHook.ts';
 import { TerminalWindowsPass } from './terminalWindows.ts';
 import { daemonTempDir } from './daemonTemp.ts';
+import { FolderLock } from './folderLock.ts';
 import { labelTempFolder, scopeOf } from './scopeLabel.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
@@ -13185,6 +13186,8 @@ if (isMainModule(import.meta.filename)) {
   // w11127: FF_LOG_THREAD=off (daemon.json "env") writes the log on the loop again.
   const logThread = process.env.FF_LOG_THREAD !== 'off' && logOffLoop();
   log(`log thread: ${logThread ? 'on' : 'off'} (w11127)`);
+  // w11567: whether another daemon runs from this folder: said, never waited for. FF_FOLDER_LOCK=off (daemon.json "env") takes no lock.
+  if (process.env.FF_FOLDER_LOCK !== 'off') void new FolderLock({ appDir: appDirOfConfig(cfg), log: (line) => log(line) }).start();
   // w11633: the daemon's own git and gh ask the vault token its portal sends, from the first call on.
   useVaultGithub((line) => log(line));
   // w6077: programs start from a thread of their own, not the loop (server/spawnThread.ts): starting one PowerShell held BEAST's
