@@ -1296,6 +1296,8 @@ export class MachineManager {
   onRemoved?: (machineId: string) => void;
   /** w8913 S3: the projects a machine is assigned to (server/projects.ts assignedTo), sent as project_sync at each hello that offers childDaemons. Wired by index.ts on the hub. */
   projectsFor?: (machineId: string) => { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[];
+  /** w11567: the projects whose own record says this machine is not theirs (project_sync's `gone`). */
+  projectsGone?: (machineId: string) => string[];
   /** w8946: called when a machine connects advertising fullProfileChild, so pending full-profile assignments can attach. */
   onFullProfileHello?: (machineId: string) => void;
   /**
@@ -4401,7 +4403,7 @@ export class MachineManager {
         this.pushOwnGithub(id, true);
         // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
         // unassigned while the link was down stops.
-        if (msg.childDaemons && this.projectsFor) this.links.get(id)?.ws.send(JSON.stringify({ type: 'project_sync', projects: this.projectsFor(id) } satisfies ToDaemon));
+        if (msg.childDaemons && this.projectsFor) this.links.get(id)?.ws.send(JSON.stringify({ type: 'project_sync', projects: this.projectsFor(id), gone: this.projectsGone?.(id) ?? [] } satisfies ToDaemon));
         if (msg.childDaemons) this.onChildDaemonsHello?.(id);
         if (msg.fullProfileChild && this.onFullProfileHello) this.onFullProfileHello(id);
         // w8913 S5a: the hub's secret of each remote cell this machine runs, at each link (its daemon writes it only when changed).

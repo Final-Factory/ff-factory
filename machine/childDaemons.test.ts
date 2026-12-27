@@ -308,7 +308,7 @@ test('no project assigned: start() writes nothing, starts nothing and listens on
   const kids = new ChildDaemons({ cfg: parentCfg(root, 'http://127.0.0.1:1'), appDir: path.join(root, 'daemon'), script: SCRIPT, nodeArgs: [], version: VERSION, holds: () => ({ total: 4, parentUsed: 0 }), send: (m) => sent.push(m), log: (l) => logs.push(l), spawn: fakeSpawn(made), lockSecrets: async () => assert.fail('no secrets folder') });
   const before = fs.readdirSync(tmp);
   await kids.start();
-  await kids.sync([]);
+  await kids.sync([], ['wingman']);
   await kids.unassign('wingman');
   await kids.stopAll();
   assert.deepEqual(fs.readdirSync(tmp), before, 'no sibling root');
@@ -343,7 +343,7 @@ test("no project assigned, a whole daemon: its hello says it can run children, t
   await until('online', () => hub.mm.isOnline('mx') && (d as unknown as { welcomed: boolean }).welcomed);
   await until('the sync', () => sends.some((m) => m.type === 'project_sync'));
   assert.deepEqual(asked, ['mx']);
-  assert.deepEqual(sends.find((m) => m.type === 'project_sync'), { type: 'project_sync', projects: [] });
+  assert.deepEqual(sends.find((m) => m.type === 'project_sync'), { type: 'project_sync', projects: [], gone: [] });
   assert.ok(d.children, 'a root install can run children');
   assert.equal(d.children.active(), false);
   assert.deepEqual(d.children.projects(), []);
@@ -506,7 +506,11 @@ test('the parent keeps its children: a backoff restart after a crash, a restart 
   assert.equal((JSON.parse(fs.readFileSync(childFiles(childRootOf(root, 'wingman')).config, 'utf8')) as DaemonConfig).sandboxes?.maxAgents, 3);
 
   // The hub's sync at a welcome: a project no longer listed stops; a changed share is taken; one the parent lacks is said.
-  await kids.sync([{ project: 'wingman', cap: 2, reserve: 2 }, { project: 'newone', cap: 2, reserve: 1 }]);
+  // w11567: a list cut short ends nothing; only a project named as gone stops, and one in both lists stays.
+  for (const gone of [undefined, [], ['other'], 'gizmo' as unknown as string[]]) await kids.sync([], gone);
+  assert.deepEqual(kids.projects().map((r) => r.project).sort(), ['gizmo', 'wingman']);
+  assert.equal(made[1].stdinEnded, false, "gizmo's child runs on");
+  await kids.sync([{ project: 'wingman', cap: 2, reserve: 2 }, { project: 'newone', cap: 2, reserve: 1 }], ['gizmo', 'wingman']);
   assert.deepEqual(kids.projects().map((r) => [r.project, r.cap, r.reserve]), [['wingman', 2, 2]]);
   assert.equal(made[1].stdinEnded, true, "gizmo's child stopped");
   assert.ok(sent.some((m) => m.type === 'project_rollout' && m.project === 'newone' && /assign it again/.test(m.why ?? '')));
@@ -558,7 +562,7 @@ test('w11546: an unassign or a sync without the project, come while its assign s
   let wait = new Promise<void>((r) => (go = r));
   const kids = new ChildDaemons({ cfg: parentCfg(root, 'http://127.0.0.1:1'), appDir: path.join(root, 'daemon'), script: SCRIPT, nodeArgs: [], version: 'v', holds: () => ({ total: 4, parentUsed: 0 }), send: () => undefined, log: () => undefined, spawn: fakeSpawn(made), lockSecrets: async (d) => { fs.mkdirSync(d, { recursive: true }); await wait; } });
   t.after(() => { for (const m of made) m.exit(0); return kids.stopAll(); });
-  for (const end of [() => kids.unassign('wingman'), () => kids.sync([])]) {
+  for (const end of [() => kids.unassign('wingman'), () => kids.sync([], ['wingman'])]) {
     wait = new Promise<void>((r) => (go = r));
     const n = made.length;
     const a = kids.assign('wingman', 2, 1, 'tok-1');
@@ -571,7 +575,7 @@ test('w11546: an unassign or a sync without the project, come while its assign s
     assert.equal(kids.active(), false);
     assert.deepEqual(readChildren(childrenFile(path.join(root, 'daemon'))), []);
   }
-  const s = kids.sync([]);
+  const s = kids.sync([], ['wingman']);
   await Promise.all([s, kids.assign('wingman', 2, 1, 'tok-2')]);
   assert.equal(kids.active(), true, 'assigned after the sync');
 });

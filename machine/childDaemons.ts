@@ -924,11 +924,17 @@ export class ChildDaemons {
     this.d.send({ type: 'project_unassigned', project });
   }
 
-  /** project_sync at each welcome: what is no longer assigned stops; a cap or reserve changed is taken. */
-  async sync(list: { project: string; cap: number; reserve: number }[]): Promise<void> {
+  /**
+   * project_sync at each welcome: a cap or reserve changed is taken; a project the portal names as `gone` stops. One it names in
+   * neither list goes on (w11567): a list cut short, or from a portal that lost its records, never ends a project's workers.
+   */
+  async sync(list: { project: string; cap: number; reserve: number }[], goneList?: string[]): Promise<void> {
     const want = new Map(list.filter((p) => p && typeof p.project === 'string').map((p) => [p.project, p]));
     // All asked at once, in each project's own turn: an assign that comes after this sync is not undone by it.
-    const gone = [...new Set([...this.children.keys(), ...this.turns.keys()])].filter((project) => !want.has(project));
+    const named = new Set(Array.isArray(goneList) ? goneList : []);
+    const missing = [...new Set([...this.children.keys(), ...this.turns.keys()])].filter((project) => !want.has(project));
+    const gone = missing.filter((project) => named.has(project));
+    for (const project of missing) if (!named.has(project)) this.d.log(`child daemons: the portal's list leaves out project ${project} without saying it was unassigned: it goes on (w11567)`);
     await Promise.all([...gone.map((project) => this.unassign(project)), ...[...want].map(([project, p]) => this.turns.run(project, async () => this.syncOne(project, p)))]);
   }
 

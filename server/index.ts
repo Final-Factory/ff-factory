@@ -1066,6 +1066,7 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
 // and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
 if (!cfg.cellMode) {
   machines.projectsFor = (id) => projects.assignedTo(id);
+  machines.projectsGone = (id) => projects.notOn(id);
   console.log(fullAssignmentsLine(projects.list()));
   // w8946: when a machine reconnects advertising fullProfileChild, automatically issue credentials & send project_assign
   // for any pending full-profile (or offline-queued) assignments on it.
