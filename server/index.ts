@@ -151,6 +151,7 @@ import { collectNetwork, loadOutsideWatchState, outsideWatchConfig, saveOutsideW
 import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
+import { whileCleaning } from './whileCleaning.ts';
 import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
 import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { fileWrites } from './writeLane.ts';
@@ -622,8 +623,11 @@ if (!dryRun()) machines.pinHostKeys();
 const attachments = new AttachmentStore(cfg.dataDir, () => cfg.attachments);
 machines.attachments = attachments;
 const pruneAttachments = async () => {
+  // w11651: never beside another that deletes these files; the next hour's pass does it.
   try {
-    const r = await attachments.pruneSoon();
+    const turn = await whileCleaning(cfg.dataDir, "attachments' retention", () => attachments.pruneSoon());
+    if ('held' in turn) return console.log(`attachments: retention skipped, ${turn.held} is deleting files`);
+    const r = turn.done;
     if (r.records || r.blobs || r.partials) console.log(`attachments: retention removed ${r.records} record(s), ${r.blobs} stored file(s), ${r.partials} unfinished upload(s)`);
   } catch (e) {
     console.warn(`attachments: retention failed: ${(e as Error).message}`);
@@ -5203,7 +5207,7 @@ const server = http.createServer(async (req, res) => {
       // 2 MB: the night's report.md rides along (w2613; the portal keeps 300,000 characters of it).
       const parsed = parseNightlyReport(await readJson(req, 2 * 1024 * 1024));
       if ('error' in parsed) return send(res, 400, { error: parsed.error });
-      // The nightly lab ran (and let go of its lab.lock): a lock blocker on it clears (w643).
+      // The nightly lab ran (and let go of its lab.lock): a lock blocker on it clears (w643), and no other (w11654).
       nightlyAt = Date.now();
       blockerWatch.kick();
       // Every night is recorded, its regressions filed while the intake is on (w864); `recorded` says which night.

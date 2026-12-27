@@ -132,6 +132,8 @@ export class AttachmentStore {
   private readonly writing = new Set<string>();
   /** Imports whose records are in memory while index.json is written. */
   private readonly importing = new Set<string>();
+  /** Records an import drops, until index.json is saved without them: no prune takes their files, and a failed save puts them back. */
+  private dropping: AttachmentRecord[] = [];
   /** Per machine, the attachments it may fetch and until when (machines fetch only what they were handed). */
   private readonly grants = new Map<string, Map<string, number>>();
   /** w11377: attachment ids temporarily pinned while an in-flight clean-up delete relies on them (prune skips them). */
@@ -165,13 +167,20 @@ export class AttachmentStore {
   async takeImports(): Promise<{ added: number; forgotten: number }> {
     const dir = path.join(this.root, IMPORT_DIR);
     const done: string[] = [];
-    let [added, forgotten] = [0, 0];
+    let added = 0;
+    const dropped: AttachmentRecord[] = [];
     for (const name of safeList(dir).sort()) {
       const from = path.join(dir, name);
       if (name.startsWith('.') || this.importing.has(name) || isLink(from)) continue;
+      const before = dropped.length;
       try {
         const list = JSON.parse(fs.readFileSync(path.join(from, IMPORT_LIST), 'utf8')) as AttachmentImport;
-        for (const id of list.forget ?? []) if (this.records.delete(id)) forgotten++;
+        for (const id of list.forget ?? []) {
+          const r = this.records.get(id);
+          if (!r) continue;
+          this.records.delete(id);
+          dropped.push(r);
+        }
         for (const r of list.records ?? []) {
           if (!ATTACHMENT_ID.test(r.id) || !SHA256.test(r.sha256)) continue;
           const whole = (f: string) => {
@@ -193,18 +202,24 @@ export class AttachmentStore {
         }
         done.push(name);
       } catch (e) {
+        for (const r of dropped.splice(before)) this.records.set(r.id, r);
         console.warn(`attachments: import ${name} could not be taken in: ${(e as Error).message}`);
       }
     }
+    const forgotten = dropped.length;
     if (!done.length) return { added, forgotten };
     for (const name of done) this.importing.add(name);
+    this.dropping.push(...dropped);
     try {
       await this.writeIndex();
       for (const name of done) await fs.promises.rm(path.join(dir, name), { recursive: true, force: true });
       console.log(`attachments: import: ${added} record(s) added, ${forgotten} dropped`);
     } catch (e) {
+      // Else a later save would drop them after whoever asked had given up. The folder is still there: the next look tries again.
+      for (const r of dropped) if (!this.records.has(r.id)) this.records.set(r.id, r);
       console.warn(`attachments: import: could not save index: ${(e as Error).message}`);
     } finally {
+      this.dropping = this.dropping.filter((r) => !dropped.includes(r));
       for (const name of done) this.importing.delete(name);
     }
     return { added, forgotten };
@@ -544,7 +559,7 @@ export class AttachmentStore {
   }
 
   private pruneFiles(listed: Listed, now: number): { blobs: number; partials: number } {
-    const wanted = new Set([...this.records.values()].map((r) => r.sha256));
+    const wanted = new Set([...this.records.values(), ...this.dropping].map((r) => r.sha256));
     let blobs = 0;
     for (const [sub, names] of listed.blobs) {
       const dir = path.join(this.blobDir, sub);

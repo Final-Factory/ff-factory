@@ -37,6 +37,8 @@ export interface ProjectOccupancy {
   cap: number;
   reserve: number;
   running: boolean;
+  /** w11648: the places its parent keeps free for it now (steadyFfu), over `workers`; absent: none. They count as taken for everyone else. */
+  kept?: number;
 }
 
 /**

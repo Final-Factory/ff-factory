@@ -33,6 +33,14 @@
 #                                       join the tailnet as a tagged node and open the Funnel to the portal
 #   fffctl gh-login --token-file FILE   the portal's GitHub token (a fine-grained token on a machine user)
 #   fffctl base-clone                   clone the game repo for the orchestrators' reads (needs gh-login first)
+#   fffctl base-clone check             read only (w11649): does that clone hold anything that is not on GitHub, and does
+#                                       anything on this computer still need it? Prints a plan id, and exits 1 on any doubt
+#   fffctl base-clone save --plan ID --by ben|lothsahn
+#                                       copy what exists only there to data/base-clone-saved/ID
+#   fffctl base-clone remove --plan ID --by ben|lothsahn
+#                                       check again and empty its folder, which stays: chats run in it. Refused on any doubt
+#   fffctl base-clone restore --by ben|lothsahn
+#                                       undo a removal: a fresh clone from GitHub (what base-clone alone does)
 #   fffctl backup                       an encrypted backup now (fff-backup.timer does it every day)
 #   fffctl backup-config --target USER@HOST --recipients-file FILE
 #                                       where the backups go (BACKUP_SSH_TARGET in /etc/fff/fff.conf) and the age public
@@ -148,6 +156,8 @@
 #   fffctl migrate --key | --dry-run-copy | --rollback-dry-run | --cut-over [--ssh USER@HOST]
 #                                       move the portal from BEAST into this VM, pulling its config, data and conversations
 #                                       over ssh (deploy/vm/RUNBOOK.md "Dry run" and "Cut-over"; fffctl migrate --help)
+#   fffctl migrate --leftovers [--all]  what the cut-over left in /srv/fff/migrate/stage, compared with the portals (w11650);
+#                                       read only. --remove-leftovers --by LOGIN --seen ID [--lose N] removes that one folder
 set -o errexit -o nounset -o pipefail
 # Not root: the same command again through sudo (the VM's admin account has it without a password).
 if [ "$(id -u)" -ne 0 ] && [ "${FFF_TEST_NOROOT:-}" != 1 ]; then exec sudo -- "$0" "$@"; fi
@@ -318,7 +328,7 @@ cmd_status() {
   echo "  funnel: $(tailscale funnel status 2>/dev/null | grep -m1 -o 'https://[^ ]*' || echo none)"
   echo "units (the watchdog in fff-health restarts a failed or stopped one every 30 s):"
   print_units
-  echo "base clone: $([ -d "$BASE_PATH/.git" ] && as_fff git -C "$BASE_PATH" log -1 --format='%h %cr' || echo 'none (fffctl base-clone)')"
+  echo "base clone: $([ -d "$BASE_PATH/.git" ] && as_fff git -C "$BASE_PATH" log -1 --format='%h %cr' || { [ -e "$DATA/base-clone-none.json" ] && echo 'none, removed on purpose (fffctl base-clone restore brings it back)'; } || echo 'none (fffctl base-clone)')"
   backup_status_lines
   systemctl list-timers --no-pager 'fff-*' 2>/dev/null | head -n 6
 }
@@ -521,11 +531,59 @@ cmd_gh_login() {
 }
 
 cmd_base_clone() {
+  local action=${1:-} plan="" by="" self
+  [ $# -eq 0 ] || shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --plan) plan=${2:-}; shift ;;
+      --by) by=${2:-}; shift ;;
+      *) die "base-clone $action: unknown option $1" ;;
+    esac
+    shift || die "base-clone $action: its last option lacks a value"
+  done
+  case "$action" in
+    '' | check) [ -z "$plan$by" ] || die "base-clone $action takes nothing more" ;;
+    restore) [ -z "$plan" ] || die "base-clone restore takes no --plan" ;;
+    save | remove) [[ $plan =~ ^[0-9a-f]{12}$ ]] || die "base-clone $action --plan ID (12 hex digits, from fffctl base-clone check) --by ben|lothsahn" ;;
+    *) die "base-clone takes nothing, or check, save, remove or restore, not $action" ;;
+  esac
+  case "$action" in
+    save | remove | restore) [ "$by" = ben ] || [ "$by" = lothsahn ] || die "base-clone $action --by ben|lothsahn: the person who said so" ;;
+  esac
+  # From the ops worker's unit (fff-ops@): no way to GitHub there, and /home is hidden, so the search for other clones that
+  # borrow from this one would have a gap. The same command then runs as a unit of its own, and this waits for it.
+  if [ -n "$action" ] && [ "${FFF_TEST_NOROOT:-}" != 1 ] && [ "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ]; then
+    self=$(readlink -f "$0")
+    exec systemd-run --quiet --wait --pipe --collect "$self" base-clone "$action" ${plan:+--plan "$plan"} ${by:+--by "$by"}
+  fi
+  case "$action" in
+    check) base_clone_js check ;;
+    save | remove)
+      # Not while fff-base-refresh fetches into it, and no refresh starts meanwhile.
+      if [ "${FFF_TEST_NOROOT:-}" != 1 ]; then
+        install -d -m 0755 /run/fff
+        exec 9>/run/fff/base-refresh.lock
+        flock -w 120 9 || die "a refresh of the base clone is running (fff-base-refresh): try again"
+      fi
+      base_clone_js "$action" --plan "$plan" --by "$by"
+      ;;
+    *) base_clone_make ;;
+  esac
+}
+
+base_clone_js() {
+  local action=$1
+  shift
+  (cd "$CURRENT" && node server/baseCloneRemoval.ts "$action" "$FFF_ROOT" "$BASE_PATH" "$BASE_REPO_URL" "$FFF_USER" "$@")
+}
+
+base_clone_make() {
   if [ -d "$BASE_PATH/.git" ]; then echo "base clone exists at $BASE_PATH ($(as_fff git -C "$BASE_PATH" log -1 --format='%h %cr'))"; return 0; fi
   install -d -m 0700 -o "$FFF_USER" -g "$FFF_USER" "$(dirname "$BASE_PATH")"
   echo "cloning $BASE_REPO_URL ($BASE_BRANCH) into $BASE_PATH without LFS files"
   as_fff git clone --quiet --branch "$BASE_BRANCH" "$BASE_REPO_URL" "$BASE_PATH"
   as_fff git -C "$BASE_PATH" checkout --quiet --detach "origin/$BASE_BRANCH"
+  rm -f "$DATA/base-clone-none.json" # it is back: from now on a missing clone is a fault again (server/baseClone.ts)
   systemctl start fff-base-refresh.timer
   echo "done: $(du -sh "$BASE_PATH" | cut -f1)"
 }
@@ -665,7 +723,7 @@ cmd_state() {
     --argjson healthy "$(health_json >/dev/null 2>&1 && echo true || echo false)" \
     --argjson vaultKey "$([ -s "$FFF_VAULT_KEY" ] && echo true || echo false)" \
     --argjson joined "$joined" --arg ip "$ip" --arg funnel "${funnel%/}" --argjson gh "$gh" \
-    --argjson base "$([ -d "$BASE_PATH/.git" ] && echo true || echo false)" \
+    --argjson base "$({ [ -d "$BASE_PATH/.git" ] || [ -e "$DATA/base-clone-none.json" ]; } && echo true || echo false)" \
     --argjson config "$(jq -c '{ownerName: (.ownerName // ""), publicUrl: (.publicUrl // "")}' "$cfg" 2>/dev/null || echo '{}')" \
     --arg target "$BACKUP_SSH_TARGET" \
     --argjson recipients "${nkeys:-0}"     --argjson pinned "$([ -z "$(backup_pin_problem)" ] && echo true || echo false)"     --argjson last "$(jq -c '{at, result, why, verified, name, size}' "$FFF_STATE_DIR/backup.json" 2>/dev/null || echo null)"     --argjson drill "$(jq -c '{at, result, source, problems}' "$FFF_STATE_DIR/backup-drill.json" 2>/dev/null || echo null)" \
@@ -1372,7 +1430,7 @@ case "${1:-status}" in
   start) rm -f "$H4_MARK" "$HOLD"; systemctl start fff-portal.service; wait_healthy 180 && echo "portal up" ;;
   tailscale-join) shift; cmd_tailscale_join "$@" ;;
   gh-login) shift; cmd_gh_login "$@" ;;
-  base-clone) cmd_base_clone ;;
+  base-clone) shift; cmd_base_clone "$@" ;;
   backup) exec systemctl start --wait fff-backup.service ;;
   backup-config) shift; cmd_backup_config "$@" ;;
   backup-fetch) shift; cmd_backup_fetch "$@" ;;

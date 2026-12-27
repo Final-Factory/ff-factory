@@ -751,6 +751,53 @@ if probe "$mssh --pin ffci-new@localhost $fpr" >/dev/null 2>&1; then fail "--pin
 g 'sudo journalctl -t fff-ops-priv --no-pager -n 50' | matches 'fffctl machine-ssh --pin ffci-new@localhost' || fail "the pin is not in the journal (fff-ops-priv)"
 g 'sudo rm -f /srv/fff/home/.ssh/fff-pins.ssh; sudo -u fff ssh-keygen -R localhost -f /srv/fff/home/.ssh/known_hosts >/dev/null 2>&1; sudo rm -f /srv/fff/home/.ssh/known_hosts.old; sudo -H -u fff /usr/local/lib/fff/fff-machine-ssh --fix >/dev/null 2>&1; true'
 echo "ok: the worker's fff-machine-ssh: --check and --key give the portal's public key line, --pin pins a new machine's key only with its own fingerprint, --fix and --data are refused"
+# The main portal without a clone (w11649), as the ops worker runs it, inside its fences (no way to GitHub, /home hidden): a
+# chat begun in the clone's folder, the check, what is only there saved, the clone removed, the same chat resumed in the
+# emptied folder with its history, and the clone brought back.
+bcl='/usr/bin/sudo -n /usr/local/lib/fff/fff-ops-priv base-clone'
+game=/srv/fff/projects/final-factory/base
+g "sudo -u fff mkdir -p $cimem"
+out=$(turn)
+turn_ok "$out" "a chat in the clone's folder"
+sid=$(printf '%s\n' "$out" | sed -n 's/^session: //p' | tr -d '\r')
+[ -n "$sid" ] || fail "the chat before the removal has no session id: $out"
+if out=$(probe "$bcl check" 2>&1); then fail "base-clone check passed with no clone of Final Factory's own: $out"; fi
+printf '%s' "$out" | matches -F "Final Factory's own clone is not at $game" || fail "base-clone check did not miss Final Factory's clone: $out"
+had=$(g 'sudo test -e /srv/fff/projects && echo yes || true')
+g "sudo mkdir -p $game && sudo git init -q $game && sudo git -C $game remote add origin https://github.com/Final-Factory/ff-factory.git"
+g 'echo mine | sudo -u fff tee /srv/fff/base/only-here.txt >/dev/null'
+g 'sudo install -d -o fff -g fff /home/ci-borrower && sudo -u fff git clone -q --shared --no-checkout /srv/fff/base /home/ci-borrower'
+if out=$(probe "$bcl check" 2>&1); then fail "base-clone check passed with a borrower and an unsaved file: $out"; fi
+echo "$out"
+printf '%s' "$out" | matches -F '/home/ci-borrower/.git/objects/info/alternates borrows its objects' || fail "base-clone check, run by the worker, did not find a borrower in /home: $out"
+printf '%s' "$out" | matches -F 'ONLY HERE: file only-here.txt untracked' || fail "base-clone check did not name the unsaved file: $out"
+g 'sudo rm -rf /home/ci-borrower'
+out=$(probe "$bcl check" 2>&1 || true)
+plan=$(printf '%s\n' "$out" | sed -n 's/.*--plan \([0-9a-f]\{12\}\) .*/\1/p' | head -n 1)
+[ -n "$plan" ] || fail "base-clone check gave no plan: $out"
+if out=$(probe "$bcl remove --plan $plan --by lothsahn" 2>&1); then fail "base-clone remove ran with an unsaved file: $out"; fi
+g 'sudo test -e /srv/fff/base/.git' || fail "a refused base-clone remove touched the clone"
+out=$(probe "$bcl save --plan $plan --by lothsahn" 2>&1) || fail "base-clone save: $out"
+[ "$(g "sudo stat -c '%a %U' /srv/fff/data/base-clone-saved/$plan")" = "700 fff" ] || fail "the saved copy is not 0700 fff"
+out=$(probe "$bcl check" 2>&1) || fail "base-clone check after the save: $out"
+ino=$(g 'sudo stat -c "%i %a %U" /srv/fff/base')
+out=$(probe "$bcl remove --plan $plan --by lothsahn" 2>&1) || fail "base-clone remove: $out"
+echo "MEASURE base-clone remove: $out"
+[ -z "$(g 'sudo ls -A /srv/fff/base')" ] || fail "the clone's folder is not empty: $(g 'sudo ls -A /srv/fff/base')"
+[ "$(g 'sudo stat -c "%i %a %U" /srv/fff/base')" = "$ino" ] || fail "the clone's folder is not the same one"
+g 'sudo systemctl start fff-base-refresh.service' || fail "fff-base-refresh fails with no clone on purpose"
+g 'sudo fffctl state' | jq -e .baseClone >/dev/null || fail "fffctl state asks the host for the clone again"
+g 'sudo fffctl status' | matches -F 'base clone: none, removed on purpose' || fail "fffctl status does not say the clone is gone on purpose"
+g 'sudo systemctl restart fff-portal.service'
+wait_for 120 "the portal answers with no clone" health
+out=$(g "$as_portal node $drv resume $cimem /srv/fff/base $sid 2>&1" || true)
+echo "$out"
+printf '%s\n' "$out" | matches -F "of session $sid reached the model with the first turn in its history" || { agent_journal; fail "a chat from before the removal does not resume after it and a restart: $out"; }
+out=$(probe "$bcl restore --by lothsahn" 2>&1) || fail "base-clone restore: $out"
+g 'sudo test -e /srv/fff/base/.git && ! sudo test -e /srv/fff/data/base-clone-none.json' || fail "base-clone restore did not bring the clone back"
+g "sudo rm -rf $cimem /srv/fff/data/base-clone-saved $game"
+if [ "$had" = yes ]; then g 'sudo rmdir /srv/fff/projects/final-factory'; else g 'sudo rmdir /srv/fff/projects/final-factory /srv/fff/projects'; fi
+echo "ok: the ops worker checks, saves, removes and restores the main portal's clone; a chat from before resumes with its history after a restart"
 echo "ok: the orchestration worker: its own account, a 2 GiB noexec scratch that fills up alone, a socket only the portal opens, two sudo rights, and Claude Code through the launcher"
 
 step "a project cell (w8913 S2c): made from the hub's request file, answered, archived"

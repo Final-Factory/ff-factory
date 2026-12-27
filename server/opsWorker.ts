@@ -215,13 +215,19 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   },
   // Secrets already on disk (w1584): the dry run counts them, paths and counts only; the scrub rewrites files (a person's).
   'scrub-secrets': { allowed: ['--dry-run'], changes: [''] },
-  migrate: { allowed: ['--help'], changes: ['--key', '--dry-run-copy', '--rollback-dry-run', '--cut-over'] },
+  // w11650: --leftovers compares what BEAST's move left in migrate/stage with the portals; --remove-leftovers removes that folder.
+  migrate: {
+    allowed: ['--help', '--leftovers'],
+    changes: ['--key', '--dry-run-copy', '--rollback-dry-run', '--cut-over', '--remove-leftovers'],
+    ops: ['--remove-leftovers'],
+    grant: '--remove-leftovers --by ben|lothsahn --seen ID [--lose N], only after that person said to remove it and saw what --leftovers prints (its ID; N files are nowhere else); it removes /srv/fff/migrate/stage and nothing else (w11650)',
+  },
   // w8946 H4: dry-run, status and help are read-only; apply and rollback (--join) run asynchronously via fff-migrate-h4.service (--by ben) with verified off-VM backup, watchdog pause, and portal stop/start.
   'migrate-h4': {
     allowed: ['dry-run', 'rehearse-rollback', 'check-reports', 'check-files', 'free-originals', 'check-chats', 'status', 'help'],
     changes: ['apply', 'rollback', 'restore-reports', 'copy-files', 'undo-copy-files', 'free-originals --apply', 'restore-chats', 'undo-restore-chats'],
     ops: ['apply', 'rollback', 'restore-reports', 'copy-files', 'undo-copy-files', 'free-originals --apply', 'restore-chats', 'undo-restore-chats'],
-    grant: 'dry-run takes [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N] and changes nothing (w9964); rehearse-rollback tries the join of a rollback on copies and changes nothing (w11547); check-reports counts the main portal\'s reports the split left in the cell and changes nothing, restore-reports --by ben|lothsahn copies them back beside the running portals, only after that person said so (w11551); check-files [--missing] counts the chat pictures and attachments Final Factory\'s chats, requests and reports name, by which portal has them, and changes nothing, copy-files --by ben|lothsahn copies them to its portal and undo-copy-files --by ben|lothsahn takes the copies back, both beside the running portals and only after that person said so (w11564); free-originals counts the main portal\'s originals of those copies and changes nothing, free-originals --apply --by ben|lothsahn DELETES them for good, only after that person said yes to that deletion (w11564); check-chats [--missing] counts the chats (and the pictures neither portal has any more) Final Factory\'s portal deleted since the split, by whether the split\'s off-VM backup has them, and changes nothing, restore-chats --by ben|lothsahn adds them back from it and undo-restore-chats --by ben|lothsahn takes them away again, both only after that person said so (w11564); apply [--port N, else the first free one] [--agy-owner hub|final-factory] [--computers LIST|none: what happens to every computer the project had, by the person\'s word, e.g. beast=12/6,lothlaptop=out (w11545)] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
+    grant: 'dry-run takes [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N] and changes nothing (w9964); rehearse-rollback tries the join of a rollback on copies and changes nothing (w11547); check-reports counts the main portal\'s reports the split left in the cell and changes nothing, restore-reports --by ben|lothsahn copies them back beside the running portals, only after that person said so (w11551); check-files [--missing] counts the chat pictures and attachments Final Factory\'s chats, requests and reports name, by which portal has them, and changes nothing, copy-files --by ben|lothsahn copies them to its portal and undo-copy-files --by ben|lothsahn takes the copies back, both beside the running portals and only after that person said so (w11564); free-originals lists the pictures, attachments and report media both portals have in a plan with an id and deletes nothing, free-originals --apply --plan ID --by lothsahn [--batches N] DELETES the main portal\'s files of that plan for good, one batch of 1 GB unless told more, and stops at the first that is not as planned, only after the written go for that plan on w11651, never on your own or another worker\'s word (w11564, w11651); check-chats [--missing] counts the chats (and the pictures neither portal has any more) Final Factory\'s portal deleted since the split, by whether the split\'s off-VM backup has them, and changes nothing, restore-chats --by ben|lothsahn adds them back from it and undo-restore-chats --by ben|lothsahn takes them away again, both only after that person said so (w11564); apply [--port N, else the first free one] [--agy-owner hub|final-factory] [--computers LIST|none: what happens to every computer the project had, by the person\'s word, e.g. beast=12/6,lothlaptop=out (w11545)] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
   },
   watchdog: { allowed: [], changes: ['run', 'pause', 'resume', 'reset'] },
   update: { allowed: [], changes: [''], grant: "only with the deploy grant of a person's own turn (ops_worker deploy)" },
@@ -231,7 +237,13 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   start: { allowed: [], changes: [''] },
   'tailscale-join': { allowed: [], changes: [''] },
   'gh-login': { allowed: [], changes: [''] },
-  'base-clone': { allowed: [], changes: [''] },
+  // w11649: is anything in the main portal's clone of the game repo only there (check), and its removal once a person said so.
+  'base-clone': {
+    allowed: ['check'],
+    changes: ['', 'save', 'remove', 'restore'],
+    ops: ['save', 'remove', 'restore'],
+    grant: 'check reads only and prints a plan ID; save and remove take --plan ID --by ben|lothsahn, restore --by ben|lothsahn: only once that person said to, on a request',
+  },
   backup: { allowed: [], changes: [''] },
   'backup-config': { allowed: [], changes: [''] },
   // The restore drill (w5529): fetch sends a whole encrypted backup to stdout, drill unpacks one as root and writes its result.
@@ -262,7 +274,7 @@ function confSetProblem(key: string | undefined, value: string | undefined): str
 }
 
 /** The commands whose first word after them is a form: the guard checks that word (fff-ops-priv checks every word). */
-const FFFCTL_FORM_WORD = ['vault', 'machine-credential', 'migrate', 'migrate-h4', 'apikey', 'scrub-secrets', 'user', 'cell'];
+const FFFCTL_FORM_WORD = ['vault', 'machine-credential', 'migrate', 'migrate-h4', 'apikey', 'scrub-secrets', 'user', 'cell', 'base-clone'];
 
 /** scp's and sftp's options that take a value (OpenSSH's getopt strings). */
 const COPY_VALUE_OPTS = { scp: 'cDFiJloPSX', sftp: 'BbcDFiJloPRSX' };
@@ -521,7 +533,7 @@ export function vmChangeProblem(cmd: string): string | undefined {
     if (i < 0) continue;
     const [sub = 'status', form = ''] = words.slice(i + 1);
     const forms = path.posix.basename(words[i]) === 'fffctl' ? FFFCTL_FORMS[sub] : undefined;
-    const changes = path.posix.basename(words[i]) === 'fffctl' ? (forms ? !forms.allowed.length || forms.changes.includes(form) : !/^(-h|--help)$/.test(sub)) : sub === '--pin';
+    const changes = path.posix.basename(words[i]) === 'fffctl' ? (forms ? !forms.allowed.length || forms.changes.some((c) => c.split(' ').every((w, n) => (n ? words.includes(w, i + 3) : w === form))) : !/^(-h|--help)$/.test(sub)) : sub === '--pin';
     if (changes) return `this is a read-only diagnosis job, and ${words.slice(i, i + 3).join(' ')} changes something: report what is needed; it waits for a job the person asks for`;
   }
   return undefined;
@@ -823,9 +835,10 @@ What you have:
 - \`fffctl config\` / \`--check\`: read portal config.json (no secrets); changing settings is not yours.
 - \`fffctl conf [get <KEY> | set <KEY> <VALUE>]\`: read/set /etc/fff/fff.conf (only when Lothsahn or Ben asks; credentials, repo URLs, VM layout and OPS_* fences are refused; never type secrets).
 - \`fffctl agy-cap [--percent N] [--json]\`: read-only weekly Gemini cap status per Antigravity sign-in.
+- \`fffctl base-clone check\` (w11649): read-only; does the main portal's clone of the game repo hold anything that is not on GitHub, and may it go. \`save\` and \`remove\` (\`--plan ID --by ben|lothsahn\`) and \`restore --by\` change it: only when that person said so on a request, and \`remove\` only with the plan of a check you just read.
 - \`fffctl disk-usage\` (w2267): where the VM's disk went (read-only; takes a few minutes on a full disk).
 - \`fffctl approvals --since YYYY-MM-DD --split YYYY-MM-DD\` (w1097): the permission prompts a person answered, as counts only (read-only).
-- \`fffctl status|state|units [--check]|vault list [--names]|vault help|machine-credential list|migrate --help|logs [N]|logs migrate-h4 [N]|credential list\`: read-only portal checks. \`fffctl credential issue <machine id> --to <ssh target>\`: writes a new machine credential directly to a remote file (drops running daemon within 20 s; issue only for (re)installs, then pass \`--credential-file\`/\`-CredentialFile\` and delete the file).
+- \`fffctl status|state|units [--check]|vault list [--names]|vault help|machine-credential list|migrate --help|migrate --leftovers [--all]|logs [N]|logs migrate-h4 [N]|credential list\`: read-only portal checks. \`fffctl credential issue <machine id> --to <ssh target>\`: writes a new machine credential directly to a remote file (drops running daemon within 20 s; issue only for (re)installs, then pass \`--credential-file\`/\`-CredentialFile\` and delete the file).
 - \`fffctl apikey issue <key> --user <login> [--create-member [--display-name <text>]] --machine <ssh> --path <rel-file>\`: writes a member /mcp API key directly to the remote file (0600, relative path, never unquoted \`~\`, never owner logins; never read it back). \`fffctl apikey list|revoke <key>\` to inspect/clean up.
 - \`fffctl user delete <login> --by <ben|lothsahn>\` (refuses owner logins) and \`fffctl user list\`.
 - \`fff-machine-ssh --check | --key | --pin <user>@<host> <SHA256:fp>\`: check/print portal key or pin a new host's fingerprint ONLY when a person read that fingerprint on the machine itself (never trust network-only or changed keys).
@@ -948,6 +961,11 @@ interface OpsJob {
   workIds?: string[];
   /** w7289: a read-only diagnosis job (ops_worker send diagnose): it reads and changes nothing, enforced by readOnlyGate (w11622). */
   readOnly?: boolean;
+  /**
+   * w11651: the free-originals plans Lothsahn's orchestrator told this job to apply, in a turn of Lothsahn's own. No timer,
+   * machine job or diagnosis job has one, so fff-ops-priv refuses the deletion there.
+   */
+  freePlans?: string[];
   /** w10800: originating orchestrator session id that opened or last followed up on this job. */
   callerSessionId?: string;
 }
@@ -1652,6 +1670,14 @@ export class OpsWorker {
       if (theirTurn && this.job.readOnly) delete this.job.readOnly;
       this.job.callerSessionId = caller.id;
     }
+    if (this.job && theirTurn && !this.job.readOnly && person.userId.toLowerCase() === 'lothsahn') {
+      // A line that says not to names none: a needless refusal costs a message, the other mistake costs the files.
+      const plans = body
+        .split('\n')
+        .filter((line) => !/\b(?:not|never|no)\b|n['\u2019]?t\b/i.test(line.replace(/--\S+/g, '')))
+        .flatMap((line) => [...line.matchAll(/\bfree-originals\s+--apply\s+--plan\s+(\d{8}T\d{6}Z-[a-f0-9]{6})\b/g)].map((m) => m[1]));
+      if (plans.length) this.job.freePlans = [...new Set([...(this.job.freePlans ?? []), ...plans])];
+    }
     // w7289: a read-only job says so on every message, until the person's own follow-up lifts it.
     const header = this.job?.readOnly ? `${opsDiagnoseHeader(person.displayName)}\n\n` : '';
     const fullText = `${header}${body}${ids.length ? opsWorkRule(ids) : ''}`;
@@ -1687,14 +1713,25 @@ export class OpsWorker {
    */
   readOnlyGate(): { readOnly: boolean; problem?: string } {
     const readOnly = !!this.job?.readOnly && (this.d.readOnlyGuard?.() ?? true);
+    const job = this.job;
+    const freePlans = job && !job.readOnly && this.now() - Date.parse(job.at) < OPS_LIMITS.jobMs ? (job.freePlans ?? []) : [];
     const file = path.join(path.dirname(this.d.file), 'ops-readonly.json');
     try {
-      fs.writeFileSync(`${file}.new`, `${JSON.stringify({ readOnly, machines: readOnly ? (this.d.machines?.() ?? []) : [] })}\n`, { mode: 0o600 });
+      fs.writeFileSync(`${file}.new`, `${JSON.stringify({ readOnly, machines: readOnly ? (this.d.machines?.() ?? []) : [], freePlans })}\n`, { mode: 0o600 });
       fs.renameSync(`${file}.new`, file);
       return { readOnly };
     } catch (e) {
+      // What an earlier job was allowed must not stand for this one: with no file, fff-ops-priv refuses the deletion.
+      let stale = readOnly;
+      if (!readOnly) {
+        try {
+          fs.rmSync(file, { force: true });
+        } catch {
+          stale = true;
+        }
+      }
       console.warn(`ops-worker: cannot write ${file}: ${e instanceof Error ? e.message : String(e)}`);
-      return { readOnly, ...(readOnly ? { problem: 'this is a read-only diagnosis job, and the file that tells the ssh wrapper so could not be written: nothing was run' } : {}) };
+      return { readOnly, ...(stale ? { problem: `${readOnly ? 'this is a read-only diagnosis job, and ' : ''}the file that tells the ssh wrapper ${readOnly ? 'so' : 'what this job may do'} could not be written: nothing was run` } : {}) };
     }
   }
 

@@ -912,6 +912,8 @@ export interface FfuSlotsReport {
   pendingGB?: number;
   /** w10337: the GB one build here was measured to add to a slot, only when that is more than a cold build's 14 (machine/ffuSlotAdmission.ts measuredBuildGB). */
   buildGB?: number;
+  /** w11648: what a build in a warm target was measured to add here (measuredBuildGB), only with the pool's steadyFfu and enough measurements. */
+  warmGB?: number;
   /** w10337: the sessions that gave their slot back in the last 30 minutes and took none since: they are not about to build. */
   released?: string[];
   /**
@@ -1545,6 +1547,8 @@ export interface Machine {
   librarySeedGB?: number;
   /** Its sandbox editors run at below-normal priority. Off is the standard on every machine (w10397). */
   unityBelowNormal?: boolean;
+  /** w11648: this computer keeps one FFU build and its agent going (docs/ffu-sandboxes.md, "A computer that always builds"). Absent: off. */
+  steadyFfu?: boolean;
   /** w10397: unityBelowNormal is a choice made since off became the standard, so the portal's one-time change to off is done here. */
   unityPriorityChosen?: true;
   /**
@@ -1749,6 +1753,8 @@ export interface SandboxPoolSettings {
   librarySeedGB?: number;
   /** Protocol 6: start sandbox editors at below-normal priority. */
   belowNormal?: boolean;
+  /** w11648: keep one FFU build and its agent going here (Machine.steadyFfu); an older daemon ignores it. */
+  steadyFfu?: boolean;
   /** w7026: cap on a timed leg's player frame rate (Machine.playerMaxFps); an older daemon ignores it. */
   playerMaxFps?: number;
   /** w7026: launch flags no timed leg's player on this computer starts with (Machine.playerRefusedArgs); an older daemon ignores it. */
@@ -3612,6 +3618,8 @@ export interface WorkNeedsYou {
   added?: string;
   /** w11569: its person had this same question before it was asked again: it is not reviewed a second time. */
   shown?: boolean;
+  /** w11569: its person's orchestrator has this question open to them already (that chat's ask_person card): one card, that one, while it is open. */
+  foldedInto?: { sessionId: string; seq: number };
   /** w11569: when its person first had this very question, however often it was asked again since: their words after it count. */
   since?: string;
   /** w11569: when its worker was asked, once, whether it still needs the answer (its report no longer waited on it). */
