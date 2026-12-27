@@ -2833,7 +2833,10 @@ noLoadTests on (lothsahn: "Avoid load tests on beast as it has a failing CPU"). 
 **noNewHeavyWork** (w11267) keeps new heavy work off a computer while light agents still start there. Heavy work is what the
 settings above call build and test work, GPU work or a load test (`shared/capacity.ts` `heavyWorkOf`): an FFU checkout, a game
 sandbox or editor, a pair run, timed work, a player build, a window. A request with no mark needs a game sandbox, so it is
-heavy. It replaces a note on a request: on 2026-12-24 a note asking for this (w11226) was ignored by automatic placement,
+heavy. Work that builds nothing is let in by its mark, never by its words (w11636): a disk clean-up of that computer
+(`disk_cleanup`, w3328), whose words are not read since they name what it deletes, and agent work marked `decide_work
+ffu_build: false`, whatever its repo. A clean-up that is also marked as a build (needs a game sandbox, `ffu_build: true`, a pair run, timed,
+a window) is still refused, and neither mark gives a worker a build slot there. It replaces a note on a request: on 2026-12-24 a note asking for this (w11226) was ignored by automatic placement,
 which reads no notes. While it is on:
 - Automatic placement, `start_agent`, `message_agent` with a request the worker is not on, moves, pair legs, pins and timed
   runs pass the computer over or refuse, naming the setting and its reason. Urgent work waits too when it fits nowhere else.

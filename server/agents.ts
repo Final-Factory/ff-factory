@@ -14878,7 +14878,9 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     const pinOn = this.machineOf(a.sandbox, a.machine);
     // w8420: build or test work never starts on a computer that takes none (LothLaptop), named or not; read-only agent
     // work still does. Refused before a pin or a clean-up mark is saved, so a refused start leaves no pin there.
-    const noBuild = !pinOn ? undefined : a.pair_sandboxes?.length ? kindBarOf(pinOn, 'players') : barredWorkOf(workBarsOf(pinOn), w ? { ...w, needs } : { needs, title: '', brief: '', notes: [] }, a.prompt, pinOn);
+    // w11636: disk_cleanup on this very start counts here, before it is saved.
+    const cleans = a.disk_cleanup && pinOn ? { diskCleanup: { machine: pinOn, by: 'the dispatcher', at: new Date().toISOString() } } : {};
+    const noBuild = !pinOn ? undefined : a.pair_sandboxes?.length ? kindBarOf(pinOn, 'players') : barredWorkOf(workBarsOf(pinOn), w ? { ...w, needs, ...cleans } : { needs, title: '', brief: '', notes: [] }, a.prompt, pinOn);
     if (noBuild) throw new Error(`${workBarText(pinOn!, noBuild)}. Start it on another computer, or leave it Queued (decide_work queue): it waits for one.`);
     if (a.pin_words?.trim()) {
       if (!w || !pinOn) throw new Error('pin_words goes with a work_id and the sandbox the person named');

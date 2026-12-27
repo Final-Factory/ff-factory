@@ -522,12 +522,14 @@ export function isCargoRepo(repo: string | undefined): boolean {
  * non-FFU repos, game-sandbox (Unity) requests, and portal/ffbox/ff-agents/skill requests that merely mention FFU.
  */
 export function isFfuCargoWork(
-  w: Partial<Pick<WorkItem, 'repo' | 'needs' | 'title' | 'brief' | 'ffuBuildMark'>> | undefined,
+  w: Partial<Pick<WorkItem, 'repo' | 'needs' | 'title' | 'brief' | 'ffuBuildMark' | 'diskCleanup'>> | undefined,
   text = '',
 ): boolean {
   if (!w) return false;
   // w10337: work that builds no FFU checkout takes neither an ffu slot nor the disk a cold cargo build needs.
   if (w.ffuBuildMark) return w.ffuBuildMark.build;
+  // w11636: a disk clean-up names the FFU slots it empties and builds in none of them.
+  if (w.diskCleanup) return false;
   // Notes are not read: a worker's "waiting on CI, uses no ffu slot" is about that hour, and its next turn builds again.
   if (saysNoFfuBuild(w.title, w.brief, text)) return false;
   return readsAsFfuWork(w, text);
@@ -805,7 +807,14 @@ export function legacyUnfitWhy(pair: Pick<WorkPair, 'legacyData'>, id: string, f
 export function buildWorkOf(w: (Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'> & Partial<Pick<WorkItem, 'timedBrief' | 'timedMark' | 'timedLeg' | 'repo' | 'ffuBuildMark' | 'windowMark' | 'liveView' | 'build'>> & { pair?: unknown }) | undefined, text = ''): string | undefined {
   if (!w) return 'game-repo work (a game sandbox and its Unity editor)';
   if (needsOf(w) === 'game') return 'game-repo work (a game sandbox and its Unity editor)';
-  if (w.ffuBuildMark?.build || readsAsFfuWork(w, text)) return 'FFU work (an ffu build slot, cargo builds and tests)';
+  if (w.ffuBuildMark?.build || readsAsFfuWork(w, text)) return FFU_WORK;
+  return otherBuildWorkOf(w, text);
+}
+
+const FFU_WORK = 'FFU work (an ffu build slot, cargo builds and tests)';
+
+/** buildWorkOf for agent work, FFU builds aside. */
+function otherBuildWorkOf(w: NonNullable<Parameters<typeof buildWorkOf>[0]>, text: string): string | undefined {
   if (w.pair) return 'a pair run (game players on two computers)';
   if (w.timedLeg || needsTimed(w as Parameters<typeof needsTimed>[0], text)) return 'timed work (a benchmark, a perf A/B or a probe)';
   if (needsLive(w, text)) return 'Live view work (an editor with a window)';
@@ -959,7 +968,7 @@ export function loadWorkOf(w: Parameters<typeof buildWorkOf>[0], text = ''): str
   return undefined;
 }
 
-type BarredWork = NonNullable<Parameters<typeof buildWorkOf>[0]> & Partial<Pick<WorkItem, 'id' | 'status' | 'loadTestYes' | 'heavyWorkYes'>>;
+type BarredWork = NonNullable<Parameters<typeof buildWorkOf>[0]> & Partial<Pick<WorkItem, 'id' | 'status' | 'loadTestYes' | 'heavyWorkYes' | 'diskCleanup'>>;
 
 /** w11163: the owner's yes that lets request `w`'s load test onto computer `id`: recorded on this very request, for this computer, while it is open. */
 export function loadTestYesOf(w: Partial<Pick<WorkItem, 'id' | 'status' | 'loadTestYes'>> | undefined, id: string | undefined): WorkItem['loadTestYes'] {
@@ -983,7 +992,7 @@ export const heavyPausedFor = (ws: readonly WorkItem[], id: string, now: number)
 
 /** w11267: `places` as work of `ws` may use them: a computer whose noNewHeavyWork an owner lifted for every heavy one of `ws` reads as without it. */
 export const heavyLetIn = <P extends { id: string; noNewHeavyWork?: string }>(ws: readonly WorkItem[], places: readonly P[]): P[] =>
-  places.map((p) => (p.noNewHeavyWork && ws.some((w) => heavyWorkYesOf(w, p.id)) && ws.every((w) => heavyWorkYesOf(w, p.id) || !heavyWorkOf(w)) ? { ...p, noNewHeavyWork: undefined } : p));
+  places.map((p) => (p.noNewHeavyWork && ws.some((w) => heavyWorkYesOf(w, p.id)) && ws.every((w) => heavyWorkYesOf(w, p.id) || !heavyWorkOf(w, '', p.id)) ? { ...p, noNewHeavyWork: undefined } : p));
 
 function openYes(w: Partial<Pick<WorkItem, 'id' | 'status'>> | undefined, yes: WorkItem['loadTestYes'], id: string | undefined): WorkItem['loadTestYes'] {
   if (!yes || !w || !id || !w.id || yes.request !== w.id || yes.machine.toLowerCase() !== id.trim().toLowerCase()) return undefined;
@@ -994,8 +1003,29 @@ function openYes(w: Partial<Pick<WorkItem, 'id' | 'status'>> | undefined, yes: W
  * w11267: what makes `w` heavy work, which a computer with noNewHeavyWork on takes no more of, by the marks the other settings
  * read: build and test work (buildWorkOf: a game sandbox, an FFU checkout, a pair run, timed work, a player build, a window),
  * GPU work, a load test. A request with no mark is the game's (needsOf), so heavy; undefined for work that needs only an agent slot.
+ * w11636: what was said outright beats the words. Agent work marked as building no FFU checkout (decide_work ffu_build false) is
+ * no FFU build, whatever its repo; and a disk clean-up of computer `id` goes by its marks alone, since its words name what it
+ * deletes. On 2026-12-27 biscuit, held because its disk was low, refused w100046, which was to empty two idle ffu slots there.
+ * Neither gives its worker a build slot there (heavyBarredFor).
  */
-export const heavyWorkOf = (w: BarredWork | undefined, text = ''): string | undefined => buildWorkOf(w, text) ?? gpuWorkOf(w, text) ?? loadWorkOf(w, text);
+export function heavyWorkOf(w: BarredWork | undefined, text = '', id?: string): string | undefined {
+  if (!w || needsOf(w) === 'game') return buildWorkOf(w, text);
+  if (cleansDiskOf(w, id)) return markedHeavyOf(w);
+  const build = w.ffuBuildMark?.build === false ? otherBuildWorkOf(w, text) : buildWorkOf(w, text);
+  return build ?? gpuWorkOf(w, text) ?? loadWorkOf(w, text);
+}
+
+/** Whether `w` is a disk clean-up of computer `id` (WorkItem.diskCleanup, w3328). */
+const cleansDiskOf = (w: BarredWork, id: string | undefined): boolean => !!id && w.diskCleanup?.machine.toLowerCase() === id.trim().toLowerCase();
+
+/** w11636: the heavy work agent work is marked as, with none of its words read. */
+function markedHeavyOf(w: BarredWork): string | undefined {
+  if (w.ffuBuildMark?.build) return FFU_WORK;
+  if (w.pair) return 'a pair run (game players on two computers)';
+  if (w.timedLeg || w.timedMark?.timed) return 'timed work (a benchmark, a perf A/B or a probe)';
+  if (w.windowMark?.window) return 'work that draws a window';
+  return undefined;
+}
 
 /** Who said the yes, when and in what words, for a log line or a read of the request. */
 export const loadTestYesText = (y: NonNullable<WorkItem['loadTestYes']>) => `${y.by}'s own yes of ${y.saidAt.slice(0, 16).replace('T', ' ')} UTC ("${y.words}")`;
@@ -1020,7 +1050,7 @@ export function barredWorkOf(bars: WorkBars | undefined, w: BarredWork | undefin
     if (what) return { key: 'noLoadTests', why: bars.noLoadTests, what };
   }
   if (bars.noNewHeavyWork && !heavyWorkYesOf(w, id)) {
-    const what = heavyWorkOf(w, text);
+    const what = heavyWorkOf(w, text, id);
     if (what) return { key: 'noNewHeavyWork', why: bars.noNewHeavyWork, what };
   }
   return undefined;
@@ -1033,7 +1063,7 @@ export function barredWorkOf(bars: WorkBars | undefined, w: BarredWork | undefin
  * [WRONG: biscuit, m5 have room]" while the m5, a Mac that takes no timed runs, could never run them, and the capacity ping
  * listed them as fitting its room. Unknown facts fit: a computer whose platform nobody reported is not ruled out.
  */
-export function unfitWhy(w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'> & Partial<Pick<WorkItem, 'timedBrief' | 'timedLeg' | 'repo' | 'ffuBuildMark' | 'windowMark'>> & { pair?: WorkPair }, id: string, fit: Readonly<Record<string, RoomFit>> | undefined, named?: readonly string[]): string | undefined {
+export function unfitWhy(w: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes'> & Partial<Pick<WorkItem, 'timedBrief' | 'timedLeg' | 'repo' | 'ffuBuildMark' | 'windowMark' | 'diskCleanup'>> & { pair?: WorkPair }, id: string, fit: Readonly<Record<string, RoomFit>> | undefined, named?: readonly string[]): string | undefined {
   // w2041: a retry of a pair run never goes back to a computer an earlier leg failed on.
   if (w.pair?.avoid?.includes(id)) return `${id} is where an earlier leg of this pair run failed (${w.pair.retryOf ?? 'its first run'}): a retry goes on other computers (w2041)`;
   const f = fit?.[id];

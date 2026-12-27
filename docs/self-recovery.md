@@ -108,6 +108,8 @@ flag `diskCleanup` (WorkItem.diskCleanup, `{ machine, by, at }`), and its worker
   LaunchSpec when a request it serves, open or stalled, is a clean-up of that machine; the daemon's `startRefusal`
   (machine/daemon.ts) passes it to the guard's `blockReason('agent', { diskCleanup })` (server/hostHealth.ts). An older
   daemon ignores the field, and the worker waits as before.
+- **Past `noNewHeavyWork` too** (w11636): the flag also lets the request start on that machine while it takes no new heavy
+  work, unless the request is marked as building something (docs/machines.md, "noNewHeavyWork").
 - **The floor**: `DISK_CLEANUP_FLOOR_GB`, 3 GB (shared/types.ts). Below it on any low volume (for a Dev Drive's host
   volume, the room its file can still grow), even a clean-up worker waits, with "disk space is below the clean-up
   floor". Why 3: a fresh worker with one clone wrote 68 MB to its temp folder (measured on BEAST, 2026-11-06), so 3 GB
