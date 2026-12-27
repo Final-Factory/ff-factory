@@ -248,6 +248,7 @@ import { runnerCpuMode } from './runnerCpu.ts';
 import { RunnerConsoleHook } from './runnerConsoleHook.ts';
 import { TerminalWindowsPass } from './terminalWindows.ts';
 import { daemonTempDir } from './daemonTemp.ts';
+import { labelTempFolder, scopeOf } from './scopeLabel.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode } from './runnerStart.ts';
@@ -3668,6 +3669,7 @@ export class Daemon {
       {
         repoPath: cfg.repoPath,
         stateFile: path.join(appDirOfConfig(cfg), 'sandboxes.json'),
+        scope: scopeOf(cfg),
         settings: withStandardDiskLines(cfg.sandboxes),
         awaitConfigure: true,
         idleStopMinutes: cfg.sandboxIdleStopMinutes,
@@ -4753,6 +4755,7 @@ export class Daemon {
 
   /** w11563: whose work each game sandbox and light folder may hold (machine/sandboxWorkers.ts). */
   private readonly workersOf = new SandboxWorkers({
+    scope: () => scopeOf(this.cfg),
     places: () => [...this.pool.list().map(({ id, path }) => ({ id, path })), ...this.light.list().map(({ id, path }) => ({ id, path, light: true }))],
     // One whose requests are partly in another portal, and that runs here now, may switch and save its own sandbox.
     stranger: (id) => (this.entries.get(id)?.s.live && !this.strangers.has(id) ? undefined : this.hostStranger(id)),
@@ -8722,6 +8725,7 @@ export class Daemon {
     // w5615: with the shared lock, its own clones of the tool caches and audit folder, and player_slots.py asks the broker.
     const slotOwn = this.lockEnvFor(spec.sandbox);
     const tempEnv = this.agentTempEnv(info.id, !!spec.sandbox);
+    void labelTempFolder(tempEnv.TMPDIR, info.id, scopeOf(this.cfg));
     const ot = this.ownTempSpec(!!spec.sandbox, tempEnv.TMPDIR ?? tempEnv.TMP, fence, spec.cwd);
     const launch: LaunchSpec = { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(ot.fence ? { fence: ot.fence } : {}), ...(ot.ownTemp ? { ownTemp: ot.ownTemp } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...tempEnv, ...ot.env, ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && (this.cfg.ffuCacheShare === 'on' || this.cfg.ffuCacheShare === 'cargo') ? { [FFU_CACHE_SHARE_VAR]: this.cfg.ffuCacheShare } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...(agyExecutable ? { [AGY_PATH_ENV]: agyExecutable } : {}), ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
     // w11548: the last look, after everything above that builds it: no run of a project's light child leaves without its fence.
@@ -8835,6 +8839,7 @@ export class Daemon {
     return {
       'ffu/slot': ffuSlotRpcHandler({
         root,
+        scope: scopeOf(this.cfg),
         leaseOn: () => ffuLeaseOn(this.cfg.ffuSlotLease),
         shareOn: () => this.cfg.ffuCacheShare === 'on',
         shareCargoOn: () => this.cfg.ffuCacheShare === 'cargo',
@@ -11332,6 +11337,7 @@ export class Daemon {
       prepare: () => this.prepareRun(info.id, holder.e!.spec!),
       // w6287: an adopted host's agent keeps the sharedLock environment it started on; restaged between turns when on.
       lockEnv: () => this.lockEnvFor(holder.e?.spec?.sandbox),
+      scope: scopeOf(this.cfg),
       restageMode: () => restageModeOf(this.cfg.hostRestage),
       // w8417: a night running in its checkout keeps its agent from a restage, which would end the night with it.
       longRun: () => {
