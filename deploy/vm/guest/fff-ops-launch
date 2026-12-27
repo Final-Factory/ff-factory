@@ -9,11 +9,17 @@
 # the header names. The environment is built from nothing: our own paths, then only Claude Code's own settings from the
 # header. The Claude credential never enters the environment: it goes to claude on a pipe (fd 3,
 # CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR), so no command the worker runs can print it from its environment.
+#
+# With "runtime":"agy" (w11734) it becomes Google's Antigravity CLI instead, in the same sandbox, by the same rules:
+#   {"v":1,"runtime":"agy","agyVersion":"1.5.30","args":[],"env":{},"tokenFile":"...","ca":"...","proxy":"http://ops:...@127.0.0.1:1"}
+# Its binary is ours too (/usr/local/lib/fff/ops/agy, fff-ops-agy). The Google sign-in is never sent: tokenFile holds
+# placeholders that the portal's proxy (server/opsAgyProxy.ts) swaps for the real ones on the way to Google.
 set -o nounset -o pipefail
 umask 077
 export PATH=/usr/bin:/bin
 OPS_LIB=${OPS_LIB:-/usr/local/lib/fff/ops}
 OPS_ROOT=${OPS_ROOT:-/srv/fff-ops}
+FFF_LIB=${FFF_LIB:-/usr/local/lib/fff}
 answer_err() {
   printf 'ERR %s\n' "$*"
   echo "fff-ops-launch: refused: $*" >&2
@@ -23,6 +29,56 @@ answer_err() {
 IFS= read -r -t 30 header || answer_err "no header from the portal within 30 s"
 printf '%s' "$header" | jq -e '.v == 1 and (.args | type) == "array" and (.env | type) == "object"' >/dev/null 2>&1 ||
   answer_err "the header is not FF Factory's (v 1, args, env)"
+
+# launch_agy: the same start for the Antigravity CLI. Everything of it that a job could have changed is written anew.
+launch_agy() {
+  local agy=$OPS_LIB/agy root=$OPS_ROOT lib=$FFF_LIB want have proxy dir v
+  dir=$OPS_ROOT/home/.gemini/antigravity-cli
+  [ -x "$agy" ] || answer_err "no Antigravity CLI at $agy: fff-ops-agy installs it (install.sh runs it at each fffctl update)"
+  want=$(printf '%s' "$header" | jq -r '.agyVersion // ""')
+  have=$(cat "$OPS_LIB/agy.version" 2>/dev/null || true)
+  if [ -z "$want" ] || [ "$want" != "$have" ]; then
+    answer_err "the worker's Antigravity CLI is ${have:-unknown} but the portal's is ${want:-unknown}: fff-ops-agy updates it (install.sh runs it at each fffctl update)"
+  fi
+  [ -r "$FFF_LIB/fff-ops-shell-env" ] || answer_err "no $FFF_LIB/fff-ops-shell-env: fffctl update installs it"
+  printf '%s' "$header" | jq -e '(.tokenFile | type) == "string" and (.tokenFile | length) > 0 and (.ca | type) == "string" and (.ca | startswith("-----BEGIN CERTIFICATE-----"))' >/dev/null 2>&1 ||
+    answer_err "the header has no sign-in file or certificate for the Antigravity CLI"
+  proxy=$(printf '%s' "$header" | jq -r '.proxy // ""')
+  [[ $proxy =~ ^http://ops:[0-9a-f]{48}@127\.0\.0\.1:[0-9]+$ ]] || answer_err "the header's proxy is not the portal's own on 127.0.0.1"
+  if ! mkdir -p "$OPS_ROOT/tmp" "$dir" "$OPS_ROOT/scratch" ||
+    ! chmod 0700 "$OPS_ROOT/tmp" "$OPS_ROOT/home" "$OPS_ROOT/home/.gemini" "$dir" "$OPS_ROOT/scratch"; then
+    answer_err "cannot make its folders in $OPS_ROOT (is the scratch file system mounted?)"
+  fi
+  # A job's own agy settings (hooks, MCP servers, allow rules) would outlive it: none of them is read again.
+  if ! rm -rf "$OPS_ROOT/home/.gemini/config" "$OPS_ROOT/home/.agents" "$OPS_ROOT/scratch/.agents" "$OPS_ROOT/scratch/.gemini" "$OPS_ROOT/.agents" ||
+    ! rm -f "$dir/settings.json" "$dir/antigravity-oauth-token" "$dir/ca.pem"; then
+    answer_err "cannot clear the last run's Antigravity CLI settings in $OPS_ROOT"
+  fi
+  # Every tool asks first, and the portal's guard answers (server/agyQuery.ts). An ask rule wins over any allow rule.
+  if ! printf '%s\n' '{"permissions":{"ask":["read_file(*)","write_file(*)","command(*)","mcp(*)","read_url(*)"]},"toolPermission":"request-review"}' >"$dir/settings.json" ||
+    ! printf '%s' "$header" | jq -j '.tokenFile' >"$dir/antigravity-oauth-token" ||
+    ! printf '%s' "$header" | jq -j '.ca' >"$dir/ca.pem"; then
+    answer_err "cannot write the Antigravity CLI's settings in $dir"
+  fi
+  cd "$OPS_ROOT/scratch" || answer_err "no $OPS_ROOT/scratch"
+  # The environment from nothing, by unset and export: "env -i" would show the proxy's password on a command line.
+  for v in $(compgen -e); do unset "$v" 2>/dev/null || export -n "${v?}"; done
+  export HOME=$root/home USER=fff-ops LOGNAME=fff-ops SHELL=/bin/bash LANG=C.UTF-8 TMPDIR=$root/tmp
+  export PATH=/usr/local/lib/fff/ops-bin:/usr/bin:/bin
+  export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 AGY_CLI_HIDE_LOGO=1 AGY_CA_CERT=$dir/ca.pem
+  export HTTPS_PROXY=$proxy NO_PROXY=127.0.0.1,localhost
+  # Every bash the worker starts drops the proxy again (fff-ops-shell-env).
+  export BASH_ENV=$lib/fff-ops-shell-env
+  echo "fff-ops-launch: starting the Antigravity CLI $have for the portal" >&2
+  printf 'OK\n'
+  exec "$agy" acp --gemini-dir "$root/home/.gemini"
+}
+case $(printf '%s' "$header" | jq -r '.runtime // "claude"') in
+  claude) ;;
+  agy) launch_agy ;;
+  *) answer_err "the header names a runtime this launcher does not know (claude, agy): fffctl update" ;;
+esac
+
 claude=$OPS_LIB/claude
 [ -x "$claude" ] || answer_err "no Claude Code binary at $claude: fff-ops-sync copies the portal's at its start (fffctl update, then the portal restarts)"
 want=$(printf '%s' "$header" | jq -r '.sdkVersion // ""')

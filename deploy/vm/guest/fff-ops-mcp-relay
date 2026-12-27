@@ -1,0 +1,43 @@
+#!/usr/bin/python3 -IS
+"""fff-ops-mcp-relay PORT (w11734, docs/ops-worker.md): server/agyMcpRelay.mjs for the fff-ops sandbox, which has no node.
+
+agy starts it as its MCP server: it joins its stdin and stdout to the portal's MCP bridge on 127.0.0.1:PORT, after one line with
+the run's key (FF_MCP_RELAY_KEY, from the environment, never the command line).
+"""
+import os
+import socket
+import sys
+import threading
+
+
+def main():
+    key = os.environ.get('FF_MCP_RELAY_KEY', '')
+    if len(sys.argv) != 2 or not sys.argv[1].isdigit() or not key:
+        sys.exit('usage: FF_MCP_RELAY_KEY=... fff-ops-mcp-relay PORT')
+    try:
+        conn = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=30)
+    except OSError as e:
+        sys.exit(f'fff-ops-mcp-relay: no MCP bridge on 127.0.0.1:{sys.argv[1]}: {e}')
+    conn.settimeout(None)
+    conn.sendall(key.encode() + b'\n')
+
+    def forward():
+        try:
+            while data := os.read(0, 65536):
+                conn.sendall(data)
+            conn.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    threading.Thread(target=forward, daemon=True).start()
+    try:
+        while data := conn.recv(65536):
+            while data:
+                data = data[os.write(1, data):]
+    except OSError:
+        pass
+    # agy's end of stdin may still be open: the bridge has closed, so this ends now, without waiting for it.
+    os._exit(0)
+
+
+main()
