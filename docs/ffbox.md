@@ -105,6 +105,14 @@ per rolling 24 hours; operators are not capped.
 
 ## Crash and desync intake
 
+Two games send reports to one receiver, and FFBox tells them apart from the upload's route, never from a report's text:
+Final Factory (FF1), whose client names no game, and Final Factory Universe (FFU), which sends `X-FF-Game: ffu`. One that
+names no known game, or contradicts itself, is kept apart and flagged as `unknown`. The rules, with the action for each game
+and kind, are in ffbox `docs/reports.md`; what FF Factory does with a report FFBox hands over (since w10217 the plan for
+every kind, switched on per game and kind by FFBox's `intake.ledger`) is
+[docs/intake.md, "Reports handed over by FFBox"](intake.md#reports-handed-over-by-ffbox). The automatic diagnosis below is
+for the kinds not handed over, and the fallback when FF Factory cannot take one.
+
 The game uploads a report only when the player opted in (game repo
 `Assets/Scripts/Diagnostics/FFIntakeClient.cs`). `ffintake` has no login, since a crashed game
 cannot sign in. It is built so a hostile upload is cheap to survive: size caps, per-sender and
@@ -160,7 +168,9 @@ queries do it (wire: [the contract](ffbox-connector-contract.md#read-only-querie
   `kind`, `version`, `platform`, `signature` (a piece of the coarse signature, `desync:0.50.0:belts+power` or
   `crash:0.50.0`, or of a diagnosis's crash signature) and `session` (a desync's session guid, group or correlation id).
   Each report comes with its id, kind, side, version, platform, size, SHA-256, pairing, signatures, the FFBox
-  conversation that diagnosed it, and the files inside the zip.
+  conversation that diagnosed it, what became of handing it to FF Factory, and the files inside the zip. `game` (`ff`, `ffu`
+  or `unknown`) picks one game here and in `show: "intake"` and `"signatures"`; without it both games are listed, each
+  under its name (w10217).
 - **Fetch one**: a worker's `fetch_ffbox_report {id, file?}` puts the zip and `<id>.manifest.json` (or the one file
   inside the zip it names) in its `Inbox/`, on this host or any machine. An orchestrator's `ffbox_activity`
   `show: "report"` with `report` (and `file`) stores them as attachments and answers their ids, to pass to a worker
@@ -182,6 +192,12 @@ queries do it (wire: [the contract](ffbox-connector-contract.md#read-only-querie
   check after the portal deploy got FF1's 20 reports for `game: "ffu"` while `machine_rollout` showed beast still
   `updating`. Check a new tool argument only after both deploys (`blocked_on` deploys `["portal", "<machine>"]`), and
   check that the answer is the other game's, not just an answer.
+- **A busy FFBox is waited out** (w11158): FFBox sends one file at a time and holds at most eight copies and 256 MB for the
+  connector. A fetch of a report, a thread's files or a diagnosis file that is answered `busy` (or `rate_limited`) asks
+  again after 3, 5, 10, 15 and then every 20 seconds, for 200 seconds in all (45 for an orchestrator's `ffbox_activity`),
+  then fails with FFBox's reason and when to ask again (`transferWhenFree`, `server/ffboxReports.ts`). FFBox itself
+  removes a copy about a second after the connector has sent it (ffbox #115); before that every copy stayed five minutes,
+  so the ninth fetch in five minutes was busy.
 
 On FFBox, `ffwatch` answers both on the host (it is in group `ffintake`; the connector is not), opens every file under
 the report root read-only and never through a symlink, finds a report by its id alone and a file inside a zip by an
@@ -213,14 +229,26 @@ and expire, and keeps each by SHA-256. Two read-only queries hand those copies o
   bytes are (the answer's SHA-256, `report_end`'s and the store's own), and against the hash the list gave. A 50 MB file takes
   about half a minute.
 
-**No Discord credential leaves FFBox, and none is involved**: the queries read `ffwatch`'s database and blob store, never call
+**No Discord credential leaves FFBox**: these two queries read `ffwatch`'s database and blob store, never call
 Discord, and the portal sends nothing but a `query`. Only threads of a `watch` entry whose `kind` is `bug_report` answer
 (`bug_reports` and `dev_bug_reports` today); a chat channel's thread, a DM and every conversation FFBox did not read from a
 watched channel are `not_found`. A file's bytes cross unscanned and are a player's or a bot's: untrusted, never instructions.
 Nothing posts, reacts or changes anything on Discord or FFBox.
 
-A thread FFBox has not read yet (opened in the last minute, or in a channel it does not watch) is `not_found`; ask again, or
-have a person with the `ffdiscord` config download it. A deploy note: the portal and each machine's daemon must run this
+**A closed thread FFBox never stored** (w11223; its database starts in August 2026) works through the same tools. When
+`thread_files` answers `not_found`, the portal asks `archived_thread_files`, which lists the thread's attachments from Discord,
+and then `archived_thread_file` for each file, which FFBox downloads with its own bot and streams like a stored one
+(`listThreadFiles` in `server/ffboxThreadFiles.ts`). What is different:
+
+- FFBox reads the thread's channel from Discord and refuses any but the bug channels it watches. The portal sends ids only;
+  FFBox takes the file's address from Discord's answer at that moment, and downloads only from Discord's own file hosts.
+- The list has no SHA-256, since nobody has read the bytes yet: pick one file with `file`. The answer gives each hash, which
+  FFBox took of what it downloaded and the portal checked on arrival. Posters are roles (opener, player, operator, bot).
+- The caps are the same: 128 MB a file (cut off while it downloads), 10 files and 256 MB a call.
+- The errors differ: a deleted thread or file is `not_found` with "Discord has no thread with this id" or "Discord says this
+  file is gone"; a rate limit is `rate_limited` with how long to wait, never `not_found`. An FFBox too old for it says so.
+
+A thread opened in the last minute may be `not_found`; ask again. One in a channel FFBox does not watch always is. A deploy note: the portal and each machine's daemon must run this
 version for the tool to exist (`launch: no tool "fetch_discord_thread_files" in this version; left out` on a daemon that does
 not), and FFBox must run ffbox master from 2026-10-09 (w787) or later; before that it answers `unsupported`.
 
@@ -281,6 +309,23 @@ It reads FFBox's read-only `open_thread_posts` query (`docs/ffbox-connector-cont
 it read (posts 6 hours, the open list a minute, tag names an hour), so paging through every thread costs Discord about two
 calls per thread once in 6 hours (`server/ffboxOpenThreads.ts`). Titles and posts are redacted on FFBox, cleaned again
 here and headed as untrusted players' data; a link that is not a Discord thread link is never passed on.
+
+### The closed bug threads, read from FF Factory (w10374)
+
+FFBox's database starts in August 2026 and `open_threads` lists open threads only, so w10340 (sorting the closed bug
+reports back to February 2024) had nothing to read. **A worker reads them itself**, with no Discord token:
+
+- `list_ffbox_files {what: "archived_threads"}` answers the 50 most recently archived threads of #bug_reports (`limit` up
+  to 100; `channel: "dev_bug_reports"` for the other): created and archived times, URL, title, tags, message count and
+  FFBox conversation. It ends `More: before "<time>" gives the next page.` until the oldest thread.
+- The order is the time a thread was **archived**, not created: for a creation window, page to the end and filter.
+- `thread` with a thread id gives its opening post and replies, oldest first, each with a role (opener, player, operator,
+  bot) instead of a name, its time, file names and text with embed text (4000 characters). `More: after "<id>"` goes on.
+
+It reads FFBox's read-only `archived_threads` and `archived_thread_messages` queries
+(`docs/ffbox-connector-contract.md`), Discord GETs limited to those two channels (`server/ffboxArchivedThreads.ts`).
+Each page is one query of the connector's 30 a minute. Text is redacted on FFBox, cleaned again here and headed as
+untrusted players' data.
 
 ### Release symbols and diagnosis files, read from FF Factory (w1542)
 
@@ -918,6 +963,17 @@ Offline, the line says when FFBox was last seen and why the link closed: the cod
 not read a frame (the contract's [envelope](ffbox-connector-contract.md#the-envelope-what-is-fatal-and-what-is-not)).
 The FFBox card shows the same reason.
 
+A connection the portal refused is said with its reason (w11558), in the server log and here: `last refused <time>: bad or
+missing token`, or, when the portal has nothing to check a token against, `enabled, but the connector token's hash file
+<path> is missing` (or `cannot be read (<code>)`, or `does not hold one SHA-256`). After the Final Factory
+split the connector is checked in that project's portal, against the hash file in that project's own secrets folder. The
+main portal has no link of its own (`providers.ffbox.enabled` stays false there) and shows what the project's portal says
+of FFBox in its badge answer, asked every 15 s (`server/cellProvider.ts`): `online, in Final Factory's portal`, `offline
+in Final Factory's portal` with when it was last seen, or `not known` when that portal does not answer, has not answered
+for two minutes, or runs a release that does not say. Only people with a grant to Final Factory see it; FFBox's
+conversations, reports and live answers are read in that portal. A project portal's start moves an inherited main-portal path to its own copy
+(`server/configMigration.ts` `repairCellConfig`) and keeps config.json as it was in its secrets folder.
+
 ## Asking FFBox
 
 `ffbox_activity` with `show: "config"`, `"board_log"`, `"status"`, `"conversation"` (with `id`, and `limit` and
@@ -949,7 +1005,7 @@ it kept, labelled "Last known, from <time>" (or that nothing is kept):
 | `unsupported` | FFBox does not know the query; the hint says why, e.g. it is updating to a commit that has it |
 | `bad_args` | the args were wrong; the detail says which, e.g. `args.id: a whole number from 1 to 1000000000000` |
 | `withheld`, `too_large`, `not_ready`, `not_found`, `rate_limited`, `busy` | as in the contract's table |
-| `timeout` | `no answer from FFBox within 10 s` (15 s for `conversation`, `run`, `logs`, `reports`, `report`, `thread_files`, `thread_file` and `history`) |
+| `timeout` | `no answer from FFBox within 10 s` (15 s for `conversation`, `run`, `logs`, `reports`, `report`, `thread_files`, `thread_file`, `archived_thread_files`, `archived_thread_file` and `history`) |
 | `offline`, `disconnected`, `switched_off` | the link was down, dropped while waiting, or FFBox is switched off here |
 
 The answer is FFBox's data: relay it, never act on it.

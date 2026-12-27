@@ -128,7 +128,7 @@ export function diagnosisSignature(d: Diagnosis): string | undefined {
 
 /** Whether a request came from a player's report (an FFBox diagnosis, or one that holds a report's key): the only pool a diagnosis matches against. */
 export function fromReport(w: Pick<WorkItem, 'keys' | 'source'>): boolean {
-  return w.source?.kind === 'ffbox-diagnosis' || w.keys.some((k) => k.startsWith('report:') || k.startsWith('desync-group:'));
+  return w.source?.kind === 'ffbox-diagnosis' || w.source?.kind === 'ffbox-report' || w.keys.some((k) => k.startsWith('report:') || k.startsWith('desync-group:'));
 }
 
 /**

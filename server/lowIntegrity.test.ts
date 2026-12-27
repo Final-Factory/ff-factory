@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { NO_READ_UP, READ_BACK, currentAccount, ghConfigDirFor, hasLabel, isExplicitLow, isLabelledLow, isLabelledBelowMedium, isLabelledMedium, keepRunnerMedium, runnerStageCheck, labelLow, ownerGameDataLock, lowDiskImageWarning, lowDiskImages, toolsDiskPlan, labelNoReadUp, LowCopies, LOW_COPY_NAME, lowUnityJunctions, MEDIUM_TOOLS, pickEnv, PROBE_ENV_KEYS, isReadOnlyCopy, junctionLeadsTo, lockCopyScript, deleteFilesScript, deleteBatches, readOnlyGrants, type ExecSync, lowEnv, lowRunners, lowTargets, lowUnityDir, NOT_MADE_CHILDREN, WORKER_CHILDREN, noReadUpTargets, onSystemDrive, openNoReadUp, strayLowServers, unlabelNoReadUp, credDeleteScript, deleteGenericCreds, NO_LABEL, type Exec } from '../machine/lowIntegrity.ts';
+import { NO_READ_UP, READ_BACK, currentAccount, ghConfigDirFor, hasAccountDirFull, hasLabel, isExplicitLow, isLabelledLow, isLabelledBelowMedium, isLabelledMedium, keepRunnerMedium, runnerStageCheck, labelLow, ownerGameDataLock, lowDiskImageWarning, lowDiskImages, toolsDiskPlan, labelNoReadUp, LowCopies, LOW_COPY_NAME, lowUnityJunctions, MEDIUM_TOOLS, pickEnv, PROBE_ENV_KEYS, isReadOnlyCopy, junctionLeadsTo, lockCopyScript, deleteFilesScript, deleteBatches, readOnlyGrants, type ExecSync, lowEnv, lowRunners, lowTargets, openKeptTools, lowUnityDir, NOT_MADE_CHILDREN, WORKER_CHILDREN, noReadUpTargets, onSystemDrive, openNoReadUp, strayLowServers, unlabelNoReadUp, credDeleteScript, deleteGenericCreds, NO_LABEL, type Exec } from '../machine/lowIntegrity.ts';
 import { FENCE_READ_ALLOW } from './daemonReads.ts';
 import { ensureDaemonOnlyDirs } from '../machine/readFence.ts';
 import { probeFence, probeFenceAsync } from '../machine/fenceProbe.ts';
@@ -241,6 +241,16 @@ test("lowRunners names each runner whose Runner.Worker.exe is labelled Low (BEAS
   assert.deepEqual(await lowRunners(R, exec, { list, exists }), [worker('ffu-beast-4')]);
 });
 
+test('openKeptTools names what Low workers could still change of tools: Low, unread, or a link (w11555)', async () => {
+  const root = tmpDir('w11555-tools-');
+  const at = (n: string) => path.join(root, 'tools', n);
+  assert.deepEqual(await openKeptTools(root, async () => ({ code: 0, stdout: '', stderr: '' })), [], 'nothing there yet');
+  for (const n of ['node', 'low', 'uv', 'gh', 'git', 'git-session/old', 'git-session/new']) fs.mkdirSync(at(n), { recursive: true });
+  fs.symlinkSync(at('git'), at('shims'), 'junction');
+  const exec: Exec = async (_c, [p]) => ({ code: p === at('uv') ? 5 : 0, stdout: `${p} Mandatory Label\\${['low', 'git', 'git-session/old'].some((n) => p === at(n)) ? 'Low' : 'Medium'} Mandatory Level:(OI)(CI)(NW)`.replace(p === at('gh') ? /Mandatory.*Level/ : /$^/, 'Verbindliche Beschriftung\\Niedrige Verbindlichkeitsstufe'), stderr: '' });
+  assert.deepEqual(await openKeptTools(root, exec), [at('low'), at('uv'), at('gh'), at('shims'), at('git-session/old')]);
+});
+
 test("keepRunnerMedium labels a moved runner folder that came in Low Medium, granting Full first when denied, and throws when it stays Low (BEAST's ffu-beast, w7229)", async () => {
   const dir = tmpDir('runner-medium-');
   fs.mkdirSync(path.join(dir, 'bin'));
@@ -428,11 +438,12 @@ const markKey = (p: string) => {
 };
 
 // The one-call lock (lockCopyScript, w5904) is faked by path: what it locked, the `.part`, keeps it under the copy's name.
-const icaclsSync = (o: { readOnlyFails?: boolean; lockFails?: boolean; running?: Set<string>; deleteFails?: Set<number> } = {}): { exec: ExecSync; calls: string[][]; low: Set<string>; ro: Set<string>; locked: Set<string>; events: string[] } => {
+const icaclsSync = (o: { readOnlyFails?: boolean; lockFails?: boolean; running?: Set<string>; deleteFails?: Set<number>; dirLacksFull?: boolean } = {}): { exec: ExecSync; calls: string[][]; low: Set<string>; ro: Set<string>; locked: Set<string>; events: string[] } => {
   const calls: string[][] = [];
   const low = new Set<string>();
   const ro = new Set<string>();
   const locked = new Set<string>();
+  const dirFull = new Set<string>();
   const events: string[] = [];
   return {
     calls,
@@ -469,8 +480,16 @@ const icaclsSync = (o: { readOnlyFails?: boolean; lockFails?: boolean; running?:
       const f = markKey(path0);
       const isRo = ro.has(f) || locked.has(path0);
       const isLow = low.has(f) || locked.has(path0);
-      if (!rest.length) return { code: 0, stdout: `${path0} ${isRo ? 'OWNER RIGHTS:(RX)' : 'BUILTIN\\Users:(I)(RX)'}\n${isLow ? 'Mandatory Label\\Low Mandatory Level:(NW)' : ''}`, stderr: '' };
+      if (!rest.length) {
+        const isDir = fs.existsSync(path0) && fs.lstatSync(path0).isDirectory();
+        const dirAce = isDir && (!o.dirLacksFull || dirFull.has(path0)) ? 'BEAST\\rydin:(OI)(CI)(F)\nLOTH2800\\loth:(OI)(CI)(F)\n' : '';
+        return { code: 0, stdout: `${path0} ${isRo ? 'OWNER RIGHTS:(RX)' : 'BUILTIN\\Users:(I)(RX)'}\n${dirAce}${isLow ? 'Mandatory Label\\Low Mandatory Level:(NW)' : ''}`, stderr: '' };
+      }
       events.push(`${rest[0]} ${path0}`);
+      if (rest[0] === '/grant' && fs.existsSync(path0) && fs.lstatSync(path0).isDirectory()) {
+        dirFull.add(path0);
+        return { code: 0, stdout: '', stderr: '' };
+      }
       if (rest[0] === '/setintegritylevel') {
         if (ro.has(f)) return { code: 5, stdout: '', stderr: 'Access is denied.' };
         low.add(f);
@@ -730,6 +749,31 @@ test('w6321: making one program\'s copy keeps the copies this run made of the ot
     const n = copies.make(node)!;
     assert.ok(fs.existsSync(g) && fs.existsSync(n));
     assert.equal(copies.check(g), g);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w11175: old copies in use at the last make are tried again: never the current one, one just written, or any before the first make', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lowcopy-'));
+  try {
+    const node = path.join(root, 'node.exe');
+    fs.writeFileSync(node, 'node');
+    const dir = path.join(root, 'tools', 'low');
+    const old = path.join(dir, 'claude-3-4.exe');
+    const planted = path.join(dir, 'other.exe');
+    const copies = new LowCopies(root, () => {}, icaclsSync().exec, 'BEAST\\rydin');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(old, 'old claude');
+    const later = Date.now() + 2 * 3_600_000;
+    assert.deepEqual(copies.oldCopies(later), [], 'no copy made yet: which are current is not known');
+    const current = copies.make(node)!;
+    fs.writeFileSync(old, 'old claude');
+    fs.writeFileSync(planted, 'x');
+    assert.deepEqual(copies.oldCopies(), [], 'written within the hour');
+    assert.deepEqual(copies.oldCopies(later), [old]);
+    assert.deepEqual(await copies.retryOld(later), [old]);
+    assert.deepEqual([old, current, planted].map((p) => fs.existsSync(p)), [false, true, true]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1430,4 +1474,137 @@ test('w6479: probeTranscriptLockAsync answers what probeTranscriptLock does', as
   fs.writeFileSync(path.join(projects, 'p1', 'a.jsonl'), '');
   assert.equal(await probeTranscriptLockAsync(process.execPath, projects), probeTranscriptLock(process.execPath, projects));
   assert.match(await probeTranscriptLockAsync(path.join(projects, 'missing.exe'), projects), /^probe failed: /);
+});
+
+test('w11516: lockCopyScript self-grants WRITE_OWNER while Medium on ERROR_ACCESS_DENIED (5) and place grants Full on tools/low', () => {
+  const s = lockCopyScript("F:\\ff-wingman\\tools\\low\\claude-1-2.exe.part");
+  assert.match(s, /SetNamedSecurityInfoW\(path, 1, 0x80000004,/);
+  assert.ok(s.includes('if ($r -eq 5 -and [FfLock]::Grant('), s);
+  assert.ok(s.includes('D:P(A;;FA;;;$sid)(A;;FA;;;SY)(A;;FA;;;BA)'), s);
+  assert.ok(s.includes("if ($g) { 'granted' }"), s);
+
+  // One-call lock succeeds after self-grant: place grants Full on tools/low for future WRITE_OWNER + FILE_DELETE_CHILD.
+  const root = tmpDir('lowcopy-w11516-');
+  try {
+    const exe = path.join(root, 'claude.exe');
+    fs.writeFileSync(exe, 'v1');
+    const base = icaclsSync();
+    const granted: string[][] = [];
+    const exec: ExecSync = (cmd, args) => {
+      if (cmd === 'powershell.exe') {
+        const r = base.exec(cmd, args);
+        return { ...r, stdout: 'ok\r\ngranted\r\n' };
+      }
+      if (cmd === 'icacls' && args[1] === '/grant') {
+        granted.push(args);
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return base.exec(cmd, args);
+    };
+    const said: string[] = [];
+    const copy = new LowCopies(root, (l) => void said.push(l), exec, 'BEAST\\rydin').make(exe);
+    assert.ok(copy);
+    assert.deepEqual(granted, [[path.join(root, 'tools', 'low'), '/grant', 'BEAST\\rydin:(OI)(CI)F']]);
+    // w11516: dir Full grant must happen BEFORE renameSync (when .part still exists and copy does not yet exist).
+    assert.ok(!said.some((l) => /WARNING/.test(l)), said.join('\n'));
+    assert.ok(said.some((l) => /gave BEAST\\rydin Full on .*tools[\\/]low.*FILE_DELETE_CHILD/.test(l)), said.join('\n'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w11516: folderCheck grants Full on tools/low before sweep/rename, and place grants Full before renameSync', () => {
+  // hasAccountDirFull accepts combined or split (F) + (OI) ACEs and rejects Missing, (M), (IO)-only, or (N).
+  assert.equal(hasAccountDirFull('F:\\ffw\\tools\\low BEAST\\rydin:(I)(OI)(CI)(F)\n', 'BEAST\\rydin'), true);
+  assert.equal(hasAccountDirFull('F:\\ffw\\tools\\low BEAST\\rydin:(I)(F)\n                 BEAST\\rydin:(I)(OI)(CI)(IO)(F)\n', 'BEAST\\rydin'), true);
+  assert.equal(hasAccountDirFull('F:\\ff-wingman\\tools\\low BUILTIN\\Administrators:(I)(OI)(CI)(F)\n                        NT AUTHORITY\\Authenticated Users:(I)(M)\n', 'BEAST\\rydin'), false);
+  assert.equal(hasAccountDirFull('F:\\ff-wingman\\tools\\low BEAST\\rydin:(OI)(CI)(M)\n', 'BEAST\\rydin'), false);
+  assert.equal(hasAccountDirFull('F:\\ff-wingman\\tools\\low BEAST\\rydin:(OI)(CI)(IO)(F)\n', 'BEAST\\rydin'), false);
+  assert.equal(hasAccountDirFull('F:\\ff-wingman\\tools\\low BEAST\\rydin:(F)\n', 'BEAST\\rydin'), false);
+
+  // folderCheck grants Full on tools/low BEFORE sweep removes a stranded `.part` file.
+  const root = tmpDir('lowcopy-w11516-dir-');
+  try {
+    const exe = path.join(root, 'claude.exe');
+    fs.writeFileSync(exe, 'v1');
+    const dir = path.join(root, 'tools', 'low');
+    fs.mkdirSync(dir, { recursive: true });
+    const strayPart = path.join(dir, 'claude-1-2.exe.part');
+    fs.writeFileSync(strayPart, 'stranded');
+    const base = icaclsSync({ dirLacksFull: true });
+    let partExistedAtGrant = false;
+    const exec: ExecSync = (cmd, args) => {
+      if (cmd === 'icacls' && args[1] === '/grant' && args[0] === dir) partExistedAtGrant = fs.existsSync(strayPart);
+      return base.exec(cmd, args);
+    };
+    const said: string[] = [];
+    const copy = new LowCopies(root, (l) => void said.push(l), exec, 'BEAST\\rydin').make(exe);
+    assert.ok(copy, said.join('\n'));
+    assert.equal(partExistedAtGrant, true, 'tools/low got Full before sweep removed the stranded .part');
+    assert.equal(fs.existsSync(strayPart), false, 'stranded .part was removed after tools/low got Full');
+    assert.equal(base.events.filter((e) => e === `/grant ${dir}`).length, 1, 'granted once');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+
+  // When place's lockCopyScript self-grants, tools/low gets Full BEFORE fs.renameSync(part, copy).
+  const root2 = tmpDir('lowcopy-w11516-order-');
+  try {
+    const exe = path.join(root2, 'claude.exe');
+    fs.writeFileSync(exe, 'v2');
+    const dir = path.join(root2, 'tools', 'low');
+    const base = icaclsSync();
+    let partExistedAtGrant = false;
+    let copyExistedAtGrant = false;
+    const exec: ExecSync = (cmd, args) => {
+      if (cmd === 'powershell.exe') return { ...base.exec(cmd, args), stdout: 'ok\r\ngranted\r\n' };
+      if (cmd === 'icacls' && args[1] === '/grant' && args[0] === dir) {
+        const names = fs.readdirSync(dir);
+        partExistedAtGrant = names.some((n) => n.endsWith('.part'));
+        copyExistedAtGrant = names.some((n) => n.endsWith('.exe'));
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return base.exec(cmd, args);
+    };
+    const copy = new LowCopies(root2, () => {}, exec, 'BEAST\\rydin').make(exe);
+    assert.ok(copy);
+    assert.equal(partExistedAtGrant, true, '.part still existed when tools/low was granted Full');
+    assert.equal(copyExistedAtGrant, false, 'copy was not renamed yet when tools/low was granted Full');
+  } finally {
+    fs.rmSync(root2, { recursive: true, force: true });
+  }
+});
+
+test('w11516: fallback icacls grants Full on copy and tools/low when /setintegritylevel returns Access is denied, and logs err 5 over CLIXML', () => {
+  const root = tmpDir('lowcopy-w11516-fb-');
+  try {
+    const exe = path.join(root, 'node.exe');
+    fs.writeFileSync(exe, 'node-bytes');
+    const base = icaclsSync();
+    const fullCopies = new Set<string>();
+    const dirGrants: string[][] = [];
+    const exec: ExecSync = (cmd, args) => {
+      if (cmd === 'powershell.exe') {
+        return { code: 0, stdout: 'err 5\r\n', stderr: '#< CLIXML\r\n<Objs><AV>Preparing modules for first use.</AV></Objs>' };
+      }
+      if (cmd === 'icacls' && args[1] === '/setintegritylevel') {
+        if (!fullCopies.has(args[0])) return { code: 5, stdout: '', stderr: `${args[0]}: Access is denied.` };
+        return base.exec(cmd, args);
+      }
+      if (cmd === 'icacls' && args[1] === '/grant') {
+        if (args[2] === 'BEAST\\rydin:F') fullCopies.add(args[0]);
+        else dirGrants.push(args);
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      return base.exec(cmd, args);
+    };
+    const said: string[] = [];
+    const copy = new LowCopies(root, (l) => void said.push(l), exec, 'BEAST\\rydin').make(exe);
+    assert.ok(copy, said.join('\n'));
+    assert.ok(fullCopies.has(copy!), 'copy was granted Full before retrying /setintegritylevel');
+    assert.deepEqual(dirGrants, [[path.join(root, 'tools', 'low'), '/grant', 'BEAST\\rydin:(OI)(CI)F']]);
+    assert.ok(said.some((l) => /could not lock the Low copy .* in one call \(err 5\)/.test(l)), said.join('\n'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

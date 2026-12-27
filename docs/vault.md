@@ -181,7 +181,17 @@ orchestrators get no vault tool; `system_status` gets one summary line.
 | `github-app` (w1519) | a GitHub App's private key (the `.pem` file), with its App ID and the accounts whose installations are used; added on the vault page with the `.pem` file chosen in the browser (or `--app-id`, `--app-owners`) | never to a run: the portal mints the app's installation tokens and a run's git and gh use them for the repositories it is installed on ([github-apps.md](github-apps.md)); the name may not start `vault-` or `host-` |
 
 **Grants.** Each entry names the roles it serves (`workers`, `standing`), the machines (`*` or ids), an owner (a portal
-user id) and who may use it: `share: owner` (only work its owner asked for, the default) or `share: anyone`.
+user id) and who may use it: `share: owner` or `share: anyone` (everyone's work). A `claude` or `antigravity` entry added in
+the portal is `anyone` unless its adder says otherwise (w10804); any other kind, and one added with `fffctl`, is `owner`.
+An `owner` entry serves work its owner asked for; a `claude` or `github` one also serves the work of a person whose pool
+setting names that owner (w1717, section 4: lothsahn's work runs on ben's pool this way), so naming a pool is not a second
+permission its owner gives. In a project's cell, an entry the hub lent there serves every member (w10805, section 17). A pool setting of `vault:<name>` reaches an `owner` entry only for its own owner. One exception
+is the portal's own setting: `orchestrator.agySignIn` (section 16) puts every coordinator on the one Google sign-in it names.
+
+**Who changes an entry's sharing (w10948).** Only the entry's owner or the admin changes its owner, `share`, roles or machines,
+or switches it back on (`PATCH /api/vault/<name>`, `sharingChanges` in `server/vault.ts`): another portal owner gets a 403
+that names the owner. Another portal owner may still correct its email, switch it off, rotate it and remove it. An entry with
+no owner is any portal owner's to manage. Before, only a Claude entry's owner field was guarded (w8926).
 
 ## 3. Distribution
 
@@ -249,7 +259,9 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   (a `start_agent` whose `model_reason` starts "small:"); and one **Dispatcher** list an owner sets. Kept in
   `AppSettings.modelLists` (`{ <user>: { chat, worker, small } }`) and `AppSettings.dispatcherModels`, each
   `{ primary: [...], fallback: [...] }` of `shared/modelPriority.ts` `MODEL_CATALOG` ids (Fable, Opus, Sonnet, and the
-  Gemini 4 models agy runs). No key is **Auto** (w9135): Chat is Primary Opus with Fallback Neon (Opus alone with config
+  Gemini models agy runs: the Gemini 4 family and, w9877, Gemini Helium `gemini-helium` / `gemini-helium-xhigh`, which
+  draws on the same shared Gemini quota as Neon, so one `agy usage` reading scores both, list order breaks their tie, and
+  the w9491 cap holds both). No key is **Auto** (w9135): Chat is Primary Opus with Fallback Neon (Opus alone with config
   `orchestrator.gemini: "off"`), Workers is Primary Neon and Opus (no Fallback), Small tasks is Primary Neon and Sonnet
   (no Fallback), and the dispatcher is unchanged (config `orchestrator.gemini` then `orchestrator.model`).
 - **The pick (`resolveModelTiers`, updated w9194).** Primary uses hybrid quota ranking (`rankQuotaCandidates`, lothsahn
@@ -258,6 +270,10 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   - **Plans with a 5-hour window** (e.g. Gemini Neon, Claude Max): ordered among themselves by the **weighted quota score**
     (`quotaScorePerDay`: `(100 - weekly %) / effectiveHours(hoursToReset, resetOffsetHours) * 24 * (100 - 5-hour %) / 100`,
     in %/day, with default 24 h soft offset and `MIN_HOURS_TO_RESET = 1`).
+    **The weekly room counts only up to the plan's cap (w9203):** `cap - weekly %` in place of `100 - weekly %`, where the cap
+    is Gemini's 80% hold (`agyCap`, w9491) once that hold applies to the account, else 100. Without it Neon at 70% weekly
+    scored as if it had 30 points left when the portal could use only 10, so it outranked Opus and was drained to its 80% cap
+    3.4 days before its reset (measured 2026-12-17/18).
   - **Mixed (both kinds present):** the highest-scoring 5-hour plan competes against the **soonest-expiring weekly-only plan**
     on the same `%/day` headroom-per-effective-hour scale, with a `3×` pacing weight (`FIVE_HOUR_MIXED_WEIGHT`) on the 5-hour
     plan (and full `1.0×` 5-hour room on the weekly-only plan, never the old 50% placeholder of r36). Because a 5-hour plan
@@ -266,8 +282,11 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
     reset is imminent. Ties break by soonest future reset then list order; scored beats unscored.
   One Primary model pins it. Fallback: the first that can run, in order, only when no Primary one can. None can: the first
   Primary entry, which waits for its pool as before. A Claude model can run when its pool (the person's, `poolOf`; the system
-  payer's for the dispatcher) has a token not used up or capped; its candidate is the pool's winning token (`Vault.pools`),
-  carrying its `score`, `resetsAt`, and `hasSessionLimit` (`!noSessionLimit`). A Gemini model can run when the Antigravity
+  payer's for the dispatcher) has a token not used up or capped — and for worker/small lists (`w9590`), at least one token
+  that `machineRunEnv` can actually start a worker on (not held at 5-hour >= 80%, retired at weekly >= 99%, reserved, or
+  slot-taken on `one-at-a-time`); its candidate is the pool's winning token (`Vault.pools`),
+  carrying its `score`, `resetsAt`, and `hasSessionLimit` (`!noSessionLimit`). A pinned dispatcher token (`claudeAccounts.dispatcher: "vault:<name>"`)
+  is also checked so a refused or exhausted pin is skipped in favour of its fallback (`w9590`). A Gemini model can run when the Antigravity
   sign-in it would use is in the vault (config `orchestrator.agySignIn` for every coordinator when set, w8996; else the
   person's pool's, the system payer's for the dispatcher), the portal's agy is in place, its coordinator is not in an agy
   fall-back window, and that sign-in's last `agy usage` check (AgyAccounts, `agyGeminiQuota`) shows no Gemini window at 100%;
@@ -276,9 +295,21 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   in the chat and shown in Settings ("X skipped: why").
 - **Where it applies.** Every worker start reads the list then (`workerForcedModel`); an Auto list that picks its first entry
   keeps the w8628 and w8703 rules (Auto, routine turns, a small start's own Sonnet). A running worker follows a list change at
-  its next turn within its engine only: a Claude worker never moves to agy or back (`runsOn`). A coordinator takes its Chat or
-  Dispatcher pick at its next turn (`chatForcedModel`), and moves between Claude and agy between turns (`coordinatorGemini`,
-  `applyAccountConfig`). An ops job takes the Workers list's Claude pick (`opsModelFor`).
+  its next turn within its engine only: a Claude worker never moves to agy or back (`runsOn`) for a normal preference change,
+  **except on provider exhaustion (`w9590`, `w9491`)**: cross-provider fallback is general across all configured providers
+  (`MODEL_ENGINES` via `Agents.providerOf` / `pickFallbackModel` / `providerFallbackPlan`, with no fixed pairing). Whenever a
+  worker's current provider cannot serve it (e.g. Claude pool held/retired/exhausted/refused/empty, `agyCap` 80% weekly cap,
+  Neon 5-hour or weekly 100% quota, or an errored Gemini worker resuming after a runtime `RESOURCE_EXHAUSTED`/rate-limit error
+  before the next poll refresh), both new starts (`startWorker`) and resumes/idle moves (`providerFallbackPlan`) move to the
+  next configured provider with capacity (the person's model list first, else the first other configured provider with room)
+  in a new conversation opened with a transcript hand-off (`Handover (w9590)` or `Handover (w9491)`), logged via
+  `modelSwitches` and the request's ledger log. Live idle Claude workers are left alone under a 5-hour hold so their warm
+  prompt cache is not discarded; once a worker moves to a fallback provider, it stays there when the original provider frees
+  up (no context-losing bounce). Requests already Blocked on a held Claude pool's usage gate also wake up once any other
+  configured provider has room (`ownerPoolServes` -> `otherProviderHasRoom`). A coordinator takes its Chat or
+  Dispatcher pick at its next turn (`chatForcedModel`), moves between Claude and agy between turns (`coordinatorGemini`,
+  `applyAccountConfig`), and falls back to agy in `orchestratorEnv` if its Claude pool is completely exhausted/refused even on
+  a Claude-only list (`w9590`). An ops job takes the Workers list's Claude pick (`opsModelFor`).
 - **Setting them.** Settings, **Models**: one card per list with Primary and Fallback rows (up, down, to the other tier,
   remove, "Add a model…", "Use Auto") and a "Now:" line with the pick, its tier, its reset and the models passed over;
   every change and every other tab's comes back live through the `/ws` settings event, which refetches `GET /api/models`
@@ -296,10 +327,10 @@ by the orchestrator, dispatcher, and workers", "I'd also like a Default Gemini m
 there should also be an "Auto" option that will pick the best model. That should do what we do today ... For Antigravity, Auto
 should use Neon", and "The model setting should be per user, as it is today for the pool selection".
 - **The settings.** Two per person, beside the pool setting: `AppSettings.model` and `AppSettings.geminiModel`
-  (`data/settings.json`, by user id; `server/modelPrefs.ts`). No key is **Auto**, the default, so nobody's work changed on
+  (`data/state.json`, by user id; `server/modelPrefs.ts`). No key is **Auto**, the default, so nobody's work changed on
   deploy. Each person sets their own in **Settings**, **Claude pool**, under "Bill my work to": **Default model** (Auto, Fable
   `claude-fable-5-2`, Opus `claude-opus-5-5`, Sonnet `claude-sonnet-5-5`) and **Default Gemini model** (Auto, Neon
-  `gemini-4-neon`, Neon extra-high `gemini-4-neon-xhigh`), through `POST /api/settings` `{ model: "sonnet" }` /
+  `gemini-4-neon`, Neon extra-high `gemini-4-neon-xhigh`, Helium `gemini-helium`, Helium extra-high `gemini-helium-xhigh`), through `POST /api/settings` `{ model: "sonnet" }` /
   `{ geminiModel: "neon" }` (`"auto"` or `null` clears it). Their orchestrator does it with `set_default_model` (`model`,
   `gemini_model`), only on their own words; an owner's may name another login with `person`. The server refuses, nothing
   written, an unknown login or a value not in the list, and logs each change (`default model (w8628): lothsahn's Claude
@@ -362,8 +393,8 @@ should use Neon", and "The model setting should be per user, as it is today for 
     model again (`modelTried`), so it never restarts at every turn; its own person's next change of the setting asks it again, another
     person's change does not.
   - **What it costs.** Prompt caches are per model, so a worker's first turn on the new model writes its whole context to the
-    cache instead of reading it. By the list prices in `shared/spend.ts` (sourced, 2026-10-06 table), on Fable that is $12.50
-    per million tokens written for a 5-minute entry ($20 for a 1-hour one) against $0.25 read: about $1.2 to $2.0 more per
+    cache instead of reading it. By the list prices in `shared/spend.ts` (sourced, 2026-12-24), on Fable 5.2 that is $10
+    per million tokens written for a 5-minute entry ($16 for a 1-hour one) against $0.20 read: about $1.0 to $1.6 more per
     100,000 tokens of context, once per worker, and only for one whose cache was still warm (a worker stopped for longer than
     its cache lives pays that write at its next turn whatever its model). The later turns cost the new model's own prices.
   - **The log.** Each switch is logged like a token switch (`server/modelSwitch.ts`): `model switch (w8703): worker <id>
@@ -394,20 +425,53 @@ setting", "and that setting will affect both new workitems as well as when an op
 workitem forward", "all operators are the same--default to self, can change it to a different pool if desired", and on the
 first design (one row per person): "This is really overly complicated.  It should just be one row that allows me to override
 my default pool for another operator (ben) and then all my billing goes there, or vice versa".
-- **The setting.** One per person, `AppSettings.pool` (`data/settings.json`, by user id): "self" (no key, the default) or another
-  person's user id. Each operator sets their own in the portal's **Settings** (the gear), **Claude pool**: one row, "Bill my
-  work to", "My own pool" or "<person>'s pool" for each other operator with an enabled Claude token (`POST /api/settings`
-  `{ pool: "ben" }` or `"self"`, for the signed-in person only, the route the heartbeat already used; no new endpoint). A
-  person's own orchestrator does it for them with `set_pool` (`pool: "ben"` or `"self"`), only in a turn its person started with
-  a message of their own. The server refuses, nothing written, an unknown login or a person with no Claude pool (`withPool`,
-  `Vault.hasClaudeFor`); each change is logged (`pool setting (w1717): lothsahn's work now runs on ben's pool (was their own),
-  set by …`). No person is a special case: lothsahn may pick Ben's pool and Ben lothsahn's.
+- **The setting.** One per person, `AppSettings.pool` (`data/state.json`, by user id), one of the choices under "Whose
+  accounts your work runs on" below. Each operator sets their own in the portal's **Settings** (the gear), **Account pool**
+  (`POST /api/settings` `{ pool: "ben" }`, for the signed-in person only, the route the heartbeat already used). A person's
+  own orchestrator does it for them with `set_pool`, only in a turn its person started with a message of their own. The
+  server refuses, nothing written, an unknown login or a person with no Claude pool (`withPool`, `Vault.hasClaudeFor`). No
+  person is a special case: lothsahn may pick Ben's pool and Ben lothsahn's.
+- **Whose accounts your work runs on: the choices (w11462).** One list, `shared/poolChoices.ts`, gives the Settings page,
+  `set_pool`, `account_settings` and the log the same value, label and meaning:
+
+  | Value | Label | Whose accounts |
+  |---|---|---|
+  | `pool` (no key stored, the default) | Portal pool (shared accounts) | every account that serves the person: their own and the shared ones |
+  | `own-first` | Use my own accounts first | their own while one has room, then the shared ones |
+  | another login | <Name>'s pool | that person's accounts, with their limits |
+  | `vault:<account>` | Pin: <account> | that account only |
+
+  A stored `self` or the person's own login (from before w10804) still means `pool`, as the page has shown it since. The
+  tools and `portal_action` refuse the word `self`: from w10804 (2026-12-24) to w11462 `set_pool`'s text called it "their
+  own" while it set the portal pool, and an orchestrator undid lothsahn's own-first with it two minutes after they chose it.
+- **Who set it, and what a tool may not undo (w11462).** `AppSettings.prefChanges` keeps the last change of each pool, model
+  list and heartbeat: when, by whom, through what (the Settings page, `set_pool`, `set_default_model`, `set_heartbeat`,
+  `portal_action`, the hub) and the value before. The log line names the same, old value first
+  (`… is now "Portal pool (shared accounts)" (pool) (was "Use my own accounts first" (own-first)), set by Ben's orchestrator
+  (set_pool)`), and so do the tools' answers. `account_settings` (read) shows a person's settings with label, value, who and
+  when, and the choices they have.
+  A change the person made on the page (or that the hub sent, or that nobody recorded) stands (`prefGuard`,
+  `server/prefSource.ts`): for its first 24 hours, and after that against a call that acts on a message or a card older than
+  it, a tool changes nothing and says what is set. What passes is a message the person **typed after** their change, quoted in
+  `words`; a click on a card or a reaction never does. An owner's orchestrator does not replace another person's own choice.
 - **A member with no Claude token of their own** (Lens Scout factory's w13, 2026-11-14): their orchestrator cannot start
   (`noTokenWhy`, w1078: the first message is refused, "Not sent", and put back in the box) until their work bills to
   someone's pool. They can pick it themselves in Settings, but a person on their first sign-in does not know to, so an
   owner's orchestrator sets it for them in advance: `set_pool` with `person` (`{ person: "cassidy", pool: "ben" }`), in a
   turn the owner started, checked by the same `withPool`. A member's orchestrator naming another person is refused. The
   refusal's text names both routes.
+- **Set on the hub or on one project's cell (w10805).** Set on the hub, a pool, model list or dispatcher list goes to every
+  project the person is in (`PUT /internal/user-prefs`). Set on a cell, it holds on that cell only and is never sent to the
+  hub, where it would bill the person's work in every project. The cell keeps what the hub last sent
+  (`AppSettings.hubPrefs`) and moves a preference only when the hub's own value changed or was cleared since
+  (`mergeHubPrefs`, `server/accountBroker.ts`), so a cell's own setting outlives resends, restarts and updates until the hub's
+  value for that person next changes. On the first push the hub's value wins where it has one. Each overwritten value is in
+  the cell's log (`w10805: preferences from the hub: cassidy's pool: ben -> scott`).
+- **No setting, no account of their own (w10805).** A member invited to a project works from every account lent
+  to that project, `owner` ones included, and every one shared with anyone, with no `set_pool` step (`servesPerson`). The checks that restart a session on another pool
+  ask whether its account may serve the person (`Vault.claudeServes`, the rule that picks a run's account), not whether they
+  own it. With no account lent there or shared, such a member is refused, as on the hub, where an `owner` account serves its
+  owner and whoever's pool setting names them.
 - **What it moves: all of the person's Claude billing.** Their orchestrator and the ops worker's jobs for them
   (`poolRunEnv`, `server/secrets.ts`), and the dispatcher when it is pinned to no token of its own and runs on the system payer's
   pool (it follows the payer's setting; a dispatcher pinned with `claudeAccounts.dispatcher` stays on its pinned token). And every
@@ -455,6 +519,8 @@ my default pool for another operator (ben) and then all my billing goes there, o
 - **5-hour tokens** (plans with a 5-hour window): ordered among themselves by the **weighted quota score** (`scoreOf`:
   `((100 - weekly %) / effectiveHours(hoursToWeeklyReset, resetOffsetHours)) * 24 * (100 - 5-hour %) / 100`, in %/day, with
   `MIN_HOURS_TO_RESET = 1` and default `resetOffsetHours = 24`).
+  A token with its own `vault.pool.weeklyCapPercent` (w2785) scores `cap - weekly %` in place of `100 - weekly %` (w9203):
+  the share its person keeps is not room the pool can plan with.
 - **Mixed pools (both kinds present):** the highest-scoring 5-hour token competes against the **soonest-expiring weekly-only
   token** on the same `%/day` headroom-per-effective-hour scale, with a `3×` pacing weight (`FIVE_HOUR_MIXED_WEIGHT`) on the
   5-hour token so it consumes its 5-hour sessions steadily through the week instead of getting stranded at 5-hour caps near
@@ -721,7 +787,7 @@ for everyone (w1108, lothsahn: "Please only show the dispatcher message to the o
 run on, and nothing stands in for it: the host token, the token file, the stored login, a machine's login and a per-person
 `userClaudeEnv` token are all gone (lothsahn, 2026-10-12: "get rid of the fallback mode, everything runs off the vault").
 The session does not start and says why in the start error and in `system_status`'s vault warnings: "<person> has no Claude
-token in the vault, so <the run> cannot start: add one with `sudo fffctl vault add-claude <person>`" (`noTokenWhy`,
+token in the vault, so <the run> cannot start: add one with `sudo fffctl vault add-claude <person>`", with how an owner shares an account (`noTokenWhy`,
 `server/secrets.ts`), or "<person>'s Claude token pool cannot serve <the run>: <the entry problems>" when they have tokens
 and none opens. A pool that is only held or used up waits as above. Work nobody asked for runs on the pool of
 `vault.unattributed`'s person (section 10); with none named it does not start.
@@ -1018,7 +1084,7 @@ work is the risk; lothsahn decided each person's tokens serve only their own wor
   them, runs on that person's pool (section 4). w1078 finished it: the dispatcher is on a vault token too (pinned or the
   payer's pool), `claudeTokenFile` is gone and the portal deletes `/srv/fff/secrets/claude-oauth-token`.
 - The meters attribute a stopped vault session of an orchestrator by the token it ran on last (`Vault.lastPickOf`,
-  this portal run); a worker's stopped session by the current config rather than the token it ran on, as for every
+  persisted across portal restarts in `data/vault-picks.json`, w10138); a worker's stopped session by the current config rather than the token it ran on, as for every
   account (`sessionSource`); live sessions are exact.
 - A dedicated OS user for the portal's own agents would make the key boundary real rather than a seatbelt (section 5).
 - The seal authenticates a value with its entry's id and kind, not its grants: someone who can write `data/` (the
@@ -1070,16 +1136,18 @@ now" (was ben; …)"), shown on its row in the dashboard and in `list_work`, and
 (w1076, below). `SessionInfo.ranAs` keeps the account each process started on, so `spend_report` attributes every turn to the
 account it ran on (`docs/spend.md`).
 
-**GitHub token stays reachable on take-over (w9511).** Before switching a request's GitHub token on take-over,
-`Orchestrators.takeOver` checks whether the acting person's usable vault GitHub token can reach the request's repository
-(`GithubTokens.canReachRepo` against the probed repository access in `server/githubTokens.ts`, and `workRepoSlug` in
-`server/vault.ts`). If their token lacks that repository (probed `not-selected` or `denied`, or they have no usable vault
-GitHub token while others do — e.g. Ben answering a question on an FFU request when his token cannot see
-`Final-Factory/ffu`), `WorkItem.runsFor` still moves Claude/AI billing to the acting person per w1031/w3606, but records
-the previous reachable GitHub owner in `runsFor.githubUserId`. `githubPersonForWork` and `sessionGithubPerson`
-(`server/vault.ts`) pass that owner as `githubOwner` to `Vault.forRun`, `githubTokenFor` and portal `ghRunner` calls
-(and also fall back to the request's base person if a probe discovers the gap after take-over). On repositories the acting
-person's token can reach, both Claude and GitHub tokens switch as before.
+**GitHub attribution follows the request creator on take-over (w9511, w10192).** On a person-created request
+(`!unattributedKind(w)`), answering a question, adding a note, bumping, or reopening as another owner still moves
+Claude/AI billing (`WorkItem.runsFor.userId`) to the acting owner per w1031/w3606, but **GitHub attribution** (the
+GitHub token for PR opening/merging and the worker's git commit identity) stays with the request's creator
+(`w.requestedBy.userId`, recorded in `runsFor.githubUserId`) — unless `GithubTokens.canReachRepo` reports the
+creator's token cannot reach the request's repository while the acting owner's can. On unattributed requests (intake,
+FFBox, or nightly work nobody asked for by name), the w9511 rule applies: taking over switches GitHub attribution to the
+acting owner if their token can reach the repository, otherwise keeps the previous reachable GitHub owner.
+`githubPersonForWork` and `sessionGithubPerson` (`server/vault.ts`) pass that owner as `githubOwner` to `Vault.forRun`,
+`githubTokenFor`, portal `ghRunner` calls (including `merge_on_green`), and worker commit identity resolution.
+`Orchestrators.accountClash` also keeps separate GitHub attribution people in separate sessions so one session never
+commits or pushes for two different people.
 
 **One person's tokens per turn (w1076).** lothsahn: "Why was that running on Ben's account? I messaged that on discord. It
 should have run on my account" (his w1072 was sent into Ben's worker a33e1437 and ran on Ben's pool until Ben's session limit).
@@ -1112,8 +1180,9 @@ with a `PoolHeldError` (`machineRunEnv`, section 4 "No token, no run"); a pool a
 Claude token in the vault at all kept a transition fallback, and a machine with `machines.claudeFromVault` off was outside these
 rules; both are gone.
 A GitHub token missing for the person (`machines.githubFromVault` on) gets a host notice, once per person, machine and day
-(`VaultContext.onGithubMissing`, `hostNotice`), besides the `system_status` line; the run still uses the machine's own gh login,
-so it pushes as that login, not as the person (decision 13.3: a push is not held for a token).
+(`VaultContext.onGithubMissing`, `hostNotice`), besides the `system_status` line; the run is not held (decision 13.3). While
+`machines.githubVaultOnly` is off it still uses the machine's own gh login, so it pushes as that login; on, its gh and push fail
+with a plain message (13.9).
 
 The token person changes only which vault entries a run gets. Who a request is billed to in the ledger, who hears
 about it, and the usage attribution stay as they are.
@@ -1157,13 +1226,16 @@ in the ledger and his orchestrator hears their reports.
 /etc/fff-vm/secrets/                     0700 root
   people/<user id>/claude-token          0600: one 'claude setup-token' token (sk-ant-oat01-...)
   people/<user id>/claude-tokens/<name>  0600: more of them, one token per file: the person's pool (w739); 0700 folder
+  people/<user id>/gemini-tokens/<name>  0600: one Antigravity (Gemini) CLI sign-in bundle per file (w9697); 0700 folder
+  people/<user id>/gemini-tokens/<name>.meta
+                                         0600: its metadata (type=gemini, kind=antigravity, share, roles, machines)
   people/<user id>/github-token          0600: one fine-grained GitHub token (github_pat_...)
   vault.key                              0600: the spare copy of the VM's vault key
 ```
 
-`claude-token` stays and is a pool of one. A `<name>` is 1 to 16 of `a-z 0-9 . _ -`, starting with a letter or digit
-(upper case is read as lower). Each file is an entry `vault-<user>-<name>` (`claude-token` is `vault-<user>`); all of a person's Claude entries are
-their pool (section 4).
+`claude-token` stays and is a pool of one. A `<name>` in `claude-tokens/` or `gemini-tokens/` is 1 to 16 of `a-z 0-9 . _ -`, starting with a letter or digit
+(upper case is read as lower). Each file in `claude-tokens/` is an entry `vault-<user>-<name>` (`claude-token` is `vault-<user>`); all of a person's Claude entries are
+their pool (section 4). Each file in `gemini-tokens/` is an Antigravity CLI sign-in (`kind: antigravity`) named **`vault-<user>-gemini-<name>`** (w9741, e.g. `vault-ben-gemini-1` — separate from Claude slots so `claude-tokens/1` and `gemini-tokens/1` never collide), with `<name>.meta` recording `type=gemini` and its grants (`share`, `roles`, `machines`; defaulting to `share=owner`, `roles=workers,standing`, `machines=*` if `.meta` is absent). Renaming an Antigravity entry (`fffctl vault rename` or `fffctl vault put` matching its fingerprint) preserves its entry `id`, fingerprint, cell lending, and usage/spend calibration history, and automatically repoints `config.json`'s `orchestrator.agySignIn` when it named the old entry.
 
 **How the VM gets them: pushed in, not shared.** `sudo fff-vm vault-sync` (`deploy/vm/host/vault.sh`) sends each file
 over ssh's stdin to `fffctl vault put` in the VM, as the installer already sends the Claude and GitHub tokens
@@ -1237,29 +1309,45 @@ had a vault entry for 'x'"), so a mistyped user id is noticed; `sudo fffctl vaul
 command line, never shown back), and the nightly copies them too (12.2). Only Claude tokens have the short form, because
 only they have a naming scheme the pool reads.
 
-### 12.2 The nightly copy to the host
+### 12.2 The periodic and nightly copy to the host
 
-`fff-vm nightly` (12:00 UTC, `fff-vm-nightly.timer`) runs `nightly_vault_copy` **first**, while the VM is up and before it
-drains the portal: every vault entry that exists in the VM and has no file on the host is copied to the host. It runs every
-night whether or not the VM restarts tonight (`NIGHTLY_MODE=off` skips the whole nightly). It never holds the restart back
-and never fails it: a problem is logged and sent as an alert (names and last four characters only). The same copy is
-`sudo fff-vm vault-pull` by hand, and the first step of every `fff-vm vault-sync` and of the installer's own sync, so a sync
-**never removes an entry that only the VM has**; when the copy cannot run (the VM's portal is not updated yet) the sync
-removes nothing and says so.
+Two host-side timers run the same read-from-VM copy (`vault_pull`, host-initiated over root-to-root ssh):
+
+- **Periodic copy (`fff-vm-vault-pull.timer`, w9697, w9741):** runs `fff-vm vault-pull-tick` every `VAULT_PULL_INTERVAL_SEC` seconds
+  (default **120 s**, `AccuracySec=10s`, so any Claude token, Antigravity/Gemini sign-in, or fine-grained GitHub token added
+  or rotated in the portal reaches `/etc/fff-vm/secrets/people/<id>/...` within ~2 minutes; set `VAULT_PULL_INTERVAL_SEC=0`
+  to disable). It skips quietly while the VM is off or in nightly maintenance, holds a non-blocking lock
+  (`/run/fff-vm/vault-pull.lock`), and deduplicates conflict/failure alerts (`vault-pull-alert.sha`) so one problem alerts once.
+  It **only pulls** — it never pushes to the VM, never overwrites a Claude/GitHub host file (host-file-wins on conflict stays),
+  applies VM deletion tombstones (`fffctl vault export --deleted`) to remove matching host copies, and records each entry's
+  `disabled` state (`vault-disabled` and `vault-extra/<name>/meta`). The §12.3 security boundary is unchanged: the VM never
+  writes host files and never triggers commands on the host.
+- **Nightly copy (`fff-vm-nightly.timer`, 12:00 UTC):** `fff-vm nightly` runs `nightly_vault_copy` **first**, while the VM is
+  up and before it drains the portal: every vault entry that exists in the VM and has no file on the host is copied to the host.
+  It runs every night whether or not the VM restarts tonight (`NIGHTLY_MODE=off` skips the whole nightly). It never holds the
+  restart back and never fails it: a problem is logged and sent as an alert (names and last four characters only). The same
+  copy is `sudo fff-vm vault-pull` by hand, and the first step of every `fff-vm vault-sync` and of the installer's own sync, so
+  a sync **never removes an entry that only the VM has**; when the copy cannot run (the VM's portal is not updated yet) the
+  sync removes nothing and says so.
 
 | The VM's entry | The host's file (`/etc/fff-vm/secrets/`, files 0600 root, folders 0700) |
 |---|---|
 | Claude, `vault-<person>` | `people/<person>/claude-token` |
 | Claude, `vault-<person>-<n>` (not `-github`) | `people/<person>/claude-tokens/<n>` |
+| Antigravity (Gemini), `vault-<person>-gemini-<n>` owned by `<person>` (w9697, w9741) | `people/<person>/gemini-tokens/<n>`, with `type=gemini`, `kind=antigravity` and its grants in `<n>.meta` |
 | GitHub, `vault-<person>-github`, a fine-grained token | `people/<person>/github-token` |
-| anything else: an `env` entry (Max's `max-discord`), a Settings-dialog entry, a classic `ghp_` token, a name that is none of the above | `vault-extra/<name>/value`, with its kind, variable and grants in `vault-extra/<name>/meta` |
+| any other personal entry owned by `<person>` (w9741): `share: owner` entries such as named GitHub tokens (`finalfactory-git-ben`), personal `env` entries, `gemini` API keys, classic `ghp_` tokens, or personal Claude/Antigravity sign-ins | `people/<person>/extras/<name>/value`, with its kind, variable, grants and `disabled` flag in `people/<person>/extras/<name>/meta` |
+| shared, ownerless, or build/release accounts: Max's `max-discord`, build/release credentials (`roles` containing `releases`, e.g. `lothsahn-steam` / `FFSTEAM_PASSWORD` even when `owner` names a person), shared `env`/`github`/`gemini` entries (`share: anyone`), or ownerless entries (`owner: -`) | `vault-extra/<name>/value`, with its kind, variable, grants and `disabled` flag in `vault-extra/<name>/meta` |
 
-*Why the others go to `vault-extra/` and not into `people/`:* `people/<id>/` is what `vault_sync` reads and pushes, and its
-file names can say only a person's Claude or GitHub token. An env entry has a variable, a share and machine grants that a
-file name cannot carry, and a classic GitHub token is what the sync refuses by design (section 11). `vault-extra/` is a
-backup only: the sync never reads it into a person's pool. When the VM lacks an entry that has a copy there (a rebuilt VM),
-`vault_restore_extras` puts it back with its grants (`fffctl vault put`); it only ever creates, and an entry the VM has is
-never changed from the host.
+*Why personal non-standard entries live in `people/<person>/extras/<name>/` and shared/build accounts stay in `vault-extra/` (w9741):*
+personal entries stay under `people/<person>/`, whatever their name, keeping their exact VM name and grants
+(`env`, `share`, `roles`, `machines`, `disabled`) in `meta` — e.g. `finalfactory-git-ben` under `people/ben/extras/finalfactory-git-ben/`.
+Shared or build/release accounts (such as `lothsahn-steam` with `FFSTEAM_PASSWORD`, `share=anyone`, `roles=releases`) stay in
+`vault-extra/` even when their `owner` field names a person. Legacy personal entries still in `vault-extra/` are migrated
+automatically into `people/<person>/extras/<name>/` (with the old `vault-extra/<name>/` copy removed once verified) on the
+next `vault-pull` or `vault-sync`, with no manual file moves and no duplicate entries. When the VM lacks an entry that has a
+copy in `people/<person>/extras/` or `vault-extra/` (a rebuilt VM), `vault_restore_extras` puts it back with its grants
+(`fffctl vault put`); it only ever creates, and an entry the VM has is never changed from the host.
 
 **What the VM lists is not trusted.** `fffctl vault export --manifest` lists each entry's name, kind, variable, owner,
 grants, fingerprint and last four characters, no value. The host checks every field against the pattern a vault entry can
@@ -1267,14 +1355,17 @@ have before any of it becomes a path or part of a command (a `../` in a name or 
 said); fetches one value at a time with `fffctl vault export <name>`, straight into a 0600 file; checks its fingerprint
 against the listing and its shape against its kind; and only then links it into place.
 
-*The patterns are the portal's own kinds and roles* (w8078, `vault_shape_problems` in `deploy/vm/host/vault.sh`): kinds
-`claude`, `github`, `env` and `gemini` (the manifest leaves `github-app` out), roles any of `workers`, `standing` and
+*The patterns are the portal's own kinds and roles* (w8078, w9697, `vault_shape_problems` in `deploy/vm/host/vault.sh`): kinds
+`claude`, `github`, `env`, `gemini` and `antigravity` (the manifest leaves `github-app` out), roles any of `workers`, `standing` and
 `releases`. Until w8078 the host knew only `workers,standing` and `claude|github|env`, so a Steam build-account entry
 (`FFSTEAM_PASSWORD`, role `releases` since w5551) was "not shaped like a vault entry" on every sync. Being skipped, it made
 the copy count as failed, and that blocked every removal (lothsahn's `lothsahn-steam` on Loth2400, 2026-12-04). Each pattern still
 allows only letters, digits and `.` `_` `-` (and `,` `*` in the lists), so a `../`, a `;` or a space is refused as before. The
 warning now names the field that failed, never its value: `skipped (lothsahn-steam: its roles field does not match)`. A
-`gemini` value is checked like the portal checks it (`AIza` and 35 characters) and kept in `vault-extra/`.
+`gemini` API key value is checked like the portal checks it (`AIza` and 35 characters) and kept in `vault-extra/`. An
+`antigravity` sign-in bundle is checked like `agyBundleProblem` (`<= 48 KB`, compact JSON `{v:1, files:{...}}` with 1–8 files
+under `.gemini/` or `.config/antigravity/`) and kept in `people/<owner>/gemini-tokens/<name>` + `<name>.meta` (or `vault-extra/`
+if ownerless).
 
 *A skipped entry blocks only the removals it could hide* (w8078 warn-only, enforced by w8097 on lothsahn's go of 2026-12-04:
 "Go: enforce it after the test gap is closed and an independent review passes"). When the copy skipped an entry (its shape)
@@ -1350,24 +1441,39 @@ cannot tell which value is newer (a file's age and a VM entry's date come from t
 The one case that costs something: a person runs `fffctl vault rotate vault-ben-2` in the VM, as the old token expired,
 and the host still has the old one in its file. The nightly then logs and alerts the conflict, and the sync puts the old
 token back. To keep the new one, put it in the host file (`/etc/fff-vm/secrets/people/ben/claude-tokens/2`) and run
-`sudo fff-vm vault-sync`. `fffctl vault rotate` on a `vault-…` entry says this where it is done. **Extras are the other way
-round:** they have no editor but the VM, so a changed value there replaces the host copy (the old one kept as
-`value.prev`) and the VM wins.
+`sudo fff-vm vault-sync`. `fffctl vault rotate` on a `vault-…` entry says this where it is done. **Antigravity sign-ins (`people/<id>/gemini-tokens/`, w9697):** `agy` refreshes its Google OAuth token in the VM automatically (`server/agyAccounts.ts` rotates the vault entry), so when the VM holds a newer bundle than the host file, `vault-pull` / `nightly_vault_copy` updates `people/<id>/gemini-tokens/<name>` from the VM (keeping the previous bundle as `<name>.prev`, ignored by `vault-sync`) with no conflict alert, so `vault-sync` never reverts a live refreshed OAuth token. An existing `<name>.meta` file is left untouched by `vault-pull`, so host-side grant edits (`share=anyone`, `roles`, `machines`) win on `vault-sync`. **Extras are the other way round:** they have no editor but the VM, so a changed value there replaces the host copy (the old one kept as `value.prev`) and the VM wins.
 
-### 12.5 Removing a token for good
+### 12.5 Removing or disabling a token for good (updated w9741)
 
-The host's files are the backup, and a name the last sync found a file for is remembered (`vault-synced`, beside the keys):
-an entry whose file is gone is a deletion, and an entry nobody has a file for is a new one.
+The host's files are the backup, and three small host-side state files beside the keys keep delete and disabled state in step:
+`vault-synced` (names the last sync found a file for), `vault-tombstones` (VM deletion records already applied on this host),
+and `vault-disabled` (names of `people/` entries disabled in the VM; `vault-extra/<name>/meta` carries `disabled=0|1`).
 
-- **A token with a host file** (made there, or copied by the nightly): delete the file, then `sudo fff-vm vault-sync`. The
-  entry leaves the VM, and a nightly in between does not bring the file back. Revoke the token where it was made, too.
-- **Added in the VM and not copied yet** (the same day, before 12:00 UTC): `sudo fffctl vault remove vault-<person>-<n>`
-  in the VM. If it was copied, the line above.
-- **Removed in the VM only:** it comes back at the next sync, from the host file. That is what the host copy is for.
-- **An extra:** `sudo fffctl vault remove <name>` in the VM, and `sudo rm -r /etc/fff-vm/secrets/vault-extra/<name>` on the
-  host (its value, `value.prev` and `meta`); otherwise the nightly copies it back or a rebuilt VM gets it back.
+- **Deleted in the portal (`DELETE /api/vault/<name>`) or in the VM (`sudo fffctl vault remove <name>`) (w9741):** `Vault.remove`
+  records a deletion tombstone in `data/vault.json` (`deleted[name] = { at, fingerprint, kind, owner? }`, metadata only, never a
+  value), cleared when that name is added or renamed back. On the next `fff-vm vault-pull` (the 2-minute timer, the nightly, or
+  the first step of `fff-vm vault-sync`), the host reads `fffctl vault export --deleted`, validates each record, and removes any
+  host copy (`people/<id>/...` or `vault-extra/<name>/`) whose fingerprint matches the tombstone, dropping the name from
+  `vault-synced` and `vault-disabled` and recording `(name, fingerprint, at)` in `vault-tombstones`. A deleted entry therefore
+  stays deleted across `fff-vm vault-sync` and across a VM rebuild. Two safeguards keep host edits safe:
+  - if the host file holds a **different** value (different fingerprint), it is kept and the next `vault-sync` pushes the new
+    token and clears the tombstone;
+  - each tombstone is applied once (tracked in `vault-tombstones`), so deliberately placing the same token back on the host later
+    is not undone by an older tombstone;
+  - a rebuilt VM has an empty `data/vault.json` with no tombstones, so `fff-vm vault-sync` still restores every remaining host
+    backup file.
+- **Deleted on the host (`people/<id>/...`):** delete the file (and `<name>.meta` / `<name>.prev` if present), then run
+  `sudo fff-vm vault-sync`. The entry leaves the VM, and a pull in between does not bring the file back. Revoke the token (or
+  Google sign-in) where it was made, too.
+- **Disabled in the portal (`PATCH /api/vault/<name> { disabled: true }`) or VM (`fffctl vault grant <name> --disable`) (w9741):**
+  `fffctl vault put` never flips an existing entry's `disabled` flag unless `--enable` or `--disable` is explicitly passed.
+  `vault-pull` records the VM's `disabled` state in `vault-disabled` (for `people/` entries) and `disabled=1` in
+  `vault-extra/<name>/meta` (updating `meta` even when the secret value is unchanged). `vault-sync` and `vault_restore_extras`
+  pass `--disable` for disabled entries, so a disabled entry stays disabled across `fff-vm vault-sync` and across a VM rebuild,
+  and re-enabling it in the portal clears the host disabled record on the next pull.
 - A host that has never run the sync with this change has no `vault-synced`: an entry with no file is then taken for a new
-  one and copied (the safe way round), until one sync has recorded the names.
+  one and copied (the safe way round), until one sync has recorded the names. A portal older than w9741 does not know
+  `export --deleted` and is skipped quietly without failing `vault-pull`.
 
 ### 12.6 Install (nothing runs until lothsahn does it)
 
@@ -1416,10 +1522,17 @@ reached through a GitHub App that account installs, kind `github-app`: [github-a
 |---|---|---|
 | A worker's or standing agent's `gh` and `git push` | the machine's own gh login (on m3: `bryding`) | the request person's `vault-<person>-github` as `GH_TOKEN`, plus the credential helper (section 3) |
 | The daemon's push in `switch_branch`, and its push of a released worker's saved work (w656) | the machine's own login | that worker's person's token, sent with the `switch` / `save_work` message (`githubToken`); an older daemon ignores the field and uses its login |
-| The daemon's fetch for a new sandbox, the base refresh, a branch handover's push (`placeAgain`) | the machine's own login | unchanged: no request is behind them, and the handover pushes another worker's branch |
+| The daemon's fetch for a new sandbox, the base refresh, a branch handover's push (`placeAgain`) | the machine's own login | the daemon's own vault token (w11633, 13.9): no request is behind them |
 | The portal's blocker watch: `ci:` and `pr:` gates (`gh pr view`, the Actions runs) | the portal's own gh login (D7) | on `portal`: the person of the first request waiting on that PR (its requester, or the configured person for unnamed work, section 10) |
 | The portal's ledger sweep, intake's merged-PR reads, a sandbox's PR look, FFBox's PR summary | D7 | on `portal`: the system payer's token (work no request is behind) |
-| The orchestrator-memory push and the public-repo check (`server/memoryGit.ts`, `server/publicGit.ts`) | D7 | unchanged: D7 is the one with write on `ff-orchestrator-memory`, and the public-repo check reads the portal's own account |
+| The orchestrator-memory push and the public-repo check (`server/memoryGit.ts`, `server/publicGit.ts`) | D7 | on `portal`: the system payer's token (w11633). A memory push it is refused is made again on D7 while `machines.githubVaultOnly` is off |
+| A project's cell (`cellMode`, w11565): its base clone's fetch, its memory push, every read of its own | none: a cell's account never gets a GitHub login, and its fetches failed with "could not read Username for 'https://github.com'" | always the cell's own vault, whatever `machines.githubFromVault` says: a GitHub App's token for the repository, else the system payer's `vault-<person>-github` (`server/portalGit.ts`, `GithubTokens.gitAccess`). It goes in the environment of the one git call that talks to GitHub. With no usable token the failure says so; no other login is lent |
+
+**Where a rotated GitHub token is entered (w11565).** Each portal opens its own vault and nothing copies a GitHub entry from
+the main portal to a cell, so a new `vault-<person>-github` goes, before the old one is revoked, into: the FFBox host's file
+`people/<person>/github-token` followed by `fff-vm vault-sync` (section 12.4; that updates the main portal, and the host's
+file wins over a value typed there), and Settings, Token vault on the page of every project whose cell holds an entry of that
+name (`/p/<project>/`). An agent already running keeps the old token until it starts again.
 
 ### 13.2 The CI reads that failed since 2026-10-10 07:45Z, and the permissions each person's token needs
 
@@ -1531,10 +1644,10 @@ measured from `gh repo list Final-Factory` and the repositories named in this re
   person's own (`share: owner`), as for every vault entry (`eligible`).
 - **None usable** (no entry, disabled, refused, expired): the caller keeps the credential it had before (the machine's
   gh login, D7 for the portal), and `system_status` says so ("no usable vault GitHub token for a workers run on m3 for
-  sam; it uses the machine's own gh login", 24 hours). Not held, unlike a Claude pool: a GitHub token has no capacity to
+  sam", 24 hours); with `machines.githubVaultOnly` on, the call fails instead (13.9). Not held, unlike a Claude pool: a GitHub token has no capacity to
   wait for, and the fallback is what ran until now. *Decision (reasoned):* holding a person's work until a token is rotated
   would stop every push for a typo; the alert is enough while the machine logins stay.
-- **401 (bad credentials, revoked, expired):** the portal's own call that got it is made again on D7 at once; the token is
+- **401 (bad credentials, revoked, expired):** the portal's own call that got it is made again on D7 at once (13.9: only while `machines.githubVaultOnly` is off); the token is
   marked "not used" and no run, push or read gets it until it is rotated (a new fingerprint) or the next probe passes.
 - **403 "Resource not accessible by personal access token":** a permission the token lacks. The portal's read is made
   again on D7 and the token's last error names the call; the token stays in use (other calls may be allowed). A refused
@@ -1555,9 +1668,16 @@ measured from `gh repo list Final-Factory` and the repositories named in this re
 
 ### 13.4 Attribution: what changes when a person's token pushes
 
-- **Commit authorship does not change** *(sourced: git)*: the author and committer of a commit come from git's
-  `user.name`/`user.email` (an agent's: the public identity in every clone, w3093); the token only authenticates the
-  push.
+- **Commit authorship follows the request's GitHub person (w10192):** each worker process receives `user.name` and
+  `user.email` via `GIT_CONFIG_*` (`gitIdentityEnv`, w3093) and `workerIsolation` (`GIT_CONFIG_GLOBAL`) set to the
+  GitHub noreply identity fetched from `GET /user` on that person's own usable vault GitHub token:
+  `<login> <<id>+<login>@users.noreply.github.com>` (login only — never a real name or private email address).
+  Using git config rather than `GIT_AUTHOR_*` preserves original authors during `git rebase` and `git cherry-pick`.
+  If a person has no known GitHub identity (no owned token or not yet probed), FF Factory falls back to the neutral
+  noreply identity `FF Factory <ff-factory@users.noreply.github.com>` (`NEUTRAL_GIT_IDENTITY`) and logs it rather than
+  silently crediting another person; once probed, an idle worker restarts at its next turn boundary onto the real
+  identity. Automatic / no-single-person commits (orchestrator memory backups, standing agents, save/rescue commits)
+  likewise use neutral `users.noreply.github.com` identities.
 - **PRs and comments do:** a PR a worker opens, a comment, a review or a merge is by the token's account. Today all of it is
   m3's or BEAST's login (measured on m3: `bryding`, for lothsahn's requests too); after the switch lothsahn's requests show
   as Lothsahn (GitHub id 10092359), Ben's as Ben.
@@ -1582,10 +1702,8 @@ Nothing to install. The token reaches a worker in its launch spec (`spec.env.GH_
 `switch` or `save_work` message, over the authenticated daemon link, as Claude tokens do (section 3): never on disk, never
 in chat, redacted from transcripts and logs by pattern and by value (`addSecretValues`, the daemon learns a pushed one before
 use). A daemon from before w868 ignores `githubToken` and pushes on its own login; its workers get the token anyway (the
-spec is old). Keep each machine's own gh login: the fallback, and the daemon's own fetches (13.1). Each daemon reports that
-login's account and scope names (w1463, never the token; docs/machines.md, "Work that changes `.github/workflows`"), so
-list_machines, the briefs and placement know which machines may push a workflow file; where this switch is on, a person's
-vault token counts in its place for their work.
+spec is old). The daemon's own fetches have a vault token
+too, and a machine's own gh login is only the log-only fallback of 13.9: it is neither reported nor asked for.
 
 ### 13.6 The banner, the vault page and system_status
 
@@ -1665,6 +1783,36 @@ anyone sees is the new line on the vault page.
 `set_app_config machines.githubFromVault false machine: "<id>"` (or `"portal"`, or without `machine` for all): the next
 process start, push or read uses the login it had before. Nothing else to undo: the tokens can stay in the vault, given to
 nobody. To remove one for good: delete its host file, `sudo fff-vm vault-sync`, and revoke it on github.com.
+
+### 13.9 Only the vault: `machines.githubVaultOnly` (w11633)
+
+lothsahn: "We should only use GitHub from the vault". A computer's own `gh` login is its owner's, for their own use: nothing
+signs it out, and nothing of FF Factory's needs it.
+
+- **The daemon's own git and gh** (fetches, clones, clean-up's "is it pushed?" checks, rescue pushes, the bench script, the
+  CI runner installer, the guard's pull request and public-repository checks) run on one vault token. The portal picks it per
+  computer (`GithubTokens.daemonToken`): the person `vault.unattributed.intake` names (default `lothsahn`), else the system
+  payer. It goes to the daemon as `own_github` after its hello and when it changes (looked at every minute and at each vault
+  change), is kept in memory only, and reaches git as `GH_TOKEN` plus a credential helper (`machine/vaultGithub.ts`,
+  `server/safeGit.ts` `setNetGitEnv`). It is never lent to a run. A project's child daemon gets its own project's, from that
+  project's portal.
+- **No usable vault token.** `machines.githubVaultOnly` decides, per computer or for all; its key `portal` is for the portal's
+  own calls:
+  - **off (the default): log only.** The computer's own login answers as before, and the log says once per kind of call what
+    would have been refused. Each such line ends in `(log only, w11633)`: grep the daemon logs and the portal's journal for it.
+  - **on: refused.** The call fails with "FF Factory has no usable GitHub token in its vault for this, …", its line ends in
+    `(refused, w11633)`, and gh is given a placeholder token so it never looks in the keyring. Public repositories still
+    fetch: git asks for a login only after a 401.
+- **Switching it on:** first a day with no `(log only, w11633)` line on that computer, then
+  `set_app_config machines.githubVaultOnly true machine: "<id>"`. Back: `false`; it takes effect within a minute.
+- **Limits.**
+  - A daemon that starts while its portal is down waits up to 30 s for the first token, then goes on as "log only": the switch
+    is not kept on disk.
+  - The daemon's git makes no second try on the computer's login when its vault token lacks a repository. The portal's own
+    calls do, while the switch is off.
+  - A project's child daemon with `childGithubMode` on lends no login whatever this switch says (docs/multi-project.md 3.2).
+  - The ops worker's GitHub jobs run in the portal on the job's person's vault token (`ops_github`, w11641;
+    [ops-worker.md](ops-worker.md#git-and-github-jobs-w1869)), so the switch's `portal` key covers them.
 
 ## Decisions
 
@@ -1796,10 +1944,16 @@ entirely: `sudo fff-vm ssh 'sudo fffctl machine-credential revoke <id>'`.
 
 ## Runbook
 
-**Add, rotate or remove a person's tokens:** the files under `/etc/fff-vm/secrets/people/<id>/`, then
-`sudo fff-vm vault-sync` (Cut-over, step 2). **Add one from the VM instead:** `sudo fff-vm ssh -t 'sudo fffctl vault add-claude <id>'`
+**Add, rotate or remove a person's tokens:** the files under `/etc/fff-vm/secrets/people/<id>/` (`claude-tokens/`, `gemini-tokens/`, `github-token`), then
+`sudo fff-vm vault-sync` (Cut-over, step 2). **Add a Claude token from the VM instead:** `sudo fff-vm ssh -t 'sudo fffctl vault add-claude <id>'`
 (a hidden prompt); the nightly copies it to the host, or now: `sudo fff-vm vault-pull` (section 12). **Remove for good:** delete the
 host file, then `sudo fff-vm vault-sync` (section 12.5).
+
+**Antigravity (Gemini) sign-ins (w9697):**
+- **Find:** `/etc/fff-vm/secrets/people/<id>/gemini-tokens/<n>` (0600, sealed bundle) and `<n>.meta` (0600, `type=gemini`, `kind=antigravity`, `share`, `roles`, `machines`), synced as `vault-<id>-<n>` (same slot scheme as `claude-tokens/`). List in the VM with `sudo fffctl vault list` (shows `type gemini`, share, and coordinator pin).
+- **Add:** sign in through Portal settings → Token vault → "Sign in a Google account (Antigravity CLI)" (or `/agy-sign-in/<id>`). The nightly copy copies it to `people/<id>/gemini-tokens/<name>` + `<name>.meta`, or run `sudo fff-vm vault-pull` on the FFBox host now.
+- **Rotate:** sign in again through Settings → Token vault (Google OAuth refreshes are also rotated automatically by the portal); `sudo fff-vm vault-pull` / nightly updates the host file and keeps `<name>.prev`. To change grants (`share=anyone` vs `owner`), edit `<name>.meta` and run `sudo fff-vm vault-sync`.
+- **Remove:** delete `/etc/fff-vm/secrets/people/<id>/gemini-tokens/<name>` (and `<name>.meta` / `<name>.prev`), then `sudo fff-vm vault-sync`, and revoke the sign-in in Google Account settings.
 
 **Any other secret** (in the VM): `sudo fffctl vault add … --file FILE`, or Portal settings (Settings at the end of the project tab bar) → Token vault → Add a token
 (owners only). The value is never shown again. `sudo fffctl vault rotate <name> --file FILE` replaces it; runs started
@@ -1841,7 +1995,10 @@ the model (the tool result) and Claude Code's own transcript on the worker's mac
   (`github_pat_[redacted …yVC9]`). The GitHub shapes had a look-behind that let a token through after a JSON `\n` or a
   terminal colour code; that is gone.
 - **The scrub** (`server/scrubSecrets.ts`) masks what is already on disk. The portal runs it over its data folder at start,
-  once per `SCRUB_VERSION` (`<dataDir>/secret-scrub.json` records it), logging paths and counts. It reads and masks on a
+  once per `SCRUB_VERSION` (`<dataDir>/secret-scrub.json` records it), logging paths and counts. Its first
+  log line gives the files and bytes to scan. Each finished file is noted in `<dataDir>/secret-scrub.progress`, so a scan
+  stopped midway skips at the next start what it finished and has not changed since (w11540); JSON lines are read a few MB
+  at a time, whatever the file's size. It reads and masks on a
   thread of its own (`server/scrubThread.ts`, w5613: on the portal's thread, scrub version 3 held the event loop up to 10 s
   over one big transcript); the portal's thread only swaps each masked file in, in one turn, keeping what was appended since
   the read (`commitScrubbed`). Its last line says how long the longest piece on the portal's thread took: the number to
@@ -2067,7 +2224,59 @@ how it was read: pools (`Vault.pools`, system_status, `fffctl vault list`) liste
 - Left as it was: H4's split (w8946) still puts `agy-ben` in one vault only. Each side refreshes its own copy, so two
   copies would race. A cell that needs it gets it through §17's lending, which carries both kinds.
 
+**Host files under `people/<id>/gemini-tokens/` and `vault-<id>-<n>` naming (w9697).** lothsahn (2026-12-18): "Specifically I'd like them in `/etc/fff-vm/secrets/people/ben` like `claude-tokens`. Put it in a `gemini-tokens` folder" with metadata indicating type `gemini`, and "agy-ben should probably end up getting renamed `vault-ben-#`".
+- **Layout:** `/etc/fff-vm/secrets/people/<id>/gemini-tokens/<n>` (`0600` in a `0700` folder) holds the sealed bundle JSON, and `<n>.meta` (`0600`) holds `type=gemini`, `kind=antigravity`, `share`, `roles`, and `machines` (for Ben's shared sign-in: `share=anyone`, `roles=workers,standing`, `machines=*`). It syncs as `vault-<id>-<n>` using the next free slot number `<n>` that no Claude or Gemini entry holds (`vault-sync` refuses any slot collision with `claude-tokens/`). The `type=gemini` metadata (and `kind: antigravity` in `vault.json`), not the entry name, distinguishes Gemini sign-ins from Claude tokens.
+- **Sync, nightly copy, refresh, removal, rebuild:** `vault-pull` / `nightly_vault_copy` copies any owned `vault-<id>-<n>` `antigravity` entry from the VM into `people/<id>/gemini-tokens/<n>` + `<n>.meta` (updating `<n>` and keeping `<n>.prev` when `agy` refreshes its OAuth token in the VM, without clobbering `<n>.meta` or raising a conflict alert). `vault-sync` pushes `people/<id>/gemini-tokens/<n>` with its `.meta` grants (`fffctl vault put --kind antigravity`), restores it into a rebuilt VM, and removes it from the VM when the host bundle file is deleted (tracked in `vault-synced`). Pre-rename entries (e.g. `agy-ben`) back up safely to `vault-extra/agy-ben/`, are never deleted mid-migration, and are skipped (never double-restored) once renamed under `people/<id>/gemini-tokens/<n>`.
+- **Cell lending & usage/spend continuity:** `Vault.syncFromHub` propagates a hub rename (`agy-ben` → `vault-ben-<n>`) to lent cell entries by `fromHub.id`, and `QuotaCalibrationStore.recordSample` merges prior `agy-ben` samples and aliases into `vault-ben-<n>` on the first poll so usage meters and spend history stay joined.
+- **Migrating and renaming `agy-ben` → `vault-ben-<n>` on the FFBox host (root; copy-first, zero-loss order):**
+  1. Install updated host scripts and the periodic `fff-vm-vault-pull.timer` unit, then back up `agy-ben` from the VM before changing anything (keeps `vault-extra/agy-ben/` as the untouched pre-migration backup):
+     ```bash
+     cd /opt/ff-factory && sudo git pull
+     sudo deploy/vm/host/install.sh --host-only --yes # installs updated vault.sh, fff-vm, and fff-vm-vault-pull.timer (every 120s)
+     sudo fff-vm vault-pull                          # backs up agy-ben to vault-extra/agy-ben/ (verified by SHA-256)
+     ```
+  2. Pick the next free `<n>` for `ben` across all `vault-ben-*` entries (e.g. `4` if `vault-ben-1..3` exist; never collide with a Claude entry), temporarily point `orchestrator.agySignIn` to `"pool:ben"` (or update it immediately after rename), rename `agy-ben` in place, and pin `orchestrator.agySignIn` to `"vault:vault-ben-<n>"`:
+     ```bash
+     sudo fff-vm ssh 'sudo fffctl vault list --names'   # pick next free <n> for ben
+     # Set config orchestrator.agySignIn to "pool:ben" (zero-gap during rename) via set_app_config
+     sudo fff-vm ssh 'sudo fffctl vault rename agy-ben vault-ben-<n>'
+     # Set config orchestrator.agySignIn to "vault:vault-ben-<n>" via set_app_config
+     ```
+  3. Pull `vault-ben-<n>` into `people/ben/gemini-tokens/<n>` + `<n>.meta`, verify SHA-256 fingerprint matches both the VM manifest and `vault-extra/agy-ben/value` (never print the secret), and run `vault-sync` + `vault list` while keeping `vault-extra/agy-ben/` untouched:
+     ```bash
+     sudo fff-vm vault-pull
+     sudo sh -c 'tr -d "[:space:]" </etc/fff-vm/secrets/people/ben/gemini-tokens/<n> | sha256sum | cut -c1-12'
+     sudo fff-vm ssh 'sudo fffctl vault export --manifest' | awk -F'\t' '$1=="vault-ben-<n>"{print $1,$2,$4,$5,$8}'
+     sudo cat /etc/fff-vm/secrets/people/ben/gemini-tokens/<n>.meta
+     sudo fff-vm vault-sync                          # keeps vault-ben-<n> unchanged; skips vault-extra/agy-ben without double-restore
+     sudo fff-vm ssh 'sudo fffctl vault list'        # verify vault-ben-<n> shows type gemini, shared with anyone, coordinators
+     ```
+  4. Confirm a Gemini run starts and succeeds on `vault-ben-<n>`. If any step above fails, stop immediately with both copies intact and report.
+  5. **Only after** that Gemini run succeeds, remove the pre-migration `vault-extra/agy-ben` backup:
+     ```bash
+     sudo rm -rf /etc/fff-vm/secrets/vault-extra/agy-ben
+     ```
+
 ## 17. Claude sign-ins lent from the main portal to project cells (w8926)
+
+**Now (w10805, w10948).** Lending is **on by default for every project** with a cell, whoever owns the project (ben,
+2026-12-23: the shared pool serves every project, with an opt-out per project and per owner):
+
+| Entry | Goes to | Serves there |
+|---|---|---|
+| `share: anyone` | every project | everyone in it |
+| `share: owner` | only projects where its owner holds a role (owner or member) | everyone in it (on the hub: its owner, and whoever's pool setting names them) |
+
+**Lending is what lets a project's members use an account** (ben, 2026-12-23: anyone invited to a project "can use the
+pool"). `share` still decides which projects an entry reaches, and who may use it on the hub. In the cell, an entry with
+`fromHub` serves any member (`servesPerson`, `server/vault.ts`), and only for work in that project. Switching the lending off
+removes the entry from the cell with the next push, so its members stop there: a new session is refused, and a
+person's orchestrator or worker already running on it (`Vault.gone`) is stopped between turns; a turn under way finishes. So an owner who joins another project lends
+their `owner` entries to its members by default: they switch that project off to keep them out.
+
+Three things take an entry out: its **owner's own switch** for that project (any project, one they hold no role in included), the
+**admin's limit** on the project (`ProjectRecord.pool`: `off`, or an `allowlist` of entry names), and, for a cell on another
+machine, the entry's **machines** grant. The rest of this section is how it works, and why it was built.
 
 ben, 2026-12-09 (w8926): an owner signs in to Claude once, on the main portal (the hub), and each project cell they own runs
 their orchestrator and workers on that account, with no token pasted into the cell's vault.
@@ -2077,27 +2286,27 @@ Google sign-in for agy) are lent with their Claude entries, by the same switch: 
 means `claude`, so an older hub's push reads as before), the cell checks the bundle as `agyBundleProblem` does (up to
 `AGY_BUNDLE_MAX`, where a Claude token keeps its 4096 limit) and keeps it as an `antigravity` entry with `fromHub`, and the
 cell's agy runs (`Vault.agyFor`, config `agentProvider`) take it like one signed in there. So Ben signs in to Google once, on
-the hub, and a project cell he lends to (Wingman) runs on it. Like a Claude entry it keeps the hub's `share`: an `owner`
-sign-in serves only its owner's sessions (`agyFor` takes the session's person, not their Claude pool setting), so another
-member's agy runs there need their own sign-in or one shared with anyone. A cell on code older than w8912 refuses a push
+the hub, and the project cells (Wingman) run on it. Like a Claude entry it serves every member of the
+project it is lent to (w10805); before, an `owner` sign-in served only its owner's sessions there. A cell on code older than w8912 refuses a push
 carrying one (a bundle is over its 4096 limit) and keeps what it had until it updates.
 
 **What goes where** (`server/claudeLending.ts`, `Vault.lendable`, `Vault.syncFromHub`):
 
 - The hub keeps each person's choice per project in `data/claude-lending.json` (`{version: 1, choices: {person: {project:
-  boolean}}}`). Settings → Vault on the main portal shows "Your Claude sign-in in your projects": one switch per project with
-  a cell that the signed-in person owns, the entries that go, and "(the default)" until they choose; Default forgets the
-  choice.
-- Only an owner of a project lends to it, and **only by their own switch: the default is off for everyone, the admin
-  too**. The request allowed "on by default for Ben's own projects" if that was safe; it is not: the admin holds every
-  project as owner (`auth.ts` `projectRole`), so that default meant every cell, a project added later on another machine
-  (Legal on m5) included, would get his tokens with no click (w8926's adversarial review, finding 1). A member's choice
-  lends nothing; Lothsahn's pool, or any other owner's, moves only by that owner's switch.
-- What a cell gets (`lentFor`): each lending owner's enabled `claude` entries, never one the hub was itself lent. A remote
-  cell (one on another machine) gets only entries whose machines grant is `*` or names that cell's `cell.machine`; a cell on
+  boolean}}}`). Settings → Vault on the main portal shows "Your Claude and Google sign-ins in the projects": one switch per
+  project with a cell, whoever owns it, the entries that go, and "(the default)" until they choose; Default forgets the choice.
+  `GET` and `PUT /api/vault/lending` answer a portal owner, and a member who owns a `claude` or `antigravity` entry.
+- **The default is on** (w10805). w8926 had it off for everyone, because the admin holds every project as owner and so a
+  project added later on another machine would get his tokens with no click; ben chose that on 2026-12-23. A person's choice
+  covers their own entries only.
+- What a cell gets (`lentFor`): each owner's enabled `claude` and `antigravity` entries by the table above, never one the hub was itself lent. A remote
+  cell (one on another machine) gets only entries whose machines grant is `*` or names that cell's `cell.machine` or one of its worker machines; a cell on
   the hub's VM holds them where the hub does. When the hub's own key is not loaded or one of the entries does not open,
   the hub sends that cell nothing (said once in its log), never a short list: a key problem on the hub must not take the
   tokens from every project's runs.
+- **Usage goes with the entries** (`PUT /internal/account-state`, w10805): names, emails, meters and limits, no secret, and only
+  of the entries that cell gets. When the hub cannot read its vault it cannot tell which those are, and sends no usage at all
+  (w10948; it sent every account's before).
 - The hub sends the list as `PUT /internal/claude` (`{entries: [{id, name, owner, email?, share, roles, machines, value}]}`)
   with the people and settings pushes (`CellProxy.pushCell`): at start, every 15 s when it changed, every ten minutes
   anyway, at once on a vault change or a switch. It keeps only a SHA-256 of what it sent and never logs the body. A cell
@@ -2107,20 +2316,20 @@ carrying one (a bundle is over its 4096 limit) and keeps what it had until it up
   one with no vault key 503: neither is ever sent a token. A failed push asks again with a probe.
 - **Archiving takes them back.** An archived project gets no pushes, so the admin's archive sends its cell an empty list
   first (`CellProxy.takeBackClaude`); if the cell does not answer, the hub logs it, and the entries are rotated on the hub.
-- **Only an entry's owner (or the admin) gives a Claude entry to someone else** (`PATCH /api/vault/<name>` with `owner`):
-  the owner now decides where it is lent, so a relabel by another Final Factory owner would move the token to their cells.
+- **Only an entry's owner (or the admin) changes its sharing** (section 2): a relabel, or a wider share, by another Final
+  Factory owner would move the token to other people's work and projects.
 - The cell checks the body (`checkLentBody`: at most 32 entries, each field typed and bounded) and makes its hub entries
   exactly that list (`syncFromHub`), under its file lock in one write, and writes nothing when nothing changed. Each entry
-  is checked as a typed add is (`valueProblem`, `checkGrant`, a value already held under another name), and its owner must
-  be an owner of the cell's project (the cell's own people, from `/internal/people`): an entry failing a check is refused
+  is checked as a typed add is (`valueProblem`, `checkGrant`, a value already held under another name), and the owner of a
+  `share: owner` entry must hold a role in the cell's project (the cell's own people, from `/internal/people`): an entry failing a check is refused
   and named in the answer and the cell's log, never its value.
 - On the cell such an entry carries `fromHub: {id, adopted?}` and shows "Lent by the main portal…" in place of Rotate,
   Change and Remove; the API refuses those with 409 (the next push would undo them anyway). `fffctl` on the cell's machine
   still can, as a repair; the next push sets the entry back.
 
 **The copies pasted into cells before** (BEAST, measured 2026-12-09: `ben-factory` held vault-ben-1 and vault-ben-github,
-`lens-factory` vault-ben-1 to 3 and vault-ben-github, `math-factory` ben-main-ultra; Wingman's vault was empty). Nothing changes
-in a cell until its owner switches lending on there. The first push after that **takes them over**, with nothing lost: an
+`lens-factory` vault-ben-1 to 3 and vault-ben-github, `math-factory` ben-main-ultra; Wingman's vault was empty). The
+first push to a cell **takes them over**, with nothing lost: an
 enabled local `claude` entry of the same owner with the same value, or with the same name when both carry the same account
 email, becomes the hub's entry (`adopted`), keeps its name, so a run, a cap or a pin naming it still works, and takes the
 hub's grant (and, for a name match, its value). Any other same-name entry (another owner's, one with no email to prove its
@@ -2129,9 +2338,9 @@ wants one name removes the pasted copy. A copy switched off in the cell is never
 never touched. When the owner stops lending (or removes the entry on the
 hub), an adopted entry goes with the rest: the owner took it back.
 
-**Checking a cell runs on a lent sign-in** (w8926, measured on Wingman, 2026-12-10). A throwaway member login does not test
-it: lent entries keep the hub's `share` (`owner` for vault-ben-1 and -3), so only their owner's orchestrator, or someone
-billed to the owner's pool, runs on them. Read the cell's own files on its machine instead, read-only and with no values:
+**Checking a cell runs on a lent sign-in** (w8926, measured on Wingman, 2026-12-10). Since w10805 a
+member login with no account and no pool setting tests it: its first message runs on a lent entry. To check without one,
+read the cell's own files on its machine, read-only and with no values:
 each orchestrator in its `data/state.json` names its `account` as `token:<12 hex>`, which is the `fingerprint` of the
 `data/vault.json` entry it ran on, and an entry from the hub carries `fromHub`. Then check that the `lastResultAt` of the
 owner's personal orchestrator and the dispatcher is after the cell's `w8926: the hub's Claude entries: added …` line, and that
@@ -2145,13 +2354,13 @@ disabled copies and tokens sent to cells that cannot take them were fixed as abo
 covers the method, path, time and nonce but not the body (true of every `/internal` call; the channel to a remote cell runs
 inside the tailnet's WireGuard), and `cell.machine` is a label the admin types.
 
-**Threat model.** A remote cell runs on another machine and is treated as untrusted: it is sent only what its owners chose to
-lend it and what their machines grants allow on its machine, and the hub takes nothing from it (the push is one way; the
+**Threat model.** A remote cell runs on another machine and is treated as untrusted: it is sent only what the table above
+gives it, less what an owner or the admin left out and what the machines grants keep off its machine, and the hub takes nothing from it (the push is one way; the
 cell's answer is names and counts, logged by the hub as counts). A cell compromised on its machine holds the tokens it was
 lent, as it held the pasted copies before: switching the project off, or rotating the entry on the hub, is the way back.
 
 **Final Factory cell vault key and `agy-ben` single-owner rule (w8946, H4).** When Final Factory moves into `/p/final-factory/`:
 
 - **No re-sealing (`--copy-vault-key`):** Vault AES-256-GCM AAD binds only to `ffvault1|id|kind` (`server/vault.ts`), not to file path or portal. `fff-cell create final-factory --copy-vault-key` copies `/etc/fff/vault.key` to `/etc/fff/cells/final-factory/vault.key` (`0600 root:root`), so `server/h4FinalFactoryCell.ts` splits `vault.json` entries byte-for-byte without unsealing any secret.
-- **Plain Claude copies:** Migrated Claude tokens stay plain entries (no `fromHub`, `claude-lending.json` untouched). `Vault.syncFromHub` only manages `fromHub` entries, so lending stays off unless an owner turns it on later (at which point fingerprint adoption takes over cleanly).
-- **`agy-ben` single owner:** `server/agyAccounts.ts` runs `agy usage` and rotates Google's refresh token when `!entry.fromHub`, so two plain copies would race each other. `h4FinalFactoryCell.ts` places `agy-ben` in one vault only (`--agy-owner hub|final-factory`, default `hub`; lending can still share it to cells with `fromHub` if enabled later).
+- **Plain Claude copies:** Migrated Claude tokens stay plain entries (no `fromHub`, `claude-lending.json` untouched). `Vault.syncFromHub` only manages `fromHub` entries; lending is on by default (w10805), so the hub's first push takes over a copy with the same fingerprint.
+- **`agy-ben` single owner:** `server/agyAccounts.ts` runs `agy usage` and rotates Google's refresh token when `!entry.fromHub`, so two plain copies would race each other. `h4FinalFactoryCell.ts` places `agy-ben` in one vault only (`--agy-owner hub|final-factory`, default `hub`; lending shares it to cells with `fromHub`).

@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { helperBatch, labelHelper, labelTreeSync, type IcaclsSync, type LabelBatch } from '../server/transcriptLabels.ts';
+import { helperBatch, helperWalk, labelHelper, labelTreeSync, type IcaclsSync, type LabelBatch } from '../server/transcriptLabels.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
 const skip = process.platform !== 'win32' && 'integrity labels are a Windows thing';
@@ -234,5 +234,57 @@ test('w8730: a helper that stops part way through a walk to Low still has every 
     assert.deepEqual(found, [path.join(tree, 'a', 'b', 'link')], `${k} labels set before the failure`);
     assert.equal(n, 1);
     assert.match(icacls([tree]).out, /Low Mandatory Level/, 'icacls finished the walk');
+  }
+});
+
+test('w9562: helperWalk (W command) walks a tree top-down in ONE process with identical labels and skips junctions', { skip }, (t) => {
+  const base = tmpDir('w9562-walk-', t);
+  const a = path.join(base, 'icacls');
+  const b = path.join(base, 'walk');
+  for (const r of [a, b]) {
+    fs.mkdirSync(r);
+    assert.match(ask([`S\t(OI)(CI)untrusted\t${r}`])[0], /^0\t/);
+    fill(r, true);
+  }
+  const icaclsFound: string[] = [];
+  const icaclsCalls = classic(a, { level: 'medium', to: 'low' });
+  labelTreeSync(a, 'medium', (args) => icacls(args.map((x, i) => (i === 2 ? turned(x, 'low') : x))), undefined, icaclsFound, undefined, { oneCall: true });
+  const walkFound: string[] = [];
+  const walk = helperWalk(helper(), (l) => assert.fail(l));
+  let launches = 0;
+  const n = labelTreeSync(b, 'medium', () => assert.fail('helperWalk must not fall back to icacls'), undefined, walkFound, undefined, {
+    oneCall: true,
+    walk: (root, _level, found, odd) => {
+      launches++;
+      return walk(root, 'low', found, odd);
+    },
+  });
+  assert.equal(launches, 1, 'entire top-down walk ran in 1 helper process');
+  assert.ok(icaclsCalls > 1);
+  assert.equal(n, 1);
+  assert.deepEqual(walkFound, [path.join(b, 'cache', 'b', 'link')]);
+  assert.deepEqual(labels(b).map((l) => l.replace(b, a)), labels(a), 'W walk leaves identical labels to icacls');
+  assert.deepEqual(labels(`${b}-out`).map((l) => l.replace(`${b}-out`, `${a}-out`)), labels(`${a}-out`), 'junction target untouched');
+});
+
+test('w9562: helper grants current user Full via WRITE_DAC when WRITE_OWNER is denied (BEAST Modify-only root)', { skip }, (t) => {
+  const base = tmpDir('w9562-dacl-', t);
+  const dir = path.join(base, 'mod-only');
+  const sub = path.join(dir, 'sub');
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(sub, 'a.txt'), 'x');
+  // Strip inherited Full Control and grant only Modify (M) to Authenticated Users (S-1-5-11), matching BEAST F:\ffw (w5402).
+  // Without GrantSelfFull, CreateFileW(WRITE_OWNER) returns ERROR_ACCESS_DENIED (5).
+  const g = icacls([dir, '/inheritance:r', '/grant', '*S-1-5-11:(OI)(CI)M']);
+  assert.equal(g.code, 0, `setup Modify-only ACL: ${g.out}`);
+  try {
+    const out = ask([`S\t(OI)(CI)untrusted\t${sub}`, `S\t(OI)(CI)untrusted\t${dir}`]);
+    assert.equal(out.length, 2, out.join('\n'));
+    assert.match(out[0], /^0\t/, `sub labelled without icacls fallback: ${out[0]}`);
+    assert.match(out[1], /^0\t/, `dir labelled without icacls fallback: ${out[1]}`);
+    assert.match(ask([`G\t${dir}`])[0], /^0\tS:.*\(ML;OICI;NW;;;S-1-16-0\)/);
+  } finally {
+    // Restore inheritance so cleanup removes the temp folder cleanly.
+    icacls([dir, '/inheritance:e']);
   }
 });

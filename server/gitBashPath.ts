@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Borrowers } from './borrowers.ts';
 import { sizeOf } from './cleanup.ts';
+import { removeTree } from './proc.ts';
+import { workersReach } from './safeGit.ts';
 
 /**
  * w3700 (lothsahn, 2026-11-08: "There's also a v:/v/ffw folder that looks like workers used the wrong path. Please have it
@@ -70,7 +73,7 @@ export interface StraySweep {
  * folder: `ffa-<id>` folders whose worker `closed(id)` says is stopped with every request closed; anything else in it stays and
  * is listed. Then the chain's folders are removed while empty, up to the drive's first folder (rmdir, never recursive).
  */
-export async function sweepGitBashStray(stray: string, top: string, closed: (sid: string) => boolean, dryRun = false): Promise<StraySweep> {
+export async function sweepGitBashStray(stray: string, top: string, closed: (sid: string) => boolean, dryRun = false, borrowers?: Pick<Borrowers, 'of'>): Promise<StraySweep> {
   const out: StraySweep = { removed: [], kept: [], emptied: [] };
   let names: string[];
   try {
@@ -89,10 +92,16 @@ export async function sweepGitBashStray(stray: string, top: string, closed: (sid
       out.kept.push({ path: p, why: `worker ${sid} is on a request that has not closed, or still runs` });
       continue;
     }
+    const lent = await borrowers?.of(p);
+    if (lent) {
+      out.kept.push({ path: p, why: lent.why });
+      continue;
+    }
     const bytes = await sizeOf(p).catch(() => 0);
     if (!dryRun) {
       try {
-        await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
+        if (workersReach(p)) await removeTree(p);
+        else await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
       } catch (e) {
         out.kept.push({ path: p, why: `could not be removed (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` });
         continue;

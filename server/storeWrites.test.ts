@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
+import { checkLane } from './checkLane.ts';
+import { scrubAtStart } from './scrubSecrets.ts';
+import { Store } from './store.ts';
+import { fileWrites } from './writeLane.ts';
+
+// w11167: the transcript's readers while its lines are on their way to the disk. This file's process writes on the thread.
+fileWrites.offLoop();
+
+function store(t: TestContext) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-store-writes-'));
+  t.after(async () => {
+    await fileWrites.idle();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const s = new Store(dir);
+  const f = path.join(dir, 'transcripts', 's1.jsonl');
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  return { s, f };
+}
+const line = (seq: number, kind = 'system') => `${JSON.stringify({ seq, t: 'x', kind, text: `line ${seq}` })}\n`;
+const lines = (n: number, kind?: string) => Array.from({ length: n }, (_, i) => line(i + 1, kind)).join('');
+
+test('w11167: a change of a line that meets the thread bringing a compressed transcript back keeps the lines before it', async (t) => {
+  const { s, f } = store(t);
+  fs.writeFileSync(`${f}.gz`, zlib.gzipSync(lines(50)));
+  const read = fs.readFileSync;
+  t.after(() => (fs.readFileSync = read));
+  // The thread is done between this reader's look at the plain file and its look at the .gz.
+  let raced = false;
+  fs.readFileSync = ((p: string, ...o: []) => {
+    if (p === `${f}.gz` && !raced) {
+      raced = true;
+      fs.writeFileSync(f, lines(50));
+      fs.rmSync(p);
+    }
+    return read(p, ...o);
+  }) as typeof fs.readFileSync;
+  void fileWrites.appendLines(f, line(51));
+  s.amend('s1', 51, { text: 'changed' });
+  fs.readFileSync = read;
+  await fileWrites.idle();
+  const all = s.readTranscript('s1');
+  assert.ok(raced);
+  assert.equal(all.length, 51);
+  assert.equal((all[50] as { text?: string }).text, 'changed');
+});
+
+test('w11167: a change is not written over a transcript that could not be read; it waits for the line and is made then', async (t) => {
+  const { s, f } = store(t);
+  fs.writeFileSync(f, lines(3));
+  const read = fs.readFileSync;
+  t.after(() => (fs.readFileSync = read));
+  fs.readFileSync = ((p: string, ...o: []) => {
+    if (p === f) throw Object.assign(new Error('gone just now'), { code: 'ENOENT' });
+    return read(p, ...o);
+  }) as typeof fs.readFileSync;
+  void fileWrites.appendLines(f, line(4));
+  s.amend('s1', 4, { text: 'changed' });
+  fs.readFileSync = read;
+  await fileWrites.idle();
+  await new Promise((r) => setImmediate(r));
+  await fileWrites.idle();
+  assert.deepEqual(s.readTranscript('s1').map((e) => (e as { text?: string }).text), ['line 1', 'line 2', 'line 3', 'changed']);
+});
+
+test('w11167: results are counted with those on their way, each once, and a removed transcript stays removed', async (t) => {
+  const { s, f } = store(t);
+  fs.writeFileSync(f, lines(5, 'result'));
+  void fileWrites.appendLines(f, line(6, 'result'));
+  void fileWrites.appendLines(f, line(7, 'result'));
+  assert.equal(s.countResults('s1'), 7);
+  assert.equal(s.countResults('s1', 2), 2);
+  // the thread has written the first of them, and its answer has not arrived
+  fs.appendFileSync(f, '');
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+  assert.equal(s.countResults('s1'), 7);
+  s.deleteTranscript('s1');
+  assert.ok(!s.hasTranscript('s1'));
+  assert.deepEqual(s.readTranscript('s1'), []);
+  await fileWrites.idle();
+  assert.ok(!fs.existsSync(f));
+});
+
+test('w11167: the scrub of a transcript is not undone by a change of it that waits for a disk that hangs', { timeout: 120_000 }, async (t) => {
+  const { s, f } = store(t);
+  const data = path.dirname(path.dirname(f));
+  const stall = path.join(data, 'stall');
+  const thread = path.join(data, 'thread.mjs');
+  const here = (n: string) => JSON.stringify(pathToFileURL(path.join(import.meta.dirname, n)).href);
+  fs.writeFileSync(thread, `
+import fs from 'node:fs';
+const { FILE_WRITES } = await import(${here('fileWriteOps.ts')});
+const { serveChecks } = await import(${here('checkLane.ts')});
+const cell = new Int32Array(new SharedArrayBuffer(4));
+serveChecks(Object.fromEntries(Object.entries(FILE_WRITES).map(([op, run]) => [op, (...a) => {
+  while (fs.existsSync(${JSON.stringify(stall)})) Atomics.wait(cell, 0, 0, 5);
+  return run(...a);
+}])));
+`);
+  await fileWrites.idle();
+  const held = fileWrites as unknown as { lane: ReturnType<typeof checkLane> };
+  const real = held.lane;
+  const slow = (held.lane = checkLane(pathToFileURL(thread), 'the test write thread', 'w11167') as never) as typeof real;
+  t.after(async () => {
+    fs.rmSync(stall, { force: true });
+    await fileWrites.idle();
+    held.lane = real;
+    await slow.stopForTests();
+  });
+  const secret = `ghp_${'Ab3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA1bC2'}`;
+  fs.writeFileSync(f, `${JSON.stringify({ seq: 1, t: 'x', kind: 'user', text: secret })}\n${line(2)}`);
+  fs.writeFileSync(stall, '');
+  void fileWrites.write(path.join(data, 'other.json'), '{}');
+  s.amend('s1', 2, { text: 'changed' });
+  assert.ok(!fileWrites.writing(f) && fileWrites.pending(f)?.whole?.includes(secret), 'the change waits, the secret in it');
+  const scrub = scrubAtStart(data, () => {}, { force: true });
+  setTimeout(() => fs.rmSync(stall, { force: true }), 6000); // the scrub's thread has had time to ask for its swap
+  await scrub;
+  await fileWrites.idle();
+  const now = fs.readFileSync(f, 'utf8');
+  assert.ok(now.includes('changed') && !now.includes(secret));
+});

@@ -12,6 +12,7 @@ import {
   insertTranscript,
   isEmptyTranscript,
   level,
+  resolveDictationText,
   wavSeconds,
   type VocabularySource,
 } from '../shared/voice.ts';
@@ -115,6 +116,15 @@ test('insertTranscript: spaces where needed, replaces the selection, caret after
 test('isEmptyTranscript: Whisper markers for silence count as nothing, words do not', () => {
   for (const t of ['', '  ', '[BLANK_AUDIO]', '(silence)', '[ Silence ]', '...']) assert.ok(isEmptyTranscript(t), t);
   for (const t of ['Thank you.', 'you', 'Start spec 068.']) assert.ok(!isEmptyTranscript(t), t);
+});
+
+test('resolveDictationText: keeps final when present, falls back to live when final is empty/blank', () => {
+  assert.equal(resolveDictationText('  Final answer. ', 'live words'), 'Final answer.');
+  assert.equal(resolveDictationText('', '  live words  '), 'live words');
+  assert.equal(resolveDictationText('[BLANK_AUDIO]', 'spoken before pause'), 'spoken before pause');
+  assert.equal(resolveDictationText('(silence)', 'spoken before pause'), 'spoken before pause');
+  assert.equal(resolveDictationText('', '[BLANK_AUDIO]'), '');
+  assert.equal(resolveDictationText('...', '  '), '');
 });
 
 // ---- the service, without a real install

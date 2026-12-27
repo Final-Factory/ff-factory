@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { gitExecFile } from './safeGit.ts';
+import { AFTER_BORROWERS, borrowersFirst, type Borrowers } from './borrowers.ts';
 import { guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
-import { hasLocalWork, neverDelete, norm, removeRenamed, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun } from './cleanup.ts';
+import { hasLocalWork, neverDelete, norm, removeRenamed, touchedSince, within, worktreeWork, type CleanupGuard, type CleanupItem, type CleanupRun } from './cleanup.ts';
 
 /**
  * FF Factory's own leftovers (w626, docs/self-recovery.md "FF Factory's own leftovers"): what its agents, scripts and
@@ -29,6 +30,8 @@ import { hasLocalWork, neverDelete, norm, removeRenamed, touchedSince, within, t
 export const OWN_LEFTOVER_DEFAULTS = {
   /** A slot goes once nothing in it changed for this long (a fill or a running player's lease refresh touches it). */
   slotUntouchedHours: 24,
+  /** w9569: on a low/asked pass (when running processes are checked), an unleased idle slot goes after this settle time. */
+  slotLowUntouchedMinutes: 15,
   /** player_slots.py's DEFAULT_MAX_AGE_H: an older lease no longer holds its slot. */
   leaseMaxAgeHours: 12,
   /** A worktree goes once unused (its git state, top-level entries, Library, Temp, Logs) for this long. */
@@ -121,6 +124,17 @@ export function mentionsKnown(expanded: string, p: string, realP: string): boole
   return named(expanded, p, realP);
 }
 
+/**
+ * The first command line that names `p`, off the event loop (w10397): `p` is resolved once, not once per process as
+ * mentions() does. On LothDesktop (2026-12-23, its disk at 100%) the daemon stood still 25.7 s, almost all in realpath.
+ */
+export async function procNaming(cmds: readonly string[], p: string): Promise<string | undefined> {
+  if (!cmds.length) return undefined;
+  const realP = await realAsync(p);
+  for (const c of cmds) if (named(await expandShortNamesAsync(c), p, realP)) return c;
+  return undefined;
+}
+
 function named(expanded: string, p: string, realP: string): boolean {
   const c = expanded.replace(/\\/g, '/').toLowerCase();
   for (const n of new Set([norm(p), norm(realP)])) {
@@ -182,10 +196,30 @@ export function playerSlotRoots(o: { platform: string; home: string; workerRoot?
   });
 }
 
-/** The slots in `roots` that nobody holds and nothing touched for a day, and leftovers of a removal that failed. */
-export async function planPlayerSlots(o: { roots: string[]; guard: CleanupGuard; host: string; alive: (pid: number) => boolean; now?: number; untouchedHours?: number; leaseMaxAgeHours?: number }): Promise<OwnLeftoverPlan> {
+/** The player slot of a light folder's worker (`agent3-0`). */
+export const AGENT_SLOT = /^agent\d{1,3}-\d+$/i;
+
+/** The slots in `roots` that nobody holds and nothing touched for the untouched window, and leftovers of a removal that failed. */
+export async function planPlayerSlots(o: {
+  roots: string[];
+  guard: CleanupGuard;
+  host: string;
+  alive: (pid: number) => boolean;
+  now?: number;
+  untouchedHours?: number;
+  lowUntouchedMinutes?: number;
+  leaseMaxAgeHours?: number;
+  /** w9569: when true (low/asked pass) and `procs` is provided, use `lowUntouchedMinutes` (15 min) instead of 24 h. */
+  low?: boolean;
+  procs?: string[];
+  /** w11175: a light folder's slots too (`agentN-P`): 'on' by the same rule, 'warn' (listed), or not looked at. */
+  agentSlots?: 'off' | 'warn' | 'on';
+}): Promise<OwnLeftoverPlan> {
   const now = o.now ?? Date.now();
   const untouched = o.untouchedHours ?? OWN_LEFTOVER_DEFAULTS.slotUntouchedHours;
+  const lowMinutes = o.lowUntouchedMinutes ?? OWN_LEFTOVER_DEFAULTS.slotLowUntouchedMinutes;
+  const useLow = !!o.low && !!o.procs;
+  const cut = useLow ? now - lowMinutes * 60_000 : now - untouched * HOUR;
   const maxAgeHours = o.leaseMaxAgeHours ?? OWN_LEFTOVER_DEFAULTS.leaseMaxAgeHours;
   const plan: OwnLeftoverPlan = { items: [], listed: [] };
   for (const root of o.roots) {
@@ -195,7 +229,8 @@ export async function planPlayerSlots(o: { roots: string[]; guard: CleanupGuard;
         if (!neverDelete(p, o.guard)) plan.items.push({ path: p, rule: 'leftover', why: 'left over from an interrupted removal' });
         continue;
       }
-      if (!e.isDirectory() || !/^slot[\w-]*$/i.test(e.name)) continue;
+      const agents = AGENT_SLOT.test(e.name);
+      if (!e.isDirectory() || !(agents ? (o.agentSlots ?? 'off') !== 'off' : /^slot[\w-]*$/i.test(e.name))) continue;
       const inside = (await children(p)).map((c) => c.name);
       // Only a slot that holds something to free: its player copy or trash of an earlier fill.
       if (!inside.some((n) => n === 'player' || n.startsWith('trash-'))) continue;
@@ -209,13 +244,24 @@ export async function planPlayerSlots(o: { roots: string[]; guard: CleanupGuard;
         }
       }
       if (leases.some((l) => leaseLive(l, { host: o.host, now, maxAgeHours, alive: o.alive }))) continue;
+      // w9569: respect an active slot fill (slot.json "filling", matching judgePlayerSlot) and any process naming the slot.
+      try {
+        const marker = JSON.parse(await fs.promises.readFile(path.join(p, 'slot.json'), 'utf8')) as { state?: string; filled?: number };
+        if (marker?.state === 'filling' && now - Number(marker.filled) * 1000 < maxAgeHours * HOUR) continue;
+      } catch {
+        // no slot.json or unreadable
+      }
+      if (o.procs && (await procNaming(o.procs, p)) !== undefined) continue;
       const no = neverDelete(p, o.guard);
       if (no) {
         plan.listed.push({ path: p, why: `a player slot nobody holds, kept: ${no}` });
         continue;
       }
-      if (await touchedSince(p, now - untouched * HOUR)) continue;
-      plan.items.push({ path: p, rule: 'player-slot', why: `a player slot nobody holds (no live lease), untouched for ${untouched} h; the next launch fills it again` });
+      if (await touchedSince(p, cut)) continue;
+      const ageWhy = useLow ? `${lowMinutes} min (the disk is low)` : `${untouched} h`;
+      const why = `a player slot nobody holds (no live lease), untouched for ${ageWhy}; the next launch fills it again`;
+      if (agents && o.agentSlots === 'warn') plan.listed.push({ path: p, why: `warn-only (smallLeavingsMode warn, w11175): would take ${why}` });
+      else plan.items.push({ path: p, rule: 'player-slot', why });
     }
   }
   return plan;
@@ -324,6 +370,14 @@ export async function planWorktrees(o: {
   const localWork = o.localWork ?? ((d: string) => hasLocalWork(d, 180_000));
   const plan: OwnLeftoverPlan & { prune: string[] } = { items: [], listed: [], prune: [] };
   const seen = new Set<string>();
+  // Real paths off the event loop, each worked out once per plan (w10397).
+  const reals = new Map<string, Promise<string>>();
+  const realOf = (p: string): Promise<string> => {
+    let hit = reals.get(p);
+    if (!hit) reals.set(p, (hit = realAsync(p)));
+    return hit;
+  };
+  const allReal = (ps: readonly string[]) => Promise.all(ps.map(realOf));
   for (const clone of o.clones) {
     if (seen.has(norm(clone)) || !fs.existsSync(clone)) continue;
     seen.add(norm(clone));
@@ -339,19 +393,19 @@ export async function planWorktrees(o: {
       if (w.bare || w.prunable || w.locked || !fs.existsSync(p)) continue;
       // Git writes long paths; the pool's, a config's or os.tmpdir() may be another form of the same folder (an 8.3
       // short name on Windows, a symlink on a Mac): every comparison is between real paths.
-      const rp = real(p);
+      const rp = await realOf(p);
       if (seen.has(norm(rp))) continue;
       seen.add(norm(rp));
-      if (o.sandboxes.some((s) => within(real(s), rp))) continue; // a sandbox, or a folder holding one
-      if (o.busy.some((b) => within(rp, real(b)))) continue; // inside a sandbox an agent works in now
-      if (o.procs?.some((c) => mentions(c, p) || mentions(c, rp))) continue; // a process runs from it (an editor)
+      if ((await allReal(o.sandboxes)).some((s) => within(s, rp))) continue; // a sandbox, or a folder holding one
+      if ((await allReal(o.busy)).some((b) => within(rp, b))) continue; // inside a sandbox an agent works in now
+      if (o.procs && (await procNaming(o.procs, p)) !== undefined) continue; // a process runs from it (an editor)
       // Inside the clone or the sandbox root only a Claude Code worktree (<x>/.claude/worktrees/<name>) is taken: a
       // sandbox the pool does not list (being made, forgotten) is never mistaken for a leftover.
-      const relaxed = o.relax.filter((r) => r && within(rp, real(r)));
+      const relaxed = (await allReal(o.relax.filter(Boolean))).filter((r) => within(rp, r));
       if (relaxed.length && !CLAUDE_WORKTREE.test(norm(rp))) continue;
       // The guard in real paths too; the kept clone or sandbox root holding it no longer covers it (the shape rule above did).
-      const guard = { home: real(o.guard.home), inUse: o.guard.inUse.filter(Boolean).map(real), keep: o.guard.keep.filter(Boolean).map(real).filter((k) => !relaxed.some((r) => norm(real(r)) === norm(k))) };
-      const no = neverDelete(rp, guard, { claudeWorktrees: true });
+      const guard = { home: await realOf(o.guard.home), inUse: await allReal(o.guard.inUse.filter(Boolean)), keep: (await allReal(o.guard.keep.filter(Boolean))).filter((k) => !relaxed.some((r) => norm(r) === norm(k))) };
+      const no = neverDelete(rp, guard, { claudeWorktrees: true }) ?? workerWhy(p, rp, o.guard);
       if (no) {
         plan.listed.push({ path: p, why: `a worktree of ${clone}, kept: ${no}` });
         continue;
@@ -441,7 +495,7 @@ export async function planUnityEditors(o: { editorDirs: string[]; keep: Set<stri
       }
       if (!e.isDirectory() || !UNITY_VERSION.test(e.name) || o.keep.has(e.name)) continue;
       if (!fs.existsSync(path.join(p, 'Editor', 'Unity.exe')) && !fs.existsSync(path.join(p, 'Unity.app'))) continue;
-      const no = editorBlocked(p, o.guard, o.procs);
+      const no = await editorBlocked(p, o.guard, o.procs);
       if (no) {
         plan.listed.push({ path: p, why: `Unity ${e.name}, which nothing here needs, kept: ${no}` });
         continue;
@@ -453,8 +507,8 @@ export async function planUnityEditors(o: { editorDirs: string[]; keep: Set<stri
 }
 
 /** Why an editor folder must stay: a process runs from it, or it holds something kept or in use (the machine's unity_path). */
-export function editorBlocked(p: string, g: CleanupGuard, procs: string[]): string | undefined {
-  if (procs.some((c) => mentions(c, p))) return 'a process runs from it';
+export async function editorBlocked(p: string, g: CleanupGuard, procs: string[]): Promise<string | undefined> {
+  if ((await procNaming(procs, p)) !== undefined) return 'a process runs from it';
   for (const k of [...g.keep, ...g.inUse]) if (k && within(k, p)) return `holds ${k}`;
   if (norm(p).split('/').filter(Boolean).length < 3) return 'too close to a drive root';
   return undefined;
@@ -479,6 +533,13 @@ export interface OwnLeftoverInputs {
   clones: string[];
   /** Every sandbox's folder: never a leftover. */
   sandboxes: string[];
+  /**
+   * w11576: folders whose every direct subfolder's Unity version is needed: the sandbox roots, where another daemon of this
+   * computer may have made a sandbox this one does not list.
+   */
+  versionRoots?: string[];
+  /** w11576: why another daemon's sandboxes here are not all known: no editor is judged unused then. */
+  sandboxesUnknown?: string;
   /** Sandboxes an agent works in now: no worktree inside one is touched. */
   busy: string[];
   /** Kept folders a worktree may lie in (planWorktrees). */
@@ -490,18 +551,42 @@ export interface OwnLeftoverInputs {
   now?: number;
   git?: GitRunner;
   localWork?: (dir: string) => Promise<boolean>;
+  /** w9569: low/asked pass: empty idle player slots after slotLowUntouchedMinutes (15 min) once no process uses them. */
+  low?: boolean;
+  /** w11175: daemon.json smallLeavingsMode, for the slots of light folders. */
+  agentSlots?: 'off' | 'warn' | 'on';
+  /** w9569: hourly non-low pass: only check idle player slots (skipping worktree/editor walks). */
+  slotsOnly?: boolean;
+}
+
+/** The Unity versions of every sandbox here, listed or only on disk (w11576), and of the clones; undefined when a sandbox root could not be read. */
+export async function sandboxVersions(i: Pick<OwnLeftoverInputs, 'sandboxes' | 'versionRoots' | 'clones' | 'git'>): Promise<Set<string> | undefined> {
+  const found: string[] = [];
+  for (const r of i.versionRoots ?? []) {
+    try {
+      for (const name of await fs.promises.readdir(r)) found.push(path.join(r, name));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
+    }
+  }
+  return unityVersionsInUse({ projects: [...new Set([...i.sandboxes, ...found])], clones: i.clones, recentRoots: [], git: i.git });
 }
 
 /** Everything this module would remove now, and what it saw and kept. Reads only. */
 export async function planOwnLeftovers(i: OwnLeftoverInputs): Promise<OwnLeftoverPlan & { prune: string[] }> {
-  const slots = await planPlayerSlots({ roots: i.slotRoots, guard: i.guard, host: i.host, alive: i.alive, now: i.now });
-  if (!i.procs) return { ...slots, prune: [] };
+  const slots = await planPlayerSlots({ roots: i.slotRoots, guard: i.guard, host: i.host, alive: i.alive, now: i.now, low: i.low, procs: i.procs, agentSlots: i.agentSlots });
+  if (i.slotsOnly || !i.procs) return { ...slots, prune: [] };
   const trees = await planWorktrees({ clones: i.clones, sandboxes: i.sandboxes, busy: i.busy, relax: i.relax, guard: i.guard, procs: i.procs, now: i.now, git: i.git, localWork: i.localWork });
   const walk = { late: false };
   const keep = i.homeOffLimits ? new Set<string>() : await unityVersionsInUse({ projects: i.sandboxes, clones: i.clones, recentRoots: [i.home], now: i.now, git: i.git, walk });
   // An empty keep set plans nothing (planUnityEditors): with the home folder off limits no editor goes. w8616: nor when a
   // folder of the home walk went unread for want of time: a person's project in it would not be in `keep`.
-  const editors = walk.late
+  const inSandboxes = i.homeOffLimits || i.sandboxesUnknown ? undefined : await sandboxVersions(i);
+  for (const v of inSandboxes ?? []) keep.add(v);
+  const unknown = i.sandboxesUnknown ?? (inSandboxes ? undefined : 'a sandbox folder could not be read');
+  const editors = unknown && !i.homeOffLimits
+    ? { items: [], listed: i.editorDirs.length ? [{ path: i.editorDirs[0], why: `Unity editors: none planned, ${unknown}, so what its sandboxes use is not known (w11576)` }] : [] }
+    : walk.late
     ? { items: [], listed: [{ path: i.home, why: 'Unity editors: none planned, a folder of the home folder did not answer in time, so what its projects use is not known (w8616)' }] }
     : await planUnityEditors({ editorDirs: i.homeOffLimits ? [] : i.editorDirs, keep, procs: i.procs, guard: i.guard });
   return {
@@ -515,36 +600,66 @@ export async function planOwnLeftovers(i: OwnLeftoverInputs): Promise<OwnLeftove
  * Remove a plan's items, each checked again first (`recheck`: the guard, a process started, the folder used since),
  * renamed, then deleted, as the regular clean-up does. Then each clone whose worktree went prunes its record.
  */
-export async function runOwnLeftovers(plan: OwnLeftoverPlan & { prune?: string[] }, recheck: (it: OwnLeftoverItem) => Promise<string | undefined>, git: GitRunner = runGit): Promise<CleanupRun> {
+export async function runOwnLeftovers(plan: OwnLeftoverPlan & { prune?: string[] }, recheck: (it: OwnLeftoverItem) => Promise<string | undefined>, git: GitRunner = runGit, borrowers?: Borrowers): Promise<CleanupRun> {
   const out: CleanupRun = { removed: [], failed: [], bytes: 0 };
   const prune = new Set(plan.prune ?? []);
-  for (const it of plan.items) {
+  await borrowersFirst(plan.items, borrowers, async (it, borrowed) => {
     const no = await recheck(it);
     if (no) {
       out.failed.push({ path: it.path, why: `refused: ${no}` });
-      continue;
+      return;
+    }
+    const kept = it.rule === 'leftover' ? undefined : await borrowed();
+    if (kept === AFTER_BORROWERS) return;
+    if (kept) {
+      out.failed.push({ path: it.path, why: `kept: ${kept}` });
+      return;
     }
     if ((await removeRenamed(it, out)) && it.clone) prune.add(it.clone);
+  });
+  for (const c of prune) {
+    // The record of a lost worktree can be all that names its commits: git drops them some time after the prune (w11008).
+    // git leaves the record of a worktree that is still there alone.
+    if (await worktreeWork(c, (...a) => git(c, a), 15_000, undefined, true).catch(() => 'unknown')) continue;
+    await git(c, ['worktree', 'prune']).catch(() => undefined);
   }
-  for (const c of prune) await git(c, ['worktree', 'prune']).catch(() => undefined);
   return out;
 }
 
+/** w11545: why a worktree in a worker's temp folder or sandbox stays for that worker: unknown to the portal, or stopped with a request that waits for it. */
+function workerWhy(p: string, rp: string, g: CleanupGuard): string | undefined {
+  const { resumable, workerTemps, keptSandboxes } = g;
+  const own: CleanupGuard = { home: g.home, keep: [], inUse: [], ...(resumable ? { resumable } : {}), ...(workerTemps ? { workerTemps } : {}), ...(keptSandboxes ? { keptSandboxes } : {}) };
+  return neverDelete(p, own, { claudeWorktrees: true }) ?? neverDelete(rp, own, { claudeWorktrees: true });
+}
+
 /** The recheck the daemon uses: an item's own rule again, right before it goes. */
-export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' | 'alive'> & { procs: () => Promise<string[]>; clock?: () => number }) {
+export function ownRecheck(i: Pick<OwnLeftoverInputs, 'guard' | 'busy' | 'host' | 'alive' | 'low' | 'agentSlots' | 'sandboxesUnknown'> & { versions?: () => Promise<Set<string> | undefined>; procs: () => Promise<string[]>; clock?: () => number }) {
   return async (it: OwnLeftoverItem): Promise<string | undefined> => {
     const now = i.clock?.() ?? Date.now();
     if (it.rule === 'leftover') return undefined;
     if (it.rule === 'player-slot') {
-      const again = await planPlayerSlots({ roots: [path.dirname(it.path)], guard: i.guard, host: i.host, alive: i.alive, now });
+      const procs = await i.procs().catch(() => undefined);
+      const again = await planPlayerSlots({ roots: [path.dirname(it.path)], guard: i.guard, host: i.host, alive: i.alive, now, low: i.low, procs, agentSlots: i.agentSlots });
       return again.items.some((x) => norm(x.path) === norm(it.path)) ? undefined : 'held or used since it was planned';
     }
     const procs = await i.procs().catch(() => undefined);
     if (!procs) return 'the process list could not be read';
-    if (it.rule === 'unity-editor') return editorBlocked(it.path, i.guard, procs);
+    if (it.rule === 'unity-editor') {
+      if (i.sandboxesUnknown) return i.sandboxesUnknown;
+      if (i.versions) {
+        const used = await i.versions();
+        if (!used) return 'a sandbox folder could not be read';
+        if (used.has(path.basename(it.path))) return 'a sandbox uses it now';
+      }
+      return editorBlocked(it.path, i.guard, procs);
+    }
     // old-worktree
-    if (i.busy.some((b) => within(real(it.path), real(b)))) return 'an agent works in its sandbox now';
-    if (procs.some((c) => mentions(c, it.path) || mentions(c, real(it.path)))) return 'a process runs from it';
+    const rp = await realAsync(it.path);
+    if ((await Promise.all(i.busy.map(realAsync))).some((b) => within(rp, b))) return 'an agent works in its sandbox now';
+    if ((await procNaming(procs, it.path)) !== undefined) return 'a process runs from it';
+    const worker = workerWhy(it.path, rp, i.guard);
+    if (worker) return worker;
     if (now - (await worktreeLastUsed(it.path)) < OWN_LEFTOVER_DEFAULTS.worktreeUnusedDays * DAY) return 'used since it was planned';
     return undefined;
   };

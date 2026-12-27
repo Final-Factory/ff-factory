@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { makeSessionGit, probeSessionTmp, realSessionGitFs, removeSessionGit, sessionGitBash, sessionGitDir, sweepSessionGits } from './sessionGit.ts';
+import { tmpDir } from './testTmp.ts';
+import { START_RENAME, heldPartLine, makeSessionGit, probeSessionTmp, realSessionGitFs, removeSessionGit, sessionGitBash, sessionGitDir, sweepSessionGits } from './sessionGit.ts';
 
 const win = process.platform === 'win32';
 /** The Git this session's Bash comes from (testEnv keeps CLAUDE_CODE_GIT_BASH_PATH): <git>\bin\bash.exe. */
@@ -219,6 +220,25 @@ test('w8269 review: a marker or a link planted in the shared Git is not carried 
  * The bug itself, live (Windows with the worker root's agent Git, as on LothDesktop): two sessions' Gits, each started with
  * its own TEMP, map /tmp to their own folders, while the shared Git maps both to one.
  */
+test("w11616: warn mode's cygpath is started by the Low node, with nothing of the daemon's environment", { skip: win && 'its stand-in node is a shell script; the live test below starts a real one' }, (t) => {
+  const dir = tmpDir('w11616-', t);
+  const seen = path.join(dir, 'seen.json');
+  const node = path.join(dir, 'low');
+  fs.writeFileSync(node, `#!/bin/sh\n${JSON.stringify(process.execPath)} -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({ env: process.env, argv: process.argv.slice(2) }))' -- '${seen}' "$@"\necho /its/temp/\n`, { mode: 0o755 });
+  const kept = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = 'secret';
+  try {
+    assert.ok(probeSessionTmp(path.join(dir, 'git'), '/its/temp', node));
+  } finally {
+    if (kept === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = kept;
+  }
+  const { env, argv } = JSON.parse(fs.readFileSync(seen, 'utf8')) as { env: NodeJS.ProcessEnv; argv: string[] };
+  assert.equal(env.GH_TOKEN, undefined);
+  assert.equal(env.TEMP, '/its/temp');
+  assert.deepEqual(argv.slice(-3), [path.join(dir, 'git', 'usr', 'bin', 'cygpath.exe'), '-w', '/tmp']);
+});
+
 test('two session Gits give two sessions two /tmp folders (Windows, live)', { skip: !win || !liveGit() ? 'needs Windows and Git Bash (CLAUDE_CODE_GIT_BASH_PATH)' : false }, (t) => {
   const git = liveGit()!;
   // the session Gits must be on the Git's volume (hard links): a scratch root beside it, under the test's own temp
@@ -237,7 +257,7 @@ test('two session Gits give two sessions two /tmp folders (Windows, live)', { sk
       const r = makeSessionGit(root, git, `w8269test${s}${process.pid}`);
       assert.ok(r.dir, r.error ?? '');
       dirs.push(r.dir!);
-      return probeSessionTmp(r.dir!, temps[i]);
+      return probeSessionTmp(r.dir!, temps[i], process.execPath);
     });
     assert.deepEqual(got.map((g) => g?.toLowerCase()), temps.map((t) => t.toLowerCase()));
     // and bash itself agrees
@@ -247,4 +267,80 @@ test('two session Gits give two sessions two /tmp folders (Windows, live)', { sk
     for (const d of dirs) removeSessionGit(d);
     fs.rmSync(base, { recursive: true, force: true });
   }
+});
+
+/** The real file system with a rename refused `times` times with `code`. */
+function refusing(times: number, code = 'EPERM') {
+  const seen = { calls: 0 };
+  const rename = (a: string, b: string) => {
+    if (++seen.calls <= times) throw Object.assign(new Error(`${code}: operation not permitted, rename '${a}' -> '${b}'`), { code });
+    realSessionGitFs.rename(a, b);
+  };
+  return { seen, f: { ...realSessionGitFs, rename } };
+}
+
+test('w11594: a rename refused for a moment is tried again, and the session gets its own Git', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w11594-'));
+  try {
+    const root = path.join(base, 'root');
+    const git = fakeGit(base);
+    for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+      const { seen, f } = refusing(2, code);
+      const dir = sessionGitDir(root, code);
+      assert.deepEqual(makeSessionGit(root, git, code, f, { tries: 5, ms: 1 }), { dir, refused: 2 });
+      assert.equal(seen.calls, 3);
+      assert.ok(fs.existsSync(sessionGitBash(dir)));
+      assert.ok(!fs.existsSync(`${dir}.part`));
+    }
+    const other = refusing(9, 'ENOSPC');
+    assert.match(makeSessionGit(root, git, 'full', other.f, { tries: 5, ms: 1 }).error ?? '', /ENOSPC/);
+    assert.equal(other.seen.calls, 1, 'another error is not tried again');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('w11594: the waits of a start stay within a few seconds', () => {
+  let waits = 0;
+  for (let i = 1; i < START_RENAME.tries; i++) waits += START_RENAME.ms * i;
+  assert.ok(waits <= 3000, `${waits} ms`);
+});
+
+test('w11594: a rename refused to the last try gives the error (the shared Git is kept); the .part goes only once its session is closed', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'w11594-'));
+  try {
+    const root = path.join(base, 'root');
+    const git = fakeGit(base);
+    const { seen, f } = refusing(Infinity);
+    const made = makeSessionGit(root, git, 'held1', f, { tries: 3, ms: 1 });
+    const part = `${sessionGitDir(root, 'held1')}.part`;
+    assert.equal(made.dir, undefined);
+    assert.match(made.error ?? '', /EPERM/);
+    assert.equal(made.refused, 3);
+    assert.equal(made.held, part);
+    assert.equal(seen.calls, 3);
+
+    const said: string[] = [];
+    sweepSessionGits(root, () => false, (l) => said.push(l));
+    assert.ok(fs.existsSync(part), "a live session's .part is left alone");
+    sweepSessionGits(root, (s) => s === 'held1', (l) => said.push(l));
+    assert.ok(!fs.existsSync(part));
+    assert.match(said.join('\n'), /removed held1\.part's Git/);
+    assert.ok(fs.existsSync(path.join(git, 'usr/lib/x')), 'the shared Git behind its junctions is whole');
+    assert.ok(fs.existsSync(path.join(git, 'usr/bin/bash.exe')));
+
+    // the same session's next start makes it anew over a leftover .part
+    makeSessionGit(root, git, 'held2', refusing(Infinity).f, { tries: 1, ms: 1 });
+    assert.equal(makeSessionGit(root, git, 'held2').dir, sessionGitDir(root, 'held2'));
+    assert.ok(!fs.existsSync(`${sessionGitDir(root, 'held2')}.part`));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('w11594: the line about what held the .part names the holders, or says why it cannot', async () => {
+  assert.match(await heldPartLine('p', async () => ({ holders: ['pid 7 bash'], unread: 0 })), /held p .*: pid 7 bash$/);
+  assert.match(await heldPartLine('p', async () => ({ holders: [], unread: 2 })), /no worker's process holds it now; 2 process\(es\) could not be read.*virus scanner/);
+  assert.match(await heldPartLine('p', async () => ({ error: 'no answer' })), /could not be read \(no answer\)/);
+  assert.match(await heldPartLine('p', async () => Promise.reject(new Error('spawn failed'))), /could not be read \(spawn failed\)/);
 });

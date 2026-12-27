@@ -108,6 +108,6 @@ test('w7193: a real node that hangs is cut off at 10 s and reported as a time-ou
 
 test('w7193: the daemon asks with its configured folder, and waits 30 minutes after a node that hung', () => {
   const src = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8');
-  assert.ok(src.includes('pinnedPosixNode(this.cfg.root, { appDir: appDirOfConfig(this.cfg), why: (w, t) => ((why = w), (hung = !!t)) })'), 'the configured folder');
+  assert.ok(src.includes('pinnedPosixNode(this.cfg.root, { appDir: appDirOfConfig(this.cfg), parentAppDir: this.pinnedToolParents().parentAppDir, why: (w, t) => ((why = w), (hung = !!t)) })'), 'the configured folder');
   assert.ok(src.includes('this.pinnedNodeMissAt = performance.now() + (hung ? 29 * 60_000 : 0);'), 'the back-off: the next look is 60 s after its miss time');
 });

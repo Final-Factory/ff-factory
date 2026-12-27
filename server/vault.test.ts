@@ -227,15 +227,17 @@ test('eligible: role, machine and share', () => {
   assert.equal(eligible(gh({ roles: ['workers'] }), run), false);
   assert.equal(eligible(gh({ machines: ['m3'] }), run), false);
   assert.equal(eligible(gh({ machines: ['m3', 'M5'] }), run), true);
-  // A Claude token serves only its owner (w739): shared and other people's tokens are in nobody's pool.
-  assert.equal(eligible(meta('a'), run), false, 'a Claude token with no owner serves nobody');
-  assert.equal(eligible(meta('a', { owner: 'ben' }), run), true);
-  assert.equal(eligible(meta('a', { owner: 'loth', share: 'anyone' }), run), false, "another person's token, shared or not");
+  // w10804: Claude tokens with share: 'anyone' are eligible in the unified portal pool; share: 'owner' stays private to its owner.
+  assert.equal(eligible(meta('a'), run), true, 'a Claude token with share: anyone serves any run in the portal pool');
+  assert.equal(eligible(meta('a', { owner: 'ben', share: 'owner' }), run), true);
+  assert.equal(eligible(meta('a', { owner: 'loth', share: 'anyone' }), run), true, 'shared Claude token is eligible for other users (w10804)');
+  assert.equal(eligible(meta('a', { owner: 'loth', share: 'owner' }), run), false, "another person's owner-only token is not eligible");
+  assert.equal(eligible(meta('a', { owner: 'loth', share: 'anyone' }), { ...run, ownPoolOnly: true }), false, 'strict ownPoolOnly excludes shared tokens of others');
   assert.equal(eligible(meta('a', { owner: 'ben', roles: ['workers'] }), run), false, 'the standing role is not granted');
   // The ops worker takes the workers' grants on no machine; a person's orchestrator takes no grant at all.
   assert.equal(eligible(meta('a', { owner: 'ben', roles: ['workers'], machines: ['m3'] }), { ...run, role: 'ops' }), true);
   assert.equal(eligible(meta('a', { owner: 'ben', roles: [], machines: [] }), { ...run, role: 'orchestrator' }), true);
-  assert.equal(eligible(meta('a', { owner: 'loth', roles: [], machines: [] }), { ...run, role: 'orchestrator' }), false);
+  assert.equal(eligible(meta('a', { owner: 'loth', share: 'owner', roles: [], machines: [] }), { ...run, role: 'orchestrator' }), false);
   assert.equal(eligible(gh({ share: 'owner', owner: 'ben' }), run), true, 'user ids compare without case');
   assert.equal(eligible(gh({ share: 'owner', owner: 'loth' }), run), false);
   assert.equal(eligible(gh({ share: 'owner', owner: 'loth' }), { ...run, userId: undefined }), false);
@@ -573,6 +575,36 @@ test('vaultCli export (w749): the manifest has no value; one value goes to a pip
   assert.match(wrong.stderr, /cannot be opened with the vault key/);
 });
 
+test('vaultCli antigravity (w9697): put, rename agy-ben -> vault-ben-4, list (shows type gemini and share), export --manifest and export', (t) => {
+  const { dir, data, keyFile } = setup(t);
+  const cfgFile = path.join(dir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ dataDir: data, sandboxRoot: path.join(dir, 'sb'), repo: { url: 'https://example.test/g.git', basePath: path.join(dir, 'base') }, unity: { editorPath: 'x' }, orchestrator: { agySignIn: 'vault:vault-ben-4' } }));
+  const env = { ...process.env, FFSB_CONFIG: cfgFile, FFF_VAULT_KEY_FILE: keyFile, FFF_TEST_NOROOT: '1' };
+  const cli = (input: string | undefined, ...a: string[]) => spawnSync(process.execPath, ['server/vaultCli.ts', ...a], { env, encoding: 'utf8', input });
+  const secret = 'refresh-secret-value-for-w9697-test';
+  const bundle = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/antigravity-oauth-token': Buffer.from(JSON.stringify({ refresh_token: secret })).toString('base64') } });
+  const put1 = cli(`${bundle}\n`, 'put', '--name', 'agy-ben', '--kind', 'antigravity', '--owner', 'ben', '--share', 'anyone', '--roles', 'workers,standing', '--machines', '*', '--stdin');
+  assert.equal(put1.status, 0, put1.stderr);
+  assert.match(put1.stdout, /^added: agy-ben/);
+  const ren = cli(undefined, 'rename', 'agy-ben', 'vault-ben-4');
+  assert.equal(ren.status, 0, ren.stderr);
+  assert.match(ren.stdout, /^renamed: vault-ben-4/);
+  const put2 = cli(`${bundle}\n`, 'put', '--name', 'vault-ben-4', '--kind', 'antigravity', '--owner', 'ben', '--share', 'anyone', '--roles', 'workers,standing', '--machines', '*', '--stdin');
+  assert.equal(put2.status, 0, put2.stderr);
+  assert.match(put2.stdout, /^unchanged: vault-ben-4/);
+  const listed = cli(undefined, 'list');
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.match(listed.stdout, /vault-ben-4\s+…[0-9a-f]{4}\s+type gemini\s+shared with anyone\s+coordinators/);
+  assert.ok(!listed.stdout.includes(secret) && !listed.stdout.includes('"files"'), 'no bundle content on list');
+  const manifest = cli(undefined, 'export', '--manifest');
+  assert.equal(manifest.status, 0, manifest.stderr);
+  const fp = fingerprintOf(bundle);
+  assert.deepEqual(manifest.stdout.trim().split('\t'), ['vault-ben-4', 'antigravity', '-', 'ben', 'anyone', 'workers,standing', '*', fp, fp.slice(-4), '0']);
+  const exported = cli(undefined, 'export', 'vault-ben-4');
+  assert.equal(exported.status, 0, exported.stderr);
+  assert.equal(exported.stdout, `${bundle}\n`);
+});
+
 test('Vault.reveal (w749) has one caller: the root-only CLI export, never a route, a tool or the portal itself', () => {
   const reveals = (file: string) => /\.reveal\(/.test(fs.readFileSync(file, 'utf8'));
   const callers = fs
@@ -710,4 +742,100 @@ test("w5506: the key systemd opened (OpenFile=) is read from its descriptor, clo
   }
   fs.closeSync(real);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('w9741: vault remove records a tombstone cleared on re-add or rename; vaultCli export --deleted lists tombstones and put preserves disabled', (t) => {
+  const { dir, data, keyFile, make } = setup(t);
+  const v = make();
+  const A = 'sk-ant-oat01-' + 'a'.repeat(50);
+  const B = 'github_pat_' + 'b'.repeat(40);
+  const metaA = v.add({ name: 'vault-ben-1', kind: 'claude', owner: 'ben', value: A });
+  const metaB = v.add({ name: 'ff-factory-ben-github', kind: 'github', owner: 'ben', value: B, disabled: true });
+  assert.equal(metaB.disabled, true, 'add supports disabled: true');
+  assert.deepEqual(v.deleted(), {});
+
+  // Removing records tombstones (metadata + fingerprint only, never the value).
+  v.remove('ff-factory-ben-github');
+  const del1 = v.deleted();
+  assert.equal(del1['ff-factory-ben-github']?.fingerprint, metaB.fingerprint);
+  assert.equal(del1['ff-factory-ben-github']?.kind, 'github');
+  assert.equal(del1['ff-factory-ben-github']?.owner, 'ben');
+  assert.ok(del1['ff-factory-ben-github']?.at);
+
+  // Re-adding the same name clears its tombstone.
+  v.add({ name: 'ff-factory-ben-github', kind: 'github', owner: 'ben', value: B });
+  assert.deepEqual(v.deleted(), {});
+
+  // Renaming into a tombstoned name also clears the tombstone.
+  v.remove('ff-factory-ben-github');
+  assert.ok(v.deleted()['ff-factory-ben-github']);
+  v.rename('vault-ben-1', 'ff-factory-ben-github');
+  assert.deepEqual(v.deleted(), {});
+  v.rename('ff-factory-ben-github', 'vault-ben-1');
+
+  // CLI: export --deleted lists tombstones; put preserves disabled without --enable and honours --disable / --enable.
+  const cfgFile = path.join(dir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ dataDir: data, sandboxRoot: path.join(dir, 'sb'), repo: { url: 'https://example.test/g.git', basePath: path.join(dir, 'base') }, unity: { editorPath: 'x' } }));
+  const env = { ...process.env, FFSB_CONFIG: cfgFile, FFF_VAULT_KEY_FILE: keyFile, FFF_TEST_NOROOT: '1' };
+  const cli = (input: string | undefined, ...a: string[]) => spawnSync(process.execPath, ['server/vaultCli.ts', ...a], { env, encoding: 'utf8', input });
+
+  // Disable vault-ben-1, then run put without --enable/--disable: must stay disabled!
+  assert.equal(cli(undefined, 'grant', 'vault-ben-1', '--disable').status, 0);
+  const putStay = cli(`${A}\n`, 'put', '--name', 'vault-ben-1', '--kind', 'claude', '--owner', 'ben', '--share', 'owner', '--roles', 'workers,standing', '--machines', '*', '--stdin');
+  assert.equal(putStay.status, 0, putStay.stderr);
+  assert.match(putStay.stdout, /^unchanged: vault-ben-1 .* \(DISABLED\)/);
+  assert.equal(v.list().find((e) => e.name === 'vault-ben-1')?.disabled, true);
+
+  // put --enable explicitly re-enables it; put --disable creates a new entry disabled.
+  const putEn = cli(`${A}\n`, 'put', '--name', 'vault-ben-1', '--kind', 'claude', '--owner', 'ben', '--share', 'owner', '--roles', 'workers,standing', '--machines', '*', '--enable', '--stdin');
+  assert.equal(putEn.status, 0, putEn.stderr);
+  assert.match(putEn.stdout, /^regranted: vault-ben-1/);
+  assert.equal(v.list().find((e) => e.name === 'vault-ben-1')?.disabled, undefined);
+
+  const putNewDis = cli(`${B}\n`, 'put', '--name', 'ff-factory-ben-github', '--kind', 'github', '--owner', 'ben', '--share', 'owner', '--roles', 'workers,standing', '--machines', '*', '--disable', '--stdin');
+  assert.equal(putNewDis.status, 0, putNewDis.stderr);
+  assert.match(putNewDis.stdout, /^added: ff-factory-ben-github .* \(DISABLED\)/);
+  assert.equal(v.list().find((e) => e.name === 'ff-factory-ben-github')?.disabled, true);
+
+  // Remove ff-factory-ben-github and check export --deleted.
+  assert.equal(cli(undefined, 'remove', 'ff-factory-ben-github').status, 0);
+  const expDel = cli(undefined, 'export', '--deleted');
+  assert.equal(expDel.status, 0, expDel.stderr);
+  const cols = expDel.stdout.trim().split('\t');
+  assert.equal(cols.length, 5);
+  assert.equal(cols[0], 'ff-factory-ben-github');
+  assert.equal(cols[1], 'github');
+  assert.equal(cols[2], 'ben');
+  assert.equal(cols[3], metaB.fingerprint);
+  assert.ok(!expDel.stdout.includes(B.slice(11, 35)), 'export --deleted never leaks a value');
+  assert.equal(metaA.fingerprint.length, 12);
+
+  // Release lane proof (w9741): lothsahn-steam restored from people/lothsahn/extras/lothsahn-steam/ via `vault put`
+  // keeps its env FFSTEAM_PASSWORD, owner lothsahn, share anyone, roles releases, and still resolves via releaseSecrets.
+  const STEAM_PW = 'steam-release-pw-9741';
+  const putSteam = cli(`${STEAM_PW}\n`, 'put', '--name', 'lothsahn-steam', '--kind', 'env', '--env', 'FFSTEAM_PASSWORD', '--owner', 'lothsahn', '--share', 'anyone', '--roles', 'releases', '--machines', 'beast,lothdesktop', '--stdin');
+  assert.equal(putSteam.status, 0, putSteam.stderr);
+  assert.deepEqual(v.releaseSecrets('beast'), { env: { FFSTEAM_PASSWORD: STEAM_PW }, problems: [] });
+  assert.deepEqual(v.releaseSecrets('lothdesktop'), { env: { FFSTEAM_PASSWORD: STEAM_PW }, problems: [] });
+  assert.deepEqual(v.releaseSecrets('m3').env, {}, 'only on granted release machines');
+  assert.equal(v.forRun({ machineId: 'beast', role: 'workers', userId: 'lothsahn' }, { claude: false }).env.FFSTEAM_PASSWORD, undefined, 'kept out of worker runs');
+
+  // Antigravity rename (w9741): vault-ben-2 -> vault-ben-gemini-1 repoints config.json orchestrator.agySignIn
+  // (both via explicit `vault rename` and via `vault put` fingerprint-rename) while preserving id and fingerprint.
+  const bundle = JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/antigravity-oauth-token': Buffer.from('token-9741').toString('base64') } });
+  const putAgy = cli(`${bundle}\n`, 'put', '--name', 'vault-ben-2', '--kind', 'antigravity', '--owner', 'ben', '--share', 'anyone', '--roles', 'workers,standing', '--machines', '*', '--stdin');
+  assert.equal(putAgy.status, 0, putAgy.stderr);
+  const beforeId = v.list().find((e) => e.name === 'vault-ben-2')?.id;
+  fs.writeFileSync(cfgFile, JSON.stringify({ dataDir: data, sandboxRoot: path.join(dir, 'sb'), repo: { url: 'https://example.test/g.git', basePath: path.join(dir, 'base') }, unity: { editorPath: 'x' }, orchestrator: { agySignIn: 'vault-ben-2' } }));
+  const putRename = cli(`${bundle}\n`, 'put', '--name', 'vault-ben-gemini-1', '--kind', 'antigravity', '--owner', 'ben', '--share', 'anyone', '--roles', 'workers,standing', '--machines', '*', '--stdin');
+  assert.equal(putRename.status, 0, putRename.stderr);
+  assert.match(putRename.stdout, /^renamed: vault-ben-gemini-1 .*\(was vault-ben-2\) \(orchestrator\.agySignIn -> vault-ben-gemini-1\)/);
+  assert.equal(v.list().find((e) => e.name === 'vault-ben-gemini-1')?.id, beforeId, 'id preserved across rename');
+  assert.equal(JSON.parse(fs.readFileSync(cfgFile, 'utf8')).orchestrator.agySignIn, 'vault-ben-gemini-1');
+  // Explicit `vault rename` also repoints orchestrator.agySignIn (preserving "vault:" prefix when used).
+  fs.writeFileSync(cfgFile, JSON.stringify({ dataDir: data, sandboxRoot: path.join(dir, 'sb'), repo: { url: 'https://example.test/g.git', basePath: path.join(dir, 'base') }, unity: { editorPath: 'x' }, orchestrator: { agySignIn: 'vault:vault-ben-gemini-1' } }));
+  const explicitRename = cli(undefined, 'rename', 'vault-ben-gemini-1', 'vault-ben-gemini-2');
+  assert.equal(explicitRename.status, 0, explicitRename.stderr);
+  assert.match(explicitRename.stdout, /\(orchestrator\.agySignIn -> vault:vault-ben-gemini-2\)/);
+  assert.equal(JSON.parse(fs.readFileSync(cfgFile, 'utf8')).orchestrator.agySignIn, 'vault:vault-ben-gemini-2');
 });

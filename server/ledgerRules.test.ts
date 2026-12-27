@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { afterMergeReason, pairDelivers, cleanupSettings, cutOffOf, deployStep, doneProblem, isRelease, mergedMentionsIn, mergePrs, pausedIn, ownerAt, partOfIdsIn, partOfReason, postDeployStep, prsOf, prUrlsIn, readyForIn, reportDelivers, reportVerdict, reportWaitsOn, requestIdsIn, stallCandidate, statusLinesIn, stillOpenIn, supersededBy, supersededIn, titleIdsIn, type PrRecord } from './ledgerRules.ts';
+import { afterMergeReason, cameOutOf, investigationOnly, sameWorkKeys, pairDelivers, cleanupSettings, cutOffOf, deployStep, doneProblem, isRelease, mergedMentionsIn, mergePrs, pausedIn, ownerAt, partOfIdsIn, partOfReason, postDeployStep, prsOf, prUrlsIn, readyForIn, reportDelivers, reportVerdict, reportWaitsOn, requestIdsIn, stallCandidate, statusLinesIn, stillOpenIn, supersededBy, supersededIn, titleIdsIn, type PrRecord } from './ledgerRules.ts';
 import { reportClip } from './sessions.ts';
 import type { WorkItem } from '../shared/types.ts';
 import { requestWaitOf } from '../shared/workState.ts';
@@ -136,6 +136,29 @@ test('stalling: waiting requests are not candidates; a newer finished release or
   assert.equal(supersededBy(plain, [covers], []), undefined);
 });
 
+test('w11219: a request never counts as superseded by the one it came out of, nor a fix by an investigation', () => {
+  const audit = item({ id: 'w10349', title: "w10328 audit, combat and enemies: check FF1's fixed bugs against FFU (investigation only)", status: 'done', createdAt: '2026-12-23T08:33:00Z', updatedAt: '2026-12-24T09:35:00Z' });
+  const fix = item({ id: 'w10681', title: "FFU: the Spawner Chest's item picker does not list the enemy ships", brief: 'Found by w10349, row CB-0032.', createdAt: '2026-12-23T18:01:00Z' });
+  const strong = [{ ref: 'w10349' }];
+  assert.equal(supersededBy(fix, [audit], strong), undefined);
+  assert.equal(investigationOnly(audit), true);
+  assert.equal(investigationOnly(item({ id: 'w9312', title: 'FFU vs FF1 bug pass, area: power and heat (investigate only; hand up each bug)' })), true);
+  assert.equal(investigationOnly(item({ id: 'w1', title: 'Fix the read-only audit log' })), false);
+  // Each half alone: named by the fix but not an investigation, and an investigation the fix does not name.
+  const work = { ...audit, title: 'FFU combat pass', brief: 'Fix what is broken.' };
+  assert.equal(supersededBy(fix, [work], strong), undefined, 'named in the brief');
+  assert.equal(supersededBy({ ...fix, brief: 'A picker bug.', relatedIds: ['w10349'] }, [work], strong), undefined, 'a related id');
+  const handed = { ...work, handedUp: { worker: 's1', at: T, count: 1, items: [], to: ['ben'], filed: ['w10681'] } };
+  assert.equal(supersededBy({ ...fix, brief: 'A picker bug.' }, [handed], strong), undefined, 'handed up');
+  assert.equal(supersededBy({ ...fix, brief: 'A picker bug.' }, [audit], strong), undefined, 'an investigation');
+  assert.equal(supersededBy({ ...fix, title: 'Look again (investigation only)', brief: '' }, [audit], strong)?.id, 'w10349', 'an investigation can cover another');
+  // An id is matched whole, and a later request that did the work still supersedes, one the old request names too.
+  assert.equal(cameOutOf(item({ id: 'w5', brief: 'See w103490.', createdAt: '2026-12-25T00:00:00Z' }), audit), false);
+  const later = { ...work, id: 'w10900', createdAt: '2026-12-24T00:00:00Z' };
+  assert.equal(supersededBy({ ...fix, relatedIds: ['w10900'] }, [later], [{ ref: 'w10900' }])?.id, 'w10900');
+  assert.deepEqual(sameWorkKeys(['work:w10349', 'pr:12', 'spec:098']), ['pr:12', 'spec:098']);
+});
+
 test('w419: DONE lines, what a DONE still misses, and when the follow-up is due', async () => {
   const { doneIdsIn, doneProblem, followUpDue, FOLLOW_UP_QUIET_MS, FOLLOW_UP_EVERY_MS } = await import('./ledgerRules.ts');
   assert.deepEqual(doneIdsIn('Merged.\n\nDONE: w342\n- **DONE: W12**\n> DONE w7.'), ['w342', 'w12', 'w7']);
@@ -267,6 +290,10 @@ test('w741: the Learned: line of a DONE report', async () => {
   assert.match(learnedProblem({ reopenedAt: '2026-10-08T23:20:00Z' }, 'Learned: Nothing new.')!, /a person reopened it/);
   assert.equal(learnedProblem({ reopenedAt: '2026-10-08T23:20:00Z' }, 'Learned: no check possible: the bug was in the Steam client'), undefined);
   assert.equal(learnedProblem({ reopenedAt: '2026-10-08T23:20:00Z' }, 'Learned: done.md item 2 (final-factory-agents #19)'), undefined);
+  // w8978 (lothsahn for Ben, 2026-12-22): a task may report the problem instead of adding a rule, except on a reopen.
+  assert.equal(learnedProblem({}, 'DONE: w1\nLearned: problem: the bench ticket queued 40 min behind a soak, bench_queue.py'), undefined);
+  assert.match(learnedProblem({}, 'DONE: w1')!, /`Learned: problem: <what got in the way, where>`/);
+  assert.match(learnedProblem({ reopenedAt: '2026-10-08T23:20:00Z' }, 'Learned: problem: the still was stale')!, /a person reopened it/);
 });
 
 test('w890: postDeployStep finds the check a worker puts after a deploy, and nothing in a report that only waits for the deploy', () => {

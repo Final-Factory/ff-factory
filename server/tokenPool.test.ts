@@ -692,3 +692,12 @@ test('w2785: the weeklyCapPercent config is a map of vault entry name to a perce
   assert.match(checkPoolConfig({ weeklyCapPercent: { 'a b': 90 } }) ?? '', /not a vault entry name/);
   assert.equal(poolLimits({ vault: { pool: { weeklyCapPercent: { x: 500 } } } }).weeklyCaps, undefined, 'a bad map is read as none');
 });
+
+test("w9203: a token's own weekly cap (w2785) bounds its weighted score, so the pool does not plan with its owner's share", () => {
+  const a = tok('a', { weekly: 60, weeklyDays: 3, session: 0 });
+  const b = tok('b', { weekly: 75, weeklyDays: 3, session: 0 });
+  assert.deepEqual(rankPoolTokens([a, b], L, NOW).map((t) => t.name), ['a', 'b'], 'no cap: 40% left beats 25% left');
+  const capped = { ...L, weeklyCaps: { a: 70 } };
+  assert.deepEqual(rankPoolTokens([a, b], capped, NOW).map((t) => t.name), ['b', 'a'], 'a capped at 70%: 10% left, so b leads');
+  assert.equal(scoreOf(a, NOW, 0, { a: 70 }).perDay! * 4, scoreOf(a, NOW, 0).perDay!, 'room 10 is a quarter of room 40');
+});

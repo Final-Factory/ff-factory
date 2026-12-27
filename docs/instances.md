@@ -19,29 +19,91 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
 1. **Target:** the commit the lead portal's `/api/health` reports (`leader.url`, Final Factory's), once it has reported it for
    `leader.stableMinutes` (5) and it is on `origin/main`. The VM's portal reports a new commit only after `fff-update` has
    verified it, and a rollback there shows the old commit again, so a deploy that fails on the VM never reaches an instance.
+   Asked and decided once per pass (w10872): the updater and the instances follow the same answer, and the run from the
+   moved checkout gets it with `--lead`. A lead that does not answer is asked 4 times, 15 seconds apart; then the pass logs
+   why (no answer within 10 s, connection refused, an HTTP status) and updates nothing.
 2. **The updater first:** its own checkout moves to the target and it runs again from there. Forward only: a lead still on
    an older commit (one from before the updater existed, or a rollback) leaves the updater where it is, so a pass never takes
-   away the script the next pass runs.
+   away the script the next pass runs. A self-update that does not happen is never silent (w10872): the log says
+   `updater: its own checkout was not moved to <commit>: <why>`.
+   - **It may work next time** (a git command failed or timed out): no instance is updated in that pass. After 6 such
+     passes in a row, whatever the target, the instances are updated by the old updater and `the updater: ALERT: ...` is
+     raised, until its own update works again (`self` in the state counts them).
+   - **It will not** (a lead older than the updater, a commit not on `origin/main`): said once, and the instances go on.
 3. **Then one instance at a time,** in the list's order (put the one you lean on most last), each whose `/api/health` reports
    another commit. Forward only here too: an instance someone updated ahead of the lead by hand (its commit is not in the
    lead's history) is left on its newer commit, said once in the log, and followed again once the lead passes it. Control
    first (w4218): this user must be able to disable and enable its task(s), so the pass disables and enables each again at
    once. One it cannot control (a task registered from an elevated shell: Administrators own it) is not drained, said once
    in the log, and rolled once the task is registered again from a normal shell.
+   - **Install beside it first (w9520):** while the portal still runs, the target is checked out in a staging worktree
+     beside its app folder (`<app>-staging`) and gets `npm ci`, the web's `npm ci` and build there, under the time limits
+     below. The folder is kept for the update step, and removed once the roll ends. An install that fails there marks the commit failed and stops the batch as a
+     failed build does, but the portal is never stopped; one that times out there is a timeout (below). It also fills
+     npm's cache, so an `npm ci` after the stop (`--prefer-offline`, only the fallback below) is quicker.
    - **Drain:** `data/restart.request` with drain `auto`, as fff-update writes it on the VM: busy workers are asked to wrap up
      and the portal's own coordinators are waited for, for at most `drainMinutes` (30); after that it goes ahead and the
      sessions still busy are resumed after the restart (`resume.json`). Then a plain `restart.request`: stop now.
    - **Stop:** its task (and, with `daemonInApp`, its daemon's task) is disabled for the roll, since the tasks restart a
      failed task within a minute and a portal that came back during `npm ci` would run half-installed code; the portal exits
      by itself, and a daemon that runs from the portal's app folder is ended by its `daemon.json` path.
-   - **Update:** `git checkout --detach <target>`, `npm ci`, the web's `npm ci` and build, `data/update.result.json`.
+   - **The whole start is ended before a swap (w11104, `scripts/instance/startTree.ts`),** before a rollback's too: the shell
+     that runs the cell's `start-portal.sh`, its portal and what they started, whether the portal listens yet or not. A
+     process is the cell's by the nearest process above it that runs `<dir>/start-portal.sh`, or that is a node running
+     `server/index.ts` from the cell's app folder (by its path or its working folder). Agent hosts, daemons and the updater
+     are never part of it, nor is another cell's start. Each is ended by pid and start time, and a new listing must show none
+     left (2 minutes at most); only that listing decides, not an error from ending one that had already exited. A portal whose folder cannot be read may be any cell's: nothing is ended, no file is swapped,
+     and the log says why. Before that, a stop looked only for the listener on the port: on 2026-12-24 on BEAST, Light Tree's
+     new portal was still loading when it was rolled back, was not found, and died on modules of two commits (`SyntaxError:
+     ... does not provide an export named 'sleepsInLine'`).
+   - **A stop that fails leaves the cell on its old version, running (w11104):** no file was changed, so its task is started at
+     once and the updater waits until it answers, and still does 30 seconds later. If not, it is started again at most 3
+     times, each logged, then an ALERT. A start of which nothing runs in two looks a minute apart is started again without
+     waiting `healthMinutes`. The commit is not marked failed: the cell waits `retryMinutes`, and the batch stops for this
+     pass. On 2026-12-24 on BEAST two failed stops, both the updater's own fault, had marked a good commit as bad for all cells.
+   - **Update:** `git checkout --detach <target>`, the staged install renamed into place (below), `data/update.result.json`.
+   - **The staged install goes in by rename (w10862, `scripts/instance/staged.ts`):** `node_modules`, `web/node_modules` and
+     `web/dist` are renamed from `<app>-staging` into the app folder, and the old ones out to `<app>-aside/<commit>/`, so no
+     `npm ci` runs while the portal is stopped. Before the drain each of these folders, in staging and in the app, gets a
+     stamp (`.ff-tree.json`: the commit it was built for), which moves with it. A rename Windows refuses (EPERM, EACCES,
+     EBUSY: something has a file open) is retried each second for 30 seconds. When it still fails, on any other error, or
+     when a folder with the right stamp is missing, the log says `FALLBACK` and why, and `npm ci` and the web build run
+     with the portal stopped, as before w10862. An install is moved only if no link or `.bin` file in it names its own
+     absolute path (none does today; `scripts/instance-staged.test.ts` reads every file of a real install, on Windows too).
+     Disk: about one install more than before for the length of a roll (720 MB on Linux, measured 2026-12-24). Both
+     folders are removed once the roll has ended, verified or rolled back, and any left over on a later pass; they stay
+     only while the app holds folders of more than one commit, or its portal is down and its install is not its checkout's.
    - **Start and verify:** tasks enabled and started; `/api/health` must report the target within `healthMinutes` (6).
+     A start still loading then is waited for further (w11104), up to `startMinutes` (20) in all, while the same portal
+     process runs and its CPU time or bytes read have changed in the last 3 minutes. One that ended, hangs, or answers on
+     another commit gets `healthMinutes`. The numbers rest on BEAST on 2026-12-24: Light Tree, healthy, answered between
+     5 min 58 s and 6 min 29 s after its task's start, and Lens Scout after about 3; 20 is three times the longest. While it
+     waits, the updater raises the start's processes that are below Normal to Normal CPU, I/O and memory priority (Windows).
+     The start script is not changed.
+   - **The task's priority (w11104, Windows):** once the portal is stopped, a portal task registered below Normal (7 to 10; 7
+     is Windows' default) is set to the 4 new cells get, and the log says so. Nothing else in the task changes, a task at
+     0 to 6 is left alone, and a refused change is logged while the update goes on. It holds from that start on.
    - **Verified:** `data/update.verified.json`, the same marker fff-update leaves on the VM: that portal's machine rollout
      updates its own machines' daemons over their links (self_update; docs/worker-install.md), one machine at a time.
-   - **Not verified,** or the build failed: the previous commit goes back (checkout, npm ci, build, start, verify), the
+   - **Not verified,** or the build failed: the previous commit goes back (checkout, the set-aside install renamed back, start, verify), the
      commit is recorded as failed on this computer and the batch stops, so the instances after it keep code that works. A
      failed commit is not tried again; the next one the lead verifies is. The tasks are enabled and started whatever the
-     rollback finds; a rollback that does not answer either raises an ALERT (below).
+     rollback finds. A rollback that does not answer is started again, its start ended first, at most 3 times, each logged
+     (w11104; 3 is also when a portal found down raises its ALERT); then it raises an ALERT (below). When the failed
+     start cannot be ended (3 tries), the old commit is not put back: the task is started, an ALERT raised, and the marker
+     kept, so that the next pass tries again. A start still loading at `startMinutes` is rolled back too, but its commit is
+     not marked failed: it waits `retryMinutes`, like a timeout below. The log gives the time a cell was offline.
+   - **Time limits (w9520):** every npm step (in the staging install, after the stop and in a rollback) runs at most
+     `installMinutes` (20) and is ended as hung once it has gone `stallMinutes` (8) with no output (npm runs with
+     `--loglevel=http`, a line per download) and no change in its `node_modules`, `node_modules/.bin` or `dist`. It is
+     ended with its whole process tree (taskkill /T on Windows, its process group elsewhere), and `update-all.log` says
+     `TIMEOUT` with the step, the folder, which limit and the last output lines. A timeout after the stop is rolled back
+     like a failed build, with the tasks enabled again. Either way the commit is **not** marked failed (a starved
+     computer says nothing about the commit): the instance waits `retryMinutes` (60, `deferred` in `update-all.json`)
+     before it tries the same commit again, and the batch **goes on** with the next instance. Each step's time is
+     logged, to tune the limits by. git commands are ended after 10 minutes.
+     On 2026-12-17 on BEAST, Lens Scout's web `npm ci` sat 34 minutes with its portal stopped (memory and disk starved,
+     no timeout), and Wingman behind it waited too, until an ops worker ended npm by hand.
 4. **Settings:** each instance's `config.json` is compared with its `expect` (settings a shared feature needs switched on per
    portal: `deviceApproval`, `trustProxy`, `machines.keepAgentsOnRestart`) and the differences are logged each time they
    change. The updater never edits a config.
@@ -50,7 +112,29 @@ node scripts/instance/update-all.ts --list F:/ffw/instances/instances.json
    the winpid retry ff-factory #1508 added (w6542) in place of the one-shot raise that could raise a bash.exe instead of the
    portal. It never changes the script; a later stage rewrites it.
 
+**Priority (w10847, Windows):** each pass first raises its own process to Normal CPU, I/O priority 2 and memory priority 5, and
+the git and npm it starts inherit that; `update-all.log` has one line per pass with the values before and after
+(`updater priority (w10847): pid N from class 0x4000, I/O 1, memory 2 to class 0x20, I/O 2, memory 5`), or why the raise failed,
+which never stops the pass. A task registered without a priority starts at BelowNormal, 1 and 2, and at those values, on BEAST
+under CI load, a test wrote 0-13 small files a second against 342-1079 at Normal (2026-12-24). `register-updater.ps1` registers
+with `-Priority 4` (Normal in all three); a task registered before that needs no change, since the pass raises itself.
+
 State and log: `update-all.json` and `update-all.log` beside the list; a lock file there keeps two passes from overlapping.
+
+## The lead's update call (w10801, w10938)
+
+Right after a verified deploy the lead calls `POST /internal/cell-update` on every cell with its own updater (one placed by a
+`url` in projects.json), and the cell starts `update-all.ts --only <itself> --immediate` instead of waiting for the next
+scheduled pass (`server/cellUpdate.ts`). A cell placed by a `port` runs the hub's own release and gets no such call (w11189;
+[multi-project.md](multi-project.md) 4.7, "Deploys").
+
+- **Finding the updater:** the cell looks in each folder above its own for `instances/instances.json`, then `instances.json`,
+  and takes the first list with an instance whose app folder is its own, however deep the cell sits. Only when there is none
+  does it ask Windows for the task `ff-instances-update` (at most 10 s, with the portal running on meanwhile).
+- **When it cannot:** the cell answers 503 with every reason and logs `on-demand update not started: <why>`; the lead logs
+  `POST /internal/cell-update failed (503): <why>`. The scheduled pass still updates the cell.
+- **`answered 404 (cell runs code older than w10801 ...)`** in the lead's log means the cell has no such call at all. Before
+  w10938 a failed lookup was a 404 too, and read as old code (audiology-demo on BEAST, 2026-12-24).
 
 ## A roll that dies in the middle (w7265)
 
@@ -78,6 +162,11 @@ not answer; not touched" and left it so. Now:
   ALERT on every pass (warn only), so a daemon task whose Enable was refused is never left silent. A pass that died in the task check
   changed nothing: its heal only starts the tasks. A heal that fails stops the batch, like a failed roll. `--only` leaves
   the markers of the instances it leaves out for a pass that includes them.
+- **Which install is where (w10862):** a heal reads the stamps and finishes the same renames from where they stopped, forward
+  or back, so it ends with all three folders of one commit; a folder npm was still writing has no stamp and is not used.
+  From the update step on, a portal that answers while its folders are of another commit or of two is healed too. After a
+  restart of the computer, an install finished less than 2 minutes before the marker was last saved is not used (its files
+  may not all have reached the disk) and `npm ci` runs instead.
 - **Lock:** `update-all.lock` holds the pid of the pass that runs. A lock written before the last boot, older than 7 h
   (the task's limit is 6 h), or whose pid is gone is stale: the pass takes it over and says so; the lock is always created exclusively, so two passes cannot both create it (one can still delete a lock the other
   has just taken over, between its stale check and its delete: a narrow race, left since one task starts the passes). Windows reuses pids, so

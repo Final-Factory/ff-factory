@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { Store, lineTime } from './store.ts';
+import { Store, lineTime, writeTailFile } from './store.ts';
+import { fileWrites } from './writeLane.ts';
 import { describeTurnTimings, shortToolName, timeTurn, turnTimings } from './turnTiming.ts';
 import type { TranscriptEvent } from '../shared/types.ts';
 
@@ -107,4 +108,37 @@ test('w5222: readTranscriptBetween finds a window by offset in a long transcript
   const gz = await store.readTranscriptBetween('orch', at(12000), at(12009));
   assert.equal(gz.events.length, 10);
   assert.equal(gz.events[0].seq, 12001);
+});
+
+test('w11613: personMessagesBack finds every person message of a window, newest first, plain, compressed or still being written', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'personback-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(dir);
+  // some lines are longer than the first read pieces, person messages among them
+  const lines: string[] = [];
+  const people: number[] = [];
+  for (let i = 0; i < 20000; i++) {
+    const human = i % 371 === 0;
+    if (human) people.push(i);
+    const text = i % 997 === 0 || i % 3710 === 0 ? 'é'.repeat(100_000) : `event ${i}`;
+    lines.push(JSON.stringify({ kind: 'user', from: human ? 'human' : 'system', text, seq: i + 1, t: at(i) }));
+  }
+  const file = path.join(dir, 'transcripts', 'orch.jsonl');
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+  const found = (from: number) => [...store.personMessagesBack('orch', Date.parse(at(from)))].map((e) => e.seq - 1);
+  const check = (what: string) => {
+    for (const from of [-5, 0, 1, 371, 372, 9000, 15000, 19000, 19999, 30000]) assert.deepEqual(found(from), people.filter((i) => i >= from).reverse(), `${what}, from ${from}`);
+  };
+  check('plain');
+  assert.equal([...store.personMessagesBack('none', 0)].length, 0, 'no transcript');
+  const sent = store.append('orch', { kind: 'user', from: 'human', text: 'just typed' });
+  assert.equal([...store.personMessagesBack('orch', 0)][0].seq, sent.seq, 'not on disk yet');
+  await fileWrites.landed(file);
+  assert.equal([...store.personMessagesBack('orch', 0)].length, people.length + 1);
+  const plain = Buffer.from(lines.join('\n') + '\n');
+  fs.writeFileSync(`${file}.gz`, zlib.gzipSync(plain));
+  fs.rmSync(file);
+  check('compressed');
+  writeTailFile(`${file}.gz`, plain);
+  check('compressed, with a tail file');
 });

@@ -138,6 +138,43 @@ OPSSSH
     if FFF_OPS_SSH_WRAPPER=$tmp/ops-ssh bash $G/fff-ops-scp-ssh $bad >/dev/null 2>&1; then fail "fff-ops-scp-ssh: '$bad' was taken"; fi
   done
   echo "ok: scp's ssh options, another port, a bad host and a command that is not a copy are refused before ssh"
+  # ---- a read-only diagnosis job (w11622): the same wrappers, with the portal's file saying so. The real runner, which
+  # needs a node that runs TypeScript.
+  ro_node=$(command -v node || true)
+  if [ -z "$ro_node" ] || ! "$ro_node" --no-warnings -e 'process.exit(process.features.typescript ? 0 : 1)'; then
+    [ -z "${CI:-}" ] || fail "read-only: no node that runs TypeScript on this runner"
+    echo "SKIP: read-only diagnosis jobs (no node that runs TypeScript here)"
+  else
+    ro=$tmp/ops-readonly.json
+    export FFF_OPS_READONLY_STATE=$ro FFF_OPS_NODE=$ro_node FFF_OPS_READONLY_RUN=$here/server/opsReadOnlyRun.ts
+    printf '{"readOnly":true,"machines":[{"id":"m5","target":"m5","platform":"linux"}]}\n' >"$ro"
+    : >"$tmp/machine.log"
+    echo keep >"$remote/keep.txt"
+    if "$tmp/ops-ssh" m5 'rm keep.txt' >/dev/null 2>"$tmp/err"; then fail "read-only: rm was run"; fi
+    matches -F 'rm keep.txt' "$tmp/err" || fail "read-only: the refusal does not name the line: $(cat "$tmp/err")"
+    if printf 'cd .\nrm keep.txt\n' | "$tmp/ops-ssh" m5 'bash -s' >/dev/null 2>"$tmp/err"; then fail "read-only: rm in a script on stdin was run"; fi
+    matches -F 'rm keep.txt' "$tmp/err" || fail "read-only: the refusal of a script does not name the line: $(cat "$tmp/err")"
+    [ ! -s "$tmp/machine.log" ] || fail "read-only: a refused command reached ssh: $(cat "$tmp/machine.log")"
+    [ -e "$remote/keep.txt" ] || fail "read-only: a refused command deleted the file"
+    [ "$("$tmp/ops-ssh" m5 'cat keep.txt' 2>"$tmp/err")" = keep ] || fail "read-only: a read did not come back: $(cat "$tmp/err")"
+    [ "$(printf 'cat keep.txt\n' | "$tmp/ops-ssh" m5 'bash -s' 2>"$tmp/err")" = keep ] || fail "read-only: a script that reads did not come back: $(cat "$tmp/err")"
+    rm -f "$local_/down.txt"
+    ops scp m5:down.txt ./ 2>"$tmp/err" || fail "read-only: a copy from the machine failed: $(cat "$tmp/err")"
+    [ "$(cat "$local_/down.txt" 2>/dev/null)" = down ] || fail "read-only: the file did not come back from the machine"
+    if ops scp up.txt m5:ro-up.txt >/dev/null 2>&1; then fail "read-only: scp said it copied to the machine"; fi
+    if ops scp -O up.txt m5:ro-up.txt >/dev/null 2>&1; then fail "read-only: scp -O said it copied to the machine"; fi
+    [ ! -e "$remote/ro-up.txt" ] || fail "read-only: a copy to the machine arrived"
+    # A file that cannot be read, or says neither, runs nothing it would not run in a read-only job.
+    echo 'not json' >"$ro"
+    if "$tmp/ops-ssh" m5 'cat keep.txt' >/dev/null 2>&1; then fail "read-only: a broken file was taken as a job that may change things"; fi
+    echo '{}' >"$ro"
+    if "$tmp/ops-ssh" m5 'rm keep.txt' >/dev/null 2>&1; then fail "read-only: a file without readOnly was taken as a job that may change things"; fi
+    printf '{"readOnly":false,"machines":[]}\n' >"$ro"
+    "$tmp/ops-ssh" m5 'rm keep.txt' 2>"$tmp/err" || fail "read-only: an ordinary job's command did not run: $(cat "$tmp/err")"
+    [ ! -e "$remote/keep.txt" ] || fail "read-only: an ordinary job's rm did nothing"
+    unset FFF_OPS_READONLY_STATE FFF_OPS_NODE FFF_OPS_READONLY_RUN
+    echo "ok: a read-only job reads and copies down; deletes, scripts that delete and copies up are refused; an ordinary job works as before"
+  fi
 fi
 
 # ---- fff-ops-priv refuses what is not its own (before anything else: it needs root for the rest)
@@ -163,7 +200,7 @@ if [ "$(id -u)" -ne 0 ]; then
 else
   plib=$tmp/plib
   mkdir -p "$plib" "$tmp/fffroot/data"
-  printf 'load_conf() { FFF_USER=root FFF_ROOT=%s DATA=%s/data FFF_BRANCH=main CURRENT=%s/current; }\nrelease_sha() { echo abc1234; }\n' "$tmp/fffroot" "$tmp/fffroot" "$tmp/fffroot" >"$plib/lib.sh"
+  printf '. %s/lib.sh\nload_conf() { FFF_USER=root FFF_ROOT=%s DATA=%s/data FFF_BRANCH=main CURRENT=%s/current; }\nrelease_sha() { echo abc1234; }\n' "$PWD/$G" "$tmp/fffroot" "$tmp/fffroot" "$tmp/fffroot" >"$plib/lib.sh"
   printf '#!/bin/sh\nprintf "MSSH HOME=%%s:" "$HOME"; printf " [%%s]" "$@"; echo\n' >"$plib/fff-machine-ssh"
   printf '#!/bin/sh\necho Linux\n' >"$plib/fff-ops-ssh"
   chmod +x "$plib/fff-machine-ssh" "$plib/fff-ops-ssh"
@@ -180,7 +217,7 @@ EOF
   priv() { FFF_LIB=$plib bash $G/fff-ops-priv "$@" 2>&1; }
   # logs: the journal goes through the release's redactor, with the vault key and config, from the release's folder; with
   # no redactor in the release nothing is printed (fails closed).
-  printf '#!/bin/sh\necho "2026-11-25T10:00:00+0000 fff node[1]: started"\necho "2026-11-25T10:00:01+0000 fff node[1]: token PLANTED-abc123 in a line"\n' >"$plib/journalctl"
+  printf '#!/bin/sh\necho "ARGS=$*"\necho "2026-11-25T10:00:00+0000 fff node[1]: started"\necho "2026-11-25T10:00:01+0000 fff node[1]: token PLANTED-abc123 in a line"\n' >"$plib/journalctl"
   chmod +x "$plib/journalctl"
   # fff-ops-priv sets its own PATH, so the fake journalctl comes in as a function of a lib.sh of its own
   llib=$tmp/llib
@@ -188,16 +225,27 @@ EOF
   cp "$plib/lib.sh" "$llib/lib.sh"
   printf 'journalctl() { "%s/journalctl" "$@"; }\n' "$plib" >>"$llib/lib.sh"
   out=$(FFF_LIB=$llib bash $G/fff-ops-priv logs 5 2>&1)
+  printf '%s' "$out" | matches -F 'ARGS=-u fff-portal.service -n 5 --no-pager -o short-iso' || fail "priv: logs did not read fff-portal.service: $out"
   printf '%s' "$out" | matches -F 'token [redacted by the release] in a line' || fail "priv: logs did not go through the release's redactor: $out"
   if printf '%s' "$out" | matches -F PLANTED; then fail "priv: logs printed a planted secret: $out"; fi
   printf '%s' "$out" | matches -F 'fff node[1]: started' || fail "priv: logs lost an ordinary line: $out"
   matches -Fx "config=$tmp/fffroot/config/config.json key=/etc/fff/vault.key cwd=$tmp/fffroot/current" "$tmp/redact-env" || fail "priv: the redactor did not get the vault key, the config and the release folder: $(cat "$tmp/redact-env")"
+  # w9538: logs migrate-h4 [N] reads fff-migrate-h4.service through the same redactor, and refuses bad counts/extra args.
+  out=$(FFF_LIB=$llib bash $G/fff-ops-priv logs migrate-h4 25 2>&1)
+  printf '%s' "$out" | matches -F 'ARGS=-u fff-migrate-h4.service -n 25 --no-pager -o short-iso' || fail "priv: logs migrate-h4 did not read fff-migrate-h4.service: $out"
+  if printf '%s' "$out" | matches -F PLANTED; then fail "priv: logs migrate-h4 printed a planted secret: $out"; fi
+  out=$(FFF_LIB=$llib bash $G/fff-ops-priv logs migrate-h4 2>&1)
+  printf '%s' "$out" | matches -F 'ARGS=-u fff-migrate-h4.service -n 200 --no-pager -o short-iso' || fail "priv: logs migrate-h4 default count: $out"
+  for bad in 'logs migrate-h4 0' 'logs migrate-h4 2001' 'logs migrate-h4 -f' 'logs migrate-h4 10 extra' 'logs 10 extra'; do
+    # shellcheck disable=SC2086
+    if FFF_LIB=$llib bash $G/fff-ops-priv $bad >/dev/null 2>&1; then fail "priv: '$bad' was allowed"; fi
+  done
   mv "$tmp/fffroot/current/server/redactLogsCli.ts" "$tmp/redactLogsCli.ts.away"
   rc=0; out=$(FFF_LIB=$llib bash $G/fff-ops-priv logs 5 2>&1) || rc=$?
   [ "$rc" -eq 2 ] || fail "priv: logs with no redactor in the release exited $rc: $out"
   if printf '%s' "$out" | matches -F PLANTED; then fail "priv: logs with no redactor printed the journal: $out"; fi
   mv "$tmp/redactLogsCli.ts.away" "$tmp/fffroot/current/server/redactLogsCli.ts"
-  echo "ok: fff-ops-priv logs pipes the journal through the release's redactor (vault key, config, release folder) and prints nothing without it"
+  echo "ok: fff-ops-priv logs (portal and migrate-h4) pipes the journal through the release's redactor and prints nothing without it"
   [ "$(priv machine-ssh --check)" = "MSSH HOME=$tmp/fffroot/home: [--check]" ] || fail "priv: machine-ssh --check: $(priv machine-ssh --check)"
   [ "$(priv machine-ssh-check)" = "MSSH HOME=$tmp/fffroot/home: [--check]" ] || fail "priv: machine-ssh-check is not --check"
   [ "$(priv machine-ssh --key)" = "MSSH HOME=$tmp/fffroot/home: [--key]" ] || fail "priv: machine-ssh --key"
@@ -250,6 +298,32 @@ EOF
   rc=0; out=$(upriv units '') || rc=$?
   [ "$rc" -eq 2 ] || fail "priv: units with an empty word was not refused (exit $rc): $out"
   echo "ok: fff-ops-priv units and units --check reach fffctl (and its exit status comes back); every other word, the watchdog included, is refused"
+  # cell logs (w11542): a cell's id, UTC times, a count and --oom reach fffctl; no other word does.
+  [ "$(upriv cell logs final-factory)" = "FFFCTL [cell] [logs] [final-factory]" ] || fail "priv: cell logs: $(upriv cell logs final-factory)"
+  [ "$(upriv cell logs tree --since 2026-12-25T22:40Z -n 50 --oom)" = "FFFCTL [cell] [logs] [tree] [--since] [2026-12-25T22:40Z] [-n] [50] [--oom]" ] || fail "priv: cell logs with options: $(upriv cell logs tree --since 2026-12-25T22:40Z -n 50 --oom)"
+  [ "$(upriv cell --help)" = "FFFCTL [cell] [--help]" ] || fail "priv: cell --help: $(upriv cell --help)"
+  for bad in 'cell logs' 'cell logs ../etc' 'cell logs -u' 'cell logs tree -u fff-portal' 'cell logs tree --since yesterday' 'cell logs tree _TRANSPORT=kernel' 'cell logs tree -k' \
+    'cell logs tree --file=/etc/shadow' 'cell logs tree;id' 'cell logs tree -n 99999' 'cell --help extra'; do
+    rc=0
+    # shellcheck disable=SC2086 # the words are the arguments
+    out=$(upriv $bad) || rc=$?
+    [ "$rc" -eq 2 ] || fail "priv: '$bad' was not refused (exit $rc): $out"
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
+  done
+  echo "ok: fff-ops-priv cell logs takes an id, UTC times, a count and --oom only"
+  # cell files (w11564): a cell's id, --deleted, or one file's name under a known folder.
+  [ "$(upriv cell files tree)" = "FFFCTL [cell] [files] [tree]" ] || fail "priv: cell files: $(upriv cell files tree)"
+  [ "$(upriv cell files tree --deleted)" = "FFFCTL [cell] [files] [tree] [--deleted]" ] || fail "priv: cell files --deleted: $(upriv cell files tree --deleted)"
+  [ "$(upriv cell files tree --find review/w1-look/pair-battery.png)" = "FFFCTL [cell] [files] [tree] [--find] [review/w1-look/pair-battery.png]" ] || fail "priv: cell files --find: $(upriv cell files tree --find review/w1-look/pair-battery.png)"
+  for bad in 'cell files' 'cell files ../etc' 'cell files tree extra' 'cell files tree --find' 'cell files tree --find vault.json' 'cell files tree --find data/vault.json' \
+    'cell files tree --find review/../../data/vault.json' 'cell files tree --find uploads/.x/a' 'cell files tree --find review/a;id' 'cell files tree --deleted extra'; do
+    rc=0
+    # shellcheck disable=SC2086 # the words are the arguments
+    out=$(upriv $bad) || rc=$?
+    [ "$rc" -eq 2 ] || fail "priv: '$bad' was not refused (exit $rc): $out"
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
+  done
+  echo "ok: fff-ops-priv cell files takes an id, --deleted or one name under a known folder"
   # disk-usage (w2267): sizes and paths, read only, and no option at all.
   [ "$(upriv disk-usage)" = "FFFCTL [disk-usage]" ] || fail "priv: disk-usage: $(upriv disk-usage)"
   for bad in 'disk-usage /srv/fff/data' 'disk-usage --path /etc' 'disk-usage -- /' 'disk-usage extra' 'disk-usage;id' 'diskusage'; do
@@ -260,6 +334,21 @@ EOF
     if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
   done
   echo "ok: fff-ops-priv disk-usage reaches fffctl with no option; any other word is refused"
+  # base-clone (w11649): check alone; save and remove with a plan and a name, restore with a name; never the bare clone.
+  [ "$(upriv base-clone check)" = "FFFCTL [base-clone] [check]" ] || fail "priv: base-clone check: $(upriv base-clone check)"
+  for w in save remove; do
+    [ "$(upriv base-clone $w --plan 0123456789ab --by lothsahn)" = "FFFCTL [base-clone] [$w] [--plan] [0123456789ab] [--by] [lothsahn]" ] || fail "priv: base-clone $w: $(upriv base-clone $w --plan 0123456789ab --by lothsahn)"
+  done
+  [ "$(upriv base-clone restore --by ben)" = "FFFCTL [base-clone] [restore] [--by] [ben]" ] || fail "priv: base-clone restore: $(upriv base-clone restore --by ben)"
+  for bad in 'base-clone' 'base-clone check /srv/fff' 'base-clone remove' 'base-clone remove --by lothsahn' 'base-clone remove --plan 0123456789ab' 'base-clone remove --plan 0123456789ab --by kyle' \
+    'base-clone remove --plan ../../etc --by ben' 'base-clone remove --plan 0123456789ab --by ben /srv/fff/projects' 'base-clone remove --by ben --plan 0123456789ab' 'base-clone save --by ben' 'base-clone restore' 'base-clone restore --by' 'base-clone delete'; do
+    rc=0
+    # shellcheck disable=SC2086 # the words are the arguments
+    out=$(upriv $bad) || rc=$?
+    [ "$rc" -eq 2 ] || fail "priv: '$bad' was not refused (exit $rc): $out"
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
+  done
+  echo "ok: fff-ops-priv base-clone: check alone, save and remove with check's plan and a name, restore with a name; no path"
   # agy-cap (w9491): read only; --json and --percent N (a number) only.
   [ "$(upriv agy-cap)" = "FFFCTL [agy-cap]" ] || fail "priv: agy-cap: $(upriv agy-cap)"
   [ "$(upriv agy-cap --percent 50 --json)" = "FFFCTL [agy-cap] [--percent] [50] [--json]" ] || fail "priv: agy-cap --percent 50 --json: $(upriv agy-cap --percent 50 --json)"
@@ -301,7 +390,15 @@ EOF
   [ "$(upriv vault help)" = "FFFCTL [vault] [help]" ] || fail "priv: vault help: $(upriv vault help)"
   [ "$(upriv machine-credential list)" = "FFFCTL [machine-credential] [list]" ] || fail "priv: machine-credential list: $(upriv machine-credential list)"
   [ "$(upriv migrate --help)" = "FFFCTL [migrate] [--help]" ] || fail "priv: migrate --help: $(upriv migrate --help)"
-  for bad in 'vault' 'vault list extra' 'vault list --names extra' 'vault list --file x' 'vault list --stdin' 'vault help extra' 'vault get x' 'vault show x' 'vault status' \
+  # What BEAST's move left (w11650): the comparison reads only; the removal takes a name, and the ID the comparison printed.
+  [ "$(upriv migrate --leftovers)" = "FFFCTL [migrate] [--leftovers]" ] || fail "priv: migrate --leftovers"
+  [ "$(upriv migrate --leftovers --all)" = "FFFCTL [migrate] [--leftovers] [--all]" ] || fail "priv: migrate --leftovers --all"
+  [ "$(upriv migrate --remove-leftovers --by lothsahn --seen 0123456789abcdef)" = "FFFCTL [migrate] [--remove-leftovers] [--by] [lothsahn] [--seen] [0123456789abcdef]" ] || fail "priv: migrate --remove-leftovers"
+  [ "$(upriv migrate --remove-leftovers --by ben --seen 0123456789abcdef --lose 3)" = "FFFCTL [migrate] [--remove-leftovers] [--by] [ben] [--seen] [0123456789abcdef] [--lose] [3]" ] || fail "priv: migrate --remove-leftovers --lose"
+  for bad in 'migrate --leftovers x' 'migrate --leftovers --remove' 'migrate --leftovers --all x' 'migrate --remove-leftovers' 'migrate --remove-leftovers --by lothsahn' \
+    'migrate --remove-leftovers --by kyled --seen 0123456789abcdef' 'migrate --remove-leftovers --by ben --seen ../x' 'migrate --remove-leftovers --by ben --seen 0123456789abcdef --lose' \
+    'migrate --remove-leftovers --by ben --seen 0123456789abcdef --lose x' 'migrate --remove-leftovers --by ben --seen 0123456789abcdef /srv/fff/data' \
+    'vault' 'vault list extra' 'vault list --names extra' 'vault list --file x' 'vault list --stdin' 'vault help extra' 'vault get x' 'vault show x' 'vault status' \
     'vault init' 'vault init --new-key' 'vault export-key --out /tmp/k' 'vault new-key /tmp/k' 'vault add --name x --kind claude --stdin' 'vault put --name x --kind claude --stdin' \
     'vault rotate x --stdin' 'vault grant x --disable' 'vault remove x' 'vault --help' 'vault -h' 'vault LIST' \
     'machine-credential' 'machine-credential list extra' 'machine-credential issue m5 --out /tmp/c' 'machine-credential revoke m5' \
@@ -388,6 +485,54 @@ EOF
   rc=0; out=$(upriv restart) || rc=$?
   if [ "$rc" -ne 2 ] || ! printf '%s' "$out" | matches 'no restart was asked for'; then fail "priv: a restart grant worked twice (exit $rc): $out"; fi
   echo "ok: fff-ops-priv restart needs the restart grant (not a deploy's), uses it up once, takes no option, and runs fffctl restart --no-wait"
+  # cell start (w11544): only with a cell-start grant, once, for the cell it names; it leaves root's fff-cell-apply a request.
+  cg=$tmp/fffroot/data/ops-cell-start.grant
+  creq=$tmp/fffroot/data/cell-requests/shop.json
+  mkdir -p "${creq%/*}"
+  chown "$(stat -c %U:%G "$tmp/fffroot/data")" "${creq%/*}"
+  # cell_grant CELL EXPIRES [MEM]
+  cell_grant() { printf '{"by":"lothsahn","expires":"%s","cell":"%s","memoryMax":"%s"}\n' "$2" "$1" "${3:-}" >"$cg"; }
+  # no_start WORDS ARGS...: a cell start that must be refused, saying WORDS, before anything is asked of root.
+  no_start() {
+    local words=$1
+    shift
+    rc=0; out=$(upriv cell start "$@") || rc=$?
+    if [ "$rc" -ne 2 ] || ! printf '%s' "$out" | matches -- "$words"; then fail "priv: cell start $*: not refused with '$words' (exit $rc): $out"; fi
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: a refused cell start $* reached fffctl: $out"; fi
+    [ ! -e "$creq" ] || fail "priv: a refused cell start $* left a request"
+  }
+  printf '{"by":"lothsahn","expires":"%s"}\n' "$later" >"$rg"
+  no_start 'no cell start was asked for' shop
+  [ -e "$rg" ] || fail "priv: a cell start used up the restart grant"
+  rm -f "$rg"
+  cell_grant shop 2020-01-01T00:00:00Z
+  no_start 'ran out' shop
+  [ ! -e "$cg" ] || fail "priv: an expired cell-start grant was kept"
+  cell_grant shop "$later"
+  no_start 'nothing more' shop --memory-max 3G
+  no_start 'nothing more' '../shop'
+  no_start 'nothing more'
+  [ -e "$cg" ] || fail "priv: a refused form used up the cell-start grant"
+  no_start 'the grant is for cell shop' legal
+  [ ! -e "$cg" ] || fail "priv: a grant for another cell was kept"
+  cell_grant shop "$later" '2G --wipe'
+  no_start 'not a size' shop
+  cell_grant shop "$later" 2G
+  echo '{}' >"$creq"
+  rc=0; out=$(upriv cell start shop) || rc=$?
+  if [ "$rc" -ne 2 ] || ! printf '%s' "$out" | matches 'still acting on another request'; then fail "priv: a cell start over a waiting request (exit $rc): $out"; fi
+  [ "$(cat "$creq")" = '{}' ] || fail "priv: a cell start replaced a waiting request"
+  [ -e "$cg" ] || fail "priv: a cell start that had to wait used up its grant"
+  rm -f "$creq"
+  rc=0; out=$(upriv cell start shop) || rc=$?
+  [ "$rc" -eq 0 ] || fail "priv: cell start with a fresh grant exited $rc: $out"
+  printf '%s' "$out" | matches -F 'FFFCTL [cell] [start] [shop] [--check] [--memory-max] [2G]' || fail "priv: cell start did not check first: $out"
+  [ "$(jq -c '[.v, .action, .id, .by, .memoryMax]' "$creq")" = '[1,"start","shop","lothsahn","2G"]' ] || fail "priv: cell start's request: $(cat "$creq")"
+  [ ! -e "$cg" ] || fail "priv: the cell-start grant was not used up"
+  [ "$(find "${creq%/*}" -type f | wc -l)" -eq 1 ] || fail "priv: cell start left more than its request: $(ls -A "${creq%/*}")"
+  rm -f "$creq"
+  no_start 'no cell start was asked for' shop
+  echo "ok: fff-ops-priv cell start needs a grant that names that cell, uses it up once, and only leaves root a checked request"
   echo "ok: fff-ops-priv passes vault list [--names], vault help, machine-credential list and migrate --help to fffctl, and refuses every other vault, machine-credential and migrate form"
   # ---- apikey (w1415): a member login's API key. fffctl (a fake that logs its words and writes a key to --out) mints it;
   # the machine (a fake ssh that runs the command in a home of its own) stores it. The key reaches that file and no output.
@@ -496,17 +641,21 @@ EOF
   kpriv user add kyled --projects light-tree --by ben >/dev/null || fail "priv: user add without a name failed"
   kpriv user probe --like kyled --by ben >/dev/null || fail "priv: user probe --like failed"
   kpriv user probe --projects final-factory,lens-scout --browser master-view --by ben >/dev/null || fail "priv: user probe --browser failed"
+  kpriv user probe --projects final-factory --open att_oddd7gnrdon2,/srv/fff/review/w1-x/a.png --by lothsahn >/dev/null || fail "priv: user probe --open failed"
+  if kpriv user probe --projects final-factory --open '/srv/fff/review/a b' --by ben >/dev/null 2>&1; then fail "priv: user probe --open took a space"; fi
   kpriv user probe --like kyled --browser master-view --by lothsahn >/dev/null || fail "priv: user probe --like --browser failed"
   kpriv user probe --projects final-factory,wingman --owner --browser picker --by ben >/dev/null || fail "priv: user probe --owner --browser failed"
   kpriv user link kyled --by ben >/dev/null || fail "priv: user link failed"
   kpriv user link kyled --hours 48 --by ben >/dev/null || fail "priv: user link --hours failed"
-  [ "$(cat "$klib/fffctl.log")" = "$(printf 'user list\nuser delete w1021-test --by lothsahn --members-only\nuser admin ben --by ben\nuser add kyled --projects light-tree --name Kyle Daling --by ben\nuser add kyled --projects light-tree --by ben\nuser probe --like kyled --by ben\nuser probe --projects final-factory,lens-scout --browser master-view --by ben\nuser probe --like kyled --browser master-view --by lothsahn\nuser probe --projects final-factory,wingman --owner --browser picker --by ben\nuser link kyled --by ben\nuser link kyled --hours 48 --by ben')" ] || fail "priv: user list, delete, admin, add, probe, probe --browser and link: $(cat "$klib/fffctl.log")"
+  [ "$(cat "$klib/fffctl.log")" = "$(printf 'user list\nuser delete w1021-test --by lothsahn --members-only\nuser admin ben --by ben\nuser add kyled --projects light-tree --name Kyle Daling --by ben\nuser add kyled --projects light-tree --by ben\nuser probe --like kyled --by ben\nuser probe --projects final-factory,lens-scout --browser master-view --by ben\nuser probe --projects final-factory --open att_oddd7gnrdon2,/srv/fff/review/w1-x/a.png --by lothsahn\nuser probe --like kyled --browser master-view --by lothsahn\nuser probe --projects final-factory,wingman --owner --browser picker --by ben\nuser link kyled --by ben\nuser link kyled --hours 48 --by ben')" ] || fail "priv: user list, delete, admin, add, probe, probe --browser and link: $(cat "$klib/fffctl.log")"
   echo "ok: fff-ops-priv user passes list, delete only for a member login, --by ben or lothsahn, with --members-only, admin only as 'admin ben --by ben', and add, probe (with --browser) and link (--by ben, never ben's or lothsahn's login); it refuses every other word"
   # ---- migrate-h4 (w8946): dry-run, status, help; apply and rollback (--join) asynchronously (--no-wait) for Ben only.
-  for bad in 'migrate-h4' 'migrate-h4 run-request' 'migrate-h4 status extra' 'migrate-h4 help extra' \
+  for bad in 'migrate-h4' 'migrate-h4 run-request' 'migrate-h4 rehearse-rollback extra' 'migrate-h4 check-reports extra' 'migrate-h4 restore-reports' 'migrate-h4 restore-reports --by kyled' 'migrate-h4 check-files extra' 'migrate-h4 check-files --missing extra' 'migrate-h4 copy-files' 'migrate-h4 copy-files --by kyled' 'migrate-h4 undo-copy-files' 'migrate-h4 free-originals --apply' 'migrate-h4 free-originals --by lothsahn' 'migrate-h4 free-originals --apply --by kyled' 'migrate-h4 check-chats extra' 'migrate-h4 restore-chats' 'migrate-h4 restore-chats --by kyled' 'migrate-h4 undo-restore-chats' 'migrate-h4 status extra' 'migrate-h4 help extra' \
     'migrate-h4 apply' 'migrate-h4 apply --by lothsahn' 'migrate-h4 apply --port 80 --by ben' \
     'migrate-h4 apply --agy-owner other --by ben' 'migrate-h4 apply --backup-target -oProxyCommand=sh --by ben' \
+    'migrate-h4 apply --computers beast --by ben' 'migrate-h4 apply --computers beast=2/1;id --by ben' \
     'migrate-h4 apply --backup-dir ../escape --by ben' 'migrate-h4 apply --public-url https://evil --by ben' \
+    'migrate-h4 dry-run --measure-minutes 31' 'migrate-h4 dry-run --measure-minutes x' 'migrate-h4 dry-run --backup-dir ../x' \
     'migrate-h4 rollback' 'migrate-h4 rollback --by lothsahn' 'migrate-h4 rollback --restore-backup /tmp/x --by ben'; do
     clear_logs
     rc=0
@@ -518,9 +667,23 @@ EOF
   clear_logs
   kpriv migrate-h4 dry-run >/dev/null || fail "priv: migrate-h4 dry-run failed"
   kpriv migrate-h4 dry-run --port 7411 --agy-owner hub >/dev/null || fail "priv: migrate-h4 dry-run opts failed"
+  kpriv migrate-h4 dry-run --backup-target m3 --backup-dir fff-h4-backups --measure-minutes 20 >/dev/null || fail "priv: migrate-h4 dry-run backup opts failed"
+  kpriv migrate-h4 rehearse-rollback >/dev/null || fail "priv: migrate-h4 rehearse-rollback failed"
+  kpriv migrate-h4 check-reports >/dev/null || fail "priv: migrate-h4 check-reports failed"
+  kpriv migrate-h4 restore-reports --by lothsahn >/dev/null || fail "priv: migrate-h4 restore-reports failed"
+  kpriv migrate-h4 check-files >/dev/null || fail "priv: migrate-h4 check-files failed"
+  kpriv migrate-h4 check-files --missing >/dev/null || fail "priv: migrate-h4 check-files --missing failed"
+  kpriv migrate-h4 copy-files --by lothsahn >/dev/null || fail "priv: migrate-h4 copy-files failed"
+  kpriv migrate-h4 undo-copy-files --by ben >/dev/null || fail "priv: migrate-h4 undo-copy-files failed"
+  kpriv migrate-h4 free-originals >/dev/null || fail "priv: migrate-h4 free-originals failed"
+  kpriv migrate-h4 free-originals --apply --by lothsahn >/dev/null || fail "priv: migrate-h4 free-originals --apply failed"
+  kpriv migrate-h4 check-chats >/dev/null || fail "priv: migrate-h4 check-chats failed"
+  kpriv migrate-h4 check-chats --missing >/dev/null || fail "priv: migrate-h4 check-chats --missing failed"
+  kpriv migrate-h4 restore-chats --by lothsahn >/dev/null || fail "priv: migrate-h4 restore-chats failed"
+  kpriv migrate-h4 undo-restore-chats --by ben >/dev/null || fail "priv: migrate-h4 undo-restore-chats failed"
   kpriv migrate-h4 status >/dev/null || fail "priv: migrate-h4 status failed"
-  kpriv migrate-h4 apply --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben >/dev/null || fail "priv: migrate-h4 apply failed"
+  kpriv migrate-h4 apply --port 7411 --agy-owner hub --computers beast=12/6,lothlaptop=out --backup-target biscuit --backup-dir fff-h4-backups --by ben >/dev/null || fail "priv: migrate-h4 apply failed"
   kpriv migrate-h4 rollback --by ben >/dev/null || fail "priv: migrate-h4 rollback failed"
-  [ "$(cat "$klib/fffctl.log")" = "$(printf 'migrate-h4 dry-run\nmigrate-h4 dry-run --port 7411 --agy-owner hub\nmigrate-h4 status\nmigrate-h4 apply --no-wait --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben\nmigrate-h4 rollback --no-wait --by ben')" ] || fail "priv: migrate-h4 args: $(cat "$klib/fffctl.log")"
+  [ "$(cat "$klib/fffctl.log")" = "$(printf 'migrate-h4 dry-run\nmigrate-h4 dry-run --port 7411 --agy-owner hub\nmigrate-h4 dry-run --backup-target m3 --backup-dir fff-h4-backups --measure-minutes 20\nmigrate-h4 rehearse-rollback\nmigrate-h4 check-reports\nmigrate-h4 restore-reports --by lothsahn\nmigrate-h4 check-files\nmigrate-h4 check-files --missing\nmigrate-h4 copy-files --by lothsahn\nmigrate-h4 undo-copy-files --by ben\nmigrate-h4 free-originals\nmigrate-h4 free-originals --apply --by lothsahn\nmigrate-h4 check-chats\nmigrate-h4 check-chats --missing\nmigrate-h4 restore-chats --by lothsahn\nmigrate-h4 undo-restore-chats --by ben\nmigrate-h4 status\nmigrate-h4 apply --no-wait --port 7411 --agy-owner hub --computers beast=12/6,lothlaptop=out --backup-target biscuit --backup-dir fff-h4-backups --by ben\nmigrate-h4 rollback --no-wait --by ben')" ] || fail "priv: migrate-h4 args: $(cat "$klib/fffctl.log")"
   echo "ok: fff-ops-priv migrate-h4 passes dry-run, status, apply --no-wait --by ben, and rollback --no-wait --by ben; refuses run-request and bad options"
 fi

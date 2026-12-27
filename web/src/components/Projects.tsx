@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ApiError, api, type Account, type AdminProject, type CellState, type EnrolledMachine, type PeopleView } from '../api';
 import { PAGE_PATH } from '../base';
 import { logout, switchProject, toast, toastError, useStore } from '../store';
+import { OwnerMachinesAdmin } from './OwnerMachines';
 import { inPage } from './ProjectTabs';
 import type { UserRole } from '../../../shared/types';
 
@@ -77,7 +78,7 @@ export function NewProjectForm({ onAdded, onCancel, autoFocus }: { onAdded: (p: 
     setBusy(true);
     try {
       const r = await api.addProject({ id: slug, name: name.trim(), ...(remote ? { url: url.trim(), machine: machine.trim().toLowerCase() } : {}) });
-      toast(remote ? `Added ${r.project.name}: its logins come in once it answers as this portal's${r.warning ? `. ${r.warning}` : ''}` : `Added ${r.project.name}: its server is being made`);
+      toast(remote ? `Added ${r.project.name}: its logins come in once it answers as this portal's${r.warning ? `. ${r.warning}` : ''}` : `Added ${r.project.name}: its server is being made`, r.warning ? 'warn' : 'info');
       setName('');
       setId(null);
       setUrl('');
@@ -152,7 +153,7 @@ function cellLabel(p: AdminProject, c: CellState | undefined): string {
   if (p.builtIn) return "runs on the portal's own server";
   if (c?.pending === 'archive') return 'stopping';
   if (p.archived) return 'archived';
-  if (c?.pending === 'create') return 'waiting for the server to start it';
+  if (c?.pending === 'create' || c?.pending === 'start') return 'waiting for the server to start it';
   if (c?.last && !c.last.ok) return `failed: ${c.last.error ?? 'no reason given'}`;
   if (c?.last?.ok) return 'started';
   if (p.cell?.url) return `on ${p.cell.machine ?? 'another computer'}${p.importLogins ? ', its logins not in yet' : ''}`;
@@ -162,18 +163,21 @@ function cellLabel(p: AdminProject, c: CellState | undefined): string {
 /**
  * w8913 S3 (docs/multi-project.md §5, §7): the machines a project's work runs on, each with its cap (its most agents at once
  * there) and reserve (the agents it is owed there when it has work waiting). Assigning one starts the project's own daemon
- * on it, beside Final Factory's; unassigning stops that daemon and leaves its folder.
+ * on it, beside Final Factory's; unassigning stops that daemon and leaves its folder. w11545: Final Factory itself needs the
+ * full profile (its game sandboxes and Unity editors); the server refuses it a light one.
  */
 function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () => Promise<void>; enrolled?: EnrolledMachine[] }) {
   const [busy, setBusy] = useState(false);
   const [machine, setMachine] = useState('');
   const [cap, setCap] = useState(2);
   const [reserve, setReserve] = useState(1);
-  const act = async (what: () => Promise<{ warning?: string }>, said: string) => {
+  const full = p.id === 'final-factory';
+  const act = async <T extends { warning?: string }>(what: () => Promise<T>, saying: string | ((r: T) => string)) => {
     setBusy(true);
     try {
       const r = await what();
-      toast(r.warning ? `${said}. ${r.warning}` : said);
+      const said = typeof saying === 'string' ? saying : saying(r);
+      toast(r.warning ? `${said}. ${r.warning}` : said, r.warning ? 'warn' : 'info');
       await reload();
     } catch (e) {
       toastError(e);
@@ -199,13 +203,17 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
               )}
               <small className="dim">
                 cap {s.cap ?? 2}, reserve {s.reserve ?? 1}
+                {s.pendingAssign ? ' · waits for the computer to come online' : ''}
+                {s.leaving ? ' · leaving: its workers there finish first' : ''}
+                {s.lapsed ? ' · not connected any more: assign it again or remove it' : ''}
               </small>{' '}
               <button
                 type="button"
                 className="btn btn-xs btn-ghost danger-hover"
                 disabled={busy}
                 onClick={() => {
-                  if (confirm(`Unassign ${m} from ${p.name}? Its daemon for ${p.name} stops there; its folder stays.`)) void act(() => api.unassignMachine(p.id, m), `Unassigned ${m} from ${p.name}`);
+                  const what = s.profile === 'full' ? `Its workers there finish first, then its daemon for ${p.name} stops.` : `Its daemon for ${p.name} stops there; its folder stays.`;
+                  if (confirm(`Unassign ${m} from ${p.name}? ${what}`)) void act(() => api.unassignMachine(p.id, m), (r) => (r.leaving ? `${m} leaves ${p.name} once its workers there have finished` : `Unassigned ${m} from ${p.name}`));
                 }}
               >
                 Unassign
@@ -220,7 +228,7 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
         className="project-machine-new"
         onSubmit={(e) => {
           e.preventDefault();
-          void act(() => api.assignMachine(p.id, id, { cap, reserve }), `Assigned ${id} to ${p.name}: its daemon there starts`);
+          void act(() => api.assignMachine(p.id, id, { cap, reserve, ...(full ? { profile: 'full' as const } : {}) }), (r) => (r.pendingAssign ? `${id} joins ${p.name} when it comes online` : `Assigned ${id} to ${p.name}: its daemon there starts`));
         }}
       >
         {/* w8986: a picker of the enrolled computers (one that cannot take it says why); free text only where none is listed. */}
@@ -278,7 +286,7 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
       const said = [`${r.added.length} added${r.added.length ? ` (${r.added.join(', ')})` : ''}`];
       if (r.kept.length) said.push(`kept as they are here: ${r.kept.map((k) => k.username).join(', ')} (give them ${p.name} below if they are the same people)`);
       if (r.refused.length) said.push(`refused: ${r.refused.map((k) => `${k.username} (${k.why})`).join(', ')}`);
-      toast(`${p.name}'s logins: ${said.join('; ')}`);
+      toast(`${p.name}'s logins: ${said.join('; ')}`, r.kept.length || r.refused.length ? 'warn' : 'info');
       await reload();
     } catch (e) {
       toastError(e);
@@ -292,6 +300,7 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
         Each project has its own page, people and work. Its work runs on the computers assigned to it: cap is the most agents it runs there at once, reserve the agents kept for it there while it has work
         waiting.
       </p>
+      <OwnerMachinesAdmin view={view} reload={reload} />
       <ul className="vault-list">
         {view.projects.map((p) => (
           <li key={p.id} className={`vault-row project-admin${p.archived ? ' archived' : ''}`} data-testid={`admin-project-${p.id}`}>

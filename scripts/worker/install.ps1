@@ -110,6 +110,11 @@
   signal fence on macOS and Linux (docs/worker-fence.md "Per-slot fence"); any OS writes it. warn logs each change in the root
   folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet (the daemon runs it as
   warn); off (the default) stops the watch. Takes effect at the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER OwnTemp
+  With -Update (w11505): set daemon.json's ownTemp, as ops_worker machine_update own_temp does, every OS: each worker writes
+  temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would
+  refuse, refusing nothing; on refuses it (on Windows the worker starts under a write-restricted token); off (the default) is
+  the way back. It applies to workers started after it. Left out: the install keeps what it has.
 .PARAMETER SlotClaudeHome
   With -Update (w5616): set daemon.json's slotClaudeHome, as ops_worker machine_update slot_claude_home does: each sandbox
   slot's own Claude Code home, every OS (docs/worker-fence.md "Per-slot Claude Code home"). warn
@@ -123,11 +128,11 @@
   slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at
   the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER FfuCacheShare
-  With -Update (w8814, a prototype on LothDesktop only): set daemon.json's ffuCacheShare, as ops_worker machine_update
-  ffu_cache_share does, every OS. on: ffu slots on this machine share one cargo home (<root>/cache/ffu-shared/cargo) and one
-  sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS), and a released slot's target folder is
-  deleted; off or unset: each slot keeps its own, as before. Takes effect at the daemon's next start. Left out: the install
-  keeps what it has.
+  With -Update (w8814/w9593): set daemon.json's ffuCacheShare, as ops_worker machine_update ffu_cache_share does, every OS.
+  cargo: ffu slots share one cargo home (<root>/cache/ffu-shared/cargo) while keeping each slot's target warm on release and
+  the existing sccache store; on: also shares one sccache store (<root>/cache/ffu-shared/sccache, capped, no SCCACHE_BASEDIRS)
+  and deletes a released slot's target folder; off or unset: each slot keeps its own, as before. Takes effect at the daemon's
+  next start. Left out: the install keeps what it has.
 .PARAMETER RustBuildJobs
   With -Update (w5768, docs/worker-caps.md): cap the parallel rustc and linker jobs of every worker this machine's daemon starts, as
   ops_worker machine_update rust_build_jobs does, every OS: a whole number from 1 to 256 is written as daemon.json's
@@ -146,15 +151,35 @@
   daemon's default) only logs what would go, on deletes, off is the way back. Takes effect at the daemon's next start. Left
   out: the install keeps what it has.
 
+.PARAMETER SandboxRootLock
+  With -Update (w11589): set daemon.json's sandboxRootLock, as ops_worker machine_update sandbox_root_lock does: whether a
+  worker may make files and folders right in <root>\sandboxes and its agent-work. warn (the default) changes no label and
+  counts what on would refuse; on refuses it, and puts the old label back if its own check fails; off is the way back.
+  Takes effect at the daemon's next start. Left out: the install keeps what it has.
+
+.PARAMETER FfuSlotsLock
+  With -Update (w11592): set daemon.json's ffuSlotsLock, as ops_worker machine_update ffu_slots_lock does: whether a
+  worker may make files and folders right in <root>\ffu-sandboxes. warn (the default) changes no label and
+  counts what on would refuse; on (needs ffuSlotLease; warn without it) refuses it, puts the old label back if its own check fails; off is the way back.
+  Takes effect at the daemon's next start. Left out: the install keeps what it has.
+
 .PARAMETER FfuTakeAdmission
   With -Update (w8726): set daemon.json's ffuTakeAdmissionMode (ffu-slot take's admission by projected disk need, every OS), as ops_worker
-  machine_update ffu_take_admission does. off, warn or on; the default is warn, which only logs "would wait"; on makes a take wait
+  machine_update ffu_take_admission does. off, warn or on; the default is on (w10363); warn only logs "would wait"; on makes a take wait
   (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start. Left out: the install keeps what it has.
 
 .PARAMETER RunnerTargetCap
   With -Update (w8741): set daemon.json's runnerTargetMode (w6291, an idle FFU CI runner's cargo target: stale units, then
   the 24 GB cap), as ops_worker machine_update runner_target_cap does, every OS. off (the daemon's default) leaves it, warn
   only logs what would go, on deletes. Takes effect at the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER SmallLeavings
+  With -Update (w11366): set daemon.json's smallLeavingsMode (w11175, small leavings of gone sandboxes, tools and runs), as
+  ops_worker machine_update small_leavings does, every OS. warn (the daemon's default) only logs what would go, on deletes,
+  off is the way back. Takes effect at the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER PlayerCache
+  With -Update (w11366): set daemon.json's playerCacheMode (w11176, shared player cache entries by the rule ff-leftovers
+  shares), as ops_worker machine_update player_cache does, every OS. warn (the daemon's default) only logs what would go, on
+  deletes, off is the way back. Takes effect at the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER HelperHeal
   With -Update (w6913): set daemon.json's helperHeal, as ops_worker machine_update helper_heal does. on (the default):
   an update over the daemon's link that finds this PC off what the installer gives every Windows worker (firewall
@@ -204,8 +229,8 @@
   child Medium, so workers cannot write there; warn only logs it (the recovery). Left out: the install keeps what it has.
 .PARAMETER WinCiFirst
   With -Update (w6110, machine/ciFirstWin.ts): set what the daemon does about the agents' processes beside a CI job on a
-  Windows CI-first machine in daemon.json (winCiFirst), as ops_worker machine_update win_ci_first does: enforce lowers the
-  processes agents' tools start to BelowNormal while a job runs, warn (the default) only logs what they take (the
+  Windows CI-first machine in daemon.json (winCiFirst), as ops_worker machine_update win_ci_first does: enforce lowers
+  agents' FFU servers, bots and windowless runs, never a build, to BelowNormal while a job runs, warn (the default) only logs what they take (the
   recovery), off stops it. Left out: the install keeps what it has.
 .PARAMETER RunnerPriority
   With -Update (w6163, machine/runnerPriority.ts): set what the daemon does about the ffu CI runners' scheduled tasks and
@@ -281,21 +306,27 @@ param(
     [ValidateSet('warn', 'on')][string]$HostRestage,
     [ValidateSet('off', 'warn', 'on')][string]$LongRuns,
     [ValidateSet('off', 'warn', 'enforce')][string]$RunnerEnvHeal,
+    [ValidateSet('off', 'warn', 'enforce')][string]$RunnerListenerHeal,
     [ValidateSet('off', 'refuse')][string]$WorkerSsh,
     [ValidateSet('off', 'warn')][string]$LiveRunGuard,
     [ValidateSet('off', 'configs', 'home', 'path', 'configs+path', 'home+path')][string]$WorkerIsolation,
     [ValidateSet('off', 'warn')][string]$ReadLog,
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
+    [ValidateSet('off', 'warn', 'on')][string]$OwnTemp,
+    [ValidateSet('off', 'warn', 'on')][string]$SandboxRootLock,
+    [ValidateSet('off', 'warn', 'on')][string]$FfuSlotsLock,
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
     [ValidateSet('off', 'on', 'start')][string]$FfuSlotLease,
-    [ValidateSet('off', 'on')][string]$FfuCacheShare,
+    [ValidateSet('off', 'cargo', 'on')][string]$FfuCacheShare,
     [string]$RustBuildJobs,
     [ValidateSet('off', 'warn', 'on')][string]$FfuTakeSweep,
     [ValidateSet('off', 'warn', 'on')][string]$FfuFirstSweep,
     [ValidateSet('off', 'warn', 'on')][string]$DeadSlotCache,
     [ValidateSet('off', 'warn', 'on')][string]$FfuTakeAdmission,
     [ValidateSet('off', 'warn', 'on')][string]$RunnerTargetCap,
+    [ValidateSet('off', 'warn', 'on')][string]$SmallLeavings,
+    [ValidateSet('off', 'warn', 'on')][string]$PlayerCache,
     [ValidateSet('off', 'warn', 'on')][string]$HelperHeal,
     [ValidateSet('warn', 'enforce')][string]$MachineConfig,
     [ValidateSet('warn', 'enforce')][string]$MachineConfigWriters,
@@ -587,12 +618,16 @@ if ($Update) {
     if ($HostRestage) { $argv += @('--host-restage', $HostRestage) }
     if ($LongRuns) { $argv += @('--long-runs', $LongRuns) }
     if ($RunnerEnvHeal) { $argv += @('--runner-env-heal', $RunnerEnvHeal) }
+    if ($RunnerListenerHeal) { $argv += @('--runner-listener-heal', $RunnerListenerHeal) }
     if ($WorkerSsh) { $argv += @('--worker-ssh', $WorkerSsh) }
     if ($LiveRunGuard) { $argv += @('--live-run-guard', $LiveRunGuard) }
     if ($WorkerIsolation) { $argv += @('--worker-isolation', $WorkerIsolation) }
     if ($ReadLog) { $argv += @('--read-log', $ReadLog) }
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
+    if ($OwnTemp) { $argv += @('--own-temp', $OwnTemp) }
+    if ($SandboxRootLock) { $argv += @('--sandbox-root-lock', $SandboxRootLock) }
+    if ($FfuSlotsLock) { $argv += @('--ffu-slots-lock', $FfuSlotsLock) }
     if ($SlotClaudeHome) { $argv += @('--slot-claude-home', $SlotClaudeHome) }
     if ($FfuSlotLease) { $argv += @('--ffu-slot-lease', $FfuSlotLease) }
     if ($FfuCacheShare) { $argv += @('--ffu-cache-share', $FfuCacheShare) }
@@ -603,6 +638,8 @@ if ($Update) {
     if ($DeadSlotCache) { $argv += @('--dead-slot-cache', $DeadSlotCache) }
     if ($FfuTakeAdmission) { $argv += @('--ffu-take-admission', $FfuTakeAdmission) }
     if ($RunnerTargetCap) { $argv += @('--runner-target-cap', $RunnerTargetCap) }
+    if ($SmallLeavings) { $argv += @('--small-leavings', $SmallLeavings) }
+    if ($PlayerCache) { $argv += @('--player-cache', $PlayerCache) }
     if ($HelperHeal) { $argv += @('--helper-heal', $HelperHeal) }
     if ($MachineConfig) { $argv += @('--machine-config', $MachineConfig) }
     if ($MachineConfigWriters) { $argv += @('--machine-config-writers', $MachineConfigWriters) }

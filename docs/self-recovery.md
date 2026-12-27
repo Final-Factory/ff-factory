@@ -108,6 +108,8 @@ flag `diskCleanup` (WorkItem.diskCleanup, `{ machine, by, at }`), and its worker
   LaunchSpec when a request it serves, open or stalled, is a clean-up of that machine; the daemon's `startRefusal`
   (machine/daemon.ts) passes it to the guard's `blockReason('agent', { diskCleanup })` (server/hostHealth.ts). An older
   daemon ignores the field, and the worker waits as before.
+- **Past `noNewHeavyWork` too** (w11636): the flag also lets the request start on that machine while it takes no new heavy
+  work, unless the request is marked as building something (docs/machines.md, "noNewHeavyWork").
 - **The floor**: `DISK_CLEANUP_FLOOR_GB`, 3 GB (shared/types.ts). Below it on any low volume (for a Dev Drive's host
   volume, the room its file can still grow), even a clean-up worker waits, with "disk space is below the clean-up
   floor". Why 3: a fresh worker with one clone wrote 68 MB to its temp folder (measured on BEAST, 2026-11-06), so 3 GB
@@ -293,6 +295,13 @@ runner writes `clr-debug-pipe-*`, `dotnet-diagnostic-*` or a job's scratch into 
 - **Windows.** Each runner (the census' listeners and `<root>\ffu-runners\*` holding `.runner`) gets `TEMP`, `TMP`,
   `TMPDIR` and `DOTNET_EnableDiagnostics=0` in its `.env`, which Runner.Listener loads into its own environment at start
   (`LoadAndSetEnv`) and its workers inherit. A runner on C: would be written there too, said in the log.
+  It also gets `DOTNET_STARTUP_HOOKS`, a small library in `<root>\tools\runner-console` (w11484,
+  `machine/runnerConsoleHook.ts`). To cancel a step the runner gives up its hidden console and never takes it back, so
+  each program its clean-up steps then start opened a visible terminal window: 11 a cancelled FFU gate job, 204 on
+  LothLaptop on 2026-12-25 (measured). The library takes the hidden console back as the cancelled step ends. .NET starts
+  no program whose hook file is missing, so the daemon sets the variable only after it built the library and a program of
+  that runner started with it, looks at both on every pass, and empties the variable when either fails. A hook somebody
+  else put in that `.env` stays.
 
 A listener that started without it (macOS: `launchctl print`'s `environment` block lacks it; Windows: it started before
 `.env` last changed) is restarted **once**, and only while idle: no worker under it, its log not busy, not paused by a
@@ -369,7 +378,8 @@ value is named and counts as `warn`), beside `runner ownership:`. The heal still
 
 **A dead runner is started again on Windows (w8040).** The same setting also covers a runner registered in
 `<root>/ffu-runners/<dir>` (its `.runner` there) that has no listener for two looks in a row (a minute apart): the daemon
-starts it with its scheduled task, else its `run.cmd` (hostGuard.ts `runnerRestartScript`, which refuses if a listener or
+starts it with its scheduled task when that task opens no window (its program is `conhost --headless`, w11484), else its
+`run.cmd`, hidden (hostGuard.ts `runnerRestartScript`, which refuses if a listener or
 job already runs from it), at most every 10 minutes and 4 times in 24 hours (kept as `revived` in
 `<root>/tmp-daemon/runner-env.json`, so a daemon restart does not reset it), then it says `left for a person`. Never under a
 load-gate hold, while a runner move names the folder, while a job still runs from it, for a Windows service, for one whose
@@ -378,6 +388,29 @@ another folder. `"warn"` logs `would start it again` once; `"off"` does nothing.
 started only runners the daemon had restarted itself, so ffu-beast-2, whose listener and job were ended together at 19:36Z
 on 2026-12-03 after GitHub cancelled a job parked by its ci-park hook, stayed offline 5.6 hours through two daemon
 restarts. macOS has launchd's `KeepAlive` and Linux `runnerUnits.ts` for this. Tests: `server/w8040RunnerRevive.test.ts`.
+
+### Dead or stalled runner listeners are self-healed (w9597)
+
+On 2026-12-17 BEAST's `ffu-beast` `Runner.Listener.exe` stayed alive while its `_diag/Runner_*.log` stopped after a routine
+~51-minute token renewal (`15:08:56Z`) and its only GitHub `:443` socket stayed half-closed, leaving GitHub seeing the
+runner offline while the portal saw it running. `machine/runnerListenerHeal.ts` checks every owned registered CI runner
+once a minute on Windows, macOS and Linux:
+
+- **Dead listener:** no `Runner.Listener` process for 2 consecutive looks (while idle, unheld, not scaled off, not moving,
+  and registration not running elsewhere).
+- **Stalled listener:** alive and idle (no `Runner.Worker`, not `busy`, not paused, past 5-min resume grace), latest
+  `_diag/Runner_*.log` timestamp >= 75 minutes old (1.47x the 51-min renewal cadence), and no `ESTABLISHED` TCP `:443`
+  socket (`netstat -ano` on Windows, `ss -Htnp` on Linux, `lsof` on macOS) while at least one unpaused sibling listener
+  has one (when siblings exist), for 2 consecutive looks.
+- **Safety & rate limit:** never touches a runner with an active `Runner.Worker` or busy log (rechecked fresh right before
+  restart), never touches an operations runner, rate-limited to 3 restarts per runner in 24 h (10-min cooldown, persisted
+  in `tmp-daemon/runner-listener-heal.json`).
+- **Mode switch & status:** `daemon.json` `runnerListenerHeal` (`off` | `warn` | `enforce`, default `warn`, read at every
+  look; `--runner-listener-heal` / `-RunnerListenerHeal` / `ops_worker machine_update runner_listener_heal`). Per-runner
+  health (`healthy` / `stalled` / `dead`, mode, 24 h restart count) is reported on machine status (`shared/ciRunnerCounts.ts`).
+- **Restart-on-exit task/service settings:** Windows `runnerAdopt.ts` and the daemon task check set `RestartCount=999`,
+  `RestartInterval=PT1M`, `MultipleInstances=IgnoreNew`; Linux `ff-runner-recovery.conf` sets `Restart=always`; macOS
+  `runnerEnv.ts` ensures `KeepAlive=true` on LaunchAgent plists. Tests: `server/w9597RunnerListenerHeal.test.ts`.
 
 ### The runners' ci-park hook copies stay fresh (w6847)
 
@@ -681,6 +714,19 @@ once an hour. Tests: `server/w6902LicenseHeal.test.ts`.
 
 ### CI jobs go first on biscuit (w5322)
 
+**Since w10397 nothing is lowered here** (lothsahn, 2026-12-26: "Shouldn't all builds be normal priority?" and "run unity at
+normal priority"). `BISCUIT_CI_FIRST` is nice 0 and weights of 100: the tick gives the weights back to scopes an earlier
+version lowered, and logs CI jobs as before. A thread already at nice 19 stays there until it ends (an unprivileged process
+cannot lower a nice). The runner units still had `Nice=10` and `CPUWeight=50`, half of a build's share, until w11602.
+
+**CI runners get the same CPU share as builds (w11602)**, on every Linux computer: the daemon's runner units pass
+(`machine/runnerCpu.ts`, once a minute) writes the drop-in `ff-runner-cpu.conf` (`Nice=0`, `CPUWeight=100`) beside each
+runner unit and sets a running unit's weight with `systemctl --user set-property --runtime`, with no administrator right.
+No runner is restarted for it: the weight decides between a runner and a build, and applies at once, also to a job that
+runs; nice only orders threads inside one unit, so a running listener keeps its old nice until its next start (the
+`ci first:` line may say `nice 10, cpu.weight 100`). To turn it back: `"runnerCpuEqual": "off"` in that computer's
+daemon.json; within a minute the unit's own weight is set again and the drop-in removed. `"warn"` only logs. macOS has no such rule. What follows is the rule as it was, whose code remains.
+
 lothsahn, 2026-11-23: "Also make check runs urgent priority on biscuit by the framework so they go first." biscuit's ffu
 runner units were written in w2896 with `Nice=10` and `CPUWeight=50` so agents and editors got the CPU first, the opposite
 of what is wanted now. The runner units stay untouched (changing them is lothsahn's call). The daemon lowers its own work
@@ -699,35 +745,56 @@ there, so nice decides). GPU and memory are not shared out by either. Tests: `se
 
 ### CI jobs go first on LothDesktop (w6110)
 
+**Worker builds run at Normal beside CI too** (w10397, same words of lothsahn's). Windows' classes are strict and inherited:
+a build below Normal gets almost nothing beside CI's compilers (a Unity at BelowNormal used about 0.3 s of CPU in just under
+2 min, 1.5 s in 98 s at Normal, measured on LothDesktop at 100% CPU, Unity's own process only). So `enforce` lowers only what
+starts no build (`startsNoBuild`): `ffu-server`, `ffu-bots`, and `ffu`/`ffu-headless` without a window, plus live clients over
+`liveCores`. Everything else keeps its priority, whatever it is called: shells, scripts, cargo, compilers, Unity and all a
+build starts. The I/O priority is not touched. What an earlier version lowered is raised at the first tick, a CI job running
+or not. Sandbox editors run at Normal as well (`unity_below_normal` is off on every machine). The one thing that still lowers
+a build is a person's turn on that computer (`lowerBuild`, to Idle until the turn ends).
+
 On 2026-11-26 from 12:54 to 14:53 UTC a worker's planted CPU hogs (64 to 96 busy loops for w6066's failover test) ran at
 Normal priority on LothDesktop's 16 threads beside its two ffu runners, and their steps ran 10 to 25 times slower: a
 crosscheck of 1 to 4 min took 56 min and was cancelled at its timeout, clippy's build of 6.5 min took 50 min. Neither
 guard covered it: the CI load gate (w3305) only stops an idle runner from taking a job, and the biscuit section above is
 Linux only. Windows has no scopes or nice; it has priority classes, which a child process inherits.
 
-`machine/ciFirstWin.ts` (`WIN_CI_FIRST`: lothdesktop only, ticked once a minute from `machine/daemon.ts`) finds, while a
+`machine/ciFirstWin.ts` (every Windows machine via `winCiFirstSettings`, ticked once a minute from `machine/daemon.ts`,
+controlled by daemon.json `winCiFirst`: `off`, `warn` or `enforce`, w11403) finds, while a
 CI job runs, each agent host's processes by walking down from the host's own process. The walk never enters the host
-(its heartbeat), another host, the daemon or a runner's tree, and keeps a child only when its parent started before it
+(its heartbeat), another host, the daemon, a runner's tree, `Unity.Licensing.Client.exe`, `Unity Hub.exe`, or an owner's
+own Unity editor or game process outside agent trees/sandboxes, and keeps a child only when its parent started before it
 (Windows reuses pids and does not reparent orphans). With daemon.json `winCiFirst` unset or `warn` it sets nothing. It logs a `ci first:` line when a job
 starts or ends, and at most every 5 min while the agents' processes use 4 cores or more: the cores the machine, the jobs,
 each agent and the rest (editors, orphans, processes that ended) used over the last tick, and how many of the agents'
-tools' processes run above Idle. Editors the daemon starts are not under a host and count as the rest (the pool's
-`belowNormal` setting runs them BelowNormal where it is on); batch builds go to Idle.
+tools' processes run above the target priority.
 
 With `winCiFirst` `enforce` (set by `ops_worker machine_update win_ci_first enforce`, Windows only; read at the daemon's
-start) the same tick lowers those tools' processes to `BelowNormal` while a job runs (w9269; originally `Idle` before
-`machine/runnerPriority.ts` raised LothDesktop's runners to `Normal` in w6163 — `Idle` starved agents' `ffu.exe` to
-fake hangs beside CI builds, w9252), and what they start inherits it. Lower/raise events (and `bench quiet`
+start; unset stays `warn`) the same tick lowers the agents' tools that start no build (above) to `BelowNormal` CPU, not
+`Idle` (at `Idle`, w9252 measured 0.1 s CPU in 150 s), and restores them when the CI job ends or a timed bench or a person's
+turn starts (w9269, w11403). Lower/raise events (and `bench quiet`
 suspend/resume events) are delivered inline to the affected session's next tool result (`machine/agentHost.ts` `note`)
-and recorded in `portal_logs` under `source: "process_throttle"`:
-- **What is lowered**: an agent's tools only, what its claude starts (shells, cargo, rustc, python, players). The host and
-  its direct children (claude) keep their priority, so the agent's own loop and its heartbeat are not starved. No Unity
-  editor or what it started is lowered (one a lowered tool starts later inherits Idle), nor the daemon, another
-  host or a runner's tree. Windows reuses pids, so each tick reads every candidate's start time: a process started after
+and recorded in `portal_logs` under `source: "process_throttle"`. A notice counts every process, names at most 12 with
+game servers first, and a raise or resume says how long the longest was lowered or stopped (w10355):
+- **What is lowered**: FFU servers, bot fleets and windowless FFU runs among an agent's tools (what its claude starts).
+  The host and its direct children (claude) keep their priority, so the agent's own loop and its heartbeat are not starved.
+  Owners' own Unity editors and game processes, `Unity.Licensing.Client.exe`, `Unity Hub.exe`, the daemon, other hosts
+  and runners' trees are never lowered. Windows reuses pids, so each tick reads every candidate's start time: a process started after
   the listing could have been taken is left alone, and a host whose pid started after the host wrote its own record is no
-  host (a job's process that got it stays the job's). Between that read and the lowering a pid could still change hands
-  (milliseconds, against a listing at most 6 s old); that gap is accepted: the worst case is one process at Idle
-  until the job ends.
+  host (a job's process that got it stays the job's).
+- **Live game processes keep their priority** (w6596, w10355, w11403): a Final Factory player (`FinalFactory.exe`) and an
+  interactive FFU client window (`ffu` as a window or a connected client, not `--server`). Worker test servers
+  (`ffu-server*`, `ffu --server`) and bot fleets (`ffu-bots*`) are NOT raised back to Normal beside CI jobs (w11403:
+  raising them starved `check (Windows)` to a 2,700 s timeout); owners' own game processes are outside agent trees and
+  never lowered, and timed runs holding a bench lock keep Normal priority. Still tools: offline renders (`--still`,
+  `--clip`, `--offscreen`), `ffu --headless`, `ffu --audio`, `ffu-headless`, and any FFU process below a cargo test
+  binary (`target/.../deps/<name>-<hash>`).
+  One that inherited a lowered shell's class is raised to `Normal`, and its worker is told; while a job runs, a 5 s
+  check of the process listing (`sawNewLive`) finds new ones, so that takes about 15 s and not the next minute's tick.
+- **CI's share** (w10355): the live FFU processes together may use `liveCores` (6 of LothDesktop's 16 threads), judged
+  over 30 s or more (`LIVE_WINDOW_MS`). Over it, the heaviest are lowered until the rest fit, bots and windows before
+  any server, and stay lowered until no job runs. Their worker's notice says the cores were the reason.
 - **The hang watch** (w3673) reads exactly those tools' CPU; a silent agent with a tool at Idle beside a job at the
   last tick is kept and looked at again (`toolsLowered`), since starved tools say little about a hang.
 - **Only with a record**: what a tick is about to lower is written to `<root>/tmp-daemon/ci-first-lowered.json` (w8348) first; if that
@@ -772,7 +839,7 @@ and recorded in `portal_logs` under `source: "process_throttle"`:
 - **Recovery**: `ops_worker machine_update win_ci_first warn` (or `off`, which also stops the logging); the daemon restarts
   with it and raises everything back, needing nobody at the machine.
 
-Tests: `server/w6110CiFirstWin.test.ts`.
+Tests: `server/w6110CiFirstWin.test.ts`, `machine/processThrottle.test.ts`.
 
 ## 3. The VHDX policy
 
@@ -924,7 +991,8 @@ Now the host guard and every machine daemon clean up by themselves (`server/clea
 - **A pass every 15 minutes while free space is below the soft threshold** (`softFreeGB`), which also runs
   the rules that empty whole caches. On the portal's dedicated VM the soft threshold defaults to its warn level,
   **20 GB** (`hostSoftFreeGB`, w1101; it was warn + 40 = 120 GB for BEAST's sandbox drive, when the portal ran there and
-  kept sandboxes); on the machines it is **80 GB**. The volumes
+  kept sandboxes); on the machines it is **80 GB**. A computer with ffu slots
+  starts these passes under 45 GB of its sandbox drive already, above the 30 GB FFU work needs (w10337, docs/ffu-sandboxes.md, "Room for FFU work"). The volumes
   measured are the disk's: the home folder's, (host) the data folder's and `hostDiskPaths`, (machine) the clone's
   and the sandboxes'; the fullest one counts. A RAM-backed filesystem (tmpfs, ramfs) never counts, and the temp
   folder is shown apart (`temp` in the summary: RAM, or a disk volume of its own) unless it is on that disk (w566:
@@ -939,6 +1007,9 @@ Now the host guard and every machine daemon clean up by themselves (`server/clea
   58 min and removed nothing. The last one named its steps: `quick 21 min, regular 3 min, stale 28 min, own 0 min,
   listed 0 min`, then cut off 3 min into `remove`. The marker also carries what the pass had removed so far (`soFar`),
   and a cut-off pass says it: `... before it finished: it had removed 12 items (40.0 GB) by then; ...`.
+- **A resumed pass does the daemon's own first steps again when they last began more than 30 min ago** (`OWN_STEPS_MS`,
+  `ownAt` in the marker, w11194): the temp folder, the stopped and closed workers' clones and the test repositories. On BEAST
+  updates cut pass after pass off in one long later step (2026-12-25), and each resumed pass skipped the clones.
 - **Before that, a pass removed nothing until its whole plan was made, so a pass that a restart cut off was lost** (w5795). On
   LothDesktop on 2026-11-25 the daemon started 14 times in 13 hours, and its low passes finished 67 and 78 minutes after
   a start (cleanup-log.jsonl against the supervisor log). No pass finished from 10:35 to 14:49 UTC or after 14:49, while V:
@@ -951,6 +1022,12 @@ Now the host guard and every machine daemon clean up by themselves (`server/clea
     then (`removed`, `freedBytes`, before w8603 always 0) and the log line (`text`): on 2026-12-06 m3's and m5's passes cut
     off by deploy restarts showed in no portal log, and finding why took a worker on each machine (`cutOffEntry`,
     `server/cleanup.ts`).
+  - Since w11635 that entry also names what the pass had deleted (`removedAll`: path, size, rule, why, when; at most 1,000,
+    300 in the portal's copy, `removedMore` for the rest). On 2026-12-25 BEAST's cut-off pass had removed 62 items (28.8 GB) and
+    nobody could say which. Each delete is a line in `cleanup-pass-removed.jsonl` beside the marker before it starts
+    (`server/cleanupJournal.ts`; no fsync, so it survives the daemon's end, not a power cut), and a second line when it
+    ends; one with no second line reads "its delete had not ended". A resumed pass goes on with the same list and names the
+    first part's in its own entry (`earlierAll`). A sweep of many entries in one folder is one line, with their number.
   - The summary and the log carry `passMs` and `phasesMs`, which time each step: `regular`, `stale` or `cap`, `own`,
     `listed` (sizing what is kept for a person), `remove` and `ownRemove`.
   - **The `listed` step is bounded** (w8623). It only measures what the pass keeps for a person. On m3 on 2026-12-06 it
@@ -1040,7 +1117,9 @@ Git, `<root>\tools\git-session\<session>` (`server/sessionGit.ts`: hard links of
 the rest, about 0.25 s and no disk), and with daemon.json `sessionGitBash: "on"` gives it to the session as Claude Code's Git
 Bash and first on PATH: its `/tmp` is then its own `ffa-<session>`. That is the default (absent or `"on"`); the daemon logs
 `session git (w8269, on): <session> runs its own Git at ...` once per session, and a WARNING with the shared Git when the
-copy cannot be made. `"warn"` only makes and checks it; `"off"` does nothing.
+copy cannot be made. A refused rename of the finished `<session>.part` into place is tried 5 times over 2.5 s (w11594); after
+the last, the daemon also logs which workers' processes hold the folder (it cannot see a virus scanner), and the `.part` stays
+until that session's next start or, once the session is closed, the clean-up pass. `"warn"` only makes and checks it; `"off"` does nothing.
 The clean-up pass removes a closed session's Git without entering its junctions. macOS and Linux have one `/tmp` per machine
 and no way to give a process another without a mount namespace: TMPDIR is each session's own, and the fence below refuses
 writes in `/tmp`.
@@ -1124,6 +1203,10 @@ the pass would remove (stale output included) with sizes and why, and what it wo
 nothing. Every pass is logged in full (path, size, why) on the computer (`cleanup-log.jsonl`) and, for a machine, on
 the portal too (`data/cleanup/<machine>/cleanup-log.jsonl`); `cleanup_log` shows a computer's newest passes.
 
+**Named ffu slots only (w11640).** `machine_cleanup` with `ffu_slots: ["slot1", "slot2"]` runs no pass: it removes the whole
+`target/` of those released ffu slots, warm or not, and looks at nothing else ([ffu-sandboxes.md](ffu-sandboxes.md#named-slots-only-w11640)).
+It works while the computer's clean-up is list-only (`staleOutput` `dry-run`) and leaves that setting alone.
+
 **Settings**: `hostGuard.cleanup.staleOutput` (this host) and `machines.cleanup.staleOutput` (every machine), with
 `set_app_config`, applied at once: `mode` (`on` default, `dry-run`: measured and reported, nothing removed, or
 `off`), `everyHours` (24), `untouchedHours` (24), `shaBuildDays` (2), `runRetentionDays` (14), `logRetentionDays`
@@ -1186,6 +1269,120 @@ folders ("closed within the last 7 days and may be reopened"). Old player builds
 newest 2 (below): a resumed worker needs at most its newest builds. And once such a folder has had no activity for 24 h, its rebuildable caches go,
 the newest builds included (w1719, below), and while the disk is below its soft threshold after 15 minutes, a whole Library apart (w1813):
 the folder and the work in it stay, a resumed worker rebuilds the rest.
+
+**A worker that said DONE itself: its temp folder is erased, unpushed work in it too (w11194).** lothsahn (2026-12-25): "can we just
+give the workers clear instructions that when they are done that the temp folder is going to be erased and everything they need saved
+must be pushed to the branch?" Every worker's instructions say so (`server/agents.ts` DISK_HYGIENE), and `ff-leftovers list` and
+`end`, which it runs before DONE, say it again. The portal then names the workers it holds for (`server/saidDone.ts` `mayErase`,
+sent as `saidDone` with the resumable list), and the nightly and hourly passes take `ffa-<session>` whole about 30 minutes after its last change,
+with no look at what git holds. All of this must be true, else the checks below decide as before:
+
+- its process was started with that instruction (an older folder counts once its worker is started again with it);
+- its last turn is the one that said DONE, over 30 minutes and less than 7 days ago; a report filed by merge on green is no such turn;
+- every request it was on closed as done with its own DONE on it, one that was not refused, only quoted, or followed by a "still open" on it (`doubtDones`). One that was cancelled, rejected, moved to another worker, or closed by a person
+  or the ledger clean-up without its DONE keeps the check, and so does a worker that crashed.
+
+A folder still stays while another clone outside it borrows its objects, a worktree of it is elsewhere, a process uses it, or a
+request or check-in waits for its session. Each is asked again once the folder is renamed, right before the delete, and a yes puts it
+back; if its worker's start made the folder again, each entry goes back to its old place in it, or into `before-clean-up-<n>` there
+when that place is taken. A copy that could not be put back (`ffa-<session>.ffclean-<n>`) is put back by the next pass while its worker or a clone that borrows from it needs it. The folder goes whole or
+not at all: while anything in it was written in the last 30 minutes, all of it stays. Agent work folders (`agent-work`) keep
+their check. A request reopened after the erase starts with an empty temp folder and what was pushed.
+
+**The files of a stopped worker's clone go too (w10337).** On m3, 2026-12-24, seven stopped workers whose requests were open each held
+a full FFU checkout (about 6.7 GB in all, w10893). Each clean-up pass now looks at the git clones in such folders
+(`machine/pausedClones.ts`, every OS) and takes out the checked-out files, about 60% of an FFU clone; the git folder stays whole, with
+every commit, branch, stash and setting. Git does it (`git sparse-checkout set`), and takes only tracked files that equal its
+index: an edited, untracked or ignored file stays. A clone is left alone unless nothing of it was used for 6 hours (1 hour while the
+disk is low), no process names the worker's folder or runs in it, no check-in is due within 30 minutes, 50 MB or more would go, and
+it has no uncommitted change, operation under way, worktree or submodule. One the daemon would not put back as it was stays too: LFS
+files left as pointers or not in the git folder, `lfs.fetchinclude` or `lfs.fetchexclude` set, any git filter but LFS (one that strips on commit leaves git with less than the file holds), a binary file whose attributes call it text and so lose its CR LF in git, a sparse checkout list of its own, or line endings the daemon's own git treats another way (one file of each kind is compared). The daemon puts the files back, with no network, before that
+worker starts again (`restoreClones`); `FF-CLONE-FILES-REMOVED.md` in the clone names the way by hand: `git sparse-checkout disable`. When that fails, or takes over two minutes, the worker is told in its next tool result, since git status looks clean
+without the files; a pass tries again for a running worker. daemon.json `pausedClonesMode`: `warn` logs
+`clean-up: would remove the checked-out files of a stopped worker's clone …` with their size, `on` (the default) removes them, `off` does neither.
+
+**A closed worker's unpushed clone is saved, then goes (w10337).** A clone in the temp folder of a worker whose requests all closed
+stayed with no age limit when a commit or stash in it was on no remote; on m3 one held 3.95 GB for twelve edited files. Each pass now
+takes those unused for 24 hours (6 while the disk is low) (`machine/closedCloneRescue.ts`, every OS): the edits,
+untracked files, and the local branches and stashes the remote lacks are pushed to `rescue/move/closed-<session>-…` branches of the clone's own repository
+with the daemon's vault GitHub token (w11633), by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
+repository is not known to be private, when the push fails, when anything in it changed during the push, when only a tag, a note or a ref of its own holds a
+commit, when it holds ignored files other than whole build folders (`target/`, `node_modules/` and the like; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files or git turns line endings in a binary one, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
+fails), or when it has submodules, worktrees that stay, or another clone in the install folder that needs it.
+A push GitHub refuses for good (a file over 100 MB, a `GH0xx` rule) keeps the clone, is said once and is not sent again until what the clone holds changes (`.git/ff-rescue-refused`; w11177, `machines.cleanup.staleOutput.rescueRefusals` `off` puts the retries back).
+A linked worktree of a clone in the same worker's folder goes the same way, before the clone (w11194): its HEAD and its files are saved, then
+its record leaves the clone, then it is deleted. The clone counts as used at that moment, so it goes about a day later. A worktree stays
+when it is locked, has refs of its own or a git operation under way, or when it and its clone do not name each other. One inside its clone's own folder still keeps that clone.
+The record of a worktree whose folder is gone (deleted with no `git worktree prune`) keeps no clone, unless it was outside that worker's folder or
+holds something itself: staged changes, refs, a lock, an operation under way, or a commit on no remote.
+Before the first push, every other checkout of that worker with work gets the mark below in its own git folder (inside the install folder only): the
+push may put on the remote the very commits that kept its uncommitted edits. A staged version of a file that differs from the file keeps a checkout too.
+Commits only the reflog names are not saved. Nothing goes while another checkout of that worker with work cannot have that mark first: its git folder goes with the clone (a worktree renamed by hand), is behind a link, or is another folder's. A clone whose push landed but that stayed is marked (`.git/ff-rescue-begun`), so the older rule keeps it and a later pass saves the rest. To get work back: `git fetch origin <rescue branch>`. A throwaway clone one of our tests left (w10985) is no work and goes with its folder: it has a remote, every remote is a path inside the same `ffa-…` folder with links followed, and every commit in it, stashes and reflogs included, is by a test's identity such as `t@t` (`server/cleanup.ts` `isTestsOwnClone`). A repository known by its config (`user.email = test@example.com`) or its folder name needs no remote, but the same commits (w10991): any commit by someone else keeps it. Clones and bare repositories in any of a clone's folders, ignored ones too, are judged as well, at any depth. One that git cannot read, a git stopped at its time limit, and a search that reaches 1,000,000 files and folders keep the clone. Unpushed work includes a commit only a linked worktree's detached HEAD names, whether or not that worktree's folder still exists, and submodules more than 4 levels down, which nobody looks at, keep the clone (w11008). Claude Code's own bare snapshots (`claude*/bash-edit-diff/<id>`, every commit by its `bash-edit-diff` identity) are no work. daemon.json `closedCloneRescueMode`: `warn`
+logs `clean-up: would save to a rescue branch and remove …`, `on` (the default) does it, `off` does neither.
+
+**Every such clone gets its turn (w11194).** The daemon keeps what it said of each clone, and when each had its turn, in
+`closed-clone-judged.json` in its own folder (`machine/cloneLedger.ts`), so a restart goes on where the last pass was. The clone whose
+last turn is longest ago goes first; a pass begins none after five minutes but always judges one, so with N clones due each is judged
+within N passes. Its age is checked again when its turn comes. An unchanged clone is passed over for six hours, but not when a running process
+named its folder: that is asked again each pass. Where GitHub did not say whether its repository is private it is three hours. This step's own marks in a clone are no change. "Unchanged" is the size and times of its refs, stashes, index, config,
+excludes and top-level files, the same for the refs of a remote that is a folder on this computer, the clone that lives off it if there is one,
+and the rules' own text. It misses an edit below the top level that touches no git file, what a network remote holds, a remote named by
+`insteadOf` or an included config, a guard that let go of it, and what a local remote's own remotes hold: all are seen after the six hours. The log line of each pass counts why the clones judged so far stay (`why they stay: 54: another clone lives off it; …`), the ones unchanged since included. A kept verdict only passes a clone over; right before a delete everything is checked again, first the look for clones that borrow from it, which may take minutes, then the clone itself. Renamed for its delete, the clone is asked about once more: one that borrows from it by then, or an edit made meanwhile, gets it back under its own name. After a restart in between, it gets its name back, unless a clone was made from it under the new one, and is judged anew: nothing is deleted on a mark. One whose delete had begun keeps the new name, since half a clone is of no use to its worker; its work is on the rescue branch, and the log names what is left of it. A damaged file, or one
+of another version, counts as empty. Each pass logs `clean-up: closed workers' unpushed clones: 69 found, 12 judged, …`.
+
+**A folder that cannot be listed (w11194).** A clone in it might borrow another's git objects, so while there is one no folder with a
+repository goes (w11049), and the log names it. The Python tests of a worker leave such folders in Windows temp folders, open to SYSTEM and the
+administrators only. Right after any look for clones, a light folder's delete included, the daemon asks the file system to remove those it could not list, unchanged for an hour, of no running or resumable worker, inside the workers' temp folders
+(`machine/shutFolders.ts`): they hold back light agent folders too. A dry run's look changes nothing. It removes only an empty folder and says so, and then no clone was in it. That a folder is no longer there proves
+nothing: it may have been moved. One that holds something stays and goes on holding the others back: each is still judged, so the log says what else keeps it, but none
+is removed, and those only it kept are judged again once every folder can be looked at.
+So the daemon also gives its own account the right to read a locked folder that is not empty (lothsahn, 2026-12-25: "Yes, let it add read access to those
+folders, only inside the worker install folder"), and the next look for clones goes into it. It adds the right to list and pass through a folder, or to read a file, for that account alone, for about a minute at a time, the next time a minute later or with the next look, until each folder a look met was asked about (`ShutRounds`), on the folder, the locked
+folders in it and those of git's files that say whose objects a clone borrows. Only on temp folders whose real path is inside the install folder: in the workers'
+temp folders, or under a folder named `tmp`, `temp`, `_temp`, `.pytest_cache` or `pytest-of-…`. Never where another account is the owner, where an entry denies
+somebody something (a lock set on purpose; a folder merely open to nobody cannot be told from a test's), on a file with a second name, through a link, or on what the clean-up may not touch; the log names each folder it
+was asked about, with how many were opened in it, and each that stays with the reason. This right is to read, not to delete. When a removal the clean-up already decided on is refused (EPERM or EACCES), it gives its own account full rights on what is
+locked in that one folder and tries once more (`unlockDoomed`; lothsahn, 2026-12-25: "The harness should have full access"). The checks for unsaved work come first and do not change, the limits are the ones
+above, and a locked file counts as well as a folder. One right is left out, to delete what is in a folder whatever its own list says: so an entry locked on purpose inside survives, and the folder with it. The log says how many were opened, and which stayed locked and why.
+A locked file with a second name (`git clone` of a folder on the same disk makes git's objects so) shares its rights and its content with that name, which may be anywhere. So in a folder that is being deleted only the name in it goes:
+the right to delete is there while the file is opened, and the old rights are put back before the name is removed. A file locked on purpose stays here too.
+The temp folder of a closed worker that cannot be judged since a folder in it cannot be read is opened whole, git's commits and branch names too, and judged again in the same pass (`openWhole`): right to read alone, with the same limits, and once each until the daemon restarts, and never in a dry run. A repository with a pack, or a file that names commits, that still cannot be read stays: git calls such a commit missing, which is not "nothing unsaved". Off Windows the owner may always do this, and the removal does.
+What a delete cut off halfway leaves of a repository (a `.git` with nothing but an `objects` folder, whose parts are locked) has no commit anything can name, so it does not keep the folder. Nothing on another disk, or mounted in the install folder, is changed. Windows needs a small helper for it (`machine/winShutFolder.cs`), since the ordinary delete asks for more
+rights than the parent folder gives.
+Two folders that are locked on purpose or by accident, and that only a program of ours fills, hold nothing back: `<root>/steam/home` (steamcmd's login, made by
+FFBox's `ffsteam.py`) and `<root>/ffu-runners/<runner>/_work/_tool/ffu-ci/.postgres-<version>.unreadable.<id>/share` (files of a PostgreSQL archive that ffu's CI set aside).
+They are known by that exact place (`NO_CLONE_IN`, `server/borrowers.ts`), never opened, given no rights and not removed; the look's log line names those it passed over. A
+worktree a repository itself says is in one still keeps that repository, and none goes with a folder around it.
+
+**A closed worker's throwaway test repositories are set aside, then go (w11265).** A repository a test made with `git init` has no
+remote, so its commits are unpushed work by the rules above and it stayed for good. Each pass now looks at those in a closed worker's
+temp folder that nothing wrote to for 24 hours (`machine/testReposAside.ts`, every OS). Test identities alone prove nothing (w10991:
+a prototype under one was a worker's only copy), so its contents must be trivial as well: no remote; every commit and tag git stores
+in it, on a branch, in a stash or lost, submodules' too, by an identity whose address reaches nobody (`t@x`, `t@example.com`,
+`x@y.test`, and the three our own tests use at GitHub's, `TEST_ONLY`); every file in its history at most 256 bytes, 4 KB together; at most 50 commits; nothing in its git folder that git did
+not write or does not list (a pack without its index), one line of `info/attributes` apart; every checked-out file, ignored ones included, already
+one of those objects. A new file or an edit, a link, a lock, a git operation under way, a hook, another clone that needs it, a protected name (`Assets`, `.env`)
+beside it or beside a folder it is in, a process that names the folder, and anything unreadable or late keep it. It is then moved whole, not deleted, to
+`<root>/backups/closed-test-repos/<session>/r-…/repo`; `moved.json` beside it says where it was, and moving `repo` back there
+restores every byte (one put back, moved or copied, is not taken again). A repository with git worktrees goes only together with them, as the folder that holds them all, when
+everything in that folder passes the same checks and no protected name is in it at any depth; a worktree elsewhere keeps it, and a worker's temp folder itself is never moved so. After 30 days it is deleted if nothing in it changed, nothing was put beside it, and no clone or process needs it. A folder the daemon may not list could hold such a clone: repositories are moved all the same, for that can be undone, and none is deleted while there is one. The folder takes 200 MB at most: when full, repositories stay where they are. A pass starts at most 100 git calls, one per
+git folder, does not ask again about a repository that has not changed, and tries one git failed on again a day later. daemon.json `testReposAsideMode`: `on` (the default)
+moves them, `warn` (or a value it does not know) only logs `clean-up: would set aside …`, `off` does neither.
+
+**What is left of a closed worker's temp folder is packed, then goes (w11194).** The rules above push a clone's work to rescue branches
+and delete what is safe. What they cannot push stayed for good: a repository with no GitHub remote, submodules, a sparse checkout, a
+clone whose lender is gone (28 folders on LothDesktop on 2026-12-26). When nothing wrote to such an `ffa-*` folder for 48 hours (24 while
+the disk is low), a pass saves all of it as one archive, `<root>/backups/closed-temp/<folder>-<time>.tar.gz` (on a project's daemon with
+`childFenceMode` `on`: `<root>/tmp-daemon/closed-temp/`, which no run can read; docs/multi-project.md 3.2), reads that back and compares
+every file, looks at the folder again before and after its rename, and only then deletes it (`machine/closedTempPack.ts`, every OS).
+**To get it back:** `tar -xzf <archive> -C <folder>`, where `<folder>` is the one it was in (`<root>/tmp` for most; the log line of its removal names it).
+On Windows do it in Git Bash and write the archive as `/f/ffw/backups/...`, since tar takes `F:` for another computer. Not kept: file owners, access lists and extended attributes, hard links as such, Windows' extra streams, and where a junction to a folder that is gone led. A folder stays, with its reason in the log, when a process names it, its
+worker was resumed, a clone outside borrows from it, it holds a worktree of a clone outside it, a clone in it borrows objects from one outside that is still there (the archive would not hold them), a live mount is
+in it, something in it cannot be read, or it is over 1 GB. A pass cut off between the rename and the last look leaves `ff-pack-not-checked-yet` in the folder: the next pass gives it its name back
+instead of deleting it. A worker that said DONE after being told that its folder is erased gets no archive, and an agent's work folder is never packed.
+Archives have no age limit, for they may hold the only copy of something; at 5 GB together no more are made, folders stay and the log says so. daemon.json
+`closedTempPackMode`: `on` (the default) does this, `warn` (or a value it does not know) only logs `would pack and remove …`, `off` does neither.
+The folder of a worker this portal does not know is never packed, nor any while stale output is on dry-run (w11545).
 
 **A finished worker's bulk goes too (w2223).** On 2026-10-26 LothDesktop's V: clean-up (w2219) freed 0 GB of a 60 GB
 target: the four biggest folders, about 55 GB, belonged to finished work (w1909's before/after test folders, a w2135 pair
@@ -1253,16 +1450,18 @@ the daemon do a nightly cleanup for anything the worker missed"):
 
 | What | Where | Goes when |
 |---|---|---|
-| per-commit builds | each sandbox's `.nightly-builds/cache/*` and `Builds/cache/*` | beyond the newest 2 (by last activity), once idle 6 h |
+| per-commit builds | each sandbox's `.nightly-builds/cache/*` and `Builds/cache/*` | beyond the newest 2 (by last activity), once idle 6 h; `ff-leftovers` judges each build by the same rule (w11372) |
 | benchmark builds, captures | `Builds/bench*`; `.nightly-builds/clips`, `shots` | untouched 2 / 3 days |
 | the nightly lab | `<root>/nightly`: `builds/*` beyond the newest 2, `runs/*` but the newest, `rehearsals/*`, `logs/*` | idle 6 h / 3 days / 2 days / 3 days |
-| the timed runner's folders (w3502) | `<root>/timing/builds/*` (the builds a timed run lays out) and, **only while free space is below the soft threshold**, `<root>/timing/cache/*` (its build pieces; machine/timedRunner.ts trims them to 8 GB after a run). `timing/runs` stays (the runner keeps 10). Only while no bench ticket with reason `timing` (or `timed_run`) is held or waiting in `<root>/tmp/bench.queue` with its helper alive, and the daemon's TimedRunner is not busy (`timingHeld`); otherwise a low pass logs them as `kept` with the ticket. On LothDesktop on 2026-11-07 they held 8.9 + 3.6 GB of a V: at 14.2 GB free, freed by hand (w3482). The next run fetches or lays them out again | builds untouched 24 h (`timingBuildHours`), or 15 min (`lowCacheSettleMinutes`) in a low pass; cache pieces untouched 15 min in a low pass. Rules `timing-build`, `timing-cache` |
+| the timed runner's folders (w3502) | `<root>/timing/builds/*` (the builds a timed run lays out) and, **only while free space is below the soft threshold**, `<root>/timing/cache/*` (its build pieces; machine/timedRunner.ts trims them to 8 GB after a run). `timing/runs` stays (the runner keeps 10). `timing/projects/<project>` is a project's daemon's own such folder on a shared worker root (w11576): it trims it itself, and this clean-up only reports it as kept. Only while no bench ticket with reason `timing` (or `timed_run`) is held or waiting in `<root>/tmp/bench.queue` with its helper alive, and the daemon's TimedRunner is not busy (`timingHeld`); otherwise a low pass logs them as `kept` with the ticket. On LothDesktop on 2026-11-07 they held 8.9 + 3.6 GB of a V: at 14.2 GB free, freed by hand (w3482). The next run fetches or lays them out again | builds untouched 24 h (`timingBuildHours`), or 15 min (`lowCacheSettleMinutes`) in a low pass; cache pieces untouched 15 min in a low pass. Rules `timing-build`, `timing-cache` |
 | FFU runners' job folders (w3502) | `<root>/ffu-runners/<runner>/_work/*` but `_tool` and `_actions` (the `actions-work` rule of server/cleanup.ts matches only `actions-runner*` under home or a drive root, and has no job check). Only while that runner runs no job (`runnerJobWhy`): no Runner.Worker of it, no process run from its `_work`, and its listener's `_diag` log does not say it was just handed a job (machine/benchRunners.ts `holdsJob`, the check that pauses the runners for timed runs); an unreadable process list keeps every runner. A CI checkout's repo does not keep it (the job recreates it). The next job rebuilds its cargo target cold. `ff-leftovers check` and `folders` judge a job folder the same way at the 15 min settle, so a low-disk clean-up can take an idle runner's between two passes (w5235, `judgeRunnerWorkPath`) | untouched 14 days (`runnerWorkDays`), or 15 min in a low pass; `machine_cleanup`'s asked pass is a low one, so it takes the folder at once on a disk that is not low (w5929: a fenced Windows worker cannot delete it, and on a disk clean-up request of its machine runs `machine_cleanup` itself). Rule `ffu-runner-work` |
-| FFU runners' cargo targets (w6291, **off** by default; switched per machine, w8741) | `<root>/ffu-runners/<runner>/_work/<entry>/target` and `_work/<entry>/<child>/target` (CI's checkout is `_work/ffu/ffu/target`). A busy runner is never idle 14 days, so before w6291 its target had no cap until a low pass took the whole job folder (ffu-lothdesktop-1's target: 19.2 GB on disk, 2026-11-27, measured; 8.4 GB of it debug `.pdb` files). Same job check as the row above, re-checked just before removal (`runnerBusyNow`), and in a low pass only as w8507's prune (below the critical line that pass keeps the whole-folder rule above). Never through a link or junction (review w6301 of #1427, which made the removal delete outside the install folder): `linkOnPath` refuses a target whose real path is not the install folder's real path plus the same relative path, or that has a link or junction anywhere under it (each folder's real path is compared, since lstat calls a Low-made junction a plain folder, w5915). `runnerTargetLinksNow` runs the same check again right before the removal, over the whole target or each member. The stale-unit mark and sweep of the ffu slots (`server/cargoGraphSweep.ts`): units no workspace build of the last `runnerTargetKeepHours` uses, the window narrowing (24, 6, 1, 0.25 h) only while over `runnerTargetCapGB`, then the whole target once still over the cap and nothing in it was written for 15 min. Measured on that target: 48 h frees 0 GB (2049 of 2049 units live), 6 h 0.5 GB, 1 h 4.5 GB; so today's warm CI target is all live, and the cap is a backstop against variant growth | 48 h (`runnerTargetKeepHours`), cap 24 GB (`runnerTargetCapGB`; above the 19 GB a warm target holds, so a warm target stays warm). Mode `runnerTargetMode`, default `off` since 2026-11-28 (lothsahn: "Drop FF Factory's sweep; the CI's own cap is enough."): ffu's `tools/ci-runners/keep_target.sh` already trims the runner's target at every job's end (units unused 3 days, a 20 GB cap, `cargo clean` under 30 GB free), and in warn this rule listed nothing on LothDesktop, since CI makes `target/` before cargo does, so it has no `CACHEDIR.TAG` and `isCargoTarget` skips it. `warn` lists `warn-only (runnerTargetMode warn, w6291): would take …` and removes nothing, and the stale step counts misses (units it would have swept that a later build used again) in `<daemon dir>/ffu-runner-sweep-warn.json`. `on` (rule `ffu-runner-target`) comes per machine after the warn period measures zero misses, with a daemon.json switch back to `warn` as its recovery. w8741: daemon.json `runnerTargetMode` reaches the plan (`runnerFirstSettings`; before w8741 no daemon read it, so `off` ran whatever daemon.json said), the daemon's start line says it (`idle FFU runners' cargo targets between jobs …: warn (daemon.json runnerTargetMode)`), and `ops_worker machine_update runner_target_cap off|warn|on` sets it on one machine (`worker.ts update --runner-target-cap`, install.sh `--runner-target-cap`, install.ps1 `-RunnerTargetCap`), at the daemon's next start. A runner's target counts as cargo's by `CACHEDIR.TAG` or, for this rule only, by cargo's `.rustc_info.json` at its top (`isRunnerCargoTarget`), since keep_target.sh's `mkdir -p target` after a `cargo clean` leaves a target cargo never tags again; before w8825 the low pass's prune (w8507) still needed the tag. w8825: no real runner's target has the tag (read on biscuit and LothDesktop, 2026-12-07), so the low prune of w8507 reached none of them and a low pass above the critical line freed nothing from an idle runner. In a low pass a target known only by `.rustc_info.json` now goes by the same `runnerTargetMode`: `off` skips it (as before), `warn` lists `warn-only (runnerTargetMode warn, w8825): the low prune would take …`, `on` prunes its stale units; a tagged target is pruned as before, whatever the mode. The between-jobs rule stays in the daily stale step: CI's own keep_target.sh leaves a target under 20 GB at each job's end, under this rule's 24 GB cap, so an hourly run would find the same nothing (LothDesktop 2.8 and 11 GB, no unit older than 48 h). |
-| The shared player cache (w5235) | `<root>/player-cache/<40 hex>-<os>[-burstN]`, the game repo's `scripts/nightly/player_cache.py` entries (it evicts to 8 entries or 24 GB after each build). The daemon's sweep never takes one; `ff-leftovers folders`, `check` and `remove` do (`judgePlayerCachePath`). Kept: a running process naming the entry or its commit (a build holding its lock), a live pin (`<entry>.pins/<pid>`), a `last-used` under 60 min old, no ready manifest within 6 h, a player slot filled from it that a lease, fill or process holds, a worker that built or used it (`cache.log` `built-ok`/`hit` lines) and still runs or has a request not closed, and the 2 newest ready builds (`PLAYER_CACHE_KEEP_NEWEST`: a before/after leg needs two commits' players). The cache folder itself is never removed whole | a clean-up worker's `ff-leftovers remove` only |
+| FFU runners' cargo targets (w6291, **off** by default; switched per machine, w8741) | `<root>/ffu-runners/<runner>/_work/<entry>/target` and `_work/<entry>/<child>/target` (CI's checkout is `_work/ffu/ffu/target`). A busy runner is never idle 14 days, so before w6291 its target had no cap until a low pass took the whole job folder (ffu-lothdesktop-1's target: 19.2 GB on disk, 2026-11-27, measured; 8.4 GB of it debug `.pdb` files). Same job check as the row above, re-checked just before removal (`runnerBusyNow`), and in a low pass only as w8507's prune (below the critical line that pass keeps the whole-folder rule above). Never through a link or junction (review w6301 of #1427, which made the removal delete outside the install folder): `linkOnPath` refuses a target whose real path is not the install folder's real path plus the same relative path, or that has a link or junction anywhere under it (each folder's real path is compared, since lstat calls a Low-made junction a plain folder, w5915). `runnerTargetLinksNow` runs the same check again right before the removal, over the whole target or each member. The stale-unit mark and sweep of the ffu slots (`server/cargoGraphSweep.ts`): units no workspace build of the last `runnerTargetKeepHours` uses, the window narrowing (24, 6, 1, 0.25 h) only while over `runnerTargetCapGB`, then the whole target once still over the cap and nothing in it was written for 15 min. Measured on that target: 48 h frees 0 GB (2049 of 2049 units live), 6 h 0.5 GB, 1 h 4.5 GB; so today's warm CI target is all live, and the cap is a backstop against variant growth | 48 h (`runnerTargetKeepHours`), cap 24 GB (`runnerTargetCapGB`; above the 19 GB a warm target holds, so a warm target stays warm). Mode `runnerTargetMode`, default `off` since 2026-11-28 (lothsahn: "Drop FF Factory's sweep; the CI's own cap is enough."): ffu's `tools/ci-runners/keep_target.sh` already trims the runner's target at every job's end (units unused 3 days, a 20 GB cap, `cargo clean` under 30 GB free), and in warn this rule listed nothing on LothDesktop, since CI makes `target/` before cargo does, so it has no `CACHEDIR.TAG` and `isCargoTarget` skips it. `warn` lists `warn-only (runnerTargetMode warn, w6291): would take …` and removes nothing, and the stale step counts misses (units it would have swept that a later build used again) in `<daemon dir>/ffu-runner-sweep-warn.json`. `on` (rule `ffu-runner-target`) comes per machine after the warn period measures zero misses, with a daemon.json switch back to `warn` as its recovery. w8741: daemon.json `runnerTargetMode` reaches the plan (`runnerFirstSettings`; before w8741 no daemon read it, so `off` ran whatever daemon.json said), the daemon's start line says it (`idle FFU runners' cargo targets between jobs …: warn (daemon.json runnerTargetMode)`), and `ops_worker machine_update runner_target_cap off|warn|on` sets it on one machine (`worker.ts update --runner-target-cap`, install.sh `--runner-target-cap`, install.ps1 `-RunnerTargetCap`), at the daemon's next start. A runner's target counts as cargo's by `CACHEDIR.TAG` or, for this rule only, by cargo's `.rustc_info.json` at its top (`isRunnerCargoTarget`), since keep_target.sh's `mkdir -p target` after a `cargo clean` leaves a target cargo never tags again; before w8825 the low pass's prune (w8507) still needed the tag. w8825: no real runner's target has the tag (read on biscuit and LothDesktop, 2026-12-07), so the low prune of w8507 reached none of them and a low pass above the critical line freed nothing from an idle runner. In a low pass a target known only by `.rustc_info.json` now goes by the same `runnerTargetMode`: `off` skips it (as before), `warn` lists `warn-only (runnerTargetMode warn, w8825): the low prune would take …`, `on` prunes its stale units; a tagged target is pruned as before, whatever the mode. The between-jobs rule stays in the daily stale step: CI's own keep_target.sh leaves a target under 20 GB at each job's end, under this rule's 24 GB cap, so an hourly run would find the same nothing (LothDesktop 2.8 and 11 GB, no unit older than 48 h). w9569 (2026-12-17): `runnerTargetMode` stays `off` by default and `warn` on LothDesktop for two reasons — lothsahn's 2026-11-28 decision that CI's `keep_target.sh` is the cap, and LothDesktop's 2026-12-17 06:30Z low pass measuring only 0.0 GB (34 entries) stale out of 12.3 GB in `ffu-lothdesktop-2`'s target (645 of 658 units live even at the 1 h low-prune window). Flipping one machine to `on` remains a per-machine `ops_worker machine_update runner_target_cap on` decision after zero misses in `ffu-runner-sweep-warn.json`. |
+| The shared player cache (w5235) | `<root>/player-cache/<40 hex>-<os>[-burstN]`, the game repo's `scripts/nightly/player_cache.py` entries (it evicts to 8 entries or 24 GB after each build). The daemon's pass and `ff-leftovers folders`, `check` and `remove` ask one rule (`server/playerCacheRule.ts`, w11176); the tool says DELETE only where the pass takes it (daemon.json `playerCacheMode` "on", the default everywhere except `m5` since w11366; "warn", the default on `m5` under Ben's hold and the way back, only lists; "off"). Kept: a running process naming the entry or its commit (a build holding its lock), a live pin (`<entry>.pins/<pid>`), a `last-used` under 60 min old, no ready manifest within 6 h, a program or working folder in it (a player started by a relative path), a player slot filled from it that a lease, fill or process holds, a worker that built or used it (`cache.log` `built-ok`/`hit` lines) and still runs or has a request not closed, the 3 ready players used last until unused for 72 h, and any other until unused for 24 h (60 min when the disk is low). Measured on LothDesktop, 2026-11-17 to 12-24: all 98 cache hits came within 0.9 h of that player's last use, 97 on one of the 2 used last and 1 on the third. Filling a player slot from an entry counts as a use. The cache folder itself is never removed whole | the daemon's stale step under `playerCacheMode` "on" (daily, on a low disk or when asked; switched per machine with `ops_worker machine_update player_cache off|warn|on`, `worker.ts update --player-cache`, `install.sh --player-cache`, `install.ps1 -PlayerCache`, w11366), or a clean-up worker's `ff-leftovers remove` |
+| The small leavings (w11175) | What no other rule judged, `server/smallLeavings.ts`, in the daemon's pass on every computer; daemon.json `smallLeavingsMode`: "warn" (the default, and the way back) lists each, "on" takes them, "off" does not look (switched per machine with `ops_worker machine_update small_leavings off|warn|on`, `worker.ts update --small-leavings`, `install.sh --small-leavings`, `install.ps1 -SmallLeavings`, w11366). The homes of a sandbox that no longer exists (`claude/ff-slots`, `home/workers`, `home/editors`: `slotN`, `sbN`; a light folder's are `machine/slotLeavings.ts`'s), 24 h untouched; a link goes as a link and is never followed; a home that holds a file of somebody's (sessions, plans, skills, `CLAUDE.md`, a `.config` file, a saved game, a patch) is kept and listed. `tmp/<sandbox>` and `tmp/editor-<sandbox>` of a gone one, 7 days; `tmp/wNNN-*` once the ledger says every request it names is closed, 7 days; one with a patch, a diff or a saved game in it is kept and listed. `tools-medium/slot-plugins/<gone slot>.replaced`, 24 h. `tools/<tool>.old-*.ffclean-*`, 1 h. `player-cache/<entry>.lock` with no entry, 24 h. Empty `sccache-sock/<tag>` of an ended session, 24 h. `timing/runs/tr_*`, 7 days, never during a timed run and only once the portal says it holds that run's results (`timedSent` in its welcome); one it does not name is kept and listed. What an interrupted removal left in these places (`<name>.ffclean-<n>`), 1 h. After its rename each is judged once more by its name, so a sandbox made again meanwhile gets its folder back. A light folder's player slot (`players/agentN-P`) goes by the player slots' own rule, and `ff-leftovers` says so once the mode is on. `tools/low` copies that were in use when the last copy was made are tried again every 10 minutes (`LowCopies.retryOld`). A sandbox counts as existing while its record, its folder in the sandbox root, a running, starting or resumable worker, or a rename under way names it. Kept: all of it when an entry's parent folder leads out of the root, a child daemon owns the sandboxes, or the sandboxes, sessions, requests or processes it is judged by cannot be read; anything a program runs from; a git repository with work saved nowhere else. |
 | ffu slots' cargo targets (w3764) | `<root>/ffu-sandboxes/slot<N>/target`, the warm targets `ffu-slot` leases ([ffu-sandboxes.md](ffu-sandboxes.md)); never a slot's checkout or the shared `repo`. Kept while cargo builds in it (`cargoTargetBusy`: a cargo, rustc or linker process naming the target or in the checkout's tree, a write within the settle time); anything running from the slot keeps it whole (`runsFromDir`, w6240: a command line naming the target or slot, an executable in the target, a working folder in the slot, read by `server/procPlaces.ts`; unreadable processes keep it), and the sweep roots the newest test binary and bin of each name in `deps/` however old (w6240). The whole target of a slot no running or resumable worker holds and nothing runs from, untouched `ffuSlotIdleDays` (7); on every pass the stale units no workspace build within `ffuSlotKeepHours` (48) uses and superseded `.rcgu.o` files (`server/cargoGraphSweep.ts`, w4258, one item with `members`), the window narrowing to 24/6/1 h over `ffuSlotTargetCapGB` (16 GB) or on a low pass; still over the cap, `debug/incremental`, and the whole target only when unheld and nothing runs from it; a low pass takes unheld slots' targets whole and held ones' `debug/incremental`. A worker holding a slot gets cap 0 on its temp-folder cargo targets (`capCargo`, w4258). `ff-leftovers check` and `folders` judge a slot's target, and a stray `slot<N>/ffu/target` with cargo's `CACHEDIR.TAG`, the same way (w4422, `judgeFfuSlotPath`) | rule `ffu-slot-target` (`cargo-target-cap` for the temp targets) |
+| ParrelSync clones, extra slot targets, a release lane's builds (w9542) | `<sandbox>_clone_<n>` beside a sandbox (ParrelSync's `.clone` marker; `judgeParrelClonePath`): DELETE whole once its Library was not written for 7 days (`PARREL_CLONE_IDLE_DAYS`), no Unity process names it, no process works in it, and no `Temp/UnityLockfile` with a Temp written within those days (a killed editor leaves the lock); while a worker is in the sandbox only its `Library` is DELETE. `<root>/ffu-sandboxes/slot<N>/<name>` with cargo's `CACHEDIR.TAG`, other than `target/` and `ffu/` (a worker's own `CARGO_TARGET_DIR`, such as m5's `target-mine`): DELETE once nothing in it was written for `idleCacheHours` (24 h) and no running process names the slot, whoever holds it. `<sandbox>/cicd/builds/*` and `<sandbox>/cicd/build-*.log` (a local release lane's players): DELETE once nothing in them was written for 7 days (`CICD_BUILD_DAYS`) and no process names them; the lane's `.vdf` files, `release-lane.json` and `release-notes` stay. The per-agent slot caches (`<root>/cache/slots`) are one KEEP row: APFS clones of the seeds, so du overstates them (m5 2026-12-17: 53 caches, du 134 GB, 1.08 GB private by APFS's count); `ff-leftovers folders --cache-cost` measures both (minutes) | a clean-up worker's `ff-leftovers remove` only |
 | stale scratch | `<root>/scratch/*` | untouched 3 days and no open request (ledger context) named in it |
-| stopped sessions' temp | `<temp root>/ffa-<session>` | the session is not live (the guard's inUse) nor resumable (which since w1575 includes a request closed less than 7 days ago: see below), untouched 2 h. One that cannot go whole is taken entry by entry, three levels down, never inside a repo (w1575): a clone with unpushed work stays and is listed, what changed in the last 2 h stays, the rest goes; a folder of more than 200,000 entries is judged by its entries (beast's 139 GB folder of 12 game clones answered "changed recently" and was kept, unlisted, for days). Test fixture repos do not hold anything back: `ffbox-test-*`, `ffsb-e2e-*` (`e2e/server.ts`), the game repo's `build-player-restore-*`, `w<N>-lostlines-*`, `w<N>-lines-*` (Windows leaves those half deleted: `rmtree(ignore_errors=True)` skips git's read-only objects) |
+| stopped sessions' temp | `<temp root>/ffa-<session>` | the session is not live (the guard's inUse) nor resumable (which since w1575 includes a request closed less than 7 days ago: see below), untouched 2 h. One that cannot go whole is taken entry by entry, three levels down, never inside a repo (w1575): a clone with unpushed work stays and is listed (w11008: at any depth, in `node_modules` and `Library` too, bare repositories included; a folder whose search could not finish stays; w11050: a remote that is a folder on this computer is asked now what its refs hold, its old tracking refs prove nothing, and neither do those of a remote no longer in the config; a commit under a ref of any name keeps its clone unless a remote has it), what changed in the last 2 h stays, the rest goes; a folder of more than 200,000 entries is judged by its entries (beast's 139 GB folder of 12 game clones answered "changed recently" and was kept, unlisted, for days). Test fixture repos do not hold anything back: `ffbox-test-*`, `ffsb-e2e-*` (`e2e/server.ts`), the game repo's `build-player-restore-*`, `w<N>-lostlines-*`, `w<N>-lines-*` (Windows leaves those half deleted: `rmtree(ignore_errors=True)` skips git's read-only objects) |
 | old player builds | any folder under `<temp root>/ffa-<session>`, six levels down (w1813: an urgent release's Mac player sits at `urgent-<v>/workers/osx-<edition>/release/player/finalfactory.app`), holding `UnityPlayer.dll`/`.so` (or an `.app` with `UnityPlayer.dylib`), **live and resumed sessions too** | beyond that session's newest 2, untouched 6 h, and no process names it (w1575: 24 builds of about 2 GB in LothDesktop's open requests' folders). The item carries `inSession`, so the last check before removal lifts that one folder's inUse/resumable guard for it alone |
 | idle sessions' caches (w1719, w1813) | inside `<temp root>/ffa-<session>` of a session that is **not live** (the guard's inUse), named by **no process**, and with **nothing written in the folder for 24 h** (`idleCacheHours`), resumed sessions' folders too. The last write (`newestWrite`) walks the folder up to 1,000,000 entries; inside a cache, a `Library` or `node_modules` it sees only the top and direct entries, and it skips a repo's `.git/objects` (w1813: w1719 walked every entry up to 200,000 and counted a bigger folder as active, so a folder of game clones kept its caches for good). **While free space is below the soft threshold** (a low-space pass, or one a person asked for: machine_cleanup) the wait is **15 min** (`lowCacheSettleMinutes`, a detached writer's grace), and a project's whole `Library` waits for the 24 h: before that only its build caches go (`Library/Bee`, `BuildCache`, `BurstCache`, `ShaderCache`, `PlayerDataCache`, `il2cpp_cache`; `Artifacts`, the costly import, stays). Found by what they hold, six levels down: a player build (as above), a release stage's tar of one (`*.tar` whose headers name `UnityPlayer.dll`/`.so`/`.dylib`: urgent_release.py's `stage/<target>/release.<edition>.tar`, six of about 2 GB per release), a Unity project's `Library`, `Temp`, `obj` and `Logs` (beside `ProjectSettings/ProjectVersion.txt`, not while `Temp/UnityLockfile` exists and a process names the project, or the process list is unknown: a lockfile no process names was left by a crashed editor), `node_modules` beside a `package.json`, a Unity Profiler capture (`*.raw` starting `PD3U`) with a `.csv` or `.txt` beside it written after it (its digest; the game repo's `scripts/bench/capture_raw.sh` deletes its own capture once digested), and a `frames` folder of only images beside a clip (`.mp4`, `.mkv`, `.webm`, `.mov`), and a Rust build folder cargo tagged (`CACHEDIR.TAG` with cargo's signature: the ffu-build-test skill's `$TMPDIR/ffu-target`, 15.4 GB in one worker on LothDesktop on 2026-11-07, rebuilt in about 1 min 40 s; w3330) | at once. Nothing git holds: an item inside a repo's work tree only when git ignores it (`git check-ignore`), never one holding a repo. Clips, stills, logs, reports, saves, clones and the folder itself stay; the never-delete guard still applies (a folder named `*audit*` keeps its builds). The item carries `inSession`, like an old build. Lothsahn: "delete caches after 24 hours of inactivity for that test folder"; on biscuit on 2026-10-22 a dry run of it took 64.2 GB from 6 of 44 folders (128 digested captures, 6 player builds, 3 `node_modules`, 2 Libraries). Ben (w1813): "This applies on low disk at once, and otherwise after a shorter age than the 7-day folder keep". The age stays 24 h, measured on beast on 2026-10-23 (89 worker folders, a plan only): 24 h takes 2.7 GB more than w1719 already took, 12 h 41.4 GB, 6 h 52.6 GB, and the low-disk rule 70.5 GB (32.4 GB player builds, 14.4 GB digested captures, 12.2 GB release tars, 7.4 GB Library build caches, 4.1 GB `node_modules`). A shorter age frees disk only on a machine above its soft threshold, which needs none, so lothsahn's 24 h holds. A low pass (and a dry run) logs each folder whose rebuildable caches it kept, 256 MiB or more, as a `kept` line with their size and the check that kept them: its worker runs, a process names it (pid and command), more entries than the activity check reads, a folder it cannot read, the newest write (how long ago, and the file), or the guard or git holding one cache (`hold`, w1813: on LothDesktop on 2026-10-23 the first low pass left ffa-5ab25636 and ffa-409f9363 whole and the log said nothing about why) |
 | a running or blocked worker's idle cargo target (w3396) | **only while free space is below the soft threshold**: a Rust build folder cargo tagged (`CACHEDIR.TAG`, as above) inside the temp folder of a session that is live or that a process names, when `cargoTargetBusy` finds no reason to keep it: no process names the target (a test binary run from it, a `rustc --out-dir` into it), no cargo, rustc, linker or build script runs in the worker's process tree (any process naming the session and its descendants), and nothing in the target's top three levels (`debug/deps`, `debug/build`, `debug/incremental` and the files above them) was written within `lowCacheSettleMinutes` (15 min). An unreadable process list keeps it. Ben (w3396): "While the disk is low, treat a blocked or idle worker's ffu-target as rebuildable once nothing has written to it for 15 minutes. Never touch a target that a running cargo or rustc process is using." The removal renames first, and on Windows a rename fails while a file inside is open, a second guard. The worker's next build rebuilds it (about 3 to 5 min clean on BEAST, measured) | at once, rule `live-session-cargo-target`; the item carries `inSession`. Its other caches still wait for the worker to stop. A low pass logs a kept target with the reason (`its worker runs a build (pid ...)`, `written 2 min ago (...)`) |
@@ -1328,6 +1527,22 @@ lines of text checks with the failing commands as tests; a tool needs a catalog 
 daemon handler. The save copies a worker puts in the game's saves folder are outside the install folder, so no sweep takes
 them; the rule lets a worker remove exactly the files named `<its temp folder's name>-<name>.zip` there
 (`ffa-ee5b82dc-w913-test.zip`), and a save with any other name is a person's.
+
+**Where the computer's owner blocks forced deletes (w11186).** An owner's own Claude settings may hold a deny rule such as
+`Bash(rm -rf *)`; `carrySettings` copies those settings into the workers' Claude folders, and Claude Code applies a deny rule
+before the session's answer, before bypass mode and over a hook's `allow`, with no reason ("Permission to use Bash with
+command ... has been denied."). Ben, whose rule it is on m3, on 2026-12-25: "Yes, let workers delete inside their own temp
+folder only, and keep my block everywhere else." So the rule stays in every settings file, and the guard
+(`server/ownTempDelete.ts`, from `server/guard.ts`) reads a sandbox worker's Bash delete that such a rule blocks. Proven to be
+strictly inside the session's own `ffa-` folder with links followed, it is handed on as a delete by name from the real parent
+folder, `(cd -P '<parent>' && [ "$(/bin/pwd -P)" = '<parent>' ] ... && rm -r -f -- './<name>')`, which the rule's text does not match and
+which follows no link put on the path after the check. Anything else is refused with the reason and what to do. Proven means:
+each path written from `$TMPDIR`, `$TMP` or `$TEMP` or in full; no wildcard, other variable, `..`, link leading out or trailing
+slash; and nothing else in the command but deletes and a few plain commands that look (`ls`, `du`, `echo`, `git status`,
+`ff-leftovers` ...), with no substitution, group, escape or redirect to a file. On Windows the
+refusal names the `rd` form the folder rules ask for there (Git Bash's `rm` deletes through a junction). On a computer without
+such a rule nothing changes.
+The daemon log line is `w11186 own temp delete let past the owner's rule`. Tests: `server/ownTempDelete.test.ts`.
 
 **Tests**: `server/tempDelete.test.ts` (the w901, w907 and w883 commands allowed, every escape refused, a real junction),
 `server/agentSession.test.ts` (the session answers an in-folder delete, asks for an outside one), `server/sessionSweep.test.ts`
@@ -1482,7 +1697,7 @@ sessions, the sandboxes and the ledger's open and closed request ids, to `<daemo
 every worker's PATH read it (`machine/leftovers.ts`, beside `ff-leftovers list/end`; the shim sets `FF_CLEANUP_FACTS`):
 
 - `ff-leftovers folders`: every folder a clean-up could take under the install folder (`tmp/ffa-<session>`, `scratch/*`, each
-  sandbox's `Builds/*` and `.nightly-builds/*`, the player slots), each `KEEP` or `DELETE` with its owner and why, deletable ones
+  sandbox's `Builds/*`, `.nightly-builds/*` and `cicd/builds/*`, its ParrelSync clones, extra cargo targets in ffu slots, the player slots), each `KEEP` or `DELETE` with its owner and why, deletable ones
   measured. A size is what deleting the row frees (w5168, `freeableBytes` in `server/cleanup.ts`): a file with more than one
   hard link counts only when every link is inside what is deleted, so a player slot whose files are links to a build still kept
   reads `0 MB, +1.3 GB hard-linked to files kept elsewhere, not freed`; the total is what deleting every DELETE row together
@@ -1490,6 +1705,12 @@ every worker's PATH read it (`machine/leftovers.ts`, beside `ff-leftovers list/e
   not listed", and `check` calls it KEEP. In w5165 (LothDesktop, 2026-11-23) the 12 slots read 1.3 GB each (15.7 GB) as
   DELETE, `remove` refused them, emptying them with `remove-slot` freed almost nothing, and the emptied slots stayed DELETE
   rows at 0 MB.
+  Each row is printed once judged (folders needing no git check first, four at a time), and the command stops 90 s after its
+  start (`--seconds <n>`, 0 for none; w10362). A step with no progress for 60 s, or still waiting at the end, is printed as
+  `STALLED` with the repo or read it waited on; its folder is KEEP, the ones never reached are listed under `NOT JUDGED`, and
+  the exit code is 3. Why: on LothDesktop, 2026-12-23, it looked hung for 19 minutes. With the CPUs at 100% and about 160
+  threads queued every process start took 2-9 s (`whoami` too), and it started about nine gits per repo for 102 repos, one
+  after another, and printed nothing before the last.
 - `ff-leftovers check <path>...`: the same verdict for paths about to be deleted; exit 1 if any is to be kept. The check's own
   process and the shells that ran it never count as "a running process plays from" a slot (w3204).
 - `ff-leftovers remove-slot <slot>...`: empties idle player slots (`<install>/players/slot<K>-<P>`) as `player_slots.py prune`
@@ -1533,7 +1754,9 @@ check a clone (`server/cleanup.ts` `localWorkWhy`, which `hasLocalWork` and ever
 three levels below it, or around it (a `check` of a path inside a clone, unless git ignores that path: a sandbox's `Builds/`)
 with uncommitted changes (real ones: a file git status flags whose `git diff HEAD --ignore-cr-at-eol` shows no change, a line-ending-only rewrite or an LFS file whose index still holds the pointer's size, is not work since w3330), commits on no remote or a stash makes it `KEEP`, naming the repo and what it holds, with the ledger's
 own verdict beside it. A stash counts in the sweeps too since w1387; a linked worktree's stashes are its main clone's, so they
-keep the main clone only. Tests: `server/cleanupFolders.test.ts` (w1387).
+keep the main clone only. Commits of another branch than HEAD's, or of a tag, count too since w10337 (only HEAD was counted, so
+a clone whose HEAD was pushed went with them), unless that branch's pull request merged or a remote has its tip. Tests:
+`server/cleanupFolders.test.ts` (w1387), `server/w10337OtherBranches.test.ts`.
 
 **The rule for people writing briefs**: a clean-up brief never carries a list of live or "will resume" workers; it says to run
 `ff-leftovers folders` and delete only the DELETE rows, each with `ff-leftovers remove <path>` (w4394), player slots
@@ -1714,7 +1937,7 @@ remaining", which reads as an invitation.
 |---|---|---|
 | every worker's brief | `DISK_HYGIENE`, `server/agents.ts` | delete only inside the root; on Windows read and measure only on the install drive, never C: (w1755); on macOS and Linux measure and report outside; a brief that says otherwise is wrong; only a save copy in the game's saves folder is removed outside |
 | the dispatcher's and the orchestrators' instructions | `server/agents.ts` (the low-disk lines of both) | a clean-up worker's brief says the same and never contains a delete outside the folder; `list_machines` shows each machine's install folder (`describeDirs`) |
-| the notice "Clean-up cannot free enough disk space" | `describeShortfall`, `server/cleanup.ts` | states the rule with the machine's root, and tags every "biggest remaining" consumer `[inside the install folder]` or `[outside it: measure only]` |
+| the notice "Clean-up cannot free enough disk space" | `describeShortfall`, `server/cleanup.ts` | states the rule with the machine's root, and tags every "biggest remaining" consumer `[inside the install folder]` or `[outside it: measure only]`; a released FFU slot's target kept only for its settle time is no warm cache in it, and no notice goes out while that target covers what is short (w10337) |
 | the daemon's own pass | `cleanupPass` `root`, `fenceToRoot`; `machine/daemon.ts` | on a machine with a root, only entries strictly inside it are removed, whatever rule picked them; the rest is measured and listed in the pass's log, `machine_cleanup` and the dashboard ("Kept, for a person") |
 | a worker's shell | `server/rootFence.ts` via `sandboxGuard` (`workerRoot`, set from the machine's `root`) | refuses `rm`, `rmdir`, `del`, `rd`, `Remove-Item`, `find -delete`, `xargs rm` and a listing piped into a removal that name a path outside the root |
 | the harness lesson | ff-agents evidence-gate `lessons/delete-only-inside-the-worker-root.md` and its delete checklist | the check a worker meets before any delete |
@@ -1853,7 +2076,7 @@ a miss); the manifest, `Hashes` and `AotSettings_*.hash` stay. `BuildCache`: who
 the Scriptable Build Pipeline's own prune unit (a single file removed failed a build, w1211): every folder the newest build wrote
 (within an hour of the newest write) stays, then the newest up to `buildCacheGB` 2 (one commit's build writes 0.4 GB), the rest
 goes. Never: `BurstCache/JIT` by the trim (no write-time sign of which entries the editor still uses; `ff-leftovers` alone judges it by access time, below), `PlayerDataCache`, `EntitySceneBundles`
-(w1576 dropped those whole after 24 h: no longer, a build trusts them whole and a cold one is the 534 s above), `Artifacts`,
+(w1576 dropped those whole after 24 h: no longer; its superseded archives have a rule of their own since w10378, under Backstop), `Artifacts`,
 `Bee`, `ScriptAssemblies`, `PackageCache`. A dry run on lothdesktop the same day: slot2 3.2 GB stale (0.9 GB of Burst player
 builds, 10 of 12, and 2.3 GB of BuildCache), slot4 0.09 GB, the other four nothing. Gives up after 10 min. **When**:
 `SandboxPool.trimReleased`
@@ -1891,11 +2114,31 @@ Windows, a noatime mount) it takes nothing. Before it only `ff-leftovers` reache
 Linux `.so` files through every pass (2026-12-12). `ff-leftovers` keeps a sandbox's cache entries only while the project is held
 open (cleanupFolders.ts `projectHolder`): a Unity editor, batchmode build or editor helper naming the sandbox, or a process
 working inside it. A command line that only names the path, such as a script run from the checkout or a `du`, does not keep them.
+**Scene archives of earlier builds**, `sandbox-lib-scene-archives` (w10378, cacheTrim.ts `supersededArchives`): only in a low
+pass, under the same conditions, the hash-named files in `Library/EntitySceneBundles/ContentArchives` that the sandbox's last
+player build does not name in its own `archive_dependencies.txt`. They go last in the pass, oldest first over all sandboxes, and
+each is checked again right before it goes: free space still short, no editor or build, still not named, no link on the way. No
+record, one cut short, or one that names an archive that is not there: nothing goes. Each is unlinked where it is, so an
+interrupted pass leaves it whole or gone. The portal's `machines.cleanup.staleOutput.sceneArchives` decides:
+`on` (the default since w10337) removes them, `warn` (the way back) measures them and logs them as planned (`portal_logs` cleanup),
+`off` does not look. With the stale-output `mode` not `on`, or a value that is none of the three, they are only logged. The setting is
+read again before each removal, so `warn` or `off` also stops a pass that is already removing. It holds for all connected computers at
+once. Setting `machines.cleanup.staleOutput` replaces the whole block: name `sceneArchives` again when you change another key in
+it, or the default (`on`) is back.
+Why this is safe, with the builds that measured it: `docs/sandbox-disk.md`, "Scene archives".
 **Last resort**, `sandbox-lib-cache-last-resort`: only while free space is below the critical line (the pool's
 `disk_critical_gb`, `CleanupSettings.criticalFreeGB`, or a `critical` trigger; an asked or low-space pass is not enough), the two
 caches whole of the one idle sandbox whose project was opened longest ago, costing its next build the cold numbers above. Before
 w2752 a pass wiped whole caches after 48 h unused, over 6 GB, and in every idle sandbox while space was low. Every entry is
 renamed first, so one with an open file is skipped.
+
+**A lock a dead editor left** (w10337, `server/staleLock.ts`): `Temp/UnityLockfile` alone no longer keeps a project's stale
+cache entries. It counts as stale when the running processes could be read, no Unity process names the project, no editor runs
+without naming one, and `Temp` was not written for 24 h; any doubt keeps it held. The scene-archive rule goes by the same
+verdict, in the plan and with a fresh process list right before each removal, under its own `sceneArchives` setting (w10378:
+biscuit's slot1 kept 18.95 GiB of old archives behind a dead editor's lock, 2026-12-23). For the other stale entries, for now
+the pass only logs `Unity lock looks stale` and keeps the entries, until those lines were read; `ffuFloorMode` `"off"` reads the
+file alone, as before. The last-resort rule that takes a project's caches whole still goes by the file.
 
 **Seeds.** A new sandbox's Library comes from the configured `librarySeed`, which keeps its caches (a warm start; lothdesktop's is
 0.7 + 2.5 GB). When the seed is missing the copy falls back to the main clone's or a sandbox's Library, and now leaves their
@@ -1929,6 +2172,17 @@ skipped while a sandbox's Library is copied from the seed (`SandboxPool.copyingF
 writes `seedTrim: true` into the clean-up facts; with it `folders` lists the stale entries as one KEEP row on the seed and `check`
 judges each KEEP, so no worker is shown a DELETE row it cannot delete. A daemon without it keeps the w5280 rows.
 
+**A seed nobody seeds from goes (w10337).** `<root>/seed/Library` is read only when the pool's `librarySeed` names it; without
+that setting a new game sandbox copies the main clone's Library, else a ready sandbox's. On m3, 2026-12-24, the unnamed seed
+held 14.0 GB (private bytes, w10893) while FFU builds waited for disk. Each clean-up pass now judges it (`machine/unusedSeed.ts`,
+every OS): it goes once the portal's settings have named no seed there for 24 hours on end (one hour while the disk is low), another warm Library is there to seed
+from (one an editor imported), it is a real folder in the install folder with nothing but its build caches written in that time, no process names it, and
+no copy or trim of it runs. daemon.json `unusedSeedMode`: `warn` logs `clean-up: would remove the Library seed …`
+with its size, `on` (the default) renames it and deletes it after the pass, `off` does neither.
+A seed put there anew starts its own day, and a `librarySeed` that names a folder that is not there keeps it. daemon.json's own
+`librarySeed` does not: the portal's settings are the ones in force, and the log line names the difference. The way back: set `off`, copy a ready sandbox's Library to
+`<root>/seed/Library` with its editor stopped, and name it in the pool's `librarySeed` (a named seed is never judged unused).
+
 ## 6. Crash-safe data files
 
 On 2026-09-30 BEAST hard-crashed (a WHEA hardware error) while the server was saving `data/state.json`. The save wrote a
@@ -1947,6 +2201,25 @@ one, never a torn or zeroed file. The earlier versions stay beside it:
 | `state.json.3` | takes the old `.2` at most every 10 minutes | 1 to 11 minutes |
 
 So a failure that damaged every recent write still leaves an older good one.
+
+**Off the event loop** (w11167, `server/writeLane.ts`, `server/fileStamps.ts`). On 2026-12-24 one `close()` of a cell's
+account snapshot took 90.3 s on BEAST, and the cell answered nothing for as long. So a running portal (the hub or a cell)
+hands its regular writes to one write thread: the JSON files it saves, transcript lines, the meter, spend and usage records.
+Writes of one file run in the order they were made (there is no promise between files); a whole-file write that still waits takes the newer content, and transcript lines
+that wait go as one append. A read in the portal sees what is still waiting. Transcript lines and chat images the disk refuses are tried
+again until they land; lines whose folder is gone are given up and logged. A stop waits up to 5 minutes for all of it (whoever
+stops the portal may end it sooner: the restart script after 60 s, systemd after 75 s), says which files it waits for, and writes them itself when the thread is dead or never started; files the disk still refuses after
+10 s are named in the log and lost. A process killed during a stall loses what was waiting, as a crash always lost the newest
+second, never a line from the middle. The questions
+"did this file change?" (`users.json`, the vault, a cell's hub secret, `restart.request`, the machine rollout's marker) are answered from a look a second
+thread takes each second, so a change by `fffctl` or a script (a login or a key taken away included) shows within
+about a second, or once the disk answers. No answer is older than 5 minutes: past that, whoever asks looks itself.
+A sign-in and a set-password link first wait for a new look, so a login or password made a moment ago counts at once, and an
+edit of logins, keys, devices or account sharing starts from the file as it is now, so it never writes over what `fffctl` just wrote.
+Command-line tools and tests write in place; `FF_WRITE_THREAD=off` in the portal's environment makes the portal do so too.
+The page's files, the start's check for an earlier secret scrub and a cell's search for its updater (`server/cellUpdate.ts`) are read
+without holding it too. Some rare calls stay on the event loop: writing a person's settings and logins, the vault's own file, the list of attachments,
+reports and timed runs; reading a changed file once, and a chat's transcript when it is first opened; starting an agent. `server/diskStall.test.ts` holds a real cell's file calls and checks that it still answers.
 
 **Loads** (`readJsonDurable`). A file is good when it is not empty, not zero bytes, parses, and passes its schema check
 (`state.json`: its lists, and an id on every entry). A damaged file is moved aside as `<name>.damaged-<time>` (never

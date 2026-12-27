@@ -87,6 +87,25 @@ is the sandbox; a link is not followed), then each sandbox's `Library/FFTestHist
 looks in all of them. The recorder side (it prefers `FF_TEST_HISTORY_DIR`) is a separate game repo change; until it lands,
 the recorder keeps writing the top folder, which the daemon still reads.
 
+### Local runs after the split (w11632)
+
+Since H4 a machine runs two daemons on one worker root: the hub's, and its full-profile child, the Final Factory cell's. Both
+read the same spool, so each run went to whichever looked first. The hub's got no request, as Final Factory's workers are the
+cell's. Now:
+
+- **The cell's daemon sends them.** The hub's daemon leaves the spool alone while a full-profile child runs
+  (`testHistoryTick`, `machine/daemon.ts`).
+- **What still reaches the hub goes on to the cell** (an older daemon, a machine without the cell's daemon): the signed
+  `POST /internal/test-history-run` (`server/testHistoryLocal.ts`), also for a run's start. The cell tags and stores it.
+- **A run that cannot be stored now gets no answer.** The daemon deletes a file on any answer, `ok: false` included, and sends
+  it again after 30 minutes without one. So `ok: false` is only for a record nothing can read; a cell that is down or older,
+  or a failed write, is answered with silence and a line in the portal's log.
+- **The hub's runs from between the split and this change move once.** A minute after its start the hub sends them (tried
+  again every 10 minutes) and then sets `local_runs_moved` in its `meta`. A run is added once per key. Before the first one the
+  cell copies its database to `test-history.db.before-w11632`; without room for that copy nothing is written. The copy is
+  removed at the cell's first start after two weeks. A moved run is tagged by its session, or by who was in the sandbox as it
+  started, else it stays `none`.
+
 ## FFU's tests (w7904)
 
 **Names.** An FFU test is named `<package>/<target>::<module path>::<test>`, for example
@@ -276,6 +295,7 @@ loop the old way. In the writer thread the loop was held at most 29 ms.
 - `meta(k, v)`: `recorded_since`, `ci_oldest`, `coverage_sha`, and the gate tuning's `gate_tuning_baseline` and
   `gate_tuning_handled`.
 - `gate_tuning(day, at, summary, json)`: the daily merge-gate tuning's result, one row a day ([gate-tuning.md](gate-tuning.md)).
+- `ci_runs`, `ci_reason_changes` (w10868: a relabelled run's old reason), `ci_jobs`, `ci_steps`, `ci_prs`, `ci_markers`, `ci_metric_history` (w10240): automated CI run/job/step/PR telemetry, trend markers, and daily active-metric snapshots for `Final-Factory/ffu` and `Final-Factory/FinalFactory` ([ci-metrics.md](ci-metrics.md)). `ci_main_commits` (w10994) holds main's commits with their parents, kept 30 d. `ci_runs.compile_error` is a red main run's compile error from its logs, `ci_runs.reruns` its runner's rerun-alone verdicts (w10822), `ci_runs.environment` the tests that failed only for a full or hung graphics card (w11629) and `ci_prs.blames` the pull requests a fix names as the cause (JSON), both for `ci_breaks` (w10304). Retention: steps 60 d, jobs 180 d, runs/PRs/markers/history 365 d.
 
 ## Querying
 
@@ -295,7 +315,14 @@ only; `set_label` is its one write.
 | `{query: "local_runs", request: "w4922"}` | one request's local runs, with how each was tagged and any incomplete verdict; `untagged: true` for the runs with no request |
 | `{query: "set_label", failureId: 123, label: "fp", reason: "passed on a re-run at the same commit"}` | a hand label (below) |
 | `{query: "gate_tuning"}` | the daily merge-gate tuning's newest summary: tests the gate missed and what was filed to pull them in, and the always-run checks proposed to move out, with runs, span, time and the crown-jewel flag ([gate-tuning.md](gate-tuning.md)) |
+| `{query: "ci_scoreboard", repo: "ffu"}` | CI metrics scoreboard (w10240): today (24 h) vs previous 7 d, change, top causes by runner-hours, PR speed split, optional `compareDate`/`comparePr` before/after, and trend markers ([ci-metrics.md](ci-metrics.md); registry in `shared/ciMetrics.ts`) |
+| `{query: "ci_breaks", repo: "ffu", days: 7}` | distinct main-line break incidents classified into w10154's 4 classes with culprit PR, failing test/step, red hours, and runner-hours |
+| `{query: "ci_mark", repo: "ffu", comparePr: 3006, reason: "..."}` | mark a merged change on the CI trend for before/after comparison (`ci_markers` lists them) |
 | `{query: "sql", sql: "SELECT ..."}` | one read-only SELECT (or WITH), at most 200 rows, stopped after 10 s |
+
+**On a portal-only hub (H4) every query and write goes to the Final Factory cell** (w11630, `server/testHistoryCell.ts`):
+CI's runs and workers' local runs are recorded there, and the hub's own `test-history.db` stopped at the split. A cell that is
+down or older than w11630 is an error, never an old answer. [How local runs get there](#local-runs-after-the-split-w11632).
 
 `sources` limits any query to some sources (`["pr-gate", "master-batch"]`), and `days` sets the window (30).
 

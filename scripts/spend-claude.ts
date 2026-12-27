@@ -71,7 +71,7 @@ export function requestOf(text: string, first = false): string | undefined {
   if (about) return about.toLowerCase();
   // the first message of a worker names its request in its opening: "Request w859", "w841 (lothsahn)", "Goal (w796, …)", "You're on w821", "Finish w790"
   if (first) {
-    const open = /\bw\d{2,5}\b/i.exec(text.slice(0, 700))?.[0];
+    const open = /\bw\d{2,9}\b/i.exec(text.slice(0, 700))?.[0];
     if (open) return open.toLowerCase();
   }
   const wake = /^\[wake_me\][^\n]*?\b(w\d+):/i.exec(text)?.[1];
@@ -81,7 +81,7 @@ export function requestOf(text: string, first = false): string | undefined {
 const titleOf = (text: string): string | undefined => {
   const t = /\bTitle:\s*(.+)/.exec(text)?.[1]?.trim();
   if (t) return t;
-  const m = /\bw\d{2,5}\b\s*(?:\([^)]*\))?[:.,]?\s*([^\n]{0,160})/i.exec(text.slice(0, 700));
+  const m = /\bw\d{2,9}\b\s*(?:\([^)]*\))?[:.,]?\s*([^\n]{0,160})/i.exec(text.slice(0, 700));
   return m?.[1]?.replace(/^(Read|Do|Fix|Finish)\b[^.]*\.\s*/i, '').trim().slice(0, 120);
 };
 

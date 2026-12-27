@@ -6,11 +6,11 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { ClaudeLending, checkLentBody, lentFor, type LendingPeople } from './claudeLending.ts';
+import { ClaudeLending, checkCellMachines, checkLentBody, lentFor, type LendingPeople } from './claudeLending.ts';
 import { CellProxy } from './cellProxy.ts';
 import { Vault, newKeyText, type LentClaude } from './vault.ts';
 import type { Auth } from './auth.ts';
-import type { Projects } from './projects.ts';
+import { Projects } from './projects.ts';
 
 /** Fake tokens built at run time, so no scanner mistakes them for real ones. */
 const tok = (c: string) => `sk-ant-oat01-${c.repeat(44)}`;
@@ -93,7 +93,7 @@ test("a cell refuses what it must not take: a non-owner's entry, someone else's 
   assert.equal(r.problems.length, 6, r.problems.join(' | '));
   assert.match(r.problems.join(' | '), /ben-again: its value is already here as ben-off, switched off here/);
   assert.equal(cell.list().find((e) => e.name === 'ben-off')?.disabled, true, 'a copy switched off here stays off');
-  assert.match(r.problems.join(' | '), /lothsahn-1: its owner lothsahn is not an owner/);
+  assert.match(r.problems.join(' | '), /lothsahn-1: its owner lothsahn is not a member of this project/);
   assert.match(r.problems.join(' | '), /ben-x: its value is already here as cassidy-1/);
   assert.equal(cell.list().find((e) => e.name === 'shared')?.owner, 'cassidy', "someone else's entry of that name is left alone");
   assert.ok(!JSON.stringify(r).includes(C.slice(13, 40)) && !JSON.stringify(r).includes(D.slice(13, 40)), 'the answer names entries, never a value');
@@ -129,35 +129,45 @@ function people(admin: string, roles: Record<string, Record<string, 'owner' | 'm
   return { accounts: () => [admin, ...Object.keys(roles)].map((userId) => ({ userId })), roleIn: (u, p) => (u === admin ? 'owner' : u ? roles[u]?.[p] : undefined) };
 }
 
-test("lending: off until each owner switches it on (the admin too), and a remote cell gets only entries granted to its machine", (t) => {
+test("lending (w10805): default-ON across projects with explicit opt-out, admin restrictions, personal privacy, and remote machine filtering", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w8926-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const l = new ClaudeLending(dir);
   const p = people('ben', { lothsahn: { wingman: 'owner', 'lens-scout': 'owner' }, scott: { wingman: 'member' } });
   const pools: Record<string, LentClaude[]> = {
-    ben: [lent('b1', 'vault-ben-1', A), lent('b2', 'vault-ben-m5', B, { machines: ['m5'] }), lent('b3', 'vault-ben-beast', C, { machines: ['beast'] })],
-    lothsahn: [lent('l1', 'loth-1', D, { owner: 'lothsahn' })],
-    scott: [lent('s1', 'scott-1', E, { owner: 'scott' })],
+    ben: [
+      lent('b1', 'vault-ben-1', A, { share: 'anyone' }),
+      lent('b2', 'vault-ben-m5', B, { share: 'anyone', machines: ['m5'] }),
+      lent('b3', 'vault-ben-beast', C, { share: 'anyone', machines: ['beast'] }),
+    ],
+    lothsahn: [lent('l1', 'loth-1', D, { owner: 'lothsahn', share: 'owner' })],
+    scott: [lent('s1', 'scott-1', E, { owner: 'scott', share: 'owner' })],
   };
-  const names = (cell: { id: string; remote: boolean; machine?: string }) => (lentFor(cell, p, l, (o) => pools[o] ?? []) ?? []).map((e) => e.name);
+  const names = (cell: { id: string; remote: boolean; machine?: string; pool?: { mode: 'off' | 'allowlist'; allow?: string[] } }) =>
+    (lentFor(cell, p, l, (o) => pools[o] ?? []) ?? []).map((e) => e.name);
   const wingman = { id: 'wingman', remote: true, machine: 'beast' };
-  for (const id of ['wingman', 'lens-scout', 'legal']) assert.deepEqual(names({ id, remote: true, machine: 'beast' }), [], `${id}: nothing until an owner switches it on, the admin's pool included`);
-  l.set('ben', 'wingman', true);
-  l.set('ben', 'lens-scout', true);
-  assert.deepEqual(names(wingman), ['vault-ben-1', 'vault-ben-beast'], "Ben's, by his choice; not the m5-only entry on BEAST; not Lothsahn's pool");
-  assert.deepEqual(names({ id: 'wingman', remote: true }), ['vault-ben-1'], 'a remote cell with no machine named gets only "*" entries');
-  assert.deepEqual(names({ id: 'lens-scout', remote: false }), ['vault-ben-1', 'vault-ben-m5', 'vault-ben-beast'], 'a cell on the hub VM holds them where the hub does');
-  assert.deepEqual(names({ id: 'legal', remote: false }), [], 'a project he never switched on: nothing, though the admin owns it');
+  // Default-ON: wingman gets Ben's matching entries + Lothsahn's and Scott's personal entries (they belong to wingman), NOT vault-ben-m5.
+  assert.deepEqual(names(wingman), ['vault-ben-1', 'vault-ben-beast', 'loth-1', 'scott-1']);
+  assert.deepEqual(names({ id: 'wingman', remote: true }), ['vault-ben-1', 'loth-1', 'scott-1'], 'a remote cell with no machine named gets only "*" entries');
+  assert.deepEqual(names({ id: 'lens-scout', remote: false }), ['vault-ben-1', 'vault-ben-m5', 'vault-ben-beast', 'loth-1'], 'lens-scout gets Ben pool + Lothsahn personal (not Scott personal)');
+  assert.deepEqual(names({ id: 'legal', remote: false }), ['vault-ben-1', 'vault-ben-m5', 'vault-ben-beast'], 'legal gets shared pool entries only (neither Lothsahn nor Scott is in legal)');
+  assert.deepEqual(names({ id: 'legal', remote: false, pool: { mode: 'off' } }), [], 'admin-restricted project gets nothing');
   assert.equal(lentFor(wingman, p, l, (o) => (o === 'ben' ? undefined : [])), undefined, "an owner's entries unreadable: nothing is sent, not a short list");
-  l.set('lothsahn', 'wingman', true);
-  l.set('scott', 'wingman', true);
-  assert.deepEqual(names(wingman), ['vault-ben-1', 'vault-ben-beast', 'loth-1'], "Lothsahn's by his own choice; a member's choice lends nothing");
+  // Explicit opt-out still works and persists on disk
   l.set('ben', 'wingman', false);
-  assert.deepEqual(names(wingman), ['loth-1']);
+  assert.deepEqual(names(wingman), ['loth-1', 'scott-1']);
   assert.equal(new ClaudeLending(dir).choice('ben', 'wingman'), false, 'kept on disk');
+  assert.equal(l.lends('ben', 'wingman'), false, 'explicitly opted out');
+  // w10948: an owner leaves out a project they hold no role in: their shared entry stops going there, nobody else's.
+  pools.lothsahn!.push(lent('l2', 'loth-shared', F, { owner: 'lothsahn', share: 'anyone' }));
+  const legal = { id: 'legal', remote: true };
+  assert.deepEqual(names(legal), ['vault-ben-1', 'loth-shared']);
+  l.set('lothsahn', 'legal', false);
+  assert.equal(l.lends('lothsahn', 'legal'), false);
+  assert.deepEqual(names(legal), ['vault-ben-1']);
   l.set('ben', 'wingman', undefined);
   assert.equal(l.choice('ben', 'wingman'), undefined, 'back to the default');
-  assert.equal(l.lends(p, 'ben', 'wingman'), false, 'the default is off');
+  assert.equal(l.lends('ben', 'wingman'), true, 'the default is on (w10805)');
 });
 
 test('the cell checks the body: entries, their fields and their count', () => {
@@ -278,9 +288,308 @@ test("w8912: an owner's Antigravity CLI sign-in is lent like a Claude token, and
   assert.equal(e?.kind, 'antigravity');
   assert.deepEqual(e?.fromHub, { id: theirs[1].id });
   assert.equal(cell.agyFor('ben')?.token, bundle, "Ben's agy sessions on the cell run on the lent sign-in");
-  assert.equal(cell.agyFor('scott'), undefined, 'an owner-only sign-in serves no one else');
-  // The same push writes nothing; withdrawing it takes it back.
+  assert.equal(cell.agyFor('scott')?.token, bundle, 'lent here, it serves every member of the project (w10805)');
+  // The same push writes nothing; renaming on the hub (w9697: agy-ben -> vault-ben-4) propagates to the cell.
   assert.deepEqual(cell.syncFromHub(body as LentClaude[], (p) => p === 'ben').added, []);
-  assert.deepEqual(cell.syncFromHub([(body as LentClaude[])[0]], (p) => p === 'ben').removed, ['agy-ben']);
+  hub.rename('agy-ben', 'vault-ben-4');
+  const renamed = hub.lendable('ben')!;
+  const rRen = cell.syncFromHub(renamed, (p) => p === 'ben');
+  assert.deepEqual(rRen.updated, ['vault-ben-4']);
+  assert.deepEqual(rRen.problems, []);
+  assert.equal(cell.list().find((x) => x.name === 'agy-ben'), undefined);
+  assert.equal(cell.list().find((x) => x.name === 'vault-ben-4')?.fromHub?.id, theirs[1].id);
+  assert.equal(cell.agyFor('ben')?.token, bundle);
+  // Withdrawing it takes it back.
+  assert.deepEqual(cell.syncFromHub([renamed[0]], (p) => p === 'ben').removed, ['vault-ben-4']);
   assert.equal(cell.agyFor('ben'), undefined);
+});
+
+test('w10803: remote cell receives lent entries granted to assigned or enrolled worker machines, not cell.machine alone', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w10803-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const l = new ClaudeLending(dir);
+  const p = people('ben', {});
+  l.set('ben', 'lens-scout', true);
+  const pools: Record<string, LentClaude[]> = {
+    ben: [
+      lent('b1', 'vault-ben-all', A, { machines: ['*'] }),
+      lent('b2', 'vault-ben-host', B, { machines: ['beast'] }),
+      lent('b3', 'vault-ben-cassidy', C, { machines: ['cassidy-pc'] }),
+      lent('b4', 'vault-ben-m5', D, { machines: ['M5'] }),
+      lent('b5', 'vault-ben-other', E, { machines: ['unrelated-box'] }),
+    ],
+  };
+  const got = lentFor({ id: 'lens-scout', remote: true, machine: 'beast', machines: ['cassidy-pc', 'm5'] }, p, l, (o) => pools[o] ?? []) ?? [];
+  assert.deepEqual(got.map((e) => e.name), ['vault-ben-all', 'vault-ben-host', 'vault-ben-cassidy', 'vault-ben-m5']);
+});
+
+test('w10803: transient probe failure (status 0 / 5xx) uses bounded short backoff (15s -> 30s -> 60s) instead of 10m suppression and discovers cell machines on recovery', { timeout: 30_000 }, async (t) => {
+  const secrets = fs.mkdtempSync(path.join(os.tmpdir(), 'w10803-probe-'));
+  t.after(() => fs.rmSync(secrets, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(secrets, 'cells'));
+  fs.writeFileSync(path.join(secrets, 'cells', 'lens'), `${randomBytes(32).toString('hex')}\n`);
+
+  let mode: 'drop' | '503' | 'ok' = 'drop';
+  const received: string[] = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c: Buffer) => (body += c));
+    req.on('end', () => {
+      if (req.url !== '/internal/claude') return void res.end('{}');
+      received.push(body);
+      const parsed = JSON.parse(body) as { probe?: boolean };
+      if (parsed.probe) {
+        if (mode === 'drop') {
+          req.socket.destroy();
+          return;
+        }
+        if (mode === '503') {
+          res.statusCode = 503;
+          return void res.end('{"error":"vault temporarily locked"}');
+        }
+        res.statusCode = 200;
+        return void res.end(JSON.stringify({ probe: 'ok', machines: ['cassidy-pc'] }));
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ added: ['vault-ben-cassidy'], adopted: [], rotated: [], updated: [], removed: [], problems: [] }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const port = (server.address() as { port: number }).port;
+  const cells = [{ id: 'lens', protocol: 'http:' as const, host: '127.0.0.1', port, remote: true }];
+
+  let clockMs = 1_000_000;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w10803-lending-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const lending = new ClaudeLending(dir);
+  const p = people('ben', {});
+  lending.set('ben', 'lens', true);
+  const entries = [lent('b1', 'vault-ben-cassidy', A, { machines: ['cassidy-pc'] })];
+
+  const proxy = new CellProxy({
+    auth: { accounts: () => [], roleIn: () => undefined } as unknown as Auth,
+    projects: { cells: () => cells, list: () => [{ id: 'lens', name: 'Lens', cell: { url: `http://127.0.0.1:${port}`, machine: 'beast' }, approvedMachines: ['cassidy-pc'] }] } as unknown as Projects,
+    secretsDir: secrets,
+    machineLinkMode: () => 'tailnet' as never,
+    publicUrl: () => undefined,
+    send: () => undefined,
+    log: () => undefined,
+    now: () => clockMs,
+    claude: (cell) => lentFor({ id: cell.id, remote: cell.remote, machine: 'beast', machines: proxy.enrolledMachinesOf(cell.id) }, p, lending, () => entries),
+  });
+
+  // 1st failure (status 0 / connection cut): 15s backoff, NOT 10m sent suppression.
+  await proxy.pushAll();
+  assert.equal(received.length, 1, 'initial probe sent');
+  assert.equal((proxy as unknown as { sent: Map<string, unknown> }).sent.has('lens /internal/claude'), false, 'transient probe failure does not write sent map');
+
+  // Within 15s backoff: skipped.
+  clockMs += 10_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 1, 'suppressed during 15s backoff');
+
+  // At 15s: retries (2nd failure, 503 -> 30s backoff).
+  mode = '503';
+  clockMs += 5_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 2, 'retried promptly at 15s');
+
+  // At +20s (< 30s): skipped.
+  clockMs += 20_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 2, 'suppressed during 30s backoff');
+
+  // At +30s: retries (3rd failure, 503 -> 60s backoff).
+  clockMs += 10_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 3, 'retried at 30s');
+
+  // At +59s (< 60s): skipped.
+  clockMs += 59_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 3, 'suppressed during 60s backoff');
+
+  // At +60s: retries (4th failure -> still capped at 60s, never 120s or 10m).
+  clockMs += 1_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 4, 'retried at 60s');
+
+  // At +60s again: cell recovers and reports enrolled worker machine cassidy-pc -> immediately receives lent entry!
+  mode = 'ok';
+  clockMs += 60_000;
+  await proxy.pushAll();
+  assert.equal(received.length, 6, 'probe succeeded at bounded 60s cap and immediately pushed entries');
+  const pushed = JSON.parse(received[5]) as { entries: LentClaude[] };
+  assert.deepEqual(pushed.entries.map((e) => e.name), ['vault-ben-cassidy'], 'entry granted to discovered enrolled worker machine was delivered');
+});
+
+test('w10946: checkCellMachines allows hub-known machines (active assigned, cell.machine, approvedMachines) and ignores unapproved reported names', () => {
+  const res = checkCellMachines(
+    {
+      cell: { machine: 'beast' },
+      machines: { m3: { lapsed: false }, oldbox: { lapsed: true } },
+      approvedMachines: ['cassidy-pc'],
+    },
+    ['BEAST', 'm3', 'cassidy-pc', 'm5', 'oldbox', 'M5'],
+  );
+  assert.deepEqual(res.allowed, ['m3', 'cassidy-pc']);
+  assert.deepEqual(res.ignored, ['m5', 'oldbox']);
+});
+
+test('w10946: pre-existing remote project auto-approves today machines once on first probe, then ignores and logs new unapproved names', { timeout: 30_000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w10946-legacy-'));
+  const secrets = fs.mkdtempSync(path.join(os.tmpdir(), 'w10946-sec-'));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(secrets, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(secrets, 'cells'));
+  fs.writeFileSync(path.join(secrets, 'cells', 'lens'), `${randomBytes(32).toString('hex')}\n`);
+
+  let reportedMachines = ['cassidy-pc'];
+  const pushedEntries: string[][] = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c: Buffer) => (body += c));
+    req.on('end', () => {
+      if (req.url !== '/internal/claude') return void res.end('{}');
+      const parsed = JSON.parse(body) as { probe?: boolean; entries?: LentClaude[] };
+      if (parsed.probe) {
+        res.statusCode = 200;
+        return void res.end(JSON.stringify({ probe: 'ok', machines: reportedMachines }));
+      }
+      pushedEntries.push((parsed.entries ?? []).map((e) => e.name));
+      res.statusCode = 200;
+      res.end(JSON.stringify({ added: [], adopted: [], rotated: [], updated: [], removed: [], problems: [] }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const port = (server.address() as { port: number }).port;
+
+  // Write a pre-w10946 projects.json record (approvedMachines omitted).
+  fs.writeFileSync(
+    path.join(dir, 'projects.json'),
+    JSON.stringify({ projects: [{ id: 'lens', name: 'Lens', cell: { url: `http://127.0.0.1:${port}`, machine: 'beast' } }] }, null, 2),
+  );
+  const projects = new Projects(dir, () => 'Final Factory');
+  const lending = new ClaudeLending(dir);
+  const p = people('ben', {});
+  lending.set('ben', 'lens', true);
+  const entries = [
+    lent('b1', 'vault-ben-cassidy', A, { machines: ['cassidy-pc'] }),
+    lent('b2', 'vault-ben-m5', B, { machines: ['m5'] }),
+  ];
+
+  const logs: string[] = [];
+  let clockMs = 1_000_000;
+  const makeProxy = () =>
+    new CellProxy({
+      auth: { accounts: () => [], roleIn: () => undefined } as unknown as Auth,
+      projects,
+      secretsDir: secrets,
+      machineLinkMode: () => 'tailnet' as never,
+      publicUrl: () => undefined,
+      send: () => undefined,
+      log: (line) => logs.push(line),
+      now: () => clockMs,
+      claude: (cell) => {
+        const proj = projects.list().find((pr) => pr.id === cell.id);
+        return lentFor({ id: cell.id, remote: true, machine: proj?.cell?.machine, machines: checkCellMachines(proj, []).allowed, pool: proj?.pool }, p, lending, () => entries);
+      },
+    });
+
+  // First probe: auto-approves cassidy-pc and delivers its entry.
+  const proxy1 = makeProxy();
+  await proxy1.pushAll();
+  assert.deepEqual(projects.list().find((pr) => pr.id === 'lens')?.approvedMachines, ['cassidy-pc']);
+  assert.deepEqual(pushedEntries.at(-1), ['vault-ben-cassidy']);
+  assert.ok(logs.some((l) => l.includes("approved today's directly-enrolled machine(s)") && l.includes('cassidy-pc')));
+
+  // Simulate compromised cell later claiming m5 too (fresh proxy forces re-probe).
+  reportedMachines = ['cassidy-pc', 'm5'];
+  clockMs += 1_000;
+  const proxy2 = makeProxy();
+  await proxy2.pushAll();
+  assert.deepEqual(projects.list().find((pr) => pr.id === 'lens')?.approvedMachines, ['cassidy-pc'], 'approvedMachines stays locked after bootstrap');
+  assert.deepEqual(proxy2.unapprovedMachinesOf('lens'), ['m5']);
+  assert.deepEqual(pushedEntries.at(-1), ['vault-ben-cassidy'], 'unapproved m5 entry is NOT lent');
+  assert.ok(logs.some((l) => l.includes('ignored unapproved reported machine(s)') && l.includes('m5')));
+
+  // Owner explicitly approves m5 -> now m5 entry is lent.
+  projects.update('lens', { approvedMachines: ['cassidy-pc', 'm5'] });
+  clockMs += 1_000;
+  const proxy3 = makeProxy();
+  await proxy3.pushAll();
+  assert.deepEqual(proxy3.unapprovedMachinesOf('lens'), []);
+  assert.deepEqual(pushedEntries.at(-1), ['vault-ben-cassidy', 'vault-ben-m5']);
+});
+
+test('w10946: newly added remote project starts locked (approvedMachines: []) and ignores unapproved reported machines', { timeout: 30_000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w10946-new-'));
+  const secrets = fs.mkdtempSync(path.join(os.tmpdir(), 'w10946-new-sec-'));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(secrets, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(secrets, 'cells'));
+  fs.writeFileSync(path.join(secrets, 'cells', 'wingman'), `${randomBytes(32).toString('hex')}\n`);
+
+  const pushedEntries: string[][] = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c: Buffer) => (body += c));
+    req.on('end', () => {
+      if (req.url !== '/internal/claude') return void res.end('{}');
+      const parsed = JSON.parse(body) as { probe?: boolean; entries?: LentClaude[] };
+      if (parsed.probe) {
+        res.statusCode = 200;
+        return void res.end(JSON.stringify({ probe: 'ok', machines: ['m5'] }));
+      }
+      pushedEntries.push((parsed.entries ?? []).map((e) => e.name));
+      res.statusCode = 200;
+      res.end(JSON.stringify({ added: [], adopted: [], rotated: [], updated: [], removed: [], problems: [] }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const port = (server.address() as { port: number }).port;
+
+  const projects = new Projects(dir, () => 'Final Factory');
+  const added = projects.add({ id: 'wingman', name: 'Wingman', by: 'ben', url: `http://127.0.0.1:${port}`, machine: 'beast' });
+  assert.deepEqual(added.approvedMachines, []);
+
+  const lending = new ClaudeLending(dir);
+  const p = people('ben', {});
+  lending.set('ben', 'wingman', true);
+  const entries = [lent('b1', 'vault-ben-m5', B, { machines: ['m5'] })];
+  const logs: string[] = [];
+
+  const proxy = new CellProxy({
+    auth: { accounts: () => [], roleIn: () => undefined } as unknown as Auth,
+    projects,
+    secretsDir: secrets,
+    machineLinkMode: () => 'tailnet' as never,
+    publicUrl: () => undefined,
+    send: () => undefined,
+    log: (line) => logs.push(line),
+    claude: (cell) => {
+      const proj = projects.list().find((pr) => pr.id === cell.id);
+      return lentFor({ id: cell.id, remote: true, machine: proj?.cell?.machine, machines: checkCellMachines(proj, []).allowed, pool: proj?.pool }, p, lending, () => entries);
+    },
+  });
+  await proxy.pushAll();
+  assert.deepEqual(pushedEntries.at(-1), [], 'newly added project gets NO machine-restricted entries for unapproved reported machine');
+  assert.deepEqual(proxy.unapprovedMachinesOf('wingman'), ['m5']);
+  assert.ok(logs.some((l) => l.includes('ignored unapproved reported machine(s)') && l.includes('m5')));
 });

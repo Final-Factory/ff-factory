@@ -64,6 +64,11 @@ BACKUP_INCLUDE_REVIEW=no
 # UTC; before the host's nightly restart at 12:00 UTC.
 BACKUP_TIME=11:15
 
+# ---------------------------------------------------------------- H4's cut-over (fff-migrate-h4, w8946)
+# MB/s: the cap on the copy check's disk writes (its live snapshot and the split on it, while the portal serves). Uncapped
+# they froze the portal and got it restarted (2026-12-19, 2026-12-21). 0: no cap.
+H4_COPY_WRITE_MBPS=40
+
 # ---------------------------------------------------------------- the orchestration worker (w597, docs/ops-worker.md)
 OPS_USER=fff-ops
 # Its home, scratch and temp: one ext4 file system in OPS_IMAGE, mounted here (nosuid, nodev, noexec).

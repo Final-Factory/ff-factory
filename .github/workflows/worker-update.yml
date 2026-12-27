@@ -93,6 +93,14 @@ jobs:
       - name: ffu-slot --help and unknown flags on a real Mac (w6977)
         if: runner.os == 'macOS'
         run: node --import ./scripts/testEnv.ts --test --test-timeout=300000 machine/ffuSlotArgs.test.ts
+      # w11619: a detached unity-slot run outlives its call and help takes no slot, on a real Mac (Linux in ci.yml, Windows in windows.yml).
+      - name: unity-slot run --detach and --help on a real Mac (w11619)
+        if: runner.os == 'macOS'
+        run: node --import ./scripts/testEnv.ts --test --test-timeout=300000 machine/w11619UnitySlotCli.test.ts
+      # w11566: links a Mac follows itself (/var is one), in a real daemon's folders (Linux in ci.yml, Windows in windows.yml).
+      - name: No name a portal sends leaves its folder on a real Mac (w11566)
+        if: runner.os == 'macOS'
+        run: node --import ./scripts/testEnv.ts --test --test-timeout=300000 machine/portalValues.test.ts
       # w7001: a fresh install reads the machine config file on a real Mac, owner check included (Linux in ci.yml, Windows in windows.yml).
       - name: A fresh install reads the machine config file on a real Mac (w7001)
         if: runner.os == 'macOS'
@@ -114,6 +122,16 @@ jobs:
           node --import ./scripts/testEnv.ts --test --test-reporter=spec server/w8297LinkFence.test.ts 2>&1 | tee w8297-tests.txt
           t='live macOS: the worker fence refuses a hard link to a file outside, or in a read-only folder of the root, into a folder it writes; one inside it is made'
           grep -F "✔ $t" w8297-tests.txt >/dev/null || { echo "::error::did not pass (skipped or missing): $t"; exit 1; }
+      # w11505: a sandbox worker on a real Mac writes temp files in its own temp folder only (sandbox-exec cannot nest, so not in
+      # a fenced worker), and `mktemp`, which ignores TMPDIR on macOS, makes them there; green only when the live leg ran.
+      - name: A worker writes temp files in its own temp folder only on a real Mac (w11505)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --test --test-reporter=spec machine/ownTempLive.test.ts machine/mktempShim.test.ts 2>&1 | tee w11505-tests.txt
+          t='live macOS: a worker and its child write temp files in its own temp folder only (w11505)'
+          grep -F "✔ $t" w11505-tests.txt >/dev/null || { echo "::error::did not pass (skipped or missing): $t"; exit 1; }
       # w5597: the agent tools publish on a real Mac, against real GitHub: an old-layout machine moves to FF Factory's checkout
       # in <root>/tools-medium, and no hook or script planted where workers write runs (Linux in ci.yml, Windows in windows.yml).
       # w5776: and a broken checkout of it moved aside and cloned again on APFS (server/agentTools.test.ts).

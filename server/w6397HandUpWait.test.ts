@@ -74,7 +74,7 @@ test('w6397: hand up, file, close as done: the original shows Blocked on the fol
   assert.equal(filed.isError, false, filed.text);
   const fid = /Filed (w\d+)/.exec(filed.text)![1];
   assert.equal(agents.waker.pending(id), undefined, 'a stopped worker is not woken to be told the id');
-  assert.match((await watch.tick()).get('w1') ?? '', new RegExp(`^recorded: the wait on ${fid} its worker ${id}'s report names`));
+  // w10144: filing immediately ties the parent's wait to the filed follow-up.
   assert.deepEqual([w().status, w().blocked?.kind, w().blocked?.ref, w().blocked?.by], ['blocked', 'request', fid, `worker ${id}`]);
   assert.match(blockerName(w().blocked!, clock), new RegExp(`^${fid} `), 'shown Blocked on the follow-up');
   const live = () => workLive(w(), { items: [...store.work.values()], session: (sid) => store.sessions.get(sid), now: clock });

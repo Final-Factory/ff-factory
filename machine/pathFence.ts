@@ -23,6 +23,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeadWatchName } from '../server/fsLink.ts';
 import { TOOLS_MEDIUM_CHILD } from '../server/claudeHome.ts';
 
 export type PathFenceSetting = 'off' | 'warn' | 'on';
@@ -65,6 +66,10 @@ export function watchShimBin(bin: string, log: (l: string) => void, o: { now?: (
   const watch = (dir: string, only?: string): fs.FSWatcher | undefined => {
     try {
       const w = fs.watch(dir, { persistent: false }, (_ev, name) => {
+        if (isDeadWatchName(name)) {
+          w.close();
+          return;
+        }
         const n = typeof name === 'string' ? name : '';
         if (only !== undefined && n !== only) return;
         // The folder itself gone: inotify names it by its own name, which is not a child.
@@ -196,6 +201,11 @@ export function guardOldShimBin(bin: string, o: { target: string; quarantine: st
   let parentW: fs.FSWatcher | undefined;
   try {
     parentW = fs.watch(path.dirname(bin), { persistent: false }, (_ev, name) => {
+      if (isDeadWatchName(name)) {
+        parentW?.close();
+        parentW = undefined;
+        return;
+      }
       if (name === null || name === path.basename(bin)) mend();
     });
     parentW.on('error', () => undefined);
@@ -359,7 +369,14 @@ export function guardShimModes(dir: string, o: { log: (l: string) => void; every
     for (const f of [dir, path.dirname(dir)]) {
       if (ws.has(f)) continue;
       try {
-        const w = fs.watch(f, { persistent: false }, () => mend());
+        const w = fs.watch(f, { persistent: false }, (_ev, name) => {
+          if (isDeadWatchName(name)) {
+            w.close();
+            ws.delete(f);
+            return;
+          }
+          mend();
+        });
         w.on('error', () => undefined);
         ws.set(f, w);
       } catch {

@@ -56,7 +56,7 @@ export interface AgentStateView {
 }
 
 type AgentFacts = Pick<SessionInfo, 'status'> &
-  Partial<Pick<SessionInfo, 'machineId' | 'hostFailure' | 'wakeAt' | 'wakeNote' | 'queuedSend' | 'queuedOn' | 'backgroundTasks' | 'backgroundJobs' | 'heldSince' | 'placeReleased' | 'releaseDue'>> & {
+  Partial<Pick<SessionInfo, 'machineId' | 'hostFailure' | 'wakeAt' | 'wakeNote' | 'queuedSend' | 'queuedOn' | 'backgroundTasks' | 'backgroundJobs' | 'heldSince' | 'placeReleased' | 'releaseDue' | 'noResume'>> & {
     /**
      * w1968: what it waits for in its machine's queues now, and the bench ticket it holds (shared/queueWaits.ts
      * agentQueueFacts, from the daemons' reports: the reading the ledger's Blocked uses). Absent where the caller has no
@@ -140,7 +140,7 @@ export function agentState(s: AgentFacts, time: (iso: string, now: number) => st
   const wakeAhead = !!s.wakeAt && Date.parse(s.wakeAt) > now - OVERDUE_MS;
   const checkIn = wakeAhead ? `check-in ${time(s.wakeAt!, now)}` : undefined;
   if (s.status === 'stopped') {
-    const resumes = checkIn ?? (s.queuedSend ? 'a queued message' : undefined);
+    const resumes = s.noResume ? undefined : checkIn ?? (s.queuedSend ? 'a queued message' : undefined);
     const heldAt = s.heldSince ? Date.parse(s.heldSince) : NaN;
     const held = heldAt && now - heldAt < HOLD_PLACE_MS ? `its daemon restarted at ${time(s.heldSince!, now)}` : undefined;
     const heldUntil = held ? time(new Date(heldAt + HOLD_PLACE_MS).toISOString(), now) : undefined;

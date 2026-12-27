@@ -11,17 +11,18 @@
 //   ff-pr merge [--pr <n>]
 //
 // Exit codes: 0 done (pushed and landed, green, merged), 1 the worker must act (a conflict, red CI, a push that did not
-// land, no PR and no title), 2 usage, 3 CI still running (wait with blocked_on, then run it again).
+// land, no PR and no title), 2 usage, 3 CI still running (wait with blocked_on, then run it again) or, once per pull request,
+// held for one more gate run because a type it uses changed on the base (machine/clashGate.ts, w11479).
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ghEnvFor, readGhAppTokens, remotesOf } from './ghApp.ts';
-import { gitFenceSync, isGit, REFUSED_EXIT, refusedStderr } from '../server/safeGit.ts';
+import { gitFenceSync, type GitLaunch, gitStart, isGit, REFUSED_EXIT, refusedStderr } from '../server/safeGit.ts';
 import { slotWriteRefusal } from './ffuSlots.ts';
 import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, type Leg, type Runner as GhRunner } from './awayRunners.ts';
 import { MAX_FILES, noPrCi, workflowTrigger } from './ciPaths.ts';
 import { fontAtlasNoise, mayBeDynamicFont } from '../server/editorNoise.ts';
 import { pinnedClaude } from './baseline.ts';
+import { clashHolds, daemonClashPortal, type ClashPortal } from './clashGate.ts';
 import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateEvidencePlugin } from './evidenceGate.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -44,6 +45,8 @@ export interface PrDeps {
    * Answers what went wrong, or undefined when it worked. None: such a refusal stands.
    */
   updatePlugin?: () => string | undefined;
+  /** w11479: asks and tells the portal about `merge`'s clash check (machine/clashGate.ts). None: no check. */
+  clashPortal?: ClashPortal;
   /** The environment ff-pr runs in, named when gh cannot authenticate (w5430). None: nothing is named. */
   env?: NodeJS.ProcessEnv;
   /** w6038: the folder ff-pr runs in; in an ffu slot its session does not hold (FF_SESSION_ID in env), push and merge refuse. None: no check. */
@@ -57,6 +60,7 @@ export interface WorkflowRun {
   workflowName?: string;
   status: string;
   conclusion?: string;
+  createdAt?: string;
   /** w7771: its workflow file (.github/workflows/ci.yml), on a run read by id. */
   path?: string;
   /** w7771: found through the commit's check runs, not gh run list (unindexedHeadRuns). */
@@ -159,7 +163,8 @@ export const USAGE = `usage: ff-pr push [--base <branch>] [--title <t> --body-fi
   status: the PR and its head's CI (workflow runs), nothing changed
   merge: merge the PR (--merge --match-head-commit) when every workflow run on its head finished green and, in
          Final-Factory/FinalFactory, pr_evidence.py --repo <repo> --pr <n> passes (w3088); else say what is red, running or failing
-Exit: 0 done, 1 you must act (conflict, red, push not landed, Evidence check failed), 2 usage, 3 CI still running.
+Exit: 0 done, 1 you must act (conflict, red, push not landed, Evidence check failed), 2 usage, 3 CI still running, or merge held once for one more
+      gate run: a type changed on one side is used in the other's new code (Final-Factory/ffu, w11479).
 `;
 
 // w5836: gh 2.46.0 (Ubuntu's apt gh, on biscuit) has no baseRefOid among `gh pr view --json` fields and refuses the whole
@@ -219,7 +224,7 @@ function repoOf(url: string): string {
 }
 
 function headRuns(d: PrDeps, sha: string, repo?: string): WorkflowRun[] | string {
-  const r = d.run('gh', ['run', 'list', '--commit', sha, '--json', 'databaseId,name,workflowName,status,conclusion', '-L', '100']);
+  const r = d.run('gh', ['run', 'list', '--commit', sha, '--json', 'databaseId,name,workflowName,status,conclusion,createdAt', '-L', '100']);
   if (r.code !== 0) return (r.err || r.out).trim().split('\n').slice(-3).join(' ');
   let runs: WorkflowRun[];
   try {
@@ -254,9 +259,9 @@ export function unindexedHeadRuns(d: Pick<PrDeps, 'run'>, repo: string, sha: str
     const r = d.run('gh', ['api', `repos/${repo}/actions/runs/${id}`]);
     if (r.code !== 0) continue;
     try {
-      const w = JSON.parse(r.out) as { id?: number; name?: string; path?: string; status?: string; conclusion?: string | null; head_sha?: string };
+      const w = JSON.parse(r.out) as { id?: number; name?: string; path?: string; status?: string; conclusion?: string | null; head_sha?: string; created_at?: string };
       if (w.head_sha && w.head_sha.toLowerCase() !== sha.toLowerCase()) continue;
-      runs.push({ databaseId: w.id ?? id, name: w.name, workflowName: w.name, status: w.status ?? 'queued', conclusion: w.conclusion ?? undefined, path: w.path, unindexed: true });
+      runs.push({ databaseId: w.id ?? id, name: w.name, workflowName: w.name, status: w.status ?? 'queued', conclusion: w.conclusion ?? undefined, createdAt: w.created_at, path: w.path, unindexed: true });
     } catch {
       /* unreadable: skipped */
     }
@@ -475,6 +480,18 @@ export function push(d: PrDeps, o: Opts): number {
   // pull_request run already tests the branch merged with the base as it is when the run starts, so merging the base in
   // only to stay current bought nothing and cost every open PR a whole CI run per merge to the base (66 of ffu's 85 PR
   // runs in 3 hours, w7942). The base comes in when it conflicts, which GitHub would refuse to merge, or on --merge-base.
+  // w9702: FF Factory's CI queue merges the base into a held-back branch on GitHub when it admits its run ("Update branch"):
+  // the remote branch is then ahead of this clone, and a plain push would be refused. Its commits come in first.
+  const rf = git(d, ['fetch', '-q', 'origin', `refs/heads/${branch}:refs/remotes/origin/${branch}`]);
+  if (rf.code === 0 && git(d, ['merge-base', '--is-ancestor', `origin/${branch}`, 'HEAD']).code === 1) {
+    const m = git(d, ['merge', '--no-edit', `origin/${branch}`]);
+    if (m.code !== 0) {
+      const conflicts = git(d, ['diff', '--name-only', '--diff-filter=U']).out.trim();
+      d.write(`ff-pr: origin/${branch} has commits this clone lacks (FF Factory's CI queue merges ${base} in on GitHub when it starts a held-back run); merging them stopped${conflicts ? ` on conflicts in:\n${conflicts}\n` : `: ${(m.err || m.out).trim()}\n`}Resolve, commit, and run ff-pr push again.\n`);
+      return 1;
+    }
+    d.write(`ff-pr: merged origin/${branch}, which had commits this clone lacked (FF Factory's CI queue merges ${base} in when it starts a held-back run)\n`);
+  }
   if (o.mergeBase !== 'never') {
     const f = git(d, ['fetch', '-q', 'origin', base]);
     if (f.code !== 0) {
@@ -595,7 +612,7 @@ function evidenceWarning(d: PrDeps, pr: Pr): void {
   );
 }
 
-function prAndCi(d: PrDeps, o: Opts): { pr: Pr; v: CiVerdict } | number {
+function prAndCi(d: PrDeps, o: Opts): { pr: Pr; v: CiVerdict; runs: WorkflowRun[] } | number {
   const { pr, err } = prView(d, o.pr);
   if (!pr) {
     d.write(`ff-pr: no PR ${o.pr ? o.pr : 'for this branch'}: gh pr view failed: ${err ?? 'no answer'}\n`);
@@ -609,9 +626,9 @@ function prAndCi(d: PrDeps, o: Opts): { pr: Pr; v: CiVerdict } | number {
   const v = ciVerdict(runs);
   if (pr.state === 'OPEN' && runs.some((r) => r.unindexed)) {
     const missing = workflowsWithoutRun(d, pr, runs);
-    if (missing.length) return { pr, v: { ...v, state: v.state === 'red' ? 'red' : 'pending', pending: [...v.pending, ...missing] } };
+    if (missing.length) return { pr, runs, v: { ...v, state: v.state === 'red' ? 'red' : 'pending', pending: [...v.pending, ...missing] } };
   }
-  return { pr, v };
+  return { pr, v, runs };
 }
 
 export function status(d: PrDeps, o: Opts): number {
@@ -686,6 +703,7 @@ export function merge(d: PrDeps, o: Opts): number {
     return v.state === 'red' ? 1 : 3;
   }
   if (!evidencePasses(d, pr)) return 1;
+  if (v.state === 'green' && clashHolds(d, { repo: repoOf(pr.url), number: pr.number, head: pr.headRefOid, headRef: pr.headRefName, base: pr.baseRefName }, got.runs)) return 3;
   const m = d.run('gh', ['pr', 'merge', String(pr.number), '--merge', '--match-head-commit', pr.headRefOid]);
   if (m.code !== 0) {
     // w1867: a 502 from GitHub can come back on a merge it made ("Merge already in progress" on the retry, the PR page
@@ -750,19 +768,25 @@ export function prMain(argv: string[], d: PrDeps): number {
 
 export const realPrDeps: PrDeps = {
   run: (cmd, args) => {
-    // gh on a repository a GitHub App is installed on (w1519): the app's token. Node finds gh.exe itself on Windows, past the
-    // gh shim (a .cmd), so ff-pr asks machine/ghApp.ts directly; elsewhere the shim would do the same.
-    const env = cmd === 'gh' && process.env.FF_GH_APP_NAMES ? (ghEnvFor(args, process.env, readGhAppTokens(process.env.FF_GH_APP_SESSION_FILE), remotesOf(process.cwd()), Date.now()) as NodeJS.ProcessEnv) : undefined;
+    // gh goes through machine/ghApp.ts's gh shim on every OS (Node finds gh.exe itself on Windows, past the shim's .cmd): a
+    // GitHub App's token on a repository the app is installed on (w1519), and the fleet's GitHub throttle (w9813), in the
+    // merge lane for `ff-pr merge` (prMainLane).
+    if (cmd === 'gh') {
+      const r = spawnSync(process.execPath, [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), GH_SHIM_SCRIPT, 'gh', ...args], { encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 15 * 60_000 });
+      return { code: r.status ?? (r.error ? 127 : 1), out: r.stdout ?? '', err: r.stderr ?? (r.error ? r.error.message : '') };
+    }
     // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
-    const f: { args: string[]; env?: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? gitFenceSync(args, { env }) : { args, env };
+    const f: { args: string[]; env?: NodeJS.ProcessEnv; refused?: string; launch?: GitLaunch } = isGit(cmd) ? gitFenceSync(args, {}) : { args };
     if (f.refused !== undefined) return { code: REFUSED_EXIT, out: '', err: refusedStderr(f.refused) };
-    const r = spawnSync(cmd, f.args, { encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 10 * 60_000, ...(f.env ? { env: f.env } : {}) });
+    const g = isGit(cmd) ? gitStart(f, f.args, cmd) : { cmd, args: f.args };
+    const r = spawnSync(g.cmd, g.args, { encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 10 * 60_000, ...(f.env ? { env: f.env } : {}) });
     return { code: r.status ?? (r.error ? 127 : 1), out: r.stdout ?? '', err: r.stderr ?? (r.error ? r.error.message : '') };
   },
   write: (s) => void process.stdout.write(s),
   sleep: (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
   evidenceScript: () => findLocalPrEvidence(),
   updatePlugin: () => updateEvidencePlugin(process.env, process.platform, pluginClaude(process.env)),
+  clashPortal: daemonClashPortal(),
   env: process.env,
   cwd: process.cwd(),
 };
@@ -787,8 +811,19 @@ export function installPrShim(bin: string, node = process.execPath, nodeArgs = p
   fs.writeFileSync(`${sh}.cmd`, `@echo off\r\nrem FF Factory: a worker's pull request routine (machine/prFlow.ts).\r\n${[node, ...nodeArgs, script].map((s) => `"${s}"`).join(' ')} %*\r\n`);
 }
 
+/** machine/ghApp.ts beside this file: ff-pr's gh calls run through it (realPrDeps.run). */
+const GH_SHIM_SCRIPT = path.join(path.dirname(import.meta.filename), 'ghApp.ts');
+
+/**
+ * w9813: the throttle lane ff-pr's gh calls take: `ff-pr merge`'s (its CI reads and the merge) the merge lane, which goes
+ * ahead of every worker's reads, so a merge is never refused because workers are reading run history; else the shim's own.
+ */
+export const prMainLane = (argv: readonly string[]) => (argv[0] === 'merge' ? 'merge' : undefined);
+
 // Run when started directly (the ff-pr shim).
 if (isMainModule(import.meta.filename)) {
+  const lane = prMainLane(process.argv.slice(2));
+  if (lane) process.env.FF_GH_LANE = lane;
   try {
     process.exit(prMain(process.argv.slice(2), realPrDeps));
   } catch (e) {

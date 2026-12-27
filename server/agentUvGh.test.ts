@@ -62,6 +62,7 @@ function fake(tool: Tool, pin: PinnedTool, o: Opts = {}) {
     arch: o.arch ?? 'x64',
     sha256: sum,
     tar: 'tar.fake',
+    retryMs: 0,
     say: (l) => void said.push(l),
     download:
       o.download ??
@@ -634,3 +635,120 @@ for (const t of [
     assert.ok(arm.said.some((l) => l.includes(`no pinned ${t.name}`) && l.includes('win32-arm64')), arm.said.join('\n'));
   });
 }
+
+/**
+ * w9875: Windows refuses to rename a folder while a file in it is held open (EPERM), and a virus scanner holds a program
+ * just run for a moment: BEAST's gitleaks and LothDesktop's gh failed at moving `<name>-<v>.part-<ts>\<name>` into place on
+ * every rollout. `holdStage(n)` refuses that move (and the stage's removal) the first `n` times, as Windows does.
+ */
+async function withHeldStage<T>(n: number, body: (tries: () => number) => Promise<T>, holdRm = false): Promise<T> {
+  const origRename = fs.renameSync;
+  const origRm = fs.rmSync;
+  let tries = 0;
+  const staged = (p: string) => /\.part-\d+[\\/][a-z]+$/.test(p);
+  (fs as { renameSync: typeof fs.renameSync }).renameSync = (a, b) => {
+    if (staged(String(a)) && tries++ < n) throw Object.assign(new Error(`EPERM: operation not permitted, rename '${String(a)}' -> '${String(b)}'`), { code: 'EPERM' });
+    return origRename(a, b);
+  };
+  (fs as { rmSync: typeof fs.rmSync }).rmSync = (p, o) => {
+    if (holdRm && /\.part-\d+$/.test(String(p))) throw Object.assign(new Error(`EPERM, Permission denied: '${String(p)}'`), { code: 'EPERM' });
+    return origRm(p, o);
+  };
+  try {
+    return await body(() => tries);
+  } finally {
+    (fs as { renameSync: typeof fs.renameSync }).renameSync = origRename;
+    (fs as { rmSync: typeof fs.rmSync }).rmSync = origRm;
+  }
+}
+
+test('w9875: a stage held for a moment is moved into place on a later try, replacing the old gitleaks, with no WARNING', async () => {
+  const root = tmp();
+  await ensureAgentGitleaks(root, gitleaks().d);
+  fs.writeFileSync(path.join(agentGitleaksDir(root), 'bin', 'gitleaks.exe'), 'changed');
+  const { d, said } = gitleaks();
+  const r = await withHeldStage(3, async (tries) => {
+    const r = await ensureAgentGitleaks(root, d);
+    assert.equal(tries(), 4, 'three refusals, then the move');
+    return r;
+  });
+  assert.equal(r?.status, 'installed', said.join('\n'));
+  assert.ok(!said.some((l) => l.startsWith('WARNING')), said.join('\n'));
+  assert.equal(fs.readFileSync(path.join(agentGitleaksDir(root), 'bin', 'gitleaks.exe'), 'utf8'), `gitleaks version ${PINNED_GITLEAKS.version}`);
+  assert.equal((await ensureAgentGitleaks(root, gitleaks().d))?.status, 'current');
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['gitleaks', 'gitleaks.json']);
+});
+
+test('w9875: a stage held through every try is copied into place and stamped; a stage that cannot be removed stays for a later run', async () => {
+  const root = tmp();
+  await ensureAgentGitleaks(root, gitleaks().d);
+  fs.writeFileSync(path.join(agentGitleaksDir(root), 'bin', 'gitleaks.exe'), 'changed');
+  const { d, said } = gitleaks();
+  const r = await withHeldStage(Infinity, () => ensureAgentGitleaks(root, d), true);
+  assert.equal(r?.status, 'installed', said.join('\n'));
+  assert.ok(!said.some((l) => l.startsWith('WARNING')), said.join('\n'));
+  assert.ok(said.some((l) => l.includes('was still held (EPERM)') && l.includes('copied to')), said.join('\n'));
+  assert.equal(fs.readFileSync(path.join(agentGitleaksDir(root), 'bin', 'gitleaks.exe'), 'utf8'), `gitleaks version ${PINNED_GITLEAKS.version}`);
+  const left = fs.readdirSync(path.join(root, 'tools')).sort();
+  assert.ok(left.some((e) => /^gitleaks-.*\.part-\d+$/.test(e)), left.join(', '));
+  assert.ok(!left.some((e) => e.startsWith('gitleaks.old-')), left.join(', '));
+  // the copy is the stamped one, and the next run keeps it
+  assert.equal((await ensureAgentGitleaks(root, gitleaks().d))?.status, 'current');
+});
+
+test('w9875: a held stage whose copy fails too keeps the old gitleaks with a WARNING, and leaves no half copy', async () => {
+  const root = tmp();
+  await ensureAgentGitleaks(root, gitleaks().d);
+  fs.writeFileSync(path.join(agentGitleaksDir(root), 'bin', 'gitleaks.exe'), 'changed');
+  const { d, said } = gitleaks();
+  const origCp = fs.cpSync;
+  (fs as { cpSync: typeof fs.cpSync }).cpSync = (a, b, o) => {
+    origCp(path.join(String(a), 'README.txt'), path.join(String(b), 'README.txt'), o);
+    throw Object.assign(new Error('EPERM: operation not permitted, copyfile'), { code: 'EPERM' });
+  };
+  try {
+    assert.equal(await withHeldStage(Infinity, () => ensureAgentGitleaks(root, d)), undefined);
+  } finally {
+    (fs as { cpSync: typeof fs.cpSync }).cpSync = origCp;
+  }
+  assert.ok(said.some((l) => l.startsWith('WARNING') && l.includes('copying it into place instead failed too')), said.join('\n'));
+  assert.equal(fs.readFileSync(path.join(agentGitleaksDir(root), 'bin', 'gitleaks.exe'), 'utf8'), 'changed', 'the old copy is back');
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['gitleaks', 'gitleaks.json']);
+});
+
+test('w9875: a held put-aside move is tried again before the old copy is called in use', async () => {
+  const root = tmp();
+  await ensureAgentUv(root, uv().d);
+  fs.writeFileSync(path.join(agentUvDir(root), 'uv.exe'), 'changed');
+  const { d, said } = uv();
+  const orig = fs.renameSync;
+  const live = agentUvDir(root);
+  let refused = 0;
+  (fs as { renameSync: typeof fs.renameSync }).renameSync = (a, b) => {
+    if (String(a) === live && refused++ < 2) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return orig(a, b);
+  };
+  try {
+    assert.equal((await ensureAgentUv(root, d))?.status, 'installed', said.join('\n'));
+  } finally {
+    (fs as { renameSync: typeof fs.renameSync }).renameSync = orig;
+  }
+  assert.equal(refused, 3);
+});
+
+test('w11165: a gh that does not answer in time is asked again, and entries tools hands down unmarked do not replace it', async () => {
+  const root = tmp();
+  const first = gh();
+  const run = first.d.exec;
+  let asked = 0;
+  first.d.exec = async (cmd, args, o) => (args[0] === '--version' && ++asked === 1 ? { code: -1, stdout: '', stderr: '\n(stopped after 30 s)' } : run(cmd, args, o));
+  assert.equal((await ensureAgentGh(root, first.d))?.status, 'installed', first.said.join('\n'));
+  assert.equal(asked, 2);
+  const next = gh({ own: { '': 'BEAST\\rydin:(OI)(CI)(F)' } });
+  const exec = next.d.exec;
+  const tools = path.join(root, 'tools');
+  next.d.exec = async (cmd, args, o) =>
+    cmd === 'icacls' && args[0] === tools ? { code: 0, stdout: `${tools} BEAST\\rydin:(OI)(CI)(F)\r\n\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n`, stderr: '' } : exec(cmd, args, o);
+  assert.equal((await ensureAgentGh(root, next.d))?.status, 'current', next.said.join('\n'));
+  assert.deepEqual(next.urls, []);
+});

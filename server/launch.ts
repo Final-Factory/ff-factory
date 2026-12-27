@@ -7,20 +7,23 @@ import { z } from 'zod';
 import { WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import os from 'node:os';
 import path from 'node:path';
+import { denyRules } from './ownTempDelete.ts';
 import { sandboxGuard } from './guard.ts';
 import { factoryInstalls, type PrivacyContext } from './privacyGuard.ts';
 import { portalDropReader } from './rerunGuard.ts';
 import { localPluginEnv } from './pluginPaths.ts';
 import { editorBenchGateFor, GATE_HOOK_TIMEOUT_S } from '../machine/editorBenchGate.ts';
-import { foreignTimedHold, ownTimedHold, readCrashHold, readTimedAsk } from '../machine/benchLock.ts';
+import { foreignTimedHold, ownTimedHold, readBenchRefusal, readCrashHold, readTimedAsk, readWorkBars } from '../machine/benchLock.ts';
 import { personHoldReason } from '../machine/personPlay.ts';
 import { closedRefusalFor } from '../machine/benchTurn.ts';
 import { writeLockSpawner } from '../machine/writeLock.ts';
+import { ownTempSpawn, ownTempSpawner, type OwnTempFence } from '../machine/ownTempWin.ts';
 import { standingGuard } from './standingGuard.ts';
 import { ghSpendHooks, rateLimitReader } from './ghSpendHook.ts';
 import { readChainHook } from './readChainHook.ts';
 import { gitIdentityEnv } from './publicGit.ts';
 import { usageEnv } from './usage.ts';
+import { FFU_SLOTS_PARAM } from '../shared/ffuSlotClear.ts';
 import type { StandingToolGroup } from '../shared/types.ts';
 import { WORK_LIVE_STATES, type WorkLiveState } from '../shared/workState.ts';
 import type { SecretRules } from './secretGuard.ts';
@@ -42,7 +45,7 @@ export const REPORT_FILTER = {
 };
 /** test_history's arguments (w4922, server/testHistory.ts QueryArgs), for workers and orchestrators alike. */
 export const TEST_HISTORY_ARGS = {
-  query: z.enum(TEST_HISTORY_QUERIES).describe('summary, slowest, false_positives, detections, never_caught, failures, test, local_runs, sql, set_label (a hand label), or relabel (recompute the labeller\'s own local fp labels with today\'s rules; a dry run unless dryRun is false).'),
+  query: z.enum(TEST_HISTORY_QUERIES).describe('summary, slowest, false_positives, detections, never_caught, failures, test, local_runs, gate_tuning, ci_scoreboard (today vs prev 7d, change, top causes by cost, before/after for compareDate/comparePr), ci_breaks (main breaks by cause), ci_markers, ci_mark (mark a merged change on the trend), sql, set_label, or relabel.'),
   days: z.number().int().min(1).max(3650).optional().describe('The window in days; default 30.'),
   limit: z.number().int().min(1).max(200).optional().describe('At most this many rows; default 20 (sql: 200).'),
   sources: z.array(z.enum(TEST_HISTORY_SOURCES)).max(5).optional().describe('Only runs of these sources; default all.'),
@@ -58,13 +61,18 @@ export const TEST_HISTORY_ARGS = {
   failureId: z.number().int().min(1).optional().describe('set_label: the failure (failure_id in query failures).'),
   dryRun: z.boolean().optional().describe('relabel: report only (the default); false writes and logs every change.'),
   batch: z.string().max(40).optional().describe('relabel: undo this batch (its id as the write reported it).'),
-  reason: z.string().max(500).optional().describe('set_label: what shows it (a re-run, the commit that fixed it).'),
+  reason: z.string().max(500).optional().describe('set_label: what shows it (a re-run, the commit that fixed it). ci_mark: short label for the marked change.'),
+  compareDate: z.string().max(40).optional().describe('ci_scoreboard / ci_mark: ISO date/time ("2026-12-22") for before/after comparison or trend marker.'),
+  comparePr: z.number().int().min(1).optional().describe('ci_scoreboard / ci_mark: PR number for before/after comparison or trend marker.'),
+  includeRetired: z.boolean().optional().describe('ci_scoreboard: include retired metrics\' retained history.'),
 };
 import { DESCRIPTION_CHARS, LABEL_INPUT_CHARS, MAX_OPTIONS, MEDIA_CHARS, MIN_OPTIONS } from '../shared/ask.ts';
 import { CARD_QUESTION_CHARS, MAX_ASKS } from '../shared/questionCard.ts';
 import { rangedNumber } from './forgiving.ts';
 import { EXPORT_GROUPS, EXPORT_ROLES, EXPORT_VIEWS } from './spendExport.ts';
 import { fenceSpawner, type WorkerFence } from './workerFence.ts';
+import type { GitLaunch } from './safeGit.ts';
+import { isAgyEnv, markFencedSpawner } from './agyQuery.ts';
 import { lowTranscriptSpawner } from './transcriptLabels.ts';
 
 /** w5222: agent_transcript's time window and turn timing (server/turnTiming.ts, Store.readTranscriptBetween), for every role that has it. */
@@ -89,16 +97,41 @@ export const questionsShape = (bare = false) => {
   };
   const words = d(`ONE plain question of at most ${CARD_QUESTION_CHARS} characters (its stills aside), readable without opening anything; no file paths, PR lists or ids. A still: ![what](<absolute path>).`);
   const label = d('A full-sentence answer in their voice, sent as their words; never just "Yes". Over 90 characters it is shortened and the full text goes in its description.');
-  const desc = d('One line: what it means.');
+  const desc = d('One line: what it changes and what it costs/saves (or "not measured"). Prefer structured changes + cost fields.');
+  const changes = d('Structured: what picking this option changes, in a few plain words (w9238).');
+  const cost = d('Structured: what it costs or saves with basis, or "not measured" / "no change" (w9238).');
   const rec = d('true on the ONE you recommend.');
+  const stillShape = z.object({
+    path: str(400, 1, d('Published portal path (/srv/fff/review/...) from publish_review.')),
+    look_at: str(200, 1, d('What to look at or compare in this still ("jagged vs smooth station edges").')),
+    sides: str(120, 0, d('Which side is which in a comparison ("left: off, right: 2x").')).optional(),
+  });
+  const stills = z.array(stillShape).max(4).optional().describe('Structured stills/clips (<=4): portal assembles each into a captioned preview (w9238).');
   const options = z.array(
-    z.object({
-      label: str(LABEL_INPUT_CHARS, 1, label),
-      description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
-      recommended: rec ? z.boolean().optional().describe(rec) : z.boolean().optional(),
-    }),
+    bare
+      ? z.object({
+          label: str(LABEL_INPUT_CHARS, 1, label),
+          description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
+          recommended: z.boolean().optional(),
+        })
+      : z.object({
+          label: str(LABEL_INPUT_CHARS, 1, label),
+          description: str(DESCRIPTION_CHARS + MEDIA_CHARS, 0, desc).optional(),
+          changes: str(160, 0, changes).optional(),
+          cost: str(120, 0, cost).optional(),
+          stills,
+          recommended: rec ? z.boolean().optional().describe(rec) : z.boolean().optional(),
+        }),
   );
-  const asks = z.array(z.object({ question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words), options: bare ? options : options.min(MIN_OPTIONS).max(MAX_OPTIONS) }));
+  const asks = z.array(
+    bare
+      ? z.object({ question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words), options })
+      : z.object({
+          question: str(CARD_QUESTION_CHARS + MEDIA_CHARS, 1, words),
+          stills,
+          options: options.min(MIN_OPTIONS).max(MAX_OPTIONS),
+        }),
+  );
   return bare ? asks : asks.min(1).max(MAX_ASKS);
 };
 
@@ -136,7 +169,7 @@ export interface LaunchSpec {
   /**
    * w5616 (lease stage 3): a request this worker serves is in the ffu repo (WorkItem.repo, shared/capacity.ts isCargoRepo):
    * under daemon.json `ffuSlotLease` "start" the daemon takes an ffu slot for it before its agent starts (machine/daemon.ts
-   * leaseAtStart). An older daemon ignores it, and the worker takes its slot itself.
+   * leaseAtStart). An older daemon ignores it, and the worker takes its slot itself. w10337: not once a turn of its has ended.
    */
   ffuWorker?: boolean;
   /** w2014: add the read-chain nudge (server/readChainHook.ts), a PostToolUse hook; a pilot worker's. An older daemon ignores it. */
@@ -203,12 +236,20 @@ export interface LaunchSpec {
   /** Commit as this identity in every clone (gitIdentityEnv on the machine, w3093); `repos` are the public ones the guard holds to it. */
   publicGit?: { name: string; email: string; repos: string[] };
   claudeExecutable?: string;
+  /** Set by a project's light child daemon alone, on a launch it saw carry this OS's fence (w11548; the host's place file keeps it). */
+  childFenced?: true;
+  /** w11579: the fence and locks a full-profile project's daemon started this run in, set by the daemon alone; the host's place file keeps it. */
+  rootFence?: string;
+  /** w11555: how that run's agent host starts git, and its own file work in the run's folders: inside the run's fence (machine/childGit.ts). Set by the daemon alone. */
+  gitLaunch?: GitLaunch;
   /** Run claude inside the worker write fence (server/workerFence.ts, w5333; daemon.json `workerFence`, off by default). */
   fence?: WorkerFence;
   /** ff-landlock.py's arguments: claude starts under the Linux write lock (machine/writeLock.ts, w5333). */
   writeLock?: string[];
   /** Windows Low fence with daemon.json `workerTranscriptLabels`: this agent's own conversation is labelled Low around its claude (server/transcriptLabels.ts, w5703). */
   transcriptLabels?: boolean;
+  /** w11505, Windows, daemon.json `ownTemp` "on": this agent and all it starts write only their own folder of the temp root (machine/ownTempWin.ts). */
+  ownTemp?: OwnTempFence;
   /** w5702: the transcripts folder, when the lock lets claude write only its own conversation's (machine/transcriptLock.ts). */
   writeLockTranscripts?: string;
   /** w5616: slot fence "on" on Linux: this agent's slot Claude home; a launch in another home gets `claude` whole (writeLock.ts slotClaudeArgs). */
@@ -242,6 +283,7 @@ export const CATALOG = {
     prs: z.array(z.string().max(200)).max(6).optional().describe('Pull requests that must MERGE first: "owner/repo#123" or the github.com link. Never your own pull request (refused, w8060: nothing merges it but you): wait on its CI with "ci:owner/repo#123" and merge it yourself on green.'),
     head: z.string().max(64).optional().describe('With a ci: pull request (w907): the commit you just pushed (git rev-parse HEAD). FF Factory refuses the wait when the pull request\'s head is another commit (your push did not land) or the pull request conflicts with its base (CI cannot run).'),
     disk: z.boolean().optional().describe('true when you stop because the disk of your machine is low: resumed once it is back above its warning line (w3338).'),
+    ffu_slot: z.boolean().optional().describe('true when `ffu-slot take` found no slot free and you have ffu code to compile (w10898): keeps your place in line on your computer and resumes you when a slot is yours. Alone, with nothing else to wait for.'),
     deploys: z.array(z.string().max(40)).max(2).optional().describe('Deploys that must happen first (w890): "portal" for a portal deploy, or a machine id for that machine\'s daemon update. It clears when a different commit runs there; you are resumed then, in any free sandbox, for the check that comes after it.'),
     what: z.string().min(1).max(200).describe('What you wait for, in a line of at most 200 characters ("w727 PR #1291 and w752 fix merged into master").'),
     request: z.string().max(16).optional().describe('The request ("w750") that waits, when you serve several; default: the one you are on.'),
@@ -269,6 +311,7 @@ export const CATALOG = {
   /** w5929: a clean-up worker asks its own machine's daemon for one clean-up pass now (Agents.workerCleanup). */
   machine_cleanup: {
     dry_run: z.boolean().optional().describe('List what the pass would remove and what it would keep, removing nothing.'),
+    ffu_slots: z.array(z.string()).optional().describe(FFU_SLOTS_PARAM),
   },
   /** w8518: a worker asks its own Windows machine's daemon to run prompt-rules --remove-gone (Agents.workerRemoveGone). */
   firewall_remove_gone: {},
@@ -279,6 +322,8 @@ export const CATALOG = {
         z.object({
           title: z.string().min(1).max(160).describe('The request title, as its dashboard row shows it: "w2194 stage 1: the dragon model and rig".'),
           brief: z.string().min(1).max(4000).describe('The brief as a new worker needs it, whole: what to build, where the design is (file and commit), what done is, what it waits for.'),
+          repo: z.string().max(120).optional().describe('The repository the work is in, "owner/name" ("Final-Factory/ffu", "Final-Factory/FinalFactory" for the game). Default: your own request\'s; set it when this item is in another one (w10341).'),
+          attachments: z.array(z.string().max(40)).max(10).optional().describe('Ids of files the new request takes along ("att_k2m9x0q7p3a1"): yours from publish_attachment, or your request\'s own. Naming an id only in the brief attaches nothing (w10341).'),
         }),
       )
       .min(1)
@@ -292,6 +337,7 @@ export const CATALOG = {
     brief: z.string().max(6000).optional().describe('What the leg runs, as a new worker on another computer needs it: the branch and the commit of each side, the save, the script and its settings (probe_ab_win.sh rounds), what to report. Needed when it is handed off.'),
     platform: z.enum(['windows', 'mac', 'any']).optional().describe('The OS the leg needs (default any: both sides run on one computer, whichever OS).'),
     machine: z.string().max(41).optional().describe('w2521: the one computer the leg must run on, for a hardware reason (its display, its GPU, its OS): "m5" for a Mac; never "lothlaptop", which takes no timed run (w8420). It runs there or waits Queued there, never on an idle or bigger computer. Say why in what or brief.'),
+    minutes: z.number().positive().max(24 * 60).optional().describe('How many minutes the leg holds the computer in one go, its settle time included. One exclusive turn is at most 30: a longer leg is refused, so split it into legs of 30 or less (w11514).'),
     same_machine: z.string().max(300).optional().describe('Only when its numbers must come from THIS computer (a side of the A/B already ran here, the brief names it): why. It then runs here. A leg that must run on another named computer is machine, not this.'),
     via: z.enum(['leg', 'timed_run']).optional().describe('timed_run: a Windows player A/B (a save played by two builds), built here and timed by a computer that takes timed runs (w1946, w1996); leg: anything else timed, handed to a new worker on a small computer. Unset: timed_run when such a computer is up, and the answer says when to ask again with leg.'),
     request: z.string().max(16).optional().describe('The request ("w1891") it is for, when you serve several; default: the one you are on.'),
@@ -304,10 +350,12 @@ export const CATALOG = {
   },
   /** docs/orchestrators.md, "Waiting, Queued, Blocked" (w691): the worker says only a person can move it on. */
   waiting_on_person: {
+    withdraw: z.string().min(1).max(300).optional().describe('Only to take back your own open question, because you no longer need the answer: the reason in one plain line (what settled it). Fill who as on the question, and what with the exact words of the question: only that one closes. Never because the person is slow.'),
     who: z.string().min(1).max(120).describe('Whose action it waits on: a name ("Ben"), several separated by commas, or "a reviewer".'),
     what: z.string().min(1).max(400).describe('What they must do, in a line ("reboot the m3 and log in: FileVault asks for a password").'),
     questions: questionsShape().describe(`What their card on the dashboard asks: ONE question per decision (several decisions: one each, at most ${MAX_ASKS}, a card each, w6925), each with 2 to 4 full-sentence answers as buttons, your pick marked recommended, each answer's description saying what it does and costs (time, spend, risk). An action ("reboot the m3") is a question too: "Have you rebooted the m3 and logged in?" with "Done: the m3 is back" / "Not today". Stills and clips go in as ![what](<path>) previews, by the path publish_review answers (a path on your own machine shows on no card); pull requests, ids and report text stay in your report.`),
-    about: z.string().min(1).max(WAIT_LINE_CHARS).describe('What the request is and why you ask now, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead; the fix is ready and needs your go"); shown under the question, above the answers. Not the title again; an id or a PR number is no word (w7369: at least 8 plain words).'),
+    about: z.string().min(1).max(WAIT_LINE_CHARS).optional().describe('What the request is and why you ask now, in ONE plain line for someone who has read nothing about it ("The station brakes to a stop after Disable Transit, where today it stops dead; the fix is ready and needs your go"); shown under the question, above the answers. Not the title again; an id or a PR number is no word (w7369: at least 8 plain words).'),
+    what_changed: z.string().min(1).max(WAIT_LINE_CHARS).optional().describe('Alias for about: what changed and why it matters now, in one plain line (w9238).'),
     after: z.string().min(1).max(WAIT_LINE_CHARS).describe('What happens once they answer ("I merge the fix and it ships in the next dev build"; "I build the picked look and bring you its clip").'),
     request: z.string().max(16).optional().describe('The request ("w665") it is about, when you serve several; default: all of them.'),
     decided_override: z.string().max(300).optional().describe('Only after a refusal that their note already decided it (w2085), or that their own notes on the request may settle a question (w2756): what those notes leave open, for each question. Logged on the request.'),
@@ -400,11 +448,11 @@ export const CATALOG = {
     file: z.string().max(260).optional().describe('One file inside the zip, exactly as the report lists it (e.g. "logs/Player.log"). Default: the whole zip.'),
     diagnosis: z.string().max(120).optional().describe('Instead of the zip: one file FFBox\'s diagnosis of the report kept, by its name (e.g. "summary.md"); list_ffbox_files what "diagnosis" lists them.'),
     run: z.number().int().min(1).optional().describe('With diagnosis: which diagnosis run (default the newest that kept the file).'),
-    game: z.enum(['ff', 'ffu']).optional().describe('ff: a Final Factory report (default). ffu: a Final Factory Universe (FFU) report, which FFBox keeps apart.'),
+    game: z.enum(['ff', 'ffu', 'unknown']).optional().describe('ff: a Final Factory report (default). ffu: a Final Factory Universe (FFU) report, which FFBox keeps apart. unknown: one FFBox could not place.'),
   },
   /** docs/ffbox.md, "Release symbols and diagnosis files" (w1542). The portal asks FFBox; nothing on the machine is read. */
   list_ffbox_files: {
-    what: z.enum(['symbols', 'reports', 'diagnosis', 'threads', 'open_threads']).describe('symbols: the release symbol store (every version, or with version its files). reports: players\' crash, desync and hang reports. diagnosis (needs id): the files FFBox\'s diagnosis of one report kept. threads: the Discord threads created in #bug-reports and dev_bug_reports between since and until, each with its URL, channel, title, created time, FFBox conversation id and verdict. open_threads: every open thread of #bug_reports, dev_bug_reports and #feedback_and_suggestions with its opening post (author, time, files, text), paged with offset and limit.'),
+    what: z.enum(['symbols', 'reports', 'diagnosis', 'threads', 'open_threads', 'archived_threads']).describe('symbols: the release symbol store (every version, or with version its files). reports: players\' crash, desync and hang reports. diagnosis (needs id): the files FFBox\'s diagnosis of one report kept. threads: the Discord threads created in #bug-reports and dev_bug_reports between since and until, each with its URL, channel, title, created time, FFBox conversation id and verdict. open_threads: every open thread of #bug_reports, dev_bug_reports and #feedback_and_suggestions with its opening post (author, time, files, text), paged with offset and limit. archived_threads: the closed threads of #bug_reports or dev_bug_reports back to the oldest (February 2024), paged with before and limit; with thread, that thread\'s opening post and replies.'),
     version: z.string().max(64).optional().describe('symbols: one release\'s files, e.g. "1.0.0.0". reports: that game version exactly.'),
     commit: z.string().max(40).optional().describe('symbols: the builds made from this commit (7 to 40 hex digits).'),
     name: z.string().max(128).optional().describe('symbols: files whose name holds this, any case (e.g. "burst"); searches every version without version.'),
@@ -412,12 +460,14 @@ export const CATALOG = {
     app: z.string().max(16).optional().describe('symbols: main or demo.'),
     id: z.string().max(64).optional().describe('reports: only this report. diagnosis, required: the report id, e.g. 20261003T101500Z-crash-3a9f01c2d4.'),
     kind: z.enum(['any', 'crash', 'desync', 'hang']).optional().describe('reports only (default any).'),
-    game: z.enum(['ff', 'ffu']).optional().describe('reports only: ff, Final Factory\'s reports (default), or ffu, Final Factory Universe\'s (FFU), which FFBox keeps apart.'),
+    game: z.enum(['ff', 'ffu', 'unknown']).optional().describe('reports only: ff, Final Factory\'s reports (default), ffu, Final Factory Universe\'s (FFU), which FFBox keeps apart, or unknown, those FFBox could not place.'),
     since: z.string().max(40).optional().describe('reports: received from this ISO time with a zone. threads: created from this ISO time with a zone, e.g. 2026-10-28T22:44:00Z (default 7 days ago).'),
     until: z.string().max(40).optional().describe('reports: received up to this ISO time with a zone. threads: created up to this time (default now).'),
-    channel: z.string().max(64).optional().describe('threads and open_threads: one channel by its alias as the list shows it (default every bug channel; open_threads also the feedback channel).'),
-    thread: z.string().max(25).optional().describe('open_threads only: one thread by its Discord id, with its whole opening post (up to 4000 characters).'),
-    limit: rangedNumber(1, 500, 'How many (symbols default 200, reports default 20, threads default 200, open_threads default 20 and at most 50); a page also stops at about 40 KB.').optional(),
+    channel: z.string().max(64).optional().describe('threads and open_threads: one channel by its alias as the list shows it (default every bug channel; open_threads also the feedback channel). archived_threads: bug_reports (default) or dev_bug_reports.'),
+    before: z.string().max(40).optional().describe('archived_threads: the next page, as the last one gave it: an ISO time with a zone (threads archived before it), or with thread a message id (the messages before it).'),
+    after: z.string().max(25).optional().describe('archived_threads with thread: the messages after this message id, as the last page gave it.'),
+    thread: z.string().max(25).optional().describe('open_threads: one thread by its Discord id, with its whole opening post (up to 4000 characters). archived_threads: that thread\'s messages, oldest first, open or closed.'),
+    limit: rangedNumber(1, 500, 'How many (symbols default 200, reports default 20, threads default 200, open_threads default 20 and at most 50, archived_threads default 50 and at most 100); a page also stops at about 40 KB.').optional(),
     offset: rangedNumber(0, 100000, 'Skip this many, for the next page (the answer says it).').optional(),
   },
   /** docs/ffbox.md, "Release symbols and diagnosis files" (w1542). The portal fetches the parts from FFBox; the daemon the file. */
@@ -515,6 +565,8 @@ export const CATALOG = {
     last: rangedNumber(5, 400, 'How many events (default 40).').optional(),
     limit: rangedNumber(5, 400, 'Same as last.').optional(),
     full_text: z.boolean().optional().describe('Longer cuts of each message and tool call (default: assistant text 600 characters, tool input 120).'),
+    summary: rangedNumber(1, undefined, "An orchestrator's compaction summary in place of its events, with each section's size: 1 the latest, 2 the one before (w10887).").optional(),
+    offset: rangedNumber(0, undefined, 'With summary: from this character (the next page).').optional(),
     ...TRANSCRIPT_WINDOW_SCHEMA,
   },
   /** w4497: full-text search over every agent's transcript, read-only; every worker's since w4528. */
@@ -745,7 +797,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
   })());
   // w3758: a worker with a vault GitHub token keeps the token's last calls for the portal's CI waits and merges, and hears
   // when one command of its own spent hundreds of them (server/ghSpendHook.ts).
-  const spend = spec.env?.GH_TOKEN ? ghSpendHooks(rateLimitReader(spec.env.GH_TOKEN)) : undefined;
+  // w9813: and its commands that would fan GitHub calls out in parallel are refused (server/ghFanOut.ts).
+  const spend = spec.env?.GH_TOKEN ? ghSpendHooks(rateLimitReader(spec.env.GH_TOKEN), Date.now, { env: agentEnv }) : undefined;
   const hooks = [
     sandboxGuard({
       sandboxId: g.id,
@@ -758,6 +811,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       tmpWriteEnforce: g.tmpWriteFence === 'on',
       ffuSlotEnforce: g.ffuSlotFence === 'on',
       junctionRmEnforce: g.junctionRmFence === 'on',
+      // w11186: the computer owner's own block on forced deletes gives way inside this worker's temp folder only.
+      ...(spec.sandbox ? { denyRules: () => denyRules(path.join(agentEnv.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'settings.json')) } : {}),
       ...(g.daemonReads ? { daemonReads: g.daemonReads } : {}),
       mainClone: g.mainClone,
       ...(g.ownerOnlyRepos?.length ? { ownerOnlyRepos: g.ownerOnlyRepos } : {}),
@@ -776,6 +831,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       ...(g.workerRoot ? { personBusy: () => personHoldReason(g.workerRoot) } : {}),
       // w3740: no game player for a request whose player or timed leg here last took the machine down, until a person says yes.
       ...(g.workerRoot ? { crashHeld: () => readCrashHold(g.workerRoot, agentEnv.FF_SESSION_ID) } : {}),
+      // w9771: enforce noGpuWork, noLoadTests, and refused exclusive bench-lock guards (even when a brief names this machine).
+      ...(g.workerRoot ? { workBars: () => readWorkBars(g.workerRoot), benchRefusal: () => readBenchRefusal(g.workerRoot, agentEnv.FF_SESSION_ID) } : {}),
       // w1829: no Unity MCP call into an editor another worker's timed run closed; it says why and when it comes back.
       ...(g.workerRoot ? { benchClosed: () => closedRefusalFor(g.workerRoot, g.id) } : {}),
       // w1923: no timing measurement (an editor snippet reading a clock, a Performance test, a profiler capture) without an
@@ -836,7 +893,9 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     env: agentEnv,
     ...(spec.claudeExecutable ? { pathToClaudeCodeExecutable: spec.claudeExecutable } : {}),
     ...(spec.fence ? { spawnClaudeCodeProcess: fenceSpawner(spec.fence) } : {}),
-    ...(spec.transcriptLabels && process.platform === 'win32' ? { spawnClaudeCodeProcess: lowTranscriptSpawner() } : {}),
+    ...(spec.transcriptLabels && process.platform === 'win32' ? { spawnClaudeCodeProcess: lowTranscriptSpawner(spec.ownTemp ? { run: ownTempSpawn(spec.ownTemp) } : {}) } : {}),
+    // w11505: without labels, and for agy (which only takes a marked spawner), the own-temp launcher alone.
+    ...(spec.ownTemp && process.platform === 'win32' && (!spec.transcriptLabels || isAgyEnv(agentEnv)) ? { spawnClaudeCodeProcess: markFencedSpawner(ownTempSpawner(spec.ownTemp)) } : {}),
     ...(spec.writeLock && process.platform === 'linux' ? { spawnClaudeCodeProcess: writeLockSpawner(spec.writeLock, { transcripts: spec.writeLockTranscripts, ...(spec.writeLockSlotClaude ? { slotClaude: spec.writeLockSlotClaude } : {}) }) } : {}),
   };
 }

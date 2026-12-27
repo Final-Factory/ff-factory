@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DAEMON_ONLY_CHILDREN, DAEMON_TMP_CHILD } from '../server/claudeHome.ts';
-import { fenceRootReadBack } from '../server/daemonReads.ts';
+import { PINNED_TOOL_FOLDERS, fenceRootReadBack } from '../server/daemonReads.ts';
 
 /**
  * The read fence's mode on this machine (w5546 lockout review, lothsahn's rule: "warn-only first, enforce only after measured
@@ -17,7 +17,6 @@ import { fenceRootReadBack } from '../server/daemonReads.ts';
  *   leaves runs without read rules until the next probe passes, so a wrong rule degrades to warn, never to a lockout.
  */
 export type ReadFenceMode = 'off' | 'warn' | 'on';
-export const READ_FENCE_MODES: readonly ReadFenceMode[] = ['off', 'warn', 'on'];
 export const readFenceModeFile = (appDir: string) => path.join(appDir, 'read-fence');
 
 export function readFenceMode(appDir: string): ReadFenceMode {
@@ -154,7 +153,7 @@ export function readFenceProbeTargets(o: { root: string; appDir: string; codeApp
     ...(o.owner ?? []),
   ];
   // w5957 (N6): rootBack, what is given back in the root's own daemon folder (daemonReads.ts fenceRootReadBack), absolute.
-  const open = [...o.allowBack.map((a) => path.join(o.appDir, a)), ...(o.rootBack ?? []), path.join(o.codeAppDir ?? o.appDir, 'app', 'machine', 'ghApp.ts')];
+  const open = [...o.allowBack.map((a) => path.join(o.appDir, a)), ...(o.rootBack ?? []), path.join(o.codeAppDir ?? o.appDir, 'app', 'machine', 'ghApp.ts'), ...(o.codeAppDir ? PINNED_TOOL_FOLDERS.map((f) => path.join(o.codeAppDir!, f)) : [])];
   const uniq = (l: string[]) => [...new Set(l)].filter(exists);
   // On Linux the daemon's own temp folder is left out (w6024 review, point 3): its files come and go, and one gone by the
   // probe's open (ENOENT) would count as not judged and turn the read rules off until the next check. Elsewhere the folder
@@ -263,6 +262,16 @@ export function ensureReadBackDirs(appDir: string, root?: string): void {
       // A folder that cannot be made is not given back; nothing else depends on it here.
     }
   }
+}
+
+/**
+ * w11516: extra given-back folders under each child daemon's appDir (`<childRoot>/daemon`) that sit outside
+ * FENCE_READ_ALLOW: `gh-app/sessions` and `fenceRootReadBack(childRoot)` (`<childRoot>/daemon/bench.queue`). Without these
+ * in the parent's Windows read-fence targets, the parent's `relabelInside` walks the child's daemon folder and adds
+ * No-Read-Up to the child's explicit `READ_BACK` folders, breaking the child's read-fence probe (`bench.queue` refused).
+ */
+export function childExtraReadBack(childAppDirs: readonly string[], P: Pick<typeof path, 'dirname' | 'join'> = path): string[] {
+  return childAppDirs.flatMap((cad) => [P.join(cad, 'gh-app', 'sessions'), ...fenceRootReadBack(P.dirname(cad), P.join)]);
 }
 
 /**

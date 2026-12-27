@@ -166,6 +166,8 @@ export function formatCalibration(c: PlanCalibration, provider: 'claude' | 'gemi
 
 export class QuotaCalibrationStore {
   private readonly byAccount = new Map<string, QuotaSample[]>();
+  /** w10983: every key and alias, lower case, with the first account (in `byAccount`'s order) it names. Dropped when samples change. */
+  private names?: Map<string, { order: number; key: string }>;
   private readonly file: SnapshotFile;
   private readonly now: () => number;
 
@@ -192,46 +194,78 @@ export class QuotaCalibrationStore {
   recordSample(s: QuotaSample): void {
     if (s.weeklyPct === undefined && s.fiveHourPct === undefined) return;
     const key = s.account;
+    // w9697: if a sign-in was renamed (e.g. agy-ben -> vault-ben-4), merge the old key's history and aliases into the new key
+    // when any incoming alias (such as agy:<fingerprint>) already belongs to an existing entry of the same provider.
+    let mergedAliases: string[] | undefined = s.aliases ? [...s.aliases] : undefined;
+    if (s.aliases?.length) {
+      const incoming = new Set(s.aliases.map((a) => a.toLowerCase()));
+      for (const [oldKey, oldList] of [...this.byAccount]) {
+        if (oldKey === key) continue;
+        const matchesOld = oldList.some(
+          (x) => x.provider === s.provider && x.aliases?.some((a) => incoming.has(a.toLowerCase())),
+        );
+        if (!matchesOld) continue;
+        const cur = this.byAccount.get(key) ?? [];
+        const moved = oldList.map((x) => ({
+          ...x,
+          account: key,
+          aliases: [...new Set([...(x.aliases ?? []), oldKey])],
+        }));
+        const combined = [...moved, ...cur].sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
+        this.byAccount.set(key, combined);
+        this.byAccount.delete(oldKey);
+        this.names = undefined;
+        mergedAliases = [...new Set([...(mergedAliases ?? []), oldKey])];
+        this.file.changed();
+      }
+    }
+    const sample: QuotaSample = mergedAliases ? { ...s, aliases: mergedAliases } : s;
     const list = this.byAccount.get(key) ?? [];
     const last = list.at(-1);
-    const tMs = Date.parse(s.at) || this.now();
+    const tMs = Date.parse(sample.at) || this.now();
     if (
       last &&
       tMs - (Date.parse(last.at) || 0) < DEDUPE_MS &&
-      last.weeklyPct === s.weeklyPct &&
-      last.fiveHourPct === s.fiveHourPct &&
-      last.weeklyResetsAt === s.weeklyResetsAt &&
-      last.fiveHourResetsAt === s.fiveHourResetsAt
+      last.weeklyPct === sample.weeklyPct &&
+      last.fiveHourPct === sample.fiveHourPct &&
+      last.weeklyResetsAt === sample.weeklyResetsAt &&
+      last.fiveHourResetsAt === sample.fiveHourResetsAt
     ) {
       return;
     }
-    list.push(s);
+    list.push(sample);
     const cutoff = this.now() - RETENTION_MS;
     const trimmed = list.filter((x) => (Date.parse(x.at) || 0) >= cutoff).slice(-MAX_SAMPLES_PER_ACCOUNT);
     this.byAccount.set(key, trimmed);
+    this.names = undefined;
     this.file.changed();
   }
 
-  /** Resolve an account key or persisted alias (e.g. a rotated `account agy:<fp>`) back to its canonical plan key. */
+  /** Resolve an account key or persisted alias (e.g. a rotated `account agy:<fp>` or renamed `Antigravity sign-in agy-ben`) back to its canonical plan key. */
   canonicalAccount(account: string): string | undefined {
     if (this.byAccount.has(account)) return account;
     const low = account.toLowerCase();
-    const bare = low.replace(/^account /, '');
-    for (const [k, list] of this.byAccount) {
-      const kl = k.toLowerCase();
-      if (kl === low || kl === bare) return k;
-      if (
-        list.some((s) =>
-          s.aliases?.some((a) => {
-            const al = a.toLowerCase();
-            return al === low || al === bare;
-          }),
-        )
-      ) {
-        return k;
-      }
+    const bare = low.replace(/^account /, '').replace(/^antigravity sign-in /, '').split(/\s+/)[0];
+    const names = (this.names ??= this.indexNames());
+    const a = names.get(low);
+    const b = names.get(bare);
+    return (a && b ? (a.order <= b.order ? a : b) : (a ?? b))?.key;
+  }
+
+  /** w10983: read once for all lookups; spend_report asks for every account name on every plan, over thousands of samples each. */
+  private indexNames(): Map<string, { order: number; key: string }> {
+    const names = new Map<string, { order: number; key: string }>();
+    let order = 0;
+    for (const [key, list] of this.byAccount) {
+      const at = { order: order++, key };
+      const add = (name: string) => {
+        const n = name.toLowerCase();
+        if (!names.has(n)) names.set(n, at);
+      };
+      add(key);
+      for (const s of list) s.aliases?.forEach(add);
     }
-    return undefined;
+    return names;
   }
 
   samplesFor(account: string): QuotaSample[] {
@@ -256,15 +290,28 @@ export class QuotaCalibrationStore {
     const list = this.samplesFor(account).filter((s) => s.provider === provider);
     if (!list.length) return { weeklyStretches: 0, fiveHourStretches: 0, method: 'none' };
 
+    // w10983: a few dozen account names over hundreds of thousands of turns: each name is matched once.
+    const matched = new Map<string, boolean>();
+    const matches = (name: string): boolean => {
+      let m = matched.get(name);
+      if (m === undefined) matched.set(name, (m = matchesAccount(name)));
+      return m;
+    };
     const matching = turns
-      .filter((t) => t.provider === provider && t.units > 0 && matchesAccount(t.account))
+      .filter((t) => t.provider === provider && Number.isFinite(t.atMs) && t.units > 0 && matches(t.account))
       .sort((a, b) => a.atMs - b.atMs);
 
+    // w10983: from the first turn after `fromMs` to the last up to `toMs`, never the whole log for each stretch.
     const unitsBetween = (fromMs: number, toMs: number): number => {
-      let sum = 0;
-      for (const t of matching) {
-        if (t.atMs > fromMs && t.atMs <= toMs) sum += t.units;
+      let lo = 0;
+      let hi = matching.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (matching[mid].atMs > fromMs) hi = mid;
+        else lo = mid + 1;
       }
+      let sum = 0;
+      for (; lo < matching.length && matching[lo].atMs <= toMs; lo++) sum += matching[lo].units;
       return sum;
     };
 

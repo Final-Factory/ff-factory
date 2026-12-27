@@ -28,11 +28,15 @@
 // folders in one run (agentTools.ts). Until the Medium folder's plugins are in, a Medium agent starts on the legacy folder,
 // never on the workers' one (agentClaudeEnv).
 import fs from 'node:fs';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createOnly, isLink, presentAt, removeLink } from './fsLink.ts';
+import { hasCleanSuffix } from './renameAway.ts';
+import { startCheck } from './startChecks.ts';
+import { startProgram, type PipedChild } from './pipedChild.ts';
+import { execFileOffThread } from './spawnThread.ts';
 
 /** The folder the daemon moved its agents from (the person's ~/.claude); set only by moveClaudeHome. */
 export const LEGACY_VAR = 'FF_CLAUDE_LEGACY_DIR';
@@ -166,17 +170,18 @@ export function ensureSlotHome(workerDir: string, slot: string, legacy: string |
 
 /**
  * w7646: ensureSlotHome without holding the event loop, for the daemon, which runs it in the background after it has
- * connected to the portal and started its tray (startSlotHomes). The same checks; the writes in the same child process,
+ * connected to the portal and started its tray (startSlotHomes). The same checks, on a thread (w11127: one realpath of them
+ * held BEAST's daemon for 109 s); the writes in the same child process,
  * spawned, and ended (with what it started) when `timeoutMs` passes or `signal` aborts.
  */
 export async function ensureSlotHomeAsync(workerDir: string, slot: string, legacy: string | undefined, o: { now?: number; medium?: string; owner?: string; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<{ dir: string; did: string[] } | undefined> {
-  const p = prepareSlotHome(workerDir, slot, legacy, o.now ?? Date.now(), o.medium, o.owner);
+  const p = await startCheck('sweep', 'prepareSlotHome', workerDir, slot, legacy, o.now ?? Date.now(), o.medium, o.owner);
   if (p?.work) p.did.push(...(await inSlotHomeAsync(p.work, { timeoutMs: o.timeoutMs, signal: o.signal })));
   return p && { dir: p.dir, did: p.did };
 }
 
-/** ensureSlotHome's checks, made here (cheap); `work` is what the child must do, when there is anything. */
-function prepareSlotHome(workerDir: string, slot: string, legacy: string | undefined, now: number, medium?: string, owner?: string): { dir: string; did: string[]; work?: SlotHomeWork } | undefined {
+/** ensureSlotHome's checks; `work` is what the child must do, when there is anything. */
+export function prepareSlotHome(workerDir: string, slot: string, legacy: string | undefined, now: number, medium?: string, owner?: string): { dir: string; did: string[]; work?: SlotHomeWork } | undefined {
   const dir = slotClaudeDir(workerDir, slot);
   if (!dir) return undefined;
   const did: string[] = [];
@@ -268,12 +273,12 @@ function childAsync(payload: object, cwd: string, ended: (pid: number) => void, 
   const timeoutMs = c.timeoutMs ?? SLOT_BACKGROUND_MS;
   return new Promise((resolve, reject) => {
     if (c.signal?.aborted) return reject(new Error(`${cwd}: the slot home step was not started (the daemon is stopping)`));
-    const child = spawn(process.execPath, childArgs(payload), { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = startProgram(process.execPath, childArgs(payload), { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let err = '';
     let why: string | undefined;
-    child.stdout.setEncoding('utf8').on('data', (s: string) => (out += s));
-    child.stderr.setEncoding('utf8').on('data', (s: string) => (err = (err + s).slice(-4000)));
+    child.stdout!.setEncoding('utf8').on('data', (s: string) => (out += s));
+    child.stderr!.setEncoding('utf8').on('data', (s: string) => (err = (err + s).slice(-4000)));
     const end = (reason: string) => {
       if (why) return;
       why = reason;
@@ -302,14 +307,10 @@ function childAsync(payload: object, cwd: string, ended: (pid: number) => void, 
 }
 
 /** Ends `child` and what it started: taskkill /T on Windows (its icacls), a kill elsewhere (its spawnSync children end with it). */
-async function endTree(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
-  if (process.platform === 'win32') {
-    await new Promise<void>((r) => {
-      const k = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      k.on('error', () => r());
-      k.on('close', () => r());
-    });
+async function endTree(child: PipedChild): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (child.pid && process.platform === 'win32') {
+    await new Promise<void>((r) => execFileOffThread('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => r()));
   }
   if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
 }
@@ -412,19 +413,14 @@ export function readOwnJson(file: string): Record<string, unknown> | undefined {
 /**
  * `content` written to `file` by a new name beside it, renamed in. The name has 24 random hex characters (w8332): a worker
  * can write the folder, and on Windows 'wx' follows a junction or a dangling file link planted at a name it could guess (the
- * pid and a time, before) and makes its target (measured in CI, w8299). Only a temp this call made is removed on failure.
+ * pid and a time, before) and makes its target (measured in CI, w8299). On failure the temp of that name is removed.
  */
 export function writeBeside(file: string, content: string, stamp: string): void {
   const tmp = `${file}.writing-${stamp}-${randomBytes(12).toString('hex')}`;
-  let made = false;
+  let made = true;
   try {
-    const fd = fs.openSync(tmp, 'wx');
-    made = true;
-    try {
-      fs.writeFileSync(fd, content);
-    } finally {
-      fs.closeSync(fd);
-    }
+    // One call by path, so that a project's daemon can have it made inside the worker fence (w11555, fenceGuard.ts).
+    fs.writeFileSync(tmp, content, { flag: 'wx' });
     // A rename replaces the name only: a link standing at `file` goes, what it led to is never touched.
     fs.renameSync(tmp, file);
     made = false;
@@ -513,14 +509,18 @@ export function stageLabels(
     console.error(line);
   };
   let batch: import('./transcriptLabels.ts').LabelBatch | undefined;
+  let walk: import('./transcriptLabels.ts').LabelWalk | undefined;
   let looked = false;
   const opts = () => {
     if (!looked && helperDir) {
       looked = true;
       const exe = t.labelHelper(helperDir, log);
-      if (exe) batch = t.helperBatch(exe, log);
+      if (exe) {
+        batch = t.helperBatch(exe, log);
+        walk = t.helperWalk(exe, log);
+      }
     }
-    return batch ? { oneCall: true, batch } : { oneCall: true };
+    return batch ? { oneCall: true, batch, ...(walk ? { walk } : {}) } : { oneCall: true };
   };
   const at = t.labelLaunches.icacls + t.labelLaunches.helper;
   return {
@@ -668,7 +668,14 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
       const realDir = realOf(dir);
       if (!realDir || isLink(to) || realOf(to) !== keyOf(path.join(realDir, 'plugins'))) return `plugins not seeded: ${to} is no longer a folder of its own (a link?); ${fill}`;
       // Seeded now: a backup that cannot be kept is a note, never a "not seeded" (review w7436 P3-1).
-      if (had) kept = [kept, safeKeep(old, path.join(parent, `${slot}.replaced`), labels)].filter(Boolean).join('; ');
+      if (had) {
+        const backup = path.join(parent, `${slot}.replaced`);
+        const keptNow = safeKeep(old, backup, labels);
+        // w9921: the ff-agents version the slot's running agents loaded goes back in beside the new one, taken from the
+        // backup only once it is kept (Medium on Windows, its links taken away), so no worker can swap a folder under it.
+        const carried = keptNow.startsWith('what stood at plugins moved to') ? carryLoadedPlugin(backup, to, realDir, read) : '';
+        kept = [kept, keptNow, carried].filter(Boolean).join('; ');
+      }
       finished = true;
       const notes = [resumed ? 'resumed the stage folder an ended try left' : '', settingsMoved, kept, labels ? `${labels.launches()} label processes` : ''].filter(Boolean);
       return `plugins seeded from ${medium}${notes.length ? ` (${notes.join('; ')})` : ''}`;
@@ -683,6 +690,41 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
     }
   } catch (e) {
     return `plugins not seeded (${(e as Error).message}); ${fill}`;
+  }
+}
+
+/**
+ * w9921: an agent's FF_SKILLS (server/pluginPaths.ts) and the "Base directory for this skill" lines Claude Code gives it name
+ * the ff-agents version installed when it started, `<slot>/plugins/cache/final-factory-agents/ff-agents/<version>`. A seed
+ * swaps the whole plugins folder, so that folder went with it while the agent ran: on 2026-12-19 BEAST's slot2 and slot4
+ * and biscuit's slot1 agents found `$FF_SKILLS/...` gone (1.37.202) after 1.37.204 was published (w9878, w9876, w9873).
+ * The version the replaced folder's installed_plugins.json names for ff-agents, when the new folder lacks it, is renamed
+ * from the kept backup (`from`, `<slot>.replaced` in tools-medium: Medium on Windows with its links taken away, so no worker
+ * can swap a folder on its path) into the new one (`to`), so every agent started since the last seed keeps its scripts until
+ * the next seed; older ones stay in the backup. Its agents read it and cannot write it (Medium on Windows); nothing of it
+ * enters the build. Moved only when no folder on either path is a link (each real path is where its name says): a link is
+ * never followed, nothing is moved then. Never throws; answers what it did, for the log.
+ */
+function carryLoadedPlugin(from: string, to: string, realDir: string, read: (p: string) => string): string {
+  try {
+    const json = JSON.parse(read(path.join(from, 'installed_plugins.json'))) as { plugins?: Record<string, { scope?: string; version?: unknown }[]> };
+    const list = json.plugins?.['ff-agents@final-factory-agents'];
+    const entry = Array.isArray(list) ? (list.find((e) => e?.scope === 'user') ?? list[0]) : undefined;
+    const version = typeof entry?.version === 'string' ? entry.version : '';
+    if (!/^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(version) || version.includes('..')) return '';
+    const rel = path.join('cache', 'final-factory-agents', 'ff-agents');
+    const src = path.join(from, rel, version);
+    const dest = path.join(to, rel, version);
+    if (fs.existsSync(dest) || isLink(dest) || !fs.existsSync(path.join(to, rel))) return '';
+    const realFrom = realOf(from);
+    const steps = (base: string) => [base, ...rel.split(path.sep).map((_, i, a) => path.join(base, ...a.slice(0, i + 1)))];
+    const own = (base: string, real: string | undefined) => !!real && steps(base).every((p, i) => !isLink(p) && realOf(p) === keyOf(path.join(real, ...rel.split(path.sep).slice(0, i))));
+    if (!own(from, realFrom) || !own(to, keyOf(path.join(realDir, 'plugins')))) return `ff-agents ${version} not kept beside the new plugins: a folder on its path is a link`;
+    if (isLink(src) || !fs.existsSync(src) || realOf(src) !== keyOf(path.join(realFrom!, rel, version))) return '';
+    fs.renameSync(src, dest);
+    return `ff-agents ${version}, which its running agents loaded, kept beside the new plugins`;
+  } catch (e) {
+    return `ff-agents' loaded version not kept (${(e as Error).message})`;
   }
 }
 
@@ -924,7 +966,7 @@ export function slotHomesIn(workerDir: string): string[] {
   try {
     return fs
       .readdirSync(path.join(workerDir, SLOT_HOMES_CHILD), { withFileTypes: true })
-      .filter((e) => e.isDirectory() && slotClaudeDir(workerDir, e.name))
+      .filter((e) => e.isDirectory() && !hasCleanSuffix(e.name) && slotClaudeDir(workerDir, e.name)) // w11175: not one being removed
       .map((e) => e.name)
       .sort();
   } catch {
@@ -977,7 +1019,7 @@ export async function startSlotHomes(env: Env, mode: 'off' | 'warn' | 'on', slot
         if (!made) line = `${s} (not a folder name, stays shared)`;
         else {
           const did = made.did.length ? `; ${made.did.join(', ')}` : '';
-          line = `${s} ${slotHomeReady(made.dir, worker) ? 'ready' : 'waits on the agent tools publish for its plugins'}${did}`;
+          line = `${s} ${(await startCheck('sweep', 'slotHomeReady', made.dir, worker)) ? 'ready' : 'waits on the agent tools publish for its plugins'}${did}`;
         }
       } catch (e) {
         line = `${s} could not be made (${(e as Error).message}), stays shared`;
@@ -1061,8 +1103,11 @@ function legacyEnv<E extends Env>(env: E): E {
   return out;
 }
 
-/** Whether the run carries its own Claude credential (a vault token); without one it runs on the machine's stored login. */
-export const hasOwnCredential = (env: Env) => !!(env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN);
+/**
+ * Whether the run carries its own credential (a Claude vault token, or an Antigravity sign-in — agyQuery.ts AGY_BUNDLE_ENV,
+ * w9576); without one it runs on the machine's stored claude.ai login in the legacy ~/.claude folder.
+ */
+export const hasOwnCredential = (env: Env) => !!(env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.FF_AGY_BUNDLE);
 
 /**
  * The folder one agent launch uses (part 2): the worker folder once its plugins are in, else the legacy one; the legacy one

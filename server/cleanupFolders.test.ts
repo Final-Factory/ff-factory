@@ -52,6 +52,7 @@ function world(t: { after: (fn: () => void) => void }, over: Partial<CleanupFact
     sandboxes: [{ id: 'slot1', path: path.join(root, 'sandboxes', 'slot1') }, { id: 'slot2', path: path.join(root, 'sandboxes', 'slot2') }],
     live: ['d2d2d2d2'],
     resumable: ['a735f37c', 'd2d2d2d2'],
+    known: ['0fed07fc', '31ffe8cc', '5a411a7b', '6a8d9300', '6b25d859', '9aad7b21', 'a735f37c', 'b0b0b0b0', 'c1c1c1c1', 'ca699788', 'd2d2d2d2', 'f1beecb0'],
     owners,
     open: ['w1332', 'w1400'],
     closed: ['w900', 'w77'],
@@ -126,14 +127,16 @@ test("w1379: scratch folders are judged by the requests in their names; a sandbo
   assert.equal(v('scratch/w77-gone')!.verdict, 'delete');
   assert.equal(v('scratch/loose')!.verdict, 'keep', 'names no request: cannot be attributed');
   // slot1 holds a735f37c's request (stalled, stopped): its build cache stays. slot2 has d2d2d2d2 running.
-  assert.equal(v('slot1/Builds/cache')!.verdict, 'keep');
-  assert.match(v('slot1/Builds/cache')!.why, /w1332/);
-  assert.equal(v('slot2/.nightly-builds/cache')!.verdict, 'keep');
+  assert.equal(v('slot1/Builds/cache/abc')!.verdict, 'keep');
+  assert.match(v('slot1/Builds/cache/abc')!.why, /w1332/);
+  assert.equal(v('slot2/.nightly-builds/cache/def')!.verdict, 'keep');
   assert.ok(!rows.some((r) => r.path.replace(/\\/g, '/').includes('/Library')), 'Library is never a candidate');
-  // The same sandbox once its worker's request closed.
+  // The same sandbox once its worker's request closed: other build output goes, the newest cached builds stay (w11372).
+  fs.mkdirSync(path.join(facts.root!, 'sandboxes', 'slot1', 'Builds', 'other'));
   const closed = { ...facts, owners: ownersOf([{ id: 'a735f37c', machineSandbox: 'slot1' }], [item('w1332', 'done', ['a735f37c'])]), live: [], resumable: [] };
   const again = await planFolders(closed);
-  assert.equal(again.find((r) => r.path.replace(/\\/g, '/').endsWith('slot1/Builds/cache'))!.verdict, 'delete');
+  assert.equal(again.find((r) => r.path.replace(/\\/g, '/').endsWith('slot1/Builds/other'))!.verdict, 'delete');
+  assert.match(again.find((r) => r.path.replace(/\\/g, '/').endsWith('slot1/Builds/cache/abc'))!.why, /one of the newest 2/);
 });
 
 test('w1379: nothing is deleted on facts that are missing, old, offline, without owners, or for a path outside the install folder', async (t) => {
@@ -193,7 +196,7 @@ test('w1379: the shim hands the facts file to the command', (t) => {
  * now keeps its folder in `folders` and `check`, with the repo and what it holds, as the portal's sweeps keep it.
  */
 function git(cwd: string, ...a: string[]) {
-  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=main', '-c', 'core.autocrlf=false', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=1+dev@users.noreply.github.com', '-c', 'init.defaultBranch=main', '-c', 'core.autocrlf=false', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
 /** A bare remote and a clone of it at `dir` with one pushed commit: no local work. */
@@ -307,9 +310,11 @@ test('w6630: localWorkWhy and unpushedWorkWhy name the work a submodule holds', 
   const deepWhy = (await localWorkWhy(deep))!;
   assert.match(deepWhy, /submodule git folders could not be read: \.git\/modules\/x\/1\/2\/3\/4\/5\/6\/7\/8 \(more than 8 folders down\)/);
   assert.match(deepWhy, /submodule git folder \.git\/modules\/unborn: its git state could not be read/);
-  assert.equal(await unpushedWorkWhy(deep), undefined);
+  // w11008: the folders nobody looked at count for both; the unborn repository holds nothing to lose.
+  assert.match((await unpushedWorkWhy(deep))!, /^submodule git folders could not be read: .*\(more than 8 folders down\)$/);
   assert.equal(await localWorkWhy(clean, 15_000, 4), 'its submodules more than 4 levels down were not checked');
-  assert.equal(await unpushedWorkWhy(clean, 15_000, 4), undefined);
+  // w11008: a level nobody looked at is kept by both checks.
+  assert.equal(await unpushedWorkWhy(clean, 15_000, 4), 'its submodules more than 4 levels down were not checked');
 
   // An untracked clone inside: unpushedWorkWhy counts no uncommitted change, so it reads that clone's own work.
   const nested = pushedClone(remotes, path.join(base, 'nested', 'ff'));
@@ -487,11 +492,11 @@ test('w1387: a folder the ledger frees stays KEEP while a git repo in it holds w
   // The daemon writes its facts after the folders were last written (w3217 keeps a folder written after them).
   facts.at = new Date(Date.now() + 1000).toISOString();
 
-  // w3656: its request closed, so an uncommitted change no longer keeps the folder (lothsahn: "once a request closes, why
-  // doesn't its temp directory get cleaned up?").
+  // w11545: an uncommitted change keeps the folder of a closed request too (w3656 let it go, and edits nobody had saved went with it).
   const rows = await planFolders(facts, { now: Date.now() + 1000 });
   const row = (p: string) => rows.find((r) => norm(r.path) === norm(p))!;
-  assert.equal(row(closed).verdict, 'delete', 'a closed request\'s uncommitted change does not keep it (w3656)');
+  assert.equal(row(closed).verdict, 'keep', 'a closed request\'s uncommitted change keeps it');
+  assert.match(row(closed).why, /1 uncommitted change/);
   assert.equal(row(orphan).verdict, 'delete', 'a pushed, clean clone loses nothing');
 
   // Unpushed commits, a stash, and a clone nested deeper than the portal's one level each keep it.
@@ -535,10 +540,11 @@ test("w1387: a sandbox's ignored build output stays deletable though the sandbox
   fs.renameSync(sb, held);
   pushedClone(remotes, sb);
   fs.renameSync(path.join(held, 'Builds'), path.join(sb, 'Builds'));
+  fs.mkdirSync(path.join(sb, 'Builds', 'other'));
   fs.writeFileSync(path.join(sb, 'a.txt'), 'in progress\n');
   const closed = { ...facts, owners: ownersOf([{ id: 'a735f37c', machineSandbox: 'slot1' }], [item('w1332', 'done', ['a735f37c'])]), live: [], resumable: [] };
   const rows = await planFolders(closed);
-  assert.equal(rows.find((r) => norm(r.path).endsWith('slot1/builds/cache'))!.verdict, 'delete');
+  assert.equal(rows.find((r) => norm(r.path).endsWith('slot1/builds/other'))!.verdict, 'delete');
 });
 
 test('w1755: on a Windows install, ff-leftovers check keeps a path on C: without looking at it', async (t) => {
@@ -813,7 +819,7 @@ test('w3217: check says whether a timed run plays or waits on this machine, for 
 // ffa-f1beecb0 on LothDesktop, 2026-11-08: a closed worker's folder held build-player-restore-* folders whose .git had loose
 // objects only (no HEAD, no refs). The daemon's pass judged it DELETE, `ff-leftovers check` KEEP ("its git state could not be
 // read"). check now judges a closed worker's folder as the pass does (w3707).
-test('w3707: ff-leftovers check frees a closed worker folder whose .git has no HEAD or refs, and still keeps unpushed commits', async (t) => {
+test('w3707, w11545: ff-leftovers check keeps a closed worker folder whose .git git cannot read, frees it without one, and keeps unpushed commits', async (t) => {
   const { root, tempRoot, facts } = world(t);
   const closed = path.join(tempRoot, 'ffa-b0b0b0b0');
   const objects = path.join(closed, 'build-player-restore-1', '.git', 'objects', 'ab');
@@ -825,9 +831,11 @@ test('w3707: ff-leftovers check frees a closed worker folder whose .git has no H
   fs.writeFileSync(file, JSON.stringify(facts));
   const out: string[] = [];
   const env = { FF_CLEANUP_FACTS: file } as NodeJS.ProcessEnv;
-  assert.equal(await foldersMain('check', [closed], env, Date.now(), (s) => void out.push(s)), 0, out.join(''));
-  assert.match(out.join(''), /^DELETE .*ffa-b0b0b0b0/m);
-  assert.doesNotMatch(out.join(''), /could not be read/);
+  // A git that fails says nothing of what is in the clone (w11545): until then this was DELETE.
+  assert.equal(await foldersMain('check', [closed], env, Date.now(), (s) => void out.push(s)), 1, out.join(''));
+  assert.match(out.join(''), /^KEEP .*ffa-b0b0b0b0/m);
+  assert.equal((await planFolders(facts, { now: Date.now() + 1000 })).find((r) => norm(r.path) === norm(closed))!.verdict, 'keep');
+  fs.rmSync(path.join(closed, 'build-player-restore-1', '.git'), { recursive: true });
   const row = (await planFolders(facts, { now: Date.now() + 1000 })).find((r) => norm(r.path) === norm(closed))!;
   assert.equal(row.verdict, 'delete', 'the listing agrees');
 
@@ -1026,4 +1034,20 @@ test('w5168: remove empties a DELETE player slot as remove-slot does, reports wh
   out.length = 0;
   assert.equal(await remove(d), 1);
   assert.match(out.join(''), /KEEP .*slot3-0\n\s+not removed: an empty player slot/);
+});
+
+const asRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+test('w9768: remove does not touch a DELETE row this worker cannot write and names the daemon pass as its route', { skip: process.platform === 'win32' || asRoot ? 'POSIX permissions as a non-root user' : false }, async (t) => {
+  const { tempRoot, log, out, remove } = removeWorld(t);
+  const closed = path.join(tempRoot, 'ffa-b0b0b0b0');
+  // A read-only folder answers the probe as m5's fence did (EPERM there, EACCES here): no entry inside can be unlinked.
+  fs.chmodSync(closed, 0o555);
+  const before = fs.readdirSync(closed).sort();
+  const code = await remove(closed).finally(() => fs.chmodSync(closed, 0o755));
+  assert.equal(code, 1, out.join(''));
+  assert.match(out.join(''), /KEEP .*ffa-b0b0b0b0\n\s+not removed: this worker cannot write here \(EACCES.*the FF Factory daemon runs outside the fence.*machine_cleanup.*\(w9768\)/);
+  assert.doesNotMatch(out.join(''), /failed part-way/);
+  assert.deepEqual(fs.readdirSync(closed).sort(), before, 'nothing inside was removed, and no probe folder was left');
+  assert.equal(fs.existsSync(log), false);
 });

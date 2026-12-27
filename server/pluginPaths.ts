@@ -30,6 +30,8 @@ export interface PluginPathDeps {
   medium?: boolean;
   readFile?: (p: string) => string;
   exists?: (p: string) => boolean;
+  /** A folder's children (default fs.readdirSync). */
+  list?: (dir: string) => string[];
 }
 
 /** The variables above, or none. Never throws. */
@@ -46,7 +48,9 @@ export function pluginEnv(d: PluginPathDeps): Record<string, string> {
   } catch {
     // No file, or not JSON: the fallback below.
   }
-  if (plugin && !exists(path.join(plugin, 'skills'))) plugin = undefined;
+  // w9921: the version installed_plugins.json names may be gone (a seed swapped the slot's plugins, 1.37.202 -> 1.37.204 on
+  // 2026-12-19): the newest version beside it that has its skills, before FF Factory's checkout.
+  if (plugin && !exists(path.join(plugin, 'skills'))) plugin = newestBeside(plugin, exists, d.list);
   if (!plugin && d.root) {
     // w5597: FF Factory's checkout in <root>/tools-medium, else the old one in <root>/tools until a publish has made it.
     const rel = path.join('plugins', 'ff-agents', 'skills');
@@ -54,6 +58,27 @@ export function pluginEnv(d: PluginPathDeps): Record<string, string> {
     if (co) plugin = path.join(co, 'plugins', 'ff-agents');
   }
   return plugin ? { FF_AGENTS_PLUGIN: plugin, FF_SKILLS: path.join(plugin, 'skills') } : {};
+}
+
+/** Dotted numbers compared part by part (1.37.204 after 1.37.99); a part that is no number counts 0. */
+export function compareVersions(a: string, b: string): number {
+  const pa = a.split(/[.+-]/).map((x) => Number.parseInt(x, 10) || 0);
+  const pb = b.split(/[.+-]/).map((x) => Number.parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0);
+  return 0;
+}
+
+/** The newest version folder beside `plugin` (its parent's children) that has a `skills` folder, or undefined. */
+function newestBeside(plugin: string, exists: (p: string) => boolean, list?: (dir: string) => string[]): string | undefined {
+  const dir = path.dirname(plugin);
+  let names: string[];
+  try {
+    names = (list ?? ((d: string) => fs.readdirSync(d)))(dir);
+  } catch {
+    return undefined;
+  }
+  const found = names.filter((n) => /^\d/.test(n) && exists(path.join(dir, n, 'skills'))).sort(compareVersions);
+  return found.length ? path.join(dir, found[found.length - 1]) : undefined;
 }
 
 /** pluginEnv on this machine. */

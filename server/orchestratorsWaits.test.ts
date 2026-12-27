@@ -428,7 +428,7 @@ test('w691: a worker that needs a person declares it (waiting_on_person) and its
   const spec = machines.hooks!.specFor(info, m);
   const tool = spec.mcp?.tools.find((x) => x.name === 'waiting_on_person');
   assert.ok(tool, 'a worker has waiting_on_person');
-  assert.match(tool!.description, /Do not poll with wake_me for a person/);
+  assert.match(tool!.description, /never poll for a person with wake_me/);
   assert.match(spec.append, /## Waiting on a person[\s\S]*mcp__machine__waiting_on_person[\s\S]*Never poll for a person with `wake_me`/);
   // w935: an editor open on a project the worker must change is the worker's to close and reopen, never a question for a person.
   assert.match(spec.append, /Machine steps are yours, not a person's[\s\S]*close cleanly[\s\S]*reopen it if a person was using it[\s\S]*never handed to a person/);
@@ -559,7 +559,7 @@ test('w2969: the w2194 dragon case: a worker that could not file the approved st
   const spec = machines.hooks!.specFor(info, m);
   assert.ok(spec.mcp?.tools.some((x) => x.name === 'hand_up_requests'), 'a worker has hand_up_requests');
   assert.ok(!spec.mcp?.tools.some((x) => (x.name as string) === 'request_work'), 'a worker has no request_work');
-  assert.match(spec.append, /You cannot file a request\. Briefs for new requests .* go to `mcp__machine__hand_up_requests`/);
+  assert.match(spec.append, /You cannot file a request\. Send follow-up briefs .* to `mcp__machine__hand_up_requests`/);
   // Ben approves on 2026-10-28, in his words; then the worker's 20:27 report: the briefs written, "couldn't file", and DONE.
   await call(ben, 'update_work', { id: 'w1', note: 'Build it in the five stages as designed, numbers tuned in stage 5' });
   sessions.events.emit('turnEnd', handle, "PR #2774 merged: the design and the five build briefs are in specs/w2194-ancient-dragon/build-requests.md. I couldn't file the five build requests myself, because none of my tools can create a request.\n\nDONE: w1\nLearned: nothing new");
@@ -671,6 +671,8 @@ test('w1378: a worker waiting on a person reaches that person’s orchestrator o
   assert.equal(heard(ben.id, '[needs you]').length, 1, 'one message per question');
   assert.equal(heard(ben.id, '[dispatch]').length, dispatched, 'and no [dispatch] question beside it');
 
+  // Wait for the [needs you] harness turn to finish before toggling lastFrom (a running turn's turnStarter overrides lastFrom).
+  await until('Ben’s chat is idle', () => ben.status === 'idle' && !ben.turnOpenSince);
   // A note in a turn that is not Ben's (a relayed report) does not answer for him.
   chat(BEN).lastFrom = 'system';
   await call(ben, 'update_work', { id: 'w1', note: 'the worker says it is ready' });
@@ -708,7 +710,7 @@ test('w3117: on a request with two workers, a note goes to the worker it names, 
   const ben = chat(BEN).info;
   await call(ben, 'request_work', { title: 'FFU fan-out', brief: 'Strips and engine trails in parallel.' });
   const start = async (sandbox: string, title: string) => {
-    const r = await call(dispatcher().info, 'start_agent', { sandbox, prompt: 'Do it', title, work_id: 'w1', extra_agent: true, override_duplicate: 'a parallel row' });
+    const r = await call(dispatcher().info, 'start_agent', { sandbox, prompt: 'Do it', title, work_id: 'w1', extra_agent: true, another_worker: 'a parallel row' });
     assert.equal(r.isError, false, r.text);
     const id = /Started agent (\w+)/.exec(r.text)![1];
     await until(`${title}'s first turn`, () => store.sessions.get(id)!.status === 'idle');
@@ -1161,7 +1163,7 @@ test('w1955: a card answered in typed words stays open, and request_work and upd
   const quiet = await call(loth.info, 'update_work', { id: wid, note: 'Timer note.' });
   assert.doesNotMatch(quiet.text, /open question/);
   const brief = (env.agents as unknown as { personalBrief(r: Requester): string }).personalBrief(LOTH);
-  assert.match(brief, /Answered in typed words: close_question that card that turn \(w1955\)/);
+  assert.match(brief, /Typed answer: close_question that turn \(w1955\)/);
 });
 
 test('w1955: a typed message starts its turn with the open cards asked before it, once; a click or a reply quoting a card leaves that card out', async (t) => {
@@ -1352,7 +1354,7 @@ test('w1868: waiting_on_person refuses a still on the worker’s own machine; th
   );
   assert.equal(info.waitingOn, undefined, 'nothing recorded');
   const brief = (agents as unknown as { personalBrief(r: Requester): string }).personalBrief(LOTH);
-  assert.match(brief, /Ask every question to Lothsahn with ask_person, never in text only \(w1868: each is a Waiting-tab card/);
+  assert.match(brief, /Ask Lothsahn with ask_person, never text only \(w1868;/);
 });
 
 test('w1812: no [needs you] when the answer is already logged after the question was raised, on its request or on another its worker holds; a new question still goes', async (t) => {
@@ -1360,7 +1362,8 @@ test('w1812: no [needs you] when the answer is already logged after the question
   await h.waiting_on_person!({ about: ABOUT, who: 'Ben', what: 'Pick a direction for marking circuit structures, and one for the circuit view', questions: CIRCUIT_QUESTIONS });
   await sleep(5);
   // Ben answers on w1 before the worker's turn has ended (he read its report in the Live view): his note is in w1's log.
-  chat(BEN).lastFrom = 'human';
+  // In a turn of his: one a notice started that still runs is the harness's, and a note in it answers nothing (w11569).
+  await until('his own turn', () => ((chat(BEN).lastFrom = 'human'), chat(BEN).turnFrom === 'human'));
   await call(ben, 'update_work', { id: 'w1', note: 'Go with B, and use L' });
   sessions.events.emit('turnEnd', sessions.get(id), 'Mocks published.');
   await until('both recorded as answered', () => !!store.work.get('w1')!.needsYou?.answered && !!store.work.get('w2')!.needsYou?.answered);
@@ -1416,7 +1419,7 @@ test('w1384: review media reaches the person inline: a [needs you] for a folder 
   fs.utimesSync(still, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
   const ben = chat(BEN).info;
   await call(ben, 'request_work', { title: 'Fog of war', brief: 'Explored stays explored.' });
-  await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', note: 'Ben: does fog preview v4 at /srv/fff/review/w1-fog-look-v4/ look right?', questions: [{ question: `Does fog v4 look right? ![fog v4](<${clip}>)`, options: [{ label: 'Yes, ship it', recommended: true }, { label: 'No, change it' }] }] });
+  await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', note: 'Ben: does fog preview v4 at /srv/fff/review/w1-fog-look-v4/ look right?', questions: [{ question: `Does fog v4 look right? ![fog of war preview clip](<${clip}>)`, options: [{ label: 'Yes, ship it', recommended: true }, { label: 'No, change it' }] }] });
   await until('Ben hears it', () => heard(ben.id, '[needs you]').length === 1);
   const msg = heard(ben.id, '[needs you]')[0].text;
   assert.ok(msg.includes(`- ![fog-v4-1920.mp4](<${clip}>)\n- ![sheet.png](<${still}>)`), msg);
@@ -1930,6 +1933,9 @@ test('w754: w750 as it happened: block on A, a hold, the hold lifted with A stil
   await watch.tick();
   assert.deepEqual([store.work.get('w3')!.status, store.work.get('w3')!.blocked], ['new', undefined]);
   await until('the dispatcher is told to start it', () => heard(dispatcher().info.id, '[ledger] w3').some((e) => /is unblocked: it waited on w2 finishing/.test(e.text)));
+  // Wait for w4's initial turn in pc/alpha to finish before starting w3 there (w1607 refuses extra_agent beside a mid-turn worker).
+  const w4Session = store.work.get('w4')!.sessionIds[0]!;
+  await until('w4 finishes its first turn', () => store.sessions.get(w4Session)!.status === 'idle');
   // Now it starts without an override.
   const ok = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Release it', title: 'w3: release', work_id: 'w3', override_duplicate: 'not a repeat of w4', extra_agent: true });
   assert.equal(ok.isError, false, ok.text);
@@ -2034,7 +2040,7 @@ test('w9197: answers_question routes cleanly to the waiting worker on a 2-worker
   const loth = chat(LOTH).info;
   await call(loth, 'request_work', { title: 'Multi-worker wait', brief: 'Two workers, multi-question wait.' });
   const start = async (sandbox: string, title: string) => {
-    const r = await call(dispatcher().info, 'start_agent', { sandbox, prompt: 'Do it', title, work_id: 'w1', extra_agent: true, override_duplicate: 'parallel' });
+    const r = await call(dispatcher().info, 'start_agent', { sandbox, prompt: 'Do it', title, work_id: 'w1', extra_agent: true, another_worker: 'parallel' });
     assert.equal(r.isError, false, r.text);
     const id = /Started agent (\w+)/.exec(r.text)![1];
     await until(`${title}'s first turn`, () => store.sessions.get(id)!.status === 'idle');
@@ -2070,4 +2076,122 @@ test('w9197: answers_question routes cleanly to the waiting worker on a 2-worker
   assert.ok(store.work.get('w1')!.needsYou!.answered, 'wait is now fully answered');
   assert.equal(wakeOf(agents, wB), undefined, 'wB was not woken');
   agents.cancelWake(wA);
+});
+
+test('w9238 (w9675): follow-up turn ending with a status line never overwrites a worker\'s declared card, and worker cards get pointer + critic checks', async (t) => {
+  const { store, machines, sessions, o, dispatcher, chat, call, heard } = await setupOnMachine(t);
+  const loth = chat(LOTH).info;
+  await call(loth, 'request_work', { title: 'Make the FFU PR CI gate 3x faster', brief: 'Measure where the time goes and ship wins.' });
+  const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do it', title: 'w1: Make the FFU PR CI gate 3x faster', work_id: 'w1' });
+  const id = /Started agent (\w+)/.exec(started.text)![1];
+  const info = store.sessions.get(id)!;
+  await firstTurn(info);
+  const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
+
+  // 1. Worker waiting_on_person refuses today's w9675 status line / "questions on the card" pointer.
+  const w9675Line = "w1: still open: waiting on lothsahn to answer the three questions on the card about loosening FFU's PR checks";
+  await assert.rejects(
+    h.waiting_on_person!({ who: 'Lothsahn', what: w9675Line, about: ABOUT, request: 'w1' }),
+    /status line or points to questions shown somewhere else/i,
+  );
+
+  // 2. Worker waiting_on_person runs the same reader-critic pass as ask_person before recording.
+  const { CardCritic } = await import('./cardCritic.ts');
+  let criticCalls = 0;
+  o.cardCritic = new CardCritic(async () => {
+    criticCalls++;
+    return criticCalls === 1 ? '{"ok":false,"reason":"Missing what happens on option 2."}' : '{"ok":true}';
+  });
+  const questions = [
+    {
+      question: 'Should FFU reuse an earlier green check after a clean merge of main?',
+      options: [
+        { label: 'No, always re-run', description: 'Keeps full check coverage; no time saved.', recommended: true },
+        { label: 'Yes, reuse green', description: 'Skips 12 of 58 repeat runs (measured), but misses merge conflicts.' },
+      ],
+    },
+    {
+      question: 'Should FFU run the determinism check only on main?',
+      options: [
+        { label: 'No, keep it on pull requests', description: 'Catches determinism breaks before merge; no time saved.', recommended: true },
+        { label: 'Yes, main only', description: 'Cuts test step from ~250 s to ~100 s (measured), risk of red main.' },
+      ],
+    },
+    {
+      question: 'Should FFBox run 3 server tests at once instead of 2?',
+      options: [
+        { label: 'No, keep 2 at once', description: 'Keeps server tests stable; no time saved.', recommended: true },
+        { label: 'Yes, allow 3 at once', description: 'Saves ~30 s (estimate) on some runs, higher flake risk.' },
+      ],
+    },
+  ];
+  await assert.rejects(
+    h.waiting_on_person!({ who: 'Lothsahn', what: 'pick which loosening options to adopt', what_changed: ABOUT, questions, request: 'w1' }),
+    /Card review check failed \(w9238\): Missing what happens on option 2/,
+  );
+  assert.equal(info.waitingOn, undefined, 'refused by critic: nothing recorded');
+
+  // Second attempt passes the critic and records the 3 structured questions.
+  await h.waiting_on_person!({ who: 'Lothsahn', what: 'pick which loosening options to adopt', what_changed: ABOUT, questions, request: 'w1' });
+  assert.equal(store.sessions.get(id)!.waitingOn?.asks?.length, 3);
+  sessions.events.emit('turnEnd', sessions.get(id), w9675Line);
+  await until('Lothsahn receives declared [needs you]', () => heard(loth.id, '[needs you]').length === 1);
+  const firstRecord = store.work.get('w1')!.needsYou!;
+  assert.equal(firstRecord.kind, 'declared');
+  assert.equal(firstRecord.asks?.length, 3);
+
+  // 3. Reproduce w9675: a system wake-up (like [follow-up filed]) clears waitingOn, and the worker ends its next
+  // turn with the status line pointing at "the three questions on the card" without re-declaring waiting_on_person.
+  // The portal MUST keep the declared 3-question card intact and NOT overwrite it with a bare report status line.
+  delete info.waitingOn;
+  store.putSession(info);
+  sessions.events.emit('turnEnd', sessions.get(id), `The follow-up is filed.\n\n${w9675Line}`);
+  await new Promise((r) => setTimeout(r, 150));
+  const afterRecord = store.work.get('w1')!.needsYou!;
+  assert.equal(afterRecord.kind, 'declared', 'declared card must not be overwritten by report status line');
+  assert.equal(afterRecord.asks?.length, 3, 'all 3 structured questions and options stay intact');
+  assert.equal(heard(loth.id, '[needs you]').length, 1, 'no second bogus [needs you] sent');
+});
+
+test("w10073: report-wait notices skip a running worker and batch multiple waiters into one message in retellReportWaits", async (t) => {
+  const { store, sessions, agents, o, dispatcher, call } = await setupOnMachine(t);
+  agentsRoom(agents, ['pc']);
+  putRequests(store, [{ id: 'w1', by: BEN }, { id: 'w2', by: BEN }, { id: 'w3', by: BEN }, { id: 'w4', by: BEN }]);
+  const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Review stills', title: 'w1: review', work_id: 'w1' });
+  assert.equal(started.isError, false, started.text);
+  const id = /Started agent (\w+)/.exec(started.text)![1];
+  await firstTurn(store.sessions.get(id)!);
+
+  // Simulate w1's worker being mid-turn (status === 'running') when 3 requests block on its report (like w10136 / 2d7d4d24).
+  store.putSession({ ...store.sessions.get(id)!, status: 'running' });
+  const sent: string[] = [];
+  const origSend = sessions.send.bind(sessions);
+  sessions.send = ((sid: string, text: string, ...rest: unknown[]) => {
+    if (sid === id) sent.push(text);
+    return origSend(sid, text, ...(rest as [never]));
+  }) as typeof sessions.send;
+
+  for (const wid of ['w2', 'w3', 'w4']) {
+    const r = await call(dispatcher().info, 'decide_work', {
+      id: wid,
+      action: 'block',
+      note: 'Waiting on w1 review.',
+      blocker: { kind: 'request', ref: 'w1', on: 'report', what: 'w1 review naming GO vs FLAGGED' },
+    });
+    assert.equal(r.isError, false, r.text);
+  }
+  assert.equal(sent.length, 0, 'no messages queued onto a running worker (avoids post-DONE wake storm)');
+
+  // Now the worker finishes its turn still open (idle) -> retellReportWaits sends ONE batched message for all 3 waiters.
+  store.putSession({ ...store.sessions.get(id)!, status: 'idle' });
+  const did = o.retellReportWaits();
+  assert.equal(did.length, 3, 'all 3 waiters recorded as told');
+  assert.equal(sent.length, 1, 'exactly ONE batched message sent instead of 3 separate turns');
+  assert.match(sent[0]!, /3 requests are blocked/);
+  assert.match(sent[0]!, /- w2 \(/);
+  assert.match(sent[0]!, /- w3 \(/);
+  assert.match(sent[0]!, /- w4 \(/);
+  // Calling retellReportWaits again sends nothing (all 3 already told).
+  assert.equal(o.retellReportWaits().length, 0);
+  assert.equal(sent.length, 1);
 });

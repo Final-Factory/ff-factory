@@ -1,0 +1,200 @@
+2026-12-19T11:45:00.7040148Z ##[group]Run pr=
+2026-12-19T11:45:00.7040428Z [36;1mpr=[0m
+2026-12-19T11:45:00.7040631Z [36;1mif [ "pull_request" = pull_request ]; then[0m
+2026-12-19T11:45:00.7040885Z [36;1m  {[0m
+2026-12-19T11:45:00.7041211Z [36;1m    git fetch -q --no-tags --depth=1 origin "+refs/heads/main:refs/remotes/origin/main" &&[0m
+2026-12-19T11:45:00.7041742Z [36;1m      python3 tools/row_numbers.py check --base "origin/main" --prs --pr "2824" &&[0m
+2026-12-19T11:45:00.7042605Z [36;1m      python3 -c 'import json, os, sys; sys.stdout.buffer.write((json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))["pull_request"].get("body") or "").encode("utf-8"))' > "$RUNNER_TEMP/pr_body.txt" &&[0m
+2026-12-19T11:45:00.7043598Z [36;1m      python3 tools/check_row_docs.py check --base "origin/main" --pr "2824" --body-file "$RUNNER_TEMP/pr_body.txt"[0m
+2026-12-19T11:45:00.7044084Z [36;1m  } > "$RUNNER_TEMP/pr_checks.log" 2>&1 &[0m
+2026-12-19T11:45:00.7044326Z [36;1m  pr=$![0m
+2026-12-19T11:45:00.7044532Z [36;1mfi[0m
+2026-12-19T11:45:00.7047443Z [36;1mif [ -n "$CRATES" ]; then pkgs=(--workspace); else pkgs=(-p ffu-lint); echo "no crate selected: ffu-lint alone (w7943)"; fi[0m
+2026-12-19T11:45:00.7048033Z [36;1mfor v in $FFU_CARGO_CONFIG; do pkgs+=(--config "$v"); done[0m
+2026-12-19T11:45:00.7048329Z [36;1mrc=0[0m
+2026-12-19T11:45:00.7048811Z [36;1m# w9593: --lib --bins --tests skips linking ~65 example binaries (~4.2 GiB on Windows); check-oracle still type/clippy-checks --examples.[0m
+2026-12-19T11:45:00.7049583Z [36;1mtools/ci-runners/build_gate.sh cargo test "${pkgs[@]}" --all-features --locked --lib --bins --tests --no-run || rc=1[0m
+2026-12-19T11:45:00.7050358Z [36;1mif [ -n "$pr" ]; then[0m
+2026-12-19T11:45:00.7050560Z [36;1m  prc=0[0m
+2026-12-19T11:45:00.7050737Z [36;1m  wait "$pr" || prc=$?[0m
+2026-12-19T11:45:00.7051178Z [36;1m  echo "::group::the pull request's row numbers and row docs"; cat "$RUNNER_TEMP/pr_checks.log"; echo "::endgroup::"[0m
+2026-12-19T11:45:00.7051633Z [36;1m  if [ "$prc" != 0 ]; then[0m
+2026-12-19T11:45:00.7052050Z [36;1m    echo "::error title=row numbers or row docs::the pull request's row numbers or row docs (the group above)"[0m
+2026-12-19T11:45:00.7052470Z [36;1m    rc=1[0m
+2026-12-19T11:45:00.7052633Z [36;1m  fi[0m
+2026-12-19T11:45:00.7052782Z [36;1mfi[0m
+2026-12-19T11:45:00.7052933Z [36;1mexit $rc[0m
+2026-12-19T11:45:00.7057166Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+2026-12-19T11:45:00.7057512Z env:
+2026-12-19T11:45:00.7057673Z   CARGO_INCREMENTAL: 0
+2026-12-19T11:45:00.7057880Z   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+2026-12-19T11:45:00.7058148Z   MSBUILDDISABLENODEREUSE: 1
+2026-12-19T11:45:00.7058362Z   SCCACHE_DIRECT: false
+2026-12-19T11:45:00.7058545Z   RUSTC: rustc
+2026-12-19T11:45:00.7058729Z   RUSTC_WORKSPACE_WRAPPER: clippy-driver
+2026-12-19T11:45:00.7059043Z   CLIPPY_ARGS: -D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__
+2026-12-19T11:45:00.7059384Z   TMPDIR: F:\ffw\ffu-runners\ffu-beast-2\_work\_temp
+2026-12-19T11:45:00.7059676Z   TMP: F:\ffw\ffu-runners\ffu-beast-2\_work\_temp
+2026-12-19T11:45:00.7059957Z   TEMP: F:\ffw\ffu-runners\ffu-beast-2\_work\_temp
+2026-12-19T11:45:00.7060204Z   FFU_TEST_JOBS: 2
+2026-12-19T11:45:00.7060375Z   FFU_PACED_JOBS: 1
+2026-12-19T11:45:00.7060721Z   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-Wl,--compress-debug-sections=zlib
+2026-12-19T11:45:00.7061123Z   SCCACHE_DIR: F:/ffw/cache/sccache
+2026-12-19T11:45:00.7061337Z   SCCACHE_CACHE_SIZE: 1000000G
+2026-12-19T11:45:00.7061542Z   SCCACHE_LOCAL_RW_MODE: READ_WRITE
+2026-12-19T11:45:00.7061770Z   CARGO_HOME: F:\ffw\ffu-runners\cargo
+2026-12-19T11:45:00.7062247Z   SCCACHE_BASEDIRS: F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu;F:\ffw\ffu-runners\cargo;F:\ffw\ffu-runners\ffu-beast-2\_work\_temp
+2026-12-19T11:45:00.7062738Z   SCCACHE_SERVER_PORT: 4302
+2026-12-19T11:45:00.7062934Z   SCCACHE_IDLE_TIMEOUT: 1800
+2026-12-19T11:45:00.7064552Z   SCCACHE_IGNORE_SERVER_IO_ERROR: 1
+2026-12-19T11:45:00.7065214Z   SCCACHE_ERROR_LOG: F:/ffw/ffu-runners/ffu-beast-2/_work/_temp/sccache-error.log
+2026-12-19T11:45:00.7065666Z   RUSTC_WRAPPER: F:/ffw/daemon/tools/sccache-0.20.1/sccache.exe
+2026-12-19T11:45:00.7065977Z   FF_RUST_CACHE_ON: 1
+2026-12-19T11:45:00.7066248Z   FF_RUST_CACHE_SCC: F:\ffw\daemon\tools\sccache-0.20.1\sccache.exe
+2026-12-19T11:45:00.7066581Z   FF_RUST_CACHE_TRIM: F:/ffw/cache/sccache
+2026-12-19T11:45:00.7066826Z   FF_RUST_CACHE_GB: 10
+2026-12-19T11:45:00.7067215Z   CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: --remap-path-prefix=F:\ffw\ffu-runners\cargo=/cargo
+2026-12-19T11:45:00.7070301Z   GITHUB_TOKEN: ***
+2026-12-19T11:45:00.7070512Z   CRATES: ffu-client
+2026-12-19T11:45:00.7070695Z ##[endgroup]
+2026-12-19T11:45:01.5204899Z unfinished runs: none
+2026-12-19T11:45:35.6453060Z zeroed PDBs: none
+2026-12-19T11:45:35.9715991Z 11:45:35Z build gate: slot 1 of 2 after 0 s; CARGO_BUILD_JOBS=15; 108.5 of 127.8 GB committed
+2026-12-19T11:45:37.8415789Z    Compiling ffu-sim v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-sim)
+2026-12-19T11:45:37.8705147Z    Compiling ffu-crash v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-crash)
+2026-12-19T11:45:37.8706527Z    Compiling ffu-headless v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-headless)
+2026-12-19T11:45:37.8707159Z    Compiling ffu-server v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-server)
+2026-12-19T11:45:37.8865126Z    Compiling ffu-audio v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-audio)
+2026-12-19T11:45:42.2481470Z    Compiling ffu-crash-receiver v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-crash-receiver)
+2026-12-19T11:46:25.7158395Z    Compiling ffu-oracle v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-oracle)
+2026-12-19T11:46:25.7158995Z    Compiling ffu-par v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-par)
+2026-12-19T11:46:25.7159533Z    Compiling ffu-ui v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-ui)
+2026-12-19T11:47:03.5871709Z    Compiling ffu-agent v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-agent)
+2026-12-19T11:47:15.4930201Z    Compiling ffu-mcp v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-mcp)
+2026-12-19T11:47:41.7929335Z    Compiling ffu-gateway v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-gateway)
+2026-12-19T11:47:41.7930067Z    Compiling ffu-bots v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-bots)
+2026-12-19T11:51:04.5114851Z    Compiling ffu-client v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-client)
+2026-12-19T11:51:04.5115489Z    Compiling ffu-directory v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-directory)
+2026-12-19T11:51:17.1195767Z    Compiling ffu-content v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-content)
+2026-12-19T11:51:46.5290868Z    Compiling ffu-ledger v0.1.0 (F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\crates\ffu-ledger)
+2026-12-19T11:52:29.3197209Z rustc-LLVM ERROR: out of memory
+2026-12-19T11:52:29.3197654Z Allocation failed
+2026-12-19T11:52:29.3624274Z rustc-LLVM ERROR: out of memory
+2026-12-19T11:52:29.3652058Z Allocation failed
+2026-12-19T11:52:29.5746515Z error[E0786]: found invalid metadata files for crate `gltf_json` which `ffu_server` depends on
+2026-12-19T11:52:29.5747445Z  --> crates\ffu-server\src\main.rs:9:5
+2026-12-19T11:52:29.5747705Z   |
+2026-12-19T11:52:29.5752553Z 9 |     ffu_server::cli::exit_with_parent();
+2026-12-19T11:52:29.5752813Z   |     ^^^^^^^^^^
+2026-12-19T11:52:29.5753025Z   |
+2026-12-19T11:52:29.5753488Z   = note: failed to mmap rmeta metadata: 'F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libgltf_json-151f8e1c2bd716e6.rmeta'
+2026-12-19T11:52:29.6128213Z   = note: failed to mmap file 'F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libgltf_json-151f8e1c2bd716e6.rlib': The paging file is too small for this operation to complete. (os error 1455)
+2026-12-19T11:52:29.6129415Z 
+2026-12-19T11:52:29.6129626Z error[E0786]: found invalid metadata files for crate `test`
+2026-12-19T11:52:29.6129989Z    --> crates\ffu-oracle\tests\it\ff1_crafters_live.rs:862:1
+2026-12-19T11:52:29.6130266Z     |
+2026-12-19T11:52:29.6130425Z 861 |   #[test]
+2026-12-19T11:52:29.6130616Z     |   ------- in this attribute macro expansion
+2026-12-19T11:52:29.6130901Z 862 | / fn barge_1_live_matches_ff1_every_heartbeat() {
+2026-12-19T11:52:29.6131177Z 863 | |     assert_matches(rec("barge-1"));
+2026-12-19T11:52:29.6131398Z 864 | | }
+2026-12-19T11:52:29.6131572Z     | |_^
+2026-12-19T11:52:29.6131713Z     |
+2026-12-19T11:52:29.6132274Z     = note: failed to mmap rmeta metadata: 'F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\lib\libtest-c2e49650c0c3896c.rmeta'
+2026-12-19T11:52:29.6133505Z     = note: failed to mmap file 'F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\lib\libtest-c2e49650c0c3896c.rlib': The paging file is too small for this operation to complete. (os error 1455)
+2026-12-19T11:52:29.6134291Z 
+2026-12-19T11:52:29.6991582Z error[E0786]: found invalid metadata files for crate `ffu_server`
+2026-12-19T11:52:29.6991969Z   --> crates\ffu-ledger\tests\chaos.rs:36:5
+2026-12-19T11:52:29.6992346Z    |
+2026-12-19T11:52:29.6992646Z 36 | use ffu_server::wal::{self, Blob, Record};
+2026-12-19T11:52:29.6992949Z    |     ^^^^^^^^^^
+2026-12-19T11:52:29.6993207Z    |
+2026-12-19T11:52:29.6993924Z    = note: failed to mmap file '\\?\F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_server-0e005a8238d250db.rlib': The paging file is too small for this operation to complete. (os error 1455)
+2026-12-19T11:52:29.6995198Z 
+2026-12-19T11:52:29.7255817Z error[E0786]: found invalid metadata files for crate `ffu_sim`
+2026-12-19T11:52:29.7256490Z   --> crates\ffu-ledger\tests\chaos.rs:37:5
+2026-12-19T11:52:29.7256743Z    |
+2026-12-19T11:52:29.7256955Z 37 | use ffu_sim::ops::SEED_SENDER;
+2026-12-19T11:52:29.7257248Z    |     ^^^^^^^
+2026-12-19T11:52:29.7257469Z    |
+2026-12-19T11:52:29.7258194Z    = note: failed to mmap file '\\?\F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_sim-3380f1dba75f4d31.rlib': The paging file is too small for this operation to complete. (os error 1455)
+2026-12-19T11:52:29.7258876Z 
+2026-12-19T11:52:29.7380819Z error[E0786]: found invalid metadata files for crate `ffu_ui` which `ffu_headless` depends on
+2026-12-19T11:52:29.7381287Z   --> crates\ffu-mcp\src\main.rs:12:22
+2026-12-19T11:52:29.7381671Z    |
+2026-12-19T11:52:29.7381964Z 12 |         return match ffu_headless::cli::main(argv.get(1..).unwrap_or(&[])) {
+2026-12-19T11:52:29.7382294Z    |                      ^^^^^^^^^^^^
+2026-12-19T11:52:29.7382501Z    |
+2026-12-19T11:52:29.7382952Z    = note: failed to mmap rmeta metadata: 'F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_ui-adf45278b4c9d79a.rmeta'
+2026-12-19T11:52:29.7383925Z    = note: failed to mmap file 'F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_ui-adf45278b4c9d79a.rlib': The paging file is too small for this operation to complete. (os error 1455)
+2026-12-19T11:52:29.7384882Z    = note: failed to mmap rmeta metadata: 'F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_ui-1ee5a29101faca4a.rmeta'
+2026-12-19T11:52:29.7385322Z 
+2026-12-19T11:52:29.7385430Z error[E0463]: can't find crate for `ffu_gateway`
+2026-12-19T11:52:29.7385700Z  --> crates\ffu-gateway\tests\it\area.rs:8:5
+2026-12-19T11:52:29.7385932Z   |
+2026-12-19T11:52:29.7386147Z 8 | use ffu_gateway::{DirectoryRoutes, Gateway, Options};
+2026-12-19T11:52:29.7386427Z   |     ^^^^^^^^^^^ can't find crate
+2026-12-19T11:52:29.7386570Z 
+2026-12-19T11:52:29.9433660Z For more information about this error, try `rustc --explain E0786`.
+2026-12-19T11:52:29.9730947Z For more information about this error, try `rustc --explain E0463`.
+2026-12-19T11:52:30.1422891Z error: could not compile `ffu-mcp` (bin "ffu-mcp") due to 1 previous error
+2026-12-19T11:52:30.1423470Z warning: build failed, waiting for other jobs to finish...
+2026-12-19T11:52:30.1423926Z error: could not compile `ffu-gateway` (test "it") due to 1 previous error
+2026-12-19T11:52:30.1534903Z error: could not compile `ffu-server` (bin "ffu-server" test) due to 1 previous error
+2026-12-19T11:52:30.1843221Z error: could not compile `ffu-ui` (lib test)
+2026-12-19T11:52:30.1843454Z 
+2026-12-19T11:52:30.1843517Z Caused by:
+2026-12-19T11:52:30.1853747Z   process didn't exit successfully: `F:/ffw/daemon/tools/sccache-0.20.1/sccache.exe clippy-driver rustc --crate-name ffu_ui --edition=2024 'crates\ffu-ui\src\lib.rs' --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat --emit=dep-info,link -C opt-level=1 -C embed-bitcode=no -C debuginfo=line-tables-only --deny=unused_must_use --deny=unsafe_code '--deny=clippy::todo' '--deny=clippy::dbg_macro' -C debug-assertions=on --test --cfg 'feature="default"' --cfg 'feature="gpu"' --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values("default", "gpu"))' -C metadata=6317139bf5f0d44b -C extra-filename=-e3b423c5d4cbae61 --out-dir 'F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps' -C linker=rust-lld.exe -L 'dependency=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps' --extern 'accesskit=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libaccesskit-a297dcf9beb49abf.rlib' --extern 'bytemuck=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libbytemuck-060e15192f61201c.rlib' --extern 'ffu_content=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_content-a8ce62fdb917da67.rlib' --extern 'ffu_ledger=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_ledger-71eb9d6f43a17952.rlib' --extern 'ffu_render=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_render-cacb4e371e2e96cb.rlib' --extern 'ffu_sim=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_sim-3380f1dba75f4d31.rlib' --extern 'icu_provider=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libicu_provider-ba2610f2fe237064.rlib' --extern 'parley=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libparley-a76dd596de91203b.rlib' --extern 'png=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libpng-cbb75a81a2a4ba06.rlib' --extern 'serde=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libserde-d77bb42fbca9613d.rlib' --extern 'serde_json=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libserde_json-d3c327072059b5fe.rlib' --extern 'swash=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libswash-357bf813b7686db6.rlib' --extern 'taffy=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libtaffy-d060a42341215925.rlib' --extern 'wgpu=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libwgpu-dd216ca92ab1f197.rlib' '--remap-path-prefix=F:\ffw\ffu-runners\cargo=/cargo' -L 'native=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\build\meshopt-7aa287c404072dbe\out' -L 'native=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\build\zstd-sys-5a3af5b3e34c7827\out' -L 'native=F:\ffw\ffu-runners\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\intel_tex_2-0.5.0\src/ispc' -L 'native=F:\ffw\ffu-runners\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\intel_tex_2-0.5.0\src/ispc' -L 'native=F:\ffw\ffu-runners\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\intel_tex_2-0.5.0\src/ispc'` (exit code: 0xc000001d, STATUS_ILLEGAL_INSTRUCTION)
+2026-12-19T11:52:30.2042313Z error: could not compile `ffu-server` (lib test)
+2026-12-19T11:52:30.2042664Z 
+2026-12-19T11:52:30.2042772Z Caused by:
+2026-12-19T11:52:30.2057983Z   process didn't exit successfully: `F:/ffw/daemon/tools/sccache-0.20.1/sccache.exe clippy-driver rustc --crate-name ffu_server --edition=2024 'crates\ffu-server\src\lib.rs' --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat --emit=dep-info,link -C opt-level=1 -C embed-bitcode=no -C debuginfo=line-tables-only --deny=unused_must_use --deny=unsafe_code '--deny=clippy::todo' '--deny=clippy::dbg_macro' -C debug-assertions=on --test --cfg 'feature="fault-injection"' --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values("fault-injection"))' -C metadata=a135b3883a8f3b3a -C extra-filename=-253ea74775d9079b --out-dir 'F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps' -C linker=rust-lld.exe -L 'dependency=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps' --extern 'ffu_crash=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_crash-ee9e47da8e874594.rlib' --extern 'ffu_directory=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_directory-34def4f1a4f054ed.rlib' --extern 'ffu_gateway=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_gateway-5d97b60beab27f9b.rlib' --extern 'ffu_headless=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_headless-726432521e025f9e.rlib' --extern 'ffu_ledger=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_ledger-71eb9d6f43a17952.rlib' --extern 'ffu_par=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_par-4aeb0ebfc5c4730e.rlib' --extern 'ffu_sim=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_sim-3380f1dba75f4d31.rlib' --extern 'ffu_testdir=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libffu_testdir-3d42a62b537a27ad.rlib' --extern 'getrandom=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libgetrandom-46c3e7535d684fe6.rlib' --extern 'md5=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libmd5-29e4b7da08c8aa05.rlib' --extern 'mio=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libmio-448a1d7974ae572d.rlib' --extern 'serde_json=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libserde_json-d3c327072059b5fe.rlib' --extern 'socket2=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libsocket2-823c4afa08d0125f.rlib' --extern 'sysinfo=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libsysinfo-2d528ca393dee1d9.rlib' --extern 'win32job=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libwin32job-18a4ca227cca6aea.rlib' --extern 'windows_sys=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libwindows_sys-8b2279daccebe341.rlib' --extern 'zstd=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\deps\libzstd-9d34e85ca5b514e3.rlib' '--remap-path-prefix=F:\ffw\ffu-runners\cargo=/cargo' -L 'native=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\build\ring-2807e168256ec292\out' -L 'native=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\build\meshopt-7aa287c404072dbe\out' -L 'native=F:\ffw\ffu-runners\ffu-beast-2\_work\ffu\ffu\target\debug\build\zstd-sys-5a3af5b3e34c7827\out' -L 'native=F:\ffw\ffu-runners\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows_x86_64_msvc-0.52.6\lib' -L 'native=F:\ffw\ffu-runners\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\intel_tex_2-0.5.0\src/ispc' -L 'native=F:\ffw\ffu-runners\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\intel_tex_2-0.5.0\src/ispc' -L 'native=F:\ffw\ffu-runners\cargo\registry\src\index.crates.io-1949cf8c6b5b557f\intel_tex_2-0.5.0\src/ispc'` (exit code: 0xc000001d, STATUS_ILLEGAL_INSTRUCTION)
+2026-12-19T11:52:31.1488242Z error: linking with `rust-lld.exe` failed: exit code: 0xc000001d
+2026-12-19T11:52:31.1488638Z   |
+2026-12-19T11:52:31.1495488Z   = note: "rust-lld.exe" "-flavor" "link" "/NOLOGO" "F:\\ffw\\ffu-runners\\ffu-beast-2\\_work\\ffu\\ffu\\target\\debug\\deps\\rustcaxlAhv\\symbols.o" "<17 object files omitted>" "F:\\ffw\\ffu-runners\\ffu-beast-2\\_work\\ffu\\ffu\\target\\debug\\deps/{libminiz_oxide-255bba595d374ca7,libsimd_adler32-77b4895c9a8280ef}.rlib" "<sysroot>\\lib\\rustlib\\x86_64-pc-windows-msvc\\lib/{libtest-*,libgetopts-*,librustc_std_workspace_std-*}.rlib" "F:\\ffw\\ffu-runners\\ffu-beast-2\\_work\\ffu\\ffu\\target\\debug\\deps/{libserde_json-d3c327072059b5fe,libmemchr-d08e7e8de20391f6,libitoa-12ffe77fb7f9b62c,libzmij-46d4131990a472be,libserde_core-a6d30f022beef79d,libffu_sim-3380f1dba75f4d31,libffu_sim_content-8d48bb6d389623d5,libffu_sim_base-be099071f7a49918}.rlib" "<sysroot>\\lib\\rustlib\\x86_64-pc-windows-msvc\\lib/{libstd-*,libpanic_unwind-*,libcfg_if-*,libwindows_targets-*,librustc_demangle-*,libstd_detect-*,libhashbrown-*,librustc_std_workspace_alloc-*,libunwind-*,librustc_std_workspace_core-*,liballoc-*,libcore-*,libcompiler_builtins-*}.rlib" "kernel32.lib" "kernel32.lib" "kernel32.lib" "kernel32.lib" "ntdll.lib" "userenv.lib" "ws2_32.lib" "dbghelp.lib" "/defaultlib:msvcrt" "/NXCOMPAT" "/OUT:F:\\ffw\\ffu-runners\\ffu-beast-2\\_work\\ffu\\ffu\\target\\debug\\deps\\ffu_oracle-1dc009e01234c457.exe" "/OPT:REF,ICF" "/DEBUG" "/PDBALTPATH:%_PDB%" "/NATVIS:<sysroot>\\lib\\rustlib\\etc\\intrinsic.natvis" "/NATVIS:<sysroot>\\lib\\rustlib\\etc\\liballoc.natvis" "/NATVIS:<sysroot>\\lib\\rustlib\\etc\\libcore.natvis" "/NATVIS:<sysroot>\\lib\\rustlib\\etc\\libstd.natvis"
+2026-12-19T11:52:31.1500658Z   = note: some arguments are omitted. use `--verbose` to show all linker arguments
+2026-12-19T11:52:31.1501032Z   = note: LLVM ERROR: out of memory
+2026-12-19T11:52:31.1501255Z           Allocation failed
+2026-12-19T11:52:31.1501721Z           PLEASE submit a bug report to https://github.com/llvm/llvm-project/issues/ and include the crash backtrace.
+2026-12-19T11:52:31.1502177Z           Stack dump:
+2026-12-19T11:52:31.1502874Z           0.	Program arguments: rust-lld.exe -flavor link @F:\\ffw\\ffu-runners\\ffu-beast-2\\_work\\ffu\\ffu\\target\\debug\\deps\\rustcaxlAhv\\linker-arguments
+2026-12-19T11:52:31.1503714Z           Exception Code: 0xC000001D
+2026-12-19T11:52:31.1504362Z           0x00007FF7B970D026, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x247D026 byte(s)
+2026-12-19T11:52:31.1505437Z           0x00007FF7B96E1321, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x2451321 byte(s)
+2026-12-19T11:52:31.1506503Z           0x00007FF7B96D9C54, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x2449C54 byte(s)
+2026-12-19T11:52:31.1507559Z           0x00007FF7B970FB24, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x247FB24 byte(s)
+2026-12-19T11:52:31.1508643Z           0x00007FF7B970FB52, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x247FB52 byte(s)
+2026-12-19T11:52:31.1509715Z           0x00007FF7B96B8F39, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x2428F39 byte(s)
+2026-12-19T11:52:31.1571237Z           0x00007FF7B96D4D71, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x2444D71 byte(s)
+2026-12-19T11:52:31.1572347Z           0x00007FF7B96B9BEA, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x2429BEA byte(s)
+2026-12-19T11:52:31.1573404Z           0x00007FF7B96B12B5, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x24212B5 byte(s)
+2026-12-19T11:52:31.1574484Z           0x00007FF7B96A7B30, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x2417B30 byte(s)
+2026-12-19T11:52:31.1575931Z           0x00007FF7B7406B5C, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x176B5C byte(s)
+2026-12-19T11:52:31.1577020Z           0x00007FF7B73FEA03, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x16EA03 byte(s)
+2026-12-19T11:52:31.1578077Z           0x00007FF7B73FE833, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x16E833 byte(s)
+2026-12-19T11:52:31.1579131Z           0x00007FF7B73FFBDB, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x16FBDB byte(s)
+2026-12-19T11:52:31.1580197Z           0x00007FF7B743321E, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x1A321E byte(s)
+2026-12-19T11:52:31.1581265Z           0x00007FF7B734F6EB, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0xBF6EB byte(s)
+2026-12-19T11:52:31.1582325Z           0x00007FF7B7351F7E, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0xC1F7E byte(s)
+2026-12-19T11:52:31.1583371Z           0x00007FF7B7364793, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0xD4793 byte(s)
+2026-12-19T11:52:31.1586163Z           0x00007FF7B735910A, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0xC910A byte(s)
+2026-12-19T11:52:31.1587780Z           0x00007FF7B734CCFF, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0xBCCFF byte(s)
+2026-12-19T11:52:31.1588871Z           0x00007FF7B734451C, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0xB451C byte(s)
+2026-12-19T11:52:31.1589980Z           0x00007FF7B7343A9E, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0xB3A9E byte(s)
+2026-12-19T11:52:31.1655547Z           0x00007FF7B7336D39, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0xA6D39 byte(s)
+2026-12-19T11:52:31.1656700Z           0x00007FF7B7337307, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0xA7307 byte(s)
+2026-12-19T11:52:31.1657787Z           0x00007FF7B96C5D68, F:\ffw\ffu-runners\rustup\toolchains\1.94.0-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe(0x00007FF7B7290000) + 0x2435D68 byte(s)
+2026-12-19T11:52:31.1658710Z           0x00007FFE5F7DDDA7, C:\WINDOWS\System32\KERNEL32.DLL(0x00007FFE5F7B0000) + 0x2DDA7 byte(s), BaseThreadInitThunk() + 0x17 byte(s)
+2026-12-19T11:52:31.1659500Z           0x00007FFE60C99C6C, C:\WINDOWS\SYSTEM32\ntdll.dll(0x00007FFE60BD0000) + 0xC9C6C byte(s), RtlUserThreadStart() + 0x2C byte(s)
+2026-12-19T11:52:31.1660004Z           
+2026-12-19T11:52:31.1660096Z 
+2026-12-19T11:52:31.2350228Z error: could not compile `ffu-oracle` (lib test) due to 1 previous error
+2026-12-19T11:52:33.6258091Z error: could not compile `ffu-ledger` (test "chaos") due to 2 previous errors
+2026-12-19T11:52:46.0258634Z error: could not compile `ffu-oracle` (test "it") due to 1 previous error
+2026-12-19T11:54:05.0368101Z 11:54:05Z build gate: released slot 1 after 509 s, exit 101; 112.2 of 127.8 GB committed
+2026-12-19T11:54:05.2229513Z ##[group]the pull request's row numbers and row docs
+2026-12-19T11:54:05.2660890Z note: open PRs read from origin's pull refs, the API was not (HTTP Error 403: Forbidden)
+2026-12-19T11:54:05.2661373Z numbers ok: 0 new against origin/main, 10 open PRs read
+2026-12-19T11:54:05.2661760Z row docs ok: no row status or oracle notes written into PLAN.md or ff1-oracle.md
+2026-12-19T11:54:05.2666497Z ##[endgroup]
+2026-12-19T11:54:05.2725671Z ##[error]Process completed with exit code 1.

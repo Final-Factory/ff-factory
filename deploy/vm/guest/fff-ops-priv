@@ -12,6 +12,10 @@
 #                                      before and after DATE (YYYY-MM-DD). Read only, run as the portal's account; no other word
 #   fffctl agy-cap [--percent N] [--json]
 #                                      the portal's weekly Gemini cap per sign-in (w9491): free or HELD. Read only
+#   fffctl base-clone check            does the main portal's clone of the game repo hold anything only there, and does anything
+#                                      need it (w11649). Read only; prints a plan ID
+#   fffctl base-clone save|remove --plan ID --by ben|lothsahn, restore --by ben|lothsahn
+#                                      copy what is only there, empty the clone's folder, clone again: that person's say-so
 #   fffctl disk-usage                where the VM's disk went (w2267): sizes, counts, dates and paths only (du of the portal's
 #                                      folder, data/, the releases and their node_modules, the portal account's .claude, /var/log,
 #                                      auth.log's and syslog's lines counted by the program that wrote them). Read only; no other word
@@ -27,6 +31,10 @@
 #   fffctl machine-credential list     the same as `credential list`, under fffctl's own name (w745)
 #   fffctl migrate --help              migrate's usage (w745); `--key` (it trusts a new host key), `--dry-run-copy`,
 #                                      `--rollback-dry-run` and `--cut-over` change state: a person's
+#   fffctl migrate --leftovers [--all] what that move left in /srv/fff/migrate/stage, compared with the portals (w11650): paths,
+#                                      sizes, dates and record ids, never a file's text. Read only
+#   fffctl migrate --remove-leftovers --by ben|lothsahn --seen ID [--lose N]
+#                                      removes that one folder, as --leftovers showed it, once that person has said so
 #   fffctl scrub-secrets --dry-run     how many vault values and token shapes are still on disk (w1584): paths and counts,
 #                                      never a value, then "remaining: N". The scrub itself (no --dry-run) is a person's
 #   fffctl fence-check                 what the portal's own account can open (w5506): refused or OPENED, and credential names
@@ -35,7 +43,7 @@
 #                                      portal's recent "agent account" lines (read only)
 #   fffctl agents off | warn           start every agent as the portal's account again (off also stops fff-agent.socket;
 #                                      warn keeps checking it): the recovery route that needs no orchestrator. on is a person's
-#   fffctl logs [N]                    the portal's last N journal lines (default 200, at most 2000), secrets redacted
+#   fffctl logs [migrate-h4] [N]       the portal's (or fff-migrate-h4's, w9538) last N journal lines (default 200, at most 2000), secrets redacted
 #   fffctl machine-ssh --check         the portal's ssh to each machine, then its authorized_keys line (fff-machine-ssh
 #                                      --check, read only; machine-ssh-check is the same). Its PATH's fff-machine-ssh
 #                                      (ops-bin/fff-machine-ssh) comes here too, so `fff-machine-ssh --check` works (w676)
@@ -69,10 +77,12 @@
 #   fffctl user admin ben --by ben     make Ben's login the portal's admin (w8913: "this is my portal, Ben"): Settings >
 #                                      People and every project. Only ben, only --by ben; --off and any other login are a
 #                                      person's (sudo fffctl user admin)
-#   fffctl user probe --projects IDS|none [--owner] [--browser NAME] --by LOGIN
+#   fffctl user probe --projects IDS|none [--owner] [--open REFS] [--browser NAME] --by LOGIN
 #                                      the per-role check (w8913): a throwaway member login (probe-<hex>) holding those
 #                                      projects signs in at the running portal, its tabs and each project's gate are
 #                                      checked, and it is deleted; prints PASS or FAIL per check, never a password.
+#                                      --open REFS (w11564): it opens these files in the one project IDS names, as the
+#                                      page does (uploads/<session>/<id>, att_<id>, /srv/fff/review/<topic>/<file>)
 #                                      --browser NAME (w8927): while signed in, the release's e2e/probe/NAME.spec.ts drives
 #                                      the portal in headless Chromium over loopback; its stills become attachments.
 #                                      --owner (w8939): the probe owns final-factory (IDS must name it), for the hub's
@@ -102,6 +112,14 @@
 #                                      drain time. A soft restart like the deploy's: refused unless config.json has
 #                                      machines.keepAgentsOnRestart true (the machines' workers then keep running). No build,
 #                                      so no rollback: fff-health still checks the portal answers.
+#
+#   fffctl cell start ID               start a project's own portal that is stopped (w11544), only with the grant the portal
+#                                      leaves when Lothsahn or Ben asks for that project's start in a turn of their own
+#                                      (ops_worker cell_start): good for 15 minutes, once, for that cell alone, removed here
+#                                      before anything runs. Its memory cap, if one was asked for, is in the grant. Only an
+#                                      existing, stopped cell, as it is recorded: nothing is made, wiped, moved or rolled back,
+#                                      and a running one is refused. root's fff-cell-apply.service does it. `cell list`,
+#                                      `cell status ID` and `cell help` are read only.
 #
 # Everything else fffctl does (rollback, configure, the vault, tokens, migrate, backups, shutdown) is a
 # person's and is not here. Every call is logged to the journal (tag fff-ops-priv); sudo logs it too.
@@ -160,7 +178,7 @@ credential_issue() {
   # adding it is a person's. Without this, the credential would be issued for nothing.
   jq -e --arg id "${id,,}" 'any((.machines // [])[]; .id == $id)' "$DATA/state.json" >/dev/null 2>&1 ||
     refuse "the portal has no machine record '${id,,}': adding one is a person's. Ask your person to have the dispatcher run add_machine ${id,,} with worker_install (docs/ops-worker.md, \"A new machine\"); list_machines shows it once it is there"
-  tmp=$(mktemp -d)
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fff-ops-priv.XXXXXX")
   # $tmp is local: a single-quoted trap would expand it at exit, after this function returned, and `set -u` would end
   # the script with "tmp: unbound variable" (exit 1) after the credential was already stored (w734).
   # shellcheck disable=SC2064 # expanded now, on purpose
@@ -217,7 +235,7 @@ apikey_issue() {
     posix:[A-Za-z]:/*) refuse "$target is not Windows: --path <path in its home folder> or /<path>" ;;
     windows:/*) refuse "$target is Windows: --path <path in its profile folder> or C:/<path>" ;;
   esac
-  tmp=$(mktemp -d)
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fff-ops-priv.XXXXXX")
   # shellcheck disable=SC2064 # expanded now, on purpose (a local, like credential_issue's: w734)
   trap "rm -rf -- '$tmp'" EXIT
   # fffctl apikey runs as the portal's account and writes the key in a folder of fff's inside this root one (w5531): root
@@ -253,7 +271,8 @@ apikey_issue() {
 }
 
 # take_grant FILE WHAT ASKED_VIA: the one-use grant the portal leaves when Lothsahn or Ben asks for WHAT in a turn of their own
-# (ops_worker ASKED_VIA). Removed here before anything runs, whatever follows; sets GRANT_BY to who asked.
+# (ops_worker ASKED_VIA). Removed here before anything runs, whatever follows; sets GRANT_BY to who asked, and GRANT_CELL and
+# GRANT_MEM to the cell and memory cap a cell-start grant names (w11544).
 take_grant() {
   local grant=$1 what=$2 via=$3 owner expires
   # A symbolic link fff put there is no grant, and root does not read through it (w5531).
@@ -262,6 +281,8 @@ take_grant() {
   owner=$(stat -c %U "$grant")
   GRANT_BY=$(jq -r '.by // ""' "$grant" 2>/dev/null || true)
   expires=$(jq -r '.expires // ""' "$grant" 2>/dev/null || true)
+  GRANT_CELL=$(jq -r '.cell // ""' "$grant" 2>/dev/null || true)
+  GRANT_MEM=$(jq -r '.memoryMax // ""' "$grant" 2>/dev/null || true)
   rm -f "$grant"
   [ "$owner" = "$FFF_USER" ] || refuse "the $what grant is not the portal's ($owner): refused"
   if [ -z "$GRANT_BY" ] || [ "$(date -d "$expires" +%s 2>/dev/null || echo 0)" -le "$(date +%s)" ]; then refuse "the $what grant ran out (${expires:-no time}): ask your person to ask for the $what again"; fi
@@ -288,15 +309,49 @@ case "${1:-help}" in
     esac
     ;;
   cell)
-    # Read only (w8913 S2c): the project cells' table, one cell's state, the usage. Making or archiving a cell is the hub's
+    # Read only (w8913 S2c) but for start: the project cells' table, one cell's state, the usage. Making or archiving a cell is the hub's
     # (its request files) or a person's (sudo fffctl cell create).
     case "${2:-}" in
-      list | help) [ $# -eq 2 ] || refuse "cell $2 takes nothing more"; exec "$FFFCTL" cell "$2" ;;
+      list | help | --help) [ $# -eq 2 ] || refuse "cell $2 takes nothing more"; exec "$FFFCTL" cell "$2" ;;
       status)
         [ $# -eq 3 ] && [[ $3 =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]] || refuse "cell status ID (an id: lower-case letters, digits and -)"
         exec "$FFFCTL" cell status "$3"
         ;;
-      *) refuse "cell list | cell status ID | cell help (create, archive and apply are a person's or the hub's)" ;;
+      start)
+        # w11544: the one cell the owner named in the grant, once. This process cannot write /etc (fff-ops@.service), so the
+        # start itself is root's fff-cell-apply.service's, through the hub's own request folder; fff-cell checks it again there.
+        [ $# -eq 3 ] && [[ $3 =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]] || refuse "cell start ID, nothing more (its memory cap is in the grant)"
+        req=$DATA/cell-requests/$3.json new=$DATA/cell-requests/.$3.start
+        [ ! -e "$req" ] || refuse "the server is still acting on another request for cell $3: try again in a minute (the grant is kept)"
+        take_grant "$DATA/ops-cell-start.grant" "cell start" "ops_worker cell_start"
+        [ "$GRANT_CELL" = "$3" ] || refuse "the grant is for cell ${GRANT_CELL:-(none)}, not $3: refused, and it is used up"
+        [ -z "$GRANT_MEM" ] || [[ $GRANT_MEM =~ ^[0-9]{1,5}(\.[0-9]{1,3})?[MG]$ ]] || refuse "the grant's memory cap is not a size: refused"
+        "$FFFCTL" cell start "$3" --check ${GRANT_MEM:+--memory-max "$GRANT_MEM"} || refuse "cell $3 was not started (the reason is above); the grant is used up"
+        logger -t fff-ops-priv -- "cell start $3 asked for by $GRANT_BY (memory cap ${GRANT_MEM:-as computed})" 2>/dev/null || true
+        jq -cn --arg id "$3" --arg by "$GRANT_BY" --arg mem "$GRANT_MEM" --arg at "$(date -u +%FT%TZ)" \
+          '{v: 1, action: "start", id: $id, by: $by, at: $at} + (if $mem == "" then {} else {memoryMax: $mem} end)' | fff_write "$new" ||
+          refuse "the start could not be asked for: $new was not written"
+        # A hard link never replaces a request the hub wrote meanwhile.
+        as_fff ln -- "$new" "$req" || { as_fff rm -f -- "$new"; refuse "the hub asked for something else for cell $3 meanwhile: nothing was started, and the grant is used up"; }
+        as_fff rm -f -- "$new"
+        echo "asked for by $GRANT_BY: the server starts cell $3 now and waits up to 2 minutes for its answer. Follow it with: fffctl cell status $3"
+        ;;
+      logs)
+        # w11542: fff-cell knows the cells, redacts, and hands journalctl only times and counts it checked. Here: the words' shape.
+        [[ ${3:-} =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]] || refuse "cell logs ID [--since T] [--until T] [-n N] [--oom] (an id: lower-case letters, digits and -)"
+        for w in "${@:4}"; do
+          [[ $w =~ ^(--since|--until|--oom|-n|[0-9]{1,4}|[0-9]{4}-[0-9]{2}-[0-9]{2}[T\ ][0-9]{2}:[0-9]{2}(:[0-9]{2})?Z)$ ]] || refuse "cell logs ID [--since T] [--until T] [-n N] [--oom]: T is UTC, 2026-12-25T22:40Z; N is 1 to 2000"
+        done
+        exec "$FFFCTL" cell logs "${@:3}"
+        ;;
+      files)
+        # w11564: counts, dates and hashes of what a cell keeps, never contents; fff-cell reads as the cell's own account.
+        if ! [[ ${3:-} =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]] || ! { [ $# -eq 3 ] || { [ $# -eq 4 ] && [ "$4" = --deleted ]; } || { [ $# -eq 5 ] && [ "$4" = --find ] && [[ $5 =~ ^(review|uploads|transcripts|attachments)(/[A-Za-z0-9_@+-][A-Za-z0-9_.@+-]{0,199}){1,6}$ ]]; }; }; then
+          refuse "cell files ID [--deleted | --find (review|uploads|transcripts|attachments)/PATH]"
+        fi
+        exec "$FFFCTL" cell files "${@:3}"
+        ;;
+      *) refuse "cell list | cell status ID | cell logs ID [--since T] [--until T] [-n N] [--oom] | cell files ID [--deleted | --find FOLDER/PATH] | cell start ID with a cell-start grant | cell help (create, archive and apply are a person's or the hub's)" ;;
     esac
     ;;
   fence-check)
@@ -319,6 +374,22 @@ case "${1:-help}" in
       esac
     done
     exec "$FFFCTL" agy-cap ${local_args[@]+"${local_args[@]}"}
+    ;;
+  base-clone)
+    # w11649: check reads only. The rest is the person's who said so: what exists only in the main portal's clone of the
+    # game repo is copied, its folder emptied (the plan is check's), or a fresh clone made. A clone alone stays a person's.
+    case "${2:-}" in
+      check) [ $# -eq 2 ] || refuse "base-clone check takes nothing more"; exec "$FFFCTL" base-clone check ;;
+      save | remove)
+        [[ $# -eq 6 && $3 == --plan && $4 =~ ^[0-9a-f]{12}$ && $5 == --by && ( $6 == ben || $6 == lothsahn ) ]] || refuse "base-clone $2 --plan ID --by ben|lothsahn (ID: 12 hex digits, from base-clone check)"
+        exec "$FFFCTL" base-clone "$2" --plan "$4" --by "$6"
+        ;;
+      restore)
+        [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "base-clone restore --by ben|lothsahn"
+        exec "$FFFCTL" base-clone restore --by "$4"
+        ;;
+      *) refuse "base-clone check | save --plan ID --by ben|lothsahn | remove --plan ID --by ben|lothsahn | restore --by ben|lothsahn" ;;
+    esac
     ;;
   disk-usage)
     # Read only (w2267): du, find, df and line counts by program; nothing written, no file's text printed. No option.
@@ -365,11 +436,23 @@ case "${1:-help}" in
     exec "$FFFCTL" machine-credential list
     ;;
   migrate)
-    [ $# -eq 2 ] && [ "$2" = --help ] || refuse "migrate --help (the migration itself, and migrate --key, which trusts a new host key, are a person's)"
+    case "${2:-}" in
+      --leftovers)
+        # w11650: BEAST's move's copy (migrate/stage) against the portals: paths, sizes, dates and record ids; writes nothing.
+        [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$3" = --all ]; } || refuse "migrate --leftovers [--all]"
+        exec "$FFFCTL" migrate "${@:2}"
+        ;;
+      --remove-leftovers)
+        # w11650: removes that one folder, only as --leftovers showed it (ID), and only after that person said so.
+        [[ ( $# -eq 6 || ( $# -eq 8 && $7 == --lose && $8 =~ ^[0-9]{1,6}$ ) ) && $3 == --by && ( $4 == ben || $4 == lothsahn ) && $5 == --seen && $6 =~ ^[0-9a-f]{16}$ ]] || refuse "migrate --remove-leftovers --by ben|lothsahn --seen ID [--lose N] (ID and N from migrate --leftovers)"
+        exec "$FFFCTL" migrate "${@:2}"
+        ;;
+    esac
+    [ $# -eq 2 ] && [ "$2" = --help ] || refuse "migrate --help | --leftovers [--all] | --remove-leftovers --by ben|lothsahn --seen ID [--lose N] (the migration itself, and migrate --key, which trusts a new host key, are a person's)"
     exec "$FFFCTL" migrate --help
     ;;
   migrate-h4)
-    # w8946 H4: dry-run, status and help are read-only; apply and rollback (--join) run asynchronously via
+    # w8946 H4: dry-run, status, help and rehearse-rollback (w11547, the rollback's join on copies) change nothing live; apply and rollback (--join) run asynchronously via
     # fff-migrate-h4.service (--no-wait, outside fff-ops@.service's sandbox so it survives portal stop/start),
     # for Ben only (--by ben).
     case "${2:-}" in
@@ -386,12 +469,31 @@ case "${1:-help}" in
               if [ $# -lt 2 ] || { [ "$2" != hub ] && [ "$2" != final-factory ]; }; then refuse "migrate-h4 dry-run: --agy-owner hub|final-factory"; fi
               h4_args+=(--agy-owner "$2"); shift 2
               ;;
-            *) refuse "migrate-h4 dry-run [--port N] [--agy-owner hub|final-factory]" ;;
+            --computers)
+              # w11545: none, or ID=AGENTS/KEPT and ID=out by commas; the script checks that every computer is named.
+              [ $# -ge 2 ] && [ ${#2} -le 600 ] && [[ $2 =~ ^(none|[a-z0-9-]+=(out|[0-9]{1,2}/[0-9]{1,2})(,[a-z0-9-]+=(out|[0-9]{1,2}/[0-9]{1,2}))*)$ ]] || refuse "migrate-h4 dry-run: --computers ID=AGENTS/KEPT|ID=out,...|none"
+              h4_args+=(--computers "$2"); shift 2
+              ;;
+            --backup-target)
+              [ $# -ge 2 ] && [[ $2 =~ ^([A-Za-z0-9._][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || refuse "migrate-h4 dry-run: --backup-target TARGET (machine alias like biscuit or user@host)"
+              h4_args+=(--backup-target "$2"); shift 2
+              ;;
+            --backup-dir)
+              [ $# -ge 2 ] && [[ $2 =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] && [[ ! $2 =~ (^|/)\.\.(/|$) ]] && [[ $2 != */ ]] && [[ $2 != . ]] || refuse "migrate-h4 dry-run: --backup-dir DIR (relative path under target home, no '..')"
+              h4_args+=(--backup-dir "$2"); shift 2
+              ;;
+            --measure-minutes)
+              # w9964: times a full backup pass of the running hub (read-only, scratch removed) to estimate the downtime.
+              [ $# -ge 2 ] && [[ $2 =~ ^[0-9]{1,2}$ ]] && [ "$2" -le 30 ] || refuse "migrate-h4 dry-run: --measure-minutes N (0-30)"
+              h4_args+=(--measure-minutes "$2"); shift 2
+              ;;
+            *) refuse "migrate-h4 dry-run [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N]" ;;
           esac
         done
         exec "$FFFCTL" migrate-h4 dry-run "${h4_args[@]}"
         ;;
-      status | help)
+      status | help | rehearse-rollback | check-reports | check-files | check-chats)
+        if [[ $2 == check-files || $2 == check-chats ]] && [ $# -eq 3 ] && [ "$3" = --missing ]; then exec "$FFFCTL" migrate-h4 "$2" --missing; fi
         [ $# -eq 2 ] || refuse "migrate-h4 $2 takes nothing more"
         exec "$FFFCTL" migrate-h4 "$2"
         ;;
@@ -410,6 +512,11 @@ case "${1:-help}" in
               if [ $# -lt 2 ] || { [ "$2" != hub ] && [ "$2" != final-factory ]; }; then refuse "migrate-h4 apply: --agy-owner hub|final-factory"; fi
               h4_args+=(--agy-owner "$2"); shift 2
               ;;
+            --computers)
+              # w11545: none, or ID=AGENTS/KEPT and ID=out by commas; the script checks that every computer is named.
+              [ $# -ge 2 ] && [ ${#2} -le 600 ] && [[ $2 =~ ^(none|[a-z0-9-]+=(out|[0-9]{1,2}/[0-9]{1,2})(,[a-z0-9-]+=(out|[0-9]{1,2}/[0-9]{1,2}))*)$ ]] || refuse "migrate-h4 apply: --computers ID=AGENTS/KEPT|ID=out,...|none"
+              h4_args+=(--computers "$2"); shift 2
+              ;;
             --backup-target)
               [ $# -ge 2 ] && [[ $2 =~ ^([A-Za-z0-9._][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || refuse "migrate-h4 apply: --backup-target TARGET (machine alias like biscuit or user@host)"
               h4_args+=(--backup-target "$2"); shift 2
@@ -422,7 +529,7 @@ case "${1:-help}" in
               [ $# -ge 2 ] && [ "$2" = ben ] || refuse "migrate-h4 apply: --by ben (portal owner approval)"
               h4_by=$2; shift 2
               ;;
-            *) refuse "migrate-h4 apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben" ;;
+            *) refuse "migrate-h4 apply [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] --by ben" ;;
           esac
         done
         [ "$h4_by" = ben ] || refuse "migrate-h4 apply requires --by ben"
@@ -432,14 +539,43 @@ case "${1:-help}" in
         [ $# -eq 4 ] && [ "$3" = --by ] && [ "$4" = ben ] || refuse "migrate-h4 rollback --by ben (uses --join asynchronously via fff-migrate-h4.service)"
         exec "$FFFCTL" migrate-h4 rollback --no-wait --by ben
         ;;
-      *) refuse "migrate-h4 dry-run | status | help | apply [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben" ;;
+      restore-reports)
+        # w11551: adds the main portal's own reports from the cell; stops nothing, replaces nothing.
+        [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 restore-reports --by ben|lothsahn"
+        exec "$FFFCTL" migrate-h4 restore-reports --by "$4"
+        ;;
+      copy-files | undo-copy-files)
+        # w11564: adds Final Factory's chat pictures and attachments to its cell, or takes those copies back; stops nothing.
+        [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 $2 --by ben|lothsahn"
+        exec "$FFFCTL" migrate-h4 "$2" --by "$4"
+        ;;
+      restore-chats | undo-restore-chats)
+        # w11564: adds the chats Final Factory's portal deleted, out of the split's backup, or takes those copies back.
+        [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 $2 --by ben|lothsahn"
+        exec "$FFFCTL" migrate-h4 "$2" --by "$4"
+        ;;
+      free-originals)
+        # w11564: counts the main portal's originals of those copies; --apply deletes them, only after that person said so.
+        if [ $# -eq 2 ]; then exec "$FFFCTL" migrate-h4 free-originals; fi
+        [[ $# -eq 5 && $3 == --apply && $4 == --by && ( $5 == ben || $5 == lothsahn ) ]] || refuse "migrate-h4 free-originals [--apply --by ben|lothsahn]"
+        exec "$FFFCTL" migrate-h4 free-originals --apply --by "$5"
+        ;;
+      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn | check-files [--missing] | copy-files --by ben|lothsahn | undo-copy-files --by ben|lothsahn | free-originals [--apply --by ben|lothsahn] | check-chats [--missing] | restore-chats --by ben|lothsahn | undo-restore-chats --by ben|lothsahn" ;;
     esac
     ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;
   logs)
-    n=${2:-200}
-    if ! [[ $n =~ ^[0-9]{1,4}$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt 2000 ]; then refuse "logs [N]: N from 1 to 2000"; fi
-    journalctl -u fff-portal.service -n "$n" --no-pager -o short-iso | redact
+    if [ "${2:-}" = migrate-h4 ]; then
+      [ $# -le 3 ] || refuse "logs migrate-h4 [N]: N from 1 to 2000"
+      n=${3:-200}
+      if ! [[ $n =~ ^[0-9]{1,4}$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt 2000 ]; then refuse "logs migrate-h4 [N]: N from 1 to 2000"; fi
+      journalctl -u fff-migrate-h4.service -n "$n" --no-pager -o short-iso | redact
+    else
+      [ $# -le 2 ] || refuse "logs [N] | logs migrate-h4 [N]: N from 1 to 2000"
+      n=${2:-200}
+      if ! [[ $n =~ ^[0-9]{1,4}$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt 2000 ]; then refuse "logs [N] | logs migrate-h4 [N]: N from 1 to 2000"; fi
+      journalctl -u fff-portal.service -n "$n" --no-pager -o short-iso | redact
+    fi
     ;;
   machine-ssh-check) [ $# -eq 1 ] || refuse "machine-ssh-check takes nothing more"; machine_ssh --check ;;
   machine-ssh)
@@ -517,6 +653,13 @@ case "${1:-help}" in
           owner=(--owner)
           set -- "$1" "$2" "$3" "$4" "${@:6}"
         fi
+        # w11564: --open REFS, right after --projects ID: files that login opens in that project (parseProbeOpens checks each).
+        open=()
+        if [ "$how" = --projects ] && [ "${5:-}" = --open ]; then
+          [[ ${6:-} =~ ^[A-Za-z0-9_/.,-]{1,2000}$ ]] || refuse "--open is uploads/<session>/<id>, att_<id> or /srv/fff/review/<topic>/<file>, separated by commas"
+          open=(--open "$6")
+          set -- "$1" "$2" "$3" "$4" "${@:7}"
+        fi
         if [ $# -eq 8 ] && [ "$5" = --browser ] && [ "$7" = --by ]; then
           [[ $6 =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || refuse "--browser is a script's name: letters, digits and dashes (not '${6:0:40}')"
           browser=(--browser "$6")
@@ -529,7 +672,7 @@ case "${1:-help}" in
           --projects) [[ $what =~ ^(none|[a-z0-9][a-z0-9-]{1,31}(,[a-z0-9][a-z0-9-]{1,31}){0,15})$ ]] || refuse "--projects is project ids separated by commas, or none (not '${what:0:60}')" ;;
           *) refuse "user probe --projects IDS|none [--browser NAME] --by LOGIN, or user probe --like LOGIN [--browser NAME] --by LOGIN" ;;
         esac
-        exec "$FFFCTL" user probe "$how" "$what" "${owner[@]}" "${browser[@]}" --by "$6"
+        exec "$FFFCTL" user probe "$how" "$what" "${owner[@]}" "${open[@]}" "${browser[@]}" --by "$6"
         ;;
       add)
         # w8913: a new member login of some projects, for Ben, the portal's admin, as Settings > Projects & People adds one
@@ -629,5 +772,5 @@ case "${1:-help}" in
     echo "asked for: the portal asks its busy agents to commit, push and end their turn, restarts on the same release and resumes them. Your process ends with the old portal; FF Factory messages you when the new one is up."
     ;;
   help | -h | --help) awk 'NR > 5 && /^#$/ {exit} NR > 5' "$0" | sed 's/^# \{0,1\}//' ;;
-  *) refuse "fffctl $1 is a person's (rollbacks, settings, the vault, migrations). You have: status, state, config [--check], units [--check], vault list [--names] / vault help, machine-credential list, migrate --help, logs [N], disk-usage, agy-cap, approvals, machine-ssh --check / --key / --pin USER@HOST FINGERPRINT, credential list, credential issue ID --to TARGET, apikey list / issue / revoke for a member login, conf / conf get [KEY] / conf set KEY VALUE (fff.conf, not its credentials, keys or secrets), update with a deploy grant, and restart with a restart grant" ;;
+  *) refuse "fffctl $1 is a person's (rollbacks, settings, the vault, migrations). You have: status, state, config [--check], units [--check], vault list [--names] / vault help, machine-credential list, migrate --help / --leftovers / --remove-leftovers, logs [N], disk-usage, agy-cap, approvals, machine-ssh --check / --key / --pin USER@HOST FINGERPRINT, credential list, credential issue ID --to TARGET, apikey list / issue / revoke for a member login, conf / conf get [KEY] / conf set KEY VALUE (fff.conf, not its credentials, keys or secrets), update with a deploy grant, restart with a restart grant, and cell start ID with a cell-start grant" ;;
 esac

@@ -1,0 +1,6 @@
+- **H4 cut-over can be retried safely (w9964).** `fffctl migrate-h4`:
+  - The dry run now makes every check the apply makes. It picks a free cell port by itself, or names one.
+  - The split is tried on a copy before the portal stops.
+  - The portal stops only for the final pass of a two-pass incremental backup. The dry run can measure how long that pass takes (`--measure-minutes`).
+  - Any failure puts the hub back from a hard-link snapshot, starts the portal again and resumes the watchdog. A test forces a failure at every stage.
+  - A live apply still waits on lothsahn's and Ben's go.

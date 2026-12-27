@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { LOTHDESKTOP_CI_FIRST, WinCiFirst, type Lowered, type ProcFact, type WinCiFirstDeps, type WinProc } from './ciFirstWin.ts';
 import { BenchQuiet } from './benchQuiet.ts';
-import { formatThrottleLogLine, formatThrottleNote, sanitizeThrottleEvent, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
+import { formatThrottleLogLine, formatThrottleNote, sanitizeThrottleEvent, throttleProcs, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import { appendThrottleLog } from '../server/throttleLog.ts';
 import { readPortalLogs, type PortalLogsDeps } from '../server/portalLogs.ts';
 import { capNotesHook, pushCapNote } from '../server/workerCapNotes.ts';
@@ -125,7 +125,7 @@ test('w9269: BenchQuiet emits suspended and resumed events per session', async (
   assert.equal(events[1].session, 'ce167f8e');
   assert.equal(events[1].ticket, 't00002321');
   assert.equal(events[1].why, 'the turn ended');
-  assert.match(formatThrottleNote(events[1]), /bench quiet \(t00002321\) resumed 1 of your process\(es\) \(the turn ended\)/);
+  assert.match(formatThrottleNote(events[1]), /bench quiet \(t00002321\) resumed 1 of your process\(es\) after up to .* \(the turn ended\)/);
 });
 
 test('w9269: portal_logs process_throttle reads, filters and formats events; capNotesHook delivers inline note', async () => {
@@ -180,4 +180,24 @@ test('w9269: portal_logs process_throttle reads, filters and formats events; cap
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('w10355: a cut list names game servers first and says how many there were; a resume says how long it lasted', () => {
+  const all = [
+    ...Array.from({ length: 30 }, (_, i) => ({ pid: 100 + i, image: 'rustc.exe' })),
+    { pid: 7, image: 'ffu-bots.exe' },
+    { pid: 8, image: 'ffu-server.exe' },
+  ];
+  const cut = throttleProcs(all);
+  assert.equal(cut.procs.length, 12);
+  assert.deepEqual(cut.procs.slice(0, 2).map((p) => p.pid), [8, 7]);
+  assert.equal(cut.total, 32);
+  assert.equal(throttleProcs(all.slice(0, 3)).total, undefined);
+  const e = sanitizeThrottleEvent({ at: '2026-12-23T08:36:06.000Z', source: 'bench_quiet', action: 'resumed', session: 's', ...cut, ms: 279_000, ticket: 't1', why: 'the turn ended' })!;
+  const note = formatThrottleNote(e);
+  assert.match(note, /resumed 32 of your process\(es\) after up to 4 min 39 s \(the turn ended\): 8 ffu-server\.exe, 7 ffu-bots\.exe, .*\(\+24 more\)\. They did not run in that time/);
+  assert.match(formatThrottleLogLine('m', e), /resumed 32 proc\(s\) ticket=t1 after=279s \(the turn ended\).*\(\+20 more\)/);
+  const up = formatThrottleNote({ at: e.at, source: 'ci_first', action: 'raised', session: 's', procs: [{ pid: 8, image: 'ffu-server.exe' }], priority: 'Normal' });
+  assert.match(up, /raised 1 of your process\(es\) to Normal: 8 ffu-server\.exe\./);
+  assert.equal(sanitizeThrottleEvent({ ...e, total: 'x', ms: -1 })!.ms, undefined);
 });

@@ -24,7 +24,9 @@ export function TimersButton({ sessionId, label }: { sessionId: string; label?: 
   }, [sessionId]);
   useEffect(() => {
     void load();
-    const t = setInterval(() => void load(), 60_000);
+    const t = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') void load();
+    }, 60_000);
     return () => clearInterval(t);
   }, [load]);
   const active = data?.timers.filter((t) => t.state !== 'ended').length ?? 0;

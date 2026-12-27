@@ -33,8 +33,6 @@ export const PERSONAL_TOOLS: ReadonlySet<string> = new Set(toolsOf('personal'));
  * The orchestration worker's own belt (w597, docs/ops-worker.md): the portal's state, read-only, its own check-ins, and its
  * own timers (w1106: a poll is a timer, which survives deploys, restarts and its idle stop, never a background shell loop).
  */
-export const OPS_TOOLS: ReadonlySet<string> = new Set(toolsOf('ops'));
-
 /**
  * The dispatcher's destructive and administrative tools, which run only when a person asked. They run in a turn a
  * person started in the dispatcher's own chat, or for a request (work_id) its person filed or last changed in a turn of
@@ -42,6 +40,7 @@ export const OPS_TOOLS: ReadonlySet<string> = new Set(toolsOf('ops'));
  */
 export const USER_ASKED_TOOLS: ReadonlySet<string> = new Set([
   'delete_sandbox',
+  'rename_sandbox',
   'request_app_update',
   'set_app_config',
   'hold_machine',

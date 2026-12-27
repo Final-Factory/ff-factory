@@ -1,0 +1,1 @@
+- The disk clean-up now says in its log why it leaves a finished worker's folder: in use, a process that names it, changed recently, unreadable, unpushed work, a worker not judged finished, or a removal that failed. What it keeps inside the install folder is listed before folders it may never remove, which had pushed the rest off the list (w10985).

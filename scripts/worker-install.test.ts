@@ -19,7 +19,7 @@ import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, fromOf, tailnetNameOf, withAuthorizedKey, withStrictKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
 import { healKeep } from '../shared/machineStandard.ts';
-import { applyRustBuildJobs, rustBuildJobsFlag, healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyFfuCacheShare, ffuCacheShareFlag, applySweepModes, sweepModeFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyEditorFence, applyWorkerPrefFence, editorFenceFlag, workerPrefFenceFlag, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { applyRustBuildJobs, rustBuildJobsFlag, healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applyOwnTemp, ownTempFlag, applySandboxRootLock, sandboxRootLockFlag, applyFfuSlotsLock, ffuSlotsLockFlag, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyFfuCacheShare, ffuCacheShareFlag, applySweepModes, sweepModeFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyEditorFence, applyWorkerPrefFence, editorFenceFlag, workerPrefFenceFlag, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -1259,6 +1259,27 @@ test('worker install: play-only stays on the record, so an update clones nothing
   assert.equal(manifestFor(undefined, o, 'beast', 'F:\\ffw', '2026-10-24T00:00:00Z', 'win32').playOnly, undefined);
 });
 
+test('worker install: an update keeps the elevated Dev Drive Defender record (w9852)', () => {
+  const o = { portalUrl: 'https://p', service: 's', maxSandboxes: 1, repoUrl: 'https://github.com/x/y.git' };
+  const rec = { letter: 'F', paths: ['F:\\ffw'], devDrive: true, trusted: true, performanceMode: true, excluded: true, defenderAvailable: true, checkedAt: '2026-12-18T22:57:00Z' };
+  const prev = { ...manifestFor(undefined, o, 'beast', 'F:\\ffw', '2026-10-24T00:00:00Z', 'win32'), devDriveDefender: rec };
+  assert.deepEqual(manifestFor(prev, o, 'beast', 'F:\\ffw', '2026-12-19T04:40:00Z', 'win32').devDriveDefender, rec, 'kept by an update');
+  assert.equal(manifestFor(undefined, o, 'beast', 'F:\\ffw', '2026-10-24T00:00:00Z', 'win32').devDriveDefender, undefined);
+});
+
+test('worker install: an update carries every root.json key it does not decide, and still drops the ones it does (w9963)', () => {
+  const o = { portalUrl: 'https://p', service: 's', maxSandboxes: 2, repoUrl: 'https://github.com/x/y.git' };
+  const base = manifestFor(undefined, { ...o, firewallSuffix: '-t' }, 'lothdesktop', 'V:\\ffw', '2026-10-24T00:00:00Z', 'win32');
+  const prev = { ...base, portalKeyPending: { at: 'x', error: 'y' }, laterRecord: { kept: true } } as typeof base & { laterRecord: unknown };
+  const next = manifestFor(prev, o, 'lothdesktop', 'V:\\ffw', '2026-12-19T13:02:00Z', 'win32') as typeof prev;
+  assert.deepEqual(next.laterRecord, { kept: true }, 'a key the installer does not know survives the rewrite');
+  assert.equal(next.firewallSuffix, undefined, 'an owned key the update leaves out is still dropped');
+  assert.deepEqual(next.portalKeyPending, { at: 'x', error: 'y' });
+  assert.equal(next.slots, 2);
+  assert.equal(next.updatedAt, '2026-12-19T13:02:00Z');
+  assert.equal(next.installId, base.installId);
+});
+
 test('worker install: a portal whose project is no Unity game installs with no Unity editor, and its updates keep that (w57)', () => {
   // Lens Scout's join codes give maxUnity 0; without --no-unity the preflight still asks for at least one editor.
   assert.match(preflightProblems(GOOD, { ...OPTS, maxUnity: 0 }).join('\n'), /--max-unity must be a whole number from 1 to 8 \(got 0\)/);
@@ -1520,6 +1541,55 @@ test('w5616: worker update --slot-fence writes slotFence to daemon.json on every
   for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => slotFenceFlag(bad), /--slot-fence is off, warn or on/);
 });
 
+test('w11505: worker update --own-temp writes ownTemp to daemon.json on every OS; unset carries it; anything but off, warn or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-ot-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { ownTemp?: 'off' | 'warn' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  assert.equal('ownTemp' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: off)');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { ownTemp: m }, p).ownTemp, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, ownTemp: 'warn' };
+  assert.equal(written(had, {}).ownTemp, 'warn', 'unset carries it');
+  assert.equal(written(had, { ownTemp: 'off' }).ownTemp, 'off', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applyOwnTemp(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyOwnTemp(cfg, 'warn'), { a: 1, ownTemp: 'warn' });
+  assert.equal(ownTempFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'on']) assert.equal(ownTempFlag(m), m);
+  for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => ownTempFlag(bad), /--own-temp is off, warn or on/);
+});
+
+test('w11589: worker update --sandbox-root-lock writes sandboxRootLock to daemon.json; unset carries it; anything but off, warn or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-srl-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { sandboxRootLock?: 'off' | 'warn' | 'on' }) => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, 'win32'), l, 'beast', undefined);
+  assert.equal('sandboxRootLock' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: warn)');
+  for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { sandboxRootLock: m }).sandboxRootLock, m);
+  const had = { ...BEAST_CONFIG, sandboxRootLock: 'on' };
+  assert.equal(written(had, {}).sandboxRootLock, 'on', 'unset carries it');
+  assert.equal(written(had, { sandboxRootLock: 'off' }).sandboxRootLock, 'off', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applySandboxRootLock(cfg, undefined), cfg, 'unset: the very config');
+  assert.equal(sandboxRootLockFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'on']) assert.equal(sandboxRootLockFlag(m), m);
+  for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => sandboxRootLockFlag(bad), /--sandbox-root-lock is off, warn or on/);
+});
+
+test('w11592: worker update --ffu-slots-lock writes ffuSlotsLock to daemon.json; unset carries it; anything but off, warn or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-fsl-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { ffuSlotsLock?: 'off' | 'warn' | 'on' }) => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, 'win32'), l, 'beast', undefined);
+  assert.equal('ffuSlotsLock' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: warn)');
+  for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { ffuSlotsLock: m }).ffuSlotsLock, m);
+  const had = { ...BEAST_CONFIG, ffuSlotsLock: 'on' };
+  assert.equal(written(had, {}).ffuSlotsLock, 'on', 'unset carries it');
+  assert.equal(written(had, { ffuSlotsLock: 'off' }).ffuSlotsLock, 'off', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applyFfuSlotsLock(cfg, undefined), cfg, 'unset: the very config');
+  assert.equal(ffuSlotsLockFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'on']) assert.equal(ffuSlotsLockFlag(m), m);
+  for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => ffuSlotsLockFlag(bad), /--ffu-slots-lock is off, warn or on/);
+});
+
 test('w5616: worker update --slot-claude-home writes slotClaudeHome to daemon.json on every OS; unset carries it; anything but off, warn or on is refused', () => {
   const root = path.join(os.tmpdir(), `ffw-update-sch-${process.pid}`);
   const l = layoutOf(root);
@@ -1567,29 +1637,30 @@ test('review w9084 L5: install.sh and install.ps1 take the same --ffu-slot-lease
   }
 });
 
-test('w8814: worker update --ffu-cache-share writes ffuCacheShare to daemon.json on every OS; unset carries it; anything but off or on is refused', () => {
+test('w8814/w9593: worker update --ffu-cache-share writes ffuCacheShare to daemon.json on every OS; unset carries it; anything but off, cargo or on is refused', () => {
   const root = path.join(os.tmpdir(), `ffw-update-fcs-${process.pid}`);
   const l = layoutOf(root);
-  const written = (config: Record<string, unknown>, f: { ffuCacheShare?: 'off' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  const written = (config: Record<string, unknown>, f: { ffuCacheShare?: 'off' | 'cargo' | 'on' }, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
   assert.equal('ffuCacheShare' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: off)');
-  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'on'] as const) assert.equal(written(BEAST_CONFIG, { ffuCacheShare: m }, p).ffuCacheShare, m, `${p} ${m}`);
-  const had = { ...BEAST_CONFIG, ffuCacheShare: 'on' };
-  assert.equal(written(had, {}).ffuCacheShare, 'on', 'unset carries it');
+  for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'cargo', 'on'] as const) assert.equal(written(BEAST_CONFIG, { ffuCacheShare: m }, p).ffuCacheShare, m, `${p} ${m}`);
+  const had = { ...BEAST_CONFIG, ffuCacheShare: 'cargo' };
+  assert.equal(written(had, {}).ffuCacheShare, 'cargo', 'unset carries it');
   assert.equal(written(had, { ffuCacheShare: 'off' }).ffuCacheShare, 'off', 'the way back replaces it');
   const cfg = { a: 1 };
   assert.equal(applyFfuCacheShare(cfg, undefined), cfg, 'unset: the very config');
+  assert.deepEqual(applyFfuCacheShare(cfg, 'cargo'), { a: 1, ffuCacheShare: 'cargo' });
   assert.deepEqual(applyFfuCacheShare(cfg, 'on'), { a: 1, ffuCacheShare: 'on' });
   assert.equal(ffuCacheShareFlag(undefined), undefined);
-  for (const m of ['off', 'on']) assert.equal(ffuCacheShareFlag(m), m);
-  for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuCacheShareFlag(bad), /--ffu-cache-share is off or on/);
+  for (const m of ['off', 'cargo', 'on']) assert.equal(ffuCacheShareFlag(m), m);
+  for (const bad of ['yes', 'ON', 'warn', '']) assert.throws(() => ffuCacheShareFlag(bad), /--ffu-cache-share is off, cargo or on/);
 });
 
-test('w8623: worker update --ffu-take-sweep, --ffu-first-sweep, --dead-slot-cache and --ffu-take-admission write their daemon.json Mode key on every OS; unset carries it; anything but off, warn or on is refused', () => {
+test('w8623, w11366: worker update --ffu-take-sweep, --ffu-first-sweep, --dead-slot-cache, --ffu-take-admission, --runner-target-cap, --small-leavings and --player-cache write their daemon.json Mode key on every OS; unset carries it; anything but off, warn or on is refused', () => {
   const root = path.join(os.tmpdir(), `ffw-update-sweep-${process.pid}`);
   const l = layoutOf(root);
-  type Sweep = { ffuTakeSweep?: 'off' | 'warn' | 'on'; ffuFirstSweep?: 'off' | 'warn' | 'on'; deadSlotCache?: 'off' | 'warn' | 'on'; ffuTakeAdmission?: 'off' | 'warn' | 'on'; runnerTargetCap?: 'off' | 'warn' | 'on' };
+  type Sweep = { ffuTakeSweep?: 'off' | 'warn' | 'on'; ffuFirstSweep?: 'off' | 'warn' | 'on'; deadSlotCache?: 'off' | 'warn' | 'on'; ffuTakeAdmission?: 'off' | 'warn' | 'on'; runnerTargetCap?: 'off' | 'warn' | 'on'; smallLeavings?: 'off' | 'warn' | 'on'; playerCache?: 'off' | 'warn' | 'on' };
   const written = (config: Record<string, unknown>, f: Sweep, platform: NodeJS.Platform = 'win32') => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
-  const keys = [['ffuTakeSweep', 'ffuTakeSweepMode', 'ffu-take-sweep'], ['ffuFirstSweep', 'ffuFirstSweepMode', 'ffu-first-sweep'], ['deadSlotCache', 'deadSlotCacheMode', 'dead-slot-cache'], ['ffuTakeAdmission', 'ffuTakeAdmissionMode', 'ffu-take-admission'], ['runnerTargetCap', 'runnerTargetMode', 'runner-target-cap']] as const;
+  const keys = [['ffuTakeSweep', 'ffuTakeSweepMode', 'ffu-take-sweep'], ['ffuFirstSweep', 'ffuFirstSweepMode', 'ffu-first-sweep'], ['deadSlotCache', 'deadSlotCacheMode', 'dead-slot-cache'], ['ffuTakeAdmission', 'ffuTakeAdmissionMode', 'ffu-take-admission'], ['runnerTargetCap', 'runnerTargetMode', 'runner-target-cap'], ['smallLeavings', 'smallLeavingsMode', 'small-leavings'], ['playerCache', 'playerCacheMode', 'player-cache']] as const;
   for (const [flag, key, opt] of keys) {
     assert.equal(key in written(BEAST_CONFIG, {}), false, `${key}: no key unless asked (absent: the daemon's warn)`);
     for (const p of ['win32', 'linux', 'darwin'] as const) for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { [flag]: m }, p)[key], m, `${p} ${key} ${m}`);
@@ -1603,7 +1674,7 @@ test('w8623: worker update --ffu-take-sweep, --ffu-first-sweep, --dead-slot-cach
   }
   const cfg = { a: 1 };
   assert.deepEqual(applySweepModes(cfg, {}), cfg, 'unset: the same content');
-  assert.deepEqual(applySweepModes(cfg, { ffuTakeSweep: 'on', ffuFirstSweep: 'warn', deadSlotCache: 'off', ffuTakeAdmission: 'on', runnerTargetCap: 'warn' }), { a: 1, ffuTakeSweepMode: 'on', ffuFirstSweepMode: 'warn', deadSlotCacheMode: 'off', ffuTakeAdmissionMode: 'on', runnerTargetMode: 'warn' });
+  assert.deepEqual(applySweepModes(cfg, { ffuTakeSweep: 'on', ffuFirstSweep: 'warn', deadSlotCache: 'off', ffuTakeAdmission: 'on', runnerTargetCap: 'warn', smallLeavings: 'on', playerCache: 'on' }), { a: 1, ffuTakeSweepMode: 'on', ffuFirstSweepMode: 'warn', deadSlotCacheMode: 'off', ffuTakeAdmissionMode: 'on', runnerTargetMode: 'warn', smallLeavingsMode: 'on', playerCacheMode: 'on' });
 });
 
 test('w6913: worker update --helper-heal writes helperHeal to daemon.json on every OS; unset carries it; anything but off, warn or on is refused', () => {

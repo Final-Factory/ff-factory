@@ -28,7 +28,8 @@ export function busySlotsOf(held: StalePlan['held'], root: string | undefined): 
   const base = path.resolve(root, 'ffu-sandboxes').toLowerCase();
   const out = new Set<string>();
   for (const h of held) {
-    if (!h.why.startsWith(KEPT) || !BUSY.test(h.why)) continue;
+    // w10356: the plan joins its nested targets' own reasons behind the slot's; they say nothing about the slot.
+    if (!h.why.startsWith(KEPT) || !BUSY.test(h.why.split("; an ffu slot's nested cargo target ")[0]!)) continue;
     const p = path.resolve(h.path);
     if (path.basename(p).toLowerCase() !== 'target') continue;
     const slot = path.dirname(p);
@@ -37,6 +38,9 @@ export function busySlotsOf(held: StalePlan['held'], root: string | undefined): 
   }
   return [...out];
 }
+
+/** The same entries kept for the same reason are said this often. */
+export const KEPT_SAID_MS = 15 * 60_000;
 
 export interface FfuBusyRetryDeps {
   /** The install folder (root.json's root); without one nothing is watched. */
@@ -51,6 +55,8 @@ export interface FfuBusyRetryDeps {
   size: (items: CleanupItem[]) => Promise<{ path: string; bytes: number; rule: string; why: string }[]>;
   /** A clean-up pass is running: the tick waits for the next one (the pass judges the same slots itself). */
   passRunning: () => boolean;
+  /** w10337: a timed run is on and the drive has room for it (as for a pass): nothing is planned or removed beside it. */
+  held?: () => Promise<boolean>;
   log: (line: string) => void;
   /** One entry for cleanup-log.jsonl and the portal's copy (portal_logs cleanup). */
   record: (entry: Record<string, unknown>) => void;
@@ -61,6 +67,8 @@ export class FfuBusyRetry {
   /** slot id -> watched until (ms). */
   private watch = new Map<string, number>();
   private ticking = false;
+  /** What the last re-check kept when it removed nothing. */
+  private lastKept = { what: '', at: 0 };
   private d: FfuBusyRetryDeps;
   constructor(d: FfuBusyRetryDeps) {
     this.d = d;
@@ -81,6 +89,20 @@ export class FfuBusyRetry {
     if (s.mode === 'off') return;
     const until = this.now() + Math.max(1, s.everyMinutes) * 60_000;
     for (const id of busySlotsOf(plan?.held, this.d.root())) this.watch.set(id, until);
+  }
+
+  /** w10337: slots that built over the cap on a full drive (machine/slotGrowthStop.ts), tried now, not at the next retry. */
+  async tryNow(slots: string[]) {
+    const s = this.d.settings();
+    if (s.mode !== 'on' || s.staleMode !== 'on') return undefined; // warn-only would say the same line every 30 s
+    const until = this.now() + Math.max(1, s.everyMinutes) * 60_000;
+    for (const id of slots) if (!this.watch.has(id)) this.watch.set(id, until);
+    return this.tick();
+  }
+
+  /** A re-check is running now (machine/ffuFloorRetry.ts waits for it). */
+  get busy() {
+    return this.ticking;
   }
 
   private lastTick = 0;
@@ -106,6 +128,7 @@ export class FfuBusyRetry {
     if (!root) return undefined;
     this.ticking = true;
     try {
+      if (await this.d.held?.()) return undefined;
       const slots = this.watched();
       const plan = await this.d.plan(slots);
       const stillBusy = new Set(busySlotsOf(plan.held, root));
@@ -132,10 +155,17 @@ export class FfuBusyRetry {
       }
       // w6304 point 4: the plan can take minutes, and an hourly pass may have started meanwhile. It judges the same slots
       // itself (and notes them again), so nothing is removed beside it: the slots stay watched for the next tick.
-      if (this.d.passRunning()) return { slots, planned: items.length, removed: 0, deferred: true };
+      // So may a timed run have (w10337).
+      if (this.d.passRunning() || (await this.d.held?.())) return { slots, planned: items.length, removed: 0, deferred: true };
       const run = await this.d.remove(items);
       // Removed and no longer kept: done. Still kept (written within the settle time, say): watched until the next pass.
-      for (const id of acted) if (!stillBusy.has(id)) this.watch.delete(id);
+      for (const id of acted) if (!stillBusy.has(id) && !run.failed.some((f) => slotOf(f.path) === id)) this.watch.delete(id);
+      // Tried every 30 s (tryNow), the same entries kept for the same reason say nothing new: once per KEPT_SAID_MS. Numbers differ
+      // from try to try (pids, minutes, entries).
+      const what = run.removed.length ? '' : run.failed.map((f) => `${f.path}: ${f.why.replace(/\d+/g, '#')}`).sort().join('\n');
+      const again = what !== '' && what === this.lastKept.what && now - this.lastKept.at < KEPT_SAID_MS;
+      if (!again) this.lastKept = { what, at: now };
+      if (again) return { slots, planned: items.length, removed: 0 };
       this.d.log(`clean-up: ffu busy re-check (w6290): ${run.removed.length} removed (${(run.bytes / 1024 ** 3).toFixed(1)} GB) in ${[...acted].join(', ')}${run.failed.length ? `, ${run.failed.length} kept: ${run.failed.slice(0, 4).map((f) => `${f.path} (${f.why.slice(0, 160)})`).join('; ')}` : ''}`);
       if (run.removed.length || run.failed.length) this.d.record({ at, trigger: 'ffu-busy-retry', ffuBusyRetry: 'on', removed: run.removed.length, freedBytes: run.bytes, removedAll: run.removed, failed: run.failed.length, failedAll: run.failed });
       return { slots, planned: items.length, removed: run.removed.length };

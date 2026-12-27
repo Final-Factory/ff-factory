@@ -1,13 +1,16 @@
 import { useEffect, useState } from 'react';
+import { agentsLine } from '../../../shared/fleet';
 import { benchGlance } from '../../../shared/benchGlance';
 import { playGlance } from '../../../shared/personPlay';
+import { heavyWorkLine } from '../../../shared/workSettings';
 import { runnerHoldText } from '../../../shared/runnerHold';
+import { projectLinkText } from '../../../shared/projectLink';
 import { machineKind, type AppState, type Machine } from '../../../shared/types';
 import { api, type JoinAnswer } from '../api';
 import { attempt, sessionsByIds, toast, upsertMachine } from '../store';
 import { displayName, fmtRelative, isUnused, machineGlance, machineLabel, machineTone, navigate, useNow } from '../util';
 import { BenchStopButtons } from './BenchStop';
-import { ComputerPlaces } from './Fleet';
+import { ComputerPlaces, fleetFor } from './Fleet';
 import { NewSandboxModal } from './Modals';
 import { FfuSlotsSection } from './FfuSlots';
 import { GitFacts } from './Git';
@@ -18,12 +21,6 @@ import { PAUSED_STATE } from '../../../shared/availability.ts';
 import { selfRebootChip, selfRebootEligibility } from '../../../shared/selfReboot.ts';
 
 const midTurn = (status: string) => status === 'running' || status === 'starting' || status === 'waiting_permission';
-
-/**
- * A machine's agent cap, as server/machines.ts agentCap counts it (w536): its sandboxes' and its standing agents
- * mid-turn together, max_sandbox_agents or every sandbox full; 2 standing agents on a machine without sandboxes.
- */
-const agentCap = (m: Machine) => (m.sandboxRoot ? (m.maxSandboxAgents ?? (m.maxSandboxes ?? 3) * (m.maxAgentsPerSandbox ?? 2)) : 2);
 
 /**
  * One of the user's Macs or Windows PCs (docs/machines.md): its daemon's state, its clone and its sandboxes. Its
@@ -39,8 +36,6 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
   const [confirmRestart, setConfirmRestart] = useState(false);
   // A redeploy or daemon restart stops every agent there, its sandboxes' too.
   const live = here.filter((s) => s.kind !== 'standing' && midTurn(s.status)).length;
-  // What its agent cap counts: sandbox and standing agents mid-turn.
-  const running = here.filter((s) => midTurn(s.status)).length;
   const g = m.git;
 
   const redeploy = async () => {
@@ -60,6 +55,9 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
   const purpose = isUnused(m.purpose) ? undefined : displayName(m);
   // An offline computer's page says since when: "Offline" alone over an empty page was a dead end (a fresh critic).
   const seen = m.online ? undefined : m.lastSeen ? `last seen ${fmtRelative(m.lastSeen, now)}` : 'never connected';
+  // w11545: in a project's own portal, a computer the main portal has not connected to it says so, not only "Offline".
+  const linkWhy = m.online ? undefined : projectLinkText(m.projectLink);
+  const computer = fleetFor(app).find((c) => (c.machine ?? c.daemon)?.id === m.id);
   const [details, setDetails] = useDetailsOpen('machine');
   // A person playing Final Factory there (w1894), as its daemon's last stats said.
   const play = m.online ? app.machineStats?.[m.id]?.personPlay : undefined;
@@ -100,6 +98,17 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
         </div>
       )}
       {m.status === 'error' && <div className="banner banner-error">{m.statusDetail ?? 'Error'}</div>}
+      {linkWhy && (
+        <div className="banner banner-warn" data-testid="machine-project-link">
+          {name} is {linkWhy}.
+        </div>
+      )}
+      {/* w11267: machine_settings noNewHeavyWork */}
+      {heavyWorkLine(m, now) && (
+        <div className="banner" data-testid="machine-no-heavy">
+          {heavyWorkLine(m, now)}
+        </div>
+      )}
       {/* w5555: its daemon holds every sandbox worker so none starts unfenced; placement sends work elsewhere. */}
       {m.fence?.state === 'failed' && (
         <div className="banner banner-error">
@@ -170,7 +179,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
           <div className="unity-bar">
             <Chip tone={machineTone(m)}>{machineLabel(m)}</Chip>
             <span className="dim small ellipsis">
-              {m.online ? `${running}/${agentCap(m)} agents running` : seen}
+              {m.online ? ((computer && agentsLine(computer)) ?? `${live + here.filter((s) => s.kind === 'standing' && midTurn(s.status)).length} agents running`) : seen}
               {m.statusDetail && m.status === 'ready' ? ` · ${m.statusDetail}` : ''}
             </span>
           </div>
@@ -199,6 +208,7 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
               <BenchStopButtons machineId={m.id} bench={app.machineStats?.[m.id]?.bench} />
             </div>
           )}
+          {m.sshPending && <SshKeyChange m={m} owner={app.me?.role === 'owner'} />}
           {/* A person playing Final Factory there (w1894): no new work, the agents' editors closed, players quit, builds at idle priority. */}
           {play && (
             <div className="unity-bar" data-testid="machine-play">
@@ -213,8 +223,8 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
           {m.runnerHold && runnerHoldText(m.runnerHold) && (
             <div className="unity-bar" data-testid="machine-runner-hold">
               <Chip tone="amber">{m.runnerHold.busy.length ? 'CI draining' : 'CI stopped'}</Chip>
-              <span className="dim small ellipsis" title={`held: ${m.runnerHold.why}`}>
-                {runnerHoldText(m.runnerHold)}: they start again when the hold lifts
+              <span className="dim small ellipsis" title={`${m.runnerHold.pause ? 'paused' : 'held'}: ${m.runnerHold.why}`}>
+                {runnerHoldText(m.runnerHold)}: they start again when {m.runnerHold.pause ? 'it is unpaused' : 'the hold lifts'}
               </span>
             </div>
           )}
@@ -304,6 +314,65 @@ export function MachinePanel({ app, machine: m, onClose }: { app: AppState; mach
         />
       )}
     </section>
+  );
+}
+
+/** w10946: its ssh host key is not the pinned one: an owner compares the fingerprint on that computer, then confirms or rejects it. */
+function SshKeyChange({ m, owner }: { m: Machine; owner: boolean }) {
+  // The change as it was when the dialog opened: a newer key does not slip in under the owner's click (the server checks its id).
+  const now = useNow();
+  const [shown, setShown] = useState<NonNullable<Machine['sshPending']>>();
+  const [busy, setBusy] = useState(false);
+  const decide = async (verdict: 'confirm' | 'reject') => {
+    if (!shown || busy) return;
+    setBusy(true);
+    const r = await attempt(api.decideSshKey(m.id, shown.id, verdict));
+    setBusy(false);
+    setShown(undefined);
+    if (r) {
+      upsertMachine(r);
+      toast(verdict === 'confirm' ? 'New ssh key confirmed' : 'New ssh key rejected; the old one stays');
+    }
+  };
+  const keys = (list: string[]) => list.map((k) => <div key={k} className="mono small" style={{ overflowWrap: 'anywhere' }}>{k}</div>);
+  return (
+    <div className="unity-bar" data-testid="machine-ssh-key">
+      <Chip tone="amber">ssh key changed</Chip>
+      <span className="dim small">{owner ? 'The old key stays in use until you decide.' : 'The old key stays in use until an owner decides.'}</span>
+      {owner && (
+        <button className="btn btn-sm" onClick={() => setShown(m.sshPending)}>
+          Review
+        </button>
+      )}
+      {shown && (
+        <Modal
+          title={`Is this ${m.name ?? m.id}'s new ssh key?`}
+          onClose={() => setShown(undefined)}
+          footer={
+            <>
+              <button className="btn btn-ghost" disabled={busy} onClick={() => decide('reject')}>
+                Reject
+              </button>
+              <button className="btn btn-primary" disabled={busy} onClick={() => decide('confirm')}>
+                Confirm new key
+              </button>
+            </>
+          }
+        >
+          <p>
+            It registered as <span className="mono">{shown.user}@{shown.host}</span> from {shown.from}, {fmtRelative(shown.at, now)}. This is expected after its system or ssh server was
+            installed again. Otherwise reject it.
+          </p>
+          <p>New key:</p>
+          {keys(shown.fingerprints)}
+          <p>Key in use now:</p>
+          {keys(shown.pinned)}
+          <p className="dim">
+            To compare, run <span className="mono">ssh-keyscan 127.0.0.1 | ssh-keygen -lf -</span> on that computer: the SHA256 values must match the new key.
+          </p>
+        </Modal>
+      )}
+    </div>
   );
 }
 

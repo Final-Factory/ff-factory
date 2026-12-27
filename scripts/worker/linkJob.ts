@@ -31,7 +31,7 @@ import { macControlScript } from '../../server/machineDeploy.ts';
 import { codeState, daemonLogWatch, putOldCodeBack, restartDaemon, script, shell } from './codeHeal.ts';
 import { UpdateLockRefused, takeUpdateLock, updateLockModeOf } from './updateLock.ts';
 import * as win from '../../server/machineDeployWin.ts';
-import { jobSection, settingsOfLog } from '../../server/updateLog.ts';
+import { jobSection, settingsOfLog, trimLog } from '../../server/updateLog.ts';
 import { SLEEP_DEFER_MS, asleepBeforeStart, awakeClock, powerState } from './sleepAware.ts';
 import { readJson, scrub, updateFiles, writeJson, type UpdateJob } from '../../machine/selfUpdate.ts';
 import { sameCommit, withStandardPaths, type UpdateFlags, type WhoAmI } from './worker.ts';
@@ -301,7 +301,7 @@ export function jobLog(file: string, id: string): Pick<LinkUpdateReport, 'log' |
     // no log: no settings either
   }
   const settings = settingsOfLog(section);
-  return { log: section.slice(-12_000), ...(settings ? { settings } : {}) };
+  return { log: trimLog(section), ...(settings ? { settings } : {}) };
 }
 
 // ---------------------------------------------------------------- the real job
@@ -332,6 +332,7 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.hostRestage === 'warn' || f.hostRestage === 'on' ? { hostRestage: f.hostRestage } : {}),
     ...(f.longRuns === 'off' || f.longRuns === 'warn' || f.longRuns === 'on' ? { longRuns: f.longRuns } : {}),
     ...(f.runnerEnvHeal === 'off' || f.runnerEnvHeal === 'warn' || f.runnerEnvHeal === 'enforce' ? { runnerEnvHeal: f.runnerEnvHeal } : {}),
+    ...(f.runnerListenerHeal === 'off' || f.runnerListenerHeal === 'warn' || f.runnerListenerHeal === 'enforce' ? { runnerListenerHeal: f.runnerListenerHeal } : {}),
     ...(f.workerSsh === 'off' || f.workerSsh === 'refuse' ? { workerSsh: f.workerSsh } : {}),
     ...(f.runnerPlace === 'warn' || f.runnerPlace === 'move' || f.runnerPlace === 'off' ? { runnerPlace: f.runnerPlace } : {}),
     // on and off only, off being the setting false (daemon.json's key is a boolean): anything else from the wire is dropped.
@@ -345,9 +346,12 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.readLog === 'off' || f.readLog === 'warn' ? { readLog: f.readLog } : {}),
     ...(f.editorGitPackages === 'off' || f.editorGitPackages === 'warn' || f.editorGitPackages === 'on' ? { editorGitPackages: f.editorGitPackages } : {}),
     ...(f.slotFence === 'off' || f.slotFence === 'warn' || f.slotFence === 'on' ? { slotFence: f.slotFence } : {}),
+    ...(f.ownTemp === 'off' || f.ownTemp === 'warn' || f.ownTemp === 'on' ? { ownTemp: f.ownTemp } : {}),
+    ...(f.sandboxRootLock === 'off' || f.sandboxRootLock === 'warn' || f.sandboxRootLock === 'on' ? { sandboxRootLock: f.sandboxRootLock } : {}),
+    ...(f.ffuSlotsLock === 'off' || f.ffuSlotsLock === 'warn' || f.ffuSlotsLock === 'on' ? { ffuSlotsLock: f.ffuSlotsLock } : {}),
     ...(f.slotClaudeHome === 'off' || f.slotClaudeHome === 'warn' || f.slotClaudeHome === 'on' ? { slotClaudeHome: f.slotClaudeHome } : {}),
     ...(f.ffuSlotLease === 'off' || f.ffuSlotLease === 'on' || f.ffuSlotLease === 'start' ? { ffuSlotLease: f.ffuSlotLease } : {}),
-    ...(f.ffuCacheShare === 'off' || f.ffuCacheShare === 'on' ? { ffuCacheShare: f.ffuCacheShare } : {}),
+    ...(f.ffuCacheShare === 'off' || f.ffuCacheShare === 'cargo' || f.ffuCacheShare === 'on' ? { ffuCacheShare: f.ffuCacheShare } : {}),
     // w5768: a whole number 0..256 only (0 clears the key): anything else from the wire is dropped, not guessed at.
     ...(typeof f.rustBuildJobs === 'number' && Number.isInteger(f.rustBuildJobs) && f.rustBuildJobs >= 0 && f.rustBuildJobs <= 256 ? { rustBuildJobs: f.rustBuildJobs } : {}),
     ...(f.ffuTakeSweep === 'off' || f.ffuTakeSweep === 'warn' || f.ffuTakeSweep === 'on' ? { ffuTakeSweep: f.ffuTakeSweep } : {}),
@@ -355,6 +359,8 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.deadSlotCache === 'off' || f.deadSlotCache === 'warn' || f.deadSlotCache === 'on' ? { deadSlotCache: f.deadSlotCache } : {}),
     ...(f.ffuTakeAdmission === 'off' || f.ffuTakeAdmission === 'warn' || f.ffuTakeAdmission === 'on' ? { ffuTakeAdmission: f.ffuTakeAdmission } : {}),
     ...(f.runnerTargetCap === 'off' || f.runnerTargetCap === 'warn' || f.runnerTargetCap === 'on' ? { runnerTargetCap: f.runnerTargetCap } : {}),
+    ...(f.smallLeavings === 'off' || f.smallLeavings === 'warn' || f.smallLeavings === 'on' ? { smallLeavings: f.smallLeavings } : {}),
+    ...(f.playerCache === 'off' || f.playerCache === 'warn' || f.playerCache === 'on' ? { playerCache: f.playerCache } : {}),
     ...(f.helperHeal === 'off' || f.helperHeal === 'warn' || f.helperHeal === 'on' ? { helperHeal: f.helperHeal } : {}),
     ...(f.machineConfig === 'warn' || f.machineConfig === 'enforce' ? { machineConfig: f.machineConfig } : {}),
     ...(f.machineConfigWriters === 'warn' || f.machineConfigWriters === 'enforce' ? { machineConfigWriters: f.machineConfigWriters } : {}),

@@ -337,6 +337,8 @@ test('unity slots: a crashed holder (process gone) or a silent one (no heartbeat
   })();
   assert.ok(fs.existsSync(grantFile(dir, crash.id!)));
   dead.add(4242);
+  // Twice, as below: the first may join a look under way that found the holder alive (w11596).
+  await slots.tick();
   await slots.tick();
   assert.equal(fs.existsSync(reqFile(dir, crash.id!)), false);
   assert.equal(fs.existsSync(grantFile(dir, crash.id!)), false);
@@ -848,4 +850,34 @@ test('w6414: a grant hook that throws or would refuse changes nothing: the grant
     if (hook === 'throws') assert.ok(logs.some((l) => /the grant hook failed, ignored: commit check broke/.test(l)));
     slots.close();
   }
+});
+
+test('w11317: run --detach + wait completes cleanly (real processes)', { timeout: 30_000 }, async (t) => {
+  const dir = tmpDir('ff-slots-w11317-', t);
+  const own = path.join(dir, 'temp', 'ffa-11317000');
+  fs.mkdirSync(own, { recursive: true });
+  const env = jobsEnv(own);
+  const log = path.join(dir, 'run.log');
+  let id = '';
+  const origOut = process.stdout.write.bind(process.stdout);
+  const origErr = process.stderr.write.bind(process.stderr);
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    id += String(chunk);
+    return true;
+  }) as typeof process.stdout.write;
+  process.stderr.write = (() => true) as typeof process.stderr.write;
+  try {
+    assert.equal(
+      await unitySlotMain(['run', '--detach', '--log', log, '--dir', dir, '--', process.execPath, '-e', 'console.log("w11317-ok"); process.exit(7)'], env),
+      0,
+    );
+  } finally {
+    process.stdout.write = origOut;
+    process.stderr.write = origErr;
+  }
+  id = id.trim();
+  assert.match(id, JOB_ID);
+  const waitCode = await unitySlotMain(['wait', id, '--dir', dir], env);
+  assert.equal(waitCode, 7);
+  assert.match(fs.readFileSync(log, 'utf8'), /w11317-ok/);
 });

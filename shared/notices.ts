@@ -187,7 +187,9 @@ export function parseNotice(text: string): Notice {
     // w1944 added "and fitting it"; w2049 "then started work that runs only on the computers it names".
     const queued = /Queued(?: for capacity)?(?: and fitting it)?(?:, by priority(?:, then started work that runs only on the computers it names)?, then oldest)?: ([\s\S]*?)\. (?:Queued with no room|Start what fits)/.exec(rest)?.[1];
     // One per request id: an item's own parentheses hold "; needs m5" too (w2049).
-    const n = queued ? (queued.match(/(?:^|; )w\d+ "/g)?.length ?? queued.split('; ').length) : 0;
+    // Past the first 20 the ping lists ids only, with their count (w10887).
+    const more = Number(/; and (\d+) more that fit, in the same order/.exec(queued ?? '')?.[1] ?? 0);
+    const n = queued ? (queued.match(/(?:^|; )w\d+ "/g)?.length ?? queued.split('; ').length) + more : 0;
     return { kind: 'ledger', summary: `Capacity may have freed${n ? `; ${n} queued` : ''}`, attention: false, body: rest.trim() };
   }
 

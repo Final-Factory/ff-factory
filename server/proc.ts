@@ -2,8 +2,11 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { gitFence, isGit, REFUSED_EXIT, refusedStderr } from './safeGit.ts';
+import { type Fenced, gitFence, gitStart, isGit, launchedProgram, REFUSED_EXIT, refusedStderr, workersReach } from './safeGit.ts';
+import { startProgram } from './pipedChild.ts';
+import { limitDownload } from './gitLimits.ts';
 import { execFileOffThread } from './spawnThread.ts';
+import { daemonGitOwner, DAEMON_GIT_ENV } from './gitTree.ts';
 import { hasTrickName, presentAt } from './fsLink.ts';
 
 export const isWindows = process.platform === 'win32';
@@ -31,15 +34,20 @@ export interface RunOptions {
 
 export async function run(cmd: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
   // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
-  const f: { args: string[]; env: NodeJS.ProcessEnv; refused?: string } = isGit(cmd) ? await gitFence(args, { cwd: opts.cwd, env: opts.env }) : { args, env: opts.env ?? process.env };
+  const f: Pick<Fenced, 'args' | 'env' | 'refused' | 'launch'> = isGit(cmd) ? await gitFence(args, { cwd: opts.cwd, env: opts.env }) : { args, env: opts.env ?? process.env };
   // w6834: a refused call is answered as git's fatal error, the reason its whole stderr, and git never starts.
   if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
+  // w11147: git started here is marked as the daemon's, so that what its timeout leaves can be told (server/gitTree.ts).
+  const mark = isGit(cmd) ? daemonGitOwner() : undefined;
+  const env = mark ? { ...f.env, [DAEMON_GIT_ENV]: mark } : f.env;
+  const start = isGit(cmd) ? gitStart(f, limitDownload(f.args), cmd) : { cmd, args: f.args };
   return new Promise((resolve) => {
-    // w6077: the daemon starts programs from its spawn thread (server/spawnThread.ts); elsewhere this is execFile itself.
+    // w6077, w10867: the daemon starts programs from its spawn thread, the portal on Linux from its helper process
+    // (server/spawnThread.ts); elsewhere this is execFile itself.
     execFileOffThread(
-      cmd,
-      f.args,
-      { cwd: opts.cwd, timeout: opts.timeoutMs ?? 0, maxBuffer: 64 * 1024 * 1024, env: f.env, windowsHide: true, signal: opts.signal, ...(opts.probe ? { probe: opts.probe } : {}) },
+      start.cmd,
+      start.args,
+      { cwd: opts.cwd, timeout: opts.timeoutMs ?? 0, maxBuffer: 64 * 1024 * 1024, env, windowsHide: true, signal: opts.signal, ...(opts.probe ? { probe: opts.probe } : {}) },
       (err, stdout, stderr) => {
         // err.code is the exit status for a program that ran, or a string like ENOENT when it could not start.
         const raw = (err as { code?: unknown } | null)?.code;
@@ -71,26 +79,6 @@ export function isAlive(pid: number): boolean {
 }
 
 /** The full command line of a process, or undefined if it is gone. Used to prove a pid is ours before killing it. */
-/**
- * When a process started, as an opaque string that is stable for the life of the process, or
- * undefined if it is gone or the OS will not say. A pid whose start time differs from the one
- * recorded at launch has been reused by another program.
- */
-export async function processStartTime(pid: number): Promise<string | undefined> {
-  if (isWindows) {
-    const r = await run('powershell.exe', [
-      '-NoProfile',
-      '-Command',
-      `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).StartTime.ToUniversalTime().ToString('o')`,
-    ]);
-    const s = r.stdout.trim();
-    return r.code === 0 && s ? s : undefined;
-  }
-  const r = await run('ps', ['-o', 'lstart=', '-p', String(pid)], { env: { ...process.env, LC_ALL: 'C' } });
-  const s = r.stdout.trim();
-  return r.code === 0 && s ? s : undefined;
-}
-
 /** Drop a process to below-normal CPU priority so it cannot starve the live game on this machine. Best effort. */
 export function lowerPriority(pid: number) {
   try {
@@ -159,8 +147,9 @@ export async function launchIndependent(cmd: string, args: string[]): Promise<nu
   const relay = [
     '$a = $env:FFSB_LAUNCH_ARGS | ConvertFrom-Json',
     // CreateProcess quoting: quote what needs it, backslash-escape embedded double quotes.
-    String.raw`$q = ($a | ForEach-Object { if ($_ -match '[\s"]' -or $_ -eq '') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '`,
-    '(Start-Process $env:FFSB_LAUNCH_CMD -WindowStyle Hidden -ArgumentList $q -PassThru).Id',
+    // w9686: launch through conhost.exe --headless so Windows Terminal as default terminal never opens a visible window.
+    String.raw`$q = (@('--headless', $env:FFSB_LAUNCH_CMD) + @($a) | ForEach-Object { if ($_ -match '[\s"]' -or $_ -eq '') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '`,
+    '(Start-Process conhost.exe -ArgumentList $q -PassThru).Id',
   ].join('; ');
   const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(relay, 'utf16le').toString('base64')], {
     timeoutMs: 60_000,
@@ -182,10 +171,10 @@ function runLowPriority(cmd: string, args: string[], opts: { signal?: AbortSigna
     let out = '';
     let err = '';
     const keep = (acc: string, chunk: Buffer) => (acc + chunk.toString()).slice(-16 * 1024);
-    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, signal: opts.signal, env: opts.env ?? process.env });
-    if (child.pid) lowerPriority(child.pid);
-    child.stdout.on('data', (c: Buffer) => (out = keep(out, c)));
-    child.stderr.on('data', (c: Buffer) => (err = keep(err, c)));
+    const child = startProgram(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, signal: opts.signal, env: opts.env ?? process.env });
+    child.once('spawn', () => lowerPriority(child.pid!));
+    child.stdout!.on('data', (c: Buffer) => (out = keep(out, c)));
+    child.stderr!.on('data', (c: Buffer) => (err = keep(err, c)));
     let done = false;
     const finish = (code: number, why?: string) => {
       if (done) return;
@@ -245,10 +234,33 @@ export async function copyTree(src: string, dst: string, opts: { signal?: AbortS
  * the plain path would name another folder (`x.` is `x`). A Low worker can make these names. `o` is for tests.
  */
 export async function removeTree(dir: string, o: { run?: typeof run; platform?: NodeJS.Platform } = {}): Promise<RunResult> {
-  const exec = o.run ?? run;
-  if ((o.platform ?? process.platform) !== 'win32') return goneOr(dir, await exec('rm', ['-rf', dir]));
+  const plain = o.run ?? run;
+  // w11555: a run can put a link into a tree while it is deleted, and a delete outside the fence may follow it.
+  const fenced = workersReach(dir);
+  const exec: typeof run = fenced
+    ? async (cmd, args, opts) => {
+        try {
+          const p = launchedProgram(cmd, args, opts?.env)!;
+          return await plain(p.cmd, p.args, { ...opts, env: p.env });
+        } catch (e) {
+          return { code: 1, stdout: '', stderr: (e as Error).message }; // the launcher refuses: nothing is deleted
+        }
+      }
+    : plain;
+  if ((o.platform ?? process.platform) !== 'win32') {
+    let r = await exec('rm', ['-rf', dir]);
+    if (fenced && presentAt(dir)) {
+      // A read-only folder in it (renameAway.ts makeTreeWritable), then the folder's own entry, where the fence keeps its parent shut.
+      await exec('chmod', ['-R', 'u+rwX', dir]);
+      r = await exec('rm', ['-rf', dir]);
+      await fs.promises.rmdir(dir).catch(() => undefined);
+    }
+    return goneOr(dir, r);
+  }
   // rd copes with long paths and read-only files far better than a recursive unlink of Library/.
-  const rd = (p: string) => exec('cmd.exe', ['/c', 'rd', '/s', '/q', p]);
+  // w11147: cmd reads some characters of a path as its own (a folder may be named `a&b`); such a path goes in by a variable,
+  // whose value cmd puts in after it has read the line.
+  const rd = (p: string) => (/[&|<>^%!,;=()]/.test(p) ? exec('cmd.exe', ['/d', '/v:on', '/c', 'rd', '/s', '/q', '!FF_RD_PATH!'], { env: { ...process.env, FF_RD_PATH: `"${p}"` } }) : exec('cmd.exe', ['/c', 'rd', '/s', '/q', p]));
   const exact = path.isAbsolute(dir) && !dir.startsWith('\\\\') ? `\\\\?\\${path.resolve(dir)}` : undefined;
   if (exact && hasTrickName(dir)) return goneOr(dir, await rd(exact), 'by its \\\\?\\ path');
   const r = await rd(dir);

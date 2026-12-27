@@ -1,0 +1,1 @@
+- Clean-up: `playerCacheMode` (w11176) now defaults to `"on"` on every computer except `m5` (which stays `"warn"` under Ben's hold), after LothDesktop's verified 2026-12-25 passes freed ~2.4 GB of unused cached players with zero unexpected removals (w11366).

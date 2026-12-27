@@ -171,6 +171,42 @@ test('a worker that a request still waits for (CI, a person) keeps what it left 
   assert.match(e.line, /a request still waits for it, with no check-in pending.*1 needed SIGKILL/);
 });
 
+test('w11545: what a worker this portal does not know left running is never ended, and said once; a known one beside it ends', async () => {
+  const m = machine(
+    [
+      SYSTEMD,
+      DAEMON,
+      { pid: 501, ppid: 9212, cmd: player('slot1-1'), env: env('a33e1437') },
+      { pid: 502, ppid: 9212, cmd: player('slot2-0'), env: env('b0b0b0b0', 'slot2') },
+      { pid: 503, ppid: 9212, cmd: `${TMP}/ffa-b0b0b0b0/xv/root/usr/bin/openbox` },
+    ],
+    { sessions: { a33e1437: {} } },
+  );
+  (m.reaper as unknown as { d: LeftoverDeps }).d.stranger = (id) => (id === 'a33e1437' ? undefined : `worker ${id} is not known`);
+  for (let i = 0; i < 200; i++) await m.look(1);
+  assert.equal(m.alive(501), false, 'the control: a known stopped worker with no request');
+  assert.ok(m.alive(502) && m.alive(503), 'an unknown worker has its programs left alone, named by its environment or by its temp folder');
+  assert.equal(m.st.logs.filter((l) => /is left running: worker b0b0b0b0 is not known/.test(l)).length, 2);
+});
+
+test('w11563: a player that names no session is left running where it may be an unknown worker\'s; so is every unknown worker\'s program while the computer is paused', async () => {
+  const slotOnly = { pid: 601, ppid: 9212, cmd: player('slot2-0') };
+  const strange = (o: object) => {
+    const m = machine([SYSTEMD, { ...slotOnly }, { pid: 602, ppid: 9212, cmd: player('slot3-0'), env: env('b0b0b0b0', 'slot3') }], { sessions: { b0b0b0b0: { live: true, sandbox: 'slot3' } } });
+    Object.assign((m.reaper as unknown as { d: object }).d, o);
+    return m;
+  };
+  const control = strange({});
+  for (let i = 0; i < 200; i++) await control.look(1);
+  assert.deepEqual([control.alive(601), control.alive(602)], [false, true], 'the control: an orphan ends, a live worker\'s player does not');
+  const spared = strange({ strangerAt: () => 'not known here', stranger: () => 'not known here', pauseEnds: () => 'the computer is paused' });
+  for (let i = 0; i < 200; i++) await spared.look(1);
+  assert.deepEqual([spared.alive(601), spared.alive(602)], [true, true]);
+  const paused = strange({ pauseEnds: () => 'the computer is paused' });
+  for (let i = 0; i < 5; i++) await paused.look(1);
+  assert.deepEqual([paused.alive(601), paused.alive(602)], [false, false], 'the control: a pause ends what is this portal\'s');
+});
+
 test('w1983: a process SIGKILL does not end is said so once, with why, and tried again an hour later, not at every look', async () => {
   // LothDesktop, 2026-10-24: "ended 1 process(es) left by worker 5322f111 (sandbox slot6): gh pid 24280 ... 1 needed SIGKILL"
   // every minute from 04:44Z, the same pid each time: taskkill /F failed and the watch never looked again.

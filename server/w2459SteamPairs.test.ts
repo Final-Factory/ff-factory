@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { pairRoom, pairText, steamFleetOf, steamPairShort, unfitWhy, type RoomFit } from '../shared/capacity.ts';
+import { roomForWork } from './placement.ts';
 import { blockerVerdict, type BlockerFacts } from '../shared/blockers.ts';
 import { loginUserOf, mentionsSteam, parseVdf, sanitizeSteamClient, steamConnection, steamLabel, steamLacks, steamSignedIn, type SteamClient } from '../shared/steam.ts';
 import { desktopLacks, mentionsMenus, sanitizeDesktop } from '../shared/desktop.ts';
@@ -112,7 +113,8 @@ const fake = (o: { platform: NodeJS.Platform; files?: Record<string, string>; re
       if (cmd === 'reg') {
         const key = args[1];
         const v = o.reg?.[key];
-        return v === undefined ? { code: 1, stdout: '', stderr: 'not found' } : { code: 0, stdout: `\r\n${key}\r\n    ${args[3]}    ${v}\r\n`, stderr: '' };
+        if (v === undefined) return { code: 1, stdout: '', stderr: 'not found' };
+        return { code: 0, stdout: args[3] ? `\r\n${key}\r\n    ${args[3]}    ${v}\r\n` : `\r\n${key}\r\n${v}\r\n`, stderr: '' };
       }
       return { code: o.procs ? 0 : 1, stdout: o.procs ?? '', stderr: '' };
     },
@@ -123,21 +125,123 @@ const USERS = `"users" { "76561197967421567" { "AccountName" "secret-login" "Per
 test('w2459: readSteamClient on Windows reads only the Steam keys and its own folder: signed in, signed out, not installed', async () => {
   const signed = fake({
     platform: 'win32',
-    reg: { 'HKCU\\Software\\Valve\\Steam': 'REG_SZ    c:/games/steam', 'HKCU\\Software\\Valve\\Steam\\ActiveProcess': 'REG_DWORD    0x6d307f' },
+    reg: {
+      'HKCU\\Software\\Valve\\Steam': 'REG_SZ    c:/games/steam',
+      'HKCU\\Software\\Valve\\Steam\\ActiveProcess': '    ActiveUser    REG_DWORD    0x6d307f\r\n    pid    REG_DWORD    0x25b4',
+    },
     files: { 'c:/games/steam/steam.exe': '', 'c:/games/steam/config/loginusers.vdf': USERS },
     procs: '"steam.exe","9652","Console","1","120,000 K"\r\n',
   });
   assert.deepEqual(await readSteamClient(signed), LOTH);
   assert.deepEqual(signed.ran, [
     'reg query HKCU\\Software\\Valve\\Steam /v SteamPath',
-    'reg query HKCU\\Software\\Valve\\Steam\\ActiveProcess /v ActiveUser',
-    'tasklist /FI IMAGENAME eq steam.exe /NH /FO CSV',
+    'reg query HKCU\\Software\\Valve\\Steam\\ActiveProcess',
+    'tasklist /FI PID eq 9652 /NH /FO CSV',
   ], 'no drive is scanned: three Steam-only commands');
-  const out = fake({ platform: 'win32', reg: { 'HKCU\\Software\\Valve\\Steam': 'REG_SZ    c:/games/steam', 'HKCU\\Software\\Valve\\Steam\\ActiveProcess': 'REG_DWORD    0x0' }, files: { 'c:/games/steam/steam.exe': '' }, procs: '"steam.exe","9652"' });
+  const out = fake({
+    platform: 'win32',
+    reg: {
+      'HKCU\\Software\\Valve\\Steam': 'REG_SZ    c:/games/steam',
+      'HKCU\\Software\\Valve\\Steam\\ActiveProcess': '    ActiveUser    REG_DWORD    0x0\r\n    pid    REG_DWORD    0x25b4',
+    },
+    files: { 'c:/games/steam/steam.exe': '' },
+    procs: '"steam.exe","9652","Console","1","120,000 K"\r\n',
+  });
   assert.deepEqual(await readSteamClient(out), OUT);
   assert.deepEqual(await readSteamClient(fake({ platform: 'win32' })), NONE, 'biscuit-like: no Steam key');
   const stopped = fake({ platform: 'win32', reg: { 'HKCU\\Software\\Valve\\Steam': 'REG_SZ    c:/games/steam' }, files: { 'c:/games/steam/steam.exe': '' }, procs: 'INFO: No tasks are running which match the specified criteria.' });
   assert.deepEqual(await readSteamClient(stopped), { checkedAt: AT, installed: true, running: false });
+});
+
+test('w10717: readSteamClient on Windows treats stale ActiveProcess (dead, missing, or reused pid) as not running and placement excludes it', async () => {
+  const baseReg = { 'HKCU\\Software\\Valve\\Steam': 'REG_SZ    c:/games/steam' };
+  const files = { 'c:/games/steam/steam.exe': '', 'c:/games/steam/config/loginusers.vdf': USERS };
+  const NOT_RUNNING: SteamClient = { checkedAt: AT, installed: true, running: false };
+
+  // Dead PID (BEAST on 2026-12-23: ActiveUser set, pid 58996 no longer running).
+  const dead = fake({
+    platform: 'win32',
+    reg: { ...baseReg, 'HKCU\\Software\\Valve\\Steam\\ActiveProcess': '    ActiveUser    REG_DWORD    0x6d307f\r\n    pid    REG_DWORD    0xe674' },
+    files,
+    procs: 'INFO: No tasks are running which match the specified criteria.\r\n',
+  });
+  const deadRes = await readSteamClient(dead);
+  assert.deepEqual(deadRes, NOT_RUNNING);
+  assert.equal(steamLabel(deadRes), 'installed, not running');
+  assert.equal(steamSignedIn(deadRes), false);
+
+  // PID reused by another program (notepad.exe or orphaned steamwebhelper.exe).
+  for (const reusedProc of [
+    '"notepad.exe","58996","Console","1","12,000 K"\r\n',
+    '"steamwebhelper.exe","58996","Console","1","80,000 K"\r\n',
+  ]) {
+    const reused = fake({
+      platform: 'win32',
+      reg: { ...baseReg, 'HKCU\\Software\\Valve\\Steam\\ActiveProcess': '    ActiveUser    REG_DWORD    0x6d307f\r\n    pid    REG_DWORD    0xe674' },
+      files,
+      procs: reusedProc,
+    });
+    const res = await readSteamClient(reused);
+    assert.deepEqual(res, NOT_RUNNING, reusedProc);
+    assert.equal(steamSignedIn(res), false);
+  }
+
+  // Missing pid or pid=0 in ActiveProcess with stale ActiveUser.
+  for (const actVal of ['    ActiveUser    REG_DWORD    0x6d307f', '    ActiveUser    REG_DWORD    0x6d307f\r\n    pid    REG_DWORD    0x0']) {
+    const missing = fake({ platform: 'win32', reg: { ...baseReg, 'HKCU\\Software\\Valve\\Steam\\ActiveProcess': actVal }, files, procs: '"steam.exe","9652","Console","1","120,000 K"\r\n' });
+    assert.deepEqual(await readSteamClient(missing), NOT_RUNNING);
+    assert.equal(missing.ran.length, 2, 'no tasklist needed when ActiveProcess has no live pid');
+  }
+
+  // Placement and queue reason: beast with stale ActiveProcess is not counted and says Steam is not running there.
+  const oneLeg = work({ legs: 1, steam: 'live Steam hosting check' });
+  const fit: Record<string, RoomFit> = { beast: { platform: 'win32', steam: deadRes } };
+  assert.match(unfitWhy(oneLeg, 'beast', fit) ?? '', /^beast's Steam client is not running, and its pair run needs Steam/);
+  assert.ok(pairRoom(oneLeg, ['beast'], fit).short);
+  assert.match(steamPairShort(oneLeg.pair, [{ id: 'beast', platform: 'win32', steam: deadRes }]) ?? '', /beast's Steam client is not running/);
+  const r = roomForWork({ game: ['beast'], agent: ['beast'], held: [], detail: {}, fit }, { ...oneLeg, priority: 'normal' });
+  assert.deepEqual(r.ids, []);
+  assert.ok(r.unfit.some((u) => u.id === 'beast' && /beast's Steam client is not running/.test(u.why)));
+});
+
+test('w10717: readSteamClient on macOS and Linux verifies ActiveProcess pid against live steam process', async () => {
+  const NOT_RUNNING: SteamClient = { checkedAt: AT, installed: true, running: false };
+  for (const [platform, regPath, usersPath] of [
+    ['darwin', '/home/ben/Library/Application Support/Steam/registry.vdf', '/home/ben/Library/Application Support/Steam/config/loginusers.vdf'],
+    ['linux', '/home/ben/.steam/registry.vdf', '/home/ben/.steam/steam/config/loginusers.vdf'],
+  ] as const) {
+    const regWithPid = (uid: number, pid: number) => `"Registry" { "HKCU" { "Software" { "Valve" { "Steam" { "ActiveProcess" { "ActiveUser" "${uid}" "pid" "${pid}" } } } } } }`;
+    // Live signed in.
+    assert.deepEqual(
+      await readSteamClient(fake({ platform, files: { [regPath]: regWithPid(7155839, 4242), [usersPath]: USERS }, procs: '4242\n' })),
+      LOTH,
+      `${platform} live signed in`,
+    );
+    // Live signed out (ActiveUser 0).
+    assert.deepEqual(
+      await readSteamClient(fake({ platform, files: { [regPath]: regWithPid(0, 4242), [usersPath]: USERS }, procs: '4242\n' })),
+      OUT,
+      `${platform} live signed out`,
+    );
+    // Dead PID (no steam process running).
+    assert.deepEqual(
+      await readSteamClient(fake({ platform, files: { [regPath]: regWithPid(7155839, 58996), [usersPath]: USERS }, procs: '' })),
+      NOT_RUNNING,
+      `${platform} dead pid`,
+    );
+    // PID reused by another non-Steam program: pgrep -x steam/steam_osx returns nothing -> not running.
+    assert.deepEqual(
+      await readSteamClient(fake({ platform, files: { [regPath]: regWithPid(7155839, 58996), [usersPath]: USERS } })),
+      NOT_RUNNING,
+      `${platform} pid reused by non-steam program`,
+    );
+    // Stale ActiveProcess pid while a fresh Steam runs under a different PID -> running, signed out (never trusts stale ActiveUser).
+    assert.deepEqual(
+      await readSteamClient(fake({ platform, files: { [regPath]: regWithPid(7155839, 58996), [usersPath]: USERS }, procs: '4242\n' })),
+      OUT,
+      `${platform} stale pid with different live steam pid`,
+    );
+  }
 });
 
 test('w2459: readSteamClient on Linux reads registry.vdf and pgrep', async () => {
@@ -218,7 +322,10 @@ test("w2459: a running Steam whose connection log says it is not connected (w246
   assert.equal(steamConnection(`${BEAST_LOG}\n${LOTH_LOG}`), undefined, 'a later OK clears it');
   const beast = fake({
     platform: 'win32',
-    reg: { 'HKCU\\Software\\Valve\\Steam': 'REG_SZ    c:/games/steam', 'HKCU\\Software\\Valve\\Steam\\ActiveProcess': 'REG_DWORD    0x12d687' },
+    reg: {
+      'HKCU\\Software\\Valve\\Steam': 'REG_SZ    c:/games/steam',
+      'HKCU\\Software\\Valve\\Steam\\ActiveProcess': '    ActiveUser    REG_DWORD    0x12d687\r\n    pid    REG_DWORD    0x2644',
+    },
     files: { 'c:/games/steam/steam.exe': '', 'c:/games/steam/logs/connection_log.txt': BEAST_LOG },
     procs: '"steam.exe","9796","Console","1","120,000 K"\r\n',
   });

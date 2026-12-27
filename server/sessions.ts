@@ -5,27 +5,30 @@ import path from 'node:path';
 import { query, type Options, type PermissionResult, type Query, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { Config } from './config.ts';
 import type { Store } from './store.ts';
-import type { CompactionTrigger, DeliveredAttachment, EffortLevel, ImageInput, ImageRef, OrchestratorRole, PendingPermission, PermissionMode, Requester, SessionInfo, SessionKind } from '../shared/types.ts';
+import type { CompactionTrigger, DeliveredAttachment, EffortLevel, ImageInput, ImageRef, NoResume, OrchestratorRole, PendingPermission, PermissionMode, Requester, SessionInfo, SessionKind } from '../shared/types.ts';
 import { attachmentBlock } from '../shared/attachments.ts';
+import { noResumeText } from '../shared/noResume.ts';
 import { formatDisplayDigest, MAX_DISPLAY_DIGEST } from '../shared/displayOnly.ts';
 import { JOINED_MARK, RELAYED_MARK } from '../shared/conditional.ts';
 import { emit } from './store.ts';
 import { accountKeyOf } from './usage.ts';
 import { senderOf, type SessionSnapshot, type Unanswered } from './restart.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun, dryRunStartRefusal } from './dryRun.ts';
 import { selfAnswer, type SelfAnswer } from './selfAnswer.ts';
 import { MESSAGE_WHILE_WAITING, SHELL_TOOLS, TURN_ENDED_WHILE_WAITING, commandOf, insistedReason, noRouteReason, nudgeKey, nudgeMessage, nudges, routeKey } from './bashNudge.ts';
 import { isRealModelId } from '../shared/models.ts';
 import { ContextMeter, IMAGE_CHARS, MIN_BASE, carriedTotals, type Cumulative, type MeterState, type TurnUsage } from '../shared/spend.ts';
 import type { MeterStates } from './meterStates.ts';
-import { TranscriptHasher, checkSeal, pidGone, rehashFrom, type SealStore } from './transcriptSeal.ts';
+import { TranscriptHasher, checkSeal, pidGone, rehashFrom, type SealCheck, type SealStore, type TranscriptSeal } from './transcriptSeal.ts';
+import { TRIM_FROM_BYTES, WHOLE_DAYS, trimTranscript } from './transcriptTrim.ts';
 import { CliTranscriptTail, cliTranscriptPath, rebuildMeterAsync } from './cliTranscript.ts';
 import { refreshKeptToolsAsync, sdkToolsNow } from './keptTools.ts';
 import { tempSizeHook } from './tempSizeHook.ts';
 import { capNotesHook } from './workerCapNotes.ts';
 import { ffuSlotBuildHook } from './ffuSlotBuildHook.ts';
-import { tmpWriteHook } from './tmpWriteFence.ts';
+import { closedTempHook, tmpWriteHook } from './tmpWriteFence.ts';
 import { agyQuery, isAgyEnv } from './agyQuery.ts';
 import { AGY_CAP_MOVE_WHY } from './agyCap.ts';
 
@@ -88,6 +91,8 @@ export interface QueuedSend {
   resumeOf?: { work: string; note: string };
   /** When its machine's daemon refused it at an agent cap (w3597, requeueRefused): held until a turn ends or CAP_REFUSED_HOLD_MS. */
   capRefusedAt?: string;
+  /** w11604: when its machine's daemon last refused it; kept when a turn's end clears capRefusedAt, since that turn may be on another computer. */
+  refusedAt?: string;
   /** It waits for its worker's process to restart on another person's Claude tokens (w1076, SessionManager.accountMove). */
   account?: boolean;
   /** It waits for its orchestrator's automatic compaction to finish (w1749, SessionManager.compactHold). */
@@ -212,6 +217,16 @@ export function setQueryForTesting(q: typeof query) {
   runQuery = q;
 }
 
+/**
+ * w11193: how long a turn left open for a message its agent has not read yet waits for the agent to take it up, before it
+ * ends as any other (AgentSession.keepUnread).
+ */
+const UNREAD_WAIT_MS = 30_000;
+let unreadWaitMs = UNREAD_WAIT_MS;
+export function setUnreadWaitForTesting(ms: number = UNREAD_WAIT_MS) {
+  unreadWaitMs = ms;
+}
+
 /** How long a launch waited for its turn to run, and how many launches were waiting or running when it was asked for (w5931). */
 export interface LaunchWait {
   waitedMs: number;
@@ -274,6 +289,9 @@ export function launchesSettled(): Promise<void> {
 }
 
 const secs = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+/** w11540: the size from which a transcript is cut before a resume; a test lowers it. */
+export const trimFrom = { bytes: TRIM_FROM_BYTES };
+
 const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
 
 /**
@@ -473,11 +491,13 @@ export interface SessionHandle {
   setMode(mode: PermissionMode): Promise<void>;
   /** `onPurpose` false: the server is stopping, not a person or the orchestrator; the restart marks stay. */
   stop(onPurpose?: boolean): void;
+  /** w11146: when the portal last stopped it on purpose (epoch ms; 0: never since the portal started); agents on machines only. */
+  readonly stoppedAt?: number;
   decide(requestId: string, allow: boolean, message?: string): boolean;
   /** Drop the restart marks once a restart has resumed it, or decided not to. */
   clearRestartMarks?(): void;
   /** Called when the session is removed for good. */
-  dispose?(): void;
+  dispose?(by?: string): void;
   /** What a restart needs to know (server/restart.ts); without it, snapshotOf() works from info alone. */
   snapshot?(): SessionSnapshot;
 }
@@ -507,6 +527,8 @@ export interface AutoCompaction {
 /** What 'turnEnd' carries besides the session and its text (w535): set when the turn was a compaction, and whose. */
 export interface TurnEndMeta {
   compaction?: CompactionTrigger;
+  /** The same end again (w11193): the turn kept open for a waiting message ended without it. Nobody is told twice. */
+  again?: true;
 }
 
 /**
@@ -733,6 +755,14 @@ export class AgentSession implements SessionHandle {
    * notices (a [worker update], a [dispatch], a [ledger] line, a check-in) join without it. Cleared with turnStarter.
    */
   private relayedInTurn = false;
+  /** w11193: this process's results name the messages they answered, so one no result named was not answered. */
+  private listsAnswers = false;
+  /** w11193: a result came since the last idle (or the process's start). */
+  private resultSinceIdle = false;
+  /** w11193: a turn that ended leaves messages unread: what its listeners send now waits as it would in the next one's. */
+  private seating = false;
+  /** w11193: the message the turn was kept open for (keepUnread), and the timer that ends it if the agent never takes it up. */
+  private kept?: { uuid: string; timer?: NodeJS.Timeout };
   /** Stopped or interrupted by a person or the orchestrator since its last message: a restart leaves it alone. */
   private stoppedOnPurpose = false;
   private graceTimer?: NodeJS.Timeout;
@@ -813,6 +843,88 @@ export class AgentSession implements SessionHandle {
     this.outstanding.clear();
     this.turnStarter = undefined;
     this.relayedInTurn = false;
+    this.unkeep();
+  }
+
+  private unkeep() {
+    clearTimeout(this.kept?.timer);
+    this.kept = undefined;
+  }
+
+  /** The first message still waiting starts the next turn (w607), relayed (w5507) when a third party's relayed text waits behind theirs (w5896). */
+  private seatNext(): boolean {
+    const next = this.outstanding.entries().next();
+    if (!next.done) this.turnStarter = { uuid: next.value[0], from: next.value[1].from };
+    this.relayedInTurn = !next.done && [...this.outstanding].some(([u, x]) => u !== next.value[0] && x.from !== 'human' && !!x.relay);
+    return !next.done;
+  }
+
+  /**
+   * The agent said idle. That is the end of its turn, but not always of what was sent: a message sent as the turn ends is
+   * read after it (Claude Code sends the idle first), and agy says idle after each message with the rest still queued.
+   * w11193: lothsahn's click on Ben's question arrived 157 ms before a turn's result, this idle forgot it, the harness
+   * messages held for that turn opened "the next one", and the click's own turn counted as the harness's: the answer was
+   * filed as a note that answers nothing. So an orchestrator's messages that no result named keep their turn, in order.
+   */
+  private turnIdle() {
+    // Said again before the agent took up what the turn is open for: nothing new ended (the timer bounds the wait).
+    if (this.kept?.timer) return;
+    const unread = this.info.kind === 'orchestrator' && this.listsAnswers && this.resultSinceIdle && this.outstanding.size > 0;
+    this.resultSinceIdle = false;
+    this.endTurn(unread);
+  }
+
+  private endTurn(unread: boolean, again = false) {
+    if (unread) this.seatNext();
+    else this.clearOutstanding();
+    // w5914: a shell command still waiting (a background subagent's, w5869) has nobody to read its answer now.
+    this.denyShellPending(TURN_ENDED_WHILE_WAITING);
+    this.nudged.clear();
+    this.update({ status: this.pending.size ? 'waiting_permission' : 'idle', turnOpenSince: undefined });
+    this.store.flushSoon?.();
+    this.seating = unread;
+    try {
+      // Between the turns: an orchestrator at the hard limit compacts here (w9025), ahead of the messages that wait.
+      this.emitTurnEnd(this.lastTurnText, again);
+    } finally {
+      this.seating = false;
+    }
+    if (unread && this.q && this.seatNext()) {
+      // The harness's own turn is next: what was held for the person's goes now, behind it, not after all that comes later.
+      if (this.turnStarter?.from !== 'human') {
+        this.flushHeld();
+        this.seatNext();
+      }
+      this.keepUnread();
+    } else this.flushHeld();
+  }
+
+  /** w11193: the next turn is open for the message that waits (turnStarter), until its result, or until the agent shows no sign of it. */
+  private keepUnread() {
+    this.costAtTurnOpen = this.info.costUsd;
+    this.resetTurnBudget();
+    this.update({ status: this.pending.size ? 'waiting_permission' : 'running', turnOpenSince: new Date().toISOString() });
+    this.store.flushSoon?.();
+    const q = this.q;
+    const wait = () => {
+      const timer = setTimeout(() => {
+        if (this.q !== q || this.kept?.timer !== timer) return;
+        if (this.compacting) return wait();
+        console.log(`sessions: ${this.info.id}: its agent took up none of the ${this.outstanding.size} waiting message(s) in ${secs(unreadWaitMs)}: the turn ends (w11193)`);
+        this.endTurn(false, true);
+      }, unreadWaitMs);
+      timer.unref?.();
+      this.kept = { uuid: this.turnStarter!.uuid, timer };
+    };
+    this.unkeep();
+    wait();
+  }
+
+  /** w11193: the agent works again, so it took up what the turn is open for. */
+  private tookUp() {
+    if (!this.kept?.timer) return;
+    clearTimeout(this.kept.timer);
+    this.kept.timer = undefined;
   }
 
   /** w5931: the turn ended (or its process did): the harness messages held for it go now, the first opening a turn of its own. */
@@ -847,7 +959,7 @@ export class AgentSession implements SessionHandle {
     // joins their turn: a relay about them (the rest of the FFBox turn that carried their own words, w831) or their own act
     // (`joins`: a reaction they clicked, which the transcript must show at once).
     const theirs = (relay || joins) && !!requestedBy && this.outstanding.get(this.turnStarter?.uuid ?? '')?.requestedBy?.userId === requestedBy.userId;
-    if (from !== 'human' && !theirs && this.info.kind === 'orchestrator' && this.q && this.info.turnOpenSince && this.turnStarter?.from === 'human') {
+    if (from !== 'human' && !theirs && this.info.kind === 'orchestrator' && this.q && (this.info.turnOpenSince || this.seating) && this.turnStarter?.from === 'human') {
       this.held.push({ text, from, uuid, images, requestedBy, attachments, ...(relay ? { relay } : {}) });
       return uuid;
     }
@@ -871,6 +983,9 @@ export class AgentSession implements SessionHandle {
 
   /** The message goes to the process (send, or a held one at its turn's end, w5931); `built`: shown and in the tally already. */
   private deliver(text: string, from: 'human' | 'orchestrator' | 'system', uuid: string, images: ImageInput[], requestedBy: Requester | undefined, attachments: DeliveredAttachment[], relay: boolean, built?: Held['built']): string {
+    // w11193: the message that starts an orchestrator's process opens its turn: a turn whose process ended lends nothing to the next one's (a
+    // report that came after a crash in a person's turn ran as theirs), and the new process never read what was left of it.
+    if (!this.q && this.info.kind === 'orchestrator') this.clearOutstanding();
     const opensTurn = !this.info.turnOpenSince || !this.turnStarter;
     // A coordinator's turn runs on its own model or the routine one (w1158): chosen before its message reaches the process.
     const pick = this.pickModel?.(this.info, from, text, opensTurn);
@@ -878,7 +993,10 @@ export class AgentSession implements SessionHandle {
     // w8996: a process on agy answers on its Gemini model: the Claude per-turn models are not its
     else if (pick && pick.model !== this.liveModel && !this.agyRun) this.switchModel(pick.model, pick.kind);
     // The message that opens a turn decides whose it is (w607); one sent while it runs joins it without changing that.
-    if (opensTurn) this.turnStarter = { uuid, from };
+    if (opensTurn) {
+      this.turnStarter = { uuid, from };
+      this.relayedInTurn = false;
+    }
     // w5507: a third party's text relayed (an FFBox hand-over, another person's message_person) joining a turn they started
     // marks the turn relayed, so a gate reserved for their own words asks for those words (turnRelayed), and says so to
     // the agent at its end. w5896 (lothsahn: "when other messages come in it doesn't override the setting"): FF Factory's
@@ -1013,6 +1131,8 @@ export class AgentSession implements SessionHandle {
   }
 
   private start(model?: string) {
+    this.listsAnswers = false; // the new process has said nothing yet (w11193)
+    this.resultSinceIdle = false;
     this.input = new InputQueue();
     this.abort = new AbortController();
     const base = this.makeOptions(this.info);
@@ -1047,7 +1167,7 @@ export class AgentSession implements SessionHandle {
       const slotNote = root ? [ffuSlotBuildHook({ root, session: env?.FF_SESSION_ID || this.info.id, env })] : [];
       // w6008: and is told when its shell wrote into /tmp or another system temp folder outside ffw (server/tmpWriteFence.ts, warn-only).
       const tmpNote = tmpWriteHook({ root, temp: this.tempDir, sandbox: this.cwd, env, session: env?.FF_SESSION_ID || this.info.id });
-      options.hooks = { ...options.hooks, PostToolUse: [...(options.hooks?.PostToolUse ?? []), { hooks: [watch, capNotesHook(), ...slotNote, tmpNote] }] };
+      options.hooks = { ...options.hooks, PostToolUse: [...(options.hooks?.PostToolUse ?? []), { hooks: [watch, capNotesHook(), ...slotNote, tmpNote] }], PostToolUseFailure: [...(options.hooks?.PostToolUseFailure ?? []), { hooks: [closedTempHook({ temp: this.tempDir, sandbox: this.cwd, env: options.env })] }] };
     }
     this.costBase = this.info.costUsd;
     // The conversation goes on in a new process (w1484): its history stays in its categories when its tally was kept, or is rebuilt
@@ -1124,7 +1244,11 @@ export class AgentSession implements SessionHandle {
         // w4067: the messages it took behind the turn it crashed in were never read; they go again in a new process.
         // w9304: after a lost conversation nothing goes again from here (a new process would resume nothing): the portal
         // sends its unanswered messages again behind a hand-off, or (the loop guard) the failure waits for a person.
-        const unread = crashed === undefined ? [] : lost ? (this.unreadBehindCrash(true), []) : this.unreadBehindCrash(!!fellBack);
+        // w11193: the turn was only kept open for a message: it was never read, however the process ended.
+        const neverRead = !!this.kept?.timer;
+        if (neverRead && !this.abort?.signal.aborted) crashed ??= 'it exited';
+        const unread = crashed === undefined ? [] : lost ? (this.unreadBehindCrash(true), []) : this.unreadBehindCrash(!!fellBack || neverRead);
+        this.unkeep();
         // what came after its last call (tool results it had read) is in the conversation the next process resumes
         this.saveMeter();
         this.q = undefined;
@@ -1135,7 +1259,9 @@ export class AgentSession implements SessionHandle {
         this.events.emit('ended', this);
         if (unread.length) this.sendAgainAfterCrash(unread, crashed!, !!fellBack);
         // w5931: what was held for the turn it ended in goes to a new process, as it would have to this one.
-        if (this.held.length && !this.stoppedOnPurpose) {
+        // w11193: unless their message sent again just now has the turn: it waits for that one's end.
+        const theirs = unread.length > 0 && !!this.q && this.turnStarter?.from === 'human';
+        if (this.held.length && !this.stoppedOnPurpose && !theirs) {
           this.info.turnOpenSince = undefined;
           this.flushHeld();
         }
@@ -1182,6 +1308,8 @@ export class AgentSession implements SessionHandle {
 
   private handle(m: SDKMessage) {
     const id = this.info.id;
+    const subagents = (m.type === 'assistant' || m.type === 'stream_event') && !!m.parent_tool_use_id; // says nothing of the agent itself
+    if (((m.type === 'assistant' || m.type === 'stream_event') && !subagents) || m.type === 'result' || (m.type === 'system' && m.subtype === 'session_state_changed' && m.state !== 'idle')) this.tookUp();
     switch (m.type) {
       case 'system':
         if (m.subtype === 'init') {
@@ -1198,15 +1326,7 @@ export class AgentSession implements SessionHandle {
           if (m.state === 'running') this.update({ status: 'running' });
           else if (m.state === 'requires_action') this.update({ status: 'waiting_permission' });
           else if (m.state === 'idle') {
-            // Idle means the input queue is drained: everything sent has been answered.
-            this.clearOutstanding();
-            // w5914: a shell command still waiting (a background subagent's, w5869) has nobody to read its answer now.
-            this.denyShellPending(TURN_ENDED_WHILE_WAITING);
-            this.nudged.clear();
-            this.update({ status: this.pending.size ? 'waiting_permission' : 'idle', turnOpenSince: undefined });
-            this.store.flushSoon?.();
-            this.emitTurnEnd(this.lastTurnText);
-            this.flushHeld();
+            this.turnIdle();
           }
         } else if (m.subtype === 'status') {
           // A /compact (w518): Claude Code says whether it failed.
@@ -1330,6 +1450,8 @@ export class AgentSession implements SessionHandle {
         }
         this.firstResult = false;
         const answered = m.user_message_uuids ?? (m.user_message_uuid ? [m.user_message_uuid] : []);
+        this.resultSinceIdle = true;
+        if (answered.length) this.listsAnswers = true;
         // A /compact's own result (w518) is no turn: its cost counts, but it leaves no reply and keeps the last report.
         if (answered.length && answered.every((u) => this.compactUuids.has(u))) {
           for (const u of answered) this.compactUuids.delete(u);
@@ -1351,15 +1473,19 @@ export class AgentSession implements SessionHandle {
         // A message queued behind this one is a turn of its own in the same CLI turn (w2007): its budget starts here.
         this.resetTurnBudget();
         const text = m.subtype === 'success' ? m.result : `stopped: ${m.subtype}`;
-        for (const u of answered) this.outstanding.delete(u);
+        // w11193: the turn was kept open for a message and this result passed it over: it was read before, or never will be.
+        // A result that names none is a turn the CLI started itself (a background task's): the messages still wait.
+        const passed = answered.length && this.kept && !answered.includes(this.kept.uuid) ? [this.kept.uuid] : [];
+        if (answered.length) this.unkeep();
+        // An error that names none may be the end of any of them: the idle after it clears them all, as it did before w11193.
+        this.resultSinceIdle = answered.length > 0 || (m.subtype === 'success' && !m.is_error);
+        // Until then a harness message behind a click whose turn it may have ended is not read as the person's.
+        const behind = this.kept && !this.resultSinceIdle ? [...this.outstanding].find(([, x]) => x.from !== 'human') : undefined;
+        if (behind) this.turnStarter = { uuid: behind[0], from: behind[1].from };
+        for (const u of [...answered, ...passed]) this.outstanding.delete(u);
         // The CLI goes on with a message that waited behind the one that started this turn: the next turn is that
         // message's (a [worker update] queued behind a person's message starts a turn of the harness's, w607).
-        if (this.turnStarter && answered.includes(this.turnStarter.uuid)) {
-          const next = this.outstanding.entries().next();
-          if (!next.done) this.turnStarter = { uuid: next.value[0], from: next.value[1].from };
-          // The next turn is relayed (w5507) when a third party's relayed text waits in it behind theirs (w5896).
-          this.relayedInTurn = !next.done && [...this.outstanding].some(([u, x]) => u !== next.value[0] && x.from !== 'human' && !!x.relay);
-        }
+        if (this.turnStarter && [...answered, ...passed].includes(this.turnStarter.uuid)) this.seatNext();
         this.store.append(id, {
           kind: 'result',
           ok: m.subtype === 'success' && !m.is_error,
@@ -1492,7 +1618,7 @@ export class AgentSession implements SessionHandle {
    */
   private async resumeState(sid: string, file: string | undefined): Promise<MeterState | undefined> {
     if (this.meter.started) return undefined;
-    const saved = this.store.meters?.load(sid);
+    const saved = await this.store.meters?.load(sid);
     if (saved && !saved.baseCarried && (saved.base ?? 0) >= MIN_BASE) return saved;
     return (await rebuildMeterAsync(file)) ?? saved;
   }
@@ -1536,9 +1662,9 @@ export class AgentSession implements SessionHandle {
         // w5563: a transcript changed outside its process since it was sealed is not resumed: a fresh conversation starts.
         const gen = this.sealGen;
         const seals = this.store.seals;
-        const seal = seals?.load(sid);
+        const seal = await seals?.load(sid);
         clock.bytes = file ? await fileBytes(file) : undefined;
-        const check = !seals || !gen ? undefined : file ? await checkSeal(file, seal) : seal ? { ok: false as const, why: 'its transcript is gone' } : undefined;
+        let check = !seals || !gen ? undefined : file ? await checkSeal(file, seal) : seal ? { ok: false as const, why: 'its transcript is gone' } : undefined;
         t.push(`seal ${lap()}${check?.ok ? ` (${mb(check.hasher.size)})` : ''}`);
         mark('seal checked');
         if (gone()) return undefined;
@@ -1546,6 +1672,14 @@ export class AgentSession implements SessionHandle {
         if (check?.ok && gen) {
           gen.hasher = check.hasher;
           if (check.tail > 0) this.store.append(this.info.id, { kind: 'system', text: `Its transcript has ${check.tail} bytes past its last seal, written after its last turn ended while its host was gone; it resumes with them (w5563).` });
+        }
+        // w11540: Claude Code reads the whole transcript into memory; what lies before its last compactions is moved out first.
+        if (check?.ok && gen && seals && file && check.hasher.size >= trimFrom.bytes) {
+          const cut = await this.trimBeforeResume(file, sid, check, gen, gone);
+          t.push(`cut ${lap()} (${typeof cut === 'string' ? `no: ${cut}` : `to ${mb(cut.hasher.size)}`})`);
+          mark('transcript cut');
+          if (typeof cut !== 'string') check = cut;
+          if (gone()) return undefined;
         }
         // w2626: ToolSearch shows this process's own tools as they are now, not as the conversation first loaded them.
         const wrote: { first?: number } = {};
@@ -1591,6 +1725,49 @@ export class AgentSession implements SessionHandle {
   }
 
   /**
+   * w11540: a very large transcript is cut to its last compactions before Claude Code reads it (server/transcriptTrim.ts), and
+   * `gen` hashes on from the cut file. A string says why it resumes whole, which it always may.
+   */
+  private async trimBeforeResume(file: string, sid: string, check: SealCheck & { ok: true }, gen: SealGen, gone: () => boolean): Promise<(SealCheck & { ok: true }) | string> {
+    const seals = this.store.seals!;
+    let sealed: TranscriptSeal | undefined;
+    const size = check.hasher.size;
+    try {
+      // the whole file as it was just checked, its tail included
+      const whole = await check.hasher.seal(false);
+      if (!whole || whole.size !== size) return 'it changed since it was checked';
+      const r = await trimTranscript(
+        file,
+        size,
+        async (to, sha256) => {
+          const next: TranscriptSeal = { v: 1, size: to, sha256, at: new Date().toISOString(), final: false, was: { size, sha256: whole.sha256 } };
+          if (!(await seals.save(sid, next))) throw new Error('its seal could not be saved');
+          sealed = next;
+        },
+        { gone },
+      );
+      if (typeof r !== 'string') {
+        const again = await checkSeal(file, sealed);
+        // the cut file is in place and sealed: if it cannot be read now, the next launch checks it again
+        if (!again.ok) throw new Error(again.why);
+        gen.hasher = again.hasher;
+        this.store.append(this.info.id, {
+          kind: 'system',
+          text: `Claude Code's own record of this conversation was ${mb(r.from)}, which it reads into memory to go on; it is cut to its last two compactions (${mb(r.to)}), which hold all it sends to the model. The whole record is kept for ${WHOLE_DAYS} days at ${r.whole} (w11540).`,
+        });
+        return again;
+      }
+      console.log(`transcript cut: session ${this.info.id}: ${file} (${mb(size)}) resumes whole: ${r} (w11540)`);
+      if (sealed) await seals.save(sid, whole);
+      return r;
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      console.warn(`transcript cut: session ${this.info.id}: ${file} (${mb(size)}) was not cut: ${why} (w11540)`);
+      return why;
+    }
+  }
+
+  /**
    * w5563: the transcript failed its seal. The conversation is not resumed: the process starts a fresh one, told why in its
    * first message, and the file stays where it is for a look. The ledger's transcript says so as an error.
    */
@@ -1630,7 +1807,7 @@ export class AgentSession implements SessionHandle {
     }
     const seal = await gen.hasher.seal(final);
     // a newer process of the conversation seals it from here on
-    if (seal && this.sealGen === gen) seals.save(gen.sid, seal);
+    if (seal && this.sealGen === gen) void seals.save(gen.sid, seal);
   }
 
   private async sealAtExit(gen: SealGen | undefined) {
@@ -1706,9 +1883,9 @@ export class AgentSession implements SessionHandle {
   }
 
   /** The turn ended: 'turnEnd' with its text, and whose compaction it was when it was one (w535). */
-  private emitTurnEnd(text: string) {
+  private emitTurnEnd(text: string, again = false) {
     void this.sealNow(this.sealGen, false);
-    const meta: TurnEndMeta = this.compactTurn ? { compaction: this.compactTurn } : {};
+    const meta: TurnEndMeta = this.compactTurn ? { compaction: this.compactTurn } : again ? { again } : {};
     this.compactTurn = undefined;
     this.events.emit('turnEnd', this, text, meta);
   }
@@ -1775,7 +1952,7 @@ export class AgentSession implements SessionHandle {
         this.nudged.add(key);
         this.lastSaid = '';
         this.store.append(this.info.id, { kind: 'system', text: `Asked the agent for a route that needs no approval before asking a person (w5914): ${toolName} ${commandOf(input).slice(0, 200)}` });
-        return Promise.resolve({ behavior: 'deny', message: nudgeMessage(toolName) });
+        return Promise.resolve({ behavior: 'deny', message: nudgeMessage(toolName, commandOf(input)) });
       }
       const why = noRouteReason(input, agentId ? undefined : this.lastSaid);
       noRoute = { ...(why ? { reason: why } : {}), key: routeKey(toolName, commandOf(input)) };
@@ -1907,6 +2084,9 @@ export class AgentSession implements SessionHandle {
   }
 }
 
+/** w10772: how long a drain of the send queue runs before the event loop gets a turn (SessionManager.drainSliced). */
+export const DRAIN_SLICE = { ms: 100 };
+
 export class SessionManager {
   /** The coordinators' per-turn model (w1158, server/turnModel.ts), set by Agents at boot; nothing else is switched. */
   turnModel?: TurnModelPick;
@@ -1924,7 +2104,6 @@ export class SessionManager {
   readonly events = new EventEmitter();
   private readonly cfg: Config;
   private readonly store: Store;
-  private readonly factories = new Map<string, OptionsFactory>();
   /** Messages waiting for a free running slot, oldest first (w384). */
   private queue: QueuedSend[] = [];
   private readonly queueFile?: string;
@@ -1935,7 +2114,7 @@ export class SessionManager {
    * A machine session's place is full of mid-turn agents (its sandbox, or the machine's agent cap): why, or undefined.
    * Set by MachineManager. The portal runs no workers of its own (w510), so only a machine's limits apply.
    */
-  placeFull?: (s: SessionHandle) => string | undefined;
+  placeFull?: (s: SessionHandle, queued?: boolean) => string | undefined;
   /** Why this idle session must not be stopped to make room (a pending wake_me, a dirty sandbox, …), or undefined. Set by Agents. */
   keepIdle?: (s: SessionHandle) => string | undefined;
   /**
@@ -2008,6 +2187,10 @@ export class SessionManager {
    * closed while the resume waited. Set by Agents (Orchestrators.staleResume, which keeps it for the new gates).
    */
   staleResume?: (work: string, sessionId: string, note: string) => string | undefined;
+  /** w11593: judged as a gate's resume is handed to its computer: undefined, it goes (Orchestrators.resumeNow). */
+  resumeNow?: (workId: string, sessionId: string, note: string) => { hold: string } | { drop: string } | undefined;
+  /** w11593: the computer did not take a resume resumeNow let go (Orchestrators.resumeRefused). */
+  resumeRefused?: (workId: string, sessionId: string) => void;
   /**
    * A worker's process could not start because its person's Claude pool is held (w2231): block the requests it holds on that
    * pool's usage limit (a usage gate, Orchestrators.poolHoldBlocked), so they show Blocked, not Queued, its sandbox is
@@ -2021,8 +2204,10 @@ export class SessionManager {
    * gate's resume, or any later message, unparks it). Set by Agents.
    */
   poolWait?: (s: SessionHandle) => string | undefined;
-  /** w3715: whether this worker's own work holds a bench ticket now (Agents.benchHeld): it waits for no free running slot. */
+  /** w3715: whether this worker's own work holds a bench ticket now (Agents.benchHeld): a drain takes its messages first. */
   benchHolder?: (s: SessionHandle) => boolean;
+  /** w11604: a reading of the ledger that answers how high a worker's open work ranks: a drain takes higher work's messages first. */
+  ranks?: () => (s: SessionHandle) => number;
   /**
    * Why a message to this orchestrator must wait for its automatic compaction (w1749: one runs, or a retry is owed), or
    * undefined. Set by AutoCompactor. Checked before anything else may start its process. `incoming`: a message sent now
@@ -2049,7 +2234,7 @@ export class SessionManager {
     // A turn's end frees a slot: a message a daemon refused at its agent cap (w3597) is tried again with the rest.
     this.events.on('turnEnd', () => (this.clearCapRefused(), this.drainSoon()));
     this.events.on('ended', () => (this.clearCapRefused(), this.drainSoon()));
-    this.drainTimer = setInterval(() => this.drain(), 30_000);
+    this.drainTimer = setInterval(() => this.drainSliced(), 30_000);
     this.drainTimer.unref?.();
   }
 
@@ -2170,11 +2355,9 @@ export class SessionManager {
   }
 
   /** Why a message to this session must wait for a free running slot, or undefined (it may go now). */
-  private fullFor(s: SessionHandle): string | undefined {
+  private fullFor(s: SessionHandle, queued = false): string | undefined {
     if (s.info.kind === 'orchestrator' || s.info.kind === 'ops' || isMidTurn(s.info)) return undefined;
-    // w3715: a bench holder finishes and lets its ticket go rather than wait for a slot behind workers its ticket holds back
-    if (this.benchHolder?.(s)) return undefined;
-    return s.info.machineId ? this.placeFull?.(s) : undefined;
+    return s.info.machineId ? this.placeFull?.(s, queued) : undefined;
   }
 
   /** The messages waiting for a slot (oldest first): for the status views and tests. */
@@ -2182,6 +2365,26 @@ export class SessionManager {
     // Parked messages (w2231) wait on a usage gate, not for a slot: they claim no sandbox and show no Queued line.
     return this.queue.filter((q) => !q.parked);
   }
+
+  /**
+   * w10772: whether a message waits for a slot for session `id` (queued()), from one set of ids kept until the queue changes.
+   * Placement asks it once per released worker, for each computer: a copy of the whole queue per ask was the largest own
+   * time in most of the portal's placement freezes on 2026-12-23. Every change of the queue or of a message's parked goes
+   * through saveQueue; the queue itself and its length are compared too, so a change on its way there is seen.
+   */
+  /** w10825: cached Set of session ids with a non-parked queued message (same cache as hasQueued). */
+  queuedSessionIds(): ReadonlySet<string> {
+    const m = this.queuedIds;
+    if (m && m.queue === this.queue && m.length === this.queue.length) return m.ids;
+    const ids = new Set(this.queued().map((q) => q.id));
+    this.queuedIds = { queue: this.queue, length: this.queue.length, ids };
+    return ids;
+  }
+
+  hasQueued(id: string): boolean {
+    return this.queuedSessionIds().has(id);
+  }
+  private queuedIds?: { queue: QueuedSend[]; length: number; ids: Set<string> };
 
   /** The messages parked on a worker's Claude pool (w2231), oldest first. */
   parked(id?: string): readonly QueuedSend[] {
@@ -2242,7 +2445,8 @@ export class SessionManager {
    */
   dropQueued(id: string, why: string): number {
     const n = this.queue.filter((q) => q.id === id).length;
-    if (!n) return 0;
+    // w11621: a marked worker's messages are kept and listed, never dropped.
+    if (!n || this.sessions.get(id)?.info.noResume) return 0;
     this.queue = this.queue.filter((q) => q.id !== id);
     this.saveQueue();
     this.notDelivered(id, `${n > 1 ? `${n} waiting messages were` : 'its waiting message was'} dropped: ${why}`);
@@ -2258,6 +2462,7 @@ export class SessionManager {
   onQueueChange?: () => void;
 
   private saveQueue() {
+    this.queuedIds = undefined;
     this.onQueueChange?.();
     // w3843: a drain writes the file once, at its end (each write is an fsync on the event loop).
     if (this.draining) this.queueDirty = true;
@@ -2267,21 +2472,23 @@ export class SessionManager {
   /** w3843: a drain under way (a drain asked meanwhile runs again after it, never inside it), and its queue not yet written. */
   private draining = false;
   private drainAgain = false;
+  /** w10772: the drain under way, kept while the event loop runs between its stretches (draining is false then). */
+  private drainPass?: { round: number; sent: number; steps: Generator<void, void> };
+  private drainSliceMs = Infinity;
   private queueDirty = false;
 
   private writeQueue() {
     if (!this.queueFile) return;
-    try {
-      writeJsonDurable(this.queueFile, { queue: this.queue }, { indent: 1 });
-    } catch (e) {
-      console.warn('send queue: could not save it:', (e as Error).message);
-    }
+    saveJsonSoon(this.queueFile, { queue: this.queue }, { indent: 1 }, (e) => console.warn('send queue: could not save it:', e.message));
   }
 
   private enqueue(q: QueuedSend) {
+    // w11593: a resume waiting already is not queued twice.
+    const had = q.resumeOf && this.queue.find((x) => x.id === q.id && x.text === q.text && x.resumeOf?.work === q.resumeOf!.work && x.resumeOf.note === q.resumeOf!.note);
+    if (had) return had.uuid;
     this.queue.push(q);
     this.saveQueue();
-    this.store.append(q.id, { kind: 'system', text: q.compaction ? `A message is waiting for this conversation's compaction (${q.why}); it is delivered as soon as the compaction is done.` : q.on === 'pool' ? `A message is waiting for its person's Claude pool (${q.why}); it is delivered as soon as a token has room.` : q.on === 'machine' ? `A message is waiting for its machine (${q.why}); it is delivered as soon as it can go.` : q.account ? `A message is waiting for this worker's process to restart (${q.why}); it is delivered as soon as the new process can start.` : `A message is waiting for a free agent slot (${q.why}); it is delivered as soon as one frees.` });
+    this.store.append(q.id, { kind: 'system', text: this.sessions.get(q.id)?.info.noResume ? `A message is kept, not delivered: ${q.why}` : q.compaction ? `A message is waiting for this conversation's compaction (${q.why}); it is delivered as soon as the compaction is done.` : q.on === 'pool' ? `A message is waiting for its person's Claude pool (${q.why}); it is delivered as soon as a token has room.` : q.on === 'machine' ? `A message is waiting for its machine (${q.why}); it is delivered as soon as it can go.` : q.account ? `A message is waiting for this worker's process to restart (${q.why}); it is delivered as soon as the new process can start.` : `A message is waiting for a free agent slot (${q.why}); it is delivered as soon as one frees.` });
     console.log(`sessions: queued a message for ${q.id}: ${q.why}`);
     return q.uuid;
   }
@@ -2304,7 +2511,8 @@ export class SessionManager {
   requeueRefused(id: string, m: Pick<QueuedSend, 'uuid' | 'text' | 'from' | 'images' | 'requestedBy' | 'attachments'>, why: string, now = Date.now(), on: 'capacity' | 'machine' = 'capacity') {
     if (this.queue.some((q) => q.uuid === m.uuid)) return m.uuid;
     const resumeOf = this.lastResumeOf.get(id);
-    const q: QueuedSend = { ...m, id, ...(resumeOf ? { resumeOf } : {}), at: new Date(now).toISOString(), why, on, capRefusedAt: new Date(now).toISOString() };
+    if (resumeOf) this.resumeRefused?.(resumeOf.work, id);
+    const q: QueuedSend = { ...m, id, ...(resumeOf ? { resumeOf } : {}), at: new Date(now).toISOString(), why, on, capRefusedAt: new Date(now).toISOString(), refusedAt: new Date(now).toISOString() };
     for (const k of ['images', 'requestedBy', 'attachments'] as const) if (q[k] === undefined || (Array.isArray(q[k]) && !q[k].length)) delete q[k];
     // Ahead of any later message to it, so its messages keep their order.
     const at = this.queue.findIndex((x) => x.id === id);
@@ -2336,18 +2544,78 @@ export class SessionManager {
     return true;
   }
 
+  /** The gate resume the message last handed to `id`'s process was for (w10691: kept with it until its transcript shows it). */
+  resumeOfLast(id: string): QueuedSend['resumeOf'] {
+    return this.lastResumeOf.get(id);
+  }
+
+  /**
+   * w10691: a message its worker never got (its agent host ended before taking it) goes out again: ahead of any later message
+   * to the session, as soon as it may go. Answers false when it is queued already.
+   */
+  sendAgain(m: Omit<QueuedSend, 'at' | 'why' | 'on'>, why: string, now = Date.now()): boolean {
+    if (this.queue.some((x) => x.uuid === m.uuid)) return false;
+    const q: QueuedSend = { ...m, at: new Date(now).toISOString(), why, on: 'machine' };
+    for (const k of ['images', 'requestedBy', 'attachments', 'resumeOf'] as const) if (q[k] === undefined || (Array.isArray(q[k]) && !q[k].length)) delete q[k];
+    const at = this.queue.findIndex((x) => x.id === q.id);
+    if (at < 0) this.queue.push(q);
+    else this.queue.splice(at, 0, q);
+    this.saveQueue();
+    this.store.append(q.id, { kind: 'system', text: `A message did not reach it: ${why}. FF Factory sends it again (w10691; nothing to resend).` });
+    console.log(`sessions: sending a message to ${q.id} again: ${why} (w10691)`);
+    this.drainSoon();
+    return true;
+  }
+
+  /** w11593: resumeNow's word on a resume about to go (`resumeOf`): dropped (true), held (why), or undefined: it goes. */
+  private resumeWaits(id: string, resumeOf: QueuedSend['resumeOf']): true | string | undefined {
+    const r = resumeOf && this.resumeNow?.(resumeOf.work, id, resumeOf.note);
+    if (!r) return undefined;
+    if ('hold' in r) return r.hold;
+    this.notDelivered(id, r.drop);
+    return true;
+  }
+
   /** A resume that does not go (w1128): said in its transcript and the server log. */
   private notDelivered(id: string, why: string) {
     this.store.append(id, { kind: 'system', text: `A resume was not delivered: ${why}.` });
     console.log(`sessions: did not deliver a resume to ${id}: ${why}`);
   }
 
-  private drainSoon() {
-    setImmediate(() => this.drain());
+  /**
+   * drainSliced once the event loop has run what it is on, however often it is asked before then. w11141: a computer's
+   * dropped link ends each of its agents in one go, and an immediate for each ran the whole queue again for each, one after
+   * the other with no turn between (5.1 s on 2026-12-24 at 23:12Z, beast's link; a drain that fits one stretch never yields).
+   */
+  drainSoon(): void {
+    if (this.drainDue) return;
+    this.drainDue = true;
+    setImmediate(() => {
+      // Cleared first: what is asked during the drain may come after the queue was read, so it gets one of its own.
+      this.drainDue = false;
+      this.drainSliced();
+    });
+  }
+  private drainDue = false;
+
+  /**
+   * Deliver the queued messages that may go now, in order, before this returns (and first the rest of a sliced drain under
+   * way). Returns how many went. The portal itself calls drainSliced: a long queue here holds the event loop throughout.
+   */
+  drain(now = Date.now()): number {
+    return this.drainRun(Infinity, now);
   }
 
-  /** Deliver the queued messages that may go now, in order. Returns how many went. */
-  drain(now = Date.now()): number {
+  /**
+   * w10772: drain() in stretches of DRAIN_SLICE.ms with the event loop free between them; the first runs before this returns.
+   * Whole, it held the portal 19.8 s, 15.8 s and 11.6 s on 2026-12-23, each time a computer's daemon had dropped its link.
+   */
+  drainSliced(): void {
+    this.drainRun(DRAIN_SLICE.ms, Date.now());
+  }
+
+  /** One stretch of a drain (`resumed`: of the one under way), at most three rounds in all; sliceMs Infinity runs to its end. */
+  private drainRun(sliceMs: number, now: number, resumed = false): number {
     if (this.done) return 0;
     // w3843: a drain asked during one (a placement that failed at once drains from its finally) runs after it. Run inside,
     // it walked the whole queue again (once per sandbox tried) and the outer pass went on over a queue it had changed.
@@ -2355,32 +2623,76 @@ export class SessionManager {
       this.drainAgain = true;
       return 0;
     }
+    if (resumed && !this.drainPass) return 0;
+    if (this.drainPass && !resumed) {
+      this.drainAgain = true;
+      if (sliceMs !== Infinity) return 0;
+    }
+    if (!this.drainPass) this.drainAgain = false;
+    const p = (this.drainPass ??= { round: 1, sent: 0, steps: this.drainOnce(now) });
+    const t0 = performance.now();
+    let paused = false;
     this.draining = true;
-    let sent = 0;
+    this.drainSliceMs = sliceMs;
     try {
-      for (let round = 0; round < 3; round++) {
+      for (;;) {
+        // Each stretch has its own memo: what changed while the loop was free is read again.
+        const step = () => p.steps.next();
+        const r = this.placementPass ? this.placementPass(step) : step();
+        paused = !r.done;
+        if (paused) break;
+        if (!this.drainAgain || p.round >= 3) break;
+        p.round++;
         this.drainAgain = false;
-        const at = round ? Date.now() : now;
-        sent += this.placementPass ? this.placementPass(() => this.drainOnce(at)) : this.drainOnce(at);
-        if (!this.drainAgain) break;
+        p.steps = this.drainOnce(Date.now());
+        paused = performance.now() - t0 >= sliceMs;
+        if (paused) break;
       }
     } finally {
       this.draining = false;
+      if (!paused) this.drainPass = undefined;
       if (this.queueDirty) {
         this.queueDirty = false;
         this.writeQueue();
       }
     }
-    if (this.drainAgain) this.drainSoon();
-    return sent;
+    if (paused) setImmediate(() => this.drainRun(DRAIN_SLICE.ms, 0, true));
+    else if (this.drainAgain) this.drainSoon();
+    return p.sent;
   }
 
-  private drainOnce(now: number): number {
-    let sent = 0;
+  /**
+   * The queue in the order a drain takes it: a bench ticket's holder first (w3715: it finishes and lets its ticket go, not
+   * behind workers its ticket holds back). It waits for a free slot like any other: no start goes over a limit (w10894).
+   * w11604: then by the priority of the worker's work, the oldest message first within one, so a place goes to the highest.
+   */
+  private holdersFirst() {
+    const rankOf = this.queue.length > 1 ? this.ranks?.() : undefined;
+    const rank = new Map<string, number>();
+    for (const q of this.queue) {
+      if (rank.has(q.id)) continue;
+      const s = this.sessions.get(q.id);
+      rank.set(q.id, s ? (this.benchHolder?.(s) ? Infinity : (rankOf?.(s) ?? 0)) : -Infinity);
+    }
+    const of = (q: QueuedSend) => rank.get(q.id)!;
+    return [...this.queue].sort((a, b) => (of(a) === of(b) ? 0 : of(b) - of(a)));
+  }
+
+  /** One round over the queue; it yields where a stretch ends (drainRun), and counts what went in drainPass.sent. */
+  private *drainOnce(now: number): Generator<void, void> {
     // w3843: what changes placement (a send, a drop, a fresh start) runs without the drain's memo of places and claims.
     // w6381: one inside another (deliver's drop) runs as it is: the outer one empties the memo as it ends, after both.
     let freeing = false;
+    // w10772: whether the message under way emptied the memo, the messages since it was built, and when the stretch and the
+    // first message after the build began and ended. Building it costs far more than reading it, so a stretch that still has
+    // it runs sliceMs past the build; one that lost it ends at sliceMs in all, since the next message builds it either way.
+    let emptied = false;
+    let since = 0;
+    let began = performance.now();
+    let built = 0;
+    let yielded = false;
     const free = <T>(fn: () => T): T => {
+      emptied = true;
       if (freeing || !this.placementFree) return fn();
       freeing = true;
       try {
@@ -2396,8 +2708,32 @@ export class SessionManager {
     // it, and the next message for an online machine built claims and places again (lothdesktop's 5.0 s block at 15:44Z on
     // 2026-11-27, its daemon away). The same deliver runs: the same holds, lastError and give-ups.
     const offline = new Set<string>();
-    for (const q of [...this.queue]) {
+    for (const q of this.holdersFirst()) {
       if (held.has(q.id)) continue;
+      const t = performance.now();
+      if (emptied) since = 0;
+      else if (since === 1) built = t;
+      if (emptied ? t - began >= this.drainSliceMs : since > 0 && t - built >= this.drainSliceMs) {
+        yield;
+        yielded = true;
+        since = 0;
+        began = performance.now();
+        // A computer may have come back meanwhile: the next send there is tried as a send that changes placement.
+        offline.clear();
+      }
+      emptied = false;
+      since++;
+      // The queue may have changed while the loop was free: gone, or no longer its session's first (they go in order, w496).
+      if (yielded) {
+        const first = this.queue.find((x) => x.id === q.id);
+        if (first !== q) {
+          if (first) {
+            held.add(q.id);
+            this.drainAgain = true;
+          }
+          continue;
+        }
+      }
       const s = this.sessions.get(q.id);
       const drop = () =>
         free(() => {
@@ -2406,6 +2742,17 @@ export class SessionManager {
         });
       if (!s) {
         drop();
+        continue;
+      }
+      // w11621: kept while its worker is marked "do not resume", before every rule below that sends, moves or drops it.
+      const marked = noResumeText(s.info);
+      if (marked) {
+        if (q.why !== marked) {
+          q.why = marked;
+          q.on = 'machine';
+          this.saveQueue();
+        }
+        held.add(q.id);
         continue;
       }
       // w2231: parked on its Claude pool while its request is Blocked on that pool's usage limit: no placement, no start.
@@ -2464,10 +2811,13 @@ export class SessionManager {
       }
       const restart = onHold ? undefined : this.moveFor(s, q.requestedBy?.userId);
       // Its process may have been stopped for the restart: placement is read again.
-      if (restart) this.placementChanged?.();
+      if (restart) {
+        emptied = true;
+        this.placementChanged?.();
+      }
       // w3597: refused at its machine's agent cap: it waits for a turn to end there (requeueRefused) or CAP_REFUSED_HOLD_MS.
       const refused = q.capRefusedAt && now - (Date.parse(q.capRefusedAt) || 0) < CAP_REFUSED_HOLD_MS ? q.why : undefined;
-      let hold = onHold ?? (restart || this.fullFor(s) || refused);
+      let hold = onHold ?? (restart || this.fullFor(s, true) || refused);
       // w1532: a paused machine's worker hands its requests back instead of waiting for the unpause; the message goes with them.
       // w6381: the check reads only (MachinePause.heldResume) and runs inside the memo; only the drop empties it. Run in free(),
       // each message held on a computer (beast's daemon dropping) made the next one build claims and places again (1.1-1.7 s
@@ -2511,10 +2861,9 @@ export class SessionManager {
         continue;
       }
       const mid = s.info.machineId;
-      if (mid && offline.has(mid) ? this.deliver(s, q, now, held, drop) : free(() => this.deliver(s, q, now, held, drop))) sent++;
+      if (mid && offline.has(mid) ? this.deliver(s, q, now, held, drop) : free(() => this.deliver(s, q, now, held, drop))) this.drainPass!.sent++;
       else if (mid && OFFLINE.test(this.deliverError ?? '') && this.deliverError!.startsWith(`machine ${mid} `)) offline.add(mid);
     }
-    return sent;
   }
 
   /** w6513: why the last deliver's send failed (drainOnce's offline machines), or undefined once it went. */
@@ -2523,6 +2872,19 @@ export class SessionManager {
   /** One queued message nothing holds goes to its session's process (drainOnce): true once sent, else kept or given up. */
   private deliver(s: SessionHandle, q: QueuedSend, now: number, held: Set<string>, drop: () => void): boolean {
     this.deliverError = undefined;
+    const waits = this.resumeWaits(q.id, q.resumeOf);
+    if (waits === true) {
+      drop();
+      return false;
+    }
+    if (waits) {
+      held.add(q.id);
+      if (q.why !== waits) {
+        q.why = waits;
+        this.saveQueue();
+      }
+      return false;
+    }
     try {
       this.lastResumeOf.set(q.id, q.resumeOf);
       s.send(q.text, q.from, q.uuid, q.images, q.requestedBy, q.attachments, !!q.relay);
@@ -2533,6 +2895,7 @@ export class SessionManager {
       // tried again on the next pass, given up only after QUEUE_HOLD_MS, or POOL_HOLD_MS while only its pool holds it (w1129).
       const why = (e as Error).message;
       this.deliverError = why;
+      if (q.resumeOf) this.resumeRefused?.(q.resumeOf.work, q.id);
       // w5921: the dispatcher waits for its pool's reset like a worker (a weekly reset can be days away), but parks nothing.
       const pool = (s.info.kind === 'worker' || (s.info.kind === 'orchestrator' && s.info.orchestratorRole === 'dispatcher')) && poolHeld(e);
       if (pool !== (q.on === 'pool')) {
@@ -2570,6 +2933,10 @@ export class SessionManager {
     // The orchestration worker (w597, server/opsWorker.ts) hears only Lothsahn's and Ben's own orchestrators (through
     // OpsWorker.send), its own wake_me and a restart's resume: no other sender, a harness notice included, reaches it.
     if (s.info.kind === 'ops' && !opts.ops) throw new Error(OPS_SEND_REFUSED);
+    // w11621: a worker marked "do not resume" never starts: a person's or an orchestrator's message is answered at once, and
+    // the harness's own (a check-in, a gate's resume, a ledger event, a restart's resume) is kept until the mark is cleared.
+    const marked = noResumeText(s.info);
+    if (marked && from !== 'system') throw new Error(`not delivered: ${marked}`);
     // w1128: a gate's resume for a request blocked again (or closed) since does not go; its request keeps it for the new gates.
     const stale = opts.resumeOf ? this.staleResume?.(opts.resumeOf.work, id, opts.resumeOf.note) : undefined;
     if (stale) {
@@ -2578,6 +2945,7 @@ export class SessionManager {
     }
     const queue = (why: string, on: 'capacity' | 'machine' | 'pool', account = false) =>
       this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why, on, ...(account ? { account } : {}) });
+    if (marked) return this.queue.find((q) => q.id === id && q.from === from && q.text === text)?.uuid ?? queue(marked, 'machine');
     // A worker whose person's Claude pool is held (w1129): its message waits for the pool, never refused or dropped. On
     // 2026-10-12 every wake-up, gate resume and dispatcher follow-up to lothsahn's workers was refused this way for hours.
     const pooled = (e: unknown) => s.info.kind === 'worker' && poolHeld(e);
@@ -2609,7 +2977,12 @@ export class SessionManager {
     // later message to a session that already has one waiting, so its messages keep their order.
     const full = this.fullFor(s);
     // A released worker's machine offline is a machine to wait for, not capacity (w643).
-    if (full) return queue(full, OFFLINE.test(full) ? 'machine' : 'capacity');
+    if (full) {
+      const uuid = queue(full, OFFLINE.test(full) ? 'machine' : 'capacity');
+      // w11131: only new workers' held messages are ahead of it: the queue is taken in order now, not at the next 30 s pass.
+      if (!this.fullFor(s, true)) this.drainSoon();
+      return uuid;
+    }
     const earlier = isMidTurn(s.info) ? undefined : this.queue.find((q) => q.id === id);
     if (earlier) return queue('an earlier message to it is still waiting', earlier.on ?? 'capacity');
     // What refuses a held first prompt now (its machine's daemon outdated or offline, the host guard) is its machine.
@@ -2622,10 +2995,14 @@ export class SessionManager {
     } else this.checkStart(id, opts.bypassGate, from);
     // w2043: a pilot worker whose pull request merged goes on in a fresh session; the message goes there.
     if (this.freshStart?.(s, { text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}) })) return '';
+    const waits = this.resumeWaits(id, opts.resumeOf);
+    if (waits === true) return '';
+    if (waits) return queue(waits, 'machine');
     try {
       this.lastResumeOf.set(id, opts.resumeOf);
       return s.send(text, from, undefined, images, opts.requestedBy, opts.attachments, !!opts.relay, !!opts.joins);
     } catch (e) {
+      if (opts.resumeOf) this.resumeRefused?.(opts.resumeOf.work, id);
       if (pooled(e)) {
         const uuid = queue((e as Error).message, 'pool');
         this.parkOnPool(s, e);
@@ -2660,8 +3037,24 @@ export class SessionManager {
     const s = this.get(id);
     // A worker compacts only by itself, FF Factory's automatic compaction (w1469): never on a message.
     if (s.info.kind !== 'orchestrator' && !(s.info.kind === 'worker' && auto)) throw new Error('/compact is for the orchestrators\' chats');
+    const marked = noResumeText(s.info);
+    if (marked) throw new Error(marked);
     if (!s.compact) throw new Error('this session cannot be compacted from here');
     return s.compact(instructions, by, auto);
+  }
+
+  /** Every message kept for session `id`, the ones parked on its Claude pool included, oldest first (w11621). */
+  waitingFor(id: string): readonly QueuedSend[] {
+    return this.queue.filter((q) => q.id === id);
+  }
+
+  /** w11621: mark a worker "do not resume", or clear the mark (undefined): its kept messages then go in order, as any others. */
+  setNoResume(id: string, mark: NoResume | undefined) {
+    const s = this.get(id);
+    if (mark) s.info.noResume = mark;
+    else delete s.info.noResume;
+    this.store.putSession(s.info);
+    this.drainSoon();
   }
 
   /** Rename a session: one line, at most 80 characters. Returns the stored title. */
@@ -2675,10 +3068,11 @@ export class SessionManager {
     return t;
   }
 
-  remove(id: string) {
+  /** `by`: who asked, in words, for its machine's log of what is deleted with it (w11600). */
+  remove(id: string, by?: string) {
     const s = this.get(id);
     s.stop();
-    s.dispose?.();
+    s.dispose?.(by);
     this.sessions.delete(id);
     this.store.removeSession(id);
     // The transcript outlives its session while its request's spend is being looked at (w859): the data guard deletes it then.

@@ -262,7 +262,11 @@ test('port registry (review 15): a FIFO or a link at ports.json is put aside at 
   const dir = tmpDir('w8106-ports-', t);
   const file = path.join(dir, 'ports.json');
   mkfifo(file);
+  // The registry waits for the disk (fsync) before its rename: a second and more on a busy runner (w11564), which says nothing of the FIFO.
+  const synced = t.mock.method(fs, 'fsyncSync', () => {});
   const port = quick(() => portRegistry(file, { lockWaitMs: 0 }).port('slot:x:slot1'));
+  assert.equal(synced.mock.callCount(), 1);
+  synced.mock.restore();
   assert.equal(typeof port, 'number');
   assert.ok(fs.readdirSync(dir).some((n) => n.startsWith('ports.json.bad-')), 'the FIFO put aside');
   assert.ok(fs.lstatSync(file).isFile());

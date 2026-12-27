@@ -33,6 +33,14 @@
 #                                       join the tailnet as a tagged node and open the Funnel to the portal
 #   fffctl gh-login --token-file FILE   the portal's GitHub token (a fine-grained token on a machine user)
 #   fffctl base-clone                   clone the game repo for the orchestrators' reads (needs gh-login first)
+#   fffctl base-clone check             read only (w11649): does that clone hold anything that is not on GitHub, and does
+#                                       anything on this computer still need it? Prints a plan id, and exits 1 on any doubt
+#   fffctl base-clone save --plan ID --by ben|lothsahn
+#                                       copy what exists only there to data/base-clone-saved/ID
+#   fffctl base-clone remove --plan ID --by ben|lothsahn
+#                                       check again and empty its folder, which stays: chats run in it. Refused on any doubt
+#   fffctl base-clone restore --by ben|lothsahn
+#                                       undo a removal: a fresh clone from GitHub (what base-clone alone does)
 #   fffctl backup                       an encrypted backup now (fff-backup.timer does it every day)
 #   fffctl backup-config --target USER@HOST --recipients-file FILE
 #                                       where the backups go (BACKUP_SSH_TARGET in /etc/fff/fff.conf) and the age public
@@ -129,7 +137,9 @@
 #                                       --off takes it back, never from the last admin. probe (w8913) signs a throwaway member
 #                                       login holding those projects in at the running portal, checks its tabs and each
 #                                       project's gate, prints PASS or FAIL per check and deletes the login (never a password);
-#                                       --like LOGIN holds the projects that login holds. add makes a member login of those
+#                                       --like LOGIN holds the projects that login holds; --open REFS (w11564) also opens
+#                                       these files in the one project named, as its page does: uploads/<session>/<id>,
+#                                       att_<id>, /srv/fff/review/<topic>/<file>, with commas between. add makes a member login of those
 #                                       projects with a random password nobody keeps: its person sets theirs from the one-time
 #                                       link the admin makes on Settings > Projects & People, or from link: that link, printed
 #                                       for the admin who asked (--by), who gets it in their chat and sends it on (w8913)
@@ -146,6 +156,8 @@
 #   fffctl migrate --key | --dry-run-copy | --rollback-dry-run | --cut-over [--ssh USER@HOST]
 #                                       move the portal from BEAST into this VM, pulling its config, data and conversations
 #                                       over ssh (deploy/vm/RUNBOOK.md "Dry run" and "Cut-over"; fffctl migrate --help)
+#   fffctl migrate --leftovers [--all]  what the cut-over left in /srv/fff/migrate/stage, compared with the portals (w11650);
+#                                       read only. --remove-leftovers --by LOGIN --seen ID [--lose N] removes that one folder
 set -o errexit -o nounset -o pipefail
 # Not root: the same command again through sudo (the VM's admin account has it without a password).
 if [ "$(id -u)" -ne 0 ] && [ "${FFF_TEST_NOROOT:-}" != 1 ]; then exec sudo -- "$0" "$@"; fi
@@ -154,6 +166,7 @@ if [ "$(id -u)" -ne 0 ] && [ "${FFF_TEST_NOROOT:-}" != 1 ]; then exec sudo -- "$
 need_root
 load_conf
 HOLD=/run/fff/portal.hold
+H4_MARK=$DATA/migrate-h4.mutating # fff-migrate-h4 (w9971): a split began and did not finish; the portal stays held
 
 restart_request() {
   # $1 drain (auto|false), $2 minutes, $3 reason, $4 update (true|false)
@@ -283,7 +296,14 @@ cmd_watchdog() {
 cmd_status() {
   local cur prev h
   cur=$(readlink -e "$CURRENT" 2>/dev/null || echo none); prev=$(readlink -e "$PREVIOUS" 2>/dev/null || echo none)
-  echo "portal: $(systemctl is-active fff-portal.service) (pid $(main_pid))$([ -e "$HOLD" ] && echo ', HELD until reboot (fffctl start)')"
+  if [ -e "$H4_MARK" ]; then
+    h=", HELD: an H4 migration stopped mid-split, so the data may be half changed ($H4_MARK). Roll back (fffctl migrate-h4 rollback --by ben), or fffctl start once the data is known to be good"
+  elif [ -e "$HOLD" ]; then
+    h=', HELD until reboot (fffctl start)'
+  else
+    h=""
+  fi
+  echo "portal: $(systemctl is-active fff-portal.service) (pid $(main_pid))$h"
   h=$(health_json 2>/dev/null || echo 'no answer')
   echo "  /api/health: $h"
   echo "  release: $(basename "$cur") ($(release_sha "$cur" || true)); previous: $(basename "$prev")"
@@ -308,7 +328,7 @@ cmd_status() {
   echo "  funnel: $(tailscale funnel status 2>/dev/null | grep -m1 -o 'https://[^ ]*' || echo none)"
   echo "units (the watchdog in fff-health restarts a failed or stopped one every 30 s):"
   print_units
-  echo "base clone: $([ -d "$BASE_PATH/.git" ] && as_fff git -C "$BASE_PATH" log -1 --format='%h %cr' || echo 'none (fffctl base-clone)')"
+  echo "base clone: $([ -d "$BASE_PATH/.git" ] && as_fff git -C "$BASE_PATH" log -1 --format='%h %cr' || { [ -e "$DATA/base-clone-none.json" ] && echo 'none, removed on purpose (fffctl base-clone restore brings it back)'; } || echo 'none (fffctl base-clone)')"
   backup_status_lines
   systemctl list-timers --no-pager 'fff-*' 2>/dev/null | head -n 6
 }
@@ -511,11 +531,59 @@ cmd_gh_login() {
 }
 
 cmd_base_clone() {
+  local action=${1:-} plan="" by="" self
+  [ $# -eq 0 ] || shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --plan) plan=${2:-}; shift ;;
+      --by) by=${2:-}; shift ;;
+      *) die "base-clone $action: unknown option $1" ;;
+    esac
+    shift || die "base-clone $action: its last option lacks a value"
+  done
+  case "$action" in
+    '' | check) [ -z "$plan$by" ] || die "base-clone $action takes nothing more" ;;
+    restore) [ -z "$plan" ] || die "base-clone restore takes no --plan" ;;
+    save | remove) [[ $plan =~ ^[0-9a-f]{12}$ ]] || die "base-clone $action --plan ID (12 hex digits, from fffctl base-clone check) --by ben|lothsahn" ;;
+    *) die "base-clone takes nothing, or check, save, remove or restore, not $action" ;;
+  esac
+  case "$action" in
+    save | remove | restore) [ "$by" = ben ] || [ "$by" = lothsahn ] || die "base-clone $action --by ben|lothsahn: the person who said so" ;;
+  esac
+  # From the ops worker's unit (fff-ops@): no way to GitHub there, and /home is hidden, so the search for other clones that
+  # borrow from this one would have a gap. The same command then runs as a unit of its own, and this waits for it.
+  if [ -n "$action" ] && [ "${FFF_TEST_NOROOT:-}" != 1 ] && [ "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ]; then
+    self=$(readlink -f "$0")
+    exec systemd-run --quiet --wait --pipe --collect "$self" base-clone "$action" ${plan:+--plan "$plan"} ${by:+--by "$by"}
+  fi
+  case "$action" in
+    check) base_clone_js check ;;
+    save | remove)
+      # Not while fff-base-refresh fetches into it, and no refresh starts meanwhile.
+      if [ "${FFF_TEST_NOROOT:-}" != 1 ]; then
+        install -d -m 0755 /run/fff
+        exec 9>/run/fff/base-refresh.lock
+        flock -w 120 9 || die "a refresh of the base clone is running (fff-base-refresh): try again"
+      fi
+      base_clone_js "$action" --plan "$plan" --by "$by"
+      ;;
+    *) base_clone_make ;;
+  esac
+}
+
+base_clone_js() {
+  local action=$1
+  shift
+  (cd "$CURRENT" && node server/baseCloneRemoval.ts "$action" "$FFF_ROOT" "$BASE_PATH" "$BASE_REPO_URL" "$FFF_USER" "$@")
+}
+
+base_clone_make() {
   if [ -d "$BASE_PATH/.git" ]; then echo "base clone exists at $BASE_PATH ($(as_fff git -C "$BASE_PATH" log -1 --format='%h %cr'))"; return 0; fi
   install -d -m 0700 -o "$FFF_USER" -g "$FFF_USER" "$(dirname "$BASE_PATH")"
   echo "cloning $BASE_REPO_URL ($BASE_BRANCH) into $BASE_PATH without LFS files"
   as_fff git clone --quiet --branch "$BASE_BRANCH" "$BASE_REPO_URL" "$BASE_PATH"
   as_fff git -C "$BASE_PATH" checkout --quiet --detach "origin/$BASE_BRANCH"
+  rm -f "$DATA/base-clone-none.json" # it is back: from now on a missing clone is a fault again (server/baseClone.ts)
   systemctl start fff-base-refresh.timer
   echo "done: $(du -sh "$BASE_PATH" | cut -f1)"
 }
@@ -655,7 +723,7 @@ cmd_state() {
     --argjson healthy "$(health_json >/dev/null 2>&1 && echo true || echo false)" \
     --argjson vaultKey "$([ -s "$FFF_VAULT_KEY" ] && echo true || echo false)" \
     --argjson joined "$joined" --arg ip "$ip" --arg funnel "${funnel%/}" --argjson gh "$gh" \
-    --argjson base "$([ -d "$BASE_PATH/.git" ] && echo true || echo false)" \
+    --argjson base "$({ [ -d "$BASE_PATH/.git" ] || [ -e "$DATA/base-clone-none.json" ]; } && echo true || echo false)" \
     --argjson config "$(jq -c '{ownerName: (.ownerName // ""), publicUrl: (.publicUrl // "")}' "$cfg" 2>/dev/null || echo '{}')" \
     --arg target "$BACKUP_SSH_TARGET" \
     --argjson recipients "${nkeys:-0}"     --argjson pinned "$([ -z "$(backup_pin_problem)" ] && echo true || echo false)"     --argjson last "$(jq -c '{at, result, why, verified, name, size}' "$FFF_STATE_DIR/backup.json" 2>/dev/null || echo null)"     --argjson drill "$(jq -c '{at, result, source, problems}' "$FFF_STATE_DIR/backup-drill.json" 2>/dev/null || echo null)" \
@@ -718,6 +786,7 @@ declare -A CONF_CHECK=(
   [WATCHDOG_MAX_ATTEMPTS]=int:1:100 [WATCHDOG_HEALTHY_SEC]=int:1:86400 [UPDATE_VERIFY_MIN]=int:1:120
   [UPDATE_VERIFY_SEC]=int-or-empty:10:7200 [RELEASES_KEEP_EXTRA]=int:0:20 [NODE_MAJOR]=int:20:99 [BASE_BRANCH]=ref
   [BACKUP_REMOTE_DIR]=relpath [BACKUP_KEEP]=int:1:365 [BACKUP_INCLUDE_REVIEW]=yesno [BACKUP_TIME]=hhmm
+  [H4_COPY_WRITE_MBPS]=int:0:2000
 )
 # When a change takes effect. Nothing here restarts anything.
 conf_when() {
@@ -729,6 +798,7 @@ conf_when() {
     BASE_BRANCH) echo "at the next base clone refresh (fff-base-refresh)" ;;
     BACKUP_TIME) echo "only at the next fffctl update (its install.sh writes fff-backup.timer from it)" ;;
     BACKUP_*) echo "at the next backup" ;;
+    H4_*) echo "at the next fffctl migrate-h4 dry-run or apply" ;;
   esac
 }
 declare -A CONF_REFUSED=(
@@ -741,6 +811,8 @@ declare -A CONF_REFUSED=(
   [BASE_REPO_URL]="the repo the orchestrators read as the game's"
   [FFF_ROOT]="the VM's layout: the folders root writes and hands to the portal's account"
   [FFF_USER]="the VM's layout: the portal's account"
+  [FFF_BUILD_USER]="the VM's layout: the release build account (w5523)"
+  [FFF_BUILD_HOME]="the VM's layout: the release build account's home (w5523)"
   [FFF_PORT]="the VM's layout: must match config.json's port"
   [BASE_PATH]="the VM's layout: must match config.json's repo.basePath"
   [OPS_USER]="the orchestration worker's own fence: its account"
@@ -793,7 +865,10 @@ conf_has() { grep -qE "^[[:space:]]*(export[[:space:]]+)?$1=" "$FFF_CONF" 2>/dev
 conf_get_one() {
   local k=$1 why src=default
   why=$(conf_refused "$k")
-  if [ -n "$why" ]; then echo "$k=<redacted> (a person's: $why)"; return; fi
+  if [ -n "$why" ]; then
+    if [ -z "${!k:-}" ]; then echo "$k=(empty) (a person's: $why)"; else echo "$k=<redacted> (a person's: $why)"; fi
+    return
+  fi
   if conf_has "$k"; then src="set in $FFF_CONF"; fi
   echo "$k=$(conf_show "${!k:-}") ($src)"
 }
@@ -1108,7 +1183,7 @@ cmd_backup_fetch() {
   [ -n "$BACKUP_SSH_TARGET" ] || die "backups are off (BACKUP_SSH_TARGET is empty)"
   pin=$(backup_pin_problem)
   [ -z "$pin" ] || die "$pin"
-  work=$(mktemp -d)
+  work=$(mktemp -d "${TMPDIR:-/tmp}/fffctl.XXXXXX")
   # shellcheck disable=SC2064
   trap "rm -rf '$work'" EXIT
   if [ -z "$name" ]; then
@@ -1156,7 +1231,7 @@ cmd_backup_config() {
   fi
   if [ "$set_target" = 1 ]; then
     case "$target" in "" | [A-Za-z0-9._-]*@[A-Za-z0-9._-]*) ;; *) die "--target is user@host (or \"\" for off), not '$target'" ;; esac
-    tmp=$(mktemp)
+    tmp=$(mktemp "${TMPDIR:-/tmp}/fffctl.XXXXXX")
     { grep -v '^BACKUP_SSH_TARGET=' "$FFF_CONF" 2>/dev/null || true; echo "BACKUP_SSH_TARGET=$target"; } >"$tmp"
     install -m 0644 "$tmp" "$FFF_CONF"
     rm -f "$tmp"
@@ -1340,15 +1415,22 @@ case "${1:-status}" in
   status) cmd_status ;;
   units) shift; cmd_units "$@" ;;
   watchdog) shift; cmd_watchdog "$@" ;;
-  logs) shift; exec journalctl -u fff-portal.service -u fff-update.service -u fff-health.service --no-pager -n 200 "$@" ;;
+  logs)
+    shift
+    if [ "${1:-}" = migrate-h4 ]; then
+      shift
+      exec journalctl -u fff-migrate-h4.service --no-pager -n 200 "$@"
+    fi
+    exec journalctl -u fff-portal.service -u fff-update.service -u fff-health.service --no-pager -n 200 "$@"
+    ;;
   restart) shift; cmd_restart "$@" ;;
   update) shift; cmd_update "$@" ;;
   rollback) cmd_rollback ;;
   prepare-shutdown) shift; cmd_prepare_shutdown "$@" ;;
-  start) rm -f "$HOLD"; systemctl start fff-portal.service; wait_healthy 180 && echo "portal up" ;;
+  start) rm -f "$H4_MARK" "$HOLD"; systemctl start fff-portal.service; wait_healthy 180 && echo "portal up" ;;
   tailscale-join) shift; cmd_tailscale_join "$@" ;;
   gh-login) shift; cmd_gh_login "$@" ;;
-  base-clone) cmd_base_clone ;;
+  base-clone) shift; cmd_base_clone "$@" ;;
   backup) exec systemctl start --wait fff-backup.service ;;
   backup-config) shift; cmd_backup_config "$@" ;;
   backup-fetch) shift; cmd_backup_fetch "$@" ;;

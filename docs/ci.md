@@ -152,6 +152,30 @@ Known causes, so a future failure can be named at once:
   been about 20% slower than a passing one all the way through. The in-flight list then named 380 files "running": node
   24 sends a file's own entry no `test:pass`, only `test:complete`, which the reporter now reads too. If a shard nears
   400 s again, add a fourth.
+  It went to four in w8987 and to five in w11267: on 2026-12-25 the four jobs took 338-624 s each over 16 runs in an
+  hour (measured), and shard 2 of run 51704080924 hit the watchdog with no test failing. Its in-flight list named a
+  `procsBroker.test.ts` test as running for 317 s, but that file's process had already ended: the test after it
+  replaces `process.stdout.write`, which node also reports through, so the end of the one before was lost.
+  It went to six in w11484: on 2026-12-26 the five jobs took 335-601 s each over 7 runs (measured), and run 51878726880
+  hit the watchdog twice on shard 3 with no test failing.
+  **The unit-test shards** (w11543): `scripts/test-shards.ts` deals the files out by the times recorded in
+  `.github/unit-test-times.json`. Node's `--test-shard` dealt them in turn: in run 51883625217 (six shards) one shard got
+  708 s of file time and another 1097 s, and the jobs took 278-398 s (measured). One file's time differs by up to half from run to run (measured), so take the
+  times from three runs or more. A new file needs no entry; the coverage job
+  fails on a test file no shard ran and warns when the shards have grown uneven. Then record the times again from a few
+  green runs: each shard's times are its `unit-times-<shard>` artifact, one folder per run.
+
+      gh run download <run> -R Final-Factory/ff-factory -p 'unit-times-*' -D "$TMPDIR/times-<run>"
+      node scripts/test-shards.ts --record "$TMPDIR/times-<run>" ... -- server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts
+
+  The coverage merge at the end is not the cost: 3-5 s a shard (measured, same run). Node's compile cache
+  (`NODE_COMPILE_CACHE`) saved 14% CPU on 59 files, but line coverage read 52.5% instead of 54.5%, so it is not used.
+  What is used instead is `scripts/stripCache.ts` (`FF_STRIP_CACHE`): every test file is a process of its own, and one that
+  loads the portal's code strips the types of about 640 files; a shard now does that once and the others read the result.
+  50 short test files took 25 s of CPU instead of 40 s, with the same coverage but for the noise between two runs
+  (measured). The text must be the one node makes itself, `sourceURL` line included, or the merge counts every line as run.
+  Look at the slowest files first: `liveIdleDaemon` waited for two 30 s ticks (62 s, 7 s with the tick called), and
+  `prepush` ran shellcheck over every script twice (measured).
   A file that alone takes most of a shard is split by topic, since node shards whole files (w5826): orchestrators.test.ts
   (481.7 s on Windows) became nine `server/orchestrators*.test.ts` of 44-110 s and machineSandboxes.test.ts (199.2 s) three
   of 75-91 s (measured, Windows run 45700790046). The helpers go to an exported `*TestKit.ts`, which, as a non-test file,
@@ -169,6 +193,16 @@ shellcheck or gitleaks (or bash, on Windows) skips that step with a `SKIPPED` li
 get the whole check. No git hook is installed: a sandbox is a worktree, so a hook would land in the hooks folder every
 worktree and the person's own clone share, and would run on pushes nobody asked it for. `scripts/prepush.test.ts` plants a
 shellcheck finding, a fake key and a personal email, and fails if the check misses any.
+
+### No new synchronous call on the daemon's loop (w10397)
+
+`scripts/check-sync-calls.ts` runs in CI's checks job on every pull request, and in `prepush`. It counts the `...Sync(` calls
+in the changed files that `machine/daemon.ts` loads and fails when the branch adds more than it takes away: each one stops
+the whole daemon while the disk is slow (LothDesktop: up to 62.9 s). Use `fs.promises`, or a check on a thread
+(`startCheck` in `server/startChecks.ts`, `offLoop` in `server/fsChecks.ts`) when several calls must be one step. Where a
+synchronous call is right (a thread, a helper process, start-up, a step nothing may come between), write why on its line or
+the line above, `// sync-ok: <why>`, or once for a file that never runs on the loop, `// sync-ok-file: <why>`. It compares with
+main as it is, not with a kept list, so main itself cannot fail it.
 
 ## npm audit
 

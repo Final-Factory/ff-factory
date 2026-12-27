@@ -52,6 +52,7 @@ export const elevatedCheckContext = (root?: string, here = HERE) => ({
   platform: process.platform,
   ...(root ? { root } : {}),
   firewallScript: path.join(here, 'firewall.ps1'),
+  defenderScript: path.join(here, 'defender.ps1'),
   devDriveScript: path.join(here, 'devdrive.ps1'),
   adminKeysFile: authorizedKeysFile('win32', os.homedir(), true),
 });
@@ -78,6 +79,10 @@ export async function runElevatedSteps(steps: ElevatedStep[], log: string, o: { 
       if (s.kind === 'firewall') {
         const r = await run(systemExe(POWERSHELL), [...s.args, '-LogFile', log]);
         if (r.code !== 0) throw new Error(`firewall.ps1 exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-400)}`);
+      } else if (s.kind === 'defender') {
+        // w9743: Dev Drive Defender trust, performance mode, and scoped path exclusion; prints FFW-DEFENDER {json}.
+        const r = await run(systemExe(POWERSHELL), [...s.args, '-LogFile', log], 120_000);
+        if (r.code !== 0) throw new Error(`defender.ps1 exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-400)}`);
       } else if (s.kind === 'authorize-key') {
         // w7957: an enforce machine's step is strict (one line, duplicates removed, from= never dropped).
         const r = s.strict ? strictIn(s.file, s.line) : authorizeIn(s.file, s.line);

@@ -38,9 +38,9 @@ Stored in `data/state.json` (`StandingAgent` in `shared/types.ts`), in the porta
 - Each agent owns one Claude session (kind `standing`) for its whole life. A run resumes that
   session with a short `[run]` message (trigger, budget left, "read NOTES.md, do the job, update
   NOTES.md, end with a summary"). When the turn ends, the server stops the process. Between runs
-  the agent is asleep and does not count toward its machine's agent cap. During a run it does: the cap counts the
+  the agent is asleep and does not count toward its machine's agent limit. During a run it does: the cap counts the
   machine's sandbox agents and standing agents mid-turn together (w536, `agentCap` in `server/machines.ts`:
-  `max_sandbox_agents`, else every sandbox full; 2 on a machine without sandboxes).
+  its agent limit, `machine_settings` `agentLimit`, w10894).
 - **No overlap.** An agent has at most one pending or active run. A schedule tick that comes due
   while a run is active is recorded as `skipped (previous run still going)`.
 - **Limit full.** A due run is queued (dashboard: "Queued for a slot"; w643: capacity is Queued, its machine offline
@@ -192,7 +192,8 @@ that way, and links those four to w524 (`DELEGATIONS_HANDLED`, server/standing.t
 ## Example charter (documentation only)
 
 A PR reviewer, with trigger `every 30 minutes`, groups `shell_read` + `github_comment`, budget
-$3/run and $15/day. It needs `gh auth login` on its machine; comments post as that account.
+$3/run and $15/day. Its `gh` runs on its person's vault GitHub token ([vault.md](vault.md) section 13); comments post as
+that account. Nobody signs `gh` in on its machine (w11633).
 
 > Review open, non-draft pull requests on example-org/example-game. Each run: list them with
 > `gh pr list -R example-org/example-game --state open --json number,title,headRefOid,isDraft,author`.

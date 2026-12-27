@@ -17,10 +17,11 @@
 // prints a token except the helper's answer to git on its stdout, which is git's protocol.
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { threadId } from 'node:worker_threads';
 import { gitSpawnSync } from '../server/safeGit.ts';
 import { appNamesOf, appTokenFor, ghRepoOf, gitRemoteRepo, repoKey, type GhAppToken } from '../shared/githubAppRoute.ts';
 import { isMainModule } from './isMain.ts';
+import { realThrottleDeps, spawnGh, withGhThrottle } from './ghThrottleClient.ts';
 
 export const GH_APP_DIR = 'gh-app';
 export const GH_APP_FILE = 'tokens.json';
@@ -53,8 +54,13 @@ export const sessionTokensFile = (sessions: string, sessionId: string) => {
  */
 export function writeSessionTokens(file: string, apps: readonly string[], tokens: readonly GhAppToken[]) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ apps, tokens: tokens.filter((t) => apps.includes(t.app)) }), { mode: 0o600 });
+  replacePrivate(file, { apps, tokens: tokens.filter((t) => apps.includes(t.app)) });
+}
+
+/** Whole and 0600: a temporary file, then a rename. The daemon's thread and its event loop never share a temporary name (w11127). */
+function replacePrivate(file: string, body: object) {
+  const tmp = `${file}.${process.pid}-${threadId}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(body), { mode: 0o600 });
   fs.chmodSync(tmp, 0o600);
   fs.renameSync(tmp, file);
 }
@@ -71,38 +77,61 @@ export function sessionApps(file: string): string[] {
 
 /**
  * New tokens from the portal (gh_app_tokens): every run's own file is written again with its own apps' tokens. A file whose
- * session the daemon no longer runs (`live` says) and that is a day old is removed. Says what it could not write.
+ * session the daemon no longer runs (`live` says) and that is a day old is removed. Says what it could not write, and answers
+ * the sessions whose folder it removed.
  */
-export function refreshSessionTokens(sessions: string, tokens: readonly GhAppToken[], live: (sessionId: string) => boolean, say: (line: string) => void = () => {}, now = Date.now()) {
+export function refreshSessionTokens(sessions: string, tokens: readonly GhAppToken[], live: (sessionId: string) => boolean, say: (line: string) => void = () => {}, now = Date.now()): string[] {
+  const removed: string[] = [];
   let names: string[];
   try {
     names = fs.readdirSync(sessions, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
   } catch {
-    return;
+    return removed;
   }
   for (const n of names) {
     const dir = path.join(sessions, n);
     const file = path.join(dir, 'tokens.json');
     try {
       if (!live(n)) {
-        if (now - fs.statSync(dir).mtimeMs > 24 * 3_600_000) fs.rmSync(dir, { recursive: true, force: true });
+        if (now - fs.statSync(dir).mtimeMs > 24 * 3_600_000) {
+          fs.rmSync(dir, { recursive: true, force: true });
+          removed.push(n);
+        }
         continue;
       }
       if (!fs.existsSync(file)) continue;
-      writeSessionTokens(file, sessionApps(file), tokens);
+      const apps = sessionApps(file);
+      // Never makes the folder: a run removed meanwhile stays removed.
+      replacePrivate(file, { apps, tokens: tokens.filter((t) => apps.includes(t.app)) });
     } catch (e) {
+      if (!fs.existsSync(dir)) continue;
       say(`github apps: could not write ${n}: ${(e as Error).message}`);
     }
   }
+  return removed;
+}
+
+/**
+ * What the portal's new tokens change on disk, as the daemon's thread does it (w11127): the machine's file, then every run's.
+ * On BEAST these writes held the event loop. `live` is who ran when the tokens came; `removed` names the folders it took away,
+ * so the daemon can make the file again of a run that started meanwhile.
+ */
+export function saveGhAppTokens(appDir: string, tokens: readonly GhAppToken[], live: readonly string[]): { said: string[]; removed: string[] } {
+  const p = ghAppPaths(appDir);
+  const said: string[] = [];
+  try {
+    writeGhAppTokens(p.file, tokens);
+  } catch (e) {
+    said.push(`github apps: could not write the tokens' file: ${(e as Error).message}`);
+  }
+  const on = new Set(live);
+  return { removed: refreshSessionTokens(p.sessions, tokens, (id) => on.has(id), (l) => said.push(l)), said };
 }
 
 /** The tokens, written whole (a temporary file, then a rename), readable by this user only (0600; a Windows profile folder). */
 export function writeGhAppTokens(file: string, tokens: readonly GhAppToken[]) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ tokens }), { mode: 0o600 });
-  fs.chmodSync(tmp, 0o600);
-  fs.renameSync(tmp, file);
+  replacePrivate(file, { tokens });
 }
 
 /** The tokens in the file, or none (no file yet, or unreadable). */
@@ -243,7 +272,10 @@ export interface GhAppSetup {
  * shims' folder first on PATH (`pathKey`: "Path" on Windows).
  */
 export function ghAppRunEnv(specEnv: Record<string, string | undefined> | undefined, setup: GhAppSetup | undefined, pathKey: string, currentPath: string | undefined, sessionFile?: string): Record<string, string> {
-  if (!setup || !specEnv?.FF_GH_APP_NAMES || !specEnv.GH_TOKEN || !sessionFile) return {};
+  if (!setup || !specEnv?.GH_TOKEN) return {};
+  // w9813: every run with a GitHub token gets the shim first on its PATH, apps or none: its gh calls take the fleet's
+  // GitHub throttle (machine/ghThrottleClient.ts). Without apps the shim runs the real gh on the run's own token.
+  if (!specEnv.FF_GH_APP_NAMES || !sessionFile) return { [pathKey]: [setup.bin, currentPath].filter(Boolean).join(path.delimiter) };
   // Never the machine's file (w5547): the run reads only its own. FF_GH_APP_FILE names a file that holds nothing, for a helper
   // from before w5547 (lockout re-review B5): it skips gh-app/bin by it and reads no tokens, instead of running the shim again.
   return {
@@ -258,11 +290,11 @@ export function ghAppRunEnv(specEnv: Record<string, string | undefined> | undefi
  * Set a run up for its apps (w5547): its own tokens file, written now from the machine's file with the apps the portal named
  * in its spec, and the environment that points its git and gh at it. Undefined (and no file) for a run with no apps.
  */
-export function ghAppSessionSetup(o: { setup: GhAppSetup | undefined; sessions: string; sessionId: string; specEnv: Record<string, string | undefined> | undefined }): string | undefined {
+export function ghAppSessionSetup(o: { setup: GhAppSetup | undefined; sessions: string; sessionId: string; specEnv: Record<string, string | undefined> | undefined; tokens?: readonly GhAppToken[] }): string | undefined {
   if (!o.setup || !o.specEnv?.FF_GH_APP_NAMES || !o.specEnv.GH_TOKEN) return undefined;
   const file = sessionTokensFile(o.sessions, o.sessionId);
   if (!file) return undefined;
-  writeSessionTokens(file, appNamesOf(o.specEnv.FF_GH_APP_NAMES), readGhAppTokens(o.setup.file));
+  writeSessionTokens(file, appNamesOf(o.specEnv.FF_GH_APP_NAMES), o.tokens ?? readGhAppTokens(o.setup.file));
   return file;
 }
 
@@ -272,7 +304,7 @@ export const remotesOf = (cwd: string) => () => {
   return r.status === 0 ? r.stdout : '';
 };
 
-function main(argv: string[]): number {
+async function main(argv: string[]): Promise<number> {
   // The run's own file (w5547): only the apps its spec named. FF_GH_APP_NAMES still narrows, never widens.
   const tokens = readGhAppTokens(process.env.FF_GH_APP_SESSION_FILE);
   if (argv[0] === 'credential') {
@@ -292,9 +324,11 @@ function main(argv: string[]): number {
       process.stderr.write('gh: not found on PATH (the FF Factory gh shim found no gh after its own folder)\n');
       return 127;
     }
-    const env = { ...ghEnvFor(args, process.env, tokens, remotesOf(process.cwd()), Date.now()), FF_GH_APP_DEPTH: String(depth + 1) };
-    const r = spawnSync(gh, args, { stdio: 'inherit', env: env as NodeJS.ProcessEnv, windowsHide: false });
-    return r.status ?? 1;
+    const env = { ...ghEnvFor(args, process.env, tokens, remotesOf(process.cwd()), Date.now()), FF_GH_APP_DEPTH: String(depth + 1) } as NodeJS.ProcessEnv;
+    // w9813: through the fleet's GitHub throttle (a lease from the portal before it runs); the child is marked so a gh alias
+    // or extension that runs gh again is not counted twice. w9686: its console stays hidden on Windows (spawnGh).
+    const r = await withGhThrottle(args, env, spawnGh(gh, { ...env, FF_GH_THROTTLED: '1' }), realThrottleDeps(env, gh));
+    return r.code;
   }
   process.stderr.write('usage: ghApp.ts credential get | ghApp.ts gh [args]\n');
   return 2;
@@ -304,10 +338,11 @@ function main(argv: string[]): number {
 
 // Run when started directly (the gh shim, or git's credential helper).
 if (isMainModule(import.meta.filename)) {
-  try {
-    process.exit(main(process.argv.slice(2)));
-  } catch (e) {
-    process.stderr.write(`ghApp: ${(e as Error).message}\n`);
-    process.exit(2);
-  }
+  main(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    (e: unknown) => {
+      process.stderr.write(`ghApp: ${(e as Error).message}\n`);
+      process.exit(2);
+    },
+  );
 }

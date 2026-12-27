@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Waker } from './wake.ts';
+import { WAKE_SLICE, Waker } from './wake.ts';
 import { collectResume, waitingOnWakeLine, type SessionSnapshot } from './restart.ts';
 import { Store } from './store.ts';
 import type { SessionManager } from './sessions.ts';
@@ -36,6 +36,7 @@ function setup(t: { after: (fn: () => void) => void }) {
     send: (id: string, text: string) => (sent.push({ id, text }), 'u'),
   } as unknown as SessionManager;
   const w = new Waker(sessions, store);
+  w.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   let now = 1_000_000;
   w.now = () => now;
   t.after(() => {
@@ -115,6 +116,7 @@ test('wake_me: pending wakes survive a restart; one that came due while the serv
   } as unknown as SessionManager;
   let now = 1_000_000;
   const before = new Waker(sessions, store, file);
+  before.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   before.now = () => now;
   before.schedule('w1', 10, 'check the build');
   before.schedule('w2', 60, 'check CI');
@@ -127,6 +129,7 @@ test('wake_me: pending wakes survive a restart; one that came due while the serv
   t.mock.timers.enable({ apis: ['setTimeout'] });
   now += 20 * 60_000;
   const after = new Waker(sessions, store, file);
+  after.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   after.now = () => now;
   const lost: string[] = [];
   after.onLost = (id, _w, why) => lost.push(`${id} ${why}`);
@@ -207,6 +210,7 @@ test('w311: an idle machine worker waiting on a wake_me is not resumed, is named
   } as unknown as SessionManager;
   let now = Date.parse('2026-10-03T21:46:36Z');
   const before = new Waker(sessions, store, file);
+  before.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   before.now = () => now;
   before.schedule('f6b32781', 21, 'w283: run2 should be near 20 game min');
   // The restart: the old server's timers die, the new one restores from wakes.json.
@@ -214,6 +218,7 @@ test('w311: an idle machine worker waiting on a wake_me is not resumed, is named
   t.mock.timers.enable({ apis: ['setTimeout'] });
   now = Date.parse('2026-10-03T22:05:30Z');
   const after = new Waker(sessions, store, file);
+  after.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   after.now = () => now;
   assert.equal(after.restore(), 1);
   // Not resumed: between turns, no marks, no unanswered message, no drain.
@@ -229,4 +234,51 @@ test('w311: an idle machine worker waiting on a wake_me is not resumed, is named
   t.mock.timers.tick(2 * 60_000 + 6_000);
   assert.deepEqual(sent, [{ id: 'f6b32781', text: '[wake_me] Time is up. Your note: w283: run2 should be near 20 game min' }]);
   store.flush();
+});
+
+test('w10772: check-ins due together are delivered in stretches, once each and in order, with the loop free between', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-wake-'));
+  const store = new Store(dir);
+  t.after(() => {
+    store.flush();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  let clock = 0;
+  const sent: string[] = [];
+  const ids = Array.from({ length: 40 }, (_, i) => `w${i}`);
+  const sessions = {
+    sessions: new Map(ids.map((id) => [id, {}])),
+    get: () => ({}),
+    // Each delivery holds the loop 20 ms.
+    send: (id: string, text: string) => ((clock += 20), sent.push(`${id} ${text.split(': ')[1]}`), 'u'),
+  } as unknown as SessionManager;
+  const w = new Waker(sessions, store);
+  let now = 0;
+  w.now = () => now;
+  w.clock = () => clock;
+  for (const id of ids) w.schedule(id, 5, 'look');
+  now = 5 * 60_000;
+  t.mock.timers.tick(5 * 60_000 - 1);
+  assert.equal(sent.length, 0);
+  // How long each turn of the loop was held.
+  const blocks: number[] = [];
+  let from = clock;
+  const turnEnds = () => (blocks.push(clock - from), (from = clock));
+  t.mock.timers.tick(1);
+  turnEnds();
+  assert.ok(sent.length > 0 && sent.length < 40, 'the first are delivered in their own timer');
+  assert.equal(w.pending('w39')?.note, 'look', 'a waiting one is still pending');
+  // While they wait, one is cancelled and one replaced: neither is delivered on its old time.
+  w.cancel('w38');
+  w.schedule('w39', 10, 'later');
+  for (let i = 0; i < 40 && blocks.at(-1); i++) {
+    await new Promise((r) => setImmediate(r));
+    turnEnds();
+  }
+  assert.ok(Math.max(...blocks) <= WAKE_SLICE.ms + 20, `held for ${Math.max(...blocks)} ms, not 800`);
+  assert.deepEqual(sent, ids.slice(0, 38).map((id) => `${id} look`));
+  t.mock.timers.tick(10 * 60_000);
+  assert.equal(sent.at(-1), 'w39 later');
+  assert.equal(sent.length, 39);
 });

@@ -19,8 +19,9 @@ import type { Store } from './store.ts';
 import { emit } from './store.ts';
 import type { Identity } from './identity.ts';
 import type { BoardAnswer, Orchestrators } from './orchestrators.ts';
-import { escalationBrief, escalationSource, escalationTitle, escalationTriage, type Escalation } from './escalationRules.ts';
+import { escalationBrief, escalationSource, escalationStop, escalationTitle, escalationTriage, escalationWords, type Escalation } from './escalationRules.ts';
 import { diagnosisBrief, diagnosisKeys, diagnosisMatch, diagnosisSource, diagnosisTitle, diagnosisTriage, fixCovers, type Diagnosis } from './diagnosisRules.ts';
+import { GAME_REPOS, handoffBrief, handoffCapProblem, handoffConstraints, handoffFixCovers, handoffKeys, handoffMatch, handoffSource, handoffTitle, handoffTriage, type Handoff } from './reportRules.ts';
 
 /** What FFBox gets back for an escalation (docs/intake.md, "Escalations from Max"). */
 export type EscalationAnswer =
@@ -31,16 +32,23 @@ export type EscalationAnswer =
   | { status: 'skipped'; why: string }
   /** An intake diagnosis (w361) filed and waiting for a reviewer; `filed` then means it is approved. */
   | { status: 'held'; workId: string }
+  /** Handed-over reports (w10217) over their game's daily cap: nothing was filed, and FFBox offers them again later. */
+  | { status: 'capped'; why: string }
+  /** A planted test hand-off (w10217): what would have happened to a real one; nothing was filed or joined. */
+  | { status: 'test'; would: 'filed' | 'in_flight' | 'done' | 'skipped' | 'capped'; workId?: string; why: string }
   | { status: 'off' };
 import type { BoardCheckMessage, ProviderRequestMessage, ResultMessage, WorkReply } from './providerProtocol.ts';
 import { run } from './proc.ts';
 import { fetchBaseClone } from './baseFetch.ts';
+import { baseCloneNone } from './baseClone.ts';
+import { repoSlug } from './ciReadHealth.ts';
 import { ghRunner } from './githubTokens.ts';
 import {
   bugBrief,
   bugSource,
   bugTitle,
   bundleVersionOf,
+  byKind,
   capProblem,
   classifyBug,
   desyncTriage,
@@ -53,6 +61,7 @@ import {
   intakeSettings,
   parseBugThread,
   parseDevRequest,
+  reportKind,
   quoteUntrusted,
   cleanBlock,
   releaseDraft,
@@ -66,13 +75,14 @@ import {
   type DiscordMessage,
   type IntakeSettings,
 } from './intakeRules.ts';
-import { brokenNightDraft, mentionsScenario, NIGHT_BROKEN, NIGHT_REPORT_REF, nightlyReportBody, nightlyAgainLine, nightlyDraft, nightlyFailure, nightlyKey, nightlyReviewDraft, nightlyRunDraft, nightlySkip, nightStatus, parseNightlyJobs, type NightlyReport, type NightlyResult } from './nightlyRules.ts';
+import { brokenNightDraft, isCurrentNight, loadedRerunDraft, mentionsScenario, NIGHT_BROKEN, NIGHT_REPORT_REF, nightlyReportBody, nightlyAgainLine, nightlyDraft, nightlyFailure, nightlyKey, nightlyReviewDraft, nightlyRunDraft, nightlySkip, nightStatus, parseNightlyJobs, type NightlyReport, type NightlyResult } from './nightlyRules.ts';
 import { NIGHTLY_SENTRY, unattributedPerson } from './vault.ts';
 import { nextDaily } from './timers.ts';
 import type { NightlyReviewSettings, NightlyRunSettings } from './intakeRules.ts';
 import { isOpen } from './work.ts';
 import { linkedClosed, linkedDone, mergeCandidates, mergedBy, mergedText, parseLog, prNumberOf, type MergeRecord } from './mergedIntake.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { escalationCatchUp, escalationRef, fixLearnable, fixedByPr, followed, reportFixesOf, reportIdsOf, reportLines, reportObsoletesOf, reportSweep, type BoardWatch, type CatchUpLine, type ReportFix, type ReportObsolete, type ReportSweep } from './boardFollow.ts';
 import type { IntakeEntry, IntakeSummary, MaxEvent, NightlyNight, NightlyReview, ProviderConversation, ProviderConversationView, WorkAutoClosed, WorkItem, WorkSource, WorkSourceKind } from '../shared/types.ts';
@@ -147,11 +157,11 @@ export interface IntakeDeps {
   /** Whether a board answer may say `maybe` (else it says clear). server/index.ts: always, FFBox runs ffbox master. */
   takesMaybe?: () => boolean;
   /** The newest merged PRs of the repo (gh); the default asks gh. Undefined when it could not say: git alone is then used. */
-  mergedPrs?: () => Promise<MergeRecord[] | undefined>;
+  mergedPrs?: (repo?: string) => Promise<MergeRecord[] | undefined>;
   /** git in the base clone; the default runs it there. */
   git?: (args: string[]) => Promise<{ code: number; stdout: string }>;
   /** One pull request of the repo, if it merged (gh pr view); the default asks gh. */
-  prInfo?: (n: number) => Promise<MergeRecord | undefined>;
+  prInfo?: (n: number, repo?: string) => Promise<MergeRecord | undefined>;
   /** Tell FFBox a player's report is fixed (server/providers.ts pushReportFixed); false when it could not go. */
   pushReportFixed?: (fix: ReportFix) => boolean;
   /**
@@ -315,12 +325,9 @@ export class IntakeManager {
   flush() {
     clearTimeout(this.saveTimer);
     this.saveTimer = undefined;
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
-      console.warn('intake: could not save its state:', (e as Error).message);
-    }
+    saveJsonSoon(this.file, this.data, { ensureDir: true }, (e) => {
+      console.warn('intake: could not save its state:', e.message);
+    });
   }
 
   private changed() {
@@ -462,15 +469,16 @@ export class IntakeManager {
   /** A bug report into the ledger, for the system payer. */
   fileBug(r: BugReport): IntakeEntry['action'] {
     const s = this.settings;
+    const triage = classifyBug(r);
     const items = () => this.d.store.work.values();
     const now = this.now();
     const res = this.d.orchestrators.fileIntake({
       title: bugTitle(r),
       brief: bugBrief(r),
       source: bugSource(r),
-      triage: classifyBug(r),
+      triage,
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: { ...s.discord.autoApprove, allowed: s.discord.autoApprove.bugs },
+      autoApprove: byKind({ ...s.discord.autoApprove, allowed: s.discord.autoApprove.bugs }, reportKind({ ...r, opener: 'player' })),
       kinds: DISCORD_KINDS,
       lookbackDays: s.lookbackDays,
       limit: () => capProblem(items(), DISCORD_KINDS, s.discord.dailyCap, now) ?? reporterProblem(items(), r.reporterKey, s.discord.perReporterPerDay, now),
@@ -532,14 +540,17 @@ export class IntakeManager {
     const draft = ffboxReviewFrom(c, s);
     if (!draft) return;
     const now = this.now();
+    const facts = { key: c.key, title: c.title, opener: c.opener, source: c.source, agentClass: c.agentClass };
     const route =
-      this.desyncRoute({ key: c.key, title: c.title, opener: c.opener, source: c.source, agentClass: c.agentClass }) ??
-      this.crashRoute({ key: c.key, title: c.title, opener: c.opener, source: c.source, agentClass: c.agentClass }, { pr: c.pr?.number, branch: c.branch, verdict: c.verdict });
+      this.desyncRoute(facts) ??
+      this.crashRoute(facts, { pr: c.pr?.number, branch: c.branch, verdict: c.verdict });
+    const words = { title: c.title, text: '' };
+    const triage = route?.triage ?? triageOf(draft.source, c.opener === 'fff' ? 'system' : c.opener, words);
     const res = this.d.orchestrators.fileIntake({
       ...draft,
-      triage: route?.triage ?? triageOf(draft.source, c.opener === 'fff' ? 'system' : c.opener, { title: c.title, text: '' }),
+      triage,
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: route?.autoApprove ?? s.autoApprove,
+      autoApprove: this.ffboxRule(route, facts),
       kinds: FFBOX_KINDS,
       lookbackDays: this.settings.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.dailyCap, now),
@@ -599,10 +610,10 @@ export class IntakeManager {
    * most intake.ffbox.desync.maxPerDay a day; the daily caps and the duplicate checks still apply. Undefined when it is
    * not one, or the policy is switched off (then the usual triage applies).
    */
-  private desyncRoute(x: Parameters<typeof ffboxDesyncSignal>[0]) {
+  private desyncRoute(x: Parameters<typeof ffboxDesyncSignal>[0], unsolved?: Parameters<typeof desyncTriage>[1]) {
     const d = this.settings.ffbox.desync;
     const why = d.enabled ? ffboxDesyncSignal(x) : undefined;
-    return why ? { triage: desyncTriage(why), autoApprove: { enabled: true, maxPerDay: d.maxPerDay } } : undefined;
+    return why ? { triage: desyncTriage(why, unsolved), autoApprove: { enabled: true, maxPerDay: d.maxPerDay } } : undefined;
   }
 
   /**
@@ -615,6 +626,16 @@ export class IntakeManager {
     const c = this.settings.ffbox.crash;
     const why = c.enabled ? ffboxCrashSignal(x) : undefined;
     return why ? { triage: crashTriage(why, facts), autoApprove: { enabled: true, maxPerDay: c.maxPerDay } } : undefined;
+  }
+
+  /**
+   * The auto-approve rule of a piece of FFBox's work: its policy's (desyncRoute, crashRoute) or intake.ffbox.autoApprove,
+   * either one only for the kinds intake.ffbox.autoApprove.kinds names (w11586). An operator's own work is not held by kind.
+   */
+  private ffboxRule(route: { autoApprove: { enabled: boolean; maxPerDay: number } } | undefined, x: Parameters<typeof reportKind>[0]) {
+    const auto = this.settings.ffbox.autoApprove;
+    const rule = route?.autoApprove ?? { enabled: auto.enabled, maxPerDay: auto.maxPerDay };
+    return x.opener === 'operator' ? rule : byKind(rule, reportKind(x), auto.kinds);
   }
 
   /** FFBox filed a request (the connector's "request" message); undefined while that is off. */
@@ -651,16 +672,19 @@ export class IntakeManager {
     // A desync diagnosis's branch or escalation goes under the desync PR policy (w358); an operator's dev work stays theirs.
     // A crash or hang's (w1827) by its board key only: a request's title is never ffintake's.
     const route = m.kind === 'dev' ? undefined : (this.desyncRoute({ key: m.key, title: m.title, opener: m.opener }) ?? this.crashRoute({ key: m.key }, { pr: m.pr, branch: m.branch, verdict: m.verdict }));
+    // An escalation is work FFBox cannot do (a GPU, the rig): a developer decides it. Anything else from a player is
+    // their bug report, triaged by its words (w299).
+    const words = { title: m.title, text: m.brief };
+    const triage = route?.triage ?? triageOf(source, operator ? 'operator' : m.opener, m.kind === 'escalate' ? undefined : words);
     const res = this.d.orchestrators.fileIntake({
       title,
       brief,
       source,
-      // An escalation is work FFBox cannot do (a GPU, the rig): a developer decides it. Anything else from a player is
-      // their bug report, triaged by its words (w299).
-      triage: route?.triage ?? triageOf(source, operator ? 'operator' : m.opener, m.kind === 'escalate' ? undefined : { title: m.title, text: m.brief }),
+      triage,
       requestedBy: operator ?? this.d.identity.systemPayer(),
-      ...(operator ? { person: true } : {}),
-      autoApprove: route?.autoApprove ?? s.autoApprove,
+      // An operator's request is the approval, whatever autoApprove says (w11574): "or when an operator tells you to".
+      ...(operator ? { person: true, approved: true, approvedBy: operator } : {}),
+      autoApprove: this.ffboxRule(route, { key: m.key, title: m.title, text: m.brief, opener: m.opener }),
       kinds: FFBOX_KINDS,
       lookbackDays: this.settings.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.dailyCap, now),
@@ -787,12 +811,11 @@ export class IntakeManager {
     }
     const source = diagnosisSource(d);
     // A desync with a fix pushed or a root cause found is a desync PR (w358); every crash or hang goes under the
-    // crash-fix policy (w1827), a cause or not, NOT-A-BUG included; anything else is a player's report (w299).
+    // crash-fix policy (w1827), a cause or not, NOT-A-BUG included. A desync with neither is investigated under the
+    // desync policy's cap (w11574). With a policy switched off, it is a player's report (w299).
     const route =
       d.report.kind === 'desync'
-        ? d.pr || d.rootCause === 'found'
-          ? this.desyncRoute({ key: source.key, title: d.title, opener: 'system', source: 'intake', agentClass: 'ffdiagnose' })
-          : undefined
+        ? this.desyncRoute({ key: source.key, title: d.title, opener: 'system', source: 'intake', agentClass: 'ffdiagnose' }, d.pr || d.rootCause === 'found' ? undefined : { verdict: d.verdict })
         : this.crashRoute({ reportKind: d.report.kind }, { pr: d.pr?.number, branch: d.pr?.branch, rootCause: d.rootCause, verdict: d.verdict });
     const res = o.fileIntake({
       title,
@@ -800,7 +823,7 @@ export class IntakeManager {
       source,
       triage: route?.triage ?? diagnosisTriage(d),
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: route?.autoApprove ?? s.ffbox.autoApprove,
+      autoApprove: this.ffboxRule(route, { reportKind: d.report.kind, title: d.title }),
       kinds: FFBOX_KINDS,
       lookbackDays: s.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.ffbox.dailyCap, now),
@@ -814,6 +837,86 @@ export class IntakeManager {
     if (older.length) o.noteIntake(w.id, `Not the bug of ${older.join(', ')}: a different bug, or that fix regressed.`);
     this.linkMaybe(d.conversation, w.id);
     return w.approval?.state === 'pending' ? { status: 'held', workId: w.id } : { status: 'filed', workId: w.id, triage: w.triage?.class === 'obvious-bug' ? 'obvious-bug' : 'needs-human', approval: 'approved' };
+  }
+
+  /**
+   * Player reports FFBox hands over undiagnosed (lothsahn, 2026-12-22, w10217; POST /api/intake/ffbox with `source:
+   * "report"`, docs/intake.md "Reports handed over by FFBox"). One request per cause: a report whose id, desync event,
+   * play session or fault is on an open request of the same game joins it; one a merged fix covers is answered with that
+   * request; a cause that came back in a build that had the fix is filed again. Everything else is filed approved and
+   * urgent, never waiting for a person, up to the game's own daily cap: `capped` files nothing and is not remembered, so
+   * FFBox offers it again. A planted test (`test`) is answered with what would have happened and changes nothing.
+   */
+  onHandoff(h: Handoff): EscalationAnswer {
+    const s = this.settings.ffbox;
+    if (!s.enabled || !s.escalations || !s.reports.enabled) return { status: 'off' };
+    const seen = h.test ? undefined : this.data.escalations?.[h.ref];
+    if (seen) return seen.answer;
+    const { status, w, why, notes } = this.handoffPlan(h);
+    const title = handoffTitle(h);
+    const on = w ? { workId: w.id } : {};
+    if (h.test) {
+      this.record({ source: 'ffbox-report', action: 'skipped', title: `TEST ${title}`, ...on, why: `a planted test, nothing filed: ${why}`, url: h.link });
+      return { status: 'test', would: status, ...on, why };
+    }
+    if (status === 'capped' || status === 'skipped' || (status !== 'filed' && !w)) {
+      this.record({ source: 'ffbox-report', action: 'skipped', title, ...on, why, url: h.link });
+      return status === 'capped' ? { status, why } : this.remember(h.ref, { status: 'skipped', why });
+    }
+    if (w) {
+      this.d.orchestrators.attachDiagnosis(w.id, { keys: handoffKeys(h), source: handoffSource(h), line: `FFBox handed over ${h.report.reportIds.join(', ')} (${title}): ${why}` });
+      this.record({ source: 'ffbox-report', action: 'repeat', title, ...on, why, url: h.link });
+      return this.remember(h.ref, status === 'done' ? { status, workId: w.id, version: this.d.orchestrators.boardFacts(w).version ?? null } : { status: 'in_flight', workId: w.id });
+    }
+    const constraints = handoffConstraints(h);
+    const res = this.d.orchestrators.fileIntake({
+      title,
+      brief: [handoffBrief(h), ...notes].join('\n'),
+      source: handoffSource(h),
+      triage: handoffTriage(h),
+      requestedBy: this.d.identity.systemPayer(),
+      autoApprove: { enabled: true, maxPerDay: s.reports.maxPerDay },
+      approved: true,
+      uncapped: true,
+      kinds: ['ffbox-report'],
+      lookbackDays: this.settings.lookbackDays,
+      ...(constraints ? { constraints } : {}),
+    });
+    this.outcome('ffbox-report', title, h.link, res);
+    if (!res.item) return { status: 'skipped', why: res.skipped ?? 'not filed' };
+    return this.remember(h.ref, { status: 'filed', workId: res.item.id, triage: 'needs-human', approval: 'approved' });
+  }
+
+  /** What a hand-off comes to, read only: the request it belongs to, or that it is filed anew, with what the new brief says of earlier ones. */
+  private handoffPlan(h: Handoff): { status: 'filed' | 'in_flight' | 'done' | 'skipped' | 'capped'; w?: WorkItem; why: string; notes: string[] } {
+    const now = this.now();
+    const s = this.settings;
+    const work = this.d.store.work;
+    const hits = new Map<string, { w: WorkItem; why: string }>();
+    for (let w of work.values()) {
+      const why = handoffMatch(w, h);
+      if (!why) continue;
+      for (let n = 0; w.status === 'merged' && w.mergedInto && n < 10; n++) w = work.get(w.mergedInto) ?? w;
+      if (!hits.has(w.id) && (isOpen(w) || now - Date.parse(w.updatedAt) < s.lookbackDays * 86_400_000)) hits.set(w.id, { w, why });
+    }
+    const all = [...hits.values()];
+    const open = all.find((x) => isOpen(x.w));
+    if (open) return { status: 'in_flight', ...open, notes: [] };
+    const notes: string[] = [];
+    let unreleased: { w: WorkItem; why: string } | undefined;
+    for (const { w, why } of all) {
+      if (w.approval?.state === 'declined') return { status: 'skipped', w, why: `${why}; a person declined ${w.id}`, notes: [] };
+      const f = this.d.orchestrators.boardFacts(w);
+      const covers = f.mergedIn ? handoffFixCovers(h, { version: f.version, fixAt: w.delivery?.fixAt }) : undefined;
+      if (covers === 'covers') return { status: 'done', w, why: `${why}; ${w.id} fixed it${f.version ? ` in ${f.version}` : ''}, after this ${h.report.crashedAt && !h.report.commitAt ? h.report.kind : 'build'}`, notes: [] };
+      if (covers === 'unreleased') unreleased ??= { w, why: `${why}; its fix is merged, not released yet` };
+      else if (covers === 'older') notes.push(`- A REGRESSION, or another cause: ${w.id} fixed this (${why}), and the reporting build already had that fix (${f.version ?? w.delivery?.fixCommit}).`);
+      else notes.push(`- Seen before in ${w.id} (${why}), which closed ${covers === 'unknown' ? 'with a fix this build may or may not have' : `without a fix: ${cleanLine(w.outcome ?? 'no reason recorded', 200)}`}.`);
+    }
+    if (unreleased) return { status: 'in_flight', ...unreleased, notes: [] };
+    const cap = handoffCapProblem(work.values(), h.game, s.ffbox.reports.maxPerDay, now);
+    if (cap) return { status: 'capped', why: cap, notes: [] };
+    return { status: 'filed', why: all.length ? 'it came back after its request closed' : 'no request has it yet', notes: notes.slice(0, 5) };
   }
 
   private escalate(e: Escalation): EscalationAnswer {
@@ -831,7 +934,10 @@ export class IntakeManager {
       return { status: 'done', workId: match.id, version: match.version ?? null };
     }
     const source = escalationSource(e);
-    const triage = escalationTriage(e);
+    // A crash, a hang or a desync goes ahead under its policy's own daily cap (w11574); every other bug waits for a reviewer.
+    const stop = escalationStop(e);
+    const policy = stop && s.ffbox[stop.policy].enabled ? stop : undefined;
+    const triage = policy?.triage ?? escalationTriage(e);
     const now = this.now();
     const res = this.d.orchestrators.fileIntake({
       title,
@@ -839,7 +945,7 @@ export class IntakeManager {
       source,
       triage,
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: s.ffbox.autoApprove,
+      autoApprove: this.ffboxRule(policy && { autoApprove: { enabled: true, maxPerDay: s.ffbox[policy.policy].maxPerDay } }, { ...escalationWords(e), opener: 'player' }),
       kinds: FFBOX_KINDS,
       lookbackDays: s.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.ffbox.dailyCap, now),
@@ -850,7 +956,7 @@ export class IntakeManager {
     const w = res.mergedInto ? this.d.store.work.get(res.mergedInto) : res.item;
     if (!w) return { status: 'skipped', why: 'not filed' };
     if (res.repeat || res.mergedInto) return { status: 'in_flight', workId: w.id };
-    return { status: 'filed', workId: w.id, triage: triage.class === 'obvious-bug' ? 'obvious-bug' : 'needs-human', approval: w.approval?.state === 'pending' ? 'pending' : 'approved' };
+    return { status: 'filed', workId: w.id, triage: policy || triage.class === 'obvious-bug' ? 'obvious-bug' : 'needs-human', approval: w.approval?.state === 'pending' ? 'pending' : 'approved' };
   }
 
   /** FFBox asks the ledger before it works a report; undefined while the check is off. */
@@ -1012,9 +1118,16 @@ export class IntakeManager {
     this.resolving = true;
     const changed: string[] = [];
     try {
-      let records: MergeRecord[] | undefined;
+      const recordsByRepo = new Map<string, MergeRecord[]>();
+      const getRecords = async (repo?: string) => {
+        const key = repo ?? '';
+        if (!recordsByRepo.has(key)) recordsByRepo.set(key, (await this.mergedPrs(repo).catch(() => undefined)) ?? []);
+        return recordsByRepo.get(key)!;
+      };
       let bumps: { sha: string; at: number }[] | undefined;
       for (const w of targets.values()) {
+        const isFfu = w.source?.game === 'ffu';
+        const repo = isFfu ? GAME_REPOS.ffu.repo : undefined;
         const d = { ...w.delivery };
         const said: string[] = [];
         if (!d.fixCommit) {
@@ -1022,36 +1135,45 @@ export class IntakeManager {
           const named = fixedByPr(w.outcome);
           if (linked?.delivery?.fixCommit) {
             const l = linked.delivery;
-            Object.assign(d, { fixCommit: l.fixCommit }, l.fixPr ? { fixPr: l.fixPr } : {}, l.fixBranch ? { fixBranch: l.fixBranch } : {}, l.releasedIn ? { releasedIn: l.releasedIn, releasedAt: l.releasedAt } : {});
+            Object.assign(
+              d,
+              { fixCommit: l.fixCommit },
+              l.fixAt ? { fixAt: l.fixAt } : {},
+              l.fixPr ? { fixPr: l.fixPr } : {},
+              l.fixBranch ? { fixBranch: l.fixBranch } : {},
+              !isFfu && l.releasedIn ? { releasedIn: l.releasedIn, releasedAt: l.releasedAt } : {},
+            );
             said.push(`its fix is ${linked.id}'s (${l.fixCommit!.slice(0, 12)})`);
           } else if (w.autoClosed?.sha) {
-            Object.assign(d, { fixCommit: w.autoClosed.sha }, w.autoClosed.pr ? { fixPr: w.autoClosed.pr } : {});
+            Object.assign(d, { fixCommit: w.autoClosed.sha }, w.autoClosed.pr ? { fixPr: w.autoClosed.pr } : {}, !d.fixAt && w.autoClosed.at ? { fixAt: w.autoClosed.at } : {});
             said.push(`its fix is the merge it was closed by (${w.autoClosed.sha.slice(0, 12)})`);
           } else if (named || d.fixPr) {
             // "Already fixed by #N" (w480), or a PR a confirmed link named (w502): its merge commit is the fix.
+            // For FFU (w10228), always query Final-Factory/ffu, never the FF1 game repo.
             const n = named ?? d.fixPr!;
-            const pr = await this.prInfo(n).catch(() => undefined);
+            const pr = await this.prInfo(n, repo).catch(() => undefined);
             if (pr?.sha) {
-              Object.assign(d, { fixCommit: pr.sha, fixPr: n }, pr.head ? { fixBranch: pr.head } : {});
+              Object.assign(d, { fixCommit: pr.sha, fixPr: n }, pr.head ? { fixBranch: pr.head } : {}, !d.fixAt && pr.at ? { fixAt: pr.at } : {});
               said.push(`${named ? 'already fixed by' : 'fixed by'} PR #${n} (${pr.sha.slice(0, 12)})`);
             }
           }
         }
-        if (d.fixCommit && !d.fixPr) {
-          records ??= (await this.mergedPrs().catch(() => undefined)) ?? [];
+        if (d.fixCommit && (!d.fixPr || (isFfu && !d.fixAt))) {
+          const records = await getRecords(repo);
           // A FIX-LANDED commit may be abbreviated ("ede697a08").
           const fix = d.fixCommit.toLowerCase();
           const r = records.find((x) => x.number && x.sha && (x.sha.startsWith(fix) || fix.startsWith(x.sha)));
           if (r) {
-            Object.assign(d, { fixPr: r.number }, r.head ? { fixBranch: r.head } : {});
-            said.push(`merged as PR #${r.number}`);
+            Object.assign(d, !d.fixPr ? { fixPr: r.number } : {}, !d.fixBranch && r.head ? { fixBranch: r.head } : {}, !d.fixAt && r.at ? { fixAt: r.at } : {});
+            if (!w.delivery?.fixPr && d.fixPr) said.push(`merged as PR #${r.number}`);
           }
         }
-        if (d.fixPr && !d.fixBranch) {
-          const pr = await this.prInfo(d.fixPr).catch(() => undefined);
-          if (pr?.head) d.fixBranch = pr.head;
+        if (d.fixPr && (!d.fixBranch || (isFfu && !d.fixAt))) {
+          const pr = await this.prInfo(d.fixPr, repo).catch(() => undefined);
+          if (pr?.head && !d.fixBranch) d.fixBranch = pr.head;
+          if (pr?.at && !d.fixAt) d.fixAt = pr.at;
         }
-        if (d.fixCommit && !d.releasedIn) {
+        if (!isFfu && d.fixCommit && !d.releasedIn) {
           bumps ??= await this.releaseBumps().catch(() => []);
           const rel = await this.releaseOf(d.fixCommit, bumps, s.release.delayMinutes * 60_000);
           if (rel) {
@@ -1288,9 +1410,37 @@ export class IntakeManager {
    */
   onNightly(rep: NightlyReport): { scenario: string; action: 'filed' | 'attached' | 'skipped'; workId?: string; why?: string }[] | undefined {
     const out = !this.settings.nightly.enabled ? undefined : nightStatus(rep) === 'broken' ? this.fileBrokenNight(rep) : this.fileNightly(rep);
+    if (this.settings.nightly.enabled && !rep.recordOnly && rep.loadedReruns?.length && nightStatus(rep) !== 'broken') {
+      const draft = loadedRerunDraft(rep, rep.loadedReruns);
+      const res = this.d.orchestrators.fileIntake({
+        ...draft,
+        requestedBy: this.d.identity.systemPayer(),
+        autoApprove: this.settings.nightly.autoApprove,
+        kinds: NIGHTLY_KINDS,
+        lookbackDays: this.settings.lookbackDays,
+        limit: () => capProblem(this.d.store.work.values(), NIGHTLY_KINDS, this.settings.nightly.dailyCap, this.now()),
+      });
+      this.outcome('nightly', draft.title, undefined, res);
+    }
     // Every night is recorded, whether its regressions are filed or not (w864).
     this.recordNight(rep, out);
     return out;
+  }
+
+  /** w11425: True when this night's TL;DR should be posted to #dev-chat as Max (current night, not recordOnly, not yet posted). */
+  shouldPostNightlyDevChat(rep: NightlyReport): boolean {
+    if (rep.recordOnly) return false;
+    if (!isCurrentNight(rep.date, this.now())) return false;
+    const existing = this.nights().find((n) => n.date === rep.date);
+    return !existing?.devChatPosted;
+  }
+
+  /** w11425: Mark this night as posted to #dev-chat so resends never post twice. */
+  markNightlyDevChatPosted(date: string): void {
+    const n = this.nights().find((x) => x.date === date);
+    if (!n || n.devChatPosted) return;
+    n.devChatPosted = true;
+    this.changed();
   }
 
   private fileNightly(rep: NightlyReport): { scenario: string; action: 'filed' | 'attached' | 'skipped'; workId?: string; why?: string }[] {
@@ -1726,11 +1876,17 @@ export class IntakeManager {
    * (server/baseFetch.ts). A test's injected git (d.git) gets the plain fetch instead, as before.
    */
   private async fetchBase(remote: string, branches: string[]): Promise<void> {
+    if (this.noClone()) return;
     if (this.d.git) {
       await this.d.git(['fetch', '--quiet', remote, ...branches.map((b) => `+refs/heads/${b}:refs/remotes/${remote}/${b}`)]);
       return;
     }
     await fetchBaseClone({ basePath: this.d.cfg.repo.basePath, dataDir: this.d.cfg.dataDir, remote, branches, what: 'intake', timeoutMs: 5 * 60_000 });
+  }
+
+  /** This portal keeps no clone on purpose (w11649): merged pull requests are still read from GitHub, by gh. */
+  private noClone(): boolean {
+    return !this.d.git && baseCloneNone(this.d.cfg);
   }
 
   private async isAncestor(a: string, b: string): Promise<boolean> {
@@ -1775,9 +1931,10 @@ export class IntakeManager {
    */
   async checkReleases(): Promise<void> {
     const s = this.settings;
-    if (!s.release.enabled || this.checking) return;
+    // Which release carries a fix is read from the clone; without one (w11649) the game project's own portal follows it.
+    if (!s.release.enabled || this.checking || this.noClone()) return;
     const now = this.now();
-    const waiting = [...this.d.store.work.values()].filter((w) => w.delivery?.fixCommit && !w.delivery.releasedIn && now - Date.parse(w.updatedAt) < RELEASE_LOOKBACK_MS);
+    const waiting = [...this.d.store.work.values()].filter((w) => w.source?.game !== 'ffu' && w.delivery?.fixCommit && !w.delivery.releasedIn && now - Date.parse(w.updatedAt) < RELEASE_LOOKBACK_MS);
     this.checking = true;
     try {
       const base = this.d.cfg.defaultBase;
@@ -1825,14 +1982,15 @@ export class IntakeManager {
   // ---------------------------------------------------------------- merged work
 
   private async originSlug(): Promise<string | undefined> {
+    if (this.noClone()) return repoSlug(this.d.cfg.repo.url);
     const origin = (await run('git', ['-C', this.d.cfg.repo.basePath, 'remote', 'get-url', 'origin'], { timeoutMs: 10_000 })).stdout.trim();
     return /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/.exec(origin)?.[1];
   }
 
-  /** Pull request `n` of the game repo if it merged: its merge commit and head branch (gh pr view). */
-  private async prInfo(n: number): Promise<MergeRecord | undefined> {
-    if (this.d.prInfo) return this.d.prInfo(n);
-    const slug = await this.originSlug();
+  /** Pull request `n` of the game repo (or `repo`, e.g. Final-Factory/ffu) if it merged: its merge commit and head branch (gh pr view). */
+  private async prInfo(n: number, repo?: string): Promise<MergeRecord | undefined> {
+    if (this.d.prInfo) return this.d.prInfo(n, repo);
+    const slug = repo ?? (await this.originSlug());
     if (!slug) return undefined;
     const r = await ghRunner(undefined, 'intake')('gh', ['pr', 'view', String(n), '-R', slug, '--json', 'number,title,body,headRefName,state,mergedAt,mergeCommit'], { timeoutMs: 30_000, env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
     if (r.code !== 0) return undefined;
@@ -1845,15 +2003,15 @@ export class IntakeManager {
     }
   }
 
-  private async mergedPrs(): Promise<MergeRecord[] | undefined> {
-    if (this.d.mergedPrs) return this.d.mergedPrs();
-    const slug = await this.originSlug();
+  private async mergedPrs(repo?: string): Promise<MergeRecord[] | undefined> {
+    if (this.d.mergedPrs) return this.d.mergedPrs(repo);
+    const slug = repo ?? (await this.originSlug());
     if (!slug) return undefined;
     const r = await ghRunner(undefined, 'intake')('gh', ['pr', 'list', '-R', slug, '--state', 'merged', '--limit', String(MERGED_PRS), '--json', 'number,title,body,headRefName,baseRefName,mergedAt,mergeCommit'], { timeoutMs: 30_000, env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
     if (r.code !== 0) return undefined;
     try {
       const prs = JSON.parse(r.stdout) as { number: number; title: string; body?: string; headRefName: string; baseRefName: string; mergedAt?: string; mergeCommit?: { oid?: string } }[];
-      const bases = this.mergeTargets().map((t) => t.slice(t.indexOf('/') + 1));
+      const bases = repo === GAME_REPOS.ffu.repo ? [GAME_REPOS.ffu.base] : this.mergeTargets().map((t) => t.slice(t.indexOf('/') + 1));
       return prs.filter((p) => bases.includes(p.baseRefName) && p.mergedAt).map((p) => ({ sha: p.mergeCommit?.oid ?? '', at: p.mergedAt!, number: p.number, head: p.headRefName, text: `${p.title}\n${p.body ?? ''}` }));
     } catch {
       return undefined;

@@ -1,0 +1,1 @@
+- Workers read the closed bug threads: `list_ffbox_files {what: "archived_threads"}` pages the archived threads of #bug_reports and dev_bug_reports back to February 2024, and `thread` gives one's opening post and replies. It reads FFBox's new read-only `archived_threads` and `archived_thread_messages` queries, so no worker needs a Discord token (w10374).

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_BUILD, DEFAULT_LIVE, EVEN_MARGIN, SPILL_AT_PCT, loadOf, loadText, spillOf, buildLine, RAM_BUSY_PCT, busyReasons, capacityLines, editorsFull, hasAgentRoom, hasRoom, liveLine, pickComputer, pickTimed, placementHint, preferLine, roomNow, roomOf, type Computer, type PlacementPrefs } from './placement.ts';
+import { DEFAULT_BUILD, DEFAULT_LIVE, EVEN_MARGIN, SPILL_AT_PCT, loadOf, loadText, spillOf, buildLine, RAM_BUSY_PCT, agentBusyReasons, busyReasons, capacityLines, editorsFull, hasAgentRoom, hasRoom, liveLine, pickComputer, pickTimed, placementHint, preferLine, roomNow, roomOf, type Computer, type PlacementPrefs } from './placement.ts';
 
 /**
  * Where new work goes (w416): spread by room between the computers with sandboxes ("Game work should be spread between
@@ -10,7 +10,7 @@ import { DEFAULT_BUILD, DEFAULT_LIVE, EVEN_MARGIN, SPILL_AT_PCT, loadOf, loadTex
  */
 
 const GB = 1024 ** 3;
-const BEAST: Computer = { id: 'beast', online: true, live: 7, midTurn: 5, maxAgents: 6, sandboxes: 5, maxSandboxes: 5, freeSandboxes: 0, memUsedBytes: 55 * GB, memTotalBytes: 64 * GB, editors: 2, maxEditors: 3 };
+const BEAST: Computer = { id: 'beast', online: true, live: 7, midTurn: 5, maxAgents: 12, sandboxes: 5, maxSandboxes: 5, freeSandboxes: 0, memUsedBytes: 55 * GB, memTotalBytes: 64 * GB, editors: 2, maxEditors: 3 };
 const LOTH: Computer = { id: 'lothdesktop', online: true, live: 2, midTurn: 1, maxAgents: 5, sandboxes: 3, maxSandboxes: 5, freeSandboxes: 2, memUsedBytes: 30 * GB, memTotalBytes: 64 * GB, editors: 1, maxEditors: 2 };
 /** Both idle: no agents, sandboxes free, RAM mostly free. */
 const idle = (id: string, maxAgents: number): Computer => ({ id, online: true, live: 0, midTurn: 0, maxAgents, sandboxes: 2, maxSandboxes: 5, freeSandboxes: 2, memUsedBytes: 16 * GB, memTotalBytes: 64 * GB, editors: 0, maxEditors: 2 });
@@ -56,7 +56,7 @@ test('w416: with different limits (BEAST 6 agents, LothDesktop 5), six placement
 });
 
 test('w416: with one busier, the other is picked, and placing on the busier one says so', () => {
-  const beast: Computer = { ...idle('beast', 6), live: 4, midTurn: 3, freeSandboxes: 0, sandboxes: 4, memUsedBytes: 44 * GB, editors: 2, maxEditors: 3 };
+  const beast: Computer = { ...idle('beast', 6), live: 4, midTurn: 3, freeSandboxes: 0, sandboxes: 4, memUsedBytes: 40 * GB, editors: 2, maxEditors: 3 };
   const loth = idle('lothdesktop', 5);
   assert.equal(hasRoom(beast), true, 'busier, not busy');
   assert.ok(roomOf(loth) - roomOf(beast) >= EVEN_MARGIN);
@@ -78,16 +78,30 @@ test('w416: BEAST full (the 05:22 numbers): busy, LothDesktop is next, and the c
   assert.equal(roomOf(BEAST), 0);
   const lines = capacityLines([BEAST, LOTH]);
   assert.match(lines[0], /^## Capacity/);
-  assert.equal(lines[1], '- beast: BUSY (RAM 86% used; no free sandbox (5 of 5 made, all in use)): load 83% (CPU unknown over the last minute; w2054); 7 live agents of 6 (5 mid-turn); 0 of 5 sandboxes free; RAM 86% used; editors 2 of 3; agent slot: free (5 of 6 mid-turn)');
-  assert.match(lines[2], /^- lothdesktop: ROOM \d+%: load 20% \(CPU unknown over the last minute; w2054\); 2 live agents of 5 \(1 mid-turn\); 2 of 5 sandboxes free \(2 more can be made\); RAM 47% used; editors 1 of 2; agent slot: free \(1 of 5 mid-turn\)$/);
+  assert.equal(lines[1], '- beast: BUSY (RAM 86% used; no free sandbox (5 of 5 made, all in use)): load 86% (CPU unknown over the last minute; w2054); 5 of 12 agents (7 live); 0 of 5 sandboxes free; RAM 86% used; editors 2 of 3; agent slot: free (5 of 12 mid-turn)');
+  assert.match(lines[2], /^- lothdesktop: ROOM \d+%: load 20% \(CPU unknown over the last minute; w2054\); 1 of 5 agents \(2 live\); 2 of 5 sandboxes free \(2 more can be made\); RAM 47% used; editors 1 of 2; agent slot: free \(1 of 5 mid-turn\)$/);
   assert.equal(lines[3], 'Next new game-repo work: lothdesktop (the only one with room; beast is busy).');
   assert.match(placementHint('beast', [BEAST, LOTH]) ?? '', /^ Note: beast is busy \(RAM 86% used; no free sandbox .*\); the next new game-repo work goes to lothdesktop/);
+});
+
+test('w10397: a computer at full CPU with half its agents mid-turn takes no new work; full CPU alone still does', () => {
+  const c: Computer = { ...LOTH, maxAgents: 20, cpuPct: 100, midTurn: 10, live: 10 };
+  const why = /^CPU 100% over the last minute with 10 of 20 agents mid-turn/;
+  assert.match(busyReasons(c).join(), why);
+  assert.match(agentBusyReasons(c).join(), why);
+  for (const kind of ['game', 'agent'] as const) {
+    assert.equal(pickComputer([c], undefined, { prefer: ['lothdesktop'] }, kind), undefined, 'it queues');
+    assert.equal(pickComputer([{ ...c, midTurn: 9 }], undefined, { prefer: ['lothdesktop'] }, kind)?.pick.id, 'lothdesktop', 'few agents: one build fills the CPU');
+    assert.equal(pickComputer([{ ...c, cpuPct: 94 }], undefined, { prefer: ['lothdesktop'] }, kind)?.pick.id, 'lothdesktop');
+  }
+  assert.deepEqual(busyReasons({ ...c, cpuPct: undefined }), [], 'no CPU report: not known');
+  assert.deepEqual(busyReasons({ ...c, midTurn: 20 }), ['20 agents mid-turn of 20'], 'its cap says it alone');
 });
 
 test('w416: each reason alone makes a computer busy: its agent limit, RAM at the line, no sandbox to use or make', () => {
   const ok: Computer = { ...BEAST, live: 3, memUsedBytes: 40 * GB, freeSandboxes: 1 };
   assert.equal(hasRoom(ok), true);
-  assert.deepEqual(busyReasons({ ...ok, live: 6, midTurn: 6 }), ['6 agents mid-turn of 6'], 'at the limit is busy');
+  assert.deepEqual(busyReasons({ ...ok, live: 12, midTurn: 12 }), ['12 agents mid-turn of 12'], 'at the limit is busy');
   // w1983 (BEAST at 03:50Z on 2026-10-24: "9 live agents of 6", 3 mid-turn, beast/slot4 free): idle agents between turns
   // do not fill the cap, as start_agent's gate (machines.ts capFull) does not count them either.
   assert.deepEqual(busyReasons({ ...ok, live: 9, midTurn: 3 }), [], 'idle workers between turns leave room');
@@ -134,7 +148,7 @@ test('w428: the capacity block tags each computer, and placing on an avoided BEA
   const cs = [idle('beast', 6), idle('lothdesktop', 5)];
   const lines = capacityLines(cs, undefined, PREFS);
   assert.match(lines[0], /^## Capacity \(placement\.prefer first, spilling to the next under 50% load \(placement\.spillAtPercent, w2054\), avoided last, the rest spread by room;/);
-  assert.match(lines[1], /^- beast \[avoided: BEAST unstable, 2026-10-05\]: ROOM \d+%: load 0% \(CPU unknown over the last minute; w2054\); 0 live agents of 6/);
+  assert.match(lines[1], /^- beast \[avoided: BEAST unstable, 2026-10-05\]: ROOM \d+%: load 0% \(CPU unknown over the last minute; w2054\); 0 of 6 agents/);
   assert.match(lines[2], /^- lothdesktop \[preferred #1\]: ROOM \d+%/);
   assert.match(lines[3], /^Next new game-repo work: lothdesktop \(first with room in placement\.prefer/);
   // BEAST avoided: Live view work does not override the avoid (w1600).
@@ -169,7 +183,7 @@ test('w615: a machine whose GPU Whisper is loaded says how much VRAM it holds; u
   assert.deepEqual(voiceVram({ state: 'ready' }), {});
   assert.deepEqual(voiceVram(undefined), {});
   const lines = capacityLines([{ ...BEAST, voiceVramMiB: 1161 }, LOTH]);
-  assert.match(lines[1], /; editors 2 of 3; Whisper holds ~1\.1 GB VRAM \(unloaded for the editors when VRAM runs short\); agent slot: free \(5 of 6 mid-turn\)$/);
+  assert.match(lines[1], /; editors 2 of 3; Whisper holds ~1\.1 GB VRAM \(unloaded for the editors when VRAM runs short\); agent slot: free \(5 of 12 mid-turn\)$/);
   assert.doesNotMatch(lines[2], /Whisper/);
 });
 
@@ -183,29 +197,29 @@ test('w1600: Live view work goes to BEAST first when it has room; other game wor
   assert.deepEqual(DEFAULT_LIVE, ['beast']);
   const cs = [idle('beast', 6), idle('lothdesktop', 5), idle('m5', 3)];
   assert.equal(pickComputer(cs, undefined, M5_FIRST)!.pick.id, 'm5', 'game work: placement.prefer as before');
-  const live = pickComputer(cs, undefined, M5_FIRST, 'game', false, true)!;
+  const live = pickComputer(cs, undefined, M5_FIRST, 'game', true)!;
   assert.equal(live.pick.id, 'beast');
   assert.match(live.why, /^Live view work goes to the first with room in placement\.live \(beast; w1600/);
   // Work that needs no editor never streams a Live view: the flag changes nothing for it.
-  assert.equal(pickComputer(cs, undefined, M5_FIRST, 'agent', false, true)!.pick.id, 'm5');
+  assert.equal(pickComputer(cs, undefined, M5_FIRST, 'agent', true)!.pick.id, 'm5');
   // placement.live set: its order wins.
-  assert.equal(pickComputer(cs, undefined, { ...M5_FIRST, live: ['LothDesktop', 'beast'] }, 'game', false, true)!.pick.id, 'lothdesktop');
+  assert.equal(pickComputer(cs, undefined, { ...M5_FIRST, live: ['LothDesktop', 'beast'] }, 'game', true)!.pick.id, 'lothdesktop');
 });
 
 test('w1600: BEAST full, held or avoided: Live view work falls back to the general placement, and says why', () => {
   const full: Computer = { ...idle('beast', 6), live: 6, midTurn: 6 };
   const cs = [full, idle('lothdesktop', 5), idle('m5', 3)];
-  const p = pickComputer(cs, undefined, M5_FIRST, 'game', false, true)!;
+  const p = pickComputer(cs, undefined, M5_FIRST, 'game', true)!;
   assert.equal(p.pick.id, 'm5');
   assert.match(p.why, /^Live view work, but beast is busy \(6 agents mid-turn of 6\); so the general placement: first with room in placement\.prefer \(m5 > lothdesktop\)/);
-  const held = pickComputer([idle('beast', 6), idle('m5', 3)], undefined, { ...M5_FIRST, hold: { beast: 'Ben testing' } }, 'game', false, true)!;
+  const held = pickComputer([idle('beast', 6), idle('m5', 3)], undefined, { ...M5_FIRST, hold: { beast: 'Ben testing' } }, 'game', true)!;
   assert.equal(held.pick.id, 'm5');
   assert.match(held.why, /beast is held \(Ben testing\)/);
-  const avoided = pickComputer([idle('beast', 6), idle('m5', 3)], undefined, { avoid: { beast: 'unstable' } }, 'game', false, true)!;
+  const avoided = pickComputer([idle('beast', 6), idle('m5', 3)], undefined, { avoid: { beast: 'unstable' } }, 'game', true)!;
   assert.equal(avoided.pick.id, 'm5');
   assert.match(avoided.why, /beast is avoided \(unstable\)/);
   // Nothing has room at all: no pick, and the line says so.
-  assert.equal(pickComputer([full], undefined, {}, 'game', false, true), undefined);
+  assert.equal(pickComputer([full], undefined, {}, 'game', true), undefined);
   assert.equal(liveLine([full, { ...idle('m5', 3), live: 3, midTurn: 3 }], undefined, {}), 'No computer has room for Live view work now.');
   assert.equal(liveLine([idle('beast', 6)], undefined, {}), undefined, 'one computer: no line, like preferLine');
 });
@@ -221,9 +235,9 @@ test('w1600: the capacity block names where the next Live view work goes, with B
   assert.match(lines[7], /^Next timed work /);
   assert.match(lines[8], /^Next non-game work/);
   // start_agent's note for Live view work placed elsewhere names BEAST; for other game work, the m5.
-  assert.match(placementHint('lothdesktop', cs, undefined, M5_FIRST, undefined, 'game', false, true) ?? '', /^ Note: lothdesktop has \d+% room; the next new Live view work goes to beast \(Live view work goes to/);
+  assert.match(placementHint('lothdesktop', cs, undefined, M5_FIRST, undefined, 'game', true) ?? '', /^ Note: lothdesktop has \d+% room; the next new Live view work goes to beast \(Live view work goes to/);
   assert.match(placementHint('lothdesktop', cs, undefined, M5_FIRST) ?? '', /the next new game-repo work goes to m5/);
-  assert.equal(placementHint('beast', cs, undefined, M5_FIRST, undefined, 'game', false, true), undefined);
+  assert.equal(placementHint('beast', cs, undefined, M5_FIRST, undefined, 'game', true), undefined);
 });
 
 /**
@@ -233,17 +247,17 @@ test('w1600: the capacity block names where the next Live view work goes, with B
 test('w1606: build work goes to placement.build first (beast), falls back when it is held for a coming build, and says so', () => {
   assert.deepEqual(DEFAULT_BUILD, ['beast', 'lothdesktop'], 'w1639, lothsahn: "beast, if offline, LothDesktop"');
   const cs = [idle('beast', 6), idle('lothdesktop', 5), idle('m5', 3)];
-  const b = pickComputer(cs, undefined, M5_FIRST, 'game', false, 'build')!;
+  const b = pickComputer(cs, undefined, M5_FIRST, 'game', 'build')!;
   assert.equal(b.pick.id, 'beast');
   assert.match(b.why, /^Urgent release work goes to the first with room in placement\.build \(beast > lothdesktop; w1639: "beast, if offline, LothDesktop"\)/);
-  assert.equal(pickComputer(cs, undefined, { ...M5_FIRST, build: ['m5'] }, 'game', false, 'build')!.pick.id, 'm5', 'placement.build set: its order wins');
-  assert.equal(pickComputer(cs, undefined, { ...M5_FIRST, live: ['lothdesktop'] }, 'game', false, 'build')!.pick.id, 'beast', 'placement.live is the Live views\' list, not the builds\'');
+  assert.equal(pickComputer(cs, undefined, { ...M5_FIRST, build: ['m5'] }, 'game', 'build')!.pick.id, 'm5', 'placement.build set: its order wins');
+  assert.equal(pickComputer(cs, undefined, { ...M5_FIRST, live: ['lothdesktop'] }, 'game', 'build')!.pick.id, 'beast', 'placement.live is the Live views\' list, not the builds\'');
   // A build coming to BEAST holds it (Agents.placement() adds BuildPlans.holds()): new build work goes elsewhere, saying why.
-  const held = pickComputer(cs, undefined, { ...M5_FIRST, hold: { beast: 'a build is coming at 05:10Z (0.50.0.112, worker abc; w1606): no new work until it is done' } }, 'game', false, 'build')!;
+  const held = pickComputer(cs, undefined, { ...M5_FIRST, hold: { beast: 'a build is coming at 05:10Z (0.50.0.112, worker abc; w1606): no new work until it is done' } }, 'game', 'build')!;
   assert.equal(held.pick.id, 'lothdesktop', 'the next in placement.build');
   assert.match(held.why, /^Urgent release work goes to the first with room in placement\.build/);
   assert.match(buildLine(cs, undefined, M5_FIRST) ?? '', /^Next urgent release work \(a quick or urgent release, w1639; .*\): beast/);
-  assert.match(placementHint('m5', cs, undefined, M5_FIRST, undefined, 'game', false, 'build') ?? '', /the next new urgent release work goes to beast/);
+  assert.match(placementHint('m5', cs, undefined, M5_FIRST, undefined, 'game', 'build') ?? '', /the next new urgent release work goes to beast/);
 });
 
 /**
@@ -262,17 +276,21 @@ test("w2054: load is the larger of CPU use and agents mid-turn over the cap; CPU
   assert.equal(loadText(at('m5', 3, 1, 40)), 'm5 40% (CPU 40%, 1 of 3 agents mid-turn)');
 });
 
-test('w2054 tier 1: the first preferred computer under 50% load, spilling past the busier ones before it', () => {
-  // Nobody loaded: the head of the list, as before.
+test('w2054 tier 1: least loaded preferred computer under 50% load (w10073), spilling past busier ones', () => {
+  // All equally calm: prefer order breaks ties (beast first). When beast has higher load, picks least loaded (m5 at 5%).
+  const even = [at('beast', 6, 0, 5), at('lothdesktop', 5, 0, 5), at('m5', 3, 0, 5), at('lothlaptop', 2, 0, 3)];
+  const a0 = pickComputer(even, undefined, SPILL_PREFS)!;
+  assert.equal(a0.pick.id, 'beast');
+  assert.match(a0.why, /^first with room in placement\.prefer \(beast > lothdesktop > m5 > biscuit > m3\), under 50% load \(w2054\); loads: beast 5% /);
   const calm = [at('beast', 6, 1, 20), at('lothdesktop', 5, 0, 10), at('m5', 3, 0, 5), at('lothlaptop', 2, 0, 3)];
   const a = pickComputer(calm, undefined, SPILL_PREFS)!;
-  assert.equal(a.pick.id, 'beast');
-  assert.match(a.why, /^first with room in placement\.prefer \(beast > lothdesktop > m5 > biscuit > m3\), under 50% load \(w2054\); loads: beast 20% /);
+  assert.equal(a.pick.id, 'm5', 'w10073: balances across preferred computers instead of piling onto beast');
+  assert.match(a.why, /^least loaded in placement\.prefer \(beast > lothdesktop > m5 > biscuit > m3\), under 50% load \(w10073\); loads: /);
   // BEAST over 50% by CPU, LothDesktop at exactly 50% by agents (3 of 6: "at or over" is full): the m5, third in the list.
   const busy = [at('beast', 6, 1, 72), at('lothdesktop', 6, 3, 30), at('m5', 3, 1, 20), at('lothlaptop', 2, 0, 3)];
   const b = pickComputer(busy, undefined, SPILL_PREFS)!;
   assert.equal(b.pick.id, 'm5');
-  assert.match(b.why, /^spilled past beast, lothdesktop \(at 50% load or more\) to the first in placement\.prefer under 50% \(beast > lothdesktop > m5 > biscuit > m3\) \(w2054, placement\.spillAtPercent\); loads: beast 72% \(CPU 72%, 1 of 6 agents mid-turn\), lothdesktop 50% \(CPU 30%, 3 of 6 agents mid-turn\), m5 33% /);
+  assert.match(b.why, /^spilled past beast, lothdesktop \(at 50% load or more\) to the least loaded in placement\.prefer under 50% \(beast > lothdesktop > m5 > biscuit > m3\) \(w10073, placement\.spillAtPercent\); loads: beast 72% \(CPU 72%, 1 of 6 agents mid-turn\), lothdesktop 50% \(CPU 30%, 3 of 6 agents mid-turn\), m5 33% /);
   // A preferred computer without room is skipped as before, whatever its load: m5 at its cap, so tier 2.
   const noRoom = busy.map((c) => (c.id === 'm5' ? { ...c, midTurn: 3, live: 3 } : c));
   assert.equal(pickComputer(noRoom, undefined, SPILL_PREFS)!.pick.id, 'lothlaptop');
@@ -283,20 +301,20 @@ test('w2054 tier 2: every preferred computer at 50% or more: the overflow comput
   const p = pickComputer(cs, undefined, SPILL_PREFS)!;
   assert.equal(p.pick.id, 'lothlaptop');
   assert.match(p.why, /^every computer in placement\.prefer with room is at 50% load or more \(beast, lothdesktop, m5, biscuit, m3\), so the overflow under 50% \(w2054, placement\.spillAtPercent\): lothlaptop the only one under it; loads: /);
-  // An avoided overflow computer is never a spill target: with none other under 50%, tier 3.
-  assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, avoid: { lothlaptop: 'test' } })!.pick.id, 'beast');
+  // An avoided overflow computer is never a spill target: with none other under 50%, tier 3 picks least loaded preferred (m3 50% < biscuit 55%).
+  assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, avoid: { lothlaptop: 'test' } })!.pick.id, 'm3');
   // A held computer is never picked, whatever its load.
-  assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, hold: { lothlaptop: 'lothsahn playing' } })!.pick.id, 'beast');
+  assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, hold: { lothlaptop: 'lothsahn playing' } })!.pick.id, 'm3');
 });
 
-test("w2054 tier 3: everything at 50% or more: placement.prefer's order up to real capacity, then the overflow", () => {
+test('w2054 tier 3: everything at 50% or more: least loaded in placement.prefer up to real capacity (w10073), then the overflow', () => {
   const cs = [at('beast', 6, 3, 80), at('lothdesktop', 5, 3, 60), at('m5', 3, 2, 50), at('lothlaptop', 2, 1, 60)];
   const p = pickComputer(cs, undefined, SPILL_PREFS)!;
-  assert.equal(p.pick.id, 'beast');
-  assert.match(p.why, /^every computer with room is at 50% load or more, so placement\.prefer's order up to capacity \(w2054\): first with room in placement\.prefer \(beast > lothdesktop > m5 > biscuit > m3\); loads: /);
-  // BEAST at its real cap (6 of 6 mid-turn): the next preferred one, not the overflow.
-  const full = cs.map((c) => (c.id === 'beast' ? { ...c, midTurn: 6, live: 6 } : c));
-  assert.equal(pickComputer(full, undefined, SPILL_PREFS)!.pick.id, 'lothdesktop');
+  assert.equal(p.pick.id, 'lothdesktop', 'lothdesktop 60% < m5 67% (2 of 3) < beast 80%');
+  assert.match(p.why, /^every computer with room is at 50% load or more, so least loaded in placement\.prefer up to capacity \(w10073\): least loaded in placement\.prefer \(beast > lothdesktop > m5 > biscuit > m3\); loads: /);
+  // LothDesktop at its real cap (5 of 5 mid-turn): m5 (67%) before beast (80%), never overflow while preferred has room.
+  const full = cs.map((c) => (c.id === 'lothdesktop' ? { ...c, midTurn: 5, live: 5 } : c));
+  assert.equal(pickComputer(full, undefined, SPILL_PREFS)!.pick.id, 'm5');
   // Every preferred one at its cap: the overflow, as before.
   const allFull = cs.map((c) => (c.id === 'lothlaptop' ? c : { ...c, midTurn: c.maxAgents, live: c.maxAgents }));
   const o = pickComputer(allFull, undefined, SPILL_PREFS)!;
@@ -307,7 +325,7 @@ test("w2054 tier 3: everything at 50% or more: placement.prefer's order up to re
 test('w2054: placement.spillAtPercent moves the threshold; 100 turns the tiers off; bad values fall back to 50', () => {
   const cs = [at('beast', 6, 2, 60), at('lothdesktop', 5, 1, 20), at('lothlaptop', 2, 0, 5)];
   assert.equal(pickComputer(cs, undefined, SPILL_PREFS)!.pick.id, 'lothdesktop', 'default 50: BEAST at 60% spills');
-  assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, spillAtPercent: 70 })!.pick.id, 'beast', '70: BEAST at 60% is under it');
+  assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, spillAtPercent: 70 })!.pick.id, 'lothdesktop', '70: both under 70%, least loaded (lothdesktop 20% < beast 60%) wins');
   assert.equal(pickComputer(cs, undefined, { ...SPILL_PREFS, spillAtPercent: 15 })!.pick.id, 'lothlaptop', '15: both preferred over it, the overflow at 5% is not');
   const off = pickComputer(cs, undefined, { ...SPILL_PREFS, spillAtPercent: 100 })!;
   assert.equal(off.pick.id, 'beast', '100: the strict order of before w2054');
@@ -316,7 +334,7 @@ test('w2054: placement.spillAtPercent moves the threshold; 100 turns the tiers o
   // The Capacity block says the rule and each computer's load.
   const lines = capacityLines(cs, undefined, SPILL_PREFS);
   assert.match(lines[0], /^## Capacity \(placement\.prefer first, spilling to the next under 50% load \(placement\.spillAtPercent, w2054\), avoided last/);
-  assert.match(lines[1], /^- beast \[preferred #1\]: ROOM \d+%: load 60% \(CPU 60% over the last minute; w2054\); 2 live agents of 6/);
+  assert.match(lines[1], /^- beast \[preferred #1\]: ROOM \d+%: load 60% \(CPU 60% over the last minute; w2054\); \d of 6 agents \(2 live/);
   assert.match(preferLine(cs, undefined, SPILL_PREFS) ?? '', /^Next new game-repo work: lothdesktop \(spilled past beast/);
 });
 

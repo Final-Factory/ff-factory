@@ -38,7 +38,7 @@ EOF
 printf '#!/bin/sh\nif [ -n "${FAKE_CURL_OUT:-}" ]; then printf "%%s\\n" "$FAKE_CURL_OUT"; fi\nexit "${FAKE_CURL_RC:-0}"\n' >"$tmp/bin/curl"
 chmod +x "$tmp/bin/systemctl" "$tmp/bin/curl" "$tmp/lib/fff-watchdog" "$tmp/lib/fff-update"
 echo $$ >"$tmp/cg/fake.slice/cgroup.procs"
-echo 734003200 >"$tmp/cg/fake.slice/memory.current"
+printf 'anon 734003200\nfile 2097152000\n' >"$tmp/cg/fake.slice/memory.stat"
 : >"$tmp/fff.conf"
 
 export FFF_SYSTEMCTL=$tmp/bin/systemctl FFF_PATH_PREFIX=$tmp/bin FFF_LIB=$tmp/lib FFF_CONF=$tmp/fff.conf FFF_TEST_NOROOT=1
@@ -79,7 +79,7 @@ export FAKE_CURL_RC=7
 read -r n t < <(checks_to 1 $START)
 [ "$n" = 4 ] || fail "first restart after $n checks, not 4: $(cat "$tmp/log")"
 grep -q 'did not answer (4 of 4)' "$tmp/log" || fail "the count: $(cat "$tmp/log")"
-grep -q "before the restart: load .*available, the portal's cgroup 700 MB; its processes, busiest first: " "$tmp/log" || fail "no diagnostics line: $(cat "$tmp/log")"
+grep -q "before the restart: load .*available, the portal's own memory (anon) 700 MB and file cache 2000 MB; its processes, busiest first: " "$tmp/log" || fail "no diagnostics line: $(cat "$tmp/log")"
 grep -q 'restart 1 within 60 min; another one in that time waits for 8 checks' "$tmp/log" || fail "the restart line: $(cat "$tmp/log")"
 ok "the first restart after 4 failed checks, its diagnostics logged before it"
 

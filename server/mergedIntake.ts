@@ -18,14 +18,14 @@ export interface MergeRecord {
 }
 
 /** Intake kinds whose request is a review or a player report; an operator's dev request is theirs to close, a release or nightly request is not about a merge. */
-const KINDS: readonly string[] = ['discord-bug', 'discord-request', 'ffbox-branch', 'ffbox-diagnosis', 'ffbox-request'];
+const KINDS: readonly string[] = ['discord-bug', 'discord-request', 'ffbox-branch', 'ffbox-diagnosis', 'ffbox-report', 'ffbox-request'];
 
 /**
  * The requests that may close because their work merged: intake requests nobody works on yet (a worker on one closes it
- * with its own marker), whether or not a person approved them.
+ * with its own marker), whether or not a person approved them. Never an FFU report's: the merges read are Final Factory's.
  */
 export function mergeCandidates(items: Iterable<WorkItem>): WorkItem[] {
-  return [...items].filter((w) => w.source && KINDS.includes(w.source.kind) && !w.recorded && WORK_OPEN.includes(w.status) && w.status !== 'active' && !w.sessionIds.length);
+  return [...items].filter((w) => w.source && KINDS.includes(w.source.kind) && w.source.game !== 'ffu' && !w.recorded && WORK_OPEN.includes(w.status) && w.status !== 'active' && !w.sessionIds.length);
 }
 
 /** `git log --format=%H%x1f%cI%x1f%s%x1f%b%x1e` read back. */

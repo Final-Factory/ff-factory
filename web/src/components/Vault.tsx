@@ -91,7 +91,7 @@ function VaultBody() {
         <small>A person with no usable token waits; nothing falls back to another credential.</small>
       </p>
       <p className="small dim" data-testid="vault-github-on">
-        GitHub tokens from the vault on: {[...(view.githubPortal ? ['the portal\'s own reads'] : []), ...view.machines.filter((m) => m.githubFromVault).map((m) => m.id)].join(', ') || 'nowhere yet: every caller uses its own gh login'}{' '}
+        GitHub tokens from the vault on: {[...(view.githubPortal ? ['the portal\'s own reads'] : []), ...view.machines.filter((m) => m.githubFromVault).map((m) => m.id)].join(', ') || 'nowhere: calls use the computer\'s own gh login, which machines.githubVaultOnly refuses'}{' '}
         <small>(set_app_config machines.githubFromVault, per computer; its key "portal" for the portal's reads; docs/vault.md section 13)</small>
       </p>
       {view.github?.filter((h) => h.portal).map((h) => (
@@ -129,6 +129,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
   const [rotating, setRotating] = useState(false);
   const [value, setValue] = useState('');
   const [editing, setEditing] = useState(false);
+  const [share, setShare] = useState<VaultShare>(e.share);
   const [machines, setMachines] = useState(e.machines.join(', '));
   const [roles, setRoles] = useState(e.roles.join(', '));
   const [email, setEmail] = useState(e.email ?? '');
@@ -136,6 +137,9 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
   const [appOwners, setAppOwners] = useState((e.appOwners ?? []).join(', '));
   const [uninstallOthers, setUninstallOthers] = useState(!!e.uninstallOthers);
   const [sure, setSure] = useState(false);
+  useEffect(() => {
+    setShare(e.share);
+  }, [e.share]);
   const owner = people.find((p) => p.userId.toLowerCase() === e.owner?.toLowerCase())?.displayName ?? e.owner;
   return (
     <li className={`vault-row${e.disabled ? ' dim' : ''}`} data-testid={`vault-${e.name}`}>
@@ -160,7 +164,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
         )}
       </div>
       <div className="small dim">
-        {e.share === 'owner' ? `${owner}'s own work only` : `any run${owner ? ` (${owner}'s)` : ''}`} · for {e.roles.map((r) => ROLE_WORDS[r] ?? r).join(' and ')} · on {e.machines.includes('*') ? 'every computer' : e.machines.join(', ')}
+        {e.fromHub ? `everyone in this project${owner ? ` (${owner}'s)` : ''}` : e.share === 'owner' ? `${owner}'s own work only` : `any run${owner ? ` (${owner}'s)` : ''}`} · for {e.roles.map((r) => ROLE_WORDS[r] ?? r).join(' and ')} · on {e.machines.includes('*') ? 'every computer' : e.machines.join(', ')}
         {e.disabled ? ' · disabled' : ''} · {e.rotatedAt ? `rotated ${e.rotatedAt.slice(0, 10)}` : `added ${e.createdAt.slice(0, 10)}`}
       </div>
       {e.kind === 'claude' && claude && (
@@ -191,6 +195,10 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
       )}
       {editing && (
         <div className="field-row">
+          <select className="input" aria-label="share" value={share} onChange={(x) => setShare(x.target.value as VaultShare)}>
+            <option value="owner" disabled={!e.owner}>the owner&apos;s own work only</option>
+            <option value="anyone">any run (portal pool)</option>
+          </select>
           <input className="input" aria-label="computers" placeholder="computers: m3, m5 or *" value={machines} onChange={(x) => setMachines(x.target.value)} />
           <input className="input" aria-label="roles" placeholder="roles: workers, standing" value={roles} onChange={(x) => setRoles(x.target.value)} />
           {(e.kind === 'claude' || e.kind === 'gemini') && <input className="input" type="email" aria-label="account email" placeholder={e.kind === 'gemini' ? 'Google account email (optional)' : 'Claude account email (optional)'} value={email} onChange={(x) => setEmail(x.target.value)} />}
@@ -205,7 +213,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
             className="btn btn-primary"
             onClick={async () => {
               const app = e.kind === 'github-app' ? { appId: appId.trim(), appOwners: list(appOwners), uninstallOthers } : {};
-              await onChange(api.vaultUpdate(e.name, { machines: list(machines), roles: list(roles) as VaultRole[], ...(e.kind === 'claude' || e.kind === 'gemini' ? { email: email.trim() } : {}), ...app }), `changed ${e.name}`);
+              if (!(await onChange(api.vaultUpdate(e.name, { share, machines: list(machines), roles: list(roles) as VaultRole[], ...(e.kind === 'claude' || e.kind === 'gemini' ? { email: email.trim() } : {}), ...app }), `changed ${e.name}`))) return;
               setEditing(false);
             }}
           >
@@ -239,9 +247,9 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
 }
 
 /**
- * w8926 (docs/vault.md §17): on the main portal, the signed-in owner's projects with a cell, each with a switch that lends
- * their own Claude entries to it: one sign-in here serves their orchestrator and workers there, nothing pasted into the
- * project's vault. Off takes them back. Shows nothing on a project's own page or to someone who owns no such project.
+ * w8926 (docs/vault.md §17): on the main portal, every project with a cell, each with a switch for the signed-in person's own
+ * Claude and Google sign-ins: on by default (w10805), and off for any project, one they do not own included (w10948). Off
+ * takes them back. Shows nothing on a project's own page.
  */
 function ClaudeLendingPanel() {
   const api = useVaultApi();
@@ -263,8 +271,8 @@ function ClaudeLendingPanel() {
   };
   return (
     <div className="vault-add" data-testid="vault-lending">
-      <span className="small">Your Claude sign-in in your projects</span>
-      <p className="small dim">Your own Claude entries and Antigravity (Google) sign-ins here also run your orchestrator and workers in the projects you switch on, kept in step from here (a rotation, a grant or a removal reaches them within seconds). Off takes them back.</p>
+      <span className="small">Your Claude and Google sign-ins in the projects</span>
+      <p className="small dim">Your Claude entries and Antigravity (Google) sign-ins go to every project by default, kept in step from here. In a project, everyone there can use them. One for your own work goes only to projects you are in. Switch a project off to leave it out: it loses them within seconds.</p>
       <ul className="vault-list">
         {list.map((p) => (
           <li key={p.project} className="vault-row" data-testid={`vault-lending-${p.project}`}>
@@ -272,7 +280,7 @@ function ClaudeLendingPanel() {
               <input type="checkbox" checked={p.on} onChange={(ev) => void set(p, ev.target.checked)} /> {p.name}
             </label>{' '}
             <span className="small dim">
-              {p.on ? (p.entries.length ? p.entries.join(', ') : 'none of your Claude or Antigravity entries is granted to the computer it runs on') : 'not lent'}
+              {p.on ? (p.entries.length ? p.entries.join(', ') : 'none of your sign-ins goes there: their grants, or the project\'s own limit, leave it out') : 'not lent'}
               {p.chosen ? '' : ' (the default)'}
             </span>
             {p.chosen && (
@@ -297,7 +305,8 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
   const [kind, setKind] = useState<VaultKind>('claude');
   const [env, setEnv] = useState('');
   const [owner, setOwner] = useState('');
-  const [share, setShare] = useState<VaultShare>('owner');
+  const [share, setShare] = useState<VaultShare>('anyone');
+  const [shareTouched, setShareTouched] = useState(false);
   const [roles, setRoles] = useState('workers, standing');
   const [machines, setMachines] = useState('*');
   const [email, setEmail] = useState('');
@@ -315,7 +324,16 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
     <div className="vault-add">
       <div className="field-row">
         <input className="input" aria-label="name" placeholder="name, e.g. ben-max" value={name} onChange={(x) => setName(x.target.value)} />
-        <select className="input" aria-label="kind" value={kind} onChange={(x) => setKind(x.target.value as VaultKind)}>
+        <select
+          className="input"
+          aria-label="kind"
+          value={kind}
+          onChange={(x) => {
+            const next = x.target.value as VaultKind;
+            setKind(next);
+            if (!shareTouched) setShare(next === 'claude' || next === 'antigravity' ? 'anyone' : 'owner');
+          }}
+        >
           {view.kinds.filter((k) => k !== 'antigravity').map((k) => (
             <option key={k} value={k}>
               {k === 'claude' ? 'Claude token (setup-token)' : k === 'github' ? 'GitHub token' : k === 'github-app' ? 'GitHub App (private key)' : k === 'gemini' ? 'Gemini API key (Google account)' : 'another secret (env)'}
@@ -333,9 +351,17 @@ function AddEntry({ view, onChange }: { view: VaultView; onChange: Act }) {
             </option>
           ))}
         </select>
-        <select className="input" aria-label="share" value={share} onChange={(x) => setShare(x.target.value as VaultShare)}>
-          <option value="owner">the owner's own work only</option>
-          <option value="anyone">any run</option>
+        <select
+          className="input"
+          aria-label="share"
+          value={share}
+          onChange={(x) => {
+            setShare(x.target.value as VaultShare);
+            setShareTouched(true);
+          }}
+        >
+          <option value="anyone">any run (portal pool)</option>
+          <option value="owner">the owner&apos;s own work only (personal)</option>
         </select>
       </div>
       <div className="field-row">
@@ -501,6 +527,7 @@ function AgySignInPanel({
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("agy-");
   const [owner, setOwner] = useState("");
+  const [share, setShare] = useState<VaultShare>("anyone");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [cur, setCur] = useState<AgySignInView | undefined>(view.agySignIn);
@@ -536,7 +563,7 @@ function AgySignInPanel({
       <p className="small dim">
         Signs a Google account in to Google&apos;s Antigravity CLI on the
         portal, so it runs on that account&apos;s Google AI plan the way Claude
-        Code runs on a Claude subscription. No run uses it yet.
+        Code runs on a Claude subscription.
       </p>
       {!live ? (
         <div className="field-row">
@@ -560,12 +587,21 @@ function AgySignInPanel({
               </option>
             ))}
           </select>
+          <select
+            className="input"
+            aria-label="share"
+            value={share}
+            onChange={(x) => setShare(x.target.value as VaultShare)}
+          >
+            <option value="anyone">any run (portal pool)</option>
+            <option value="owner">the owner&apos;s own work only (personal)</option>
+          </select>
           <button
             className="btn btn-sm"
-            disabled={busy || !name.trim() || !owner}
+            disabled={busy || !name.trim() || (share === "owner" && !owner)}
             onClick={() =>
               run(async () => {
-                const r = await api.agySignInStart(name.trim(), owner);
+                const r = await api.agySignInStart(name.trim(), owner || undefined, share);
                 setCur(r.signIn);
                 if (r.signIn.state === "failed")
                   toastError(
@@ -621,6 +657,7 @@ function AgySignInPanel({
                       r.health?.ok
                         ? `${r.signIn.name} signed in${r.health.model ? `; ${r.health.model} answered` : ""}`
                         : `${r.signIn.name} signed in; its check: ${r.health?.error ?? "pending"}`,
+                      r.health?.ok ? "info" : "warn",
                     );
                     setOpen(false);
                   } else

@@ -96,7 +96,7 @@ test('machine sandboxes: settings, limits, references and snapshots on the porta
   assert.deepEqual(poolSettingsOf({ sandboxRoot: 'D:\\work\\ffsb' }), { root: 'D:\\work\\ffsb', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2, diskWarnGB: 15, diskCriticalGB: 10 }, 'a new machine with nothing passed: the disk guard defaults to 15/10 GB (w1951)');
   assert.equal(poolSettingsOf({ sandboxRoot: '/x', diskWarnGB: 10 })!.diskCriticalGB, 10, 'critical never above warn');
 
-  assert.deepEqual(limitOptions({ maxSandboxes: 3 }, { maxUnity: 2, maxSandboxes: 1 }), { maxSandboxes: 3, maxAgentsPerSandbox: undefined, maxUnity: 2, diskWarnGB: undefined, diskCriticalGB: undefined, maxSandboxAgents: undefined }, 'unset ones are kept');
+  assert.deepEqual(limitOptions({ maxSandboxes: 3 }, { maxUnity: 2, maxSandboxes: 1 }), { maxSandboxes: 3, maxAgentsPerSandbox: undefined, maxUnity: 2, diskWarnGB: undefined, diskCriticalGB: undefined, agentLimit: undefined }, 'unset ones are kept');
   assert.throws(() => limitOptions({ maxSandboxes: 0 }, undefined), /maxSandboxes must be a whole number from 1 to 8/);
   assert.throws(() => limitOptions({ diskWarnGB: 10, diskCriticalGB: 20 }, undefined), /disk_critical_gb must not be above disk_warn_gb/);
 
@@ -135,7 +135,7 @@ test('machine sandboxes: create, run agents (per-sandbox limit), drive the edito
   mm.hooks = {
     specFor: (info, m) => {
       const sb = info.machineSandbox ? mm.requireSandbox(m.id, info.machineSandbox) : undefined;
-      return { cwd: sb?.path ?? r.main, sandbox: sb?.id, settingSources: [], append: '', strictMcp: true, guard: { id: sb?.id ?? 'x', ownPath: sb?.path ?? r.main, protectedPaths: [], gameRepos: [] } };
+      return { cwd: sb?.path ?? path.join(r.root, 'app', 'agents', 'x'), sandbox: sb?.id, settingSources: [], append: '', strictMcp: true, guard: { id: sb?.id ?? 'x', ownPath: sb?.path ?? r.main, protectedPaths: [], gameRepos: [] } };
     },
     handlersFor: () => ({}),
   };
@@ -224,7 +224,7 @@ test('stale output on a machine: the portal sends the ledger facts, a dry run co
   const store = new Store(cfg.dataDir);
   const sessions = new SessionManager(cfg, store);
   const mm = new MachineManager(cfg, store, sessions);
-  mm.hooks = { specFor: () => ({ cwd: r.main, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: r.main, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
+  mm.hooks = { specFor: () => ({ cwd: path.join(r.root, 'app', 'agents', 'x'), settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: r.main, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
   // No pass of its own during the test (everyMinutes 0, softFreeGB 0), and no nightly lab of this computer's.
   mm.cleanupFor = () => ({ everyMinutes: 0, softFreeGB: 0, staleOutput: { nightlyRoots: [] } });
   mm.cleanupContext = () => ({ at: new Date().toISOString(), open: ['w393'], closed: ['w95'] });
@@ -279,4 +279,22 @@ test('stale output on a machine: the portal sends the ledger facts, a dry run co
   assert.equal(logged[0].machine, 'pc');
   assert.ok((logged.find((l) => l.entry.dryRun)!.entry.plannedAll as unknown[]).length >= 1);
   await assert.rejects(mm.cleanupNow('nosuch'), /no machine|unknown|not found/i);
+
+  // w11640: named ffu slots over the same link: the result and a refusal both come back, and the delete is logged here.
+  const slots = path.join(r.root, 'ffu-sandboxes');
+  fs.mkdirSync(path.join(slots, 'slot1', 'target', 'debug'), { recursive: true });
+  fs.writeFileSync(path.join(slots, 'slot1', 'target', 'debug', 'x'), 'x'.repeat(1000));
+  fs.writeFileSync(path.join(slots, 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1' }] }));
+  const inside = daemon as unknown as { cfg: { root?: string }; freshProcs: unknown; procPlaces: unknown };
+  inside.freshProcs = async () => [{ pid: process.pid, ppid: 1, cmd: 'node' }];
+  inside.procPlaces = async () => [];
+  await assert.rejects(mm.clearFfuSlots('pc', { slots: ['slot1'], by: 'Test' }), /install folder|root/i);
+  inside.cfg.root = r.root;
+  await assert.rejects(mm.clearFfuSlots('pc', { slots: ['slot2'], by: 'Test' }), /slot2: no such ffu slot/);
+  const dryClear = await mm.clearFfuSlots('pc', { slots: ['slot1'], dryRun: true, by: 'Test' });
+  assert.equal(dryClear.rows[0]!.outcome, 'would-remove', JSON.stringify(dryClear));
+  const cleared = await mm.clearFfuSlots('pc', { slots: ['slot1'], by: 'Test' });
+  assert.equal(cleared.rows[0]!.outcome, 'removed', JSON.stringify(cleared));
+  assert.ok(!fs.existsSync(path.join(slots, 'slot1', 'target')));
+  await until('the delete logged on the portal', () => logged.some((l) => l.entry.trigger === 'ffu-slots' && l.entry.by === 'Test' && Number(l.entry.freedBytes) >= 1000));
 });

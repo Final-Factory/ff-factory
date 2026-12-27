@@ -425,3 +425,20 @@ test('w7091 L3: the helper heal reads the task through readLogTaskVerdict, not b
   assert.match(body, /readLogTaskReadPs\(/);
   assert.doesNotMatch(body, /schtasks/);
 });
+
+test('w10281: systemDirectory caches its result and leaves process.report.excludeNetwork unchanged', { skip: process.platform !== 'win32' }, () => {
+  const report = process.report as NodeJS.ProcessReport & { excludeNetwork?: boolean };
+  const before = report.excludeNetwork;
+  const first = systemDirectory();
+  assert.ok(first, 'expected System32 path on Windows');
+  assert.equal(report.excludeNetwork, before, 'excludeNetwork is restored after getReport');
+  const origGetReport = report.getReport;
+  report.getReport = () => {
+    throw new Error('cached systemDirectory must not call getReport again');
+  };
+  try {
+    assert.equal(systemDirectory(), first);
+  } finally {
+    report.getReport = origGetReport;
+  }
+});

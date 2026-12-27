@@ -28,6 +28,7 @@ test('w7080 (5): the daemon reports the seq it is done with, retries a write a c
   let trusted: () => void = () => {};
   d.mcIo = {
     report: () => ({ path: path.join(tmp, 'machine.json'), state: 'ok', mode: 'enforce', trusted: true, portal: {}, daemon: [], unknown: [] }) as unknown as ReturnType<Daemon['mcIo']['report']>,
+    look: async () => d.mcIo.report({ home: tmp }),
     // Each check waits until the test lets it finish.
     trust: () => new Promise((res) => (trusted = () => res({ stamp: 's' }))),
     write: (o) => {

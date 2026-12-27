@@ -12,6 +12,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileWrites, readTextLater } from './writeLane.ts';
 import { HASH_CHECKPOINT_BYTES, feedHash } from './transcriptHash.ts';
 import { ThreadGone, askThread, freeInThread, threadOff } from './transcriptThreadClient.ts';
 
@@ -27,31 +28,38 @@ export interface TranscriptSeal {
   at: string;
   /** Taken after the process exited: nothing should append to it until the next process resumes it. */
   final: boolean;
+  /**
+   * w11540: the seal of the whole transcript this one was cut from (server/transcriptTrim.ts). It is saved before the cut file
+   * takes the transcript's name, so a host that ended between the two finds the whole file, which passes under this.
+   */
+  was?: { size: number; sha256: string };
 }
 
 export interface SealStore {
-  load(conversation: string): TranscriptSeal | undefined;
-  save(conversation: string, seal: TranscriptSeal): void;
+  load(conversation: string): Promise<TranscriptSeal | undefined>;
+  /** Resolves once the seal is on disk (true), or could not be written (false); it never rejects. */
+  save(conversation: string, seal: TranscriptSeal): Promise<boolean>;
 }
 
 /** A Claude Code session id is a uuid: anything else is no file name of ours. */
 const SAFE = /^[A-Za-z0-9_-]{1,80}$/;
 
+const isSum = (x: { size: number; sha256: string } | undefined) => !!x && Number.isSafeInteger(x.size) && x.size >= 0 && typeof x.sha256 === 'string' && /^[0-9a-f]{64}$/.test(x.sha256);
 const isSeal = (s: unknown): s is TranscriptSeal => {
   const x = s as TranscriptSeal;
-  return !!x && x.v === 1 && Number.isSafeInteger(x.size) && x.size >= 0 && typeof x.sha256 === 'string' && /^[0-9a-f]{64}$/.test(x.sha256) && typeof x.final === 'boolean';
+  return !!x && x.v === 1 && isSum(x) && typeof x.final === 'boolean' && (x.was === undefined || isSum(x.was));
 };
 
 /** One small JSON file per conversation in `dir` (the pattern of server/meterStates.ts); files untouched for SEAL_DAYS go. */
 export function sealStore(dir: string, now: () => number = Date.now): SealStore {
   let pruned = false;
   const file = (c: string) => path.join(dir, `${c}.json`);
-  const prune = () => {
+  const prune = async () => {
     pruned = true;
     const old = now() - SEAL_DAYS * 86_400_000;
     let names: string[] = [];
     try {
-      names = fs.readdirSync(dir);
+      names = await fs.promises.readdir(dir);
     } catch {
       return;
     }
@@ -59,34 +67,31 @@ export function sealStore(dir: string, now: () => number = Date.now): SealStore 
       if (!n.endsWith('.json') && !n.endsWith('.tmp')) continue;
       try {
         const p = path.join(dir, n);
-        if (fs.statSync(p).mtimeMs < old) fs.rmSync(p, { force: true });
+        if ((await fs.promises.stat(p)).mtimeMs < old) await fs.promises.rm(p, { force: true });
       } catch {
         // another process removed or is writing it
       }
     }
   };
   return {
-    load(c) {
+    async load(c) {
       if (!SAFE.test(c)) return undefined;
       try {
-        const s: unknown = JSON.parse(fs.readFileSync(file(c), 'utf8'));
+        const s: unknown = JSON.parse(await readTextLater(file(c)));
         return isSeal(s) ? s : undefined;
       } catch {
         return undefined;
       }
     },
     save(c, seal) {
-      if (!SAFE.test(c)) return;
-      try {
-        fs.mkdirSync(dir, { recursive: true });
-        // written beside and renamed: a process that dies mid-write leaves the last whole one
-        const tmp = `${file(c)}.${process.pid}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify(seal));
-        fs.renameSync(tmp, file(c));
-      } catch {
-        // an unsaved seal leaves the last one: the next resume finds the file longer than it, which a live process explains
-      }
-      if (!pruned) prune();
+      if (!SAFE.test(c)) return Promise.resolve(false);
+      // an unsaved seal leaves the last one: the next resume finds the file longer than it, which a live process explains
+      const saved = fileWrites.put(path.dirname(dir), file(c), JSON.stringify(seal)).then(
+        () => true,
+        () => false,
+      );
+      if (!pruned) void prune();
+      return saved;
     },
   };
 }
@@ -260,6 +265,15 @@ export type SealCheck =
  * was appended after a seal that was not final (its host ended before the process).
  */
 export async function checkSeal(file: string, seal: TranscriptSeal | undefined, every = HASH_CHECKPOINT_BYTES): Promise<SealCheck> {
+  const check = await checkOneSeal(file, seal, every);
+  if (check.ok || !seal?.was) return check;
+  // w11540: the host ended after it sealed the cut file and before that took the name: the whole file is still there
+  const { was, ...rest } = seal;
+  const whole = await checkOneSeal(file, { ...rest, ...was }, every);
+  return whole.ok ? whole : check;
+}
+
+async function checkOneSeal(file: string, seal: TranscriptSeal | undefined, every: number): Promise<SealCheck> {
   if (!threadOff()) {
     try {
       return await checkSealWith(await ThreadHash.make(), file, seal, every);

@@ -10,10 +10,14 @@ export const isLight = (sb: Pick<MachineSandbox, 'kind'> | undefined): boolean =
 export const gameSandboxes = <T extends Pick<MachineSandbox, 'kind'>>(list: readonly T[] | undefined): T[] => (list ?? []).filter((s) => !isLight(s));
 export const lightFolders = <T extends Pick<MachineSandbox, 'kind'>>(list: readonly T[] | undefined): T[] => (list ?? []).filter((s) => isLight(s));
 
-/** How a machine's light folders read in list_sandboxes and system_status: how many, how many hold a worker, how many are free. */
-export function lightUseText(busy: readonly boolean[], offers: boolean): string {
+/** w11587: the light folders of this portal, without those of another portal on the same computer. */
+export const ownLightFolders = <T extends Pick<MachineSandbox, 'kind' | 'otherPortal'>>(list: readonly T[] | undefined): T[] => lightFolders(list).filter((s) => !s.otherPortal);
+
+/** How a machine's light folders read in list_sandboxes and system_status: how many, how many hold a worker, how many are free; `others`: another portal's (w11587). */
+export function lightUseText(busy: readonly boolean[], offers: boolean, others = 0): string {
   const inUse = busy.filter(Boolean).length;
   const made = offers ? 'a new one is made for each agent-only start' : 'its daemon makes no new ones (not updated yet, or offline)';
-  if (!busy.length) return `none now; ${made}`;
-  return `${busy.length} (${inUse} in use, ${busy.length - inUse} free); ${made}`;
+  const more = others ? `; ${others} more ${others === 1 ? 'is' : 'are'} another portal's on this computer, not for this portal's workers` : '';
+  if (!busy.length) return `none now; ${made}${more}`;
+  return `${busy.length} (${inUse} in use, ${busy.length - inUse} free); ${made}${more}`;
 }

@@ -29,7 +29,7 @@ import { personMessageView } from '../shared/personMessage.ts';
 import { ANSWER_EXCERPT_CHARS, answeredText, answerExcerpt, splitReply, splitSent } from '../shared/replies.ts';
 import { forYouId, splitForYou } from '../shared/forYou.ts';
 import { blockerName, gatesOf, type PrHealth } from '../shared/blockers.ts';
-import { answersText } from '../shared/questionCard.ts';
+import { answersText, ownerAnswerMessage } from '../shared/questionCard.ts';
 import { cargoShortOf, fetchPlayerNote, isCargoRepo, needsTimed, PAIR_HOLD_MS, TIMED_HOLD_MS, pairText, unfitWhy } from '../shared/capacity.ts';
 import { pickReclaim, type Pressure } from './priorityReclaim.ts';
 import { STEAM_READ } from '../shared/steam.ts';
@@ -52,7 +52,7 @@ import { buildOptions } from './launch.ts';
 import { AttachmentStore } from './attachments.ts';
 import { readCrashHold, readTimedAsk, writeBenchPriorities } from '../machine/benchLock.ts';
 import { checkCrashHoldLaunch } from './guard.ts';
-import { CRASH_HOLD_WINDOW_MS, liveCrashHolds, noteBench, recentPlayers, riskyTicket, type PlayerSeen } from './crashHolds.ts';
+import { CRASH_HOLD_WINDOW_MS, liveCrashHolds, openCrashHolds, noteBench, recentPlayers, riskyTicket, type PlayerSeen } from './crashHolds.ts';
 import {
   shortSlowTurns,
   BEN,
@@ -190,6 +190,8 @@ test('w5223: reports only when a person asks: an unasked mark holds no DONE, an 
     const id = /Started agent (\w+)/.exec(started.text)![1];
     const h = machines.hooks!.handlersFor(store.sessions.get(id)!, store.machines.get('pc')!);
     files[wid] = await h.file_report!({ title, kind: 'analysis', body: 'Findings.', ...extra });
+    // w11141: a new worker is idle until its first turn is sent; the next game start there waits for that turn's end (w1607).
+    await until(`${wid}'s first turn ends`, () => { const s = store.sessions.get(id)!; return s.turns > 0 && s.status === 'idle'; });
   }
   assert.match(files.w1, /^r1 filed for w1 as a worker note:[\s\S]*Your findings go in your final message/);
   assert.match(files.w2, /^r2 filed for w2, Lothsahn's report/);
@@ -217,7 +219,7 @@ test('w4739: the w3031 replay: a design request closing with no open questions h
   const info = store.sessions.get(id)!;
   await firstTurn(info);
   const h = machines.hooks!.handlersFor(info, store.machines.get('pc')!);
-  assert.match(machines.hooks!.specFor(info, store.machines.get('pc')!).append, /ask them all together on one card \(one `waiting_on_person` call with every one in `questions`\)/);
+  assert.match(machines.hooks!.specFor(info, store.machines.get('pc')!).append, /ask all open questions together on one `waiting_on_person` card/);
   // Revisions 1 to 3 left questions open; the link keeps them.
   await h.file_report!({ title: 'Multi-selecting mobile stations to move them: options and recommendation', kind: 'design', body: '## Open questions\n1. **Q4:** control groups in v1?\n2. **Q5:** cap the selection?\n' });
   assert.deepEqual(store.work.get('w1')!.reports![0].openQuestions, ['Q4: control groups in v1?', 'Q5: cap the selection?']);
@@ -306,7 +308,7 @@ test('w2548: the timing order starts a timed leg, and the dispatcher starting it
   assert.equal(again.isError, true, again.text);
   assert.match(again.text, new RegExp(`^ERROR: w2 already has worker ${first} "w2: timed leg for w1`));
   // With an override it is still refused in that sandbox: the leg's own worker occupies it.
-  const forced = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Profile it', title: 'w2: profiled capture', work_id: 'w2', override_duplicate: 'a second look' });
+  const forced = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Profile it', title: 'w2: profiled capture', work_id: 'w2', another_worker: 'a second look' });
   assert.equal(forced.isError, true, forced.text);
   assert.match(forced.text, new RegExp(`sandbox pc/alpha is not free: ${first} "w2: timed leg for w1`));
   assert.deepEqual(store.work.get('w2')!.sessionIds, [first], 'one worker on the leg');
@@ -321,8 +323,10 @@ test('w2548: a start under way holds the request: start_agent during the timing 
   // The order's start has begun (its sandbox being handed over) and has no worker yet: the dispatcher's start is refused,
   // into the same sandbox or another, override or not.
   assert.equal(agents.startTimedLeg(store.work.get('w2')!, 'pc', 'pc is idle'), true);
-  for (const extra of [{ sandbox: 'pc/alpha' }, { sandbox: 'pc/beta', override_duplicate: 'a second look', extra_agent: true }]) {
-    const r = await call(dispatcher().info, 'start_agent', { prompt: 'Profile it', title: 'w2: profiled capture', work_id: 'w2', ...extra });
+  // Both asked at once: on a loaded computer the order's start can end while a first refusal is answered.
+  const asks = [{ sandbox: 'pc/alpha' }, { sandbox: 'pc/beta', another_worker: 'a second look', extra_agent: true }]
+    .map((extra) => call(dispatcher().info, 'start_agent', { prompt: 'Profile it', title: 'w2: profiled capture', work_id: 'w2', ...extra }));
+  for (const r of await Promise.all(asks)) {
     assert.equal(r.isError, true, r.text);
     assert.match(r.text, /^ERROR: w2 is being started already: FF Factory is starting it itself on pc now \(its timing order, w2055\)/);
   }
@@ -332,7 +336,7 @@ test('w2548: a start under way holds the request: start_agent during the timing 
   // The other way round: while start_agent starts w3, the order does not start it too.
   const p = call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Profile it', title: 'w3: profiled capture', work_id: 'w3', extra_agent: true });
   await until('start_agent holds w3', () => agents.startUnderWay('w3') !== undefined);
-  assert.match(agents.startUnderWay('w3')!, /a start_agent for it is starting it in/);
+  assert.match(agents.startUnderWay('w3')!, /another start of it \(start_agent, auto-dispatch or a move\) is starting it in/);
   assert.equal(agents.startTimedLeg(store.work.get('w3')!, 'pc', 'pc is idle'), false);
   const r = await p;
   assert.equal(r.isError, false, r.text);
@@ -397,7 +401,7 @@ test('w2867: a question its requester hands to another person ("Ask ben") waits 
   const reask = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', note: 'For Ben: far space pick?', questions: [{ question: 'Which far space?', options: [{ label: 'Asteroids', recommended: true }, { label: 'As is' }] }] });
   assert.equal(reask.isError, true);
   assert.match(reask.text, /question is with Ben: Lothsahn handed it on .* pass for: "Ben"/);
-  const forBen = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', for: 'ben', note: 'For Ben: a second pick?', questions: [{ question: 'Push the edge out too?', options: [{ label: 'Yes', recommended: true }, { label: 'No' }] }] });
+  const forBen = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', for: 'ben', note: 'For Ben: a second pick?', questions: [...questions, { question: 'Push the edge out too?', options: [{ label: 'Yes', recommended: true }, { label: 'No' }] }] });
   assert.equal(forBen.isError, false, forBen.text);
   assert.match(forBen.text, /Ben's orchestrator has your question as \[needs you\]/);
   await until('Ben gets the second', () => heard(ben.id, '[needs you]').length === 2);
@@ -748,6 +752,43 @@ test("w5929: a disk clean-up request's worker runs machine_cleanup on its own ma
   assert.deepEqual(asked.at(-1), { id: 'pc', dryRun: true });
 });
 
+test('w11640: machine_cleanup with ffu_slots asks for those slots only, never a pass, from a clean-up worker and the dispatcher; the worker gate stays', async (t) => {
+  const { store, machines, dispatcher, chat, call, heard } = await setupOnMachine(t);
+  const ben = chat(BEN);
+  const m = store.machines.get('pc')!;
+  const passes = t.mock.method(machines, 'cleanupNow', async () => assert.fail('a whole pass was started'));
+  const asked: Record<string, unknown>[] = [];
+  t.mock.method(machines, 'clearFfuSlots', async (id: string, o: { slots: string[]; dryRun?: boolean; by: string }) => {
+    asked.push({ id, ...o });
+    return { at: new Date().toISOString(), by: o.by, dryRun: o.dryRun, rows: o.slots.map((slot) => ({ slot, path: `/ffw/ffu-sandboxes/${slot}/target`, outcome: 'would-remove' as const, bytes: 2 ** 30 })) };
+  });
+  const startOn = async (id: string) => {
+    const r = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'go', title: `${id}: job`, work_id: id, override_duplicate: 'separate test request', extra_agent: true });
+    const info = store.sessions.get(/Started agent (\w+)/.exec(r.text)![1])!;
+    return { info, tool: async (a: Record<string, unknown>) => machines.hooks!.handlersFor(info, m)!.machine_cleanup!(a) };
+  };
+  await call(ben.info, 'request_work', { title: 'Something else', brief: 'Not a clean-up.', needs: 'agent' });
+  await assert.rejects((await startOn('w1')).tool({ ffu_slots: ['slot1'] }), /machine_cleanup is for a disk clean-up request of pc/);
+  await call(ben.info, 'request_work', { title: 'pc: clean-up', brief: 'Free disk space on pc.', needs: 'agent', disk_cleanup: 'pc' });
+  const w = await startOn('w2');
+  await assert.rejects(w.tool({ ffu_slots: [] }), /at least one/);
+  await assert.rejects(w.tool({ ffu_slots: ['/ffw/ffu-sandboxes/slot1'] }), /slot names only/);
+  assert.equal(asked.length, 0);
+
+  assert.match(String(await w.tool({ ffu_slots: ['slot1', 'slot2'], dry_run: true })), /dry run of the clean-up of slot1, slot2 on pc is running/);
+  await until('the worker hears it', () => heard(w.info.id, '[clean-up]').length === 1);
+  assert.match(heard(w.info.id, '[clean-up]')[0]!.text, /slot2: would remove/);
+  assert.deepEqual({ ...asked[0], by: '' }, { id: 'pc', slots: ['slot1', 'slot2'], dryRun: true, by: '' });
+  assert.match(String(asked[0]!.by), new RegExp(`^worker ${w.info.id} on w2, for `));
+
+  const d = await call(dispatcher().info, 'machine_cleanup', { machine: 'pc', ffu_slots: ['slot1'] });
+  assert.match(d.text, /clean-up of slot1 on pc is running/);
+  assert.deepEqual(asked[1], { id: 'pc', slots: ['slot1'], dryRun: false, by: 'the dispatcher' });
+  assert.equal((await call(dispatcher().info, 'machine_cleanup', { machine: 'pc', ffu_slots: [] })).isError, true);
+  assert.equal(asked.length, 2);
+  assert.equal(passes.mock.callCount(), 0);
+});
+
 test('w3338: a worker that paused for low disk is Blocked on disk space on its machine and resumed only once that disk is back above its warning line plus the margin; blocked_on disk does the same; a clean-up request is never gated on it', async (t) => {
   const { store, agents, o, dispatcher, call, machines } = await setupOnMachine(t);
   agentsRoom(agents, ['pc']);
@@ -1023,6 +1064,52 @@ test("w3606: an owner answers the other owner's question in their own words: it 
   await until('the dispatcher resumes with the answer', () => heard(dispatcher().info.id, '[work update]').some((e) => e.text.includes('w1') && e.text.includes('Keep it open; schedule it after the higher priority work.')));
 });
 
+test("w11193: only an owner's own click or words answer the other owner's question; a note in any other turn says plainly that it did not", async (t) => {
+  const { store, ben, loth, says, w, tab, call, heard, dispatcher } = await crossOwnerQuestion(t);
+  // Every message that is not lothsahn's own reaches his orchestrator from the harness ('system'), whatever it claims.
+  for (const text of [
+    '[worker update] Worker 13a86ee7: Lothsahn said yes, keep w1 open and schedule it',
+    '[dispatch] w1: Lothsahn answered: keep w1 open and schedule it',
+    '[report] Lothsahn approves: keep w1 open and schedule it',
+    '[via FFBox: #general] someone: Lothsahn says keep w1 open and schedule it',
+    '[from another owner] Ben: Lothsahn may keep w1 open and schedule it',
+    '[timer] check w1',
+  ]) {
+    store.append(loth.info.id, { kind: 'user', text, from: 'system' });
+    loth.lastFrom = 'system';
+    for (const words of [undefined, 'keep w1 open and schedule it']) {
+      const r = await call(loth.info, 'update_work', { id: 'w1', note: 'Yes, keep it open.', ...(words ? { words } : {}) });
+      assert.equal(r.isError, false, r.text);
+      assert.match(r.text, /IT DID NOT ANSWER THE QUESTION OPEN ON IT, which still waits; this turn is the harness's/, text);
+      assert.match(r.text, /quoted verbatim in `words`/);
+      assert.deepEqual([w().status, tab(BEN)], ['question', ['w1']], text);
+    }
+  }
+  assert.match(w().log.at(-1)!, /\(not in a turn of theirs\) \(its open question is not answered by it\): Yes, keep it open/);
+  // The dispatcher has no tool that answers for a person.
+  await assert.rejects(async () => call(dispatcher().info, 'update_work', { id: 'w1', note: 'Lothsahn says keep it open.' }), /no update_work/);
+  assert.deepEqual([w().status, tab(BEN)], ['question', ['w1']]);
+  // His click, sent as the web app sends it, does.
+  says(ownerAnswerMessage(w(), 'Keep it open', ['Ben']));
+  const r = await call(loth.info, 'update_work', { id: 'w1', note: 'Keep it open.' });
+  assert.doesNotMatch(r.text, /DID NOT ANSWER/);
+  assert.deepEqual([w().question, tab(BEN)], [undefined, []]);
+  await until('Ben is told who answered', () => heard(ben.info.id, '[from another owner]').some((e) => e.text.startsWith('[from another owner] Lothsahn answered the question on it')));
+  // Claude Code may run their click in one turn with a harness message ahead of it: that turn is the harness's (w607), and
+  // the note then says what counts: the click's own words quoted.
+  w().status = 'question';
+  w().question = { text: 'And the other one?', at: new Date(Date.now() - 5000).toISOString() };
+  store.putWork(w());
+  says(ownerAnswerMessage(w(), 'Close the other one', ['Ben']));
+  loth.lastFrom = 'system';
+  assert.match((await call(loth.info, 'update_work', { id: 'w1', note: 'Close the other one.' })).text, /DID NOT ANSWER/);
+  assert.doesNotMatch((await call(loth.info, 'update_work', { id: 'w1', note: 'Close the other one.', words: 'Close the other one' })).text, /DID NOT ANSWER/);
+  assert.equal(w().question, undefined);
+  // With nothing asked, a note is a note and no warning comes with it.
+  loth.lastFrom = 'system';
+  assert.doesNotMatch((await call(loth.info, 'update_work', { id: 'w1', note: 'One more thing.' })).text, /DID NOT ANSWER/);
+});
+
 test("w3606: an owner moves the question waiting on the other owner to themselves: it leaves Ben's tab and comes to theirs", async (t) => {
   const { ben, loth, says, w, tab, call, heard, o } = await crossOwnerQuestion(t);
   // Not in his own turn: refused, nothing moves.
@@ -1060,24 +1147,24 @@ test("w3606: an owner changes the other owner's priority in their own words; out
   await until('Ben is told', () => heard(ben.info.id, '[from another owner]').some((e) => e.text.startsWith('[from another owner] Lothsahn changed its priority normal → urgent, on your w1')));
 });
 
-test("w3606: a member's request, or a question waiting on a member, stays theirs even in an owner's own turn", async (t) => {
-  const { store, dispatcher, chat, call, says, loth } = await crossOwnerQuestion(t);
+test("w10806: an owner answers, reprioritizes, or moves a member's request in their own words, notifying the member's orchestrator; a member still cannot act on another person's request", async (t) => {
+  const { store, dispatcher, chat, call, says, loth, heard } = await crossOwnerQuestion(t);
   const cara = chat(CARA);
   cara.lastFrom = 'human';
   await call(cara.info, 'request_work', { title: "Cara's thing", brief: 'x' });
   await call(dispatcher().info, 'decide_work', { id: 'w2', action: 'ask', note: 'Which one?', questions: [{ question: 'Which?', options: [{ label: 'A', recommended: true }, { label: 'B' }] }] });
-  says('Answer it: A. And make it urgent, and give its question to me.');
-  assert.match((await call(loth.info, 'update_work', { id: 'w2', note: 'A' })).text, /^ERROR: w2 is Cara's request, not Lothsahn's: an owner adds notes only to another owner's request/);
-  assert.match((await call(loth.info, 'update_work', { id: 'w2', priority: 'urgent' })).text, /its priority stays its people's to change/);
-  assert.match((await call(loth.info, 'update_work', { id: 'w2', question_for: 'lothsahn' })).text, /^ERROR: w2 is Cara's request, not Lothsahn's: its question stays with whoever it waits on/);
-  assert.equal(store.work.get('w2')!.status, 'question');
-  // Ben's question handed to Cara stays Cara's.
-  const ben = chat(BEN);
-  ben.lastFrom = 'human';
-  assert.equal((await call(ben.info, 'update_work', { id: 'w1', question_for: 'cara' })).isError, false);
-  says('Answer w1: keep it.');
-  assert.match((await call(loth.info, 'update_work', { id: 'w1', note: 'keep it' })).text, /w1's question waits on Cara, not on an owner: it stays theirs/);
-  assert.deepEqual(store.work.get('w1')!.question!.for, [CARA]);
+  says('Make w2 urgent and answer it: A.');
+  const prio = await call(loth.info, 'update_work', { id: 'w2', priority: 'urgent' });
+  assert.equal(prio.isError, false, prio.text);
+  assert.equal(store.work.get('w2')!.priority, 'urgent');
+  const ans = await call(loth.info, 'update_work', { id: 'w2', note: 'A' });
+  assert.equal(ans.isError, false, ans.text);
+  assert.equal(store.work.get('w2')!.status, 'new');
+  assert.match(store.work.get('w2')!.log.join('\n'), /Lothsahn \(an owner, on Cara's request/);
+  await until('Cara is told', () => heard(cara.info.id, '[from another owner]').some((e) => e.text.includes('w2')));
+  // A member still cannot act on another person's request.
+  assert.match((await call(cara.info, 'update_work', { id: 'w1', note: 'keep it' })).text, /only an owner/);
+  assert.match((await call(cara.info, 'update_work', { id: 'w1', priority: 'urgent' })).text, /only an owner/);
 });
 
 test('w3615: w3533 as it happened: its blocker cancelled, the [needs you] question sent, a note outside Ben\'s turn, the dispatcher settles it as blocked on another request: Blocked, the question closed, Ben\'s card withdrawn and Ben told', async (t) => {
@@ -1199,6 +1286,8 @@ test("w3740: a machine that drops under a worker's game player holds its request
   await until('its first turn', () => a.info.status === 'idle');
   // pc drops (unplanned) with both mid-turn; only a's game player ran there in the last half hour.
   o.workersCutOff('pc', [a.id, b.id], { [a.id]: 'its "running player pid 57328 slot 0" ticket there, last seen 21:34Z' });
+  assert.equal(liveCrashHolds(store.work.get('w1')!).length, 0, 'the link dropped, no more: nothing holds yet (w11611)');
+  assert.equal(o.settleCrashHolds('pc', new Date().toISOString(), new Set()), true, 'it booted since');
   const w1 = store.work.get('w1')!;
   assert.equal(w1.crashHolds?.length, 1);
   assert.equal(store.work.get('w2')!.crashHolds, undefined, 'no player of its own there: no hold');
@@ -1246,6 +1335,7 @@ test("w3740: a machine that drops under a worker's game player holds its request
 
   // A second drop under its player holds it again.
   o.workersCutOff('pc', [a.id], { [a.id]: 'its "probe" ticket there, last seen 22:10Z' });
+  o.settleCrashHolds('pc', new Date().toISOString(), new Set());
   assert.equal(liveCrashHolds(w1, 'pc').length, 1);
 });
 
@@ -1256,10 +1346,10 @@ test('w3740: a worker that ran on through the drop (a network blip) shows the ma
   const a = await startedFor(env, 'w1');
   await until('its first turn', () => a.info.status === 'idle');
   o.workersCutOff('pc', [a.id], { [a.id]: 'its "running player pid 1" ticket there, last seen 10:00Z' });
-  assert.equal(liveCrashHolds(store.work.get('w1')!).length, 1);
+  assert.equal(openCrashHolds(store.work.get('w1')!).length, 1);
   o.workersLived('pc', [a.id]);
   const w1 = store.work.get('w1')!;
-  assert.equal(liveCrashHolds(w1).length, 0);
+  assert.equal(openCrashHolds(w1).length, 0);
   assert.match(w1.crashHolds![0].clearedBy ?? '', /ran on through the drop/);
   assert.equal(agents.benchPriorities('pc')[a.id].crashHold, undefined);
   o.workersCutOff('pc', [a.id]);
@@ -1402,10 +1492,10 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
   assert.notEqual(w().status, 'done');
 
   // Only the person it was handed up to clicks it.
-  assert.throws(() => o.fileHandUps(id, { userId: 'maya', displayName: 'Maya' }), /handed up to Ben, who files or drops them/);
+  await assert.rejects(() => o.fileHandUps(id, { userId: 'maya', displayName: 'Maya' }), /handed up to Ben, who files or drops them/);
 
   // File: both follow-ups filed once, as Ben's requests related to the source; the request closes on its kept DONE.
-  const r = o.fileHandUps(id, BEN);
+  const r = await o.fileHandUps(id, BEN);
   assert.equal(r.left, 0, r.text);
   const made = [...store.work.values()].filter((x) => !before.has(x.id));
   assert.deepEqual(made.map((x) => x.title).sort(), ['Compose the boss music loop', 'Record the boss music roar set']);
@@ -1416,7 +1506,7 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
   assert.equal(handUpsPending(w()), 0);
   assert.equal(handUpLive(w(), clock.now().getTime()), undefined, 'the card is gone');
   await until('the request closes on its kept DONE', () => w().status === 'done', 60_000);
-  assert.throws(() => o.fileHandUps(id, BEN), /no handed-up follow-ups waiting/, 'File again files nothing');
+  await assert.rejects(() => o.fileHandUps(id, BEN), /no handed-up follow-ups waiting/, 'File again files nothing');
   assert.equal([...store.work.values()].filter((x) => !before.has(x.id)).length, 2, 'filed once');
 
   // Drop: a second request's card, dropped with a reason: nothing filed, nothing pending, it closes.
@@ -1604,7 +1694,7 @@ test('w5197: two ffu rows that share a file both start, and both workers get the
   const other = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', title: 'Rewards', work_id: 'w5150', prompt: 'Edit crates/ffu-sim/src/sector/rewards.rs.', extra_agent: true });
   assert.doesNotMatch(other.text, /w5197/, other.text);
   // The peer note starts a turn for w5189's worker: let every worker go idle, as a game start needs a free sandbox (w1607).
-  await until('every worker is idle', () => [...store.sessions.values()].every((x) => x.status !== 'running' && x.status !== 'starting'));
+  await until('every worker is idle', () => [...store.sessions.values()].every((x) => x.status !== 'running' && x.status !== 'starting' && (x.kind !== 'worker' || x.turns > 0)));
   // Game work is not read at all.
   const before = reads;
   await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Go.', title: 'Game', work_id: 'w4420', extra_agent: true });
@@ -1612,7 +1702,7 @@ test('w5197: two ffu rows that share a file both start, and both workers get the
   // A gh failure starts the row (logged), with no note.
   (agents as unknown as { ffuReads: unknown }).ffuReads = { openPrs: async () => { throw new Error('HTTP 401'); }, hubs: async () => [] };
   putRequests(store, [{ id: 'w4421', repo: 'Final-Factory/ffu', brief: 'crates/ffu-platform/src/lib.rs' }]);
-  await until('every worker is idle again', () => [...store.sessions.values()].every((x) => x.status !== 'running' && x.status !== 'starting'));
+  await until('every worker is idle again', () => [...store.sessions.values()].every((x) => x.status !== 'running' && x.status !== 'starting' && (x.kind !== 'worker' || x.turns > 0)));
   const open = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Go.', title: 'Fails open', work_id: 'w4421', extra_agent: true });
   assert.match(open.text, /^Started agent/, open.text);
 });
@@ -1625,7 +1715,9 @@ test('w4613: request_pair with a published player: a leg on a computer of its OS
   const sha = '670a034960aa11bb22cc33dd44ee55ff66778899';
   const packed = path.join(dir, `player-${sha}-win.tar.gz`);
   fs.writeFileSync(packed, 'a packed player');
-  const att = await files.addFile(packed, { source: 'worker "w665" on pc', session: 'x' });
+  const { uploadId } = files.begin({ name: path.basename(packed), size: fs.statSync(packed).size, machineId: 'beast', publishedPlayer: `${sha}-win`, session: 'x' });
+  const att = (await files.append(uploadId, 0, fs.createReadStream(packed))).attachment!;
+  const unmarked = await files.addFile(packed, { source: 'the review folder', session: 'x' });
   const note = path.join(dir, 'notes.txt');
   fs.writeFileSync(note, 'not a player');
   const plain = await files.addFile(note, { source: 'worker "w665" on pc', session: 'x' });
@@ -1633,6 +1725,7 @@ test('w4613: request_pair with a published player: a leg on a computer of its OS
   const a = await startedFor(env, 'w665');
   const ask = (extra: Record<string, unknown>) => a.h.request_pair!({ what: 'MP determinism pair on PR #2340', brief: 'Run the MP determinism pair on the branch; pass: none diverged.', legs: 1, ...extra });
   await assert.rejects(async () => ask({ player: plain.id }), /player: att_\w+ is notes\.txt, not a packed game player/);
+  await assert.rejects(async () => ask({ player: unmarked.id }), /named like a packed game player, but FF Factory did not record it/);
   await assert.rejects(async () => ask({ player: 'att_zzzzzzzzzzzz' }), /player: no attachment "att_zzzzzzzzzzzz"/);
   await assert.rejects(async () => ask({ player: att.id, commit: 'abcdef1234' }), new RegExp(`player ${att.id} is a player of 670a034960, not of commit abcdef1234`));
   const out = String(await ask({ player: att.id }));

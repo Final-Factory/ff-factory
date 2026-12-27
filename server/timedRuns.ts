@@ -12,7 +12,8 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import type { AttachmentStore } from './attachments.ts';
 import { publicRef } from './attachments.ts';
-import { readJsonDurable, writeJsonDurable } from './durable.ts';
+import { readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { priorityIndex, type AttachmentRef, type Machine, type WorkPriority } from '../shared/types.ts';
 import { legOrder, legPlanS, MAX_VARIANTS, PIECE_MAX_BYTES, refusedArgIn, refusedArgText, runBoundMinutes, runPlanMinutes, runTurns, timedArgsProblem, timedPlanProblem, timedSettingsOf, TURN_PLAN_MS, variantNameProblem, type LegSummary, type Piece, type TimedRunOrder, type TimedSettings, type TimedVariant } from '../shared/timedRun.ts';
 import { SMALL_TIMED_MAX_AGENTS } from './timedAsk.ts';
@@ -255,7 +256,9 @@ export class TimedRuns {
   private save() {
     const ended = [...this.runs.values()].filter((r) => (r.state === 'done' || r.state === 'failed') && !r.undelivered).sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
     for (const r of ended.slice(KEEP_RUNS)) this.runs.delete(r.id);
-    writeJsonDurable(this.file, { runs: [...this.runs.values()], pieces: this.pieces } satisfies Saved, { indent: 1 });
+    saveJsonSoon(this.file, { runs: [...this.runs.values()], pieces: this.pieces } satisfies Saved, { indent: 1 }, (e) => {
+      console.warn('timed runs: could not save its state:', e.message);
+    });
   }
 
   get(id: string) {

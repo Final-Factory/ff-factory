@@ -18,7 +18,8 @@
 
 import fs from 'node:fs';
 import { LIMIT_END, authRefused } from './ledgerRules.ts';
-import { readJsonDurable, writeJsonDurable, checkObject } from './durable.ts';
+import { readJsonDurable, checkObject } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import type { TokenOutMark, TokenRefusal } from './usage.ts';
 import type { PlanUsage, SessionInfo } from '../shared/types.ts';
 
@@ -160,8 +161,13 @@ export interface PoolTokenView {
 export function orchestratorOut(pools: Iterable<readonly [string, readonly PoolTokenView[]]>, account: string, pool: string): string | undefined {
   const all = [...pools];
   const hit = all.flatMap(([, list]) => list).find((t) => t.key === account);
-  if (!hit || (hit.state !== 'retired' && hit.state !== 'exhausted')) return undefined;
   const mine = all.find(([who]) => who.trim().toLowerCase() === pool.trim().toLowerCase())?.[1] ?? [];
+  if (!hit) {
+    // w10138: token removed or disabled from the vault; move if the pool has a working token.
+    if (!account.startsWith('token:')) return undefined;
+    return mine.some((t) => t.key !== account && t.state !== 'exhausted' && !t.capped) ? 'a vault token that was removed or disabled' : undefined;
+  }
+  if (hit.state !== 'retired' && hit.state !== 'exhausted') return undefined;
   // Off a capped token (w2785) any token not used up and not capped is better, as off a used-up one.
   const leaving = hit.state === 'exhausted' || !!hit.capped;
   const better = (t: PoolTokenView) => t.key !== account && t.state !== 'exhausted' && !t.capped && (leaving || t.state !== 'retired');
@@ -389,6 +395,13 @@ export class TokenSwitch {
     return undefined;
   }
 
+  /** w11569: the same for one orchestrator's chat, by its session id: a card it cannot review goes to its person at once. */
+  limited(sessionId: string): string | undefined {
+    const st = this.streaks.get(sessionId);
+    const until = st ? this.untilOf(st) : 0;
+    return st && until > this.now() ? `rate-limited on ${st.label} until ${hhmm(until)}` : undefined;
+  }
+
   /** Count a turn of an orchestrator that ended on the limit on `account`; the streak once it reaches LIMIT_STREAK and is not alerted yet. */
   private count(s: SessionInfo, account: string, label: string): LimitStreak | undefined {
     const was = this.streaks.get(s.id);
@@ -533,10 +546,7 @@ export class TokenSwitch {
 
   private save() {
     if (!this.d.file) return;
-    try {
-      writeJsonDurable(this.d.file, { recent: this.recent, pending: Object.fromEntries(this.pending) }, { indent: 1, generations: 0 });
-    } catch {
-      // not fatal: the journal and the request logs keep the switches
-    }
+    // not fatal: the journal and the request logs keep the switches
+    saveJsonSoon(this.d.file, { recent: this.recent, pending: Object.fromEntries(this.pending) }, { indent: 1, generations: 0 });
   }
 }

@@ -15,7 +15,8 @@
 // (the master view's "FF Factory (the portal)" choice), and its device is approved by the command before the sign-in, so
 // owner device approval (w7474) neither holds it nor notifies the owners. It is deleted the same way, devices and all. With device approval for members on, the probe's own browser is
 // approved by the command itself (it waits like any member's first sign-in), and goes with the login.
-import { HUB_PROJECT } from './auth.ts';
+
+import { createHash } from 'node:crypto';
 
 export interface ProbeProject {
   id: string;
@@ -46,7 +47,24 @@ export interface ProbeDeps {
    * probe from the portal's own loopback meets no owner device approval and notifies nobody. Sent with every call.
    */
   device?: string;
+  /** w11564: files to open in the one granted project, as a person's page would (parseProbeOpens). */
+  opens?: string[];
 }
+
+/** w11564: `--open`: a chat picture (uploads/<session>/<id>), an attachment id, or a review path as chats write it. */
+const OPEN_REF = /^(?:uploads\/[\w-]+\/[\w-]+|att_[a-z0-9]{12}|\/srv\/fff\/review\/[\w-][\w.-]*(?:\/[\w-][\w.-]*)+)$/;
+export const PROBE_OPENS_MAX = 10;
+
+export function parseProbeOpens(spec: string): string[] | string {
+  const refs = [...new Set(spec.split(',').map((s) => s.trim()))];
+  if (refs.length > PROBE_OPENS_MAX) return `--open: at most ${PROBE_OPENS_MAX} files`;
+  const bad = refs.find((r) => !OPEN_REF.test(r));
+  return bad === undefined ? refs : `--open: not uploads/<session>/<id>, att_<id> or /srv/fff/review/<topic>/<file>: "${bad.slice(0, 80)}"`;
+}
+
+/** Where the page asks for it. */
+const openUrl = (ref: string) =>
+  ref.startsWith('uploads/') ? `/api/${ref}` : ref.startsWith('att_') ? `/api/attachments/${ref}/download` : `/api/image?${new URLSearchParams({ path: ref })}`;
 
 /** The hub's answer while a cell takes a login in (cellProxy.ts GETTING_READY). */
 const GETTING_READY = 'project getting ready';
@@ -110,7 +128,7 @@ export async function probe(d: ProbeDeps, username: string, password: string, gr
 
   for (const p of active) {
     const has = granted.includes(p.id);
-    if (p.builtIn ?? p.id === HUB_PROJECT) {
+    if (p.builtIn) {
       const r = await call('/api/intake', {}, cookie);
       out.push({ what: `${p.id}'s pages (/api/intake)`, want: has ? '200' : '403', got: String(r.status), ok: r.status === (has ? 200 : 403) });
     } else {
@@ -123,6 +141,8 @@ export async function probe(d: ProbeDeps, username: string, password: string, gr
     }
   }
   try {
+    const at = active.find((p) => granted.includes(p.id));
+    for (const ref of at ? (d.opens ?? []) : []) out.push(await opens(at!, ref));
     if (d.signedIn) out.push(...(await d.signedIn(cookie)));
   } catch (e) {
     out.push({ what: 'browser: the run', want: 'done', got: `failed: ${(e as Error).message}`, ok: false });
@@ -130,6 +150,28 @@ export async function probe(d: ProbeDeps, username: string, password: string, gr
     await call('/api/logout', { method: 'POST', body: '{}' }, cookie);
   }
   return out;
+
+  /** w11564: one file, opened through the hub as the page does: its bytes, never the "removed" placeholder drawn for a cleaned-up one. */
+  async function opens(p: ProbeProject, ref: string): Promise<ProbeCheck> {
+    const what = `${p.id} opens ${ref}`;
+    const want = '200 and the file';
+    let r: Response;
+    try {
+      r = await call(`${p.builtIn ? '' : `/p/${p.id}`}${openUrl(ref)}`, {}, cookie);
+    } catch (e) {
+      return { what, want, got: `failed: ${(e as Error).message}`, ok: false };
+    }
+    const type = (r.headers.get('content-type') ?? 'no type').split(';')[0];
+    const hash = createHash('sha256');
+    let bytes = 0;
+    for await (const c of r.body ?? []) {
+      hash.update(c);
+      bytes += c.length;
+    }
+    const kind = ref.startsWith('att_') || /^(?:image\/(?!svg)|video\/)/.test(type) || (/\.svg$/i.test(ref) && type === 'image/svg+xml');
+    const ok = r.status === 200 && bytes > 0 && kind;
+    return { what, want, got: `${r.status} ${type}, ${bytes} bytes${r.status === 200 ? `, sha256 ${hash.digest('hex')}` : ''}${r.status === 200 && !kind ? ' (not a picture: the placeholder of a removed one?)' : ''}`, ok };
+  }
 
   /** The tab of `id` opens signed in as this login: /p/<id>/api/me answers 200 for it, waiting out "getting ready". */
   async function opensSignedIn(id: string): Promise<ProbeCheck> {

@@ -5,8 +5,10 @@ import type { RunnerCensus } from '../machine/benchRunners.ts';
 
 /**
  * w5322: biscuit's ffu runner units run at Nice=10, CPUWeight=50 (w2896), so FF Factory's scopes, at the default weight 100
- * and nice 0, took the CPU ahead of the `check` job. The daemon lowers its own scopes below them; no real unit is touched.
+ * and nice 0, took the CPU ahead of the `check` job, and the daemon lowered its own scopes below them. Since w10397 (worker
+ * builds run at the normal level at all times) it lowers nothing on biscuit; the mechanism's cases use LOW. No real unit is touched.
  */
+const LOW = { nice: 19, cpuWeight: 5, ioWeight: 10 };
 const AGENT = '/user.slice/user-1000.slice/user@1000.service/app.slice/ffw-agent-w5322-mi1abc1.scope';
 const UNITY = '/user.slice/user-1000.slice/user@1000.service/app.slice/ffw-unity-slot2-mi1abc2.scope';
 const R2 = '/home/ben-ryding/ffw/ffu-runners/ffu-biscuit-2';
@@ -29,7 +31,7 @@ function rig(o: { scopes?: ScopeInfo[]; census?: RunnerCensus; settings?: CiFirs
     { unit: 'ffw-unity-slot2-mi1abc2.scope', cgroup: UNITY, cpuWeight: 5, ioWeight: 10 },
   ];
   const d: CiFirstDeps = {
-    settings: o.settings === null ? undefined : (o.settings ?? BISCUIT_CI_FIRST),
+    settings: o.settings === null ? undefined : (o.settings ?? LOW),
     scopes: async () => scopes,
     setWeights: async (unit, cpu, io) => {
       set.push(`${unit} ${cpu} ${io}`);
@@ -54,11 +56,15 @@ function rig(o: { scopes?: ScopeInfo[]; census?: RunnerCensus; settings?: CiFirs
   };
 }
 
-test('biscuit is a CI-first machine, below its runners (Nice=10, CPUWeight=50) on both', () => {
+test('w10397: biscuit lowers no scope or thread, and gives a scope an earlier daemon lowered its weights back', async () => {
   assert.equal(CI_FIRST.biscuit, BISCUIT_CI_FIRST);
-  assert.ok(BISCUIT_CI_FIRST.nice > 10 && BISCUIT_CI_FIRST.nice <= 19);
-  assert.ok(BISCUIT_CI_FIRST.cpuWeight < 50);
   assert.equal(CI_FIRST.beast, undefined);
+  const r = rig({ settings: BISCUIT_CI_FIRST, census: { listeners: [], workers: [{ pid: 900, root: R2 }], leftovers: [] } });
+  const res = await r.cf.tick();
+  assert.deepEqual(r.set, ['ffw-unity-slot2-mi1abc2.scope 100 100'], 'the unset one is at the default already');
+  assert.equal(res?.lowered, 0);
+  for (const t of [100, 101, 200]) assert.equal(r.nice.get(t), 0);
+  assert.match(r.lines.at(-1) ?? '', /CI job\(s\) running/);
 });
 
 test('every thread of every FF Factory scope goes to nice 19 and each scope to the low weights, once', async () => {
@@ -68,7 +74,7 @@ test('every thread of every FF Factory scope goes to nice 19 and each scope to t
   assert.equal(res?.lowered, 3);
   for (const t of [100, 101, 102, 200]) assert.equal(r.nice.get(t), 19);
   assert.equal(r.nice.get(900), 10, 'the runner is never touched');
-  assert.match(r.lines.join('\n'), /lowered 1 scope\(s\) to CPUWeight=5 IOWeight=10 .* and 3 thread\(s\) to nice 19/);
+  assert.match(r.lines.join('\n'), /set 1 scope\(s\) to CPUWeight=5 IOWeight=10 .* and 3 thread\(s\) to nice 19/);
   r.setScopes([
     { unit: 'ffw-agent-w5322-mi1abc1.scope', cgroup: AGENT, cpuWeight: 5, ioWeight: 10 },
     { unit: 'ffw-unity-slot2-mi1abc2.scope', cgroup: UNITY, cpuWeight: 5, ioWeight: 10 },

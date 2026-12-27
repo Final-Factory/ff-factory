@@ -117,8 +117,8 @@ GET /api/for-me?after=<seq>
   of the person's in that project, above the last line held when the message was posted, takes the oldest message
   waiting there. A send the project answers with a note (`/compact`) or as a repeat leaves no line to wait for, so it
   is taken off at once. The "Sent to" note under the box is for a message the router placed, with its reason, for 8 s;
-  a message the person placed needs none. The view draws its own toasts: the project's page, with the app's, is hidden
-  under it, so before this a failed send said nothing here.
+  a message the person placed needs none. Toasts are the whole page's, drawn once over
+  this view and every project (w11644, `web/src/toasts.ts`): a failed send says so here too.
 
 - **The first read is capped (w8980).** The view draws nothing of the projects ("Reading your projects…") until every
   project's first /for-me has answered, or 2 s have passed and at least one has (`FIRST_READ_CAP_MS`, `stillWaiting` in
@@ -258,8 +258,9 @@ it.
   they were.
 - **What a probe of the live portal found (w8938).** Three small things, each with one answer; `e2e/masterLiveFindings.spec.ts`
   has the tests. (1) On a phone a toast lay over the message box. Up to 899 px, the width at which this view is one
-  pane, toasts show at the top: under the tab bar, and in this view under its Chat / Waiting switch too
-  (`body:has(.master-switch) .toasts`), and a tap goes through one. A toast may lie over a page's first line for its few
+  pane, toasts show at the top, under the page's bars (the tab bar, this view's Chat / Waiting switch, a page's header with
+  its menu button, its tabs: `components/Toasts.tsx` measures where they end), and a tap goes through one, as a click
+  does on a desktop. A confirmation goes 3 s after it appears; an error stays with a Dismiss button (w11644). A toast may lie over a page's first line for its few
   seconds, never over the message box or the bars. There a stack is one note, not cards laid over the chat: the toasts
   are joined (no gap, square corners where two meet, one hairline between them); the note is `--border-2` with a
   `--grey` edge, lighter than a card and than the person's own bubble (the first try's fill was 1 apart from the
@@ -299,8 +300,7 @@ it.
   (`decidedDelegations`); `noticeLink` matches one to a notice the way it matches a card. A permission answered before a
   restart, or anything older, says "No longer waiting on you". **Answer**
   has no chevron: beside an opened notice's fold mark, two alike chevrons said "open here" and "go there" the same way.
-  The portal owners' All projects chat (OrchestratorView since w9008) has none of these notice actions: its Waiting
-  panel answers them.
+  The portal owners' All projects chat (OrchestratorView since w9008) offers the same since w9956 (§14).
 - **Nothing in it (w8938).** The words are in shared/masterChat.ts, so `node --test` reads them. The chat with no line
   is the project chat's own first screen (`.orch-empty`): a heading, one line on how a message finds its project, and
   `masterStarters`, three first messages. A starter's chip keeps the short words and its message names every project
@@ -405,6 +405,7 @@ so it asked a worker.
   - It refuses a project the person does not hold, with the same words as one that does not exist.
   - It allows at most 4 questions in flight per asker.
   - The wait lives in the portal process: a restart drops it.
+  - A question the cell could not take is kept and tried again, as a routed message is (w11553, below).
 - **Brief**: one line in the personal brief tells the orchestrator to answer these questions itself and never to file work
   or message a worker for them. The owner's brief cap moved to its measured 30,325 characters.
 
@@ -476,8 +477,56 @@ and WaitingPanel) instead of a separate top-bar `Chat | Dispatcher | Workers | C
   a message to target projects via `route_to_project` (`POST /internal/route` + `POST /internal/route-reply` on cells, or
   in-process delivery for a built-in hub project on legacy hubs), enforcing per-person grants (`projects.tabsFor`) and
   relaying each target project orchestrator's initial reply back as `[routed reply <id>]`.
+  - **One reply arrives once (w11599).** A project's orchestrator often answers several routed messages in one turn, and the
+    hub used to hand that turn back for each of them. It now reads all of a chat's open ids for one project together and
+    sends one line per turn, under the newest id, naming the others ("It also answers ..."). What was handed back is kept in
+    `project-routes.json`, so a copy found later or after a restart is skipped. Any different text still arrives.
+  - A follow-up that is empty or only a dash is not sent. A thread closes 30 minutes after its first reply, or after 5
+    follow-ups sent under its own id; one it is only named in does not count.
+  - **A late reply still arrives (w11599).** After 15 minutes without a first reply the chat is told "no reply yet", once.
+    The hub goes on looking once a minute for 12 hours (`ROUTE_LATE_MS`), across restarts, and the message no longer counts
+    toward the 6 in flight. At the limit it stops without another line.
+  - A closed thread is looked at every 5 minutes for 12 hours, the newest 20 per chat and project. It gets only a reply
+    whose own text names it and that answers no open thread, up to 20 follow-ups in all.
+  - The cell reads its orchestrator's last 600 transcript lines. When a long turn pushed the routed message out of them, it
+    looks through the last 5,000 once a turn has ended (`routeReplyRead`).
+- **A project with a cell is reached at its cell only (w11553, `server/keptSends.ts`).** The hub serves a project itself
+  only when its own record says `builtIn` (a legacy hub's Final Factory). The project's id decides nothing: after Final
+  Factory moved to a cell, a fallback on its id kept sending its messages to the hub's old chat.
+  - When the cell is down, times out or refuses, the sender is told "NOT delivered", why, and that the message is kept.
+    The hub tries it again every 30 s for 24 h (at most 20 per sender), across restarts, and a `[routed reply <id>]` or
+    `[project answer <id>]` line follows, or one saying it was never delivered.
+  - Before each retry the hub checks the person still holds the project, and asks the cell whether it has that id already.
+    A retry carries the message's first send time, so words older than the 10-minute proof arrive as unverified.
+  - Kept in `project-routes-kept.json` and `project-asks-kept.json`; the master's replies to a cell
+    (`master-replies-kept.json`) are kept for 16 minutes, which is how long the cell waits for one.
+  - On a portal-only hub a project chat from before the move stays readable. Its page shows a notice with a link to the
+    project, and its orchestrator is told the same (`shared/movedChat.ts`).
+  - Tests: `server/w11553CellRouting.test.ts`, `e2e/movedChat.spec.ts`.
+- **Project-to-master direct messaging (`message_master`, `shared/masterMessage.ts`, `server/masterMessage.ts`, w10694).**
+  A person's project-cell orchestrator (or built-in hub project orchestrator) can message that same person's All projects
+  (master) orchestrator directly instead of asking the user to copy-paste into the All projects chat. Following the
+  hub-initiated cell channel ([multi-project.md §4.5](multi-project.md#45-the-hub-cell-channel)), cells queue outbound
+  messages in `MasterOutbox` (`POST /internal/master-outbox`, polled by the hub every 5 s); `MasterInbox` at the hub
+  independently validates per-person project and portal grants, deduplication, in-flight caps (4), and hourly/harness
+  loop guards (3 harness turns without a human message; 12/hr), delivers the message as a system line tagged
+  `[from <project> orchestrator <id>]` (never `from: 'human'`, so all `personTurn` approval gates stay intact), polls for
+  the master orchestrator's turn to finish, and posts the outcome back via `POST /internal/master-reply` as
+  `[master reply <id>]`. Tests: `server/masterMessage.test.ts`.
 - Tests: `server/projectRoute.test.ts`, `server/ledgerScope.test.ts`, `e2e/unifiedMasterChat.spec.ts`,
   `e2e/allProjectsViews.spec.ts`, `e2e/portalViewsProbe.spec.ts`.
+- **Its notices lead to their answers too (w9956, ben).** The portal orchestrator's transcript (Transcript.tsx
+  `NoticeRow`) offers what MasterView's notices do (§10, w8979, w9012), from the same pieces in
+  web/src/components/NoticeAnswer.tsx: `noticeLink` matches each notice to a card of the page's own Waiting on you list
+  (`cardsOf(useOnYou().list.items)`) or to `answered`/`decided` of `GET /api/for-me?ledger=portal` (read again when a
+  permission or delegation leaves the list), a permission's notice knowing the same worker's notice before it. A
+  permission gets Allow and Deny (`notice-<seq>-answer-allow`, `-deny`; `POST /api/sessions/<id>/permission`), a
+  delegation Approve (`-approve`; `POST /api/delegations/<id>/approve`) beside Answer (`-go`), and an answered one
+  `notice-<seq>-done` with `data-answer`, in the same words (`doneWords`). Only OrchestratorView with `session.portal`
+  sets the `NoticeSourceProvider`; elsewhere a notice offers nothing, as before. Answer opens Waiting on you at its card
+  (`openOnYou`); the panel scrolls it into view (to the top on the phone's page) and rings it for 1.5 s (`.flash` on the
+  card), on every press (`waitOpenN`), so a press for a card already open still shows where it is (a critic).
+  e2e/portalNoticeActions.spec.ts.
 
 ## 15. Reply to a person, links in a line, and the project chat's question (w9011)
 

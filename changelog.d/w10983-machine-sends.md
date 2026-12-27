@@ -1,0 +1,1 @@
+- The portal no longer builds a computer's whole view for every page inside each message from that computer: its changes are gathered for a tenth of a second and sent once (w10983).

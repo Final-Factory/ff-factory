@@ -21,8 +21,10 @@ Environment=FFF_AGENT_SWITCH=/etc/fff/agent-account
 Environment=HOME=/srv/fff/home
 Environment=PATH=/srv/fff/home/.local/bin:/usr/local/bin:/usr/bin:/bin
 WorkingDirectory=/srv/fff/app/current
-# fffctl prepare-shutdown (the host's nightly restart): stay stopped until the next boot.
-ExecCondition=/bin/sh -c '! test -e /run/fff/portal.hold'
+# fffctl prepare-shutdown (the host's nightly restart): stay stopped until the next boot. As root ("+"), w9971: an H4
+# migration that stopped mid-split leaves data/migrate-h4.mutating on /srv, and a reboot clears /run, so the hold is put
+# back from it: the portal never starts on half-split data until a rollback or fffctl start removes the marker.
+ExecCondition=+/bin/sh -c 'if test -e /srv/fff/data/migrate-h4.mutating; then install -d -m 0755 /run/fff; touch /run/fff/portal.hold; exit 1; fi; ! test -e /run/fff/portal.hold'
 # As root ("+"): switch to the release fff-update prepared when the server left data/update.request.
 ExecStartPre=+/usr/local/lib/fff/fff-update activate
 # As root, never failing the start: the orchestration worker's Claude Code is this release's Agent SDK's (w597).
@@ -42,12 +44,16 @@ Restart=always
 RestartSec=3
 # Covers an update built at start (one a crash cut off) and the server's own startup.
 TimeoutStartSec=20min
+# As root, never failing the stop (w11015): one journal line with what asked for the stop (systemctl, needrestart, apt).
+ExecStop=-+/usr/local/lib/fff/fff-stop-note
 # SIGTERM to the server only: it records what to resume and stops its agents itself (server/index.ts stopServer);
 # whatever is left after TimeoutStopSec is killed.
 KillMode=mixed
 TimeoutStopSec=75
 ExecStopPost=-+/usr/bin/systemctl stop --no-block 'fff-agent@*.service'
 LimitNOFILE=65536
+# When the whole VM runs short, the kernel takes an agent or a project cell before the hub (w11540).
+OOMScoreAdjust=-500
 # The token vault's key (docs/vault.md, w512): root's file, opened by systemd and handed to the server as a descriptor
 # (OpenFile=, systemd 253+), which it reads and closes before it starts anything (server/vault.ts takeOpenedKey). Unlike
 # LoadCredential= (before w5506), nothing on disk holds the key for the fff account to read. install.sh makes the key

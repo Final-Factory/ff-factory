@@ -1,4 +1,5 @@
 import type { WorkItem } from '../shared/types.ts';
+import { unwrapOutsideText } from '../shared/outsideText.ts';
 import type { NeedKind } from './placement.ts';
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
@@ -41,6 +42,10 @@ export type NoticeClassification =
 export function classifyDispatcherNotice(text: string): NoticeClassification {
   const s = text.trim();
   if (!s) return { action: 'wake_model', reason: 'empty' };
+  // w10946: notices from computers carry their daemon text in a marked `from computer <id>` block; match both that
+  // and legacy single-line notices cleanly.
+  const unwrapped = unwrapOutsideText(s);
+  const flat = unwrapped.body !== undefined ? `${unwrapped.head} ${unwrapped.body}` : s;
 
   // 1. Routine daemon update available (auto-updates after verified deploy; w605)
   if (/^\[machines\] \S+'s daemon has an update available /.test(s)) {
@@ -52,8 +57,8 @@ export function classifyDispatcherNotice(text: string): NoticeClassification {
     return { action: 'suppress', rule: 'daemon_connected_clean' };
   }
 
-  // 3. Light agent folder kept by cleanup (unpushed commits; cleanup already logged it)
-  if (/^\[machines\] the light agent folder \S+ is kept: delete refused:/.test(s)) {
+  // 3. Light agent folder kept by cleanup (unpushed commits; cleanup already logged it), unless only a person can settle it (w10896)
+  if (/^\[machines\] the light agent folder \S+ is kept: delete refused:/.test(s) && !/a person decides/.test(s)) {
     return { action: 'suppress', rule: 'light_folder_kept' };
   }
 
@@ -68,7 +73,7 @@ export function classifyDispatcherNotice(text: string): NoticeClassification {
   // 5. Sandbox released / worker moved / timed leg started automatically by the harness
   if (
     /^\[machines\] (?:released|reclaiming) \S+ for w\d+/.test(s) ||
-    /^\[machines\] w\d+ moved from \S+ to \S+/.test(s) ||
+    /^\[machines\] w\d+(?:, w\d+)* moved from \S+ to \S+/.test(s) ||
     /^\[machines\] w\d+(?:, w\d+)* stayed with worker /.test(s) ||
     /^\[machines\] timed leg w\d+ started on /.test(s)
   ) {
@@ -76,12 +81,12 @@ export function classifyDispatcherNotice(text: string): NoticeClassification {
   }
 
   // 6. Routine Unity slot freed housekeeping (capacityMayHaveFreed handles queued work)
-  if (/^\[sandboxes\] \S+: Unity slots: freed /.test(s)) {
+  if (/^\[sandboxes\] \S+: Unity slots: freed /.test(flat)) {
     return { action: 'suppress', rule: 'unity_slot_freed' };
   }
 
   // 7. Routine queued Unity editor start succeeded
-  if (/^\[unity\] machine \S+: sandbox \S+: its queued editor start ran /.test(s)) {
+  if (/^\[unity\] machine \S+: sandbox \S+: its queued editor start ran /.test(flat)) {
     return { action: 'suppress', rule: 'unity_queued_start_ok' };
   }
 
@@ -117,12 +122,12 @@ export function classifyDispatcherNotice(text: string): NoticeClassification {
   }
 
   // 12. Routine Library cache trim outcome (sandbox handed back as-is or trimmed cleanly)
-  if (/^\[sandboxes\] \S+: sandbox \S+: Library cache trim /.test(s) && !/\b(?:error|failed)\b/i.test(s)) {
+  if (/^\[sandboxes\] \S+: sandbox \S+: Library cache trim /.test(flat) && !/\b(?:error|failed)\b/i.test(flat)) {
     return { action: 'suppress', rule: 'library_cache_trim' };
   }
 
   // 13. Routine Unity editor close for a timed run (reopens automatically when the run ends; w1829)
-  if (/^\[sandboxes\] \S+: Editor closed for a timed run /.test(s) && s.includes('it reopens when that run ends')) {
+  if (/^\[sandboxes\] \S+: Editor closed for a timed run /.test(flat) && flat.includes('it reopens when that run ends')) {
     return { action: 'suppress', rule: 'editor_closed_for_timed' };
   }
 
@@ -190,6 +195,8 @@ export interface AutoDispatchEarlyContext {
   machineIds: readonly string[];
   pinIds: readonly string[];
   allPinnedAway: boolean;
+  /** w11344: another worker already received rescued commits from this request's displaced worker, so do not auto-start a second worker. */
+  rescuedToWorker?: string;
 }
 
 export interface AutoDispatchAssessContext extends AutoDispatchEarlyContext {
@@ -213,15 +220,17 @@ export function earlyDeferReason(w: WorkItem, trigger: AutoDispatchTrigger, ctx:
   if (w.legs?.length && w.status === 'active') return 'active_with_queued_leg';
   if (w.status !== 'new' && w.status !== 'queued') return `status:${w.status}`;
   if (ctx.blockingOverlapsCount > 0) return `blocking_overlaps:${ctx.blockingOverlapsCount}`;
-  if (ctx.allOverlapsCount > 0) return `overlaps:${ctx.allOverlapsCount}`;
   if (ctx.crashPeersCount > 0) return `crash_peers:${ctx.crashPeersCount}`;
   if (ctx.gateProblem) return 'open_gate';
   if (ctx.liveWorkersCount > 0) return `live_workers:${ctx.liveWorkersCount}`;
   if (ctx.startUnderWay) return 'start_under_way';
+  if (ctx.rescuedToWorker) return `rescued_to:${ctx.rescuedToWorker}`;
 
-  // For new filings and Start-now, check textual judgement signals.
-  // For capacity_freed, the request was already triaged as queued for capacity.
+  // For new filings and Start-now, check non-blocking keyword overlaps and textual judgement signals.
+  // For capacity_freed, the request was already triaged as queued for capacity (w10073: avoids waking
+  // the dispatcher model on every capacity ping for already-queued batches sharing keywords).
   if (trigger !== 'capacity_freed') {
+    if (ctx.allOverlapsCount > 0) return `overlaps:${ctx.allOverlapsCount}`;
     const sig = hasJudgementSignals(w, {
       openRelatedLiveWorker: ctx.openRelatedLiveWorker,
       machineIds: ctx.machineIds,

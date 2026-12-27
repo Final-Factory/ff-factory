@@ -1,3 +1,4 @@
+import { page } from './orchestratorsTestKit.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -20,6 +21,7 @@ import { UNRECORDED_ACCOUNT, zeroTok, type ModelTok } from '../shared/spend.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo, TranscriptEvent, UserInfo, WorkItem } from '../shared/types.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
+import { until } from './testMachine.ts';
 
 /**
  * Whose Claude pool and GitHub token a request's workers run on (w1031): the person who last acted on it, the intake's
@@ -503,18 +505,19 @@ test("the pool setting (w1717): self is the default and changes nothing; a picke
   // request included (it still takes it over for him, w1031); Ben's own stays on Ben's.
   const set = await call(human(LOTH).info, 'set_pool', { pool: 'ben' });
   assert.equal(set.isError, false, set.text);
-  assert.match(set.text, /lothsahn's work runs on ben's Claude pool/);
+  assert.match(set.text, /^lothsahn's account pool is now "Ben’s pool" \(ben\)/);
   const picked = await run();
   for (const ws of [self, picked]) for (const [k, w] of Object.entries(ws)) assert.equal(pool(w), 'ben', k);
   assert.equal(runsFor(picked.lNoted), 'lothsahn', 'the note still takes the request over for him (w1031)');
   assert.equal(picked.lNoted.requestedBy.userId, 'ben', 'whose request it is does not change');
   // every operator is the same: Ben picks lothsahn's pool, and Ben's own work, his note on lothsahn's request included, runs there
-  agents.setPool('ben', 'lothsahn', 'Lothsahn');
+  agents.setPool('ben', 'lothsahn', page('Lothsahn'));
   assert.equal(pool(picked.bNoted), 'lothsahn');
   assert.equal(pool(picked.lFiled), 'ben');
-  // back to self: each person's own again, and no key is left
-  assert.equal((await call(human(LOTH).info, 'set_pool', { pool: 'self' })).isError, false);
-  agents.setPool('Ben', null, 'Ben');
+  // back to the portal pool ("self" is no value of the page's, w11462): each person's own again, and no key is left
+  assert.equal((await call(human(LOTH).info, 'set_pool', { pool: 'self' })).isError, true);
+  assert.equal((await call(human(LOTH).info, 'set_pool', { pool: 'pool' })).isError, false);
+  agents.setPool('Ben', null, page('Ben'));
   for (const [k, w] of Object.entries(picked)) assert.equal(pool(w), runsFor(w), k);
   assert.deepEqual(store.settings.pool, {});
   // a turn that is not his own (a harness message) changes nothing
@@ -526,14 +529,14 @@ test("the pool setting (w1717): self is the default and changes nothing; a picke
 test("the pool setting is checked on the server (w1717): a login that exists, a person with a Claude pool, kept in the logins' spelling", (t) => {
   const { agents, store } = setup(t);
   agents.hasPool = (u) => u === 'ben';
-  assert.throws(() => agents.setPool('sam', 'ben', 'Ben'), /sam is not a login here/);
-  assert.throws(() => agents.setPool('ben', 'sam', 'Ben'), /sam is not a login here/);
-  assert.throws(() => agents.setPool('ben', 'lothsahn', 'Ben'), /lothsahn has no Claude pool/);
+  assert.throws(() => agents.setPool('sam', 'ben', page('Ben')), /sam is not a login here/);
+  assert.throws(() => agents.setPool('ben', 'sam', page('Ben')), /sam is not a login here/);
+  assert.throws(() => agents.setPool('ben', 'lothsahn', page('Ben')), /lothsahn has no Claude or Google pool/);
   assert.equal(agents.poolOf('ben'), 'ben', 'nothing written');
-  assert.equal(agents.setPool('LOTHSAHN', 'Ben', 'Lothsahn'), 'ben', "kept in the logins' own spelling");
+  assert.equal(agents.setPool('LOTHSAHN', 'Ben', page('Lothsahn')), 'ben', "kept in the logins' own spelling");
   assert.deepEqual(store.settings.pool, { lothsahn: 'ben' });
   assert.equal(agents.poolOf('Lothsahn'), 'ben');
-  assert.equal(agents.setPool('lothsahn', 'lothsahn', 'Lothsahn'), 'lothsahn', 'their own pool is self');
+  assert.equal(agents.setPool('lothsahn', 'lothsahn', page('Lothsahn')), 'lothsahn', 'their own pool is self');
   assert.deepEqual(store.settings.pool, {});
 });
 
@@ -546,11 +549,11 @@ test("an owner's orchestrator sets a member's pool (w13): a member with no Claud
   // Ben's orchestrator, in his own turn, bills Cassidy's work to Ben's pool; Ben's own stays his.
   const set = await call(human(BEN).info, 'set_pool', { pool: 'ben', person: 'Cassidy' });
   assert.equal(set.isError, false, set.text);
-  assert.match(set.text, /^cassidy's work runs on ben's Claude pool/);
+  assert.match(set.text, /^cassidy's account pool is now "Ben’s pool" \(ben\)/);
   assert.equal(agents.poolOf('cassidy'), 'ben');
   assert.equal(agents.poolOf('ben'), 'ben');
   // only in a turn Ben started
-  const quiet = await call(human(BEN, 'system').info, 'set_pool', { pool: 'self', person: 'cassidy' });
+  const quiet = await call(human(BEN, 'system').info, 'set_pool', { pool: 'pool', person: 'cassidy' });
   assert.equal(quiet.isError, true);
   assert.equal(agents.poolOf('cassidy'), 'ben');
   // a member's orchestrator sets only its own person's
@@ -618,11 +621,11 @@ test('a live idle worker follows a pool setting change at its next message (w171
   const move = (account: string, status: SessionInfo['status'] = 'idle') =>
     (agents as unknown as { accountMove(s: unknown): string | undefined }).accountMove({ info: { id: 'wq', kind: 'worker', machineId: 'm3', status, account, ranFor: 'lothsahn', requestedBy: LOTH }, live: true });
   assert.equal(move('token:loth-fp'), undefined, 'self, on his own pool: as before');
-  agents.setPool('lothsahn', 'ben', 'Lothsahn');
-  assert.match(move('token:loth-fp') ?? '', /runs on lothsahn's Claude pool and lothsahn's work runs on ben's now \(their pool setting\), so it restarts there before this turn \(w1717\)/);
+  agents.setPool('lothsahn', 'ben', page('Lothsahn'));
+  assert.match(move('token:loth-fp') ?? '', /runs on lothsahn's Claude pool and lothsahn's work runs on ben's Claude pool now \(their pool setting\), so it restarts there before this turn \(w1717\)/);
   assert.equal(move('token:ben-fp'), undefined, 'already on the picked pool');
-  agents.setPool('lothsahn', 'self', 'Ben');
-  assert.match(move('token:ben-fp') ?? '', /runs on ben's Claude pool and lothsahn's work runs on their own now/);
+  agents.setPool('lothsahn', 'self', page('Ben'));
+  assert.match(move('token:ben-fp') ?? '', /runs on ben's Claude pool and lothsahn's work runs on the portal pool now/);
 });
 
 test("all of a person's billing follows their pool setting (w1717): their orchestrator and the ops worker's jobs for them too, and vice versa", (t) => {
@@ -657,19 +660,19 @@ test("a live idle orchestrator moves to its person's picked pool at its next mes
     (agents as unknown as { accountMove(s: unknown): string | undefined }).accountMove({ info: { id: 'o1', kind: 'orchestrator', status, ...info }, live: true });
   const loth: Partial<SessionInfo> = { orchestratorRole: 'personal', requestedBy: LOTH, account: 'token:loth-fp' };
   assert.equal(move(loth), undefined, 'self, on his own pool: as before');
-  agents.setPool('lothsahn', 'ben', 'Lothsahn');
-  assert.match(move(loth) ?? '', /runs on lothsahn's Claude pool and lothsahn's pool setting names ben's now, so it restarts there before this message \(w1717\)/);
+  agents.setPool('lothsahn', 'ben', page('Lothsahn'));
+  assert.match(move(loth) ?? '', /runs on lothsahn's Claude pool and lothsahn's pool setting names ben's Claude pool now, so it restarts there before this message \(w1717\)/);
   assert.equal(move(loth, 'running'), undefined, 'never mid-turn: a message during the turn reaches it');
   assert.equal(move({ ...loth, account: 'token:ben-fp' }), undefined, 'already on the picked pool');
-  agents.setPool('lothsahn', 'self', 'Lothsahn');
-  assert.match(move({ ...loth, account: 'token:ben-fp' }) ?? '', /names their own now/);
+  agents.setPool('lothsahn', 'self', page('Lothsahn'));
+  assert.match(move({ ...loth, account: 'token:ben-fp' }) ?? '', /names the portal pool now/);
   // the dispatcher (pinned to no token) runs on the system payer's pool, so it follows the payer's setting
   const payer = (agents as unknown as { identity: Identity }).identity.systemPayer().userId;
   const other = payer === 'ben' ? 'lothsahn' : 'ben';
   const dispatcher: Partial<SessionInfo> = { orchestratorRole: 'dispatcher', account: `token:${payer === 'ben' ? 'ben' : 'loth'}-fp` };
   assert.equal(move(dispatcher), undefined);
-  agents.setPool(payer, other, 'Ben');
-  assert.match(move(dispatcher) ?? '', new RegExp(`${payer}'s pool setting names ${other}'s now`));
+  agents.setPool(payer, other, page('Ben'));
+  assert.match(move(dispatcher) ?? '', new RegExp(`${payer}'s pool setting names ${other}'s Claude pool now`));
 });
 
 // w4810 (lothsahn: "Desyncs and crashes and hangs should be urgent. Update the rules").
@@ -735,13 +738,14 @@ test("each person's default model (w8628): set_default_model on their own words,
   assert.equal((await call(human(LOTH, 'system').info, 'set_default_model', { model: 'fable' })).isError, true);
   assert.deepEqual(store.settings.model, { lothsahn: 'sonnet' });
   // back to Auto: no key left
-  assert.equal((await call(human(LOTH).info, 'set_default_model', { model: 'auto', gemini_model: 'auto' })).isError, false);
+  const auto = await call(human(LOTH).info, 'set_default_model', { model: 'auto', gemini_model: 'auto' });
+  assert.equal(auto.isError, false, auto.text);
   assert.deepEqual(store.settings.model, {});
   assert.deepEqual(store.settings.geminiModel, {});
-  assert.equal(agents.setModelPref('Ben', 'claude', 'FABLE', 'Ben'), 'fable');
+  assert.equal(agents.setModelPref('Ben', 'claude', 'FABLE', page('Ben')), 'fable');
   assert.deepEqual(store.settings.model, { ben: 'fable' });
   assert.equal(turn(disp.info, 'system', '[work request] w1'), cfg.orchestrator.model, "the dispatcher stays on Auto with the system payer's pick set");
-  assert.throws(() => agents.setModelPref('sam', 'claude', 'opus', 'Ben'), /sam is not a login here/);
+  assert.throws(() => agents.setModelPref('sam', 'claude', 'opus', page('Ben')), /sam is not a login here/);
   // w8744: work nobody asked for, filed under the system payer (Ben here), takes the setting of the person it bills to
   // (vault.unattributed, lothsahn by default), not Ben's
   const w = bug();
@@ -859,8 +863,8 @@ test("w8912: a person whose pool setting names another's pool runs on agy on tha
   assert.throws(() => poolRunEnv({ role: 'orchestrator', personId: 'lothsahn', sessionId: 's5' }, ctx), /no Antigravity sign-in of lothsahn's/);
 });
 
-test("w9511: an owner answering another's FFU request switches Claude billing to them, but keeps the requester's GitHub token when theirs lacks Final-Factory/ffu", async (t) => {
-  const { cfg, store, agents, o, call, human, newest } = setup(t);
+test("w9511 / w10192: takeover switches Claude billing to the answering owner, keeps GitHub attribution on the creator for person-created requests, and keeps a reachable token on unattributed requests", async (t) => {
+  const { cfg, store, agents, o, bug, call, human, newest } = setup(t);
   const { v } = vaultOf(t);
   const BEN_GH = `github_pat_${'b'.repeat(40)}`;
   const LOTH_GH = `github_pat_${'l'.repeat(40)}`;
@@ -871,7 +875,7 @@ test("w9511: an owner answering another's FFU request switches Claude billing to
   const fakeFetch = async (url: string, init: { headers: Record<string, string> }) => {
     const isBen = init.headers.Authorization === `Bearer ${BEN_GH}`;
     const headers = { get: () => null };
-    if (url.endsWith('/user')) return { status: 200, headers, json: async () => ({ login: isBen ? 'bryding' : 'Lothsahn', id: isBen ? 1 : 2 }) };
+    if (url.endsWith('/user')) return { status: 200, headers, json: async () => ({ login: isBen ? 'bryding' : 'Lothsahn', id: isBen ? 481770 : 10092359 }) };
     if (isBen && /\/repos\/Final-Factory\/ffu(\b|\/|$)/i.test(url)) return { status: 404, headers, json: async () => ({ message: 'Not Found' }) };
     return { status: 200, headers, json: async () => ({ data: { repository: { discussions: { totalCount: 0 } } } }) };
   };
@@ -892,12 +896,14 @@ test("w9511: an owner answering another's FFU request switches Claude billing to
     ...ctxOf(v),
     githubUsable: github.usable,
     githubCanReach: (person, repo) => github.canReachRepo(person, repo),
+    githubIdentity: (person) => github.identityFor(person),
   };
   setVaultContext(ctx);
   t.after(() => setVaultContext(undefined));
 
   const tokenUserOf = (agents as unknown as { tokenUserOf(id: string): string | undefined }).tokenUserOf.bind(agents);
   const githubUserOf = (agents as unknown as { githubUserOf(id: string): string | undefined }).githubUserOf.bind(agents);
+  const publicGit = (agents as unknown as { publicGit(person?: string, sid?: string): { name: string; email: string; repos: string[] } }).publicGit.bind(agents);
 
   // 1. Lothsahn files an FFU request; a question waits on Lothsahn; Ben answers as another owner (w3606).
   await call(human(LOTH).info, 'request_work', { title: 'FFU hotbar icons', brief: 'Fix dark icons in ffu', repo: 'Final-Factory/ffu' });
@@ -911,8 +917,8 @@ test("w9511: an owner answering another's FFU request switches Claude billing to
   const ans = await call(human(BEN).info, 'update_work', { id: ffu.id, note: 'Yes, use the bright tint.' });
   assert.equal(ans.isError, false, ans.text);
   assert.equal(ffu.runsFor?.userId, 'ben', 'Claude/AI billing moves to the answering owner (w3606)');
-  assert.equal(ffu.runsFor?.githubUserId, 'lothsahn', "GitHub token stays Lothsahn's because Ben's lacks Final-Factory/ffu");
-  assert.match(ffu.log.join('\n'), /keeping lothsahn's GitHub token because Ben's lacks final-factory\/ffu/);
+  assert.equal(ffu.runsFor?.githubUserId, 'lothsahn', "GitHub attribution stays Lothsahn's (creator)");
+  assert.match(ffu.log.join('\n'), /keeping lothsahn's GitHub attribution \(requester\)/);
   assert.match(describeItem(ffu, () => ''), /their Claude pool, lothsahn's GitHub token\./);
   assert.equal(tokenUserOf('s-ffu'), 'ben');
   assert.equal(githubUserOf('s-ffu'), 'lothsahn');
@@ -921,8 +927,10 @@ test("w9511: an owner answering another's FFU request switches Claude billing to
   assert.equal(envFfu.env.CLAUDE_CODE_OAUTH_TOKEN, B1, "worker bills Ben's Claude pool");
   assert.equal(envFfu.env.GH_TOKEN, LOTH_GH, "worker gets Lothsahn's GitHub token which reaches Final-Factory/ffu");
   assert.match(envFfu.github ?? '', /^vault-lothsahn-github /);
+  assert.equal(publicGit(githubUserOf('s-ffu'), 's-ffu').email, '10092359+Lothsahn@users.noreply.github.com');
 
-  // 2. On a shared repo Ben CAN reach (Final-Factory/FinalFactory), answering switches both Claude and GitHub tokens to Ben.
+  // 2. w10192: Even on a shared repo Ben CAN reach (Final-Factory/FinalFactory), answering Lothsahn's request keeps
+  // GitHub attribution (token, commits, PR opener/merger) on Lothsahn while Claude billing moves to Ben.
   await call(human(LOTH).info, 'request_work', { title: 'FF1 tooltip tweak', brief: 'Fix tooltip in FinalFactory', repo: 'Final-Factory/FinalFactory' });
   const ff1 = newest();
   ff1.status = 'question';
@@ -933,13 +941,60 @@ test("w9511: an owner answering another's FFU request switches Claude billing to
 
   const ans1 = await call(human(BEN).info, 'update_work', { id: ff1.id, note: 'Yes, hide it.' });
   assert.equal(ans1.isError, false, ans1.text);
-  assert.equal(ff1.runsFor?.userId, 'ben');
-  assert.equal(ff1.runsFor?.githubUserId, undefined, 'Ben can reach Final-Factory/FinalFactory, so GitHub switches too');
+  assert.equal(ff1.runsFor?.userId, 'ben', 'Claude billing moves to Ben');
+  assert.equal(ff1.runsFor?.githubUserId, 'lothsahn', 'GitHub attribution stays Lothsahn (creator) even on shared repo');
   const envFf1 = machineRunEnv(ghCfg, { id: 'm3' }, { role: 'workers', requestedBy: LOTH, sessionId: 's-ff1', tokenUser: tokenUserOf('s-ff1'), githubUser: githubUserOf('s-ff1') }, ctx);
   assert.equal(envFf1.env.CLAUDE_CODE_OAUTH_TOKEN, B1);
-  assert.equal(envFf1.env.GH_TOKEN, BEN_GH);
+  assert.equal(envFf1.env.GH_TOKEN, LOTH_GH);
+  assert.equal(publicGit(githubUserOf('s-ff1'), 's-ff1').email, '10092359+Lothsahn@users.noreply.github.com');
 
-  // 3. Safety net: even if runsFor was recorded before the probe ran (no githubUserId), githubPersonForWork falls back to the reachable requester.
-  const preProbe = { ...ffu, runsFor: { userId: 'ben', displayName: 'Ben', at: new Date().toISOString(), why: 'Ben answered' } };
-  assert.equal(githubPersonForWork(cfg, preProbe), 'lothsahn');
+  // 3. Reverse direction: Lothsahn answers Ben's request -> Claude billing moves to Lothsahn, GitHub stays Ben's.
+  await call(human(BEN).info, 'request_work', { title: 'Ben UI tweak', brief: 'Fix UI', repo: 'Final-Factory/FinalFactory' });
+  const benReq = newest();
+  benReq.status = 'question';
+  benReq.question = { text: 'Center it?', at: new Date().toISOString(), for: [BEN] };
+  benReq.sessionIds = ['s-ben'];
+  benReq.links = { 's-ben': { at: new Date().toISOString(), how: 'sent' } };
+  store.putWork(benReq);
+  // A [from another owner] notice may be running as a harness turn in Lothsahn's chat, and nothing said in it counts as
+  // Lothsahn's own. Wait for that turn to end, however long it takes: a fixed 30 ms failed CI three times (w10270).
+  await until("the notice's turn in Lothsahn's chat to end", () => human(LOTH).turnFrom === 'human');
+  const ansBen = await call(human(LOTH).info, 'update_work', { id: benReq.id, note: 'Yes, center it.' });
+  assert.equal(ansBen.isError, false, ansBen.text);
+  assert.equal(benReq.runsFor?.userId, 'lothsahn');
+  assert.equal(benReq.runsFor?.githubUserId, 'ben');
+  assert.equal(githubUserOf('s-ben'), 'ben');
+  assert.equal(publicGit(githubUserOf('s-ben'), 's-ben').email, '481770+bryding@users.noreply.github.com');
+
+  // 4. accountClash separates different GitHub people even when Claude billing matches (both bill Lothsahn, one commits as Ben).
+  await call(human(LOTH).info, 'request_work', { title: 'Loth UI tweak', brief: 'Another UI fix', repo: 'Final-Factory/FinalFactory' });
+  const lothReq = newest();
+  assert.match(o.accountClash(lothReq, 's-ben') ?? '', /commits as Lothsahn.*Ben's GitHub/);
+
+  // 5. Unattributed request (player bug report): Ben approving on FinalFactory switches both Claude and GitHub to Ben;
+  // on FFU (where Ben lacks access), w9511 keeps Lothsahn's GitHub token.
+  const uFf1 = bug();
+  uFf1.repo = 'Final-Factory/FinalFactory';
+  store.putWork(uFf1);
+  o.approveIntake(uFf1.id, BEN);
+  assert.equal(uFf1.runsFor?.userId, 'ben');
+  assert.equal(uFf1.runsFor?.githubUserId, undefined, 'unattributed request on shared repo switches GitHub to adopting owner');
+  assert.equal(githubPersonForWork(cfg, uFf1), 'ben');
+
+  const uFfu = bug();
+  uFfu.repo = 'Final-Factory/ffu';
+  store.putWork(uFfu);
+  o.approveIntake(uFfu.id, BEN);
+  assert.equal(uFfu.runsFor?.userId, 'ben');
+  assert.equal(uFfu.runsFor?.githubUserId, 'lothsahn', 'unattributed FFU request keeps reachable Lothsahn GitHub token');
+  assert.match(uFfu.log.join('\n'), /keeping lothsahn's GitHub token because Ben's lacks final-factory\/ffu/);
+
+  // 6. Safety net: even a pre-w10192 runsFor without githubUserId on a person-created request still returns the creator.
+  const legacy = { ...ff1, runsFor: { userId: 'ben', displayName: 'Ben', at: new Date().toISOString(), why: 'Ben answered' } };
+  assert.equal(githubPersonForWork(cfg, legacy), 'lothsahn');
+
+  // 7. Neutral fallback: a person with no known GitHub identity never silently credits Ben's publicGitIdentity.
+  cfg.publicGitIdentity = { name: 'Final Factory', email: '481770+bryding@users.noreply.github.com' };
+  const unknownId = publicGit('scott', 's-scott');
+  assert.deepEqual({ name: unknownId.name, email: unknownId.email }, { name: 'FF Factory', email: 'ff-factory@users.noreply.github.com' });
 });

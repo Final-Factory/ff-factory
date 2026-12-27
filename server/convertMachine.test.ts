@@ -38,7 +38,7 @@ const beast = (over: Partial<Machine> = {}): Machine => ({
   maxSandboxes: 5,
   maxAgentsPerSandbox: 6,
   maxUnity: 2,
-  maxSandboxAgents: 6,
+  agentLimit: 6,
   diskWarnGB: 80,
   diskCriticalGB: 40,
   librarySeed: 'F:/ffsb/_seed/Library',
@@ -63,7 +63,7 @@ test('convert_machine (record): BEAST to ssh keeps its sandboxes, agents, limits
   // What a later ssh redeploy writes into its daemon.json: the Unity MCP server and the idle stop it had. Not "no Max file"
   // or "no clean-up of its own": the portal no longer reads its Max file or cleans its disk once it is elsewhere.
   assert.deepEqual(ssh.daemonExtras, { unityMcpServer: EXTRAS.unityMcpServer, sandboxIdleStopMinutes: 120 });
-  for (const k of ['id', 'repoPath', 'home', 'sandboxRoot', 'maxSandboxes', 'maxAgentsPerSandbox', 'maxUnity', 'maxSandboxAgents', 'diskWarnGB', 'diskCriticalGB', 'librarySeed', 'librarySeedCopy', 'unityBelowNormal', 'protectedPaths', 'sandboxes', 'sessionIds', 'createdAt', 'platform'] as const) {
+  for (const k of ['id', 'repoPath', 'home', 'sandboxRoot', 'maxSandboxes', 'maxAgentsPerSandbox', 'maxUnity', 'agentLimit', 'diskWarnGB', 'diskCriticalGB', 'librarySeed', 'librarySeedCopy', 'unityBelowNormal', 'protectedPaths', 'sandboxes', 'sessionIds', 'createdAt', 'platform'] as const) {
     assert.deepEqual(ssh[k], m[k], `${k} kept`);
   }
   assert.equal(m.local, true, 'the record given is not changed');

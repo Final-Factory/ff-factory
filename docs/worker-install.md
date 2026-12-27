@@ -46,6 +46,11 @@ updater (the update over the daemon's link, `ops_worker machine_update`), CI scr
   next update and a new machine gets it at install. It is never left as a hand fix on that machine (a command over ssh, a
   file edited in place, a registry key or service setting set by hand) or a setting only that machine has. When a hand fix
   was needed to get a machine working now, the same PR or a handed-up follow-up builds it in.
+- **A machine's operating-system settings change only on its owner's explicit OK** (lothsahn, 2026-12-17, w9529: "Please
+  don't change system settings without asking."), even when a brief calls the change safe or allowed: registry values,
+  scheduled tasks and services, system config, dump/WER and power settings, and an installer or update step that would set
+  one (#2292 did, under w9489). The worker asks with what it is, why, its recommendation and how to undo it. FF Factory's own
+  files in its install folder are not system settings.
 
 A PR for any of these carries a `## Platforms` section: one line per OS (built and tested; built, tested by CI only; or left
 out, with the missing capability and its evidence), the rollout's stages ending "on for every worker", and, for a fix found
@@ -484,6 +489,9 @@ reach its port 22 (desktop-coosego) can now be updated, restarted and unloaded a
    incremental bundle is 790 KB (measured). A daemon whose checkout lacks the base refuses it ("the bundle is not one git
    can read", or "git fetch failed": `THIN_REFUSED`), and `linkUpdate` sends the full bundle in the same call, so no
    machine is left with less than the full bundle gave it. Any other refusal is not sent again that way.
+   Nor is one whose git config scan timed out on the daemon (w10940: `self_update_ack` with `reason: 'scan-timeout'`,
+   `UpdateScanTimedOut`; an older daemon's text is read for the same): the full bundle only gives a slow computer more to do
+   at once, so the rollout sends the incremental one again later (docs/ops-worker.md).
 2. **The daemon checks it before anything runs.** It downloads `GET /machine/update/<sha256>` with its own credential (the
    portal serves only the bundle it offered that machine, for an hour), checks the size and SHA-256 against the message (which
    came on its own authenticated link), runs `git bundle verify`, fetches it into the install's checkout `<daemon>/src` (git
@@ -599,13 +607,44 @@ smart enough to automatically reinstall it in v: if the V: ever gets reset"). No
   reads as JSON.
 
 **Tests**: `server/machineLink.test.ts` (a real daemon and portal over WebSockets: the update and its report, a second one
-refused while a job runs, a failed one put back, the incremental bundle and its fall back to the full one (w5593), who may fetch the bundle, a wrong size, SHA-256 or commit refused, a
+refused while a job runs, a failed one put back, the incremental bundle and its fall back to the full one (w5593), a timed-out config scan (w10940), who may fetch the bundle, a wrong size, SHA-256 or commit refused, a
 restart, an unload, a daemon outside a worker root left to ssh), `scripts/worker/linkJob.test.ts` (the job: an update, a put
 back, a put back that cannot move the folders or does not come online, a reboot, the tools and unload forms, the OS job's
 task XML, LaunchAgent and systemd-run line), `server/machineRollout.test.ts` and `server/opsWorker.test.ts` (the link path,
 with no ssh at all), and `scripts/worker/test/link-e2e.ts` on CI's real Windows and macOS runners (worker-update.yml): the
 real installer, supervisor, daemon and job, an update, one whose daemon exits at start and is put back by its job, a
 restart and an unload.
+
+### The check after an update, its rollback and the second look (w11146)
+
+After a verified deploy's update the rollout (`server/machineRollout.ts`) has the machine's daemon run the pinned Claude Code
+CLI once (`server/claudeSmoke.ts`: `claude --version`, then a one-turn session). On 2026-12-24 BEAST was recorded as failed
+and not put back while it was healthy, on the new code. Since w11146:
+
+- **A slow first run is no failure.** `claude --version` gets 30 s, then one more try of 60 s (`CLAUDE_VERSION_TRIES_MS`; it
+  was one try of 15 s). Only a time-out is tried again: a program that is missing, corrupt or exits non-zero fails at once. The
+  error says which it was: "timed out after 30 s, then after 60 s" with what the program said, or its own error and exit code.
+  The session after it is the same: 70 s, then one more try of 140 s (`CLAUDE_SESSION_TRIES`), only after a time-out. Its error
+  says whether the session had started. On 2026-12-24 one try of 70 s put BEAST back while its disks were 100% busy.
+- **A rollback names one commit only**, over the link and over ssh. The portal keeps, per machine, the last verified commit on
+  which that machine passed its Claude check (`verified` in the rollout's own state file, `verifiedOf`), written when the next
+  rollout starts and never from what a daemon says it ran. A machine that failed, was offline or skipped, was found already on
+  the commit, or whose check was skipped keeps its older record, or has none and then no rollback. Over the link
+  `UpdateBundles.prepareRollback` refuses any commit that is not exactly that record, in full, and an earlier commit of the
+  portal's own code; every other request still gets HEAD or nothing. The daemon's own check that the commit is on GitHub's
+  `main` is unchanged. The bundle is made in a scratch repository that borrows the portal's objects, so the portal's checkout
+  never moves. It puts back code only: a rollback with agent tools or settings is refused.
+- **A check the portal's restart cut short is made again** (`checkDue`): the machine counts as updated once it passes.
+- **The report says what runs now.** After a rollback the entry no longer keeps the update's own "After:" and "The portal sees"
+  lines; it has the rollback's, as "rollback: After: …" (`putBackSummary`). BEAST's entry of 2026-12-24 22:03Z had named both
+  commits. An agent the portal itself stopped during the update (idle too long, its request closed) is counted as "stopped by
+  FF Factory itself meanwhile", not under "AGENTS THAT ENDED": that day all 9 agents named there were such stops.
+- **A rollback that did not run says why**: "Rollback: failed (<reason>)" in the report and the portal's log.
+- **The second look.** A machine whose check and rollback both failed is checked again 5 minutes later, then after 10 and 20
+  more (`ROLLOUT_LIMITS.recheckMs`, `rechecks`), while it is online and no timed run holds it. Nothing is installed or
+  restarted. A pass records it as updated, naming the first failure; the canary's pass also lifts the halt it caused, so the
+  machines that halt skipped are updated. After the third failing look it stays failed. No look is made once the portal runs
+  newer code, and a machine whose rollback goes through after a look that passed is recorded as failed and put back.
 
 ### The tailnet (w1592)
 
@@ -804,13 +843,17 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
   **One process for the trees with links (w8156).** givePlan splits every folder holding a link into one icacls per entry,
   and each slot home (`claude/ff-slots/<slot>`) holds a `projects` junction. On LothDesktop that was about 1,700 icacls
   processes at 2 to 3 a second: 686 s of a rerun that had nothing to change. `giveRootSteps` now walks the worker Claude
-  folder as one tree, plus every lone entry givePlan names beside a link, in one Windows PowerShell (scripts/worker/ownerWalk.ts).
+  folder as one tree, and since w11194 every other tree of the root, in one Windows PowerShell (scripts/worker/ownerWalk.ts).
   That walk skips every reparse point (it neither gives nor enters a junction or symlink, the same rule as givePlan),
   reads only each entry's owner, and writes the owner only where it is another account's, with SeRestorePrivilege. It
   writes no access list. It says progress every 5 s and its time at the end. What it could not read or give, it names (an
   entry it could not read or give is given alone, a folder it could not list whole, always through givePlan); if it does
   not finish, every step it had goes through icacls (givePlan) as before.
-  Folders free of links stay one `icacls /setowner /T` each (icacls is as fast there), with a progress line at most every 10 s between them.
+  **Private temp folders stay open to their owner (w11194).** Python's temp folders give their owner rights only through an entry for
+  `OWNER RIGHTS`, and Windows makes that entry count no longer whenever an owner is written, even the same one. The root's folders without
+  links went through `icacls /setowner /T`, which writes every entry's owner: each elevated run locked such folders under `tmp` to
+  the very account that made them. The walk writes no owner that is right already, and where it does write one beside such
+  an entry it writes the list with it. Measured on BEAST: 12,635 files in 4.3 s by the walk, 1.8 s by icacls.
   Measured on BEAST, on a copy of 54 slot homes (27,810 files): old route 39.8 s then 24.2 s, the walk 2.6 s then 0.7 s.
   **Every update makes the helpers an install makes (w6913).** There is one install path per OS and an update is that
   installer run again: the firewall rules (the agent node's tailnet only), the player-slot file and the portal's key
@@ -870,7 +913,8 @@ reinstalling beast and m5 on 2026-10-07, f3f19c0 → 9ea8476):
 **An update does not stop running work** (w605). Each agent process runs in an agent host of its own
 (`machine/agentHost.ts`), started detached from the daemon, so it outlives the daemon ([machines.md](machines.md),
 "Agents outlive their daemon"). The update (and a re-run of the install) stops only the daemon and its supervisor (`Stop-FFDaemon` without `-Agents`
-on Windows, `launchctl` on a Mac). Agents mid-turn carry on: their shells, builds and players keep running, and so do
+on Windows, `launchctl` on a Mac). Agents mid-turn carry on: their shells, builds and players keep running with their bench
+tickets (w10523, [unity-lifecycle.md](unity-lifecycle.md)), and so do
 idle agents' processes. Unity editors keep running as before. The new daemon finds the hosts in
 `<root>\daemon\hosts\`, takes them back, forwards to the portal whatever they recorded meanwhile, and their turns
 report to the portal as if nothing happened. An agent whose host is gone (the computer restarted, it crashed) is resumed
@@ -1149,7 +1193,10 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    per start and logs `python: agents run the pinned python 3.13.17 in <dir> (w7004)` or `python: the agents' pinned python
    is not placed here yet (<why>); keeping the python on PATH`; when placed, its folder goes on every agent's PATH after the
    gh's (`slotEnv`) and the baseline's `agentPython` line reads it. A failure prints `WARNING: Agents' python:`, leaves what was
-   there and changes nothing else.
+   there and changes nothing else. It holds a
+   `python3.exe` too, `python.exe`'s own bytes (w10265): without one `python3` was the Microsoft Store's, whose
+   `sys.executable` is a path under the agent's own home that does not exist. A copy placed before that gets it in place at
+   the next update (`added python3.exe`), agents running it included, and its stamp check accepts those bytes only.
 8c. Windows: puts the pinned rustup 1.29.3 and Rust 1.94.0 (minimal profile, clippy and rustfmt) at `<root>\tools\rust` (w7004,
    `server/agentRust.ts`, pins in `server/rustPin.ts`), on every machine whether it has a rust slot or not. The publisher's
    `rustup-init.exe` is checked against its pinned SHA-256 and put at `bin\rustup.exe` in a stage of this run's own
@@ -1158,7 +1205,12 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    of the computer's: `toolchain install 1.94.0 --profile minimal -c clippy -c rustfmt --no-self-update`, then `default 1.94.0`.
    The stage's `cargo`, `rustup\downloads` and `rustup\tmp` are removed, its `rustc.exe --version` and `cargo.exe --version` must
    say 1.94.0, and it is swapped in with a stamp (`tools\rust.json`) as uv and gh are: Medium (`rust` is in `MEDIUM_TOOLS`),
-   kept when its whole-tree stamp and labels check, replaced otherwise. **On the agents' PATH (w7183)**: once its stamp checks (on Mac
+   kept when its whole-tree stamp and labels check, replaced otherwise. An access entry without icacls' `(I)` mark is no fault
+   when `tools` hands the same entry to everything in it, or when it only allows reading (w11165: `tools` on BEAST had lost
+   Windows' auto-inherit flag, so every update replaced healthy copies). A program that does not answer `--version` in 30 s is
+   asked again with 180 s, and the `WARNING` names the time limit or the exit code. A held stage is waited out before the
+   installed copy is touched, a failed swap puts that copy back, and a toolchain with a running program is left for the next
+   update. **On the agents' PATH (w7183)**: once its stamp checks (on Mac
    and Linux, once its `rustc` and `cargo` are files), the daemon puts its toolchain `bin` first on every agent's PATH, after the
    pinned python, and names it in `FF_PINNED_RUST_BIN`, so `cargo`, `rustc`, `cargo clippy` and `cargo fmt` are 1.94.0 itself,
    with no rustup proxy. `RUSTUP_HOME` is not set (nothing writes the Medium copy), except under worker isolation's home
@@ -1250,6 +1302,48 @@ makes the helpers" above):
 - every update, tools run, fresh install and join: `WARNING: helper baseline (w6913): ...`, or a line saying
   it is as the installer gives it. It is a report, never a verdict: a read that fails or throws is said and the update
   goes on as it would without it (a link update is never put back for it).
+
+### Dev Drive Microsoft Defender performance mode and exclusions (w9743)
+
+On Windows, every worker install with a Dev Drive configures Microsoft Defender in the installer's same single
+administrator step (`scripts/worker/defender.ps1`, run alongside `firewall.ps1`; opt out with `--no-defender` or a
+test install's `--firewall-suffix`):
+
+1. **Dev Drive trust + Microsoft Defender Performance Mode:** ensures the Dev Drive volume is marked trusted
+   (`fsutil devdrv trust <Letter>:`) and Defender Performance Mode is enabled
+   (`Set-MpPreference -PerformanceModeStatus Enabled`; `Get-MpPreference` reports `PerformanceModeStatus = 1` when
+   enabled and `0` when disabled, per Microsoft Learn *"Protect Dev Drive using performance mode"*). This enables
+   asynchronous scanning on the Dev Drive while leaving standard synchronous real-time protection intact on `C:` and
+   all other volumes.
+2. **Scoped Dev Drive path exclusion:** Microsoft's Performance Mode documentation notes that Performance Mode alone
+   does not eliminate high `MsMpEng.exe` CPU / I/O contention during heavy builds (such as Rust linking on ReFS). The
+   installer therefore also adds a Microsoft Defender path exclusion (`Add-MpPreference -ExclusionPath`) strictly scoped
+   to the worker's dedicated Dev Drive (`<Letter>:\`) and, when the worker root lives outside the Dev Drive (legacy
+   layout), the worker install folder itself. Both `defender.ps1` and `elevatedCheck.ts` refuse `C:`, the system drive,
+   non-Dev-Drive volume roots, and `\Users\` paths. Uninstall (`defender.ps1 -Action remove`) removes only the path
+   exclusion(s) the installer added and leaves global Performance Mode enabled.
+3. **A root on its own ReFS drive (w9801):** an install whose root sits on a ReFS volume the installer did not make
+   (BEAST's `F:\ffw`; `root.json` has no `devDrive`) is configured too, since that volume is a Dev Drive in all but
+   name. The drive gets trust and Performance Mode as above, but the exclusion is the worker root alone
+   (`defender.ps1 -WorkerRoot <root> -RootOnly`), never the whole drive, which may hold other things. Before w9801 such
+   a machine was skipped and its baseline said `ok (no Dev Drive)`. The exclusion check reads the paths
+   `defender.ps1` recorded in `root.json`, so a root-only exclusion is judged against the root, not the drive.
+
+The installer only ever adds and removes its own entries: exclusions a person made (a machine's own `C:\` or `D:\`
+folders) are never touched, and the baseline does not count them against the machine.
+
+**Applying it with nobody at the PC.** Under `helper_heal on`, an update over the daemon's link asks one administrator
+prompt on the desktop; with nobody there it is cancelled (Windows code 1223), and the baseline then says
+`devDriveDefender missing`. An `ops_worker machine_update <machine>` over the portal's administrator ssh runs elevated
+in-process and applies it with no prompt (see "Recovery" above). A machine with no sshd (LothLaptop) needs its prompt
+accepted at the desktop.
+
+`machine/helperBaseline.ts` reads Defender unelevated (`Get-MpPreference`, combined with the elevated verification
+record in `root.json` since Windows 11 hides `ExclusionPath` from non-administrators) and reports a canonical,
+drive-letter-independent `install.devDriveDefender` flag (`ok (excluded, performance mode on, trusted)`,
+`ok (no Dev Drive)`, `missing`, `performance mode off`, `exclusion missing`, `untrusted`) in the machine baseline and
+as `Dev Drive Defender (w9743): ...` in `list_machines`. Any non-`ok` value is helper baseline drift healed by the next
+install or update under `helper_heal on`. macOS and Linux have no Windows Defender or Dev Drive and skip this step.
 
 The baseline is what the one installer gives every Windows worker (w6913). daemon.json `helperHeal` (`ops_worker
 machine_update helper_heal off|warn|on`, `install.ps1 -Update -HelperHeal`, install.sh `--helper-heal`, which a Mac or
@@ -1933,11 +2027,16 @@ machine, and it does not move to another computer), tries it again every minute 
 resumes on it once the drive is back. `server/w7656GrowCheckIn.test.ts` and `server/machineGuard.test.ts` show both halves. While it grows, new agents and editors wait (`blockReason`), and
 the guard does not look at the drive, which is detached on purpose.
 
-The detach ends every process run from the drive, GitHub Actions runners included (w3721: LothDesktop's ffu-lothdesktop-1 and
--2 live in `V:\ffw\ffu-runners`, and the 2026-11-08 20:33 UTC grow left both offline). So the grow also waits while a runner
-whose folder is on the drive runs a job, and afterwards starts again each such listener that was up before and is gone: the
-scheduled task whose action names the runner folder, else its `run.cmd` (`runnerRestartScript`). The portal hears "Dev Drive:
-CI runners started again", or "... still down" with the reason.
+The detach ends no process by itself: a GitHub Actions runner run from the drive either dies with it (w3721: LothDesktop's
+ffu-lothdesktop-1 and -2 live in `V:\ffw\ffu-runners`, and the 2026-11-08 20:33 UTC grow left both offline) or lives on over
+a mapping that is gone and crashes later (w11541: after the 2026-12-25 23:12 UTC grow both did, `Runner.Listener.exe`
+c0000006, underlying status 0xC000026E `STATUS_VOLUME_DISMOUNTED`, 10 and 34 minutes on; the guard had taken them for up and
+started neither again). So the grow waits while a runner whose folder is on the drive runs a job, then stops every idle one
+(`winStopScript`, which refuses while the runner has a job) and sees each gone before the drive is taken away. One that took a
+job at the last moment, or cannot be stopped, puts the grow off (2 or 30 minutes) and those already stopped start again. After
+the grow, done or failed, each is started afresh (`runnerRestartScript`); a held machine's wait for the lift, and LothLaptop's
+for its own look (w8413). Until then nothing else in the daemon starts one (`runnerTaken`). The portal hears "Dev Drive: CI
+runners started again", or "... still down" with the reason.
 
 The grow is the SYSTEM task `ffsb-helper-grow` (`scripts/privileged/ffsb-helper.ps1` `grow`), with fixed arguments like the
 other helpers. It reads only `wantGB` from the state file and refuses a size that is smaller (ReFS cannot shrink), larger than
@@ -1957,7 +2056,43 @@ ensure` again, elevated, which registers the helpers with `grow` among them. Tha
 desktop, waited for 5 minutes (the daemon runs in the user's session, so its update can show one; an ssh session, in session 0,
 cannot, and says so). Declined or unanswered, the want is still written, and the grow waits for the task.
 
-Tested: `scripts/devdrive.test.ts` (the helper against faked disks: grown, never smaller, never past the host volume, never under
+**What the update's report says about the drive (w9543,** lothsahn: "Please update the grow job so you can get positive
+confirmation in the future"). LothLaptop's update of 2026-12-17 (200 to 280 GB) ended with baseline items and "Settings: none
+changed": the installer's `Dev Drive:` lines fell out of the report's last lines, and the daemon's "grown" went only to the
+dispatcher. Now every update that names `dev_drive_max_gb`, `dev_drive` or `move_to_dev_drive` on Windows prints one block,
+read on the machine (`scripts/worker/worker.ts` `setupDevDrive`, `server/devDriveReport.ts`):
+
+```
+Dev Drive report: VHDX C:\ffw\devdrive.vhdx (V:), 280 GB asked
+Dev Drive report: before: maximum 200 GB; V: 200.0 GB total, 31.2 GB free
+Dev Drive report: after: maximum 200 GB; V: 200.0 GB total, 31.2 GB free
+Dev Drive report: outcome: asked of the daemon: devdrive.json asks for 280 GB; ...
+```
+
+The total and free GB come from `devdrive.ps1 -Action status` (`[IO.DriveInfo]`, no administrator rights), with the host
+volume's, so a size larger than that volume is refused before anything is written. The outcome is one of: **made** (a new
+drive), **already that size** (the maximum is what was asked; a pending grow is taken back), **asked of the daemon** (the larger maximum is in `devdrive.json`), **refused** (smaller than the maximum, or more than
+the host volume), **waiting on the administrator prompt for the grow task** (`ffsb-helper-grow` is not installed), or
+**failed** with the error. A larger maximum shows in the report's Settings as `~ devDriveMaxGB: 200 -> 280`.
+
+The portal keeps the block whole in the `[machine update for wNNN]` message (`server/machineRollout.ts` `linkReportSummary`,
+`server/opsWorker.ts` `linkUpdateMessage`). For a grow left to the daemon, it adds the daemon's own word if it came first
+(`Dev Drive: grown` with the size measured after it, `grow pending` with what holds it, `grow failed` with the error) or says
+it has not grown yet; then it watches that machine's host guard reports (`OpsWorker.devDriveHostReport`, saved in
+`ops-worker.json` across a portal restart, for 7 days) and sends the requester's orchestrator one follow-up once it grows or
+fails: "[machine update for wNNN] <machine>'s Dev Drive: grown, after its update (read on the machine): grew V: from 200 to
+280 GB ...; measured now: V: 280.0 GB total, 111.2 GB free; VHDX ...". The host guard's grown report carries that measured
+size and the VHDX (`machine/hostGuard.ts` `growIfIdle`).
+
+**A paused machine takes the update and grows (w9543, read in the code).** A tray pause ends the machine's runs, editors and
+agent hosts (`machine/pauseStop.ts`) and refuses new ones; nothing in the link update (`server/machines.ts` `linkUpdate`,
+`scripts/worker/linkJob.ts`), the daemon's rollout or the host guard's grow (`machine/hostGuard.ts` `growIfIdle`) checks the
+pause. So `machine_update` runs on a paused machine, and its grow runs sooner there: what holds a grow (an editor, an agent
+mid-turn, a CI job on the drive) is what the pause stops. A person's hold on a request is not a gate on either. Only an
+offline daemon (no link) stops the update.
+
+Tested: `server/devDriveReport.test.ts` (the report's block for each outcome, the daemon's outcome in it, the Settings line
+behind many baseline items), `server/opsWorker.test.ts` (w9543: the follow-up, across a portal restart), `scripts/devdrive.test.ts` (the helper against faked disks: grown, never smaller, never past the host volume, never under
 an editor, reattached after a failed expand), `server/machineGuard.test.ts` (waits while anything is in a sandbox, holds new work
 while it grows, retries a failure after 30 minutes), and the real VHDX in `scripts/worker/test/devdrive-e2e.ts` (64 to 72 GB,
 data kept, CI's `dev-drive.yml`).
@@ -1992,6 +2127,15 @@ portal's host or in its VM:
      `known_hosts` (`server/machineSsh.ts`), and makes the record's ssh host `user@name`.
    - It tries its ssh at once. The installer prints `it reaches this machine as ...`, or why not.
    - A key is never accepted on first use.
+   - A computer registers only its own host (w10946, `server/machineSshOwn.ts`): the name or an address of the tailnet
+     device the request came from, as `tailscale whois` and the portal's own name lookup say. A host another record
+     holds is refused; if a computer replaces another, an owner removes the old record first. The same host and keys
+     again (every update does this) need nobody.
+   - A host key other than the pinned ones waits for an owner. The computer's page shows **ssh key changed** with
+     **Review**: both fingerprints, **Confirm new key** and **Reject**. Only an owner's own click decides; an
+     orchestrator's `portal_action` is refused. The owners are told when it happens. Until then the old pin stays in
+     force and rollouts go on over the daemon's link; only the ssh fallback does not get in if the old key is gone.
+     The installer prints why and finishes.
 
 No sshd running here (the Windows OpenSSH Server service, a Mac's Remote Login) is said, not fatal: the daemon works,
 only those four actions cannot reach it. `--no-ssh` / `-NoSsh` skips both steps. Such an install's daemon tells the portal
@@ -2281,7 +2425,8 @@ What was run (2026-10-06):
 1. The root is any folder; nothing assumes a drive.
 2. The daemon runs as the user who installs it.
 3. No HOME override: tools keep their files in the home folder, listed above.
-4. GitHub access through a token the portal hands out (w512), else the user's own gh login.
+4. GitHub access through a vault token the portal hands out (w512, w11633): the join brings one for the clone on every OS, and
+   the daemon gets its own after it connects. Nobody runs `gh auth login` for a worker computer.
 5. The game's save and data folder stays where the game puts it.
 6. Slot names: `slotK-0` and `slotK-1` for sandbox slotK, K = 1..N, N the sandbox count (w576, replacing
    `slot0..slotN-1`).

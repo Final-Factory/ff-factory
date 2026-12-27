@@ -10,8 +10,11 @@
 //   pending request on the thread is approved in the owner's name instead.
 // - The coverage check, every `coverage.everyMinutes`: every thread created or active in the last `windowDays` that no
 //   request names (its source, a merged thread, its subjects or listed scope; a broad window does not own a thread), no
-//   game-repo PR names in a `Discord:` line (open or merged), and no FFBox conversation's PR answers, is filed through the
-//   intake for a reviewer: one request per thread, waiting on a person's approve or decline.
+//   game-repo PR names in a `Discord:` line (open or merged), and no FFBox conversation's PR answers, is listed in the
+//   log. One whose report says the game crashed, hung or desynced (intakeRules.ts gameStop) is filed through the intake
+//   once and approved under the crash or desync policy's daily cap (stopPolicy), unless FFBox is working on the thread
+//   (ffboxOnThread) or a person must read it first (stopWaits). Every other one is left for lothsahn, who reads them by hand (lothsahn,
+//   2026-12-26, w11574: "don't auto process bug reports. I review those manually"): no request, no card.
 import fs from 'node:fs';
 import path from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
@@ -20,9 +23,10 @@ import type { Store } from './store.ts';
 import type { Identity } from './identity.ts';
 import { deliveredThread, type Orchestrators } from './orchestrators.ts';
 import { threadsOf, discordThreadsIn } from './mergedIntake.ts';
-import { bugBrief, bugSource, bugTitle, classifyBug, cleanBlock, intakeSettings, parseBugThread, quoteUntrusted, type DiscordMessage } from './intakeRules.ts';
+import { bugBrief, bugSource, bugTitle, cleanBlock, gameStop, intakeSettings, parseBugThread, quoteUntrusted, stopPolicy, type DiscordMessage } from './intakeRules.ts';
 import { isOpen, textKeys } from './work.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { fileWrites } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { ghRunner } from './githubTokens.ts';
 import { poolRunEnv } from './secrets.ts';
@@ -39,8 +43,6 @@ export interface RawThread {
   message_count?: number;
   last_message_id?: string | null;
   thread_metadata?: { archived?: boolean; archive_timestamp?: string };
-  /** A bot opened it (FFBox says so; from Discord the owner_id is compared with the bot's id). */
-  by_bot?: boolean;
 }
 
 /**
@@ -283,6 +285,18 @@ export function ownerOfThread(threadId: string, items: Iterable<WorkItem>, prs: 
   return undefined;
 }
 
+/**
+ * What FFBox is doing on a thread no request or PR owns (w11574), so nothing is done twice: `busy` while a turn is running or
+ * queued on it; `held` when its conversation is blocked or left a fix branch with no PR, which a person looks at first.
+ */
+export function ffboxOnThread(threadId: string, convs: readonly ProviderConversation[]): { state: 'busy' | 'held'; id: string } | undefined {
+  const mine = convs.filter((c) => c.threadId === threadId);
+  const busy = mine.find((c) => c.state === 'running' || c.state === 'queued');
+  if (busy) return { state: 'busy', id: busy.id };
+  const held = mine.find((c) => c.state === 'blocked' || (c.branch && !c.pr));
+  return held && { state: 'held', id: held.id };
+}
+
 // ---------------------------------------------------------------- the watch
 
 /** One thread of the coverage list. */
@@ -295,6 +309,10 @@ export interface ThreadRow {
   lastAt: string;
   owner?: string;
   filed?: string;
+  /** Its report says no crash, hang or desync: left for lothsahn to read (w11574). */
+  left?: boolean;
+  /** The FFBox conversation working on it now: looked at again next pass (w11574). */
+  ffbox?: string;
 }
 
 export interface CoverageResult {
@@ -322,6 +340,8 @@ interface Persisted {
   cursors: Record<string, string>;
   /** Threads the coverage check filed, with the request and when: never filed twice. */
   covFiled: Record<string, { workId: string; at: number }>;
+  /** Threads read and left for lothsahn, with the title read: not read again each pass (FFBox's reads are counted). */
+  covLeft: Record<string, string>;
   acks: AckEntry[];
   coverage?: CoverageResult;
   coverageAt?: number;
@@ -383,19 +403,16 @@ export class BugThreadWatch {
     try {
       const d = readJsonDurable<Partial<Persisted>>(this.file, { check: checkObject });
       if (!d) throw new Error('none yet');
-      return { cursors: d.cursors ?? {}, covFiled: d.covFiled ?? {}, acks: Array.isArray(d.acks) ? d.acks : [], coverage: d.coverage, coverageAt: d.coverageAt, polledAt: d.polledAt, error: d.error };
+      return { cursors: d.cursors ?? {}, covFiled: d.covFiled ?? {}, covLeft: d.covLeft ?? {}, acks: Array.isArray(d.acks) ? d.acks : [], coverage: d.coverage, coverageAt: d.coverageAt, polledAt: d.polledAt, error: d.error };
     } catch {
-      return { cursors: {}, covFiled: {}, acks: [] };
+      return { cursors: {}, covFiled: {}, covLeft: {}, acks: [] };
     }
   }
 
-  private save() {
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
-      this.log(`bug threads: could not save ${this.file}: ${(e as Error).message}`);
-    }
+  private save(): Promise<void> {
+    return fileWrites.writeJson(this.file, this.data, { ensureDir: true }).catch((e: Error) => {
+      this.log(`bug threads: could not save ${this.file}: ${e.message}`);
+    });
   }
 
   /** Discord id -> login of the owners: ben and lothsahn (and the reviewers) as trusted or FFBox operators, plus `owners`. */
@@ -431,7 +448,7 @@ export class BugThreadWatch {
       this.log(`bug threads: ${this.data.error}`);
     } finally {
       this.running = false;
-      this.save();
+      await this.save();
     }
   }
 
@@ -612,53 +629,83 @@ export class BugThreadWatch {
     const convs = this.d.conversations?.() ?? [];
     const dc = this.d.discord!;
     const named = namedThreads(this.d.store.work.values());
-    const rows: ThreadRow[] = threads
-      .filter((t) => !(t.by_bot || (dc.botId && t.owner_id === dc.botId)))
-      .map((t) => ({
-        threadId: t.id,
-        channel: t.channel,
-        title: clip((t.name ?? 'Untitled').replace(/\s+/g, ' ').trim(), 100),
-        ...(dc.guildId ? { url: `https://discord.com/channels/${dc.guildId}/${t.id}` } : {}),
-        createdAt: new Date(timeOf(t.id)).toISOString(),
-        lastAt: new Date(timeOf(t.last_message_id && /^\d+$/.test(t.last_message_id) ? t.last_message_id : t.id)).toISOString(),
-        owner: ownerOfThread(t.id, this.d.store.work.values(), prs ?? [], convs, named),
-      }));
+    // Only our own bot's threads are nobody's report. Another bot's is a player's: the in-game reporter posts every
+    // report through its "Bug Bot" webhook, and leaving those out hid each crash sent from the game (w11574).
+    const reports = threads.filter((t) => !(dc.botId && t.owner_id === dc.botId));
+    const ownBot = threads.length - reports.length;
+    let unread = 0;
+    const rows: ThreadRow[] = reports.map((t) => ({
+      threadId: t.id,
+      channel: t.channel,
+      title: clip((t.name ?? 'Untitled').replace(/\s+/g, ' ').trim(), 100),
+      ...(dc.guildId ? { url: `https://discord.com/channels/${dc.guildId}/${t.id}` } : {}),
+      createdAt: new Date(timeOf(t.id)).toISOString(),
+      lastAt: new Date(timeOf(t.last_message_id && /^\d+$/.test(t.last_message_id) ? t.last_message_id : t.id)).toISOString(),
+      owner: ownerOfThread(t.id, this.d.store.work.values(), prs ?? [], convs, named),
+    }));
     const unowned = rows.filter((r) => !r.owner);
     if (prs && s.coverage.file) {
       const now = this.now();
       let today = Object.values(this.data.covFiled).filter((f) => now - f.at < DAY_MS).length;
+      let spent = false;
       for (const row of unowned) {
         if (this.data.covFiled[row.threadId]) continue;
-        if (today >= s.coverage.perDay) {
-          notes.push(`the coverage check's cap: ${s.coverage.perDay} a day (intake.bugThreads.coverage.perDay); the rest next pass`);
-          break;
+        if (this.data.covLeft[row.threadId] === row.title) {
+          row.left = true;
+          continue;
         }
+        if (spent) continue;
         const t = threads.find((x) => x.id === row.threadId)!;
         let starter: DiscordMessage | undefined;
+        let read = true;
         try {
           starter = (await dc.message(t.id, t.id)) as DiscordMessage;
         } catch (e) {
           if (e instanceof QueryBudgetSpent) {
-            notes.push(`${(e as Error).message}: the other unowned threads are filed next pass`);
-            break;
+            notes.push(`${(e as Error).message}: the other unowned threads are read next pass`);
+            spent = true;
+            continue;
           }
           // the title still makes a report
+          read = false;
+          unread++;
         }
         const r = parseBugThread(t, starter, { guildId: dc.guildId, channel: `#${t.channel.replace(/_/g, '-')}` });
-        const rules = classifyBug(r);
+        const stop = gameStop(r);
+        if (!stop) {
+          row.left = true;
+          if (read) this.data.covLeft[row.threadId] = row.title;
+          continue;
+        }
+        // Asked now, not at the start of the pass: a turn may have begun since.
+        const onIt = ffboxOnThread(row.threadId, this.d.conversations?.() ?? []);
+        if (onIt?.state === 'busy') {
+          row.ffbox = onIt.id;
+          continue;
+        }
+        if (today >= s.coverage.perDay) {
+          notes.push(`the coverage check's cap: ${s.coverage.perDay} a day (intake.bugThreads.coverage.perDay); the rest next pass`);
+          spent = true;
+          continue;
+        }
+        const intake = intakeSettings(this.d.cfg);
+        const ahead = onIt ? undefined : stopPolicy(r, 'found by the coverage check');
+        const policy = ahead && intake.ffbox[ahead.policy].enabled && intake.ffbox.autoApprove.kinds.includes(ahead.kind) ? ahead : undefined;
+        const why = onIt ? `FFBox conversation ${onIt.id} has worked on it, so look there first` : 'a person reads it first';
         const res = this.d.orchestrators.fileIntake({
           title: bugTitle(r),
           brief: coverageBrief(r, row),
           source: bugSource(r),
           requestedBy: this.d.identity.systemPayer(),
-          triage: { class: 'needs-human', reason: `no request, PR or FFBox fix owns this thread (the coverage check, w1783); the rules read it as ${rules.class === 'obvious-bug' ? 'an obvious bug' : rules.reason}: approve it to have it fixed, or decline it with why` },
-          autoApprove: { enabled: false, maxPerDay: 0 },
+          triage: policy?.triage ?? { class: 'needs-human', reason: `no request, PR or FFBox fix owns this thread (the coverage check, w1783); its report says ${stop}, but ${why}: approve it to have it fixed, or decline it with why` },
+          autoApprove: policy ? { enabled: true, maxPerDay: intake.ffbox[policy.policy].maxPerDay } : { enabled: false, maxPerDay: 0 },
           kinds: DISCORD_KINDS,
-          lookbackDays: intakeSettings(this.d.cfg).lookbackDays,
+          lookbackDays: intake.lookbackDays,
         });
         if (res.skipped) {
           notes.push(`not filed: ${res.skipped}`);
-          break;
+          spent = true;
+          continue;
         }
         const id = res.mergedInto ?? res.item?.id;
         if (id) {
@@ -668,14 +715,15 @@ export class BugThreadWatch {
         }
       }
     }
+    if (unread) notes.push(`${unread} opening post(s) could not be read: judged by the title alone, read again next pass`);
     // Filed threads drop out of the record once they leave the window (a thread back in it is checked afresh).
     const live = new Set(threads.map((t) => t.id));
-    for (const id of Object.keys(this.data.covFiled)) if (!live.has(id)) delete this.data.covFiled[id];
+    for (const kept of [this.data.covFiled, this.data.covLeft]) for (const id of Object.keys(kept)) if (!live.has(id)) delete kept[id];
     const result: CoverageResult = { at: new Date(this.now()).toISOString(), since: new Date(since).toISOString(), threads: rows.length, owned: rows.length - unowned.length, unowned, notes };
     this.data.coverage = result;
     this.data.coverageAt = this.now();
-    this.log(`bug threads: coverage since ${result.since.slice(0, 10)}: ${rows.length} thread(s), ${result.owned} owned, ${unowned.length} unowned${notes.length ? ` (${notes.join('; ')})` : ''}`);
-    for (const u of unowned) this.log(`bug threads: unowned: ${u.channel} ${u.threadId} "${u.title}" (opened ${u.createdAt.slice(0, 10)}, last ${u.lastAt.slice(0, 16)}Z)${u.filed ? `: filed as ${u.filed}` : ''}`);
+    this.log(`bug threads: coverage since ${result.since.slice(0, 10)}: ${rows.length} thread(s), ${result.owned} owned, ${unowned.length} unowned, ${unowned.filter((u) => u.filed).length} filed, ${unowned.filter((u) => u.left).length} left for lothsahn${unowned.some((u) => u.ffbox) ? `, ${unowned.filter((u) => u.ffbox).length} with FFBox now` : ''}${ownBot ? `, ${ownBot} more opened by our own bot and left out` : ''}${notes.length ? ` (${notes.join('; ')})` : ''}`);
+    for (const u of unowned) this.log(`bug threads: unowned: ${u.channel} ${u.threadId} "${u.title}" (opened ${u.createdAt.slice(0, 10)}, last ${u.lastAt.slice(0, 16)}Z)${u.filed ? `: filed as ${u.filed}` : u.left ? ': no crash, hang or desync in its report, left for lothsahn' : u.ffbox ? `: FFBox conversation ${u.ffbox} is working on it, looked at again next pass` : ''}`);
     return result;
   }
 
@@ -718,7 +766,7 @@ export function ackBrief(r: ReturnType<typeof parseBugThread>, who: Requester, m
 
 function coverageBrief(r: ReturnType<typeof parseBugThread>, row: ThreadRow): string {
   return [
-    `No request, pull request or FFBox fix owns this thread (the coverage check, w1783; opened ${row.createdAt.slice(0, 10)}, last active ${row.lastAt.slice(0, 16)}Z). A reviewer approves it to have it fixed, or declines it with why (not a bug, a feature request, already fixed).`,
+    `No request, pull request or FFBox fix owns this thread (the coverage check, w1783; opened ${row.createdAt.slice(0, 10)}, last active ${row.lastAt.slice(0, 16)}Z). Check the thread first: if it is not a bug, or is already fixed, close it with why.`,
     '',
     bugBrief(r),
   ].join('\n');

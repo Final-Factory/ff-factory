@@ -23,8 +23,9 @@
 #                            vault key's spare copy back here (docs/vault.md, "Whose tokens"); values never printed. It copies
 #                            what only the VM has to this host first (vault-pull)
 #   fff-vm vault-pull        the vault entries that exist in the VM and not here (added with fffctl vault add-claude, say) to
-#                            this host's files, so this host is the full backup. The nightly does it before the VM stops
+#                            this host's files, so this host is the full backup. The nightly and fff-vm-vault-pull.timer run it
 #                            (docs/vault.md, section 12); values never printed, only names, last four characters, fingerprints
+#   fff-vm vault-pull-tick   one periodic host-side pull pass (called by fff-vm-vault-pull.timer every VAULT_PULL_INTERVAL_SEC)
 set -o errexit -o nounset -o pipefail
 LIB=${FFF_VM_LIB:-/usr/local/lib/fff-vm}
 # shellcheck source=lib.sh
@@ -280,6 +281,35 @@ wait_up() {
   return 1
 }
 
+# cmd_vault_pull_tick: periodic host-side pull (fff-vm-vault-pull.timer, w9697). Runs the same vault_pull as the nightly
+# every VAULT_PULL_INTERVAL_SEC seconds while the VM is up and not in maintenance, under a non-blocking lock, and deduplicates
+# conflict/failure alerts so one problem alerts once rather than every tick. Never pushes to the VM or resurrects deletions.
+cmd_vault_pull_tick() {
+  local rc=0 alert_file sig prev
+  [ "$(dom_state)" = running ] || return 0
+  [ ! -e "$MAINT" ] || return 0
+  mkdir -p "$FFF_VM_RUN" "$FFF_VM_STATE"
+  exec 9>"$FFF_VM_RUN/vault-pull.lock"
+  if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
+    return 0
+  fi
+  # shellcheck source=vault.sh
+  . "$LIB/vault.sh"
+  vault_pull || rc=$?
+  alert_file=$FFF_VM_STATE/vault-pull-alert.sha
+  if [ "$rc" != 0 ] || [ -n "${VAULT_PULL_NEWS:-}" ]; then
+    sig=$(printf '%s|%s' "$rc" "${VAULT_PULL_NEWS:-}" | sha256sum | cut -d' ' -f1)
+    prev=$(cat "$alert_file" 2>/dev/null || true)
+    if [ "$sig" != "$prev" ]; then
+      notify "fff-vm: vault copy" "The periodic copy of the VM's vault entries to $(hostname -s) needs a look: ${VAULT_PULL_NEWS:-see the log} (journalctl -u fff-vm-vault-pull; sudo fff-vm vault-pull runs it again)."
+      printf '%s\n' "$sig" >"$alert_file"
+    fi
+  else
+    rm -f "$alert_file"
+  fi
+  return 0
+}
+
 # nightly_vault_copy: the vault entries only the VM has, to this host (w749), while the VM is up and before anything stops. It
 # never holds the restart up and never fails it: a problem is logged and sent as an alert (names and last four characters).
 nightly_vault_copy() {
@@ -455,7 +485,7 @@ cmd_status() {
   echo "  watch state: ${ws:-none}"
   echo "  maintenance: $(in_maintenance && echo yes || echo no)"
   echo "  portal path: $(path_summary_line)"
-  systemctl list-timers --no-pager fff-vm-watch.timer fff-vm-nightly.timer 2>/dev/null | sed 's/^/  /' | head -n 4
+  systemctl list-timers --no-pager fff-vm-watch.timer fff-vm-nightly.timer fff-vm-vault-pull.timer 2>/dev/null | sed 's/^/  /' | head -n 5
   echo "  snapshots: $(snapshot_list | tr '\n' ' ')"
   echo "  alerts: $([ -r "$NTFY_URL_FILE" ] && echo "configured ($NTFY_URL_FILE)" || echo 'NOT configured')"
 }
@@ -486,6 +516,7 @@ case "${1:-status}" in
     . "$LIB/vault.sh"
     vault_pull
     ;;
+  vault-pull-tick) cmd_vault_pull_tick ;;
   -h | --help | help) sed -n '2,/^set -o/{/^#/p}' "$0" ;;
   *) die "unknown command $1 (fff-vm help)" ;;
 esac

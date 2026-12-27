@@ -12,11 +12,13 @@ import { IntakeManager, type DiscordReader, type IntakeDeps } from './intake.ts'
 import type { BoardAnswer } from './orchestrators.ts';
 import { beltFor } from './belts.ts';
 import { limitProblem } from './work.ts';
-import { UNTRUSTED_HEADER, parseBugThread, type DiscordMessage, type DiscordThread } from './intakeRules.ts';
+import { UNTRUSTED_HEADER, parseBugThread, workerRules, type DiscordMessage, type DiscordThread } from './intakeRules.ts';
 import { NIGHT_REPORT_REF, parseNightlyReport, type NightlyReport, type NightlyResult } from './nightlyRules.ts';
 import { longNight } from './nightlyRules.test.ts';
 import { ReportStore } from './reports.ts';
 import { readWork } from './workRead.ts';
+import { parseEscalation } from './escalationRules.ts';
+import { handoffFixCovers, type Handoff } from './reportRules.ts';
 import { ESCALATION } from './escalationRules.test.ts';
 import { DIAGNOSIS } from './diagnosisRules.test.ts';
 import type { Diagnosis } from './diagnosisRules.ts';
@@ -361,6 +363,13 @@ test('intake: a design question goes to the reviewers, who join the request; the
   const loth = o.personalFor(LOTH);
   assert.equal(heard(loth.info.id, '[intake question]').length, 1);
   assert.match(o.intakeLine('lothsahn'), /1 design question\(s\) waiting on input from you/);
+  // w11569: his orchestrator's own note answers nothing: the question stays, and the request stays with it.
+  const own = await call(loth.info, 'update_work', { id: w.id, note: 'Probably evenly.' });
+  assert.match(own.text, /the design question stays open: a note outside Lothsahn's own turn answers nothing/);
+  assert.deepEqual([w.status, w.flag?.text], ['question', 'should splitters alternate outputs evenly?']);
+  assert.equal(heard(dispatcher().info.id, '[work update]').length, 0);
+  // The [intake question] had started a turn of the harness's; the answer comes in one of his own.
+  Object.defineProperties(loth, { turnFrom: { configurable: true, get: () => 'human' }, turnRelayed: { configurable: true, get: () => undefined } });
   const answer = await call(loth.info, 'update_work', { id: w.id, note: 'Yes, alternate evenly.' });
   assert.equal(answer.isError, false, answer.text);
   assert.deepEqual([w.status, w.flag], ['new', undefined]);
@@ -775,8 +784,8 @@ test('escalations from Max: off by default; checked against the ledger and filed
   assert.deepEqual(intake.onEscalation({ ...ESCALATION, ref: 'conv-501-turn-1', conversation: '501', threadId: '1554888928090263999', url: 'https://discord.com/channels/530867164866150410/1554888928090263999' }), { status: 'done', workId: person.id, version: '0.50.0.51' });
 });
 
-test('w299: a player\'s clear bug is approved and reaches the dispatcher; ambiguous, suggestion, money and self-approving reports wait; the cap holds', async (t) => {
-  const { intake, work, heard, dispatcher } = setup(t, { ffbox: { enabled: true, escalations: true, requests: true, dailyCap: 20, autoApprove: { enabled: true, maxPerDay: 2 } } }, { workLimits: { intake: { perHour: 50, perDay: 100 } } });
+test('w299, w11574: a player\'s clear crash is approved and reaches the dispatcher; ambiguous, suggestion, money and self-approving reports wait; the cap holds', async (t) => {
+  const { intake, work, heard, dispatcher } = setup(t, { ffbox: { enabled: true, escalations: true, requests: true, dailyCap: 20, crash: { maxPerDay: 2 }, autoApprove: { enabled: true, maxPerDay: 1 } } }, { workLimits: { intake: { perHour: 50, perDay: 100 } } });
   const CLEAR = 'The game crashes to desktop every time I dock a freighter at the station, on 0.50.0.69. Steps: build a dock, send a freighter.';
   let n = 0;
   const report = (text: string, title = 'Docking a freighter') => {
@@ -826,7 +835,7 @@ test('w299: a player\'s clear bug is approved and reaches the dispatcher; ambigu
 
   // A player's bug report FFBox files as a request: triaged by its words too.
   const r = intake.onRequest({ type: 'request', ref: 'r-clear', kind: 'dev', title: 'Freighter dock crash', brief: CLEAR, opener: 'player', conversation: '801' })!;
-  assert.equal(r.status, 'pending_approval', 'past the cap it waits, an obvious bug');
+  assert.equal(r.status, 'new', 'its own rule and count');
   assert.equal(work().find((w) => w.id === r.workId)!.triage?.class, 'obvious-bug');
   const vague = intake.onRequest({ type: 'request', ref: 'r-vague', kind: 'dev', title: 'Belts', brief: 'belts are weird', opener: 'player', conversation: '802' })!;
   assert.equal(work().find((w) => w.id === vague.workId)!.triage?.class, 'needs-human');
@@ -834,7 +843,110 @@ test('w299: a player\'s clear bug is approved and reaches the dispatcher; ambigu
   assert.match(work().find((w) => w.id === esc.workId)!.triage!.reason, /FFBox work that started from players/, 'an escalation of work FFBox cannot do still needs a developer');
 });
 
-test('escalations from Max: an obvious bug by FF Factory\'s rules may be auto-approved; caps skip', async (t) => {
+test('w11574: with ffbox.autoApprove off, a crash, a hang and a desync Max passes on go ahead, each under its policy; an ordinary bug never does, on or off', async (t) => {
+  const { intake, work, cfg } = setup(t, { ffbox: { enabled: true, escalations: true, requests: true, dailyCap: 50 } }, { workLimits: { intake: { perHour: 50, perDay: 100 } } });
+  let n = 0;
+  const escalate = (title: string, report: string, kind: 'bug' | 'design' | 'escalation' = 'bug') => {
+    const id = String(++n).padStart(5, '0');
+    const a = intake.onEscalation({ ...ESCALATION, ref: `conv-${900 + n}-turn-1`, conversation: String(900 + n), kind, title, report, threadId: `15548889280999${id}`, url: `https://discord.com/channels/530867164866150410/15548889280999${id}` }) as { workId: string };
+    const w = work().find((x) => x.id === a.workId)!;
+    return [w.triage?.class, w.approval?.state];
+  };
+  assert.deepEqual(escalate('Docking', 'The game crashes to desktop every time I dock a freighter.'), ['ffbox-crash', 'approved']);
+  assert.deepEqual(escalate('Map screen', 'The game freezes when I open the map, I had to use task manager.'), ['ffbox-crash', 'approved']);
+  assert.deepEqual(escalate('Co-op', 'Our session desynced after an hour of mining.'), ['ffbox-desync', 'approved']);
+  assert.deepEqual(escalate('Crash question', 'The game crashes, what should happen to the wreck?', 'design'), ['needs-human', 'pending']);
+  const BUG = 'The research panel stopped working after I loaded my save on 0.50.0.69 this morning.';
+  assert.deepEqual(escalate('Research panel', BUG), ['obvious-bug', 'pending']);
+
+  const request = (ref: string, over: object) => {
+    const r = intake.onRequest({ type: 'request', ref, kind: 'dev', title: `Panel ${ref}`, brief: BUG, opener: 'player', conversation: `c-${ref}`, ...over })!;
+    return work().find((x) => x.id === r.workId)!;
+  };
+  const op = request('op', { title: 'Tidy the logs', brief: 'Please.', opener: 'operator', requestedBy: LOTH });
+  assert.deepEqual([op.triage?.class, op.approval?.state, (op.approval?.by as Requester).userId], ['person', 'approved', 'lothsahn'], "an operator's request is its own approval");
+
+  cfg.intake!.ffbox!.autoApprove = { enabled: true, maxPerDay: 50 };
+  assert.deepEqual(escalate('Belt tooltip', BUG.replace('research panel', 'belt tooltip')), ['obvious-bug', 'pending']);
+  const asked = request('r-panel', {});
+  assert.deepEqual([asked.triage?.class, asked.approval?.state], ['obvious-bug', 'pending']);
+  intake.onConversation(conv({ id: '9900', opener: 'player', source: 'discord', title: 'The turret panel stopped working on 0.50.0.69 today', branch: 'ffbox/turret-1' }));
+  const branch = work().find((x) => x.source?.branch === 'ffbox/turret-1')!;
+  assert.deepEqual([branch.triage?.class, branch.approval?.state], ['obvious-bug', 'pending']);
+});
+
+test('w11586: autoApprove.kinds holds every FFBox route to the kinds it names: a branch, a request, a diagnosis and what Max passes on', async (t) => {
+  const { intake, work, cfg } = setup(t, { ffbox: { enabled: true, escalations: true, requests: true, dailyCap: 50, autoApprove: { enabled: true, maxPerDay: 50 } } }, { workLimits: { intake: { perHour: 90, perDay: 90 } } });
+  const WORDS = {
+    crash: 'The game crashes to desktop on 0.50.0.69 every time I use it.',
+    hang: 'The game freezes on 0.50.0.69 when I use it, I had to use task manager.',
+    desync: 'Our session desynced on 0.50.0.69 after an hour with it.',
+    bug: 'The button stopped working on 0.50.0.69 after I loaded my save.',
+  };
+  // A subject of its own per filing, or the overlap check holds the second one as a possible repeat of the first.
+  const SUBJECTS = ['Docking freighters', 'Galaxy map', 'Mining lasers', 'Turret ammo', 'Research tree', 'Copper smelter', 'Drone hangar', 'Solar arrays', 'Trading post', 'Conveyor junction', 'Shield generator', 'Blueprint library', 'Asteroid scanner', 'Fuel refinery', 'Crew quarters', 'Boss arena', 'Warp beacon', 'Pipe valves', 'Hull painting', 'Achievements popup', 'Keybinding dialog', 'Audio slider', 'Tutorial arrows', 'Repair bay'];
+  type K = keyof typeof WORDS;
+  let n = 0;
+  const subject = () => SUBJECTS[n++];
+  /** approved, or held because of its kind; anything else is told as it is. */
+  const state = (id?: string) => {
+    const w = work().find((x) => x.id === id);
+    if (w?.approval?.state === 'approved') return 'approved';
+    return w?.log?.some((l) => /start by themselves|no kind starts by itself/.test(l)) ? 'held by kind' : `${w?.approval?.state}: ${w?.log?.at(-1)}`;
+  };
+  const routes: Record<string, (k: K) => string | undefined> = {
+    branch: (k) => {
+      const about = subject();
+      const title = `${about}: ${WORDS[k]}`;
+      const branch = `ffbox/${about.toLowerCase().replace(/ /g, '-')}`;
+      intake.onConversation(conv({ id: `77${n}`, opener: 'player', title, branch }));
+      return state(work().find((x) => x.source?.branch === branch)?.id);
+    },
+    request: (k) => {
+      const title = subject();
+      return state(intake.onRequest({ type: 'request', ref: `k${n}`, kind: 'dev', title, brief: `${title}. ${WORDS[k]}`, opener: 'player', conversation: `k-${n}` })?.workId);
+    },
+    escalation: (k) => {
+      const title = subject();
+      const threadId = `15548889280988${String(n).padStart(5, '0')}`;
+      return state((intake.onEscalation({ ...ESCALATION, ref: `conv-${700 + n}-turn-1`, conversation: String(700 + n), kind: 'bug', title, report: `${title}. ${WORDS[k]}`, threadId, url: `https://discord.com/channels/530867164866150410/${threadId}` }) as { workId?: string }).workId);
+    },
+  };
+  const all = (k: K) => Object.entries(routes).map(([name, file]) => `${name} ${file(k)}`);
+  const each = (s: string) => Object.keys(routes).map((r) => `${r} ${s}`);
+
+  // The old shape, no kinds: the three start, an ordinary bug waits.
+  for (const k of ['crash', 'hang', 'desync'] as const) assert.deepEqual(all(k), each('approved'), k);
+  assert.deepEqual(all('bug'), each('held by kind'));
+
+  // Narrowed: the kinds left out wait on every route, the crash and desync policies' own included.
+  cfg.intake!.ffbox!.autoApprove = { enabled: true, maxPerDay: 50, kinds: ['desync'] };
+  assert.deepEqual(all('desync'), each('approved'));
+  for (const k of ['crash', 'hang', 'bug'] as const) assert.deepEqual(all(k), each('held by kind'), k);
+
+  // An uploaded report's diagnosis reads the same setting; its kind is the report's own.
+  const diagnosed = (d: Diagnosis) => state((intake.onDiagnosis(d) as { workId?: string }).workId);
+  assert.deepEqual([diagnosed(diag(41)), diagnosed(crashDiag(42)), diagnosed(crashDiag(43, {}, 'hang'))], ['approved', 'held by kind', 'held by kind']);
+  cfg.intake!.ffbox!.autoApprove = { enabled: true, maxPerDay: 50, kinds: [] };
+  assert.deepEqual([diagnosed(diag(44)), diagnosed(crashDiag(45))], ['held by kind', 'held by kind']);
+
+  // What an operator asked for is no player's report: it goes through whatever the kinds say.
+  const op = intake.onRequest({ type: 'request', ref: 'op-1', kind: 'dev', title: 'Tidy the logs', brief: 'Please.', opener: 'operator', requestedBy: LOTH })!;
+  const w = work().find((x) => x.id === op.workId)!;
+  assert.deepEqual([w.approval?.state, (w.approval?.by as Requester).userId], ['approved', 'lothsahn']);
+});
+
+test('w11586: maxPerDay still caps what autoApprove.kinds lets through', async (t) => {
+  const { intake, work } = setup(t, { ffbox: { enabled: true, requests: true, dailyCap: 20, crash: { enabled: false }, autoApprove: { enabled: true, maxPerDay: 1, kinds: ['crash'] } } });
+  const file = (ref: string, title: string, brief: string) => {
+    const r = intake.onRequest({ type: 'request', ref, kind: 'dev', title, brief, opener: 'player', conversation: `m-${ref}` })!;
+    return work().find((x) => x.id === r.workId)!.approval?.state;
+  };
+  assert.equal(file('m1', 'Docking', 'The game crashes to desktop every time I dock a freighter on 0.50.0.69.'), 'approved');
+  assert.equal(file('m2', 'Trading', 'The game crashes when I sell copper at a trading post on 0.50.0.69.'), 'pending');
+});
+
+test('escalations from Max: a crash by FF Factory\'s rules is auto-approved; caps skip', async (t) => {
   const { intake, work } = setup(t, { ffbox: { enabled: true, escalations: true, dailyCap: 2, autoApprove: { enabled: true, maxPerDay: 5 } } });
   const bug = (n: number, text = 'The game crashes to desktop every time I dock a freighter at the station.', title = `Crash when docking ${n}`) => ({
     ...ESCALATION,
@@ -849,7 +961,7 @@ test('escalations from Max: an obvious bug by FF Factory\'s rules may be auto-ap
   });
   const a = intake.onEscalation(bug(1));
   assert.deepEqual([a.status, (a as { triage: string }).triage], ['filed', 'obvious-bug']);
-  assert.equal(work()[0].approval?.by, 'auto', 'auto-approve applies to an obvious bug by the fixed rules');
+  assert.equal(work()[0].approval?.by, 'auto', 'a crash by the fixed rules');
   const vague = intake.onEscalation(bug(2, 'mining feels slow', 'Mining 2'));
   assert.deepEqual([vague.status, (vague as { triage: string }).triage], ['filed', 'needs-human'], "Max calling it obvious does not make it so");
   assert.equal(work()[1].approval?.state, 'pending');
@@ -997,11 +1109,12 @@ test('intake diagnoses: off by switch, idempotent by ref, filed per category wit
   // A desync whose root cause was found, no PR: the policy too (the worker writes the class 2 fix).
   const found = intake.onDiagnosis(diag(2));
   assert.equal(work().find((x) => x.id === (found as { workId: string }).workId)!.triage?.class, 'ffbox-desync');
-  // No PR, root cause not found: an investigation item by the w299 triage, held while auto-approve is off.
-  const inv = intake.onDiagnosis(diag(3, { rootCause: 'not_found', verdict: 'NEEDS-INFO' }));
-  assert.equal(inv.status, 'held');
+  // No PR, root cause not found: investigated under the desync policy's own cap, whatever ffbox.autoApprove says (w11574).
+  const inv = intake.onDiagnosis(diag(3, { title: 'Desync powerGrid at heartbeat 910', rootCause: 'not_found', verdict: 'NEEDS-INFO' }));
+  assert.equal(inv.status, 'filed');
   const iw = work().find((x) => x.id === (inv as { workId: string }).workId)!;
-  assert.deepEqual([iw.triage?.class, iw.approval?.state, iw.source?.rootCause], ['obvious-bug', 'pending', 'not_found']);
+  assert.deepEqual([iw.triage?.class, iw.approval?.state, iw.source?.rootCause], ['ffbox-desync', 'approved', 'not_found']);
+  assert.match(iw.triage!.reason, /root cause not found: investigate it/);
   // A crash with a PR is not a desync PR: the w299 triage.
   const crash = '20261004T090009Z-crash-abc009';
   const c = intake.onDiagnosis(diag(9, { pr: { branch: 'ffbox/crash-9', number: 1009 } }, { kind: 'crash', lead: crash, reportIds: [crash], group: undefined, signature: undefined, divergedSurfaces: undefined, heartbeat: undefined, role: undefined, paired: undefined, correlationId: undefined }));
@@ -1069,7 +1182,7 @@ test('intake diagnoses: the FFBox daily cap and the intake cap skip, with why', 
 
 type Pushed = [string, BoardAnswer];
 /** The intake's injectable deps, for the board pushes, the PR look-up and the merged PRs. */
-const depsOf = (intake: IntakeManager) => (intake as unknown as { d: { pushBoard?: (ref: string, a: BoardAnswer) => boolean; prInfo?: (n: number) => Promise<unknown>; mergedPrs?: () => Promise<unknown> } }).d;
+const depsOf = (intake: IntakeManager) => (intake as unknown as { d: { pushBoard?: (ref: string, a: BoardAnswer) => boolean; prInfo?: (n: number, repo?: string) => Promise<unknown>; mergedPrs?: (repo?: string) => Promise<unknown>; git?: (args: string[]) => Promise<{ code: number; stdout: string }> } }).d;
 const pushTo = (intake: IntakeManager, into: Pushed[]) => {
   depsOf(intake).pushBoard = (ref, a) => {
     into.push([ref, a]);
@@ -2128,4 +2241,244 @@ test('w4810: an open request the intake sees a desync, crash or hang report of a
   first.priority = 'normal';
   intake.onDiagnosis(crashDiag(51, { ref: 'intake-1251-turn-2' }));
   assert.equal(o.requireWork(first.id).priority, 'urgent');
+});
+
+// ---------------------------------------------------------------- reports FFBox hands over undiagnosed (w10217)
+
+type HandoffReport = Partial<Handoff['report']>;
+const REPORTS_ON = { ffbox: { enabled: true, escalations: true } } as const;
+/** A hand-off of one report; `n` makes its id, `report` patches the facts. */
+const hand = (n: number, game: Handoff['game'], kind: Handoff['report']['kind'], report: HandoffReport = {}, o: Partial<Handoff> = {}): Handoff => {
+  const lead = `20261220T0900${String(n).padStart(2, '0')}Z-${kind}-${(0xabc000 + n).toString(16)}`;
+  const body = {
+    v: 1,
+    source: 'report',
+    ref: `report-${lead}`,
+    game,
+    ...o,
+    report: { kind, lead, reportIds: [lead], count: 1, gameVersion: game === 'ff' ? '0.50.0.100' : '0.1.0', platform: game === 'ff' ? 'WindowsPlayer' : 'windows-x86_64', receivedAt: '2026-12-20T09:00:00Z', ...report },
+  };
+  const parsed = parseEscalation(body);
+  assert.ok('handoff' in parsed, JSON.stringify(parsed));
+  return (parsed as { handoff: Handoff }).handoff;
+};
+const idOf = (a: unknown) => (a as { workId: string }).workId;
+
+for (const [game, name, repo] of [['ff', 'FF1', 'Final-Factory/FinalFactory'], ['ffu', 'FFU', 'Final-Factory/ffu']] as const)
+  for (const kind of ['crash', 'hang', 'desync'] as const)
+    test(`handed-over reports: a new ${name} ${kind} is filed approved and urgent, naming its game and repo`, (t) => {
+      const { intake, work } = setup(t, REPORTS_ON);
+      const h = hand(1, game, kind, kind === 'desync' ? { session: 'ab'.repeat(8) } : { fault: 'mod.dll+0x10' });
+      const a = intake.onHandoff(h);
+      assert.equal(a.status, 'filed');
+      const w = work().find((x) => x.id === idOf(a))!;
+      assert.equal(w.approval?.state, 'approved', 'it waits for no person');
+      assert.equal(w.triage?.class, kind === 'desync' ? 'ffbox-desync' : 'ffbox-crash');
+      assert.equal(w.source?.game, game);
+      assert.match(w.title, new RegExp(`^${name} ${kind} `));
+      assert.ok(w.brief.includes(repo));
+      assert.equal(w.brief.includes('game "ffu"'), game === 'ffu', 'how to fetch the files');
+      const rules = workerRules(w, 'x');
+      assert.equal(/Unity editor, no master, no pre-1\.0/.test(rules), game === 'ffu');
+      assert.equal(/port the fix to pre-1\.0/.test(rules), game === 'ff');
+      assert.deepEqual(intake.onHandoff(h), a, 'a resend of the ref: the same answer');
+      assert.equal(work().length, 1);
+    });
+
+test('handed-over reports: off by switch; a report of no known game is refused, never taken for FF1', (t) => {
+  assert.deepEqual(setup(t).intake.onHandoff(hand(1, 'ff', 'crash')), { status: 'off' });
+  assert.deepEqual(setup(t, { ffbox: { ...REPORTS_ON.ffbox, reports: { enabled: false } } }).intake.onHandoff(hand(1, 'ff', 'crash')), { status: 'off' });
+  const { game: _, ...none } = hand(1, 'ff', 'crash');
+  assert.match((parseEscalation(none) as { error: string }).error, /game/);
+  assert.match((parseEscalation({ ...none, game: 'unknown' }) as { error: string }).error, /game/);
+});
+
+test('handed-over reports: the same fault or play session joins the open request, never the other game\'s', (t) => {
+  const { intake, work } = setup(t, REPORTS_ON);
+  const fault = 'ffu_sim::belts::step';
+  const first = idOf(intake.onHandoff(hand(1, 'ffu', 'crash', { fault })));
+  assert.deepEqual(intake.onHandoff(hand(2, 'ffu', 'crash', { fault })), { status: 'in_flight', workId: first });
+  assert.ok(work()[0].keys.includes(`report:${hand(2, 'ffu', 'crash').report.lead}`));
+  assert.match(work()[0].log.join('\n'), /FFBox handed over 20261220T090002Z-crash-\w+ .*the same fault, ffu_sim::belts::step/);
+  assert.notEqual(idOf(intake.onHandoff(hand(3, 'ff', 'crash', { fault }))), first, 'FF1 with the same words is another cause');
+  assert.notEqual(idOf(intake.onHandoff(hand(4, 'ffu', 'hang', { fault }))), first, 'so is a hang there');
+  const session = 'cd'.repeat(8);
+  const host = idOf(intake.onHandoff(hand(5, 'ffu', 'desync', { session, role: 'host' })));
+  assert.deepEqual(intake.onHandoff(hand(6, 'ffu', 'desync', { session, role: 'client' })), { status: 'in_flight', workId: host });
+  assert.equal(work().length, 4);
+});
+
+test('handed-over reports: a cause fixed after the build is linked; one the build had the fix for is filed as a regression', (t) => {
+  const { intake, work, store } = setup(t, REPORTS_ON);
+  const land = (id: string, delivery: WorkItem['delivery']) => {
+    const w = work().find((x) => x.id === id)!;
+    Object.assign(w, { status: 'done', outcome: 'fixed', delivery });
+    store.putWork(w);
+  };
+  const ff = { fault: 'GameAssembly.dll+0x1f' };
+  const a = idOf(intake.onHandoff(hand(1, 'ff', 'crash', ff)));
+  land(a, { fixCommit: 'abc1234def', releasedIn: '0.50.0.120' });
+  assert.deepEqual(intake.onHandoff(hand(2, 'ff', 'crash', ff)), { status: 'done', workId: a, version: '0.50.0.120' });
+  const back = intake.onHandoff(hand(3, 'ff', 'crash', { ...ff, gameVersion: '0.50.0.130' }));
+  assert.equal(back.status, 'filed');
+  assert.match(work().find((x) => x.id === idOf(back))!.brief, new RegExp(`A REGRESSION, or another cause: ${a} fixed this`));
+
+  // FFU's versions do not order its builds: the build's commit time decides.
+  const ffu = { fault: 'ffu_sim::x' };
+  const b = idOf(intake.onHandoff(hand(4, 'ffu', 'hang', ffu)));
+  land(b, { fixCommit: 'abc1234def', fixAt: '2026-12-20T00:00:00Z' });
+  assert.equal(intake.onHandoff(hand(5, 'ffu', 'hang', { ...ffu, commitAt: '2026-12-19T00:00:00Z' })).status, 'done');
+  const again = intake.onHandoff(hand(6, 'ffu', 'hang', { ...ffu, commitAt: '2026-12-21T00:00:00Z' }));
+  assert.equal(again.status, 'filed');
+  assert.match(work().find((x) => x.id === idOf(again))!.brief, /A REGRESSION/);
+});
+
+test('w11159: an old FFU crash a newer build sends is linked to its fix by the crash time; a real regression still files', (t) => {
+  const { intake, work, store } = setup(t, REPORTS_ON);
+  const ffu = { fault: 'ffu_sim::pipe::write' };
+  const id = idOf(intake.onHandoff(hand(1, 'ffu', 'crash', ffu)));
+  const w = work().find((x) => x.id === id)!;
+  Object.assign(w, { status: 'done', outcome: 'fixed', delivery: { fixCommit: 'abc1234def', fixAt: '2026-12-20T00:00:00Z' } });
+  store.putWork(w);
+  const at = (n: number, r: object) => intake.onHandoff(hand(n, 'ffu', 'crash', { ...ffu, receivedAt: '2026-12-22T00:00:00Z', ...r }));
+  const brief = (a: ReturnType<typeof at>) => work().find((x) => x.id === idOf(a))!.brief;
+  const close = (a: ReturnType<typeof at>) => store.putWork(Object.assign(work().find((x) => x.id === idOf(a))!, { status: 'done', outcome: 'not a bug' }));
+
+  // 1. The crash is older than the fix, its build's commit unknown: linked, nothing filed.
+  assert.deepEqual(at(2, { crashedAt: '2026-12-10T00:00:00Z' }), { status: 'done', workId: id, version: null });
+  assert.equal(work().length, 1);
+  // 2. The crashed build's own commit is newer than the fix: a regression, whatever the crash time says.
+  const back = at(3, { commit: 'fedcba987', commitAt: '2026-12-21T00:00:00Z', crashedAt: '2026-12-10T00:00:00Z' });
+  assert.equal(back.status, 'filed');
+  assert.match(brief(back), new RegExp(`A REGRESSION, or another cause: ${id} fixed this`));
+  close(back);
+  // A crash after the fix in an unknown build files, and is not called a regression.
+  const after = at(4, { crashedAt: '2026-12-21T00:00:00Z' });
+  assert.equal(after.status, 'filed');
+  assert.match(brief(after), /crashed 2026-12-21T00:00:00Z by the player's clock/);
+  assert.match(brief(after), new RegExp(`Seen before in ${id} .*may or may not have`));
+  assert.doesNotMatch(brief(after), new RegExp(`A REGRESSION, or another cause: ${id}`));
+  close(after);
+  // 3. A build that names its commit, or an FFBox that sends no crash time, is judged as before.
+  assert.equal(at(5, { commit: 'fedcba987', commitAt: '2026-12-19T00:00:00Z' }).status, 'done');
+  assert.equal(at(6, {}).status, 'filed');
+});
+
+test('w11159: the crash time is an ISO time on an FFU crash or hang only, and one after the arrival counts for nothing', () => {
+  const error = (game: Handoff['game'], kind: Handoff['report']['kind'], crashedAt: string) => {
+    const h = hand(1, game, kind);
+    return (parseEscalation({ ...h, report: { ...h.report, crashedAt } }) as { error?: string }).error;
+  };
+  const crashedAt = '2026-12-10T00:00:00Z';
+  assert.equal(error('ffu', 'crash', crashedAt), undefined);
+  assert.equal(error('ffu', 'hang', crashedAt), undefined);
+  assert.match(error('ffu', 'desync', crashedAt)!, /crashedAt/);
+  assert.match(error('ff', 'crash', crashedAt)!, /crashedAt/);
+  assert.match(error('ffu', 'crash', '1765324800000')!, /crashedAt/);
+  const covers = (crashedAt: string) => handoffFixCovers(hand(1, 'ffu', 'crash', { crashedAt, receivedAt: '2026-12-19T00:00:00Z' }), { fixAt: '2026-12-20T00:00:00Z' });
+  assert.equal(covers('2027-01-10T00:00:00Z'), 'covers', 'judged by the arrival, as without it');
+});
+
+test('handed-over reports: a planted one says what would happen and changes nothing', (t) => {
+  const { intake, work } = setup(t, REPORTS_ON);
+  const fault = 'ffu_app::plant';
+  const test1 = hand(1, 'ffu', 'crash', { fault }, { test: true });
+  assert.deepEqual(intake.onHandoff(test1), { status: 'test', would: 'filed', why: 'no request has it yet' });
+  assert.equal(work().length, 0);
+  const real = idOf(intake.onHandoff(hand(2, 'ffu', 'crash', { fault })));
+  const keys = [...work()[0].keys];
+  assert.partialDeepStrictEqual(intake.onHandoff(test1), { status: 'test', would: 'in_flight', workId: real });
+  assert.deepEqual(work()[0].keys, keys, 'and it joins nothing');
+});
+
+test('handed-over reports: each game has its own daily cap; what it holds back is taken when offered again', (t) => {
+  const { intake, work, cfg } = setup(t, { ffbox: { ...REPORTS_ON.ffbox, reports: { maxPerDay: 2 } } });
+  const status = (n: number, game: Handoff['game']) => intake.onHandoff(hand(n, game, 'crash', { fault: `f${n}` })).status;
+  assert.deepEqual([status(1, 'ffu'), status(2, 'ffu'), status(3, 'ffu')], ['filed', 'filed', 'capped']);
+  assert.deepEqual([status(4, 'ff'), status(5, 'ff'), status(6, 'ff')], ['filed', 'filed', 'capped'], 'one game\'s burst leaves the other its own');
+  assert.equal(intake.onHandoff(hand(7, 'ffu', 'crash', { fault: 'f1' })).status, 'in_flight', 'a repeat joins over the cap');
+  cfg.intake!.ffbox!.reports!.maxPerDay = 3;
+  assert.equal(status(3, 'ffu'), 'filed');
+  assert.equal(work().length, 5);
+});
+
+test('w10228: FFU report fixed by FIX-LANDED learns PR from Final-Factory/ffu, sends report_fixed, and skips FF1 release check', async (t) => {
+  const ffuSha = 'aabbccddeeff0011223344556677889900aabbcc';
+  const reposQueried: (string | undefined)[] = [];
+  const pushed: ReportPush[] = [];
+  let gitCalled = false;
+  const { intake, work, store } = setup(t, REPORTS_ON);
+  const deps = depsOf(intake);
+  deps.mergedPrs = async (repo) => {
+    reposQueried.push(repo);
+    if (repo === 'Final-Factory/ffu') return [{ sha: ffuSha, at: '2026-12-20T05:00:00Z', number: 120, head: 'fix/ffu-crash', text: 'Fix FFU crash' }];
+    return [{ sha: '1111111111111111111111111111111111111111', at: '2026-12-20T05:00:00Z', number: 120, head: 'fix/ff1-other', text: 'FF1 unrelated' }];
+  };
+  deps.git = async () => {
+    gitCalled = true;
+    return { code: 0, stdout: '' };
+  };
+  reportPushesTo(intake, pushed);
+  const h = hand(1, 'ffu', 'crash', { fault: 'ffu_sim::belts::crash' });
+  const id = idOf(intake.onHandoff(h));
+  const w = work().find((x) => x.id === id)!;
+  Object.assign(w, { status: 'done', outcome: 'FIX-LANDED aabbccddeeff', delivery: { fixCommit: 'aabbccddeeff', fixAt: '2026-12-20T05:00:00Z' } });
+  store.putWork(w);
+
+  assert.deepEqual(await intake.resolveFixes(), [id]);
+  assert.deepEqual(reposQueried, ['Final-Factory/ffu'], 'only Final-Factory/ffu is queried, never FF1');
+  assert.equal(gitCalled, false, 'FFU never touches the FF1 game repo for release bumps');
+  const updated = work().find((x) => x.id === id)!;
+  assert.equal(updated.delivery?.fixPr, 120);
+  assert.equal(updated.delivery?.fixBranch, 'fix/ffu-crash');
+  assert.equal(updated.delivery?.releasedIn, undefined);
+
+  assert.equal(intake.pushReportFixes(), 1);
+  assert.deepEqual(pushed, [
+    { reportId: h.report.lead, workId: id, pr: 120, version: 'merged in ffu main at aabbccddeeff', mergedIn: 'main@aabbccddeeff' },
+  ]);
+});
+
+test('w10228: FFU report closed "already fixed by PR #N" learns commit/time from Final-Factory/ffu, links older builds, and never looks up FF1 PR #N', async (t) => {
+  const ffuSha = 'fedcba9876543210fedcba9876543210fedcba98';
+  const ff1Sha = '0000000000000000000000000000000000000042';
+  const prLookups: { n: number; repo: string | undefined }[] = [];
+  const pushed: ReportPush[] = [];
+  const { intake, work, store } = setup(t, REPORTS_ON);
+  const deps = depsOf(intake);
+  deps.prInfo = async (n, repo) => {
+    prLookups.push({ n, repo });
+    if (repo === 'Final-Factory/ffu' && n === 42) return { sha: ffuSha, at: '2026-12-20T04:00:00Z', number: 42, head: 'fix/ffu-42', text: 'FFU PR 42' };
+    if (!repo && n === 42) return { sha: ff1Sha, at: '2026-12-01T00:00:00Z', number: 42, head: 'fix/ff1-42', text: 'FF1 PR 42' };
+    return undefined;
+  };
+  reportPushesTo(intake, pushed);
+  const fault = 'ffu_sim::already::fixed';
+  const h1 = hand(1, 'ffu', 'crash', { fault, commitAt: '2026-12-19T00:00:00Z' });
+  const id = idOf(intake.onHandoff(h1));
+  const w = work().find((x) => x.id === id)!;
+  Object.assign(w, { status: 'done', outcome: 'RESOLVED: already fixed by PR #42' });
+  store.putWork(w);
+
+  assert.deepEqual(await intake.resolveFixes(), [id]);
+  assert.deepEqual(prLookups, [{ n: 42, repo: 'Final-Factory/ffu' }], 'PR #42 is looked up only in Final-Factory/ffu, never FF1');
+  const updated = work().find((x) => x.id === id)!;
+  assert.equal(updated.delivery?.fixCommit, ffuSha, 'uses FFU commit, never FF1 PR #42 commit');
+  assert.equal(updated.delivery?.fixPr, 42);
+  assert.equal(updated.delivery?.fixAt, '2026-12-20T04:00:00Z');
+
+  assert.equal(intake.pushReportFixes(), 1);
+  assert.deepEqual(pushed, [
+    { reportId: h1.report.lead, workId: id, pr: 42, version: 'merged in ffu main at fedcba987654', mergedIn: `main@${ffuSha}` },
+  ]);
+
+  // A subsequent report from an older build (before PR #42's merge time) is linked as done instead of re-filed.
+  const older = intake.onHandoff(hand(2, 'ffu', 'crash', { fault, commitAt: '2026-12-19T12:00:00Z' }));
+  assert.deepEqual(older, { status: 'done', workId: id, version: null });
+  assert.equal(work().length, 1);
+
+  // A report from a newer build (after PR #42's merge time) is filed as a regression.
+  const newer = intake.onHandoff(hand(3, 'ffu', 'crash', { fault, commitAt: '2026-12-21T00:00:00Z' }));
+  assert.equal(newer.status, 'filed');
+  assert.equal(work().length, 2);
 });

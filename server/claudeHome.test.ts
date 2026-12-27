@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { agentClaudeEnv, carrySettings, claudeDirs, claudeJsonFiles, claudeLoginFiles, ensureSlotHome, fencedLoginFiles, LEGACY_VAR, legacyProjectsDirs, loginClaudeEnv, MEDIUM_VAR, mediumPluginClaudeEnv, moveClaudeHome, pluginClaudeEnv, pluginsReady, SLOT_HOME_VAR, slotClaudeDir, slotHomeMode, slotHomeReady, slotHomesIn, slotProjectsLinked, startSlotHomes, WORKER_VAR, withoutLoginPaths } from './claudeHome.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
+import { pluginEnv } from './pluginPaths.ts';
 import { cliTranscriptPath } from './cliTranscript.ts';
 import { resolveUnityMcpServer } from '../machine/unityMcp.ts';
 import { tmpDir } from './testTmp.ts';
@@ -533,4 +534,63 @@ test('slotHomeReady is false for a slot home that is a link, however ready what 
   fs.symlinkSync(path.join(w.dir, 'projects'), path.join(dir, 'projects'), LINK);
   installPluginsAt(dir);
   assert.equal(slotHomeReady(dir, w.dir), true, 'the same content in a folder of its own is ready');
+});
+
+test('w9576: an Antigravity worker (FF_AGY_BUNDLE, no Claude token) keeps the managed Claude home and resolves FF_SKILLS from it instead of a stale ~/.claude', () => {
+  const w = world();
+  const env: Record<string, string | undefined> = { PATH: '/bin' };
+  moveClaudeHome(env, w.root, w.home);
+  const medium = path.join(w.root, 'claude-medium');
+  const installVer = (dir: string, ver: string) => {
+    const plugin = path.join(dir, 'plugins', 'cache', 'final-factory-agents', 'ff-agents', ver);
+    fs.mkdirSync(path.join(plugin, 'skills'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({ plugins: { 'ff-agents@final-factory-agents': [{ scope: 'user', installPath: plugin, version: ver }] } }),
+    );
+    return plugin;
+  };
+  const stale = installVer(w.legacy, '1.37.2');
+  const managed = installVer(w.dir, '1.37.195');
+  const managedMedium = installVer(medium, '1.37.195');
+  const agy = { FF_AGY_BUNDLE: '{"v":1,"files":{}}' };
+
+  // agentClaudeEnv keeps <root>/claude for sandbox workers and <root>/claude-medium for Medium agents
+  const workerBase = agentClaudeEnv(env, agy);
+  assert.equal(workerBase.CLAUDE_CONFIG_DIR, w.dir);
+  assert.deepEqual(pluginEnv({ env: workerBase, home: w.home, root: w.root }), {
+    FF_AGENTS_PLUGIN: managed,
+    FF_SKILLS: path.join(managed, 'skills'),
+  });
+  assert.notEqual(pluginEnv({ env: workerBase, home: w.home, root: w.root }).FF_AGENTS_PLUGIN, stale);
+
+  const mediumBase = agentClaudeEnv(env, agy, undefined, true);
+  assert.equal(mediumBase.CLAUDE_CONFIG_DIR, medium);
+  assert.deepEqual(pluginEnv({ env: mediumBase, home: w.home, root: w.root, medium: true }), {
+    FF_AGENTS_PLUGIN: managedMedium,
+    FF_SKILLS: path.join(managedMedium, 'skills'),
+  });
+
+  // buildOptions end-to-end: sandboxed and Medium Antigravity launches both resolve FF_SKILLS from the managed folder
+  const baseSpec = {
+    cwd: w.base,
+    settingSources: ['user'],
+    append: '',
+    strictMcp: true,
+    env: agy,
+    guard: { id: 'agent1', ownPath: w.base, protectedPaths: [], workerRoot: w.root },
+  } as unknown as LaunchSpec;
+  const sandboxOpts = buildOptions({ ...baseSpec, sandbox: 'agent1' }, {}, env as NodeJS.ProcessEnv);
+  assert.equal(sandboxOpts.env?.CLAUDE_CONFIG_DIR, w.dir);
+  assert.equal(sandboxOpts.env?.FF_AGENTS_PLUGIN, managed);
+  assert.equal(sandboxOpts.env?.FF_SKILLS, path.join(managed, 'skills'));
+
+  const mediumOpts = buildOptions(baseSpec, {}, env as NodeJS.ProcessEnv);
+  assert.equal(mediumOpts.env?.CLAUDE_CONFIG_DIR, medium);
+  assert.equal(mediumOpts.env?.FF_AGENTS_PLUGIN, managedMedium);
+  assert.equal(mediumOpts.env?.FF_SKILLS, path.join(managedMedium, 'skills'));
+
+  // Claude credential isolation stays intact: a launch with neither a Claude token nor FF_AGY_BUNDLE keeps legacy ~/.claude
+  assert.equal(agentClaudeEnv(env, {}).CLAUDE_CONFIG_DIR, undefined);
+  assert.equal(agentClaudeEnv(env, {}, undefined, true).CLAUDE_CONFIG_DIR, undefined);
 });

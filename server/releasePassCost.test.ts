@@ -200,7 +200,7 @@ test('w2026: connects after a start unzip one compressed transcript at a time, b
   assert.equal(tailReads, 0);
 });
 
-test('w2026: a daemon with thousands of sessions is welcomed after its last seqs are looked up a slice per loop turn', async (t) => {
+test('w2026: a daemon with thousands of sessions is welcomed after its last seqs are read off the main thread, a few at a time', async (t) => {
   const dir = tmpDir('attach-slices-', t);
   const cfg = { dataDir: dir, port: 0, limits: { maxSessions: 30, maxUnity: 2, maxSandboxes: 4, minFreeGB: 0, minFreeRamGB: 0 }, orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: false }, worker: { permissionMode: 'bypassPermissions', effort: 'low' }, unity: {} } as unknown as Config;
   const store = new Store(dir);
@@ -216,31 +216,52 @@ test('w2026: a daemon with thousands of sessions is welcomed after its last seqs
   const machines = new MachineManager(cfg, fresh, new SessionManager(cfg, fresh));
   const sent: { type: string; sessions?: { id: string; lastSeq: number }[] }[] = [];
   const ws = { on: () => undefined, send: (s: string) => void sent.push(JSON.parse(s)), close: () => undefined, readyState: 1 };
-  const orig = fresh.lastSeqNow.bind(fresh);
+  const orig = fresh.lastSeqAsync.bind(fresh);
   let calls = 0;
   let most = 0;
-  let turn = 0;
+  let inFlight = 0;
   const tick = setInterval(() => undefined, 1);
-  fresh.lastSeqNow = (sid: string) => {
+  fresh.lastSeqAsync = async (sid: string) => {
     calls++;
-    turn++;
-    most = Math.max(most, turn);
-    return orig(sid);
+    most = Math.max(most, ++inFlight);
+    return orig(sid).finally(() => inFlight--);
   };
+  // w11167: nothing of it on the main thread
+  const { openSync, existsSync } = fs;
+  const onLoop: string[] = [];
+  const watch = (p: unknown) => void (String(p).includes('.jsonl') && onLoop.push(String(p)));
+  (fs as { openSync: unknown }).openSync = (...a: Parameters<typeof openSync>) => (watch(a[0]), openSync(...a));
+  (fs as { existsSync: unknown }).existsSync = (p: fs.PathLike) => (watch(p), existsSync(p));
   try {
     machines.attach('pc', ws as never);
-    // w3855: a slice also stops at ATTACH_SLICE_MS, so a slow machine may look up fewer than 200 here
-    assert.ok(calls > 0 && calls <= 200, `one slice in the connect itself: ${calls}`);
     assert.equal(sent.length, 0);
-    for (let i = 0; i < 50 && !sent.some((m) => m.type === 'welcome'); i++) {
-      turn = 0;
-      await new Promise((r) => setImmediate(r));
-    }
+    for (let i = 0; i < 3000 && !sent.some((m) => m.type === 'welcome'); i++) await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(onLoop, []);
+    assert.equal(calls, 1000);
     const welcome = sent.find((m) => m.type === 'welcome');
     assert.equal(welcome?.sessions?.length, 1000);
     assert.ok(welcome!.sessions!.every((s) => s.lastSeq === 1));
-    assert.ok(most <= 200, `at most a slice a loop turn (saw ${most})`);
+    assert.ok(most <= 8, `at most 8 at a time (saw ${most})`);
   } finally {
+    Object.assign(fs, { openSync, existsSync });
     clearInterval(tick);
   }
+});
+
+test('w11167: lastSeqAsync reads the end of a transcript as lastSeq does: short, long, none, and one appended to meanwhile', async () => {
+  const dir = tmpDir('lastseq-');
+  const s = new Store(dir);
+  const tr = path.join(dir, 'transcripts');
+  fs.mkdirSync(tr, { recursive: true });
+  const row = (seq: number, pad = 0) => JSON.stringify({ seq, kind: 'text', text: 'x'.repeat(pad) }) + '\n';
+  fs.writeFileSync(path.join(tr, 'short.jsonl'), row(1) + row(2));
+  fs.writeFileSync(path.join(tr, 'long.jsonl'), Array.from({ length: 400 }, (_, i) => row(i + 1, 5000)).join(''));
+  fs.writeFileSync(path.join(tr, 'torn.jsonl'), row(1) + row(2) + '{"seq":3,"ki');
+  fs.writeFileSync(path.join(tr, 'empty.jsonl'), '');
+  const ids = ['short', 'long', 'torn', 'empty', 'none'];
+  const got = await Promise.all(ids.map((id) => s.lastSeqAsync(id)));
+  const sync = new Store(dir);
+  assert.deepEqual(got, ids.map((id) => sync.lastSeqNow(id)), 'the same answers');
+  assert.deepEqual(got.slice(0, 2), [2, 400]);
+  assert.equal(s.lastSeqKnown('long'), 400);
 });

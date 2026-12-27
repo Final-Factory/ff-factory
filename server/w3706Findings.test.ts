@@ -161,9 +161,9 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
     return s;
   };
   /** list_work as an orchestrator calls it (the dispatcher's belt; a person's sees the same entry). */
-  const listWork = async (id: string, who: SessionInfo = sessions.get(agents.dispatcherId)!.info) => {
+  const listWork = async (id: string, who: SessionInfo = sessions.get(agents.dispatcherId)!.info, full_log?: boolean) => {
     const tool = agents.orchestratorBelt(who).find((x) => x.name === 'list_work')!;
-    return (await tool.handler({ id })).content.map((c: { text: string }) => c.text).join('\n');
+    return (await tool.handler({ id, ...(full_log ? { full_log } : {}) })).content.map((c: { text: string }) => c.text).join('\n');
   };
   const updateWork = async (args: Record<string, unknown>) => {
     const tool = agents.orchestratorBelt(o.personalFor(LOTH).info).find((x) => x.name === 'update_work')!;
@@ -206,6 +206,31 @@ test('w3706: a request moved between workers keeps both workers\' findings; its 
   const read = readWork([...store.work.values()], 'c94b1f62', { id: 'w3639' }, new Map());
   assert.match(read, /\nFindings \/ outcome \(w3706/);
   for (const line of FIRST.split('\n').filter(Boolean)) assert.ok(read.includes(line), `read_work shows "${line}"`);
+});
+
+test("w10887: list_work id prints each worker's newest report whole and its older ones in a line; full_log and read_work print all", async (t) => {
+  const { store, request, worker, listWork } = setup(t);
+  const w = request('w1', { sessionIds: ['s2'] });
+  worker('s2');
+  const report = (n: string, status: string) => `Result ${n}: the belts tick faster.\nBody of ${n}: ${'z'.repeat(1_300)}\n${status}`;
+  recordFinding(w, 's1', report('A', 'w1: still open: waiting on Ben to pick the colour'));
+  recordFinding(w, 's1', report('B', 'w1: still open: the second half'));
+  recordFinding(w, 's2', report('C', 'w1: still open: tests'));
+  recordFinding(w, 's2', report('D', 'w1: still open: CI'));
+  recordFinding(w, 's2', 'PR is up.\nw1: still open: blocked on CI');
+  store.putWork(w);
+  const short = await listWork('w1');
+  for (const n of ['B', 'D']) assert.ok(short.includes(`Body of ${n}:`), `${n} is whole`);
+  assert.match(short, /\n {4}PR is up\.\n/, 'a short turn end is whole and does not hide the report before it');
+  for (const n of ['A', 'C']) assert.ok(!short.includes(`Body of ${n}:`), `${n} is in short`);
+  // How an older report opened, and what it left open, still show.
+  assert.match(short, / worker s1, in short: Result A: the belts tick faster\. … w1: still open: waiting on Ben to pick the colour\n/);
+  assert.match(short, /\(2 older reports in short; full_log: true prints them whole\)/);
+  const read = readWork([...store.work.values()], 's2', { id: 'w1' }, new Map());
+  for (const text of [await listWork('w1', undefined, true), read]) {
+    for (const n of ['A', 'B', 'C', 'D']) assert.ok(text.includes(`Body of ${n}:`), `${n} is whole`);
+    assert.ok(!text.includes('in short'));
+  }
 });
 
 test('w3706: a close by a person or by the ledger cleanup (a merged PR) gets an outcome generated from the last worker report', async (t) => {

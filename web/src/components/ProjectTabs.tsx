@@ -1,17 +1,21 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
-import type { ProjectTab } from '../api';
+import { Activity, Suspense, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { lazyPanel } from '../lazyPanel';
+import { api, type ProjectTab } from '../api';
+import type { CellStartView } from '../../../shared/types';
 import { BASE, PAGE_PATH, PROJECT } from '../base';
 import { logout, refreshTabs, switchProject, useProject, useStore } from '../store';
-import { NewProjectForm } from './Projects';
 import { DeviceRequests } from './DeviceRequests';
+import { NewProjectForm } from './Projects';
 import { NewVersionBanner } from '../App';
 import { Lightbox } from './Images';
 import { MasterView } from './MasterView';
 import { setAddingProject, setMasterOpen, setPortalSettingsOpen, useAddingProject, useMasterOpen, usePortalSettingsOpen } from '../master';
-import { PortalSettingsModal } from './Settings';
 import { Icon } from './ui';
 import { useRoute } from '../util';
 import { scopeOf } from '../ledgerScope';
+import { allWaiting } from '../../../shared/waiting';
+
+const PortalSettingsModal = lazyPanel(() => import('./Settings').then((m) => m.PortalSettingsModal));
 
 /**
  * w8913 (docs/multi-project.md §8, S2b): one tab per project this login can open, along the top of the page, the current
@@ -49,7 +53,8 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   const portalOnly = tabsCurrent === 'portal' && BASE === '';
   const allViews = hasAll && portal && BASE === '' && (portalOnly || scopeOf(route) === 'portal');
   const allLit = master || allViews;
-  const waitingAll = (tabs ?? []).reduce((n, t) => n + (t.waiting ?? 0), 0);
+  const portalWaiting = useStore((s) => s.portalWaiting);
+  const { n: waitingAll, title: waitingWhere } = allWaiting(tabs, portalWaiting);
   // w8937: on a phone the strip scrolls; the Settings button at its end scrolls the current tab out of view, so bring it
   // back whenever the current tab or the Portal settings sheet changes.
   const nav = useRef<HTMLElement>(null);
@@ -64,6 +69,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   // After an arrow's press the tab that slides under the still pointer is not lit as if picked (as TabRow): the strip
   // stays quiet till the pointer moves.
   const [quiet, setQuiet] = useState<{ x: number; y: number } | null>(null);
+  const tabsKey = (tabs ?? []).map((t) => `${t.id}:${t.down ? 1 : 0}:${t.waiting ?? 0}`).join('|');
   useEffect(() => {
     const el = nav.current;
     if (!el) return;
@@ -91,7 +97,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
       el.removeEventListener('scroll', measure);
       ro?.disconnect();
     };
-  }, [bar, tabs, admin, portal]);
+  }, [bar, tabsKey, admin, portal]);
   // A page that way, to a tab's edge: the first tab cut at the far end lands whole beside the arrow at the near one (and
   // the last cut at the start, beside the far one), so no name rests half under an arrow or the gear. The strip's own
   // start and end stop it sooner.
@@ -159,7 +165,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
             >
               <span className="project-tab-name">All projects</span>
               {waitingAll ? (
-                <span className="project-tab-badge" title={`${waitingAll} waiting on you`}>
+                <span className="project-tab-badge sum" title={waitingWhere} data-testid="project-tab-all-badge">
                   {waitingAll > 99 ? '99+' : waitingAll}
                 </span>
               ) : null}
@@ -210,7 +216,9 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
           </span>
         </nav>
       )}
-      {bar && portal && settingsOpen && <PortalSettingsModal onClose={() => setPortalSettingsOpen(false)} />}
+      <Suspense fallback={null}>
+        {bar && portal && settingsOpen && <PortalSettingsModal onClose={() => setPortalSettingsOpen(false)} />}
+      </Suspense>
       {bar && adding === 'bar' && (
         <div className="project-add-pop" role="dialog" aria-label="Add a project">
           <h3>New project</h3>
@@ -231,10 +239,10 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
       </div>
       <div className="tabs-body">
         {master && <MasterView />}
-        {/* The project's own page stays as it was under the view, so going back to it is instant. */}
-        <div className="tabs-project" style={master ? { display: 'none' } : undefined}>
-          {children}
-        </div>
+        {/* The project's own page stays mounted under the view, paused via Activity so going back to it is instant without burning timers/renders underneath. */}
+        <Activity mode={master ? 'hidden' : 'visible'}>
+          <div className="tabs-project">{children}</div>
+        </Activity>
       </div>
       {/* One full-size viewer for whichever is up, a project's page or the All projects view (w8938): inside the project's
           page it was hidden with that page, so a still clicked in All projects opened nothing. */}
@@ -319,6 +327,54 @@ export function inPage(e: MouseEvent<HTMLAnchorElement>, path: string) {
   switchProject(path);
 }
 
+/** w11544: an owner starts the project's stopped portal from its own page; the page opens by itself once it answers. */
+function StartProject() {
+  const [view, setView] = useState<CellStartView>();
+  const [error, setError] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let off = false;
+    const read = () =>
+      api.projectStart(PROJECT).then(
+        (v) => !off && setView(v),
+        () => {},
+      );
+    void read();
+    const t = setInterval(() => void read(), 5_000);
+    return () => {
+      off = true;
+      clearInterval(t);
+    };
+  }, []);
+  const start = async () => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      setView(await api.startProject(PROJECT));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const failed = error ?? view?.failed;
+  if (!view || (!view.canStart && !view.starting && !failed)) return null;
+  return (
+    <>
+      <div className="project-down-actions">
+        <button type="button" className="btn btn-primary" data-testid="project-down-start" disabled={busy || !view.canStart} onClick={() => void start()}>
+          {busy || view.starting ? 'Starting…' : 'Start'}
+        </button>
+      </div>
+      {!busy && !view.starting && failed && (
+        <p className="small project-down-text" role="alert" data-testid="project-down-failed">
+          It did not start: {failed}
+        </p>
+      )}
+    </>
+  );
+}
+
 /** w8913: a cell's page whose project does not answer. The socket keeps trying; the project's first state opens the page. */
 export function ProjectDown() {
   const name = useStore((s) => s.tabs?.find((t) => t.id === PROJECT)?.name) ?? PROJECT;
@@ -355,10 +411,13 @@ export function ProjectDown() {
         {!opening && (
           <p className="small dim project-down-text" data-testid="project-down-why">
             {fix
-              ? `It restarts by itself after a crash. If it stays down, restart it on the computer that runs it: Portal settings, under Projects, names that computer and says why it is down.`
-              : `The portal's admin can start it.`}
+              ? `It restarts by itself after a crash. If it stays down, Portal settings, under Projects, names the computer that runs it and says why it is down.`
+              : portal
+                ? 'It restarts by itself after a crash.'
+                : `The portal's admin can start it.`}
           </p>
         )}
+        {portal && !opening && <StartProject />}
         <div className="project-down-actions">
           {all && (
             <button type="button" className="btn btn-outline" data-testid="project-down-all" onClick={openAll}>

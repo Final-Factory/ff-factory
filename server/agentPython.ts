@@ -1,8 +1,9 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON } from './daemonPythonPin.ts';
 import { agentUvDir, LEFTOVER_MS, labelsProblem, pinnedUvReady, tree, type AgentUvGhDeps } from './agentUvGh.ts';
+import { execFileOffThread } from './spawnThread.ts';
+import type { KeptLookup } from '../machine/sharedCaches.ts';
 
 /**
  * The agents' python (w7004 step 6, docs/worker-install.md "The agent tools"): CPython DAEMON_PYTHON.version, the daemon's
@@ -28,6 +29,14 @@ export const agentPythonStamp = (root: string) => path.join(root, 'tools', 'pyth
 /** The files the Windows build must hold before it is used (its stamp covers every file). */
 const KEY_FILES = ['python.exe', 'pythonw.exe', 'python3.dll', `python${DAEMON_PYTHON.version.split('.').slice(0, 2).join('')}.dll`, path.join('Lib', 'EXTERNALLY-MANAGED')];
 
+/**
+ * w10265: `python3` in the Windows copy, python.exe's own bytes under that name (uv's build has only python.exe; run under
+ * either name its sys.executable is itself). Without it `python3` in an agent's shell was the Microsoft Store's, whose
+ * sys.executable is under the agent's own home folder, where no such file is: a script that started sys.executable got
+ * FileNotFoundError. A real .exe, not a shell or .cmd shim: Rust's Command and Python's subprocess find only an .exe.
+ */
+const PYTHON3 = 'python3.exe';
+
 type Stamp = { version: string; tree?: boolean; files: Record<string, string> };
 type Ran = { code: number | null; stdout: string; stderr: string };
 
@@ -50,7 +59,9 @@ function stamped(dir: string, stampFile: string, version: string): { ok: boolean
     if (st.version !== version) return { ok: false, why: `a stamp of python ${st.version}, not ${version} (${stampFile})` };
     if (st.tree !== true) return { ok: false, why: `a stamp of its key files only, from before the w7107 review (${stampFile})` };
     const now = tree(dir);
-    const want = st.files ?? {};
+    const want = { ...(st.files ?? {}) };
+    // w10265: a copy placed before python3.exe got it beside the stamp (addPython3): the stamped python.exe's bytes, nothing else.
+    if (want[PYTHON3] === undefined && want['python.exe'] !== undefined && now.files[PYTHON3] === want['python.exe']) want[PYTHON3] = want['python.exe'];
     const changed = [...new Set([...Object.keys(want), ...Object.keys(now.files)])].filter((k) => want[k] !== now.files[k]).sort();
     if (changed.length) return { ok: false, why: `files that are not the ones stamped in ${stampFile} (${changed.slice(0, 3).join(', ')}${changed.length > 3 ? ', ...' : ''})` };
     if (now.linked.length) return { ok: false, why: `a file with another hard link (${now.linked.slice(0, 3).join(', ')})` };
@@ -65,22 +76,30 @@ export const pinnedAgentPythonReady = (root: string, version: string = DAEMON_PY
 
 /**
  * The folder the daemon puts on agents' PATH for the agents' python: Windows `<root>\tools\python` when its stamp checks, Mac
- * and Linux `<appDir>/agent-python-<version>/bin` when bin/python3 is a file; else undefined, and `why` says why. Never throws.
+ * and Linux `<appDir>/agent-python-<version>/bin` when bin/python3 is a file; else the main install's own (`parentRoot`,
+ * `parentAppDir`: a project's daemon, w11595); else undefined, and `why` says why. Never throws.
  */
 export function pinnedAgentPython(
   root: string | undefined,
   appDir: string,
   platform: NodeJS.Platform = process.platform,
-  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+  d: { parentRoot?: string; parentAppDir?: string; ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
 ): string | undefined {
   const no = (why: string) => {
     d.why?.(why);
     return undefined;
   };
   if (platform === 'win32') {
-    if (!root) return no('no worker root');
-    const r = (d.ready ?? ((x: string) => pinnedAgentPythonReady(x)))(root);
-    return r.ok ? agentPythonDir(root) : no(r.why);
+    const roots = [root, d.parentRoot].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+    if (!roots.length) return no('no worker root');
+    const ready = d.ready ?? ((x: string) => pinnedAgentPythonReady(x));
+    let lastWhy = 'not found';
+    for (const rRoot of roots) {
+      const r = ready(rRoot);
+      if (r.ok) return agentPythonDir(rRoot);
+      lastWhy = r.why;
+    }
+    return no(lastWhy);
   }
   if (platform !== 'darwin' && platform !== 'linux') return no(`no agents' python for ${platform}`);
   const isFile = d.isFile ?? ((p: string) => {
@@ -90,8 +109,14 @@ export function pinnedAgentPython(
       return false;
     }
   });
-  const bin = path.join(appDir, AGENT_PYTHON_FOLDER, 'bin');
-  return isFile(path.join(bin, 'python3')) ? bin : no(`no file at ${path.join(bin, 'python3')}`);
+  let last = '';
+  for (const dir of [appDir, d.parentAppDir]) {
+    if (!dir) continue;
+    const bin = path.join(dir, AGENT_PYTHON_FOLDER, 'bin');
+    last = path.join(bin, 'python3');
+    if (isFile(last)) return bin;
+  }
+  return no(`no file at ${last}`);
 }
 
 /**
@@ -103,36 +128,42 @@ export function pinnedAgentPython(
 export function agentPythonLookup(
   find: (why: (w: string) => void) => string | undefined,
   d: { now?: () => number; log?: (line: string) => void; lateHit?: (dir: string) => void; recheckMs?: number } = {},
-): () => string | undefined {
+): KeptLookup<string> {
   const now = d.now ?? (() => performance.now());
   const recheckMs = d.recheckMs ?? 60_000;
   let memo: string | null | undefined;
   let missAt = 0;
-  return () => {
-    if (memo === undefined || (memo === null && now() - missAt >= recheckMs)) {
+  const due = () => memo === undefined || (memo === null && now() - missAt >= recheckMs);
+  const keep = (found: string | undefined, why: string) => {
+    if (!due()) return;
+    const before = memo;
+    memo = found ?? null;
+    missAt = now();
+    if (found) {
+      d.log?.(`python: agents run the pinned python ${DAEMON_PYTHON.version} in ${found} (w7004)`);
+      if (before === null) {
+        try {
+          d.lateHit?.(found);
+        } catch (e) {
+          d.log?.(`python: rewriting the python shim for the pinned python failed (${(e as Error).message}); the next start writes it`);
+        }
+      }
+    } else if (before === undefined) d.log?.(`python: the agents' pinned python is not placed here yet (${why}); keeping the python on PATH, looking again each minute it is asked for`);
+  };
+  const lookup = () => {
+    if (due()) {
       let why = 'not found';
       const found = find((w) => (why = w));
-      const before = memo;
-      memo = found ?? null;
-      missAt = now();
-      if (found) {
-        d.log?.(`python: agents run the pinned python ${DAEMON_PYTHON.version} in ${found} (w7004)`);
-        if (before === null) {
-          try {
-            d.lateHit?.(found);
-          } catch (e) {
-            d.log?.(`python: rewriting the python shim for the pinned python failed (${(e as Error).message}); the next start writes it`);
-          }
-        }
-      } else if (before === undefined) d.log?.(`python: the agents' pinned python is not placed here yet (${why}); keeping the python on PATH, looking again each minute it is asked for`);
+      keep(found, why);
     }
     return memo ?? undefined;
   };
+  return Object.assign(lookup, { due, keep });
 }
 
 function runUvDefault(uv: string, args: string[], env: NodeJS.ProcessEnv): Promise<Ran> {
   return new Promise((resolve) => {
-    execFile(uv, args, { encoding: 'utf8', timeout: 15 * 60_000, windowsHide: true, env, maxBuffer: 16 * 1024 * 1024 }, (e, stdout, stderr) => {
+    execFileOffThread(uv, args, { encoding: 'utf8', timeout: 15 * 60_000, windowsHide: true, env, maxBuffer: 16 * 1024 * 1024 }, (e, stdout, stderr) => {
       const code = e ? (typeof (e as { code?: unknown }).code === 'number' ? ((e as { code: number }).code) : 1) : 0;
       resolve({ code, stdout: stdout ?? '', stderr: stderr ? stderr : e ? e.message : '' });
     });
@@ -175,6 +206,20 @@ function tidyLeftovers(tools: string, dir: string, now: number, say: (line: stri
   }
 }
 
+/**
+ * w10265: gives the stamped copy at `dir` its python3.exe when it was placed before there was one. In place, so agents
+ * running that python neither stop it nor lose it: copied into this run's stage, then renamed in whole. Its stamp stays as it
+ * is (stamped() takes these bytes). Whether it added one; throws when it could not.
+ */
+function addPython3(dir: string, stage: string): boolean {
+  if (fs.existsSync(path.join(dir, PYTHON3))) return false;
+  fs.mkdirSync(stage, { recursive: true });
+  const part = path.join(stage, PYTHON3);
+  fs.copyFileSync(path.join(dir, 'python.exe'), part);
+  fs.renameSync(part, path.join(dir, PYTHON3));
+  return true;
+}
+
 export type AgentPythonResult = { dir: string; status: 'current' | 'installed' };
 
 /**
@@ -206,6 +251,12 @@ export async function ensureAgentPython(root: string, d: AgentPythonDeps): Promi
     tidyLeftovers(tools, dir, run, d.say);
     let st = stamped(dir, stampFile, version);
     if (st.ok) {
+      try {
+        if (addPython3(dir, stage)) d.say(`${label}: added ${PYTHON3} at ${dir} (w10265).`);
+      } catch (e) {
+        d.say(`WARNING: ${label}: could not add ${PYTHON3} at ${dir}: ${(e as Error).message}; the next update tries again.`);
+      }
+      remove(stage);
       const bad = await labelsProblem(dir, d);
       if (bad) st = { ok: false, why: bad };
     }
@@ -247,6 +298,7 @@ export async function ensureAgentPython(root: string, d: AgentPythonDeps): Promi
     // Its Lib compiled here, once: agents' imports then write no __pycache__ into the stamped tree (0.5 s, measured).
     const cc = await d.exec(path.join(unpacked, 'python.exe'), ['-I', '-m', 'compileall', '-q', '-j', '0', path.join(unpacked, 'Lib')], { timeoutMs: 10 * 60_000 });
     if (cc.code !== 0) throw new Error(`compileall of its Lib failed (${cc.code}): ${(cc.stderr || cc.stdout).trim().slice(-300)}`);
+    if (!fs.existsSync(path.join(unpacked, PYTHON3))) fs.copyFileSync(path.join(unpacked, 'python.exe'), path.join(unpacked, PYTHON3));
     const t = tree(unpacked);
     if (t.linked.length) throw new Error(`the build holds a file with another hard link (${t.linked.slice(0, 3).join(', ')})`);
     if (fs.existsSync(dir)) {

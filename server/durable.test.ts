@@ -260,3 +260,36 @@ test('w2044: changedNow writes at once in the background, past a long delay and 
   await s.idle();
   assert.equal(read(f).n, 2, 'a second one goes at once too, inside the interval');
 });
+
+test('w11167: savedNow answers once the state as it is now is on disk, a write under way or not', async (t) => {
+  const f = path.join(tmp(t), 'state.json');
+  let n = 1;
+  const s = new SnapshotFile(f, () => JSON.stringify({ n }), { delayMs: 60_000, intervalMs: 60_000, label: 'test' });
+  s.changed();
+  const first = s.savedNow();
+  assert.equal(fs.existsSync(f), false, 'not written on the main thread');
+  n = 2;
+  s.changed();
+  const second = s.savedNow();
+  assert.equal(await second, true);
+  assert.equal(read(f).n, 2, 'the later state, not only the write that was under way');
+  assert.equal(await first, true);
+  n = 3;
+  s.changed();
+  const third = s.savedNow();
+  s.flushSync();
+  assert.equal(await third, true, 'a flush (the shutdown) answers it too');
+  assert.equal(read(f).n, 3);
+});
+
+test('w11167: savedNow says when the state could not be saved', async (t) => {
+  const dir = tmp(t);
+  const f = path.join(dir, 'state.json');
+  fs.mkdirSync(path.join(f, 'in the way'), { recursive: true }); // a folder where the file goes
+  const s = new SnapshotFile(f, () => '{}', { delayMs: 0, intervalMs: 60_000, label: 'test' });
+  s.changed();
+  assert.equal(await s.savedNow(), false);
+  fs.rmSync(f, { recursive: true });
+  assert.equal(await s.savedNow(), true, 'and the next ask writes it');
+  assert.deepEqual(read(f), {});
+});

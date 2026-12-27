@@ -31,6 +31,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { REGISTRATION_FILES } from './runnerMove.ts';
 import { sameRoot, withEnv } from './runnerEnv.ts';
+import { winSetTaskRestartByNameScript } from './runnerListenerHeal.ts';
 import { isFfuRunner } from './runnerPlace.ts';
 import { runnerCensus } from './benchRunners.ts';
 import { trustedGh } from './evidenceGate.ts';
@@ -40,9 +41,11 @@ import { appTokenFor } from '../shared/githubAppRoute.ts';
 import { agentPythonDir, pinnedAgentPythonReady } from '../server/agentPython.ts';
 import { run as runAsync } from '../server/proc.ts';
 import { folderChainProblem, pickEnv, realFolderFs, runnerStageCheck, type Exec, type FolderFs } from './lowIntegrity.ts';
-import { csHelperAsync, type CscRun } from './csHelper.ts';
+import { csHelperAsync } from './csHelper.ts';
+import { cscOffThread } from './cscOffThread.ts';
 import { readRegularFile } from '../server/fsLink.ts';
 import { noCiRunnersWhy } from './noCiRunners.ts';
+import { ownGhEnv } from '../server/ownGh.ts';
 
 /** The installer, as ffu main has it at a pinned commit; the daemon runs it only when its SHA-256 matches. */
 export const ADOPT_SCRIPT = {
@@ -499,6 +502,8 @@ export interface RunnerAdoptDeps {
    * <name>, and /delete when a failed install must not leave the task it made pointing at a removed folder.
    */
   task(verb: 'list' | 'xml' | 'run' | 'delete', name: string): Promise<{ code: number; out: string }>;
+  /** w9597: ensure the newly registered runner scheduled task restarts on exit (RestartCount=999, RestartInterval=PT1M). */
+  configureTaskRestart?(name: string): Promise<void>;
   /** Whether a runner listener runs from this folder now. */
   listening(dir: string): Promise<boolean>;
   /** Throws unless icacls reads `dir` and it is not labelled Low or Untrusted (lowIntegrity.ts runnerStageCheck; w7725). */
@@ -993,6 +998,14 @@ export class RunnerAdopt {
       const outside = envOutsideRoot(text, d.root);
       if (outside) return { result: await undo(outside) };
       fs.writeFileSync(envFile, text);
+      // w9597: ensure the newly registered task restarts on non-zero exit (RestartCount=999, RestartInterval=PT1M, MultipleInstances=IgnoreNew)
+      if (d.configureTaskRestart) {
+        try {
+          await d.configureTaskRestart(name);
+        } catch (e) {
+          d.log(`runner adopt ${name}: could not set task RestartCount (${(e as Error).message}); continuing (w9597)`);
+        }
+      }
       // From the /run on the runner may be running, whatever it answers (a timeout, an error after the start; a listener
       // takes seconds to show and the process list is cached): nothing is removed or deleted any more (review of #1839).
       started = true;
@@ -1071,16 +1084,6 @@ export const adoptModulePath = (sys: string) => path.win32.join(sys, 'System32',
 export function runnerAdoptHelper(appDir: string, log: (line: string) => void): Promise<string | undefined> {
   return csHelperAsync(appDir, path.join(import.meta.dirname, 'winRunnerAdopt.cs'), 'ffrunneradopt', 'runner adopt: the helper', log, undefined, undefined, cscOffThread);
 }
-
-/**
- * csHelperAsync's runner over proc.ts's run: csc started off the event loop thread, its answer awaited. csc writes its
- * `error CS...` lines to stdout, and run() fills an empty stderr with Node's "Command failed: ..." message, so stdout
- * comes first and both are kept (review of #1874: `stderr || stdout` logged only the command line).
- */
-export const cscOffThread: CscRun = async (csc, args, o) => {
-  const r = await runAsync(csc, args, { cwd: o.cwd, timeoutMs: o.timeoutMs, ...(o.env ? { env: o.env } : {}) });
-  return { status: r.code, out: [r.stdout, r.stderr].filter((s) => s.trim()).join('\n') };
-};
 
 /**
  * A helper build run once and shared; a build that answered no exe, or threw, is tried again on the next call, never
@@ -1185,19 +1188,19 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
   const exec: Exec = (c, a, x) => runAsync(c === 'icacls' ? icacls : c, a, { timeoutMs: x?.timeoutMs ?? 60_000 });
   const args = ['api', '-H', 'Accept: application/vnd.github.raw+json', `repos/${ADOPT_SCRIPT.repo}/contents/${ADOPT_SCRIPT.path}?ref=${ADOPT_SCRIPT.commit}`];
   const gh = (token?: string) =>
-    runAsync(trustedGh(o.root, o.appDir), args, { cwd: o.appDir, timeoutMs: 60_000, env: { ...process.env, GH_PROMPT_DISABLED: '1', ...(token ? { GH_TOKEN: token } : {}) } });
+    runAsync(trustedGh(o.root, o.appDir), args, { cwd: o.appDir, timeoutMs: 60_000, env: { ...process.env, GH_PROMPT_DISABLED: '1', ...(token ? { GH_TOKEN: token } : ownGhEnv('gh api (the runner installer)')) } });
   return {
     machine: o.machine,
     root: o.root,
     async fetchScript(githubToken) {
-      // The machine's gh login, then a GitHub App token the portal gave this daemon, then the person's vault token it sent.
-      let r = await gh();
-      if (r.code !== 0) {
+      // The person's vault token the portal sent, then a GitHub App token it gave this daemon, then the daemon's own (w11633).
+      let r = githubToken ? await gh(githubToken) : undefined;
+      if (r?.code !== 0) {
         const tokens = readGhAppTokens(ghAppPaths(o.appDir).file);
         const app = appTokenFor(tokens, ADOPT_SCRIPT.repo.toLowerCase(), [...new Set(tokens.map((t) => t.app))], Date.now())?.token;
         if (app) r = await gh(app);
       }
-      if (r.code !== 0 && githubToken) r = await gh(githubToken);
+      if (r?.code !== 0) r = await gh();
       return r.code === 0 ? { text: r.stdout } : { error: `gh api ${ADOPT_SCRIPT.path}: ${(r.stderr || `exit ${r.code}`).replace(/\s+/g, ' ').trim().slice(0, 200)}` };
     },
     async runScript(script, labels, name, env, timeoutMs) {
@@ -1233,6 +1236,10 @@ export function realRunnerAdoptDeps(o: RealAdoptInput): RunnerAdoptDeps {
       const args = verb === 'list' ? ['/query', '/fo', 'csv', '/nh'] : verb === 'xml' ? ['/query', '/tn', name, '/xml'] : verb === 'run' ? ['/run', '/tn', name] : ['/delete', '/f', '/tn', name];
       const r = await runAsync(schtasks, args, { timeoutMs: 30_000 });
       return { code: r.code, out: schtasksText(`${r.stdout}${r.stderr}`) };
+    },
+    async configureTaskRestart(name) {
+      const r = await runAsync(powershell, ['-NoProfile', '-NonInteractive', '-Command', winSetTaskRestartByNameScript(name)], { timeoutMs: 30_000 });
+      if (r.code !== 0) throw new Error((r.stderr || r.stdout || `exit ${r.code}`).trim().slice(0, 200));
     },
     stageCheck: (dir) => runnerStageCheck(dir, exec),
     helperReady: async () => (await helper()) !== undefined,

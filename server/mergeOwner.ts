@@ -21,28 +21,83 @@ export interface MergeOwner {
   gameRepo?: string;
   /** The request's own branch (an intake request's `ffbox/...`, WorkItem.source.branch). */
   sourceBranch?: string;
+  /**
+   * w11343: all open requests the worker currently holds (including `request`): a grouped PR whose branch carries
+   * another request the worker holds is the worker's own.
+   */
+  heldRequests?: readonly string[];
+  /** w11343: source branches (`WorkItem.source.branch`) of other requests the worker currently holds. */
+  heldSourceBranches?: readonly (string | undefined)[];
+  /**
+   * w11343: earlier workers' released sandbox branches (`SessionInfo.placeReleased.branch`) on held requests,
+   * in the game repo: a taken-over game-repo PR keeps its prior worker's branch.
+   */
+  priorSandboxBranches?: readonly (string | undefined)[];
+  /**
+   * w11343: pull requests (`owner/repo#N`) FF Factory's own trusted records already link to a request the worker
+   * currently holds (an earlier worker of that request was blocked on its CI or kept a merge-on-green report on it,
+   * or the ledger linked it by `via: 'worker' | 'branch'` — never by a PR title or body the worker can edit).
+   */
+  ownedPrs?: readonly string[];
 }
 
+export type MergeOwnerResult = { ok: true; via: string } | { ok: false; problem: string };
 
 /**
- * Why merge on green must not merge `ref` for this worker, or undefined when it is the worker's own: its head is a branch of
- * the pull request's own repository (no fork), and that branch is the worker's sandbox branch (in the game repo), the
- * request's own branch, or a branch named for the request. Unreadable heads are refused: the check never takes a guess.
+ * w11343: pull requests an earlier worker of a request blocked on CI for, from the ledger's own stamped log lines
+ * (`HH:MM worker <other>: blocked on CI on <owner/repo#N> (...)`). Only the gate-name section before `(` is read
+ * (never the worker-supplied `what`), and the calling worker's own entries are excluded so a worker cannot bootstrap
+ * ownership by calling blocked_on without merge_on_green first.
  */
-export function mergeOwnerProblem(ref: string, h: PrHealth | undefined, o: MergeOwner): string | undefined {
+export function priorWorkerCiPrsFromLog(log: readonly string[], sessionId: string): string[] {
+  const out = new Set<string>();
+  const self = sessionId.toLowerCase();
+  for (const line of log) {
+    const m = /^(?:\d{2}-\d{2} )?\d{2}:\d{2} worker ([0-9a-z-]+): blocked on ([^()]+)/i.exec(line);
+    if (!m || m[1].toLowerCase() === self) continue;
+    for (const hit of m[2].matchAll(/\bCI on ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)/g)) {
+      out.add(hit[1].toLowerCase());
+    }
+  }
+  return [...out];
+}
+
+/**
+ * Whether merge on green may merge `ref` for this worker, and how FF Factory proved it (`ok: true, via`), or why it
+ * must not (`ok: false, problem`): its head is a branch of the pull request's own repository (no fork), non-shared,
+ * and either the worker's (or a prior worker's released) sandbox branch in the game repo, a held request's own branch,
+ * a branch named for a request the worker holds, or a PR FF Factory's own trusted records already link to a held
+ * request (`ownedPrs`, w11343). Unreadable heads are refused: the check never takes a guess.
+ */
+export function mergeOwnerCheck(ref: string, h: PrHealth | undefined, o: MergeOwner): MergeOwnerResult {
   const repo = ref.split('#')[0];
-  if (!h?.headRef) return `FF Factory could not read ${ref}'s head branch from GitHub, so it cannot tell that it is yours`;
+  if (!h?.headRef) return { ok: false, problem: `FF Factory could not read ${ref}'s head branch from GitHub, so it cannot tell that it is yours` };
   if (h.crossRepo || !h.headRepo || h.headRepo.toLowerCase() !== repo.toLowerCase())
-    return `its head is ${h.headRepo ?? 'a repository GitHub did not name'}:${h.headRef}, a branch of another repository (a fork), not of ${repo}`;
+    return { ok: false, problem: `its head is ${h.headRepo ?? 'a repository GitHub did not name'}:${h.headRef}, a branch of another repository (a fork), not of ${repo}` };
   const head = h.headRef;
-  if (SHARED_BRANCH.test(head)) return `its head is ${head}, a shared branch no request owns`;
+  if (SHARED_BRANCH.test(head)) return { ok: false, problem: `its head is ${head}, a shared branch no request owns` };
   const game = !!o.gameRepo && o.gameRepo.toLowerCase() === repo.toLowerCase();
   const sandbox = [...new Set(o.sandboxBranches.filter((b): b is string => !!b && !SHARED_BRANCH.test(b)))];
-  if (game && sandbox.includes(head)) return undefined;
-  if (o.sourceBranch && !SHARED_BRANCH.test(o.sourceBranch) && o.sourceBranch === head) return undefined;
-  if (branchCarriesRequest(head, o.request)) return undefined;
+  if (game && sandbox.includes(head)) return { ok: true, via: 'sandbox branch' };
+  const priorSandbox = [...new Set((o.priorSandboxBranches ?? []).filter((b): b is string => !!b && !SHARED_BRANCH.test(b)))];
+  if (game && priorSandbox.includes(head)) return { ok: true, via: 'prior worker sandbox branch' };
+  if (o.sourceBranch && !SHARED_BRANCH.test(o.sourceBranch) && o.sourceBranch === head) return { ok: true, via: 'source branch' };
+  if ((o.heldSourceBranches ?? []).some((b) => !!b && !SHARED_BRANCH.test(b) && b === head)) return { ok: true, via: 'held request source branch' };
+  if (branchCarriesRequest(head, o.request)) return { ok: true, via: `branch carries ${o.request}` };
+  const otherHeld = (o.heldRequests ?? []).find((id) => id.toLowerCase() !== o.request.toLowerCase() && branchCarriesRequest(head, id));
+  if (otherHeld) return { ok: true, via: `branch carries held request ${otherHeld}` };
+  const refLower = ref.toLowerCase();
+  if ((o.ownedPrs ?? []).some((p) => p.toLowerCase() === refLower)) return { ok: true, via: 'ledger-owned PR' };
   const yours = [game && sandbox.length ? `your sandbox's branch (${sandbox.join(', ')})` : undefined, `a branch named for ${o.request} (${o.request}-<what>)`].filter(Boolean).join(' or ');
-  return `its head branch is ${head}, which is not ${yours}: it is not your request's pull request`;
+  return { ok: false, problem: `its head branch is ${head}, which is not ${yours}: it is not your request's pull request` };
+}
+
+/**
+ * Why merge on green must not merge `ref` for this worker, or undefined when it is the worker's own (mergeOwnerCheck).
+ */
+export function mergeOwnerProblem(ref: string, h: PrHealth | undefined, o: MergeOwner): string | undefined {
+  const r = mergeOwnerCheck(ref, h, o);
+  return r.ok ? undefined : r.problem;
 }
 
 /** The refusal blocked_on answers when merge_on_green names a pull request that is not the worker's own. */

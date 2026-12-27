@@ -77,7 +77,7 @@ function world(over: Partial<World> = {}) {
       const a = args.join(' ');
       if (cmd === 'reg') {
         if (!w.installed) return { code: 1, stdout: '', stderr: 'ERROR: The system was unable to find the specified registry key or value.' };
-        if (a.includes('ActiveProcess')) return ok(`    ActiveUser    REG_DWORD    0x${w.accountId.toString(16)}\r\n`);
+        if (a.includes('ActiveProcess')) return ok(`    ActiveUser    REG_DWORD    0x${w.accountId.toString(16)}\r\n    pid    REG_DWORD    0x${(w.running ? 555 : 0).toString(16)}\r\n`);
         return ok(`HKEY_CURRENT_USER\\Software\\Valve\\Steam\r\n    SteamPath    REG_SZ    ${w.steamPath}\r\n${w.steamExe !== undefined ? `    SteamExe    REG_SZ    ${w.steamExe}\r\n` : ''}`);
       }
       if (cmd === WHOAMI) return ok(`"Everyone","Well-known group","S-1-1-0","Mandatory group"\r\n"Mandatory Label\\${w.level} Mandatory Level","Label","S-1-16-8192",""\r\n`);
@@ -91,7 +91,7 @@ function world(over: Partial<World> = {}) {
         if (a.includes('explorer.exe')) return w.explorers.length ? ok(w.explorers.map((u, i) => `"explorer.exe","${100 + i}","Console","${w.session}","50,000 K","Running","${u}","0:00:10","N/A"`).join('\r\n')) : none;
         if (a.includes('LogonUI.exe')) return none;
         if (a.includes('steamerrorreporter.exe')) return w.reporter ? ok('"steamerrorreporter.exe","77","Console","1","5,000 K","Running","BEAST\\rydin","0:00:00","Steam - Error"') : none;
-        if (a.includes('steam.exe')) return w.running ? ok(`"steam.exe","555","Console","1","120,000 K"${args.includes('/V') ? `,"Running","BEAST\\rydin","0:00:05","${w.title ?? 'Steam'}"` : ''}`) : none;
+        if (a.includes('steam.exe') || a.includes('PID eq 555')) return w.running ? ok(`"steam.exe","555","Console","1","120,000 K"${args.includes('/V') ? `,"Running","BEAST\\rydin","0:00:05","${w.title ?? 'Steam'}"` : ''}`) : none;
       }
       if (cmd === EXPLORER) {
         launches.push([cmd, ...args]);

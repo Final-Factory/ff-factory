@@ -21,7 +21,8 @@ import type { Config } from './config.ts';
 import type { Store } from './store.ts';
 import { emit } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { run as runProc } from './proc.ts';
 import { ghRunner } from './githubTokens.ts';
@@ -37,7 +38,6 @@ import {
   postDeployStep,
   cleanupSettings,
   followUpDecision,
-  cutOffOf,
   doneCriteriaOf,
   errorLinesOf,
   isRelease,
@@ -56,6 +56,7 @@ import {
   stallCandidate,
   handedAway,
   stillOpenIn,
+  sameWorkKeys,
   supersededBy,
   type OpenedPr,
   type PrRecord,
@@ -65,6 +66,8 @@ import { handUpsPending, holdsOf, servedBy } from '../shared/workState.ts';
 import { BLOCKER_STUCK_MS, onRequest } from '../shared/blockers.ts';
 import { holdsItsPlace } from '../shared/agentState.ts';
 import { appVersion } from './version.ts';
+import { baseCloneNone } from './baseClone.ts';
+import { repoSlug } from './ciReadHealth.ts';
 
 const CHECK_EVERY_MS = 5 * 60_000;
 /** How long a full pass waits for a running pass to end before giving up this turn. */
@@ -189,12 +192,7 @@ export class LedgerSweep {
   }
 
   private flush() {
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
-      console.warn('ledger cleanup: could not save its state:', (e as Error).message);
-    }
+    saveJsonSoon(this.file, this.data, {}, (e) => console.warn('ledger cleanup: could not save its state:', e.message));
   }
 
   private publish() {
@@ -246,6 +244,7 @@ export class LedgerSweep {
         const live = this.d.store.work.get(w.id);
         if (!live || !(isOpen(live) || live.status === 'stalled')) continue;
         if (live.approval?.state === 'pending') continue;
+        if (full) this.d.orchestrators.standingStep(live);
         // w3708: a pair run's leg that goes on without DONE after the host leg's DONE is asked once, then the run closes.
         if (this.d.orchestrators.pairLegsOverdue(live.id)) continue;
         const workers = live.sessionIds.filter((id) => onRequest(live, id)).map((id) => this.d.store.sessions.get(id)).filter((s): s is SessionInfo => !!s && !replacedLeg(live, s));
@@ -350,8 +349,13 @@ export class LedgerSweep {
     if (this.d.repos) return this.d.repos();
     if (this.repoCache) return this.repoCache;
     const given = this.settings.repos;
-    this.repoCache = given ?? [...new Set([await slugOf(this.d.cfg.repo.basePath), await this.appSlug()].filter((x): x is string => !!x))];
+    this.repoCache = given ?? [...new Set([(await slugOf(this.d.cfg.repo.basePath)) ?? this.noCloneSlug(), await this.appSlug()].filter((x): x is string => !!x))];
     return this.repoCache;
+  }
+
+  /** With no clone on purpose (w11649) the game repo's name comes from config, so its pull requests still count. */
+  private noCloneSlug(): string | undefined {
+    return baseCloneNone(this.d.cfg) ? repoSlug(this.d.cfg.repo.url) : undefined;
   }
 
   private appSlugCache?: string | null;
@@ -1060,9 +1064,11 @@ export class LedgerSweep {
     if (idle < STALL_AFTER_MS) return;
     if ((w.prs ?? []).some((p) => p.state === 'open')) return;
     const finished = [...this.d.store.work.values()].filter((y) => y.status === 'done');
-    const strong = this.d.orchestrators.currentOverlaps(w).filter((o) => o.kind === 'work' && o.score >= 0.8);
+    const strong = this.d.orchestrators.currentOverlaps({ ...w, keys: sameWorkKeys(w.keys) }).filter((o) => o.kind === 'work' && o.score >= 0.8);
     const y = supersededBy(w, finished, strong);
     if (y) return this.stall(w, 'superseded', `probably superseded by ${y.id} "${clip(y.title, 80)}", which is done`, acts, y.id);
+    // The dispatcher put it in line for a computer: it waits for capacity, however long (w11219; w527 for delegations).
+    if (w.status === 'queued') return;
     const last = this.latest(workers);
     const days = idle >= 2 * 86_400_000 ? `${Math.floor(idle / 86_400_000)} days` : `${Math.floor(idle / 3_600_000)} hours`;
     // Its worker said what is left, in so many words (w631): that is the reason, not a guess from the report.

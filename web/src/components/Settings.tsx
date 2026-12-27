@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { poolChoices, poolValueOf } from '../../../shared/poolChoices';
 import { NOTIFY_KINDS, type AppVersion } from '../../../shared/types';
 import { disablePush, enableInTab, enablePush, pushMode, setPref, testNotification, usePush } from '../notify';
 import { api } from '../api';
@@ -11,6 +12,7 @@ import { versionLabel } from '../util';
 import { VaultSettings } from './Vault';
 import { DeviceSettings } from './Devices';
 import { PeopleSettings } from './Projects';
+import { OwnerComputers } from './OwnerMachines';
 import { ModelLists } from './ModelLists';
 import { useProduct } from '../brand';
 import { PROJECT } from '../base';
@@ -103,6 +105,7 @@ export function SettingsModal({ app, onClose }: { app?: AppVersion; onClose: () 
         <ModelLists />
         {/* w8937: a cell's own vault is its project's; the hub's is the portal's, in the portal's settings. */}
         {PROJECT ? <VaultSettings /> : null}
+        <OwnerComputers />
         <PortalSettingsLink onOpen={onClose} />
         {app && (
           <div className="field about" data-testid="about-version">
@@ -196,36 +199,34 @@ function PortalSettingsLink({ onOpen }: { onOpen: () => void }) {
 }
 
 /**
- * Whose Claude pool the signed-in person's work runs on (w1717, docs/vault.md section 4, "Picking another person's pool"):
- * "self" by default, or another operator's. lothsahn: "It should just be one row that allows me to override my default pool
- * for another operator (ben) and then all my billing goes there, or vice versa". The server checks the pick.
- * Each person's models are under it (ModelLists, w9100; they replaced w8628's Default model and Default Gemini model).
+ * Whose account pool the signed-in person's work runs on (w1717, w10804, docs/vault.md section 4):
+ * - Default ("pool"): unified portal pool (own accounts + any shared portal pool accounts; works out of the box for invited members).
+ * - "own-first": prefer the person's own accounts first, falling back to the portal pool.
+ * - "<otherUserId>": bill to another operator's pool (w1717).
+ * - "vault:<name>": pin a specific subscription account.
  */
 function PoolSettings() {
   const me = useStore((s) => s.app?.me?.userId);
   const people = useStore((s) => s.app?.poolPeople);
+  const accounts = useStore((s) => s.app?.poolAccounts);
   const settings = useStore((s) => s.app?.settings);
   if (!me) return null;
-  const pools = settings?.pool;
-  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-  const mine = (m: Record<string, string> | undefined) => Object.entries(m ?? {}).find(([k]) => same(k, me))?.[1];
-  const set = mine(pools);
-  const value = set && !same(set, me) ? set : 'self';
-  const others = (people ?? []).filter((o) => !same(o.userId, me) && (o.hasPool || same(o.userId, value)));
-  const showPool = others.length > 0 || value !== 'self';
+  const value = poolValueOf(settings?.pool, me);
+  const choices = poolChoices(me, { people, accounts, now: value });
+  // The menu's value is spelled as its option is, whatever the case it was stored in.
+  const shown = choices.find((c) => c.value.toLowerCase() === value.toLowerCase())?.value ?? value;
   // No toast: the menu shows what the server kept (the settings event), and a refusal shows as an error.
   const pick = (to: string) => void attempt(api.setPool(to));
   return (
     <div className="field" data-testid="pool-settings">
-      <span>Claude pool</span>
-      {showPool && (
+      <span>Account pool</span>
+      {choices.length > 1 && (
         <label className="voice-engine pool-pick">
-          <span>Bill my work to</span>
-          <select className="input" value={value} onChange={(e) => pick(e.target.value)}>
-            <option value="self">My own pool</option>
-            {others.map((o) => (
-              <option key={o.userId} value={o.userId}>
-                {o.displayName}’s pool
+          <span>Account preference</span>
+          <select className="input" value={shown} onChange={(e) => pick(e.target.value)}>
+            {choices.map((c) => (
+              <option key={c.value} value={c.value} title={c.meaning}>
+                {c.label}
               </option>
             ))}
           </select>

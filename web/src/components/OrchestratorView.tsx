@@ -1,9 +1,10 @@
-import { memo, useCallback, useEffect, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import type { SessionInfo } from '../../../shared/types';
 import { api } from '../api';
 import { attempt, openSession, reloadTranscript, toast, useStore } from '../store';
 import { Composer } from './Composer';
 import { IdLinksOn } from './IdLink';
+import { NoticeSourceProvider } from './NoticeAnswer';
 import { PeopleMessages } from './PeopleMessages';
 import { ModeSelect } from './SessionView';
 import { Transcript } from './Transcript';
@@ -15,6 +16,8 @@ import { accountOf, sessionAccountName } from './SystemMeters';
 import { TimersButton } from './Timers';
 import { homeSuggestions } from '../../../shared/projectHome';
 import { pageProject } from '../brand';
+import { BASE } from '../base';
+import { MOVED_PROJECT, movedChatNotice, projectPath } from '../../../shared/movedChat';
 
 const HEARTBEATS = [10, 15, 30, 60];
 
@@ -34,6 +37,24 @@ function HeartbeatSelect() {
     </select>
   );
 }
+
+/** w11553: on a hub with no project of its own, a project chat is the one from before that project moved: it says so, and where. */
+const MovedNotice = memo(function MovedNotice() {
+  const portalOnly = useStore((s) => s.tabsCurrent === 'portal' && BASE === '');
+  const tab = useStore((s) => s.tabs?.find((t) => t.id === MOVED_PROJECT));
+  if (!portalOnly) return null;
+  const name = tab?.name ?? 'Final Factory';
+  return (
+    <div className="banner banner-warn orch-moved" role="note" data-testid="moved-notice">
+      {movedChatNotice(name)}{' '}
+      {tab && (
+        <a href={projectPath(tab.id)} data-testid="moved-link">
+          Open {name}
+        </a>
+      )}
+    </div>
+  );
+});
 
 /**
  * An orchestrator's chat (docs/orchestrators.md): your own, or with `readOnly`, someone else's, which only they write
@@ -87,6 +108,7 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
           {ctxChip}
           {!compact && <AttentionButton />}
         </header>
+        {chatOwner(session) && <MovedNotice />}
         <IdLinksOn.Provider value>
           <Transcript
             session={session}
@@ -105,23 +127,26 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
       </section>
     );
   }
-  const empty = (
-    <div className="orch-empty">
-      <div className="orch-mark" aria-hidden>
-        <span />
-        <span />
-        <span />
+  const empty = useMemo(
+    () => (
+      <div className="orch-empty">
+        <div className="orch-mark" aria-hidden>
+          <span />
+          <span />
+          <span />
+        </div>
+        <h1>{project?.heading ?? 'What should the factory work on?'}</h1>
+        <p>Say it in plain words. Your orchestrator checks what is already in flight, hands the work to the dispatcher, and reports back here.</p>
+        <div className="chips">
+          {homeSuggestions(pageProject(project)).map((s) => (
+            <button key={s} className="suggest" onClick={() => setPrefill(s)}>
+              {s}
+            </button>
+          ))}
+        </div>
       </div>
-      <h1>{project?.heading ?? 'What should the factory work on?'}</h1>
-      <p>Say it in plain words. Your orchestrator checks what is already in flight, hands the work to the dispatcher, and reports back here.</p>
-      <div className="chips">
-        {homeSuggestions(pageProject(project)).map((s) => (
-          <button key={s} className="suggest" onClick={() => setPrefill(s)}>
-            {s}
-          </button>
-        ))}
-      </div>
-    </div>
+    ),
+    [project],
   );
 
   return (
@@ -202,9 +227,13 @@ export const OrchestratorView = memo(function OrchestratorView({ session, compac
           )}
         </Menu>
       </header>
+      {chatOwner(session) && <MovedNotice />}
       {/* The ids its messages name open their page in the right panel (w6216, ./IdLink.tsx). */}
       <IdLinksOn.Provider value>
-        <Transcript session={session} size={compact ? 'normal' : 'large'} empty={empty} interactive hideRoutine={quiet && !showRoutine} />
+        {/* w9956: the portal owners' All projects chat answers its notices where they are (NoticeAnswer.tsx). */}
+        <NoticeSourceProvider on={!!session.portal}>
+          <Transcript session={session} size={compact ? 'normal' : 'large'} empty={empty} interactive hideRoutine={quiet && !showRoutine} />
+        </NoticeSourceProvider>
       </IdLinksOn.Provider>
       <div className="orch-composer-wrap">
         {/* Messages from other people, unread until cleared here (w1546): right over the box, where you look to write. */}

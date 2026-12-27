@@ -99,7 +99,7 @@ EOF
 if [ "$MODE" = zvol ]; then
   apt-get install -y -q zfsutils-linux >/dev/null
   modprobe zfs
-  truncate -s 40G /var/tmp/fffci.img
+  truncate -s 80G /var/tmp/fffci.img
   zpool create -f fffci /var/tmp/fffci.img
 fi
 ssh-keygen -q -t ed25519 -N '' -C ci-admin -f /root/ci-admin
@@ -442,6 +442,9 @@ echo "ok: the vault key is root's and loaded by the portal; values and credentia
 # Whose tokens (w512, docs/vault.md): a person's tokens kept on the host go into the vault with fff-vm vault-sync, never
 # printed; a classic GitHub token is refused; a second sync changes nothing; a removed file removes its entry; the key's
 # spare copy on the host matches the VM's key.
+# Pause the periodic vault-pull timer while this section tests manual vault-sync/add-claude/vault-pull; otherwise a
+# scheduled fff-vm-vault-pull.service tick can race with `fff-vm vault-pull` and copy vault-ci3-1 first.
+systemctl stop fff-vm-vault-pull.timer fff-vm-vault-pull.service
 # No head at the end of the pipe: under pipefail its early exit would SIGPIPE the writers.
 rnd() { local s; s=$(head -c 96 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9'); printf '%s' "${s:0:$1}"; }
 ct="sk-ant-oat01-$(rnd 44)"
@@ -468,7 +471,8 @@ printf '%s' "$list" | matches -F "${ct2: -4}" || fail "the second token's last f
 printf '%s' "$list" | matches 'Claude token pools' || fail "fffctl vault list has no pool section: $list"
 printf '%s' "$list" | matches -E '^    vault-ci-second +…' || fail "the pool section does not list the second token: $list"
 printf '%s' "$list" | matches -E 'ok +5-hour' || fail "the pool section shows no state and meters: $list"
-if printf '%s' "$list" | matches 'bad'; then fail "the refused pool file went in"; fi
+# "bad" alone also turns up in the list's hex fingerprints.
+if printf '%s' "$list" | matches 'bad.\?name'; then fail "the refused pool file went in: $list"; fi
 if printf '%s' "$list" | matches '^vault-ci2'; then fail "the refused token went in"; fi
 [ "$(stat -c '%a %U' /etc/fff-vm/secrets/vault.key)" = "600 root" ] || fail "the key's spare copy is not 0600 root"
 # The file is named to sha256sum under sudo: a "<" redirect would be opened by the admin's own shell, which cannot read it.
@@ -507,6 +511,7 @@ rm -f "$f"
 /usr/local/sbin/fff-vm vault-sync --prune >/dev/null 2>&1 || true
 if g 'sudo fffctl vault list --names' | matches -x 'vault-ci3-1'; then fail "deleting the host file and syncing did not remove the entry"; fi
 rm -rf /etc/fff-vm/secrets/people/ci3
+systemctl start fff-vm-vault-pull.timer
 echo "ok: fffctl vault add-claude from stdin, the host's copy (0600, logged by name and last four characters), a sync keeps the entry, delete + sync removes it"
 # fffctl migrate (w499) in a real guest: the wrapper, node in the release, ssh as fff with the portal's key. No BEAST here,
 # so it cannot connect: it says so, prints the line that authorizes the key, and changes nothing. (The modes themselves
@@ -746,6 +751,53 @@ if probe "$mssh --pin ffci-new@localhost $fpr" >/dev/null 2>&1; then fail "--pin
 g 'sudo journalctl -t fff-ops-priv --no-pager -n 50' | matches 'fffctl machine-ssh --pin ffci-new@localhost' || fail "the pin is not in the journal (fff-ops-priv)"
 g 'sudo rm -f /srv/fff/home/.ssh/fff-pins.ssh; sudo -u fff ssh-keygen -R localhost -f /srv/fff/home/.ssh/known_hosts >/dev/null 2>&1; sudo rm -f /srv/fff/home/.ssh/known_hosts.old; sudo -H -u fff /usr/local/lib/fff/fff-machine-ssh --fix >/dev/null 2>&1; true'
 echo "ok: the worker's fff-machine-ssh: --check and --key give the portal's public key line, --pin pins a new machine's key only with its own fingerprint, --fix and --data are refused"
+# The main portal without a clone (w11649), as the ops worker runs it, inside its fences (no way to GitHub, /home hidden): a
+# chat begun in the clone's folder, the check, what is only there saved, the clone removed, the same chat resumed in the
+# emptied folder with its history, and the clone brought back.
+bcl='/usr/bin/sudo -n /usr/local/lib/fff/fff-ops-priv base-clone'
+game=/srv/fff/projects/final-factory/base
+g "sudo -u fff mkdir -p $cimem"
+out=$(turn)
+turn_ok "$out" "a chat in the clone's folder"
+sid=$(printf '%s\n' "$out" | sed -n 's/^session: //p' | tr -d '\r')
+[ -n "$sid" ] || fail "the chat before the removal has no session id: $out"
+if out=$(probe "$bcl check" 2>&1); then fail "base-clone check passed with no clone of Final Factory's own: $out"; fi
+printf '%s' "$out" | matches -F "Final Factory's own clone is not at $game" || fail "base-clone check did not miss Final Factory's clone: $out"
+had=$(g 'sudo test -e /srv/fff/projects && echo yes || true')
+g "sudo mkdir -p $game && sudo git init -q $game && sudo git -C $game remote add origin https://github.com/Final-Factory/ff-factory.git"
+g 'echo mine | sudo -u fff tee /srv/fff/base/only-here.txt >/dev/null'
+g 'sudo install -d -o fff -g fff /home/ci-borrower && sudo -u fff git clone -q --shared --no-checkout /srv/fff/base /home/ci-borrower'
+if out=$(probe "$bcl check" 2>&1); then fail "base-clone check passed with a borrower and an unsaved file: $out"; fi
+echo "$out"
+printf '%s' "$out" | matches -F '/home/ci-borrower/.git/objects/info/alternates borrows its objects' || fail "base-clone check, run by the worker, did not find a borrower in /home: $out"
+printf '%s' "$out" | matches -F 'ONLY HERE: file only-here.txt untracked' || fail "base-clone check did not name the unsaved file: $out"
+g 'sudo rm -rf /home/ci-borrower'
+out=$(probe "$bcl check" 2>&1 || true)
+plan=$(printf '%s\n' "$out" | sed -n 's/.*--plan \([0-9a-f]\{12\}\) .*/\1/p' | head -n 1)
+[ -n "$plan" ] || fail "base-clone check gave no plan: $out"
+if out=$(probe "$bcl remove --plan $plan --by lothsahn" 2>&1); then fail "base-clone remove ran with an unsaved file: $out"; fi
+g 'sudo test -e /srv/fff/base/.git' || fail "a refused base-clone remove touched the clone"
+out=$(probe "$bcl save --plan $plan --by lothsahn" 2>&1) || fail "base-clone save: $out"
+[ "$(g "sudo stat -c '%a %U' /srv/fff/data/base-clone-saved/$plan")" = "700 fff" ] || fail "the saved copy is not 0700 fff"
+out=$(probe "$bcl check" 2>&1) || fail "base-clone check after the save: $out"
+ino=$(g 'sudo stat -c "%i %a %U" /srv/fff/base')
+out=$(probe "$bcl remove --plan $plan --by lothsahn" 2>&1) || fail "base-clone remove: $out"
+echo "MEASURE base-clone remove: $out"
+[ -z "$(g 'sudo ls -A /srv/fff/base')" ] || fail "the clone's folder is not empty: $(g 'sudo ls -A /srv/fff/base')"
+[ "$(g 'sudo stat -c "%i %a %U" /srv/fff/base')" = "$ino" ] || fail "the clone's folder is not the same one"
+g 'sudo systemctl start fff-base-refresh.service' || fail "fff-base-refresh fails with no clone on purpose"
+g 'sudo fffctl state' | jq -e .baseClone >/dev/null || fail "fffctl state asks the host for the clone again"
+g 'sudo fffctl status' | matches -F 'base clone: none, removed on purpose' || fail "fffctl status does not say the clone is gone on purpose"
+g 'sudo systemctl restart fff-portal.service'
+wait_for 120 "the portal answers with no clone" health
+out=$(g "$as_portal node $drv resume $cimem /srv/fff/base $sid 2>&1" || true)
+echo "$out"
+printf '%s\n' "$out" | matches -F "of session $sid reached the model with the first turn in its history" || { agent_journal; fail "a chat from before the removal does not resume after it and a restart: $out"; }
+out=$(probe "$bcl restore --by lothsahn" 2>&1) || fail "base-clone restore: $out"
+g 'sudo test -e /srv/fff/base/.git && ! sudo test -e /srv/fff/data/base-clone-none.json' || fail "base-clone restore did not bring the clone back"
+g "sudo rm -rf $cimem /srv/fff/data/base-clone-saved $game"
+if [ "$had" = yes ]; then g 'sudo rmdir /srv/fff/projects/final-factory'; else g 'sudo rmdir /srv/fff/projects/final-factory /srv/fff/projects'; fi
+echo "ok: the ops worker checks, saves, removes and restores the main portal's clone; a chat from before resumes with its history after a restart"
 echo "ok: the orchestration worker: its own account, a 2 GiB noexec scratch that fills up alone, a socket only the portal opens, two sudo rights, and Claude Code through the launcher"
 
 step "a project cell (w8913 S2c): made from the hub's request file, answered, archived"
@@ -858,6 +910,33 @@ res=$(cell_result e2e-bad "$seen")
 echo "MEASURE the refused answer: $res"
 [ "$(jq -r .ok <<<"$res")" = false ] && [ -n "$(jq -r '.error // empty' <<<"$res")" ] || fail "a request for port 80 was not refused with an error: $res"
 if g 'id fff-e2e-bad' >/dev/null 2>&1 || g 'sudo test -e /srv/fff/projects/e2e-bad'; then fail "the refused request made an account or a folder"; fi
+# Its start once it is down (w11544): the worker's fffctl, in the worker's own sandbox (its unit cannot write /etc), only with
+# the portal's grant for this cell; root's fff-cell-apply starts it.
+cell_start() { g "sudo systemd-run --quiet --wait --pipe -p User=fff-ops -p ProtectSystem=strict -p 'ReadWritePaths=/srv/fff -/run/fff -/var/lib/sudo' /usr/local/lib/fff/ops-bin/fffctl cell start $1 2>&1"; }
+cgrant() { g "echo $(printf '{"by":"ci","name":"CI","at":"%s","expires":"%s","cell":"%s"}' "$(date -u +%FT%TZ)" "$(date -u -d '+10 min' +%FT%TZ)" "$1" | base64 -w0) | base64 -d | sudo -u fff tee /srv/fff/data/ops-cell-start.grant >/dev/null"; }
+before=$(g 'sudo sha256sum /srv/fff/projects/e2e-cell/config/config.json /etc/fff/cells/e2e-cell/vault.key')
+if out=$(cell_start e2e-cell); then fail "a cell start with no grant was taken: $out"; fi
+printf '%s' "$out" | matches 'no cell start was asked for' || fail "a cell start with no grant: $out"
+cgrant e2e-cell
+if out=$(cell_start e2e-cell); then fail "a running cell was started: $out"; fi
+printf '%s' "$out" | matches 'is not stopped' || fail "a start of a running cell: $out"
+g 'sudo test ! -e /srv/fff/data/ops-cell-start.grant' || fail "a refused cell start kept its grant"
+# Dead as a crash leaves it: systemd's failed state, with no restart of its own.
+g 'd=/run/systemd/system/fff-cell@e2e-cell.service.d; sudo mkdir -p $d; printf "[Service]\nRestart=no\n" | sudo tee $d/e2e.conf >/dev/null; sudo systemctl daemon-reload; sudo systemctl kill -s KILL fff-cell@e2e-cell.service'
+wait_for 30 "the killed cell is failed" g 'systemctl is-failed --quiet fff-cell@e2e-cell.service'
+g 'sudo rm -f /run/systemd/system/fff-cell@e2e-cell.service.d/e2e.conf; sudo systemctl daemon-reload'
+cgrant e2e-cell
+seen=$(cell_answers e2e-cell | wc -l)
+out=$(cell_start e2e-cell) || fail "the cell start was refused: $out"
+res=$(cell_result e2e-cell "$seen")
+echo "MEASURE the start answer: $res"
+[ "$(jq -r '[.action, .ok] | map(tostring) | join(" ")' <<<"$res")" = "start true" ] || fail "the start answer is not ok: $res; fff-cell-apply's journal: $(cell_log)"
+g 'curl -fsS -m 10 http://127.0.0.1:7411/api/health' | matches . || fail "the started cell does not answer its /api/health"
+[ "$(g 'sudo sha256sum /srv/fff/projects/e2e-cell/config/config.json /etc/fff/cells/e2e-cell/vault.key')" = "$before" ] || fail "the start changed the cell's config or key"
+out=$(g 'sudo -u fff-ops /usr/local/lib/fff/ops-bin/fffctl cell status e2e-cell') || fail "the worker's cell status: $out"
+printf '%s' "$out" | matches 'memory:  own memory (anon) [0-9]* MB, cap [0-9]* MB; act now' || fail "cell status shows no memory: $out"
+printf '%s' "$out" | matches 'by ci: it answered' || fail "cell status does not show the start: $out"
+echo "ok: a stopped project cell is started by the worker's fffctl from its own sandbox, only with a grant for it, and its config and key stay"
 seen=$(cell_answers e2e-cell | wc -l)
 cell_request archive e2e-cell 7411
 res=$(cell_result e2e-cell "$seen")
@@ -1082,7 +1161,9 @@ g 'sudo fffctl status' | matches -F 'fff-ops.socket' || fail "fffctl status lack
 g 'sudo systemctl stop fff-ops.socket'
 g 'systemctl is-active fff-ops.socket' | matches -x active && fail "fff-ops.socket did not stop"
 wait_for 120 "fff-health restarts the stopped fff-ops.socket" g 'systemctl is-active --quiet fff-ops.socket'
-g 'sudo jq -e "[.events[] | select(.unit == \"fff-ops.socket\" and .action == \"restart\")] | length > 0" /srv/fff/data/unit-watchdog.json' >/dev/null || fail "the watchdog's file has no restart of fff-ops.socket: $(g 'sudo cat /srv/fff/data/unit-watchdog.json')"
+# fff-watchdog restarts fff-ops.socket inside its unit loop and writes unit-watchdog.json after the loop finishes (wd_publish),
+# so poll for the published event instead of racing against wd_publish.
+wait_for 30 "the watchdog's file records the restart of fff-ops.socket" g 'sudo jq -e "[.events[] | select(.unit == \"fff-ops.socket\" and .action == \"restart\")] | length > 0" /srv/fff/data/unit-watchdog.json'
 g 'sudo journalctl -t fff-watchdog --no-pager -n 20' | matches 'restarted fff-ops.socket' || fail "the restart is not in the journal (tag fff-watchdog)"
 g 'sudo fffctl status' | matches -F 'fff-ops.socket restart (attempt 1)' || fail "fffctl status does not show the restart"
 # The vault key loads after this cold restart too (w736, w5506): systemd opened the key afresh at this boot, and the fence holds.
@@ -1141,6 +1222,49 @@ wait_for 300 "the portal answers after going back" health
 sed -i '/^VM_VCPUS=5000$/d' /etc/fff-vm/fff-vm.conf
 /usr/local/sbin/fff-vm status | matches -Fx '  definition: matches fff-vm.conf' || fail "fff-vm status after fff-vm.conf is put back"
 echo "ok: a size libvirt cannot run is not kept; the VM runs its previous definition"
+
+if [ "$MODE" = zvol ]; then
+  step "the disk grows while the VM runs, and vm-rollback.sh still goes back to a snapshot from before it (w11624)"
+  VOL=fffci/fff-vm/disk0
+  rootfs_gib() { g "df -BG --output=size / | tail -n 1 | tr -dc 0-9"; }
+  volsize_gib() { echo $(($(zfs get -H -p -o value volsize "$VOL") / 1073741824)); }
+  g 'echo before | sudo tee /srv/fff/grow-marker >/dev/null; sync'
+  zfs snapshot "$VOL@keep-e2e-before-grow"
+  g 'echo after | sudo tee /srv/fff/grow-marker >/dev/null; sync'
+  b1=$(boot_id)
+  pid1=$(cat /run/libvirt/qemu/$VM.pid)
+  echo "MEASURE before the grow: guest / $(rootfs_gib) GiB; $(zfs list -H -o space "$VOL")"
+  deploy/vm/host/vm-grow-disk.sh --check
+  deploy/vm/host/vm-grow-disk.sh --dry-run --to 20
+  [ "$(volsize_gib)" = 16 ] || fail "the dry run grew the disk"
+  if deploy/vm/host/vm-grow-disk.sh --yes --to 12; then fail "a shrink was not refused"; fi
+  if deploy/vm/host/vm-grow-disk.sh --yes --to 500; then fail "a size the pool cannot hold was not refused"; fi
+  [ "$(volsize_gib)" = 16 ] || fail "a refused grow changed the disk"
+  t0=$(date +%s)
+  deploy/vm/host/vm-grow-disk.sh --yes --to 20
+  echo "MEASURE the grow took $(($(date +%s) - t0)) s"
+  echo "MEASURE after the grow: guest / $(rootfs_gib) GiB; $(zfs list -H -o space "$VOL")"
+  [ "$(boot_id)" = "$b1" ] || fail "the grow restarted the guest"
+  [ "$(cat /run/libvirt/qemu/$VM.pid)" = "$pid1" ] || fail "the grow restarted QEMU"
+  [ "$(rootfs_gib)" -ge 18 ] || fail "the guest's / did not grow"
+  [ "$(zfs get -H -p -o value refreservation "$VOL")" -ge $((20 * 1073741824)) ] || fail "the new space is not reserved"
+  deploy/vm/host/vm-grow-disk.sh --yes --to 20 || fail "a second run did not find everything done"
+  /usr/local/sbin/fff-vm nightly --now
+  wait_for 300 "the portal answers after a cold restart on the grown disk" health
+  [ "$(rootfs_gib)" -ge 18 ] || fail "the guest's / is small again after a cold restart"
+
+  deploy/vm/host/vm-rollback.sh --yes keep-e2e-before-grow
+  wait_for 600 "the portal answers after the rollback" health
+  [ "$(volsize_gib)" = 16 ] || fail "the rollback did not bring the 16 GiB disk back"
+  [ "$(g 'sudo cat /srv/fff/grow-marker')" = before ] || fail "the rollback did not bring the old data back"
+  echo "MEASURE after the rollback: guest / $(rootfs_gib) GiB"
+  zfs list -o space -r fffci/fff-vm
+  deploy/vm/host/vm-grow-disk.sh --yes --to 20
+  [ "$(rootfs_gib)" -ge 18 ] || fail "the guest's / did not grow after the rollback"
+  # uninstall.sh deletes disk0 alone; the volume the rollback set aside is a clone of it by now.
+  for old in $(zfs list -H -o name -r fffci/fff-vm | grep 'disk0-before-rollback-'); do zfs destroy -r "$old"; done
+  echo "ok: grown while running, rolled back to the smaller disk, grown again"
+fi
 
 step "hang detection: neither the agent nor the portal answers -> reset"
 b1=$(boot_id)

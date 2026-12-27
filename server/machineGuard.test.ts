@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { MachineGuard, machineGuardConfig, runnerRestartScript, type MachineGuardEffects, type MachineGuardPorts } from '../machine/hostGuard.ts';
+import { GROW_RUNNER_RETRY_MS, MachineGuard, machineGuardConfig, runnerRestartScript, stopAnswer, type GuardRunner, type MachineGuardEffects, type MachineGuardPorts } from '../machine/hostGuard.ts';
 import { HostHealthMonitor, type HostDeps } from './hostHealth.ts';
 import { Store } from './store.ts';
 import { SessionManager, type SessionHandle } from './sessions.ts';
@@ -17,6 +17,8 @@ import { Daemon, type Probes } from '../machine/daemon.ts';
 import type { DeployOptions } from './machineDeploy.ts';
 import type { Config } from './config.ts';
 import type { HelperResult } from './privileged.ts';
+import { writeWorkers } from '../machine/sandboxWorkers.ts';
+import { startCheck } from './startChecks.ts';
 import { diskAboveLine } from '../shared/blockers.ts';
 import type { Machine, MachineGuardSettings, Sandbox, SessionInfo } from '../shared/types.ts';
 
@@ -208,7 +210,7 @@ test("a daemon with the guard says so in its hello; its reports and state reach 
   const store = new Store(tmp);
   const sessions = new SessionManager(cfg, store);
   const mm = new MachineManager(cfg, store, sessions);
-  mm.hooks = { specFor: () => ({ cwd: tmp, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: tmp, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
+  mm.hooks = { specFor: () => ({ cwd: path.join(tmp, 'agents', 'x'), settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: tmp, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
   const reports: string[] = [];
   mm.hostReport = (id, title) => reports.push(`${id}: ${title}`);
   const server = http.createServer();
@@ -228,6 +230,9 @@ test("a daemon with the guard says so in its hello; its reports and state reach 
     server.close();
     await new Promise((r) => setTimeout(r, 300));
     store.flush();
+    await store.saved();
+    // The daemon's GitHub token save runs on this lane (w11127), and one lane's asks run in order: wait for it (ENOTEMPTY on Linux CI).
+    await startCheck('notes', 'exists', tmp);
     fs.rmSync(tmp, { recursive: true, force: true });
   });
   // Without hostGuard settings, no guard and no flag.
@@ -403,6 +408,7 @@ test('w3721: a Dev Drive grow waits for a CI job on a runner on the drive, then 
     ...fx,
     readJson: () => state,
     runners: async () => runners,
+    stopRunner: async (r) => void (runners = runners.filter((x) => x.root !== r.root)),
     restartRunner: async (root) => {
       restarted.push(root);
       if (root.endsWith('ffu-2')) throw new Error('no scheduled task and no run.cmd');
@@ -411,7 +417,7 @@ test('w3721: a Dev Drive grow waits for a CI job on a runner on the drive, then 
     runHelper: async (a) => {
       w.log.push(`helper ${a}`);
       state = { letter: 'F', maxGB: 112 };
-      runners = runners.filter((r) => r.root.startsWith('C')); // the detach ends what ran from F:
+      assert.deepEqual(runners.map((r) => r.root), ['C:/Users/x/ffu-runner'], 'every runner on F: is stopped before the detach, C: left alone');
       return { action: a, ok: true, at: new Date(w.now).toISOString(), detail: 'grew F: from 80 to 112 GB' };
     },
   };
@@ -431,14 +437,118 @@ test('w3721: a Dev Drive grow waits for a CI job on a runner on the drive, then 
   assert.deepEqual(restarted, ['F:/ffsb/ffu-runners/ffu-1', 'f:/ffsb/ffu-runners/ffu-2']);
   assert.ok(w.reports.includes('Dev Drive: CI runners still down'));
   assert.ok(said.some((l) => /ffu-1: started again \(scheduled task ffu-1\); ffu-2: could not start it again \(no scheduled task/.test(l)), said.join('\n'));
+});
 
-  // A listener that came back by itself is not started twice.
-  restarted.length = 0;
-  state = { letter: 'F', maxGB: 112, wantGB: 120 };
-  runners = [{ root: 'F:/ffsb/ffu-runners/ffu-1', busy: false }];
-  fx2.runHelper = async (a) => ({ action: a, ok: true, at: new Date(w.now).toISOString(), detail: 'grew' });
-  await g.tick();
-  assert.deepEqual(restarted, []);
+/** A pending 80 -> 112 GB grow of F: with these runners and nobody in a sandbox; `events` is the order things happened in. */
+function growWorld(runners: GuardRunner[], over: Partial<MachineGuardEffects> = {}) {
+  const { w, fx, ports: base } = world();
+  w.sessions = [];
+  w.sandboxes = [];
+  const g = { events: [] as string[], said: [] as string[], runners, state: { letter: 'F', maxGB: 80, wantGB: 112 } as Record<string, unknown> };
+  const short = (root: string) => root.split('/').pop();
+  const fx2: MachineGuardEffects = {
+    ...fx,
+    readJson: () => g.state,
+    runners: async () => g.runners,
+    stopRunner: async (r) => {
+      g.events.push(`stop ${short(r.root)}`);
+      g.runners = g.runners.filter((x) => x.root !== r.root);
+      return undefined;
+    },
+    restartRunner: async (root) => {
+      g.events.push(`start ${short(root)}`);
+      return 'run.cmd';
+    },
+    runHelper: async (a) => {
+      g.events.push(a);
+      g.state = { letter: 'F', maxGB: 112 };
+      return { action: a, ok: true, at: new Date(w.now).toISOString(), detail: 'grew F: from 80 to 112 GB' };
+    },
+    ...over,
+  };
+  const ports: MachineGuardPorts = { ...base, report: (title, text) => void g.said.push(`${title}: ${text}`) };
+  const guard = new MachineGuard({ ...SETTINGS, hostDiskPaths: ['C:/', 'D:/'], devDriveVhdx: 'D:/work/ffw/devdrive.vhdx', devDriveMaxGB: 80 }, String.raw`F:\ffsb`, fx2, ports);
+  return { w, g, guard };
+}
+const ffu = (n: number, busy = false): GuardRunner => ({ root: `F:/ffsb/ffu-runners/ffu-${n}`, busy, pid: 100 + n });
+
+test('w11541: every idle runner on the drive is stopped before the grow and started afresh after it, and nothing else starts one meanwhile', async () => {
+  const taken: (string | undefined)[] = [];
+  const { g, guard } = growWorld([ffu(1), ffu(2), { root: 'C:/Users/x/ffu-runner', busy: true, pid: 9 }], {
+    runHelper: async (a) => {
+      g.events.push(a);
+      taken.push(guard.runnerTaken('f:\\ffsb\\ffu-runners\\ffu-1'), guard.runnerTaken('C:/Users/x/ffu-runner'));
+      g.state = { letter: 'F', maxGB: 112 };
+      return { action: a, ok: true, at: '', detail: 'grew' };
+    },
+  });
+  await guard.tick();
+  assert.deepEqual(g.events, ['stop ffu-1', 'stop ffu-2', 'grow', 'start ffu-1', 'start ffu-2']);
+  assert.match(taken[0] ?? '', /being grown/);
+  assert.equal(taken[1], undefined, 'a runner on another drive is not held');
+  assert.equal(guard.runnerTaken('F:/ffsb/ffu-runners/ffu-1'), undefined, 'let go once they are started again');
+});
+
+test('w11541: a runner the process list shows again after the grow is still told to start (the old skip left LothDesktop\'s on the dead mount)', async () => {
+  const { g, guard } = growWorld([ffu(1)], {
+    runHelper: async (a) => {
+      g.events.push(a);
+      g.runners = [ffu(1)];
+      g.state = { letter: 'F', maxGB: 112 };
+      return { action: a, ok: true, at: '', detail: 'grew' };
+    },
+  });
+  await guard.tick();
+  assert.deepEqual(g.events, ['stop ffu-1', 'grow', 'start ffu-1']);
+});
+
+test('w11541: a busy runner makes the grow wait with no runner touched; a job taken at the last moment waits too and the stopped ones start again', async () => {
+  const { g, guard } = growWorld([ffu(1), ffu(2, true)]);
+  await guard.tick();
+  assert.deepEqual(g.events, [], 'the idle one keeps running while the other works');
+
+  // The look says idle, but the stop finds a job on ffu-2: ffu-1 comes back, and no churn at the next look.
+  let job: string | undefined = 'its log says it took a job';
+  const late = growWorld([ffu(1), ffu(2)], {
+    stopRunner: async (r) => {
+      late.g.events.push(`stop ${r.root.slice(-5)}`);
+      if (r.root.endsWith('2') && job) return job;
+      late.g.runners = late.g.runners.filter((x) => x.root !== r.root);
+      return undefined;
+    },
+  });
+  await late.guard.tick();
+  assert.deepEqual(late.g.events, ['stop ffu-1', 'stop ffu-2', 'start ffu-1']);
+  assert.ok(late.g.said.some((l) => /grow pending: .*ffu-2 has a job/.test(l)), late.g.said.join('\n'));
+  assert.equal(late.guard.blockReason('agent'), undefined, 'agents are let in again');
+  await late.guard.tick();
+  assert.equal(late.g.events.length, 3);
+  job = undefined;
+  late.g.runners = [ffu(1), ffu(2)];
+  late.w.now += GROW_RUNNER_RETRY_MS;
+  await late.guard.tick();
+  assert.deepEqual(late.g.events.slice(3), ['stop ffu-1', 'stop ffu-2', 'grow', 'start ffu-1', 'start ffu-2']);
+});
+
+test('w11541: a runner that cannot be stopped, or a process list that cannot be read, keeps the drive; a failed grow starts the runners again', async () => {
+  const stuck = growWorld([ffu(1)], { stopRunner: async () => Promise.reject(new Error('OpenProcess failed: error 5')) });
+  await stuck.guard.tick();
+  assert.deepEqual(stuck.g.events, []);
+  assert.ok(stuck.g.said.some((l) => /still running: ffu-1 \(OpenProcess failed: error 5\)/.test(l)), stuck.g.said.join('\n'));
+
+  const blind = growWorld([ffu(1)], { runners: async () => Promise.reject(new Error('no process list')) });
+  await blind.guard.tick();
+  assert.deepEqual(blind.g.events, []);
+
+  const failed = growWorld([ffu(1)], { runHelper: async (a) => (failed.g.events.push(a), { action: a, ok: false, at: '', detail: 'diskpart failed' }) });
+  await failed.guard.tick();
+  assert.deepEqual(failed.g.events, ['stop ffu-1', 'grow', 'start ffu-1']);
+});
+
+test('w11541: the stop script\'s exit is read as ended, a job, or a failure', () => {
+  assert.equal(stopAnswer({ code: 0, stdout: '', stderr: '' }), undefined);
+  assert.equal(stopAnswer({ code: 6, stdout: '', stderr: 'FFW-JOB-RUNNING: a Runner.Worker runs under it' }), 'a Runner.Worker runs under it');
+  assert.throws(() => stopAnswer({ code: 4, stdout: '', stderr: 'OpenProcess failed: error 5' }), /error 5/);
 });
 
 test('w3721: the runner restart script starts the scheduled task naming the runner folder, else its run.cmd, and refuses a path it cannot quote', () => {
@@ -446,7 +556,7 @@ test('w3721: the runner restart script starts the scheduled task naming the runn
   assert.match(s, /^\$root = 'V:\\ffw\\ffu-runners\\ffu-lothdesktop-1'$/m);
   assert.ok(s.includes(String.raw`$re = [regex]::Escape($root) + '(?![\w.-])'`), 'ffu-lothdesktop-1 must not match ffu-lothdesktop-10');
   assert.match(s, /Start-ScheduledTask -InputObject \$t/);
-  assert.match(s, /Start-Process -FilePath \(Join-Path \$root 'run\.cmd'\)/);
+  assert.match(s, /Start-Process -FilePath 'conhost\.exe' -ArgumentList \('--headless cmd\.exe \/c "' \+ \(Join-Path \$root 'run\.cmd'\) \+ '"'\)/);
   assert.throws(() => runnerRestartScript("V:/x'; Write-Host hi"), /not a runner folder/);
   assert.throws(() => runnerRestartScript('/home/x/runner'), /not a runner folder/);
   assert.throws(() => runnerRestartScript('V:/x\u2019; Write-Host hi'), /not a runner folder/);
@@ -472,6 +582,7 @@ test("w3328: below the critical line a disk clean-up request's worker starts on 
     };
     d.guard = guard;
     d.pool.list = () => [{ id: 'slot3', status: 'ready', path: sbPath }];
+    writeWorkers(sbPath, []);
     const ordinary = { cwd: sbPath, sandbox: 'slot3' };
     const cleanup = { ...ordinary, diskCleanup: true };
 
@@ -536,12 +647,14 @@ function idleGrowWorld(sessions: Partial<SessionInfo>[], o: { holds?: Record<str
 test('w5906: an idle agent between turns with no check-in does not hold a pending grow: its host is stopped and the grow runs in that one look', async () => {
   // lothdesktop, 2026-11-26 04:58:37Z: 2c75765f (w5475) ended its turn in slot2 with no check-in; its host (pid 4744) idled
   // and the grow waited until the ops worker stopped it by hand at 05:00:14Z. Before that, w5814's own worker 74e5a46e.
-  const { w, g, stopped, grows, logged } = idleGrowWorld([{ id: '2c75765f-aaaa', kind: 'worker', status: 'idle', sandboxId: 'slot2' }]);
+  const { w, g, stopped, grows, logged, said } = idleGrowWorld([{ id: '2c75765f-aaaa', kind: 'worker', status: 'idle', sandboxId: 'slot2' }]);
   await g.tick();
   assert.deepEqual(stopped, ['2c75765f-aaaa'], 'stopped through the daemon\'s stop op');
   assert.equal(grows(), 1, 'and grown within the same guard tick');
   assert.ok(logged.some((l) => /stopping 1 idle agent\(s\) \(2c75765f in slot2\) for the Dev Drive grow/.test(l)), logged.join('\n'));
   assert.ok(w.reports.includes('Dev Drive: grown'));
+  // w9543: the grown report carries the size read on the machine after the grow, and the VHDX, for the update's report.
+  assert.ok(said.some((l) => /^grew V: from 320 to 360 GB; measured now: F: 900\.0 GB total, 600\.0 GB free; VHDX D:\/ffw\/devdrive\.vhdx$/.test(l)), said.join('\n'));
 });
 
 test('w5906: an agent mid-turn, waiting on a permission, mid-tool or with a timed run holds the grow, and no idle agent is stopped meanwhile', async () => {
@@ -620,7 +733,7 @@ test("w5906, w7656: the daemon's own ports: an idle agent with a timed run holds
     d.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
   });
-  const inner = d as unknown as { startGuard(): void; entries: Map<string, unknown>; wakes: Map<string, number>; timed?: { active(): string[] } };
+  const inner = d as unknown as { startGuard(): void; entries: Map<string, unknown>; wakes: Map<string, number>; timed?: { active(): string[]; daemonStops(): void } };
   const host = (id: string) => {
     const s = { info: { id, kind: 'worker', status: 'idle' }, live: true, stops: 0, stop: () => (s.stops++, setTimeout(() => (s.live = false), 50)) };
     inner.entries.set(id, { s, spec: { sandbox: id } });
@@ -630,7 +743,7 @@ test("w5906, w7656: the daemon's own ports: an idle agent with a timed run holds
   const checkIn = host('slot4');
   host('slot5');
   inner.wakes = new Map([['slot4', Date.parse('2026-11-26T05:30:00Z')]]);
-  inner.timed = { active: () => ['slot5'] };
+  inner.timed = { active: () => ['slot5'], daemonStops: () => undefined };
   inner.startGuard();
   const ports = (d.guard as unknown as { ports: MachineGuardPorts }).ports;
   assert.equal(ports.idleHold!('slot2'), undefined);
@@ -674,10 +787,11 @@ test('w5916: listeners a Dev Drive grow ended while the machine is held are left
     ...fx,
     readJson: () => state,
     runners: async () => runners,
+    stopRunner: async (r) => void (runners = runners.filter((x) => x.root !== r.root)),
     restartRunner: async (root) => (restarted.push(root), 'started'),
     runHelper: async (a) => {
+      assert.deepEqual(runners, [], 'stopped before the drive goes');
       state = { letter: 'F', maxGB: 112 };
-      runners = [];
       return { action: a, ok: true, at: new Date(w.now).toISOString(), detail: 'grew F: from 80 to 112 GB' };
     },
   };
@@ -702,10 +816,11 @@ test('w8413: listeners a Dev Drive grow ended on a machine that runs no CI runne
     ...fx,
     readJson: () => state,
     runners: async () => runners,
+    stopRunner: async (r) => void (runners = runners.filter((x) => x.root !== r.root)),
     restartRunner: async (root) => (restarted.push(root), 'started'),
     runHelper: async (a) => {
+      assert.deepEqual(runners, [], 'stopped before the drive goes');
       state = { letter: 'F', maxGB: 112 };
-      runners = [];
       return { action: a, ok: true, at: new Date(w.now).toISOString(), detail: 'grew F: from 80 to 112 GB' };
     },
   };

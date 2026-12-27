@@ -1,0 +1,1 @@
+- **A project's portal takes its own request numbers within about 15 seconds of an update** (w11590). The main portal restarts first, and waited up to 10 minutes to send the numbers again to a project's portal that restarted after it.

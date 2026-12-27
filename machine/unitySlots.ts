@@ -13,13 +13,17 @@
 // batch builds that would hold a slot for hours are ended by machine/unityReaper.ts (w791).
 import fs from 'node:fs';
 import os from 'node:os';
+import { heavyBarReader } from './heavyBar.ts';
+import { HEAVY_WORK_CARRY_ON } from '../shared/workSettings.ts';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type StdioOptions } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { heldNotStarted, unitySlotsLine } from '../shared/fleet.ts';
-import { benchLockPath, benchQueueDir, benchTicketFor, heldTicket, sessionTempOf, HELD_WAIT_CAP_MS, RpcBenchTicket, type BenchMode, type TicketLike } from './benchQueue.ts';
+import { benchLockPath, benchQueueDir, benchTicketFor, heldTicket, sessionTempOf, HELD_WAIT_CAP_MS, RpcBenchTicket, ticketNews, type BenchMode, type TicketLike } from './benchQueue.ts';
 import { asWorkPriority, priorityRank, raiseOne, type PairRaise, type UnitySlotsReport, type WorkPriority } from '../shared/types.ts';
+import { UNITY_MEM_WAIT_MS, UNITY_PEAK_GB, unityMemShort, type UnityMemInput, type UnityMemKind } from '../shared/unityMemory.ts';
+import { UNITY_GROWTH_MS, type MemClaimed, type UnityMemory } from './memClaims.ts';
 import { benchLockDir, foreignTimedHold } from './benchLock.ts';
 import { editorBenchSession } from './benchRaise.ts';
 import { personHoldReason } from './personPlay.ts';
@@ -55,6 +59,14 @@ export function slotsDir(env: NodeJS.ProcessEnv = process.env, home = os.homedir
  * 64 GB with 3 builds), so above 85% of 64 GB the next launch would page.
  */
 export const UNITY_RAM_PCT = 85;
+/** w10285: Linux swap left free, below which no new launch is granted (biscuit, 26.5 GB RAM + 8 GB swap). */
+export const SWAP_MIN_FREE_GB = 1;
+/** w10901: a granted run whose Unity has not shown yet is claimed in the build gate this long: CI's steps wait on claims. */
+export const PENDING_CLAIM_MS = 10 * 60_000;
+/** The id of an editor start's own request (startRefusal), and the prefix of one that waits for memory (Place.waitSince). */
+const EDITOR_ID = '~editor';
+const editorWaitId = (holder: string) => `${EDITOR_ID}:${holder}`;
+const isEditor = (r: Pick<SlotRequest, 'id'>) => r.id.startsWith(EDITOR_ID);
 
 /** A waiter or holder whose file was not touched for this long is gone (its heartbeat is every 15 s). */
 export const STALE_MS = 90_000;
@@ -318,9 +330,15 @@ export interface Place {
    * not one "started outside the slot gate" (LothDesktop, 2026-11-23 19:30Z: "4 of 3 ... interactive pid 47084").
    */
   editorPid?: number;
+  /** w10901: its start is queued in the bench queue: it takes no memory yet, and is checked again at its turn. */
+  benchQueued?: boolean;
+  /** w10901: since when its editor's start waits for memory here (it holds no slot): a request of its own in this queue. */
+  waitSince?: number;
 }
 
 export interface AssessInput {
+  /** w11267: why a session takes no new Unity slot here (machine/heavyBar.ts). */
+  heavyBarOf?: (session?: string) => string | undefined;
   platform: UnityPlatform;
   procs: Proc[];
   requests: SlotRequest[];
@@ -332,7 +350,27 @@ export interface AssessInput {
   ramLimitPct?: number;
   /** w6411: Windows' commit charge beside the RAM figure in a wait ("commit 123.0 of 127.8 GB"). */
   ramWords?: string;
+  /**
+   * w10285: available RAM in GB, swap free/total in GB, and running CI jobs for CI-aware memory admission. w10901: `ciParked`,
+   * those held at their first step for a timed run. They count too: biscuit's editor of 2026-12-23 started 2 s after such a
+   * run ended, with the held job not counted, and the kernel killed it at 13.6 GB. No memory reading (memFreeGB absent): only
+   * the RAM % and swap rules apply.
+   */
+  memFreeGB?: number;
+  memTotalGB?: number;
+  swapFreeGB?: number;
+  swapTotalGB?: number;
+  ciJobs?: number;
+  ciParked?: number;
+  /** w10901: who holds the exclusive bench ticket now: a parked job waits for its end, so its own starts do not wait for the job. */
+  timed?: { session?: string; holders: string[] };
+  /** w10901: memory claimed here and not held yet (machine/memClaims.ts). */
+  claimed?: MemClaimed;
+  /** w10901: the pool's limits.minFreeRamGB, for an editor's start. */
+  editorMinFreeGB?: number;
   holderWaitMs?: number;
+  /** w11584: slots the other daemon on this computer granted whose Unity has not shown yet. A process that runs is in `procs`. */
+  peerStarting?: number;
   /**
    * A waiting request's priority by its session (w4620; lothsahn: "The factory should be using strict priority queues"),
    * read live each look (readSlotPriorities). Absent: everyone counts as low, so the order stays first come first served.
@@ -342,6 +380,35 @@ export interface AssessInput {
   requestsOf?(session?: string): string[];
   /** w5341: a session's pair-run mark (priorities.json `pair`, server/pairRaise.ts): a raised waiting leg, or a held side. */
   pairOf?(session?: string): PairRaise | undefined;
+}
+
+/** w11487: a Unity start that waits for memory at the head of the queue (machine/editorTurn.ts gives it its turn). */
+export interface MemHead {
+  id: string;
+  label: string;
+  since: number;
+  why: string;
+  /** It would fit with the CI jobs here and the growing builds ended. Only reported: CI is never held for memory (w7010). */
+  ciHoldsIt: boolean;
+}
+
+/** Who waits at the head of the queue for memory, and what Unity here still grows into (GB). */
+export interface MemTurn {
+  head?: MemHead;
+  unityGrowGB: number;
+}
+
+/** w11584: one daemon's Unity slots as the other daemon on the same worker root counts them. */
+export interface PeerUnity extends MemTurn {
+  unstarted: number;
+}
+
+/** w11584: the computer's one turn, of this daemon's and its peers': the longest wait. Each counts every Unity here, so the growth is not added up. */
+export function sharedTurn(own: MemTurn | undefined, peers: readonly (PeerUnity & { project: string })[]): MemTurn | undefined {
+  if (!own && !peers.length) return undefined;
+  const heads = [own?.head, ...peers.map((p) => p.head && { ...p.head, id: `${p.project}/${p.head.id}`, label: `${p.head.label} (project ${p.project})` })].filter((h): h is MemHead => !!h);
+  const head = heads.sort((a, b) => a.since - b.since || a.id.localeCompare(b.id))[0];
+  return { ...(head ? { head } : {}), unityGrowGB: Math.max(own?.unityGrowGB ?? 0, ...peers.map((p) => p.unityGrowGB)) };
 }
 
 /** w5324: an idle editor of a strictly lower priority whose slot the head of the queue may take (closed cleanly first). */
@@ -359,6 +426,8 @@ export interface Assessment {
   limit?: number;
   /** Slots in use: each place, holder and outside process counted once (a reservation or its processes, the larger). */
   used: number;
+  /** w11584: slots held here with no Unity process yet, for the other daemon on this computer (`peerStarting`). */
+  unstarted: number;
   /** w1962: of `used`, the sandbox editors whose start is queued in the bench queue or booting (no Unity process yet). */
   starting: number;
   free: number;
@@ -369,7 +438,14 @@ export interface Assessment {
   outside: UnityProcess[];
   players: number;
   overLimit: boolean;
+  /** The first waiting request has a slot free and waits on memory (or every launch does: RAM %, swap). */
   ramBlocked: boolean;
+  /** w10901: why each request waiting at this look does not fit in the memory (absent: it fits), whatever its place. */
+  memShort: Map<string, string>;
+  /** w10901: what Unity here still grows into, this look's grants included (GB): the daemon's claim in the build gate. */
+  unityClaimGB: number;
+  /** w11487: the first in the queue, when a slot is free for it and only memory is short. */
+  memHead?: MemHead;
   /** Slots each holder uses now. */
   holders: Map<string, number>;
   grant: string[];
@@ -449,6 +525,42 @@ export function heldSideKept(victim: PairRaise | undefined, waiter: PairRaise | 
   return !older;
 }
 
+/**
+ * This computer's RAM % for the slot rules, or undefined on a Mac: os.freemem() there leaves out the file cache, so a healthy
+ * Mac reads as full and `unity-slot serve` granted nothing (w11619). On Linux it is MemAvailable, on Windows its own number.
+ */
+export function ramUsedPct(platform: NodeJS.Platform = process.platform, total = os.totalmem(), free = os.freemem()): number | undefined {
+  return platform === 'win32' || platform === 'linux' ? Math.round((100 * (total - free)) / total) : undefined;
+}
+
+/** RAM % and swap: what holds every new Unity launch, whatever it is. */
+function ramOrSwapReason(input: Pick<AssessInput, 'ramPct' | 'ramLimitPct' | 'ramWords' | 'swapFreeGB' | 'swapTotalGB'>): string | undefined {
+  const cap = input.ramLimitPct ?? UNITY_RAM_PCT;
+  if (input.ramPct !== undefined && input.ramPct >= cap) {
+    return `RAM ${input.ramPct}% used${input.ramWords ? ` (${input.ramWords})` : ''}; new Unity launches wait below ${cap}%`;
+  }
+  if (input.swapTotalGB && input.swapTotalGB > 0 && input.swapFreeGB !== undefined && input.swapFreeGB < SWAP_MIN_FREE_GB) {
+    return `swap ${input.swapFreeGB.toFixed(1)} of ${input.swapTotalGB.toFixed(1)} GB free (under ${SWAP_MIN_FREE_GB} GB); new Unity launches wait until swap pressure clears`;
+  }
+  return undefined;
+}
+
+/**
+ * Why a new Unity launch must wait on memory, or undefined when it fits. Enforces: (1) the RAM % ceiling (UNITY_RAM_PCT),
+ * (2) the Linux swap floor (SWAP_MIN_FREE_GB when swap is present), and (3) w10285, w10901: room for what it grows to beside
+ * the CI jobs here and the memory builds and other Unity claimed (shared/unityMemory.ts, the portal's placement rule too).
+ */
+export function unityMemBlockReason(
+  input: Pick<AssessInput, 'ramPct' | 'ramLimitPct' | 'ramWords' | 'memFreeGB' | 'memTotalGB' | 'swapFreeGB' | 'swapTotalGB' | 'ciJobs'> & Pick<UnityMemInput, 'ciClaimGB' | 'ciGrow' | 'otherClaimGB' | 'waitedLong'>,
+  kind: UnityMemKind = 'interactive',
+  count = 1,
+): string | undefined {
+  const all = ramOrSwapReason(input);
+  if (all || input.memFreeGB === undefined) return all;
+  const short = unityMemShort({ ...input, freeGB: input.memFreeGB, totalGB: input.memTotalGB }, kind, count);
+  return short && `${short}; new Unity launches wait`;
+}
+
 /** The nearest ancestor of `pid` (itself excluded) that is in `wanted`, through the parent chain. */
 function ancestorIn(ppid: number, byPid: Map<number, Proc>, wanted: Set<number>): number | undefined {
   const seen = new Set<number>();
@@ -523,9 +635,11 @@ export function assess(input: AssessInput): Assessment {
   const usedOf = new Map<string, number>();
   let used = outside.length;
   let starting = 0;
+  let unstarted = 0;
   for (const [key, b] of buckets) {
     const n = Math.max(b.reserved, b.procs);
     used += n;
+    unstarted += n - b.procs;
     usedOf.set(key, n);
     if (key.startsWith('e:')) starting += n - b.procs;
     if (n) holders.set(b.holder, (holders.get(b.holder) ?? 0) + n);
@@ -535,18 +649,57 @@ export function assess(input: AssessInput): Assessment {
   const placeKeys = input.places.map((pl) => ({ holder: pl.holder, key: `e:${pathKey(pl.path, platform)}` }));
   const keptKeys = (r: SlotRequest) => [`p:${r.pid}`, ...placeKeys.filter((x) => x.holder === r.holder).map((x) => x.key)].filter((k) => (usedOf.get(k) ?? 0) > 0);
   const kept = (r: SlotRequest) => keptKeys(r).reduce((n, k) => n + (usedOf.get(k) ?? 0), 0);
-  let free = limit === undefined ? Infinity : limit - used;
+  const peerStarting = input.peerStarting ?? 0;
+  let free = limit === undefined ? Infinity : limit - used - peerStarting;
   // Only where there is a limit: a machine without max_unity (a main-clone Mac, whose unified memory often runs high) is counted, never held up.
-  const ramBlocked = limit !== undefined && input.ramPct !== undefined && input.ramPct >= (input.ramLimitPct ?? UNITY_RAM_PCT);
+  const allBlocked = limit !== undefined && !!ramOrSwapReason(input);
+  // w10901: memory promised to Unity that has no process yet, and by this look's own grants: two starts never share it.
+  let promisedGB = 0;
+  let unityClaimGB = input.claimed?.unityGB ?? 0;
+  for (const r of reqs) {
+    if (r.grantedAt === undefined || r.denied || now - r.grantedAt > UNITY_GROWTH_MS) continue;
+    const gb = Math.max(0, r.count - buckets.get(`p:${r.pid}`)!.procs) * UNITY_PEAK_GB.batch;
+    promisedGB += gb;
+    if (now - r.grantedAt <= PENDING_CLAIM_MS) unityClaimGB += gb;
+  }
+  for (const pl of input.places) {
+    if (!pl.editorUp || pl.benchQueued || buckets.get(`e:${pathKey(pl.path, platform)}`)!.procs) continue;
+    promisedGB += UNITY_PEAK_GB.interactive;
+    unityClaimGB += UNITY_PEAK_GB.interactive;
+  }
+  const isTimed = (r: SlotRequest) => !!input.timed && ((!!r.session && r.session === input.timed.session) || input.timed.holders.includes(r.holder));
+  const kindOf = (r: SlotRequest): UnityMemKind => (isEditor(r) ? 'interactive' : 'batch');
+  const ci = input.claimed?.ci;
+  const memWhy = (r: SlotRequest): string | undefined => {
+    if (limit === undefined) return undefined;
+    const min = isEditor(r) ? input.editorMinFreeGB : undefined;
+    if (min && input.memFreeGB !== undefined && input.memFreeGB < min) return `${input.memFreeGB.toFixed(1)} GB memory free and an editor needs about ${min} GB (limits.minFreeRamGB)`;
+    return unityMemBlockReason(
+      {
+        ...input,
+        ciJobs: (input.ciJobs ?? 0) + (isTimed(r) ? 0 : (input.ciParked ?? 0)),
+        ciClaimGB: input.claimed?.ciClaimGB,
+        ...(ci ? { ciGrow: isTimed(r) ? { gb: ci.growGB, jobs: input.ciJobs ?? 0 } : { gb: ci.growGB + ci.parkedGB, jobs: ci.jobs } } : {}),
+        otherClaimGB: (input.claimed?.buildsGB ?? 0) + (input.claimed?.unityGB ?? 0) + promisedGB,
+        waitedLong: now - r.createdAt > UNITY_MEM_WAIT_MS,
+      },
+      kindOf(r),
+      r.count,
+    );
+  };
   const grant: string[] = [];
   const deny: { id: string; why: string }[] = [];
   const holding = (h: string) => holders.get(h) ?? 0;
   let waiting = reqs.filter((r) => r.grantedAt === undefined && !r.denied);
   // Refused at once: what can never fit, and a holder that held its slots while waiting too long.
   waiting = waiting.filter((r) => {
+    if (r.id.startsWith(`${EDITOR_ID}:`)) return true; // w10901: it holds nothing and starts by itself once it can
     const h = kept(r);
     let why: string | undefined;
-    if (!Number.isInteger(r.count) || r.count < 1) why = `asks for ${r.count} slots; ask for 1 or more`;
+    // w11267: a new slot only; a worker whose editor is up or whose run holds one goes on
+    const off = holding(r.holder) ? undefined : input.heavyBarOf?.(r.session);
+    if (off) why = `this computer takes no new heavy work (${off}). ${HEAVY_WORK_CARRY_ON}`;
+    else if (!Number.isInteger(r.count) || r.count < 1) why = `asks for ${r.count} slots; ask for 1 or more`;
     else if (limit !== undefined && r.count > limit) why = `needs ${r.count} Unity editors at once; this machine allows ${limit} (max_unity)`;
     else if (limit !== undefined && h > 0 && h + r.count > limit) why = `it holds ${h} (its own process${placeKeys.some((x) => x.holder === r.holder) ? ` or the editor of ${r.holder}` : ''}) and asks for ${r.count} more, more than the ${limit} this machine allows at once: release yours (stop the editor, end the other run) and ask for all ${h + r.count} at once`;
     else if (h > 0 && now - r.createdAt > (input.holderWaitMs ?? HOLDER_WAIT_MS)) why = `waited ${Math.round((now - r.createdAt) / 60_000)} min while holding ${h} slot(s); refused so the slots it holds stop stalling everyone: release them and ask again for all you need at once`;
@@ -564,14 +717,20 @@ export function assess(input: AssessInput): Assessment {
   const order = (a: SlotRequest, b: SlotRequest) => rank(b) - rank(a) || first(b) - first(a) || a.createdAt - b.createdAt || a.id.localeCompare(b.id);
   waiting.sort(order);
   const queue = [...waiting];
+  const memShort = new Map(waiting.flatMap((r) => (memWhy(r) ? [[r.id, memWhy(r)!] as [string, string]] : [])));
   const take = (r: SlotRequest) => {
     grant.push(r.id);
+    const gb = UNITY_PEAK_GB[kindOf(r)] * r.count;
+    promisedGB += gb;
+    unityClaimGB += gb;
     free -= r.count;
     holders.set(r.holder, holding(r.holder) + r.count);
   };
   let rest: SlotRequest[] = [];
   for (const r of waiting) {
-    if (!rest.length && !ramBlocked && r.count <= free) take(r);
+    // w10901: a timed run's own start passes one that waits on memory only: that memory may be a CI job's held for this very run.
+    const next = !rest.length || (isTimed(r) && rest.every((x) => x.count <= free));
+    if (next && r.count <= free && !memWhy(r)) take(r);
     else rest.push(r);
   }
   // Every slot in use kept by a waiter: nothing frees one by itself.
@@ -580,7 +739,7 @@ export function assess(input: AssessInput): Assessment {
     const heldByWaiters = [...blocked].reduce((n, k) => n + (usedOf.get(k) ?? 0), 0);
     if (heldByWaiters > 0 && heldByWaiters >= limit - free) {
       const fits = rest.find((r) => r.count <= free);
-      if (fits && !ramBlocked) {
+      if (fits && !memWhy(fits)) {
         take(fits);
         rest = rest.filter((r) => r !== fits);
       } else if (!fits) {
@@ -594,6 +753,24 @@ export function assess(input: AssessInput): Assessment {
     }
   }
   const head = rest[0];
+  const headShort = head && head.count <= free ? memWhy(head) : undefined;
+  const ramBlocked = allBlocked || !!headShort;
+  const ciHoldsIt = (r: SlotRequest): boolean => {
+    if (!(input.ciJobs || input.ciParked) || input.memFreeGB === undefined) return false;
+    const held = ci?.heldGB ?? 0;
+    return !unityMemBlockReason(
+      {
+        ...input,
+        ciJobs: 0,
+        memFreeGB: input.memFreeGB + held,
+        ...(input.ramPct !== undefined && input.memTotalGB ? { ramPct: input.ramPct - (100 * held) / input.memTotalGB } : {}),
+        otherClaimGB: (input.claimed?.unityGB ?? 0) + promisedGB,
+        waitedLong: now - r.createdAt > UNITY_MEM_WAIT_MS,
+      },
+      kindOf(r),
+      r.count,
+    );
+  };
   // w4620: whom priority put ahead of an older waiter (the oldest such one per request), for the log.
   const jumps: Assessment['jumps'] = [];
   for (const c of queue) {
@@ -620,8 +797,9 @@ export function assess(input: AssessInput): Assessment {
     }
   }
   for (const u of outside) heldBy.push(`${u.kind} pid ${u.pid} outside the gate`);
+  if (peerStarting) heldBy.push(`${peerStarting} about to start in this computer's other project`);
   const preempt: Preempt[] = [];
-  if (head && limit !== undefined && !ramBlocked && head.count > free) {
+  if (head && limit !== undefined && !allBlocked && head.count > free + peerStarting) {
     const want = prios.get(head.id) ?? 'low';
     const need = head.count - free;
     const headPair = input.pairOf?.(head.session);
@@ -646,8 +824,8 @@ export function assess(input: AssessInput): Assessment {
     why:
       raised(r) +
       (r === head
-        ? ramBlocked && r.count <= free
-          ? `RAM ${input.ramPct}% used${input.ramWords ? ` (${input.ramWords})` : ''}; new Unity launches wait below ${input.ramLimitPct ?? UNITY_RAM_PCT}%`
+        ? headShort
+          ? headShort
           : `needs ${r.count}, ${Math.max(0, free)} free (${limit === undefined ? used : `${limit - Math.max(0, free) - (free < 0 ? free : 0)} of ${limit}`} in use)${heldBy.length ? `; held by ${heldBy.join(', ')}` : ''}${takes}`
         : `behind ${i} earlier request${i === 1 ? '' : 's'}`),
   }));
@@ -657,7 +835,8 @@ export function assess(input: AssessInput): Assessment {
     limit,
     used: used + granted,
     starting,
-    free: limit === undefined ? Infinity : limit - used - granted,
+    unstarted: unstarted + granted,
+    free: limit === undefined ? Infinity : limit - used - granted - peerStarting,
     unity,
     interactive: unity.filter((u) => u.kind === 'interactive').length,
     batch: unity.filter((u) => u.kind === 'batch').length,
@@ -665,6 +844,9 @@ export function assess(input: AssessInput): Assessment {
     players: gamePlayers(input.procs, platform).length,
     overLimit: limit !== undefined && used > limit,
     ramBlocked,
+    memShort,
+    unityClaimGB,
+    ...(head && headShort ? { memHead: { id: head.id, label: head.label, since: head.createdAt, why: headShort, ciHoldsIt: ciHoldsIt(head) } } : {}),
     holders,
     grant,
     deny,
@@ -787,7 +969,7 @@ function writeAtomic(file: string, data: string) {
  * writeAtomic off the loop (w6695): the same file, written whole the same way. In the arbiter's look one write held BEAST's
  * daemon 14.7 s (2026-11-28 04:28Z, a busy disk).
  */
-async function writeAtomicAsync(file: string, data: string, beforeRename?: () => boolean): Promise<boolean> {
+async function writeAtomicAsync(file: string, data: string, beforeRename?: () => boolean | Promise<boolean>): Promise<boolean> {
   const tmp = `${file}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`;
   try {
     await fs.promises.writeFile(tmp, data);
@@ -795,9 +977,9 @@ async function writeAtomicAsync(file: string, data: string, beforeRename?: () =>
     await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
     throw e;
   }
-  // Last before the rename, on the loop: what reads the file it replaces (the arbiter's look reads another arbiter's
+  // Last before the rename: what reads the file it replaces (the arbiter's look reads another arbiter's
   // arbiter.json here, so nothing it writes meanwhile is overwritten unseen). False: the file is left as it is.
-  if (beforeRename && !beforeRename()) {
+  if (beforeRename && !(await beforeRename())) {
     await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
     return false;
   }
@@ -824,6 +1006,15 @@ function readJson<T>(file: string): T | undefined {
   }
 }
 
+/** readJson off the event loop (w9796): the arbiter's twin check read arbiter.json for 5.3 s on BEAST's F: (2026-12-18). */
+async function readJsonAsync<T>(file: string): Promise<T | undefined> {
+  try {
+    return JSON.parse(await fs.promises.readFile(file, 'utf8')) as T;
+  } catch {
+    return undefined;
+  }
+}
+
 const rm = (file: string) => fs.rmSync(file, { force: true });
 
 // ---------------------------------------------------------------- the arbiter (the daemon, or `unity-slot serve`)
@@ -841,6 +1032,21 @@ export interface ArbiterDeps {
   ramLimitPct?: number;
   /** w6411: Windows' commit charge for the RAM wait messages ("commit 123.0 of 127.8 GB"); undefined: not known. */
   ramWords?(): string | undefined;
+  /** w10285: available RAM / swap in GB and active CI jobs (w10901: and parked ones) for CI-aware Unity launch admission. */
+  memSnapshot?(): { availGB: number; totalGB: number; swapFreeGB?: number; swapTotalGB?: number } | undefined;
+  ciJobs?(): number | undefined;
+  ciParked?(): number | undefined;
+  /** w10901: AssessInput.timed and editorMinFreeGB, read at each look. */
+  timed?(): AssessInput['timed'];
+  editorMinFreeGB?(): number | undefined;
+  /** w10901: the count of claimed memory in the build gate (machine/memClaims.ts). Absent: nothing is claimed or read. */
+  memory?: Pick<UnityMemory, 'look' | 'others' | 'claim'>;
+  /** w11584: slots the other daemon on this worker root granted whose Unity has not started. */
+  peerStarting?(): number;
+  /** How long a claim stands before the others' are read again (CLAIM_SETTLE_MS); tests give 0. */
+  settleMs?: number;
+  /** w10901: the editor start of `holder` that waited for memory (Place.waitSince) has its turn: called with nothing awaited, so its place is editorUp at the next look. */
+  onEditorTurn?(holder: string): void;
   /** w6411: a grant is being written: the daemon's commit check says what it would have refused (warn-only). */
   onGrant?(r: { label: string; holder: string; count: number }): void;
   holderWaitMs?: number;
@@ -881,6 +1087,15 @@ export interface ArbiterDeps {
   log?(line: string): void;
 }
 
+/** How every refused editor start ends; shared/queueWaits.ts editorSlotRefusal knows it by these words. */
+const TRY_AGAIN = '. Try again once one ends (wake_me), or stop an editor you no longer need';
+
+/** build_gate.py reads the claims and writes its own within this: of two starts at one moment, each then sees the other's. */
+const CLAIM_SETTLE_MS = 250;
+
+/** A look older than this says nothing of who waits now (w11487). */
+const MEM_TURN_FRESH_MS = 2 * 60_000;
+
 export class UnitySlots {
   private readonly d: ArbiterDeps;
   /** This arbiter's own mark in arbiter.json: another one writing the same mailbox is told apart by it. */
@@ -888,7 +1103,7 @@ export class UnitySlots {
   private yielded = false;
   /** Other arbiters already reported, by instance. */
   private readonly foreign = new Set<string>();
-  private last?: { a: Assessment; reqs: SlotRequest[]; ramPct?: number; ramWords?: string; at: number };
+  private last?: { a: Assessment; reqs: SlotRequest[]; ramPct?: number; ramWords?: string; claimed?: MemClaimed; ciParked?: number; at: number };
   /** w4620: the priority jumps already logged ("<winner id>><overtaken id>"), so a poll does not repeat one. */
   private readonly jumpsLogged = new Set<string>();
   private overSince = 0;
@@ -988,27 +1203,99 @@ export class UnitySlots {
     return this.busy;
   }
 
-  private async look(): Promise<Assessment> {
+  /** One decision at a time (w10901): a look and an editor's start never both give the same memory or slot. */
+  private deciding: Promise<unknown> = Promise.resolve();
+  private alone<T>(f: () => Promise<T>): Promise<T> {
+    const run = this.deciding.then(f);
+    this.deciding = run.catch(() => undefined);
+    return run;
+  }
+
+  /** What assess reads of the machine now, but for the requests: nothing is awaited here. */
+  private input(procs: Proc[], places: Place[], claimed: MemClaimed | undefined): Omit<AssessInput, 'requests'> {
+    const mem = this.d.memSnapshot?.();
+    const ciJobs = this.d.ciJobs?.();
+    const ciParked = this.d.ciParked?.();
+    const timed = this.d.timed?.();
+    const editorMinFreeGB = this.d.editorMinFreeGB?.();
+    return {
+      platform: this.d.platform,
+      procs,
+      places,
+      limit: this.d.limit(),
+      now: this.d.now(),
+      ramPct: this.d.ramPct(),
+      ramLimitPct: this.d.ramLimitPct,
+      ...(mem ? { memFreeGB: mem.availGB, memTotalGB: mem.totalGB, swapFreeGB: mem.swapFreeGB, swapTotalGB: mem.swapTotalGB } : {}),
+      ...(ciJobs !== undefined ? { ciJobs } : {}),
+      ...(ciParked !== undefined ? { ciParked } : {}),
+      ...(timed ? { timed } : {}),
+      ...(claimed ? { claimed } : {}),
+      ...(editorMinFreeGB ? { editorMinFreeGB } : {}),
+      holderWaitMs: this.d.holderWaitMs,
+      peerStarting: this.d.peerStarting?.() ?? 0,
+      ...this.work(),
+    };
+  }
+
+  /**
+   * assess, and when it grants something: claim the memory first, let the claim stand a moment, and decide again on the
+   * claims as they are then (w10901). A CI step or a build that took the same memory meanwhile is seen, or sees this one.
+   */
+  private async decide(make: (claimed: MemClaimed | undefined) => AssessInput, procs: Proc[]): Promise<Assessment> {
+    const m = this.d.memory;
+    if (!m) return assess(make(undefined));
+    const claimed = await m.look(procs, unityProcesses(procs, this.d.platform), !!this.last?.a.memHead).catch((e: Error) => void this.d.log?.(`unity memory: look failed, nothing claimed: ${e.message}`));
+    let a = assess(make(claimed ?? undefined));
+    if (this.closed) return a;
+    if (a.grant.length && claimed && a.limit !== undefined) {
+      await m.claim(a.unityClaimGB);
+      await new Promise((r) => setTimeout(r, this.d.settleMs ?? CLAIM_SETTLE_MS));
+      const c = await m.others();
+      const before = claimed.others;
+      a = assess(make({ ...claimed, ciClaimGB: c.ciGB, buildsGB: claimed.buildsGB + c.workersGB - before.workersGB, others: c }));
+      if (this.closed) return a;
+    }
+    await m.claim(a.unityClaimGB);
+    return a;
+  }
+
+  private look(): Promise<Assessment> {
+    return this.alone(() => this.lookAlone());
+  }
+
+  private async lookAlone(): Promise<Assessment> {
     if (this.closed) throw new Error('the Unity slots arbiter is closed (its daemon stopped)');
     fs.mkdirSync(this.d.dir, { recursive: true });
-    const reqs = this.readRequests();
+    const mailed = this.readRequests();
     const procs = await this.d.procs();
-    const now = this.d.now();
-    const ramPct = this.d.ramPct();
     let ramWords: string | undefined;
     try {
       ramWords = this.d.ramWords?.();
     } catch {
       ramWords = undefined; // w6414: only words for a message; a failure changes no wait
     }
-    const work = this.work();
-    const a = assess({ platform: this.d.platform, procs, requests: reqs, places: this.places(), limit: this.d.limit(), now, ramPct, ramLimitPct: this.d.ramLimitPct, ramWords, holderWaitMs: this.d.holderWaitMs, ...work });
+    let reqs = mailed;
+    let seen!: AssessInput;
+    const a = await this.decide((claimed) => {
+      const places = this.places();
+      reqs = [...mailed, ...this.editorWaits(places)];
+      return (seen = { ...this.input(procs, places, claimed), requests: reqs, ramWords });
+    }, procs);
     if (this.closed) return a;
+    const { now, ramPct } = seen;
+    const work = { priorityOf: seen.priorityOf, requestsOf: seen.requestsOf, pairOf: seen.pairOf };
     this.preempt(a, reqs, now);
     const byId = new Map(reqs.map((r) => [r.id, r]));
     this.logJumps(a, byId);
     for (const id of a.grant) {
       const r = byId.get(id)!;
+      if (isEditor(r)) {
+        this.d.log?.(`unity slots: ${r.label} waited ${Math.round((now - r.createdAt) / 60_000)} min for memory and starts now (w10901)`);
+        r.grantedAt = now;
+        this.d.onEditorTurn?.(r.holder);
+        continue;
+      }
       const pair = work.pairOf?.(r.session);
       const requests = work.requestsOf?.(r.session) ?? [];
       const grant: GrantFile = { id, grantedAt: new Date(now).toISOString(), ...(r.session ? { priority: pair?.half === 'waiting' ? pair.from : work.priorityOf?.(r.session) } : {}), ...(requests.length ? { requests } : {}) };
@@ -1030,15 +1317,15 @@ export class UnitySlots {
       this.d.log?.(`unity slots: ${text}`);
       this.d.onEvent?.(text);
     }
-    this.last = { a, reqs, ramPct, ramWords, at: now };
+    this.last = { a, reqs, ramPct, ramWords, claimed: seen.claimed, ciParked: seen.ciParked, at: now };
     this.notices(a, now);
     // Another live arbiter on this mailbox (a second daemon on the same home folder, a test's daemon) grants past the
     // limit: the orchestrator hears of it once per arbiter, so it can be stopped. Read just before this look's own
     // arbiter.json replaces it (w6695: the write is awaited, and one read before it missed a twin written meanwhile).
     let checked = false;
-    const twin = (): boolean => {
+    const twin = async (): Promise<boolean> => {
       checked = true;
-      const cur = readJson<ArbiterFile>(arbiterFile(this.d.dir));
+      const cur = await readJsonAsync<ArbiterFile>(arbiterFile(this.d.dir));
       const other = !!cur?.instance && cur.instance !== this.instance && now - Date.parse(cur.at) <= ARBITER_FRESH_MS && this.d.alive(cur.pid);
       if (other && this.d.onNewerTwin && this.d.machine && cur!.machine === this.d.machine && cur!.startedAt && Date.parse(cur!.startedAt) > this.started) {
         // The same machine's newer daemon (an update started it beside this one): it keeps the mailbox, this one ends.
@@ -1060,7 +1347,7 @@ export class UnitySlots {
       // The next look writes it again; clients count it as gone only after a minute without one.
       this.d.log?.(`unity slots: could not write ${arbiterFile(this.d.dir)}: ${(e as Error).message}`);
       // A failed temporary write never reached the twin check: it runs on its own then, as before.
-      if (!checked) twin();
+      if (!checked) await twin();
     }
     return a;
   }
@@ -1071,10 +1358,23 @@ export class UnitySlots {
     return this.d.places().map((pl) => (pl.editorPid || !pl.path ? pl : { ...pl, editorPid: pidOf(pl.path) }));
   }
 
+  /** The editor starts that wait for memory, as requests of one slot at their sandbox's priority (w10901). */
+  private editorWaits(places: Place[]): SlotRequest[] {
+    return places
+      .filter((pl) => pl.waitSince !== undefined && !pl.editorUp)
+      .map((pl) => ({ ...this.editorRequest(pl.holder, pl.waitSince!), id: editorWaitId(pl.holder) }));
+  }
+
+  /** An editor's start as a request: its session is the editor's own (editor:<sandbox>), so it queues at that sandbox's priority (w4620). */
+  private editorRequest(holder: string, createdAt: number): SlotRequest {
+    const session = holder.startsWith('sandbox:') ? editorBenchSession(holder.slice('sandbox:'.length)) : undefined;
+    return { id: EDITOR_ID, holder, count: 1, pid: -1, label: `editor of ${holder}`, ...(session ? { session } : {}), createdAt };
+  }
+
   /** Each session's priority and requests: the deps' (tests) or priorities.json read now. */
-  private work(): Pick<AssessInput, 'priorityOf' | 'requestsOf' | 'pairOf'> {
+  private work(): Pick<AssessInput, 'priorityOf' | 'requestsOf' | 'pairOf' | 'heavyBarOf'> {
     const read = this.d.priorityOf && this.d.requestsOf && this.d.pairOf ? undefined : readSlotWork(this.d.root);
-    return { priorityOf: this.d.priorityOf ?? read!.priorityOf, requestsOf: this.d.requestsOf ?? read!.requestsOf, pairOf: this.d.pairOf ?? read!.pairOf };
+    return { priorityOf: this.d.priorityOf ?? read!.priorityOf, requestsOf: this.d.requestsOf ?? read!.requestsOf, pairOf: this.d.pairOf ?? read!.pairOf, heavyBarOf: heavyBarReader(this.d.root, this.d.now()) };
   }
 
   /**
@@ -1145,7 +1445,7 @@ export class UnitySlots {
       if (!this.ramSince) this.ramSince = now;
       else if (this.ramSince > 0 && now - this.ramSince > 10 * 60_000) {
         this.ramSince = -1; // told once per episode
-        this.d.onEvent?.(`${a.waiting.length} Unity launch(es) have waited 10 min on RAM (${this.last?.ramPct}% used${this.last?.ramWords ? `, ${this.last.ramWords}` : ''}; they start below ${this.d.ramLimitPct ?? UNITY_RAM_PCT}%). ${line}.`);
+        this.d.onEvent?.(`${a.waiting.length} Unity launch(es) have waited 10 min on RAM (${this.last?.ramPct}% used${this.last?.ramWords ? `, ${this.last.ramWords}` : ''}; they start below ${this.d.ramLimitPct ?? UNITY_RAM_PCT}% once the first one fits: ${a.waiting[0].why}). ${line}.`);
       }
     } else this.ramSince = 0;
   }
@@ -1180,23 +1480,52 @@ export class UnitySlots {
    * new request of one slot, behind everyone waiting before it. Undefined: yes; else why not. Fresh process list.
    */
   async startRefusal(holder: string): Promise<string | undefined> {
+    const v = await this.editorStart(holder);
+    return typeof v === 'object' ? `not started: ${v.wait}${TRY_AGAIN}` : v;
+  }
+
+  /**
+   * startRefusal, but `{ wait }` when a slot is free and only memory is short (w10901): the caller then waits in this queue
+   * (Place.waitSince) and starts by itself (onEditorTurn). `taken` is called on a yes with nothing awaited, so the pool
+   * marks the slot before any other look.
+   */
+  async editorStart(holder: string, taken?: () => void): Promise<string | { wait: string } | undefined> {
     const a0 = await this.tick();
-    if (this.d.limit() === undefined) return undefined;
-    const procs = await this.d.procs();
-    // w5324: the requests read now, after the process list: a look that granted a run while that list was read is seen
-    // (this.last was read before it, so the start and that run could both take the last slot). Nothing is awaited from
-    // here to the answer, and the pool marks the slot taken as soon as it hears yes (sandboxes.ts takeSlot).
-    const reqs = this.readRequests();
-    // w4620: the start carries the editor's own bench session (editor:<sandbox>), so it queues at that sandbox's priority.
-    const session = holder.startsWith('sandbox:') ? editorBenchSession(holder.slice('sandbox:'.length)) : undefined;
-    const probe: SlotRequest = { id: '~editor', holder, count: 1, pid: -1, label: `editor of ${holder}`, ...(session ? { session } : {}), createdAt: this.d.now() + 1 };
-    const a = assess({ platform: this.d.platform, procs, requests: [...reqs, probe], places: this.places(), limit: this.d.limit(), now: this.d.now(), ramPct: this.d.ramPct(), ramLimitPct: this.d.ramLimitPct, holderWaitMs: this.d.holderWaitMs, ...this.work() });
-    if (a.grant.includes(probe.id)) return undefined;
-    const why = a.deny.find((x) => x.id === probe.id)?.why ?? a.waiting.find((x) => x.id === probe.id)?.why ?? 'no free slot';
+    if (this.d.limit() === undefined) {
+      taken?.();
+      return undefined;
+    }
+    const a = await this.probe(holder, false);
+    if (a.grant.includes(EDITOR_ID)) {
+      taken?.();
+      return undefined;
+    }
+    const mine = a.waiting.find((x) => x.id === EDITOR_ID);
+    const first = a.waiting[0];
+    if (mine && a.free >= 1 && a.ramBlocked) return { wait: mine === first ? mine.why : `${mine.why}; the first waits: ${first.why}` };
+    const why = a.deny.find((x) => x.id === EDITOR_ID)?.why ?? mine?.why ?? 'no free slot';
     // Those that wait ahead of it: by position, as priority may put it before some that were queued earlier.
-    const mine = a.waiting.find((x) => x.id === probe.id);
     const ahead = mine ? mine.position - 1 : a.waiting.length;
-    return `not started: ${why}; ${countsLine(a0)}${ahead ? `; ${ahead} launch(es) wait ahead of it` : ''}${this.holdersPart()}. Try again once one ends (wake_me), or stop an editor you no longer need`;
+    return `not started: ${why}; ${countsLine(a0)}${ahead ? `; ${ahead} launch(es) wait ahead of it` : ''}${this.holdersPart()}${TRY_AGAIN}`;
+  }
+
+  /** w10901: why an editor start that has its slot (queued in the bench queue meanwhile) does not fit in the memory now. */
+  async editorMemShort(holder: string): Promise<string | undefined> {
+    return (await this.probe(holder, true)).memShort.get(EDITOR_ID);
+  }
+
+  /**
+   * One more editor for `holder` as assess sees it, on a fresh process list. w5324: the requests are read after that list,
+   * so a run granted while it was read is seen. `hasSlot`: its place holds the slot already.
+   */
+  private probe(holder: string, hasSlot: boolean): Promise<Assessment> {
+    return this.alone(async () => {
+      const procs = await this.d.procs();
+      return this.decide((claimed) => {
+        const places = this.places().map((pl) => (pl.holder !== holder ? pl : { ...pl, waitSince: undefined, ...(hasSlot ? { editorUp: false } : {}) }));
+        return { ...this.input(procs, places, claimed), requests: [...this.readRequests(), ...this.editorWaits(places), this.editorRequest(holder, this.d.now() + 1)] };
+      }, procs);
+    });
   }
 
   /** w5324: whether a request is in the mailbox at the last look and not refused (waiting or granted). */
@@ -1215,13 +1544,26 @@ export class UnitySlots {
    */
   async holds(): Promise<{ reqs: SlotRequest[]; unity: UnityProcess[] }> {
     await this.tick();
-    return { reqs: this.last?.reqs ?? [], unity: unityProcesses(await this.d.procs(), this.d.platform) };
+    return { reqs: (this.last?.reqs ?? []).filter((r) => !isEditor(r)), unity: unityProcesses(await this.d.procs(), this.d.platform) };
   }
 
   /** The counts as one line (shared/fleet.ts unitySlotsLine), or undefined before the first look. */
   line(): string | undefined {
     const r = this.report();
     return r && unitySlotsLine(r);
+  }
+
+  /** w11487: who waits for memory at the head of the queue, and what Unity here still grows into (GB), from the last look. */
+  memTurn(): MemTurn | undefined {
+    const l = this.last;
+    if (!l || this.d.now() - l.at > MEM_TURN_FRESH_MS) return undefined;
+    return { ...(l.a.memHead ? { head: l.a.memHead } : {}), unityGrowGB: l.a.unityClaimGB };
+  }
+
+  /** w11584: what the other daemon on this computer needs of this one's slots (machine/sharedRoot.ts), from the last look. */
+  forPeers(): PeerUnity | undefined {
+    const turn = this.memTurn();
+    return turn && { ...turn, unstarted: this.last!.a.unstarted };
   }
 
   /** For the portal (list_sandboxes, system_status, the dashboard), from the last look. */
@@ -1246,6 +1588,10 @@ export class UnitySlots {
         return { label: r.label, count: r.count, holder: r.holder, since: iso(r.createdAt), why: `${w.why}; priority ${l.a.priorities.get(w.id) ?? 'low'}`, position: w.position, ...(r.session ? { session: r.session } : {}) };
       }),
       granted: l.reqs.filter((r) => r.grantedAt !== undefined && !r.denied).map((r) => ({ label: r.label, count: r.count, holder: r.holder, since: iso(r.grantedAt!) })),
+      ...(l.a.unityClaimGB || l.claimed ? { claimedGB: Math.round(10 * ((l.claimed?.buildsGB ?? 0) + l.a.unityClaimGB)) / 10, ciClaimGB: Math.round(10 * (l.claimed?.ciClaimGB ?? 0)) / 10 } : {}),
+      ...(l.ciParked ? { ciParked: l.ciParked } : {}),
+      ...(l.a.memHead?.ciHoldsIt ? { ciHolds: { label: l.a.memHead.label, since: iso(l.a.memHead.since) } } : {}),
+      ...(l.claimed?.ci?.jobs ? { ciGrow: { gb: Math.round(10 * (l.claimed.ci.growGB + l.claimed.ci.parkedGB)) / 10, jobs: l.claimed.ci.jobs } } : {}),
       at: iso(l.at),
     };
   }
@@ -1285,10 +1631,9 @@ export const realClientDeps = (dir = slotsDir(), env: NodeJS.ProcessEnv = proces
 });
 
 /** The arbiter's file when it is fresh, else undefined (no FF Factory daemon here, or it is down). */
-export function arbiterNow(dir: string, now: number): ArbiterFile | undefined {
-  const f = readJson<ArbiterFile>(arbiterFile(dir));
-  return f && now - Date.parse(f.at) <= ARBITER_FRESH_MS ? f : undefined;
-}
+export const arbiterNow = (dir: string, now: number): ArbiterFile | undefined => freshArbiter(readJson<ArbiterFile>(arbiterFile(dir)), now);
+
+const freshArbiter = (f: ArbiterFile | undefined, now: number) => (f && now - Date.parse(f.at) <= ARBITER_FRESH_MS ? f : undefined);
 
 /** Where a request is: granted, refused (why), still waiting, or gone (released, or dropped by the arbiter). */
 export type SlotLook = { state: 'granted' } | { state: 'denied'; why: string } | { state: 'waiting' } | { state: 'gone' };
@@ -1317,10 +1662,27 @@ export function lookIn(dir: string, id: string): SlotLook {
   return fs.existsSync(reqFile(dir, id)) ? { state: 'waiting' } : { state: 'gone' };
 }
 
-/** Remove one request and its answers from a mailbox folder; true when it was there. */
+/** Remove one request and its answers from a mailbox folder; true when it was there. Synchronous: a client exits right after it. */
 export function releaseIn(dir: string, id: string): boolean {
   const had = fs.existsSync(reqFile(dir, id));
   for (const f of [reqFile(dir, id), grantFile(dir, id), denyFile(dir, id)]) rm(f);
+  return had;
+}
+
+const isThere = (p: string): Promise<boolean> => fs.promises.access(p).then(() => true, () => false);
+
+/** lookIn for the daemon, off its event loop (w11127). */
+async function lookInLater(dir: string, id: string): Promise<SlotLook> {
+  const deny = await readJsonAsync<{ why: string }>(denyFile(dir, id));
+  if (deny) return { state: 'denied', why: deny.why };
+  if (await isThere(grantFile(dir, id))) return { state: 'granted' };
+  return (await isThere(reqFile(dir, id))) ? { state: 'waiting' } : { state: 'gone' };
+}
+
+/** releaseIn for the daemon, off its event loop (w11127). */
+async function releaseInLater(dir: string, id: string): Promise<boolean> {
+  const had = await isThere(reqFile(dir, id));
+  for (const f of [reqFile(dir, id), grantFile(dir, id), denyFile(dir, id)]) await fs.promises.rm(f, { force: true });
   return had;
 }
 
@@ -1369,21 +1731,33 @@ export function rpcMailbox(env: NodeJS.ProcessEnv = process.env): SlotMailbox {
 /**
  * The daemon's side of rpcMailbox (w5545): the requests a caller files go in the protected queue folder `dir` with the
  * caller's session and holder (`sandbox:<its sandbox>`, else `pid:<pid>`), whatever the body said, and only the session
- * that filed a request may touch, look at or release it.
+ * that filed a request may touch, look at or release it. Its file calls run off the event loop (w11127: a status and a look
+ * took 11.7 and 5.3 s on BEAST), so the calls for one id go one after the other: nothing comes between a call's look at whose
+ * request it is and what it then does.
  */
 export function slotRpcHandlers(dir: string, o: { now?: () => number; filed?: () => void } = {}): Record<string, (c: Caller, b: Record<string, unknown>) => unknown> {
   const now = o.now ?? (() => Date.now());
-  const own = (c: Caller, b: Record<string, unknown>) => {
+  const turns = new Map<string, Promise<unknown>>();
+  const own = <T>(c: Caller, b: Record<string, unknown>, act: (id: string, f: RequestFile | undefined) => Promise<T>): Promise<T> => {
     const id = String(b.id ?? '');
     if (!ID.test(id)) throw new RpcRefused(`not a slot id: "${id.slice(0, 80)}"`);
-    const f = readJson<RequestFile>(reqFile(dir, id));
-    if (f && f.session !== c.session) throw new RpcRefused(`slot request ${id} is another session's`, 403);
-    return { id, f };
+    // Two ids that differ only in case are one file on Windows and macOS.
+    const key = id.toLowerCase();
+    const done = (turns.get(key) ?? Promise.resolve()).then(async () => {
+      const f = await readJsonAsync<RequestFile>(reqFile(dir, id));
+      if (f && f.session !== c.session) throw new RpcRefused(`slot request ${id} is another session's`, 403);
+      return act(id, f);
+    });
+    const tail = done.then(() => undefined, () => undefined);
+    turns.set(key, tail);
+    void tail.then(() => {
+      if (turns.get(key) === tail) turns.delete(key);
+    });
+    return done;
   };
   return {
-    'slots/status': () => ({ arbiter: arbiterNow(dir, now()) }),
-    'slots/request': (c, b) => {
-      const { id, f } = own(c, b);
+    'slots/status': async () => ({ arbiter: freshArbiter(await readJsonAsync<ArbiterFile>(arbiterFile(dir)), now()) }),
+    'slots/request': (c, b) => own(c, b, async (id, f) => {
       const pid = Number(b.pid);
       const count = Number(b.count);
       if (!Number.isInteger(pid) || pid <= 0) throw new RpcRefused('pid: the asking process, a positive integer');
@@ -1401,14 +1775,13 @@ export function slotRpcHandlers(dir: string, o: { now?: () => number; filed?: ()
         // A request filed again (the arbiter dropped it while its client was suspended) keeps its first time and place.
         createdAt: f?.createdAt ?? new Date(now()).toISOString(),
       };
-      fs.mkdirSync(dir, { recursive: true });
-      writeAtomic(reqFile(dir, id), JSON.stringify(body));
+      await fs.promises.mkdir(dir, { recursive: true });
+      await writeAtomicAsync(reqFile(dir, id), JSON.stringify(body));
       o.filed?.();
       return { id, holder: body.holder };
-    },
+    }),
     // w6695: the touch off the loop (it came right after a 6.9 s block on BEAST, 2026-11-28 04:28Z).
-    'slots/touch': async (c, b) => {
-      const { id, f } = own(c, b);
+    'slots/touch': (c, b) => own(c, b, async (id, f) => {
       if (f) {
         const t = new Date(now());
         try {
@@ -1418,15 +1791,9 @@ export function slotRpcHandlers(dir: string, o: { now?: () => number; filed?: ()
         }
       }
       return { held: !!f };
-    },
-    'slots/look': (c, b) => {
-      const { id, f } = own(c, b);
-      return { look: f ? lookIn(dir, id) : ({ state: 'gone' } as SlotLook) };
-    },
-    'slots/release': (c, b) => {
-      const { id, f } = own(c, b);
-      return { had: f ? releaseIn(dir, id) : false };
-    },
+    }),
+    'slots/look': (c, b) => own(c, b, async (id, f) => ({ look: f ? await lookInLater(dir, id) : ({ state: 'gone' } as SlotLook) })),
+    'slots/release': (c, b) => own(c, b, async (id, f) => ({ had: f ? await releaseInLater(dir, id) : false })),
   };
 }
 
@@ -1517,8 +1884,9 @@ export async function acquire(
 const USAGE = `unity-slot: take Unity slots on this machine before launching Unity (docs/unity-lifecycle.md, "Unity slots")
 
   unity-slot run [--count N] [--label TEXT] [--project PATH]... [--timeout MIN] [--bench shared|exclusive] -- <command> [args...]
-      wait for N slots (default 1), then for a ticket in the machine's bench queue (w1615: shared, the default, for a
-      build or batch compile; exclusive for a timed run), run the command, release both when it ends. A ticket revoked
+      wait for N slots (default 1; pass --count 0 for non-Unity work that only needs a bench ticket, such as FFU timing),
+      then for a ticket in the machine's bench queue (w1615: shared, the default, for a build or batch compile; exclusive
+      for a timed run), run the command, release both when it ends. A ticket revoked
       under it ends the command and exits 75 (run it again). A ticket it cannot take stops it before the command: exit 77
       when the machine takes no exclusive tickets (w1861: hand the timed run back), 69 when the queue's helper fails
       (w1860). FF_BENCH_TICKETS=off runs without one, and then it waits out another worker's timed run
@@ -1531,6 +1899,8 @@ const USAGE = `unity-slot: take Unity slots on this machine before launching Uni
       wait for N slots and hold them in the background (prints the slot id) until release or the ttl (default 120)
   unity-slot release <id>
   unity-slot status
+  unity-slot help
+      this text, as --help or -h anywhere before the -- of any subcommand; takes no slot and waits for nothing
   unity-slot serve --limit N [--dir DIR] [--for MIN]
       an arbiter for a machine whose daemon has none (tests); ends after MIN minutes when given
 
@@ -1550,6 +1920,17 @@ interface CliOpts {
   detach?: boolean;
   log?: string;
   rest: string[];
+}
+
+/**
+ * w11619: whether argv asks for help: `help` as the subcommand, or --help or -h anywhere before the command's `--` (what
+ * follows it is the command's own). `run --help` once queued for a slot. The internal subcommands (`__hold`) carry a
+ * caller's label as a plain word, so they are never read as a question.
+ */
+export function asksHelp(argv: string[]): boolean {
+  if (argv[0]?.startsWith('__')) return false;
+  const sep = argv.indexOf('--');
+  return argv[0] === 'help' || (sep < 0 ? argv : argv.slice(0, sep)).some((a) => a === '--help' || a === '-h');
 }
 
 export function parseCli(argv: string[]): { cmd: string; o: CliOpts } {
@@ -1692,6 +2073,12 @@ export function callerGone(caller: number, platform: NodeJS.Platform, readPpid: 
 const labelOf = (o: CliOpts) => o.label ?? (o.rest.map((a) => path.basename(a)).join(' ').slice(0, 80) || 'unity-slot');
 
 export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  if (argv[0] === '__keep') return keep(argv.slice(1), env);
+  // w11619: before anything is parsed, waited for or written.
+  if (asksHelp(argv)) {
+    process.stdout.write(`${USAGE}\n`);
+    return 0;
+  }
   const { cmd, o } = parseCli(argv);
   const dir = o.dir ?? slotsDir(env);
   // w5545: --dir names a mailbox folder to use as is (tests, a hand-run `serve`); otherwise an agent asks the daemon.
@@ -1717,31 +2104,36 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     const lock = benchLockPath(undefined, env);
     const inside = heldTicket(lock, env, isAlive);
     let timeoutMs = o.timeoutMs;
-    if (inside && held < o.count) {
+    const needSlot = o.count > 0 && held < o.count;
+    // w11443: --count 0 takes no Unity slot (and no Unity memory check) but still takes a bench ticket unless already inside one.
+    const needTicket = !inside && !(held > 0 && held >= o.count) && !env.FF_BENCH_TICKET;
+    if (inside && needSlot) {
       timeoutMs = Math.min(timeoutMs ?? Infinity, HELD_WAIT_CAP_MS);
       d.say(`this process holds the bench lock (${inside.ticket} ${inside.mode}): a Unity slot is waited for at most ${HELD_WAIT_CAP_MS / 1000} s under it (w1615). Take the slot before bench_lock instead.`);
     }
     // w1894: no new Unity run while a person plays the game on this machine (machine/personPlay.ts): it waits, before it
     // takes a slot or a ticket, until the hold's grace after the game closes. A run nested in one already going is left.
-    if (!inside && held < o.count && env.FF_WORKER_ROOT) {
+    if (!inside && needSlot && env.FF_WORKER_ROOT) {
       let said = '';
       for (let why = personHoldReason(env.FF_WORKER_ROOT); why; why = personHoldReason(env.FF_WORKER_ROOT)) {
         if (why !== said) d.say(`waiting: no new Unity run starts while a person plays here (w1894): ${(said = why)}. Hand the work back to your orchestrator for another machine if it cannot wait.`);
         await d.sleep(30_000);
       }
     }
-    if (held >= o.count) d.say(`inside a run that holds ${held} slot(s): no new slot`);
+    if (o.count === 0) d.say('no Unity slot requested (--count 0)');
+    else if (held >= o.count) d.say(`inside a run that holds ${held} slot(s): no new slot`);
     else h = await acquire(d, { count: o.count, label: labelOf(o), holder, projects: o.projects, session: env.FF_SESSION_ID || undefined, timeoutMs });
     // Then the bench ticket (slot first, ticket second: the queue's deadlock rule). A nested run reuses its parent's.
     let ticket: TicketLike | undefined;
-    let ticketName = inside?.ticket;
-    if (!inside && held < o.count && env.FF_BENCH_TICKETS !== 'off') {
+    let ticketName = inside?.ticket ?? env.FF_BENCH_TICKET;
+    if (needTicket && env.FF_BENCH_TICKETS !== 'off') {
       const projectArg = o.rest.findIndex((a) => /^-projectpath$/i.test(a));
       const mode = o.bench ?? (env.FF_UNITY_SLOT_BENCH === 'exclusive' ? 'exclusive' : 'shared');
+      const what = `${o.count > 0 ? 'unity' : 'bench'}: ${labelOf(o)}`;
       // w5545: an agent's run takes its ticket through the daemon, which holds it under the agent's own session.
       const t: { ticket?: TicketLike; why?: string } = rpcAvailable(env)
-        ? { ticket: await new RpcBenchTicket({ mode, what: `unity: ${labelOf(o)}`, env }).take() }
-        : benchTicketFor({ mode, what: `unity: ${labelOf(o)}`, checkouts: [...o.projects, projectArg >= 0 ? o.rest[projectArg + 1] : undefined, env.FF_SANDBOX_PATH, process.cwd()], root: env.FF_WORKER_ROOT, env });
+        ? { ticket: await new RpcBenchTicket({ mode, what, env }).take() }
+        : benchTicketFor({ mode, what, checkouts: [...o.projects, projectArg >= 0 ? o.rest[projectArg + 1] : undefined, env.FF_SANDBOX_PATH, process.cwd()], root: env.FF_WORKER_ROOT, env });
       let refused = t.why;
       if (!refused) {
         ticket = t.ticket;
@@ -1770,7 +2162,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     }
     // w1860: a run with no ticket of its own (FF_BENCH_TICKETS=off; one that cannot be taken stops above) still never starts beside
     // another worker's timed run: it waits for that turn to end, as its ticket would have.
-    if (!inside && !ticket && held < o.count && env.FF_WORKER_ROOT) {
+    if (needTicket && !ticket && env.FF_WORKER_ROOT) {
       let said = '';
       for (let why = foreignTimedHold(env.FF_WORKER_ROOT, env.FF_SESSION_ID || undefined); why; why = foreignTimedHold(env.FF_WORKER_ROOT, env.FF_SESSION_ID || undefined)) {
         if (why !== said) d.say(`waiting for another worker's timed run to end before this run starts (w1860: no build or test run beside it): ${(said = why)}`);
@@ -1785,6 +2177,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     const child = spawn(run.cmd, run.args, {
       stdio: 'inherit',
       shell: run.shell,
+      windowsHide: true,
       env: { ...childEnv, FF_UNITY_SLOT_HELD: String(Math.max(held, o.count)), ...(h?.id ? { FF_UNITY_SLOT_ID: h.id } : {}), ...(ticketName ? { FF_BENCH_TICKET: ticketName } : {}) },
     });
     process.on('SIGINT', () => child.kill('SIGINT'));
@@ -1803,8 +2196,8 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     for (const out of [process.stdout, process.stderr]) out.on('error', () => undefined);
     process.on('SIGTERM', () => stopRun('stopped (SIGTERM): ending the run and what it started (w1874)'));
     process.on('SIGHUP', () => stopRun('stopped (SIGHUP: its terminal or task ended): ending the run and what it started (w1874)'));
-    // A detached run (w4740) left its caller on purpose: the session's leftovers sweep and SIGTERM end it instead.
-    const caller = job ? 0 : process.ppid;
+    // A detached run (w4740) left the call that started it on purpose; its caller is its keeper (w11619), there until it ends.
+    const caller = process.ppid;
     const callerWatch = setInterval(() => {
       if (callerGone(caller, process.platform)) stopRun(`its caller (pid ${caller}) is gone, so nobody will use the result: ending the run and what it started (w1874)`);
     }, CALLER_WATCH_MS);
@@ -1812,9 +2205,11 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     // release) ends the run: its helper is a service owner and stops nothing itself, and a build that went on ran beside
     // the timed run granted next (the bench_queue.py `run` does the same: SIGTERM to the tree, then a hard stop).
     let revoked: string | undefined;
+    const news = ticketNews(ticketName);
     const watch = ticket
       ? setInterval(() => {
           const s = ticket!.state();
+          if (!revoked && child.exitCode === null) for (const line of news(s, ticket instanceof RpcBenchTicket ? ticket.loss : undefined)) d.say(`bench queue: ${line}`);
           if (revoked || s.kind !== 'failed' || !/^revoked/.test(s.line) || child.exitCode !== null || !child.pid) return;
           revoked = s.line;
           d.say(`bench queue: ${s.line}`);
@@ -1848,9 +2243,8 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
   if (cmd === 'acquire') {
     // The holder is a detached process of its own (it outlives this call and the agent's shell); it writes the request.
     const id = `${Date.now().toString(36)}-h-${randomBytes(3).toString('hex')}`;
-    const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), import.meta.filename, '__hold', id, String(o.count), labelOf(o), String(o.ttlMs), ...o.projects.flatMap((p) => ['--project', p])];
-    const child = spawn(process.execPath, args, { detached: true, stdio: 'ignore', windowsHide: true, env: { ...env, FF_UNITY_SLOTS: dir } });
-    child.unref();
+    const args = ['__hold', id, String(o.count), labelOf(o), String(o.ttlMs), ...o.projects.flatMap((p) => ['--project', p])];
+    spawnKept(args, 'ignore', { ...env, FF_UNITY_SLOTS: dir });
     const answer = path.join(dir, `hold-${id}.json`);
     for (;;) {
       const a = readJson<{ ok: boolean; text: string; id?: string }>(answer);
@@ -1923,7 +2317,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
       now: () => Date.now(),
       limit: () => limit,
       places: () => [],
-      ramPct: () => Math.round((100 * (os.totalmem() - os.freemem())) / os.totalmem()),
+      ramPct: () => ramUsedPct(),
       log: (line) => process.stdout.write(`${new Date().toISOString()} ${line}\n`),
       onEvent: (text) => process.stdout.write(`${new Date().toISOString()} EVENT ${text}\n`),
     });
@@ -1937,7 +2331,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     return 0;
   }
   process.stdout.write(`${USAGE}\n`);
-  return cmd === 'help' || cmd === '--help' ? 0 : 2;
+  return 2;
 }
 
 /** A detached run's job id (w4740). */
@@ -1966,6 +2360,42 @@ interface JobFile {
 }
 
 /**
+ * How `run --detach` and `acquire` start a process that outlives this call (w11619): a keeper (`__keep`), detached, which
+ * starts the real process and stays as its parent until it ends. Both steps are needed on Windows:
+ * - KEEPER_SPAWN: node puts every child it starts without `detached` in a job object that kills them when node itself exits
+ *   (libuv's kill-on-close job; unref() does not change it), so the job died with the `unity-slot` call that started it.
+ * - KEPT_SPAWN (w11317): `detached` is DETACHED_PROCESS, a process with no console, and at Low integrity each console
+ *   program under it then leaked an `OpenConsole.exe -Embedding`. Without it windowsHide is CREATE_NO_WINDOW: a hidden
+ *   console for the job and all it starts. The keeper has none, and starts nothing but the job.
+ * The same on every OS: the keeper is also the live owner the build reaper looks for (machine/unityReaper.ts ownerOf).
+ */
+export const KEEPER_SPAWN = { detached: true, windowsHide: true } as const;
+export const KEPT_SPAWN = { windowsHide: true } as const;
+
+const selfArgs = (args: string[]) => [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), import.meta.filename, ...args];
+
+/** Start `unity-slot <args>` under a keeper; the keeper's pid (it ends when the kept process does). */
+function spawnKept(args: string[], stdio: StdioOptions, env: NodeJS.ProcessEnv): number | undefined {
+  const child = spawn(process.execPath, selfArgs(['__keep', ...args]), { ...KEEPER_SPAWN, stdio, env });
+  child.on('error', () => undefined); // no pid: the caller says so
+  child.unref();
+  return child.pid;
+}
+
+/** The keeper: run `unity-slot <args>`, pass a polite stop on to it, and exit with its code. */
+function keep(args: string[], env: NodeJS.ProcessEnv): Promise<number> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, selfArgs(args), { ...KEPT_SPAWN, stdio: 'inherit', env });
+    for (const sig of ['SIGTERM', 'SIGHUP', 'SIGINT'] as const) process.on(sig, () => child.kill(sig));
+    child.on('error', (e) => {
+      process.stderr.write(`unity-slot: the job did not start: ${e.message}\n`);
+      resolve(127);
+    });
+    child.on('exit', (code, sig) => resolve(code ?? (sig ? 128 : 1)));
+  });
+}
+
+/**
  * w4740 (r290, w4488 on LothDesktop, 2026-11-17): a build started as `unity-slot run` in a background task queued 1 h 50 min
  * for a slot and was killed with its task at Claude Code's 2 h limit, 10 min into the build: the queue's time counts
  * toward the task's. `run --detach` runs the same `run` in a process of its own (its own session or process group, not the
@@ -1984,14 +2414,7 @@ function startDetached(argv: string[], o: CliOpts, dir: string, env: NodeJS.Proc
   const fd = fs.openSync(log, 'a');
   let pid: number | undefined;
   try {
-    const child = spawn(process.execPath, [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), import.meta.filename, ...args], {
-      detached: true,
-      stdio: ['ignore', fd, fd],
-      windowsHide: true,
-      env: { ...env, FF_UNITY_SLOT_JOB: id, FF_UNITY_SLOTS: dir },
-    });
-    child.unref();
-    pid = child.pid;
+    pid = spawnKept(args, ['ignore', fd, fd], { ...env, FF_UNITY_SLOT_JOB: id, FF_UNITY_SLOTS: dir });
   } finally {
     fs.closeSync(fd);
   }

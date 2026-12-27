@@ -14,6 +14,7 @@
 // prints it, no model call) in a fresh private HOME holding the entry's files, and once at sign-in with a one-word prompt; when agy
 // refreshed the sign-in during a check, the vault takes the new files. Every agy process gets a minimal environment of its own
 // (never the portal's), and everything it prints is masked before it is kept.
+import { fencedFiles, type FencedOp } from "./fencedFiles.ts";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -25,7 +26,7 @@ import {
   type VaultEntryMeta,
 } from "./vault.ts";
 import { PINNED_AGY } from "./uvGhPin.ts";
-import type { AgyAccountHealth, AgyPlan, AgyQuotaGroup, AgySignInView, UsageMeter } from "../shared/types.ts";
+import type { AgyAccountHealth, AgyPlan, AgyQuotaGroup, AgySignInView, UsageMeter, VaultShare } from "../shared/types.ts";
 
 /** How often each sign-in's quota is read when the portal gives no interval (AgyDeps.checkEveryMs). */
 export const AGY_CHECK_EVERY_MS = 15 * 60_000;
@@ -68,6 +69,8 @@ export interface AgyDeps {
   checkEveryMs?: () => number;
   /** w9226: called whenever `agy usage` returns a Gemini quota reading, so QuotaCalibration can record the time series. */
   onQuota?: (sample: { at: string; name: string; fingerprint: string; weeklyPct?: number; weeklyResetsAt?: string; fiveHourPct?: number; fiveHourResetsAt?: string }) => void;
+  /** w10805: on a cell with an active hub broker lease, returns true for `fromHub` sign-ins so the cell skips `agy usage` & Google OAuth refresh. */
+  skipCheck?: (entry: VaultEntryMeta) => boolean;
   fetch?: (url: string) => Promise<{
     ok: boolean;
     status: number;
@@ -238,17 +241,32 @@ export function collectBundle(home: string): string | undefined {
   return agyBundleProblem(value) ? undefined : value;
 }
 
-/** Write an entry's files into `home` (folders 700, files 600). */
-export function restoreBundle(home: string, value: string): void {
+/**
+ * Write an entry's files into `home` (folders 700, files 600). In a fenced project's agent host a node inside the fence writes them
+ * (fencedFiles.ts, w11555): the run's temp folder, `home` in it, is the run's to change, so a link may stand there at any moment.
+ */
+export async function restoreBundle(home: string, value: string): Promise<void> {
   if (agyBundleProblem(value))
     throw new Error("not an Antigravity CLI sign-in");
   const files = (JSON.parse(value) as { files: Record<string, string> }).files;
+  const ops: FencedOp[] = [];
   for (const [rel, b64] of Object.entries(files)) {
     const full = path.join(home, ...rel.split("/"));
     if (!full.startsWith(home + path.sep))
       throw new Error("a sign-in file outside its home");
-    fs.mkdirSync(path.dirname(full), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(full, Buffer.from(b64, "base64"), { mode: 0o600 });
+    ops.push({
+      op: "file",
+      path: full,
+      data: Buffer.from(b64, "base64"),
+      mode: 0o600,
+      dirMode: 0o700,
+    });
+  }
+  if (await fencedFiles(ops, 60_000)) return;
+  for (const o of ops) {
+    if (o.op !== "file") continue;
+    await fs.promises.mkdir(path.dirname(o.path), { recursive: true, mode: 0o700 });
+    await fs.promises.writeFile(o.path, o.data, { mode: 0o600 });
   }
 }
 
@@ -341,7 +359,7 @@ export class AgyRunner {
 
   private exec(cmd: string, args: string[], cwd: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      const p = nodeSpawn(cmd, args, { cwd, stdio: "ignore" });
+      const p = nodeSpawn(cmd, args, { cwd, stdio: "ignore", windowsHide: true });
       p.on("error", reject);
       p.on("exit", (c) =>
         c === 0 ? resolve() : reject(new Error(`${cmd} exited ${c}`)),
@@ -359,7 +377,7 @@ export class AgyRunner {
   /** agy in a pseudo-terminal (it shows its sign-in only on one; measured: piped, it asks for a -p prompt). */
   pty(agy: string, args: string[], home: string): ChildProcess {
     const sp =
-      this.d.spawn ?? ((c, a, o) => nodeSpawn(c, a, { ...o, stdio: "pipe" }));
+      this.d.spawn ?? ((c, a, o) => nodeSpawn(c, a, { ...o, stdio: "pipe", windowsHide: true }));
     // w8912: Windows has no pty module, and needs none: `agy acp --login` with plain pipes prints the sign-in link and
     // "Then paste the authorization code ... and press Enter:", reads the code from stdin and exits once signed in, and it
     // waits for the code without a limit (measured on LothDesktop, agy 1.5.23: still waiting at 100 s; `agy -p` gives up
@@ -384,7 +402,7 @@ export class AgyRunner {
     const sp =
       this.d.spawn ??
       ((c, a, o) =>
-        nodeSpawn(c, a, { ...o, stdio: ["ignore", "pipe", "pipe"] }));
+        nodeSpawn(c, a, { ...o, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }));
     const t0 = Date.now();
     return new Promise((resolve) => {
       const p = sp(agy, args, { cwd: home, env: agyEnv(home, this.d.platform ?? process.platform) });
@@ -555,8 +573,10 @@ export class AgyAccounts {
   }
 
   private base(e: VaultEntryMeta): AgyAccountHealth {
-    const seen = this.prints.get(e.name) ?? new Set<string>();
+    const key = e.id || e.name;
+    const seen = this.prints.get(key) ?? this.prints.get(e.name) ?? new Set<string>();
     seen.add(e.fingerprint);
+    this.prints.set(key, seen);
     this.prints.set(e.name, seen);
     return {
       name: e.name,
@@ -614,6 +634,7 @@ export class AgyAccounts {
       if (!live.has(n)) this.health.delete(n);
     this.notify();
     for (const { entry, token } of all) {
+      if (this.d.skipCheck?.(entry)) continue;
       const h = this.health.get(entry.name);
       const fresh = this.seen.get(entry.name) === undefined;
       if (
@@ -634,6 +655,43 @@ export class AgyAccounts {
     }
   }
 
+  /**
+   * w10805: apply hub-authoritative Antigravity sign-in health & quota on a cell for `hubNames` (fromHub sign-ins only),
+   * without running `agy usage` or Google OAuth refresh on the cell. Returns true if anything changed.
+   */
+  applyHubState(
+    items: readonly { name: string; fingerprint: string; owner?: string; email?: string; checkedAt: number; ok: boolean; error?: string; model?: string; quota?: AgyQuotaGroup[]; usage?: string[] }[],
+    hubNames: ReadonlySet<string>,
+  ): boolean {
+    let dirty = false;
+    for (const item of items) {
+      if (!hubNames.has(item.name)) continue;
+      const next: AgyAccountHealth = {
+        name: item.name,
+        fingerprint: item.fingerprint,
+        checkedAt: item.checkedAt,
+        ok: item.ok,
+        ...(item.owner ? { owner: item.owner } : {}),
+        ...(item.email ? { email: item.email } : {}),
+        ...(item.error ? { error: item.error } : {}),
+        ...(item.model ? { model: item.model } : {}),
+        ...(item.quota ? { quota: item.quota } : {}),
+        ...(item.usage ? { usage: item.usage } : {}),
+      };
+      const prev = this.health.get(item.name);
+      if (!prev || JSON.stringify(prev) !== JSON.stringify(next)) {
+        this.health.set(item.name, next);
+        this.seen.set(item.name, item.fingerprint);
+        const seenPrints = this.prints.get(item.name) ?? new Set<string>();
+        seenPrints.add(item.fingerprint);
+        this.prints.set(item.name, seenPrints);
+        dirty = true;
+      }
+    }
+    if (dirty) this.notify();
+    return dirty;
+  }
+
   /** One check in a fresh private HOME: `agy usage`, and the one-word prompt when asked; the vault takes refreshed files. */
   async check(
     entry: VaultEntryMeta,
@@ -648,7 +706,7 @@ export class AgyAccounts {
     let home: string | undefined;
     try {
       home = this.runner.home();
-      restoreBundle(home, value);
+      await restoreBundle(home, value);
       const u = await this.runner.run(["usage"], home);
       const lines = u.out
         .split("\n")
@@ -840,8 +898,8 @@ export class AgySignIn {
     this.cur = undefined;
   }
 
-  /** Start agy's sign-in and wait for its Google link (up to a minute). */
-  async start(name: string, owner: string | undefined): Promise<AgySignInView> {
+  /** Start agy's sign-in and wait for its Google link (up to a minute). Defaults to `share: 'anyone'` (portal pool, w10804). */
+  async start(name: string, owner: string | undefined, share: VaultShare = "anyone"): Promise<AgySignInView> {
     const v = this.view();
     if (
       v &&
@@ -868,6 +926,7 @@ export class AgySignIn {
       id: crypto.randomBytes(6).toString("hex"),
       name,
       ...(owner ? { owner } : {}),
+      share,
       state: "starting",
       startedAt: this.now(),
     };
@@ -983,7 +1042,7 @@ export class AgySignIn {
         kind: "antigravity",
         value: bundle!,
         ...(c.view.owner ? { owner: c.view.owner } : {}),
-        share: "owner",
+        share: c.view.share ?? "anyone",
       });
     } catch (e) {
       this.end(

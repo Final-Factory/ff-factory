@@ -3,8 +3,9 @@
 // FFBox's host posts it to POST /api/intake/ffbox with a key scoped to that endpoint alone. This is the check of that
 // body and what it becomes in the ledger. Pure: server/intake.ts files it.
 import { z } from 'zod';
-import { classifyBug, cleanBlock, cleanLine, quoteUntrusted } from './intakeRules.ts';
+import { classifyBug, cleanBlock, cleanLine, quoteUntrusted, stopPolicy, type StopKind } from './intakeRules.ts';
 import { DiagnosisSchema, type Diagnosis } from './diagnosisRules.ts';
+import { HandoffSchema, type Handoff } from './reportRules.ts';
 import { MAX_ATTACHMENTS } from '../shared/attachments.ts';
 import { digestFromFfbox, digestFromPlayer } from '../shared/intakeDigest.ts';
 import type { WorkSource, WorkTriage } from '../shared/types.ts';
@@ -41,12 +42,18 @@ export type Escalation = z.infer<typeof EscalationSchema>;
 
 /**
  * The body checked, or what was wrong with it: field names and rules, never the values. `source: "intake"` is FFBox's
- * finished intake diagnosis (w361, server/diagnosisRules.ts), with no Discord fields; anything else is Max's escalation,
+ * finished intake diagnosis (w361, server/diagnosisRules.ts), with no Discord fields, and `source: "report"` player reports
+ * it hands over undiagnosed (w10217, server/reportRules.ts); anything else is Max's escalation,
  * whose strict schema refuses a `source` field, so a Discord-less body is accepted only as a diagnosis.
  */
-export function parseEscalation(raw: unknown): { escalation: Escalation } | { diagnosis: Diagnosis } | { error: string } {
+export function parseEscalation(raw: unknown): { escalation: Escalation } | { diagnosis: Diagnosis } | { handoff: Handoff } | { error: string } {
   const why = (issues: z.core.$ZodIssue[]) => issues.slice(0, 5).map((i) => `${i.path.join('.') || '(body)'}: ${i.message}`).join('; ');
-  if (raw && typeof raw === 'object' && !Array.isArray(raw) && (raw as Record<string, unknown>).source === 'intake') {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>).source : undefined;
+  if (source === 'report') {
+    const h = HandoffSchema.safeParse(raw);
+    return h.success ? { handoff: h.data } : { error: why(h.error.issues) };
+  }
+  if (source === 'intake') {
     const d = DiagnosisSchema.safeParse(raw);
     return d.success ? { diagnosis: d.data } : { error: why(d.error.issues) };
   }
@@ -61,11 +68,24 @@ const KIND_WORDS: Record<Escalation['kind'], string> = { bug: 'Discord bug', des
  * FF Factory's own triage (w39), never Max's word for it: a bug is classified by the same fixed rules as any Discord
  * report, over the player's words and Max's title; a design question or escalation always needs a human.
  */
+/** The player's words an escalation is read by. */
+export const escalationWords = (e: Escalation) => ({ title: cleanLine(e.title, 200), text: cleanBlock(e.report ?? '', 4000) });
+
 export function escalationTriage(e: Escalation): WorkTriage {
   const max = e.maxClass === 'obvious-bug' ? 'obvious bug' : 'needs a human';
   if (e.kind !== 'bug') return { class: 'needs-human', reason: `needs a human: a ${e.kind === 'design' ? 'design decision' : 'developer decision'} Max escalated (Max's call: ${max})` };
-  const t = classifyBug({ title: cleanLine(e.title, 200), text: cleanBlock(e.report ?? '', 4000), version: e.version });
+  const t = classifyBug({ ...escalationWords(e), version: e.version });
   return { class: t.class, reason: `${t.reason} (Max's call: ${max})` };
+}
+
+/**
+ * The triage of a bug Max passes on from a thread when the player's words say the game crashed, hung or desynced (w11574):
+ * worked at once under that policy and its daily cap. Undefined for every other escalation, and for a report a person
+ * reads first (stopWaits): escalationTriage decides those.
+ */
+export function escalationStop(e: Escalation): { triage: WorkTriage; policy: 'crash' | 'desync'; kind: StopKind } | undefined {
+  if (e.kind !== 'bug') return undefined;
+  return stopPolicy(escalationWords(e), 'passed on by Max');
 }
 
 export function escalationTitle(e: Escalation): string {

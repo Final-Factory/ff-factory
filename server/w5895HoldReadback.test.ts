@@ -438,20 +438,20 @@ test('w5895: a lift in the person\'s own turn while config placement.hold still 
   assert.match(l.text, /config placement\.hold still holds pc/);
 });
 
-test('w5895: a lift asked while nothing holds the machine is spent at once, so it cannot lift a later drain of someone else\'s (P3)', async (t) => {
+test('w5895: a lift asked while nothing holds the machine is not recorded, so it cannot lift a later drain of someone else\'s (P3)', async (t) => {
   const env = await heldScene(t);
   const disp = env.dispatcher();
   asTurn(env.chat(LOTH), 'system');
   const ask = await env.call(env.chat(LOTH).info, 'update_work', { id: 'w5814', hold: { machine: 'pc', action: 'lift' }, words: 'Lift the hold on LothDesktop' });
   assert.ok(!ask.isError, ask.text);
   assert.match(ask.text, /LIFT ALREADY IN FORCE on pc/);
-  assert.equal(env.store.work.get('w5814')!.holdAsk?.set?.by, 'already in force when asked');
+  assert.equal(env.store.work.get('w5814')!.holdAsk, undefined, 'nothing to set, so nothing is recorded (w11585)');
   asTurn(disp, 'human');
   assert.ok(!(await env.call(disp.info, 'hold_machine', { machine: 'pc', action: 'hold', words: 'Ben: hold new work on pc for the build', who: 'Ben' })).isError);
   asTurn(disp, 'system');
   assert.doesNotMatch((await env.call(disp.info, 'system_status', {})).text, /ASKED, NOT SET/);
   const lift = await env.call(disp.info, 'hold_machine', { machine: 'pc', action: 'lift', work_id: 'w5814' });
-  assert.ok(lift.isError, `the spent lift ask opens nothing: ${lift.text}`);
+  assert.ok(lift.isError, `the lift ask opens nothing: ${lift.text}`);
   assert.ok(env.store.machines.get('pc')!.drain, 'the newer drain stays');
 });
 

@@ -1,0 +1,1 @@
+- **Windows Low copies (`LowCopies`)**: self-grant `WRITE_OWNER` on `.part` (while still Medium) and `Full` on `tools/low` when a fresh root inherits only `Authenticated Users:(M)` (such as BEAST's `F:\ff-wingman` child daemon), fixing `Access is denied` on every start (w11516).

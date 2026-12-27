@@ -10,6 +10,8 @@ import { ghChecks } from './blockerWatch.ts';
 import { githubNetEnv } from '../machine/daemon.ts';
 import { GITHUB_HELPER } from './launch.ts';
 import { setAppConfig, OWNER_ONLY_KEYS } from './appConfig.ts';
+import { resetGhThrottle } from './ghThrottleHub.ts';
+import { GhThrottle } from '../shared/ghThrottle.ts';
 import type { RunOptions, RunResult } from './proc.ts';
 import type { Config } from './config.ts';
 
@@ -477,6 +479,10 @@ test('rate limit (w1186): a portal gh call that GitHub rate limits is neither a 
   const gh = fakeGh(() => (limited ? [1, '', 'gh: API rate limit exceeded for user ID 10092359. If you reach out to GitHub Support for help, please include the request ID ABCD:1234 (HTTP 403)'] : [0, '{"state":"OPEN"}', '']));
   const g = tokens(vault, { githubFromVault: true }, gh.run, { probePortalLogin: false });
   const loth = () => g.list().find((h) => h.name === 'vault-lothsahn-github')!;
+  // w9813: each call on a fresh GitHub throttle whose cool-down outlasts the portal's patience, so a refusal comes back at once.
+  const fresh = () => resetGhThrottle(new GhThrottle({ coolMinMs: 3_600_000, coolMaxMs: 3_600_000 }));
+  t.after(() => resetGhThrottle());
+  fresh();
   const r = await g.runner('lothsahn', 'CI on #1')('gh', ['pr', 'view', '1']);
   assert.equal(r.code, 1, 'the refusal is handed back as it was');
   assert.equal(gh.calls.length, 1, 'no second try on the portal login');
@@ -485,14 +491,17 @@ test('rate limit (w1186): a portal gh call that GitHub rate limits is neither a 
   assert.deepEqual(g.banners().map((b) => b.kind), ['github-rate-limit']);
   assert.match(g.banners()[0].text, /GitHub did not say when it resets; the portal reads it again every 10 minutes/);
   limited = false;
+  fresh();
   await g.runner('lothsahn', 'CI on #1')('gh', ['pr', 'view', '1']);
   assert.deepEqual(g.banners(), []);
   // The portal's own login, too.
   limited = true;
   const plain = tokens(vault, {}, gh.run, { probePortalLogin: false });
+  fresh();
   await plain.runner('lothsahn', 'x')('gh', ['pr', 'view', '1']);
   assert.deepEqual(plain.banners().map((b) => b.id), ['github-rate-limit:10092359']);
   limited = false;
+  fresh();
   await plain.runner('lothsahn', 'x')('gh', ['pr', 'view', '1']);
   assert.deepEqual(plain.banners(), []);
 });
@@ -542,4 +551,35 @@ test("w3714: the Final-Factory organization's runner and artifact reads count on
   const h = { checkedAt: '2026-11-08T12:00:00Z', repos: [], org: { 'self-hosted-runners': 'denied', 'artifact-metadata': 'denied' } } as unknown as Parameters<typeof githubProblems>[0];
   assert.deepEqual(githubProblems(h, ['bryding/light-tree'], Date.parse('2026-11-08T12:00:00Z')), []);
   assert.equal(githubProblems(h, GITHUB_REQUIRED_REPOS, Date.parse('2026-11-08T12:00:00Z')).filter((x) => /organization Final-Factory/.test(x)).length, 2);
+});
+
+test('w10192: identityFor returns each person\'s GitHub noreply identity from GET /user, never another person\'s or a shared token', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-ghid-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const key = Buffer.from(newKeyText().trim(), 'base64');
+  const v = new Vault({ file: path.join(dir, 'vault.json'), key: () => ({ key, file: 'k' }) });
+  const BEN_T = `github_pat_${'b'.repeat(40)}`;
+  const LOTH_T = `github_pat_${'l'.repeat(40)}`;
+  const SHARED_T = `github_pat_${'s'.repeat(40)}`;
+  v.add({ name: 'vault-ben-github', kind: 'github', value: BEN_T, owner: 'ben', share: 'owner' });
+  v.add({ name: 'vault-lothsahn-github', kind: 'github', value: LOTH_T, owner: 'lothsahn', share: 'owner' });
+  v.add({ name: 'vault-shared-github', kind: 'github', value: SHARED_T, share: 'anyone' });
+
+  const fakeFetch = async (url: string, init: { headers: Record<string, string> }) => {
+    const auth = init.headers.Authorization;
+    const headers = { get: () => null };
+    if (url.endsWith('/user')) {
+      if (auth === `Bearer ${BEN_T}`) return { status: 200, headers, json: async () => ({ login: 'bryding', id: 481770, name: 'Ben RealName' }) };
+      if (auth === `Bearer ${LOTH_T}`) return { status: 200, headers, json: async () => ({ login: 'Lothsahn', id: 10092359, name: 'Loth RealName' }) };
+      return { status: 200, headers, json: async () => ({ login: 'shared-bot', id: 999 }) };
+    }
+    return { status: 200, headers, json: async () => ({ data: { repository: { discussions: { totalCount: 0 } } } }) };
+  };
+  const g = new GithubTokens({ vault: () => v, cfg: { machines: { githubFromVault: true } }, fetch: fakeFetch, repos: () => [], probePortalLogin: false });
+  assert.equal(g.identityFor('ben'), undefined, 'unprobed token returns undefined rather than guessing');
+  await g.tick(true);
+  assert.deepEqual(g.identityFor('ben'), { name: 'bryding', email: '481770+bryding@users.noreply.github.com' });
+  assert.deepEqual(g.identityFor('LOTHSAHN'), { name: 'Lothsahn', email: '10092359+Lothsahn@users.noreply.github.com' });
+  assert.equal(g.identityFor('scott'), undefined, 'a person with no owned token does not borrow a shared or other person\'s token');
+  assert.equal(g.identityFor(undefined), undefined);
 });

@@ -251,6 +251,7 @@ test('w1376: the queued resume goes once the hold is lifted, and the check-in th
   const { sessions, cfg, add, store } = world(t, { hold: HOLD });
   const h = add(info('held-worker', { machineId: 'm5', status: 'idle', account: KEY2 }));
   const waker = new Waker(sessions, store);
+  waker.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   waker.schedule('held-worker', 1, 'check CI');
   (waker as unknown as { fire(id: string, tries: number): void }).fire('held-worker', 0);
   assert.equal(h.sent.length, 0, 'the check-in does not wake a worker on a held computer');
@@ -305,7 +306,7 @@ test('w2785: a token at its own weekly cap (vault-ben-3 at 90%) gets no new work
   const resume = (sid: string) => machineRunEnv({ machines: [] } as never, { id: 'lothdesktop' } as never, { role: 'workers', requestedBy: { userId: 'ben', displayName: 'Ben' }, sessionId: sid }, capped);
   // Under its cap vault-ben-3 serves as before (higher weighted score than vault-ben-2, so the pick takes it).
   on(B2, usage(0, 92, 5));
-  on(B3, usage(0, 89.9, 2));
+  on(B3, usage(0, 85, 2)); // w9203: room counts up to the 90% cap, so 5 points over 2 days beats vault-ben-2's 8 over 5
   assert.match(resume('w-cap').account, /vault-ben-3/, 'below the cap: no change');
   // At the cap: no new work, and the worker that ran on it resumes on vault-ben-2.
   on(B3, usage(0, 90, 2));
@@ -350,6 +351,7 @@ test('w3715: an idle worker whose own work holds a bench ticket on a held comput
   sessions.send('holder01', 'Bench lock warning: your ticket ends soon', 'system');
   assert.equal(h.sent.length, 1, 'the holder is not held: it can finish and let go');
   const waker = new Waker(sessions, store);
+  waker.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   waker.schedule('holder01', 1, 'read the probe');
   (waker as unknown as { fire(id: string, tries: number): void }).fire('holder01', 0);
   assert.equal(h.sent.length, 2, 'its check-in reaches it through the hold');

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { FFU_SLOT_WAIT_GRACE_MS, ffuSlotMain, readFfuSlotsReport, readSlotState, realFfuSlotDeps, slotCheckout, slotsReport, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import type { CleanupGuard } from './cleanup.ts';
-import { ffuSlotLines, pageAllStats, pageStats } from './ffuSlotsView.ts';
+import { ffuSlotLines, pageStats } from './ffuSlotsView.ts';
 import { installLeftoverSettings, planInstallLeftovers } from './installLeftovers.ts';
 import type { FfuSlotsReport, MachineStats } from '../shared/types.ts';
 
@@ -45,7 +45,7 @@ function world(t: { after: (fn: () => void) => void }) {
 
 type Facts = { live?: string[]; resumable?: string[]; at?: number };
 const factsOf = (root: string, f: Facts) =>
-  ({ at: new Date(f.at ?? NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: f.live ?? [], resumable: f.resumable ?? [], open: [], closed: [] }) as NonNullable<FfuSlotDeps['facts']>;
+  ({ at: new Date(f.at ?? NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: f.live ?? [], resumable: f.resumable ?? [], open: [], closed: [], known: ['live0001', 'gone0002', 'stop0003', 'free0004'] }) as NonNullable<FfuSlotDeps['facts']>;
 
 function deps(root: string, session: string, f: Facts = {}, now = NOW): FfuSlotDeps & { out: string[] } {
   const out: string[] = [];
@@ -78,7 +78,7 @@ test('w5912: the report gives each slot its holder, whether the holder runs, its
   assert.match(s2.why!, /no longer runs, and its work is pushed/);
   // Stopped with an uncommitted edit, used just now: kept for a short wait, not stale yet.
   assert.deepEqual([s3.holderIs, s3.free, s3.stale], ['stopped', false, false], s3.why ?? '');
-  assert.match(s3.why!, /kept 30 min for a short wait/);
+  assert.match(s3.why!, new RegExp(`kept ${Math.round(FFU_SLOT_WAIT_GRACE_MS / 60_000)} min for a short wait`));
   assert.deepEqual([s4.holder, s4.holderIs, s4.free, s4.stale, s4.why], [undefined, undefined, true, false, 'released']);
   // Past the grace the stopped holder's slot is stale too, its edit to be saved on a rescue branch first.
   // From the slot's own last use, which includes the checkout's real file times: NOW was taken when the file loaded, and a
@@ -165,7 +165,6 @@ test('w5912: the page gets the ffu slots without their why sentence; the portal 
   assert.ok(page.ffuSlots!.slots.every((s) => !('why' in s)));
   assert.equal(page.ffuSlots!.slots[1].stale, true);
   assert.ok(REPORT.slots.every((s) => s.why), 'the stored report is not changed');
-  const all = pageAllStats({ a: stats, b: { at: stats.at } as unknown as MachineStats });
-  assert.equal(all.b.ffuSlots, undefined);
-  assert.ok(JSON.stringify(all).length < JSON.stringify({ a: stats }).length);
+  assert.equal(pageStats({ at: stats.at } as unknown as MachineStats).ffuSlots, undefined);
+  assert.ok(JSON.stringify(page).length < JSON.stringify(stats).length);
 });

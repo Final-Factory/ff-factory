@@ -64,8 +64,12 @@ export function useTextareaDictation(opts: {
       const L = live.current;
       live.current = null;
       if (!L) return;
-      if (keep) sel.current = [L.caret, L.caret];
-      else latest.current.setValue(L.base);
+      if (keep) {
+        latest.current.onDictated?.();
+        sel.current = [L.caret, L.caret];
+      } else {
+        latest.current.setValue(L.base);
+      }
     },
   };
 

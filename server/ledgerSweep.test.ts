@@ -16,6 +16,7 @@ import type { Requester, SessionInfo, TranscriptEvent, UserInfo, WorkItem } from
 import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { workLiveAll } from '../shared/workState.ts';
 import { doneOf } from './work.ts';
+import { mayErase } from './saidDone.ts';
 import { FINDING_CHARS, recordFinding } from './findings.ts';
 import { useFakeVault } from './testVault.ts';
 import { W1829_AT, W1829_MERGES, W1829_PORTAL, W1829_PRS, W1829_REQUEST, W1829_WORKER } from './ledgerSweep.fixtures.ts';
@@ -450,6 +451,22 @@ test('superseded: an old release request after a newer release finished is stall
   assert.match(get('w1').stalled!.reason, /^probably superseded by w2/);
 });
 
+test('w11219: a finished audit does not supersede the fixes it found, queued fixes are not stalled as idle, and a later request that did the same work still supersedes', async (t) => {
+  // On the real clock, which the orchestrators read too: a finished request leaves their overlap pool after 48 hours.
+  const now = Date.now();
+  const past = (hours: number) => new Date(now - hours * 3_600_000).toISOString();
+  const { request, sweep, get } = setup(t, {}, now);
+  request('w10349', { title: "w10328 audit, combat and enemies: check FF1's fixed bugs against FFU (investigation only)", status: 'done', keys: ['work:w10328'], createdAt: past(38), updatedAt: past(12) });
+  request('w10352', { title: "w10328 audit, UI panels and text: check FF1's fixed bugs against FFU (investigation only)", status: 'done', keys: ['work:w10328'], createdAt: past(38), updatedAt: past(25) });
+  request('w10681', { title: "FFU: the Spawner Chest's item picker does not list the enemy ships", brief: 'Found by w10349 (combat part of w10328), row CB-0032.', status: 'queued', relatedIds: ['w10349'], keys: ['work:w10349', 'work:w10328'], createdAt: past(28), updatedAt: past(28) });
+  request('w10786', { title: 'FFU: the landing zone panel does not list the stations that dock there or say why one cannot', brief: "From w10352 (audit of FF1's fixed UI bugs against FFU), row UI-0223.", status: 'queued', relatedIds: ['w10352'], keys: ['work:w10352'], createdAt: past(25), updatedAt: past(25) });
+  request('w20', { title: 'Belts drop items at a corner', status: 'queued', keys: ['branch:corner-belts'], createdAt: past(60), updatedAt: past(50) });
+  request('w21', { title: 'Corner belts lose their load', status: 'done', keys: ['branch:corner-belts'], createdAt: past(40), updatedAt: past(5) });
+  await sweep.run();
+  assert.deepEqual([get('w10681').status, get('w10786').status], ['queued', 'queued']);
+  assert.deepEqual([get('w20').status, get('w20').stalled?.kind, get('w20').stalled?.by], ['stalled', 'superseded', 'w21']);
+});
+
 test('a stalled request is its person’s: a note revives it, close ends it, and the cleanup does not touch it again', async (t) => {
   const { request, sweep, get, o } = setup(t);
   request('w1', { status: 'new', updatedAt: ago(30) });
@@ -704,7 +721,7 @@ test('w741: a DONE carries a Learned: line; without one it is refused and the wo
   const s1 = worker('s1');
   o.workerTurnEnded(s1, 'Merged.\nDONE: w1');
   assert.equal(get('w1').status, 'active');
-  assert.match(get('w1').log.join('\n'), /said DONE, refused: say what it taught you: add a line `Learned: <the file or PR where you wrote it down>` or `Learned: nothing new`/);
+  assert.match(get('w1').log.join('\n'), /said DONE, refused: say what it taught you: add a line `Learned: <the file or PR where you wrote it down>`, `Learned: problem: <what got in the way, where>` or `Learned: nothing new`/);
   o.workerTurnEnded(s1, 'Merged.\nDONE: w1\n**Learned:** nothing new');
   assert.equal(get('w1').status, 'done', 'markdown around the line is fine');
   // w704: closed on unit tests, reopened by its person: the DONE names the check that would have caught it.
@@ -820,7 +837,7 @@ test('w419: merged and open for a step after the merge, quiet 6 hours: its worke
 
 // ---------------------------------------------------------------- w434: a request with several workers
 
-test('w2041: a worker whose part is done is told once that the request waits on another worker, not again on each DONE while that is unchanged (w1976: 8 identical notices to f09cb847 at 12:50Z)', async (t) => {
+test('w11194: a worker whose part is done is sent no notice of it: the turn that started took its DONE, and so its temp folder stayed (w2041: 8 identical notices to f09cb847)', async (t) => {
   const { request, worker, o, get, sessions } = setup(t);
   const sent: { id: string; text: string }[] = [];
   (sessions as unknown as { send: (id: string, text: string) => void }).send = (id, text) => void sent.push({ id, text });
@@ -830,19 +847,17 @@ test('w2041: a worker whose part is done is told once that the request waits on 
   const done = 'My host leg of w1976 is finished.\nDONE: w1976\nLearned: nothing new';
   o.workerTurnEnded(host, done);
   const told = () => sent.filter((m) => m.id === 'f09cb847' && m.text.startsWith('[ledger]'));
-  assert.equal(told().length, 1);
-  assert.match(told()[0].text, /w1976: your part is recorded as done; w1976 stays open while .*92fef195.* is still on it.*you are not told this again unless that changes/);
-  // Its answers to that notice say DONE again: recorded, never answered with the same notice (the loop's other half).
+  assert.equal(told().length, 0);
+  assert.deepEqual(host.saidDone?.on, ['w1976']);
   for (let i = 0; i < 7; i++) o.workerTurnEnded(host, `Nothing has changed.\n${done}`);
-  assert.equal(told().length, 1, 'one notice, not eight');
+  assert.equal(told().length, 0);
   assert.equal(get('w1976').log.filter((l) => /said DONE for its part/.test(l)).length, 1);
   assert.match(get('w1976').done!['f09cb847'].text ?? '', /Nothing has changed/);
-  // What it waits on changes (a third worker joins): told again, once.
+  // What it waits on changes (a third worker joins).
   request('w1976', { ...get('w1976'), sessionIds: ['f09cb847', '92fef195', 's3'] });
   worker('s3', { status: 'running' });
   o.workerTurnEnded(host, done);
-  o.workerTurnEnded(host, done);
-  assert.equal(told().length, 2);
+  assert.equal(told().length, 0);
   // The last worker's DONE still closes it.
   o.workerTurnEnded(worker('92fef195'), 'Client leg done.\nDONE: w1976\nLearned: nothing new');
   o.workerTurnEnded(worker('s3'), 'Done.\nDONE: w1976\nLearned: nothing new');
@@ -1313,7 +1328,7 @@ test('w3281: a worker that holds two requests, files DONE on one through merge o
 test('w3248: SUPERSEDED closes a request the worker holds or names, with what covers it; anything else goes to the dispatcher', async (t) => {
   const { request, worker, o, get, store } = setup(t);
   const toDispatcher: string[] = [];
-  o.toDispatcher = (text: string) => void toDispatcher.push(text);
+  o.toDispatcher = (text: string) => toDispatcher.push(text) > 0;
   // w3245's case: the release worker found w3254's fix fully covered by #3244, already on master.
   request('w3245', { title: 'Release 1.0.0.40', requestedBy: LOTH, requesters: [LOTH], brief: 'Ship it. FFBox fix w3254 may be in it.', sessionIds: ['s1'] });
   request('w3254', { title: 'FFBox crash fix', sessionIds: ['s0'] });
@@ -1805,7 +1820,12 @@ test('w1870: an escalation is answered like any question: a note clears it and t
   assert.equal(get('w1').flag?.kind, 'error');
   assert.match(get('w1').flag!.text, /it needs a login/);
   const ben = o.personalFor(BEN);
-  ben.lastFrom = 'human';
+  // w11569: a note from the orchestrator's own turn answers nothing: the escalation waits for the person's words.
+  const turnOf = (from: 'human' | 'system') => Object.defineProperty(ben, 'turnFrom', { configurable: true, get: () => from });
+  turnOf('system');
+  o.update(ben, { id: 'w1', note: 'Probably logged in by now.' });
+  assert.equal(get('w1').flag?.kind, 'error');
+  turnOf('human');
   o.update(ben, { id: 'w1', note: 'Logged in again on m3.' });
   assert.equal(get('w1').flag, undefined);
   assert.notEqual(get('w1').status, 'question');
@@ -2358,4 +2378,108 @@ test('PR #2042 review: the kept tail keeps the still-open line when a long Learn
     assert.ok(kept.text.startsWith('TL;DR: stood down.'), name);
     assert.equal(handedAway(w)?.to, '1d9bd364', `${name}: ${kept.text.slice(-300)}`);
   }
+});
+
+test('w11194: a turn that says DONE is kept on the session for its temp folder; a refused one, a cancelled request, a close by hand and a reopen keep the check', async (t) => {
+  const { request, worker, o, store } = setup(t);
+  const may = (id: string) => mayErase(store.sessions.get(id), store.work, Date.now() + 31 * 60_000);
+  const told = { eraseTold: true } as const;
+  /** Two turns never end in the same millisecond, as they can here. */
+  const ended: typeof o.workerTurnEnded = (...a) => {
+    for (const from = Date.now(); Date.now() === from; );
+    o.workerTurnEnded(...a);
+  };
+  request('w1', { sessionIds: ['s1'], prs: [] });
+  request('w2', { sessionIds: ['s1'], prs: [] });
+  const s1 = worker('s1', told);
+  ended(s1, 'First one merged.\nDONE: w1\nLearned: nothing new');
+  assert.deepEqual(s1.saidDone?.on.sort(), ['w1', 'w2']);
+  assert.equal(may('s1'), false, 'w2 is still open');
+  ended(s1, 'Second one merged.\nDONE: w2\nLearned: nothing new');
+  assert.equal(may('s1'), true, 'both closed on its own DONE');
+  ended(s1, 'I looked at one more thing.');
+  assert.equal(s1.saidDone, undefined, 'a later turn with no DONE');
+  assert.equal(may('s1'), false);
+
+  request('w3', { sessionIds: ['s3'], prs: [{ repo: REPO, number: 12, state: 'open', via: 'line' }] });
+  ended(worker('s3', told), 'Done.\nDONE: w3\nLearned: nothing new');
+  assert.equal(may('s3'), false, 'refused: its pull request is open');
+  const w3 = store.work.get('w3')!;
+  assert.equal(w3.done?.s3?.refused, true);
+  w3.status = 'done';
+  store.putWork(w3);
+  assert.equal(may('s3'), false, 'closed by hand after its DONE was refused');
+
+  request('w8', { sessionIds: ['s8'], prs: [{ repo: REPO, number: 13, state: 'open', via: 'line' }] });
+  ended(worker('s8', told), 'Done.\nDONE: w8\nLearned: nothing new');
+  store.work.get('w8')!.prs![0]!.state = 'merged';
+  assert.equal(o.recheckDone('w8', 'its pull request merged'), true);
+  assert.equal(may('s8'), true, 'the DONE that was refused closed it after all');
+
+  request('w9', { sessionIds: ['s9'], prs: [] });
+  const s9 = worker('s9', told);
+  ended(s9, 'The follow-up is half written, not pushed.\nw9: still open: the follow-up');
+  ended(s9, 'Merged on green CI.\nDONE: w9\nLearned: nothing new', { mergedOnGreen: true });
+  assert.equal(store.work.get('w9')!.status, 'done');
+  assert.equal(may('s9'), false, 'a report left for the merge is not its last turn');
+
+  // Its DONE was refused, and its next turn says that request is still open beside a DONE on another.
+  request('w10', { sessionIds: ['s10'], prs: [{ repo: REPO, number: 14, state: 'open', via: 'line' }] });
+  request('w11', { sessionIds: ['s10'], prs: [] });
+  const s10 = worker('s10', told);
+  ended(s10, 'Done.\nDONE: w10\nLearned: nothing new');
+  ended(s10, 'w10: still open: the test is half written, not pushed\nDONE: w11\nLearned: nothing new');
+  assert.equal(store.work.get('w11')!.status, 'done');
+  store.work.get('w10')!.prs![0]!.state = 'merged';
+  o.recheckDone('w10', 'its pull request merged');
+  store.putWork({ ...store.work.get('w10')!, status: 'done' });
+  assert.equal(store.work.get('w10')!.done?.s10?.doubt, true);
+  assert.equal(may('s10'), false, 'it said itself that work is left');
+
+  // The same on a request it shares, closed later by the other worker's DONE.
+  request('w12', { sessionIds: ['s12', 's13'], prs: [] });
+  request('w13', { sessionIds: ['s12'], prs: [] });
+  worker('s13', told);
+  const s12 = worker('s12', told);
+  ended(s12, 'My part.\nDONE: w12\nLearned: nothing new');
+  assert.notEqual(store.work.get('w12')!.status, 'done');
+  ended(s12, 'w12: still open: one file is not pushed\nDONE: w13\nLearned: nothing new');
+  ended(store.sessions.get('s13')!, 'The rest.\nDONE: w12\nLearned: nothing new');
+  assert.equal(store.work.get('w12')!.status, 'done');
+  assert.equal(may('s12'), false, 'closed by the other worker');
+  assert.equal(may('s13'), true);
+
+  request('w14', { sessionIds: ['s14'], prs: [] });
+  ended(worker('s14', told), 'You ask me to end with:\n> DONE: w14\nThe work is not pushed.');
+  assert.equal(may('s14'), false, 'a DONE it only quoted');
+  for (const [i, line] of ['- > DONE: w15', '`DONE: w15`', '> LEG DONE: w15'].entries()) {
+    const sid = `s15${i}`;
+    request('w15', { sessionIds: [sid], prs: [] });
+    ended(worker(sid, told), `You ask me to end with:\n${line}\nThe work is not pushed.`);
+    store.putWork({ ...store.work.get('w15')!, status: 'done' });
+    assert.equal(may(sid), false, line);
+  }
+
+  request('w4', { sessionIds: ['s4'], prs: [] });
+  request('w5', { sessionIds: ['s4'], prs: [], status: 'cancelled' });
+  ended(worker('s4', told), 'Done.\nDONE: w4\nLearned: nothing new');
+  assert.equal(may('s4'), false, 'its other request was cancelled');
+
+  request('w6', { sessionIds: ['s6'], prs: [] });
+  ended(worker('s6', told), 'w6: still open: blocked on CI');
+  const w6 = store.work.get('w6')!;
+  w6.status = 'done';
+  store.putWork(w6);
+  assert.equal(may('s6'), false, 'closed by somebody else');
+
+  request('w7', { sessionIds: ['s7'], prs: [] });
+  const s7 = worker('s7', told);
+  ended(s7, 'Merged.\nDONE: w7\nLearned: nothing new');
+  assert.equal(may('s7'), true);
+  const w7 = store.work.get('w7')!;
+  o.update(o.personalFor(BEN), { id: 'w7', reopen: true, note: 'It is back.' });
+  assert.equal(may('s7'), false, 'reopened');
+  w7.status = 'done';
+  store.putWork(w7);
+  assert.equal(may('s7'), false, 'closed again by hand: the DONE before the reopen no longer counts');
 });

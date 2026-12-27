@@ -9,6 +9,8 @@
 #   dispatcher once and stops; a unit that held for WATCHDOG_HEALTHY_SEC starts over; nothing is touched while the VM shuts
 #   down, a unit has a job, the watchdog is paused, or the portal is held; the portal restarts without waiting; a unit whose
 #   file is missing or that is masked is reported, not restarted; fffctl units shows it all.
+#   A project cell (w11540): started again with a longer and longer wait and only while its whole cap is free, restarted
+#   when it runs without answering, and never started when it never held here, is disabled, paused or archived.
 set -o errexit -o nounset -o pipefail
 cd "$(dirname "$0")/../../.."
 G=$PWD/deploy/vm/guest
@@ -37,7 +39,7 @@ case $cmd in
   show)
     props=(); value=0; unit=""
     while [ $# -gt 0 ]; do
-      case $1 in -p) props+=("$2"); shift ;; --value) value=1 ;; *) unit=$1 ;; esac
+      case $1 in -p) props+=("$2"); shift ;; --value) value=1 ;; --timestamp=unix) ;; *) unit=$1 ;; esac
       shift
     done
     if [ ! -f "$f/$unit" ]; then
@@ -55,7 +57,7 @@ case $cmd in
     [ "$1" != --no-block ] || shift
     if grep -qx "$1" "$f/fixes" 2>/dev/null; then sed -i 's/^ActiveState=.*/ActiveState=active/;s/^SubState=.*/SubState=running/' "$f/$1"; fi
     exit "${FAKE_RESTART_RC:-0}" ;;
-  reset-failed) exit 0 ;;
+  reset-failed | daemon-reload) exit 0 ;;
   is-system-running) cat "$f/system-state" 2>/dev/null || echo running ;;
   list-jobs) cat "$f/jobs" 2>/dev/null || true ;;
   *) echo "fake systemctl: $cmd" >&2; exit 1 ;;
@@ -67,7 +69,7 @@ printf '#!/bin/sh\nexit "${FAKE_MOUNT_RC:-0}"\n' >"$tmp/bin/mountpoint"
 chmod +x "$tmp/bin/nft" "$tmp/bin/mountpoint"
 
 export FFF_SYSTEMCTL=$tmp/bin/systemctl FFF_NFT=$tmp/bin/nft FFF_MOUNTPOINT=$tmp/bin/mountpoint FFF_RUN_DIR=$RUNDIR
-export FFF_CONF=$tmp/fff.conf FFF_LIB=$G FFF_TEST_NOROOT=1 FFF_OPS_SOCKET=$tmp/claude.sock
+export FFF_CELLS_ETC=$tmp/etc-cells FFF_CONF=$tmp/fff.conf FFF_LIB=$G FFF_TEST_NOROOT=1 FFF_OPS_SOCKET=$tmp/claude.sock
 export WATCHDOG_BACKOFF_SEC=30
 START=1760000000
 UNITS=$(bash -c ". $G/lib.sh; printf '%s\n' \"\${FFF_CRITICAL_UNITS[@]}\"")
@@ -250,6 +252,181 @@ done
 [ "$(field '.events | length')" = 50 ] || fail "history: $(field '.events | length') events, want the last 50"
 [ "$(field '.events[-1].at')" = "$(date -u -d "@$((START + 60 * 10000))" +%FT%TZ)" ] || fail "history: the newest event is not last"
 ok "the file keeps the last 50 events across runs"
+
+# ---------------------------------------------------------------- the project cells (w11540)
+export FFF_CURL=$tmp/bin/fake-curl FFF_MEMINFO=$tmp/meminfo FFF_PATH_PREFIX=$tmp/bin
+printf '#!/bin/sh\n[ ! -e "$FAKE/cell-silent" ] || exit 7\necho "{}"\n' >"$tmp/bin/fake-curl"
+# journalctl: the cell's own last lines, from $FAKE/journal.
+printf '#!/bin/sh\ncat "$FAKE/journal" 2>/dev/null || true\n' >"$tmp/bin/journalctl"
+# The real fff-cell raise-memory, as this account: runuser runs the command, install leaves the owner out.
+printf '#!/bin/bash\nshift 3\nexec "$@"\n' >"$tmp/bin/runuser"
+cat >"$tmp/bin/install" <<'EOF'
+#!/bin/bash
+a=()
+while [ $# -gt 0 ]; do case $1 in -o | -g) shift ;; *) a+=("$1") ;; esac; shift; done
+exec /usr/bin/install "${a[@]}"
+EOF
+chmod +x "$tmp/bin/fake-curl" "$tmp/bin/journalctl" "$tmp/bin/runuser" "$tmp/bin/install"
+export FFF_UNITS_DIR=$tmp/units FFF_CELL_LOCK=$tmp/cell.lock
+CELL_CAP=$FFF_UNITS_DIR/fff-cell@legal.service.d/memory.conf
+CELL=fff-cell@legal.service
+SEEN=$FFF_CELLS_ETC/legal/seen-running
+memory() { printf 'MemTotal: 8000000 kB\nMemAvailable: %s kB\n' "$(($1 * 1024))" >"$FFF_MEMINFO"; }
+cell_fresh() { # [seen]
+  fresh
+  rm -rf "$FFF_CELLS_ETC" "$FAKE/cell-silent" "$FAKE/journal" "${FFF_UNITS_DIR:?}" "${ROOT:?}/projects"
+  mkdir -p "$FFF_CELLS_ETC/legal"
+  printf '{"id":"legal","port":7411,"state":"active","memoryMax":"2G"}\n' >"$FFF_CELLS_ETC/legal/cell.json"
+  memory 5000
+  mkunit "$CELL" active enabled
+  [ "${1:-}" != seen ] || : >"$SEEN"
+}
+cell_why_of() { jq -r --arg u "$CELL" '.units[] | select(.unit == $u) | .why // ""' "$ROOT/data/unit-watchdog.json"; }
+
+cell_fresh
+run $START
+{ [ "$(state_of "$CELL")" = ok ] && [ ! -e "$SEEN" ] && [ "$(cell_why_of)" = "" ]; } || fail "cell healthy: $(field -c '.units[-1]')"
+run $((START + 600))
+[ -e "$SEEN" ] || fail "cell: no mark after 10 healthy minutes"
+rm -f "$SEEN"
+ok "a cell that held for 10 minutes is remembered"
+
+# A cell that never held, marked gave-up with no try by the watchdog before this one, its cap too small for its data.
+cell_fresh
+printf '{"id":"legal","port":7411,"name":"Legal","state":"active","memoryMax":"1536M"}\n' >"$FFF_CELLS_ETC/legal/cell.json"
+printf 'MemTotal: 8000000 kB\nMemAvailable: 5000000 kB\n' >"$FFF_MEMINFO"
+mkdir -p "$ROOT/projects/legal/data" "$RUNDIR/watchdog"
+jq -n '{sessions: [range(14000)]}' >"$ROOT/projects/legal/data/state.json"
+printf '{"attempts":0,"nextAt":0,"healthySince":0,"downSince":%s,"missSince":0}\n' "$START" >"$RUNDIR/watchdog/$CELL.json"
+mkunit "$CELL" failed enabled oom-kill "@$((START - 15600))"
+n=0 t=$((START + 600))
+for delay in 240 480 960 1920 3600; do
+  run "$t"
+  n=$((n + 1))
+  [ "$(restarts "$CELL")" = "$n" ] || fail "new cell: try $n was not made: $(cat "$RUNDIR/watchdog/$CELL.json") $(cell_why_of)"
+  [ "$(state_of "$CELL")" = backoff ] || fail "new cell: gave up after $n tries"
+  if [ "$n" = 1 ]; then
+    grep -qx 'MemoryMax=3072M' "$CELL_CAP" || fail "new cell: its new cap is not in force: $(cat "$CELL_CAP" 2>&1)"
+    [ "$(jq -r '.memoryMax + " " + .name' "$FFF_CELLS_ETC/legal/cell.json")" = "3072M Legal" ] || fail "new cell: record: $(cat "$FFF_CELLS_ETC/legal/cell.json")"
+    [ "$(grep -n '^daemon-reload' "$FAKE/calls" | head -n 1 | cut -d: -f1)" -lt "$(grep -n "^restart .*$CELL" "$FAKE/calls" | head -n 1 | cut -d: -f1)" ] || fail "new cell: started before its cap was loaded"
+  fi
+  t=$((t + delay))
+  run $((t - 1))
+  [ "$(restarts "$CELL")" = "$n" ] || fail "new cell: try $((n + 1)) came early"
+done
+for more in 0 4000 90000; do run $((t + more)); done
+{ [ "$(state_of "$CELL")" = gave-up ] && [ "$(restarts "$CELL")" = 5 ] && [ "$(field '.units[-1].attempts')" = 5 ]; } || fail "new cell: not given up after 5 tries: $(field -c '.units[-1]')"
+[ "$(field '.units[-1].downSince')" = "$(date -u -d "@$((START - 15600))" +%FT%TZ)" ] || fail "new cell: down since $(field '.units[-1].downSince')"
+ok "a cell that never held, already given up on with no try, is started again 5 times at most, first with its new cap in force"
+
+cell_fresh
+printf '{"id":"legal","port":7411,"name":"Legal","state":"active","memoryMax":"1536M"}\n' >"$FFF_CELLS_ETC/legal/cell.json"
+printf 'MemTotal: 8000000 kB\nMemAvailable: 2000000 kB\n' >"$FFF_MEMINFO"
+mkdir -p "$ROOT/projects/legal/data"
+echo '{"sessions": [' >"$ROOT/projects/legal/data/state.json"
+mkunit "$CELL" failed enabled oom-kill
+exec 8>"$FFF_CELL_LOCK"
+flock 8
+run $START
+run $((START + 120))
+cell_why_of | matches -F "its memory cap could not be set" || fail "cell lock: $(cell_why_of)"
+exec 8>&-
+run $((START + 150))
+run $((START + 180))
+[ "$(restarts "$CELL")" = 0 ] || fail "cell: started with less free than its new cap, or without a new cap"
+# 8000000 kB less the hub's 4352 MB is 3460 MB: 3 GB is more than half of it, so 3 GB.
+cell_why_of | matches -F "1953 MB is free and its cap is 3072 MB" || fail "cell, unreadable data: $(cell_why_of)"
+ok "no cell is started while its new cap cannot be written, or is more than is free; data that cannot be read counts as the most"
+
+# Killed at its cap every 2 minutes and started again by systemd: active at every look, yet failing. A VM like the live one.
+loop() { mkunit "$CELL" active enabled; printf 'NRestarts=%s\n' "$1" >>"$FAKE/$CELL"; }
+cell_fresh seen
+printf '{"id":"legal","port":7411,"name":"Legal","state":"active","memoryMax":"3G"}\n' >"$FFF_CELLS_ETC/legal/cell.json"
+printf 'MemTotal: 16357785 kB\nMemAvailable: 12792627 kB\n' >"$FFF_MEMINFO"
+mkdir -p "$ROOT/projects/legal/data"
+jq -n '{sessions: [range(17745)]}' >"$ROOT/projects/legal/data/state.json"
+printf "fff-cell@legal.service: Failed with result 'oom-kill'.\n" >"$FAKE/journal"
+loop 40; run $START
+[ "$(state_of "$CELL")" = ok ] || fail "cell loop: old restarts counted: $(field -c '.units[-1]')"
+loop 41; run $((START + 120)); loop 42; run $((START + 240))
+{ [ "$(state_of "$CELL")" = ok ] && [ ! -e "$CELL_CAP" ]; } || fail "cell loop: two restarts are no loop yet"
+loop 43; run $((START + 360))
+[ "$(state_of "$CELL")" = backoff ] || fail "cell loop: not failing after 3 kills: $(field -c '.units[-1]')"
+cell_why_of | matches -F "started again 3 times in the last 15 minutes; it ran out of memory" || fail "cell loop: $(cell_why_of)"
+[ "$(field '.units[-1].downSince')" = "$(date -u -d "@$((START + 120))" +%FT%TZ)" ] || fail "cell loop: down since $(field '.units[-1].downSince')"
+# 15974 MB less the hub's 4352 is 11622: half of it.
+grep -qx 'MemoryMax=5566M' "$CELL_CAP" || fail "cell loop: cap $(cat "$CELL_CAP" 2>&1)"
+[ "$(restarts "$CELL")" = 0 ] || fail "cell loop: the watchdog stopped a running cell"
+run $((START + 390))
+[ "$(state_of "$CELL")" = backoff ] || fail "cell loop: ok again 30 s after a kill"
+run $((START + 360 + 900))
+{ [ "$(state_of "$CELL")" = ok ] && [ "$(cell_why_of)" = "" ]; } || fail "cell loop: still failing after it held: $(field -c '.units[-1]')"
+ok "a cell systemd keeps restarting counts as failing, gets a cap over 3 GB where the VM has room, and is well again once it holds"
+
+# A cap a person set by hand (systemctl set-property): higher than ours it is kept, lower ours wins; the record is never lowered.
+export FFF_RUN_CONTROL_DIR=$tmp/run-control FFF_ETC_CONTROL_DIR=$tmp/etc-control FFF_RUN_UNITS_DIR=$tmp/run-units
+HAND=$FFF_RUN_CONTROL_DIR/$CELL.d
+mkdir -p "$HAND"
+for want in "4294967296 5566M" "6442450944 6144M" "infinity 6144M" "1G 6144M"; do
+  printf '[Service]\nMemoryMax=%s\n' "${want% *}" >"$HAND/50-MemoryMax.conf"
+  bash "$G/fff-cell" raise-memory legal >/dev/null 2>&1 || fail "raise-memory beside a cap by hand"
+  grep -qx "MemoryMax=${want#* }" "$CELL_CAP" || fail "by hand ${want% *}: $(cat "$CELL_CAP")"
+done
+rm -rf "$HAND"
+ok "a higher cap set by hand is taken over, never undone"
+
+cell_fresh seen
+mkunit "$CELL" failed enabled exit-code
+printf 'Error: EACCES: permission denied\n' >"$FAKE/journal"
+run $START
+{ [ "$(state_of "$CELL")" = backoff ] && [ "$(restarts "$CELL")" = 0 ]; } || fail "cell: restarted at once"
+cell_why_of | matches -F "its last error: Error: EACCES: permission denied" || fail "cell cause: $(cell_why_of)"
+t=$((START + 120)) n=0
+for delay in 240 480 960 1920 3600 3600 3600; do
+  run $((t - 1))
+  [ "$(restarts "$CELL")" = "$n" ] || fail "cell: restart $((n + 1)) came early"
+  run $t
+  n=$((n + 1))
+  [ "$(restarts "$CELL")" = "$n" ] || fail "cell: restart $n: $(restarts "$CELL") restarts"
+  [ "$(jq -r .nextAt "$RUNDIR/watchdog/$CELL.json")" = $((t + delay)) ] || fail "cell: restart $n: the next is not $delay s later"
+  t=$((t + delay))
+done
+matches -F "restart --no-block $CELL" "$FAKE/calls" || fail "cell: its restart is waited for"
+[ "$(field '[.events[] | select(.action == "gave-up")] | length')" = 0 ] || fail "cell: it gave up"
+ok "a failed cell is started again after 2 minutes, then ever later up to once an hour, for as long as it takes"
+
+cell_fresh seen
+mkunit "$CELL" failed enabled oom-kill
+memory 1500
+run $START; run $((START + 200))
+[ "$(restarts "$CELL")" = 0 ] || fail "cell: started without the memory for its cap"
+cell_why_of | matches -F "Its restart waits for memory: 1500 MB is free and its cap is 2048 MB" || fail "cell memory: $(cell_why_of)"
+memory 2500
+run $((START + 230))
+[ "$(restarts "$CELL")" = 1 ] || fail "cell: not started once there was memory"
+ok "a cell is started only while the computer has its whole cap free, so it cannot starve the hub"
+
+cell_fresh seen
+touch "$FAKE/cell-silent"
+run $START; run $((START + 290))
+{ [ "$(restarts "$CELL")" = 0 ] && [ "$(state_of "$CELL")" = ok ]; } || fail "cell silent: acted before 5 minutes"
+run $((START + 300))
+[ "$(restarts "$CELL")" = 1 ] || fail "cell silent: not restarted after 5 minutes"
+ok "a cell that runs but has not answered for 5 minutes is restarted"
+
+cell_fresh seen
+mkunit "$CELL" inactive disabled
+run $START; run $((START + 500))
+{ [ "$(state_of "$CELL")" = held ] && [ "$(restarts "$CELL")" = 0 ]; } || fail "cell disabled: $(state_of "$CELL")"
+mkunit "$CELL" failed enabled exit-code
+touch "$RUNDIR/watchdog.pause"
+run $((START + 1000)); run $((START + 2000))
+{ [ "$(state_of "$CELL")" = paused ] && [ "$(restarts "$CELL")" = 0 ]; } || fail "cell paused: $(state_of "$CELL")"
+rm -f "$RUNDIR/watchdog.pause"
+printf '{"id":"legal","port":7411,"state":"archived"}\n' >"$FFF_CELLS_ETC/legal/cell.json"
+run $((START + 5000))
+{ [ "$(state_of "$CELL")" = "" ] && [ "$(restarts "$CELL")" = 0 ]; } || fail "cell archived: still looked at"
+ok "a cell stopped on purpose, a paused watchdog and an archived cell are left alone"
 
 # ---------------------------------------------------------------- fffctl units
 fresh

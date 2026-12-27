@@ -1,4 +1,5 @@
 // How a Dispatcher pane row names where a request came from (docs/intake.md), shared so the server tests cover it.
+import { GAME_NAMES } from './reportGames.ts';
 import type { WorkSource } from './types.ts';
 
 /** "Discord bug", "Discord request", "FFBox branch", "lothsahn (FFBox)", …: where an intake request came from. */
@@ -12,6 +13,8 @@ export function sourceLabel(s: WorkSource): string {
       return 'FFBox branch';
     case 'ffbox-diagnosis':
       return 'FFBox diagnosis';
+    case 'ffbox-report':
+      return `${GAME_NAMES[s.game ?? 'ff']} report (FFBox)`;
     case 'ffbox-request':
       return 'FFBox request';
     case 'ffbox-dev':
@@ -31,6 +34,8 @@ export function sourceLabel(s: WorkSource): string {
       return `${s.masterBatch?.branch ? `${s.masterBatch.branch} batch` : 'Master batch'} red${s.masterBatch?.pr ? ` (#${s.masterBatch.pr})` : ''}`;
     case 'harness-route':
       return 'Route for workers (w5914)';
+    case 'folder-save':
+      return 'Unsaved work in an agent folder (w10896)';
   }
 }
 

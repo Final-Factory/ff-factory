@@ -6,7 +6,8 @@
 // goes in the portal journal, in the log of every request the worker holds and in system_status.
 // docs/vault.md section 4, "Default model".
 
-import { readJsonDurable, writeJsonDurable, checkObject } from './durable.ts';
+import { readJsonDurable, checkObject } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 
 /** One switch, as system_status and the journal say it. */
 export interface ModelSwitchRecord {
@@ -29,6 +30,8 @@ export interface ModelMoveDue {
   person?: string;
   /** Whose work it has in hand (the person a change of whose setting moves it), on Auto too. */
   owner?: string;
+  /** Why it moves when not a person's default-model change (e.g. w9491 weekly cap or w9590 Claude pool held). */
+  reason?: string;
   requests: string[];
   /** Why it has not moved yet when it could not at a message now (mid-turn, a background task), else undefined. */
   wait?: string;
@@ -66,11 +69,8 @@ export class ModelSwitches {
   record(r: Omit<ModelSwitchRecord, 'at'>): string {
     this.recent = [...this.recent, { at: new Date(this.now()).toISOString(), ...r }].slice(-KEEP);
     if (this.file) {
-      try {
-        writeJsonDurable(this.file, { recent: this.recent }, { indent: 1, generations: 0 });
-      } catch {
-        // not fatal: the journal and the request logs keep the switches
-      }
+      // not fatal: the journal and the request logs keep the switches
+      saveJsonSoon(this.file, { recent: this.recent }, { indent: 1, generations: 0 });
     }
     return ModelSwitches.line(r);
   }
@@ -85,7 +85,7 @@ export class ModelSwitches {
     const out: string[] = [];
     if (due.length) {
       out.push(`Model switches waiting for a next turn (w8703, docs/vault.md "Default model"): ${due.length}. Each worker's process restarts on the model between turns, never mid-turn, its conversation kept:`);
-      for (const d of due.slice(0, 40)) out.push(`  worker ${d.sessionId}${d.requests.length ? ` (${d.requests.join(', ')})` : ''}: ${d.from} → ${d.to} (${d.person ? `${d.person}'s default model` : 'Auto again'})${d.wait ? `; ${d.wait}` : ''}`);
+      for (const d of due.slice(0, 40)) out.push(`  worker ${d.sessionId}${d.requests.length ? ` (${d.requests.join(', ')})` : ''}: ${d.from} → ${d.to} (${d.reason ?? (d.person ? `${d.person}'s default model` : 'Auto again')})${d.wait ? `; ${d.wait}` : ''}`);
       if (due.length > 40) out.push(`  … and ${due.length - 40} more`);
     }
     const day = this.recent.filter((r) => this.now() - Date.parse(r.at) < 86_400_000);

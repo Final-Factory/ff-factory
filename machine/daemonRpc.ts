@@ -234,6 +234,8 @@ export async function rpcCall<T = Record<string, unknown>>(op: string, body: Rec
 
 /** rpcCallLong's answer did not come within its time: the daemon may still be working on it, so the caller must not do it again itself. */
 export class RpcTimedOut extends Error {}
+/** w10397: the link broke before the answer came: the daemon stopped (an update restarts it), so nothing there works on it any more. */
+export class RpcDropped extends RpcTimedOut {}
 
 /**
  * w5616: one call whose answer may take longer than fetch waits (undici's headersTimeout drops an answer after 300 s), such as
@@ -255,7 +257,7 @@ export function rpcCallLong<T = Record<string, unknown>>(op: string, body: Recor
         res.on('data', (c: string) => (raw += c));
         res.on('error', (e) => {
           clearTimeout(t);
-          reject(new RpcTimedOut(`the daemon's answer broke off: ${e.message}`));
+          reject(new RpcDropped(`the daemon's answer broke off: ${e.message}`));
         });
         res.on('end', () => {
           clearTimeout(t);
@@ -278,7 +280,7 @@ export function rpcCallLong<T = Record<string, unknown>>(op: string, body: Recor
     req.on('socket', (s) => s.on('connect', () => (sent = true)));
     req.on('error', (e) => {
       clearTimeout(t);
-      reject(sent ? new RpcTimedOut(`the daemon dropped ${op} before answering: ${e.message}`) : new RpcUnavailable(`the daemon did not answer on 127.0.0.1:${info.port}: ${e.message}`));
+      reject(sent ? new RpcDropped(`the daemon dropped ${op} before answering: ${e.message}`) : new RpcUnavailable(`the daemon did not answer on 127.0.0.1:${info.port}: ${e.message}`));
     });
     req.end(data);
   });

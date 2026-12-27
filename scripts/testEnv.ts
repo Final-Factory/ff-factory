@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { secretEnvNames } from '../shared/secretShapes.ts';
+import { testOwner } from '../shared/testOwner.ts';
 
 for (const name of secretEnvNames(process.env)) delete process.env[name];
 // w6759: the tests' temp folder is its real, long path on Windows. A GitHub Windows runner's TEMP is the 8.3 short name
@@ -76,6 +77,8 @@ delete process.env.FF_DAEMON_TOKEN;
 // person sets to opt into a test group or to point at a tool; so do the session's git and Claude Code settings. CLAUDE_CONFIG_DIR
 // stays: scripts/ownerAckEval.ts runs on this shell's Claude login.
 export const KEPT_FF_ENV = new Set([
+  // Started for a person (`ff-leftovers launch`, w11174): dropped, a test run of theirs would look like the worker's leftover.
+  'FF_FOR_PERSON',
   'FF_CLI_SCRUB',
   // w7025: CI's root job runs the Linux read log's root tests (sudo -n); unset, they skip
   'FF_READLOG_ROOT_TEST',
@@ -86,10 +89,14 @@ export const KEPT_FF_ENV = new Set([
   'FF_KEEP_AWAKE',
   'FF_REAL_PROCS',
   'FF_TIMING_TESTS',
+  // w11552: CI's two-portals job runs server/twoPortals.test.ts; unset in CI, it skips
+  'FF_TWO_PORTALS_TEST',
   // w7864: the real sccache the compile cache's real-binary tests run (server/w7864CompileCache.test.ts); unset, they skip
   'FF_TEST_SCCACHE',
   'FF_NETWORK_TESTS',
   'FF_TEST_FILE_TIMES',
+  // w11543: where CI keeps the stripped TypeScript files (scripts/stripCache.ts); no code under test reads it
+  'FF_STRIP_CACHE',
   'FF_TEST_INFLIGHT',
   'FF_PWSH',
   'FF_PYTHON',
@@ -101,12 +108,21 @@ export const KEPT_FF_ENV = new Set([
   'FF_LEFTOVERS_CALLERS',
   'FF_GAME_REPO',
   'FF_TEST_ENV_CLEAN',
+  // w11174: whose test run this is, set below; the leftovers sweep reads it, no code under test does
+  'FF_TEST_OWNER',
 ]);
-/** What the guard sets for git in every test (w6273, below): no credential helper of the machine's, no prompt. */
+/** What the guard sets for git in every test (w6273, below): no credential helper of the machine's, no prompt, no background maintenance (w11575). */
 export const TEST_GIT_ENV: Record<string, string> = {
-  GIT_CONFIG_COUNT: '1',
+  GIT_CONFIG_COUNT: '3',
   GIT_CONFIG_KEY_0: 'credential.helper',
   GIT_CONFIG_VALUE_0: '',
+  // w11575: a commit or a fetch starts `git maintenance run --auto --detach`. In git 2.56.1 its detached child holds
+  // .git/objects/maintenance.lock and deletes it after the commit has returned (git 2.53.0 deletes it before), so a repository
+  // a test had just aged with utimes read as "changed recently" on a busy machine (14 of 56 runs of w11194LockedTemp).
+  GIT_CONFIG_KEY_1: 'maintenance.auto',
+  GIT_CONFIG_VALUE_1: 'false',
+  GIT_CONFIG_KEY_2: 'gc.auto',
+  GIT_CONFIG_VALUE_2: '0',
   GIT_TERMINAL_PROMPT: '0',
   GCM_INTERACTIVE: 'never',
 };
@@ -118,6 +134,10 @@ export function sessionEnvNames(env: Record<string, string | undefined>): string
 // process.execArgv (this file again). Such a program gets the FF_ settings its test hands it on purpose (FF_CLEANUP_FACTS
 // to the real ff-leftovers CLI in w5300RemoveMany), so it must not lose them here (w5915: they were scrubbed there too).
 if (!process.env.FF_TEST_ENV_CLEAN) {
+  // w11174: with FF_SESSION_ID gone, a program a killed run left behind named no worker, so the daemon could never end it
+  // (biscuit, 2026-12-21: two for days). One variable the code under test does not read says whose run it is.
+  const owner = testOwner(process.env);
+  if (owner) process.env.FF_TEST_OWNER = owner;
   for (const name of sessionEnvNames(process.env)) delete process.env[name];
   // w6273: no git a test starts asks this machine for a credential or waits on a prompt. With the session's helper gone,
   // a test's git that reaches github.com (git-lfs's pre-push hook runs `ls-remote` on the fetch URL, remoteGuard.test.ts)

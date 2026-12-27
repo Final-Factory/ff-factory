@@ -105,10 +105,10 @@ test('a swapped tools/ program is never run by the daemon: the breaker is off, w
   const d = realBreakerDeps({ root: dir, sccache: () => (ffSccache() ? own() : undefined), fence: () => ({ kind: 'none' }), dir: () => dir, url: () => 'http://c:1', slots: () => [], log: () => {} });
   const port = await listener(t);
   const slot = { id: 'slot1', at: { port }, checkout: '/w/slot1/ffu', tmp: path.join(dir, 'slot1', 'sccache-tmp') };
-  assert.equal(d.url(), undefined, 'nothing to watch until the own copy is placed');
+  assert.equal(await d.url(), undefined, 'nothing to watch until the own copy is placed');
   assert.equal(await d.inspect(slot), undefined);
   assert.equal(await d.dropRemote(slot), false);
-  assert.equal(d.url(), undefined);
+  assert.equal(await d.url(), undefined);
   assert.equal(lines.length, 1, lines.join('\n'));
   assert.match(lines[0]!, /off until an update places the daemon's own sccache at .*daemon.tools.sccache-0\.20\.1/);
   assert.ok(!fs.existsSync(swapped), 'the tools/ program never ran');
@@ -116,12 +116,12 @@ test('a swapped tools/ program is never run by the daemon: the breaker is off, w
 
   placed = true;
   standIn(daemonSccacheLayout(appDir).exe, ran, '/w/slot1/ffu');
-  assert.equal(d.url(), 'http://c:1');
+  assert.equal(await d.url(), 'http://c:1');
   assert.deepEqual(await d.inspect(slot), { remote: true });
   assert.ok(!fs.existsSync(swapped), 'still never the tools/ program');
   assert.equal(fs.readFileSync(ran, 'utf8').trim(), JSON.stringify(['--show-stats', '--stats-format=json']));
   placed = false;
-  assert.equal(d.url(), undefined);
+  assert.equal(await d.url(), undefined);
   assert.equal(lines.length, 2, 'said again when it goes missing');
   assert.match(fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8'), /sccache: \(\) => \(env\('FF_SCCACHE'\) \? own\(\) : undefined\)/, 'the daemon wires the own copy, not FF_SCCACHE');
 });
@@ -129,8 +129,8 @@ test('a swapped tools/ program is never run by the daemon: the breaker is off, w
 test('a fence that cannot run turns the breaker off with one line, and runs nothing', async () => {
   const lines: string[] = [];
   const d = realBreakerDeps({ root: '/c', sccache: () => '/nowhere/sccache', fence: () => ({ kind: 'unavailable', why: 'probe failed' }), dir: () => '/c', url: () => 'http://c:1', slots: () => [], log: (l) => void lines.push(l) });
-  assert.equal(d.url(), undefined);
-  assert.equal(d.url(), undefined);
+  assert.equal(await d.url(), undefined);
+  assert.equal(await d.url(), undefined);
   assert.equal(lines.length, 1);
   assert.match(lines[0]!, /player fence cannot run here \(probe failed\)/);
   assert.equal(await runDaemonSccache({ kind: 'unavailable', why: 'x' }, process.execPath, ['-e', ''], 1), undefined);

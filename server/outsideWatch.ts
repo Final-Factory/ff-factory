@@ -1,5 +1,4 @@
 import { randomBytes } from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import type { OutsideWatchConfig } from '../machine/outsideWatch.ts';
 import { isWindows, run } from './proc.ts';

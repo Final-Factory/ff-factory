@@ -1,0 +1,1 @@
+- The Dispatcher, Settings and the other panels a click away open without a loading frame again (w10824): their code is fetched while the page is idle.

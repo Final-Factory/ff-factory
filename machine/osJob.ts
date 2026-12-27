@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { jobRemoveScript, jobScript, jobTaskXml } from '../server/machineDeployWin.ts';
 import { macLabel } from '../server/machineDeploy.ts';
+import { execFileOffThread } from '../server/spawnThread.ts';
 
 export interface JobSpec {
   /** The daemon's service (its task's name, its LaunchAgent label, its systemd unit's): the job is named after it. */
@@ -24,12 +25,10 @@ type Runner = (cmd: string, args: string[]) => Promise<{ code: number; out: stri
 
 const runner: Runner = (cmd, args) =>
   new Promise((resolve) => {
-    const p = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    p.stdout.on('data', (d) => (out += d));
-    p.stderr.on('data', (d) => (out += d));
-    p.on('error', (e) => resolve({ code: -1, out: e.message }));
-    p.on('close', (code) => resolve({ code: code ?? -1, out }));
+    execFileOffThread(cmd, args, { windowsHide: true }, (err, stdout, stderr) => {
+      const code = !err ? 0 : typeof err.code === 'number' ? err.code : -1;
+      resolve({ code, out: stdout + stderr || (code < 0 ? (err?.message ?? '') : '') });
+    });
   });
 
 const encoded = (script: string) => ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];

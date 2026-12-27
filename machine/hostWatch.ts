@@ -215,6 +215,8 @@ export interface HostWatchDeps {
   protocol: number;
   /** A session this daemon follows (its host runs, starts or is being stopped): never the watch's. */
   followed(sessionId: string): boolean;
+  /** w11545: why this session's host and folder are not this daemon's to end (its portal does not know the worker), or undefined. */
+  stranger?(sessionId: string): string | undefined;
   /** The sandbox a host worked in (place.json). */
   sandboxOf(dir: string): string | undefined;
   /** Last write in the folder (ms), for the sweep. */
@@ -237,6 +239,8 @@ export class HostWatch {
   private busy = false;
   /** Looks in a row that saw each orphan. */
   private readonly seen = new Map<string, number>();
+  /** Strangers already named in the log. */
+  private readonly said = new Set<string>();
 
   constructor(d: HostWatchDeps) {
     this.d = d;
@@ -252,6 +256,12 @@ export class HostWatch {
       for (const h of this.d.folders()) {
         if (this.d.followed(h.sessionId)) continue;
         if (h.record && h.record.hostProtocol !== this.d.protocol) continue;
+        const stranger = this.d.stranger?.(h.sessionId);
+        if (stranger) {
+          if (!this.said.has(h.sessionId)) this.d.log(`agent host ${h.sessionId}: left alone, its folder too: ${stranger}`);
+          this.said.add(h.sessionId);
+          continue;
+        }
         const pid = h.record?.pid;
         if (pid && this.d.procs.alive(pid)) {
           const who = await hostIdentity(this.d.procs, pid, h.record!.startedAt);
@@ -260,7 +270,7 @@ export class HostWatch {
             orphansNow.add(h.sessionId);
             const looks = (this.seen.get(h.sessionId) ?? 0) + 1;
             this.seen.set(h.sessionId, looks);
-            if (looks < HOST_WATCH.ORPHAN_LOOKS || this.d.followed(h.sessionId)) continue;
+            if (looks < HOST_WATCH.ORPHAN_LOOKS || this.d.followed(h.sessionId) || this.d.stranger?.(h.sessionId)) continue;
             did.push(await this.stopOrphan(h, pid));
             continue;
           }

@@ -25,7 +25,7 @@ A person's own orchestrator (Lothsahn's or Ben's) has the `ops_worker` tool:
 
 | action | what it does |
 |---|---|
-| `send` (`text`, `follow_up`, `fresh`, `diagnose`) | gives it a job. `diagnose: true` is a read-only diagnosis job, which opens in any turn of the orchestrator with no person's words or card (w7289, [below](#c-on-every-machine-read-always-never-write-w7015)). **Every send in a turn the person started is a new job: a fresh conversation and a fresh process, without asking** (w738, w1133): no context and no token carries over from the last job, whoever it was for, so the text stands alone. `follow_up: true` is the explicit way to carry on the same job (an answer to its question, the next step, a correction): it keeps the conversation, and works only within the caller's own open job (12 hours), else it is refused. The orchestrator's harness turns (a check-in, a timer, its `[ops worker]` report) cannot open a job, so within the first hour of the open job each is a follow-up with no flag and no count (w627); after that hour one is refused, and the job needs the person's own turn (a new job, or `follow_up: true`) (w5508). A new job is refused while the worker is still in a turn of the open job (it would cut that turn off): wait for the report, follow up, `interrupt`, or pass `fresh: true` to cut the turn off and start over. See [A new job, a follow-up](#a-new-job-a-follow-up-w1133) |
+| `send` (`text`, `follow_up`, `fresh`, `diagnose`) | gives it a job. `diagnose: true` is a [read-only diagnosis job](#read-only-diagnosis-jobs), which opens in any turn of the orchestrator with no person's words or card (w7289, [below](#c-on-every-machine-read-always-never-write-w7015)). **Every send in a turn the person started is a new job: a fresh conversation and a fresh process, without asking** (w738, w1133): no context and no token carries over from the last job, whoever it was for, so the text stands alone. `follow_up: true` is the explicit way to carry on the same job (an answer to its question, the next step, a correction): it keeps the conversation, and works only within the caller's own open job (12 hours), else it is refused. The orchestrator's harness turns (a check-in, a timer, its `[ops worker]` report) cannot open a job, so within the first hour of the open job each is a follow-up with no flag and no count (w627); after that hour one is refused, and the job needs the person's own turn (a new job, or `follow_up: true`) (w5508). A new job is refused while the worker is still in a turn of the open job (it would cut that turn off): wait for the report, follow up, `interrupt`, or pass `fresh: true` to cut the turn off and start over. See [A new job, a follow-up](#a-new-job-a-follow-up-w1133) |
 | `deploy` (`text`: the person's words) | a portal deploy by hand (`fffctl update`); merged code also deploys by itself, [Automatic deploys](#automatic-deploys-w1634). Only in a turn the person started with their own message: never a check-in, a timer, a relayed report or a job's follow-up. See [Deploys](#deploys) |
 | `status` | its state, the job and whose it is, its limits, and its last 20 steps |
 | `interrupt` | ends its turn |
@@ -63,8 +63,11 @@ scp m5:/tmp/install.log ./                      # a log back into its scratch
 sftp -b cmds m5                                 # sftp with a batch of put/get lines (no terminal)
 fffctl status                                   # the portal: release, health, Tailscale, backups
 fffctl logs 300                                 # the portal's journal, redacted as read (server/redactLogsCli.ts, w5525)
+fffctl cell logs ID --since 2026-12-25T22:40Z --until 2026-12-25T23:10Z -n 500  # a project cell's journal, redacted, then the kernel's OOM kills in it; --oom: those alone (w11542)
+fffctl cell files ID [--deleted | --find review/TOPIC/FILE]  # what a project cell keeps: files, bytes, its deleting settings, the chats its guard deleted; --find: one file's size, date, SHA-256 (w11564)
 fffctl config --check                           # config.json and its saved versions hold no secret; FFBox's hash file (w1078)
 fffctl fence-check                              # as fff: the vault key and the portal's environ, mem, fd refused (w5506)
+fffctl base-clone check      # may the main portal's clone of the game repo go; prints a plan ID (w11649)
 fffctl disk-usage            # where the VM's disk went: sizes, counts, dates and paths only (w2267)
 fffctl approvals --since 2026-10-05 --split 2026-10-13  # the permission prompts people answered, counts only (w1097)
 fff-machine-ssh --check                         # the portal's ssh to each machine, then its key line (w676)
@@ -121,11 +124,11 @@ not fixed by hand. A hand step is only for a broken machine that needs working n
 it shows is missing is reported for the requester to hand up. A job that asks this worker to carry a
 standard upgrade or a feature's rollout step by hand is answered with that missing change instead.
 
-The route has two halves. The dispatcher makes the settings it can (`add_machine` `max_unity`, `max_agents_per_sandbox`,
-`max_sandbox_agents`) and sends the requester's orchestrator the step in a `decide_work` note, naming the exact action.
+The route has two halves. The dispatcher makes the settings it can (`machine_settings` `agentLimit`, how many agents run on the
+computer; `add_machine` `max_unity`) and sends the requester's orchestrator the step in a `decide_work` note, naming the exact action.
 The orchestrator then calls `ops_worker` with action **`machine_update`**: `machine`, exactly one `work_ids` entry (the
-person's own open request that asks for it), and `max_sandboxes`, `max_agents_per_sandbox` or `max_unity` for what
-changes. On a Windows PC also `dev_drive` (make its Dev Drive if it has none), `move_to_dev_drive` (also re-create its
+person's own open request that asks for it), and `max_sandboxes`, `max_agents_per_sandbox` (agents that may share
+one game sandbox, never the agent limit; refused for a project cell's computer, where it decides nothing) or `max_unity` for what changes. On a Windows PC also `dev_drive` (make its Dev Drive if it has none), `move_to_dev_drive` (also re-create its
 sandboxes on it, which the installer refuses while an agent or an editor is in one) and `dev_drive_max_gb`
 ([worker-install.md](worker-install.md#the-dev-drive-w900), w900); an update that names none of them makes no drive. After a verified portal deploy none of this is needed for the daemon update itself: FF Factory does it, to every
 machine, by itself ([After a verified deploy](#after-a-verified-deploy-w887)). "Update the machines" at any other time is one
@@ -156,6 +159,14 @@ throws, naming the link update and a local worker in that machine's sandboxes, a
 (`opsGuard`, `noSshTargetProblem`) refuses an ssh, scp or sftp to it, in a command or a scratch script it runs, with the
 same reason, and the rollout's elevated firewall rerun (w1742) skips it.
 
+**A Dev Drive grow is confirmed from the machine (w9543).** An update that names `dev_drive_max_gb`, `dev_drive` or
+`move_to_dev_drive` carries a `Dev Drive report:` block in that message: the VHDX, the maximum and the volume's total and free
+GB before and after, and the outcome (made, already that size, asked of the daemon, refused, waiting on the administrator
+prompt for the grow task, failed), with `~ devDriveMaxGB: <before> -> <after>` under Settings. A grow left to the daemon shows
+the daemon's word (grown with the measured size, deferred with what holds it, failed), and once it grows the orchestrator gets
+a follow-up `[machine update for wNNN] <machine>'s Dev Drive: grown, after its update (read on the machine): ...`. A tray-paused
+machine takes the update and grows; the pause gates neither ([worker-install.md](worker-install.md#growing-the-drive-w1918)).
+
 **The gate** (`OpsWorker.machineInstall`, `server/opsWorker.ts`; tested in `server/opsWorker.test.ts`):
 
 - Only Lothsahn's or Ben's own orchestrator (as for every action here).
@@ -171,7 +182,7 @@ same reason, and the rollout's elevated firewall rerun (w1742) skips it.
 
 Its `ssh`, `scp`, `sftp`, `fffctl` and `fff-machine-ssh` are wrappers on its PATH (`/usr/local/lib/fff/ops-bin`).
 `fffctl machine-ssh-check` still works: it is `fff-machine-ssh --check`. It also has `list_machines`,
-`list_sandboxes` and `system_status` (read only), its own `wake_me`, and its own timers (`set_timer`, `list_timers`,
+`list_sandboxes` and `system_status` (read only), `ops_github` ([GitHub jobs](#git-and-github-jobs-w1869)), its own `wake_me`, and its own timers (`set_timer`, `list_timers`,
 `update_timer`, `cancel_timer`; [Polls and waits](#polls-and-waits-timers-w1106)). `ops_worker status` lists its timers.
 
 ### Starting Steam on a Windows PC (w6727)
@@ -194,35 +205,49 @@ exists already (adopted before, or installed by hand) answers `already`, refused
 install. Windows PCs with a profile in `machine/runnerAdopt.ts` only. What it does and refuses:
 [machines.md](machines.md), "Adopting a registered ffu runner".
 
+### How many CI runners run on a machine (w9551)
+
+Not an operation: the `ci_runners` tool (dispatcher and person agents) sets how many of a machine's installed, registered
+runners of each kind (`game`, `ffu`, `ffu-gpu`, `ffu-world`, `other`) run, live, with no PR or deploy; a scale-down drains
+(a job ends first), a scale-up resumes or starts, and nothing is registered or deleted on GitHub. [machines.md](machines.md),
+"Scaling CI runners".
+
 ## Git and GitHub jobs (w1869)
 
-lothsahn, 2026-10-23: "Analyze your recent tool failures and make it so they don't happen in the future." The job that
-deleted w1788's three branches first failed: the worker tried `gh` in the VM, its guard refused it ("no git here"), and it
-reported that the VM has no GitHub access. A follow-up from lothsahn's orchestrator had to name the route ("using a worker
-machine's own GitHub login over ssh is the intended route. First choice: m3 ... else beast").
+lothsahn, w11633: "We should only use GitHub from the vault". Since w11641 the worker's GitHub calls go through its portal tool
+`ops_github` (`server/opsGithub.ts`). The portal makes the call in its own process, on the vault token of the person the
+open job is for (`GithubTokens.runner`, [vault.md](vault.md) section 13), so no token enters the worker's shell and no
+computer's own `gh` login is used. The person comes from the job, never from the tool's arguments, and with no open job the
+call is refused. With no usable vault token it follows `machines.githubVaultOnly` ([vault.md](vault.md) 13.9).
 
-The VM keeps no git and no GitHub token of its own: its network reaches only Anthropic's API and the tailnet
-(`fff-ops@.service` `IPAddressDeny=any`), and a token there would be one more secret in a shell that people's
-orchestrators drive. The route is the machines' own logins, over the ssh the worker already has:
+Until then these jobs ran over ssh on m3's or biscuit's own gh login (w1869, after the job that deleted w1788's three branches
+failed on "no git here"). The VM still has no git: its network reaches only Anthropic's API and the tailnet.
 
-- **Where**: m3 first (its gh login), else biscuit; never a machine on hold or one the job rules out, and never a
-  Windows PC (beast, lothdesktop). gh on Windows keeps its login in Credential Manager, which an ssh session signed in
-  with a key cannot read: gh then sends no token and says "The token in default is invalid" (HTTP 401) while the login
-  is good (w5546, 2026-11-26; docs/machines.md, "A login GitHub refuses"). Check first: `ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'`
-  and `gh api repos/OWNER/REPO --jq .permissions`. A Mac's non-interactive ssh shell has no Homebrew on its PATH, hence the
-  export.
-- **A branch delete** needs no clone: `gh api repos/OWNER/REPO/branches/BRANCH --jq .commit.sha` (it is there),
-  `gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH`, then `git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH`
-  prints nothing. This is the sequence the w1788 job ran (the portal's journal, 2026-10-23 15:16Z).
-  Since w6815 (2026-11-28) a sandbox worker deletes a feature branch itself, by the same API call or `git push origin
-  --delete`, so such a job comes here only when no worker holds the request. Master, main and the release branches in
-  `server/protectedBranches.ts` are refused to workers; deleting one is a person's call, made in their words.
-- **A job that needs a clone** makes it in a new `mktemp -d` folder on the machine, never in a person's clone or a sandbox.
-- Only what the job names is deleted, closed or merged; no token is printed (`grep -v Token` on `gh auth status`).
+It does what the worker's jobs were measured to need (the portal's journal of 2026-12-25 and 26, and transcripts back to
+November), which was almost only reads:
 
-Where it is said: the worker's brief (`opsBrief`, `server/opsWorker.ts`), the guard's refusal of `git`, `gh` and `git-lfs`
-in the VM (`OPS_GITHUB_ROUTE`: it names the same route, so a worker that tries locally learns it at once), and the
-`ops_worker` tool's description. Test: `server/opsWorker.test.ts` (w1869).
+- **`read`**: one REST GET. `repos/Final-Factory/<repo>/…` (contents, git refs and trees, branches, commits, compare, pulls,
+  issues, releases, activity, Actions runs, jobs, a job's log, runners), `orgs/Final-Factory/repos` and `actions/runners`,
+  `search/issues`, `search/code` and `search/commits` scoped to the organisation, and `rate_limit`. `as: "raw"` gives a file's text and
+  `"diff"` a pull request's diff. `jq` cuts the answer, `match` keeps the lines that hold a text, and an answer over 20,000
+  characters comes in pages; the next page (`offset`) comes from the portal's memory for 10 minutes and costs no call.
+  A jq filter with `env` in it is refused, since gh's jq can read the environment that holds the token. Answers pass
+  through `redactSecrets`.
+- **`delete_branch`**: one feature branch the job names. It reads the branch's commit first, stops if `expect_sha` says another,
+  deletes, and answers the commit, so the report says how to restore it. Refused: the protected and release branches of
+  `server/protectedBranches.ts` (the same list as the sandbox workers'), a tag or another ref, any branch in a read-only
+  diagnosis job, and a branch of FF Factory's own repository when someone the job is for has no portal grant
+  ([github-authority.md](github-authority.md)). Each delete is a line in the portal's journal: `ops-worker: deleted the branch …`.
+- **Not here**: a merge, a pull request change, a push and a clone are a sandbox worker's; the worker says in its report what
+  is needed. A sandbox worker also deletes its own feature branches (w6815). A CI runner's registration token is a secret, so
+  runners are set up by `ops_worker runner_adopt`. Deleting a protected branch is a person's own act on GitHub.
+
+The guard refuses `gh`, `git` and `git-lfs` in the VM, and `gh` in the command it sends a machine over ssh, with the tool's name
+in the refusal (`OPS_GITHUB_ROUTE`). `gh auth status` and `gh --version` still pass over ssh, to see how a machine is set up.
+It reads the plain forms, not the text of a script file it runs there. The worker signs no computer out of gh.
+
+Where it is said: the brief (`opsBrief`), the refusal, and the `ops_worker` and `ops_github` descriptions. Tests:
+`server/opsGithub.test.ts`, `server/opsWorker.test.ts` (w1869, w11641).
 
 ## A new machine
 
@@ -343,7 +368,7 @@ fffctl user delete w1021-test --by lothsahn    # --by: the person whose job this
   orchestrator's memory folder (moved to the memory trash, kept 30 days). Everything is checked first.
 - Refused, nothing touched: a missing login (or one that differs only in case), the login it is run as or for (`--by`), the
   last owner, an owner login in this form (`--members-only`), and a login another person's pool setting names (set that
-  back to self first: the delete changes no other login).
+  to Portal pool first: the delete changes no other login).
 - It prints what went: key names and counts, never a key or a password (only their hashes were ever kept). A person runs
   `sudo fffctl user delete ID --by LOGIN` for any login but the last owner and their own.
 - The portal's admin (w8913, [multi-project.md](multi-project.md) §3.2): `fffctl user admin ben --by ben` makes Ben's login
@@ -404,14 +429,61 @@ diagnose problems without approval. Please make that change to the rules and har
 otherwise opens only in a turn its person started (w1133); a read-only diagnosis opens in any turn. `ops_worker send` with
 `diagnose: true` opens one in any turn of Lothsahn's or Ben's own orchestrator, a check-in, a `[dispatch]`, a relayed worker
 report or a timer included, with no card, no "may the ops worker read" question and no person's words. The harness heads
-that job's text, and every later message to it that the person's own words did not send, with `opsDiagnoseHeader`: read
+that job's text, and every message to it until the person's own follow-up, with `opsDiagnoseHeader`: read
 anything on any machine (C: on Windows included: listings, logs, event logs, minidumps, crash and reliability records,
 config, scheduled tasks, services, the registry), change nothing (no write, copy into, move, rename or delete; no registry,
 task, service, power or setting change; no install, update, restart, kill, reboot or deploy), and run scripts inline
 (`powershell -NoProfile -Command -` on stdin over ssh), never as a script file put on C:. A change the diagnosis finds is
-reported and waits for a job the person asks for; a follow-up in the person's own turn lifts the read-only limit. Deploys,
+reported and waits for a job the person asks for; a follow-up in the person's own turn lifts the read-only limit. Since w11622 the limit is enforced, not only said:
+[Read-only diagnosis jobs](#read-only-diagnosis-jobs). Deploys,
 restarts and machine updates keep their own gates. The sandbox workers' C: rules, the worker fences and the read log are
 unchanged.
+
+## Read-only diagnosis jobs
+
+Until w11622 a `diagnose: true` job was read-only by its header's words alone: `checkOpsShell` checked what ran on the
+portal VM and skipped everything after `ssh`. On 2026-12-26 a diagnosis sent beast a script on stdin with
+`function rd($p) { ... }`, a helper meant to read a log. In PowerShell an alias wins over a function, `rd` is an alias of
+`Remove-Item`, and 32 files of the daemon's folder were deleted. Now two layers stand between such a job and a machine,
+and each stops that script on its own.
+
+**1. The text is checked before the machine is asked** (`server/opsReadOnly.ts`). The command and the script on its stdin
+are read as what they are (PowerShell, cmd, `sh`/`bash`/`zsh`, Python, Node; `-Command`, `-EncodedCommand`, `-c`, `-e` and
+nested shells are opened). A delete, write, move, setting change, service or process change, install or restart is refused,
+and so is a PowerShell function named like an alias. The refusal names the line, says what it does and gives the read-only
+way. Nothing of the script has run.
+
+**2. The machine's own system refuses the write** (`server/opsReadOnlyRun.ts`), for what a text check cannot see: a script
+file already on the machine, a path built at run time, a program's side effect. It changes no setting of the machine and
+leaves nothing on it.
+
+| | the limit | what it does not cover |
+|---|---|---|
+| Windows | the PowerShell that runs the command lowers its own token to low integrity, which every child inherits; its changing cmdlets are replaced by functions that refuse | folders labelled low integrity; stopping a service when the ssh login is an administrator (the text check refuses it) |
+| macOS | `sandbox-exec` with every file write denied | `ps`, `top`, `log` and `launchctl` run outside it, or they do not run at all; the text check refuses `launchctl`'s changing forms |
+| Linux | `bwrap --ro-bind / /`, when bubblewrap is installed and may make a namespace | without it only the text check applies, and stderr says so; killing a process or asking a daemon over its socket |
+| `scp`, `sftp` | the machine's `sftp-server -R` (read-only); a legacy `scp -t` is refused | |
+
+At low integrity Windows hides other accounts' processes without an error (2 of 152 seen, CI run 52023815064), so a
+command that lists processes or firewall rules, or compiles C# with `Add-Type`, runs without the lowered token: the text
+check and the refusing functions still apply, and stderr says which part was left out. A script file on the machine that
+lists processes comes back short; send its text on stdin instead. `sudo` does not work inside the macOS and Linux limits.
+
+**What is not refused, but written down.** A pattern the check cannot judge (a script file it cannot see, a command
+held in a variable) runs inside the limit and leaves a journal line: `journalctl -t fff-ops-ssh | grep 'read-only'` shows
+every `REFUSED` and every `not judged`.
+
+**How the job reaches the wrapper.** Before every command of the worker the portal writes `data/ops-readonly.json` (is this
+job read-only, and each machine's system); `fff-ops-ssh`, which every `ssh`, `scp` and `sftp` of the worker goes
+through, reads it. A file it cannot read, or a check that cannot start, runs nothing. In such a job the VM's own changing
+commands (`fffctl restart`, `fffctl conf set`, `fff-machine-ssh --pin`) are refused too. The person's own follow-up lifts
+all of it for that job.
+
+**The switch.** `opsReadOnlyGuard` in the portal's `config.json`: `on` (the default) or `off`, for an owner, applied without
+a restart. `off` leaves the header's words, as before.
+
+**Two habits the brief asks for as well**: name a PowerShell helper Verb-Noun (`Read-Log`), never like an alias (`rd`, `rm`,
+`del`, `ri`, `sc`, `mv`, `cp`, `ps`, `h`, `r`...); and run a new script on one file before a folder.
 
 ## How it runs
 
@@ -462,9 +534,11 @@ process of the portal: it would get the portal's account and everything that acc
 | copy files to and from the machines with scp and sftp (w612) | `/usr/bin/scp` and `/usr/bin/sftp` run as `fff-ops` (its PATH's `scp` and `sftp` add `-S fff-ops-scp-ssh`), so the local side of a copy is only what `fff-ops` may read and write: its scratch, never `/srv/fff` or the vault key. `fff-ops-scp-ssh` takes the arguments scp and sftp give their ssh, lets through only their own fixed safe settings (no `-o ProxyCommand`, `-F`, `-i`, `-J`, `-S`, port 22 only) and hands the machine alone to `fff-ops-ssh --sftp TARGET`, the machine's sftp subsystem (or, for `scp -O`, scp's own `scp -t`/`scp -f` command). The machine side is the same ssh as above: the portal's key, pinned host keys, the same network. The guard refuses scp's ssh options and the portal's files as a source or destination, with a reason |
 | read the portal's state | `fff-ops-priv` (`status`, `state`, `config [--check]`, `units [--check]`, `logs N` redacted, `machine-ssh --check`, `credential list`) and the read-only tools `list_machines`, `list_sandboxes` and `system_status` |
 | read the vault, machine credentials and the migration's usage (w745) | `fffctl vault list` (the entries: name, kind, env, last four characters, a 12-character fingerprint of the value's hash, grants and the Claude pools' meters), `fffctl vault list --names`, `fffctl vault help`, `fffctl machine-credential list` (the same as `credential list`) and `fffctl migrate --help`. `fff-ops-priv` passes exactly these forms. Never a value: `vault list` shows what `show` in `server/vaultCli.ts` shows anyone who runs it, and there is no `vault get`. Every other vault form (`init`, `export-key`, `add`, `add-claude`, `put`, `rotate`, `grant`, `remove`, `rename`, `new-key`, and `export`, the one that prints a value, root to root for the FFBox host's nightly copy: docs/vault.md section 12), `machine-credential issue` and `revoke`, and every `migrate` mode stay a person's |
+| see what BEAST's move left in `/srv/fff/migrate/stage`, and remove it when a person says so (w11650) | `fffctl migrate --leftovers [--all]` compares every file of that folder with both portals (`server/migrateLeftovers.ts`, as root, at idle priority): paths, sizes, dates, counts and record ids, never a file's text; it writes nothing and ends with an ID. `fffctl migrate --remove-leftovers --by ben\|lothsahn --seen ID [--lose N]` compares again and removes that one folder only when the ID is still the same and N is how many files are nowhere else. See RUNBOOK.md, "What the cut-over leaves" |
 | read the portal's config and check it holds no secret (w1078) | `fffctl config` and `fffctl config --check` (`fff-ops-priv config`, `FFFCTL_FORMS` in `server/opsWorker.ts`; exactly these two forms, anything else is refused with exit 2). `fffctl config` prints config.json as `jq` (`cmd_config`, `deploy/vm/guest/fffctl`): every setting, a value that looks like a secret as "[not shown]", the retired keys left out, so even a config the new release has not started on shows none. `fffctl config --check` (`config_check`) says, by key names and last four characters only, whether config.json and each saved version beside it hold a secret, FFBox's connector hash file (its path, mode and owner, last four characters; missing or not `0600` counts as a failure), and whether the retired Claude token file is gone; it exits 1 while a file holds a secret or the hash file is wrong. Changing a setting is not the worker's: it reports it. The checklist for the w1078 deploy is [accounts.md](accounts.md), "After the w1078 deploy: the check" |
 | check that no process of the portal's account reads the vault key or the portal's memory (w5506) | `fffctl fence-check` (`fff-ops-priv fence-check`, `FFFCTL_FORMS` in `server/opsWorker.ts`; no argument, anything else is refused with exit 2). As `fff` and outside the portal's process tree (`cmd_fence_check`, `deploy/vm/guest/fffctl`), it opens the vault key, systemd's credentials folder and the portal's `/proc/<pid>/environ`, `mem` and `fd` and prints `refused` with the kernel's reason or `OPENED`, reading nothing; for each other `fff` process it names the credential variables its environment holds, never their values. Ends `fence: holds`, or `fence: OPEN` and exit 1 when the key, the portal's memory or a Claude token is open. [vault.md](vault.md), "In the VM" |
 | read and change the VM's own settings, `/etc/fff/fff.conf`, when a person asks (w1537) | `fffctl conf`, `fffctl conf get KEY` and `fffctl conf set KEY VALUE` (`fff-ops-priv conf`; `FFFCTL_FORMS.conf` in `server/opsWorker.ts`). [fff.conf settings](#fffconf-settings-w1537) below: what it refuses and why, what it prints, and when each setting takes effect |
+| check whether the main portal's clone of the game repo may go, and, once Ben or Lothsahn said so on a request, save what is only there, remove it or bring it back (w11649) | `fffctl base-clone check`, `save --plan ID --by ben\|lothsahn`, `remove --plan ID --by ben\|lothsahn`, `restore --by ben\|lothsahn` (`server/baseCloneRemoval.ts`; no path is ever taken). From its unit `fffctl` starts itself again as a transient unit (`systemd-run --wait`): the worker's unit has no way to GitHub and does not see `/home`, where another clone might borrow this one's objects. `check` writes no file. [The main portal without a clone](portal-on-ffbox-host.md#the-main-portal-without-a-clone) |
 | see where the VM's disk went (w2267) | `fffctl disk-usage` (`fff-ops-priv disk-usage`, `FFFCTL_FORMS` in `server/opsWorker.ts`; no option, anything else is refused with exit 2). `cmd_disk_usage` (`deploy/vm/guest/fffctl`) runs as root at low CPU and I/O priority and writes nothing: `df -h`; `du -xh --max-depth=3 /srv/fff`, the 30 biggest; each child of `/srv/fff` and of `data/` with its size, files' count and oldest and newest modification dates (does it grow); each release under `app/releases` with its `node_modules` and whether it is current, previous or prepared; `repo.git`; the portal account's `.claude` and its 15 biggest projects; files of 200 MB or more; `/var/log` and `journalctl --disk-usage`; and `auth.log`'s and `syslog`'s lines (with their rotations) counted per day by the program that wrote them, auth.log's PAM sessions by service and its sudo lines by who ran them and the command's path, never a line's text or a command's arguments. Tests: `deploy/vm/test/fff-disk-usage.test.sh` (a fixture tree and logs holding a secret that must not show), `deploy/vm/test/fff-ops.test.sh` |
 | count the permission prompts people answered (w1097) | `fffctl approvals [--since YYYY-MM-DD] [--split YYYY-MM-DD]` (`fff-ops-priv approvals`, `FFFCTL_FORMS` in `server/opsWorker.ts`; only those two options, each once, each with a date, anything else is refused with exit 2). `cmd_approvals` (`deploy/vm/guest/fffctl`) runs the current release's `scripts/cleanup-approvals.ts` over the portal's transcripts as the portal's account, so the worker reads no transcript and runs no `node` itself (its guard refuses both). It prints counts only: per day the prompts a person answered and the clean-up ones by kind, then every prompt by kind before and after the split day (UTC): Claude Code's reason when the transcript kept one (from w1097 on), the command's shape before; a reason is shown only as its leading plain words (`reasonWords`), never a command, a path or a value. The before-and-after number for a change meant to drop prompts (w913, w1097). Tests: `scripts/cleanup-approvals.test.ts` (nothing from a transcript is printed), `server/configAccess.test.ts`, `deploy/vm/test/fff-ops.test.sh` |
 | read the portal's critical units (w743) | `fffctl units` and `fffctl units --check` (its PATH's `fffctl` is `sudo -n fff-ops-priv`; the worker types no `sudo`, which its guard refuses). Both are `fffctl units` as root and read only: every critical unit's active and enabled state, the watchdog's verdict and its last restarts; `--check` prints `down: unit=state ...` and exits 1 when one is not active and enabled, else prints that every unit is and exits 0. `fff-ops-priv` passes exactly those two forms: `units --fix`, `units --check extra`, any other word and every `fffctl watchdog` form (run, pause, resume, reset) are refused with exit 2, and the unit restarts stay a person's. CI runs the allowed and refused forms against a fake `fffctl` (`deploy/vm/test/fff-ops.test.sh`) |
@@ -473,7 +547,7 @@ process of the portal: it would get the portal's account and everything that acc
 | issue a machine credential | `fffctl credential issue ID --to TARGET`: as root, it checks that TARGET answers ssh first (an issued credential replaces the machine's old one) and that the portal has a record for ID (w676: `state.json`, read as root), issues to a root-only temp file, pipes it over ssh into `~/.ff-factory/machine-credential-ID` on the machine (Windows: `%USERPROFILE%\.ff-factory\`), and prints only that path and the last four characters. The token never passes through the worker, the transcript or chat |
 | mint, list and revoke an API key for a member login (w1415) | `fffctl apikey issue NAME --user ID [--create-member [--display-name TEXT]] --machine TARGET --path FILE`, `fffctl apikey list` and `fffctl apikey revoke NAME` (`fff-ops-priv apikey`; `FFFCTL_FORMS.apikey` in `server/opsWorker.ts`, whose `ops` forms the guard lets through). `fff-ops-priv` refuses `ben` and `lothsahn`, bad names and paths and any other option before anything runs, checks the machine answers ssh, and writes the key only into a 0600 file there; `server/memberKeys.ts` refuses owner logins and keys that act for the owner, have a scope or belong to another login. [API keys for a member login](#api-keys-for-a-member-login-w1415) |
 | list the hub's projects and add a portal on an enrolled machine as a project's remote cell (w8913) | `fffctl project list` and `fffctl project add-remote ID --name NAME --url http://HOST:PORT --machine MACHINE --by ben` (`fff-ops-priv project`; `FFFCTL_FORMS.project` in `server/opsWorker.ts`). The running hub adds it as Settings > Projects & People does, sends the machine its cell secret and checks it reaches the cell (exit 1 when not); `fff-ops-priv` takes only `--by ben`, an id, a plain name and an http(s)://HOST[:PORT]. [multi-project.md](multi-project.md) §9.1 |
-| list the logins, delete a member login (w1864), make Ben the admin and check what a role reaches (w8913) | `fffctl user list`, `fffctl user delete ID --by ben\|lothsahn`, `fffctl user admin ben --by ben`, `fffctl user probe --projects IDS\|none --by ben\|lothsahn` or `--like LOGIN` (a throwaway member login, holding those projects or the ones LOGIN holds, signs in, is checked and is deleted: [multi-project.md](multi-project.md) §12), each with `--browser NAME` before `--by` to drive the portal as that login in a real browser (w8927: the release's `e2e/probe/NAME.spec.ts`, headless Chromium at a desktop and a phone size; its stills come back as attachment ids for `fetch_attachment`) and `fffctl user add ID --projects IDS [--name NAME] --by ben` (a new member login of those projects, never final-factory, with a random password nobody keeps: its person signs in first from a one-time link) and `fffctl user link ID [--hours N] --by ben` (that one-time set-password link for a member login, open once, 24 hours unless `--hours` says up to 168, replacing any earlier one: it prints the link, and the link goes to the admin who asked, in their chat, who sends it on to its person; Ben, 2026-12-09: "give me the link yourself so i can send it to kyle, stop telling me to click in the UI for this stuff". The log line names the login, never the token; Settings > Projects & People, "Link", makes the same link) (`fff-ops-priv user`; `FFFCTL_FORMS.user` in `server/opsWorker.ts`, whose `ops` form the guard lets through). `fff-ops-priv` refuses `ben` and `lothsahn`, any other `--by` and any other word, and adds `--members-only`; `server/loginDelete.ts` refuses an owner, the last owner, the `--by` login itself and a login another person's pool names. [Deleting a member login](#deleting-a-member-login-w1864) |
+| list the logins, delete a member login (w1864), make Ben the admin and check what a role reaches (w8913) | `fffctl user list`, `fffctl user delete ID --by ben\|lothsahn`, `fffctl user admin ben --by ben`, `fffctl user probe --projects IDS\|none --by ben\|lothsahn` or `--like LOGIN`, with `--open REFS` after one project's id to open files in it as its page does (w11564; it makes a throwaway login too, so the person's OK each time) (a throwaway member login, holding those projects or the ones LOGIN holds, signs in, is checked and is deleted: [multi-project.md](multi-project.md) §12), each with `--browser NAME` before `--by` to drive the portal as that login in a real browser (w8927: the release's `e2e/probe/NAME.spec.ts`, headless Chromium at a desktop and a phone size; its stills come back as attachment ids for `fetch_attachment`) and `fffctl user add ID --projects IDS [--name NAME] --by ben` (a new member login of those projects, never final-factory, with a random password nobody keeps: its person signs in first from a one-time link) and `fffctl user link ID [--hours N] --by ben` (that one-time set-password link for a member login, open once, 24 hours unless `--hours` says up to 168, replacing any earlier one: it prints the link, and the link goes to the admin who asked, in their chat, who sends it on to its person; Ben, 2026-12-09: "give me the link yourself so i can send it to kyle, stop telling me to click in the UI for this stuff". The log line names the login, never the token; Settings > Projects & People, "Link", makes the same link) (`fff-ops-priv user`; `FFFCTL_FORMS.user` in `server/opsWorker.ts`, whose `ops` form the guard lets through). `fff-ops-priv` refuses `ben` and `lothsahn`, any other `--by` and any other word, and adds `--members-only`; `server/loginDelete.ts` refuses an owner, the last owner, the `--by` login itself and a login another person's pool names. [Deleting a member login](#deleting-a-member-login-w1864) |
 | write notes and scripts | its scratch folder `/srv/fff-ops/scratch` (the guard), on its own file system (the OS) |
 
 | It may not | Enforced by |
@@ -695,11 +769,22 @@ deploy`, `sudo fffctl update`) still works as before, on Lothsahn's or Ben's own
      daemon in the middle, so no deploy starts until the plan is done (a plan ends by itself 3 hours after it was due). The
      game's own release lane runs on FFBox's CI and needs the portal for nothing.
    - **A restart or update already under way**: a drain pending, `update.wanted`, `update.prepared.json` or
-     `update.verifying.json` present, `fff-update.service` active, or the last deploy's machine rollout not yet reported.
+     `update.verifying.json` present, `fff-update.service` running (a oneshot unit is `activating` while it runs, which
+     `systemctl is-active` does not count), or the last deploy's machine rollout not yet reported.
 5. **The deploy.** It writes `data/update.wanted` with `ref` (the commit whose CI it read), `auto: true` and a 30-minute
    drain: from there it is `fffctl update`'s path. `fff-update request` builds exactly that commit, refusing one that is
    not on `origin/main` (`prepare --on-branch`), runs its system setup, then asks the server for the drain and restart;
    `fff-health` verifies the new code and `fff-update` rolls back by itself when it does not answer.
+   **A restart in the middle of a deploy** (w11015): a portal that starts with a deploy pending compares its own commit with
+   it. The same commit: the verification settles it. Another commit: it asks what of the update is still going
+   (`update.wanted`, `fff-update.service`, `restart.request`, a drain, `update.request`, `update.verifying.json`). Anything
+   going, or a `systemctl` that does not answer: it waits and looks again each minute, and the 90-minute limit stays as the
+   backstop. Nothing going: the deploy is recorded as `interrupted` with one log line, the left-over `update.prepared.json`
+   is removed, and `main`'s newest commit goes out after the short quiet wait (`urgentQuietMinutes`, 2), with green CI and
+   idle coordinators as ever. After 3 in a row the commit counts as failed and the owner gets a warning; the count starts
+   again when a deploy lands. A commit that switched and did not answer is rolled back and never retried, as before. On
+   2026-12-24 a restart at 11:01:12 UTC, 49 s into a drain, blocked every deploy instead: the pending deploy was waited for
+   90 minutes, and `update.prepared.json` held deploys with no limit at all.
 6. **The record.** `data/auto-deploy.json` (`portal_logs` source `auto_deploy`): what it waits for now, the deploy asked
    for and the last 50, each with its commit, the commit before, the pull requests, why it went then, the outcome and who
    was told. The deploy itself is recorded where every deploy is: `update.result.json` (`update_result`),
@@ -867,6 +952,32 @@ Checked by:
   worker's before-and-after list is the evidence that no worker was touched (the 2026-10-05 measurement in
   [restart.md](restart.md) is the precedent: the PIDs of all five agent processes unchanged, no gap in the transcripts).
 
+## Starting a project's stopped portal (w11544)
+
+`ops_worker` `cell_start` (`cell`: the project's id; `memory_max` optional; `text`: the person's words) starts a project's own
+portal that is down, for example one the watchdog has stopped trying to start. It is gated like the restart above, but narrower:
+
+1. The portal checks that the caller is Lothsahn's or Ben's own orchestrator in a turn they started. A quote of an
+   earlier message does not pass, unlike for a deploy or a restart; a 👍 passes only on a sentence that offers to start that
+   project's portal now. It also checks that this server runs the project, and that a cap is at least 256M. Then it leaves
+   `data/ops-cell-start.grant`: who, until when (15 minutes), which cell, and the cap if one was named.
+2. The worker runs `fffctl cell start <id>`, with no option. `fff-ops-priv` removes the grant before anything runs, refuses one
+   for another cell, and asks `fff-cell start <id> --check` whether the cell can start. The worker's unit cannot write `/etc`,
+   so it leaves a `start` request in `data/cell-requests`, and root's `fff-cell-apply.service` checks again and starts it.
+3. The worker reads `fffctl cell status <id>` every 2 minutes for 12 minutes (cap, memory now and peak, since when it runs,
+   restarts, how the last start went) and reports.
+
+The cap is the one asked for (refused when the server cannot spare it, warned about when the data needs more), else the
+recorded one raised to what the data needs and cut to what the server can spare. A start that fails puts the cap and the
+unit's enabling back, unless the cell's process still runs (up but not answering): then both stay as started. `ops_worker` `interrupt` or `stop` removes a grant that was not used yet.
+
+It never makes, repairs, wipes, moves or rolls back a cell, and never restarts a running one. There is no new sudoers entry or
+unit. The request folder is the portal account's own, as it is for `create` and `archive`: the grant binds the ops worker, not
+the portal itself, which could already ask root for more than a start there.
+
+Tests: `server/opsWorker.test.ts` ("w11544"), `deploy/vm/test/fff-ops.test.sh` (the grant), `deploy/vm/test/fff-cell-start.test.sh`
+(what a start changes and refuses), `deploy/vm/test/ci-vm-e2e.sh` (a real start in a guest, from the worker's sandbox).
+
 ## After a verified deploy (w887)
 
 Lothsahn, 2026-10-10: "Update FFFactory so that after updating the portal and validating, it automatically updated all the
@@ -934,7 +1045,12 @@ job, no worker.
   run whose bundle download the daemon gave up on ("the bundle's download did not finish in 480 s", "stalled" or "broke",
   `machine/selfUpdate.ts` `DOWNLOAD`; w5593, BEAST 2026-11-25 08:20:52Z, 13754368 of 29217059 bytes at 35 KB/s over a relayed
   link) changed nothing either, and is sent again by itself 5 minutes after it failed while the machine is online, at most 3
-  times per rollout (`ROLLOUT_LIMITS.cutRetries`, `cutRetryMs`); a failed update's tools run follows it again. Once the 3 resends were cut too, its line says "its 3 resends were cut too: its link to the portal is slow, stalls or drops, so it waits for the next deploy (needs a look)" (w5628): look at that machine's link (its speed in the journal's "update bundle went out / was cut" lines). A link update that gets no answer from a machine that
+  times per rollout (`ROLLOUT_LIMITS.cutRetries`, `cutRetryMs`); a failed update's tools run follows it again. Once the 3 resends were cut too, its line says "its 3 resends were cut too: its link to the portal is slow, stalls or drops, so it waits for the next deploy (needs a look)" (w5628): look at that machine's link (its speed in the journal's "update bundle went out / was cut" lines).
+  An update or tools run the daemon refused because the git fence's scan of its checkout's config **timed out** (60 s; w10940,
+  BEAST 2026-12-24 09:04Z, both disks 100% busy) changed nothing, and is sent again by itself while the machine is online, at
+  most 3 times per rollout, 10, 20 and 40 minutes after each failure (`ROLLOUT_LIMITS.scanRetries`, `scanRetryMs`), so a slow
+  computer has time to recover. After that its line says "its 3 resends are used up and the scan still timed out": look at
+  what keeps that computer busy. A scan cut by its **output** limit (4 MiB) is a real refusal and is never sent again. A link update that gets no answer from a machine that
   went offline **without fetching its bundle** (w2005: m3 went dark 17 s before its update was sent, on 2026-10-24) never
   reached it, since the daemon fetches the bundle before it changes anything: it stays pending ("offline before the update
   reached it"), nothing is put back over ssh, and it is updated after its next hello like any machine offline at the deploy.
@@ -985,7 +1101,7 @@ plugin's version before and after, per machine.
 - **Running agents keep running**: a plugin update leaves their cached copy on disk and they keep the version they
   started with; new sessions load the new one. No drain, no wait.
 - **The report line**, for example: `- beast: updated. 494f867 → 30482ef. Limits unchanged. Agents: 2 of 2 adopted by the
-  new daemon, none ended. Agent tools: ff-agents 1.29.19 → 1.29.20, ff-speckit 1.0.2, ff-discord 1.17.7
+  new daemon, none ended by the update. Agent tools: ff-agents 1.29.19 → 1.29.20, ff-speckit 1.0.2, ff-discord 1.17.7
   (final-factory-agents a8449abd8); every installed plugin on master.` Every machine has all three plugins (w6603;
   lothsahn, 2026-11-27: "Install the Discord plugin on every machine through the installer"), so a "not installed" is a
   failure.

@@ -1,0 +1,116 @@
+2026-12-19T05:21:44.5853246Z [HostLoad] {"t":1797657704.5,"cpus":40,"busy":84.9,"load1":52.98,"running":130,"psi":22.78,"iopsi":5.87,"blocked":1,"editors":0,"batch":1,"workers":2,"bee":0}
+2026-12-19T05:21:48.2600868Z [w1069-stress] {"case":"5000 bots","bots":5000,"towers":500,"requesters":6000,"providers":1000,"seed":1069,"measuredHeartbeats":160,"trips":25252,"tripsPerSimSecond":2525.20,"itemsPerSimSecond":20201.60,"busyShare":1.0000,"totalMsMedian":25.002,"totalMsP90":81.385,"totalMsMax":316.597,"systems":{"cooldown":{"median":1.978,"p90":9.856},"assigner":{"median":13.043,"p90":
+2026-12-19T05:21:49.3272806Z [w1069-stress] {"case":"1000 bots","bots":1000,"towers":100,"requesters":1200,"providers":200,"seed":1069,"measuredHeartbeats":160,"trips":5203,"tripsPerSimSecond":520.30,"itemsPerSimSecond":4162.40,"busyShare":1.0000,"totalMsMedian":2.792,"totalMsP90":3.495,"totalMsMax":6.274,"systems":{"cooldown":{"median":0.113,"p90":0.334},"assigner":{"median":1.245,"p90":1.621},"b
+2026-12-19T05:21:51.9127962Z <b><color=#2EA3FF>MCP-FOR-UNITY</color></b>: [TestRunnerNoThrottle] Restored Interaction Mode after test run.
+2026-12-19T05:21:51.9130145Z Saving results to: /root/.config/unity3d/Never Games/finalfactory/TestResults.xml
+2026-12-19T05:21:54.5637301Z [HostLoad] {"t":1797657714.6,"cpus":40,"busy":81.4,"load1":56.29,"running":32,"psi":15.95,"iopsi":5.02,"blocked":2,"editors":0,"batch":1,"workers":2,"bee":0}
+2026-12-19T05:22:04.5772028Z [HostLoad] {"t":1797657724.6,"cpus":40,"busy":97.8,"load1":60.99,"running":47,"psi":35.91,"iopsi":3.87,"blocked":1,"editors":0,"batch":1,"workers":2,"bee":0}
+2026-12-19T05:22:11.1475384Z Saving results to: /opt/actions-runner/_work/FinalFactory/FinalFactory/editmode-artifacts/editmode-results.xml
+2026-12-19T05:22:11.8451960Z [MergeGateTestRunner] editmode: 23199 passed, 1 failed, 229 skipped in 1665.9 s; results in /opt/actions-runner/_work/FinalFactory/FinalFactory/editmode-artifacts/editmode-results.xml
+2026-12-19T05:22:11.8579141Z [MergeGateTestRunner] exiting with 2: a test failed
+2026-12-19T05:22:14.4148182Z Clearing [LiberationSans SDF - Fallback] dynamic font asset data.
+2026-12-19T05:22:14.4426340Z Unloading 30 Unused Serialized files (Serialized files now loaded: 1)
+2026-12-19T05:22:15.1452032Z [HostLoad] {"t":1797657734.6,"cpus":40,"busy":89.9,"load1":59.83,"running":55,"psi":20.98,"iopsi":3.22,"blocked":1,"editors":0,"batch":1,"workers":2,"bee":0}
+2026-12-19T05:22:15.9130375Z Start importing ProjectSettings/QualitySettings.asset using Guid(00000000000000009000000000000000) (LibraryAssetImporter) -> (artifact id: '31bac3e4bc2feb12354a253e85ba2cd2') in 0.005582031 seconds
+2026-12-19T05:22:15.9307237Z Start importing Assets/Art/Content/SingularityLance/LancePink.mat using Guid(7366305a6c8fa4e1cbf2eb1ce458712e) (NativeFormatImporter) -> (artifact id: 'e40e1da7d7d7dde83085d4a9241125ca') in 0.003780969 seconds
+2026-12-19T05:22:15.9342951Z Start importing Assets/Art/Content/SingularityLance/LanceViolet.mat using Guid(8343c611e5dc64f788016c80c344e9bc) (NativeFormatImporter) -> (artifact id: 'dbe364bad6aced994274ff31c1d860d1') in 0.004307259 seconds
+2026-12-19T05:22:15.9387733Z Start importing Assets/ExternalAssets/_BionicStructures/Materials/BionicStructures4.mat using Guid(86743b85af9319d43b286e8007274ca6) (NativeFormatImporter) -> (artifact id: '5deb6d59c8d44dce78aba7bdfcdedcf5') in 0.004359253 seconds
+2026-12-19T05:22:15.9436624Z Start importing Assets/Art/Content/DysonBot/DysonBotMapMaterial.mat using Guid(e8c5e607805351c46ae9eb584731912a) (NativeFormatImporter) -> (artifact id: 'fb3e06c80ac26cafb8def6d65f703a20') in 0.003619788 seconds
+2026-12-19T05:22:15.9482121Z Start importing Assets/Art/Content/DysonBot/DysonBotPanel.mat using Guid(7ab4f56c2cc9f0c48a664f101df2a372) (NativeFormatImporter) -> (artifact id: 'e7216ec40cd9ad423ecd2f582bb6e15d') in 0.003375398 seconds
+2026-12-19T05:22:15.9528270Z Start importing Assets/Art/Content/SingularityLance/LanceDark.mat using Guid(8b6a2f3717c4642d0ba531c3290c18c3) (NativeFormatImporter) -> (artifact id: '2691c9f89192878a5469651a6ce8695e') in 0.003336928 seconds
+2026-12-19T05:22:15.9570829Z Start importing Assets/Prefabs/Map/MiniMapRenderTexture.renderTexture using Guid(9cd82739925c80d4eb700d8b1638cc14) (NativeFormatImporter) -> (artifact id: 'dcd5f9c7317f7285e36b4d9852e62a21') in 0.002997158 seconds
+2026-12-19T05:22:15.9585110Z Start importing Assets/UI/Fonts/NotoSansJP-VariableFont_wght SDF.asset using Guid(25b97c7206d089645bad89656c7db5b8) (NativeFormatImporter)The command could not be loaded, possibly because:
+2026-12-19T05:22:15.9588131Z   * You intended to execute a .NET application:
+2026-12-19T05:22:15.9589539Z       The application 'build-server' does not exist.
+2026-12-19T05:22:15.9591106Z   * You intended to execute a .NET SDK command:
+2026-12-19T05:22:15.9592408Z       No .NET SDKs were found.
+2026-12-19T05:22:15.9593164Z 
+2026-12-19T05:22:15.9593716Z Download a .NET SDK:
+2026-12-19T05:22:15.9594629Z https://aka.ms/dotnet-download
+2026-12-19T05:22:15.9595413Z 
+2026-12-19T05:22:15.9596668Z Learn about SDK resolution:
+2026-12-19T05:22:15.9597734Z https://aka.ms/dotnet/sdk-not-found
+2026-12-19T05:22:16.0022684Z  -> (artifact id: '5c9a9bab701b93edc448b9e6b2f775b7') in 0.044625088 seconds
+2026-12-19T05:22:16.0076112Z Start importing Assets/TextMesh Pro/Resources/Fonts & Materials/LiberationSans SDF - Fallback.asset using Guid(2e498d1c8094910479dc3e1b768306a4) (NativeFormatImporter) -> (artifact id: 'd9b00fb009b42262cb253d770b316a44') in 0.004621255 seconds
+2026-12-19T05:22:16.2016551Z Refreshing native plugins compatible for Editor in 14.39 ms, found 5 plugins.
+2026-12-19T05:22:16.2037013Z Preloading 0 native plugins for Editor in 0.00 ms.
+2026-12-19T05:22:16.2039435Z Asset Pipeline Refresh (id=45e92808e9be440969e7824a5027743a): Total: 0.693 seconds - Initiated by StopAssetImportingV2(NoUpdateAssetOptions)
+2026-12-19T05:22:16.2042404Z 	Summary:
+2026-12-19T05:22:16.2043843Z 		Imports: total=10 (actual=10, local cache=0, cache server=0)
+2026-12-19T05:22:16.2045476Z 		Asset DB Process Time: managed=2 ms, native=594 ms
+2026-12-19T05:22:16.2047472Z 		Asset DB Callback time: managed=32 ms, native=63 ms
+2026-12-19T05:22:16.2049309Z 		Scripting: domain reloads=0, domain reload time=0 ms, compile time=0 ms, other=0 ms
+2026-12-19T05:22:16.2051140Z 		Project Asset Count: scripts=4075, non-scripts=14442
+2026-12-19T05:22:16.2052616Z 		Asset File Changes: new=0, changed=9, moved=0, deleted=0
+2026-12-19T05:22:16.2054095Z 		Scan Filter Count: 25
+2026-12-19T05:22:16.2055280Z 	InvokeCustomDependenciesCallbacks: 0.005ms
+2026-12-19T05:22:16.2056594Z 	InvokePackagesCallback: 0.001ms
+2026-12-19T05:22:16.2057763Z 	ApplyChangesToAssetFolders: 2.005ms
+2026-12-19T05:22:16.2058917Z 	Scan: 55.002ms
+2026-12-19T05:22:16.2059873Z 	OnSourceAssetsModified: 0.258ms
+2026-12-19T05:22:16.2061169Z 	CategorizeAssetsWithTransientArtifact: 0.069ms
+2026-12-19T05:22:16.2062677Z 	ProcessAssetsWithTransientArtifactChanges: 2.651ms
+2026-12-19T05:22:16.2064207Z 	CategorizeAssets: 222.793ms
+2026-12-19T05:22:16.2066247Z 	ImportOutOfDateAssets: 191.657ms (1.933ms without children)
+2026-12-19T05:22:16.2067916Z 		ImportManagerImport: 169.921ms (79.258ms without children)
+2026-12-19T05:22:16.2069322Z 			ImportInProcess: 90.423ms
+2026-12-19T05:22:16.2105842Z 			UpdateCategorizedAssets: 0.240ms
+2026-12-19T05:22:16.2107205Z 		ReloadNativeAssets: 4.887ms
+2026-12-19T05:22:16.2108342Z 		UnloadImportedAssets: 0.374ms
+2026-12-19T05:22:16.2109473Z 		ReloadImportedAssets: 0.006ms
+2026-12-19T05:22:16.2110854Z 		EnsureUptoDateAssetsAreRegisteredWithGuidPM: 7.275ms
+2026-12-19T05:22:16.2112367Z 		InitializingProgressBar: 0.013ms
+2026-12-19T05:22:16.2113937Z 		PostProcessAllAssetNotificationsAddChangedAssets: 0.003ms
+2026-12-19T05:22:16.2115539Z 		OnDemandSchedulerStart: 7.246ms
+2026-12-19T05:22:16.2116780Z 	PostProcessAllAssets: 58.273ms
+2026-12-19T05:22:16.2117857Z 	Hotreload: 37.504ms
+2026-12-19T05:22:16.2119013Z 	GatherAllCurrentPrimaryArtifactRevisions: 4.972ms
+2026-12-19T05:22:16.2120400Z 	UnloadStreamsBegin: 0.006ms
+2026-12-19T05:22:16.2121574Z 	PersistCurrentRevisions: 2.176ms
+2026-12-19T05:22:16.2122774Z 	UnloadStreamsEnd: 0.209ms
+2026-12-19T05:22:16.2123934Z 	Untracked: 115.862ms
+2026-12-19T05:22:16.2124638Z 
+2026-12-19T05:22:17.4316851Z Unloading 28561 unused Assets / (41.7 MB). Loaded Objects now: 36796.
+2026-12-19T05:22:17.4347714Z Memory consumption went from 2.22 GB to 2.18 GB.
+2026-12-19T05:22:17.4349983Z Total: 1139.829393 ms (FindLiveObjects: 9.523762 ms CreateObjectMapping: 11.601716 ms MarkObjects: 1012.230265 ms  DeleteObjects: 106.471369 ms)
+2026-12-19T05:22:17.4355997Z 
+2026-12-19T05:22:21.4988899Z 
+2026-12-19T05:22:21.4991124Z Leak detected: 2 preview scene(s) were not closed prior to shutdown. This indicates a leak of preview scenes
+2026-12-19T05:22:21.4993297Z - To track who caused the leak make sure to enable the diagnostics switch: 'Preview Scene Activity'
+2026-12-19T05:22:21.5313472Z [Physics::Module] Cleanup current backend.
+2026-12-19T05:22:21.5314295Z [Physics::Module] Id: 0xf2b8ea05
+2026-12-19T05:22:21.5319906Z Input System module state changed to: ShutdownInProgress.
+2026-12-19T05:22:21.5320720Z Input System polling thread exited.
+2026-12-19T05:22:21.5321399Z Input System module state changed to: Shutdown.
+2026-12-19T05:22:21.5350616Z [Licensing::IpcConnector] LicenseClient-root-notifications channel disconnected successfully.
+2026-12-19T05:22:21.5352664Z [Licensing::IpcConnector] LicenseClient-root channel disconnected successfully.
+2026-12-19T05:22:25.1570014Z [HostLoad] {"t":1797657745.2,"cpus":40,"busy":94.5,"load1":56.27,"running":46,"psi":18.32,"iopsi":2.77,"blocked":2,"editors":0,"batch":1,"workers":1,"bee":0}
+2026-12-19T05:22:30.1360696Z AcceleratorClientConnectionCallback - disconnected - :0
+2026-12-19T05:22:30.2537727Z [40m[32minfo[39m[22m[49m: Microsoft.Hosting.Lifetime[0]
+2026-12-19T05:22:30.2541957Z       Application is shutting down...
+2026-12-19T05:22:30.2747581Z [40m[32minfo[39m[22m[49m: Unity.ILPP.Runner.PostProcessingAssemblyLoadContext[0]
+2026-12-19T05:22:30.2750585Z       ALC ILPP context 1 is unloading
+2026-12-19T05:22:34.9119941Z Cleanup mono
+2026-12-19T05:22:35.1687172Z [HostLoad] {"t":1797657755.2,"cpus":40,"busy":91.7,"load1":58.23,"running":62,"psi":15.96,"iopsi":1.26,"blocked":0,"editors":0,"batch":1,"workers":0,"bee":0}
+2026-12-19T05:22:42.8817072Z debugger-agent: Unable to listen on 43
+2026-12-19T05:22:43.4869463Z [Package Manager] Server process was shutdown
+2026-12-19T05:22:43.5961827Z Checking for leaked weakptr:
+2026-12-19T05:22:43.5962347Z   Found no leaked weakptrs.
+2026-12-19T05:22:43.7727982Z Internal: There are remaining Allocations on the JobTempAlloc. This is a leak, and will impact performance
+2026-12-19T05:22:43.7729601Z To Debug, run app with -diag-job-temp-memory-leak-validation cmd line argument. This will output the callstacks of the leaked allocations.
+2026-12-19T05:22:43.7741093Z Internal: There are remaining Allocations on the JobTempAlloc. This is a leak, and will impact performance
+2026-12-19T05:22:43.7742689Z To Debug, run app with -diag-job-temp-memory-leak-validation cmd line argument. This will output the callstacks of the leaked allocations.
+2026-12-19T05:22:43.7870193Z ##utp:{"type":"MemoryLeaks","version":2,"phase":"Immediate","time":1797657763773,"processId":816,"allocatedMemory":383149204,"memoryLabels":[{"Default":24121},{"Permanent":16003},{"Thread":1084872},{"Manager":3174910},{"VertexData":8},{"Geometry":408},{"Texture":296},{"Shader":80972},{"Material":24},{"GfxDevice":16813688},{"GfxThread":384},{"Animation":456},{"Audio":26
+2026-12-19T05:22:43.7881408Z Internal: There are remaining Allocations on the JobTempAlloc. This is a leak, and will impact performance
+2026-12-19T05:22:43.7883992Z To Debug, run app with -diag-job-temp-memory-leak-validation cmd line argument. This will output the callstacks of the leaked allocations.
+2026-12-19T05:22:45.1804768Z [HostLoad] {"t":1797657765.2,"cpus":40,"busy":76.8,"load1":52.81,"running":28,"psi":9.17,"iopsi":2.72,"blocked":1,"editors":0,"batch":0,"workers":0,"bee":0}
+2026-12-19T05:22:45.8124752Z ##[notice]Editor cost: 64m52.427s 7m34.832s CPU (user, system); load 52.81 77.26 102.91 after, on 40 CPUs
+2026-12-19T05:22:45.8148407Z ##[error]Process completed with exit code 2.
+2026-12-19T05:22:46.9443822Z grep: write error: Broken pipe
+2026-12-19T05:22:47.0039363Z grep: write error: Broken pipe
+2026-12-19T05:22:47.0047256Z Total: 23430 | Passed: 23199 | Failed: 1
+2026-12-19T05:22:47.0048666Z 
+2026-12-19T05:22:47.0048884Z FAILED TESTS:
+2026-12-19T05:22:47.0049574Z ----------------------------------------
+2026-12-19T05:22:47.7134455Z   FAIL: Tests.Features.OneZeroLineSavesTest.ASaveFromEitherLineOpensOn1_0_0_1_AndOnlyTheTrailCrumbStepRunsOnIt
+2026-12-19T05:22:47.7136128Z         the one step above 1.0.0.0 that changes a layout is w1978's Combat filter option, so a 1.0.0.0 save takes the dictionary once

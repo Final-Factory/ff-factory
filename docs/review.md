@@ -95,3 +95,12 @@ makes a preview of every review-folder `.mp4`, `.m4v` and `.webm`:
 | The page: the inline player and the large view ask for `&preview=1`; on a player error they fall back to the original once. **Full quality** in the caption, and the large view's open and download buttons, are the original. | `web/src/components/Images.tsx` `PreviewVideo`, `FullQualityLink` |
 
 The VM's guest `install.sh` installs `ffmpeg` (every portal update runs it).
+
+## Old links in a project's own portal
+
+A project moved to its own portal (docs/multi-project.md) has its review files in its own review folder, while its older
+chats, requests and reports say `/srv/fff/review/<topic>/<file>`, the main portal's folder, which its portal cannot see.
+The history is not rewritten: wherever a path is opened, the portal reads that name as the file of the same name in its own
+review folder (`onDisk` in `server/reviewMedia.ts`, w11564). That covers the page's pictures and videos (`/api/image`), an
+orchestrator's `Read` (`oldReviewReads`, a hook that changes the path), `fetch_review`, `attach_review_file`, and the stills
+a report copies in. A worker on a machine gets such a file with `fetch_review`; its own `Read` sees only its computer.

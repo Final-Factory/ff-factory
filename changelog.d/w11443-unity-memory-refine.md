@@ -1,0 +1,4 @@
+- **Unity memory rule: stop over-counting small FFU test runs, allow `--count 0` bench-only timing runs, and raise editor peak to 18 GB** (w11443, lothsahn).
+  `machine/memClaims.ts` now counts growth for worker `cargo` trees only while a compiler or linker runs in the tree (or within 2 minutes of start before a non-compiler child spawns), capped at 10 minutes (`BUILD_GROWTH_MS`), and excludes any `cargo` tree under a live `claim-<pid>` ancestor so `build_gate.py` builds are never double-counted even when command lines are unreadable.
+  `unity-slot run --count 0 --bench exclusive` now takes no Unity slot and skips the Unity memory check while still acquiring and holding the exclusive bench ticket (for FFU and other non-Unity timing runs).
+  `UNITY_PEAK_GB.interactive` is raised from 14 GB to 18 GB to cover BEAST's measured 17.6 GB real working set (editor + import workers + C# compiler), while biscuit (26.5 GB) remains capped at 15.9 GB by `UNITY_MEM_SHARE`.

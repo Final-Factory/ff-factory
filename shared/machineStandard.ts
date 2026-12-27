@@ -6,7 +6,7 @@
 // Three rules decide what a machine may differ in:
 // - Sizing (agents, editors, sandboxes, disk thresholds, a cache trim's kept builds): never compared (w6603).
 // - OS capability: a switch that acts on one OS only (OS_KEYS) is compared only on that OS.
-// - A machine's role (ROLE_KEYS): winCiFirst acts on LothDesktop only (WIN_CI_FIRST) and runnerPriority never enforces on
+// - A machine's role (ROLE_KEYS): winCiFirst is controlled per Windows machine by daemon.json `winCiFirst` (w11403) and runnerPriority never enforces on
 //   BEAST (runnerPriority.ts), so the value is left to the machine. ffuCacheShare is a prototype on LothDesktop alone
 //   (w8814) until lothsahn decides its rollout.
 // Everything else is drift: two machines of one OS on different values, or one machine off the standard.
@@ -50,8 +50,10 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   ciHookRefresh: '"enforce"',
   ciHookInstall: '"enforce"',
   ciHookRestart: '"enforce"',
+  runnerCpuEqual: '"enforce"',
   licenseClientHeal: '"enforce"',
   runnerEnvHeal: '"warn"',
+  runnerListenerHeal: '"warn"',
   workerSsh: '"off"',
   runnerPlace: '"warn"',
   runnerStart: '"enforce"',
@@ -64,6 +66,9 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   workerIsolation: '"off"',
   readLog: '"warn"',
   slotFence: '"off"',
+  ownTemp: '"off"',
+  sandboxRootLock: '"warn"',
+  ffuSlotsLock: '"warn"',
   slotClaudeHome: '"off"',
   helperHeal: '"on"',
   machineConfig: '"warn"',
@@ -77,13 +82,35 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   ffuSlotLease: '"off"',
   // w8814: off everywhere; a prototype on LothDesktop only, set by hand (--ffu-cache-share on). No STANDARD or HEAL entry: nothing raises it.
   ffuCacheShare: '"off"',
-  ffuTakeSweepMode: '"warn"',
-  ffuFirstSweepMode: '"warn"',
+  ffuTakeSweepMode: '"on"',
+  ffuFirstSweepMode: '"on"',
   // w8942: unset reads trim (released ffu slot targets trimmed to the cap above the critical line, not deleted whole).
   ffuSlotLowMode: '"trim"',
-  deadSlotCacheMode: '"warn"',
-  ffuTakeAdmissionMode: '"warn"',
-  runnerTargetMode: '"off"',
+  // w10337: unset reads on (server/installLeftovers.ts runnerFirstSettings).
+  ffuFloorMode: '"on"',
+  // w10337: unset reads on (machine/slotGrowthStop.ts).
+  slotGrowthStopMode: '"on"',
+  deadSlotCacheMode: '"on"',
+  // w10379: unset reads warn (machine/slotCaches.ts idleSlotCacheFloorMode).
+  idleSlotCacheFloorMode: '"warn"',
+  // w10363: unset reads on (machine/ffuSlotAdmission.ts admissionModeOf).
+  ffuTakeAdmissionMode: '"on"',
+  runnerTargetMode: '"on"',
+  deadLeftoversMode: '"on"',
+  // w10356: unset reads on (runnerFirstSettings, server/installLeftovers.ts).
+  ffuNestedTargetMode: '"on"',
+  ffuUntaggedTargetMode: '"on"',
+  // w10361: unset reads on (runnerFirstSettings, server/installLeftovers.ts).
+  runnerTempMode: '"on"',
+  oldToolsMode: '"on"',
+  // w11176: unset reads warn (runnerFirstSettings, server/installLeftovers.ts).
+  playerCacheMode: '"warn"',
+  // w11175: the same.
+  smallLeavingsMode: '"warn"',
+  // w11317: unset reads end (reap proven orphaned OpenConsole.exe -Embedding, machine/leftovers.ts).
+  openConsoleMode: '"end"',
+  // w11484: unset reads log (say which windows a runner left open, close none, machine/terminalWindows.ts).
+  terminalWindowsMode: '"log"',
   machineStandard: '"heal"',
 };
 
@@ -100,6 +127,8 @@ export const OS_KEYS: Record<string, readonly Os[]> = {
   toolsDiskLock: ['win32'],
   winCiFirst: ['win32'],
   runnerPriority: ['win32'],
+  openConsoleMode: ['win32'],
+  terminalWindowsMode: ['win32'],
   // helperHeal and longRuns act on every OS (the portal's ssh key on a Mac or Linux; longRuns off refuses everywhere).
   unityMcpScopedHome: ['win32'],
   writeLock: ['linux'],
@@ -107,6 +136,7 @@ export const OS_KEYS: Record<string, readonly Os[]> = {
   transcriptLock: ['linux'],
   editorTmpdir: ['darwin', 'linux'],
   ciHookRestart: ['darwin', 'linux'],
+  runnerCpuEqual: ['linux'],
   // macOS only logs a stale licensing client; Linux ends it (licenseHeal.ts).
   licenseClientHeal: ['linux'],
   pathFence: ['darwin', 'linux'],
@@ -131,9 +161,11 @@ export const STANDARD: Record<string, string | Partial<Record<Os, string>>> = {
   // What m5 (macOS) and biscuit (Linux) run today (the ops worker's read for w7745, 2026-12-02; m3 was unreachable).
   workerPrefFence: { darwin: 'true' },
   editorFence: { darwin: 'true' },
-  slotFence: { darwin: '"warn"', linux: '"warn"' },
+  // w11505: lothsahn asked for enforcement on every computer.
+  slotFence: { darwin: '"on"', linux: '"on"' },
   transcriptLock: { linux: '"on"' },
-  editorTmpdir: { linux: '"on"' },
+  editorTmpdir: '"on"',
+  ownTemp: '"warn"',
   // On or enforce on some machine already (the same read): BEAST, LothDesktop, biscuit and m5.
   runnerEnvHeal: '"enforce"',
   updateLock: '"enforce"',
@@ -151,7 +183,9 @@ export const STANDARD: Record<string, string | Partial<Record<Os, string>>> = {
   // The w7745 brief's end state: an update heals a machine to its config, and every sandbox is a slot repo.
   machineConfig: '"enforce"',
   'portal.slotRepos': 'all',
-  'portal.belowNormal': { win32: 'on' },
+  // w10397 (lothsahn, 2026-12-26: "run unity at normal priority.  These are build machines--if we want to use them we'll pause
+  // the worker."): editors and builds run at Normal on every computer.
+  'portal.belowNormal': 'off',
   // w8630 (lothsahn on w8507, 2026-12-06: "Yes, turn on the fixed cargo home per slot."): each ffu slot builds with its own
   // cargo home, so a slot taken by a worker of another sandbox keeps its dependencies built (docs/ffu-sandboxes.md "The lease").
   ffuSlotLease: '"on"',
@@ -247,6 +281,7 @@ export function standardLine(gaps: StandardGap[]): string | undefined {
 // - "Yes, turn hostRestage on everywhere through the installer." (hostRestage)
 // - "Yes, turn both on everywhere through the installer." (workerTranscriptLabels, and portal.belowNormal through the
 //   machine config file's portal section: PORTAL_HEAL, which the portal takes from the file under enforce)
+//   w10397 (his answer of 2026-12-26) turned portal.belowNormal's standard around: off on every machine.
 // portal.slotRepos (the brief's own end state, no go needed: NO_GO) is raised the same way, through the file's portal
 // section; the daemon then converts each sandbox only while it is idle or at a placement (machines.md "Slot repos (w5614)"),
 // and storeLock and runnerPlace follow once no worktree is left.
@@ -286,17 +321,26 @@ export const HEAL: Readonly<Record<string, Heal>> = {
   workerTranscriptLabels: { to: true, from: [undefined, false], os: ['win32'] },
   // w8630 (lothsahn, 2026-12-06: "Yes, turn on the fixed cargo home per slot."). The way back: --ffu-slot-lease off.
   ffuSlotLease: { to: 'on', from: [undefined, 'off'] },
+  // w9594 (lothsahn, 2026-12-17: standing bounded build output on every machine): raise proven cleanup switches to "on" everywhere.
+  ffuTakeSweepMode: { to: 'on', from: [undefined, 'off', 'warn'] },
+  ffuFirstSweepMode: { to: 'on', from: [undefined, 'off', 'warn'] },
+  deadSlotCacheMode: { to: 'on', from: [undefined, 'off', 'warn'] },
+  runnerTargetMode: { to: 'on', from: [undefined, 'off', 'warn'] },
+  // w10363 (lothsahn, 2026-12-23: "Yes, make it wait on every computer, as the m3 already does."). The way back: --ffu-take-admission warn.
+  ffuTakeAdmissionMode: { to: 'on', from: [undefined, 'off', 'warn'] },
 };
 
 /**
  * The portal settings the heal raises (lothsahn, 2026-12-03: "Yes, turn both on everywhere through the installer."): written
  * into the machine config file's portal section by the install's or update's final write (machineConfigWrite), where the
- * portal takes a value that differs from its own (portalConfigSync). Only from unset: a value the portal wrote there (a
- * person's add_machine unity_below_normal false) is theirs and stays. The key as the file holds it, and the list_machines
+ * portal takes a value that differs from its own (portalConfigSync). A value the portal itself holds (a person's
+ * add_machine slot_repos off) is theirs: it wins over a healed one and goes back into the file. The key as the file holds it, and the list_machines
  * standard key it answers.
  */
 export const PORTAL_HEAL: Readonly<Record<string, Heal & { standard: string }>> = {
-  unityBelowNormal: { to: true, from: [undefined], os: ['win32'], standard: 'portal.belowNormal' },
+  // w10397: false everywhere (true before, w7745). A file still holding the old standard's true is healed too; the portal's own
+  // value wins over a healed one, so a person's add_machine unity_below_normal true stands (portalConfigSync).
+  unityBelowNormal: { to: false, from: [undefined, true], standard: 'portal.belowNormal' },
   // w7745's brief: "slot repos everywhere". Only from unset: a person's 'new' or 'off' stays.
   slotRepos: { to: 'all', from: [undefined], standard: 'portal.slotRepos' },
 };
@@ -341,6 +385,20 @@ export function keptOf(daemon: Record<string, unknown>): string[] {
   return Array.isArray(v) ? [...new Set(v.filter((k): k is string => typeof k === 'string' && (k in HEAL || k === 'machineConfig')))].sort() : [];
 }
 
+/** The healed switches whose update flag has another name than their daemon.json key. */
+const HEAL_FLAG_NAMES: Readonly<Record<string, string>> = {
+  ffuTakeSweepMode: 'ffuTakeSweep',
+  ffuFirstSweepMode: 'ffuFirstSweep',
+  deadSlotCacheMode: 'deadSlotCache',
+  runnerTargetMode: 'runnerTargetCap',
+  ffuTakeAdmissionMode: 'ffuTakeAdmission',
+};
+
+/** What this run's own flags set a healed switch to, or undefined when they leave it alone. */
+export function healFlag(flags: object, key: string): unknown {
+  return (flags as Record<string, unknown>)[HEAL_FLAG_NAMES[key] ?? key];
+}
+
 /**
  * The keep list after this run's own flags (w7780 review F1: a switch turned off by its own flag stays off). A flag that sets
  * a healed switch to anything but its standard keeps it there; a flag that sets the standard gives it back to the heal.
@@ -349,8 +407,9 @@ export function keptOf(daemon: Record<string, unknown>): string[] {
 export function healKeep(daemon: Record<string, unknown>, flags: Record<string, unknown>): string[] {
   const keep = new Set(keptOf(daemon));
   for (const [k, h] of Object.entries(HEAL)) {
-    if (flags[k] === undefined) continue;
-    if (flags[k] === h.to) keep.delete(k);
+    const given = healFlag(flags, k);
+    if (given === undefined) continue;
+    if (given === h.to) keep.delete(k);
     else keep.add(k);
   }
   if (flags.machineConfig === 'warn') keep.add('machineConfig');

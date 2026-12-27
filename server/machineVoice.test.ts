@@ -230,7 +230,7 @@ async function setup(opts: { used?: { mib: number }; voice?: Partial<VoiceConfig
     // starts adds a file under it and fails the test with ENOTEMPTY. The daemon writes nothing once shut down.
     store.flush();
     await store.saved();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   };
   await until('the daemon offers its Whisper', () => mm.voiceMachines().length === 1);
   /** A stats tick now, instead of in 15 s. */
@@ -490,5 +490,5 @@ test('w615: the machine has 10 s to return the text, whatever the clip and wheth
   await svc.transcribe(clip(30));
   await svc.transcribe(clip(2));
   assert.deepEqual(waits, [10_000, 10_000, 10_000]);
-  fs.rmSync(tmp, { recursive: true, force: true });
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });

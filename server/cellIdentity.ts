@@ -9,8 +9,12 @@
 // cellMode. Nothing here runs on the hub unless it has a cell.
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
+import { fileKey } from './fileStamps.ts';
 import type http from 'node:http';
 import { NOT_FROM_HUB } from './machineProtocol.ts';
+import { MACHINE_ID } from './machineTokens.ts';
+import { numbersProblem, type RequestNumbers } from './requestNumbers.ts';
+import type { ProjectLink } from '../shared/projectLink.ts';
 
 /** The hub-cell channel's version (§4.5): both sides accept this one and the one before. */
 export const CELL_CHANNEL = 1;
@@ -26,9 +30,6 @@ export const NONCE_KEEP_MS = 60_000;
 /** How the hub judged where a request came from (its own tailnetOnly): the cell's tailnet-only routes read this. */
 export type Reach = 'tailnet' | 'funnel' | 'outside';
 const REACHES: readonly string[] = ['tailnet', 'funnel', 'outside'];
-
-/** The signed headers; the proxy strips any the client sent. */
-export const SIGNED_HEADERS = ['x-ff-user', 'x-ff-ts', 'x-ff-nonce', 'x-ff-reach', 'x-ff-sig', 'x-ff-peer'] as const;
 
 /** The client's address as the hub saw it (x-ff-peer, S2a review L3): an IPv4 or IPv6 address, nothing else. */
 const PEER = /^[0-9A-Fa-f.:]{2,45}$/;
@@ -116,7 +117,7 @@ export class CellIdentity {
   private readonly now: () => number;
   private readonly nonces = new Map<string, number>();
   private lastSweep = 0;
-  private secret?: { key: string; mtimeMs: number; size: number };
+  private secret?: { key: string; of: string };
   private readonly verified = new WeakMap<http.IncomingMessage, { user: string; reach: Reach; kind: 'internal' | 'machine' | 'person'; peer?: string }>();
 
   /** isPerson: whether a login is in the people list the hub wrote for this cell. */
@@ -126,20 +127,21 @@ export class CellIdentity {
     this.secretFile = cfg.secretFile;
     this.isPerson = isPerson;
     this.now = now;
+    this.key(); // read at the start, not in the first request: on a slow disk that held every request for 8 s (w11167)
   }
 
   /** The secret, read again only when the file changes; undefined when it is missing or malformed. */
   private key(): string | undefined {
     try {
-      const st = fs.statSync(this.secretFile);
-      if (this.secret && this.secret.mtimeMs === st.mtimeMs && this.secret.size === st.size) return this.secret.key;
+      const of = fileKey(this.secretFile);
+      if (this.secret && this.secret.of === of) return this.secret.key;
       const key = fs.readFileSync(this.secretFile, 'utf8').trim();
       if (!/^[0-9a-f]{64}$/.test(key)) {
         console.warn(`cell mode: ${this.secretFile} is not a cell secret (64 hex digits); every request is refused`);
         this.secret = undefined;
         return undefined;
       }
-      this.secret = { key, mtimeMs: st.mtimeMs, size: st.size };
+      this.secret = { key, of };
       return key;
     } catch {
       this.secret = undefined;
@@ -232,6 +234,10 @@ export interface CellSettings {
   basePath: string;
   publicUrl?: string;
   github: { login: string; token?: string } | null;
+  /** w11545: the computers with a share for this project; absent from a hub that does not say. */
+  machines?: Record<string, Exclude<ProjectLink, 'none'>>;
+  /** w11590: the numbers its requests get; absent from a hub that does not say. */
+  requestNumbers?: RequestNumbers;
 }
 
 export const CELL_SETTINGS_FILE = 'cell-project.json';
@@ -257,7 +263,23 @@ export function checkCellSettings(project: string, b: unknown): CellSettings | s
     if (g.token !== undefined && (typeof g.token !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(g.token))) return 'github.token names a vault entry';
     github = { login: g.login, ...(g.token ? { token: g.token as string } : {}) };
   }
-  return { basePath: o.basePath, ...(o.publicUrl ? { publicUrl: o.publicUrl as string } : {}), github };
+  let machines: CellSettings['machines'];
+  if (o.machines !== undefined) {
+    if (!o.machines || typeof o.machines !== 'object' || Array.isArray(o.machines)) return 'machines is an object';
+    machines = {};
+    for (const [id, link] of Object.entries(o.machines)) {
+      if (!MACHINE_ID.test(id) || (link !== 'connected' && link !== 'queued' && link !== 'leaving')) return 'machines names machine ids, each connected, queued or leaving';
+      machines[id] = link;
+    }
+  }
+  let requestNumbers: CellSettings['requestNumbers'];
+  if (o.requestNumbers !== undefined) {
+    const why = numbersProblem(o.requestNumbers);
+    if (why) return why;
+    const { from, to, both } = o.requestNumbers as RequestNumbers;
+    requestNumbers = { from, to, ...(both ? { both: { above: both.above, upTo: both.upTo } } : {}) };
+  }
+  return { basePath: o.basePath, ...(o.publicUrl ? { publicUrl: o.publicUrl as string } : {}), github, ...(machines ? { machines } : {}), ...(requestNumbers ? { requestNumbers } : {}) };
 }
 
 /** Why a PUT /internal/people body is refused, or the people in it. */
@@ -284,17 +306,28 @@ export interface CellInternalDeps {
   writePeople(people: { userId: string; displayName: string; role: 'owner' | 'member' }[]): { removed: string[]; changed: boolean };
   /** Close every page and live-view socket of a person the hub took away. */
   closeUser(user: string): void;
-  /** Keep and apply the hub's settings (publicUrl at once; basePath and github are read by S2b and S3). */
-  applySettings(s: CellSettings): void;
-  readJson(req: http.IncomingMessage): Promise<unknown>;
+  /**
+   * Keep and apply the hub's settings (publicUrl at once; basePath and github are read by S2b and S3). w11590: returns the
+   * highest request number this portal used below its own, when the hub sent it its numbers.
+   */
+  applySettings(s: CellSettings): number | undefined;
+  /** maxBytes: for the one route whose body is a whole test run; the rest are small. */
+  readJson(req: http.IncomingMessage, maxBytes?: number): Promise<unknown>;
   send(res: http.ServerResponse, status: number, body: unknown): void;
   log?: (line: string) => void;
   /** w8913 S3: POST /internal/machine-credential, issue or revoke a machine's credential (server/cellMachines.ts). */
   machineCredential?: (body: unknown) => { status: number; body: unknown };
+  /** w10760: POST /internal/machine-update & /internal/machine-update-status, daemon-link update (+ optional tools + restart) for a cell's worker-root machine (server/cellMachineUpdate.ts). */
+  machineUpdate?: (body: unknown) => { status: number; body: unknown };
+  machineUpdateStatus?: (body: unknown) => { status: number; body: unknown };
+  /** w10801: POST /internal/cell-update, trigger an immediate --only <cell> update-all roll on this cell's host (server/cellUpdate.ts). */
+  cellUpdate?: (body: unknown) => Promise<{ status: number; body: unknown }>;
   /** S2c: the answer to the hub's `{ boot, after }`, from the cell's notice log (server/cellNotices.ts NoticeLog.answer). */
   notices?: (body: unknown) => unknown;
   /** S2c: per login with a grant here, how many things wait on them (the tab bar's count; no titles). */
   badge?: () => Record<string, number>;
+  /** w11558: this cell's FFBox as the main portal shows it, in the badge answer (server/cellProvider.ts). */
+  provider?: () => unknown;
   /** S4: PUT /internal/census, the hub's machine census (server/machineCensus.ts checkCensus, CellCensusStore). */
   census?: (body: unknown) => { status: number; body: unknown };
   /**
@@ -321,7 +354,26 @@ export interface CellInternalDeps {
   routeReply?: (body: unknown) => { status: number; body: unknown };
   /** w9232: POST /internal/person-asks, read-only open/recent ask_person cards and timers for a person in this cell. */
   personAsks?: (body: unknown) => { status: number; body: unknown };
+  /**
+   * w10694 (shared/masterMessage.ts): POST /internal/master-outbox, outbound messages from a person's project
+   * orchestrator here to their All projects (master) orchestrator at the hub; POST /internal/master-reply, its reply back.
+   */
+  masterOutbox?: (body: unknown) => unknown;
+  masterReply?: (body: unknown) => Promise<{ status: number; body: unknown }>;
+  /** w10805: hub-authoritative account broker: PUT /internal/account-state, POST /internal/account-events, PUT /internal/user-prefs. */
+  accountState?: (body: unknown) => { status: number; body: unknown };
+  accountEvents?: (body: unknown) => unknown;
+  userPrefs?: (body: unknown) => { status: number; body: unknown };
+  /** w11534 (server/peerLedger.ts): POST /internal/ledger, what each half of the split ledger asks of the other, and its answers. */
+  ledger?: (body: unknown) => { status: number; body: unknown };
+  /** w11630 (server/testHistoryCell.ts): POST /internal/test-history, a test_history query of the hub's, answered from this cell's history. */
+  testHistory?: (body: unknown) => Promise<{ status: number; body: unknown }>;
+  /** w11632 (server/testHistoryLocal.ts): POST /internal/test-history-run, a worker's local test run that reached the hub, recorded here. */
+  testHistoryRun?: { maxBytes: number; answer: (body: unknown) => Promise<{ status: number; body: unknown }> };
 }
+
+/** The answer to an /internal call this cell's code does not have; the hub tells an older cell by it (CellProxy.triggerCellUpdate, w10938). */
+export const NO_SUCH_CALL = 'no such internal call';
 
 /**
  * The /internal routes a cell answers (§4.5), after CellIdentity.verify passed them (the hub's peer, signed by user
@@ -342,11 +394,23 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
   if (pathname === '/internal/project' && req.method === 'PUT') {
     const s = checkCellSettings(d.project, await d.readJson(req));
     if (typeof s === 'string') return d.send(res, 400, { error: s });
-    d.applySettings(s);
-    return d.send(res, 200, { ok: true });
+    const usedBefore = d.applySettings(s);
+    return d.send(res, 200, { ok: true, ...(s.requestNumbers && usedBefore !== undefined ? { requestNumbers: { from: s.requestNumbers.from, usedBefore } } : {}) });
   }
   if (pathname === '/internal/machine-credential' && req.method === 'POST' && d.machineCredential) {
     const r = d.machineCredential(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/machine-update' && req.method === 'POST' && d.machineUpdate) {
+    const r = d.machineUpdate(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/machine-update-status' && req.method === 'POST' && d.machineUpdateStatus) {
+    const r = d.machineUpdateStatus(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/cell-update' && req.method === 'POST' && d.cellUpdate) {
+    const r = await d.cellUpdate(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
   // S2c: POST, not the plan's GET: the hub's call is signed over the path alone, so its position goes in the body.
@@ -385,9 +449,39 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
     const r = d.personAsks(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
+  if (pathname === '/internal/master-outbox' && req.method === 'POST' && d.masterOutbox) {
+    return d.send(res, 200, d.masterOutbox(await d.readJson(req)));
+  }
+  if (pathname === '/internal/master-reply' && req.method === 'POST' && d.masterReply) {
+    const r = await d.masterReply(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/account-state' && req.method === 'PUT' && d.accountState) {
+    const r = d.accountState(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/account-events' && req.method === 'POST' && d.accountEvents) {
+    return d.send(res, 200, d.accountEvents(await d.readJson(req)));
+  }
+  if (pathname === '/internal/user-prefs' && req.method === 'PUT' && d.userPrefs) {
+    const r = d.userPrefs(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/ledger' && req.method === 'POST' && d.ledger) {
+    const r = d.ledger(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/test-history' && req.method === 'POST' && d.testHistory) {
+    const r = await d.testHistory(await d.readJson(req));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/test-history-run' && req.method === 'POST' && d.testHistoryRun) {
+    const r = await d.testHistoryRun.answer(await d.readJson(req, d.testHistoryRun.maxBytes));
+    return d.send(res, r.status, r.body);
+  }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {
     await d.readJson(req);
-    return d.send(res, 200, { counts: d.badge() });
+    return d.send(res, 200, { counts: d.badge(), ...(d.provider ? { provider: d.provider() } : {}) });
   }
-  return d.send(res, 404, { error: 'no such internal call' });
+  return d.send(res, 404, { error: NO_SUCH_CALL });
 }

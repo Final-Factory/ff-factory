@@ -5,15 +5,21 @@ import { runnerCensus } from '../machine/benchRunners.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  IO_PRIORITY_LOW,
+  IO_PRIORITY_NORMAL,
   LOTHDESKTOP_CI_FIRST,
   WIN_CI_FIRST,
+  WIN_CI_FIRST_DEFAULT,
   WinCiFirst,
   agentTrees,
   cpuBetween,
   isGamePlayer,
+  isLiveFfu,
+  LIVE_WINDOW_MS,
   loweredFile,
   priorityName,
   readLowered,
+  winCiFirstSettings,
   writeLowered,
   type Lowered,
   type ProcFact,
@@ -24,6 +30,8 @@ import {
   sameRoot,
   ENV_RETRY_TICKS,
 } from '../machine/ciFirstWin.ts';
+import { WinProcsHelper } from '../machine/winProcs.ts';
+import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 
 /**
  * w6110: on 2026-11-26 12:54-14:53 UTC a worker's planted CPU hogs (64 to 96 busy loops, w6066) ran at Normal priority beside
@@ -33,6 +41,8 @@ import {
 const P = os.constants.priority;
 const R2 = 'V:\\ffw\\ffu-runners\\ffu-lothdesktop-2';
 const DAEMON = 5;
+/** The settings that ship: only what starts no build is lowered (w10397). */
+const BUILDS_NORMAL = LOTHDESKTOP_CI_FIRST;
 const BASE: WinProc[] = [
   { pid: 10, ppid: 1, cmd: `"${R2}\\bin\\Runner.Listener.exe" run` },
   { pid: 11, ppid: 10, cmd: `"${R2}\\bin\\Runner.Worker.exe" spawnclient 1 2` },
@@ -58,6 +68,7 @@ interface RigOpts {
   /** w6217: each process's FF_SESSION_ID and FF_WORKER_ROOT, by pid; given, the rig reads environments. */
   env?: Record<number, { session?: string; root?: string }>;
   root?: string;
+  trackIo?: boolean;
 }
 type Rig = ReturnType<typeof rig>;
 
@@ -67,12 +78,14 @@ function rig(o: RigOpts = {}) {
   const started = new Map<number, number>(procs.map((p) => [p.pid, 100 + p.pid])); // parents start before children
   const cpuMs = new Map<number, number>();
   const lines: string[] = [];
+  const events: ProcessThrottleEvent[] = [];
   const asked: number[][] = [];
   let now = 1_000_000;
   let busy = 0;
   let fail = false;
   let factsFail = false;
   let held = false;
+  let onWrite: (() => void) | undefined;
   let writeFail = false;
   let setFail = false;
   let envFail = false;
@@ -80,9 +93,10 @@ function rig(o: RigOpts = {}) {
   let record: Lowered = o.record ?? {};
   let api: Rig | undefined;
   const set: [number, number][] = [];
+  const ioSet: { pids: number[]; level: number }[] = [];
   const d: WinCiFirstDeps = {
-    // the logic is the same at any level; these cases are written at BelowNormal (LothDesktop's own is Idle, tested above)
-    settings: o.settings === null ? undefined : (o.settings ?? { ...LOTHDESKTOP_CI_FIRST, priority: P.PRIORITY_BELOW_NORMAL }),
+    // the mechanism's own cases lower any tool; what the shipped settings lower is tested with BUILDS_NORMAL (w10397)
+    settings: o.settings === null ? undefined : (o.settings ?? { ...LOTHDESKTOP_CI_FIRST, priority: P.PRIORITY_BELOW_NORMAL, lowers: () => true }),
     procs: async () => {
       if (fail) throw new Error('Get-CimInstance timed out');
       return procs;
@@ -117,6 +131,14 @@ function rig(o: RigOpts = {}) {
       set.push([pid, p]);
       return true;
     },
+    ...(o.trackIo
+      ? {
+          setIoPriority: async (pids: number[], level: number) => {
+            ioSet.push({ pids: [...pids], level });
+            return pids;
+          },
+        }
+      : {}),
     record: o.noRecord
       ? undefined
       : {
@@ -124,10 +146,12 @@ function rig(o: RigOpts = {}) {
           write: (l) => {
             if (writeFail && Object.keys(l).length) throw new Error('EPERM: operation not permitted, rename'); // as writeLowered: an empty one is a delete
             record = { ...l };
+            onWrite?.();
           },
         },
     now: () => now,
     log: (l) => void lines.push(l),
+    onEvent: (e) => void events.push(e),
   };
   for (const [pid, p] of o.prio ?? []) prio.set(pid, p);
   const out = {
@@ -138,11 +162,15 @@ function rig(o: RigOpts = {}) {
     envAsked,
     now: () => now,
     set,
+    ioSet,
     record: () => record,
     setHeld: (h: boolean) => void (held = h),
+    onWrite: (f: () => void) => void (onWrite = f),
     prio,
     started,
     lines,
+    events,
+    cpuMs,
     asked,
     burn: (pid: number, ms: number) => {
       cpuMs.set(pid, (cpuMs.get(pid) ?? 0) + ms);
@@ -472,6 +500,14 @@ test("enforce: a tool's pid that another process took after the listing (it star
   assert.deepEqual(r.set, []);
 });
 
+test('w10397: a turn that begins while the record is written is honoured: nothing is lowered, and the record says so', async () => {
+  const r = rig({ procs: BASE, mode: 'enforce' });
+  r.onWrite(() => r.setHeld(true));
+  await r.cf.tick();
+  assert.deepEqual(r.set, []);
+  assert.deepEqual(r.record(), {});
+});
+
 test("enforce: a host's pid a job's process got (it started after the host's own record) is the job's: its children are not lowered", async () => {
   // host 20 died; a CI rustc (child of the job's cargo 12) now has pid 20, started after host 20 wrote its record
   const procs = BASE.filter((p) => ![20, 21, 22, 23].includes(p.pid)).concat([
@@ -714,7 +750,7 @@ test('tick: one asked for while a tick runs runs once more after it (a turn that
 
 test("Idle: a tool at BelowNormal is lowered to Idle and raised back to BelowNormal; a Unity batch run below a tool is not raised", async () => {
   const procs = [...BASE, { pid: 25, ppid: 22, cmd: '"C:\\U\\Unity.exe" -batchmode -projectPath x' }];
-  const r = rig({ procs, mode: 'enforce', settings: { ...LOTHDESKTOP_CI_FIRST, priority: P.PRIORITY_LOW }, prio: [[22, P.PRIORITY_BELOW_NORMAL]] });
+  const r = rig({ procs, mode: 'enforce', settings: { ...LOTHDESKTOP_CI_FIRST, priority: P.PRIORITY_LOW, lowers: () => true }, prio: [[22, P.PRIORITY_BELOW_NORMAL]] });
   r.started.set(25, 1_010_000);
   r.prio.set(25, P.PRIORITY_LOW); // the bench turn's lowerBuild put it at Idle
   await r.cf.tick();
@@ -904,7 +940,7 @@ test("w6225 review: a runner's run.cmd wrapper is not lowered while its listener
   const r = rig({ procs, mode: 'enforce', env: { ...ORPHAN_ENV, 90: { session: 'aaaa1111', root: ROOT } }, root: ROOT, prio: [...NORMAL_ORPHANS, [90, P.PRIORITY_NORMAL]] });
   await r.cf.tick();
   assert.equal(r.prio.get(90), P.PRIORITY_NORMAL, 'the next listener (and its jobs) would start at the lowered priority');
-  assert.equal(r.prio.get(41), P.PRIORITY_BELOW_NORMAL, 'the real orphaned tool is still lowered');
+  assert.equal(r.prio.get(41), P.PRIORITY_BELOW_NORMAL, 'the real orphaned build tool is still lowered to BelowNormal');
 });
 
 test("w6225 review: a runner's conhost.exe naming only its folder is not lowered either", async () => {
@@ -1042,4 +1078,249 @@ test('w6596: no game player, no line and no count', async () => {
   const res = await r.cf.tick();
   assert.equal(res?.players, 0);
   assert.equal(r.lines.filter((l) => /game player/.test(l)).length, 0);
+});
+
+// w10355 / w11403: interactive FFU client windows keep Normal up to liveCores; worker ffu-server and ffu-bots stay tools
+test('w10355 / w11403: isLiveFfu: interactive ffu client windows and connected clients only; worker servers, bots, offline renders, headless and tests are tools', () => {
+  const is = (cmd: string, name?: string) => isLiveFfu({ pid: 1, ppid: 0, cmd, ...(name ? { name } : {}) });
+  for (const cmd of [
+    'ffu.exe --connect 127.0.0.1:7000 --window',
+    'ffu.exe',
+    'ffu.exe --connect 127.0.0.1:7000 --clip out.mp4',
+    'ffu.exe --gateway=127.0.0.1:7000 --still a.png',
+  ])
+    assert.equal(is(cmd), true, cmd);
+  for (const cmd of [
+    String.raw`"V:\ffw\ffu 1\release\ffu-server.exe" --world w`,
+    'ffu-server-fi.exe --world w',
+    'ffu-server',
+    'V:/t/ffu-bots.exe --count 40',
+    'ffu.exe --server --world w',
+    'ffu.exe --still a.png',
+    'ffu.exe --world --offscreen',
+    'ffu.exe --clip a.mp4',
+    'ffu.exe --headless --ticks 5',
+    'ffu.exe --audio x',
+    'ffu-headless.exe run',
+    String.raw`V:\t\release\deps\ffu_server-0123456789abcdef.exe`,
+    'cargo.exe build --bin ffu-server',
+    'bash.exe -c "ffu-server.exe --world w"',
+  ])
+    assert.equal(is(cmd), false, cmd);
+  assert.equal(is('', 'ffu.exe'), false, 'its mode cannot be read');
+  assert.equal(is('', 'ffu-server.exe'), false, 'worker ffu-server is not live-exempt (w11403)');
+  assert.equal(isLiveFfu(undefined), false);
+});
+
+const FFU_TREE: WinProc[] = [
+  ...BASE,
+  { pid: 24, ppid: 22, cmd: 'ffu-server.exe --world w' },
+  { pid: 25, ppid: 22, cmd: 'ffu-bots.exe --count 40' },
+  { pid: 26, ppid: 22, cmd: 'ffu.exe --connect 127.0.0.1:7000' },
+  { pid: 27, ppid: 22, cmd: 'ffu.exe --still a.png' },
+  { pid: 28, ppid: 24, cmd: 'ffu-server.exe --ffu-crash-monitor 24' },
+  { pid: 40, ppid: 22, cmd: String.raw`V:\t\debug\deps\world-0123456789abcdef.exe` },
+  { pid: 41, ppid: 40, cmd: 'ffu-server.exe --world t' },
+];
+const FFU_PIDS = [24, 25, 26, 27, 28, 40, 41];
+const at = (p: number) => FFU_PIDS.map((pid) => [pid, p] as [number, number]);
+
+test("w10355 / w11403: enforce: an agent's interactive ffu.exe window keeps Normal; worker ffu-server, ffu-bots, renders and cargo tests are lowered", async () => {
+  const r = rig({ procs: FFU_TREE, prio: at(P.PRIORITY_NORMAL), mode: 'enforce' });
+  await r.cf.tick();
+  assert.equal(r.prio.get(26), P.PRIORITY_NORMAL, 'interactive ffu.exe window');
+  for (const pid of [22, 24, 25, 27, 28, 40, 41]) assert.equal(r.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `${pid}`);
+});
+
+test("w10355 / w11403: enforce: an interactive ffu.exe client that inherited BelowNormal goes up to Normal; worker ffu-server/ffu-bots stay BelowNormal", async () => {
+  const r = rig({ procs: FFU_TREE, prio: at(P.PRIORITY_BELOW_NORMAL), mode: 'enforce' });
+  await r.cf.tick();
+  assert.equal(r.prio.get(26), P.PRIORITY_NORMAL, '26 interactive ffu.exe');
+  for (const pid of [24, 25, 27, 41]) assert.equal(r.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `${pid} stays BelowNormal`);
+  const e = r.events.find((x) => x.action === 'raised')!;
+  assert.equal(e.session, 'aaaa1111');
+  assert.equal(e.priority, 'Normal');
+  assert.deepEqual(e.procs.map((p) => p.pid), [26]);
+});
+
+test('w10355: enforce: interactive ffu.exe clients over liveCores go below the jobs until no job runs; the worker is told why', async () => {
+  const clients: WinProc[] = [
+    ...BASE,
+    { pid: 25, ppid: 22, cmd: 'ffu.exe --connect 127.0.0.1:7000' },
+    { pid: 26, ppid: 22, cmd: 'ffu.exe --window' },
+  ];
+  const r = rig({ procs: clients, prio: [[25, P.PRIORITY_NORMAL], [26, P.PRIORITY_NORMAL]], mode: 'enforce' });
+  const spend = (ms: number, cores: Record<number, number>) => {
+    r.advance(ms);
+    for (const [pid, c] of Object.entries(cores)) r.cpuMs.set(Number(pid), (r.cpuMs.get(Number(pid)) ?? 0) + c * ms);
+  };
+  await r.cf.tick();
+  spend(LIVE_WINDOW_MS / 2, { 25: 15 });
+  await r.cf.tick();
+  assert.equal(r.prio.get(25), P.PRIORITY_NORMAL, 'a burst shorter than the window lowers nothing');
+  spend(LIVE_WINDOW_MS * 2, { 25: 5, 26: 2 });
+  await r.cf.tick();
+  assert.equal(r.prio.get(25), P.PRIORITY_BELOW_NORMAL, 'heaviest client lowered');
+  assert.equal(r.prio.get(26), P.PRIORITY_NORMAL, 'the rest fits');
+  const e = r.events.find((x) => x.action === 'lowered' && x.procs.some((p) => p.pid === 25))!;
+  assert.match(e.why!, /live FFU processes used over 6 cores together/);
+  assert.deepEqual(e.procs.map((p) => p.pid), [25], 'apart from the build tools');
+  spend(LIVE_WINDOW_MS * 2, { 26: 1 });
+  await r.cf.tick();
+  assert.equal(r.prio.get(25), P.PRIORITY_BELOW_NORMAL, 'not up and down while the job runs');
+  r.setProcs(clients.filter((p) => ![10, 11, 12].includes(p.pid)));
+  r.advance(60_000);
+  await r.cf.tick();
+  assert.equal(r.prio.get(25), P.PRIORITY_NORMAL, 'back when no job runs');
+});
+
+test('w10355: enforce: a server alone over liveCores goes too, so the jobs keep their share', async () => {
+  const r = rig({ procs: FFU_TREE, prio: at(P.PRIORITY_NORMAL), mode: 'enforce' });
+  await r.cf.tick();
+  r.advance(60_000);
+  r.cpuMs.set(24, 9 * 60_000);
+  await r.cf.tick();
+  assert.equal(r.prio.get(24), P.PRIORITY_BELOW_NORMAL);
+});
+
+test('w10355: sawNewLive asks for one tick per new live FFU process, once it is old enough to act on, beside a job only', async () => {
+  const r = rig({ mode: 'enforce' });
+  r.setProcs(FFU_TREE);
+  assert.equal(await r.cf.sawNewLive(), false, 'no job seen yet');
+  r.setProcs(BASE);
+  await r.cf.tick();
+  assert.equal(await r.cf.sawNewLive(), false);
+  r.setProcs(FFU_TREE.filter((p) => ![24, 25, 26, 28].includes(p.pid)));
+  await r.cf.sawNewLive();
+  r.advance(10_000);
+  assert.equal(await r.cf.sawNewLive(), false, "a cargo test's server asks for none");
+  r.setProcs(FFU_TREE);
+  assert.equal(await r.cf.sawNewLive(), false, 'too young for the tick');
+  r.advance(10_000);
+  assert.equal(await r.cf.sawNewLive(), true);
+  r.advance(10_000);
+  assert.equal(await r.cf.sawNewLive(), false, 'asked for once');
+});
+
+// ---- w11403: universal Windows ci_first, no Normal raise for worker ffu-server/ffu-bots, Idle + Low I/O for heavy builds & sandbox Burst ----
+
+test('w11403: worker ffu-server.exe and ffu-bots.exe are lowered to BelowNormal beside CI jobs and NEVER raised back to Normal', async () => {
+  const procs: WinProc[] = [
+    ...BASE,
+    { pid: 24, ppid: 22, cmd: 'ffu-server.exe --world w' },
+    { pid: 25, ppid: 22, cmd: 'ffu-bots.exe --count 40' },
+    { pid: 26, ppid: 22, cmd: 'ffu.exe --server --world w' },
+    { pid: 27, ppid: 22, cmd: 'ffu-server-fi.exe --world w' },
+    // Owner's own game process outside any agent tree (ppid 1, no FF_SESSION_ID): never touched
+    { pid: 99, ppid: 1, cmd: 'C:\\Games\\FFU\\ffu-server.exe --world mine' },
+  ];
+  // Starting at Normal: all worker servers/bots are lowered to BelowNormal; owner's own process stays Normal
+  const r = rig({
+    procs,
+    settings: BUILDS_NORMAL,
+    prio: [
+      [24, P.PRIORITY_NORMAL],
+      [25, P.PRIORITY_NORMAL],
+      [26, P.PRIORITY_NORMAL],
+      [27, P.PRIORITY_NORMAL],
+      [99, P.PRIORITY_NORMAL],
+    ],
+    mode: 'enforce',
+  });
+  await r.cf.tick();
+  for (const pid of [24, 25, 26, 27]) assert.equal(r.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `worker pid ${pid} lowered`);
+  assert.equal(r.prio.get(99), P.PRIORITY_NORMAL, "owner's own game process never lowered");
+  assert.equal(r.events.filter((e) => e.action === 'raised').length, 0, 'never raised to Normal beside CI');
+
+  // Inherited BelowNormal: still NEVER raised back to Normal beside CI jobs, and sawNewLive does not trigger
+  const r2 = rig({
+    procs,
+    settings: BUILDS_NORMAL,
+    prio: [
+      [24, P.PRIORITY_BELOW_NORMAL],
+      [25, P.PRIORITY_BELOW_NORMAL],
+      [26, P.PRIORITY_BELOW_NORMAL],
+      [27, P.PRIORITY_BELOW_NORMAL],
+      [99, P.PRIORITY_NORMAL],
+    ],
+    mode: 'enforce',
+  });
+  await r2.cf.tick();
+  for (const pid of [24, 25, 26, 27]) assert.equal(r2.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `worker pid ${pid} stays BelowNormal`);
+  assert.equal(r2.events.filter((e) => e.action === 'raised').length, 0, 'no Normal raise event for worker ffu-server/ffu-bots');
+  r2.advance(10_000);
+  assert.equal(await r2.cf.sawNewLive(), false, 'worker ffu-server/ffu-bots do not wake sawNewLive');
+
+  // Bench lock (timed run) raises worker servers/bots back to Normal
+  r.setHeld(true);
+  r.advance(60_000);
+  await r.cf.tick();
+  for (const pid of [24, 25, 26, 27]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `worker pid ${pid} restored on bench lock`);
+});
+
+test('w11403: one rule for every Windows computer (winCiFirstSettings) and WinProcsHelper.setIoPriority', async () => {
+  assert.equal(winCiFirstSettings('win32', true), WIN_CI_FIRST_DEFAULT);
+  assert.equal(winCiFirstSettings('win32', false), undefined);
+  assert.equal(winCiFirstSettings('darwin', true), undefined);
+  assert.equal(winCiFirstSettings('linux', true), undefined);
+
+  const ran: string[][] = [];
+  const h = new WinProcsHelper({
+    build: async () => 'C:\\ffw\\bin\\ffprocs.exe',
+    run: async (_exe, args) => {
+      ran.push(args);
+      return { code: 0, stdout: '40 41\n', stderr: '', timedOut: false };
+    },
+    log: () => {},
+  });
+  await new Promise((r) => setTimeout(r, 5));
+  const ok = await h.setIoPriority([40, 41, 40, 2], IO_PRIORITY_LOW);
+  assert.deepEqual(ok, [40, 41]);
+  assert.deepEqual(ran, [['ioprio', '1', '40', '41']]);
+});
+
+test('w10397: beside a CI job every build, and whatever may start one, stays at Normal; only servers and bots go down', async () => {
+  const SB = 'V:\\ffw\\sandboxes';
+  const builds = ['bash.exe build.sh', 'cargo.exe test', 'rustc.exe --crate-name ffu', 'clippy-driver.exe x', 'tsc.exe -p .', 'MSBuild.exe /m', 'link.exe', 'sccache.exe --start-server', 'node.exe unity-slot run', `Unity.exe -batchmode -projectPath "${SB}\\slot1"`, 'bcl.exe --platform=Windows'];
+  const procs: WinProc[] = [
+    ...BASE.filter((p) => p.pid !== 23),
+    ...builds.map((cmd, i) => ({ pid: 40 + i, ppid: 22, cmd })),
+    // a project daemon's sandbox Unity, below no host of this daemon, and its compiler
+    { pid: 60, ppid: 1, cmd: `"C:\\Program Files\\Unity\\Editor\\Unity.exe" -batchmode -projectPath "${SB}\\slot2"` },
+    { pid: 61, ppid: 60, cmd: 'bcl.exe --platform=Windows' },
+    { pid: 70, ppid: 22, cmd: 'ffu-server.exe --world w' },
+    { pid: 71, ppid: 22, cmd: 'ffu-headless.exe run' },
+  ];
+  const all = [22, ...builds.map((_, i) => 40 + i), 60, 61];
+  const r = rig({ procs, settings: BUILDS_NORMAL, prio: [...all, 70, 71].map((p) => [p, P.PRIORITY_NORMAL]), mode: 'enforce', trackIo: true });
+  await r.cf.tick();
+  for (const pid of all) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `pid ${pid} stays Normal`);
+  for (const pid of [70, 71]) assert.equal(r.prio.get(pid), P.PRIORITY_BELOW_NORMAL, `pid ${pid} is lowered`);
+  assert.deepEqual(r.set.map(([p]) => p).sort(), [70, 71]);
+  assert.deepEqual(r.ioSet, [], 'no I/O priority is lowered');
+});
+
+test('w10397: what an earlier version lowered is raised at the first tick, a CI job still running: shells, a sandbox Unity, and a Unity born low below one', async () => {
+  const procs: WinProc[] = [
+    ...BASE.filter((p) => p.pid !== 23),
+    { pid: 40, ppid: 22, cmd: 'Unity.exe -batchmode' }, // born BelowNormal below the lowered shell: in no record
+    { pid: 41, ppid: 40, cmd: 'bcl.exe' },
+    { pid: 60, ppid: 1, cmd: 'Unity.exe -batchmode -projectPath V:\\ffw\\sandboxes\\slot2' },
+    { pid: 61, ppid: 60, cmd: 'bcl.exe' },
+  ];
+  const one = (pid: number, image: string, io?: true) => ({ [`${pid}@${100 + pid}`]: { prev: P.PRIORITY_NORMAL, at: 100 + pid, image, ...(io ? { io } : {}) } });
+  const r = rig({
+    procs,
+    settings: BUILDS_NORMAL,
+    record: { ...one(22, 'python.exe'), ...one(60, 'Unity.exe'), ...one(61, 'bcl.exe', true) } as Lowered,
+    prio: [22, 40, 41, 60, 61].map((p) => [p, P.PRIORITY_BELOW_NORMAL]),
+    mode: 'enforce',
+    trackIo: true,
+  });
+  await r.cf.tick();
+  for (const pid of [22, 40, 41, 60, 61]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `pid ${pid} is back at Normal`);
+  assert.ok(r.ioSet.some((x) => x.level === IO_PRIORITY_NORMAL && x.pids.includes(61)), 'and its I/O');
+  r.advance(60_000);
+  await r.cf.tick();
+  for (const pid of [22, 40, 41, 60, 61]) assert.equal(r.prio.get(pid), P.PRIORITY_NORMAL, `pid ${pid} stays there`);
 });

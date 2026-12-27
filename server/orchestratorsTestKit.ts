@@ -1,5 +1,6 @@
 // The helpers of the orchestrator tests (w5826): server/orchestrators*.test.ts, split out of one orchestrators.test.ts of
 // 334 tests that took 481 s on a Windows runner, so node --test runs and shards them as separate files.
+import { onPage } from './prefSource.ts';
 import { z } from 'zod';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -115,7 +116,7 @@ export async function untilTurns(what: string, cond: () => boolean, turns = 500)
   }
 }
 
-export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number; autoDispatch?: 'off' | 'shadow' | 'live' } = {}) {
+export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number; autoDispatch?: 'off' | 'shadow' | 'live'; portalOnly?: boolean; project?: string; cardReview?: 'off' | 'log' | 'on' } = {}) {
   useFakeVault();
   t.after(() => setVaultContext(undefined));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-orch-'));
@@ -133,6 +134,10 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
     orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: opts.notify ?? true, autoDispatch: opts.autoDispatch ?? 'shadow' },
     worker: { permissionMode: 'bypassPermissions', effort: 'low' },
     unity: {},
+    // w11569: production reviews cards; the tests about something else see them as they are raised.
+    cardReview: opts.cardReview ?? 'off',
+    ...(opts.portalOnly ? { hub: { finalFactoryCell: true } } : {}),
+    ...(opts.project ? { cellMode: { project: opts.project, hubPeer: 'loopback', secretFile: path.join(dir, 'cell-secret') } } : {}),
   } as unknown as Config;
   if (opts.legacy) {
     // The one shared orchestrator from before, with a conversation and the global heartbeat.
@@ -141,7 +146,7 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
     fs.mkdirSync(path.join(dir, 'transcripts'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'transcripts', 'main1.jsonl'), JSON.stringify({ seq: 1, t: T0, kind: 'user', text: 'start work on spec 098', from: 'human', requestedBy: BEN }) + '\n');
   }
-  const store = new Store(dir);
+  const store = new Store(dir, { portalOnly: opts.portalOnly });
   const sessions = new SessionManager(cfg, store);
   sessions.events.on('turnEnd', (x: { info: { id: string } }) => turnEnded.add(x.info.id));
   const machines = new MachineManager(cfg, store, sessions);
@@ -149,6 +154,7 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
   agents.boot();
   // Notices to the dispatcher gather 1.5 s in production; 100 ms here, unless a test is about the gathering.
   (agents.orchestrators as unknown as { d: { gatherMs: number } }).d.gatherMs = opts.gatherMs ?? 100;
+  (agents.orchestrators as unknown as { d: { cardReviewGatherMs: number } }).d.cardReviewGatherMs = 30;
   /** Run first at the end (a machine's daemon goes before the portal's folder). */
   const closers: (() => Promise<void>)[] = [];
   t.after(async () => {
@@ -442,8 +448,8 @@ export function queuedItem(id: string, title: string, priority: WorkItem['priori
 }
 
 /** Two Windows computers, pc (alpha) and beast (slot1), both with room (w1945). */
-export async function twoComputers(t: Parameters<typeof setupOnMachine>[0]) {
-  const env = await setupOnMachine(t);
+export async function twoComputers(t: Parameters<typeof setupOnMachine>[0], opts: Parameters<typeof setupOnMachine>[1] = {}) {
+  const env = await setupOnMachine(t, opts);
   const beast = await startTestMachine(env.machines, { id: 'beast', sandboxes: ['slot1'] });
   env.closers.push(() => beast.stop());
   for (const id of ['pc', 'beast']) env.store.putMachine({ ...env.store.machines.get(id)!, platform: 'win32' });
@@ -624,3 +630,6 @@ export function relayAsCard(env: ReturnType<typeof setup>, who: Requester, id: s
   store.append(info.id, { kind: 'tool_result', toolUseId, isError: false, text: 'Shown' });
   return info;
 }
+
+/** A settings change on `name`'s own page (w11462), for setPool, setModelList and setModelPref. */
+export const page = (name: string) => onPage({ userId: name.toLowerCase(), displayName: name });

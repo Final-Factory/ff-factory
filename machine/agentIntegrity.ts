@@ -8,8 +8,9 @@
  * line, and reports that level with its worker fence (WorkerFenceReport.agentIntegrity); placement of such a pair run
  * on Windows takes only a measured Medium (or higher) level (shared/capacity.ts legacyUnfitWhy).
  *
- * The route: with the Low fence on, an agent's shell is the agent Git's bash (<root>\tools\git, labelled Low, so it
- * starts at Low whoever starts it), so that bash runs whoami. With the fence off, an agent's claude inherits the daemon's
+ * The route: with the Low fence on, an agent's shell is the agent Git's bash (<root>\tools\git, labelled Low), started by a
+ * Low claude, so that bash runs whoami, started by the daemon's Low node (w11616, server/lowStart.ts: workers write that Git,
+ * and could lead it to a file that starts higher). With the fence off, an agent's claude inherits the daemon's
  * own token, so whoami runs straight from the daemon.
  */
 import path from 'node:path';

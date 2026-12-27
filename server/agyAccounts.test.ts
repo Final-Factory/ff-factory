@@ -169,7 +169,7 @@ test("agy: helpers find the link, answer the terminal probes, mask tokens and re
   );
 });
 
-test("agy: collect and restore keep only the sign-in files, under their home", (t) => {
+test("agy: collect and restore keep only the sign-in files, under their home", async (t) => {
   const { dir } = setup(t);
   const a = path.join(dir, "a");
   fs.mkdirSync(path.join(a, ".gemini/antigravity-cli/log"), {
@@ -196,7 +196,7 @@ test("agy: collect and restore keep only the sign-in files, under their home", (
   ]);
   const h2 = path.join(dir, "b");
   fs.mkdirSync(h2);
-  restoreBundle(h2, b);
+  await restoreBundle(h2, b);
   assert.equal(
     fs.readFileSync(
       path.join(h2, ".gemini/antigravity-cli/antigravity-oauth-token"),

@@ -928,7 +928,8 @@ test('w2457: a stopped worker whose report says it waits on an FF Factory change
   await firstTurn(info);
   const w = store.work.get('w1')!;
   // w3 (w2446) waits on w1's report, as blocked_on reports recorded it, while w1's worker sat idle.
-  Object.assign(store.work.get('w3')!, { status: 'blocked', blocked: { kind: 'request', ref: 'w1', on: 'report', what: "w1's worker reporting", at: new Date(clock).toISOString(), by: 'worker zz' } });
+  // Its worker was told so then (told): else the first tick tells it now, a real turn that races the stop faked below.
+  Object.assign(store.work.get('w3')!, { status: 'blocked', blocked: { kind: 'request', ref: 'w1', on: 'report', what: "w1's worker reporting", at: new Date(clock).toISOString(), by: 'worker zz', told: [id] } });
   // w2434 at 03:44 UTC: the line names no open request (w2, closed, is quoted), only FF Factory.
   Object.assign(info, { status: 'stopped', lastActivityAt: new Date(clock - 60_000).toISOString(), lastResult: 'w1: still open: blocked on FF Factory letting lothdesktop grant the exclusive ticket to timed runs (the w2 gate refused two), or lothsahn naming another timing machine', lastResultAt: new Date(clock - 60_000).toISOString() });
   assert.match((await watch.tick()).get('w1') ?? '', /^recorded: the wait on a portal deploy its worker \w+'s report names \(w2457\)/);
@@ -955,7 +956,12 @@ test('w2457: a stopped worker whose report says it waits on an FF Factory change
   assert.equal(w.blocked, undefined);
   // Before this change the line recorded nothing: w1 idle with no wait, w3 Blocked on its report. That dead wait is flagged
   // in w3's log once per report of w1's worker (the one before the deploy, and the one read since), 30 minutes on.
-  const flags = () => store.work.get('w3')!.log.filter((l) => /flagged \(w2457\): w1, which it waits on, has nothing to wake it/.test(l)).length;
+  // w11361: identical consecutive log lines are counted in place ("(x2)") rather than appended as duplicates.
+  const flags = () =>
+    store.work.get('w3')!.log.reduce(
+      (n, l) => (!/flagged \(w2457\): w1, which it waits on, has nothing to wake it/.test(l) ? n : n + Number(/ \(x(\d+)\)$/.exec(l)?.[1] ?? 1)),
+      0,
+    );
   assert.equal(flags(), 2);
   // w8226: its activity mark moving with no new report is the same state: not flagged again (w8014 was, six times).
   Object.assign(info, { lastActivityAt: new Date(clock - 31 * 60_000).toISOString() });
@@ -1512,5 +1518,7 @@ test('w2521: a request whose constraints say "Must run on PanelLaptop" is refuse
   assert.deepEqual(agents.pinOf(leg)?.ids, ['panellaptop'], 'its own constraints pin it again when read back');
   // An unknown machine name is refused.
   assert.throws(() => place('pc', store.sessions.get(id)!, { what: 'x', machine: 'gsyncbox' }), /machine "gsyncbox" is no computer FF Factory knows/);
+  // w11514: a leg longer than one exclusive turn is refused before anything is queued.
+  assert.throws(() => place('pc', store.sessions.get(id)!, { what: 'a soak', minutes: 61 }), /61 minutes is longer than one exclusive turn/);
   void o;
 });

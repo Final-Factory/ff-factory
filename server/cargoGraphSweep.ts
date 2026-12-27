@@ -210,6 +210,41 @@ export async function planCargoSweep(target: string, o: CargoSweepOptions): Prom
   return out;
 }
 
+const LEAF_DIRS = ['examples', 'hot-reload'] as const;
+
+/**
+ * w9593: idle leaf directories (`<profile>/examples`, `<profile>/hot-reload`) whose unhashed uplifted binaries
+ * (`hud.exe`, `hud.pdb`, ...) are invisible to `planCargoSweep` (which only matches 16-hex hashed units).
+ * Safe to remove once untouched for `settleMs`: no crate or test depends on them (4.2-9.0 GiB per BEAST slot).
+ */
+export async function idleLeafDirs(target: string, settleMs: number, now: number): Promise<{ paths: string[]; bytes: number }> {
+  const fresh = now - settleMs;
+  const paths: string[] = [];
+  let bytes = 0;
+  for (const prof of await cargoProfiles(target)) {
+    for (const sub of LEAF_DIRS) {
+      const dir = path.join(prof, sub);
+      const st = await lstat(dir);
+      if (!st?.isDirectory()) continue;
+      let newest = st.mtimeMs;
+      let dirBytes = 0;
+      const entries = await list(dir);
+      if (!entries.length) continue;
+      for (const e of entries) {
+        const p = path.join(dir, e.name);
+        const est = await lstat(p);
+        if (!est) continue;
+        if (est.mtimeMs > newest) newest = est.mtimeMs;
+        dirBytes += await bytesOf(p);
+      }
+      if (newest > fresh || dirBytes <= 0) continue;
+      paths.push(dir);
+      bytes += dirBytes;
+    }
+  }
+  return { paths, bytes };
+}
+
 /**
  * A unit's key as `<crate>-<16 hex>` from the basename of one of its entries (a `deps/lib<crate>-<hash>.rlib`, a
  * `.fingerprint/<crate>-<hash>` folder, `incremental/<crate>-<hash>-<id>`), or undefined for a name with no unit hash (w6291). The

@@ -193,7 +193,7 @@ check() {
   [ -n "${SEEN_SCANNED+x}" ] || scan_seen $(awk '{print tolower($2)}' <<<"$machines")
   # Every machine's ssh at once (w5888: one after the other, each machine that does not answer cost its 10 s timeout),
   # read in machines.ssh's order below.
-  probes=$(mktemp -d)
+  probes=$(mktemp -d "${TMPDIR:-/tmp}/fff-probes.XXXXXX")
   while read -r alias host user key <&3; do
     n=$((n + 1))
     { if ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$alias" exit 0 >"$probes/$n.out" 2>&1; then echo 0; else echo 1; fi >"$probes/$n.rc"; } &

@@ -2,6 +2,7 @@
 // item per signature and the trust bar per item. Fixed code, no model: it reads only fields the connector
 // pattern-checked, and starts nothing. FFBox diagnoses the reports itself, per report and per play session (its
 // intake.auto, since 2026-10-04); what it did is ffbox_activity show "signatures" (server/ffboxAutoIntake.ts).
+import { GAME_NAMES } from './reportGames.ts';
 import type { IntakeGroups, IntakeSignature, ProviderIntakeEvent } from './types.ts';
 
 /** "0.50.0.46" -> "0.50.0": the major.minor.patch series, so one fork across a day of builds stays one item. */
@@ -10,11 +11,12 @@ export function versionLine(v: string): string {
   return parts.length > 3 ? parts.slice(0, 3).join('.') : v.trim() || '?';
 }
 
-/** The coarse signature: `desync:<version line>:<diverged surfaces>`; a crash or a hang has none yet, so its version line stands in. */
+/** The coarse signature: `desync:<version line>:<diverged surfaces>`; a crash or a hang has none yet, so its version line stands in. Another game's starts with that game, so the two never share an item. */
 export function signatureOf(e: ProviderIntakeEvent): string {
   const line = versionLine(e.gameVersion);
-  if (e.kind !== 'desync') return `${e.kind}:${line}`;
-  return `desync:${line}:${e.desync?.divergedSurfaces?.trim() || 'unknown'}`;
+  const game = e.game && e.game !== 'ff' ? `${e.game === 'unknown' ? 'unknown game' : GAME_NAMES[e.game]} ` : '';
+  if (e.kind !== 'desync') return `${game}${e.kind}:${line}`;
+  return `${game}desync:${line}:${e.desync?.divergedSurfaces?.trim() || 'unknown'}`;
 }
 
 /** Group reports by signature, newest item first. */

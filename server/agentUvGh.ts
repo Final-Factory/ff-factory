@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fetchBytes, type AgentGitDeps } from './agentGit.ts';
-import { labelProblem, readProblem } from './agentNode.ts';
+import { labelProblemOf, readProblem } from './agentNode.ts';
 import { isLink, openRegular, readRegularFile } from './fsLink.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV, type PinnedTarget, type PinnedTool } from './uvGhPin.ts';
 
@@ -26,6 +26,8 @@ export interface AgentUvGhDeps extends Pick<AgentGitDeps, 'exec' | 'say' | 'plat
   arch?: string;
   /** Tests: the digest to expect instead of the pinned one. */
   sha256?: string;
+  /** The first wait before a held rename is tried again, in ms (each later wait one more of it); tests pass 0. Default 1000. */
+  retryMs?: number;
 }
 
 /** What one of the two tools is on Windows. */
@@ -230,6 +232,27 @@ export function rmInside(base: string, target: string, opts: fs.RmOptions = { re
   fs.rmSync(target, opts);
 }
 
+/** The error codes Windows gives a rename of a folder while a file in it is held open (a scanner, an indexer, a program still running). */
+const HELD = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+/**
+ * fs.renameSync, tried again on a held folder (w9875): Windows refuses to rename a folder while any file under it is open
+ * without delete sharing, and a virus scanner opens a program just written or just run (the unpacked one ran `--version` a
+ * moment before) for a while. Six tries, waiting `retryMs`, then twice, three times it, and so on (15 s at the default); the
+ * last error is thrown. Any other error is thrown at once.
+ */
+export async function renameHeld(from: string, to: string, retryMs = 1000, tries = 6): Promise<void> {
+  for (let i = 0; ; i++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (e) {
+      if (i >= tries - 1 || !HELD.has((e as NodeJS.ErrnoException).code ?? '')) throw e;
+      await new Promise((res) => setTimeout(res, retryMs * (i + 1)));
+    }
+  }
+}
+
 /** A stage or a put-aside copy this old is a crashed run's (w7041 review N2, N3), never one in flight. */
 export const LEFTOVER_MS = 60 * 60_000;
 
@@ -326,13 +349,34 @@ export async function labelsProblem(dir: string, d: Pick<AgentUvGhDeps, 'exec'>)
   try {
     const r = await d.exec('icacls', [dir, '/T', '/C'], { timeoutMs: 5 * 60_000 });
     if (r.code !== 0) return `labels that could not be read (icacls ${r.code}: ${(r.stderr || r.stdout).trim().slice(-200)})`;
-    const write = labelProblem(r.stdout, dir);
+    const write = await labelProblemOf(r.stdout, dir, d);
     if (write) return `labels that let a Low worker write it: ${write}`;
     const read = readProblem(r.stdout);
     return read && `labels that Low agents cannot read or run (${read})`;
   } catch (e) {
     return `labels that could not be read (${(e as Error).message})`;
   }
+}
+
+/** How long a program just written may take to say its version: the second try is for a busy computer or a scanner still reading it (w11165). */
+const VERSION_WAITS_MS = [30_000, 180_000];
+
+/**
+ * Why `exe --version` is not `want`, or nothing when it is. One that did not answer in time is asked once more and given longer:
+ * slow is not broken (w11165: BEAST's updates refused a good rustc, agy and gh, saying only "says nothing"). Any other answer
+ * counts at once, and what is said names the time limit, or the exit code and what the program printed.
+ */
+export async function versionProblem(exe: string, what: string, want: string, says: (stdout: string) => string | undefined, d: Pick<AgentUvGhDeps, 'exec'>): Promise<string | undefined> {
+  for (const timeoutMs of VERSION_WAITS_MS) {
+    const r = await d.exec(exe, ['--version'], { timeoutMs });
+    if (r.code === 0) {
+      const got = says(r.stdout);
+      return got === want ? undefined : `${what} says ${got || 'nothing'}, not ${want}`;
+    }
+    // worker.ts exec's words for a program it ended at its time limit.
+    if (!/\(stopped after \d+ s\)/.test(r.stderr)) return `${what} did not say its version (exit ${r.code}: ${(r.stderr || r.stdout).trim().slice(-200) || 'it printed nothing'})`;
+  }
+  return `${what} did not answer in ${VERSION_WAITS_MS.map((t) => t / 1000).join(' s, then ')} s: this computer may be too busy`;
 }
 
 async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvGhResult | undefined> {
@@ -387,22 +431,44 @@ async function ensure(root: string, d: AgentUvGhDeps, s: Spec): Promise<AgentUvG
     const missing = s.exes.find((e) => !fs.existsSync(path.join(unpacked, e)));
     if (missing) throw new Error(`the unpacked archive holds no ${missing}`);
     // Only the copy this run unpacked is run, in its own folder, never the installed one (w5717).
-    const r = await d.exec(path.join(unpacked, s.exes[0]!), ['--version'], { timeoutMs: 30_000 });
-    const got = r.code === 0 ? s.says(r.stdout) : undefined;
-    if (got !== s.pin.version) throw new Error(`the unpacked ${s.name} says ${got ?? 'nothing'}, not ${s.pin.version}`);
+    const wrong = await versionProblem(path.join(unpacked, s.exes[0]!), `the unpacked ${s.name}`, s.pin.version, s.says, d);
+    if (wrong) throw new Error(wrong);
     if (fs.existsSync(dir)) {
       old = path.join(tools, `${s.name}.old-${run}`);
       try {
-        fs.renameSync(dir, old);
+        await renameHeld(dir, old, d.retryMs);
       } catch (e) {
         d.say(`${s.label}: the ${s.name} at ${dir} is in use (${(e as NodeJS.ErrnoException).code}); it stays until the next rollout.`);
         fs.rmSync(stage, { recursive: true, force: true });
         return undefined;
       }
     }
-    fs.renameSync(unpacked, dir);
+    try {
+      await renameHeld(unpacked, dir, d.retryMs);
+    } catch (e) {
+      // w9875 (BEAST's gitleaks, LothDesktop's gh): the unpacked folder stayed held through every try, which refuses a rename
+      // of the folder but not a read of its files, so they are copied into place instead; the stamp below hashes the copy. A
+      // copy that fails leaves nothing half there: the catch below puts the old copy back.
+      const code = (e as NodeJS.ErrnoException).code ?? '';
+      if (!HELD.has(code)) throw e;
+      try {
+        fs.cpSync(unpacked, dir, { recursive: true, errorOnExist: true, force: false, verbatimSymlinks: true });
+      } catch (c) {
+        try {
+          rmInside(tools, dir);
+        } catch {
+          // left for the next run, which finds an unstamped copy and replaces it
+        }
+        throw new Error(`${(e as Error).message}; copying it into place instead failed too: ${(c as Error).message}`);
+      }
+      d.say(`${s.label}: ${unpacked} was still held (${code}) after every try to move it, so its files were copied to ${dir} instead.`);
+    }
     fs.writeFileSync(stampFile, `${JSON.stringify({ version: s.pin.version, archive: want, tree: true, files: tree(dir).files } satisfies Stamp)}\n`);
-    fs.rmSync(stage, { recursive: true, force: true });
+    try {
+      fs.rmSync(stage, { recursive: true, force: true });
+    } catch {
+      // a stage still held stays for tidyLeftovers: the new copy is in place and stamped (w9875)
+    }
     // w8273: the new copy is in place and stamped. On Windows a program still running from the copy put aside (an agent's
     // agy.exe, measured on LothDesktop) lets its folder be renamed but not its file removed (EPERM), so a removal that fails
     // here is no failure of the install: the copy stays aside, and tidyLeftovers removes it on a later run once nothing holds it.

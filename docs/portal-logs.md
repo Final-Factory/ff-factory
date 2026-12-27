@@ -20,6 +20,7 @@ portal_logs {source: "machine_rollout"}                           # how each mac
 portal_logs {source: "auto_deploy"}                               # the automatic deploy (w1634): what it waits for, each deploy and its outcome
 portal_logs {source: "coordinator_context", grep: "lothsahn"}   # what fills Lothsahn's orchestrator between compactions (w1866)
 portal_logs {source: "bench_hours", machine: "beast", since: "2026-10-23T00:00:00Z"}   # what exclusive bench tickets cost BEAST, per hour (w1996)
+portal_logs {source: "usage_history", machine: "beast", since: "2026-12-18T00:00:00Z", until: "2026-12-18T02:00:00Z"}   # 10-min machine usage samples to correlate with CI job times (w9691)
 portal_logs {source: "journal", grep: "fff-ops", offset: 200}     # the next page
 ```
 
@@ -28,11 +29,13 @@ portal_logs {source: "journal", grep: "fff-ops", offset: 200}     # the next pag
 | `journal` | the server, the updater and the health check interleaved: what `fffctl logs` shows | `since` / `until`, default the last hour |
 | `portal`, `updater`, `health` | one of those units alone (`fff-portal`, `fff-update`, `fff-health`) | the same |
 | `tailscaled` | the VM's Tailscale daemon (`tailscaled.service`, w1420): its control connection (`PollNetMap`, `dial plan`), link changes, DERP, Funnel hand-offs and the packet filter's `Drop:` lines; a Tailscale login link in it is masked | the same |
-| `cleanup` | one computer's clean-up passes as the portal keeps them (`data/cleanup/<machine>/cleanup-log.jsonl` and its rotated `.1`; no `machine`: this host's own `data/cleanup-log.jsonl`): one line per pass, then one per item removed, would-remove or kept for a person, with size and why, each starting with the pass's time | `since` / `until` on the pass's time |
+| `cell_oom` | the kernel's out-of-memory kills in the project cells' cgroups (`fff-cell@<id>.service`, w11542), rebuilt from the parsed fields (`server/cellOom.ts`), and no other kernel line: the time in UTC, process, pid, anon-rss, total-vm, the cgroup that hit its limit and the largest processes. `grep` a cell's id for that cell alone. A cell's own journal is not a source: the tool does not ask which project a session works for, and one project's log is not another's to read; the ops worker reads it with `fffctl cell logs ID` | `since` / `until`, default the last 7 days |
+| `cleanup` | one computer's clean-up passes as the portal keeps them (`data/cleanup/<machine>/cleanup-log.jsonl` and its rotated `.1`; no `machine`: this host's own `data/cleanup-log.jsonl`): one line per pass, then one per item removed, would-remove or kept for a person, with size and why, each starting with the pass's time. A pass a restart cut off names what it had deleted, with the time of each, and the pass that goes on after it says it again as `removed before the restart` (w11635); a list cut short ends with `N more, not named here` | `since` / `until` on the pass's time |
 | `update_result`, `update_verified`, `update_prepared`, `update_verifying`, `machine_rollout`, `auto_deploy`, `unit_watchdog` | the JSON files of the same names (`update.result.json` …, `machine-rollout.json`, `auto-deploy.json`, `unit-watchdog.json`), pretty-printed, in order | the file as it is; `since` and `until` do not apply |
 | `path_health` | the FFBox host's path watch (`deploy/vm/host/pathwatch.sh`, w4729) as of its last pass: `/run/fff/path-health.json` in the VM, pretty-printed, every layer's verdict and line and its **last repair** with its time. A tailscaled restart by layer 2, 8 or 9 shows here even after it fixed things, when the portal's journal said nothing | the file as it is |
 | `bench_hours` | what each machine's exclusive bench tickets cost it, per UTC hour (w1996): below. `machine` picks one; none: every machine | `since` / `until` pick the hours that overlap them; 14 days are kept |
 | `process_throttle` | when a machine's daemon lowered (`ci first`) or suspended/resumed (`bench quiet`) an agent session's processes (w9269; `data/throttle/<machine>/throttle-log.jsonl`). `machine` picks one; none: every machine. `grep` a session id or process name | all kept; `since` / `until` filter by event time |
+| `usage_history` | 10-minute machine usage samples (w9691; `data/usage-history/<machine>/usage-history.jsonl`, also kept locally in `<app_dir>/logs/usage-history.jsonl` for Low-integrity workers): CPU %, RAM/commit, per-drive disk free & I/O, GPU, thermal/throttling, load average (Mac/Linux), top CPU/RAM processes, busy CI runners & job IDs, agents, Unity editors, visible Windows terminal windows, and the daemon's own cost since the sample before (w9235: CPU of one core, file operations, programs started, Windows process listings by the code that asked (w10912), how busy its main loop was and the functions that kept it busy, and whether the computer was paused throughout). `machine` picks one; none: every machine | 14 days kept; `since` / `until` match GitHub job timestamps |
 | `coordinator_context` | how the coordinators' conversations (the dispatcher's and each person's orchestrator's) grow between compactions (w1866), computed from Claude Code's own transcripts of them (the portal's own for an agy one, w9068) as counts only, never their text: below | the last 8 cycles of each; `since` / `until` pick the cycles that overlap them (at most 30) |
 
 `grep` is a substring, any case. `regex` is any case too and refuses a quantified group, a backreference, a lookaround and
@@ -40,6 +43,27 @@ more than 100 characters (the pattern runs on the portal). `limit` is 200 by def
 characters; the answer says `more: offset N for the next page`, how many lines the window held, whether it held more than
 one call reads (the journal read stops at 20,000 lines: narrow it with `since`, `until` or `grep`), and how many lines were
 left out. Lines are cut at 1,000 characters. The journal and the clean-up passes come newest first.
+
+### usage_history: 10-minute machine usage samples (w9691)
+
+When diagnosing a slow CI gate run or a machine contention incident, correlate GitHub Actions job timestamps against what the machine was actually doing at the time:
+
+- **Workers** (including Low-integrity sandbox workers that cannot inspect other processes directly): call `portal_logs { source: "usage_history", machine: "<id>", since: "<ISO>", until: "<ISO>" }` for any machine, or read the local machine's raw JSONL directly at `<app_dir>/logs/usage-history.jsonl` (and rotated `.1`).
+- **Orchestrators / ops / remote**: call `system_status { machine: "<id>", from: "<ISO>", to: "<ISO>" }`.
+
+Each daemon collects a sample at normal integrity every 10 minutes (and backfills recent samples on reconnect). While a timing or exclusive bench lock is held on the machine nothing is measured, so timed runs are never perturbed; the sample time leaves a "not sampled: timed turn t00000787 holds this computer" line (w11514), so a gap with no such line means the daemon was down or the computer asleep. Storage is bounded to 14 days and rotated in place at 4 MB per machine (keeping the file's inode and Windows `READ_BACK` label intact).
+
+**Leftover terminal windows file their own bug (w11484).** The portal reads each Windows sample as it comes (`server/terminalRise.ts`). When
+the visible Windows Terminal windows (`wt`), visible console windows (`con`) or `OpenConsole.exe` processes (`oc`) are at least 10
+above their lowest of the last 24 h in two samples in a row, it files one request on FF Factory's repo for the system payer. While a
+request about that machine's terminal windows is open, each further rise of 10 adds a line to it; after it closes, a new rise files again.
+`conhost.exe` (`ch`) is not read: 70 to 140 is normal.
+
+**Which of them are ours (w11484).** Each Windows daemon looks once a minute (`machine/terminalWindows.ts`, daemon.json `terminalWindowsMode`:
+`log` by default, `end`, `off`) and writes `terminal windows (...)` to its `daemon.log` when something changed. A window is ours only when
+the windows that appeared together are exactly as many (3 or more) as the programs a CI runner started after a cancelled step, read from the
+runner's own `_diag/Worker_*.log`. Every other window is left and counted as "not proven ours". `end` closes ours one at a time, by window,
+never a process, and only while no program is attached to any Terminal on that computer.
 
 ### bench_hours: what the exclusive bench tickets cost (w1996)
 
@@ -264,7 +288,9 @@ message:
 - `, queued <ms>` before `(<n> open)` (w7668): how long the open waited for its turn. Each open's first state is built on
   a turn of the event loop of its own, in arrival order (server/pageOpenQueue.ts), so the machine links' handshakes and
   the other sockets are served between two pages' builds. Before w7668, opens that arrived together were built back to
-  back in their upgrades' callbacks, 0.2-1 s and 4.5 MB each, while the daemons' 8 s handshakes waited behind them.
+  back in their upgrades' callbacks, 0.2-1 s and 4.5 MB each, while the daemons' 8 s handshakes waited behind them. Since w10983 a build
+  takes two turns: `machines` and `room` first, then the rest and the JSON; the line's times are the sum of both, and
+  `queued` includes the first.
 - `page socket closed before its first state: <login>, after <ms>ms queued (<n> queued)` (w7668): the page gave up on
   that attempt (or left) while it waited for its turn, so no state was built for it.
 - `page socket first state sent: <login> via <path>, <ms>ms after the open` (w5861): only when handing the first state to
@@ -278,7 +304,7 @@ message:
   and cleared at sign-out. The first socket of such a load sends the copy's `have` and `parts` (with `u=<login>`, so the
   server takes them only for that person), and its `page socket open ... why=first` line shows `changed` with a small
   size. Before w6763 lothsahn's fresh loads took 1.4-10.3 s to ready (median 3.2 s, 4.3-4.6 MB first state, 2026-11-27/28).
-- `page state sizes: <top fields with KB>; <n> sessions, by field: <session fields with KB>` (w5861): where the first
+- `page state sizes: <top fields with KB>; <n> sessions, by field: <session fields with KB>; <n> requests, by field: <request fields with KB>` (w5861, w10772): where the first
   state's bytes go, at most once an hour (server/pageState.ts, `stateSizes`). The page's sessions leave out the fields no
   page code reads and, for a session no shown request names and idle 3 days, its last report (`pageSession`); since
   w5907 the finished sessions older than 3 days that nothing shown names are left out (`keepsOnPage`).
@@ -289,12 +315,17 @@ message:
   19:07:17Z (a close `by network` 3 s after their message, the next open `why=error gap=622.9s`), while the orchestrator
   answered in 11 s and `path health` showed Funnel layer 9 failing. Before w5318 one hung attempt held a page dark
   however long it hung.
-- `page socket closed: <login> from <address> via <via>, code <code> ["<reason>"], by page|ping-timeout|network, open <s>[; <login>'s drops: <n> in the last hour, <m> since start]`.
+- `page socket closed: <login> from <address> via <via>, code <code> ["<reason>"], by page|ping-timeout|backlog|network, open <s>[; <login>'s drops: <n> in the last hour, <m> since start]`.
   `by ping-timeout`: the server ended it, the page had not answered the previous ping within 15 s (server/index.ts, the
   `SOCKET_PING_MS` interval). `by network`: 1006, no close frame from anyone. `by page` with `code 4000`: the page gave up
   on a silent socket and its close still reached the server, so the path was up and the server was the quiet one.
 
-A drop is a close `by ping-timeout` or `by network`, or an open with `why=stale`. `/api/health` carries
+`by backlog` (w10825): more than 64 MB was queued for the page (`pages: dropped a page <n> MB behind`); it reconnects and
+  refetches. `socket guard: the <path> socket of <address> (fd <n>, ...) had become blocking` (server/socketGuard.ts): something
+  cleared the socket's O_NONBLOCK, so a write could have held the event loop until the reader took it, as on 2026-12-24 at
+  03:51Z (73.9 s in `writev`). The guard repaired it; the line's time and path are the lead to what cleared it.
+
+A drop is a close `by ping-timeout`, `by backlog` or `by network`, or an open with `why=stale`. `/api/health` carries
 `pageSockets: { open, dropsLastHour, dropsSinceStart }`, and `byUser` too when asked from the VM itself (`fffctl status`).
 To explain a person's drops: `regex: "page socket .*<login>"` around the time, with `grep: "event loop: blocked"` for
 the same minutes.
@@ -310,7 +341,7 @@ those seconds went, measured, not guessed:
   (Funnel or tailscaled, before the portal saw the request); a big `at the page` is the way out after the kernel.
 - In parentheses, on the slow sent line (1 s or more) or else on the ready line: `deflate queued <ms>, ran <ms> in <n>
   chunks <in>KB to <out>KB` (ws's permessage-deflate of the first state: its zlib limiter, then zlib on libuv's thread
-  pool, one pool job and one loop turn per output buffer, 16 KB until w6762 made it 256 KB (`PAGE_DEFLATE`, server/connectTiming.ts) after the first readings showed 77 chunks of a 22 s handoff; `not deflated` under the 16 KB threshold), `kernel <ms>` (from
+  pool, one pool job and one loop turn per output buffer, 16 KB until w6762 made it 256 KB after the first readings showed 77 chunks of a 22 s handoff, and 4 MB since w10772, so a first state is 1 or 2 chunks (`PAGE_DEFLATE`, server/connectTiming.ts); `not deflated` under the 16 KB threshold), `kernel <ms>` (from
   the deflate's end to the write callback: a full socket buffer, tailscaled reading slowly), `pool lag <ms>, loop turn <ms>`
   (a no-op fs.stat and a setImmediate at the open: the first minus the second is the wait for a free pool thread), and
   `cpu{vm <n>% of <c> cores, steal <n>%, node <n>%, tailscaled <n>%}` over that connect's own seconds (/proc; a process's

@@ -115,7 +115,7 @@ test("an instance keeps its logins before the hub's people replace them, and giv
       project: 'wingman',
       writePeople: () => ({ removed: [], changed: false }),
       closeUser: () => {},
-      applySettings: () => {},
+      applySettings: () => undefined,
       readJson: async () => ({}),
       send: (_res, status, body) => {
         sent = { status, body };

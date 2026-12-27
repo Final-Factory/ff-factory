@@ -1,0 +1,9 @@
+[Unit]
+Description=fff-vm: copy new or refreshed vault entries from the FF Factory portal VM to this host
+Documentation=https://github.com/Final-Factory/ff-factory/blob/main/docs/vault.md
+After=libvirtd.service virtqemud.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fff-vm vault-pull-tick
+TimeoutStartSec=2min

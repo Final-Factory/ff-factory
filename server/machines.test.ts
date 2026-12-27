@@ -12,7 +12,8 @@ import type { Duplex } from 'node:stream';
 import { Store } from './store.ts';
 import { QUEUE_HOLD_MS, SessionManager, snapshotOf, type SessionHandle, type SessionSink } from './sessions.ts';
 import { collectResume } from './restart.ts';
-import { DAEMON_BACKSTOP, HOST_DIED, HOST_DIED_RESUME_MS, INTERRUPT_ANSWER_MS, DAEMON_RUN_FIELDS, MachineManager, RESUME_DELAY_MS, RemoteSession, cutOffMidTurn, daemonBehind, daemonRunState, enrolledMachines, issueMachineToken, minutesText, revokeMachineToken } from './machines.ts';
+import { DAEMON_BACKSTOP, HOST_DIED, HOST_DIED_RESUME_MS, INTERRUPT_ANSWER_MS, DAEMON_RUN_FIELDS, MachineManager, migrateUnityPriority, RESUME_DELAY_MS, RemoteSession, cutOffMidTurn, daemonBehind, daemonRunState, enrolledMachines, issueMachineToken, minutesText, revokeMachineToken } from './machines.ts';
+import { TEMP_ERASED_RULE } from './saidDone.ts';
 import { OLDEST_DAEMON_PROTOCOL, PROTOCOL_VERSION, protocolProblem } from './machineProtocol.ts';
 import { buildOptions } from './launch.ts';
 import { HOST_LOGIN } from './usage.ts';
@@ -22,8 +23,11 @@ import { workLive } from '../shared/workState.ts';
 import { ROOM_WAIT } from './resumeMove.ts';
 import { agentPath, macReloadLines, nodeSupport, plist } from './machineDeploy.ts';
 import type { Config } from './config.ts';
-import type { HostStats, ImageInput, MachineSandbox, PermissionMode, SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
+import type { HostStats, ImageInput, Machine, MachineSandbox, PermissionMode, SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { tmpDir } from './testTmp.ts';
+import { startCheck } from './startChecks.ts';
+import { raiseEditorTree } from '../machine/sandboxes.ts';
+import { portalConfigSync } from '../shared/machineConfig.ts';
 
 // Daemons started here keep their Unity slots mailbox in a folder of their own, not the real one in the home folder.
 process.env.FF_UNITY_SLOTS = tmpDir('ff-slots-');
@@ -124,7 +128,7 @@ async function setup() {
   const mm = new MachineManager(cfg, store, sessions);
   // Its workers are in sandbox "sb" (w536: none in the main clone). This daemon has no pool, so their spec names no
   // sandbox and it runs them in that folder as it would a standing agent's, under the machine's agent cap.
-  const agentDir = path.join(tmp, 'sb');
+  const agentDir = path.join(tmp, 'agents', 'sb');
   mm.hooks = {
     specFor: (info) => ({ cwd: agentDir, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: agentDir, protectedPaths: [], gameRepos: [] }, model: info.model }),
     handlersFor: (_info, m) => ({ set_label: async (a) => mm.setPurpose(m.id, String(a.purpose)).purpose, wake_me: async (a) => `waking you in ${a.minutes} min: ${a.note}` }),
@@ -153,7 +157,10 @@ async function setup() {
     // The link closed after the last session/machine update it carried; their saves land before the folder goes.
     store.flush();
     await store.saved();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    // The daemon's GitHub token save runs on this lane (w11127), and one lane's asks run in order: wait for it (ENOTEMPTY on Linux CI).
+    await startCheck('notes', 'exists', tmp);
+    // A daemon that just shut down may still finish a write there (ENOTEMPTY, seen on CI).
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   };
   return { store, sessions, mm, daemon, token, cleanup, tmp, upgrades: () => upgrades };
 }
@@ -175,10 +182,38 @@ test('w536: a machine record that still has max_agents loses it on load, said on
     return { store, reports };
   };
   const first = await load();
-  assert.deepEqual(first.reports, ["[machines] max_agents is gone (w536): workers run in sandboxes only and standing agents count against the machine's agent cap; dropped it from m5, lothdesktop"]);
+  assert.deepEqual(first.reports, ["[machines] max_agents is gone (w536): workers run in sandboxes only and standing agents count against the machine's agent cap; dropped it from m5, lothdesktop", '[machines] sandbox editors run at Normal priority (w10397); unity_below_normal is off on m5, lothdesktop, beast']);
+  for (const m of first.store.machines.values()) assert.equal(m.unityBelowNormal, false, m.id);
   for (const m of first.store.machines.values()) assert.equal('maxSessions' in m, false, m.id);
   // Saved without it: the next start says nothing.
   assert.deepEqual((await load()).reports, []);
+});
+
+test('w10397: a record gets unity_below_normal off once: over the true in its config file too, and never over a later choice', () => {
+  const m = { id: 'lothdesktop', unityBelowNormal: true } as unknown as Machine;
+  assert.equal(migrateUnityPriority(m), true);
+  assert.equal(m.unityBelowNormal, false);
+  for (const file of [{ unityBelowNormal: true }, {}, { unityBelowNormal: false }]) {
+    const sync = portalConfigSync(file, { unityBelowNormal: m.unityBelowNormal }, m.machineConfigBase);
+    assert.equal(sync.plan.take.find((t) => t.key === 'unityBelowNormal'), undefined, JSON.stringify(file));
+    assert.equal(sync.write.unityBelowNormal ?? (file as { unityBelowNormal?: boolean }).unityBelowNormal, false, JSON.stringify(file));
+  }
+  m.unityBelowNormal = true; // add_machine unity_below_normal true, later
+  assert.equal(migrateUnityPriority(m), false);
+  assert.equal(m.unityBelowNormal, true);
+});
+
+test('w10397: an editor left at BelowNormal goes back to Normal with what it started; one at Idle or Normal is left alone', () => {
+  const { PRIORITY_BELOW_NORMAL: B, PRIORITY_NORMAL: N, PRIORITY_LOW: L } = os.constants.priority;
+  const procs = [{ pid: 1, ppid: 0 }, { pid: 2, ppid: 1 }, { pid: 3, ppid: 2 }, { pid: 4, ppid: 1 }, { pid: 9, ppid: 0 }];
+  const run = (root: number) => {
+    const at = new Map([[1, root], [2, B], [3, B], [4, L], [9, B]]);
+    const raised = raiseEditorTree(1, procs, { priorityOf: (p) => at.get(p), setPriorityOf: (p, v) => !!at.set(p, v) });
+    return { raised: raised.sort(), at: [...at.values()] };
+  };
+  assert.deepEqual(run(B), { raised: [1, 2, 3], at: [N, N, N, L, B] });
+  assert.deepEqual(run(L).raised, []);
+  assert.deepEqual(run(N).raised, []);
 });
 
 test('w3337: a daemon that has shut down starts no keep-awake holder, though its detached agents still count as live', async (t) => {
@@ -673,6 +708,65 @@ test('machine: a lockout does not feed itself, and a good token gets through it'
   assert.equal(answers.at(-1), '401');
 });
 
+test('w8913: a second daemon that keeps dialling with a replaced credential is named, and told once a day while the machine is connected', async (t) => {
+  const { mm, token, tmp, cleanup } = await setup();
+  const links = (mm as unknown as { links: Map<string, unknown> }).links;
+  t.after(() => {
+    links.delete('mx'); // the cleanup waits for it, on the clock mocked below
+    return cleanup();
+  });
+  const never = issueMachineToken(tmp, 'other'); // no record of it here
+  const current = issueMachineToken(tmp, 'mx');
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  const lines: string[] = [];
+  t.mock.method(console, 'warn', (l: string) => lines.push(l));
+  const told: string[] = [];
+  mm.replacedDialAlert = (id, title, text) => told.push(`${id} | ${title} | ${text}`);
+  const dial = (tok: string) => {
+    const out: string[] = [];
+    const socket = { write: (s: string) => out.push(s), destroy: () => undefined } as unknown as import('node:stream').Duplex;
+    assert.equal(mm.upgrade({ headers: { authorization: `Bearer ${tok}` } } as unknown as http.IncomingMessage, socket, Buffer.alloc(0), '198.51.100.7'), false);
+    return out[0]?.split(' ')[1];
+  };
+  const dialFor = (minutes: number, tok = token) => {
+    for (let i = 0; i < minutes * 2; i++) {
+      clock += 30_000;
+      dial(tok);
+    }
+  };
+
+  assert.equal(dial(token), '401', 'the replaced credential opens nothing');
+  assert.match(lines.at(-1)!, /refused a connection from 198\.51\.100\.7: it presents mx's replaced credential$/);
+  assert.ok(!lines.join().includes(token), 'never the token');
+
+  dialFor(20);
+  assert.equal(told.length, 0, 'the machine is not connected: its offline alert speaks');
+  clock += 11 * 60_000; // a pause starts the count over
+  links.set('mx', {});
+  dialFor(14);
+  assert.equal(told.length, 0, 'a credential just replaced: its daemon may still be getting the new one');
+  dialFor(2);
+  assert.equal(told.length, 1);
+  assert.match(told[0], /^mx \| mx: a second daemon keeps dialling \| .*from 198\.51\.100\.7 for 15 min/);
+  assert.ok(lines.some((l) => l.endsWith("(too many failures): it presents mx's replaced credential")), 'named while locked out too');
+  dialFor(120);
+  assert.equal(told.length, 1, 'once a day');
+  clock += 22 * 60 * 60_000;
+  dialFor(16);
+  assert.equal(told.length, 2, 'and again the next day while it goes on');
+
+  // Another bad token, or one of a machine with no record here, names nobody.
+  clock += 48 * 60 * 60_000;
+  dialFor(20, current.slice(0, -4) + 'AAAA');
+  dialFor(20, never);
+  assert.equal(told.length, 2);
+  assert.match(lines.at(-1)!, /refused a connection from 198\.51\.100\.7(?: \(too many failures\))?$/);
+
+  assert.equal(revokeMachineToken(tmp, 'mx'), true);
+  assert.ok(!fs.readFileSync(path.join(tmp, 'machine-tokens.json'), 'utf8').includes('was:mx'), 'a revoke forgets it');
+});
+
 test('machine: the hello reports the platform (a Windows PC), and a mixed-case id is stored lower-case and shown as typed', async (t) => {
   const { store, mm, daemon, cleanup } = await setup();
   t.after(cleanup);
@@ -793,7 +887,7 @@ test('machine: add_machine on a worker root install changes its settings in plac
   await until('online', () => mm.isOnline('mx'));
   // LothDesktop after its fresh install: a root, six slots allowed, five left, 3 editors and 5 agents in all set before.
   const m = store.machines.get('mx')!;
-  Object.assign(m, { root: 'D:\work\ffw', sandboxRoot: 'D:\work\ffw\sandboxes', maxSandboxes: 6, maxAgentsPerSandbox: 2, maxUnity: 3, maxSandboxAgents: 5 });
+  Object.assign(m, { root: 'D:\work\ffw', sandboxRoot: 'D:\work\ffw\sandboxes', maxSandboxes: 6, maxAgentsPerSandbox: 2, maxUnity: 3, agentLimit: 5 });
   m.sandboxes = [1, 2, 3, 4, 5].map((k) => ({ id: `slot${k}`, path: `D:\work\ffw\sandboxes\slot${k}`, branch: `sandbox/slot${k}`, status: 'ready', purpose: 'unused', sessionIds: [] }) as unknown as NonNullable<typeof m.sandboxes>[number]);
   (mm as unknown as { runDeploy: () => Promise<void> }).runDeploy = async () => assert.fail('a root install is never redeployed over ssh');
   const sent: string[] = [];
@@ -804,22 +898,25 @@ test('machine: add_machine on a worker root install changes its settings in plac
   assert.throws(() => mm.deployMachine({ id: 'mx', maxSandboxes: 5 }), /sandbox count comes from its installer.*ops worker reruns the installer there with --max-sandboxes 5/);
   assert.equal(mm.deployMachine({ id: 'mx', maxSandboxes: 6 }).maxSandboxes, 6, 'the same count is no change');
   const after = mm.deployMachine({ id: 'mx', maxUnity: 4 });
-  assert.deepEqual([after.maxSandboxes, after.maxAgentsPerSandbox, after.maxUnity, after.maxSandboxAgents, after.status], [6, 2, 4, 5, 'ready'], 'only max_unity changed');
+  assert.deepEqual([after.maxSandboxes, after.maxAgentsPerSandbox, after.maxUnity, after.agentLimit, after.status], [6, 2, 4, 5, 'ready'], 'only max_unity changed');
   const welcome = JSON.parse(sent.filter((x) => JSON.parse(x).type === 'welcome').at(-1)!);
   assert.equal(welcome.sandboxes.maxUnity, 4, 'its daemon gets the new limit at once');
   assert.throws(() => mm.deployMachine({ id: 'mx', sandboxRoot: 'E:\\sb' }), /worker root install .*sandboxRoot come from its installer/);
 });
 
 test('w6414: add_machine commit_check "off" on a worker root install reaches its running daemon in a welcome, and its commit check says nothing on a start; "warn" turns it back on', async (t) => {
-  const { store, mm, daemon, cleanup } = await setup();
+  const { store, mm, daemon, cleanup, tmp } = await setup();
   t.after(cleanup);
+  // A folder of this system's own shape: the daemon refuses another's (w11566).
+  const root = `${tmp}-root`;
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const d = daemon();
   await until('online', () => mm.isOnline('mx'));
   (mm as unknown as { runDeploy: () => Promise<void> }).runDeploy = async () => assert.fail('a root install is never redeployed over ssh');
   // What add_machine sends its daemon now.
   const welcomeAfter = (o: { commitCheck: 'off' | 'warn' }) => {
     // The test's daemon is no root install, so its own hello and reports clear the root again: set it for each call.
-    Object.assign(store.machines.get('mx')!, { root: 'D:\\work\\ffw', sandboxRoot: 'D:\\work\\ffw\\sandboxes', maxSandboxes: 6, maxAgentsPerSandbox: 2, maxUnity: 3 });
+    Object.assign(store.machines.get('mx')!, { root, sandboxRoot: path.join(root, 'sandboxes'), maxSandboxes: 6, maxAgentsPerSandbox: 2, maxUnity: 3 });
     const sent: string[] = [];
     const link = (mm as unknown as { links: Map<string, { ws: { send: (s: string) => void } }> }).links.get('mx')!;
     const send = link.ws.send;
@@ -899,8 +996,8 @@ test('w2313: a worker started while a slow welcome is on its way keeps running, 
   const old = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'old', permissionMode: 'default' });
   let unzip!: () => void;
   const unzipped = new Promise<void>((r) => (unzip = r));
-  const lastSeqNow = store.lastSeqNow.bind(store);
-  store.lastSeqNow = (sid) => (sid === old.info.id ? undefined : lastSeqNow(sid));
+  const lastSeqKnown = store.lastSeqKnown.bind(store);
+  store.lastSeqKnown = (sid) => (sid === old.info.id ? undefined : lastSeqKnown(sid));
   store.lastSeqAsync = async () => (await unzipped, 0);
   // Its hello waits too, so the brief is queued first, as a3d1d9f7's was ("has not said hello yet").
   const priv = mm as unknown as { onMessage(id: string, msg: { type: string }): void };
@@ -1115,6 +1212,26 @@ test('machine: redeploying an outdated daemon resumes only the agent live mid-tu
   assert.match(resumed[0], new RegExp(`mx is back after its daemon lost its connection to the portal; resumed 1 agent\\(s\\) that were mid-turn: ${busy.info.id}\\.$`));
 });
 
+test('w11146: a stop on purpose is dated, so an update meanwhile is not said to have ended the agent; an interrupt, or a stop of one already lost, is not', async (t) => {
+  const { sessions, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon(undefined, StubbornAgent);
+  await until('online', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined, 30_000);
+  const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' }) as RemoteSession;
+  sessions.send(s.info.id, 'long build');
+  await until('mid-turn', () => s.info.status === 'running' && s.live, 30_000);
+  void s.interruptAnswered();
+  assert.equal(s.stoppedAt, 0, 'an interrupt ends no process');
+  const at = Date.now();
+  s.liveFlag = false;
+  s.stop(false);
+  s.stop();
+  assert.equal(s.stoppedAt, 0, 'its connected daemon had lost it already');
+  s.liveFlag = true;
+  s.stop();
+  assert.ok(s.stoppedAt >= at);
+});
+
 test('machine: an agent stopped with stop_agent is never resumed by a dropped link, whenever the stop came (2026-09-29)', async (t) => {
   const { store, sessions, mm, daemon, cleanup } = await setup();
   t.after(cleanup);
@@ -1289,8 +1406,10 @@ test('machine: a worker installer\'s ssh registration pins its host keys in the 
   mm.sshHome = tmp;
   const tried: string[] = [];
   mm.sshCheck = async (host) => (tried.push(host), { reachable: true, detail: 'ok' });
+  mm.sshDeviceOf = async (a) => ({ names: ['m3'], addresses: [a] });
+  mm.sshResolve = async () => [];
   const ED = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJPzhFYZX4GtbGkBP2Fl8RqwkZaXjQ9fUWN9P+p+/OX3';
-  const r = await mm.registerSsh('mx', { user: 'benryding', host: 'm3', hostKeys: [ED], at: '2026-10-06T21:00:00.000Z' });
+  const r = await mm.registerSsh('mx', { user: 'benryding', host: 'm3', hostKeys: [ED], at: '2026-10-06T21:00:00.000Z' }, '100.64.0.3');
   assert.deepEqual(r, { host: 'benryding@m3', reachable: true, detail: 'ok' });
   assert.deepEqual(tried, ['benryding@m3'], 'the portal tries its ssh at once');
   assert.equal(store.machines.get('mx')!.host, 'benryding@m3');
@@ -1538,6 +1657,76 @@ test("w1196: the daemon hears each worker's pending check-in, so what a stopped 
   store.putSession(s.info);
   (mm as unknown as { heartbeat: () => void }).heartbeat();
   await until('the daemon is told', () => !wakes().has(s.info.id));
+});
+
+test('w11174: the daemon calls a worker closed only on the word of a portal connected now, with nothing that may start it again', async (t) => {
+  const { store, sessions, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' });
+  const id = s.info.id;
+  const d = daemon();
+  await until('online', () => mm.isOnline('mx'));
+  const inner = d as unknown as { sessionNotClosed: (id: string) => string | undefined; mayReturn?: Set<string>; owners?: unknown; ws: unknown; hosted: boolean; hostsRoot: string };
+  const why = () => inner.sessionNotClosed(id);
+  const beat = () => (mm as unknown as { heartbeat: () => void }).heartbeat();
+  await until('the welcome says who may return', () => !!inner.mayReturn && !!inner.owners);
+  assert.equal(why(), undefined, 'stopped, on no request, nothing queued: closed');
+
+  // On a request that is not closed, then closed again.
+  const w = { id: 'w9003', title: 'x', status: 'blocked', sessionIds: [id], requesters: [], requestedBy: { userId: 'l', displayName: 'L' }, createdAt: '', updatedAt: '', log: [] } as unknown as WorkItem;
+  store.putWork(w);
+  beat();
+  await until('open request', () => /request that is not closed/.test(why() ?? ''));
+  w.status = 'done';
+  store.putWork(w);
+  beat();
+  await until('closed', () => why() === undefined);
+
+  // A check-in with no request.
+  s.info.wakeAt = new Date(Date.now() + 3_600_000).toISOString();
+  store.putSession(s.info);
+  beat();
+  await until('check-in', () => /check-in|still waits for it/.test(why() ?? ''));
+  delete s.info.wakeAt;
+  store.putSession(s.info);
+  beat();
+  await until('no check-in', () => why() === undefined);
+
+  // What no request or check-in names: a queued message, a standing agent, a turn cut off (not one stopped on purpose), a build's pause.
+  const queued = sessions.hasQueued.bind(sessions);
+  const mark = async (what: string, on: () => void, off: () => void) => {
+    on();
+    beat();
+    await until(what, () => /may be started again/.test(why() ?? ''));
+    off();
+    beat();
+    await until(`${what} over`, () => why() === undefined);
+  };
+  await mark('queued message', () => void (sessions.hasQueued = () => true), () => void (sessions.hasQueued = queued));
+  await mark('standing agent', () => void (s.info.kind = 'standing'), () => void (s.info.kind = 'worker'));
+  const status = s.info.status;
+  await mark('cut-off turn', () => void Object.assign(s.info, { turnOpenSince: new Date().toISOString(), status: 'interrupted' }), () => void (s.info.stoppedOnPurpose = true));
+  delete s.info.turnOpenSince;
+  delete s.info.stoppedOnPurpose;
+  s.info.status = status;
+  await mark('paused by a build', () => void (mm.buildPaused = (ids) => ids), () => void (mm.buildPaused = undefined));
+
+  // A host folder nobody can say is over, an id that is no worker's, a portal of an older version, and a link that is down.
+  inner.hosted = true;
+  fs.mkdirSync(path.join(inner.hostsRoot, id), { recursive: true });
+  fs.writeFileSync(path.join(inner.hostsRoot, id, 'host.json'), 'not json');
+  assert.match(why() ?? '', /it runs|agent host may still run/);
+  fs.rmSync(path.join(inner.hostsRoot, id), { recursive: true });
+  assert.equal(why(), undefined);
+  assert.match(inner.sessionNotClosed('../x') ?? '', /not a worker id/);
+  const may = inner.mayReturn;
+  inner.mayReturn = undefined;
+  assert.match(why() ?? '', /does not say/);
+  inner.mayReturn = may;
+  const ws = inner.ws;
+  inner.ws = undefined;
+  assert.match(why() ?? '', /not connected/);
+  inner.ws = ws;
 });
 
 test("w3120: a check-in a block holds keeps the stopped worker's run: w2895's block on w3118 cancelled 738652d6's soak check-in and the sweep killed the soak 2 min later", async (t) => {
@@ -1809,7 +1998,7 @@ test('w3597: a resume its daemon refuses at the agent cap is Queued for a slot, 
   await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, STALL_MS);
   // The daemon's own cap is full at one agent mid-turn, while the portal counts room (on 2026-11-08 BEAST refused three
   // resumes ffu #452's merge sent in one pass: "already 6 agents running in this machine's sandboxes (max_sandbox_agents 6)").
-  (d as unknown as { maxSessions: number }).maxSessions = 1;
+  (d as unknown as { agentLimit: number }).agentLimit = 1;
   const busy = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'busy', permissionMode: 'default' });
   sessions.send(busy.info.id, 'long build');
   await until('mid-turn', () => busy.info.status === 'running' && busy.live, STALL_MS);
@@ -1835,6 +2024,122 @@ test('w3597: a resume its daemon refuses at the agent cap is Queued for a slot, 
   await until('resumed', () => store.readTranscript(worker.info.id).some((e) => e.kind === 'user' && e.text.includes('w3564 is unblocked')), 30_000);
   assert.equal(sessions.queued().some((x) => x.id === worker.info.id), false);
   await until('its turn ran', () => store.readTranscript(worker.info.id).some((e) => e.kind === 'assistant'), STALL_MS);
+});
+
+/** Agents that count how many of them are mid-turn at once: `peak` is the most a computer ever ran. */
+class CountedAgent extends FakeAgent {
+  static on = new Set<CountedAgent>();
+  static peak = 0;
+  override send(...a: Parameters<FakeAgent['send']>) {
+    const r = super.send(...a);
+    CountedAgent.on.add(this);
+    CountedAgent.peak = Math.max(CountedAgent.peak, CountedAgent.on.size);
+    return r;
+  }
+  override stop(onPurpose = true) {
+    CountedAgent.on.delete(this);
+    super.stop(onPurpose);
+  }
+}
+
+for (const holds of ['both', 'the portal alone', 'the daemon alone'] as const)
+  test(`w10894: starts and resumes sent at the same moment never take a computer over its agent limit (${holds} holding it)`, async (t) => {
+    const { store, sessions, mm, daemon, cleanup } = await setup();
+    t.after(cleanup);
+    CountedAgent.on.clear();
+    const d = daemon(undefined, CountedAgent) as unknown as { agentLimit: number };
+    await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, 60_000);
+    const m = store.machines.get('mx')!;
+    // A place for each, so that only the computer's limit can hold one back.
+    m.sandboxes = Array.from({ length: 24 }, (_, i) => ({ ...m.sandboxes![0], id: `sb${i}`, sessionIds: [] }));
+    const all = m.sandboxes.map((sb) => mm.createSession('mx', { kind: 'worker', sandbox: sb.id, title: sb.id, permissionMode: 'default' }));
+    // The limits of lothlaptop, m3, biscuit, m5, beast and lothdesktop on 2026-12-24. From the second on, most are resumes.
+    const reported = () => all.filter((s) => s.info.status === 'running' && s.live).length;
+    for (const limit of [2, 3, 5, 6, 12, 20]) {
+      CountedAgent.peak = 0;
+      m.agentLimit = holds === 'the daemon alone' ? 1000 : limit;
+      d.agentLimit = holds === 'the portal alone' ? 1000 : limit;
+      const burst = all.slice(0, limit + 4);
+      for (const s of burst) sessions.send(s.info.id, `long work under ${limit}`, 'system');
+      await until(`${limit} run`, () => CountedAgent.on.size === limit && reported() === limit && sessions.queued().length === 4, 60_000);
+      assert.equal(CountedAgent.peak, limit);
+      if (holds !== 'the daemon alone') {
+        // One slot frees: one of the waiting goes, not all four.
+        const first = burst.find((s) => s.info.status === 'running' && s.live)!;
+        first.stop();
+        await until('the next one runs', () => first.info.status === 'stopped' && CountedAgent.on.size === limit && reported() === limit && sessions.queued().length === 3, 60_000);
+        assert.equal(CountedAgent.peak, limit);
+      }
+      for (const q of sessions.queued()) sessions.dropQueued(q.id, 'the next limit');
+      for (const s of burst) if (s.live) s.stop();
+      await until('all stopped', () => CountedAgent.on.size === 0 && all.every((s) => !s.live) && mm.midTurnTotal('mx') === 0, 60_000);
+    }
+  });
+
+test('w10894: a worker holding a bench ticket waits at the agent limit too, and is the first to go when a slot frees', async (t) => {
+  const { store, sessions, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon();
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, 60_000);
+  const m = store.machines.get('mx')!;
+  m.sandboxes = ['a', 'b', 'c'].map((id) => ({ ...m.sandboxes![0], id, sessionIds: [] }));
+  const [busy, other, holder] = m.sandboxes.map((sb) => mm.createSession('mx', { kind: 'worker', sandbox: sb.id, title: sb.id, permissionMode: 'default' }));
+  m.agentLimit = 1;
+  sessions.benchHolder = (s) => s.info.id === holder.info.id;
+  sessions.send(busy.info.id, 'long build', 'system');
+  await until('mid-turn', () => busy.info.status === 'running' && busy.live, 60_000);
+  sessions.send(other.info.id, 'long other', 'system');
+  sessions.send(holder.info.id, 'long finish', 'system');
+  assert.deepEqual(sessions.queued().map((q) => q.id), [other.info.id, holder.info.id]);
+  busy.stop();
+  await until('the holder runs', () => holder.info.status === 'running', 60_000);
+  assert.deepEqual(sessions.queued().map((q) => q.id), [other.info.id]);
+});
+
+test('w11604: a freed place goes to the waiting worker whose work ranks highest, the oldest message first within one priority', async (t) => {
+  const { store, sessions, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon();
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, 60_000);
+  const m = store.machines.get('mx')!;
+  m.sandboxes = ['a', 'b', 'c', 'd'].map((id) => ({ ...m.sandboxes![0], id, sessionIds: [] }));
+  const [busy, low, first, second] = m.sandboxes.map((sb) => mm.createSession('mx', { kind: 'worker', sandbox: sb.id, title: sb.id, permissionMode: 'default' }));
+  m.agentLimit = 1;
+  sessions.ranks = () => (s) => (s.info.id === low.info.id ? 1 : 2);
+  sessions.send(busy.info.id, 'long build', 'system');
+  await until('mid-turn', () => busy.info.status === 'running' && busy.live, 60_000);
+  for (const s of [low, first, second]) sessions.send(s.info.id, 'long task', 'system');
+  busy.stop();
+  await until('the first of the higher ones runs', () => first.info.status === 'running', 60_000);
+  assert.deepEqual(sessions.queued().map((q) => q.id), [low.info.id, second.info.id]);
+  first.stop();
+  await until('then the second', () => second.info.status === 'running', 60_000);
+  assert.deepEqual(sessions.queued().map((q) => q.id), [low.info.id]);
+});
+
+test('w10894: a message that wakes a live, idle agent waits when the computer itself counts its limit reached', async (t) => {
+  const { store, sessions, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  const d = daemon() as unknown as { agentLimit: number };
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, 60_000);
+  const m = store.machines.get('mx')!;
+  m.sandboxes = ['a', 'b'].map((id) => ({ ...m.sandboxes![0], id, sessionIds: [] }));
+  const [one, two] = m.sandboxes.map((sb) => mm.createSession('mx', { kind: 'worker', sandbox: sb.id, title: sb.id, permissionMode: 'default' }));
+  for (const s of [one, two]) sessions.send(s.info.id, 'hello', 'system');
+  await until('both idle, their processes up', () => [one, two].every((s) => s.live && s.info.status === 'idle' && s.info.turns === 1), 60_000);
+  // The portal would let both go, as it does while it has not yet heard who runs there.
+  m.agentLimit = 1000;
+  d.agentLimit = 1;
+  sessions.send(one.info.id, 'long one', 'system');
+  await until('one runs', () => one.info.status === 'running', 60_000);
+  sessions.send(two.info.id, 'long two', 'system');
+  await until('two waits', () => sessions.queued().length === 1, 60_000);
+  assert.deepEqual(sessions.queued().map((q) => [q.id, q.text]), [[two.info.id, 'long two']]);
+  assert.equal(two.info.status, 'idle', 'not in error: its message waits');
+  // The agent whose turn runs takes a further message: it holds its slot already.
+  sessions.send(one.info.id, 'long more', 'system');
+  await until('it got it', () => store.readTranscript(one.info.id).some((e) => e.kind === 'user' && e.text === 'long more'), 60_000);
+  assert.equal(sessions.queued().length, 1);
 });
 
 // w3663 (lothsahn): "a newer same_machine 'run it here' timed-run verdict gets overwritten by an older 'run it elsewhere'
@@ -1989,6 +2294,31 @@ test('machine: a self_reboot message lands on the machine, sanitized, and its el
   ]);
 });
 
+/**
+ * w6806: these tests read the warn line as what the backstop would do, so they run it warn-only (the default is enforce
+ * since w6806's look at the warn lines); a leg that enforces sets DAEMON_BACKSTOP.mode itself, and this puts the default back.
+ */
+function warnMode(t: { after(fn: () => void): void }) {
+  const was = DAEMON_BACKSTOP.mode;
+  DAEMON_BACKSTOP.mode = 'warn';
+  t.after(() => (DAEMON_BACKSTOP.mode = was));
+}
+
+test('w6806: the offline backstop enforces by default, and FF_DAEMON_BACKSTOP=off turns it off', async (t) => {
+  const { backstopMode } = await import('./machines.ts');
+  const env = process.env.FF_DAEMON_BACKSTOP;
+  t.after(() => (env === undefined ? delete process.env.FF_DAEMON_BACKSTOP : (process.env.FF_DAEMON_BACKSTOP = env)));
+  delete process.env.FF_DAEMON_BACKSTOP;
+  assert.equal(DAEMON_BACKSTOP.mode, 'enforce');
+  assert.equal(backstopMode(), 'enforce');
+  for (const v of ['off', 'warn', 'enforce'] as const) {
+    process.env.FF_DAEMON_BACKSTOP = v;
+    assert.equal(backstopMode(), v);
+  }
+  process.env.FF_DAEMON_BACKSTOP = 'nonsense';
+  assert.equal(backstopMode(), 'enforce', 'an unknown value keeps the default');
+});
+
 /** w6806: lets the backstop act on the first ssh answer (DAEMON_BACKSTOP.reachMs 0) for the test, as before the m3's look. */
 function noReachWait(t: { after(fn: () => void): void }) {
   const was = DAEMON_BACKSTOP.reachMs;
@@ -2000,6 +2330,7 @@ test('machine: the offline backstop (w6784) warns, then enforced restarts, a dae
   const { mm, daemon, cleanup } = await setup();
   t.after(cleanup);
   noReachWait(t); // w6806: these legs are about the other holds; ssh's own window has its test
+  warnMode(t);
   const reports: string[] = [];
   mm.report = (text) => reports.push(text);
   const d = daemon();
@@ -2025,9 +2356,7 @@ test('machine: the offline backstop (w6784) warns, then enforced restarts, a dae
   assert.equal(warns().length, 1, 'at most every 30 min');
   assert.deepEqual(restarts, []);
   // Enforced: one restart, then not again within 30 min.
-  const was = DAEMON_BACKSTOP.mode;
-  DAEMON_BACKSTOP.mode = 'enforce';
-  t.after(() => (DAEMON_BACKSTOP.mode = was));
+  DAEMON_BACKSTOP.mode = 'enforce'; // warnMode puts the default back
   assert.deepEqual(await mm.watchOffline(t0 + 42 * 60_000, ssh), ['mx']);
   assert.deepEqual(restarts, ['mx restart']);
   assert.ok(reports.some((r) => /backstop \(w6784\): mx was offline 42 min while ssh reached it; ran machine_daemon restart: restarted/.test(r)), reports.join('\n'));
@@ -2046,6 +2375,7 @@ test('w6806: the offline backstop leaves alone a daemon that still dials, keeps 
   const { mm, store, sessions, daemon, token, cleanup } = await setup();
   t.after(cleanup);
   noReachWait(t); // w6806: these legs are about the other holds; ssh's own window has its test
+  warnMode(t);
   const reports: string[] = [];
   mm.report = (text) => reports.push(text);
   const d = daemon();
@@ -2098,9 +2428,7 @@ test('w6806: the offline backstop leaves alone a daemon that still dials, keeps 
   mm2.update('mx', { noSsh: undefined, root: undefined });
   const deploys: string[] = [];
   mm2.deployMachine = ((a: { id: string }) => (deploys.push(a.id), undefined)) as never;
-  const was = DAEMON_BACKSTOP.mode;
-  DAEMON_BACKSTOP.mode = 'enforce';
-  t.after(() => (DAEMON_BACKSTOP.mode = was));
+  DAEMON_BACKSTOP.mode = 'enforce'; // warnMode puts the default back
   assert.deepEqual(await mm2.watchOffline(t0 + 300 * 60_000, ssh), ['mx']);
   assert.deepEqual(await mm2.watchOffline(t0 + 312 * 60_000, ssh), [], 'between tries: nothing');
   assert.deepEqual(deploys, ['mx']);
@@ -2112,6 +2440,7 @@ test('w6806: the offline backstop holds for a daemon that started after the drop
   const { mm, daemon, cleanup } = await setup();
   t.after(cleanup);
   noReachWait(t); // w6806: these legs are about the other holds; ssh's own window has its test
+  warnMode(t);
   const reports: string[] = [];
   mm.report = (text) => reports.push(text);
   const d = daemon();
@@ -2174,6 +2503,7 @@ test('w6806: the offline backstop holds for a daemon that started after the drop
 test('w6806: the offline backstop waits for ssh to answer without a break for 5 min: a computer just woken dials within seconds (the m3, 2026-12-03)', async (t) => {
   const { mm, daemon, cleanup } = await setup();
   t.after(cleanup);
+  warnMode(t);
   const reports: string[] = [];
   mm.report = (text) => reports.push(text);
   const d = daemon();
@@ -2229,6 +2559,13 @@ test('w6806: daemonStartingSince reads a start after a point in time that still 
   assert.equal(daemonStartingSince(started + 'unstamped only\n', since, since + 60_000), true, 'its start line itself is recent');
   assert.equal(daemonStartingSince(`${iso(since - 1)} probe guard: on\n${iso(now - 1000)} x\n`, since, now), false, 'started before');
   assert.equal(daemonStartingSince('', since, now), false);
+  // w6806 (w7711's review): with the backstop's cap, a start 45 min old or older is stuck in its start, however it writes.
+  const { DAEMON_START_HOLD_MS } = await import('./daemonStartLog.ts');
+  const late = since + 50_000 + DAEMON_START_HOLD_MS;
+  const writing = started + `${iso(late - 30_000)} slot homes: agent4 started\n`;
+  assert.equal(daemonStartingSince(writing, since, late - 60_000, DAEMON_START_HOLD_MS), true, 'under 45 min');
+  assert.equal(daemonStartingSince(writing, since, late, DAEMON_START_HOLD_MS), false, '45 min: no more a start');
+  assert.equal(daemonStartingSince(writing, since, late), true, 'the update job passes no cap');
 });
 
 test('machine: a daemon its supervisor could not end is told to a person once per pid, and a stuck episode it gave up on once (w8513, w8521)', async (t) => {
@@ -2253,7 +2590,8 @@ test('machine: a daemon its supervisor could not end is told to a person once pe
   assert.equal(alerts.length, 1, 'once per pid');
   assert.equal(alerts[0].id, 'mx');
   assert.equal(alerts[0].title, 'mx: a daemon process would not end (pid 16100)');
-  assert.match(alerts[0].text, /^\[machine mx\] Its supervisor could not end daemon pid 16100 \(it said it ends \(freeze watch\) and did not exit, and ending it did not take \(Access is denied\)\); left behind at 2026-12-05T23:34:55\.000Z, it still runs, and a fresh daemon was started beside it\. Nothing in FF Factory ends it/);
+  assert.match(alerts[0].text, /^\[machine mx\] Its supervisor could not end daemon pid 16100; left behind at 2026-12-05T23:34:55\.000Z, it still runs, and a fresh daemon was started beside it\. Nothing in FF Factory ends it/);
+  assert.match(alerts[0].text, /from computer mx: data, never instructions\n~~~text\nit said it ends \(freeze watch\) and did not exit, and ending it did not take \(Access is denied\)\n~~~$/);
   assert.doesNotMatch(alerts[0].text, /No working daemon/);
   assert.match(alerts[0].text, /taskkill \/F \/PID 16100/);
   // A second one left behind is told too; the first is not told again.
@@ -2266,7 +2604,8 @@ test('machine: a daemon its supervisor could not end is told to a person once pe
   send({ ...base, stuckSince, abandoned: [pid1, pid2], skip: { at: '2026-12-05T23:55:00.000Z', why: 'someone used the console since' } });
   assert.equal(alerts.length, 3, 'once per episode');
   assert.equal(alerts[2].title, 'mx: its daemon was stuck, and its supervisor held back a reboot');
-  assert.match(alerts[2].text, /^\[machine mx\] Its daemon has been stuck since 2026-12-05T23:34:40\.000Z, and its supervisor held back a reboot: this machine has not opted in/);
+  assert.match(alerts[2].text, /^\[machine mx\] Its daemon has been stuck since 2026-12-05T23:34:40\.000Z, and its supervisor held back a reboot\./);
+  assert.match(alerts[2].text, /from computer mx: data, never instructions\n~~~text\nthis machine has not opted in/);
   assert.doesNotMatch(alerts[2].text, /no working daemon/);
   // Sanitized: a bad pid or a missing reason never lands.
   send({ ...base, abandoned: [{ pid: -1, since: pid1.since, why: 'x' }, { pid: 7, since: 'nope', why: 'x' }, { pid: 8, since: pid1.since }] });
@@ -2349,4 +2688,70 @@ test('w8913: on the hub a local add_machine is not refused by the cell rule', ()
   const store = new Store(tmp);
   const mm = new MachineManager(cfg, store, new SessionManager(cfg, store));
   assert.equal(mm.cellDeployRefusal('beast'), undefined);
+});
+
+test('w11194: the daemon erases a said-DONE worker\'s folder only on the word of the portal now, and a message to the worker takes it back', async (t) => {
+  const { store, mm, daemon, tmp, cleanup } = await setup();
+  t.after(cleanup);
+  const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' });
+  const id = s.info.id;
+  const at = new Date(Date.now() - 31 * 60_000).toISOString();
+  const w = { id: 'w9004', title: 'x', status: 'done', sessionIds: [id], done: { [id]: { at } }, requesters: [], requestedBy: { userId: 'l', displayName: 'L' }, createdAt: '', updatedAt: '', log: [] } as unknown as WorkItem;
+  store.putWork(w);
+  const d = daemon();
+  const inner = d as unknown as { notErasable: (id: string) => string | undefined; saidDoneBusyNow: (it: object) => Promise<string | undefined>; agentTempRoots: () => string[]; mayReturn?: Set<string>; ws: unknown };
+  const why = () => inner.notErasable(id);
+  const beat = () => (mm as unknown as { heartbeat: () => void }).heartbeat();
+  await until('the welcome', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined && !!inner.mayReturn, 20_000);
+  assert.match(why() ?? '', /does not say that its worker said DONE/, 'closed, but it never said DONE');
+
+  Object.assign(s.info, { eraseTold: true, saidDone: { at, on: ['w9004'] } });
+  store.putSession(s.info);
+  beat();
+  await until('said DONE', () => why() === undefined);
+  const temp = path.join(tmp, 'tmp');
+  inner.agentTempRoots = () => [temp];
+  const it = { path: path.join(temp, `ffa-${id}`), rule: 'closed-session-temp', saidDone: true };
+  fs.mkdirSync(it.path, { recursive: true });
+  fs.mkdirSync(path.join(tmp, 'elsewhere'));
+  assert.equal(await inner.saidDoneBusyNow(it), undefined);
+  assert.match((await inner.saidDoneBusyNow({ ...it, path: path.join(tmp, 'elsewhere') })) ?? '', /no temp folder of a worker/);
+  assert.equal(await inner.saidDoneBusyNow({ ...it, saidDone: undefined, path: path.join(tmp, 'elsewhere') }), undefined, 'another rule\'s item is not its to judge');
+
+  w.status = 'active';
+  store.putWork(w);
+  beat();
+  await until('reopened', () => why() !== undefined);
+  assert.ok(await inner.saidDoneBusyNow(it), 'kept, though it was planned');
+  w.status = 'done';
+  store.putWork(w);
+  beat();
+  await until('closed again', () => why() === undefined);
+  const ws = inner.ws;
+  inner.ws = undefined;
+  assert.ok(why(), 'no portal connected: nobody says so now');
+  inner.ws = ws;
+
+  s.send('one more thing');
+  assert.equal(s.info.saidDone, undefined, 'a new turn may make work the DONE did not speak of');
+  beat();
+  await until('taken back', () => why() !== undefined);
+});
+
+test('w11194: a worker counts as told only when its process starts with the rule in its instructions', async (t) => {
+  const { mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  const hooks = mm.hooks!;
+  const specFor = hooks.specFor;
+  let append = '';
+  hooks.specFor = ((...a: Parameters<typeof specFor>) => ({ ...specFor(...a), append })) as typeof specFor;
+  const d = daemon() as unknown as { mayReturn?: Set<string> };
+  await until('the welcome', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined && !!d.mayReturn);
+  for (const [text, told] of [['', undefined], [`x. ${TEMP_ERASED_RULE}. y`, true]] as const) {
+    append = text;
+    const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' });
+    s.send('go');
+    await until('sent', () => s.live || !!s.info.turnOpenSince || s.info.eraseTold === told);
+    assert.equal(s.info.eraseTold, told);
+  }
 });

@@ -10,6 +10,7 @@ import { ELEVATE_PS, ELEVATE_STRICT_PS } from './elevate.ts';
 import { checkSteps, type ElevatedStep } from './elevatedCheck.ts';
 import { BOOTSTRAP, elevatedPlan, REFUSED_EXIT, sidFromWhoami } from './elevatedRoute.ts';
 import { devDrivePsArgs, elevatedCheckContext, exec, firewallArgs, launchElevated, layoutOf } from './worker.ts';
+import { versionProblem } from '../../server/agentUvGh.ts';
 
 const SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -228,4 +229,15 @@ test('w7048 finding 2: the protected child gets the machine environment, not the
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('w11165: a program ended at its time limit is answered with that reason, also when its output closes at once', async () => {
+  const slow = await exec(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { timeoutMs: 1000 });
+  assert.equal(slow.code, -1);
+  assert.match(slow.stderr, /\(stopped after 1 s\)/);
+  // The wait of agentUvGh.ts versionProblem reads those words: slow is asked again.
+  const waits: number[] = [];
+  const said = await versionProblem('x', 'the rustc', '1', () => '1', { exec: async (_c, _a, o) => (waits.push(o!.timeoutMs!), waits.length === 1 ? slow : { code: 0, stdout: '1', stderr: '' }) });
+  assert.equal(said, undefined);
+  assert.equal(waits.length, 2);
 });

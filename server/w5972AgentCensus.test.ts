@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CENSUS_GRACE_MS, CENSUS_REMIND_MS, CensusWatch, censusOf, describeCounted, type AgentCensus, type PortalCounted, type PortalSeen } from './agentCensus.ts';
-import { totalAgentsRefusal } from '../machine/sandboxes.ts';
+import { agentLimitRefusal } from '../machine/sandboxes.ts';
 import { AGENT_CAP_REFUSAL } from './machines.ts';
 
 // beast, 2026-11-26: its daemon adopted these at 06:19:01Z (daemon.log lines 18801-18808, as quoted in w5938's worker
@@ -25,11 +25,10 @@ const portal: PortalCounted[] = [
 const seen = (id: string): PortalSeen => (id === '847ebd50' || id === 'd732483b' ? { machine: 'beast', status: 'stopped', live: false } : id === '9a8691c5' ? { machine: 'beast', status: 'idle', live: true } : id === '716b6111' ? { machine: 'biscuit', status: 'running', live: true } : undefined);
 
 test('w5972: a refusal at an agent cap names the agents it counted, and the portal still reads it as a capacity wait', () => {
-  const why = totalAgentsRefusal(6, { maxAgents: 6 }, beast.midTurn)!;
-  assert.match(why, /already 6 agents running in this machine's sandboxes \(max_sandbox_agents 6\); stop one first; counted: 11a84ee9 \(slot1, running\), /);
+  const why = agentLimitRefusal(beast.midTurn, 6)!;
+  assert.match(why, /already 6 agents mid-turn on this machine, in its sandboxes and standing agents together \(its agent cap 6\); counted: 11a84ee9 \(slot1, running\), /);
   assert.match(why, /d732483b \(slot3, running, no process\)/);
   assert.match(why, AGENT_CAP_REFUSAL, 'the portal requeues it as before (w3597)');
-  assert.equal(totalAgentsRefusal(6, { maxAgents: 6 }), "already 6 agents running in this machine's sandboxes (max_sandbox_agents 6); stop one first", 'without the list: the old words');
   // The daemon's other two refusals keep the words the portal matches, with the list after them.
   assert.match(`already 2 agents mid-turn in sandbox slot3 (max_agents_per_sandbox); counted: ${describeCounted(beast.midTurn.slice(0, 2))}`, AGENT_CAP_REFUSAL);
   assert.match(`already 6 agents mid-turn on this machine, in its sandboxes and standing agents together (its agent cap 6); counted: ${describeCounted(beast.midTurn)}`, AGENT_CAP_REFUSAL);
@@ -60,10 +59,10 @@ test('w5972: the portal warns of a lasting count mismatch by session id, once, a
   assert.equal(w.note('beast', beast, portal, seen, t0 + 15_000), undefined, 'inside the grace');
   const line = w.note('beast', beast, portal, seen, t0 + CENSUS_GRACE_MS)!;
   assert.ok(line, 'warned after the grace and two reports');
-  assert.match(line, /^agent count: beast's daemon counts 6 agent\(s\) mid-turn \(.*\), the portal 3 \(2 reported mid-turn, which placement counts, and 1 sent, not yet reported\)/);
+  assert.match(line, /^agent count: beast's daemon counts 6 agent\(s\) mid-turn \(.*\), the portal 3 \(2 reported mid-turn, and 1 sent, not yet reported\)/);
   assert.match(line, /counted by its daemon only: 716b6111 \(slot2, running\) \[on biscuit for the portal\]; 847ebd50 \(slot4, running\) \[portal: stopped, no process\]; 9a8691c5 \(slot6, running\) \[portal: idle\]; d732483b \(slot3, running, no process\) \[portal: stopped, no process\]/);
   assert.match(line, /counted by the portal only: c1e9dd0c \(slot4, idle, no process\) \[sent, not yet reported\]/);
-  assert.match(line, /warn only/);
+  assert.match(line, /placement and the send check count both \(w11131\); nothing is stopped by it/);
   assert.equal(w.note('beast', beast, portal, seen, t0 + CENSUS_GRACE_MS + 15_000), undefined, 'the same mismatch is not warned again at once');
   assert.ok(w.note('beast', beast, portal, seen, t0 + CENSUS_GRACE_MS + CENSUS_REMIND_MS), 'reminded while it lasts');
   assert.equal(w.lastOf('beast')?.census, beast, 'the last census is kept for the enforce stage');

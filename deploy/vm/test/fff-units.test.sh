@@ -247,6 +247,13 @@ grep -qF '"PORTAL_DIR=$FFF_ROOT" AGENT_UNIT=fff-agent AGENT_VIEWS=/run/fff-agent
 # shellcheck disable=SC2016 # a fixed string from install.sh, not expanded here
 grep -qF '"$(cat "$FFF_AGENT_SWITCH" 2>/dev/null)" = off' $G/install.sh || fail "install.sh starts fff-agent.socket even when fffctl agents switched it off"
 ok "the agents end with their portal (ExecStartPre and ExecStopPost, TimeoutStopSec=15), and fffctl agents' switch reaches the portal and install.sh"
+
+# ---------------------------------------------------------------- H4 migration: a reboot or a SIGKILL never frees a half-split portal (w9971)
+m=$out/fff-migrate-h4.service
+[ "$(value "$m" Service ExecStopPost)" = '-/usr/local/lib/fff/fff-migrate-h4 after-stop' ] || fail "fff-migrate-h4.service has no ExecStopPost=-/usr/local/lib/fff/fff-migrate-h4 after-stop: a SIGKILL would leave the portal stopped and the watchdog paused"
+grep -q '^ExecCondition=+.*test -e /srv/fff/data/migrate-h4.mutating.*touch /run/fff/portal.hold; exit 1' "$p" || fail "fff-portal.service's ExecCondition does not hold the portal (as root) while data/migrate-h4.mutating exists: a reboot mid-split would start it on half-split data"
+grep -q "^ExecCondition=.*! test -e /run/fff/portal.hold'$" "$p" || fail "fff-portal.service's ExecCondition no longer honours /run/fff/portal.hold"
+ok "fff-migrate-h4.service cleans up after a SIGKILL (ExecStopPost after-stop), and the portal stays held across a reboot mid-split"
 # ---------------------------------------------------------------- the project cells (w8913 S2c)
 # One portal per project, each its own account (fff-<id>), started by fff-cell create (systemctl enable --now
 # fff-cell@<id>), never by install.sh; the hub's requests reach root through a path unit. A cell gives up after five
@@ -260,7 +267,13 @@ c=$out/fff-cell@.service
 # shellcheck disable=SC2016 # the literal line in fff-cell
 grep -qF 'OpenFile=$FFF_CELLS_ETC/$1/vault.key:fff-vault-key:read-only' deploy/vm/guest/fff-cell || fail "fff-cell does not write the cell's vault-key drop-in (OpenFile= with the cell's own path)"
 [ "$(value "$c" Service Restart)" = on-failure ] && [ "$(value "$c" Unit StartLimitBurst)" = 5 ] && [ "$(value "$c" Unit StartLimitIntervalSec)" = 600 ] || fail "fff-cell@.service: want Restart=on-failure, StartLimitBurst=5, StartLimitIntervalSec=600"
-[ -n "$(value "$c" Service MemoryMax)" ] || fail "fff-cell@.service has no MemoryMax"
+# w11540: 1G until fff-cell create or restart-running sizes it; and when the VM runs short, an agent goes first, then a
+# cell, the hub last. An agent's cap ends the agent's process, not the unit's others.
+[ "$(value "$c" Service MemoryMax)" = 1G ] || fail "fff-cell@.service: MemoryMax is $(value "$c" Service MemoryMax), want 1G (lib.sh cell_cap_mb says the same)"
+{ [ "$(value "$p" Service OOMScoreAdjust)" = -500 ] && [ "$(value "$c" Service OOMScoreAdjust)" = 300 ]; } || fail "OOMScoreAdjust: the hub must be killed after its cells"
+for a in "$out/fff-agent@.service" "$out/fff-final-factory-agent@.service"; do
+  { [ "$(value "$a" Service MemoryMax)" = 3G ] && [ "$(value "$a" Service OOMScoreAdjust)" = 500 ] && [ "$(value "$a" Service OOMPolicy)" = continue ]; } || fail "$a: want MemoryMax=3G, OOMScoreAdjust=500, OOMPolicy=continue"
+done
 [ "$(value "$c" Service ExecStart)" = "$(value "$p" Service ExecStart)" ] && [ "$(value "$c" Service WorkingDirectory)" = "$(value "$p" Service WorkingDirectory)" ] || fail "fff-cell@.service does not run the hub's release the hub's way"
 { grep -qx 'Environment=FFSB_CONFIG=/srv/fff/projects/%i/config/config.json' "$c" && grep -qx 'Environment=HOME=/srv/fff/projects/%i/home' "$c"; } || fail "fff-cell@.service's FFSB_CONFIG or HOME is not in the cell's folder"
 for k in NoNewPrivileges ProtectSystem ProtectKernelTunables ProtectKernelModules ProtectControlGroups; do

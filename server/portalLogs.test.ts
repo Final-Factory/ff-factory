@@ -143,7 +143,7 @@ test('w920: only the listed sources are read: another name, a path or a link is 
     if (machine === '') continue;
     await assert.rejects(readPortalLogs(d, { source: 'cleanup', machine }), /machine: /, machine);
   }
-  await assert.rejects(readPortalLogs(d, { source: 'portal', machine: 'm5' }), /only the cleanup, bench_hours and process_throttle sources take one/);
+  await assert.rejects(readPortalLogs(d, { source: 'portal', machine: 'm5' }), /only the cleanup, bench_hours, process_throttle and usage_history sources take one/);
   // A link in the data folder is not followed, to a file in or outside it.
   if (links) {
     await assert.rejects(readPortalLogs(d, { source: 'cleanup', machine: 'm5' }), /a link: refused/);
@@ -215,6 +215,47 @@ test('w1420: the journal of tailscaled is a source of its own (Funnel, control r
   ]);
   assert.ok(!out.includes('a1b2c3d4e5f6'), 'a login link reached the answer');
   assert.ok(LOG_SOURCES.tailscaled, 'tailscaled is listed');
+});
+
+test('w9538: migrate_h4 reads fff-migrate-h4.service journal with secrets redacted', async (t) => {
+  const secret = 'ghp_' + 'a'.repeat(36);
+  const lines = [
+    '2026-12-17T07:36:23+0000 fff fff-migrate-h4[101]: off-VM backup failed (tar=1 tee=0 ssh=0)',
+    `2026-12-17T07:21:35+0000 fff fff-migrate-h4[101]: leaked ${secret}`,
+  ];
+  let asked: Parameters<JournalReader>[0] | undefined;
+  const d = deps(tmpData(t), async (q) => {
+    asked = q;
+    return { lines };
+  });
+  const out = await readPortalLogs(d, { source: 'migrate_h4' });
+  assert.deepEqual(asked?.units, ['fff-migrate-h4.service']);
+  assert.match(out, /migrate_h4 \(fff-migrate-h4\.service\)/);
+  assert.match(out, /off-VM backup failed/);
+  assert.ok(!out.includes(secret), 'secret leaked into migrate_h4 journal output');
+  assert.ok(LOG_SOURCES.migrate_h4, 'migrate_h4 is listed');
+});
+
+test('w11542: cell_oom asks for the kernel lines and shows only the cells\' kills', async (t) => {
+  const at = '2026-12-25T22:45:01+00:00 fff kernel: ';
+  const cg = '/system.slice/system-fff\\x2dcell.slice/fff-cell@final-factory.service';
+  const lines = [
+    `${at}node invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0`,
+    `${at}oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=x,mems_allowed=0,oom_memcg=${cg},task_memcg=${cg},task=node,pid=812,uid=990`,
+    `${at}Memory cgroup out of memory: Killed process 812 (node) total-vm:2400000kB, anon-rss:1500000kB, file-rss:0kB, shmem-rss:0kB, UID:990 pgtables:9000kB oom_score_adj:0`,
+    `${at}Drop: IN=eth0 SRC=203.0.113.9`,
+  ];
+  let asked: Parameters<JournalReader>[0] | undefined;
+  const d = deps(tmpData(t), async (q) => {
+    asked = q;
+    return { lines: [...lines].reverse() };
+  });
+  const out = await readPortalLogs(d, { source: 'cell_oom', grep: 'final-factory' });
+  assert.equal(asked?.kernel, true);
+  assert.deepEqual(asked?.units, []);
+  assert.match(out, /2026-12-25T22:45:01Z cell final-factory: the kernel killed node \(pid 812, uid 990\): anon-rss 1500000 kB/);
+  assert.match(out, /limit hit: .*fff-cell@final-factory\.service/);
+  assert.ok(!out.includes('203.0.113.9'), 'another kernel line reached the answer');
 });
 
 test('w920: a page stops at its size cap, a window that holds more says so, and a journal that cannot be read says why', async (t) => {

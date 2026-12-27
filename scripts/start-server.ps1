@@ -24,6 +24,6 @@ if ($sup.State -eq 'ours') {
   "restarting server under supervisor pid $($sup.Id)"
 } else {
   Stop-AppServer $srv 30
-  Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'supervise.ps1')
+  Start-Process conhost.exe -ArgumentList '--headless', 'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'supervise.ps1')`""
   'started supervisor'
 }

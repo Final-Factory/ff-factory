@@ -31,12 +31,13 @@
  * (its uid, no no_new_privs, its own unit's cgroup). The daemon speaks the same lines there. There is no own child: an
  * unprivileged daemon cannot mark a file system, so without the unit the read log is off and says so, hourly.
  */
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
+import { startPiped, type PipedChild } from '../server/pipedChild.ts';
+import { execFileOffThread } from '../server/spawnThread.ts';
 import { csHelper } from './csHelper.ts';
 import { sessionTokensDir } from './ghApp.ts';
 import { LINUX_READ_LOG_SOCKET, LINUX_READ_LOG_UNIT, MAC_READ_LOG_DIR, MAC_READ_LOG_LABEL, MAC_READ_LOG_PLIST, MAC_READ_LOG_SOCKET, MAIN_DAEMON_SERVICE, READ_LOG_PROTOCOL, READ_LOG_SESSION, READ_LOG_TASK, readLogInstance, type ReadLogInstance } from './readLogNames.ts';
@@ -386,7 +387,7 @@ export interface ReadLogDeps {
   /** The helper's exe; csHelper by default. */
   helper?: () => string | undefined;
   /** Starts the helper; node's spawn by default. */
-  start?: (exe: string, args: string[]) => ChildProcess;
+  start?: (exe: string, args: string[]) => PipedChild;
   /** Tests only: FFREADLOG_TRACE for the helper (its decisions, and opens by unfollowed pids of paths containing this). The
    *  daemon never sets it, and the helper is started without the variable whatever the daemon's own environment holds. */
   trace?: string;
@@ -473,6 +474,13 @@ export class ReadLog {
   private lines = 0;
   private unflagged = 0;
   private bytes = 0;
+  /** Whether `bytes` is the day file's size yet: it is read on the write chain, after a new day (w9764). */
+  private bytesKnown = false;
+  /**
+   * w9764: the lines are written in order on this chain with fs.promises, never on the event loop: on BEAST's F: Dev Drive one
+   * synchronous append held the daemon's event loop 108.6 s (daemon.log stall profile, 2026-12-18).
+   */
+  private writes: Promise<void> = Promise.resolve();
   /** By `<pid>:<startedAt>`, as the helper names a read's host. */
   private readonly sessions = new Map<string, { session: string; sandbox?: string; seen: number }>();
   private readonly now: () => Date;
@@ -515,7 +523,7 @@ export class ReadLog {
       this.prune();
       const exe = (this.d.helper ?? (() => csHelper(this.d.appDir, path.join(import.meta.dirname, 'winReadLog.cs'), 'ffreadlog', 'read log: the helper', this.d.log)))();
       if (this.d.mode === 'off' || !this.d.root) {
-        if (exe) spawnSync(exe, [this.ownSession(), 'stop'], { windowsHide: true, timeout: 30_000, stdio: 'ignore' });
+        if (exe) execFileOffThread(exe, [this.ownSession(), 'stop'], { windowsHide: true, timeout: 30_000 }, () => {});
         return;
       }
       // the elevated helper first (w6599): only it may enable the kernel providers for an unelevated daemon
@@ -671,7 +679,7 @@ export class ReadLog {
     if (this.trying) return;
     this.trying = true;
     const name = this.d.session ?? READ_LOG_SESSION;
-    let child: ChildProcess;
+    let child: PipedChild;
     try {
       child = this.spawnHelper(exe, ['--client', name]);
     } catch (e) {
@@ -725,8 +733,8 @@ export class ReadLog {
     });
   }
 
-  private spawnHelper(exe: string, args: string[]): ChildProcess {
-    return (this.d.start ?? ((e, a) => spawn(e, a, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env: helperEnv(process.env, this.d.trace) })))(exe, args);
+  private spawnHelper(exe: string, args: string[]): PipedChild {
+    return (this.d.start ?? ((e, a) => startPiped(e, a, helperEnv(process.env, this.d.trace))))(exe, args);
   }
 
   /** The daemon's own child: what an elevated daemon (UAC off) can run, and an unelevated one is refused (w6989). */
@@ -860,11 +868,8 @@ export class ReadLog {
       this.flagged.clear();
       this.lines = 0;
       this.unflagged = 0;
-      try {
-        this.bytes = fs.statSync(this.file(t)).size;
-      } catch {
-        this.bytes = 0;
-      }
+      this.bytes = 0;
+      this.bytesKnown = false;
     }
   }
 
@@ -899,14 +904,34 @@ export class ReadLog {
   }
 
   private append(t: Date, entry: string): void {
-    if (this.bytes >= READ_LOG_MAX_BYTES) return;
-    try {
-      fs.mkdirSync(path.dirname(this.file(t)), { recursive: true });
-      fs.appendFileSync(this.file(t), `${entry}\n`);
-      this.bytes += entry.length + 1;
-    } catch {
-      // a full disk or a locked file: the line is lost, the daemon goes on
-    }
+    const file = this.file(t);
+    this.writes = this.writes.then(async () => {
+      if (!this.bytesKnown) {
+        this.bytesKnown = true;
+        try {
+          this.bytes = (await fs.promises.stat(file)).size;
+        } catch {
+          this.bytes = 0;
+        }
+      }
+      if (this.bytes >= READ_LOG_MAX_BYTES) return;
+      try {
+        // the logs folder only, never the app folder above it: a line still on the chain after the folder was removed
+        // (a test's clean-up) must not make it again
+        await fs.promises.mkdir(path.dirname(file)).catch((e: NodeJS.ErrnoException) => {
+          if (e.code !== 'EEXIST') throw e;
+        });
+        await fs.promises.appendFile(file, `${entry}\n`);
+        this.bytes += entry.length + 1;
+      } catch {
+        // a full disk or a locked file: the line is lost, the daemon goes on
+      }
+    });
+  }
+
+  /** The lines appended so far, written (tests; w9764). */
+  flushed(): Promise<void> {
+    return this.writes;
   }
 
   /** w7351: the reads past the helper's minute cap, counted by folder, go to the file (not to daemon.log: the stat line says how many). */

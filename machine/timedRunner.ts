@@ -23,6 +23,7 @@ import { fpsCapLine, legArgs, legFpsCap, legOrder, legTimeoutS, perfSummaryOf, r
 import { fetchAttachment } from './attachments.ts';
 import { benchLockDir, pidAlive } from './benchLock.ts';
 import { bootedAtMs, bootFor, lockDeadSinceBoot, oursFor, rawBootMs } from './pids.ts';
+import { overlapLines, readOverlap } from './benchOverlap.ts';
 import { benchQueueDir, queueTickets, type TicketState } from './benchQueue.ts';
 import { sendChunks } from './review.ts';
 import { PLAYER_EXE } from './timedRunPack.ts';
@@ -45,8 +46,21 @@ export function releaseLeases(leases: string[], slots: string[], daemonWrites?: 
   }
 }
 
+/**
+ * Where a daemon keeps its timed runs' pieces, laid-out builds and results (w11576). Two daemons can share one worker root, and
+ * each lays its builds out as b0 and b1 and keeps only its own newest runs: in one folder either would write over the build the
+ * other is playing, and trim its results. So a project's daemon has a folder of its own; the computer's main one keeps
+ * `<root>/timing`, whose clean-up (server/installLeftovers.ts, smallLeavings.ts) never looks into the projects' folders.
+ */
+export function timingDirOf(cfg: { root: string; sharedRoot?: boolean; project?: string }): string {
+  const own = path.join(cfg.root, 'timing');
+  return cfg.sharedRoot ? path.join(own, 'projects', (cfg.project ?? 'shared').replace(/[^\w-]/g, '_')) : own;
+}
+
 export interface TimedRunnerDeps {
   root: string;
+  /** This daemon's own timing folder (timingDirOf); default `<root>/timing`, the computer's main daemon's. */
+  timingDir?: string;
   portalUrl: string;
   token: string;
   send: (m: TimedRunReport) => void;
@@ -399,22 +413,35 @@ export async function cpuLoad(ms: number): Promise<number> {
 // ------------------------------------------------------------------ the ticket
 
 /** A live ticket of someone else's in the queue (a bench_queue.py holder), or undefined. */
-export function foreignTicket(root: string, alive: (pid: number) => boolean = pidAlive, boot = bootFor(alive)): string | undefined {
-  const t = queueTickets(benchLockDir(root), alive, boot).find((x) => x.pid !== process.pid);
+export function foreignTicket(root: string, alive: (pid: number) => boolean = pidAlive, boot = bootFor(alive), before?: string): string | undefined {
+  const t = queueTickets(benchLockDir(root), alive, boot).find((x) => x.pid !== process.pid && (!before || x.ticket < before));
   return t ? `${t.ticket} ${t.mode} "${t.what}"` : undefined;
 }
 
-/** Take the exclusive ticket in the queue's format, held by this daemon process; returns its name. */
-export function takeTicket(root: string, info: { what: string; session: string; requests: string[]; maxMin: number }, now = Date.now()): string {
+/** Take the exclusive ticket in the queue's format, held by this daemon process; its name, or undefined when someone else came first (w11584). */
+export function takeTicket(root: string, info: { what: string; session: string; requests: string[]; maxMin: number }, now = Date.now()): string | undefined {
   const lock = benchLockDir(root);
   const qdir = benchQueueDir(lock);
   fs.mkdirSync(qdir, { recursive: true });
-  const last = fs.readdirSync(qdir).filter((n) => /^t\d{8}$/.test(n)).map((n) => Number(n.slice(1))).reduce((a, b) => Math.max(a, b), 0);
-  const name = `t${String(last + 1).padStart(8, '0')}`;
+  let last = fs.readdirSync(qdir).filter((n) => /^t\d{8}$/.test(n)).map((n) => Number(n.slice(1))).reduce((a, b) => Math.max(a, b), 0);
+  let name = '';
+  // w11584: a number is one holder's: another daemon on this root, or bench_queue.py, may take the same one at once
+  for (; !name; last++) {
+    const next = `t${String(last + 1).padStart(8, '0')}`;
+    try {
+      fs.mkdirSync(path.join(qdir, next));
+      name = next;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
+  }
   const dir = path.join(qdir, name);
-  fs.mkdirSync(dir, { recursive: true });
   const at = new Date(now).toISOString();
   fs.writeFileSync(path.join(dir, 'info.json'), JSON.stringify({ pid: process.pid, owner_pid: process.pid, mode: 'exclusive', what: info.what, session: info.session, requests: info.requests, host: os.hostname(), created: at, max_min: info.maxMin, reason: 'timing', timed_run: true }));
+  if (foreignTicket(root, undefined, undefined, name)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return undefined;
+  }
   fs.writeFileSync(path.join(dir, 'granted'), JSON.stringify({ at, ts: Math.floor(now / 1000) }));
   fs.mkdirSync(lock, { recursive: true });
   fs.writeFileSync(path.join(lock, 'owner'), `${info.what} [${name}]\n`);
@@ -639,6 +666,7 @@ export class TimedRunner {
   private stop?: { id: string; why: string };
   private readonly wakers = new Set<() => void>();
   private child?: ChildProcess;
+  private halted = false;
   /** w5564: this machine's player fence, probed at the first leg. */
   private fenceMemo?: PlayerFence;
   private ownFence(): PlayerFence {
@@ -656,7 +684,8 @@ export class TimedRunner {
    */
   private trail: string[] = [];
   private waitingOn?: { state: string; line: string; since: number };
-  private partial?: { runDir: string; legs: LegSummary[]; contention: string[]; buildOf: Map<string, number> };
+  /** `beside` (w11514): what ran beside each turn, or that nothing did (machine/benchOverlap.ts). */
+  private partial?: { runDir: string; legs: LegSummary[]; contention: string[]; buildOf: Map<string, number>; beside: string[] };
 
   constructor(d: TimedRunnerDeps) {
     this.d = d;
@@ -682,6 +711,16 @@ export class TimedRunner {
     void killTree(this.child);
     for (const w of [...this.wakers]) w();
     return true;
+  }
+
+  /**
+   * w10523: the daemon stops. A leg's exclusive ticket and its run end with the daemon (the next daemon starts the run anew),
+   * so its player does too: on macOS and Linux it played on, and the queue could grant another ticket beside it. The run
+   * says nothing more: its end would read as a failed run.
+   */
+  daemonStops() {
+    this.halted = true;
+    void killTree(this.child);
   }
 
   private checkStop(id: string) {
@@ -786,12 +825,14 @@ export class TimedRunner {
       if (why) throw new Error(`refused: ${why}`);
     }
     const root = this.d.root;
-    const cache = path.join(root, 'timing', 'cache');
-    const runDir = path.join(root, 'timing', 'runs', o.id);
+    const main = path.join(root, 'timing');
+    const timing = this.d.timingDir ?? main;
+    const cache = path.join(timing, 'cache');
+    const runDir = path.join(timing, 'runs', o.id);
     fs.mkdirSync(cache, { recursive: true });
     fs.mkdirSync(runDir, { recursive: true });
     // w3662: what the run has so far, kept for its logs whatever the outcome
-    const part = { runDir, legs: [] as LegSummary[], contention: [] as string[], buildOf: new Map<string, number>() };
+    const part = { runDir, legs: [] as LegSummary[], contention: [] as string[], buildOf: new Map<string, number>(), beside: [] as string[] };
     this.partial = part;
     const { legs, contention } = part;
     // 1. The pieces this machine lacks (a piece is checked against its SHA-256 as it arrives).
@@ -824,16 +865,18 @@ export class TimedRunner {
         i = builds.size;
         if (i >= TIMED_SLOTS.length) throw new Error(`more than ${TIMED_SLOTS.length} different builds; a timed run times at most ${TIMED_SLOTS.length} (one build may carry several names with their own args)`);
         builds.set(key, i);
-        const dir = worker ? path.join(root, 'timing', 'builds', `b${i}`) : path.join(root, 'players', TIMED_SLOTS[i], 'player');
+        // w11576: a project's daemon with no sandbox of its own plays from its own folder: slot1's player slots are the main daemon's.
+        const beside = !!worker || timing !== main;
+        const dir = beside ? path.join(timing, 'builds', `b${i}`) : path.join(root, 'players', TIMED_SLOTS[i], 'player');
         buildDirs.push(dir);
-        const end = worker ? undefined : this.d.daemonWrites?.([path.dirname(dir)]);
+        const end = beside ? undefined : this.d.daemonWrites?.([path.dirname(dir)]);
         let how: Awaited<ReturnType<typeof layOut>>;
         try {
           how = await layOut(v, dir, cache);
         } finally {
           end?.();
         }
-        this.status(o.id, 'fetching', `${v.name}: ${how === 'kept' ? 'already' : 'laid out'} in ${worker ? `timing/builds/b${i}` : TIMED_SLOTS[i]}`);
+        this.status(o.id, 'fetching', `${v.name}: ${how === 'kept' ? 'already' : 'laid out'} in ${beside ? path.relative(root, dir).replaceAll('\\', '/') : TIMED_SLOTS[i]}`);
       }
       buildOf.set(v.name, i);
     }
@@ -866,11 +909,11 @@ export class TimedRunner {
           try {
             for (let waited = 0; ; waited++) {
               const why = this.d.personBusy() ?? (foreignTicket(root) ? `another ticket is in this machine's bench queue (${foreignTicket(root)})` : undefined);
-              if (!why) break;
-              if (waited % 20 === 0) this.status(o.id, 'waiting', `turn ${turn}: waiting: ${why}`);
+              if (!why) ticket = takeTicket(root, { what: `timed run ${o.id}: ${o.what}`, session: o.session, requests: o.requests, maxMin: 30 });
+              if (ticket) break;
+              if (waited % 20 === 0) this.status(o.id, 'waiting', `turn ${turn}: waiting: ${why ?? "another ticket came first in this machine's bench queue"}`);
               await this.nap(o.id, poll);
             }
-            ticket = takeTicket(root, { what: `timed run ${o.id}: ${o.what}`, session: o.session, requests: o.requests, maxMin: 30 });
             this.status(o.id, 'running', `turn ${turn}: holds the exclusive bench ticket ${ticket}: ${order.length - next} legs left`);
             // 5. The legs.
             const start = Date.now();
@@ -897,7 +940,10 @@ export class TimedRunner {
               ran++;
             }
           } finally {
-            if (ticket) releaseTicket(root, ticket);
+            if (ticket) {
+              this.noteBeside(root, ticket, turn);
+              releaseTicket(root, ticket);
+            }
           }
           if (next < order.length) this.status(o.id, 'waiting', `turn ${turn} gave its ticket back after ${next} of ${order.length} legs (a turn is at most 30 minutes, w1832); queued again for the rest`);
         }
@@ -915,7 +961,7 @@ export class TimedRunner {
       await this.sendLogs(o.id, { type: 'timed_run_done', id: o.id, ok, ...(ok ? {} : { error: 'no leg produced numbers (see each leg\'s note)' }), summary: packed.summary, legs, result: packed.result }, packed.tar);
     } finally {
       trimCache(cache, this.d.cacheMaxBytes ?? 8 * 1024 ** 3, new Set(want.keys()));
-      trimRuns(path.join(root, 'timing', 'runs'), 10);
+      trimRuns(path.join(timing, 'runs'), 10);
     }
   }
 
@@ -924,12 +970,13 @@ export class TimedRunner {
    * outcome and, when it failed, why), packed into <id>.tar.gz beside it.
    */
   private async pack(o: TimedRunOrder, part: NonNullable<TimedRunner['partial']>, outcome: 'done' | 'failed', error?: string) {
-    const { runDir, legs, contention, buildOf } = part;
-    const summary = summaryTable(legs);
-    fs.writeFileSync(path.join(runDir, 'summary.tsv'), summary + '\n');
+    const { runDir, legs, contention, buildOf, beside } = part;
+    const table = summaryTable(legs);
+    fs.writeFileSync(path.join(runDir, 'summary.tsv'), table + '\n');
+    const summary = [table, ...beside].join('\n');
     fs.writeFileSync(path.join(runDir, 'contention.txt'), contention.join('\n') + '\n');
     fs.writeFileSync(path.join(runDir, 'log.txt'), this.trail.join('\n') + '\n');
-    fs.writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({ id: o.id, what: o.what, requests: o.requests, outcome, ...(error ? { error } : {}), settings: o.settings, variants: o.variants.map((v) => ({ name: v.name, args: v.args, build: buildOf.get(v.name), files: v.files.length, bytes: v.files.reduce((s, f) => s + f.size, 0) })), machine: os.hostname(), cpus: os.cpus().length, cpu: os.cpus()[0]?.model, memGB: Math.round(os.totalmem() / 1024 ** 3), legs }, null, 2));
+    fs.writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({ id: o.id, what: o.what, requests: o.requests, outcome, ...(error ? { error } : {}), beside, settings: o.settings, variants: o.variants.map((v) => ({ name: v.name, args: v.args, build: buildOf.get(v.name), files: v.files.length, bytes: v.files.reduce((s, f) => s + f.size, 0) })), machine: os.hostname(), cpus: os.cpus().length, cpu: os.cpus()[0]?.model, memGB: Math.round(os.totalmem() / 1024 ** 3), legs }, null, 2));
     const files: { name: string; file: string }[] = [];
     const walk = (rel: string) => {
       for (const e of fs.readdirSync(path.join(runDir, rel), { withFileTypes: true })) {
@@ -1016,6 +1063,7 @@ export class TimedRunner {
         if (!t.ticket) throw new Error(`no bench queue ticket here: ${t.why ?? 'unknown'}`);
         const ticket = t.ticket;
         let pair: BorrowedPair | undefined;
+        let granted: string | undefined;
         try {
           const again = kept && ticket.keptPlace !== undefined ? `, at the place its ticket ${kept.ticket} held before this daemon restarted (w4624)` : kept ? ` (its place before this daemon restarted could not be kept: ${t.why ?? 'the queue script here is older'})` : '';
           this.status(o.id, 'waiting', `turn ${turn}: queued for this computer's exclusive bench ticket (${order.length - next} legs left)${again}`);
@@ -1033,6 +1081,7 @@ export class TimedRunner {
             this.status(o.id, 'waiting', `turn ${turn}: ${line}`.slice(0, 280));
           }));
           if (s.kind !== 'granted') throw new Error(`the bench queue did not grant the ticket: ${s.line}`);
+          granted = s.ticket;
           clearQueuePlace(x.runDir);
           // The turn's quiet machine (BenchTurn) asks the other players to quit; their leases end with them.
           // A pair whose player folder cannot be replaced (a player still runs from it, which Windows refuses) is given
@@ -1097,6 +1146,9 @@ export class TimedRunner {
           try {
             releaseLeases(pair?.leases ?? [], pair?.slots ?? [], this.d.daemonWrites);
           } finally {
+            const s = ticket.state();
+            const name = s.kind === 'granted' ? s.ticket : granted;
+            if (name) this.noteBeside(this.d.root, name, turn);
             ticket.release();
           }
         }
@@ -1105,6 +1157,14 @@ export class TimedRunner {
     } finally {
       owner.end();
       clearQueuePlace(x.runDir);
+    }
+  }
+
+  /** w11514: read before the ticket goes back, since its folder goes with it. */
+  private noteBeside(root: string, ticket: string, turn: number) {
+    for (const line of overlapLines(readOverlap(root, ticket), Date.now())) {
+      this.partial?.beside.push(`turn ${turn} (${ticket}): ${line}`);
+      this.partial?.contention.push(`${new Date().toISOString()} turn ${turn} (${ticket}): ${line}`);
     }
   }
 
@@ -1162,7 +1222,7 @@ export class TimedRunner {
     const csv = [`"time","cpuPct","memPct"`];
     let running = true;
     const sampler = (async () => {
-      while (running) {
+      while (running && !this.halted) {
         const c = await cpuLoad(this.d.pollMs ? 10 : 2000);
         csv.push(`"${new Date().toISOString()}",${c.toFixed(1)},${mem()}`);
       }
@@ -1170,7 +1230,9 @@ export class TimedRunner {
     const child = (this.d.spawnPlayer ?? ((e, a, cwd) => spawn(e, a, { cwd, env, stdio: 'ignore', windowsHide: false })))(launch.cmd, launch.args, path.dirname(exe));
     this.child = child;
     const bound = legTimeoutS(o.settings) * 1000;
+    if (this.halted) void killTree(child);
     const code = await legExit(child, bound);
+    if (this.halted) await new Promise<never>(() => undefined);
     this.child = undefined;
     running = false;
     await sampler;

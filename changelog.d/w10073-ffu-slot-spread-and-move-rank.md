@@ -1,0 +1,1 @@
+- Spread FFU builds across computers with free FFU build slots via `ffuLoadOf`, and rank `ffuMovePass` targets by `placement.prefer` (skipping held computers) and lowest load instead of offering overflow machines like `lothlaptop` first (w10073).

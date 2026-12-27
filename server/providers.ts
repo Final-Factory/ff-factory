@@ -4,6 +4,7 @@
 // slots (capacity), its conversations, and the reports ffintake files (intake). Phase 1 is read-only:
 // nothing here can send FFBox work. Wire format: server/providerProtocol.ts; for the connector's author:
 // docs/ffbox-connector-contract.md.
+import { providerAtHome, type ProviderHome } from './cellProvider.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import type http from 'node:http';
@@ -51,7 +52,7 @@ import { devRequestsHealth } from '../shared/devRequestsHealth.ts';
 import { checkObject, readJsonDurable, SnapshotFile, stringifyPrettyPieces } from './durable.ts';
 import { dryRun } from './dryRun.ts';
 import { emptyDevState, type DevLink, type DevRequests, type DevState } from './devRequests.ts';
-import { ffboxTokenHash } from './configMigration.ts';
+import { ffboxTokenHash, ffboxTokenProblem } from './configMigration.ts';
 
 const PING_MS = 20_000;
 const DEAD_MS = 45_000;
@@ -269,7 +270,7 @@ interface PendingTransfer {
 }
 
 /** Answers never kept for the "last known" fallback: a page of logs or reports, or one report, would answer another question, and an earlier post's link would pass for this one's. */
-const NOT_KEPT = new Set(['logs', 'reports', 'report', 'thread_files', 'thread_file', 'bug_threads', 'thread_messages', 'post_message', 'close_thread', 'open_threads', 'open_thread_posts', 'set_config', 'run_file', 'symbols', 'symbol_file', 'diagnosis_files', 'diagnosis_file', 'symbols_put', 'symbols_ingest', 'history']);
+const NOT_KEPT = new Set(['logs', 'reports', 'report', 'thread_files', 'thread_file', 'archived_thread_files', 'archived_thread_file', 'bug_threads', 'thread_messages', 'post_message', 'close_thread', 'open_threads', 'open_thread_posts', 'archived_threads', 'archived_thread_messages', 'set_config', 'run_file', 'symbols', 'symbol_file', 'diagnosis_files', 'diagnosis_file', 'symbols_put', 'symbols_ingest', 'history']);
 
 /** FFBox's conversation id (docs/ffbox-connector-contract.md, `conversation`). */
 export const CONVERSATION_ID = /^[A-Za-z0-9._:-]{1,80}$/;
@@ -521,6 +522,33 @@ const cleanText = (s: string, max: number) =>
     .trim()
     .slice(0, max);
 
+/** How long a refused connection counts against its address, and how many addresses the record holds (w8916). */
+const FAILURE_WINDOW_MS = 15 * 60_000;
+const MAX_FAILURE_ADDRESSES = 2000;
+/** The failures one address keeps: the lockout reads only whether there are more than 10. */
+const MAX_FAILURES_KEPT = 12;
+
+/**
+ * w8916 (security audit): one more refused connection from `ip`, and how many it has in the window. The record stays
+ * small whoever knocks: an address keeps its newest few failures, an address with none in the window is dropped, and
+ * past `maxAddresses` the addresses that failed longest ago go first.
+ */
+export function noteProviderFailure(failures: Map<string, number[]>, ip: string, now: number, maxAddresses = MAX_FAILURE_ADDRESSES): number {
+  const recent = (failures.get(ip) ?? []).filter((t) => now - t < FAILURE_WINDOW_MS);
+  recent.push(now);
+  // Re-inserted, so the map's order is oldest failure first.
+  failures.delete(ip);
+  failures.set(ip, recent.slice(-MAX_FAILURES_KEPT));
+  if (failures.size > maxAddresses) {
+    for (const [k, v] of failures) if (now - (v.at(-1) ?? 0) >= FAILURE_WINDOW_MS) failures.delete(k);
+    for (const k of failures.keys()) {
+      if (failures.size <= maxAddresses) break;
+      failures.delete(k);
+    }
+  }
+  return recent.length;
+}
+
 export class ProviderManager {
   readonly id = 'ffbox';
   readonly name = 'FFBox';
@@ -537,6 +565,8 @@ export class ProviderManager {
   private readonly snap: SnapshotFile;
   private readonly timer: NodeJS.Timeout;
   private statusDetail?: string;
+  /** The newest refused connection while none is up (w11558): in memory, gone with the next hello. */
+  private refused?: { at: string; why: string };
   /** Tests move the clock, shorten the hello wait and tighten the rate limit. */
   now = () => Date.now();
   /** When the heartbeat last ran (w1377: a late beat judges no link). */
@@ -644,13 +674,17 @@ export class ProviderManager {
 
   /** The summary the sidebar, the page header and system_status read. */
   summary(): Provider {
+    if (this.home) return providerAtHome(this.id, this.name, this.home);
     const now = this.now();
+    const tokenProblem = ffboxTokenProblem(this.cfg);
     const active = this.data.conversations.filter((c) => c.state === 'running' || c.state === 'queued').length;
     return {
       id: this.id,
       name: this.name,
       enabled: this.enabled,
-      tokenSet: !!ffboxTokenHash(this.cfg),
+      tokenSet: !tokenProblem,
+      ...(tokenProblem ? { tokenProblem } : {}),
+      ...(this.refused && !this.online ? { refused: this.refused } : {}),
       online: this.online,
       connectedSince: this.link?.hello ? new Date(this.link.since).toISOString() : undefined,
       lastSeen: this.data.lastSeen,
@@ -701,14 +735,40 @@ export class ProviderManager {
     this.emitTimer.unref();
   }
 
+  /** The main portal after the split: whose portal FFBox is linked to, and what that says of it (server/cellProvider.ts). */
+  home?: ProviderHome;
+  private homeSent?: string;
+
+  /** Whether `user` may see FFBox here: linked to a project's portal, only people with a grant to that project. */
+  visibleTo(user: string | undefined): boolean {
+    return !this.home || user === undefined || this.home.sees(user);
+  }
+
+  /** The project's portal was asked again: tell the pages when what it says of FFBox moved. */
+  homePolled() {
+    if (!this.home) return;
+    const provider = this.summary();
+    const key = JSON.stringify(provider);
+    if (key === this.homeSent) return;
+    this.homeSent = key;
+    emit({ type: 'provider', provider });
+  }
+
   /** For system_status: one line, or none when the provider is off and has never been set up. */
   statusLine(): string | undefined {
     const p = this.summary();
+    if (p.home) {
+      const portal = `${p.home.name}'s portal`;
+      if (p.home.state === 'unknown') return `FFBox: not known: it is linked to ${portal}, which does not say (no answer, or an older release)`;
+      const seen = p.lastSeen ? `last seen ${p.lastSeen}` : 'never connected';
+      if (p.home.state === 'offline') return `FFBox: offline in ${portal} (${!p.enabled ? 'switched off there' : !p.tokenSet ? 'no connector token there' : seen})`;
+      return [`FFBox: online, in ${portal} (${seen})`, ...(p.capacity ? [`${p.capacity.state}; queue ${p.capacity.queue}`] : []), `${p.counts.active} conversation(s) running or queued`, metricsLine(p.metrics, this.now())].join(' · ');
+    }
     if (!p.enabled) return p.tokenSet ? 'FFBox: switched off (providers.ffbox.enabled)' : undefined;
-    if (!p.tokenSet) return 'FFBox: enabled, but no connector token is set (node server/providerToken.ts)';
+    if (!p.tokenSet) return `FFBox: enabled, but ${p.tokenProblem}, so every connection is refused (a new token: node server/providerToken.ts)`;
     if (!p.online) {
       const close = p.statusDetail ?? (p.lastClose ? `last close ${p.lastClose.code}${p.lastClose.reason ? `: ${p.lastClose.reason}` : ''} (${p.lastClose.at})` : undefined);
-      return [`FFBox: connector offline${p.lastSeen ? ` (last seen ${p.lastSeen})` : ' (never connected)'}`, ...(close ? [close] : []), ...(p.metrics ? [metricsLine(p.metrics, this.now())] : []), ...(this.updaterLine() ? [this.updaterLine()!] : [])].join(' · ');
+      return [`FFBox: connector offline${p.lastSeen ? ` (last seen ${p.lastSeen})` : ' (never connected)'}`, ...(p.refused ? [`last refused ${p.refused.at}: ${p.refused.why}`] : []), ...(close ? [close] : []), ...(p.metrics ? [metricsLine(p.metrics, this.now())] : []), ...(this.updaterLine() ? [this.updaterLine()!] : [])].join(' · ');
     }
     const c = p.capacity;
     const models = (k: ProviderClass) => (k.models?.length ? k.models.map((m) => `${m.requester}: ${m.model} ${m.tier}`).join(', ') : `${k.model}, ${k.tier}`);
@@ -764,7 +824,6 @@ export class ProviderManager {
   /** Take over an HTTP upgrade to /provider. False when refused (the socket is already answered). */
   upgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer, ip: string): boolean {
     const now = this.now();
-    const recent = (this.failures.get(ip) ?? []).filter((t) => now - t < 15 * 60_000);
     // end(), not destroy(): a reset right after the write can reach the connector before the status does, and
     // the status is what its backoff reads (401/403/429, docs/ffbox-connector-contract.md).
     const refuse = (status: string) => {
@@ -777,10 +836,10 @@ export class ProviderManager {
     // The token first (w5528, w5452 finding 20): a valid token gets in whatever the address's lockout, or anyone sending
     // bad requests from FFBox's address would keep the real connector out. The lockout only blocks bad tokens.
     if (!this.authenticate(req.headers.authorization)) {
-      recent.push(now);
-      this.failures.set(ip, recent);
-      if (recent.length > 10) return refuse('429 Too Many Requests');
-      console.warn(`provider ${this.id}: refused a connection from ${ip} (bad or missing token)`);
+      if (noteProviderFailure(this.failures, ip, now) > 10) return refuse('429 Too Many Requests');
+      const why = ffboxTokenProblem(this.cfg) ?? 'bad or missing token';
+      this.refused = { at: new Date(now).toISOString(), why };
+      console.warn(`provider ${this.id}: refused a connection from ${ip} (${why})`);
       return refuse('401 Unauthorized');
     }
     // A good token while switched off: said plainly, so the connector backs off rather than retrying at once.
@@ -982,6 +1041,7 @@ export class ProviderManager {
     const now = this.now();
     clearTimeout(link.helloTimer);
     link.hello = true;
+    this.refused = undefined;
     link.version = h.connector.version;
     link.commit = h.connector.commit;
     this.data.connector = { version: h.connector.version, commit: h.connector.commit, ...(h.protocol !== undefined ? { protocol: h.protocol } : {}) };

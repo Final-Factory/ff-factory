@@ -39,7 +39,7 @@ export function occupancyOf(raw: unknown): ProjectOccupancy[] | undefined {
   const out: ProjectOccupancy[] = [];
   for (const r of raw.slice(0, MAX_PROJECTS)) {
     if (!isObj(r) || typeof r.project !== 'string' || !PROJECT_ID.test(r.project)) continue;
-    out.push({ project: r.project, workers: count(r.workers), cap: count(r.cap), reserve: count(r.reserve), running: r.running === true });
+    out.push({ project: r.project, workers: count(r.workers), cap: count(r.cap), reserve: count(r.reserve), running: r.running === true, ...(count(r.kept) ? { kept: count(r.kept) } : {}) });
   }
   return out;
 }
@@ -75,6 +75,16 @@ export class Occupancy {
   workersOn(id: string, now: number): number {
     return this.listOn(id, now).reduce((n, p) => n + p.workers, 0);
   }
+
+  /** w11648: and the places kept free there for those projects: what a computer's agent limit counts as taken. */
+  takenOn(id: string, now: number): number {
+    return this.workersOn(id, now) + this.keptOn(id, now);
+  }
+
+  /** w11648: those kept places alone: nothing runs in them, so they are no load. */
+  keptOn(id: string, now: number): number {
+    return this.listOn(id, now).reduce((n, p) => n + (p.kept ?? 0), 0);
+  }
 }
 
 /**
@@ -102,7 +112,7 @@ export function othersText(others: readonly OtherProjectCount[]): string {
 export function agentOthersLine(list: readonly ProjectOccupancy[]): string | undefined {
   const n = list.reduce((s, p) => s + p.workers, 0);
   if (!n) return undefined;
-  return `  other projects (w8913, counts only): ${n} agent${n === 1 ? '' : 's'} of other projects mid-turn here; they count against this machine's agent cap, and its parent daemon refuses a start past it`;
+  return `  other projects (w8913, counts only): ${n} agent${n === 1 ? '' : 's'} of other projects mid-turn here; they count against this machine's agent limit, and its parent daemon refuses a start past it`;
 }
 
 // ---------------------------------------------------------------- the hub's census for a cell (PUT /internal/census)

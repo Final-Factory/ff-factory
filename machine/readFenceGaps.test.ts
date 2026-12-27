@@ -10,12 +10,13 @@ import path from 'node:path';
 import { DAEMON_READ_ALLOW, FENCE_FILE_WRITERS, FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { generationPath, readJsonDurable, writeFileDurable, writeJsonDurable } from '../server/durable.ts';
 import { appendCleanupLog } from '../server/cleanup.ts';
+import { lowRunner } from '../server/lowRunTest.ts';
 import { removePrivileges } from '../server/winPrivileges.fixtures.ts';
 import { seatbeltProfile, type WorkerFence } from '../server/workerFence.ts';
 import { readLockArgs } from './writeLock.ts';
 import { ensureReadBackDirs, readFenceProbeTargets } from './readFence.ts';
 import { NO_READ_UP, READ_BACK, noReadUpTargets, relabelInside, relabelScript, type LabelTarget } from './lowIntegrity.ts';
-import { buildMirror, mirrorPath, precheckPlan, probeReadFenceWin, realVerdict, windowsReadVerdict } from './readFenceWin.ts';
+import { buildMirror, mirrorPath, precheckPlan, probeReadFenceWin, realVerdict, revertLabels, windowsReadVerdict } from './readFenceWin.ts';
 import { personFile } from './personPlay.ts';
 import { DAEMON_NODE_FOLDER, daemonNodeExe, shimNode } from '../server/agentNode.ts';
 import { AGENT_PYTHON_FOLDER, DAEMON_PYTHON_FOLDER } from '../server/daemonPythonPin.ts';
@@ -233,6 +234,39 @@ test('w5957 N7: on probes the real paths and, on a lockout, takes the labels off
   assert.deepEqual([crashed.blocks, crashed.reverted], [true, true], 'a probe that could not run counts as a lockout in on');
 });
 
+test('w10942: a lockout revert leaves the secrets folders and login files labelled, its own and another install\'s, and says which', async () => {
+  const own: LabelTarget[] = [
+    { path: 'F:\\ff-child\\daemon', sddl: NO_READ_UP.dir },
+    { path: 'F:\\ff-child\\root.json', sddl: NO_READ_UP.file },
+    { path: 'F:\\ff-child\\daemon\\logs', sddl: READ_BACK.dir },
+  ];
+  const others: LabelTarget[] = [
+    { path: 'F:\\ff-child\\secrets', sddl: NO_READ_UP.dir },
+    { path: 'F:\\w\\secrets', sddl: NO_READ_UP.dir },
+    { path: 'F:\\w\\Secrets\\machine-token', sddl: NO_READ_UP.file },
+    { path: 'C:\\Users\\u\\.claude\\.credentials.json', sddl: NO_READ_UP.file },
+  ];
+  const keep = ['F:\\ff-child\\secrets', 'F:/w/secrets/', 'C:\\Users\\u\\.claude\\.credentials.json'];
+  assert.deepEqual(revertLabels([...own, ...others], keep), { open: own, kept: others.map((x) => x.path) });
+  assert.deepEqual(revertLabels(own, []), { open: own, kept: [] }, 'nothing to keep: every label comes off, as before');
+  // A folder whose name only starts the same is not inside the kept one.
+  const sibling = { path: 'F:\\w\\secrets-old', sddl: NO_READ_UP.dir };
+  assert.deepEqual(revertLabels([sibling], keep).kept, []);
+  // A kept folder that holds a given-back target could lock a worker out: it is opened like the rest.
+  const backInside = [others[1], { path: 'F:\\w\\secrets\\read-me', sddl: READ_BACK.dir }];
+  assert.deepEqual(revertLabels(backInside, keep), { open: backInside, kept: [] });
+
+  const lines: string[] = [];
+  let opened: readonly LabelTarget[] | undefined;
+  const t = { closed: ['F:\\ff-child\\secrets', 'F:\\w\\secrets'], open: ['F:\\ff-child\\daemon\\logs'] };
+  const base = { mode: 'on' as const, labels: [...own, ...others], t, mirrorDir: 'E:\\m', skip: () => false, setLabels: async () => assert.fail('on never labels a mirror'), run: fakeRun(() => true, []), log: (l: string) => void lines.push(l) };
+  // No Low node copy: the probe cannot run, which counts as a lockout (what a child daemon without its Low copies meets).
+  const w = await probeReadFenceWin({ ...base, keepClosed: keep, openLabels: async (l) => ((opened = l), true) });
+  assert.deepEqual([w.blocks, w.reverted, opened], [true, true, own]);
+  assert.match(lines.at(-1)!, /labels are off again and Low workers read as in warn \(the secrets paths aside\)/);
+  assert.ok(lines.some((l) => /4 secrets path\(s\) keep their No-Read-Up label/.test(l) && l.includes('F:\\w\\secrets')), lines.join('\n'));
+});
+
 test('w5968: relabelInside walks only the closed folders off the system drive, skips read-backs, and fails on any path it could not set', async () => {
   const t: LabelTarget[] = [
     { path: 'D:\\w\\daemon', sddl: NO_READ_UP.dir },
@@ -244,7 +278,7 @@ test('w5968: relabelInside walks only the closed folders off the system drive, s
   const sys = (p: string) => p.startsWith('C:');
   // The script: the walk's arguments in PowerShell, and no `$` in the C# (it sits in an expanding here-string).
   const s = relabelScript(['D:\\w\\daemon'], ['D:\\w\\daemon\\logs'], t.map((x) => x.path), true);
-  assert.ok(s.endsWith("[FfWalk]::Run([string[]]@('D:\\w\\daemon'), [string[]]@('D:\\w\\daemon\\logs'), [string[]]@('D:\\w\\daemon', 'C:\\anchor\\secrets', 'D:\\w\\root.json', 'D:\\w\\daemon\\logs', 'D:\\w\\daemon\\sandboxes.json'), $true, '', '')"), s.slice(-300));
+  assert.ok(s.endsWith("[FfWalk]::Run([string[]]@('D:\\w\\daemon'), [string[]]@('D:\\w\\daemon\\logs'), [string[]]@('D:\\w\\daemon', 'C:\\anchor\\secrets', 'D:\\w\\root.json', 'D:\\w\\daemon\\logs', 'D:\\w\\daemon\\sandboxes.json'), $true, '', '', [string[]]@())"), s.slice(-300));
   const cs = s.slice(s.indexOf('@"') + 2, s.indexOf('"@'));
   assert.ok(!cs.includes('$') && !cs.includes('`'), 'nothing in the C# that PowerShell would expand');
   assert.ok(!/^"@/m.test(cs.slice(1)), 'nothing that ends the here-string early');
@@ -255,8 +289,13 @@ test('w5968: relabelInside walks only the closed folders off the system drive, s
   assert.ok(script.includes("Run([string[]]@('D:\\w\\daemon'), [string[]]@('D:\\w\\daemon\\logs'),"), 'roots: the closed folders off the system drive; skipped: the read-back folders');
   assert.match(said.at(-1)!, /No-Read-Up added to 1 explicitly labelled path\(s\) inside the closed folders \(9 looked at\)/);
   assert.equal(await relabelInside(t, 'open', fake('err 5 D:\\w\\daemon\\y.json\r\ndone 9 0 1\r\n'), (l) => void said.push(l), { systemDrive: sys }), false);
-  assert.ok(script.endsWith("$false, '', '')"), 'open never takes a stop file (w6120)');
+  assert.ok(script.endsWith("$false, '', '', [string[]]@())"), 'open never takes a stop file (w6120)');
   assert.ok(said.some((l) => l.includes('err 5 D:\\w\\daemon\\y.json')));
+  // w11615: each path that was below Medium is named with where it came from; the allowed ones reach the walk.
+  const was = 'was (ML;;NW;;;LW) owner=S-1-5-18 made=a written=b D:\\w\\daemon\\z.json';
+  assert.equal(await relabelInside(t, 'close', fake(`${was}\r\nset D:\\w\\daemon\\z.json\r\ndone 9 1 0\r\n`), (l) => void said.push(l), { systemDrive: sys, low: ['D:\\w\\daemon\\box'] }), true);
+  assert.ok(said.some((l) => l.endsWith(was)), said.join('\n'));
+  assert.ok(script.endsWith("[string[]]@('D:\\w\\daemon\\box'))"), script.slice(-200));
   // No answer from PowerShell: not done.
   assert.equal(await relabelInside(t, 'close', fake(''), (l) => void said.push(l), { systemDrive: sys }), false);
   // Nothing closed off the system drive: nothing to walk.
@@ -310,8 +349,16 @@ test('w5957 N7 (Windows): a Low child is refused a No-Read-Up folder and reads a
     const held = (priv.stdout ?? '').split(/\r?\n/).filter((l) => /^Se(Backup|Restore)Privilege\b/.test(l.trim())).map((l) => l.trim().replace(/\s+/g, ' '));
     assert.deepEqual(held, [], `the Low child still holds: ${held.join('; ')}`);
     // What the mirror's labels are once set, for the failure message (icacls names each path's mandatory label).
+    // w11615: a mirror file once carried an explicit Low label nobody was found to set, so one that is Low before the
+    // labels are set is said with every process running then.
     const w = await probeReadFenceWin({ ...deps, mode: 'warn', setLabels: async (l: readonly LabelTarget[]) => {
+      const built = spawnSync('icacls', [deps.mirrorDir, '/T', '/C'], { encoding: 'utf8', windowsHide: true }).stdout ?? '';
+      if (/Low Mandatory Level/i.test(built)) {
+        const running = spawnSync('powershell.exe', ['-NoProfile', '-Command', 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) <$($_.ParentProcessId) $($_.CommandLine)" }'], { encoding: 'utf8', windowsHide: true, timeout: 60_000 }).stdout ?? '';
+        tc.diagnostic(`w11615: Low before any label was set:\n${built}\nrunning:\n${running.split(/\r?\n/).map((x) => x.slice(0, 300)).join('\n')}`);
+      }
       const ok = await deps.setLabels(l);
+      for (const x of lines.filter((y) => y.includes(': was '))) tc.diagnostic(`w11615: ${x}`);
       const seen = spawnSync('icacls', [deps.mirrorDir, '/T', '/C'], { encoding: 'utf8', windowsHide: true });
       lines.push(`icacls of the mirror after setLabels: ${(seen.stdout ?? '').split(/\r?\n/).filter((x) => /Mandatory|^\S/.test(x)).join(' || ')}`);
       return ok;
@@ -341,6 +388,59 @@ test('w5957 N7 (Windows): a Low child is refused a No-Read-Up folder and reads a
     // (and an antivirus scan of a new .exe) can hold its image a moment after the child exits, so its delete is pending
     // and the folder's rmdir answers EPERM (CI run 47288847221 at 48d5c8cc, w6898's on 2026-11-29). rmSync's own retry
     // waits for that handle to close.
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+test('w11615 (Windows): a file with a Low label of its own inside a closed folder is closed too, and named; an allowed one stays Low', { skip: process.platform !== 'win32' ? 'not Windows' : lowSelf() ? 'this process is Low (a fenced worker): a Medium label cannot be set from Low' : false }, async () => {
+  const d = tmp('lowfile');
+  try {
+    const app = path.join(d, 'app');
+    const file = (...p: string[]) => path.join(app, ...p);
+    for (const p of ['sub', 'box', 'logs']) fs.mkdirSync(file(p), { recursive: true });
+    const closed = [file('daemon.json'), file('sub', 'moved.json')];
+    const open = [file('box', 'mail.json'), file('logs', 'a.log')];
+    const icacls = (...a: string[]) => {
+      const r = spawnSync('icacls', a, { encoding: 'utf8', windowsHide: true });
+      assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+      return r.stdout.split(/\r?\n/).find((l) => /Mandatory Label/i.test(l)) ?? '';
+    };
+    for (const f of [...closed, ...open]) {
+      fs.writeFileSync(f, 'planted');
+      icacls(f, '/setintegritylevel', 'low');
+    }
+    const exec = async (cmd: string, args: string[], o?: { timeoutMs?: number }) => {
+      const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: o?.timeoutMs ?? 120_000, windowsHide: true });
+      return { code: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+    };
+    const { labelNoReadUp } = await import('./lowIntegrity.ts');
+    const t: LabelTarget[] = [{ path: app, sddl: NO_READ_UP.dir }, { path: file('logs'), sddl: READ_BACK.dir }];
+    const said: string[] = [];
+    const say = (l: string) => void said.push(l);
+    const o = { systemDrive: () => false, low: [file('box')] };
+    const low = lowRunner(path.join(d, 'bin'));
+    // Not `type`: it lists the file's folder first, which is closed; a redirect opens the file by its path, as node does.
+    let out = '';
+    const reads = (f: string) => {
+      const r = low(`findstr planted < "${f}"`);
+      assert.equal(r.launch, undefined, `the Low launcher ran: ${r.launch}`);
+      return (out = r.out).includes('planted');
+    };
+    assert.ok(await labelNoReadUp(t, exec, say, o), said.join('\n'));
+    assert.ok(reads(closed[0]), `the folder label alone leaves a Low file readable: what the walk is for (${out})`);
+    assert.ok(await relabelInside(t, 'close', exec, say, o), said.join('\n'));
+    for (const f of closed) {
+      assert.match(icacls(f), /Medium Mandatory Level:.*\bNR\b/, f);
+      assert.ok(!reads(f), `a Low process reads ${f}`);
+      assert.ok(said.some((l) => /: was \(ML;;NW;;;LW\) owner=S-1-\S+ made=\d{4}-\S+ written=\d{4}-\S+ /.test(l) && l.endsWith(f)), said.join('\n'));
+    }
+    for (const f of open) {
+      assert.match(icacls(f), /Low Mandatory Level/, f);
+      assert.ok(reads(f), `a Low process no longer reads ${f}`);
+    }
+    assert.ok(await relabelInside(t, 'open', exec, say, o), said.join('\n'));
+    assert.match(icacls(closed[0]), /Medium Mandatory Level:(?!.*\bNR\b)/, 'opened, and not writable by Low');
+  } finally {
     fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

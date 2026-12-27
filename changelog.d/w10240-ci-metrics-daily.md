@@ -1,0 +1,1 @@
+- **w10240**: Added the daily CI metrics regression check (`server/ciMetricsDaily.ts`) with active-metric snapshotting, de-duplicated capped fix-request filing, and documentation in `docs/ci-metrics.md` and `docs/test-history.md`.

@@ -51,7 +51,7 @@ while ($true) {
       Move-Item -Force $p "$p.prev"
     }
   }
-  $proc = Start-Process node -ArgumentList 'server/index.ts' -WorkingDirectory $AppRoot -WindowStyle Hidden -PassThru `
+  $proc = Start-Process node -ArgumentList 'server/index.ts' -WorkingDirectory $AppRoot -NoNewWindow -PassThru `
     -RedirectStandardOutput (Join-Path $DataDir 'server.out.log') -RedirectStandardError (Join-Path $DataDir 'server.err.log')
   $null = $proc.Handle   # cache the handle so ExitCode is readable after exit
   $proc.Id | Out-File (Join-Path $DataDir 'server.pid') -Encoding ascii

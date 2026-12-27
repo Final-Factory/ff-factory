@@ -64,6 +64,9 @@ export function parseEventLine(line: string): CliEvent | undefined {
   }
 }
 
+/** The most one poll reads. */
+const READ_BYTES = 4 * 1024 * 1024;
+
 /**
  * Follow a file that several processes append to. It polls (fs.watch is unreliable on network and Windows
  * folders), reads only complete lines, starts at the end the first time it sees a file (`fromStart` for tests),
@@ -105,14 +108,76 @@ export class FileTail {
     }
   }
 
+  private polling = false;
+
+  /** poll() for the daemon, its file calls off the event loop (w11127: one stat took 12.7 s on BEAST); one at a time. */
+  async pollLater(): Promise<void> {
+    if (this.polling) return;
+    this.polling = true;
+    try {
+      const size = await this.sizeLater();
+      this.restartIfCut(size);
+      if (size > this.offset) await this.readLater(this.file, size);
+      if (this.offset >= ROTATE_BYTES && !this.partial) await this.rotateLater();
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  private sizeLater(file = this.file): Promise<number> {
+    return fs.promises.stat(file).then((s) => s.size, () => 0);
+  }
+
+  private async readLater(file: string, end: number): Promise<void> {
+    let from: fs.promises.FileHandle | undefined;
+    try {
+      from = await fs.promises.open(file, 'r');
+      const buf = Buffer.alloc(Math.min(end - this.offset, READ_BYTES));
+      const { bytesRead } = await from.read(buf, 0, buf.length, this.offset);
+      this.take(buf.subarray(0, bytesRead));
+    } catch (e) {
+      this.unread(file, e);
+    } finally {
+      await from?.close().catch(() => undefined);
+    }
+  }
+
+  private async rotateLater(): Promise<void> {
+    const old = this.file + '.1';
+    try {
+      await fs.promises.rename(this.file, old);
+    } catch {
+      return;
+    }
+    // As in rotate().
+    await this.readLater(old, await this.sizeLater(old));
+    this.offset = 0;
+    this.partial = '';
+  }
+
+  private restartIfCut(size: number) {
+    if (size >= this.offset) return;
+    // Truncated or replaced: start over.
+    this.offset = 0;
+    this.partial = '';
+  }
+
+  private take(read: Buffer) {
+    this.offset += read.length;
+    const lines = (this.partial + read.toString('utf8')).split('\n');
+    this.partial = lines.pop() ?? '';
+    if (this.partial.length > MAX_LINE) this.partial = '';
+    for (const l of lines) if (l.trim()) this.onLine(l.replace(/\r$/, ''));
+  }
+
+  private unread(file: string, e: unknown) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') console.warn(`max events: could not read ${file}:`, (e as Error).message);
+  }
+
   /** Read what was appended since the last call. */
   poll() {
     const size = this.size();
-    if (size < this.offset) {
-      // Truncated or replaced: start over.
-      this.offset = 0;
-      this.partial = '';
-    }
+    this.restartIfCut(size);
     if (size > this.offset) this.read(this.file, size);
     if (this.offset >= ROTATE_BYTES && !this.partial) this.rotate();
   }
@@ -121,17 +186,10 @@ export class FileTail {
     let fd: number | undefined;
     try {
       fd = fs.openSync(file, 'r');
-      const len = Math.min(end - this.offset, 4 * 1024 * 1024);
-      const buf = Buffer.alloc(len);
-      const n = fs.readSync(fd, buf, 0, len, this.offset);
-      this.offset += n;
-      const text = this.partial + buf.subarray(0, n).toString('utf8');
-      const lines = text.split('\n');
-      this.partial = lines.pop() ?? '';
-      if (this.partial.length > MAX_LINE) this.partial = '';
-      for (const l of lines) if (l.trim()) this.onLine(l.replace(/\r$/, ''));
+      const buf = Buffer.alloc(Math.min(end - this.offset, READ_BYTES));
+      this.take(buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, this.offset)));
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') console.warn(`max events: could not read ${file}:`, (e as Error).message);
+      this.unread(file, e);
     } finally {
       if (fd !== undefined) fs.closeSync(fd);
     }

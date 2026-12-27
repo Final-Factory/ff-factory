@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Requester } from '../shared/types.ts';
-import { readJsonDurable, writeJsonDurable } from './durable.ts';
+import { readJsonDurable } from './durable.ts';
 import { readUpdateResult } from './restart.ts';
 import { runsState } from './blockerWatch.ts';
 import type { RunOptions, RunResult } from './proc.ts';
+import { saveJsonSoon } from './writeLane.ts';
 
 /**
  * The automatic portal deploy (w1634, lothsahn 2026-10-20: "Can we automatically deploy the portal on updates instead of
@@ -25,6 +26,12 @@ import type { RunOptions, RunResult } from './proc.ts';
  *   the last machine rollout done (`busy`). The drain of the deploy then waits for coordinator turns too (restart.ts,
  *   RestartRequest.auto). Workers on the machines are not touched by the portal's restart (machines.keepAgentsOnRestart).
  *
+ * **A restart in the middle of a deploy** (w11015): when the portal starts and its saved deploy did not land, and nothing
+ * of that update is still under way (`underway`), the deploy is recorded as `interrupted`, the left-over
+ * update.prepared.json goes, and main's newest commit is deployed after the short quiet window. On 2026-12-24 such a
+ * restart blocked every deploy: the 90-minute limit was waited out, and the left-over file read as "an update is built and
+ * waits for its restart" with no limit at all. After `maxInterrupted` in a row the commit counts as failed, with a warning.
+ *
  * One deploy at a time: after the request it waits for the outcome (the new code verified, or update.result.json's
  * failure), records it in data/auto-deploy.json (portal_logs source auto_deploy) and, once verified, tells each person
  * whose pull request went out, in one line to their own orchestrator. A commit whose deploy failed is not tried again;
@@ -38,12 +45,16 @@ export const AUTO_DEPLOY_LIMITS = {
   tickMs: 60_000,
   /** No new commit on main for this long: the batch is closed. */
   quietMinutes: 15,
+  /** w10807: shortened quiet window when a merged PR in the batch belongs to a high/urgent/frantic ledger request. */
+  urgentQuietMinutes: 2,
   /** The oldest commit the portal does not run has waited this long: deploy what main has now, even if merges go on. */
   maxWaitMinutes: 60,
   /** How long the deploy's drain waits for busy turns (fff-update hands it to the server's restart). */
   drainMinutes: 30,
   /** A deploy with no outcome after this long is recorded as failed (its commit is not tried again). */
   outcomeMs: 90 * 60_000,
+  /** w11015: deploys in a row cut off by a restart before the last one's commit counts as failed, with a warning. */
+  maxInterrupted: 3,
   history: 50,
 };
 
@@ -93,16 +104,25 @@ export interface AutoDeployDeps {
   dataDir: string;
   /** Config autoDeploy.enabled (default on), on the portal VM only, never in a dry run. */
   enabled: () => boolean;
-  settings?: () => { quietMinutes?: number; maxWaitMinutes?: number; drainMinutes?: number };
+  settings?: () => { quietMinutes?: number; urgentQuietMinutes?: number; maxWaitMinutes?: number; drainMinutes?: number };
   /** The commit this portal runs (version.ts appVersion: short). */
   running: () => string | undefined;
   github: AutoDeployGithub;
   /** What a deploy now would cut off, in words; empty when nothing. */
   busy: () => Promise<string[]> | string[];
+  /**
+   * w11015: what of an update is still going, in words (the updater, a drain, a hand-off file); empty when nothing. Asked
+   * only by a portal that started with a deploy pending or a built release left over. A throw counts as still going.
+   */
+  underway: () => Promise<string[]> | string[];
+  /** w11015: deploys keep being cut off by restarts: a warning a person sees. */
+  warn?: (text: string) => void;
   /** Ask for the deploy: data/update.wanted with this commit (restart.ts writeUpdateWanted). */
   request: (o: { ref: string; reason: string; drainMinutes: number }) => void;
   /** The people of the ledger requests a pull request of this app belongs to. */
   peopleOf: (pr: number) => Requester[];
+  /** w10807: whether any ledger request linked to this pull request is high/urgent/frantic priority (fast-lane quiet window). */
+  urgentOf?: (pr: number) => boolean;
   /** One line to a person's own orchestrator. */
   tell: (person: Requester, text: string) => void;
   /** w2140: the deploy is held on failed CI of the head (every pass while it holds; the receiver says it once). */
@@ -121,7 +141,7 @@ export interface DeployRecord {
   prs: BatchPr[];
   /** Why it went now: the batch closed, or the longest wait was reached. */
   why: string;
-  outcome?: 'deployed' | 'failed';
+  outcome?: 'deployed' | 'failed' | 'interrupted';
   outcomeAt?: string;
   /** The commit the portal runs after it (a deploy by hand in between can bring a newer one). */
   deployed?: string;
@@ -139,6 +159,10 @@ export interface AutoDeployState {
   requested?: DeployRecord;
   /** Commits whose deploy failed: not tried again (the next commit on main is). */
   failed: string[];
+  /** w11015: deploys cut off by a portal restart since the last one that landed. */
+  interrupted?: number;
+  /** w11015: the last deploy was cut off: its batch had closed already, so the next goes after the short quiet window. */
+  redo?: boolean;
   /** What it waits for now, in words (logged when it changes). */
   waiting?: string;
   /** w2140: held because CI failed on the head of main. */
@@ -171,7 +195,11 @@ export class AutoDeploy {
   private readonly file: string;
   state: AutoDeployState = { failed: [], history: [] };
   private running = false;
+  /** w11015: this process has not yet settled what the portal before it left: a pending deploy, or a built release. */
+  private fromLastRun = true;
   private timer?: NodeJS.Timeout;
+  /** Cached prsBetween(from, to) for the current undeployed (running, head) pair so urgent fast-lane checks don't re-hit GitHub every minute. */
+  private batchPrs?: { from: string; to: string; prs: BatchPr[] };
 
   constructor(d: AutoDeployDeps) {
     this.d = d;
@@ -203,11 +231,7 @@ export class AutoDeploy {
   }
 
   private save() {
-    try {
-      writeJsonDurable(this.file, this.state, { indent: 2, generations: 0 });
-    } catch (e) {
-      this.log(`could not save its state: ${(e as Error).message}`);
-    }
+    saveJsonSoon(this.file, this.state, { indent: 2, generations: 0 }, (e) => this.log(`could not save its state: ${e.message}`));
   }
 
   /** What it waits for, logged once per change. */
@@ -221,7 +245,23 @@ export class AutoDeploy {
   private settings() {
     const s = this.d.settings?.() ?? {};
     const num = (v: number | undefined, d: number) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d);
-    return { quiet: num(s.quietMinutes, this.lim.quietMinutes), maxWait: num(s.maxWaitMinutes, this.lim.maxWaitMinutes), drain: Math.min(60, num(s.drainMinutes, this.lim.drainMinutes)) };
+    return {
+      quiet: num(s.quietMinutes, this.lim.quietMinutes),
+      urgentQuiet: num(s.urgentQuietMinutes, this.lim.urgentQuietMinutes),
+      maxWait: num(s.maxWaitMinutes, this.lim.maxWaitMinutes),
+      drain: Math.min(60, num(s.drainMinutes, this.lim.drainMinutes)),
+    };
+  }
+
+  private async readBatchPrs(from: string, to: string): Promise<BatchPr[] | undefined> {
+    if (this.batchPrs && this.batchPrs.from === from && this.batchPrs.to === to) return this.batchPrs.prs;
+    try {
+      const prs = await this.d.github.prsBetween(from, to);
+      this.batchPrs = { from, to, prs };
+      return prs;
+    } catch {
+      return undefined;
+    }
   }
 
   /** One pass. Exported through the class for tests; the timer calls it every minute. */
@@ -242,8 +282,9 @@ export class AutoDeploy {
     // The outcome of a deploy asked for is recorded even while it is off: it was asked for while on.
     if (this.state.requested) {
       this.settle(running);
+      if (this.state.requested && this.fromLastRun) await this.recover(running);
       if (this.state.requested) return;
-    }
+    } else if (this.fromLastRun) await this.recover(running);
     if (!this.d.enabled()) return this.wait('off (config autoDeploy.enabled is false): deploys wait for a person');
     if (!running) return this.wait('the commit this portal runs is unknown');
     const head = (await this.d.github.head()).trim().toLowerCase();
@@ -251,8 +292,9 @@ export class AutoDeploy {
     const now = this.now();
     if (sameCommit(running, head)) {
       this.hold(undefined);
-      if (this.state.waitingSince || this.state.head?.sha !== head) {
+      if (this.state.waitingSince || this.state.redo || this.state.head?.sha !== head) {
         this.state.waitingSince = undefined;
+        this.state.redo = undefined;
         this.state.head = { sha: head, seenAt: new Date(now).toISOString() };
         this.save();
       }
@@ -264,12 +306,25 @@ export class AutoDeploy {
       this.save();
     }
     if (this.state.failed.some((f) => sameCommit(f, head))) return this.wait(`the deploy of ${short(head)} failed; the next commit on main is deployed`);
-    const { quiet, maxWait, drain } = this.settings();
+    const { quiet, urgentQuiet, maxWait, drain } = this.settings();
     const quietFor = now - Date.parse(this.state.head.seenAt);
     const waited = now - Date.parse(this.state.waitingSince ?? this.state.head.seenAt);
-    const batchClosed = quietFor >= quiet * 60_000;
+    let cachedPrs: BatchPr[] | undefined;
+    let urgentPrs: BatchPr[] = [];
+    if (this.d.urgentOf) {
+      cachedPrs = await this.readBatchPrs(running, head);
+      urgentPrs = (cachedPrs ?? []).filter((p) => this.d.urgentOf?.(p.number));
+    }
+    const effectiveQuiet = urgentPrs.length || this.state.redo ? Math.min(quiet, urgentQuiet) : quiet;
+    const batchClosed = quietFor >= effectiveQuiet * 60_000;
     const longest = waited >= maxWait * 60_000;
     if (!batchClosed && !longest) {
+      if (urgentPrs.length) {
+        return this.wait(
+          `batching (urgent fast-lane for ${urgentPrs.map((p) => `#${p.number}`).join(', ')}): main moved to ${short(head)} ${Math.floor(quietFor / 60_000)} min ago; it goes out after ${effectiveQuiet} min with no new merge`,
+        );
+      }
+      if (this.state.redo) return this.wait(`batching (a restart cut the last deploy off): main moved to ${short(head)} ${Math.floor(quietFor / 60_000)} min ago; it goes out after ${effectiveQuiet} min with no new merge`);
       return this.wait(`batching: main moved to ${short(head)} ${Math.floor(quietFor / 60_000)} min ago; it goes out after ${quiet} min with no new merge, or ${maxWait} min after the first commit the portal does not run`);
     }
     const ci = await this.d.github.ci(head);
@@ -277,12 +332,20 @@ export class AutoDeploy {
     if (ci.state !== 'green') return this.wait(`CI of ${short(head)}: ${ci.text}`);
     const busy = await this.d.busy();
     if (busy.length) return this.wait(`not now, it would cut off: ${busy.join('; ')}`);
-    const prs = await this.d.github.prsBetween(running, head).catch(() => [] as BatchPr[]);
-    const why = batchClosed ? `no new merge for ${Math.floor(quietFor / 60_000)} min` : `the first commit waited ${Math.floor(waited / 60_000)} min`;
+    const prs = cachedPrs ?? (await this.d.github.prsBetween(running, head).catch(() => [] as BatchPr[]));
+    const fastLane = urgentPrs.length > 0 && batchClosed && quietFor < quiet * 60_000;
+    const why = fastLane
+      ? `urgent fast-lane (${urgentPrs.map((p) => `#${p.number}`).join(', ')}): no new merge for ${Math.floor(quietFor / 60_000)} min`
+      : batchClosed
+        ? `no new merge for ${Math.floor(quietFor / 60_000)} min`
+        : `the first commit waited ${Math.floor(waited / 60_000)} min`;
     const reason = `auto-deploy${prs.length ? `: ${prs.map((p) => `#${p.number}`).join(', ')}` : ''}`;
     this.d.request({ ref: head, reason, drainMinutes: drain });
     this.state.requested = { sha: head, from: running, requestedAt: new Date(now).toISOString(), prs, why };
     this.state.waiting = undefined;
+    this.state.redo = undefined;
+    // Asked for by this process: its outcome is waited for as ever.
+    this.fromLastRun = false;
     this.save();
     this.log(`deploying ${head.slice(0, 12)} (from ${running}; ${why}; CI green: ${ci.text}; pull requests ${prs.map((p) => `#${p.number}`).join(', ') || 'none found'})`);
   }
@@ -331,14 +394,64 @@ export class AutoDeploy {
     }
   }
 
-  private finish(outcome: 'deployed' | 'failed', deployed: string | undefined, note: string | undefined) {
+  /**
+   * w11015: what a portal that just started does about the update the one before it was in the middle of. Still going, or
+   * not known: it waits (outcomeMs stays the backstop) and looks again at the next pass. Landed: the verification settles
+   * it. Neither: nothing will ever finish it, so the deploy ends as interrupted and the left-over release is let go.
+   */
+  private async recover(running: string | undefined) {
+    const r = this.state.requested;
+    const file = path.join(this.d.dataDir, 'update.prepared.json');
+    if (!running || (r && sameCommit(running, r.sha))) return;
+    // Off the event loop (w11167): a disk that hangs just after the start held the portal here.
+    if (!r && !(await fs.promises.access(file).then(() => true, () => false))) {
+      this.fromLastRun = false;
+      return;
+    }
+    let going: string[];
+    try {
+      going = await this.d.underway();
+    } catch (e) {
+      going = [`whether an update still runs could not be read (${clip((e as Error).message, 120)})`];
+    }
+    if (going.length) return this.wait(`an update from before the portal's start is still going: ${going.join('; ')}`);
+    // The updater may have written its result between the two looks.
+    if (r) this.settle(running);
+    this.fromLastRun = false;
+    // The portal's copy only; root's own record is replaced by the next build (fff-update record_prepared).
+    fs.rmSync(file, { force: true });
+    if (!r) return this.log(`a release built before the portal's start was never switched to and nothing is switching to it: update.prepared.json removed, so it holds up no deploy`);
+    if (!this.state.requested) return;
+    const n = (this.state.interrupted ?? 0) + 1;
+    this.state.interrupted = n;
+    const what = `the portal restarted in the middle of it, still on ${short(running)}, and no updater is running`;
+    if (n < this.lim.maxInterrupted) {
+      this.state.redo = true;
+      return this.finish('interrupted', undefined, `${what} (${n} in a row)`);
+    }
+    this.finish('failed', undefined, `${what}; ${n} deploys in a row were cut off so`);
+    const text = `Portal deploys keep being cut off: ${n} in a row ended with the portal restarted before the switch, the last one ${short(r.sha)}. The portal stays on ${short(running)}; ${short(r.sha)} is not tried again, the next commit on main is. Journal: portal_logs source journal around the restart.`;
+    this.log(`WARNING: ${text}`);
+    try {
+      this.d.warn?.(text);
+    } catch (e) {
+      this.log(`could not send the warning: ${(e as Error).message}`);
+    }
+  }
+
+  private finish(outcome: 'deployed' | 'failed' | 'interrupted', deployed: string | undefined, note: string | undefined) {
     const r: DeployRecord = { ...this.state.requested!, outcome, outcomeAt: new Date(this.now()).toISOString(), ...(deployed ? { deployed } : {}), ...(note ? { note } : {}) };
     this.state.requested = undefined;
-    if (outcome === 'failed') {
+    if (outcome === 'interrupted') {
+      this.log(`the deploy of ${r.sha.slice(0, 12)} did not land: ${note}; cleared, and main's newest commit is deployed next`);
+    } else if (outcome === 'failed') {
+      this.state.redo = undefined;
       this.state.failed = [r.sha, ...this.state.failed.filter((f) => f !== r.sha)].slice(0, 20);
       this.log(`the deploy of ${r.sha.slice(0, 12)} failed: ${note}; it is not tried again, the next commit on main is`);
     } else {
       this.state.waitingSince = undefined;
+      this.state.interrupted = undefined;
+      this.state.redo = undefined;
       r.told = this.tellPeople(r);
       this.log(`deployed ${(deployed ?? r.sha).slice(0, 12)} (asked for at ${r.requestedAt}, from ${r.from ?? '?'})${note ? `: ${note}` : ''}; told ${r.told.join(', ') || 'nobody (no ledger request names its pull requests)'}`);
     }

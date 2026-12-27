@@ -100,6 +100,6 @@ test('w1832: an urgent release warning says the release has no cap', () => {
 test('w1832: a machine that hosts a single worker is the one whose agent cap is 1', () => {
   const pool = (o: object) => ({ sandboxRoot: '/w', maxSandboxes: 1, maxAgentsPerSandbox: 1, ...o }) as Parameters<typeof agentCap>[0];
   assert.equal(agentCap(pool({})), 1);
-  assert.equal(agentCap(pool({ maxSandboxes: 3, maxAgentsPerSandbox: 3, maxSandboxAgents: 1 })), 1);
+  assert.equal(agentCap(pool({ maxSandboxes: 3, maxAgentsPerSandbox: 3, agentLimit: 1 })), 1);
   assert.equal(agentCap(pool({ maxSandboxes: 2 })), 2);
 });

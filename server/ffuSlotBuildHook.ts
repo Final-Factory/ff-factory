@@ -24,7 +24,7 @@ export const FFU_SLOT_BUILD_NOTE_EVERY_MS = 30 * 60_000;
 export const FFU_SLOT_BUILD_NOTE =
   'w5885: that cargo command built ffu outside an ffu slot, and you hold none. Build ffu only in a slot: ' +
   '`eval "$(ffu-slot take --branch <your branch>)"`. If none is free (exit 4), wait for one (`ffu-slot take --wait 9 --branch ' +
-  '<your branch>`, or a wake_me check-in, then take again); never build ffu in your temp folder or a clone of your own: their ' +
+  '<your branch>`, or blocked_on with ffu_slot: true, then take when resumed); never build ffu in your temp folder or a clone of your own: their ' +
   'targets filled LothDesktop on 2026-11-25. A light clone with no cargo build is fine. (Nothing was refused: config ffuSlotFence is "warn"; ff-factory docs/ffu-sandboxes.md.)';
 
 /**

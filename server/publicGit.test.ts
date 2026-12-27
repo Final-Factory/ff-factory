@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { clearVisibilityCache, gitIdentityEnv, githubSlug, repoIsPublic } from './publicGit.ts';
+import { NEUTRAL_GIT_IDENTITY, clearVisibilityCache, gitIdentityEnv, githubSlug, noreplyIdentity, repoIsPublic, workerGitIdentity } from './publicGit.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 
 test('public repos: gh first, then the anonymous API, cached', async () => {
@@ -69,4 +69,57 @@ test('git identity: a worker commits as the noreply identity in every clone, ove
   assert.equal(git(dir, 'log', '-1', '--format=%ae'), 'chosen@example.com');
   // Without an identity in the spec, nothing is added.
   assert.equal(gitIdentityEnv({ name: '', email: '' }, daemonEnv).GIT_CONFIG_COUNT, undefined);
+});
+
+test('w10192: workerGitIdentity uses per-person noreply identity or neutral fallback (never a shared personal email)', () => {
+  const pub = { repos: ['https://github.com/Final-Factory/ff-factory.git'], name: 'Final Factory', email: '481770+bryding@users.noreply.github.com' };
+  const noNet = () => [];
+  const loth = workerGitIdentity(pub, 'https://github.com/Final-Factory/FinalFactory.git', noreplyIdentity('Lothsahn', 10092359), noNet);
+  assert.equal(loth.name, 'Lothsahn');
+  assert.equal(loth.email, '10092359+Lothsahn@users.noreply.github.com');
+
+  const ben = workerGitIdentity(pub, 'https://github.com/Final-Factory/FinalFactory.git', noreplyIdentity('bryding', 481770), noNet);
+  assert.equal(ben.name, 'bryding');
+  assert.equal(ben.email, '481770+bryding@users.noreply.github.com');
+
+  // Unknown person: neutral fallback, never pub.email (which would silently credit Ben)
+  const unknown = workerGitIdentity(pub, 'https://github.com/Final-Factory/FinalFactory.git', undefined, noNet);
+  assert.equal(unknown.name, NEUTRAL_GIT_IDENTITY.name);
+  assert.equal(unknown.email, NEUTRAL_GIT_IDENTITY.email);
+});
+
+test('w10192: gitIdentityEnv preserves original author on cherry-pick and rebase while setting committer to worker identity', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pubgit-rebase-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const baseEnv = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(tmp, 'empty.gitconfig') };
+  const benEnv = { ...baseEnv, ...gitIdentityEnv(noreplyIdentity('bryding', 481770), baseEnv) };
+  const lothEnv = { ...baseEnv, ...gitIdentityEnv(noreplyIdentity('Lothsahn', 10092359), baseEnv) };
+  const git = (env: NodeJS.ProcessEnv, ...args: string[]) => execFileSync('git', ['-C', tmp, ...args], { encoding: 'utf8', env }).trim();
+
+  git(benEnv, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(tmp, 'a.txt'), 'base\n');
+  git(benEnv, 'add', 'a.txt');
+  git(benEnv, 'commit', '-q', '-m', 'base');
+
+  // Ben creates a commit on feature branch
+  git(benEnv, 'switch', '-q', '-c', 'feature');
+  fs.writeFileSync(path.join(tmp, 'b.txt'), 'from ben\n');
+  git(benEnv, 'add', 'b.txt');
+  git(benEnv, 'commit', '-q', '-m', 'ben commit');
+  const benSha = git(benEnv, 'rev-parse', 'HEAD');
+
+  // Advance main with a commit by Lothsahn
+  git(lothEnv, 'switch', '-q', 'main');
+  fs.writeFileSync(path.join(tmp, 'c.txt'), 'from loth\n');
+  git(lothEnv, 'add', 'c.txt');
+  git(lothEnv, 'commit', '-q', '-m', 'loth commit');
+
+  // Lothsahn cherry-picks Ben's commit: author stays Ben, committer is Lothsahn
+  git(lothEnv, 'cherry-pick', benSha);
+  assert.equal(git(lothEnv, 'log', '-1', '--format=%an <%ae> | %cn <%ce>'), 'bryding <481770+bryding@users.noreply.github.com> | Lothsahn <10092359+Lothsahn@users.noreply.github.com>');
+
+  // Lothsahn rebases feature onto main: rebased commit keeps Ben as author, Lothsahn as committer
+  git(lothEnv, 'switch', '-q', 'feature');
+  git(lothEnv, 'rebase', 'main~1');
+  assert.equal(git(lothEnv, 'log', '-1', '--format=%an <%ae> | %cn <%ce>'), 'bryding <481770+bryding@users.noreply.github.com> | Lothsahn <10092359+Lothsahn@users.noreply.github.com>');
 });

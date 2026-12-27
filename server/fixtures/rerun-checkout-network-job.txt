@@ -1,0 +1,143 @@
+﻿2026-12-25T12:25:37.9032555Z Current runner version: '2.338.2'
+2026-12-25T12:25:37.9057407Z ##[group]Runner Image Provisioner
+2026-12-25T12:25:37.9058131Z Hosted Compute Agent
+2026-12-25T12:25:37.9058559Z Version: 20261207.648
+2026-12-25T12:25:37.9059025Z Commit: 28fb6ac5947595b6550f32bd231881ac121b6eb5
+2026-12-25T12:25:37.9059574Z Build Date: 2026-12-07T12:11:09Z
+2026-12-25T12:25:37.9060078Z Worker ID: {4528c1a9-5a82-44d7-9c43-a6711e1de4f2}
+2026-12-25T12:25:37.9060604Z Region: westus2
+2026-12-25T12:25:37.9061006Z Cloud: Azure
+2026-12-25T12:25:37.9061418Z ##[endgroup]
+2026-12-25T12:25:37.9062482Z ##[group]Operating System
+2026-12-25T12:25:37.9062982Z Microsoft Windows Server 2025
+2026-12-25T12:25:37.9063477Z 10.0.26100
+2026-12-25T12:25:37.9063896Z Datacenter
+2026-12-25T12:25:37.9064269Z ##[endgroup]
+2026-12-25T12:25:37.9064686Z ##[group]Runner Image
+2026-12-25T12:25:37.9065125Z Image: windows-2025-vs2026
+2026-12-25T12:25:37.9065561Z Version: 20261213.340.1
+2026-12-25T12:25:37.9066869Z Included Software: https://github.com/actions/runner-images/blob/win25-vs2026/20261213.340/images/windows/Windows2025-VS2026-Readme.md
+2026-12-25T12:25:37.9068178Z Image Release: https://github.com/actions/runner-images/releases/tag/win25-vs2026%2F20261213.340
+2026-12-25T12:25:37.9068916Z ##[endgroup]
+2026-12-25T12:25:37.9069779Z ##[group]GITHUB_TOKEN Permissions
+2026-12-25T12:25:37.9071268Z Contents: read
+2026-12-25T12:25:37.9071713Z Metadata: read
+2026-12-25T12:25:37.9072132Z ##[endgroup]
+2026-12-25T12:25:37.9073932Z Secret source: Actions
+2026-12-25T12:25:37.9074637Z Cache mode: write
+2026-12-25T12:25:37.9075180Z Prepare workflow directory
+2026-12-25T12:25:37.9382835Z Prepare all required actions
+2026-12-25T12:25:37.9454078Z Getting action download info
+2026-12-25T12:25:38.3497215Z Download action repository 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' (SHA:3d3c42e5aac5ba805825da76410c181273ba90b1)
+2026-12-25T12:25:38.4502427Z Download action repository 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1' (SHA:949feb2413d6458794dcd2491c4babbbce0c15c1)
+2026-12-25T12:25:38.7011616Z Complete job name: Worker update (windows-latest)
+2026-12-25T12:25:38.8318183Z ##[group]Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+2026-12-25T12:25:38.8319505Z with:
+2026-12-25T12:25:38.8319854Z   fetch-depth: 0
+2026-12-25T12:25:38.8320226Z   repository: Final-Factory/ff-factory
+2026-12-25T12:25:38.8323881Z   token: ***
+2026-12-25T12:25:38.8324224Z   ssh-strict: true
+2026-12-25T12:25:38.8324564Z   ssh-user: git
+2026-12-25T12:25:38.8324908Z   persist-credentials: true
+2026-12-25T12:25:38.8325284Z   clean: true
+2026-12-25T12:25:38.8325622Z   sparse-checkout-cone-mode: true
+2026-12-25T12:25:38.8326036Z   fetch-tags: false
+2026-12-25T12:25:38.8326388Z   show-progress: true
+2026-12-25T12:25:38.8326745Z   lfs: false
+2026-12-25T12:25:38.8327058Z   submodules: false
+2026-12-25T12:25:38.8327399Z   set-safe-directory: true
+2026-12-25T12:25:38.8327784Z   allow-unsafe-pr-checkout: false
+2026-12-25T12:25:38.8328422Z ##[endgroup]
+2026-12-25T12:25:38.9746575Z Syncing repository: Final-Factory/ff-factory
+2026-12-25T12:25:38.9750246Z ##[group]Getting Git version info
+2026-12-25T12:25:39.0388455Z Working directory is 'D:\a\ff-factory\ff-factory'
+2026-12-25T12:25:39.0404801Z [command]"C:\Program Files\Git\bin\git.exe" version
+2026-12-25T12:25:39.4013821Z git version 2.56.1.windows.2
+2026-12-25T12:25:39.4065037Z ##[endgroup]
+2026-12-25T12:25:39.4080527Z Temporarily overriding HOME='D:\a\_temp\0fbe3900-f010-408e-b784-5083060c6e90' before making global git config changes
+2026-12-25T12:25:39.4082562Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-25T12:25:39.4089940Z [command]"C:\Program Files\Git\bin\git.exe" config --global --add safe.directory D:\a\ff-factory\ff-factory
+2026-12-25T12:25:39.4832406Z Deleting the contents of 'D:\a\ff-factory\ff-factory'
+2026-12-25T12:25:39.4837692Z ##[group]Determining repository object format
+2026-12-25T12:25:39.4839234Z ##[endgroup]
+2026-12-25T12:25:39.4842420Z ##[group]Initializing the repository
+2026-12-25T12:25:39.4847095Z [command]"C:\Program Files\Git\bin\git.exe" init D:\a\ff-factory\ff-factory
+2026-12-25T12:25:39.5604173Z Initialized empty Git repository in D:/a/ff-factory/ff-factory/.git/
+2026-12-25T12:25:39.5649391Z [command]"C:\Program Files\Git\bin\git.exe" remote add origin https://github.com/Final-Factory/ff-factory
+2026-12-25T12:25:39.6453279Z ##[endgroup]
+2026-12-25T12:25:39.6454566Z ##[group]Disabling automatic garbage collection
+2026-12-25T12:25:39.6461740Z [command]"C:\Program Files\Git\bin\git.exe" config --local gc.auto 0
+2026-12-25T12:25:39.6785964Z ##[endgroup]
+2026-12-25T12:25:39.6786861Z ##[group]Setting up auth
+2026-12-25T12:25:39.6787531Z Removing SSH command configuration
+2026-12-25T12:25:39.6794942Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp core\.sshCommand
+2026-12-25T12:25:39.7124459Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :\""
+2026-12-25T12:25:41.0191420Z Removing HTTP extra header
+2026-12-25T12:25:41.0199284Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-25T12:25:41.0510004Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :\""
+2026-12-25T12:25:41.5587401Z Removing includeIf entries pointing to credentials config files
+2026-12-25T12:25:41.5595761Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-25T12:25:41.5908785Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "git config --local --show-origin --name-only --get-regexp remote.origin.url"
+2026-12-25T12:25:42.0623468Z [command]"C:\Program Files\Git\bin\git.exe" config --file D:\a\_temp\git-credentials-f68dcc28-4afd-4c35-84e3-7d9f9228ac0b.config http.https://github.com/.extraheader "AUTHORIZATION: basic ***"
+2026-12-25T12:25:42.0952362Z [command]"C:\Program Files\Git\bin\git.exe" config --local includeIf.gitdir:D:/a/ff-factory/ff-factory/.git.path D:\a\_temp\git-credentials-f68dcc28-4afd-4c35-84e3-7d9f9228ac0b.config
+2026-12-25T12:25:42.1272960Z [command]"C:\Program Files\Git\bin\git.exe" config --local includeIf.gitdir:D:/a/ff-factory/ff-factory/.git/worktrees/*.path D:\a\_temp\git-credentials-f68dcc28-4afd-4c35-84e3-7d9f9228ac0b.config
+2026-12-25T12:25:42.1695487Z [command]"C:\Program Files\Git\bin\git.exe" config --local includeIf.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-f68dcc28-4afd-4c35-84e3-7d9f9228ac0b.config
+2026-12-25T12:25:42.2018780Z [command]"C:\Program Files\Git\bin\git.exe" config --local includeIf.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-f68dcc28-4afd-4c35-84e3-7d9f9228ac0b.config
+2026-12-25T12:25:42.2344706Z ##[endgroup]
+2026-12-25T12:25:42.2345222Z ##[group]Fetching the repository
+2026-12-25T12:25:42.2355964Z [command]"C:\Program Files\Git\bin\git.exe" -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules origin +refs/heads/*:refs/remotes/origin/* +refs/tags/*:refs/tags/* +75d28dd85de5ec31ec6e8079d991f5d6c6e41308:refs/remotes/pull/2735/merge
+2026-12-25T12:26:03.7568867Z ##[error]fatal: unable to access 'https://github.com/Final-Factory/ff-factory/': Failed to connect to github.com:443 after 21044 ms: Could not connect to server
+2026-12-25T12:26:03.7624834Z The process 'C:\Program Files\Git\bin\git.exe' failed with exit code 128
+2026-12-25T12:26:03.7625310Z Waiting 20 seconds before trying again
+2026-12-25T12:26:23.7640422Z [command]"C:\Program Files\Git\bin\git.exe" -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules origin +refs/heads/*:refs/remotes/origin/* +refs/tags/*:refs/tags/* +75d28dd85de5ec31ec6e8079d991f5d6c6e41308:refs/remotes/pull/2735/merge
+2026-12-25T12:26:44.8877312Z ##[error]fatal: unable to access 'https://github.com/Final-Factory/ff-factory/': Failed to connect to github.com:443 after 21071 ms: Could not connect to server
+2026-12-25T12:26:44.8940428Z The process 'C:\Program Files\Git\bin\git.exe' failed with exit code 128
+2026-12-25T12:26:44.8940935Z Waiting 14 seconds before trying again
+2026-12-25T12:26:58.9020643Z [command]"C:\Program Files\Git\bin\git.exe" -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules origin +refs/heads/*:refs/remotes/origin/* +refs/tags/*:refs/tags/* +75d28dd85de5ec31ec6e8079d991f5d6c6e41308:refs/remotes/pull/2735/merge
+2026-12-25T12:27:20.0101339Z ##[error]fatal: unable to access 'https://github.com/Final-Factory/ff-factory/': Failed to connect to github.com:443 after 21048 ms: Could not connect to server
+2026-12-25T12:27:20.0183705Z ##[error]The process 'C:\Program Files\Git\bin\git.exe' failed with exit code 128
+2026-12-25T12:27:20.0541743Z ##[group]Run cat "D:\a\_temp/w613-update/root/daemon/logs/daemon.log" 2>/dev/null | tail -n 80 || true
+2026-12-25T12:27:20.0542464Z [36;1mcat "D:\a\_temp/w613-update/root/daemon/logs/daemon.log" 2>/dev/null | tail -n 80 || true[0m
+2026-12-25T12:27:20.0559375Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+2026-12-25T12:27:20.0559718Z ##[endgroup]
+2026-12-25T12:27:20.2492603Z ##[group]Run for f in daemon.log daemon.err.log supervisor.log update-job.log; do echo "== $f"; tail -n 60 "D:\a\_temp/w1596-link/root/daemon/logs/$f" 2>/dev/null || true; done
+2026-12-25T12:27:20.2493582Z [36;1mfor f in daemon.log daemon.err.log supervisor.log update-job.log; do echo "== $f"; tail -n 60 "D:\a\_temp/w1596-link/root/daemon/logs/$f" 2>/dev/null || true; done[0m
+2026-12-25T12:27:20.2503726Z shell: C:\Program Files\Git\bin\bash.EXE --noprofile --norc -e -o pipefail {0}
+2026-12-25T12:27:20.2504045Z ##[endgroup]
+2026-12-25T12:27:20.2779105Z == daemon.log
+2026-12-25T12:27:20.2921936Z == daemon.err.log
+2026-12-25T12:27:20.3057426Z == supervisor.log
+2026-12-25T12:27:20.3206821Z == update-job.log
+2026-12-25T12:27:20.3568931Z Post job cleanup.
+2026-12-25T12:27:20.4896444Z [command]"C:\Program Files\Git\bin\git.exe" version
+2026-12-25T12:27:20.5158144Z git version 2.56.1.windows.2
+2026-12-25T12:27:20.5208940Z Temporarily overriding HOME='D:\a\_temp\14672137-baea-4f46-9d60-b70bb3a78a3b' before making global git config changes
+2026-12-25T12:27:20.5209916Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-25T12:27:20.5217248Z [command]"C:\Program Files\Git\bin\git.exe" config --global --add safe.directory D:\a\ff-factory\ff-factory
+2026-12-25T12:27:20.5498422Z Removing SSH command configuration
+2026-12-25T12:27:20.5507063Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp core\.sshCommand
+2026-12-25T12:27:20.5793236Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :\""
+2026-12-25T12:27:21.0450845Z Removing HTTP extra header
+2026-12-25T12:27:21.0459348Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-25T12:27:21.0743003Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :\""
+2026-12-25T12:27:21.5052255Z Removing includeIf entries pointing to credentials config files
+2026-12-25T12:27:21.5061923Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-25T12:27:21.5315513Z includeif.gitdir:D:/a/ff-factory/ff-factory/.git.path
+2026-12-25T12:27:21.5316127Z includeif.gitdir:D:/a/ff-factory/ff-factory/.git/worktrees/*.path
+2026-12-25T12:27:21.5317465Z includeif.gitdir:/github/workspace/.git.path
+2026-12-25T12:27:21.5317888Z includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-25T12:27:21.5351993Z [command]"C:\Program Files\Git\bin\git.exe" config --local --get-all includeif.gitdir:D:/a/ff-factory/ff-factory/.git.path
+2026-12-25T12:27:21.5612055Z D:\a\_temp\git-credentials-f68dcc28-4afd-4c35-84e3-7d9f9228ac0b.config
+2026-12-25T12:27:21.5644548Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset includeif.gitdir:D:/a/ff-factory/ff-factory/.git.path D\:\\a\\_temp\\git\-credentials\-f68dcc28\-4afd\-4c35\-84e3\-7d9f9228ac0b\.config
+2026-12-25T12:27:21.5965772Z [command]"C:\Program Files\Git\bin\git.exe" config --local --get-all includeif.gitdir:D:/a/ff-factory/ff-factory/.git/worktrees/*.path
+2026-12-25T12:27:21.6214059Z D:\a\_temp\git-credentials-f68dcc28-4afd-4c35-84e3-7d9f9228ac0b.config
+2026-12-25T12:27:21.6245504Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset includeif.gitdir:D:/a/ff-factory/ff-factory/.git/worktrees/*.path D\:\\a\\_temp\\git\-credentials\-f68dcc28\-4afd\-4c35\-84e3\-7d9f9228ac0b\.config
+2026-12-25T12:27:21.6520830Z [command]"C:\Program Files\Git\bin\git.exe" config --local --get-all includeif.gitdir:/github/workspace/.git.path
+2026-12-25T12:27:21.6764202Z /github/runner_temp/git-credentials-f68dcc28-4afd-4c35-84e3-7d9f9228ac0b.config
+2026-12-25T12:27:21.6792898Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset includeif.gitdir:/github/workspace/.git.path \/github\/runner_temp\/git\-credentials\-f68dcc28\-4afd\-4c35\-84e3\-7d9f9228ac0b\.config
+2026-12-25T12:27:21.7068324Z [command]"C:\Program Files\Git\bin\git.exe" config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-25T12:27:21.7315643Z /github/runner_temp/git-credentials-f68dcc28-4afd-4c35-84e3-7d9f9228ac0b.config
+2026-12-25T12:27:21.7348627Z [command]"C:\Program Files\Git\bin\git.exe" config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path \/github\/runner_temp\/git\-credentials\-f68dcc28\-4afd\-4c35\-84e3\-7d9f9228ac0b\.config
+2026-12-25T12:27:21.7638017Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "git config --local --show-origin --name-only --get-regexp remote.origin.url"
+2026-12-25T12:27:22.2314538Z Removing credentials config 'D:\a\_temp\git-credentials-f68dcc28-4afd-4c35-84e3-7d9f9228ac0b.config'
+2026-12-25T12:27:22.2475473Z Cleaning up orphan processes

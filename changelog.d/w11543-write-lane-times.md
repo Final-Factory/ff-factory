@@ -1,0 +1,1 @@
+- CI: the write lane's tests no longer wait out the portal's real 10 s limits (59 s a run, up to 117 s), and the unit-test shards are dealt by file times recorded again from three runs (w11543).

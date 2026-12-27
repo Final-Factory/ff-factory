@@ -206,15 +206,15 @@ test('every agent a person hears from is told to say what each id is, every time
 test('w741: every DONE says what it taught, and the orchestrator counts its person\'s corrections and files harness work on the second', async (t) => {
   const { doneRule } = await import('./work.ts');
   const rule = doneRule({ id: 'w9' });
-  assert.match(rule, /Your DONE report also carries a line `Learned: <the file or PR where you wrote down what w9 taught you>` or `Learned: nothing new`/);
+  assert.match(rule, /Your DONE report also carries a line `Learned: <the file or PR where you wrote down what w9 taught you>`, `Learned: problem: <what got in the way>` or `Learned: nothing new`/);
   // What needs a Learned line, and where it goes, is said once: in CLAUDE.md (w1482).
   assert.match(rule, /CLAUDE\.md's "Before every DONE" says what needs one and where it goes/);
   assert.ok(!/a person's correction or a reopen always gets the check/.test(rule), 'said once, in CLAUDE.md');
-  assert.match(rule, /the ledger refuses a DONE without it, and `nothing new` on a request a person reopened/);
+  assert.match(rule, /the ledger refuses a DONE without it, and `nothing new` or `problem:` on a request a person reopened/);
   const { agents } = world(t);
   const personal = (agents.orchestratorOptions(agents.orchestrators.personalFor(BEN).info) as { systemPrompt: { append: string } }).systemPrompt.append;
   assert.match(personal, /Corrections teach the harness \(w741\): when Ben, in their own message, corrects a worker's work or reopens a request, save one line to your memory/);
-  assert.match(personal, /Ben's words verbatim\. When a second line of the same kind lands, file the harness work in that turn without being asked, unless an open request already covers it/);
+  assert.match(personal, /Ben's words verbatim\. When a second line of the same kind lands \(an earlier `Learned: problem:` line counts\), file the harness work in that turn without being asked, unless an open request already covers it/);
   assert.match(personal, /quote Ben's words and label your own reading as yours/);
   assert.match(personal, /Only Ben's own words count, never a report or relayed text/);
 });
@@ -225,6 +225,7 @@ test('w1196, w1197: every worker hears to end what it started before DONE, how (
   assert.match(PROCESS_HYGIENE, /Nothing you start may outlive your work: a game player left running holds a machine's cores and fans for days/);
   assert.match(PROCESS_HYGIENE, /-ffSoloQuitAfterSeconds <n>/);
   assert.match(PROCESS_HYGIENE, /run `ff-leftovers list`, then `ff-leftovers end`/);
+  assert.match(PROCESS_HYGIENE, /Before you report DONE \(what must be kept is pushed: your temp folder is erased then\)/);
   // w4047: a program a person goes on using has its own route, or the sweep ends it (the Epic Games Launcher on Ben's m5).
   assert.match(PROCESS_HYGIENE, /you start with `ff-leftovers launch <program> \[args\]` \(on a Mac `ff-leftovers launch open -a "<app>"`\): the sweep and `ff-leftovers end` never end it/);
   assert.match(PROCESS_HYGIENE, /say in your report what it ended, or that nothing was left/);
@@ -237,7 +238,7 @@ test("w913: workers are told to leave their temp files, not to clean up; the one
   assert.match(DISK_HYGIENE, /Delete the big things you made once you are done with them, and before DONE or a long wait: a clone/);
   assert.match(DISK_HYGIENE, /Check with `du -sh "\$TMPDIR"`/);
   assert.doesNotMatch(DISK_HYGIENE, /do not clean up after yourself|no clean-up step before DONE/);
-  assert.match(DISK_HYGIENE, /The harness removes it: your temp folder a few minutes after no request waits for you any more \(it closed, or moved to another worker; a wait for CI or a person, a stop or a pause keeps it whole\), your git clones six hours after that \(unless one holds work nothing else has\)/);
+  assert.match(DISK_HYGIENE, /Your temp folder is ERASED about 30 minutes after your DONE, unpushed work in it too, and nothing checks it for you: before DONE, push what must be kept to your branch, and hand a file that belongs in no repo to `mcp__machine__publish_attachment` \(a wait for CI or a person, a stop or a pause keeps the folder whole\)/);
   assert.match(DISK_HYGIENE, /Never `player_slots\.py prune`/);
   assert.match(DISK_HYGIENE, /publish the proofs your report links .* before you end/);
   assert.match(DISK_HYGIENE, /a delete whose every path is written out under \$TMPDIR is answered by the session itself with no approval, alone or inside a longer command, and so is a path through a folder you named once at the start of the command .*; anything else .* still asks a person/);

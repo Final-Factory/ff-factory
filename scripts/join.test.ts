@@ -390,10 +390,14 @@ test('join.sh: a dry run changes nothing; the join hands install.sh a 0600 crede
 
 test("join.sh (w57, w58): install.sh clones the portal's own repo; a project with no Unity hears nothing of Unity editors", { skip: isWin && 'bash bootstrap: Mac and Linux' }, async (t) => {
   for (const project of [LENS, FF]) {
-    const portal = await testPortal({ project });
+    // w11633: the vault token reaches install.sh in its environment only, as install.ps1's does.
+    const fakeToken = `github_pat_${'FAKE'.repeat(5)}${String(Date.now()).slice(-6)}`;
+    const portal = await testPortal({ project, githubToken: fakeToken });
     t.after(portal.close);
     const tmp = tmpDir('ffjoin-shproj-');
     const f = fakes(tmp, 'sh');
+    const seen = path.join(tmp, 'gh-token-seen');
+    fs.writeFileSync(f.installer, `printf '%s' "\${FF_INSTALL_GH_TOKEN:-}" > '${seen}'\n${fs.readFileSync(f.installer, 'utf8').replace(/^#!.*\n/, '')}`);
     const { code } = portal.codes.create({ machineId: 'testpc', tailnetName: 'testpc', limits: { maxUnity: project.unity ? 2 : 0 }, by: 'Ben' });
     const script = path.join(tmp, 'join.sh');
     fs.writeFileSync(script, await (await fetch(`${portal.base}/join/unix.sh`)).text());
@@ -401,6 +405,9 @@ test("join.sh (w57, w58): install.sh clones the portal's own repo; a project wit
     assert.equal(r.code, 0, r.out);
     const args: string[] = JSON.parse(fs.readFileSync(f.record, 'utf8')).args;
     assert.equal(args[args.indexOf('--repo-url') + 1], project.repoUrl, `${project.name}: install.sh clones the portal's repo`);
+    assert.equal(fs.readFileSync(seen, 'utf8'), fakeToken, 'the installer has the token in its environment');
+    assert.ok(!r.out.includes(fakeToken) && !args.some((x) => x.includes(fakeToken)), 'never on the screen or a command line');
+    assert.match(r.out, /The portal also sent a GitHub token/);
     if (project === LENS) {
       assert.ok(args.includes('--no-unity'));
       assert.match(r.out, /Limits: \d+ sandboxes, 2 agents per sandbox \(.*\)\. Lens Scout uses no Unity editor\./);

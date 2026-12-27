@@ -185,6 +185,7 @@ test('runnerEnvOps on macOS: plutil writes the keys, adding EnvironmentVariables
       ['plutil', '-replace', 'EnvironmentVariables.TMPDIR', '-string', '/t', plist],
       ['plutil', '-replace', 'EnvironmentVariables.DOTNET_EnableDiagnostics', '-string', '0', plist],
       ['plutil', '-replace', 'EnvironmentVariables.GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT', '-string', '300', plist],
+      ['plutil', '-replace', 'KeepAlive', '-bool', 'true', plist],
     ]);
     assert.ok(fs.existsSync(path.join(ffw, 'tmp-daemon', 'runner-env', 'actions.runner.x.plist.orig')));
     calls.length = 0;
@@ -666,4 +667,14 @@ test('RunnerEnv (w7046): under a load-gate hold no listener is restarted for its
   first.advance(COOLDOWN_MS);
   await first.env.tick();
   assert.deepEqual(first.did, ['configure', 'restart 7']);
+});
+
+test('RunnerEnv: a runner\'s extra values are written with the rest, and a file that has them is left alone (w11484)', async () => {
+  const h = harness({ current: true });
+  const seen: (string | undefined)[] = [];
+  h.deps.extraEnv = async (_r, have) => (seen.push(have.get('HOOK')), [['HOOK', 'x.dll']]);
+  await h.env.tick();
+  await h.env.tick();
+  assert.deepEqual(h.did, ['configure']);
+  assert.deepEqual(seen, [undefined, 'x.dll']);
 });

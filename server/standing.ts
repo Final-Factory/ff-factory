@@ -139,6 +139,15 @@ interface ActiveRun {
  * back to sleep (docs/standing-agents.md). One run at a time per agent; a run's process lives only
  * for the run, so a sleeping agent does not hold one of its machine's agent slots (its agent cap, w536).
  */
+/**
+ * Why this person does not remove, stop, pause or resume this standing agent (w8916), or undefined: it is its owner's or an
+ * owner's, as changing it is (w8931). One with no owner files for the system payer, so it is an owner's.
+ */
+export function standingControlRefusal(a: { owner?: { userId: string; displayName?: string } } | undefined, userId: string, role: string | undefined): string | undefined {
+  if (!a || role === 'owner' || (a.owner && a.owner.userId.toLowerCase() === userId.toLowerCase())) return undefined;
+  return `only ${a.owner?.displayName ?? 'an owner'} or an owner removes, stops, pauses or resumes this standing agent`;
+}
+
 export class StandingAgents {
   private readonly cfg: Config;
   private readonly store: Store;
@@ -471,6 +480,7 @@ export class StandingAgents {
 
   private startRun(a: StandingAgent, trigger: StandingRunTrigger, dueAt: string, capUsd: number, text?: string, requestedBy?: Requester, pending?: NonNullable<StandingAgent['pending']>): string {
     const now = this.now();
+    this.followFolder(a);
     if (!this.hasSession(a.sessionId)) a.sessionId = this.newSession(a).info.id;
     const s = this.sessions.get(a.sessionId);
     // A run's process must start fresh: its options (budget cap, tools, charter) are fixed at start.
@@ -821,6 +831,18 @@ export class StandingAgents {
     const machine = this.deps.machines?.get(m);
     if (!machine) throw new Error(`no machine "${m}"`);
     return m;
+  }
+
+  /**
+   * w11566: its folder after its machine's daemon folder moved (a root made or put on its Dev Drive takes the agents' folders along):
+   * the daemon runs a standing agent only in its own agents folder, or the home folder's of before the machine had a root.
+   */
+  private followFolder(a: StandingAgent) {
+    const m = a.machineId ? this.deps.machines?.get(a.machineId) : undefined;
+    if (!m) return;
+    const key = (p: string) => p.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
+    const now = this.folderFor(a.id, m.id);
+    if (key(a.folder) !== key(now) && key(a.folder) !== key(`${m.home}/.ff-factory/agents/${a.id}`)) a.folder = now;
   }
 
   private folderFor(id: string, machineId: string | undefined) {

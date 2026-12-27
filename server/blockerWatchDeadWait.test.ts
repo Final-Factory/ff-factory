@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BlockerWatch } from './blockerWatch.ts';
+import { workLiveAll } from '../shared/workState.ts';
 import type { SessionInfo, WorkItem } from '../shared/types.ts';
 
 /**
@@ -25,8 +26,10 @@ function setup(worker: Partial<SessionInfo>) {
     store,
     orchestrators: { flagDeadWait: (id: string, text: string) => flagged.push([id, text]) },
     now: () => T0 + 32 * 60_000,
+    // The ledger's own derivation, as Agents.workLive hands it to list_work and to the watch.
+    workLive: (of: readonly WorkItem[]) => workLiveAll([...store.work.values()], { session: (id) => store.sessions.get(id), now: T0 + 32 * 60_000 }, of),
   } as unknown as ConstructorParameters<typeof BlockerWatch>[0]);
-  return { watch, flagged, session };
+  return { watch, flagged, session, store, item, leg };
 }
 
 test('w7861: a stopped worker with a live background task (an ffu slot wait) is not flagged as a dead wait', () => {
@@ -48,6 +51,16 @@ test('w7861: a stopped worker with no background task, no check-in and no messag
   assert.match(out[0][1], /^flagged: w7838, which it waits on, has nothing to wake it: its worker f31fffee stopped 32 min ago with no wait of its own, no check-in and no message on its way/);
   assert.equal(flagged.length, 1);
   assert.deepEqual(watch.flagDeadWaits(), [], 'once per stop');
+});
+
+test('w10691: a stopped worker whose wait is recorded on another of its requests is no dead wait, unless that wait leads back', () => {
+  const by = 'worker f31fffee';
+  const at = new Date(T0).toISOString();
+  const { watch, store, item } = setup({ status: 'stopped' });
+  store.work.set('w8', item('w8', { sessionIds: ['f31fffee'], status: 'blocked', blocked: { kind: 'ci', ref: 'Final-Factory/ffu#3238', what: 'CI', at, by } }));
+  assert.deepEqual(watch.flagDeadWaits(), []);
+  store.work.set('w8', item('w8', { sessionIds: ['f31fffee'], status: 'blocked', blocked: { kind: 'request', ref: 'w7814', what: 'w7814', at, by } }));
+  assert.equal(watch.flagDeadWaits().length, 1, 'w8 waits on w7814, which waits on w7838: nothing moves');
 });
 
 test('w7861: a stale background-task mark on a worker whose process has stopped does not hide a dead wait', () => {
@@ -138,4 +151,14 @@ test('w8226: a really stuck blocker is flagged once, not again on later passes, 
   assert.equal(again.length, 1, 'a new report on the blocker is a new state');
   assert.match(again[0][1], /w8013, which it waits on, has nothing to wake it: its worker 6c2d4c60 stopped 31 min ago/);
   assert.equal(flagged.length, 2);
+});
+
+test('w11288: a request with a leg queued for capacity on another computer is no dead wait; once the leg is gone with no worker started, it is', () => {
+  const { watch, flagged, leg } = setup({ status: 'stopped' });
+  leg.legs = [{ at: new Date(T0).toISOString(), needs: ['lothlaptop', 'lothdesktop'], what: 'a pair run of 1 leg' }];
+  assert.deepEqual(watch.flagDeadWaits(), [], 'the queue starts it (w11228 for w11004, 2026-12-24)');
+  assert.deepEqual(flagged, []);
+  leg.legs = undefined;
+  assert.equal(watch.flagDeadWaits().length, 1, 'nothing is queued and its worker is stopped');
+  assert.equal(flagged.length, 1);
 });

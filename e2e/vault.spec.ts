@@ -138,3 +138,47 @@ test('vault (w1519): a GitHub App goes in from the page, its .pem chosen as a fi
   // test that ran next (w1745, ff-factory #528's first CI run).
   await expect(banner).toHaveCount(0, { timeout: 5_000 });
 });
+
+test('vault (w10803): Grant editor exposes share (owner vs anyone) and Antigravity sign-in panel omits stale "No run uses it yet." copy', async ({ authed: page }) => {
+  const name = `vault-share-${uniq('s').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)}`;
+  const value = `sk-ant-oat01-${randomBytes(40).toString('base64url')}`;
+  const vault = (await openPortalSettings(page)).getByTestId('vault');
+
+  // Add an owned Claude token defaulting to owner-only share.
+  await vault.getByRole('button', { name: 'Add a token' }).click();
+  await vault.getByLabel('name').fill(name);
+  await vault.getByLabel('kind').selectOption('claude');
+  await vault.getByLabel('owner').selectOption({ index: 1 });
+  await vault.getByLabel('share').selectOption('owner');
+  await vault.getByLabel('value').fill(value);
+  const added = page.waitForResponse((r) => r.url().endsWith('/api/vault') && r.request().method() === 'POST');
+  await vault.getByRole('button', { name: 'Add', exact: true }).click();
+  expect((await added).ok()).toBeTruthy();
+
+  const row = vault.getByTestId(`vault-${name}`);
+  await expect(row).toContainText("'s own work only");
+
+  // Toggle share to anyone via Grant editor.
+  await row.getByRole('button', { name: 'Grant' }).click();
+  await expect(row.getByLabel('share')).toHaveValue('owner');
+  await row.getByLabel('share').selectOption('anyone');
+  const updated = page.waitForResponse((r) => r.url().endsWith(`/api/vault/${name}`) && r.request().method() === 'PATCH');
+  await row.getByRole('button', { name: 'Save' }).click();
+  expect((await updated).ok()).toBeTruthy();
+  await expect(row).toContainText('any run (');
+
+  // Toggle share back to owner.
+  await row.getByRole('button', { name: 'Grant' }).click();
+  await expect(row.getByLabel('share')).toHaveValue('anyone');
+  await row.getByLabel('share').selectOption('owner');
+  await row.getByRole('button', { name: 'Save' }).click();
+  await expect(row).toContainText("'s own work only");
+
+  // Antigravity sign-in panel should not show the stale "No run uses it yet." copy.
+  await vault.getByTestId('agy-signin-open').click();
+  await expect(vault.getByTestId('agy-signin')).not.toContainText('No run uses it yet.');
+
+  await row.getByRole('button', { name: 'Remove' }).click();
+  await row.getByRole('button', { name: /^Really remove\?/ }).click();
+  await expect(row).toHaveCount(0);
+});

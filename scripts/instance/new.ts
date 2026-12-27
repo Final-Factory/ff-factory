@@ -29,7 +29,8 @@ import { parseArgs } from 'node:util';
 import { loadConfig } from '../../server/config.ts';
 import { MACHINE_ID } from '../../server/machineTokens.ts';
 import { newKeyText } from '../../server/vault.ts';
-import { INSTANCE_NAME, type Instance, type InstanceList, listProblem, readList, realDeps, resolve } from './update-all.ts';
+import { priorityTypePs } from './priority.ts';
+import { INSTANCE_NAME, type Instance, type InstanceList, formatGitError, listProblem, readList, realDeps, resolve, winGitFlags } from './update-all.ts';
 
 export interface NewOptions {
   name: string;
@@ -203,33 +204,7 @@ export function startScript(o: Pick<NewOptions, 'name' | 'project' | 'port' | 'd
 // not run. Only the portal itself: the processes it starts get the Normal class (CreateProcess gives a child of a parent
 // above Normal the Normal class), and the daemon and its workers keep theirs.
 export const PORTAL_PRIORITY_PS = [
-  "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'",
-  "Add-Type -TypeDefinition @'",
-  'using System; using System.Runtime.InteropServices;',
-  'public static class FFPortalPrio {',
-  '  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint a, bool i, int p);',
-  '  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);',
-  '  [DllImport("kernel32.dll", SetLastError = true)] static extern uint GetPriorityClass(IntPtr h);',
-  '  [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetPriorityClass(IntPtr h, uint c);',
-  '  [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int c, ref int v, int l, out int r);',
-  '  [DllImport("ntdll.dll")] static extern int NtSetInformationProcess(IntPtr h, int c, ref int v, int l);',
-  '  [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetProcessInformation(IntPtr h, int c, ref int v, int l);',
-  '  [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetProcessInformation(IntPtr h, int c, ref int v, int l);',
-  '  static string Read(IntPtr h) { int io = 0, r = 0, m = 0; NtQueryInformationProcess(h, 33, ref io, 4, out r); GetProcessInformation(h, 0, ref m, 4); return "class 0x" + GetPriorityClass(h).ToString("X") + ", I/O " + io + ", memory " + m; }',
-  '  public static string Raise(int pid) {',
-  // PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION
-  '    IntPtr h = OpenProcess(0x0600, false, pid);',
-  '    if (h == IntPtr.Zero) return "could not open pid " + pid + ": error " + Marshal.GetLastWin32Error();',
-  '    try {',
-  '      string before = Read(h), err = "";',
-  '      if (!SetPriorityClass(h, 0x8000)) err += "; class: error " + Marshal.GetLastWin32Error();',
-  '      int io = 2; int s = NtSetInformationProcess(h, 33, ref io, 4); if (s != 0) err += "; I/O: 0x" + s.ToString("X8");',
-  '      int m = 5; if (!SetProcessInformation(h, 0, ref m, 4)) err += "; memory: error " + Marshal.GetLastWin32Error();',
-  '      return "pid " + pid + " from " + before + " to " + Read(h) + err;',
-  '    } finally { CloseHandle(h); }',
-  '  }',
-  '}',
-  "'@",
+  priorityTypePs({ cls: 0x8000, io: 2, memory: 5 }),
   // w6542: the pid the script read may be the forked bash.exe that starts node.exe as its child: raise only a node.exe,
   // that pid or its node.exe child (waited for up to 10 s). Named nothing: "could not open", the script reads it again.
   '$w = [int]$env:FF_PORTAL_PID; $p = $w; $what = ""',
@@ -548,15 +523,15 @@ async function main() {
     if (dry) return say(`would run: ${cmd} ${args.join(' ')}`);
     say(`${what}...`);
     const r = sh(cmd, args, cwd);
-    if (r.code !== 0) throw new Error(`${what} failed: ${r.out.split('\n').slice(-3).join(' | ')}`);
+    if (r.code !== 0) throw new Error(`${what} failed: ${formatGitError(r.out)}`);
   };
-  run('clone ff-factory', 'git', ['clone', '--quiet', '-c', 'core.autocrlf=false', origin.out, app]);
-  run(`check out ${head.out.slice(0, 9)}`, 'git', ['-C', app, '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', head.out]);
+  run('clone ff-factory', 'git', ['clone', '--quiet', '-c', 'core.autocrlf=false', ...winGitFlags(), origin.out, app]);
+  run(`check out ${head.out.slice(0, 9)}`, 'git', ['-C', app, '-c', 'advice.detachedHead=false', ...winGitFlags(), 'checkout', '--quiet', '--detach', head.out]);
   const nodeDir = path.dirname(process.execPath);
   if (dry) say(`would build ${app} (npm ci, the web's npm ci and build: update-all's build)`);
   else {
     say('npm ci and the web build...');
-    realDeps({ version: 1, leader: { url: '' }, instances: [], nodeDir }, path.join(o.dir, 'instance-new.log')).build(app);
+    await realDeps({ version: 1, leader: { url: '' }, instances: [], nodeDir }, path.join(o.dir, 'instance-new.log')).build(app);
   }
   // The orchestrators read the project from here; a clone that fails (no GitHub login here) is a next step, not a stop.
   let baseNote = '';

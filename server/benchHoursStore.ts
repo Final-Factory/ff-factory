@@ -4,7 +4,8 @@
 // portal_logs reads the file (source bench_hours, server/portalLogs.ts).
 import path from 'node:path';
 import { BENCH_HOURS_KEEP_DAYS, sanitizeBenchRows, type BenchHourRow } from '../shared/benchHours.ts';
-import { readJsonDurable, writeJsonDurable } from './durable.ts';
+import { readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 
 export interface BenchHoursSaved {
   v: 1;
@@ -36,7 +37,7 @@ export class BenchHoursStore {
       for (const h of Object.keys(hours)) if (Date.parse(h) < cutoff) delete hours[h];
       if (!Object.keys(hours).length) delete this.data.machines[id];
     }
-    writeJsonDurable(this.file, this.data);
+    saveJsonSoon(this.file, this.data, {}, (e) => console.warn('bench hours: could not save them:', e.message));
     return good.length;
   }
 

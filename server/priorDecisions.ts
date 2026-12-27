@@ -56,10 +56,13 @@ export function relatedRequests(w: Pick<WorkItem, 'id' | 'relatedIds'>, items: I
   return out;
 }
 
-/** The notes of `who` (names: display names or user ids) on `items`, oldest first; the newest MAX_PRIOR_NOTES, each cut. */
+/**
+ * The notes of `who` (names: display names or user ids) on `items`, oldest first; the newest MAX_PRIOR_NOTES, each cut. A note
+ * their orchestrator wrote outside a turn of theirs (own: false) is not theirs: it decides nothing and refuses no question (w11569).
+ */
 export function personNotes(items: readonly Pick<WorkItem, 'id' | 'notes'>[], who: readonly string[]): PriorNote[] {
   const people = new Set(who.map(personKey).filter(Boolean));
-  const all = items.flatMap((x) => (x.notes ?? []).filter((n) => people.has(personKey(n.by))).map((n) => ({ on: x.id, at: n.at, by: n.by, text: n.text })));
+  const all = items.flatMap((x) => (x.notes ?? []).filter((n) => n.own !== false && people.has(personKey(n.by))).map((n) => ({ on: x.id, at: n.at, by: n.by, text: n.text })));
   return all
     .sort((a, b) => a.at.localeCompare(b.at))
     .slice(-MAX_PRIOR_NOTES)

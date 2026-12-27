@@ -44,7 +44,7 @@ export interface AgentNodeDeps {
   pin?: { exeSha256: string; treeSha256: string };
   /** The processes below Medium that hold anything under these folders (agentNodeHolders.ts by default); throws when it cannot tell. */
   holders?: (dirs: string[], o: { writesOnly: boolean }) => Promise<Holder[]>;
-  /** Tests: how long to wait between tries of a rename refused while the holders end (2 s). */
+  /** Tests: how long to wait between tries of a refused rename (2 s while the holders end, 1 s for a fresh node's move). */
   retryMs?: number;
   /** The account the daemon runs as, as icacls names it (currentAccount by default; tests pass their own). */
   account?: string;
@@ -220,19 +220,33 @@ function stampCheck(stampFile: string, dir: string, pin: Pin): { ok: true; files
  * again, which needs nobody. On BEAST's live `tools\node` every entry but the folder's Medium label is inherited (2459
  * entries in 5.3 s, measured). Labels are matched in English, as everywhere in machine/lowIntegrity.ts; another
  * language's names are unread labels, so that machine reinstalls each rollout rather than trusting them.
+ *
+ * w11165: an entry without the "(I)" mark is not always the copy's own. Once something rewrites the access list of the folder
+ * above (`tools`) without Windows' auto-inherit flag, every folder made in it gets the same entries unmarked (measured on
+ * BEAST: a fresh Rust copy was called rewritten on 133 updates, and each replacement came out the same). So an entry equal
+ * to one the folder above hands down (`handed`, from handedDown) is no fault of the copy, nor is one that allows only
+ * reading and running: neither lets a Low worker write more than a fresh copy would. That holds only for a file or folder
+ * that has every entry handed down: one that lost some may be closed to the agents, and only a fresh copy gives them back.
  */
-export function labelProblem(out: string, dir: string): string | undefined {
+export function labelProblem(out: string, dir: string, handed: ReadonlySet<string> = new Set()): string | undefined {
   const lines = out.split(/\r?\n/);
   const sum = lines.find((l) => /^Successfully processed \d+ files; Failed processing (\d+) files/.test(l));
   if (!sum) return 'icacls did not finish';
   if (!/Failed processing 0 files/.test(sum)) return `icacls could not read some: ${sum.trim()}`;
   let entry = '';
+  let unmarked = '';
+  let keys = new Set<string>();
+  const lost = () => (unmarked && [...handed].some((k) => !keys.has(k)) ? `${entry} holds an access entry of its own: ${unmarked}, and not all that the folder above hands down` : undefined);
   let root = true;
   let seen = 0;
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     if (raw === sum) break;
     if (!raw.trim()) {
+      const bad = lost();
+      if (bad) return bad;
+      unmarked = '';
+      keys = new Set();
       if (entry) root = false;
       continue;
     }
@@ -252,14 +266,70 @@ export function labelProblem(out: string, dir: string): string | undefined {
     if (!/^(\([A-Z,]+\))+$/.test(flags)) return `icacls line not read: ${ace.slice(0, 120)}`;
     const label = /\((NW|NR|NX)\)/.test(flags) || /Mandatory Label\\/i.test(ace);
     if (label && !/^Mandatory Label\\(Medium|Medium Plus|High|System) Mandatory Level:/i.test(ace)) return `${entry} is labelled ${ace}`;
-    if (!flags.includes('(I)') && !(root && label)) return `${entry} holds an access entry of its own: ${ace}`;
+    // One that is only for what is made inside gives nothing on the folder itself.
+    if (!label && !readAce(ace).marks.has('IO')) keys.add(aceKey(ace));
+    if (flags.includes('(I)') || (label && root)) continue;
+    if (!label && handed.size && (handed.has(aceKey(ace)) || readOnlyAce(ace))) {
+      unmarked ||= ace;
+      continue;
+    }
+    return `${entry} holds an access entry of its own: ${ace}`;
   }
-  return seen ? undefined : 'icacls named nothing';
+  return lost() ?? (seen ? undefined : 'icacls named nothing');
+}
+
+const INHERITANCE = new Set(['I', 'OI', 'CI', 'IO', 'NP']);
+
+/** An access entry icacls printed, as its account, its inheritance marks and the rest (`(DENY)`, the rights). */
+function readAce(ace: string): { account: string; marks: Set<string>; rest: string[] } {
+  const at = ace.lastIndexOf(':');
+  const groups = [...ace.slice(at + 1).matchAll(/\(([A-Z,]+)\)/g)].map((m) => m[1]!);
+  return { account: ace.slice(0, at), marks: new Set(groups.filter((g) => INHERITANCE.has(g))), rest: groups.filter((g) => !INHERITANCE.has(g)) };
+}
+
+/** Who an entry names and what it gives them, without where it came from. Generic rights are named as the entry a child gets from them. */
+function aceKey(ace: string): string {
+  const { account, rest } = readAce(ace);
+  return `${account.toLowerCase()}:${rest.map((g) => (g === 'GR,GE' ? 'RX' : g === 'GA' ? 'F' : g)).join('|')}`;
+}
+
+const READ_RIGHTS = new Set(['R', 'RX', 'X', 'S', 'GR', 'GE', 'RC', 'RD', 'REA', 'RA']);
+
+/** An entry that allows reading and running and nothing else (Windows' `S-1-15-3-...:(S,X)`); never one that denies. */
+function readOnlyAce(ace: string): boolean {
+  const { rest } = readAce(ace);
+  return rest.length === 1 && rest[0]!.split(',').every((r) => READ_RIGHTS.has(r));
+}
+
+/** What `icacls <parent>` (no /T) shows the folder handing to everything made in it, as labelProblem's `handed`; empty when it cannot be read. */
+export function handedDown(out: string, parent: string): Set<string> {
+  const keys = new Set<string>();
+  const lines = out.split(/\r?\n/);
+  if (!lines.some((l) => /^Successfully processed 1 files; Failed processing 0 files/.test(l))) return keys;
+  if (!lines[0]!.toLowerCase().startsWith(`${parent.toLowerCase()} `)) return keys;
+  for (const [i, l] of lines.entries()) {
+    if (!l.trim()) break;
+    const ace = (i ? l : l.slice(parent.length)).trim();
+    if (!/:(\([A-Z,]+\))+$/.test(ace) || /Mandatory Label\\/i.test(ace)) continue;
+    const { marks } = readAce(ace);
+    // Both kinds of child get it, and so do theirs: one for folders or files alone, or for one level, is not everything's.
+    if (marks.has('OI') && marks.has('CI') && !marks.has('NP')) keys.add(aceKey(ace));
+  }
+  return keys;
+}
+
+/** labelProblem on `tree`, the output of `icacls <dir> /T /C`; the folder above is read only when the copy alone looks wrong (w11165). */
+export async function labelProblemOf(tree: string, dir: string, d: Pick<AgentNodeDeps, 'exec'>): Promise<string | undefined> {
+  const alone = labelProblem(tree, dir);
+  if (!alone?.includes('holds an access entry of its own')) return alone;
+  const parent = path.dirname(dir);
+  const r = await d.exec('icacls', [parent], { timeoutMs: 60_000 });
+  return r.code === 0 ? labelProblem(tree, dir, handedDown(r.stdout, parent)) : alone;
 }
 
 async function labelCheck(dir: string, d: AgentNodeDeps): Promise<string | undefined> {
   const r = await d.exec('icacls', [dir, '/T', '/C'], { timeoutMs: 5 * 60_000 });
-  const p = r.code === 0 ? labelProblem(r.stdout, dir) : `icacls could not read it (${r.code}: ${(r.stderr || r.stdout).trim().slice(-200)})`;
+  const p = r.code === 0 ? await labelProblemOf(r.stdout, dir, d) : `icacls could not read it (${r.code}: ${(r.stderr || r.stdout).trim().slice(-200)})`;
   return p && `its labels let a Low worker write it: ${p}`;
 }
 
@@ -595,7 +665,7 @@ export async function ensureAgentNode(root: string, d: AgentNodeDeps): Promise<A
       }
     }
     try {
-      fs.renameSync(unpacked, dir);
+      await moveIntoPlace(unpacked, dir, d);
     } catch (e) {
       // Never leave the machine without node: the old folder goes back, and if even that fails, the line says where it is.
       if (old) {
@@ -649,6 +719,22 @@ export async function ensureAgentNode(root: string, d: AgentNodeDeps): Promise<A
  */
 export const daemonNodeDir = (root: string) => path.join(root, 'daemon', DAEMON_NODE_FOLDER);
 export const daemonNodeExe = (root: string) => path.join(daemonNodeDir(root), 'node.exe');
+
+/**
+ * Move a freshly unpacked node into place, tried again when Windows refuses it for a moment: PR #2818's Windows CI run
+ * got EPERM here, probably a virus scanner or the node.exe just run for --version still holding the folder (w11578).
+ */
+async function moveIntoPlace(from: string, to: string, d: AgentNodeDeps): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (e) {
+      if (attempt === 5 || !['EPERM', 'EACCES', 'EBUSY'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+      await new Promise((res) => setTimeout(res, d.retryMs ?? 1000));
+    }
+  }
+}
 
 /** Why the node at `dir` is not the pinned download, read by hashing; undefined when it is. Never runs it. */
 function pinnedTreeProblem(dir: string, pin: Pin): string | undefined {
@@ -754,7 +840,7 @@ export async function ensureDaemonNode(root: string, d: AgentNodeDeps): Promise<
     if (bad) throw new Error(`the unpacked node is not the pinned download: ${bad}`);
     const got = await versionOf(d, path.join(unpacked, 'node.exe'));
     if (got !== AGENT_NODE.version) throw new Error(`the unpacked node says ${got ?? 'nothing'}, not ${AGENT_NODE.version}`);
-    fs.renameSync(unpacked, dir);
+    await moveIntoPlace(unpacked, dir, d);
     remove(stage);
     d.say(`Daemon node: ${AGENT_NODE.version} put at ${dir} (${why}).`);
     return exe;
@@ -765,10 +851,11 @@ export async function ensureDaemonNode(root: string, d: AgentNodeDeps): Promise<
   }
 }
 
-/** The folder to put first on an agent's PATH: the root's agent node, once it is there (Windows). */
-export function agentNodePathDir(root: string | undefined, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync): string | undefined {
-  if (!root || platform !== 'win32') return undefined;
-  return exists(agentNodeExe(root)) ? agentNodeDir(root) : undefined;
+/** The folder to put first on an agent's PATH: the root's agent node, once it is there (Windows), else the main install's (`parentRoot`: a light project daemon, w11595). */
+export function agentNodePathDir(root: string | undefined, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync, parentRoot?: string): string | undefined {
+  if (platform !== 'win32') return undefined;
+  const at = [root, parentRoot].find((r) => r && exists(agentNodeExe(r)));
+  return at ? agentNodeDir(at) : undefined;
 }
 
 /** w7004: the pinned node the Mac and Linux installer places (scripts/worker/tools.sh ff_node_dir): `<root>/daemon/node-<version>/bin/node`. */
@@ -777,7 +864,7 @@ export const posixDaemonNodeExe = (root: string) => path.posix.join(root, 'daemo
 /** What a node's `--version` gave: its answer, undefined when it failed, or `timedOut` when it did not answer in 10 s. */
 export type NodeVersionAnswer = string | undefined | { timedOut: true };
 const runNodeVersion = (exe: string): NodeVersionAnswer => {
-  const r = spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 10_000 });
+  const r = spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 10_000, windowsHide: true });
   if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return { timedOut: true };
   return r.status === 0 ? r.stdout.trim() : undefined;
 };
@@ -790,15 +877,17 @@ const runNodeVersion = (exe: string): NodeVersionAnswer => {
  * places it in: the worker fences give back reads under the configured folder only, and `<root>/daemon` is otherwise
  * closed to them (READ_DENIED_IN_ROOT), so a node there on their PATH would not run. `why`'s second argument is true when
  * the node did not answer in time (the daemon then waits longer before it asks again).
+ * w11595: a project's daemon has its own folder and runs the main install's node: `parentAppDir`'s, whose tool folders its
+ * workers' fence gives back (daemonReads.ts codeReadBack).
  */
-export function pinnedPosixNode(root: string | undefined, d: { platform?: NodeJS.Platform; appDir?: string; exists?: (p: string) => boolean; version?: (exe: string) => NodeVersionAnswer; why?: (w: string, timedOut?: boolean) => void } = {}): string | undefined {
+export function pinnedPosixNode(root: string | undefined, d: { platform?: NodeJS.Platform; appDir?: string; parentAppDir?: string; exists?: (p: string) => boolean; version?: (exe: string) => NodeVersionAnswer; why?: (w: string, timedOut?: boolean) => void } = {}): string | undefined {
   const platform = d.platform ?? process.platform;
   const why = d.why ?? (() => {});
   if (platform === 'win32') return void why('Windows has its own (tools\\node)');
   if (!root) return void why('no worker root');
-  const exe = posixDaemonNodeExe(root);
   const placedIn = path.posix.join(root, 'daemon');
-  if (d.appDir !== undefined && path.posix.resolve(d.appDir) !== path.posix.resolve(placedIn)) {
+  const exe = d.parentAppDir ? path.posix.join(d.parentAppDir, DAEMON_NODE_FOLDER, 'bin', 'node') : posixDaemonNodeExe(root);
+  if (!d.parentAppDir && d.appDir !== undefined && path.posix.resolve(d.appDir) !== path.posix.resolve(placedIn)) {
     return void why(`the daemon's folder is ${d.appDir}, not ${placedIn} where tools.sh places it, so fenced workers could not read ${exe}`);
   }
   if (!(d.exists ?? fs.existsSync)(exe)) return void why(`no file at ${exe}`);

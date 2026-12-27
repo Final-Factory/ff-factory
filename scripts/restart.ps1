@@ -123,7 +123,7 @@ try {
       $env:FFSB_NO_DEELEVATE = '1'
       Write-AppLog 'WARNING: starting the supervisor from this ELEVATED shell; the orchestrators run with admin rights until it is restarted non-elevated'
     }
-    Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'supervise.ps1')
+    Start-Process conhost.exe -ArgumentList '--headless', 'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'supervise.ps1')`""
     Write-AppLog 'started the supervisor directly'
   }
 

@@ -71,3 +71,33 @@ test('w4258: a live unit loses only its superseded object files: one link, older
   assert.equal(r.bytes, 500);
   assert.ok(fs.existsSync(current));
 });
+
+test('w10356: after a profile change (ffu split-debuginfo dropped, w10522) the old build goes with its .dwo files and objects', async (t) => {
+  const target = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10356d-'));
+  t.after(() => fs.rmSync(target, { recursive: true, force: true }));
+  // Cargo hashes the profile, so the same crate and the same test get a new unit each.
+  const depOld: FakeUnit = { name: 'glam', hash: '1111111111111111', fp: 18_000_000_000_000_000_001n, ageH: 9 };
+  const simOld: FakeUnit = { name: 'ffu_sim', hash: '2222222222222222', fp: 17_000_000_000_000_000_003n, deps: [depOld], workspace: true, ageH: 8 };
+  const depNew: FakeUnit = { name: 'glam', hash: '3333333333333333', fp: 16_000_000_000_000_000_005n, ageH: 0.6 };
+  const simNew: FakeUnit = { name: 'ffu_sim', hash: '4444444444444444', fp: 15_000_000_000_000_000_007n, deps: [depNew], workspace: true, ageH: 0.5 };
+  for (const u of [depOld, simOld, depNew, simNew]) writeUnit(target, u);
+  const deps = path.join(target, 'debug', 'deps');
+  const put = (n: string, ageH: number, mode?: number) => {
+    const p = path.join(deps, n);
+    fs.writeFileSync(p, Buffer.alloc(500), { mode });
+    at(p, ageH);
+    return p;
+  };
+  const cgu = 'ffu_sim.abc123-cgu.0.rcgu';
+  const old = [put(`ffu_sim-2222222222222222.${cgu}.dwo`, 8), put(`ffu_sim-2222222222222222.${cgu}.o`, 8), put('glam-1111111111111111.glam.abc123-cgu.0.rcgu.dwo', 9)];
+  const exeOld = put('it-2222222222222222', 8, 0o755);
+  const o = { keepHours: 1, settleMs: 15 * 60_000, now: NOW };
+
+  const half = await planCargoSweep(target, o);
+  assert.ok(old.every((p) => !half.paths.includes(p)), 'its test binary is still the newest of its name: the old build stays until that is built again');
+
+  put('it-4444444444444444', 0.5, 0o755);
+  const r = await planCargoSweep(target, o);
+  for (const p of [...old, exeOld]) assert.ok(r.paths.includes(p), path.basename(p));
+  assert.ok(!r.paths.some((p) => /-(3{16}|4{16})/.test(path.basename(p))), 'the new build stays whole');
+});

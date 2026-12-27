@@ -64,6 +64,14 @@ export function startFileOf(host: string, platform: PlacePlatform): string {
   return path.posix.join(host, 'runner-start', 'start-runner.sh');
 }
 
+/**
+ * w11484: PowerShell that is true when the scheduled task in `$t` starts its program with no window (`conhost --headless`, as
+ * ffu's installer registers it now). LothDesktop's two older tasks run cmd itself, so every start of one by the daemon left a
+ * visible Windows Terminal window for as long as the runner ran (measured 2026-12-25: 23:24Z and 23:49Z). Such a task is left
+ * as it is and the runner's run.cmd is started hidden instead.
+ */
+export const TASK_IS_HEADLESS = `((($t.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' ') -match '(?i)^\\s*"?([^"]*\\\\)?conhost(\\.exe)?"?\\s+--headless\\s')`;
+
 /** 120 tries of 5 s: the wait for the runner's start script, and the pointer's wait for the start file. */
 const TRIES = 120;
 
@@ -291,7 +299,7 @@ export interface StartIo {
    * undefined when the folder or the file is missing, or when something other than a regular file is at the name (then the
    * write replaces it by its rename, as before w8373); throws when the folder is a link, a junction or not a folder.
    */
-  readIn?(root: string, folder: string, name: string): string | undefined;
+  readIn?(root: string, folder: string, name: string): string | undefined | Promise<string | undefined>;
   /**
    * w8373: writes `text` to `name` in `folder` (under `root`, made when missing), pinned: fsLink.ts pinnedOps checks each level
    * from the root down in a child whose working folder holds it, then writes a random temp 'wx' and renames it in, so a link
@@ -299,6 +307,21 @@ export interface StartIo {
    * on the temp's own fd (POSIX), never chmod by path.
    */
   writeIn?(root: string, folder: string, name: string, text: string, exec: boolean): Promise<void>;
+}
+
+/** fsStartIo's readIn, which the daemon runs on a thread (server/startChecksThread.ts, w10397). */
+export function readStartIn(root: string, folder: string, name: string): string | undefined {
+  let real: string;
+  try {
+    ({ real } = ownFolderUnder(root, folder));
+  } catch (e) {
+    // a level missing: so is the file (writeIn makes the folder)
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw e;
+  }
+  const r = readRegularFile(path.join(real, name));
+  // a link or anything not a regular file at the name: never read through, and written over (its rename replaces it)
+  return 'text' in r ? r.text : undefined;
 }
 
 /** The daemon's StartIo on the real file system (machine/daemon.ts). */
@@ -326,19 +349,7 @@ export const fsStartIo: StartIo = {
   remove: (p) => fs.unlinkSync(p),
   chmod: (p) => fs.chmodSync(p, 0o755),
   executable: (p) => (fs.statSync(p).mode & 0o111) !== 0,
-  readIn: (root, folder, name) => {
-    let real: string;
-    try {
-      ({ real } = ownFolderUnder(root, folder));
-    } catch (e) {
-      // a level missing: so is the file (writeIn makes the folder)
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-      throw e;
-    }
-    const r = readRegularFile(path.join(real, name));
-    // a link or anything not a regular file at the name: never read through, and written over (its rename replaces it)
-    return 'text' in r ? r.text : undefined;
-  },
+  readIn: readStartIn,
   writeIn: (root, folder, name, text, exec) => pinnedOps(root, folder, { make: true }, [{ op: 'write', name, text, rename: true, ...(exec ? { mode: 0o755 } : {}) }]),
 };
 
@@ -384,7 +395,7 @@ export async function ensureStartFile(host: string, platform: PlacePlatform, io:
     if (io.readIn && io.writeIn) {
       const p = platform === 'win32' ? path.win32 : path.posix;
       const exec = platform !== 'win32';
-      if (io.readIn(host, p.dirname(file), p.basename(file)) === want && (!exec || !io.executable || io.executable(file))) return 'same';
+      if ((await io.readIn(host, p.dirname(file), p.basename(file))) === want && (!exec || !io.executable || io.executable(file))) return 'same';
       await io.writeIn(host, p.dirname(file), p.basename(file), want, exec);
       return 'written';
     }
@@ -445,12 +456,19 @@ export function startupEntryText(root: string, startupDir: string, io: StartupIo
   return hits[0];
 }
 
+/** startupEntryText on the real file system, for the thread (server/startChecksThread.ts). */
+export const startupEntryOf = (root: string, startupDir: string): StartEntry =>
+  startupEntryText(root, startupDir, {
+    list: (d) => (fs.existsSync(d) ? fs.readdirSync(d) : []),
+    read: (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : undefined),
+  });
+
 export interface RunnerStartDeps {
   platform: PlacePlatform;
   /** The host folder, read at every look (hostFolderOf); undefined: nothing is done this look. */
   host(): Promise<string | undefined> | string | undefined;
   /** Whether this install owns the runner and it is an ffu runner (runnerOwner.ts, runnerPlace.ts isFfuRunner); others are left alone. */
-  owned(r: PlacedRunner): boolean;
+  owned(r: PlacedRunner): boolean | Promise<boolean>;
   /** The runners on this machine, as RunnerPlace gets them. */
   runners(): Promise<PlacedRunner[]>;
   /** The runner's logon start entry (Windows: its Startup .cmd; else its unit or plist), undefined when none. */
@@ -511,7 +529,8 @@ export class RunnerStart {
     if (mode === 'off') return;
     const host = await this.d.host();
     if (!host) return;
-    const runners = (await this.d.runners()).filter((r) => this.d.owned(r));
+    const runners: PlacedRunner[] = [];
+    for (const r of await this.d.runners()) if (await this.d.owned(r)) runners.push(r);
     // a machine with no ffu runner of this install gets no file
     if (!runners.length) return;
     const file = startFileOf(host, platform);
@@ -575,7 +594,7 @@ export class RunnerStart {
           // w8373: written pinned under the worker root (read after a check of the folder), never through a link planted at <root>/tmp/runner-start
           // (a fenced worker can write <root>/tmp on Windows, a same-user CI job on every OS)
           const name = p0(this.d.platform).basename(keep);
-          if (io.readIn(keepRoot, this.d.keepDir!, name) === undefined) await io.writeIn(keepRoot, this.d.keepDir!, name, e.text, false);
+          if ((await io.readIn(keepRoot, this.d.keepDir!, name)) === undefined) await io.writeIn(keepRoot, this.d.keepDir!, name, e.text, false);
         } else {
           io.mkdir(this.dirOf(keep));
           // the keep through a .tmp and a rename too, so a half-written one never stands for the original

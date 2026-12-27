@@ -35,10 +35,14 @@ test('admission: a project at its cap, the machine at its total, a paused machin
   assert.match(paused ?? '', /this machine is paused: the person paused it/);
   const bench = c.admit('gizmo', 'g1', { ...free(8), bench: 'timed run, a1b2c3d4' }, T0);
   assert.match(bench ?? '', /exclusive bench ticket \(timed run, a1b2c3d4\)/);
+  const held = c.admit('gizmo', 'g1', { ...free(8), agentsHold: 'drained: a person: "agents only"' }, T0); // w11545
+  assert.match(held ?? '', /held for agents: drained: a person/);
+  const low = c.admit('gizmo', 'g1', { ...free(8), guard: 'disk space low: 5 GB free' }, T0);
+  assert.match(low ?? '', /starts no agent now: disk space low/);
   assert.equal(c.used('gizmo', T0), 0, 'a refused start holds no slot');
   assert.match(c.admit('nope', 'x', free(8), T0) ?? '', /not assigned to project nope/);
 
-  for (const why of [capped, paused, bench]) {
+  for (const why of [capped, paused, bench, held, low]) {
     assert.ok(why?.endsWith(ADMISSION_TAG), String(why));
     assert.match(why!, AGENT_CAP_REFUSAL, 'the portal requeues it (server/machines.ts), never fails the request');
   }

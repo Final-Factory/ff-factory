@@ -333,7 +333,11 @@ ${cur}` : t));
    * The box (and its saved draft) empties as soon as the message is on its way (w893): a slow answer, a queued turn or a
    * reload no longer leaves it filled. If the send fails, the message is put back and the failure said.
    */
-  const send = (override?: string) => {
+  const voiceDismissRef = useRef<(() => void) | null>(null);
+  const send = (override?: string, fromAutoSend = false) => {
+    // If the user sends while dictation is still recording/transcribing/errored, commit & stop dictation cleanly
+    // so no late live pass or final transcript can re-insert text into the emptied box (w9009).
+    if (!fromAutoSend) voiceDismissRef.current?.();
     const t = (override ?? text).trim();
     // Dictated with the page's mic, even in part (w8923): the server starts it with the voice line.
     const voiced = dictated.current;
@@ -385,7 +389,8 @@ ${cur}` : t));
   const voiceMode = useVoiceMode(session);
   const hasContent = !!text.trim() || images.length > 0 || files.length > 0;
   const { bargeIn } = useVoicePrefs();
-  const voice = useTextareaDictation({ value: text, setValue: setText, ref: ta, onAutoSend: (t) => send(t), onDictated: () => (dictated.current = true) });
+  const voice = useTextareaDictation({ value: text, setValue: setText, ref: ta, onAutoSend: (t) => send(t, true), onDictated: () => (dictated.current = true) });
+  voiceDismissRef.current = voice.d.active ? voice.d.dismiss : null;
 
   const stop = async () => {
     setStopping(true);

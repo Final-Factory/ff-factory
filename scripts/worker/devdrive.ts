@@ -11,6 +11,7 @@ import { repoGitDir } from '../../server/checkoutPin.ts';
 import { armScriptReimport } from '../../machine/scriptReimport.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../../shared/types.ts';
 import { isLink, linkTarget, removeLink } from '../../server/fsLink.ts';
+import { NO_GIT_REWRITES } from '../../server/safeGit.ts';
 
 /** <root>/devdrive.json: what devdrive.ps1 and the helper keep about the drive (the letter is the one source of truth). */
 export interface DevDriveState {
@@ -195,7 +196,7 @@ export function decideDevDrive(i: { platform: NodeJS.Platform; update: boolean; 
 }
 
 /** The line devdrive.ps1 ends with (`FFW-DEVDRIVE {json}`), parsed; undefined when there is none or it is not JSON. */
-export function parseDevDriveOutput(text: string): (Partial<DevDriveState> & { removed?: boolean; exists?: boolean; attached?: boolean; letter?: string }) | undefined {
+export function parseDevDriveOutput(text: string): (Partial<DevDriveState> & { removed?: boolean; exists?: boolean; attached?: boolean; letter?: string; volume?: unknown; hostVolume?: unknown }) | undefined {
   const m = /^FFW-DEVDRIVE (\{.*\})\s*$/m.exec(text);
   if (!m) return undefined;
   try {
@@ -557,7 +558,7 @@ export function realMoveDeps(run: (cmd: string, args: string[], o?: { timeoutMs?
     if (r.code !== 0) throw new Error(`${what} failed (${r.code}): ${(r.stderr || r.stdout).trim().split('\n').slice(-3).join(' ')}`);
   };
   return {
-    git: (args, timeoutMs = 120_000) => run('git', args, { timeoutMs, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } }),
+    git: (args, timeoutMs = 120_000) => run('git', args, { timeoutMs, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...NO_GIT_REWRITES } }),
     moveTree: async (src, dst) => {
       // robocopy: 0-7 are success; /MOVE deletes each source file after copying it, then the emptied folders.
       const r = await run('robocopy.exe', [src, dst, '/E', '/MOVE', '/MT:8', '/R:1', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/NP'], { timeoutMs: 6 * 60 * 60_000 });

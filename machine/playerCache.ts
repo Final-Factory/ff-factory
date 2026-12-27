@@ -11,6 +11,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { PlayerCacheReport } from '../shared/types.ts';
+import { writeFresh } from '../server/fsLink.ts';
+import { checkPlayerArchive } from './playerArchive.ts';
 
 /** The entry folders player_cache.py makes and evicts (its ENTRY_RE). */
 export const PLAYER_CACHE_ENTRY = /^[0-9a-f]{40}-(mac|win|linux)(-burst[0-9]+)?$/;
@@ -157,7 +159,8 @@ export async function packPlayer(
  * fetch_attachment of a packed player (w4613): unpack `tarball` (named player-<sha>-<os>.tar.gz) into this machine's cache
  * as the entry `<sha>-<os>`, beside the ones build_player.sh makes, and answer its player folder. Refused for another OS's
  * player, and for one whose manifest is not ok for that commit (a stale or failed build); an entry already ready here is
- * kept as it is. The tarball is deleted either way. Clean-up is player_cache.py evict's, as for a built entry.
+ * kept as it is. An archive with a member or link outside the entry is refused before tar runs (w10944, playerArchive.ts).
+ * Only for an attachment the portal marked publishedPlayer: a file name proves nothing. The tarball is deleted either way. Clean-up is player_cache.py evict's, as for a built entry.
  */
 export async function installPlayer(
   root: string | undefined,
@@ -176,7 +179,8 @@ export async function installPlayer(
     if (!root) throw new Error('this computer has no player cache (no worker root and no FF_PLAYER_CACHE)');
     const entry = path.join(root, key);
     if (!playerEntryProblem(entry, sha, os)) {
-      fs.writeFileSync(path.join(entry, 'last-used'), `${new Date().toISOString()}\n`);
+      // w11176: never through a link planted at the name.
+      writeFresh(path.join(entry, 'last-used'), `${new Date().toISOString()}\n`, true);
       cacheLog(root, 'hit', key, 'fetch_attachment found it already here (w4613)');
       return { entry, player: path.join(entry, 'player'), fresh: false };
     }
@@ -186,6 +190,7 @@ export async function installPlayer(
     const work = path.join(root, `.fetch-${key}-${process.pid}-${Date.now()}`);
     fs.mkdirSync(work, { recursive: true });
     try {
+      await checkPlayerArchive(tarball);
       await (o.tar ?? runTar)(['-xzf', tarball, '-C', work]);
       const why = playerEntryProblem(work, sha, os);
       if (why) throw new Error(`the packed player was refused: ${why}`);

@@ -1,5 +1,6 @@
-import { execFile } from 'node:child_process';
+import { execFileOffThread } from './spawnThread.ts';
 import { runOffThread } from './hostProbe.ts';
+import { ownGhEnv } from './ownGh.ts';
 
 /**
  * Which GitHub repos are public, and the git settings that make agents commit with the public identity in every
@@ -11,7 +12,7 @@ type Run = (cmd: string, args: string[]) => string | undefined | Promise<string 
 
 /** w6237: on the probe thread (server/hostProbe.ts): the guard asks this inside the portal, whose loop a spawn would hold. */
 const runOff: Run = async (cmd, args) => {
-  const r = await runOffThread(cmd, args, 10_000);
+  const r = await runOffThread(cmd, args, 10_000, cmd === 'gh' ? { env: { ...process.env, ...ownGhEnv('gh api (is a repository public)') } } : {});
   return r.code === 0 ? r.stdout : undefined;
 };
 
@@ -56,13 +57,14 @@ const owned = new Map<string, { repos: string[]; at: number; refreshing?: boolea
  */
 export function publicReposOf(owners: string[], now = Date.now()): string[] {
   const out: string[] = [];
+  if (process.env.NODE_TEST_CONTEXT) return out;
   for (const o of new Set(owners.map((x) => x.toLowerCase()))) {
     const hit = owned.get(o);
     if (hit) out.push(...hit.repos);
     if (hit?.refreshing || (hit && now - hit.at < HOUR)) continue;
     const entry = { repos: hit?.repos ?? [], at: hit?.at ?? 0, refreshing: true };
     owned.set(o, entry);
-    execFile('gh', ['repo', 'list', o, '--visibility', 'public', '--limit', '500', '--json', 'nameWithOwner', '--jq', '.[].nameWithOwner'], { timeout: 30_000, windowsHide: true }, (err, stdout) => {
+    execFileOffThread('gh', ['repo', 'list', o, '--visibility', 'public', '--limit', '500', '--json', 'nameWithOwner', '--jq', '.[].nameWithOwner'], { timeout: 30_000, windowsHide: true, env: { ...process.env, ...ownGhEnv('gh repo list (public repositories)') } }, (err, stdout) => {
       entry.refreshing = false;
       if (err) return; // try again on the next launch
       entry.repos = stdout.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -100,32 +102,34 @@ export function gitIdentityEnv(identity: { name: string; email: string }, baseEn
 }
 
 /**
- * The identity workers and standing agents commit with (gitIdentityEnv), and the public repos the guard holds to it: the
- * configured ones plus every public repo of their owners, the game repo's owner and the gh account (cached, refreshed in
- * the background). The name and email default to the gh account's noreply address.
+ * Neutral GitHub noreply identity (w10192): used when a person has no known GitHub identity or for automatic / standing
+ * commits that belong to no single person. Passes GitHub's GH007 email-privacy rule and `scripts/check-identity.ts`
+ * without silently crediting another person's GitHub account or exposing a real name / private email.
  */
-export function workerGitIdentity(pub: { repos: string[]; name?: string; email?: string }, gameRepoUrl: string): { name: string; email: string; repos: string[] } | undefined {
-  const me = ghNoreply();
-  const email = pub.email ?? me?.email;
-  const name = pub.name ?? me?.login;
-  if (!email || !name) return undefined;
-  const listed = pub.repos.map(githubSlug).filter((x): x is string => !!x);
-  const owners = [...listed, githubSlug(gameRepoUrl) ?? ''].map((s) => s.split('/')[0]).concat(me ? [me.login] : []).filter(Boolean);
-  return { name, email, repos: [...new Set([...listed, ...publicReposOf(owners)])] };
+export const NEUTRAL_GIT_IDENTITY = { name: 'FF Factory', email: 'ff-factory@users.noreply.github.com' } as const;
+
+/**
+ * A GitHub user's privacy-safe commit identity from `GET /user` (w10192): login as `user.name` (never a real name from
+ * their profile) and `<id>+<login>@users.noreply.github.com` as `user.email` (fetched from their account, not guessed).
+ */
+export function noreplyIdentity(login: string, userId: number): { name: string; email: string } {
+  return { name: login, email: `${userId}+${login}@users.noreply.github.com` };
 }
 
-let me: { login: string; id: number; at: number } | undefined;
-let meRefreshing = false;
-
-/** The gh account's login and noreply email ("<id>+<login>@users.noreply.github.com"), cached; refreshed in the background. */
-export function ghNoreply(now = Date.now()): { login: string; email: string } | undefined {
-  if (!meRefreshing && (!me || now - me.at > 24 * HOUR)) {
-    meRefreshing = true;
-    execFile('gh', ['api', 'user', '--jq', '.id, .login'], { timeout: 30_000, windowsHide: true }, (err, stdout) => {
-      meRefreshing = false;
-      const m = /^(\d+)\s+(\S+)/.exec(stdout?.trim() ?? '');
-      if (!err && m) me = { id: Number(m[1]), login: m[2], at: Date.now() };
-    });
-  }
-  return me ? { login: me.login, email: `${me.id}+${me.login}@users.noreply.github.com` } : undefined;
+/**
+ * The identity workers and standing agents commit with (gitIdentityEnv), and the public repos the guard holds to it: the
+ * configured ones plus every public repo of their owners and the game repo's owner (cached, refreshed in the background).
+ * Uses `person` (the request creator's GitHub noreply identity, w10192) when known, else `NEUTRAL_GIT_IDENTITY` so no
+ * commit silently credits someone else.
+ */
+export function workerGitIdentity(
+  pub: { repos: string[]; name?: string; email?: string },
+  gameRepoUrl: string,
+  person?: { name: string; email: string },
+  publicRepos: (owners: string[]) => string[] = publicReposOf,
+): { name: string; email: string; repos: string[] } {
+  const id = person?.name && person.email ? person : NEUTRAL_GIT_IDENTITY;
+  const listed = pub.repos.map(githubSlug).filter((x): x is string => !!x);
+  const owners = [...listed, githubSlug(gameRepoUrl) ?? ''].map((s) => s.split('/')[0]).concat(person?.name ? [person.name] : []).filter(Boolean);
+  return { name: id.name, email: id.email, repos: [...new Set([...listed, ...publicRepos(owners)])] };
 }

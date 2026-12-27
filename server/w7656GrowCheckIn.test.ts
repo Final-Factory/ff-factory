@@ -19,6 +19,7 @@ import { Daemon } from '../machine/daemon.ts';
 import type { LaunchSpec } from './launch.ts';
 import type { Config } from './config.ts';
 import type { MachineSandbox } from '../shared/types.ts';
+import { startCheck } from './startChecks.ts';
 import { tmpDir } from './testTmp.ts';
 
 const GROWING = 'the Dev Drive is being grown to 137 GB (detached for a minute or two, w1918); try again in a few minutes';
@@ -29,7 +30,7 @@ test('w7656: a check-in that fires while its daemon refuses starts for the grow 
   const store = new Store(tmp);
   const sessions = new SessionManager(cfg, store);
   const mm = new MachineManager(cfg, store, sessions);
-  const agentDir = path.join(tmp, 'agent1');
+  const agentDir = path.join(tmp, 'agents', 'agent1');
   mm.hooks = {
     specFor: (info) => ({ cwd: agentDir, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: agentDir, protectedPaths: [], gameRepos: [] }, model: info.model }),
     handlersFor: () => ({}),
@@ -43,6 +44,7 @@ test('w7656: a check-in that fires while its daemon refuses starts for the grow 
   const d = new Daemon({ portalUrl: url, id: 'lothlaptop', token, repoPath: tmp, appDir: tmp, claude: 'definitely-not-a-claude-binary', maxEventsFile: path.join(tmp, 'max-events.jsonl') }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
   d.start();
   const waker = new Waker(sessions, store);
+  waker.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   t.after(async () => {
     for (const id of [...sessions.sessions.keys()]) waker.cancel(id);
     d.shutdown();
@@ -50,7 +52,9 @@ test('w7656: a check-in that fires while its daemon refuses starts for the grow 
     server.close();
     store.flush();
     await store.saved();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    // The daemon's GitHub token save runs on this lane (w11127), and one lane's asks run in order: wait for it (ENOTEMPTY on Linux CI).
+    await startCheck('notes', 'exists', tmp);
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   });
   await until('online', () => mm.isOnline('lothlaptop') && !!store.machines.get('lothlaptop')?.info);
   // This test daemon has no sandbox pool, so its spec names no sandbox and its guard is never asked: its refusal while the

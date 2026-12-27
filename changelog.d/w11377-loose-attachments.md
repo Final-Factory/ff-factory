@@ -1,0 +1,1 @@
+- Clean-up: loose files outside any repository in a finished worker's light agent folder can now count as saved when the exact same bytes (verified by SHA-256 and size, non-player, with stored blob on disk) are already in the portal's `AttachmentStore`, gated by the live owner-only `looseAttachments` setting (`off` / `warn` / `on`, default `warn`). (w11377)

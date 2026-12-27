@@ -115,6 +115,11 @@ UPGRADE_LEAD_MIN=60
 # Disk snapshots taken while the VM is off each night, newest kept.
 SNAPSHOTS_KEEP=7
 
+# ---------------------------------------------------------------- periodic vault copy (fff-vm-vault-pull.timer, w9697)
+# How often the host pulls new or refreshed VM vault entries to /etc/fff-vm/secrets/ (0 disables the periodic timer;
+# the nightly copy still runs). Host-initiated root-to-root pull only; never pushes to the VM or overwrites Claude/GitHub files.
+VAULT_PULL_INTERVAL_SEC=120
+
 # ---------------------------------------------------------------- alerts
 # One line: the ntfy URL with FF Factory's outside-watch topic, https://ntfy.sh/<topic>. Root-only (0600).
 NTFY_URL_FILE=/etc/fff-vm/ntfy-url

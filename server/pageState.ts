@@ -12,11 +12,15 @@ import type { AppState, Machine, SessionInfo, StandingAgent, WorkItem } from '..
  */
 export const PAGE_OMITTED_SESSION_FIELDS = [
   'labelAt',
+  'routedWords',
   'timedVerdict',
   'followUpOn',
   'sdkSessionId',
   'ranAs',
+  'saidDone',
+  'eraseTold',
   'ranFor',
+  'ranGithubFor',
   'ranOn',
   'sdkCostUsd',
   'agySdkCostUsd',
@@ -29,8 +33,71 @@ export const PAGE_OMITTED_SESSION_FIELDS = [
   'releaseSwitch',
   'savedWork',
   'movedFrom',
+  'lightLeft',
   'liveLost',
 ] as const satisfies readonly (keyof SessionInfo)[];
+
+/**
+ * w10772: request fields no code the page runs reads. A request was about 16 KB on the page and the requests 4.5 of its
+ * 5.5 MB; its record of every worker report (findings) was the biggest field, and only the server reads it. Left out of
+ * the state and of the live `work` events alike: a reconnecting page's hash of a request must equal the server's
+ * (shared/pageParts.ts). pageState.test.ts fails when page code starts to read one, so take it off this list then.
+ */
+export const PAGE_OMITTED_WORK_FIELDS = [
+  'findings',
+  'handoff',
+  'subjects',
+  'unattributed',
+  'unattributedAs',
+  'humanAsked',
+  'askedFromRecord',
+  'reopenedAt',
+  'declineOverride',
+  'finalOutcome',
+  'ledgerRead',
+  'spendRead',
+  'mainCloneAccess',
+  'holdAsk',
+  'dispatcherAsk',
+  'fanOut',
+  'reviewTopics',
+  'exclusionsLogged',
+  'heldCheckIns',
+  'ciHolds',
+  'ciHeld',
+  'ciHoldTold',
+  'keptMergeReport',
+  'resumesTaken',
+  'slotGrants',
+  'resumeOn',
+  'waitRecorded',
+  'deadWaitFlagged',
+  'closedWaitsTold',
+  'gateEndedAt',
+  'gatesAtClose',
+  'waitedOn',
+  'deployHeldTold',
+  'benchGrants',
+  'crashHolds',
+  'folderSave',
+  'foldersTold',
+  'foldersAsked',
+  'awayKept',
+  'handedBack',
+  'rescueSessions',
+  'ffuFiles',
+  'followUp',
+  'resumedBy',
+  'errorHandled',
+  'ffboxDev',
+] as const satisfies readonly (keyof WorkItem)[];
+
+/** One request as the page gets it, in the state and in a live event: a copy without the fields it never reads. */
+export function pageWork(w: WorkItem): WorkItem {
+  const p: Partial<WorkItem> = { ...w };
+  for (const k of PAGE_OMITTED_WORK_FIELDS) delete p[k];
+  return p as WorkItem;
+}
 
 /**
  * A worker's last report (up to about 2,000 characters each) is read by the page only for the requests it shows
@@ -327,6 +394,27 @@ export class SessionRevs {
     }
     return { v: 1, epoch: this.boot, rev: this.rev, past: this.past, sessions: out };
   }
+
+  /**
+   * w10825: JSON.stringify(this.saved(sessions)) in slices (yielding every `sliceMs`), so a background save shortly after
+   * startup does not synchronously hash all ~14k pending sessions in one multi-second event-loop block.
+   */
+  async savedAsync(sessions: ReadonlyMap<string, SessionInfo>, sliceMs = 25): Promise<string> {
+    const out: SavedRevs['sessions'] = {};
+    let start = performance.now();
+    for (const [id, s] of sessions) {
+      if (performance.now() - start >= sliceMs) {
+        await new Promise<void>((r) => setImmediate(r));
+        start = performance.now();
+      }
+      this.check(id);
+      let key = this.keys.get(id);
+      if (key === undefined) this.keys.set(id, (key = contentKey(s)));
+      const report = this.reports.get(id);
+      out[id] = report === undefined ? [this.revs.get(id) ?? 0, key] : [this.revs.get(id) ?? 0, key, report ? 1 : 0];
+    }
+    return JSON.stringify({ v: 1, epoch: this.boot, rev: this.rev, past: this.past, sessions: out });
+  }
 }
 
 /** The file in the data folder the revs are saved in (server/index.ts). */
@@ -378,19 +466,21 @@ export function sessionsPart(kept: SessionInfo[], revs: SessionRevs, since: numb
 }
 
 /**
- * Where a state's bytes go, for the log (w5861): its biggest top-level fields, and the biggest fields of its sessions,
- * in KB of JSON. One stringify of each part: call it rarely (pageStateSizes in index.ts, at most once an hour).
+ * Where a state's bytes go, for the log (w5861): its biggest top-level fields, and the biggest fields of its sessions and
+ * (w10772) of its requests, in KB of JSON. One stringify of each part: call it rarely (pageStateSizes in index.ts, at most once an hour).
  */
 export function stateSizes(state: object, top = 6): string {
   const kb = (n: number) => `${Math.round(n / 1024)}KB`;
   const parts = Object.entries(state).map(([k, v]) => [k, JSON.stringify(v ?? null).length] as const);
   parts.sort((a, b) => b[1] - a[1]);
-  const sessions = (state as { sessions?: unknown }).sessions;
-  const byField = new Map<string, number>();
-  if (Array.isArray(sessions)) {
-    for (const s of sessions) for (const [k, v] of Object.entries(s as object)) byField.set(k, (byField.get(k) ?? 0) + k.length + 4 + JSON.stringify(v ?? null).length);
-  }
-  const fields = [...byField].sort((a, b) => b[1] - a[1]).slice(0, top);
-  const n = Array.isArray(sessions) ? sessions.length : 0;
-  return `${parts.slice(0, top).map(([k, b]) => `${k} ${kb(b)}`).join(', ')}; ${n} sessions, by field: ${fields.map(([k, b]) => `${k} ${kb(b)}`).join(', ')}`;
+  const list = (fields: (readonly [string, number])[], n: number) => fields.slice(0, n).map(([k, b]) => `${k} ${kb(b)}`).join(', ');
+  const byField = (rows: unknown[], n: number) => {
+    const sizes = new Map<string, number>();
+    for (const r of rows) for (const [k, v] of Object.entries(r as object)) sizes.set(k, (sizes.get(k) ?? 0) + k.length + 4 + JSON.stringify(v ?? null).length);
+    return list([...sizes].sort((a, b) => b[1] - a[1]), n);
+  };
+  const { sessions, work } = state as { sessions?: unknown; work?: unknown };
+  const ofSessions = Array.isArray(sessions) ? sessions : [];
+  const ofWork = Array.isArray(work) && work.length ? `; ${work.length} requests, by field: ${byField(work, 2 * top)}` : '';
+  return `${list(parts, top)}; ${ofSessions.length} sessions, by field: ${byField(ofSessions, top)}${ofWork}`;
 }

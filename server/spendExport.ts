@@ -13,6 +13,7 @@
 //   model, effort, role or day, or one row per turn.
 import fs from 'node:fs';
 import path from 'node:path';
+import { linesNow } from './writeLane.ts';
 import type { SpendStore, TurnLine } from './spend.ts';
 import { isCoordinatorRole, type RequestSpend, type SessionSpend, type SpendRole } from '../shared/spend.ts';
 import { sumTok, zeroTok, addTok, scaleTok, type Tok } from '../shared/spend.ts';
@@ -79,13 +80,8 @@ export function readTurns(dir: string, since: number, until: number): TurnLine[]
     const start = Date.UTC(y, mo, 1);
     if (start >= until) break;
     const file = path.join(dir, `${y}-${String(mo + 1).padStart(2, '0')}.jsonl`);
-    let text = '';
-    try {
-      text = fs.readFileSync(file, 'utf8');
-    } catch {
-      /* no turns that month */
-    }
-    for (const line of text.split('\n')) {
+    // nothing: no turns that month
+    for (const line of (linesNow(file) ?? '').split('\n')) {
       if (!line.trim()) continue;
       let t: TurnLine;
       try {

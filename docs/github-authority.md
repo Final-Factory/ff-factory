@@ -46,6 +46,30 @@ read (`$g pr merge`, `gh pr $m`, `$(which gh) pr merge`, `gh @a`) is refused whe
 Text arguments (a PR body, a commit message) are blanked first, so the words in them stay data (`ownerOnlyStrict` in
 [server/guard.ts](../server/guard.ts)). `env -C`, `Push-Location` and `Set-Location -Path` move the folder it reads.
 
+**PowerShell commands are read by PowerShell's rules** (w11588, [server/powershellPaths.ts](../server/powershellPaths.ts)).
+The guard knows which tool runs the command. For the PowerShell tool a backslash is a plain character, so
+`cd V:\ffw\...\ffu; ff-pr merge 3675` reads as that folder; the backtick is the escape; and `$env:NAME` is the session's own
+value, as the command leaves it (`$env:TEMP = ...` earlier in the command counts). A command it is not sure how to read
+keeps its paths as written, which stays refused. `$env:GH_REPO` and `$env:GIT_*` set in the command count as they do in
+Bash, except that one literal `$env:GH_REPO = 'owner/repo'` is read as that repository.
+
+**The line that enters an ffu slot is read** (w11598, [server/ffuSlotLine.ts](../server/ffuSlotLine.ts)), for Bash and the
+Monitor tool: `eval "$(ffu-slot where)"; cd "${FFU_DIR:?no ffu slot}" || exit 1; git push origin HEAD`, or the same with
+`ffu-slot take ...`. The guard does not run `ffu-slot`. It judges the command once for each slot the line may name (`where`:
+the slots this session holds; `take`: every slot on the machine) and once for a line that failed, which leaves the shell in
+its old folder; a refusal in any of them refuses the command. `${FFU_DIR:?}` ends the command when it is empty, so what
+follows it is not judged in the old folder. That is why `eval "$(ffu-slot where)" && git push` without the `cd` is refused
+from a folder that is not a repository. A command that changes FFU_DIR, PATH or an `FF_*` variable, sources a file, or puts
+the line in a subshell, a pipeline, a function or an `if`, is judged as written, which refuses it. `${NAME:?text}` of any other
+variable is read as `${NAME}`.
+
+**A `gh api` path with a variable** passes for a read when the owner and the repository are written out and only a later part
+is a variable: `gh api "repos/Final-Factory/ffu/contents/$f?ref=<sha>"`. In Bash the path must be in double quotes (an
+unquoted value can split into more arguments, such as `-X PUT`). A variable or `$(...)` in the owner or repository, or a
+value with `..` shown in the same command, is refused.
+
+The plain form that always reads: `cd` into the clone, then `ff-pr merge <n>`. The refusals say so.
+
 ### When the people change
 
 A worker whose process was started with the right restarts without it before its next turn when its people change: a
@@ -67,6 +91,10 @@ gets no ruleset for now ("No ruleset for now."). So the credential and GitHub-si
 what to reach for if that changes. A person with no portal login (a player through FFBox, a Discord user) holds no owner
 role, so a worker they drove counts as a member's (Ben, same card: "yes. only people give logins can access this portal").
 
+**Since then (w11633, lothsahn):** "We should only use GitHub from the vault". A run uses its person's vault token; the
+machine's own login is lent only to a run with none, and only while `machines.githubVaultOnly` is off ([vault.md](vault.md)
+13.9). The command checks stand as they were.
+
 - **The credential.** A member's run holds an owner's GitHub token: the machine's gh login, or the vault token it was
   given. Code the worker runs (a node or python script, a build step, a test, a curl the guard does not recognise) can use
   that token directly. The real fix is a token that cannot write the repo: an organisation GitHub App installation token
@@ -80,6 +108,10 @@ role, so a worker they drove counts as a member's (Ben, same card: "yes. only pe
   decoded string piped to a shell, a script file it writes and runs, an alias or function from an earlier command. Two
   reviews found many such spellings; each one found is refused and tested, but the list cannot be complete. Only the token
   and the ruleset (not chosen for now) would close them.
+- **A value only the run knows.** In a write with its flag first (`gh api -X PUT repos/Final-Factory/ffu/$p`) the owner and
+  repository are judged as written; a `$p` read from a file or an earlier command that holds `../../ff-factory/...` is not
+  seen (one written in the same command is refused). In Bash, `GIT_DIR=<clone>/.git ff-pr merge <n>` aims ff-pr at another
+  clone and is not read; in PowerShell it is refused (w11588).
 - **The daemon's own pushes.** When a worker stops, the daemon saves its unpushed commits by pushing the branch to the
   clone's `origin` (machine/saveWork.ts, switchBranch.ts, moveRescue.ts). A member's worker that cloned FF Factory's
   repository itself gets its feature branch saved there. A branch alone changes nothing on `main`: a PR or a merge of it

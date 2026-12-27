@@ -41,6 +41,8 @@ const KEEP_CLOSED = 300;
  * could no longer be reopened, listed or named by id within its seven).
  */
 export const KEEP_CLOSED_MS = 7 * 86_400_000;
+/** w10896: a closed request about a light folder's unsaved work is what keeps a second one for the same content from being filed. */
+export const KEEP_FOLDER_MS = 90 * 86_400_000;
 /** Never more closed ones than this, whatever their age: the file is rewritten on every change. */
 const MAX_CLOSED = 2000;
 
@@ -67,6 +69,42 @@ export function normalizeTitle(t: string): string {
  * ffintake report id is `report:<id>`.
  */
 export function textKeys(text: string, knownBranches: readonly string[] = [], notThreads: ReadonlySet<string> = new Set()): string[] {
+  return keysIn(readText(text, notThreads), branchNames(knownBranches));
+}
+
+/** What textKeys reads in a text whatever branches there are now: kept per record by Orchestrators.pool (w10983). */
+export interface TextRead {
+  keys: readonly string[];
+  lower: string;
+  /** The words of the text that could be a branch's name, each standing alone where it first appears; read on first use. */
+  branchy?: ReadonlySet<string>;
+}
+
+/** The branches that may be keys, lower case. A branch named like a plain word ("docs", "audio") would match ordinary text: only branch-like names count. */
+export function branchNames(knownBranches: readonly string[]): string[] {
+  const names = knownBranches.map((b) => b.trim().toLowerCase());
+  return [...new Set(names)].filter((n) => n.length >= 4 && /[/\d-]/.test(n) && !['develop', 'main', 'master', 'detached head'].includes(n));
+}
+
+/** Whether `name` stands alone in `lower` where it first appears. */
+function standsAlone(lower: string, name: string): boolean {
+  const at = lower.indexOf(name);
+  const edge = (i: number) => i < 0 || i >= lower.length || !/[\w/.-]/.test(lower[i]);
+  return at >= 0 && edge(at - 1) && edge(at + name.length);
+}
+
+/** A read text's keys, with the ones of these branches (branchNames). */
+export function keysIn(read: TextRead, branches: readonly string[]): string[] {
+  const keys = [...read.keys];
+  if (!branches.length) return keys;
+  read.branchy ??= new Set((read.lower.match(/[\w/.-]{4,}/g) ?? []).filter((w) => /[/\d-]/.test(w) && standsAlone(read.lower, w)));
+  // A name with another character in it ("a+b-1") is no single word of the text: looked for as it is.
+  for (const name of branches) if (/^[\w/.-]+$/.test(name) ? read.branchy.has(name) : standsAlone(read.lower, name)) keys.push(`branch:${name}`);
+  return keys;
+}
+
+/** The part of textKeys that depends on the text alone. */
+export function readText(text: string, notThreads: ReadonlySet<string> = new Set()): TextRead {
   const keys = new Set<string>();
   const thread = (id: string) => {
     if (!notThreads.has(id)) keys.add(`discord:${id}`);
@@ -89,16 +127,26 @@ export function textKeys(text: string, knownBranches: readonly string[] = [], no
   for (const m of text.matchAll(/\/pull\/(\d{1,6})\b/g)) prs.add(Number(m[1]));
   for (const n of prs) keys.add(`pr:${n}`);
   for (const m of text.matchAll(/(?<![\w&])#(\d{1,6})\b/g)) if (!prs.has(Number(m[1]))) keys.add(`ref:${Number(m[1])}`);
-  const lower = text.toLowerCase();
-  for (const b of knownBranches) {
-    const name = b.trim().toLowerCase();
-    // A branch named like a plain word ("docs", "audio") would match ordinary text: only branch-like names count.
-    if (name.length < 4 || !/[/\d-]/.test(name) || ['develop', 'main', 'master', 'detached head'].includes(name)) continue;
-    const at = lower.indexOf(name);
-    const edge = (i: number) => i < 0 || i >= lower.length || !/[\w/.-]/.test(lower[i]);
-    if (at >= 0 && edge(at - 1) && edge(at + name.length)) keys.add(`branch:${name}`);
+  return { keys: [...keys], lower: text.toLowerCase() };
+}
+
+/**
+ * w10983: what was worked out of a record's text, kept while the text is the same (and gone with the record). Every filing
+ * compares with some thousand requests, workers and commits, and reading all their texts again for each one held the
+ * portal's main thread for up to 2.2 s. `made` counts what was worked out, for tests.
+ */
+export class PerRecord<T> {
+  made = 0;
+  private readonly kept = new WeakMap<object, { text: string; value: T }>();
+
+  of(record: object, text: string, make: () => T): T {
+    const had = this.kept.get(record);
+    if (had?.text === text) return had.value;
+    this.made++;
+    const value = make();
+    this.kept.set(record, { text, value });
+    return value;
   }
-  return [...keys];
 }
 
 /**
@@ -173,7 +221,7 @@ export function words(text: string): Set<string> {
   );
 }
 
-function jaccard(a: Set<string>, b: Set<string>): number {
+function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
   if (!a.size || !b.size) return 0;
   let common = 0;
   for (const w of a) if (b.has(w)) common++;
@@ -188,7 +236,12 @@ export interface PoolEntry {
   keys: string[];
   /** Extra text its words are taken from (a worker's sandbox label); the title's words always count. */
   text?: string;
+  /** `words` of its title and text, when its maker keeps them (Orchestrators.pool); else worked out here. */
+  words?: ReadonlySet<string>;
 }
+
+/** The text a pool entry's words are taken from. */
+export const entryText = (e: Pick<PoolEntry, 'title' | 'text'>) => `${e.title} ${e.text ?? ''}`;
 
 const keyName = (k: string) => {
   const [kind, v] = [k.slice(0, k.indexOf(':')), k.slice(k.indexOf(':') + 1)];
@@ -196,7 +249,7 @@ const keyName = (k: string) => {
 };
 
 /** How much `e` overlaps a request with these keys and title, and why; undefined below the listing bar. */
-export function overlapOf(req: { keys: readonly string[]; title: string }, e: PoolEntry): WorkOverlap | undefined {
+export function overlapOf(req: { keys: readonly string[]; title: string }, e: PoolEntry, reqWords: ReadonlySet<string> = words(req.title)): WorkOverlap | undefined {
   const shared = req.keys.filter((k) => e.keys.includes(k));
   // w2358: two requests that both name a third (w2346..w2355, each brief "Measured by w2332 on m3") are siblings of one
   // parent, not the same work: start_agent read "same request w2332, strong" for w2346 against w2334, w2336, w2337 and w2344.
@@ -204,7 +257,7 @@ export function overlapOf(req: { keys: readonly string[]; title: string }, e: Po
   const sibling = (k: string) => e.kind === 'work' && k.startsWith('work:') && k !== `work:${e.ref.toLowerCase()}`;
   const identity = shared.find((k) => IDENTITY.test(k) && !sibling(k));
   const parent = shared.find(sibling);
-  const sim = jaccard(words(req.title), words(`${e.title} ${e.text ?? ''}`));
+  const sim = jaccard(reqWords, e.words ?? words(entryText(e)));
   // A shared spec or "#N" says the same subject, not the same work: strong only with a similar title.
   const spec = shared.find((k) => k.startsWith('spec:') || k.startsWith('ref:'));
   let score = sim;
@@ -220,8 +273,9 @@ export function overlapOf(req: { keys: readonly string[]; title: string }, e: Po
 
 /** The five strongest overlaps of a request with the pool. */
 export function findOverlaps(req: { keys: readonly string[]; title: string }, pool: readonly PoolEntry[]): WorkOverlap[] {
+  const reqWords = words(req.title);
   return pool
-    .map((e) => overlapOf(req, e))
+    .map((e) => overlapOf(req, e, reqWords))
     .filter((o): o is WorkOverlap => !!o)
     .sort((a, b) => b.score - a.score || a.ref.localeCompare(b.ref))
     .slice(0, 5);
@@ -353,6 +407,33 @@ export const names = (rs: readonly Requester[]) => (rs.length <= 2 ? rs.map((r) 
 /** A log line: "10:02 filed by Lothsahn". */
 export const logLine = (now: Date, text: string) => `${now.toISOString().slice(11, 16)} ${clip(oneLine(text), 300)}`;
 
+const LOG_TIME_RE = /^\d{2}:\d{2} /;
+const LOG_REPEAT_RE = / \(x(\d+)\)$/;
+
+/**
+ * Append a stamped log line to a request's log, keeping at most `max` entries (default 40).
+ * w11361: an identical consecutive line (same clipped body text, regardless of minute stamp)
+ * updates the last entry's timestamp and increments its repeat count (`(x2)`, `(x3)`, …)
+ * instead of appending a new entry, so no loop can wipe a request's history.
+ */
+export function appendWorkLog(log: readonly string[], now: Date, text: string, max = 40): string[] {
+  const body = clip(oneLine(text), 300);
+  const hhmm = now.toISOString().slice(11, 16);
+  if (log.length > 0) {
+    const prev = log[log.length - 1]!;
+    if (LOG_TIME_RE.test(prev)) {
+      const prevRest = prev.slice(6);
+      const m = LOG_REPEAT_RE.exec(prevRest);
+      const prevBody = m ? prevRest.slice(0, m.index) : prevRest;
+      if (prevBody === body) {
+        const count = (m ? Number(m[1]) : 1) + 1;
+        return [...log.slice(0, -1), `${hhmm} ${body} (x${count})`].slice(-max);
+      }
+    }
+  }
+  return [...log, `${hhmm} ${body}`].slice(-max);
+}
+
 /**
  * A live state as the lists say it: "Waiting on input on Ben (…)", "Blocked on w633 finishing (…)", and a Queued
  * request while a computer that could take it has room flagged loudly (w643).
@@ -415,7 +496,7 @@ export const reportRule = (w: Partial<Pick<WorkItem, 'id' | 'report'>>) =>
  */
 export const doneRule = (w: Pick<WorkItem, 'id'>) =>
   ` Every report you end a turn with is kept whole in ${w.id}'s Findings / outcome record (w3706), which list_work and read_work show to the people and workers after you: write it to stand alone (what you found or did, the numbers with their basis, the PRs and commits, what is still open).` +
-  ` When every step of ${w.id} is finished, the steps after the merge included (a check, an audit, a release's notes), end your report with a line \`DONE: ${w.id}\` (one line per request, several allowed). The ledger closes it on that line, with your report as the note, and tells you what is missing instead while a PR of it is open or the report does not say how a step after the merge went. Never write it while something is left: end with a line \`${w.id}: still open: <what is left>\` instead. Your DONE report also carries a line \`Learned: <the file or PR where you wrote down what ${w.id} taught you>\` or \`Learned: nothing new\` (CLAUDE.md's "Before every DONE" says what needs one and where it goes); the ledger refuses a DONE without it, and \`nothing new\` on a request a person reopened. If your work also finishes another request that ${w.id} names or takes over (another person's included), add a \`DONE:\` line for that one too. A request you find fully covered by other work (another request, a PR, a fix already on master) is closed, not left open: close its open PRs with a comment naming what supersedes them, and end with a line \`SUPERSEDED: <its id> by <what covers it>\` (w3248): the ledger closes it with that note when it is yours or ${w.id} names it, else hands it to the dispatcher.`;
+  ` When every step of ${w.id} is finished, the steps after the merge included (a check, an audit, a release's notes), end your report with \`DONE: ${w.id}\` (one per request). The ledger closes it on that line and tells you what is missing instead while a PR of it is open or the report does not say how a step after the merge went. Never write it while something is left: end with a line \`${w.id}: still open: <what is left>\` instead. Your DONE report also carries a line \`Learned: <the file or PR where you wrote down what ${w.id} taught you>\`, \`Learned: problem: <what got in the way>\` or \`Learned: nothing new\` (CLAUDE.md's "Before every DONE" says what needs one and where it goes); the ledger refuses a DONE without it, and \`nothing new\` or \`problem:\` on a request a person reopened. If your work also finishes another request that ${w.id} names or takes over (another person's included), add a \`DONE:\` line for that one too. A request you find fully covered by other work (another request, a PR, a fix already on master) is closed, not left open: close its open PRs with a comment naming what supersedes them, and end with a line \`SUPERSEDED: <its id> by <what covers it>\` (w3248): the ledger closes it with that note when it is yours or ${w.id} names it, else hands it to the dispatcher.`;
 
 /** The message the dispatcher gets for a new request. */
 export function requestNotice(w: WorkItem, blocking: WorkOverlap[] = []): string {
@@ -500,12 +581,13 @@ export function dispatchNotice(w: WorkItem, what: string, note?: string): string
 
 /**
  * Keep every open item, the newest `keepClosed` closed ones, and every one closed within KEEP_CLOSED_MS (MAX_CLOSED at
- * most); returns the ids to drop.
+ * most), and those about a light folder's unsaved work for KEEP_FOLDER_MS; returns the ids to drop.
  */
 export function pruneIds(items: Iterable<WorkItem>, keepClosed = KEEP_CLOSED, now = Date.now()): string[] {
   const closed = [...items].filter((w) => !isOpen(w) && w.status !== 'stalled').sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const recent = closed.filter((w) => now - (Date.parse(w.updatedAt) || 0) < KEEP_CLOSED_MS).length;
-  return closed.slice(Math.min(MAX_CLOSED, Math.max(keepClosed, recent))).map((w) => w.id);
+  const ofFolder = (w: WorkItem) => !!(w.folderSave || w.foldersTold || w.foldersAsked) && now - (Date.parse(w.updatedAt) || 0) < KEEP_FOLDER_MS;
+  return closed.slice(Math.min(MAX_CLOSED, Math.max(keepClosed, recent))).filter((w) => !ofFolder(w)).map((w) => w.id);
 }
 
 /** Open items first (question, new, queued, blocked, active; by priority, then oldest), then closed ones, newest first. */
@@ -728,6 +810,7 @@ export function handoverNote(w: Pick<WorkItem, 'id'>, h: Handover): string {
       ? `Restarted (w6768): ${w.id}'s worker ${b.session} no longer exists, so at ${b.at.slice(0, 16).replace('T', ' ')} UTC FF Factory started this new worker on ${b.to}: ${b.why} (${b.how}).`
       : `${b.to ? (b.how.includes('w2046') ? 'Moved (w2046)' : 'Moved (w1600)') : 'Handed back (w1532)'}: ${w.id} was taken off worker ${b.session} on ${b.from} at ${b.at.slice(0, 16).replace('T', ' ')} UTC, because ${b.to ? `it moves to ${b.to}: ${b.why}` : `that machine is ${b.why}`} (${b.how}).`;
     lines.push(`${head} ${b.branch ? `Continue from its branch ${b.branch}: check that your sandbox (or clone) is on it with its pushed commits (git status, git log -3), and fetch and check it out if not, before you change anything.` : 'Its branch is unknown: find its pushed work by the request id (git branch -r, its PRs) before you start over.'} Its worker's note: ${b.note}${b.saved ? ` (${b.saved})` : ''}. Read its log with read_work ${w.id}.`);
+    if (b.rescuedTo) lines.push(`Note (w11344): worker ${b.rescuedTo.worker} (on ${b.rescuedTo.request}) already received the rescued work from ${b.session}; check its progress or PRs before redoing commits it may already hold.`);
     if (b.message) lines.push(`The message that was waiting for it when it was handed back, now yours:\n~~~text\n${b.message}\n~~~`);
   }
   if (h.related.length) {

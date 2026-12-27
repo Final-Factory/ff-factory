@@ -10,14 +10,14 @@ cd "$(dirname "$0")/../../.."
 units=0
 [ "${1:-}" != --units ] || units=1
 
-scripts=(deploy/vm/host/install.sh deploy/vm/host/uninstall.sh deploy/vm/host/vm-rollback.sh deploy/vm/host/fff-vm deploy/vm/host/lib.sh deploy/vm/host/pathwatch.sh
+scripts=(deploy/vm/host/install.sh deploy/vm/host/uninstall.sh deploy/vm/host/vm-rollback.sh deploy/vm/host/vm-grow-disk.sh deploy/vm/host/fff-vm deploy/vm/host/lib.sh deploy/vm/host/pathwatch.sh
   deploy/vm/host/answers.sh deploy/vm/host/guest.sh deploy/vm/host/vault.sh deploy/vm/host/machine-ssh.sh deploy/vm/guest/fff-machine-ssh
   deploy/vm/host/fff-vm.conf.example deploy/vm/guest/install.sh deploy/vm/guest/fffctl deploy/vm/guest/fff-update deploy/vm/guest/fff-health
   deploy/vm/guest/fff-backup deploy/vm/guest/fff-backup-drill deploy/vm/guest/fff-base-refresh deploy/vm/guest/fff-migrate deploy/vm/guest/fff-migrate-h4 deploy/vm/guest/lib.sh deploy/vm/guest/fff.conf.example
-  deploy/vm/test/lint.sh deploy/vm/test/ci-vm-e2e.sh deploy/vm/test/fff-vm-nightly.test.sh deploy/vm/test/fff-vm-path.test.sh deploy/vm/test/fff-machine-ssh.test.sh
+  deploy/vm/test/lint.sh deploy/vm/test/ci-vm-e2e.sh deploy/vm/test/fff-vm-nightly.test.sh deploy/vm/test/vm-grow-disk.test.sh deploy/vm/test/fff-vm-path.test.sh deploy/vm/test/fff-machine-ssh.test.sh
   deploy/vm/guest/fff-ops-launch deploy/vm/guest/fff-agent-launch deploy/vm/guest/fff-agent-views deploy/vm/guest/fff-cell deploy/vm/guest/fff-ops-priv deploy/vm/guest/fff-ops-ssh deploy/vm/guest/fff-ops-scp-ssh deploy/vm/guest/fff-ops-sync
   deploy/vm/guest/ops-bin/ssh deploy/vm/guest/ops-bin/fffctl deploy/vm/guest/ops-bin/scp deploy/vm/guest/ops-bin/sftp deploy/vm/guest/ops-bin/fff-machine-ssh deploy/vm/test/fff-ops.test.sh
-  deploy/vm/test/fff-ops-socket.test.sh deploy/vm/guest/fff-watchdog deploy/vm/test/fff-watchdog.test.sh deploy/vm/test/fff-health.test.sh deploy/vm/test/fff-units.test.sh deploy/vm/test/fff-vault-sync.test.sh deploy/vm/test/fff-vault-add.test.sh deploy/vm/test/fff-conf.test.sh deploy/vm/test/fff-disk-usage.test.sh deploy/vm/test/fff-update.test.sh deploy/vm/test/fff-fence-check.test.sh deploy/vm/test/fff-root-links.test.sh deploy/vm/test/fff-apt-keys.test.sh deploy/vm/test/fff-config-host.test.sh deploy/vm/test/fff-agents.test.sh deploy/vm/test/fff-migrate-h4.test.sh)
+  deploy/vm/test/fff-ops-socket.test.sh deploy/vm/guest/fff-watchdog deploy/vm/guest/fff-stop-note deploy/vm/test/fff-stop-note.test.sh deploy/vm/test/fff-base-clone.test.sh deploy/vm/test/fff-cell-logs.test.sh deploy/vm/test/fff-cell-start.test.sh deploy/vm/test/fff-watchdog.test.sh deploy/vm/test/fff-health.test.sh deploy/vm/test/fff-units.test.sh deploy/vm/test/fff-vault-sync.test.sh deploy/vm/test/fff-vault-add.test.sh deploy/vm/test/fff-conf.test.sh deploy/vm/test/fff-disk-usage.test.sh deploy/vm/test/fff-migrate-leftovers.test.sh deploy/vm/test/fff-update.test.sh deploy/vm/test/fff-fence-check.test.sh deploy/vm/test/fff-root-links.test.sh deploy/vm/test/fff-apt-keys.test.sh deploy/vm/test/fff-config-host.test.sh deploy/vm/test/fff-agents.test.sh deploy/vm/test/fff-migrate-h4.test.sh)
 for f in "${scripts[@]}"; do bash -n "$f"; done
 echo "bash -n: ${#scripts[@]} files parse"
 shellcheck --version | sed -n 2p
@@ -26,27 +26,37 @@ echo "shellcheck: clean"
 # The pre-push check (scripts/prepush.ts, w924) wants only the parse and shellcheck, not the tests below.
 [ "${1:-}" != --shellcheck-only ] || exit 0
 # Every executable script really is executable in git (the installers copy modes from the checkout).
-for f in deploy/vm/host/install.sh deploy/vm/host/uninstall.sh deploy/vm/host/vm-rollback.sh deploy/vm/host/fff-vm deploy/vm/guest/install.sh \
+for f in deploy/vm/host/install.sh deploy/vm/host/uninstall.sh deploy/vm/host/vm-rollback.sh deploy/vm/host/vm-grow-disk.sh deploy/vm/host/fff-vm deploy/vm/guest/install.sh \
   deploy/vm/guest/fffctl deploy/vm/guest/fff-update deploy/vm/guest/fff-health deploy/vm/guest/fff-backup deploy/vm/guest/fff-backup-drill deploy/vm/guest/fff-base-refresh \
   deploy/vm/guest/fff-migrate deploy/vm/guest/fff-migrate-h4 deploy/vm/host/machine-ssh.sh deploy/vm/guest/fff-machine-ssh deploy/vm/test/lint.sh deploy/vm/test/ci-vm-e2e.sh \
-  deploy/vm/test/fff-vm-nightly.test.sh deploy/vm/test/fff-vm-path.test.sh deploy/vm/test/fff-machine-ssh.test.sh deploy/vm/guest/fff-ops-launch deploy/vm/guest/fff-agent-launch deploy/vm/guest/fff-agent-views deploy/vm/guest/fff-cell deploy/vm/guest/fff-ops-priv   deploy/vm/guest/fff-ops-ssh deploy/vm/guest/fff-ops-scp-ssh deploy/vm/guest/fff-ops-sync deploy/vm/guest/ops-bin/ssh deploy/vm/guest/ops-bin/fffctl deploy/vm/guest/ops-bin/scp deploy/vm/guest/ops-bin/sftp deploy/vm/guest/ops-bin/fff-machine-ssh deploy/vm/test/fff-ops.test.sh deploy/vm/test/fff-ops-socket.test.sh deploy/vm/guest/fff-watchdog deploy/vm/test/fff-watchdog.test.sh deploy/vm/test/fff-health.test.sh deploy/vm/test/fff-units.test.sh deploy/vm/test/fff-vault-sync.test.sh deploy/vm/test/fff-vault-add.test.sh deploy/vm/test/fff-conf.test.sh deploy/vm/test/fff-disk-usage.test.sh deploy/vm/test/fff-update.test.sh deploy/vm/test/fff-fence-check.test.sh deploy/vm/test/fff-root-links.test.sh deploy/vm/test/fff-apt-keys.test.sh deploy/vm/test/fff-config-host.test.sh deploy/vm/test/fff-agents.test.sh deploy/vm/test/fff-migrate-h4.test.sh; do
+  deploy/vm/test/fff-vm-nightly.test.sh deploy/vm/test/vm-grow-disk.test.sh deploy/vm/test/fff-vm-path.test.sh deploy/vm/test/fff-machine-ssh.test.sh deploy/vm/guest/fff-ops-launch deploy/vm/guest/fff-agent-launch deploy/vm/guest/fff-agent-views deploy/vm/guest/fff-cell deploy/vm/guest/fff-ops-priv   deploy/vm/guest/fff-ops-ssh deploy/vm/guest/fff-ops-scp-ssh deploy/vm/guest/fff-ops-sync deploy/vm/guest/ops-bin/ssh deploy/vm/guest/ops-bin/fffctl deploy/vm/guest/ops-bin/scp deploy/vm/guest/ops-bin/sftp deploy/vm/guest/ops-bin/fff-machine-ssh deploy/vm/test/fff-ops.test.sh deploy/vm/test/fff-ops-socket.test.sh deploy/vm/guest/fff-watchdog deploy/vm/guest/fff-stop-note deploy/vm/test/fff-stop-note.test.sh deploy/vm/test/fff-base-clone.test.sh deploy/vm/test/fff-cell-logs.test.sh deploy/vm/test/fff-cell-start.test.sh deploy/vm/test/fff-watchdog.test.sh deploy/vm/test/fff-health.test.sh deploy/vm/test/fff-units.test.sh deploy/vm/test/fff-vault-sync.test.sh deploy/vm/test/fff-vault-add.test.sh deploy/vm/test/fff-conf.test.sh deploy/vm/test/fff-disk-usage.test.sh deploy/vm/test/fff-migrate-leftovers.test.sh deploy/vm/test/fff-update.test.sh deploy/vm/test/fff-fence-check.test.sh deploy/vm/test/fff-root-links.test.sh deploy/vm/test/fff-apt-keys.test.sh deploy/vm/test/fff-config-host.test.sh deploy/vm/test/fff-agents.test.sh deploy/vm/test/fff-migrate-h4.test.sh; do
   [ "$(git ls-files -s "$f" | cut -c1-6)" = 100755 ] || { echo "$f is not executable in git (git update-index --chmod=+x)"; exit 1; }
 done
 python3 -m json.tool deploy/vm/guest/config.vm.example.json >/dev/null && echo "config.vm.example.json: valid JSON"
 # fff-vm nightly applying fff-vm.conf's size, against a fake libvirt (w537). It needs jq; a throwaway machine gets it.
 if [ "$units" = 1 ] && ! command -v jq >/dev/null; then apt-get install -y -q jq >/dev/null; fi
 deploy/vm/test/fff-vm-nightly.test.sh
+# The disk's grow (w11624): what it refuses, the order it works in, a second run after a stop, against a fake zfs and libvirt.
+deploy/vm/test/vm-grow-disk.test.sh
 # The path from the internet to the portal (w681): fff-vm watch's checks and repairs, against recorded command output.
 deploy/vm/test/fff-vm-path.test.sh
 # The portal's ssh aliases and pinned host keys for the machines (w537), against fake machines.
 deploy/vm/test/fff-machine-ssh.test.sh
 # The orchestration worker's launcher and wrappers (w597), against a fake claude and a fake ssh.
 deploy/vm/test/fff-ops.test.sh
+# `fffctl base-clone` (w11649): check, save, remove and restore against a fixture; git, node.
+deploy/vm/test/fff-base-clone.test.sh
+# `fffctl cell logs` (w11542): what reaches journalctl, what is refused, both redactor passes, only the cell's OOM kills; jq, node.
+deploy/vm/test/fff-cell-logs.test.sh
 # The unit watchdog (w698): restarts, back-off, give-up, what it leaves alone, against a fake systemctl; needs jq and node.
 deploy/vm/test/fff-watchdog.test.sh
+# A project's stopped portal started again (w11544): what it changes, what it refuses, against a fake systemctl; needs jq.
+deploy/vm/test/fff-cell-start.test.sh
 # The health restart (w1377): the count, the back-off within the hour, the diagnostics line, the grace and the hold, against a
 # fake systemctl and curl.
 deploy/vm/test/fff-health.test.sh
+# What asked for the portal's stop, and the needrestart setting (w11015), against a fake ps; needs perl.
+deploy/vm/test/fff-stop-note.test.sh
 # The host side of the vault (w744): fff-vm vault-sync and the installer's sync agree, claude-tokens/ alone, nothing removed
 # whose file exists, the installed scripts follow the checkout; and (w749) the copy of the VM's own entries to the host, the
 # conflict rule, removal for good.
@@ -55,6 +65,8 @@ deploy/vm/test/fff-vault-sync.test.sh
 deploy/vm/test/fff-vault-add.test.sh
 # `fffctl disk-usage` (w2267): sizes, counts and dates only, nothing written, no file's text, logs counted by program.
 deploy/vm/test/fff-disk-usage.test.sh
+# `fffctl migrate --leftovers` and --remove-leftovers (w11650): each starts what it says, and the check never the removal.
+deploy/vm/test/fff-migrate-leftovers.test.sh
 # What the portal's own account can open (w5506): fffctl fence-check, unprivileged.
 deploy/vm/test/fff-fence-check.test.sh
 # fff-update's trust in what it runs as root (w5505): the move to root's clone and releases, release_problem's refusals,

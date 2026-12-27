@@ -1,6 +1,6 @@
 import { at, atOrHub, BASE, hub, isHubPath, onBaseChange, socketUrl } from './base';
 import { SOCKET_PING_MS } from '../../shared/types';
-import type { ModelListView, ModelTiers } from '../../shared/types';
+import type { CellStartView, ModelListView, ModelTiers } from '../../shared/types';
 import type { AnyModelList, CatalogModel } from '../../shared/modelPriority';
 import { SOCKET_CLOSE_RESTART, SOCKET_CONNECT_TIMEOUT_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict, socketWakeAction } from '../../shared/socketPolicy';
 import type {
@@ -35,14 +35,17 @@ import type {
   TranscriptEvent,
   VaultEntryMeta,
   VaultLending,
+  VaultShare,
   VaultView,
   AgySignInView,
   AgyAccountHealth,
   WorkPriority,
   UserRole,
 } from '../../shared/types';
+import type { ForMe } from '../../shared/forMe';
 import type { TranscribeRequest, TranscribeResult, VoiceStatus } from '../../shared/voice';
 import type { SpendReportReply, SpendRequestReply, SpendSummaryReply } from '../../shared/spend';
+import type { CiScoreboardReply, MainBreakSummary } from '../../shared/ciMetrics';
 
 export class UnauthorizedError extends Error {
   constructor() {
@@ -168,12 +171,18 @@ export type ProjectTab = { id: string; name: string; role: UserRole; path: strin
 export type Me = { username?: string; displayName?: string; role?: UserRole; admin?: boolean; projects?: ProjectTab[] };
 /** A login with every grant (server/auth.ts AccountInfo). */
 export type Account = { userId: string; displayName: string; admin: boolean; portal: boolean; projects: Record<string, UserRole> };
-export type AdminProject = { id: string; name: string; builtIn?: true; archived?: true; cell?: { port?: number; url?: string; machine?: string }; importLogins?: boolean; machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full' }> };
+export type AdminProject = { id: string; name: string; builtIn?: true; archived?: true; cell?: { port?: number; url?: string; machine?: string }; importLogins?: boolean; machines?: Record<string, { cap?: number; reserve?: number; profile?: 'light' | 'full'; lapsed?: boolean; pendingAssign?: boolean; leaving?: boolean }> };
 /** w8913 S2c: a cell's request root has not taken yet, and root's last answer. */
-export type CellState = { pending?: 'create' | 'archive'; last?: { action: 'create' | 'archive'; ok: boolean; error?: string; at: string } };
+export type CellState = { pending?: 'create' | 'archive' | 'start'; last?: { action: 'create' | 'archive' | 'start'; ok: boolean; error?: string; at: string } };
 /** w8986: an enrolled computer, and why it cannot take a project now (offline, no child daemons). */
 export type EnrolledMachine = { id: string; refusal?: string };
-export type PeopleView = { people: Account[]; projects: AdminProject[]; cells?: Record<string, CellState>; machines?: EnrolledMachine[] };
+export type PeopleView = { people: Account[]; projects: AdminProject[]; cells?: Record<string, CellState>; machines?: EnrolledMachine[]; ownerMachines?: OwnerMachinesSetting };
+/** w11546: whether project owners connect computers to their own project, and whose each computer is (server/ownerMachines.ts). */
+export type OwnerMachinesMode = 'off' | 'own' | 'all';
+export type OwnerMachinesSetting = { mode: OwnerMachinesMode; owners: Record<string, string> };
+/** w11546: a computer as a project's owner sees it: theirs to use, what the project has there, and the room others leave. */
+export type ProjectComputer = { id: string; name?: string; online: boolean; usable: boolean; share?: { cap: number; reserve: number; profile?: 'light' | 'full'; lapsed?: true; pendingAssign?: true }; room?: { slots: number; maxCap: number; maxReserve: number }; refusal?: string };
+export type ProjectComputers = { on: boolean; profile?: 'light' | 'full'; machines: ProjectComputer[] };
 
 /** One of a machine's sandboxes (the portal holds none itself, w510; a machine alone, its main clone, is refused, w536). */
 export type BranchTarget = { machine: string; sandbox?: string };
@@ -245,7 +254,9 @@ export const api = {
   hubMe: () => request<Me>('GET', hub('/api/me')),
   /** The projects this login can open, for the tab bar (w8913, server/projects.ts tabsFor). */
   /** `user`: the login the hub answered, which the page keeps the bar's copy under (shared/tabsCopy.ts, w8938). */
-  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean; portal?: boolean; user?: string }>('GET', hub('/api/projects')),
+  projects: () => request<{ projects: ProjectTab[]; current: string; admin?: boolean; portal?: boolean; portalWaiting?: number; mark?: string; user?: string }>('GET', hub('/api/projects')),
+  /** w11643: a mark that moves when a count on the tab bar may have (cheap: asked every few seconds). */
+  projectsMark: () => request<{ mark: string }>('GET', hub('/api/projects/waiting')),
   /** w8913 (docs/multi-project.md): the people of every project and their grants; admins only (403 otherwise). */
   people: () => request<PeopleView>('GET', hub('/api/admin/people')),
   /** A new login with its grants; the answer carries a one-time link to set its password. */
@@ -257,10 +268,15 @@ export const api = {
   addProject: (p: { id: string; name: string; url?: string; machine?: string }) => request<{ project: AdminProject; warning?: string }>('POST', hub('/api/admin/projects'), p),
   /** w8913 S5a: bring in the logins a portal from another computer had (with their passwords), now. */
   importLogins: (id: string) => request<{ import: { added: string[]; kept: { username: string; why: string }[]; refused: { username: string; why: string }[] } }>('POST', hub(`/api/admin/projects/${enc(id)}/import-logins`)),
+  /** w11544: whether an owner can start this project's stopped portal, and the start itself. */
+  projectStart: (id: string) => request<CellStartView>('GET', hub(`/api/projects/${enc(id)}/start`)),
+  startProject: (id: string) => request<CellStartView>('POST', hub(`/api/projects/${enc(id)}/start`)),
   updateProject: (id: string, p: { name?: string; archived?: boolean }) => request<{ project: AdminProject }>('PUT', hub(`/api/admin/projects/${enc(id)}`), p),
   // w8913 S3: a machine assigned to a project (its child daemon starts there) with its cap and reserve, or unassigned.
-  assignMachine: (id: string, machine: string, share: { cap?: number; reserve?: number }) => request<{ project: AdminProject; warning?: string }>('PUT', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`), share),
-  unassignMachine: (id: string, machine: string) => request<{ project: AdminProject; warning?: string }>('DELETE', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`)),
+  assignMachine: (id: string, machine: string, share: { cap?: number; reserve?: number; profile?: 'light' | 'full' }) => request<{ project: AdminProject; warning?: string; pendingAssign?: boolean }>('PUT', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`), share),
+  unassignMachine: (id: string, machine: string) => request<{ project: AdminProject; warning?: string; leaving?: boolean }>('DELETE', hub(`/api/admin/projects/${enc(id)}/machines/${enc(machine)}`)),
+  projectComputers: (id: string) => request<ProjectComputers>('GET', hub(`/api/admin/projects/${enc(id)}/machines`)),
+  setOwnerMachines: (body: { mode?: OwnerMachinesMode; owners?: Record<string, string | null> }) => request<{ ownerMachines: OwnerMachinesSetting }>('PUT', hub('/api/admin/owner-machines'), body),
   personLink: (username: string) => request<{ link: string; expires: number }>('POST', hub(`/api/admin/people/${enc(username)}/link`)),
   /** w5907: sessions the page's state left out (older finished ones), by id; unknown ids are left out of the answer. */
   sessions: (ids: string[]) => request<SessionInfo[]>('GET', at(`/api/sessions?ids=${ids.map(enc).join(',')}`)),
@@ -272,6 +288,20 @@ export const api = {
   report: (id: string, rev?: number) => request<Report>('GET', at(`/api/reports/${encodeURIComponent(id)}${rev ? `?rev=${rev}` : ''}`)),
   spendRequest: (id: string) => request<SpendRequestReply>('GET', at(`/api/spend/request/${encodeURIComponent(id)}`)),
   spendReport: (days = 7, top = 10) => request<SpendReportReply>('GET', at(`/api/spend/report?days=${days}&top=${top}`)),
+  ciScoreboard: (o: { repo?: string; days?: number; compareDate?: string; comparePr?: number; compareDays?: number; includeRetired?: boolean } = {}) => {
+    const q = new URLSearchParams();
+    if (o.repo) q.set('repo', o.repo);
+    if (o.days) q.set('days', String(o.days));
+    if (o.compareDate) q.set('compareDate', o.compareDate);
+    if (o.comparePr) q.set('comparePr', String(o.comparePr));
+    if (o.compareDays) q.set('compareDays', String(o.compareDays));
+    if (o.includeRetired) q.set('includeRetired', '1');
+    return request<CiScoreboardReply>('GET', at(`/api/ci-metrics/scoreboard?${q.toString()}`));
+  },
+  ciBreaks: (repo = 'ffu', days = 7) =>
+    request<{ repo: string; days: number; breaks: MainBreakSummary[] }>('GET', at(`/api/ci-metrics/breaks?repo=${encodeURIComponent(repo)}&days=${days}`)),
+  ciAddMarker: (body: { repo: string; at?: string; pr?: number; request?: string; label: string }) =>
+    request<{ id: number; repo: string; at: string; pr: number | null; request: string | null; label: string }>('POST', at('/api/ci-metrics/markers'), body),
   // FFBox, as its connector reported it (docs/ffbox-integration.md): newest first.
   providerConversations: (limit = 100) => request<ProviderConversation[]>('GET', at(`/api/providers/ffbox/conversations?limit=${limit}`)),
   providerIntake: (limit = 200) => request<ProviderIntakeEvent[]>('GET', at(`/api/providers/ffbox/intake?limit=${limit}`)),
@@ -364,6 +394,7 @@ export const api = {
   setWorkPriority: (id: string, priority: WorkPriority) => request<{ id: string; priority: WorkPriority }>('POST', at(`/api/work/${encodeURIComponent(id)}/priority`), { priority }),
   /** w5577: a hand-up's card: file its follow-ups (through the viewer's own orchestrator) or drop them. */
   fileHandUps: (id: string) => request<{ id: string; text: string; left: number }>('POST', at(`/api/work/${encodeURIComponent(id)}/handups/file`), {}),
+  undoCardReview: (id: string, doneAt: string) => request<{ id: string; text: string }>('POST', at(`/api/work/${encodeURIComponent(id)}/card-review/undo`), { at: doneAt }),
   dropHandUps: (id: string, note?: string) => request<{ id: string; status: string }>('POST', at(`/api/work/${encodeURIComponent(id)}/handups/drop`), { note }),
   declineWork: (id: string, note?: string) => request<{ id: string; status: string }>('POST', at(`/api/work/${encodeURIComponent(id)}/decline`), { note }),
   /** A sandbox on this host's own daemon (docs/beast-machine.md), which is making it; the portal holds none itself (w510). */
@@ -381,6 +412,8 @@ export const api = {
   setActivityPause: (id: string, body: { enabled?: boolean; idleMinutes?: number }) =>
     request<{ enabled: boolean; idleMinutes: number }>('POST', at(`/api/machines/${enc(id)}/activity-pause`), body),
   labelMachine: (id: string, purpose: string) => request<Machine>('POST', at(`/api/machines/${enc(id)}/label`), { purpose }),
+  /** w10946: an owner's decision on a computer's changed ssh host key; `change` is the one the page showed. */
+  decideSshKey: (id: string, change: string, verdict: 'confirm' | 'reject') => request<Machine>('POST', at(`/api/machines/${enc(id)}/ssh-key/${verdict}`), { change }),
   removeMachine: (id: string) => request<{ note: string }>('DELETE', at(`/api/machines/${enc(id)}`)),
   machineSandboxUnity: (machine: string, sandbox: string, action: 'start' | 'stop') =>
     request<{ note: string }>('POST', at(`/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/unity`), { action }),
@@ -419,6 +452,8 @@ export const api = {
   voiceInstall: () => request<VoiceStatus>('POST', hub('/api/voice/install')),
   /** `audio`: base64 of a 16 kHz mono 16-bit WAV. */
   voiceTranscribe: (audio: string, opts: Omit<TranscribeRequest, 'audio'> = {}) => request<TranscribeResult>('POST', hub('/api/voice/transcribe'), { audio, ...opts }),
+  /** w9956: the portal's own entry of GET /api/for-me (at the hub, for its owners): its cards and lately answered prompts. */
+  forMePortal: (after: number) => request<ForMe>('GET', at(`/api/for-me?ledger=portal&after=${after}`)),
   decideDelegation: (id: string, approve: boolean, note?: string) =>
     request<DelegationRequest>('POST', at(`/api/delegations/${enc(id)}/${approve ? 'approve' : 'reject'}`), { note }),
   /** "Start now" (w527): approves a pending one, and asks the dispatcher to start its ledger request ahead of the queue. */
@@ -752,7 +787,7 @@ export function vaultApi(where: 'hub' | 'page') {
     // The token vault (docs/vault.md): the owner's only. A value goes in and never comes back; answers carry metadata only.
     vault: () => request<VaultView>('GET', atOrHub(where, '/api/vault')),
     // w8013: sign a Google account in to the Antigravity CLI on the portal (server/agyAccounts.ts).
-    agySignInStart: (name: string, owner?: string) => request<{ signIn: AgySignInView }>('POST', atOrHub(where, '/api/vault-agy/start'), { name, owner }),
+    agySignInStart: (name: string, owner?: string, share?: VaultShare) => request<{ signIn: AgySignInView }>('POST', atOrHub(where, '/api/vault-agy/start'), { name, owner, ...(share ? { share } : {}) }),
     agySignInCode: (id: string, code: string) => request<{ signIn: AgySignInView; health?: AgyAccountHealth; vault: VaultView }>('POST', atOrHub(where, `/api/vault-agy/${id}/code`), { code }),
     agySignInCancel: () => request<VaultView>('POST', atOrHub(where, '/api/vault-agy/cancel'), {}),
     agyRecheck: () => request<VaultView>('POST', atOrHub(where, '/api/vault-agy/check'), {}),

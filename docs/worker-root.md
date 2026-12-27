@@ -115,7 +115,7 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
 | `~/final-factory-agents/` | a person's checkout of final-factory-agents (publish-skills edits it; `registerAgents.sh` ran from it). Claude Code installs from its own marketplace clone, `~/.claude/plugins/marketplaces/final-factory-agents`, not from here. FF Factory never touches it: its agent tools publish runs from a fresh clone beside `<root>/tools-medium/final-factory-agents` (w1476, w5597, [worker-install.md](worker-install.md#the-agent-tools-w1476)) | a person | M | 3.8 MB | no | CLAUDE.md of the game repo; `server/agentTools.ts` |
 | `~/.local/bin/` (`claude.exe`, the `unity` CLI shim) | Claude Code's native binary; the editor-ops fallback | installers | M | 236 MB | no | `server/machineDeployWin.ts:269,354`; ff-agents `editor-ops/references/recovery.md:193` |
 | `~/.gitconfig` | user git config; on BEAST its GitHub credential helper is `gh auth git-credential` (measured) | a person | M | tiny | no | — |
-| gh's token: Windows Credential Manager (BEAST: "keyring", measured), `~/.config/gh` on a Mac, `%APPDATA%\GitHub CLI` | GitHub API and git pushes | `gh auth login` | M | — | **yes** | `server/secretGuard.ts:173-176` |
+| gh's token: Windows Credential Manager (BEAST: "keyring", measured), `~/.config/gh` on a Mac, `%APPDATA%\GitHub CLI` | GitHub API and git pushes | `gh auth login`, by its owner for their own use (FF Factory needs none, w11633) | M | — | **yes** | `server/secretGuard.ts:173-176` |
 | `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n` | the commit identity (`user.name`, `user.email`) in every clone, per worker (w3093) | daemon | A | — | no | `server/publicGit.ts` `gitIdentityEnv` |
 | `~/.ssh/` | keys for ssh peers (`beast`, `m3`) used by lab and audit scripts; the portal's deploy key on BEAST | a person | M | not read | **yes** | `scripts/nightly/lab.py:97-111`; `server/secretGuard.ts:170` |
 | `C:\ProgramData\ssh\administrators_authorized_keys` | the portal's public key for deploys over ssh | the owner (admin) | M | — | no (public key) | docs/machines.md "Setting up a Windows PC" step 3 |
@@ -171,6 +171,7 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
   scratch/                       long-lived scratch (today's _scratch, ffsb-scratch, F:\tmp)
   tmp/ffa-<session>/             agents' TMP/TEMP/TMPDIR (temp_dir)
   tmp/bench-status/              bench tickets' status files (w5834, w5905)
+  tools/runner-console/          the library that keeps a cancelled CI job's hidden console, Windows (w11484)
   tmp-daemon/runner-env.json     CI runners restarted for their temp folder, until seen back (w5999; in tmp/ until w8340)
   tmp-daemon/runner-env/         each macOS plist's and Windows .env's original, kept once (w5999; in tmp/ until w8340)
   runner-tmp/<runner folder>/    temp folder of a CI runner outside the root (w5834, w5999)
@@ -415,7 +416,7 @@ when a new place in the daemon names the home folder, AppData or the system temp
 | A sandbox editor's temp files | `%LOCALAPPDATA%\Temp` | `/var/folders/...` | `/tmp` | **fixed** on Windows (`tmp/unity`); on macOS and Linux `tmp/editor-<sandbox>` behind daemon.json `editorTmpdir: "on"` (w5833, off by default; `ops_worker machine_update editor_tmpdir`) |
 | Unity's own IPC sockets: `Unity-LicenseClient-<user>.sock` (and `-notifications`), `Unity-Upm-<pid>.sock`, `Unity-ShaderCompilerIPC-<pid>-<n>.sock`, `ilpp.sock-<hash>`, `Unity-hubIPCService.sock`; Roslyn's compiler server pipe `<43-character hash>` (the `-pipename:` of `VBCSCompiler.dll`) | named pipes | `/tmp` | `/tmp` | **exception** (w5833, measured on biscuit): the editor builds these paths on `/tmp` whatever TMPDIR says, and the licensing client and Hub that own two of them are the person's. A cleanly closed editor removes its UPM and shader-compiler sockets; one killed leaves `Unity-Upm-<pid>.sock` behind (27 on biscuit, 2026-11-25). Roslyn (`DotNetSdkRoslyn/VBCSCompiler.dll` and `csc.dll` hold a literal `/tmp`) puts its compiler server's pipe at `/tmp/<hash of user and compiler folder>` whatever TMPDIR says; the server outlives the editor by a few minutes and leaves that socket behind when it exits (measured on biscuit, 2026-11-26), one entry per user and Unity version, reused by the next editor |
 | CI runners' temp files: .NET's `clr-debug-pipe-<pid>-*` and `dotnet-diagnostic-<pid>-*-socket`, a job's tools' scratch | `%LOCALAPPDATA%\Temp` | `/var/folders/.../T` | `/tmp` | **fixed**: `<runner folder>/_tmp` inside the root, `runner-tmp/<runner folder name>` for one outside it, with `DOTNET_EnableDiagnostics=0`. Linux: a systemd drop-in (w5834, `machine/runnerUnits.ts`); macOS: the runner's LaunchAgent plist `EnvironmentVariables` (outside the root: the service's own configuration); Windows: the runner's `.env` (TEMP, TMP, TMPDIR) (w5999, `machine/runnerEnv.ts`). Each idle listener started without it is restarted once; originals kept in `tmp/runner-env/`, restarts in `tmp/runner-env.json` |
-| Agents' temp | — | — | — | already inside: `tmp/ffa-<session>` |
+| Agents' temp | — | — | — | already inside: `tmp/ffa-<session>`, and only there with daemon.json `ownTemp` "on" (w11505, docs/worker-fence.md "Own temp folder only") |
 | Claude Code's folder (transcripts, plugins, settings) | `%USERPROFILE%\.claude` | `~/.claude` | `~/.claude` | **fixed** (w5305): `claude/`, once the tools publish has installed the plugins there ([2.8](#28-claude-codes-folder-w5305)); the machine's own login and registerAgents.sh's marker stay (**exception**) |
 | The game's data folder (saves, settings, AgentControl, desync reports, playtest sessions, timed runs' save copy) | `AppData\LocalLow\Never Games\finalfactory` | `~/Library/Application Support/Never Games/finalfactory` | `~/.config/unity3d/Never Games/finalfactory` | **fixed** (w5306): the daemon sets `FF_GAME_DATA_DIR=<root>/gamedata` (`rootEnv`, `machine/gameData.ts`), which `GameDataPaths.Root` takes since game PR #4237; since w5557 a sandbox's editor and agent get their own `<root>/gamedata/sandboxes/<sandbox>` (`sandboxGameDataEnv`: the editor's launch env in `machine/sandboxes.ts`, the agent's in `slotEnv`, so the players and batch runs it starts inherit it), while timed and nightly runs keep `<root>/gamedata`; the daemon's readers and clean-up list each sandbox's folder (`gameDataRoots`), and so do the game's `scripts/game_data.py where` and `player_slots.py` (`FF_GAME_DATA_ROOT` first, then `FF_GAME_DATA_DIR`, w5307). A branch or player build from before #4237 ignores it and still writes the old folder, so the daemon's readers look in both: the live view's session files (`machine/live.ts` `agentControlDirs`, the override first) and the timed run's save copy (`machine/timedRunner.ts`: `savesDirsFor` reads each build's `FFCore.dll` for the variable's literal and copies the save where that build loads it, both folders when it cannot tell) |
 | A slot player's `Player.log` | `LocalLow\...\Player.log` | `~/Library/Logs/Never Games/...` | `~/.config/unity3d/.../Player.log` | **fixed** (game PR #4237): `player_slots.py launch` passes `-logFile` under the worker's temp folder when `FF_WORKER_ROOT` is set and the caller gave none |
@@ -439,6 +440,12 @@ when a new place in the daemon names the home folder, AppData or the system temp
 | Backtrace's crash database | `<persistentDataPath>/backtrace` | same | same | **fixed** (w5348, game PR #4260): when `FF_GAME_DATA_DIR` is set, `BacktraceVersionedDatabase.Redirect` points the client's database at `<root>/gamedata/backtrace` before any `Awake`, where `NativeCrashCollector` already read its sessions; players keep `${Application.persistentDataPath}/backtrace` (`Assets/Main Backtrace Configuration.asset:44`). A branch or build from before that PR still writes the old folder |
 | The Unity editor's Analytics file (`Unity/<project cloud id>/Editor/Analytics/values`, about 140 bytes of engine and app version) | `AppData\LocalLow\Never Games\finalfactory\Unity\...` | `~/Library/Application Support/Never Games/finalfactory/Unity/...` (expected; not seen) | `~/.config/unity3d/Never Games/finalfactory/Unity/...` | **exception** (w5348): the editor's own analytics writes it under `persistentDataPath` on every launch even with the project's Unity Analytics off (`ProjectSettings/UnityConnectSettings.asset` `UnityAnalyticsSettings.m_Enabled: 0`; BEAST's copy last written 2026-11-23 14:11 by a 6000.3.19f1 editor). Unity documents no command-line option or environment variable that moves or stops it: the manual's only switch is Preferences > General > Disable Editor Analytics (an EditorPrefs value, a person's setting) or the Unity ID privacy page ([EditorAnalytics](https://docs.unity3d.com/Manual/EditorAnalytics.html)). `persistentDataPath` itself has no setting on Windows (the LocalLow known folder) or macOS (the home folder); on Linux it follows `XDG_CONFIG_HOME` ([persistentDataPath](https://docs.unity.com/en-us/engine/6000.3/script-reference/unityengine/application/persistentdatapath)), but setting that for the editor also moves every child process's config (git, gh) and Unity still writes some files to `~/.config/unity3d` ([UUM issue, Won't Fix](https://issuetracker.unity3d.com/issues/linux-editor-saves-some-data-to-slash-dot-config-slash-unity3d-even-if-xdg-config-home-is-redefined)), so it is not used. Slot players write no such file (none on BEAST) |
 | Steam | the Steam client's own folders | same | same | **exception**: the person's Steam |
+| Hugging Face's folder (the voice tools' Whisper and Kokoro; any child that loads a model by name) | `%USERPROFILE%\.cache\huggingface` | `~/.cache/huggingface` | same | **fixed** (w9769): the portal's and each daemon's voice tools set `HF_HOME=<toolsDir>/hf-home` for the setup and the running workers (`server/voiceSetup.ts` hfHome, voiceSetupEnv; `server/voice.ts` PyCommand). Their models were always downloaded into `<toolsDir>/models` (`download_model(..., output_dir)`). On macOS and Linux every other daemon child has `XDG_CACHE_HOME=<root>/cache/xdg`, which huggingface_hub follows. A run outside FF Factory (a person's own `scripts/narration/narration_import.py`, which loads faster-whisper by model name) still writes `~/.cache/huggingface`. The 7.1 GB there on m5 (w9767) comes from no writer in this code today; its owner decides whether to keep it |
+| Codex: `~/.codex`, `~/.cache/codex-runtimes`; `~/.cache/firefly2` | — | yes | — | **not FF Factory** (w9769): no code here starts Codex or names `CODEX_HOME` (`server/outsideWrites.test.ts` fails if one does). `server/strayWrite.ts` only leaves a worker's own `$HOME/.codex` open to its Write tool, and that `$HOME` is the worker's home under `<root>/home/workers` where worker isolation is on. Nothing in this repo, the game repo's scripts or the ff-agents skills names `firefly`. All three are the person's own tools |
+| `~/.config/finalfactory/unity-slots.json`, `~/.config/finalfactory/player-slots.json` | `%ProgramData%\FinalFactory\player-slots.json` | yes | yes | **exception** (w469, w576, w5377): pointers of a few hundred bytes. `scripts/worker/worker.ts` (writeSlotsPointer, writeMacSlotConfig) writes them once at install, so that `unity_slot.py` and `player_slots.py` started outside the daemon find the root, and its uninstall removes them. The scripts only read them. Inside FF Factory, `FF_UNITY_SLOTS` and `FF_PLAYER_SLOT_ROOT` come first |
+| `~/.config/ffdiscord`, `~/.config/ffbox`, `~/ff-pipeline` | same under the profile | yes | yes | **exception** (w9769): the Discord bot's config (its token) and read cursors, which a person sets up on the watch host (`FFDISCORD_HOME` moves them). A sandbox worker's `~` is its own home under `<root>/home/workers` where worker isolation is on, and its Max posts go through the daemon (`FF_MAX_EVENTS`). `~/ff-pipeline` belongs to the game repo's standalone `scripts/pipeline`, which no FF Factory code starts (`FF_PIPELINE_HOME` moves it) |
+| The person's Claude Code folder: `~/.claude/projects` transcripts from before w5305, `~/.claude.json` | `%USERPROFILE%\.claude` | `~/.claude` | same | **exception** (w9769, measured on m3 2026-12-18): no FF Factory session has made a transcript under `~/.claude/projects` since 2026-11-23 11:33 (file birth times; only the person's own sessions since). Later modified times there (2026-12-13 on m3; on m5 w9767 saw 2026-12-12, by the same pattern but not measured there) come from the daemon's transcript scrubber, which masks secrets in the old files in place (`machine/daemon.ts` CliScrubber `legacyProjectsDirs`). The usage probe runs on the machine's own login there with `persistSession: false` (no transcript), and Claude Code keeps `~/.claude.json` up to date. `agentClaudeEnv` still falls back to `~/.claude` for a launch without its own credential (none since the vault: every agent carries a vault token) or before the tools publish has installed the plugins (2.8). The old FF Factory transcripts (2.9 GB on m5) stay until their owner decides (w9769) |
+| `~/.cache/uv`, `~/.cache/gh`, `~/.cache/watch_video` written by runs outside FF Factory | — | yes | yes | **not FF Factory** (w9769, measured on m3): the daemon gives every child `UV_CACHE_DIR`, `XDG_CACHE_HOME` and `FF_WORKER_ROOT` (`rootEnv`, applied to its own `process.env` at start). On m3 the newest `~/.cache/gh` file is from 2026-11-23 02:14 (the w5297 move) and `~/.cache/watch_video` from 2026-09-30. `~/.cache/uv` was still written on 2026-12-17 by `uvx` installing a FastMCP server (cyclopts, fastapi): the person's own Claude Code MCP entries (`~/.claude.json`, `~/.local/bin/uvx`), not a daemon child |
 | `ff-leftovers launch` (a program for a person) | its temp and home | same | same | **exception** (w4047): the person goes on using it |
 
 ### 2.8 Claude Code's folder (w5305)
@@ -927,7 +934,18 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   `<root>\tools\git.json` (the version and the SHA-256 of `cmd\git.exe` and `bin\bash.exe` when `tools` put it
   there). A stamp that does not match is a Git put there again, from the pinned download unpacked into the run's own
   folder and labelled Low before the swap. The daemon's Low fence probe runs the agent bash with only `SystemRoot`,
-  `windir` and `SystemDrive` (`bareEnv`, `machine/maxEventsFence.ts`), so a planted bash sees no token.
+  `windir` and `SystemDrive` (`bareEnv`, `machine/maxEventsFence.ts`), so a planted bash sees no token; its version check
+  runs the agents' git and bash the same way (w11612).
+  Windows starts a program at the lower of the caller's level and the file's own label, so the installed Git runs at Low
+  even from the daemon. A worker can change which file that is (w11612, measured on a Windows CI runner by
+  `machine/agentGitProbeWin.test.ts`): a junction in place of `cmd` or `bin` to a Low folder that holds a Medium-labelled
+  program made a Medium caller start that program at Medium, and a Low worker could rename such a program into `cmd`. Windows
+  refused it a junction to a Medium folder, and to that runner's FAT volume. So the daemon runs neither unless
+  both are at their own path with no link on the way and match the stamp (`agentGitProblem`); its log and the machine's tool
+  list say when it refused. A worker could still swap one between
+  that look and the start, so the daemon starts them through its Low node (`<root>\tools\low`, `server/lowStart.ts`,
+  w11616): the same swapped-in Medium program then starts at Low (the same test). Without a Low node it runs neither and says
+  so. The check of a session's own Git (`sessionGitBash: "warn"`) starts that Git's `cygpath` the same way, with a bare environment.
 - **`<root>\tools` is Medium; each folder in it but `node` is Low on its own** (w5717). Before, `tools` was Low, and a
   Low folder's FILE_DELETE_CHILD let a Low worker rename the Medium `tools\node` aside and put its own `node.exe` there,
   which Medium agents (their PATH), BEAST's instance portals, the updater task and the elevated `worker.ts tools` run.
@@ -1533,7 +1551,8 @@ signalable from a locked worker. Now:
 - `--deny-unix $XDG_RUNTIME_DIR/bus` and `.../systemd` (`writeLockArgs`) refuse `connect()` to the user bus and the
   systemd user manager's sockets with `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`, so `systemd-run --user` and `systemctl --user`
   cannot reach it. That right is **ABI 9 (Linux 7.1)**: on biscuit's 7.0 kernel (ABI 8) the option is a no-op that says
-  so on stderr, and the escape stays open until the kernel is 7.1 or newer. seccomp cannot tell one socket path from
+  so on stderr, and the escape stays open until the kernel is 7.1 or newer. (A project's light child daemon with
+  `childFenceMode` `on` therefore starts nothing there: docs/multi-project.md §3.2.) seccomp cannot tell one socket path from
   another, and a mount namespace to hide the socket is refused here (Ubuntu's `apparmor_restrict_unprivileged_userns`,
   above). Other pathname sockets stay reachable: the rule grants each sibling of the denied paths and of their parents
   (`/`, `/run`, `/run/user`, `/run/user/<uid>`), like `--except`, so a socket an outside server makes later directly in
@@ -1610,7 +1629,9 @@ starting.
 
 **Who runs outside the fence on purpose** (w5555 census, 2026-11-25). Only agents with a sandbox (`LaunchSpec.sandbox`)
 are fenced, and every worker has one (`server/agents.ts` `machineSandboxSpec`; a worker spec without one throws). The
-agents without one stay at the daemon's level (Medium on Windows) and never wait for or are held by the fence:
+agents without one stay at the daemon's level (Medium on Windows) and never wait for or are held by the fence. A project's
+light child daemon is the exception (w11548): nothing runs outside the fence there, standing agents included, and
+`worker_fence off` does not turn it off ([multi-project.md](multi-project.md) §3.2).
 
 | Agent | Where | Why it stays outside |
 |---|---|---|
@@ -1682,12 +1703,12 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
     Game sandboxes (`slotN`) are never judged, so their warm caches stay. daemon.json `deadSlotCacheMode` sets what
     happens, and takes effect at the daemon's next start (its start line says the mode; from the portal: `ops_worker
     machine_update` with `dead_slot_cache: "off"|"warn"|"on"`, w8623):
-    - `"warn"` (the default) logs each dead cache once per daemon start (and again when it changes), with its size measured
+    - `"warn"` logs each dead cache once per daemon start (and again when it changes), with its size measured
       off the daemon's loop and outside the gone lane (warn removes nothing), and lists it in the
       cleanup facts (`deadSlotCaches`). `ff-leftovers` shows it as a KEEP row of kind `slot-cache` saying it is dead and
       that the daemon would remove it under `"on"`. It is never a DELETE row: a worker's plain delete has no merge-back and
       no last check, and under warn it would enforce the rule.
-    - `"on"` also removes it, as the gone rule does: the in-use check runs again just before the rename, then the folder is
+    - `"on"` (the default since w9594) also removes it, as the gone rule does: the in-use check runs again just before the rename, then the folder is
       renamed, merged back and removed (a light folder made again under that id meanwhile keeps it). Under `"on"` the clones' pass neither refreshes an idle light folder's cache nor
       clones one for an idle light folder with no cache folder (otherwise it would be made only to be removed again 2 h
       later). A worker that starts there makes the folder busy, so it gets a clone at the clones' next pass, and its tools
@@ -1698,7 +1719,29 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       at the missing clones: it would run on cold caches until the clones' next pass reached that folder.
     - `"off"` is the way back: nothing is judged or listed, as before w8594.
 
-    Turning it `"on"` is lothsahn's call.
+  - *Idle light folders' caches under the FFU floor* (w10379, `idleSlotCacheFloorMode`): the caches `sharedLock` `"on"` keeps
+    above are, on a disk with no block clones, full copies: 34 of them held 96.6 GB on biscuit (ext4, 2026-12-23), all of it
+    freed by deleting them. While the drive is under the FFU floor (30 GB) a clean-up pass takes them one at a time, the
+    longest untouched first, until the floor is met. Only a light folder's, idle, untouched for 2 h, whose worker neither
+    runs, starts nor has an open request, and looked at again right before it goes.
+    - The way back: a worker started in such a folder gets its clones before it starts (`ensureStart`), on a short disk too;
+      only a critical disk, or one with no room for a full copy, starts it on a cold cache.
+    - `"warn"` (the default) logs what would go, in order, once per change (`warn-only, would remove idle light folders'
+      caches`); `"on"` removes; `"off"` does neither. It never does more than `ffuFloorMode`.
+    - Disks with block clones are left alone, since a clone shares its blocks with the seed: Windows and macOS always (Node
+      cannot probe a clone there), Linux where a probe copy shows one (btrfs, xfs). Two removals in a row that free under
+      256 MB end the trimming for 24 h, which also covers a cache folder on another drive. Measured 2026-12-23: 42 caches,
+      153.6 GB by size, freed 0.6 GB on m5 (APFS); 27 caches and the seeds, 174 GB by size, hold 17 GB on beast (ReFS).
+  - *What goes back to the uv seed* (w10379): uv unpacks a wheel under a random id, so every slot has its own copy of the
+    same wheel, and only the pointer in `wheels-v<N>` says which one counts. A merge takes an archive only with a pointer the
+    seed lacks. Before, each slot's copy went back as well, unnamed, and into every clone made from that seed until the next
+    prune: 158 of the 315 archives in beast's agent11 (6.6 of 7.8 GB) had no pointer, and biscuit's agent6 held the same
+    wheels 3 to 5 times. On macOS and Linux the pointer is a symlink, which is never merged, so no archive goes back there.
+    uv's download record beside a pointer (`.http`, `.rev`) goes back only when the seed has the archive.
+  - *The seed's prune and the clones' lane* (w10379): on Windows under `"on"` the daemon makes `cache/uv` anew once per
+    process, inside the clones' lane. That is now asked for before the lane is taken (`seedReady`). Asked for from inside it,
+    by the prune before a clone, the two waited on each other for 35 minutes and the seed was cloned unpruned (`could not be
+    made anew ... the slot caches' clones lane was still taken`, about 14 times in a day on beast).
   - *Clones on a disk with no block clones* (w9062): on Linux ext4 (biscuit) `cp -a --reflink=auto` makes a full copy, so
     15 light folders' clones took 86 GB, about 8 GB each, most of it the seed's uv. Four things bound that:
     - **Hard links for content-addressed entries.** On Linux, when a probe copy with `COPYFILE_FICLONE_FORCE` in the slot
@@ -1710,10 +1753,29 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       Residual: uv itself hard-links archive files into a project's `.venv` on Linux (its default `link-mode`), so a
       program that edits an installed file in place, instead of reinstalling, would change the seed's copy and every
       linked slot's. uv's own cache has this property on any machine with one shared cache; a reinstall replaces the file.
-    - **Never under `sharedLock` `"on"`.** Its fence (lockIn.ts) requires the seed's files to have one link each, since a
+    - **Never under `sharedLock` `"on"`**, nor in a run where a new sandbox holds an asked "on" to "warn" (w11579). Its fence (lockIn.ts) requires the seed's files to have one link each, since a
       link is a way in. Under `"on"` a linked tool counts as missing: `sharedLockBlockers` names the folder, and the
       clones' pass remakes it as a copy once the sandbox is idle. daemon.json `slotCacheLinks: "off"` turns linking off
       everywhere (default on; Linux only).
+    - **Under `"on"`, symlinks into the seed instead** (w11605): every light folder's full copy cost 2.40 GB on biscuit. The
+      seed is read-only to workers there, and a write through a symlink is a write to the seed's own path, so the lock
+      refuses it (a hard link would be a second, writable name). `SlotCacheTool.symlink` names the folders whose files the
+      clone links (GNU `cp -Rs`, with a worker's rights); the folders themselves are the slot's own, so a tool adds, replaces
+      and deletes files there as in a copy, and what it adds goes back to the seed at the daily refresh (a link never does).
+
+      | Cache | In the clone |
+      | --- | --- |
+      | npm | `_cacache/content-v<N>` symlinked; `index-v5` (appended to in place) copied |
+      | Playwright | the folders inside each browser revision symlinked; its marker files, which Playwright writes again, and `.links` copied |
+      | cargo | `registry/cache` (the `.crate` files) symlinked; `registry/src` and `git/checkouts` left out, since cargo unpacks them again, offline; the index and `git/db` copied |
+      | uv, pip, NuGet, UPM, .NET | copied: next to nothing in a Linux seed (uv's archives never go back there) |
+
+      The marker lists these tools as `symlinked`; such a clone is a whole one. A link whose seed file is gone reads as a
+      missing file: npm fetches it again; for cargo and Playwright nothing removes a seed's entries, so whoever empties one
+      by hand has the clones made again. While the lock is lowered to `"warn"` or `"off"` later, the links lead to seeds
+      workers may write, as the hard links above do. A full copy made before this becomes links at its next refresh or when
+      its folder is made again. Disks with block clones (macOS, a Windows Dev Drive, Btrfs, XFS) keep them; on Windows a file
+      symlink needs a privilege Low workers lack. `slotCacheLinks: "off"` turns this off too.
     - **The uv seed is pruned before it is cloned** (`UvCachePruner.fresh`, unless a prune ran in the last 6 h), so its
       garbage (6.1 GB freed on biscuit at one prune) is never copied into a new clone.
     - **No clone while the disk is short of space.** While the pool's disk state is not `ok`, or the last clean-up pass
@@ -1927,7 +1989,9 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
   tree, as `switch_branch` judges it (`switchHold`: a `unity-slot run` holding slots for it, a batchmode Unity with its
   project open, a night running in it). The holds are read once per tick (`idleForRefresh`, machine/slotCaches.ts); a read
   that fails or takes over 90 s counts every sandbox busy (review w6281), and a tick whose sandbox list takes over 120 s
-  gives up until the next one, so a hung read never stops later refreshes. A first clone is made idle or not (its folder is
+  gives up until the next one, so a hung read never stops later refreshes. Idle is asked again right before each cache is
+  swapped (w11580): the copy takes minutes on a disk without block clones, and a worker of this daemon or of a project's
+  that started, or is starting, meanwhile keeps the cache it has; the copy is dropped. A first clone is made idle or not (its folder is
   renamed in and named only in the next run's environment).
 - **Light agent folders get their clones too** (w6393): `agent1`, `agent2`, ... are in the tick's list beside the game
   sandboxes, and a light folder's create makes its clones before it answers (`SlotCaches.ensure`, `lightClones` in
@@ -2037,7 +2101,7 @@ its admin entry, which step 4 never removed. Everything copied was a copy.
 | 1 | The root as the daemon's one setting: `root.json`, derived defaults for `app_dir`, `sandbox_root`, `temp_dir`, the seed, slots, nightly, agents; the machine record and `list_machines` show the root | `machine/daemon.ts:43-90,123-126`, `shared/types.ts`, `server/machines.ts:69-113,733-793`, `server/machineDeploy*.ts` | M |
 | 2 | The env block in `run-daemon.ps1` and the plist | `server/machineDeployWin.ts:354-470`, `server/machineDeploy.ts:187-190` | S |
 | 3 | `repo/` as a bare clone; the pool's git against it; the seed as the Library source | `machine/sandboxes.ts:107-117,162-172,325-329,468-489` | M |
-| 4 | Remove the main-clone code (2.3 list). Done (w536): the portal and the guard, the daemon's start check (no worker outside a sandbox, `max_agents` gone, one agent cap), and the daemon's main-clone editor, watch, MCP place, slot place, git status, branch switch, stale-output place and image gallery | `machine/daemon.ts`, `machine/unityMcp.ts`, `server/guard.ts`, `server/machines.ts`, `server/standing.ts`, `server/placement.ts`, `server/agents.ts` | M |
+| 4 | Remove the main-clone code (2.3 list). Done (w536): the portal and the guard, the daemon's start check (no worker outside a sandbox, `max_agents` gone, one agent limit), and the daemon's main-clone editor, watch, MCP place, slot place, git status, branch switch, stale-output place and image gallery | `machine/daemon.ts`, `machine/unityMcp.ts`, `server/guard.ts`, `server/machines.ts`, `server/standing.ts`, `server/placement.ts`, `server/agents.ts` | M |
 | 5 | `unityMcpServer` written at install; `.claude.json` read from `CLAUDE_CONFIG_DIR` | `machine/unityMcp.ts:29-41` | S |
 | 6 | The token out of `daemon.json` into `secrets/`; `patchDaemonConfig` unchanged otherwise | `machine/daemon.ts:113,1229`, `server/machineDeploy.ts:416` | S |
 | 7 | Guards: protected paths and secrets from the root (`daemon/`, `secrets/`, `claude/`) instead of the `.ff-factory` spellings; the player-path rule (2.5) | `server/guard.ts`, `server/secretGuard.ts:167-177` | S-M |

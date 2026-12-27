@@ -43,8 +43,8 @@ add".
   another app's name finds no token for it in its file and gets its own `GH_TOKEN` (test: githubApps.test.ts, "w5547").
 - **Which runs get it.** The entry's grants decide, like any vault entry: roles, machines, and `share` (its owner's work
   only, or anyone's). The app is used only on machines where `machines.githubFromVault` is on, and only by runs that also
-  got a vault GitHub token: the routing helper replaces the machine's own git helpers, so a run on the machine's own gh
-  login keeps that login and gets no app.
+  got a vault GitHub token: the routing helper replaces the machine's own git helpers, so a run with no
+  vault token (13.9: on the machine's own gh login while `machines.githubVaultOnly` is off) gets no app.
 - **Fallback.** A repository the app is not installed on, an installation off the allowlist, a suspended installation or a
   refused key all mean the person's own token is used, as before, and the health line says why. When GitHub refuses an app
   token on a portal call, the call is made again on the person's token and the app's token is minted again at the next tick.

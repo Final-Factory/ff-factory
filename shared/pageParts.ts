@@ -41,9 +41,9 @@ function bucketsOf(lines: readonly { id: string; line: string }[], n: number): s
   for (const { id, line } of lines) buckets[bucketOf(id, n)].push(line);
   return buckets.map((b) => hashText(b.sort().join('\n')));
 }
-const linesOf = (work: readonly WorkItem[]) => work.map((w) => ({ id: w.id, line: `${w.id}=${hashOf(w)}` }));
-export function bucketHashes(work: readonly WorkItem[], n: number): string[] {
-  return bucketsOf(linesOf(work), n);
+const linesOf = (work: readonly WorkItem[], hashWork: (w: WorkItem) => string = hashOf) => work.map((w) => ({ id: w.id, line: `${w.id}=${hashWork(w)}` }));
+export function bucketHashes(work: readonly WorkItem[], n: number, hashWork: (w: WorkItem) => string = hashOf): string[] {
+  return bucketsOf(linesOf(work, hashWork), n);
 }
 
 /**
@@ -161,7 +161,7 @@ export function readPartsHave(raw: string | null | undefined): PartsHave {
  * w7720: from buckets, `work` holds every request of each bucket whose hash differs (the server cannot tell which of
  * them changed), and `workDelta` is `{ order }` in place of the ids when the page's order hash is the server's.
  */
-export function dropKeptParts(state: AppState, raw: string | null | undefined): AppState {
+export function dropKeptParts(state: AppState, raw: string | null | undefined, hashWork: (w: WorkItem) => string = hashOf): AppState {
   const have = readPartsHave(raw);
   if (!have.parts.size && !have.work.size && !have.buckets) return state;
   const out: AppState = { ...state };
@@ -175,14 +175,14 @@ export function dropKeptParts(state: AppState, raw: string | null | undefined): 
   }
   if (kept.length) out.partsKept = kept;
   if (have.work.size && state.work) {
-    const changed = state.work.filter((w) => have.work.get(w.id) !== hashOf(w));
+    const changed = state.work.filter((w) => have.work.get(w.id) !== hashWork(w));
     if (changed.length < state.work.length) {
       out.work = changed;
       out.workDelta = { ids: state.work.map((w) => w.id) };
     }
   } else if (have.buckets && state.work) {
     const { order, hashes } = have.buckets;
-    const differ = bucketHashes(state.work, hashes.length).map((h, i) => h !== hashes[i]);
+    const differ = bucketHashes(state.work, hashes.length, hashWork).map((h, i) => h !== hashes[i]);
     const changed = state.work.filter((w) => differ[bucketOf(w.id, hashes.length)]);
     if (changed.length < state.work.length) {
       out.work = changed;

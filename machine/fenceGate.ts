@@ -11,6 +11,9 @@
  *
  * Agents without a sandbox (standing agents) are not fenced and never wait here: they run at the daemon's own level on
  * purpose (docs/worker-root.md, "Who runs outside the fence").
+ *
+ * A project's light child daemon (`must`, w11548, machine/childRuns.ts) has neither way out: no run of it starts outside a
+ * sandbox, none starts with the fence off, and no switch or missing key turns it off there.
  */
 import type { AgentIntegrity, WorkerFenceReport } from '../shared/types.ts';
 
@@ -45,7 +48,8 @@ export class FenceGate {
   private settle!: () => void;
   private readonly changed: (r: WorkerFenceReport) => void;
 
-  constructor(o: { wanted: boolean; kind?: WorkerFenceReport['kind']; machine?: string; changed?: (r: WorkerFenceReport) => void; now?: () => Date }) {
+  constructor(o: { wanted: boolean; kind?: WorkerFenceReport['kind']; machine?: string; changed?: (r: WorkerFenceReport) => void; now?: () => Date; must?: boolean }) {
+    this.must = o.must === true;
     this.changed = o.changed ?? (() => undefined);
     this.now = o.now ?? (() => new Date());
     this.machine = o.machine;
@@ -56,6 +60,8 @@ export class FenceGate {
 
   private readonly now: () => Date;
   private readonly machine?: string;
+  /** w11548: no run starts unfenced here, whatever the settings say (a project's light child daemon). */
+  private readonly must: boolean;
 
   get state(): WorkerFenceReport {
     return { ...this.report };
@@ -97,8 +103,9 @@ export class FenceGate {
 
   /** The gate for a start of an agent in a sandbox (`sandbox` true) or outside one (standing agents: always go). */
   startGate(sandbox: boolean): FenceStartGate {
-    if (!sandbox) return { go: true };
+    if (!sandbox) return this.must ? { refuse: `a project's agents run only inside the worker fence on ${this.machine ?? 'this machine'}, and this one was sent without a folder to fence it to (w11548)` } : { go: true };
     const s = this.report.state;
+    if (s === 'off' && this.must) return { refuse: `a project's agents run only inside the worker fence, and ${this.machine ?? 'this machine'} has none it can turn on (w11548)` };
     if (s === 'on' || s === 'off') return { go: true };
     if (s === 'setting_up') return { wait: this.done };
     return { refuse: fenceRefusal(this.machine, this.report.why) };
@@ -106,7 +113,7 @@ export class FenceGate {
 
   /** Whether a sandbox agent may be given this run spec now: true only when the fence is on or off on purpose. */
   allowsSandboxRun(): boolean {
-    return this.report.state === 'on' || this.report.state === 'off';
+    return this.report.state === 'on' || (this.report.state === 'off' && !this.must);
   }
 }
 

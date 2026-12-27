@@ -1,5 +1,4 @@
 import { bareEnv } from './maxEventsFence.ts';
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +9,8 @@ import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP, rustToolchainFolder, ty
 import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_GITLEAKS_FOLDER, DAEMON_SHELLCHECK_FOLDER, DAEMON_UV_FOLDER, PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { fencedArgv, type WorkerFence } from '../server/workerFence.ts';
 import { isExplicitMedium } from './lowIntegrity.ts';
-import { FF_LANDLOCK } from './writeLock.ts';
+import { FF_LANDLOCK, LOCK_PYTHON } from './writeLock.ts';
+import { execFileOffThread } from '../server/spawnThread.ts';
 
 /**
  * The machine's shared caches inside the worker install folder (w5281). Before it, every `uv run --with pillow ...` the
@@ -309,29 +309,104 @@ export function findUv(env: NodeJS.ProcessEnv = process.env, home = os.homedir()
  * bucket of uv 0.11 and 0.12 and theirs those of 0.13.10 (the bucket names differ): the uvx agents run, the warm-up that fills
  * their cache and the prune of it must be one uv.
  */
+/** A lookup kept once made: called, it looks itself when it is due; `due` and `keep` let a thread make the look first (w11127). */
+export interface KeptLookup<T> {
+  (): T | undefined;
+  /** Whether a call now would look (never looked, or a miss old enough to look again). */
+  due(): boolean;
+  /** Takes a look made elsewhere, as its own; one that is no longer due is dropped. */
+  keep(found: T | undefined, why: string): void;
+}
+
+/**
+ * w10802: Memoize a pinned tool lookup so a hit is kept for the process lifetime, while a miss is re-checked after
+ * `recheckMs` (default 60 s), matching agentPythonLookup and pinnedNodeDecision. Eliminates permanent `null` memoization
+ * when a tool is placed after daemon startup (e.g. via `worker.ts tools` or a background sync) without needing a daemon restart.
+ */
+export function pinnedToolLookup<T>(
+  find: (why: (w: string) => void) => T | undefined,
+  d: {
+    now?: () => number;
+    recheckMs?: number;
+    onHit?: (found: T, wasMiss: boolean) => void;
+    onFirstMiss?: (why: string) => void;
+  } = {},
+): KeptLookup<T> {
+  const now = d.now ?? (() => performance.now());
+  const recheckMs = d.recheckMs ?? 60_000;
+  let memo: T | null | undefined;
+  let missAt = 0;
+  const due = () => memo === undefined || (memo === null && now() - missAt >= recheckMs);
+  const keep = (found: T | undefined, why: string) => {
+    if (!due()) return;
+    const before = memo;
+    memo = found ?? null;
+    missAt = now();
+    if (found !== undefined) d.onHit?.(found, before === null);
+    else if (before === undefined) d.onFirstMiss?.(why);
+  };
+  const lookup = () => {
+    if (due()) {
+      let why = 'not found';
+      const found = find((w) => (why = w));
+      keep(found, why);
+    }
+    return memo ?? undefined;
+  };
+  return Object.assign(lookup, { due, keep });
+}
+
+/** Optional parent tool locations for a project's (child) daemon, light (w10802) or full (w11595): resolves the machine's single shared pinned tool cache. */
+export type PinnedToolParents = {
+  /** Parent daemon's worker root (Windows `<parentRoot>\tools\<name>`). */
+  parentRoot?: string;
+  /** Parent daemon's appDir / read-only codeAppDir (macOS/Linux `<parentAppDir>/<tool>-<version>`). */
+  parentAppDir?: string;
+};
+
+type PinnedBinDeps = PinnedToolParents & {
+  ready?: (root: string) => { ok: boolean; why: string };
+  isFile?: (p: string) => boolean;
+  why?: (why: string) => void;
+};
+
 export function pinnedUv(
   root: string | undefined,
   appDir: string,
   platform: NodeJS.Platform = process.platform,
-  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+  d: PinnedBinDeps = {},
 ): { uv: string; uvx: string } | undefined {
   const no = (why: string) => {
     d.why?.(why);
     return undefined;
   };
   if (platform === 'win32') {
-    if (!root) return no('no worker root');
-    const r = (d.ready ?? ((x: string) => pinnedUvReady(x)))(root);
-    if (!r.ok) return no(r.why);
-    const dir = agentUvDir(root);
-    return { uv: path.win32.join(dir, 'uv.exe'), uvx: path.win32.join(dir, 'uvx.exe') };
+    const roots = [root, d.parentRoot].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+    if (!roots.length) return no('no worker root');
+    const ready = d.ready ?? ((x: string) => pinnedUvReady(x));
+    let lastWhy = 'not found';
+    for (const rRoot of roots) {
+      const r = ready(rRoot);
+      if (r.ok) {
+        const dir = agentUvDir(rRoot);
+        return { uv: path.win32.join(dir, 'uv.exe'), uvx: path.win32.join(dir, 'uvx.exe') };
+      }
+      lastWhy = r.why;
+    }
+    return no(lastWhy);
   }
   if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned uv ${PINNED_UV.version} for ${platform}`);
   const isFile = d.isFile ?? ((p: string) => fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true);
-  const uv = path.join(appDir, DAEMON_UV_FOLDER, 'uv');
-  const uvx = path.join(appDir, DAEMON_UV_FOLDER, 'uvx');
-  const missing = [uv, uvx].filter((p) => !isFile(p));
-  return missing.length ? no(`no file at ${missing.join(' or ')}`) : { uv, uvx };
+  const dirs = [appDir, d.parentAppDir].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+  let lastMissing: string[] = [];
+  for (const dir of dirs) {
+    const uv = path.join(dir, DAEMON_UV_FOLDER, 'uv');
+    const uvx = path.join(dir, DAEMON_UV_FOLDER, 'uvx');
+    const missing = [uv, uvx].filter((p) => !isFile(p));
+    if (!missing.length) return { uv, uvx };
+    lastMissing = missing;
+  }
+  return no(`no file at ${lastMissing.join(' or ')}`);
 }
 
 /**
@@ -343,27 +418,9 @@ export function pinnedGh(
   root: string | undefined,
   appDir: string,
   platform: NodeJS.Platform = process.platform,
-  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+  d: PinnedBinDeps = {},
 ): string | undefined {
-  const no = (why: string) => {
-    d.why?.(why);
-    return undefined;
-  };
-  if (platform === 'win32') {
-    if (!root) return no('no worker root');
-    const r = (d.ready ?? ((x: string) => pinnedGhReady(x)))(root);
-    return r.ok ? path.win32.join(agentGhDir(root), 'bin', 'gh.exe') : no(r.why);
-  }
-  if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned gh ${PINNED_GH.version} for ${platform}`);
-  const isFile = d.isFile ?? ((p: string) => {
-    try {
-      return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
-    } catch {
-      return false;
-    }
-  });
-  const gh = path.join(appDir, DAEMON_GH_FOLDER, 'bin', 'gh');
-  return isFile(gh) ? gh : no(`no file at ${gh}`);
+  return pinnedBin({ name: 'gh', version: PINNED_GH.version, winDir: agentGhDir, ready: pinnedGhReady, folder: DAEMON_GH_FOLDER }, root, appDir, platform, d);
 }
 
 /**
@@ -376,30 +433,10 @@ export function pinnedAgy(
   root: string | undefined,
   appDir: string,
   platform: NodeJS.Platform = process.platform,
-  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void } = {},
+  d: PinnedBinDeps = {},
 ): string | undefined {
-  const no = (why: string) => {
-    d.why?.(why);
-    return undefined;
-  };
-  if (platform === 'win32') {
-    if (!root) return no('no worker root');
-    const r = (d.ready ?? ((x: string) => pinnedAgyReady(x)))(root);
-    return r.ok ? path.win32.join(agentAgyDir(root), 'bin', 'agy.exe') : no(r.why);
-  }
-  if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned agy ${PINNED_AGY.version} for ${platform}`);
-  const isFile = d.isFile ?? ((p: string) => {
-    try {
-      return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
-    } catch {
-      return false;
-    }
-  });
-  const agy = path.join(appDir, DAEMON_AGY_FOLDER, 'bin', 'agy');
-  return isFile(agy) ? agy : no(`no file at ${agy}`);
+  return pinnedBin({ name: 'agy', version: PINNED_AGY.version, winDir: agentAgyDir, ready: pinnedAgyReady, folder: DAEMON_AGY_FOLDER }, root, appDir, platform, d);
 }
-
-type PinnedBinDeps = { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void };
 
 /** What pinnedAgy does, for a tool whose one program is `<folder>/bin/<name>` (`.exe` on Windows, in `<root>\tools\<name>`). */
 function pinnedBin(
@@ -414,9 +451,16 @@ function pinnedBin(
     return undefined;
   };
   if (platform === 'win32') {
-    if (!root) return no('no worker root');
-    const r = (d.ready ?? t.ready)(root);
-    return r.ok ? path.win32.join(t.winDir(root), 'bin', `${t.name}.exe`) : no(r.why);
+    const roots = [root, d.parentRoot].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+    if (!roots.length) return no('no worker root');
+    const ready = d.ready ?? t.ready;
+    let lastWhy = 'not found';
+    for (const rRoot of roots) {
+      const r = ready(rRoot);
+      if (r.ok) return path.win32.join(t.winDir(rRoot), 'bin', `${t.name}.exe`);
+      lastWhy = r.why;
+    }
+    return no(lastWhy);
   }
   if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned ${t.name} ${t.version} for ${platform}`);
   const isFile = d.isFile ?? ((p: string) => {
@@ -426,8 +470,14 @@ function pinnedBin(
       return false;
     }
   });
-  const exe = path.join(appDir, t.folder, 'bin', t.name);
-  return isFile(exe) ? exe : no(`no file at ${exe}`);
+  const dirs = [appDir, d.parentAppDir].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+  let lastExe = '';
+  for (const dir of dirs) {
+    const exe = path.join(dir, t.folder, 'bin', t.name);
+    if (isFile(exe)) return exe;
+    lastExe = exe;
+  }
+  return no(`no file at ${lastExe}`);
 }
 
 /**
@@ -453,7 +503,7 @@ export function pinnedRust(
   root: string | undefined,
   appDir: string,
   platform: NodeJS.Platform = process.platform,
-  d: { ready?: (root: string) => { ok: boolean; why: string }; isFile?: (p: string) => boolean; why?: (why: string) => void; arch?: string } = {},
+  d: PinnedBinDeps & { arch?: string } = {},
 ): { rustc: string; cargo: string } | undefined {
   const no = (why: string) => {
     d.why?.(why);
@@ -461,11 +511,19 @@ export function pinnedRust(
   };
   const arch = d.arch ?? process.arch;
   if (platform === 'win32') {
-    if (!root) return no('no worker root');
-    const r = (d.ready ?? ((x: string) => pinnedRustReady(x, arch)))(root);
-    if (!r.ok) return no(r.why);
-    const bin = agentRustToolchainBin(root, arch);
-    return bin ? { rustc: path.win32.join(bin, 'rustc.exe'), cargo: path.win32.join(bin, 'cargo.exe') } : no(`no pinned rustup ${PINNED_RUSTUP.version} build for win32-${arch}`);
+    const roots = [root, d.parentRoot].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+    if (!roots.length) return no('no worker root');
+    const ready = d.ready ?? ((x: string) => pinnedRustReady(x, arch));
+    let lastWhy = 'not found';
+    for (const rRoot of roots) {
+      const r = ready(rRoot);
+      if (r.ok) {
+        const bin = agentRustToolchainBin(rRoot, arch);
+        return bin ? { rustc: path.win32.join(bin, 'rustc.exe'), cargo: path.win32.join(bin, 'cargo.exe') } : no(`no pinned rustup ${PINNED_RUSTUP.version} build for win32-${arch}`);
+      }
+      lastWhy = r.why;
+    }
+    return no(lastWhy);
   }
   if (platform !== 'darwin' && platform !== 'linux') return no(`no pinned Rust ${PINNED_RUST.toolchain} for ${platform}`);
   const target = `${platform}-${arch}` as RustTarget;
@@ -477,11 +535,17 @@ export function pinnedRust(
       return false;
     }
   });
-  const bin = path.join(appDir, DAEMON_RUST_FOLDER, 'rustup', 'toolchains', rustToolchainFolder(target), 'bin');
-  const rustc = path.join(bin, 'rustc');
-  const cargo = path.join(bin, 'cargo');
-  const missing = [rustc, cargo].filter((p) => !isFile(p));
-  return missing.length ? no(`no file at ${missing.join(' or ')}`) : { rustc, cargo };
+  const dirs = [appDir, d.parentAppDir].filter((x, i, a): x is string => !!x && a.indexOf(x) === i);
+  let lastMissing: string[] = [];
+  for (const dir of dirs) {
+    const bin = path.join(dir, DAEMON_RUST_FOLDER, 'rustup', 'toolchains', rustToolchainFolder(target), 'bin');
+    const rustc = path.join(bin, 'rustc');
+    const cargo = path.join(bin, 'cargo');
+    const missing = [rustc, cargo].filter((p) => !isFile(p));
+    if (!missing.length) return { rustc, cargo };
+    lastMissing = missing;
+  }
+  return no(`no file at ${lastMissing.join(' or ')}`);
 }
 
 /** The bytes `uv cache prune` says it removed ("Removed 67 files (527.2KiB)"), 0 when it removed nothing. */
@@ -583,7 +647,7 @@ export class UvCachePruner {
 /** Runs a command with a timeout, low and hidden; the error text when it failed or timed out. */
 export function runQuiet(bin: string, args: string[], timeoutMs: number): Promise<{ out: string; error?: string }> {
   return new Promise((resolve) => {
-    execFile(bin, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (e, stdout, stderr) => {
+    execFileOffThread(bin, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (e, stdout, stderr) => {
       const out = `${stdout ?? ''}\n${stderr ?? ''}`;
       if (e) resolve({ out, error: (e as NodeJS.ErrnoException & { killed?: boolean }).killed ? `still waiting after ${Math.round(timeoutMs / 60_000)} min (another uv process holds the cache); tried again next turn` : String(stderr || e.message).trim() });
       else resolve({ out });
@@ -815,9 +879,6 @@ export function fillUvClone(own: string, cloneDir: string, forWhom: string, o: {
   })();
 }
 
-/** The uv cache buckets the agents' `uvx --offline` installs from (measured, uv 0.13.10: without `simple-v*` it fails offline). */
-export const UV_CACHE_COPY_BUCKETS = /^(archive|wheels|simple)-v\d+$/;
-
 /**
  * w8101 (r422 findings 1 and 6): how a command that writes a cache workers can write runs with those workers' own rights,
  * or why it cannot. A folder a worker swaps for a link between a check and a write then sends the write, or a delete,
@@ -841,7 +902,7 @@ export function uvWriterArgv(platform: NodeJS.Platform, w: { fence?: WorkerFence
     const [c, ...a] = fencedArgv({ ...w.fence, readOff: true, extraWritable: [...(w.fence.extraWritable ?? []), dir] }, cmd, argv);
     return { cmd: c, argv: a };
   }
-  if (platform === 'linux' && w.linuxLock) return { cmd: 'python3', argv: [FF_LANDLOCK, ...w.linuxLock, '--', cmd, ...argv] };
+  if (platform === 'linux' && w.linuxLock) return { cmd: LOCK_PYTHON, argv: [FF_LANDLOCK, ...w.linuxLock, '--', cmd, ...argv] };
   return { cmd, argv };
 }
 
@@ -856,7 +917,7 @@ export function uvWriterArgv(platform: NodeJS.Platform, w: { fence?: WorkerFence
  */
 export function uvSharedOnArgv(platform: NodeJS.Platform, w: { fence?: WorkerFence; linuxLock?: string[] }, root: string, cmd: string, argv: string[], dir: string): { cmd: string; argv: string[] } {
   if (platform === 'darwin' && w.fence) return uvWriterArgv(platform, { fence: { ...w.fence, sharedLocked: undefined, sharedLockParents: undefined } }, cmd, argv, dir);
-  if (platform === 'linux' && w.linuxLock) return { cmd: 'python3', argv: [FF_LANDLOCK, '--rw', '/dev', '--rw', sharedCacheDir(root), '--', cmd, ...argv] };
+  if (platform === 'linux' && w.linuxLock) return { cmd: LOCK_PYTHON, argv: [FF_LANDLOCK, '--rw', '/dev', '--rw', sharedCacheDir(root), '--', cmd, ...argv] };
   return { cmd, argv };
 }
 
@@ -1119,7 +1180,7 @@ export async function copyUvCacheEntries(from: string, to: string, o: { trustedA
   }
   const out = await new Promise<string>((resolve, reject) => {
     // r423 m3: none of the daemon's tokens or keys reach a child the workers' rights could open; PATH finds python3 or sandbox-exec.
-    execFile(cmd, argv, { timeout: o.timeoutMs ?? UV_COPY_TIMEOUT_MS, maxBuffer: 1 << 20, windowsHide: true, env: { ...bareEnv(), ...(process.env.PATH ? { PATH: process.env.PATH } : {}) } }, (err, stdout, stderr) => {
+    execFileOffThread(cmd, argv, { timeout: o.timeoutMs ?? UV_COPY_TIMEOUT_MS, maxBuffer: 1 << 20, windowsHide: true, env: { ...bareEnv(), ...(process.env.PATH ? { PATH: process.env.PATH } : {}) } }, (err, stdout, stderr) => {
       if (err) reject(new Error(`the copy failed (${err.killed ? 'timed out' : `exit ${err.code}`}): ${copyFailure(String(stderr) || err.message)}`));
       else resolve(String(stdout));
     });
@@ -1311,7 +1372,7 @@ export function workerWritable(p: string, root: string, appDir: string): boolean
 /** runQuiet with an environment. */
 export function runQuietEnv(bin: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs = UV_PRUNE_TIMEOUT_MS): Promise<{ out: string; error?: string }> {
   return new Promise((resolve) => {
-    execFile(bin, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env, maxBuffer: 16 * 1024 * 1024 }, (e, stdout, stderr) => {
+    execFileOffThread(bin, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env, maxBuffer: 16 * 1024 * 1024 }, (e, stdout, stderr) => {
       resolve({ out: `${stdout ?? ''}\n${stderr ?? ''}`, ...(e ? { error: String(stderr || e.message).trim() } : {}) });
     });
   });

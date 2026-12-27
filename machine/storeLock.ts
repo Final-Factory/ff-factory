@@ -19,6 +19,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeadWatchName } from '../server/fsLink.ts';
 
 export type StoreLockSetting = 'off' | 'warn' | 'on';
 
@@ -189,6 +190,10 @@ export function watchStore(gitDir: string, log: (l: string) => void, o: { busy?:
     if (sub && !fs.existsSync(dir)) continue;
     try {
       const w = fs.watch(dir, { recursive, persistent: false }, (_ev, name) => {
+        if (isDeadWatchName(name)) {
+          w.close();
+          return;
+        }
         const rel = [sub, typeof name === 'string' ? name : ''].filter(Boolean).join('/');
         if (ignoredStorePath(rel) || busy()) return;
         const top = rel.replace(/\\/g, '/').split('/').slice(0, 2).join('/');

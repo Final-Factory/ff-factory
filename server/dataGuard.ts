@@ -15,20 +15,30 @@
 //                             because everything left is inside the retention window or is not a transcript: it never
 //                             deletes inside the window, so a person decides (a bigger disk, a shorter window).
 //
+// Nothing is deleted while dataGuard.deleteChats is false, nor while a project's move is open (w11603, server/moveHold.ts);
+// compressing and the notice go on. Every chat deleted is a line in data/data-guard-deleted.jsonl, and a picture that an open
+// request, a waiting card or an orchestrator's chat still names stays when its chat goes.
+//
 // The thresholds rest on docs/spend.md "Data guard": the numbers measured there (size, growth, gzip ratio).
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { fileWrites } from './writeLane.ts';
 import zlib from 'node:zlib';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import type { SpendStore } from './spend.ts';
 import type { DataGuardConfig, Footprint } from '../shared/spend.ts';
 export type { DataGuardConfig, Footprint };
-import { writeTailFile, type Store } from './store.ts';
+import { TAIL_FILE_BYTES, writeTailFile, type Store } from './store.ts';
+import { filePieces, lineBlocks } from './filePieces.ts';
+import { mediaHolds } from './mediaRetention.ts';
 
 const gzipAsync = promisify(zlib.gzip);
-const gunzipAsync = promisify(zlib.gunzip);
 const yieldNow = () => new Promise<void>((r) => setImmediate(r));
-export const DATA_GUARD_DEFAULTS: DataGuardConfig = { retainDays: 7, gzipAtUsedPercent: 50, pruneAtUsedPercent: 75, alertAtUsedPercent: 90, gzipIdleHours: 24, everyMinutes: 60 };
+export const DATA_GUARD_DEFAULTS: DataGuardConfig = { retainDays: 7, gzipAtUsedPercent: 50, pruneAtUsedPercent: 75, alertAtUsedPercent: 90, gzipIdleHours: 24, everyMinutes: 60, deleteChats: true, movePauseDays: 14 };
 /** A prune stops this many points of disk below pruneAtUsedPercent, so it does not run again an hour later. */
 export const PRUNE_MARGIN = 5;
 
@@ -42,6 +52,9 @@ export function dataGuardSettings(c: { dataGuard?: Partial<DataGuardConfig> } | 
     alertAtUsedPercent: num(g.alertAtUsedPercent, 90, 20, 99),
     gzipIdleHours: num(g.gzipIdleHours, 24, 0, 24 * 365),
     everyMinutes: num(g.everyMinutes, 60, 5, 1440),
+    // Anything but true written there by hand (a "false" in quotes) means: do not delete.
+    deleteChats: (g.deleteChats ?? true) === true,
+    movePauseDays: num(g.movePauseDays, 14, 0, 60),
   };
   // The steps keep their order.
   out.pruneAtUsedPercent = Math.max(out.pruneAtUsedPercent, out.gzipAtUsedPercent);
@@ -72,9 +85,10 @@ const gb = (n: number) => `${(n / GB).toFixed(1)} GB`;
 
 /**
  * What to do now. `protectedUntil(id)`: ms until which a transcript must stay (Infinity: always; undefined: no record, so its
- * file time plus the retention). Pure: the runner does the compressing and deleting.
+ * file time plus the retention). `paused`: why nothing is deleted now; `prune` is then what would go. Pure: the runner does
+ * the compressing and deleting.
  */
-export function planGuard(files: readonly TranscriptFile[], disk: { usedBytes: number; totalBytes: number }, protectedUntil: (id: string) => number | undefined, now: number, c: DataGuardConfig): GuardPlan {
+export function planGuard(files: readonly TranscriptFile[], disk: { usedBytes: number; totalBytes: number }, protectedUntil: (id: string) => number | undefined, now: number, c: DataGuardConfig, paused?: string): GuardPlan {
   const used = disk.totalBytes > 0 ? (disk.usedBytes / disk.totalBytes) * 100 : 0;
   const keepUntil = (f: TranscriptFile) => protectedUntil(f.id) ?? f.mtimeMs + c.retainDays * 86_400_000;
   const protectedBytes = files.filter((f) => keepUntil(f) > now).reduce((a, f) => a + f.bytes, 0);
@@ -94,7 +108,10 @@ export function planGuard(files: readonly TranscriptFile[], disk: { usedBytes: n
       plan.prune.push(f.id);
       plan.freeing += f.bytes;
     }
-    if (used >= c.alertAtUsedPercent && plan.freeing < need) {
+    if (paused && used >= c.alertAtUsedPercent) {
+      plan.level = 'alert';
+      plan.alert = `the portal's data disk is ${used.toFixed(0)}% used (${gb(disk.usedBytes)} of ${gb(disk.totalBytes)}) and the guard deletes nothing: ${paused}. It could free ${gb(plan.freeing)} of old chats. Free space elsewhere on that disk, enlarge it, or let the guard delete again (set_app_config).`;
+    } else if (used >= c.alertAtUsedPercent && plan.freeing < need) {
       plan.level = 'alert';
       plan.alert = `the portal's data disk is ${used.toFixed(0)}% used (${gb(disk.usedBytes)} of ${gb(disk.totalBytes)}); the guard can free ${gb(plan.freeing)} of the ${gb(need)} it needs, because the other transcripts (${gb(protectedBytes)}) are inside their ${c.retainDays}-day retention. It deletes nothing inside it: free space elsewhere on that disk, enlarge it, or shorten dataGuard.retainDays.`;
     }
@@ -143,41 +160,173 @@ export interface GuardRun {
   gzipped: number;
   gzippedFrom: number;
   gzippedTo: number;
+  /** Chats deleted, and their transcripts' bytes. */
   pruned: number;
   prunedBytes: number;
+  /** Pictures deleted with them, and those of theirs that stayed because something names them. */
+  pictures: number;
+  pictureBytes: number;
+  picturesKept: number;
+  /** Nothing was deleted: why, and what would have been. */
+  held?: { why: string; chats: number; bytes: number };
   alert?: string;
   error?: string;
 }
 
-/** Compress one transcript: written beside it, checked by reading it back, then the plain file goes. Returns its bytes before and after. */
+/**
+ * Compress one transcript: written beside it, checked by reading it back, then the plain file goes. Returns its bytes before and
+ * after. Read, compressed and checked about 1 MB at a time (w11540): whole, a 500 MB one took over 1 GB. The compressing runs off
+ * the main thread (the pool's), so the portal keeps answering.
+ */
 export async function gzipFile(file: string): Promise<{ from: number; to: number } | undefined> {
-  let raw: Buffer;
-  try {
-    raw = fs.readFileSync(file);
-  } catch {
-    return undefined;
-  }
-  // Off the main thread (the pool's), so the portal keeps answering while a big transcript is compressed.
-  const gz = await gzipAsync(raw, { level: 9 });
+  // Lines on their way to it (w11167): it is written to, so not idle. Checked again below, in the same turn as the swap.
+  if (fileWrites.busy(file) || !fs.existsSync(file)) return undefined;
   const out = `${file}.gz`;
   const tmp = `${out}.tmp`;
-  fs.writeFileSync(tmp, gz);
-  // Only if nothing was appended meanwhile (a session resumed mid-pass) and the copy reads back whole.
-  if (fs.statSync(file).size !== raw.length || !(await gunzipAsync(fs.readFileSync(tmp))).equals(raw)) {
+  const hash = createHash('sha256');
+  let bytes = 0;
+  // Its last pieces, a little over what the tail file takes.
+  const last: Buffer[] = [];
+  let lastBytes = 0;
+  const read = async function* () {
+    for await (const p of filePieces(file)) {
+      hash.update(p);
+      bytes += p.length;
+      last.push(p);
+      lastBytes += p.length;
+      while (lastBytes - last[0].length > TAIL_FILE_BYTES) lastBytes -= last.shift()!.length;
+      yield p;
+    }
+  };
+  try {
+    await pipeline(Readable.from(read()), zlib.createGzip({ level: 9 }), fs.createWriteStream(tmp));
+    const back = createHash('sha256');
+    for await (const p of filePieces(tmp, { gz: true })) back.update(p);
+    // Only if nothing was appended meanwhile (a session resumed mid-pass) and the copy reads back whole.
+    if (!hash.digest().equals(back.digest()) || fileWrites.busy(file) || fs.statSync(file).size !== bytes) {
+      fs.rmSync(tmp, { force: true });
+      return undefined;
+    }
+  } catch (e) {
     fs.rmSync(tmp, { force: true });
-    return undefined;
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined; // deleted meanwhile
+    throw e;
   }
+  const to = fs.statSync(tmp).size;
   fs.renameSync(tmp, out);
-  writeTailFile(out, raw); // its last lines, so a tail read never unzips it whole (w2026)
+  writeTailFile(out, Buffer.concat(last)); // its last lines, so a tail read never unzips it whole (w2026)
   fs.rmSync(file, { force: true });
-  return { from: raw.length, to: gz.length };
+  return { from: bytes, to };
 }
 
-/** One pass: measure, plan, compress, prune, record in the spend record which transcripts are which. */
-export async function runDataGuard(o: { dir: string; spend: SpendStore; store: Pick<Store, 'sessions'> & { noteCompressed?: (sessionId: string) => void; deleteUploads?: (sessionId: string) => void }; config: DataGuardConfig; now?: number; disk?: () => { usedBytes: number; totalBytes: number } | undefined }): Promise<GuardRun> {
+const removeTranscript = (dir: string, id: string) => fileWrites.remove(path.join(dir, `${id}.jsonl`), path.join(dir, `${id}.jsonl.gz.tail`), path.join(dir, `${id}.jsonl.gz`));
+
+/** The deletion record beside data/transcripts, rotated once to `.1` at this size. */
+export const DELETED_FILE = 'data-guard-deleted.jsonl';
+const RECORD_MAX_BYTES = 5 * 1024 * 1024;
+
+/** One line of the record: a chat the guard deleted, so a later check can tell it from a lost one. */
+export interface DeletedChat {
+  at: string;
+  id: string;
+  bytes: number;
+  /** File names under data/uploads/<id>/ that went with it. */
+  pictures: string[];
+  pictureBytes: number;
+  /** Those that stayed: something still names them. */
+  kept?: string[];
+}
+
+async function recordDeleted(file: string, d: DeletedChat) {
+  const size = await fsp.stat(file).then((s) => s.size, () => 0);
+  if (size > RECORD_MAX_BYTES) await fsp.rename(file, `${file}.1`);
+  await fsp.appendFile(file, JSON.stringify(d) + '\n', { mode: 0o600 });
+}
+
+interface Picture {
+  name: string;
+  /** Its name without the extension: how a chat, a request and a card refer to it (/api/uploads/<session>/<id>). */
+  id: string;
+  bytes: number;
+}
+
+/** The pictures of a chat. Its tombstone (mediaRetention.ts) is none. */
+async function picturesOf(dir: string): Promise<Picture[]> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw e;
+  }
+  const out: Picture[] = [];
+  for (const e of entries) {
+    if (!e.isFile() || e.name.startsWith('.')) continue;
+    const st = await fsp.stat(path.join(dir, e.name)).catch(() => undefined);
+    if (st) out.push({ name: e.name, id: path.parse(e.name).name, bytes: st.size });
+  }
+  return out;
+}
+
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+const ONLY_UUID = new RegExp(`^${UUID.source}$`);
+
+/**
+ * Which of `ids` the texts name. A picture's id is a uuid, found wherever it stands (in JSON an escape such as \n is glued to it);
+ * any other name is looked for as it is, which can only keep one too many.
+ */
+class NamedPictures {
+  readonly named = new Set<string>();
+  private readonly uuids = new Set<string>();
+  private readonly others: string[] = [];
+
+  constructor(ids: Iterable<string>) {
+    for (const id of new Set(ids)) {
+      if (ONLY_UUID.test(id)) this.uuids.add(id);
+      else this.others.push(id);
+    }
+  }
+
+  read(text: string) {
+    if (this.uuids.size) for (const [id] of text.matchAll(UUID)) if (this.uuids.has(id)) this.named.add(id);
+    for (const id of this.others) if (text.includes(id)) this.named.add(id);
+  }
+
+  /** A transcript, about 1 MB at a time (w11540). Throws when it cannot be read whole. */
+  async readTranscript(file: string) {
+    await fileWrites.landedWithin(file, 5_000);
+    const gz = !fs.existsSync(file);
+    for await (const block of lineBlocks(filePieces(gz ? `${file}.gz` : file, { gz }))) {
+      this.read(block.toString('latin1'));
+      await yieldNow();
+    }
+  }
+}
+
+/** Why the guard deletes nothing now, or undefined when it may. `move`: a project's move is open until then (moveHold.ts). */
+export function guardPause(c: DataGuardConfig, move?: { until: number }): string | undefined {
+  if (!c.deleteChats) return 'deleting is off (dataGuard.deleteChats is false)';
+  return move ? `deleting is paused until ${new Date(move.until).toISOString()} because a project's move is not finished (dataGuard.movePauseDays)` : undefined;
+}
+
+/** One pass: measure, plan, compress, delete (unless paused), record in the spend record which transcripts are which. */
+export async function runDataGuard(o: {
+  dir: string;
+  spend: SpendStore;
+  store: Pick<Store, 'sessions'> & Partial<Pick<Store, 'work'>>;
+  config: DataGuardConfig;
+  move?: { until: number };
+  /** Default: `uploads` beside `dir`; the deletion record is beside `dir` too. */
+  uploads?: string;
+  now?: number;
+  disk?: () => { usedBytes: number; totalBytes: number } | undefined;
+}): Promise<GuardRun> {
   const now = o.now ?? Date.now();
   const c = o.config;
-  const run: GuardRun = { at: new Date(now).toISOString(), level: 'ok', gzipped: 0, gzippedFrom: 0, gzippedTo: 0, pruned: 0, prunedBytes: 0 };
+  const uploads = o.uploads ?? path.join(path.dirname(o.dir), 'uploads');
+  const record = path.join(path.dirname(o.dir), DELETED_FILE);
+  const run: GuardRun = { at: new Date(now).toISOString(), level: 'ok', gzipped: 0, gzippedFrom: 0, gzippedTo: 0, pruned: 0, prunedBytes: 0, pictures: 0, pictureBytes: 0, picturesKept: 0 };
+  const paused = guardPause(c, o.move);
   const disk = (o.disk ?? (() => diskOf(o.dir)))();
   if (!disk) return { ...run, error: 'the disk holding data/ could not be measured' };
   run.usedPercent = (disk.usedBytes / disk.totalBytes) * 100;
@@ -187,26 +336,25 @@ export async function runDataGuard(o: { dir: string; spend: SpendStore; store: P
     const s = o.store.sessions.get(id);
     return !!s && (s.status === 'running' || s.status === 'starting' || s.status === 'waiting_permission');
   };
-  // A transcript whose session was removed while it was protected goes as soon as its retention ends, with or without disk pressure.
-  for (const f of files) {
-    if (o.store.sessions.has(f.id)) continue;
-    // Only a transcript the spend record knows: a file with no session and no record may be a state.json restored from an older copy.
-    const until = o.spend.protectedUntil(f.id, c.retainDays);
-    if (until === undefined || until > now) continue;
-    try {
-      fs.rmSync(path.join(o.dir, f.id + '.jsonl'), { force: true });
-      fs.rmSync(path.join(o.dir, f.id + '.jsonl.gz'), { force: true });
-      fs.rmSync(path.join(o.dir, f.id + '.jsonl.gz.tail'), { force: true });
-      o.store.deleteUploads?.(f.id);
-      run.pruned++;
-      run.prunedBytes += f.bytes;
-      o.spend.setTranscript(f.id, { state: 'pruned', prunedAt: run.at });
-    } catch (e) {
-      run.error = (e as Error).message;
-    }
-  }
-  const plan = planGuard(listTranscripts(o.dir).filter((f) => !live(f.id)), disk, (id) => o.spend.protectedUntil(id, c.retainDays), now, c);
+  // The chats of open requests and waiting cards stay whole; what those say is searched for pictures below.
+  const holds = mediaHolds(o.store.sessions.values(), o.store.work?.values() ?? []);
+  // A transcript whose session was removed goes as soon as its retention ends, with or without disk pressure.
+  const orphans = new Set(
+    files
+      .filter((f) => {
+        if (o.store.sessions.has(f.id) || holds.sessions.has(f.id)) return false;
+        // Only a transcript the spend record knows: a file with no session and no record may be a state.json restored from an older copy.
+        const until = o.spend.protectedUntil(f.id, c.retainDays);
+        return until !== undefined && until <= now;
+      })
+      .map((f) => f.id),
+  );
+  // An orchestrator's or the ops worker's chat is never deleted, also one the spend record does not know.
+  const chat = (id: string) => ['orchestrator', 'ops'].includes(o.store.sessions.get(id)?.kind ?? '');
+  const keepUntil = (id: string) => (holds.sessions.has(id) || chat(id) ? Infinity : o.spend.protectedUntil(id, c.retainDays));
+  const plan = planGuard(files.filter((f) => !live(f.id) && (paused || !orphans.has(f.id))), disk, keepUntil, now, c, paused);
   run.level = plan.level;
+  if (plan.alert) run.alert = plan.alert;
   for (const id of plan.gzip) {
     try {
       const r = await gzipFile(path.join(o.dir, `${id}.jsonl`));
@@ -216,27 +364,85 @@ export async function runDataGuard(o: { dir: string; spend: SpendStore; store: P
       run.gzippedFrom += r.from;
       run.gzippedTo += r.to;
       o.spend.setTranscript(id, { state: 'gz', bytes: r.to });
-      o.store.noteCompressed?.(id);
     } catch (e) {
       run.error = (e as Error).message;
     }
   }
-  for (const id of plan.prune) {
-    const f = files.find((x) => x.id === id);
+  const bytesOf = new Map(listTranscripts(o.dir).map((f) => [f.id, f.bytes]));
+  const ids = [...new Set([...orphans, ...plan.prune])].filter((id) => bytesOf.has(id));
+  if (paused) {
+    run.held = { why: paused, chats: ids.length, bytes: ids.reduce((a, id) => a + bytesOf.get(id)!, 0) };
+    return run;
+  }
+  const due: { id: string; pictures: Picture[] }[] = [];
+  for (const id of ids) {
     try {
-      fs.rmSync(path.join(o.dir, `${id}.jsonl`), { force: true });
-      fs.rmSync(path.join(o.dir, `${id}.jsonl.gz`), { force: true });
-      fs.rmSync(path.join(o.dir, `${id}.jsonl.gz.tail`), { force: true });
-      o.store.deleteUploads?.(id);
+      due.push({ id, pictures: await picturesOf(path.join(uploads, id)) });
+    } catch (e) {
+      run.error = `the pictures of ${id} could not be listed, so it stays: ${(e as Error).message}`;
+    }
+  }
+  // Pictures something still names stay when their chat goes: an open request, a waiting card, or an orchestrator's own chat.
+  const names = new NamedPictures(due.flatMap((d) => d.pictures.map((p) => p.id)));
+  let unread = false;
+  if (due.some((d) => d.pictures.length)) {
+    names.read(holds.text);
+    const going = new Set(ids);
+    for (const id of bytesOf.keys()) {
+      const kind = o.store.sessions.get(id)?.kind;
+      const role = o.spend.session(id)?.role;
+      if (going.has(id) || !((kind && kind !== 'worker') || (role && role !== 'worker'))) continue;
+      try {
+        await names.readTranscript(path.join(o.dir, `${id}.jsonl`));
+      } catch (e) {
+        unread = true;
+        run.error = `the orchestrator chat ${id} could not be read (${(e as Error).message}): old chats with pictures stay until it can be, because it may name them`;
+        break;
+      }
+    }
+  }
+  for (const { id, pictures } of due) {
+    if (unread && pictures.length) continue;
+    // Written to, or its session started again, since the plan (w11167).
+    if (fileWrites.busy(path.join(o.dir, `${id}.jsonl`)) || live(id)) continue;
+    const kept = pictures.filter((p) => names.named.has(p.id));
+    const gone = pictures.filter((p) => !names.named.has(p.id));
+    const bytes = bytesOf.get(id)!;
+    const pictureBytes = gone.reduce((a, p) => a + p.bytes, 0);
+    try {
+      // Written first: a stop half way leaves a line too many, never a deletion nobody can explain.
+      await recordDeleted(record, { at: run.at, id, bytes, pictures: gone.map((p) => p.name), pictureBytes, ...(kept.length ? { kept: kept.map((p) => p.name) } : {}) });
+    } catch (e) {
+      // A disk too full to write to must not stop what frees it.
+      run.error = `${record} could not be written: ${(e as Error).message}`;
+    }
+    try {
+      await removeTranscript(o.dir, id);
       run.pruned++;
-      run.prunedBytes += f?.bytes ?? 0;
+      run.prunedBytes += bytes;
       o.spend.setTranscript(id, { state: 'pruned', prunedAt: run.at });
+      if (kept.length) for (const p of gone) await fileWrites.remove(path.join(uploads, id, p.name));
+      else await fileWrites.removeTree(path.join(uploads, id));
+      run.pictures += gone.length;
+      run.pictureBytes += pictureBytes;
+      run.picturesKept += kept.length;
     } catch (e) {
       run.error = (e as Error).message;
     }
   }
-  if (plan.alert) run.alert = plan.alert;
   return run;
+}
+
+const mb = (n: number) => `${(n / 1048576).toFixed(n > 0 && n < 10 * 1048576 ? 1 : 0)} MB`;
+
+/** The log line of every pass. */
+export function guardLine(r: GuardRun): string {
+  return [
+    `data guard: ${r.level} at ${r.usedPercent?.toFixed(0) ?? '?'}% used; deleted ${r.pruned} chat(s) and ${r.pictures} picture(s) (${mb(r.prunedBytes + r.pictureBytes)})`,
+    ...(r.picturesKept ? [`kept ${r.picturesKept} picture(s) of theirs that a request, a card or an orchestrator's chat still names`] : []),
+    `compressed ${r.gzipped} transcript(s) (${mb(r.gzippedFrom)} to ${mb(r.gzippedTo)})`,
+    ...(r.held ? [`${r.held.why}; without that ${r.held.chats} chat(s) (${mb(r.held.bytes)}) would go now`] : []),
+  ].join('; ');
 }
 
 export function footprint(dir: string, now = Date.now(), sampleRatio?: number): Footprint {
@@ -347,7 +553,7 @@ export async function sampleGzipRatioAsync(dir: string, maxFiles = 8, maxBytes =
 /** The footprint as text for the spend_report tool. */
 export function renderFootprint(f: Footprint, c: DataGuardConfig): string {
   const lines = [`Transcripts: ${f.files} plain file(s), ${gb(f.bytes)}; ${f.gzFiles} compressed, ${gb(f.gzBytes)}.`];
-  if (f.disk) lines.push(`Disk holding data/: ${gb(f.disk.usedBytes)} of ${gb(f.disk.totalBytes)} used (${((f.disk.usedBytes / f.disk.totalBytes) * 100).toFixed(0)}%). Guard: compress idle transcripts from ${c.gzipAtUsedPercent}%, delete those more than ${c.retainDays} days past their request's close from ${c.pruneAtUsedPercent}%, say so from ${c.alertAtUsedPercent}%.`);
+  if (f.disk) lines.push(`Disk holding data/: ${gb(f.disk.usedBytes)} of ${gb(f.disk.totalBytes)} used (${((f.disk.usedBytes / f.disk.totalBytes) * 100).toFixed(0)}%). Guard: compress idle transcripts from ${c.gzipAtUsedPercent}%, delete those more than ${c.retainDays} days past their request's close from ${c.pruneAtUsedPercent}%, say so from ${c.alertAtUsedPercent}%.${c.deleteChats ? '' : ' Deleting is off (dataGuard.deleteChats).'}`);
   if (f.perDay.length) lines.push(`Started per day (file birth time): ${f.perDay.slice(0, 8).map((d) => `${d.day} ${d.files} file(s) ${gb(d.bytes)}`).join('; ')}. Average ${gb(f.growthPerDay)} a day.`);
   lines.push(`In 7 days, if nothing is removed: ${gb(f.projected7d.plain)} plain${f.gzipRatio ? `; compressed at the measured ratio ${f.gzipRatio.toFixed(2)}: ${gb(f.projected7d.compressed)}` : ''}.`);
   if (f.biggest.length) lines.push(`Biggest: ${f.biggest.map((b) => `${b.id} ${gb(b.bytes)}`).join(', ')}.`);

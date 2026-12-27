@@ -4,11 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { COMPACT_FOCUS_CHARS, SessionManager, setAgyQueryForTesting, setQueryForTesting, type AutoCompaction, type SessionHandle, type TurnEndMeta } from './sessions.ts';
-import { AUTO_COMPACT_DEFAULTS, AutoCompactor, MID_TURN_QUOTE_CHARS, midTurnNote, COMPACT_HOLD, COST_TRIGGER_MIN_TOKENS, DISPATCHER_FOCUS, withToolNames, MAX_COMPACT_ATTEMPTS, MIN_TURNS_BETWEEN, PERSONAL_FOCUS, QUIET_COMPACT_DEFAULTS, RETRY_AFTER_MS, autoCompactSettings, compactBlocker, compactionDue, firedReason, quietWaitMs } from './autoCompact.ts';
+import { SUMMARY_MAX_CHARS, growthNeeded, AUTO_COMPACT_DEFAULTS, AutoCompactor, MID_TURN_QUOTE_CHARS, midTurnNote, COMPACT_HOLD, COST_TRIGGER_MIN_TOKENS, DISPATCHER_FOCUS, withToolNames, MAX_COMPACT_ATTEMPTS, MIN_TURNS_BETWEEN, PERSONAL_FOCUS, QUIET_COMPACT_DEFAULTS, RETRY_AFTER_MS, autoCompactSettings, compactBlocker, compactionDue, firedReason, quietWaitMs } from './autoCompact.ts';
 import { Store } from './store.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo } from '../shared/types.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
+import { until } from './testWait.ts';
 
 /**
  * w535: the orchestrators compact their conversations by themselves, between turns, once the context or a turn's cost
@@ -58,14 +59,6 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }, orchestra
 /** w1749: the retries' waits here, ms (the portal's are 10 s to 5 min). */
 const RETRIES = [30, 30, 30, 30, 30];
 
-async function until(pred: () => boolean, what: string, ms = 4000) {
-  const end = Date.now() + ms;
-  while (!pred()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 5));
-  }
-}
-
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const systemLines = (store: Store, id: string) => store.readTranscript(id).filter((e) => e.kind === 'system').map((e) => ('text' in e ? e.text : ''));
 const compacted = (store: Store, id: string) => systemLines(store, id).filter((l) => l.startsWith('Compacted'));
@@ -93,6 +86,50 @@ test('compactionDue: never within a few turns of the last compaction, nor again 
   const big = { ...last, after: 180_000 };
   assert.equal(compactionDue(info({ contextTokens: 250_000, turns: 20, lastCompaction: big }), S), undefined);
   assert.equal(compactionDue(info({ contextTokens: 280_000, turns: 20, lastCompaction: big }), S)?.trigger, 'tokens');
+});
+
+test('w10887: under the quiet rule the context grows by the whole threshold before the next compaction; the hard limit always compacts', () => {
+  const live = { atTokens: 80_000, atTurnUsd: 0, idleSeconds: 120, hardAtTokens: 150_000 };
+  const last = { at: '2026-12-24T06:15:00Z', trigger: 'tokens' as const, before: 150_000, after: 45_000, turns: 10 };
+  const due = (contextTokens: number, turns = 20, after = last.after, s = live) => compactionDue(info({ contextTokens, turns, lastCompaction: { ...last, after } }), s)?.trigger;
+  assert.equal(due(86_000), undefined, 'half the threshold of growth was enough before');
+  assert.equal(due(124_999), undefined);
+  assert.equal(due(125_000), 'tokens');
+  assert.equal(compactionDue(info({ contextTokens: 80_000 }), live)?.trigger, 'tokens', 'never compacted: due at the threshold');
+  // The hard limit, whatever the idle rule says: before the whole growth, and within the turns after a compaction.
+  assert.equal(due(149_999, 20, 75_000), undefined);
+  assert.equal(due(150_000, 20, 75_000), 'tokens');
+  assert.equal(due(150_000, 11), 'tokens', 'one long turn filled it again');
+  assert.equal(due(149_999, 11), undefined);
+  // A compaction that could not bring it under the hard limit is not repeated every turn.
+  assert.equal(due(160_000, 11, 140_000), undefined);
+  assert.equal(due(180_000, 11, 140_000), 'tokens');
+  // A costly turn still waits its turns, at the hard limit too.
+  assert.equal(compactionDue(info({ contextTokens: 160_000, turns: 11, lastTurnCostUsd: 5, lastCompaction: { ...last, after: 140_000 } }), { ...live, atTurnUsd: 1 }), undefined);
+  // No quiet wait in force (the code's defaults, 0 seconds, or a worker's settings): half the threshold, as before.
+  for (const s of [{ ...live, idleSeconds: 0 }, { ...live, hardAtTokens: 0 }, { ...live, hardAtTokens: 80_000 }, { atTokens: 80_000, atTurnUsd: 0 }]) assert.equal(growthNeeded({ contextTokens: 90_000 }, s), 40_000);
+});
+
+test('w10887: a coordinator\'s summary is asked for new, to a size, without what is handled or in the ledger', () => {
+  // The next smaller sizes lost decisions in replays (docs/orchestrators.md, "What it keeps"): replay again before another cut.
+  assert.deepEqual(SUMMARY_MAX_CHARS, { personal: 18_000, dispatcher: 23_000 });
+  for (const [f, chars] of [[PERSONAL_FOCUS, SUMMARY_MAX_CHARS.personal], [DISPATCHER_FOCUS, SUMMARY_MAX_CHARS.dispatcher]] as const) {
+    assert.ok(f.includes(`at most ${chars.toLocaleString('en-US')} characters in all`), 'a size');
+    assert.match(f, /An earlier summary here is raw material: drop what has closed since/);
+    assert.match(f, /Under "All user messages" list only those not fully handled/);
+    // What no ledger holds stays, in the person's own words.
+    assert.match(f, /decisions, approvals, holds and .* still in force, in the person's own words, with who and when, and what ends each/);
+    assert.match(f, /promise/);
+    assert.match(f, /working rules you learned that your brief and memory lack/);
+    assert.match(f, /timer/);
+  }
+  assert.match(PERSONAL_FOCUS, /every question you asked your person that they have not answered/);
+  assert.match(DISPATCHER_FOCUS, /every hold or limit on a machine/);
+  assert.match(DISPATCHER_FOCUS, /questions to or from a person not answered yet/);
+  assert.match(DISPATCHER_FOCUS, /each check, timer or promise still to come, with its time/);
+  assert.match(DISPATCHER_FOCUS, /a request not started, the brief you prepared/);
+  // w10887: a real summary kept a prepared brief and dropped its ban on posting, which its worker would never have been told.
+  assert.match(DISPATCHER_FOCUS, /always its limits word for word: each "do not", "never", "ask first" and ban on posting or publishing, with the ids it covers/);
 });
 
 test('autoCompactSettings: defaults 200,000 tokens, $1, 120 s quiet and 100,000 hard, as config sets them; 0 is off', () => {
@@ -167,6 +204,22 @@ test('past the threshold, an orchestrator compacts by itself after its turn: one
   await sleep(60);
   assert.equal(compactions.length, 1);
   assert.equal(auto.check(o.info.id), 'not due');
+});
+
+test('w10436: a file write that blocks the process in the turn delays the compaction, and does not lose it', async (t) => {
+  const { store, compactions, make, say } = setup(t);
+  const o = make();
+  const append = store.append.bind(store);
+  let blocked = 0;
+  store.append = (id, e) => {
+    // The reply's line, as on a disk that stalls: longer than the wait below allows.
+    if (e.kind === 'assistant' && !blocked++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600);
+    return append(id, e);
+  };
+  say(o.info.id, 'a long one #ctx 60000');
+  await until(() => compacted(store, o.info.id).length === 1 && o.info.status === 'idle' && !!o.info.lastCompaction, 'the automatic compaction', 500);
+  assert.equal(blocked > 0, true);
+  assert.equal(compactions.length, 1);
 });
 
 test('the dispatcher gets the same, with its own focus', async (t) => {
@@ -291,15 +344,19 @@ function quietSetup(t: Parameters<typeof setup>[0], idleSeconds: number) {
   const env = setup(t, { compactAtTokens: 50_000, compactHardAtTokens: 100_000, compactIdleSeconds: idleSeconds });
   const turnEnds: number[] = [];
   const compactedAt: number[] = [];
-  env.sessions.events.on('turnEnd', (_h: SessionHandle, _text: string, meta?: TurnEndMeta) => {
+  // How many turns had ended when each compaction started: the order itself, which two stamps of one millisecond lose.
+  const turnsAtCompact: number[] = [];
+  // w10436: ahead of AutoCompactor's own listener, so a process held up between the two never makes the quiet wait look short.
+  env.sessions.events.prependListener('turnEnd', (_h: SessionHandle, _text: string, meta?: TurnEndMeta) => {
     if (!meta?.compaction) turnEnds.push(Date.now());
   });
   const real = env.sessions.compact;
   env.sessions.compact = (...args) => {
     compactedAt.push(Date.now());
+    turnsAtCompact.push(turnEnds.length);
     return real(...args);
   };
-  return { ...env, turnEnds, compactedAt };
+  return { ...env, turnEnds, compactedAt, turnsAtCompact };
 }
 
 test('w1538: above the soft threshold, after the quiet wait with no message, it compacts by itself', async (t) => {
@@ -309,7 +366,7 @@ test('w1538: above the soft threshold, after the quiet wait with no message, it 
   await until(() => o.info.status === 'idle' && turnEnds.length === 1, 'the turn');
   await sleep(100);
   assert.equal(compactions.length, 0, 'not at the turn end: under 100,000 tokens it waits for quiet');
-  assert.match(auto.check(o.info.id), /^not yet: the context passed 50,000 tokens; it compacts after 0.4 s without a turn/);
+  assert.match(auto.check(o.info.id, turnEnds[0] + 100), /^not yet: the context passed 50,000 tokens; it compacts after 0.4 s without a turn/);
   await until(() => compacted(store, o.info.id).length === 1, 'the compaction after the quiet wait');
   assert.equal(compactions.length, 1);
   assert.equal(compactions[0].auto?.trigger, 'tokens');
@@ -355,7 +412,7 @@ test('w1538: at the hard threshold it compacts at the turn end, however busy the
  */
 for (const first of ['human', 'system'] as const) {
   test(`w9025: at the hard threshold it compacts at the turn end ahead of a burst already waiting (a ${first} turn)`, async (t) => {
-    const { store, sessions, compactions, ends, turnEnds, compactedAt, make } = quietSetup(t, 60);
+    const { store, sessions, compactions, ends, turnEnds, compactedAt, turnsAtCompact, make } = quietSetup(t, 60);
     const o = make();
     // A person's turn holds the harness messages for its end (w5931); a harness turn has them in its input already.
     sessions.send(o.info.id, '#slow big #ctx 120000', first, undefined, first === 'human' ? { requestedBy: LOTHSAHN } : {});
@@ -369,7 +426,8 @@ for (const first of ['human', 'system'] as const) {
     await until(() => compacted(store, o.info.id).length === 1 && ends.at(-1)?.text === 'Echo: [dispatch] notice 5', 'the compaction and the burst');
     assert.equal(compactions.length, 1);
     assert.match(compactions[0].auto!.reason, /^the context reached the hard limit of 100,000 tokens \(120,000 tokens now/, 'at the first turn end, not after the burst grew it');
-    assert.ok(compactedAt[0] < turnEnds[1] && Math.abs(compactedAt[0] - turnEnds[0]) < 1000, `it started at the first turn end (${compactedAt[0] - turnEnds[0]} ms after it)`);
+    assert.equal(turnsAtCompact[0], 1, 'it started before a second turn ended');
+    assert.ok(Math.abs(compactedAt[0] - turnEnds[0]) < 1000, `it started at the first turn end (${compactedAt[0] - turnEnds[0]} ms after it)`);
     // (A message delivered after a /compact makes the compaction's own turn end look like a turn, w535: hence the last five.)
     assert.deepEqual(doneBefore.slice(-5), [true, true, true, true, true], 'every waiting message is answered after it');
     assert.deepEqual(
