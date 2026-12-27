@@ -1,8 +1,9 @@
-import { NOW, at, git, world } from './ffuSlotsTestKit.ts';
+import { NOW, at as slotAt, git, world } from './ffuSlotsTestKit.ts';
+import { tmpDir } from './testTmp.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CHECKOUT_LOOK_TAG, readSlotState, releaseSlot, slotCheckout, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { CHECKOUT_LOOK_TAG, ensureNativeSlotHooks, readSlotState, releaseSlot, slotCheckout, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 
 /**
  * w11639: what a worker left in a slot it released is safe before the next take resets it: on a rescue branch in the shared
@@ -11,6 +12,17 @@ import { CHECKOUT_LOOK_TAG, readSlotState, releaseSlot, slotCheckout, takeSlot, 
 export const LIVE = ['aaaa1111', 'bbbb2222'];
 export const mail = ['-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com'];
 export type World = { root: string; remote: string; wt: string };
+
+/**
+ * The native git hook of Windows, built once for the test file (w11727): a take builds it with rustc in its own root, and
+ * every case here has a root of its own. ffuSlotGuard.test.ts tests that build. Undefined off Windows, or with no rustc.
+ */
+let hooks: { dir?: string } | undefined;
+export const at: typeof slotAt = (...a) => {
+  if (process.platform !== 'win32') return slotAt(...a);
+  hooks ??= { dir: ensureNativeSlotHooks(tmpDir('ff-w11639-hooks-'), { root: a[0], say: (s) => process.stderr.write(s) }) };
+  return Object.assign(slotAt(...a), hooks.dir ? { hooks: hooks.dir } : {});
+};
 
 /** slot1, released clean by aaaa1111 on `feat`; what a test then does there is a leftover nobody told the take of. */
 export function released(t: Parameters<typeof world>[0]): World {

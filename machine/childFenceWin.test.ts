@@ -18,6 +18,8 @@ test('the live fence tests hold for an unelevated daemon', { skip: !win && 'need
   if (fenced) return t.skip(fenced);
   const files = ['childGit', 'fenceGuard', 'childFenceStart', 'closedFenced'].map((n) => path.join(import.meta.dirname, `${n}.test.ts`));
   const { status, out, err } = testsAsDaemon(tmpDir('w11555-win-', t), files);
+  // Which of them take this file's time (w11727).
+  for (const l of out.split(/\r?\n/).filter((x) => /\(\d{4,}(\.\d+)?ms\)/.test(x))) t.diagnostic(l.trim());
   assert.equal(status, 0, `${err}\n${out.slice(-12_000)}`);
   assert.ok(!out.includes(ELEVATED), out);
   // One is left out on Windows: the junction swapped again and again (childGit.test.ts).

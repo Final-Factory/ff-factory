@@ -1,5 +1,5 @@
-import { NOW, at, git, own, target, world, type Owners } from './ffuSlotsTestKit.ts';
-import { LIVE, commit, mail, put, read, released, rescue, take } from './w11639TestKit.ts';
+import { NOW, git, own, target, world, type Owners } from './ffuSlotsTestKit.ts';
+import { LIVE, at, commit, mail, put, read, released, rescue, take } from './w11639TestKit.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
