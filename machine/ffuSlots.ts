@@ -3122,13 +3122,17 @@ const asleepInLine = (d: FfuSlotDeps, st: FfuSlotState, w: FfuWaiter): boolean =
   return !grantedSlot(d.facts, st, w.session, now) && sleepsInLine(d.facts, w.session, now) && (now - seen >= WAITER_ACTIVE_MS || Date.parse(d.facts?.owners?.[w.session]?.slotWait ?? '') >= (seen || Infinity));
 };
 
-/** w11648: whether a released slot stood untaken for SLEEPER_HOLD_MS, so the workers asleep in line hold none from one that asks now. */
-const sleepersPassed = (d: FfuSlotDeps, st: FfuSlotState): boolean =>
-  !!d.facts?.steadyFfu &&
-  st.slots.some((s) => {
-    const since = Math.max(Date.parse(s.usedAt ?? '') || 0, Date.parse(s.freedAt ?? '') || 0);
-    return !s.holder && !overSlotCount(s.id, d.max) && since > 0 && d.now() - since >= SLEEPER_HOLD_MS;
-  });
+/**
+ * w11648: whether every released slot stood untaken for SLEEPER_HOLD_MS in which the portal could have resumed a sleeper, so the workers
+ * asleep in line hold none from one that asks now. Every one: a slot nobody can use must not cost a sleeper the one released just now.
+ */
+const sleepersPassed = (d: FfuSlotDeps, st: FfuSlotState): boolean => {
+  const could = Date.parse(d.facts?.sleepersSince ?? '');
+  if (!d.facts?.steadyFfu || !could) return false;
+  const released = st.slots.filter((s) => !s.holder && !overSlotCount(s.id, d.max));
+  const since = (s: FfuSlot) => Math.max(could, Date.parse(s.usedAt ?? '') || 0, Date.parse(s.freedAt ?? '') || 0);
+  return released.length > 0 && released.every((s) => d.now() - since(s) >= SLEEPER_HOLD_MS);
+};
 
 /**
  * w7548: the waiters still asking (seen within WAITER_ACTIVE_MS) who asked before this session (all of them, if it is not in
@@ -5148,8 +5152,12 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
   };
 }
 
-/** w11648: why a command failed, for the daemon's log: the last line it told the worker, its reason. */
-const sayTail = (say: string): string => (say.trim().split('\n').pop() ?? '').replace(/^ffu-slot: /, '').slice(0, 300);
+/** w11648: why a command failed, for the daemon's log: the last line it told the worker, plain, and cut between words (the log redacts whole secrets only). */
+export function sayTail(say: string): string {
+  // eslint-disable-next-line no-control-regex
+  const line = (say.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim().split(/[\r\n]+/).pop() ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/^ffu-slot: /, '');
+  return line.length <= 300 ? line : `${line.slice(0, 301).replace(/\S*$/, '').trimEnd()} ...`;
+}
 
 /**
  * w8726: ask the daemon's ffu first clean-up step for a take the disk refused (FFU_FIRST_CLEANUP_RPC), from a take that runs

@@ -733,8 +733,9 @@ computer. It was made for m3 (18 GB RAM, usually 15 to 40 GB free, one build slo
   after its last ask. It keeps its place in line, and the portal resumes it once the disk has room (`server/ffuSlotWait.ts`
   `slotTurn`); the slot is then set aside for it for 10 minutes, or until it asks. After that the next in line may take it.
 - **The slot line.** A worker asleep in line keeps a released slot from a worker that asks for 10 minutes after the release
-  (`SLEEPER_HOLD_MS`), time for its portal to resume it. After that whoever asks takes the slot, and the sleeper keeps its place for the
-  next one. A slot set aside for a resumed worker is still its alone. Without the setting a sleeper holds it for as long as it sleeps.
+  (`SLEEPER_HOLD_MS`), time for its portal to resume it. Time under memory pressure, without a link to the portal, or while a slot is set aside for another
+  resumed worker does not count (`sleepersSince` in the facts, `SleeperClock`), and with more slots every released one must have stood that
+  long. After that a worker that holds no slot and asks takes it, and the sleeper keeps its place for the next one. A slot set aside for a resumed worker is still its alone. Without the setting a sleeper holds it for as long as it sleeps.
 - **What a warm slot is charged.** What builds in warm targets on this computer measured (`measuredBuildGB`), also when that
   is under the fixed 10 GB (`FFU_HANDOVER_GB`), and never less than what its target lacks of a cold build's 14 GB.
 - **Where new FFU work may start.** With free disk of the warning line (`disk_warn_gb`) plus that charge, in place of 30 GB

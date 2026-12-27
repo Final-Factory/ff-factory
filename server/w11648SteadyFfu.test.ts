@@ -6,7 +6,8 @@ import path from 'node:path';
 import { CHILDREN, ChildDaemons } from '../machine/childDaemons.ts';
 import { ADMISSION_TAG, Admission, type MachineHolds } from '../machine/childAdmission.ts';
 import { FFU_COLD_BUILD_GB, FFU_HANDOVER_GB, FFU_WARM_TARGET_MIN_GB, admissionNeedGB, judgeAdmission } from '../machine/ffuSlotAdmission.ts';
-import { ffuSlotMain, readSlotState, releaseSlot, slotTarget, slotsReport, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { ffuSlotMain, readSlotState, releaseSlot, sayTail, slotTarget, slotsReport, takeSlot, waitersAhead, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { SleeperClock, keepSetAsides } from '../machine/ffuSlotPlaces.ts';
 import { FFU_WARM_TARGET_GB, cargoFloorGB, cargoShortOf, ffuSlotFreeOf, ffuSlotsFullOf, steadyFloorGB } from '../shared/capacity.ts';
 import { priorityRank, type FfuSlotView, type FfuSlotsReport } from '../shared/types.ts';
 import { slotTurn, type SlotWait } from './ffuSlotWait.ts';
@@ -102,12 +103,12 @@ const turn = (r: FfuSlotsReport, freeGB: number, steady: boolean) =>
 // ---- the slot line: a sleeper its portal does not resume
 
 /** Slot1 is held until minute `freed`; bbbb2222 was refused it at minute 1 and sleeps in line since minute 2. */
-function slotLine(t: TestContext, steady: boolean, freed = 5) {
+function slotLine(t: TestContext, steady: boolean, freed = 5, could = 0) {
   const { root, remote } = world(t);
   const as = (session: string, min: number, over: Partial<Owners[string]> = {}): FfuSlotDeps & { said: string[] } => {
     const asleep = min >= 2 ? { bbbb2222: { ...own('blocked'), slotWait: iso(2), ...over } } : { bbbb2222: own('active') };
     const d = at(root, session, NOW + min * MIN, { live, max: 1, owners: { aaaa1111: own('active'), cccc3333: own('active'), ...asleep } });
-    Object.assign(d.facts!, { warnFreeGB: 5, ...(steady ? { steadyFfu: true } : {}) });
+    Object.assign(d.facts!, { warnFreeGB: 5, ...(steady ? { steadyFfu: true, sleepersSince: iso(could) } : {}) });
     d.freeGB = () => 100;
     return d;
   };
@@ -145,6 +146,51 @@ test('w11648: without steadyFfu a sleeper holds it as long as it sleeps, as befo
 test('w11648: a slot set aside for a resumed worker is its alone, however long the slot stood free', (t) => {
   const { take } = slotLine(t, true);
   assert.equal(take(60, { slotGranted: iso(55) }).code, 4);
+});
+
+test('w11648: time in which nobody could be resumed does not count against a sleeper', (t) => {
+  const { take } = slotLine(t, true, 5, 30);
+  assert.equal(take(39).code, 4);
+  assert.equal(take(40).code, 0);
+});
+
+test('w11648: a daemon that does not say since when passes no sleeper', (t) => {
+  const { as } = slotLine(t, true);
+  const d = as('cccc3333', 60);
+  delete d.facts!.sleepersSince;
+  assert.equal(ffuSlotMain(['take', '--branch', 'feat'], d), 4);
+});
+
+test('w11648: beside a slot that stood free for long, one released just now still waits for the sleeper', (t) => {
+  const { root, as } = slotLine(t, true);
+  const st = readSlotState(root);
+  st.slots.push({ id: 'slot2', usedAt: iso(59) });
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify(st));
+  const ahead = (min: number) => waitersAhead(Object.assign(as('cccc3333', min), { max: 2 }), readSlotState(root)).map((w) => w.session);
+  assert.deepEqual(ahead(60), ['bbbb2222']);
+  assert.deepEqual(ahead(69), []);
+});
+
+test('w11648: the sleepers\' clock starts anew after memory pressure and after a set-aside', (t) => {
+  const { root } = world(t);
+  const base = path.join(root, 'ffu-sandboxes');
+  const clock = new SleeperClock();
+  const note = (min: number, steady = true) => clock.note(steady, base, NOW + min * MIN);
+  assert.equal(note(0), iso(0));
+  assert.equal(note(5), iso(0));
+  assert.equal(note(6, false), undefined);
+  assert.equal(note(8), iso(8));
+  keepSetAsides(base, 'hub', { bbbb2222: { ...own('active'), slotWait: iso(1), slotGranted: iso(9) } }, NOW + 9 * MIN);
+  assert.equal(note(12), iso(12));
+  assert.equal(note(18.5), iso(18.5));
+  assert.equal(note(20), iso(18.5), 'the set-aside ran out at 19');
+});
+
+test('w11648: the daemon logs the last line of a refusal, plain and never cut inside a word', () => {
+  assert.equal(sayTail('note\nffu-slot: no \x1b[31mfree\x1b[0m slot\n'), 'no free slot');
+  const secret = `x${'y'.repeat(60)}`;
+  const long = sayTail(`${'word '.repeat(55)}${secret} end`);
+  assert.ok(!long.includes('xy') && long.endsWith(' ...'), long);
 });
 
 test('w11648: a worker that still asks is not passed', (t) => {

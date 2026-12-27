@@ -211,7 +211,7 @@ import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
-import { keepSetAsides, keepSleepers } from './ffuSlotPlaces.ts';
+import { SleeperClock, keepSetAsides, keepSleepers } from './ffuSlotPlaces.ts';
 import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, sessionPriority, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase, type FfuSlotState } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
 import { cloneStranger, SandboxWorkers, UNRECORDED, everyWorkerNoted, workersNoted } from './sandboxWorkers.ts';
@@ -5842,6 +5842,8 @@ export class Daemon {
 
   /** What a clean-up worker may delete is judged by the ledger's facts, not by a list in its brief (server/cleanupFolders.ts, w1379). */
   private cleanupFacts(): CleanupFacts {
+    const steady = this.pool.isSettled && !!this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure === 'normal'; // w11648: the usual rules under memory pressure, and while it is not known
+    const sleepersSince = this.sleeperClock.note(steady && this.ws?.readyState === WebSocket.OPEN && this.welcomed, path.join(this.cfg.root ?? '', FFU_SLOTS_DIR), Date.now());
     const c = this.cfg;
     const peer = this.rootPeers.view();
     // w3217: a session whose agent host runs counts even with no entry here (one not adopted, or not yet listed).
@@ -5876,7 +5878,8 @@ export class Daemon {
       ...(this.pool.isSettled && this.currentPool()?.diskCriticalGB !== undefined ? { criticalFreeGB: this.currentPool()!.diskCriticalGB } : {}),
       // w8726: the pool's warning line; an ffu-slot take keeps a cold build from taking free disk below it (ffuSlotAdmission.ts).
       ...(this.pool.isSettled && this.currentPool()?.diskWarnGB !== undefined ? { warnFreeGB: this.currentPool()!.diskWarnGB } : {}),
-      ...(this.pool.isSettled && this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure === 'normal' ? { steadyFfu: true } : {}), // w11648: the usual rules under memory pressure, and while it is not known
+      ...(steady ? { steadyFfu: true } : {}),
+      ...(sleepersSince ? { sleepersSince } : {}),
       ...(this.timed ? { timedRuns: this.timed.active() } : {}),
       // w5280: the pool's Library seed, whose stale cache entries ff-leftovers lists (cleanupFolders.ts judgeSeedLibraryPath).
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
@@ -5896,6 +5899,9 @@ export class Daemon {
 
   /** w8518: one removal at a time on this machine (a second ask while one runs is answered at once). */
   private removeGoneRunning = false;
+
+  /** w11648: since when the portal could have resumed a worker asleep in the slot line. */
+  private readonly sleeperClock = new SleeperClock();
 
   /**
    * w8518 (lothsahn, for w8483): `worker.ts prompt-rules --remove-gone` on this worker install, run by the daemon for a worker
