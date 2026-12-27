@@ -488,6 +488,10 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
   const disk = onDisk();
   disk.projects.find((p) => p.id === 'final-factory')!.machines = { pc: { ...full, pendingAssign: true } };
   fs.writeFileSync(file, JSON.stringify(disk));
+  // The hub looks at a file another process wrote about once a second (fileStamps.ts): the computer says hello once the hub has
+  // read this edit. A hello before that finds nothing queued, and is used up (w11658).
+  const queuedShare = async () => ((await ask('ada', 'GET', '/api/admin/projects/final-factory/machines')).json.machines as { id: string; share?: { pendingAssign?: boolean } }[]).find((m) => m.id === 'pc')?.share?.pendingAssign;
+  await until('queued share', async () => (await queuedShare()) === true);
   other = undefined;
   hold = async (a) => {
     if (a !== 'issue' || other) return;
