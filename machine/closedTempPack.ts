@@ -11,7 +11,7 @@ import { clearDeadMounts } from '../server/deadMounts.ts';
 import { readPlain } from '../server/fenceGuard.ts';
 import { isLink, linkTarget } from '../server/fsLink.ts';
 import { journaled } from '../server/cleanupJournal.ts';
-import { PACK_MARK, SAVED_MARK, hasCleanSuffix, removeTree, renameAway, type Unlock } from '../server/renameAway.ts';
+import { PACK_MARK, SAVED_MARK, hasCleanSuffix, removeTree, renameAway, type Unlock, withoutCleanSuffix } from '../server/renameAway.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { REFUSED_MARK } from './closedCloneRescue.ts';
 import { reason } from './pausedClones.ts';
@@ -31,6 +31,9 @@ import { reason } from './pausedClones.ts';
  * The way back: `tar -xzf <archive> -C <folder it was in>`, on Windows in Git Bash (Windows' own tar.exe refuses names beyond its code
  * page) with the archive's path as `/f/...`, since tar takes `F:` for another computer. Not in the archive: owners, hard links as such
  * (each name is a file of its own), and on Windows extra streams (such as the "from the internet" note of a download). Every OS.
+ *
+ * w11687: so do the folders kept when their worker was removed from the portal (machine/removedWorkers.ts says which), and on Windows
+ * those at Git Bash's spelling of the temp root: no other rule ever takes them. The same waits, limits and looks hold.
  *
  * w11561: on a computer whose runs are fenced, a run can swap a file here for a link while it is read, and one run is not to see
  * another's work. The daemon then calls this inside readFenced() (server/fenceGuard.ts): the folder is read with a run's rights
@@ -369,8 +372,15 @@ const AGAIN_MS = 6 * 3600_000;
 export interface PackDeps {
   root: string;
   tempRoots: string[];
-  /** The temp folders of workers whose requests all closed, but for those that go without a question. */
+  /** The temp folders of workers whose requests all closed, but for those that go without a question; and of removed workers (w11687). */
   closed: string[];
+  /**
+   * w11687: removed workers' folders still under the name an earlier delete gave them (`ffa-<id>.ffclean-<ms>`), of this pack or of
+   * the removal. No other rule touches what an unknown worker left, so each gets its own name back here and is judged whole again.
+   */
+  cutOff?: string[];
+  /** w11687, Windows: such folders at Git Bash's spelling of the temp root, outside the install root (server/gitBashPath.ts). `top`: the first folder of that chain, which they must truly be in. */
+  strays?: { dirs: string[]; root: string; top: string };
   low: boolean;
   /** Whether that folder's worker is still closed: asked again right before the delete. */
   still: (session: string) => boolean;
@@ -421,7 +431,19 @@ export async function packClosedTemp(d: PackDeps): Promise<{ dir: string; bytes:
   // A pass cut off in the middle of an archive: the folder is still there.
   if (d.act && (await startCheck('sweep', 'trulyWithin', store, d.root).catch(() => false)))
     for (const n of await fs.promises.readdir(store).catch(() => [])) if (PART_NAME.test(n)) await fs.promises.rm(path.join(store, n), { force: true }).catch(() => {});
-  const dirs = await startCheck('sweep', 'workerFolders', d.closed, d.tempRoots, d.root);
+  const back: string[] = [];
+  if (d.act)
+    for (const copy of d.cutOff ?? []) {
+      const dir = withoutCleanSuffix(copy);
+      if (dir === copy || !d.still(dir) || !(await startCheck('sweep', 'trulyWithin', copy, d.root).catch(() => false))) continue;
+      const how = await putBackInto(dir, copy).catch(() => undefined);
+      if (how) back.push(dir);
+      d.log(`${copy}, left by a delete that was cut off: ${how ?? 'it could not be given its own name back yet'}`);
+    }
+  const dirs = await startCheck('sweep', 'workerFolders', [...new Set([...d.closed, ...back])], d.tempRoots, d.root);
+  // A chain that is a link leads to folders that have a path of their own.
+  const strays = new Set(d.strays && !isLink(d.strays.top) ? await startCheck('sweep', 'workerFolders', d.strays.dirs, [d.strays.root], d.strays.top) : []);
+  dirs.push(...strays);
   dirs.sort((a, b) => (seen.get(norm(a))?.at ?? 0) - (seen.get(norm(b))?.at ?? 0));
   let begun = 0;
   for (const dir of dirs) {
@@ -431,7 +453,7 @@ export async function packClosedTemp(d: PackDeps): Promise<{ dir: string; bytes:
     if (memo && now() < memo.later && (!d.low || memo.packed)) continue;
     begun++;
     const turn: Turn = { packed: false };
-    const said = await packOne(d, dir, now, done, turn).catch((e) => (e instanceof Stays ? e.message : reason(e)));
+    const said = await packOne(d, dir, strays.has(dir) ? d.strays!.top : d.root, now, done, turn).catch((e) => (e instanceof Stays ? e.message : reason(e)));
     seen.set(norm(dir), { said, at: now(), later: turn.due ?? now() + AGAIN_MS, packed: turn.packed });
     if (said && said !== memo?.said) d.log(`the closed worker's temp folder ${dir} stays: ${said}`);
   }
@@ -445,10 +467,10 @@ interface Turn {
 }
 
 /** Answers why the folder stays; '' when it went. */
-async function packOne(d: PackDeps, dir: string, now: () => number, done: { dir: string; bytes: number; archive?: string }[], turn: Turn): Promise<string> {
+async function packOne(d: PackDeps, dir: string, base: string, now: () => number, done: { dir: string; bytes: number; archive?: string }[], turn: Turn): Promise<string> {
   const no = d.guard(dir);
   if (no) return no;
-  if (!(await startCheck('sweep', 'trulyWithin', dir, d.root))) return 'a link is on its way';
+  if (!(await startCheck('sweep', 'trulyWithin', dir, base))) return 'a link is on its way';
   // Never archived or deleted through a mount (cleanup.ts removeRenamedNow).
   const mounted = async () => {
     const live = d.act ? (await readPlain(() => clearDeadMounts(dir))).live : undefined;

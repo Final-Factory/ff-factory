@@ -1262,7 +1262,7 @@ once more under its new name, where a yes puts it back. Not asked are the rules 
 design. While the portal is not connected, no closed worker's folder goes. A standing agent may always start again, so its folder stays.
 This holds for the main daemon and a project's own, on every OS. A worker the portal removes loses its folder without the wait, but
 keeps it while a request that is not closed, a check-in or the other daemon on the root holds it, or while it
-holds unsaved files (next paragraph); the portal no longer knows such a worker, so no later pass takes the folder. The first pass after a daemon starts finds every wait at its start, so the second comes as
+holds unsaved files (next paragraph); then only the pass that packs folders takes it, later (w11687, below). The first pass after a daemon starts finds every wait at its start, so the second comes as
 soon as the wait can be over. The portal host's own clean-up of the system temp folder follows the same rule (w11652,
 `server/hostWorkerTemps.ts`), from the portal's own records (`server/machines.ts` `notClosed`): it matters for a daemon there with no
 `temp_dir`. A session removed from the portal no longer loses its folder there at once: the same pass takes it,
@@ -1278,7 +1278,7 @@ repository) or a **file git ignores** (`machine/closedTempUnsaved.ts`), at any d
 folders, package caches, Claude Code's own files. A file somebody saved at the top of a build folder does (`target/bench.csv`, `build/.env`,
 `dist/notes.md`), and so does an edited file git was told to see no change in (`--assume-unchanged`, `--skip-worktree`). A folder that cannot be read
 stays. The rule that packs what is left (w11194, below) saves such a folder whole after 48 hours, 24 while the disk is low, and only then
-deletes it; not one over its limit of 1 GB, a removed worker's, or a Git Bash leftover: those stay until a person looks. The same check guards the bulk of a finished worker that
+deletes it, a removed worker's and a Git Bash leftover too (w11687); one over its limit of 1 GB stays until a person looks. The same check guards the bulk of a finished worker that
 said no DONE, the sweep of stopped workers' folders, a removed worker's folder, and the Git Bash leftovers on Windows.
 
 - **The last question looks at the files too.** Before the rename the daemon asks whether a program works in the folder or names it, whether
@@ -1288,12 +1288,24 @@ said no DONE, the sweep of stopped workers' folders, a removed worker's folder, 
   path and would read as damaged. Any yes, or a look that fails, puts the folder back. Were the daemon stopped between the rename and that last look, a later pass
   asks only whether the worker is still closed and a program uses the leftover: the full look before the rename stands.
 - **A removed worker's folder** (`removeSessionTemp`) does not wait the 30 minutes, but gets the same looks before and after a rename. What
-  is kept is said in the log and stays for good: the portal no longer knows its worker, so no later pass takes or packs it.
+  is kept is said in the log, and archived later (next point).
+- **What a removed worker left is archived whole (w11687).** The portal no longer knows such a worker, and a folder of a worker the portal
+  does not know is never touched (w11545), so what was kept used to stay for good. Now the daemon writes down whom its own portal removed
+  (`removed-workers.json` in its folder, `machine/removedWorkers.ts`), from the remove message and from the list in each welcome. The pack takes
+  the folder of a worker on that record by its usual rules: 48 hours after the last write (24 on a low disk), at most 1 GB, at most 5 GB of
+  archives, checked before anything is deleted, put back on any doubt. It keeps the folder while either portal knows the worker, a request or
+  a check-in names it, or it runs. A worker leaves the record when it is known again, or when nothing of it is left here. An unknown worker that is not on the
+  record is still never packed, and every other rule still keeps both. A record that cannot be read counts as empty: the folders stay.
+- **`machine_cleanup`'s folder list says the same (w11687).** `judgeWithGit` (`server/cleanupFolders.ts`), which `ff-leftovers check`, `folders` and `remove`
+  use too, asks the same question (`unsavedFiles`) of the worker's whole folder, so a closed worker's clone with ignored files, or with loose files beside it, reads KEEP
+  with the file named, also when only the clone is asked about. A finished worker's bulk is listed the same way. The list does not know who said DONE,
+  so it says KEEP of those folders as well; the daemon erases them itself.
 - **Two daemons on one root** (`machine/sharedRoot.ts`, `shared-root-facts.json`): each writes at once, before the process starts, that a
   worker gets a message or a start. Each last question reads the other's file again, and a delete takes only facts under 30 seconds
   old; older ones, or none, keep the folder. What is left is the few milliseconds between that read and the delete.
 - **Git Bash leftovers on Windows** (w3707, `server/gitBashPath.ts` `sweepGitBashStray`): a folder an agent made under a wrongly read
-  path gets the same questions, before and after a rename. Those that stay are only listed: no archive is made of them.
+  path gets the same questions, before and after a rename. Those that stay are listed, and archived whole by the same
+  rules as a removed worker's folder (w11687): into the install's own archive folder, never through a link.
 - **Not counted as work: commits only the reflog names**, such as those a `git reset --hard` or a deleted branch left behind. They go with
   the clone, 30 minutes after the worker closed. Git keeps them only for a time itself, and nearly every rebase and amend leaves some, so
   counting them would keep nearly every clone. A commit worth keeping needs a branch, a tag or a stash.

@@ -112,6 +112,7 @@ import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
 import { CloneLedger } from './cloneLedger.ts';
+import { RemovedWorkers } from './removedWorkers.ts';
 import { ShutRounds, openShut, settleShut, shutHelper, unlockDoomed, type ShutFoldersDeps } from './shutFolders.ts';
 import { renameAway, type Unlock } from '../server/renameAway.ts';
 import { closedPackStore, closedTempPackMode, closedTempPackModeLine, packClosedTemp, packStore, type PackMemo } from './closedTempPack.ts';
@@ -4823,6 +4824,52 @@ export class Daemon {
   /** w11545: sessions the portal had removed here: their hosts are this daemon's to end (hostWatch), known or not. */
   private readonly removedHere = new Set<string>();
 
+  /** w11687: those of them that may have left a temp folder here, kept over a restart: only packClosedTemp asks. */
+  private removedRecord?: RemovedWorkers;
+  private get removedWorkers(): RemovedWorkers {
+    return (this.removedRecord ??= new RemovedWorkers(path.join(appDirOfConfig(this.cfg), 'removed-workers.json'), (line) => log(`clean-up: ${line} (w11687)`)));
+  }
+  /** The workers whose folder removeSessionTemp is at work on now (lower case). */
+  private readonly removing = new Set<string>();
+
+  /** w11687: whether this portal removed worker `id`, and no portal of this computer knows it now. */
+  private wasRemoved(id: string): boolean {
+    const is = (ids: Iterable<string>) => [...ids].some((x) => x.toLowerCase() === id.toLowerCase());
+    return this.removedWorkers.when(id) !== undefined && !is(this.strangers) && !is(this.partKnown) && !this.rootPeers.view()?.partKnown.has(id.toLowerCase()) && !this.portalKnows(id);
+  }
+
+  /** w11687: closedLongEnough for a worker the portal removed: nothing waits for it at this moment, and it was removed closedSessionMinutes ago. */
+  private removedLongEnough(id: string): boolean {
+    return !this.rootPeers.readForDeleteNow() && this.wasRemoved(id) && !this.removing.has(id.toLowerCase()) && !this.sessionNotClosed(id, true) && !this.heldByPeer(id)
+      && !this.hostSessions.get(id)?.hostRunning && Date.now() - this.removedWorkers.when(id)! >= this.closedMinutes() * 60_000;
+  }
+
+  /**
+   * w11687: what the pack takes beside the closed workers' own folders: those of removed workers, the renamed copies a cut-off delete
+   * left of them, and on Windows closed and removed workers' folders at Git Bash's spelling of the temp root. Workers with nothing
+   * left here go off the record, unless a folder could not be listed.
+   */
+  private async leftToPack(): Promise<{ removed: string[]; cutOff: string[]; strays?: { dirs: string[]; root: string; top: string } }> {
+    const stray = process.platform === 'win32' ? gitBashStrayRoot(agentTempRoot(this.cfg.tempDir)) : undefined;
+    let all = true;
+    const named = async (root: string) => {
+      const names = await fs.promises.readdir(root).catch((e: NodeJS.ErrnoException) => {
+        if (e.code !== 'ENOENT') all = false;
+        return [] as string[];
+      });
+      return names.flatMap((n) => {
+        const id = /^ffa-([\w-]+?)(?:\.ffclean-\d+)*$/i.exec(n)?.[1];
+        return id ? [{ at: path.join(root, n), id, whole: n.length === id.length + 4 }] : [];
+      });
+    };
+    const here = (await Promise.all(this.agentTempRoots().map(named))).flat();
+    const there = stray ? await named(stray) : [];
+    if (all) this.removedWorkers.prune(new Set([...here, ...there].map((x) => x.id.toLowerCase())));
+    const removed = here.filter((x) => this.wasRemoved(x.id));
+    const dirs = there.filter((x) => x.whole && (this.sessionClosed(x.id) || this.wasRemoved(x.id))).map((x) => x.at);
+    return { removed: removed.filter((x) => x.whole).map((x) => x.at), cutOff: removed.filter((x) => !x.whole).map((x) => x.at), ...(stray && dirs.length ? { strays: { dirs, root: stray, top: gitBashStrayTop(stray) } } : {}) };
+  }
+
   /** w11545: why the host watch leaves session `id`'s host and its folder, or undefined when it is this portal's to end. */
   private hostStranger(id: string): string | undefined {
     if (this.removedHere.has(id)) return undefined;
@@ -4991,11 +5038,13 @@ export class Daemon {
    * w11600: the temp folder of a worker the portal removed: erased unlooked at only when its worker said DONE itself and its requests
    * closed (w11194, `erase`), else kept while a repository in it holds work saved nowhere else, while that could not be looked
    * at, or while a program works in it. Files in no repository and files git ignores keep it too, as for every closed worker (w11679).
-   * What is kept then stays until a person looks: the portal no longer knows its worker, so no later pass takes it or packs it.
+   * What is kept then is archived whole by a later pass, 48 h after its last write (machine/closedTempPack.ts, w11687): no other rule
+   * takes it, for the portal no longer knows its worker.
    */
   private async removeSessionTemp(id: string, temp: string, erase: boolean, by: string, waits?: string): Promise<void> {
     const f = { path: temp, whose: id, by };
     const kept = (why: string) => this.deleteLog.kept({ ...f, why });
+    this.removing.add(id.toLowerCase());
     try {
       if (!fs.existsSync(temp)) return;
       if (this.workerTempsKept()) return kept('the clean-up of stale output is on dry-run, which keeps every worker\'s temp folder');
@@ -5020,7 +5069,7 @@ export class Daemon {
         if (unread) unsaved.push('part of it could not be read');
         if (unsaved.length) return kept(`it holds work saved nowhere else (${unsaved.join('; ')})`);
         const files = await unsavedFiles(temp);
-        if (files.why ?? files.unread) return kept(`${files.why ?? files.unread}; no later pass takes it, for the portal no longer knows its worker (w11679)`);
+        if (files.why ?? files.unread) return kept(`${files.why ?? files.unread}; a later pass archives it whole (w11679, w11687)`);
         checked = `nothing unsaved in its ${scan.repos.length + inner.length} git repositories, and no file outside them`;
       }
       // Its place is looked at again: the checks took time (w11566).
@@ -5029,7 +5078,7 @@ export class Daemon {
       // w11194: and so is its worker
       const waitsNow = async () => (await this.rootPeers.readForDelete()) ?? (this.sessionLive(id) ? 'its worker runs again' : this.removalWaits(id));
       let back = await waitsNow();
-      // No later pass asks for this folder again, so another daemon in the middle of its restart gets some time to write (w11679).
+      // Later only the pack asks for this folder again, so another daemon in the middle of its restart gets some time to write (w11679).
       for (let n = 0; back && n < 4; n++) {
         await new Promise((r) => setTimeout(r, this.removalRetryMs));
         back = await waitsNow();
@@ -5046,6 +5095,8 @@ export class Daemon {
       this.deleteLog.deleted({ ...f, checked, last });
     } catch (e) {
       kept(`it could not be checked or deleted: ${(e as Error).message}`);
+    } finally {
+      this.removing.delete(id.toLowerCase());
     }
   }
 
@@ -5326,16 +5377,17 @@ export class Daemon {
   /**
    * w11174: why worker `id` may still come back to what it left running, or undefined once its work is closed. Stricter than
    * sessionClosed, for ending programs: only on the portal's word over a link that is up now, and with no check-in, queued
-   * message or standing agent (server/machines.ts mayReturnOf) and no agent host that may still run.
+   * message or standing agent (server/machines.ts mayReturnOf) and no agent host that may still run. `removed` (w11687): asked of a
+   * worker the portal removed, which it does not know any more.
    */
-  private sessionNotClosed(id: string): string | undefined {
+  private sessionNotClosed(id: string, removed = false): string | undefined {
     if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed || this.welcomedLink !== this.ws) return 'the portal is not connected';
     if (!this.owners || !this.mayReturn) return 'the portal does not say which workers may come back';
     if (this.sessionLive(id)) return 'it runs';
     if (this.sending.has(id)) return 'a message to it is on its way';
     if ((this.comingUp.get(id) ?? 0) > Date.now()) return 'it is starting';
     if (!/^[\w-]+$/.test(id)) return 'its id is not a worker id';
-    if (!this.portalKnows(id)) return unknownWorkerWhy(id);
+    if (!removed && !this.portalKnows(id)) return unknownWorkerWhy(id);
     if (this.owners[id]) return 'it is on a request that is not closed';
     if (this.resumable.has(id)) return 'a request still waits for it';
     if (this.wakes.has(id)) return 'it has a check-in set';
@@ -5381,7 +5433,11 @@ export class Daemon {
     if (named) return named;
     const places = await this.procPlaces();
     if (!places) throw new Error('where the running processes run from could not be read');
-    const real = await fs.promises.realpath(dir);
+    // The pack asks of a folder's own name after its rename too (w11687): a throw there put every folder back, so none was ever packed.
+    const real = await fs.promises.realpath(dir).catch(async (e: NodeJS.ErrnoException) => {
+      if (e.code !== 'ENOENT') throw e;
+      return path.join(await fs.promises.realpath(path.dirname(dir)), path.basename(dir));
+    });
     const p = places.find((x) => [x.cwd, x.exe].some((at) => at && (pathIn(at, dir) || pathIn(at, real))));
     return p && `process ${p.pid}, ${p.cwd && (pathIn(p.cwd, dir) || pathIn(p.cwd, real)) ? `working in ${p.cwd}` : `running ${p.exe}`}`;
   }
@@ -5466,15 +5522,23 @@ export class Daemon {
     const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
     // w11545: stale output on dry-run keeps every worker's folder; `guard` says so of each.
     const act = mode === 'on' && !dryRun && !this.workerTempsKept();
+    const left = await this.leftToPack();
+    // A removed worker is unknown to the portal, which keeps its folder from every rule but this one (w11687).
+    const guard = () => {
+      const g = this.cleanupGuard();
+      return g.workerTemps ? { ...g, workerTemps: { ...g.workerTemps, known: (id: string) => g.workerTemps!.known(id) || this.wasRemoved(id) } } : g;
+    };
     const done = await this.closedReads([store], () => packClosedTemp({
       root,
       store,
       tempRoots: this.agentTempRoots(),
-      closed: this.closedSessionDirs().filter((d) => this.notErasable(idOf(d))),
+      closed: [...this.closedSessionDirs().filter((d) => this.notErasable(idOf(d))), ...left.removed],
+      cutOff: left.cutOff,
+      ...(left.strays ? { strays: left.strays } : {}),
       low,
-      still: (dir) => this.closedLongEnough(idOf(dir)),
+      still: (dir) => this.closedLongEnough(idOf(dir)) || this.removedLongEnough(idOf(dir)),
       user: (dir) => readPlain(() => this.folderUser(dir)),
-      guard: (dir) => readPlain(() => neverDelete(dir, this.cleanupGuard())),
+      guard: (dir) => readPlain(() => neverDelete(dir, guard())),
       borrowers: readsPlain(this.borrowers),
       // It changes rights on Windows from outside the fence.
       ...(fenced ? {} : { open: (dir: string) => this.openWhole(dir) }),
@@ -12692,6 +12756,9 @@ export class Daemon {
         // portal by now: not this portal's to stop, so it runs on, and where it works stays taken (lingeringHosts), until a person ends it.
         const runsHere = (id: string) => this.entries.has(id) || this.hostSessions.has(id);
         for (const id of msg.removed ?? []) if (!this.portalSessions.has(id) && (!runsHere(id) || this.throughDoor({ type: 'remove', sessionId: id }))) this.removedHere.add(id); // its `remove` may have found this computer offline: stopped below
+        // w11687: only this portal's own removals are in that list, never a worker that moved to another portal
+        this.removedWorkers.add((msg.removed ?? []).filter((id) => this.removedHere.has(id)));
+        this.removedWorkers.forget([...this.portalSessions, ...this.partKnown]);
         const wereStrange = new Set(this.strangers);
         this.strangers.clear();
         for (const [id, e] of this.entries) if (!this.portalSessions.has(id) && !this.removedHere.has(id) && (e.s.live || this.hostSessions.get(id)?.followed)) this.strangers.add(id);
@@ -12757,6 +12824,7 @@ export class Daemon {
         msg.spec = mine;
         this.strangers.delete(id);
         this.removedHere.delete(id);
+        this.removedWorkers.forget([id]);
         if (isLightId(msg.spec.sandbox)) this.lightSent.set(msg.spec.sandbox!, Date.now());
         // w8913 S3: a child's start also needs its parent's admission (asked below, before delivery); its refusal goes back to
         // the queue like a cap's (server/machines.ts AGENT_CAP_REFUSAL).
@@ -13170,6 +13238,7 @@ export class Daemon {
         const waits = this.removalWaits(msg.sessionId); // w11194: likewise
         this.strangers.delete(msg.sessionId);
         if (!this.partKnown.has(msg.sessionId)) this.removedHere.add(msg.sessionId); // w11563: one the other portal has too stays that portal's
+        if (known && !this.partKnown.has(msg.sessionId)) this.removedWorkers.add([msg.sessionId]); // w11687
         e?.s.stop();
         e?.s.dispose?.();
         this.entries.delete(msg.sessionId);
