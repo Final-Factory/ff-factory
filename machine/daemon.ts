@@ -100,6 +100,7 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { type GitRun, isLightId, LightFolders, type SweepChecks, looseFiles, scanRepos, unsavedWork } from './lightFolders.ts';
 import { absent, lookBegins, unsavedFiles } from './closedTempUnsaved.ts';
+import { UNTOLD, WorkerFilesLook, folderUserOf } from './workerFilesLook.ts';
 import { DeleteLog, lastCommits } from './deleteLog.ts';
 import { DeleteJournal } from '../server/cleanupJournal.ts';
 import { splitFolderState, SWEEP_WAITS, UNCHECKED } from '../shared/folderState.ts';
@@ -122,8 +123,8 @@ import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, swee
 import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
 import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
-import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } from './switchHolds.ts';
-import { longRunHolds, type LongRunHold } from './longRunHold.ts';
+import { batchUnityIn, holdKey, holdParts, nightsOf, runningNights, slotRunsFor, switchHoldRefusal, type NightState } from './switchHolds.ts';
+import { longRunHolds, nightWords, type LongRunHold } from './longRunHold.ts';
 import { liveRunGuardModeOf } from './liveRunGuard.ts';
 import { ReadLog, readLogModeOf } from './readLog.ts';
 import { gitPackagesModeOf } from './gitPackages.ts';
@@ -171,7 +172,7 @@ import { ComputerFiles } from './computerFiles.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
 import { cargoFloorGB } from '../shared/capacity.ts';
-import { CLOSED_LATELY, CleanupRunner, closedWorkWhy, reposUnder, sizeOf, touchedWhy, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLogOffLoop, staleAtOffLoop, passMarkerOffLoop, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, putBackInto, within as pathIn } from '../server/cleanup.ts';
+import { CLOSED_LATELY, CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLogOffLoop, staleAtOffLoop, passMarkerOffLoop, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, putBackInto, within as pathIn } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { type RescueRefusals, leftOutText } from './rescueRefusal.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
@@ -3839,6 +3840,7 @@ export class Daemon {
         if (jl) log(jl);
         // w7104: where an agent host's signal came from, so the portal drops one the next daemon reads again.
         const pos = takeSignalPos(s, name);
+        if (name === 'turnEnd') this.sendLongRuns();
         this.out({ type: 'signal', name, sessionId: s.info.id, arg: name === 'permission' ? undefined : arg, ...(meta?.compaction ? { meta: { compaction: meta.compaction } } : {}), ...(pos ? { pos } : {}) });
         this.awake();
       });
@@ -5080,10 +5082,10 @@ export class Daemon {
       let since = 0;
       if (!erase) {
         // The worker was stopped a moment ago: what it started gets some seconds to end.
-        let user = await this.programIn(temp);
+        let user = await this.filesLook.programIn(temp);
         for (let n = 0; user && n < 5; n++) {
           await new Promise((r) => setTimeout(r, this.removalUserMs));
-          user = await this.programIn(temp);
+          user = await this.filesLook.programIn(temp);
         }
         if (user) return kept(user);
         since = await lookBegins();
@@ -5113,7 +5115,7 @@ export class Daemon {
       let doomed = temp;
       if (!erase) {
         doomed = await renameAway(temp);
-        const used = await this.folderInUse(doomed, temp, since).then(async (w) => w ?? (await waitsNow()), (e: Error) => `it could not be looked at again (${e.message})`);
+        const used = await this.filesLook.inUse(doomed, temp, since).then(async (w) => w ?? (await waitsNow()), (e: Error) => `it could not be looked at again (${e.message})`);
         if (used) return kept(`${used} (${(await putBackInto(temp, doomed)) ?? `it could not be put back from ${doomed}`})`);
       }
       await (workersReach(doomed) ? removeTree(doomed) : fs.promises.rm(doomed, { recursive: true, force: true, maxRetries: 2 }));
@@ -5280,7 +5282,7 @@ export class Daemon {
     const early = await waits();
     if (early) throw stays(early);
     if (this.workerTempsKept()) throw stays('the clean-up of stale output is on dry-run here, so it is only listed as one that would go (machines.cleanup.staleOutput)');
-    const used = await this.folderInUse(p).catch((e: Error) => `whether something uses it ${UNTOLD} (${e.message})`);
+    const used = await this.filesLook.inUse(p).catch((e: Error) => `whether something uses it ${UNTOLD} (${e.message})`);
     // Time alone does not make it readable: said as every other look that got no answer.
     if (used?.includes(UNTOLD)) throw new Error(`delete refused: light folder ${id}: ${used}; ${UNCHECKED}`);
     if (used) throw stays(used);
@@ -5288,7 +5290,7 @@ export class Daemon {
     return {
       ...(saidDone ? {} : { files: (at, saved) => unsavedFiles(at, '', undefined, saved) }),
       begins: lookBegins,
-      again: async (at, gone, from) => (await waits()) ?? (await this.folderInUse(at, gone, from)) ?? (await waits()), // the look between took time
+      again: async (at, gone, from) => (await waits()) ?? (await this.filesLook.inUse(at, gone, from)) ?? (await waits()), // the look between took time
     };
   }
 
@@ -5346,7 +5348,9 @@ export class Daemon {
     if (it.rule === 'oversize-output') return this.sessionLive(id) || this.sending.has(id) ? 'its worker runs' : undefined;
     if (it.inSession && it.rule !== 'finished-session-bulk') return undefined;
     const waits = async () => (await this.rootPeers.readForDelete()) ?? (it.rule === 'finished-session-bulk' ? this.finishedBusyNow(id) : (this.notClosedNow(id) ?? this.closedLately(id)));
-    return (await waits()) ?? (await this.workerFilesBusyNow(it, of)) ?? (await waits()); // the looks between took time
+    // Of a finished worker's bulk only caches, frames and published files are planned beside clones.
+    const files = () => this.filesLook.busyNow(it, of.rest, { unsaved: (repos) => it.rule !== 'finished-session-bulk' || (!!repos && !this.saidDone.has(of.id)) });
+    return (await waits()) ?? (await files()) ?? (await waits()); // the looks between took time
   }
 
   /** Why the bulk of finished worker `id`'s folder must stay (finished-session-bulk), or undefined. */
@@ -5357,59 +5361,8 @@ export class Daemon {
     return this.doneSince.closedMs(id) >= this.closedMinutes() * 60_000 ? undefined : `${CLOSED_LATELY} ${this.closedMinutes()} min`;
   }
 
-  /** Entries a last look walks at most: a whole Library copy has several 100,000, and the plan judged it by its own clock. */
-  private static readonly LOOK_ENTRIES = 5_000_000;
-
-  /** When the last look through each item's files began that found nothing to keep, by its path: the later asks only seek what changed since. */
-  private readonly lookedAt = new Map<string, { it: CleanupItem; since: number }>();
-
-  /** w11679: the process that uses the folder at `at` (`gone`: its path before its rename), or undefined. */
-  private async programIn(at: string, gone?: string): Promise<string | undefined> {
-    const named = gone && (await procNaming((await (this.freshProcs ?? this.procs)()).map((p) => p.cmd), gone));
-    const user = named || (await this.folderUser(at));
-    return user ? `a program works in it: ${user}` : undefined;
-  }
-
-  /** w11679: programIn, or that something in it was written since `since` (default: within the wait of a closed worker's folder). */
-  private async folderInUse(at: string, gone?: string, since?: number): Promise<string | undefined> {
-    const user = await this.programIn(at, gone);
-    if (user) return user;
-    const touched = await touchedWhy(at, since ?? Date.now() - this.closedMinutes() * 60_000, Daemon.LOOK_ENTRIES, since !== undefined);
-    return touched && (touched === 'changed' ? 'something in it was written lately' : `when it was last written ${UNTOLD} (${touched})`);
-  }
-
-  /**
-   * w11679: why something in worker folder `of` must stay for what uses it or what is in it, or undefined. The first ask looks at all
-   * of it, git included; the later ones, after its rename too, only at the processes and at what changed since that look began. Git is
-   * not asked under the new name: a clone's worktree or borrowed objects are found by their old path, so it would read as damaged.
-   */
-  private async workerFilesBusyNow(it: CleanupItem, of: { dir: string; id: string; rest: string }): Promise<string | undefined> {
-    const at = it.movedTo ?? it.path;
-    const gone = it.movedTo && it.path;
-    if (await absent(at)) return undefined;
-    if (it.rule === 'leftover') return this.programIn(at, gone);
-    const before = this.lookedAt.get(it.path);
-    if (before && (gone || before.it === it)) {
-      if (gone) this.lookedAt.delete(it.path);
-      return this.folderInUse(at, gone, before.since);
-    }
-    const since = await lookBegins();
-    const inUse = await this.folderInUse(at, gone);
-    if (inUse) return inUse;
-    const { repos, unread } = await reposUnder(at);
-    if (unread) return `not every folder in it could be searched for git repos (${unread})`;
-    for (const { repo } of repos) {
-      const work = await closedWorkWhy(repo, 60_000, 0, gone && path.join(gone, path.relative(at, repo)));
-      if (work) return `it holds a git repo with work that may be nowhere else (${work})`;
-    }
-    // Of a finished worker's bulk only caches, frames and published files are planned beside clones.
-    if (it.rule !== 'finished-session-bulk' || (repos.length && !this.saidDone.has(of.id))) {
-      const files = await unsavedFiles(at, of.rest, gone);
-      if (files.why ?? files.unread) return files.why ?? files.unread;
-    }
-    this.lookedAt.set(it.path, { it, since });
-    return undefined;
-  }
+  /** w11679: the looks at a worker's files right before a delete; the portal host's own clean-up has the same (w11686). */
+  private readonly filesLook = new WorkerFilesLook({ procs: () => (this.freshProcs ?? this.procs)(), user: (dir) => this.folderUser(dir), closedMinutes: () => this.closedMinutes() });
 
   /** w11194: those of closedSessionDirs (so of workers this portal knows, w11545) that go with no check for unsaved work: the portal says so now, and nothing may bring the worker back. */
   private erasedSessionDirs(): string[] {
@@ -5520,7 +5473,7 @@ export class Daemon {
     if (process.platform !== 'win32' || !this.welcomed || !this.owners) return;
     const stray = gitBashStrayRoot(agentTempRoot(this.cfg.tempDir));
     if (!stray || !fs.existsSync(stray)) return;
-    const r = await sweepGitBashStray(stray, gitBashStrayTop(stray), (id) => this.closedLongEnough(id), dryRun, this.borrowers, (p, gone, since) => this.folderInUse(p, gone, since)).catch((e) => {
+    const r = await sweepGitBashStray(stray, gitBashStrayTop(stray), (id) => this.closedLongEnough(id), dryRun, this.borrowers, (p, gone, since) => this.filesLook.inUse(p, gone, since)).catch((e) => {
       log(`clean-up: the stray temp folder ${stray} could not be read: ${(e as Error).message}`);
       return undefined;
     });
@@ -5534,14 +5487,8 @@ export class Daemon {
   }
 
   /** The first process, listed now, that names a folder or runs in it (its working folder or program); throws when they cannot be read. */
-  private async folderUser(dir: string): Promise<string | undefined> {
-    const named = await procNaming((await (this.freshProcs ?? this.procs)()).map((pr) => pr.cmd), dir);
-    if (named) return named;
-    const places = await this.procPlaces();
-    if (!places) throw new Error('where the running processes run from could not be read');
-    const real = await fs.promises.realpath(dir);
-    const p = places.find((x) => [x.cwd, x.exe].some((at) => at && (pathIn(at, dir) || pathIn(at, real))));
-    return p && `process ${p.pid}, ${p.cwd && (pathIn(p.cwd, dir) || pathIn(p.cwd, real)) ? `working in ${p.cwd}` : `running ${p.exe}`}`;
+  private folderUser(dir: string): Promise<string | undefined> {
+    return folderUserOf(dir, () => (this.freshProcs ?? this.procs)(), () => this.procPlaces());
   }
 
   /** What was said of each closed worker's clone, and when each had its turn, kept across restarts (w11194). */
@@ -7710,6 +7657,7 @@ export class Daemon {
 
   /** This Mac's CPU, RAM, GPU and disk (the disk holding the clone), for the portal's meters (protocol 4), with its Unity editors (w469). */
   private async reportStats() {
+    this.sendLongRuns();
     // The GPU Whisper gives its VRAM back to the editors even while the link is down (w615).
     if (this.ws?.readyState !== WebSocket.OPEN && !this.voice) return;
     try {
@@ -7740,7 +7688,7 @@ export class Daemon {
       this.refreshFfuReport();
       const ffuSlots = this.ffuReport;
       // w8417: its live agents a night runs under (machine/longRunHold.ts): the portal moves none of them between turns.
-      this.send({ type: 'stats', stats, ciMemory: this.ciMemoryNow(), ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), longRuns: this.longRunHolds(), ...(this.children?.active() ? { projects: this.children.occupancy() } : {}) });
+      this.send({ type: 'stats', stats, ciMemory: this.ciMemoryNow(), ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), ...this.longRunReport(), ...(this.children?.active() ? { projects: this.children.occupancy() } : {}) });
     } catch (e) {
       log('stats:', (e as Error).message);
     }
@@ -11705,7 +11653,7 @@ export class Daemon {
       // w8417: a night running in its checkout keeps its agent from a restage, which would end the night with it.
       longRun: () => {
         const cwd = holder.e?.spec?.cwd;
-        return cwd ? longRunHolds([{ session: info.id, cwd, live: true }], (c) => this.nightsUnder(c))[0]?.what : undefined;
+        return cwd ? longRunHolds([{ session: info.id, cwd, live: true }], (c) => this.nightsUnder(c, info.id))[0]?.what : undefined;
       },
       editorUp: () => {
         const sb = holder.e?.spec?.sandbox;
@@ -11924,11 +11872,54 @@ export class Daemon {
     return [...this.entries.values()].filter((e) => e.s.live).length;
   }
 
-  /** w8417: the nights running in a checkout, from this machine's nightly roots (any OS). */
-  private nightsUnder(checkout: string) {
+  /** longRunHolds as the portal gets it. */
+  private longRunReport(): { longRuns: LongRunHold[]; longRunsUnknown?: string } {
+    const longRuns = this.longRunHolds();
+    return { longRuns, ...(this.nightsUnknown ? { longRunsUnknown: this.nightsUnknown } : {}) };
+  }
+
+  /**
+   * w11689: the same in a message of its own: before each stats report, whose other readings may fail, and before a turn's
+   * end, at which the portal may move the worker at once: a night started in that turn is known by then.
+   */
+  private sendLongRuns() {
+    if (this.ws?.readyState === WebSocket.OPEN) this.send({ type: 'long_runs', ...this.longRunReport() });
+  }
+
+  /** w11689: each night's state file as last read (switchHolds.ts NightReads.seen), and what was logged about them, once each. */
+  private readonly nightsSeen = new Map<string, NightState>();
+  private readonly nightsSaid = new Set<string>();
+  private lastLongRuns: LongRunHold[] = [];
+  /** Why the last longRunHolds may leave a night out; undefined when it read everything. */
+  private nightsUnknown?: string;
+
+  private sayNight(line: string) {
+    if (this.nightsSaid.has(line)) return;
+    if (this.nightsSaid.size >= 200) this.nightsSaid.clear();
+    this.nightsSaid.add(line);
+    log(line);
+  }
+
+  /**
+   * How a hold reads this machine's nights (any OS). w11689: the default folders count beside configured ones, so a
+   * nightlyRoots that names another folder, or lost every entry to withoutBadRoots, hides no night.
+   */
+  private nightReads() {
     const platform = machinePlatformOf(process.platform);
-    const roots = staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? defaultNightlyRoots(this.cfg.root);
-    return nightsIn({ roots, checkout, platform, alive: isAlive, now: Date.now() });
+    const all = [...(staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? []), ...defaultNightlyRoots(this.cfg.root)];
+    const roots = [...new Map(all.map((r) => [holdKey(r, platform), r])).values()];
+    return { roots, platform, alive: isAlive, now: Date.now(), boot: bootedAtMs(), seen: this.nightsSeen, problem: (what: string, unknown: boolean) => {
+      this.sayNight(`nights (w11689): cannot read ${what}`);
+      if (unknown) this.nightsUnknown = `a night's state could not be read (${what.slice(0, 200)})`;
+    } };
+  }
+
+  /** w8417: the nights running in a checkout: also one a worker of it started (w11689), `session` among them. */
+  private nightsUnder(checkout: string, session?: string, nights = runningNights(this.nightReads())) {
+    const platform = machinePlatformOf(process.platform);
+    const key = holdKey(checkout, platform);
+    const sessions = [...this.entries].filter(([, e]) => e.spec?.cwd && holdKey(e.spec.cwd, platform) === key).map(([id]) => id);
+    return nightsOf(nights, { platform, checkout, sessions: session ? [...sessions, session] : sessions });
   }
 
   /**
@@ -11936,23 +11927,34 @@ export class Daemon {
    * (w1166 new code, w1076 another account, which a w1745 token switch's resend takes) that would stop their process and the night with it.
    */
   private longRunHolds(): LongRunHold[] {
+    this.nightsUnknown = undefined;
     try {
+      const nights = runningNights(this.nightReads()); // read once for all of them (w11689)
       // w10826: memoize nightsUnder by cwd within a single stats tick so agents sharing a checkout scan nightly state once.
       const byCwd = new Map<string, ReturnType<Daemon['nightsUnder']>>();
-      return longRunHolds(
+      const holds = longRunHolds(
         [...this.entries].map(([session, e]) => ({ session, cwd: e.spec?.cwd, live: e.s.live })),
         (cwd) => {
           let hit = byCwd.get(cwd);
           if (!hit) {
-            hit = this.nightsUnder(cwd);
+            hit = this.nightsUnder(cwd, undefined, nights);
             byCwd.set(cwd, hit);
           }
           return hit;
         },
       );
+      // w11689: a night no live worker here is tied to is held by nothing: said once, so a hold that misses one shows.
+      const held = holds.map((h) => h.what).join('; ');
+      for (const n of nights) {
+        if (!held.includes(`pid ${n.pid}`)) this.sayNight(`long-run holds (w11689): night ${n.tag ?? n.date ?? n.file}, attempt ${n.attempt ?? 1}, pid ${n.pid ?? 'unknown'} runs under no live worker of this daemon (its worker ${n.workerSession || 'unnamed'}, checkout ${n.checkout || 'unnamed'}): no worker's moves wait for it here`);
+      }
+      this.lastLongRuns = holds;
+      return holds;
     } catch (e) {
-      log(`long-run holds (w8417): ${(e as Error).message}`);
-      return [];
+      // w11689: not knowing is no "no night": the last answer stands for the workers still live.
+      log(`long-run holds (w8417): ${(e as Error).message}; the last answer stands (${this.lastLongRuns.length} held)`);
+      this.nightsUnknown = `its nights could not be read (${(e as Error).message.slice(0, 200)})`;
+      return this.lastLongRuns.filter((h) => this.entries.get(h.session)?.s.live);
     }
   }
 
@@ -11963,8 +11965,7 @@ export class Daemon {
   private async liveRunIn(id: string, sandboxPath: string): Promise<string[]> {
     if (liveRunGuardModeOf(this.cfg.liveRunGuard) === 'off') return [];
     const platform = machinePlatformOf(process.platform);
-    const roots = staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? defaultNightlyRoots(this.cfg.root);
-    const nights = nightsIn({ roots, checkout: sandboxPath, platform, alive: isAlive, now: Date.now() });
+    const nights = this.nightsUnder(sandboxPath);
     const holds = await this.slots.holds();
     return holdParts({ nights, runs: slotRunsFor(holds.reqs, id, sandboxPath, platform), batch: batchUnityIn(holds.unity, sandboxPath, platform) });
   }
@@ -11982,8 +11983,7 @@ export class Daemon {
   /** switchHold's check from holds already read (the slot cache refresh reads them once per tick and fails closed). */
   private switchHoldIn(sb: { id: string; path: string }, holds: Awaited<ReturnType<UnitySlots['holds']>>): string | undefined {
     const platform = machinePlatformOf(process.platform);
-    const roots = staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? defaultNightlyRoots(this.cfg.root);
-    const nights = nightsIn({ roots, checkout: sb.path, platform, alive: isAlive, now: Date.now() });
+    const nights = this.nightsUnder(sb.path);
     return switchHoldRefusal(sb.id, { nights, runs: slotRunsFor(holds.reqs, sb.id, sb.path, platform), batch: batchUnityIn(holds.unity, sb.path, platform) });
   }
 
@@ -12868,6 +12868,13 @@ export class Daemon {
       }
       case 'send': {
         const id = msg.info.id;
+        const portal = this.portals.only;
+        const taken = this.portals.idTaken(portal, id, this.labels.session(id));
+        if (taken) {
+          log(`start of ${id} refused: ${taken}`);
+          this.out({ type: 'failed', sessionId: id, error: taken });
+          return;
+        }
         const mine = this.childSpec(msg.spec, id);
         if ('refuse' in mine) {
           log(`start of ${id} refused: ${mine.refuse}`);
@@ -12875,7 +12882,7 @@ export class Daemon {
           return;
         }
         msg.spec = mine;
-        const portal = this.portals.only;
+        portal.sentTo.add(id);
         portal.strangers.delete(id);
         portal.removed.delete(id);
         if (isLightId(msg.spec.sandbox)) this.lightSent.set(msg.spec.sandbox!, Date.now());
@@ -13292,6 +13299,7 @@ export class Daemon {
         const erase = !this.notErasable(msg.sessionId); // w11194: asked before it is let go too
         const known = this.ownPortalKnows(msg.sessionId); // w11545: asked before it is let go; what another portal's worker left stays
         const waits = this.removalWaits(msg.sessionId); // w11194: likewise
+        portal.sentTo.delete(msg.sessionId);
         portal.strangers.delete(msg.sessionId);
         if (!portal.partKnown.has(msg.sessionId)) portal.removed.add(msg.sessionId); // w11563: one the other portal has too stays that portal's
         e?.s.stop();
@@ -13536,8 +13544,6 @@ export function useChildLogins(cfg: DaemonConfig): void {
 
 /** w11705: how a worker is with a light folder it was in (Daemon.lightWorkersOf). */
 type LightHold = 'here' | 'left' | 'moved';
-/** In the answer of folderInUse: the folder could not be read. */
-const UNTOLD = 'could not be told';
 const lightKey = (p: string, id: string): string => `${p}\0${id}`;
 
 /** w11555: moveClaudeHome's carry of settings.json, which had no fence to write in yet at the start: tried until it is done, half an hour at most. */

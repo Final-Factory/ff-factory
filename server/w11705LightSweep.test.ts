@@ -50,13 +50,14 @@ const waits = (a: Answer, why: RegExp) => {
   assert.match(a.text, why);
   assert.ok(a.text.endsWith(SWEEP_WAITS), a.text);
 };
+const look = (f: Folder) => f.inside.filesLook as Record<string, unknown>;
 /** `then` runs in the look number `n` at the programs of the folder: 1 before the checks, 2 right before the rename, 3 after it. */
 function atLook(f: Folder, n: number, then: () => void) {
   let looks = 0;
-  const real = f.inside.folderInUse as (...a: unknown[]) => Promise<string | undefined>;
-  f.inside.folderInUse = async (...a: unknown[]) => {
+  const real = look(f).inUse as (...a: unknown[]) => Promise<string | undefined>;
+  look(f).inUse = async (...a: unknown[]) => {
     if (++looks === n) then();
-    return real.apply(f.i, a);
+    return real.apply(look(f), a);
   };
 }
 
@@ -163,9 +164,9 @@ test('w11705: a folder whose last write cannot be read is unchecked, not "not ye
   const f = light(t);
   await f.ask();
   f.pass(40);
-  f.inside.programIn = async () => Promise.reject(new Error('EACCES'));
+  look(f).programIn = async () => Promise.reject(new Error('EACCES'));
   const a = await f.ask();
-  assert.match(a.text, /could not be told \(EACCES\)/);
+  assert.match(a.text, /cannot be told \(EACCES\)/);
   assert.ok(a.text.endsWith(UNCHECKED), a.text);
 });
 
@@ -179,11 +180,11 @@ test('w11705: one that could not be put back keeps its number until a later pass
   const status = () => l.list().map((x) => [x.id, x.status]);
   const fail = async () => {
     inside.putBack = async () => undefined;
-    atLook(f, 3, () => void (f.inside.programIn = async () => 'process 7 runs in it'));
+    atLook(f, 3, () => void (look(f).programIn = async () => 'process 7 runs in it'));
     waits(await f.ask(), /could not be put back yet/);
     inside.putBack = real;
-    delete f.inside.programIn;
-    delete f.inside.folderInUse;
+    delete look(f).programIn;
+    delete look(f).inUse;
     assert.match(f.list().join(), /^\.trash-agent1-\d+\.look$/);
     assert.deepEqual(status(), [['agent1', 'deleting']]);
   };
@@ -210,7 +211,7 @@ test('w11705: what cannot be read is said as unchecked, never as "not yet"', asy
 
 for (const [when, n] of [['right before its rename', 2], ['under its new name', 3]] as const) {
   const CASES: [string, RegExp, (f: Folder) => void][] = [
-    ['a program that runs in it', /process|program|7/, (f) => void (f.inside.programIn = async () => 'process 7 runs in it')],
+    ['a program that runs in it', /process|program|7/, (f) => void (look(f).programIn = async () => 'process 7 runs in it')],
     ['a file written meanwhile', /written|changed/, (f) => fs.writeFileSync(path.join(path.dirname(f.dir), f.list()[0]!, 'late'), 'x')],
     ['its worker, live again', /it runs|not done with it/, (f) => void (f.inside.sessionLive = (id: string) => id === A)],
     ['a message to its worker on its way', /started again/, (f) => void f.i.mayReturn!.add(A)],

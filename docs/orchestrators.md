@@ -2030,6 +2030,26 @@ server/orchestrators.ts. The hold model (`CiHold.kind`: `prs`, `trunk-red` or `m
 the portal's settings, one record per hold, per repo) is what w9702 (the shared CI priority queue) builds on. Tests:
 server/w9701TrunkHold.test.ts and server/w9701TrunkWatch.test.ts.
 
+### What a red run wakes its worker for (w11691)
+
+A pull request's worker is woken by a red run only when it has something to do. `BlockerWatch.readReds` reads the failed
+jobs' logs once (`server/redRun.ts`) and puts their verdict lines in the wake ("Its log says: ..."): the `##[error]` lines,
+compiler errors and `test ... FAILED`, at most 8 (`shared/ciVerdict.ts`). `ff-pr merge` prints the same on red. A log that
+cannot be read delays no wake.
+
+Nobody is woken when ffu's gate says that every failure is not the pull request's (`notThisPrs`; a job whose failures are
+all main's own passes the gate, so if it is red, something else failed, and that wakes the worker) and an open request already
+fixes each of those tests (`openFixes`: the `test:<test>` key, or the test's name in its title, or in its brief under a title
+about a failure in the test's module). The wait then holds on that fix (`waitsFix`), and once the fix merges the CI queue merges today's trunk in and
+starts one run; only a green run merges. **A failure nobody is fixing is never run again by FF Factory:** it wakes the worker,
+since a flaky test is fixed at its cause (Ben). The worker is also woken when the fix closes unmerged, stalls or takes 24
+hours (`FIX_WAIT_MAX_MS`), when the same test fails again after its fix, and on a conflict. FinalFactory's and ff-factory's
+gates give no such verdict, so their red runs always wake the worker.
+
+The queue never merges the trunk into a branch whose worker is in a turn, or whose sandbox holds commits not pushed
+(`branchInUse`): the wait keeps its place without taking another's turn, and wakes the worker after an hour
+(`IN_USE_WAKE_MS`). A merge on green whose freshness check would merge the trunk in waits the same way. A light folder reports no git state, so there only the turn is known. Tests: server/w11691RedRun.test.ts.
+
 ### The CI priority queue (w9702)
 
 GitHub hands a repo's queued jobs to its self-hosted runners knowing nothing of request priority, and **not oldest first**
@@ -2116,6 +2136,20 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
   - *Log:* `clash check: flagged route=<ff-pr-merge|merge-on-green> pr=<repo>#<n> types=<T,...>` in the portal's journal, one
     line per flag; `clash check: not checked` when it could not tell.
   - *Instant-off switch:* config key `ciClashCheck` (owner-only, read live by both routes): `"on"` (default) or `"off"`.
+- **Stale files check before an ffu merge (w11697):**
+  - *What it looks for:* since the green gate run was created the trunk took 3 or more merges (first-parent), and 2 or more of
+    the same `crates/*/src/**/*.rs` files changed on both sides, by 75 or more lines in them on each side
+    (`server/staleFiles.ts`; 8 of the last 100 merges on 2026-12-27, 16 without the line count). Paths with `locale` in them and files
+    named `main.rs`, `lib.rs` or `mod.rs` do not count.
+  - *What it costs:* one more gate run, at most once per pull request on each route, as the clash check above. `ff-pr merge`
+    reads local git, exits 3 and says to run `ff-pr push --merge-base` and wait on CI again. Merge on green runs it only at
+    `ciFreshRecheckMax`, and the two checks share the one recheck above that cap (none when it is 0).
+  - *Never held:* a revert (`revert-<n>` branch), a red-trunk fix, a repo with a CI hold. An error, an older portal or an older
+    daemon merges as before.
+  - *Log:* `stale files: held route=<ff-pr-merge|merge-on-green> pr=<repo>#<n> merges=<n> files=<n> lines=<n> head=<sha>
+    request=<id>:
+    <files>`, one line per hold; `stale files: not checked` when it could not tell.
+  - *Instant-off switch:* config key `ciStaleFilesCheck` (owner-only, read live by both routes): `"on"` (default) or `"off"`.
 - **Never held back:** PRs no request waits on (Ben's own pushes, FFBox, Dependabot, a worker that has not blocked on CI
   yet), the trunk's own runs, releases, tags, schedules and dispatches. Their queued jobs are counted against the room.
 - **Holds:** a CI hold of any kind in a repo (an owner's, trunk-red, mass merge) pauses the queue for ordinary PRs (it

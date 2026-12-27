@@ -173,6 +173,9 @@ test('pinnedDispatcherEnv: exactly the named token, every other Claude credentia
   assert.equal(ctx.problems.length, 0);
   // Not pinned: nothing to do here (the system payer's pool, Agents.orchestratorEnv).
   assert.equal(pinnedDispatcherEnv(cfgOf({ claudeAccounts: { dispatcher: 'vault' } }), ctx), undefined);
+  // Claude refuses its account (w11685): it waits, naming the account, its owner and why, and takes no other.
+  const refused = { ...ctx, usageOf: () => ({ available: true, asOf: '', models: [], refused: { at: '2026-12-27T11:44:00.000Z', why: 'your plan has ended' } }) } as typeof ctx;
+  assert.throws(() => pinnedDispatcherEnv(cfg, refused), (e: unknown) => e instanceof PoolHeldError && /vault-lothsahn-1 .*account, which is refused by Claude .*your plan has ended.*waits/.test(e.message));
   // The entry is disabled: the dispatcher does not start, on any other credential, and the problem is reported.
   vault.update('vault-lothsahn-1', { disabled: true });
   assert.throws(() => pinnedDispatcherEnv(cfg, ctx), (e: unknown) => e instanceof PoolHeldError && /the dispatcher is pinned to vault token vault-lothsahn-1 .* so it does not start/.test(e.message));

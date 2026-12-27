@@ -75,6 +75,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   ciEarlyConflictFront: 5,
   ciFreshRecheckMax: 1,
   ciClashCheck: 'off',
+  ciStaleFilesCheck: 'off',
   lightFolderCap: { machines: { lothdesktop: 20 } },
   folderSaves: 'warn',
   looseAttachments: 'on',
