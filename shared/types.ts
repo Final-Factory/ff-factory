@@ -3610,6 +3610,8 @@ export interface WorkNeedsYou {
   added?: string;
   /** w11569: its person had this same question before it was asked again: it is not reviewed a second time. */
   shown?: boolean;
+  /** w11569: its person's orchestrator has this question open to them already (that chat's ask_person card): one card, that one, while it is open. */
+  foldedInto?: { sessionId: string; seq: number };
   /** w11569: when its person first had this very question, however often it was asked again since: their words after it count. */
   since?: string;
   /** w11569: when its worker was asked, once, whether it still needs the answer (its report no longer waited on it). */

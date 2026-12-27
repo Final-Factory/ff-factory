@@ -1320,6 +1320,13 @@ export class Orchestrators {
           }
           return undefined;
         },
+        openAskOn: (w, person) => {
+          for (const chat of this.chatsOf(person.userId)) {
+            const a = chat.info.openAsks?.findLast((x) => x.request?.toLowerCase() === w.id);
+            if (a) return { sessionId: chat.info.id, seq: a.seq };
+          }
+          return undefined;
+        },
         sendBack: (w, r, text) => {
           const problem = tell(w, r.worker, text);
           if (problem) return problem;
@@ -2315,7 +2322,7 @@ export class Orchestrators {
     const shown = !!was?.standing && !was.answered && was.worker === r.worker && (was.shown || !was.held) && sameCardText(r, was);
     // An answer they gave between the two asks is still their answer.
     const since = shown ? askedSince(w) : undefined;
-    w.needsYou = { ...r, standing: true, ...(shown ? { shown } : {}), ...(since && Number.isFinite(since) ? { since: new Date(since).toISOString() } : {}) };
+    w.needsYou = { ...r, standing: true, ...(shown ? { shown, ...(was!.foldedInto ? { foldedInto: was!.foldedInto } : {}) } : {}), ...(since && Number.isFinite(since) ? { since: new Date(since).toISOString() } : {}) };
     // w2867: kept as sent without a message when the person already has the question (told says how).
     this.stamp(w, told ? `[needs you] kept for ${r.who.join(', ')}, not sent: ${told}` : `[needs you]${r.digest ? ' (digest)' : ''} ${cardReviewMode(this.d.cfg.cardReview) === 'on' ? `raised for ${r.who.join(', ')}` : `sent to ${r.who.join(', ')}'s orchestrator`}: ${clip(r.question.replace(/\s+/g, ' '), 160)}`);
     this.store.putWork(w);

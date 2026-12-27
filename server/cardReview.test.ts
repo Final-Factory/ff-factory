@@ -6,7 +6,7 @@ import { classifyOrchestratorNotice } from '../shared/displayOnly.ts';
 import { answeredForYou, cardHeld, openCards, CARD_REVIEW_MS, CARD_REVIEW_URGENT_MS, holding } from '../shared/cardReview.ts';
 import type { WorkItem, WorkNeedsYou } from '../shared/types.ts';
 import { answerMessage } from '../shared/questionCard.ts';
-import { decisionsOn, waitingItems } from '../shared/waiting.ts';
+import { decisionsOn, onYou, waitingItems } from '../shared/waiting.ts';
 import { workLiveAll } from '../shared/workState.ts';
 import type { SessionHandle } from './sessions.ts';
 import { againstQuote, formProblem, gatedTexts, gateProblem, licenceProblem, noAnswer, PERSON_GATES, quotedNote, sameSubject, verbatimParts, whichAsked, wholeSentences } from './cardGates.ts';
@@ -115,6 +115,51 @@ test('w11569: sent back, the worker hears what is wrong and nobody saw it; at mo
   assert.equal(r.isError, true);
   assert.match(r.text, /sent back or closed 2 times/);
   assert.equal(cardHeld(x.w()), true);
+});
+
+test("w11569: a card that repeats the orchestrator's own open one is one card with it, and comes back if that closes unanswered", async (t) => {
+  const x = await asked(t);
+  // As w11564 on 2026-12-27: the orchestrator's card first, in other words; its worker's report asks for the same 12 s later.
+  x.ben.openAsks = [{ seq: 41, at: new Date().toISOString(), request: 'w1', ask: { question: 'May I set who wins at a merge?', options: [{ label: 'Yes, left wins' }, { label: 'No' }] } }] as never;
+  const cards = () => onYou({ sessions: [...x.store.sessions.values()], work: [x.w()], live: workLiveAll([x.w()], { session: x.session, now: Date.now() }), me: { userId: 'ben', displayName: 'Ben', reviewer: false } } as never).items.map((c) => c.kind);
+  await x.ask();
+  const r = await x.call(x.ben, 'review_card', { request: 'w1', outcome: 'return', wrong: ['asked_before'], reason: 'my own card asks this already' });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /one card/);
+  assert.equal(cardHeld(x.w()), false);
+  assert.equal(x.told(), 0, 'no second message about it');
+  assert.equal(x.agents.waker.pending(x.id), undefined, 'its worker is not woken to ask again');
+  assert.doesNotMatch(x.back(), /was not put to Ben/);
+  assert.equal(x.w().needsYou!.answered, undefined, 'the wait stays open');
+  assert.deepEqual(cards(), ['ask']);
+  // Asked again by its worker: still the one card, and not reviewed again.
+  const before = x.reviewed();
+  await x.ask();
+  assert.equal(cardHeld(x.w()), false);
+  assert.equal(x.reviewed(), before);
+  assert.deepEqual(cards(), ['ask']);
+  // The orchestrator's card closes without an answer: the worker's is there.
+  const asks = x.ben.openAsks;
+  x.ben.openAsks = undefined;
+  assert.deepEqual(cards(), ['wait']);
+  x.ben.openAsks = asks;
+  // Ben's answer, given to the orchestrator's card, reaches the worker.
+  const click = answerMessage(x.w(), 'The left lane first, as today');
+  await sayer(x)(click);
+  const a = await x.call(x.ben, 'update_work', { id: 'w1', note: 'The left lane first, as today', words: click });
+  assert.match(a.text, /answers the \[needs you\] question/);
+  await x.woken();
+  await until('the worker has it', () => /left lane first, as today/.test(x.back()));
+  assert.deepEqual(cards(), []);
+});
+
+test("w11569: asked_before with no card of the orchestrator's open sends it back as usual", async (t) => {
+  const x = await asked(t);
+  await x.ask();
+  const r = await x.call(x.ben, 'review_card', { request: 'w1', outcome: 'return', wrong: ['asked_before'], reason: 'an earlier note covers it' });
+  assert.equal(r.isError, false, r.text);
+  await x.woken();
+  await until('the worker has it', () => /was not put to Ben/.test(x.back()));
 });
 
 test("w11569: answered, it is the orchestrator's answer, never the person's words, and undo reopens it", async (t) => {
