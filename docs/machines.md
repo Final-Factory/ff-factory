@@ -2527,7 +2527,9 @@ takes such work".
   the game sandbox's tree and branch are not its, and uncommitted files left there fall to the orphan save (w2358), as for
   any release, so nothing is lost. It is told so (`movedNote`, `movedFrom.light`).
 - **Clean-up.** Each release pass (`PlaceAgain.lightSweep`) deletes a light folder older than `LIGHT_GRACE_MS` (15 min)
-  whose workers are all stopped with their work over, or that holds none. Those workers are marked released first, so a
+  whose workers are all stopped with their work over, or that holds none. Since w11705 the daemon first asks what it asks before a
+  closed worker's temp folder goes (30 minutes from the close, `staleOutput` on, nothing uses it, before and after the rename), and the portal asks
+  again every 10 minutes while only that keeps it: [self-recovery.md](self-recovery.md), *A finished worker's light folder*. Those workers are marked released first, so a
   reopen places them in a new folder. The daemon refuses the delete while a repository in the folder holds uncommitted or
   untracked files, commits its remotes lack (on a detached HEAD or any ref of its own, tags among them), an annotated tag or a ref
   to a file that no remote lists, or a stash (`unsavedWork`),

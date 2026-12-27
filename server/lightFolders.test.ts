@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RETIRED_HELD, lightCapConfigError, lightCapOf, type LightCapMode } from './lightCap.ts';
-import { splitFolderState } from '../shared/folderState.ts';
+import { SWEEP_WAITS, splitFolderState } from '../shared/folderState.ts';
 import { LIGHT_DIR, LightFolders, bareRemote, isLightId, isNetworkRemote, lightName, looseFiles, onlyHere, processesIn, reposIn, scanRepos, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
 import { limitDownload } from './gitLimits.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText } from '../shared/sandboxKind.ts';
@@ -192,7 +192,7 @@ const worker = (id: string, over: Partial<SessionInfo> = {}): SessionInfo => ({
   ...over,
 });
 
-function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { split?: (s: SessionInfo) => boolean; daemonUpdating?: (id: string) => boolean; isLive?: (id: string) => boolean; stopLive?: (id: string, why: string, folder?: boolean) => void; keepLive?: (id: string) => string | undefined; queuedSince?: (id: string) => number | undefined; agentsFull?: (m: Machine, coming: number) => string | undefined; workOver?: (s: SessionInfo) => string | undefined; dropLight?: (m: string, id: string) => Promise<unknown>; light?: boolean; pairHold?: () => string | undefined; liveHold?: () => string | undefined; lightCap?: () => { mode: LightCapMode; cap: number; early?: LightCapMode; loose?: LightCapMode } | undefined; retireLight?: PlaceAgainDeps['retireLight']; now?: () => number; lightSweepLeft?: () => unknown; agentOnly?: boolean; switched?: string[] } = {}) {
+function kit(sessions: SessionInfo[], sandboxes: MachineSandbox[], o: { split?: (s: SessionInfo) => boolean; daemonUpdating?: (id: string) => boolean; isLive?: (id: string) => boolean; stopLive?: (id: string, why: string, folder?: boolean) => void; keepLive?: (id: string) => string | undefined; queuedSince?: (id: string) => number | undefined; agentsFull?: (m: Machine, coming: number) => string | undefined; workOver?: (s: SessionInfo) => string | undefined; dropLight?: PlaceAgainDeps['dropLight']; light?: boolean; pairHold?: () => string | undefined; liveHold?: () => string | undefined; lightCap?: () => { mode: LightCapMode; cap: number; early?: LightCapMode; loose?: LightCapMode } | undefined; retireLight?: PlaceAgainDeps['retireLight']; now?: () => number; lightSweepLeft?: () => unknown; agentOnly?: boolean; switched?: string[] } = {}) {
   const machine = { id: 'pc', online: true, sandboxes } as unknown as Machine;
   const made: string[] = [];
   const notes: string[] = [];
@@ -807,6 +807,56 @@ test('w6993: lightSweepLeft: a worker that left an earlier folder of the same id
   const on = await run('on');
   assert.ok(on.did.some((l) => /deleting the light agent folder pc\/agent2: .*or left it earlier with work open elsewhere \(gone; lightSweepLeft "on", w6993\)/.test(l)));
   assert.match(on.cur.placeReleased?.why ?? '', /light agent folder was deleted/);
+});
+
+test('w11705: "not yet" from the daemon: its worker keeps its place, nobody is told, and it is asked again ten minutes later until it goes', async () => {
+  let now = NOW;
+  const w = worker('d', { machineSandbox: 'agent1' });
+  const old = worker('o', { machineSandbox: 'agent1', placeReleased: { at: iso(NOW - 120 * MIN), sandbox: 'agent1', branch: '', why: 'x' } });
+  const before = worker('b', { machineSandbox: 'agent1', placeReleased: { at: iso(NOW - 9000 * MIN), sandbox: 'agent1', branch: '', why: 'x' } });
+  const sbs = [light('agent1', { sessionIds: ['d', 'o', 'b'], createdAt: iso(NOW - 300 * MIN) })];
+  const asked: { workers: string[]; left: string[] }[] = [];
+  let refusal: string | undefined = `delete refused: light folder agent1: its worker counts as closed for less than 30 min; nothing was deleted; ${SWEEP_WAITS}`;
+  const retired: string[] = [];
+  const k = kit([w, old, before], sbs, {
+    now: () => now,
+    workOver: () => 'its request is closed (w1 done)',
+    // Over its limit too: the limit takes no finished worker's folder past the sweep's wait.
+    lightCap: () => ({ mode: 'on', cap: 0 }),
+    retireLight: async (_m, id) => void retired.push(id),
+    dropLight: async (_m, _id, sweep) => {
+      asked.push(sweep);
+      if (refusal) throw new Error(refusal);
+      sbs.length = 0;
+      return 'deleted';
+    },
+  });
+  const did: string[] = [];
+  const pass = async (min: number) => {
+    now += min * MIN;
+    did.push(...k.p.tick().filter((l) => /deleting the light/.test(l)));
+    await new Promise((r) => setTimeout(r, 10));
+  };
+  await pass(0);
+  assert.deepEqual(asked[0]?.workers, ['d', 'o'], 'one released before this folder was made was never in it');
+  assert.deepEqual(asked[0]?.left, ['o']);
+  assert.equal(w.placeReleased, undefined, 'a message that reopens its work finds it in its folder');
+  assert.ok(old.placeReleased);
+  await pass(5);
+  assert.equal(asked.length, 1);
+  await pass(6);
+  assert.equal(asked.length, 2);
+  assert.deepEqual([k.reports, did.length, retired], [[], 1, []], 'said once');
+  // Its wait is over, but it holds something: that is told.
+  refusal = 'delete refused: light folder agent1 holds what a new clone would lack (x)';
+  await pass(11);
+  assert.equal(k.reports.length, 1);
+  assert.ok(w.placeReleased);
+  await pass(30);
+  assert.equal(asked.length, 3, 'and it is asked about again only after hours');
+  refusal = undefined;
+  await pass(400);
+  assert.equal(sbs.length, 0);
 });
 
 test('w11250: no folder is asked about while its daemon is updated, and one cut off by a restart is asked again in an hour, not six', async () => {

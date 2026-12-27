@@ -144,7 +144,7 @@ export interface RootAuditDeps {
 }
 
 /** Names the daemons make: light folders and their trash, slots (another project's daemon makes some here too) and their remakes. */
-const LIGHT_NAME = /^(agent\d{1,3}|\.trash-agent\d{1,3}-\d+|own-.+|.+\.ffclean-\d+)$/;
+const LIGHT_NAME = /^(agent\d{1,3}|\.trash-agent\d{1,3}-\d+(\.look)?|own-.+|.+\.ffclean-\d+)$/;
 const SLOT_NAME = /^slot\d+$/;
 /** The daemon's worker notes (sandboxWorkers.ts), what a move to a new root or a dev drive sets aside, a clean-up's aside name. */
 export const DAEMON_NAME = /^(\.ff-workers|\.ffw-rehome|.+\.before-dev-drive(-\d+)?|.+\.ffclean-\d+)$/;

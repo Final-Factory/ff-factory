@@ -24,6 +24,8 @@
  */
 import { lightNumber, RETIRED_HELD, type LightCapMode } from './lightCap.ts';
 import { looseAttachmentsMode } from './looseAttachments.ts';
+import { SWEEP_WAITS } from '../shared/folderState.ts';
+import type { LightSweepAsk } from './machineProtocol.ts';
 import { kindBarOf, settingSays, workBarsOf, type WorkBar } from '../shared/workSettings.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
 import { gameSandboxes, isLight, ownLightFolders } from '../shared/sandboxKind.ts';
@@ -86,6 +88,8 @@ export const LIGHT_GRACE_MS = 15 * 60_000;
 export const LIGHT_RETRY_MS = 6 * 3_600_000;
 /** w10896: how soon a light folder whose unsaved work only waits for room to file a request is asked about again. */
 export const LIGHT_SOON_MS = 3_600_000;
+/** w11705: how soon one that only has to wait (SWEEP_WAITS: its worker closed a moment ago, something uses it, its computer only lists) is asked about again. */
+export const LIGHT_WAITS_MS = 10 * 60_000;
 
 /** w10659: folders one computer retires at once: each is a git check and a delete of some GB beside its agents' work. */
 const RETIRES_AT_ONCE = 2;
@@ -108,6 +112,8 @@ interface LightRefusal {
   createdAt: string;
   /** w10896: only room or a held computer keeps its work from being seen to: asked again after LIGHT_SOON_MS. */
   soon?: true;
+  /** w11705: only time or a switch keeps it: asked again after LIGHT_WAITS_MS. */
+  waits?: true;
 }
 
 /** w10895: why a light folder stays; `unsaved` when it holds work or files that are nowhere else. */
@@ -574,7 +580,7 @@ export interface PlaceAgainDeps {
   light?: (machineId: string) => boolean;
   makeLight?: (machineId: string, why: string) => Promise<MachineSandbox>;
   /** w5924: delete an empty light folder (MachineManager.deleteLightFolder); its daemon refuses one that holds unpushed work. */
-  dropLight?: (machineId: string, id: string) => Promise<unknown>;
+  dropLight?: (machineId: string, id: string, sweep: LightSweepAsk) => Promise<unknown>;
   /** w11545: whether a worker also had requests that are in another portal now (Store.split), so a folder it was in may hold that portal's work. */
   split?: (s: SessionInfo) => boolean;
   /** w11250: the rollout after a deploy is updating this computer's daemon now: it restarts within minutes, and a check it runs is lost with it. */
@@ -1450,6 +1456,9 @@ export class PlaceAgain {
    * Such a worker is marked released first, so a message that reopens its work places it in a new light folder. The
    * daemon refuses one whose repositories hold unpushed commits, uncommitted files or a stash; that one is kept, said
    * once, and tried again after LIGHT_RETRY_MS.
+   *
+   * w11705: the daemon asks what it asks before a closed worker's temp folder goes (Daemon.lightSweepChecks): a refusal that ends with
+   * SWEEP_WAITS says only "not yet", so its workers keep their place in it, nobody is told, and it is asked about again after LIGHT_WAITS_MS.
    */
   private lightSweep(did: string[]) {
     if (!this.d.dropLight || !this.d.machines) return;
@@ -1486,7 +1495,7 @@ export class PlaceAgain {
         const saving = savingOf?.(m.id, sb.id);
         if (saving?.open) continue;
         const cleared = saving?.cleared && this.clearedTried.get(key) !== saving.cleared ? saving.cleared : undefined;
-        if (!cleared && this.refusedNow(this.dropRefused, key, sb, sessionsIn(m.id, sb.id), now)) continue;
+        if ((!cleared || this.dropRefused.get(key)?.waits) && this.refusedNow(this.dropRefused, key, sb, sessionsIn(m.id, sb.id), now)) continue;
         const here = sessionsIn(m.id, sb.id);
         if (this.lightStranger(m.id, sb, here, ids)) continue;
         const holders = here.filter((s) => this.d.isLive(s.id) || s.status !== 'stopped' || s.pendingPermissions.length > 0 || !this.d.workOver(s));
@@ -1508,22 +1517,41 @@ export class PlaceAgain {
             continue;
           }
         }
+        // Of the workers this number ever had, those released before the folder was made were never in it.
+        const were = here.filter((s) => !s.placeReleased || !madeAfter(sb, s.placeReleased.at));
+        const sweep = { workers: were.map((s) => s.id), left: were.filter((s) => leftLightFolder(s, this.d.isLive(s.id), now, sb)).map((s) => s.id) };
+        const before = this.dropRefused.get(key);
+        const waited = before?.waits && before.createdAt === sb.createdAt ? before.why : undefined;
+        const marks: [SessionInfo, SessionInfo['placeReleased']][] = [];
         for (const s of here) {
           if (s.placeReleased) continue;
           s.placeReleased = { at: new Date(now).toISOString(), sandbox: sb.id, branch: '', why: 'its work is over and its light agent folder was deleted (w5924)' };
+          marks.push([s, s.placeReleased]);
           this.d.save(s);
         }
         if (cleared) this.clearedTried.set(key, cleared);
         this.dropping.add(key);
-        did.push(`deleting the light agent folder ${key}: ${here.length ? `its worker${here.length > 1 ? 's' : ''} ${here.map((s) => s.id).join(', ')} stopped with ${here.length > 1 ? 'their' : 'its'} work over` : 'no worker is in it'}${left.length ? `, or left it earlier with work open elsewhere (${left.map((s) => s.id).join(', ')}; lightSweepLeft "on", w6993)` : ''} (w5924)`);
+        if (!waited) did.push(`deleting the light agent folder ${key}: ${here.length ? `its worker${here.length > 1 ? 's' : ''} ${here.map((s) => s.id).join(', ')} stopped with ${here.length > 1 ? 'their' : 'its'} work over` : 'no worker is in it'}${left.length ? `, or left it earlier with work open elsewhere (${left.map((s) => s.id).join(', ')}; lightSweepLeft "on", w6993)` : ''} (w5924)`);
         const p = this.d
-          .dropLight(m.id, sb.id)
+          .dropLight(m.id, sb.id, sweep)
           .then((text) => {
             this.dropRefused.delete(key);
             const note = typeof text === 'string' && text.includes('Loose file(s) already in attachment store:') ? ` (${text.slice(text.indexOf('Loose file(s) already in attachment store:'))})` : '';
             console.log(`place again: deleted the light agent folder ${key}${note}`);
           })
           .catch((e) => {
+            const said = (e as Error).message;
+            if (said.endsWith(SWEEP_WAITS)) {
+              for (const [s, mark] of marks) {
+                if (s.placeReleased !== mark) continue;
+                delete s.placeReleased;
+                this.d.save(s);
+              }
+              if (cleared) this.clearedTried.delete(key);
+              this.dropRefused.set(key, { at: this.now(), why: said, createdAt: sb.createdAt, waits: true });
+              if (said !== waited) console.log(`place again: light agent folder ${key} stays for now: ${said}`);
+              return;
+            }
             let kept: { why: string; soon?: true; person?: boolean } | undefined;
             try {
               kept = this.d.lightUnsaved?.(m.id, sb, (e as Error).message);
@@ -1531,7 +1559,7 @@ export class PlaceAgain {
               console.error(`place again: what light agent folder ${key} holds could not be handed on: ${(err as Error).message}`);
             }
             const why = kept?.why ?? (e as Error).message;
-            if (kept?.person ?? this.dropRefused.get(key)?.createdAt !== sb.createdAt) this.d.report?.(`[machines] the light agent folder ${key} is kept: ${why}`);
+            if (kept?.person ?? (before?.waits || before?.createdAt !== sb.createdAt)) this.d.report?.(`[machines] the light agent folder ${key} is kept: ${why}`);
             this.dropRefused.set(key, { at: this.now(), why, createdAt: sb.createdAt, ...(kept?.soon || (e as { cut?: true }).cut ? { soon: true as const } : {}) });
             console.warn(`place again: light agent folder ${key} kept: ${why}`);
           })
@@ -1746,7 +1774,7 @@ export class PlaceAgain {
     const r = of.get(key);
     // w10897: no idle worker is stopped again and again for a folder that holds unsaved work, though it worked in between.
     if (early && r?.createdAt === sb.createdAt && keptOf(r).unsaved && now - r.at < LIGHT_AGAIN_MS) return true;
-    return !!r && r.createdAt === sb.createdAt && now - r.at < (r.soon ? LIGHT_SOON_MS : LIGHT_RETRY_MS) && !here.some((s) => workedAt(s) > r.at);
+    return !!r && r.createdAt === sb.createdAt && now - r.at < (r.waits ? LIGHT_WAITS_MS : r.soon ? LIGHT_SOON_MS : LIGHT_RETRY_MS) && !here.some((s) => workedAt(s) > r.at);
   }
 
   /** w10895: ask about a kept folder again at the next pass: what it held that is nowhere else has been saved. */
@@ -1775,6 +1803,8 @@ export class PlaceAgain {
   private lightKeepWhy(machine: string, sb: MachineSandbox, here: SessionInfo[], now: number, early = false): LightKept | undefined {
     const key = `${machine}/${sb.id}`;
     for (const asked of [this.retireRefused, this.dropRefused]) if (this.refusedNow(asked, key, sb, here, now, early)) return keptOf(asked.get(key)!);
+    // w11705: the sweep's, by the clean-up's rules (its wait, its switch): the limit is for those of waiting workers.
+    if (here.some((s) => !s.placeReleased) && here.every((s) => !this.d.isLive(s.id) && (s.placeReleased || this.d.workOver(s)))) return { why: 'the work of its worker is over: the sweep of finished folders deletes it' };
     if (sb.lingering?.length) return { why: 'a process of a stopped worker still runs in it' };
     if (now - Date.parse(sb.createdAt) < LIGHT_GRACE_MS) return { why: 'it was made just now' };
     for (const s of here) {

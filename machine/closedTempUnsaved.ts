@@ -54,9 +54,10 @@ const some = (names: string[]) => `${names.slice(0, 3).join(', ')}${names.length
 
 /**
  * Of `p`: a worker's temp folder, or something in it. `rel`: where `p` is, or was before its rename, in that folder ('' for all of it).
- * `gone`: its path before the rename. Whatever cannot be answered is `unread`.
+ * `gone`: its path before the rename. `saved`: whether a file in no repository, by its path in `p`, is kept elsewhere (w11705). Whatever
+ * cannot be answered is `unread`.
  */
-export async function unsavedFiles(p: string, rel = '', gone?: string): Promise<UnsavedFiles> {
+export async function unsavedFiles(p: string, rel = '', gone?: string, saved?: (at: string) => boolean): Promise<UnsavedFiles> {
   try {
     const own = (x: string) => harnessOwn(path.join(rel, path.relative(p, x)));
     const st = await fs.promises.lstat(p);
@@ -65,7 +66,7 @@ export async function unsavedFiles(p: string, rel = '', gone?: string): Promise<
     const under = await reposUnder(p);
     const bare = new Set(under.repos.filter((r) => r.bare).map((r) => r.repo));
     const repos = [...new Set([...(isRepoAt(p) ? [p] : []), ...scan.repos, ...under.repos.map((r) => r.repo)])];
-    const found = await looseFiles(p, repos, MAX, (_, at) => own(at) || rebuiltIn(rel));
+    const found = await looseFiles(p, repos, MAX, (_, at) => own(at) || rebuiltIn(rel) || !!saved?.(path.relative(p, at).split(path.sep).join('/')));
     const loose = found.loose.filter((f) => !f.endsWith(' (unreadable)'));
     if (loose.length) return { why: `it holds files in no git repository (${some(loose)})` };
     if (found.hidden.length >= MAX) return { unread: 'more repositories inside others than one look reads' };
