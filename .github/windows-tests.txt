@@ -152,6 +152,7 @@ server/w11679ClosedTemp.test.ts | machine/daemon.ts, machine/closedTempUnsaved.t
 server/w11705LightSweep.test.ts | machine/lightFolders.ts, machine/daemon.ts, machine/closedTempUnsaved.ts | a finished worker's light folder renamed for its last look and put back on NTFS (w11705)
 server/w11652HostTemps.test.ts | server/hostWorkerTemps.ts, server/installLeftovers.ts | the portal host's own look at closed workers' temp folders, with NTFS paths and renames (w11652)
 server/w11706BuildFolders.test.ts | server/savedInBuild.ts, machine/lightFolders.ts, machine/closedCloneRescue.ts | files saved in build folders stay under every rule, with Windows' separators (w11706)
+server/w11706HiddenRepos.test.ts | machine/closedCloneRescue.ts, machine/closedTempUnsaved.ts | work in a second clone, a submodule or a remote in the same folder, with Git for Windows (w11706)
 server/w11706HiddenWork.test.ts | machine/closedCloneRescue.ts, machine/closedTempUnsaved.ts | work that git's settings hide, with Git for Windows (w11706)
 server/w11706LastLook.test.ts | machine/daemon.ts, machine/workerFilesLook.ts | the last look before a delete and after its rename, by NTFS change times (w11706)
 server/w11712PlayerBuilds.test.ts | server/savedInBuild.ts, server/installLeftovers.ts | files saved in a game player build stay and a plain Windows, Linux or Mac build goes (w11712)
