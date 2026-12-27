@@ -929,6 +929,11 @@ and covered by `server/dispatcherStop.test.ts`:
   account no longer in the vault, or not granted to that computer) has none to name: that message stays Queued with the reason, as does a pair run's.
   An account not granted to the worker's computer, or that does not open with this vault key, is no room for the gate
   (`claudePoolFor` with `on`): the start would be held again.
+- **The move to another provider counts the same accounts as the start** (w11711). `Agents.claudePool` asks `claudePoolFor`
+  with `on` for a worker, so an account not granted to workers or to its computer, or that does not open with this vault key,
+  is no room there either. Until then one that did not open still counted (the grants were read since w11696): the gate
+  cleared because another provider had room, the worker came back on Claude, was held, and its request went between Blocked and Working about once a minute. A new worker its start put on another provider
+  is not put back on a full one before its first turn, unless its own is out too.
 - **No new job on the token from the same reading.** A meter at the stop line counts as **inside the dispatcher's reserve**
   (`reserveOf`: `stopWeekly`, `stopSession`), so the token is `pool:reserved`: no worker or standing agent is handed it (they
   move to another token of the person's, or are held when none has room), and the person's own orchestrator still takes it when

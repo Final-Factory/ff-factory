@@ -16,7 +16,7 @@ import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
 import { crashHoldsLine, liveCrashHoldList } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
-import { autoSmallModel, autoWorkerModel, isGeminiModel, isSmallReason, liveDefaultNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel, unversionSessions } from './workerModel.ts';
+import { autoSmallModel, autoWorkerModel, isGeminiModel, isSmallReason, liveDefaultNote, movedAtStartNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel, unversionSessions } from './workerModel.ts';
 import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -5040,7 +5040,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!want || sameModel(this.modelTried.get(i.id), want.model)) return undefined;
     // w9304: never to the other engine while it has a conversation: its conversation lives in its runtime (an agy id given
     // to Claude Code as --resume failed "No conversation found with session ID" for every worker moved gemini-4-neon -> opus).
-    if (i.sdkSessionId && engineOf(want.model) !== engineOf(i.model ?? autoWorkerModel(this.cfg))) return undefined;
+    if (engineOf(want.model) !== engineOf(i.model ?? autoWorkerModel(this.cfg))) {
+      if (i.sdkSessionId) return undefined;
+      // w11711: nor, before its first turn, off a provider with room for it to one with none: its start moved it off that one
+      // (startWorker's fallback), and the way back was held, blocked its request and was cleared again about each minute. With
+      // room on neither it goes back: a Claude hold blocks its request with a reset time and keeps its first message.
+      const outOn = (model: string) => this.providerOf(engineOf(model))?.workerOut(person, { live: false, except: i.id, machine: i.machineId });
+      if (outOn(want.model) && !outOn(i.model ?? autoWorkerModel(this.cfg))) return undefined;
+    }
     const why = want.auto ? `${w.id}'s work is back on Auto, which gave it ${want.model}` : `${person}'s default model is ${want.model} (${w.id})`;
     return { ...want, why, ...(want.auto ? {} : { person }), ...(person ? { owner: person } : {}), requests: hand.map((x) => x.id) };
   }
@@ -5754,10 +5761,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!ctx || typeof ctx.vault.pools !== 'function') return {}; // no vault (tests, a dry run): nothing to judge, so Claude is not skipped
     if (!person) return { out: 'no pool' };
     const poolPref = ownPool ? person : (ctx.poolOf?.(person) ?? person);
-    const poolKey = `${person.toLowerCase()}|${poolPref.toLowerCase()}|${ownPool ? '1' : '0'}|${opts.except ?? ''}`;
+    const poolKey = `${person.toLowerCase()}|${poolPref.toLowerCase()}|${ownPool ? '1' : '0'}|${opts.except ?? ''}|${opts.worker ? `workers@${opts.machine?.toLowerCase() ?? ''}` : ''}`;
     const live = ctx.liveOnNow?.() ?? ctx.liveOn;
     const liveOn = live && opts.except ? (fp: string, except?: string) => live(fp, except ?? opts.except) : live;
-    let list: { entry: { name: string; roles?: readonly string[]; machines?: readonly string[] }; view: import('./tokenPool.ts').PoolView }[];
+    let list: { entry: { name: string }; view: import('./tokenPool.ts').PoolView }[];
     if (typeof ctx.vault.claudePoolFor === 'function') {
       const cached = this.claudePoolForPassMemo?.get(poolKey);
       if (cached) {
@@ -5766,6 +5773,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         const computed = ctx.vault.claudePoolFor(person, {
           poolPref,
           ownPoolOnly: ownPool,
+          // w11696, w11711: a token not granted to workers or to the worker's computer, or that does not open with this vault
+          // key, is no room for it, as in its start (Vault.forRun). The computer not known yet (a list shown before
+          // placement): any computer counts, and the start asks again with it.
+          ...(opts.worker ? { on: { role: 'workers' as const, machineId: opts.machine } } : {}),
           usageOf: ctx.usageOf,
           liveOn,
           limits: ctx.limits,
@@ -5780,9 +5791,6 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       list = pools.get(poolPref.toLowerCase()) ?? [];
     }
     const poolLabel = poolValue(poolPref, person) === poolPref ? poolWords(poolPref, person) : `${poolPref.toLowerCase()}'s Claude pool`;
-    // w11696: a token granted to other roles, or not to the computer the worker runs on, is no room for it. The computer
-    // not known yet (a list shown before placement): the token counts, and the start asks again with it.
-    if (opts.worker) list = list.filter(({ entry: e }) => (e.roles?.includes('workers') ?? true) && (!opts.machine || !e.machines || e.machines.some((m) => m === '*' || m.toLowerCase() === opts.machine!.toLowerCase())));
     if (!list.length) return { out: `${poolLabel}: no Claude token` };
     const avail = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
     if (!avail.length) {
@@ -10562,7 +10570,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       }
       this.lastPlaced = l.machine;
       started.push({ session: s.info.id, sandbox: l.label });
-      const legNote = legModel ? picked.note : liveDefaultNote(this.cfg, picked.note, legForced, this.workerForcedModel(legPerson, small, undefined, l.machine), legPerson && this.identity.get(legPerson)?.displayName || legPerson, a.model_reason);
+      const legNote = movedAtStartNote(s.info.model, legModel ? picked.note : liveDefaultNote(this.cfg, picked.note, legForced, this.workerForcedModel(legPerson, small, undefined, l.machine), legPerson && this.identity.get(legPerson)?.displayName || legPerson, a.model_reason));
       this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${legNote} as leg ${i + 1} of its pair run${why}`, { overrideGate: a.override_gate });
       lines.push(`leg ${i + 1}${i ? '' : ' (host)'}: agent ${s.info.id} in ${l.label}${handed.note}${this.queuedLine(s.info.id)}`);
     }
@@ -15534,7 +15542,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       // set Auto in Settings, from a copy read at its start_agent call before the light folder was made).
       const startModel = this.startModel(picked, forcedModel, modelPerson, small, this.target(a.sandbox, a.machine).machine);
       const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: startModel, ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
-      const modelNote = startModel ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.workerForcedModel(modelPerson, small, undefined, s.info.machineId), modelWho, a.model_reason);
+      const modelNote = movedAtStartNote(s.info.model, startModel ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.workerForcedModel(modelPerson, small, undefined, s.info.machineId), modelWho, a.model_reason));
       const where = `in sandbox ${s.info.machineId}/${s.info.machineSandbox}`;
       if (s.info.status === 'error') return `Created agent ${s.info.id} ${where}, but it did not start: ${s.info.statusDetail}`;
       if (newOn) this.lastPlaced = newOn;
