@@ -53,7 +53,10 @@ test('w1870: turnTroubleOf tells an interrupt from an error, and an error a pers
 test('w11728: a turn agy ended silently after its nudges is an error with the refusal, except when its worker was stopped on purpose', () => {
   const lastResult = 'stopped: error_during_execution: (agy ended the turn with no final text after 2 nudges; last guard refusal: denied by the rate limit guard)';
   // "Interrupted." of an earlier turn is still among the last events: an interrupted agy turn leaves no result at all.
-  assert.deepEqual(turnTroubleOf(s({ lastResult }), ['Interrupted.', lastResult]), { kind: 'error', cause: 'error', reason: `its last turn ended in ${lastResult.slice('stopped: '.length)}`, turnAt: s({}).lastResultAt ?? s({}).lastActivityAt });
+  assert.deepEqual(turnTroubleOf(s({ lastResult }), ['Interrupted.', lastResult]), { kind: 'error', cause: 'error', reason: `its last turn ended in ${lastResult.slice('stopped: '.length)}`, turnAt: s({}).lastResultAt ?? s({}).lastActivityAt, silent: true });
+  // One after it is a later turn's, whose session may carry no other mark.
+  assert.equal(turnTroubleOf(s({ lastResult }), [lastResult, 'Interrupted.'])?.kind, 'interrupt');
+  assert.equal(turnTroubleOf(s({ lastResult }), ['Interrupted.'])?.kind, 'interrupt');
   assert.equal(turnTroubleOf(s({ lastResult, stoppedOnPurpose: true }), [])?.kind, 'interrupt');
 });
 

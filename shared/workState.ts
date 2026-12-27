@@ -271,8 +271,18 @@ export function holdsOf(sessionId: string, items: readonly WorkItem[], byId?: Re
 const NEEDS_PERSON =
   /\b(needs?|waiting (for|on)|blocked on) (your|a person'?s|a human'?s|the (user|owner|requester)'?s|human|their|his|her|ben'?s|lothsahn'?s) (decision|input|approval|answer|confirmation|go-?ahead|ok|call)\b|\b(please|can you|could you|should I) (decide|confirm|approve|choose|pick|tell me)\b|\bdecision needed\b|\bwhich (option|one) (do you|should)\b|\?\s*$/i;
 
-/** Whether a worker's last report ends asking a person to decide (its tail, as the cleanup reads reports). */
-export const asksAPerson = (report: string | undefined) => !!report && NEEDS_PERSON.test(report.trim().slice(-600));
+/**
+ * w11728: a turn agy ended with no final text again and again, after its nudges ran out (server/agyQuery.ts); the result
+ * carries the last guard refusal, whose words are the guard's, never the worker's.
+ */
+const AGY_SILENT_END = /^stopped: error_during_execution: (\(agy ended the turn with no final text .*)/;
+export const agySilentEnd = (result: string | undefined) => AGY_SILENT_END.exec((result ?? '').trim())?.[1];
+
+/**
+ * Whether a worker's last report ends asking a person to decide (its tail, as the cleanup reads reports). Never a guard's
+ * refusal quoted in a silent end ("this needs a person's approval", w11728): the worker asked nobody anything.
+ */
+export const asksAPerson = (report: string | undefined) => !!report && !agySilentEnd(report) && NEEDS_PERSON.test(report.trim().slice(-600));
 
 /**
  * The line of a report's end that asks the person (w1868: "17e0097f stopped asking for a decision" never said which): the

@@ -1259,7 +1259,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           let nudges = 0;
           let nudgesInRow = 0;
           let nudgedRefusals = 0; // how many of turnRefusals the nudges so far have told
-          let nudgedFor: string | undefined; // the refusal the last nudge was for
+          let nudgedFor: string | undefined; // the last refusal a nudge was for
           toolOkSinceNudge = false;
           textSinceNudge = false;
           for (;;) {
@@ -1305,7 +1305,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
                 nudges++;
                 nudgesInRow++;
                 nudgedRefusals = turnRefusals.length;
-                nudgedFor = refusal;
+                nudgedFor = refusal ?? nudgedFor;
                 toolOkSinceNudge = false;
                 textSinceNudge = false;
                 const nudge = emptyTurnNudge(newRefusals);

@@ -46,7 +46,6 @@ import {
   toolErrors,
   turnEvidence,
   turnTroubleOf,
-  agySilentEnd,
   type TurnTrouble,
   mergePrs,
   ownerAt,
@@ -63,7 +62,7 @@ import {
   type PrRecord,
 } from './ledgerRules.ts';
 import type { LedgerCleanupState, Requester, SessionInfo, WorkErrorHandled, WorkItem, WorkPr } from '../shared/types.ts';
-import { handUpsPending, holdsOf, servedBy } from '../shared/workState.ts';
+import { agySilentEnd, handUpsPending, holdsOf, servedBy } from '../shared/workState.ts';
 import { BLOCKER_STUCK_MS, onRequest } from '../shared/blockers.ts';
 import { holdsItsPlace } from '../shared/agentState.ts';
 import { appVersion } from './version.ts';
@@ -289,7 +288,11 @@ export class LedgerSweep {
           if (!full) {
             // w11728: a worker agy left silent after its guards refused it is stopped until it is resumed: not in up to
             // everyHours (1dd07484 sat idle until a person's hourly check), but at the first pass after ERROR_SETTLE_MS.
-            if (agySilentEnd(this.latest(workers)?.lastResult)) this.troubleStep(live, workers, acts);
+            // One interrupted, cut off or crashed since keeps the full pass's timing.
+            if (agySilentEnd(this.latest(workers)?.lastResult)) {
+              const t = this.troubleOf(workers)?.t;
+              if (t?.kind === 'error' && t.silent) this.troubleStep(live, workers, acts);
+            }
             continue;
           }
           // w11668: the pull request step can have sent a worker on, and its computer not have taken it yet: it waits, as above.

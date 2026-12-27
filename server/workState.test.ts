@@ -92,6 +92,10 @@ test('workState: waiting on input, and on whom', () => {
   assert.deepEqual([asked?.state, asked?.why], ['waiting', 'a stopped asking for a decision: "Needs your decision: A or B."']);
   assert.equal(asksAPerson('Merged as #9. Should I also bump the version?'), true);
   assert.equal(asksAPerson('Done: merged as #9, nothing left.'), false);
+  // w11728: a guard's refusal quoted in agy's silent end is no question of the worker's.
+  const silent = "stopped: error_during_execution: (agy ended the turn with no final text after 2 nudges; last guard refusal: this command needs a person's approval)";
+  assert.equal(asksAPerson(silent), false);
+  assert.equal(one(item('w6', { sessionIds: ['a'] }), [session('a', { lastResult: silent })])?.state, 'stalled');
 });
 
 test('w643: Queued is capacity only: queued for capacity, or a message held for a free slot; w9482: not dispatched yet is Queued for the dispatcher', () => {

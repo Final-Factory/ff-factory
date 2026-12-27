@@ -1772,6 +1772,20 @@ test('w11728: a worker agy left silent after its nudges is resumed once with the
   assert.match(get('w1').flag!.text, /last guard refusal: blocked by guard/);
 });
 
+test('w11728: the five-minute pass leaves a worker interrupted, open or crashed after an agy silent end to the full pass', async (t) => {
+  const { dir, request, worker, world, sweep, get } = setup(t);
+  const lastResult = 'stopped: error_during_execution: (agy ended the turn with no final text after 2 nudges; last guard refusal: forbidden)';
+  const since = { s1: { stoppedOnPurpose: true }, s2: {}, s3: { turnOpenSince: ago(0.5) }, s4: { status: 'error' as const } };
+  for (const [i, [sid, extra]] of Object.entries(since).entries()) {
+    lastTurn(dir, sid, ago(1), [{ kind: 'result', text: lastResult }, ...(sid === 's2' ? [{ kind: 'system' as const, text: 'Interrupted.' }] : [])]);
+    request(`w${i + 1}`, { sessionIds: [sid] });
+    worker(sid, { lastResult, lastResultAt: ago(1), lastActivityAt: ago(0.1), ...extra });
+  }
+  await sweep.checkPrs();
+  assert.equal(world.resumed.length, 0);
+  for (const id of ['w1', 'w2', 'w3', 'w4']) assert.deepEqual([get(id).errorHandled, get(id).flag], [undefined, undefined], id);
+});
+
 test('w1870: an error only a person can clear (a permission) is escalated at once; a refused DONE whose worker errored since is not closed on the merge', async (t) => {
   const { dir, request, worker, pr, world, sweep, get } = setup(t);
   request('w1', { sessionIds: ['s1'] });

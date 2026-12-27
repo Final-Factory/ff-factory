@@ -703,7 +703,7 @@ test('w11728: text before a refusal of other words is progress too', async () =>
 });
 
 test('w11728: the same refused call repeated (narrated or not), or new ones with nothing else done, stops after 2 nudges in a row, with the reason', async () => {
-  for (const steps of ['R', 'T', 'F']) {
+  for (const steps of ['R', 'T', 'F', 'TETETETD']) {
     const { res, prompts } = await scripted(steps);
     assert.equal(res.is_error, true, steps);
     assert.equal(res.subtype, 'error_during_execution');
