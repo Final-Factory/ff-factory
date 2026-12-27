@@ -50,6 +50,7 @@ import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
+import { CELL_AGENTS_CALL, cellAgentLines, cellAgentRows } from './cellAgents.ts';
 import { TEST_HISTORY_CALL, cellTestHistoryAnswer, hubTestHistoryQuery, type TestHistoryQuery } from './testHistoryCell.ts';
 import { LOCAL_RUN_BODY_MAX, LOCAL_RUN_CALL, cellLocalRunAnswer, dropOldMoveBackup, moveLocalRuns, noteLocalRunStart, recordLocalRun, sendLocalRun, type LocalRunAsk, type LocalRunsDeps } from './testHistoryLocal.ts';
 import { TestHistory, FFU_REPO, repoNamed, queryTestHistory, recentPrGateTestFailures, recentTestPasses, trunkRunTestFailures, type QueryArgs } from './testHistory.ts';
@@ -1524,6 +1525,18 @@ agents.testHistoryQuery = isPortalOnlyHub(cfg)
       },
     })
   : ownTestHistory;
+// w11695: a cell's journal and its agents' accounts, for the ops worker and a hub owner's orchestrator (Agents.portalLogsFor checks).
+if (cellProxy) {
+  const proxy = cellProxy;
+  agents.projectCells = {
+    list: () => projects.cells().map((c) => ({ id: c.id, remote: c.remote })),
+    agents: async (id) => {
+      const cell = projects.cellOf(id);
+      if (!cell) throw new Error('project: no project cell has that id.');
+      return cellAgentLines(id, await proxy.call(cell, 'POST', '/internal/agent-accounts', {}, true, CELL_AGENTS_CALL));
+    },
+  };
+}
 // w11632: a portal-only hub keeps no local run: Final Factory's workers and history are the cell's (server/testHistoryLocal.ts).
 const localRuns: LocalRunsDeps = { history: testHistory, tags: agents, repo: () => testHistorySettings(cfg).repo };
 if (isPortalOnlyHub(cfg)) {
@@ -5019,6 +5032,21 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           if (!mine) return { status: 200, body: { done: false, text: '', missing: true } };
           return { status: 200, body: routeReplyRead((n) => store.readTranscript(mine.info.id, n), CHAT_TAIL, b, routesGone) };
         },
+        // w11695 (server/cellAgents.ts): the hub's portal_logs source cell_agents. Names, last four characters and marks; no token.
+        agentAccounts: () => ({
+          status: 200,
+          body: {
+            agents: cellAgentRows({
+              sessions: () => store.nonStoppedSessions.values(),
+              keyNow: () => vault.keyNow(),
+              entry: (key) => vault.accountEntry(key),
+              refused: (key) => usage.refusedOf(key),
+              out: (key) => usage.outOf(key),
+              unusable: (key) => agents.tokenUnusable?.(key),
+              agyOut: (name) => agents.agyQuota?.(name),
+            }),
+          },
+        }),
         // w9232: read-only open/recent ask_person cards and timers for a person in this cell, for cross-chat duplicate checks.
         ...(ownsGameCi(cfg) ? { testHistory: (body: unknown) => cellTestHistoryAnswer(ownTestHistory, body), testHistoryRun: { maxBytes: LOCAL_RUN_BODY_MAX, answer: (body: unknown) => cellLocalRunAnswer(localRuns, body) } } : {}),
         personAsks: (body) => {

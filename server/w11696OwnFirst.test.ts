@@ -256,3 +256,9 @@ test('w11696: an own Claude token for some computers or other roles is room only
   env.vault.update('own-claude-1', { machines: ['*'], roles: ['standing'] });
   assert.deepEqual([at('pc'), at()], [NEON, NEON]);
 });
+
+test('w11692: a small start on a pin that is used up waits for Sonnet, not for a Gemini model the pin has no sign-in for', (t) => {
+  const env = setup(t, [OWN_1, SHARED_C, SHARED_G], 'vault:own-claude-1');
+  env.fill('own-claude-1');
+  assert.equal(env.agents.workerForcedModel('lothsahn', true, undefined, 'pc'), 'sonnet');
+});

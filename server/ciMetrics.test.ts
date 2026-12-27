@@ -539,3 +539,22 @@ test('comparePr cuts only at merge time, refreshes stale PRs, and never falls ba
     cleanup();
   }
 });
+
+test('w11699: agent turns per PR: a request shared by its merged PRs, a later PR\'s building and work after a merge apart', async () => {
+  const { history, cleanup } = tmpHistory();
+  try {
+    for (const [pr, request] of [[1, 'w1'], [2, 'w1'], [3, 'w2']] as const) {
+      history.addCiPrs([{ repo: FFU_REPO, pr, title: 't', branch: `b${pr}`, base: 'main', headSha: `h${pr}`, mergeSha: `m${pr}`, request, author: 'a', state: 'merged', createdAt: '2026-12-21T01:00:00Z', mergedAt: '2026-12-21T02:00:00Z', closedAt: '2026-12-21T02:00:00Z', updatedAt: '2026-12-21T02:00:00Z' }]);
+    }
+    await history.idle();
+    const rec = (turns: number, day: Record<string, number>) => ({ turns, total: { in: turns * 100, out: 0, cr: 0, cw: 0, usd: 1 }, phaseDays: { '2026-12-21': day } });
+    const spend = { request: (id: string) => (id === 'w1' ? rec(100, { implement: 2, 'after-push': 3, 'other-pr': 5, otherPushed: 2 }) : rec(10, { implement: 5, 'after-push': 5 })) } as never;
+    const { snapshot: snap } = await deriveWindowSnapshot(history, { repo: FFU_REPO, sinceIso: '2026-12-21T00:00:00Z', untilIso: '2026-12-22T00:00:00Z', spend });
+    const near = (a: number | null | undefined, b: number) => assert.ok(Math.abs(a! - b) < 0.06, `${a} is not ${b}`);
+    near(snap.metrics.agent_ci_turns_per_pr, (50 + 5) / 3);
+    near(snap.metrics.agent_other_turns_per_pr, 30 / 3);
+    near(snap.agent.turnsPerPr, 110 / 3);
+  } finally {
+    cleanup();
+  }
+});
