@@ -67,6 +67,7 @@ export const TEST_HISTORY_ARGS = {
 };
 import { DESCRIPTION_CHARS, LABEL_INPUT_CHARS, MAX_OPTIONS, MEDIA_CHARS, MIN_OPTIONS } from '../shared/ask.ts';
 import { CARD_QUESTION_CHARS, MAX_ASKS } from '../shared/questionCard.ts';
+import { GITHUB_HELPER, githubCredentialEnv } from '../shared/gitCredential.ts';
 import { rangedNumber } from './forgiving.ts';
 import { EXPORT_GROUPS, EXPORT_ROLES, EXPORT_VIEWS } from './spendExport.ts';
 import { fenceSpawner, type WorkerFence } from './workerFence.ts';
@@ -666,28 +667,8 @@ function publicGitEnvFor(spec: LaunchSpec, baseEnv: NodeJS.ProcessEnv): Record<s
   return spec.publicGit ? gitIdentityEnv(spec.publicGit, baseEnv) : {};
 }
 
-/**
- * The git credential helper for a run the token vault gave a GitHub token (docs/vault.md, w512): for https://github.com
- * only, the helpers git would otherwise use are cleared (an empty value resets the list) and one reads GH_TOKEN from the
- * environment when git asks. So git pushes as that token whatever helper the machine has (a keyring, Git Credential
- * Manager), and the token is never written to any config. Command-scope config entries (GIT_CONFIG_*), appended after
- * the ones already in `prior` (the public identity's).
- */
-export const GITHUB_HELPER = '!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f';
-export function githubCredentialEnv(prior: Record<string, string | undefined>): Record<string, string> {
-  const n = Number(prior.GIT_CONFIG_COUNT ?? 0) || 0;
-  // A run with GitHub Apps (w1519, machine/ghApp.ts): its daemon's helper, which answers by repository, so git must send the
-  // repository's path (useHttpPath); it answers GH_TOKEN for every repository no app covers.
-  const app = prior.FF_GH_APP_HELPER;
-  return {
-    [`GIT_CONFIG_KEY_${n}`]: 'credential.https://github.com.helper',
-    [`GIT_CONFIG_VALUE_${n}`]: '',
-    [`GIT_CONFIG_KEY_${n + 1}`]: 'credential.https://github.com.helper',
-    [`GIT_CONFIG_VALUE_${n + 1}`]: app || GITHUB_HELPER,
-    ...(app ? { [`GIT_CONFIG_KEY_${n + 2}`]: 'credential.https://github.com.useHttpPath', [`GIT_CONFIG_VALUE_${n + 2}`]: 'true' } : {}),
-    GIT_CONFIG_COUNT: String(n + (app ? 3 : 2)),
-  };
-}
+// In a file of its own with no imports: the deploy scripts use it before any npm package is there (w11642).
+export { GITHUB_HELPER, githubCredentialEnv };
 
 /**
  * The git credential helper for a Low worker with no vault GitHub token (w5430): the daemon set GH_CONFIG_DIR to the

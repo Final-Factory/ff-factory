@@ -76,7 +76,7 @@ What to have at hand (the installer asks for each, and stores it):
 | the alerts' ntfy URL | FF Factory's outside-watch topic | `/etc/fff-vm/ntfy-url` (0600) |
 | the portal's owner name (config `ownerName`) | | `fff-vm.conf` |
 | Ben's Tailscale auth key (`tskey-auth-...`) | | `/etc/fff-vm/secrets/tailscale-authkey`, deleted once the node has joined |
-| the portal's GitHub token (D7, `github_pat_...`); skipping it needs an explicit yes | | `/etc/fff-vm/secrets/gh-token` |
+| the portal's GitHub token (D7, `github_pat_...`); skipping it needs an explicit yes. A new VM has no vault yet; once the vault has a GitHub token the scripts use that one and keep this as a logged fallback (docs/vault.md 13.10) | | `/etc/fff-vm/secrets/gh-token` |
 | the backups: the sftp target (`fff-backup@beast`) and the age public keys; both may be left empty | | `fff-vm.conf`, `/etc/fff-vm/backup-recipients.txt` |
 
 Secrets are typed without echo, checked for their format (and the Tailscale key for its age: older than a day, it has
