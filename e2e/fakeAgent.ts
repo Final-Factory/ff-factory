@@ -68,6 +68,8 @@ export interface FakeOptions {
   stepMs?: number;
   /** Pause between the 40 pieces of a "#slow" reply, ms (default 100: about 4 s). */
   slowStepMs?: number;
+  /** The full id each alias runs on, read at each start, as Claude Code reports it at init and on each reply (w11694). */
+  versions?: Record<string, string>;
 }
 
 export function fakeQuery(fake: FakeOptions = {}) {
@@ -83,7 +85,8 @@ export function fakeQuery(fake: FakeOptions = {}) {
     // What "#spend" added to the session's spend, on top of the scripted cost.
     let extra = 0;
     // The model that answers, as the SDK puts it on each assistant message (w1358); `#model <id>` in a message switches it.
-    let answering = 'claude-opus-5-5';
+    const resolved = options?.model ? fake.versions?.[options.model] : undefined;
+    let answering = resolved ?? 'claude-opus-5-5';
     const usage = () => ({ input_tokens: 0, cache_read_input_tokens: context, cache_creation_input_tokens: 0, output_tokens: 0 });
 
     const text = (t: string): SDKMessage =>
@@ -141,7 +144,7 @@ export function fakeQuery(fake: FakeOptions = {}) {
     }
 
     async function* stream(): AsyncGenerator<SDKMessage, void> {
-      yield { type: 'system', subtype: 'init', session_id: sessionId, model: options?.model ?? 'fake-model', uuid: 'init' } as never;
+      yield { type: 'system', subtype: 'init', session_id: sessionId, model: resolved ?? options?.model ?? 'fake-model', uuid: 'init' } as never;
       if (typeof prompt === 'string') return;
       for await (const m of prompt) {
         if (abort.signal.aborted) return;

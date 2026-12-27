@@ -970,6 +970,17 @@ export class SandboxPool {
     return this.recs.get(id)?.path;
   }
 
+  /** w11567: whose sandbox `id` is, by its label. */
+  scopeOf(id: string): string | undefined {
+    return this.recs.get(id)?.scope;
+  }
+
+  /** The same for the sandbox a path lies in. */
+  scopeAt(file: string): string | undefined {
+    const at = path.resolve(file);
+    return [...this.recs.values()].find((r) => !path.relative(r.path, at).startsWith('..') && !path.isAbsolute(path.relative(r.path, at)))?.scope;
+  }
+
   paths(): string[] {
     return [...this.recs.values()].map((r) => r.path);
   }

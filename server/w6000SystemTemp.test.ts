@@ -187,6 +187,7 @@ const CENSUS: Record<string, [number, string]> = {
   'server/ffuSlotsTestKit.ts': [2, 'test kit: the test run TMPDIR (w8972)'],
   'server/orchestratorsTestKit.ts': [2, 'test kit: the test run\'s TMPDIR'],
   'server/w11491PlacedTestKit.ts': [2, 'test kit: the test run TMPDIR (w11491)'],
+  'server/test/closedTemp.fixtures.ts': [2, 'test kit: a mkdtemp of the clean-up tests in the test run\'s TMPDIR, removed after them (w11679)'],
   'server/test/machineDeployWin.fixtures.ts': [1, 'test kit: the working directory of the scripts it runs, the test run\'s TMPDIR (w11306)'],
   'server/ownLeftovers.ts': [1, 'a comment'],
   'server/rootFence.ts': [1, 'a comment of the guard\'s path rules'],

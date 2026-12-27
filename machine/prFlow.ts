@@ -25,6 +25,7 @@ import { pinnedClaude } from './baseline.ts';
 import { heldBeforeMerge, daemonClashPortal, type ClashPortal } from './clashGate.ts';
 import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateEvidencePlugin } from './evidenceGate.ts';
 import { isMainModule } from './isMain.ts';
+import { capLines, verdictLines } from '../shared/ciVerdict.ts';
 
 export interface Ran {
   code: number;
@@ -676,6 +677,12 @@ function notOwnPr(d: PrDeps, o: Opts, pr: Pr): string | undefined {
   return `its head branch is ${pr.headRefName}, and this checkout is on ${mine || 'no branch'}`;
 }
 
+/** w11691: what the logs of the newest red runs say failed (shared/ciVerdict.ts), or nothing when they cannot be read. */
+function redLines(d: PrDeps, pr: Pr, v: CiVerdict): string[] {
+  const runs = v.red.flatMap((l) => /, run (\d+)\)$/.exec(l)?.[1] ?? []).slice(0, 3);
+  return capLines(runs.flatMap((id) => verdictLines(d.run('gh', ['run', 'view', id, '-R', repoOf(pr.url), '--log-failed']).out)));
+}
+
 export function merge(d: PrDeps, o: Opts): number {
   const got = prAndCi(d, o);
   if (typeof got === 'number') return got;
@@ -699,7 +706,8 @@ export function merge(d: PrDeps, o: Opts): number {
   const skip = v.state === 'none' ? prSkipsCi(d, pr) : undefined;
   if (skip?.skips) d.write(`ff-pr: ${noCiLine(pr, skip.why)}; merging on the head check\n`);
   else if (v.state !== 'green') {
-    d.write(`ff-pr: not merged: ${pr.url} ${ciLine(v)}${skip ? ` (CI is expected: ${skip.why})` : ''}\n${v.state === 'red' ? 'Read a red run with gh run view <run> --log-failed, fix, and ff-pr push.\n' : `${waitLine(pr, pr.headRefOid)}\n`}`);
+    const said = v.state === 'red' ? redLines(d, pr, v) : [];
+    d.write(`ff-pr: not merged: ${pr.url} ${ciLine(v)}${skip ? ` (CI is expected: ${skip.why})` : ''}\n${v.state === 'red' ? `${said.map((l) => `  ${l}\n`).join('')}Read a red run with gh run view <run> --log-failed, fix, and ff-pr push.\n` : `${waitLine(pr, pr.headRefOid)}\n`}`);
     return v.state === 'red' ? 1 : 3;
   }
   if (!evidencePasses(d, pr)) return 1;

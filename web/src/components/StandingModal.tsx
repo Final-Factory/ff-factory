@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { modelName, pickerModels } from '../../../shared/models';
 import type { AppState, EffortLevel, StandingAgent, StandingToolGroup, StandingTrigger } from '../../../shared/types';
 import { EFFORT_LEVELS, STANDING_TOOL_GROUPS } from '../../../shared/types';
 import { api } from '../api';
@@ -78,7 +79,8 @@ export function StandingAgentModal({ app, agent, onClose }: { app: AppState; age
   };
 
   const def = myDefaultModel(app);
-  const models = app.config.models.includes(def) ? app.config.models : [def, ...app.config.models];
+  const models = pickerModels(app.config.models, def, agent?.model);
+  const autoModels = pickerModels(app.config.models, app.config.defaultModel, aa?.model);
 
   return (
     <Modal
@@ -120,7 +122,7 @@ export function StandingAgentModal({ app, agent, onClose }: { app: AppState; age
             <select className="input" value={model} onChange={(e) => setModel(e.target.value)}>
               {models.map((m) => (
                 <option key={m} value={m}>
-                  {m}
+                  {modelName(m)}
                   {m === def ? ' (default)' : ''}
                 </option>
               ))}
@@ -227,9 +229,9 @@ export function StandingAgentModal({ app, agent, onClose }: { app: AppState; age
                   <label className="field">
                     <span>Suggested model</span>
                     <select className="input" value={autoModel} onChange={(e) => setAutoModel(e.target.value)}>
-                      {models.map((m) => (
+                      {autoModels.map((m) => (
                         <option key={m} value={m}>
-                          {m}
+                          {modelName(m)}
                         </option>
                       ))}
                     </select>

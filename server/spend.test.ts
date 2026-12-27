@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { ContextMeter, nextPhase, toolKind, stripCd, listUsd, priceOf, zeroTok, type ModelTok, type PhaseDay, type TurnUsage } from '../shared/spend.ts';
+import { ContextMeter, branchSteps, nextPhase, PhaseTracker, toolKind, stripCd, listUsd, priceOf, zeroTok, type ModelTok, type PhaseDay, type TurnUsage } from '../shared/spend.ts';
 import { SpendStore, aboutIds, addPhaseDay, attribute, buildReport, costLine, estimateTurn, kindOfWork, namedIdsIn, phaseLine, phaseRow, renderReport, renderRequest, renderSession, servedAt, slimForSpend, type SpendContext } from './spend.ts';
 import { DATA_GUARD_DEFAULTS, dataGuardSettings, footprint, gzipFile, planGuard, runDataGuard, type TranscriptFile } from './dataGuard.ts';
 import { Store } from './store.ts';
@@ -1353,6 +1353,99 @@ test('ContextMeter: a turn\'s dollars split by the phase each call ran in, the p
   assert.equal(new ContextMeter().currentPhase, 'research');
 });
 
+test('w11699: a session that moves on to another pull request leaves after-push, and comes back to it with its branch', () => {
+  const t = new PhaseTracker();
+  const run = (command: string, result?: string, isError = false) => {
+    t.tool('x', 'Bash', { command });
+    if (result !== undefined) t.result('x', result, isError);
+    return [t.phase, t.otherPushed];
+  };
+  assert.deepEqual(run('git checkout -b one origin/main'), ['research', false]);
+  t.tool('e', 'Edit', { file_path: 'a.ts' });
+  assert.deepEqual(run('git add -A && git commit -m x && git push -u origin one'), ['after-push', false]);
+  // its own CI work: files, the trunk and a deleted branch move nothing
+  for (const c of ['git checkout a.ts', 'git checkout -- a.ts', 'git checkout main', 'git push origin --delete old', 'gh pr view 5', 'git fetch && git merge origin/main && ff-pr push']) assert.deepEqual(run(c), ['after-push', false], c);
+  // the next pull request: building it, then its own after-push work
+  assert.deepEqual(run('git fetch -q && git switch -c two origin/main'), ['other-pr', false]);
+  t.tool('e', 'Edit', { file_path: 'b.ts' });
+  assert.deepEqual(run('ff-pr push --base main --title t'), ['other-pr', true]);
+  // back to the first for a red check, and to the second again
+  assert.deepEqual(run('git checkout one'), ['after-push', false]);
+  assert.deepEqual(run('git checkout two'), ['other-pr', true]);
+  assert.deepEqual(run('git checkout one'), ['after-push', false]);
+  // merged: over for good
+  assert.deepEqual(run('ff-pr merge', 'ff-pr: https://x/pull/1 merged at head abc'), ['other-pr', false]);
+  assert.deepEqual(run('git checkout two'), ['other-pr', true]);
+  assert.deepEqual(run('gh pr merge 2 --merge', ''), ['other-pr', false]);
+  assert.deepEqual(run('git checkout one'), ['other-pr', false]);
+});
+
+test('w11699: only a merge that went through ends after-push', () => {
+  const after = (command: string, result: string, isError = false) => {
+    const t = new PhaseTracker({ phase: 'after-push', branch: 'one', home: 'one' });
+    t.tool('m', 'Bash', { command });
+    assert.equal(t.phase, 'after-push', 'not before its result');
+    t.result('m', result, isError);
+    return t.phase;
+  };
+  assert.equal(after('ff-pr merge | tail -4', 'ff-pr: not merged: https://x/pull/1 checks running'), 'after-push');
+  assert.equal(after('ff-pr merge', 'ff-pr: gh pr merge refused:\nGraphQL: conflict'), 'after-push');
+  assert.equal(after('ff-pr merge', 'ff-pr: https://x/pull/1 merge asked (state OPEN) at head abc'), 'after-push');
+  assert.equal(after('gh pr merge 1 --merge', 'Pull request is not mergeable'), 'after-push');
+  assert.equal(after('gh pr merge 1 --merge', '', true), 'after-push');
+  assert.equal(after('gh pr merge 1 --auto', ''), 'after-push');
+  assert.equal(after('gh pr merge 1 --merge', ''), 'other-pr');
+});
+
+test('w11699: the branch a command goes to or pushes', () => {
+  const s = branchSteps;
+  assert.deepEqual(s('eval "$(ffu-slot take --branch w1-x)"'), [{ do: 'switch', name: 'w1-x', sure: true }]);
+  assert.deepEqual(s('git -C repo checkout -B w1-x origin/w1-x'), [{ do: 'switch', name: 'w1-x', sure: true }]);
+  assert.deepEqual(s('git worktree add ../y -b y origin/main'), [{ do: 'switch', name: 'y', sure: true, create: true }]);
+  assert.deepEqual(s('git branch y; git symbolic-ref HEAD refs/heads/y'), [{ do: 'switch', name: 'y', sure: true, create: true }]);
+  assert.deepEqual(s('git push -u origin HEAD:refs/heads/z 2>&1 | tail -2'), [{ do: 'push', name: 'z' }]);
+  assert.deepEqual(s('git push -q origin HEAD'), [{ do: 'push' }]);
+  assert.deepEqual(s('gh pr create --head me:z --title t'), [{ do: 'push', name: 'z' }]);
+  assert.deepEqual(s('git push origin --delete z'), []);
+  assert.deepEqual(s('git push origin :z'), []);
+  // the first push named no branch: a new one is other work, one picked up again is taken for the first
+  const t = new PhaseTracker();
+  t.tool('p', 'Bash', { command: 'git push' });
+  t.tool('p', 'mcp__machine__switch_branch', { branch: 'w1-x' });
+  assert.equal(t.phase, 'after-push');
+  t.tool('p', 'Bash', { command: 'git checkout -b next' });
+  assert.equal(t.phase, 'other-pr');
+});
+
+test('w11699: the meter charges another pull request\'s calls apart, and keeps the branches across processes', () => {
+  let m = new ContextMeter();
+  let n = 0;
+  const step = (command: string, result = '') => {
+    m.call({ id: `c${++n}`, in: 0, out: 100, cr: 50_000, cw: 1000 });
+    m.addToolUse(`t${n}`, 'Bash', { command }, 10);
+    m.addToolResult(`t${n}`, 100, 0, { text: result });
+  };
+  step('git checkout -b one && git push -u origin one');
+  step('gh run list');
+  step('git checkout -b two origin/main');
+  const first = m.drain()!;
+  assert.ok(first.phases!['after-push']! > 0);
+  assert.equal(first.phases!['other-pr'], undefined, 'the call that leaves is still the first pull request\'s');
+  const again = new ContextMeter();
+  assert.equal(again.resume(JSON.parse(JSON.stringify(m.snapshot()))), true);
+  m = again;
+  step('git push -u origin two');
+  step('gh run list');
+  step('git checkout one');
+  step('ff-pr merge', 'ff-pr: https://x/pull/1 merged at head abc');
+  step('ls');
+  const t = m.drain()!;
+  assert.ok(t.phases!['after-push']! > 0 && t.phases!['other-pr']! > t.otherPushed! && t.otherPushed! > 0, JSON.stringify(t));
+  const d = addPhaseDay({}, '2026-12-27', t);
+  assert.equal(d['2026-12-27'].otherPushed, t.otherPushed);
+  assert.equal(phaseRow([d], '2026-12-27', '2026-12-27')!.usd['other-pr'], t.phases!['other-pr']);
+});
+
 test('phaseRow: the window\'s days only, pushes per session with median and p90', () => {
   let a: Record<string, PhaseDay> = {};
   a = addPhaseDay(a, '2026-10-07', { phases: { research: 1 }, pushes: 0 });
@@ -1360,14 +1453,14 @@ test('phaseRow: the window\'s days only, pushes per session with median and p90'
   a = addPhaseDay(a, '2026-10-08', { phases: { 'after-push': 4 }, pushes: 2 });
   const b = addPhaseDay({}, '2026-10-08', { phases: { implement: 2 }, pushes: 0 });
   const r = phaseRow([a, b, undefined], '2026-10-08', '2026-10-08')!;
-  assert.deepEqual(r.usd, { research: 1, implement: 4, 'after-push': 4 });
+  assert.deepEqual(r.usd, { research: 1, implement: 4, 'after-push': 4, 'other-pr': 0 });
   assert.equal(r.sessions, 2);
   assert.equal(r.pushes, 3);
   assert.equal(r.pushesMedian, 3);
   assert.equal(r.pushesP90, 3);
   assert.equal(phaseRow([a], '2026-10-09', '2026-10-10'), undefined);
   assert.deepEqual(addPhaseDay(a, '2026-10-08', { phases: { 'after-push': 4 }, pushes: 2 }, -1)['2026-10-08'], { research: 1, implement: 2, 'after-push': 0, pushes: 1 });
-  assert.match(phaseLine(r), /research before the first edit \$1\.00 \(11%\), implementing \$4\.00 \(44%\), after the first push \$4\.00 \(44%\); 2 session\(s\), 3 push\(es\) \(a session: median 3, p90 3\)/);
+  assert.match(phaseLine(r), /research before the first edit \$1\.00 \(11%\), implementing \$4\.00 \(44%\), after the first push \$4\.00 \(44%\), after its merge or on another PR \$0\.00 \(0%\); 2 session\(s\), 3 push\(es\) \(a session: median 3, p90 3\)/);
 });
 
 test('w2018: a worker\'s phases add up per session and request and show in the report; an orchestrator\'s do not count', () => {
@@ -1385,7 +1478,7 @@ test('w2018: a worker\'s phases add up per session and request and show in the r
   assert.equal(rep.phases!.requests[0].id, 'w1');
   const text = renderReport(rep);
   assert.match(text, /By phase \(w2018/);
-  assert.match(text, /- all workers: research before the first edit \$0\.50 \(25%\), implementing \$0\.50 \(25%\), after the first push \$1\.00 \(50%\); 1 session\(s\), 2 push\(es\)/);
+  assert.match(text, /- all workers: research before the first edit \$0\.50 \(25%\), implementing \$0\.50 \(25%\), after the first push \$1\.00 \(50%\), after its merge or on another PR \$0\.00 \(0%\); 1 session\(s\), 2 push\(es\)/);
   assert.match(renderRequest(w.spend, 'w1', (sid) => sid, 7), /By phase \(w2018\): .*2 push\(es\)/);
   assert.match(renderSession(w.spend, 's1', (sid) => sid), /By phase \(w2018\)/);
   assert.match(renderReport(buildReport(world([], []).spend, T0)), /No phase readings yet in this window/);

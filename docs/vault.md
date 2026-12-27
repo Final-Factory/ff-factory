@@ -185,7 +185,7 @@ user id) and who may use it: `share: owner` or `share: anyone` (everyone's work)
 the portal is `anyone` unless its adder says otherwise (w10804); any other kind, and one added with `fffctl`, is `owner`.
 An `owner` entry serves work its owner asked for; a `claude` or `github` one also serves the work of a person whose pool
 setting names that owner (w1717, section 4: lothsahn's work runs on ben's pool this way), so naming a pool is not a second
-permission its owner gives. In a project's cell, an entry the hub lent there serves every member (w10805, section 17). A pool setting of `vault:<name>` reaches an `owner` entry only for its own owner. One exception
+permission its owner gives. In a project's cell, an entry the hub lent there serves every member on the portal pool (w10805, section 17); under `own-first` an `owner` one still serves only its owner (w11685). A pool setting of `vault:<name>` reaches an `owner` entry only for its own owner. One exception
 is the portal's own setting: `orchestrator.agySignIn` (section 16) puts every coordinator on the one Google sign-in it names.
 
 **Who changes an entry's sharing (w10948).** Only the entry's owner or the admin changes its owner, `share`, roles or machines,
@@ -328,8 +328,8 @@ there should also be an "Auto" option that will pick the best model. That should
 should use Neon", and "The model setting should be per user, as it is today for the pool selection".
 - **The settings.** Two per person, beside the pool setting: `AppSettings.model` and `AppSettings.geminiModel`
   (`data/state.json`, by user id; `server/modelPrefs.ts`). No key is **Auto**, the default, so nobody's work changed on
-  deploy. Each person sets their own in **Settings**, **Claude pool**, under "Bill my work to": **Default model** (Auto, Fable
-  `claude-fable-5-2`, Opus `claude-opus-5-5`, Sonnet `claude-sonnet-5-5`) and **Default Gemini model** (Auto, Neon
+  deploy. Each person sets their own in **Settings**, **Claude pool**, under "Bill my work to": **Default model** (Auto, Fable,
+  Opus, Sonnet: the aliases, always the latest version of each, w11694) and **Default Gemini model** (Auto, Neon
   `gemini-4-neon`, Neon extra-high `gemini-4-neon-xhigh`, Helium `gemini-helium`, Helium extra-high `gemini-helium-xhigh`), through `POST /api/settings` `{ model: "sonnet" }` /
   `{ geminiModel: "neon" }` (`"auto"` or `null` clears it). Their orchestrator does it with `set_default_model` (`model`,
   `gemini_model`), only on their own words; an owner's may name another login with `person`. The server refuses, nothing
@@ -437,7 +437,7 @@ my default pool for another operator (ben) and then all my billing goes there, o
   | Value | Label | Whose accounts |
   |---|---|---|
   | `pool` (no key stored, the default) | Portal pool (shared accounts) | every account that serves the person: their own and the shared ones |
-  | `own-first` | Use my own accounts first | their own while one has room, then the shared ones |
+  | `own-first` | Use my own accounts first | their own while one has room, then those shared with anyone; never another person's `owner` one, lent by the hub or not (w11685) |
   | another login | <Name>'s pool | that person's accounts, with their limits |
   | `vault:<account>` | Pin: <account> | that account only |
 
@@ -467,6 +467,15 @@ my default pool for another operator (ben) and then all my billing goes there, o
   (`mergeHubPrefs`, `server/accountBroker.ts`), so a cell's own setting outlives resends, restarts and updates until the hub's
   value for that person next changes. On the first push the hub's value wins where it has one. Each overwritten value is in
   the cell's log (`w10805: preferences from the hub: cassidy's pool: ben -> scott`).
+- **A change from the hub acts at once, as a save on the cell does (w11685).** Before, the cell only stored it: an idle
+  orchestrator stayed on its old account until the 30-second check or its next message, and Blocked requests were not
+  released for the person. Now `Agents.takeHubPrefs` runs the same steps as `Agents.setPool` (`poolSettingMoved`). The cell
+  also answers which pool settings it keeps at another value, and the hub's log says so once per change (`cell
+  final-factory: its own pool setting stays for lothsahn: own-first here, vault:vault-lothsahn-1 on the main portal`), so a
+  setting that does not reach a project can be seen.
+- **Under `own-first`, back to an own account (w11685).** A worker or a person's orchestrator that went to a shared account while
+  its person's own had no room goes back at its next message once one has (`Vault.ownFirstPick`, the pick a start would
+  make). Before, it stayed on the shared one until its process ended.
 - **No setting, no account of their own (w10805).** A member invited to a project works from every account lent
   to that project, `owner` ones included, and every one shared with anyone, with no `set_pool` step (`servesPerson`). The checks that restart a session on another pool
   ask whether its account may serve the person (`Vault.claudeServes`, the rule that picks a run's account), not whether they
@@ -651,7 +660,7 @@ so every new job of Ben's would have gone to it and failed the same way. Such a 
   restart keeps it). Its pool state is `exhausted` with `refused` set, so every role's pick skips it (workers, the
   orchestrators' use-it-up, the ops worker, the dispatcher) and every agent on it moves at its next turn, whatever its meters
   read. It has no reset: it stays until an owner clears it (`clear_token_mark`, which lists it, or the **Refresh usage**
-  button) or the token is rotated (a new value is a new key) or removed. A token Claude still refuses is marked again at its
+  button), a re-check is answered (below), or the token is rotated (a new value is a new key) or removed. A token Claude still refuses is marked again at its
   next refusal.
 - **The turn runs again on the next token of the pool.** The agent is resumed like one a limit stopped: its process stops on
   the refused token, and a `[token refused]` message asks it to do what the message before asked, on the pool's pick, in the
@@ -661,6 +670,20 @@ so every new job of Ben's would have gone to it and failed the same way. Such a 
   list, `fffctl vault list` and system_status's pool lines, and system_status has a `Token refused (w8924): <name> …<last4>:
   Claude refuses it since ...` line with who is still on it. The vault page (in Portal settings (Settings at the end of the project tab bar) → Token vault) shows each Claude
   token's pool label and line under it, the refusal in red.
+- **Asked again every 6 hours (w11685).** `UsageTracker.recheckRefusals` sends one one-token request per refused token, so a renewed
+  plan serves again with nobody clearing the mark. An answer ends the mark, and so does a plan limit (a 429 that names the
+  limit and its reset; the token is then out until that reset). A 401, a 403, a bare 429 or no connection keeps it. A project's cell leaves the hub's tokens to the hub, whose answer comes with the account state.
+- **An ended plan counts, and a chat never stays on it (w11685).** On 2026-12-27 lothsahn's orchestrator in the Final Factory
+  project ran on Ben's ended account from 11:44Z to 11:58Z, each turn ending on "Claude Code can't use your Claude
+  subscription, usually because your plan has ended or a payment is past due" (`oauth_org_not_allowed`), wording
+  `authRefused` did not know, so nothing was marked. It is known now. An orchestrator or the dispatcher on a refused account
+  restarts before its next message even when no other account has room: no pick gives a refused one, and a dispatcher pinned
+  to one (`claudeAccounts.dispatcher`) waits too. The messages wait, the refused turn's own message among them, and
+  the chat names the account, its owner and Claude's words. No agent moves to an account outside its person's pool setting.
+- **A setting that leaves no account waits; it never borrows (w11685).** An orchestrator whose person's setting offers no
+  usable account keeps its messages, says so in the chat and runs them when one is usable. The dispatcher follows the
+  setting of the person whose accounts pay for it, on Claude and Google, and a standing agent's re-run after a refusal is
+  billed to the person who asked for that run.
 - **Its owner is told once.** The token's owner's orchestrator (the vault entry's `owner`; only one that exists) gets one
   `[token refused]` message per mark, naming the token by vault name and last four only, what refused it and what clears it.
 
@@ -2347,7 +2370,7 @@ means `claude`, so an older hub's push reads as before), the cell checks the bun
 `AGY_BUNDLE_MAX`, where a Claude token keeps its 4096 limit) and keeps it as an `antigravity` entry with `fromHub`, and the
 cell's agy runs (`Vault.agyFor`, config `agentProvider`) take it like one signed in there. So Ben signs in to Google once, on
 the hub, and the project cells (Wingman) run on it. Like a Claude entry it serves every member of the
-project it is lent to (w10805); before, an `owner` sign-in served only its owner's sessions there. A cell on code older than w8912 refuses a push
+project it is lent to who is on the portal pool (w10805, w11685); before, an `owner` sign-in served only its owner's sessions there. A cell on code older than w8912 refuses a push
 carrying one (a bundle is over its 4096 limit) and keeps what it had until it updates.
 
 **What goes where** (`server/claudeLending.ts`, `Vault.lendable`, `Vault.syncFromHub`):

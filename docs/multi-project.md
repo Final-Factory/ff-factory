@@ -1019,6 +1019,19 @@ the page used to show a login form for it, a second sign-in that could not work.
     start a second daemon, so no update, install or put-back goes to such code while the mark is there (`machine/handoverCode.ts`).
     A failed update then keeps the new code, waits for its daemon and says `NOT put back: ...` with the reason. The same check now
     also stops a put-back to code from before #2827 once a project holds the game sandboxes.
+  - **What a portal may ask** (w11567, `machine/door.ts`). Every message type is in one of five classes: `computer` (acts on the
+    whole computer: the main portal's), `game` (the main portal's and a full project's), `owned` (names a worker, a sandbox, a file
+    or a call: its project's portal's, by the labels above), `project` (the sender's own facts and settings) and `harmless`. A
+    new type does not compile until it is classed. `FF_LINK_DOOR` (daemon.json `env`) is `warn` when unset: nothing is refused, and
+    a line `door: ...` says once what would be. `computer` refuses all but the owned things, `on` those too, `off` looks at
+    nothing. A sender that waits for an answer gets one. While each daemon has one portal, only a thing labelled as another
+    project's can be refused; a project's own daemon logs which types it still gets that the main daemon would refuse, and those
+    need another way before a project moves inside. What a light child refuses (`lightChildRefusal`) stays refused in every mode.
+  - **What each portal said** (w11567, `machine/portalFacts.ts`): its lists of workers, check-ins, owners and closed workers, its
+    limits and pool settings, what is not sent to it yet and the tool calls that wait for it are one record per project. A
+    question for the whole computer reads all of them and fails closed: not welcomed until every portal said so, owners not known
+    until every portal sent them, no worker a stranger or removed while any portal lists it. A daemon has one portal today and
+    refuses a second; a step that has not been told which portal it means throws with several.
   - **A child that hangs as it starts** (w11614) leaves in its log: `connecting to <url>`; `start: the main loop turns` at once,
     after 10 s and after 60 s, written past the log thread; and the freeze watch thread's own `its thread runs` and, a minute
     on, when the main loop last beat. The missing lines name the part that hung. The parent's "said no hello" report quotes

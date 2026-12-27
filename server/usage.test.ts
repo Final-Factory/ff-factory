@@ -18,6 +18,7 @@ import {
   USAGE_URL,
   UsageFetchError,
   UsageTracker,
+  REFUSAL_RECHECK_MS,
   type UsageEntry,
   credentialsFile,
   describeReset,
@@ -954,4 +955,59 @@ test('w9097: the orchestrator reads the Antigravity sign-ins after the Claude ac
   assert.match(lines[2], /^- agy-scott \[agents on it: no agent right now\]: Antigravity plan usage unknown: the check failed, as of .*; last check failed: agy usage: Error: Please sign in$/);
   assert.equal(lines[3], '- agy-new [agents on it: no agent right now]: Antigravity plan usage unknown: not checked yet');
   assert.deepEqual(agyPlanLines([], sessions, now), []);
+});
+
+test('w11685: a refused token is asked again every few hours; served or only limited ends its mark, refused or unreachable keeps it', async () => {
+  const dir = tmpDir('usage-refused-');
+  const asked: string[] = [];
+  let answer: () => Promise<{ ok: boolean }> = async () => {
+    throw new UsageFetchError('the probe got HTTP 403', undefined, 403);
+  };
+  const make = () => {
+    const x = new UsageTracker({ dataDir: dir } as never, () => undefined, {
+      probeToken: async (tok) => {
+        asked.push(tok);
+        return (await answer()) as never;
+      },
+      log: () => undefined,
+    });
+    x.personTokens = () => [{ token: REFUSED, label: 'own-1' }];
+    return x;
+  };
+  const REFUSED = `sk-ant-oat01-${'r'.repeat(44)}`;
+  const key = tokenKey(REFUSED);
+  const t = make();
+  const at = Date.now();
+  t.markRefused(key, { at, why: 'your plan has ended' }, 'own-1');
+  await t.recheckRefusals(at + REFUSAL_RECHECK_MS - 1);
+  assert.equal(asked.length, 0, 'not due yet');
+  await t.recheckRefusals(at + REFUSAL_RECHECK_MS);
+  assert.deepEqual(asked, [REFUSED]);
+  assert.ok(t.refusedOf(key), 'still refused');
+  await t.recheckRefusals(at + REFUSAL_RECHECK_MS + 1);
+  assert.equal(asked.length, 1, 'not again before the next interval');
+  t.stop();
+  // Across a restart the mark and its last check hold.
+  const again = make();
+  await again.recheckRefusals(at + 2 * REFUSAL_RECHECK_MS - 1);
+  assert.equal(asked.length, 1);
+  answer = async () => {
+    throw new UsageFetchError('the API could not be reached');
+  };
+  await again.recheckRefusals(at + 2 * REFUSAL_RECHECK_MS);
+  assert.ok(again.refusedOf(key), 'unreachable says nothing about the account');
+  // A bare 429 names no plan limit: the API was only busy.
+  answer = async () => ({ ok: false });
+  await again.recheckRefusals(at + 3 * REFUSAL_RECHECK_MS);
+  assert.ok(again.refusedOf(key), 'a bare 429 says nothing about the account');
+  // In a project, an account the main portal keeps is asked there.
+  again.skipPollKey = (k) => k === key;
+  await again.recheckRefusals(at + 4 * REFUSAL_RECHECK_MS);
+  assert.equal(asked.length, 3);
+  again.skipPollKey = undefined;
+  answer = async () => ({ ok: false, field: 'weekly', resetAt: at + 5 * REFUSAL_RECHECK_MS } as never);
+  await again.recheckRefusals(at + 4 * REFUSAL_RECHECK_MS);
+  assert.equal(again.refusedOf(key), undefined, 'a plan limit is an answer: the plan works');
+  assert.equal(again.outOf(key, at + 4 * REFUSAL_RECHECK_MS)?.field, 'weekly', 'and the limit it named holds instead');
+  again.stop();
 });

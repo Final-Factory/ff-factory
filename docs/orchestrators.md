@@ -127,7 +127,7 @@ loses its words or w-number: move a rarely needed rule into a topic, or defer a 
 
 lothsahn, w1158: "2) Do it, use sonnet" (a cheaper model for routine coordinator turns), and "5) Do not do this" to
 Sonnet for workers. A coordinator's turn that no person's own message started runs on `orchestrator.routineModel`
-(default `claude-sonnet-5-5`); a turn a person's own words started runs on `orchestrator.model` (Opus). Workers,
+(default `sonnet`, the latest Sonnet); a turn a person's own words started runs on `orchestrator.model` (Opus). Workers,
 standing agents and the ops worker are never switched (`server/turnModel.ts` returns nothing for them).
 
 With `orchestrator.gemini` set (w8996), every coordinator runs on that Gemini model through the Antigravity CLI and this
@@ -186,6 +186,10 @@ next message on, with no restart; `orchestrator.routineAfterMinutes` (0-1440) ch
 
 ### Which model a worker starts on (w2010)
 
+A session keeps the name it was asked for (`opus`) in `SessionInfo.model`, never the full id its process reports, so
+each start and resume runs the latest version Claude Code knows (w11694, `keptModel` in `server/workerModel.ts`). The
+version that answers is `activeModel`. An id a person named (`claude-opus-5-5`) is kept as asked.
+
 lothsahn, 2026-10-24: "workers should be opus medium thinking", then "if the dispatcher is confident the task is
 small, it can start a sonnet worker directly". A worker starts on its person's own default model when they set one
 (Settings, read live at the start, w8628/w8744), else on Auto: config `defaultModel` is `"auto"`, which starts it on Opus
@@ -204,6 +208,11 @@ job's `Model:` line stay suggestions under the same test. Tests: `server/workerM
 **A person's Workers and Small tasks lists (w9100).** A worker started for a person starts on their Workers list's pick, a
 `start_agent` whose `model_reason` starts "small:" on their Small tasks list's, and a running worker follows a change within
 its engine only (docs/vault.md section 4, "Model lists"). The w8628 setting below migrated into those lists.
+A small start names no model (w11692): the list picks, on Auto Sonnet (`autoSmallModel`; it fell to Opus before), and the
+log line keeps the reason (`on sonnet (small: one doc file; lothsahn's Small tasks list)`), so small starts can be counted.
+When nothing in the list can run, the start waits for its first entry, except a Gemini entry whose pool has no Antigravity
+sign-in at all: then for the list's Claude entry. The dispatcher decides small or not at every start: its "Model" rule
+and every `[work request]` notice say so.
 
 **A person's Default model (w8628).** When the person a worker is started for picked a Default model (Settings, "Claude pool";
 docs/vault.md section 4, "Default model"), every worker started for them runs on it: a `start_agent` that names no model,
@@ -789,7 +798,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      orchestrator turn `noBuildWork` (no build or test work), `noLoadTests` (no load, stress, soak or CPU-saturation test)
      or `noGpuWork` (no Unity editor, game player, player build, window, capture or timed run; CPU builds, tests and FFU
      work still go) `on` or `off` for a computer with a `why` (quote the person's words when a person asked), or back to its
-     `default` (LothLaptop: noLoadTests and noGpuWork; BEAST: noLoadTests). It persists across portal restarts, is logged with
+     `default` (LothLaptop: noLoadTests and noGpuWork, both set off since 2026-12-19, w9857: dedicated GPU only; BEAST: noLoadTests). It persists across portal restarts, is logged with
      who and why, steers only new work and never ends a running worker; `list_machines` shows them for every computer,
      and `machine_settings` with only `machine` reads them back ([machines.md](machines.md), "A computer's work settings").
      **`noNewHeavyWork`** (w11267) keeps new heavy work (FFU or Unity builds, editors, play, timings) off a computer while light
@@ -847,7 +856,8 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      your branch only when it conflicts ...", w7947), the start_agent reply names the files and with whom, its log gets "ffu files shared
      with work in flight (w5197), started anyway: ...", and each other open request it shares files with has its worker told
      once (`Agents.tellFfuShared` through `tellPrConflict`, mark "ffu files shared with wNNN (w5197)"; a request whose worker
-     is stopped keeps the line in its log for its next turn). Nothing gates, queues or blocks on it, and override_duplicate
+     is stopped keeps the line in its log for its next turn; one asleep on wake_me or blocked_on gets it with its next real
+     wake, w11698, "Notices held for a sleeping worker"). Nothing gates, queues or blocks on it, and override_duplicate
      is not needed for it. A GitHub read that fails starts the row with no note (logged).
    - **Room that freed a moment ago is not yet WRONG** (w1944): the 21 flags came within seconds of the releases, before the
      ping (30 s quiet spell) had reached the dispatcher, which had started three by 22:15. `Agents.roomFacts` keeps since when
@@ -2019,6 +2029,26 @@ settings and Actions helpers), and `Orchestrators.ciHold`, `startMassMerge`, `ci
 server/orchestrators.ts. The hold model (`CiHold.kind`: `prs`, `trunk-red` or `mass-merge`, kept on a request or in
 the portal's settings, one record per hold, per repo) is what w9702 (the shared CI priority queue) builds on. Tests:
 server/w9701TrunkHold.test.ts and server/w9701TrunkWatch.test.ts.
+
+### What a red run wakes its worker for (w11691)
+
+A pull request's worker is woken by a red run only when it has something to do. `BlockerWatch.readReds` reads the failed
+jobs' logs once (`server/redRun.ts`) and puts their verdict lines in the wake ("Its log says: ..."): the `##[error]` lines,
+compiler errors and `test ... FAILED`, at most 8 (`shared/ciVerdict.ts`). `ff-pr merge` prints the same on red. A log that
+cannot be read delays no wake.
+
+Nobody is woken when ffu's gate says that every failure is not the pull request's (`notThisPrs`; a job whose failures are
+all main's own passes the gate, so if it is red, something else failed, and that wakes the worker) and an open request already
+fixes each of those tests (`openFixes`: the `test:<test>` key, or the test's name in its title, or in its brief under a title
+about a failure in the test's module). The wait then holds on that fix (`waitsFix`), and once the fix merges the CI queue merges today's trunk in and
+starts one run; only a green run merges. **A failure nobody is fixing is never run again by FF Factory:** it wakes the worker,
+since a flaky test is fixed at its cause (Ben). The worker is also woken when the fix closes unmerged, stalls or takes 24
+hours (`FIX_WAIT_MAX_MS`), when the same test fails again after its fix, and on a conflict. FinalFactory's and ff-factory's
+gates give no such verdict, so their red runs always wake the worker.
+
+The queue never merges the trunk into a branch whose worker is in a turn, or whose sandbox holds commits not pushed
+(`branchInUse`): the wait keeps its place without taking another's turn, and wakes the worker after an hour
+(`IN_USE_WAKE_MS`). A merge on green whose freshness check would merge the trunk in waits the same way. A light folder reports no git state, so there only the turn is known. Tests: server/w11691RedRun.test.ts.
 
 ### The CI priority queue (w9702)
 
@@ -3338,6 +3368,38 @@ project and portal orchestrators, and every project cell on the multi-project po
     count) is persisted on `SessionInfo.displayDigest` (surviving portal restarts) and injected into the orchestrator's prompt at
     its next real turn under `[digest of routine updates shown in chat since your last turn]`, then cleared. The person's own
     transcript bubble stays clean.
+
+### Notices held for a sleeping worker (w11698)
+
+A notice a sleeping worker can do nothing about yet starts no turn: it waits for the worker's next real wake and rides above
+that message, several in one block (`shared/heldNotices.ts`, `SessionManager.holdNotice`, `Orchestrators.sleeps`). A worker
+sleeps when it is between turns, waits on no person, and something recorded will wake it: a `wake_me` still ahead, or a
+`blocked_on` of a request it serves whose clearing resumes it. Any other worker is told at once, as before. The caller opts in
+per notice (`canWait: true`), so a notice nobody has judged wakes the worker.
+
+| Notice | For a sleeping worker |
+| --- | --- |
+| Shared ffu files with a request that just started (w5197) | Can wait: held |
+| "FF Factory's code was updated" (`[updated]`) | Can wait: never started a turn, it only rides above another message |
+| A pull request's merge conflict | Needs action: wakes |
+| A person's message or note, a hold, a stop, a pause | Needs action: wakes |
+| A gate that cleared, red or green CI, `wake_me` | Its real wake |
+| DONE not accepted, a status or report ask, own-work and pair nudges | Needs action: wakes |
+| Bench ticket nudge, revoke or warning; a pair leg's message | Needs action: wakes |
+| Post-merge revert, master batch, clean-up and firewall results | Needs action, or it asked for it: wakes |
+
+What happens to held notices (`SessionInfo.heldNotices`):
+
+- **Portal restart**: kept, they are saved with the session.
+- **Refused or failed delivery**: held again, and they go with the next message that gets through.
+- **Request closed**: they stay on the session and go with any later message it gets.
+- **Session replaced** (fresh start, move, takeover): they move to the new session, above its first message. If that start
+  fails they go back to the old one.
+- **Session gone with no replacement, or its wait taken back**: nothing wakes for them alone. The full text is in the
+  request's log and in the worker's transcript from the moment it is held.
+
+The portal log has one line per step, to count them: `held notices (w11698): 1 held for <session>`, `N delivered to <session>`
+and `N about wNNN moved from <session> to <session>`.
 
 ## Evidence and labels
 

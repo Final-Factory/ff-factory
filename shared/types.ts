@@ -1,6 +1,7 @@
 // The wire contract between the server and the web UI. Both sides import this file; keep it
 // free of runtime code other than constants so the browser bundle and Node's type stripping
 // can both load it.
+import type { HeldNotice } from './heldNotices.ts';
 import type { TurnUsage } from './spend.ts';
 import type { GithubPermissionId } from './githubRequirements.ts';
 import type { SteamClient } from './steam.ts';
@@ -303,6 +304,8 @@ export interface SessionInfo {
   pendingPermissions: PendingPermission[];
   /** Last assistant text of the most recent finished turn, trimmed; for cards and summaries. */
   lastResult?: string;
+  /** Whether that turn ended well; false on an error result (w11685: a refusal by Claude is one, a report quoting it is not). */
+  lastResultOk?: boolean;
   /** When that turn ended (w1504): a person-wait its report names is settled by a note or a merge after it. Absent on sessions older than this field and not backfilled (Store.backfillResultTimes). */
   lastResultAt?: string;
   /**
@@ -348,6 +351,11 @@ export interface SessionInfo {
     /** w11674: the hub signed only when they were written, not that it was the turn that routed them: no hold rests on them. */
     earlier?: boolean;
   }[];
+  /**
+   * w11698: notices this sleeping worker can do nothing about yet, oldest first (SessionManager.holdNotice). They go above the
+   * next message that wakes it, in one block, and are then cleared. Saved with the session, so a portal restart keeps them.
+   */
+  heldNotices?: HeldNotice[];
   /** w9224: how many older displayDigest lines were dropped after hitting MAX_DISPLAY_DIGEST. */
   displayDigestOmitted?: number;
   /**
@@ -2606,8 +2614,8 @@ export interface PlanUsage {
   reading?: { kind: 'persisted' | 'stale'; asOf: string; ageMs: number; why: string };
   /**
    * w8924: Claude refused the token itself (an auth or entitlement refusal: organization disabled, subscription revoked, an
-   * invalid or revoked token), as UsageTracker.markRefused recorded it: unusable for every job until a person clears the mark
-   * (clear_token_mark, the Refresh usage button) or the token is rotated. Never stored with the reading; added when read.
+   * invalid or revoked token), as UsageTracker.markRefused recorded it: unusable for every job until a re-check is
+   * served (w11685), a person clears the mark (clear_token_mark, the Refresh usage button) or the token is rotated. Never stored with the reading; added when read.
    */
   refused?: { at: string; why: string };
 }
@@ -2720,6 +2728,8 @@ export interface AppSettings {
    * Auto. Replaces `model` and `geminiModel`, migrated into it once at load (migrateModelSettings) and not read after.
    */
   modelLists?: Record<string, { chat?: ModelTiers; worker?: ModelTiers; small?: ModelTiers }>;
+  /** w11694: the saved sessions' versioned model ids were turned back into aliases (server/workerModel.ts unversionSessions). */
+  sessionModelsUnversioned?: boolean;
   /** w9100: the dispatcher's model list, for the whole portal (owners set it); absent: Auto. */
   dispatcherModels?: ModelTiers;
   /**
@@ -3859,6 +3869,14 @@ export interface WorkBlocker {
    */
   heldUntil?: string;
   /**
+   * ci (w11691): its run at `head` is red only on `tests` that are not this pull request's, and the requests `fixes` are open
+   * for them: its worker sleeps, and FF Factory runs it again on today's trunk once each merged a pull request it had not yet
+   * merged (`merged`: those it had) when this was set (`at`). server/redRun.ts.
+   */
+  waitsFix?: { at: string; head: string; tests: string[]; fixes: { id: string; merged: number[] }[] };
+  /** ci (w11691): the tests whose fix this wait has waited for once: one that fails again wakes its worker. */
+  fixWaited?: string[];
+  /**
    * ci, the merge-on-green pilot (w2045, docs/orchestrators.md "Merge on green, a pilot"): FF Factory merges the pull request
    * itself when every check passed, at this head (--match-head-commit), and files `report` as the worker's report, with no model
    * turn. On red, or a merge that fails, the worker is resumed as without it. `session`: the worker that set it.
@@ -4047,6 +4065,8 @@ export interface CiQueueEntry {
   retryAt?: string;
   /** w10856: what GitHub said to the last failed try. */
   lastError?: string;
+  /** w11691: since when (ISO) its start waits for its worker's turn to end, or its unpushed commits to be pushed (branchInUse). */
+  inUseSince?: string;
   /** w10856: a failed try asked GitHub for this, so it may have happened although the answer was an error: looked for before any other try. */
   asked?: 'rerun' | 'merged';
   /** w11371: run_attempt of the cancelled run, so a re-run (higher attempt) is told apart from the cancelled attempt tearing down. */

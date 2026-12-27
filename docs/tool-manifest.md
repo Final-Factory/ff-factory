@@ -17,7 +17,7 @@ One entry per tool (`TOOL_MANIFEST`): `group`, `kinds` (who has it) and `always`
 | `dispatcher` | the dispatcher | `beltFor('dispatcher')` (`server/belts.ts`), `Agents.orchestratorToolDefs` | `ToolSearch` on |
 | `personal` | a person's own orchestrator | `beltFor('personal')`, `Agents.orchestratorToolDefs` | `ToolSearch` on |
 | `remote` | a person's own Claude Code on `/mcp` | `beltFor('remote')` + `remoteToolSpecs` (`server/mcp.ts`) | the client's Claude Code decides; every tool is sent deferrable, with its hint |
-| `ops` | the orchestration worker | `beltFor('ops')`, `Agents.opsOptions` | no `ToolSearch`: all 8 tools in every call |
+| `ops` | the orchestration worker | `beltFor('ops')`, `Agents.opsOptions` | no `ToolSearch`: all 11 tools in every call |
 | `worker` | a worker in a machine sandbox | `Agents.workerTools` → the launch spec's `machine` server (`server/launch.ts` `CATALOG`) | Claude Code's default (`ToolSearch` on) |
 | `standing` | a standing agent with `delegate` | `StandingAgents.spec` | no `ToolSearch`: both tools in every call |
 

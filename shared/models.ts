@@ -26,6 +26,16 @@ export function modelName(id: string | undefined | null): string | undefined {
   return raw;
 }
 
+/**
+ * The models a picker offers (w11694: the family only, "Opus", no versions): config `models` without the ids that name a
+ * version, and the ones in `keep` (the default, what is saved now) first when they are not among them, so a model someone
+ * pinned by its id still shows, and saving the form does not change it. Label each with modelName.
+ */
+export function pickerModels(models: readonly string[], ...keep: (string | undefined)[]): string[] {
+  const offered = models.filter((m) => !/^claude-/i.test(m.trim()));
+  return [...new Set([...keep.filter((m): m is string => !!m && !offered.includes(m)), ...offered])];
+}
+
 /** "<synthetic>" is Claude Code's placeholder for a message no model wrote (an error, a stopped turn): not a model. */
 export const isRealModelId = (id: string | undefined | null): id is string => !!id && !id.startsWith('<') && id !== 'unknown';
 

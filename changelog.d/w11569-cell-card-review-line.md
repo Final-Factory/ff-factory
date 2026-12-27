@@ -1,0 +1,1 @@
+- **A project's card review mode can be read with its agents** (w11569, asked by lothsahn): the first line of `portal_logs` source `cell_agents` is the project's mode, `card review: log (default)` or `(set in this project)`, so a project with its own setting shows ([docs/portal-logs.md](docs/portal-logs.md)).

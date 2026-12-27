@@ -726,9 +726,15 @@ it running, mid-turn or idle. The next daemon takes it back.
   night). Now each daemon's `stats` report (every 15 s) carries `longRuns`: the live agents whose checkout (their spec's
   cwd) a running night is in, read from the same state files a branch switch refuses on (`nightsIn`,
   machine/switchHolds.ts; status "running", its pid alive, no older than 36 h), on every OS (machine/longRunHold.ts).
-  While its machine's report (no older than 5 minutes) names a worker, the portal holds the w1166 restart and the account
+  A night is also in the checkout of the worker its state names (`workerSession`, w11689): from 2026-12-25 `nightly.sh` pointed
+  `builds`, the only tie read until then, at the shared player cache once its build began, and on 2026-12-27 at 10:04Z the
+  portal restarted worker d8b37e1a on LothDesktop under its night. A night tied to no live worker is logged once.
+  While its machine's last report names a worker, the portal holds the w1166 restart and the account
   move (w1076) of it (`Agents.nightHolds`, logged once per night: "is not moved onto ... while night ... runs under its
-  process"). Its messages then go to the process it has, on the code it started on, and the move comes with its first
+  process"). It holds them too while it cannot tell (w11689, `longRunUnsure`: no report since the portal started
+  or the link dropped, none for 5 minutes, or a state file the daemon could not read), and logs that; the account move then waits 10
+  minutes at most, the rest `NIGHT_MAX_MS` (36 h). The idle reap, the reclaim and the moves below ask the same. The daemon reports with its stats and right
+  before each turn's end (`long_runs`). Its messages then go to the process it has, on the code it started on, and the move comes with its first
   message after the night. The daemon holds its own restage too (`restageIfOther`), and the idle reap keeps it (`keepIdle`).
   The moves of its work to another computer hold too (w8425, `MoveFacts.longRun` in server/resumeMove.ts `moveDecision`):
   the w2046 room move fires on machine load as well ("N agents mid-turn on X", by the portal's count or its daemon's
@@ -2843,6 +2849,9 @@ visible to you"). Each computer has these three settings and `noNewHeavyWork` (b
 Defaults hold where nothing is set (`shared/workSettings.ts` `WORK_SETTING_DEFAULTS`, so no hand step is needed after a
 deploy): LothLaptop has noLoadTests and noGpuWork on (its integrated GPU; it overheated under load, w8413), BEAST has
 noLoadTests on (lothsahn: "Avoid load tests on beast as it has a failing CPU"). No computer has noBuildWork by default.
+On LothLaptop both defaults have been turned off with `machine_settings` since 2026-12-19 (w9857; lothsahn: "Leave it off;
+dedicated-GPU load tests are fine there"): timed runs and load tests may go there on its dedicated GPU, never its integrated
+one. BEAST still takes no load tests.
 
 **noNewHeavyWork** (w11267) keeps new heavy work off a computer while light agents still start there. Heavy work is what the
 settings above call build and test work, GPU work or a load test (`shared/capacity.ts` `heavyWorkOf`): an FFU checkout, a game
@@ -2911,7 +2920,8 @@ reads them back, and `list_machines` shows a `work settings` line for every comp
 it, when and why, or `(default: ...)`.
 
 `add_machine` with `steady_ffu: true` keeps one FFU build and its agent going on a small computer (w11648; docs/ffu-sandboxes.md,
-"A computer that always builds"). Off everywhere until it is set, on each portal's record.
+"A computer that always builds"). Off everywhere until it is set, on each portal's record. It also trims old build output of
+released slots when the disk is short; `machines.cleanup.steadySlotTrim` `off` stops that part alone.
 
 The same tool sets how many ffu build slots a computer has: setting `ffuBuildSlots`, value 1 to 4 or `default` (4), kept as
 `Machine.ffuSlotCount` (w10899; [ffu-sandboxes.md](ffu-sandboxes.md), "How many slots a computer has is a live setting").
