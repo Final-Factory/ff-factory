@@ -50,7 +50,7 @@ import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
-import { CELL_AGENTS_CALL, cellAgentLines, cellAgentRows } from './cellAgents.ts';
+import { CELL_AGENTS_CALL, cellAgentLines, cellAgentRows, cellCardReview } from './cellAgents.ts';
 import { TEST_HISTORY_CALL, cellTestHistoryAnswer, hubTestHistoryQuery, type TestHistoryQuery } from './testHistoryCell.ts';
 import { LOCAL_RUN_BODY_MAX, LOCAL_RUN_CALL, cellLocalRunAnswer, dropOldMoveBackup, moveLocalRuns, noteLocalRunStart, recordLocalRun, sendLocalRun, type LocalRunAsk, type LocalRunsDeps } from './testHistoryLocal.ts';
 import { TestHistory, FFU_REPO, repoNamed, queryTestHistory, recentPrGateTestFailures, recentTestPasses, trunkRunTestFailures, type QueryArgs } from './testHistory.ts';
@@ -5036,6 +5036,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         agentAccounts: () => ({
           status: 200,
           body: {
+            cardReview: cellCardReview(cfg.cardReview),
             agents: cellAgentRows({
               sessions: () => store.nonStoppedSessions.values(),
               keyNow: () => vault.keyNow(),

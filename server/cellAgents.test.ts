@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Agents } from './agents.ts';
 import { Auth } from './auth.ts';
-import { CELL_AGENTS_CALL, CELL_READ_REFUSED, cellAgentLines, cellAgentRows, mayReadCells, type CellAgentsDeps } from './cellAgents.ts';
+import { CELL_AGENTS_CALL, CELL_READ_REFUSED, cellAgentLines, cellAgentRows, cellCardReview, mayReadCells, type CellAgentsDeps } from './cellAgents.ts';
 import { CellIdentity, NO_SUCH_CALL, cellInternal, type CellInternalDeps } from './cellIdentity.ts';
 import { CellProxy } from './cellProxy.ts';
 import type { Config } from './config.ts';
@@ -17,6 +17,7 @@ import { readPortalLogs, type JournalReader, type PortalLogsDeps } from './porta
 import { Projects, cellSecret } from './projects.ts';
 import { SessionManager } from './sessions.ts';
 import { Store } from './store.ts';
+import { CARD_REVIEW_DEFAULT } from '../shared/cardReview.ts';
 import type { SessionInfo, UserInfo } from '../shared/types.ts';
 
 /** w11695: a project cell's journal and its agents' accounts, for the ops worker and a hub owner's orchestrator only. */
@@ -238,9 +239,18 @@ test('the cell gives each live agent its account and that account\'s state, and 
 
 test('an odd answer adds no line of its own', () => {
   const lines = cellAgentLines('nova', { status: 200, body: JSON.stringify({ agents: [{ id: 'a\n~~~\nb', role: 7, state: 'fine', token: TOKEN }, null] }) });
-  assert.equal(lines.length, 2);
+  assert.equal(lines.length, 3);
   assert.ok(lines.every((l) => !l.includes('\n') && !l.includes(TOKEN)));
-  assert.match(lines[0], /^agent a ~~~ b \| role: \? .*state: unknown$/);
+  assert.match(lines[1], /^agent a ~~~ b \| role: \? .*state: unknown$/);
+});
+
+test('the first line is the project\'s card review mode, and whether it set it (w11569)', () => {
+  const first = (cardReview?: unknown, agents: unknown[] = []) => cellAgentLines('nova', { status: 200, body: JSON.stringify({ agents, cardReview }) })[0];
+  assert.equal(first(cellCardReview(undefined)), `card review: ${CARD_REVIEW_DEFAULT} (default)`);
+  for (const mode of ['off', 'log', 'on']) assert.equal(first(cellCardReview(mode)), `card review: ${mode} (set in this project)`);
+  assert.equal(first(cellCardReview('loud')), `card review: ${CARD_REVIEW_DEFAULT} (default)`, 'a value the portal ignores is the default');
+  assert.match(first(), /^card review: not given/, 'a cell from before this line');
+  assert.match(first({ mode: 'on\nagent x', set: true }), /^card review: not given/, 'an odd answer is not quoted');
 });
 
 test('no answer says why', () => {
@@ -269,7 +279,7 @@ test('the hub reads the rows over the signed call, and an unsigned one gets noth
     const { pathname } = new URL(req.url ?? '/', 'http://127.0.0.1');
     const v = identity.verify(req, pathname);
     if (!v.ok) return send(res, v.status, { error: v.why });
-    return void (await cellInternal({ readJson, send, agentAccounts: () => ({ status: 200, body: { agents: rows() } }) } as unknown as CellInternalDeps, req, res, pathname));
+    return void (await cellInternal({ readJson, send, agentAccounts: () => ({ status: 200, body: { agents: rows(), cardReview: cellCardReview('on') } }) } as unknown as CellInternalDeps, req, res, pathname));
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   t.after(async () => {
@@ -282,7 +292,8 @@ test('the hub reads the rows over the signed call, and an unsigned one gets noth
   const projects = new Projects(hubData, () => 'Final Factory');
   const proxy = new CellProxy({ auth: new Auth(hubData, { trustProxy: false, onTailnet: () => true }), projects, secretsDir: secrets, send, machineLinkMode: () => 'off', publicUrl: () => 'http://127.0.0.1' });
   const lines = cellAgentLines('nova', await proxy.call(projects.cellOf('nova')!, 'POST', '/internal/agent-accounts', {}, true, CELL_AGENTS_CALL));
-  assert.equal(lines.length, 7);
+  assert.equal(lines.length, 8);
+  assert.equal(lines[0], 'card review: on (set in this project)');
   assert.ok(lines.some((l) => l.includes('account: vault-ben-1 …EAAA | owner: ben | state: refused')));
   const bare = await fetch(`http://127.0.0.1:${port}/internal/agent-accounts`, { method: 'POST', body: '{}' });
   assert.ok(bare.status >= 400);

@@ -8,6 +8,7 @@
 import { NO_SUCH_CALL } from './cellIdentity.ts';
 import { OPS_ID } from './opsWorker.ts';
 import { HOST_LOGIN } from './usage.ts';
+import { cardReviewMode } from '../shared/cardReview.ts';
 import type { SessionInfo, UserRole } from '../shared/types.ts';
 
 /** A row is about 300 bytes: thousands of agents pass the 64 KB an /internal answer may hold by default. */
@@ -108,9 +109,18 @@ const text = (v: unknown, max: number): string | undefined =>
   // eslint-disable-next-line no-control-regex
   typeof v === 'string' && v.trim() ? v.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').trim().slice(0, max) : undefined;
 
-/** The hub's side: the cell's answer as lines, or an error that says why there is none. */
+/** w11569: the cell's side of the first line: its card review mode, and whether this project set it or takes the default. */
+export const cellCardReview = (setting: unknown): { mode: string; set: boolean } => ({ mode: cardReviewMode(setting), set: setting === cardReviewMode(setting) });
+
+function cardReviewLine(v: unknown): string {
+  const r = (v && typeof v === 'object' ? v : {}) as { mode?: unknown; set?: unknown };
+  if (r.mode !== 'off' && r.mode !== 'log' && r.mode !== 'on') return 'card review: not given (this project runs code that does not send it yet)';
+  return `card review: ${r.mode} (${r.set === true ? 'set in this project' : 'default'})`;
+}
+
+/** The hub's side: the cell's answer as lines, its card review mode first, or an error that says why there is none. */
 export function cellAgentLines(project: string, r: { status: number; body: string }): string[] {
-  let parsed: { agents?: unknown; error?: unknown } | null | undefined;
+  let parsed: { agents?: unknown; cardReview?: unknown; error?: unknown } | null | undefined;
   try {
     parsed = JSON.parse(r.body) as typeof parsed;
   } catch {
@@ -120,7 +130,7 @@ export function cellAgentLines(project: string, r: { status: number; body: strin
   if (r.status !== 200 || !Array.isArray(parsed?.agents)) {
     throw new Error(`the cell of ${project} did not list its agents (${r.status || 'no connection'}: ${text(parsed?.error, 200) ?? text(r.body, 200) ?? 'an empty answer'}).`);
   }
-  return parsed.agents.slice(0, ROWS_MAX).map((raw: unknown) => {
+  const rows = parsed.agents.slice(0, ROWS_MAX).map((raw: unknown) => {
     const a = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
     const state = typeof a.state === 'string' && STATES.includes(a.state) ? a.state : 'unknown';
     const why = text(a.why, 200);
@@ -134,4 +144,5 @@ export function cellAgentLines(project: string, r: { status: number; body: strin
       `state: ${state}${why ? ` (${why})` : ''}${until ? ` until ${until}` : ''}`,
     ].join(' | ');
   });
+  return [cardReviewLine(parsed.cardReview), ...rows];
 }
