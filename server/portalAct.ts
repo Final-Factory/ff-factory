@@ -101,6 +101,7 @@ export const PORTAL_ACTIONS: readonly PortalActionRule[] = [
   { method: 'POST', pattern: '/api/push/prefs', what: 'Notifications: which notices the person gets', cls: 'act' },
   { method: 'POST', pattern: '/api/push/unsubscribe', what: 'Notifications: unsubscribe this browser', cls: 'refused', why: "the subscription is the person's browser's own" },
   { method: 'POST', pattern: '/api/push/test', what: 'Notifications: send a test notice', cls: 'act' },
+  { method: 'POST', pattern: '/api/pool-follow', what: "Settings: make a project follow the main portal's Account pool setting", cls: 'refused', why: "it replaces the project's own setting, which the person chose there: their click (w11685)" },
   { method: 'POST', pattern: '/api/settings', what: "Settings: the person's heartbeat, pool and model", cls: 'act' },
   { method: 'POST', pattern: '/api/dismiss', what: 'Dismiss notices', cls: 'act' },
   { method: 'POST', pattern: '/api/machines/([\\w-]+)/switch-branch', what: "Machines: switch a machine's main clone to a branch", cls: 'act' },

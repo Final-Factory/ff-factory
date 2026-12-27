@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { HOOK_RETRY_MS, HOOK_VAR, RUNNER_CONSOLE_HOOK_CS, RunnerConsoleHook, hookFile, hookLoads, type HookRun } from './runnerConsoleHook.ts';
+import { HOOK_RETRY_MS, HOOK_VAR, REFS, RUNNER_CONSOLE_HOOK_CS, RunnerConsoleHook, hookFile, hookLoads, type HookRun } from './runnerConsoleHook.ts';
 import { defaultCsc } from './csHelper.ts';
 
 const OK = 'Unhandled exception. System.ArgumentOutOfRangeException: at GitHub.Runner.Sdk.ArgUtil.Equal[T]';
@@ -114,4 +114,26 @@ test('w11484: after a cancel the process has its hidden console again, and witho
   assert.equal(none.code, 2, `without it: no console, so the next program would open a window (${none.code}) ${none.out}`);
   const hook = await run(exe, ['parent', 'hook']);
   assert.equal(hook.code, 1, `with it: the hidden console is back (${hook.code}) ${hook.out}`);
+  // w11709: with several at once a single AttachConsole failed about 1 in 13 times
+  const codes: unknown[] = [];
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    for (let i = 0; i < 20; i++) codes.push((await run(exe, ['parent', 'hook'])).code);
+  }));
+  assert.deepEqual(codes.filter((c) => c !== 1), [], 'the hidden console is back every time on a busy computer');
+});
+
+// PowerShell 7 carries the same .NET libraries as the runner. A library that does not compile against them would leave every
+// runner without it, with only a line in the daemon's log.
+const PWSH = path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'PowerShell', '7');
+const noPwsh = process.platform !== 'win32' ? 'Windows only' : fs.existsSync(path.join(PWSH, `${REFS[0]}.dll`)) ? false : 'no PowerShell 7 here';
+test('w11709: the library compiles against the .NET a runner brings', { skip: noPwsh }, async (t) => {
+  const h = setup(t);
+  for (const r of REFS) fs.copyFileSync(path.join(PWSH, `${r}.dll`), path.join(h.runner, 'bin', `${r}.dll`));
+  const run: HookRun = (cmd, args) =>
+    cmd.endsWith('Runner.PluginHost.exe')
+      ? Promise.resolve({ code: 1, out: OK })
+      : new Promise((done) => execFile(cmd, args, { windowsHide: true, timeout: 60_000 }, (e, so, se) => done({ code: e ? 1 : 0, out: so + se })));
+  const lines: string[] = [];
+  const hook = new RunnerConsoleHook({ root: h.root, log: (l) => lines.push(l), run });
+  assert.deepEqual(await hook.env(h.runner, new Map()), [[HOOK_VAR, hookFile(h.root)]], lines.join('\n'));
 });

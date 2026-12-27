@@ -488,6 +488,14 @@ my default pool for another operator (ben) and then all my billing goes there, o
   also answers which pool settings it keeps at another value, and the hub's log says so once per change (`cell
   final-factory: its own pool setting stays for lothsahn: own-first here, vault:vault-lothsahn-1 on the main portal`), so a
   setting that does not reach a project can be seen.
+- **Both Settings pages say when a project keeps another pool setting (w11685).** The project's page names the main portal's
+  setting; the main portal's page names each such project (`GET /api/pool-projects`, asked of every cell the person is in),
+  and a project that could not be asked, with why. One button makes the project follow the main setting (`POST
+  /api/pool-follow` with the two values the page showed; from the main portal it travels as `followPool` in the preferences
+  push). `Agents.followMainPool` sets nothing when either value changed since, so a newer choice is never overwritten.
+- **A pool setting of the other kind moves a worker too (w11685).** A Google worker whose person now allows only Claude
+  accounts, or the other way round, starts fresh with its hand-over on what the setting allows, at its next message, live or
+  stopped. With no room there the message waits and goes on by itself; before, a Google worker stopped with an error.
 - **Under `own-first`, back to an own account (w11685).** A worker or a person's orchestrator that went to a shared account while
   its person's own had no room goes back at its next message once one has (`Vault.ownFirstPick`, the pick a start would
   make). Before, it stayed on the shared one until its process ended.
@@ -911,6 +919,21 @@ and covered by `server/dispatcherStop.test.ts`:
   holds two people's requests (`Orchestrators.gateWho`). An account not granted to workers, or not to that worker's computer,
   is no room: the start would only be held again. Someone whose setting offers no
   account waits, unless another provider has room for them. A gate with no known person asks the owner's pool, as before.
+- **A start no account may serve names the held account from fields, not from the error's text** (w11709). `PoolHeldError.hold`
+  (`PoolHold` in `server/vault.ts`) carries the person the start was for and the held account's label, owner, reason and
+  reset; `forRun` fills it from the pick (`heldReason` in `server/tokenPool.ts`): the account that frees first, one Claude
+  refuses only when there is no other. `Agents.poolBlock` blocks the worker's requests on that account: "vault-ben-1 …nQAA
+  (ben's account) is held and no other account lothsahn's work may use has room: weekly 100% ...". Until w11709 it looked
+  for the person's own pool in the error's words, so a person with only other people's shared accounts, or whose setting is
+  `own-first` or one pinned account, could stay Queued with no row. A setting that leaves no account at all (a pinned
+  account no longer in the vault, or not granted to that computer) has none to name: that message stays Queued with the reason, as does a pair run's.
+  An account not granted to the worker's computer, or that does not open with this vault key, is no room for the gate
+  (`claudePoolFor` with `on`): the start would be held again.
+- **The move to another provider counts the same accounts as the start** (w11711). `Agents.claudePool` asks `claudePoolFor`
+  with `on` for a worker, so an account not granted to workers or to its computer, or that does not open with this vault key,
+  is no room there either. Until then one that did not open still counted (the grants were read since w11696): the gate
+  cleared because another provider had room, the worker came back on Claude, was held, and its request went between Blocked and Working about once a minute. A new worker its start put on another provider
+  is not put back on a full one before its first turn, unless its own is out too.
 - **No new job on the token from the same reading.** A meter at the stop line counts as **inside the dispatcher's reserve**
   (`reserveOf`: `stopWeekly`, `stopSession`), so the token is `pool:reserved`: no worker or standing agent is handed it (they
   move to another token of the person's, or are held when none has room), and the person's own orchestrator still takes it when

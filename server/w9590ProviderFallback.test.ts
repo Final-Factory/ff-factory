@@ -8,6 +8,8 @@ import { removeTmp, tmpDir } from './testTmp.ts';
 import { SessionManager, setAgyQueryForTesting, setQueryForTesting } from './sessions.ts';
 import { MachineManager } from './machines.ts';
 import { Agents } from './agents.ts';
+import { BlockerWatch } from './blockerWatch.ts';
+import { gatePool, gateServes, type GateFacts, type GatePoolToken } from './usageGate.ts';
 import { Identity } from './identity.ts';
 import { Vault, newKeyText, setVaultContext, type VaultContext } from './vault.ts';
 import { agyCapState } from './agyCap.ts';
@@ -74,6 +76,7 @@ async function setup(
     vault.add({ name: 'agy-ben', kind: 'antigravity', owner: 'ben', value: AGY_BUNDLE, share: 'owner' });
   }
 
+  const otherUsage = new Map<string, PlanUsage>();
   let ben1Usage: PlanUsage = meter(10, 20);
   let ben3Usage: PlanUsage = meter(10, 20);
   let agyWeeklyPct = 48;
@@ -118,7 +121,7 @@ async function setup(
     vault,
     payer: () => 'ben',
     poolOf: (u) => agents.poolOf(u),
-    usageOf: (fp) => (fp === e1.fingerprint ? ben1Usage : fp === e3.fingerprint ? ben3Usage : undefined),
+    usageOf: (fp) => (fp === e1.fingerprint ? ben1Usage : fp === e3.fingerprint ? ben3Usage : otherUsage.get(fp)),
     agyPath: () => '/opt/agy',
     agyHeld: (name) => capCheck(name),
   };
@@ -165,6 +168,8 @@ async function setup(
     sessions,
     machines,
     vault,
+    ctx,
+    otherUsage,
     call,
     pc,
     dispatcher: () => sessions.get(agents.dispatcherId).info,
@@ -441,4 +446,171 @@ test('w9590: modelMovesDue snapshots vault.pools and vault.pickAgy once per pass
   assert.equal(due.length, 20, 'all 20 held workers plan fallback to gemini-4-neon');
   assert.equal(poolsCalls, 1, 'vault.pools must be evaluated once per modelMovesDue pass, not once per worker');
   assert.equal(pickAgyCalls, 1, 'vault.pickAgy must be evaluated once per pool per modelMovesDue pass');
+});
+
+/**
+ * w11711: lothsahn on his own pool setting, his one Claude account with room, beside ben's two shared ones and ben's shared Google
+ * sign-in; the usage gate and its watch wired as server/index.ts wires them.
+ */
+async function sharedWorld(t: Parameters<typeof setup>[0]) {
+  const env = await setup(t, { withMachine: true });
+  const { agents, store, vault, ctx, otherUsage } = env;
+  store.putSettings({ pool: {} });
+  const own = vault.add({ name: 'vault-lothsahn-1', kind: 'claude', owner: 'lothsahn', value: 'sk-ant-oat01-loth-1-' + 'd'.repeat(50), share: 'owner' });
+  otherUsage.set(own.fingerprint, meter(10, 20));
+  for (const name of ['vault-ben-1', 'vault-ben-3', 'agy-ben']) vault.update(name, { share: 'anyone' });
+  agents.setModelList('lothsahn', 'worker', { primary: ['opus'], fallback: [] }, page('Lothsahn'));
+  const token = (x: { entry: { name: string; last4: string }; priority: boolean; view: GatePoolToken['view'] }): GatePoolToken => ({ name: x.entry.name, last4: x.entry.last4, priority: x.priority, view: x.view });
+  const deps = { usageOf: ctx.usageOf };
+  const facts: GateFacts = {
+    pools: () => [...vault.pools(deps)].map(([p, list]): [string, GatePoolToken[]] => [p, list.map(token)]),
+    personPool: (person, machineId) => vault.claudePoolFor(person, { ...deps, on: { role: 'workers', machineId }, poolPref: agents.poolOf(person) }).map(token),
+    offered: (person) => vault.claudePoolFor(person, { ...deps, poolPref: agents.poolOf(person) }).map(token),
+    otherProvider: (person, o) => agents.otherProviderHasRoom('claude', person, o),
+  };
+  agents.usageRef = (ref, who) => gatePool(ref, who, facts);
+  const clock = { now: Date.now() + 60_000 };
+  const o = agents.orchestrators;
+  const watch = new BlockerWatch({ store, orchestrators: o, usageClear: (ref, gate, waiter) => gateServes(ref, o.gateWho(waiter, gate), facts), now: () => clock.now });
+  return { ...env, own, watch, clock, o };
+}
+
+/** lothsahn's worker on w1, stopped and Blocked on his own account, now full; ben's vault-ben-1 has room, vault-ben-3 has none. */
+async function stoppedOnFullAccount(w: Awaited<ReturnType<typeof sharedWorld>>) {
+  const { store, sessions, call, dispatcher } = w;
+  store.putWork(item('w1'));
+  store.workSeq = 1;
+  const r = await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do w1.', title: 'w1 work', work_id: 'w1' });
+  assert.equal(r.isError, false, r.text);
+  const id = idOf(r.text);
+  const s = sessions.get(id);
+  await until('the first turn on opus', () => s.info.status === 'idle' && replies(store, id) === 1);
+  assert.equal(s.info.model, 'opus');
+  s.stop();
+  await until('stopped', () => !s.live && s.info.status === 'stopped');
+  w.otherUsage.set(w.own.fingerprint, meter(10, 100));
+  w.setClaude(meter(10, 20), meter(10, 100));
+  assert.deepEqual(w.o.tokenStopBlocked(id, { ref: 'vault-lothsahn-1', what: 'used up' }), ['w1']);
+  assert.equal(store.work.get('w1')!.status, 'blocked');
+  return { id, s };
+}
+
+/** Two looks of the watch, a minute apart, each followed until the worker answered or its request was blocked again. */
+async function twoTicks(w: Awaited<ReturnType<typeof sharedWorld>>, id: string) {
+  const w1 = () => w.store.work.get('w1')!;
+  /** Its resume is due within a minute of the gate's clearing: it goes at once here. */
+  const tick = async () => {
+    await w.watch.tick();
+    return w.agents.waker.fireEarly(id, 'test');
+  };
+  assert.equal(await tick(), true, 'the gate clears: another account or provider has room');
+  await until('the worker answers or is held again', () => w1().status === 'blocked' || replies(w.store, id) === 2);
+  assert.equal(w1().status, 'active', JSON.stringify(w1().blocked));
+  w.clock.now += 60_000;
+  assert.equal(await tick(), false, 'nothing left to resume');
+  assert.equal(w1().status, 'active', 'not blocked again');
+  assert.equal(w.sessions.parked(id).length, 0);
+}
+
+test("w11711: with the only Claude account with room granted to another computer, a held worker moves to the other provider and is not blocked again", async (t) => {
+  const w = await sharedWorld(t);
+  const { id, s } = await stoppedOnFullAccount(w);
+  w.vault.update('vault-ben-1', { machines: ['other'] });
+  await twoTicks(w, id);
+  assert.equal(s.info.model, 'gemini-4-neon');
+});
+
+test('w11711: with that account granted to every computer the worker stays on Claude', async (t) => {
+  const w = await sharedWorld(t);
+  const { id, s } = await stoppedOnFullAccount(w);
+  await twoTicks(w, id);
+  assert.equal(s.info.model, 'opus');
+});
+
+test('w11711: a new worker reads the grants of the computer it starts on', async (t) => {
+  const w = await sharedWorld(t);
+  w.otherUsage.set(w.own.fingerprint, meter(10, 100));
+  w.setClaude(meter(10, 20), meter(10, 100));
+  const start = async (id: string, sandbox: string) => {
+    w.store.putWork(item(id));
+    const r = await w.call(w.dispatcher(), 'start_agent', { sandbox, prompt: `Do ${id}.`, title: `${id} work`, work_id: id });
+    assert.equal(r.isError, false, r.text);
+    const s = w.sessions.get(idOf(r.text));
+    await until(`${id}'s first turn`, () => s.info.status === 'idle' && replies(w.store, s.info.id) === 1);
+    return s.info.model;
+  };
+  assert.equal(await start('w1', 'pc/alpha'), 'opus');
+  w.vault.update('vault-ben-1', { machines: ['other'] });
+  assert.equal(await start('w2', 'pc/beta'), 'gemini-4-neon');
+  w.vault.update('vault-ben-1', { machines: ['*'], roles: ['standing'] });
+  assert.equal(await start('w3', 'pc/gamma'), 'gemini-4-neon', 'an account for standing agents only');
+});
+
+test('w11711: one pass over the workers keeps the answer for one computer apart from another, and a coordinator from a worker', async (t) => {
+  const w = await sharedWorld(t);
+  w.otherUsage.set(w.own.fingerprint, meter(10, 100));
+  w.setClaude(meter(10, 20), meter(10, 100));
+  w.vault.update('vault-ben-1', { machines: ['other'] });
+  const a = w.agents as unknown as { claudePoolForPassMemo?: Map<string, unknown> };
+  a.claudePoolForPassMemo = new Map();
+  const out = (opts: { worker?: boolean; machine?: string }) => w.agents.claudePool('lothsahn', false, opts).out;
+  for (const pass of ['asked', 'remembered']) {
+    assert.match(out({ worker: true, machine: 'pc' }) ?? '', /used up/, pass);
+    assert.equal(out({ worker: true, machine: 'other' }), undefined, pass);
+    assert.equal(out({ worker: true }), undefined, `${pass}: no computer chosen yet`);
+    assert.equal(out({}), undefined, `${pass}: a coordinator reads no grants`);
+  }
+  assert.equal(a.claudePoolForPassMemo.size, 4, 'each asked once');
+  a.claudePoolForPassMemo = undefined;
+});
+
+test('w11711: a new worker moved to the other provider at its start is not planned back before its first turn', async (t) => {
+  const w = await sharedWorld(t);
+  w.otherUsage.set(w.own.fingerprint, meter(10, 100));
+  w.setClaude(meter(10, 20), meter(10, 100));
+  w.vault.update('vault-ben-1', { machines: ['other'] });
+  w.store.putWork(item('w1'));
+  const r = await w.call(w.dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do w1.', title: 'w1 work', work_id: 'w1' });
+  assert.equal(r.isError, false, r.text);
+  const s = w.sessions.get(idOf(r.text));
+  assert.match(r.text, / on opus \(Lothsahn's default model\), moved at its start to gemini-4-neon, requested by/);
+  assert.equal(s.info.model, 'gemini-4-neon');
+  const plan = () => (w.agents as unknown as { modelPlan(i: SessionInfo): { model: string } | undefined }).modelPlan({ ...s.info, sdkSessionId: undefined });
+  assert.equal(plan(), undefined, 'Claude has no room for it on this computer');
+  w.vault.update('vault-ben-1', { machines: ['*'] });
+  assert.equal(plan()?.model, 'opus', 'nothing said yet, and its list has room again');
+});
+
+/** A new worker for w1, moved to Gemini at its start, whose first message waits for its sandbox; `ready` ends that wait. */
+async function waitingStart(t: Parameters<typeof setup>[0]) {
+  const w = await sharedWorld(t);
+  w.otherUsage.set(w.own.fingerprint, meter(10, 100));
+  w.setClaude(meter(10, 20), meter(10, 100));
+  w.vault.update('vault-ben-1', { machines: ['other'] });
+  const sandbox = w.store.machines.get('pc')!.sandboxes!.find((x) => x.id === 'alpha')!;
+  sandbox.status = 'creating';
+  w.store.putWork(item('w1'));
+  const r = await w.call(w.dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do w1.', title: 'w1 work', work_id: 'w1' });
+  assert.equal(r.isError, false, r.text);
+  const s = w.sessions.get(idOf(r.text));
+  assert.equal(s.info.model, 'gemini-4-neon');
+  assert.equal(replies(w.store, s.info.id), 0);
+  return { ...w, s, w1: () => w.store.work.get('w1')!, ready: () => void (sandbox.status = 'ready') };
+}
+
+test('w11711: a new worker on the other provider whose first message waited for its sandbox runs there, never blocked', async (t) => {
+  const w = await waitingStart(t);
+  w.ready();
+  await until('its first turn, or a block', () => w.w1().status === 'blocked' || replies(w.store, w.s.info.id) === 1);
+  assert.equal(w.w1().status, 'active', JSON.stringify(w.w1().blocked));
+  assert.equal(w.s.info.model, 'gemini-4-neon');
+});
+
+test('w11711: with both providers out before its first turn, a new worker is Blocked and its first message kept', async (t) => {
+  const w = await waitingStart(t);
+  (w.ctx as { agyInfo?: unknown }).agyInfo = () => ({ unhealthy: { why: 'Antigravity CLI check failed' }, capPercent: 80 });
+  w.ready();
+  await until('blocked', () => w.w1().status === 'blocked');
+  assert.equal(w.w1().blocked!.kind, 'usage');
+  assert.equal(w.sessions.parked(w.s.info.id).length, 1);
 });

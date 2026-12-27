@@ -5834,6 +5834,15 @@ button.react-chip:hover {
   margin-bottom: 18px;
 }
 
+/* w11685: a project whose setting is another than the main portal's, under the row. */
+.pool-differs {
+  margin: -8px 0 18px;
+}
+
+.pool-differs p {
+  margin: 0 0 6px;
+}
+
 .voice-sub {
   margin-top: 10px;
   font-weight: 600;

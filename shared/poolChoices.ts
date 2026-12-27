@@ -35,6 +35,22 @@ export function poolValueOf(pools: Readonly<Record<string, string>> | undefined,
   return poolValue(Object.entries(pools ?? {}).find(([k]) => same(k, person))?.[1], person);
 }
 
+/** A person's pool setting in one project that is not the main portal's (w11685): both values in poolValue's form. */
+export interface KeptPool {
+  person: string;
+  here: string;
+  main: string;
+}
+
+/** One project as the main portal's Settings page lists it: the two values, or why it could not say. */
+export type ProjectPool = { id: string; name: string } & ({ here: string; main: string; error?: undefined } | { error: string });
+
+/** Each person whose setting in this project is another than the main portal's (`main`: what it last sent). */
+export function keptPools(here: Readonly<Record<string, string>> | undefined, main: Readonly<Record<string, string>>): KeptPool[] {
+  const people = new Map([...Object.keys(main), ...Object.keys(here ?? {})].map((k) => [k.toLowerCase(), k] as const));
+  return [...people.values()].map((person) => ({ person, here: poolValueOf(here, person), main: poolValueOf(main, person) })).filter((k) => !same(k.here, k.main));
+}
+
 /** One value (poolValue's form) with its label and meaning. `kind`: a pinned account's, for the company in its label. */
 export function poolChoice(value: string, people: readonly Named[] = [], accounts: readonly { name: string; kind: string }[] = []): PoolChoice {
   if (value === PORTAL_POOL) return { value, label: 'Portal pool (shared accounts)', meaning: 'every account that serves them, their own and the shared ones, whichever has the most room' };

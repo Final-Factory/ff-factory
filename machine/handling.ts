@@ -73,7 +73,8 @@ function read() {
 }
 
 let fd;
-try {
+// Ended before this thread was up (w11726): it makes nothing, and the next daemon reads what dead ones left.
+if (!Atomics.load(head, 1)) try {
   fs.mkdirSync(dir, { recursive: true });
   for (const name of fs.readdirSync(dir)) {
     const m = /^(\\d+)\\.json$/.exec(name);
@@ -134,6 +135,7 @@ export class Handling {
   private readonly sab: SharedArrayBuffer;
   private readonly bytes: Buffer;
   private readonly worker: Worker;
+  private readonly exited: Promise<void>;
   private readonly onExit = () => {
     this.stop();
     // The process ends now: the thread gets a moment to take the file away. A disk that hangs holds the exit no longer than this.
@@ -155,9 +157,12 @@ export class Handling {
       if (m.left) o.log(leftLine(m.left));
     });
     this.worker.on('error', (e: unknown) => o.log(`handling: its thread failed: ${(e as Error)?.message ?? e}`));
-    this.worker.on('exit', () => {
-      Atomics.store(this.head, 2, 1);
-      process.off('exit', this.onExit);
+    this.exited = new Promise((done) => {
+      this.worker.on('exit', () => {
+        Atomics.store(this.head, 2, 1);
+        process.off('exit', this.onExit);
+        done();
+      });
     });
     this.worker.unref();
     process.on('exit', this.onExit);
@@ -177,6 +182,12 @@ export class Handling {
   stop(): void {
     Atomics.store(this.head, 1, 1);
     this.change(() => {});
+  }
+
+  /** After stop(): resolves once the thread is gone, so nothing is written in the folder any more (w11726). */
+  ended(): Promise<void> {
+    this.worker.ref();
+    return this.exited;
   }
 
   private begin(project: string, what: string): number {

@@ -16,7 +16,7 @@ import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
 import { crashHoldsLine, liveCrashHoldList } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
-import { autoSmallModel, autoWorkerModel, isGeminiModel, isSmallReason, liveDefaultNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel, unversionSessions } from './workerModel.ts';
+import { autoSmallModel, autoWorkerModel, isGeminiModel, isSmallReason, liveDefaultNote, movedAtStartNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel, unversionSessions } from './workerModel.ts';
 import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -74,11 +74,11 @@ import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorG
 import { handOffText, healMessages, unansweredMessages } from './conversationHeal.ts';
 import { DEFAULT_RESET_OFFSET_HOURS, LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_ENGINES, MODEL_LIST_KINDS, quotaScorePerDay, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelEngine, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
 import { usable as poolViewUsable } from './tokenPool.ts';
-import { OWN_FIRST, PORTAL_POOL, poolChoice, poolChoices, poolText, poolValue, poolValueOf, poolWords, type PoolChoice } from '../shared/poolChoices.ts';
+import { OWN_FIRST, PORTAL_POOL, keptPools, poolChoice, poolChoices, poolText, poolValue, poolValueOf, poolWords, type KeptPool, type PoolChoice } from '../shared/poolChoices.ts';
 import type { AppSettings, PrefChange, PrefKind } from '../shared/types.ts';
 import { byTool, changeText, prefChangeOf, prefGuard, sourceText, withPrefChange, type PrefSource } from './prefSource.ts';
 import type { DispatcherAccount, DispatcherFallback } from './tokenSwitch.ts';
-import { PoolHeldError, SUBSCRIPTION_KINDS, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, poolPreferenceOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
+import { PoolHeldError, SUBSCRIPTION_KINDS, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, poolPreferenceOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool, type PoolHold } from './vault.ts';
 import { mergeHubPrefs, type HubUserPrefsPayload } from './accountBroker.ts';
 import type { GateWho } from './usageGate.ts';
 import { opsGithub } from './opsGithub.ts';
@@ -1265,7 +1265,7 @@ export class Agents {
     sessions.staleResume = (work, sid, note) => this.orchestrators?.staleResume(work, sid, note);
     sessions.resumeNow = (work, sid, note) => this.orchestrators?.resumeNow(work, sid, note);
     sessions.resumeRefused = (work, sid) => this.orchestrators?.resumeRefused(work, sid);
-    sessions.poolBlock = (s, why, next) => this.poolBlock(s, why, next);
+    sessions.poolBlock = (s, hold) => this.poolBlock(s, hold);
     sessions.poolWait = (s) => this.poolWait(s.info);
     sessions.benchHolder = (s) => this.benchHeld(s.info).length > 0;
     sessions.ranks = () => {
@@ -2140,14 +2140,16 @@ export class Agents {
    * A worker whose process could not start because its person's Claude pool is held (w2231; sessions.ts parkOnPool, from the
    * PoolHeldError machineRunEnv throws): each request it holds is Blocked on that pool's usage limit (Orchestrators
    * poolHoldBlocked), so its sandbox is released (waitOn) and the gate's clearing resumes it. Never a worker mid-turn (one has a
-   * process). Returns the requests blocked, or [] (not a worker, no pool named in `why`, or nothing to block: it stays Queued).
+   * process). `hold` is the error's own (w11709), so the row names the account the start waits for and whose it is, whatever
+   * the person's pool setting. Returns the requests blocked, or [] (not a worker, no account to name, or nothing to block: it
+   * stays Queued).
    */
-  private poolBlock(s: SessionHandle, why: string, next?: string): string[] {
-    if (s.info.kind !== 'worker' || isMidTurn(s.info) || !this.orchestrators) return [];
-    const person = /^(\S+)'s Claude token pool is (?:held|used up)/.exec(why)?.[1];
-    const r = person ? this.usageRef?.(person) : undefined;
-    if (!person || !r) return [];
-    return this.orchestrators.poolHoldBlocked(s.info.id, { ref: r.ref, what: `${person}'s Claude pool: ${why.replace(/^\S+'s Claude token pool is /, '')}`, ...(next ? { until: next } : {}) });
+  private poolBlock(s: SessionHandle, hold: PoolHold | undefined): string[] {
+    if (!hold || s.info.kind !== 'worker' || isMidTurn(s.info) || !this.orchestrators) return [];
+    const { person, label, owner, why, until } = hold;
+    // The reason last: the ledger clips a long row, and a refusal's can be longer than it.
+    const what = `${label}${owner ? ` (${owner}'s account)` : ''} is held and no other account ${person ? `${person}'s` : 'this'} work may use has room: ${why}`;
+    return this.orchestrators.poolHoldBlocked(s.info.id, { ref: label, what, ...(until ? { until } : {}) });
   }
 
   /**
@@ -5038,7 +5040,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!want || sameModel(this.modelTried.get(i.id), want.model)) return undefined;
     // w9304: never to the other engine while it has a conversation: its conversation lives in its runtime (an agy id given
     // to Claude Code as --resume failed "No conversation found with session ID" for every worker moved gemini-4-neon -> opus).
-    if (i.sdkSessionId && engineOf(want.model) !== engineOf(i.model ?? autoWorkerModel(this.cfg))) return undefined;
+    if (engineOf(want.model) !== engineOf(i.model ?? autoWorkerModel(this.cfg))) {
+      if (i.sdkSessionId) return undefined;
+      // w11711: nor, before its first turn, off a provider with room for it to one with none: its start moved it off that one
+      // (startWorker's fallback), and the way back was held, blocked its request and was cleared again about each minute. With
+      // room on neither it goes back: a Claude hold blocks its request with a reset time and keeps its first message.
+      const outOn = (model: string) => this.providerOf(engineOf(model))?.workerOut(person, { live: false, except: i.id, machine: i.machineId });
+      if (outOn(want.model) && !outOn(i.model ?? autoWorkerModel(this.cfg))) return undefined;
+    }
     const why = want.auto ? `${w.id}'s work is back on Auto, which gave it ${want.model}` : `${person}'s default model is ${want.model} (${w.id})`;
     return { ...want, why, ...(want.auto ? {} : { person }), ...(person ? { owner: person } : {}), requests: hand.map((x) => x.id) };
   }
@@ -5631,7 +5640,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * and applied exactly as a save on this portal's own Settings page (w11685: a pool change was only stored, so an idle
    * orchestrator stayed on the old account until a later check). `kept` names each pool setting that stays another here.
    */
-  takeHubPrefs(prefs: HubUserPrefsPayload): { changed: boolean; kept: string[] } {
+  takeHubPrefs(prefs: HubUserPrefsPayload): { changed: boolean; kept: string[]; keptPools: KeptPool[]; followError?: string } {
     const { patch, changes, poolPeople, kept } = mergeHubPrefs(this.store.settings, prefs);
     if (Object.keys(patch).length) this.store.putSettings(patch);
     if (changes.length) console.log(`w10805: preferences from the hub: ${changes.join('; ')}`);
@@ -5642,7 +5651,33 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         console.warn(`w11685: ${person}'s new pool setting is stored, but applying it failed: ${(e as Error).message}`);
       }
     }
-    return { changed: changes.length > 0, kept };
+    let changed = changes.length > 0;
+    let followError: string | undefined;
+    if (prefs.followPool) {
+      try {
+        changed = this.followMainPool(prefs.followPool, { by: prefs.followPool.person, name: prefs.followPool.name, via: 'hub' }) || changed;
+      } catch (e) {
+        followError = (e as Error).message;
+      }
+    }
+    return { changed, kept, keptPools: keptPools(this.store.settings.pool, prefs.pool), ...(followError ? { followError } : {}) };
+  }
+
+  /**
+   * w11685: `person`'s one click, on either Settings page, that makes their pool setting in this project the main portal's.
+   * `here` and `main` are the two values their page showed: with either changed since, nothing is set, so a newer choice is
+   * never overwritten. Returns whether it changed; throws the reason when it cannot be set (an account not lent here).
+   */
+  followMainPool({ person, here, main }: KeptPool, src: PrefSource): boolean {
+    const hub = this.store.settings.hubPrefs;
+    if (!hub) throw new Error('this portal follows no main portal, so there is no setting to follow');
+    const now = poolValueOf(this.store.settings.pool, person);
+    const want = poolValueOf(hub.pool, person);
+    const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+    if (eq(now, want)) return false;
+    if (!eq(now, here) || !eq(want, main)) throw new Error(`your Account pool setting changed since this page showed it (now ${now} in this project, ${want} on the main portal), so nothing was set`);
+    this.setPool(person, want, src);
+    return true;
   }
 
   /** `person`'s pool setting as their Settings page shows it (w11462). */
@@ -5726,10 +5761,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!ctx || typeof ctx.vault.pools !== 'function') return {}; // no vault (tests, a dry run): nothing to judge, so Claude is not skipped
     if (!person) return { out: 'no pool' };
     const poolPref = ownPool ? person : (ctx.poolOf?.(person) ?? person);
-    const poolKey = `${person.toLowerCase()}|${poolPref.toLowerCase()}|${ownPool ? '1' : '0'}|${opts.except ?? ''}`;
+    const poolKey = `${person.toLowerCase()}|${poolPref.toLowerCase()}|${ownPool ? '1' : '0'}|${opts.except ?? ''}|${opts.worker ? `workers@${opts.machine?.toLowerCase() ?? ''}` : ''}`;
     const live = ctx.liveOnNow?.() ?? ctx.liveOn;
     const liveOn = live && opts.except ? (fp: string, except?: string) => live(fp, except ?? opts.except) : live;
-    let list: { entry: { name: string; roles?: readonly string[]; machines?: readonly string[] }; view: import('./tokenPool.ts').PoolView }[];
+    let list: { entry: { name: string }; view: import('./tokenPool.ts').PoolView }[];
     if (typeof ctx.vault.claudePoolFor === 'function') {
       const cached = this.claudePoolForPassMemo?.get(poolKey);
       if (cached) {
@@ -5738,6 +5773,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         const computed = ctx.vault.claudePoolFor(person, {
           poolPref,
           ownPoolOnly: ownPool,
+          // w11696, w11711: a token not granted to workers or to the worker's computer, or that does not open with this vault
+          // key, is no room for it, as in its start (Vault.forRun). The computer not known yet (a list shown before
+          // placement): any computer counts, and the start asks again with it.
+          ...(opts.worker ? { on: { role: 'workers' as const, machineId: opts.machine } } : {}),
           usageOf: ctx.usageOf,
           liveOn,
           limits: ctx.limits,
@@ -5752,9 +5791,6 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       list = pools.get(poolPref.toLowerCase()) ?? [];
     }
     const poolLabel = poolValue(poolPref, person) === poolPref ? poolWords(poolPref, person) : `${poolPref.toLowerCase()}'s Claude pool`;
-    // w11696: a token granted to other roles, or not to the computer the worker runs on, is no room for it. The computer
-    // not known yet (a list shown before placement): the token counts, and the start asks again with it.
-    if (opts.worker) list = list.filter(({ entry: e }) => (e.roles?.includes('workers') ?? true) && (!opts.machine || !e.machines || e.machines.some((m) => m === '*' || m.toLowerCase() === opts.machine!.toLowerCase())));
     if (!list.length) return { out: `${poolLabel}: no Claude token` };
     const avail = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
     if (!avail.length) {
@@ -5852,10 +5888,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
               if (ctx) {
                 const poolPref = person ? (opts.ownPool ? person : (ctx.poolOf?.(person) ?? person)) : undefined;
                 const picked = this.cachedPickAgy(ctx, person, poolPref, !!opts.ownPool);
-                // w11696: a pinned account or another person's pool with no Google sign-in in it: no run of this worker can start there.
-                if (!picked && person && ['pin', 'owner'].includes(poolPreferenceOf(this.store.settings.pool, person).mode)) {
-                  return { why: `Gemini is unavailable (no Google sign-in in ${poolWords(poolPref, person)})` };
-                }
+                // w11685, w11696: a pool setting other than the portal pool that leaves no Google sign-in: no run of this worker can
+                // start there, so it goes on where the setting has an account. On the portal pool it keeps its conversation (w9304).
+                if (!picked && person && poolPreferenceOf(this.store.settings.pool, person).mode !== 'pool') return { why: `Gemini is unavailable (${NO_AGY_SIGN_IN} ${poolWords(poolPref, person)})` };
                 if (picked) {
                   if (!picked.entry) {
                     return { why: `Gemini is unavailable (${clip(picked.held?.why ?? 'no Google sign-in available', 160)})` };
@@ -10535,7 +10570,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       }
       this.lastPlaced = l.machine;
       started.push({ session: s.info.id, sandbox: l.label });
-      const legNote = legModel ? picked.note : liveDefaultNote(this.cfg, picked.note, legForced, this.workerForcedModel(legPerson, small, undefined, l.machine), legPerson && this.identity.get(legPerson)?.displayName || legPerson, a.model_reason);
+      const legNote = movedAtStartNote(s.info.model, legModel ? picked.note : liveDefaultNote(this.cfg, picked.note, legForced, this.workerForcedModel(legPerson, small, undefined, l.machine), legPerson && this.identity.get(legPerson)?.displayName || legPerson, a.model_reason));
       this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${legNote} as leg ${i + 1} of its pair run${why}`, { overrideGate: a.override_gate });
       lines.push(`leg ${i + 1}${i ? '' : ' (host)'}: agent ${s.info.id} in ${l.label}${handed.note}${this.queuedLine(s.info.id)}`);
     }
@@ -12001,7 +12036,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
               const parked = this.sessions.parked(session_id);
               if (!(linked && parked.length)) this.orchestrators.linkWorker(work_id, w.info, `sent to ${this.orchestrators.workerLine(w.info.id)}, already on it`, { overrideGate: override_gate });
               if (rescue) this.orchestrators.markRescue(item!, w.info.id, `the same session, put back by a message for it after ${item!.id} was moved off it, beside a worker still on it`);
-              if (!linked && parked.length) this.poolBlock(this.sessions.get(session_id), parked[parked.length - 1].why);
+              if (!linked && parked.length) this.poolBlock(this.sessions.get(session_id), parked[parked.length - 1].hold);
             }
             if (newTitle) this.sessions.setTitle(session_id, newTitle);
             return `Sent, for ${requestedBy.displayName}${work_id ? ` (${work_id})` : ''}${sent(files.length)}.${why ? ` Same session (${why}).` : ''}${newTitle ? ` It is now "${newTitle}".` : ''}${Agents.goneLine(files)}${this.queuedLine(session_id)}${before ? this.resumeWhere(session_id, before) : ''}`;
@@ -15507,7 +15542,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       // set Auto in Settings, from a copy read at its start_agent call before the light folder was made).
       const startModel = this.startModel(picked, forcedModel, modelPerson, small, this.target(a.sandbox, a.machine).machine);
       const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: startModel, ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
-      const modelNote = startModel ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.workerForcedModel(modelPerson, small, undefined, s.info.machineId), modelWho, a.model_reason);
+      const modelNote = movedAtStartNote(s.info.model, startModel ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.workerForcedModel(modelPerson, small, undefined, s.info.machineId), modelWho, a.model_reason));
       const where = `in sandbox ${s.info.machineId}/${s.info.machineSandbox}`;
       if (s.info.status === 'error') return `Created agent ${s.info.id} ${where}, but it did not start: ${s.info.statusDetail}`;
       if (newOn) this.lastPlaced = newOn;

@@ -309,6 +309,7 @@ test('w747: the held reason of a busy one-job token says it is not over anything
   // with a held neighbour the reset is named as the other way out
   const h = tok('h', { session: 90, sessionHours: 2 });
   assert.match(heldReason([t, h], new Map([[t.id, judge(t, L)], [h.id, judge(h, L)]])).why, /a new job starts when the running one finishes, or when the first limit lifts Fri 14:00Z$/);
+  assert.equal(heldReason([h, t], new Map([[t.id, judge(t, L)], [h.id, judge(h, L)]])).token, t.id, 'the account named is the one whose job may end at any time (w11709)');
 });
 
 test('w747: a pool banner is for its own person only; the whole-system banners are for everyone', () => {

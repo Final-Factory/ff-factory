@@ -1082,6 +1082,7 @@ without one means it is off or failing, worth a person's look.
   because `machineRunEnv` throws `PoolHeldError` (only ever between turns: a worker mid-turn has its process), the send queue
   parks the message (`sessions.ts` `parkOnPool`, `QueuedSend.parked`) and `Agents.poolBlock` blocks each active request the
   worker holds on a usage gate set by that worker (`Orchestrators.poolHoldBlocked`, through the w1109 `tokenStopBlocked`),
+  naming the held account from the error's `hold` fields, never its text (w11709, [vault.md](vault.md)),
   `until` the pool's first reset. A parked message is not in `queued()`, so it neither keeps the sandbox nor claims another:
   `usage` is in `WAIT_RELEASE_KINDS`, and the w890 release pass (`Agents.waitOn`) stops and releases the sandbox for other
   work, its branch kept and dirty work saved first, as for a deploy or a merge. The gate clears as every usage gate does (the

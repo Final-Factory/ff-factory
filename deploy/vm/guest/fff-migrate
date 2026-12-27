@@ -9,9 +9,10 @@
 #   fffctl migrate --cut-over            BEAST's portal drains, sends its daemons here and stops; this one takes over
 #   fffctl migrate --leftovers [--all]   what the cut-over left in $FFF_ROOT/migrate/stage, compared with the portals (w11650);
 #                                        read only: paths, sizes, dates and record ids, never a file's text
-#   fffctl migrate --remove-leftovers --by LOGIN --seen ID [--lose N | --archive N]
+#   fffctl migrate --remove-leftovers --by LOGIN --seen ID [--lose N | --archive N] [--unused M]
 #                                        removes that one folder, as --leftovers showed it (its ID), with the N files only there;
-#                                        --archive first keeps those in $FFF_ROOT/data/archive
+#                                        --archive first keeps those in $FFF_ROOT/data/archive; --unused: the M pictures and
+#                                        attachments nothing used for 30 days and nothing names go for good
 #   options: --ssh USER@HOST (default rydin@beast) and the rest: fffctl migrate --help
 set -o errexit -o nounset -o pipefail
 # shellcheck source=lib.sh

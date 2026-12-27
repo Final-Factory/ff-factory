@@ -82,6 +82,20 @@ test('a daemon that ends in order leaves nothing, also when it ends inside a mes
   assert.deepEqual(await next(t, dir), []);
 });
 
+test('ended before its thread is up, it makes nothing; ended() waits until the thread writes no more (w11726)', async (t) => {
+  const top = tmpDir('w11567-handling-', t);
+  const early = new Handling({ dir: path.join(top, 'early'), log: (l) => assert.fail(l) });
+  early.stop();
+  await early.ended();
+  assert.deepEqual(fs.readdirSync(top), []);
+  const dir = path.join(top, 'up');
+  const h = new Handling({ dir, log: (l) => assert.fail(l) });
+  await until('its file', () => fs.existsSync(path.join(dir, `${process.pid}.json`)));
+  h.stop();
+  await h.ended();
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
 test('a daemon that still runs keeps its file; one that cannot be read is said and removed', async (t) => {
   const dir = handlingDir(tmpDir('w11567-handling-', t));
   const d = daemonLike(t, dir, `

@@ -11,7 +11,7 @@
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import type { AgyQuotaGroup, AppSettings, ModelTiers, PlanUsage, PrefKind } from '../shared/types.ts';
-import { PORTAL_POOL } from '../shared/poolChoices.ts';
+import { PORTAL_POOL, keptPools, type KeptPool } from '../shared/poolChoices.ts';
 import { withPrefChange } from './prefSource.ts';
 import { checkObject, readJsonDurable } from './durable.ts';
 import { saveJsonSoon } from './writeLane.ts';
@@ -133,6 +133,8 @@ export interface HubUserPrefsPayload {
   modelLists: Record<string, Partial<Record<ModelListKind, ModelTiers>>>;
   /** Optional portal-wide dispatcher model list (null clears to Auto). */
   dispatcherModels?: ModelTiers | null;
+  /** w11685: a person asked, on the main portal's Settings page, that this project take its setting in place of `here`. */
+  followPool?: KeptPool & { name: string };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -324,7 +326,14 @@ export function checkUserPrefsBody(v: unknown): HubUserPrefsPayload | string {
     }
   }
 
-  return { version: 1, pool, modelLists, ...(dispatcherModels !== undefined ? { dispatcherModels } : {}) };
+  let followPool: HubUserPrefsPayload['followPool'];
+  if (v.followPool !== undefined) {
+    const f = v.followPool;
+    if (!isObj(f) || typeof f.person !== 'string' || !USER_RE.test(f.person) || ![f.here, f.main, f.name].every((x) => typeof x === 'string' && x.length <= 100)) return 'malformed followPool';
+    followPool = { person: f.person, here: f.here as string, main: f.main as string, name: f.name as string };
+  }
+
+  return { version: 1, pool, modelLists, ...(dispatcherModels !== undefined ? { dispatcherModels } : {}), ...(followPool ? { followPool } : {}) };
 }
 
 /**
@@ -555,12 +564,11 @@ export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload
   };
 
   const pool = merge('pool', 'pool', settings.pool ?? {}, prefs.pool, base?.pool ?? {}, (v) => v);
-  const hubPool = new Map(Object.entries(prefs.pool).map(([u, v]) => [u.toLowerCase(), v]));
   const here = new Map(Object.entries(pool).map(([u, v]) => [u.toLowerCase(), v]));
   const was = new Map(Object.entries(settings.pool ?? {}).map(([u, v]) => [u.toLowerCase(), v]));
   const poolPeople = [...new Set([...was.keys(), ...here.keys()])].filter((u) => was.get(u) !== here.get(u));
-  const plain = (v: string | undefined) => v?.replace(/\s+/g, ' ').trim() || 'unset';
-  const kept = [...new Set([...hubPool.keys(), ...here.keys()])].filter((u) => plain(here.get(u)).toLowerCase() !== plain(hubPool.get(u)).toLowerCase()).map((u) => `${plain(u)}: ${plain(here.get(u))} here, ${plain(hubPool.get(u))} on the main portal`);
+  const plain = (v: string) => v.replace(/\s+/g, ' ').trim();
+  const kept = keptPools(pool, prefs.pool).map((k) => `${plain(k.person)}: ${plain(k.here)} here, ${plain(k.main)} on the main portal`);
 
   const modelLists: NonNullable<AppSettings['modelLists']> = {};
   const ofKind = (lists: AppSettings['modelLists'], kind: ModelListKind): Record<string, ModelTiers> =>
