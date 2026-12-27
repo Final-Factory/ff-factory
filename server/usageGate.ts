@@ -59,6 +59,8 @@ export interface GateFacts {
   pools: () => Iterable<[string, readonly GatePoolToken[]]>;
   /** The Claude accounts a worker of `person`'s may run on now, on `machineId` when it is known: their pool setting's, as granted (index.ts personPool). */
   personPool: (person: string, machineId?: string) => readonly GatePoolToken[];
+  /** The Claude accounts `person`'s pool setting offers, whatever role or machine each is granted to. */
+  offered: (person: string) => readonly GatePoolToken[];
   /** w9590: whether another provider has room for a person's work; `ownPool`: from their own sign-ins, whatever their setting. */
   otherProvider: (person: string, o: { ownPool?: boolean }) => boolean;
 }
@@ -75,10 +77,10 @@ const LABEL = /^(\S+) …\S{4}$/;
 /**
  * The pool a gate's ref names, answered for the person whose work waits (w11701): `serves` and `until` are those of the
  * accounts THEIR pool setting offers, not of the named account's owner, so a worker of ann's that stopped on bo's shared
- * account waits for an account ann's work may use. `theirs`: whether the named account is one of those. A token rotated since (its last
+ * account waits for an account ann's work may use.  A token rotated since (its last
  * four changed) is found by its name. With no person it is poolForRef's answer, the owner's pool.
  */
-export function gatePool(ref: string, who: GateWho | undefined, d: Pick<GateFacts, 'pools' | 'personPool'>): (UsagePool & { theirs?: boolean }) | undefined {
+export function gatePool(ref: string, who: GateWho | undefined, d: Pick<GateFacts, 'pools' | 'personPool'>): UsagePool | undefined {
   const pools = [...d.pools()];
   const p = poolForRef(ref, pools);
   if (!who) return p;
@@ -88,7 +90,16 @@ export function gatePool(ref: string, who: GateWho | undefined, d: Pick<GateFact
   const list = d.personPool(who.person, who.machineId);
   const serves = list.some((t) => t.priority);
   const until = serves ? undefined : firstFree(list.map((t) => t.view as PoolView));
-  return { person: named.person, ref: named.ref, serves, ...(until ? { until } : {}), theirs: list.some((t) => `${t.name} …${t.last4}` === named.ref) };
+  return { person: named.person, ref: named.ref, serves, ...(until ? { until } : {}) };
+}
+
+/**
+ * gatePool for a change of pool setting (Orchestrators.poolChanged), with `theirs`: whether the named account is one the
+ * person's setting offers. Its grants are not read: an account narrowed to another computer is no change of their setting.
+ */
+export function usagePoolOf(ref: string, who: GateWho | undefined, d: Pick<GateFacts, 'pools' | 'personPool' | 'offered'>): (UsagePool & { theirs?: boolean }) | undefined {
+  const p = gatePool(ref, who, d);
+  return p && who ? { ...p, theirs: d.offered(who.person).some((t) => `${t.name} …${t.last4}` === p.ref) } : p;
 }
 
 /** Whether work blocked on the usage gate `ref` may go on now, for `who` (gatePool); undefined when the ref names no vault pool. */

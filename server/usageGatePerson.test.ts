@@ -10,7 +10,7 @@ import path from 'node:path';
 import { BlockerWatch } from './blockerWatch.ts';
 import { TokenSwitch } from './tokenSwitch.ts';
 import { UsageTracker } from './usage.ts';
-import { gatePool, gateServes, type GateFacts, type GatePoolToken } from './usageGate.ts';
+import { gatePool, gateServes, usagePoolOf, type GateFacts, type GatePoolToken } from './usageGate.ts';
 import { Vault, fingerprintOf, newKeyText, type KeySource } from './vault.ts';
 import type { PoolView } from './tokenPool.ts';
 import type { PlanUsage, SessionInfo } from '../shared/types.ts';
@@ -48,10 +48,11 @@ async function world(t: Parameters<typeof setupOnMachine>[0]) {
   const facts: GateFacts = {
     pools: () => [...vault.pools(deps)].map(([p, list]): [string, GatePoolToken[]] => [p, list.map(token)]),
     personPool: (person, machineId) => vault.claudePoolFor(person, { ...deps, on: { role: 'workers', machineId }, poolPref: agents.poolOf(person) }).map(token),
+    offered: (person) => vault.claudePoolFor(person, { ...deps, poolPref: agents.poolOf(person) }).map(token),
     otherProvider: () => false,
   };
   agents.usageRef = (ref, who) => gatePool(ref, who, facts);
-  agents.usagePool = (ref, who) => gatePool(ref, who, facts);
+  agents.usagePool = (ref, who) => usagePoolOf(ref, who, facts);
   const label = (account: string) => {
     const e = vault.accountEntry(account);
     return e && `${e.name} …${e.last4}`;
@@ -177,6 +178,13 @@ test('w11701: an account granted to another computer or to standing agents only 
   assert.equal(gateServes('vault-ben-1', LOTH_PC, w.facts), false);
   assert.equal(gateServes('vault-ben-1', { person: 'lothsahn', machineId: 'other' }, w.facts), true);
   assert.equal(gateServes('vault-ben-1', { person: 'lothsahn' }, w.facts), true, 'no worker yet: it can start on the other computer');
+  // Blocked on it before it was narrowed: the pass at a portal start leaves the gate to the watch, which starts the worker.
+  assert.deepEqual(w.o.tokenStopBlocked(w.a.id, { ref: 'vault-ben-1', what: 'used up' }), ['w1']);
+  w.meter(LOTH1, reading(0));
+  assert.deepEqual(w.o.poolChanged(undefined, { quiet: true }), { released: [], moved: [] });
+  await w.watch.tick();
+  assert.equal(w.w1().status, 'active');
+  w.meter(LOTH1, reading(100, 30));
   w.vault.update('vault-ben-1', { machines: ['*'], roles: ['standing'] });
   assert.equal(gateServes('vault-ben-1', { person: 'lothsahn' }, w.facts), false);
 });

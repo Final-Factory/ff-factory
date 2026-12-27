@@ -132,7 +132,7 @@ import { scrubAtStart } from './scrubSecrets.ts';
 import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser, type PoolView } from './tokenPool.ts';
-import { gatePool, gateServes, type GateFacts, type GatePoolToken, type GateWho } from './usageGate.ts';
+import { gatePool, gateServes, usagePoolOf, type GateFacts, type GatePoolToken, type GateWho } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, servesPerson, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { vaultScopeOf } from '../shared/vaultScope.ts';
@@ -2278,7 +2278,7 @@ agents.blockerWatch = blockerWatch;
 // A usage gate keeps the pool's own name for its ref and the hold's end (w1126: "vault-lothsahn-1" never matched and never cleared).
 agents.usageRef = (ref, who) => usageRefOf(ref, who);
 // w8685: a usage gate naming a pool its person no longer runs on is released or moved when their pool setting changes.
-agents.usagePool = (ref, who) => gatePool(ref, who, gateFacts);
+agents.usagePool = (ref, who) => usagePoolOf(ref, who, gateFacts);
 // w8737: an owner's orchestrator lists and clears token-out marks (clear_token_mark); a clear polls at once, as the button does.
 agents.tokenMarks = {
   list: () => usage.outsList(),
@@ -6152,6 +6152,7 @@ const gateToken = (t: { entry: { name: string; last4: string }; priority: boolea
 const gateFacts: GateFacts = {
   pools: () => [...gatePoolsRaw()].map(([person, list]): [string, GatePoolToken[]] => [person, list.map(gateToken)]),
   personPool: (person, machineId) => personPool(person, { role: 'workers', machineId }).map(gateToken),
+  offered: (person) => personPool(person).map(gateToken),
   otherProvider: (person, o) => agents.otherProviderHasRoom('claude', person, o),
 };
 /**
