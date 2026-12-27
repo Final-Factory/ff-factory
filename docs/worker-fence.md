@@ -1313,7 +1313,7 @@ own `tmp/editor-<sandbox>`).
 | every OS | the guard, for a shell command or a Write or Edit that names the path (`server/tmpWriteFence.ts`) | refused | refused (w6008) |
 | Windows | the label of `<root>\tmp` (`machine/tempRootLock.ts`), for the worker and all it starts: nothing new right in `tmp` | the guard only ("Known gaps") | refused already: `%LOCALAPPDATA%\Temp` is Medium, workers are Low |
 | macOS | Seatbelt, for the worker and all it starts | refused by the per-slot fence (`slotFence` "on") | `/tmp` was closed; `/var/folders/.../T` closes with `ownTemp` "on" |
-| Linux | Landlock, for the worker and all it starts | refused by the per-slot fence (`slotFence` "on") | `/tmp` and `/dev/shm` stay open (below) |
+| Linux | Landlock, for the worker and all it starts | refused by the per-slot fence (`slotFence` "on") | `/tmp` is create-only (sockets, empty lock files, and `/tmp/.dotnet` allowed; file writes refused, leaving an empty file behind); `/dev/shm` stays open (below) |
 
 With `warn` nothing is refused: a write by path that `on` would refuse is noted to the worker and logged. What a child process
 would have been refused only shows in the audit. When the OS refuses one, a hook names the right folder in the next note, so a
@@ -1338,12 +1338,12 @@ what is left would each need a Windows account per worker or an AppContainer, wh
 | path | why |
 |---|---|
 | `tmp/unity` (Windows) | the sandbox editors' temp folder is shared, and a worker's batch Unity run uses it too |
-| `tmp/bench-status`, `tmp/bench.queue` | the bench tools' status files and timing lines when they run without a session folder or a daemon (tickets are in `daemon/bench.queue`) |
+| `tmp/bench-status`, `tmp/bench.queue` (Windows, and the daemon) | the bench tools' status files and timing lines when they run without a session folder or a daemon (tickets are in `daemon/bench.queue`). On Linux and macOS under `slotFence` "on", `tmp` is closed to sandbox workers except their own `ffa-<id>` and `editor-<sandbox>`, so `tmp/bench-status` and `tmp/bench.queue` are refused (measured on biscuit, w11729); sandbox workers use `tmp/ffa-<id>/bench-status` (`machine/benchQueue.ts`) |
 | `tmp/editor-<own sandbox>` (macOS, Linux) | its own editor's temp files and sockets |
 | build slots, player slots, compile caches, the attachment store, locks | not temp files: they are outside `tmp` and keep their own rules |
 | CI runners' `_tmp`, `runner-tmp`, the daemon's `tmp-daemon` | not written by workers |
 | `/var/folders/.../T/{xcrun_db*, TemporaryItems, .LINKS, com.apple.*}` and all of `.../C` (macOS) | Apple's frameworks write there whatever `TMPDIR` says |
-| `/tmp`, `/dev/shm` (Linux) | X11, Unity's and .NET's sockets have fixed names there. The guard refuses a typed path; a child's own write is counted by the audit |
+| `/tmp`, `/dev/shm` (Linux) | `/tmp` is create-only (`machine/writeLock.ts` `--create /tmp`, `--rw-nofollow /tmp/.dotnet`): Unity's and .NET's sockets, empty lock files and `/tmp/.dotnet` are allowed, while writing content to a file in `/tmp` is refused and leaves an empty file behind (measured on biscuit, w11729). `/dev/shm` stays writable through `/dev` for POSIX semaphores and shared memory. The guard refuses a typed path; a child's own entries are counted by the audit |
 
 **Known gaps**
 
@@ -1351,6 +1351,7 @@ what is left would each need a Windows account per worker or an AppContainer, wh
   refuses such a path in a shell command, a Write or an Edit; a child program that builds the path itself is not stopped, nor counted.
   What it leaves there goes with that folder in the clean-up.
 - A Gemini worker gets the same fences; its hooks give no notes.
+- Separate installs that are not child daemons of our main daemons (`light-tree` and `lens-scout` on BEAST and m3, `left-to-solve` on BEAST, and the audiology demo on BEAST) are Ben's own programs and are left untouched; "enforced on every computer" does not cover them (orchestrator, for lothsahn, 2026-12-27).
 
 **The audit** (`machine/tempAudit.ts`): every hour the daemon lists the temp root and the system temp folder, read only, and
 counts what is new and is not an `ffa-*` folder or an exception above. In the system folder only known programs are named; the rest is `<other>`, since it may be a person's. The first look is the baseline. New items go to the clean-up log
