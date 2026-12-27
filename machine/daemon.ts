@@ -45,6 +45,7 @@ import { logOffLoop } from './logThread.ts';
 import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
 import { raiseDaemonPriority } from './daemonPriority.ts';
 import { startLinkBeat, type LinkBeat } from './linkBeat.ts';
+import { startHandling, type Handling } from './handling.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfRebootAsync, writeAliveAsync, type PortalUnreachable } from './selfReboot.ts';
 import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
@@ -1375,6 +1376,8 @@ export class Daemon {
   private stallProfiler?: StallProfiler;
   /** w6555: the thread that sees the loop frozen while it is frozen (the loop watch can say so only after). */
   private freezeWatch?: FreezeWatch;
+  /** w11567: whose message is being handled, on disk for the daemon after a death. */
+  private handling?: Handling;
   /** w8416: the side beat thread (machine/linkBeat.ts): keeps the portal link while one long file call holds the main loop. */
   private linkBeat?: LinkBeat;
   private stopped = false;
@@ -6170,6 +6173,8 @@ export class Daemon {
   }
 
   start() {
+    this.portals.only.project.name = scopeOf(this.cfg);
+    this.handling = startHandling(appDirOfConfig(this.cfg), (line) => log(line));
     void this.light.emptyTrash().then((gone) => gone.length && log(`light folders: removed what a delete cut short left: ${gone.join(', ')}`));
     // The agents the daemon before this one left running (w605), before the hello names the live ones.
     try {
@@ -6720,6 +6725,7 @@ export class Daemon {
       bodyLimits: { 'eval/run': EVAL_BODY_LIMIT },
       ...(this.cfg.root ? { benchLock: benchLockDir(this.cfg.root) } : {}),
       log: (line) => log(line),
+      handling: this.handling,
     });
     this.rpc.start().catch((e: Error) => log(`daemon rpc: could not listen: ${e.message}; unity-slot and bench calls run ungated`));
   }
@@ -6764,6 +6770,7 @@ export class Daemon {
     this.loopWatch?.stop();
     this.stallProfiler?.stop();
     this.freezeWatch?.stop();
+    this.handling?.stop();
     this.linkBeat?.stop();
     this.slots.close();
     // Not on purpose (a redeploy, a restart, logging off): each agent keeps its restart marks (turnOpenSince), so the
@@ -6885,7 +6892,9 @@ export class Daemon {
       this.lastPong = Date.now();
       try {
         const m = JSON.parse(String(d)) as ToDaemon;
-        loopRun(`link ${m.type}`, () => inProject(this.portals.only.project, () => this.onMessage(m)));
+        const what = `link ${m.type}`;
+        const handle = () => this.onMessage(m);
+        loopRun(what, () => inProject(this.portals.only.project, () => (this.handling ? this.handling.run(what, handle) : handle())));
       } catch (e) {
         log('bad message:', (e as Error).message);
       }
