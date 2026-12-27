@@ -7039,6 +7039,8 @@ export class Daemon {
 
   /** Session records and transcript events are queued while disconnected, so a short outage loses nothing. */
   private out(msg: FromDaemon) {
+    // w11679: up now, so its own liveness speaks for it; left standing, the mark would keep the folder of a worker that ended soon after.
+    if (msg.type === 'session' && this.entries.get(msg.info.id)?.s.live) this.comingUp.delete(msg.info.id);
     const data = JSON.stringify(msg);
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.flush();

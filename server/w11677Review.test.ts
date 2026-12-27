@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { Daemon } from '../machine/daemon.ts';
 import { ClosedSince } from '../machine/closedSince.ts';
 import { SharedRootPeers } from '../machine/sharedRoot.ts';
@@ -368,6 +368,41 @@ test("w11679: a removed worker's folder gets its name back for a file seen once 
   removal(p).folderUser = async () => undefined;
   await removal(p).removeSessionTemp(A, dir, false, 'test');
   assert.deepEqual(fs.readdirSync(p.temp), []);
+});
+for (const how of [[], ['--depth=1']]) test(`w11679: a removed worker's clean ${how[0] ?? 'whole'} clone goes, though the look fetches a main that moved on`, async (t) => {
+  const p = place(t); const dir = p.folder(A); const w = repo(p, dir, ...how);
+  const seed = path.join(path.dirname(p.temp), 'seed');
+  fs.writeFileSync(path.join(seed, 'g'), '4'); g(seed, 'add', '.'); g(seed, 'commit', '-qm', '4'); g(seed, 'push', '-q', 'origin', 'HEAD:main');
+  age(dir);
+  let fetched = 0;
+  (p.i as unknown as { tempGit: unknown }).tempGit = async (cwd: string, args: string[], env?: Record<string, string>) => {
+    if (args.join(' ') === 'remote get-url origin') return { code: 0, stdout: 'https://github.com/o/r.git\n', stderr: '' };
+    if (args.includes('fetch')) fetched++;
+    const allow = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'protocol.file.allow', GIT_CONFIG_VALUE_0: 'always' };
+    return new Promise((ok) => execFile('git', ['-C', cwd, ...args], { env: { ...process.env, ...allow, ...env }, encoding: 'utf8' }, (e, stdout, stderr) => ok({ code: e ? Number(e.code) || 1 : 0, stdout, stderr })));
+  };
+  const says: string[] = [];
+  t.mock.method(console, 'log', (...a: unknown[]) => says.push(a.join(' ')));
+  await removal(p).removeSessionTemp(A, dir, false, 'test');
+  assert.deepEqual([fetched > 0, there(dir)], [true, false], says.join('\n'));
+});
+test('w11679: a worker that came up is no longer starting, and its folder goes once it is closed', async (t) => {
+  const p = place(t); const dir = p.folder(A);
+  const i = p.i as unknown as { noteComingUp(id: string): void; out(m: object): void; entries: Map<string, unknown> };
+  i.noteComingUp(A); p.pass(60);
+  assert.ok(!(await go(p, dir)).removed.length, 'starting');
+  i.entries.set(A, { s: { live: false, info: { id: A } } });
+  i.out({ type: 'session', info: { id: A }, live: false });
+  assert.ok(!(await go(p, dir)).removed.length, 'not up yet');
+  i.entries.set(A, { s: { live: true, info: { id: A } } });
+  i.out({ type: 'session', info: { id: A }, live: true });
+  i.entries.delete(A);
+  assert.equal((await go(p, dir)).removed.length, 1);
+});
+test('w11679: a file git was told to see no change in keeps the clone only once it is edited', async (t) => {
+  const p = place(t); const dir = p.folder(A); const w = repo(p, dir);
+  g(w, 'update-index', '--assume-unchanged', 'f'); age(dir); p.pass(60);
+  assert.equal((await go(p, dir)).removed.length, 1);
 });
 test("w11679: a removed worker's folder waits for the word of another daemon that restarts", async (t) => {
   const p = place(t); const q = peer(p); const dir = p.folder(A);

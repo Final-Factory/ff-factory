@@ -125,12 +125,20 @@ async function savedInBuild(dir: string, f: string): Promise<string[]> {
   return top.filter((n) => n.isFile() && SAVED_IN_BUILD.test(n.name)).map((n) => `${f}${n.name}`);
 }
 
-/** The files git was told to see no change in (assume-unchanged, skip-worktree) and that are there: no status names an edit in one. */
+/** The files git was told to see no change in (assume-unchanged, skip-worktree) that differ from what it holds: no status names an edit in one. */
 async function unseenEditsWhy(dir: string): Promise<string | undefined> {
-  const flagged = (await cloneGit(dir, ['ls-files', '-v', '-z'], 5 * 60_000)).split('\0').filter((l) => /^[a-zS] /.test(l)).map((l) => l.slice(2));
-  const there: string[] = [];
-  for (const f of flagged) if (await fs.promises.lstat(path.join(dir, f)).then(() => true, (e: NodeJS.ErrnoException) => e.code !== 'ENOENT' && e.code !== 'ENOTDIR')) there.push(f);
-  return there.length ? `git was told to see no change in ${there.length} of its files (${there.slice(0, 3).join(', ')})` : undefined;
+  const flagged = (await cloneGit(dir, ['ls-files', '-v', '-s', '-z'], 5 * 60_000)).split('\0').flatMap((l) => {
+    const m = /^[a-zS] \d+ (\w+) \d\t([^]+)$/.exec(l);
+    return m ? [{ sha: m[1]!, f: m[2]! }] : [];
+  });
+  const edited: string[] = [];
+  let asked = 0;
+  for (const { sha, f } of flagged) {
+    if (await fs.promises.lstat(path.join(dir, f)).then(() => false, (e: NodeJS.ErrnoException) => e.code === 'ENOENT' || e.code === 'ENOTDIR')) continue;
+    const same = ++asked <= 200 && (await cloneGit(dir, ['hash-object', '--', f]).catch(() => '')).trim() === sha;
+    if (!same) edited.push(f);
+  }
+  return edited.length ? `git was told to see no change in ${edited.length} of its files that may hold one (${edited.slice(0, 3).join(', ')})` : undefined;
 }
 
 /**

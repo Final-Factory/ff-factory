@@ -1288,7 +1288,7 @@ there with no `temp_dir`.
 enough for its folder to go, with the notes beside it. Now it stays, with the reason in the log, while it holds a **loose file** (one in no
 repository) or a **file git ignores** (`machine/closedTempUnsaved.ts`), at any depth. What a tool makes again does not count: build
 folders, package caches, Claude Code's own files. A file somebody saved at the top of a build folder does (`target/bench.csv`, `build/.env`,
-`dist/notes.md`), and so does a file git was told to see no change in (`--assume-unchanged`, `--skip-worktree`). A folder that cannot be read
+`dist/notes.md`), and so does an edited file git was told to see no change in (`--assume-unchanged`, `--skip-worktree`). A folder that cannot be read
 stays. The rule that packs what is left (w11194, below) saves such a folder whole after 48 hours, 24 while the disk is low, and only then
 deletes it; not one over its limit of 1 GB, a removed worker's, or a Git Bash leftover: those stay until a person looks. The same check guards the bulk of a finished worker that
 said no DONE, the sweep of stopped workers' folders, a removed worker's folder, and the Git Bash leftovers on Windows.

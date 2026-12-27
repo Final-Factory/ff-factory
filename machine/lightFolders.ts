@@ -870,8 +870,9 @@ export const canFetchFrom = (name: string): boolean => !/^-|[=\s\p{Cc}~^:?*[\\]/
  */
 async function newestTrunks(repo: string, git: GitRun, tips: { now: string; name: string }[]): Promise<{ has: string[]; git: GitRun; done: () => Promise<void> }> {
   let scratch: string | undefined;
+  let dated: (() => Promise<void>) | undefined;
   const done = async (): Promise<void> => {
-    if (scratch) await removeTree(scratch).catch(() => undefined);
+    if (scratch) await removeTree(scratch).then(dated).catch(() => undefined);
   };
   const has: string[] = [];
   const names = [...new Set(tips.map((t) => t.name))].filter(canFetchFrom);
@@ -881,6 +882,9 @@ async function newestTrunks(repo: string, git: GitRun, tips: { now: string; name
     const dir = gitFolderOf(repo);
     const objects = dir && objectsOf(path.resolve(dir));
     if (!objects || isLink(objects)) return { has, git, done };
+    // w11679: this look is no write of the worker's, and one made meanwhile has a date of its own further in.
+    const was = await fs.promises.stat(objects);
+    dated = () => fs.promises.utimes(objects, was.atime, was.mtime);
     scratch = await fs.promises.mkdtemp(path.join(objects, FETCH_DIR));
     const env = { GIT_OBJECT_DIRECTORY: scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects };
     const conf = [...DOWNLOAD_LIMITS, '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'fetch.writeCommitGraph=false'];
