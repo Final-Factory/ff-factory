@@ -141,7 +141,7 @@ import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, result
 import { SLOT_GRANT_MS, promisesSlot, withoutSlotPromise } from './ffuSlotWait.ts';
 import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
-import { firstStart, hadWorker, limitedRepoOf, OPEN_PR_RELEASES, OPEN_PR_TURN_AGAIN_MS, OPEN_PR_TURN_MS, openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, waitedOnByStarted, type OpenPrCount, type OpenPrPlan } from './openPrLimit.ts';
+import { firstStart, hadWorker, limitedRepoOf, OPEN_PR_RELEASES, OPEN_PR_TURN_MS, openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, waitedOnByStarted, type OpenPrCount, type OpenPrPlan } from './openPrLimit.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
 import { LET_GO, PLACES_SLICE, runSliced, runWhole, type Steps } from './slices.ts';
@@ -12620,10 +12620,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * OPEN_PR_RELEASES a look, since each works the plans out again (a raised limit that freed 400 at once took 6.5 s).
    */
   openPrPass(): [string, string][] {
-    for (const [id, turn] of this.openPrTurns) {
-      if (turn < OPEN_PR_TURN_MS || this.store.work.get(id)?.status !== 'blocked') continue;
-      if (this.now().getTime() - (this.openPrLast.get(id) ?? 0) >= OPEN_PR_TURN_AGAIN_MS) this.openPrTurns.delete(id);
-    }
     const plans = this.openPrPlans() ?? { of: () => undefined, all: new Map<string, { plan: OpenPrPlan; candidates: WorkItem[] }>() };
     const now = this.now().getTime();
     const since = Math.min(OPEN_PR_TURN_MS / 10, Math.max(0, now - (this.openPrPassAt ?? now)));
@@ -12662,14 +12658,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       else if (!at || at.exempt || !at.candidate) this.releaseOpenPr(w, at?.exempt ?? 'no limit applies to it now');
       else if (at.plan.free.has(w.id)) {
         this.openPrLast.set(w.id, now);
+        this.openPrTurns.set(w.id, (this.openPrTurns.get(w.id) ?? 0) + 60_000);
         this.releaseOpenPr(w, `it is its turn: ${at.plan.what}`, true);
       }
       else continue;
       did.push([w.id, `no longer held on open pull requests${at?.exempt ? ` (${at.exempt})` : ''}`]);
-    }
-    // All had their turn: those still held begin again. Last, so that no release is read against turns it was not made by.
-    for (const { candidates: of } of plans.all.values()) {
-      if (of.every((w) => (this.openPrTurns.get(w.id) ?? 0) >= OPEN_PR_TURN_MS)) for (const w of of) if (w.status === 'blocked') this.openPrTurns.delete(w.id);
     }
     return did;
   }

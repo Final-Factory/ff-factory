@@ -489,6 +489,9 @@ function minutes(t: Parameters<typeof setup>[0], open: number) {
   return { ...e, look, begin };
 }
 
+const sweepOf = (e: ReturnType<typeof minutes>) =>
+  new LedgerSweep({ cfg: e.cfg, store: e.store, orchestrators: e.o, repos: async () => [], prs: async () => [], viewPr: async () => undefined, resume: () => {}, limitsClear: () => true, appRepo: async () => undefined, portalSha: () => undefined, daemons: () => [], contains: async () => undefined, now: () => e.at.now } as any);
+
 test('w11690: an urgent request that had its turn is let go at every place, however many ordinary ones had theirs', (t) => {
   const e = minutes(t, 24);
   putRequests(e.store, [row(1, { priority: 'urgent' }), ...Array.from({ length: 6 }, (_, i) => row(i + 2))]);
@@ -549,8 +552,43 @@ test('w11690: the ledger cleanup does not stall a New request just let go after 
   e.look(24);
   assert.equal(e.status('w1'), 'new');
   e.look(24);
-  const sweep = new LedgerSweep({ cfg: e.cfg, store: e.store, orchestrators: e.o, repos: async () => [], prs: async () => [], viewPr: async () => undefined, resume: () => {}, limitsClear: () => true, appRepo: async () => undefined, portalSha: () => undefined, daemons: () => [], contains: async () => undefined, now: () => e.at.now } as any);
+  const sweep = sweepOf(e);
   t.after(() => sweep.close());
   await sweep.run();
   assert.equal(e.status('w1'), 'new');
+});
+
+test('w11690: older requests that cannot start and had their turn hours ago do not keep a new one from its place', (t) => {
+  const e = minutes(t, 24);
+  putRequests(e.store, Array.from({ length: 8 }, (_, i) => row(i + 1)));
+  for (let n = 0; n < 31 * 8; n++) e.look(24);
+  putRequests(e.store, [row(50)]);
+  e.look(25);
+  assert.equal(e.status('w50'), 'blocked');
+  assert.ok(e.look(24).includes('w50'));
+});
+
+test('w11690: places that each last one look still count toward a turn, so the next request gets one', (t) => {
+  const e = minutes(t, 25);
+  putRequests(e.store, [row(1), row(2)]);
+  let cycles = 0;
+  for (e.look(25); cycles < 60 && !e.look(24).includes('w2'); cycles++) e.look(25);
+  assert.ok(cycles <= 31, `w2 went after ${cycles} places`);
+});
+
+test('w11690: a request let go every hour is still found superseded by finished work', async (t) => {
+  const e = minutes(t, 25);
+  putRequests(e.store, [
+    row(1, { title: 'Release 0.50.0.50', brief: '/ff-agents:ci-release' }),
+    row(2, { title: 'Release 0.50.0.58', brief: '/ff-agents:ci-release', status: 'done', updatedAt: ago(0), queuedFor: undefined }),
+  ]);
+  for (let h = 0; h < 30; h++) {
+    e.look(25);
+    e.at.now += 58 * MIN;
+    e.look(24);
+  }
+  const sweep = sweepOf(e);
+  t.after(() => sweep.close());
+  await sweep.run();
+  assert.deepEqual([e.status('w1'), e.store.work.get('w1')!.stalled?.kind], ['stalled', 'superseded']);
 });

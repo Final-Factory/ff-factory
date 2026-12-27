@@ -23,7 +23,7 @@ export const OPEN_PR_TRICKLE_MS = 15 * 60_000;
 export const OPEN_PR_PENDING_MS = 24 * 60 * 60_000;
 /** A request free to start this long without starting (its computers are busy) no longer keeps the place from the next one. */
 export const OPEN_PR_TURN_MS = 30 * 60_000;
-/** One held this long since its turn or its last release gets a new turn, so none waits for good behind one that cannot start. */
+/** One held this long since its turn or its last release goes beside those that had none, so none waits for good behind one that cannot start. */
 export const OPEN_PR_TURN_AGAIN_MS = 2 * 60 * 60_000;
 
 /** The most held requests one look lets go: the rest go in the next minutes, highest first. */
@@ -221,6 +221,9 @@ export function planOpenPrs(x: {
   for (const w of order.filter((o) => had(o) && heldOn(o)).sort((a, b) => priorityRank(b.priority) - priorityRank(a.priority) || (x.last.get(a.id) ?? 0) - (x.last.get(b.id) ?? 0))) {
     if (kept.filter((k) => atLeast(k.priority, w.priority)).length + again.length < room) again.push(w);
   }
-  const free = new Set([...order.filter((w) => !had(w)).slice(0, room), ...kept, ...again].map((w) => w.id));
+  // Held two hours since: beside the others, never in the place of one that had no turn yet.
+  const overdue = order.filter((w) => had(w) && heldOn(w) && now - (x.last.get(w.id) ?? 0) >= OPEN_PR_TURN_AGAIN_MS)
+    .sort((a, b) => (x.last.get(a.id) ?? 0) - (x.last.get(b.id) ?? 0)).slice(0, Math.max(0, room - kept.filter((k) => now - (x.last.get(k.id) ?? 0) < OPEN_PR_TURN_MS).length));
+  const free = new Set([...order.filter((w) => !had(w)).slice(0, room), ...kept, ...again, ...overdue].map((w) => w.id));
   return { repo, limit, room, free, what, ...(unknown ? { unknown } : {}) };
 }
