@@ -39,6 +39,9 @@ const SHELL = /^(?:bash|sh|zsh|dash|ksh)$/i;
 const READS = /^(?:echo|printf|e?grep|fgrep|rg|ag|cat|head|tail|less|jq|wc|sort|uniq|cut|diff|cmp|ls|test|\[|which|type|git|gh|ff-pr|sed|[gmn]?awk|cp|mv|rm|mkdir|touch|chmod|ln|stat|file|du|tee|read)$/i;
 const MAX_NESTED = 4;
 
+/** An interpreter named anywhere in a text. */
+const INTERPRETER_WORD = /(?:^|[\s/;|&])(?:python[\d.]*|py|node|(?:ba|z)?sh|pwsh|powershell|ruby|perl|deno|bun|tsx|ts-node)(?=\s|$)/i;
+
 const nameOf = (w: string) => w.replace(/\\/g, '/').split('/').pop()!.replace(/\.exe$/i, '');
 
 /** A program and the words handed to it: `by` its file, `-` for standard input, else `text`, the program itself. */
@@ -77,53 +80,21 @@ const startsOf = (text: string) => [...text.matchAll(STARTS)];
 const startsOther = (text: string): boolean =>
   startsOf(text).some((m) => !(m[1] && READS.test(nameOf(m[1]))) || /[;&|]/.test(m[2] ?? '') || INTO_INTERPRETER.test(text.slice(m.index, m.index + 400)));
 
-/** Where the awk string that opens at `i` closes: its quote or the end of the program. */
-function awkStringEnd(p: string, i: number): number {
-  for (i++; i < p.length && p[i] !== '"'; i++) if (p[i] === '\\') i++;
-  return i;
-}
-
-/** What an awk program hands a shell: all of a `system(…)`, whose parts awk joins, and its strings when it pipes to or from a command. */
+/**
+ * What an awk program that starts commands (`system(…)`, a pipe) may hand a shell: all of its text, as awk joins a command
+ * from parts. Quotes and brackets are taken out rather than followed, once as spaces and once with brackets as separators.
+ */
 function awkStarts(program: string): string[] {
-  const plain = (t: string) => t.replace(/\\?["'`,[\]()]/g, ' ');
-  const out: string[] = [];
-  const call = /\bsystem\s*\(/g;
-  for (let m = call.exec(program); m; m = call.exec(program)) {
-    let i = call.lastIndex;
-    for (let depth = 1; i < program.length; i++) {
-      if (program[i] === '"') i = awkStringEnd(program, i);
-      else if (program[i] === '(') depth++;
-      else if (program[i] === ')' && !--depth) break;
-    }
-    out.push(plain(program.slice(call.lastIndex, i)));
-    call.lastIndex = i;
-  }
-  const into: string[] = [];
-  let read = 0;
-  for (const m of program.matchAll(/(?<!\|)\|&?\s*\\?"/g)) {
-    const quote = m.index + m[0].length - 1;
-    if (quote < read) continue; // inside the string read last
-    read = awkStringEnd(program, quote);
-    into.push(program.slice(quote + 1, read));
-  }
-  if (!into.length && !/\|&?\s*getline\b/.test(program)) return out;
-  out.push(...into.map(plain));
-  // A file's name alone is data (`$1 == "a.ts"`), unless it is the command itself or a shell reads what is printed.
-  const shell = into.some((c) => /^\s*(?:\S*\/)?(?:ba|z|da|k)?sh\b/.test(c));
-  for (let i = program.indexOf('"'); i >= 0; i = program.indexOf('"', i + 1)) {
-    const end = awkStringEnd(program, i);
-    const text = program.slice(i + 1, end);
-    if (shell || /\S\s+\S/.test(text) || /^\s*\|&?\s*getline\b/.test(program.slice(end + 1, end + 40))) out.push(plain(text));
-    i = end;
-  }
-  return out;
+  if (!/\bsystem\s*\(|\|/.test(program)) return [];
+  const bare = program.replace(/\\?["'`,]/g, ' ');
+  return [' ', ' ; '].map((by) => bare.replace(/[(){}[\]]/g, by)).filter((t) => INTERPRETER_WORD.test(t));
 }
 
 const MAX_MODULES = 20;
 const MAX_LOOKUPS = 400;
 /** The files that may hold the modules a program imports from its own folders: Python's by name, the others by `./`. */
-function modulesOf(text: string, dir: string, python: boolean): string[] {
-  if (!python) return [...text.matchAll(/(?:\bfrom|\bimport|\brequire\s*\()\s*["'](\.{1,2}\/[^"'\n]+)["']/g)].flatMap((m) => (SCRIPT.test(m[1]) ? [m[1]] : ['.js', '.ts', '.mjs', '.cjs', '/index.js', '/index.ts'].map((e) => m[1] + e))).map((f) => dir + f);
+function modulesOf(text: string, dir: string, python: boolean, how = /(?:\bfrom|\bimport|\brequire\s*\()\s*["'](\.{1,2}\/[^"'\n]+)["']/g): string[] {
+  if (!python) return [...text.matchAll(how)].flatMap((m) => (SCRIPT.test(m[1]) ? [m[1]] : ['.js', '.ts', '.mjs', '.cjs', '/index.js', '/index.ts'].map((e) => m[1] + e))).map((f) => dir + f);
   const names: string[] = [];
   for (const m of text.matchAll(/(?:^|[;:])[ \t]*(?:from[ \t]+([\w.]+)[ \t]+import[ \t]+\(?([\w, \t]*)|import[ \t]+([\w., \t]+))/gm)) {
     const listed = (m[2] ?? m[3]).split(',').map((n) => n.trim().split(/\s/)[0]).filter(Boolean).slice(0, MAX_LOOKUPS);
@@ -140,8 +111,9 @@ function withModules(own: string | undefined, file: string, textOf: (s: string) 
   const texts = [own];
   const seen = new Set([file]);
   const next = [{ text: own, file }];
-  for (const at of next) {
-    for (const f of modulesOf(at.text, at.file.replace(/[^\\/]*$/, ''), !/\.[cm]?[jt]s$/i.test(at.file))) {
+  const later: string[] = [];
+  const follow = (files: string[]) => {
+    for (const f of files) {
       if (seen.has(f) || texts.length > MAX_MODULES || seen.size > MAX_LOOKUPS) continue;
       seen.add(f);
       const text = textOf(f);
@@ -149,6 +121,13 @@ function withModules(own: string | undefined, file: string, textOf: (s: string) 
       texts.push(text);
       next.push({ text, file: f });
     }
+  };
+  for (const at of next) {
+    const dir = at.file.replace(/[^\\/]*$/, '');
+    const python = !/\.[cm]?[jt]s$/i.test(at.file);
+    follow(modulesOf(at.text, dir, python));
+    if (!python) later.push(...modulesOf(at.text, dir, false, /\bimport\s*\(\s*["'](\.{1,2}\/[^"'\n]+)["']/g));
+    if (at === next.at(-1)) follow(later.splice(0)); // last, so that they never take the place of a plain import
   }
   return texts;
 }

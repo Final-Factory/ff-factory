@@ -144,14 +144,15 @@ test('w11665 item 8: a file a command only names is no script it runs', () => {
     'reexp.py': 'import sys\nfrom handson import run\nrun([sys.executable, sys.argv[1]])',
     'handson.mjs': 'import { spawnSync } from "node:child_process";\nexport { spawnSync } from "node:child_process";\nexport const root = () => spawnSync("git", ["rev-parse"]);',
     'reexp.mjs': 'import { spawnSync } from "./handson.mjs";\nspawnSync(process.execPath, process.argv.slice(2));',
+    'later.mjs': 'const { launch } = await import("./helper.mjs");\nlaunch(process.argv[2]);',
     'tryimp.py': 'import sys\ntry: from helper import launch\nexcept ImportError: pass\nlaunch(sys.argv[1])',
   };
   const awkRuns = ['system("cd " $1 " && python3 jobs.py")', 'system("echo (" $1 "); python3 jobs.py " $1)', 'system(sprintf("python3 jobs.py %s", $1))', 'system("timeout " $2 " python3 jobs.py " $1)', 'print $1 | "python3 jobs.py"', '"python3 jobs.py" | getline x'];
   const awkReads = ['print "see jobs.py", $1', 'system("wc -l " $1); n = "jobs.py"', 'print $1 | "sort -u"', 'if (/a|b/ || $1 == "jobs.py") n++'];
   const read = (f: string) => (/guard\.ts$|jobs\.py$/.test(f) ? 'await Promise.all(xs.map((x) => run(["gh", "api", x])))' : outer[path.posix.basename(f)]);
   const runners = [...['text.py', 'piped.py', 'alias.py', 'viahelper.py', 'pkghelper.py', 'manyimports.py'].map((f) => `python3 ${f} jobs.py`), 'node alias.mjs jobs.py', 'node viahelper.mjs jobs.py', 'node extless.mjs jobs.py', 'python3 -c "import sys; from helper import launch; launch(sys.argv[1])" jobs.py', `awk 'BEGIN { system("python3 jobs.py") }'`, 'python3 path.py jobs.py', 'python3 sub.py jobs.py', 'python3 named.py --file=jobs.py', 'node load.mjs jobs.py', 'node spawn.mjs jobs.py', 'bash with.sh jobs.py', 'python3 - jobs.py < path.py', "python3 - jobs.py <<'E'\nimport runpy, sys\nrunpy.run_path(sys.argv[1])\nE", 'python3 unread.py jobs.py', 'python3 sub.py "python3 jobs.py"', `bash -c 'python3 "$0"' jobs.py`];
-  runners.push('python3 reexp.py jobs.py', 'node reexp.mjs jobs.py', 'python3 tryimp.py jobs.py');
-  awkRuns.push('system(sprintf("python3 jobs.py %s", substr($1, 2)))', 'system(sprintf("python3 jobs.py (%s)", $1))', 'system("cd " substr($1, index($1, "/")) " && python3 jobs.py")', 'if (/"/) print $1 | "python3 jobs.py"', 'print "python3 jobs.py" | "sh"');
+  runners.push('python3 reexp.py jobs.py', 'node reexp.mjs jobs.py', 'python3 tryimp.py jobs.py', 'node later.mjs jobs.py');
+  awkRuns.push('print $1 | ("python3 jobs.py " $1)', 'print $1 | "python3 " "jobs.py"', 'if (/"/) while (("python3 jobs.py" | getline l) > 0) print l', 'system(sprintf("python3 jobs.py %s", substr($1, 2)))', 'system(sprintf("python3 jobs.py (%s)", $1))', 'system("cd " substr($1, index($1, "/")) " && python3 jobs.py")', 'if (/"/) print $1 | "python3 jobs.py"', 'print "python3 jobs.py" | "sh"');
   awkReads.push('if ($1 == "server/guard.ts") print $2 | "sort -u"', '"date +%s" | getline d; if ($1 == "server/guard.ts") print d', 'print $1, "server/guard.ts" | "sort"', 'print "server/guard.ts" | "cat 1>&2"');
   for (const c of [...runners, 'python3 beside.py jobs.py', 'node beside.mjs jobs.py', ...awkRuns.map((a) => `awk '{ ${a} }' dirs.txt`)]) assert.ok(fanOutRefusal(c, {}, '/w', read), c);
   for (const c of ['python3 reader.py jobs.py', ...awkReads.map((a) => `awk '{ ${a} }' count.py`)]) assert.equal(fanOutRefusal(c, {}, '/w', read), undefined, c);
