@@ -1297,7 +1297,7 @@ notes, tables, results, logs, pictures, clips, scripts, archives, saves and secr
 | Folder | Where it looks |
 |---|---|
 | a cargo `target` (by name, or by what cargo writes in it) | the top, and every folder in it that cargo, its plugins or ffu's scripts do not make |
-| a game player build, whatever its name (a folder holding `UnityPlayer.dll` or `.so`, or an `.app`), also inside a `build` folder (w11712) | all of it but the program's own parts: `*_Data`, `MonoBleedingEdge`, `D3D12`, `*_DoNotShip`, `*_BackUpThisFolder*`, a Mac bundle's `Contents`, and what the game's build steps add (`AgentKit/`, the `.csv` files at the top of `Localization/`) |
+| a game player build, whatever its name (a folder holding `UnityPlayer.dll` or `.so`, or an `.app`), also inside a `build` folder (w11712) | all of it but the program's own parts: `*_Data`, `MonoBleedingEdge`, `D3D12`, `*_DoNotShip`, `*_BackUpThisFolder*`, a Mac bundle's `Contents`, and what the game's build steps add (`AgentKit/`, the `.csv` files at the top of `Localization/`, which on a Mac lies beside the `.app`) |
 | `build`, `builds`, `dist` | all of it but copied packages and a program's own parts; beside a web page's `index.html` only notes, tables, archives, patches and secrets count |
 | another folder with a `CACHEDIR.TAG`, in no repository | the top, and every folder in it not named like a cache's version (`wheels-v5`) |
 | `Library`, `obj`, `node_modules`, `.venv`, `venv` | the top |

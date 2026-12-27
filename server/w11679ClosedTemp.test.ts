@@ -83,8 +83,12 @@ test("w11679: a removed worker's folder gets its name back for a file seen once 
   assert.deepEqual([fs.readdirSync(p.temp), there(path.join(dir, 'late.md'))], [[path.basename(dir)], true]);
   fs.rmSync(path.join(dir, 'late.md'));
   removal(p).folderUser = async () => undefined;
+  // Why it was kept, for a run where it does not go: Windows CI, 2026-12-27, once (w11712).
+  const kept: string[] = []; const log = (p.i as unknown as { deleteLog: { kept(f: { why: string }): void } }).deleteLog;
+  log.kept = (f) => { kept.push(f.why); };
+  await new Promise((r) => setTimeout(r, 200)); // the test's own delete of late.md is not to read as a change during the look
   await removal(p).removeSessionTemp(A, dir, false, 'test');
-  assert.deepEqual(fs.readdirSync(p.temp), []);
+  assert.deepEqual([fs.readdirSync(p.temp), kept], [[], []]);
 });
 for (const how of [[], ['--depth=1']]) test(`w11679: a removed worker's clean ${how[0] ?? 'whole'} clone goes, though the look fetches a main that moved on`, async (t) => {
   const p = place(t); const dir = p.folder(A); const w = repo(p, dir, ...how);

@@ -83,6 +83,8 @@ export async function savedInBuildFolder(dir: string, o: { name?: string; max?: 
     // A web page's own pictures and data lie beside it, so in such a bundle only notes and tables say that somebody saved them.
     const bundle = inBundle || (kind === 'output' && has('index.html') && es.some((e) => (e.isDirectory() && /^(?:assets|js|css|static|_next)$/i.test(e.name)) || (e.isFile() && /\.(?:m?js|css)$/i.test(e.name))));
     const counts = kind === 'tool' || bundle ? note : kind === 'editor' ? (n: string) => note(n) || (result(n) && !/\.(?:json|db|log|ya?ml)$/i.test(n)) : result;
+    // A Mac release's Localization/ lies beside its .app, not in it.
+    const besideProgram = (kind === 'player' && top) || es.some((e) => e.isDirectory() && /\.app$/i.test(e.name));
     for (const e of es) {
       if (found.length >= max) return;
       if (e.isFile() && counts(e.name) && !(texts && /\.csv$/i.test(e.name))) found.push(`${rel}${e.name}`);
@@ -96,7 +98,7 @@ export async function savedInBuildFolder(dir: string, o: { name?: string; max?: 
       if (kind === 'cargo' && inside.some((x) => CARGO_PROFILE.has(x.name))) continue;
       // A player build inside a build folder (build/win/) is read as one too.
       const player = isPlayer(e.name, inside.map((x) => x.name));
-      await walk(p, `${rel}${e.name}/`, player ? 'player' : kind, inside, bundle, player, kind === 'player' && top && /^localization$/i.test(e.name));
+      await walk(p, `${rel}${e.name}/`, player ? 'player' : kind, inside, bundle, player, besideProgram && /^localization$/i.test(e.name));
     }
   };
   const es = await list(dir);

@@ -51,6 +51,13 @@ for (const kind of Object.keys(BUILDS)) {
     assert.deepEqual((await savedInBuildFolder(b)).sort(), ['a.md', `${name}/b.md`]);
   });
 }
+test("a Mac release's own Localization/ beside its .app counts for nothing in builds/, a table elsewhere does", async (t) => {
+  const b = path.join(place(t).folder(A), 'builds'); const out = path.join(b, 'mac', 'FinalFactory_1_StandaloneOSX');
+  build(path.join(out, 'finalfactory.app'), 'mac.app'); for (const f of ['fr.csv', 'README.md']) put(path.join(out, 'Localization', f));
+  assert.deepEqual(await savedInBuildFolder(b), []);
+  put(path.join(out, 'bench.csv')); put(path.join(out, 'Localization', 'notes.md')); put(path.join(b, 'Localization', 'de.csv'));
+  assert.deepEqual((await savedInBuildFolder(b)).sort(), ['Localization/de.csv', 'mac/FinalFactory_1_StandaloneOSX/Localization/notes.md', 'mac/FinalFactory_1_StandaloneOSX/bench.csv']);
+});
 for (const name of ['player', 'build']) for (const note of [true, false]) test(`the oldest of 3 builds called ${name}, waiting worker, 7 h, note=${note}`, async (t) => {
   const p = place(t); const dir = p.folder(A); waiting(p); const all = ['1', '2', '3'].map((n) => path.join(dir, n, name));
   for (const b of all) { build(b); if (note) put(path.join(b, 'notes.md')); }
