@@ -56,7 +56,7 @@ test('off: an owner signs in from anywhere with the password alone; nothing is r
   const { a, told } = await setup(t, 'off');
   const r = await a.login(req(viaFunnel()), 'ben', 'the owners password');
   assert.ok(r.ok);
-  assert.equal(r.deviceCookie, undefined, 'no device cookie while it is off');
+  assert.ok(r.deviceCookie, 'it is known at its next sign-in (w10947), and nothing is recorded for approval');
   assert.equal(a.user(req({ cookie: cookieOf(r.cookie) })), 'ben');
   assert.deepEqual(a.deviceList(), []);
   assert.deepEqual(a.deviceLogList(), []);

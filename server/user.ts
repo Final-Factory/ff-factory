@@ -10,8 +10,6 @@
 // w8913 (docs/multi-project.md §3.2): --admin / --no-admin set the portal's admin, and --projects
 // "final-factory=owner,wingman=member" sets the projects a login may enter ("" for none); w8944: --portal / --no-portal
 // set whether it manages the portal (the hub's vault, devices, Portal settings). All keep the password.
-import fs from 'node:fs';
-import path from 'node:path';
 import readline from 'node:readline';
 import { parseArgs } from 'node:util';
 import { loadConfig } from './config.ts';
@@ -56,11 +54,8 @@ if (values.admin || values['no-admin'] || values.portal || values['no-portal'] |
 } else if (values.link) {
   const hours = values.hours === undefined ? 24 : Number(values.hours);
   if (!(hours > 0 && hours <= 168)) throw new Error('--hours: more than 0, at most 168');
-  const { token, expires } = auth.mintPasswordLink(username, hours * 3600 * 1000);
-  const base = (cfg.publicUrl ?? `http://localhost:${cfg.port}`).replace(/\/+$/, '');
-  const file = path.join(cfg.dataDir, `password-link-${username}.txt`);
-  fs.writeFileSync(file, `${base}/set-password#t=${token}\n`, { mode: 0o600 });
-  console.log(`one-time set-password link for ${username} (token …${token.slice(-4)}, until ${new Date(expires).toISOString()}) written to ${file}`);
+  const { file, expires, last4 } = auth.keepPasswordLink(username, cfg.publicUrl ?? `http://localhost:${cfg.port}`, hours * 3600 * 1000);
+  console.log(`one-time set-password link for ${username} (token …${last4}, until ${new Date(expires).toISOString()}) written to ${file}; the admin's Settings > Projects & People shows it too`);
 } else if (values['keep-password']) {
   auth.setProfile(username, profile);
   console.log(`saved ${say(username)}; password and sessions unchanged`);

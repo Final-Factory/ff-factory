@@ -4,6 +4,9 @@ import { expect, openPortalSettings, signIn, test, uniqDigits } from './fixtures
 const ADMIN = 'boss';
 const ADMIN_PASSWORD = 'e2e-password-975';
 
+// A page's service worker takes the requests past page.route in WebKit.
+test.use({ serviceWorkers: 'block' });
+
 /**
  * w8938: the admin's People list is a card per person, with a named role per project, not a table with a column per
  * project. The table was wider than the sheet on a phone (and would be on a desktop from the third project), and the
@@ -60,7 +63,21 @@ test("the admin's People list fits the sheet, and a password link opens in its p
   await card.getByRole('button', { name: 'Password link' }).click();
   await expect(card.getByTestId('person-link')).toBeInViewport();
   await card.getByTestId('person-link').getByRole('button', { name: 'Done' }).click();
+
+  // w10947: a link a CLI or an orchestrator made waits in the person's card, and only the admin's click shows it.
+  const expires = Date.now() + 3600_000;
+  await page.route('**/api/admin/people', async (r) => (r.request().method() === 'GET' ? r.fulfill({ json: { ...(await (await r.fetch()).json()), links: { [login]: expires } } }) : r.fallback()));
+  await page.route(`**/api/admin/people/${login}/link`, (r) => (r.request().method() === 'GET' ? r.fulfill({ json: { link: 'https://portal.example/set-password#t=waiting', expires } }) : r.fallback()));
   await card.getByLabel('New Hand in Final Factory').selectOption('owner');
+  const waiting = card.getByTestId(`waiting-link-${login}`);
+  await expect(waiting).toContainText('waits here until');
+  await expect(card).not.toContainText('#t=');
+  expect(await fit()).toEqual([]);
+  await card.screenshot({ path: info.outputPath('waiting-link.png') });
+  await waiting.getByRole('button', { name: 'Show the waiting link' }).click();
+  await expect(card.getByLabel("New Hand's one-time link")).toHaveValue('https://portal.example/set-password#t=waiting');
+  await expect(card.getByTestId('person-link')).toContainText('It opens once.');
+  await expect(waiting).toHaveCount(0);
   await expect(card.getByLabel('New Hand in Final Factory')).toHaveValue('owner');
   type People = { people: { userId: string; projects: Record<string, string> }[] };
   await expect.poll(async () => ((await (await page.request.get('/api/admin/people')).json()) as People).people.find((p) => p.userId === login)?.projects['final-factory']).toBe('owner');

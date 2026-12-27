@@ -176,7 +176,8 @@ export type AdminProject = { id: string; name: string; builtIn?: true; archived?
 export type CellState = { pending?: 'create' | 'archive' | 'start'; last?: { action: 'create' | 'archive' | 'start'; ok: boolean; error?: string; at: string } };
 /** w8986: an enrolled computer, and why it cannot take a project now (offline, no child daemons). */
 export type EnrolledMachine = { id: string; refusal?: string };
-export type PeopleView = { people: Account[]; projects: AdminProject[]; cells?: Record<string, CellState>; machines?: EnrolledMachine[]; ownerMachines?: OwnerMachinesSetting };
+/** links: until when a one-time link made off the page (a CLI, an orchestrator) waits here for the admin to send on (w10947). */
+export type PeopleView = { people: Account[]; links?: Record<string, number>; projects: AdminProject[]; cells?: Record<string, CellState>; machines?: EnrolledMachine[]; ownerMachines?: OwnerMachinesSetting };
 /** w11546: whether project owners connect computers to their own project, and whose each computer is (server/ownerMachines.ts). */
 export type OwnerMachinesMode = 'off' | 'own' | 'all';
 export type OwnerMachinesSetting = { mode: OwnerMachinesMode; owners: Record<string, string> };
@@ -276,6 +277,7 @@ export const api = {
   projectComputers: (id: string) => request<ProjectComputers>('GET', hub(`/api/admin/projects/${enc(id)}/machines`)),
   setOwnerMachines: (body: { mode?: OwnerMachinesMode; owners?: Record<string, string | null> }) => request<{ ownerMachines: OwnerMachinesSetting }>('PUT', hub('/api/admin/owner-machines'), body),
   personLink: (username: string) => request<{ link: string; expires: number }>('POST', hub(`/api/admin/people/${enc(username)}/link`)),
+  waitingLink: (username: string) => request<{ link: string; expires: number }>('GET', hub(`/api/admin/people/${enc(username)}/link`)),
   /** w5907: sessions the page's state left out (older finished ones), by id; unknown ids are left out of the answer. */
   sessions: (ids: string[]) => request<SessionInfo[]>('GET', at(`/api/sessions?ids=${ids.map(enc).join(',')}`)),
   // What work costs (w859, docs/spend.md): each request's cost, one request in full, and the analysis.

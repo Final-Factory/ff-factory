@@ -49,7 +49,8 @@ g() { /usr/local/sbin/fff-vm ssh "$@"; }
 # The bundle's main must be HEAD. On a push to main the checkout IS main (git refuses to force-move the branch a worktree
 # has checked out, which failed every main run from #108 to w505), and it is already HEAD.
 main_at_head() { [ "$(git -C "$ROOT" branch --show-current)" = main ] || git -C "$ROOT" branch -f main HEAD; }
-health() { curl -fsS -m 10 "http://$IP:8790/api/health"; }
+# Read in the guest: only there, on the tailnet and signed in does the health check name the commit (w10947).
+health() { g 'curl -fsS -m 10 http://127.0.0.1:8790/api/health'; }
 wait_for() { # SECONDS DESCRIPTION CMD...
   local secs=$1 what=$2 t0 p0
   shift 2
@@ -70,6 +71,7 @@ rebooted_since() {
   now=$(timeout 20 /usr/local/sbin/fff-vm ssh cat /proc/sys/kernel/random/boot_id 2>/dev/null) && [ -n "$now" ] && [ "$now" != "$1" ]
 }
 sha_of() { health | jq -r .sha; }
+runs_commit() { [ "$(sha_of)" = "$1" ]; }
 
 step "host dry run before anything is installed"
 mkdir -p /etc/fff-vm
@@ -1061,7 +1063,7 @@ echo "ok: rolled back to $good ($(($(date +%s) - t0)) s)"
 # A rollback is not a verification: no marker, so the machines are not updated to the release that failed.
 if marker "$bad"; then fail "a rolled-back update wrote update.verified.json for $bad"; fi
 echo "ok: no update.verified.json for the rolled-back $bad"
-wait_for 300 "the portal runs $good again" bash -c "[ \"\$(curl -fsS -m 10 http://$IP:8790/api/health | jq -r .sha)\" = $good ]"
+wait_for 300 "the portal runs $good again" runs_commit "$good"
 g 'ls /srv/fff/data/orchestrator-inbox/ 2>/dev/null | tail -n 3; sudo sh -c "cat /srv/fff/data/orchestrator-inbox/*.txt 2>/dev/null | tail -n 5"' || true
 g 'systemctl is-active fff-agent.socket' | matches -x active || fail "fff-agent.socket is not listening after the rollback (w5598)"
 out=$(g 'sudo -u fff node /tmp/fff-agent-sock.js' || true)

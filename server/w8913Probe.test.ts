@@ -246,7 +246,7 @@ ${log.slice(-2000)}`);
   const added = await run('add', 'kyle-test', '--projects', 'gizmo', '--name', 'Kyle Test', '--by', 'ben');
   assert.equal(added.code, 0, added.out);
   assert.match(added.out, /^kyle-test \("Kyle Test"\) added, projects gizmo=member \(asked by ben\)$/m);
-  assert.match(added.out, /one-time link for the admin to send on \(fffctl user link kyle-test --by ben, or Settings > Projects & People/);
+  assert.match(added.out, /one-time link for the admin to send on, made at Settings > Projects & People, kyle-test: .*fffctl user link kyle-test --by ben/);
   assert.deepEqual(new Auth(data, { trustProxy: false }).account('kyle-test'), { userId: 'kyle-test', displayName: 'Kyle Test', admin: false, projects: { gizmo: 'member' }, portal: false });
   for (const [args, why] of [
     [['add', 'Kyle-Test', '--projects', 'gizmo', '--by', 'ben'], /exists already/],
@@ -266,7 +266,8 @@ ${log.slice(-2000)}`);
   }
   assert.ok(!new Auth(data, { trustProxy: false }).account('kyle-2'), 'nothing made by a refused add');
   // `fffctl user link` (Ben: "give me the link yourself so i can send it to kyle, stop telling me to click in the UI for
-  // this stuff"): a member login's one-time link, printed for the admin who asked, which sets its password once.
+  // this stuff"): a member login's one-time link, which sets its password once. It is not printed (w10947): it waits for the
+  // admin on their People page.
   const noUrl = await run('link', 'kyle-test', '--by', 'ben');
   assert.equal(noUrl.code, 2, noUrl.out);
   assert.match(noUrl.out, /no publicUrl/);
@@ -285,20 +286,26 @@ ${log.slice(-2000)}`);
     assert.equal(r.code, 2, `${args.join(' ')}: ${r.out}`);
     assert.match(r.out, why, args.join(' '));
   }
-  const first = await run('link', 'kyle-test', '--by', 'ben');
+  const linkFile = path.join(data, 'password-link-kyle-test.txt');
+  const kept = () => new RegExp(`^http://127\\.0\\.0\\.1:${port}/set-password#t=([A-Za-z0-9_-]{43})\n$`).exec(fs.readFileSync(linkFile, 'utf8'))?.[1];
+  await run('link', 'kyle-test', '--by', 'ben');
+  const earlier = kept();
+  assert.ok(earlier);
   const linked = await run('link', 'kyle-test', '--hours', '2', '--by', 'ben');
   assert.equal(linked.code, 0, linked.out);
   assert.match(linked.out, /^ben made a set-password link for kyle-test \("Kyle Test"\), open once, until \S+Z; it replaces any earlier one$/m);
-  const token = new RegExp(`^http://127\\.0\\.0\\.1:${port}/set-password#t=([A-Za-z0-9_-]{43})$`, 'm').exec(linked.out)?.[1];
-  assert.ok(token, linked.out);
-  assert.equal(linked.out.split(token).length, 2, 'the token is printed once, in the link');
+  const token = kept();
+  assert.ok(token);
+  assert.doesNotMatch(linked.out, /#t=/);
+  assert.ok(!linked.out.includes(token), 'the token is never printed');
+  assert.match(linked.out, /is not printed: ben opens Settings > Projects & People, kyle-test, "Show the waiting link"/);
   const setPw = (t: string) => fetch(`http://127.0.0.1:${port}/api/set-password`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: t, password: 'kyle-test-own-password-1' }) });
-  const earlier = /#t=([A-Za-z0-9_-]{43})$/m.exec(first.out)![1];
   assert.equal((await setPw(earlier)).status >= 400, true, 'a newer link replaces the earlier one');
   const used = await setPw(token);
   assert.equal(used.status, 200);
   assert.deepEqual(await used.json(), { username: 'kyle-test' });
   assert.equal((await setPw(token)).status >= 400, true, 'a link opens once');
+  assert.ok(!fs.existsSync(linkFile), 'and its file goes with it');
   delete runEnv.FFSB_CONFIG;
   const like = await run('probe', '--like', 'kyle-test', '--by', 'ben');
   assert.equal(like.code, 0, like.out);

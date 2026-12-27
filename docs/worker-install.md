@@ -790,7 +790,8 @@ daemon's link puts daemon.json back if it fails, so any other update only report
 ([machine-config.md](machine-config.md), "The recovery"). Enforce is set over the link, with ops_worker machine_update.
 
 **`<commit>` is the portal's own full commit** (w5516, the w5452 security audit's finding 11): the `commit` field of
-`curl -fsS <portal>/api/health` (`server/version.ts` `portalCommit`). The installer is fetched at that commit and told to
+`curl -fsS <portal>/api/health` (`server/version.ts` `portalCommit`), which only the tailnet, the portal's own computer and
+a signed-in browser are told (w10947). The installer is fetched at that commit and told to
 install exactly it, never main's head, which may hold code nobody verified yet. With a 40-character commit as `--ref` /
 `-Ref` the installer fetches that commit alone and checks it is what it got (`HEAD` equals it), the update checks out that
 commit and refuses one that is not on ff-factory's main as GitHub has it (`scripts/worker/worker.ts` `updateSource`), and a

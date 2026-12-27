@@ -97,7 +97,7 @@ test('sessions: persisted as hashes, survive a restart, end on logout and on a p
   assert.equal(b.user(req({ cookie: benCookie })), 'ben');
 
   // Logout ends that session only, and clears the cookie.
-  assert.match(b.logout(req({ cookie: benCookie })), /Max-Age=0/);
+  assert.match(b.logout(req({ cookie: benCookie })).join(), /Max-Age=0/);
   assert.equal(b.user(req({ cookie: benCookie })), undefined);
   assert.equal(b.user(req({ cookie: kyleCookie })), 'kyle');
 
@@ -293,16 +293,16 @@ test('w5521: failures expire, and the sweep on its timer removes them', async (t
   await a.setUser('ben', 'correct horse battery');
   for (let i = 0; i < 5; i++) await a.login(req({ ip: '203.0.113.60' }), 'ben', 'not a password');
   assert.equal(statusOf(await a.login(req({ ip: '203.0.113.60' }), 'ben', 'correct horse battery')), 429);
-  assert.deepEqual(a.failureCounts(), { addresses: 1, users: 1, keys: 0 });
+  assert.deepEqual(a.failureCounts(), { addresses: 1, pairs: 1, users: 1, keys: 0 });
   c.advance(15 * 60_000);
   // Expired is expired before any sweep: the address gets in (which clears its records itself)...
   assert.equal((await a.login(req({ ip: '203.0.113.60' }), 'ben', 'correct horse battery')).ok, true);
   // ...and records nobody clears go when the sweep timer fires.
   await a.login(req({ ip: '203.0.113.61' }), 'nobody', 'not a password');
-  assert.deepEqual(a.failureCounts(), { addresses: 1, users: 1, keys: 0 });
+  assert.deepEqual(a.failureCounts(), { addresses: 1, pairs: 1, users: 1, keys: 0 });
   c.advance(15 * 60_000);
   t.mock.timers.tick(60_000);
-  assert.deepEqual(a.failureCounts(), { addresses: 0, users: 0, keys: 0 });
+  assert.deepEqual(a.failureCounts(), { addresses: 0, pairs: 0, users: 0, keys: 0 });
 });
 
 test('w5521: the attempted username is logged quoted and escaped, so it cannot forge a log line', async (t) => {

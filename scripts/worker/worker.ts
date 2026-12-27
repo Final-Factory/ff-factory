@@ -3866,7 +3866,7 @@ async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promi
   let want = f.ref ?? 'portal';
   if (want === 'portal') {
     const sha = await portalSha(portalUrl);
-    if (!sha) throw new Error(`the portal at ${portalUrl} does not say which commit it runs (GET /api/health): pass --ref main (or a commit), or --source <checkout>`);
+    if (!sha) throw new Error(`the portal at ${portalUrl} does not say which commit it runs (GET /api/health names it to the tailnet and to signed-in people only): pass --ref main (or a commit), or --source <checkout>`);
     want = sha;
   }
   if (!fs.existsSync(path.join(l.src, '.git'))) {

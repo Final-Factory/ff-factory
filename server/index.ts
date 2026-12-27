@@ -2731,12 +2731,7 @@ function notAdminText(username: string | undefined): string {
   if (!names) return short;
   return `only the admin (${names}) manages projects and people: ask ${names} to make this change. As a portal owner you still manage the Portal settings, devices and the vault yourself`;
 }
-/** A one-time set-password link for a login, as its person opens it. */
-function passwordLinkFor(username: string): { link: string; expires: number } {
-  const { token, expires } = auth.mintPasswordLink(username);
-  const base = (cfg.publicUrl ?? `http://localhost:${cfg.port}`).replace(/\/+$/, '');
-  return { link: `${base}/set-password#t=${token}`, expires };
-}
+const passwordLinkAnswer = (req: http.IncomingMessage, username: string) => auth.passwordLinkAnswer(req, username, cfg.publicUrl ?? `http://localhost:${cfg.port}`);
 /** The grants a request body sets, checked against the registry: a grant names a project that exists. */
 function grantsFrom(body: Record<string, unknown>): Grants {
   const g: Grants = {};
@@ -2753,7 +2748,7 @@ route('GET', '/api/admin/people', async (req) => {
   adminOf(req);
   // w8986: the enrolled computers, each with why it cannot take a project now, so the admin picks one instead of typing an id.
   const enrolled = machines.list().map((m) => ({ id: m.id, ...(machines.childDaemonsRefusal(m.id) ? { refusal: machines.childDaemonsRefusal(m.id) } : {}) }));
-  return { people: auth.accounts(), projects: projects.list(), cells: cellRequests?.states() ?? {}, machines: enrolled, ...(cfg.cellMode ? {} : { ownerMachines: projects.ownerMachines() }) };
+  return { people: auth.accounts(), links: auth.keptPasswordLinks(), projects: projects.list(), cells: cellRequests?.states() ?? {}, machines: enrolled, ...(cfg.cellMode ? {} : { ownerMachines: projects.ownerMachines() }) };
 });
 // w8936: who may open which project, for "can lothsahn log in to Wingman?" answered from the records (portal_action GET).
 // The admin sees every login and project; anyone else only their own projects and the logins that hold one (w8913).
@@ -2778,7 +2773,7 @@ route('POST', '/api/admin/people', async (req) => {
   }
   console.log(`w8913: ${by} added the login "${username}" with ${JSON.stringify(auth.account(username)?.projects ?? {})}`);
   cellProxy?.peopleChanged();
-  return { person: auth.account(username), ...passwordLinkFor(username) };
+  return { person: auth.account(username), ...passwordLinkAnswer(req, username) };
 });
 route('PUT', '/api/admin/people/([a-zA-Z0-9._-]{2,32})', async (req, [username]) => {
   const by = adminOf(req);
@@ -2803,7 +2798,15 @@ route('POST', '/api/admin/people/([a-zA-Z0-9._-]{2,32})/link', async (req, [user
   const by = adminOf(req);
   if (!auth.account(username)) throw new HttpError(404, `no login "${username}"`);
   console.log(`w8913: ${by} made a set-password link for ${username}`);
-  return passwordLinkFor(username);
+  return passwordLinkAnswer(req, username);
+});
+// w10947: a link a CLI or an orchestrator made, for the admin's own eyes.
+route('GET', '/api/admin/people/([a-zA-Z0-9._-]{2,32})/link', async (req, [username]) => {
+  adminOf(req);
+  if (auth.isActing(req)) throw new HttpError(403, 'the link is for the admin to open on their own page, never for an agent');
+  const kept = auth.keptPasswordLink(username);
+  if (!kept) throw new HttpError(404, `no link waits for "${username}"`);
+  return kept;
 });
 
 // w8913 S2c (§4.7, §8): the admin adds a project, renames it, archives it or brings it back. Each asks root (on the VM) to
@@ -4722,6 +4725,21 @@ function parseUrl(raw: string | undefined): URL | undefined {
 }
 
 /**
+ * w10947: whether /api/health tells `req` which commit runs: a signed-in person, the tailnet, this computer itself (fffctl,
+ * the updaters) and, in a cell, the hub, whose signature is checked here since the gate lets health through without one.
+ */
+function healthNamesCommit(req: http.IncomingMessage): boolean {
+  if (fromThisMachine(req)) return true;
+  if (cellIdentity) return cellIdentity.fromHub(req);
+  return tailnetOnly(req) === undefined || auth.user(req) !== undefined;
+}
+function healthVersion(req: http.IncomingMessage) {
+  const { sha, ...open } = appNow();
+  if (!healthNamesCommit(req)) return open;
+  const commit = portalCommit();
+  return { ...open, ...(sha ? { sha } : {}), ...(commit ? { commit } : {}) };
+}
+/**
  * w8913 (docs/multi-project.md §4.2, §4.5, §4.8): a cell's gate, before any of its routes. Every request but the local
  * health check must come from the hub, signed; /internal is the hub's channel; the routes of a login (sign-in, passwords,
  * devices, people) and the intake are the hub's alone. True when it answered.
@@ -5172,9 +5190,9 @@ const server = http.createServer(async (req, res) => {
       if ('handoff' in parsed) return send(res, 200, intake.onHandoff(parsed.handoff));
       return send(res, 200, 'diagnosis' in parsed ? intake.onDiagnosis(parsed.diagnosis) : intake.onEscalation(parsed.escalation));
     }
-    // Liveness and version, for scripts, monitors and the E2E harness. No login needed: the
-    // version of an open-source app is public anyway. loopLagMs: the event loop's worst lag of the last minute (w1377).
-    if (url.pathname === '/api/health' && req.method === 'GET') return send(res, 200, { ok: true, ...appNow(), ...(portalCommit() ? { commit: portalCommit() } : {}), loopLagMs: loopWatch.lagMs(), pageSockets: pageSockets.health(fromThisMachine(req) && !cellIdentity), ...(isDryRun ? { dryRun: true } : {}) });
+    // Liveness and version, for scripts, monitors and the E2E harness. No login needed, but only healthNamesCommit's callers
+    // are told the exact commit (w10947). loopLagMs: the event loop's worst lag of the last minute (w1377).
+    if (url.pathname === '/api/health' && req.method === 'GET') return send(res, 200, { ok: true, ...healthVersion(req), loopLagMs: loopWatch.lagMs(), pageSockets: pageSockets.health(fromThisMachine(req) && !cellIdentity), ...(isDryRun ? { dryRun: true } : {}) });
     if (url.pathname === '/api/login' && req.method === 'POST') {
       const { username, password } = await readJson<{ username?: string; password?: string }>(req);
       if (typeof username !== 'string' || typeof password !== 'string') return send(res, 400, { error: 'username and password required' });

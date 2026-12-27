@@ -2,9 +2,9 @@ import { createHash, randomBytes } from 'node:crypto';
 import { isIPv4, isIPv6 } from 'node:net';
 
 /**
- * The login throttle's parts (w5521, finding 14 of the w5452 audit). Failed logins are counted per attempted username
- * and per client address (IPv4 per address, IPv6 per /64); there is no global counter, so failures from anywhere cannot
- * lock every person out.
+ * The login throttle's parts (w5521, finding 14 of the w5452 audit; w10947). Failed logins are counted per username at one
+ * client address, per client address (IPv4 per address, IPv6 per /64), and, as a wider backstop, per attempted username
+ * from anywhere; there is no global counter, so failures from anywhere cannot lock every person out.
  *
  * Memory is bounded (lothsahn, w5521: "Make sure the per username throttle can't cause a huge memory leak and be
  * susceptible to a DOS attack"): each FailureTable holds at most `cap` exact entries with keys of at most KEY_MAX
@@ -27,6 +27,9 @@ export const USER_BACKOFF_BASE_MS = 1_000;
 export const USER_BACKOFF_MAX_MS = 60_000;
 /** Failures from one address (or IPv6 /64) before it is refused. */
 export const ADDRESS_MAX_FAILURES = 5;
+/** Failures of one username from one address before that pair is refused. A sign-in as another name clears the address's
+ * count but not this one, so a person with a login of their own cannot reset their guesses at someone else's (w10947). */
+export const PAIR_MAX_FAILURES = 5;
 /** How long an address stays refused after its last counted failure, and how long any entry is remembered. */
 export const FAILURE_TTL_MS = 15 * 60_000;
 /** Exact entries per table. */
@@ -140,6 +143,24 @@ export function addressRefused(s: Entry | undefined): boolean {
   return !!s && s.fails >= ADDRESS_MAX_FAILURES;
 }
 
+/** Whether a username at an address with this record is refused. */
+export function pairRefused(s: Entry | undefined): boolean {
+  return !!s && s.fails >= PAIR_MAX_FAILURES;
+}
+
+/** The key of one username at one address (its addressKey). The address comes first: it is never cut away by KEY_MAX. */
+export function pairKey(address: string, username: string): string {
+  return `${address} ${username}`;
+}
+
+/**
+ * The backstop's key for a browser that has signed in as the username before (w10947): its own count, so strangers
+ * failing on the name never hold it back, and a stolen device cookie still meets a backoff. No username has a space.
+ */
+export function browserKey(deviceSha: string): string {
+  return `browser ${deviceSha}`;
+}
+
 /**
  * The throttle key of a client address: an IPv4 address as itself (an IPv4-mapped IPv6 one too), an IPv6 address as its
  * /64 ("2001:db8:1:2::/64"), since one host is commonly given a whole /64. Anything else (a malformed forwarded header)
@@ -180,6 +201,54 @@ function expandIPv6(a: string): number[] {
 export function quoteForLog(v: string): string {
   const esc = v.slice(0, KEY_MAX).replace(/[^\x20-\x7e]|["\\]/g, (c) => (c === '"' || c === '\\' ? `\\${c}` : `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`));
   return `"${esc}"${v.length > KEY_MAX ? '...' : ''}`;
+}
+
+/**
+ * Slow checks run a few at a time, and the rest wait their turn (w10947: a sign-in was refused with "Busy" when two others
+ * were being checked). Bounded: a flood is refused at `max` waiting, or, of
+ * strangers, at `perSource` from one address. Known browsers wait in a line of their own that goes
+ * first, so a flood from strangers neither fills it nor holds it up.
+ */
+export class CheckQueue {
+  private running = 0;
+  private readonly known: (() => void)[] = [];
+  private readonly others: (() => void)[] = [];
+  private readonly atOnce: number;
+  private readonly max: number;
+  private readonly perSource: number;
+  private readonly waiting = new Map<string, number>();
+
+  constructor(atOnce: number, max: number, perSource = max) {
+    this.atOnce = atOnce;
+    this.max = max;
+    this.perSource = perSource;
+  }
+
+  /** Whether one more would be refused: ask before counting it. */
+  full(known = false, source = ''): boolean {
+    return this.running >= this.atOnce && (known ? this.known.length >= this.max : this.others.length >= this.max || (this.waiting.get(source) ?? 0) >= this.perSource);
+  }
+
+  async run<T>(fn: () => Promise<T>, known = false, source = ''): Promise<T> {
+    if (this.full(known, source)) throw new Error('the queue is full');
+    // A place that comes free is handed to the next in line, so `running` counts it all along.
+    if (this.running < this.atOnce) this.running++;
+    else if (known) await new Promise<void>((r) => this.known.push(r));
+    else {
+      this.waiting.set(source, (this.waiting.get(source) ?? 0) + 1);
+      await new Promise<void>((r) => this.others.push(r));
+      const left = this.waiting.get(source)! - 1;
+      if (left) this.waiting.set(source, left);
+      else this.waiting.delete(source);
+    }
+    try {
+      return await fn();
+    } finally {
+      const next = this.known.shift() ?? this.others.shift();
+      if (next) next();
+      else this.running--;
+    }
+  }
 }
 
 /**
