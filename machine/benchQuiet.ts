@@ -167,14 +167,17 @@ export const OUTSIDE = 'someone outside FF Factory';
 /**
  * w11514: the program of an installed FFU server (biscuit's ffu-world services run <world>/bin/ffu-server all day), else
  * undefined. BUILD_TOOL_RE takes every ffu* image, so on 2026-12-26 a turn there (t00000801) was called NOT QUIET for a
- * server that ran beside every turn before it. One from a cargo target or inside a worker install is somebody's test run.
+ * server that ran beside every turn before it. One from a cargo target or inside a worker install is somebody's test run,
+ * except the shared worlds' own folders right under the install, where ffu's tools/world/deploy.sh puts them
+ * (<root>/ffu-world, <root>/ffu-world-ff1): the first rule left those out too, so t00000814 was still NOT QUIET for them.
  */
 export function standingServer(p: Pick<Proc, 'cmd' | 'name'>, workerRoot?: string, exists?: (p: string) => boolean): string | undefined {
   if (!/^ffu-server(-\w+)?$/.test(imageOf(p, exists))) return undefined;
   const flat = (s: string) => s.replace(/\\/g, '/').replace(/\/+$/, '');
   const prog = flat(programOf(p.cmd, exists));
   if (!/\/bin\/[^/]+$/.test(prog) || /\/target\//.test(prog)) return undefined;
-  if (workerRoot && prog.toLowerCase().startsWith(`${flat(workerRoot).toLowerCase()}/`)) return undefined;
+  const root = workerRoot && `${flat(workerRoot).toLowerCase()}/`;
+  if (root && prog.toLowerCase().startsWith(root) && !/^ffu-world(-\w+)?\/bin\/[^/]+$/i.test(prog.slice(root.length))) return undefined;
   return prog;
 }
 
@@ -489,7 +492,7 @@ export interface BenchQuietDeps {
   /** The granted exclusive timing ticket here, if any (daemon.timedHolderHere: a person's play hold is no timing). */
   holder(): QuietHolder | undefined;
   procs(): Promise<Proc[]>;
-  /** The worker install folder: a server run from inside it is no standing one (standingServer). */
+  /** The worker install folder: a server run from inside it is no standing one, but for the shared worlds (standingServer). */
   workerRoot?: string;
   /** An uncached listing, taken right before a suspend: a pid whose command line changed since procs() is not paused. */
   freshProcs?(): Promise<Proc[]>;
