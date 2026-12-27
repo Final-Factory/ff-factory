@@ -15,6 +15,10 @@ interface WakeRecord {
   resumeOf?: string;
   /** w3715: why it fires before its time (fireEarly), said in its message. */
   early?: string;
+  /** w11657: set in a read-only job of the orchestration worker: the turn it starts only reads too. */
+  readOnly?: boolean;
+  /** w11657: it came due while another turn ran and waits for that one to end (`opening`). */
+  held?: boolean;
 }
 
 /** Tries to deliver a wake whose session could not be started (the agent limit, the host guard): once a minute. */
@@ -59,6 +63,13 @@ export class Waker {
   onLost?: (sessionId: string, wake: { at: number; note: string }, why: string) => void;
   /** w6768: "is on beast (offline 2 h 27 min)" while `sessionId`'s computer is away past the grace, else undefined. */
   awayOf?: (sessionId: string) => string | undefined;
+  /** w11657: whether `sessionId` is held to reading now (the orchestration worker's read-only job); its wake keeps that. */
+  readOnlyNow?: (sessionId: string) => boolean;
+  /**
+   * w11657: asked before a wake is delivered: what goes in front of its message, or 'later' while it must not join the turn
+   * that runs (asked again in a minute; not counted as a failed try).
+   */
+  opening?: (sessionId: string, readOnly: boolean) => string | 'later';
   /** w6768: the wakes onLost was told of, `${sessionId}@${at}`, so each is said once. */
   private readonly lost = new Set<string>();
 
@@ -78,7 +89,7 @@ export class Waker {
     refuseInDryRun('wake_me');
     this.sessions.get(sessionId);
     const at = this.now() + minutes * 60_000;
-    this.arm(sessionId, { at, note: note.trim().slice(0, max), ...(resumeOf ? { resumeOf } : {}) });
+    this.arm(sessionId, { at, note: note.trim().slice(0, max), ...(resumeOf ? { resumeOf } : {}), ...(this.readOnlyNow?.(sessionId) ? { readOnly: true } : {}) });
     this.save();
     return `I will message you at ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} (${minutes} min) with your note. End your turn now; that message resumes you.`;
   }
@@ -106,7 +117,7 @@ export class Waker {
   fireEarly(sessionId: string, why: string): boolean {
     const t = this.timers.get(sessionId);
     if (!t || t.at <= this.now()) return false;
-    this.arm(sessionId, { at: t.at, note: t.note, early: why, ...(t.resumeOf ? { resumeOf: t.resumeOf } : {}) }, 0, 0);
+    this.arm(sessionId, { at: t.at, note: t.note, early: why, ...(t.resumeOf ? { resumeOf: t.resumeOf } : {}), ...(t.readOnly ? { readOnly: true } : {}) }, 0, 0);
     return true;
   }
 
@@ -138,7 +149,7 @@ export class Waker {
     for (const [id, w] of Object.entries(saved)) {
       if (!Number.isFinite(w?.at) || this.timers.has(id)) continue;
       // w6768: a wake whose session is gone is no longer dropped here unsaid: it is armed, and fire() says it lost when due.
-      this.arm(id, { at: w.at, note: String(w.note ?? ''), ...(typeof w.resumeOf === 'string' ? { resumeOf: w.resumeOf } : {}) });
+      this.arm(id, { at: w.at, note: String(w.note ?? ''), ...(typeof w.resumeOf === 'string' ? { resumeOf: w.resumeOf } : {}), ...(w.readOnly === true ? { readOnly: true } : {}) });
       n++;
     }
     this.save();
@@ -186,7 +197,7 @@ export class Waker {
     this.onChange?.();
     if (!this.file) return;
     const out: Record<string, WakeRecord> = {};
-    for (const [id, t] of this.timers) out[id] = { at: t.at, note: t.note, ...(t.resumeOf ? { resumeOf: t.resumeOf } : {}) };
+    for (const [id, t] of this.timers) out[id] = { at: t.at, note: t.note, ...(t.resumeOf ? { resumeOf: t.resumeOf } : {}), ...(t.readOnly ? { readOnly: true } : {}) };
     saveJsonSoon(this.file, out, { indent: 2 }, (e) => console.warn('wake_me: could not save the pending wakes:', e.message));
   }
 
@@ -202,13 +213,19 @@ export class Waker {
       return void this.save();
     }
     const late = Math.round((this.now() - t.at) / 60_000);
-    const when = late >= 2 ? ` (${late} min late: FF Factory was restarting)` : '';
+    const when = late >= 2 ? ` (${late} min late: ${t.held ? 'it waited for a running turn to end' : 'FF Factory was restarting'})` : '';
     const head = t.early ? `Woken early: ${t.early} (it was due at ${new Date(t.at).toISOString().slice(11, 16)}Z)` : `Time is up${when}`;
+    const kept = { at: t.at, note: t.note, ...(t.early ? { early: t.early } : {}), ...(t.resumeOf ? { resumeOf: t.resumeOf } : {}), ...(t.readOnly ? { readOnly: true } : {}) };
     try {
-      this.sessions.send(sessionId, `[wake_me] ${head}. Your note: ${t.note || '(none)'}`, 'system', undefined, { ops: 'wake', ...(t.resumeOf ? { resumeOf: { work: t.resumeOf, note: t.note } } : {}) });
+      const front = this.opening?.(sessionId, !!t.readOnly) ?? '';
+      if (front === 'later') {
+        this.arm(sessionId, { ...kept, held: true }, tries, 60_000);
+        return void this.save();
+      }
+      this.sessions.send(sessionId, `${front}[wake_me] ${head}. Your note: ${t.note || '(none)'}`, 'system', undefined, { ops: 'wake', ...(t.resumeOf ? { resumeOf: { work: t.resumeOf, note: t.note } } : {}) });
     } catch (e) {
       // At the agent limit, the host guard says wait, or its machine is offline: try again in a minute, a few times.
-      if (tries < RETRIES) return this.arm(sessionId, { at: t.at, note: t.note, ...(t.early ? { early: t.early } : {}), ...(t.resumeOf ? { resumeOf: t.resumeOf } : {}) }, tries + 1, 60_000);
+      if (tries < RETRIES) return this.arm(sessionId, { ...kept, ...(t.held ? { held: true } : {}) }, tries + 1, 60_000);
       this.store.append(sessionId, { kind: 'system', text: `wake_me could not wake this session: ${(e as Error).message}` });
       // w6768: said after the last retry, never while one may still deliver it (review w6771, S2): its computer away past the
       // grace named as the reason when it is.
