@@ -96,7 +96,8 @@ async function setup(t: TestContext) {
     server.closeAllConnections();
     p.store.flush();
     await p.store.saved();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    // The folder goes when this process exits (tmpDir): the portal still writes state.json or gh-app/tokens.json here for a
+    // moment, and a removal now met that write (ENOTEMPTY in CI, w11685).
   });
   /** Its process ended between turns, as a restart for new code ends it. */
   const stopped = async (info: SessionInfo = s.info) => {
