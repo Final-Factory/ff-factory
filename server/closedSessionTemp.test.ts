@@ -31,7 +31,8 @@ function world(t: { after: (fn: () => void) => void }) {
     fs.mkdirSync(path.join(clone, '.git'), { recursive: true });
     fs.mkdirSync(path.join(clone, 'Library', 'Artifacts'), { recursive: true });
     fs.writeFileSync(path.join(clone, 'Library', 'Artifacts', 'big'), 'x');
-    fs.writeFileSync(path.join(dir, 'leg.sh'), 'x');
+    fs.mkdirSync(path.join(dir, 'node-compile-cache'));
+    fs.writeFileSync(path.join(dir, 'node-compile-cache', 'a'), 'x');
     age(dir, ageMin);
     return { dir, clone };
   };
@@ -78,7 +79,7 @@ test('w3656: a clone with commits on no remote or a stash stays, listed; the res
   const { dir, clone } = session('6b25d859', 45);
   const p = await plan({ closed: [dir], scope: 'cargo-cap', unpushedWork: async (d) => d === clone });
   assert.ok(!p.items.some((i) => i.path === dir || i.path.startsWith(clone)), 'neither the folder nor the clone goes');
-  assert.deepEqual(p.items.map((i) => i.path), [path.join(dir, 'leg.sh')]);
+  assert.deepEqual(p.items.map((i) => i.path), [path.join(dir, 'node-compile-cache')]);
   assert.ok(p.listed.some((l) => l.path === clone && /holds a git repo with work that may be nowhere else/.test(l.why)), 'the clone is listed for a person');
 });
 

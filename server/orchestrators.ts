@@ -8624,6 +8624,32 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
   }
 
+  /**
+   * w11691: why the CI queue may not merge the trunk into `ref`'s branch now: a worker waiting on its CI at `head` is in a turn
+   * (on this branch, or on one FF Factory cannot see), or its sandbox's last git report shows commits of this branch not pushed.
+   */
+  branchInUse(ref: string, head: string): { why: string } | undefined {
+    const pr = numOfRef(ref);
+    for (const w of this.store.work.values()) {
+      if (w.status !== 'blocked') continue;
+      for (const g of gatesOf(w)) {
+        if (g.kind !== 'ci' || g.ref?.toLowerCase() !== ref.toLowerCase() || (g.head && !sameCommit(g.head, head))) continue;
+        const setter = g.mergeOnGreen?.session ?? gateSetter(g);
+        for (const sid of new Set([...(setter ? [setter] : []), ...w.sessionIds])) {
+          // Its commits not pushed are asked of the wait's own worker alone: another's old sandbox is not its to push.
+          const s = this.store.sessions.get(sid);
+          if (!s) continue;
+          const git = s.machineId && s.machineSandbox ? this.store.machines.get(s.machineId)?.sandboxes?.find((x) => x.id === s.machineSandbox)?.git : undefined;
+          const here = git && (git.pr ? git.pr.number === pr : g.mergeOnGreen?.headRef ? git.branch === g.mergeOnGreen.headRef : undefined);
+          // The wait's own worker counts unless it is seen on another branch; the request's others only when seen on this one.
+          if (BUSY.includes(s.status) && (sid === setter ? here !== false : here)) return { why: `its worker ${s.id.slice(0, 8)} is in a turn` };
+          if (sid === setter && here && git?.ahead) return { why: `${git.branch} has ${git.ahead} commit${git.ahead === 1 ? '' : 's'} in ${s.machineId}/${s.machineSandbox} that are not pushed` };
+        }
+      }
+    }
+    return undefined;
+  }
+
   /** w9702: wake the requests waiting on CI at `ref` (merging the trunk in conflicted on admission). */
   wakeCiWait(ref: string, why: string): string[] {
     const ids = [...this.store.work.values()].filter((w) => w.status === 'blocked' && gatesOf(w).some((g) => g.kind === 'ci' && g.ref?.toLowerCase() === ref.toLowerCase())).map((w) => w.id);
@@ -11281,6 +11307,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // after this link). w8661: a message with work_id to a marked session already on it (a second "Stand down") is no
     // give-back and keeps the mark; decide_work link is one and clears it.
     if (!wasOn) unmarkRescue(w, [s.id]);
+    // w11698: what waited for the next wake of a worker taken off it (startWorker did it already for its first request).
+    this.carryHeld(w.id, s.id);
     what += this.ownerYesUse(w, s.machineId ?? this.store.sessions.get(s.id)?.machineId, s.id, 'placed');
     // Started or sent to a worker: whatever held it is over (stamp drops a blocker or a capacity note).
     const was = w.blocked ? ` (it was blocked on ${gatesName(gatesOf(w))})` : '';
@@ -12882,25 +12910,73 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * (BlockerWatch.tellPrConflicts). One log line that carries `mark` (once per mark: one head commit), a worker busy on
    * it (or idle, or asleep on its check-in while the request is active) told, as tellReportWaited does. A request Blocked
    * on something else keeps the line in its log for its next turn. False when the mark is already on it or it is closed.
-   * w5197 tells the same way an ffu request whose files a newly started ffu row shares (Agents.tellFfuShared).
+   * w5197 tells the same way an ffu request whose files a newly started ffu row shares (Agents.tellFfuShared): nothing waits
+   * on that one, so it says `canWait` (w11698) and a sleeping worker gets it with its next real wake. A conflict still wakes.
    */
-  tellPrConflict(id: string, a: { mark: string; text: string }): boolean {
+  tellPrConflict(id: string, a: { mark: string; text: string; canWait?: boolean }): boolean {
     const w = this.store.work.get(id);
     if (!w || !isOpen(w) || w.log.some((l) => l.includes(a.mark))) return false;
     const all = [...this.store.work.values()];
     const told: string[] = [];
+    let held = false;
     for (const sid of this.prWorkers(w, all)) {
       try {
-        this.sessions.send(sid, `[about ${w.id} "${clip(w.title, 80)}"]\n${a.text}`, 'system');
+        const text = `[about ${w.id} "${clip(w.title, 80)}"]\n${a.text}`;
+        held = !!a.canWait && this.sleeps(sid, all) && this.sessions.holdNotice(sid, text, w.id, this.now());
+        if (!held) this.sessions.send(sid, text, 'system');
         told.push(sid);
         break;
       } catch {
         // gone or at a limit: the request's log has it
       }
     }
-    this.stamp(w, `${a.mark}: ${told.length ? `told ${told.join(', ')}: ` : ''}${a.text}`);
+    this.stamp(w, `${a.mark}: ${told.length ? `${held ? 'held for the next wake of' : 'told'} ${told.join(', ')}: ` : ''}${a.text}`);
     this.store.putWork(w);
     return true;
+  }
+
+  /**
+   * w11698: worker `sid` sleeps between turns and something recorded will wake it: its own check-in (wake_me), or gates of a
+   * request it serves whose clearing resumes it (blocked_on). Anything else (idle, waiting on a person, a check-in already
+   * due) is no: a notice then wakes it as before.
+   */
+  private sleeps(sid: string, all: readonly WorkItem[]): boolean {
+    const s = this.store.sessions.get(sid);
+    if (!s || s.kind !== 'worker' || isMidTurn(s) || s.waitingOn) return false;
+    if (s.wakeAt && Date.parse(s.wakeAt) > this.now().getTime()) return true;
+    const served = servedBy(sid, all);
+    return all.some((w) => served.has(w.id) && w.status === 'blocked' && this.gateOwner(w, gatesOf(w))?.sid === sid);
+  }
+
+  /**
+   * w11698: worker `to` takes over request `workId`: the notices held about it on a session no longer on it go to `to`, above
+   * its next message. Answers how to undo it, for a start that failed.
+   */
+  carryHeld(workId: string, to: string): () => void {
+    const w = this.store.work.get(workId.toLowerCase());
+    const heir = this.store.sessions.get(to);
+    if (!w || !heir) return () => {};
+    const undo: (() => void)[] = [];
+    for (const old of this.store.sessions.values()) {
+      const mine = old.id === to || onRequest(w, old.id) ? [] : (old.heldNotices ?? []).filter((h) => h.work === w.id);
+      if (!mine.length) continue;
+      const rest = old.heldNotices!.filter((h) => !mine.includes(h));
+      if (rest.length) old.heldNotices = rest;
+      else delete old.heldNotices;
+      heir.heldNotices = [...(heir.heldNotices ?? []), ...mine];
+      this.store.putSession(heir);
+      this.store.putSession(old);
+      console.log(`held notices (w11698): ${mine.length} about ${w.id} moved from ${old.id} to ${to}`);
+      undo.push(() => {
+        const left = (heir.heldNotices ?? []).filter((h) => !mine.includes(h));
+        if (left.length) heir.heldNotices = left;
+        else delete heir.heldNotices;
+        old.heldNotices = [...mine, ...(old.heldNotices ?? [])];
+        this.store.putSession(old);
+        this.store.putSession(heir);
+      });
+    }
+    return () => undo.forEach((f) => f());
   }
 
   /** The workers tellPrConflict may tell on `w`, newest first: on it, not errored or waiting on a person (stopped only while it is active). */

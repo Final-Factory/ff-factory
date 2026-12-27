@@ -65,6 +65,7 @@ export const SETTABLE_KEYS = [
   'dataGuard.movePauseDays',
   'machines.cleanup.everyMinutes',
   'machines.cleanup.softFreeGB',
+  'machines.cleanup.steadySlotTrim',
   // The stale build and run output rules (w459, server/staleOutput.ts): this host's, and every machine's.
   'hostGuard.cleanup.staleOutput',
   'machines.cleanup.staleOutput',
@@ -1097,6 +1098,9 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (typeof value === 'boolean' || value === '' || !Number.isInteger(n) || n < 0 || n > 60) throw new Error(`${key} is 0 (no pause) or a whole number of days from 1 to 60`);
       return n;
     }
+    case 'machines.cleanup.steadySlotTrim':
+      if (value === 'on' || value === 'off') return value;
+      throw new Error(`${key} is "on" (with steady_ffu, a released FFU slot's old build output goes when the disk is low or refused a take, also with staleOutput in dry-run) or "off"`);
     case 'hostGuard.cleanup.softFreeGB':
     case 'machines.cleanup.softFreeGB': {
       // The portal's at or below its warn level is fine (w1101: its default is warnFreeGB); above its critical level.
@@ -1415,7 +1419,7 @@ export function readBackSetting(cfg: Config, key: SettableKey, after: unknown): 
 export function setMachineAppConfigFields(file: string, cfg: Config, id: string, key: 'personPlay' | 'activityPause' | 'cleanup', value: Record<string, unknown>): void {
   const was = (key === 'personPlay' ? machinePersonPlay(cfg, id) : key === 'activityPause' ? machineActivityPause(cfg, id) : machineCleanupSettings(cfg, id)) as unknown as Record<string, unknown>;
   for (const [field, v] of Object.entries(value)) {
-    if (key === 'cleanup' && field === 'staleOutput') continue;
+    if (key === 'cleanup' && (field === 'staleOutput' || field === 'steadySlotTrim')) continue;
     if (JSON.stringify(was[field]) === JSON.stringify(v)) continue;
     setAppConfig(file, cfg, `machines.${key}.${field}` as SettableKey, v, { machine: id });
   }
@@ -1647,6 +1651,9 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'machines.cleanup.everyMinutes' || key === 'machines.cleanup.softFreeGB') {
     const field = key === 'machines.cleanup.everyMinutes' ? 'everyMinutes' : 'softFreeGB';
     cfg.machines = { ...cfg.machines, cleanup: { ...cfg.machines?.cleanup, [field]: next as number | Record<string, number> | undefined } };
+  }
+  else if (key === 'machines.cleanup.steadySlotTrim') {
+    cfg.machines = { ...cfg.machines, cleanup: { ...cfg.machines?.cleanup, steadySlotTrim: next as 'on' | 'off' | Record<string, 'on' | 'off'> | undefined } };
   }
   else if (key === 'publicGitIdentity.name' || key === 'publicGitIdentity.email') {
     const field = key === 'publicGitIdentity.name' ? 'name' : 'email';

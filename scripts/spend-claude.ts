@@ -269,9 +269,9 @@ export function analyze(root: string, sinceMs: number): Result {
           }
         }
       } else if (d.type === 'user' && Array.isArray(d.message?.content) && !d.isSidechain) {
-        for (const b of d.message!.content as { type?: string; tool_use_id?: string; content?: unknown; text?: string }[]) {
+        for (const b of d.message!.content as { type?: string; tool_use_id?: string; content?: unknown; text?: string; is_error?: boolean }[]) {
           if (b.type === 'tool_result' && b.tool_use_id) {
-            meter.addToolResult(b.tool_use_id, textOf(b.content).length, imagesIn(b.content));
+            meter.addToolResult(b.tool_use_id, textOf(b.content).length, imagesIn(b.content), { text: textOf(b.content), isError: !!b.is_error });
             trigger = triggerOf.get(b.tool_use_id) ?? 'other';
           } else if (b.type === 'text' && b.text) {
             meter.addUser(b.text.length);

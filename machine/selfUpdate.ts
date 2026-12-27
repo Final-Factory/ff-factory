@@ -14,7 +14,7 @@
 //   4. the daemon that runs afterwards (the new one, or the old one put back) sends that result as self_update_report.
 //
 // No module here may need an npm package: linkJob.ts imports these from a checkout that has none.
-import { HANDOVER_FILE, handoverProblem } from './handoverCode.ts';
+import { handoverProblem } from './handoverCode.ts';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { gitExecFile, isScanTimeout } from '../server/safeGit.ts';
@@ -788,7 +788,7 @@ export class SelfUpdater {
       const bundle = await downloadBundle(this.deps.portalUrl(), this.deps.token, msg.bundle, f.dir, this.deps.fetch, { log: (l) => this.deps.log(l) });
       await checkoutFromBundle(f.src, bundle, msg.commit, async (src) => {
         await checkPublished(src, msg.commit, this.deps.published?.() ?? FF_PUBLISHED);
-        const old = await handoverProblem(this.deps.appDir, `ff-factory ${msg.commit.slice(0, 12)}`, () => hasFile(src, msg.commit, HANDOVER_FILE));
+        const old = await handoverProblem(this.deps.appDir, `ff-factory ${msg.commit.slice(0, 12)}`, (file) => hasFile(src, msg.commit, file));
         if (old) throw new Error(old);
       });
       removeOldBundles(this.deps.appDir, bundle);

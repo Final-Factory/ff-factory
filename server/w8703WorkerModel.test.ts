@@ -23,7 +23,14 @@ import { useFakeVault } from './testVault.ts';
  */
 
 useFakeVault();
-setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+/** What Claude Code resolves each alias to (w11694): empty, the fake reports the name it was given. */
+const versions: Record<string, string> = {};
+const launched: (string | undefined)[] = [];
+const fake = fakeQuery({ stepMs: 1, versions });
+setQueryForTesting(((a: Parameters<typeof fake>[0]) => {
+  launched.push(a.options?.model);
+  return fake(a);
+}) as never);
 
 const LOTH: Requester = { userId: 'lothsahn', displayName: 'Lothsahn' };
 const PEOPLE: UserInfo[] = [
@@ -337,4 +344,58 @@ test("w9491: a worker on Gemini whose sign-in the weekly cap holds moves to Clau
   assert.ok(store.work.get('w1')!.log.some((l) => /model switch \(w8703\): worker \S+ moved from gemini-4-neon to opus: Gemini is held by the portal's weekly cap/.test(l)), store.work.get('w1')!.log.join('\n'));
   // On Claude now: the cap has nothing more to move.
   assert.equal(move(), undefined);
+});
+
+test('w11694: a worker resumed after a new version came out runs on it, its conversation kept; one started on an id a person named keeps that id', async (t) => {
+  Object.assign(versions, { opus: 'claude-opus-5-5' });
+  t.after(() => delete versions.opus);
+  const { store, call, sessions, dispatcher } = await setup(t);
+  store.putWork(item('w1'));
+  store.putWork(item('w2'));
+  store.workSeq = Math.max(store.workSeq, 2);
+  const start = async (args: Record<string, unknown>) => {
+    const r = await call(dispatcher(), 'start_agent', { prompt: 'Look at it.', title: 'A look', ...args });
+    assert.equal(r.isError, false, r.text);
+    return idOf(r.text);
+  };
+  const a = await start({ sandbox: 'pc/alpha', work_id: 'w1' });
+  const b = await start({ sandbox: 'pc/beta', work_id: 'w2', model: 'claude-opus-5-5', model_reason: 'asked: "keep this one on 5.5"' });
+  const [sa, sb] = [sessions.get(a), sessions.get(b)];
+  await until('both first turns done', () => [sa, sb].every((s) => s.info.status === 'idle') && replies(store, a) === 1 && replies(store, b) === 1);
+  assert.equal(sa.info.activeModel, 'claude-opus-5-5', 'the version that answered');
+  assert.equal(sa.info.model, 'opus', 'the name it was asked for, not the id its process reported');
+  assert.equal(sb.info.model, 'claude-opus-5-5');
+  const sdk = sa.info.sdkSessionId;
+  sa.stop();
+  sb.stop();
+  await until('both stopped', () => !sa.live && !sb.live && sa.info.status === 'stopped' && sb.info.status === 'stopped');
+
+  versions.opus = 'claude-opus-5-6';
+  launched.length = 0;
+  sessions.send(a, '[unblocked] CI finished on your pull request.', 'system');
+  await until('the first answered', () => sa.info.status === 'idle' && replies(store, a) === 2);
+  sessions.send(b, '[unblocked] CI finished on your pull request.', 'system');
+  await until('the second answered', () => sb.info.status === 'idle' && replies(store, b) === 2);
+  assert.deepEqual(launched, ['opus', 'claude-opus-5-5']);
+  assert.equal(sa.info.activeModel, 'claude-opus-5-6', 'resumed on the latest version');
+  assert.equal(sa.info.sdkSessionId, sdk, 'its conversation kept');
+  assert.equal(sb.info.activeModel, 'claude-opus-5-5', 'the version the person named');
+});
+
+test('w11694: at boot the saved sessions go back to aliases once: a worker its process put on an id moves, the dispatcher on the config id and a second boot change nothing', async (t) => {
+  const { store, agents, sessions } = await setup(t);
+  assert.equal(store.settings.sessionModelsUnversioned, true, 'the first boot did it');
+  const base = sessions.get(agents.dispatcherId).info;
+  const w = { ...base, id: 'w-old', kind: 'worker', status: 'stopped', orchestratorRole: undefined, model: 'claude-opus-5-5' } as SessionInfo;
+  store.sessions.set(w.id, w);
+  const boot = agents as unknown as { unversionOnce(): void; cfg: Config };
+  boot.unversionOnce();
+  assert.equal(w.model, 'claude-opus-5-5', 'done already: an id set since stays');
+  store.putSettings({ sessionModelsUnversioned: false });
+  boot.cfg.orchestrator.model = 'claude-opus-5-5';
+  base.model = 'claude-opus-5-5';
+  boot.unversionOnce();
+  assert.equal(w.model, 'opus');
+  assert.equal(base.model, 'claude-opus-5-5', "the config's own id is someone's choice");
+  assert.equal(store.settings.sessionModelsUnversioned, true);
 });

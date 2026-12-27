@@ -21,6 +21,7 @@ import { daemonPlayerCacheAsk, judgePlayerCache, PLAYER_CACHE_RULE_NAME } from '
 import { SMALL_LEAVING_RULE, smallLeavings } from './smallLeavings.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { redactTokenShapes } from '../shared/secretShapes.ts';
+import { unsavedFiles } from '../machine/closedTempUnsaved.ts';
 
 /**
  * Leftovers inside the install folder (w899, docs/self-recovery.md "Install-folder leftovers"): what w876 had to remove
@@ -1370,6 +1371,8 @@ export interface FinishedBulkOptions {
   /** The evidence files git ignores in a repo's work tree (they go with the clone); undefined when git could not say. */
   ignoredEvidence?: (repo: string) => Promise<string[] | undefined>;
   projectOpen?: (project: string) => boolean;
+  /** w11679: files in no repository, and files git ignores, stay unless they were published: its worker did not say DONE itself. */
+  keepFiles?: boolean;
 }
 
 export interface FinishedBulk {
@@ -1416,7 +1419,7 @@ export async function repoInCache(p: string, unpushedWork: (dir: string, gone?: 
  * capture's frames (frameFolder, w2796), so a per-run folder (a tour, an audit, a before/after leg) loses its frames while
  * its stills, clips and notes published nowhere else stay. What stays:
  * evidence published nowhere else, a repo with work on no remote, a Unity project's own files, the Claude task folders and
- * the Inbox. A cache inside a repo that stays goes only when git ignores it, as idle caches do.
+ * the Inbox, and with `keepFiles` (w11679) every other file in no repository or ignored by git. A cache inside a repo that stays goes only when git ignores it, as idle caches do.
  */
 export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {}): Promise<FinishedBulk> {
   const take: IdleCache[] = [];
@@ -1428,6 +1431,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
   const cacheAt = new Set(caches.map((c) => norm(c.path)));
   const unpublished = (f: string) => EVIDENCE.test(f) && !isPublished(published, f);
   let evidence = 0;
+  let loose = 0;
   const isRepo = isRepoAt;
   const cacheRepos = new Map<string, Promise<string | undefined>>();
   /** repoInCache, asked once for each cache. */
@@ -1466,6 +1470,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
       if (depth === 1 && (/^claude/i.test(e.name) || /^inbox$/i.test(e.name))) continue;
       if (e.isFile()) {
         if (unpublished(p)) evidence++;
+        else if (o.keepFiles && !EVIDENCE.test(p)) loose++;
         else if ((await sizeIs(p)) >= LOOSE_MIN_BYTES) take.push({ path: p, what: EVIDENCE.test(p) ? 'a file published to the portal' : 'test output (a file)' });
         continue;
       }
@@ -1482,6 +1487,13 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
         const un = ignored?.filter(unpublished) ?? [];
         if (!ignored || un.length) {
           keep.push({ path: p, why: ignored ? `git ignores ${un.length} review file(s) in it that were published nowhere else (${path.relative(p, un[0]!)})` : 'git could not list the files it ignores, so its evidence cannot be judged' });
+          repos.push({ repo: p, taken: false });
+          continue;
+        }
+        const files = o.keepFiles ? await unsavedFiles(p, path.relative(session, p)) : {};
+        const lost = files.why ?? files.unread;
+        if (lost) {
+          keep.push({ path: p, why: lost });
           repos.push({ repo: p, taken: false });
           continue;
         }
@@ -1505,7 +1517,11 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
       }
       if (isPlayerBuild(p, e.name)) continue; // idleCachesIn has it, or it lies past its depth: a build is never test output here
       const why = await holds(p);
-      if (!why) take.push({ path: p, what: 'test output (no repo, Unity project or unpublished evidence in it)' });
+      const files = !why && o.keepFiles ? await unsavedFiles(p, path.relative(session, p)) : {};
+      if (files.why ?? files.unread) {
+        if (depth < BULK_DEPTH) await walk(p, depth + 1);
+        else loose++;
+      } else if (!why) take.push({ path: p, what: 'test output (no repo, Unity project or unpublished evidence in it)' });
       else if (depth < BULK_DEPTH) await walk(p, depth + 1);
       else if (why === 'evidence') evidence++;
     }
@@ -1525,6 +1541,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
     take.push(c);
   }
   if (evidence) keep.push({ path: session, why: `${evidence} review file(s) or folder(s) of them published nowhere else (images, clips, notes, saves): kept until the folder's hold ends` });
+  if (loose) keep.push({ path: session, why: `${loose} file(s) or folder(s) of them in no repository, of a worker that did not say DONE itself (w11679)` });
   // What lies inside an item taken whole is not listed again.
   const out = take.filter((t) => !take.some((u) => u !== t && within(t.path, u.path) && norm(t.path) !== norm(u.path)));
   return { take: out, keep };
@@ -1812,6 +1829,8 @@ export async function planInstallLeftovers(o: {
    * request (server/saidDone.ts): they go with no check for unsaved work. Absent: none, and every folder keeps the check.
    */
   saidDone?: string[];
+  /** w11679: the same of `finished`: their test output goes as w2223 has it, and that of every other one stays. */
+  finishedTold?: string[];
   /** 'sandboxes': only each sandbox's own build and capture output (the sandbox release sweep, w913). 'cargo-cap': only the
    * cargo-target-cap rule over the sessions' temp folders, for the passes the stale-output rules skip (w3471); since w3674 it
    * covers the Unity Library copy cap (library-copy-cap) too. 'ffu-slots': only the released ffu slots' cargo targets, the
@@ -1897,6 +1916,7 @@ export async function planInstallLeftovers(o: {
   const ctx = o.ctx && now - Date.parse(o.ctx.at) < CONTEXT_MAX_AGE_HOURS * HOUR ? o.ctx : undefined;
   const open = new Set(ctx?.open ?? []);
   const finished = new Set((o.finished ?? []).map(norm));
+  const finishedTold = new Set((o.finishedTold ?? []).map(norm));
   // w6240/w9544: read process working folders once per pass and share across ffuSlotTargets and dead-leftover rules.
   let placesRead: Promise<ProcPlace[] | undefined> | undefined;
   const places = () => (placesRead ??= Array.isArray(o.places) ? Promise.resolve(o.places) : (o.places ?? (() => procPlaces()))().catch(() => undefined));
@@ -2040,7 +2060,8 @@ export async function planInstallLeftovers(o: {
    * The folder of a stopped worker whose requests all closed (w3656, lothsahn, 2026-11-08: "once a request closes, why
    * doesn't its temp directory get cleaned up?"): it goes whole once nothing in it was written for closedSessionMinutes,
    * and its worker counts as closed for as long (o.closedLately, w11194), on every pass, hourly ones included. A clone with commits on no remote, a stash, uncommitted or untracked files (w11545),
-   * or one git cannot judge stays, listed (cleanup.ts closedWorkWhy). A live session, a process naming the folder,
+   * or one git cannot judge stays, listed (cleanup.ts closedWorkWhy). Files in no repository and files git ignores keep the whole folder
+   * for machine/closedTempPack.ts (w11679), unless its worker said DONE itself. A live session, a process naming the folder,
    * or an unknown process list keeps it all; Windows' rename before the delete skips a folder with a file open in it.
    * True when the folder was judged here.
    */
@@ -2067,9 +2088,20 @@ export async function planInstallLeftovers(o: {
     // w11194: it was told that its folder is erased, and said DONE itself: nothing in it is asked about unsaved work.
     const erase = saidDone.has(norm(dir));
     // w11194: the wait counts from the last write anywhere in it, so nothing older in it goes before that.
-    if (!erase && (await touchedWhy(dir, now - mins * 60_000)) === 'changed') {
-      closedKept.set(dir, 'changed recently');
-      return true;
+    if (!erase) {
+      const cut = now - mins * 60_000;
+      let touched = await touchedWhy(dir, cut);
+      if (touched === 'unreadable' && (await o.guard.openWhole?.(dir))) touched = await touchedWhy(dir, cut);
+      if (touched === 'changed') {
+        closedKept.set(dir, 'changed recently');
+        return true;
+      }
+      // w11679: nothing in it goes then, what lies beside those files neither: the pack saves the folder whole.
+      const { why } = await unsavedFiles(dir);
+      if (why) {
+        closedKept.set(dir, why);
+        return true;
+      }
     }
     await takeApart(dir, t, erase ? `the temp folder of a worker that said DONE itself, erased as it was told, untouched for ${mins} min (w11194)` : `the temp folder of a stopped worker whose requests all closed, untouched for ${mins} min (w3656)`, mins * 60_000, 0, true, erase);
     return true;
@@ -2309,7 +2341,7 @@ export async function planInstallLeftovers(o: {
     if (await procMentioning(session)) return;
     const projectOpen = makeProjectOpen(await expandedProcs());
     const bulkLocalWork = o.localWhy ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000, 0, gone), now) : undefined);
-    const bulk = await finishedBulkIn(session, { published: o.published, localWork: bulkLocalWork, ignoredEvidence: o.ignoredEvidence, projectOpen });
+    const bulk = await finishedBulkIn(session, { published: o.published, localWork: bulkLocalWork, ignoredEvidence: o.ignoredEvidence, projectOpen, keepFiles: !finishedTold.has(norm(session)) });
     for (const k of bulk.keep) if (k.path !== session) listed.set(k.path, `in a finished worker's folder: ${k.why}`);
     if (!bulk.take.length) return;
     const ageCut = now - s.idleCacheHours * HOUR;

@@ -15,6 +15,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { handoverProblem } from '../../machine/handoverCode.ts';
 import { macControlScript } from '../../server/machineDeploy.ts';
 import { linuxControlScript } from '../../server/machineDeployLinux.ts';
 import * as win from '../../server/machineDeployWin.ts';
@@ -178,8 +179,17 @@ export async function restartDaemon(appDir: string, service: string, platform: N
   else await run('restarting the daemon', platform, platform === 'linux' ? linuxControlScript('restart', service) : macControlScript('restart', service));
 }
 
-/** app -> app.failed, app.old -> app, the daemon restarted: the link job's rollback, on every OS. Returns what it printed. */
+/** w11567: why app.old must not run here again: a project's work has moved since to where that code would not look for it. */
+export const oldCodeProblem = (appDir: string, version = codeState(appDir, 'app.old').version) =>
+  handoverProblem(appDir, `the code from before (${version?.slice(0, 12) ?? 'unknown'})`, (file) => fs.existsSync(path.join(linuxCodeFolder(appDir, 'app.old'), file)), true);
+
+/**
+ * app -> app.failed, app.old -> app, the daemon restarted: the link job's rollback, on every OS. Returns what it printed.
+ * Every put-back comes through here, so none goes past oldCodeProblem.
+ */
 export async function putOldCodeBack(appDir: string, service: string, platform: NodeJS.Platform = process.platform, run = script): Promise<string> {
+  const no = await oldCodeProblem(appDir);
+  if (no) throw new Error(no);
   if (platform === 'win32') return (await run('putting the old code back', platform, win.rollbackScript(appDir, { task: service, only: true }))).trim();
   swapBackLinuxCode(appDir);
   await restartDaemon(appDir, service, platform, run);

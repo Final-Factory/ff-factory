@@ -668,13 +668,23 @@ report's): one call is one assistant message id, its context is input + cache re
 
 The split above is now recorded live, so a pilot can be judged against it. Each agent's `ContextMeter` (shared/spend.ts)
 charges each model call's list-price dollars to the phase the session is in when the call runs. A tool use then moves the phase
-for the next call, in one direction only (`nextPhase`):
+for the next call, forward only up to the first push (`nextPhase`, `PhaseTracker`):
 
 - **research** until the first Edit, MultiEdit, Write, NotebookEdit or Unity script edit;
 - **implementing** until the first `git push`, `ff-pr push` or `gh pr create` (Bash or PowerShell);
-- **after the first push** from then on.
+- **after the first push** while it works on that pull request;
+- **after its merge or on another PR** (`other-pr`, w11699) once a merge of it goes through (`ff-pr merge`, `gh pr merge`, by their
+  result) or a command goes to another branch (a branch made or switched to, `ffu-slot take --branch`, `switch_branch`, a push of
+  another branch). Back on the first branch before its merge, it is after the first push again (`PhaseTracker`). The part spent on a
+  later pull request after that one's own push is also kept as `otherPushed`, which the CI scoreboard counts as that one's.
 
-The call that makes the edit or the push is charged to the phase before it. Each push is counted. A worker's turns land in its
+**w11699 changed the counting, not the work.** Before it, everything after a session's first push was "after the first push", so an
+after-push share from before the deploy (60% and 56% below) reads high and does not compare with one from after it. The portal
+keeps only the dollars by phase and day, not the commands, so stored days cannot be recounted; `scripts/worker-calls.ts` counts a
+computer's own transcripts by the new rule. Not seen: a merge FF Factory made while the session slept (until its next branch), and
+a move to a second clone that names no branch.
+
+The call that makes the edit, the push or the move is charged to the phase before it. Each push is counted. A worker's turns land in its
 session and in the requests it served (`phaseDays`, by UTC day, split like its dollars). Only workers are counted; orchestrators,
 ops and standing agents are not.
 

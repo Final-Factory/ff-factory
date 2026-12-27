@@ -80,6 +80,7 @@ interface Inner {
   cleanupBusyNow(): (it: CleanupItem) => Promise<string | undefined>;
   onMessage(m: unknown): void;
   ensureBashTmp(): Promise<void>;
+  freshProcs?: () => Promise<{ pid: number; ppid: number; cmd: string }[]>;
 }
 
 // What a daemon still wrote as its own test ended.
@@ -106,6 +107,7 @@ function place(t: TestContext) {
   i.mayReturn = new Set();
   i.welcomed = true;
   i.ensureBashTmp = async () => undefined;
+  i.freshProcs = async () => []; // `ps` is refused in some workers' sandboxes; where programs run from is really read
   i.cleanupSettings = { ...i.cleanupSettings, staleOutput: { ...i.cleanupSettings.staleOutput, mode: 'on' } };
   let now = Date.now();
   i.closedSince = new ClosedSince(() => now);
@@ -120,9 +122,11 @@ function place(t: TestContext) {
     const dir = path.join(temp, `ffa-${id}`);
     fs.mkdirSync(dir);
     i.tempIds.add(id); // lookTempIds's, read each half minute
-    fs.writeFileSync(path.join(dir, 'notes.txt'), 'x');
+    const cache = path.join(dir, 'node-compile-cache'); // not a loose file, which keeps a folder (w11679)
+    fs.mkdirSync(cache);
+    fs.writeFileSync(path.join(cache, 'a'), 'x');
     const when = new Date(Date.now() - min * MIN);
-    for (const p of [path.join(dir, 'notes.txt'), dir]) fs.utimesSync(p, when, when);
+    for (const p of [path.join(cache, 'a'), cache, dir]) fs.utimesSync(p, when, when);
     return dir;
   };
   const plan = () => planInstallLeftovers({ root, sandboxes: [], tempRoots: [temp], guard: i.cleanupGuard(), procs: [], self: [process.pid], closed: i.closedSessionDirs(), closedLately: i.closedLatelyDirs(), finished: i.finishedSessionDirs(), scope: 'cargo-cap' });
@@ -191,7 +195,7 @@ for (const rule of ['closed-session-temp', 'stopped-session-temp', 'session-end-
       };
       const r = await runCleanup([item(dir, { rule }), item(other, { rule })], guard, ask);
       assert.equal(asked, when);
-      assert.equal(fs.readFileSync(path.join(dir, 'notes.txt'), 'utf8'), 'x', 'under its own name');
+      assert.equal(fs.readFileSync(path.join(dir, 'node-compile-cache', 'a'), 'utf8'), 'x', 'under its own name');
       assert.deepEqual(r.removed.map((x) => x.path), [other]);
     });
 
@@ -235,7 +239,7 @@ test('w11194: the sweep of stopped workers asks before each entry, and again onc
   now += 11 * MIN;
   left = 3; // the tick's own question, then two for the first entry: it returns at the third, after the rename
   await s.tick();
-  assert.deepEqual(fs.readdirSync(dir).sort(), ['more.txt', 'notes.txt']);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['more.txt', 'node-compile-cache']);
   assert.equal(s.pending()[0].done, 0, 'the step is not done');
   back = undefined;
   left = Infinity;
@@ -285,10 +289,11 @@ test("w11194: Git Bash's stray temp folder: a worker that returns while its fold
   const { temp, folder } = place(t);
   const dir = folder(A);
   let asked = 0;
-  const r = await sweepGitBashStray(temp, temp, () => ++asked === 1);
+  const free = async () => undefined;
+  const r = await sweepGitBashStray(temp, temp, () => ++asked === 1, false, undefined, free);
   assert.equal(fs.existsSync(dir), true);
   assert.match(r.kept[0]?.why ?? '', /came back/);
-  await sweepGitBashStray(temp, temp, () => true);
+  await sweepGitBashStray(temp, temp, () => true, false, undefined, free);
   assert.equal(fs.existsSync(dir), false);
 });
 
@@ -296,7 +301,9 @@ test("w11194: Git Bash's stray temp folder: a worker that returns while its fold
 async function general(i: Inner, temp: string) {
   const guard = i.cleanupGuard();
   const env = { platform: process.platform as 'linux', home: path.join(path.dirname(temp), 'home'), tmp: temp };
-  const items = await planCleanup({ rules: cleanupRules(env, DEFAULT_CLEANUP), guard, low: false });
+  // Some rules name /tmp itself, whatever `env` says: they would delete a real session's files on this computer.
+  const rules = cleanupRules(env, DEFAULT_CLEANUP).filter((r) => r.dir === temp || r.dir.startsWith(temp + path.sep));
+  const items = await planCleanup({ rules, guard, low: false });
   return { rules: items.map((x) => x.rule), run: await runCleanup(items, guard, i.cleanupBusyNow()) };
 }
 for (const [rule, min] of [['agent-temp', 600], ['temp-old', 9 * 24 * 60]] as const)
@@ -328,7 +335,7 @@ test("w11194: what is left of a cut-off delete gets its name back when its worke
   i.mayReturn = new Set([A]);
   const left = item(`${dir}.ffclean-1766700000000`, { rule: 'leftover' });
   const r = await runCleanup([left], i.cleanupGuard(), i.cleanupBusyNow());
-  assert.deepEqual([r.removed.length, fs.readFileSync(path.join(dir, 'notes.txt'), 'utf8')], [0, 'x']);
+  assert.deepEqual([r.removed.length, fs.readFileSync(path.join(dir, 'node-compile-cache', 'a'), 'utf8')], [0, 'x']);
 });
 
 test('w11194: one file written lately keeps the older ones beside it, by the pass and by the sweep', async (t) => {

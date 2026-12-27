@@ -523,9 +523,10 @@ const tiersText = (t: unknown): string | undefined => {
  * since its last push (`settings.hubPrefs`), so one set on the cell alone survives every resend, while a hub change or
  * clear reaches the cell. On the first push, with no last push to compare, the hub's value wins where it has one and the
  * cell's stays where it has none. A cell's own setting is never sent to the hub: there it would bill the person's work
- * in every project. `changes` names each old value, so an overwritten one can be read back from the cell's log.
+ * in every project. `poolPeople`: whose pool setting changed. `kept`: whose pool setting stays another here than on the hub,
+ * which the cell answers so the hub's log says it (w11685). `changes` names each old value, so an overwritten one can be read back from the cell's log.
  */
-export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload, at = new Date().toISOString()): { patch: Partial<AppSettings>; changes: string[]; poolChanged: boolean } {
+export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload, at = new Date().toISOString()): { patch: Partial<AppSettings>; changes: string[]; poolPeople: string[]; kept: string[] } {
   const base = settings.hubPrefs;
   const changes: string[] = [];
   let prefChanges = settings.prefChanges;
@@ -554,7 +555,12 @@ export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload
   };
 
   const pool = merge('pool', 'pool', settings.pool ?? {}, prefs.pool, base?.pool ?? {}, (v) => v);
-  const poolChanged = changes.length > 0;
+  const hubPool = new Map(Object.entries(prefs.pool).map(([u, v]) => [u.toLowerCase(), v]));
+  const here = new Map(Object.entries(pool).map(([u, v]) => [u.toLowerCase(), v]));
+  const was = new Map(Object.entries(settings.pool ?? {}).map(([u, v]) => [u.toLowerCase(), v]));
+  const poolPeople = [...new Set([...was.keys(), ...here.keys()])].filter((u) => was.get(u) !== here.get(u));
+  const plain = (v: string | undefined) => v?.replace(/\s+/g, ' ').trim() || 'unset';
+  const kept = [...new Set([...hubPool.keys(), ...here.keys()])].filter((u) => plain(here.get(u)).toLowerCase() !== plain(hubPool.get(u)).toLowerCase()).map((u) => `${plain(u)}: ${plain(here.get(u))} here, ${plain(hubPool.get(u))} on the main portal`);
 
   const modelLists: NonNullable<AppSettings['modelLists']> = {};
   const ofKind = (lists: AppSettings['modelLists'], kind: ModelListKind): Record<string, ModelTiers> =>
@@ -586,5 +592,5 @@ export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload
     ...(changes.length ? { pool, modelLists, dispatcherModels, prefChanges } : {}),
     ...(JSON.stringify(base) !== JSON.stringify(hubPrefs) ? { hubPrefs } : {}),
   };
-  return { patch, changes, poolChanged };
+  return { patch, changes, poolPeople, kept };
 }

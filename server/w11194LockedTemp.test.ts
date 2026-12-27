@@ -26,7 +26,9 @@ function world(t: TestContext) {
   const objects = path.join(git, 'objects', 'ab');
   fs.mkdirSync(objects, { recursive: true });
   fs.writeFileSync(path.join(objects, 'c'.repeat(38)), 'x');
-  fs.writeFileSync(path.join(priv, 'note'), 'x');
+  const cache = path.join(dir, 'node-compile-cache');
+  fs.mkdirSync(cache);
+  fs.writeFileSync(path.join(cache, 'a'), 'x');
   const all = () => [...fs.readdirSync(dir, { recursive: true }).map((n) => path.join(dir, String(n))), dir];
   const age = () => all().forEach((p) => fs.utimesSync(p, OLD, OLD));
   const read = '(A;;0x1200a9;;;ME)';
@@ -45,7 +47,7 @@ function world(t: TestContext) {
     if (win) execFileSync('icacls', [root, '/reset', '/T', '/C', '/Q'], { windowsHide: true, stdio: 'ignore' });
     return removeTree(root);
   });
-  return { root, temp, dir, priv, git, objects, age, lock, read, log, deps, unlock, guard, plan };
+  return { root, temp, dir, cache, priv, git, objects, age, lock, read, log, deps, unlock, guard, plan };
 }
 /** An administrator, as on GitHub's Windows runners, or root is refused nothing: what is asserted of a refusal is then skipped. */
 const refused = (p: string) => {
@@ -60,11 +62,11 @@ const refused = (p: string) => {
 test('w11545: what an earlier removal left of a closed worker, locked, stays while it holds a repository git cannot read, and is reported', async (t) => {
   const w = world(t);
   w.age();
-  w.lock([[w.objects, ''], [path.join(w.priv, 'note'), ''], [w.git, w.read], [w.priv, w.read]]);
+  w.lock([[w.objects, ''], [w.git, w.read], [w.priv, w.read]]);
   if (!refused(w.objects)) return t.skip('this account is refused nothing');
   if (win) await assert.rejects(removeTree(w.priv), /EPERM|EACCES/, 'this account may not delete in it');
   const p = await w.plan();
-  assert.deepEqual(p.items.map((i) => i.path), [path.join(w.priv, 'note')], JSON.stringify(p.closedKept));
+  assert.deepEqual(p.items.map((i) => i.path), [w.cache], JSON.stringify(p.closedKept));
   assert.match(JSON.stringify(p.listed), /its git state could not be read/, 'and it is reported');
   await runCleanup(p.items, w.guard);
   assert.deepEqual([fs.readdirSync(w.temp), fs.existsSync(w.git)], [[path.basename(w.dir)], true], w.log.join('\n'));

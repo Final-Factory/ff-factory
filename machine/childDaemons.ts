@@ -8,6 +8,7 @@ import { Admission, newChildToken, sameToken, startAdmissionServer, type ChildRe
 import type { DaemonConfig } from './daemon.ts';
 import { readFenceMode, secretsDirs, writeReadFenceMode } from './readFence.ts';
 import { generationPath, writeJsonDurable } from '../server/durable.ts';
+import { INSIDE_SAID, runsInside } from './childInside.ts';
 import { CHILD_PROJECT, childrenCopy, childrenFile, HUB_PROJECT, readChildren, type ChildRecord } from './childrenList.ts';
 import { readSandboxList } from './sandboxList.ts';
 import { addSecretValues } from '../server/secrets.ts';
@@ -693,6 +694,12 @@ export class ChildDaemons {
     }
     await this.ensureServer().catch((e: Error) => this.d.log(`child daemons: the machine's admission could not listen: ${e.message}`));
     for (const c of this.children.values()) {
+      if (runsInside(c.rec)) {
+        this.d.log(`child daemons: project ${c.rec.project}: ${INSIDE_SAID}`);
+        // One the last main daemon left running is a second one too. Its agents run on.
+        void this.clearLeftover(c.rec.project);
+        continue;
+      }
       c.unwritten = true;
       if (c.rec.profile === 'full' && !c.rec.handedOver) this.takeSandboxes(c);
       else if (!(c.rec.leaving && c.rec.forced)) this.launchOrAgain(c);
@@ -722,6 +729,7 @@ export class ChildDaemons {
         if (other) throw new Error(`project ${other.rec.project} already holds the full-profile assignment on this machine`);
       }
       let was = this.children.get(project)?.rec;
+      if (was && runsInside(was)) throw new Error(INSIDE_SAID);
       if (was && (was.profile === 'full') !== (profile === 'full')) throw new Error(`it is assigned with the ${was.profile ?? 'light'} profile here: unassign it first`);
       const root = childRootOf(this.d.cfg.root, project, this.platform, { allowFinalFactory: profile === 'full' });
       const f = childFiles(root);
@@ -789,6 +797,7 @@ export class ChildDaemons {
     if (this.unreadable) throw new Error(this.unreadable);
     const c = this.children.get(project);
     if (!c) return this.d.send({ type: 'project_unassigned', project });
+    if (runsInside(c.rec)) return this.tellList(project, `project ${project} is not unassigned: ${INSIDE_SAID}`);
     if (c.rec.handedOver) {
       // w11545: the sandboxes are its until nothing of it runs; only then do they come back and does it go.
       const { leaving, forced } = c.rec;
@@ -1060,6 +1069,12 @@ export class ChildDaemons {
       this.d.send({ type: 'project_rollout', project, ok: false, why: 'the hub lists this machine for the project but its daemon has no child for it: assign it again' });
       return;
     }
+    if (runsInside(c.rec)) {
+      // Once: a sync comes at each welcome.
+      if (!c.failed) this.d.send({ type: 'project_rollout', project, ok: false, why: INSIDE_SAID });
+      c.failed = true;
+      return;
+    }
     if (Number.isInteger(p.cap) && Number.isInteger(p.reserve) && p.cap >= 1 && p.reserve >= 0 && p.reserve <= p.cap && (c.rec.cap !== p.cap || c.rec.reserve !== p.reserve)) {
       this.commit(c, { ...c.rec, cap: p.cap, reserve: p.reserve });
       this.admission.set(project, { cap: p.cap, reserve: p.reserve });
@@ -1283,7 +1298,7 @@ export class ChildDaemons {
   }
 
   private launch(c: Child) {
-    if (this.stopped || c.stopping || c.proc) return;
+    if (this.stopped || c.stopping || c.proc || runsInside(c.rec)) return;
     // w11614: two daemons of one project would both take its agent hosts, and both tell its portal of them.
     if (this.clearing.has(c.rec.project) || this.leftover(c.rec.project)) {
       if (c.clearing) return;

@@ -125,7 +125,8 @@ export const TOOL_MANIFEST = {
   ops_worker: { group: 'machines', kinds: [P] },
   // w11641: its GitHub reads and branch deletes, on the vault token of the job's person.
   ops_github: { group: 'machines', kinds: [O], always: [O] },
-  portal_logs: { group: 'machines', kinds: [W] },
+  // w11695: a person's orchestrator and the ops worker too, for a project cell's log and accounts.
+  portal_logs: { group: 'machines', kinds: [P, O, W], always: [O] },
   timed_run: { group: 'machines', kinds: [W] },
   // w1969: where a timed leg runs, asked before an exclusive bench ticket.
   timed_place: { group: 'machines', kinds: [W] },

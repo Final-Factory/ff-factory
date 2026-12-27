@@ -53,24 +53,187 @@ export type Cats = Record<string, CatTok>;
 /**
  * The phases of a worker session (w2018, docs/spend.md "Where a worker session's money goes, by phase"): `research` until its first
  * edit (Edit, Write, NotebookEdit, a Unity script edit), `implement` until its first push (git push, ff-pr push, gh pr create), then
- * `after-push` for the rest of the conversation, follow-ups included. A phase never goes back: a second PR's edits stay `after-push`.
- * MEASURED on beast (w2008, 148 sessions of 2026-10-19..24): 14% / 30% / 56%.
+ * `after-push` while it works on that pull request, then `other-pr` (w11699): after the merge, and on any other branch. Back on the first
+ * branch before its merge it is `after-push` again (PhaseTracker). Before w11699 `after-push` ran to the end of the conversation.
+ * MEASURED under the old counting on beast (w2008, 148 sessions of 2026-10-19..24): 14% / 30% / 56%.
  */
-export const PHASES = ['research', 'implement', 'after-push'] as const;
+export const PHASES = ['research', 'implement', 'after-push', 'other-pr'] as const;
 export type Phase = (typeof PHASES)[number];
-export const PHASE_LABEL: Record<Phase, string> = { research: 'research before the first edit', implement: 'implementing', 'after-push': 'after the first push' };
+export const PHASE_LABEL: Record<Phase, string> = { research: 'research before the first edit', implement: 'implementing', 'after-push': 'after the first push', 'other-pr': 'after its merge or on another PR' };
 /** A push: the call that runs it is still in the phase before; the calls after it are `after-push`. */
 export const PUSH_COMMAND = /\b(git\s+push|ff-pr\s+push|gh\s+pr\s+create)\b/;
 const EDIT_TOOL = /^(Edit|MultiEdit|Write|NotebookEdit|mcp__UnityMCP__(apply_text_edits|script_apply_edits|create_script))$/;
-/** The phase after a tool call, and whether it was a push. */
+/** The phase after a tool call by its name and text alone, and whether it was a push; the branch and the merge are PhaseTracker's. */
 export function nextPhase(phase: Phase, name: string, input: unknown): { phase: Phase; push: boolean } {
   const cmd = (name === 'Bash' || name === 'PowerShell') && input && typeof (input as { command?: unknown }).command === 'string' ? (input as { command: string }).command : '';
-  if (cmd && PUSH_COMMAND.test(cmd)) return { phase: 'after-push', push: true };
+  if (cmd && PUSH_COMMAND.test(cmd)) return { phase: phase === 'other-pr' ? phase : 'after-push', push: true };
   if (phase === 'research' && EDIT_TOOL.test(name)) return { phase: 'implement', push: false };
   return { phase, push: false };
 }
-/** A day's phase reading (w2018): list-price dollars by phase, and the pushes made. */
-export type PhaseDay = Partial<Record<Phase, number>> & { pushes?: number };
+
+/** What a command does to the branch a session works on (w11699). `sure`: the name is a branch for certain, not perhaps a file. */
+type BranchStep = { do: 'switch'; name: string; create?: boolean; sure?: boolean } | { do: 'push'; name?: string } | { do: 'merge' };
+/** Not a branch a pull request is made on: going there starts no other work. */
+const NOT_A_PR_BRANCH = /^(main|master|release|HEAD|-|[0-9a-f]{7,40}|(origin|upstream)\/.*|.*[~^].*)$/;
+const branchName = (s: string) => s.replace(/^\+/, '').replace(/^refs\/heads\//, '');
+
+/** The branch steps of a shell command, in order. A deleted remote branch is no step. */
+export function branchSteps(cmd: string): BranchStep[] {
+  const out: BranchStep[] = [];
+  for (const part of cmd.split(/&&|\|\||[;|\n()`]/)) {
+    const w = part.replace(/["']/g, '').trim().split(/\s+/);
+    if (/^(echo|printf|grep|rg)$/.test(w[0] ?? '')) continue;
+    const at = w.findIndex((x) => /^(git|gh|ff-pr|ffu-slot)$/.test(x));
+    if (at < 0) continue;
+    const tool = w[at];
+    let a = w.slice(at + 1);
+    /** The value of the first of these options, `--x v` or `--x=v`. */
+    const opt = (...names: string[]): string | undefined => {
+      for (let i = 0; i < a.length; i++) {
+        if (names.includes(a[i])) return a[i + 1];
+        const eq = a[i].indexOf('=');
+        if (eq > 0 && names.includes(a[i].slice(0, eq))) return a[i].slice(eq + 1);
+      }
+      return undefined;
+    };
+    if (tool === 'ff-pr') {
+      if (a[0] === 'push') out.push({ do: 'push' });
+      else if (a[0] === 'merge') out.push({ do: 'merge' });
+    } else if (tool === 'ffu-slot') {
+      const name = a[0] === 'take' ? opt('--branch') : undefined;
+      if (name) out.push({ do: 'switch', name: branchName(name), sure: true });
+    } else if (tool === 'gh') {
+      if (a[0] !== 'pr') continue;
+      if (a[1] === 'create') {
+        const head = opt('--head', '-H')?.replace(/^[^:]*:/, '');
+        out.push({ do: 'push', ...(head ? { name: head } : {}) });
+      } else if (a[1] === 'merge' && !a.includes('--auto') && !a.includes('--disable-auto')) out.push({ do: 'merge' });
+    } else {
+      while (a[0]?.startsWith('-')) a = a.slice(a[0] === '-C' || a[0] === '-c' ? 2 : 1);
+      const verb = a[0];
+      a = a.slice(1);
+      const plain = a.filter((x) => !x.startsWith('-') && !/^\d?>/.test(x));
+      const made = verb === 'checkout' || (verb === 'worktree' && a[0] === 'add') ? opt('-b', '-B') : verb === 'switch' ? opt('-c', '-C', '--create', '--force-create') : undefined;
+      if (made) {
+        // `-b x origin/x` picks up a branch that exists: it starts nothing new
+        out.push({ do: 'switch', name: made, sure: true, ...(plain.includes(`origin/${made}`) ? {} : { create: true }) });
+      } else if (verb === 'switch' && plain[0]) out.push({ do: 'switch', name: plain[0], sure: true });
+      else if (verb === 'checkout' && plain.length === 1 && !a.includes('--')) out.push({ do: 'switch', name: plain[0] });
+      else if (verb === 'symbolic-ref' && plain[0] === 'HEAD' && plain[1]) out.push({ do: 'switch', name: branchName(plain[1]), sure: true, create: true });
+      else if (verb === 'push') {
+        if (a.includes('--delete') || a.includes('-d') || plain[1]?.startsWith(':')) continue;
+        const name = branchName(plain[1]?.split(':').pop() ?? '');
+        out.push({ do: 'push', ...(name && name !== 'HEAD' ? { name } : {}) });
+      }
+    }
+  }
+  return out;
+}
+
+/** Where a session is among its pull requests (w11699), saved with the meter's tally. */
+export interface PhaseState {
+  phase: Phase;
+  /** The branch it is on, and the one its first push was of (each absent: no command named it). */
+  branch?: string;
+  home?: string;
+  homeMerged?: boolean;
+  /** Other branches it pushed and has not merged, the newest last. */
+  pushed?: string[];
+  /** In `other-pr`: on a branch it already pushed, so this is that pull request's own after-push work. */
+  otherPushed?: boolean;
+}
+
+/**
+ * The phase of a session, call by call (w2018, w11699). The first push ends `implement`; its pull request's merge, or a move to
+ * another branch, ends `after-push`. It sees only commands: a merge FF Factory made while the session slept shows at its next
+ * branch, and work in a second clone that names no branch counts for the branch before.
+ */
+export class PhaseTracker {
+  private s: PhaseState;
+  /** Tool calls that merge, until their result says whether they did. */
+  private merges = new Set<string>();
+  constructor(s?: PhaseState) {
+    this.s = s ? { ...s, ...(s.pushed ? { pushed: [...s.pushed] } : {}) } : { phase: 'research' };
+  }
+  get phase(): Phase {
+    return this.s.phase;
+  }
+  get otherPushed(): boolean {
+    return this.s.phase === 'other-pr' && !!this.s.otherPushed;
+  }
+  snapshot(): PhaseState {
+    return { ...this.s, ...(this.s.pushed ? { pushed: [...this.s.pushed] } : {}) };
+  }
+  /** A tool call; true when it was a push. */
+  tool(id: string, name: string, input: unknown): boolean {
+    const n = nextPhase(this.s.phase, name, input);
+    const arg = (k: string) => (input && typeof (input as Record<string, unknown>)[k] === 'string' ? ((input as Record<string, unknown>)[k] as string) : '');
+    if (name === 'mcp__machine__switch_branch' && arg('branch')) this.to({ do: 'switch', name: arg('branch'), sure: true });
+    let pushed = false;
+    for (const st of name === 'Bash' || name === 'PowerShell' ? branchSteps(arg('command')) : []) {
+      if (st.do === 'switch') this.to(st);
+      else if (st.do === 'merge') this.merges.add(id);
+      else {
+        this.push(st.name);
+        pushed = true;
+      }
+    }
+    // a push only nextPhase's looser reading sees (a deleted branch included) still ends `implement`, as it always did
+    if (!pushed && this.s.phase !== 'after-push' && this.s.phase !== 'other-pr') {
+      if (n.phase === 'after-push') this.push(undefined);
+      else this.s.phase = n.phase;
+    }
+    return n.push;
+  }
+  /** A tool call's result: a merge that went through ends the pull request's after-push work. */
+  result(id: string, text: string, isError = false) {
+    if (!this.merges.delete(id) || isError) return;
+    // ff-pr says how it ended ("merged at head", "not merged", "refused"); gh pr merge says nothing when it worked
+    const said = /^ff-pr: /m.test(text);
+    if (said ? !/^ff-pr: \S+ merged at head/m.test(text) : /not mergeable|GraphQL|failed|refused|not possible|HTTP \d/i.test(text)) return;
+    const s = this.s;
+    if (s.phase === 'after-push') {
+      s.phase = 'other-pr';
+      s.homeMerged = true;
+    } else if (s.phase === 'other-pr') s.pushed = s.pushed?.filter((b) => b !== s.branch);
+    s.otherPushed = false;
+  }
+  private to(st: { do: 'switch'; name: string; create?: boolean; sure?: boolean }) {
+    const s = this.s;
+    if (NOT_A_PR_BRANCH.test(st.name)) return;
+    // `git checkout x` may name a file: only a branch known from before counts
+    if (!st.sure && st.name !== s.home && !s.pushed?.includes(st.name)) return;
+    if (s.phase === 'research' || s.phase === 'implement') {
+      s.branch = st.name;
+      return;
+    }
+    // The first push named no branch: one picked up again, not made, is taken for it
+    if (s.home === undefined && s.phase === 'after-push' && !st.create) s.home = st.name;
+    s.branch = st.name;
+    const home = st.name === s.home && !s.homeMerged;
+    s.phase = home ? 'after-push' : 'other-pr';
+    s.otherPushed = !home && !!s.pushed?.includes(st.name);
+  }
+  private push(name: string | undefined) {
+    const s = this.s;
+    if (s.phase === 'research' || s.phase === 'implement') {
+      s.branch = name ?? s.branch;
+      s.home = s.branch;
+      s.phase = 'after-push';
+      return;
+    }
+    if (name && name !== s.branch) this.to({ do: 'switch', name, sure: true });
+    if (s.phase !== 'other-pr') return;
+    s.otherPushed = true;
+    if (s.branch) s.pushed = [...(s.pushed ?? []).filter((b) => b !== s.branch), s.branch].slice(-20);
+  }
+}
+
+/**
+ * A day's phase reading (w2018): list-price dollars by phase, and the pushes made. `otherPushed` (w11699) is the part of `other-pr`
+ * spent on a later pull request after its own push: already in `other-pr`, never added to it.
+ */
+export type PhaseDay = Partial<Record<Phase, number>> & { pushes?: number; otherPushed?: number };
 
 /** One turn's reading of its context (ContextMeter.drain). */
 export interface MeterTurn {
@@ -78,6 +241,8 @@ export interface MeterTurn {
   calls: number;
   /** w2018: the turn's metered dollars by the phase each call ran in, and the pushes it made. */
   phases?: Partial<Record<Phase, number>>;
+  /** w11699: the part of `phases['other-pr']` on a later pull request after its own push. */
+  otherPushed?: number;
   pushes?: number;
   cats: Cats;
   /** Reads of a range of a file this session already read (Read, sed -n, cat): how many, their characters, those after a compaction. */
@@ -117,6 +282,8 @@ export interface MeterState {
   readSeenBeforeCompact: string[];
   /** w2018: the phase the conversation is in (absent: a tally saved before w2018, read as `research`). */
   phase?: Phase;
+  /** w11699: the branches behind the phase (absent: a tally saved before w11699, or none named yet). */
+  pr?: Omit<PhaseState, 'phase'>;
 }
 /**
  * The smallest base a conversation has (w1556): a base below it is inside a carried history, not measured. MEASURED: the first call of a
@@ -465,7 +632,7 @@ export class ContextMeter {
   private turn = blankTurn();
   private compactedOnce = false;
   /** w2018: the conversation's phase; it is saved with the tally, so it outlives a process. */
-  private phase: Phase = 'research';
+  private phases = new PhaseTracker();
   /** The next call's unexplained cache read is a conversation resumed from before this process, not the base context (w1209). */
   private carriedNext = false;
 
@@ -516,6 +683,7 @@ export class ContextMeter {
   /** What the meter knows of the conversation now, to be saved for the next process (resume). */
   snapshot(): MeterState {
     const last = (s: Set<string>) => [...s].slice(-METER_READS_KEPT);
+    const { phase, ...pr } = this.phases.snapshot();
     return {
       v: 1,
       held: Object.fromEntries(this.held),
@@ -527,7 +695,8 @@ export class ContextMeter {
       compacted: this.compactedOnce,
       readSeen: last(this.readSeen),
       readSeenBeforeCompact: last(this.readSeenBeforeCompact),
-      ...(this.phase !== 'research' ? { phase: this.phase } : {}),
+      ...(phase !== 'research' ? { phase } : {}),
+      ...(Object.keys(pr).length ? { pr } : {}),
     };
   }
 
@@ -543,7 +712,7 @@ export class ContextMeter {
     this.readSeen.clear();
     for (const k of s.readSeen ?? []) this.readSeen.add(k);
     this.readSeenBeforeCompact = new Set(s.readSeenBeforeCompact ?? []);
-    this.phase = s.phase && (PHASES as readonly string[]).includes(s.phase) ? s.phase : 'research';
+    this.phases = new PhaseTracker({ ...s.pr, phase: s.phase && (PHASES as readonly string[]).includes(s.phase) ? s.phase : 'research' });
   }
 
   /**
@@ -591,12 +760,12 @@ export class ContextMeter {
   addAssistant(_chars: number) {}
   addToolUse(id: string, name: string, input: unknown, _inputChars: number) {
     this.tools.set(id, toolKind(name, input));
-    const n = nextPhase(this.phase, name, input);
-    this.phase = n.phase;
-    if (n.push) this.turn.pushes = (this.turn.pushes ?? 0) + 1;
+    if (this.phases.tool(id, name, input)) this.turn.pushes = (this.turn.pushes ?? 0) + 1;
     if (this.tools.size > 4000) this.tools.delete(this.tools.keys().next().value as string);
   }
-  addToolResult(id: string, chars: number, images = 0) {
+  /** `said`: the result's text and whether it is an error, for what only the result tells (did a merge go through, w11699). */
+  addToolResult(id: string, chars: number, images = 0, said?: { text: string; isError?: boolean }) {
+    if (said) this.phases.result(id, said.text, said.isError);
     const kind = this.tools.get(id) ?? { cat: 'other' as Category };
     this.tools.delete(id);
     const n = chars + images * IMAGE_CHARS;
@@ -634,7 +803,8 @@ export class ContextMeter {
     const d = this.turnUsd() - before;
     if (d > 0) {
       const ph = (this.turn.phases ??= {});
-      ph[this.phase] = (ph[this.phase] ?? 0) + d;
+      ph[this.phases.phase] = (ph[this.phases.phase] ?? 0) + d;
+      if (this.phases.otherPushed) this.turn.otherPushed = (this.turn.otherPushed ?? 0) + d;
     }
   }
   private turnUsd(): number {
@@ -792,7 +962,7 @@ export class ContextMeter {
   }
   /** The conversation's phase (w2018). */
   get currentPhase(): Phase {
-    return this.phase;
+    return this.phases.phase;
   }
   /** The meter holds a conversation: it has seen a call, or picked up a tally (resume). */
   get started() {

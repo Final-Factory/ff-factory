@@ -61,10 +61,16 @@ test('w10985: each check that keeps a closed worker\'s folder is named', async (
   }
 });
 
+/** What goes from any closed worker's folder: a loose file would keep it (w11679). */
+function cacheFile(dir: string): void {
+  fs.mkdirSync(path.join(dir, 'node-compile-cache'));
+  fs.writeFileSync(path.join(dir, 'node-compile-cache', 'a'), 'a');
+}
+
 test('w10985: a folder that goes is not also said to stay', async (t) => {
   const w = world(t);
   fs.rmSync(w.clone, { recursive: true, force: true });
-  fs.writeFileSync(path.join(w.session, 'a.txt'), 'a');
+  cacheFile(w.session);
   const p = await w.plan();
   assert.deepEqual(p.items.map((i) => i.path), [w.session]);
   assert.deepEqual(p.closedKept, []);
@@ -74,10 +80,10 @@ test('w10985: a folder that cannot be read says so, and what lies beside it stil
   const w = world(t);
   fs.rmSync(w.clone, { recursive: true, force: true });
   fs.mkdirSync(w.locked, { recursive: true });
-  fs.writeFileSync(path.join(w.session, 'a.txt'), 'a');
+  cacheFile(w.session);
   fs.chmodSync(w.locked, 0);
   const p = await w.plan();
-  assert.deepEqual(p.items.map((i) => i.path), [path.join(w.session, 'a.txt')]);
+  assert.deepEqual(p.items.map((i) => i.path), [path.join(w.session, 'node-compile-cache')]);
   assert.deepEqual(p.closedKept, [{ path: w.locked, why: 'a folder in it could not be read' }]);
   assert.deepEqual(p.listed.map((l) => l.path), [w.locked]);
 });

@@ -1137,7 +1137,8 @@ per episode and at most once a day while it lasts. Passes that are fine say noth
 soft threshold, else 15-1440), `hostGuard.cleanup.softFreeGB` (above `criticalFreeGB`; default `warnFreeGB`),
 `hostGuard.warnFreeGB` and `hostGuard.criticalFreeGB` (the portal's own levels, critical below warn; w1101), and for the machines
 `machines.cleanup.everyMinutes` / `machines.cleanup.softFreeGB`, optionally with `machine` for one
-machine (`{ "*": 80, "m3": 40 }` in config.json). The ages are in `hostGuard.cleanup` in config.json
+machine (`{ "*": 80, "m3": 40 }` in config.json), and `machines.cleanup.steadySlotTrim` (`on` by default, or `off`; only for a
+computer with `steady_ffu`, [ffu-sandboxes.md](ffu-sandboxes.md#a-computer-that-always-builds)). The ages are in `hostGuard.cleanup` in config.json
 (`tempAnyOlderThanDays`, `sessionTempHours`, `claudeTempDays`, `runnerWorkDays`, `buildsOlderThanDays`,
 `playtestDays`, `libraryReportDays`, `libraryDeleteDays`, `cloneOlderThanDays`). The machines use the
 defaults.
@@ -1260,8 +1261,8 @@ take an hour, so each delete asks again whether the worker is still closed: befo
 once more under its new name, where a yes puts it back. Not asked are the rules that take rebuildable caches from running workers by
 design. While the portal is not connected, no closed worker's folder goes. A standing agent may always start again, so its folder stays.
 This holds for the main daemon and a project's own, on every OS. A worker the portal removes loses its folder without the wait, but
-keeps it while a request that is not closed, a check-in or the other daemon on the root holds it; the portal no longer knows such a
-worker, so no later pass takes the folder. The first pass after a daemon starts finds every wait at its start, so the second comes as
+keeps it while a request that is not closed, a check-in or the other daemon on the root holds it, or while it
+holds unsaved files (next paragraph); the portal no longer knows such a worker, so no later pass takes the folder. The first pass after a daemon starts finds every wait at its start, so the second comes as
 soon as the wait can be over. The portal host's own clean-up of the system temp folder follows the same rule (w11652,
 `server/hostWorkerTemps.ts`), from the portal's own records (`server/machines.ts` `notClosed`): it matters for a daemon there with no
 `temp_dir`. A session removed from the portal no longer loses its folder there at once: the same pass takes it,
@@ -1270,6 +1271,34 @@ unpushed work. `data/removed-worker-temps.json` remembers such sessions over a r
 not know stays. A daemon there still removes a removed worker's folder itself, as above.
 A project's own portal runs no such pass, and the hub's keeps the folders of that project's workers, which it does not know: a daemon of
 a project on the portal's host needs a `temp_dir`.
+
+**What keeps the folder of a closed worker that never said DONE (w11679).** An independent review (w11677) showed that a clean clone was
+enough for its folder to go, with the notes beside it. Now it stays, with the reason in the log, while it holds a **loose file** (one in no
+repository) or a **file git ignores** (`machine/closedTempUnsaved.ts`), at any depth. What a tool makes again does not count: build
+folders, package caches, Claude Code's own files. A file somebody saved at the top of a build folder does (`target/bench.csv`, `build/.env`,
+`dist/notes.md`), and so does an edited file git was told to see no change in (`--assume-unchanged`, `--skip-worktree`). A folder that cannot be read
+stays. The rule that packs what is left (w11194, below) saves such a folder whole after 48 hours, 24 while the disk is low, and only then
+deletes it; not one over its limit of 1 GB, a removed worker's, or a Git Bash leftover: those stay until a person looks. The same check guards the bulk of a finished worker that
+said no DONE, the sweep of stopped workers' folders, a removed worker's folder, and the Git Bash leftovers on Windows.
+
+- **The last question looks at the files too.** Before the rename the daemon asks whether a program works in the folder or names it, whether
+  anything was written within the 30 minutes, whether a repository in it has work, and whether it holds unsaved files. Right before the
+  rename, and again under the new name, it asks for programs and for anything that changed since that look began, by its change time too, so
+  a file with an old date counts. Git is not asked under the new name: a worktree, or a clone that borrows another's objects, names the old
+  path and would read as damaged. Any yes, or a look that fails, puts the folder back. Were the daemon stopped between the rename and that last look, a later pass
+  asks only whether the worker is still closed and a program uses the leftover: the full look before the rename stands.
+- **A removed worker's folder** (`removeSessionTemp`) does not wait the 30 minutes, but gets the same looks before and after a rename. What
+  is kept is said in the log and stays for good: the portal no longer knows its worker, so no later pass takes or packs it.
+- **Two daemons on one root** (`machine/sharedRoot.ts`, `shared-root-facts.json`): each writes at once, before the process starts, that a
+  worker gets a message or a start. Each last question reads the other's file again, and a delete takes only facts under 30 seconds
+  old; older ones, or none, keep the folder. What is left is the few milliseconds between that read and the delete.
+- **Git Bash leftovers on Windows** (w3707, `server/gitBashPath.ts` `sweepGitBashStray`): a folder an agent made under a wrongly read
+  path gets the same questions, before and after a rename. Those that stay are only listed: no archive is made of them.
+- **Not counted as work: commits only the reflog names**, such as those a `git reset --hard` or a deleted branch left behind. They go with
+  the clone, 30 minutes after the worker closed. Git keeps them only for a time itself, and nearly every rebase and amend leaves some, so
+  counting them would keep nearly every clone. A commit worth keeping needs a branch, a tag or a stash.
+- **Price:** more disk. Loose test output of a worker that said no DONE stays up to 48 hours, and a folder over the packing limit
+  (1 GB) stays until a person or a worker looks at it.
 
 **A worker that said DONE itself: its temp folder is erased, unpushed work in it too (w11194).** lothsahn (2026-12-25): "can we just
 give the workers clear instructions that when they are done that the temp folder is going to be erased and everything they need saved
@@ -1308,7 +1337,7 @@ takes those unused for 24 hours (6 while the disk is low) (`machine/closedCloneR
 untracked files, and the local branches and stashes the remote lacks are pushed to `rescue/move/closed-<session>-…` branches of the clone's own repository
 with the daemon's vault GitHub token (w11633), by the rescue a moved worker gets, and only a push that landed whole lets the clone go. It stays when its
 repository is not known to be private, when the push fails, when anything in it changed during the push, when only a tag, a note or a ref of its own holds a
-commit, when it holds ignored files other than whole build folders (`target/`, `node_modules/` and the like; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files or git turns line endings in a binary one, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
+commit, when it holds ignored files other than build folders (`target/`, `node_modules/` and the like, unless somebody saved a file at the top of one, w11679; they are never pushed: one may be a secret), when a git filter other than LFS handles any of its files or git turns line endings in a binary one, when it holds LFS files and git-lfs does not run on the machine, when it is a shallow clone whose remote moved on (the push
 fails), or when it has submodules, worktrees that stay, or another clone in the install folder that needs it.
 A push GitHub refuses for good (a file over 100 MB, a `GH0xx` rule) keeps the clone, is said once and is not sent again until what the clone holds changes (`.git/ff-rescue-refused`; w11177, `machines.cleanup.staleOutput.rescueRefusals` `off` puts the retries back).
 A linked worktree of a clone in the same worker's folder goes the same way, before the clone (w11194): its HEAD and its files are saved, then
@@ -1468,7 +1497,7 @@ the daemon do a nightly cleanup for anything the worker missed"):
 | a running or blocked worker's idle cargo target (w3396) | **only while free space is below the soft threshold**: a Rust build folder cargo tagged (`CACHEDIR.TAG`, as above) inside the temp folder of a session that is live or that a process names, when `cargoTargetBusy` finds no reason to keep it: no process names the target (a test binary run from it, a `rustc --out-dir` into it), no cargo, rustc, linker or build script runs in the worker's process tree (any process naming the session and its descendants), and nothing in the target's top three levels (`debug/deps`, `debug/build`, `debug/incremental` and the files above them) was written within `lowCacheSettleMinutes` (15 min). An unreadable process list keeps it. Ben (w3396): "While the disk is low, treat a blocked or idle worker's ffu-target as rebuildable once nothing has written to it for 15 minutes. Never touch a target that a running cargo or rustc process is using." The removal renames first, and on Windows a rename fails while a file inside is open, a second guard. The worker's next build rebuilds it (about 3 to 5 min clean on BEAST, measured) | at once, rule `live-session-cargo-target`; the item carries `inSession`. Its other caches still wait for the worker to stop. A low pass logs a kept target with the reason (`its worker runs a build (pid ...)`, `written 2 min ago (...)`) |
 | a worker's cargo target over the size cap (w3426) | **on every pass, whatever the free space**: a Rust build folder cargo tagged inside any worker's temp folder (running, blocked or stopped) that holds more than `cargoTargetCapGB` (8 GB), when `cargoTargetBusy` finds no reason to keep it (the same checks as the row above, with `lowCacheSettleMinutes` or 15 min when that is 0). No process list: kept. Cargo never deletes what an older build left: on BEAST on 2026-11-07 one FFU worker's `ffu/target` held 23.6 GB (13.8 GB in `debug/deps`, up to 34 copies of `ffu_server`; 5.9 GB in `debug/incremental`) while fresh ones held 3.3 to 3.6 GB, and F: with 73 GB free never reached the low pass. What goes was chosen by measuring a rebuild after an edit to ffu-sim on BEAST: 30 s with the target whole, 52 s without `debug/incremental`, 173 s without `debug/deps` and incremental, 215 s without `debug` (clean: 213 s, 5.8 GB). So only `debug/incremental` goes when that brings the target under the cap, otherwise the whole target. 8 GB is about 1.4 times a fresh target, so three FFU workers stay near the 20 GB w3396 set for them | at once, rule `cargo-target-cap`; the item carries `inSession` |
 | a worker's Unity Library copies over the size cap (w3674) | **on every pass, whatever the free space** (the low pass and the `cargo-cap` scope too): the `Library` folders of the Unity projects (`ProjectSettings/ProjectVersion.txt`, as the idle caches find them) inside any worker's temp folder (running, blocked or stopped), when together they hold more than `libraryCopyCapGB` (40 GB; 0: never). Whole `Library` folders go oldest first (the newest write in a Library's top three levels) until the sum is under the cap. One stays, and is reported kept, when any process names the project folder (an open editor, `-projectPath`, `build_player.sh`; no process list: all stay), when anything in its Library's top levels was written within `lowCacheSettleMinutes` (15 min when that is 0), or when the guard or git holds it (a clone's git-ignored Library is allowed). Never a sandbox's own Library. On BEAST on 2026-11-08 one running worker ran `scratch_clone.sh --library` four times in 50 minutes, each copy a whole 33.9 GB Library (slot3's), used only the newest, and F: went from about 99 GB free to 0; the low pass never takes a running worker's Library. 40 GB lets one warm copy stay and not a second | at once, rule `library-copy-cap`; the item carries `inSession` |
-| finished workers' bulk (w2223) | inside `<temp root>/ffa-<session>` of a **finished** worker (not live, named by no process, resumable but owned by no request that has not closed) | clones with nothing on no remote and no unpublished ignored evidence, Library copies, test output folders and loose files of 1 MiB or more that are not evidence, with the caches above; once nothing in the folder was written for 24 h, or 15 min while disk is low. Evidence published nowhere else and repos with work stay (the latter listed). Rule `finished-session-bulk` |
+| finished workers' bulk (w2223) | inside `<temp root>/ffa-<session>` of a **finished** worker (not live, named by no process, resumable but owned by no request that has not closed) | clones with nothing on no remote and no unpublished ignored evidence, Library copies, test output folders and loose files of 1 MiB or more that are not evidence, with the caches above; once nothing in the folder was written for 24 h, or 15 min while disk is low. Evidence published nowhere else and repos with work stay (the latter listed); of a worker that did not say DONE itself, so does every loose or git-ignored file no tool makes again (w11679). Rule `finished-session-bulk` |
 | runaway task output | `<ffa>/claude…/<project>/<session>/tasks/*.output` past 2 GB | a stopped session's: the file goes **and the processes naming that session's folder (and their children) are ended first**, `taskkill /T /F` or SIGKILL (`machine/hostWatch.ts` `killTree`), logged. A live session's is only **listed** |
 
 `StalePlan.strays` carries the processes; `cleanupPass` ends them just before the items go, never in a dry run, and the

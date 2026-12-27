@@ -426,6 +426,7 @@ CREATE TABLE IF NOT EXISTS ci_prs(
   PRIMARY KEY(repo, pr)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ci_prs_merged ON ci_prs(repo, merged_at);
 CREATE INDEX IF NOT EXISTS ci_prs_branch ON ci_prs(repo, branch);
+CREATE INDEX IF NOT EXISTS ci_prs_request ON ci_prs(request, merged_at);
 CREATE TABLE IF NOT EXISTS ci_main_commits(
   repo TEXT NOT NULL, sha TEXT NOT NULL, parents TEXT NOT NULL, at TEXT NOT NULL,
   PRIMARY KEY(repo, sha)) WITHOUT ROWID;
