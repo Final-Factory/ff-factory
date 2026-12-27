@@ -19,15 +19,12 @@ test('w11722: a "not" or "no" about something else rules no computer out', () =>
     W10603,
     'Not stalled, it waits for its turn on LothDesktop',
     'not ready as it is queued on LothDesktop',
-    'It was not measured on biscuit yet',
-    'The fix has not run on BEAST',
     'not only on BEAST',
     'not elsewhere, only on LothDesktop',
     'never on any computer except biscuit',
     'Do not run it anywhere but biscuit or BEAST',
     'not excluded from BEAST',
     'no longer ruled out: BEAST',
-    'No worker was started on biscuit',
     'Not stuck: it is queued on m5 behind w1',
     'do not avoid BEAST',
   ]) assert.deepEqual(out(text), [], text);
@@ -147,6 +144,12 @@ test('w11722: words that only look like a report or a new clause keep the comput
     "Never had: BEAST is broken",
     "Not barred from m3, BEAST is",
     "Not only on m3, on BEAST likewise",
+    "Acceptance: no run was measured on BEAST",
+    "Rule: it was never run on BEAST",
+    "Make sure\nit was not run on BEAST",
+    "It was not run on BEAST. Keep it that way.",
+    "No worker was started on BEAST\non Ben's order",
+    "The fix has not run on BEAST",
   ]) assert.ok(out(text).includes('beast'), text);
 });
 
@@ -172,6 +175,20 @@ test('w11722: a later note lifts an earlier exclusion only in words that say so,
   assert.deepEqual(ids({ ...x, notes: [no, { ...yes, verbatim: ['It may run on BEAST.'] }] } as typeof x), [], "the person's very words do");
   assert.deepEqual(ids({ ...w([]), notes: [yes] }), [], "it lifts the brief's");
   assert.deepEqual(ids({ ...w([]), notes: [yes] }, { ...x, id: 'w1', constraints: 'Never on BEAST.' } as typeof x), ['beast'], "and leaves the asker's constraints");
+});
+
+test('w11722: a pin to several computers is one contradiction, whatever a setting on one of them does meanwhile', async (t) => {
+  const { store, agents } = await twoComputers(t);
+  putRequests(store, [{ id: 'w1', status: 'active' }, {
+    id: 'w2', needs: 'agent', status: 'queued', brief: 'Time it, never on pc or beast.', queuedFor: { at: T0, needs: ['pc', 'beast'] }, machinePin: { ids: ['beast', 'pc'], why: 'their screens' },
+    timedLeg: { for: 'w1', forSession: 's', from: 'beast', small: ['pc'] },
+  }]);
+  const conflict = () => agents.timedLegStepFor(store.work.get('w2')!)!.conflict!;
+  const free = conflict();
+  const places = agents.places();
+  (agents as unknown as { places: () => Computer[] }).places = () => places.map((c) => (c.id === 'beast' ? { ...c, noLoadTests: 'failing CPU' } : c));
+  assert.equal(conflict().why, free.why);
+  assert.equal(conflict().on, 'pc', 'the advice names the computer words can free');
 });
 
 test('w11722: a long text is read fast', () => {

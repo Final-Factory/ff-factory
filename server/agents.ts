@@ -8870,7 +8870,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const byWords = pin.ids.filter((id) => words[id] && !barred(id));
     if (!byWords.length || !pin.ids.every((id) => words[id] || barred(id))) return undefined;
     return {
-      why: `it is pinned to ${pin.ids.join(' or ')} (${pin.why}), and ${byWords.map((id) => `${words[id]!.request}'s ${exclusionText(id, words[id]!)}`).join('; ')}`,
+      why: `it is pinned to ${pin.ids.join(' or ')} (${pin.why}), and ${pin.ids.filter((id) => words[id]).map((id) => `${words[id]!.request}'s ${exclusionText(id, words[id]!)}`).join('; ')}`,
       on: byWords[0]!,
       person: words[byWords[0]!]!.person,
       ...(lastNoteAllowing(w, byWords) ? { noteAt: lastNoteAllowing(w, byWords) } : {}),

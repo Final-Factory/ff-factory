@@ -10030,7 +10030,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.store.putWork(w);
     const note = `a note on ${w.id} (update_work) that says only "It may run on ${conflict.on}." and nothing more`;
     const settle = conflict.person
-      ? `Those are a person's words: ask them. If they allow it, add ${note}, with their message that says so in words: no other note lifts it`
+      ? `Those are a person's words: ask them. Only that very sentence from them lifts it: when they have written "It may run on ${conflict.on}.", add ${note}, with their message in words`
       : `If it may run there, add ${note}: no other wording lifts it`;
     this.toPeople(
       w.requesters.length ? w.requesters : [w.requestedBy],

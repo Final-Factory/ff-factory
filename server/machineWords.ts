@@ -49,12 +49,11 @@ const PERMIT = /\b(?:to|allowed|permitted|permission|approv\w*|may|must|should|s
 /** Where a clause of its own begins: the start of the sentence, or after a break. */
 const CLAUSE = String.raw`(?:^|${SEP})\s*(?:[-*>]\s+)?(?:(?:but|and)\s+)?`;
 const CLAUSE_START = new RegExp(`${CLAUSE}$`, 'i');
-const DONE_THERE = '(?:measured|timed|run|ran|started|tested|reproduced|seen|built|checked|tried|shown|installed|updated)';
-/** "It was", "The fix has", "w12 was" before "not measured on", "never run on". */
-const IT_WAS = new RegExp(String.raw`${CLAUSE}(?:it|they|w\d+|the\s+[\w-]+)\s+(?:was|were|has|have|had|did)\s+$`, 'i');
-const NOT_DONE = new RegExp(String.raw`^\s+(?:yet\s+|been\s+)?${DONE_THERE}\s+(?:yet\s+)?(?:on|at)\s+(?:the\s+)?$`, 'i');
-/** "no save has a median of about 30 ms on", "no worker was started on". */
-const NONE_DID = new RegExp(String.raw`^\s+(?:[\w-]+\s+){1,3}?(?:(?:has|have|had|shows?|showed)\s[^,:()]*\d[^,:()]*|(?:was|were|has\s+been|had\s+been)\s+${DONE_THERE})\s+(?:on|at)\s+(?:the\s+)?$`, 'i');
+/**
+ * "no save has a median of about 30 ms on": a measurement. A report without a number ("it was not run on BEAST") keeps the
+ * computer out: the same words are a rule after "Acceptance:", or with "Keep it that way." behind them.
+ */
+const NONE_MEASURED = /^\s+(?:[\w-]+\s+){1,3}?(?:has|have|had|shows?|showed)\s[^,:()]*\d[^,:()]*\s(?:on|at)\s+(?:the\s+)?$/i;
 
 /** "Not stalled: it waits for a quiet turn on": the negation says how the work stands, and a new clause where it goes. */
 const STANDS_AND_GOES = new RegExp(
@@ -123,8 +122,7 @@ function governs(before: string, negation: string, between: string, after: strin
   if (CLAUSE_START.test(before) && !/^never$/i.test(negation) && STANDS_AND_GOES.test(gap)) return false;
   if (/^not$/i.test(negation) && ONLY_THERE.test(gap)) return !(CLAUSE_START.test(before) || /\b(?:runs?|is|it)\s+$/i.test(before));
   if (PERMIT.test(gap)) return true;
-  if (/^no$/i.test(negation)) return !(CLAUSE_START.test(before) && NONE_DID.test(gap));
-  return !(IT_WAS.test(before) && NOT_DONE.test(gap));
+  return !(/^no$/i.test(negation) && CLAUSE_START.test(before) && NONE_MEASURED.test(gap));
 }
 
 export interface Exclusion {
@@ -289,7 +287,7 @@ export interface PinConflict {
 /** When a note on `w` last seemed to allow one of `ids`: one that lifted nothing is told as a failed correction. */
 export function lastNoteAllowing(w: Pick<WorkItem, 'notes'>, ids: readonly string[]): string | undefined {
   const name = new RegExp(String.raw`\b${anyOf(ids)}\b`, 'i');
-  return (w.notes ?? []).filter((n) => !isFactory(n.by) && name.test(n.text) && /\b(?:may|can|allow\w*|ok|okay|fine|use|lift\w*)\b/i.test(n.text)).at(-1)?.at;
+  return (w.notes ?? []).filter((n) => !isFactory(n.by) && name.test(n.text) && /\b(?:may|can|allow\w*|ok|okay|fine|lift\w*)\b/i.test(n.text)).at(-1)?.at;
 }
 
 /** An exclusion as a request's log says it: `brief rules out beast: "not on BEAST"`. */

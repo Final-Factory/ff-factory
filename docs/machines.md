@@ -4796,7 +4796,7 @@ LothDesktop and Beast, not just when BEAST is full").
   - Tests: `server/w6687ExclusionAudit.test.ts`, `server/w6754ExclusionEnforce.test.ts`.
 - **What a request's words rule out** (w11722, `server/machineWords.ts`, read by the timed legs' placement and by the
   audit above). A computer is out when a negation stands at most 40 characters before its name in one sentence, unless the
-  sentence has one of a few forms known to be about something else: a report ("no save has a median of 30 ms on
+  sentence has one of a few forms known to be about something else: a measurement ("no save has a median of 30 ms on
   biscuit"), a state and then where the work goes ("Not stalled: it waits for a quiet turn on LothDesktop"), "not only
   on", "not excluded from". The sentence must end at the name and ask for nothing ("make sure it was not run on BEAST").
   Any other words keep the computer out: a lost exclusion is worse than a wait.
