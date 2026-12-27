@@ -583,7 +583,7 @@ export const OWN_TEMP_VAR = 'FF_OWN_TEMP';
 
 /**
  * The names in the worker temp root that are not one worker's, which every worker may write, and why. The one list of the
- * exceptions: the shell rule below, the Windows fence (machine/ownTempWin.ts) and the temp audit (machine/tempAudit.ts) read it.
+ * exceptions: the shell rule below, the Windows lock (machine/tempRootLock.ts) and the temp audit (machine/tempAudit.ts) read it.
  * - `unity`: the TEMP of every sandbox editor on Windows (sharedCaches.ts editorTempEnv), whose files a worker's tests read and clear.
  * - `bench-status`: where bench tools of a run with no session folder put their status files (benchQueue.ts statusFile).
  * - `bench.queue`: the game repo's bench_queue.py appends its timing lines there when it runs without the daemon.
