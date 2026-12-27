@@ -505,6 +505,8 @@ export async function unsavedWork(dir: string, git: GitRun = realGit, over?: Uns
 
 /** Names an install or the system makes again wherever they are: a retired folder may lose them. */
 const REBUILT = new Set(['node_modules', '.cargo', '.rustup', '.venv', 'venv', '__pycache__', '.pytest_cache', '.DS_Store', 'Thumbs.db', 'desktop.ini']);
+/** Whether `name` is a folder or file that nothing is lost with: a tool makes it again. */
+export const rebuiltName = (name: string): boolean => REBUILT.has(name);
 /** Build caches where git ignores them. What a worker saved goes at their top (target/bench.csv): a data file there keeps the folder. */
 const CACHES = new Set(['target', 'Library', '.cache', '.vite', '.turbo', 'test-results', 'playwright-report']);
 /** Build output where git ignores the whole folder; a note, a secret or a data file in one still keeps it. */
@@ -536,7 +538,7 @@ interface Found {
  * target of 100,000 files does not hold the daemon's loop. Each list stops at `max`. Outside repositories it also names what is
  * not the tool's own in a `.cargo` or `.rustup`, and the data files at the top of a tagged cache (w10897).
  */
-export async function looseFiles(dir: string, repos: string[], max = 5, leftover: (name: string) => boolean = () => false): Promise<Found> {
+export async function looseFiles(dir: string, repos: string[], max = 5, leftover: (name: string, p: string) => boolean = () => false): Promise<Found> {
   const known = new Set(repos);
   const f: Found = { loose: [], hidden: [] };
   const add = (list: string[], p: string, note = '') => void (list.length < max && list.push(`${path.relative(dir, p) || '.'}${note}`));
@@ -565,12 +567,12 @@ export async function looseFiles(dir: string, repos: string[], max = 5, leftover
       }
       const free = !inRepo && !isRepo;
       if (free && n.isFile() && has(CACHE_TAG) && n.name !== CACHE_TAG && dataFile(n.name)) {
-        if (!leftover(n.name)) add(f.loose, p);
+        if (!leftover(n.name, p)) add(f.loose, p);
         continue;
       }
       const known = (home && free ? n.name === 'tmp' : covered) || isRepo || has(CACHE_TAG) || REBUILT.has(n.name) || (d === path.join(dir, INBOX_DIR) && inboxCopy(n.name));
       if (n.isDirectory()) await walk(p, known, inRepo || isRepo);
-      else if (!known && !leftover(n.name)) add(f.loose, p);
+      else if (!known && !leftover(n.name, p)) add(f.loose, p);
     }
   };
   await walk(dir, false);

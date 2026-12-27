@@ -2922,8 +2922,8 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
       return;
     }
     // w11194: renamed for its delete, and the pass ended before the last look: what is in it may be in no archive.
-    if (was && packUnchecked(it.path)) {
-      const back = await putBackInto(was, it.path);
+    if (packUnchecked(it.path)) {
+      const back = await putBackInto(was ?? withoutCleanSuffix(it.path), it.path);
       out.failed.push({ path: it.path, why: `kept: its last look before the delete never came (${back ?? 'it could not be put back yet'})` });
       return;
     }
@@ -3054,10 +3054,13 @@ async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow)
     const back = await putBackInto(it.path, doomed);
     if (back) return `kept: ${busy} (${back})`;
   }
+  // w11679: what keeps it now (a file no repository has, an edit) is not asked of a leftover, so no later pass may take it for one.
+  if (inWorkerTemp(it)) await fs.promises.writeFile(path.join(doomed, PACK_MARK), '', { flag: 'wx' }).catch(() => {});
   // Made again in this moment: the copy may still be what the program runs from, so it stays for a later pass to judge.
   if (await fs.promises.lstat(it.path).catch(() => undefined)) return `renamed, not deleted: ${busy}, and its folder was made again`;
   try {
     await safeRename(doomed, it.path);
+    if (inWorkerTemp(it)) await fs.promises.rm(path.join(it.path, PACK_MARK), { force: true }).catch(() => {});
     return `kept: ${busy} (put back after its rename)`;
   } catch (e) {
     // Never deleted here: made again in this moment, or refused. The renamed copy goes as a leftover on a later pass.

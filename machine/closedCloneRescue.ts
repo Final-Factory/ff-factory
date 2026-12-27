@@ -116,7 +116,7 @@ const REBUILT_DIR = /^(?:target|node_modules|dist|build|builds|Library|obj|__pyc
 const REBUILT_FILE = /^(?:\.ds_store|thumbs\.db|desktop\.ini)$|\.(?:pyc|tsbuildinfo|dwo)$/i;
 
 /** The ignored files that no rebuild brings back: they are not pushed (one may be a secret), so they keep the clone. */
-async function ignoredWhy(dir: string): Promise<string | undefined> {
+export async function ignoredWhy(dir: string): Promise<string | undefined> {
   // A folder is named whole ("target/") only when git tracks nothing in it; a file inside a tracked build/ is named itself.
   // An untracked folder that is not ignored but holds only ignored files is named before what it holds: what it holds decides.
   const found = (await cloneGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], 5 * 60_000))

@@ -44,7 +44,8 @@ function place(t: TestContext) {
   const folder = (id: string) => {
     const dir = path.join(temp, `ffa-${id}`);
     fs.mkdirSync(dir);
-    fs.writeFileSync(path.join(dir, 'notes.txt'), 'x');
+    fs.mkdirSync(path.join(dir, 'node-compile-cache'));
+    fs.writeFileSync(path.join(dir, 'node-compile-cache', 'a'), 'x');
     age(dir);
     return dir;
   };
@@ -96,7 +97,7 @@ test("w11545: m5 after the move: the daemon judges only its own portal's workers
     assert.equal(d.sessionClosed(id), false, id);
     assert.match(d.sessionNotClosed(id) ?? '', /./);
     const dir = path.join(w.temp, `ffa-${id}`);
-    for (const p of [dir, path.join(dir, 'notes.txt'), `${dir}.ffclean-1766700000000`]) assert.match(neverDelete(p, guard) ?? '', /is not known to this computer's portal/, p);
+    for (const p of [dir, path.join(dir, 'node-compile-cache', 'a'), `${dir}.ffclean-1766700000000`]) assert.match(neverDelete(p, guard) ?? '', /is not known to this computer's portal/, p);
     assert.match(neverDelete(w.temp, guard) ?? '', /./, 'nor the folder that holds them');
   }
   assert.equal(neverDelete(path.join(w.temp, `ffa-${MAIN[0]}`), guard), undefined, 'the control: a known, finished worker');
@@ -150,7 +151,7 @@ test("w11545: stale output on dry-run: no pass of any rule deletes a worker's te
     const ran = await runCleanup([{ path: plain, why: 'x', rule, base: w.temp } as unknown as CleanupItem], guard);
     assert.deepEqual(ran.removed, [], rule);
   }
-  assert.ok(fs.existsSync(path.join(plain, 'notes.txt')));
+  assert.ok(fs.existsSync(path.join(plain, 'node-compile-cache', 'a')));
   // The control: the switch on "on" lets the same known, finished folder go.
   d.cleanupSettings = { ...d.cleanupSettings, staleOutput: { mode: 'on' } };
   const on = d.cleanupGuard();
@@ -209,19 +210,21 @@ function clone(w: ReturnType<typeof place>, id: string, state: 'clean' | 'edited
 test("w11545: a finished worker's clone with edited, staged or untracked files, or one git cannot read, stays and is reported; a clean one goes", async (t) => {
   const w = place(t);
   const kept = (['edited', 'untracked', 'staged', 'broken'] as const).map((s, i) => ({ s, ...clone(w, `0000bb0${i}`, s) }));
-  const gone = (['clean', 'ignored'] as const).map((s, i) => ({ s, ...clone(w, `0000cc0${i}`, s) }));
+  const gone = (['clean'] as const).map((s, i) => ({ s, ...clone(w, `0000cc0${i}`, s) }));
+  const ignored = clone(w, '0000dd00', 'ignored');
   const guard: CleanupGuard = { keep: [], inUse: [], home: path.join(w.root, 'home'), resumable: [], workerTemps: { roots: [w.temp], known: () => true } };
-  const facts = { at: new Date(Date.now() + 1000).toISOString(), connected: true, root: w.root, tempRoot: w.temp, sandboxes: [], live: [], resumable: [], owners: {}, open: [], closed: [], contextAt: new Date().toISOString(), known: [...kept, ...gone].map((x) => ids([x.dir])[0]!) } as CleanupFacts;
+  const facts = { at: new Date(Date.now() + 1000).toISOString(), connected: true, root: w.root, tempRoot: w.temp, sandboxes: [], live: [], resumable: [], owners: {}, open: [], closed: [], contextAt: new Date().toISOString(), known: [...kept, ...gone, ignored].map((x) => ids([x.dir])[0]!) } as CleanupFacts;
   const ctx = { host: 'x', alive: () => false, procs: [] as string[] };
   // ff-leftovers' rule.
   for (const k of kept) assert.equal((await judgeWithGit(k.dir, facts, Date.now(), ctx)).verdict, 'keep', k.s);
   for (const g of gone) assert.equal((await judgeWithGit(g.dir, facts, Date.now(), ctx)).verdict, 'delete', g.s);
   // The 30-minute rule of the daemon's pass (w3656). The reads above may have touched the clones.
-  for (const x of [...kept, ...gone]) w.age(x.dir);
-  const p = await planInstallLeftovers({ root: w.root, sandboxes: [], tempRoots: [w.temp], guard, procs: [], settings: installLeftoverSettings({}), self: [1], closed: [...kept, ...gone].map((x) => x.dir), scope: 'cargo-cap' });
+  for (const x of [...kept, ...gone, ignored]) w.age(x.dir);
+  const p = await planInstallLeftovers({ root: w.root, sandboxes: [], tempRoots: [w.temp], guard, procs: [], settings: installLeftoverSettings({}), self: [1], closed: [...kept, ...gone, ignored].map((x) => x.dir), scope: 'cargo-cap' });
   for (const k of kept) assert.match(p.listed.find((l) => l.path === k.clone)?.why ?? '', k.s === 'broken' ? /could not be read/ : /1 uncommitted change/, k.s);
   await runCleanup(p.items, guard);
   for (const k of kept) assert.ok(fs.existsSync(path.join(k.clone, 'a.txt')), k.s);
+  assert.ok(fs.existsSync(path.join(ignored.clone, 'out', 'x.o')), 'a file git ignores is nowhere else (w11679)');
   for (const g of gone) assert.ok(!fs.existsSync(g.dir), g.s);
 });
 
@@ -494,7 +497,7 @@ test("w11194: the packer never packs the folder of a worker this portal does not
     assert.deepEqual(await d.packClosedTemp(low), [], `dry-run, low ${low}`);
     assert.deepEqual(packed(), []);
   }
-  for (const dir of dirs.values()) assert.ok(fs.existsSync(path.join(dir, 'notes.txt')), dir);
+  for (const dir of dirs.values()) assert.ok(fs.existsSync(path.join(dir, 'node-compile-cache', 'a')), dir);
   // The switch on: the control, a known and finished worker's folder, goes; the other two stay.
   d.cleanupSettings = { ...d.cleanupSettings, staleOutput: { mode: 'on' } };
   (d as unknown as { packSeen: Map<string, unknown> }).packSeen.clear();
@@ -502,7 +505,7 @@ test("w11194: the packer never packs the folder of a worker this portal does not
   assert.deepEqual(await d.packClosedTemp(true), []);
   assert.equal(packed().length, 1);
   assert.match(packed()[0]!, /^ffa-b27e1b00-/);
-  for (const id of ['a04b9811', '238732e7']) assert.ok(fs.existsSync(path.join(dirs.get(id)!, 'notes.txt')), id);
+  for (const id of ['a04b9811', '238732e7']) assert.ok(fs.existsSync(path.join(dirs.get(id)!, 'node-compile-cache', 'a')), id);
 });
 
 test('w11563: a worker both portals have on record, closed in this one, loses its folder to no clean-up pass with every switch on', async (t) => {
@@ -528,7 +531,7 @@ test('w11563: a worker both portals have on record, closed in this one, loses it
     const ran = await runCleanup([{ path: shared, why: 'x', rule, base: w.temp } as unknown as CleanupItem], guard);
     assert.deepEqual(ran.removed, [], rule);
   }
-  assert.ok(fs.existsSync(path.join(shared, 'notes.txt')));
+  assert.ok(fs.existsSync(path.join(shared, 'node-compile-cache', 'a')));
   const p = await plan(guard, { closed: d.closedSessionDirs() });
   assert.deepEqual((await runCleanup(p.items, guard)).removed.map((r) => r.path), [own], 'the control: its own finished worker');
 });
