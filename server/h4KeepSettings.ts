@@ -50,6 +50,12 @@ function valuesOf(cellRoot: string): Values {
   return { 'hostGuard.cleanup.mediaDays': cfg?.hostGuard?.cleanup?.mediaDays ?? null, 'attachments.retentionDays': cfg?.attachments?.retentionDays ?? null };
 }
 
+/** Whether the cell's portal deletes no picture, report media or attachment for its age. */
+export function keepsFiles(cellRoot: string): boolean {
+  const v = valuesOf(cellRoot);
+  return v['hostGuard.cleanup.mediaDays'] === 0 && (v['attachments.retentionDays'] ?? 0) >= KEEP_SETTINGS['attachments.retentionDays']!;
+}
+
 export interface KeepOptions {
   asOwner?: AsOwner;
   waitMs?: number;

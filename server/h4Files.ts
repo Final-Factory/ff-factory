@@ -14,6 +14,7 @@ import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { ATTACHMENT_ID, playerAttachmentOf } from '../shared/attachments.ts';
 import { IMPORT_DIR, IMPORT_LIST, SHA256, sourceSession, type AttachmentImport, type AttachmentRecord } from './attachments.ts';
+import { lockMedia } from './mediaLock.ts';
 import { readTombstone, TOMBSTONE } from './mediaRetention.ts';
 import type { SessionInfo, WorkItem, WorkStatus } from '../shared/types.ts';
 
@@ -164,6 +165,22 @@ interface Named {
 /** A path or link into a review folder, `/` written as %2F in a link; never one into Final Factory's own folder. */
 const REVIEW_REF = /(?:(?<=%2F)|(?<![a-z0-9-]))review(?:\/|%2F)([^\s"'`\\<>()|?&#*,;[\]{}]{1,400})/gi;
 const CELL_REVIEW = /projects(?:\/|%2F)final-factory(?:\/|%2F)_?$/i;
+/** The same as widely as it can be written: in a link inside a link, with JSON's `\\/`, with a backslash, right after an escaped line end. */
+const ANY_REVIEW_REF = /review(?:%(?:25)*2F|%(?:25)*5C|[\\/])+([^\s"'`<>()|?&#*,;[\]{}]{1,400})/gi;
+
+/** Adds to `out` every review path a text could mean, as latin1 text of its bytes with `/` between its parts. */
+export function reviewRefs(text: string, out: Set<string>) {
+  for (const m of text.matchAll(ANY_REVIEW_REF)) {
+    let ref = m[1];
+    for (let was = ''; was !== ref; ) {
+      was = ref;
+      ref = ref.replace(/%([0-9a-f]{2})/gi, (_, h: string) => String.fromCharCode(parseInt(h, 16)));
+    }
+    // What a backslash may stand for: a folder, or the end of the path.
+    out.add(ownCopy(ref.replace(/[\\/]+/g, '/')));
+    if (ref.includes('\\')) out.add(ownCopy(ref.slice(0, ref.indexOf('\\'))));
+  }
+}
 
 /** `since`: a transcript's events from then on (`"t"`, their time) name recent files. */
 function scan(text: string, sid: string | undefined, named: Named, since: string) {
@@ -222,20 +239,15 @@ const CLOSED: readonly WorkStatus[] = ['merged', 'done', 'rejected', 'cancelled'
 /** Folders of a portal's data, beside chats and reports, whose text may name report media. */
 const MORE_TEXT = ['orchestrator-memory', 'orchestrator-inbox', 'cell-requests', 'cell-results'];
 
-/**
- * Every picture (`<session>/<id>`) and attachment id a portal's chats, requests and reports name; with `review`, report media
- * too. `moved` says which chats are the other portal's now: what they name is kept apart, in the result's `moved`.
- */
-export async function references(cellData: string, now: Date, o: { review?: boolean; moved?: (sid: string) => boolean } = {}) {
-  const none = (): Named => ({ pictures: new Set(), attachments: new Set(), recent: new Map(), ...(o.review ? { review: new Set<string>() } : {}) });
-  const named = none();
-  const moved = none();
+/** Every picture (`<session>/<id>`) and attachment id a portal's chats, requests and reports name; with `review`, report media too. */
+export async function references(cellData: string, now: Date, o: { review?: boolean } = {}) {
+  const named: Named = { pictures: new Set(), attachments: new Set(), recent: new Map(), ...(o.review ? { review: new Set<string>() } : {}) };
   const since = new Date(now.getTime() - RECENT_DAYS * 86_400_000).toISOString();
   let unreadable = 0;
   const read = async (file: string, sid?: string) => {
     if (plainSize(file) === undefined) return;
     try {
-      await pieces(file, sid !== undefined, (text) => scan(text, sid, sid !== undefined && o.moved?.(sid) ? moved : named, since));
+      await pieces(file, sid !== undefined, (text) => scan(text, sid, named, since));
     } catch (e) {
       // A damaged .gz; what came before the damage counts.
       if (!(e as NodeJS.ErrnoException).code?.startsWith('Z_')) throw e;
@@ -269,7 +281,7 @@ export async function references(cellData: string, now: Date, o: { review?: bool
     // A request says more than a chat.
     for (const ref of [...open.pictures, ...open.attachments]) named.recent.set(ref, where);
   }
-  return { ...named, moved, unreadable };
+  return { ...named, unreadable };
 }
 
 // ---------------------------------------------------------------- the plan
@@ -288,6 +300,20 @@ export function records(data: string, who: string): AttachmentRecord[] {
   if (!Array.isArray(v?.records)) throw new Error(`${who}'s attachments/index.json has no records`);
   return v.records.filter((r) => ATTACHMENT_ID.test(r?.id ?? '') && SHA256.test(r.sha256 ?? '') && typeof r.name === 'string' && Number.isSafeInteger(r.size));
 }
+
+/** Whether a portal has yet to take in a list of attachments to drop: its index still names them. */
+export const dropsWaiting = (data: string): boolean => {
+  const dir = path.join(data, 'attachments', IMPORT_DIR);
+  return entries(dir, 'dirs').some((d) => {
+    if (d.startsWith('.')) return false;
+    try {
+      return !!(JSON.parse(fs.readFileSync(path.join(dir, d, IMPORT_LIST), 'utf8')) as AttachmentImport).forget?.length;
+    } catch {
+      // Being taken in, or not readable: it may be one.
+      return true;
+    }
+  });
+};
 
 /** Attachments a copy left for the cell, which it has not taken in yet. */
 function waitingIds(cellData: string): Set<string> {
@@ -617,11 +643,34 @@ export async function copyH4Files(hubRoot: string, cellRoot: string, o: H4FilesO
   return counts;
 }
 
+interface UndoOptions {
+  /** Runs a write as the account that owns the cell's data, and the main portal's. */
+  asOwner?: AsOwner;
+  asHub?: AsOwner;
+  now?: Date;
+}
+interface Undone {
+  pictures: number;
+  attachments: number;
+  changedSince: number;
+  onlyCopy: number;
+}
+
 /**
  * Takes back what copyH4Files added: a picture still as it was copied is deleted, and the cell's store is told to forget
  * the attachments. What the main portal no longer has (h4FreeOriginals.ts) stays: the copy is the only one.
  */
-export function undoH4Files(hubRoot: string, cellRoot: string, o: { asOwner?: AsOwner; now?: Date } = {}): { pictures: number; attachments: number; changedSince: number; onlyCopy: number } {
+export function undoH4Files(hubRoot: string, cellRoot: string, o: UndoOptions = {}): Undone {
+  // free-originals must not delete the main portal's file while this deletes the copy.
+  const release = lockMedia([[path.join(hubRoot, 'data'), o.asHub], [path.join(cellRoot, 'data'), o.asOwner]], 'undo-copy-files');
+  try {
+    return undo(hubRoot, cellRoot, o);
+  } finally {
+    release();
+  }
+}
+
+function undo(hubRoot: string, cellRoot: string, o: UndoOptions): Undone {
   const asOwner: AsOwner = o.asOwner ?? ((fn) => fn());
   const cellData = path.join(cellRoot, 'data');
   const now = (o.now ?? new Date()).toISOString();

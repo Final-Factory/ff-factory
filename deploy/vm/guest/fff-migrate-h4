@@ -721,6 +721,24 @@ hold_portal() {
 }
 release_portal() { rm -f "$HOLD_FILE" "$MARK_FILE"; }
 
+# wait_media_locks: until nothing deletes files of either portal (server/mediaLock.ts). free-originals looks for the hold
+# before each batch, so the one under way is its last.
+wait_media_locks() {
+  local f pid began now until=$(($(date +%s) + ${FFF_MEDIA_WAIT:-600}))
+  for f in "$DATA/media-deletion.lock" "$FF_CELL_ROOT/data/media-deletion.lock"; do
+    while [ -f "$f" ]; do
+      pid=$(jq -r '.pid // empty' "$f" 2>/dev/null) || pid=""
+      [[ $pid =~ ^[0-9]+$ ]] && [ -d "/proc/$pid" ] || break
+      # Another process may have its number by now.
+      began=$(jq -r '.began // empty' "$f" 2>/dev/null) || began=""
+      now=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f20) || now=""
+      [ -z "$began" ] || [ "$began" = "$now" ] || break
+      [ "$(date +%s)" -lt "$until" ] || die "$f: $(jq -r '.who // "something"' "$f" 2>/dev/null) (pid $pid) still deletes files: roll back after it"
+      sleep "${FFF_MEDIA_POLL:-2}"
+    done
+  done
+}
+
 # ---- commands ----
 
 cmd_dry_run() {
@@ -1146,12 +1164,15 @@ cmd_rollback() {
   take_undo
   hold_portal rollback
   SPLIT_STARTED=1
+  STAGE=rollback-wait-deletion
+  wait_media_locks
   STAGE=rollback
   if [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ]; then
     "$FFF_LIB/fff-cell" archive "$FF_CELL_ID"
   fi
   if [ -n "$backup_dir" ]; then
     [ -d "$backup_dir/data" ] || die "backup directory $backup_dir/data not found"
+    [ ! -s "$DATA/h4-duplicates/removed.jsonl" ] || warn "free-originals deleted files here that only $FF_CELL_ROOT still has (data/h4-duplicates/removed.jsonl names them): --restore-backup does not bring them back, a plain rollback does. Keep $FF_CELL_ROOT."
     cp -a "$backup_dir/data/." "$FFF_ROOT/data/"
     [ ! -f "$backup_dir/config/config.json" ] || cp -a "$backup_dir/config/config.json" "$FFF_ROOT/config/config.json"
     rm -f "$FFF_ROOT/data/h4-final-factory-cell.md"

@@ -552,6 +552,16 @@ matches -E -- "--join-undo $W/srv/fff --snapshot $W/srv/fff/.h4-undo\." "$W/node
 [ -f "$W/units/fff-portal.service" ] && [ ! -e "$W/run/portal.hold" ] || fail "a died rollback left the portal down"
 echo "ok: a join that dies is taken back, inside and outside config/ and data/, and the portal starts again"
 
+# A deletion still at work holds a rollback off (w11651); a dead one, or a number another process has now, does not.
+sum0=$(hub_sum)
+printf '{"who":"free-originals","pid":%s}' "$$" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
+h4 rollback --no-wait --by ben >/dev/null || fail "rollback beside a deletion: request failed"
+if out=$(FFF_MEDIA_WAIT=0 h4 run-request); then fail "a rollback ran beside free-originals: $out"; fi
+printf '%s\n' "$out" | matches -F "still deletes files: roll back after it" || fail "the rollback does not say what it waited for: $out"
+[ "$sum0" = "$(hub_sum)" ] || fail "a rollback held off changed the hub"
+printf '{"who":"free-originals","pid":%s,"began":"1"}' "$$" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
+echo "ok: a rollback waits for a deletion at work, then gives up and puts the hub back"
+
 # rollback --no-wait + run-request: --join, the cell archived, the portal back, the watchdog resumed.
 out=$(h4 rollback --no-wait --by ben) || fail "rollback --no-wait failed: $out"
 out=$(h4 run-request) || fail "run-request rollback failed: $out"

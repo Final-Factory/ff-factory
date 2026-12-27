@@ -14,7 +14,7 @@ import type { WorkItem } from '../shared/types.ts';
 import { ATTACHMENT_DEFAULTS } from './attachments.ts';
 import { DEFAULT_CLEANUP } from './config.ts';
 import { classifySessions, listFiles } from './h4FinalFactoryCell.ts';
-import { freeOriginals, planFreeOriginals, type ApplyOptions, type FreeOptions } from './h4FreeOriginals.ts';
+import { freeOriginals, originalsRemoved, planFreeOriginals, type ApplyOptions, type FreeOptions } from './h4FreeOriginals.ts';
 import { copyH4Files, planH4Files, undoH4Files, type FileSide, type H4FilesOptions } from './h4Files.ts';
 import { readMarker } from './h4Join.ts';
 import { keepCellFiles, releaseCellFiles } from './h4KeepSettings.ts';
@@ -107,6 +107,8 @@ export const planH4Originals = (hubRoot: string, cellRoot: string, o: Pick<FreeO
 
 export const freeH4Originals = (hubRoot: string, cellRoot: string, o: Omit<ApplyOptions, 'ownerOf' | 'asOwner' | 'asCell'>) => freeOriginals(hubRoot, cellRoot, { ...o, ...sides(hubRoot, cellRoot) });
 
+const ONLY_COPY = "Final Factory's portal goes on deleting nothing for its age: it has the only copy of files free-originals removed from the main portal";
+
 async function main(argv: string[]) {
   const flags = argv.filter((a) => a.startsWith('-'));
   const pos = argv.filter((a) => !a.startsWith('-'));
@@ -123,9 +125,9 @@ async function main(argv: string[]) {
     readMarker(hub);
     const asOwner = ownerOf(path.join(cell, 'data'));
     // The copies first: they do not depend on the cell's portal running.
-    const undone = undoH4Files(hub, cell, { asOwner });
+    const undone = undoH4Files(hub, cell, { asOwner, asHub: ownerOf(path.join(hub, 'data')) });
     console.error(`h4CopyFiles: taken back: ${JSON.stringify(undone)}`);
-    out = { action: 'undo-copy-files', ...undone, settings: await releaseCellFiles(cell, { asOwner }) };
+    out = { action: 'undo-copy-files', ...undone, settings: originalsRemoved(hub) ? { kept: ONLY_COPY } : await releaseCellFiles(cell, { asOwner }) };
   } else if (flags[0] === '--apply') {
     readMarker(hub);
     const settings = await keepCellFiles(cell, { asOwner: ownerOf(path.join(cell, 'data')) });

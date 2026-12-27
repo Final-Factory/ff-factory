@@ -9,11 +9,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
-import { AttachmentStore, type AttachmentRecord } from './attachments.ts';
-import { applyH4CopyFiles, checkH4CopyFiles, freeH4Originals, planH4Originals } from './h4CopyFiles.ts';
+import { AttachmentStore, IMPORT_LIST, type AttachmentRecord } from './attachments.ts';
+import { applyH4CopyFiles, checkH4CopyFiles, freeH4Originals, planH4Originals, sessionSides } from './h4CopyFiles.ts';
 import { H4_REPORT, applyH4Split } from './h4FinalFactoryCell.ts';
 import { COPIED_FILE, FREED_SUFFIX, copyH4Files, undoH4Files } from './h4Files.ts';
-import { DUPLICATES_DIR, REMOVED_LOG, reviewNames, type FreePlan } from './h4FreeOriginals.ts';
+import { DUPLICATES_DIR, REMOVED_LOG, freeOriginals, reviewNames, type FreePlan } from './h4FreeOriginals.ts';
+import { KeySearch } from './h4Names.ts';
 import { KEEP_RECORD, KEEP_REQUEST, keepCellFiles, releaseCellFiles, takeKeepRequest } from './h4KeepSettings.ts';
 import { setAppConfig } from './appConfig.ts';
 import { joinH4Cell } from './h4Join.ts';
@@ -85,6 +86,15 @@ function hubFiles() {
     { n: 'player', session: 's-ff', name: `player-${'a'.repeat(40)}-win.tar.gz` },
     { n: 'nofile', session: 's-ff', file: false },
   ]);
+}
+
+/** Both portals as they run live: report media in their own folder, and the cell deletes nothing for its age. */
+function live() {
+  for (const root of [hub, cell]) {
+    const file = path.join(root, 'config/config.json');
+    const was = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+    put(root, 'config/config.json', { ...was, review: { root: path.join(root, 'review') }, ...(root === cell ? { hostGuard: { cleanup: { mediaDays: 0 } }, attachments: { retentionDays: 3650 } } : {}) });
+  }
 }
 
 beforeEach(() => {
@@ -275,7 +285,7 @@ describe('w11564: files a finished split left behind', () => {
   }
   const t = (...texts: string[]) => ({ files: texts.length, bytes: texts.join('').length });
   const planOf = (id: string) => JSON.parse(read(hub, `${DUPLICATES_DIR}/plan-${id}.json`)) as FreePlan;
-  const logged = () => (has(hub, `${DUPLICATES_DIR}/${REMOVED_LOG}`) ? read(hub, `${DUPLICATES_DIR}/${REMOVED_LOG}`).trim().split('\n').map((l) => JSON.parse(l) as { file: string; bytes: number; sha256: string; by: string; plan: string; ids?: string[] }) : []);
+  const logged = () => (has(hub, `${DUPLICATES_DIR}/${REMOVED_LOG}`) ? read(hub, `${DUPLICATES_DIR}/${REMOVED_LOG}`).trim().split('\n').map((l) => JSON.parse(l) as { file: string; bytes: number; sha256: string; by: string; plan: string; ids?: string[]; state: string }) : []);
   const withoutPlans = (dir: string) => Object.fromEntries(Object.entries(tree(dir)).filter(([f]) => !f.includes(DUPLICATES_DIR)));
   /** Final Factory's portal with every file copied and taken in. */
   async function copied() {
@@ -290,6 +300,7 @@ describe('w11564: files a finished split left behind', () => {
   };
 
   it('lists the files both have and why others stay, deletes nothing; then deletes just those, and logs each', async () => {
+    live();
     const store = await copied();
     put(hub, 'data/transcripts/s-hub.jsonl', shows('h1'));
     const was = withoutPlans(base);
@@ -304,7 +315,7 @@ describe('w11564: files a finished split left behind', () => {
     const portal = new AttachmentStore(path.join(hub, 'data'));
     const done = await freeBeside(portal, { plan: list.plan });
     assert.deepEqual([done.removed.pictures, done.removed.attachments, done.bytes, done.left, done.stopped], [list.kinds.pictures.free, list.kinds.attachments.free, list.bytes, t(), undefined]);
-    assert.deepEqual(logged().map((l) => [l.sha256, l.bytes, l.by, l.plan]).sort(), planOf(list.plan).files.map((f) => [f.sha256, f.bytes, 'lothsahn', list.plan]).sort());
+    assert.deepEqual(logged().filter((l) => l.state === 'removing').map((l) => [l.sha256, l.bytes, l.by, l.plan]).sort(), planOf(list.plan).files.map((f) => [f.sha256, f.bytes, 'lothsahn', list.plan]).sort());
     await portal.pruneSoon();
     for (const f of ['s-ff/p1.png', 's-ff/p2.png']) assert.ok(!has(hub, `uploads/${f}`) && has(cell, `uploads/${f}`), f);
     for (const f of ['s-both/b1.png', 's-hub/h1.png', 's-nobody/n1.png', `s-ff/${TOMBSTONE}`]) assert.ok(has(hub, `uploads/${f}`), f);
@@ -322,6 +333,7 @@ describe('w11564: files a finished split left behind', () => {
   });
 
   it('keeps an original whose copy is gone, differs by a byte or is a link, and one the main portal names or shares', async () => {
+    live();
     const index = JSON.parse(read(hub, 'attachments/index.json')) as { records: AttachmentRecord[] };
     // A record of the portal's own with the same content.
     index.records.push({ ...index.records.find((r) => r.id === id('old'))!, id: id('twin'), source: undefined, session: 's-hub' });
@@ -345,11 +357,13 @@ describe('w11564: files a finished split left behind', () => {
   });
 
   it('lists report media of Final Factory\'s requests, never what the main portal has or names', async () => {
+    live();
     put(cell, 'data/work.json', { seq: 100, items: [{ ...WORK.items[1], reviewTopics: ['belts'] }] });
     put(hub, 'data/work.json', { seq: 100, items: [{ ...WORK.items[0], reviewTopics: ['shared-look'] }] });
     review('w91-look/a.png', 'free');
     review('w91-look/.preview/b.webm.mp4', 'preview');
     review('belts/c.png', 'by its topic');
+    review('w91-look/cells.png', 'named by its path in the cell');
     review('w91-look/named one.png', 'named');
     review('w91-look/link.png', 'linked');
     review('w91-more/d.png', 'folder named');
@@ -359,11 +373,11 @@ describe('w11564: files a finished split left behind', () => {
     review('shared-look/f.png', 'the portal\'s too');
     review('mystery/g.png', 'whose');
     review(`w91-look/${TOMBSTONE}`, '{}');
-    put(hub, 'data/transcripts/s-hub.jsonl', `${JSON.stringify({ text: '![x](/srv/fff/review/w91-look/named one.png) and /srv/fff/projects/final-factory/review/w91-look/a.png, see review/w91-more/' })}\n`);
+    put(hub, 'data/transcripts/s-hub.jsonl', `${JSON.stringify({ text: '![x](/srv/fff/review/w91-look/named one.png) and /srv/fff/projects/final-factory/review/w91-look/cells.png, see review/w91-more/' })}\n`);
     put(hub, 'data/reports/r2/rev-1.md', `![y](/api/image?path=${encodeURIComponent('/srv/fff/review/w91-look/link.png')})`);
     const { kinds, plan } = await planH4Originals(hub, cell);
     assert.deepEqual(planOf(plan).files.filter((f) => f.kind === 'review').map((f) => f.rel).sort(), ['belts/c.png', 'w91-look/.preview/b.webm.mp4', 'w91-look/a.png']);
-    assert.deepEqual(kinds.review.kept, { portalNames: t('named', 'linked', 'folder named'), differs: t('one'), notInCell: t('only here'), sharedSession: t("the portal's", "the portal's too"), unknownOwner: t('whose') });
+    assert.deepEqual(kinds.review.kept, { portalNames: t('named by its path in the cell', 'named', 'linked', 'folder named'), differs: t('one'), notInCell: t('only here'), sharedSession: t("the portal's", "the portal's too"), unknownOwner: t('whose') });
     const done = await freeBeside(new AttachmentStore(path.join(hub, 'data')), { plan });
     assert.deepEqual(done.removed.review, kinds.review.free);
     assert.ok(!fs.existsSync(path.join(hub, 'review/w91-look/a.png')) && fs.existsSync(path.join(cell, 'review/w91-look/a.png')) && fs.existsSync(path.join(hub, 'review/w91-look/link.png')));
@@ -376,6 +390,7 @@ describe('w11564: files a finished split left behind', () => {
   });
 
   it('works in batches, leaves what the main portal names since, and stops at the first file that is not as planned', async () => {
+    live();
     for (const n of [1, 2, 3, 4, 5]) review(`w91-look/${n}.png`, `shot ${n}`);
     const portal = new AttachmentStore(path.join(hub, 'data'));
     const { plan } = await planH4Originals(hub, cell);
@@ -392,10 +407,11 @@ describe('w11564: files a finished split left behind', () => {
     fs.rmSync(path.join(cell, 'review/w91-look/4.png'));
     assert.match((await freeBeside(portal, { plan })).stopped!.why, /no such file/);
     assert.deepEqual(left(), [3, 4, 5]);
-    assert.equal(logged().length, 2);
+    assert.deepEqual(logged().map((l) => l.state), ['removing', 'removing', 'removed', 'removed']);
   });
 
   it('lists identical chats and never deletes one', async () => {
+    live();
     for (const root of [hub, cell]) {
       put(root, 'home/.claude/projects/-w/c1.jsonl', 'the same chat');
       put(root, 'data/transcripts/s-same.jsonl', 'same\n');
@@ -410,6 +426,7 @@ describe('w11564: files a finished split left behind', () => {
   });
 
   it('deletes nothing beside another clean-up, a history it cannot read, a damaged plan or a main portal that does not answer', async () => {
+    live();
     await copied();
     const { plan } = await planH4Originals(hub, cell);
     const was = withoutPlans(hub);
@@ -438,6 +455,181 @@ describe('w11564: files a finished split left behind', () => {
     assert.throws(() => joinH4Cell(hub, cell, { onCopy: true }), /has not yet dropped/);
   });
 
+  it('finds a name in whatever form the main portal keeps it, in its chats, data and its agents\' own histories', async () => {
+    live();
+    const uuid = (n: number) => `${String(n).repeat(8)}-1111-4111-8111-${String(n).repeat(12)}`;
+    for (let n = 1; n <= 9; n++) put(hub, `data/uploads/s-ff/${uuid(n)}.png`, `picture ${n}`);
+    for (const n of ['path', 'upper', 'twice', 'json', 'bare']) review(`w91-look/${n}-shot.png`, n);
+    review('w91-other/free-shot.png', 'free');
+    await copied();
+    const MB = 1024 * 1024;
+    put(hub, 'data/transcripts/s-hub.jsonl', [`/srv/fff/data/uploads/s-ff/${uuid(1)}.png`, uuid(2).toUpperCase(), JSON.stringify(JSON.stringify({ t: `a\n${id('work')}` }))].join('\n'));
+    put(hub, 'data/transcripts/s-hub.jsonl.gz', zlib.gzipSync(`${' '.repeat(MB - 10)}${uuid(3)}`));
+    put(hub, 'data/some-new-store/x.bin', Buffer.concat([Buffer.from([0, 255]), Buffer.from(uuid(4))]));
+    put(hub, 'home/.claude/projects/-w/c.jsonl', uuid(5));
+    put(base, 'elsewhere/n.txt', uuid(6));
+    fs.symlinkSync(path.join(base, 'elsewhere'), at(hub, 'linked'));
+    put(hub, 'data/notes.json', { a: `D:\\review\\w91-look\\path-shot.png`, b: 'REVIEW/W91-LOOK/UPPER-SHOT.PNG', c: encodeURIComponent(encodeURIComponent('/review/w91-look/twice-shot.png')), e: 'see bare-shot.png' });
+    put(hub, 'data/raw.json', '"review\\/w91-look\\/json-shot.png"');
+    const { kinds, plan } = await planH4Originals(hub, cell);
+    const rels = planOf(plan).files.map((f) => f.rel);
+    for (const n of [1, 2, 3, 4, 5, 6]) assert.ok(!rels.includes(`s-ff/${uuid(n)}.png`), `picture ${n}`);
+    for (const n of [7, 8, 9]) assert.ok(rels.includes(`s-ff/${uuid(n)}.png`), `picture ${n}`);
+    assert.deepEqual(rels.filter((r) => r.startsWith('w91')), ['w91-other/free-shot.png']);
+    assert.deepEqual([kinds.pictures.kept.agentNames, kinds.attachments.kept.portalNames], [t('picture 5'), t('bytes of work')]);
+  });
+
+  it('finds every key at once, over the border of two pieces and inside another', () => {
+    const s = new KeySearch(['abc', 'bc', 'c.png', 'ABCD']);
+    const got = new Set<string>();
+    let state = 0;
+    for (const piece of ['xxaB', 'cD', ' zc.', 'PNG']) state = s.feed(Buffer.from(piece), state, (k) => got.add(k));
+    assert.deepEqual([...got].sort(), ['abc', 'abcd', 'bc', 'c.png']);
+    assert.equal(new KeySearch([]).feed(Buffer.from('abc'), 0, () => assert.fail()), 0);
+  });
+
+  it('a file replaced between the reading and its deletion stays, and so does one whose copy changes', async () => {
+    live();
+    for (const n of [1, 2]) review(`w91-look/${n}.png`, `shot ${n}`);
+    const [first, second] = [1, 2].map((n) => path.join(hub, `review/w91-look/${n}.png`));
+    const { plan } = await planH4Originals(hub, cell);
+    const portal = new AttachmentStore(path.join(hub, 'data'));
+    const during = async (when: (from: string) => void) => {
+      const rename = fs.renameSync;
+      (fs as any).renameSync = (a: string, b: string) => {
+        if (String(b).includes('.freeing-')) when(a);
+        return rename(a, b);
+      };
+      try {
+        return await freeBeside(portal, { plan });
+      } finally {
+        (fs as any).renameSync = rename;
+      }
+    };
+    // At the very last moment: what is moved aside is not what was read.
+    const one = await during(() => {
+      fs.writeFileSync(`${first}.new`, 'SHOT 1');
+      fs.linkSync(`${first}.new`, `${first}.x`);
+      fs.rmSync(first);
+      fs.linkSync(`${first}.new`, first);
+    });
+    assert.match(one.stopped!.why, /changed since it was read/);
+    assert.equal(fs.readFileSync(first, 'utf8'), 'SHOT 1');
+    assert.ok(fs.existsSync(second));
+    put(hub, 'review/w91-look/1.png', 'shot 1');
+    const two = await during((a) => a === first && put(cell, 'review/w91-look/2.png', 'shot 2!'));
+    assert.deepEqual([two.stopped?.file, two.removed.review.files], [second, 1]);
+    assert.equal(fs.readFileSync(second, 'utf8'), 'shot 2');
+    assert.deepEqual(logged().filter((l) => l.state === 'removed').map((l) => l.file), [first], 'the log claims no more than went');
+  });
+
+  it('killed between moving a file aside and deleting it, the next run puts it back first', async () => {
+    live();
+    review('w91-look/1.png', 'shot 1');
+    const { plan } = await planH4Originals(hub, cell);
+    const file = path.join(hub, 'review/w91-look/1.png');
+    const rm = fs.rmSync;
+    (fs as any).rmSync = (f: string, o: object) => {
+      if (String(f).includes('.freeing-')) throw new Error('killed');
+      return rm(f, o);
+    };
+    const portal = new AttachmentStore(path.join(hub, 'data'));
+    await assert.rejects(freeBeside(portal, { plan }), /killed/).finally(() => ((fs as any).rmSync = rm));
+    assert.ok(!fs.existsSync(file));
+    // The main portal shows it by now.
+    put(hub, 'data/transcripts/s-hub.jsonl', 'review/w91-look/1.png');
+    assert.equal((await freeBeside(portal, { plan })).namedSince, 1);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'shot 1');
+    assert.deepEqual(fs.readdirSync(path.dirname(file)), ['1.png']);
+  });
+
+  it('while it works no undo and no rollback runs, and it stops when one is under way', async () => {
+    live();
+    await copied();
+    const { plan } = await planH4Originals(hub, cell);
+    const portal = new AttachmentStore(path.join(hub, 'data'));
+    const said: string[] = [];
+    const asOwner = <T>(fn: () => T): T => {
+      const v = fn();
+      if (!said.length && has(hub, MEDIA_LOCK)) for (const f of [() => undoH4Files(hub, cell), () => joinH4Cell(hub, cell)]) try { f(); said.push('ran'); } catch (e) { said.push((e as Error).message); }
+      return v;
+    };
+    const done = await freeOriginals(hub, cell, { plan, by: 'ben', pollMs: 5, asOwner, ownerOf: sessionSides(hub, cell), batch: { bytes: 5, files: 1 } });
+    assert.equal(said.length, 2);
+    for (const s of said) assert.match(s, /free-originals .* is deleting files/);
+    assert.equal(done.batches, 1);
+    const was = withoutPlans(hub);
+    for (const f of ['migrate-h4.mutating', 'migrate-h4.request']) {
+      put(hub, `data/${f}`, '{}');
+      await assert.rejects(freeBeside(portal, { plan }), /under way/);
+      fs.rmSync(at(hub, f));
+    }
+    put(cell, `data/attachments/import/x/${IMPORT_LIST}`, { forget: [id('work')] });
+    await assert.rejects(freeBeside(portal, { plan }), /has yet to drop/);
+    await assert.rejects(planH4Originals(hub, cell), /has yet to drop/);
+    fs.rmSync(at(cell, 'attachments/import/x'), { recursive: true });
+    assert.deepEqual(withoutPlans(hub), was);
+  });
+
+  it('refuses a plan that is old or of another computer, a cell that expires its files, and report media elsewhere; leaves what is no longer Final Factory\'s alone', async () => {
+    live();
+    await copied();
+    review('w91-look/1.png', 'shot 1');
+    review('w90-own/x.png', "the portal's");
+    const { plan } = await planH4Originals(hub, cell);
+    const portal = new AttachmentStore(path.join(hub, 'data'));
+    const good = planOf(plan);
+    const edited = (o: object) => put(hub, `data/${DUPLICATES_DIR}/plan-${plan}.json`, { ...good, ...o });
+    const was = withoutPlans(hub);
+    edited({ host: 'elsewhere' });
+    await assert.rejects(freeBeside(portal, { plan }), /another computer/);
+    edited({ at: new Date(Date.now() - 8 * 86_400_000).toISOString() });
+    await assert.rejects(freeBeside(portal, { plan }), /older than 7 days/);
+    edited({});
+    for (const days of [{ cleanup: { mediaDays: 14 } }, {}]) {
+      const cfg = JSON.parse(fs.readFileSync(path.join(cell, 'config/config.json'), 'utf8'));
+      put(cell, 'config/config.json', { ...cfg, hostGuard: days });
+      await assert.rejects(freeBeside(portal, { plan }), /would be the only one/);
+      put(cell, 'config/config.json', cfg);
+    }
+    const cfg = JSON.parse(fs.readFileSync(path.join(hub, 'config/config.json'), 'utf8'));
+    put(hub, 'config/config.json', { ...cfg, review: { root: path.join(base, 'media') } });
+    await assert.rejects(planH4Originals(hub, cell), /a rollback would not bring it back/);
+    await assert.rejects(freeBeside(portal, { plan }), /a rollback would not bring it back/);
+    put(hub, 'config/config.json', cfg);
+    assert.deepEqual(withoutPlans(hub), was);
+
+    // A plan someone added the portal's own to.
+    put(cell, 'data/uploads/s-both/b1.png', 'both');
+    edited({ files: [...good.files, { kind: 'pictures', rel: 's-both/b1.png', bytes: 4, sha256: shaOf('both') }, { kind: 'review', rel: 'w90-own/x.png', bytes: 12, sha256: shaOf("the portal's") }] });
+    const done = await freeBeside(portal, { plan });
+    assert.deepEqual([done.ownerSince, done.stopped, done.removed.review], [2, undefined, t('shot 1')]);
+    assert.ok(has(hub, 'uploads/s-both/b1.png') && fs.existsSync(path.join(hub, 'review/w90-own/x.png')));
+  });
+
+  it('a main portal that cannot save its index drops nothing, then or later', async () => {
+    const store = new AttachmentStore(path.join(hub, 'data'));
+    const list = `data/attachments/import/x${FREED_SUFFIX}/${IMPORT_LIST}`;
+    put(hub, list, { forget: [id('work')] });
+    const write = (store as any).writeIndex;
+    (store as any).writeIndex = async () => { throw new Error('disk full'); };
+    await store.takeImports();
+    assert.ok(store.get(id('work')));
+    (store as any).writeIndex = write;
+    fs.rmSync(path.join(hub, path.dirname(list)), { recursive: true });
+    await store.pruneSoon();
+    assert.ok(new AttachmentStore(path.join(hub, 'data')).get(id('work')) && has(hub, blob('bytes of work')));
+    put(hub, list, { forget: [id('work')] });
+    assert.equal((await store.takeImports()).forgotten, 1);
+  });
+
+  it('the cell keeps its clean-up off after an undo while it has the only copy', async () => {
+    live();
+    put(hub, `data/${DUPLICATES_DIR}/${REMOVED_LOG}`, '{}\n');
+    const r = spawnSync(process.execPath, [path.join(import.meta.dirname, 'h4CopyFiles.ts'), hub, cell, '--undo'], { encoding: 'utf8' });
+    assert.match(JSON.stringify(JSON.parse(r.stdout).settings), /only copy/, r.stderr);
+  });
+
   it('one holds the deletion lock at a time; a dead or old holder does not keep it', () => {
     const dir = at(hub, '');
     const release = takeMediaLock(dir, 'one')!;
@@ -454,6 +646,7 @@ describe('w11564: files a finished split left behind', () => {
   });
 
   it('refuses, writing nothing, without a marked split; the command prints counts, and names only when asked', () => {
+    live();
     const run = (...a: string[]) => spawnSync(process.execPath, [path.join(import.meta.dirname, 'h4CopyFiles.ts'), hub, cell, ...a], { encoding: 'utf8' });
     const plain = run();
     assert.equal(JSON.parse(plain.stdout).pictures.missing, 2, plain.stderr);
@@ -600,8 +793,7 @@ describe('w11564: a new split and its rollback', () => {
   it('a rollback after the originals were freed has every file again', async () => {
     await applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
     for (const side of [hub, cell]) put(side, 'review/w91-look/r.png', 'a review picture');
-    const hubConfig = JSON.parse(fs.readFileSync(path.join(hub, 'config/config.json'), 'utf8')) as Record<string, unknown>;
-    put(hub, 'config/config.json', { ...hubConfig, review: { root: path.join(hub, 'review') } }); // as the live main portal
+    live();
     const before = tree(at(hub, 'uploads'));
     const past = new Date(Date.now() - 60_000);
     for (const rel of Object.keys(tree(hub, cell))) if (!rel.endsWith(H4_REPORT)) fs.utimesSync(path.join(hub, rel), past, past);
@@ -636,6 +828,24 @@ describe('w11564: a new split and its rollback', () => {
       .map((f) => path.relative(repo, f).split(path.sep).join('/')).sort();
     assert.deepEqual(callers, ['deploy/vm/guest/fff-migrate-h4', 'deploy/vm/guest/fff-ops-priv', 'server/h4Chats.ts', 'server/h4CopyFiles.ts', 'server/h4FreeOriginals.ts', 'server/h4Join.ts', 'server/opsWorker.ts'].sort());
     assert.ok(files.some((e) => e.name.endsWith('.timer.in')) && files.some((e) => e.name === 'index.ts'));
+  });
+
+  it('a real rollback waits for no deletion and starts only with room for what it brings back', async () => {
+    await applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
+    live();
+    put(cell, 'data/uploads/s-ff/p9.png', 'since the split');
+    const was = tree(hub);
+    const release = takeMediaLock(at(cell, ''), 'free-originals')!;
+    assert.throws(() => joinH4Cell(hub, cell), /free-originals .* is deleting files/);
+    release();
+    const real = fs.statfsSync;
+    (fs as any).statfsSync = () => ({ bavail: 1, bsize: 4096 });
+    try {
+      assert.throws(() => joinH4Cell(hub, cell), /make room first/);
+    } finally {
+      (fs as any).statfsSync = real;
+    }
+    assert.deepEqual(tree(hub), was);
   });
 
   it('a rollback before the cell took them in, or after an undo, loses none', async () => {

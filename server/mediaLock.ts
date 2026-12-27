@@ -1,18 +1,24 @@
 // w11651: one deleter at a time for a portal's large files (chat pictures, attachments, review media). Whatever deletes them
 // takes this lock of that portal's data folder first and deletes nothing when another holds it: the hourly media clean-up
 // (mediaRetention.ts), the attachments' retention (attachments.ts), and `fffctl migrate-h4 free-originals`
-// (h4FreeOriginals.ts), a process of its own, which takes both portals' so that neither side of a pair goes meanwhile.
+// (h4FreeOriginals.ts), a process of its own, which takes both portals' so that neither side of a pair goes meanwhile, as do
+// `undo-copy-files` (h4Files.ts) and a rollback's join (h4Join.ts).
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 export const MEDIA_LOCK = 'media-deletion.lock';
-/** No holder works this long: a batch or a pass takes minutes. */
+/** No holder works this long: a batch or a pass takes minutes. Asked only where the system does not say when a process began. */
 const STALE_MS = 6 * 3_600_000;
 
 interface Holder {
   who: string;
   pid: number;
   at: string;
+  /** When the process began, as the system counts it: a later process with the same number is another. */
+  began?: string;
+  /** Tells this taking from every other. */
+  id: string;
 }
 
 const alive = (pid: number) => {
@@ -24,6 +30,16 @@ const alive = (pid: number) => {
   }
 };
 
+/** Linux only: the process's start, in ticks since the computer's. */
+function beganAt(pid: number): string | undefined {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+  } catch {
+    return undefined;
+  }
+}
+
 const readText = (file: string) => {
   try {
     return fs.readFileSync(file, 'utf8');
@@ -32,11 +48,13 @@ const readText = (file: string) => {
   }
 };
 
-/** A lock being written has no whole text yet: it counts as held until it is old. */
+/** A lock appears whole (a link), so one that cannot be read is damaged: it goes once it is old. */
 function stale(file: string, text: string, now: number): boolean {
   try {
     const h = JSON.parse(text) as Holder;
-    return !alive(h.pid) || now - Date.parse(h.at) > STALE_MS;
+    if (!alive(h.pid)) return true;
+    const began = h.began && beganAt(h.pid);
+    return began ? began !== h.began : now - Date.parse(h.at) > STALE_MS;
   } catch {
     return now - (fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? now) > STALE_MS;
   }
@@ -52,39 +70,64 @@ export function mediaLockHolder(dataDir: string): string {
   }
 }
 
+/** Makes `file` with `text`, whole or not at all; false when there is one. */
+function create(file: string, text: string): boolean {
+  const tmp = `${file}.${process.pid}-${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, text, { flag: 'wx', mode: 0o644 });
+    fs.linkSync(tmp, file);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    return false;
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
 /** Takes the lock and returns what gives it back; undefined while another holds it. */
 export function takeMediaLock(dataDir: string, who: string, now = Date.now()): (() => void) | undefined {
   const file = path.join(dataDir, MEDIA_LOCK);
-  const mine = JSON.stringify({ who, pid: process.pid, at: new Date(now).toISOString() } satisfies Holder);
-  for (let i = 0; i < 2; i++) {
-    try {
-      fs.writeFileSync(file, mine, { flag: 'wx', mode: 0o644 });
-      return () => {
-        if (readText(file) === mine) fs.rmSync(file, { force: true });
-      };
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-    }
-    const text = readText(file);
-    if (text === undefined) continue;
-    if (!stale(file, text, now)) return undefined;
-    // Two may find the same dead one: only the one that moves it away goes on, and a live one moved by mistake goes back.
-    const aside = `${file}.${process.pid}.old`;
-    try {
-      fs.renameSync(file, aside);
-    } catch {
-      continue;
-    }
-    const moved = readText(aside);
-    if (moved !== text) {
-      try {
-        fs.linkSync(aside, file);
-      } catch {
-        // A third took it.
-      }
-    }
-    fs.rmSync(aside, { force: true });
-    if (moved !== text) return undefined;
+  const began = beganAt(process.pid);
+  const mine = JSON.stringify({ who, pid: process.pid, at: new Date(now).toISOString(), ...(began ? { began } : {}), id: randomBytes(8).toString('hex') } satisfies Holder);
+  const release = () => {
+    if (readText(file) === mine) fs.rmSync(file, { force: true });
+  };
+  if (create(file, mine)) return release;
+  const text = readText(file);
+  if (text === undefined) return create(file, mine) ? release : undefined;
+  if (!stale(file, text, now)) return undefined;
+  // Several may find the same dead lock. Only the one that makes the file named after that very lock may remove it, and only
+  // while it is still that lock: a live one is never removed by mistake.
+  const turn = `${file}.${createHash('sha256').update(text).digest('hex').slice(0, 16)}`;
+  if (!create(turn, mine)) {
+    // One that died in between: its turn is given up once it is old.
+    if (now - (fs.statSync(turn, { throwIfNoEntry: false })?.mtimeMs ?? now) > STALE_MS) fs.rmSync(turn, { force: true });
+    return undefined;
   }
-  return undefined;
+  try {
+    if (readText(file) === text) fs.rmSync(file);
+  } finally {
+    fs.rmSync(turn, { force: true });
+  }
+  return create(file, mine) ? release : undefined;
+}
+
+/** Takes the locks of several data folders, each as the account that owns it, or throws and takes none. */
+export function lockMedia(dirs: [dataDir: string, asOwner?: <T>(fn: () => T) => T][], who: string): () => void {
+  const releases: (() => void)[] = [];
+  const release = () => {
+    for (const r of releases.splice(0).reverse()) r();
+  };
+  try {
+    for (const [dir, as = <T>(fn: () => T) => fn()] of dirs) {
+      const r = as(() => takeMediaLock(dir, who));
+      if (!r) throw new Error(`${mediaLockHolder(dir)} is deleting files: run this again after it`);
+      releases.push(() => as(r));
+    }
+    return release;
+  } catch (e) {
+    release();
+    throw e;
+  }
 }
