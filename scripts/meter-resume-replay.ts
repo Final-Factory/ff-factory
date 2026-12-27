@@ -58,7 +58,7 @@ function run(lines: D[], mode: 'unbroken' | 'carried' | 'kept'): Out {
     else if (d.type === 'user' && typeof d.message?.content === 'string') m.addUser(d.message.content.length);
     else if (d.type === 'user' && Array.isArray(d.message?.content)) {
       for (const b of d.message.content) {
-        if (b?.type === 'tool_result' && b.tool_use_id) m.addToolResult(b.tool_use_id, textOf(b.content).length, imagesIn(b.content));
+        if (b?.type === 'tool_result' && b.tool_use_id) m.addToolResult(b.tool_use_id, textOf(b.content).length, imagesIn(b.content), { text: textOf(b.content), isError: !!b.is_error });
         else if (b?.type === 'text' && b.text) m.addUser(b.text.length);
       }
     } else if (d.type === 'assistant' && d.message?.id) {
