@@ -115,3 +115,60 @@ test('w11484: after a cancel the process has its hidden console again, and witho
   const hook = await run(exe, ['parent', 'hook']);
   assert.equal(hook.code, 1, `with it: the hidden console is back (${hook.code}) ${hook.out}`);
 });
+
+const PROBE = `using System; using System.Diagnostics; using System.Runtime.InteropServices; using System.Threading;
+static class Probe {
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool FreeConsole();
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool AttachConsole(uint pid);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern uint GetConsoleProcessList(uint[] pids, uint count);
+  static string Count() { uint n = GetConsoleProcessList(new uint[1], 1); int e = Marshal.GetLastWin32Error(); return n + (n == 0 ? "/e" + e : ""); }
+  static int Main(string[] a) {
+    if (a.Length == 0) {
+      var i = new ProcessStartInfo(typeof(Probe).Assembly.Location, "child") { UseShellExecute = false };
+      using (var p = Process.Start(i)) { p.WaitForExit(); return p.ExitCode; }
+    }
+    string s = "start=" + Count();
+    s += " free=" + FreeConsole() + " after=" + Count();
+    var w = Stopwatch.StartNew(); int tries = 0; string errs = "";
+    while (true) {
+      tries++;
+      bool ok = AttachConsole(0xFFFFFFFF); int e = Marshal.GetLastWin32Error();
+      string c = Count();
+      if (ok && c[0] != '0') break;
+      if (tries < 6) errs += " [ok=" + ok + " e=" + e + " count=" + c + "]";
+      if (w.ElapsedMilliseconds > 5000) { errs += " GAVE UP"; break; }
+      Thread.Sleep(1);
+    }
+    Console.WriteLine("PROBE tries=" + tries + " ms=" + w.ElapsedMilliseconds + " " + s + errs);
+    return tries == 1 ? 0 : 3;
+  }
+}`;
+
+test('w11709 probe: what AttachConsole says when the hidden console does not come back', { skip: process.platform === 'win32' ? false : 'Windows only' }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w11709-cs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }));
+  fs.writeFileSync(path.join(dir, 'probe.cs'), PROBE);
+  fs.writeFileSync(path.join(dir, 'hook.cs'), RUNNER_CONSOLE_HOOK_CS);
+  fs.writeFileSync(path.join(dir, 'driver.cs'), DRIVER);
+  const run = (cmd: string, args: string[]) =>
+    new Promise<{ code: unknown; out: string }>((done) => execFile(cmd, args, { cwd: dir, windowsHide: true, timeout: 60_000 }, (e, so, se) => done({ code: e ? e.code : 0, out: so + se })));
+  for (const [out, ...src] of [['probe.exe', 'probe.cs'], ['driver.exe', 'driver.cs', 'hook.cs']]) {
+    const b = await run(defaultCsc(), ['/nologo', '/noconfig', '/target:exe', '/r:System.dll', `/out:${out}`, ...src]);
+    assert.equal(b.code, 0, b.out);
+  }
+  for (const wide of [1, 4, 16]) {
+    for (const [name, exe, args, good] of [['probe', 'probe.exe', [], 0], ['driver', 'driver.exe', ['parent', 'hook'], 1]] as const) {
+      const codes = new Map<string, number>();
+      const until = Date.now() + 12_000;
+      let shown = 0;
+      await Promise.all(Array.from({ length: wide }, async () => {
+        while (Date.now() < until) {
+          const r = await run(path.join(dir, exe), [...args]);
+          codes.set(String(r.code), (codes.get(String(r.code)) ?? 0) + 1);
+          if (r.code !== good && shown++ < 12) console.log(`W11709 ${name} x${wide} code=${r.code} ${r.out.trim().slice(0, 600)}`);
+        }
+      }));
+      console.log(`W11709 SUM ${name} x${wide} ${JSON.stringify([...codes])}`);
+    }
+  }
+});
