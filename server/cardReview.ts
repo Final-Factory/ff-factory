@@ -70,6 +70,8 @@ export interface CardReviewHost {
   said(person: Requester, words: string): string | undefined;
   /** Take the card off and resume who asked with `text`; why it could not be, else undefined. */
   sendBack(w: WorkItem, r: WorkCardReview, text: string): string | undefined;
+  /** The question `person`'s own orchestrator has open to them about this request (its ask_person card), the newest one. */
+  openAskOn(w: WorkItem, person: Requester): { sessionId: string; seq: number } | undefined;
   /** Give the card this answer; what became of it, or why it could not be. */
   answer(w: WorkItem, r: WorkCardReview, answer: string, by: Requester): { done: string } | { problem: string };
   /** Close the card and tell who asked; what became of it. */
@@ -479,6 +481,16 @@ export class CardReviews {
 
     if (input.outcome === 'return') {
       if (held.kind === 'approval') throw new Error('an intake approval has nobody to go back to: pass it on');
+      // w11564, 2026-12-27: its worker waited on the very card the orchestrator had put a moment before. Sent back, it would
+      // only have asked again. The two are one card, the orchestrator's; who asked waits on, and the answer reaches it as ever.
+      const ask = held.kind === 'needsYou' && held.to.length === 1 && input.wrong?.includes('asked_before') ? this.host.openAskOn(w, held.to[0]!) : undefined;
+      if (ask) {
+        if (log) return recorded();
+        if (w.needsYou?.key !== held.key) throw new Error('that card is not the one in front any more: pass it on');
+        w.needsYou.foldedInto = ask;
+        this.release(w, 'passed', `one card with the orchestrator's own open question: ${reason}`, held.to[0]);
+        return `one card: ${names(held.to)} sees only the question already open to them on ${w.id}, and ${held.worker ? `worker ${held.worker}` : 'the dispatcher'} waits on its answer. If that question closes without one, this card shows.`;
+      }
       if (this.rounds(w, held) >= CARD_REVIEW_ROUNDS) throw new Error(`its cards on ${w.id} were sent back or closed ${CARD_REVIEW_ROUNDS} times in the last day already: pass it, correct it or answer it`);
       const wrong = [...new Set(input.wrong ?? [])].filter((x) => x in WRONG).map((x) => WRONG[x]);
       // Where the reviewer may not answer, whatever is written freely could answer it all the same.
