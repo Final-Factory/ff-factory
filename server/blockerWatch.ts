@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
 import { run as runProc, type RunOptions, type RunResult } from './proc.ts';
-import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, RESUME_SWEEP_MS, sameCommit, waitCycles, waitElsewhere, type BlockerFacts, type BlockerVerdict, CI_RERUN_WAIT_MS, CANCEL_RAN_MIN, ranLongNote, type PrHealth } from '../shared/blockers.ts';
+import { blockerVerdict, CI_REF, cycleBreak, FULL_SHA, gateSetter, gatesOf, newestFirst, onRequest, followMerged, gateWaitsOn, ownsPr, partOfPr, reviewsPr, prLabel, resumeComing, RESUME_SWEEP_MS, sameCommit, waitCycles, waitElsewhere, type BlockerFacts, type BlockerVerdict, CI_RERUN_WAIT_MS, CANCEL_RAN_MIN, ranLongNote, type PrHealth } from '../shared/blockers.ts';
 import { conditionalVerdict } from '../shared/conditional.ts';
 import { comesBackByItself } from '../shared/agentState.ts';
 import { ghRunner, isRateLimitText } from './githubTokens.ts';
@@ -466,6 +466,8 @@ export class BlockerWatch {
         // w7861: nor while it comes back by itself, as the ledger's Working says ("f31fffee between turns: Wait for an ffu
         // slot in the background"): a live background task (w7838's slot wait) wakes it with its notice when it ends.
         if (!s || !STOPPED.has(s.status) || s.queuedSend || this.d.queued?.(s.id) || this.d.checkInPending?.(s.id) || comesBackByItself(s, now)) continue;
+        // w11625: nor while its cleared wait's resume is on its way: the sweep sends one its computer's update lost again.
+        if (resumeComing(t, s, now)) continue;
         // w8226: nor while a person is asked on it: their answer resumes its worker.
         if (this.personWakes(t, s)) continue;
         // w10691: nor while its worker's wait on another of its requests is open: that one's end resumes the worker for both.

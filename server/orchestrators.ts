@@ -618,6 +618,8 @@ export interface OrchestratorsDeps {
   relocateTimedLeg?: (w: WorkItem) => string | undefined;
   /** w11607: why a worker's computer takes no wake now (offline, paused, on hold), or undefined. */
   wakeHeld?: (sessionId: string) => string | undefined;
+  /** w11625: whether a computer's daemon update runs now (MachineRollout.updating). A project's own portal does not know of one. */
+  daemonUpdating?: (machineId: string) => boolean;
   /** w2277: withdraw big-computer fallback "here" answers once a small timed computer is idle (Agents.withdrawStaleTimedHere). */
   withdrawStaleTimedHere?: () => string[];
   /**
@@ -7659,7 +7661,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
           left.push(r);
           continue;
         }
-        if (r.tries >= RESUME_TRIES) {
+        // w11625: a try its computer's update may have lost is not one it failed to take: it never uses up the tries.
+        const updating = !!s.machineId && !!this.d.daemonUpdating?.(s.machineId);
+        if (r.tries >= RESUME_TRIES && !updating) {
           console.warn(`ledger: SWEEP: ${w.id}: worker ${r.session} still has not taken its resume after ${r.tries} tries; the dispatcher is told`);
           this.stamp(w, `sweep: worker ${r.session} did not take its resume after ${r.tries} tries (${clip(r.mark, 100)}); the dispatcher is told`);
           this.toDispatcher(`[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}): its gate cleared and its worker ${r.session} was resumed ${r.tries} times, but the message never reached it: "${clip(r.note, 300)}". Message it yourself (message_agent with work_id "${w.id}"), or start another worker on it.`, w.requestedBy);
@@ -7669,7 +7673,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const again = this.d.restoreWake?.(r.session, r.note, w.id);
         console.warn(`ledger: SWEEP: ${w.id}: worker ${r.session} was resumed ${Math.round((now - Date.parse(r.at)) / 60_000)} min ago when its gate cleared and has not taken it, with nothing pending for it: ${again ? 'resumed again' : 'could not resume it again'} (try ${r.tries + 1})`);
         this.stamp(w, `sweep: worker ${r.session} had not taken its resume ${Math.round((now - Date.parse(r.at)) / 60_000)} min after its gate cleared; ${again ? 'resumed it again' : 'could not resume it again'}`);
-        left.push({ ...r, at: this.now().toISOString(), seq: this.store.lastSeq(r.session), tries: r.tries + 1 });
+        left.push({ ...r, at: this.now().toISOString(), seq: this.store.lastSeq(r.session), tries: updating ? r.tries : r.tries + 1, first: r.first ?? r.at });
         did.set(w.id, `resumed ${r.session} again`);
       }
       const changed = left.length !== w.gateResumes.length || left.some((r, i) => r !== w.gateResumes![i]);

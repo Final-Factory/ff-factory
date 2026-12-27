@@ -3,7 +3,7 @@
 // request finishing or reporting, a deploy, a machine, a usage limit, a lock, a time, or CI. Pure: the blocker watch
 // (server/blockerWatch.ts) reads the verdicts and unblocks, stalls or asks; list_work, read_work and the Dispatcher page
 // name the blocker (docs/orchestrators.md, "Waiting, Queued, Blocked").
-import type { WorkBlocker, WorkBlockerKind, WorkItem, WorkPair } from './types.ts';
+import type { GateResume, SessionInfo, WorkBlocker, WorkBlockerKind, WorkItem, WorkPair } from './types.ts';
 import { capacityBlockProblem, pairDidNotRun } from './capacity.ts';
 
 const HOUR = 3_600_000;
@@ -98,6 +98,27 @@ export const RAN_LONG_RE = /; CI on (\S+#\d+) may have hit its time limit/g;
  * finished, and at a worker resumed that has not taken the message.
  */
 export const RESUME_SWEEP_MS = 5 * 60_000;
+
+/**
+ * w11625: how long after its gate cleared a resume its worker has not taken still counts as on its way (the sweep sends it
+ * again), so its request is Blocked, not Stalled, and nothing waiting on it is told it may wait forever. Measured in the
+ * portal's journal on 2026-12-26: a computer's update took 16 s to 16 min 4 s, its link down for 2 s to 3 min 26 s of that.
+ * The longest update, plus the sweep's RESUME_SWEEP_MS after it and a few minutes for the watch and the wake.
+ */
+export const RESUME_LATE_MS = 25 * 60_000;
+
+/** The gate's resume of `w` still on its way to its worker `s` (w11625), or undefined: none, taken, or past RESUME_LATE_MS. */
+export function resumeComing(w: Pick<WorkItem, 'status' | 'gateResumes' | 'lostCheckIn'>, s: Pick<SessionInfo, 'id' | 'lastResultAt'>, now: number): GateResume | undefined {
+  if (w.status !== 'active' && w.status !== 'stalled') return undefined;
+  const r = w.gateResumes?.find((x) => x.session === s.id);
+  if (!r) return undefined;
+  const from = Date.parse(r.first ?? r.at);
+  // It ended a turn since: it has the message, and the sweep has not noted that yet.
+  if (Date.parse(s.lastResultAt ?? '') > from) return undefined;
+  // w6768: its wake gave up since: Stalled with that reason.
+  if (w.lostCheckIn?.worker === s.id && Date.parse(w.lostCheckIn.seen) >= from) return undefined;
+  return now - from < RESUME_LATE_MS ? r : undefined;
+}
 
 /** What a pull request says about its own head and mergeability (w907), read with the Pull requests permission only. */
 export interface PrHealth {
