@@ -444,7 +444,7 @@ account `fff` (locked password, no sudo), `0700`:
 | `data/` | everything of today's `data/`, plus the updater's hand-off files (3) | data on BEAST not measured yet ([9](#9-sizing)); 479 transcripts *(measured by w439, the container design, 2026-10-05)* | yes |
 | `home/` | `HOME` of `fff`: `.claude` (session histories, plugins; a `/login` only if D6's fallback is used), `.ssh`, `.config/gh`, `.config/ffbox`, `.local/bin/claude` | session histories: 0.82 GB for LothDesktop's own user *(measured: `~/.claude/projects`, 2026-10-05)*; guess 1-5 GB for the portal | yes, without caches |
 | `app/` | `repo.git` (a bare clone of ff-factory), `releases/<sha12>/` (a worktree each, with its own `node_modules` and web build), `current` and `previous` (symlinks) | per release: measured in CI ([9](#9-sizing)) | no, rebuilt from git |
-| `base/` | the game repo, cloned without LFS files, for orchestrators' reads (`fffctl base-clone`) | git objects 1.27 GiB *(measured by w439, the container design: `git count-objects -vH` in BEAST's base clone)*; working tree without LFS files: guess 3-5 GB | no, re-cloned |
+| `base/` | the game repo, cloned without LFS files, for orchestrators' reads (`fffctl base-clone`); on a main portal whose game work has a portal of its own, an empty folder ([below](#the-main-portal-without-a-clone), w11649) | git objects 1.27 GiB *(measured by w439, the container design: `git count-objects -vH` in BEAST's base clone)*; working tree without LFS files: guess 3-5 GB | no, re-cloned |
 | `agents/` | `standingRoot`: empty, since no standing agent runs in the VM (D16) | 0 | yes |
 | `review/` | `publish_review` media (`review.root`) | grows with clips | [D9](#8-risks-and-open-decisions) |
 | `sandboxes/` | empty: `sandboxRoot` is still required by the config (change 1) | 0 | no |
@@ -538,6 +538,55 @@ CUDA wheels at startup (`server/config.ts:390-396`, `server/voice.ts:67-71`). Th
 over, as they already do when the local engine is missing *(sourced: [voice.md](voice.md), "fallbacks")*. Whisper on
 the CPU (`voice.device: "cpu"`, `voice.cpuThreads`) runs within the VM's vCPUs: `fffctl configure --voice base.en`
 turns it on, without the CUDA wheels (w570; measurements and the choice of model in [voice.md](voice.md), "On the portal VM").
+
+### The main portal without a clone
+
+Game work, its branches and its orchestrators' reads are Final Factory's own portal's, which has its own clone
+(`/srv/fff/projects/final-factory/base`). The main portal's clone (4.8 GB) can therefore go (w11649, asked by lothsahn).
+
+**What replaces it: the same folder, empty.** `repo.basePath` and `repo.url` stay as they are. Three things need the folder:
+
+- The orchestrators' and the dispatcher's chats run in it, and Claude Code files their transcripts under a name made from
+  its path (`home/.claude/projects/-srv-fff-base/`). With another path, or none, a chat would not find its history.
+- `fff-agent-views` bind-mounts it, and a mount follows the folder itself, not its name. So it is emptied in place,
+  never deleted and made again.
+- A clone back into it is the way back.
+
+A small clone of another repo in its place was rejected: it would disagree with `repo.url`, and a repeated split
+(`fffctl migrate-h4`) would hand the wrong repo to the cell.
+
+`data/base-clone-none.json` says the clone is gone on purpose (`server/baseClone.ts`). With it, and no `.git` in the folder:
+
+| who | does |
+|---|---|
+| the chats' brief | says there is no clone, and where to ask instead |
+| `list_branches` | says so, never "no matching branches" |
+| the ledger's and the intake's pull request reads | take the repo's name from `repo.url` |
+| the intake's release check | does nothing: Final Factory's portal follows the releases |
+| `baseRefresh`, `fff-base-refresh` | do nothing, with no alert. A clone that vanished without the marker still alerts |
+| `fffctl status`, `fffctl state` | "none, removed on purpose"; the host's `guest.sh` does not clone it again |
+| `fffctl migrate-h4 dry-run`, `apply` | FAIL a check: `fffctl base-clone restore` first, since a split copies this clone into the cell |
+
+`migrate-h4 rollback` and its rehearsal do not read the clone. After a rollback, game work is the main portal's again, so run
+`fffctl base-clone restore`.
+
+**The removal** (`server/baseCloneRemoval.ts`), by the ops worker once lothsahn or ben said so on a request, or by a person
+in the VM:
+
+1. `fffctl base-clone check` reads only. It asks GitHub itself which commits it has, then names everything that is only in
+   the clone: commits of local branches, the stash, the reflogs and those nothing names any more, tags, changed, untracked
+   and ignored files, and hooks. It searches every local disk for another clone that borrows its objects and for links into
+   it. Linked worktrees, submodules, locks, a merge half done, a running git, a mount inside, another origin, files git is
+   told not to look at, a move under way, a missing clone of Final Factory's own and GitHub not answering are doubts. It
+   prints a plan ID, a hash of the folder and of what is only there.
+2. `fffctl base-clone save --plan ID --by LOGIN`, when something is only there: a git bundle, a tar and patches in
+   `data/base-clone-saved/ID/`, read back, with checksums. A doubt cannot be saved away.
+3. `fffctl base-clone remove --plan ID --by LOGIN` checks again, and refuses on any doubt, another plan or anything unsaved.
+   It deletes as the portal's account, only inside `/srv/fff/base` and only on its disk, and prints the freed space. One
+   that stopped half way goes on with the same command.
+4. `fffctl base-clone restore --by LOGIN` brings the clone back from GitHub.
+
+CI runs all four in the nested VM as the ops worker, and resumes a chat from before the removal after it and a restart.
 
 ## 3. Supervision, updates, hang detection and the nightly restart
 

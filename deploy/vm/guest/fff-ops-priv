@@ -12,6 +12,10 @@
 #                                      before and after DATE (YYYY-MM-DD). Read only, run as the portal's account; no other word
 #   fffctl agy-cap [--percent N] [--json]
 #                                      the portal's weekly Gemini cap per sign-in (w9491): free or HELD. Read only
+#   fffctl base-clone check            does the main portal's clone of the game repo hold anything only there, and does anything
+#                                      need it (w11649). Read only; prints a plan ID
+#   fffctl base-clone save|remove --plan ID --by ben|lothsahn, restore --by ben|lothsahn
+#                                      copy what is only there, empty the clone's folder, clone again: that person's say-so
 #   fffctl disk-usage                where the VM's disk went (w2267): sizes, counts, dates and paths only (du of the portal's
 #                                      folder, data/, the releases and their node_modules, the portal account's .claude, /var/log,
 #                                      auth.log's and syslog's lines counted by the program that wrote them). Read only; no other word
@@ -366,6 +370,22 @@ case "${1:-help}" in
       esac
     done
     exec "$FFFCTL" agy-cap ${local_args[@]+"${local_args[@]}"}
+    ;;
+  base-clone)
+    # w11649: check reads only. The rest is the person's who said so: what exists only in the main portal's clone of the
+    # game repo is copied, its folder emptied (the plan is check's), or a fresh clone made. A clone alone stays a person's.
+    case "${2:-}" in
+      check) [ $# -eq 2 ] || refuse "base-clone check takes nothing more"; exec "$FFFCTL" base-clone check ;;
+      save | remove)
+        [[ $# -eq 6 && $3 == --plan && $4 =~ ^[0-9a-f]{12}$ && $5 == --by && ( $6 == ben || $6 == lothsahn ) ]] || refuse "base-clone $2 --plan ID --by ben|lothsahn (ID: 12 hex digits, from base-clone check)"
+        exec "$FFFCTL" base-clone "$2" --plan "$4" --by "$6"
+        ;;
+      restore)
+        [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "base-clone restore --by ben|lothsahn"
+        exec "$FFFCTL" base-clone restore --by "$4"
+        ;;
+      *) refuse "base-clone check | save --plan ID --by ben|lothsahn | remove --plan ID --by ben|lothsahn | restore --by ben|lothsahn" ;;
+    esac
     ;;
   disk-usage)
     # Read only (w2267): du, find, df and line counts by program; nothing written, no file's text printed. No option.

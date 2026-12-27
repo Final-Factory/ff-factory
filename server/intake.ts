@@ -40,6 +40,8 @@ export type EscalationAnswer =
 import type { BoardCheckMessage, ProviderRequestMessage, ResultMessage, WorkReply } from './providerProtocol.ts';
 import { run } from './proc.ts';
 import { fetchBaseClone } from './baseFetch.ts';
+import { baseCloneNone } from './baseClone.ts';
+import { repoSlug } from './ciReadHealth.ts';
 import { ghRunner } from './githubTokens.ts';
 import {
   bugBrief,
@@ -1874,11 +1876,17 @@ export class IntakeManager {
    * (server/baseFetch.ts). A test's injected git (d.git) gets the plain fetch instead, as before.
    */
   private async fetchBase(remote: string, branches: string[]): Promise<void> {
+    if (this.noClone()) return;
     if (this.d.git) {
       await this.d.git(['fetch', '--quiet', remote, ...branches.map((b) => `+refs/heads/${b}:refs/remotes/${remote}/${b}`)]);
       return;
     }
     await fetchBaseClone({ basePath: this.d.cfg.repo.basePath, dataDir: this.d.cfg.dataDir, remote, branches, what: 'intake', timeoutMs: 5 * 60_000 });
+  }
+
+  /** This portal keeps no clone on purpose (w11649): merged pull requests are still read from GitHub, by gh. */
+  private noClone(): boolean {
+    return !this.d.git && baseCloneNone(this.d.cfg);
   }
 
   private async isAncestor(a: string, b: string): Promise<boolean> {
@@ -1923,7 +1931,8 @@ export class IntakeManager {
    */
   async checkReleases(): Promise<void> {
     const s = this.settings;
-    if (!s.release.enabled || this.checking) return;
+    // Which release carries a fix is read from the clone; without one (w11649) the game project's own portal follows it.
+    if (!s.release.enabled || this.checking || this.noClone()) return;
     const now = this.now();
     const waiting = [...this.d.store.work.values()].filter((w) => w.source?.game !== 'ffu' && w.delivery?.fixCommit && !w.delivery.releasedIn && now - Date.parse(w.updatedAt) < RELEASE_LOOKBACK_MS);
     this.checking = true;
@@ -1973,6 +1982,7 @@ export class IntakeManager {
   // ---------------------------------------------------------------- merged work
 
   private async originSlug(): Promise<string | undefined> {
+    if (this.noClone()) return repoSlug(this.d.cfg.repo.url);
     const origin = (await run('git', ['-C', this.d.cfg.repo.basePath, 'remote', 'get-url', 'origin'], { timeoutMs: 10_000 })).stdout.trim();
     return /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/.exec(origin)?.[1];
   }

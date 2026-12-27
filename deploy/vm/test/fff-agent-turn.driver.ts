@@ -3,6 +3,7 @@
  * query() with server/agentAccount.ts's agentProcessOptions, an in-process MCP server and a permission callback, against a
  * stand-in for Anthropic's Messages API on 127.0.0.1 (ANTHROPIC_BASE_URL; no real credential anywhere: CI is public).
  *   node deploy/vm/test/fff-agent-turn.driver.ts turn <memory dir> <cwd>   a turn, a resume, an interrupt
+ *   node deploy/vm/test/fff-agent-turn.driver.ts resume <memory dir> <cwd> <session>   only a resume of an earlier run's session
  *   node deploy/vm/test/fff-agent-turn.driver.ts hang <memory dir> <cwd>   a turn the model never answers; prints "hanging"
  * The turn: the model calls the MCP tool (the call comes back over the socket to this process), then Write into the memory
  * folder (the permission callback is asked over the socket too), then ends. The resume sends the first turn's session id
@@ -17,8 +18,8 @@ import { createSdkMcpServer, query, tool, type SDKMessage } from '@anthropic-ai/
 import { z } from 'zod';
 import { AGENT_SOCKET_VAR, agentAccountMode, agentProcessOptions, configureAgentAccount } from '../../../server/agentAccount.ts';
 
-const [step, memory, cwd] = process.argv.slice(2);
-if (!['turn', 'hang'].includes(step) || !memory || !cwd) throw new Error('usage: fff-agent-turn.driver.ts turn|hang <memory dir> <cwd>');
+const [step, memory, cwd, earlier] = process.argv.slice(2);
+if (!['turn', 'resume', 'hang'].includes(step) || !memory || !cwd || (step === 'resume') !== !!earlier) throw new Error('usage: fff-agent-turn.driver.ts turn|hang <memory dir> <cwd>, or resume <memory dir> <cwd> <session>');
 const fail = (why: string): never => {
   console.log(`FAIL: ${why}`);
   process.exit(1);
@@ -65,7 +66,8 @@ const api = http.createServer((req, res) => {
     }
     if (!ours) return sse(res, [{ type: 'text', text: 'ok' }], 'end_turn');
     if (slow) return; // never answered: the interrupt or the portal's stop ends it
-    const last = (b.messages ?? []).at(-1);
+    // Not a system note Claude Code adds after the prompt ("Is a git repository: false (was true)", w11649).
+    const last = (b.messages ?? []).filter((m) => m.role !== 'system').at(-1);
     const lastText = JSON.stringify(last?.content ?? '');
     if (lastText.includes('ci-step-resume')) return sse(res, [{ type: 'text', text: 'ci-resumed' }], 'end_turn');
     if (lastText.includes('ci-pong')) return sse(res, [{ type: 'tool_use', name: 'Write', input: { file_path: note, content: 'written by the CI agent turn (w5651)\n' } }], 'tool_use');
@@ -137,6 +139,19 @@ if (step === 'hang') {
   fail('the hung turn ended by itself');
 }
 
+const resumed = async (session: string) => {
+  const two = await run('ci-step-resume', { resume: session });
+  if (two.threw) failWith(two, `the resume threw: ${two.threw}`);
+  if (two.result?.subtype !== 'success' || !two.result.result?.includes('ci-resumed')) fail(`the resume did not end well: ${JSON.stringify(two.result)?.slice(0, 400)}`);
+  if (!seen.at(-1)?.text.includes('ci-step-one')) fail('the resumed turn reached the model without the first turn in its history');
+  console.log(`ok: the resume (${two.ms} ms) of session ${session} reached the model with the first turn in its history`);
+};
+if (step === 'resume') {
+  await resumed(earlier);
+  api.close();
+  process.exit(0);
+}
+
 const one = await run('ci-step-one: call the ping tool, then write the note');
 if (one.threw) failWith(one, `the turn threw: ${one.threw}`);
 if (one.result?.subtype !== 'success' || !one.result.result?.includes('ci-turn-done')) fail(`the turn did not end well: ${JSON.stringify(one.result)?.slice(0, 400)}`);
@@ -145,11 +160,7 @@ if (!asked.includes('Write')) fail(`the permission callback was not asked for Wr
 if (!fs.existsSync(note)) fail(`the turn's Write did not reach ${note}`);
 console.log(`ok: a turn (${one.ms} ms): the MCP tool called back to the portal's process, the permission callback asked for Write, the note written to ${note}`);
 const sid = one.result.session_id;
-const two = await run('ci-step-resume', { resume: sid });
-if (two.threw) failWith(two, `the resume threw: ${two.threw}`);
-if (two.result?.subtype !== 'success' || !two.result.result?.includes('ci-resumed')) fail(`the resume did not end well: ${JSON.stringify(two.result)?.slice(0, 400)}`);
-if (!seen.at(-1)?.text.includes('ci-step-one')) fail('the resumed turn reached the model without the first turn in its history');
-console.log(`ok: the resume (${two.ms} ms) of session ${sid} reached the model with the first turn in its history`);
+await resumed(sid);
 slow = true;
 const three = await run('ci-step-slow', { interruptAfterMs: 3_000, ms: 60_000 });
 console.log(`ok: an interrupt ended a turn the model never answered in ${three.ms} ms (${three.result?.subtype ?? three.threw ?? 'no result'})`);
