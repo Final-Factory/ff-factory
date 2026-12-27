@@ -371,16 +371,25 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // "the portal" asked, and saves with the computer's own git login.
 // w11617 (no bump): `noPlayers?` in `workBars` of `bench_priorities` (portal to daemon), the no-game-players hold. An older
 // daemon ignores the field (its guard then lets a player started by hand through, as before) and an older portal never sends it.
+// w11573 (no bump): `projectForce?` on hello (daemon to portal), `force?` on `project_unassign` (portal to daemon, sent only to a
+// daemon that offered it) and `project_leaving` (daemon to portal, new: what a disconnect waits for). An older portal ignores the
+// first and the last and never sends `force`; an older daemon sends neither, and the page then offers no forced disconnect there.
 // w11633 (no bump): `own_github` (portal to daemon), the vault token for the daemon's own git and gh, sent only to a daemon whose
 // hello offered `ownGithub`; an older portal ignores the offer and sends none, and the daemon then uses the computer's login and
 // says so in its log. `gh_login` (daemon to portal) is gone: this portal drops an older daemon's, an older portal misses it.
 // w11640 (no bump): `ffu_slots_clear` (portal to daemon) and its answer `ffu_slots_cleared`: machine_cleanup's ffu_slots. A new message, not
 // a field of `cleanup_now`, so that an older daemon ignores it and removes nothing (the call times out and says so) instead of running a
 // whole pass; an older portal never sends it.
+// w11647 (no bump): `mark` (daemon to portal) and `marked` (portal to daemon), and `marks?` on `welcome`: transcript lines the portal has on
+// its disk. An older portal sends no `marks`, and this daemon then sends no `mark` and counts a line as delivered once sent, as before; an
+// older daemon ignores `marks` and never sends a `mark`, so it is never answered.
+// w11680 (no bump): `computer_files_now` (portal to daemon) and `computer_files_result` (daemon to portal), both new; an older daemon
+// has no case for it and drops it (the portal's list then says that computer did not answer, and nothing is removed there), and an
+// older portal never sends it.
 // w11567 (no bump): `gone` on `project_sync`, optional: the projects the portal says this machine no longer serves. An older
 // daemon ignores it and unassigns what the list lacks, as before; an older portal never sends it, and a newer daemon then keeps
 // a child the list lacks (its credential is revoked at the portal all the same).
-const DECIDED = { protocol: 9, fingerprint: '537627f0320ad3cb' };
+const DECIDED = { protocol: 9, fingerprint: '89939c8e11c1ea8c' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { projectRulesReadBack } from '../shared/projectRules.ts';
 import { MachineRollout, UPDATING_MS, ROLLOUT_FILE, ROLLOUT_LIMITS, VERIFIED_FILE, changedSettings, installerSummary, timedRunText, toolsLine, toolsResult, type RolloutHost, type RolloutMachine } from './machineRollout.ts';
 import { TOOLS_JOB_MS } from '../scripts/worker/linkJob.ts';
 import { workerToolsRemote, workerUpdateRemote } from './opsWorker.ts';
@@ -449,6 +450,9 @@ test('the installer summary keeps the lines that matter, and the settings it cha
   const out = 'FF Factory worker update of /x\nBefore: daemon a; the portal sees it online.\nChecking prerequisites...\nAfter: daemon b (was a).\nSettings: none changed (every setting carried).\nCredential: the machine\'s own, reused.\nThe portal sees m5 online running b, the commit installed, not outdated.\n';
   assert.deepEqual(installerSummary(out), ['Before: daemon a; the portal sees it online.', 'After: daemon b (was a).', 'Settings: none changed (every setting carried).', "Credential: the machine's own, reused.", 'The portal sees m5 online running b, the commit installed, not outdated.']);
   assert.deepEqual(installerSummary('a\nb\nc'), ['a', 'b', 'c']);
+  // w11556: the read-back of one project's rules is kept, whole; the line that only repeats the flag is not.
+  const rules = projectRulesReadBack({ childRuleModes: { [`d${'x'.repeat(31)}`]: { childFenceMode: 'warn', childGithubMode: 'warn' } } }, `d${'x'.repeat(31)}:fence=warn`, []);
+  assert.deepEqual(installerSummary(['project rules: demo:fence=warn', 'After: daemon b (was a).', ...rules].join('\n')), ['After: daemon b (was a).', ...rules]);
   // A grow asked of the Dev Drive goes to devdrive.json, which "Settings" never diffs: the summary says it (w1947).
   const grow = 'Before: daemon a.\nDev Drive: 80 GB now, 98 GB asked: the daemon grows it in place once no agent or editor is in a sandbox.\nDev Drive: reused V: (ReFS, Dev Drive, up to 80 GB).\nAfter: daemon b (was a).\nSettings: none changed (every setting carried).\n';
   assert.deepEqual(installerSummary(grow), ['Before: daemon a.', 'Dev Drive: 80 GB now, 98 GB asked: the daemon grows it in place once no agent or editor is in a sandbox.', 'Dev Drive: reused V: (ReFS, Dev Drive, up to 80 GB).', 'After: daemon b (was a).', 'Settings: none changed (every setting carried).']);

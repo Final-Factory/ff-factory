@@ -22,7 +22,8 @@ import { editorSystemTempEnv } from './daemonTemp.ts';
 import { copyTree, lowerPriority, removeTree, run, type RunResult } from '../server/proc.ts';
 import { LIBRARY_CACHES, staleUnityLibraries } from '../server/cleanup.ts';
 import { TRIM_DEFAULTS, projectOpen, trimLibraryCaches, type TrimPolicy, type TrimResult } from '../server/cacheTrim.ts';
-import { checkArray, readJsonDurable, writeJsonDurable, UnreadableNow } from '../server/durable.ts';
+import { writeJsonDurable, UnreadableNow } from '../server/durable.ts';
+import { readSandboxList } from './sandboxList.ts';
 import { armScriptReimport, REIMPORT_FOLDER } from './scriptReimport.ts';
 import { daemonGit } from './storeLock.ts';
 import { fetchStoreOrigin, storeNet, StoreFetcher, type StoreNet } from './storeFetch.ts';
@@ -117,6 +118,8 @@ interface Rec {
   unmade?: boolean;
   /** w11600: a delete that began: what it was before, and `cleared` once every check passed, so that one cut short goes on without them. */
   removal?: { from: SandboxStatus; cleared?: boolean };
+  /** w11567: whose list it is in ('hub' or the project), written at every save: a list handed on is its new daemon's (machine/scopeLabel.ts). */
+  scope?: string;
 }
 
 /** The editor side of one sandbox: its MacUnity and hang/crash watch (a fake in tests). */
@@ -158,6 +161,8 @@ export interface PoolDeps {
 export interface PoolOptions {
   repoPath: string;
   stateFile: string;
+  /** w11567: whose sandboxes these are ('hub' or the project). */
+  scope?: string;
   settings?: SandboxPoolSettings | null;
   /**
    * w3518: `settings` are daemon.json's, which can be stale (disk_warn_gb 50 or 80 where the portal's pool says 15): the disk
@@ -728,7 +733,9 @@ export class SandboxPool {
     // would forget its sandboxes, and the portal their labels and agents with them (w424).
     let rows: Rec[] | undefined;
     try {
-      rows = readJsonDurable<Rec[]>(this.o.stateFile, { check: checkArray, inPlace: true, strict: true });
+      const read = readSandboxList(this.o.stateFile);
+      rows = read.rows as Rec[] | undefined;
+      if (read.said) this.o.onEvent({ text: `this computer's ${read.said}` });
       this.unread = undefined;
     } catch (e) {
       if (e instanceof UnreadableNow) {
@@ -768,6 +775,7 @@ export class SandboxPool {
     if (this.yielded !== undefined || this.unread !== undefined) return;
     try {
       fs.mkdirSync(path.dirname(this.o.stateFile), { recursive: true });
+      if (this.o.scope) for (const r of this.recs.values()) r.scope = this.o.scope;
       // Fsynced, with the last good versions kept beside it (server/durable.ts). In place (w5957): workers' fences give
       // sandboxes.json back (server/daemonReads.ts FENCE_FILE_WRITERS), and a rename would make a file they cannot read.
       writeJsonDurable(this.o.stateFile, [...this.recs.values()], { indent: 2, inPlace: true });

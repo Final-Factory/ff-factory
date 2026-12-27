@@ -106,6 +106,8 @@ export interface TokenSwitchDeps {
    * True when newly marked. Absent: an auth refusal is not acted on.
    */
   markRefused?: (account: string, r: TokenRefusal, label: string) => boolean;
+  /** w11675: whether `account` is a value its vault entry had before it was rotated (index.ts: Vault.currentKey). */
+  replaced?: (account: string) => boolean;
   /**
    * w8924: tell the token's owner's orchestrator, once per refusal mark (index.ts: Orchestrators.toPeople to the vault entry's
    * owner). `line` names the token by vault name and last four only.
@@ -343,7 +345,9 @@ export class TokenSwitch {
     if (!label) return false;
     const line = text.replace(/\s+/g, ' ').slice(0, 160);
     const who = `${s.kind} ${s.id}`;
-    const fresh = this.d.markRefused(account, { at: this.now(), why: `"${line}" (${who}'s turn)` }, label);
+    // w11675: a value the entry had before it was rotated: the entry's token now is another one, and is not marked.
+    const replaced = !!this.d.replaced?.(account);
+    const fresh = !replaced && this.d.markRefused(account, { at: this.now(), why: `"${line}" (${who}'s turn)` }, label);
     if (fresh) {
       const owner = `[token refused] Claude refuses your vault token ${label}: ${who}'s turn ended on "${line}". FF Factory marked it unusable (w8924): no job of any role starts on it, and the agents on it move to the next token of the pool. It stays unusable until the account works again and an owner clears the mark (clear_token_mark, or Refresh usage on the portal), or the token is rotated or removed from the vault. (system_status, "Token refused"; the Vault page)`;
       try {
@@ -355,6 +359,14 @@ export class TokenSwitch {
     if (MID_TURN.has(s.status)) return true;
     if (s.kind === 'ops') {
       this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses; the ops worker starts a fresh process for every job, so it is not resumed`);
+      return true;
+    }
+    if (replaced) {
+      const before = this.resumed.get(s.id);
+      if (before?.account === account && this.now() - before.at < STUCK_MS) return true;
+      this.resumed.set(s.id, { account, at: this.now() });
+      this.d.log(`token refused (w11675): ${who} stopped on the value ${label} had before it was rotated; its turn runs again on the new one`);
+      this.d.resume(s, `[token refused] Your last turn did not run: Claude refused the token your process started with ("${line}"), and ${label} was given a new one since. Your process restarts on it (w11675); carry on where you were.`);
       return true;
     }
     const why = `Claude refused vault token ${label} ("${line}")`;

@@ -48,7 +48,13 @@ export const SETTABLE_KEYS = [
   // The continuous clean-up's pace and soft threshold, on this host and on the machines (optional `machine`).
   'hostGuard.cleanup.everyMinutes',
   'hostGuard.cleanup.softFreeGB',
-  // The portal's pictures and videos of idle conversations (w2268, server/mediaRetention.ts): days, 0 never.
+  // The one rule for large files nothing uses (w11647, server/retention.ts): the days, the switch that lets it delete, its hourly batch.
+  'retention.days',
+  'retention.delete',
+  'retention.deleteOnComputers',
+  'retention.batchMB',
+  'retention.batchFiles',
+  // This portal's own days for pictures, videos and recordings: 0 never.
   'hostGuard.cleanup.mediaDays',
   // The data guard's deleting of old chats (w11603, server/dataGuard.ts): how long they stay, from how full a disk they go, the
   // switch that keeps them all, and the pause after a project's move.
@@ -1042,6 +1048,24 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'hostGuard.cleanup.staleOutput':
     case 'machines.cleanup.staleOutput':
       return checkStaleOutput(key, value);
+    case 'retention.days':
+    case 'retention.batchMB':
+    case 'retention.batchFiles': {
+      const n = Number(value);
+      const max = key === 'retention.days' ? 3650 : 10_000;
+      if (typeof value === 'boolean' || !Number.isInteger(n) || n < 1 || n > max) throw new Error(`${key} is a whole number from 1 to ${max}`);
+      return n;
+    }
+    case 'retention.delete': {
+      if (value === true || value === 'true') return true;
+      if (value === false || value === 'false') return false;
+      throw new Error(`${key} is true (large files nothing uses are deleted in small batches) or false (they are only listed)`);
+    }
+    case 'retention.deleteOnComputers': {
+      if (value === true || value === 'true') return true;
+      if (value === false || value === 'false') return false;
+      throw new Error(`${key} is true (old attachment copies and lab fixtures on the computers are deleted in small batches) or false (they are only listed)`);
+    }
     case 'hostGuard.cleanup.mediaDays': {
       const n = Number(value);
       if (!Number.isInteger(n) || n < 0 || n > 3650) throw new Error(`${key} is 0 (never) or a whole number of days from 1 to 3650`);
@@ -1590,8 +1614,18 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'usagePollMinutes') cfg.usagePollMinutes = (v as number | undefined) ?? DEFAULT_USAGE_POLL_MINUTES;
   else if (key === 'hostGuard.cleanup.everyMinutes') cfg.hostGuard.cleanup.everyMinutes = (v as number | undefined) ?? DEFAULT_CLEANUP.everyMinutes;
   else if (key === 'hostGuard.cleanup.softFreeGB') cfg.hostGuard.cleanup.softFreeGB = (v as number | undefined) ?? DEFAULT_CLEANUP.softFreeGB;
-  // Live: the next clean-up pass reads it (index.ts, the host's pass).
-  else if (key === 'hostGuard.cleanup.mediaDays') cfg.hostGuard.cleanup.mediaDays = (v as number | undefined) ?? DEFAULT_CLEANUP.mediaDays;
+  // Live: the large-file rule reads its settings at each pass, and `delete` before every file (server/largeFiles.ts).
+  else if (key === 'hostGuard.cleanup.mediaDays') {
+    if (v === undefined) delete cfg.hostGuard.cleanup.mediaDays;
+    else cfg.hostGuard.cleanup.mediaDays = v as number;
+  }
+  else if (key === 'retention.days' || key === 'retention.delete' || key === 'retention.deleteOnComputers' || key === 'retention.batchMB' || key === 'retention.batchFiles') {
+    const r: Record<string, unknown> = { ...cfg.retention };
+    const field = key.slice('retention.'.length);
+    if (v === undefined) delete r[field];
+    else r[field] = v;
+    cfg.retention = r;
+  }
   // Live: the host guard reads its levels at every look (server/hostHealth.ts).
   else if (key === 'hostGuard.warnFreeGB') cfg.hostGuard.warnFreeGB = (v as number | undefined) ?? HOST_GUARD_DEFAULTS.warnFreeGB;
   else if (key === 'hostGuard.criticalFreeGB') cfg.hostGuard.criticalFreeGB = (v as number | undefined) ?? HOST_GUARD_DEFAULTS.criticalFreeGB;

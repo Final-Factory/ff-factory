@@ -467,6 +467,15 @@ test('w6266: the warning line crosses as a junctionRm signal only when it is one
   assert.equal(junctionRmSignalLine({ line: audit }), audit);
 });
 
+test("w11672: a real guard refusal's count line crosses as a junctionRm signal", async () => {
+  const lines: string[] = [];
+  const g = sandboxGuard({ sandboxId: 'sb1', sandboxPath: 'C:/ffsb/sb1', protectedPaths: [], session: '40ffdeed', prBase: () => undefined, evidence: () => undefined, log: (l) => lines.push(l), junctionRmWarn: false });
+  const r = (await g(pre('powershell -c "Get-Process rustc | Stop-Process"', 'C:/ffsb/sb1') as never, 'x', { signal: new AbortController().signal })) as { hookSpecificOutput?: { permissionDecision?: string } };
+  assert.equal(r.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.deepEqual(lines, ['w11653 guard refusal [process-end] session 40ffdeed']);
+  assert.equal(junctionRmSignalLine({ line: lines[0] }), lines[0]);
+});
+
 test('w6266: the daemon keeps a junctionRm signal in daemon.log and forwards it to the portal', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w6266-daemon-'));
   const probes = {

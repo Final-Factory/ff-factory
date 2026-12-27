@@ -52,6 +52,12 @@ The guard knows which tool runs the command. For the PowerShell tool a backslash
 value, as the command leaves it (`$env:TEMP = ...` earlier in the command counts). A command it is not sure how to read
 keeps its paths as written, which stays refused. `$env:GH_REPO` and `$env:GIT_*` set in the command count as they do in
 Bash, except that one literal `$env:GH_REPO = 'owner/repo'` is read as that repository.
+A Gemini worker's shell calls are all named Bash, but on Windows its shell is PowerShell, so there they are read by these
+rules too (w11676, `agyShell` in [server/agyQuery.ts](../server/agyQuery.ts)).
+
+**A folder git could not answer about stays refused, and the refusal says why** (w11676, `readRemotes`). Git that runs out
+of time (a busy computer) is asked once more with a longer limit; then the worker is told to run the same command again
+in a minute. Any other failure is quoted. Only git's own "not a git repository", or a folder that does not exist, reads as "not a git repo".
 
 **The line that enters an ffu slot is read** (w11598, [server/ffuSlotLine.ts](../server/ffuSlotLine.ts)), for Bash and the
 Monitor tool: `eval "$(ffu-slot where)"; cd "${FFU_DIR:?no ffu slot}" || exit 1; git push origin HEAD`, or the same with
@@ -80,6 +86,25 @@ tasks), and the restart comes before it is delivered. The portal remembers every
 messaged a session, so the right does not come back when an owner writes next.
 
 Reads stay open to everyone: `gh pr view`, `gh pr checks`, `ff-pr status`, `gh api` GETs, clones and fetches.
+
+## Safe forms that pass (w11653)
+
+Final Factory's workers had safe commands refused because the guard could not read a value, or could not tell a safe case from
+an unsafe one. These forms pass. Each is judged as the shell will run it, and the refusal beside it names the form to use.
+
+| Case | Form that passes | Stays refused |
+| --- | --- | --- |
+| `gh api`, `gh pr edit` with a variable (`server/shellLiterals.ts`) | Bash: `H='Accept: <type>'; gh api -H "$H" "repos/<owner>/<repo>/<path>"`, `R=<owner>/<repo>; gh pr edit <n> -R "$R" --body-file <file>`: plain assignments and simple commands only (`cd`, `echo`, `cat`, `git`, `gh`, ...) from the command's start to the call, and a value that is one plain word or an `Accept` or API-version header | everything after the first thing outside that grammar (`$(...)`, a backslash, `#`, `if`, `printf`, `eval`, `&`); any other value; any PowerShell variable; a value that names this repository |
+| `ff-pr push` in an FFU slot (`server/ffuSlotLine.ts`) | `eval "$(ffu-slot where)"; cd "$FFU_DIR" && ff-pr push`, also as `eval ... && ff-pr push` or with `git push origin HEAD`, from a folder in no git repository, with nothing else in the command | `$FFU_DIR` with no such line in the same command; a command that could end in another repository if the line fails |
+| Ending your own process (`machine/leftovers.ts`) | `ff-leftovers end <pid>` | a pid the session did not start (nothing is ended then); kills by name or by hand, as before |
+| Deleting your own rescue branch (`rescueKept` in `server/guard.ts`) | `git fetch origin`, a command of its own (the proof is read before a command runs); then `git push origin --delete refs/heads/rescue/<name with your session id>`, the whole command (`cd <full path> &&` or `git -C <full path>` may name the clone; a full path has forward slashes, no space and no `..`, and on Windows starts at the drive, `F:/...`) | unless the remote, read at that moment, has its commits on another branch that is not itself a safety copy; another session's; `backup/`; `gh api -X DELETE`; squashed or cherry-picked work (the commits are not on a branch); an `origin` with a second or a different push address |
+| Work left in an FFU slot you released (`server/ffuSlotGitGuard.ts`, `machine/ffuSlotHooks`) | `git -C <slot> format-patch --stdout <base>..<sha> > <file>`; `git -C <slot> push origin <full sha>:refs/heads/rescue/ffu-slot/<name>-<session>` as the whole command (or after `cd <slot> &&`) while no session holds the slot | the push while a session holds it, any other write, `--force`, `--no-verify`, a rescue branch that already stands |
+
+**Counting refusals.** `sandboxGuard` logs `w11653 guard refusal [<kind>] session <id>`, never the command, which may hold a
+secret. The line reaches that computer's `daemon.log` and the portal's journal (the `junctionRm` signal,
+`SIGNAL_LINE_PREFIXES` in `server/junctionRmWarn.ts`, w11672). Kinds: `gh-api-variable`, `pr-edit-variable`, `ffu-dir`, `process-end`, `rescue-delete`, `released-slot`,
+`daemon-read`. A Mac's `ps` is refused by the fence, not the guard, so it is not counted
+([worker-fence.md](worker-fence.md#setuid-programs-ps-top-w5397)).
 
 ## What this does not stop
 
@@ -136,4 +161,5 @@ machine's own login is lent only to a run with none, and only while `machines.gi
   reaches it;
 - the routes that stay open: an owner's worker, the game repo and reads;
 - that `sandboxGuard` passes the field into the shell check;
+- the safe forms above, each beside what stays refused (`server/guardSafeForms.test.ts`);
 - that a merge on green of an ff-factory PR is not made for a member's request but is for an owner's.

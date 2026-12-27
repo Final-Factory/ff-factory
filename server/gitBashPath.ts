@@ -98,6 +98,11 @@ export async function sweepGitBashStray(stray: string, top: string, closed: (sid
       continue;
     }
     const bytes = await sizeOf(p).catch(() => 0);
+    // w11194: measuring took time.
+    if (!closed(sid)) {
+      out.kept.push({ path: p, why: `worker ${sid} came back` });
+      continue;
+    }
     if (!dryRun) {
       try {
         if (workersReach(p)) await removeTree(p);

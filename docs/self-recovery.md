@@ -1142,27 +1142,8 @@ machine (`{ "*": 80, "m3": 40 }` in config.json). The ages are in `hostGuard.cle
 `playtestDays`, `libraryReportDays`, `libraryDeleteDays`, `cloneOlderThanDays`). The machines use the
 defaults.
 
-**Media retention** (w2268; lothsahn: "delete pictures and videos from transcripts older than 14 days"; `server/mediaRetention.ts`).
-Each host pass (`server/index.ts`, the host cleanup `pass`) also removes the pictures and videos (png, jpg, gif, webp,
-svg, mp4, m4v, webm, mov) older than `hostGuard.cleanup.mediaDays` (default 14; 0 = never; `set_app_config`) from the
-two places they live: the chat pictures in `data/uploads/<session>/` and the review folder (`review.root`) with its
-`.preview/` copies. Nothing else is touched: transcript text, logs, the ledger, attachments (their own
-`attachments.retentionDays`, docs/attachments.md) and the `data:` pictures inside a message's text stay.
-
-- **Age**: a worker's picture counts from the later of its file time and the session's last activity, so a transcript
-  goes only when it has been idle that long; a coordinator, standing or ops chat never goes idle, so its picture counts
-  from its own time. A review file counts from when it was published (its file time).
-- **Kept whatever its age**: a session that is live, waiting on a person or has open asks; every session of an open or
-  stalled request; a review topic named for an open request (`w2268-...`); and any file whose name (an upload's id, a
-  review file's `topic/name`) appears as a whole word in an open request's fields or a pending question.
-- **Placeholder**: each folder keeps a `.media-removed.json` tombstone (name, when, days, bytes). `/api/uploads` serves
-  a removed picture as an SVG reading "[image removed after 14 days]"; `/api/image` does the same for a review still
-  and answers 410 "[video removed after 14 days]" for a video, which the dashboard's players show as that text
-  (`web/src/components/Images.tsx` `MediaRemoved`). A file that was never there stays a 404.
-- **Log**: one item per folder in `cleanup-log.jsonl` (rule `media`, bytes, why), and the pass's `media` summary: the
-  inventory before, what was kept as referenced or newer, files removed and bytes freed. `portal_logs` source
-  `cleanup` shows it as the pass's "media retention (14 days): removed N picture/video file(s), X MB freed; ..." line.
-  A dry run (`host_recovery` "cleanup" with `dryRun`) measures and removes nothing.
+**Pictures, videos and attachments** are not this pass's any more (w11647): one rule covers every large file nothing has used for 30 days,
+and it only lists until `retention.delete` is on. See [retention.md](retention.md). `cleanup-log.jsonl` keeps the older passes' `media` lines.
 
 ### Stale build and run output (w459)
 
@@ -1269,6 +1250,26 @@ folders ("closed within the last 7 days and may be reopened"). Old player builds
 newest 2 (below): a resumed worker needs at most its newest builds. And once such a folder has had no activity for 24 h, its rebuildable caches go,
 the newest builds included (w1719, below), and while the disk is below its soft threshold after 15 minutes, a whole Library apart (w1813):
 the folder and the work in it stay, a resumed worker rebuilds the rest.
+
+**When a stopped worker's folder may go, and the last question before it does (w11194).** Every rule of the daemon's clean-up that takes
+a closed worker's temp folder counts its wait (30 minutes) from the later of two moments: the last write in the folder, and when the
+daemon first saw the worker closed (`machine/closedSince.ts`). That second clock is in memory, reads who has a folder here every half
+minute, and starts again when the daemon restarts, the computer slept, or nobody looked for 10 minutes: a wait may be too long, never
+too short. A worker with a queued message, a cut-off turn or a check-in is not closed, nor is one the portal says nothing of. A pass can
+take an hour, so each delete asks again whether the worker is still closed: before the folder is measured, before it is renamed, and
+once more under its new name, where a yes puts it back. Not asked are the rules that take rebuildable caches from running workers by
+design. While the portal is not connected, no closed worker's folder goes. A standing agent may always start again, so its folder stays.
+This holds for the main daemon and a project's own, on every OS. A worker the portal removes loses its folder without the wait, but
+keeps it while a request that is not closed, a check-in or the other daemon on the root holds it; the portal no longer knows such a
+worker, so no later pass takes the folder. The first pass after a daemon starts finds every wait at its start, so the second comes as
+soon as the wait can be over. The portal host's own clean-up of the system temp folder follows the same rule (w11652,
+`server/hostWorkerTemps.ts`), from the portal's own records (`server/machines.ts` `notClosed`): it matters for a daemon there with no
+`temp_dir`. A session removed from the portal no longer loses its folder there at once: the same pass takes it,
+by the same rule (an open request, a check-in, a queued message or requests in the other portal still hold it), and keeps one with
+unpushed work. `data/removed-worker-temps.json` remembers such sessions over a restart, since a folder of a worker the portal does
+not know stays. A daemon there still removes a removed worker's folder itself, as above.
+A project's own portal runs no such pass, and the hub's keeps the folders of that project's workers, which it does not know: a daemon of
+a project on the portal's host needs a `temp_dir`.
 
 **A worker that said DONE itself: its temp folder is erased, unpushed work in it too (w11194).** lothsahn (2026-12-25): "can we just
 give the workers clear instructions that when they are done that the temp folder is going to be erased and everything they need saved
@@ -1633,7 +1634,8 @@ worker within a minute or two; the portal stops a worker whose requests are clos
 `LEFTOVER` in `machine/leftovers.ts`. The pending check-ins come from the portal with the resumable sessions
 (`resumable`/`welcome` `wakes`, no protocol bump: an older daemon ignores them).
 
-**A worker's own teardown.** `ff-leftovers list` and `ff-leftovers end` (written beside `unity-slot`, first on agents' PATH)
+**A worker's own teardown.** `ff-leftovers list` and `ff-leftovers end` (or `end <pid>...` for some of them, w11653: a pid that is
+not the session's own refuses the whole call; written beside `unity-slot`, first on agents' PATH)
 list and end what the caller's own session started that still runs, never its own chain, the agent process, claude's MCP
 servers or an interactive editor. Every worker's brief (`PROCESS_HYGIENE`) asks for it before DONE, with a quit timer on every
 player. The agent process is found two ways (w1222): up the parent chain from the command, and from the environment, as the

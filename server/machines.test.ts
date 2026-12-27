@@ -12,6 +12,7 @@ import type { Duplex } from 'node:stream';
 import { Store } from './store.ts';
 import { QUEUE_HOLD_MS, SessionManager, snapshotOf, type SessionHandle, type SessionSink } from './sessions.ts';
 import { collectResume } from './restart.ts';
+import type { Delivery } from '../machine/delivery.ts';
 import { DAEMON_BACKSTOP, HOST_DIED, HOST_DIED_RESUME_MS, INTERRUPT_ANSWER_MS, DAEMON_RUN_FIELDS, MachineManager, migrateUnityPriority, RESUME_DELAY_MS, RemoteSession, cutOffMidTurn, daemonBehind, daemonRunState, enrolledMachines, issueMachineToken, minutesText, revokeMachineToken } from './machines.ts';
 import { TEMP_ERASED_RULE } from './saidDone.ts';
 import { OLDEST_DAEMON_PROTOCOL, PROTOCOL_VERSION, protocolProblem } from './machineProtocol.ts';
@@ -1107,10 +1108,16 @@ test('machine: a dropped link resumes only agents mid-turn now, never finished o
   assert.equal(cutOffMidTurn(worker({ status: 'error', turnOpenSince: '2026-09-29T01:15:00Z' }), false, now), false, 'not live on the link that dropped');
   assert.equal(cutOffMidTurn(worker({ status: 'running', stoppedOnPurpose: true }), true, now), false, 'stopped on purpose');
   // At boot, a stale mark on an agent idle for days goes (else the next restart's resume file resumes it); a fresh one stays.
-  const stale = { id: 's1', machineId: 'mx', turnOpenSince: '2026-09-20T10:00:00Z', lastActivityAt: '2026-09-20T10:05:00Z' } as SessionInfo;
+  const stale = { id: 's1', machineId: 'mx', kind: 'worker', turnOpenSince: '2026-09-20T10:00:00Z', lastActivityAt: '2026-09-20T10:05:00Z' } as SessionInfo;
   const fresh = { id: 's2', machineId: 'mx', turnOpenSince: '2026-09-29T11:50:00Z', lastActivityAt: '2026-09-29T11:58:00Z' } as SessionInfo;
   assert.ok(mm.restore(stale, now) && mm.restore(fresh, now));
   assert.equal(stale.turnOpenSince, undefined);
+  assert.equal(stale.cutOffSince, '2026-09-20T10:00:00Z', 'w11647: its files stay in use');
+  assert.equal(fresh.cutOffSince, undefined);
+  // A result, then more work in the same turn: what was cut off began after that result.
+  const more = { ...stale, id: 's3', cutOffSince: undefined, turnOpenSince: '2026-09-20T10:00:00Z', lastResultAt: '2026-09-20T10:04:00Z' } as SessionInfo;
+  assert.ok(mm.restore(more, now));
+  assert.equal(more.cutOffSince, '2026-09-20T10:04:00Z');
   assert.equal(fresh.turnOpenSince, '2026-09-29T11:50:00Z');
 
   const reports: string[] = [];
@@ -1132,6 +1139,8 @@ test('machine: a dropped link resumes only agents mid-turn now, never finished o
   d1.shutdown();
   await until('offline', () => !mm.isOnline('mx'));
   assert.equal(old.info.turnOpenSince, undefined, 'a drop clears marks, so the next drop cannot find them again');
+  assert.equal(old.info.cutOffSince, '2026-09-20T10:00:00Z', 'w11647: the drop says its turn never ended');
+  assert.equal(done.info.cutOffSince, undefined);
   daemon();
   await until('online again', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined);
   await new Promise((r) => setTimeout(r, 400));
@@ -2164,6 +2173,20 @@ test('w3663: a daemon report does not put back the timed_place verdict its turn 
   onMessage({ type: 'session', info: { ...daemonsCopy, status: 'idle', timedVerdict: undefined }, live: true });
   assert.equal(store.sessions.get(h.info.id)!.timedVerdict?.verdict, 'here', 'nor does a report without one clear it');
   assert.equal(store.sessions.get(h.info.id)!.status, 'idle', 'its run state is still the daemon\'s');
+  // w11647: it ended with its turn open, and the same report takes the mark away: the portal remembers, or its files count as finished.
+  onMessage({ type: 'session', info: { ...daemonsCopy, status: 'idle', turnOpenSince: undefined }, live: true });
+  assert.equal(h.info.cutOffSince, undefined, 'a turn that ended');
+  const began = new Date().toISOString();
+  onMessage({ type: 'session', info: { ...daemonsCopy, status: 'running', turnOpenSince: began }, live: true });
+  onMessage({ type: 'session', info: { ...daemonsCopy, status: 'stopped', turnOpenSince: undefined }, live: false });
+  assert.equal(h.info.cutOffSince, began);
+  // The turn's result and the stop in one report (the daemon was away in between): it was not cut off, or its files stay for good.
+  const next = new Date(Date.now() + 1000).toISOString();
+  const result = new Date(Date.now() + 2000).toISOString();
+  onMessage({ type: 'session', info: { ...daemonsCopy, status: 'running', turnOpenSince: next }, live: true });
+  onMessage({ type: 'session', info: { ...daemonsCopy, status: 'stopped', turnOpenSince: undefined, lastResultAt: result }, live: false });
+  const now: SessionInfo = store.sessions.get(h.info.id)!;
+  assert.ok(now.lastResultAt! > now.cutOffSince!, 'a later result ends the cut-off');
 });
 
 test('w4619: a daemon whose link drops mid-switch (its update over the link) answers no switch or save: both fail at once as unknown, not after 10 minutes, and the next daemon takes a switch again', async (t) => {
@@ -2699,6 +2722,8 @@ test('w11194: the daemon erases a said-DONE worker\'s folder only on the word of
   const w = { id: 'w9004', title: 'x', status: 'done', sessionIds: [id], done: { [id]: { at } }, requesters: [], requestedBy: { userId: 'l', displayName: 'L' }, createdAt: '', updatedAt: '', log: [] } as unknown as WorkItem;
   store.putWork(w);
   const d = daemon();
+  // Its worker has counted as closed for the 30 minutes (w11194ClosedWait.test.ts has that wait).
+  (d as unknown as { closedSince: object }).closedSince = { note: () => undefined, drop: () => undefined, closedMs: () => 3600_000 };
   const inner = d as unknown as { notErasable: (id: string) => string | undefined; saidDoneBusyNow: (it: object) => Promise<string | undefined>; agentTempRoots: () => string[]; mayReturn?: Set<string>; ws: unknown };
   const why = () => inner.notErasable(id);
   const beat = () => (mm as unknown as { heartbeat: () => void }).heartbeat();
@@ -2754,4 +2779,69 @@ test('w11194: a worker counts as told only when its process starts with the rule
     await until('sent', () => s.live || !!s.info.turnOpenSince || s.info.eraseTold === told);
     assert.equal(s.info.eraseTold, told);
   }
+});
+
+test('w11647: the portal confirms transcript lines only once they are on its disk, and a line lost with a link comes again', async (t) => {
+  const { mm, store, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  fastReconnect(t);
+  const d = daemon() as unknown as { out(m: unknown): void; delivery: Delivery; ws: { send(s: string): void; terminate(): void } };
+  await until('online', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined);
+  const id = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 't', permissionMode: 'default' }).info.id;
+  const event = (seq: number) => ({ type: 'event', sessionId: id, event: { seq, at: '2025-01-01T00:00:00.000Z', kind: 'assistant', text: `line ${seq}` } });
+  d.out(event(1));
+  // The disk refuses the write: no confirmation.
+  const saved = store.transcriptSaved;
+  let refused = 0;
+  store.transcriptSaved = async () => (refused++, false);
+  assert.equal(await d.delivery.wait(d.delivery.taken, id, 300), false);
+  assert.ok(refused > 0, 'the portal looked');
+  store.transcriptSaved = saved;
+  assert.equal(await d.delivery.wait(d.delivery.taken, id, 5000), true);
+  // Handed to a socket that dies with it.
+  const ws = d.ws;
+  const send = ws.send;
+  ws.send = () => undefined;
+  d.out(event(2));
+  ws.send = send;
+  ws.terminate();
+  d.out(event(3));
+  assert.equal(await d.delivery.wait(d.delivery.taken, id, 10_000), true);
+  assert.deepEqual(store.readTranscript(id).map((e) => e.seq), [1, 2, 3]);
+});
+
+test('w11647: a line whose number the portal used itself meanwhile is kept under the next one, and text it does not store is named', async (t) => {
+  const { mm, store, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  const d = daemon() as unknown as { out(m: unknown): void; delivery: Delivery };
+  await until('online', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined);
+  const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 't', permissionMode: 'default' });
+  const id = s.info.id;
+  const event = (seq: number, text = `line ${seq}`) => ({ type: 'event', sessionId: id, event: { seq, t: `2025-01-01T00:00:0${seq}.000Z`, kind: 'assistant', text } });
+  const texts = () => store.readTranscript(id).map((e) => ('text' in e ? e.text : ''));
+  const confirmed = (session = id) => d.delivery.wait(d.delivery.taken, session, 5000);
+  d.out(event(1));
+  assert.equal(await confirmed(), true);
+  store.append(id, { kind: 'system', text: 'Its work moved' });
+  d.out(event(2));
+  d.out({ type: 'amend', sessionId: id, seq: 2, patch: { text: 'line 2, changed' } });
+  d.out(event(3));
+  assert.equal(await confirmed(), true);
+  assert.deepEqual(texts(), ['line 1', 'Its work moved', 'line 2, changed', 'line 3']);
+  assert.deepEqual(store.readTranscript(id).map((e) => e.seq), [1, 2, 3, 4]);
+  for (const n of [1, 3]) d.out(event(n)); // sent again: already there, one of them under another number
+  assert.equal(await confirmed(), true);
+  assert.equal(texts().length, 4);
+  d.out({ ...event(1), sessionId: 'nobody' });
+  assert.equal(await d.delivery.wait(d.delivery.taken, 'nobody', 300), false);
+  assert.equal(d.delivery.refused('nobody'), true);
+  assert.equal(await confirmed(), true, 'the others are not held up');
+  // a line the disk lost for good: never confirmed
+  const lane = (await import('./writeLane.ts')).fileWrites;
+  const real = lane.appendLines;
+  lane.appendLines = () => Promise.reject(Object.assign(new Error('gone'), { code: 'ENOENT' }));
+  d.out(event(5));
+  await until('given up', () => store.lastSeq(id) === 5);
+  lane.appendLines = real;
+  assert.equal(await d.delivery.wait(d.delivery.taken, id, 300), false);
 });

@@ -76,6 +76,7 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     'fffctl migrate --help',
     'fffctl migrate --leftovers',
     'fffctl migrate --remove-leftovers --by lothsahn --seen 0123456789abcdef',
+    'fffctl migrate --remove-leftovers --by lothsahn --seen 0123456789abcdef --archive 90',
     'fffctl credential issue m5 --to m5',
     // w1415: a member login's API key, straight into a file on a machine
     'fffctl apikey issue w1021-m3 --user w1021-test --create-member --machine m3 --path ~/.ff-factory/w1021-m3.key',
@@ -1594,6 +1595,14 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   }
   assert.deepEqual(machineUpdateSshFlags('win32', { sandboxRootLock: 'off' }), ['-SandboxRootLock off']);
   assert.deepEqual(machineUpdateSshFlags('linux', { sandboxRootLock: 'warn' }), ['--sandbox-root-lock warn'], 'written everywhere, acts on Windows');
+  // w11556: one project's rules, exactly the form, as they go into a command line; never over a project cell's route.
+  for (const bad of ['', 'demo', 'demo:fence=enforce', 'demo:fence=on; ls']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', projectRules: bad }), /project_rules: <project>:fence=/);
+  ops.machineInstall(ben, { machine: 'beast', workId: 'w847', projectRules: 'demo:fence=on+github=warn' });
+  await turnEnded(sessions);
+  const prWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
+  assert.ok(prWin.text.includes('-ProjectRules demo:fence=on+github=warn -MachineConfig warn"\''), prWin.text);
+  assert.deepEqual(machineUpdateSshFlags('linux', { projectRules: 'demo:fence=on' }), ['--project-rules demo:fence=on']);
+  await assert.rejects(ops.cellMachineInstall(ben, { project: 'demo', machine: 'beast', workId: 'w847', projectRules: 'demo:fence=off' }), /project_rules is set on this portal's own computers/);
   // w11592: the ffu slots folder's lock, off, warn or on and nothing else; the link and ssh routes both carry it.
   for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', ffuSlotsLock: bad as never }), /ffu_slots_lock: off, warn or on/);
   for (const m of ['off', 'warn', 'on'] as const) {

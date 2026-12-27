@@ -346,7 +346,7 @@ daemon.json `"env"`.
 
 **Abandoned git (w11147).** On Windows a git that runs out of time leaves its helpers (`git remote-https`, `fetch-pack`, `index-pack`)
 running with nobody waiting: on 2026-12-24 six held 23.5 GB on BEAST. `FF_ABANDONED_GIT` (in the daemon's environment, daemon.json `env`) says
-what a daemon does with the ones its own git left: `end` ends them and logs each; with no setting a daemon does that too, but only logs for its first day of looks (288, counted across restarts, so a computer that sleeps takes longer; looks made under `log` count too; the summary line says how many are made); `log` only writes `abandoned git: ... would be ended` to its log,
+what a daemon does with the ones its own git left: `end` ends them and logs each; with no setting a daemon does that too, but only logs for its first day of looks (288, counted across restarts, so a computer that sleeps takes longer; looks made under `log` count too, a look the daemon could not make never does; the summary line says how many are made); `log` only writes `abandoned git: ... would be ended` to its log,
 `off` does neither; a value it does not know, or one that is not text, counts as `log`, and a misspelt name is said in the log at start. They are looked for every 5 minutes, and must be seen so for 10 (`machine/abandonedGit.ts`, whose
 header lists what proves one abandoned; whatever cannot be read is kept). A line 15 minutes after a daemon's first look, then every 6 hours, says how many were found, none included, and how many left-over files in how many clones. A worker's
 own git is the leftover reaper's, and a person's carries no mark, so it is kept. A light folder's delete check fetches from a remote only when the folder has
@@ -1287,6 +1287,16 @@ restarts, each entry with who set it, when and why), and the daemon applies it o
   a hold, so an idle listener is suspended at once and a busy one when its job ends (`ci runners: runner X (listener pid N)
   suspended: the ci_runners setting scaled its kind down ...`). GitHub then shows it offline after a minute or so and hands
   it no job. Its registration, folder and scheduled task stay as they are.
+- **A runner that is off stays off through a daemon stop, an update and a restart** (w11667). Its listener stays suspended
+  while no daemon runs. A new daemon resumes no suspended listener until it has found the runner folders and matched them to
+  the kept plan (`CiRunnerScale.ready`); it used to resume them all 5 seconds after its start, and LothLaptop's
+  ffu-lothlaptop-4 took a job that way on 2026-12-27. If the plan's file is lost, runners suspended as scaled down stay so
+  until the portal's next plan. A plan that leaves a runner out (GitHub refused one of the lists) does not turn it on. A
+  timed run that ends hands an off runner to the load gate instead of continuing it. Two gaps remain, and in both a job
+  already taken runs to its end before the suspend: after a reboot a runner's own service may start it before the daemon
+  does; and after 7 days off a listener is resumed for 10 minutes, or GitHub would remove its registration after 14 days.
+- `ci_runners` shows how old the GitHub reading is beside each runner, and marks it `STALE or late` where it disagrees with
+  the computer ("busy" with no job there, "online" while suspended).
 - **Scaling up** resumes a suspended listener on the daemon's next pass (15 s), and, on Windows, starts an off runner that is
   stopped, registered and installed (its `.runner` in place) through its own scheduled task or `run.cmd`
   (`hostGuard.ts runnerRestartScript`), at most once every 10 minutes per runner, never during a portal hold or a timed run,
@@ -4871,6 +4881,7 @@ must hold its main clone.
 - **Ownership handover (`gameOwner`):** On `project-assign` with `profile: 'full'`, the parent hands over `sandboxes.json` and yields game/Unity ownership (`gameOwner`) to the child once no worker of the parent holds a sandbox and nothing of the pool runs; on `project-unassign`, the parent reclaims it once the child's workers have finished (docs/multi-project.md, w11545).
 - **One clean-up per computer (w11545):** Only the parent sweeps, frees low disk and stops slot growth on the shared root. The child does none of it. Each writes what its portal says holds work to `shared-root-facts.json` in its own app folder every 15 s (`machine/sharedRoot.ts`), and judges by both. While the other's facts are missing or older than 90 s, nothing on the root is taken for finished.
 - **Each portal keeps to its own light folders (w11587):** Each daemon also writes which light agent folders it made (`made`), used or not. The main daemon's are those on disk that no project's daemon made. A daemon starts no worker in, makes, releases or deletes none of the other's, empty or not, and its portal lists them as another portal's (`otherPortal`): not counted, not free, not swept. A worker refused a start there gets a new light folder on the same computer, and the old one stays. While the other's facts are missing, or are from code that does not say what it made, a folder this daemon does not know as its own may be the other's: nobody starts there, and the worker waits instead of moving.
+- **What a disconnected project leaves (w11573):** Its last facts stay in `shared-root-retired/<project>.json`. Its light folders are listed with `leftBy` and are still not counted, free or swept. A person frees one (`DELETE /api/machines/:id/left-folders/:folder`, admin, or `delete_sandbox`) through the daemon's usual checks; `force` does not override them there. Facts dated more than 5 s ahead of the clock count as old.
 - **Offline machines (`pendingAssign`):** Assigning a full-profile project while a machine is offline is refused, as its daemon cannot say `fullProfileShared` (w11545). A share queued before that rule has `pendingAssign: true` in `projects.json`; when the machine reconnects (`onFullProfileHello`), the hub issues the cell credential and pushes the assignment automatically.
 
 ## Not in v1

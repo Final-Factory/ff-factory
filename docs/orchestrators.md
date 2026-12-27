@@ -3986,7 +3986,7 @@ with `review_card`:
 | `return` | who asked hears what is wrong and carries on; nobody saw the card. On a card the orchestrator may not answer from facts itself (what only a person decides, a step not on the list, another person's card) who asked hears only fixed sentences (`wrong`: facts, one_decision, options, unclear, research, asked_before), and the reason stays on the log; `text` may only name the wrong part, copied from the card; elsewhere a text that gives an answer or leave ("it is decided", "go on") is refused. With `moot`, at most 2 times a day per asker and request |
 | `return` with `asked_before`, while the orchestrator's own `ask_person` card on that request is open to the same person | nobody is woken: the two are one card, the orchestrator's (`WorkNeedsYou.foldedInto`), and who asked waits on its answer. If that card closes without an answer, the worker's card shows. Logged as `passed`, "one card with ..." |
 | `answer` | who asked gets the answer, said as the orchestrator's under the person's standing delegation |
-| `moot` | it closes with the reason (answered elsewhere, or overtaken) on the log; who asked hears only that nothing was left to decide. Only a card still in review that the orchestrator could answer from facts, and with the review on log, none. A card its person already has is refused: whoever asked can take it back |
+| `moot` | it closes with the reason (answered elsewhere, or overtaken) on the log; who asked hears only that nothing was left to decide. Only a card still in review that the orchestrator could answer from facts, and with the review on log, none. A card its person already has is refused: whoever asked can take it back. The ledger cleanup's own card on an errored turn can be closed once its worker is past that error (it runs, its message waits for its computer, or it reported since); the same error raises a card again. FF Factory's own feature names on a card ("the ledger cleanup resumed …") are not read as a question of deleting; what is asked is (w11668) |
 
 Each outcome has a one-line reason and is on the request's log. **Who reviews:** the orchestrator, in the card's own project, of
 the person the request runs for, also when the card is meant for someone else. When that person
@@ -4486,6 +4486,12 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   sends `failed`; the portal puts that message back in the send queue (`SessionManager.requeueRefused`) instead of marking
   the worker in error. The request shows Queued for a free agent slot; the message is tried again when any turn ends or
   after `CAP_REFUSED_HOLD_MS` (1 min), and may move to a computer with room (w2046).
+- **A hold on the whole computer is waited for by name** (w11668, 2026-12-27: an exclusive bench ticket on one computer became
+  question cards on four requests). A daemon that refuses a start for a bench ticket, a pause, a Dev Drive grow, a hold for
+  agents, its guard or memory pressure (`machineHoldRefusal`, `server/machines.ts`) leaves the message in the send queue, over a
+  portal restart too. The request shows Blocked on the ticket ("biscuit is held by an exclusive bench ticket (…)"), and the
+  message is tried again every minute until the computer takes it. It does not move to another computer. While a message
+  waits for its computer this way, at an agent cap too, the ledger cleanup neither raises a card nor resumes the worker.
 - **A worker's brief is never lost** (w496, 2026-10-06: two workers started while LothDesktop's daemon was outdated got
   only the dispatcher's later "Start your brief now"). `start_agent`'s first prompt is sent with `hold`: whatever would
   refuse it now (a machine's daemon that is outdated or offline, a sandbox's attachments not fetchable
@@ -4667,11 +4673,27 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   says whether the quote was not found or was found but is too old (`missedWords`; it looks 30 days back) (w11623). lothsahn's 2026-11-25
   22:08 "Hold new work on LothDesktop and let the running workers finish" is the case: quoted in `words`, it now
   applies the hold hours later. A relay is never `from` 'human', so a relayed message quoting or claiming the person
-  matches nothing (the attack test in `orchestratorsPeople.test.ts`). The one exception is a machine hold or lift, which
-  also takes words the hub signed (w11585, `routedPersonWords`). Not carried: `delete_memory`/`restore_memory`
+  matches nothing (the attack test in `orchestratorsPeople.test.ts`). One exception is a machine hold or lift, which
+  also takes words the hub signed (w11585, `routedPersonWords`); a computer's settings are the other (w11674, next). Not carried: `delete_memory`/`restore_memory`
   (`thisTurn`), and the dispatcher's deleting tools (`DESTRUCTIVE_TOOLS` in `server/belts.ts`: `delete_sandbox`,
   `remove_machine`, `delete_standing_agent`) for a request whose ask rests only on such a quote (`askedFromRecord` on the
   WorkItem, set by `markAsked`): those need the person's words in a turn of theirs.
+- **Words written in All projects open a computer's settings in a project's own portal** (w11674). A project's portal has
+  only its own chats, and it never calls the main portal, so the check runs where the words are: `route_to_project` looks
+  `person_words` up in the person's own messages (`from` 'human') in that All projects chat over the same 72 hours
+  (`wroteWordsAt`: one verbatim quote of whole sentences of one message, at least 4 words; a piece cut out of a sentence
+  can say the opposite) and signs them with the time of that message (`WroteProof`, `signWrote`), in any turn. Its answer
+  says so when they do not verify, or serve a machine hold alone (a piece quoted in the turn it was written). The project checks the signature (`routeWordsWrote`: this project, route, person, time
+  and words) and keeps the words. `request_work` and `update_work` whose `words` quote whole sentences of them set
+  `portalAsk` on the request, never `humanAsked`. It opens `add_machine` alone (`portalAskProblem`): for a computer with a
+  worker install named in a quoted sentence that is no question and no "don't", for `PORTAL_ASK_SETTINGS` (limits, disk guards, `steady_ffu`), never a disk
+  line over its present value (the default when it has none) nor `max_unity: 0`, which could stop its work. It ends 72 hours after the person
+  wrote the words, and with the next note, repeat filing, hand-off or another owner's note, close or reopen. The rest of
+  `USER_ASKED_TOOLS` is as it was, and so are holds. As with a quote from the chat itself, the server proves who wrote the
+  words and that they name the computer, not that they mean this setting: the request's log carries the quote. Altered,
+  joined, relayed or agent-written words, another person's, and words that never arrived are refused; the answer of
+  `update_work`/`request_work` says why, and says when the main portal has not polled the project for a minute
+  (`hubHeardAt`). Tests: `server/w11674PortalWords.test.ts`.
 - **`lose_words` on `delete_sandbox`** (w11600): deleting a sandbox's unsaved work with it takes a sentence of a person's own
   message (`from` 'human', the last 72 hours, never a relay) that names the sandbox and says to delete it and lose the
   files; a question or a "don't" does not pass (`loseWordsProblem`). Without it the work is saved first or the delete is

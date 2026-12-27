@@ -3,6 +3,7 @@
 import type { RunnerHoldReport } from '../shared/runnerHold.ts';
 import type { CiRunnerPlan, CiRunnersReport } from '../shared/ciRunnerCounts.ts';
 import type { DiskUsageAnswer as DiskUsageAnswerWire } from '../shared/diskUsage.ts';
+import type { ComputerFileOrder, ComputerFilesAnswer } from '../shared/computerFiles.ts';
 import type { MachineConfigReport } from '../shared/machineConfig.ts';
 import type { AgentCensus } from './agentCensus.ts';
 import type { LongRunHold } from '../machine/longRunHold.ts';
@@ -231,6 +232,8 @@ export interface LinkUpdateFlags {
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616: daemon.json `slotFence`, off (the default), warn or on: the per-slot write and signal fence, macOS and Linux only in effect, any OS writes it; on is not built yet, the daemon runs it as warn; unset: carried. A daemon that predates it ignores it. */
   slotFence?: 'off' | 'warn' | 'on';
+  /** w11556: one project's rules on this computer, merged into daemon.json `childRuleModes` (shared/projectRules.ts has the form), any OS; unset: carried. A daemon that predates it ignores it. */
+  projectRules?: string;
   /** w11505: daemon.json `ownTemp`, off (the default), warn or on, every OS; unset: carried. A daemon that predates it ignores it. each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
   ownTemp?: 'off' | 'warn' | 'on';
   /** w11589, Windows: daemon.json `sandboxRootLock`: whether a worker may make files and folders right in <root>/sandboxes and its agent-work, beside the other workers' folders (machine/sandboxRootLock.ts). warn (the default) changes no label and the sandbox root audit counts what on would refuse; on labels those two folders so that only the daemon makes things in them, and puts the old label back if its own check fails; off is the way back and stops the audit. Unset: carried. A daemon that predates it ignores it. */
@@ -355,7 +358,11 @@ export type ToDaemon =
    */
   /** `removed` (w11545): sessions the portal removed here, some maybe while this computer was offline: any that still runs is stopped. */
   /** `timedSent` (w11175): the timed runs whose results from this machine the portal holds. */
-  | { type: 'welcome'; machineId: string; removed?: string[]; timedSent?: string[]; maxSessions: number; agentLimit?: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; mayReturn?: string[]; saidDone?: string[]; partKnown?: string[]; ffuQueued?: number[]; lightLimit?: number }
+  /** w11647: the daemon's `mark` answered: its first `n` transcript lines are on the portal's disk. */
+  /** `not`: sessions some of whose text it could not store. */
+  | { type: 'marked'; n: number; not?: string[] }
+  /** `marks` (w11647): this portal answers `mark`. */
+  | { type: 'welcome'; marks?: true; machineId: string; removed?: string[]; timedSent?: string[]; maxSessions: number; agentLimit?: number; sessions: { id: string; lastSeq: number }[]; sandboxes?: SandboxPoolSettings | null; resumable?: string[]; wakes?: Record<string, string>; owners?: Record<string, SessionOwner>; mayReturn?: string[]; saidDone?: string[]; partKnown?: string[]; ffuQueued?: number[]; lightLimit?: number }
   /**
    * The sessions here whose temp folder must survive while they are stopped: a request they are on still waits for them
    * (server/resumable.ts, w1097). Sent in the welcome and again whenever the set changes; the daemon's sweep and clean-up
@@ -480,6 +487,11 @@ export type ToDaemon =
    * daemon ignores it (the portal times out).
    */
   | { type: 'disk_usage_now'; id: string; refresh?: boolean }
+  /**
+   * w11680: the attachment copies and (with `fixtures`) lab fixtures this computer holds, answered by `computer_files_result`; with
+   * `remove`, that one file is removed if it is still the one listed (machine/computerFiles.ts). An older daemon never answers.
+   */
+  | { type: 'computer_files_now'; id: string; fixtures?: boolean; remove?: ComputerFileOrder }
   /**
    * w10137: run a minimal 1-turn Claude Code smoke session on this daemon's active `claude` binary (`server/claudeSmoke.ts`)
    * to verify the CLI starts and reports its resolved model id; sent only to a daemon whose hello offered `claudeSmoke`,
@@ -610,7 +622,7 @@ export type ToDaemon =
    */
   | { type: 'project_assign'; project: string; cap: number; reserve: number; token: string; profile?: 'light' | 'full' }
   /** w8913 S3: the assignment is over: the child daemon stops; its folder stays. Sent only to a daemon that offered `childDaemons`. */
-  | { type: 'project_unassign'; project: string }
+  | { type: 'project_unassign'; project: string; /** w11573: do not wait for its workers: end those that still run. Sent only to a daemon that offered `projectForce`. */ force?: boolean }
   /**
    * w8913 S3: every project this machine is assigned to, at each welcome: a listed one takes its cap and reserve. A child of a
    * project in `gone` stops (unassigned while the link was down). One in neither list goes on (w11567); a daemon from before that
@@ -715,6 +727,8 @@ export type FromDaemon =
       fullProfileChild?: boolean;
       /** w11545: this daemon and a full-profile child know each other's workers on the root they share. The hub assigns a full profile only to a daemon that says so. */
       fullProfileShared?: boolean;
+      /** w11573: it can carry out a disconnect by force (`project_unassign` with `force`). */
+      projectForce?: boolean;
       /** w8913 S5a: it keeps the hub's secret of a remote cell on this machine (`cell_secret`). An older portal ignores it. */
       cellSecrets?: boolean;
       /** Its owner's pause (w1532, machine/pause.ts): from its tray, its schedule or a person's input. An older portal ignores it. */
@@ -751,6 +765,8 @@ export type FromDaemon =
    * rollout of that project on this machine, which fails nothing of the parent's), or an assignment it could not carry out.
    */
   | { type: 'project_rollout'; project: string; ok: boolean; why?: string }
+  /** w11573: a project_unassign waits: what of the project still runs on this machine (session ids and sandboxes, never what they work on). An older portal ignores it. */
+  | { type: 'project_leaving'; project: string; since?: string; running: { id: string; sandbox?: string; what: string }[] }
   /** w11545: a project_unassign is carried out: nothing of the project runs here, and its credential can go. */
   | { type: 'project_unassigned'; project: string }
   /** w8913 S5a: whether it kept a remote cell's secret (`cell_secret`): the file it wrote, or why not. */
@@ -764,6 +780,8 @@ export type FromDaemon =
   /** The session's current record (the daemon's AgentSession changed it). */
   | { type: 'session'; info: SessionInfo; live: boolean }
   | { type: 'event'; sessionId: string; event: TranscriptEvent }
+  /** w11647: it has sent `n` transcript lines (`event`, `amend`); answered by `marked` once they are on the portal's disk (machine/delivery.ts). */
+  | { type: 'mark'; n: number }
   | { type: 'amend'; sessionId: string; seq: number; patch: Partial<TranscriptEvent> }
   | { type: 'delta'; sessionId: string; text: string }
   /**
@@ -831,6 +849,8 @@ export type FromDaemon =
   | { type: 'remove_gone_result'; id: string; ok: boolean; output: string; error?: string }
   /** The answer to a `disk_usage_now` (w8091): the last breakdown kept, and the scan running now. */
   | { type: 'disk_usage_result'; id: string; ok: boolean; answer?: DiskUsageAnswerWire; error?: string }
+  /** The answer to a `computer_files_now` (w11680). */
+  | { type: 'computer_files_result'; id: string; ok: boolean; answer?: ComputerFilesAnswer; error?: string }
   /** w10137: the answer to a `claude_smoke` health check. An older portal drops it. */
   | { type: 'claude_smoke_result'; id: string; ok: boolean; cliVersion?: string; sdkVersion?: string; modelId?: string; error?: string; durationMs?: number }
   /** A timed run's progress, its end (the table, the legs, the logs' size and hash) and the logs' attachment (w1946). */

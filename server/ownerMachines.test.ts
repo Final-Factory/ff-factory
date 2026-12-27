@@ -167,7 +167,7 @@ test('w11546: a real hub: the admin, an owner, another project\'s owner and a me
   await auth.setUser('pat', PW, { displayName: 'Pat' }, { portal: true, projects: { 'final-factory': 'owner' } });
   auth.setGrants('ada', { admin: true });
   const store = new Store(data);
-  for (const id of ['pc', 'mac', 'shared', 'away']) store.putMachine({ id, host: `${id}.tail`, purpose: 'private purpose', status: 'ready', online: false, agentLimit: 6, repoPath: '/r', home: '/h', portalUrl: 'http://x', sessionIds: [], createdAt: '' } as unknown as Machine);
+  for (const id of ['pc', 'mac', 'shared', 'away']) store.putMachine({ id, host: `${id}.tail`, purpose: 'private purpose', status: 'ready', online: false, agentLimit: 6, repoPath: '/r', home: '/h', portalUrl: 'http://x', sessionIds: [], createdAt: '', ...(id === 'pc' ? { sandboxes: [{ id: 'agent7', kind: 'light', leftBy: 'final-factory' }, { id: 'agent8', kind: 'light', leftBy: 'final-factory' }, { id: 'agent9', kind: 'light' }] } : {}) } as unknown as Machine);
   store.flush();
   // A dry run links no daemon, so a preload stands in for the links: every computer but `away` is online with child daemons,
   // and what the hub sends one is a line of its output.
@@ -178,6 +178,8 @@ test('w11546: a real hub: the admin, an owner, another project\'s owner and a me
   const hello = path.join(base, 'hello');
   // "<computer> <project>": that computer says nothing of the project runs there any more (project_unassigned).
   const gone = path.join(base, 'gone');
+  // w11573: while it exists, `pc` can end a leaving project's workers, says what still runs there, and has a folder one left.
+  const forceable = path.join(base, 'forceable');
   const preload = path.join(base, 'links.mjs');
   fs.writeFileSync(
     preload,
@@ -186,12 +188,16 @@ import { MachineManager as M } from ${JSON.stringify(pathToFileURL(path.join(imp
 const named = (f) => existsSync(f) ? readFileSync(f, 'utf8') : '';
 setInterval(() => { const id = named(process.env.TEST_HELLO); if (!id || !globalThis.mm) return; rmSync(process.env.TEST_HELLO); globalThis.mm.onChildDaemonsHello(id); globalThis.mm.onFullProfileHello(id); }, 20).unref();
 setInterval(() => { const said = named(process.env.TEST_GONE); if (!said || !globalThis.mm) return; rmSync(process.env.TEST_GONE); globalThis.mm.onUnassigned(...said.split(' ')); console.log('TEST-GONE ' + said); }, 20).unref();
+const can = () => existsSync(process.env.TEST_FORCEABLE);
+M.prototype.projectForce = function (id) { return can() && id === 'pc' && this.isOnline(id); };
+M.prototype.projectLeaving = function (id, project) { return can() && id === 'pc' && project === 'final-factory' ? { running: [{ id: 'abcd1234', sandbox: 'alpha' }] } : undefined; };
+M.prototype.deleteLightFolder = async function (id, folder, ...rest) { console.log('TEST-FREE ' + JSON.stringify([id, folder, ...rest])); if (folder === 'agent8') throw new Error('it holds unsaved work'); return 'deleted'; };
 M.prototype.isOnline = function (id) { globalThis.mm = this; if (id === 'away' || id === named(process.env.TEST_OFFLINE)) return false; const safe = existsSync(process.env.TEST_FULL_SAFE); this.hellos.set(id, { protocol: 9, childDaemons: true, ...(safe ? { fullProfileChild: true, fullProfileShared: true } : {}) }); return this.store.machines.has(id); };
 M.prototype.post = function (id, msg, must = true) { if (id === named(process.env.TEST_OFFLINE)) { if (must) throw new Error('machine ' + id + ' is offline'); return; } console.log('TEST-POST ' + JSON.stringify({ machine: id, msg })); };
 `,
   );
 
-  const env: NodeJS.ProcessEnv = { ...process.env, FFSB_DRY_RUN: '1', TEST_FULL_SAFE: fullSafe, TEST_OFFLINE: offline, TEST_HELLO: hello, TEST_GONE: gone, FFSB_CONFIG: path.join(base, 'config.json'), HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
+  const env: NodeJS.ProcessEnv = { ...process.env, FFSB_DRY_RUN: '1', TEST_FULL_SAFE: fullSafe, TEST_OFFLINE: offline, TEST_HELLO: hello, TEST_GONE: gone, TEST_FORCEABLE: forceable, FFSB_CONFIG: path.join(base, 'config.json'), HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
   for (const k of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'DISCORD_TOKEN']) delete env[k];
   const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, path.join(import.meta.dirname, 'index.ts')], { cwd: path.join(import.meta.dirname, '..'), env, stdio: ['ignore', 'pipe', 'pipe'] });
   const exited = new Promise<void>((r) => child.once('exit', () => r()));
@@ -353,6 +359,30 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
   assert.equal(leaving.json.leaving, true);
   assert.deepEqual(machinesOf('final-factory').pc, { ...full, leaving: true });
   assert.equal(revokes(), revoked, 'its workers keep their credential');
+  // w11573: who it waits for is on both pages, and only the admin ends them, on a computer whose daemon can.
+  const view = async () => (await ask('ada', 'GET', '/api/admin/people')).json.leaving;
+  const listed = async () => ((await ask('pat', 'GET', '/api/admin/projects/final-factory/machines')).json.machines as { id: string; running?: unknown }[]).find((m) => m.id === 'pc')!.running;
+  const forced = () => log.split('"type":"project_unassign","project":"final-factory","force":true').length - 1;
+  const FORCE = `${M('pc', 'final-factory')}?force=1`;
+  assert.deepEqual(await view(), { 'final-factory': { pc: {} } });
+  const cannot = await ask('ada', 'DELETE', FORCE);
+  assert.equal(cannot.status, 409, cannot.text);
+  assert.match(cannot.json.error, /update it first/);
+  fs.writeFileSync(forceable, '');
+  const running = [{ id: 'abcd1234', sandbox: 'alpha' }];
+  assert.deepEqual(await view(), { 'final-factory': { pc: { running, force: true } } });
+  assert.deepEqual(await listed(), running);
+  for (const who of ['pat', 'sam', 'max']) assert.equal((await ask(who, 'DELETE', FORCE)).status, 403, who);
+  assert.equal((await ask('ada', 'DELETE', `${M('shared')}?force=1`)).status, 400, 'a share with no sandboxes of its own');
+  fs.writeFileSync(offline, 'pc');
+  assert.match((await ask('ada', 'DELETE', FORCE)).json.error, /offline/);
+  fs.rmSync(offline);
+  assert.equal(forced(), 0, 'nothing refused reached the computer');
+  const now = await ask('ada', 'DELETE', FORCE);
+  assert.equal(now.json.leaving, true, now.text);
+  assert.equal(forced(), 1);
+  assert.equal(revokes(), revoked, 'the credential goes once the computer says the project is gone');
+  fs.rmSync(forceable);
   // Its answer is sent once and lost with the link: the computer is asked again at its next hello.
   const asks = () => log.split('"type":"project_unassign","project":"final-factory"').length;
   const asked = asks();
@@ -377,6 +407,15 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
   assert.deepEqual(machinesOf('final-factory'), {});
   assert.equal(revokes(), revoked + 2);
   fs.rmSync(offline);
+  // w11573: a folder a disconnected project left is freed by the admin alone, through the daemon's own checks, never by force.
+  const LEFT = (f: string) => `/api/machines/pc/left-folders/${f}`;
+  for (const who of ['sam', 'max', 'pat']) assert.equal((await ask(who, 'DELETE', LEFT('agent7'))).status, 403, who);
+  assert.equal((await ask('ada', 'DELETE', LEFT('nosuch'))).status, 404);
+  assert.match((await ask('ada', 'DELETE', LEFT('agent9'))).json.error, /was not left by/);
+  assert.equal((await ask('ada', 'DELETE', LEFT('agent7'))).json.note, 'deleted');
+  const holds = await ask('ada', 'DELETE', LEFT('agent8'));
+  assert.deepEqual([holds.status, holds.json.error], [409, 'it holds unsaved work']);
+  assert.deepEqual([...log.matchAll(/^TEST-FREE (.*)$/gm)].map((m) => JSON.parse(m[1]) as unknown), [['pc', 'agent7'], ['pc', 'agent8']]);
   // The admin is not held to the owners' limits.
   assert.equal((await ask('ada', 'PUT', M('shared'), { cap: 6, reserve: 6 })).status, 200);
 
@@ -488,6 +527,10 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
   const disk = onDisk();
   disk.projects.find((p) => p.id === 'final-factory')!.machines = { pc: { ...full, pendingAssign: true } };
   fs.writeFileSync(file, JSON.stringify(disk));
+  // The hub looks at a file another process wrote about once a second (fileStamps.ts): the computer says hello once the hub has
+  // read this edit. A hello before that finds nothing queued, and is used up (w11658).
+  const queuedShare = async () => ((await ask('ada', 'GET', '/api/admin/projects/final-factory/machines')).json.machines as { id: string; share?: { pendingAssign?: boolean } }[]).find((m) => m.id === 'pc')?.share?.pendingAssign;
+  await until('queued share', async () => (await queuedShare()) === true);
   other = undefined;
   hold = async (a) => {
     if (a !== 'issue' || other) return;

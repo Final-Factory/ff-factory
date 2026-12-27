@@ -84,6 +84,11 @@ export function gitReadOnly(sub: string | undefined, args: string[]): boolean {
       return has(args, '-n', '--dry-run');
     case 'apply':
       return !has(args, '--apply', '--index', '--cached', '-3', '--3way') && has(args, '--check', '--stat', '--numstat', '--summary');
+    case 'format-patch':
+      // w11653: `--stdout <range>` and nothing else: another option (`-o`, `--no-stdout`, one that takes the next word) can write files.
+      // The range is plain characters, so no shell expands it into more words (`{a,--no-stdout}`, `$X`, PowerShell's `@x`). The
+      // words after it may only send its output to a file.
+      return args[0] === '--stdout' && args.length > 1 && /^\w[\w./~^@+-]*$/.test(args[1]) && /^(?: \d?>>? ?[^\s>-]\S*)*$/.test(args.slice(2).map((a) => ` ${a}`).join(''));
     case 'archive':
       return !has(args, '-o', '--output');
     default:
@@ -120,7 +125,42 @@ function gitTarget(w: string[], at: number, dir: string | undefined, known: bool
   return { dirs: [tree ? tree.at : gitDir, repo ? repo.at : undefined], sub: w[i]?.toLowerCase(), args: w.slice(i + 1) };
 }
 
+/**
+ * w11653: whether a rescue branch is this session's, as FF Factory names them (`rescue/ffu-slot/slot2-<session>-<sha>`): the
+ * first 8-digit hex part of its name is the session's id, so another session's branch never counts by what follows.
+ */
+export function ownRescueBranch(branch: string, session: string | undefined): boolean {
+  return !!session && /^[0-9a-f]{8}$/.test(session) && /^rescue\/[\w./-]+$/.test(branch) && !branch.includes('..') && branch.split(/[/-]/).find((p) => /^[0-9a-f]{8}$/.test(p)) === session;
+}
+
+/**
+ * w11653: a folder written out in full, the same folder to this guard and to the shell: no blank, no `..` (a shell and git
+ * read it differently past a link), and on Windows a drive (`/tmp` and `/f/x` are other folders in PowerShell or Git Bash).
+ */
+export const fullPath = (platform: NodeJS.Platform = process.platform): string => {
+  const p = String.raw`${platform === 'win32' ? '[A-Za-z]:/' : '(?:[A-Za-z]:)?/'}(?!\S*\.\.)[\w./+@-]+`;
+  return `(?:${p}|"${p}"|'${p}')`;
+};
+
+/**
+ * w11653: `[cd <slot> &&] git [-C <slot>] push origin <full sha>:refs/heads/rescue/...<own session>...`, the one push a worker may make from
+ * a slot no session holds: it adds a safety copy of a commit and changes neither the checkout nor any other branch. The
+ * slot's pre-push hook holds it to a new branch (machine/ffuSlotHooks/slot-guard.sh), so it is the whole command: nothing
+ * beside it can turn that hook off.
+ */
+export function isRescuePush(command: string, session: string | undefined, platform?: NodeJS.Platform): boolean {
+  const dir = fullPath(platform);
+  const to = new RegExp(String.raw`^\s*(?:cd[ \t]+${dir}[ \t]*&&[ \t]*)?git[ \t]+(?:-C[ \t]+${dir}[ \t]+)?push[ \t]+origin[ \t]+[0-9a-f]{40}:refs/heads/([\w./-]+)\s*$`).exec(command)?.[1];
+  return !!to && ownRescueBranch(to, session);
+}
+
+/** w11653: the forms that work, for a worker whose slot was released while it still needed a commit in it. */
+const releasedSlotNote = (session: string) =>
+  ` Work of yours still in it: go back with \`eval "$(ffu-slot take --branch <your branch>)"\`, or keep one commit from here with \`git -C <slot checkout> push origin <full 40-character sha>:refs/heads/rescue/ffu-slot/<name>-${session}\` (a new branch, this form only, as the whole command, the path in full with forward slashes, on Windows from the drive) or \`git -C <slot checkout> format-patch --stdout <base>..<sha> > "$TMPDIR/work.patch"\` (w11653).`;
+
 export function slotGitRefusalNote(sub: string): string {
+  if (sub === 'format-patch') return ' (w11653: format-patch writes its files into the checkout. To read the commits, `git -C <slot checkout> format-patch --stdout <base>..<sha> > "$TMPDIR/work.patch"` runs from any session.)';
+  if (sub === 'push') return ' (w9993: refused before git runs.)';
   return ` (w9993: refused before git runs: \`git ${sub}\` rewrites the files and the index before the slot's own hook can refuse its HEAD move, so on beast it reverted a holder's work while the hook said "refused". Read-only git there (status, log, diff, show, fetch) still runs.)`;
 }
 
@@ -186,7 +226,10 @@ export function checkFfuSlotGitWrite(cmd: string, cwd: string | undefined, ctx: 
         if (d === undefined || !inside(d, slots)) continue;
         const other = slotWriteRefusal(d, ctx.session, `\`git ${g.sub}\``);
         // the holder on another branch is not refused here: `git switch <its branch>` is how it goes back (w6038's hooks still judge it)
-        if (other && !/\bon branch \S+ in ffu slot\b/.test(other)) return other + slotGitRefusalNote(g.sub ?? '');
+        if (!other || /\bon branch \S+ in ffu slot\b/.test(other)) continue;
+        const released = other.includes('which no session holds');
+        if (released && isRescuePush(cmd, ctx.session)) continue;
+        return other + slotGitRefusalNote(g.sub ?? '') + (released ? releasedSlotNote(ctx.session) : '');
       }
     }
     return undefined;

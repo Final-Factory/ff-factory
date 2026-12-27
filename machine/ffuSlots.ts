@@ -188,6 +188,8 @@ export interface FfuSlot {
   cargoHome?: string;
   /** w8544: the session that last took it, kept after a release or a sweep frees it, so a take knows whether it changed hands. */
   lastHolder?: string;
+  /** w11567: whose worker took it ('hub' or the project). It names the session, so that a take by older code never passes for it. */
+  label?: { session: string; scope: string };
   /** w8726: its cargo target's size as a take's admission last measured it (admit), used again for ADMISSION_SIZE_FRESH_MS. */
   sized?: { gb: number; whole: boolean; at: string; mtime?: number };
   /** w8726: what its last hand-over was judged to need (GB), and when: a warm take adds nothing to others' sums. */
@@ -259,6 +261,8 @@ export interface FfuSlotDeps {
   refusalFreshMs?: number;
   root: string;
   session: string;
+  /** w11567: FF_DAEMON_SCOPE, the daemon that started this session. */
+  scope?: string;
   max: number;
   /** The machine's CARGO_HOME inside the root (w5501, sharedCaches.ts workerCargoHome); `take` exports it. */
   cargoHome?: string;
@@ -1338,7 +1342,9 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   const live = f.live.includes(s.holder) || taken > Date.parse(f.at);
   // w11545: a holder this portal does not know is never judged finished, stopped or idle: it may work for a project's own portal, and a
   // take would reset its checkout. (A take newer than the facts counts as running until they are written again.)
-  if (!(taken > Date.parse(f.at)) && !knowsWorker(f, s.holder)) return { free: false, why: `held by ${s.holder}: ${unknownWorkerWhy(s.holder)}` };
+  // w11573: but one of a project disconnected here has no portal left to end its hold: free once nothing used the slot for the limit, its work saved first.
+  const gone = !!f.retired?.includes(s.holder) && !live;
+  if (!(taken > Date.parse(f.at)) && !knowsWorker(f, s.holder) && !gone) return { free: false, why: `held by ${s.holder}: ${unknownWorkerWhy(s.holder)}` };
   const said = holderState(f, s.holder);
   const state = said === 'finished' && taken > (Date.parse(f.ownersAt ?? f.at) || 0) ? 'unknown' : said;
   const idle = d.now() - slotLastUsed(d, s);
@@ -1371,6 +1377,10 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   // w8597 (second review): on the older rules a process keeps the slot while its holder runs or the slot was used within
   // FFU_SLOT_IDLE_MS; a leftover process naming a gone holder's slot unused for longer keeps it no more
   const keep = () => (live || idle < FFU_SLOT_IDLE_MS ? busy() : undefined);
+  if (gone && !knowsWorker(f, s.holder)) {
+    if (idle < FFU_SLOT_IDLE_MS) return { free: false, why: `held by ${s.holder}, whose project was disconnected from this computer, used ${mins(idle)} ago: free once unused for ${mins(FFU_SLOT_IDLE_MS)}` };
+    return busy() ?? free(`held by ${s.holder}, whose project was disconnected from this computer`);
+  }
   if (state === 'finished') return keep() ?? free(`held by ${s.holder}, which is on no open request`);
   // w10898: it waits on CI with all of it pushed: free now, before anyone asks. Never on a guess: a partial view, an unreadable
   // process list, a build that runs or stands paused, or anything not pushed leaves it to the rules below.
@@ -3425,6 +3435,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
     }
     pick.lastHolder = d.session;
     pick.holder = d.session;
+    if (d.scope) pick.label = { session: d.session, scope: d.scope };
+    else delete pick.label;
     delete pick.freedFrom;
     delete pick.freedAt;
     delete pick.freedContended;
@@ -4442,6 +4454,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
   return {
     root,
     session: env.FF_SESSION_ID ?? '',
+    ...(env.FF_DAEMON_SCOPE ? { scope: env.FF_DAEMON_SCOPE } : {}),
     cargoHome: workerCargoHome(root, env, '').home, // the home folder only names a seed's source, which take does not need
     max: liveFfuSlotMax(root, env), // w10899: the daemon's file first, so a new count reaches a running agent
     readMax: () => liveFfuSlotMax(root, env),
@@ -4680,8 +4693,10 @@ export const slotOfEnvLines = (out: string) => /^export FFU_SLOT='(slot\d+)'$/m.
  * too), so no orphan writes the shared clone after the lock's dead-pid rule passes the lock on. A caller that hangs up does
  * not kill it (brokeredTake stops asking and gives back what it took).
  */
-export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; argv: string[]; checkoutPin?: CheckoutPinMode; share?: boolean; shareCargo?: boolean; script?: string; timeoutMs?: number; runLimitMs?: number; killTree?: (pid: number) => Promise<void> }): Promise<BrokeredAnswer> {
+export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; scope?: string; argv: string[]; checkoutPin?: CheckoutPinMode; share?: boolean; shareCargo?: boolean; script?: string; timeoutMs?: number; runLimitMs?: number; killTree?: (pid: number) => Promise<void> }): Promise<BrokeredAnswer> {
   const env: NodeJS.ProcessEnv = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: o.session, [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn', [FFU_SLOT_LEASE_VAR]: 'run' };
+  if (o.scope) env.FF_DAEMON_SCOPE = o.scope;
+  else delete env.FF_DAEMON_SCOPE;
   // Review w7796 2: the run's own limit (armRunWatchdog), a minute past the daemon's, for when the daemon is gone.
   delete env[FFU_RUN_LIMIT_VAR];
   const runLimit = o.runLimitMs ?? (o.timeoutMs ? o.timeoutMs + FFU_RUN_LIMIT_MARGIN_MS : 0);
@@ -4964,6 +4979,8 @@ export const ffuSlotOwnedPaths = (root: string): string[] => FFU_SLOT_RPC_OWNED.
 
 export interface FfuSlotRpcDeps {
   root: string;
+  /** w11567: the daemon's own scope, for the label of a slot its worker takes. */
+  scope?: string;
   /** daemon.json ffuSlotLease is "on" now (read per call, so a flip needs no restart). */
   leaseOn: () => boolean;
   /** w8814: daemon.json ffuCacheShare is "on" now (read per call): the run records the shared cargo home, and a released slot's target is deleted. */
@@ -5017,7 +5034,7 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
     const share = o.shareOn?.() === true;
     const shareCargo = !share && o.shareCargoOn?.() === true;
     const once = async (args: string[]) => {
-      const r = await o.sharedWrite(() => run({ root: o.root, factsFile: o.factsFile(), max: liveFfuSlotMax(o.root), session: c.session, argv: args, checkoutPin, timeoutMs: FFU_BROKER_SLACK_MS, ...(share ? { share } : shareCargo ? { shareCargo } : {}) }), owned);
+      const r = await o.sharedWrite(() => run({ root: o.root, factsFile: o.factsFile(), max: liveFfuSlotMax(o.root), session: c.session, ...(o.scope ? { scope: o.scope } : {}), argv: args, checkoutPin, timeoutMs: FFU_BROKER_SLACK_MS, ...(share ? { share } : shareCargo ? { shareCargo } : {}) }), owned);
       const long = r.say.split('\n').find((l) => l.includes(LOCK_LONG_TAG) || l.includes(LOOK_LOCK.tag));
       if (long) o.log(`ffu slots: ${args.join(' ')} for ${c.session}: ${long.replace(/^ffu-slot: /, '')} (w10397)`);
       for (const l of r.say.split('\n')) if (l.includes(CHECKOUT_LOOK_TAG) && !l.includes('is yours already')) o.log(`ffu slots: take for ${c.session}: ${l.replace(/^ffu-slot: /, '')}`);
