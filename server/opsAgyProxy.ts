@@ -19,7 +19,10 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+
+const gunzip = promisify(zlib.gunzip) as (raw: Buffer, o: zlib.ZlibOptions) => Promise<Buffer>;
 
 // ---------------------------------------------------------------- a certificate for this run (DER, X.509 v3, P-256)
 
@@ -74,6 +77,7 @@ function certificate(o: { subject: string; issuer: string; publicKey: crypto.Key
 
 /** A certificate authority of this run and a server certificate for the hosts; both keys stay in this process. */
 export function runCertificates(hosts: readonly string[], days = 2): { ca: string; cert: string; key: string } {
+  // sync-ok: two P-256 keys in memory, well under a millisecond each, once per run
   const pair = () => crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const root = pair();
   const leaf = pair();
@@ -290,10 +294,10 @@ export async function startOpsAgyProxy(bundle: string, deps: OpsAgyProxyDeps = {
       return void req.pipe(send(host, req, headers, answer, res));
     }
     readAll(req, MODEL_BODY_MAX)
-      .then((raw) => {
+      .then(async (raw) => {
         const enc = String(req.headers['content-encoding'] ?? 'identity').toLowerCase();
         if (enc !== 'gzip' && enc !== 'identity') throw new Error('an encoding it does not read');
-        const body = trimTools(enc === 'gzip' ? zlib.gunzipSync(raw, { maxOutputLength: MODEL_BODY_MAX }) : raw);
+        const body = trimTools(enc === 'gzip' ? await gunzip(raw, { maxOutputLength: MODEL_BODY_MAX }) : raw);
         delete headers['content-encoding'];
         headers['content-length'] = body.length;
         send(host, req, headers, answer, res).end(body);
