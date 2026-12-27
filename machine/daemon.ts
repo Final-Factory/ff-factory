@@ -52,6 +52,7 @@ import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
 import { guardFiles, readFenced, readPlain, readsPlain } from '../server/fenceGuard.ts';
 import { gitExecFile, type GitLaunch, type GitRefusal, gitSpawnSync, setGitLauncher, setOwnGitEnv, workersReach } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
+import { gitDays } from '../server/gitRetention.ts';
 import { abandonedGitFilesMode, abandonedGitMode, daemonJsonEnv, gitMark, markDaemonGit, strayAbandonedGitKeys } from '../server/gitTree.ts';
 import { cmdlinePartialViewAsync } from './procView.ts';
 import { lightClones } from './gitLeftFiles.ts';
@@ -13835,8 +13836,8 @@ function runDaemon(cfg: DaemonConfig): void {
   // w11147: the git helpers a timeout or a restart leaves behind: FF_ABANDONED_GIT=off|log|end, and their files: FF_ABANDONED_GIT_FILES=log|delete (server/gitTree.ts).
   markDaemonGit(gitMark(cfg));
   const notLooked = abandonedGitNotLooked(cfg);
-  log(`abandoned git: ${notLooked ? `not looked for: ${notLooked}` : `${abandonedGitMode()}${abandonedGitMode() === 'end' && process.env.FF_ABANDONED_GIT !== 'end' ? ` (a daemon's first ${FIRST_DAY_LOOKS} looks, restarts included, only log)` : ''}, files ${abandonedGitFilesMode()}`} (w11147)`);
-  for (const k of strayAbandonedGitKeys(process.env)) log(`abandoned git: ${k} is no setting and changes nothing; FF_ABANDONED_GIT and FF_ABANDONED_GIT_FILES are (w11147)`);
+  log(`abandoned git: ${notLooked ? `not looked for: ${notLooked}` : `${abandonedGitMode()}${abandonedGitMode() === 'end' && process.env.FF_ABANDONED_GIT !== 'end' ? ` (a daemon's first ${FIRST_DAY_LOOKS} looks, restarts included, only log)` : ''}, files ${abandonedGitFilesMode()}, none before it is ${gitDays()} days old`} (w11147)`);
+  for (const k of strayAbandonedGitKeys(process.env)) log(`abandoned git: ${k} is no setting and changes nothing; FF_ABANDONED_GIT, FF_ABANDONED_GIT_FILES and FF_ABANDONED_GIT_DAYS are (w11147)`);
   // A worker root (w513): agents and the scripts they run find the player slots (and the nightly history) in it.
   // w5501: a CARGO_HOME outside the root (the person's ~/.cargo on C:, where a Low worker's `cargo fetch` was refused) moves
   // to <root>/cache/cargo, seeded in the background from the old one, which is only read; one inside the root stays.

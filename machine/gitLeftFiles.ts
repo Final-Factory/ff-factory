@@ -13,7 +13,8 @@
  * - it lies in the clone itself: `.git`, `objects` and `pack` are real folders, no link and no worktree's, and no folder above is a link.
  * A complete pack is never one.
  *
- * Of these only the temporary pack files are ever deleted (removeLeft). git writes a pack under such a name and renames it when it is whole,
+ * Of these only the temporary pack files are ever deleted (removeLeft), and none before it is 7 days old, counted from when it was made
+ * (w11739, server/gitRetention.ts); one whose making cannot be told stays. git writes a pack under such a name and renames it when it is whole,
  * so one under that name is in no use once its git is gone. A download's is still on its remote, and a repack's in the packs it read; but
  * `git add` of a file over core.bigFileThreshold and `git fast-import` write there too, and that may be the only copy of what they were
  * given: isDownload keeps those. The rest is only logged.
@@ -21,7 +22,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isLink } from '../server/fsLink.ts';
+import { madeAt, tooNew } from '../server/gitRetention.ts';
 
+/** How long nothing touched it. For a delete it must also be old enough: tooNew. */
 export const STALE_MS = 24 * 60 * 60_000;
 /** `tmp_`: git's own prune clears an old one too, in a clone this does not look through. */
 export const FETCH_DIR = 'tmp_ff-fetch-';
@@ -35,6 +38,8 @@ export interface LeftFile {
   bytes: number;
   /** When it was last touched. */
   at: number;
+  /** When it was made; undefined: not known. Only of files. */
+  made?: number;
   /** Where its folder really is, links followed. */
   real: string;
 }
@@ -96,7 +101,7 @@ export async function leftFiles(clone: string, o: { now: number; host: string; a
         const m = s.size < 400 ? /^fetch-pack (\d+) on (\S+)\s*$/.exec(await readFile(p, 'utf8').catch(() => '')) : null;
         if (!m || m[2]!.toLowerCase() !== o.host.toLowerCase() || o.alive(Number(m[1])) || !names.includes(n.replace(/keep$/, 'idx'))) continue;
       }
-      stale({ path: p, bytes: s.size, at: touched(s), real: path.join(real, 'pack') });
+      stale({ path: p, bytes: s.size, at: touched(s), made: madeAt(s), real: path.join(real, 'pack') });
     }
   }
   for (const n of await readdir(objects)) {
@@ -149,6 +154,8 @@ export const NO_DOWNLOAD = 'kept: not shown to be a download, so it may be the o
 export interface RemoveOptions extends Omit<Parameters<typeof leftFiles>[1], 'alive'> {
   /** The worker install folder: nothing outside it is deleted. */
   root: string;
+  /** Days since it was made; default: the setting's. Fewer than the minimum count as the minimum. */
+  days?: number;
   /** Asked anew right before each delete: why nothing may go now (a git runs, or the clone's worker is not known), or undefined. */
   hold(): Promise<string | undefined>;
 }
@@ -171,6 +178,11 @@ export async function removeLeft(clone: string, files: LeftFile[], o: RemoveOpti
       out.set(f.path, 'kept: not inside the worker install folder');
       continue;
     }
+    const young = tooNew(f.made, o.now, o.days);
+    if (young) {
+      out.set(f.path, young);
+      continue;
+    }
     if (!(await isDownload(f.path).catch(() => false))) {
       out.set(f.path, NO_DOWNLOAD);
       continue;
@@ -182,7 +194,7 @@ export async function removeLeft(clone: string, files: LeftFile[], o: RemoveOpti
     }
     // Read again after that check, and the last thing before the delete: the same file, and no folder above it a link since.
     const s = (await leftFiles(clone, { now: o.now, host: o.host, alive: () => true }).catch(() => [])).find((x) => x.path === f.path);
-    if (!s || s.at !== f.at || s.bytes !== f.bytes || s.real !== f.real) {
+    if (!s || s.at !== f.at || s.made !== f.made || s.bytes !== f.bytes || s.real !== f.real) {
       out.set(f.path, 'kept: it changed');
       continue;
     }

@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { tmpDir } from './testTmp.ts';
-import { deletable, lightClones, FETCH_DIR, isDownload, leftFiles, STALE_MS, removeLeft } from '../machine/gitLeftFiles.ts';
+import { deletable, lightClones, FETCH_DIR, isDownload, leftFiles, removeLeft } from '../machine/gitLeftFiles.ts';
 import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, FILES_AGAIN_MS, FILES_EVERY_MS, FIRST_SUMMARY_MS, isGit, lookCount, type LookCount, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
 import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
 import { childConfig, fullChildConfig } from '../machine/childDaemons.ts';
@@ -16,6 +16,7 @@ import { cmdlinePartialViewAsync } from '../machine/procView.ts';
 import { realDeps, type Proc } from '../machine/unity.ts';
 import { inspectProcs, type ProcFacts } from '../machine/unityReaper.ts';
 import { abandonedGitFilesMode, abandonedGitMode, DAEMON_GIT_ENV, daemonJsonEnv, gitMark, markDaemonGit, strayAbandonedGitKeys, type AbandonedGitMode } from './gitTree.ts';
+import { MIN_GIT_DAYS } from './gitRetention.ts';
 import { isWindows, run, sleep } from './proc.ts';
 
 const ROOT = 'F:\\ffw';
@@ -390,7 +391,7 @@ function cutOff(t: TestContext) {
   fs.mkdirSync(path.join(own, 'pack'), { recursive: true });
   fs.writeFileSync(path.join(own, 'pack', 'tmp_pack_ZGZpWL'), 'x');
   const LEFT_FILES = [`pack-${SHA}.keep`, `${FETCH_DIR}abc123`, 'tmp_pack_8goBLI'];
-  const o = { now: Date.now() + STALE_MS + 60_000, host: os.hostname(), alive: (_: number) => false };
+  const o = { now: Date.now() + MIN_GIT_DAYS * 86_400_000 + 60_000, host: os.hostname(), alive: (_: number) => false };
   const found = async (more: Partial<typeof o> = {}) => (await leftFiles(clone, { ...o, ...more })).map((f) => path.basename(f.path)).sort();
   return { root, clone, pack, write, own, o, found, LEFT_FILES };
 }

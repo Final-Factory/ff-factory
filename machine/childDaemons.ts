@@ -261,7 +261,7 @@ const PATH_KEY = /^path$/i;
 /** The computer's own GitHub login as gh reads it from the environment: never a project's (w11548). */
 const GITHUB_TOKEN_VAR = /^(GH|GITHUB)(_ENTERPRISE)?_TOKEN$/i;
 /** The computer's own switches, which its project daemons follow too: `off` in the parent's daemon.json must hold for all (w11147). */
-const MACHINE_SWITCH = /^FF_ABANDONED_GIT(_FILES)?$/i;
+const MACHINE_SWITCH = /^FF_ABANDONED_GIT(_FILES|_DAYS)?$/i;
 const SHARED_ROOT_STRIP = /^(FF_APP_DIR|FF_DAEMON_RPC|FF_DAEMON_TOKEN|FF_SESSION_ID|FF_TEST_OWNER|FF_SANDBOX_ID|FF_CLEANUP_FACTS|FF_DAEMON_SCOPE|TMP|TEMP|TMPDIR)$/i;
 
 /**
