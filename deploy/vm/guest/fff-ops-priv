@@ -555,12 +555,20 @@ case "${1:-help}" in
         exec "$FFFCTL" migrate-h4 "$2" --by "$4"
         ;;
       free-originals)
-        # w11564: counts the main portal's originals of those copies; --apply deletes them, only after that person said so.
+        # w11564, w11651: lists the files both portals have; --apply deletes the main portal's of one plan, only after
+        # lothsahn's written go on w11651, so no other name is taken here.
         if [ $# -eq 2 ]; then exec "$FFFCTL" migrate-h4 free-originals; fi
-        [[ $# -eq 5 && $3 == --apply && $4 == --by && ( $5 == ben || $5 == lothsahn ) ]] || refuse "migrate-h4 free-originals [--apply --by ben|lothsahn]"
-        exec "$FFFCTL" migrate-h4 free-originals --apply --by "$5"
+        [[ ( $# -eq 7 || $# -eq 9 ) && $3 == --apply && $4 == --plan && $5 =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ && $6 == --by && $7 == lothsahn ]] || refuse "migrate-h4 free-originals [--apply --plan ID --by lothsahn [--batches N]]"
+        [[ $# -eq 7 || ( $8 == --batches && $9 =~ ^[1-9][0-9]{0,3}$ ) ]] || refuse "migrate-h4 free-originals [--apply --plan ID --by lothsahn [--batches N]]"
+        # Only the plan lothsahn's orchestrator named in its own message for the job that is open: the portal writes that before
+        # every command of the worker (OpsWorker.readOnlyGate). A diagnosis job, a timer's and a machine's name none, and
+        # however the command was wrapped, it is read here. No such word, no deletion.
+        jq -se --arg id "$5" 'length == 1 and .[0].readOnly == false and (.[0].freePlans | type == "array" and index($id) != null)' "$DATA/ops-readonly.json" >/dev/null 2>&1 ||
+          refuse "lothsahn's orchestrator has not asked this job for it: its message must say free-originals --apply --plan $5 (never in a read-only diagnosis job or a timer's)"
+        shift
+        exec "$FFFCTL" migrate-h4 "$@"
         ;;
-      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn | check-files [--missing] | copy-files --by ben|lothsahn | undo-copy-files --by ben|lothsahn | free-originals [--apply --by ben|lothsahn] | check-chats [--missing] | restore-chats --by ben|lothsahn | undo-restore-chats --by ben|lothsahn" ;;
+      *) refuse "migrate-h4 dry-run | status | help | rehearse-rollback | apply [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] --by ben | rollback --by ben | check-reports | restore-reports --by ben|lothsahn | check-files [--missing] | copy-files --by ben|lothsahn | undo-copy-files --by ben|lothsahn | free-originals [--apply --plan ID --by lothsahn [--batches N]] | check-chats [--missing] | restore-chats --by ben|lothsahn | undo-restore-chats --by ben|lothsahn" ;;
     esac
     ;;
   scrub-secrets) [ "${2:-}" = --dry-run ] && [ $# -eq 2 ] || refuse "scrub-secrets --dry-run (counts only); the scrub itself is a person's"; exec "$FFFCTL" scrub-secrets --dry-run ;;

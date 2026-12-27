@@ -19,10 +19,11 @@ import { Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import type { SessionSpend } from '../shared/spend.ts';
-import { dataGuardSettings, listTranscripts } from './dataGuard.ts';
+import { listTranscripts } from './dataGuard.ts';
 import { sessionSides } from './h4CopyFiles.ts';
 import { planH4Files } from './h4Files.ts';
 import { H4JoinRefusal, readMarker } from './h4Join.ts';
+import { guardDeletes } from './h4KeepSettings.ts';
 import { KEEP_FREE_BYTES, copyFile, ownerOf, splitTime } from './h4Reports.ts';
 
 /** In the cell's data once chats were restored: which, with the hash of what each says, so that it can be undone. */
@@ -132,16 +133,6 @@ export function guardRecord(dataDir: string): { id: string; at: string }[] {
     }
   }
   return out;
-}
-
-/**
- * Whether the cell's guard may delete chats: read from its config.json, and only as this release's guard reads it, so a
- * setting the guard does not know counts for nothing. A move's pause (w11603) is not enough: it ends by itself, and the
- * guard would then delete the same chats again.
- */
-export function guardDeletes(cellRoot: string, settings: (c: object) => object = dataGuardSettings): boolean {
-  const cfg = readJson<object>(path.join(cellRoot, 'config', 'config.json')) ?? {};
-  return (settings(cfg) as { deleteChats?: boolean }).deleteChats !== false;
 }
 
 export interface ChatsOptions {

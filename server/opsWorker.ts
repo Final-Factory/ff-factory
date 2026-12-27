@@ -227,7 +227,7 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
     allowed: ['dry-run', 'rehearse-rollback', 'check-reports', 'check-files', 'free-originals', 'check-chats', 'status', 'help'],
     changes: ['apply', 'rollback', 'restore-reports', 'copy-files', 'undo-copy-files', 'free-originals --apply', 'restore-chats', 'undo-restore-chats'],
     ops: ['apply', 'rollback', 'restore-reports', 'copy-files', 'undo-copy-files', 'free-originals --apply', 'restore-chats', 'undo-restore-chats'],
-    grant: 'dry-run takes [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N] and changes nothing (w9964); rehearse-rollback tries the join of a rollback on copies and changes nothing (w11547); check-reports counts the main portal\'s reports the split left in the cell and changes nothing, restore-reports --by ben|lothsahn copies them back beside the running portals, only after that person said so (w11551); check-files [--missing] counts the chat pictures and attachments Final Factory\'s chats, requests and reports name, by which portal has them, and changes nothing, copy-files --by ben|lothsahn copies them to its portal and undo-copy-files --by ben|lothsahn takes the copies back, both beside the running portals and only after that person said so (w11564); free-originals counts the main portal\'s originals of those copies and changes nothing, free-originals --apply --by ben|lothsahn DELETES them for good, only after that person said yes to that deletion (w11564); check-chats [--missing] counts the chats (and the pictures neither portal has any more) Final Factory\'s portal deleted since the split, by whether the split\'s off-VM backup has them, and changes nothing, restore-chats --by ben|lothsahn adds them back from it and undo-restore-chats --by ben|lothsahn takes them away again, both only after that person said so (w11564); apply [--port N, else the first free one] [--agy-owner hub|final-factory] [--computers LIST|none: what happens to every computer the project had, by the person\'s word, e.g. beast=12/6,lothlaptop=out (w11545)] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
+    grant: 'dry-run takes [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N] and changes nothing (w9964); rehearse-rollback tries the join of a rollback on copies and changes nothing (w11547); check-reports counts the main portal\'s reports the split left in the cell and changes nothing, restore-reports --by ben|lothsahn copies them back beside the running portals, only after that person said so (w11551); check-files [--missing] counts the chat pictures and attachments Final Factory\'s chats, requests and reports name, by which portal has them, and changes nothing, copy-files --by ben|lothsahn copies them to its portal and undo-copy-files --by ben|lothsahn takes the copies back, both beside the running portals and only after that person said so (w11564); free-originals lists the pictures, attachments and report media both portals have in a plan with an id and deletes nothing, free-originals --apply --plan ID --by lothsahn [--batches N] DELETES the main portal\'s files of that plan for good, one batch of 1 GB unless told more, and stops at the first that is not as planned, only after the written go for that plan on w11651, never on your own or another worker\'s word (w11564, w11651); check-chats [--missing] counts the chats (and the pictures neither portal has any more) Final Factory\'s portal deleted since the split, by whether the split\'s off-VM backup has them, and changes nothing, restore-chats --by ben|lothsahn adds them back from it and undo-restore-chats --by ben|lothsahn takes them away again, both only after that person said so (w11564); apply [--port N, else the first free one] [--agy-owner hub|final-factory] [--computers LIST|none: what happens to every computer the project had, by the person\'s word, e.g. beast=12/6,lothlaptop=out (w11545)] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
   },
   watchdog: { allowed: [], changes: ['run', 'pause', 'resume', 'reset'] },
   update: { allowed: [], changes: [''], grant: "only with the deploy grant of a person's own turn (ops_worker deploy)" },
@@ -533,7 +533,7 @@ export function vmChangeProblem(cmd: string): string | undefined {
     if (i < 0) continue;
     const [sub = 'status', form = ''] = words.slice(i + 1);
     const forms = path.posix.basename(words[i]) === 'fffctl' ? FFFCTL_FORMS[sub] : undefined;
-    const changes = path.posix.basename(words[i]) === 'fffctl' ? (forms ? !forms.allowed.length || forms.changes.includes(form) : !/^(-h|--help)$/.test(sub)) : sub === '--pin';
+    const changes = path.posix.basename(words[i]) === 'fffctl' ? (forms ? !forms.allowed.length || forms.changes.some((c) => c.split(' ').every((w, n) => (n ? words.includes(w, i + 3) : w === form))) : !/^(-h|--help)$/.test(sub)) : sub === '--pin';
     if (changes) return `this is a read-only diagnosis job, and ${words.slice(i, i + 3).join(' ')} changes something: report what is needed; it waits for a job the person asks for`;
   }
   return undefined;
@@ -961,6 +961,11 @@ interface OpsJob {
   workIds?: string[];
   /** w7289: a read-only diagnosis job (ops_worker send diagnose): it reads and changes nothing, enforced by readOnlyGate (w11622). */
   readOnly?: boolean;
+  /**
+   * w11651: the free-originals plans Lothsahn's orchestrator told this job to apply, in a turn of Lothsahn's own. No timer,
+   * machine job or diagnosis job has one, so fff-ops-priv refuses the deletion there.
+   */
+  freePlans?: string[];
   /** w10800: originating orchestrator session id that opened or last followed up on this job. */
   callerSessionId?: string;
 }
@@ -1665,6 +1670,14 @@ export class OpsWorker {
       if (theirTurn && this.job.readOnly) delete this.job.readOnly;
       this.job.callerSessionId = caller.id;
     }
+    if (this.job && theirTurn && !this.job.readOnly && person.userId.toLowerCase() === 'lothsahn') {
+      // A line that says not to names none: a needless refusal costs a message, the other mistake costs the files.
+      const plans = body
+        .split('\n')
+        .filter((line) => !/\b(?:not|never|no)\b|n['\u2019]?t\b/i.test(line.replace(/--\S+/g, '')))
+        .flatMap((line) => [...line.matchAll(/\bfree-originals\s+--apply\s+--plan\s+(\d{8}T\d{6}Z-[a-f0-9]{6})\b/g)].map((m) => m[1]));
+      if (plans.length) this.job.freePlans = [...new Set([...(this.job.freePlans ?? []), ...plans])];
+    }
     // w7289: a read-only job says so on every message, until the person's own follow-up lifts it.
     const header = this.job?.readOnly ? `${opsDiagnoseHeader(person.displayName)}\n\n` : '';
     const fullText = `${header}${body}${ids.length ? opsWorkRule(ids) : ''}`;
@@ -1700,14 +1713,25 @@ export class OpsWorker {
    */
   readOnlyGate(): { readOnly: boolean; problem?: string } {
     const readOnly = !!this.job?.readOnly && (this.d.readOnlyGuard?.() ?? true);
+    const job = this.job;
+    const freePlans = job && !job.readOnly && this.now() - Date.parse(job.at) < OPS_LIMITS.jobMs ? (job.freePlans ?? []) : [];
     const file = path.join(path.dirname(this.d.file), 'ops-readonly.json');
     try {
-      fs.writeFileSync(`${file}.new`, `${JSON.stringify({ readOnly, machines: readOnly ? (this.d.machines?.() ?? []) : [] })}\n`, { mode: 0o600 });
+      fs.writeFileSync(`${file}.new`, `${JSON.stringify({ readOnly, machines: readOnly ? (this.d.machines?.() ?? []) : [], freePlans })}\n`, { mode: 0o600 });
       fs.renameSync(`${file}.new`, file);
       return { readOnly };
     } catch (e) {
+      // What an earlier job was allowed must not stand for this one: with no file, fff-ops-priv refuses the deletion.
+      let stale = readOnly;
+      if (!readOnly) {
+        try {
+          fs.rmSync(file, { force: true });
+        } catch {
+          stale = true;
+        }
+      }
       console.warn(`ops-worker: cannot write ${file}: ${e instanceof Error ? e.message : String(e)}`);
-      return { readOnly, ...(readOnly ? { problem: 'this is a read-only diagnosis job, and the file that tells the ssh wrapper so could not be written: nothing was run' } : {}) };
+      return { readOnly, ...(stale ? { problem: `${readOnly ? 'this is a read-only diagnosis job, and ' : ''}the file that tells the ssh wrapper ${readOnly ? 'so' : 'what this job may do'} could not be written: nothing was run` } : {}) };
     }
   }
 
