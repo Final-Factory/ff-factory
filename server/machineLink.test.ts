@@ -595,10 +595,11 @@ test('w1641: a bundle download that stalls or is cut resumes where it stopped, e
   assert.match(lines[0], /stalled \(no byte in 0 s\) at 100000 of 200000 bytes; attempt 2 of 6 resumes from there/);
 
   // A cut connection says why (the cause undici keeps behind "terminated").
-  const half = Promise.withResolvers<void>();
-  const cut = await bundleServer(t, body, (n) => (n === 1 ? 'cut' : 'serve'), half.promise);
+  let gotHalf = () => {};
+  const half = new Promise<void>((r) => (gotHalf = r));
+  const cut = await bundleServer(t, body, (n) => (n === 1 ? 'cut' : 'serve'), half);
   lines.length = 0;
-  await downloadBundle(cut.url, 'tok', b, path.join(dir, 'b'), fetch, { stallMs: 5000, log: (l) => lines.push(l), counted: (size) => size === body.length / 2 && half.resolve() });
+  await downloadBundle(cut.url, 'tok', b, path.join(dir, 'b'), fetch, { stallMs: 5000, log: (l) => lines.push(l), counted: (size) => size === body.length / 2 && gotHalf() });
   assert.match(lines[0] ?? '', /broke: .+ at 100000 of 200000 bytes/);
 
   // A portal that answers a resume with the whole file: taken from 0, still the bundle it said.
