@@ -1447,7 +1447,8 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   }
 
   // A message to one of its workers waits in the send queue: for a free slot (Queued) or for its machine (Blocked).
-  const held = serving.map((s) => ({ s, why: f.queuedSend?.(s.id) ?? s.queuedSend, on: s.queuedOn })).find((x) => x.why);
+  // w11621: not one marked "do not resume": its kept messages hold nothing up.
+  const held = serving.filter((s) => !s.noResume).map((s) => ({ s, why: f.queuedSend?.(s.id) ?? s.queuedSend, on: s.queuedOn })).find((x) => x.why);
   if (held?.on === 'machine') return { state: 'blocked', why: `a message to ${held.s.id} waits for its machine (${held.why})`, waitsOn: [held.s.machineId ?? 'its machine'] };
   // w1094: a worker resumed after its sandbox went to other work waits for a sandbox on its machine: Queued, named so.
   if (held) {

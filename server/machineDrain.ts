@@ -59,10 +59,23 @@ export function heldOver<A extends { hours?: number; except?: string[]; resumes?
   return { ...a, except: a.except ?? was.except, resumes: a.resumes ?? was.resumes ?? 'all', ...(a.hours || !was.until ? {} : { until: was.until }) };
 }
 
-/** The request ids of an exception list, as a drain keeps them. */
-const exceptIds = (ids: readonly string[] | undefined) => (ids ?? []).map((x) => x.trim().toLowerCase()).filter((x) => /^w\d+$/.test(x));
+/** How many requests and workers a hold's exceptions may name (w11621: a computer's workers let through one by one). */
+export const EXCEPT_MAX = 60;
 
-/** w11585: whether two exception lists let the same requests through, whatever their order. */
+/** Whether an exception names a worker (its session id, w11621) or a request (w123). */
+export const isWorkerId = (x: string) => /^[0-9a-f]{8}(-[0-9a-f-]+)?$/.test(x);
+export const isExceptId = (x: string) => /^w\d{1,6}$/.test(x) || isWorkerId(x);
+
+/** Why an exception list a tool was given is refused: an item that names neither a request nor a worker. */
+export function exceptProblem(ids: readonly string[] | undefined): string | undefined {
+  const bad = (ids ?? []).filter((x) => !isExceptId(x.trim().toLowerCase()));
+  return bad.length ? `except: ${bad.join(', ').slice(0, 120)}: neither a request id (w123) nor a worker id (8 hex characters)` : undefined;
+}
+
+/** The request and worker ids of an exception list, as a drain keeps them. */
+const exceptIds = (ids: readonly string[] | undefined) => [...new Set((ids ?? []).map((x) => x.trim().toLowerCase()).filter(isExceptId))];
+
+/** w11585: whether two exception lists let the same requests and workers through, whatever their order. */
 export function sameExcept(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
   const [x, y] = [new Set(exceptIds(a)), new Set(exceptIds(b))];
   return x.size === y.size && [...x].every((id) => y.has(id));
@@ -91,6 +104,12 @@ export interface HeldWorker {
   works: string[];
   /** Its pending check-in (wake_me), ISO. */
   wake?: string;
+  /** Marked "do not resume" (w11621): its reason. */
+  noResume?: string;
+  /** Messages kept for it (w11621). */
+  waiting?: number;
+  /** Why its next message would wait, from the rule every message goes through (Agents.machineHoldOf). */
+  held?: string;
 }
 
 const hhmm = (iso: string) => `${iso.slice(11, 16)}Z`;
@@ -103,7 +122,7 @@ const nextResume = (s: HeldWorker) => (s.wake ? `will resume here at its check-i
 export function drainWouldHold(d: MachineDrain | undefined, s: Pick<HeldWorker, 'id' | 'works'>): string | undefined {
   if (!d || d.resumes !== 'running') return undefined;
   if (d.running?.includes(s.id)) return undefined;
-  if (holdLetsThrough(d.except, s.works)) return undefined;
+  if (holdLetsThrough(d.except, [...s.works, s.id])) return undefined;
   return `${d.who}'s drain lets only the workers running at ${hhmm(d.at)} finish ("${d.words}")`;
 }
 
@@ -114,7 +133,7 @@ export function drainWouldHold(d: MachineDrain | undefined, s: Pick<HeldWorker, 
  * every worker a drain lets resume. `hold`: placement()'s hold of it (undefined: none); `except`: the requests let through.
  */
 export function holdReadback(name: string, hold: string | undefined, except: readonly string[], drain: MachineDrain | undefined, workers: readonly HeldWorker[], /** config placement.hold holds it. */ config = false): string {
-  if (!hold) return `${name}: NOT held (no hold or drain in force there: new work and resumes go there as usual).`;
+  if (!hold) return [`${name}: NOT held (no hold or drain in force there: new work and resumes go there as usual).`, ...markedLines(workers)].join('\n');
   const lines = [`${name}: HELD (${hold})${except.length ? `, except ${except.join(', ')}` : ''}.`];
   // w11510: a pause, a coming build or a config hold shows in place of the drain in `hold`, and the drain outlives it: say both
   // (LothLaptop, 2026-12-25, held and then paused from its tray, read as only paused).
@@ -123,21 +142,43 @@ export function holdReadback(name: string, hold: string | undefined, except: rea
   if (drain || config) lines.push(drain && scopeOf(drain) === 'agents' && !config ? '  scope: agents only: no agent starts there; its CI runners go on at the ci_runners counts (w11510).' : '  scope: everything: its CI runners stop too, each once its job ends (w5916).');
   const live = workers.filter((s) => !s.stopped);
   for (const id of except) {
-    const mine = workers.filter((s) => s.works.includes(id));
-    if (!mine.length) lines.push(`  ${id}: no worker of it here; a new one may start here (the hold lets it through).`);
+    const mine = workers.filter((s) => s.works.includes(id) || s.id === id);
+    if (!mine.length && isWorkerId(id)) lines.push(`  ${id}: no such worker here, so it lets nobody through (w11621).`);
+    else if (!mine.length) lines.push(`  ${id}: no worker of it here; a new one may start here (the hold lets it through).`);
     for (const s of mine) {
       if (s.midTurn) lines.push(`  ${id}: worker ${s.id} running.`);
+      else if (s.noResume) lines.push(`  ${id}: worker ${s.id} stays stopped: marked "do not resume" (w11621).`);
       else lines.push(`  ${id}: worker ${s.id} ${s.stopped ? 'stopped' : 'between turns'}; ${nextResume(s)} (the hold lets it through).`);
     }
   }
   if (drain) {
     // A drain lets the workers already there resume (placement(false)); 'running' holds the rest (Agents.machineHold, w5937).
-    for (const s of workers.filter((x) => !x.midTurn && !x.works.some((w) => except.includes(w)))) {
+    for (const s of workers.filter((x) => !x.midTurn && !x.noResume && !except.includes(x.id) && !x.works.some((w) => except.includes(w)))) {
       const would = drainWouldHold(drain, s);
       lines.push(`  worker ${s.id}${s.works.length ? ` (${s.works.join(', ')})` : ''} ${s.stopped ? 'stopped' : 'between turns'}; ${nextResume(s)}${would ? ': the drain lets only its running workers finish, so this resume is HELD until the lift or resumes all (w5937)' : ' (a drain lets its own workers resume)'}.`);
     }
   } else if (live.length) {
     lines.push(`  ${live.filter((s) => s.midTurn).length} worker(s) mid-turn there finish their turn; the others' resumes wait for the lift.`);
   }
-  return lines.join('\n');
+  return [...lines, ...mayStart(except, workers)].join('\n');
+}
+
+/**
+ * w11621: who may start on a held computer and who may not, for a partial lift: only with an exception or a mark to tell
+ * them apart, so a plain hold reads as before.
+ */
+function mayStart(except: readonly string[], workers: readonly HeldWorker[]): string[] {
+  if (!except.length && !workers.some((s) => s.noResume)) return [];
+  const said = (s: HeldWorker) => `${s.id}${s.works.length ? ` (${s.works.join(', ')})` : ''}${s.waiting ? `, ${s.waiting} message(s) waiting` : ''}`;
+  const idle = workers.filter((s) => !s.midTurn);
+  const list = (xs: readonly HeldWorker[]) => (xs.length ? xs.map(said).join('; ') : 'nobody');
+  const free = idle.filter((s) => !s.noResume && !s.held);
+  const held = idle.filter((s) => !s.noResume && s.held);
+  return [`  MAY START here now: ${list(free)}.`, `  HELD until the lift: ${list(held)}.`, ...markedLines(workers)];
+}
+
+/** w11621: the workers marked "do not resume", which no lift starts. */
+export function markedLines(workers: readonly HeldWorker[]): string[] {
+  const marked = workers.filter((s) => s.noResume);
+  return marked.length ? [`  DO NOT RESUME, a lift starts none of them (w11621): ${marked.map((s) => `${s.id} (${s.noResume})${s.waiting ? `, ${s.waiting} message(s) kept` : ''}`).join('; ')}.`] : [];
 }

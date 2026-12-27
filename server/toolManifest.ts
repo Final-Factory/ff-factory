@@ -106,6 +106,7 @@ export const TOOL_MANIFEST = {
   clear_token_mark: { group: 'machines', kinds: [P] },
   add_machine: { group: 'machines', kinds: [D, R] },
   set_machine_label: { group: 'machines', kinds: [D, R] },
+  do_not_resume: { group: 'workers', kinds: [D, P] },
   hold_machine: { group: 'machines', kinds: [D] },
   machine_settings: { group: 'machines', kinds: [D, P] },
   ci_runners: { group: 'machines', kinds: [D, P] },

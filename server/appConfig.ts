@@ -12,6 +12,7 @@ import { FFBOX_HASH_FILE, ffboxTokenHash, secretsDirOf, writeFfboxTokenHash } fr
 import { parseAgyPin, vaultContext } from './vault.ts';
 import { PROVIDER_TOKEN, tokenSha256 } from './providerProtocol.ts';
 import { USER_ID } from './identity.ts';
+import { EXCEPT_MAX, isExceptId } from './machineDrain.ts';
 import { writeFileDurable } from './durable.ts';
 import { EXCLUSION_MODES, placeId, type ExclusionMode } from './placement.ts';
 import { MIN_PRIORITIES, type MinPriority } from '../shared/capacity.ts';
@@ -1169,9 +1170,9 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
         const extra = obj ? Object.keys(obj).filter((x) => x !== 'why' && x !== 'except') : [];
         if (extra.length) throw new Error(`placement.hold.${id}: only "why" and "except" (unknown: ${extra.join(', ').slice(0, 60)})`);
         const ex = obj?.except === undefined ? [] : typeof obj.except === 'string' ? obj.except.split(',') : obj.except;
-        if (!Array.isArray(ex) || ex.some((x) => typeof x !== 'string' || !/^w\d{1,6}$/i.test(x.trim()))) throw new Error(`placement.hold.${id}.except: a list of request ids such as "w1785"`);
+        if (!Array.isArray(ex) || ex.some((x) => typeof x !== 'string' || !isExceptId(x.trim().toLowerCase()))) throw new Error(`placement.hold.${id}.except: a list of request ids such as "w1785", or worker ids such as "3af4662c"`);
         const except = [...new Set((ex as string[]).map((x) => x.trim().toLowerCase()))];
-        if (except.length > 12) throw new Error(`placement.hold.${id}.except names at most 12 requests`);
+        if (except.length > EXCEPT_MAX) throw new Error(`placement.hold.${id}.except names at most ${EXCEPT_MAX} requests and workers`);
         out[id] = except.length ? { why: oneLine(why), except } : oneLine(why);
       }
       if (Object.keys(out).length > 12) throw new Error('placement.hold names at most 12 computers');
