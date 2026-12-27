@@ -46,9 +46,12 @@ const PanelFallback = (
 export function App() {
   // w8913: the project tab bar, over whatever the page shows (none for a login with one project).
   return (
-    <ProjectTabs>
-      <ProjectPage />
-    </ProjectTabs>
+    <>
+      <ProjectTabs>
+        <ProjectPage />
+      </ProjectTabs>
+      <Toasts />
+    </>
   );
 }
 
@@ -189,7 +192,6 @@ function Shell({ app }: { app: AppState }) {
         {newStanding && <StandingAgentModal app={app} onClose={() => setNewStanding(false)} />}
         {newMachine && <AddMachineModal app={app} onClose={() => setNewMachine(false)} />}
       </Suspense>
-      <Toasts />
     </div>
   );
 }
@@ -264,7 +266,6 @@ function ConnectingSplash() {
           </div>
         )}
       </div>
-      <Toasts />
     </div>
   );
 }

@@ -23,7 +23,6 @@ import { LocalImages, Markdown } from './Markdown';
 import { glance, useActionsHost } from './MessageActions';
 import { FollowUps, QuestionCard } from './QuestionCard';
 import { ForYouTag, JumpPill, NOTICE_ICON, markFoot } from './Transcript';
-import { Toasts } from './Toasts';
 import { Dot, Icon } from './ui';
 import { NothingWaits } from './NothingWaits';
 import { linkWords, NoticeAnswer, NoticeDone, wordsLink, type NoticeAnswerer } from './NoticeAnswer';
@@ -124,9 +123,6 @@ export function MasterView() {
           </p>
         ) : null}
       </section>
-      {/* The project's page, with its own Toasts, is hidden under this view (ProjectTabs): without these a failed send
-          or a note said nothing here. */}
-      <Toasts />
     </div>
   );
 }

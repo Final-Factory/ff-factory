@@ -657,6 +657,7 @@ function AgySignInPanel({
                       r.health?.ok
                         ? `${r.signIn.name} signed in${r.health.model ? `; ${r.health.model} answered` : ""}`
                         : `${r.signIn.name} signed in; its check: ${r.health?.error ?? "pending"}`,
+                      r.health?.ok ? "info" : "warn",
                     );
                     setOpen(false);
                   } else
