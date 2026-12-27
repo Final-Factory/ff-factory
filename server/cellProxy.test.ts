@@ -685,11 +685,11 @@ test("w11685: the main portal asks each of a person's projects which pool settin
       });
     });
     await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+    cells.push({ id, protocol: 'http:', host: '127.0.0.1', port: (s.address() as { port: number }).port, remote: false });
     t.after(() => {
       s.closeAllConnections();
       s.close();
     });
-    cells.push({ id, protocol: 'http:', host: '127.0.0.1', port: (s.address() as { port: number }).port, remote: false });
   }
   const proxy = new CellProxy({
     auth: { accounts: () => [{ userId: 'loth', displayName: 'Loth' }], roleIn: (_u: string, id: string) => (id === 'notmine' ? undefined : 'member') } as unknown as Auth,

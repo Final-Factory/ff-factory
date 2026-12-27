@@ -232,6 +232,16 @@ for (const live of [true, false]) {
   });
 }
 
+test("w11685: a Google worker goes on, on Claude, under own accounts first when no Google sign-in is its person's or shared", async (t) => {
+  const env = await setup(t, { withMachine: true });
+  const { id, s } = await started(env, 'w104', ['gemini-4-neon'], 'gemini-4-neon');
+  env.vault.update('agy-ben', { share: 'owner' });
+  env.store.putSettings({ pool: { lothsahn: 'own-first' } });
+  env.sessions.send(id, 'Carry on.', 'orchestrator');
+  await until('its next turn on Claude', () => s.info.model === 'opus' && s.info.status === 'idle' && replies(env.store, id) === 2);
+  assert.match(said(env.store, id), /Carry on\./, 'the message itself is delivered');
+});
+
 test('w11685: with the named Google sign-in at its cap too, the message waits and goes on by itself once there is room', async (t) => {
   const env = await setup(t, { withMachine: true });
   const { id, s } = await started(env, 'w102', ['opus'], 'opus');

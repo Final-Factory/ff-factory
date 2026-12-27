@@ -5870,9 +5870,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
               if (ctx) {
                 const poolPref = person ? (opts.ownPool ? person : (ctx.poolOf?.(person) ?? person)) : undefined;
                 const picked = this.cachedPickAgy(ctx, person, poolPref, !!opts.ownPool);
-                // w11685: no Google sign-in at all for them (their pool setting names a Claude account, or the last sign-in was
-                // removed): its next start would be refused, so it goes on where the setting has an account.
-                if (person && !picked) return { why: `Gemini is unavailable (${NO_AGY_SIGN_IN} ${poolWords(poolPref, person)})` };
+                // w11685, w11696: a pool setting other than the portal pool that leaves no Google sign-in: no run of this worker can
+                // start there, so it goes on where the setting has an account. On the portal pool it keeps its conversation (w9304).
+                if (!picked && person && poolPreferenceOf(this.store.settings.pool, person).mode !== 'pool') return { why: `Gemini is unavailable (${NO_AGY_SIGN_IN} ${poolWords(poolPref, person)})` };
                 if (picked) {
                   if (!picked.entry) {
                     return { why: `Gemini is unavailable (${clip(picked.held?.why ?? 'no Google sign-in available', 160)})` };
