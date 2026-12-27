@@ -26,10 +26,12 @@
 // that merged and is in the tip (the PR landed again and broke main again), or one that never merged, is still a person's.
 import fs from 'node:fs';
 import path from 'node:path';
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { fileWrites } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { ghRunner, type Runner } from './githubTokens.ts';
 import { ghChecks, type CiState } from './blockerWatch.ts';
+import { repoCi } from './repoCi.ts';
 
 const EVERY_MS = 2 * 60_000;
 /** A revert still waiting on its checks this long is told to the ops people (once). The game repo's PR gate: 3 to 30 minutes. */
@@ -103,6 +105,8 @@ export interface BatchRevertsDeps {
   merged?: (p: PendingRevert, head: string) => void;
   /** A culprit request attach() named hears that the revert cannot merge (Orchestrators.revertFailed). */
   toRequest?: (id: string, a: { mark: string; line: string; text: string }) => unknown;
+  /** w10234: when a revert cannot merge (e.g. conflicts) and no open culprit request takes it, file a frantic fix. */
+  fileFranticFix?: (p: PendingRevert, what: string) => string | undefined;
   gh?: RevertGh;
   now?: () => number;
 }
@@ -156,16 +160,13 @@ export class BatchReverts {
     return this.data.pending;
   }
 
-  private save() {
+  private save(): Promise<void> {
     this.data.opened = this.data.opened.slice(-KEEP_OPENED);
     const keep = new Set(this.data.opened);
     this.data.reverts = Object.fromEntries(Object.entries(this.data.reverts ?? {}).filter(([k]) => keep.has(k)));
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      writeJsonDurable(this.file, this.data);
-    } catch (e) {
+    return fileWrites.writeJson(this.file, this.data, { ensureDir: true }).catch((e: Error) => {
       console.warn(`batch reverts: could not save ${this.file}: ${said(e)}`);
-    }
+    });
   }
 
   /**
@@ -180,12 +181,13 @@ export class BatchReverts {
     if (this.data.opened.includes(k)) return this.again(a.repo, a.pr, this.data.reverts?.[k], a.tip);
     if (dryRun()) return { ok: false, why: 'a dry run opens nothing' };
     this.data.opened.push(k);
-    this.save();
+    // Wait until the once-only guard is on disk before opening a revert PR on GitHub (w11383).
+    await this.save();
     try {
       const r = await this.gh.open(a.repo, a.pr, a.title, a.body);
       this.data.pending.push({ repo: a.repo, culprit: a.pr, revert: r.number, url: r.url, opened: new Date(this.now()).toISOString(), by: a.by });
       (this.data.reverts ??= {})[k] = r.number;
-      this.save();
+      await this.save();
       console.log(`batch reverts: opened ${a.repo}#${r.number}, the revert of PR #${a.pr} (${a.by})`);
       return { ok: true, number: r.number, url: r.url, repeat: false };
     } catch (e) {
@@ -230,7 +232,7 @@ export class BatchReverts {
     const p = this.data.pending.find((x) => key(x.repo, x.culprit) === key(repo, pr));
     if (!p || !ids.length) return;
     p.tell = [...new Set([...(p.tell ?? []), ...ids])];
-    this.save();
+    void this.save();
   }
 
   /** Reads each open revert once: merges it on green, drops it when merged or closed, tells the ops people when it cannot. */
@@ -245,7 +247,7 @@ export class BatchReverts {
       }
     } finally {
       this.busy = false;
-      this.save();
+      await this.save();
     }
     return did;
   }
@@ -274,12 +276,13 @@ export class BatchReverts {
         console.warn(`batch reverts: could not tell ${id} about ${p.repo}#${p.revert}: ${said(e)}`);
       }
     }
+    const filedFix = final && told.length === 0 ? this.d.fileFranticFix?.(p, what) : undefined;
     const who = !final
       ? 'The culprit\'s request is not told yet: it may still merge.'
       : [
           told.length ? `${told.join(', ')} ${told.length > 1 ? 'were' : 'was'} told to revert it by hand.` : '',
           not.length ? `${not.join(', ')} could not be told (closed another way, or gone).` : '',
-          told.length ? '' : 'No culprit request takes it, so a person reverts it.',
+          filedFix ? `Filed frantic fix ${filedFix} to revert it.` : told.length ? '' : 'No culprit request takes it, so a person reverts it.',
         ]
           .filter(Boolean)
           .join(' ');
@@ -350,7 +353,9 @@ export class BatchReverts {
       return `${ref}: merge refused, ops told`;
     }
     this.drop(p);
-    console.log(`batch reverts: merged ${ref} at ${v.head.slice(0, 10)}, the revert of PR #${p.culprit}`);
+    // w11156: worded as BlockerWatch's line, so one search of the journal finds the reason of every portal merge.
+    const fresh = repoCi(p.repo)?.freshBeforeMerge ? ' without a further freshness recheck: an automatic revert is never rechecked; rechecks used 0 (none apply)' : '';
+    console.log(`batch reverts: merged ${ref} at ${v.head.slice(0, 10)}, the revert of PR #${p.culprit}${fresh}`);
     try {
       this.d.merged?.(p, v.head);
     } catch (e) {

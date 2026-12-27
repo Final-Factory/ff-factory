@@ -5,9 +5,11 @@ import { redactFileText } from './scrubSecrets.ts';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { ATTACHMENT_ID, CHUNK_BYTES, INBOX_DIR, MAX_ATTACHMENTS, MAX_CHUNK_BYTES, attachmentKind, attachmentName, fmtBytes, inboxName, PLAYER_MAX_BYTES, PLAYER_RETENTION_DAYS, playerAttachmentOf } from '../shared/attachments.ts';
+import { ATTACHMENT_ID, CHUNK_BYTES, INBOX_DIR, MAX_ATTACHMENTS, MAX_CHUNK_BYTES, attachmentKind, attachmentName, fmtBytes, inboxName, PLAYER_KIND, PLAYER_MAX_BYTES, PLAYER_RETENTION_DAYS, playerAttachmentOf } from '../shared/attachments.ts';
 import type { AttachmentRef, AttachmentSettings, DeliveredAttachment } from '../shared/types.ts';
-import { isObject, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
+import { isObject, readJsonDurable, type Check } from './durable.ts';
+import { fileWrites } from './writeLane.ts';
+import { isLink } from './fsLink.ts';
 
 /** config attachments (docs/attachments.md). */
 export interface AttachmentConfig {
@@ -46,6 +48,9 @@ export interface AttachmentRecord extends AttachmentRef {
   lastUsedAt: string;
 }
 
+/** The worker session that published it: its own field, or what an older record's source says. */
+export const sourceSession = (r: Pick<AttachmentRecord, 'session' | 'source'>): string | undefined => r.session || r.source?.match(/^worker\b.*\(([^\s()]+)/)?.[1];
+
 /** An upload in progress: its file grows in partial/ until it has `size` bytes. */
 interface PartialMeta {
   uploadId: string;
@@ -58,6 +63,8 @@ interface PartialMeta {
   machineId?: string;
   /** The SHA-256 the sender announced: the finished file must match it, or it is dropped. */
   sha256?: string;
+  /** w10944: the finished record is marked publishedPlayer (UploadOrigin.publishedPlayer). */
+  publishedPlayer?: true;
   createdAt: string;
 }
 
@@ -71,6 +78,11 @@ export interface UploadOrigin {
   machineId?: string;
   /** The SHA-256 the sender computed; checked when the last byte arrives. */
   sha256?: unknown;
+  /**
+   * w10944: the cache entry (`<sha>-<os>`) a machine's daemon says it packed. Set by uploadForMachine alone: no route a
+   * person, FFBox or an orchestrator uploads by passes it, and begin takes it only with machineId and the entry's own name.
+   */
+  publishedPlayer?: unknown;
 }
 
 /** A refusal with the HTTP status it maps to; `received` tells a client where to resume. */
@@ -89,7 +101,19 @@ const PARTIAL_MAX_AGE_MS = 24 * 60 * 60_000;
 /** A machine may fetch an attachment for this long after the portal handed it one. */
 const GRANT_MS = 6 * 60 * 60_000;
 const UPLOAD_ID = /^[a-f0-9]{32}$/;
-const SHA256 = /^[a-f0-9]{64}$/;
+export const SHA256 = /^[a-f0-9]{64}$/;
+
+/**
+ * w11564: attachments another process left for this store (server/h4Files.ts): import/<name>/ with the files under their
+ * SHA-256 and IMPORT_LIST. The folder appears whole; one that starts with a dot is still being made.
+ */
+export const IMPORT_DIR = 'import';
+export const IMPORT_LIST = 'records.json';
+export interface AttachmentImport {
+  records?: AttachmentRecord[];
+  /** Records an earlier import brought, to drop again. */
+  forget?: string[];
+}
 
 const checkIndex: Check = (v) => (isObject(v) && Array.isArray(v.records) && v.records.every((r) => isObject(r) && typeof r.id === 'string' && typeof r.sha256 === 'string') ? undefined : 'not an attachment index');
 
@@ -106,12 +130,18 @@ export class AttachmentStore {
   private readonly records = new Map<string, AttachmentRecord>();
   /** Uploads with a chunk being written: one writer per upload. */
   private readonly writing = new Set<string>();
+  /** Imports whose records are in memory while index.json is written. */
+  private readonly importing = new Set<string>();
   /** Per machine, the attachments it may fetch and until when (machines fetch only what they were handed). */
   private readonly grants = new Map<string, Map<string, number>>();
+  /** w11377: attachment ids temporarily pinned while an in-flight clean-up delete relies on them (prune skips them). */
+  private readonly pinned = new Map<string, number>();
   private readonly config: () => Partial<AttachmentConfig> | undefined;
   private readonly now: () => number;
   /** Attachment ids something still holds whatever their age (w2541: the ones a report names); retention keeps them. */
   keep: () => Iterable<string> = () => [];
+  /** w11545: records made up to then (ms) are never too old, but for a packed player, which is built again: the portal was split, and one may belong to a request or report that moved. */
+  keepBefore?: number;
 
   constructor(dataDir: string, config: () => Partial<AttachmentConfig> | undefined = () => undefined, now: () => number = Date.now) {
     this.root = path.join(dataDir, 'attachments');
@@ -124,6 +154,60 @@ export class AttachmentStore {
     fs.mkdirSync(this.partialDir, { recursive: true });
     const saved = readJsonDurable<{ records: AttachmentRecord[] }>(this.indexFile, { check: checkIndex });
     for (const r of saved?.records ?? []) this.records.set(r.id, r);
+    void this.takeImports();
+  }
+
+  /**
+   * w11564: take in what import/ holds. A record this store has stays as it is; one whose file is not there whole is left
+   * out. The records are in memory before anything waits, so a prune never sees a file without its record; the folder goes
+   * once index.json names them on disk.
+   */
+  async takeImports(): Promise<{ added: number; forgotten: number }> {
+    const dir = path.join(this.root, IMPORT_DIR);
+    const done: string[] = [];
+    let [added, forgotten] = [0, 0];
+    for (const name of safeList(dir).sort()) {
+      const from = path.join(dir, name);
+      if (name.startsWith('.') || this.importing.has(name) || isLink(from)) continue;
+      try {
+        const list = JSON.parse(fs.readFileSync(path.join(from, IMPORT_LIST), 'utf8')) as AttachmentImport;
+        for (const id of list.forget ?? []) if (this.records.delete(id)) forgotten++;
+        for (const r of list.records ?? []) {
+          if (!ATTACHMENT_ID.test(r.id) || !SHA256.test(r.sha256)) continue;
+          const whole = (f: string) => {
+            const st = fs.lstatSync(f, { throwIfNoEntry: false });
+            return !!st?.isFile() && st.size === r.size;
+          };
+          const blob = this.blobPath(r.sha256);
+          if (!whole(blob) && whole(path.join(from, r.sha256))) {
+            fs.mkdirSync(path.dirname(blob), { recursive: true });
+            fs.renameSync(path.join(from, r.sha256), blob);
+          }
+          if (this.records.has(r.id)) continue;
+          if (!whole(blob)) {
+            console.warn(`attachments: import ${name}: ${r.id} has no whole file; left out`);
+            continue;
+          }
+          this.records.set(r.id, r);
+          added++;
+        }
+        done.push(name);
+      } catch (e) {
+        console.warn(`attachments: import ${name} could not be taken in: ${(e as Error).message}`);
+      }
+    }
+    if (!done.length) return { added, forgotten };
+    for (const name of done) this.importing.add(name);
+    try {
+      await this.writeIndex();
+      for (const name of done) await fs.promises.rm(path.join(dir, name), { recursive: true, force: true });
+      console.log(`attachments: import: ${added} record(s) added, ${forgotten} dropped`);
+    } catch (e) {
+      console.warn(`attachments: import: could not save index: ${(e as Error).message}`);
+    } finally {
+      for (const name of done) this.importing.delete(name);
+    }
+    return { added, forgotten };
   }
 
   get settings(): AttachmentSettings {
@@ -143,6 +227,9 @@ export class AttachmentStore {
     const player = !!input.machineId && !!playerAttachmentOf(name);
     const max = player ? PLAYER_MAX_BYTES : this.settings.maxBytes;
     if (size > max) throw new AttachmentError(413, `the file is ${fmtBytes(size)}; the limit is ${fmtBytes(max)} (${player ? 'a packed game player, PLAYER_MAX_BYTES' : 'config attachments.maxMB'})`);
+    if (input.publishedPlayer !== undefined && (!input.machineId || playerAttachmentOf(name)?.key !== input.publishedPlayer)) {
+      throw new AttachmentError(400, `player: ${name} is not the packed player a machine's daemon says it is`);
+    }
     const uploadId = randomBytes(16).toString('hex');
     const meta: PartialMeta = {
       uploadId,
@@ -153,6 +240,7 @@ export class AttachmentStore {
       ...(input.session ? { session: input.session } : {}),
       ...(input.machineId ? { machineId: input.machineId } : {}),
       ...(sha256 ? { sha256 } : {}),
+      ...(input.publishedPlayer !== undefined ? { publishedPlayer: true as const } : {}),
       createdAt: new Date(this.now()).toISOString(),
     };
     fs.writeFileSync(this.partialPath(uploadId), '');
@@ -267,10 +355,11 @@ export class AttachmentStore {
     else fs.renameSync(file, blob);
     fs.rmSync(this.metaPath(meta.uploadId), { force: true });
     const now = new Date(this.now()).toISOString();
-    const { kind, mediaType } = attachmentKind(meta.name);
-    const rec: AttachmentRecord = { id: this.newId(), name: meta.name, size, sha256: kept, kind, mediaType, ...(meta.uploadedBy ? { uploadedBy: meta.uploadedBy } : {}), ...(meta.source ? { source: meta.source } : {}), ...(meta.session ? { session: meta.session } : {}), createdAt: now, lastUsedAt: now };
+    const { kind, mediaType } = meta.publishedPlayer ? PLAYER_KIND : attachmentKind(meta.name);
+    const rec: AttachmentRecord = { id: this.newId(), name: meta.name, size, sha256: kept, kind, mediaType, ...(meta.uploadedBy ? { uploadedBy: meta.uploadedBy } : {}), ...(meta.source ? { source: meta.source } : {}), ...(meta.session ? { session: meta.session } : {}), ...(meta.publishedPlayer ? { publishedPlayer: true as const } : {}), createdAt: now, lastUsedAt: now };
     this.records.set(rec.id, rec);
-    this.save();
+    // Wait until index.json carries the new record on disk before returning its attachment id (w11383).
+    await this.save();
     return rec;
   }
 
@@ -278,6 +367,14 @@ export class AttachmentStore {
 
   get(id: string): AttachmentRecord | undefined {
     return this.records.get(String(id ?? '').trim().toLowerCase());
+  }
+
+  /** w11175: the timed runs whose results archive came from `machineId` and is stored here (timedRuns.ts names both in name and source). */
+  timedResults(machineId: string): string[] {
+    return [...this.records.values()].flatMap((r) => {
+      const id = /^timed-(tr_[0-9a-z]+)\.tar\.gz$/i.exec(r.name)?.[1];
+      return id && r.source === `timed run ${id} on ${machineId}` ? [id] : [];
+    });
   }
 
   /** The newest record whose content has this SHA-256 (w3939: the lab fixtures' cache), or undefined. */
@@ -289,17 +386,51 @@ export class AttachmentStore {
   }
 
   /**
+   * w11377: the newest non-player record whose content has this SHA-256 and size, AND whose stored blob exists on disk
+   * with that exact size, or undefined. Packed game players expire sooner (PLAYER_RETENTION_DAYS), so they never count.
+   */
+  savedBySha(sha256: string, size: number): AttachmentRecord | undefined {
+    const sha = String(sha256 ?? '').toLowerCase();
+    if (!SHA256.test(sha) || !Number.isInteger(size) || size < 0) return undefined;
+    let best: AttachmentRecord | undefined;
+    for (const r of this.records.values()) {
+      if (r.sha256 !== sha || r.size !== size) continue;
+      if (r.publishedPlayer || playerAttachmentOf(r.name)) continue;
+      if (!best || r.createdAt >= best.createdAt) best = r;
+    }
+    if (!best) return undefined;
+    try {
+      const st = fs.statSync(this.blobPath(sha), { throwIfNoEntry: false });
+      return st?.isFile() && st.size === size ? best : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** w11377: pin attachment ids against prune() while an in-flight delete relies on them; call the returned function in finally. */
+  pin(ids: string[]): () => void {
+    const uniq = [...new Set(ids)];
+    for (const id of uniq) this.pinned.set(id, (this.pinned.get(id) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const id of uniq) {
+        const n = (this.pinned.get(id) ?? 0) - 1;
+        if (n <= 0) this.pinned.delete(id);
+        else this.pinned.set(id, n);
+      }
+    };
+  }
+
+  /**
    * What these worker sessions published (w2417), oldest first: a record that names its session, or an older one whose
    * source names it (`worker "<title>" (<session id> ...)`, Agents.publisher before the session field).
    */
   publishedBy(sessionIds: Iterable<string>): AttachmentRecord[] {
     const ids = new Set([...sessionIds].map((x) => String(x).trim()).filter(Boolean));
     if (!ids.size) return [];
-    const bySource = (src: string | undefined) => {
-      const m = src?.match(/^worker\b.*\(([^\s()]+)/);
-      return !!m && ids.has(m[1]);
-    };
-    return [...this.records.values()].filter((r) => (r.session ? ids.has(r.session) : bySource(r.source))).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return [...this.records.values()].filter((r) => ids.has(sourceSession(r) ?? '')).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
   /**
@@ -346,7 +477,7 @@ export class AttachmentStore {
         changed = true;
       }
     }
-    if (changed) this.save();
+    if (changed) void this.save();
   }
 
   // ---------------------------------------------------------------- handing out
@@ -387,8 +518,14 @@ export class AttachmentStore {
    * Delete what retention says is old: records not used for retentionDays, then every stored file no record names,
    * and uploads left unfinished for a day. Returns what went.
    */
-  prune(): { records: number; blobs: number; partials: number } {
+  prune(listed = this.listNow()): { records: number; blobs: number; partials: number } {
     const now = this.now();
+    const records = this.pruneRecords(now);
+    if (records) void this.save();
+    return { records, ...this.pruneFiles(listed, now) };
+  }
+
+  private pruneRecords(now: number): number {
     const days = this.settings.retentionDays;
     let records = 0;
     if (days > 0) {
@@ -396,25 +533,29 @@ export class AttachmentStore {
       for (const r of [...this.records.values()]) {
         // w4613: a packed game player keeps for PLAYER_RETENTION_DAYS at most.
         const keepDays = playerAttachmentOf(r.name) ? Math.min(days, PLAYER_RETENTION_DAYS) : days;
-        if (!kept.has(r.id) && now - Date.parse(r.lastUsedAt) > keepDays * 86_400_000) {
+        if (this.keepBefore !== undefined && !playerAttachmentOf(r.name) && !(Date.parse(r.createdAt) > this.keepBefore)) continue;
+        if (!kept.has(r.id) && !this.pinned.has(r.id) && now - Date.parse(r.lastUsedAt) > keepDays * 86_400_000) {
           this.records.delete(r.id);
           records++;
         }
       }
-      if (records) this.save();
     }
+    return records;
+  }
+
+  private pruneFiles(listed: Listed, now: number): { blobs: number; partials: number } {
     const wanted = new Set([...this.records.values()].map((r) => r.sha256));
     let blobs = 0;
-    for (const sub of safeList(this.blobDir)) {
+    for (const [sub, names] of listed.blobs) {
       const dir = path.join(this.blobDir, sub);
-      for (const f of safeList(dir)) {
+      for (const f of names) {
         if (SHA256.test(f) && wanted.has(f)) continue;
         fs.rmSync(path.join(dir, f), { force: true });
         blobs++;
       }
     }
     let partials = 0;
-    for (const f of safeList(this.partialDir)) {
+    for (const f of listed.partials) {
       const p = path.join(this.partialDir, f);
       const id = f.replace(/\.json$/, '');
       if (this.writing.has(id)) continue;
@@ -428,14 +569,31 @@ export class AttachmentStore {
       for (const [id, until] of g) if (until <= now) g.delete(id);
       if (!g.size) this.grants.delete(m);
     }
-    return { records, blobs, partials };
+    return { blobs, partials };
+  }
+
+  private listNow(): Listed {
+    return { blobs: safeList(this.blobDir).map((sub) => [sub, safeList(path.join(this.blobDir, sub))]), partials: safeList(this.partialDir) };
+  }
+
+  /** prune, with its folders listed off the event loop (w11167): what goes is still judged here, against the records of now. */
+  async pruneSoon(): Promise<ReturnType<AttachmentStore['prune']>> {
+    const names = (dir: string) => fs.promises.readdir(dir).catch((): string[] => []);
+    const blobs: Listed['blobs'] = [];
+    for (const sub of await names(this.blobDir)) blobs.push([sub, await names(path.join(this.blobDir, sub))]);
+    const listed: Listed = { blobs, partials: await names(this.partialDir) };
+    const now = this.now();
+    const records = this.pruneRecords(now);
+    // Wait until index.json drops expired records on disk before deleting unreferenced blobs (w11383).
+    if (records) await this.save();
+    return { records, ...this.pruneFiles(listed, now) };
   }
 
   /** Drop these records now (w1946: a timed run's pieces after a few days unused); their files go at the next prune. */
   forget(ids: string[]) {
     let gone = 0;
     for (const id of ids) if (this.records.delete(id)) gone++;
-    if (gone) this.save();
+    if (gone) void this.save();
   }
 
   /** Everything stored: the count and the bytes on disk (system_status). */
@@ -475,8 +633,14 @@ export class AttachmentStore {
     return path.join(this.partialDir, `${uploadId}.json`);
   }
 
-  private save() {
-    writeJsonDurable(this.indexFile, { records: [...this.records.values()] }, { indent: 1, generations: 2 });
+  private writeIndex(): Promise<void> {
+    return fileWrites.writeJson(this.indexFile, { records: [...this.records.values()] }, { indent: 1, generations: 2 });
+  }
+
+  private save(): Promise<void> {
+    return this.writeIndex().catch((e: Error) => {
+      console.warn('attachments: could not save index:', e.message);
+    });
   }
 }
 
@@ -494,11 +658,19 @@ export function machineAttachment(store: AttachmentStore, machineId: string | un
 /**
  * fetch_attachment from an agent on a machine: the record, as JSON, and leave for that machine's daemon to fetch the
  * file, which it then does into the agent's Inbox itself (machine/daemon.ts).
+ *
+ * w10944: a file named like a packed player that the portal did not mark as one goes out as `file-<name>`. A daemon from
+ * before the mark goes by the name alone; under this one it puts the file in the Inbox too, as today's daemon does.
  */
 export function attachmentForMachine(store: AttachmentStore, machineId: string, id: unknown): string {
   const [a] = store.resolve([String(id ?? '')]);
   store.grant(machineId, [a.id]);
-  return JSON.stringify(publicRef(a));
+  const ref = publicRef(a);
+  if (playerAttachmentOf(ref.name) && !ref.publishedPlayer) {
+    const name = `file-${ref.name}`;
+    return JSON.stringify({ ...ref, name, ...attachmentKind(name) });
+  }
+  return JSON.stringify(ref);
 }
 
 /**
@@ -512,11 +684,12 @@ export function publishedFilesBlock(records: readonly Pick<AttachmentRecord, 'id
 
 /**
  * publish_attachment from an agent on a machine (docs/attachments.md, "Agents' files"): open an upload of the file its
- * daemon announced (name, size, SHA-256), bound to that machine, and answer what the daemon sends it by, as JSON.
+ * daemon announced (name, size, SHA-256, and w10944 `player`: the cache entry it packed, which the daemon sends only for
+ * a player it packed itself, never for a file its agent named), bound to that machine, and answer what the daemon sends it by, as JSON.
  */
 export function uploadForMachine(store: AttachmentStore, machineId: string, a: Record<string, unknown>, origin: Pick<UploadOrigin, 'uploadedBy' | 'source' | 'session'>): string {
   if (typeof a.sha256 !== 'string') throw new AttachmentError(400, "sha256: the daemon sends the file's SHA-256");
-  const u = store.begin({ name: a.name, size: a.size, sha256: a.sha256, machineId, ...origin });
+  const u = store.begin({ name: a.name, size: a.size, sha256: a.sha256, machineId, ...origin, ...(a.player !== undefined ? { publishedPlayer: a.player } : {}) });
   return JSON.stringify({ uploadId: u.uploadId, name: u.name, size: u.size, chunkBytes: u.chunkBytes });
 }
 
@@ -548,7 +721,16 @@ export async function machineUploadHttp(store: AttachmentStore, machineId: strin
 
 /** What agents and the page get of a record: no uploader or dates. */
 export function publicRef(r: AttachmentRef): AttachmentRef {
-  return { id: r.id, name: r.name, size: r.size, sha256: r.sha256, kind: r.kind, mediaType: r.mediaType };
+  return { id: r.id, name: r.name, size: r.size, sha256: r.sha256, kind: r.kind, mediaType: r.mediaType, ...(r.publishedPlayer === true ? { publishedPlayer: true as const } : {}) };
+}
+
+export const INBOX_IGNORE = '# Files people attached in FF Factory (docs/attachments.md): never committed.\n*\n';
+
+/** Where `ref`'s copy goes below `folder`; nothing is made. */
+export function inboxPlace(folder: string, ref: { id: string; name: string }): string {
+  // The id is part of a file name here: only ever "att_" and 12 letters or digits.
+  if (!ATTACHMENT_ID.test(ref.id)) throw new Error(`not an attachment id: ${JSON.stringify(ref.id).slice(0, 40)}`);
+  return path.join(folder, INBOX_DIR, inboxName({ id: ref.id, name: attachmentName(ref.name) }));
 }
 
 /**
@@ -556,13 +738,17 @@ export function publicRef(r: AttachmentRef): AttachmentRef {
  * daemon, which writes its copies itself.
  */
 export async function prepareInbox(folder: string, ref: { id: string; name: string }): Promise<string> {
-  // The id is part of a file name here: only ever "att_" and 12 letters or digits.
-  if (!ATTACHMENT_ID.test(ref.id)) throw new Error(`not an attachment id: ${JSON.stringify(ref.id).slice(0, 40)}`);
-  const dir = path.join(folder, INBOX_DIR);
+  const dest = inboxPlace(folder, ref);
+  const dir = path.dirname(dest);
   await fs.promises.mkdir(dir, { recursive: true });
+  // The agent can write in its folder, and this process may write where the agent may not (w11548): never through a link.
+  // isLink: lstat alone calls a junction a Low worker made a plain folder on Windows.
+  if (isLink(dir) || !(await fs.promises.lstat(dir)).isDirectory()) throw new Error(`${dir} is a link, not a folder: nothing was written there`);
   const ignore = path.join(dir, '.gitignore');
-  if (!fs.existsSync(ignore)) await fs.promises.writeFile(ignore, '# Files people attached in FF Factory (docs/attachments.md): never committed.\n*\n');
-  return path.join(dir, inboxName({ id: ref.id, name: attachmentName(ref.name) }));
+  await fs.promises.writeFile(ignore, INBOX_IGNORE, { flag: 'wx' }).catch((e: NodeJS.ErrnoException) => {
+    if (e.code !== 'EEXIST') throw e;
+  });
+  return dest;
 }
 
 /**
@@ -624,6 +810,12 @@ export async function sha256File(file: string): Promise<string> {
 export function downloadDisposition(name: string): string {
   const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
+/** The names in the store's folders. */
+interface Listed {
+  blobs: [folder: string, names: string[]][];
+  partials: string[];
 }
 
 function safeList(dir: string): string[] {

@@ -263,7 +263,7 @@ test("helperBaselineLine: only a Windows daemon that reads the machine; an older
   assert.equal(helperBaselineLine('win32', { 'install.firewallGroups': '0', 'install.portalSsh': 'no' }), undefined);
   assert.equal(helperBaselineLine('darwin', { 'install.nodeRule': 'missing' }), undefined);
   assert.deepEqual(helperDrift({ 'install.firewallGroups': '0', 'flag.x': 'y' }), []);
-  assert.equal(HELPER_KEYS.length, 6);
+  assert.equal(HELPER_KEYS.length, 7);
 });
 
 test('readHelperBaseline: off Windows reads nothing; a failed read is unread; a test install skips the slot config', async () => {

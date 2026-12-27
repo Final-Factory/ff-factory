@@ -1,0 +1,1 @@
+- **CI priority queue on FinalFactory too (w9702):** the queue now acts on Final-Factory/FinalFactory as on ffu, counting 2 runners per gate run. A queue with nothing to order reads only the repo's unfinished runs, about 120 GitHub calls an hour across the two repos when idle (measured 1,060 an hour before).

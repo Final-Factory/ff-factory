@@ -15,7 +15,7 @@ import { PROTOCOL_VERSION } from './machineProtocol.ts';
 import { daemonConfig, type DeployOptions } from './machineDeploy.ts';
 import { LOCAL, installScript, scriptCommand } from './machineDeployWin.ts';
 import { Daemon, type Probes } from '../machine/daemon.ts';
-import { SandboxPool, librarySource, samePath, totalAgentsRefusal, type PoolDeps, type SandboxEditor } from '../machine/sandboxes.ts';
+import { SandboxPool, librarySource, samePath, agentLimitRefusal, type PoolDeps, type SandboxEditor } from '../machine/sandboxes.ts';
 import { machineRunEnv } from './secrets.ts';
 import { setVaultContext } from './vault.ts';
 import { fakeToken, useFakeVault } from './testVault.ts';
@@ -193,9 +193,9 @@ test('beast machine: the Library seed comes first and is block-cloned; a protect
 
   assert.equal(librarySource(r.base, [], () => false, path.join(r.root, 'empty-seed')), undefined, 'an empty or missing seed is skipped');
   assert.equal(librarySource(r.base, [{ path: path.join(r.sbRoot, 'mp-r2'), status: 'ready', editorUp: false }], (dir) => fs.existsSync(path.join(dir, 'Library')), path.join(r.root, 'nope')), path.join(r.sbRoot, 'mp-r2', 'Library'));
-  assert.equal(totalAgentsRefusal(5, { maxAgents: 6 }), undefined);
-  assert.match(totalAgentsRefusal(6, { maxAgents: 6 })!, /already 6 agents running in this machine's sandboxes \(max_sandbox_agents 6\)/);
-  assert.equal(totalAgentsRefusal(60, {}), undefined, 'no total set: none');
+  const six = Array.from({ length: 6 }, (_, i) => ({ id: `a${i}`, sandbox: `slot${i}`, status: 'running' as const, live: true }));
+  assert.equal(agentLimitRefusal(six.slice(1), 6), undefined);
+  assert.match(agentLimitRefusal(six, 6)!, /already 6 agents mid-turn on this machine, .*\(its agent cap 6\)/);
   assert.equal(samePath('C:\\ffsb\\_base\\.git', 'c:/ffsb/_base/.git/', 'win32'), true);
   assert.equal(samePath('/a/b', '/a/B', 'darwin'), false);
 });
@@ -333,7 +333,6 @@ test('beast machine: add_machine local takes its settings from the config, deplo
       diskWarnGB: 80,
       diskCriticalGB: 40,
       protectedPaths: ['C:\\Users\\rydin\\nevergames\\FinalFactory', 'C:\\ff-sandboxes', dir],
-      unityBelowNormal: true,
     },
   );
   store = new Store(dir);
@@ -346,7 +345,7 @@ test('beast machine: add_machine local takes its settings from the config, deplo
     return { platform: 'win32', home: 'C:\\Users\\rydin', repoPath: o.repoPath!, node: 'node.exe', nodeVersion: '24.0.0', version: 'abc1234', started: true };
   };
   // Its limits and Library seed are add_machine's (w510: the portal's own pool's limits went with it).
-  const m = mm.deployMachine({ id: 'BEAST', local: true, maxUnity: 3, maxSandboxes: 5, maxAgentsPerSandbox: 6, maxSandboxAgents: 6, librarySeed: 'F:\\ffsb\\_seed\\Library', librarySeedCopy: 'clone' });
+  const m = mm.deployMachine({ id: 'BEAST', local: true, maxUnity: 3, maxSandboxes: 5, maxAgentsPerSandbox: 6, agentLimit: 6, librarySeed: 'F:\\ffsb\\_seed\\Library', librarySeedCopy: 'clone' });
   assert.equal(m.local, true);
   assert.equal(m.name, 'BEAST');
   assert.equal(m.maxUnity, 3, 'what add_machine is given wins');
@@ -356,7 +355,7 @@ test('beast machine: add_machine local takes its settings from the config, deplo
   assert.equal(o.local, true);
   assert.equal(o.portalUrl, 'http://127.0.0.1:8790', "this server's loopback address: no Funnel round trip");
   assert.equal(o.repoPath, 'C:\\ffsb\\_base');
-  assert.deepEqual(o.sandboxes, { root: 'F:\\ffsb', maxSandboxes: 5, maxAgentsPerSandbox: 6, maxUnity: 3, diskWarnGB: 80, diskCriticalGB: 40, maxAgents: 6, librarySeed: 'F:\\ffsb\\_seed\\Library', librarySeedCopy: 'clone', belowNormal: true, protectedPaths: localMachineDefaults(cfg).protectedPaths });
+  assert.deepEqual(o.sandboxes, { root: 'F:\\ffsb', maxSandboxes: 5, maxAgentsPerSandbox: 6, maxUnity: 3, diskWarnGB: 80, diskCriticalGB: 40, maxAgents: 6, librarySeed: 'F:\\ffsb\\_seed\\Library', librarySeedCopy: 'clone', protectedPaths: localMachineDefaults(cfg).protectedPaths });
   assert.deepEqual(o.extra, { unityMcpServer: { command: 'uvx.exe', args: ['mcp-for-unity'] }, maxEventsFile: null, sandboxIdleStopMinutes: 120, cleanup: { everyMinutes: 0, softFreeGB: 0 } });
   assert.equal(mm.local()?.id, 'beast');
   // A redeploy (an outdated daemon) keeps the base clone as the main clone rather than re-probing for one.
@@ -368,6 +367,7 @@ test('beast machine: add_machine local takes its settings from the config, deplo
   mm.register({ id: 'm5', host: 'm5', purpose: 'unused', status: 'ready', repoPath: '/r', home: '/h', portalUrl: 'https://p' });
   assert.throws(() => mm.deployMachine({ id: 'm5', local: true }), /a machine reached over ssh; remove it first/);
   await assert.rejects(mm.cleanupNow('beast'), /cleaned by this host's guard/);
+  await assert.rejects(mm.clearFfuSlots('beast', { slots: ['slot1'], by: 'x' }), /cleaned by this host's guard/);
 
   const json = JSON.parse(daemonConfig({ portalUrl: 'http://127.0.0.1:8790', id: 'beast', token: 't', repoPath: 'C:\\ffsb\\_base', extra: o.extra }));
   assert.deepEqual([json.maxEventsFile, json.unityMcpServer.command, json.sandboxIdleStopMinutes], [null, 'uvx.exe', 120]);
@@ -598,13 +598,15 @@ test('w3626: the daemon refuses a switch while a night runs in the sandbox or a 
     inside.pool.list = () => [{ id: 'slot1', path: sbPath }];
     inside.pool.switch = async (id, branch) => (switched.push(`${id}:${branch}`), { from: 'nightly/x', to: branch, notes: [] });
     inside.slots.holds = async () => ({ reqs, unity: [] });
-    const sent: { type: string; ok?: boolean; error?: string }[] = [];
-    inside.send = (m) => sent.push(m as (typeof sent)[number]);
-    const ask = async (id: string) => {
-      inside.onMessage({ type: 'switch', id, branch: 'w3610-fix', sandbox: 'slot1', callerSessionId: 'w3610-worker' });
-      await new Promise((r) => setTimeout(r, 50));
-      return sent.find((m) => (m as { id?: string }).id === id)!;
-    };
+    type Answer = { type: string; id?: string; ok?: boolean; error?: string };
+    const waiting = new Map<string, (m: Answer) => void>();
+    inside.send = (m) => waiting.get((m as Answer).id ?? '')?.(m as Answer);
+    // The answer itself is awaited: a fixed 50 ms was too short on a busy CI computer (w11565).
+    const ask = (id: string) =>
+      new Promise<Answer>((answered) => {
+        waiting.set(id, answered);
+        inside.onMessage({ type: 'switch', id, branch: 'w3610-fix', sandbox: 'slot1', callerSessionId: 'w3610-worker' });
+      });
     // The night (w3598's attempt 2) runs in slot1: its shell is this test's own process, so it is alive.
     fs.mkdirSync(path.join(dir, 'nightly-history', 'state'), { recursive: true });
     const state = path.join(dir, 'nightly-history', 'state', '2026-11-08.json');

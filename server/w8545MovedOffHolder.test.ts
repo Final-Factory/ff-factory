@@ -222,7 +222,7 @@ test('w8545 review 5: a worker that hands to a worker put on the request after i
   const { store, o, sessions, dispatcher, call, a } = await started(t);
   // b is put on w1 after a (a reviewer, say): a writing that it handed w1 to b is not a stand-down.
   await new Promise((res) => setTimeout(res, 20));
-  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Review', title: 'Crafting window', work_id: 'w1', override_duplicate: 'w8545 test: a reviewer worker' });
+  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Review', title: 'Crafting window', work_id: 'w1', another_worker: 'w8545 test: a reviewer worker' });
   const b = /Started agent (\w+)/.exec(r0.text)?.[1];
   assert.ok(b, r0.text);
   await until('b idle', () => sessions.get(b).info.status === 'idle');
@@ -268,7 +268,7 @@ test('w8545 review 5: a stand-down session linked after the worker it hands to h
 
 test('w8545 review 6: a worker placed any other way keeps its request whatever its report says, after a message, beside a helper\'s DONE, or with "stand down" in its title', async (t) => {
   const { store, o, sessions, dispatcher, call, a } = await started(t);
-  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Help', title: 'Crafting window', work_id: 'w1', override_duplicate: 'w8545 test: a helper worker' });
+  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Help', title: 'Crafting window', work_id: 'w1', another_worker: 'w8545 test: a helper worker' });
   const b = /Started agent (\w+)/.exec(r0.text)![1]!;
   await until('b idle', () => sessions.get(b).info.status === 'idle');
   // P2: b said DONE for its part; a is sent a message (its link time moves past b's) and reports a hand-over to b.
@@ -344,7 +344,7 @@ test('w8545 review 7 (w8500 by the real route): beside a worker that said DONE f
 
 test('w8545 review 7: a rescue session with a check-in pending keeps the request when it hands to a worker of another request, or its line is a guess or a plan; a link clears its mark, a message does not (w8661)', async (t) => {
   const { store, o, sessions, dispatcher, call, a, agents } = await started(t);
-  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Review', title: 'Crafting window', work_id: 'w1', override_duplicate: 'w8545 test: a reviewer worker' });
+  const r0 = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/beta', prompt: 'Review', title: 'Crafting window', work_id: 'w1', another_worker: 'w8545 test: a reviewer worker' });
   const b = /Started agent (\w+)/.exec(r0.text)![1]!;
   await until('b idle', () => sessions.get(b).info.status === 'idle');
   await call(dispatcher().info, 'stop_agent', { session_id: b });
@@ -518,7 +518,7 @@ test('w8662 (e): a stand-down with work_id for the worker w1 moved off, while w1
   const before = [...store.sessions.keys()].length;
   const r = await call(dispatcher().info, 'message_agent', { session_id: a, text: 'Stand down: w1 goes to a new worker.', work_id: 'w1', title: 'Crafting window' });
   assert.equal(r.isError, true, r.text);
-  assert.match(r.text, new RegExp(`w1 was moved off worker ${a} .* a start_agent for it is starting it in pc/beta now \\(w8662\\)`));
+  assert.match(r.text, new RegExp(`w1 was moved off worker ${a} .* another start of it \\(start_agent, auto-dispatch or a move\\) is starting it in pc/beta now \\(w8662\\)`));
   assert.equal([...store.sessions.keys()].length, before, 'no second session');
   assert.equal(onRequest(store.work.get('w1')!, a), false, 'w1 not put back on its old worker');
   assert.match(store.work.get('w1')!.log.join('\n'), /was not delivered \(w8662\)/);

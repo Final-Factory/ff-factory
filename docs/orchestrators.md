@@ -19,8 +19,9 @@ claude.ai connectors (Gmail, Google Drive and the rest; config `claudeAiConnecto
   `system_status`, `ffbox_activity`, `max_activity`, `list_standing_agents`, `list_delegation_requests`;
 - its own `wake_me`, its own timers (`set_timer`, `list_timers`, `update_timer`, `cancel_timer`; [Timers](#timers)), and
   its person's heartbeat (`set_heartbeat`);
-- whose Claude pool all of its person's billing runs on, its own included (`set_pool`, w1717: "self" or another operator's; only
-  in a turn its person started; the same as their Settings, "Claude pool", [vault.md](vault.md) section 4);
+- whose Claude pool all of its person's billing runs on, its own included (`set_pool`, w1717: the choices of
+  their Settings page, "Account pool"; only in a turn its person started, and never over a newer choice they made on the page,
+  w11462, [vault.md](vault.md) section 4; `account_settings` reads what is set, who set it and when);
 - `message_agent`, only to its person's own workers: one they started, or one any of their requests is on (the
   dispatcher started it for the request, sent it the request with `work_id`, or linked it), whoever started it, while
   that request is open, stalled or closed in the last 7 days (w431: a worker Lothsahn started and the dispatcher then
@@ -99,6 +100,13 @@ that has to write it to the prompt cache pays the write price on all of it. So i
   brief keeps one line per topic: the gist that must hold without reading it, the w-numbers, and when to read it. The
   topic's text binds like the brief.
 - **No duplication.** A rule lives in one place: the brief, or the description of the tool it is about.
+- **Short lookups (w10887).** What a coordinator reads between two compactions sets how often it compacts, and three
+  lookups were a large part of it (measured 2026-12-24: `list_work` with an id 26-36% of the growth, at 4,700-7,000 tokens a
+  call; `list_machines` about 11,000 a call; `system_status` up to 17,900). `list_work` with an id now prints each worker's
+  newest report whole and its older ones in a line each (how it opened, what it left open); `full_log: true` prints them all.
+  A worker's `read_work` is unchanged. `list_machines` names a machine's setup warnings and leaves out their text;
+  `machine: "<id>"` prints one machine whole, `detail` every one. `system_status` takes `part`: `capacity`, `load` or
+  `accounts`.
 
 Measured on the API with each coordinator's own options and no conversation (Opus, the first call's input tokens,
 `scripts/coordinatorContext.ts` builds them; Claude Code's preset and its file tools are about 5,500 of each):
@@ -139,8 +147,8 @@ per-turn switch is not applied; when agy fails it answers on `orchestrator.model
   `[standing agent]`.
 - **The window after a turn on the own model** (`orchestrator.routineAfterMinutes`, default 60): a routine turn within
   it stays on `orchestrator.model`. Prompt caches are per model: a switch writes into the other model's cache everything
-  it has not seen yet, at that model's cache-write price, and a cache read costs the same $0.20 per million tokens on
-  Opus 5.5 and Sonnet 5.5 (the claude-api price table). Measured on one live session (w1158): the first switch to
+  it has not seen yet, at that model's cache-write price; a cache read costs $0.20 per million tokens on Opus 5.5 and 5.6
+  and $0.10 on Sonnet 5.5 and 5.6 (`shared/spend.ts`; this was written with $0.20 for both, corrected in w11230). Measured on one live session (w1158): the first switch to
   Sonnet wrote the whole context (23,570 tokens); after that each switch wrote only what was added since that model's
   last turn (630-1,520 tokens), and the cache is the one-hour kind. So switching back and forth while a person is
   writing pays twice for every new token, and the quiet hours, when only the harness writes, are where Sonnet saves.
@@ -160,8 +168,8 @@ w727's PR was open); Opus kept it blocked and asked Ben in 3 of 3. A wrong start
 the dispatcher's turn saves. Sonnet cost about half per decision (cold cache: $0.06-0.09 against $0.11-0.19).
 
 **What it saves** (lothsahn's orchestrator's `spend_report`, the three coordinators' lifetimes, all Opus): cache reads
-were 57-59% of their cost (the dispatcher 14B tokens, $2,800 of $4,918), writes 25% and output 17%. A read costs the same
-on both models, so Sonnet saves at most half of the writes and the output of the turns it takes, about a fifth of a
+were 57-59% of their cost (the dispatcher 14B tokens, $2,800 of $4,918), writes 25% and output 17%. A read was taken to cost the same
+on both models (it costs half on Sonnet 5.5 and later, w11230, so Sonnet saves more than this says), so Sonnet saves at most half of the writes and the output of the turns it takes, about a fifth of a
 coordinator's cost if it took every turn; the smaller context (above) cuts the reads themselves. Output was about 0.27
 tokens per cache-write token (34M against 128M for lothsahn's), so a switch on every turn would lose money (output saves
 $10 per million on Sonnet, the second write costs $4 per million); hence the window.
@@ -512,7 +520,8 @@ when Ben or lothsahn asks for a quick or urgent release. The nightly lab's
 machine is Lothsahn's choice (`intake.nightly.run`); its run is not declared as a build by itself.
 
 `start_agent` refuses a request with a strong overlap still in flight (a commit only informs), or one that already has a
-live worker, unless `override_duplicate` says what is different. `work_id` is the dispatcher's alone. A worker started
+live worker: `override_duplicate` says what is different from the other request, `another_worker` why this request needs one
+more worker (w10922; neither covers for the other). `work_id` is the dispatcher's alone. A worker started
 for a request runs for the person who filed it, on their account. The requester's orchestrator can add a note (which
 answers a question), change the priority, close the request, or reopen it within 7 days (`update_work`).
 
@@ -593,8 +602,8 @@ Between owners (the `owner` role, `Orchestrators.isOwnerRole`; non-owners keep t
   worker), and the asked owner's cards about it leave their tab; `question_for` moves the question between the owners
   (`handQuestion`: the new owner gets it as `[needs you]`, the old owner's cards close, and `questionFor` takes it off
   their Waiting tab); a priority changes it (the request stays on its people's pool, `runsFor` untouched; an answer
-  moves it, as a note in their turn does, while keeping the previous reachable GitHub token if the answering owner's
-  token cannot reach the request's repository: w9511, `docs/vault.md` section 10). The log quotes the acting owner's own message (`Lothsahn (an owner, on Ben's
+  moves it, as a note in their turn does, while keeping GitHub attribution — token, commits, PR opener and merger — on
+  the request's creator: w10192, `docs/vault.md` section 10). The log quotes the acting owner's own message (`Lothsahn (an owner, on Ben's
   request, in their own words: "…")`), and the request's people get `[from another owner] Lothsahn answered the question
   on it: <note>, on your w1 "…"` with those words. A non-owner's request, and a question that waits on a non-owner,
   stay theirs. Tests: `w3606:` in `server/orchestrators*.test.ts`.
@@ -611,6 +620,11 @@ Between owners (the `owner` role, `Orchestrators.isOwnerRole`; non-owners keep t
   (`personWaitSettled`) counts the answer as theirs and the card leaves the Waiting tab for both owners at once.
   Tests: `server/ownerAnswers.test.ts`, `w4238:` in `server/workState.test.ts` and `server/orchestrators*.test.ts`,
   `e2e/waitingCards.spec.ts`.
+- **A note that leaves the question open says so** (w11193). Lothsahn's click on Ben's w11104 was filed as a plain note and
+  their orchestrator told them "Your yes is recorded". A note that answers nothing while a question is open on the request
+  now returns `IT DID NOT ANSWER THE QUESTION OPEN ON IT` with what would (the owner's own words quoted in `words`), and the
+  request's log line says `(its open question is not answered by it)`. Why the click was not counted: "Whose turn it is",
+  below (a message sent as a turn ends). Tests: `w11193:` in `server/orchestratorsAsks.test.ts`.
 - **A resume held by its computer's hold moves** (w4238, w4125: worker fb20b1ad was answered at 20:02 UTC and released
   from BEAST, then its resume queued for 5 h behind BEAST's crash hold, shown Waiting on input). A queued resume whose
   only hold is "<machine> is on hold (…)" and whose sandbox was released goes to `roomMove` (`server/resumeMove.ts`
@@ -675,7 +689,7 @@ workers are working on vs which are waiting on input"). It is derived live from 
 | **Stalled** | still not decided (`new`) 5 minutes after FF Factory offered it to the dispatcher again: the blocker watch re-offers a request left undecided for 15 minutes, and again every 15 minutes while it stays undecided (w8685: once, before, and 18 requests sat up to 5 h on 2026-12-06 after that one offer was lost), with the line `Offered again by FF Factory (w2217)` and a log line (w2217: w2192, a pair run, sat 3 h as Working, now Queued, with no decision) | "undecided for N min" and when it was offered again |
 | **Queued** | queued for capacity (`queued`) | for which computers; and, flagged in red (`WRONG` in list_work), the computers that have room when one that could take it does |
 | **Paused** | its worker wrote `wNNN: paused: <why>` (or answered a wrap-up with it): it set the request aside until the request it is on first is done (w915) | "worker ab12cd34 on w911 first"; ends when that request closes or the worker says DONE for it, or the worker is sent this one again |
-| **Merged, follow-up pending** | its PRs merged, none is open, and it is still open | the cleanup's own reason ("still open: its brief asks for a step after the merge"), or that the cleanup has not looked yet |
+| **Merged, follow-up pending** | its PRs merged, none is open, and it is still open | the cleanup's own reason ("still open: its brief asks for a step after the merge"), or that the cleanup has not looked yet. Stalled instead once every worker of it is stopped or gone for 10 min with no check-in or wait to bring one back (w10691) |
 | **Stalled** | anything else: nothing works on it and nothing waits on a person, as soon as that is true | why: the cleanup's stall reason, an open PR nobody is on, its worker moved on to another request, finished its turn or stopped (and when), or no worker was ever started |
 
 **The Latest line never shows a question already answered** (w2433). A request's `outcome` (its Latest line in
@@ -753,7 +767,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
    - **A person's drain is `hold_machine`** (w5878). When a person asks to hold new work off a computer and let its
      workers finish (lothsahn on w5814: "Hold new work on LothDesktop and let the running workers finish"), the dispatcher
      calls `hold_machine` (a user-asked tool: pass the work_id of their request) with the computer, `action: hold`, the person's words quoted and who said them (`hours` to lift
-     it by itself, `except` for requests they let through), never a note only: a hold kept in notes reached no automatic
+     it by itself, `except` for requests they let through, `scope: agents` when its CI runners are to go on, w11510), never a note only: a hold kept in notes reached no automatic
      move, and the w2046 moves put w5838, w5857, w5863 and w5834 on LothDesktop in 80 minutes. It holds what `placement.hold`
      holds except the resumes of the workers already there; `hold_machine lift` ends it ([machines.md](machines.md),
      "A person's drain").
@@ -762,6 +776,13 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      line until the dispatcher's `hold_machine` (with that work_id, which its guard lets through) sets it. Every hold and
      setting change returns a live read-back; nobody tells the person it is held before the read-back shows it HELD.
      ([machines.md](machines.md), "A person's hold reaches what sets it").
+     - An ask that changes nothing is answered ALREADY IN FORCE and is neither recorded nor spent; `scope` and `except` are
+       compared too (w11585). `except` replaces the list in force. Only the person's own words change what a hold in force
+       lets through: an ask without them is refused, not left for the dispatcher.
+     - Words the person wrote in All projects count here when `route_to_project` carried them as `person_words` and the hub's
+       signature verifies: the project keeps them on the chat (`routedWords`, 72 hours) and `update_work hold`, quoting them
+       verbatim, sets the hold, its exception or its lift at once. A quote without that signature is refused. No other gate
+       reads them.
      `placement.avoid` is softer: an avoided computer takes work when nothing else has room, so it does count as room.
    - **A computer's work settings are `machine_settings`** (w8509; lothsahn: "you should be able to control all 3
      settings ... so you can adjust load on machines dynamically as things change"). The dispatcher and a person's
@@ -769,8 +790,16 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      or `noGpuWork` (no Unity editor, game player, player build, window, capture or timed run; CPU builds, tests and FFU
      work still go) `on` or `off` for a computer with a `why` (quote the person's words when a person asked), or back to its
      `default` (LothLaptop: noLoadTests and noGpuWork; BEAST: noLoadTests). It persists across portal restarts, is logged with
-     who and why, steers only new work and never ends a running worker; `list_machines` shows all three for every computer,
+     who and why, steers only new work and never ends a running worker; `list_machines` shows them for every computer,
      and `machine_settings` with only `machine` reads them back ([machines.md](machines.md), "A computer's work settings").
+     **`noNewHeavyWork`** (w11267) keeps new heavy work (FFU or Unity builds, editors, play, timings) off a computer while light
+     agents still start there. Set it, never a note on a request, when an owner asks for that: automatic placement reads no
+     notes. The dispatcher passes the owner's open request as `work_id`; it lifts itself when that request closes, or give
+     `until` (a time) or `until_request`. FFU workers waiting there for a slot keep their places for up to a day (w11596). For one request that must run there anyway, ask an owner on a card ("May w123 run its
+     heavy work on m5?"); their orchestrator records their words with `update_work` `heavy_work_yes`.
+     An owner who wants one load test on a computer with noLoadTests on does not need the setting changed: ask them on a card
+     ("May w123 run its load test on beast?"), then their orchestrator records their own words with `update_work`
+     `load_test_yes` and `words` (w11163; machines.md, "An owner's yes for one load test"). The dispatcher cannot record one.
    - **A reserved computer is named too** (w1643, config `placement.minPriority`, [machines.md](machines.md), "Placing
      work"). A computer reserved for high or urgent work is room only for a request whose priority now reaches its level:
      a normal request queued while only it has room is correctly Queued, its reason reads "beast has room but takes urgent
@@ -789,7 +818,9 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      reason; `roomForWork` (`server/placement.ts`) applies it for the WRONG flag, the capacity ping and `decide_work queue`,
      and `workLive` for list_work and the page. Such a request reads "queued for capacity: no computer that could take it has
      room; m5 has room but cannot take it: m5 is a Mac, which refuses the multiplayer client its MP scenario starts (w665)",
-     the ping lists it under "Queued with no room for them now" with that reason, and `decide_work queue` takes it.
+     the ping lists it under "Queued with no room for them now" with that reason, and `decide_work queue` takes it. With a
+     long queue the ping stays short (w10887; the dispatcher's averaged 14,730 tokens, 40% of what filled its context,
+     measured 2026-12-24): the first 20 fitting requests in full, the rest as ids in the same order, each reason once.
    - **FFU work queues while a drive is low** (w3396, asked by Ben: "Refuse or queue a new cargo worker while its drive
      has under about 30 GB free"). A request whose `repo` is Final-Factory/ffu (`isCargoRepo`) builds Rust, and one clean
      debug test build wrote 14.1 GB of target on BEAST before ffu PR #381 (5.5 GB after; measured, 2026-11-07). Each
@@ -798,6 +829,13 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      work, so the request reads "lothdesktop: its sandbox drive has 12.5 GB free, under the 30 GB a new FFU (cargo) worker
      needs (w3396)" and stays Queued. start_agent refuses the dispatcher the same (unless `disk_cleanup`). Unknown free
      space fits. Other work is not held by it: the host guard's 20 GB and 10 GB lines (hostHealth) still apply to all.
+   - **Work that builds no FFU checkout is not FFU build work** (w10337). A standalone repro program filed under
+     Final-Factory/ffu (w10329) waited hours for 30 GB of free space and an ffu build slot it never needed. `isFfuCargoWork`
+     (`shared/capacity.ts`) now answers no for a request marked `decide_work ffu_build: false` (`WorkItem.ffuBuildMark`; true
+     marks it as build work whatever its words say), and for one whose title, brief or start prompt says outright that the
+     work needs, uses, takes or builds no ffu slot, checkout or build (`saysNoFfuBuild`). It then needs neither a slot nor
+     the 30 GB; the host guard's own disk lines still hold. Ledger notes are not read for it: "waiting on CI, uses no ffu
+     slot" is about that hour. A computer barred from build work (`noBuildWork`) still goes by the repo and the words.
    - **FFU rows on the same files run at once, each told of the other** (w5197, lothsahn, 2026-11-23: "Let FFU look requests
      run at once; each merges main before pushing, and the later PR fixes conflicts"). w4553 had held an FFU request Blocked
      while other FFU work in flight edited one of its files: five look requests on `crates/ffu-render/src/mesh.wgsl` (w5147,
@@ -826,6 +864,9 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      room all goes ahead of it reads "biscuit has room, but it goes first to w1917, ahead in the queue (urgent first, then
      the oldest): it starts when more frees", is not flagged, and may be queued (its note says the same). list_work, the
      page, the flag and the queue gate read the one function.
+     An FFU request with no computer to start on says first what is missing, by computer (w10898, `ffuMissingText`):
+     "queued for capacity (it needs a free build slot on biscuit or m3, or disk space on beast)", memory likewise when that
+     alone keeps new agents off a computer.
 
    **"Has room" is one test.** `roomNow` (`server/placement.ts`) returns the room for each kind of work and the held
    computers, built from the same `hasRoom` / `busyReasons` that print BUSY or ROOM in the Capacity block of
@@ -837,7 +878,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
    editors, while the ledger log still said "lothdesktop has room". The portal journal shows why: the flag lines in a
    request's log are stamped when they are written, and `ledger: queued while a computer has room` fired for
    lothdesktop at 01:11 UTC and for beast at 04:44 UTC; a line read hours later looked current. A flag now carries the
-   computer's numbers at that moment: "lothdesktop: 2 of 6 sandboxes free, 6 live agents of 10, RAM 63% at this time".)
+   computer's numbers at that moment: "lothdesktop: 2 of 6 sandboxes free, 6 of 10 agents, RAM 63% at this time".)
 
    **When room is re-checked, and what starts a queued request.** Nothing starts a queued request by itself: the
    dispatcher does, when it hears about room.
@@ -869,10 +910,15 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
    - **One start of a request at a time** (w2548, `Agents.startUnderWay`, `Agents.workersOn`): `start_agent` with a work_id
      is refused while FF Factory's own timed leg start (w2055) or another `start_agent` is starting it ("w2547 is being
      started already: FF Factory is starting it itself on lothdesktop now"), override or not, and without
-     `override_duplicate` while it has a worker, one just started included (its status reads "stopped" until its process
+     `another_worker` while it has a worker, one just started included (its status reads "stopped" until its process
      runs, while its brief waits on an attachment's download or a held pool: the miss of 2026-10-29). Each start holds the
      request from its checks until its worker is linked and checks again after its one wait (the sandbox hand-over), in the
      same run as the start, and the timing order's pass skips a request a `start_agent` holds or that has a worker.
+     Auto-dispatch, a room move and a new session in a worker's sandbox hold it the same way (w10922, `claimStart`), taken
+     before any slow step (a light folder, attachments) and let go when the start ends or fails; it lives in memory, so a
+     portal restart leaves none behind. `override_duplicate` covers other requests only: on 2026-12-24 one given for an
+     overlap let a second worker onto w10842 three seconds after auto-dispatch's. The second check refuses a worker that came
+     while the start waited, whatever was passed.
    - **A busy sandbox's branch never moves for new work** (w1607: w1602's `extra_agent` start switched beast/slot1 under
      w1440's Unity batch build). Busy is a worker there mid-turn, between turns with a background job (a build, a test,
      a bench: "Working: … between turns"), or a timed run from its folder holding the machine's bench lock
@@ -1058,6 +1104,15 @@ without one means it is off or failing, worth a person's look.
   through <m>'s drop (its daemon reports it running)"), and the blocker watch counts a machine online only after its hello
   on the current link (`BlockerFacts.online` is `Machines.hasHello`). A worker not in the hello's `live` list keeps its gate
   and is resumed by it as before.
+- **A crash hold needs the computer's own word that it restarted** (w3740, w11611). When a computer drops unplanned under a
+  worker with a game player or timed leg there, `workersCutOff` keeps an `unproven` hold in the ledger: nothing refuses on
+  it and nobody is told, since a restart of either portal, a daemon update and a network loss look the same from here. The
+  daemon's next hello carries the boot time (`bootedAt`), and `Orchestrators.settleCrashHolds` decides, before any worker is
+  resumed: a boot after the portal last heard from the computer (5 minutes allowed for clocks, and never the boot it already
+  had) makes the hold live, on the request's log, in the guard and in the worker's resume; the same boot ends it in silence.
+  A daemon that sends no boot time holds nothing. A hold already announced that proves false is ended and its worker told.
+  A GPU or login-session crash with no reboot makes no hold. The portal's journal says each verdict on a `crash check: <m>`
+  line: `restarted (booted ..., last heard ...): crash hold on wN` or `did not crash, only its link dropped (...)`.
 - **A machine offline long is named to the dispatcher** (w2433). Once a cut-off gate is older than config
   `ledger.offlineNoticeMinutes` (default 60, at least 5) and its machine is still offline, the blocker watch
   (`Orchestrators.noticeLongOffline`) sends the dispatcher one `[ledger] <m> has been offline N min …` per machine: each
@@ -1070,6 +1125,15 @@ without one means it is off or failing, worth a person's look.
   (c37a6ec0) waited from 06:13Z and went at 07:33Z the same way. A gate's resume carries its request (`resumeOf`, through
   the wake and the send queue); when it is due and the request is Blocked again, `Orchestrators.staleResume` keeps it on the
   request (`heldCheckIns`, `resume: true`) and the new gates' clearing hands it back. A closed request drops it.
+- **A cleared wait wakes the worker that registered it** (w11607). w10955 on 2026-12-26: 8fa88960 waited on the CI of ffu#3577,
+  #3688 and #3330; #3330 failed, #3577 passed, and #3688 was w11459's, so that wait became a wait for its merge (w5845),
+  which named no worker. The request was then unblocked by handing a kept resume to the older 6a91a5b2, stopped on the
+  offline m5; 8fa88960 was never woken and the request read Stalled. Such a merge wait now keeps its worker (`setBy`, read by
+  `gateSetter`), so it is that worker's wait in every rule. **Several CI waits, one failed**: the worker is still woken once,
+  when all its own waits have cleared (w754), told of the failure (`failedBeside`). A merge wait handed to it this way never
+  holds that back: when only such waits are left and another of its waits has cleared (`clearedBeside`), they end, and it is
+  woken at once with every result and told whose the other pull request is (`Orchestrators.handPrGate`, `gatesCleared`).
+  Tests: `server/w11607ClearedWait.test.ts`.
 - **A resume obeys the account pool and the machine hold (w1375, w1376).** Every resume (a limit or restart resume, the ledger
   cleanup's revival, a CI or blocker unblock, a dispatch follow-up, `message_agent`, a check-in) goes through one
   `SessionManager.send`. A worker whose Claude token is retired or used up restarts on its person's usable account first (Ben's
@@ -1219,7 +1283,7 @@ without one means it is off or failing, worth a person's look.
       file the five build requests myself, because none of my tools can create a request"; that turn followed a note, so
       no `[worker update]` went out, the line matched neither route above, and the ledger cleanup's "is it done?" closed
       w2194 on its DONE. Nothing was filed until 2026-11-03. Now a worker hands follow-ups up with `hand_up_requests`
-      (one item per request, title and brief), and a report that says it could not file them (`unfiledFollowUpsIn` in
+      (one item per request, title and brief, and its repo and attachments: w10341, below), and a report that says it could not file them (`unfiledFollowUpsIn` in
       `shared/workState.ts`: "I couldn't file the five build requests", "none of my tools can create a request") counts
       as a hand-up too. Only the worker's own first-person words count, outside quotation marks (w2977): w2969's own
       report described the mechanism ("a worker that can't file a follow-up request now hands it up") and quoted the
@@ -1240,6 +1304,13 @@ without one means it is off or failing, worth a person's look.
       call under the same rule as before (its person's words or a standing decision, else ask). The `[follow-ups to file]`
       message names it when the hand-up carries briefs (a report-only hand-up still says request_work) and says to answer
       a message from the person waiting in that turn first. With `drop` it drops them instead (w6581, below).
+    - **A handed-up item carries its files and its repository** (w10341, lothsahn). On 2026-12-23 w10328 handed up ten FFU
+      audits whose briefs named attachment ids; `file_follow_ups` passed on title and brief only, so w10339 was filed with no
+      files and, with no repo, guessed to need a game sandbox. An item of `hand_up_requests` now takes `attachments` (ids; one
+      the store lacks is refused at the hand-up) and `repo`, and `file_follow_ups` and the card's File pass both to
+      `request_work`. Without a `repo` the request is filed in its parent's (`WorkItem.repo`), a report-only hand-up too: a
+      follow-up in another repository must name it. A file retention deleted before the filing is left out and named.
+      Tests: `w10341DeclinesHandUps.test.ts`.
     - **Handed-up follow-ups never leave a merged request waiting for days** (w4352, lothsahn). On 2026-11-15 about 20
       requests, most of them Ben's, sat 5 h to 8 days with their PRs merged, waiting on an orchestrator: the one reminder
       came at 6 h, and a stalled request was never reminded at all (`followUpStep` skips it). Now the ledger cleanup's
@@ -1291,6 +1362,7 @@ without one means it is off or failing, worth a person's look.
       waiter's worker last stopped (or after its last gate went) is refused with that report (`reportedAlready`): a gate
       counts only reports after it is set. `read_work` names the follow-ups a request handed up, each with its id and
       state ("Handed-up follow-ups: filed w7406 [done] …"), and the worker may read them. Tests: `w7433ClosedWait.test.ts`.
+    - **Handed-up follow-up waits tie on filing, ignore the 3-day report window, resume on drop, and hand back when offline/gone (w10144).** w6806's worker `da3eb6a7` handed up its independent review on 2026-12-05 and stopped with `"w6806: still open: blocked on the follow-up I handed up"`; the review was filed as `w9587` 12 days later on 2026-12-17 and closed `PASS` 5 min later, but `BlockerWatch.recordReportedWaits` skipped reports older than `REPORTED_WAIT_MS` (3 days), so nothing gated `w6806` on `w9587` or resumed `da3eb6a7`. Now `countFiledFollowUp` ties a stopped (or gone) waiting worker directly to the newly filed request (`tieHandUpWait`) with no 3-day age cutoff (and `recordReportedWaits` likewise exempts handed-up waits, including when the session is gone). Dropping unfiled follow-ups (`dropFollowUps`, `dropHandUps`) resumes a waiting worker with `[follow-up dropped]` and the reason (`resumeDroppedHandUpWait`). When a handed-up follow-up closes, is cancelled/declined, or is dropped while the parent worker's machine is offline or its session is gone, the parent is handed back to the dispatcher (`handBackToDispatcher` / `unblock`) to place on an online machine. Workers that handed up a brief without waiting on it are never resumed, and no wait is resumed twice. Tests: `w10144HandUpResume.test.ts`.
     - **Declined work is kept, and a filing of it again is held (w7316).** lothsahn decided on 2026-11-30 (about 17:15
       UTC) not to file w6780's leftover follow-up ("move one big flying station's buildings in parallel"); w6780 was
       closed, so nothing recorded it, and seven hours later the same idea was filed as w7302, the overlap check naming
@@ -1314,6 +1386,18 @@ without one means it is off or failing, worth a person's look.
       AGAINST EARLIER", with the override's words or "Ask its person before starting it"); a worker's `read_work` of a
       request shows "Decided against earlier" with every matching decline but its own cancel. Tests:
       `w7316Declines.test.ts`.
+    - **Only a person's own cancel is their decline** (w10341, lothsahn). On 2026-12-23 lothsahn's orchestrator cancelled
+      w10339 to file it again with its attachments; that was kept as lothsahn's decline, stayed after w10339 was reopened,
+      and held the refile and nine sibling audits. Now an `update_work` cancel records a decline only in a turn its person
+      started, or by their click on a message proposing it (`reactionTurn`); in any other turn the answer says none was kept
+      and names `record_decline`. Reopening a request withdraws the decline its cancel recorded (`DeclineStore.withdraw`, in
+      `Orchestrators.reopened`): one that is the person's own (`Decline.own`) goes only when they reopen it in their own
+      words, and otherwise stays, named in the request's log, so an orchestrator cannot lift a person's decline by reopening.
+      Declines of other ideas from that request (dropped follow-ups) stay. Two titles that are shares of one split (both say
+      audit, sweep or survey) and name different areas do not match (`otherArea`): areas are compared in the labels before
+      the colon, or in the one place that differs. A new label on a title that is no such share is still the same work, and
+      held. At load, cancels kept before this whose request was reopened later are dropped once. Tests:
+      `w10341DeclinesHandUps.test.ts`.
 - **If the blocker fails, it is flagged.** What it waited on stalled, or did not clear in its time: the request stalls
   (`stalled.kind` `blocked`) with the reason, for its people to close or reopen. What it waited on was declined or
   cancelled without delivering: a person must decide now, so it becomes a question to its requester (Waiting on input).
@@ -1357,7 +1441,7 @@ without one means it is off or failing, worth a person's look.
   `question.at`), stamped `(w3615 repair)`; a question asked after the decision stays.
 - **A worker whose request waits only on other requests or PRs does not poll** (w754; w750's worker polled `gh pr view` every
   20 to 25 minutes with `wake_me`, and a pending check-in made the ledger say Working). Three parts:
-  1. **The signal is structured**: the worker tool `blocked_on` ({requests?, prs?, what, request?}; `Agents.declareBlocked` →
+  1. **The signal is structured**: the worker tool `blocked_on` ({requests?, prs?, ffu_slot?, what, request?}; `ffu_slot`: ffu-sandboxes.md, "Waiting asleep"; `Agents.declareBlocked` →
      `Orchestrators.workerBlocked`) blocks the request on those (`by: worker <id>`; `prs` are `pr` gates), cancels the
      worker's check-in and tells it to end its turn. The dispatcher's `decide_work block` is the other way in. The backstop
      for a lost call is the report's `still open:` line (`BlockerWatch.recordReportedWaits`): a stopped worker's line that
@@ -1374,7 +1458,7 @@ without one means it is off or failing, worth a person's look.
      so there is no blocked → unblocked flip; the daemon's guard lifts its own low level on the sandbox volume at the
      same margin (machine/hostGuard.ts `sandboxFloor`, not daemon.json's `hysteresisGB` 10), so a resumed worker is not
      refused with "disk space is low ... new agent processes wait" at 24 GB over a 15 GB line. It
-     reads the portal's pool setting, not the daemon's own level, which can use daemon.json's stale `disk_warn_gb` for
+     reads the portal's pool setting, not the daemon's own level, which is the standard 15 GB (w10337) for
      the seconds after a daemon restart. On 2026-11-07 five lothdesktop workers paused at 07:07Z sat Stalled with no
      gate and were resumed only by hand after V: had 28 GB free at 07:58Z. `blocked_on` with `disk: true` is refused
      while that same reading is at or above the line (w4257, `diskAboveLine`): the `[disk critical]` notice
@@ -1459,7 +1543,12 @@ without one means it is off or failing, worth a person's look.
      into its resume instead (w1094). A worker that is gone, or a check-in that cannot be armed, falls back to the
      dispatcher. A gate a worker set cancels that worker's check-in only, not those of the request's other workers
      (w1094). Any other end of the block while the request stays open (a start, a message, a stall, a question) hands the
-     held check-ins back too (`Orchestrators.stamp`, w1094); a close drops them.
+     held check-ins back too (`Orchestrators.stamp`, w1094); a close drops them. **A hand-back counts only when it can be
+     delivered** (w11607): one whose worker's computer is offline, paused or on hold (`Agents` `wakeHeld`) stays in
+     `heldCheckIns` (`kept`, logged) and never makes the request `active`; with nobody else to resume, the dispatcher is
+     told. Each blocker watch look (`Orchestrators.sweepKeptCheckIns`) hands it back once the computer takes work, or drops it
+     with a log line once outdated: its worker left the request, is done with its part or had a turn since, a new worker
+     took the request, or the request closed.
 - **How the portal learns that CI finished** (w1094). It polls; no GitHub event reaches it.
   1. *Reading.* The blocker watch (`server/blockerWatch.ts`) looks every minute, and at once when a gate is set. It reads
      each `ci` gate's pull request at most every 2 minutes (`CI_EVERY_MS`), on the GitHub token of the person the first
@@ -1478,7 +1567,14 @@ without one means it is off or failing, worth a person's look.
   4. *The sweep.* Each resume is recorded on the request (`WorkItem.gateResumes`) until the worker's transcript shows the
      message. A worker with nothing pending for it 5 minutes later (`RESUME_SWEEP_MS`; no check-in waiting to fire, no
      message waiting for a sandbox, no turn running) is resumed again. Each retry logs `ledger: SWEEP: …` as a warning and
-     adds a line to the request's log. After 3 tries the dispatcher is told. A request still Blocked on CI that finished
+     adds a line to the request's log. After 3 tries the dispatcher is told.
+     Until the worker takes it, the request is **Blocked** on that computer ("pc is being updated", "pc is offline", or
+     "the message has not reached it"), not Stalled, and nothing that waits on it gets a `may wait forever` notice
+     (w11625, `resumeComing`). That holds for 25 minutes from the first resume (`RESUME_LATE_MS`): on 2026-12-26 a
+     computer's update took 16 s to 16 min 4 s, with its link down for 2 s to 3 min 26 s (portal journal). Past that, or
+     once the 3 tries are used up, it is Stalled and the notices go. A try made while FF Factory updates that computer
+     does not count, so the resume still goes afterwards. A resume that finds the computer offline waits in the send queue
+     and goes when its daemon is back. A request still Blocked on CI that finished
      more than 5 minutes ago is logged as `blocker watch: SWEEP: …` too. One request that throws no longer ends the
      watch's look for the others, and the first look after a restart no longer crashes (the journal at 03:01Z showed
      `Cannot access 'usage' before initialization`).
@@ -1565,7 +1661,7 @@ without one means it is off or failing, worth a person's look.
 | `shared/workState.ts` `workLive` | status `new`, the dispatcher deciding (was "Queued") | Working |
 | `shared/workState.ts` `workLive` | status `queued` (was "queued it for capacity", whatever the note said) | Queued; WRONG when a computer that could take it has room |
 | `shared/workState.ts` `workLive` | status `blocked` with its blocker | Blocked on the blocker |
-| `shared/workState.ts` `workLive`, `server/sessions.ts` `send` | a held message: agent cap or sandbox (`machines.ts` `placeFull`, `capFull`), placing again (`placeAgain.ts`) | Queued |
+| `shared/workState.ts` `workLive`, `server/sessions.ts` `send` | a held message: agent limit or sandbox (`machines.ts` `placeFull`, `capFull`), placing again (`placeAgain.ts`) | Queued |
 | the same | a held message: machine offline (`placeAgain.ts` "is offline"), a held brief its daemon refuses (outdated, offline, guard) | Blocked on the machine |
 | `shared/agentState.ts` `agentState` | agent between turns: job, check-in (was "Waiting") / held message | Working / Queued or Blocked |
 | `server/orchestrators.ts` `decide` | `queue` (was free text "it waits (say for what)") | Queued, capacity only, refused with room (w1089: for the kind of work it needs; a held computer is named, not counted) |
@@ -1692,7 +1788,7 @@ While a hold is in place:
   that an earlier hold gave back is caught the same way by a new one.
 - A worker whose CI failed on another gate (in the same look, or earlier while it still waited on this one) is never
   held: the failure wakes it as ever. So is one whose other CI wait cleared earlier with any other real result (passed,
-  hung, conflicts, no run: `resultBeside`, below). An earlier failure is kept on its remaining CI gates (`failedBeside`, the
+  hung, conflicts, no run: `resultBeside`, below). An earlier failure is kept on its remaining gates (`failedBeside`, the
   failure's reason), so a later cancel wakes it as a failure that names the earlier one, never as "cancelled, do not
   re-run".
 - Its CI gates are set aside (`WorkItem.ciHeld`), and one `pr` gate marked `ciHold` stands in for each worker whose
@@ -1711,8 +1807,9 @@ While a hold is in place:
 The hold clears when all its PRs have merged (or closed), when it is lifted, when its request closes, or after 24 hours.
 Then:
 
-- Each held request gets its CI wait back, oldest first, at most one a minute (the first at once). It stays Blocked on
-  CI. A wait keeps its own start time, so a run that hung before or during the hold still wakes its worker 6 hours after
+- A wait that merges on green goes straight back into the CI queue, as after a trunk hold (w11474, "The trunk-red
+  hold and mass merge mode" below). Every other held request gets its CI wait back, oldest first, at most one a minute (the first at
+  once). It stays Blocked on CI. A wait keeps its own start time, so a run that hung before or during the hold still wakes its worker 6 hours after
   it was set. One whose runs were read cancelled while held (`heldCancelled`) starts its clocks again at its re-run, when
   the blocker watch sees it running (held or not), or, with no re-run seen, when the hold gives it back: an owner's
   re-run hours into a hold is not "hung", and a re-run that does hang wakes its worker 6 hours after it started.
@@ -1792,22 +1889,69 @@ it holds:
   is one the break was read on, does not wake its worker. A failure of the worker's own still wakes it at once.
 - Queued and running PR gate runs are cancelled. That frees runners; their result was already known. A run created
   before the first one seen failing on the break is spared: it may be on the trunk before the break.
-- Never cancelled, and never held: a pull request that changes the broken file, or has `fixes-trunk` in its title or
-  labels (the fix, `isFix`); the trunk's own runs; release and tag runs; anything not a `pull_request` run.
+- Never cancelled, and never held: a pull request linked to an open red-trunk request (or a revert branch), one that
+  changes the broken file, or one with `[fixes-trunk]` in its title or the `fixes-trunk` label that is tied to an open
+  red-trunk request (by its `Request:`/`Part of:` line, title id, or branch name, so an ordinary PR cannot bypass a hold
+  just by adding `[fixes-trunk]`, w11438); the trunk's own runs; release and tag runs; anything not a `pull_request` run.
 - Merging is never blocked. The hold cancels and holds CI only; it never touches branch protection or merge queues.
+
+- One other pull request run goes through as a **probe** (w10270, `pickProbe`): created after the newest failure, one
+  already running first. If it passes the broken test (or builds, for a build break) the hold clears; if it fails, or says
+  nothing within 10 minutes of finishing, the next run takes its place. No probe runs beside a mass merge.
 
 It clears at the first of:
 
+- a pull request that fixes it merged after the newest failing run was created: one of the hold's fix request, one of any
+  request that names the broken test, or any trunk commit whose diff names it (w10270);
+- the probe passed;
 - the trunk changed the broken file since the break's base commit (the fix or a revert landed);
 - a trunk run started after the hold began built and linted it (`trunkBuild` in server/repoCi.ts: ffu's `ci.yml`
   `check (Linux)` and `check (Windows)` test build, clippy inside it; FinalFactory's `main.yml` "Test in editmode"),
   read while it still runs, or passed whole. Its tests are not waited for: ffu's main batch failed its GPU test legs all
   night on 2026-12-17 after it built again, and `mainhash.yml` runs no clippy;
+- 45 minutes have passed with no new failure on it (`TRUNK_QUIET_MS`, w10270);
 - 6 hours have passed.
 
-Then each held worker is woken once, a minute apart, oldest first. It is told the trunk builds again, not to re-run its
-old runs, and to run `ff-pr push --merge-base` (`trunkLiftText`). Two new failures on the same error after a clear hold
+Then every held request gets its CI wait back at once (`giveBackCiHeld`, w11474): with its merge on green, at the time it
+was first set, which is its place in the CI queue. No worker is woken. The queue merges today's trunk in and starts one
+fresh run, as runners free up; it wakes the worker only when that merge conflicts. A run that failed on the break itself is
+moot and started again the same way. This holds whatever else holds by then: under a second hold the queue is paused, and
+the wait keeps its place until that one clears too. Each request is saved by itself, so a restart half way goes on with the
+rest. Until 2026-12-25 each worker was woken instead, one a look (about 3 minutes), and none while another hold held: 13 ffu
+requests still waited 95 minutes after their mass merge's hold had cleared. Only a wait the queue cannot restart (set with no
+head) still wakes its worker, a minute apart, to run `ff-pr push --merge-base` (`trunkLiftText`). Two new failures on the same error after a clear hold
 again. Failures from before the clear are not counted, since their base is the trunk before the fix.
+
+**A broken test (w10234, w10270).** The hold is also set when three branches' gates failed the same test within 2 hours
+(`detectTestBreak`, from the test history), the same for ffu and FinalFactory. On 2026-12-23 `ffu-trunk-4` held ffu's
+CI for 36 minutes over a test that hung now and then, 33 of them after its fix (#3084) had merged. So before it holds
+(`verifyTestBreak`):
+
+- A test program that was killed is recorded as `<crate>/<bin>::(binary)`, whichever test hung. It counts under the tests
+  its message names as running (`testsOfFailure`), and under none when it names none.
+- Runs are ordered by when GitHub created them, since a run tests the trunk as it was then. Failures from before a fix
+  landed do not count.
+- Failures from before the test last passed on the trunk do not count: a trunk run passed it, or gates of two different
+  branches did, a fix's own branch left out (`passEvidence`). If it passed between its failures it fails now and then: one
+  fix request is raised or filed at `high` (`ensureFlakyFix`), and nothing is held.
+- A pass on one OS does not excuse a failure on another (w10855). The OS comes from the run's mode (`gate-Windows`);
+  FinalFactory's modes name none, so there nothing changes. When three branches fail the test on one OS and it has not
+  passed there on two branches since, while the other OS passes it, it is broken on that OS only: one fix request is
+  raised or filed at `frantic` (`ensureOneOsFix`), and nothing is held. On 2026-12-23 `session_end` was broken on Windows
+  for 163 minutes, and Linux's passes hid it. `oneOsBreak` in server/trunkWatch.ts is the one place that decides this, and
+  its comment says how to hold instead.
+- When the test passes on the trunk and each failing branch's message names a file or identifier that no other branch's
+  does (`failForOwnReasons`, w10855), each has its own mistake to fix, as with a test that checks a list
+  (`tick_census`): nothing is filed. Numbers, times and an absolute path's folders do not count as a difference.
+- Before a "fails now and then" request is filed, CI's own reruns are read from the failing runs' gate logs (w11144). A
+  failure that failed again alone and passes at its base is that pull request's own, and one that fails at the base of a
+  stacked pull request is that base's: neither counts towards the three branches (`ownFailure`). One that passed alone, has
+  no verdict, or fails on the trunk itself counts as before. The log calls any base "main's tip", so the pull request's base
+  branch and the commit decide. Holds do not use this.
+- With an open fix whose gate is green and which can merge, nothing is held: merging it is all that is left.
+
+A hold on a test also clears when the test passes on the trunk by the same measure. Replays of those days are in
+server/w10270TrunkHoldFalseHolds.test.ts.
 
 **Mass merge mode (an operator's call, never automatic).** Merging many pull requests at once is very disruptive.
 Each merge moves the trunk, so every open PR's CI and every trunk run is out of date at once. On 2026-12-17, w9674 (the
@@ -1824,23 +1968,35 @@ The runbook, in order:
    the green and near-green ffu PRs"). Before the first merge it calls `ci_hold` with `mode: "mass-merge"`, `repo`,
    `request` (the batch request) and `why` (the operator's words quoted), in the operator's own turn or with `words`.
    The tool answers "Started mass merge wNNNN.hN … Held now: …".
-3. **FF Factory**, at once and then every 2 minutes: holds every CI wait in the repo, as under any hold. It cancels
-   every queued or running PR run except the batch request's own gates, and cancels the trunk's own runs (ffu: `ci`,
-   `mainhash` and `culprit` on `main`) started after the hold. Releases are never touched.
+3. **FF Factory**, at once and then every 2 minutes: holds every CI wait in the repo except recognised trunk repairs
+   (w11438). It cancels every queued or running PR run except the batch request's own gates and recognised trunk repairs
+   (linked to an open red-trunk request, a revert branch, or marked `[fixes-trunk]` / `fixes-trunk` label and tied to an
+   open red-trunk request, a blamed merged-in-batch request, or the batch request itself while its trunk check is red),
+   and cancels the trunk's own runs (ffu: `ci`, `mainhash` and `culprit` on `main`) started after the hold. Releases are
+   never touched.
 4. **Batch worker**: merges the batch oldest first, with `gh pr merge --merge` (not `ff-pr merge`, which waits for
    green CI that is now cancelled). It skips any PR that conflicts and lists it. A batch worker never merges a second
    batch under the same hold.
 5. **Batch worker**: after the last merge, tells its orchestrator "batch merged". **Orchestrator**: calls `ci_hold` with
    `merged: "wNNNN.hN"`. No operator words are needed for this step.
 6. **FF Factory**: dispatches the trunk's check once (ffu: `ci.yml` on `main`), at the trunk's tip. If that check fails,
-   it dispatches again only when a new commit lands on the trunk.
-7. **Batch worker** (or a worker the orchestrator files): if the check fails, fixes the trunk in a pull request titled
-   with `fixes-trunk`. That PR's CI runs through the hold. It merges on green. Repeat until the check passes.
-8. **FF Factory**: when a trunk check started after step 5 builds and lints the trunk (or passes whole), the hold
-   clears. Each held worker is woken once, a
-   minute apart, to run `ff-pr push --merge-base`. The orchestrator checks that `ci_hold` (no arguments) shows the hold
-   cleared, then reports to the operator: PRs merged, skipped, runs cancelled (the hold's `cancelled` counts) and
-   workers woken.
+   it dispatches again only when a new commit lands on the trunk. While the mass merge hold is on the repo, or its full
+   trunk check has not finished, any request whose PR the batch merged waits on that hold's full trunk check instead of
+   waking at merge time (w11362): its worker does not queue for a build slot to re-test `main` alone.
+7. **Batch worker** (or a worker the orchestrator files): if the trunk check fails, FF Factory wakes only the merged PR
+   workers whose PR or tests the failure points to (their PR files, failing test names, or explicit PR blame); the other
+   merged PRs keep waiting until the trunk is green. The batch worker (or blamed workers, or a red-trunk request's
+   worker) fixes the trunk in a pull request titled with `[fixes-trunk]` (or with the `fixes-trunk` label) tied to that
+   request. That PR's CI runs through the mass merge hold on the same terms as a trunk-red hold (w11438), and if a PR
+   becomes a recognised repair only after its CI run was already cancelled, FF Factory's CI queue restarts its CI
+   automatically even while the hold is active. It merges on green. Repeat until the check passes.
+8. **FF Factory**: when a trunk check started after step 5 builds and lints the trunk, unmerged held PRs are all back in the
+   CI queue at their old place, no worker woken unless its PR conflicts (w11474), while merged-in-batch PRs keep waiting until the full trunk check
+   passes. When the full trunk check passes, FF Factory wakes each merged PR's worker once with the passing trunk commit
+   and run as its CI evidence (so it completes any after-merge steps and reports DONE without taking a build slot), and
+   any merge-on-green request that left its after-merge report closes by itself with no model turn. A PR merged outside a
+   mass-merge batch still wakes as usual. The orchestrator checks that `ci_hold` (no arguments) shows the hold cleared,
+   then reports to the operator: PRs merged, skipped, runs cancelled (the hold's `cancelled` counts) and workers woken.
 
 Checks before moving on: after step 2, `ci_hold` lists the hold and the queued runs fall (`gh run list --status queued`).
 After step 5, the hold reads "checking". Never set a second mass merge on a repo that already has one. The hold lapses
@@ -1863,6 +2019,151 @@ settings and Actions helpers), and `Orchestrators.ciHold`, `startMassMerge`, `ci
 server/orchestrators.ts. The hold model (`CiHold.kind`: `prs`, `trunk-red` or `mass-merge`, kept on a request or in
 the portal's settings, one record per hold, per repo) is what w9702 (the shared CI priority queue) builds on. Tests:
 server/w9701TrunkHold.test.ts and server/w9701TrunkWatch.test.ts.
+
+### The CI priority queue (w9702)
+
+GitHub hands a repo's queued jobs to its self-hosted runners knowing nothing of request priority, and **not oldest first**
+(the order it was measured to use is below). On 2026-12-17 ffu's PR gate jobs waited a median 36.9 min and up to 9.3 h for a runner (measured), with a frantic
+CI fix (ffu#2686) waiting 61 min behind normal work. And a pull_request run tests the merge GitHub made when it was
+*created*, not when it starts: a run that queued 9.4 h tested main 56 merges old (measured, job 154086732798). Over that
+week, 52% of ffu's gate runs started after main had moved (measured).
+
+FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQueue.ts`, `server/ciQueueWatch.ts`,
+`queue` in `server/repoCi.ts`). Once a minute per repo:
+
+- **Room:** idle online org runners carrying the gate's labels (ffu: `ffu`; FinalFactory: `ffgithubrunners`), plus one,
+  less the jobs queued for that pool by runs the queue does not order, less admissions not started yet; **never fewer
+  than 2 runs** (`QUEUE_FLOOR`). The floor came from the first live day (2026-12-18, measured): without it the room was
+  almost always 0, because FFBox's and scheduled jobs kept GitHub's queue full, and the queue admitted 1 of 17 held-back
+  ffu runs and 0 of 5 FinalFactory runs (3 of them frantic) in four hours. A run must wait in GitHub's queue beside the
+  others to get a runner at all, so the queue's top two always do. A runner that a runner group keeps for the trunk is no
+  room (w10518): `ffu-beast-3` (group `ffu-main-reserved`, only ci.yml on main) lists as online and idle with the `ffu`
+  label and still takes no pull request's job. The groups are read every 30 min; if GitHub refuses, `queue.reserved` in
+  `REPO_CI` names them.
+- **Order:** the PR gate runs of requests Blocked on CI there, by request priority (frantic > urgent > high > normal >
+  low), then oldest wait. Every 4th place goes to the oldest waiter whatever its priority, so low and normal work still
+  moves during a stream of urgent work.
+- **Frantic runs are not raced (w10518):** while a frantic run or a trunk fix waits for a runner, nothing lower joins
+  GitHub's queue, and lower runs queued there are held back, except onto idle runners left over once every waiting job has
+  one. After 45 min of that without a break (`FRANTIC_ALONE_MS`; the longest wait measured for a gate that ran was 40.3
+  min) the oldest lower run gets one place at a time, so a stream of frantic work, or a frantic job GitHub never starts,
+  cannot stop the rest. Runs the queue does not order (FFBox, Ben's pushes, main's) can still pass a frantic one.
+- **Held back:** a run queued in GitHub past the room (and one place more) is cancelled while it is still queued, so no
+  runner time is lost. Its worker's CI wait reads `held back in FF Factory's CI queue, place N of M` and does not wake.
+- **Across restarts (w10624):** each hold back and admission is in the saved state before GitHub is asked, so a portal
+  that stops in the middle of a look (any deploy) knows its own cancels when it starts again. The queue also remembers the
+  runs it cancelled (`cancelled` in its state) until they run again, 7 days at most: a wait set again on such a head gets
+  its place back instead of reading as "cancelled, not failed", and its merge on green stays. Only a cancelled run is
+  started again; one that finished meanwhile keeps its result. (On 2026-12-23 a deploy at 16:06:26Z came seconds after
+  ffu#3196 and #3200 were held back, the state was only saved at the look's end, and both waits were cleared.)
+- **The first look after a restart (w10845):** the queue compares its saved state with the ledger's CI waits. A wait last
+  read as held back that the state does not know is put back at its old place (its run is read from GitHub first; one that
+  was started again is left alone), and stays Blocked until that look succeeds. The log says `WARNING: <repo>: N waits were
+  held back before the restart and are not in the saved queue; M put back`. Held-back waits are read from GitHub at most a
+  fifteenth per look, so a start no longer reads them all at once. (On 2026-12-24 a deploy at 02:24Z kept its 64 hold
+  backs, but its first tick then read every CI wait one at a time from 02:28Z to 02:37:55Z. The queue counted as live only
+  if it had looked in the last 10 min, its look was 10 min 37 s old, and 62 waits were cleared as "cancelled, not failed".)
+- **Admitted** as runners free, in order, on today's trunk: if the branch already holds the trunk's tip its run is
+  re-run; otherwise FF Factory merges the trunk in on GitHub (update-branch), the wait moves to the new head, and that
+  push starts a fresh run. A conflict wakes the worker to resolve, `ff-pr push` and block again; it keeps its place by
+  age. `ff-pr push` merges commits the remote branch has and the clone lacks before pushing.
+- **Early conflict detection and file-overlap concurrency avoidance (w10750):**
+  - *Early conflict detection:* after the trunk moves, each look reads every held-back PR not yet judged on the new tip via GitHub's PR
+    mergeability (retrying on the next look when GitHub answers `null` while computing). A PR that conflicts with the
+    trunk wakes its worker immediately while keeping its queue place by age, at most 8 workers a look, capped at 2 early wakes per PR with a
+    30-minute cooldown so one PR is not woken on every merge.
+  - *File-overlap concurrency avoidance:* within the same priority tier, admission skips a held-back PR whose changed
+    files overlap an already in-flight or admitted PR if another held-back PR in that tier does not overlap, up to 3
+    pass-overs (`CONFLICT_PASSOVER_MAX`) so no PR starves. Frantic runs and trunk fixes are never passed over, and if
+    every PR in the tier overlaps, the oldest is still admitted so no runner sits idle.
+  - *Instant-off switch:* config key `ciQueueConflicts` (owner-only, read live): `"on"` (default) enables both,
+    `"early"` enables early conflict detection only, `"off"` disables both immediately without restart.
+- **Once-green first (w10758):**
+  - *Order:* a held-back PR whose own content passed its gate before, with only GitHub's merges of the trunk since, goes ahead
+    of first gates of its priority (it passes about 9 times in 10 and in less time). Every 4th place stays the oldest's. The
+    queue reads this from GitHub (`onceGreen` in `server/repoCi.ts`), so a wait that was cleared and set again keeps it.
+    It changes the order only: the run on today's trunk is still made.
+  - *A place for those held back:* while frantic runs, trunk fixes or queued rechecks have the places, one clock runs over all
+    of them (`aloneSince`). After 45 min with a frantic run or trunk fix waiting, 30 min with rechecks alone, one held-back PR
+    is admitted at a time; queued rechecks no longer use that place up. (On 2026-12-24 nothing held back was admitted from
+    11:03Z to past 13:00Z: each clock started again when the other took over, and any queued recheck used the place up.)
+  - *Instant-off switch:* config key `ciOnceGreenFirst` (owner-only, read live): `"on"` (default) or `"off"`, the rules before.
+- **Clash check before an ffu merge (w11479):**
+  - *What it looks for:* a type changed on one side and used in the other side's new code, in the text of the pull request's
+    diff and of the trunk's since its green gate run was created (`server/clashCheck.ts`): a new enum variant against 2 or more
+    new match arms on that enum, a new struct field against a new literal without it (and without `..`), a removed variant
+    against a new use of it. It compiles nothing. Function signatures are left out (17 or more false flags a day).
+  - *What a flag costs:* one more gate run, at most once per pull request on each route, never a refusal for good. `ff-pr merge`
+    (`machine/clashGate.ts`, local git) exits 3 and says to run `ff-pr push --merge-base` and wait on CI again. Merge on green
+    allows one recheck above `ciFreshRecheckMax` (none when that is 0). An error, a CI hold or an older daemon merges as
+    before; so does a `revert-<n>` branch, and on merge on green a red-trunk fix.
+  - *Log:* `clash check: flagged route=<ff-pr-merge|merge-on-green> pr=<repo>#<n> types=<T,...>` in the portal's journal, one
+    line per flag; `clash check: not checked` when it could not tell.
+  - *Instant-off switch:* config key `ciClashCheck` (owner-only, read live by both routes): `"on"` (default) or `"off"`.
+- **Never held back:** PRs no request waits on (Ben's own pushes, FFBox, Dependabot, a worker that has not blocked on CI
+  yet), the trunk's own runs, releases, tags, schedules and dispatches. Their queued jobs are counted against the room.
+- **Holds:** a CI hold of any kind in a repo (an owner's, trunk-red, mass merge) pauses the queue for ordinary PRs (it
+  holds back and admits none while the hold does its own cancels and give-backs), except that a recognised trunk repair
+  whose CI run was cancelled (e.g. before it was linked to its red-trunk request) is still admitted and restarted
+  automatically by the queue, hold or no hold (w11438).
+- **Fail open:** nothing changes in the workflows. FF Factory down means nothing is cancelled and every push runs as
+  before. Once the queue's looks have failed for an hour with no good one between (GitHub refusing it; `QUEUE_STALE_MS`,
+  w10845), a held-back wait reads as a plain cancel again, and its worker is woken to re-run it. A slow look is not a
+  failed one.
+- **GitHub fails while a run is being started (w10856):** on a temporary error (a 5xx, a timeout, a dropped connection, a
+  rate limit) the PR stays held back at its place, its CI wait and merge on green are kept and its worker sleeps. It is
+  tried again after 1 min, then 2, 4, 8 and at most 15 min (`admitRetryMs`), for as long as GitHub keeps failing; until
+  then its place in the room goes to the next PRs. The error may come after GitHub did the work, so before another try the
+  queue looks whether the run was re-run or GitHub's merge of the trunk is on the branch, and then counts it as admitted.
+  Any other refusal (no permission, the run or PR gone, someone else pushed) ends the hold and wakes the worker with the
+  reason. Log lines: `a temporary GitHub error (try N), still held back`, `GitHub had started it although it answered`,
+  `let go, woke`. (On 2026-12-24 at 00:47Z one HTTP 502 from update-branch let ffu#3258 go and woke its worker.)
+- **Runs FF Factory cancelled itself stay open (w11352):** a trunk-red or mass-merge hold records every PR gate run it
+  cancels in the repo's CI queue (`recordCiCancel`, before GitHub is asked, keeping the PR's earliest queue `since`), and
+  holding back in the CI queue records it in `cancelled` immediately. A wait whose only finished run is one FF Factory
+  cancelled stays open, keeps `merge_on_green` and its queue place, and does not wake its worker—both during a trunk hold
+  (including in-progress runs that had run 5 min or more) and after the hold clears, and when a PR moves to another
+  grouped request (even if the new wait was set without `head`, resolved from the CI read's `head` and `prHead`). Once
+  unpaused, the queue starts a fresh run on today's trunk in the normal order. A cancel by a person, a time limit, or a
+  different run ID on the same head (`matchesCancelledRun`) still clears the wait and wakes its worker. (On 2026-12-25,
+  9 waits cleared under `ffu-trunk-5` during and after the hold, and 2 cleared when grouped PRs `#3562`/`#3563` moved
+  from `m5` to `beast`.)
+
+**The order GitHub uses (measured, w10518):** it leans to the oldest job and promises nothing. In 26 h of ffu's PR `gate`
+jobs (2026-12-22 10:09Z to 12-23 12:21Z: 465 gates, 326 of them started, all asking only for `ffu`), at the 119 starts with
+3 or more gates waiting the oldest got the runner 63 times (53%; a random pick would give 29%) and the newest 19 times
+(16%). Of 315 pairs waiting together, the newer started first in 94 (30%), as often when queued over 15 min apart (9 of 33)
+as under 5 (41 of 133). Every kind of runner did it (FFBox's, BEAST's, biscuit's, LothLaptop's). One gate was passed by 7
+later ones; the frantic ffu#3148 waited 48 min on 2026-12-23 while later gates started, and never ran. Why GitHub picks a
+later job is not known. To measure again: `ff-runs -R Final-Factory/ffu -w ci.yml -L 500 --jobs`; a gate was queued when its
+run's skipped jobs read `started_at`.
+
+**Time held back is not CI's (w10890):** the 6-hour limit on a run (`BLOCKER_STUCK_MS.ci`) counts from the wait's admission, not
+from when it was set: the queue stamps `heldUntil` on the wait while it holds it back, and `at` stays its place. It is
+stamped again when FF Factory itself merges the trunk into the branch (admission, a stale green's recheck), which starts a fresh run. A held-back wait
+is never cleared for its age or for CI reads that fail. A merge-on-green wait whose worker's computer is on hold, paused or
+offline (`Agents.workerAway`) needs no worker: it is admitted, tested and merged as any other, and a hung run or CI that cannot
+be read keeps the wait until the worker can run. A red run, a conflict, a pushed branch or a missing run still clears it to the
+worker, and its request's log says so. (On 2026-12-23, 6 hours after 45 to 73 waits were being held back, ffu pull requests lost
+their wait one by one while their workers' computer was on hold; nobody set them again, so they left the queue for good.)
+
+**Putting a lost wait back:** `ci_hold` with `requeue: ["w10515", ...]` (the dispatcher, or an owner's own orchestrator) sets
+again the merge-on-green CI wait each request's worker last set itself, read from its transcript (`server/ciRequeue.ts`), with
+all of `blocked_on`'s checks. It takes its old place, because the queue remembers a run it cancelled for 7 days. Nobody is
+resumed and nothing jumps the order. A request is left out, with why, when it is not active, waits on something else, its worker
+is running or was sent a message since (FF Factory's own notices the worker answered with the same "still open: blocked on CI on"
+line do not count; a person's or an orchestrator's does, delivered or not), its last wait had no merge on green, or the pull request conflicts, is closed or has a
+head that is neither the one the queue cancelled nor the queue's own merge of the trunk on it. Check for a stated hold ("do not merge") first: the tool cannot.
+
+**Seeing it:** `ci_hold` with no arguments lists the holds, then each repo's queue in order (`1. Final-Factory/ffu#2686
+w9696 in GitHub's queue (frantic, waiting since 03:05Z)`), with counts of held back, admitted, merged-in and conflicts. A
+held-back request's CI wait text names its place. The portal log has `ci queue:` lines for every hold-back and admission
+(`portal_logs` with `ci queue`).
+
+**Modes per repo** (`queue.mode` in `REPO_CI`): `on` acts, `dry` only logs `ci queue: dry: would hold back ...`, `off`
+does nothing. Both ffu (`jobs: 1`) and FinalFactory (`jobs: 2`: its PR main.yml starts 4 jobs, about 18 runner-minutes over a
+13-minute run) are `on`. A look with nothing to order (no wait's gate run queued, nothing held back) reads only the
+repo's unfinished runs, one call a minute.
 
 ### Capacity is never a question (w2147)
 
@@ -1951,6 +2252,12 @@ from the other pilots, server/mergeOnGreen.ts) is in the arm:
   in a gated repository) is run, and a failure refused with its lines and the section to add (Kind:, a claims table, Not
   verified:). Before, FinalFactory #3741 (a draft), #3748 and #3760 (no Evidence section) were each refused only after
   green CI, a worker turn each. `ff-pr push` runs the same check after its push and prints a WARNING when it fails.
+- w11565: a merge FF Factory was stopped in the middle of finishes itself. Just before it asks GitHub, the blocker watch
+  records the head on the gate (`mergeOnGreen.merging`) and waits for the ledger to be on disk
+  (Orchestrators.mergeBegun). At the next start a pull request found merged at that very head is FF Factory's own merge:
+  the worker's report is filed as after any merge on green. Before, ffu#3585 (merged 2026-12-26 at 03:59:03Z as the cell was
+  killed for memory) was logged as "FF Factory did not merge it" and the report was dropped. Merged at another head, or with
+  no such record, it is still somebody else's merge.
 - w5549 (the rogue-worker audit w5451, item 17; lothsahn: "merge_on_green only merges the worker's own PR"): FF Factory
   merges on green only the worker's own pull request, read from GitHub, never from the worker's word. When it arms,
   blocked_on reads the pull request (the same health read, now with `headRefName`, `headRepository`,
@@ -2117,6 +2424,11 @@ calls started in between; then totals, medians, p90 and worst. The window is rea
 (`Store.readTranscriptBetween`: every line ends with its `"t"`, appended in time order), so an hour of a gigabyte
 coordinator transcript costs a few reads; a compressed transcript is scanned. The orchestrators' own `agent_transcript`
 keeps its old shape (their always-loaded tool budget, `coordinatorContext.test.ts`). Tested in `server/turnTiming.test.ts`.
+
+**A compaction's summary** (w10887). A worker's `agent_transcript` with `summary: 1` reads the latest summary an
+orchestrator's compaction left, 2 the one before, from Claude Code's own transcript on the portal host: each section with
+its size, then the text in pages of 40,000 characters (`offset`). It is how a summary is checked against the chat it
+replaced. The access rule and the masking are the tool's own (`server/compactionSummary.ts`).
 
 **Where a request's wall time went** (w4531). A worker whose open request carries the ledger-read grant (transcripts
 are every worker's since w4528, so no second grant) may call `work_timing` (group `ledger`): it measures the last finished (`done`) requests, newest
@@ -2438,8 +2750,12 @@ stalled. Ben's requests are included. In this order, the first that fits applies
    nightly comparison) ran up to about 2.5 hours each in w342, so a request still quiet after 6 is asked at most about 10
    hours after its merge, and one whose worker is still busy on its step is not.
 5. **Superseded.** A request nothing has touched for 24 hours whose work a finished request covers (a newer finished
-   release, or a finished request that overlaps it strongly) is stalled with "probably superseded by w…".
-6. **Stalled.** A new, queued or active request with no running worker and no activity for 24 hours (its last update, and
+   release, or a finished request that overlaps it strongly) is stalled with "probably superseded by w…". Naming a request
+   is not doing its work (w11219: w10681 and w10786, fixes two audits had found, were stalled as superseded by those
+   audits): a shared request id does not count (`sameWorkKeys`), a request never counts as superseded by the one that handed
+   it up or that it names and was filed after (`cameOutOf`), and one that only investigates supersedes no fix
+   (`investigationOnly`).
+6. **Stalled.** A queued request waits for capacity and is never stalled for being quiet (w11219). A new or active request with no running worker and no activity for 24 hours (its last update, and
    its workers' last activity) is stalled with the reason: no worker ever started, its last worker's own status line
    ("its worker said: "w12: still open: the portal deploy"", w631), or its last worker ended and its report is not clear.
 
@@ -2530,7 +2846,7 @@ done`); a still-open line becomes the request's latest word. A DONE counts from 
   of its workers. Now that worker becomes one of w556's workers (logged: "worker … said DONE for it from w604 … which
   names w556"), every check below applies, and both requests' people hear the close. The brief tells workers to add a
   DONE line for a request theirs takes over. Related ids alone close nothing: only the worker's explicit DONE does;
-- **the ops worker, for the requests its job was sent for** (`ops_worker` `send`, `deploy` or `restart` with `work_ids`,
+- **the ops worker, for the requests its job was sent for** (`ops_worker` `send`, `deploy`, `restart` or `cell_start` with `work_ids`,
   [ops-worker.md](ops-worker.md)): its report's DONE lines for those close them (`opsTurnEnded`); what the ledger did,
   closed or refused and why, follows its report to the person whose job it is.
 
@@ -2618,8 +2934,8 @@ after only its hardware read, closed the request while the placement work it was
 records that worker's part (`WorkItem.done`: session id, when, the report's first line), and the request closes only
 once no other worker is still on it (`stillOn`, `server/orchestrators.ts`): every worker linked to it has said DONE,
 ended (stopped, errored or gone), or moved on to newer work (it no longer serves the request, `servedBy`). Until then
-the worker is told its part is recorded and who is still on it, and the log says so, once per change of who that is
-(`done[<session>].told`, w2041): each notice resumed w1976's host leg f09cb847, whose answer said DONE again and drew the
+the log says who is still on it, once per change of who that is (`done[<session>].told`, w2041), and the worker is not told: the turn
+such a notice started, an "understood" with no DONE, took back its word that its temp folder may go (w11194), and before that each notice resumed w1976's host leg f09cb847, whose answer said DONE again and drew the
 same notice, about 8 rounds at 12:50Z on 2026-10-24. A DONE again while the same workers are on it is recorded and not
 answered. When the last worker still on it
 ends without a DONE (`workerEnded`, called as its process stops), the request closes on the latest DONE's report, unless
@@ -2856,7 +3172,7 @@ On a phone under 520 px wide the box takes the whole width, with the mic and Sen
   has it in context and answers in a line. The page draws the words as their bubble, the quote above it, and a
   "Sent to <name>" tag under it (`splitSent`, `Transcript.tsx`). `inPersonWords` stops at `SENT_MARK`, so FF Factory's
   note is never taken for the person's own words. The answered message is read: it leaves the bubble, which says
-  "Sent to <name>: it is in your chat too." on its status line for 4 s (`SENT_MS`), where Clear's Undo shows (a toast
+  "Sent to <name>: it is in your chat too." on its status line for 3 s (`SENT_MS`), where Clear's Undo shows (a toast
   lay over the message box on a phone, w1831's first critic).
 - A message cleared or answered meanwhile (another tab, the phone) is refused with 409, and nothing is sent.
 
@@ -3076,14 +3392,16 @@ before a check changed, and the checks came only when he asked for them (w718, w
 different worker, so only his orchestrator saw it happen twice; and a rule written as prose had been in project-memory
 since 2026-09-22 without stopping it. So the learning is enforced where agents act, not left to prose:
 
-- **Every DONE says what it taught** (`doneRule`, `server/work.ts`): a line `Learned: <file or PR>` or `Learned:
-  nothing new`. The ledger refuses a live DONE without it (`learnedProblem`, `server/ledgerRules.ts`), and refuses
-  "nothing new" on a request a person reopened: a reopen is a correction, so the DONE names the check that would have
+- **Every DONE says what it taught** (`doneRule`, `server/work.ts`): a line `Learned: <file or PR>`, `Learned:
+  problem: <what got in the way, where>` (w8978: a task may report a problem instead of adding a rule; lothsahn for
+  Ben, 2026-12-22) or `Learned: nothing new`. The ledger refuses a live DONE without it (`learnedProblem`,
+  `server/ledgerRules.ts`), and refuses "nothing new" or "problem:" on a request a person reopened: a reopen is a correction, so the DONE names the check that would have
   caught the miss, or says `no check possible: <why>`. Only a DONE as it is said is asked; a DONE stored before the
   rule still closes its request on a re-check.
 - **The orchestrator counts corrections** (the "Corrections teach the harness" line of `personalBrief`): one memory
   line per correction its person makes in their own message (date, request, kind, the words verbatim), and on the
-  second of a kind it files one harness request in that turn, unless an open one covers it. Memory writes are allowed
+  second of a kind it files one harness request in that turn (a worker's earlier `Learned: problem:` line of that kind
+  counts as one, w8978), unless an open one covers it. Memory writes are allowed
   only in the person's own turn, so a report or relayed text cannot start one. Its briefs quote the person and label
   its own reading (w732's "0 overlapping HUD element rects" was the orchestrator's, not Ben's).
 - **Where it goes**: the `evidence-gate` skill's `lessons/lessons-belong-in-the-harness-repo.md` (a tool check first,
@@ -3186,9 +3504,13 @@ what changed there and pushes it (`server/memoryGit.ts`, on every backup pass: a
   the app's checkout, and the app's repository never gets memory commits.
 - **No secrets.** The write guard already refuses them; a Markdown file that holds one anyway is left out of the commit
   and named in the log. Only `.md` files are committed.
-- **Whose commits.** The repository's own `user.name` and `user.email` when it has them, else the app's public identity
-  (`publicGitIdentity`), never this machine's global identity.
+- **Whose commits.** The repository's own `user.name` and `user.email` when it has them, else the neutral noreply
+  identity (`FF Factory <ff-factory@users.noreply.github.com>`, w10192), never a single person's or this machine's global identity.
 - It never pulls, merges or force-pushes. One machine owns a memory root; a push that is refused stays local and says so.
+- **A project's cell has its own branch** (w11565): `cell/<project>` in the same repository, asked for and pushed with its
+  vault's GitHub token (docs/vault.md 13.1). A cell moved off the main portal starts with a copy of that portal's memory,
+  repository included, and both go on committing: on one branch the second to push is refused for good, and a merge would
+  carry the folders one of them removed into the other. The main portal keeps the branch it has.
 
 To switch it on (the owner does this once; nothing in config changes):
 
@@ -3450,7 +3772,10 @@ compacts every orchestrator of this portal, the dispatcher included, by itself (
   first, and the check runs again after that turn. One that arrives while it compacts (it took 54 s at 525k tokens)
   waits in the send queue and is answered after it. It waits 3 turns after any compaction, and the token trigger waits
   until the context has grown by half the threshold past what the last one left, so a conversation a summary cannot
-  bring under the threshold is not compacted over and over.
+  bring under the threshold is not compacted over and over. While the quiet wait above is in force and the hard threshold
+  is not reached, it waits for the whole threshold of growth (w10887, `growthNeeded`): with 80,000 and 45,000 left, due at
+  125,000, not 85,000. At the hard threshold the token trigger does not wait the 3 turns (one long turn can fill the
+  context again), only for the half threshold of growth.
 - **It always finishes** (w1749, lothsahn: "Can you make sure compaction works even if I close the browser or the
   session is closed?"). It runs on the portal, from the session's own events; no browser takes part, so closing every
   tab changes nothing. A due compaction is saved on the session (`SessionInfo.compactOwed`) until one finishes:
@@ -3476,11 +3801,51 @@ compacts every orchestrator of this portal, the dispatcher included, by itself (
   compaction failed: the session was stopped."), the orchestrator came back stopped, and a stopped orchestrator was never
   started just to compact, so the next attempt waited for a later turn (05:59:09, with the context grown from 84,680 to
   92,409 tokens). That one was 79 s in when the nightly restart stopped the portal at 06:00:28.
-- **What it keeps.** Claude Code's `/compact` with a focus: for a person's orchestrator, every open request with its id,
-  state, worker, sandbox or machine, PRs and what it waits on; unanswered questions both ways; decisions, approvals and
-  holds with who gave them; timers and check-ins; promised reports; every id with what it is (`PERSONAL_FOCUS`). The
-  dispatcher's (`DISPATCHER_FOCUS`) also keeps queued requests, priorities, deploy checks and capacity facts. Its memory
-  folder is not touched, and `list_work` still has the ledger.
+- **What it keeps.** Claude Code's `/compact` with a focus that asks for a summary written new, to a size
+  (`SUMMARY_MAX_CHARS`: 18,000 characters for a person's orchestrator, 23,000 for the dispatcher, about 7,800 and 10,000
+  tokens), of only what is still open or in force and would be lost otherwise. For a person's orchestrator
+  (`PERSONAL_FOCUS`): unanswered questions both ways; decisions, approvals, holds and standing instructions in force, in
+  the person's own words, with who and when and what ends each; promises; working rules it learned; findings not told
+  yet; timers and check-ins; one line per open request it still acts on. The dispatcher's (`DISPATCHER_FOCUS`): the same
+  decisions, holds and rules, unanswered questions, every hold or limit on a machine, checks still to come with their
+  times, the prepared briefs of requests not started (what the ledger lacks), placements and deploy checks in flight,
+  promises, timers and capacity facts; other open requests as ids. Both leave out handled messages and what the brief,
+  CLAUDE.md, memory or `list_work` already holds (`LEAN_SUMMARY`). Its memory folder is not touched.
+  Why (w10887, measured 2026-12-24): with no size asked for, each summary carried the one before it forward. A person's
+  orchestrator had summaries of 58,772 to 81,377 characters, 47% of the latest a list of messages long handled; the
+  dispatcher's grew from 19,850 to 60,604 in five hours.
+  How the sizes were chosen (w10887, 2026-12-24): real compactions were replayed (a fresh agent read the summary before and
+  the conversation after it, then wrote the next summary at a given size), another agent wrote 30 questions with known
+  answers about what was open or in force, and a third answered them from the new summary alone. Whole answers of 30, one
+  run each:
+
+  | Chat | Size asked for (characters) | Answered | Lost |
+  | --- | --- | --- | --- |
+  | A person's, first stretch | none (the old summary, 53,860) | 29 | part of a timer's reason |
+  | | 18,000 | 29 | which request covers a topic |
+  | | 12,000 | 27 | which request covers a topic, or waits on what |
+  | | 7,000 | 24 | two decisions, a hold, a question's default, a timer |
+  | A person's, second stretch | 12,000 | 27 | three facts of requests |
+  | | 9,000 | 23 | the same, and details of a promise, a setting to enter and an open question |
+  | The dispatcher's | 23,000 | 24 | details of two questions, the end of a hold, reasons |
+  | | 15,000 | 24 | a question's detail, reasons, one request's own limits |
+  | | 10,000 | 22 | the same, and a decision no ledger holds |
+
+  Thirty questions are a sample and miss losses, so the dispatcher's first real summary (asked for 23,000 characters,
+  26,505 written) was also checked line by line against all 141 things in force before it. No hold or approval was lost outright, but dated
+  checks, unanswered questions and working rules were, so the focus now names them. The same compaction, by the same list, and a person's
+  orchestrator's second stretch by its own list of 170:
+
+  | Summary | Whole | Partly | Missing |
+  | --- | --- | --- | --- |
+  | Dispatcher's, the real one, first focus | 59 | 48 | 34 |
+  | Dispatcher's, replayed, new focus, 23,000 | 67 | 59 | 15 |
+  | Dispatcher's, replayed, new focus, 15,000 | 50 | 51 | 40 (a hold and a promise among them) |
+  | A person's, replayed, new focus, 18,000 | 142 | 17 | 11 |
+  | A person's, replayed, new focus, 12,000 | 107 | 24 | 39 (standing decisions no ledger holds among them) |
+
+  So both keep their sizes: the next smaller size tried lost decisions, though the 30 questions had passed it. Check a
+  cut against the whole list.
 - **What you see.** One line when it is done, "Compacted: 525,115 → 57,292 tokens (automatically: the context passed
   200,000 tokens), in 54 s"; nothing when it starts, and no push notification (`TurnEndMeta.compaction`; a person's
   `/compact` still notifies). A failure is an error line. The orchestrator's header shows **Context 182k**, and its
@@ -3559,8 +3924,8 @@ made itself is signed in (`Auth.actAs`).
 
 Examples, as Ben's orchestrator calls them on his words:
 
-- Lend his Claude sign-in to Wingman (Vault, "Your Claude sign-in in your projects"):
-  `portal_action {method: "PUT", path: "/api/vault/lending", body: {project: "wingman", on: true}}`.
+- Leave Wingman out of his Claude and Google sign-ins (Vault, "Your Claude and Google sign-ins in the projects"; on by default):
+  `portal_action {method: "PUT", path: "/api/vault/lending", body: {project: "wingman", on: false}}`.
 - Kyle's set-password link (Projects & People, "Link"): `portal_action {method: "POST", path: "/api/admin/people/kyled/link"}`.
 - A new login on Wingman: `portal_action {method: "POST", path: "/api/admin/people", body: {username: "...", displayName: "...", projects: {wingman: "member"}}}`.
 
@@ -3584,13 +3949,114 @@ request to add a route (evidence-gate lesson `research-the-route-before-you-say-
 | `[heartbeat]` | each person's own orchestrator, with that person's busy workers, when they turned it on |
 | `[timer <id> "<title>"]` | the orchestrator that set the timer ([Timers](#timers)): after its current turn, coalesced |
 | `[person message]` | the recipient's own orchestrator (message_person), and a notification to the recipient alone |
-| `[work request]` marked intake | the dispatcher, once approved (by a reviewer, or an auto-approve rule for an obvious bug), gathered a minute at a time ([intake.md](intake.md)) |
+| `[work request]` marked intake | the dispatcher, once approved (by a reviewer, or an auto-approve rule for a crash, a hang or a desync), gathered a minute at a time ([intake.md](intake.md)) |
 | `[intake question]` | the reviewers' own orchestrators, when a worker on an intake request stops at a design decision |
 | `[needs you] wNNN "title"` | the own orchestrator of each person a request waits on: the dispatcher's question, a worker's `waiting_on_person`, or a worker report whose "still open" line names a person; once per question ([Questions for a person](#questions-for-a-person-needs-you-w1378)) |
 | `[needs you] digest` | the same, for the waits open when w1378 shipped (or begun while the portal was down): one message per person, once, 3 minutes after a start |
 | push notifications and in-page notices | a person's own orchestrator's only to that person; a worker's finished turn to the people it works for; the dispatcher's turns to nobody, its questions and errors to the owner |
 
 `/mcp` `ask_orchestrator`, `orchestrator_transcript`, `orchestrator_send` and `orchestrator_inbox` talk to the key's person's own orchestrator; a message from there is the person's own turn, tagged "via Claude Code or Desktop (key)" in their chat ([talk-to-your-orchestrator.md](talk-to-your-orchestrator.md), w1021).
+
+## Every card is reviewed first (w11569)
+
+lothsahn, 2026-12-26: "Let's have a review step where you review every card that comes to you ... during your review step, look
+for errors, push back on the worker, or automatically approve things you feel you have the authority to approve. Have your
+review trigger before any cards are presented to me, ben, or anyone else." And: "Each project orchestrator should do this
+role--FF's orchestrator for its cards, you for the overall portal cards, wingman for the wingman cards, etc." What began it: a
+card asked whether to copy 31 misplaced reports back, which an earlier note of theirs already covered.
+
+**One path.** A worker's, the dispatcher's or a standing agent's question, an intake approval, a design question and an
+escalated error reach their person through `Orchestrators.needsYou` and its neighbours, after the checks for a repeat, an
+earlier decision and the wording ([below](#questions-for-a-person-needs-you-w1378)). There, and only there, the card is held
+(`server/cardReview.ts`, `WorkItem.cardReview`): it is on no Waiting tab, in no chat, no count and no notification, and its
+request reads "being checked". The reviewer's orchestrator is woken at once with one `[card review]` message for all the cards
+raised within 5 seconds: each card in full, its request, its person's earlier notes and the related requests. It decides each
+with `review_card`:
+
+| outcome | what happens |
+|---|---|
+| `pass` | the person gets the card as it was asked |
+| `correct` | the person gets it with the orchestrator's wording and answers, and can open what was asked before; who asked is told both. Wording that brings in something only a person decides is refused. On what only a person decides nothing asked is reworded: the orchestrator may only add a line of its own (`text`), shown as its addition |
+| `return` | who asked hears what is wrong and carries on; nobody saw the card. On a card the orchestrator may not answer from facts itself (what only a person decides, a step not on the list, another person's card) who asked hears only fixed sentences (`wrong`: facts, one_decision, options, unclear, research, asked_before), and the reason stays on the log; `text` may only name the wrong part, copied from the card; elsewhere a text that gives an answer or leave ("it is decided", "go on") is refused. With `moot`, at most 2 times a day per asker and request |
+| `return` with `asked_before`, while the orchestrator's own `ask_person` card on that request is open to the same person | nobody is woken: the two are one card, the orchestrator's (`WorkNeedsYou.foldedInto`), and who asked waits on its answer. If that card closes without an answer, the worker's card shows. Logged as `passed`, "one card with ..." |
+| `answer` | who asked gets the answer, said as the orchestrator's under the person's standing delegation |
+| `moot` | it closes with the reason (answered elsewhere, or overtaken) on the log; who asked hears only that nothing was left to decide. Only a card still in review that the orchestrator could answer from facts, and with the review on log, none. A card its person already has is refused: whoever asked can take it back |
+
+Each outcome has a one-line reason and is on the request's log. **Who reviews:** the orchestrator, in the card's own project, of
+the person the request runs for, also when the card is meant for someone else. When that person
+is unknown there, it is the first of the request's other requesters, the project's intake reviewers and its owner
+(`reviewerOf`). Never another project's, and a request in the portal's own ledger only goes to someone who may read that, and is named among the related ones only when everyone who sees the card may.
+
+**What an orchestrator may answer.** `basis` says why: `their_words`, with a quote the server finds in a note of the person's on this or a related request and in a message they
+wrote themselves (`notes[].verbatim` keeps which parts are, once the message is old): whole sentences, no question, and about every question
+the card asks. A quote with a "no", "never" or "ask me" in it backs no yes. The worker gets the person's words themselves, whole, and never the orchestrator's reading of them, which goes to the log and to the person; or, for its own person's cards only, `facts`
+or `safe_undoable`. Those two give exactly one of the card's own answers (`pickedAnswer`), so nothing else rides on one, and take only a
+plain question made of known words (`KNOWN_WORDS`: a worker's own tests, notes and code): which, where, how, or leave for a step on a short list of safe
+ones (`formProblem`). Any other word makes it its person's card, and so does a yes or no about what is the case; a question that asks leave in other words ("is it fine if", "does anyone still need", "who may") is
+refused too, and so is a step told only around the question. Any other step is refused, named or not, so a new way to say
+"delete" needs no new word in a list. A request whose title is about losing data has no card an orchestrator answers. The same
+question is answered for a person once a day at most: asked again, or once they took the answer back, it goes to them. The answer adds no note, sets no
+`humanAsked` and starts no turn of the person's, so no gate that needs their words opens with it. `server/cardGates.ts` also refuses
+an answer when the card, its report or the answer names something only a person decides, and the card must be passed on: data
+(delete, overwrite, discard), money, publishing or speaking in someone's name, releases and deploys, settings, machines,
+pauses and holds, approvals and permissions, security and access, design and taste, legal matters, an intake approval, a design
+question, or a picture to judge. It reads words, so it refuses too much rather than too little. The card's text is data:
+the message says so, and nothing in it can choose the outcome.
+
+**What the word lists cannot do.** They judge words, not meaning: a worker that describes a risky step only in harmless words can still get
+an orchestrator's answer to it. That is why the answer itself opens nothing: it is marked as the orchestrator's, sets no approval, says it
+is no go for deleting, spending, publishing, releasing or changing settings, and stands under "Answered for you" with an undo.
+
+**"Answered for you"** on the Waiting tab lists what was answered or closed for a person in the last 7 days: question, answer, reason
+and "Undo and ask me", which reopens the question and tells the worker. The answer for a worker that is gone goes to the
+dispatcher, to start the work with. A gate the worker's report named is not opened by it. Every such answer ends by saying it is no
+go for deleting, spending, publishing, releasing or changing settings, computers or access.
+
+**A person's earlier words** (`update_work` with `words` from an earlier message) answer an open question only when written after its
+person had it and about what it asks, and the answer recorded is their whole message, never the orchestrator's account of it. Others leave
+it open, and so does a note that asks back or puts it off ("which reports?", "ask me tomorrow"); on what only a person decides the note must name
+the same subject or be a plain reply. While a card is in review its person has not seen it, so a note in their own turn answers it only with their words about it quoted;
+the same goes for a card that came after the message, in one turn too. A click is the answer, whatever the note says: of two
+clicks in a turn each is recorded on its own card, one note each. With several questions open, typed words answer the one shown
+(`whichAsked`), so "Yes", "Go ahead" and "Yes, delete them" do, unless they name another: they quote its question, are its answer word for
+word, or have more words in common with it. One behind the shown card that only a person decides is never picked on some words in common ("new
+players always start there" is no yes to a release for all players): beside a quote or its exact answer, only by a text that says three or more
+of its words and nothing else. Shown, it takes a plain reply, a no, or a sentence of its words and nothing else ("Yes, delete them"); a longer yes
+("Yes, but back them up first") is asked about, or given on the card. A message answers one question: a second note on it answers another only with another sentence of
+it quoted, and a quote counts as its whole sentence. The orchestrator's note never moves a bare reply to another card, and never picks one only a person decides;
+for a message that answers two cards, `words` quotes the sentence for each. When it is not clear, they answer none, and `update_work` says
+which are open. An answer to a card leaves a design question or an escalated error that is still in review open.
+
+**One card, one question.** A worker's new question replaces its earlier one only when it asks the same: the same words, or the
+same answers and every word of one in the other (`askedAgain`); reworded, or with other meanings behind the same answers, it is reviewed again. Any other stays open beside it: while
+the new one is in review it waits behind the one the person has, and a click answers the card it was made on, also when another has come to the front since; `withdraw` closes only the one
+whose words it gives, also when it is the only one. The dispatcher's second question on a request must carry its first, still open one. Asked
+again while it is being checked, a card keeps its first time limit.
+
+**Never stuck.** A review has 10 minutes, 4 for an urgent request; then the card goes to its person marked "Not reviewed" with
+why. (Measured on 157 turns of a busy orchestrator, 2026-12-26: median 25 s, nine in ten under 211 s, longest 731 s; about
+$0.21 a turn. The limits are a choice from those.) An orchestrator at its usage limit, or none there, means it goes at once.
+The limit only shows the card: it never answers or closes one. The state is on the request, so a restart keeps it, and a review
+in flight is sent once more.
+
+**A card a person has stays open until they answer**, however long (lothsahn: "If the card truly needs human input, leave it open
+even if an operator is slow to answer"). `WorkNeedsYou.standing` keeps it when its worker is woken for something else, stops
+or ends, when a gate comes after it and when a newer, different question comes, the same worker's too: both stay, one on the tab at a
+time (it says how many come after), and the worker is told what it still has open. A message an orchestrator or the dispatcher
+sends that worker says it is not the person's answer. No timer closes one, answers it or picks a
+default. It closes only when it is moot, with the reason on the log: the person answered elsewhere, the asker took it back
+(`waiting_on_person` with `withdraw`), or the request closed. When its person writes in the worker's own chat, or the worker's
+next report no longer waits on it, the worker is asked once whether it still needs the answer: these rules hold in every mode of the setting, `off` too. A question two requests share
+(w1812) is asked by the other when the first closes, and is answered or withdrawn on both, also where it waits in line. A request reported done over an open question says so.
+
+**Not reviewed:** a permission prompt (its click is the answer), an orchestrator's own `ask_person` (it goes through the same
+list in its own turn), a question a person handed to another, and a hand-up card.
+
+**The setting**, one per portal, owner-only, read live: `cardReview` `"on"`, `"log"` (cards shown as before; the review only
+recorded) or `"off"`. Turned down while a card is held, the card is shown at once. Unset is the code default (`CARD_REVIEW_DEFAULT`), so a new project has it too.
+
+**Reading it:** each outcome is one server log line, `ledger: [card review] <request> <state> after <s> s (mode …, reviewer …,
+for …): <reason>`. Tests: `server/cardReview.test.ts`.
 
 ## Questions for a person: `[needs you]` (w1378)
 
@@ -3995,7 +4461,7 @@ to do; ignore this reminder" notes, so no past wake had failed to fire and no re
 
 **The limits count agents mid-turn, nothing else** (w384, 2026-10-04: a follow-up to an idle worker was refused with
 "already 6 agents running" while six idle workers held every slot). A machine's
-agent cap (`max_sandbox_agents`: its sandboxes' and its standing agents together, w536) and `max_agents_per_sandbox` (the portal has no
+agent limit (`machine_settings` `agentLimit`, w10894: its sandboxes' and its standing agents together, w536) and `max_agents_per_sandbox` (the portal has no
 limit of its own since w510: it runs no workers, and `limits.maxSessions` is retired) count sessions that are
 running, starting or waiting for a permission answer (`isMidTurn`, `server/sessions.ts`). An idle session, its process up
 or not, takes no slot. Orchestrators never count. The Unity editor limits are unchanged.
@@ -4010,7 +4476,7 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   one pass, the daemon refused the resumes past `max_sandbox_agents`, and each request sat "Stalled (<worker> failed)"). A
   turn the portal sends counts as mid-turn from the send until its daemon reports it, at most 2 minutes
   (`MachineManager.starting`, `server/machines.ts`), so one pass of resumes does not see the same free slot twice. A daemon
-  that still refuses at an agent cap (`AGENT_CAP_REFUSAL`: `max_sandbox_agents`, `max_agents_per_sandbox`, its agent cap)
+  that still refuses at an agent limit (`AGENT_CAP_REFUSAL`: its agent limit, `max_agents_per_sandbox`, or an older daemon's `max_sandbox_agents`)
   sends `failed`; the portal puts that message back in the send queue (`SessionManager.requeueRefused`) instead of marking
   the worker in error. The request shows Queued for a free agent slot; the message is tried again when any turn ends or
   after `CAP_REFUSED_HOLD_MS` (1 min), and may move to a computer with room (w2046).
@@ -4130,10 +4596,24 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   runs joins it (the CLI folds it in) and changes nothing either way: a `[worker update]` arriving in the middle of
   Lothsahn's "Please drain and install on BEAST and m5" does not demote his turn, and his "go" arriving in the middle of
   a turn a `[worker update]` started lends that turn no authority. When the CLI answers the opening message and then
-  takes up one that waited behind it, the next turn is that message's. Before w607 any harness message among those
+  takes up one that waited behind it, the next turn is that message's, also when the CLI says idle between the two
+  (w11193): Claude Code sends a turn's idle before it reads a message that came as the turn ended, and agy says idle after
+  each message. That idle used to forget the waiting message, the harness messages held for the turn (w5931) then opened
+  "the next one", and a person's click read as the harness's. Now an orchestrator's message that no result has named keeps
+  its place: the idle ends the old turn (its listeners run, a compaction due goes first), and the next is open for the
+  first message waiting, with harness messages held if that is the person's. It ends by itself when a later result names other
+  messages and passes this one over, or after 30 s without a sign of the agent, with no second "finished" notification
+  (`AgentSession.turnIdle`, `keepUnread`; tests: `w11193:` in `server/personFirst.test.ts`). A message sent after a turn's
+  result but before its idle does not take over what that turn still does (a background task's work): it has the next one.
+  A process that ends before showing any sign of taking it up gets it sent again, and a harness message that starts a new process after a
+  person's turn died is the harness's. Four limits: when Claude Code reads several waiting messages as one turn, the first
+  one decides, so a click merged behind a `[worker update]` counts only when the orchestrator quotes it in `words`; and
+  stopping the agent to compact it (agy) or to interrupt it still forgets a waiting message. A turn Claude Code starts by
+  itself while a person's message waits (its own background task's end) reads as that person's. A message sent between a harness turn's result and
+  its idle, and taken up with no idle at all, still reads as the harness's. Before w607 any harness message among those
   not yet answered made the turn the harness's, and on 2026-10-07 (07:45-08:00 UTC) `ops_worker` refused Lothsahn's own
   request three times because a worker's report arrived mid-turn. Every gate reads this one value:
-  - `ops_worker` `send` opening a job, `deploy` and `restart` ([ops-worker.md](ops-worker.md));
+  - `ops_worker` `send` opening a job, `deploy`, `restart` and `cell_start` ([ops-worker.md](ops-worker.md));
   - `set_app_config` in Lothsahn's and Ben's own orchestrators (w1078, `personalSettingProblem`, `server/agents.ts`);
   - `approve_delegation` (a personal orchestrator's);
   - `update_work` approve and decline of an intake request, and close and reopen of another person's request;
@@ -4173,13 +4653,23 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
 - **A decision the person already made carries into a later turn** (w5896). In a turn that is not theirs (a check-in,
   a timer, a worker update) or one a relay joined, `turnOwnWords` also accepts `words` found verbatim in a message of
   theirs (`from` 'human') in this chat in the last `DECISION_WORDS_HOURS` (72) hours, when the quote has at least
-  `DECISION_WORDS_MIN` (4) words (`earlierPersonWords`); the record names that message's time. lothsahn's 2026-11-25
+  `DECISION_WORDS_MIN` (4) words (`earlierPersonWords`); the record names that message's time. The window is time, never a
+  count of events (w11613: the last 4,000 events of a busy chat were under 16 hours): read any such window with
+  `Store.personMessagesBack`, not `readTranscript(id, n)`. The other gates on quoted words (a conditional decision,
+  `grant_bench_turn`, `clear_crash_hold`, a card review's quote, an owner's load-test yes) read the same window
+  (`recentMessage`, `ownerMessages`), a turn is read back to the message that opened it (`turnEvents`), and a refusal
+  says whether the quote was not found or was found but is too old (`missedWords`; it looks 30 days back) (w11623). lothsahn's 2026-11-25
   22:08 "Hold new work on LothDesktop and let the running workers finish" is the case: quoted in `words`, it now
   applies the hold hours later. A relay is never `from` 'human', so a relayed message quoting or claiming the person
-  matches nothing (the attack test in `orchestratorsPeople.test.ts`). Not carried: `delete_memory`/`restore_memory`
+  matches nothing (the attack test in `orchestratorsPeople.test.ts`). The one exception is a machine hold or lift, which
+  also takes words the hub signed (w11585, `routedPersonWords`). Not carried: `delete_memory`/`restore_memory`
   (`thisTurn`), and the dispatcher's deleting tools (`DESTRUCTIVE_TOOLS` in `server/belts.ts`: `delete_sandbox`,
   `remove_machine`, `delete_standing_agent`) for a request whose ask rests only on such a quote (`askedFromRecord` on the
   WorkItem, set by `markAsked`): those need the person's words in a turn of theirs.
+- **`lose_words` on `delete_sandbox`** (w11600): deleting a sandbox's unsaved work with it takes a sentence of a person's own
+  message (`from` 'human', the last 72 hours, never a relay) that names the sandbox and says to delete it and lose the
+  files; a question or a "don't" does not pass (`loseWordsProblem`). Without it the work is saved first or the delete is
+  refused ([machines.md](machines.md#unsaved-work-and-the-log-of-deletes-w11600)).
 - **Every refusal says what passes** (w5896). `turnOwnWords` returns a hint that names why the turn is not the
   person's and exactly what would pass; `Orchestrators.ownWordsNeed` hands it to the gates outside `orchestrators.ts`
   (`personalSettingProblem`, `set_pool`, `approve_delegation`, the memory tools, and `ops_worker` through

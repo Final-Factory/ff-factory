@@ -49,10 +49,6 @@ export type TakeSweepMode = 'off' | 'warn' | 'on';
 export const TAKE_SWEEP_KEEP_HOURS = 1;
 /** lowCacheSettleMinutes' default: nothing written within this long goes. */
 export const TAKE_SWEEP_SETTLE_MS = 15 * 60_000;
-/** The whole sweep's limit, plan and delete; the take goes on without it past this. */
-export const TAKE_SWEEP_TIMEOUT_MS = 120_000;
-/** In warn (the default everywhere): a take runs inside an agent's 2 min tool call, so a measurement may not hold it long. */
-export const TAKE_SWEEP_WARN_TIMEOUT_MS = 45_000;
 export const TAKE_SWEEP_LOG = TAKE_SWEEP_LOG_FILE;
 const GB = 1024 ** 3;
 
@@ -130,8 +126,8 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
   const readPlaces = o.places ?? (() => procPlaces().catch(() => undefined));
   const keptWhy = async () => {
     const procs = await readProcs();
-    const runners = cargoTargetRunners(target, procs);
-    return (await cargoTargetBusy(target, path.join(slotDir, 'ffu'), procs, Infinity, now, runners)) ?? runsFromDir(target, slotDir, procs, await readPlaces());
+    const runners = await cargoTargetRunners(target, procs);
+    return (await cargoTargetBusy(target, path.join(slotDir, 'ffu'), procs, Infinity, now, runners)) ?? (await runsFromDir(target, slotDir, procs, await readPlaces()));
   };
   // w8651: with no process list at all, warn still plans (it deletes nothing), so its line carries the bytes on would weigh;
   // on keeps the slot whole, as before.
@@ -140,7 +136,7 @@ export async function takeSweep(o: TakeSweepOptions): Promise<TakeSweepResult> {
   if (kept) return say(`kept whole: ${kept}`);
   const blindNote = blind ? `; view partial: ${BLIND}, so on would keep it whole` : '';
   // Programs started from the target since (a test binary) pin their units, as the clean-up pass's sweep pins them.
-  const pinned = blind ? [] : cargoTargetRunners(target, await readProcs()).map((p) => p.cmd);
+  const pinned = blind ? [] : (await cargoTargetRunners(target, await readProcs())).map((p) => p.cmd);
   const t0 = clock();
   const capBytes = (o.capGB ?? INSTALL_LEFTOVER_DEFAULTS.ffuSlotTargetCapGB) * GB;
   const incremental = path.join(target, 'debug', 'incremental');

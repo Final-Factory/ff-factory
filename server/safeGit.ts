@@ -63,7 +63,9 @@ import {
   type SpawnSyncOptions,
 } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { secretEnvNames } from '../shared/secretShapes.ts';
 import { runOffThread } from './hostProbe.ts';
 import { execFileOffThread, type ThreadExecOptions } from './spawnThread.ts';
 import type { RunResult } from './proc.ts';
@@ -73,6 +75,15 @@ type Env = NodeJS.ProcessEnv;
 
 /** The hooks git finds: git-lfs's own and no other, in the daemon's code, which no worker writes (server/gitHooks). */
 export const HOOKS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'gitHooks');
+
+/**
+ * w11424: git environment for clean-up and saved-work checks that must ignore `.git/info/grafts` and `refs/replace/*`.
+ * `os.devNull` is `/dev/null` on POSIX and `\\.\nul` on Windows (a device path, never `\dev\null` on a writable drive).
+ */
+export const NO_GIT_REWRITES: Record<string, string> = {
+  GIT_NO_REPLACE_OBJECTS: '1',
+  GIT_GRAFT_FILE: os.devNull,
+};
 
 /** Forced on every git call; see the header. */
 export const FIXED_GIT_CONFIG: [string, string][] = [
@@ -94,6 +105,8 @@ export const FIXED_GIT_CONFIG: [string, string][] = [
   ['protocol.http.allow', 'always'],
   ['protocol.ssh.allow', 'always'],
   ['protocol.file.allow', 'always'],
+  // w11424: setting GIT_GRAFT_FILE=/dev/null on POSIX prints a deprecation hint on stderr unless silenced.
+  ['advice.graftFileDeprecated', 'false'],
 ];
 
 /** Keys a repository may name a program in, read per call (canonical names: section and key lower case). */
@@ -979,6 +992,36 @@ export const SCAN_MAX_BUFFER = 4 * 1024 * 1024;
  */
 export const SCAN_TIMEOUT_MS = 60_000;
 
+let scanTimeoutMs = SCAN_TIMEOUT_MS;
+/** Tests only: a shorter scan deadline (never a longer one than SCAN_TIMEOUT_MS), or the real one again. */
+export function scanTimeoutForTests(ms: number = SCAN_TIMEOUT_MS): void {
+  scanTimeoutMs = Math.min(ms, SCAN_TIMEOUT_MS);
+}
+
+/** scanCut's reason for a scan that ran into SCAN_TIMEOUT_MS, whichever runner ran it (w10940). */
+export const SCAN_TIMED_OUT = 'timed out';
+
+/**
+ * w10940: why an execFile-style scan (execFile, the spawn thread) was cut, or undefined. Its time limit and its output limit
+ * both end the program (`killed`), but only the output limit gives the error a string code (ERR_CHILD_PROCESS_STDIO_MAXBUFFER);
+ * a SIGTERM from anywhere else leaves `killed` false. A scan this side ended never counts by its exit code.
+ */
+export function execScanCut(e: { code?: number | string | null; signal?: string | null; killed?: boolean; message: string } | null, out: string): string | undefined {
+  if (!e) return undefined;
+  const exit = typeof e.code === 'number' && e.code >= 0 && !e.signal && !e.killed ? e.code : null;
+  return scanCut(exit, typeof e.code === 'string' ? e.code : e.killed ? SCAN_TIMED_OUT : e.signal ? `ended by ${e.signal}` : e.message, out);
+}
+
+/** The refusal of a call whose scan timed out (w10940): the config is not to blame, as far as anyone knows. */
+export const scanTimedOutText = () =>
+  `the fence's scan of this repository's config timed out after ${scanTimeoutMs / 1000} s, so a key it had not read would run unchecked; a slow computer (its disks or CPU busy) is the likely cause, not the config: the same call can pass once the computer has recovered`;
+
+/** Whether this error, or one it was made from (`cause`), is a git call refused because the fence's scan timed out (w10940). */
+export function isScanTimeout(e: unknown): boolean {
+  for (let x = e, i = 0; x instanceof Error && i < 10; x = x.cause, i++) if ((x as { scanTimedOut?: boolean }).scanTimedOut) return true;
+  return false;
+}
+
 /**
  * w6834: the exit code and stderr of a refused call that is never started: git's own form for a fatal error (exit 128,
  * `fatal: <why>`), so the reason is the whole message. The rejected option a refused call still runs with (fenced) made git
@@ -1000,11 +1043,110 @@ export interface Fenced {
   args: string[];
   env: Env;
   refused?: string;
+  /** Refused because the scan ran into its time limit (w10940): the same call can pass later. */
+  scanTimedOut?: boolean;
+  /** The scan could not be started or was ended from outside, so nothing is known of the repository (w11039). */
+  scanCut?: boolean;
+  /** w11555: how this process starts git (setGitLauncher); absent: `git` itself. A runner starts what gitStart answers. */
+  launch?: GitLaunch;
+}
+
+/** w11555: a program that starts git inside the worker fence: `cmd ...pre <git> ...args`, with `env` over the call's own. */
+export interface GitLaunch {
+  cmd: string;
+  pre: string[];
+  /** The git to start; default `git`, looked up on the call's PATH. */
+  bin?: string;
+  env?: Env;
+  /** The folders a run can write (workersReach). Absent: anywhere. */
+  open?: string[];
+  /** Folders no run may write, inside those too. */
+  shut?: string[];
+}
+/** Why nothing is started, and still where the runs write. */
+export type GitRefusal = { refuse: string } & Pick<GitLaunch, 'open' | 'shut'>;
+
+let gitLauncher: (() => GitLaunch | GitRefusal) | undefined;
+/**
+ * w11555: every git this process starts goes through this launcher, or is refused with its reason and never started. The scan
+ * below reads a worker's config before git does, so a program put there in between ran as the daemon; a project's child daemon
+ * therefore starts its git, the scans too, inside the fence its workers run in (machine/childGit.ts), where such a program can do
+ * no more than the worker that wrote it. Undefined: git starts as it did.
+ */
+export function setGitLauncher(launcher: typeof gitLauncher): void {
+  gitLauncher = launcher;
+}
+
+/** The launcher's answer now, to hand to a thread of this process (checkLane.ts laneFence). */
+export const gitLauncherNow = (): GitLaunch | GitRefusal | undefined => gitLauncher?.();
+
+/** w11555: whether `p` is where a fenced run can write, so that this process works on it only inside the fence. False with no launcher. */
+export function workersReach(p: string): boolean {
+  const l = gitLauncher?.();
+  if (!l) return false;
+  const at = spelled(p);
+  const within = (d: string, self: boolean) => (at === d ? self : at.startsWith(d + path.sep));
+  if (l.shut?.some((d) => within(spelled(d), true))) return false;
+  // The folder itself stands in one no run writes. Only Seatbelt's rule for it lets a run take it away and put a link there.
+  return !l.open || l.open.some((d) => within(spelled(d), process.platform === 'darwin'));
+}
+/** One spelling of a path, for the systems whose names differ in case alone and Windows' long form. */
+const spelled = (p: string): string => {
+  const at = path.resolve(process.platform === 'win32' ? p.replace(/^\\\\\?\\(?!UNC\\)/i, '') : p);
+  return process.platform === 'win32' || process.platform === 'darwin' ? at.toLowerCase() : at;
+};
+
+/**
+ * The environment without this process's credentials (the daemon's own token for its calls first): a program a run planted
+ * inherits what the fenced git was given. It keeps GH_TOKEN and GITHUB_TOKEN, which a fetch signs in with and
+ * the runs of a project that is lent a login have themselves; without one they hold no token (childOwnEnv). git's own
+ * GIT_CONFIG_* are counted, so none of them is taken out.
+ */
+function withoutCredentials(env: Env): Env {
+  const out = { ...env };
+  for (const k of [...secretEnvNames(env), ...Object.keys(env).filter((n) => SECRET_NAME.test(n))]) if (!/^(?:GIT_CONFIG_\w+|GH_TOKEN|GITHUB_TOKEN)$/i.test(k)) delete out[k];
+  return out;
+}
+const SECRET_NAME = /^FF_DAEMON_(?:TOKEN|RPC)$|(?:^|_)(?:pass|passwd|password|passphrase|pwd|secret|token|key|credentials?|auth)$|^PGPASS|^SSH_AUTH_SOCK$/i;
+/** What a program other than git gets at all: where things are, whose they are and the language. */
+const PLAIN_ENV = /^(?:PATH|PATHEXT|HOME|USER|LOGNAME|USERNAME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|ALLUSERSPROFILE|PUBLIC|PROGRAMFILES.*|COMMONPROGRAMFILES.*|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|OS|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE|SHELL|LANG|LANGUAGE|LC_.*|TZ|TMPDIR|TMP|TEMP)$/i;
+const plainEnv = (env: Env): Env => Object.fromEntries(Object.entries(env).filter(([k]) => PLAIN_ENV.test(k)));
+
+/** Node hands NODE_V8_COVERAGE to every child whose environment lacks it; inside the fence its folder cannot be written. */
+const NO_COVERAGE = (): Env => (process.env.NODE_V8_COVERAGE ? { NODE_V8_COVERAGE: '' } : {});
+
+/** The program and arguments that start a fenced call: `args` when the runner changed them, `bin` when it has its own git. */
+export function gitStart(f: Pick<Fenced, 'args' | 'launch'>, args: string[] = f.args, bin?: string): { cmd: string; args: string[] } {
+  const l = f.launch;
+  const own = bin === 'git' ? undefined : bin;
+  return l ? { cmd: l.cmd, args: [...l.pre, own ?? l.bin ?? 'git', ...args] } : { cmd: own ?? 'git', args };
+}
+
+/**
+ * w11555: `cmd args` started as git is, inside the worker fence: for file work in a folder a fenced run can write (fencedFiles.ts).
+ * Undefined: no launcher is set. Throws where the launcher refuses, so nothing runs outside.
+ */
+export function launchedProgram(cmd: string, args: string[], env: Env = process.env): { cmd: string; args: string[]; env: Env } | undefined {
+  const l = gitLauncher?.();
+  if (!l) return undefined;
+  if ('refuse' in l) throw new Error(l.refuse);
+  return { cmd: l.cmd, args: [...l.pre, cmd, ...args], env: { ...plainEnv(env), ...NO_COVERAGE(), ...l.env } };
+}
+
+/** The launcher's answer for one call: how to start git and the call's environment, or a refused call. */
+function launchOf(env: Env): { launch?: GitLaunch; env: Env } | Fenced {
+  const l = gitLauncher?.();
+  if (!l) return { env };
+  if ('refuse' in l) return { args: [`--${l.refuse.replace(/\s+/g, '-')}`], env: withConfigFirst(env, FIXED_GIT_CONFIG), refused: l.refuse };
+  return { launch: l, env: { ...withoutCredentials(env), ...NO_COVERAGE(), ...l.env } };
 }
 
 function fenced(args: string[], env: Env, scanOut: string, scanned: boolean, cut?: string, linked?: string): Fenced {
   const rows = parseScan(scanOut);
-  const no = cut
+  const timedOut = cut === SCAN_TIMED_OUT;
+  const no = timedOut
+    ? `refused by FF Factory (w6632): ${scanTimedOutText()}`
+    : cut
     ? `refused by FF Factory (w6632): the fence's scan of this repository's config was cut short (${cut}), so a key after the cut would run unchecked; look at \`git config --show-scope --includes --get-regexp .\` in that repository for an oversized or hanging entry and remove it`
     : (refusal(args, rows) ?? linked);
   // A refused call still runs git, with an option it rejects (exit 129, the reason in its stderr), so every caller fails the
@@ -1014,6 +1156,9 @@ function fenced(args: string[], env: Env, scanOut: string, scanned: boolean, cut
       args: [`--${no.replace(/\s+/g, '-')}`],
       env: withConfigFirst(env, FIXED_GIT_CONFIG),
       refused: no,
+      ...(timedOut ? { scanTimedOut: true } : {}),
+      // The computer's failure, not the config's (w11039): the scan could not be started, or something ended it.
+      ...(cut && /^(?:E(?!NOBUFS)[A-Z0-9]+|ended by .*)$/.test(cut) ? { scanCut: true } : {}),
     };
   const base = withConfigFirst(env, [...fixedFor(args), ...(scanned ? SUBMODULE_GIT_CONFIG : []), ...scannedOverrides(rows)]);
   const out = lfsSkipSmudge(args, rows) ? { ...base, GIT_LFS_SKIP_SMUDGE: '1' } : base;
@@ -1046,17 +1191,54 @@ const scanEnv = (env: Env) => withConfigFirst({ ...env, GIT_TERMINAL_PROMPT: '0'
  */
 export const lfsConfigEnv = (env: Env): Env => ({ ...scanEnv(env), GIT_NO_LAZY_FETCH: '1' });
 
+let ownGitEnv: Env | undefined;
+/**
+ * w11548: what every git this process starts itself gets, over whatever its caller gave: a project's child daemon asks remotes
+ * that a worker names, so its git finds none of the computer's logins (machine/childRuns.ts childGitHome). Undefined: as it was.
+ */
+export function setOwnGitEnv(env: Env | undefined): void {
+  ownGitEnv = env;
+}
+/** What setOwnGitEnv set: a daemon hands it to its agent hosts, whose guard asks remotes a worker names too. */
+export const ownGitEnvNow = (): Env | undefined => ownGitEnv;
+const callEnv = (env: Env | undefined): Env => (ownGitEnv ? { ...(env ?? process.env), ...ownGitEnv } : (env ?? process.env));
+
+/** What a daemon's git calls that can reach a remote get (w11633, machine/vaultGithub.ts): its vault GitHub token. */
+export interface NetGitEnv {
+  /** Settles once the first token can be known; the calls that can wait, wait for it. */
+  ready(): Promise<void>;
+  /** What to add to this call's environment, or undefined. */
+  env(args: readonly string[], env: Env): Env | undefined;
+}
+let netGitEnv: NetGitEnv | undefined;
+export function setNetGitEnv(n: NetGitEnv | undefined): void {
+  netGitEnv = n;
+}
+/** A child daemon that lends no login (setOwnGitEnv) keeps its git without any. */
+const asksNet = (args: string[]): boolean => netGitEnv !== undefined && ownGitEnv === undefined && LFS_VERBS.has(args[splitGlobal(args).sub] ?? '');
+/** callEnv, with the daemon's vault token for a call that can reach a remote. */
+const netCallEnv = (args: string[], env: Env | undefined): Env => {
+  const base = callEnv(env);
+  const add = asksNet(args) ? netGitEnv!.env(args, base) : undefined;
+  return add ? { ...base, ...add } : base;
+};
+
 /** The arguments and environment for a git call in a checkout a worker may have written (sync). */
 export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } = {}): Fenced {
-  const env = opts.env ?? process.env;
-  if (!needsScan(args)) return unscanned(args, env);
+  const l = launchOf(netCallEnv(args, opts.env));
+  if ('args' in l) return l;
+  const { env, launch } = l;
+  const as = (f: Fenced): Fenced => (launch ? { ...f, launch } : f);
+  const git = (a: string[]) => gitStart({ args: a, launch });
+  if (!needsScan(args)) return as(unscanned(args, env));
   let out = '';
   try {
-    out = execFileSync('git', scanArgs(splitGlobal(args).location), {
+    const scan = git(scanArgs(splitGlobal(args).location));
+    out = execFileSync(scan.cmd, scan.args, {
       cwd: opts.cwd,
       env: scanEnv(env),
       encoding: 'utf8',
-      timeout: SCAN_TIMEOUT_MS,
+      timeout: scanTimeoutMs,
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
       maxBuffer: SCAN_MAX_BUFFER,
@@ -1065,63 +1247,69 @@ export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } =
     const x = e as { stdout?: string; status?: number | null; signal?: string | null; code?: string };
     out = String(x.stdout ?? '');
     const exit = typeof x.status === 'number' && !x.signal && typeof x.code !== 'string' ? x.status : null;
-    const cut = scanCut(exit, x.code ?? x.signal ?? '', out);
-    if (cut) return fenced(args, env, out, true, cut);
+    const cut = scanCut(exit, x.code === 'ETIMEDOUT' ? SCAN_TIMED_OUT : (x.code ?? (x.signal ? `ended by ${x.signal}` : '')), out);
+    if (cut) return as(fenced(args, env, out, true, cut));
   }
   out += lfsConfigSync(args, opts.cwd, (a) => {
-    const r = spawnSync('git', a, { cwd: opts.cwd, env: lfsConfigEnv(env), encoding: 'utf8', timeout: SCAN_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, maxBuffer: SCAN_MAX_BUFFER });
+    const r = spawnSync(git(a).cmd, git(a).args, { cwd: opts.cwd, env: lfsConfigEnv(env), encoding: 'utf8', timeout: SCAN_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, maxBuffer: SCAN_MAX_BUFFER });
     return { exit: r.error || r.signal ? null : r.status, out: String(r.stdout ?? '') };
   });
   const list = gitlinkListArgs(args, env);
-  if (!list) return fenced(args, env, out, true);
+  if (!list) return as(fenced(args, env, out, true));
   let exit: number | null = 0;
   let links = '';
   try {
-    links = execFileSync('git', list, { cwd: opts.cwd, env: gitlinkListEnv(env), encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, maxBuffer: LIST_MAX_BUFFER });
+    links = execFileSync(git(list).cmd, git(list).args, { cwd: opts.cwd, env: gitlinkListEnv(env), encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, maxBuffer: LIST_MAX_BUFFER });
   } catch (e) {
     const x = e as { stdout?: string; status?: number | null; signal?: string | null; code?: string };
     links = String(x.stdout ?? '');
     exit = typeof x.status === 'number' && !x.signal && typeof x.code !== 'string' ? x.status : null;
   }
-  return fenced(args, env, out, true, undefined, gitlinkCovered(args, exit, links));
+  return as(fenced(args, env, out, true, undefined, gitlinkCovered(args, exit, links)));
 }
 
 /** The arguments and environment for a git call in a checkout a worker may have written. */
-export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {}): Promise<Fenced> {
-  const env = opts.env ?? process.env;
-  if (!needsScan(args)) return Promise.resolve(unscanned(args, env));
+export async function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {}): Promise<Fenced> {
+  if (asksNet(args)) await netGitEnv!.ready();
+  const l = launchOf(netCallEnv(args, opts.env));
+  if ('args' in l) return Promise.resolve(l);
+  const { env, launch } = l;
+  const as = (f: Fenced): Fenced => (launch ? { ...f, launch } : f);
+  const git = (a: string[]) => gitStart({ args: a, launch });
+  if (!needsScan(args)) return Promise.resolve(as(unscanned(args, env)));
   return new Promise((resolve) => {
     // w6554: started from the spawn thread in the daemon (server/spawnThread.ts); BEAST's loop held 48.8 s in this spawn.
+    const scan = git(scanArgs(splitGlobal(args).location));
     execFileOffThread(
-      'git',
-      scanArgs(splitGlobal(args).location),
+      scan.cmd,
+      scan.args,
       {
         cwd: opts.cwd,
         env: scanEnv(env),
         encoding: 'utf8',
-        timeout: SCAN_TIMEOUT_MS,
+        timeout: scanTimeoutMs,
         windowsHide: true,
         maxBuffer: SCAN_MAX_BUFFER,
       },
       async (e, raw) => {
         let out = String(raw ?? '');
-        const cut = e ? scanCut(typeof e.code === 'number' && e.code >= 0 && !e.signal ? e.code : null, typeof e.code === 'string' ? e.code : e.signal || (e.killed ? 'timed out' : e.message), out) : undefined;
+        const cut = execScanCut(e, out);
         if (!cut)
           out += await lfsConfigAsync(
             args,
             opts.cwd,
             (a) =>
               new Promise((done) =>
-                execFileOffThread('git', a, { cwd: opts.cwd, env: lfsConfigEnv(env), encoding: 'utf8', timeout: SCAN_TIMEOUT_MS, windowsHide: true, maxBuffer: SCAN_MAX_BUFFER }, (le, lo) =>
+                execFileOffThread(git(a).cmd, git(a).args, { cwd: opts.cwd, env: lfsConfigEnv(env), encoding: 'utf8', timeout: SCAN_TIMEOUT_MS, windowsHide: true, maxBuffer: SCAN_MAX_BUFFER }, (le, lo) =>
                   done({ exit: !le ? 0 : typeof le.code === 'number' && le.code >= 0 && !le.signal ? le.code : null, out: String(lo ?? '') }),
                 ),
               ),
           );
         const list = gitlinkListArgs(args, env);
-        if (cut || !list) return resolve(fenced(args, env, out, true, cut));
-        execFileOffThread('git', list, { cwd: opts.cwd, env: gitlinkListEnv(env), encoding: 'utf8', timeout: 60_000, windowsHide: true, maxBuffer: LIST_MAX_BUFFER }, (le, links) => {
+        if (cut || !list) return resolve(as(fenced(args, env, out, true, cut)));
+        execFileOffThread(git(list).cmd, git(list).args, { cwd: opts.cwd, env: gitlinkListEnv(env), encoding: 'utf8', timeout: 60_000, windowsHide: true, maxBuffer: LIST_MAX_BUFFER }, (le, links) => {
           const exit = !le ? 0 : typeof le.code === 'number' && le.code >= 0 && !le.signal ? le.code : null;
-          resolve(fenced(args, env, out, true, undefined, gitlinkCovered(args, exit, String(links ?? ''))));
+          resolve(as(fenced(args, env, out, true, undefined, gitlinkCovered(args, exit, String(links ?? '')))));
         });
       },
     );
@@ -1136,45 +1324,56 @@ export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {})
 export async function gitFenceEnv(args: string[], what: string, opts: { cwd?: string; env?: Env } = {}): Promise<Env> {
   const f = await gitFence(args, opts);
   if (f.refused !== undefined) throw Object.assign(new Error(`${what} failed (${REFUSED_EXIT}): ${refusedStderr(f.refused).trim()}`), { code: REFUSED_EXIT });
+  // w11555: a shell starts its git itself, outside the launcher's fence.
+  if (f.launch) throw Object.assign(new Error(`${what} failed (${REFUSED_EXIT}): this daemon starts git only inside the worker fence, and a shell would start it outside (w11555)`), { code: REFUSED_EXIT });
   return f.env;
 }
 
 /**
  * w6237: a git call whose two spawns (the fence's scan and git itself) both run on the probe thread (server/hostProbe.ts),
  * never on the caller's event loop: the guard runs inside the portal on every shell command. `bin` is the git to run (the
- * guard's trusted git), `pre` the settings that go before the fenced arguments (TRUSTED_GIT).
+ * guard's trusted git), `pre` the settings that go before the fenced arguments (TRUSTED_GIT). `daemonOnly` is for a repository no
+ * worker can write, its config neither: git then starts without the launcher (setGitLauncher), whose fence could not write it.
  */
-export async function gitOffThread(args: string[], opts: { cwd?: string; env?: Env; timeoutMs?: number; bin?: string; pre?: string[] } = {}): Promise<RunResult> {
-  const env = opts.env ?? process.env;
+export async function gitOffThread(args: string[], opts: { cwd?: string; env?: Env; timeoutMs?: number; bin?: string; pre?: string[]; daemonOnly?: boolean } = {}): Promise<RunResult> {
+  if (asksNet(args)) await netGitEnv!.ready();
+  const l: { launch?: GitLaunch; env: Env; refused?: string } = opts.daemonOnly ? { env: netCallEnv(args, opts.env) } : launchOf(netCallEnv(args, opts.env));
+  if (l.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(l.refused) };
+  const { env, launch } = l;
+  const git = (a: string[], timeoutMs: number, o: { cwd?: string; env: Env; maxBuffer?: number }, bin?: string) => {
+    const g = gitStart({ args: a, launch }, a, bin);
+    return runOffThread(g.cmd, g.args, timeoutMs, o);
+  };
   let f: Fenced;
   if (!needsScan(args)) f = unscanned(args, env);
   else {
-    const scan = await runOffThread('git', scanArgs(splitGlobal(args).location), SCAN_TIMEOUT_MS, { cwd: opts.cwd, env: scanEnv(env), maxBuffer: SCAN_MAX_BUFFER });
+    const scan = await git(scanArgs(splitGlobal(args).location), scanTimeoutMs, { cwd: opts.cwd, env: scanEnv(env), maxBuffer: SCAN_MAX_BUFFER });
     // The probe thread answers -1 for anything but an exit (its stderr then holds execFile's message: maxBuffer, ENOENT, ...).
-    const why = scan.code >= 0 ? '' : scan.timedOut ? 'timed out' : /ENOENT/.test(scan.stderr) ? 'ENOENT' : scan.stderr.split('\n')[0] || 'no exit';
+    const why = scan.code >= 0 ? '' : scan.timedOut ? SCAN_TIMED_OUT : /ENOENT/.test(scan.stderr) ? 'ENOENT' : scan.stderr.split('\n')[0] || 'no exit';
     const cut = scanCut(scan.code >= 0 ? scan.code : null, why, scan.stdout);
     const list = cut ? undefined : gitlinkListArgs(args, env);
     let linked: string | undefined;
     if (list) {
-      const ls = await runOffThread('git', list, 60_000, { cwd: opts.cwd, env: gitlinkListEnv(env), maxBuffer: LIST_MAX_BUFFER });
+      const ls = await git(list, 60_000, { cwd: opts.cwd, env: gitlinkListEnv(env), maxBuffer: LIST_MAX_BUFFER });
       linked = gitlinkCovered(args, ls.code >= 0 ? ls.code : null, ls.stdout);
     }
     const lfs = cut
       ? ''
       : await lfsConfigAsync(args, opts.cwd, async (a) => {
-          const r = await runOffThread('git', a, SCAN_TIMEOUT_MS, { cwd: opts.cwd, env: lfsConfigEnv(env), maxBuffer: SCAN_MAX_BUFFER });
+          const r = await git(a, SCAN_TIMEOUT_MS, { cwd: opts.cwd, env: lfsConfigEnv(env), maxBuffer: SCAN_MAX_BUFFER });
           return { exit: r.code >= 0 ? r.code : null, out: r.stdout };
         });
     f = fenced(args, env, scan.stdout + lfs, true, cut, linked);
   }
   if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
-  return runOffThread(opts.bin ?? 'git', [...(opts.pre ?? []), ...f.args], opts.timeoutMs ?? 15_000, { cwd: opts.cwd, env: f.env });
+  return git([...(opts.pre ?? []), ...f.args], opts.timeoutMs ?? 15_000, { cwd: opts.cwd, env: f.env }, opts.bin);
 }
 
 /** The error execFile and execFileSync give for a git that exited REFUSED_EXIT, for a refused call that never started. */
-function refusedError(args: string[], why: string): Error {
+function refusedError(args: string[], why: string, f: Pick<Fenced, 'scanTimedOut' | 'scanCut'>): Error {
+  const { scanTimedOut, scanCut } = f;
   const stderr = refusedStderr(why);
-  return Object.assign(new Error(`Command failed: git ${args.join(' ')}\n${stderr}`), { status: REFUSED_EXIT, code: REFUSED_EXIT, signal: null, stdout: '', stderr });
+  return Object.assign(new Error(`Command failed: git ${args.join(' ')}\n${stderr}`), { status: REFUSED_EXIT, code: REFUSED_EXIT, signal: null, stdout: '', stderr, ...(scanTimedOut ? { scanTimedOut } : {}), ...(scanCut ? { scanCut } : {}) });
 }
 
 const cwdOf = (o?: { cwd?: string | URL }) => (o?.cwd === undefined ? undefined : String(o.cwd instanceof URL ? fileURLToPath(o.cwd) : o.cwd));
@@ -1185,8 +1384,9 @@ export function gitExecFileSync(args: string[], opts: ExecFileSyncOptions & { en
 export function gitExecFileSync(args: string[], opts?: ExecFileSyncOptions): string | Buffer;
 export function gitExecFileSync(args: string[], opts: ExecFileSyncOptions = {}): string | Buffer {
   const f = gitFenceSync(args, { cwd: cwdOf(opts), env: opts.env });
-  if (f.refused !== undefined) throw refusedError(args, f.refused);
-  return execFileSync('git', f.args, { windowsHide: true, ...opts, env: f.env });
+  if (f.refused !== undefined) throw refusedError(args, f.refused, f);
+  const g = gitStart(f);
+  return execFileSync(g.cmd, g.args, { windowsHide: true, ...opts, env: f.env });
 }
 
 export function gitSpawnSync(args: string[], opts: SpawnSyncOptionsWithStringEncoding): SpawnSyncReturns<string>;
@@ -1198,7 +1398,8 @@ export function gitSpawnSync(args: string[], opts: SpawnSyncOptions = {}): Spawn
     const as = (x: string) => (opts.encoding && opts.encoding !== 'buffer' ? x : Buffer.from(x));
     return { pid: 0, output: [null, as(''), as(err)], stdout: as(''), stderr: as(err), status: REFUSED_EXIT, signal: null };
   }
-  return spawnSync('git', f.args, { windowsHide: true, ...opts, env: f.env });
+  const g = gitStart(f);
+  return spawnSync(g.cmd, g.args, { windowsHide: true, ...opts, env: f.env });
 }
 
 /** spawn('git', ...) with the fence; the scan runs synchronously so the child is returned at once. */
@@ -1206,7 +1407,56 @@ export function gitSpawn(args: string[], opts?: SpawnOptionsWithoutStdio): Child
 export function gitSpawn(args: string[], opts: SpawnOptions): ChildProcess;
 export function gitSpawn(args: string[], opts: SpawnOptions = {}): ChildProcess {
   const f = gitFenceSync(args, { cwd: cwdOf(opts), env: opts.env });
-  return spawn('git', f.args, { windowsHide: true, ...opts, env: f.env });
+  // A refused call starts git with an option it rejects: an unlaunched one reads no repository.
+  const g = gitStart(f);
+  return spawn(g.cmd, g.args, { windowsHide: true, ...opts, env: f.env });
+}
+
+/**
+ * w11561: what git prints in a repository a worker may have written, handed to a git in a repository of the daemon's own that no
+ * worker can write. `from` starts as every git here does (inside the worker fence, with no credentials); `into` starts outside it,
+ * as gitOffThread's `daemonOnly` calls do, and sees of the other only its bytes. Answers the first of the two that failed.
+ */
+export async function gitPipe(from: { args: string[]; cwd?: string; env?: Env; input: string }, into: { args: string[]; cwd: string; env?: Env }, timeoutMs: number): Promise<RunResult> {
+  const f = await gitFence(from.args, { cwd: from.cwd, env: from.env });
+  if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
+  const o = unscanned(into.args, callEnv(into.env));
+  const g = gitStart(f);
+  const reader = spawn(g.cmd, g.args, { cwd: from.cwd, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  const writer = spawn('git', o.args, { cwd: into.cwd, env: o.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let late = false;
+  const stop = () => {
+    for (const c of [reader, writer]) {
+      c.kill('SIGKILL');
+      // A child of theirs that lives on would hold the pipes open, and 'close' would never come.
+      for (const s of [c.stdin, c.stdout, c.stderr]) s.destroy();
+    }
+  };
+  const ended = (c: ChildProcessWithoutNullStreams): Promise<RunResult> =>
+    new Promise((resolve) => {
+      let stderr = '';
+      c.stderr.on('data', (b: Buffer) => (stderr = (stderr + b.toString('utf8')).slice(-4000)));
+      c.stdin.on('error', () => undefined);
+      c.stdout.on('error', () => undefined);
+      c.stderr.on('error', () => undefined);
+      c.once('error', (e) => resolve({ code: -1, stdout: '', stderr: e.message }));
+      c.once('close', (code) => resolve({ code: code ?? -1, stdout: '', stderr }));
+    });
+  const read = ended(reader);
+  const wrote = ended(writer);
+  const timer = setTimeout(() => ((late = true), stop()), timeoutMs);
+  let out = '';
+  writer.stdout.on('data', (b: Buffer) => (out = (out + b.toString('utf8')).slice(-4000)));
+  reader.stdout.pipe(writer.stdin);
+  reader.stdin.end(from.input);
+  const w = await wrote;
+  // Nothing takes its output any more.
+  if (w.code !== 0) reader.kill('SIGKILL'), reader.stdout.destroy();
+  const r = await read;
+  clearTimeout(timer);
+  if (late) return { code: -1, stdout: '', stderr: `not done in ${Math.round(timeoutMs / 1000)} s` };
+  if (r.code !== 0 && (r.stderr || w.code === 0)) return { ...r, stderr: r.stderr || `exit ${r.code}` };
+  return { ...w, stdout: out };
 }
 
 /**
@@ -1215,9 +1465,9 @@ export function gitSpawn(args: string[], opts: SpawnOptions = {}): ChildProcess 
  * git start here (the clean-up's unpushedWorkWhy). The options are the ones that cross to that thread.
  */
 export function gitExecFile(args: string[], opts: Omit<ThreadExecOptions, 'encoding'> & { encoding?: BufferEncoding }, cb: (err: Error | null, stdout: string, stderr: string) => void): void {
-  gitFence(args, { cwd: opts.cwd, env: opts.env }).then((f) =>
-    f.refused !== undefined
-      ? cb(refusedError(args, f.refused), '', refusedStderr(f.refused))
-      : execFileOffThread('git', f.args, { windowsHide: true, ...opts, encoding: 'utf8', env: f.env }, (e, out, err) => cb(e, String(out ?? ''), String(err ?? ''))),
-  );
+  gitFence(args, { cwd: opts.cwd, env: opts.env }).then((f) => {
+    if (f.refused !== undefined) return cb(refusedError(args, f.refused, f), '', refusedStderr(f.refused));
+    const g = gitStart(f);
+    execFileOffThread(g.cmd, g.args, { windowsHide: true, ...opts, encoding: opts.encoding ?? 'utf8', env: f.env }, (e, out, err) => cb(e, String(out ?? ''), String(err ?? '')));
+  });
 }

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { ContextMeter, nextPhase, toolKind, stripCd, listUsd, priceOf, zeroTok, type ModelTok, type PhaseDay, type TurnUsage } from '../shared/spend.ts';
-import { SpendStore, aboutIds, addPhaseDay, attribute, buildReport, costLine, estimateTurn, kindOfWork, namedIdsIn, phaseLine, phaseRow, renderReport, renderRequest, renderSession, servedAt, type SpendContext } from './spend.ts';
+import { SpendStore, aboutIds, addPhaseDay, attribute, buildReport, costLine, estimateTurn, kindOfWork, namedIdsIn, phaseLine, phaseRow, renderReport, renderRequest, renderSession, servedAt, slimForSpend, type SpendContext } from './spend.ts';
 import { DATA_GUARD_DEFAULTS, dataGuardSettings, footprint, gzipFile, planGuard, runDataGuard, type TranscriptFile } from './dataGuard.ts';
 import { Store } from './store.ts';
 import type { Requester, SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
@@ -460,6 +460,28 @@ test('backfillSession: dollars from the recorded cost totals, per turn, tied to 
   assert.equal(w.spend.session('s1')!.total.usd, 3);
 });
 
+test('w11540: a transcript cut to what the spend rules read gives the same record as the whole one', () => {
+  const record = (cut: (e: TranscriptEvent) => TranscriptEvent) => {
+    const w = world([item('w1', { sessionIds: ['s1'] }), item('w2', { sessionIds: ['s1'] })], [session('s1', { costUsd: 3 })]);
+    seq = 0;
+    const whole: TranscriptEvent[] = [
+      userEvent(T0 + 1000, `[about w2] ${'go '.repeat(4000)}`),
+      { seq: ++seq, t: iso(T0 + 1500), kind: 'thinking', text: 'z'.repeat(900) },
+      { seq: ++seq, t: iso(T0 + 2000), kind: 'assistant', text: 'x'.repeat(3500) },
+      { seq: ++seq, t: iso(T0 + 2500), kind: 'tool_use', toolUseId: 't', name: 'Bash', input: { command: 'c'.repeat(30_000) } } as TranscriptEvent,
+      { seq: ++seq, t: iso(T0 + 3000), kind: 'tool_result', toolUseId: 't', isError: false, text: 'y'.repeat(7000) },
+      resultEvent(T0 + 600_000, undefined, 1),
+      userEvent(T0 + 3_700_000, '[about w1] next'),
+      resultEvent(T0 + 4_200_000, undefined, 3),
+    ];
+    w.spend.backfillSession('s1', whole.map(cut), w.sessions[0]);
+    return JSON.parse(JSON.stringify([w.spend.session('s1'), w.spend.request('w1'), w.spend.request('w2')]));
+  };
+  const whole = record((e) => e);
+  assert.ok(whole[2].total.usd > 0 && whole[2].total.out > 0);
+  assert.deepEqual(record(slimForSpend), whole);
+});
+
 test('backfillSession: only the events before the first live one', () => {
   const a = item('w1', { sessionIds: ['s1'], links: { s1: { at: iso(T0), how: 'sent' } } });
   const w = world([a], [session('s1', { costUsd: 3 })], { s1: 1 });
@@ -541,7 +563,6 @@ test('the store reads a compressed transcript, and writes to it again after unzi
   store.append('s1', { kind: 'result', ok: true, text: 'done', costUsd: 1, turns: 1, durationMs: 1 });
   const t = path.join(dir, 'transcripts', 's1.jsonl');
   assert.ok(await gzipFile(t));
-  store.noteCompressed('s1'); // what the data guard does after it compresses one
   assert.ok(store.hasTranscript('s1'));
   assert.equal(store.readTranscript('s1').length, 2);
   assert.equal(store.countResults('s1'), 1);
@@ -579,12 +600,36 @@ test('runDataGuard: compresses, prunes past retention, keeps the cost record, le
   assert.equal(fp.files, 1);
 });
 
-test('priceOf: the models in use, an alias, an unknown one', () => {
-  assert.equal(priceOf('claude-opus-5-5').out, 20);
-  assert.equal(priceOf('claude-sonnet-5-5').in, 2);
-  assert.equal(priceOf('claude-haiku-5-5').cr, 0.01);
-  assert.equal(priceOf('opus').out, 20);
-  assert.equal(priceOf('mystery').in, 2);
+test('w11230: priceOf gives each version its own list price, an alias and an unknown newer release the newest of the family', () => {
+  const is = (ids: (string | undefined)[], inUsd: number, out: number, cr: number) => {
+    for (const id of ids) assert.deepEqual(priceOf(id), { in: inUsd, out, cr }, String(id));
+  };
+  // platform.claude.com/docs/en/about-claude/pricing, 2026-12-24
+  is(['claude-opus-5-6', 'claude-opus-5-5', 'opus', 'opus[1m]', 'claude-opus-5-6[1m]', 'claude-opus-5-6-20261201', 'anthropic/claude-opus-5-6'], 4, 20, 0.2);
+  is(['claude-opus-5', 'claude-opus-5[1m]', 'claude-opus-5-20260601', 'claude-opus-4-8', 'claude-opus-4-5-20251101'], 5, 25, 0.5);
+  is(['claude-opus-4-1-20250805', 'claude-opus-4-20250514'], 15, 75, 1.5);
+  is(['claude-sonnet-5-6', 'claude-sonnet-5-5', 'sonnet', 'claude-sonnet-5-5-20261001'], 2, 10, 0.1);
+  is(['claude-sonnet-5', 'claude-sonnet-5-20260601'], 2, 10, 0.2);
+  is(['claude-sonnet-4-6', 'claude-sonnet-4-20250514'], 3, 15, 0.3);
+  is(['claude-fable-5-2', 'fable', 'claude-fable-5-2-20261101', 'claude-mythos-5-2'], 8, 40, 0.2);
+  is(['claude-fable-5-1', 'claude-mythos-5-1'], 10, 50, 0.25);
+  is(['claude-fable-5', 'claude-mythos-5'], 10, 50, 1);
+  is(['claude-haiku-5-5', 'haiku'], 0.1, 0.5, 0.01);
+  is(['claude-haiku-4-5-20251001'], 1, 5, 0.1);
+  // not out yet: the newest known price, never the oldest
+  is(['claude-opus-5-7', 'claude-opus-5-10', 'claude-opus-6'], 4, 20, 0.2);
+  is(['claude-sonnet-5-9'], 2, 10, 0.1);
+  is(['claude-fable-5-3'], 8, 40, 0.2);
+  is(['claude-haiku-5-6'], 0.1, 0.5, 0.01);
+  is(['mystery', '', undefined], 2, 10, 0.2);
+});
+
+test('w11230: cache writes follow the input price: 2x for an hour, 1.25x for 5 minutes', () => {
+  const M = 1e6;
+  for (const [id, hour, five] of [['claude-opus-5-6', 8, 5], ['claude-opus-5', 10, 6.25], ['claude-sonnet-5-6', 4, 2.5], ['claude-fable-5-2', 16, 10]] as const) {
+    assert.ok(Math.abs(listUsd(id, { cw: M }) - hour) < 1e-9, id);
+    assert.ok(Math.abs(listUsd(id, { cw: M, cw5: M }) - five) < 1e-9, id);
+  }
 });
 
 test('w1159: renderSession lists the top 20 requests by cost and counts the rest; requests asks for more', () => {

@@ -54,6 +54,7 @@ export const TOOL_MANIFEST = {
   ask_person: { group: 'core', kinds: [P], always: [P] },
   other_chat_asks: { group: 'core', kinds: [P] },
   close_question: { group: 'core', kinds: [P] },
+  review_card: { group: 'core', kinds: [P] },
   message_person: { group: 'core', kinds: [P], always: [P] },
   // ledger
   list_work: { group: 'ledger', kinds: [D, P, R], always: [D, P] },
@@ -105,6 +106,7 @@ export const TOOL_MANIFEST = {
   clear_token_mark: { group: 'machines', kinds: [P] },
   add_machine: { group: 'machines', kinds: [D, R] },
   set_machine_label: { group: 'machines', kinds: [D, R] },
+  do_not_resume: { group: 'workers', kinds: [D, P] },
   hold_machine: { group: 'machines', kinds: [D] },
   machine_settings: { group: 'machines', kinds: [D, P] },
   ci_runners: { group: 'machines', kinds: [D, P] },
@@ -121,6 +123,8 @@ export const TOOL_MANIFEST = {
   remove_machine: { group: 'machines', kinds: [D, R] },
   host_recovery: { group: 'machines', kinds: [D, R] },
   ops_worker: { group: 'machines', kinds: [P] },
+  // w11641: its GitHub reads and branch deletes, on the vault token of the job's person.
+  ops_github: { group: 'machines', kinds: [O], always: [O] },
   portal_logs: { group: 'machines', kinds: [W] },
   timed_run: { group: 'machines', kinds: [W] },
   // w1969: where a timed leg runs, asked before an exclusive bench ticket.
@@ -133,6 +137,7 @@ export const TOOL_MANIFEST = {
   cancel_timer: { group: 'timers', kinds: [D, P, R, O], always: [O] },
   set_heartbeat: { group: 'timers', kinds: [P, R] },
   // w1717: whose Claude pool a person's work runs on (AppSettings.pool), like the Settings menu's.
+  account_settings: { group: 'admin', kinds: [P, R] },
   set_pool: { group: 'admin', kinds: [P, R] },
   set_default_model: { group: 'admin', kinds: [P, R] },
   cancel_wake: { group: 'timers', kinds: [W] },
@@ -168,6 +173,7 @@ export const TOOL_MANIFEST = {
   portal_action: { group: 'admin', kinds: [P] },
   ask_project: { group: 'admin', kinds: [P] },
   route_to_project: { group: 'admin', kinds: [P] },
+  message_master: { group: 'admin', kinds: [P] },
   request_app_update: { group: 'admin', kinds: [D, R] },
   republish_public: { group: 'admin', kinds: [D, R] },
   // standing

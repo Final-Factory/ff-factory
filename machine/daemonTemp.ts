@@ -39,9 +39,6 @@ export const SYSTEM_TMPDIR_VAR = 'FF_SYSTEM_TMPDIR';
 /** The system temp folder: the one os.tmpdir() named before applyDaemonTmpdir moved it, else os.tmpdir() now. */
 export const systemTempDir = (env: NodeJS.ProcessEnv = process.env): string => env[SYSTEM_TMPDIR_VAR] || os.tmpdir();
 
-/** The temp variables a platform's os.tmpdir() reads. */
-export const tempVars = (platform: NodeJS.Platform): ('TMPDIR' | 'TEMP' | 'TMP')[] => (platform === 'win32' ? ['TEMP', 'TMP'] : ['TMPDIR']);
-
 export interface DaemonTmpdirResult {
   /** The folder TMPDIR, TEMP and TMP now name; undefined when they were left alone. */
   dir?: string;

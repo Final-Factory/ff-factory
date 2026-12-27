@@ -1,0 +1,1 @@
+- Clean-up: enforce `runnerTempMode` and `oldToolsMode` by default (`on`) after clean warn-first passes on LothDesktop (w10361).

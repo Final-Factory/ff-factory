@@ -1,0 +1,1 @@
+- The portal no longer freezes for about 2 s when ten follow-ups are filed at once: it files one, serves others, then files the next (w10983).

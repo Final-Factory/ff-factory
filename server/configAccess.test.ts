@@ -119,6 +119,14 @@ test('w2267: the ops worker reads where the disk went through fffctl disk-usage,
   assert.match(opsBrief('Lothsahn'), /fffctl disk-usage\` \(w2267\): where the VM's disk went/);
 });
 
+test('w11649: the ops worker checks the base clone, removes it only through fffctl, and never by a delete of its own', () => {
+  const ctx: ReadCtx = { platform: 'linux', home: OPS_PATHS.home, cwd: OPS_PATHS.scratch, fsx: { realpath: () => undefined } };
+  for (const ok of ['check', 'save --plan 0123456789ab --by lothsahn', 'remove --plan 0123456789ab --by lothsahn', 'restore --by ben']) assert.equal(checkOpsShell(`fffctl base-clone ${ok}`, ctx), undefined, ok);
+  assert.match(checkOpsShell('fffctl base-clone', ctx) ?? '', /a person's/);
+  assert.notEqual(checkOpsShell('sudo rm -rf /srv/fff/base', ctx), undefined);
+  assert.match(opsBrief('Lothsahn'), /fffctl base-clone check\` \(w11649\)/);
+});
+
 test('w1097: the ops worker counts the prompts people answered through fffctl approvals, and still reads no transcript', () => {
   const ctx: ReadCtx = { platform: 'linux', home: OPS_PATHS.home, cwd: OPS_PATHS.scratch, fsx: { realpath: () => undefined } };
   assert.equal(checkOpsShell('fffctl approvals', ctx), undefined);

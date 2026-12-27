@@ -131,6 +131,7 @@ hung editor always comes back). Every other launch takes a slot through a mailbo
 
 ```sh
 unity-slot run [--count N] [--label "<what>"] [--project <path>]... [--timeout <min>] -- <command> [args...]
+unity-slot run --count 0 --bench exclusive [--label "<what>"] -- <command> [args...]  # bench ticket only (e.g. FFU timing, w11443)
 unity-slot run --detach [--log <file>] ... -- <command> [args...]   # prints a job id, returns at once
 unity-slot wait <id>                                                # follows a detached run, exits with its code
 unity-slot acquire [--count N] [--label ...] [--ttl <min>]   # hold in the background, prints the id
@@ -157,7 +158,7 @@ it is (below). Tests: `server/unitySlots.test.ts` (`callerGone`, a real wrapper 
 `run_in_background`), and a run's time in the slot queue counts toward it: on LothDesktop, 2026-11-17, w4488's player
 build queued 1 h 50 min and its task was killed 10 min into the build (r290). `run --detach` starts the same `run` as a
 process of its own (`detached`: its own session and process group, so a kill of the task's group misses it, and no caller
-watch), its output appended to `--log` (default `$TMPDIR/unity-slot-<id>.log`), and returns at once with the job id.
+watch: a keeper process, w11619, is its parent until it ends), its output appended to `--log` (default `$TMPDIR/unity-slot-<id>.log`), and returns at once with the job id.
 The job writes `job-<id>.json` (pid, label, log, session) and, when it ends, `job-<id>.exit.json` (the command's exit
 code) in `<TMPDIR>/unity-slot-jobs` when `TMPDIR` is the agent's own `ffa-<session>` temp folder (w5616: a folder its slot
 owns), else in `jobs/` of the slot mailbox. `unity-slot wait <id>` looks in the session's folder first, then in `jobs/`
@@ -167,6 +168,13 @@ The job keeps the worker's environment (`FF_SESSION_ID`), so `ff-leftovers end` 
 process of the worker's; a bench ticket it holds still wants the worker busy (a background `wait`, or a turn: w3715).
 Test: `server/unitySlots.test.ts` ("w4740: run --detach survives its task being killed while it queues": a real queue,
 the task's process group SIGKILLed, then `wait` returns the command's output and exit code twice).
+
+**The keeper** (w11619): `run --detach` and `acquire` start `unity-slot __keep ...`, detached, which starts the real job and
+waits for it. On Windows node ends every child it did not start `detached` when it exits (libuv's kill-on-close job object;
+`unref()` does not change that), and a `detached` child has no console, so what it starts leaks `OpenConsole.exe` (w11317).
+From w11317's fix (#2722, 2026-12-25) to w11619 each detached run on Windows died with the call that started it. The keeper
+is also the live owner the build reaper looks for. Test: `machine/w11619UnitySlotCli.test.ts`, on all three OSes.
+`--help` or `-h` anywhere before the `--`, on any subcommand, prints the usage and takes no slot.
 
 **The queue** (`assess`):
 
@@ -225,7 +233,45 @@ the task's process group SIGKILLed, then `wait` returns the command's output and
   placement's busy line), `unity start` included: one more editor takes 8-12 GB and a Burst build 4-10 GB more, about a
   quarter of 64 GB, and LothDesktop paged at 63 of 64. The queue waits; after 10 minutes on RAM the orchestrator is told.
   This host's own daemon's guard has a free-RAM gate on its editors too (`limits.minFreeRamGB`, 10 GB, handed to it by
-the portal; `server/hostHealth.ts` `blockReason`).
+the portal; `server/hostHealth.ts` `blockReason`); where `max_unity` is set, the memory rule below stands in its place.
+- **Memory: a Unity starts only where it fits (w10901, w11443).** One rule, `shared/unityMemory.ts`, for the placement and the start
+  itself, on every computer alike. The free memory must hold what the Unity grows to (editor 18 GB, batch build 15 GB,
+  plus 4 GB left free; together at most 60% of the computer's RAM), what each CI job there may still take, and what running builds
+  and Unity started lately have yet to take. **A CI job held at its first step by a timed run counts**: it runs as soon as
+  that ends. Only the holder of that timed run starts without counting it.
+  - *The count.* `<root>/ffu-sandboxes/build-gate`, the claims folder of ffu's `build_gate.py`: every CI step and worker
+    step it admits writes there what it may still take. The daemon writes one claim for all its Unity, only for what they have
+    yet to grow into (peak less held, until 30 minutes old), since CI's gate waits up to 20 minutes on claims. Workers'
+    builds in ffu slots write none, so `machine/memClaims.ts` counts those from the process list (4 GB each, less held;
+    a cargo that compiles nothing, such as `cargo fmt` or `cargo metadata`, counts nothing) only while they are
+    compiling/linking or starting up (within 10 minutes of start; small test runs with no compiler/linker count no growth,
+    and trees under a live `claim-<pid>` ancestor are never double-counted). Non-Unity timing runs (e.g. FFU) pass
+    `unity-slot run --count 0 --bench exclusive` to take only an exclusive bench ticket with no Unity slot or memory hold.
+  - *A CI job* counts what its kind has been measured to peak at, less what it holds now (w11487, `machine/ciJobMemory.ts`):
+    the memory it holds is already missing from the free figure. The kind is the job's name, the peak the largest of its last
+    20 runs on that computer (`ci-job-memory.json` beside the daemon's config); a kind with under 3 measured runs counts at
+    least 10 GB. A build that a pause holds still counts nothing.
+  - *The start.* It writes its claim, looks again, and only then starts, one start at a time: two starts at once, or a start
+    and a CI step, never count on the same memory.
+  - *It does not fit.* `unity start` answers "Queued (w10901)" with the free and the needed memory, holds no slot, and
+    starts by itself when memory frees: by priority, then the oldest. `unity stop` takes it out. After 30 minutes only CI
+    jobs and claims hold it (programs that stay give nothing back), with 14 GB still asked beside a CI job.
+  - *Its turn* (w11487, `machine/editorTurn.ts`, the same on every computer). After 10 minutes at the head of the queue, new
+    worker builds there wait behind it (paused as for a CI job, 15 minutes at most each); one already compiling goes on.
+    No running CI job or build is ever stopped. Once it has started the waiting builds go on one by one as
+    memory allows, all of them after 10 minutes.
+  - *CI runners are never held for memory* (lothsahn, w7010: "They should only be paused when the exclusive lock is held"). When
+    CI alone keeps an editor waiting over 20 minutes the portal's log says so at its start and its end, with how long and for
+    which editor, and does nothing else: `grep "would hold CI runners"` (`server/editorWait.ts` `ciHoldsPass`).
+  - *Over 30 minutes* the request's row says what holds it and which computers have a slot and memory now, and the dispatcher
+    is told the same (`server/editorWait.ts`), again every 2 hours. The daemon's log has each step: `grep "editor turn"`.
+  - *Placement* (`server/placement.ts` `pickComputer`) gives game work to a computer whose memory holds an editor now, or
+    where a free sandbox already has one up, before any other.
+  - *Not covered*: a restart of a running editor keeps its slot and is not checked; a computer without `max_unity` has no
+    slot queue, so there only the placement counts; one that reports no memory keeps the RAM % rule alone.
+  - *Why*: on 2026-12-23 at 23:22:59Z an editor started on biscuit with 15.4 of 26.5 GB free, 2 s after a timed run ended.
+    CI's `check (Linux)` was still held and counted as no job. The editor grew to 13.6 GB beside the job's compile and the
+    kernel killed it at 23:50:46Z.
 - **The backstop.** Unity started outside the gate counts all the same. When the machine stays over its limit for 15 s
   (`OVER_NOTICE_MS`; an editor that quits is counted outside for a few seconds) the orchestrator is told once ("over its
   limit... Started outside the slot gate: batch FinalFactory (started by python.exe)", each with its parent's name), and
@@ -334,7 +380,7 @@ last shared lock work started... And if that was a long time ago, all workers sh
   (`machine/benchLock.ts` `holdEnds`, timedHolder `kept`).
 - Exempt, by marks only the portal writes in `priorities.json` (`BenchPriority.exempt`, `Agents.benchPriorities`): the
   urgent release lane's builder (`release`; since w4620 `Agents.benchPriorities` no longer marks it, its tickets go at its request's priority) and the scheduled nightly's worker (`nightly`, a
-  request of source kind `nightly-run`). A machine whose agent cap is 1 (`Machines.singleWorker`, `agentCap`; lothsahn:
+  request of source kind `nightly-run`). A machine whose agent limit is 1 (`Machines.singleWorker`, `agentCap`; lothsahn:
   "If a machine has only one worker it always runs in exclusive mode and never gets preempted", "I mean a machine that
   only hosts a single worker") gets `single_worker` and no limits at all. The file carries `v: 2`; a queue reading an
   older daemon's file honours a pre-empt ticket as before.
@@ -427,7 +473,7 @@ node cannot take the OS file locks the queue lives on):
 **The daemon and the agent host run only a trusted copy** (w5572, from w5542's audit): the tickets they take themselves
 (a timed run's exclusive ticket, an editor's boot ticket, the editor bench gate's shared ones) run the game repo's master
 `bench_queue.py`, kept in the daemon's folder at `<appDir>/trusted/bench/bench_queue.py`, which no worker can write
-(`machine/benchQueue.ts` trustedBenchTicket, refreshTrustedBench). It is fetched with `gh api` (the machine's gh login,
+(`machine/benchQueue.ts` trustedBenchTicket, refreshTrustedBench). It is fetched with `gh api` (the daemon's vault token, w11633,
 else a GitHub App token the portal gave the daemon) when missing or older than 10 minutes, a failed fetch keeping the copy
 it had, and runs under `python -s`, no `PYTHON*` setting, a PATH with no worker-root folder, its own folder as working
 directory and `core.fsmonitor=false` for the git it runs in a sandbox. Before it, they took the sandbox copy of the
@@ -537,14 +583,27 @@ w1832), the daemon:
   ci-park hook" each time that changes during a turn. The CI-first priority code and the commit check's "CI jobs running"
   count only running jobs. Before w7719 a parked job counted as running: during w7664's turn on LothDesktop
   (t00001293, 2026-12-02 14:35:53-14:38:09Z) the daemon said "2 CI jobs running" while both jobs sat in their hook.
+  A CI job that starts inside a turn (one the hook let go, or a new one no hook parked) marks the ticket (w9960):
+  the daemon logs "bench runners: warn: <ticket>: a CI job started inside the turn" and appends a JSON line to
+  `<root>/daemon/bench.queue/<ticket>/ci-started` (`writeCiStarted`); the game repo's `bench_queue.py timed` prints
+  "bench queue: warn: <ticket>: a CI job started inside this turn at <time> ... count every number taken after <time>
+  disturbed" into its holder's output, so a timed leg drops those samples. A job running at the ticket's first look is
+  not marked (the grant waits it out). On biscuit on 2026-12-19 the hook's 45-minute bound, then counted from the job's
+  first park across w9902's back-to-back tickets, let a job go 10 minutes into t00000641 and 3 minutes into t00000647;
+  the game repo's hook now counts the bound per ticket and marks the ticket when it still lets a job go.
 - **pauses other agents' build tools (w7737)**: while a timed exclusive ticket is granted, `machine/benchQuiet.ts`
   pauses the cargo, cargo-nextest, rustc, clippy-driver, rustdoc, rustfmt, linker, build-script, `ffu*` and cargo test
   binary (`target/.../deps/<name>-<hash>`) processes another agent session started (FF_SESSION_ID set and not the
   holder's, read with `readEnvs` on every OS): SIGSTOP, or NtSuspendProcess on Windows, as the runner listeners are. It
-  resumes them when the turn ends, and any process paused 15 minutes even while the turn goes on (lothsahn's go,
-  2026-12-04: "Yes, pause them, but resume any process that has been paused for 15 minutes even if the…"); a process
-  the cap resumed is not paused again in that turn. It logs "bench quiet: <ticket>: paused N build tool process(es)"
-  and "resumed N process(es) (the turn ended | paused 15 min, the cap)". What it paused is in
+  resumes them when the turn ends, or at a cap even while the turn goes on (lothsahn's go,
+  2026-12-04: "Yes, pause them, but resume any process that has been paused for 15 minutes even if the…"); what
+  the cap resumed is not paused again in that turn. Since w11514 a timed turn's cap is 35 minutes, counted per session (a
+  turn is 30 and its warning 5; at 15, every longer turn was timed beside builds in its second half), and a session is held
+  back at most 90 minutes over turns less than 10 minutes apart; the nightly, a CI job's memory and an editor's start keep
+  15 per process. While the grant still waits for running CI jobs to end (`ci_wait`), builds run. It logs "bench quiet:
+  <ticket>: paused N build tool process(es)" and "resumed N process(es) (the turn ended | paused 35 min, the cap)". Other agents' FFU servers and bots stop too: a
+  soak beside several tickets loses the sum of their turns (w10167's lost 15 minutes to four), and each resume notice
+  tells its worker how long, to leave out of its numbers (w10355). What it paused is in
   `<root>/daemon/bench.queue/quiet.json`, so a daemon restarted mid-turn resumes it. Nothing stays paused for good
   (w8095's review): each process is checked to be the one listed right before it is signalled (`machine/quietSignal.ts`:
   its image and start time, through the same handle on Windows), all in one call; an entry is written before its
@@ -555,12 +614,50 @@ w1832), the daemon:
   daemon.json `benchQuiet` "warn" only logs what it would pause (stage 1, #1862), "off" turns it off. Why: during
   w7664's turn on LothDesktop other sessions' cargo, clippy, a build.sh and a release ffu-server ran beside the timing
   (w7719); BEAST's log-only day (2026-12-03) would have paused up to 67 processes of 10 sessions in one turn.
+- **writes down what ran beside a timed turn (w11514)**: `machine/benchOverlap.ts` keeps
+  `<root>/daemon/bench.queue/<ticket>/overlap.json`: the builds that ran (past the cap, or a person's, which is never
+  paused), the CI jobs that ran, each with its times and why, and the times nobody looked (over 60 s, a daemon restart).
+  An installed FFU server of no session (biscuit's `ffu-world` services, `<worker root>/ffu-world[-ff1]/bin/ffu-server`) runs beside every turn alike:
+  the result names it as a standing server and does not call the turn disturbed for it (`standingServer`). The
+  game repo's `bench_queue.py` prints it in the turn's result ("quiet to its end", "NOT QUIET: ...", "NOT RECORDED ..."), and
+  a `timed_run` has it in its summary, `contention.txt` and `run.json` (`beside`). In a turn's last 5 minutes the daemon also
+  tells the queue what the turn holds back (`bench_queue.py limits --held`, `machine/benchHeldBack.ts`), so paused builds and
+  parked CI jobs end a turn at its limit as a waiting ticket does. Why: on 2026-12-24 ticket t00000787 on biscuit held builds
+  15 minutes and a CI job 45 minutes, went on for 62, and its result said nothing of what ran from then on.
+- **lets a build start beside a CI job only when there is memory for it (w10817, w10898)**: not a turn, but the same pause.
+  On a computer with memory marks (`machine_settings` `ciMemoryGB`, [machines.md](machines.md); biscuit has 8/12 by default,
+  the numbers used here, the others none), while a CI job runs and no timed ticket is granted, sessions' builds (cargo, rustc, clippy-driver, rustdoc, linkers) queue in the order they came. The next one goes
+  on when the available memory, less what the running builds may still grow by, leaves 8 GB after its own room (12 - 8 =
+  4 GB, less what it already holds, at least 2 GB). A later build never passes an earlier one. Below 8 GB every build
+  waits, and they go on again one by one. Once 8 GB is available, a build that waited 15 minutes goes whatever its room,
+  one such build at a time; its paused processes are resumed at 15 minutes in any case. Builds already running when a CI
+  job starts go on. A cargo that has started no compiler yet is not held (it may hold the package lock CI's cargo needs),
+  and live servers and tests keep running. The worker's note says "waits for memory beside a CI job (10.5 GB free, it
+  starts when 14.0 GB is there, 1 build ahead of it)", counting what running builds and those ahead still take; the log names the ticket `ci-memory-<time>`. Why: on 2026-12-23 the
+  kernel killed `check (Linux)`'s compile there beside three workers' builds. Pausing and resuming all builds together
+  (w10817) stopped that, but on 2026-12-24 the paused compiles themselves held 6.4 to 10 GB, so memory stayed under 12 GB,
+  builds stood still about two thirds of the time, and CI's own tests waited 300 s each for memory. ffu's build gate slows
+  the CI build itself under 6 GB.
 - **holds the rest as before**: `unity start` queues (a shared ticket), builds, batch compiles and the editor's compiles,
   imports and tests wait for their shared turn, and the guard refuses new players and screen grabs (w1750).
   `unity-slot run` with no ticket of its own (`FF_BENCH_TICKETS=off`; one that cannot be taken stops the run) waits for another worker's
   timed run to end before it starts (`foreignTimedHold`, w1860), and a run whose ticket is revoked under it ends its
   command (SIGTERM to the tree, a hard stop 20 s later; `taskkill /T /F` on Windows) and exits 75: its helper is a
   service owner that stops nothing itself, and until w1860 the build went on beside the timed run granted next.
+- **A run keeps its bench ticket when the helper that holds it dies** (w10523). On LothDesktop on 2026-12-23 a daemon update
+  ended six helpers at 12:33Z; their jobs ran on without tickets, and at 12:48:57Z an exclusive ticket was granted beside
+  slot4's batch Unity. The daemon now takes a worker's ticket with `bench_queue.py hold --keep` (the game repo's
+  Bench-Lock.md): the queue itself keeps a granted ticket while the process it follows runs (its pid and start time), so
+  no other ticket is granted in the gap, daemon or no daemon. `machine/benchProxy.ts` `restore` then starts a new helper on
+  the same ticket (`hold --resume`): when a helper of its own exits, at the daemon's start, once a minute, and when the run
+  asks for its state; one that keeps dying is retried after 5 s, doubling to 10 min. The grant time stays, so the time held
+  counts towards the shared group's 60 min. A revoked ticket is never held again (the run is told and stops), nor is one
+  let go or one whose job ended. `unity-slot run` says each loss and recovery in its own log. On Windows the update's stop
+  also leaves these helpers running (`HOLD_HELPER_RX`, `server/machineDeployWin.ts`), which covers jobs whose ticket was
+  taken before `--keep`, and waiting tickets. The daemon's own tickets still end with it: a running editor takes a new one
+  within a minute or so and is closed by a timed run's turn whether it has one or not (w1829), and a timed run's player ends with the daemon
+  that plays it (`TimedRunner.daemonStops`). Test: `server/w10523TicketAcrossRestart.test.ts` (`FF_TEST_BENCH_QUEUE=<a
+  bench_queue.py>` runs it on the real queue script).
 
 Never touched: the holder's own sandbox (its ticket's `FF_SANDBOX_ID`), any process under the ticket's owner (its
 script's peer editor or player), its session's players, an editor the pool does not own (a person's own project, the
@@ -733,6 +830,16 @@ gone when its pid is missing from the listing (Windows keeps a dead parent's pid
 wrapper (the daemon's `unitySlots.ts run` or the game repo's `unity_slot.py run`), the owner is the wrapper's own parent
 (w1874): a wrapper left under init with nobody makes its build an orphan.
 
+**Only time with free CPU counts** (w10397). On 2026-12-26 a healthy build on LothDesktop (pid 487108, a computer at 100%
+CPU) was ended after "no log or CPU progress for 30 min": it was starved, not hung. So every "no progress" and "log silent"
+time below adds up only the spans between two looks in which the computer had CPU to spare: at least one whole core and 10%
+of all cores idle (`FREE_CPU_SHARE`, a guess; `os.cpus()`, the same on Windows, macOS and Linux), when any process that wants
+a core gets one whatever its priority. A span whose reading is missing (the computer's, or that of any process of the build)
+counts nothing. Spans add up over busy times between them, and progress starts the count again, so a hung build still ends
+once the computer has been free for that long in all. On a computer that is never free a build whose owner is alive is not
+ended; every 10 min the log says `unity reaper: … used N core(s) with all it started over … while the computer had N of N
+cores free`, which is also the measure of what a build gets under load. The 90 min for an orphan is by the clock.
+
 | The build | Ended when |
 |---|---|
 | owner gone (seen by two looks in a row) | no progress for 10 min, or running 90 min whatever it does |
@@ -772,8 +879,8 @@ and temp folders that ended in success), the longest silence was 592 s, Bee's `G
 of the player) printing nothing between `[497/500 10s]` and `[498/500 602s]`; next 469 s (the same step) and 266 s
 (`BuildPlayerDataGenerator`). Unity's log has no clock, so Bee's own clock in its progress lines bounds each silence. 10 min
 of silent log with an idle tree is past that, and a Burst step keeps its CPU busy; 20 min (2x) covers a slower machine's Burst
-and a hang that spins. The log rule reads the log's write time, so a daemon restart does not delay it; the 10 min rule counts
-from the daemon's first sight. Windows and Mac build logs were not measured (none on biscuit).
+and a hang that spins. Both rules count from the daemon's
+first sight (w10397: what CPU the build could get before is not known). Windows and Mac build logs were not measured (none on biscuit).
 Daemons of protocol 9 and later (`BATCH_CLEAR_PROTOCOL`); the portal refuses it for an older one, which would take an unknown
 action for a start of the editor. Tests: `server/unityReaper.test.ts` (the two cases of 2026-10-09 end; an interactive editor,
 a non-sandbox project, an alive and progressing owner, a busy-but-silent build, a young build and a progressing orphan stay;

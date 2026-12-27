@@ -13,6 +13,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { gitOffThread } from '../server/safeGit.ts';
 import { daemonOwnPythonPath } from '../server/daemonPythonPin.ts';
+import { readChildFence } from './childFence.ts';
 import { rpcAvailable, rpcCall, type RpcHandler } from './daemonRpc.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -268,7 +269,7 @@ export async function refreshTrustedCheckout(co: string, d: TrustedRefreshDeps =
   const env: NodeJS.ProcessEnv = { ...(d.env ?? process.env), GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
   // w6237: the guard refreshes this inside the portal: its clone and fetch run on the probe thread, never on the loop.
   const git = d.git ?? (async (args: string[]) => {
-    const r = await gitOffThread([...ANON_GIT, ...args], { env, timeoutMs: 2 * 60_000 });
+    const r = await gitOffThread([...ANON_GIT, ...args], { env, timeoutMs: 2 * 60_000, daemonOnly: true }); // workers cannot write this checkout
     return { code: r.code < 0 ? 1 : r.code, stderr: r.stderr };
   });
   const said = (r: { code: number; stderr: string }) => r.stderr.replace(/\s+/g, ' ').trim().slice(0, 200) || `exit ${r.code}`;
@@ -399,8 +400,12 @@ export function trustedPython(o: {
   const exists = o.exists ?? isFileOnDisk;
   if (!host.FF_PYTHON) {
     // w6899 (Windows), w6923 (Mac and Linux: tools.sh places python-build-standalone's build there).
-    const own = daemonOwnPythonPath(o.appDir, platform, P.join);
-    if (exists(own)) return { python: own, env };
+    // w11595: a project's daemon has none of its own: the main install's, in the folder that install names in its fence.json.
+    const main = readChildFence(o.appDir)?.codeAppDir;
+    for (const dir of main ? [o.appDir, main] : [o.appDir]) {
+      const own = daemonOwnPythonPath(dir, platform, P.join);
+      if (exists(own)) return { python: own, env };
+    }
   }
   const skipped: string[] = [];
   const python = resolveTrusted(want, env[pathKey]!, P, exists, env.PATHEXT ?? host.PATHEXT, skipped, o.there);
@@ -616,7 +621,7 @@ function runnable(p: string): boolean {
  * is placed (the retry of a failed start-time write) points the shim at it and never removes it: agents started before
  * have the shim but not the pinned folder on their PATH.
  */
-export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '', platform: NodeJS.Platform = process.platform, canRun = runnable, pinnedDir?: string): 'written' | 'removed' | 'none' {
+export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '', platform: NodeJS.Platform = process.platform, canRun = runnable, pinnedDir?: string | (() => string | undefined)): 'written' | 'removed' | 'none' {
   if (platform === 'win32') return 'none';
   const shim = path.join(bin, 'python');
   const dirs = pathVar.split(':').filter((d) => d && path.resolve(d) !== path.resolve(bin));
@@ -629,7 +634,8 @@ export function installPythonShim(bin: string, pathVar = process.env.PATH ?? '',
     return 'removed';
   }
   if (fs.existsSync(shim) && !mine) return 'none';
-  const pinned = pinnedDir ? ['python3', 'python'].map((n) => path.posix.join(pinnedDir, n)).find((p) => canRun(p)) : undefined;
+  const from = typeof pinnedDir === 'function' ? pinnedDir() : pinnedDir;
+  const pinned = from ? ['python3', 'python'].map((n) => path.posix.join(from, n)).find((p) => canRun(p)) : undefined;
   writePythonShim(bin, pinned ?? python3);
   return 'written';
 }

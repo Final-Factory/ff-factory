@@ -41,8 +41,7 @@
 //   and `ff-leftovers launch` programs are spared, and nothing is ended when their environments cannot be read (w5766); on
 //   Linux and a Mac a pid is ended only if a re-read just before the kill shows the same process (pid, parent, start time;
 //   w5766); and on Linux the kernel's own action (an OOM kill, a refused fork) is reported but never followed by a kill of ours.
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -415,6 +414,14 @@ export async function startWorkerCaps(o: CapsOptions): Promise<() => Promise<voi
   const finals: Array<() => Promise<void> | void> = [];
 
   const ps = o.ps ?? ((): PsRow[] => parsePs(spawnSync('ps', PS_ARGS, { encoding: 'utf8', timeout: 10_000 }).stdout ?? ''));
+  const psAsync = o.ps
+    ? async (): Promise<PsRow[]> => o.ps!()
+    : (): Promise<PsRow[]> =>
+        new Promise((resolve) => {
+          execFile('ps', PS_ARGS, { encoding: 'utf8', timeout: 10_000, maxBuffer: 16 * 1024 * 1024 }, (_err, stdout) => {
+            resolve(parsePs(stdout ?? ''));
+          });
+        });
   // This process's own scope is the host's only when the host is this process (w5973): workerCaps.test.ts's watch of a
   // fake host, run by an agent on a Linux PC, took the agent's own ffw-agent scope and its temp stop SIGKILLed that
   // agent's claude (cgroup.procs below), twice on biscuit on 2026-11-26.
@@ -677,19 +684,25 @@ export async function startWorkerCaps(o: CapsOptions): Promise<() => Promise<voi
     finals.push(look);
     o.log(`worker caps: in scope ${path.posix.basename(cgroup!)}${warn ? ' (no limits: warn-only)' : ''}`);
   } else {
-    // A Mac (or a Linux PC with no scope): the tree, read.
-    const look = () => {
-      if (killing) return;
-      const tree = treeOf(ps(), host);
-      const rss = tree.reduce((n, r) => n + r.rss, 0);
-      peaks.active = Math.max(peaks.active, tree.length);
-      peaks.memory = Math.max(peaks.memory, rss);
-      const overMemory = rss > o.caps.memoryBytes;
-      if (overMemory) void hit('memory', o.caps.memoryBytes, rss);
-      // Enforced, one hit ends the tools for both; warn says each.
-      if (tree.length > o.caps.processes && (warn || !overMemory)) void hit('processes', o.caps.processes, tree.length);
+    // A Mac (or a Linux PC with no scope): the tree, read off the event loop (w10826: avoid blocking spawnSync('ps') every 2s).
+    let psInFlight = false;
+    const look = async () => {
+      if (killing || psInFlight) return;
+      psInFlight = true;
+      try {
+        const tree = treeOf(await psAsync(), host);
+        const rss = tree.reduce((n, r) => n + r.rss, 0);
+        peaks.active = Math.max(peaks.active, tree.length);
+        peaks.memory = Math.max(peaks.memory, rss);
+        const overMemory = rss > o.caps.memoryBytes;
+        if (overMemory) void hit('memory', o.caps.memoryBytes, rss);
+        // Enforced, one hit ends the tools for both; warn says each.
+        if (tree.length > o.caps.processes && (warn || !overMemory)) void hit('processes', o.caps.processes, tree.length);
+      } finally {
+        psInFlight = false;
+      }
     };
-    timers.push(setInterval(look, w.POLL_MS));
+    timers.push(setInterval(() => void look(), w.POLL_MS));
     finals.push(look);
     o.log(`worker caps: watching the tree (${gb(o.caps.memoryBytes)} GB, ${o.caps.processes} processes)${warn ? ', warn-only' : ''}`);
   }

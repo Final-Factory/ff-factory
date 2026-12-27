@@ -265,7 +265,7 @@ The profile (`seatbeltProfile`): `(allow default)`, `(deny file-write*)`, then a
 |---|---|
 | the worker root | the point |
 | `/dev/null`, `/dev/tty*`, `/dev/fd/*`, ... | every shell |
-| `getconf DARWIN_USER_TEMP_DIR` / `_CACHE_DIR` | system frameworks (Metal shader cache, CoreServices) write there with no setting |
+| `getconf DARWIN_USER_TEMP_DIR` / `_CACHE_DIR` | system frameworks (Metal shader cache, CoreServices) write there with no setting; with `ownTemp` "on" only Apple's own names stay open in the temp one for sandbox workers ("Own temp folder only") |
 | `~/.ff-factory/unity-slots`, `~/.unity-mcp` | named exceptions with no setting (docs/worker-root.md 2.7); a worker root's mailbox is `<root>/unity-slots` since w5377, so the first is left for installs without one. w5545: requests are no longer files there; the arbiter reads `<app_dir>/slot-queue`, which no worker writes (docs/unity-lifecycle.md, "Asking the daemon") |
 | `/tmp/Unity-Upm-<pid>.sock` | Unity's Package Manager: "listen EPERM /tmp/Unity-Upm-<pid>.sock" |
 | `/tmp/ilpp.sock-<hash>` | IL post-processing: "ILPPTrigger: Can't find file /tmp/ilpp.sock-..." |
@@ -347,6 +347,13 @@ Kept working through the daemon's own writes (lockout review of #1193):
   directory entry fsynced before the write starts) heals it at the next `readJsonDurable`, and the daemon reads both files
   only at start. When the `.1` copy cannot be made, the file is still written in place, without a previous version that
   time, and a warning says so: falling back to a rename would take the file's give-back away until the next start.
+- A given-back file first made after the labels were set inherits the daemon folder's No-Read-Up (Windows only). On a project
+  daemon's first start the portal sends `person-play.json` and `cleanup.json` within seconds of the label pass, so on's
+  probe found them refused and took the fence off (LothDesktop, 2026-12-26, w11582). Now `labelMadeLater`
+  (machine/lowIntegrity.ts) labels such files right before on's probe and once a minute while the mode is `on`; it touches
+  only files the pass itself gives back. macOS rules go by path, so a later file is covered. Linux's probe and each new run
+  grant what is there when they start, so its fence stays on; a run already going cannot read a file first made after it
+  started. `machine/projectReadFence.test.ts` runs a project daemon's first start and restart on all three.
 - The person-play hold (`<root>/daemon/bench.queue/person.json`, machine/personPlay.ts) and the bench queue's tickets sit in
   `<root>/daemon`, which is closed. Since w5957 (N6) the folder `<root>/daemon/bench.queue` is given back on all three fences
   (`fenceRootReadBack`, server/daemonReads.ts: a Landlock `--read`, a Seatbelt subpath allow, a Windows read-back label) and
@@ -442,8 +449,11 @@ High (elevated) process makes, with its explicit `S:(ML;;NW;;;HI)`, would stay r
 daemon that once ran elevated could leave such files. So after the labels, `relabelInside`
 (machine/lowIntegrity.ts) walks the closed folders and gives every path with an explicit label at Medium or above No-Read-Up
 too, keeping its level (`S:(ML;;NWNR;;;HI)`); in `off` and `warn`, after an `on`, it takes that NR off again. It never
-touches the label targets themselves, the read-back folders, reparse points (it does not follow them) or the system drive,
-and leaves explicit Low labels alone (workers' own files). A Medium daemon cannot relabel a High-labelled file (a guess from No-Write-Up, not measured:
+touches the label targets themselves, the read-back folders, reparse points (it does not follow them) or the system drive.
+An explicit label below Medium (w11615), other than on what `workerIntegrityAllow` names, is raised to Medium with No-Read-Up
+in `on`, and `off` and `warn` leave it Medium: a Low process's file keeps its Low label when it is moved into a closed folder, where
+every Low worker could otherwise read and rewrite it. The log names each one with its old label, owner and times (`was ...`).
+A Medium daemon cannot relabel a High-labelled file (a guess from No-Write-Up, not measured:
 keeps it out), so such a file is logged as `err 5 <path>` and `on` reports the labels not all set; the warn mirror runs the
 same walk, so its probe shows it first.
 
@@ -452,6 +462,13 @@ which the fence never writes, so the line says "not run" and runs wait, readFenc
 advance on such a machine. And in `on` workers can start before the probe has judged the labels: the label setup opens the
 gate, while the probe waits for it, a Low node copy and up to 60 s of opens, so a bad label locks workers out for that
 window before the revert (as before w5957).
+
+The revert never opens a secrets folder or a login file (w10942, readFenceWin.ts `revertLabels`): the daemon's own, and
+the other installs' it closes too (a child daemon its parent's and siblings' secrets folders from fence.json, a parent
+its children's). Nothing workers read is given back inside those, so they keep No-Read-Up through a revert, and the log
+line names them; the daemon's folder and root.json open as before. Before, a child whose probe could not run (no Low node
+copy) took its parent's labels off after the parent had set them, and the parent's own probe then read "would leave
+open" for its secrets folder until the next start.
 
 Since w5747 (from w5733's review of #1232) the probe also runs the owner-secret rules ("Owner secrets" below) as `on` adds
 them for a run that holds a token: the owner paths join the closed targets and the fence (Seatbelt `readDenied` plus
@@ -1021,7 +1038,8 @@ refused with EPERM).
   SecurityServer alone still hung; both refused the write in 2 s with no dialog, and git over HTTPS, gh, codesign,
   python, uv, node, curl, the Claude CLI and a Unity batch run (licence updated) all passed. Never ship the Keychains read
   deny without both. The preference-write deny refused `defaults write` cleanly, and Unity ran under it.
-- **The gh login reaches only runs with no vault token** (w5548): the daemon reads it with `gh auth token` outside the
+- **The gh login reaches only runs with no vault token** (w5548), and none once `machines.githubVaultOnly` is on (w11633,
+  [vault.md](vault.md) 13.9): the daemon reads it with `gh auth token` outside the
   fence and gives it to such a run as `GH_TOKEN` (`machineGh`, re-read every 30 minutes). A run that holds a token gets
   `GH_CONFIG_DIR=<root>/gh-worker`, an empty folder, since gh will not start when its config folder is unreadable
   ("failed to load config ... operation not permitted", measured). Only a run with no token at all (the daemon read none)
@@ -1085,7 +1103,7 @@ refused with EPERM).
     label and no note). The enforce stage (w6569's second PR) moved `beast` into `OWNER_LABEL_ON_SYSTEM_DRIVE` and emptied
     `OWNER_LABEL_WARN_ONLY`: in `on` BEAST runs w5749's move on its gh folder alone. Its way back is the same:
     the read fence to `warn`, or a revert of the enforce change (BEAST back in the warn-only set runs the way back).
-  - Runs with no vault token get the machine login's token as `GH_TOKEN` (`machineGh`, read by the Medium daemon from
+  - While `machines.githubVaultOnly` is off, runs with no vault token get the machine login's token as `GH_TOKEN` (`machineGh`, read by the Medium daemon from
     `hosts.yml` once moved), never the labelled folder. `lowGhSelfTest` now tests that same route at Low.
   - **Browser profiles stay open, even on LothDesktop**: Chrome and Edge grant their network service's AppContainer
     Modify on each profile's `Network` folder (measured on LothDesktop 2026-11-25: icacls shows an `S-1-15-3-1024-...`
@@ -1207,8 +1225,8 @@ the heredoc feeds a shell (`bash <<EOF`, `sudo bash`, `timeout 60 bash`, `cat <<
 before any folder (`$X/out`) leaves nothing known, so it passes.
 
 A path inside the install folder, the worker's own temp folder or its sandbox is never a write here, whatever variable spells
-it (`$TMPDIR`, `%TEMP%` and `$env:TEMP` resolve through the worker's env, which points them inside ffw). Bare `mktemp` uses
-`$TMPDIR` and passes. Reads of a temp folder pass: cat, ls, grep, diff, `tar -t`, `unzip -l`, `zip -sf`, `git -C /tmp/x status`.
+it (`$TMPDIR`, `%TEMP%` and `$env:TEMP` resolve through the worker's env, which points them inside ffw). Bare `mktemp` passes:
+on Linux and Git Bash it uses `$TMPDIR`, and macOS's own, which ignores it, is shimmed to (w11505, machine/mktempShim.ts). Reads of a temp folder pass: cat, ls, grep, diff, `tar -t`, `unzip -l`, `zip -sf`, `git -C /tmp/x status`.
 Like the rest of the guard, it reads text: a script, a python `open()` or an unknown variable is not seen.
 
 **After it ran** (the w6008 warn stage, kept): a PostToolUse hook (`tmpWriteHook`, wired in server/sessions.ts) still notes
@@ -1230,6 +1248,80 @@ out:
 Before the switch, w6050 replayed 13 real temp writes from workers' transcripts (2026-11-12 to 11-26) and 28 everyday
 commands that read a temp folder through the parser. All 13 writes were seen and none of the 28 reads was refused
 (server/tmpWriteFence.test.ts, "real temp writes").
+
+## Own temp folder only (w11505, every OS)
+
+lothsahn asked that a worker's temp files go in one folder, `<root>/tmp/ffa-<first 8 of its session id>`, and that a write to
+any other temp folder is refused, so that the clean-up can erase that one folder. daemon.json `ownTemp` is `off` (the
+default), `warn` or `on`, on every OS; `ops_worker machine_update own_temp` sets it. It is read when the daemon starts, and a
+worker keeps what it was started with. It covers agents in a sandbox; Medium agents, editors and players are not changed.
+
+**First the files are sent there.** `TMPDIR`, `TEMP`, `TMP` and `CLAUDE_CODE_TMPDIR` name the own folder, which is what
+Python, Node, cargo, .NET, Git Bash's `/tmp` and background commands use. Two programs did not follow it: macOS's
+`/usr/bin/mktemp` (now a shim, `machine/mktempShim.ts`) and Unity editors on macOS (now `editorTmpdir`, which gives each its
+own `tmp/editor-<sandbox>`).
+
+**Then a write elsewhere is refused.**
+
+| | who refuses | another worker's `ffa-*` | the system temp folder |
+|---|---|---|---|
+| every OS | the guard, for a shell command or a Write or Edit that names the path (`server/tmpWriteFence.ts`) | refused | refused (w6008) |
+| Windows | the token: claude starts through `ffowntemp-<hash>.exe` (`machine/winOwnTemp.cs`), and so does all it starts | refused | refused already: `%LOCALAPPDATA%\Temp` is Medium, workers are Low |
+| macOS | Seatbelt, for the worker and all it starts | refused by the per-slot fence (`slotFence` "on") | `/tmp` was closed; `/var/folders/.../T` closes with `ownTemp` "on" |
+| Linux | Landlock, for the worker and all it starts | refused by the per-slot fence (`slotFence` "on") | `/tmp` and `/dev/shm` stay open (below) |
+
+With `warn` nothing is refused: a write by path that `on` would refuse is noted to the worker and logged. What a child process
+would have been refused only shows in the audit. When the OS refuses one, a hook names the right folder in the next note, so a
+worker carries on without asking anybody.
+
+**How Windows tells two workers apart.** All workers are one Windows user at Low integrity. The launcher makes a copy of its
+own token that is write-restricted (`CreateRestrictedToken`, which needs no admin right and changes nothing on the system). Windows
+then allows a write only when the access list grants it to the user and also to one of the token's restricting SIDs. One of
+those is made from the own folder's path, and only that folder grants it. The launcher sets the access lists of the temp
+root and the own folder; nothing outside the worker root is touched. An entry there for a Windows capability (`S-1-15-3-...`,
+which beast and LothDesktop have on several folders of the worker root) is kept when it only reads or passes through. A worker cannot rewrite the list of its own folder or of a shared one, only of what is
+inside: a list the launcher may not replace would start the next worker without the fence. It keeps the integrity level workers have on that computer. Before
+each start the worker's agent host tries it: a program behind it must write the own folder and the sandbox (`ownTempHolds`). When that fails,
+the host logs it and starts claude without it, and so does the daemon while the launcher is not built: a worker is never held up.
+
+**What stays open, and why**
+
+| path | why |
+|---|---|
+| `tmp/unity` (Windows) | the sandbox editors' temp folder is shared, and a worker's batch Unity run uses it too |
+| `tmp/bench-status`, `tmp/bench.queue` | bench tickets, which every worker on the machine reads and writes |
+| `tmp/editor-<own sandbox>` (macOS, Linux) | its own editor's temp files and sockets |
+| build slots, player slots, compile caches, the attachment store, locks | not temp files: they are outside `tmp` and keep their own rules |
+| CI runners' `_tmp`, `runner-tmp`, the daemon's `tmp-daemon` | not written by workers |
+| `/var/folders/.../T/{xcrun_db*, TemporaryItems, .LINKS, com.apple.*}` and all of `.../C` (macOS) | Apple's frameworks write there whatever `TMPDIR` says |
+| `/tmp`, `/dev/shm` (Linux) | X11, Unity's and .NET's sockets have fixed names there. The guard refuses a typed path; a child's own write is counted by the audit |
+
+**Known gaps** (measured on Windows CI, 2026-12)
+
+- Windows: a file in another worker's folder can be deleted, or moved into the own one, by a process that knows its path.
+  Every folder and file there grants a delete to all, so that a file moved out can be replaced ("moved" below).
+- Windows: a folder made with an access list of its own (Python's `mkdtemp`) inside another worker's folder does not
+  take the folder's list, so it stays writable to a process that knows its path.
+- Windows: subfolders made before the setting was turned on keep their old access list in a resumed session.
+- Windows: a worker's folder made before the setting was turned on stays writable to the others until its own worker starts
+  through the launcher, which is what sets the folder's list (measured on beast, 2026-12-26). It ends as those workers do.
+- Windows: a worker that replaces its own emptied folder with a link starts its next session without the fence, which the host
+  logs (by reading the code, not tried).
+- Windows: a worker that denies writes on its sandbox's own access list makes the launcher's check fail there, so later workers
+  of that sandbox start without the fence until the list is repaired. The host logs it (by reading the code, not tried).
+- Windows: a file moved (not copied) out of the own folder keeps the folder's access list. The sandbox's next workers can
+  change it; workers of other sandboxes can read, delete or replace it (a new file moved over it), but not change
+  it in place. The delete is granted by name: Server 2025 asks a restricting SID for it, Windows 11 26300 does not. Agents that share a sandbox can for
+  that reason change each other's temp files, though not make new ones at the top of each other's folder.
+- Windows: the temp root grants the computer's local users full control, as the marker the token leaves out. Under a user
+  profile, the folders above it decide who gets that far.
+- A Gemini worker gets the same fences; its hooks give no notes.
+
+**The audit** (`machine/tempAudit.ts`): every hour the daemon lists the temp root and the system temp folder, read only, and
+counts what is new and is not an `ffa-*` folder or an exception above. In the system folder only known programs are named; the rest is `<other>`, since it may be a person's. The first look is the baseline. New items go to the clean-up log
+with the shape of their names: `portal_logs source=cleanup machine=<id>`, trigger "temp audit". It writes there when something is new, else every six hours.
+
+**The way back**: `ops_worker machine_update own_temp=off`, then new workers start without it.
 
 ## Remote branch deletes: feature branches yes, master and release branches no (w6815)
 
@@ -1268,8 +1360,8 @@ deletion up and an orchestrator had to find a machine with a working gh login (w
   branches have no such rule, so the guard is their one layer.
 - **A mistaken refusal** (a feature branch matched by a pattern) is fixed with no one at a machine: any worker edits
   `server/protectedBranches.ts` and its cases in `server/branchDelete.test.ts` in its own clone of FF Factory, merges on
-  green CI, and the deploy reaches the machines by itself. Meanwhile the ops worker's route (docs/ops-worker.md, "Git and
-  GitHub jobs") deletes it from a machine's own gh login, which this guard does not run on.
+  green CI, and the deploy reaches the machines by itself. Meanwhile a person
+  deletes it on GitHub: the ops worker's `ops_github` refuses by the same list (w11641).
 
 Code: `checkShell` and `ghApiBranchDelete` in `server/guard.ts`, the list in `server/protectedBranches.ts`. Tests:
 `server/branchDelete.test.ts`.
@@ -1983,6 +2075,91 @@ the worker root, the sandbox and the temp folder stay searchable.
   it started (it reads FF_WORKER_ISOLATION from its own environment), and a daemon update adopts running hosts: the
   launches they still make keep the old setting until those hosts end, so a revert reaches only agents started after it.
 
+## The sandboxes root (w11589, Windows)
+
+A Windows worker could make files and folders directly in `<root>\sandboxes` and in `sandboxes\agent-work`, beside the other
+workers' folders (seen on LothDesktop, 2026-12-26). It affects every fenced worker of every project, the main portal's too.
+
+**Why it was open.** The root carries the label `(OI)(CI)low` (`labelLow`). The `(OI)(CI)` part is needed: what the daemon makes
+there must be Low, or its worker could not write it. The same label also makes the root itself Low, which nothing needs.
+
+**What it allowed** (measured on beast with a worker's own token, in a scratch tree with the same label): making a file, a folder or
+a junction in the root, renaming a neighbour's folder, and deleting it. A worker could so take the name of the next light folder
+or slot, or put a junction there, before the daemon did.
+
+**The setting**: daemon.json `sandboxRootLock`, read when the daemon starts; `ops_worker machine_update sandbox_root_lock` sets it.
+It acts on Windows only: integrity labels exist nowhere else, and macOS and Linux fence by path.
+
+| value | what it does |
+|---|---|
+| `off` | the old label; no audit. The way back |
+| `warn` (default) | the old label; the audit below counts what `on` would refuse |
+| `on` | the label becomes inherit-only (`(OI)(CI)(IO)low`): the folder itself counts as Medium, so a worker makes and renames nothing in it, while what the daemon makes there is still Low |
+
+`on` changes the label of two folders and walks nothing inside them. The daemon then proves it with a Low program: refused in both
+folders, and still writing in a folder made in each. If either fails, the old label goes back, the log says `sandbox root lock:
+WARNING: NOT on`, and workers run as before: this lock never holds a worker. A project daemon that starts its own children at
+Low (`childFenceMode: on`) makes its folders at Low itself, so `on` acts as `warn` there and says so.
+
+**The audit** (`warn` and `on`) reads the names in the two folders each minute and deletes nothing. It counts names no daemon makes,
+and folders that changed with no new name left (something was made and gone between two looks). It cannot tell who made a name
+that looks like a slot or a light folder. A Unity test clone beside a sandbox (`<sandbox>_clone_<n>`) counts, since `on` would
+refuse it.
+
+**When to switch to `on`.** Read `portal_logs` with source `cleanup` for `sandbox root audit (w11589, warn)`; each Windows computer sends
+one at least every 6 hours, so a missing line is not a zero. Switch when, over 48 hours of ordinary work, every line of that
+computer says `0 new name(s) no daemon makes, 0 made and gone between two looks, 0 looks failed`, or each count is explained.
+Another daemon's start on the same computer makes and removes a probe folder, which counts once as made and gone. Switch one
+computer first and look for its `sandbox root lock: on: ... (checked at Low)` line.
+
+**What `on` does not close.** Windows allows a delete by the rights on the folder being deleted as well as by those on its parent,
+and a neighbour's folder is Low like the worker. So a worker can still delete a neighbour's folder and write inside it. Fencing
+workers from each other is the per-slot fence's job, which Windows does not have. `<root>\ffu-sandboxes` (the FFU slots) has
+a setting of its own, next.
+
+Tests: `machine/sandboxRootLock.test.ts`; `machine/sandboxRootLockWin.test.ts` with real labels and a Low program, on the Windows runner.
+
+### The ffu slots' folder (w11592, Windows)
+
+`<root>\ffu-sandboxes` had the same hole for the same reason: a worker could make a file, a folder or a junction beside the ffu
+slots, or rename another worker's slot. daemon.json `ffuSlotsLock` closes it with the same label and the same check at Low, set by
+`ops_worker machine_update ffu_slots_lock` and read when the daemon starts:
+
+| value | what it does |
+|---|---|
+| `off` | the old label; no audit. The way back |
+| `warn` (default) | the old label; the audit below counts what `on` would refuse |
+| `on` | only the daemon makes and renames things in the folder. What it makes there is still Low, so a worker builds, commits and pushes in its slot as before |
+
+**It is a setting of its own** because it rests on another one: only under `ffuSlotLease` (`on` or `start`) does the daemon make,
+rename and record the slots. With the lease off a worker's own `ffu-slot` does that at Low, so `on` then acts as `warn` and the log
+says so. It does the same on a project daemon that starts its own children at Low.
+
+**`ffu-slot` while the daemon restarts.** With the folder open, a take, release, leave or sweep that cannot reach the daemon runs in
+the worker's own process. With it closed that cannot work, so `ffu-slot` asks the daemon again for up to 5 minutes, then ends with
+exit 3, having changed nothing. It finds out from the folder itself, so running agents need no restart when the setting changes.
+
+**The audit** (`warn` and `on`) sends `ffu slots audit (w11592, <mode>, lease on|off)` lines to the clean-up log, at least every
+6 hours. They count:
+
+- names no daemon makes. A watch on the folder catches those made and gone between two looks; the folder's own modified time says
+  nothing here, since the daemon's lock changes it all day.
+- `ffu-slot` runs in a worker's own process, from `ffu-sandboxes\own-runs.log` (the daemon makes the file, each such run adds a
+  line). Runs "that never asked the daemon" are those `on` would break: an agent started before the lease was on. Runs "while it
+  was away" are those `on` makes wait. The first line after a daemon's start counts the last 48 hours.
+
+**When to switch to `on`.** Read `portal_logs` with source `cleanup` for `ffu slots audit (w11592, warn, lease on)`. Switch a computer
+when, over 48 hours in which its workers took and released slots, every line says `0 new name(s) no daemon makes, 0 ffu-slot run(s)
+that never asked the daemon` and `0 looks failed`, or each count is explained. Any number "while it was away" is fine. A name in
+the first line that stays (beast has an old `soak-bin`) is no obstacle: `on` removes nothing. Switch one computer first, look for
+its `ffu slots lock: on: ... (checked at Low)` line, and see one take and one release there exit 0.
+
+**What `on` does not close.** As above, a worker can still delete or write inside another worker's slot. The shared clone, the slot
+table and the lock's line in the folder are Low too, so a worker can still change them: a slot's commits are written to that clone.
+
+Tests: `machine/ffuSlotsLock.test.ts`; `server/ffuSlotLease.test.ts` (the wait); `machine/ffuSlotsLockWin.test.ts` with real labels, a Low
+program and the real take and release, on the Windows runner.
+
 ## Known limits
 
 - **Linux is warn-only until its kernel has Landlock ABI 9 (Linux 7.1)** (w5748, w6443). Below it a fenced run reaches
@@ -2048,7 +2225,8 @@ audit w5451, items 22 and 23.
 
 ## Setuid programs: ps, top (w5397)
 
-macOS refuses to exec a setuid program inside the sandbox, whatever the profile says: on m5 (2026-11-24, w5393) a
+macOS refuses to exec a setuid program inside the sandbox, unless the profile lets that one program out of it
+(`(allow process-exec* (with no-sandbox) (literal "/bin/ps"))`, measured on macOS 26 in w11622; the worker fence does not): on m5 (2026-11-24, w5393) a
 fenced agent's `ps -x -o pid=` gave "operation not permitted: ps", and `ff-leftovers list` and `end` died on
 "spawn EPERM". `/bin/ps` and `top` are setuid root; `pgrep`, `lsof` and `kill` are not and work. KERN_PROCARGS2
 (sysctl) works too, but hides the environment of Apple's own binaries (`/bin/zsh`, `/bin/sleep`: 0 entries, measured),

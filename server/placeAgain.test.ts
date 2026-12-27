@@ -147,6 +147,17 @@ test('place again (w640): where a released worker resumes: its own sandbox, anot
 });
 
 
+test('w11563 case 4: a waiting worker resumes in no sandbox kept for an unknown worker\'s unsaved work, except its own', () => {
+  const at = (slot: string) => worker('w1', { placeReleased: { at: iso(NOW), sandbox: slot, branch: 'feature/w1', why: 'far' } });
+  const m: Pick<Machine, 'id' | 'sandboxes'> = { id: 'pc', sandboxes: [sandbox('slot1', { kept: 'an unknown worker left notes.local there' })] };
+  const free: typeof m = { id: 'pc', sandboxes: [sandbox('slot1')] };
+  for (const [slot, on, goes] of [['slot2', m, false], ['slot1', m, true], ['slot2', free, true]] as const) {
+    const w = at(slot);
+    assert.equal('sandbox' in placeFor(w, on, facts([w])), goes, `game work released from ${slot}`);
+    assert.equal('sandbox' in seatFor(w, on, facts([w]), 2), goes, `a seat for work released from ${slot}`);
+  }
+});
+
 test('w5924: a game worker never resumes in a light agent folder, and an agent seat is never one', () => {
   // beast, 2026-11-26 02:20: 81ec4f0a was placed into the light folder beast/agent2 and its branch switch failed there.
   const w = worker('w1', { placeReleased: { at: iso(NOW), sandbox: 'slot1', branch: 'feature/w1', why: 'far' } });

@@ -103,3 +103,21 @@ test('Windows, live: the real removeTree removes `x.`, `y `, NUL and a junction 
   assert.ok(!there(dir), 'gone');
   assert.ok(there(path.join(d, 'outside', 'keep.txt')), 'the junction\'s target kept');
 });
+
+test('w11147: removeTree on Windows: a name with characters cmd reads as its own is only a name', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = tmp(t);
+  const cwd = process.cwd();
+  process.chdir(root);
+  try {
+    for (const n of ['x&mkdir injected&y', 'x&mkdir,injected&y', '%PATH%', 'a^b!FF_RD_PATH!', 'a,b;c=(d)']) {
+      const dir = path.join(root, n, 'in');
+      put(path.join(dir, 'f'));
+      const r = await removeTree(dir);
+      assert.equal(r.code, 0, r.stderr);
+      assert.deepEqual([fs.readdirSync(root), fs.readdirSync(path.join(root, n))], [[n], []]);
+      assert.equal((await removeTree(path.join(root, n))).code, 0);
+    }
+  } finally {
+    process.chdir(cwd);
+  }
+});

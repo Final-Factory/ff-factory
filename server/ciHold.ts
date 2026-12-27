@@ -18,7 +18,8 @@ import { repoCi } from './repoCi.ts';
 
 /**
  * w9701: a hold that waits for the trunk, not for pull requests: FF Factory's own while the trunk does not build
- * ('trunk-red'), or an operator's mass merge. Its held requests are woken once when it clears, to merge the trunk and push.
+ * ('trunk-red'), or an operator's mass merge. When it clears its held requests go back into the CI queue at their old place, which
+ * merges the trunk in and starts a fresh run (w11474); their workers are not woken unless that conflicts.
  */
 export function waitsForTrunk(h: Pick<CiHold, 'kind'>): boolean {
   return h.kind === 'trunk-red' || h.kind === 'mass-merge';

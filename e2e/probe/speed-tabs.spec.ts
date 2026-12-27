@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { RUNS, nowIn, openAll, report, usableAt } from './speedMeasure.ts';
+import { RUNS, nowIn, openAll, report, upProjects, usableAt } from './speedMeasure.ts';
 
 // w8980: `fffctl user probe --projects IDS [--owner] --browser speed-tabs --by LOGIN` (server/liveBrowser.ts). From All
 // projects, 10 rounds of: a click on each project's tab until its page is up with its chat drawn, then the All projects tab
@@ -15,8 +15,7 @@ test(`project tabs and Portal settings, as the probe login of ${projects.join(',
   await openAll(page);
 
   // A project that is down has no page to come up: it is named, not timed.
-  const up: string[] = [];
-  for (const p of projects) if (!/\bdown\b/.test((await page.getByTestId(`master-project-${p}`).getAttribute('class')) ?? '')) up.push(p);
+  const up = await upProjects(page, projects);
   for (const p of projects) if (!up.includes(p)) report(size, `tab ${p}`, [], 'down: not timed');
   const tab = new Map<string, number[]>();
   const back: number[] = [];
@@ -28,7 +27,8 @@ test(`project tabs and Portal settings, as the probe login of ${projects.join(',
         (id) => {
           const cur = document.querySelector(`[data-testid="project-tab-${id}"][aria-current="page"]`);
           const shown = [...document.querySelectorAll('.sidebar')].some((e) => (e as HTMLElement).offsetParent !== null || (e as HTMLElement).getClientRects().length > 0);
-          return cur && shown && !document.querySelector('.transcript-loading') && !document.querySelector('.login-card') ? performance.now() : false;
+          const loading = [...document.querySelectorAll('.transcript-loading')].some((e) => (e as HTMLElement).getClientRects().length > 0);
+          return cur && shown && !loading && !document.querySelector('.login-card') ? performance.now() : false;
         },
         p,
         { polling: 'raf', timeout: 30_000 },

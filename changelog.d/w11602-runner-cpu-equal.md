@@ -1,0 +1,1 @@
+- CI runners on Linux computers (biscuit) get the same CPU share as worker builds (`CPUWeight=100`, `Nice=0`; they had half of it). It applies without restarting a runner or a job; `"runnerCpuEqual": "off"` in daemon.json turns it back (w11602).

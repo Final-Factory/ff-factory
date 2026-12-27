@@ -107,9 +107,14 @@ test('w1746: a watched view keeps its editor; idle 15 min it is saved and closed
   });
   await pc.connect(machines);
   await until('the daemon closes idle editors', () => machines.canLiveIdleClose('pc'), 20_000);
-  const pool = (pc.daemon as unknown as { pool: { unity(id: string, a: 'start'): Promise<string> } }).pool;
+  const pool = (pc.daemon as unknown as { pool: { unity(id: string, a: 'start'): Promise<string>; tick(): Promise<void> } }).pool;
+  // The daemon looks at its editors every 30 s; the test has it look now instead of waiting that out twice (w11543).
+  const running = async (what: string) => {
+    await pool.tick();
+    await until(what, () => sbOf()?.unity.state === 'running', 60_000);
+  };
   await pool.unity('alpha', 'start');
-  await until('the editor runs on the portal record', () => sbOf()?.unity.state === 'running', 30_000);
+  await running('the editor runs on the portal record');
   assert.match(await hub.tool(info, { action: 'start', materials: ['VfxComet'], fps: 20, width: 320 }), /^Live view started/);
   await until('the view says live', () => hub.viewsFor('ben')[0]?.state === 'live', 20_000);
 
@@ -164,7 +169,7 @@ test('w1746: a watched view keeps its editor; idle 15 min it is saved and closed
   // Closed idle again, then the view ends (its hold over, the sandbox released): nothing is left to reopen for it.
   page.close();
   ahead += 32 * 60_000;
-  await until('the reopened editor runs', () => sbOf()?.unity.state === 'running', 60_000);
+  await running('the reopened editor runs');
   await closer.sweep();
   await until('closed idle a second time', () => !!sbOf()?.idleClosed, 60_000);
   assert.equal(await hub.tool(info, { action: 'stop' }), 'Live view stopped.');

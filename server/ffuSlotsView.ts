@@ -19,10 +19,6 @@ export function pageStats(s: MachineStats): MachineStats {
   return { ...s, ffuSlots: { ...s.ffuSlots, slots: s.ffuSlots.slots.map(({ why: _why, ...rest }) => rest) } };
 }
 
-export function pageAllStats(all: Record<string, MachineStats>): Record<string, MachineStats> {
-  return Object.fromEntries(Object.entries(all).map(([id, s]) => [id, pageStats(s)]));
-}
-
 const GB = 1024 ** 3;
 
 /** "12 min", "3 h", "2 d": how long ago `iso` was from `now`. */
@@ -38,7 +34,13 @@ export function ffuSlotLine(machineId: string, s: FfuSlotView, holder: (id: stri
   const h = s.holder ? holder(s.holder) : undefined;
   const who = s.holder
     ? `held by ${s.holder}${h ? ` "${h.title}"${h.requests.length ? ` (${h.requests.join(', ')})` : ''}` : ''} [${s.holderIs ?? 'unknown'}]${s.stale ? ' STALE' : ''}`
-    : 'FREE (released)';
+    : s.over
+      ? 'RETIRING (released, above the count)'
+      : s.free && s.waits === 'line'
+        ? /\bnext in line: /.test(s.why ?? '') ? 'NEXT IN LINE (released, goes to a worker in line)' : 'SET ASIDE (released, for a worker in line)'
+        : s.free && s.waits === 'disk'
+          ? 'WAITS FOR DISK (released)'
+          : 'FREE (released)';
   const used = ago(s.usedAt, now);
   const taken = s.holder ? ago(s.takenAt, now) : undefined;
   const size = s.targetBytes !== undefined ? `target ${(s.targetBytes / GB).toFixed(1)} GB${s.sizedAt ? ` (measured ${ago(s.sizedAt, now)} ago)` : ''}` : 'target not measured yet';

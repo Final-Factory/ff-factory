@@ -2,9 +2,13 @@
 // (`route_to_project`), grant isolation, multi-part routing, cell & built-in hub delivery, reply polling, and body checks.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { TranscriptEvent } from '../shared/types.ts';
-import { checkRouteBody, routeLine, routeReplyLine, routeReplyTo, ROUTE_MSG_MAX } from '../shared/projectRoute.ts';
+import { checkRouteBody, routeFollowUpTo, routeLine, routeReplyLine, routeReplySeq, routeReplyTo, ROUTE_MSG_MAX } from '../shared/projectRoute.ts';
 import { ProjectRoutes, ROUTES_IN_FLIGHT } from './projectRoute.ts';
+import { signPersonWordsProof, verifyPersonWordsProof } from './masterMessage.ts';
 
 test('checkRouteBody validates id, person, message, and optional personWords', () => {
   assert.equal(typeof checkRouteBody(null), 'string');
@@ -119,4 +123,109 @@ test('ProjectRoutes enforces ROUTES_IN_FLIGHT limit per asker session', async ()
   }
   const over = await routes.route({ username: 'ben', displayName: 'Ben', askerSession: 's-portal', askerPortal: true, project: 'wingman', message: 'too many' });
   assert.match(over, /^refused: \d+ routed messages/);
+});
+
+test('w10807: ProjectRoutes persists pending routes across hub restart, signs personWords proof, and delivers async follow-ups', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w10807-route-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const secret = 'b'.repeat(64);
+  let now = 7_000_000;
+  const sent: { session: string; text: string }[] = [];
+  const transcript: TranscriptEvent[] = [];
+  let capturedRoutePayload: Record<string, unknown> | undefined;
+
+  const callCell = async (_project: string, p: string, body: unknown) => {
+    const b = body as Record<string, unknown>;
+    if (p === '/internal/route') {
+      capturedRoutePayload = b;
+      transcript.push({
+        seq: 1,
+        t: '2026-12-23T20:00:00Z',
+        kind: 'user',
+        from: 'system',
+        text: routeLine({ id: b.id as string, displayName: 'Ben', message: b.message as string, personWords: b.personWords as string }),
+      });
+      return { status: 200, body: '{"ok":true}' };
+    }
+    if (p === '/internal/route-reply') {
+      const id = b.id as string;
+      if (typeof b.afterSeq === 'number') {
+        return { status: 200, body: JSON.stringify(routeFollowUpTo(transcript, id, b.afterSeq)) };
+      }
+      const reply = routeReplyTo(transcript, id);
+      const seq = reply.done ? routeReplySeq(transcript, id) : undefined;
+      return { status: 200, body: JSON.stringify(seq !== undefined ? { ...reply, seq } : reply) };
+    }
+    return { status: 404, body: 'not found' };
+  };
+
+  const scheduled1: (() => void)[] = [];
+  const routes1 = new ProjectRoutes({
+    dataDir: dir,
+    tabs: () => [{ id: 'wingman', name: 'Wingman' }],
+    call: callCell,
+    signPersonWords: (project, a) => signPersonWordsProof(secret, { project, ...a }),
+    send: (session, text) => sent.push({ session, text }),
+    now: () => now,
+    later: (fn) => scheduled1.push(fn),
+  });
+
+  const ok = await routes1.route({
+    username: 'ben',
+    displayName: 'Ben',
+    askerSession: 's-portal',
+    askerPortal: true,
+    project: 'wingman',
+    message: 'Run the test suite and report back',
+    personWords: 'run wingman tests and tell me when done',
+    verifiedPersonWords: true,
+  });
+  const id = ok.match(/as (r[0-9a-z]+)/)![1]!;
+  assert.ok(capturedRoutePayload?.personWordsProof, 'verified personWords carries signed proof');
+  assert.equal(
+    verifyPersonWordsProof(
+      secret,
+      {
+        project: 'wingman',
+        id,
+        person: 'ben',
+        personWords: 'run wingman tests and tell me when done',
+        proof: capturedRoutePayload!.personWordsProof as { v: 1; at: number; sig: string },
+      },
+      now,
+    ),
+    true,
+  );
+
+  // Simulate hub restart before Turn 1 finishes.
+  const scheduled2: (() => void)[] = [];
+  new ProjectRoutes({
+    dataDir: dir,
+    tabs: () => [{ id: 'wingman', name: 'Wingman' }],
+    call: callCell,
+    send: (session, text) => sent.push({ session, text }),
+    now: () => now,
+    later: (fn) => scheduled2.push(fn),
+  });
+  assert.equal(scheduled2.length, 1, 'restarted ProjectRoutes resumes persisted poll');
+
+  // Turn 1 finishes -> initial reply delivered.
+  transcript.push(
+    { seq: 2, t: '2026-12-23T20:00:05Z', kind: 'assistant', text: 'Started worker for Wingman tests; will report back.' },
+    { seq: 3, t: '2026-12-23T20:00:06Z', kind: 'result', ok: true, text: '', costUsd: 0, turns: 1, durationMs: 1000 },
+  );
+  await scheduled2.shift()!();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!.text, new RegExp(`^\\[routed reply ${id}\\]`));
+
+  // Async follow-up Turn 2 referencing id finishes -> follow-up delivered.
+  transcript.push(
+    { seq: 4, t: '2026-12-23T20:02:00Z', kind: 'user', from: 'system', text: '[worker update] all tests passed' },
+    { seq: 5, t: '2026-12-23T20:02:05Z', kind: 'assistant', text: `Follow-up for ${id}: all 42 Wingman tests passed.` },
+    { seq: 6, t: '2026-12-23T20:02:06Z', kind: 'result', ok: true, text: '', costUsd: 0, turns: 1, durationMs: 1000 },
+  );
+  await scheduled2.shift()!();
+  assert.equal(sent.length, 2);
+  assert.match(sent[1]!.text, new RegExp(`^\\[routed follow-up ${id}\\]`));
+  assert.match(sent[1]!.text, /all 42 Wingman tests passed/);
 });

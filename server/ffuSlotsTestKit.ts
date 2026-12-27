@@ -71,6 +71,9 @@ export function world(t: { after: (fn: () => void) => void }) {
   return { root, remote };
 }
 
+/** The workers these tests' portal knows (w11545): a slot of any other id is never judged finished. */
+export const KNOWN = ['aaaa1111', 'bbbb2222', 'cccc3333', 'dddd4444', 'eeee5551', 'eeee5552', 'eeee5555', 'gone0002', 'gone0005', 'stop0003', 'free0004', 'down0001'];
+
 export function deps(root: string, session: string, o: { live?: string[]; max?: number; freeGB?: number; factsAt?: number } = {}): FfuSlotDeps & { out: string[]; said: string[] } {
   const out: string[] = [];
   const said: string[] = [];
@@ -78,9 +81,11 @@ export function deps(root: string, session: string, o: { live?: string[]; max?: 
   return {
     ...real,
     procs: undefined, // w8597: the machine's process list is not read; a test that needs it sets its own
+    refusalFreshMs: undefined, // w10397: every look judges the slots; a test of the remembered refusal sets it
     partialView: undefined, // w8597: a whole view unless a test says otherwise (this worker itself runs at Low)
     max: o.max ?? 2,
-    facts: { at: new Date(o.factsAt ?? NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: o.live ?? [session], resumable: [], open: [], closed: [] } as FfuSlotDeps['facts'],
+    readMax: undefined, // w10899: the count a test sets holds; a test of the file sets it
+    facts: { at: new Date(o.factsAt ?? NOW).toISOString(), connected: true, root, tempRoot: path.join(root, 'tmp'), sandboxes: [], live: o.live ?? [session], resumable: [], open: [], closed: [], known: KNOWN } as FfuSlotDeps['facts'],
     freeGB: () => o.freeGB ?? 500,
     write: (s) => void out.push(s),
     say: (s) => void said.push(s),
@@ -115,7 +120,7 @@ export function target(root: string, slot: string, ageH: number, incBytes = 10, 
   return t;
 }
 
-export async function plan(root: string, o: { low?: boolean; critical?: boolean; procs?: ProcLite[]; places?: ProcPlace[]; inUse?: string[]; settings?: Record<string, unknown>; scope?: 'cargo-cap' | 'ffu-slots' | 'ffu-slots-sweep' | 'ffu-busy-retry'; slots?: string[] } = {}) {
+export async function plan(root: string, o: { low?: boolean; critical?: boolean; aboveFfuFloor?: boolean; floor?: boolean; procs?: ProcLite[]; places?: ProcPlace[]; inUse?: string[]; settings?: Record<string, unknown>; scope?: 'cargo-cap' | 'ffu-slots' | 'ffu-slots-sweep' | 'ffu-busy-retry'; slots?: string[]; askGit?: boolean } = {}) {
   const guard: CleanupGuard = { keep: [path.join(root, 'sandboxes')], inUse: o.inUse ?? [], home: path.join(root, 'home') };
   return planInstallLeftovers({
     root,
@@ -126,8 +131,10 @@ export async function plan(root: string, o: { low?: boolean; critical?: boolean;
     places: o.places ?? [],
     settings: installLeftoverSettings(o.settings ?? {}),
     now: NOW,
-    localWork: async () => false,
+    ...(o.askGit ? {} : { localWork: async () => false }),
     low: o.low,
+    ...(o.floor ? { floor: true } : {}),
+    ...(o.aboveFfuFloor ? { aboveFfuFloor: true } : {}),
     ...(o.critical ? { critical: true } : {}),
     heldMinBytes: 0,
     alive: () => true,
@@ -236,18 +243,24 @@ export function age(root: string, id: string, when: number) {
 }
 
 /** w6803: a GitHub stand-in for a test's pushes: refused while `down` says why, and GH007 for a pushed tip whose author or committer email is not a noreply one. */
-export function github<D extends FfuSlotDeps>(d: D, o: { down?: string; gh007?: boolean }): D {
+export function github<D extends FfuSlotDeps>(d: D, o: { down?: string; gh007?: boolean; pushes?: string[] }): D {
   const real = d.git;
-  d.git = (args, cwd) => {
+  d.git = (args, cwd, env) => {
     const i = args.indexOf('push');
-    if (i < 0) return real(args, cwd);
+    if (i < 0) return real(args, cwd, env);
+    o.pushes?.push(args.at(-1)!.split(':')[0]!);
     if (o.down) return { code: 1, out: '', err: o.down };
     if (o.gh007) {
       const src = args[args.length - 1].split(':')[0];
       const who = real(['log', '-1', '--format=%ae %ce', src], cwd).out.trim().split(' ');
       if (who.some((e) => !/@users\.noreply\.github\.com$/.test(e))) return { code: 1, out: '', err: 'remote: error: GH007: Your push would publish a private email address.\nTo github.com:x/ffu.git\n ! [remote rejected] (push declined due to email privacy restrictions)' };
     }
-    return real(args, cwd);
+    if (d.fileLimit) {
+      // GH001, judged as GitHub does: over every commit the push carries, not the tip alone
+      const src = args.at(-1)!.split(':')[0]!;
+      if (real(['rev-list', '--objects', `--filter=blob:limit=${d.fileLimit + 1}`, '--filter-print-omitted', src, '--not', '--remotes'], cwd).out.includes('~')) return { code: 1, out: '', err: "remote: error: File big is 323.84 MB; this exceeds GitHub's file size limit of 100.00 MB\nremote: error: GH001: Large files detected.\n ! [remote rejected] (pre-receive hook declined)" };
+    }
+    return real(args, cwd, env);
   };
   return d;
 }

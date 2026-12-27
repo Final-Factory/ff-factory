@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CELL_PORTS, CELL_ROOT, Projects } from './projects.ts';
-import { CellRequests } from './cellRequests.ts';
+import { CellRequests, cellStartView } from './cellRequests.ts';
 import { tmpDir } from './testTmp.ts';
 
 const tmp = () => tmpDir('w8913-s2c-');
@@ -17,7 +17,7 @@ test('add: a new project gets a local cell on the lowest free port; a used, rese
   const projects = new Projects(dir, () => 'Final Factory');
   const p = projects.add({ id: 'legal', name: '  Legal\u0007 ', by: 'ben', now: new Date('2026-12-08T00:00:00Z') });
   assert.deepEqual(p, { id: 'legal', name: 'Legal', cell: { dir: `${CELL_ROOT}/legal`, port: CELL_PORTS.first + 1 }, createdBy: 'ben', createdAt: '2026-12-08T00:00:00.000Z' });
-  assert.deepEqual(projects.cellOf('legal'), { id: 'legal', protocol: 'http:', host: '127.0.0.1', port: CELL_PORTS.first + 1, remote: false });
+  assert.deepEqual(projects.cellOf('legal'), { id: 'legal', protocol: 'http:', host: '127.0.0.1', port: CELL_PORTS.first + 1, remote: false, hubRelease: true });
   const raw = JSON.parse(fs.readFileSync(path.join(dir, 'projects.json'), 'utf8'));
   assert.deepEqual(raw.projects.map((r: { id: string }) => r.id), ['old', 'odd', 'legal'], 'a record the reader leaves out is kept');
   assert.throws(() => projects.add({ id: 'legal', name: 'Again', by: 'ben' }), /exists already/);
@@ -75,6 +75,39 @@ test('add: the port range ends', () => {
   assert.throws(() => new Projects(dir, () => 'FF').add({ id: 'one-more', name: 'One more', by: 'ben' }), /no free cell port/);
 });
 
+test("an owner's Start button: a start request root takes, never over one it has not finished (w11544)", () => {
+  const dir = tmp();
+  const cells = new CellRequests(dir);
+  assert.equal(cells.start('legal', 'lothsahn', new Date('2026-12-26T07:00:00.123Z')), true);
+  const file = path.join(dir, 'cell-requests', 'legal.json');
+  // No name, port or address, and whole seconds: fff-cell's jq reads no fraction.
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { v: 1, action: 'start', id: 'legal', by: 'lothsahn', at: '2026-12-26T07:00:00Z' });
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(cells.start('legal', 'ben'), false, 'one is waiting');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).by, 'lothsahn');
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'cell-requests')), ['legal.json'], 'nothing left beside it');
+  assert.throws(() => cells.start('../etc', 'ben'), /no cell/);
+  cells.request({ action: 'archive', id: 'shop', name: 'Shop', port: 7413, publicUrl: 'https://hub.example/p/shop', by: 'ben' });
+  assert.equal(cells.start('shop', 'ben'), false, 'an archive under way is not replaced by a start');
+  assert.deepEqual(cells.states().shop, { pending: 'archive' });
+});
+
+test('the Start button shows only for a stopped project on this server, with why the last start failed (w11544)', () => {
+  assert.deepEqual(cellStartView(true, false, undefined), { canStart: true });
+  assert.deepEqual(cellStartView(true, undefined, undefined), { canStart: true }, 'not asked yet: root refuses one that runs');
+  assert.equal(cellStartView(false, false, undefined).canStart, false, 'on another computer, archived or unknown');
+  assert.equal(cellStartView(true, true, undefined).canStart, false, 'it runs');
+  const starting = cellStartView(true, false, { pending: 'start' });
+  assert.deepEqual([starting.canStart, starting.starting], [false, true]);
+  const stopping = cellStartView(true, false, { pending: 'archive' });
+  assert.deepEqual([stopping.canStart, stopping.starting], [false, false]);
+  const last = { v: 1 as const, action: 'start' as const, id: 'shop', at: '2026-12-26T07:00:00Z' };
+  assert.deepEqual(cellStartView(true, false, { last: { ...last, ok: false, error: 'it did not answer' } }, Date.parse(last.at) + 60_000), { canStart: true, failed: 'it did not answer' });
+  assert.deepEqual(cellStartView(true, false, { last: { ...last, ok: false, error: 'it did not answer' } }, Date.parse(last.at) + 3_600_000), { canStart: true }, 'an earlier outage');
+  assert.deepEqual(cellStartView(true, false, { last: { ...last, action: 'archive', ok: false, error: 'busy' } }, Date.parse(last.at)), { canStart: true }, 'not a start');
+  assert.deepEqual(cellStartView(true, false, { last: { ...last, ok: true } }), { canStart: true });
+});
+
 test("cell requests: a request file per cell, 0600, replaced by a newer one; root's answers read once and removed", () => {
   const dir = tmp();
   const cells = new CellRequests(dir);
@@ -102,4 +135,19 @@ test("cell requests: a request file per cell, 0600, replaced by a newer one; roo
   assert.deepEqual(fs.readdirSync(res).sort(), ['notes.txt'], 'both results are removed once read; other files are not touched');
   assert.deepEqual(cells.collect(), []);
   assert.equal(cells.states().legal.last?.ok, false, "root's last answer is kept for the admin's page");
+});
+
+test('w11545: a share being ended is out of what a computer is told to run, still holds its one full-profile place, and has no mark once given again', () => {
+  const projects = new Projects(tmp(), () => 'Final Factory');
+  projects.add({ id: 'wingman', name: 'Wingman', by: 'ben' });
+  projects.setMachine('wingman', 'pc', { cap: 2, reserve: 1, profile: 'full' });
+  projects.markLeaving('wingman', 'pc');
+  assert.equal(projects.isLeaving('wingman', 'pc'), true);
+  assert.deepEqual(projects.leavingOn('pc'), ['wingman'], 'asked again at each hello');
+  assert.deepEqual(projects.assignedTo('pc'), []);
+  assert.equal(projects.fullProfileProject('pc'), 'wingman');
+  projects.setMachine('wingman', 'pc', { cap: 2, reserve: 1, profile: 'full' });
+  assert.equal(projects.isLeaving('wingman', 'pc'), false);
+  assert.equal(projects.assignedTo('pc').length, 1);
+  assert.throws(() => projects.markLeaving('wingman', 'mac'), /not assigned/);
 });

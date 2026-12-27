@@ -71,8 +71,31 @@ export interface UsageUnity {
   players: number;
 }
 
+/** w9235: what the machine daemon itself cost since the sample before (machine/daemonMeter.ts). */
+export interface UsageDaemon {
+  secs: number;
+  /** All its threads, in percent of one core; the programs it starts are not in it. */
+  cpuPct: number;
+  readsPerSec: number;
+  writesPerSec: number;
+  /** I/O operations that are neither read nor write, such as opening or asking about a file (Windows only). */
+  otherPerSec?: number;
+  /** Programs it started, and the names it started most. */
+  started: number;
+  top?: { name: string; count: number }[];
+  /** w10912: the Windows process listings (WMI) it ran, and the code that asked for most of them. */
+  listings?: number;
+  listedBy?: { name: string; count: number }[];
+  /** How long its main loop was busy, in percent of the time, and the functions that kept it busy; other threads are not in it. */
+  loop?: { busyPct: number; by: { name: string; pct: number }[] };
+  /** The computer was paused for the whole window, or only by its end. */
+  paused?: 'whole' | 'part';
+}
+
 export interface UsageSample {
   at: string;
+  /** w11514: why nothing was measured at this time (a timed turn holds the machine): the numbers are then 0 and mean nothing. */
+  skipped?: string;
   cpuPct: number;
   loadAvg?: [number, number, number];
   memTotalBytes: number;
@@ -89,10 +112,15 @@ export interface UsageSample {
   runners?: UsageRunner[];
   agents?: UsageAgents;
   unity?: UsageUnity;
+  daemon?: UsageDaemon;
   /** Visible Windows Terminal windows (`CASCADIA_HOSTING_WINDOW_CLASS`, w9686). */
   visibleTerminals?: number;
   /** Visible classic Windows console windows (`ConsoleWindowClass`). */
   visibleConsoles?: number;
+  /** Total `OpenConsole.exe` processes on Windows (w11317). */
+  openConsoleProcs?: number;
+  /** Total `conhost.exe` processes on Windows (w11317). */
+  conhostProcs?: number;
 }
 
 const cleanStr = (v: unknown, max: number): string | undefined => {
@@ -183,11 +211,55 @@ function sanitizeRunner(raw: unknown): UsageRunner | undefined {
   };
 }
 
+function sanitizeDaemon(raw: unknown): UsageDaemon | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const o = raw as Record<string, unknown>;
+  const secs = int(o.secs, 1);
+  const cpuPct = fin(o.cpuPct, 0, 100_000);
+  const readsPerSec = fin(o.readsPerSec, 0);
+  const writesPerSec = fin(o.writesPerSec, 0);
+  const otherPerSec = fin(o.otherPerSec, 0);
+  const started = int(o.started, 0);
+  if (secs === undefined || cpuPct === undefined || readsPerSec === undefined || writesPerSec === undefined || started === undefined) return undefined;
+  const tally = (raw: unknown) => (Array.isArray(raw) ? raw : []).slice(0, USAGE_HISTORY_TOP_N).flatMap((t) => {
+    const name = cleanStr(t?.name, 48);
+    const count = int(t?.count, 1);
+    return name && count !== undefined ? [{ name, count }] : [];
+  });
+  const top = tally(o.top);
+  const listings = int(o.listings, 1);
+  const listedBy = tally(o.listedBy);
+  const rawLoop = (o.loop && typeof o.loop === 'object' ? o.loop : {}) as Record<string, unknown>;
+  const busyPct = fin(rawLoop.busyPct, 0, 1000);
+  const by = (Array.isArray(rawLoop.by) ? rawLoop.by : []).slice(0, USAGE_HISTORY_TOP_N).flatMap((t) => {
+    const name = cleanStr(t?.name, 96);
+    const pct = fin(t?.pct, 0, 1000);
+    return name && pct !== undefined ? [{ name, pct: round1(pct) }] : [];
+  });
+  return {
+    secs,
+    cpuPct: round1(cpuPct),
+    readsPerSec: round1(readsPerSec),
+    writesPerSec: round1(writesPerSec),
+    ...(otherPerSec !== undefined ? { otherPerSec: round1(otherPerSec) } : {}),
+    started,
+    ...(top.length ? { top } : {}),
+    ...(listings !== undefined ? { listings, ...(listedBy.length ? { listedBy } : {}) } : {}),
+    ...(busyPct !== undefined ? { loop: { busyPct: round1(busyPct), by } } : {}),
+    ...(o.paused === 'whole' || o.paused === 'part' ? { paused: o.paused } : {}),
+  };
+}
+
+/** w11514: the line a sampling time leaves when it measures nothing, so a gap in the history says why. */
+export const skippedUsageSample = (at: string, skipped: string): UsageSample => ({ at, skipped, cpuPct: 0, memTotalBytes: 0, memUsedBytes: 0, memFreeBytes: 0 });
+
 /** Validate and bound a usage sample from a daemon or JSONL file; returns undefined on malformed input. */
 export function sanitizeUsageSample(raw: unknown): UsageSample | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const o = raw as Record<string, unknown>;
   if (typeof o.at !== 'string' || Number.isNaN(Date.parse(o.at))) return undefined;
+  const skipped = cleanStr(o.skipped, 200);
+  if (skipped) return skippedUsageSample(new Date(Date.parse(o.at)).toISOString(), skipped);
   const cpuPct = fin(o.cpuPct, 0, 100);
   const memTotalBytes = fin(o.memTotalBytes, 0);
   const memUsedBytes = fin(o.memUsedBytes, 0);
@@ -250,8 +322,11 @@ export function sanitizeUsageSample(raw: unknown): UsageSample | undefined {
     }
   }
 
+  const daemon = sanitizeDaemon(o.daemon);
   const visibleTerminals = int(o.visibleTerminals, 0, 10_000);
   const visibleConsoles = int(o.visibleConsoles, 0, 10_000);
+  const openConsoleProcs = int(o.openConsoleProcs, 0, 100_000);
+  const conhostProcs = int(o.conhostProcs, 0, 100_000);
 
   return {
     at: new Date(Date.parse(o.at)).toISOString(),
@@ -270,8 +345,11 @@ export function sanitizeUsageSample(raw: unknown): UsageSample | undefined {
     ...(runners?.length ? { runners } : {}),
     ...(agents ? { agents } : {}),
     ...(unity ? { unity } : {}),
+    ...(daemon ? { daemon } : {}),
     ...(visibleTerminals !== undefined ? { visibleTerminals } : {}),
     ...(visibleConsoles !== undefined ? { visibleConsoles } : {}),
+    ...(openConsoleProcs !== undefined ? { openConsoleProcs } : {}),
+    ...(conhostProcs !== undefined ? { conhostProcs } : {}),
   };
 }
 
@@ -280,6 +358,7 @@ const fmtMiBs = (bps: number) => `${(bps / 2 ** 20).toFixed(1)}M/s`;
 
 /** Format one usage sample as a compact, readable single line for portal_logs and system_status. */
 export function formatUsageSampleLine(machine: string, s: UsageSample): string {
+  if (s.skipped) return `${s.at.replace(/\.\d{3}Z$/, 'Z')} ${machine}: not sampled: ${s.skipped}`;
   const parts: string[] = [
     `CPU ${s.cpuPct}%${s.loadAvg ? ` (load ${s.loadAvg.join('/')})` : ''}`,
     `RAM ${fmtGiB(s.memUsedBytes)}/${fmtGiB(s.memTotalBytes)} (${fmtGiB(s.memFreeBytes)} free${s.memPressure ? `, ${s.memPressure}` : ''})`,
@@ -316,8 +395,20 @@ export function formatUsageSampleLine(machine: string, s: UsageSample): string {
     });
     parts.push(`therm ${th.join(' ')}`);
   }
-  if (s.visibleTerminals !== undefined || s.visibleConsoles !== undefined) {
-    parts.push(`terms wt=${s.visibleTerminals ?? 0}${s.visibleConsoles ? ` con=${s.visibleConsoles}` : ''}`);
+  if (
+    s.visibleTerminals !== undefined ||
+    s.visibleConsoles !== undefined ||
+    s.openConsoleProcs !== undefined ||
+    s.conhostProcs !== undefined
+  ) {
+    const tp: string[] = [];
+    if (s.visibleTerminals !== undefined || s.visibleConsoles !== undefined) {
+      tp.push(`wt=${s.visibleTerminals ?? 0}`);
+      if (s.visibleConsoles) tp.push(`con=${s.visibleConsoles}`);
+    }
+    if (s.openConsoleProcs !== undefined) tp.push(`oc=${s.openConsoleProcs}`);
+    if (s.conhostProcs !== undefined) tp.push(`ch=${s.conhostProcs}`);
+    parts.push(`terms ${tp.join(' ')}`);
   }
   if (s.agents) {
     parts.push(`agents ${s.agents.midTurn}/${s.agents.active}`);
@@ -333,6 +424,15 @@ export function formatUsageSampleLine(machine: string, s: UsageSample): string {
       return `${r.name}${id}${name}${p}`;
     });
     parts.push(`ci ${rs.join(', ')}`);
+  }
+  if (s.daemon) {
+    const d = s.daemon;
+    const other = d.otherPerSec !== undefined ? ` other=${d.otherPerSec}/s` : '';
+    const named = (l?: { name: string; count: number }[]) => (l?.length ? ` (${l.map((t) => `${t.name} ${t.count}`).join(', ')})` : '');
+    const listed = d.listings ? `, ${d.listings} process listings${named(d.listedBy)}` : '';
+    const loop = d.loop ? `, main loop ${d.loop.busyPct}% busy${d.loop.by.length ? ` (${d.loop.by.map((b) => `${b.name} ${b.pct}%`).join(', ')})` : ''}` : '';
+    const paused = d.paused === 'whole' ? ', paused throughout' : d.paused === 'part' ? ', paused for part of it' : '';
+    parts.push(`daemon ${d.cpuPct}% of a core r=${d.readsPerSec}/s w=${d.writesPerSec}/s${other} started ${d.started}${named(d.top)}${listed}${loop} in ${d.secs}s${paused}`);
   }
   if (s.topCpu?.length) {
     parts.push(`topCpu[${s.topCpu.slice(0, 3).map((p) => `${p.name}(${p.pid}) ${p.cpuPct}%`).join(', ')}]`);

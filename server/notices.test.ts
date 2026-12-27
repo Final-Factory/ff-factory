@@ -47,6 +47,9 @@ test('[dispatch], [work request], [work update], [ledger]: the ledger’s notice
   // w2049: started work pinned to named computers is named in the order.
   const pinned = parseNotice('[ledger] Capacity may have freed (x). Room now: game work: pc. Queued for capacity and fitting it, by priority, then started work that runs only on the computers it names, then oldest: w2 "P" (Ben, normal; needs pc; started, runs only there); w1 "A" (Ben, low). Start what fits now.');
   assert.equal(pinned.summary, 'Capacity may have freed; 2 queued');
+  // w10887: a long queue's ping writes the first ones in full and counts the rest.
+  const long = parseNotice('[ledger] Capacity may have freed (x). Room now: game work: pc. Queued for capacity and fitting it, by priority, then started work that runs only on the computers it names, then oldest: w2 "P" (Ben, normal); w1 "A" (Ben, low); and 3 more that fit, in the same order (list_work id has each): w4, w5, w6. Queued with no room for them now: w7, w8 (m5 is a Mac). Start what fits now.');
+  assert.equal(long.summary, 'Capacity may have freed; 5 queued');
 });
 
 test('[worker update] on a machine', () => {

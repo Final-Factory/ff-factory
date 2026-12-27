@@ -6,7 +6,8 @@ import { run } from './proc.ts';
 import { checkoutPin, FOREIGN_FILE, pinRefusal, writeBeside, type CheckoutPin, type CheckoutPinMode } from './checkoutPin.ts';
 import { clearStaleIndexLock, clearStaleLockIn, gitFailure, STATUS_TIMEOUT_MS } from './staleGitLock.ts';
 import { parseStatus } from './gitStatus.ts';
-import { fontAtlasNoise, mayBeDynamicFont, noiseFiles } from './editorNoise.ts';
+import { fontAtlasNoise, mayBeDynamicFont, noiseFiles, URP_PROJECT_SETTINGS } from './editorNoise.ts';
+import { takeOutBuildTemp } from './buildTemp.ts';
 import { guardedNetEnv, guardRemote } from './remoteGuard.ts';
 
 /**
@@ -20,6 +21,7 @@ import { guardedNetEnv, guardRemote } from './remoteGuard.ts';
  * output, captures and recordings belong in the temp folder, not on a branch). Build output in the sandbox's own build
  * folders (SAVE_SKIPS) is neither saved nor counted: it stays where it is, uncommitted, and the release sweep clears it.
  * Materials the Unity editor only re-serialized in play mode (editorNoise.ts, w2782) are restored to HEAD, not committed.
+ * What a build changed in tracked files for its own use is taken out (buildTemp.ts, w11620).
  * Untracked files that were already there when the sandbox was switched to the branch (recordForeign, w2988) are not the
  * worker's: they stay untracked, and the notes name them.
  */
@@ -201,11 +203,12 @@ export async function untrackedProblem(dir: string, limits = SAVE_LIMITS, skip: 
 
 /**
  * Restore to HEAD the modified files whose every change is the Unity editor's own, and name them: .mat files the editor
- * re-serialized (editorNoise.ts, w2782) and dynamic TMP font assets that only grew their atlas (fontAtlasNoise, w5067).
+ * re-serialized or appended a URP AssetVersion block to (editorNoise.ts, w2782/w10063), ProjectSettings/URPProjectSettings.asset
+ * rewrites (w10063), and dynamic TMP font assets that only grew their atlas (fontAtlasNoise, w5067).
  * The diff is against HEAD, so a staged change counts like an unstaged one; the restore resets both.
  */
 export async function restoreEditorNoise(dir: string): Promise<string[]> {
-  const diff = await must(dir, ['diff', 'HEAD', '-U0', '--no-color', '--no-ext-diff', '--no-renames', '--no-textconv', '--', '*.mat'], 'reading the material changes');
+  const diff = await must(dir, ['diff', 'HEAD', '-U0', '--no-color', '--no-ext-diff', '--no-renames', '--no-textconv', '--', '*.mat', `:(literal)${URP_PROJECT_SETTINGS}`], 'reading the material and URP settings changes');
   const files = noiseFiles(diff);
   const assets = (await must(dir, ['diff', 'HEAD', '--name-only', '-z', '--diff-filter=M', '--no-renames', '--', '*.asset'], 'listing the changed assets')).split('\0').filter(Boolean);
   for (const f of assets) {
@@ -221,6 +224,14 @@ export async function restoreEditorNoise(dir: string): Promise<string[]> {
   }
   if (files.length) await must(dir, ['checkout', 'HEAD', '--', ...files.map((f) => `:(literal)${f}`)], 'restoring editor noise');
   return files;
+}
+
+/** Append the list of saved files to the auto-save commit message so a resuming worker sees what it holds (w10063). */
+export function formatSaveMessage(message: string, files: string[], maxFiles = 50): string {
+  if (!files.length) return message;
+  const shown = files.slice(0, maxFiles).map((f) => `- ${f}`);
+  if (files.length > maxFiles) shown.push(`- ... and ${files.length - maxFiles} more`);
+  return `${message.trimEnd()}\n\nSaved files (${files.length}):\n${shown.join('\n')}`;
 }
 
 /** The side branch a held save goes to on origin (w5067), one per save, like switchBranch's backups: nothing force-pushes it. */
@@ -249,6 +260,24 @@ export async function saveWork(opts: { dir: string; branch: string; message: str
   });
 }
 
+/** Take a build's own changes out of the save (buildTemp.ts, w11620). `no`: why nothing may be pushed from here. */
+async function takeOutBuild(opts: { dir: string; branch: string; env?: NodeJS.ProcessEnv }, no: string | undefined) {
+  const { dir, branch } = opts;
+  return takeOutBuildTemp({
+    dir,
+    branch,
+    gitDir: (await must(dir, ['rev-parse', '--absolute-git-dir'], 'finding the git dir')).trim(),
+    git: (args, env) => git(dir, args, undefined, env),
+    identity: await saveIdentityArgs(dir),
+    pushSide: async (sha, ref) => {
+      const failed = (why: string) => new Error(`pushing the side branch ${ref} for files a build and a worker may both have changed failed (${why}): nothing was changed there (w11620)`);
+      if (no) throw failed(no);
+      const p = await git(dir, ['push', 'origin', `${sha}:refs/heads/${ref}`], 5 * 60_000, { ...opts.env, ...guardedNetEnv() });
+      if (p.code !== 0) throw failed((p.stderr || p.stdout).trim().split('\n').slice(-1)[0]);
+    },
+  });
+}
+
 async function savePinned(opts: { dir: string; branch: string; message: string; limits?: typeof SAVE_LIMITS; env?: NodeJS.ProcessEnv; holdPush?: string }, pin: CheckoutPin): Promise<SaveResult> {
   const { dir, branch } = opts;
   // w6432: a lock a crashed git left would fail the add below, and every retry the same. w7089: looked for in the pinned git folder.
@@ -260,17 +289,24 @@ async function savePinned(opts: { dir: string; branch: string; message: string; 
   const foreign = st.untracked ? await foreignFiles(dir, branch) : new Set<string>();
   const problem = st.untracked ? await untrackedProblem(dir, opts.limits, foreign) : undefined;
   if (problem) throw new Error(problem);
-  const restored = st.dirty ? await restoreEditorNoise(dir) : [];
-  const noise = restored.length ? [`restored ${restored.length} file(s) the Unity editor only rewrote by itself (re-serialized materials, w2782; a dynamic font atlas that grew, w5067) to HEAD instead of saving them: ${restored.join(', ')}`] : [];
-  if (unlocked) noise.unshift(unlocked);
-  const left = foreign.size ? (await untrackedFiles(dir)).filter((f) => foreign.has(f)) : [];
-  if (left.length) noise.push(`left ${left.length} untracked file(s) uncommitted that were already in the sandbox when it was switched to ${branch}, so not this worker's (w2988): ${someFiles(left)}`);
   // w6099: read before the commit (the commit cannot change origin); a refused push still leaves the work committed here.
   const no = await guardRemote(async (a) => {
     const g = await git(dir, a);
     return g.code === 0 ? g.stdout : undefined;
   }, `the save's push in ${dir}`);
-  const specs = ['.', ...(await skipSpecs(dir)), ...left.map((f) => `:(exclude,literal)${f}`)];
+  const restored = st.dirty ? await restoreEditorNoise(dir) : [];
+  const build = st.dirty ? await takeOutBuild(opts, no) : undefined;
+  const noise = restored.length ? [`restored ${restored.length} file(s) the Unity editor only rewrote by itself (re-serialized materials, w2782/w10063; URP project settings, w10063; a dynamic font atlas that grew, w5067) to HEAD instead of saving them: ${restored.join(', ')}`] : [];
+  if (unlocked) noise.unshift(unlocked);
+  const left = foreign.size ? (await untrackedFiles(dir)).filter((f) => foreign.has(f)) : [];
+  if (left.length) noise.push(`left ${left.length} untracked file(s) uncommitted that were already in the sandbox when it was switched to ${branch}, so not this worker's (w2988): ${someFiles(left)}`);
+  if (build?.leftOut.length)
+    noise.push(`left out ${build.leftOut.length} file(s) a build changed for its own use (w11620), ${build.running ? 'untouched while it runs' : 'put back to HEAD, as the build is gone and did not do it'}: ${someFiles(build.leftOut)}`);
+  if (build?.staged.length) noise.push(`saved the worker's own edits without the build's change (w11620) in ${someFiles(build.staged)}`);
+  const sideNote = build?.side && `A build's temporary settings and any edit of the worker's could not be told apart in ${someFiles(build.side.files)}: as they were, they are on the side branch ${build.side.ref} (w11620).`;
+  if (sideNote) noise.push(sideNote);
+  const apart = [...left, ...(build?.running ? [...build.leftOut, ...build.staged] : [])];
+  const specs = ['.', ...(await skipSpecs(dir)), ...apart.map((f) => `:(exclude,literal)${f}`)];
   // From a file: another worker's leftovers can be hundreds of paths, past Windows' command line.
   // w7089: in the daemon's own temp folder, not in a git folder a worker's `.git` file may have named.
   const specDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-save-'));
@@ -281,9 +317,12 @@ async function savePinned(opts: { dir: string; branch: string; message: string; 
   } finally {
     fs.rmSync(specDir, { recursive: true, force: true });
   }
-  const files = (await must(dir, ['diff', '--cached', '--name-only', '-z'], 'listing what is saved')).split('\0').filter(Boolean).length;
-  if (!files) return { files: 0, pushed: false, notes: [...noise, restored.length || left.length ? 'nothing else to save' : `nothing to save (build output in ${SAVE_SKIPS.join(' or ')} stays, uncommitted)`] };
-  await must(dir, [...(await saveIdentityArgs(dir)), 'commit', '-q', '--no-verify', '-m', opts.message], 'git commit');
+  const savedFiles = (await must(dir, ['diff', '--cached', '--name-only', '-z'], 'listing what is saved')).split('\0').filter(Boolean);
+  const files = savedFiles.length;
+  // The sandbox is still dirty, so it stays held and the save is tried again, by when the build has put its files back.
+  if (!files && build?.running && build.leftOut.length) throw new Error(`a build runs there and only its own temporary settings are uncommitted (${someFiles(build.leftOut)}): nothing was saved (w11620)`);
+  if (!files) return { files: 0, pushed: false, notes: [...noise, restored.length || left.length || build?.leftOut.length ? 'nothing else to save' : `nothing to save (build output in ${SAVE_SKIPS.join(' or ')} stays, uncommitted)`] };
+  await must(dir, [...(await saveIdentityArgs(dir)), 'commit', '-q', '--no-verify', '-m', formatSaveMessage(sideNote ? `${opts.message.trimEnd()}\n\n${sideNote}` : opts.message, savedFiles)], 'git commit');
   const sha = (await must(dir, ['rev-parse', '--short', 'HEAD'], 'reading the commit')).trim();
   const notes = [...noise, `committed ${files} file(s) on ${branch} as ${sha}`];
   if (no) {

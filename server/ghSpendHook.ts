@@ -11,7 +11,11 @@
 // - PostToolUse: when the token's count rose by GH_SPEND_WARN or more while one command ran, the worker reads how much went
 //   and how to read less (the rise counts every caller of the token in that time, so it says "about").
 // The budget is read from GET /rate_limit, which GitHub does not charge for, at most once every READ_EVERY_MS for the refusal.
+// w9813: every worker of a token read /rate_limit twice per GitHub-ish command; the reads of one token are now shared by the
+// workers of this process (READ_SHARE_MS), and a command that fans GitHub calls out in parallel is refused (server/ghFanOut.ts).
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
+import { createHash } from 'node:crypto';
+import { fanOutRefusal } from './ghFanOut.ts';
 
 /** Calls kept for the portal's CI waits and the workers' merges: below this, other GitHub commands wait for the refill. */
 export const GH_RESERVE = 750;
@@ -29,9 +33,23 @@ export interface CoreBudget {
 
 export type BudgetReader = () => Promise<CoreBudget | undefined>;
 
-/** GET /rate_limit with the token (free), the core (REST) budget; undefined when it cannot be read. */
-export function rateLimitReader(token: string, fetcher: typeof fetch = fetch): BudgetReader {
-  return async () => {
+/** How long one read of a token's budget answers every worker of that token in this process (w9813). */
+export const READ_SHARE_MS = 2_000;
+const shared = new Map<string, { at: number; p: Promise<CoreBudget | undefined> }>();
+
+/** GET /rate_limit with the token (free), the core (REST) budget; undefined when it cannot be read. One read at a time per token, shared for READ_SHARE_MS. */
+export function rateLimitReader(token: string, fetcher: typeof fetch = fetch, now: () => number = Date.now): BudgetReader {
+  const key = createHash('sha256').update(token).digest('hex').slice(0, 12);
+  return () => {
+    if (fetcher !== fetch) return readOnce();
+    const hit = shared.get(key);
+    if (hit && now() - hit.at < READ_SHARE_MS) return hit.p;
+    const p = readOnce();
+    shared.set(key, { at: now(), p });
+    while (shared.size > 100) shared.delete(shared.keys().next().value!);
+    return p;
+  };
+  async function readOnce(): Promise<CoreBudget | undefined> {
     try {
       const r = await fetcher('https://api.github.com/rate_limit', { headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(5000) });
       if (!r.ok) return undefined;
@@ -40,7 +58,7 @@ export function rateLimitReader(token: string, fetcher: typeof fetch = fetch): B
     } catch {
       return undefined;
     }
-  };
+  }
 }
 
 /** Whether a Bash command can call GitHub's API: gh, curl or wget, or a script or interpreter that may (a guess, broad on purpose). */
@@ -82,7 +100,7 @@ export function spendNote(before: CoreBudget, after: CoreBudget): string | undef
  * The PreToolUse and PostToolUse hooks of one worker process with a vault GitHub token. `read` is the token's rate-limit read
  * (rateLimitReader); it fails open: a budget it cannot read holds nothing.
  */
-export function ghSpendHooks(read: BudgetReader, now: () => number = Date.now): { pre: HookCallback; post: HookCallback } {
+export function ghSpendHooks(read: BudgetReader, now: () => number = Date.now, o: { env?: Record<string, string | undefined> } = {}): { pre: HookCallback; post: HookCallback } {
   let cached: { at: number; b: CoreBudget | undefined } | undefined;
   const before = new Map<string, CoreBudget>();
   const commandOf = (input: unknown) => {
@@ -98,6 +116,9 @@ export function ghSpendHooks(read: BudgetReader, now: () => number = Date.now): 
     if (input.hook_event_name !== 'PreToolUse') return {};
     const command = commandOf(input);
     if (!command || !mayCallGithub(command)) return {};
+    // w9813: a parallel fan-out of GitHub calls is refused whatever the budget says: GitHub's per-minute limit trips first.
+    const fan = fanOutRefusal(command, o.env ?? {}, (input as { cwd?: string }).cwd);
+    if (fan) return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: fan } };
     const b = cached && now() - cached.at < READ_EVERY_MS ? cached.b : await fresh();
     if (!b) return {};
     const why = exemptFromReserve(command) ? undefined : reserveRefusal(b, now());

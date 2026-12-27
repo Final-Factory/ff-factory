@@ -230,13 +230,12 @@ export class LabFixtures {
     if (!this.d.holders().includes(holder)) return;
     const listed = await this.ask(holder, { op: 'list' }, this.d.listMs ?? 5 * 60_000);
     if ('error' in listed) return this.d.log(`lab fixtures: ${holder} listed none (${listed.error})`);
+    // w10983: in one touch: each writes the whole attachment index, and one a file held the portal for 1.1 s (2026-12-24).
+    const held = listed.files.map((f) => store.bySha(f.sha256)?.id).filter((id) => id !== undefined);
+    if (held.length) store.touch(held);
     for (const f of listed.files) {
       if (!this.d.holders().includes(holder)) return;
-      const have = store.bySha(f.sha256);
-      if (have) {
-        store.touch([have.id]);
-        continue;
-      }
+      if (store.bySha(f.sha256)) continue;
       if (f.size > store.settings.maxBytes) {
         this.d.log(`lab fixtures: ${f.name} of ${holder} (${fmtBytes(f.size)}) is over the attachment limit (${fmtBytes(store.settings.maxBytes)}); not copied`);
         continue;

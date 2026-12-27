@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileWrites } from './writeLane.ts';
 
 /**
  * The portal's ssh to its machines, set up by the worker installer (w568, docs/worker-install.md "The portal's ssh"):
@@ -36,6 +37,16 @@ export interface MachineSsh {
   hostKeys: string[];
   /** When the installer registered them. */
   at: string;
+}
+
+/**
+ * Why `host` is no ssh target for a machine reached over ssh (w8916), or undefined: `host` or `user@host` in the characters a
+ * name, an address or an ssh config alias has, never starting with a dash (ssh would read that as an option).
+ */
+export function sshTargetProblem(host: unknown): string | undefined {
+  if (typeof host !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.:@\[\]-]{0,319}$/.test(host) || !/^(?:[^@]+@)?[A-Za-z0-9_\[][^@]*$/.test(host))
+    return 'host: the name the portal reaches this machine by over ssh, "host" or "user@host" (letters, digits, ".", "_", "-", ":"), not starting with a dash';
+  return undefined;
 }
 
 /** A registration's body (POST /machine/ssh), checked: what to keep, or why it is refused. */
@@ -183,7 +194,7 @@ export async function portalAddresses(read: () => Promise<string[]>, file: strin
   const now = await read().catch(() => [] as string[]);
   let last: string[] = [];
   try {
-    const j = JSON.parse(fs.readFileSync(file, 'utf8')) as { addrs?: unknown };
+    const j = JSON.parse(await fs.promises.readFile(file, 'utf8')) as { addrs?: unknown };
     if (Array.isArray(j.addrs)) last = j.addrs.filter((a): a is string => typeof a === 'string');
   } catch {
     // none yet
@@ -191,9 +202,7 @@ export async function portalAddresses(read: () => Promise<string[]>, file: strin
   if (!now.length) return last;
   if (now.join(',') !== last.join(',')) {
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(`${file}.tmp`, `${JSON.stringify({ addrs: now, at: new Date().toISOString() })}\n`);
-      fs.renameSync(`${file}.tmp`, file);
+      await fileWrites.writeJson(file, { addrs: now, at: new Date().toISOString() });
     } catch {
       // the answer still holds now's addresses
     }

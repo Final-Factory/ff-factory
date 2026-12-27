@@ -250,3 +250,49 @@ test('w9194 hybrid model lists: all weekly-only orders by soonest reset; all 5-h
   assert.equal(mixed.model, 'gemini-4-neon', 'best 5-hour plan beats soonest-expiring weekly-only plan (20 > 5)');
   assert.deepEqual(mixed.passed.map((p) => p.model), ['sonnet', 'opus'], 'weekly-only plans stay in soonest-reset order');
 });
+
+test("w9203: the score counts weekly room only up to the plan's cap (Gemini's 80% w9491), so Opus wins when Neon nears its cap", () => {
+  // Live shape of 2026-12-18 11:43 UTC: Neon (agy-ben) about 70% of its weekly Gemini used, resets 2026-12-21 22:04 UTC,
+  // fresh 5-hour window; Opus (vault-lothsahn-1, weekly-only) about 62% used, resets 2026-12-20 11:00 UTC.
+  const now = Date.parse('2026-12-18T11:43:00Z');
+  const neonGroups = [{ group: 'Gemini Models', weekly: { percent: 70, resetsAt: '2026-12-21T22:04:00Z' }, fiveHour: { percent: 0, resetsAt: '2026-12-18T15:00:00Z' } }];
+  const opus = {
+    resetsAt: '2026-12-20T11:00:00Z',
+    score: quotaScorePerDay({ weeklyPercent: 62, weeklyResetsAt: '2026-12-20T11:00:00Z', now }),
+    hasSessionLimit: false,
+  };
+  const workerAuto = autoModelTiers('worker', {});
+  // Without the cap Neon's room was read as 30% (to 100%): 3 x 12.2 = 36.5 %/day beat Opus's 34.2, and starts kept going to
+  // Neon until it hit the 80% hold at 12:37 UTC (measured, the journal's model-switch lines).
+  const uncapped = agyGeminiQuota(neonGroups, now);
+  assert.equal(resolveModelTiers(workerAuto, avail({ 'gemini-4-neon': uncapped, opus }), true, now).model, 'gemini-4-neon');
+  // With the 80% cap its room is 10%: 3 x 4.1 = 12.2 %/day, so Opus (more quota left per hour) takes the start.
+  const capped = agyGeminiQuota(neonGroups, now, undefined, 80);
+  assert.ok(Math.abs(capped.score! * 3 - uncapped.score!) < 1e-9, 'room 10 of 80 is a third of room 30 of 100');
+  assert.equal(resolveModelTiers(workerAuto, avail({ 'gemini-4-neon': capped, opus }), true, now).model, 'opus');
+  // Early in the week the cap barely matters: Neon at 33% still beats the same Opus.
+  const early = agyGeminiQuota([{ ...neonGroups[0], weekly: { percent: 33, resetsAt: '2026-12-21T22:04:00Z' } }], now, undefined, 80);
+  assert.equal(resolveModelTiers(workerAuto, avail({ 'gemini-4-neon': early, opus }), true, now).model, 'gemini-4-neon');
+  // At or past the cap the room is 0, never negative.
+  assert.equal(quotaScorePerDay({ weeklyPercent: 85, weeklyResetsAt: '2026-12-21T22:04:00Z', now, capPercent: 80 }), 0);
+});
+
+test('w9877: Gemini Helium is a list model on agy; it shares the Gemini quota with Neon, so list order breaks their tie and the cap holds both', () => {
+  assert.equal(modelListProblem({ primary: ['gemini-helium', 'sonnet'], fallback: ['gemini-4-neon', 'opus'] }), undefined);
+  assert.equal(modelListProblem(['gemini-helium-xhigh']), undefined);
+  assert.deepEqual(normalizeModelTiers({ primary: ['Gemini-Helium', 'sonnet'] }), { primary: ['gemini-helium', 'sonnet'], fallback: [] });
+  assert.equal(firstOfEngine({ primary: ['sonnet', 'gemini-helium'], fallback: [] }, 'agy'), 'gemini-helium');
+  assert.deepEqual(migrateModelSettings({ geminiModel: { ben: 'helium' } }), { ben: { worker: { primary: ['opus'], fallback: ['gemini-helium'] } } });
+
+  const now = Date.parse('2026-12-18T11:43:00Z');
+  const groups = (weekly: number) => [{ group: 'Gemini Models', weekly: { percent: weekly, resetsAt: '2026-12-21T22:04:00Z' }, fiveHour: { percent: 0, resetsAt: '2026-12-18T15:00:00Z' } }];
+  const sonnet = { resetsAt: '2026-12-20T11:00:00Z', score: quotaScorePerDay({ weeklyPercent: 62, weeklyResetsAt: '2026-12-20T11:00:00Z', now }), hasSessionLimit: false };
+  const list = { primary: ['gemini-helium', 'gemini-4-neon', 'sonnet'], fallback: ['opus'] };
+  const early = agyGeminiQuota(groups(20), now, undefined, 80);
+  const picked = resolveModelTiers(list, avail({ 'gemini-helium': early, 'gemini-4-neon': early, sonnet, opus: {} }), false, now);
+  assert.equal(picked.model, 'gemini-helium', 'one Gemini reading scores both, and Helium is listed first');
+  const held: ModelState = { out: 'Gemini held for its owner\'s own use until 2026-12-21 22:04 UTC' };
+  const capped = resolveModelTiers(list, avail({ 'gemini-helium': held, 'gemini-4-neon': held, sonnet, opus: {} }), false, now);
+  assert.equal(capped.model, 'sonnet', 'the cap holds Helium and Neon alike; the Claude primary takes the start');
+  assert.deepEqual(capped.skipped.map((s) => s.model), ['gemini-helium', 'gemini-4-neon']);
+});

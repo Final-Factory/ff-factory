@@ -19,7 +19,9 @@ import { handoverNote, isOpen, requestAsFiled, requestNotice } from './work.ts';
 import { BlockerWatch, compileErrorsIn, COMPILE_READ_MS, ghCompileVerdict, ghMerge, MERGE_TRIES, notMergeableRefusal, remergeJob, REPORTED_WAIT_MS } from './blockerWatch.ts';
 import { noteBudget, resetBudgets } from './ghBudget.ts';
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
-import { inheritedPayer, personForWork, sessionPerson, setVaultContext } from './vault.ts';
+import { Vault, inheritedPayer, newKeyText, personForWork, sessionPerson, setVaultContext } from './vault.ts';
+import { GithubTokens, setGithubTokens } from './githubTokens.ts';
+import { NO_VAULT_GITHUB } from '../shared/ghLogin.ts';
 import { fakeToken, useFakeVault } from './testVault.ts';
 import { parseNotice } from '../shared/notices.ts';
 import { diskWaitIn, handUpLive, handUpsPending, holdsOf, portalWaitIn, requestWaitOf, siblingWaitOf } from '../shared/workState.ts';
@@ -377,6 +379,46 @@ test('w362: a timer\'s turn carries no one\'s authority: a person-only tool refu
   assert.ok(store.machines.get('pc')!.sandboxes!.some((x) => x.id === 'alpha'), 'nothing deleted');
 });
 
+test("w11641: the ops worker's GitHub call runs in the portal on the vault token of the job's person; no job, or no vault token with githubVaultOnly on, no call", async (t) => {
+  const { dir, sessions, agents, chat, call } = setup(t);
+  const keyFile = path.join(dir, 'w11641.key');
+  fs.writeFileSync(keyFile, newKeyText(), { mode: 0o600 });
+  const vault = new Vault({ file: path.join(dir, 'w11641-vault.json'), key: () => ({ file: keyFile }) });
+  const token = ['github', '_pat_', 'l'.repeat(40)].join('');
+  vault.add({ name: 'vault-lothsahn-github', kind: 'github', value: token, owner: 'lothsahn', share: 'owner' });
+  const calls: { token?: string; args: string[] }[] = [];
+  const run = async (_cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv } = {}) => {
+    calls.push({ token: opts.env?.GH_TOKEN, args });
+    return { code: 0, stdout: `open ${opts.env?.GH_TOKEN}`, stderr: '' };
+  };
+  setGithubTokens(new GithubTokens({ vault: () => vault, cfg: { machines: { githubFromVault: true, githubVaultOnly: true } }, run, payer: () => 'lothsahn', probePortalLogin: false }));
+  t.after(() => setGithubTokens(undefined));
+  const gh = async (a: Record<string, unknown>) => {
+    const r = await beltFor('ops', agents.toolSpecs('orchestrator', agents.dispatcherActor, { role: 'ops', sessionId: OPS_ID })).find((x) => x.name === 'ops_github')!.handler(a);
+    return { text: r.content.map((c) => (c as { text: string }).text).join('\n'), isError: !!r.isError };
+  };
+  const read = { action: 'read', path: 'repos/Final-Factory/ffu/pulls/1', jq: '.state' };
+  const none = await gh(read);
+  assert.ok(none.isError && /there is no open job/.test(none.text), none.text);
+
+  const loth = chat(LOTH);
+  sessions.send(loth.info.id, 'look at ffu PR 1 #slow', 'human', undefined, { requestedBy: LOTH });
+  assert.equal((await call(loth.info, 'ops_worker', { action: 'send', text: 'Read ffu PR 1.', fresh: true })).isError, false);
+  await until('its turn', () => sessions.get(OPS_ID).info.status === 'idle');
+  const got = await gh(read);
+  assert.equal(got.isError, false, got.text);
+  assert.deepEqual(calls, [{ token, args: ['api', '--method', 'GET', read.path, '--jq=.state'] }]);
+  assert.ok(got.text.startsWith('open ') && !got.text.includes(token), 'the answer never shows the token');
+
+  const ben = chat(BEN);
+  sessions.send(ben.info.id, 'look at ffu PR 1 #slow', 'human', undefined, { requestedBy: BEN });
+  assert.equal((await call(ben.info, 'ops_worker', { action: 'send', text: 'Read ffu PR 1.', fresh: true })).isError, false);
+  await until('its turn', () => sessions.get(OPS_ID).info.status === 'idle');
+  const refused = await gh(read);
+  assert.ok(refused.isError && refused.text.includes(NO_VAULT_GITHUB), refused.text);
+  assert.equal(calls.length, 1, "Ben's job never runs on Lothsahn's token or the portal's own login");
+});
+
 test("w1106: the ops worker's repeating timer survives a portal restart: the fire due meanwhile is delivered once, as the job it was set in, and the next on schedule", async (t) => {
   const { dir, cfg, store, sessions, agents, chat, call, closers } = setup(t);
   const loth = chat(LOTH);
@@ -522,6 +564,13 @@ test('w4589: a worker whose own background job is at work is not stopped as idle
   assert.equal(lab.live, true);
   assert.equal(lab.info.releaseDue, undefined, 'its sandbox is not released');
   assert.match(agents.keepIdle(lab, true, true) ?? '', /its own background job is still at work on pc \(1 process\(es\), 41 s of CPU a minute: python3, FinalFactory\)/);
+  // w10897: a message sent and not yet reported by its daemon: a stop now would lose it.
+  report([]);
+  const starting = (machines as unknown as { starting: Map<string, unknown> }).starting;
+  starting.set(lab.info.id, { at: Date.now(), text: 'x', from: 'system', uuid: 'u', images: [], attachments: [] });
+  assert.equal(agents.keepIdle(lab, true, true), 'a message to it was just sent');
+  assert.deepEqual(agents.reapIdle(now), []);
+  starting.delete(lab.info.id);
   // Another worker's job, or a report from a daemon gone quiet, keeps nothing.
   report([{ session: 'someone-else', pids: [1], cpuSec: 60, what: 'python3' }]);
   assert.equal(agents.keepIdle(lab, true, true), undefined);
@@ -537,6 +586,7 @@ test('w4589: a worker whose own background job is at work is not stopped as idle
   assert.deepEqual(agents.reapIdle(now), [lab.info.id]);
   await until('lab stopped', () => !lab.live);
   assert.match((lab.info as SessionInfo).releaseDue?.why ?? '', /stopped while idle: idle for 61 min/);
+  assert.equal((lab.info as SessionInfo).releaseDue?.workedAt, new Date(now - 61 * 60_000).toISOString(), 'its last work, not its stop (w10895)');
 });
 
 
@@ -735,7 +785,7 @@ test('w536: every worker runs in a sandbox: start_agent with a machine alone is 
   const machine = (id: string, extra: Record<string, unknown>) =>
     store.putMachine({ id, host: id, purpose: 'unused', status: 'ready', online: true, repoPath: `/w/${id}`, home: '/h', portalUrl: 'http://x', sessionIds: [], createdAt: T0, ...extra } as never);
   const sb = (id: string) => ({ id, branch: `sandbox/${id}`, base: 'origin/develop', path: `D:\\work\\ffsb\\${id}`, purpose: 'unused', status: 'ready', createdAt: T0, unity: { state: 'stopped' }, sessionIds: [] });
-  machine('lothdesktop', { platform: 'win32', sandboxRoot: 'D:\\work\\ffsb', maxSandboxes: 3, maxSandboxAgents: 6, sandboxes: [sb('sb1'), sb('sb2')] });
+  machine('lothdesktop', { platform: 'win32', sandboxRoot: 'D:\\work\\ffsb', maxSandboxes: 3, agentLimit: 6, sandboxes: [sb('sb1'), sb('sb2')] });
   // No sandbox_root: no workers at all (it gets one through the worker installer, w513).
   machine('m3', { platform: 'darwin' });
   // A small pool: its agent cap is every sandbox full, 1 x 2.

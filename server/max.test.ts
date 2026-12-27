@@ -75,31 +75,31 @@ test('max events: a CLI line parses; a wrong or oversized one is dropped', () =>
   assert.match(cleanLine(`token ${TOKEN}`, 200), /redacted Discord token/);
 });
 
-test('max events: FileTail reads complete lines, survives truncation and rotates a big file', () => {
+for (const poll of ['poll', 'pollLater'] as const) test(`max events: FileTail reads complete lines, survives truncation and rotates a big file (${poll})`, async () => {
   const dir = tmp();
   const file = path.join(dir, 'e.jsonl');
   const got: string[] = [];
   fs.writeFileSync(file, 'old\n');
   const t = new FileTail(file, (l) => got.push(l));
-  t.poll();
+  await t[poll]();
   assert.equal(got.length, 0, 'starts at the end of an existing file');
   fs.appendFileSync(file, 'a\nb\r\nhalf');
-  t.poll();
+  await t[poll]();
   assert.deepEqual(got, ['a', 'b']);
   fs.appendFileSync(file, 'way\n');
-  t.poll();
+  await t[poll]();
   assert.deepEqual(got, ['a', 'b', 'halfway']);
   fs.writeFileSync(file, 'new\n');
-  t.poll();
+  await t[poll]();
   assert.deepEqual(got.at(-1), 'new', 'a truncated file is read from the start');
 
   const big = new FileTail(path.join(dir, 'big.jsonl'), (l) => got.push(l), { fromStart: true });
   fs.writeFileSync(path.join(dir, 'big.jsonl'), `${'x'.repeat(1000)}\n`.repeat(2200));
-  big.poll();
+  await big[poll]();
   assert.ok(fs.existsSync(path.join(dir, 'big.jsonl.1')), 'rotated once past 2 MB');
   assert.equal(big.position, 0);
   fs.writeFileSync(path.join(dir, 'big.jsonl'), 'after\n');
-  big.poll();
+  await big[poll]();
   assert.equal(got.at(-1), 'after', 'the next writer starts a new file, read from its start');
 });
 

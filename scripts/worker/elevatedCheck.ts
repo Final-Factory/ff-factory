@@ -25,7 +25,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /** What needs administrator rights on Windows, done in ONE elevated step (one UAC prompt). worker.ts re-exports it. */
-export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'authorize-key'; file: string; line: string; strict?: true } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] } | { kind: 'read-log-task'; action: 'add' | 'remove'; sid?: string } | { kind: 'baseline-runner'; action: 'add' | 'remove'; machine?: string };
+export type ElevatedStep = { kind: 'firewall'; args: string[] } | { kind: 'defender'; args: string[] } | { kind: 'authorize-key'; file: string; line: string; strict?: true } | { kind: 'revoke-key'; file: string; blob: string } | { kind: 'dev-drive'; args: string[] } | { kind: 'read-log-task'; action: 'add' | 'remove'; sid?: string } | { kind: 'baseline-runner'; action: 'add' | 'remove'; machine?: string };
 
 /** The largest steps file the elevated half reads (a real one is a few KB: the firewall step's paths). */
 export const MAX_STEPS_BYTES = 64 * 1024;
@@ -91,6 +91,7 @@ export interface CheckContext {
   root?: string;
   /** This code's own scripts: a step runs only these. */
   firewallScript: string;
+  defenderScript?: string;
   devDriveScript: string;
   /** The shared admin key file (portalSsh.ts authorizedKeysFile(win32, _, true)). */
   adminKeysFile: string;
@@ -141,6 +142,14 @@ const DEVDRIVE_PARAMS: Record<string, 'action' | 'local' | 'int' | 'letter' | 'l
   '-NoTasks': 'switch',
   '-WorkerRoot': 'local',
   '-DaemonConfig': 'daemonjson',
+};
+/** defender.ps1's param() block (w9743): strictly scoped to the worker Dev Drive letter (never C:) and optional worker root subfolder. */
+const DEFENDER_PARAMS: Record<string, 'action' | 'devletter' | 'workerroot' | 'switch'> = {
+  '-Action': 'action',
+  '-Letter': 'devletter',
+  '-WorkerRoot': 'workerroot',
+  // w9801: the root's own volume is the ReFS drive (BEAST's F:\ffw): exclude the worker root only, never the whole drive.
+  '-RootOnly': 'switch',
 };
 const PS_PREFIX = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File'];
 const PS_PREFIX_DEVDRIVE = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File'];
@@ -211,6 +220,27 @@ export function checkSteps(steps: unknown[], c: CheckContext): string[] {
         if (kind === 'unity') return v.split(';').every((x) => plain(x) && /[\\/]Unity\.exe$/i.test(x)) ? undefined : 'is not a list of absolute paths to Unity.exe';
         return SUFFIX_RE.test(v) ? undefined : 'is not a short group suffix';
       });
+    } else if (st.kind === 'defender') {
+      const script = c.defenderScript ?? p.join(p.dirname(c.firewallScript), 'defender.ps1');
+      const rest = prefixed(n, st.args, PS_PREFIX_DEVDRIVE, script);
+      if (!rest) return;
+      params(n, rest, DEFENDER_PARAMS, (kind, _flag, v) => {
+        if (kind === 'action') return ['ensure', 'status', 'remove'].includes(v) ? undefined : 'is not ensure, status or remove';
+        if (kind === 'devletter') return /^[A-Za-z]$/.test(v) && v.toUpperCase() !== 'C' ? undefined : 'is not a non-C drive letter';
+        // WorkerRoot: absolute local path under c.root (when provided), never a drive root (e.g. C:\ or D:\), never under \Users\.
+        if (!plain(v)) return 'is not an absolute local path';
+        if (/^[A-Za-z]:\\?$/.test(v)) return 'must not be a drive root';
+        if (/^[A-Za-z]:\\users(\\|$)/i.test(v)) return 'must not be under Users';
+        if (c.root && !under(v)) return `is not under the worker root ${c.root}`;
+        return undefined;
+      });
+      // w9801: -RootOnly excludes the worker root alone, so it needs one, on the drive it names.
+      if (rest.includes('-RootOnly')) {
+        const wr = rest[rest.indexOf('-WorkerRoot') + 1];
+        const letter = rest[rest.indexOf('-Letter') + 1];
+        if (!rest.includes('-WorkerRoot') || typeof wr !== 'string') out.push(`step ${n}: -RootOnly needs -WorkerRoot`);
+        else if (typeof letter === 'string' && !wr.toUpperCase().startsWith(`${letter.toUpperCase()}:\\`)) out.push(`step ${n}: -RootOnly's -WorkerRoot ${JSON.stringify(wr).slice(0, 120)} is not on ${letter}:`);
+      }
     } else if (st.kind === 'dev-drive') {
       const rest = prefixed(n, st.args, PS_PREFIX_DEVDRIVE, c.devDriveScript);
       if (!rest) return;

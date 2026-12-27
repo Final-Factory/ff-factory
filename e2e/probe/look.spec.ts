@@ -480,7 +480,7 @@ test.describe("All projects: the notes and the picker", () => {
         timeout: 20_000,
       })
       .toBeGreaterThan(0);
-    const toasts = page.getByTestId("master-view").locator(".toast");
+    const toasts = page.locator(".toast");
     const box = await rect(composer(page));
     const bars = phone(page)
       ? await rect(page.locator(".master-switch"))

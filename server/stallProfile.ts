@@ -18,8 +18,18 @@ export const PROFILE_STALL_MS = 1000;
 const SAMPLE_US = 10_000;
 /** Blocks of a window that get a line of their own, the longest first. */
 const BLOCK_LINES = 3;
-/** Profiles kept. */
+/** Profiles kept for normal stalls (< PROFILE_LONG_STALL_MS). */
 const KEEP = 6;
+/** w11383: a stall at least this long keeps its profile apart from the last-6 rotation so normal stalls cannot evict it. */
+export const PROFILE_LONG_STALL_MS = 10_000;
+/** Profiles kept for long stalls (>= PROFILE_LONG_STALL_MS). */
+const KEEP_LONG = 20;
+/**
+ * w11383: a single gap between profiler samples at least this long (50x SAMPLE_US) means V8 took no sample during that
+ * stretch (process stopped, blocking kernel call, mmap_lock, VM pause). It is reported as an unsampled gap instead of
+ * being charged to whichever function happened to be sampled before it.
+ */
+export const SAMPLE_GAP_MS = 500;
 /**
  * w6382: a page's state build at least this long gets a line of its own from the window's samples, stall or none: the open line's
  * phases (pageSockets.ts phasesOf) say which part was slow, this says which functions in it (a phase of 150-290 ms on the
@@ -46,24 +56,76 @@ const where = (f: CallFrame) => {
 // w6077: the daemon's own code (machine/) counts too, since the daemon runs one as well.
 const ours = (f: CallFrame) => /\/(server|shared|machine)\/[^/]+\.ts$/.test(f.url) && !f.url.includes('/node_modules/');
 
+export type ProfileSummary = {
+  totalMs: number;
+  gapMs: number;
+  maxGapMs: number;
+  gapCount: number;
+  maxGapAfter?: string;
+  self: { fn: string; ms: number }[];
+  under: { fn: string; ms: number }[];
+};
+
+const overlapMs = (a: number, b: number, within?: [number, number][]) => {
+  if (!(b > a)) return 0;
+  if (!within) return b - a;
+  let sum = 0;
+  for (const [s, e] of within) sum += Math.max(0, Math.min(b, e) - Math.max(a, s));
+  return sum;
+};
+
+const sampleLabel = (n: ProfileNode | undefined) => {
+  if (!n) return undefined;
+  const name = n.callFrame.functionName;
+  if (name === '(idle)' || name === '(program)' || name === '(garbage collector)') return name;
+  return where(n.callFrame);
+};
+
 /**
  * The functions that took the time in a profile: `self` by their own time (where the CPU was), `under` the portal's own functions
  * by the time spent in them and what they called (which of ours was on the stack). Milliseconds, the biggest first.
+ * w11383: a single gap between samples of at least SAMPLE_GAP_MS is counted in `gapMs`/`maxGapMs` instead of being charged to
+ * the function sampled before it.
  */
-export function summarizeProfile(p: CpuProfile, top = 6, within?: [number, number][]): { totalMs: number; self: { fn: string; ms: number }[]; under: { fn: string; ms: number }[] } {
+export function summarizeProfile(p: CpuProfile, top = 6, within?: [number, number][]): ProfileSummary {
   const byId = new Map(p.nodes.map((n) => [n.id, n]));
   const parent = new Map<number, number>();
   for (const n of p.nodes) for (const c of n.children ?? []) parent.set(c, n.id);
   const hits = new Map<number, number>();
   const samples = p.samples ?? [];
   const deltas = p.timeDeltas ?? [];
+  let gapMs = 0;
+  let maxGapMs = 0;
+  let gapCount = 0;
+  let maxGapAfter: string | undefined;
+  const noteGap = (startMs: number, endMs: number, after?: string) => {
+    const ov = overlapMs(startMs, endMs, within);
+    if (!(ov > 0)) return;
+    gapMs += ov;
+    gapCount++;
+    if (ov > maxGapMs) {
+      maxGapMs = ov;
+      maxGapAfter = after;
+    }
+  };
+  if (samples.length && (deltas[0] ?? 0) / 1000 >= SAMPLE_GAP_MS) {
+    noteGap(0, deltas[0] / 1000, '(start of window)');
+  }
   // a sample's time is the gap to the next one (V8's own reading); without deltas every hit counts the sampling interval.
   // `within`: only the samples taken in these spans, in ms from the profile's start (a block of the loop, w2044).
   let at = 0;
   for (let i = 0; i < samples.length; i++) {
     at += (deltas[i] ?? 0) / 1000;
+    let rawUs = deltas[i + 1];
+    if (rawUs === undefined) {
+      const tailUs = i === samples.length - 1 && p.endTime > p.startTime ? p.endTime - p.startTime - at * 1000 : 0;
+      rawUs = tailUs >= SAMPLE_GAP_MS * 1000 ? tailUs : SAMPLE_US;
+    }
+    const rawMs = rawUs / 1000;
+    const isGap = rawMs >= SAMPLE_GAP_MS;
+    if (isGap) noteGap(at, at + rawMs, sampleLabel(byId.get(samples[i])));
     if (within && !within.some(([a, b]) => at >= a && at <= b)) continue;
-    hits.set(samples[i], (hits.get(samples[i]) ?? 0) + (deltas[i + 1] ?? SAMPLE_US) / 1000);
+    hits.set(samples[i], (hits.get(samples[i]) ?? 0) + (isGap ? SAMPLE_US / 1000 : rawMs));
   }
   if (!samples.length && !within) for (const n of p.nodes) if (n.hitCount) hits.set(n.id, n.hitCount * (SAMPLE_US / 1000));
   const self = new Map<string, number>();
@@ -92,7 +154,120 @@ export function summarizeProfile(p: CpuProfile, top = 6, within?: [number, numbe
     }
   }
   const list = (m: Map<string, number>) => [...m].sort((a, b) => b[1] - a[1]).slice(0, top).map(([fn, ms]) => ({ fn, ms: Math.round(ms) }));
-  return { totalMs: Math.round(totalMs), self: list(self), under: list(under) };
+  return {
+    totalMs: Math.round(totalMs),
+    gapMs: Math.round(gapMs),
+    maxGapMs: Math.round(maxGapMs),
+    gapCount,
+    ...(maxGapAfter ? { maxGapAfter } : {}),
+    self: list(self),
+    under: list(under),
+  };
+}
+
+/** Calls named on a block's path line, and the least share of the block one needs to be on it (blockPath). */
+const PATH_CALLS = 45;
+const PATH_SHARE = 0.12;
+
+/**
+ * w11141: who called what in a span, from its samples: our functions as nested calls with their seconds ("a 4.6 > b 4.5 > [c 2.4 |
+ * d 1.6]"), the heaviest first, calls under PATH_SHARE of the span left out. `under` names the four most used functions, which for
+ * placement are the memo wrappers every caller goes through: a 4.7 s block of the send queue on 2026-12-24 named four of those
+ * and not what asked for the computers some fifty times. '' when no sample of the span ran our code.
+ */
+export function blockPath(p: CpuProfile, within: [number, number]): string {
+  type Call = { fn: string; ms: number; calls: Map<string, Call> };
+  const byId = new Map(p.nodes.map((n) => [n.id, n]));
+  const parent = new Map<number, number>();
+  for (const n of p.nodes) for (const c of n.children ?? []) parent.set(c, n.id);
+  const root: Call = { fn: '', ms: 0, calls: new Map() };
+  const samples = p.samples ?? [];
+  const deltas = p.timeDeltas ?? [];
+  let at = 0;
+  for (let i = 0; i < samples.length; i++) {
+    at += (deltas[i] ?? 0) / 1000;
+    if (at < within[0] || at > within[1]) continue;
+    const stack: string[] = [];
+    for (let a: number | undefined = samples[i]; a !== undefined; a = parent.get(a)) {
+      const f = byId.get(a)?.callFrame;
+      if (f && ours(f)) stack.push(where(f));
+    }
+    if (!stack.length) continue;
+    const rawMs = (deltas[i + 1] ?? SAMPLE_US) / 1000;
+    const ms = rawMs >= SAMPLE_GAP_MS ? SAMPLE_US / 1000 : rawMs;
+    root.ms += ms;
+    let c = root;
+    for (const fn of stack.reverse()) {
+      if (fn === c.fn) continue; // it called itself
+      let next = c.calls.get(fn);
+      if (!next) c.calls.set(fn, (next = { fn, ms: 0, calls: new Map() }));
+      next.ms += ms;
+      c = next;
+    }
+  }
+  let left = PATH_CALLS;
+  const say = (c: Call): string => {
+    const parts: string[] = [];
+    for (const k of [...c.calls.values()].filter((x) => x.ms >= root.ms * PATH_SHARE).sort((a, b) => b.ms - a.ms)) {
+      if (left-- <= 0) break;
+      const deeper = say(k);
+      parts.push(`${k.fn.replace(/ \((?:server|shared|machine)\/(.*)\)$/, ' $1')} ${(k.ms / 1000).toFixed(1)}${deeper ? ` > ${deeper}` : ''}`);
+    }
+    return parts.length > 1 ? `[${parts.join(' | ')}]` : (parts[0] ?? '');
+  };
+  return say(root);
+}
+
+/**
+ * w9235: how busy the main loop was between two calls of `take`, and which of our functions kept it busy: every sample goes to
+ * the function of ours nearest to the running code, so the shares add up and a wrapper does not hide what it called.
+ */
+export class LoopTally {
+  private busyMs = 0;
+  private spanMs = 0;
+  private owners = new Map<string, number>();
+
+  add(p: CpuProfile) {
+    const byId = new Map(p.nodes.map((n) => [n.id, n]));
+    const parent = new Map<number, number>();
+    for (const n of p.nodes) for (const c of n.children ?? []) parent.set(c, n.id);
+    const ownerOf = new Map<number, string>();
+    const owner = (id: number) => {
+      const known = ownerOf.get(id);
+      if (known) return known;
+      let name = byId.get(id)?.callFrame.functionName === '(garbage collector)' ? '(garbage collector)' : '(node itself)';
+      for (let a: number | undefined = id; a !== undefined; a = parent.get(a)) {
+        const f = byId.get(a)?.callFrame;
+        if (f && ours(f)) {
+          name = where(f);
+          break;
+        }
+      }
+      ownerOf.set(id, name);
+      return name;
+    };
+    const samples = p.samples ?? [];
+    this.spanMs += (p.endTime - p.startTime) / 1000;
+    for (let i = 0; i < samples.length; i++) {
+      if (byId.get(samples[i])?.callFrame.functionName === '(idle)') continue;
+      const rawMs = (p.timeDeltas?.[i + 1] ?? SAMPLE_US) / 1000;
+      const ms = rawMs >= SAMPLE_GAP_MS ? SAMPLE_US / 1000 : rawMs;
+      this.busyMs += ms;
+      const k = owner(samples[i]);
+      this.owners.set(k, (this.owners.get(k) ?? 0) + ms);
+    }
+  }
+
+  take(top = 5): { busyPct: number; by: { name: string; pct: number }[] } | undefined {
+    const { busyMs, spanMs, owners } = this;
+    this.busyMs = 0;
+    this.spanMs = 0;
+    this.owners = new Map();
+    if (!(spanMs > 0)) return undefined;
+    const pct = (ms: number) => Math.round((ms / spanMs) * 1000) / 10;
+    const by = [...owners].sort((a, b) => b[1] - a[1]).slice(0, top).map(([name, ms]) => ({ name, pct: pct(ms) })).filter((o) => o.pct > 0);
+    return { busyPct: pct(busyMs), by };
+  }
 }
 
 export class StallProfiler {
@@ -108,6 +283,8 @@ export class StallProfiler {
   private readonly stallMs: number;
   /** Whose functions the lines name: "the portal's" (default) or "the daemon's" (w6077). */
   private readonly whose: string;
+  /** Every window's profile, stall or none (w9235: LoopTally). */
+  private readonly onWindow?: (p: CpuProfile) => void;
   /** Slow spans noted in this window (noteSpan): what, when it ended (epoch ms) and how long. */
   private spans: { what: string; end: number; ms: number }[] = [];
   /** w6416: windows overlap as console profiles (true), or stop and start the session's own profile (false, older Node). */
@@ -118,13 +295,14 @@ export class StallProfiler {
   /** w6416: the last roll's cost in ms and its profile's size, for tests and the roll line. */
   lastRoll?: { startMs: number; endMs: number; summaryMs: number; totalMs: number; nodes: number; samples: number };
 
-  constructor(o: { dataDir: string; worstLagSince: (since: number) => number; blocksSince?: (since: number) => [number, number][]; log?: (line: string) => void; stallMs?: number; whose?: string }) {
+  constructor(o: { dataDir: string; worstLagSince: (since: number) => number; blocksSince?: (since: number) => [number, number][]; log?: (line: string) => void; stallMs?: number; whose?: string; onWindow?: (p: CpuProfile) => void }) {
     this.dir = path.join(o.dataDir, 'profiles');
     this.worstLagSince = o.worstLagSince;
     this.blocksSince = o.blocksSince ?? (() => []);
     this.log = o.log ?? ((l) => console.warn(l));
     this.stallMs = o.stallMs ?? PROFILE_STALL_MS;
     this.whose = o.whose ?? "the portal's";
+    this.onWindow = o.onWindow;
   }
 
   start() {
@@ -218,6 +396,7 @@ export class StallProfiler {
       if (!profile) return;
       const t2 = performance.now();
       this.logSpans(profile, from, spans);
+      this.onWindow?.(profile);
       if (lag >= this.stallMs) void this.keep(profile, lag, from, blocks);
       const t3 = performance.now();
       this.lastRoll = { startMs: tStart, endMs: tEnd, summaryMs: t3 - t2, totalMs: t3 - t0, nodes: profile.nodes.length, samples: profile.samples?.length ?? 0 };
@@ -258,22 +437,35 @@ export class StallProfiler {
     }
   }
 
-  private async keep(p: CpuProfile, lag: number, from: number, blocks: [number, number][] = []) {
+  async keep(p: CpuProfile, lag: number, from: number, blocks: [number, number][] = []) {
     try {
       const sum = summarizeProfile(p);
       const fmt = (l: { fn: string; ms: number }[]) => l.map((x) => `${x.fn} ${(x.ms / 1000).toFixed(1)} s`).join('; ') || 'none';
-      this.log(`stall profile: the loop stalled ${(lag / 1000).toFixed(1)} s in the minute from ${new Date(from).toISOString()}; CPU ${(sum.totalMs / 1000).toFixed(1)} s. Own time: ${fmt(sum.self)}. In ${this.whose} functions: ${fmt(sum.under)}`);
+      const sumGap = sum.gapMs >= SAMPLE_GAP_MS ? `; unsampled gap ${(sum.gapMs / 1000).toFixed(1)} s (max ${(sum.maxGapMs / 1000).toFixed(1)} s${sum.maxGapAfter ? ` after ${sum.maxGapAfter}` : ''})` : '';
+      this.log(`stall profile: the loop stalled ${(lag / 1000).toFixed(1)} s in the minute from ${new Date(from).toISOString()}; CPU ${(sum.totalMs / 1000).toFixed(1)} s${sumGap}. Own time: ${fmt(sum.self)}. In ${this.whose} functions: ${fmt(sum.under)}`);
       // The minute's totals mix the block with everything else that ran (w2044: a state save once a second summed to 5 s a
       // minute, though no one save came near a second): each of the longest blocks gets its own line, from its samples only.
       // A beat `lag` ms late ran at `at`, so the loop was held from at most `at - lag` to `at`.
       for (const [at, l] of blocks.sort((a, b) => b[1] - a[1]).slice(0, BLOCK_LINES)) {
         const b = summarizeProfile(p, 4, [[at - l - from, at - from]]);
-        this.log(`stall profile: block of ${(l / 1000).toFixed(1)} s ending ${new Date(at).toISOString()}. Own time: ${fmt(b.self)}. In ${this.whose} functions: ${fmt(b.under)}`);
+        if (b.maxGapMs >= l * 0.5) {
+          this.log(`stall profile: block of ${(l / 1000).toFixed(1)} s ending ${new Date(at).toISOString()} was mostly one ${(b.maxGapMs / 1000).toFixed(1)} s gap between profiler samples${b.maxGapAfter ? ` (last sampled: ${b.maxGapAfter})` : ''}; not charged to a function. Sampled ${(b.totalMs / 1000).toFixed(1)} s. Own time: ${fmt(b.self)}. In ${this.whose} functions: ${fmt(b.under)}`);
+        } else {
+          const bGap = b.gapMs >= SAMPLE_GAP_MS ? ` (unsampled gap ${(b.gapMs / 1000).toFixed(1)} s, max ${(b.maxGapMs / 1000).toFixed(1)} s${b.maxGapAfter ? ` after ${b.maxGapAfter}` : ''})` : '';
+          this.log(`stall profile: block of ${(l / 1000).toFixed(1)} s ending ${new Date(at).toISOString()}${bGap}. Own time: ${fmt(b.self)}. In ${this.whose} functions: ${fmt(b.under)}`);
+        }
+        // A line of its own, so a search for the blocks a function led still reads the line above only.
+        const calls = blockPath(p, [at - l - from, at - from]);
+        if (calls) this.log(`stall profile: calls in the ${(l / 1000).toFixed(1)} s ending ${new Date(at).toISOString()}: ${calls}`);
       }
+      const stamp = new Date(from).toISOString().replace(/[:.]/g, '-');
+      const isLong = lag >= PROFILE_LONG_STALL_MS;
+      const prefix = isLong ? 'long-stall-' : 'stall-';
+      const keepLimit = isLong ? KEEP_LONG : KEEP;
       await fs.promises.mkdir(this.dir, { recursive: true });
-      await fs.promises.writeFile(path.join(this.dir, `stall-${new Date(from).toISOString().replace(/[:.]/g, '-')}.cpuprofile`), JSON.stringify(p));
-      const old = (await fs.promises.readdir(this.dir)).filter((f) => f.startsWith('stall-') && f.endsWith('.cpuprofile')).sort();
-      for (const f of old.slice(0, Math.max(0, old.length - KEEP))) await fs.promises.rm(path.join(this.dir, f), { force: true });
+      await fs.promises.writeFile(path.join(this.dir, `${prefix}${stamp}.cpuprofile`), JSON.stringify(p));
+      const old = (await fs.promises.readdir(this.dir)).filter((f) => f.startsWith(prefix) && f.endsWith('.cpuprofile')).sort();
+      for (const f of old.slice(0, Math.max(0, old.length - keepLimit))) await fs.promises.rm(path.join(this.dir, f), { force: true });
     } catch (e) {
       this.log(`stall profile: not kept (${(e as Error).message})`);
     }

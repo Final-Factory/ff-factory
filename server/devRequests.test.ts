@@ -63,7 +63,7 @@ async function until(what: string, cond: () => boolean, ms = 8000) {
   }
 }
 
-async function setup(t: { after: (fn: () => void | Promise<void>) => void }, extra: { devRequests?: Record<string, unknown>; attachmentsMB?: number; onMachine?: boolean } = {}) {
+async function setup(t: { after: (fn: () => void | Promise<void>) => void }, extra: { devRequests?: Record<string, unknown>; attachmentsMB?: number; onMachine?: boolean; people?: UserInfo[]; portalOnly?: boolean } = {}) {
   const dir = tmpDir('ffsb-devreq-');
   const token = mintProviderToken();
   const cfg = {
@@ -79,13 +79,14 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, ext
     orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: false, autoDispatch: 'shadow' },
     worker: { permissionMode: 'bypassPermissions', effort: 'low' },
     unity: {},
+    ...(extra.portalOnly ? { hub: { finalFactoryCell: true } } : {}),
     ...(extra.attachmentsMB ? { attachments: { maxMB: extra.attachmentsMB } } : {}),
     providers: { ffbox: { enabled: true, tokenSha256: tokenSha256(token), ...(extra.devRequests ? { devRequests: extra.devRequests } : {}) } },
   } as unknown as Config;
   const store = new Store(dir);
   const sessions = new SessionManager(cfg, store);
   const machines = new MachineManager(cfg, store, sessions);
-  const agents = new Agents(cfg, store, sessions, machines, new Identity(cfg, () => PEOPLE));
+  const agents = new Agents(cfg, store, sessions, machines, new Identity(cfg, () => extra.people ?? PEOPLE));
   const files = new AttachmentStore(dir, () => cfg.attachments);
   agents.attachments = files;
   machines.attachments = files;
@@ -1494,3 +1495,36 @@ test('w4747: an in-game report is not "already fixed" by an unrelated one on the
   assert.equal(again.workId, 'w4151');
   assert.equal(again.text, 'Already fixed in 1.0.0.47.');
 });
+
+// w11559: the filing line, a follow-up's own words, the relayed rest of its turn and its files all go to one chat.
+for (const portalOnly of [true, false]) {
+  test(`w11559: on a ${portalOnly ? 'portal-only' : 'legacy'} hub FFBox's news reaches the operator's ${portalOnly ? 'All projects' : 'project'} chat`, async (t) => {
+    const s = await setup(t, { portalOnly, people: PEOPLE.map((u) => ({ ...u, portal: true })) });
+    const project = s.o.personalFor(LOTH);
+    const portal = s.o.personalFor(LOTH, true);
+    const [home, other] = portalOnly ? [portal, project] : [project, portal];
+    const heardIt = (what: string, text: string) => until(what, () => s.heard(home.info.id).some((e) => e.text.includes(text)));
+
+    const c = await s.connect();
+    const req = devRequest('dev-home-1');
+    c.send(req);
+    await c.next('dev_ack');
+    const wid = String((await c.next('dev_filed')).workId);
+    const conv = (req.conversation as { id: string }).id;
+    await heardIt('the filing line', wid);
+
+    // His own words, and the rest of the turn relayed as data.
+    c.send(followUp('home-1', wid, conv, 'PlayerX: it crashes\n\nShip it today', { via: 'discord', id: LOTH_DISCORD, text: 'Ship it today' }));
+    assert.equal((await c.next('dev_ack')).ok, true);
+    await until('his words', () => said(s.store, home.info.id).some((e) => e.text.includes('Ship it today')));
+    await heardIt('the relayed rest', 'PlayerX: it crashes');
+
+    const log = Buffer.from('a log');
+    c.send({ ...followUp('home-2', wid, conv, 'The log.'), attachments: [{ n: 0, name: 'Player.log', size: log.length, sha256: sha(log), kind: 'log' }] });
+    assert.equal((await c.next('dev_ack')).ok, true);
+    await sendBytes(c, 'home-2', 0, log);
+    await heardIt('the files', 'came with 1 file(s)');
+
+    assert.equal(s.store.readTranscript(other.info.id).filter((e) => e.kind === 'user').length, 0, 'the other chat hears nothing');
+  });
+}

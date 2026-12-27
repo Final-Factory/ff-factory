@@ -8,6 +8,7 @@ import { api } from '../api';
 import { fmtCost, fmtRelative, navigate, providerGlance, useNow, type Glance } from '../util';
 import { Chip, Dot, Icon } from './ui';
 import { updaterHealth } from '../../../shared/updaterHealth';
+import { gameName } from '../../../shared/reportGames';
 import { FFBOX_LAN_LABEL, ffboxConversationHref } from '../../../shared/ffboxLinks';
 
 type Tab = 'conversations' | 'signatures' | 'intake';
@@ -37,7 +38,9 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
 
   // Refetch when the summary moves (a new report, a conversation update, a reconnect); the socket carries only the summary.
   const version = `${p.counts.conversations}/${p.counts.active}/${p.counts.intake}/${p.lastIntakeAt}/${p.lastSeen}/${p.online}`;
+  const elsewhere = !!p.home;
   useEffect(() => {
+    if (elsewhere) return;
     let live = true;
     const t = setTimeout(() => {
       Promise.all([api.providerConversations(limits.conversations), api.providerIntake(limits.intake), api.providerSignatures()]).then(
@@ -55,7 +58,7 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
       live = false;
       clearTimeout(t);
     };
-  }, [version, limits]);
+  }, [version, limits, elsewhere]);
 
   const c = p.capacity;
   // Never connected and nothing reported: what it takes to switch it on, instead of empty lists.
@@ -92,7 +95,7 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
           <span className="fact">
             <Icon name="pulse" size={13} />
             <span>
-              {p.online ? `connected ${fmtRelative(p.connectedSince, now)}` : p.lastSeen ? `last seen ${fmtRelative(p.lastSeen, now)}` : 'never connected'}
+              {p.online ? `connected ${fmtRelative(p.connectedSince, now)}` : p.home?.state === 'unknown' ? 'not known' : p.lastSeen ? `last seen ${fmtRelative(p.lastSeen, now)}` : 'never connected'}
               {p.connector ? ` · connector ${p.connector.version}${p.connector.commit ? ` (${p.connector.commit.slice(0, 7)})` : ''}` : ''}
               {p.statusDetail && !p.online ? ` · ${p.statusDetail}` : ''}
             </span>
@@ -147,13 +150,20 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
         )}
       </header>
 
-      {setup ? (
+      {p.home ? (
+        <div className="sa-scroll pv-body">
+          <p className="small" data-testid="provider-home">
+            {p.home.state === 'unknown' ? `FFBox is linked to ${p.home.name}'s portal, which does not say how it is right now.` : `FFBox is linked to ${p.home.name}'s portal.`} Its conversations and reports are{' '}
+            <a href={`/p/${p.home.project}/#/provider/${p.id}`}>on its page there</a>.
+          </p>
+        </div>
+      ) : setup ? (
         <div className="sa-scroll pv-body">
           <Setup p={p} />
         </div>
       ) : (
       <>
-      {!p.online && <p className="small pv-offline" data-testid="provider-offline-note">{p.enabled ? 'The connector is not connected: the lists below are what it reported last.' : 'Switched off (providers.ffbox.enabled): the lists below are what it reported last.'}</p>}
+      {!p.online && <p className="small pv-offline" data-testid="provider-offline-note">{offlineNote(p)} The lists below are what it reported last.</p>}
       <nav className="tabs" role="tablist">
         <button role="tab" aria-selected={current === 'conversations'} className={`tab${current === 'conversations' ? ' active' : ''}`} onClick={() => setTab('conversations')}>
           Conversations <span className="dim">{p.counts.conversations}</span>
@@ -185,6 +195,13 @@ export function ProviderPanel({ provider: p, tab, item, onClose }: { provider: P
       </div>
     </section>
   );
+}
+
+/** Why FFBox is not connected here, with the refusal's own reason when there was one. */
+function offlineNote(p: Provider): string {
+  if (!p.enabled) return 'Switched off (providers.ffbox.enabled).';
+  if (p.tokenProblem) return `The connector cannot connect: ${p.tokenProblem}.`;
+  return p.refused ? `The connector is not connected; last refused ${p.refused.at}: ${p.refused.why}.` : 'The connector is not connected.';
 }
 
 /** Off and never connected: the three things it needs, each with whether it is done. */
@@ -380,7 +397,9 @@ function Intake({ list }: { list?: ProviderIntakeEvent[] }) {
             <span className="run-when mono" title={new Date(e.receivedAt).toLocaleString()}>
               {when(e.receivedAt)}
             </span>
-            <span className="small">{e.kind}</span>
+            <span className="small">
+              {gameName(e.game)} {e.kind}
+            </span>
             <span className="dim small mono">{e.desync?.group ? `group ${e.desync.group.slice(0, 8)}` : e.desync?.why ?? ''}</span>
           </div>
           <div className="pv-title mono">

@@ -204,7 +204,11 @@ Two from hangs (w906):
   grew to 244 s of real-PowerShell waits in a day, started about 400 s into Linux shard 1, and the shard outran the
   watchdog (run 46284224327); Windows' job ran past its 9 min the same way (01:03-01:51Z on 2026-11-29). Split such a
   file into files that run beside each other, a shared rig in a plain `.ts` beside them (`server/supervisorWinRig.ts`).
-  The Linux job fails on a file over 150 s (`scripts/test-file-times.ts --max-wall`). The watchdog's list counts a file
+  The Linux job fails on a file over 150 s and the Windows job on a listed one over 180 s (`scripts/test-file-times.ts
+  --max-wall`); past two thirds of that the same step prints a `::warning` with the file and its time (w11306), since one
+  file's time swings by half or more between Windows runners (99-182 s over 14 runs, `server/w11008RareClones.test.ts`).
+  In a test of the clean-up's git calls, count two processes per call: the fence (`server/safeGit.ts`) reads the
+  repository's config before each one, 1738 of that file's 3816 git processes. The watchdog's list counts a file
   whose process has ended apart from the ones still running: node reports a file's results only after the files before
   it, so a long file shows every file after it as "running" (that run listed 1214 tests; one file was running).
 - **A Windows job that ran to its timeout with no log at all lost its runner**, not to a slow test: the watchdog fails

@@ -24,13 +24,36 @@ import { READ_LOG_SESSION, READ_LOG_TASK } from '../../machine/readLogNames.ts';
 
 export type Run = (cmd: string, args: string[]) => Promise<{ code: number | null; stdout: string; stderr: string }>;
 
+let cachedSystemDirectory: string | null | undefined;
+
 /**
  * w7044 N4: the real System32 folder, the one Windows loaded kernel32.dll from (a KnownDLL, never searched for), so never
  * an environment variable: `HKCU\Environment` may set SystemRoot, windir or Path for the account's elevated processes too.
+ *
+ * w10281: cached once per process and read with `process.report.excludeNetwork = true` so `getReport()` never enumerates
+ * network handles or performs reverse DNS lookups synchronously on the event loop.
  */
-export function systemDirectory(objects: string[] = ((process.report?.getReport() as { sharedObjects?: string[] } | undefined)?.sharedObjects ?? [])): string | undefined {
-  const k = objects.find((x) => /^[A-Za-z]:\\[^"*?<>|]*\\kernel32\.dll$/i.test(x));
-  return k ? path.win32.dirname(k) : undefined;
+export function systemDirectory(objects?: string[]): string | undefined {
+  if (objects !== undefined) {
+    const k = objects.find((x) => /^[A-Za-z]:\\[^"*?<>|]*\\kernel32\.dll$/i.test(x));
+    return k ? path.win32.dirname(k) : undefined;
+  }
+  if (cachedSystemDirectory !== undefined) return cachedSystemDirectory ?? undefined;
+  const report = process.report as (NodeJS.ProcessReport & { excludeNetwork?: boolean }) | undefined;
+  let shared: string[] = [];
+  if (report?.getReport) {
+    const hasExclude = 'excludeNetwork' in report;
+    const prevExclude = report.excludeNetwork;
+    try {
+      if (hasExclude) report.excludeNetwork = true;
+      shared = ((report.getReport() as { sharedObjects?: string[] } | undefined)?.sharedObjects ?? []);
+    } finally {
+      if (hasExclude) report.excludeNetwork = prevExclude;
+    }
+  }
+  const found = systemDirectory(shared);
+  cachedSystemDirectory = found ?? null;
+  return found;
 }
 
 /**

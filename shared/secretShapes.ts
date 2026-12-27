@@ -65,9 +65,32 @@ const URL_PASSWORD = /(\b[a-z][a-z0-9+.-]*:\/\/)([^\s/:@"'\\]*):([^\s/@"'\\]+)@/
 /** A bare token as a URL's user (`https://<token>@github.com/…`): 24 or more token characters before the @. */
 const URL_TOKEN_USER = /(\b[a-z][a-z0-9+.-]*:\/\/)([A-Za-z0-9._~-]{24,})@/gi;
 
+/**
+ * Google credentials (w8916, security audit): what a Google sign-in in the vault (Antigravity, Gemini) is made of, and what
+ * a tool prints when it reads one. An OAuth access token (`ya29.`), a refresh token (`1//0…`), an OAuth client secret
+ * (`GOCSPX-`) and an API key (`AIza` and 35 characters). No look-behind, as for GitHub tokens (w1584).
+ */
+const GOOGLE_ACCESS_ANYWHERE = /ya29\.[A-Za-z0-9_-]{20,}/g;
+const GOOGLE_REFRESH_ANYWHERE = /1\/\/0[A-Za-z0-9_-]{40,}/g;
+const GOOGLE_CLIENT_SECRET_ANYWHERE = /GOCSPX-[A-Za-z0-9_-]{20,}/g;
+const GOOGLE_API_KEY_ANYWHERE = /AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/g;
+/**
+ * A private key block in base64 (`base64 < id_ed25519`, a key in a JSON or YAML field): base64 of `-----BEGIN ` is
+ * `LS0tLS1CRUdJTi`. Only a block whose first line names a PRIVATE KEY goes; a certificate or a public key stays.
+ */
+const BASE64_PEM_ANYWHERE = /LS0tLS1CRUdJTi[A-Za-z0-9+/]{30,}={0,2}/g;
+const base64PemKind = (m: string): string | undefined => {
+  try {
+    const head = atob(m.slice(0, 80));
+    return /^-----BEGIN ([A-Z0-9 ]*)PRIVATE KEY/.exec(head)?.[1];
+  } catch {
+    return undefined;
+  }
+};
+
 /** Whether `text` may hold a token this module redacts by shape (a cheap check before the regexes). */
 export const maybeTokenShape = (text: string) =>
-  /sk-ant-|ffpv1_|ffm_|ffsb_|tskey-|AGE-SECRET-KEY-|PRIVATE KEY-----|DISCORD|\.[A-Za-z0-9_-]{6}\.|gh[pousr]_|github_pat_|eyJ|AKIA|ASIA|xox|earer|EARER|:\/\//.test(text);
+  /sk-ant-|ffpv1_|ffm_|ffsb_|tskey-|AGE-SECRET-KEY-|PRIVATE KEY-----|DISCORD|\.[A-Za-z0-9_-]{6}\.|gh[pousr]_|github_pat_|eyJ|AKIA|ASIA|xox|earer|EARER|:\/\/|ya29\.|1\/\/0|GOCSPX-|AIza|LS0tLS1CRUdJTi/.test(text);
 
 /**
  * `text` with every token shape masked to its last four characters: `github_pat_[redacted …yVC9]`,
@@ -87,6 +110,14 @@ export function redactTokenShapes(text: string): string {
     .replace(AGE_KEY_ANYWHERE, () => 'AGE-SECRET-KEY-[redacted]')
     .replace(PRIVATE_KEY_BLOCK, (_m, kind: string) => `[redacted ${kind}private key]`)
     .replace(PRIVATE_KEY_HEAD, (_m, kind: string) => `[redacted ${kind}private key]`)
+    .replace(BASE64_PEM_ANYWHERE, (m) => {
+      const kind = base64PemKind(m);
+      return kind === undefined ? m : `[redacted base64 ${kind}private key]`;
+    })
+    .replace(GOOGLE_ACCESS_ANYWHERE, (m) => `ya29.[redacted …${lastFour(m)}]`)
+    .replace(GOOGLE_REFRESH_ANYWHERE, (m) => `1//[redacted …${lastFour(m)}]`)
+    .replace(GOOGLE_CLIENT_SECRET_ANYWHERE, (m) => `GOCSPX-[redacted …${lastFour(m)}]`)
+    .replace(GOOGLE_API_KEY_ANYWHERE, (m) => `AIza[redacted …${lastFour(m)}]`)
     .replace(JWT_ANYWHERE, (m) => `[redacted JWT …${lastFour(m)}]`)
     .replace(AWS_KEY_ANYWHERE, (m, prefix: string) => `${prefix}[redacted …${lastFour(m)}]`)
     .replace(SLACK_TOKEN_ANYWHERE, (m, prefix: string) => `${prefix}[redacted …${lastFour(m)}]`)

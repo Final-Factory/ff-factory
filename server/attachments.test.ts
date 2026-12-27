@@ -352,7 +352,7 @@ test('w4613: a packed game player from a machine has its own cap (3 GiB) and is 
   assert.throws(() => uploadForMachine(store, 'lothdesktop', { name: 'notes.tar.gz', size: big, sha256: h }, {}), (e: AttachmentError) => e.status === 413 && /attachments\.maxMB/.test(e.message));
   assert.throws(() => store.begin({ name, size: big }), (e: AttachmentError) => e.status === 413, 'a person cannot use the player cap');
   assert.throws(() => uploadForMachine(store, 'lothdesktop', { name, size: 4 * 1024 * 1024 * 1024, sha256: h }, {}), (e: AttachmentError) => e.status === 413 && /PLAYER_MAX_BYTES/.test(e.message));
-  assert.equal(attachmentKind(name).mediaType, 'application/gzip');
+  assert.equal(attachmentKind(name).kind, 'archive', 'its name alone does not make it a player (w10944)');
   const player = await upload(store, name, randomBytes(100));
   const log = await upload(store, 'b.log', randomBytes(100));
   clock.now += 3 * DAY;
@@ -429,4 +429,32 @@ test('w9241: linkAttachmentsInTree wraps bare att_ ids outside links and code wi
   const p = tree.children![0];
   assert.equal(p.children!.find((c) => c.tagName === 'code')!.children!.length, 1, 'inline code untouched');
   assert.equal(p.children!.find((c) => c.tagName === 'a')!.children!.length, 1, 'existing link untouched');
+});
+
+test('w11175: the timed runs whose results are stored, by the archive name, until retention deletes them', async (t) => {
+  const { store, clock } = setup(t);
+  const stored = async (name: string, source: string) => {
+    const u = store.begin({ name, size: 7, sha256: sha(Buffer.from('results')), source } as Parameters<typeof store.begin>[0]);
+    await store.append(u.uploadId, 0, Readable.from([Buffer.from('results')]));
+  };
+  await stored('timed-tr_71f0a0562c.tar.gz', 'timed run tr_71f0a0562c on lothdesktop');
+  await stored('timed-tr_2.tar.gz', 'timed run tr_2 on m3');
+  await upload(store, 'timed-tr_3.tar.gz', Buffer.from('a person sent it'));
+  await upload(store, 'my-timed-tr_other.tar.gz', Buffer.from('a file'));
+  assert.deepEqual(store.timedResults('lothdesktop'), ['tr_71f0a0562c']);
+  clock.now += 31 * DAY;
+  store.prune();
+  assert.deepEqual(store.timedResults('lothdesktop'), []);
+});
+
+test('w11545: a record from before the portal was split never goes by age, a later one does', async (t) => {
+  const { store, clock } = setup(t, { retentionDays: 30 });
+  const before = await upload(store, 'save.zip', randomBytes(1000));
+  store.keepBefore = clock.now;
+  clock.now += DAY;
+  const after = await upload(store, 'later.zip', randomBytes(1000));
+  clock.now += 90 * DAY;
+  assert.deepEqual(store.prune(), { records: 1, blobs: 1, partials: 0 });
+  assert.ok(store.get(before.id) && fs.existsSync(store.blobPath(before.sha256)));
+  assert.equal(store.get(after.id), undefined);
 });

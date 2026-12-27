@@ -48,7 +48,7 @@ async function until(what: string, cond: () => boolean, ms = 8000) {
   }
 }
 
-async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
+async function setup(t: { after: (fn: () => void | Promise<void>) => void }, extra: { people?: UserInfo[]; portalOnly?: boolean } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-remote-'));
   const cfg = {
     dataDir: dir,
@@ -63,11 +63,12 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
     orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: false },
     worker: { permissionMode: 'bypassPermissions', effort: 'low' },
     unity: {},
+    ...(extra.portalOnly ? { hub: { finalFactoryCell: true } } : {}),
   } as unknown as Config;
   const store = new Store(dir);
   const sessions = new SessionManager(cfg, store);
   const machines = new MachineManager(cfg, store, sessions);
-  const identity = new Identity(cfg, () => PEOPLE);
+  const identity = new Identity(cfg, () => extra.people ?? PEOPLE);
   const agents = new Agents(cfg, store, sessions, machines, identity);
   agents.boot();
   const attachments = new AttachmentStore(dir);
@@ -416,3 +417,36 @@ test('tailnetDeviceAddress: the device is looked up for a tailnet request, never
   assert.equal(tailnetDeviceAddress(req('127.0.0.1', { 'tailscale-funnel-request': '?1', 'x-forwarded-for': '100.90.1.2' })), undefined, 'Funnel');
   assert.equal(tailnetDeviceAddress(req('127.0.0.1', { 'x-forwarded-for': '198.51.100.4' })), undefined, 'public address');
 });
+
+// w11559: which of a person's two chats on the hub a remote client talks to and sets timers and wakes for.
+for (const portalOnly of [true, false]) {
+  test(`w11559: on a ${portalOnly ? 'portal-only' : 'legacy'} hub a remote client works with its person's ${portalOnly ? 'All projects' : 'project'} chat`, async (t) => {
+    const { connect, keys, agents, userEvents } = await setup(t, { portalOnly, people: PEOPLE.map((u) => (u.userId === 'ben' ? { ...u, portal: true } : u)) });
+    const o = agents.orchestrators;
+    const project = o.personalFor(BEN);
+    const portal = o.personalFor(BEN, true);
+    const [home, other] = portalOnly ? [portal, project] : [project, portal];
+    const ben = await connect(keys.ben);
+    const timer = { note: 'look', schedule: { every_minutes: 60 } };
+    for (const [name, args] of [
+      ['orchestrator_send', { text: 'words sent' }],
+      ['ask_orchestrator', { message: 'words asked' }],
+      ['set_timer', { title: 'a check', ...timer }],
+      ['wake_me', { minutes: 5, note: 'look again' }],
+    ] as const) {
+      const r = await ben.call(name, args);
+      assert.equal(r.isError, false, `${name}: ${r.text}`);
+    }
+    for (const said of ['words sent', 'words asked']) assert.ok(userEvents(home.info.id).some((e) => e.text.includes(said)), said);
+    assert.equal(userEvents(other.info.id).length, 0, 'the other chat hears nothing');
+    assert.deepEqual([home, other].map((h) => agents.timers.list(h.info.id).length), [1, 0]);
+    assert.deepEqual([home, other].map((h) => !!agents.waker.pending(h.info.id)), [true, false]);
+
+    // Without the portal grant: the one chat they have here, on either hub.
+    const loth = await connect(keys.loth);
+    const r = await loth.call('set_timer', { title: 'his check', ...timer });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(o.personalOf(LOTH.userId, true), undefined, 'no All projects chat is made');
+    assert.equal(agents.timers.list(o.personalOf(LOTH.userId)!.info.id).length, 1);
+  });
+}

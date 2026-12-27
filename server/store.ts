@@ -1,14 +1,20 @@
+import { filePieces, lineBlocks } from './filePieces.ts';
+import { slimForSpend } from './spend.ts';
 import { redactInPlace, redactValue } from './secrets.ts';
+import { runSliced, type Steps } from './slices.ts';
 import { declineStore, type DeclineStore } from './declines.ts';
-import { SnapshotFile, dataRecoveries, stringifyPrettyPieces, isObject, readJsonDurable, writeFileDurable, type Check } from './durable.ts';
+import { SnapshotFile, REFRESH_EVERY, STRINGIFY_SLICE_MS, dataRecoveries, prettyLeaf, isObject, readJsonDurable, writeFileDurable, type Check } from './durable.ts';
+import { fileWrites, withPending } from './writeLane.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import zlib from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
+import { numberAfter, seqInBlock, usedBelow, type NumberRule, type RequestNumbers } from './requestNumbers.ts';
+import type { PeerLedger } from './peerLedger.ts';
 import type { AppSettings, DelegationRequest, Machine, Sandbox, ServerEvent, SessionInfo, StandingAgent, TranscriptEvent, WorkItem } from '../shared/types.ts';
-import { LEGACY_FRANTIC } from '../shared/types.ts';
+import { LEGACY_FRANTIC, WORK_OPEN } from '../shared/types.ts';
 import { meterStates, type MeterStates } from './meterStates.ts';
 import { sealStore, type SealStore } from './transcriptSeal.ts';
 import { removedUpload } from './mediaRetention.ts';
@@ -74,13 +80,14 @@ export interface PrCreateResult {
   isError: boolean;
 }
 /** A compressed transcript's tail file keeps its last lines up to this size (w2026). */
-const TAIL_FILE_BYTES = 8 * 1024 * 1024;
+export const TAIL_FILE_BYTES = 8 * 1024 * 1024;
 
 /**
  * Beside a compressed transcript, its last lines (`<id>.jsonl.gz.tail`, w2026): a tail read of a compressed transcript (every daemon
  * connect asks each of its sessions' last seq; the blocker watch and the ledger sweep read the last lines of idle workers) unzipped
  * the whole file synchronously, seconds each for a big one on the portal VM. The first line names the size of the .gz it was made
- * from (a tail file of another one is ignored) and whether it holds the whole transcript.
+ * from (a tail file of another one is ignored) and whether it holds the whole transcript. `text` may leave out the start of a
+ * transcript longer than TAIL_FILE_BYTES, as long as it is longer than that itself.
  */
 export function writeTailFile(gzPath: string, text: string | Buffer) {
   try {
@@ -132,9 +139,6 @@ function readTailFile(gzPath: string, lines: number): { text: string; whole: boo
 }
 
 const RESULT_MARK = '"kind":"result"';
-/** A background parse gives the loop a turn after this many bytes (about 20 ms of JSON.parse on the portal VM, a guess). */
-const PARSE_SLICE_BYTES = 2 * 1024 * 1024;
-const gunzipAsync = (b: Buffer, o: zlib.ZlibOptions) => new Promise<Buffer>((ok, no) => zlib.gunzip(b, o, (e, r) => (e ? no(e) : ok(r))));
 /** A turn of the event loop: timers, sockets and /api/health run before the caller goes on. */
 export const yieldLoop = () => new Promise<void>((r) => setImmediate(r));
 
@@ -160,6 +164,97 @@ export function lineTime(line: string): number | undefined {
   return Number.isNaN(t) ? undefined : t;
 }
 
+/**
+ * The last LAST_LINES lines of a transcript, read backwards in growing pieces off the main thread; undefined when there is no such
+ * file. `gz`: `file` is that compressed transcript's tail file (readTailFile): undefined too when it is not that one's.
+ */
+async function endOfFile(file: string, gz?: string): Promise<string | undefined> {
+  let h: fs.promises.FileHandle;
+  try {
+    h = await fs.promises.open(file, 'r');
+  } catch (e) {
+    if (gz || (e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw e;
+  }
+  const read = async (from: number, to: number) => {
+    const buf = Buffer.alloc(to - from);
+    let got = 0;
+    while (got < buf.length) {
+      const { bytesRead } = await h.read(buf, got, buf.length - got, from + got);
+      if (!bytesRead) break;
+      got += bytesRead;
+    }
+    return buf.subarray(0, got);
+  };
+  try {
+    const { size } = await h.stat();
+    let start = 0;
+    let whole = true;
+    if (gz) {
+      const first = await read(0, Math.min(size, 4096));
+      const nl = first.indexOf(0x0a);
+      if (nl < 0) return undefined;
+      const head = JSON.parse(first.toString('utf8', 0, nl)) as { of?: number; whole?: boolean };
+      if (head.of !== (await fs.promises.stat(gz)).size) return undefined;
+      start = nl + 1;
+      whole = !!head.whole;
+    }
+    for (let chunk = TAIL_CHUNK; ; chunk *= 2) {
+      const from = Math.max(start, size - chunk);
+      const buf = await read(from, size);
+      if (from === start) return whole || completeLines(Buffer.concat([Buffer.from('\n'), buf])) >= LAST_LINES ? buf.toString('utf8') : undefined;
+      if (completeLines(buf) >= LAST_LINES) return buf.toString('utf8', buf.indexOf(0x0a) + 1);
+    }
+  } catch (e) {
+    if (gz) return undefined; // a damaged tail file: the transcript is unzipped
+    throw e;
+  } finally {
+    await h.close();
+  }
+}
+
+const HUMAN_MARK = '"from":"human"';
+/** The longest piece humanLinesBack reads at once. */
+const BACK_CHUNK = 8 * 1024 * 1024;
+
+/**
+ * The lines of a transcript that carry HUMAN_MARK, newest first, back to the first piece that starts before `since`. `read` gives
+ * the bytes from..to of its `size`. Only those lines are made into strings: the tool output that fills the file is passed as bytes.
+ */
+function* humanLinesBack(read: (from: number, to: number) => Buffer, size: number, since: number): Generator<string> {
+  let end = size;
+  let rest: Buffer[] = []; // the end of a line whose start is not read yet, in file order
+  for (let chunk = TAIL_CHUNK; end > 0; chunk = Math.min(chunk * 2, BACK_CHUNK)) {
+    const from = Math.max(0, end - chunk);
+    const piece = read(from, end);
+    end = from;
+    const nl = from > 0 ? piece.indexOf(0x0a) : -1;
+    if (from > 0 && nl < 0) {
+      rest.unshift(piece);
+      continue;
+    }
+    const buf = Buffer.concat([piece.subarray(nl + 1), ...rest]);
+    rest = [piece.subarray(0, nl + 1)];
+    for (let to = buf.length; to > 0; ) {
+      const hit = buf.lastIndexOf(HUMAN_MARK, to - 1);
+      if (hit < 0) break;
+      const start = buf.lastIndexOf(0x0a, hit) + 1;
+      const stop = buf.indexOf(0x0a, hit);
+      yield buf.toString('utf8', start, stop < 0 ? buf.length : stop);
+      to = start;
+    }
+    const oldest = firstLineTime(buf);
+    if (oldest !== undefined && oldest < since) return;
+  }
+}
+
+/** The time of the first line in `buf`, read from that line's end alone. */
+function firstLineTime(buf: Buffer): number | undefined {
+  const nl = buf.indexOf(0x0a);
+  const end = nl < 0 ? buf.length : nl;
+  return lineTime(buf.toString('utf8', Math.max(0, end - 200), end));
+}
+
 /** Non-empty lines in `buf` after its first newline: the lines a tail read holds whole. */
 function completeLines(buf: Buffer): number {
   let n = 0;
@@ -173,6 +268,87 @@ function completeLines(buf: Buffer): number {
   return n;
 }
 
+const WORK_OPEN_SET = new Set<string>(WORK_OPEN);
+const WORK_CLOSED_CACHEABLE = new Set<string>(['done', 'cancelled', 'merged']);
+
+/**
+ * w10825: a Map subclass that keeps Store's secondary indexes and serialization caches in sync even when tests or callers
+ * call `.set`/`.delete`/`.clear` directly instead of `putWork`/`putSession`.
+ */
+class IndexedMap<K, V> extends Map<K, V> {
+  private readonly onSet: (k: K, v: V, prev: V | undefined) => void;
+  private readonly onDelete: (k: K, prev: V) => void;
+  private readonly onClear: () => void;
+  constructor(onSet: (k: K, v: V, prev: V | undefined) => void, onDelete: (k: K, prev: V) => void, onClear: () => void) {
+    super();
+    this.onSet = onSet;
+    this.onDelete = onDelete;
+    this.onClear = onClear;
+  }
+  override set(k: K, v: V): this {
+    const prev = this.get(k);
+    super.set(k, v);
+    this.onSet(k, v, prev);
+    return this;
+  }
+  override delete(k: K): boolean {
+    const prev = this.get(k);
+    const ok = super.delete(k);
+    if (ok && prev !== undefined) this.onDelete(k, prev);
+    return ok;
+  }
+  override clear(): void {
+    super.clear();
+    this.onClear();
+  }
+}
+
+/**
+ * w10825: whether a stopped worker session is permanently dormant for placement (cannot occupy a sandbox, is not mid-turn,
+ * has already released its sandbox, has no pending permissions/check-in/hold/releaseDue/queuedSend, and is past startup).
+ * Live sessions or sessions with queued messages are unioned in by callers.
+ */
+export function isDormantSession(s: SessionInfo): boolean {
+  return (
+    s.kind === 'worker' &&
+    (s.status === 'stopped' || s.status === 'error') &&
+    !!s.placeReleased &&
+    !s.pendingPermissions?.length &&
+    !s.queuedSend &&
+    !s.wakeAt &&
+    !s.heldSince &&
+    !s.releaseDue &&
+    (s.turns > 0 || !!s.sdkSessionId)
+  );
+}
+
+/**
+ * w11384: whether a stopped worker session holds no placement state on its own (not mid-turn/idle/error, no pending
+ * permissions, no queuedSend/wakeAt/wakeNote/queuedOn, no heldSince/releaseDue/preempted, and past its first turn).
+ * Unlike isDormantSession, this includes normal finished workers that never had placeReleased set (~10k+ in production);
+ * callers union in liveSessionIds, queuedSessionIds, and openWork.sessionIds when needed.
+ */
+export function isPlaceIdleSession(s: SessionInfo): boolean {
+  return (
+    s.kind === 'worker' &&
+    s.status === 'stopped' &&
+    !s.pendingPermissions?.length &&
+    !s.queuedSend &&
+    !s.queuedOn &&
+    !s.wakeAt &&
+    !s.wakeNote &&
+    !s.heldSince &&
+    !s.releaseDue &&
+    !s.preempted &&
+    (s.turns > 0 || !!s.sdkSessionId)
+  );
+}
+
+const BUF_OPEN_ARR_ITEM = Buffer.from('[\n    ', 'utf8');
+const BUF_NEXT_ARR_ITEM = Buffer.from(',\n    ', 'utf8');
+const BUF_CLOSE_ARR = Buffer.from('\n  ]', 'utf8');
+const BUF_EMPTY_ARR = Buffer.from('[]', 'utf8');
+
 /**
  * The durable record: sandboxes and session metadata in one JSON file (rewritten whole), transcripts as one
  * append-only JSONL per session. No database, so no native modules to build on the Windows host. The JSON files are
@@ -182,7 +358,21 @@ function completeLines(buf: Buffer): number {
 export class Store {
   /** Sandboxes the portal held itself before w510 (Persisted.sandboxes): kept as they were, never used. */
   readonly leftoverSandboxes: Sandbox[] = [];
-  readonly sessions = new Map<string, SessionInfo>();
+  /** w10825: non-dormant sessions (all orchestrators/standing/ops plus workers that may occupy/resume/hold a sandbox). */
+  readonly activeSessions = new Map<string, SessionInfo>();
+  /** w11384: sessions currently mid-turn (running, starting, waiting_permission) for O(live) countLive and placesWork. */
+  readonly midTurnSessions = new Map<string, SessionInfo>();
+  /** w11384: sessions whose status is neither stopped nor error, for O(live) account live counts. */
+  readonly nonStoppedSessions = new Map<string, SessionInfo>();
+  /** w11384: sessions that are not isPlaceIdleSession (excludes normal finished stopped workers without placeReleased). */
+  readonly placeHoldSessions = new Map<string, SessionInfo>();
+  /** w10825: sessions with openAsks (for BlockerWatch.personWakes without scanning all historical sessions). */
+  readonly openAskSessions = new Map<string, SessionInfo>();
+  /** w11384: sessions with movedAway or followUpOn (for benchPrioritiesNow without scanning ~15k dormant sessions). */
+  readonly benchMarkSessions = new Map<string, SessionInfo>();
+  /** w10825: cached UTF-8 pretty JSON per stopped/error session for state.json background writes. */
+  private readonly sessionBufCache = new Map<string, Buffer>();
+  readonly sessions: Map<string, SessionInfo>;
   readonly standing = new Map<string, StandingAgent>();
   readonly delegations = new Map<string, DelegationRequest>();
   readonly machines = new Map<string, Machine>();
@@ -191,12 +381,34 @@ export class Store {
    * personal orchestrator's replies (server/reviewMedia.ts inlineReviewMedia). The model's own conversation is unchanged.
    */
   assistantText?: (sessionId: string, text: string) => string;
+  /** w10825: open and stalled (non-closed) work items, kept in sync with `work` so placement/blockerWatch avoid scanning closed history. */
+  readonly openWork = new Map<string, WorkItem>();
+  /** w11384: work items carrying one or more ciHolds, kept in sync with `work` so allCiHolds avoids scanning ~11k work items. */
+  readonly ciHoldWork = new Map<string, WorkItem>();
+  /** w10825: per-item revision counter bumped on every work.set, for page-connect hash caching. */
+  readonly workItemRevs = new Map<string, number>();
+  /** w10825: target workId -> Set of workIds merged into it, for O(1) Orchestrators.devLinksOf. */
+  private readonly mergedByTarget = new Map<string, Set<string>>();
+  /** w10825: cached UTF-8 pretty JSON per closed work item for work.json background writes. */
+  private readonly workBufCache = new Map<string, Buffer>();
+  private workSaves = 0;
+  private stateSaves = 0;
   /** The work ledger (docs/orchestrators.md), kept in its own file, data/work.json. */
-  readonly work = new Map<string, WorkItem>();
+  readonly work: Map<string, WorkItem>;
+  /** w11534: the other half of a split ledger (the hub's and the Final Factory cell's, H4); look requests up with findWork. */
+  peer?: PeerLedger;
+  /** w11545: whether a worker also had requests that went to the other portal at the split (server/splitWorkers.ts); unset: never split. */
+  split?: (s: { id: string; createdAt?: string }) => boolean;
   /** Counts putWork and dropWork: an index of the requests built at one count holds until the next (w6336). */
   workRev = 0;
   /** The number of the last work item ("w12" is 12). */
   workSeq = 0;
+  /** w11590: which numbers this portal hands out (server/requestNumbers.ts); unset: every number. */
+  numberRule?: NumberRule;
+  /** w11590: for an id this portal does not hand out, whose it is, as a sentence. */
+  whose?: (id: string) => string | undefined;
+  /** w11590: for a request in this ledger, a warning that the other portal may have used its number too. */
+  usedTwice?: (id: string) => string | undefined;
   /** The dispatcher's session id (the key keeps its old name: it was the one shared orchestrator). */
   orchestratorId?: string;
   settings: AppSettings = { heartbeatMinutes: null };
@@ -218,10 +430,88 @@ export class Store {
   transcriptRewrites = 0;
   /** lastSeqAsync's unzips, one after another (w2026). */
   private unzipQueue: Promise<unknown> = Promise.resolve();
-  /** Transcripts whose last line this process has checked is complete (see appendLine). */
-  private readonly tailChecked = new Set<string>();
 
-  constructor(dataDir: string) {
+  /**
+   * w11560: whether every request here is the portal's (isPortalOnlyHub): each is marked so as it is saved or loaded, whatever
+   * filed it. Elsewhere an unmarked request is the project's.
+   */
+  private readonly portalOnly: boolean;
+
+  constructor(dataDir: string, opts: { portalOnly?: boolean } = {}) {
+    this.portalOnly = !!opts.portalOnly;
+    this.sessions = new IndexedMap<string, SessionInfo>(
+      (id, s) => {
+        this.sessionBufCache.delete(id);
+        if (isDormantSession(s)) this.activeSessions.delete(id);
+        else this.activeSessions.set(id, s);
+        if (s.status === 'running' || s.status === 'starting' || s.status === 'waiting_permission') this.midTurnSessions.set(id, s);
+        else this.midTurnSessions.delete(id);
+        if (s.status !== 'stopped' && s.status !== 'error') this.nonStoppedSessions.set(id, s);
+        else this.nonStoppedSessions.delete(id);
+        if (isPlaceIdleSession(s)) this.placeHoldSessions.delete(id);
+        else this.placeHoldSessions.set(id, s);
+        if (s.openAsks?.length) this.openAskSessions.set(id, s);
+        else this.openAskSessions.delete(id);
+        if (s.movedAway || s.followUpOn) this.benchMarkSessions.set(id, s);
+        else this.benchMarkSessions.delete(id);
+      },
+      (id) => {
+        this.sessionBufCache.delete(id);
+        this.activeSessions.delete(id);
+        this.midTurnSessions.delete(id);
+        this.nonStoppedSessions.delete(id);
+        this.placeHoldSessions.delete(id);
+        this.openAskSessions.delete(id);
+        this.benchMarkSessions.delete(id);
+      },
+      () => {
+        this.sessionBufCache.clear();
+        this.activeSessions.clear();
+        this.midTurnSessions.clear();
+        this.nonStoppedSessions.clear();
+        this.placeHoldSessions.clear();
+        this.openAskSessions.clear();
+        this.benchMarkSessions.clear();
+      },
+    );
+    this.work = new IndexedMap<string, WorkItem>(
+      (id, w, prev) => {
+        this.workBufCache.delete(id);
+        this.workItemRevs.set(id, (this.workItemRevs.get(id) ?? 0) + 1);
+        if (WORK_OPEN_SET.has(w.status) || w.status === 'stalled') this.openWork.set(id, w);
+        else this.openWork.delete(id);
+        if (w.ciHolds?.length) this.ciHoldWork.set(id, w);
+        else this.ciHoldWork.delete(id);
+        if (prev?.mergedInto && prev.mergedInto !== w.mergedInto) {
+          const oldSet = this.mergedByTarget.get(prev.mergedInto);
+          oldSet?.delete(id);
+          if (oldSet?.size === 0) this.mergedByTarget.delete(prev.mergedInto);
+        }
+        if (w.mergedInto && w.mergedInto !== id) {
+          let set = this.mergedByTarget.get(w.mergedInto);
+          if (!set) this.mergedByTarget.set(w.mergedInto, (set = new Set()));
+          set.add(id);
+        }
+      },
+      (id, prev) => {
+        this.workBufCache.delete(id);
+        this.workItemRevs.delete(id);
+        this.openWork.delete(id);
+        this.ciHoldWork.delete(id);
+        if (prev.mergedInto) {
+          const oldSet = this.mergedByTarget.get(prev.mergedInto);
+          oldSet?.delete(id);
+          if (oldSet?.size === 0) this.mergedByTarget.delete(prev.mergedInto);
+        }
+      },
+      () => {
+        this.workBufCache.clear();
+        this.workItemRevs.clear();
+        this.openWork.clear();
+        this.ciHoldWork.clear();
+        this.mergedByTarget.clear();
+      },
+    );
     const file = path.join(dataDir, 'state.json');
     const workFile = path.join(dataDir, 'work.json');
     this.transcriptDir = path.join(dataDir, 'transcripts');
@@ -231,10 +521,10 @@ export class Store {
     this.declines = declineStore(path.join(dataDir, 'declines.json'));
     fs.mkdirSync(this.transcriptDir, { recursive: true });
     // w6381: the background writes serialize in slices (stringifyPrettyPieces, the same text in pieces): one go held the portal 0.5-1.7 s.
-    // The lists are taken at the start; each record is written whole as it is when its turn comes. flushSync stays one go.
+    // w10825: reuse cached UTF-8 Buffers for unchanged closed work items & stopped sessions (byte-for-byte identical JSON).
     const workSnapshot = () => ({ seq: this.workSeq, items: [...this.work.values()] });
-    this.stateFile = new SnapshotFile(file, () => JSON.stringify(this.persisted(), null, 2), { ...STATE_SAVE, label: 'state' }, () => stringifyPrettyPieces(this.persisted()));
-    this.workFile = new SnapshotFile(workFile, () => JSON.stringify(workSnapshot(), null, 2), { ...WORK_SAVE, label: 'work ledger' }, () => stringifyPrettyPieces(workSnapshot()));
+    this.stateFile = new SnapshotFile(file, () => JSON.stringify(this.persisted(), null, 2), { ...STATE_SAVE, label: 'state' }, () => this.statePieces());
+    this.workFile = new SnapshotFile(workFile, () => JSON.stringify(workSnapshot(), null, 2), { ...WORK_SAVE, label: 'work ledger' }, () => this.workPieces());
     const p = readJsonDurable<Persisted>(file, { check: checkState });
     if (p) {
       this.leftoverSandboxes.push(...p.sandboxes);
@@ -277,6 +567,7 @@ export class Store {
           item.constraints = pairText(item.pair);
           item.log = [...(item.log ?? []), `${new Date().toISOString().slice(11, 16)} FF Factory: no longer avoids ${transient.join(' or ')}: a person's game, a pause or an offline spell keeps a computer out only while it lasts (w4468)`].slice(-40);
         }
+        if (this.portalOnly) item.ledger = 'portal';
         this.work.set(item.id, item);
       }
       // An older version restored after a crash may not know the last few numbers handed out: skip past them.
@@ -284,6 +575,8 @@ export class Store {
       this.workSeq = (w.seq ?? 0) + (restored ? 100 : 0);
     }
     this.backfillResultTimes();
+    const stale = this.declines.withdrawReopened(this.work);
+    if (stale) console.log(`declines: ${stale} withdrawn: the request each cancel closed was reopened since (w10341)`);
   }
 
   /**
@@ -302,6 +595,7 @@ export class Store {
         const t = this.readTranscript(id, 2000).findLast((e) => e.kind === 'result')?.t;
         if (!t) continue;
         s.lastResultAt = t;
+        this.sessionBufCache.delete(id);
         n++;
       } catch (e) {
         console.warn(`store: no result time for ${id}: ${(e as Error).message}`);
@@ -346,9 +640,40 @@ export class Store {
   }
 
   /** Save a work item (data/work.json, its own file: state.json is rewritten on every session update). */
+  /** The id the next request gets, not taken yet. */
+  nextWorkId(): string {
+    return `w${numberAfter(this.workSeq, this.numberRule)}`;
+  }
+
+  /** The id of a new request: the only way to a new number. */
+  takeWorkId(): string {
+    this.workSeq = numberAfter(this.workSeq, this.numberRule);
+    return `w${this.workSeq}`;
+  }
+
+  private usedBefore = 0;
+  /** w11590: this portal is a project's, and `own` are its numbers. Returns the highest number it used below them. */
+  useNumbers(own: RequestNumbers): number {
+    // from - 1 is where the migration starts the counter: no number used
+    if (this.workSeq < own.from - 1) this.usedBefore = Math.max(this.usedBefore, this.workSeq);
+    this.numberRule = { own };
+    this.workSeq = seqInBlock(this.workSeq, own, this.work.keys());
+    return Math.max(this.usedBefore, usedBelow(own, this.work.keys()));
+  }
+
   putWork(w: WorkItem) {
+    if (this.portalOnly) w.ledger = 'portal';
     // w3706: every close, whatever made it, writes the request's final outcome before it is saved (server/findings.ts).
     settleOutcome(w);
+    // w11163: an owner's load-test yes ends with its request, so a reopen needs a new one.
+    if (w.loadTestYes && !WORK_OPEN.includes(w.status) && w.status !== 'stalled') {
+      delete w.loadTestYes;
+      w.loadTestYesEndedAt = new Date().toISOString();
+    }
+    if (w.heavyWorkYes && !WORK_OPEN.includes(w.status) && w.status !== 'stalled') {
+      delete w.heavyWorkYes;
+      w.heavyWorkYesEndedAt = new Date().toISOString();
+    }
     // w6863: a request saved as `new` carries its undecided mark from then (its updatedAt, as the blocker watch would set
     // it), so the watch's next tick (Orchestrators.undecidedBound) has nothing to write. Set by that tick, the mark changed
     // requests nobody touched up to 60 s after they were filed, unseen by any page offline over the tick, which then had
@@ -423,8 +748,10 @@ export class Store {
     // w2026: read in pieces and stop at `atMost` (the spend store only asks "more than one?"): a coordinator's gigabyte transcript
     // read whole and split held the event loop for seconds at a time.
     const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
     let fd: number;
     try {
+      if (p?.whole !== undefined) throw Object.assign(new Error('its newer content is on its way'), { code: 'ENOENT' });
       fd = fs.openSync(f, 'r');
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
@@ -436,8 +763,20 @@ export class Store {
     let n = 0;
     let keep = 0;
     try {
+      // w11167: up to where the file ends now, and the lines on their way that it does not have there yet.
+      let left = fs.fstatSync(fd).size;
+      if (p) {
+        const end = Buffer.alloc(Math.min(left, Buffer.byteLength(p.landing) + 1));
+        const got = fs.readSync(fd, end, 0, end.length, left - end.length);
+        const tail = end.toString('utf8', 0, got);
+        n = Math.max(0, withPending(tail, p)!.split(RESULT_MARK).length - tail.split(RESULT_MARK).length);
+        if (n >= atMost) return atMost;
+      }
+      let at = 0;
       for (;;) {
-        const got = fs.readSync(fd, buf, keep, buf.length - keep, null);
+        const got = fs.readSync(fd, buf, keep, Math.min(left, buf.length - keep), at);
+        at += got;
+        left -= got;
         if (got <= 0) break;
         const end = keep + got;
         for (let i = buf.indexOf(mark); i >= 0 && i + mark.length <= end; i = buf.indexOf(mark, i + mark.length)) if (++n >= atMost) return n;
@@ -453,45 +792,45 @@ export class Store {
   }
 
   /**
-   * The whole transcript for a background job (w2026), without holding the event loop: read and unzipped off the main thread and
-   * parsed a few thousand lines at a time with a turn of the loop between. Undefined when it has none, or when it is larger than
-   * `maxBytes` (on disk, or unzipped), which a background job then leaves alone: a 1.3 GB coordinator transcript read whole held
-   * the loop for tens of seconds on every boot.
+   * A transcript's events for the spend record's background jobs, each cut to what its rules read (spend.ts slimForSpend), so the
+   * list of a 128 MB one is a few MB (w11540: whole, it took over 1 GB). Read, unzipped and parsed about 1 MB at a time with a turn
+   * of the loop between (w2026). Undefined when it has none, or when it is larger than `maxBytes` (on disk, or unzipped), which a
+   * background job then leaves alone: a 1.3 GB coordinator transcript read whole held the loop for tens of seconds on every boot.
    */
-  async readTranscriptAsync(sessionId: string, maxBytes: number): Promise<TranscriptEvent[] | undefined> {
+  async readSpendEvents(sessionId: string, maxBytes: number): Promise<TranscriptEvent[] | undefined> {
     const f = this.transcriptPath(sessionId);
-    let buf: Buffer;
+    await fileWrites.landed(f);
+    let gz = false;
+    let end: number;
     try {
-      if ((await fs.promises.stat(f)).size > maxBytes) return undefined;
-      buf = await fs.promises.readFile(f);
+      end = (await fs.promises.stat(f)).size;
+      if (end > maxBytes) return undefined;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-      try {
-        if ((await fs.promises.stat(`${f}.gz`)).size > maxBytes / 4) return undefined;
-        buf = await gunzipAsync(await fs.promises.readFile(`${f}.gz`), { maxOutputLength: maxBytes });
-      } catch {
-        return undefined;
-      }
+      gz = true;
+      const st = await fs.promises.stat(`${f}.gz`).catch(() => undefined);
+      if (!st || st.size > maxBytes / 4) return undefined;
+      end = st.size;
     }
     const out: TranscriptEvent[] = [];
-    let at = 0;
-    let since = 0;
-    while (at < buf.length) {
-      let nl = buf.indexOf(10, at);
-      if (nl < 0) nl = buf.length;
-      if (nl > at) {
-        try {
-          out.push(JSON.parse(buf.toString('utf8', at, nl).replace(/^\0+/, '')));
-        } catch {
-          // a torn line after a crash; skip it
+    let bytes = 0;
+    try {
+      for await (const block of lineBlocks(filePieces(gz ? `${f}.gz` : f, { gz, end }))) {
+        bytes += block.length;
+        if (bytes > maxBytes) return undefined;
+        for (const line of block.toString('utf8').split('\n')) {
+          if (!line) continue;
+          try {
+            out.push(slimForSpend(JSON.parse(line.replace(/^\0+/, '')) as TranscriptEvent));
+          } catch {
+            // a torn line after a crash; skip it
+          }
         }
-        since += nl - at;
-      }
-      at = nl + 1;
-      if (since >= PARSE_SLICE_BYTES) {
-        since = 0;
         await yieldLoop();
       }
+    } catch (e) {
+      if (gz) return undefined; // a damaged compressed file
+      throw e;
     }
     return out;
   }
@@ -551,10 +890,31 @@ export class Store {
     return this.lastSeq(sessionId);
   }
 
-  /** lastSeq, a compressed transcript without its tail file unzipped off the main thread, and its tail file written for next time (w2026). */
+  /** lastSeq when it is remembered: no file call. */
+  lastSeqKnown(sessionId: string): number | undefined {
+    return this.seqs.get(sessionId);
+  }
+
+  /**
+   * lastSeq, every file read off the main thread (w11167: a daemon's connect to a portal on a slow disk), a compressed transcript
+   * without its tail file unzipped there too, and its tail file written for next time (w2026).
+   */
   async lastSeqAsync(sessionId: string): Promise<number> {
-    const now = this.lastSeqNow(sessionId);
-    if (now !== undefined) return now;
+    const known = this.seqs.get(sessionId);
+    if (known !== undefined) return known;
+    const f = this.transcriptPath(sessionId);
+    const gone = async (p: string) => ((await fs.promises.access(p).catch((e: NodeJS.ErrnoException) => e)) as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+    let text = await endOfFile(f);
+    if (text === undefined) {
+      text = await endOfFile(`${f}.gz.tail`, `${f}.gz`);
+      // no compressed one either: none at all, or it was unzipped in between
+      if (text === undefined && (await gone(`${f}.gz`))) text = (await endOfFile(f)) ?? '';
+    }
+    if (text !== undefined) {
+      // appended to meanwhile (a new seq given): that one stands
+      if (!this.seqs.has(sessionId)) this.seqs.set(sessionId, parseLines(text, LAST_LINES).at(-1)?.seq ?? 0);
+      return this.seqs.get(sessionId)!;
+    }
     // One at a time across every daemon's connect: after a start each machine's connect asks at once (w2026).
     const run = this.unzipQueue.then(() => this.unzipLastSeq(sessionId));
     this.unzipQueue = run.catch(() => undefined);
@@ -563,7 +923,7 @@ export class Store {
 
   /** Unzips with a stream, keeping only the end in memory (a transcript can unzip to gigabytes), and writes its tail file. */
   private async unzipLastSeq(sessionId: string): Promise<number> {
-    const now = this.lastSeqNow(sessionId);
+    const now = this.seqs.get(sessionId);
     if (now !== undefined) return now;
     const gz = `${this.transcriptPath(sessionId)}.gz`;
     let last = 0;
@@ -612,14 +972,23 @@ export class Store {
   }
 
   /** Rewrite one already-persisted event (used to record a permission decision). */
-  amend(sessionId: string, seq: number, patch: Partial<TranscriptEvent>) {
-    this.unzip(sessionId);
-    const all = this.readTranscript(sessionId);
+  amend(sessionId: string, seq: number, patch: Partial<TranscriptEvent>, again = false) {
+    const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    const disk = p?.whole === undefined ? this.textOnDisk(f) : undefined;
+    const all = parseLines(withPending(disk, p) ?? '');
+    // w11167: this writes the file whole, so what was read must be all of it. Only lines on their way, and not the session's first:
+    // what is on disk could not be read just now.
+    if (p && p.whole === undefined && disk === undefined && all.length && all[0].seq !== 1) {
+      if (again) console.error(`store: a change in ${sessionId} was not saved: its transcript could not be read`);
+      else void fileWrites.landed(f).then(() => this.amend(sessionId, seq, patch, true));
+      return;
+    }
     const i = all.findIndex((e) => e.seq === seq);
     if (i < 0) return;
     all[i] = redactValue({ ...all[i], ...patch } as TranscriptEvent);
     this.transcriptRewrites++;
-    writeFileDurable(this.transcriptPath(sessionId), all.map((e) => JSON.stringify(e)).join('\n') + '\n', { generations: 0 });
+    fileWrites.rewrite(f, all.map((e) => JSON.stringify(e)).join('\n') + '\n').catch((e: Error) => console.error(`store: a change in ${sessionId} was not saved: ${e.message}`));
     emit({ type: 'transcript', sessionId, event: all[i] });
   }
 
@@ -637,10 +1006,9 @@ export class Store {
    */
   async *scanTranscript(sessionId: string, keep: (line: string) => boolean): AsyncGenerator<TranscriptEvent> {
     const f = this.transcriptPath(sessionId);
+    await fileWrites.landed(f);
     const gz = !fs.existsSync(f);
     if (gz && !fs.existsSync(`${f}.gz`)) return;
-    const raw = fs.createReadStream(gz ? `${f}.gz` : f, { highWaterMark: 4 * 1024 * 1024 });
-    const stream = gz ? raw.pipe(zlib.createGunzip()) : raw;
     const lineOf = (buf: Buffer, from: number, to: number) => {
       const line = buf.toString('utf8', from, to).replace(/^\0+/, '');
       if (!line || !keep(line)) return undefined;
@@ -650,24 +1018,13 @@ export class Store {
         return undefined; // a torn line after a crash
       }
     };
-    let rest = Buffer.alloc(0);
-    try {
-      for await (const chunk of stream as AsyncIterable<Buffer>) {
-        const buf = rest.length ? Buffer.concat([rest, chunk]) : chunk;
-        let at = 0;
-        for (let nl = buf.indexOf(10, at); nl >= 0; nl = buf.indexOf(10, at)) {
-          const e = lineOf(buf, at, nl);
-          if (e) yield e;
-          at = nl + 1;
-        }
-        rest = Buffer.from(buf.subarray(at));
+    for await (const buf of lineBlocks(filePieces(gz ? `${f}.gz` : f, { gz }))) {
+      for (let at = 0; at < buf.length; ) {
+        const nl = buf.indexOf(10, at);
+        const e = lineOf(buf, at, nl < 0 ? buf.length : nl);
+        if (e) yield e;
+        at = nl < 0 ? buf.length : nl + 1;
       }
-    } finally {
-      raw.destroy();
-    }
-    if (rest.length) {
-      const e = lineOf(rest, 0, rest.length);
-      if (e) yield e;
     }
   }
 
@@ -680,6 +1037,7 @@ export class Store {
    */
   async prCreateResults(sessionId: string): Promise<PrCreateResult[]> {
     const f = this.transcriptPath(sessionId);
+    await fileWrites.landed(f);
     let file = f;
     let st: fs.Stats;
     try {
@@ -741,6 +1099,11 @@ export class Store {
   /** The transcript's text, from its file or, once the data guard compressed it (server/dataGuard.ts), its .gz; undefined: none. */
   transcriptText(sessionId: string): string | undefined {
     const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    return p?.whole !== undefined ? withPending(undefined, p) : withPending(this.textOnDisk(f), p);
+  }
+
+  private textOnDisk(f: string): string | undefined {
     try {
       return fs.readFileSync(f, 'utf8');
     } catch (e) {
@@ -748,6 +1111,12 @@ export class Store {
     }
     try {
       return zlib.gunzipSync(fs.readFileSync(`${f}.gz`)).toString('utf8');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
+    }
+    try {
+      // w11167: the write thread may just have put the plain file back and removed the .gz, between the two looks above.
+      return fs.readFileSync(f, 'utf8');
     } catch {
       return undefined;
     }
@@ -767,6 +1136,17 @@ export class Store {
   /** tailText, and whether the text is the whole transcript. */
   private tail(sessionId: string, lines: number): { text: string; whole: boolean } | undefined {
     const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    if (!p) return this.tailOnDisk(f, lines);
+    if (p.whole !== undefined) {
+      const text = withPending(undefined, p);
+      return text === undefined ? undefined : { text, whole: true };
+    }
+    const t = this.tailOnDisk(f, lines);
+    return { text: withPending(t?.text, p)!, whole: t?.whole ?? true };
+  }
+
+  private tailOnDisk(f: string, lines: number): { text: string; whole: boolean } | undefined {
     let fd: number;
     try {
       fd = fs.openSync(f, 'r');
@@ -775,7 +1155,7 @@ export class Store {
       // compressed (idle a day, dataGuard.ts): its last lines from the tail file beside it, else the whole file once, and the tail file written for next time (w2026)
       const side = readTailFile(`${f}.gz`, lines);
       if (side) return side;
-      const text = this.transcriptText(sessionId);
+      const text = this.textOnDisk(f);
       if (text !== undefined) writeTailFile(`${f}.gz`, text);
       return text === undefined ? undefined : { text, whole: true };
     }
@@ -808,75 +1188,98 @@ export class Store {
   /** Whether the session has a transcript on disk, plain or compressed. */
   hasTranscript(sessionId: string): boolean {
     const f = this.transcriptPath(sessionId);
-    return fs.existsSync(f) || fs.existsSync(`${f}.gz`);
+    const p = fileWrites.pending(f);
+    if (p) return withPending('', p) !== undefined;
+    return fs.existsSync(f) || fs.existsSync(`${f}.gz`) || fs.existsSync(f); // again: see textOnDisk
+  }
+
+  /** w11384: read the transcript folder's filenames once off the event loop (stems without .jsonl / .jsonl.gz). */
+  async transcriptIdsAsync(): Promise<Set<string>> {
+    const ids = new Set<string>();
+    let names: string[];
+    try {
+      names = await fs.promises.readdir(this.transcriptDir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return ids;
+      throw e;
+    }
+    for (const n of names) {
+      if (n.endsWith('.jsonl')) ids.add(n.slice(0, -6));
+      else if (n.endsWith('.jsonl.gz')) ids.add(n.slice(0, -9));
+    }
+    return ids;
+  }
+
+  /** w11384: check whether `sessionId` has a transcript using a pre-fetched `transcriptIdsAsync()` set plus pending writes. */
+  hasTranscriptIn(onDisk: ReadonlySet<string>, sessionId: string): boolean {
+    const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    if (p) return withPending('', p) !== undefined;
+    return onDisk.has(path.basename(f, '.jsonl'));
+  }
+
+  /** w11384: async check whether `sessionId` has a transcript on disk (plain or compressed), off the event loop. */
+  async hasTranscriptAsync(sessionId: string): Promise<boolean> {
+    const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    if (p) return withPending('', p) !== undefined;
+    const exists = async (file: string) => {
+      try {
+        await fs.promises.access(file);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    return (await exists(f)) || (await exists(`${f}.gz`)) || (await exists(f));
   }
 
   /** Where each session's `gh pr create` scan stopped (prCreateResults). */
   private readonly prScans = new Map<string, { file: string; size: number; mtimeMs: number; offset: number; created: Set<string>; results: PrCreateResult[] }>();
 
-  /** Transcripts the data guard compressed in this process: the next append to one restores its plain file. */
-  private readonly compressed = new Set<string>();
-  noteCompressed(sessionId: string) {
-    this.compressed.add(sessionId);
-  }
-
-  /** A compressed transcript is written to again (the session was resumed): the plain file comes back first. */
-  private unzip(sessionId: string) {
-    const f = this.transcriptPath(sessionId);
-    if (fs.existsSync(f) || !fs.existsSync(`${f}.gz`)) return;
-    fs.writeFileSync(f, zlib.gunzipSync(fs.readFileSync(`${f}.gz`)));
-    fs.rmSync(`${f}.gz`, { force: true });
-    fs.rmSync(`${f}.gz.tail`, { force: true });
-  }
-
   /**
-   * Append one event line. The first append to a transcript in this process makes sure the file ends with a newline:
-   * after a crash its last line can be torn, and the next event would otherwise be glued to it and lost.
+   * Append one event line, off the event loop and in order (w11167: on BEAST one file call held a portal for 90 s). The write lane
+   * gives a compressed transcript its plain file back first and ends a last line a crash tore; until the line is on disk every
+   * read here adds it (fileWrites.pending).
    */
   private appendLine(sessionId: string, line: string) {
-    const f = this.transcriptPath(sessionId);
-    // A compressed transcript (server/dataGuard.ts) gets its plain file back before an append: on the first append of this process,
-    // and again whenever the guard compressed it since (noteCompressed), so a stat per event is not needed.
-    if (!this.tailChecked.has(sessionId) || this.compressed.delete(sessionId)) this.unzip(sessionId);
-    let prefix = '';
-    if (!this.tailChecked.has(sessionId)) {
-      this.tailChecked.add(sessionId);
-      const last = lastByte(f);
-      prefix = last === undefined || last === 0x0a ? '' : '\n';
-    }
-    fs.appendFileSync(f, prefix + line + '\n');
+    fileWrites.appendLines(this.transcriptPath(sessionId), line + '\n').catch((e: Error) => console.error(`store: a line of ${sessionId} was not saved: ${e.message}`));
   }
 
   deleteTranscript(sessionId: string) {
     this.seqs.delete(sessionId);
     this.transcriptRewrites++;
-    fs.rmSync(this.transcriptPath(sessionId), { force: true });
-    fs.rmSync(`${this.transcriptPath(sessionId)}.gz.tail`, { force: true });
-    fs.rmSync(`${this.transcriptPath(sessionId)}.gz`, { force: true });
+    this.removeTranscript(sessionId).catch((e: Error) => console.warn(`store: the transcript of ${sessionId} was not removed: ${e.message}`));
     this.deleteUploads(sessionId);
+  }
+
+  /** The transcript's files gone, off the event loop; a line still on its way does not bring them back. */
+  removeTranscript(sessionId: string): Promise<void> {
+    const f = this.transcriptPath(sessionId);
+    return fileWrites.remove(f, `${f}.gz.tail`, `${f}.gz`);
   }
 
   /** The images a session's transcript shows (they go with the transcript). */
   deleteUploads(sessionId: string) {
-    fs.rmSync(path.join(this.uploadDir, safeId(sessionId)), { recursive: true, force: true });
+    const dir = path.join(this.uploadDir, safeId(sessionId));
+    fileWrites.removeTree(dir).catch((e: Error) => console.warn(`store: the images of ${sessionId} were not removed: ${e.message}`));
   }
 
   /** Keep an image with a session (sent by the user, or returned by a tool); returns its id. */
   saveImage(sessionId: string, mediaType: string, data: string, id: string = randomUUID()): string {
     const ext = IMAGE_EXT[mediaType];
     if (!ext) throw new Error(`unsupported image type ${mediaType}`);
-    const dir = path.join(this.uploadDir, safeId(sessionId));
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, `${safeId(id)}.${ext}`), Buffer.from(data, 'base64'));
+    const f = path.join(this.uploadDir, safeId(sessionId), `${safeId(id)}.${ext}`);
+    fileWrites.run(f, 'image', path.dirname(this.uploadDir), f, new Uint8Array(Buffer.from(data, 'base64'))).catch((e: Error) => console.error(`store: image ${id} of ${sessionId} was not saved: ${e.message}`));
     return id;
   }
 
-  /** The file behind an ImageRef, or undefined. */
+  /** The file behind an ImageRef, or undefined. One just saved may still be on its way to the disk: await fileWrites.landed before reading it. */
   imagePath(sessionId: string, id: string): string | undefined {
     const dir = path.join(this.uploadDir, safeId(sessionId));
     for (const ext of Object.values(IMAGE_EXT)) {
       const f = path.join(dir, `${safeId(id)}.${ext}`);
-      if (fs.existsSync(f)) return f;
+      if (fileWrites.busy(f) || fs.existsSync(f)) return f;
     }
     return undefined;
   }
@@ -908,6 +1311,71 @@ export class Store {
   }
 
   /**
+   * w11613: the messages from 'human' in a transcript since `since` (ms), newest first, however many events lie between them. Read
+   * backwards from the end and only as far as the caller goes on: a recent message costs little, none at all costs the window.
+   */
+  *personMessagesBack(sessionId: string, since: number): Generator<Extract<TranscriptEvent, { kind: 'user' }>> {
+    const seen = new Set<number>(); // a line being appended may be both on its way and on disk
+    for (const line of this.humanLines(sessionId, since)) {
+      const e = parseLines(line).at(0);
+      if (e?.kind !== 'user' || e.from !== 'human' || !(Date.parse(e.t) >= since) || seen.has(e.seq)) continue;
+      seen.add(e.seq);
+      yield e;
+    }
+  }
+
+  private *humanLines(sessionId: string, since: number): Generator<string> {
+    const inBuffer = (buf: Buffer) => humanLinesBack((from, to) => buf.subarray(from, to), buf.length, since);
+    const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    if (p) yield* inBuffer(Buffer.from((p.whole ?? '') + p.landing + p.waiting));
+    if (p?.whole !== undefined) return;
+    let fd: number;
+    try {
+      fd = fs.openSync(f, 'r');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      const buf = this.compressedSince(f, since);
+      if (buf) yield* inBuffer(buf);
+      return;
+    }
+    try {
+      const read = (from: number, to: number) => {
+        const buf = Buffer.alloc(to - from);
+        let got = 0;
+        while (got < buf.length) {
+          const n = fs.readSync(fd, buf, got, buf.length - got, from + got);
+          if (n <= 0) break;
+          got += n;
+        }
+        return buf.subarray(0, got);
+      };
+      yield* humanLinesBack(read, fs.fstatSync(fd).size, since);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /** A compressed transcript back to `since` at least: its tail file when that reaches so far, else all of it. */
+  private compressedSince(f: string, since: number): Buffer | undefined {
+    try {
+      const tail = fs.readFileSync(`${f}.gz.tail`);
+      const nl = tail.indexOf(0x0a);
+      const head = JSON.parse(tail.toString('utf8', 0, nl)) as { of?: number; whole?: boolean };
+      const body = tail.subarray(nl + 1);
+      if (head.of === fs.statSync(`${f}.gz`).size && (head.whole || (firstLineTime(body) ?? Infinity) < since)) return body;
+    } catch {
+      // no tail file, or a damaged one: the transcript is unzipped
+    }
+    try {
+      return zlib.gunzipSync(fs.readFileSync(`${f}.gz`));
+    } catch {
+      const text = this.textOnDisk(f); // the write thread may just have put the plain file back
+      return text === undefined ? undefined : Buffer.from(text);
+    }
+  }
+
+  /**
    * w5222: the events persisted between `since` and `until` (ISO; inclusive), for turn timing. A plain transcript is searched by
    * byte offset (each line ends with its `"t":"…"}`, and lines are appended in time order), so a window of an hour costs a few
    * reads of a gigabyte file, not the file; a compressed one (idle a day, dataGuard.ts) is scanned. `truncated`: the window held
@@ -917,6 +1385,7 @@ export class Store {
     const from = Date.parse(since);
     const to = Date.parse(until);
     const f = this.transcriptPath(sessionId);
+    await fileWrites.landed(f);
     if (!fs.existsSync(f)) {
       const events: TranscriptEvent[] = [];
       let bytes = 0;
@@ -1040,8 +1509,14 @@ export class Store {
       w += redactInPlace(v);
       await pause();
     }
-    if (n) this.save();
-    if (w) this.saveWork();
+    if (n) {
+      this.sessionBufCache.clear();
+      this.save();
+    }
+    if (w) {
+      this.workBufCache.clear();
+      this.saveWork();
+    }
     return n + w;
   }
 
@@ -1056,9 +1531,219 @@ export class Store {
     this.stateFile.changedNow();
   }
 
+  /** Saves the ledger and resolves once it is on disk; false when that write failed or took over `timeoutMs` (w11565). */
+  async workSaved(timeoutMs = 10_000): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<boolean>((r) => (timer = setTimeout(() => r(false), timeoutMs)));
+    try {
+      return await Promise.race([this.workFile.savedNow(), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** Resolves once no background save is running or due (tests). */
   async saved() {
     await Promise.all([this.stateFile.idle(), this.workFile.idle()]);
+    await fileWrites.idle();
+  }
+
+  /** w10825: work items whose `mergedInto === targetId`, in O(1) via mergedByTarget. */
+  mergedInto(targetId: string): WorkItem[] {
+    const ids = this.mergedByTarget.get(targetId);
+    if (!ids?.size) return [];
+    const out: WorkItem[] = [];
+    for (const id of ids) {
+      const w = this.work.get(id);
+      if (w && w.mergedInto === targetId) out.push(w);
+    }
+    return out;
+  }
+
+  /**
+   * w10825: byte-for-byte identical to `stringifyPrettyPieces({ seq: this.workSeq, items: [...this.work.values()] })`,
+   * reusing cached UTF-8 Buffers for unchanged closed work items (done/cancelled/merged) so background work.json saves
+   * avoid re-running JSON.stringify, indent regex, string concat, and utf8Write over ~10k historical items.
+   */
+  async workPieces(sliceMs = STRINGIFY_SLICE_MS): Promise<(string | Buffer)[]> {
+    const items = [...this.work.values()];
+    const turn = this.workSaves++ % REFRESH_EVERY;
+    const out: (string | Buffer)[] = [`{\n  "seq": ${JSON.stringify(this.workSeq)},\n  "items": `];
+    if (!items.length) {
+      out.push(BUF_EMPTY_ARR, '\n}');
+      return out;
+    }
+    let start = performance.now();
+    for (let i = 0; i < items.length; i++) {
+      if (performance.now() - start >= sliceMs) {
+        await new Promise((r) => setImmediate(r));
+        start = performance.now();
+      }
+      const w = items[i]!;
+      out.push(i === 0 ? BUF_OPEN_ARR_ITEM : BUF_NEXT_ARR_ITEM);
+      if (WORK_CLOSED_CACHEABLE.has(w.status)) {
+        // The loop yields: a record replaced or removed meanwhile is written as it was, and never cached under its id.
+        const live = this.work.get(w.id) === w;
+        let buf = live && i % REFRESH_EVERY !== turn ? this.workBufCache.get(w.id) : undefined;
+        if (!buf) {
+          buf = Buffer.from(prettyLeaf(w, '    ') ?? 'null', 'utf8');
+          if (live) this.workBufCache.set(w.id, buf);
+        }
+        out.push(buf);
+      } else {
+        out.push(prettyLeaf(w, '    ') ?? 'null');
+      }
+    }
+    out.push(BUF_CLOSE_ARR, '\n}');
+    return out;
+  }
+
+  /**
+   * w10825: byte-for-byte identical to `stringifyPrettyPieces(this.persisted())`, reusing cached UTF-8 Buffers for
+   * unchanged stopped/error sessions so background state.json saves avoid re-serializing ~14k historical sessions.
+   */
+  async statePieces(sliceMs = STRINGIFY_SLICE_MS): Promise<(string | Buffer)[]> {
+    const snap = this.persisted();
+    const turn = this.stateSaves++ % REFRESH_EVERY;
+    const out: (string | Buffer)[] = [];
+    let start = performance.now();
+    let n = 0;
+    const keys = Object.keys(snap) as (keyof Persisted)[];
+    for (const k of keys) {
+      const v = snap[k];
+      if (v === undefined) continue;
+      if (k === 'sessions') {
+        out.push(`${n++ ? ',' : '{'}\n  "sessions": `);
+        const list = snap.sessions;
+        if (!list.length) {
+          out.push(BUF_EMPTY_ARR);
+        } else {
+          for (let i = 0; i < list.length; i++) {
+            if (performance.now() - start >= sliceMs) {
+              await new Promise((r) => setImmediate(r));
+              start = performance.now();
+            }
+            const s = list[i]!;
+            out.push(i === 0 ? BUF_OPEN_ARR_ITEM : BUF_NEXT_ARR_ITEM);
+            if (s.status === 'stopped' || s.status === 'error') {
+              const live = this.sessions.get(s.id) === s;
+              let buf = live && i % REFRESH_EVERY !== turn ? this.sessionBufCache.get(s.id) : undefined;
+              if (!buf) {
+                buf = Buffer.from(prettyLeaf(s, '    ') ?? 'null', 'utf8');
+                if (live) this.sessionBufCache.set(s.id, buf);
+              }
+              out.push(buf);
+            } else {
+              out.push(prettyLeaf(s, '    ') ?? 'null');
+            }
+          }
+          out.push(BUF_CLOSE_ARR);
+        }
+        continue;
+      }
+      if (performance.now() - start >= sliceMs) {
+        await new Promise((r) => setImmediate(r));
+        start = performance.now();
+      }
+      const j = prettyLeaf(v, '  ');
+      if (j === undefined) continue;
+      out.push(`${n++ ? ',' : '{'}\n  ${JSON.stringify(k)}: `, j);
+    }
+    out.push(n ? '\n}' : '{}');
+    return out;
+  }
+
+  /**
+   * w11384: sliced self-check comparing kept indexes (midTurnSessions, nonStoppedSessions, placeHoldSessions,
+   * benchMarkSessions, ciHoldWork) against the authoritative maps. Each entry is checked atomically within one turn so
+   * yields between chunks never cause false positives; any drift logs a WARNING naming the session/work id and rebuilds
+   * the affected index from a full scan.
+   */
+  *auditIndexesSteps(chunkSize = 200): Steps<{ index: string; id: string; kind: 'missing' | 'extra' }[]> {
+    const diffs: { index: string; id: string; kind: 'missing' | 'extra' }[] = [];
+    const drifted = new Set<string>();
+    const check = (index: string, map: Map<string, unknown>, id: string, want: boolean) => {
+      const has = map.has(id);
+      if (want === has) return;
+      diffs.push({ index, id, kind: want ? 'missing' : 'extra' });
+      drifted.add(index);
+    };
+    const sids = [...this.sessions.keys()];
+    for (let i = 0; i < sids.length; i += chunkSize) {
+      const end = Math.min(sids.length, i + chunkSize);
+      for (let j = i; j < end; j++) {
+        const id = sids[j];
+        const s = this.sessions.get(id);
+        if (!s) {
+          check('midTurnSessions', this.midTurnSessions, id, false);
+          check('nonStoppedSessions', this.nonStoppedSessions, id, false);
+          check('placeHoldSessions', this.placeHoldSessions, id, false);
+          check('benchMarkSessions', this.benchMarkSessions, id, false);
+          continue;
+        }
+        check('midTurnSessions', this.midTurnSessions, id, s.status === 'running' || s.status === 'starting' || s.status === 'waiting_permission');
+        check('nonStoppedSessions', this.nonStoppedSessions, id, s.status !== 'stopped' && s.status !== 'error');
+        check('placeHoldSessions', this.placeHoldSessions, id, !isPlaceIdleSession(s));
+        check('benchMarkSessions', this.benchMarkSessions, id, !!(s.movedAway || s.followUpOn));
+      }
+      if (end < sids.length) yield;
+    }
+    for (const [name, map] of [
+      ['midTurnSessions', this.midTurnSessions],
+      ['nonStoppedSessions', this.nonStoppedSessions],
+      ['placeHoldSessions', this.placeHoldSessions],
+      ['benchMarkSessions', this.benchMarkSessions],
+    ] as const) {
+      for (const id of map.keys()) {
+        if (!this.sessions.has(id)) {
+          diffs.push({ index: name, id, kind: 'extra' });
+          drifted.add(name);
+        }
+      }
+    }
+    yield;
+    const wids = [...this.work.keys()];
+    for (let i = 0; i < wids.length; i += chunkSize) {
+      const end = Math.min(wids.length, i + chunkSize);
+      for (let j = i; j < end; j++) {
+        const id = wids[j];
+        const w = this.work.get(id);
+        check('ciHoldWork', this.ciHoldWork, id, !!(w && w.ciHolds?.length));
+      }
+      if (end < wids.length) yield;
+    }
+    for (const id of this.ciHoldWork.keys()) {
+      if (!this.work.has(id)) {
+        diffs.push({ index: 'ciHoldWork', id, kind: 'extra' });
+        drifted.add('ciHoldWork');
+      }
+    }
+    if (drifted.size) {
+      for (const d of diffs.slice(0, 20)) console.warn(`WARNING: index drift in Store.${d.index} for ${d.id} (${d.kind}); rebuilding from full scan (w11384)`);
+      if (diffs.length > 20) console.warn(`WARNING: Store index drift had ${diffs.length} total difference(s) across ${[...drifted].join(', ')} (w11384)`);
+      if (drifted.has('midTurnSessions') || drifted.has('nonStoppedSessions') || drifted.has('placeHoldSessions') || drifted.has('benchMarkSessions')) {
+        if (drifted.has('midTurnSessions')) this.midTurnSessions.clear();
+        if (drifted.has('nonStoppedSessions')) this.nonStoppedSessions.clear();
+        if (drifted.has('placeHoldSessions')) this.placeHoldSessions.clear();
+        if (drifted.has('benchMarkSessions')) this.benchMarkSessions.clear();
+        for (const [id, s] of this.sessions) {
+          if (drifted.has('midTurnSessions') && (s.status === 'running' || s.status === 'starting' || s.status === 'waiting_permission')) this.midTurnSessions.set(id, s);
+          if (drifted.has('nonStoppedSessions') && s.status !== 'stopped' && s.status !== 'error') this.nonStoppedSessions.set(id, s);
+          if (drifted.has('placeHoldSessions') && !isPlaceIdleSession(s)) this.placeHoldSessions.set(id, s);
+          if (drifted.has('benchMarkSessions') && (s.movedAway || s.followUpOn)) this.benchMarkSessions.set(id, s);
+        }
+      }
+      if (drifted.has('ciHoldWork')) {
+        this.ciHoldWork.clear();
+        for (const [id, w] of this.work) if (w.ciHolds?.length) this.ciHoldWork.set(id, w);
+      }
+    }
+    return diffs;
+  }
+
+  /** w11384: run auditIndexesSteps in short slices (default 20 ms budget per stretch). */
+  auditIndexesSliced(ms = 20): Promise<{ index: string; id: string; kind: 'missing' | 'extra' }[]> {
+    return runSliced(this.auditIndexesSteps(), ms);
   }
 
   private persisted(): Persisted {
@@ -1071,23 +1756,6 @@ export class Store {
       machines: [...this.machines.values()],
       settings: this.settings,
     };
-  }
-}
-
-/** A file's last byte, or undefined when it is missing or empty. */
-function lastByte(f: string): number | undefined {
-  let fd: number | undefined;
-  try {
-    fd = fs.openSync(f, 'r');
-    const size = fs.fstatSync(fd).size;
-    if (!size) return undefined;
-    const b = Buffer.alloc(1);
-    fs.readSync(fd, b, 0, 1, size - 1);
-    return b[0];
-  } catch {
-    return undefined;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
   }
 }
 

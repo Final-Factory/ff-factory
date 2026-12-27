@@ -11,7 +11,7 @@ const PEOPLE = ['ben', 'lothsahn'];
 
 test('the default model setting: auto is no key, the choices are checked, logins keep their spelling (w8628)', () => {
   assert.deepEqual([...CLAUDE_MODEL_CHOICES], ['auto', 'fable', 'opus', 'sonnet']);
-  assert.deepEqual([...GEMINI_MODEL_CHOICES], ['auto', 'neon', 'neon-xhigh']);
+  assert.deepEqual([...GEMINI_MODEL_CHOICES], ['auto', 'neon', 'neon-xhigh', 'helium', 'helium-xhigh']);
   let m = withModelPref(undefined, 'LothSahn', 'Sonnet', PEOPLE, CLAUDE_MODEL_CHOICES, 'the default model');
   assert.deepEqual(m, { lothsahn: 'sonnet' });
   assert.equal(claudeModelOf(m, 'LOTHSAHN'), 'sonnet');
@@ -35,8 +35,10 @@ test('the default Gemini model: Auto passes no --model (agy defaults to Neon), N
   assert.equal(geminiModelIdOf(g, 'Ben'), 'gemini-4-neon');
   assert.deepEqual(agyModelArgs(geminiModelIdOf(g, 'ben')), ['--model', 'gemini-4-neon']);
   assert.equal(geminiModelIdOf({ ben: 'neon-xhigh' }, 'ben'), 'gemini-4-neon-xhigh');
+  assert.equal(geminiModelIdOf({ ben: 'helium' }, 'ben'), 'gemini-helium', 'w9877');
+  assert.deepEqual(agyModelArgs(geminiModelIdOf({ ben: 'helium-xhigh' }, 'ben')), ['--model', 'gemini-helium-xhigh']);
   assert.equal(geminiModelIdOf(g, undefined), undefined, 'an account with no owner stays on Auto');
-  assert.throws(() => withModelPref(undefined, 'ben', 'opus', PEOPLE, GEMINI_MODEL_CHOICES, 'the default Gemini model'), /one of auto, neon, neon-xhigh/);
+  assert.throws(() => withModelPref(undefined, 'ben', 'opus', PEOPLE, GEMINI_MODEL_CHOICES, 'the default Gemini model'), /one of auto, neon, neon-xhigh, helium, helium-xhigh/);
 });
 
 test("a worker's model (w8628): Auto keeps today's choice; a picked default replaces the dispatcher's pick, a person's named model wins", () => {

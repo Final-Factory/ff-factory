@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { checkTimedAsk, decideTimedPlace, smallTimedRank, timedAskMark, timedTicketCommand, SMALL_TIMED_MAX_AGENTS, TIMED_LEG_WAIT_MS } from './timedAsk.ts';
+import { checkTimedAsk, decideTimedPlace, smallTimedRank, statedMinutes, timedAskMark, timedTooLong, timedTicketCommand, SMALL_TIMED_MAX_AGENTS, TIMED_LEG_WAIT_MS } from './timedAsk.ts';
 import { readTimedAsk, writeBenchPriorities } from '../machine/benchLock.ts';
 import type { Computer } from './placement.ts';
 import { tmpDir } from './testTmp.ts';
@@ -64,6 +64,15 @@ test('w1969: m5 sends its timed leg to a small computer; a player A/B goes to an
   assert.equal(tr.timedRun, 'lothdesk16');
   assert.match(tr.why, /a Windows player A\/B goes to lothdesk16 by timed_run, built here \(w1946, w1996\)/);
   assert.equal(decideTimedPlace({ here: at('beast'), places: fleet(), via: 'timed_run', timedRun: [] }).timedRun, undefined, 'none up: a leg');
+});
+
+test('w11514: a leg longer than one exclusive turn is refused, and one whose line names a longer time is asked for its minutes', () => {
+  assert.match(timedTooLong(61, 'soak')!, /61 minutes is longer than one exclusive turn \(30\).*Split it/);
+  assert.equal(timedTooLong(30, '61 min ffu GTT memory soak'), undefined);
+  assert.match(timedTooLong(undefined, '61 min ffu GTT memory soak')!, /names 61 minutes.*ask again with minutes/);
+  assert.equal(timedTooLong(undefined, 'RoundRobin belt output A/B on PR #2347'), undefined);
+  assert.equal(timedTooLong(undefined, '20-minute soak, 5 min settle'), undefined);
+  assert.deepEqual(['1 hour soak', 'one-hour soak', '1.5h leg', '90 mins', 'w1100 hash', '4096 hosts'].map(statedMinutes), [60, 60, 90, 90, undefined, undefined]);
 });
 
 test('w1969: a big computer asks before an exclusive timing ticket; a small one and one that takes no timed runs do not', () => {

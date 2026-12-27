@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { expect, isMobile, signIn, test, uniqDigits } from './fixtures.ts';
+import { expect, isMobile, openPortalSettings, signIn, test, uniqDigits } from './fixtures.ts';
 
 // Logins of e2e/server.ts (importing it would start a server).
 const OUTSIDER = 'outsider';
@@ -72,12 +72,59 @@ test('a login with one project sees no tab bar', async ({ page }) => {
   await expect(down.getByTestId('project-down-settings')).toHaveCount(0);
   await expect(down.getByTestId('project-down-why')).toHaveText("The portal's admin can start it.");
   await expect(page.getByTestId('project-tabs')).toHaveCount(0);
+  await expect(down.getByTestId('project-down-start')).toHaveCount(0);
+  expect((await page.request.post('/api/projects/wingman/start', { data: {} })).status()).toBe(403);
   await still(page, 'member-one');
+});
+
+// The server's answers are played here: nothing in e2e takes a start request, and one left waiting would show in other tests.
+test('an owner starts a stopped project from its page, and reads why when it fails (w11544)', async ({ page }) => {
+  await signIn(page, ADMIN, ADMIN_PASSWORD);
+  // The real route first: Wingman has no portal on this server, so there is nothing to start.
+  const real = await page.request.post('/api/projects/wingman/start', { data: {} });
+  expect(real.status()).toBe(409);
+  expect((await real.json()).error).toBe('its portal does not run on this server');
+  let view: object = { canStart: true };
+  let asked = 0;
+  await page.route('**/api/projects/wingman/start', async (route) => {
+    if (route.request().method() === 'POST') {
+      asked++;
+      view = { canStart: false, starting: true };
+    }
+    await route.fulfill({ json: view });
+  });
+  await page.goto('/p/wingman/');
+  const start = page.getByTestId('project-down-start');
+  await expect(start).toHaveText('Start');
+  await still(page, 'admin-start');
+  await start.click();
+  await expect(start).toHaveText('Starting…');
+  await expect(start).toBeDisabled();
+  expect(asked).toBe(1);
+  view = { canStart: true, failed: 'it did not answer within 2 minutes' };
+  await expect(page.getByTestId('project-down-failed')).toHaveText('It did not start: it did not answer within 2 minutes', { timeout: 15_000 });
+  await expect(start).toBeEnabled();
+  await still(page, 'admin-start-failed');
 });
 
 // Until the hub proxies a cell (S2, the cell stage), every project but Final Factory answers "not running" (server/index.ts).
 test("a project's tab opens its own page, which says when the project is not running", async ({ page }) => {
   await signIn(page, ADMIN, ADMIN_PASSWORD);
+  // A hidden page's socket is closed: one socket at a time. Counted in the page as each socket is made: close() marks a socket
+  // closing at once, while Playwright's own 'close' event waits for the server's answer, so on a loaded runner a tab
+  // switched back within it read as two (w11144, CI run 51649002071).
+  await page.addInitScript(() => {
+    const w = window as unknown as { mostSockets: number };
+    const made: WebSocket[] = [];
+    w.mostSockets = 0;
+    window.WebSocket = class extends WebSocket {
+      constructor(...args: ConstructorParameters<typeof WebSocket>) {
+        super(...args);
+        made.push(this);
+        w.mostSockets = Math.max(w.mostSockets, made.filter((s) => s.readyState <= WebSocket.OPEN).length);
+      }
+    };
+  });
   await page.goto('/');
   await expect(page.locator('.sidebar')).toBeAttached();
   await expect(page.locator('.transcript')).toBeAttached();
@@ -88,15 +135,6 @@ test("a project's tab opens its own page, which says when the project is not run
   page.on('load', () => loads.push(page.url()));
   // w8989: Final Factory's page stays mounted, hidden, while another tab is up: the very same sidebar comes back.
   await page.evaluate(() => ((document.querySelector('.sidebar') as unknown as { kept: number }).kept = 1));
-  // And a hidden page's socket is closed: one socket open at a time.
-  const sockets = new Set<string>();
-  let most = 0;
-  page.on('websocket', (ws) => {
-    sockets.add(ws.url() + Math.random());
-    const key = [...sockets].at(-1)!;
-    most = Math.max(most, sockets.size);
-    ws.on('close', () => sockets.delete(key));
-  });
   await page.getByTestId('project-tab-wingman').click();
   await expect(page).toHaveURL(/\/p\/wingman\/$/);
   await expect(page.locator('.project-page[data-project="final-factory"] .sidebar'), "Final Factory's page kept, hidden").toBeHidden();
@@ -110,7 +148,7 @@ test("a project's tab opens its own page, which says when the project is not run
   // w8984: never a dead end. The admin goes back to All projects, or to Portal settings, which says why the project is down
   // and where it runs; Sign out stays, quieter.
   await expect(down.getByTestId('project-down-signout')).toHaveClass(/btn-ghost/);
-  await expect(down.getByTestId('project-down-why')).toContainText('If it stays down, restart it on the computer that runs it');
+  await expect(down.getByTestId('project-down-why')).toContainText('If it stays down, Portal settings, under Projects, names the computer that runs it');
   await down.getByTestId('project-down-settings').click();
   await expect(page.getByTestId('portal-settings')).toBeVisible();
   await page.keyboard.press('Escape');
@@ -168,7 +206,10 @@ test("a project's tab opens its own page, which says when the project is not run
   await expect(page.locator('.sidebar')).toBeAttached();
   expect(await page.evaluate(() => (window as unknown as { stayed?: number }).stayed)).toBe(1);
   expect(loads, 'no page load on a tab switch').toEqual([]);
-  expect(most, "one socket open at a time: a hidden project's is closed").toBeLessThanOrEqual(1);
+  expect(
+    await page.evaluate(() => (window as unknown as { mostSockets: number }).mostSockets),
+    "one socket open at a time: a hidden project's is closed",
+  ).toBe(1);
 });
 
 // w8989: the pages kept mounted are this login's: signing out leaves only the login card, none of them hidden behind it.
@@ -230,4 +271,66 @@ test('only the admin adds projects', async ({ page }) => {
   await signIn(page, OUTSIDER, OUTSIDER_PASSWORD);
   expect((await page.request.post('/api/admin/projects', { data: { id: 'sneaky', name: 'Sneaky' } })).status()).toBe(403);
   expect((await page.request.put('/api/admin/projects/wingman', { data: { archived: true } })).status()).toBe(403);
+});
+
+test.describe('w11545 Final Factory\'s computers', () => {
+  // WebKit's service worker fetches for the page, past page.route: the made-up answers would never arrive.
+  test.use({ serviceWorkers: 'block' });
+
+  /**
+   * w11545: Final Factory in its own portal. Its computers need the full profile, so Assign asks for it there and for no other
+   * project; a share that waits for its computer, or for its workers to finish, says so. The answers are made up here.
+   */
+  test('Assign asks for the full profile for Final Factory only, and a waiting or leaving computer says so', async ({ page }) => {
+    await signIn(page, ADMIN, ADMIN_PASSWORD);
+    type Share = { cap: number; reserve: number; profile?: string; pendingAssign?: boolean; leaving?: boolean };
+    const machines: Record<string, Record<string, Share>> = {
+      'final-factory': { later: { cap: 2, reserve: 1, profile: 'full', pendingAssign: true } },
+      wingman: {},
+    };
+    await page.route('**/api/admin/people', async (r) => {
+      if (r.request().method() !== 'GET') return r.continue();
+      const res = await r.fetch();
+      const view = (await res.json()) as { projects: { id: string }[] };
+      const projects = [
+        ...view.projects.filter((p) => !(p.id in machines)),
+        ...Object.entries(machines).map(([id, m]) => ({ id, name: id === 'wingman' ? 'Wingman' : 'Final Factory', cell: { port: 7412 }, machines: m })),
+      ];
+      await r.fulfill({ response: res, json: { ...view, projects, machines: [{ id: 'den-pc' }, { id: 'studio' }, { id: 'later' }] } });
+    });
+    const sent: unknown[] = [];
+    await page.route('**/api/admin/projects/*/machines/*', async (r) => {
+      const [, id, m] = /projects\/([^/]+)\/machines\/([^/?]+)/.exec(r.request().url())!;
+      if (r.request().method() === 'PUT') {
+        const body = r.request().postDataJSON() as Share;
+        sent.push([id, m, body]);
+        machines[id!]![m!] = body;
+        return r.fulfill({ json: { project: { id, name: id, machines: machines[id!] } } });
+      }
+      machines[id!]![m!]!.leaving = true;
+      return r.fulfill({ json: { project: { id, name: id, machines: machines[id!] }, leaving: true } });
+    });
+    await page.goto('/');
+    await openPortalSettings(page);
+    const ff = page.getByTestId('project-machines-final-factory');
+    await ff.scrollIntoViewIfNeeded();
+    await expect(ff).toContainText('waits for the computer to come online');
+    for (const [box, m] of [[ff, 'den-pc'], [page.getByTestId('project-machines-wingman'), 'studio']] as const) {
+      await box.getByRole('combobox').selectOption(m);
+      await box.getByRole('button', { name: 'Assign', exact: true }).click();
+      await expect(box.getByRole('button', { name: 'Unassign' }).last()).toBeVisible();
+      await expect(box).toContainText(m);
+    }
+    await expect.poll(() => sent.length).toBe(2);
+    expect(sent).toEqual([
+      ['final-factory', 'den-pc', { cap: 2, reserve: 1, profile: 'full' }],
+      ['wingman', 'studio', { cap: 2, reserve: 1 }],
+    ]);
+    page.once('dialog', (d) => {
+      expect(d.message()).toContain('Its workers there finish first');
+      void d.accept();
+    });
+    await ff.locator('li', { hasText: 'den-pc' }).getByRole('button', { name: 'Unassign' }).click();
+    await expect(ff).toContainText('leaving: its workers there finish first');
+  });
 });

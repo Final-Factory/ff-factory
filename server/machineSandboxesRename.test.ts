@@ -21,7 +21,7 @@ test('w9596: renameSandbox renames a game sandbox in place (worktree + Library i
   mm.hooks = {
     specFor: (info) => {
       const sb = info.machineSandbox ? mm.requireSandbox('pc', info.machineSandbox) : undefined;
-      const cwd = sb?.path ?? r.main;
+      const cwd = sb?.path ?? path.join(r.root, 'app', 'agents', 'x');
       return { cwd, ...(sb ? { sandbox: sb.id } : {}), settingSources: [], append: '', strictMcp: true, guard: { id: sb?.id ?? 'x', ownPath: cwd, protectedPaths: [], gameRepos: [] } };
     },
     handlersFor: () => ({}),
@@ -121,7 +121,7 @@ test('w9596: renameSandbox renames a slot repo in place, keeping alternates, bra
   const store = new Store(cfg.dataDir);
   const sessions = new SessionManager(cfg, store);
   const mm = new MachineManager(cfg, store, sessions);
-  mm.hooks = { specFor: () => ({ cwd: r.main, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: r.main, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
+  mm.hooks = { specFor: () => ({ cwd: path.join(r.root, 'app', 'agents', 'x'), settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: r.main, protectedPaths: [], gameRepos: [] } }), handlersFor: () => ({}) };
   const server = http.createServer();
   server.on('upgrade', (req, socket, head) => mm.upgrade(req, socket, head, '127.0.0.1'));
   await new Promise<void>((res) => server.listen(0, '127.0.0.1', res));

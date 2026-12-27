@@ -33,7 +33,7 @@ All four proven cleanup switches default to **`on`** in `shared/machineStandard.
 | `<sandbox>/Builds/` & `.nightly-builds/` | All game machines | `cache/` keep 2 (1 on release); `wNNN` 24 h after close; `<sha>` 2 d; `bench*` 2 d; unattributed 14 d (w9594) | Sandbox release + daily/low `stale` pass | `server/staleOutput.ts`, `server/installLeftovers.ts` |
 | `<sandbox>/Temp/` & `<sandbox>/Logs/` | All game machines | `Temp/` 6 h; `Logs/` files & subdirs 14 d (w9563) when editor stopped | Daily/low `stale` pass + editor launch | `server/staleOutput.ts`, `machine/sandboxes.ts` |
 | `<root>/players/slot*` | All game machines | 24 h unleased (15 min low pass) | Hourly `own` step | `server/ownLeftovers.ts` (`planPlayerSlots`) |
-| `<root>/player-cache/` | All game machines | Keep newest 8 entries; older untouched 24 h (15 min low) (w9594) | Daily/low `stale` pass + `player_cache.py` | `server/installLeftovers.ts` (`player-cache-old`) |
+| `<root>/player-cache/` | All game machines | `playerCacheMode` on (default everywhere except m5, w11366): the 3 used last until unused for 72 h, the others for 24 h (60 min low), nothing in use (w11176). warn (default on m5: Ben's hold) or off: keep newest 8 entries; older untouched 24 h (15 min low) (w9594) | Daily/low `stale` pass + `player_cache.py` | `server/playerCacheRule.ts`, `server/installLeftovers.ts` (`player-cache-old`) |
 | `<root>/steam-lobby-gate/{builds,runs}` | All game machines | Keep 2 builds + newest run / 3 d (w9563) | Daily/low `stale` pass | `server/installLeftovers.ts` |
 | `<root>/nightly`, `nightly-history`, `timing` | All game machines | Keep 2 builds, runs/logs 3 d, timing builds 24 h | Daily/low `stale` pass | `server/installLeftovers.ts` |
 | `<root>/cache/slots/*` & seeds | All machines | Dead `agentN` caches 2 h (`deadSlotCacheMode: on`); seeds capped 5 GB → 4 GB; `uv cache prune` daily | 10-min `SlotCaches.tick()` + cleanup pass | `machine/slotCaches.ts`, `machine/sharedCaches.ts` |
@@ -53,3 +53,7 @@ All four proven cleanup switches default to **`on`** in `shared/machineStandard.
 | `sccache` (`cache/sccache`, `cache/ffu-shared/sccache`, FFBox `/opt/ffcache/compile`) | All machines + FFBox | 10 GB default (40 GB shared / FFBox LRU every 10 min → 90%) | `SCCACHE_CACHE_SIZE` + CI `rust-cache.sh` + FFBox `ffcompilecache.py` | `machine/compileCache.ts`, `Final-Factory/ffbox` |
 | FFU CI workspaces on FFBox | **FFBox** | 40 GiB tmpfs destroyed at job end; `/opt/ffcache` ZFS quota | Container teardown + 15-min `reap.sh` | `Final-Factory/ffbox` (`ci_lane.py`) |
 | Agent temp `tmp/ffa-*` | All machines | 8 GB cargo target cap (0 GB if holding ffu slot), 40 GB Library cap, 2 GB output cap; closed sessions 30 min | `SessionSweeper` (30 s) + hourly `cap` + daily `stale` | `server/sessionSweep.ts`, `server/installLeftovers.ts` |
+
+## Reading the free-space figure (w9602)
+
+A clean-up pass's "N GB free on disk" is the fullest of the watched paths (home, repo, sandbox root), now named in the line as "(the volume of <path>, the fullest one watched)". On a Windows machine whose install folder is on F: this is often C: (the home folder): BEAST's "179.1 GB free" baseline for w9594 was C:, not F:. To judge build-output growth on F:, read F: itself (the machine's usage history), not the clean-up figure.

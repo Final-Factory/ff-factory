@@ -1,0 +1,1 @@
+- Clean-up: a closed worker's throwaway test repository with a git worktree beside it is now recognised, as the folder that holds both. For now the log only names it; nothing more is moved (w11265).

@@ -2,7 +2,7 @@
 // first (with its own daemon's sandboxes when it has one, as BEAST does; the portal itself holds none, w510), then each
 // machine, each with its sandboxes and the agents in them (every worker runs in a sandbox, w536). Pure, so the server's
 // tests can check it and the browser can run it.
-import type { AppState, BenchState, HostStats, LiveViewInfo, Machine, MachineSandbox, MachinePlatform, OtherProjectCount, PlayerSeen, SandboxStatus, SessionInfo, UnitySlotsReport, UnityState, UserRole, WorkItem } from './types.ts';
+import type { AppState, BenchState, ComputerCapacity, FfuSlotsReport, HostStats, LiveViewInfo, Machine, MachineSandbox, MachinePlatform, OtherProjectCount, PlayerSeen, SandboxStatus, SessionInfo, UnitySlotsReport, UnityState, UserRole, WorkItem } from './types.ts';
 import { AGENT_STATE_RANK, agentState, holdsSandbox, placeRank, sortAgents } from './agentState.ts';
 import { holdsOf, workLiveAll } from './workState.ts';
 import { newestFirst, onRequest } from './blockers.ts';
@@ -134,6 +134,10 @@ export interface FleetComputer {
   stats?: HostStats & { unity?: UnitySlotsReport; others?: OtherProjectCount[] };
   /** Its bench queue's mode, holders and waiters (w1835), from its daemon's stats; absent: no daemon, or one before it. */
   bench?: BenchState;
+  /** w10894: its agents against its limit, as placement counts them; absent: offline, or no report since the portal started. */
+  capacity?: ComputerCapacity;
+  /** Its ffu build slots, and each holder in words ("slot1: Fix the belt (w123)"). */
+  ffu?: { report: FfuSlotsReport; holders: string[] };
   sandboxes: FleetSandbox[];
   /**
    * w5924: its light agent folders, apart from the game sandboxes (one per agent-only worker, no editor, counted against
@@ -254,6 +258,18 @@ export function fleetOf(
   now: number = Date.now(),
 ): FleetComputer[] {
   const ledger = chatLedger(app.work, byId, now);
+  // w10894: a computer's agent count and ffu build slots, with who holds each slot and for which requests.
+  const slotsOf = (id: string): Pick<FleetComputer, 'capacity' | 'ffu'> => {
+    const st = app.machineStats?.[id];
+    const held = st?.ffuSlots?.slots.filter((s) => s.holder) ?? [];
+    const holders = held.map((s) => {
+      const on = (app.work ?? []).filter((w) => !['done', 'cancelled', 'rejected'].includes(w.status) && w.sessionIds.includes(s.holder!)).map((w) => w.id);
+      const title = byId.get(s.holder!)?.title ?? s.holder!;
+      const more = on.filter((w) => !title.includes(w));
+      return `${s.id}: ${title}${more.length ? ` (${more.join(', ')})` : ''}${s.stale ? ', may be taken over' : ''}`;
+    });
+    return { ...(st?.capacity ? { capacity: st.capacity } : {}), ...(st?.ffuSlots ? { ffu: { report: st.ffuSlots, holders } } : {}) };
+  };
   const host = (local?: Machine) => {
     // With its own daemon, this host's sandboxes are that daemon's; without one it holds none (the portal, w510).
     const daemonAll = local ? machineSandboxes(local) : [];
@@ -266,6 +282,7 @@ export function fleetOf(
       platform: app.system?.platform,
       online: true,
       stats: app.system,
+      ...(local ? slotsOf(local.id) : {}),
       ...(local && app.machineStats?.[local.id]?.bench ? { bench: app.machineStats[local.id].bench } : {}),
       sandboxes: inUseFirst(daemonSandboxes),
       lights: daemonAll.filter((s) => isLight(s.machineSandbox)),
@@ -308,6 +325,7 @@ export function fleetOf(
       platform: m.platform ?? 'darwin',
       online: m.online,
       stats: app.machineStats?.[m.id],
+      ...slotsOf(m.id),
       ...(app.machineStats?.[m.id]?.bench ? { bench: app.machineStats[m.id].bench } : {}),
       sandboxes: inUseFirst(sandboxes),
       lights: all.filter((s) => isLight(s.machineSandbox)),
@@ -344,9 +362,7 @@ export function capacityLine(c: FleetComputer): string {
   // Over its limit (a host whose pool shrank): "8 sandboxes taken, limit 5", never "8 of 5", which contradicts itself.
   const n = (count: number, limit: number | undefined, one: string, many: string, what = '') =>
     limit !== undefined && count <= limit ? `${count} of ${limit} ${many}${what}` : `${count} ${count === 1 ? one : many}${what}${limit !== undefined ? `, limit ${limit}` : ''}`;
-  // w5924: its light agent folders, when it has any, said apart: they are no game sandboxes.
-  const lights = c.lights?.length ? ` · ${c.lights.length} light` : '';
-  return `${n(sandboxesInUse(c), c.sandboxLimit, 'sandbox', 'sandboxes', ' taken')} · ${n(c.editors, c.editorLimit, 'editor', 'editors')}${lights}`;
+  return `${n(sandboxesInUse(c), c.sandboxLimit, 'sandbox', 'sandboxes', ' taken')} · ${n(c.editors, c.editorLimit, 'editor', 'editors')}`;
 }
 
 /**
@@ -357,8 +373,7 @@ export function capacityHint(c: FleetComputer): string | undefined {
   if (c.sandboxLimit === undefined) return undefined;
   const inUse = sandboxesInUse(c);
   const made = c.sandboxes.length;
-  const lights = c.lights?.length ? `. Light agent folders (agent-only work, no editor): ${c.lights.length}` : '';
-  return `Sandboxes: ${inUse} taken, ${made - inUse} free${made < c.sandboxLimit ? `; ${made} of ${c.sandboxLimit} made` : ''}${lights}`;
+  return `Sandboxes: ${inUse} taken, ${made - inUse} free${made < c.sandboxLimit ? `; ${made} of ${c.sandboxLimit} made` : ''}`;
 }
 
 /**
@@ -385,7 +400,6 @@ export function placesLine(c: FleetComputer): string {
   const parts: string[] = [];
   if (made) parts.push(`${inUse} taken, ${made - inUse} free`);
   if (c.sandboxLimit !== undefined && made < c.sandboxLimit) parts.push(made ? `room for ${c.sandboxLimit - made} more` : `room for ${c.sandboxLimit}`);
-  if (c.lights?.length) parts.push(`${c.lights.length} light agent ${c.lights.length === 1 ? 'folder' : 'folders'}`);
   if (c.editorLimit !== undefined) parts.push(c.editors > c.editorLimit ? `${c.editors} Unity editors, limit ${c.editorLimit}` : `${c.editors} of ${c.editorLimit} Unity editors`);
   else if (c.editors) parts.push(`${c.editors} Unity ${c.editors === 1 ? 'editor' : 'editors'}`);
   return parts.join(' · ');
@@ -416,4 +430,38 @@ export function playerText(p: PlayerSeen): string {
         ? 'no worker named (its starter or slot still holds it)'
         : `worker ${p.session ?? '?'}${p.sandbox ? ` in ${p.sandbox}` : ''} (${p.owner === 'live' ? 'running' : `stopped${ends}`})`;
   return `pid ${p.pid}${p.slot ? ` ${p.slot}` : ''}, ${who}${age}`;
+}
+
+/**
+ * "Agents: 3 used, 2 available of 5" (w10894): every agent mid-turn there takes one slot, whatever folder it runs in. Over a
+ * limit that was lowered it says 0 available, never less. Undefined for a computer that runs no agents.
+ */
+export function agentsLine(c: FleetComputer): string | undefined {
+  const m = c.machine ?? c.daemon;
+  const a = c.capacity?.agents;
+  if (!m || m.playOnly?.trim() || (!a && !m.sandboxRoot)) return undefined;
+  if (!m.online) return `Agents: offline${m.agentLimit !== undefined ? `, limit ${m.agentLimit}` : ''}`;
+  if (!a) return `Agents: not counted yet${m.agentLimit !== undefined ? `, limit ${m.agentLimit}` : ''}`;
+  return `Agents: ${a.used} used, ${Math.max(0, a.limit - a.used)} available of ${a.limit}${a.why ? ` · ${a.why}` : ''}`;
+}
+
+/** What agentsLine leaves out. */
+export function agentLimitHint(c: FleetComputer): string | undefined {
+  const a = c.capacity?.agents;
+  if (!a) return undefined;
+  if (a.used > a.limit) return `Over its limit of ${a.limit}: nothing new starts until fewer than ${a.limit} run. Nobody is stopped.`;
+  return a.why ? `Each agent at work in its sandboxes and agent folders takes one slot. No new one is placed there now: ${a.why}.` : 'Each agent at work in its sandboxes and agent folders takes one slot.';
+}
+
+/** "FFU build slots: 1 of 4 held, 3 free" (w10894), with why the free ones take no new worker. Undefined without a slot report. */
+export function ffuLine(c: FleetComputer): string | undefined {
+  if (!c.ffu) return undefined;
+  const { max } = c.ffu.report;
+  const held = c.ffu.holders.length;
+  if (held > max) return `FFU build slots: ${held} held, limit ${max}`;
+  const free = max - held;
+  const take = c.capacity?.ffuTake;
+  const why = c.capacity?.ffuWhy ?? (take !== undefined && take < free ? `only ${take} can be taken now` : undefined);
+  const stale = c.ffu.report.slots.filter((s) => s.holder && s.stale).length;
+  return `FFU build slots: ${held} of ${max} held${stale ? ` (${stale} may be taken over)` : ''}${free ? `, ${free} free${why ? ` · ${why}` : ''}` : ''}`;
 }

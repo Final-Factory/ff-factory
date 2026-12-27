@@ -668,3 +668,13 @@ test('RunnerEnv (w7046): under a load-gate hold no listener is restarted for its
   await first.env.tick();
   assert.deepEqual(first.did, ['configure', 'restart 7']);
 });
+
+test('RunnerEnv: a runner\'s extra values are written with the rest, and a file that has them is left alone (w11484)', async () => {
+  const h = harness({ current: true });
+  const seen: (string | undefined)[] = [];
+  h.deps.extraEnv = async (_r, have) => (seen.push(have.get('HOOK')), [['HOOK', 'x.dll']]);
+  await h.env.tick();
+  await h.env.tick();
+  assert.deepEqual(h.did, ['configure']);
+  assert.deepEqual(seen, [undefined, 'x.dll']);
+});

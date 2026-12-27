@@ -234,19 +234,22 @@ test('review w7568: take --wait rides out 5 lock-file errors in a row, then name
 });
 
 test('w5616 (review w7766 2): a lock held past its wait answers 5 to the daemon\'s one-try run, so it looks again, and 3 elsewhere', (t) => {
-  const { root } = world(t);
-  const lock = path.join(root, 'ffu-sandboxes', '.lock');
-  fs.mkdirSync(lock, { recursive: true });
-  fs.writeFileSync(path.join(lock, 'owner'), `live5678 ${new Date().toISOString()}\n`);
+  const { root, remote } = world(t);
+  takeSlot(deps(root, 'aaaa1111', { live: ['aaaa1111', 'bbbb2222'], max: 2 }), { remote });
   const before = process.env.FF_FFU_SLOT_LEASE;
   t.after(() => (before === undefined ? delete process.env.FF_FFU_SLOT_LEASE : (process.env.FF_FFU_SLOT_LEASE = before)));
-  for (const [lease, code] of [[undefined, 3], ['run', 5]] as const) {
+  // w10397: the looks' lock (.look-lock) as the slots' own
+  for (const [lease, code, name] of [[undefined, 3, '.lock'], ['run', 5, '.lock'], [undefined, 3, '.look-lock'], ['run', 5, '.look-lock']] as const) {
+    for (const n of ['.lock', '.look-lock']) fs.rmSync(path.join(root, 'ffu-sandboxes', n), { recursive: true, force: true });
+    const lock = path.join(root, 'ffu-sandboxes', name);
+    fs.mkdirSync(lock);
+    fs.writeFileSync(path.join(lock, 'owner'), `live5678 ${new Date().toISOString()}\n`);
     if (lease === undefined) delete process.env.FF_FFU_SLOT_LEASE;
     else process.env.FF_FFU_SLOT_LEASE = lease;
     let clock = Date.now();
     const b = deps(root, 'bbbb2222', { live: ['aaaa1111', 'bbbb2222'], max: 2 });
     b.now = () => clock;
     b.sleep = (ms) => void (clock += ms);
-    assert.equal(ffuSlotMain(['take'], b), code, `${lease ?? 'no lease'}: ${b.said.join('')}`);
+    assert.equal(ffuSlotMain(['take'], b), code, `${lease ?? 'no lease'}, ${name}: ${b.said.join('')}`);
   }
 });

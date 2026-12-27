@@ -232,6 +232,11 @@ test('w9544: stray sibling cargo target inside ffu slot (target-mine) is reclaim
   assert.equal(pOn.items.filter((i) => i.rule === 'ffu-slot-stray-target' && i.path === strayTarget).length, 1);
   assert.equal(pOn.items.filter((i) => i.path === warmTarget).length, 0);
 
+  // w11563: nor is it taken from a holder this portal does not know
+  const temps = { roots: [], known: (id: string) => id !== 'live1111' } as unknown as CleanupGuard['workerTemps'];
+  const strangers = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard: { ...guard, workerTemps: temps }, procs: [], places: [], now, settings: mode('on') });
+  assert.equal(strangers.items.filter((i) => i.path === strayTarget).length, 0);
+
   // ff-leftovers folders & check: strayTarget DELETE, warmTarget KEEP, notes KEEP
   const facts: CleanupFacts = { ...baseFacts(root, now), live: ['live1111'] };
   const rows = await planFolders(facts, { now, sizes: 'none', slots: slotCtx() });
@@ -329,7 +334,9 @@ test('w9544: isTestFixtureRepo ignores synthetic test repos in closed ffa-* but 
   const ffa = path.join(root, 'tmp', 'ffa-deadbeef');
   const mkRepo = (dir: string, email: string, remote?: string) => {
     mk(dir);
-    const git = (...a: string[]) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
+    // A worker's own git identity comes in its environment and would win over the repo's config.
+    const env = { ...process.env, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email };
+    const git = (...a: string[]) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8', env });
     git('init', '-q');
     git('config', 'user.email', email);
     git('config', 'user.name', 'test');
@@ -341,12 +348,12 @@ test('w9544: isTestFixtureRepo ignores synthetic test repos in closed ffa-* but 
 
   const w2255 = path.join(ffa, 'w2255-AbC123');
   mkRepo(w2255, 'test@example.com');
-  assert.equal(isTestFixtureRepo(w2255), true);
+  assert.equal(await isTestFixtureRepo(w2255), true);
   assert.equal(await unpushedWorkWhy(w2255), undefined);
 
   const w6998 = path.join(ffa, 'w6998-XyZ789', 'clone');
   mkRepo(w6998, 'real@example.org', path.join(ffa, 'w6998-XyZ789', 'origin.git'));
-  assert.equal(isTestFixtureRepo(w6998), true);
+  assert.equal(await isTestFixtureRepo(w6998), true);
   assert.equal(await unpushedWorkWhy(w6998), undefined);
 
   // Real clone with GitHub remote -> NEVER a fixture, even if cwd is inside ffa-*!
@@ -355,7 +362,7 @@ test('w9544: isTestFixtureRepo ignores synthetic test repos in closed ffa-* but 
   const prevCwd = process.cwd();
   try {
     process.chdir(ffa);
-    assert.equal(isTestFixtureRepo(realClone), false);
+    assert.equal(await isTestFixtureRepo(realClone), false);
   } finally {
     process.chdir(prevCwd);
   }
@@ -364,7 +371,7 @@ test('w9544: isTestFixtureRepo ignores synthetic test repos in closed ffa-* but 
   // Non-fixture local repo without test@example.com -> MUST keep
   const scratchRepo = path.join(ffa, 'my-notes');
   mkRepo(scratchRepo, 'dev@finalfactory.com');
-  assert.equal(isTestFixtureRepo(scratchRepo), false);
+  assert.equal(await isTestFixtureRepo(scratchRepo), false);
   assert.match((await unpushedWorkWhy(scratchRepo)) ?? '', /1 commit on no remote/);
 });
 

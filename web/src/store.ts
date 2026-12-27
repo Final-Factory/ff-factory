@@ -15,6 +15,7 @@ import { readTabsCopy, TABS_COPY_KEY, tabsCopy } from '../../shared/tabsCopy';
 import { partsHave } from '../../shared/pageParts';
 import { applyState, bootFrom, bootQuery, cacheRecord, PAGE_CACHE_READ_WAIT_MS, PAGE_CACHE_SAVE_EVERY_MS, type PageBoot, type PageCacheRecord } from '../../shared/pageCache';
 import { BUILD_META } from '../../shared/freshness';
+import { clearToasts, toast } from './toasts';
 import { clearPageCache, forgetPageCaches, readPageCache, writePageCache } from './pageCache';
 import { BASE, baseOf, keyProject, onBaseChange, PAGE_PATH, PROJECT, SCOPED_NAMES, setBase } from './base';
 
@@ -43,6 +44,8 @@ export interface StoreState {
   tabsPortal?: boolean;
   /** w8946: what /api/projects reports as `current` ('portal' on a portal-only hub, else the hub's built-in project id). */
   tabsCurrent?: string;
+  /** w11643: what waits on this login in the portal's own list, on a portal-only hub: no project's tab holds it. */
+  portalWaiting?: number;
   app: AppState | null;
   /** w6763: `app` is the copy saved at this time (Date.now()), drawn while the first live state is on its way; null once live. */
   shell: number | null;
@@ -57,7 +60,6 @@ export interface StoreState {
   focusRequestId: string | null;
   /** A request on the Dispatcher's "Waiting on input" tab to scroll to (set by a "needs you" item, w1356). */
   focusWaitId: string | null;
-  toasts: Toast[];
   /** A transcript event to scroll to and flash (a search hit). */
   focusEvent: { sessionId: string; seq: number } | null;
   /** The full-size image viewer, when open. */
@@ -85,6 +87,8 @@ export interface StoreState {
   answered: Record<string, AnsweredCard>;
   /** w6825: the Waiting on you list's open card (an OnYouItem key); null opens the first one not yet answered. */
   waitOpen: string | null;
+  /** w9956: how many times a card was asked for, so asking again for the open one still brings it into view and flashes it. */
+  waitOpenN: number;
 }
 
 export interface AnsweredCard {
@@ -112,12 +116,6 @@ export interface LightboxItem {
   video?: boolean;
 }
 
-export interface Toast {
-  id: number;
-  text: string;
-  tone: 'error' | 'info';
-}
-
 let state: StoreState = {
   auth: 'unknown',
   app: null,
@@ -128,7 +126,6 @@ let state: StoreState = {
   loaded: {},
   focusRequestId: null,
   focusWaitId: null,
-  toasts: [],
   lightbox: null,
   focusEvent: null,
   focusDetails: null,
@@ -139,6 +136,7 @@ let state: StoreState = {
   sessionLookups: {},
   answered: {},
   waitOpen: null,
+  waitOpenN: 0,
 };
 
 const listeners = new Set<() => void>();
@@ -187,13 +185,121 @@ export function flushEvents() {
   const events = queue.splice(0);
   batching = true;
   try {
-    for (const ev of events) applyEvent(ev);
+    applyBatch(events);
   } finally {
     batching = false;
   }
   if (dirty) {
     dirty = false;
     listeners.forEach((l) => l());
+  }
+}
+
+/**
+ * Coalesce a frame's burst of server events so rapid session/delta/transcript/machine_stats/work updates
+ * allocate each array or map at most once per frame instead of once per event.
+ */
+function applyBatch(events: ServerEvent[]) {
+  if (events.length === 1) {
+    applyEvent(events[0]);
+    return;
+  }
+  let i = 0;
+  while (i < events.length) {
+    const ev = events[i];
+    if (ev.type === 'delta') {
+      const deltas = new Map<string, string>();
+      while (i < events.length && events[i].type === 'delta') {
+        const d = events[i] as Extract<ServerEvent, { type: 'delta' }>;
+        if (openSessions.has(d.sessionId)) deltas.set(d.sessionId, (deltas.get(d.sessionId) ?? '') + d.text);
+        i++;
+      }
+      if (deltas.size) {
+        set((s) => {
+          const streaming = { ...s.streaming };
+          for (const [id, text] of deltas) streaming[id] = (streaming[id] ?? '') + text;
+          return { streaming };
+        });
+      }
+      continue;
+    }
+    if (ev.type === 'transcript') {
+      const bySession = new Map<string, TranscriptEvent[]>();
+      const clearStream = new Set<string>();
+      while (i < events.length && events[i].type === 'transcript') {
+        const t = events[i] as Extract<ServerEvent, { type: 'transcript' }>;
+        if (openSessions.has(t.sessionId) || state.loaded[t.sessionId]) {
+          let list = bySession.get(t.sessionId);
+          if (!list) {
+            list = [];
+            bySession.set(t.sessionId, list);
+          }
+          list.push(t.event);
+          if (t.event.kind === 'assistant' || t.event.kind === 'result') clearStream.add(t.sessionId);
+        }
+        i++;
+      }
+      if (bySession.size) {
+        set((s) => {
+          const transcripts = { ...s.transcripts };
+          for (const [id, batch] of bySession) transcripts[id] = mergeEvents(s.transcripts[id], batch);
+          let streaming = s.streaming;
+          for (const id of clearStream) streaming = omit(streaming, id);
+          return streaming === s.streaming ? { transcripts } : { transcripts, streaming };
+        });
+      }
+      continue;
+    }
+    if (ev.type === 'session') {
+      const updates = new Map<string, SessionInfo>();
+      while (i < events.length && events[i].type === 'session') {
+        const sEv = events[i] as Extract<ServerEvent, { type: 'session' }>;
+        updates.set(sEv.session.id, sEv.session);
+        i++;
+      }
+      set((s) => {
+        if (!s.app) return {};
+        const sessions = upsertManyById(s.app.sessions, updates);
+        let streaming = s.streaming;
+        for (const sess of updates.values()) {
+          if (TERMINAL.includes(sess.status)) streaming = omit(streaming, sess.id);
+        }
+        const patch: Partial<StoreState> = { app: { ...s.app, sessions } };
+        if (streaming !== s.streaming) patch.streaming = streaming;
+        return patch;
+      });
+      continue;
+    }
+    if (ev.type === 'machine_stats') {
+      const updates = new Map<string, Extract<ServerEvent, { type: 'machine_stats' }>['stats']>();
+      while (i < events.length && events[i].type === 'machine_stats') {
+        const mEv = events[i] as Extract<ServerEvent, { type: 'machine_stats' }>;
+        updates.set(mEv.id, mEv.stats);
+        i++;
+      }
+      set((s) => {
+        if (!s.app) return {};
+        const machineStats = { ...s.app.machineStats };
+        for (const [id, stats] of updates) {
+          if (stats) machineStats[id] = stats;
+          else delete machineStats[id];
+        }
+        return { app: { ...s.app, machineStats } };
+      });
+      continue;
+    }
+    if (ev.type === 'work') {
+      const updates = new Map<string, Extract<ServerEvent, { type: 'work' }>['item']>();
+      while (i < events.length && events[i].type === 'work') {
+        const wEv = events[i] as Extract<ServerEvent, { type: 'work' }>;
+        updates.set(wEv.item.id, wEv.item);
+        i++;
+      }
+      set((s) => (s.app ? { app: { ...s.app, work: upsertManyById(s.app.work ?? [], updates) } } : {}));
+      continue;
+    }
+    applyEvent(ev);
+    i++;
   }
 }
 
@@ -217,6 +323,9 @@ export function useStore<T>(selector: (s: StoreState) => T): T {
 }
 
 const indexes = new WeakMap<SessionInfo[], Map<string, SessionInfo>>();
+const positions = new WeakMap<SessionInfo[], Map<string, number>>();
+const opsCache = new WeakMap<SessionInfo[], SessionInfo | null>();
+const personalOrchCache = new WeakMap<SessionInfo[], SessionInfo[]>();
 
 /** Sessions by id, built once per sessions list (a portal holds thousands: never look them up with find). */
 export function sessionIndex(sessions: SessionInfo[]): Map<string, SessionInfo> {
@@ -226,6 +335,39 @@ export function sessionIndex(sessions: SessionInfo[]): Map<string, SessionInfo> 
     indexes.set(sessions, m);
   }
   return m;
+}
+
+function sessionPos(sessions: SessionInfo[]): Map<string, number> {
+  let m = positions.get(sessions);
+  if (!m) {
+    m = new Map();
+    for (let i = 0; i < sessions.length; i++) m.set(sessions[i].id, i);
+    positions.set(sessions, m);
+  }
+  return m;
+}
+
+/** The one orchestration worker (kind === 'ops'), cached per sessions list. */
+export function opsSession(sessions: SessionInfo[]): SessionInfo | undefined {
+  let hit = opsCache.get(sessions);
+  if (hit === undefined) {
+    hit = sessions.find((s) => s.kind === 'ops') ?? null;
+    opsCache.set(sessions, hit);
+  }
+  return hit ?? undefined;
+}
+
+/** Personal project orchestrators, cached per sessions list so Sidebar and chat routes never scan 7,000 sessions. */
+export function personalOrchestrators(sessions: SessionInfo[]): SessionInfo[] {
+  let list = personalOrchCache.get(sessions);
+  if (!list) {
+    list = [];
+    for (const s of sessions) {
+      if (s.kind === 'orchestrator' && s.orchestratorRole === 'personal' && !s.portal) list.push(s);
+    }
+    personalOrchCache.set(sessions, list);
+  }
+  return list;
 }
 
 /** The sessions with these ids, in that order, skipping any that are gone. */
@@ -246,6 +388,31 @@ function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
   if (i === -1) return [...list, item];
   const next = list.slice();
   next[i] = item;
+  return next;
+}
+
+function upsertSessionById(list: SessionInfo[], item: SessionInfo): SessionInfo[] {
+  const idx = sessionPos(list).get(item.id);
+  if (idx === undefined) return [...list, item];
+  const next = list.slice();
+  next[idx] = item;
+  return next;
+}
+
+function upsertManyById<T extends { id: string }>(list: T[], updates: Map<string, T>): T[] {
+  if (!updates.size) return list;
+  const next = list.slice();
+  const pos = new Map<string, number>();
+  for (let i = 0; i < next.length; i++) pos.set(next[i].id, i);
+  for (const [id, item] of updates) {
+    const idx = pos.get(id);
+    if (idx === undefined) {
+      pos.set(id, next.length);
+      next.push(item);
+    } else {
+      next[idx] = item;
+    }
+  }
   return next;
 }
 
@@ -361,7 +528,7 @@ function applyEvent(ev: ServerEvent) {
     case 'session':
       set((s) => {
         if (!s.app) return {};
-        const patch: Partial<StoreState> = { app: { ...s.app, sessions: upsertById(s.app.sessions, ev.session) } };
+        const patch: Partial<StoreState> = { app: { ...s.app, sessions: upsertSessionById(s.app.sessions, ev.session) } };
         if (TERMINAL.includes(ev.session.status)) patch.streaming = omit(s.streaming, ev.session.id);
         return patch;
       });
@@ -541,7 +708,7 @@ setUnauthorizedHandler(() => {
   // w8938: the login is gone, and so is its tab bar: whoever signs in next is asked for theirs.
   forgetTabs();
   forgetPortalUrls();
-  set({ auth: 'needed', shell: null, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined });
+  set({ auth: 'needed', shell: null, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined, portalWaiting: undefined });
 });
 
 // w8913: a good login with no grant to this project (removed while the page was open, or never given): no socket, no state;
@@ -593,9 +760,30 @@ function loadTabs() {
 
 /** w8913 S2c: ask again for the tab bar's counts (what waits on you in each project) every minute, and when the page comes back. */
 let tabsTimer: ReturnType<typeof setInterval> | undefined;
+const TABS_MARK_MS = 5000;
+/** The mark that came with the bar's counts (GET /api/projects). */
+let tabsMark: string | undefined;
+let markAsked = false;
+function checkTabsMark() {
+  if (markAsked || !state.tabs || state.auth === 'needed') return;
+  markAsked = true;
+  api
+    .projectsMark()
+    .then(
+      (r) => {
+        // The bar's own answer brings its mark, so one that fails is asked for again.
+        if (r.mark !== tabsMark) refreshTabs();
+      },
+      // An older hub, or none just now: the minute's poll still asks.
+      () => undefined,
+    )
+    .finally(() => (markAsked = false));
+}
 function refreshTabsLater() {
   if (tabsTimer) return;
   tabsTimer = setInterval(() => document.visibilityState === 'visible' && refreshTabs(), 60_000);
+  // w11643 (lothsahn: "Still says 1"): a card answered or closed in another project shows here within seconds.
+  setInterval(() => document.visibilityState === 'visible' && checkTabsMark(), TABS_MARK_MS);
   window.addEventListener('focus', () => refreshTabs());
 }
 
@@ -605,10 +793,25 @@ function refreshTabsLater() {
  * so its tab badge moves with the cards, not at the next minute's poll. `base` is the page's PageBaseContext ('' for the hub).
  */
 export function setTabWaiting(base: string, waiting: number) {
-  set((s) => {
-    const tabs = tabsWithWaiting(s.tabs, base, waiting);
-    return tabs ? { tabs } : {};
-  });
+  shownWaiting = { base, waiting };
+  set((s) => withShownWaiting(s));
+}
+
+/** The page that said it is no longer shown: the hub's count stands for it again. */
+export function forgetTabWaiting(base: string) {
+  if (shownWaiting?.base === base) shownWaiting = undefined;
+}
+
+/** The shown page's own count, kept so an answer of the hub that was on its way before a click does not bring the old one back. */
+let shownWaiting: { base: string; waiting: number } | undefined;
+
+/** `s` with the shown page's count in place of the hub's: its project's tab, or (w11643) the portal's own on a portal-only hub. */
+function withShownWaiting(s: Pick<StoreState, 'tabs' | 'tabsCurrent' | 'tabsPortal' | 'portalWaiting'>): Partial<StoreState> {
+  if (!shownWaiting) return {};
+  const { base, waiting } = shownWaiting;
+  if (base === '' && s.tabsCurrent === 'portal') return s.tabsPortal && s.portalWaiting !== waiting ? { portalWaiting: waiting } : {};
+  const tabs = tabsWithWaiting(s.tabs, base, waiting);
+  return tabs ? { tabs } : {};
 }
 
 export function refreshTabs() {
@@ -619,7 +822,9 @@ export function refreshTabs() {
       // Not on a page that signed out meanwhile, or that someone else signed in to since: an answer still on its way
       // is the last person's.
       if (my !== tabsEpoch || state.auth === 'needed') return;
-      set({ tabs: r.projects, tabsAdmin: !!r.admin, tabsPortal: !!r.portal, tabsCurrent: r.current });
+      if (r.mark) tabsMark = r.mark;
+      const bar = { tabs: r.projects, tabsAdmin: !!r.admin, tabsPortal: !!r.portal, tabsCurrent: r.current, portalWaiting: r.portalWaiting };
+      set({ ...bar, ...withShownWaiting(bar) });
       saveTabs(r.user);
       if (r.user) readAhead(r.projects, r.user);
       forgetProjects(new Set(r.projects.map((p) => p.id)));
@@ -800,7 +1005,11 @@ function forgetPageCache(signedOut = false) {
   // The other projects' pages kept mounted were this login's (w8989).
   forgetKeptLive();
   // The other projects' chats kept for a tab switch were this login's: the next one starts with none.
-  if (signedOut) forgetKeptChats();
+  if (signedOut) {
+    forgetKeptChats();
+    // And so were the errors still up.
+    clearToasts();
+  }
 }
 
 // A tab being hidden or closed saves what it shows now (the next load then lays the least on it); one coming back saves as it changes.
@@ -819,9 +1028,10 @@ async function fetchSessions(ids: string[], extra: boolean) {
       if (extra) for (const id of found) fetchedSessions.add(id);
       set((s) => {
         if (!s.app) return {};
-        let sessions = s.app.sessions;
+        const byId = sessionIndex(s.app.sessions);
         // A live event may have brought a newer copy meanwhile: that one stays.
-        for (const x of got) if (!sessions.some((y) => y.id === x.id)) sessions = [...sessions, x];
+        const added = got.filter((x) => !byId.has(x.id));
+        const sessions = added.length ? [...s.app.sessions, ...added] : s.app.sessions;
         const sessionLookups = { ...s.sessionLookups };
         for (const id of chunk) {
           if (found.has(id)) delete sessionLookups[id];
@@ -838,7 +1048,8 @@ async function fetchSessions(ids: string[], extra: boolean) {
 
 /** Older sessions a place lists ("+N older", w5907): fetched once, then shown with the rest. */
 export function loadSessions(ids: string[]) {
-  const want = ids.filter((id) => !state.sessionLookups[id] && !state.app?.sessions.some((s) => s.id === id));
+  const byId = state.app ? sessionIndex(state.app.sessions) : undefined;
+  const want = ids.filter((id) => !state.sessionLookups[id] && !byId?.has(id));
   if (!want.length) return;
   set((s) => ({ sessionLookups: { ...s.sessionLookups, ...Object.fromEntries(want.map((id) => [id, 'loading' as const])) } }));
   void fetchSessions(want, true);
@@ -849,7 +1060,7 @@ export function loadSessions(ids: string[]) {
  * fetch it. Call from an effect; sessionLookups says `loading` meanwhile and `none` when the server has no such session.
  */
 export function wantSession(id: string | undefined) {
-  if (!id || !state.app || state.app.sessions.some((s) => s.id === id) || state.sessionLookups[id]) return;
+  if (!id || !state.app || sessionIndex(state.app.sessions).has(id) || state.sessionLookups[id]) return;
   set((s) => ({ sessionLookups: { ...s.sessionLookups, [id]: 'loading' } }));
   void fetchSessions([id], true);
 }
@@ -1093,6 +1304,7 @@ function returnTo(live: LivePage) {
     tabsAdmin: state.tabsAdmin,
     tabsPortal: state.tabsPortal,
     tabsCurrent: state.tabsCurrent,
+    portalWaiting: state.portalWaiting,
     ws: 'closed',
     drawer: false,
     shell: live.state.shell ?? live.leftAt,
@@ -1194,7 +1406,7 @@ export async function logout() {
     forgetPageCache(true);
     forgetTabs();
     forgetPortalUrls();
-    set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
+    set({ auth: 'needed', me: undefined, tabs: undefined, tabsAdmin: undefined, tabsPortal: undefined, tabsCurrent: undefined, portalWaiting: undefined, shell: null, transcripts: {}, loaded: {}, streaming: {} });
   }
 }
 
@@ -1241,7 +1453,7 @@ export function noteAnswered(cardId: string, question: string, text: string) {
 
 /** w6825: open this item's card in the Waiting on you list (null: the first one not answered). */
 export function openWait(key: string | null) {
-  set({ waitOpen: key });
+  set((s) => ({ waitOpen: key, waitOpenN: s.waitOpenN + 1 }));
 }
 
 /** Open the details of this sandbox or machine when its page shows (null: done). */
@@ -1334,12 +1546,7 @@ export function closeLightbox() {
   set({ lightbox: null });
 }
 
-let toastSeq = 0;
-export function toast(text: string, tone: Toast['tone'] = 'info') {
-  const id = ++toastSeq;
-  set((s) => ({ toasts: [...s.toasts, { id, text, tone }] }));
-  setTimeout(() => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })), tone === 'error' ? 7000 : 3500);
-}
+export { toast };
 
 export function toastError(e: unknown) {
   if (e instanceof UnauthorizedError) return;

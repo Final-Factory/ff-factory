@@ -81,3 +81,63 @@ test('w5067 font atlas: any other change, a static font, or no change is not noi
   assert.equal(fontAtlasNoise(head, `${head}--- !u!28 &99\nTexture2D:\n  m_Name: Atlas 2\n`), false, 'a second atlas texture added');
   assert.equal(fontAtlasNoise('%YAML 1.1\n--- !u!21 &1\nMaterial:\n  m_Name: M\n', '%YAML 1.1\n--- !u!21 &1\nMaterial:\n  m_Name: N\n'), false, 'not a font asset');
 });
+
+// Exact appended URP AssetVersion block from e088ee96a0 (w9786 / PR #4793, CircuitModule2ConnectorItemCircuitModuleMaterialGlow.mat).
+const URP_ASSET_VERSION_LINES = [
+  '--- !u!114 &3802068765536429219',
+  'MonoBehaviour:',
+  '  m_ObjectHideFlags: 11',
+  '  m_CorrespondingSourceObject: {fileID: 0}',
+  '  m_PrefabInstance: {fileID: 0}',
+  '  m_PrefabAsset: {fileID: 0}',
+  '  m_GameObject: {fileID: 0}',
+  '  m_Enabled: 1',
+  '  m_EditorHideFlags: 0',
+  '  m_Script: {fileID: 11500000, guid: d0353a89b1f911e48b9e16bdc9f2e058, type: 3}',
+  '  m_Name: ',
+  '  m_EditorClassIdentifier: Unity.RenderPipelines.Universal.Editor::UnityEditor.Rendering.Universal.AssetVersion',
+  '  version: 10',
+];
+
+test('w10063 editor noise: appended URP AssetVersion block in .mat and URPProjectSettings.asset rewrites are noise', () => {
+  const matFile = 'Assets/Art/Models/ConnectorItems/CircuitModule2ConnectorItemCircuitModuleMaterialGlow.mat';
+  const matDiff = diff(matFile, [[], URP_ASSET_VERSION_LINES]);
+  assert.deepEqual(noiseFiles(matDiff), [matFile], 'appended URP AssetVersion block alone is noise');
+  assert.deepEqual(noiseFiles(diff(matFile, FLIP, [[], URP_ASSET_VERSION_LINES])), [matFile], 'AssetVersion combined with other .mat noise is noise');
+  // Real change alongside AssetVersion, or a MonoBehaviour with a different script GUID, is kept.
+  assert.deepEqual(
+    noiseFiles(diff(matFile, [['    - _Color: {r: 1, g: 0, b: 0, a: 1}'], ['    - _Color: {r: 0, g: 1, b: 0, a: 1}']], [[], URP_ASSET_VERSION_LINES])),
+    [],
+    'real material change beside AssetVersion is not noise',
+  );
+  const otherMono = URP_ASSET_VERSION_LINES.map((l) => l.replace('d0353a89b1f911e48b9e16bdc9f2e058', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'));
+  assert.deepEqual(noiseFiles(diff(matFile, [[], otherMono])), [], 'unknown MonoBehaviour script GUID is not noise');
+  assert.deepEqual(noiseFiles(diff(matFile, [URP_ASSET_VERSION_LINES, []])), [], 'removing AssetVersion (a revert) is not noise');
+
+  // ProjectSettings/URPProjectSettings.asset: e088ee96a0 added m_ProjectSettingFolderPath: URPDefaultResources.
+  const urpSettings = 'ProjectSettings/URPProjectSettings.asset';
+  assert.deepEqual(noiseFiles(diff(urpSettings, [[], ['  m_ProjectSettingFolderPath: URPDefaultResources']])), [urpSettings]);
+  assert.deepEqual(
+    noiseFiles(
+      diff(
+        urpSettings,
+        [['  m_EditorClassIdentifier: '], ['  m_EditorClassIdentifier: Unity.RenderPipelines.Universal.Editor::UnityEditor.Rendering.Universal.URPProjectSettings']],
+        [[], ['  m_ProjectSettingFolderPath: URPDefaultResources']],
+      ),
+    ),
+    [urpSettings],
+  );
+  // Empty m_ProjectSettingFolderPath filled with URPDefaultResources is also noise; overwriting a non-empty folder is kept.
+  assert.deepEqual(
+    noiseFiles(diff(urpSettings, [['  m_ProjectSettingFolderPath: '], ['  m_ProjectSettingFolderPath: URPDefaultResources']])),
+    [urpSettings],
+  );
+  assert.deepEqual(
+    noiseFiles(diff(urpSettings, [['  m_ProjectSettingFolderPath: CustomResources'], ['  m_ProjectSettingFolderPath: URPDefaultResources']])),
+    [],
+  );
+  // Real changes to URPProjectSettings.asset (e.g. a Unity upgrade bumping m_LastMaterialVersion or a custom folder) are kept.
+  assert.deepEqual(noiseFiles(diff(urpSettings, [['  m_LastMaterialVersion: 10'], ['  m_LastMaterialVersion: 11']])), []);
+  assert.deepEqual(noiseFiles(diff(urpSettings, [[], ['  m_ProjectSettingFolderPath: CustomResources']])), []);
+  assert.deepEqual(noiseFiles(diff('Assets/Other.asset', [[], ['  m_ProjectSettingFolderPath: URPDefaultResources']])), []);
+});

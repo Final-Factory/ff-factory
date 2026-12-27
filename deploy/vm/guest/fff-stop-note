@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# fff-portal.service's ExecStop, as root (w11015): one journal line saying what was asking systemd to stop the portal. On
+# 2026-12-24 11:01:12Z something restarted it in the middle of an update, and nothing recorded what. Whoever asked is
+# usually still waiting for the stop (systemctl, needrestart), so it is in the process table now and gone a minute later.
+# Process names only, never their arguments (those can hold tokens). It changes nothing and must not hold up the stop.
+set -o nounset
+# systemd also runs ExecStop after the server left by itself (a drained restart, a crash); $MAINPID is set only when
+# somebody asked for the stop.
+[ -n "${MAINPID:-}" ] || exit 0
+history=${FFF_APT_HISTORY:-/var/log/apt/history.log}
+who=$(timeout 5 "${FFF_PS:-ps}" -eo pid=,ppid=,comm= 2>/dev/null | awk '
+  { pid = $1; parent[pid] = $2; $1 = ""; $2 = ""; sub(/^ +/, ""); name[pid] = $0 }
+  END {
+    for (p in name) if (name[p] ~ /^(systemctl|needrestart|unattended-upgr|apt|apt-get|apt\.systemd\.dai|dpkg|fffctl|fff-update|fff-health|fff-watchdog|shutdown|reboot)$/) {
+      line = name[p]; q = parent[p]
+      for (i = 0; i < 8 && q > 1 && (q in name); i++) { line = line " < " name[q]; q = parent[q] }
+      print line
+    }
+  }' | sort -u | paste -sd ';' - | sed 's/;/; /g')
+apt=$(timeout 5 tail -n 200 "$history" 2>/dev/null | awk '/^Start-Date:/ { at = $2 " " $3; done = "" } /^End-Date:/ { done = $2 " " $3 } END { if (at) print at (done ? ", ended " done : ", not ended") }')
+echo "fff-stop-note: systemd was asked to stop the portal; running now (each with its parents): ${who:-none of systemctl, needrestart, apt, dpkg, fffctl, fff-*}; the last package change (local time): ${apt:-none found}"
+exit 0

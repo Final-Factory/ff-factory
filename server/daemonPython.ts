@@ -15,7 +15,6 @@ export { DAEMON_PYTHON, DAEMON_PYTHON_FOLDER } from './daemonPythonPin.ts';
 
 /** `<daemon folder>\python-<version>`: in the daemon's folder, which no daemon labels Low and no worker can write. */
 export const daemonPythonDir = (daemonDir: string) => path.join(daemonDir, DAEMON_PYTHON_FOLDER);
-export const daemonPythonExe = (daemonDir: string) => path.join(daemonPythonDir(daemonDir), 'python.exe');
 /** Where the pinned package is kept for the next update, so one that already has it needs no network. */
 export const daemonPythonKeep = (daemonDir: string) => path.join(daemonDir, 'python-package');
 

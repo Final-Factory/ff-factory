@@ -1,16 +1,24 @@
+import { execFileOffThread } from './spawnThread.ts';
+import { unknownWorkerWhy } from './knownWorker.ts';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { gitExecFile } from './safeGit.ts';
+import { fileURLToPath } from 'node:url';
+import { gitExecFile, isScanTimeout, NO_GIT_REWRITES, workersReach } from './safeGit.ts';
 import type { CleanupPolicy } from './config.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from '../shared/types.ts';
 import type { StaleOutputSettings } from './staleOutput.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
-import { idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, staleCacheEntries } from './cacheTrim.ts';
-import { renameAway } from './renameAway.ts';
+import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, projectOpen, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
+import { fencedFiles, safeRename, safeUnlink } from './fencedFiles.ts';
+import { PACK_MARK, namedGitDir, packUnchecked, removeTree, renameAway, type Unlock, withoutCleanSuffix } from './renameAway.ts';
+import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
-import { isLink } from './fsLink.ts';
+import { isLink, removeLink } from './fsLink.ts';
+import { startCheck } from './startChecks.ts';
+import { AFTER_BORROWERS, borrowersFirst, type Borrowers } from './borrowers.ts';
+import { boundedDeletes, journaled, passJournal, type DeleteJournal, type JournalItem } from './cleanupJournal.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
 import { daemonTempDir, systemTempDir, systemTempEnv } from '../machine/daemonTemp.ts';
 
@@ -50,6 +58,8 @@ export interface CleanupEnv {
   sandboxRoots?: string[];
   /** Folders of sandboxes whose Unity Library caches (BuildCache, BurstCache) are capped and aged out (w898). */
   cacheRoots?: string[];
+  /** What a low pass does with those sandboxes' superseded scene archives (staleOutput.ts sceneArchives, w10378); absent: warn. */
+  sceneArchives?: 'off' | 'warn' | 'on';
   /** The game's data roots a worker install gives its editors and players (FF_GAME_DATA_DIR, w5306): their playtest sessions age out. */
   gameDataRoots?: string[];
 }
@@ -102,12 +112,18 @@ export interface CleanupRule {
    * w9081), as one item for the JIT folder with the idle files as its members (one log line, with the bytes freed).
    */
   idleJitEntries?: boolean;
+  /** `dir` is a Unity project's Library: packed scene archives its last player build does not name go (cacheTrim.ts supersededArchives, w10378). */
+  supersededArchives?: boolean;
+  /** Warn-first: what the rule picks is measured and logged as planned, never removed. */
+  warnOnly?: boolean;
   /** Of all the folders `dir` expands to, only the one whose project was opened longest ago (staleUnityLibraries' measure). */
   idlestOnly?: boolean;
 }
 
 /** What never goes: known paths (and whatever holds them), paths agents use now, and the home folder itself. */
 export interface CleanupGuard {
+  /** w11600: told of each item right before its delete; what it answers is called once the item is gone. */
+  deleting?: (it: CleanupItem) => Promise<(() => void) | undefined>;
   keep: string[];
   inUse: string[];
   home: string;
@@ -116,6 +132,50 @@ export interface CleanupGuard {
    * since the worker comes back to them (a wait for CI, a person, a pause).
    */
   resumable?: string[];
+  /** The portal has not yet said which stopped workers a request waits for (w10337): any slot's holder counts as one of them. */
+  waitersUnknown?: boolean;
+  /**
+   * w11545: the workers' temp folders, for two rules that no pass, step or relaxed guard may go around: one whose worker
+   * this portal does not know is kept, and all are kept while stale output is on dry-run. Absent: neither rule (tests, scripts).
+   */
+  workerTemps?: WorkerTemps;
+  /** w11563: the sandboxes that may hold work of a worker this portal does not know: no rule or relaxed guard deletes anything in one. */
+  keptSandboxes?: { path: string; why: string }[];
+  /** Who borrows git objects from whom in the install folder (w11049): a folder that a clone staying behind borrows from is kept. */
+  borrowers?: Borrowers;
+  /** Windows: opens the locked folders of what is being deleted (w11194, machine/shutFolders.ts unlockDoomed). */
+  unlock?: Unlock;
+  /** Gives this account the right to read what is locked in a closed worker's temp folder, so that it can be judged (w11194, machine/shutFolders.ts openShut); whether it may be worth another look. */
+  openWhole?: (dir: string) => Promise<boolean>;
+}
+
+export interface WorkerTemps {
+  /** The folders that hold them (<root>/tmp, <root>/tmp-medium). */
+  roots: string[];
+  /** Whether this daemon's own portal knows the worker, running or finished. */
+  known: (id: string) => boolean;
+  /** Stale output is on dry-run: no worker's folder, nor anything in one, is deleted. */
+  keepAll?: boolean;
+}
+
+/**
+ * w11545: why the worker's temp folder that `p` is, lies in or holds is kept, or undefined. After Final Factory moved to its own
+ * portal, the old portal knew nothing of the moved workers, and their folders were judged those of finished workers and deleted.
+ */
+export function workerTempWhy(p: string, w: WorkerTemps | undefined): string | undefined {
+  if (!w) return undefined;
+  const n = norm(p);
+  for (const root of w.roots) {
+    const r = norm(root);
+    if (r === n || r.startsWith(n + '/')) return "the workers' temp folders are in it";
+    if (!n.startsWith(r + '/')) continue;
+    // A removal under way or stuck renamed it: ffa-<id>.ffclean-<ms> (server/renameAway.ts).
+    const id = /^ffa-(.+?)(?:\.ffclean-\d+)*$/i.exec(n.slice(r.length + 1).split('/')[0]!)?.[1];
+    if (!id) continue;
+    if (!w.known(id)) return unknownWorkerWhy(id);
+    if (w.keepAll) return "a worker's temp folder, and stale output is on dry-run: no pass deletes one";
+  }
+  return undefined;
 }
 
 export interface CleanupItem {
@@ -129,18 +189,31 @@ export interface CleanupItem {
    * resumable entries for that folder cover the folder itself and what holds it, not this item inside it.
    */
   inSession?: string;
+  /** w11175: `path` is a link, and only the link goes (fsLink.ts removeLink); one that is a folder by then stays. */
+  link?: true;
   /**
    * Remove these entries inside `path` instead of `path` itself (w4258: a cargo target's stale units, server/cargoGraphSweep.ts):
    * one item and one log line for thousands of files, each removed on its own, and one in use skipped alone.
    */
   members?: string[];
+  /** Set only for the look after the rename of a released ffu slot's target (w10337) or a nested one (w10356): the name it has until it is deleted or put back. */
+  movedTo?: string;
+  /** Those of `members` that are asked about again, each by itself, right before their rename (w10356: a busy slot's nested targets). */
+  recheck?: string[];
   /** An ffu-runner-work item: its runner's folder, so a job started since the plan is found again right before the rename (w5502). */
   runner?: string;
   /**
    * An ffu slot target taken in a pass's first step (w6044): the slot's holder and take time when it was planned, so a worker
    * that took the slot since, or a cargo build started in it, keeps it right before the rename (ffuSlotBusyNow).
    */
-  ffuSlot?: { id: string; mark: string };
+  /** `strict` (w10337): judged by the last step's stricter rules (InstallLeftoverInput.floor). */
+  ffuSlot?: { id: string; mark: string; strict?: true };
+  /** w11194: of a worker that said DONE itself: no check for unsaved work, so who it is and who uses it is asked again around the rename. */
+  saidDone?: true;
+  /** Of a warn-first rule (w10378): said as planned, never removed. */
+  warnOnly?: boolean;
+  /** A superseded scene archive's write time: they go last, oldest first, whichever sandbox they are in. */
+  archiveAt?: number;
 }
 
 export interface CleanupRun {
@@ -222,6 +295,8 @@ const PROTECTED_SEGMENTS: [RegExp, string][] = [
   [/^(steam|steamapps|steamlibrary)$/, 'a Steam install'],
   [/^(unity ?hub(\.app)?|unity\.app)$|^\d{4}\.\d+\.\d+[abfp]\d+$/, 'a Unity install'],
 ];
+/** Whether a file or folder's name says that it holds a secret. */
+export const looksSecret = (name: string) => SECRET_NAME.test(name.toLowerCase());
 const SECRET_NAME = /secret|credential|password|\.pem$|\.key$|\.p12$|\.pfx$|^id_(rsa|dsa|ecdsa|ed25519)|^\.env(\.|$)|\.keychain/;
 const SYSTEM_TOP_WIN = new Set(['windows', 'program files', 'program files (x86)', 'programdata', 'recovery', 'system volume information', '$recycle.bin']);
 const SYSTEM_TOP_POSIX = new Set(['applications', 'system', 'library', 'usr', 'bin', 'sbin', 'etc', 'opt', 'cores', 'volumes']);
@@ -260,6 +335,9 @@ export function neverDelete(p: string, g: CleanupGuard, opts: { claudeWorktrees?
   if (n === home || home.startsWith(n + '/')) return 'the home folder or a folder holding it';
   if (norm(Pp.dirname(Pp.resolve(p))) === home) return 'a top-level folder of the home folder';
   if ((win ? SYSTEM_TOP_WIN : SYSTEM_TOP_POSIX).has(parts[win ? 1 : 0])) return 'a system folder';
+  const worker = workerTempWhy(p, g.workerTemps);
+  if (worker) return worker;
+  for (const k of g.keptSandboxes ?? []) if (within(p, k.path) || within(k.path, p)) return `${k.path}: ${k.why}`;
   for (const k of g.keep) if (k && (within(p, k) || within(k, p))) return `kept (${k})`;
   for (const k of g.inUse) if (k && (within(p, k) || within(k, p))) return `in use by a running agent (${k})`;
   for (const k of g.resumable ?? []) if (k && (within(p, k) || within(k, p))) return `a stopped session's folder that its open request will resume (${k})`;
@@ -268,12 +346,21 @@ export function neverDelete(p: string, g: CleanupGuard, opts: { claudeWorktrees?
   if (seg) return seg;
   const base = parts[parts.length - 1];
   if (/\.(vhdx?|avhdx)$/.test(base)) return 'a virtual disk';
-  if (SECRET_NAME.test(base)) return 'looks like a secret';
+  if (looksSecret(base)) return 'looks like a secret';
   return undefined;
 }
 
 /** Whether `p` is strictly inside `root` (the root itself is not); a list of roots: inside any of them. */
 export const strictlyWithin = (p: string, root: string | string[]) => [root].flat().some((r) => norm(p).startsWith(norm(r) + '/'));
+
+/**
+ * w10985: what a pass kept inside the install folder first, else in the given order. Its first 50 are shown, and on m3 folders
+ * outside the install folder, which no pass may remove, filled all 50, so nothing said why a closed worker's folder stayed.
+ */
+export function listedFirst<T extends { path: string }>(listed: T[], root: string | undefined): T[] {
+  if (!root) return listed;
+  return [...listed.filter((l) => within(l.path, root)), ...listed.filter((l) => !within(l.path, root))];
+}
 
 /** Why a pass only lists an item outside the worker install folder (w896). */
 export const OUTSIDE_ROOT_WHY = 'outside the worker install folder: clean-up deletes only inside it, so this is measured and listed, not removed';
@@ -299,8 +386,8 @@ const H = 1;
 const D = 24;
 export { LIBRARY_CACHES };
 
-/** w7241, w8348: what the daemon keeps in its own temp folder (<root>/tmp-daemon) that temp-old never ages out. */
-export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', '*.migrated'];
+/** w7241, w8348, w11561 (closed-temp: the archives of closed workers' folders, each the only copy): what the daemon keeps in its own temp folder (<root>/tmp-daemon) that temp-old never ages out. */
+export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', 'abandoned-git-looks*.json', '*.migrated', 'closed-temp', 'sandbox-files'];
 
 /**
  * The built-in rules for a platform plus the policy's own (temp scratch, agent clones, age rules). Folders that
@@ -349,6 +436,9 @@ export function cleanupRules(env: CleanupEnv, policy: CleanupPolicy): CleanupRul
     // w9081: the editor's Burst JIT libraries (BurstCache/JIT) nobody loaded for 14 days. Before this only `ff-leftovers` took
     // them; biscuit's slot1 kept 20.7 GB of 14-28-day-idle Linux .so files through every hourly and low pass (2026-12-12).
     rules.push({ ...common, id: 'sandbox-lib-jit-idle', idleJitEntries: true, what: "a sandbox's Burst JIT libraries nobody loaded for days" });
+    // w10378: scene archives of earlier player builds (120-165 MB each; biscuit's slot1 held 19.1 GB). Only while space is low.
+    const archives = env.sceneArchives ?? 'warn';
+    if (archives !== 'off') rules.push({ ...common, id: 'sandbox-lib-scene-archives', supersededArchives: true, when: 'low', ...(archives === 'warn' ? { warnOnly: true } : {}), what: "a sandbox's scene archive of an earlier player build" });
     rules.push({ ...common, id: 'sandbox-lib-cache-last-resort', names: [...LIBRARY_CACHES], when: 'critical', idlestOnly: true, what: "the Unity build caches of the sandbox opened longest ago (the disk is critically low; rebuilt on demand)" });
   }
   rules.push({ id: 'worker-archives', dir: j(env.home, 'ff-worker'), names: ['*.tar', '*.tgz', '*.tar.gz', '*.zip', '*.bundle'], olderThanHours: policy.buildsOlderThanDays * D, what: 'a build or bundle archive' });
@@ -405,48 +495,54 @@ export function cleanupRules(env: CleanupEnv, policy: CleanupPolicy): CleanupRul
 // ---------------------------------------------------------------- planning
 
 /** Whether a clone has work that exists nowhere else: uncommitted changes or commits no remote has. Unknown counts as yes. */
-export async function hasLocalWork(dir: string, timeoutMs = 15_000): Promise<boolean> {
-  return (await localWorkWhy(dir, timeoutMs)) !== undefined;
+export async function hasLocalWork(dir: string, timeoutMs = 15_000, gone?: string): Promise<boolean> {
+  return (await localWorkWhy(dir, timeoutMs, 0, gone)) !== undefined;
 }
 
 /**
  * What work a clone holds that exists nowhere else, in words ("3 uncommitted changes, 2 commits on no remote, 1 stash"), or
  * undefined when it holds none. Unknown counts as work. A stash counts (w1387): it is work set aside, and no remote has it.
  * A linked worktree's stashes are its main clone's (refs/stash is shared), so they keep the main clone, not the worktree.
+ * `gone`: the folder that is to be removed with it (default: the repository alone), whose own repositories prove nothing.
  */
-export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): Promise<string | undefined> {
-  const git = (...a: string[]) =>
-    new Promise<string>((resolve, reject) =>
-      // --no-optional-locks: status must not rewrite .git/index, or the clone looks touched and never ages out.
-      gitExecFile(['--no-optional-locks', '-C', dir, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
-    );
+export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0, gone?: string): Promise<string | undefined> {
+  const git = askGit(dir, timeoutMs);
   const n = (k: number, one: string, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
+  // No files to be uncommitted, and `status` refuses one (w11008).
+  if (isBareRepo(dir)) return unpushedWorkWhy(dir, timeoutMs, depth, gone);
   try {
     const work: string[] = [];
     const status = await git('status', '--porcelain');
     const changes = status ? await realChanges(dir, status.split('\n'), Math.max(timeoutMs, 60_000)) : 0;
     if (changes) work.push(n(changes, 'uncommitted change'));
-    let ahead = Number(await git('rev-list', '--count', 'HEAD', '--not', '--remotes'));
+    const proof = await remoteProof(dir, git, timeoutMs, gone ?? dir);
+    let ahead = Number(await git('rev-list', '--count', 'HEAD', '--not', ...proof.not));
     // The clone's own remote refs are a snapshot from its last fetch, and a clone of a sandbox only sees the sandbox's
     // heads: pushed commits counted as "on no remote" (w3180). Recount against what each remote holds now, read without
     // fetching (a fetch writes into the clone, which then never ages out).
-    if (ahead > 0) ahead = await aheadOfRemotesNow(dir, ahead, git, timeoutMs);
+    if (ahead > 0) ahead = await aheadOfRemotesNow(dir, ahead, git, timeoutMs, proof);
     if (ahead > 0) work.push(n(ahead, 'commit', 'commits') + ' on no remote');
     const [gitDir, common] = (await git('rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')).split('\n');
     if (gitDir === common) {
       const stashes = await git('stash', 'list');
       if (stashes) work.push(n(stashes.split('\n').length, 'stash', 'stashes'));
+      for (const look of [otherRefWork, worktreeWork]) {
+        const other = await look(dir, git, timeoutMs, proof);
+        if (other) work.push(other);
+      }
     }
-    work.push(...(await submoduleWorkWhy(dir, localWorkWhy, timeoutMs, depth, false)));
+    work.push(...(await submoduleWorkWhy(dir, localWorkWhy, timeoutMs, depth, false, gone)));
+    if (work.length && proof.cut) work.push(GIT_NOT_RUN);
     return work.length ? work.join(', ') : undefined;
   } catch (e) {
+    if (gitDidNotRun(e)) return GIT_NOT_RUN;
     return `its git state could not be read (${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 120)})`;
   }
 }
 
 /**
- * What work a clone of a worker whose requests all closed holds that exists nowhere else (w3656): commits on no remote and
- * stashes only. Uncommitted changes do not count there: the request closed, so what it meant to keep was pushed or dropped,
+ * What work a clone of a worker whose requests all closed holds that exists nowhere else (w3656): commits on no remote (of
+ * HEAD, or of any other branch or tag: w10337) and stashes only. Uncommitted changes are closedWorkWhy's to find (w11545), which decides what goes. They did not count until then: the request closed, so what it meant to keep was pushed or dropped,
  * and LothDesktop kept 13.3 GB for "1 uncommitted change" (ffa-6b25d859/clone-3286) and 8.5 GB for 43,754 of them. A git
  * that cannot read the clone counts as no work either (a dozen red/green checkout copies on LothDesktop were kept forever
  * as "its git state could not be read"); only a count git gives keeps it.
@@ -466,17 +562,108 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): 
  */
 const TEST_FIXTURE_DIR = /^(?:w2255|w6998|ff-w3764|ff-finished|ffsb-link|ffsb-gpu-hang|fff-repo-heal|ffw-seed|ff-w8726|ff-w6038|ff-w5616|prepush-sc)-[A-Za-z0-9]{6}$/;
 
-export function isTestFixtureRepo(dir: string): boolean {
-  const n = norm(dir);
-  const m = /(.*\/ffa-[\w-]{1,40})\/(.+)$/.exec(n);
+const inSession = (dir: string) => /(.*\/ffa-[\w-]{1,40})\/(.+)$/.exec(norm(dir));
+
+/** A path with every link on its way followed, as far as it exists. */
+function realAsFar(p: string): string {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    const up = path.dirname(p);
+    return up === p ? p : path.join(realAsFar(up), path.basename(p));
+  }
+}
+
+/** Whether a remote's URL is a path inside `top`, links followed. A scheme but file:, `host:path` and a git helper (`ext::`) never are. */
+async function remoteInside(dir: string, url: string, top: string): Promise<boolean> {
+  let p = url;
+  if (/^file:\/\//i.test(url)) {
+    try {
+      p = fileURLToPath(url);
+    } catch {
+      return false;
+    }
+  } else if (/^[^\\/]{2,}:/.test(url)) return false;
+  return norm(await realAsFarLater(path.resolve(dir, p))).startsWith(`${norm(await realAsFarLater(top))}/`);
+}
+
+/**
+ * Who our tests commit as: names at domains no mail goes to (t@t, the reserved example.com and .invalid), and two of their own at
+ * GitHub's (`prepush-sc-` commits as CI). A worker's own commits carry a person's real noreply address.
+ */
+const TEST_WHO = /^(?:[^<>]*<[^<>@\s]+@(?:t|e|(?:[\w-]+\.)*example\.(?:com|org|net)|(?:[\w-]+\.)*(?:invalid|example|test))>|t <t@users\.noreply\.github\.com>|CI <1\+ci@users\.noreply\.github\.com>|E2E <e2e@users\.noreply\.github\.com>)$/i;
+/** More commits than this are no fixture's. */
+const TEST_COMMITS = 2000;
+
+/**
+ * Claude Code's own copy of a work tree, for the edits a command made: a bare repository at `claude*\/bash-edit-diff/<id>`, one
+ * commit by its own identity and no remote (w11008: 5 of 57 temp folders on biscuit held one, and each would have stayed for good).
+ */
+const SNAPSHOT_DIR = /(?:^|[\\/])claude[^\\/]*[\\/]bash-edit-diff[\\/][^\\/]+$/i;
+const SNAPSHOT_WHO = /^bash-edit-diff <bash-edit-diff@localhost>$/;
+
+/**
+ * Whether a repository has commits and each one git knows (all refs, stashes and reflogs, author and committer) is by a test's
+ * identity, or by `by`. The commits of its worktrees are named: git's `--all` passes over a worktree whose `gitdir` is lost (w11008).
+ */
+async function byTestsOnly(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number, by = TEST_WHO): Promise<boolean> {
+  const trees = await worktreeHeads(await git('rev-parse', '--path-format=absolute', '--git-common-dir'), objectTypes(dir, timeoutMs));
+  if (trees.unread) return false;
+  const who = (await git('log', '--all', '--reflog', ...trees.heads.map((h) => h.sha), `--max-count=${TEST_COMMITS + 1}`, '--no-show-signature', '--format=%an <%ae>%n%cn <%ce>')).split(/\r?\n/).filter(Boolean);
+  return who.length > 0 && who.length <= 2 * TEST_COMMITS && who.every((w) => by.test(w));
+}
+
+/**
+ * Whether a commit in the repository `dir` is by someone who is no test. A repository git cannot read shows none: on Windows a
+ * test leaves its own half deleted. A git stopped at its time limit, or a file this account may not read, may have hidden one.
+ */
+export const hasRealCommits = (dir: string, timeoutMs = 15_000): Promise<boolean> => {
+  const git = askGit(dir, timeoutMs);
+  return git('rev-parse', '--path-format=absolute', '--git-common-dir').then(async (common) => {
+    const trees = await worktreeHeads(common, objectTypes(dir, timeoutMs));
+    if (!trees.unread && !trees.heads.length && !(await git('log', '--all', '--reflog', '--max-count=1', '--format=%H'))) return false;
+    return !(await byTestsOnly(dir, git, timeoutMs));
+  }).catch(gitWasStopped).then(async (real) => real || (await lockedGitFile(dir)));
+};
+
+/**
+ * w10985: a throwaway repository a test left in a worker's `ffa-<session>` folder, whatever its folder is called: it has a remote,
+ * every remote is a path inside that same folder, and every commit it holds, stashes and reflogs included, was written and
+ * committed by a test's identity. One real commit, or one remote elsewhere, and it is a real clone. Throws when git cannot say.
+ * One that isTestFixtureRepo knows by its config or its name needs no remote, but the same commits (w10991): a prototype with
+ * `user.email = test@example.com` in its config held a worker's real commits, which nothing else had.
+ * A test that plants a worker's folder of its own (`ffa-A/ff-finished-x/tmp/ffa-B/clone`, its origin at `ffa-A/ff-finished-x/origin`)
+ * leaves a remote outside the inner one: inside `gone`, the folder being removed, it counts the same (w11022: 8 on LothDesktop).
+ */
+async function isTestsOwnClone(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number, gone?: string): Promise<boolean> {
+  if (SNAPSHOT_DIR.test(dir) && isBareRepo(dir)) return byTestsOnly(dir, git, timeoutMs, SNAPSHOT_WHO);
+  const top = inSession(dir)?.[1];
+  if (!top) return false;
+  const lines = (s: string) => s.split(/\r?\n/).filter(Boolean);
+  if (!(await isTestFixtureRepo(dir))) {
+    const bare = isBareRepo(dir); // the remote a test made for its clone: it has none itself
+    const urls = lines(await git('remote', '-v')).map((l) => l.slice(l.indexOf('\t') + 1).replace(/ \((?:fetch|push)\)(?: \[.*\])?$/, ''));
+    if (!urls.length && !bare) return false;
+    for (const u of urls) if (!(await remoteInside(dir, u, top)) && (gone === undefined || !(await remoteInside(dir, u, gone)))) return false;
+  }
+  return byTestsOnly(dir, git, timeoutMs);
+}
+
+/**
+ * Whether a repo's config or folder name is a test fixture's (above). Its commits say whether it is one: isTestsOwnClone. No
+ * read of it holds the event loop (w11127: its config's held BEAST's daemon for 5.8 s), and none takes the background-check
+ * thread: `ff-leftovers` asks this too, and that thread is only for a process that stays.
+ */
+export async function isTestFixtureRepo(dir: string): Promise<boolean> {
+  const m = inSession(dir);
   if (!m) return false;
   const sessionRoot = m[1]!;
   const relSegments = m[2]!.split('/');
   const cfgPath = path.join(dir, '.git', 'config');
   let cfg: string;
   try {
-    if (!fs.statSync(cfgPath).isFile()) return false;
-    cfg = fs.readFileSync(cfgPath, 'utf8');
+    if (!(await fs.promises.stat(cfgPath)).isFile()) return false;
+    cfg = await fs.promises.readFile(cfgPath, 'utf8');
   } catch {
     return false;
   }
@@ -491,12 +678,7 @@ export function isTestFixtureRepo(dir: string): boolean {
     if (inRemote) {
       const um = /^url\s*=\s*(.+)$/i.exec(line);
       if (um) {
-        const rawUrl = um[1]!.trim();
-        // Any network scheme (https://, http://, ssh://, git://, etc.) or SCP syntax (git@host:...) is NEVER a local fixture.
-        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawUrl) && !/^file:\/\//i.test(rawUrl)) return false;
-        if (/^[^\\/]+@[^\\/]+:/i.test(rawUrl)) return false;
-        const localPath = /^file:\/\//i.test(rawUrl) ? rawUrl.replace(/^file:\/\//i, '') : path.resolve(dir, rawUrl);
-        if (!norm(localPath).startsWith(sessionRoot + '/')) return false;
+        if (!(await remoteInside(dir, um[1]!.trim(), sessionRoot))) return false;
       }
     }
   }
@@ -504,39 +686,422 @@ export function isTestFixtureRepo(dir: string): boolean {
   return relSegments.some((seg) => TEST_FIXTURE_DIR.test(seg));
 }
 
-export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0): Promise<string | undefined> {
-  if (depth === 0 && isTestFixtureRepo(dir)) return undefined;
-  const git = (...a: string[]) =>
+/**
+ * w10337: in a clone's git folder from before its rescue's push until the clone goes. The push puts its commits on the remote, so
+ * without it a clone kept for what was written meanwhile would look like one with nothing to keep.
+ */
+export const RESCUE_BEGUN = 'ff-rescue-begun';
+/** What unpushedWorkWhy says of a repository when that mark is all it finds. */
+export const RESCUE_UNFINISHED = 'a rescue of its work that did not finish';
+
+/**
+ * w11194: the git folders whose RESCUE_BEGUN keeps the checkout at `dir`: its own, and for a linked worktree its repository's too, as
+ * a rescue of that one, or of another worktree, pushes commits this one shares.
+ */
+export function rescueMarkDirs(dir: string): string[] {
+  const g = namedGitDir(dir);
+  return path.basename(path.dirname(g)) === 'worktrees' ? [g, path.dirname(path.dirname(g))] : [g];
+}
+
+export async function unpushedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0, gone?: string): Promise<string | undefined> {
+  const git = askGit(dir, timeoutMs);
+  // w11008: a bare repository git cannot read may be the only copy of a worker's commits. A clone's own case is w3656's, above.
+  if (isBareRepo(dir) && !(await noObjects(dir))) {
+    // It has no HEAD of a work tree to fall back on: a history git cannot walk says nothing about what is in it.
+    // Its worktrees' commits are worktreeWork's to judge. A broken remote ref alone (a rescue's scratch copy whose clone is gone) is no work: nothing of its own names a commit.
+    const own = await git('rev-list', '--count', '--single-worktree', '--all')
+      .catch(async (e: unknown) => {
+        if (Number(await git('rev-list', '--count', '--single-worktree', '--exclude=refs/remotes/*', '--all'))) throw e;
+      })
+      .then(() => git('rev-parse', '--path-format=absolute', '--git-dir'))
+      .catch((e: unknown) => (gitDidNotRun(e) ? GIT_NOT_RUN : ''));
+    if (own === GIT_NOT_RUN) return own;
+    if (!own || !samePath(realAsFar(own), realAsFar(dir))) return 'its git state could not be read';
+  }
+  // One git call says it of a known fixture, not the eight below: hundreds of them held up a pass on Windows (w9544).
+  const fixture = (await isTestFixtureRepo(dir)) && (await isTestsOwnClone(dir, git, timeoutMs, gone).catch(() => false));
+  const work = fixture ? [] : await ownUnpushedWork(dir, git, timeoutMs, gone);
+  // What a submodule or a clone inside it holds is judged by itself, below.
+  if (work.length && (await isTestsOwnClone(dir, git, timeoutMs, gone).catch(() => false))) work.length = 0;
+  try {
+    work.push(...(await submoduleWorkWhy(dir, unpushedWorkWhy, timeoutMs, depth, true, gone)));
+  } catch (e) {
+    if (gitWasStopped(e)) work.push(stoppedWhy(e)); // else as above
+  }
+  if (!work.length && rescueMarkDirs(dir).some((x) => fs.existsSync(path.join(x, RESCUE_BEGUN)))) work.push(RESCUE_UNFINISHED);
+  if (!work.length && (await lockedGitFile(dir))) work.push(GIT_REFUSED);
+  return work.length ? work.join(', ') : undefined;
+}
+
+/**
+ * What a clone of a finished worker holds that exists nowhere else (w11545): all that unpushedWorkWhy and localWorkWhy find, so
+ * uncommitted changes and untracked files that git does not ignore keep it, and so does a git that fails or runs out of time.
+ * Until then w3656 let them go unsaid: on 2026-12-25 it removed a clone on biscuit and ten folders on m3 whose edits nobody can
+ * prove were saved. A unit test's own fixture repository holds nobody's work (w9544).
+ */
+export async function closedWorkWhy(dir: string, timeoutMs = 15_000, depth = 0, gone?: string): Promise<string | undefined> {
+  const unpushed = await unpushedWorkWhy(dir, timeoutMs, depth, gone);
+  if (unpushed) return unpushed;
+  if ((await isTestFixtureRepo(dir)) && (await isTestsOwnClone(dir, askGit(dir, timeoutMs), timeoutMs, gone).catch(() => false))) return undefined;
+  const work = await localWorkWhy(dir, timeoutMs, depth, gone);
+  // Commits of a branch whose pull request was squash-merged are on no remote by name, but nothing of them is lost (w9684). Only
+  // when that is all, and GitHub says it once more: a question that fails keeps the clone.
+  if (!work || !/^\d+ commits? on no remote$/.test(work)) return work;
+  try {
+    const git = askGit(dir, timeoutMs);
+    return (await unpushedBranchesMergedOrThrowaway(dir, git, timeoutMs, await remoteProof(dir, git, timeoutMs, gone ?? dir))) ? undefined : work;
+  } catch {
+    return work;
+  }
+}
+
+/**
+ * w11194: whether a pack, or a file that names commits, in the git folder of `dir`, or a pack it borrows, may not be read by this account.
+ * Git calls a commit in such a pack missing, and passes over such a branch, so "nothing unpushed" would only mean "nothing seen".
+ * Loose objects are left to git, which says so of each it may not read (objectTypes, NOT_ALLOWED). Asked last, only of a
+ * repository that would go.
+ */
+async function lockedGitFile(dir: string): Promise<boolean> {
+  // In use (EBUSY) or a disk fault hides it as well as a right does.
+  const shut = (e: unknown) => !/^(?:ENOENT|ENOTDIR)$/.test((e as NodeJS.ErrnoException).code ?? '');
+  const stack = isBareRepo(dir) ? [dir] : [...rescueMarkDirs(dir)];
+  const seen = new Set<string>();
+  while (stack.length) {
+    const d = stack.pop()!;
+    try {
+      const real = await fs.promises.realpath(d);
+      if (seen.has(real)) continue;
+      seen.add(real);
+      for (const n of await fs.promises.readdir(d, { withFileTypes: true })) {
+        const p = path.join(d, n.name);
+        const linked = n.isSymbolicLink() && (await fs.promises.stat(p).catch((e: unknown) => (shut(e) ? Promise.reject(e) : undefined)));
+        if (n.isDirectory() || (linked && linked.isDirectory() && /^(?:objects|pack|info|refs|logs|reftable)$/.test(n.name))) {
+          if (path.basename(d) !== 'objects' || !/^[0-9a-f]{2}$/.test(n.name)) stack.push(p);
+        } else if (n.isFile() || (linked && linked.isFile())) {
+          await fs.promises.open(p, 'r').then((f) => f.close());
+          if (n.name !== 'alternates' || path.basename(d) !== 'info') continue;
+          for (const l of (await fs.promises.readFile(p, 'utf8')).split(/\r?\n/)) {
+            if (l.startsWith('"')) return true; // a quoted path: not read here, so not known
+            if (l && !l.startsWith('#')) stack.push(...['pack', 'info'].map((x) => path.join(path.resolve(path.dirname(d), l), x)));
+          }
+        }
+      }
+    } catch (e) {
+      if (shut(e)) return true;
+    }
+  }
+  return false;
+}
+
+const GIT_LATE = 'git did not answer in time';
+/** w11039: git gave no answer about the repository, so nothing is known of it: it stays, and the next pass asks again (never cached). */
+export const GIT_NOT_RUN = 'git could not be run';
+/** w11039: git ran and refused a question about a repository that has commits: what it holds is unknown (never cached either). */
+export const GIT_REFUSED = 'git refused to say what it holds';
+/** Whether git was ended before it answered (its time limit, or more output than is read), or never ran: not refused. */
+const gitWasStopped = (e: unknown): boolean => {
+  const x = e as { killed?: boolean; signal?: string | null; code?: unknown };
+  return isScanTimeout(e) || !!x.killed || !!x.signal || x.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || gitDidNotRun(e);
+};
+const stoppedWhy = (e: unknown): string => (gitDidNotRun(e) ? GIT_NOT_RUN : GIT_LATE);
+
+/** What git prints when the computer, not the repository, is why it failed. */
+const NO_ROOM = /too many open files|cannot allocate memory|out of memory|resource temporarily unavailable|cannot (?:fork|create thread)|unable to create (?:threaded|thread)|insufficient system resources/i;
+
+/**
+ * w11039: whether a failed call says nothing about the repository. A program that could not be started has a string code (EAGAIN,
+ * EMFILE, ENOENT) and no exit status; one ended from outside, not at its time limit, has a signal; Windows ends one it could not load with a status git never uses (0xC0000142); a git that ran
+ * exits 1, 128 or 129. The fence's scan of the config fails the same ways before git starts (`scanCut`).
+ */
+function gitDidNotRun(e: unknown): boolean {
+  const x = e as { killed?: boolean; signal?: string | null; code?: unknown; stderr?: unknown; scanCut?: boolean; noAnswer?: boolean };
+  if (isScanTimeout(e) || x.killed || x.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return false;
+  if (x.scanCut || x.noAnswer || x.signal || typeof x.code === 'string') return true;
+  return typeof x.code === 'number' && (x.code < 0 || x.code > 129 || NO_ROOM.test(String(x.stderr ?? '')));
+}
+
+let gitFault: ((args: string[]) => Error | undefined) | undefined;
+/** Tests only (w11039): `f` says of each git call of the clean-up's repository checks whether it fails, and how, without running. */
+export function failGitForTests(f?: (args: string[]) => Error | undefined): void {
+  gitFault = f;
+}
+const callGit: typeof gitExecFile = (args, opts, cb) => {
+  const e = gitFault?.(args);
+  if (e) setImmediate(() => cb(e, '', String((e as { stderr?: unknown }).stderr ?? '')));
+  // In English whatever the machine speaks: what git refuses is told by its words (heldBack).
+  // w11424: ignore grafts and replace refs when judging saved work.
+  else gitExecFile(args, { ...opts, env: { ...(opts.env ?? process.env), ...NO_GIT_REWRITES, LANGUAGE: 'en' } }, cb);
+};
+
+const RETRY_MS = 100;
+/** Marks exit 1 with nothing on stderr: an answer from a question asked with --quiet, else how Windows shows a process ended from outside. */
+const marked = <T>(e: T, args: string[], stderr: string): T => {
+  if ((e as { code?: unknown }).code === 1 && !stderr.trim() && !args.includes('--quiet')) Object.assign(e as object, { noAnswer: true });
+  return e;
+};
+/**
+ * The git calls about one repository (`at`: its folder, or a `--git-dir`). One that fails is asked once more before it is believed
+ * (w11039): on a busy computer a call can fail once, and here a failure can read as "no work". Exit 1 with nothing on stderr is an
+ * answer to a --quiet question (no such ref). Once git has said twice that it cannot read the repository, its later calls are not repeated.
+ * --no-optional-locks: status must not rewrite .git/index, or the clone looks touched and never ages out.
+ */
+function askGit(at: string | string[], timeoutMs: number, maxBuffer = 64 * 1024 * 1024): (...a: string[]) => Promise<string> {
+  const loc = typeof at === 'string' ? ['-C', at] : at;
+  let unreadable = false;
+  const once = (a: string[]) =>
     new Promise<string>((resolve, reject) =>
-      gitExecFile(['--no-optional-locks', '-C', dir, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
+      callGit(['--no-optional-locks', ...loc, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer }, (e, out, err) =>
+        e ? reject(marked(Object.assign(e, { stderr: err }), a, err)) : resolve(String(out).trim()),
+      ),
     );
+  return async (...a) => {
+    try {
+      return await once(a);
+    } catch (e) {
+      const x = e as { code?: unknown; stderr?: string };
+      const ran = !gitDidNotRun(e);
+      if (ran && (gitWasStopped(e) || unreadable || (x.code === 1 && !x.stderr?.trim()))) throw e;
+      await new Promise((r) => setTimeout(r, RETRY_MS));
+      try {
+        return await once(a);
+      } catch (again) {
+        // A call that did not run says nothing, whichever of the two it was.
+        if (!ran && !gitWasStopped(again)) throw e;
+        if (ran && !gitWasStopped(again) && a[0] === 'rev-parse') unreadable = true;
+        throw again;
+      }
+    }
+  };
+}
+
+/** The commits on no remote and the stashes of a clone itself, not of the ones inside it. */
+export async function ownUnpushedWork(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number, gone?: string): Promise<string[]> {
   const n = (k: number, one: string, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
   const work: string[] = [];
+  // w10991: a git that was stopped at its time limit has not said there is no work.
+  let refused: unknown;
+  const late = (e: unknown) => {
+    if (gitWasStopped(e)) work.push(stoppedWhy(e));
+    else refused ??= e;
+  };
+  let proof: RemoteProof = { not: [], urls: [], hubs: [], ask: [], tips: [] };
+  try {
+    proof = await remoteProof(dir, git, timeoutMs, gone ?? dir);
+  } catch (e) {
+    late(e); // else git reads nothing else of it either
+  }
   let stashWhy: string | undefined;
+  let ownRefs = false;
   try {
     const [gitDir, common] = (await git('rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')).split('\n');
     if (gitDir === common) {
-      const stashes = await git('stash', 'list');
+      ownRefs = true;
+      // `stash list` needs a working tree, which a bare repository lacks; a mirror's refs/stash has no list of them.
+      const stashes = isBareRepo(dir) ? await git('for-each-ref', '--format=%(refname)', 'refs/stash') : await git('stash', 'list');
       if (stashes) stashWhy = n(stashes.split('\n').length, 'stash', 'stashes');
     }
-  } catch {
-    // as above
+  } catch (e) {
+    late(e);
   }
   try {
-    let ahead = Number(await git('rev-list', '--count', 'HEAD', '--not', '--remotes'));
-    if (ahead > 0) ahead = await aheadOfRemotesNow(dir, ahead, git, timeoutMs);
-    if (ahead > 0 && !stashWhy && (await unpushedBranchesMergedOrThrowaway(dir, git, timeoutMs))) ahead = 0;
+    let ahead = Number(await git('rev-list', '--count', 'HEAD', '--not', ...proof.not));
+    if (ahead > 0) ahead = await aheadOfRemotesNow(dir, ahead, git, timeoutMs, proof);
+    if (ahead > 0 && !stashWhy && (await unpushedBranchesMergedOrThrowaway(dir, git, timeoutMs, proof))) ahead = 0;
     if (ahead > 0) work.push(n(ahead, 'commit', 'commits') + ' on no remote');
-  } catch {
-    // no HEAD, or not readable: nothing git can show
+  } catch (e) {
+    if (!(await unborn(dir, git))) late(e);
   }
   if (stashWhy) work.push(stashWhy);
-  try {
-    work.push(...(await submoduleWorkWhy(dir, unpushedWorkWhy, timeoutMs, depth, true)));
-  } catch {
-    // as above
+  // One by one: a worktree's commit git cannot follow must not hide a branch's work (review of w11008).
+  for (const look of ownRefs ? [otherRefWork, worktreeWork] : []) {
+    try {
+      const other = await look(dir, git, timeoutMs, proof);
+      if (other) work.push(other);
+    } catch (e) {
+      late(e);
+    }
   }
-  return work.length ? work.join(', ') : undefined;
+  // Not cached: some of it rests on a call that did not run.
+  if (work.length && proof.cut) work.push(GIT_NOT_RUN);
+  if (!work.length && refused && (await heldBack(dir, git, refused, timeoutMs, undefined, proof))) work.push(GIT_REFUSED);
+  return [...new Set(work)];
+}
+
+/** Whether HEAD names a branch with no commit yet: then git's refusal to count from it says nothing is there. */
+async function unborn(dir: string, git: (...a: string[]) => Promise<string>): Promise<boolean> {
+  try {
+    const ref = await git('symbolic-ref', '--quiet', 'HEAD');
+    const common = await git('rev-parse', '--path-format=absolute', '--git-common-dir');
+    if (!ref || fs.existsSync(path.join(common, ref))) return false;
+    return !(await git('for-each-ref', '--format=%(objectname)', ref));
+  } catch {
+    return false;
+  }
+}
+
+/** A refusal about who may read what (rights, another account's folder, the fence, a config line), not about what is in it. */
+const NOT_ALLOWED = /permission denied|access is denied|operation not permitted|dubious ownership|FF Factory|bad (?:boolean |numeric )?config|unable to access|invalid argument/i;
+
+/**
+ * w11039: whether a repository git refused a question about still holds commits, so that the refusal is no "nothing there": one
+ * broken ref, a folder of another account, a config the fence refuses. `git` answers for `dir`, or for a git folder `gitDir`.
+ * One without objects, or whose HEAD, branches, tags and last reflog entry name no commit that is there, is the unreadable
+ * leftover that goes (w3656); so is one whose HEAD is lost or zeroed.
+ */
+async function heldBack(dir: string, git: (...a: string[]) => Promise<string>, refused: unknown, timeoutMs: number, gitDir?: string, proof?: RemoteProof): Promise<boolean> {
+  if (await noObjects(gitDir ?? dir)) return false;
+  if (NOT_ALLOWED.test(String((refused as { stderr?: unknown }).stderr ?? ''))) return true;
+  try {
+    const all = (await git('for-each-ref', '--format=%(refname) %(objectname)')).split(/\r?\n/).filter(Boolean);
+    // What a network remote was seen to hold is there. Any other tracking ref may be the last that names a commit (w11050).
+    const told = (await remoteRows(gitDir ?? dir, git).catch(() => [])).some((r) => r.network);
+    let refs = all.filter((l) => !told || !l.startsWith('refs/remotes/'));
+    // Nor is one that a folder remote holds now.
+    if (proof && refs.some((l) => l.startsWith('refs/remotes/'))) {
+      const has = new Set((await remoteTipsNow(dir, proof, timeoutMs, { localOnly: true, ...(gitDir ? { gitDir } : {}) })).have);
+      refs = refs.filter((l) => !l.startsWith('refs/remotes/') || !has.has(l.split(' ')[1]!));
+    }
+    const head = await git('rev-parse', '--verify', '--quiet', 'HEAD').catch(() => '');
+    const names = [...new Set([...refs.map((l) => l.split(' ')[1]!), head, lastHead(gitDir ?? gitFolder(dir))].filter(Boolean))];
+    return !!names.length && / (?:commit|tag)$/m.test(await objectTypes(dir, timeoutMs, gitDir)(`${names.join('\n')}\n`));
+  } catch (e) {
+    return gitWasStopped(e) || NOT_ALLOWED.test(String((e as { stderr?: unknown }).stderr ?? '')) || looksWhole(gitDir ?? gitFolder(dir));
+  }
+}
+
+const gitFolder = (dir: string) => (isBareRepo(dir) ? dir : path.join(dir, '.git'));
+
+/** The commit HEAD was last moved to, by its reflog: the only name left of a commit whose branch file a crash emptied. */
+function lastHead(gitDir: string): string {
+  try {
+    return /^[0-9a-f]+ ([0-9a-f]{40,64}) .*$/.exec(fs.readFileSync(path.join(gitDir, 'logs', 'HEAD'), 'utf8').trimEnd().split('\n').at(-1)!)?.[1] ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/** Whether a folder git calls "not a git repository" has a proper HEAD and refs, or ones we may not read: then git was kept from it. */
+function looksWhole(gitDir: string): boolean {
+  try {
+    const head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+    fs.readdirSync(path.join(gitDir, 'refs'));
+    return /^(?:ref: refs\/|[0-9a-f]{40,64}$)/.test(head);
+  } catch (e) {
+    return !['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '');
+  }
+}
+
+/** How many entries clonesInside reads in one clone: a Unity Library or a cargo target is some 100,000. */
+const INNER_ENTRIES = 1_000_000;
+
+/**
+ * w10991: the clones and bare repositories in the folders of `dir`, at any depth: in ignored folders (`target/`, `Library/`,
+ * `node_modules/`), where a real clone was deleted with a clone that was pushed whole, and in folders git tracks, whose inner
+ * `.git` no git listing shows. `skip`: the submodules, judged by themselves. A clone found is not searched further. Links are
+ * not followed. `unread`: why the search did not see all, which keeps the clone.
+ */
+export async function clonesInside(dir: string, skip: string[] = [], entries = INNER_ENTRIES): Promise<{ repos: { repo: string; bare: boolean }[]; unread?: string }> {
+  const repos: { repo: string; bare: boolean }[] = [];
+  const limit = entries;
+  let unread: string | undefined;
+  const todo = [dir];
+  while (todo.length) {
+    const d = todo.pop()!;
+    let names: fs.Dirent[];
+    try {
+      names = await fs.promises.readdir(d, { withFileTypes: true });
+    } catch (e) {
+      if (d === dir && (e as NodeJS.ErrnoException).code === 'ENOENT') break; // it went meanwhile
+      // ENOENT too: a name Node cannot pass back to the system.
+      unread ??= `${path.relative(dir, d).replace(/\\/g, '/') || '.'}: ${(e as NodeJS.ErrnoException).code ?? 'unreadable'}`;
+      continue;
+    }
+    const has = (n: string) => names.some((e) => e.name === n);
+    if (d !== dir) {
+      const bare = !has('.git');
+      if (!bare && skip.some((s) => samePath(s, d))) continue;
+      if (!bare || looksBare(has)) {
+        repos.push({ repo: d, bare });
+        continue;
+      }
+    }
+    if ((entries -= names.length) < 0) return { repos, unread: `it holds more than ${limit.toLocaleString('en-US')} files and folders` };
+    for (const e of names) if (e.isDirectory() && e.name !== '.git') todo.push(path.join(d, e.name));
+  }
+  return { repos, unread };
+}
+
+const samePath = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
+
+/** What git itself puts in a repository's folder; anything else in a bare one may be somebody's work. */
+const GIT_OWN = /^(HEAD|config|config\.worktree|description|hooks|info|objects|refs|packed-refs|branches|logs|index|shallow|[A-Z_]+_HEAD|gc\.(log|pid)|(HEAD|config|index|packed-refs|shallow)\.lock)$/;
+
+/**
+ * w10337: a repository without an object, and nothing of anybody's beside its git files: what a delete cut short leaves. Files
+ * beside them may be somebody's work, and the git folders of submodules (`modules`) hold commits of their own.
+ */
+export async function emptyRepo(repo: string): Promise<boolean> {
+  const names = await fs.promises.readdir(repo).catch(() => undefined);
+  if (!names) return false;
+  if (isBareRepo(repo)) return names.every((n) => GIT_OWN.test(n)) && noObjects(repo);
+  return names.every((n) => n === '.git') && !fs.existsSync(path.join(repo, '.git', 'modules')) && noObjects(repo);
+}
+
+/** Whether `repo` holds no object, so no commit: an empty `.git` file, or a repository a test on Windows left half deleted. Stops at the first object. */
+async function noObjects(repo: string): Promise<boolean> {
+  try {
+    const dotGit = isBareRepo(repo) ? repo : path.join(repo, '.git');
+    const st = await fs.promises.lstat(dotGit);
+    if (st.isFile()) return st.size === 0;
+    if (!st.isDirectory()) return false;
+    const objects = path.join(dotGit, 'objects');
+    try {
+      await fs.promises.stat(objects);
+    } catch (e) {
+      return ['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? ''); // one we may not look into is not none
+    }
+    const todo = [objects];
+    while (todo.length) {
+      const d = todo.pop()!;
+      for await (const e of await fs.promises.opendir(d)) {
+        if (!e.isDirectory()) return false;
+        todo.push(path.join(d, e.name));
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `repo` is a worktree or submodule whose git folder is gone: it holds no commit. */
+function linkedToNothing(repo: string): boolean {
+  try {
+    const dotGit = path.join(repo, '.git');
+    if (!fs.statSync(dotGit).isFile()) return false;
+    const to = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, 'utf8'))?.[1];
+    return !!to && !fs.existsSync(path.resolve(repo, to));
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the repository `dir` keeps git folders of submodules (`modules`), its own or a worktree's. Unknown counts as yes. */
+async function hasModules(dir: string, git: (...a: string[]) => Promise<string>): Promise<boolean> {
+  try {
+    const at = [...new Set((await git('rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')).trim().split('\n'))];
+    const list = async (p: string) =>
+      fs.promises.readdir(p).catch((e: NodeJS.ErrnoException) => {
+        if (e.code === 'ENOENT') return [];
+        throw e;
+      });
+    const common = at.at(-1)!;
+    for (const w of await list(path.join(common, 'worktrees'))) at.push(path.join(common, 'worktrees', w));
+    for (const d of at) if ((await list(path.join(d, 'modules'))).length) return true;
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 /** How deep submoduleWorkWhy follows submodules of submodules. */
@@ -552,61 +1117,77 @@ const SUBMODULE_DEPTH = 4;
  * - each git folder under the common git folder's `modules`, this checkout's own git folder's, and (from a main clone) each
  *   linked worktree's, that no populated gitlink uses (a deinit'ed submodule keeps its commits and stashes there, with no
  *   working tree), for commits on no remote and stashes;
- * - with `untracked` (unpushedWorkWhy, which counts no uncommitted change), each untracked folder holding a clone, up to
- *   REPOS_IN_DEPTH levels down (localWorkWhy counts such a folder as an uncommitted change already).
+ * - each other clone or bare repository in any of its folders (w10991). One that git cannot read, a git stopped at its time
+ *   limit and a search that could not finish count as work for both.
  * Found without `git submodule`, which the fence refuses. A part that cannot be read counts as work for localWorkWhy and as
  * none for unpushedWorkWhy (`untracked`), as each counts its own clone; it never hides what the other parts found. For
- * localWorkWhy that takes in (w6691) a git folder whose HEAD git cannot count, a folder under `modules` that cannot be listed
- * or lies more than 8 folders down, and submodules more than SUBMODULE_DEPTH levels down.
+ * localWorkWhy that takes in (w6691) a git folder whose HEAD git cannot count. A folder under `modules` that cannot be listed or lies
+ * more than 8 folders down, and submodules more than SUBMODULE_DEPTH levels down, count for both (w11008).
  */
-async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: number, depth: number) => Promise<string | undefined>, timeoutMs: number, depth: number, untracked: boolean): Promise<string[]> {
-  const run = (loc: string[], ...a: string[]) =>
-    new Promise<string>((resolve, reject) =>
-      gitExecFile(['--no-optional-locks', ...loc, ...a], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024 * 1024 }, (e, out) => (e ? reject(e) : resolve(String(out)))),
-    );
+async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: number, depth: number, gone?: string) => Promise<string | undefined>, timeoutMs: number, depth: number, untracked: boolean, gone?: string): Promise<string[]> {
+  const root = gone ?? dir;
+  const run = (loc: string[], ...a: string[]) => askGit(loc, timeoutMs, 256 * 1024 * 1024)(...a);
   if (depth >= SUBMODULE_DEPTH) {
-    if (untracked) return [];
-    // Not followed further: what a submodule this deep holds is unknown, which counts as work (w6691).
-    const links = await run(['-C', dir], 'ls-files', '-s', '-z').catch(() => '160000 ');
-    return links.split('\0').some((e) => e.startsWith('160000 ')) ? [`its submodules more than ${SUBMODULE_DEPTH} levels down were not checked`] : [];
+    // Not followed further: what a repository this deep holds is unknown, which counts as work, for unpushedWorkWhy too (w11008).
+    const bare = isBareRepo(dir);
+    const links = (bare ? '' : await run(['-C', dir], 'ls-files', '-s', '-z').catch(() => '160000 ')).split('\0').filter((e) => e.startsWith('160000 ')).map((e) => path.join(dir, e.slice(e.indexOf('\t') + 1)));
+    const inner = await clonesInside(dir, links);
+    if (inner.repos.length || inner.unread) return [`clones more than ${SUBMODULE_DEPTH} levels down were not checked`];
+    // A submodule never checked out holds nothing: no `.git` of its own, and no git folder under `modules`.
+    const holds = links.some((l) => !untracked || l === dir || fs.existsSync(path.join(l, '.git'))) || (await hasModules(dir, (...a) => run(['-C', dir], ...a)));
+    return holds ? [`its submodules more than ${SUBMODULE_DEPTH} levels down were not checked`] : [];
   }
-  const same = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
+  const same = samePath;
   const work: string[] = [];
-  const part = async (what: string, f: () => Promise<void>) => {
+  const part = async (what: string, f: () => Promise<void>, gd?: string) => {
     try {
       await f();
     } catch (e) {
-      if (!untracked) work.push(`${what}: its git state could not be read (${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 120)})`);
+      if (gitWasStopped(e)) work.push(`${what}: ${stoppedWhy(e)}`);
+      else if (!untracked) work.push(`${what}: its git state could not be read (${String((e as Error).message ?? e).split('\n')[0]!.slice(0, 120)})`);
+      else if (gd ? await heldBack(dir, askGit(['--git-dir', gd], timeoutMs), e, timeoutMs, gd) : NOT_ALLOWED.test(String((e as { stderr?: unknown }).stderr ?? '')) && !(await noObjects(dir))) work.push(`${what}: ${GIT_REFUSED}`);
     }
   };
   const used: string[] = [];
-  await part('its submodules', async () => {
-    for (const e of (await run(['-C', dir], 'ls-files', '-s', '-z')).split('\0')) {
-      if (!e.startsWith('160000 ')) continue;
-      const sub = path.join(dir, e.slice(e.indexOf('\t') + 1));
-      const dotGit = path.join(sub, '.git');
-      const st = fs.statSync(dotGit, { throwIfNoEntry: false });
-      if (!st) continue;
-      used.push(st.isFile() ? path.resolve(sub, /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, 'utf8'))?.[1] ?? '.git') : dotGit);
-      const why = await which(sub, timeoutMs, depth + 1);
-      if (why) work.push(`submodule ${path.relative(dir, sub).replace(/\\/g, '/')}: ${why}`);
-    }
-  });
+  const subs: string[] = [];
   let common = '';
   let gitDir = '';
   await part('its git folder', async () => {
     [gitDir = '', common = ''] = (await run(['-C', dir], 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')).trim().split('\n');
   });
+  /** Why a repository inside this one cannot be judged: git passes over a broken `.git` and answers for the clone around it. */
+  const unreadInside = async (repo: string): Promise<string | undefined> => {
+    if (untracked && (await noObjects(repo))) return undefined;
+    const own = await run(['-C', repo], 'rev-parse', '--path-format=absolute', '--git-dir').then((o) => o.trim(), () => '');
+    return !own || same(own, gitDir) ? 'its git state could not be read' : undefined;
+  };
+  const absent = (e: NodeJS.ErrnoException): undefined => {
+    if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e;
+  };
+  await part('its submodules', async () => {
+    for (const e of (await run(['-C', dir], 'ls-files', '-s', '-z')).split('\0')) {
+      if (!e.startsWith('160000 ')) continue;
+      const sub = path.join(dir, e.slice(e.indexOf('\t') + 1));
+      const dotGit = path.join(sub, '.git');
+      const st = await fs.promises.stat(dotGit).catch(absent);
+      if (!st) continue;
+      subs.push(sub);
+      used.push(st.isFile() ? path.resolve(sub, /^gitdir:\s*(.+?)\s*$/m.exec(await fs.promises.readFile(dotGit, 'utf8'))?.[1] ?? '.git') : dotGit);
+      const why = (await unreadInside(sub)) ?? (await which(sub, timeoutMs, depth + 1, root));
+      if (why) work.push(`submodule ${path.relative(dir, sub).replace(/\\/g, '/')}: ${why}`);
+    }
+  });
   const gitDirs: string[] = [];
   const unread: string[] = [];
-  const findGitDirs = (d: string, level: number) => {
+  const there = (p: string) => fs.promises.access(p).then(() => true, () => false);
+  const findGitDirs = async (d: string, level: number): Promise<void> => {
     if (level > 8) {
       unread.push(`${path.relative(dir, d).replace(/\\/g, '/')} (more than 8 folders down)`);
       return;
     }
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(d, { withFileTypes: true });
+      entries = await fs.promises.readdir(d, { withFileTypes: true });
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') unread.push(`${path.relative(dir, d).replace(/\\/g, '/')} (${(e as NodeJS.ErrnoException).code ?? 'unreadable'})`);
       return;
@@ -614,13 +1195,13 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
     for (const x of entries) {
       if (!x.isDirectory()) continue;
       const p = path.join(d, x.name);
-      if (fs.existsSync(path.join(p, 'HEAD')) && fs.existsSync(path.join(p, 'objects'))) {
+      if ((await there(path.join(p, 'HEAD'))) && (await there(path.join(p, 'objects')))) {
         // A populated submodule's own submodules are checked through it (`which` above).
         if (!used.some((u) => same(u, p))) {
           gitDirs.push(p);
-          findGitDirs(path.join(p, 'modules'), level + 1);
+          await findGitDirs(path.join(p, 'modules'), level + 1);
         }
-      } else findGitDirs(p, level + 1);
+      } else await findGitDirs(p, level + 1);
     }
   };
   // A linked worktree keeps the submodules it checked out in its own git folder (`<common>/worktrees/<name>/modules`), which
@@ -631,41 +1212,78 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
   if (common && gitDir && same(common, gitDir)) {
     let wts: string[] = [];
     try {
-      wts = fs.readdirSync(path.join(common, 'worktrees'));
+      wts = await fs.promises.readdir(path.join(common, 'worktrees'));
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') unread.push(`its worktrees' git folders (${(e as NodeJS.ErrnoException).code ?? 'unreadable'})`);
     }
     for (const w of wts) roots.add(path.join(common, 'worktrees', w, 'modules'));
   }
-  for (const r of roots) findGitDirs(r, 0);
-  if (unread.length && !untracked) work.push(`submodule git folders could not be read: ${unread.join(', ')}`);
+  for (const r of roots) await findGitDirs(r, 0);
+  if (unread.length) work.push(`submodule git folders could not be read: ${unread.join(', ')}`);
   for (const gd of gitDirs) {
     const name = `submodule git folder ${path.relative(dir, gd).replace(/\\/g, '/')}`;
     await part(name, async () => {
       const n: string[] = [];
-      const ahead = Number((await run(['--git-dir', gd], 'rev-list', '--count', 'HEAD', '--not', '--remotes').catch((e) => {
-        // A git folder whose HEAD has no commit yet fails here; unpushedWorkWhy counts that as none, localWorkWhy as unknown.
-        if (untracked) return '0';
+      const proof = await remoteProof(dir, askGit(['--git-dir', gd], timeoutMs), timeoutMs, root, gd);
+      const count = async (...revs: string[]) => Number((await run(['--git-dir', gd], 'rev-list', '--count', ...revs, '--not', ...proof.not)).trim());
+      // What the remotes that are folders hold now (w11050); a network remote's tracking refs are in proof.not.
+      const now = async (revs: string[], all = false) => {
+        const { have } = await remoteTipsNow(dir, proof, timeoutMs, { gitDir: gd, localOnly: !all, allRefs: all });
+        return Number(await gitWithInput(dir, ['--git-dir', gd, 'rev-list', '--count', ...revs, '--not', ...proof.not, '--stdin'], have.map((h) => `^${h}\n`).join(''), timeoutMs));
+      };
+      const folders = proof.ask.some((u) => localRemotePath(u, gd));
+      const first = await count('HEAD', '--branches').then((k) => (k && folders ? now(['HEAD', '--branches']) : k)).catch((e) => {
+        // A git folder whose HEAD has no commit yet fails here; unpushedWorkWhy counts its branches, localWorkWhy calls it unknown.
+        if (untracked && !gitWasStopped(e)) return count('--branches').then((k) => (k && folders ? now(['--branches']) : k)).catch((e2: unknown) => {
+            if (gitWasStopped(e2)) throw e2;
+            return 0;
+          });
         throw e;
-      })).trim());
+      });
+      const rest = ['--single-worktree', '--exclude=refs/stash', '--all'];
+      const known = async (): Promise<boolean> => {
+        const refs = (await run(['--git-dir', gd], 'for-each-ref', '--format=%(refname) %(objectname) %(*objectname)')).split(/\r?\n/).filter((l) => l && !l.startsWith('refs/stash '));
+        const { have } = await remoteTipsNow(dir, proof, timeoutMs, { gitDir: gd, allRefs: true });
+        const lacking = new Set((await gitWithInput(dir, ['--git-dir', gd, 'rev-list', ...rest, '--not', ...proof.not, '--stdin'], have.map((h) => `^${h}\n`).join(''), timeoutMs)).split('\n'));
+        for (const l of refs) {
+          const [, own, peeled] = l.trim().split(' ');
+          if (lacking.has(peeled || own!) && !(await tipVerified(gd, proof.urls, proof.hubs, undefined, peeled || own!, timeoutMs))) return false;
+        }
+        return true;
+      };
+      const more = first || !(await count(...rest)) ? 0 : await now(rest, true);
+      // Asked by name too, as a clone's own refs are: a host that did not answer is no proof that it lacks them.
+      const ahead = first || (more && !(await known()) ? more : 0);
       if (ahead > 0) n.push(`${ahead} ${ahead === 1 ? 'commit' : 'commits'} on no remote`);
+      const trees = await worktreeHeads(gd, objectTypes(dir, timeoutMs, gd));
+      if (trees.unread) n.push(trees.unread);
+      for (const t of trees.heads) {
+        let cut = '';
+        const k = await count(t.sha).then((c) => (c && folders ? now([t.sha]) : c)).catch((e: unknown) => ((cut = gitDidNotRun(e) ? ` (${GIT_NOT_RUN})` : ''), undefined));
+        if (k !== 0) n.push(k === undefined ? `the commits of worktree ${t.name} could not be read${cut}` : `${k} commit${k === 1 ? '' : 's'} of worktree ${t.name} on no remote`);
+      }
       // `stash list` would look for the submodule's working tree (core.worktree), which a deinit'ed one lacks; log does not.
       const stash = (await run(['--git-dir', gd], 'for-each-ref', '--format=%(refname)', 'refs/stash')).trim();
       const stashes = stash ? (await run(['--git-dir', gd], 'log', '-g', '--format=%H', 'refs/stash')).trim().split('\n').length : 0;
       if (stashes) n.push(`${stashes} ${stashes === 1 ? 'stash' : 'stashes'}`);
+      // w11424: a local replace ref in a submodule git folder (including deinit'ed ones under .git/modules) is work only this clone has.
+      const replaces = (await run(['--git-dir', gd], 'for-each-ref', '--format=%(refname)', 'refs/replace')).split(/\r?\n/).filter(Boolean);
+      if (replaces.length) n.push(`${replaces.length} replace ref${replaces.length === 1 ? '' : 's'} (${replaces[0]}) on no remote`);
+      if (n.length && proof.cut) n.push(GIT_NOT_RUN);
       if (n.length) work.push(`${name}: ${n.join(', ')}`);
-    });
+    }, gd);
   }
-  if (untracked)
-    await part('its untracked clones', async () => {
-      for (const u of (await run(['-C', dir], 'ls-files', '-o', '--directory', '--exclude-standard', '-z')).split('\0')) {
-        if (!u.endsWith('/')) continue;
-        for (const repo of await reposIn(path.join(dir, u))) {
-          const why = await which(repo, timeoutMs, depth + 1);
-          if (why) work.push(`clone ${path.relative(dir, repo).replace(/\\/g, '/')}: ${why}`);
-        }
-      }
-    });
+  await part('the clones inside it', async () => {
+    const inner = await clonesInside(dir, subs);
+    for (const { repo, bare } of inner.repos) {
+      const name = `clone ${path.relative(dir, repo).replace(/\\/g, '/')}`;
+      if (!bare && linkedToNothing(repo) && untracked) continue;
+      // A bare repository has no files to be uncommitted.
+      const why = (await unreadInside(repo)) ?? (await (bare ? unpushedWorkWhy : which)(repo, timeoutMs, depth + 1, root));
+      if (why) work.push(`${name}: ${why}`);
+    }
+    if (inner.unread) work.push(`not every folder in it could be searched for clones (${inner.unread})`);
+  });
   return work;
 }
 
@@ -684,8 +1302,9 @@ async function realChanges(dir: string, lines: string[], timeoutMs: number): Pro
   const untracked = lines.filter((l) => l.startsWith('??')).length;
   if (untracked === lines.length) return untracked;
   try {
+    // w11545: `diff` rewrites the index whatever --no-optional-locks says, and the clone then read as "changed recently": kept, but not listed.
     const out = await new Promise<string>((resolve, reject) =>
-      gitExecFile(['--no-optional-locks', '-C', dir, 'diff', 'HEAD', '--no-renames', '--ignore-cr-at-eol', '--numstat', '--summary'], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, o) => (e ? reject(e) : resolve(String(o)))),
+      callGit(['--no-optional-locks', '-c', 'diff.autoRefreshIndex=false', '-C', dir, 'diff', 'HEAD', '--no-renames', '--ignore-cr-at-eol', '--numstat', '--summary'], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (e, o) => (e ? reject(e) : resolve(String(o)))),
     );
     const changed = new Set<string>();
     for (const l of out.split('\n')) {
@@ -703,19 +1322,56 @@ async function realChanges(dir: string, lines: string[], timeoutMs: number): Pro
   }
 }
 
-/** Runs git in `dir` with `input` on stdin (rev lists too long for a command line), off the event loop (w9564). */
-function gitWithInput(dir: string, args: string[], input: string, timeoutMs: number): Promise<string> {
-  return new Promise((resolve, reject) =>
-    gitExecFile(
+/**
+ * Runs git in `dir` with `input` on stdin (rev lists too long for a command line), off the event loop (w9564). It fetches
+ * nothing: a partial clone asked about 2,773 remote tips fetched each one it lacked, past any timeout (w10337).
+ */
+const failedHow = (e: unknown) => {
+  const { code, killed, signal, scanCut } = e as { code?: unknown; killed?: boolean; signal?: string | null; scanCut?: boolean };
+  return { code, killed, signal, scanCut };
+};
+/** `heed`: a git that ends well but says it may not read something fails: `cat-file --batch-check` calls such an object "missing" (w11194). */
+function gitWithInput(dir: string, args: string[], input: string, timeoutMs: number, heed = false): Promise<string> {
+  const once = () => new Promise<string>((resolve, reject) =>
+    callGit(
       ['--no-optional-locks', '-C', dir, ...args],
-      { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, input },
-      (e, out, err) => (e ? reject(new Error(err.trim() || e.message || `git ${args[0]} failed`)) : resolve(String(out).trim())),
+      { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' }, input },
+      (e, out, err) => (!e && heed && err.split('\n').some((l) => !l.startsWith('warning:') && NOT_ALLOWED.test(l)) ? reject(Object.assign(new Error(err.trim()), { stderr: err })) : e ? reject(marked(Object.assign(new Error(err.trim() || e.message || `git ${args[0]} failed`), { ...failedHow(e), stderr: err }), args, err)) : resolve(String(out).trim())),
     ),
   );
+  // Asked once more like askGit's, but for a remote on the network: its refusal costs a wait, and reads as no proof.
+  return once().catch(async (e: unknown) => {
+    if (!gitDidNotRun(e) && (gitWasStopped(e) || args.includes('ls-remote'))) throw e;
+    await new Promise((r) => setTimeout(r, RETRY_MS));
+    return once();
+  });
 }
 
 /** w9564: how long a cached "has work" verdict for an unchanged repo stands before re-checking remotes. */
 export const REPO_VERDICT_TTL_MS = 6 * 3_600_000;
+
+/**
+ * w10985: names the rules a kept verdict was judged by, this file's own text, read once when the daemon starts (an update writes
+ * the file under the old process). With a fixed mark a folder the new rules let go stayed for up to 6 h more, under a reason the
+ * new rules no longer give.
+ */
+export const JUDGED_BY = (() => {
+  try {
+    return createHash('sha256').update(fs.readFileSync(fileURLToPath(import.meta.url))).digest('hex').slice(0, 12);
+  } catch {
+    return `start-${process.pid}-${Date.now()}`; // unknown rules: nothing an earlier start remembered counts
+  }
+})();
+/** w11194: the same for the files that remove a folder: a leftover that failed under other ones is tried again at once. */
+const REMOVED_BY = (() => {
+  try {
+    const h = createHash('sha256').update(JUDGED_BY);
+    for (const f of ['./renameAway.ts', '../machine/shutFolders.ts', '../machine/winShutFolder.cs']) h.update(fs.readFileSync(new URL(f, import.meta.url)));
+    return h.digest('hex').slice(0, 12);
+  } catch {
+    return `start-${process.pid}-${Date.now()}`;
+  }
+})();
 /** w9564: how long a `.ffclean-*` leftover that failed with ENOTEMPTY is skipped while unchanged. */
 export const FAILED_LEFTOVER_TTL_MS = 24 * 3_600_000;
 
@@ -724,7 +1380,7 @@ export const FAILED_LEFTOVER_TTL_MS = 24 * 3_600_000;
  * Returns undefined if `dir` does not look like a git repo/worktree.
  */
 export async function repoStamp(dir: string): Promise<string | undefined> {
-  const dotGit = path.join(dir, '.git');
+  const dotGit = isBareRepo(dir) ? dir : path.join(dir, '.git');
   const dotSt = await fs.promises.lstat(dotGit).catch(() => undefined);
   if (!dotSt) return undefined;
   let gitDir = dotGit;
@@ -775,10 +1431,12 @@ export class RepoVerdictCache {
   private dirtyCount = 0;
   private readonly file?: string;
   private readonly ttlMs: number;
+  private readonly judgedBy: string;
 
-  constructor(file?: string, ttlMs = REPO_VERDICT_TTL_MS) {
+  constructor(file?: string, ttlMs = REPO_VERDICT_TTL_MS, judgedBy = JUDGED_BY) {
     this.file = file;
     this.ttlMs = ttlMs;
+    this.judgedBy = judgedBy;
   }
 
   private load(): void {
@@ -798,18 +1456,28 @@ export class RepoVerdictCache {
     }
   }
 
+  /**
+   * `repos` with those last found to hold work first: a folder one of them keeps is then answered by it, and its other
+   * repositories, hundreds in a test run's folder at some 25 git calls each, are not judged again on every pass (w11008).
+   */
+  keptFirst<T extends { repo: string }>(kind: 'local' | 'unpushed', repos: T[]): T[] {
+    this.load();
+    const kept = (r: T) => this.entries.has(`${kind}:${norm(r.repo)}`);
+    return [...repos.filter(kept), ...repos.filter((r) => !kept(r))];
+  }
+
   async check(kind: 'local' | 'unpushed', dir: string, compute: () => Promise<string | undefined>, now = Date.now()): Promise<string | undefined> {
     this.load();
     const rawStamp = await repoStamp(dir);
-    // w9684: v2 stamp invalidates pre-w9684 cached KEEP verdicts so squash-merged/throwaway clones re-check on update.
-    const stamp = rawStamp ? `v2:${rawStamp}` : undefined;
+    // Judged again when an update changes the rules, not only when the repository changes (w9684, w10985).
+    const stamp = rawStamp ? `${this.judgedBy}:${rawStamp}` : undefined;
     const key = `${kind}:${norm(dir)}`;
     if (stamp) {
       const hit = this.entries.get(key);
       if (hit && hit.stamp === stamp && now >= hit.at && now - hit.at < this.ttlMs) return hit.why;
     }
     const why = await compute();
-    if (why !== undefined && stamp) {
+    if (why !== undefined && stamp && !why.includes(GIT_NOT_RUN) && !why.includes(GIT_REFUSED)) {
       this.entries.set(key, { stamp, why, at: now });
       this.dirty = true;
       this.dirtyCount++;
@@ -843,20 +1511,22 @@ export class RepoVerdictCache {
 }
 
 /**
- * w9564: skips `.ffclean-*` leftover folders that failed removal with ENOTEMPTY while their mtime is unchanged (up to
+ * w9564: skips `.ffclean-*` leftover folders that failed removal with ENOTEMPTY, EPERM or EACCES while their mtime is unchanged (up to
  * FAILED_LEFTOVER_TTL_MS), so a pass does not burn minutes retrying hundreds of stuck leftovers every hour.
  */
 export class FailedLeftoverCache {
-  private entries = new Map<string, { mtimeMs: number; at: number }>();
+  private entries = new Map<string, { mtimeMs: number; at: number; refused?: boolean }>();
   private loaded = false;
   private dirty = false;
-  private dirtyCount = 0;
   private readonly file?: string;
   private readonly ttlMs: number;
+  private readonly rules: string;
 
-  constructor(file?: string, ttlMs = FAILED_LEFTOVER_TTL_MS) {
+  /** `rules`: the code the removals failed under. Other code tries them all again: it may be the fix (w11194). */
+  constructor(file?: string, ttlMs = FAILED_LEFTOVER_TTL_MS, rules = REMOVED_BY) {
     this.file = file;
     this.ttlMs = ttlMs;
+    this.rules = rules;
   }
 
   private load(): void {
@@ -864,21 +1534,27 @@ export class FailedLeftoverCache {
     this.loaded = true;
     if (!this.file) return;
     try {
-      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { mtimeMs?: unknown; at?: unknown }>;
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, { mtimeMs?: unknown; at?: unknown; refused?: unknown; rules?: unknown }>;
       if (!raw || typeof raw !== 'object') return;
       for (const [k, v] of Object.entries(raw)) {
-        if (v && typeof v.mtimeMs === 'number' && typeof v.at === 'number') this.entries.set(k, { mtimeMs: v.mtimeMs, at: v.at });
+        if (v && v.rules === this.rules && typeof v.mtimeMs === 'number' && typeof v.at === 'number') this.entries.set(k, { mtimeMs: v.mtimeMs, at: v.at, ...(v.refused === true ? { refused: true } : {}) });
       }
     } catch {
       // missing or unreadable: start fresh
     }
   }
 
-  async shouldSkip(p: string, now = Date.now()): Promise<boolean> {
+  /** When a leftover that shouldSkip passes over is tried again. */
+  retryAt(p: string): number {
+    return (this.entries.get(norm(p))?.at ?? 0) + this.ttlMs;
+  }
+
+  /** `short`: disk space is short, so one that may only have been in use is tried again (w11194). */
+  async shouldSkip(p: string, now = Date.now(), short = false): Promise<boolean> {
     this.load();
     const key = norm(p);
     const hit = this.entries.get(key);
-    if (!hit) return false;
+    if (!hit || (short && hit.refused)) return false;
     if (now < hit.at || now - hit.at >= this.ttlMs) {
       this.entries.delete(key);
       this.dirty = true;
@@ -894,11 +1570,12 @@ export class FailedLeftoverCache {
   }
 
   async noteFailure(p: string, code: string | undefined, now = Date.now()): Promise<void> {
-    if (code !== 'ENOTEMPTY') return;
+    // w11194: a folder this account may read and not delete in answers EPERM or EACCES on every pass.
+    if (!/^(?:ENOTEMPTY|EPERM|EACCES)$/.test(code ?? '')) return;
     this.load();
     const st = await fs.promises.lstat(p).catch(() => undefined);
     if (!st) return;
-    this.entries.set(norm(p), { mtimeMs: Math.trunc(st.mtimeMs), at: now });
+    this.entries.set(norm(p), { mtimeMs: Math.trunc(st.mtimeMs), at: now, ...(code === 'ENOTEMPTY' ? {} : { refused: true }) });
     this.dirty = true;
   }
 
@@ -908,10 +1585,9 @@ export class FailedLeftoverCache {
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       const tmp = `${this.file}.tmp-${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.entries)));
+      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries([...this.entries].map(([k, v]) => [k, { ...v, rules: this.rules }]))));
       fs.renameSync(tmp, this.file);
       this.dirty = false;
-      this.dirtyCount = 0;
     } catch {
       // never fail a pass on cache write
     }
@@ -925,13 +1601,556 @@ export class FailedLeftoverCache {
 
 /** A remote URL as a local folder, or undefined for a network URL (https, ssh, git@host:path). */
 export function localRemotePath(url: string, base: string): string | undefined {
-  if (/^file:\/\//i.test(url)) {
-    const p = decodeURIComponent(url.replace(/^file:\/\//i, ''));
-    return /^\/[a-z]:[\\/]/i.test(p) ? p.slice(1) : p;
+  // This computer by its own name is a folder too (w11022), but a server may also listen there, for which the path means another
+  // place: only a path that is there counts, or was (its parent folder stands). `file://server/share` is a folder only on Windows.
+  const own = /^(?:(file|ssh|git\+ssh):\/\/(?:[^@/]*@)?(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?=\/)|(?:[^@/:]*@)?(?:localhost|127\.0\.0\.1|\[::1\]):(?=\/|[a-z]:))/i.exec(url);
+  if (/^file:\/\//i.test(url) || own) {
+    let p = own ? url.slice(own[0].length) : url.replace(/^file:\/\//i, '');
+    try {
+      p = decodeURIComponent(p);
+    } catch {
+      // a bare % in it: taken as written
+    }
+    if (/^\/?[a-z]:[\\/]/i.test(p)) p = p.replace(/^\//, '');
+    else if (!p.startsWith('/')) p = process.platform === 'win32' ? `\\\\${p.replace(/\//g, '\\')}` : `/${p}`;
+    p = asGitFinds(p);
+    return !own || own[1]?.toLowerCase() === 'file' || fs.existsSync(p) || (path.dirname(path.dirname(p)) !== path.dirname(p) && fs.existsSync(path.dirname(p))) ? p : undefined;
   }
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) return undefined;
   if (!/^[a-z]:[\\/]/i.test(url) && /^[^/\\]+:/.test(url)) return undefined; // scp-like git@host:path
-  return path.resolve(base, url);
+  return asGitFinds(path.resolve(base, url));
+}
+
+/** The folder git opens for a path: `b` finds `b.git`, also beside a plain folder `b`. */
+function asGitFinds(p: string): string {
+  return !isRepoAt(p) && fs.existsSync(`${p}.git`) && !isFile(p) ? `${p}.git` : p;
+}
+
+function isFile(p: string): boolean {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function readIf(p: string): string | undefined {
+  try {
+    return fs.readFileSync(p, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw e;
+  }
+}
+
+/** w11022: whether a local remote is there to hold anything: a bundle, or a repository with a HEAD and objects that can be read. */
+function holdsObjects(p: string): boolean {
+  if (isFile(p)) return true;
+  if (!isRepoAt(p)) return false;
+  try {
+    const git = isBareRepo(p) ? p : path.join(p, '.git');
+    if (isFile(git)) return !linkedToNothing(p); // a worktree: its repository is asked through it
+    if (!fs.readFileSync(path.join(git, 'HEAD'), 'utf8').trim()) return false;
+    const objects = path.join(git, 'objects');
+    const lent = readIf(path.join(objects, 'info', 'alternates'));
+    if (lent !== undefined) return true; // whoever lends them is looked at by lendersStay
+    return fs.readdirSync(objects, { withFileTypes: true }).some((e) => e.isDirectory() && e.name !== 'info' && fs.readdirSync(path.join(objects, e.name)).length > 0);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What proves that a repository's commits are saved elsewhere. `not`: the rev-list arguments for its remote-tracking refs that
+ * count. `ask`: the remotes whose tips are read now. `urls`: the remotes asked for one commit. `tips`: commits known to be saved,
+ * which this repository may lack.
+ */
+interface RemoteProof {
+  not: string[];
+  ask: string[];
+  urls: string[];
+  tips: string[];
+  /** GitHub repositories of a remote that is a folder: asked about a commit only, since a branch of the same name there may be another. */
+  hubs: string[];
+  /** A remote was not asked because git did not run: what is held as unproven may be proven on the next pass. */
+  cut?: boolean;
+}
+
+interface RemoteRow {
+  name: string;
+  /** Its URLs as configured, and as git rewrites them (url.<base>.insteadOf), to fetch from and to push to. */
+  configured: string[];
+  all: string[];
+  /** Whether its tracking refs are where they are looked for: under refs/remotes/<name>/, and no other remote's. */
+  plain: boolean;
+  /** Whether it has an address, and none is a folder of this computer. */
+  network: boolean;
+  /** Where git writes its tracking refs, as rev-list globs. */
+  tracking: string[];
+}
+
+/** The remotes in a repository's config. Relative paths are resolved from `base`. */
+async function remoteRows(base: string, git: (...a: string[]) => Promise<string>): Promise<RemoteRow[]> {
+  // Listed whole: a search answers "none" with the exit code of a process that was ended.
+  const out = await git('config', '-z', '--list');
+  const by = new Map<string, { url: string[]; pushurl: string[]; fetch: string[] }>();
+  const rules: { from: string; to: string; push: boolean }[] = [];
+  for (const row of out.split('\0')) {
+    const at = row.indexOf('\n');
+    const m = /^(remote|url)\.([\s\S]*)\.(\w+)$/.exec(at < 0 ? row : row.slice(0, at));
+    const value = at < 0 ? '' : row.slice(at + 1);
+    if (!m || !value || !/^(?:url|pushurl|fetch|insteadof|pushinsteadof)$/.test(m[3]!)) continue;
+    if ((m[1] === 'url') !== m[3]!.endsWith('insteadof')) continue;
+    if (m[1] === 'url') rules.push({ from: value, to: m[2]!, push: m[3] === 'pushinsteadof' });
+    else {
+      const r = by.get(m[2]!) ?? { url: [], pushurl: [], fetch: [] };
+      by.set(m[2]!, r);
+      r[m[3] as 'url' | 'pushurl' | 'fetch'].push(value);
+    }
+  }
+  const rewrite = (url: string, push: boolean): string => {
+    const best = rules.filter((r) => r.push === push && url.startsWith(r.from)).sort((x, y) => y.from.length - x.from.length)[0];
+    return best ? best.to + url.slice(best.from.length) : url;
+  };
+  const whole = (url: string): string => localRemotePath(url, base) ?? url;
+  // A path a rule rewrites is judged too while there is a repository at it.
+  const asWritten = (u: string): string[] => {
+    const p = localRemotePath(u, base);
+    return p && isRepoAt(p) ? [u] : [];
+  };
+  const names = [...by.keys()];
+  return [...by].map(([name, r]) => {
+    // `no_push` as the address to push to is how a push is turned off: no folder, unless there is one.
+    const push = r.pushurl.filter((u) => /[\\/:]/.test(u) || fs.existsSync(path.resolve(base, u)));
+    const all = [...new Set([...r.url, ...push].flatMap((u) => [...asWritten(u), rewrite(u, false), ...(rewrite(u, true) === u ? [] : [rewrite(u, true)])]).map(whole))];
+    const into = r.fetch.filter((f) => f.includes(':')).map((f) => f.slice(f.indexOf(':') + 1)).filter((d) => d.startsWith('refs/remotes/'));
+    return {
+    name,
+    configured: r.url,
+    all,
+    network: all.length > 0 && !all.some((u) => path.isAbsolute(u)),
+    // A glob without a wildcard gets one appended: the last letter in brackets makes it that one ref.
+    tracking: [...(/[*?[\\]/.test(name) ? [] : [`refs/remotes/${name}/*`, `refs/prefetch/remotes/${name}/*`]), ...into.map((d) => (d.includes('*') ? d : `${d.slice(0, -1)}[${d.at(-1)}]`))].map((g) => `--glob=${g}`),
+    plain:
+      !/[*?[\\]/.test(name) &&
+      !names.some((n) => n !== name && n.startsWith(`${name}/`)) &&
+      r.fetch.every((f) => !f.includes(':') || f.slice(f.indexOf(':') + 1).startsWith(`refs/remotes/${name}/`) || !f.slice(f.indexOf(':') + 1).startsWith('refs/remotes/')),
+    };
+  });
+}
+
+const ROWS_MS = 60_000;
+const sharedRows = new Map<string, { sig: string; at: number; rows: Promise<RemoteRow[]> }>();
+/**
+ * remoteRows, shared for a minute while the repository's config file is the same (w11050): one with 40 clones as its remotes had
+ * each of them read again for each of them. Only the addresses are shared: what a remote holds is asked every time. A worktree,
+ * or a config that includes another file, is read every time.
+ */
+async function rowsNow(repo: string, git: (...a: string[]) => Promise<string>, gitDir = gitFolder(repo)): Promise<RemoteRow[]> {
+  const file = path.join(gitDir, 'config');
+  let sig: string;
+  try {
+    // Off the event loop: this read held BEAST's daemon for 29 s (w11127).
+    const st = await fs.promises.stat(file, { bigint: true });
+    if (/^\s*\[include|worktreeconfig/im.test(await fs.promises.readFile(file, 'utf8'))) return await remoteRows(repo, git);
+    sig = `${st.ino} ${st.size} ${st.mtimeNs} ${st.ctimeNs}`;
+  } catch {
+    return remoteRows(repo, git);
+  }
+  const key = path.resolve(gitDir);
+  const now = Date.now();
+  const hit = sharedRows.get(key);
+  if (hit && hit.sig === sig && now >= hit.at && now - hit.at < ROWS_MS) return hit.rows;
+  for (const [k, v] of sharedRows) if (now - v.at >= ROWS_MS || now < v.at) sharedRows.delete(k);
+  const rows = remoteRows(repo, git);
+  sharedRows.set(key, { sig, at: now, rows });
+  rows.catch(() => sharedRows.delete(key));
+  return rows;
+}
+
+/** realAsFar, off the event loop. */
+async function realAsFarLater(p: string): Promise<string> {
+  try {
+    return await fs.promises.realpath(p);
+  } catch {
+    const up = path.dirname(p);
+    return up === p ? p : path.join(await realAsFarLater(up), path.basename(p));
+  }
+}
+
+/**
+ * w11022: what counts as proof for the repository at `dir` when `gone` is removed. A remote that is a folder in `gone` goes with
+ * it: a clone and a bare copy of it in one temp folder vouched for each other, and both went with the only copy of a commit. So
+ * does a folder that is no longer a repository with objects, and one outside `gone` that leads back into it, since each would be taken on the other's word. Such a remote proves only what
+ * its own remotes hold: a clone of a clone of GitHub still goes once GitHub has its commits.
+ *
+ * w11050: tracking refs say what a remote held at the last fetch or push. For a network remote they count; a remote that is a folder
+ * is asked what it holds now (`ask`), since it may have dropped the branch, or `origin` may name another folder by now. Tracking
+ * refs of no remote in the config prove nothing: they are the repository's own (otherRefWork).
+ */
+async function remoteProof(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number, gone: string, gitDir?: string): Promise<RemoteProof> {
+  const keys = new Map<string, Promise<string>>();
+  /** A folder's name, links followed. */
+  const keyOf = (p: string): Promise<string> => {
+    let k = keys.get(p);
+    if (!k) keys.set(p, (k = realAsFarLater(p).then(norm)));
+    return k;
+  };
+  const rowsOf = new Map<string, Promise<RemoteRow[]>>();
+  const rows = async (repo: string): Promise<RemoteRow[]> => {
+    const key = await keyOf(repo);
+    let r = rowsOf.get(key);
+    // One git cannot read, or that is gone, leads nowhere and proves nothing. One git could not be asked about may lead back.
+    if (!r) rowsOf.set(key, (r = fs.existsSync(repo) ? rowsNow(repo, askGit(repo, timeoutMs)).catch(unlessStopped) : Promise.resolve([])));
+    return r;
+  };
+  const unlessStopped = (e: unknown): RemoteRow[] => {
+    if (gitWasStopped(e)) throw e;
+    return [];
+  };
+  const leadsBack = async (repo: string, seen = new Set<string>()): Promise<boolean> => {
+    const [key, top] = [await keyOf(repo), await keyOf(gone)];
+    if (key === top || key.startsWith(`${top}/`)) return true;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    for (const r of await rows(repo)) for (const u of r.all) if (path.isAbsolute(u) && (await leadsBack(u, seen))) return true;
+    return false;
+  };
+  /** Whether every folder a repository borrows objects from is there and stays when `gone` goes: without one it lacks them too (w11050). */
+  const lendersStay = async (objects: string, seen = new Set<string>()): Promise<boolean> => {
+    const [key, top] = [await keyOf(objects), await keyOf(gone)];
+    if (key === top || key.startsWith(`${top}/`)) return false;
+    if (seen.has(key)) return true;
+    seen.add(key);
+    try {
+      await fs.promises.access(objects);
+      const lent = await fs.promises.readFile(path.join(objects, 'info', 'alternates'), 'utf8').catch((e) => {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return '';
+        throw e;
+      });
+      for (const l of lent.split(/\r?\n/)) if (l.trim() && !l.startsWith('#') && !(await lendersStay(path.resolve(objects, l.trim()), seen))) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** Whether a folder or bundle can vouch for a commit once `gone` is removed. */
+  const stays = async (p: string): Promise<boolean> => {
+    if (!holdsObjects(p) || (await leadsBack(p))) return false;
+    if (isFile(p)) return true;
+    const git = isBareRepo(p) ? p : path.join(p, '.git');
+    return isFile(git) || lendersStay(path.join(git, 'objects'));
+  };
+  const goes = async (r: RemoteRow): Promise<string[]> => {
+    const back: string[] = [];
+    for (const u of r.all) if (path.isAbsolute(u) && !(await stays(u))) back.push(u);
+    return back;
+  };
+  // One cloned from a folder and pointed at a network address since: git kept the tracking refs of the folder, so they count as a
+  // folder's, and both are asked now.
+  const proof: RemoteProof = { not: [], ask: [], urls: [], hubs: [], tips: [] };
+  const asCloned = async (r: RemoteRow, repo: string, at?: string): Promise<RemoteRow> => {
+    // The `.git` of a submodule or a worktree is a file: its reflogs are where that leads.
+    const kept = async () => (isFile(gitFolder(repo)) ? path.resolve(repo, await askGit(repo, timeoutMs)('rev-parse', '--git-common-dir')) : gitFolder(repo));
+    const from = r.network ? clonedFrom(at ?? (await kept()), r.name) : undefined;
+    const folder = from && localRemotePath(from, repo);
+    if (!folder) return r;
+    return { ...r, network: false, all: (await stays(folder)) ? [...r.all, folder] : r.all };
+  };
+  const own = await Promise.all((await rowsNow(dir, git, gitDir)).map((r) => asCloned(r, dir, gitDir)));
+  const todo: string[] = [];
+  const stay: RemoteRow[] = [];
+  for (const r of own) {
+    const back = await goes(r);
+    todo.push(...back);
+    if (!back.length) {
+      stay.push(r);
+      proof.ask.push(...(r.network ? r.configured : r.all));
+      proof.urls.push(...r.configured);
+      // A folder that dropped a merged branch may have had it on GitHub: that is asked for the commit.
+      for (const u of r.all) if (path.isAbsolute(u)) for (const x of await rows(u)) proof.hubs.push(...x.configured.filter((c) => githubSlug(c)));
+    } else proof.urls.push(...r.configured.filter((u) => githubSlug(u))); // GitHub itself is asked by its name
+  }
+  // Tracking refs are told apart by their names, so beside a remote whose refs do not count only the ones sure to be another's do.
+  const said = stay.filter((r) => r.network);
+  if (said.length === own.length || own.every((r) => r.plain)) proof.not = [...new Set(said.flatMap((r) => r.tracking))];
+  // cargo's own copy of a dependency: bare, with no remote in its config, and nothing but what cargo fetched under refs/remotes.
+  if (!own.length && isBareRepo(dir) && /[\\/]git[\\/]db[\\/][^\\/]+$/.test(path.resolve(dir))) proof.not = ['--remotes'];
+  const seen = new Set<string>();
+  while (todo.length) {
+    const repo = todo.pop()!;
+    const key = await keyOf(repo);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const theirs = await Promise.all((await rows(repo)).map((r) => asCloned(r, repo)));
+    const kept: RemoteRow[] = [];
+    for (const r of theirs) {
+      const back = await goes(r);
+      todo.push(...back);
+      if (back.length) continue;
+      kept.push(r);
+      proof.ask.push(...r.all);
+      proof.urls.push(...r.configured.map((u) => localRemotePath(u, repo) ?? u), ...r.all);
+    }
+    const told = kept.filter((r) => r.network);
+    const refs = told.length === theirs.length || theirs.every((r) => r.plain) ? told.map((r) => `refs/remotes/${r.name}/`) : [];
+    if (refs.length) proof.tips.push(...(await askGit(repo, timeoutMs)('for-each-ref', '--format=%(objectname)', ...refs).catch((e: unknown) => ((proof.cut ||= gitDidNotRun(e)), ''))).split('\n').filter(Boolean));
+  }
+  for (const k of ['ask', 'urls', 'tips'] as const) proof[k] = [...new Set(proof[k])];
+  return proof;
+}
+
+/** For a rescue (w11050): counts the commits `revs` of `dir` reach that are saved nowhere else once `gone` is removed, by its network remotes' tracking refs and what its folder remotes hold now. */
+export async function unsavedCounter(dir: string, timeoutMs: number, gone: string): Promise<(...revs: string[]) => Promise<number>> {
+  const proof = await remoteProof(dir, askGit(dir, timeoutMs), timeoutMs, gone);
+  const { have } = await remoteTipsNow(dir, proof, timeoutMs, { localOnly: true });
+  const known = have.map((h) => `^${h}\n`).join('');
+  // Commits to leave out (`^<commit>`) go in by stdin: a clone may have hundreds, and Windows takes 32,767 characters of command line (w11496).
+  const out = (r: string) => /^\^[0-9a-f]{40,64}$/.test(r);
+  return async (...revs) => Number(await gitWithInput(dir, ['rev-list', '--count', ...revs.filter((r) => !out(r)), '--not', ...proof.not, '--stdin'], known + revs.filter(out).map((r) => `${r}\n`).join(''), timeoutMs));
+}
+
+/** The address a remote's tracking refs were cloned from, by the reflog of its HEAD, which goes when the remote is removed. */
+function clonedFrom(gitDir: string, name: string): string | undefined {
+  try {
+    return /^[^\n]*\tclone: from ([^\n]+)/.exec(fs.readFileSync(path.join(gitDir, 'logs', 'refs', 'remotes', name, 'HEAD'), 'utf8'))?.[1]!.trim();
+  } catch {
+    return undefined; // no reflog says
+  }
+}
+
+const isShallow = (repo: string, timeoutMs: number): Promise<boolean> => {
+  const at = gitFolder(repo);
+  return isFile(at) ? askGit(repo, timeoutMs)('rev-parse', '--is-shallow-repository').then((x) => x === 'true') : Promise.resolve(fs.existsSync(path.join(at, 'shallow')));
+};
+
+/** Of `shas` and their history in `dir`, the commits a shallow repository at `local` has with all of their history: it holds a tip without what came before. */
+async function wholeIn(local: string, dir: string, at: string[], shas: string, timeoutMs: number): Promise<string[]> {
+  if (!shas.trim()) return [];
+  const theirs = new Set((await gitWithInput(local, ['rev-list', '--glob=refs/*'], '', timeoutMs)).split('\n'));
+  const whole = new Set<string>();
+  for (const line of (await gitWithInput(dir, [...at, 'rev-list', '--topo-order', '--reverse', '--parents', '--ignore-missing', '--stdin'], `${shas.trim()}\n`, timeoutMs)).split('\n')) {
+    const [sha, ...parents] = line.split(' ') as [string, ...string[]];
+    if (theirs.has(sha) && parents.every((p) => whole.has(p))) whole.add(sha);
+  }
+  return [...whole];
+}
+
+/** The commits a repository's tracking refs name, a line each. */
+const toldTips = (dir: string, at: string[], timeoutMs: number) => gitWithInput(dir, [...at, 'for-each-ref', '--format=%(objectname)', 'refs/remotes'], '', timeoutMs);
+
+/**
+ * Which of `shas` the repository at `local` has under a ref now, a line each. Its own tips are no help once it moved on: a clone
+ * that has not fetched lacks them, and all of its history counted as unsaved (w11050).
+ */
+async function heldOf(local: string, shas: string, timeoutMs: number): Promise<string> {
+  if (!shas) return '';
+  const there = (await gitWithInput(local, ['cat-file', '--batch-check=%(objectname) %(objecttype)'], `${shas}\n`, timeoutMs)).split('\n').filter((l) => l.endsWith(' commit')).map((l) => l.split(' ')[0]!);
+  if (!there.length) return '';
+  const lost = new Set((await gitWithInput(local, ['rev-list', '--stdin', '--not', '--glob=refs/*'], `${there.join('\n')}\n`, timeoutMs)).split('\n'));
+  return there.filter((s) => !lost.has(s)).join('\n');
+}
+
+/**
+ * The commits a git bundle holds whole, by its header, a line each. One that builds on commits it lacks, leaves objects out, or
+ * whose pack does not match the checksum at its end (cut short, damaged) vouches for none.
+ */
+async function bundleTips(file: string): Promise<{ tips: string; objects: number }> {
+  const none = { tips: '', objects: 0 };
+  try {
+    const fd = await fs.promises.open(file, 'r');
+    try {
+      const buf = Buffer.alloc(4 * 1024 * 1024);
+      const text = buf.toString('latin1', 0, (await fd.read(buf, 0, buf.length, 0)).bytesRead);
+      const end = text.indexOf('\n\n');
+      if (end < 0 || !/^# v[23] git bundle\n/.test(text)) return none;
+      const lines = text.slice(0, end).split('\n').slice(1);
+      if (lines.some((l) => l.startsWith('-') || l.startsWith('@filter'))) return none;
+      const kind = lines.includes('@object-format=sha256') ? 'sha256' : 'sha1';
+      const sum = createHash(kind);
+      const stop = (await fd.stat()).size - (kind === 'sha1' ? 20 : 32);
+      const objects = buf.readUInt32BE(end + 2 + 8); // the pack's header: PACK, its version, its number of objects
+      let pos = end + 2;
+      while (pos < stop) {
+        const { bytesRead } = await fd.read(buf, 0, Math.min(buf.length, stop - pos), pos);
+        if (!bytesRead) return none;
+        sum.update(buf.subarray(0, bytesRead));
+        pos += bytesRead;
+      }
+      const last = Buffer.alloc(kind === 'sha1' ? 20 : 32);
+      if (pos !== stop || (await fd.read(last, 0, last.length, stop)).bytesRead !== last.length || !sum.digest().equals(last)) return none;
+      return { tips: lines.filter((l) => !l.startsWith('@')).join('\n'), objects };
+    } finally {
+      await fd.close();
+    }
+  } catch {
+    return none;
+  }
+}
+
+/** A clone's remotes, and the tips each has at this moment, or is known to have (`proof`), that this clone has the objects of. */
+async function remoteTipsNow(dir: string, proof: RemoteProof, timeoutMs: number, how: { allRefs?: boolean; localOnly?: boolean; gitDir?: string } = {}): Promise<{ urls: string[]; have: string[] }> {
+  const at = how.gitDir ? ['--git-dir', how.gitDir] : [];
+  const NL = '\n';
+  const tips = new Set(proof.tips);
+  const silent = (e: unknown): string => {
+    proof.cut ||= gitDidNotRun(e);
+    return '';
+  };
+  const { urls } = proof;
+  let told: string | undefined;
+  for (const url of proof.ask) {
+    const local = localRemotePath(url, dir);
+    if (!local && how.localOnly) continue;
+    let refs: string;
+    if (!local) refs = await gitWithInput(dir, [...at, 'ls-remote', ...(how.allRefs || isBareRepo(dir) ? [] : ['--heads', '--tags']), url], '', timeoutMs).catch(silent);
+    else if (isFile(local)) {
+      const { tips: b, objects } = await bundleTips(local);
+      // One made in a shallow repository names no commit it lacks: it holds fewer objects than its tips reach here.
+      const reached = b && Number(await gitWithInput(dir, [...at, 'rev-list', '--objects', '--count', '--stdin'], `${b.replace(/ .*/gm, '')}\n`, timeoutMs).catch(silent));
+      refs = reached && reached <= objects ? b : '';
+    } else if (!fs.existsSync(local)) refs = '';
+    else {
+      refs = await gitWithInput(local, ['for-each-ref', '--format=%(objectname)'], '', timeoutMs).catch(silent);
+      if (refs) refs += NL + (await heldOf(local, (told ??= await toldTips(dir, at, timeoutMs).catch(silent)), timeoutMs).catch(silent));
+      if (refs && (await isShallow(local, timeoutMs).catch(() => true))) refs = (await wholeIn(local, dir, at, refs, timeoutMs).catch((e: unknown) => (silent(e), []))).join(NL);
+    }
+    for (const line of refs.split(NL)) {
+      const sha = line.split(/\s/)[0];
+      if (sha && /^[0-9a-f]{40,64}$/.test(sha)) tips.add(sha);
+    }
+  }
+  const have = tips.size
+    ? (await gitWithInput(dir, [...at, 'cat-file', '--batch-check=%(objectname) %(objecttype)'], [...tips].join(NL) + NL, timeoutMs))
+        .split(NL)
+        .filter((l) => / (commit|tag)$/.test(l))
+        .map((l) => l.split(' ')[0]!)
+    : [];
+  return { urls, have };
+}
+
+/**
+ * w11008: the commits the detached HEADs of a repository's linked worktrees name (`worktrees/<name>/HEAD`). Often no ref has them,
+ * and they are in this repository: they go with it, whether the worktree is still there, was moved or is gone. A HEAD on a branch
+ * is counted as that branch. One whose commit the repository no longer has names nothing to save. `unread`: a HEAD that could not
+ * be read, or that a crash left empty. `types` answers `git cat-file --batch-check` (objectTypes).
+ */
+async function worktreeHeads(common: string, types: (shas: string) => Promise<string>, lostOnly = false): Promise<{ heads: { name: string; sha: string }[]; unread?: string }> {
+  const none = (e: unknown) => ['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '');
+  const found: { name: string; ask: string; must: boolean }[] = [];
+  let names: string[];
+  try {
+    names = await fs.promises.readdir(path.join(common, 'worktrees'));
+  } catch (e) {
+    return { heads: [], ...(none(e) ? {} : { unread: 'its worktrees could not be listed' }) };
+  }
+  for (const name of names) {
+    if (lostOnly && !(await worktreeLost(path.join(common, 'worktrees', name)))) continue;
+    const unread = { heads: [], unread: `the commit of its worktree ${name} could not be read` };
+    try {
+      const head = (await fs.promises.readFile(path.join(common, 'worktrees', name, 'HEAD'), 'utf8')).trim();
+      if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)) found.push({ name, ask: head, must: false });
+      else if (!/^ref: *\S/.test(head) || name.includes('\n')) return unread;
+      // A repository with reftables names no commit in the file: git is asked for it.
+      else if (head.endsWith('refs/heads/.invalid')) found.push({ name, ask: `worktrees/${name}/HEAD`, must: true });
+    } catch (e) {
+      if (!none(e)) return unread;
+    }
+  }
+  if (!found.length) return { heads: [] };
+  // A failed call is no empty answer: with one worktree it read as "its commit is gone" (w11039).
+  let failed: unknown;
+  const listed = (await types(`${found.map((f) => f.ask).join('\n')}\n`).catch((e: unknown) => ((failed = e), ''))).split('\n');
+  if (failed || listed.length !== found.length) return { heads: [], unread: `the commits of its worktrees could not be looked up${failed && gitDidNotRun(failed) ? ` (${GIT_NOT_RUN})` : ''}` };
+  const heads: { name: string; sha: string }[] = [];
+  for (const [i, f] of found.entries()) {
+    const sha = /^([0-9a-f]{40,64}) commit$/.exec(listed[i]!.trim())?.[1];
+    if (sha) heads.push({ name: f.name, sha });
+    else if (f.must) return { heads: [], unread: `the commit of its worktree ${f.name} could not be read` };
+  }
+  return { heads };
+}
+
+/** Whether the folder of a worktree is gone, by its record: `gitdir` names its .git file, from the record when relative. */
+async function worktreeLost(record: string): Promise<boolean> {
+  const at = (await fs.promises.readFile(path.join(record, 'gitdir'), 'utf8').catch(() => '')).trim();
+  return !at || !fs.existsSync(path.resolve(record, at));
+}
+
+/** For worktreeHeads: what git says each object name or revision is, a line each, in the repository at `dir` (or with git folder `gitDir`). */
+const objectTypes = (dir: string, timeoutMs: number, gitDir?: string) => (names: string): Promise<string> =>
+  gitWithInput(dir, [...(gitDir ? ['--git-dir', gitDir] : []), 'cat-file', '--batch-check=%(objectname) %(objecttype)'], names, timeoutMs, true);
+
+/**
+ * w11008: what the detached HEADs of a repository's worktrees hold that neither HEAD nor any remote does, in words, or undefined.
+ * A commit whose history git cannot walk counts as work. `lostOnly`: only the worktrees whose folder is gone.
+ */
+export async function worktreeWork(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number, known?: RemoteProof, lostOnly = false): Promise<string | undefined> {
+  const trees = await worktreeHeads((await git('rev-parse', '--path-format=absolute', '--git-common-dir')).trim(), objectTypes(dir, timeoutMs), lostOnly);
+  if (trees.unread) return trees.unread;
+  if (!trees.heads.length) return undefined;
+  const head = (await git('rev-parse', '--verify', '--quiet', 'HEAD^{commit}').catch(() => '')).trim();
+  const proof = known ?? (await remoteProof(dir, git, timeoutMs, dir));
+  const pushed = ['--not', ...proof.not, ...(head ? ['HEAD'] : [])];
+  let remotes: Awaited<ReturnType<typeof remoteTipsNow>> | undefined;
+  for (const { name, sha } of trees.heads) {
+    try {
+      if (!Number(await git('rev-list', '--count', sha, ...pushed))) continue;
+      remotes ??= await remoteTipsNow(dir, proof, timeoutMs);
+      const k = Number(await gitWithInput(dir, ['rev-list', '--count', sha, ...pushed, '--stdin'], `${remotes.have.map((h) => `^${h}`).join('\n')}\n`, timeoutMs));
+      if (!k || (await tipVerified(dir, remotes.urls, proof.hubs, undefined, sha, timeoutMs))) continue;
+      return `${k} commit${k === 1 ? '' : 's'} of worktree ${name} on no remote`;
+    } catch (e) {
+      return `the commits of worktree ${name} could not be read${gitDidNotRun(e) ? `: ${GIT_NOT_RUN}` : ''}`;
+    }
+  }
+  return undefined;
+}
+
+/** Whether refs/remotes holds a commit no counted tracking ref does. */
+const strayTracking = async (git: (...a: string[]) => Promise<string>, proof: RemoteProof): Promise<boolean> => !!Number(await git('rev-list', '--count', '--remotes', '--not', ...proof.not));
+
+/**
+ * w10337: what a clone's other branches and its tags hold that neither HEAD nor any remote does, in words ("2 commits of
+ * branch side on no remote"), or undefined. Only HEAD was counted, so a clone whose HEAD was pushed went with the commits of
+ * a branch its worker had switched away from. A branch whose pull request merged, or whose tip GitHub has, holds none
+ * (tipVerified, as for HEAD). Every other ref but the stash counts too: in a bare repository (w11008), and in a clone, where a commit pushed
+ * to refs/wip/x went (w11050), tracking refs that prove nothing (remoteProof) among them. Stops at the first ref that holds work: one is enough to keep the clone. Once a first count
+ * found such commits, a git error counts as work. For a clone with refs of its own, not a linked worktree.
+ */
+async function otherRefWork(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number, proof: RemoteProof): Promise<string | undefined> {
+  const NL = '\n';
+  const head = (await git('rev-parse', '--verify', '--quiet', 'HEAD^{commit}').catch(() => '')).trim();
+  const notHead = head ? [`^${head}`] : [];
+  const refsOf = ['--single-worktree', '--exclude=refs/stash', '--all'];
+  const hasCommits = Number(await git('rev-list', '--count', ...refsOf, '--not', ...proof.not, ...(head ? ['HEAD'] : [])));
+  // w11424: a local replace ref (`refs/replace/*`) is work only this clone has, even when its target is already on a remote or other commits are verified below.
+  const localReplaces = (await git('for-each-ref', '--format=%(refname)', 'refs/replace')).split(/\r?\n/).filter(Boolean);
+  const replaceWhy = localReplaces.length ? `${localReplaces.length} replace ref${localReplaces.length === 1 ? '' : 's'} (${localReplaces[0]}) on no remote` : undefined;
+  if (!hasCommits) return replaceWhy;
+  try {
+    const refs = (await git('for-each-ref', '--format=%(refname) %(objectname) %(*objectname)')).split(/\r?\n/).filter(Boolean);
+    const { urls, have } = await remoteTipsNow(dir, proof, timeoutMs, {
+      // `refs/pull/*` fetched to a name of its own is told by the remote's whole list, not one question per ref.
+      allRefs: refs.some((l) => !/^refs\/(?:heads|tags|remotes|stash)\b/.test(l)) || (await strayTracking(git, proof)),
+    });
+    const known = [...notHead, ...have.map((s) => `^${s}`)].join(NL) + NL;
+    const lacking = new Set((await gitWithInput(dir, ['rev-list', ...refsOf, '--not', ...proof.not, '--stdin'], known, timeoutMs)).split(NL).filter(Boolean));
+    if (!lacking.size) return replaceWhy;
+    for (const line of refs) {
+      const [ref, own, peeled] = line.trim().split(' ') as [string, string, string?];
+      const sha = peeled || own;
+      // `refs/commit/<sha>` naming that very commit is how uv and cargo keep a dependency they fetched: a download, no work.
+      if (ref === 'refs/stash' || ref === `refs/commit/${own}` || !lacking.has(sha)) continue;
+      const branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : undefined;
+      if (await tipVerified(dir, urls, proof.hubs, branch, sha, timeoutMs)) continue;
+      const k = Number(await gitWithInput(dir, ['rev-list', '--count', sha, '--not', ...proof.not, '--stdin'], known, timeoutMs));
+      return `${k} commit${k === 1 ? '' : 's'} of ${branch ? `branch ${branch}` : ref.startsWith('refs/tags/') ? `tag ${ref.slice('refs/tags/'.length)}` : ref} on no remote`;
+    }
+    return replaceWhy;
+  } catch (e) {
+    return `commits of another branch or a tag on no known remote${gitDidNotRun(e) ? ` (${GIT_NOT_RUN})` : ''}`;
+  }
 }
 
 /**
@@ -940,40 +2159,13 @@ export function localRemotePath(url: string, base: string): string | undefined {
  * has the objects of, then asks each remote whether it contains HEAD (w3616). Any failure keeps `fallback` (unknown counts
  * as work).
  */
-async function aheadOfRemotesNow(dir: string, fallback: number, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<number> {
+async function aheadOfRemotesNow(dir: string, fallback: number, git: (...a: string[]) => Promise<string>, timeoutMs: number, proof: RemoteProof): Promise<number> {
   const NL = '\n';
   try {
-    const tips = new Set<string>();
-    const urls = [
-      ...new Set(
-        // The URLs as configured: `remote -v` shows them after url.<base>.insteadOf, which hides a GitHub remote's name.
-        (await git('config', '--get-regexp', '^remote\..*\.url$').catch(() => ''))
-          .split(NL)
-          .map((l) => l.replace(/^\S+\s+/, ''))
-          .filter(Boolean),
-      ),
-    ];
-    for (const url of urls) {
-      const local = localRemotePath(url, dir);
-      const refs = local
-        ? fs.existsSync(local)
-          ? await gitWithInput(local, ['for-each-ref', '--format=%(objectname)'], '', timeoutMs).catch(() => '')
-          : ''
-        : await gitWithInput(dir, ['ls-remote', '--heads', '--tags', url], '', timeoutMs).catch(() => '');
-      for (const line of refs.split(NL)) {
-        const sha = line.split(/\s/)[0];
-        if (sha && /^[0-9a-f]{40,64}$/.test(sha)) tips.add(sha);
-      }
-    }
+    const { urls, have } = await remoteTipsNow(dir, proof, timeoutMs);
     let ahead = fallback;
-    const have = tips.size
-      ? (await gitWithInput(dir, ['cat-file', '--batch-check=%(objectname) %(objecttype)'], [...tips].join(NL) + NL, timeoutMs))
-          .split(NL)
-          .filter((l) => / (commit|tag)$/.test(l))
-          .map((l) => l.split(' ')[0]!)
-      : [];
     if (have.length) {
-      const count = Number(await gitWithInput(dir, ['rev-list', '--count', 'HEAD', '--not', '--remotes', '--stdin'], have.map((s) => `^${s}`).join(NL) + NL, timeoutMs));
+      const count = Number(await gitWithInput(dir, ['rev-list', '--count', 'HEAD', '--not', ...proof.not, '--stdin'], have.map((s) => `^${s}`).join(NL) + NL, timeoutMs));
       if (Number.isFinite(count)) ahead = Math.min(count, fallback);
     }
     // A single-branch clone whose PR branch was merged and then deleted (w3616): the remote's tips are commits this clone
@@ -982,10 +2174,11 @@ async function aheadOfRemotesNow(dir: string, fallback: number, git: (...a: stri
     // GitHub one by its compare API against the default branch. Any failure leaves the count (unknown counts as work).
     if (ahead > 0) {
       const head = await git('rev-parse', 'HEAD');
-      for (const url of urls) if (await remoteContains(url, dir, head, timeoutMs)) return 0;
+      for (const url of [...urls, ...proof.hubs]) if (await remoteContains(url, dir, head, timeoutMs)) return 0;
     }
     return ahead;
-  } catch {
+  } catch (e) {
+    proof.cut ||= gitDidNotRun(e);
     return fallback;
   }
 }
@@ -1005,7 +2198,8 @@ export type GithubContains = (slug: string, sha: string, timeoutMs: number) => P
 
 const gh = (args: string[], timeoutMs: number) =>
   new Promise<string>((resolve, reject) =>
-    execFile('gh', args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' } }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
+    // w10397: started off the loop: this start held LothDesktop's daemon 31.1 s (2026-12-23 07:05Z)
+    execFileOffThread('gh', args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' } }, (e, out) => (e ? reject(e) : resolve(String(out).trim()))),
   );
 
 const defaultBranches = new Map<string, string>();
@@ -1109,6 +2303,18 @@ export function setGithubCommitExists(f: GithubCommitExists | undefined): void {
   githubCommitExists = f ?? ghCommitExists;
 }
 
+/** Whether a tip's work is safe elsewhere: a throwaway proof branch, a branch whose pull request merged, or a commit a remote has. */
+async function tipVerified(dir: string, urls: string[], hubs: string[], branch: string | undefined, sha: string, timeoutMs: number): Promise<boolean> {
+  if (branch && isThrowawayProofBranch(branch)) return true;
+  for (const slug of new Set(urls.map(githubSlug).filter((s): s is string => Boolean(s)))) {
+    if (branch && !PROTECTED_PR_BRANCH.test(branch) && (await githubMergedPr(slug, branch, timeoutMs)) === true) return true;
+    if ((await githubCommitExists(slug, sha, timeoutMs)) === true) return true;
+  }
+  if (hubs.length && (await tipVerified(dir, hubs, [], undefined, sha, timeoutMs))) return true;
+  for (const url of urls) if (await remoteContains(url, dir, sha, timeoutMs)) return true;
+  return false;
+}
+
 /**
  * w9684: for a closed-request clone with no stash and no uncommitted changes, returns true when EVERY local branch
  * with unpushed commits (and detached HEAD, if detached) is verified safe to delete:
@@ -1118,62 +2324,44 @@ export function setGithubCommitExists(f: GithubCommitExists | undefined): void {
  * Conservative: dirty working tree, any git/gh error, unknown branch, or non-verifiable tip returns false (KEEP).
  * Works cleanly on grafted shallow clones because each branch tip is checked by name/SHA without requiring ancestry.
  */
-async function unpushedBranchesMergedOrThrowaway(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number): Promise<boolean> {
+async function unpushedBranchesMergedOrThrowaway(dir: string, git: (...a: string[]) => Promise<string>, timeoutMs: number, proof: RemoteProof): Promise<boolean> {
   try {
-    const status = await git('status', '--porcelain');
+    const status = isBareRepo(dir) ? '' : await git('status', '--porcelain');
     if (status) {
       const changes = await realChanges(dir, status.split(/\r?\n/).filter(Boolean), Math.max(timeoutMs, 60_000));
       if (changes > 0) return false;
     }
-    const urls = [
-      ...new Set(
-        (await git('config', '--get-regexp', '^remote\\..*\\.url$').catch(() => ''))
-          .split(/\r?\n/)
-          .map((l) => l.replace(/^\S+\s+/, '').trim())
-          .filter(Boolean),
-      ),
-    ];
-    const slugs = [...new Set(urls.map(githubSlug).filter((s): s is string => Boolean(s)))];
-
-    const tipVerified = async (branch: string | undefined, sha: string): Promise<boolean> => {
-      if (branch && isThrowawayProofBranch(branch)) return true;
-      for (const slug of slugs) {
-        if (branch && !PROTECTED_PR_BRANCH.test(branch) && (await githubMergedPr(slug, branch, timeoutMs)) === true) return true;
-        if ((await githubCommitExists(slug, sha, timeoutMs)) === true) return true;
-      }
-      for (const url of urls) {
-        if (await remoteContains(url, dir, sha, timeoutMs)) return true;
-      }
-      return false;
-    };
-
+    const { urls } = proof;
     const branchLines = (await git('for-each-ref', '--format=%(refname:short) %(objectname)', 'refs/heads'))
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
 
+    const { have } = await remoteTipsNow(dir, proof, timeoutMs, { localOnly: true });
+    const known = have.map((h) => `^${h}\n`).join('');
     let checkedAny = false;
     for (const line of branchLines) {
       const sp = line.lastIndexOf(' ');
       if (sp <= 0) return false;
       const branch = line.slice(0, sp);
       const sha = line.slice(sp + 1);
-      const count = Number(await git('rev-list', '--count', `refs/heads/${branch}`, '--not', '--remotes'));
+      const count = Number(await gitWithInput(dir, ['rev-list', '--count', `refs/heads/${branch}`, '--not', ...proof.not, '--stdin'], known, timeoutMs));
       if (!Number.isFinite(count)) return false;
       if (count === 0) continue;
       checkedAny = true;
-      if (!(await tipVerified(branch, sha))) return false;
+      if (!(await tipVerified(dir, urls, proof.hubs, branch, sha, timeoutMs))) return false;
     }
 
     const symHead = await git('symbolic-ref', '-q', 'HEAD').catch(() => '');
     if (!symHead) {
       const headSha = await git('rev-parse', 'HEAD');
       checkedAny = true;
-      if (!(await tipVerified(undefined, headSha))) return false;
+      if (!(await tipVerified(dir, urls, proof.hubs, undefined, headSha, timeoutMs))) return false;
     }
 
     return checkedAny;
-  } catch {
+  } catch (e) {
+    proof.cut ||= gitDidNotRun(e);
     return false;
   }
 }
@@ -1183,38 +2371,38 @@ async function remoteContains(url: string, dir: string, sha: string, timeoutMs: 
   const local = localRemotePath(url, dir);
   if (local) {
     if (!fs.existsSync(local)) return false;
-    const refs = await gitWithInput(local, ['for-each-ref', '--count=1', '--contains', sha, '--format=%(refname)'], '', timeoutMs).catch(() => '');
+    if (!isFile(local) && (await isShallow(local, timeoutMs).catch(() => true))) return (await wholeIn(local, dir, [], sha, timeoutMs).catch((): string[] => [])).includes(sha);
+    const refs = await gitWithInput(local, ['for-each-ref', '--count=1', '--contains', sha, '--format=%(refname)'], '', timeoutMs).catch((e: unknown) => {
+      if (gitDidNotRun(e)) throw e;
+      return '';
+    });
     return refs.length > 0;
   }
   const slug = githubSlug(url);
   return slug ? (await githubContains(slug, sha, timeoutMs)) === true : false;
 }
 
-/** How deep reposIn looks: as deep as the stopped-session rule (installLeftovers.ts REPO_DEPTH), w5284. */
-const REPOS_IN_DEPTH = 4;
-const NO_REPO_LOOK = /^(\.git|node_modules|library)$/i;
+/** A bare repository by its entries. One that lost its `HEAD` still has its `config`; one a test on Windows left half deleted has neither. */
+const looksBare = (has: (name: string) => boolean): boolean => has('objects') && has('refs') && (has('HEAD') || has('config'));
+
+/** Whether `dir` is a repository without a working tree: what `git init --bare` and `git clone --bare` make. */
+export const isBareRepo = (dir: string): boolean => !fs.existsSync(path.join(dir, '.git')) && looksBare((n) => fs.existsSync(path.join(dir, n)));
+
+/** Whether `dir` is a clone, a worktree (its .git is a file) or a bare repository. */
+export const isRepoAt = (dir: string): boolean => fs.existsSync(path.join(dir, '.git')) || isBareRepo(dir);
 
 /**
- * The git repos (or worktrees: .git may be a file) at `dir` or up to REPOS_IN_DEPTH levels below; a repo's own folders are
- * not searched (its status covers its submodules). One level was not enough (w5284, biscuit 2026-11-23 15:12Z): agent-temp
- * removed ffa-ac9b16c2 whole while the stopped-session rule kept `ffa-ac9b16c2/pmc-iauuxz34/work`, a clone with commits on
- * no remote, two levels down.
+ * w11008: the repositories at or under `p`, a folder that is to go whole: clones, worktrees and bare ones, at any depth and in
+ * folders of any name (clonesInside). What lies in one is judged with it. The searches before it stopped 4 levels down and passed
+ * over node_modules, Library and bare repositories, so work there went with the folder around it: one level (w5284) and then four
+ * had each been too few. `unread`: why the search did not see all, which keeps the folder.
  */
-async function reposIn(dir: string): Promise<string[]> {
-  const out: string[] = [];
-  const down = async (d: string, depth: number): Promise<void> => {
-    if (fs.existsSync(path.join(d, '.git'))) return void out.push(d);
-    if (depth >= REPOS_IN_DEPTH) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(d, { withFileTypes: true });
-    } catch {
-      return; // a file, or unreadable
-    }
-    for (const e of entries) if (e.isDirectory() && !NO_REPO_LOOK.test(e.name)) await down(path.join(d, e.name), depth + 1);
-  };
-  await down(dir, 0);
-  return out;
+export async function reposUnder(p: string): Promise<{ repos: { repo: string; bare: boolean }[]; unread?: string }> {
+  const st = await fs.promises.stat(p).catch((e: NodeJS.ErrnoException) => e);
+  if (st instanceof Error) return { repos: [], ...(st.code === 'ENOENT' ? {} : { unread: `.: ${st.code ?? 'unreadable'}` }) };
+  if (!st.isDirectory()) return { repos: [] };
+  if (isRepoAt(p)) return { repos: [{ repo: p, bare: isBareRepo(p) }] };
+  return clonesInside(p);
 }
 
 /**
@@ -1234,11 +2422,24 @@ async function childrenNotLinks(dir: string): Promise<string[]> {
 }
 
 /**
- * touchedSince with its reason: 'changed' (something changed after the cutoff, or is unreadable), 'too-big' (more than
+ * w11194: whether `dir` is an object folder (`objects/ab`) of a repository of which nothing else is left: no HEAD, no ref, no log, so
+ * nothing names a commit in it, and no file beside its `.git`. What a removal left behind that could not list these: 83 on BEAST,
+ * 2026-12-25.
+ */
+async function lostRepoObjects(dir: string): Promise<boolean> {
+  const objects = path.dirname(dir);
+  const git = path.dirname(objects);
+  if (!/^[0-9a-f]{2}$/.test(path.basename(dir)) || path.basename(objects) !== 'objects' || path.basename(git) !== '.git') return false;
+  const only = async (d: string) => (await fs.promises.readdir(d).catch(() => [] as string[])).join();
+  return (await only(git)) === 'objects' && (await only(path.dirname(git))) === '.git';
+}
+
+/**
+ * touchedSince with its reason: 'changed' (something changed after the cutoff), 'unreadable' (a folder in it could not be read, w10985), 'too-big' (more than
  * `budget` entries and none of those changed: unknown), or undefined (nothing changed). w1575: a stopped session's folder of
  * 12 game clones (about 630,000 entries, 139 GB on beast) answered "changed recently" this way and was kept, unlisted, for good.
  */
-export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000): Promise<'changed' | 'too-big' | undefined> {
+export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000): Promise<'changed' | 'unreadable' | 'too-big' | undefined> {
   const stack = [p];
   let seen = 0;
   while (stack.length) {
@@ -1246,8 +2447,9 @@ export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000):
     let st: fs.Stats;
     try {
       st = await fs.promises.lstat(cur);
-    } catch {
-      continue;
+    } catch (e) {
+      if (/^(?:ENOENT|ENOTDIR)$/.test((e as NodeJS.ErrnoException).code ?? '')) continue; // gone since it was listed
+      return 'unreadable'; // w11194: a folder that may be listed and not passed through, off Windows
     }
     if (st.mtimeMs > cutoffMs) return 'changed';
     if (++seen > budget) return 'too-big';
@@ -1255,7 +2457,8 @@ export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000):
     try {
       for (const n of await childrenNotLinks(cur)) stack.push(n);
     } catch {
-      return 'changed'; // unreadable inside: not ours to judge
+      if (await lostRepoObjects(cur)) continue; // its own time said it: a commit written into it changes that
+      return 'unreadable'; // not ours to judge
     }
   }
   return undefined;
@@ -1306,7 +2509,7 @@ export interface Freeable {
  * is inside what is deleted; links are matched by device and inode (bigint: NTFS file ids pass 2^53), which Node reads on
  * Windows, macOS and Linux. A file whose inode is unknown (0) and has more than one link counts as not freed.
  */
-export async function freeableBytes(roots: string[], o: { inTotal?: boolean[]; budget?: number } = {}): Promise<{ each: Freeable[]; together: Freeable }> {
+export async function freeableBytes(roots: string[], o: { inTotal?: boolean[]; budget?: number; onRoot?: (root: string) => void } = {}): Promise<{ each: Freeable[]; together: Freeable }> {
   const budget = o.budget ?? 2_000_000;
   const links = new Map<string, { size: number; nlink: number; per: number[] }>();
   const each: Freeable[] = roots.map(() => ({ bytes: 0, freed: 0 }));
@@ -1315,6 +2518,7 @@ export async function freeableBytes(roots: string[], o: { inTotal?: boolean[]; b
   const nested = roots.map((r, i) => !counted[i] || roots.some((x, j) => j !== i && counted[j] && within(r, x) && (norm(r) !== norm(x) || j < i)));
   const together: Freeable = { bytes: 0, freed: 0 };
   for (let i = 0; i < roots.length; i++) {
+    o.onRoot?.(roots[i]!);
     const stack = [roots[i]!];
     let seen = 0;
     while (stack.length && seen++ < budget) {
@@ -1422,28 +2626,36 @@ export async function expandDir(dir: string): Promise<string[]> {
  * entries, Temp, Logs or UserSettings. An editor has it open while Temp/UnityLockfile exists: never listed.
  * A Library that is a link (a ParrelSync clone sharing another's) is never listed either.
  */
-export async function staleUnityLibraries(roots: string[], minDays: number, now = Date.now(), depth = 3): Promise<{ path: string; days: number }[]> {
+export async function staleUnityLibraries(roots: string[], minDays: number, now = Date.now(), depth = 3, stop?: () => boolean): Promise<{ path: string; days: number }[]> {
   const out: { path: string; days: number }[] = [];
   const skip = /^(\.|node_modules$|appdata$|library$|temp$|logs$|packages$|assets$)/i;
   const mtime = async (p: string) => (await fs.promises.lstat(p).catch(() => undefined))?.mtimeMs ?? 0;
+  const there = (p: string) => fs.promises.access(p).then(() => true, () => false);
   const visit = async (dir: string, left: number) => {
-    if (guardedMediaFolder(dir, roots)) return;
+    if (stop?.() || guardedMediaFolder(dir, roots)) return;
     const lib = path.join(dir, 'Library');
-    if (fs.existsSync(path.join(dir, 'ProjectSettings', 'ProjectVersion.txt'))) {
+    if (await there(path.join(dir, 'ProjectSettings', 'ProjectVersion.txt'))) {
       const st = await fs.promises.lstat(lib).catch(() => undefined);
-      if (!st?.isDirectory() || isLink(lib) || fs.existsSync(path.join(dir, 'Temp', 'UnityLockfile'))) return;
+      if (!st?.isDirectory() || (await startCheck('sweep', 'isLink', lib)) || (await there(path.join(dir, 'Temp', 'UnityLockfile')))) return;
       let newest = Math.max(st.mtimeMs, await mtime(path.join(dir, 'Temp')), await mtime(path.join(dir, 'Logs')), await mtime(path.join(dir, 'UserSettings')));
-      for (const n of await fs.promises.readdir(lib).catch(() => [] as string[])) newest = Math.max(newest, await mtime(path.join(lib, n)));
+      for (const n of await fs.promises.readdir(lib).catch(() => [] as string[])) {
+        if (stop?.()) return;
+        newest = Math.max(newest, await mtime(path.join(lib, n)));
+      }
       const days = Math.floor((now - newest) / 86_400_000);
       if (days >= minDays) out.push({ path: lib, days });
       return;
     }
     if (left <= 0) return;
     for (const e of await homeWalkEntries(dir, { roots })) {
+      if (stop?.()) return;
       if (e.isDirectory() && !skip.test(e.name)) await visit(path.join(dir, e.name), left - 1);
     }
   };
-  for (const r of [...new Set(roots)]) await visit(r, depth);
+  for (const r of [...new Set(roots)]) {
+    if (stop?.()) break;
+    await visit(r, depth);
+  }
   return out;
 }
 
@@ -1463,6 +2675,12 @@ export function rulesOnInstallDrive(rules: CleanupRule[], roots: string | string
 }
 
 const LEFTOVER = /\.ffclean-\d+$/;
+/**
+ * w11194: the worker's temp folder a leftover is the renamed copy of. A said-DONE one that was called off after its rename and
+ * could not be put back (a file open in it, the daemon stopped just then) still holds what somebody needs, so it is judged by
+ * that name too. Undefined for any other leftover: it was judged before its rename.
+ */
+const leftoverOf = (p: string): string | undefined => (LEFTOVER.test(p) && /^ffa-/i.test(path.basename(p)) ? withoutCleanSuffix(p) : undefined);
 
 async function anyTouchedSince(paths: string[], cutoff: number): Promise<boolean> {
   for (const p of paths) if (fs.existsSync(p) && (await touchedSince(p, cutoff))) return true;
@@ -1487,6 +2705,17 @@ async function idlestProject(dirs: string[], rule: CleanupRule): Promise<string[
   return best ? [best.dir] : [];
 }
 
+/** The rules for a temp folder's old entries: one with a locked folder in it may be opened to be judged (CleanupGuard.openWhole). */
+const OLD_TEMP = new Set(['temp-old', 'temp-clones', 'temp-scratch']);
+const said = new Set<string>();
+/** One line for each reason, not one for each pass. */
+const sayOnce = (log: (line: string) => void, key: string, line: string) => {
+  if (said.has(key)) return;
+  if (said.size > 5000) said.clear();
+  said.add(key);
+  log(line);
+};
+
 /**
  * What a pass would remove now. Reads only, so it can be shown before anything goes. `low`: free space is
  * below the soft threshold, so the 'low' rules count too.
@@ -1504,6 +2733,14 @@ export async function planCleanup(opts: {
   repoCache?: RepoVerdictCache;
   /** w9564: skip `.ffclean-*` folders that failed with ENOTEMPTY while unchanged. */
   failedLeftovers?: FailedLeftoverCache;
+  /** Told of a folder that stays because the search of it did not finish (w11008). */
+  log?: (line: string) => void;
+  /**
+   * w10337: judge a Unity project's lock by the running processes' command lines too, for its stale cache entries (never for
+   * the last-resort rule that takes the caches whole). `on` acts on a stale lock, `warn` says so and leaves it as before.
+   * The scene archives (w10378) go by the verdict in either mode: they have their own setting (`sceneArchives`).
+   */
+  staleLock?: { mode: 'warn' | 'on'; cmds: () => Promise<string[] | undefined>; log: (line: string) => void };
 }): Promise<CleanupItem[]> {
   const now = opts.now ?? Date.now();
   const items = new Map<string, CleanupItem>();
@@ -1523,7 +2760,23 @@ export async function planCleanup(opts: {
       continue;
     }
     // An editor or a batchmode build has the project open while Temp/UnityLockfile exists: its caches are not ours.
-    if (rule.unityIdle && fs.existsSync(path.join(path.dirname(rule.dir), 'Temp', 'UnityLockfile'))) continue;
+    if (rule.unityIdle && fs.existsSync(path.join(path.dirname(rule.dir), 'Temp', 'UnityLockfile'))) {
+      if (!opts.staleLock || !(rule.staleCacheEntries || rule.idleJitEntries || rule.supersededArchives)) continue;
+      const v = await lockVerdict(path.dirname(rule.dir), await opts.staleLock.cmds().catch(() => undefined), now);
+      if (v && !v.stale) continue;
+      if (v && opts.staleLock.mode === 'warn' && !rule.supersededArchives) {
+        opts.staleLock.log(`clean-up: ${path.dirname(rule.dir)}'s Unity lock looks stale (${v.why}); its stale caches stay under "warn" (w10337)`);
+        continue;
+      }
+    }
+    if (rule.supersededArchives) {
+      const archives = path.join(rule.dir, SCENE_ARCHIVES);
+      if (await anyTouchedSince([...LIBRARY_CACHES.map((c) => path.join(rule.dir, c)), archives], now - rule.olderThanHours * 3_600_000)) continue;
+      for (const e of await supersededArchives(path.dirname(rule.dir))) {
+        if (!items.has(e.path) && !neverDelete(e.path, guard)) items.set(e.path, { path: e.path, rule: rule.id, why: `${rule.what}: ${e.why}`, base: dir, archiveAt: e.at, ...(rule.warnOnly ? { warnOnly: true } : {}) });
+      }
+      continue;
+    }
     if (rule.staleCacheEntries || rule.idleJitEntries) {
       // Not while a build or an editor wrote its caches in the last olderThanHours (one between two of its passes).
       if (await anyTouchedSince(LIBRARY_CACHES.map((c) => path.join(rule.dir, c)), now - rule.olderThanHours * 3_600_000)) continue;
@@ -1557,7 +2810,12 @@ export async function planCleanup(opts: {
       const p = path.join(rule.dir, n);
       if (items.has(p)) continue;
       if (LEFTOVER.test(n)) {
-        if (!neverDelete(p, guard) && !(await opts.failedLeftovers?.shouldSkip(p, now))) {
+        // One whose worker's folder may not go (leftoverOf) is planned too: the run puts it back.
+        if (neverDelete(p, guard)) continue;
+        if (await opts.failedLeftovers?.shouldSkip(p, now, opts.low || opts.critical)) {
+          const at = opts.failedLeftovers!.retryAt(p);
+          if (opts.log) sayOnce(opts.log, `${p} ${at}`, `clean-up: the half removed folder ${p} stays for now: its removal failed and nothing in it changed since; tried again after ${new Date(at).toISOString()} (w11194)`);
+        } else {
           items.set(p, { path: p, why: 'left over from an interrupted removal', rule: 'leftover', ...(rule.insideKept ? { base: dir } : {}) });
         }
         continue;
@@ -1568,13 +2826,27 @@ export async function planCleanup(opts: {
       if (neverDelete(p, guard)) continue;
       if (fs.existsSync(path.join(p, 'Editor', 'Unity.exe')) || fs.existsSync(path.join(p, 'Unity.app'))) continue;
       if (rule.overBytes !== undefined && togetherBytes === undefined && (await sizeOf(p)) <= rule.overBytes) continue;
-      if (await touchedSince(p, cutoff)) continue;
-      const repos = await reposIn(p);
-      if (repos.length && rule.repos !== 'any') {
-        if (rule.repos !== 'pushed') continue;
+      let touched = await touchedWhy(p, cutoff);
+      // w11194: one locked folder kept the whole entry for good, with no word (LothDesktop's tmp/p5, for three weeks).
+      if (touched === 'unreadable' && OLD_TEMP.has(rule.id)) {
+        if (await guard.openWhole?.(p)) touched = await touchedWhy(p, cutoff);
+        if (touched === 'unreadable' && opts.log) sayOnce(opts.log, `${p} unreadable`, `clean-up: kept ${p}: a folder in it could not be read, so its age is unknown (w11194)`);
+      }
+      if (touched) continue;
+      if (rule.repos !== 'any') {
+        const { repos, unread } = await reposUnder(p);
+        if (unread) {
+          opts.log?.(`clean-up: kept ${p}: not every folder in it could be searched for git repos (${unread})`);
+          continue;
+        }
+        // A tool's download cache holds bare repositories (uv's git-v0/db): those are judged by what they hold.
+        if (rule.repos !== 'pushed' && repos.some((r) => !r.bare)) continue;
         let dirty = false;
-        for (const r of repos) {
-          const why = opts.repoCache ? await opts.repoCache.check('local', r, () => localWorkWhy(r), now) : await localWorkWhy(r);
+        for (const { repo: r } of opts.repoCache?.keptFirst('local', repos) ?? repos) {
+          const judge = () => localWorkWhy(r, undefined, 0, p);
+          // One repository that cannot be judged keeps its own folder, and the pass goes on (w11039).
+          const why = await (opts.repoCache ? opts.repoCache.check('local', r, judge, now) : judge()).catch((e: unknown) => `it could not be judged (${String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 120)})`);
+          if (why?.includes(GIT_NOT_RUN) || why?.includes(GIT_REFUSED) || why?.startsWith('it could not be judged')) opts.log?.(`clean-up: kept ${p} for this pass: ${r}: ${why}`);
           if ((dirty = why !== undefined)) break;
         }
         if (dirty) continue;
@@ -1589,7 +2861,46 @@ export async function planCleanup(opts: {
   }
   opts.repoCache?.save(now);
   opts.failedLeftovers?.save(now);
-  return [...items.values()];
+  const all = [...items.values()];
+  return [...all.filter((i) => i.archiveAt === undefined), ...all.filter((i) => i.archiveAt !== undefined).sort((a, b) => a.archiveAt! - b.archiveAt!)];
+}
+
+/**
+ * runCleanup's re-check for superseded scene archives (w10378), right before each one goes: kept once `short` says free space is
+ * back, or when an editor, a build or a new build record needs it since the plan. Unreadable free space keeps it. `cmds` reads
+ * the running processes' command lines now, so a lock a dead editor left does not count as an open project; without it the lock
+ * file alone keeps the archive. One listing serves the archives looked at in the next LISTING_MS: on a busy Windows computer one can
+ * take a minute. An editor that starts meanwhile writes its Temp, which is read each time (lockVerdict). With no
+ * lock file, a Unity process that names the project keeps it too (w10337). `on` reads the setting now: turned to warn or off, the
+ * way back stops a pass that is already removing.
+ */
+const SPACE_BACK = 'free space is no longer short';
+const TURNED_OFF = 'the setting no longer removes scene archives';
+const LISTING_MS = 15_000;
+export function sceneArchiveBusyNow(short: () => Promise<boolean | undefined>, cmds?: () => Promise<string[] | undefined>, on: () => boolean = () => true): (it: CleanupItem) => Promise<string | undefined> {
+  let listing: { at: number; cmds: string[] | undefined } | undefined;
+  const listed = async () => {
+    if (!listing || Date.now() - listing.at > LISTING_MS) {
+      const c = await cmds!().catch(() => undefined);
+      listing = { at: Date.now(), cmds: c };
+    }
+    return listing.cmds;
+  };
+  return async (it) => {
+    if (it.archiveAt === undefined) return undefined;
+    if (!on()) return TURNED_OFF;
+    const s = await short();
+    if (s !== true) return s === false ? SPACE_BACK : 'free space could not be read';
+    if (!cmds) return archiveHeld(it.path);
+    const held = await archiveHeld(it.path, async (project) => {
+      const c = await listed();
+      if (projectOpen(project)) return lockVerdict(project, c);
+      const why = openWithoutLock(project, c);
+      return why ? { stale: false, why } : undefined;
+    });
+    // The process list can take a minute: the setting may have changed meanwhile.
+    return held ?? (on() ? undefined : TURNED_OFF);
+  };
 }
 
 /**
@@ -1600,21 +2911,51 @@ export async function planCleanup(opts: {
  */
 export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busyNow?: (it: CleanupItem) => Promise<string | undefined>, failedLeftovers?: FailedLeftoverCache): Promise<CleanupRun> {
   const out: CleanupRun = { removed: [], failed: [], bytes: 0 };
-  for (const it of items) {
+  await borrowersFirst(items, guard.borrowers, async (it, borrowed) => {
     const g = it.base ? relaxFor(it.base, guard) : guard;
-    const no = it.rule === 'leftover' ? undefined : neverDelete(it.path, it.inSession ? sessionRelaxed(it.inSession, g) : g);
+    const was = it.rule === 'leftover' ? leftoverOf(it.path) : undefined;
+    const no = it.rule === 'leftover' ? was && neverDelete(was, g) : neverDelete(it.path, it.inSession ? sessionRelaxed(it.inSession, g) : g);
+    // Under the copy's name nobody sees that it is needed once its worker is gone again, nor that it borrows: put back now.
+    const putBack = async () => (was ? await putBackInto(was, it.path).then((b) => (b ? ` (${b})` : '')) : '');
     if (no) {
-      out.failed.push({ path: it.path, why: `refused: ${no}` });
-      continue;
+      out.failed.push({ path: it.path, why: `refused: ${no}${await putBack()}` });
+      return;
+    }
+    // w11194: renamed for its delete, and the pass ended before the last look: what is in it may be in no archive.
+    if (was && packUnchecked(it.path)) {
+      const back = await putBackInto(was, it.path);
+      out.failed.push({ path: it.path, why: `kept: its last look before the delete never came (${back ?? 'it could not be put back yet'})` });
+      return;
+    }
+    // w11194: such a folder goes unchecked, so nothing is taken on trust when nobody can be asked whether its worker is back.
+    if (it.saidDone && !busyNow) {
+      out.failed.push({ path: it.path, why: 'kept: it cannot be asked whether its worker is back' });
+      return;
     }
     // A job handed out since the plan (endStrays and the awaits before it take time) must not lose its checkout (w5502).
     const busy = busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined;
+    if (busy === SPACE_BACK || busy === TURNED_OFF) return; // enough went, or the rule was turned off: the rest stay by design, no failure
     if (busy) {
       out.failed.push({ path: it.path, why: `kept: ${busy}` });
-      continue;
+      return;
     }
-    await removeRenamed(it, out, failedLeftovers);
-  }
+    // Half removed already, or a cargo target's units and a scene archive: none of them lends anything, but for leftoverOf's.
+    const lent = was ? await guard.borrowers?.of(it.path, was) : undefined;
+    if (lent?.by.length) {
+      out.failed.push({ path: it.path, why: `kept: ${lent.why}${await putBack()}` });
+      return;
+    }
+    const kept = was ? lent?.why : it.rule === 'leftover' || it.members || it.archiveAt !== undefined ? undefined : await borrowed();
+    if (kept === AFTER_BORROWERS) return;
+    if (kept) {
+      out.failed.push({ path: it.path, why: `kept: ${kept}` });
+      return;
+    }
+    // w11194: asked again once it is renamed, when no new clone can borrow from it under its name any more; the size walk took time.
+    const ask: BusyNow | undefined = !it.saidDone ? busyNow : async (x) => (x.movedTo ? (await guard.borrowers?.of(x.movedTo, x.path))?.why : undefined) ?? (await busyNow?.(x));
+    const gone = await guard.deleting?.(it).catch(() => undefined);
+    if (await removeRenamed(it, out, failedLeftovers, ask, guard.unlock)) gone?.();
+  });
   failedLeftovers?.save();
   return out;
 }
@@ -1634,7 +2975,7 @@ const atOrInside = (p: string, dir: string) => p === dir || p.startsWith(dir.end
  * flight waits for that one and counts nothing (neither removed nor failed); a removal of a folder that holds one in flight waits
  * for it first. The check and the claim are one synchronous step, so a third removal at the same moment sees the first.
  */
-export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache): Promise<boolean> {
+export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow, unlock?: Unlock): Promise<boolean> {
   const key = removalKey(it.path);
   for (const [k, p] of removing) {
     if (!atOrInside(key, k)) continue;
@@ -1644,7 +2985,7 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeft
   const below = [...removing].filter(([k]) => atOrInside(k, key)).map(([, p]) => p);
   const run = (async () => {
     await Promise.allSettled(below);
-    return removeRenamedNow(it, out, failedLeftovers);
+    return removeRenamedNow(it, out, failedLeftovers, busyNow, unlock);
   })();
   removing.set(key, run);
   try {
@@ -1654,8 +2995,70 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeft
   }
 }
 
-async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache): Promise<boolean> {
-  if (it.members) return removeMembers(it, out);
+type BusyNow = (it: CleanupItem) => Promise<string | undefined>;
+/** An item inside a slot or runner that may be busy: the check before the size walk is too old by the rename, so it is asked again (w10356, w10361), as a slot's whole target is (w10337). */
+const NESTED_RULE = 'ffu-slot-nested-target';
+const RECHECK_RULES = new Set([NESTED_RULE, 'ffu-runner-temp', 'ffu-slot-gone-target', 'old-tool-copy', 'player-cache-old', 'small-leaving', 'leftover']);
+const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
+
+const PUT_BACK_TRIES = 4;
+const PUT_BACK_MS = 300;
+
+/**
+ * w11194: `doomed` back under its name `p`. When its worker's start made that folder again, each entry goes back to its old place,
+ * where the worker and the clones that borrow from it look for it; one whose place is taken goes into `before-clean-up-<n>` beside
+ * it. What was done, or undefined when something is still under the renamed copy's name; PACK_MARK then stays with it, for nothing else
+ * keeps that copy from its delete.
+ */
+export async function putBackInto(p: string, doomed: string): Promise<string | undefined> {
+  const there = (x: string) => fs.promises.lstat(x).then(() => true, (e) => (e as NodeJS.ErrnoException).code !== 'ENOENT');
+  const move = (from: string, to: string) => safeRename(from, to).then(() => true, () => false);
+  await fs.promises.rmdir(p).catch(() => {});
+  const unmark = (dir: string) => fs.promises.rm(path.join(dir, PACK_MARK), { force: true }).catch(() => {});
+  if (!(await there(p))) {
+    if (!(await move(doomed, p))) return undefined;
+    await unmark(p);
+    return 'put back after its rename';
+  }
+  for (const n of await fs.promises.readdir(doomed).catch(() => [])) if (n !== PACK_MARK && !(await there(path.join(p, n)))) await move(path.join(doomed, n), path.join(p, n));
+  if ((await fs.promises.readdir(doomed).catch(() => [''])).every((n) => n === PACK_MARK)) await unmark(doomed);
+  await fs.promises.rmdir(doomed).catch(() => {});
+  if (!(await there(doomed))) return 'its folder was made again, and what was in it is put back there';
+  const into = path.join(p, `before-clean-up-${Date.now()}`);
+  if (!(await move(doomed, into))) return undefined;
+  await unmark(into);
+  return `its folder was made again, and what was in it is put back there, or in ${into} where the name was taken`;
+}
+
+/**
+ * w10337, w10356: a released ffu slot's target, or a busy slot's nested one, is asked about once more after its rename, while the
+ * delete can still be called off: a worker that took the slot, or a program that started from the folder, after the last look gets
+ * it back under its name. One that starts later finds no folder and builds its own. Why it was kept, or undefined when the renamed
+ * copy may go.
+ */
+async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow): Promise<string | undefined> {
+  if (doomed === it.path) return undefined;
+  const busy = await askAgain({ ...it, movedTo: doomed }, busyNow);
+  if (!busy) return undefined;
+  // w11194: a scanner may hold a file in it for a moment, so it is tried a few times.
+  for (let i = 0; it.saidDone && i < PUT_BACK_TRIES; i++) {
+    if (i) await new Promise((r) => setTimeout(r, PUT_BACK_MS));
+    const back = await putBackInto(it.path, doomed);
+    if (back) return `kept: ${busy} (${back})`;
+  }
+  // Made again in this moment: the copy may still be what the program runs from, so it stays for a later pass to judge.
+  if (await fs.promises.lstat(it.path).catch(() => undefined)) return `renamed, not deleted: ${busy}, and its folder was made again`;
+  try {
+    await safeRename(doomed, it.path);
+    return `kept: ${busy} (put back after its rename)`;
+  } catch (e) {
+    // Never deleted here: made again in this moment, or refused. The renamed copy goes as a leftover on a later pass.
+    return `renamed, not deleted: ${busy}, and it could not be put back (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`;
+  }
+}
+
+async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow, unlock?: Unlock): Promise<boolean> {
+  if (it.members) return removeMembers(it, out, busyNow);
   // A dead FUSE mount inside comes off first (EBUSY otherwise); a live one refuses the entry whole (w5276).
   const mounts = await clearDeadMounts(it.path);
   if (mounts.live) {
@@ -1663,18 +3066,58 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
     return false;
   }
   const bytes = await sizeOf(it.path);
+  const nested = it.rule === NESTED_RULE;
+  const recheck = RECHECK_RULES.has(it.rule) || !!it.ffuSlot || !!it.saidDone;
+  const busy = recheck ? await askAgain(it, busyNow) : undefined;
+  if (busy) {
+    out.failed.push({ path: it.path, why: `kept: ${busy}` });
+    return false;
+  }
+  // Its removal must not read as a build's write to the slot's target (w8623).
+  const times: FolderTimes = new Map();
+  if (nested) await rememberFolderTime(it.path, times);
   let doomed = it.path;
   try {
+    if (it.link) {
+      if (!isLink(it.path)) {
+        out.failed.push({ path: it.path, why: 'kept: it is no link any more' });
+        return false;
+      }
+      await journaled({ path: it.path, bytes: 0, rule: it.rule, why: it.why }, async () => {
+        if (workersReach(it.path)) await fencedFiles([{ op: 'remove', path: it.path }]);
+        else removeLink(it.path);
+      }, true);
+      out.removed.push({ path: it.path, bytes: 0, rule: it.rule, why: it.why });
+      return true;
+    }
+    // A scene archive is one file: unlinked where it is, so it either goes whole or stays whole, never a renamed half (w10378).
+    if (it.archiveAt !== undefined) {
+      await journaled({ path: it.path, bytes, rule: it.rule, why: it.why }, () => safeUnlink(it.path), true);
+      out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
+      out.bytes += bytes;
+      return true;
+    }
     // One `.ffclean-<n>` suffix at most: a leftover, or a name that already carries one, goes where it is (w5268).
-    if (it.rule !== 'leftover') doomed = await renameAway(it.path);
+    if (it.rule !== 'leftover') doomed = await renameAway(it.path, Date.now(), unlock);
   } catch (e) {
     // Already gone (an item inside one removed earlier in the pass, or planned twice): neither failed nor freed (w5284).
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return true;
-    out.failed.push({ path: it.path, why: `in use (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` });
+    out.failed.push({ path: it.path, why: `in use${/^(?:EPERM|EACCES)$/.test((e as NodeJS.ErrnoException).code ?? '') ? ', or its rights refuse it' : ''} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` });
+    return false;
+  }
+  const used = recheck ? await putBackIfUsed(it, doomed, busyNow) : undefined;
+  if (used) {
+    if (nested) {
+      await noteOurDelete(it.path, times);
+      await restoreFolderTimes(times);
+    }
+    out.failed.push({ path: it.path, why: used });
     return false;
   }
   try {
-    await fs.promises.rm(doomed, { recursive: true, force: true, maxRetries: 2 });
+    await journaled({ path: it.path, bytes, rule: it.rule, why: it.why }, () => removeTree(doomed, process.platform, unlock));
+    if (nested) await noteOurDelete(it.path, times);
+    await restoreFolderTimes(times);
     out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
     out.bytes += bytes;
     return true;
@@ -1714,14 +3157,38 @@ async function restoreFolderTimes(times: FolderTimes): Promise<void> {
   }
 }
 
+/**
+ * w10337: a target's stale units are tens of thousands of entries and take many seconds to delete (measured: 40,000, 14 s), and a
+ * worker may start a build in between. So the item is asked about again this long after the last answer, or RECHECK_REST times
+ * what that answer took (a process list can take seconds on Windows): once in use, the rest stays.
+ */
+export const MEMBERS_RECHECK_MS = 1_000;
+const RECHECK_REST = 5;
+
 /** removeRenamed for an item with members: each member inside `it.path` goes on its own; one entry for the lot. */
-async function removeMembers(it: CleanupItem, out: CleanupRun): Promise<boolean> {
+export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow, recheckMs = MEMBERS_RECHECK_MS): Promise<boolean> {
   let bytes = 0;
   let skipped = 0;
   let first = '';
+  const keptNested: string[] = [];
   const times: FolderTimes = new Map();
+  let nextAsk = Date.now() + recheckMs;
+  let stopped: string | undefined;
+  // One line for the lot (a target's stale units are tens of thousands), and one for each whole target nested in it.
+  const journal = passJournal();
+  let lot: number | undefined;
+  let lotSaid = Date.now();
+  const begins = async () => {
+    if (journal) lot ??= await journal.begins({ path: it.path, bytes: 0, rule: it.rule, why: `${it.why}; ${it.members!.length} entries in it` });
+  };
   for (const m of it.members ?? []) {
     if (!within(m, it.path) || norm(m) === norm(it.path)) continue;
+    if (busyNow && Date.now() >= nextAsk) {
+      const from = Date.now();
+      stopped = await askAgain(it, busyNow);
+      if (stopped) break;
+      nextAsk = Date.now() + (recheckMs && Math.max(recheckMs, RECHECK_REST * (Date.now() - from)));
+    }
     const st = await fs.promises.lstat(m).catch(() => undefined);
     if (!st) continue;
     await rememberFolderTime(m, times);
@@ -1730,22 +3197,43 @@ async function removeMembers(it: CleanupItem, out: CleanupRun): Promise<boolean>
       if (st.isDirectory()) {
         const live = (await clearDeadMounts(m)).live;
         if (live) throw new Error(`a live mount inside (${live})`);
+        const busy = it.recheck?.includes(m) ? await askAgain({ path: m, rule: NESTED_RULE, why: it.why }, busyNow) : undefined;
+        if (busy) throw new Error(`kept: ${busy}`);
         const doomed = await renameAway(m);
-        await fs.promises.rm(doomed, { recursive: true, force: true, maxRetries: 2 });
-      } else await fs.promises.unlink(m);
+        const used = it.recheck?.includes(m) ? await putBackIfUsed({ path: m, rule: NESTED_RULE, why: it.why }, doomed, busyNow) : undefined;
+        if (used) {
+          await noteOurDelete(m, times);
+          throw new Error(used);
+        }
+        await begins();
+        if (it.recheck?.includes(m)) await journaled({ path: m, bytes: size, rule: NESTED_RULE, why: it.why, inside: true }, () => removeTree(doomed));
+        else await removeTree(doomed);
+      } else {
+        await begins();
+        await safeUnlink(m);
+      }
       bytes += size;
+      if (lot !== undefined && Date.now() - lotSaid >= 1_000) {
+        lotSaid = Date.now();
+        journal!.ends(lot, 'part', bytes);
+      }
       await noteOurDelete(m, times);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue; // gone meanwhile (w5284)
       skipped++;
+      if (it.recheck?.includes(m)) keptNested.push(path.basename(m));
       first ||= `${m}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`;
     }
   }
   await restoreFolderTimes(times);
+  if (lot !== undefined) journal!.ends(lot, bytes ? 'gone' : skipped ? 'part' : 'stayed', bytes);
   if (bytes) {
-    out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
+    // The plan's line names the nested targets it meant to take: say which ones stayed (w10356).
+    out.removed.push({ path: it.path, bytes, rule: it.rule, why: keptNested.length ? `${it.why}; kept after all: ${keptNested.join(', ')}` : it.why });
     out.bytes += bytes;
   }
+  // Enough went, or the rule was turned off: the rest stays by design, no failure (runCleanup).
+  if (stopped && stopped !== SPACE_BACK && stopped !== TURNED_OFF) out.failed.push({ path: it.path, why: `kept the rest: ${stopped}` });
   if (skipped) out.failed.push({ path: it.path, why: `${skipped} of ${it.members!.length} entries in use or not removable (first: ${first}); the next pass tries again` });
   return bytes > 0;
 }
@@ -1892,6 +3380,7 @@ export function passMarkerFile(dir: string): NonNullable<CleanupRunnerDeps['mark
           ...(m.stale === true ? { stale: true } : {}),
           ...(m.low === true ? { low: true } : {}),
           ...(m.critical === true ? { critical: true } : {}),
+          ...(typeof m.ownAt === 'number' && Number.isFinite(m.ownAt) ? { ownAt: m.ownAt } : {}),
         };
       } catch {
         return undefined;
@@ -1912,6 +3401,7 @@ export function passMarkerFile(dir: string): NonNullable<CleanupRunnerDeps['mark
             ...(m.stale ? { stale: true } : {}),
             ...(m.low ? { low: true } : {}),
             ...(m.critical ? { critical: true } : {}),
+            ...(m.ownAt !== undefined ? { ownAt: m.ownAt } : {}),
           }),
         );
       } catch {
@@ -1926,6 +3416,46 @@ export function passMarkerFile(dir: string): NonNullable<CleanupRunnerDeps['mark
       }
     },
   };
+}
+
+type LogOff = (line: string) => void;
+const unkept = (log: LogOff, what: string) => (e: Error) => log(`clean-up: ${what} could not be kept: ${e.message} (w11127)`);
+
+/** passMarkerFile for the daemon: written and cleared on the small-file thread, in order (w11127: one write held BEAST's daemon for 6.8 s).
+ * The thread never makes `dir`: a late write must not bring back a removed one. */
+export function passMarkerOffLoop(dir: string, log: LogOff): NonNullable<CleanupRunnerDeps['marker']> {
+  return {
+    load: passMarkerFile(dir).load,
+    save: (m) => void startCheck('notes', 'savePassMarker', dir, m).catch(unkept(log, 'the pass in flight')),
+    clear: () => void startCheck('notes', 'clearPassMarker', dir).catch(unkept(log, 'the end of the pass')),
+  };
+}
+
+/**
+ * staleAtFile for the daemon, written on the small-file thread. The first one of a new install is written at once, with its
+ * folder: the read fence's label pass goes by which of the daemon's files are there.
+ */
+export function staleAtOffLoop(dir: string, log: LogOff): ReturnType<typeof staleAtFile> {
+  const file = staleAtFile(dir);
+  let first = false;
+  return {
+    load: () => {
+      const at = file.load();
+      first = at === undefined;
+      return at;
+    },
+    save: (at) => {
+      if (first) file.save(at);
+      else void startCheck('notes', 'saveStaleAt', dir, at).catch(unkept(log, "the stale rules' last turn"));
+      first = false;
+    },
+  };
+}
+
+/** appendCleanupLog on the small-file thread, one entry after the other (w11127: one append took 7.6 s). `make`: a missing folder is
+ * made (the portal's, one per machine); else nothing is written there (the daemon's own folder, gone). */
+export function appendCleanupLogOffLoop(dir: string, entry: object, log: LogOff, make = false): void {
+  void startCheck('notes', 'appendCleanupLog', dir, JSON.parse(JSON.stringify(entry)) as object, make).catch(unkept(log, "a pass's log entry"));
 }
 
 /** A pass in flight as passMarkerFile keeps it: when and why it started, the step it is in, and the steps it has done. */
@@ -1943,15 +3473,27 @@ export interface PassMarker {
   stale?: boolean;
   low?: boolean;
   critical?: boolean;
+  /** When the daemon's own steps, before cleanupPass's, last began (w11194). */
+  ownAt?: number;
+  /** What it deleted, and what the passes it resumed did (w11635, cleanupJournal.ts); set when a start finds the pass cut off, not kept in the marker. */
+  deleted?: JournalItem[];
 }
+
+/** w11635: a cut-off pass's log entry names this many deletes, the biggest first. */
+export const CUT_OFF_NAMES = 1_000;
 
 /** w9569: a cut-off pass marker newer than this is resumed on the next pass after a daemon restart. */
 export const RESUME_MAX_AGE_MS = 2 * 60 * 60_000;
+
+/** w11194: a resumed pass does the daemon's own steps again once they are this old: on BEAST updates cut every pass off in one long later step, and no clone had its turn. */
+export const OWN_STEPS_MS = 30 * 60_000;
 
 /** What a resumed pass carries forward from a cut-off marker (w9569). */
 export interface PassResume {
   done: Record<string, number>;
   soFar?: PassSoFar;
+  /** The daemon's own steps are due again (OWN_STEPS_MS). */
+  own?: true;
 }
 
 /** What a pass has removed so far: items and bytes. */
@@ -1977,9 +3519,13 @@ export function describeCutOff(m: PassMarker, now: number): string {
  * w8603: the clean-up history entry for a pass a restart cut off, for the machine's cleanup-log.jsonl and the portal's
  * (portal_logs cleanup). Before w8603 only the machine's own log had it, with removed 0 whatever the pass had removed, so
  * from the portal a machine whose passes a deploy restart cut off showed no pass at all (m5 and m3, 2026-12-06). It
- * carries the step the pass was in, how long it ran, the steps it had finished and what it had removed by then.
+ * carries the step the pass was in, how long it ran, the steps it had finished and what it had removed by then,
+ * and (w11635) names each item, at most CUT_OFF_NAMES, with `removedMore` for those it leaves out.
  */
 export function cutOffEntry(m: PassMarker, now: number): Record<string, unknown> {
+  const named = boundedDeletes(m.deleted ?? [], CUT_OFF_NAMES);
+  // Counted in the marker and in no journal (its disk took no line).
+  const more = named.more + Math.max(0, (m.soFar?.removed ?? 0) - endedOf(m.deleted ?? []).removed);
   return {
     at: new Date(now).toISOString(),
     trigger: m.trigger,
@@ -1991,8 +3537,22 @@ export function cutOffEntry(m: PassMarker, now: number): Record<string, unknown>
     ...(m.done && Object.keys(m.done).length ? { phasesMs: m.done } : {}),
     removed: m.soFar?.removed ?? 0,
     freedBytes: m.soFar?.bytes ?? 0,
+    ...(named.items.length ? { removedAll: named.items } : {}),
+    ...(more ? { removedMore: more } : {}),
     text: describeCutOff(m, now),
   };
+}
+
+/** For the log entry of a pass that resumed one: what that one had deleted (w11635). */
+function earlierDeletes(resume: PassMarker | undefined): Record<string, unknown> {
+  const { items, more } = boundedDeletes(resume?.deleted ?? [], CUT_OFF_NAMES);
+  return { ...(items.length ? { earlierAll: items } : {}), ...(more ? { earlierMore: more } : {}) };
+}
+
+/** The deletes that ended, as a pass counts them. */
+function endedOf(items: readonly JournalItem[]): PassSoFar {
+  const ended = items.filter((x) => !x.part && !x.inside);
+  return { removed: ended.length, bytes: ended.reduce((n, x) => n + x.bytes, 0) };
 }
 
 // ---------------------------------------------------------------- the runner
@@ -2000,6 +3560,8 @@ export function cutOffEntry(m: PassMarker, now: number): Record<string, unknown>
 const GB = 1024 ** 3;
 /** While below the soft threshold, a pass at most this often (a pass that cannot help should not hammer the disk). */
 export const LOW_PASS_MINUTES = 15;
+/** w10337: after a pass ends, a refusal starts no other for this long. */
+export const ROOM_PASS_GAP_MINUTES = 5;
 
 /**
  * The soft threshold a volume is judged by (w1918): the setting, but at most a quarter of the volume's size and never below the
@@ -2013,6 +3575,22 @@ export function softFreeBytes(softFreeGB: number, totalBytes: number | undefined
   const set = softFreeGB * GB;
   if (!totalBytes || totalBytes <= 0) return set;
   return Math.min(set, Math.max(CLEANUP_SOFT_GB_DEFAULT * GB, Math.floor(totalBytes / 4)));
+}
+/** w10337: a small drive's FFU line stays this far above the floor, however little a quarter of the drive is. */
+export const ROOM_LINE_MARGIN_GB = 5;
+/** w10337: between the soft threshold and the FFU line, a pass that freed less than this is repeated only this often. */
+export const ROOM_PASS_WORTH_BYTES = GB;
+export const ROOM_IDLE_PASS_MINUTES = 60;
+/** w9235: on a paused machine a low-space pass is repeated only this often, or sooner once free space fell by PAUSED_FALL_BYTES. */
+export const PAUSED_LOW_PASS_MINUTES = 60;
+export const PAUSED_FALL_BYTES = GB;
+/** The free space under which a pass runs early and by the low rules: the soft threshold, or the FFU line above it (w10337). */
+export function passLineBytes(s: { softFreeGB: number; room?: { lineGB: number; floorGB: number } }, totalBytes: number | undefined): number {
+  const soft = softFreeBytes(s.softFreeGB, totalBytes);
+  if (!s.room) return soft;
+  const line = s.room.lineGB * GB;
+  const fit = totalBytes && totalBytes > 0 ? Math.min(line, Math.max((s.room.floorGB + ROOM_LINE_MARGIN_GB) * GB, Math.floor(totalBytes / 4))) : line;
+  return Math.max(soft, fit);
 }
 /**
  * The free space below which a timed run no longer defers a clean-up pass (w3700): the pool's disk_warn_gb, where the host
@@ -2032,6 +3610,11 @@ export interface CleanupSettings {
   everyMinutes: number;
   /** Below this much free space on any watched volume: a pass every LOW_PASS_MINUTES, and the 'low' rules. */
   softFreeGB: number;
+  /**
+   * w10337: a computer with ffu slots starts low passes under `lineGB` already, so placement never refuses FFU work (under
+   * `floorGB`) for what they hold. Only passes go by it: people, the disk meter and other steps are told of the soft threshold alone.
+   */
+  room?: { lineGB: number; floorGB: number };
   /**
    * Below this much free space a pass is critical (its 'critical' rules count: a live Unity cache, the last resort), as a
    * 'critical' trigger is. Absent: only that trigger (the portal's host, hostHealth.ts criticalFreeGB).
@@ -2054,6 +3637,8 @@ export interface PassOptions {
   step?(name: string, done: Record<string, number>, soFar?: PassSoFar): void;
   /** w9569: steps already completed before a restart cut off the previous pass, so the resumed pass skips them. */
   resume?: PassResume;
+  /** The daemon's own steps begin: a pass that resumes this one soon goes on with the later steps, so that neither keeps the other from its turn (OWN_STEPS_MS). */
+  ownBegun?(): void;
 }
 
 /**
@@ -2119,7 +3704,7 @@ export interface CleanupRunnerDeps {
   /** The hour of day (0-23) at `ms` on this machine, for the nightly stale pass (tests pin it). Default: local time. */
   localHour?: (ms: number) => number;
   /** Unity Libraries worth reporting (staleUnityLibraries past the report age). */
-  stale?(): Promise<{ path: string; days: number }[]>;
+  stale?(stop?: () => boolean): Promise<{ path: string; days: number }[]>;
   /** The pass's full record, for the log file. */
   log(entry: object): void;
   /**
@@ -2131,6 +3716,11 @@ export interface CleanupRunnerDeps {
   hold?(): string | undefined;
   /** Below this much free space a hold no longer defers a pass (the pool's disk_warn_gb + 5 GB). Absent: a hold always defers. */
   holdFloorGB?(): number | undefined;
+  /**
+   * w9235: the machine is paused. Only low space starts a pass then, at most every PAUSED_LOW_PASS_MINUTES while free space
+   * holds; the hourly pass waits for the unpause.
+   */
+  paused?(): boolean;
   /** A pass a hold deferred, said once per held stretch (the clean-up log shows why no pass ran). */
   deferred?(why: string): void;
   /** The machine's worker install folder (w896): clean-up deletes only inside it; the notice says so. Absent: none (the portal's host). */
@@ -2143,6 +3733,8 @@ export interface CleanupRunnerDeps {
    * not tracked.
    */
   marker?: { load(): PassMarker | undefined; save(m: PassMarker): void; clear(): void };
+  /** What the pass in flight deletes, named as it goes (w11635), so that the next start can say it of a pass cut off. Read only with `marker`. */
+  journal?: DeleteJournal;
   /** A pass starts (not a dry run): said, so a pass a restart cuts off still shows in the log (w5795). */
   started?(trigger: CleanupSummary['trigger'], low: boolean): void;
   /** The words for a pass this start found cut off (describeCutOff), said once at construction. */
@@ -2167,6 +3759,8 @@ export function beforeOrInFirstStep(name: string): boolean {
 /** When to run a pass, and what to say about it. Shared by the host guard and the machine daemons. */
 export class CleanupRunner {
   private lastPassAt = 0;
+  /** When the last pass ended (w10337, forRoom). */
+  private lastEndAt = -Infinity;
   /** The stale-output rules' last turn: their first comes a full interval after start, never right at a deploy. */
   private lastStaleAt: number;
   private noticeAt = 0;
@@ -2205,6 +3799,13 @@ export class CleanupRunner {
     if (kept === undefined) deps.staleAt?.save(this.lastStaleAt);
     const cut = deps.marker?.load();
     if (cut) {
+      const deleted = deps.journal?.load(cut.startedAt) ?? [];
+      if (deleted.length) {
+        // The marker's count is of the last step's start.
+        const ended = endedOf(deleted);
+        cut.deleted = deleted;
+        if (ended.removed) cut.soFar = { removed: Math.max(ended.removed, cut.soFar?.removed ?? 0), bytes: Math.max(ended.bytes, cut.soFar?.bytes ?? 0) };
+      }
       deps.cutOff?.(describeCutOff(cut, this.now()), cut);
       deps.marker?.clear();
       const age = this.now() - cut.startedAt;
@@ -2219,15 +3820,15 @@ export class CleanupRunner {
   }
 
   /** The disk's free space (its fullest volume, RAM never), and the temp volumes apart from it. */
-  private async volumes(): Promise<{ free?: number; total?: number; temp: NonNullable<CleanupSummary['temp']> }> {
-    const disk: VolumeStat[] = [];
+  private async volumes(): Promise<{ free?: number; total?: number; path?: string; temp: NonNullable<CleanupSummary['temp']> }> {
+    const disk: (VolumeStat & { path: string })[] = [];
     const temp: NonNullable<CleanupSummary['temp']> = [];
     const read = (p: string) => this.d.statfs(p).catch(() => undefined);
     for (const p of [...new Set(this.d.diskPaths())]) {
       const s = await read(p);
       if (!s) continue;
       if (isRamVolume(s)) temp.push({ path: p, freeBytes: s.free, totalBytes: s.total, ram: true });
-      else disk.push(s);
+      else disk.push({ ...s, path: p });
     }
     for (const p of [...new Set(this.d.tempPaths?.() ?? [])]) {
       const s = await read(p);
@@ -2238,7 +3839,7 @@ export class CleanupRunner {
       if (!temp.some((t) => t.path === p)) temp.push({ path: p, freeBytes: s.free, totalBytes: s.total, ram });
     }
     const fullest = disk.length ? disk.reduce((a, b) => (b.free < a.free ? b : a)) : undefined;
-    return { free: fullest?.free, total: fullest?.total, temp };
+    return { free: fullest?.free, total: fullest?.total, ...(fullest ? { path: fullest.path } : {}), temp };
   }
 
 
@@ -2274,14 +3875,44 @@ export class CleanupRunner {
     const since = (this.now() - this.lastPassAt) / 60_000;
     const soft = softFreeBytes(s.softFreeGB, totalBytes);
     if (freeBytes !== undefined && (freeBytes < soft || this.projectedLow(freeBytes, soft)) && since >= LOW_PASS_MINUTES) return 'low-space';
+    // w10337: under the FFU line alone, a pass that freed little is not repeated every 15 min while the floor itself holds.
+    const idle = this.last !== undefined && (this.last.freedBytes ?? 0) < ROOM_PASS_WORTH_BYTES && !(s.room && freeBytes !== undefined && freeBytes < s.room.floorGB * GB);
+    if (freeBytes !== undefined && freeBytes < passLineBytes(s, totalBytes) && since >= (idle ? ROOM_IDLE_PASS_MINUTES : LOW_PASS_MINUTES)) return 'low-space';
     if (s.everyMinutes > 0 && since >= s.everyMinutes) return 'hourly';
     return undefined;
+  }
+
+  private dueWhilePaused(trigger: 'hourly' | 'low-space', freeBytes: number | undefined): boolean {
+    if (trigger !== 'low-space') return false;
+    if (this.last?.freeBytes === undefined || freeBytes === undefined) return true;
+    return freeBytes <= this.last.freeBytes - PAUSED_FALL_BYTES || this.now() - this.lastPassAt >= PAUSED_LOW_PASS_MINUTES * 60_000;
   }
 
   /** The periodic look (the host guard's tick, the daemon's timer). */
   /** A pass is running now (w6290: the busy ffu slots' re-check waits for it). */
   get inPass() {
     return this.running;
+  }
+
+  /**
+   * w10337: FFU work was refused here for disk space: a low-space pass now rather than at the next tick that finds one due. Beside
+   * a pass in flight only the first step may run (midPassLow's rules), a pass that ended minutes ago is not repeated, and a
+   * timed run holds this one as it holds a tick's. Answers what it did, for the log.
+   */
+  async forRoom(): Promise<'ran' | 'running' | 'recent' | 'held'> {
+    if (this.running) {
+      await this.midPassLow();
+      return 'running';
+    }
+    if (this.now() - this.lastEndAt < ROOM_PASS_GAP_MINUTES * 60_000) return 'recent';
+    if (this.d.hold?.()) {
+      const floor = this.d.holdFloorGB?.();
+      const v = await this.volumes();
+      if (!(floor !== undefined && v.free !== undefined && v.free < floor * GB)) return 'held';
+      if (this.running) return 'running';
+    }
+    await this.run('low-space');
+    return 'ran';
   }
 
   async tick(): Promise<CleanupSummary | undefined> {
@@ -2292,7 +3923,7 @@ export class CleanupRunner {
     const v = await this.volumes();
     this.recordFree(v.free);
     const trigger = this.due(v.free, undefined, this.d.fitSoftToVolume ? v.total : undefined);
-    if (!trigger) return undefined;
+    if (!trigger || (this.d.paused?.() && !this.dueWhilePaused(trigger, v.free))) return undefined;
     const hold = this.d.hold?.();
     const floor = this.d.holdFloorGB?.();
     if (hold && !(floor !== undefined && v.free !== undefined && v.free < floor * GB)) {
@@ -2329,7 +3960,7 @@ export class CleanupRunner {
       const before = first.free;
       const resume = !dryRun ? this.resumeFrom : undefined;
       if (!dryRun) this.resumeFrom = undefined;
-      const low = trigger === 'critical' || trigger === 'asked' || trigger === 'low-space' || !!resume?.low || (before !== undefined && before < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? first.total : undefined));
+      const low = trigger === 'critical' || trigger === 'asked' || trigger === 'low-space' || !!resume?.low || (before !== undefined && before < passLineBytes(s, this.d.fitSoftToVolume ? first.total : undefined));
       if (!dryRun) this.runningLow = low;
       // w8603: a low pass's own first step counts as the last first step: the first alone beside it comes LOW_PASS_MINUTES on.
       if (!dryRun && low) this.aloneAt = this.now();
@@ -2348,11 +3979,13 @@ export class CleanupRunner {
       const startedAt = this.now();
       if (!dryRun) {
         this.d.started?.(trigger, low);
+        await this.d.journal?.begin(startedAt, !!resume);
         this.d.marker?.save({ startedAt, trigger });
       }
       // Each step said in the marker, with the steps done (w5795): a pass cut off mid-plan then names the step that held it.
       // w8603: and whether the pass is past its first step, for the first step alone (firstAlone), marker or not.
       // w9569: also persist stale/low/critical flags so a restart mid-pass resumes with the same scope.
+      let ownAt = resume?.ownAt;
       const step =
         dryRun || (!this.d.marker && !this.d.firstAlone)
         ? undefined
@@ -2368,12 +4001,14 @@ export class CleanupRunner {
               ...(withStale ? { stale: true } : {}),
               ...(low ? { low: true } : {}),
               ...(critical ? { critical: true } : {}),
+              ...(ownAt !== undefined ? { ownAt } : {}),
             });
           };
-      const passResume: PassResume | undefined = resume ? { done: resume.done ?? {}, ...(resume.soFar ? { soFar: resume.soFar } : {}) } : undefined;
+      const passResume: PassResume | undefined = resume ? { done: resume.done ?? {}, ...(resume.soFar ? { soFar: resume.soFar } : {}), ...(ownAt === undefined || this.now() - ownAt >= OWN_STEPS_MS ? { own: true } : {}) } : undefined;
       // No report-only quick plan first any more (w5795): on LothDesktop it took 21 min of a low pass before anything was
       // removed, and no pass that ran it ever finished to report it. Each step of the pass removes its own plan at once.
-      const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step } : {}), ...(passResume ? { resume: passResume } : {}) });
+      const pass = () => this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step, ownBegun: () => void (ownAt = this.now()) } : {}), ...(passResume ? { resume: passResume } : {}) });
+      const r = await (this.d.journal && !dryRun ? this.d.journal.run(pass) : pass());
       const passMs = this.now() - t0;
       const vols = await this.volumes();
       let after = vols.free;
@@ -2386,6 +4021,7 @@ export class CleanupRunner {
         freedBytes: r.bytes,
         failed: r.failed.length,
         freeBytes: after,
+        ...(vols.path ? { freePath: vols.path } : {}),
         softFreeGB: Math.round(soft / GB),
         ...(this.d.root?.() ? { root: this.d.root() } : {}),
         belowSoft,
@@ -2394,7 +4030,7 @@ export class CleanupRunner {
         ...(withStale ? { stale: true } : {}),
         ...(dryRun ? { dryRun: true } : {}),
         ...(r.planned?.length ? { planned: r.planned.slice(0, 200), plannedBytes: r.planned.reduce((n, x) => n + x.bytes, 0) } : {}),
-        ...(r.listed?.length ? { listed: r.listed.slice(0, 50) } : {}),
+        ...(r.listed?.length ? { listed: listedFirst(r.listed, this.d.root?.()).slice(0, 50) } : {}),
         ...(r.held?.length ? { held: r.held.slice(0, 50) } : {}),
         ...(r.media ? { media: r.media } : {}),
         ...(r.phasesMs ? { phasesMs: r.phasesMs } : {}),
@@ -2409,28 +4045,33 @@ export class CleanupRunner {
       // w8623: what follows the pass only measures, and a pass is not over (nor the next one started) until it ends: each
       // part is named in the marker and has AFTER_PASS_MS; one still out then is dropped (its late answer is not read).
       const soFar = { removed: r.removed.length, bytes: r.bytes };
-      const after1 = async <T>(name: string, run: (() => Promise<T[]>) | undefined): Promise<T[] | undefined> => {
+      const after1 = async <T>(name: string, run: ((stop: () => boolean) => Promise<T[]>) | undefined): Promise<T[] | undefined> => {
         if (!run) return undefined;
         step?.(name, r.phasesMs ?? {}, soFar);
-        const p = run();
+        let stopped = false;
+        const p = run(() => stopped);
         let timer: NodeJS.Timeout | undefined;
         const late = Symbol('late');
         const got = await Promise.race([p.catch(() => [] as T[]), new Promise<typeof late>((res) => (timer = setTimeout(() => res(late), this.d.afterPassMs ?? AFTER_PASS_MS)))]);
         clearTimeout(timer);
         if (got !== late) return got;
+        stopped = true;
         (summary.cutShort ??= []).push(name);
         return [];
       };
-      const stale = await after1('stale libraries', this.d.stale && (() => this.d.stale!()));
+      const stale = await after1('stale libraries', this.d.stale && ((stop) => this.d.stale!(stop)));
       if (stale?.length) summary.staleLibraries = stale.sort((a, b) => b.days - a.days).slice(0, 10);
       let notice: string | undefined;
       // w6551: free space is read again when the pass ends, after the slow steps (stale scan, consumers), so a pass of
       // 52 min never reports the figure it started with.
+      let softNow = softFreeBytes(s.softFreeGB, undefined);
       const reread = async () => {
         const again = await this.volumes();
         if (again.free === undefined) return;
         summary.freeBytes = again.free;
-        summary.belowSoft = again.free < softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? again.total : undefined);
+        if (again.path) summary.freePath = again.path;
+        softNow = softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? again.total : undefined);
+        summary.belowSoft = again.free < softNow;
         summary.freeReadAt = new Date(this.now()).toISOString();
       };
       await reread();
@@ -2438,18 +4079,27 @@ export class CleanupRunner {
       else if (!this.noticeAt || this.now() - this.noticeAt > NOTICE_REPEAT_HOURS * 3_600_000) {
         summary.consumers = await after1('consumers', () => this.d.consumers());
         await reread(); // the consumer scan can be slow too
-        if (summary.belowSoft) {
+        if (summary.belowSoft && (summary.freeBytes ?? 0) + settlingBytes(summary) >= softNow) {
+          // w10337: a released slot's target goes within minutes: no notice yet. Should it stay, the next pass sends it.
+        } else if (summary.belowSoft) {
           this.noticeAt = this.now();
           notice = describeShortfall(summary);
         } else this.noticeAt = 0;
       }
-      this.d.log({ ...summary, freeBeforeBytes: before, removedAll: r.removed, failedAll: r.failed.slice(0, 50), plannedAll: r.planned, listedAll: r.listed, heldAll: r.held });
+      this.d.log({ ...summary, freeBeforeBytes: before, removedAll: r.removed, ...earlierDeletes(resume), failedAll: r.failed.slice(0, 50), plannedAll: r.planned, listedAll: r.listed, heldAll: r.held });
       this.last = summary;
       this.freeSamples = summary.freeBytes !== undefined ? [{ at: this.now(), freeBytes: summary.freeBytes }] : [];
       this.d.done(summary, notice);
       return summary;
     } finally {
-      if (!opts.dryRun) this.d.marker?.clear();
+      if (!opts.dryRun) {
+        // w9235: enforce LOW_PASS_MINUTES / everyMinutes as a cooldown after the pass finishes, not only from its start,
+        // so a pass that ran longer than LOW_PASS_MINUTES on a low disk never triggers back-to-back passes with zero gap.
+        this.lastPassAt = this.now();
+        this.d.marker?.clear();
+        await this.d.journal?.end();
+        this.lastEndAt = this.now();
+      }
       this.running = false;
       this.runningLow = false;
       this.lowDecided = false;
@@ -2466,7 +4116,7 @@ export class CleanupRunner {
     if (this.now() - this.aloneAt < LOW_PASS_MINUTES * 60_000) return;
     const v = await this.volumes();
     const s = this.d.settings();
-    if (v.free === undefined || v.free >= softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? v.total : undefined)) return;
+    if (v.free === undefined || v.free >= passLineBytes(s, this.d.fitSoftToVolume ? v.total : undefined)) return;
     const floor = this.d.holdFloorGB?.();
     if (this.d.hold?.() && !(floor !== undefined && v.free < floor * GB)) return;
     // w8507: below the critical line the step alone is critical too, so it may still take a runner's whole job folder.
@@ -2489,7 +4139,9 @@ export class CleanupRunner {
     let answer: unknown;
     const done = (async () => {
       try {
-        answer = await this.d.firstAlone!(trigger, duringLow, why);
+        const step = () => this.d.firstAlone!(trigger, duringLow, why);
+        // Beside a pass, a cut names what it took too.
+        answer = await (this.d.journal && this.running ? this.d.journal.run(step) : step());
       } catch {
         // its own log line says it; the pass in flight goes on
       } finally {
@@ -2526,6 +4178,19 @@ export class CleanupRunner {
 }
 
 const gb = (b: number) => `${(b / GB).toFixed(1)} GB`;
+/**
+ * w9602: which volume "free on disk" is. It is the fullest of the watched paths (home, repo, sandbox root), so on a Windows
+ * machine with its install folder on F: it is often C: (the home folder): BEAST's "179.1 GB free" was read as F: for w9594.
+ */
+const volumeOf = (s: CleanupSummary) => (s.freePath ? ` (the volume of ${s.freePath}, the fullest one watched)` : '');
+
+/**
+ * w10337: an ffu slot's target kept only for its settle time, by the floor step or by the cap rule (which names the slot's holder or
+ * a running program before "written" when it has one). On m3 (2026-12-25 18:57Z) the cap rule's wording was read as a warm cache "that
+ * must NOT be trimmed", and the notice asked for a person 78 s before clean-up took the 24.3 GB. A nested target's words do not count.
+ */
+const SETTLING = /cargo target kept: (?:written or released |over the [\d.]+ GB cap after its stale units, written )/;
+const settlingBytes = (s: CleanupSummary) => (s.held ?? []).filter((h) => SETTLING.test(h.why)).reduce((n, h) => n + h.bytes, 0);
 
 /** The notice text: what the pass freed, how far below the soft threshold it still is, and what holds the space. */
 export function describeShortfall(s: CleanupSummary): string {
@@ -2545,13 +4210,18 @@ export function describeShortfall(s: CleanupSummary): string {
     : installDrive(root)
       ? ` Clean-up work on this computer deletes only inside its worker install folder ${root} (w896), and on Windows it reads, measures and deletes only on the install drive ${root.slice(0, 2).toUpperCase()}, never on C: (lothsahn, 2026-10-22, w1755: "Fix the instructions for Windows boxes to only look at v:"): nothing on C: is measured or named here, and a worker never looks there; it reports what it freed in the folder and what is still short.`
       : ` Clean-up work on this computer deletes only inside its worker install folder ${root} (w896). What is outside it (the home folder, AppData, system temp, caches, the game's data folder) a worker only measures and reports, with sizes, and it lists any setting or script that makes FF Factory write there so it can be moved inside the folder; it deletes nothing outside, whatever the sizes below suggest.`;
-  const heldBytes = (s.held ?? []).reduce((n, h) => n + h.bytes, 0);
+  // w10337: a released build slot kept only for its settle time is no warm cache: clean-up takes it within minutes.
+  // Nor is a slot target without cargo's tag, which the rules do not judge or only list, or one kept for git work in it.
+  const warm = (s.held ?? []).filter((h) => !SETTLING.test(h.why) && !/kept: it has no CACHEDIR\.TAG|kept: a git repo in it |warn-only \(ffuUntaggedTargetMode/.test(h.why));
+  const heldBytes = warm.reduce((n, h) => n + h.bytes, 0);
   const listedBytes = (s.listed ?? []).reduce((n, l) => n + l.bytes, 0);
   const warmOnly = heldBytes >= 20 * GB && listedBytes < 10 * GB && (s.freedBytes ?? 0) < GB && !(s.planned?.length);
+  const settling = settlingBytes(s);
+  const soon = settling ? ` ${gb(settling)} of it is the cargo target of released FFU build slots, which clean-up takes by itself minutes after their last use: file nothing for that.` : '';
   const action = warmOnly
-    ? ` What is left is dominated by ${gb(heldBytes)} of warm in-use caches (${s.held!.length} place(s)) that must NOT be trimmed (cold rebuilds cost CPU; lothsahn, w9544). A hand clean-up worker working under the same rules cannot free warm caches: do NOT file a routine hand clean-up worker unless disk_usage shows dead leftovers outside the daemon's rules; instead report the warm-vs-dead breakdown and ask the machine's owner about adding disk space or lowering concurrent slots.`
+    ? ` What is left is dominated by ${gb(heldBytes)} of warm in-use caches (${warm.length} place(s)) that must NOT be trimmed (cold rebuilds cost CPU; lothsahn, w9544). A hand clean-up worker working under the same rules cannot free warm caches: do NOT file a routine hand clean-up worker unless disk_usage shows dead leftovers outside the daemon's rules; instead report the warm-vs-dead breakdown and ask the machine's owner about adding disk space or lowering concurrent slots.`
     : ` What is left is not on the clean-up's lists: file clean-up work for a worker on that computer to remove FF Factory's own leftovers among it and report what it freed; never ask its owner to free space (w626).`;
-  return `Clean-up freed ${gb(s.freedBytes ?? 0)} (${s.removed} item(s)) but only ${free} is free on disk${readAt}, below the soft threshold of ${s.softFreeGB} GB.${action}${overran}${rule}${biggest}${staleLine(s)}`;
+  return `Clean-up freed ${gb(s.freedBytes ?? 0)} (${s.removed} item(s)) but only ${free} is free on disk${volumeOf(s)}${readAt}, below the soft threshold of ${s.softFreeGB} GB.${soon}${action}${overran}${rule}${biggest}${staleLine(s)}`;
 }
 
 /** The stale Unity Libraries, as a sentence (empty without any). */
@@ -2564,9 +4234,9 @@ function staleLine(s: CleanupSummary): string {
 export function describeCleanup(s: CleanupSummary): string {
   // w8603: a cut-off pass and a first step run alone say so, or the portal's clean-up log shows them as finished passes.
   if (s.cutOff) return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}, cut off by a restart): ${s.text ?? 'the pass was cut off before it ended (w5795).'} Removed before then: ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}.`;
-  const free = s.freeBytes === undefined ? '' : `, ${gb(s.freeBytes)} free on disk${s.belowSoft ? ` (below the soft ${s.softFreeGB} GB)` : ''}`;
+  const free = s.freeBytes === undefined ? '' : `, ${gb(s.freeBytes)} free on disk${volumeOf(s)}${s.belowSoft ? ` (below the soft ${s.softFreeGB} GB)` : ''}`;
   const temp = s.temp?.length ? ` Temp, apart from the disk: ${s.temp.map((t) => `${t.path} ${t.freeBytes === undefined ? '?' : gb(t.freeBytes)} free of ${t.totalBytes === undefined ? '?' : gb(t.totalBytes)} (${t.ram ? 'RAM, tmpfs' : 'a disk volume of its own'})`).join(', ')}.` : '';
-  const planned = s.planned?.length ? ` ${s.dryRun ? 'Would remove' : 'Stale output in dry-run mode, would remove'} ${s.planned.length} item(s), ${gb(s.plannedBytes ?? 0)}.` : '';
+  const planned = s.planned?.length ? ` ${s.dryRun ? 'Would remove' : 'Warn-first or dry-run rules, would remove'} ${s.planned.length} item(s), ${gb(s.plannedBytes ?? 0)}.` : '';
   const listed = s.listed?.length ? ` ${s.listed.length} stale-looking item(s) it kept for a person: not attributable to a request, or outside the worker install folder.` : '';
   const held = s.held?.length ? ` Rebuildable caches it kept in worker folders: ${s.held.length} place(s), ${gb(s.held.reduce((n, h) => n + h.bytes, 0))}, each with the check that kept it.` : '';
   const alone = s.ffuFirstAlone ? `, the released ffu slots' first step alone beside a ${s.duringLow ? 'low pass' : 'pass that is not low'}` : '';
@@ -2601,7 +4271,7 @@ export function describeCleanupItems(s: CleanupSummary, removed: { path: string;
   const line = (x: { path: string; bytes: number; why?: string; rule?: string }) => `- ${x.path}  ${gb(x.bytes)}  (${x.why ?? x.rule})`;
   const parts = [describeCleanup(s)];
   if (!s.dryRun && removed.length) parts.push(`Removed (biggest first):`, ...removed.map(line));
-  if (s.planned?.length) parts.push(`${s.dryRun ? 'Would remove' : 'Would remove (dry-run mode)'} (biggest first):`, ...s.planned.map(line));
+  if (s.planned?.length) parts.push(`${s.dryRun ? 'Would remove' : 'Would remove (warn-first or dry-run rules)'} (biggest first):`, ...s.planned.map(line));
   if (s.listed?.length) parts.push('Kept, for a person (not attributable to a request, or outside the worker install folder; look at these):', ...s.listed.map((x) => `- ${x.path}  ${gb(x.bytes)}  (${x.why})`));
   if (s.held?.length) parts.push('Kept, rebuildable caches in worker folders (with the check that kept them, w1813):', ...s.held.map((x) => `- ${x.path}  ${gb(x.bytes)}  (${x.why})`));
   return parts.join('\n');

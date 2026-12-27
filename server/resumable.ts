@@ -1,5 +1,7 @@
 import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
-import { WORK_OPEN, type HeldCheckIn, type WorkItem, type WorkPriority } from '../shared/types.ts';
+import { isFfuCargoWork } from '../shared/capacity.ts';
+import { slotWaitsOf } from './ffuSlotWait.ts';
+import { priorityRank, WORK_OPEN, type HeldCheckIn, type SessionStatus, type WorkItem, type WorkPriority } from '../shared/types.ts';
 
 /** A request that still waits for its workers: open, or stalled (the ledger's follow-ups resume it). Never a closed one (w3656). */
 const stillWaits = (w: WorkItem) => w.status !== 'merged' && (WORK_OPEN.includes(w.status) || w.status === 'stalled');
@@ -60,6 +62,8 @@ export interface ResumableIndex {
   gated: Map<WorkItem, Set<string>>;
   /** The check-ins that blocks hold on requests that still wait (WorkItem.heldCheckIns, w3120), a gate's resume left out, in ledger order. */
   held: HeldCheckIn[];
+  /** w10073: open Queued FFU requests (priority rank + optional machine filter), collected in the same single ledger pass. */
+  ffuQueued: { rank: number; needs?: string[] }[];
 }
 
 export function resumableIndex(work: Iterable<WorkItem>): ResumableIndex {
@@ -68,6 +72,7 @@ export function resumableIndex(work: Iterable<WorkItem>): ResumableIndex {
   const waited = new Set<string>();
   const gated = new Map<WorkItem, Set<string>>();
   const held: HeldCheckIn[] = [];
+  const ffuQueued: { rank: number; needs?: string[] }[] = [];
   const wait = (sid: string) => waited.add(sid);
   for (const w of all) {
     if (!stillWaits(w)) continue;
@@ -75,6 +80,9 @@ export function resumableIndex(work: Iterable<WorkItem>): ResumableIndex {
     if (own.length) gated.set(w, new Set(own));
     eachWorker(w, own, wait);
     if (w.heldCheckIns) for (const h of w.heldCheckIns) if (!h.resume) held.push(h);
+    if (w.status === 'queued' && !w.pair && isFfuCargoWork(w)) {
+      ffuQueued.push({ rank: priorityRank(w.priority ?? 'normal'), ...(w.queuedFor?.needs?.length ? { needs: w.queuedFor.needs.map((n) => n.toLowerCase()) } : {}) });
+    }
   }
   const bySession = new Map<string, WorkItem[]>();
   // A request names a worker twice when it is on it and set its gate: every mention of one request comes before the next
@@ -86,7 +94,7 @@ export function resumableIndex(work: Iterable<WorkItem>): ResumableIndex {
     else if (list[list.length - 1] !== w) list.push(w);
   };
   for (const w of all) eachWorker(w, w.blocked ? gated.get(w) : undefined, on);
-  return { waited, bySession, gated, held };
+  return { waited, bySession, gated, held, ffuQueued };
 }
 
 /**
@@ -135,6 +143,32 @@ export interface SessionOwner {
   /** The machine sandbox it works in, when it has one: a sandbox's build and capture output belongs to its worker. */
   sandbox?: string;
   requests: OwnedRequest[];
+  /**
+   * w10898: its turn is over and every request it is on waits on CI (ciWaitGates): its computer frees its ffu slot by itself once
+   * all in it is pushed and no build runs there (machine/ffuSlots.ts slotFree). Absent from an older portal: the older rules hold.
+   */
+  ciWait?: true;
+  /**
+   * w10898: since when (ISO) it sleeps in this machine's ffu slot line, or was just resumed for a slot there (server/ffuSlotWait.ts):
+   * its place is kept and no worker behind it takes the slot. Absent from an older portal.
+   */
+  slotWait?: string;
+  /**
+   * w10337: when (ISO) it was resumed for a free slot there, for SLOT_GRANT_MS: the workers still asleep in line, before it or not,
+   * wait behind it, as they cannot take the slot. Absent from an older portal: they went first, and the slot stayed empty.
+   */
+  slotGranted?: string;
+}
+
+/**
+ * The CI gates a session waits on (w846), `w12: CI on owner/repo#3` each, or undefined: every open request it is on is Blocked, and
+ * on a CI gate of its own or the dispatcher's, never another worker's on the same request (w1094). `items`: the requests it is on.
+ */
+export function ciWaitGates(items: Iterable<WorkItem>, session: string): string[] | undefined {
+  const mine = [...items].filter((w) => isWith(w, session) && WORK_OPEN.includes(w.status));
+  if (!mine.length || !mine.every((w) => w.status === 'blocked' && w.blocked)) return undefined;
+  const ci = mine.flatMap((w) => gatesOf(w).filter((g) => g.kind === 'ci' && (!gateSetter(g) || gateSetter(g) === session)).map((g) => `${w.id}: CI on ${g.ref}`));
+  return ci.length ? ci : undefined;
 }
 
 /**
@@ -144,12 +178,18 @@ export interface SessionOwner {
  * before it, w1374's worker kept a hand-written list of the stopped workers that would resume, and left out a735f37c,
  * on w1332, stalled that day, whose builds and preview clips it deleted).
  */
-export function ownersOf(sessions: Iterable<{ id: string; machineSandbox?: string }>, work: Iterable<WorkItem>): Record<string, SessionOwner> {
+export function ownersOf(sessions: Iterable<{ id: string; machineSandbox?: string; status?: SessionStatus }>, work: Iterable<WorkItem>): Record<string, SessionOwner> {
   return ownersIn(resumableIndex(work), sessions);
 }
 
+const slotWaitOf = (mine: readonly WorkItem[], session: string): { slotWait?: string; slotGranted?: string } => {
+  const waits = slotWaitsOf(mine, Date.now()).filter((x) => x.session === session);
+  const w = waits.find((x) => x.granted) ?? waits[0];
+  return w ? { slotWait: w.since, ...(w.granted ? { slotGranted: w.grantedAt } : {}) } : {};
+};
+
 /** ownersOf from a read of the ledger made once for many machines (resumableIndex; w2026: the requests by session, not a scan of every request per session). */
-export function ownersIn(index: ResumableIndex, sessions: Iterable<{ id: string; machineSandbox?: string }>): Record<string, SessionOwner> {
+export function ownersIn(index: ResumableIndex, sessions: Iterable<{ id: string; machineSandbox?: string; status?: SessionStatus }>): Record<string, SessionOwner> {
   const out: Record<string, SessionOwner> = {};
   for (const s of sessions) {
     const mine = index.bySession.get(s.id);
@@ -157,6 +197,9 @@ export function ownersIn(index: ResumableIndex, sessions: Iterable<{ id: string;
     out[s.id] = {
       ...(s.machineSandbox ? { sandbox: s.machineSandbox } : {}),
       requests: mine.map((w) => ({ id: w.id.toLowerCase(), status: w.status, with: isWith(w, s.id) || !!index.gated.get(w)?.has(s.id), ...(w.priority ? { priority: w.priority } : {}) })).sort((a, b) => a.id.localeCompare(b.id)),
+      // blocked_on is called mid-turn: only once the turn is over (w10898)
+      ...((s.status === 'idle' || s.status === 'stopped') && ciWaitGates(mine, s.id) ? { ciWait: true as const } : {}),
+      ...slotWaitOf(mine, s.id),
     };
   }
   return out;

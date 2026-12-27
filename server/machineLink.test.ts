@@ -13,13 +13,14 @@ import type { AddressInfo } from 'node:net';
 import { Store } from './store.ts';
 import { SessionManager } from './sessions.ts';
 import { MachineManager } from './machines.ts';
-import { linkControlWaitMs, PendingCalls, type UpdateBundle, UpdateBundles, bundleServedLine, unwaitedAnswer, updateBundleFor } from './machineLink.ts';
+import { linkControlWaitMs, PendingCalls, type UpdateBundle, UpdateBundles, bundleServedLine, unwaitedAnswer, updateBundleFor, updateRefused, UpdateScanTimedOut } from './machineLink.ts';
 import type { FromDaemon, LinkUpdateReport } from './machineProtocol.ts';
 import { Daemon, RECONNECT_MS, REOFFER_MS, type DaemonConfig, type Probes } from '../machine/daemon.ts';
 import { ANSWERS, SelfUpdater, alive, checkPublished, checkoutFromBundle, downloadBundle, fetchError, inFlightRefusal, JOB_LIMIT, jobToEnd, keepRootJson, processCommand, readJson, rootBackupOf, selfUpdateProblem, updateFiles, writeJson, type UpdateJob } from '../machine/selfUpdate.ts';
 import type { JobSpec } from '../machine/osJob.ts';
 import type { Config } from './config.ts';
 import { tmpDir } from './testTmp.ts';
+import { scanTimeoutForTests } from './safeGit.ts';
 
 const PROBES: Probes = {
   stats: async () => ({ hostname: 'mx', platform: 'darwin', cpuCount: 1, cpuModel: 'x', loadPct: 0, memTotalBytes: 2 ** 30, memFreeBytes: 2 ** 30 }),
@@ -105,6 +106,8 @@ async function setup(t: { after: (fn: () => unknown) => void }, o: { root?: bool
     d.shutdown();
     server.close();
     await until('the daemon gone', () => !mm.isOnline('mx'), 5000).catch(() => undefined);
+    // Wait for any in-flight selfUpdate.tick() (e.g. async markReportedAsync) before removing tmp.
+    await d.selfUpdate.settled();
     store.flush();
     await store.saved();
     // maxRetries: on Windows the tree can still be written to just after the daemon ends (w6017 saw ENOTEMPTY in root/cache/uv).
@@ -137,9 +140,10 @@ test('w1596: a worker install says it updates over its link; the portal sends th
   assert.equal(r.commit, s.repo.commit);
   const f = updateFiles(s.appDir);
   assert.equal(git(f.src, 'rev-parse', 'HEAD'), s.repo.commit, "the install's checkout is at the portal's commit");
+  // w9796: the mark is written off the event loop, just after the report went
+  await until('the daemon marked the report sent', () => readJson<UpdateJob>(f.job)?.reported === true);
   const job = readJson<UpdateJob>(f.job)!;
   assert.deepEqual([job.form, job.commit, job.flags, job.service, job.root], ['update', s.repo.commit, { maxUnity: 2 }, 'com.fffactory.linktest', s.root]);
-  assert.equal(job.reported, true, 'the daemon marked the report sent');
   await s.d.selfUpdate.tick();
   assert.deepEqual(removed, ['com.fffactory.linktest'], "the ended job's task or LaunchAgent is removed once reported");
   assert.equal(readJson<UpdateJob>(f.job)?.removed, true);
@@ -239,6 +243,23 @@ test('w5593: any other refusal (a job still running) is not mended by the full b
   const n = offered.length;
   await assert.rejects(s.mm.linkUpdate('mx'), /mx refused it: an update job of this machine is still running/);
   assert.deepEqual(offered.slice(n).map((b) => b.from), [[one]], 'one offer, no fall back');
+});
+
+test('w10867: the update bundles start git off the event loop, and a failed git still says its command, exit code and stderr', async () => {
+  // gitSpawn and the sync calls fork the whole portal on its main thread, several times for each bundle.
+  const src = fs.readFileSync(new URL('./machineLink.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /\b(gitSpawn|gitSpawnSync|gitExecFileSync)\(|node:child_process/);
+  const tmp = tmpDir('ffsb-bundle-err-');
+  try {
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(repo);
+    portalRepo(repo, 'one');
+    const b = new UpdateBundles({ dataDir: path.join(tmp, 'data'), root: repo });
+    const make = (b as unknown as { make(commit: string, not: string[]): Promise<UpdateBundle> }).make.bind(b);
+    await assert.rejects(make('1'.repeat(40), ['0'.repeat(40)]), /^Error: git bundle failed \(128\): .*bad object/s);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('w5593: the incremental base: a merge HEAD leaves out every parent; a short id is resolved; a bad, unknown or diverged one, or a root HEAD, gets none', async () => {
@@ -358,7 +379,8 @@ test('w1596: a restart over the link answers, then the daemon exits for its supe
     await new Promise((r) => setTimeout(r, 300));
   };
   const ticking = s.d.selfUpdate.tick();
-  assert.equal(removal, true, 'the removal is under way');
+  // w9796: the tick reads the job off the event loop first
+  await until('the removal is under way', () => removal);
   await s.mm.linkControl('mx', 'uninstall');
   await ticking;
   assert.equal(readJson<UpdateJob>(updateFiles(s.appDir).job)?.form, 'uninstall');
@@ -1075,6 +1097,9 @@ test('w5938: an update sent while an overdue job holds the lock is taken: the st
   s.d.selfUpdate.deps.launch = finishing(s, {});
   s.d.selfUpdate.deps.remove = async () => undefined;
   const f = updateFiles(s.appDir);
+  // The tick the daemon runs as it connects ends first: a look of its own that found no job yet would be the one the first
+  // endOverdue() below waits for, so the watch would start a look late and end 10 s short of its 5 min (w11301).
+  await s.d.selfUpdate.settled();
   writeJson(f.job, { id: '977d56f7-1030-442b-bcad-bd6ac62ab798', form: 'tools', root: s.root, appDir: s.appDir, service: 'com.fffactory.linktest', createdAt: ago(JOB_LIMIT.stagedMs + 60_000), phase: 'staged' } satisfies UpdateJob);
   // The daemon has watched it 5 min: a clock of its own, a look every 10 s.
   const clock = { now: Date.now() };
@@ -1190,4 +1215,127 @@ test('w6089: a read fence switch is waited for long enough to set the Windows la
   // BEAST answered read-fence-on 1 min 18 s to 3 min 13 s after it was sent (2026-11-26), past the old 60 s.
   for (const a of ['read-fence-off', 'read-fence-warn', 'read-fence-on']) assert.ok(linkControlWaitMs(a) >= 5 * 60_000, a);
   for (const a of ['restart', 'uninstall']) assert.equal(linkControlWaitMs(a), 60_000, a);
+});
+
+/** A git whose config scan hangs (POSIX), first on PATH, while `hang` exists; and one that floods while `flood` does. */
+function slowScanGit(t: { after: (fn: () => unknown) => void }): { hang: string; flood: string } {
+  const dir = tmpDir('ffslowgit-');
+  const real = execFileSync('sh', ['-c', 'command -v git']).toString().trim();
+  const at = { hang: path.join(dir, 'hang'), flood: path.join(dir, 'flood') };
+  fs.writeFileSync(
+    path.join(dir, 'git'),
+    `#!/bin/sh\ncase " $* " in *" config --show-scope "*)\n  [ -e '${at.hang}' ] && exec sleep 30\n  [ -e '${at.flood}' ] && exec head -c 6000000 /dev/zero\n;; esac\nexec '${real}' "$@"\n`,
+    { mode: 0o755 },
+  );
+  const was = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${was}`;
+  t.after(() => {
+    process.env.PATH = was;
+    scanTimeoutForTests();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return at;
+}
+
+test('w10940: a daemon whose config scan times out refuses with that reason, and the portal does not answer with the full bundle; an output cut stays a plain refusal', { skip: process.platform === 'win32' ? 'the stand-in git is a shell script' : false }, async (t) => {
+  const { s, offered, daemon, update, f } = await thinSetup(t);
+  assert.equal((await update()).ok, true);
+  const one = s.repo.commit;
+  portalRepo(s.repo.root, 'two');
+  daemon.runs = one;
+  // The portal's own bundles are made before its (shared) git gets slow.
+  const full = await s.mm.bundles.prepare();
+  await s.mm.bundles.thin(full, one);
+  const git1 = slowScanGit(t);
+  scanTimeoutForTests(400);
+  s.mm.bundles.prepare = async () => full;
+  const thin = await s.mm.bundles.thin(full, one);
+  s.mm.bundles.thin = async () => thin;
+  const sent = offered.length;
+
+  fs.writeFileSync(git1.hang, '');
+  const e = await s.mm.linkUpdate('mx').then(() => undefined, (x: Error) => x);
+  assert.ok(e instanceof UpdateScanTimedOut, String(e));
+  assert.match(e.message, /timed out after 0\.4 s.*a slow computer .* is the likely cause/);
+  assert.doesNotMatch(e.message, /oversized or hanging entry/);
+  assert.deepEqual(offered.slice(sent).map((b) => !!b.from), [true], 'only the incremental bundle went');
+  assert.equal(git(f.src, 'rev-parse', 'HEAD'), one, 'the cut scan refused the call: nothing changed');
+  fs.rmSync(git1.hang);
+
+  scanTimeoutForTests();
+  fs.writeFileSync(git1.flood, '');
+  const big = await s.mm.linkUpdate('mx').then(() => undefined, (x: Error) => x);
+  assert.ok(big && !(big instanceof UpdateScanTimedOut), String(big));
+  assert.match(big.message, /cut short \(ERR_CHILD_PROCESS_STDIO_MAXBUFFER\).*oversized or hanging entry and remove it/);
+  fs.rmSync(git1.flood);
+
+  // The computer has recovered: the same update goes through.
+  assert.equal((await update()).ok, true);
+});
+
+test('w10940: an older daemon sends only the old text: its SIGTERM is read as a timeout and said as one, its output limit is not', () => {
+  const old = (why: string) => `git fetch failed: fatal: refused by FF Factory (w6632): the fence's scan of this repository's config was cut short (${why}), so a key after the cut would run unchecked; look at \`git config --show-scope --includes --get-regexp .\` in that repository for an oversized or hanging entry and remove it`;
+  const t = updateRefused('beast', { error: old('SIGTERM') });
+  assert.ok(t instanceof UpdateScanTimedOut);
+  assert.match(t.message, /^beast refused it: git fetch failed: .*timed out after 60 s.*slow computer/);
+  assert.doesNotMatch(t.message, /oversized/);
+  for (const why of ['ERR_CHILD_PROCESS_STDIO_MAXBUFFER', 'ENOBUFS', 'SIGKILL', 'ended by SIGTERM', 'exit 3']) {
+    const e = updateRefused('beast', { error: old(why) });
+    assert.ok(!(e instanceof UpdateScanTimedOut), why);
+    assert.equal(e.message, `beast refused it: ${old(why)}`);
+  }
+  assert.ok(updateRefused('beast', { error: 'anything', reason: 'scan-timeout' }) instanceof UpdateScanTimedOut, 'the reason decides, not the text');
+  assert.equal(updateRefused('beast', {}).message, 'beast refused it: no reason given');
+});
+
+test("w11146: a rollback over the link sends the computer's one recorded previous commit, and any other commit is refused", async (t) => {
+  const { s, offered, daemon, f } = await thinSetup(t);
+  const one = s.repo.commit;
+  const settle = async () => {
+    await s.d.selfUpdate.tick();
+    await until('the ended job removed', () => readJson<UpdateJob>(f.job)?.removed === true);
+  };
+  const two = portalRepo(s.repo.root, 'two').commit;
+  const three = portalRepo(s.repo.root, 'three').commit;
+  assert.equal((await s.mm.linkUpdate('mx')).ok, true);
+  await settle();
+  daemon.runs = three;
+  const portalFiles = git(s.repo.root, 'status', '--porcelain');
+
+  const n = offered.length;
+  // No record at all: refused, whatever is asked.
+  await assert.rejects(s.mm.linkUpdate('mx', { commit: two, rollback: true }), /no record of an earlier verified commit/);
+  s.mm.previousVerified = (id) => (id === 'mx' ? two : id === 'other' ? one : undefined);
+  // An older commit on the same branch (another computer's record), a short id, an unknown commit, the current one.
+  for (const bad of [one, two.slice(0, 12), '0'.repeat(40), three, undefined]) await assert.rejects(s.mm.linkUpdate('mx', { commit: bad, rollback: true }), /is not the commit recorded for mx/, String(bad));
+  // The recorded commit without asking for a rollback, and a rollback of the tools or with settings.
+  await assert.rejects(s.mm.linkUpdate('mx', { commit: two }), /the portal's checkout is at/);
+  await assert.rejects(s.mm.linkUpdate('mx', { commit: two, rollback: true, form: 'tools' }), /only the code/);
+  await assert.rejects(s.mm.linkUpdate('mx', { commit: two, rollback: true, flags: { maxUnity: 9 } }), /only the code/);
+  assert.equal(offered.length, n, 'nothing was offered for any of them');
+
+  const r = await s.mm.linkUpdate('mx', { commit: two, rollback: true });
+  assert.equal(r.ok, true);
+  assert.equal(r.commit, two);
+  assert.equal(git(f.src, 'rev-parse', 'HEAD'), two, "the computer's checkout went back");
+  assert.deepEqual(offered.at(-1)!.from, [one], 'without what its checkout holds');
+  assert.equal(git(s.repo.root, 'rev-parse', 'HEAD'), three, "the portal's checkout did not move");
+  assert.equal(git(s.repo.root, 'status', '--porcelain'), portalFiles);
+  await settle();
+
+  // A checkout that lacks its history gets the full one.
+  fs.rmSync(f.src, { recursive: true, force: true });
+  assert.equal((await s.mm.linkUpdate('mx', { commit: two, rollback: true })).ok, true);
+  assert.equal(offered.at(-1)!.from, undefined);
+  assert.equal(git(f.src, 'rev-parse', 'HEAD'), two);
+  await settle();
+
+  // A record that is not behind the portal's own commit (a branch that was never deployed) is refused too.
+  git(s.repo.root, 'checkout', '-q', '-b', 'side', one);
+  const side = portalRepo(s.repo.root, 'side').commit;
+  git(s.repo.root, 'checkout', '-q', 'main');
+  s.mm.previousVerified = () => side;
+  await assert.rejects(s.mm.linkUpdate('mx', { commit: side, rollback: true }), /not an earlier commit of the portal's own code/);
+  // The bundles left: the rollback's stay beside the current commit's, and no scratch repository is left behind.
+  assert.deepEqual(fs.readdirSync(path.join(s.tmp, 'data', 'update-bundles')).filter((x) => !x.endsWith('.bundle')), []);
 });

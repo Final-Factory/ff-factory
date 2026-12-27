@@ -68,8 +68,8 @@ test('w4613 (w4622): with a published player, a computer of its OS comes after a
   assert.deepEqual(pairRoom(item({ legs: 1, commit: OTHER, player }), ['biscuit', 'beast'], { ...FIT, biscuit: { platform: 'linux' } }).pick, ['beast']);
   // A cache hit still comes first, then the player's OS, then the rest in order.
   assert.deepEqual(pairRoom(item({ legs: 2, commit: OTHER, player }), ['biscuit', 'linux2', 'beast'], { ...FIT, linux2: { platform: 'linux' } }).pick, ['biscuit', 'beast']);
-  // Without a Windows computer with room, it still runs (that leg builds).
-  assert.deepEqual(pairRoom(item({ legs: 1, commit: OTHER, player }), ['m3'], { m3: { platform: 'darwin' } }).pick, ['m3']);
+  // Without a Windows computer with room, it still runs on Linux (that leg builds; w11350 refuses a Mac for a 1-leg run).
+  assert.deepEqual(pairRoom(item({ legs: 1, commit: OTHER, player }), ['linux2'], { linux2: { platform: 'linux' } }).pick, ['linux2']);
 });
 
 test('w4601: cachedPlayerOf names the entry and the player folder on the computer\'s own OS; a narrowed Burst build is no hit', () => {

@@ -2,10 +2,12 @@
 // project cells they allow. The hub keeps each person's choice per project in data/claude-lending.json, works out what
 // each cell gets (lentFor), and CellProxy sends it as PUT /internal/claude; the cell checks the body (checkLentBody) and
 // makes its hub entries exactly that (Vault.syncFromHub). A cell that is not allowed gets an empty list, which takes
-// back whatever it was lent. Nothing is lent without its owner's own choice: the admin holds every project as owner
-// (auth.ts projectRole), so a default of "on" would reach every cell made later.
+// back whatever it was lent. On by default for every project (w10805); an entry's owner leaves out any
+// project, one they hold no role in included (w10948), and the admin may restrict a project (ProjectRecord.pool).
 import path from 'node:path';
 import { checkObject, readJsonCached, writeJsonDurable } from './durable.ts';
+import { forgetKey } from './fileStamps.ts';
+import type { ProjectPoolPolicy } from './projects.ts';
 import { AGY_BUNDLE_MAX, LENT_KINDS, VAULT_ROLES, type LentClaude, type LentKind } from './vault.ts';
 
 export const LENDING_FILE = 'claude-lending.json';
@@ -36,11 +38,15 @@ export interface LendingPeople {
   roleIn(user: string | undefined, project: string): 'owner' | 'member' | undefined;
 }
 
-/** One cell as lending sees it: its project id and, for a remote cell, the machine it runs on (cell.machine). */
+/** One cell as lending sees it: its project id, remote/machines info, and optional admin pool restriction (w10805). */
 export interface LendingCell {
   id: string;
   remote: boolean;
   machine?: string;
+  /** w10803: worker machines assigned or enrolled to this project cell. */
+  machines?: readonly string[];
+  /** w10805: optional admin pool restriction ('off' or 'allowlist'); omitted = default-ON portal pool. */
+  pool?: ProjectPoolPolicy;
 }
 
 export class ClaudeLending {
@@ -60,18 +66,17 @@ export class ClaudeLending {
   }
 
   /**
-   * Whether `person`'s Claude entries go to `project`'s cell: only when they own the project and switched it on
-   * themselves. Off by default for everyone, the admin too (w8926's review: the admin owns every project, so "on for his
-   * own projects" meant every cell, a new one on another machine included).
+   * w10805: Whether `person` lets their entries go to `project`'s cell: default ON unless explicitly switched off
+   * (`choice === false`), whatever role they hold there (w10948). Which entries then go is `lentFor`'s answer.
    */
-  lends(people: LendingPeople, person: string, project: string): boolean {
-    if (people.roleIn(person, project) !== 'owner') return false;
-    return this.choice(person, project) === true;
+  lends(person: string, project: string): boolean {
+    return this.choice(person, project) !== false;
   }
 
-  /** Set the person's own choice (the vault page's switch); `on` undefined forgets it, back to the default (off). */
+  /** Set the person's own choice (the vault page's switch); `on` undefined forgets it, back to the default (on, w10805). */
   set(person: string, project: string, on: boolean | undefined): void {
     if (!ID.test(person) || !ID.test(project)) throw new Error('a malformed person or project');
+    forgetKey(this.file); // a change starts from the file as it is now
     const f = this.read();
     const mine = { ...(f.choices[person] ?? {}) };
     if (on === undefined) delete mine[project];
@@ -83,19 +88,66 @@ export class ClaudeLending {
 }
 
 /**
- * What `cell` gets: the enabled Claude entries of each owner of its project who lends to it, and only those whose
- * machines grant covers where the cell keeps them. A cell on the hub's own VM (local) holds them where the hub does; a
- * remote cell keeps them on its machine, so an entry granted only to other machines never goes there. Undefined when an
- * owner's entries cannot be read now (the hub's vault key): the hub then sends nothing, so the cell keeps what it has.
+ * w10946: resolve which machines count for a project cell's Claude sign-in lending.
+ * Hub-known machines are `project.cell?.machine`, active entries in `project.machines` (not `lapsed`),
+ * and `project.approvedMachines`. Any machine name a remote cell reports on `{ probe: true }` counts only if
+ * the hub already ties it to the project; any other name is returned in `ignored` so the hub ignores and logs it.
+ */
+export function checkCellMachines(
+  project: { cell?: { machine?: string }; machines?: Record<string, { lapsed?: boolean }>; approvedMachines?: readonly string[] } | undefined,
+  reported: readonly string[],
+): { allowed: string[]; ignored: string[] } {
+  const knownLower = new Set<string>();
+  const allowed: string[] = [];
+  const addAllowed = (name: string) => {
+    const low = name.toLowerCase();
+    if (!low || knownLower.has(low)) return;
+    knownLower.add(low);
+    allowed.push(name);
+  };
+  if (project?.cell?.machine) knownLower.add(project.cell.machine.toLowerCase());
+  for (const [mid, share] of Object.entries(project?.machines ?? {})) {
+    if (!share?.lapsed) addAllowed(mid);
+  }
+  for (const m of project?.approvedMachines ?? []) addAllowed(m);
+  const ignored: string[] = [];
+  const ignoredLower = new Set<string>();
+  for (const r of reported) {
+    const low = r.toLowerCase();
+    if (!low || knownLower.has(low) || ignoredLower.has(low)) continue;
+    ignoredLower.add(low);
+    ignored.push(r);
+  }
+  return { allowed, ignored };
+}
+
+/**
+ * w10805: What `cell` gets from the hub's authoritative account pool:
+ * - If `cell.pool?.mode === 'off'`, returns `[]` (admin restricted this project; takes back any lent entries).
+ * - Otherwise, default-ON for all portal-pool (`share === 'anyone'`) entries across every project regardless of which
+ *   owner created the project, unless the entry's owner explicitly opted out (`choice === false`) or `cell.pool` is an
+ *   allowlist that excludes the entry name.
+ * - Personal (`share === 'owner'`) entries ONLY go to cells where their owner holds a role (`owner` or `member`) and
+ *   has not opted out — so personal accounts never reach projects their owner is not in. In a project they do reach, they serve every member (`servesPerson`, server/vault.ts).
+ * - For a remote cell, entries must also match `machines` (`*`, `cell.machine`, or any worker machine in `cell.machines`).
+ * - Undefined when an owner's entries cannot be read now (the hub's vault key): the hub sends nothing so the cell keeps what it has.
  */
 export function lentFor(cell: LendingCell, people: LendingPeople, lending: ClaudeLending, lendable: (owner: string) => LentClaude[] | undefined): LentClaude[] | undefined {
+  if (cell.pool?.mode === 'off') return [];
+  const allowSet = cell.pool?.mode === 'allowlist' ? new Set((cell.pool.allow ?? []).map((n) => n.toLowerCase())) : undefined;
+  const allowed = new Set<string>();
+  if (cell.machine) allowed.add(cell.machine.toLowerCase());
+  for (const m of cell.machines ?? []) if (m) allowed.add(m.toLowerCase());
   const out: LentClaude[] = [];
   for (const a of people.accounts()) {
-    if (!lending.lends(people, a.userId, cell.id)) continue;
+    if (lending.choice(a.userId, cell.id) === false) continue;
     const theirs = lendable(a.userId);
     if (!theirs) return undefined;
+    const role = people.roleIn(a.userId, cell.id);
     for (const e of theirs) {
-      const fits = !cell.remote || e.machines.includes('*') || (!!cell.machine && e.machines.includes(cell.machine.toLowerCase()));
+      if (e.share === 'owner' && !role) continue;
+      if (allowSet && !allowSet.has(e.name.toLowerCase())) continue;
+      const fits = !cell.remote || e.machines.includes('*') || e.machines.some((m) => allowed.has(m.toLowerCase()));
       if (fits) out.push(e);
     }
   }

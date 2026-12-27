@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ffuSlotMain, readSlotState, slotCheckout, slotTarget, takeSlot, sweepSlots, FFU_SLOT_CONTENDED_IDLE_MS, sessionPriority } from '../machine/ffuSlots.ts';
+import { ffuSlotMain, readSlotState, slotCheckout, slotFree, slotTarget, takeSlot, sweepSlots, FFU_SLOT_CONTENDED_IDLE_MS, sessionPriority } from '../machine/ffuSlots.ts';
 import { priorityRank } from '../shared/types.ts';
 
 /**
@@ -119,4 +119,15 @@ test('w8597 (seventh review): the leftovers sweep keeps a slot freed while other
   fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot2', freedFrom: 'gone0002', freedContended: true }, { id: 'slot3', freedFrom: 'live0001', freedContended: true }] }));
   const p = await plan(root, { inUse: [path.join(root, 'tmp', 'ffa-live0001')] });
   assert.deepEqual(ffuItems(root, p), ['ffu-sandboxes/slot2/target', 'ffu-sandboxes/slot3/target/debug/incremental'], 'slot3 stays warm as live0001\'s; slot2\'s old holder is gone');
+});
+
+test('w11563: a slot freed from a worker of another portal while others waited stays its own as a running holder\'s does', (t) => {
+  const { root, owners, when } = freedWhileWaiting(t);
+  const judge = (known: string[]) => {
+    const d = Object.assign(at(root, 'bbbb2222', when + 20 * 60_000, { live: ['bbbb2222'], owners }), { procs: () => ['explorer.exe'], partialView: () => 'partial' });
+    Object.assign(d.facts!, { known });
+    return slotFree(d, readSlotState(root).slots.find((s) => s.id === 'slot1')!);
+  };
+  assert.equal(judge(['aaaa1111', 'bbbb2222']).free, true, 'the control: a known holder that no longer runs');
+  assert.match(judge(['bbbb2222']).why, /so kept for it/);
 });

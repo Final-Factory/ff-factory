@@ -17,11 +17,12 @@
 //   server/dataGuard.ts, prunes them): everything the page and the report show comes from spend.json.
 import fs from 'node:fs';
 import path from 'node:path';
-import { SnapshotFile, readJsonDurable, checkObject, stringifyObjectSliced } from './durable.ts';
+import { SnapshotFile, REFRESH_EVERY, STRINGIFY_SLICE_MS, readJsonDurable, checkObject } from './durable.ts';
+import { fileWrites, linesNow } from './writeLane.ts';
 import { SESSION_REQUESTS_TOP } from './toolOutput.ts';
 import type { SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { WORK_OPEN } from '../shared/types.ts';
-import { UNRECORDED_ACCOUNT, coordKey, coordLabel, isCoordinatorRole, COORDINATION_NOTE, gemBasis, gemEffectiveTokens, gemTotalTokens, allTokens, type Coordination, type GemDays, type GemUse, type How, PHASES, PHASE_LABEL, type Phase, type PhaseDay, type PhaseRow, type PlanCalibration, type ReportOptions, type RequestSpend, type SessionRun, type SessionSpend, type SpendBasis, type SpendPersonRow, type SpendPlanRow, type SpendProjectRow, type SpendReport, type SpendRole, type SpendRoleRow } from '../shared/spend.ts';
+import { UNRECORDED_ACCOUNT, coordKey, coordLabel, isCoordinatorRole, COORDINATION_NOTE, gemBasis, gemEffectiveTokens, allTokens, type Coordination, type GemDays, type GemUse, type How, PHASES, PHASE_LABEL, type Phase, type PhaseDay, type PhaseRow, type ReportOptions, type RequestSpend, type SessionRun, type SessionSpend, type SpendBasis, type SpendPersonRow, type SpendPlanRow, type SpendProjectRow, type SpendReport, type SpendRole, type SpendRoleRow } from '../shared/spend.ts';
 export type { How, ReportOptions, RequestSpend, SessionSpend, SpendReport, SpendRole };
 import { addCats, carriedTotals, addModels, addTok, fmtTokens, fmtUsd, listUsd, priceOf, scaleTok, sumTok, zeroTok, CATEGORY_LABEL, CHARS_PER_TOKEN, OUTPUT_TOKENS_PER_CHAR, type Cats, type MeterTurn, type ModelTok, type Tok, type TurnUsage } from '../shared/spend.ts';
 import { formatCalibration, type CalibrationTurn } from './quotaCalibration.ts';
@@ -275,7 +276,7 @@ export function kindOfWork(w: Pick<WorkItem, 'title' | 'brief' | 'source' | 'del
   const s = w.source?.kind;
   if (s === 'release') return 'release';
   if (s === 'ffbox-branch') return 'review';
-  if (s === 'ffbox-diagnosis' || s === 'discord-bug') return 'bug fix';
+  if (s === 'ffbox-diagnosis' || s === 'ffbox-report' || s === 'discord-bug') return 'bug fix';
   if (s === 'nightly') return 'investigation';
   const title = w.title.toLowerCase();
   const text = `${title}\n${w.brief.slice(0, 400).toLowerCase()}`;
@@ -440,6 +441,25 @@ const persistSession = (s: SessionSpend): SessionSpend => ({ ...s, total: roundT
 const SAVE = { delayMs: 2000, intervalMs: 10_000, label: 'spend' };
 const roleOf = (i: SessionInfo | undefined): SpendRole => (!i ? 'worker' : i.kind === 'orchestrator' ? (i.orchestratorRole === 'dispatcher' ? 'dispatcher' : 'personal') : i.kind);
 
+/** How many characters of a prompt the attribution rules read. */
+const PROMPT_CHARS = 1500;
+
+/** The characters an event stands for in the token estimates: as counted when it was cut (slimForSpend), else its own. */
+const charsOf = (e: TranscriptEvent & { chars?: number }): number =>
+  e.chars ?? (e.kind === 'tool_use' ? Math.min(20_000, JSON.stringify(e.input ?? {}).length) : 'text' in e && e.text ? e.text.length : 0);
+
+/**
+ * A transcript event with only what backfillSession, correctHistory and rebuildCoordination read of it (w11540): a prompt's first
+ * characters, a result's numbers, and of everything else its length, so a job holds a transcript's list and not its text.
+ */
+export function slimForSpend(e: TranscriptEvent): TranscriptEvent {
+  const { seq, t, kind } = e;
+  // copied: a slice of a string keeps the whole string in memory
+  if (kind === 'user') return { seq, t, kind, from: e.from, uuid: e.uuid, text: Buffer.from(e.text.slice(0, PROMPT_CHARS), 'utf16le').toString('utf16le'), chars: e.text.length } as TranscriptEvent;
+  if (kind === 'result') return { ...e, text: '' };
+  return { seq, t, kind, text: '', chars: charsOf(e) } as unknown as TranscriptEvent;
+}
+
 export class SpendStore {
   readonly requests = new Map<string, RequestSpend>();
   readonly sessions = new Map<string, SessionSpend>();
@@ -456,6 +476,10 @@ export class SpendStore {
   readonly turnDir: string;
   /** w9226: incremental per-month byte-offset cache for readCalibrationTurns so buildReport never re-parses the full turn log. */
   private readonly calCache = new Map<string, { offset: number; turns: CalibrationTurn[] }>();
+  /** w10825: per-entry serialized UTF-8 Buffer caches for spend.json background writes (invalidated per-id on live turns, cleared on bulk changes). */
+  private readonly reqBufCache = new Map<string, Buffer>();
+  private readonly sessBufCache = new Map<string, Buffer>();
+  private saves = 0;
 
   constructor(dataDir: string, ctx: SpendContext) {
     this.ctx = ctx;
@@ -463,7 +487,7 @@ export class SpendStore {
     this.turnDir = path.join(dataDir, TURN_LOG_DIR);
     const file = path.join(dataDir, 'spend.json');
     this.path = file;
-    this.file = new SnapshotFile(file, () => JSON.stringify(this.persisted()), SAVE, () => this.persistedSliced());
+    this.file = new SnapshotFile(file, () => JSON.stringify(this.persisted()), SAVE, () => this.persistedSlicedPieces());
     const f = readJsonDurable<SpendFile>(file, { check: checkObject });
     for (const r of Object.values(f?.requests ?? {})) this.requests.set(r.id, r);
     for (const s of Object.values(f?.sessions ?? {})) this.sessions.set(s.id, s);
@@ -489,15 +513,64 @@ export class SpendStore {
     return { ...(this.backfill ? { backfill: this.backfill } : {}), ...(this.backfillNone.size ? { backfillNone: [...this.backfillNone] } : {}) };
   }
 
-  /** JSON.stringify(this.persisted()), byte for byte, a request or session at a time (w3855): the background write's text. */
-  private async persistedSliced(): Promise<string> {
-    const requests = await stringifyObjectSliced([...this.requests], persistRequest);
-    const sessions = await stringifyObjectSliced([...this.sessions], persistSession);
+  /** JSON.stringify(this.persisted()), byte for byte, a request or session at a time (w3855). */
+  private async persistedSliced(sliceMs = STRINGIFY_SLICE_MS): Promise<string> {
+    const pieces = await this.persistedSlicedPieces(sliceMs);
+    return Buffer.concat(pieces.map((p) => (typeof p === 'string' ? Buffer.from(p, 'utf8') : p))).toString('utf8');
+  }
+
+  /**
+   * JSON.stringify(this.persisted()) as streamed UTF-8 pieces, a request or session at a time (w3855), reusing cached
+   * UTF-8 Buffers for unchanged entries (w10825) so background spend.json writes skip persistRequest/persistSession and
+   * JSON.stringify/utf8Write on ~25k historical records.
+   */
+  private async persistedSlicedPieces(sliceMs = STRINGIFY_SLICE_MS): Promise<(string | Buffer)[]> {
+    const indexKey = (k: string) => /^(0|[1-9]\d*)$/.test(k) && Number(k) < 4294967295;
+    const BUF_COMMA = Buffer.from(',', 'utf8');
+    const out: (string | Buffer)[] = ['{"version":1,"requests":{'];
+    let start = performance.now();
+    const turn = this.saves++ % REFRESH_EVERY;
+    const emitMap = async <T>(map: Map<string, T>, cache: Map<string, Buffer>, persist: (v: T) => unknown) => {
+      const entries = [...map];
+      const idx = entries.filter(([k]) => indexKey(k));
+      const ordered = idx.length ? [...idx.sort((a, b) => Number(a[0]) - Number(b[0])), ...entries.filter(([k]) => !indexKey(k))] : entries;
+      let first = true;
+      let i = 0;
+      for (const [k, v] of ordered) {
+        // As Store.workPieces: only the live record's text is cached, and a share of them is written afresh each save.
+        const live = map.get(k) === v;
+        let buf = live && i++ % REFRESH_EVERY !== turn ? cache.get(k) : undefined;
+        if (!buf) {
+          const j = JSON.stringify(persist(v));
+          if (j === undefined) continue;
+          buf = Buffer.from(`${JSON.stringify(k)}:${j}`, 'utf8');
+          if (live) cache.set(k, buf);
+        }
+        if (!first) out.push(BUF_COMMA);
+        first = false;
+        out.push(buf);
+        if (performance.now() - start >= sliceMs) {
+          await new Promise((r) => setImmediate(r));
+          start = performance.now();
+        }
+      }
+    };
+    await emitMap(this.requests, this.reqBufCache, persistRequest);
+    out.push('},"sessions":{');
+    await emitMap(this.sessions, this.sessBufCache, persistSession);
     const tail = JSON.stringify(this.persistedTail()).slice(1, -1);
-    return `{"version":1,"requests":${requests},"sessions":${sessions}${tail ? `,${tail}` : ''}}`;
+    out.push(tail ? `},${tail}}` : '}}');
+    return out;
   }
 
   changed() {
+    this.reqBufCache.clear();
+    this.sessBufCache.clear();
+    this.file.changed();
+  }
+  private changedOnly(reqIds: Iterable<string>, sessIds: Iterable<string>) {
+    for (const id of reqIds) this.reqBufCache.delete(id);
+    for (const id of sessIds) this.sessBufCache.delete(id);
     this.file.changed();
   }
   flush() {
@@ -513,7 +586,7 @@ export class SpendStore {
   observe(sessionId: string, e: TranscriptEvent) {
     if (e.kind === 'user') {
       const list = this.texts.get(sessionId) ?? [];
-      list.push({ uuid: e.uuid, text: e.text.slice(0, 1500) });
+      list.push({ uuid: e.uuid, text: e.text.slice(0, PROMPT_CHARS) });
       this.texts.set(sessionId, list.slice(-12));
     } else if (e.kind === 'result') {
       this.record(sessionId, e.t, e.usage, e.costUsd, e.durationMs, e.seq, e.answers);
@@ -569,12 +642,9 @@ export class SpendStore {
 
   /** One line per live turn (w2653), appended: a failure costs the line, never the turn's record. */
   private logTurn(line: TurnLine) {
-    try {
-      fs.mkdirSync(this.turnDir, { recursive: true });
-      fs.appendFileSync(path.join(this.turnDir, `${line.at.slice(0, 7)}.jsonl`), JSON.stringify(line) + '\n');
-    } catch (e) {
-      console.warn(`spend: the turn log missed a turn of ${line.s}: ${(e as Error).message}`);
-    }
+    fileWrites
+      .appendLines(path.join(this.turnDir, `${line.at.slice(0, 7)}.jsonl`), JSON.stringify(line) + '\n')
+      .catch((e: Error) => console.warn(`spend: the turn log missed a turn of ${line.s}: ${e.message}`));
   }
 
   /**
@@ -714,7 +784,10 @@ export class SpendStore {
       ...(account && account !== UNRECORDED_ACCOUNT ? { acct: account } : {}),
       ...(gemUse ? { gem: gemUse } : {}),
     });
-    this.changed();
+    this.changedOnly(
+      allocs.map((a) => a.id),
+      [s.id],
+    );
   }
 
   /**
@@ -745,7 +818,7 @@ export class SpendStore {
       ...(acct !== UNRECORDED_ACCOUNT ? { acct } : {}),
       ev: what.slice(0, 80),
     });
-    this.changed();
+    this.changedOnly([bucketId], [sid]);
   }
 
   /** w9226: read turn-log entries from `sinceMs` onward for quota calibration (both Claude USD and Gemini effective tokens). */
@@ -863,7 +936,10 @@ export class SpendStore {
       models: roundModels(models),
       ev: what.slice(0, 80),
     });
-    this.changed();
+    this.changedOnly(
+      allocs.map((a) => a.id),
+      [s.id],
+    );
   }
 
   /** The account a live turn ran on: its process's (ranAs, set at each process start), else a host session's account label. */
@@ -948,7 +1024,8 @@ export class SpendStore {
   syncWork() {
     const byId = new Map<string, WorkItem>();
     for (const w of this.ctx.work()) byId.set(w.id.toLowerCase(), w);
-    let changed = false;
+    // Only the records that moved are serialized again (w10825): one title change rewrote all ~25k.
+    const moved = new Set<string>();
     for (const r of this.requests.values()) {
       if (isBucket(r.id)) continue;
       const w = byId.get(r.id);
@@ -956,34 +1033,35 @@ export class SpendStore {
         // Dropped from the ledger a week after it closed: it was closed by then.
         if (!r.closedAt) {
           r.closedAt = r.lastAt;
-          changed = true;
+          moved.add(r.id);
         }
         continue;
       }
       const open = (WORK_OPEN as readonly string[]).includes(w.status) || w.status === 'stalled';
       const person = w.requesters.map((x) => x.displayName).join(', ');
       const project = projectOfWork(w, this.ctx.defaultProject);
-      if (r.title !== w.title || r.status !== w.status || r.person !== person || r.project !== project) changed = true;
+      const kind = kindOfWork(w);
+      if (r.title !== w.title || r.status !== w.status || r.person !== person || r.project !== project || r.kind !== kind) moved.add(r.id);
       r.title = w.title;
       r.status = w.status;
       r.person = person;
       r.project = project;
-      r.kind = kindOfWork(w);
+      r.kind = kind;
       if (!r.filedAt && w.createdAt) {
         r.filedAt = w.createdAt;
-        changed = true;
+        moved.add(r.id);
       }
       if (open) {
         if (r.closedAt) {
           r.closedAt = undefined;
-          changed = true;
+          moved.add(r.id);
         }
       } else if (!r.closedAt) {
         r.closedAt = w.updatedAt;
-        changed = true;
+        moved.add(r.id);
       }
     }
-    if (changed) this.changed();
+    if (moved.size) this.changedOnly(moved, []);
   }
 
   // ---- backfill
@@ -1012,11 +1090,11 @@ export class SpendStore {
     for (const e of events) {
       if (e.seq >= limit) break;
       if (e.kind === 'user') {
-        texts.push(e.text.slice(0, 1500));
-        freshChars += e.text.length;
-      } else if (e.kind === 'assistant' || e.kind === 'thinking') outChars += e.text.length;
-      else if (e.kind === 'tool_use') outChars += Math.min(20_000, JSON.stringify(e.input ?? {}).length);
-      else if (e.kind === 'tool_result') freshChars += e.text.length;
+        texts.push(e.text.slice(0, PROMPT_CHARS));
+        freshChars += charsOf(e);
+      } else if (e.kind === 'assistant' || e.kind === 'thinking') outChars += charsOf(e);
+      else if (e.kind === 'tool_use') outChars += charsOf(e);
+      else if (e.kind === 'tool_result') freshChars += charsOf(e);
       else if (e.kind === 'result') {
         s ??= this.sessionRec(sessionId, info, e.t);
         let d = backfillTurnUsd(e.costUsd, prevCost);
@@ -1082,12 +1160,12 @@ export class SpendStore {
     let freshChars = 0;
     const model = info?.model ?? 'unknown';
     for (const e of events) {
-      if (e.kind === 'assistant' || e.kind === 'thinking') outChars += e.text.length;
-      else if (e.kind === 'tool_use') outChars += Math.min(20_000, JSON.stringify(e.input ?? {}).length);
-      else if (e.kind === 'tool_result') freshChars += e.text.length;
+      if (e.kind === 'assistant' || e.kind === 'thinking') outChars += charsOf(e);
+      else if (e.kind === 'tool_use') outChars += charsOf(e);
+      else if (e.kind === 'tool_result') freshChars += charsOf(e);
       if (e.kind === 'user') {
-        pending.push({ uuid: e.uuid, text: e.text.slice(0, 1500) });
-        freshChars += e.text.length;
+        pending.push({ uuid: e.uuid, text: e.text.slice(0, PROMPT_CHARS) });
+        freshChars += charsOf(e);
       } else if (e.kind === 'result' && e.seq < liveFrom) {
         // A turn backfilled from the cost totals. Before w1161 the portal's own total doubled at a restart (it added the CLI's whole running
         // total to its own), so the turn after a restart read as the running total again: a turn that costs as much as the session had cost
@@ -1183,7 +1261,7 @@ export class SpendStore {
     let prevCost: number | undefined;
     for await (const e of events) {
       if (e.kind === 'user') {
-        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, 1500) }].slice(-12);
+        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, PROMPT_CHARS) }].slice(-12);
         continue;
       }
       if (e.kind !== 'result') continue;
@@ -1284,7 +1362,7 @@ export class SpendStore {
     let ms = 0;
     for await (const e of events) {
       if (e.kind === 'user') {
-        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, 1500) }].slice(-12);
+        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, PROMPT_CHARS) }].slice(-12);
         lastKind = 'user';
         continue;
       }
@@ -1413,12 +1491,11 @@ export class SpendStore {
     let pending: { uuid?: string; text: string }[] = [];
     for await (const e of events) {
       if (e.kind === 'user') {
-        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, 1500) }].slice(-12);
+        pending = [...pending, { uuid: e.uuid, text: e.text.slice(0, PROMPT_CHARS) }].slice(-12);
         continue;
       }
       if (e.kind !== 'result') continue;
       const mine = e.answers?.length ? pending.filter((t) => t.uuid && e.answers!.includes(t.uuid)) : [];
-      const used = mine.length ? mine : pending;
       pending = mine.length ? pending.filter((t) => !mine.includes(t)) : [];
       if (e.seq < liveFrom) continue; // backfilled from cost totals, not read here
       const o = this.delta(scO, sessionId, e.usage, e.costUsd, info, true, false, true, false);
@@ -1486,13 +1563,7 @@ export class SpendStore {
     }
     const needle = `"s":${JSON.stringify(sessionId)}`;
     for (const f of files) {
-      let text = '';
-      try {
-        text = fs.readFileSync(path.join(this.turnDir, f), 'utf8');
-      } catch {
-        continue;
-      }
-      for (const line of text.split('\n')) {
+      for (const line of (linesNow(path.join(this.turnDir, f)) ?? '').split('\n')) {
         if (!line.includes(needle)) continue;
         try {
           const t = JSON.parse(line) as TurnLine;
@@ -1554,11 +1625,14 @@ export class SpendStore {
   }
 
   /** A copy of the record before something rewrites history in it (once per tag). */
-  backupOnce(tag: string): void {
+  async backupOnce(tag: string): Promise<void> {
     const to = `${this.path}.${tag}`;
-    if (!fs.existsSync(this.path) || fs.existsSync(to)) return;
-    this.file.flushSync();
-    fs.copyFileSync(this.path, to);
+    const there = (p: string) => fs.promises.access(p).then(() => true, () => false);
+    if (!(await there(this.path)) || (await there(to))) return;
+    await this.file.savedNow();
+    // Under its name only when whole: a crash in the middle leaves no half copy that counts as the backup.
+    await fs.promises.copyFile(this.path, `${to}.tmp`);
+    await fs.promises.rename(`${to}.tmp`, to);
   }
 
   /**
@@ -1582,7 +1656,7 @@ export class SpendStore {
     const replay = new Map<string, Map<string, Tok>>();
     let pending: { uuid?: string; text: string }[] = [];
     for (const e of events ?? []) {
-      if (e.kind === 'user') pending.push({ uuid: e.uuid, text: e.text.slice(0, 1500) });
+      if (e.kind === 'user') pending.push({ uuid: e.uuid, text: e.text.slice(0, PROMPT_CHARS) });
       else if (e.kind === 'result') {
         // before the rules changed, a turn was read by the old ones unless correctHistory has already put the current reading in the record
         const legacy = !s.fixApplied && (Date.parse(e.t) || 0) < RULES_FROM_MS;
@@ -1732,7 +1806,7 @@ export class SpendStore {
     const s = this.sessions.get(sessionId);
     if (!s) return;
     s.transcript = t;
-    this.changed();
+    this.changedOnly([], [sessionId]);
   }
 
   /** Requests with spend in the window (UTC days `sinceDay` to `untilDay`, inclusive), with that window's own dollars and tokens. */

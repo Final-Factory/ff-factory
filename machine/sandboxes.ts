@@ -4,12 +4,13 @@
 // change as a snapshot. State survives daemon restarts in <app_dir>/sandboxes.json.
 import { slotCacheEnv, type SharedLockSetting } from './slotCaches.ts';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { branchProblem, pickEditorLog, pruneEditorLogs, slugify, withBaseRepoLock } from '../server/sandboxes.ts';
 import { switchBranch } from '../server/switchBranch.ts';
 import { restoreCommittedBytes } from '../server/committedBytes.ts';
 import type { CheckoutPinMode } from '../server/checkoutPin.ts';
-import { recordForeign, saveWork, someFiles, type SaveLayout, type SaveResult } from '../server/saveWork.ts';
+import { recordForeign, SAVE_SKIPS, saveWork, someFiles, type SaveLayout, type SaveResult } from '../server/saveWork.ts';
 import { readGitStatus } from '../server/gitStatus.ts';
 import { diskLevel } from '../server/hostHealth.ts';
 import { bridgeUpSince } from '../server/unityHang.ts';
@@ -21,8 +22,8 @@ import { editorSystemTempEnv } from './daemonTemp.ts';
 import { copyTree, lowerPriority, removeTree, run, type RunResult } from '../server/proc.ts';
 import { LIBRARY_CACHES, staleUnityLibraries } from '../server/cleanup.ts';
 import { TRIM_DEFAULTS, projectOpen, trimLibraryCaches, type TrimPolicy, type TrimResult } from '../server/cacheTrim.ts';
-import { checkArray, readJsonDurable, writeJsonDurable } from '../server/durable.ts';
-import { armScriptReimport } from './scriptReimport.ts';
+import { checkArray, readJsonDurable, writeJsonDurable, UnreadableNow } from '../server/durable.ts';
+import { armScriptReimport, REIMPORT_FOLDER } from './scriptReimport.ts';
 import { daemonGit } from './storeLock.ts';
 import { fetchStoreOrigin, storeNet, StoreFetcher, type StoreNet } from './storeFetch.ts';
 import type { RawGit } from '../server/isolatedFetch.ts';
@@ -31,9 +32,13 @@ import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, isSl
 import { isLowFence, MacUnity, MacUnityWatch, realDeps, type EditorFence, type Proc, type UnityDeps, type UnityLocation } from './unity.ts';
 import { GitPackages, type GitPackagesMode } from './gitPackages.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
+import { linkedProblem, placeProblem } from './portalValues.ts';
+import { lastCommits } from './deleteLog.ts';
+import type { GitRun } from './lightFolders.ts';
+import { ignoredIn, unsavedIn } from './sandboxWorkers.ts';
 import type { BenchTicket } from './benchQueue.ts';
 import type { IdleCloseResult } from './liveIdle.ts';
-import { isPersonTicket } from './personPlay.ts';
+import { isPersonTicket, priorityOf, setPriorityOf, treeOf } from './personPlay.ts';
 import type { DiskLevel, GitStatus, MachineSandboxIdleClosed, MachineSandboxUnity, SandboxPoolSettings, SandboxStatus } from '../shared/types.ts';
 import { describeCounted, type CensusAgent } from '../server/agentCensus.ts';
 import { liveRunWarning, type LiveRunAction } from './liveRunGuard.ts';
@@ -73,6 +78,21 @@ export interface MachineSandboxBenchClosed {
 /** A sandbox as sandboxes.json keeps it; the editor's state is found again at every look. */
 /** keepSlotBranches could not put a slot repo's branches into the clone: the delete stops before it deletes anything. */
 class KeepFailed extends Error {}
+/** w11600: it holds work saved nowhere else, or that could not be looked at: the delete stops before it deletes anything. */
+class UnsavedWork extends Error {}
+
+/** How long one git call of the look before a delete may take: a cold checkout of the game takes minutes on Windows. */
+const LOOK_GIT_MS = 10 * 60_000;
+
+export interface RemoveOptions {
+  /** A person's own word (w11600): delete it with what it holds, saved or not. */
+  lose?: boolean;
+  /** For the push of what is saved first, as saveWork's. */
+  env?: NodeJS.ProcessEnv;
+  holdPush?: string;
+  /** Told, once it is gone, what was checked and found, and its last commit with where that is held (w11600). */
+  report?: (r: { checked: string; last: string }) => void;
+}
 
 interface Rec {
   id: string;
@@ -89,8 +109,14 @@ interface Rec {
   benchClosed?: MachineSandboxBenchClosed;
   /** What its next worker message hears about that close, once the editor starts again (w1829). */
   benchNote?: string;
+  /** w10901: its editor's start waits for the machine's memory since then, holding no slot; kept so a daemon restart keeps its place. */
+  memWait?: { since: string };
   /** remakeGone is making it again: kept so a daemon restart that cuts the remake off (an update) makes it again (w1918). */
   remaking?: boolean;
+  /** w11600: its creation has not ended yet, so no worker was ever in it. */
+  unmade?: boolean;
+  /** w11600: a delete that began: what it was before, and `cleared` once every check passed, so that one cut short goes on without them. */
+  removal?: { from: SandboxStatus; cleared?: boolean };
 }
 
 /** The editor side of one sandbox: its MacUnity and hang/crash watch (a fake in tests). */
@@ -125,6 +151,8 @@ export interface PoolDeps {
   now(): number;
   /** Below-normal priority for an editor (pool setting belowNormal: a game the user plays on this computer wins). */
   lowerPriority?(pid: number): void;
+  /** w10397: an editor an earlier setting left BelowNormal goes back to Normal, with what it started (Windows; a process may not raise itself elsewhere). */
+  restorePriority?(pid: number): Promise<void>;
 }
 
 export interface PoolOptions {
@@ -142,6 +170,8 @@ export interface PoolOptions {
   onChange(): void;
   /** w5614: the store lock holds (machine/storeLock.ts): new sandboxes are slot repos even with slot_repos off. */
   storeLocked?: () => boolean;
+  /** w11600: where the files git ignores go before a delete. Unset: `backups/sandbox-files` beside the sandboxes' root. */
+  keepFiles?: () => string;
   /**
    * w7744: how often the main clone fetches origin by itself (machine/storeFetch.ts), ms; unset or 0: never (tests). Slot
    * repos' fetches no longer move the store's refs, so without it the store is fetched only when a sandbox is made.
@@ -168,6 +198,10 @@ export interface PoolOptions {
   warm?: readonly string[];
   /** The trim itself (tests put a hung or failing one here). */
   trimmer?: typeof trimLibraryCaches;
+  /** w11563: why the sandbox may hold work of a worker this portal does not know: its caches are not trimmed, nor its editor restarted. */
+  keptFor?(id: string): string | undefined;
+  /** w11563: run `op` on the sandbox while no other daemon on this computer changes it or has a worker there; rejects otherwise. */
+  alone?<T>(id: string, op: () => Promise<T>): Promise<T>;
   /**
    * What else leaves with the Library trim when a sandbox is released (w913): the build and capture output its last worker made
    * (server/installLeftovers.ts RELEASE_SETTINGS). Runs in the same 'cleanup' state, under the same timeout, only while no agent
@@ -193,9 +227,12 @@ export interface PoolOptions {
   /**
    * Whether an editor of this sandbox may start now, by the machine's Unity slots (w469, machine/unitySlots.ts: every
    * Unity process on the machine counts, and waiting launches go first): undefined yes, else why not. Unset: only the
-   * pool's own editors count against max_unity, as before.
+   * pool's own editors count against max_unity, as before. `taken` is called on a yes, before anything else is decided.
+   * w10901: `{ wait }` when only memory is short: the start is queued (Rec.memWait) and the slots call editorTurn at its turn.
    */
-  editorSlot?(id: string): Promise<string | undefined>;
+  editorSlot?(id: string, taken: () => void): Promise<string | { wait: string } | undefined>;
+  /** w10901: why the editor of a sandbox that has its slot does not fit in the machine's memory now (editorMemShort), or undefined. */
+  editorMemory?(id: string): Promise<string | undefined>;
   /** Every Unity editor of the machine, counted now, for `unity status`. */
   slotsStatus?(): Promise<string>;
   /**
@@ -334,11 +371,13 @@ export function samePath(a: string, b: string, platform: NodeJS.Platform = proce
   return k(a) === k(b);
 }
 
-/** Live agents across a machine's sandboxes against the pool's total (maxAgents), as a refusal, or undefined. Exported for tests. */
-export function totalAgentsRefusal(liveInSandboxes: number, settings: Pick<SandboxPoolSettings, 'maxAgents'> | undefined | null, counted?: readonly CensusAgent[]): string | undefined {
-  const max = settings?.maxAgents;
-  // w5972: the agents it counted, by id: beast's refusal of 06:37:34Z on 2026-11-26 named none, while the portal counted 2.
-  return max !== undefined && liveInSandboxes >= max ? `already ${liveInSandboxes} agents running in this machine's sandboxes (max_sandbox_agents ${max}); stop one first${counted ? `; counted: ${describeCounted(counted)}` : ''}` : undefined;
+/**
+ * Why no more agents may start on a machine, or undefined: it is at its agent limit, every agent mid-turn there taking one
+ * slot (w10894). It names those it counted (w5972: beast's refusal of 06:37:34Z on 2026-11-26 named none, while the portal
+ * counted 2). Its words are a capacity wait to the portal (server/machines.ts AGENT_CAP_REFUSAL), older ones included.
+ */
+export function agentLimitRefusal(counted: readonly CensusAgent[], limit: number): string | undefined {
+  return counted.length >= limit ? `already ${counted.length} agents mid-turn on this machine, in its sandboxes and standing agents together (its agent cap ${limit}); counted: ${describeCounted(counted)}` : undefined;
 }
 
 /** Running editors to stop for being idle: up, no agent mid-turn there, nothing done there for `idleMinutes`. Exported for tests. */
@@ -430,10 +469,25 @@ export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: s
   });
   const lowFenced = () => platform === 'win32' && isLowFence(fence?.());
   // One process listing serves every sandbox's watch in a look (a CIM query costs seconds on Windows).
+  // w10826: coalesce concurrent callers while a listing is in flight, stamp expiry on resolve (not start), and never cache rejections.
   const base = realDeps(platform, log);
-  let cached: { at: number; p: Promise<Proc[]> } | undefined;
+  let cached: { at: number; p: Promise<Proc[]>; settled: boolean } | undefined;
   const procs = () => {
-    if (!cached || Date.now() - cached.at > 5000) cached = { at: Date.now(), p: base.procs() };
+    if (!cached || (cached.settled && Date.now() - cached.at > 5000)) {
+      const entry = { at: Date.now(), settled: false, p: undefined as unknown as Promise<Proc[]> };
+      entry.p = base.procs().then(
+        (res) => {
+          entry.at = Date.now();
+          entry.settled = true;
+          return res;
+        },
+        (err) => {
+          if (cached === entry) cached = undefined;
+          throw err;
+        },
+      );
+      cached = entry;
+    }
     return cached.p;
   };
   const shared: UnityDeps = { ...base, procs };
@@ -464,7 +518,22 @@ export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: s
     gitStatus: readGitStatus,
     now: () => Date.now(),
     lowerPriority,
+    restorePriority: platform === 'win32' ? async (pid) => void raiseEditorTree(pid, await procs()) : undefined,
   };
+}
+
+/**
+ * w10397: raises an editor at BelowNormal, and what it started at BelowNormal, to Normal; the pids raised. One at another
+ * priority is left alone with its children: Normal needs nothing, and Idle is a person's turn's (machine/personPlay.ts).
+ */
+export function raiseEditorTree(
+  pid: number,
+  procs: { pid: number; ppid: number }[],
+  d: { priorityOf: (pid: number) => number | undefined; setPriorityOf: (pid: number, priority: number) => boolean } = { priorityOf, setPriorityOf },
+): number[] {
+  const { PRIORITY_BELOW_NORMAL, PRIORITY_NORMAL } = os.constants.priority;
+  if (d.priorityOf(pid) !== PRIORITY_BELOW_NORMAL) return [];
+  return treeOf(pid, procs).filter((p) => d.priorityOf(p) === PRIORITY_BELOW_NORMAL && d.setPriorityOf(p, PRIORITY_NORMAL));
 }
 
 /** How long an aborted slot-repo conversion gets to end its git call before the pool tidies up (w5614). */
@@ -508,6 +577,8 @@ export class SandboxPool {
   /** Released sandboxes still to trim (the editor was up when the last agent left). */
   private readonly pendingTrim = new Set<string>();
   private disk: { level: DiskLevel; freeBytes?: number } = { level: 'ok' };
+  /** The free space when a look last asked for a report (diskGuard, w10898). */
+  private diskTold?: number;
   /** When each sandbox's editor was last stopped with the tool (its launches keep a holder's priority a while, w469). */
   private readonly stoppedAt = new Map<string, number>();
   /**
@@ -578,23 +649,106 @@ export class SandboxPool {
     this.settled = true;
   }
 
+  /** Whether the settings in force are the portal's (its welcome came), not daemon.json's from before it. */
+  get isSettled() {
+    return this.settled;
+  }
+
   get configured() {
     return !!this.settings;
   }
 
+  /** w11545: why this pool holds no sandbox (another daemon on this root manages them all), or undefined. */
+  private yielded?: string;
+
+  /** w11545: why its list could not be read yet: it holds none, writes none and says none until a look (tick) has read it. */
+  private unread?: string;
+  private unreadSaid = 0;
+  /** w11545: a save failed: the file is older than what this pool knows, so it is tried again and its sandboxes do not change hands. */
+  private unsaved = false;
+
+  /** Why what list() says is not to be taken for all there is, or undefined. */
+  get listUnread(): string | undefined {
+    return this.unread;
+  }
+
+  /** w11545: what of this pool still runs, so its sandboxes cannot change hands yet; undefined: nothing. */
+  inFlight(): string | undefined {
+    if (this.unread !== undefined) return this.unread;
+    if (this.unsaved) this.save();
+    if (this.unsaved) return 'the list of sandboxes could not be saved yet';
+    const ids = [...new Set([...this.provisioning.keys(), ...this.busy, ...this.trimming.keys(), ...this.queuedBoots.keys(), ...this.slotTaken])];
+    if (ids.length) return `sandbox ${ids.join(', ')} is being made, changed or started`;
+    if (this.ticking || this.reseeding || this.converting || this.lfsSweeping || this.seedCopies > 0) return 'the sandboxes are being looked over';
+    return undefined;
+  }
+
+  /** w11545: the list as this pool knows it, on disk now, just before it is read for the hand-over; else why not. */
+  saveForHandover(): string | undefined {
+    this.save();
+    return this.inFlight();
+  }
+
+  /**
+   * w11545: another daemon on this root takes every sandbox here over. This one forgets them, its file untouched, so whatever
+   * asks it for one (a start, a delete, an editor, a live view, a bench turn) finds none; the folders and editors stay as they are.
+   */
+  yieldAll(why: string): void {
+    if (this.unsaved) this.save();
+    this.yielded = why;
+    this.unread = undefined;
+    this.unsaved = false;
+    this.forget();
+    this.o.onChange();
+  }
+
+  /** w11545: the sandboxes are this daemon's again, as the file now says (the other daemon's last word). */
+  takeBack(): void {
+    if (this.yielded === undefined) return;
+    this.forget();
+    this.yielded = undefined;
+    this.load();
+    this.o.onChange();
+  }
+
+  private forget() {
+    for (const e of this.editors.values()) e.unity.release?.();
+    for (const t of [...this.queuedBoots.values(), ...[...this.bootTickets.values()].map((b) => b.ticket)]) t.release();
+    for (const m of [this.recs, this.unityState, this.bridgeSince, this.launchedAt, this.editors, this.git, this.occupied, this.queuedBoots, this.bootTickets, this.ticketRetryAt, this.stoppedAt, this.idleClosedPids, this.convertSkip, this.convertFailedAt, this.lfsSwept]) m.clear();
+    this.remade.clear();
+    this.pendingTrim.clear();
+    this.looked = false;
+    this.lastGitAt = 0;
+  }
+
+  /** A list that is there and cannot be read now is not taken for damaged: the pool waits for it (w11545). */
   private load() {
+    const was = this.unread;
     // A damaged file (a hard reset, BEAST's WHEA errors) falls back to its newest good version: read as empty, the pool
     // would forget its sandboxes, and the portal their labels and agents with them (w424).
     let rows: Rec[] | undefined;
     try {
-      rows = readJsonDurable<Rec[]>(this.o.stateFile, { check: checkArray, inPlace: true });
+      rows = readJsonDurable<Rec[]>(this.o.stateFile, { check: checkArray, inPlace: true, strict: true });
+      this.unread = undefined;
     } catch (e) {
+      if (e instanceof UnreadableNow) {
+        this.unread = `the list of sandboxes cannot be read yet: ${e.message}`;
+        // Again every 10 minutes: the first may come before the portal is linked, and nothing starts here until a person helps.
+        if (was === undefined || Date.now() - this.unreadSaid >= 10 * 60_000) {
+          this.unreadSaid = was === undefined ? Date.now() - 9 * 60_000 : Date.now();
+          this.o.onEvent({ text: `${this.unread}; tried again at each look, and no sandbox is used until then` });
+        }
+        return;
+      }
+      this.unread = undefined;
       this.o.onEvent({ text: `could not read ${this.o.stateFile}: ${(e as Error).message}` });
     }
     for (const r of rows ?? []) {
       // A remake a daemon restart cut off (LothLaptop's slot1, w1918: the update that followed the fix landed mid-checkout):
       // ready again, so remakeGone makes it again in this run, picking up the worktree it had added.
       if (r.status === 'creating' && r.remaking) Object.assign(r, { status: 'ready', statusDetail: undefined });
+      // w11600: a delete cut off while it still looked for unsaved work deleted nothing.
+      else if (r.status === 'deleting' && r.removal?.from === 'ready' && !r.removal.cleared) Object.assign(r, { status: 'ready', statusDetail: undefined, removal: undefined });
       // A create or delete a daemon restart cut off: say so; delete_sandbox finishes it.
       else if (r.status === 'creating' || r.status === 'deleting') Object.assign(r, { status: 'error', statusDetail: `interrupted while ${r.status} (the daemon restarted); delete it and create it again` });
       // A trim a restart cut off: the caches are intact or partly trimmed, both fine; the sandbox is free again.
@@ -610,12 +764,17 @@ export class SandboxPool {
   }
 
   private save() {
+    // The file is the other daemon's now, or its last word waits to be read back (w11545).
+    if (this.yielded !== undefined || this.unread !== undefined) return;
     try {
       fs.mkdirSync(path.dirname(this.o.stateFile), { recursive: true });
       // Fsynced, with the last good versions kept beside it (server/durable.ts). In place (w5957): workers' fences give
       // sandboxes.json back (server/daemonReads.ts FENCE_FILE_WRITERS), and a rename would make a file they cannot read.
       writeJsonDurable(this.o.stateFile, [...this.recs.values()], { indent: 2, inPlace: true });
+      this.unsaved = false;
     } catch (e) {
+      if (this.unsaved) return; // said already
+      this.unsaved = true;
       this.o.onEvent({ text: `could not save ${this.o.stateFile}: ${(e as Error).message}` });
     }
   }
@@ -825,11 +984,14 @@ export class SandboxPool {
 
   private require(id: string): Rec {
     const r = this.recs.get(id);
+    if (!r && this.unread !== undefined) throw new Error(this.unread);
     if (!r) throw new Error(`no sandbox "${id}" on this machine (have: ${[...this.recs.keys()].join(', ') || 'none'})`);
     return r;
   }
 
   private need(): SandboxPoolSettings {
+    const none = this.yielded ?? this.unread;
+    if (none !== undefined) throw new Error(none);
     if (!this.settings) throw new Error('this machine has no sandboxes: give add_machine a sandbox_root (and redeploy)');
     return this.settings;
   }
@@ -869,6 +1031,8 @@ export class SandboxPool {
     const dir = path.join(s.root, id);
     if (fs.existsSync(dir)) throw new Error(`${dir} already exists on disk; delete it or pick another name`);
     if (!deletable(dir, id, s.root, this.o.repoPath)) throw new Error(`${dir} overlaps the main clone ${this.o.repoPath}; pick another sandbox_root`);
+    const linked = linkedProblem(dir, s.root); // w11566: git would make the worktree wherever a link leads
+    if (linked) throw new Error(linked);
     const problem = await sandboxBranchProblem(req.branch, this.d.git);
     if (problem) throw new Error(problem);
     if (req.base.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(req.base)) throw new Error(`base "${req.base}" is not a usable ref`);
@@ -876,7 +1040,7 @@ export class SandboxPool {
     const holder = this.slotMode() ? this.slotBranchHolder(id, req.branch, true) : undefined;
     if (holder) throw new Error(`branch ${req.branch} is checked out in sandbox ${holder}: one sandbox holds a branch at a time`);
     if (this.recs.has(id)) throw new Error(`sandbox "${id}" already exists on this machine`); // raced another create
-    const r: Rec = { id, branch: req.branch, base: req.base, path: dir, createdAt: new Date(this.d.now()).toISOString(), status: 'creating', statusDetail: 'queued' };
+    const r: Rec = { id, branch: req.branch, base: req.base, path: dir, createdAt: new Date(this.d.now()).toISOString(), status: 'creating', statusDetail: 'queued', unmade: true };
     this.recs.set(id, r);
     this.changed();
     const abort = new AbortController();
@@ -958,6 +1122,8 @@ export class SandboxPool {
         // Its base may have been its own branch on origin (a create that tracked it), never pushed again: the default branch then.
         if (remake && local.code !== 0 && remote.code !== 0 && (await this.d.git(['rev-parse', '--verify', '--quiet', `${r.base}^{commit}`], { signal })).code !== 0) r.base = 'HEAD';
         step();
+        const linked = linkedProblem(into, this.need().root); // w11566: looked at again, the fetch took a while
+        if (linked) throw new Error(linked);
         // --no-checkout keeps the lock short; the checkout below touches only this worktree.
         if (local.code === 0) await must(['worktree', 'add', '--no-checkout', into, r.branch], 10 * 60_000);
         else if (remote.code === 0) {
@@ -980,7 +1146,7 @@ export class SandboxPool {
       if (seedLibrary && !fs.existsSync(path.join(r.path, 'Library'))) {
         const others = [...this.recs.values()].filter((x) => x.id !== r.id).map((x) => ({ path: x.path, status: x.status, editorUp: this.editorUp(x.id) }));
         const settings = this.need();
-        const src = librarySource(this.o.repoPath, others, hasLibrary, settings.librarySeed);
+        let src = librarySource(this.o.repoPath, others, hasLibrary, settings.librarySeed);
         if (src) {
           // A full copy (robocopy onto NTFS) writes the whole Library, about 100 GB for a seed that has built players
           // for a while (w628): with the guard at 20 GB, the flat 30 GB allowance would let it fill the disk.
@@ -997,6 +1163,8 @@ export class SandboxPool {
           if (this.seedTrimming) step('waiting for the daemon to finish trimming the Library seed (at most 10 min)');
           while (this.seedTrimming && !signal.aborted) await new Promise((res) => setTimeout(res, 2_000));
           signal.throwIfAborted();
+          // w10337: an unused seed may have been removed during the wait.
+          if (!fs.existsSync(src)) src = librarySource(this.o.repoPath, others, hasLibrary, this.need().librarySeed) ?? src;
           step(`copying the warm Library from ${src} (a few minutes)`);
           this.seedCopies++;
           try {
@@ -1012,12 +1180,16 @@ export class SandboxPool {
       }
       step();
       this.git.set(r.id, await this.d.gitStatus(r.path));
-      this.changed(r, { status: 'ready', statusDetail: undefined, remaking: undefined });
+      this.changed(r, { status: 'ready', statusDetail: undefined, remaking: undefined, unmade: undefined });
       if (startUnity) await this.unity(r.id, 'start').catch((e) => this.changed(r, { statusDetail: `ready, but Unity did not start: ${(e as Error).message}` }));
     } catch (e) {
       if (signal.aborted) return; // remove() owns it now
       this.changed(r, { status: 'error', statusDetail: (e as Error).message, remaking: undefined });
     }
+  }
+
+  private alone<T>(id: string, op: () => Promise<T>): Promise<T> {
+    return this.o.alone ? this.o.alone(id, op) : op();
   }
 
   /**
@@ -1037,7 +1209,7 @@ export class SandboxPool {
     if (!fs.existsSync(path.join(this.o.repoPath, 'HEAD')) && !fs.existsSync(path.join(this.o.repoPath, '.git'))) return;
     for (const r of this.recs.values()) {
       if (r.status !== 'ready' || this.busy.has(r.id) || this.remade.has(r.id) || (!isGone(r.path) && !r.remaking)) continue;
-      if (!deletable(r.path, r.id, s.root, this.o.repoPath)) continue;
+      if (!deletable(r.path, r.id, s.root, this.o.repoPath) || linkedProblem(r.path, s.root)) continue;
       this.remade.add(r.id);
       const live = this.o.liveAgents?.(r.id) ?? 0;
       const what = fs.existsSync(r.path) ? `its folder ${r.path} has no checkout (the drive was reset or emptied; an agent start made the folder again)` : `its folder ${r.path} is gone (the drive was reset or emptied)`;
@@ -1049,15 +1221,132 @@ export class SandboxPool {
       const abort = new AbortController();
       this.provisioning.set(r.id, abort);
       this.busy.add(r.id);
-      void this.provision(r, true, false, abort.signal, true).finally(() => {
+      const make = this.alone(r.id, () => this.provision(r, true, false, abort.signal, true)).catch((e: Error) => {
+        this.remade.delete(r.id);
+        this.changed(r, { status: 'ready', statusDetail: `its folder was not made again: ${e.message}` });
+      });
+      void make.finally(() => {
         this.provisioning.delete(r.id);
         this.busy.delete(r.id);
       });
     }
   }
 
-  /** Stop its editor, remove the Library, the worktree and the folder; the branch stays unless deleteBranch. */
-  async remove(id: string, deleteBranch = false): Promise<string> {
+  /**
+   * w11600: what a delete of the checkout at `dir` would lose, in words. Commits on branches and stashes are not in it: the
+   * main clone has them, or takes them before the delete (keepSlotBranches). Build output is left out, as the save leaves it.
+   */
+  private async wouldLose(r: Rec, git: GitRun, deleteBranch: boolean): Promise<{ work: string[]; ignored: string[] }> {
+    const dir = r.path;
+    if (!fs.existsSync(dir)) return { work: [], ignored: [] };
+    if (!fs.existsSync(path.join(dir, '.git'))) return { work: fs.readdirSync(dir).length ? ['it has no git folder, so nobody can say what in it is saved'] : [], ignored: [] };
+    const built = (f: string) => SAVE_SKIPS.some((s) => f.replace(/\\/g, '/').toLowerCase().startsWith(s));
+    const ours = (f: string) => f.startsWith(REIMPORT_FOLDER) || (f.endsWith('/') && fs.readdirSync(path.join(dir, f)).every((n) => `${f}${n}`.startsWith(REIMPORT_FOLDER)));
+    const found = (await unsavedIn(dir, git)).filter((f) => !built(f));
+    const ignored: string[] = [];
+    for (const f of (await ignoredIn(dir, git)).filter((x) => !built(x))) {
+      // What is no path (a failed look, a checkout inside Library) cannot be moved.
+      if (!fs.lstatSync(path.join(dir, f), { throwIfNoEntry: false })) found.push(f);
+      else if (!ours(f)) ignored.push(f);
+    }
+    for (const at of ['rebase-merge/autostash', 'rebase-apply/autostash']) {
+      const p = await git(dir, ['rev-parse', '--git-path', at]);
+      if (p.code !== 0) found.push('whether a rebase is unfinished could not be read');
+      else if (fs.existsSync(path.resolve(dir, p.stdout.trim()))) found.push('the changes an unfinished rebase set aside');
+    }
+    if (deleteBranch) {
+      const only = await git(dir, ['rev-list', '--max-count=50', r.branch, '--not', '--remotes']);
+      const n = only.stdout.split('\n').filter(Boolean).length;
+      if (only.code !== 0 || n) found.push(only.code !== 0 ? `the commits of ${r.branch} could not be listed` : `${n} commit(s) of ${r.branch} on no remote, and the branch goes too`);
+    }
+    return { work: found, ignored };
+  }
+
+  /**
+   * w11600: the files git ignores and nothing makes again (screenshots, captures, local settings; every used game sandbox has some, and no
+   * commit takes them) are moved out of the sandbox before its delete. A move on one disk copies nothing. All of them, or none and a throw.
+   */
+  private async moveAside(r: Rec, files: string[]): Promise<string> {
+    const to = path.join(this.o.keepFiles?.() ?? path.join(path.dirname(this.need().root), 'backups', 'sandbox-files'), `${r.id}-${new Date(this.d.now()).toISOString().replace(/[:.]/g, '-')}`);
+    const real = fs.realpathSync(r.path);
+    const done: [string, string][] = [];
+    try {
+      for (const f of files) {
+        const from = path.join(r.path, f);
+        // Behind a link: the delete takes the link and leaves what it leads to.
+        const place = path.relative(real, fs.realpathSync(path.dirname(from)));
+        if (place.split(path.sep)[0] === '..' || path.isAbsolute(place)) continue;
+        const at = path.join(to, f);
+        fs.mkdirSync(path.dirname(at), { recursive: true });
+        try {
+          fs.renameSync(from, at);
+          done.push([from, at]);
+        } catch (e) {
+          // Another disk: a copy, and the delete takes the first one.
+          if ((e as NodeJS.ErrnoException).code !== 'EXDEV') throw e;
+          await fs.promises.cp(from, at, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
+        }
+      }
+    } catch (e) {
+      const stuck: string[] = [];
+      for (const [from, at] of done.reverse()) {
+        try {
+          fs.renameSync(at, from);
+        } catch {
+          stuck.push(at);
+        }
+      }
+      if (!stuck.length && fs.existsSync(to)) fs.rmSync(to, { recursive: true, force: true });
+      throw new UnsavedWork(`its files that git ignores (${someFiles(files)}) could not be moved to ${to}: ${(e as Error).message}${stuck.length ? `; still there: ${someFiles(stuck)}` : ''}`);
+    }
+    return to;
+  }
+
+  /**
+   * w11600: before anything of a sandbox is deleted: what it holds that is saved nowhere else is saved by the portal's own save
+   * route (saveWork), and looked at again. Throws UnsavedWork while something is left. Returns what was checked, in words.
+   */
+  private async savedBeforeDelete(r: Rec, from: SandboxStatus, deleteBranch: boolean, o: RemoveOptions): Promise<{ checked: string; ignored: string[] }> {
+    const only = (checked: string, ignored: string[] = []) => ({ checked, ignored });
+    if (!fs.existsSync(r.path)) return only('its folder was gone already');
+    if (r.unmade) return only('nothing: its creation never ended, so no worker was in it');
+    if (from === 'error' && r.removal?.cleared) return only('nothing now: an earlier delete passed every check and was cut short');
+    const git: GitRun = (cwd, args) => this.d.git(['-C', cwd, ...args], { timeoutMs: LOOK_GIT_MS });
+    const words = (l: string[]) => `${someFiles(l)}`;
+    const look = () => this.wouldLose(r, git, deleteBranch).catch((e: Error) => ({ work: [`the look for unsaved work failed (${e.message})`], ignored: [] as string[] }));
+    let { work: found, ignored } = await look();
+    const stashes = await git(r.path, ['stash', 'list', '--format=%gd']);
+    const kept = `its branches${stashes.code !== 0 ? '' : ` and ${stashes.stdout.split('\n').filter(Boolean).length} stash(es)`} stay in the main clone`;
+    if (o.lose && found.length + ignored.length) return only(`a person said to delete it and lose what it holds: ${words([...found, ...ignored.map((f) => `${f} (git ignores it)`)])}; ${kept}`);
+    if (!found.length) return only(`nothing unsaved in it; ${kept}`, ignored);
+    let saved = '';
+    const why = await (async () => {
+      // A checkout that is not whole would be saved as if a worker had deleted the rest of it.
+      if (from !== 'ready') return `it was not saved: the sandbox was ${from}, not ready`;
+      // Added to a commit, a repository inside is only a pointer to its commit: what it holds would not be saved.
+      const inside = await git(r.path, ['ls-files', '--others', '--exclude-standard', '-z']);
+      const repos = inside.stdout.split('\0').filter((f) => f.endsWith('/'));
+      if (inside.code !== 0 || repos.length) return inside.code !== 0 ? 'it was not saved: git could not list its new files' : `it was not saved: there are git repositories inside it: ${words(repos)}`;
+      const head = await git(r.path, ['symbolic-ref', '--short', '-q', 'HEAD']);
+      if (head.code !== 0) return 'it was not saved: it is on no branch';
+      const branch = head.stdout.trim();
+      this.changed(r, { statusDetail: 'saving its unsaved work' });
+      try {
+        const res = await saveWork({ dir: r.path, branch, message: `Unsaved work of sandbox ${r.id}, saved before its delete (w11600)`, env: o.env, holdPush: o.holdPush, ...(await this.saveLayout()) });
+        saved = res.notes.join('; ');
+      } catch (e) {
+        return `it could not be saved: ${(e as Error).message}`;
+      }
+      const left = await look();
+      ignored = left.ignored;
+      return left.work.length ? `the save (${saved}) could not take all of it, and this is left: ${words(left.work)}` : undefined;
+    })();
+    if (why) throw new UnsavedWork(`it holds work saved nowhere else: ${words(found)}; ${kept}; ${why}`);
+    return only(`unsaved work was found (${words(found)}) and saved first: ${saved}; ${kept}`, ignored);
+  }
+
+  /** Stop its editor, remove the Library, the worktree and the folder; the branch stays unless deleteBranch. What is unsaved in it is saved first, or it stays (w11600). */
+  async remove(id: string, deleteBranch = false, o: RemoveOptions = {}): Promise<string> {
     const r = this.require(id);
     if (r.status === 'deleting') throw new Error(`sandbox ${id} is already being deleted`);
     const s = this.need();
@@ -1065,14 +1354,25 @@ export class SandboxPool {
       this.changed(r, { status: 'error', statusDetail: `delete refused: ${r.path} is not a sandbox folder under ${s.root}` });
       throw new Error(`refusing to delete ${r.path}`);
     }
+    // w11566: a link in its place would have the folder it leads to emptied. Looked at again before each removal below.
+    const inPlace = () => {
+      const linked = linkedProblem(r.path, s.root);
+      if (linked) throw new Error(linked);
+    };
+    const linked = linkedProblem(r.path, s.root);
+    if (linked) throw new Error(`refusing to delete ${r.path}: ${linked}`); // its status stays: a drive that is away comes back
     this.warnLiveRun(id, r.path, 'delete');
     const prov = this.provisioning.get(id);
-    this.changed(r, { status: 'deleting', statusDetail: prov ? 'cancelling creation' : 'stopping' });
+    // A trim leaves it ready.
+    const from: SandboxStatus = r.status === 'cleanup' ? 'ready' : r.status;
+    this.changed(r, { removal: { from, ...(from === 'error' && r.removal?.cleared ? { cleared: true } : {}) }, status: 'deleting', statusDetail: prov ? 'cancelling creation' : 'stopping' });
     if (prov) {
       prov.abort();
       for (let i = 0; i < 600 && this.busy.has(id); i++) await new Promise((res) => setTimeout(res, 100));
     }
     const problems: string[] = [];
+    let checked = '';
+    let last = '';
     try {
       const ed = this.editors.get(id);
       if (ed && ed.unity.editors(await this.d.procs()).length) {
@@ -1080,32 +1380,52 @@ export class SandboxPool {
         ed.watch?.expectExit();
         await ed.unity.stop({ force: false }).catch((e) => problems.push(`Unity: ${(e as Error).message}`));
       }
+      this.changed(r, { statusDetail: 'looking for unsaved work' });
+      inPlace();
+      const look = await this.savedBeforeDelete(r, from, deleteBranch, o);
+      checked = look.checked;
+      last = fs.existsSync(path.join(r.path, '.git')) ? await lastCommits(r.path, (cwd, args) => this.d.git(['-C', cwd, ...args], { timeoutMs: 60_000 })) : 'no git folder in it';
       // A slot repo's branches exist only in its own .git (w5614): they go into the clone first, or nothing is deleted.
       const slot = isSlotRepo(r.path);
       if (slot) {
         this.changed(r, { statusDetail: 'keeping its branches in the main clone' });
         const lost = await withBaseRepoLock(() => keepSlotBranches(this.d.git, r.id, r.path, r.branch));
-        if (lost) throw new KeepFailed(lost);
+        if (lost && !o.lose) throw new KeepFailed(lost);
+        if (lost) checked += `; ${lost}`;
       }
+      if (look.ignored.length) {
+        inPlace();
+        const to = await this.moveAside(r, look.ignored);
+        checked += `; ${look.ignored.length} file(s) or folder(s) git ignores (${someFiles(look.ignored)}) moved to ${to}`;
+      }
+      this.changed(r, { removal: { from, cleared: true } });
       this.changed(r, { statusDetail: 'removing Library' });
       const lib = path.join(r.path, 'Library');
       if (fs.existsSync(lib)) {
+        inPlace();
         const res = await this.d.removeTree(lib);
         if (fs.existsSync(lib)) problems.push(`Library removal failed (${res.code}): ${tail(res.stderr || res.stdout)}`);
       }
       if (!slot) {
         this.changed(r, { statusDetail: 'removing worktree' });
         await withBaseRepoLock(async () => {
+          inPlace();
           const res = await this.d.git(['worktree', 'remove', '--force', '--force', r.path], { timeoutMs: 30 * 60_000 });
           if (res.code !== 0 && fs.existsSync(r.path)) problems.push(`git worktree remove failed (${res.code}): ${tail(res.stderr)}`);
         });
       }
       if (fs.existsSync(r.path)) {
+        inPlace();
         const res = await this.d.removeTree(r.path);
         if (fs.existsSync(r.path)) problems.push(`folder removal failed (${res.code}): ${tail(res.stderr || res.stdout)}`);
       }
       await withBaseRepoLock(() => this.d.git(['worktree', 'prune']));
     } catch (e) {
+      if (e instanceof UnsavedWork) {
+        const detail = `delete refused: ${e.message}; nothing was deleted`;
+        this.changed(r, { status: from === 'creating' ? 'error' : from, statusDetail: detail, removal: undefined });
+        throw new Error(detail);
+      }
       if (e instanceof KeepFailed) {
         const detail = `delete refused: ${e.message}; nothing was deleted`;
         this.changed(r, { status: 'error', statusDetail: detail });
@@ -1130,7 +1450,8 @@ export class SandboxPool {
     this.git.delete(id);
     this.endBoot(id);
     this.changed();
-    return `Deleted sandbox ${id} (${r.path})${note}.${problems.length ? ` Warnings: ${problems.join('; ')}` : ''}`;
+    o.report?.({ checked, last });
+    return `Deleted sandbox ${id} (${r.path})${note}. Checked first: ${checked}.${problems.length ? ` Warnings: ${problems.join('; ')}` : ''}`;
   }
 
   /**
@@ -1146,6 +1467,10 @@ export class SandboxPool {
     if (this.recs.size >= s.maxSandboxes) throw new Error(`already ${this.recs.size} sandboxes on this machine (max_sandboxes ${s.maxSandboxes})`);
     if (!deletable(req.path, id, s.root, this.o.repoPath)) throw new Error(`${req.path} is not a folder named ${id} directly in the sandbox root ${s.root}`);
     if (!fs.existsSync(req.path)) throw new Error(`${req.path} does not exist`);
+    // w11566: a link of that name would have the pool empty and delete the folder it leads to; its log is read out to the portal.
+    const led = linkedProblem(req.path, s.root);
+    if (led) throw new Error(led);
+    if (req.logPath && placeProblem(req.logPath, req.path)) throw new Error(`the log ${req.logPath} is not in sandbox ${id}'s own folder`);
     const common = await this.d.git(['-C', req.path, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
     if (common.code !== 0) throw new Error(`${req.path} is not a git worktree: ${tail(common.stderr || common.stdout)}`);
     // A slot repo (w5614) is its own repo: it must borrow this machine's clone's objects instead.
@@ -1209,6 +1534,8 @@ export class SandboxPool {
     if (!deletable(newPath, toId, s.root, this.o.repoPath)) {
       throw new Error(`refusing to rename into ${newPath}: not a direct child of ${s.root}`);
     }
+    const linked = linkedProblem(r.path, s.root) ?? linkedProblem(newPath, s.root);
+    if (linked) throw new Error(`refusing to rename ${fromId}: ${linked}`);
     if (!fs.existsSync(r.path)) throw new Error(`${r.path} does not exist`);
     if (fs.existsSync(newPath)) throw new Error(`${newPath} already exists on disk`);
     const ed = this.editors.get(fromId);
@@ -1295,9 +1622,9 @@ export class SandboxPool {
       let res: TrimResult;
       try {
         res = await Promise.race([
-          (async () => {
+          this.alone(id, async () => {
             // A warm sandbox keeps its caches (w1668); its LFS dedup and build-output sweep still run.
-            let t: TrimResult = this.o.warm?.includes(id) ? { files: 0, removedBytes: 0, keptBytes: 0 } : await (this.o.trimmer ?? trimLibraryCaches)(r.path, policy, { signal: ac.signal });
+            let t: TrimResult = this.o.warm?.includes(id) || this.o.keptFor?.(id) ? { files: 0, removedBytes: 0, keptBytes: 0 } : await (this.o.trimmer ?? trimLibraryCaches)(r.path, policy, { signal: ac.signal });
             if (t.skipped || t.stopped || ac.signal.aborted) return t;
             // The LFS files a branch switch or merge smudged into full copies since, shared again (w1576); a clean worktree only.
             if (!projectOpen(r.path)) t = { ...t, lfs: await lfsDedup(this.d.git, r.path, ac.signal) };
@@ -1308,7 +1635,7 @@ export class SandboxPool {
               return undefined;
             });
             return swept ? { ...t, swept } : t;
-          })(),
+          }),
           timedOut,
         ]);
       } catch (e) {
@@ -1393,7 +1720,7 @@ export class SandboxPool {
         this.convertSkip.delete(r.id);
         continue;
       }
-      const why = this.convertBlocker(r) ?? ((this.o.liveAgents?.(r.id) ?? 0) > 0 ? 'an agent is live there' : this.o.activity(r.id).busy ? 'an agent is mid-turn there' : undefined);
+      const why = this.convertBlocker(r) ?? this.o.keptFor?.(r.id) ?? ((this.o.liveAgents?.(r.id) ?? 0) > 0 ? 'an agent is live there' : this.o.activity(r.id).busy ? 'an agent is mid-turn there' : undefined);
       if (why) {
         // Why a worktree is passed by (w5614: BEAST's slot3 never converted and its log never said why).
         if (this.convertSkip.get(r.id) !== why) this.o.log?.(`sandbox ${r.id}: not becoming a slot repo yet: ${why}; it converts when it is free, or when a worker is placed there`);
@@ -1401,7 +1728,7 @@ export class SandboxPool {
         continue;
       }
       this.convertSkip.delete(r.id);
-      await this.convert(r);
+      await this.alone(r.id, () => this.convert(r)).catch((e: Error) => this.o.log?.(`sandbox ${r.id}: not becoming a slot repo yet: ${e.message}`));
       return;
     }
   }
@@ -1517,14 +1844,16 @@ export class SandboxPool {
       if ((this.o.liveAgents?.(r.id) ?? 0) > 0) continue;
       // The urgent release lane builds there (w1668, `warm`): its Library keeps the shaders every target compiled, which
       // the seed's does not (1.0.0.3: a Library that never built Mac and Linux cost about an hour more), however long it lies idle.
-      if (this.o.warm?.includes(r.id)) continue;
+      if (this.o.warm?.includes(r.id) || this.o.keptFor?.(r.id)) continue;
       const a = this.o.activity(r.id);
       if (a.busy || now - a.lastActivityMs < days * 86_400_000) continue;
       const stale = await staleUnityLibraries([r.path], days, now, 0);
       if (!stale.length) continue;
       if (this.seedTrimming) return; // w8391: the daemon began trimming the seed during the look above
       this.reseeding = true;
-      void this.reseed(r, s.librarySeed, s.librarySeedCopy, stale[0].days).finally(() => (this.reseeding = false));
+      const { librarySeed, librarySeedCopy } = s;
+      const reseeded = this.alone(r.id, () => this.reseed(r, librarySeed, librarySeedCopy, stale[0]!.days)).catch((e: Error) => this.o.log?.(`its Library was not cloned from the seed again: ${e.message}`));
+      void reseeded.finally(() => (this.reseeding = false));
       return;
     }
   }
@@ -1627,7 +1956,14 @@ export class SandboxPool {
     const current = this.editorFor(r);
     if (current.unity.editors(await this.d.procs()).length) return [...out, `Already running (${await current.unity.status()}).`].join(' ');
     if (this.queuedBoots.has(id)) return [...out, `Already queued in the bench queue (w1615): ${this.unityState.get(id)?.detail ?? 'waiting'}.`].join(' ');
-    if (!hadEditor) await this.takeSlot(id);
+    if (r.memWait) return [...out, `Already queued (w10901): it waits for memory on this machine since ${r.memWait.since.slice(11, 16)} UTC and starts by itself.`].join(' ');
+    if (!hadEditor) {
+      const wait = await this.takeSlot(id);
+      if (wait) {
+        this.queueForMemory(r, wait, this.d.now());
+        return [...out, `Queued (w10901): this machine's memory does not hold an editor beside what runs here now (${wait}). The editor starts by itself once it fits, in the usual order (priority, then oldest); \`unity status\` shows its place, \`unity stop\` cancels it. Do what needs no editor meanwhile, then wake_me in 10 minutes and look.`].join(' ');
+      }
+    }
     try {
       return await this.startWithSlot(r, out);
     } finally {
@@ -1664,26 +2000,83 @@ export class SandboxPool {
   }
 
   /** w4775: checkSlot under slotLock, the slot then held (editorUp) until the start marks 'starting' or ends. */
-  private async takeSlot(id: string): Promise<void> {
+  private async takeSlot(id: string): Promise<string | undefined> {
     const run = this.slotLock.then(async () => {
-      await this.checkSlot(id);
-      this.slotTaken.add(id);
+      const wait = await this.checkSlot(id);
+      if (!wait) this.slotTaken.add(id);
+      return wait;
     });
-    this.slotLock = run.catch(() => undefined);
-    await run;
+    this.slotLock = run.then(() => undefined, () => undefined);
+    return run;
   }
 
-  /** Whether the machine's Unity slots let this sandbox's editor start now; throws why not. */
-  private async checkSlot(id: string) {
+  /** w10901: a start that waits for memory: no slot, no 'starting'; the slots' queue starts it (editorTurn). */
+  private queueForMemory(r: Rec, why: string, since: number) {
+    this.unityState.set(r.id, { state: 'stopped', detail: `queued for memory: ${why}`, ...(r.logPath ? { logPath: r.logPath } : {}) });
+    this.changed(r, { memWait: { since: new Date(since).toISOString() } });
+    this.o.log?.(`sandbox ${r.id}: editor start queued for memory (w10901): ${why}`);
+  }
+
+  /** Since when a sandbox's editor start waits for memory (w10901), or undefined. */
+  memWaitSince(id: string): number | undefined {
+    const w = this.recs.get(id)?.memWait;
+    return w ? Date.parse(w.since) : undefined;
+  }
+
+  /** Whether its start is queued in the bench queue: it has a slot and no Unity yet. */
+  bootQueued(id: string): boolean {
+    return this.queuedBoots.has(id);
+  }
+
+  /**
+   * w10901: the memory holds this sandbox's editor now (UnitySlots.onEditorTurn): the slot is taken before anything is
+   * awaited, then the gates are checked again. A gate that closes for a while (a person's game, low disk) keeps its place.
+   */
+  editorTurn(id: string): void {
+    const r = this.recs.get(id);
+    const w = r?.memWait;
+    if (!r || !w || this.editorUp(id)) return;
+    this.slotTaken.add(id);
+    void (async () => {
+      try {
+        const gate = r.status !== 'ready' ? `the sandbox is ${r.status}` : (this.o.startGate?.() ?? (this.disk.level !== 'ok' ? `disk space is ${this.disk.level}` : undefined));
+        if (gate) {
+          const detail = `queued for memory: it fits now, but ${gate}`;
+          if (this.unityState.get(id)?.detail !== detail) {
+            this.unityState.set(id, { ...(this.unityState.get(id) ?? {}), state: 'stopped', detail });
+            this.o.log?.(`sandbox ${id}: ${detail}`);
+          }
+          return;
+        }
+        const running = this.editorFor(r).unity.editors(await this.d.procs()).length > 0;
+        if (r.memWait !== w) return; // stopped, restarted or released meanwhile
+        this.changed(r, { memWait: undefined });
+        if (running) return;
+        const said = await this.startWithSlot(r, []);
+        this.o.onEvent({ text: `sandbox ${id}: its editor start, queued for memory since ${w.since.slice(11, 16)} UTC, has its turn (w10901). ${said}`, sandbox: id, unity: true });
+      } catch (e) {
+        this.unityState.set(id, { state: 'stopped', detail: `queued start not made: ${(e as Error).message}` });
+        this.o.onEvent({ text: `sandbox ${id}: its editor start, queued for memory, was not made at its turn: ${(e as Error).message}. Start it again.`, sandbox: id, unity: true });
+      } finally {
+        this.slotTaken.delete(id);
+        this.changed();
+      }
+    })();
+  }
+
+  /** Whether the machine's Unity slots let this sandbox's editor start now; throws why not, and answers why it waits for memory. */
+  private async checkSlot(id: string): Promise<string | undefined> {
     const s = this.need();
     if (this.o.editorSlot) {
-      const why = await this.o.editorSlot(id);
+      const why = await this.o.editorSlot(id, () => this.slotTaken.add(id));
+      if (typeof why === 'object') return why.wait;
       if (why) throw new Error(why);
     } else {
       // A start queued in the bench queue holds its slot while it waits (w1962), as the daemon's count does.
       const up = [...this.recs.keys()].filter((x) => x !== id && this.editorUp(x));
       if (up.length >= s.maxUnity) throw new Error(`already ${up.length} sandbox editors running or starting on this machine (${up.join(', ')}; max_unity ${s.maxUnity}); stop one first`);
     }
+    return undefined;
   }
 
   /** Let go of a sandbox's queued start or boot ticket; true when a start was queued. */
@@ -1693,12 +2086,16 @@ export class SandboxPool {
     q?.release();
     this.bootTickets.get(id)?.ticket.release();
     this.bootTickets.delete(id);
-    return !!q;
+    const r = this.recs.get(id);
+    const waited = !!r?.memWait;
+    if (waited) this.changed(r!, { memWait: undefined });
+    return !!q || waited;
   }
 
   /** A start queued in the bench queue (w1615): made at its turn, after the gates are checked again (none is waited for). */
   private queueBoot(r: Rec, t: BenchTicket, line: string) {
     const id = r.id;
+    const since = this.d.now();
     this.queuedBoots.set(id, t);
     this.unityState.set(id, { state: 'starting', detail: `queued in the bench queue: ${line}`, startedAt: this.d.now() });
     this.changed();
@@ -1726,6 +2123,14 @@ export class SandboxPool {
         // queued start is 'starting', which the machine's count (the places' editorUp) counts as an editor. Checking again
         // counted it twice ("needs 1, 0 free (3 of 3 in use) ... 3 granted not started yet"), so every turn it reached on a
         // full LothDesktop was refused, its ticket let go, and the start asked again at the back of the queue: hours.
+        // w10901: but the memory is: a CI job or a build may have come while it waited. Short: it waits on for memory.
+        const short = await this.o.editorMemory?.(id);
+        if (this.recs.get(id) !== rec || this.unityState.get(id)?.state !== 'starting') return void this.endBoot(id); // stopped or released meanwhile
+        if (short) {
+          this.endBoot(id);
+          this.queueForMemory(rec, short, since);
+          return;
+        }
         const said = await this.launch(rec);
         this.o.onEvent({ text: `sandbox ${id}: its queued editor start ran at its turn in the bench queue. ${said.join(' ')}`, sandbox: id, unity: true });
       } catch (e) {
@@ -1803,7 +2208,7 @@ export class SandboxPool {
     // A hang is cut at convertAtPlacementMs and anything thrown is caught: a placement never fails on the conversion.
     // After a failed one, placements there skip it for CONVERT_BACKOFF_MS, so a worker is not held up at every placement.
     const failedAt = this.convertFailedAt.get(r.id);
-    if (this.settings?.slotRepos === 'all' && isWorktree(r.path) && !this.converting && !this.convertBlocker(r) && !(failedAt !== undefined && Date.now() - failedAt < CONVERT_BACKOFF_MS)) await this.convert(r, this.convertAtPlacementMs).catch(() => false);
+    if (this.settings?.slotRepos === 'all' && isWorktree(r.path) && !this.converting && !this.convertBlocker(r) && !(failedAt !== undefined && Date.now() - failedAt < CONVERT_BACKOFF_MS)) await this.alone(r.id, () => this.convert(r, this.convertAtPlacementMs)).catch(() => false);
     const slot = isSlotRepo(r.path);
     const took = slot ? await withBaseRepoLock(() => takeStoreBranch(this.d.git, r.path, branch)) : undefined;
     const res = await switchBranch({
@@ -1907,7 +2312,13 @@ export class SandboxPool {
    * minutes, the disk guard and the idle-editor stop. Never throws; overlapping calls are dropped.
    */
   async tick(): Promise<void> {
-    if (this.ticking) return;
+    if (this.ticking || this.yielded !== undefined) return;
+    if (this.unread !== undefined) {
+      this.load();
+      if (this.unread !== undefined) return;
+      this.o.onChange();
+    }
+    if (this.unsaved) this.save();
     this.ticking = true;
     // w7744 (w7748's review): first and on its own, so a step below that throws never skips or starves the store's fetch.
     try {
@@ -1935,7 +2346,7 @@ export class SandboxPool {
    */
   private fetchStore() {
     const every = this.o.storeFetchMs ?? 0;
-    if (!(every > 0) || !this.settings || !fs.existsSync(this.o.repoPath)) return;
+    if (!(every > 0) || !this.settings || this.storeFetcher?.due() === false || !fs.existsSync(this.o.repoPath)) return;
     this.storeFetcher ??= new StoreFetcher({
       git: (args, opts) => this.d.git(args, opts),
       net: () => this.storeNet(),
@@ -2007,7 +2418,8 @@ export class SandboxPool {
           }
         }
       }
-      if (!pid && this.queuedBoots.has(r.id)) continue; // its state says where it is in the queue
+      if (!pid && (this.queuedBoots.has(r.id) || (r.memWait && prev.detail))) continue; // its state says where it is in the queue
+      if (pid && r.memWait) this.changed(r, { memWait: undefined }); // started another way
       // w1746: an editor closed idle that runs again (started by hand, or adopted) is no longer closed.
       if (pid && r.idleClosed && !this.idleClosedPids.get(r.id)?.includes(pid)) this.clearIdleClosed(r);
       // w1829: likewise an editor a timed run's turn closed (a later turn closes it again if it is still on).
@@ -2020,9 +2432,12 @@ export class SandboxPool {
         dirty = true;
       }
       // A new editor process (started here, restarted by its watch, or already running when adopted).
-      if (pid && pid !== prev.pid && s?.belowNormal) this.d.lowerPriority?.(pid);
+      if (pid && pid !== prev.pid) {
+        if (s?.belowNormal) this.d.lowerPriority?.(pid);
+        else await this.d.restorePriority?.(pid).catch((e: Error) => this.o.log?.(`sandbox ${r.id}: could not read its editor's priority: ${e.message}`));
+      }
       // The watch restarts a hung or crashed editor (within its budget) and reports through onEvent.
-      const verdict = await ed.watch?.tick();
+      const verdict = this.o.keptFor?.(r.id) ? undefined : await ed.watch?.tick();
       if (verdict === 'gave-up') {
         this.unityState.set(r.id, { ...(this.unityState.get(r.id) ?? { state: 'stopped' }), state: pid ? 'running' : 'crashed', detail: 'automatic restarts stopped; see the log' });
         dirty = true;
@@ -2052,7 +2467,10 @@ export class SandboxPool {
     const free = await this.d.freeBytes(fs.existsSync(s.root) ? s.root : path.dirname(s.root));
     const was = this.disk.level;
     const level = diskLevel(free === undefined ? undefined : free / GB, was, { warnFreeGB: s.diskWarnGB, criticalFreeGB: s.diskCriticalGB, hysteresisGB: 5 });
-    const changed = level !== was || (free !== undefined && Math.abs((this.disk.freeBytes ?? 0) - free) > GB);
+    // w10898: against the figure last told, not the last look's: a build that wrote under 1 GB between two looks was never told,
+    // so the portal kept m3's 39 GB while its builds filled the drive, and offered it for more.
+    const changed = level !== was || (free !== undefined && Math.abs((this.diskTold ?? 0) - free) > GB);
+    if (changed) this.diskTold = free;
     this.disk = { level, freeBytes: free };
     const gb = `${((free ?? 0) / GB).toFixed(0)} GB free on ${s.root}`;
     if (level !== was) {

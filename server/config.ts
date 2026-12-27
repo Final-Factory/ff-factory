@@ -1,4 +1,5 @@
 import type { MoveRescueConfig } from './moveRescue.ts';
+import type { LightFolderCapConfig } from './lightCap.ts';
 import type { CheckoutPinConfig } from './checkoutPin.ts';
 import type { PortalSshConfig } from './machineSsh.ts';
 import type { AttachmentConfig } from './attachments.ts';
@@ -114,7 +115,13 @@ export interface IntakeConfig {
     /** The game repo as board answers name it to FFBox ("Final-Factory/FinalFactory"); default: from repo.url. */
     repo?: string;
     dailyCap?: number;
-    autoApprove?: { enabled?: boolean; maxPerDay?: number };
+    /**
+     * `kinds`: which player reports may start without a person (lothsahn, 2026-12-26, w11586), of "crash", "hang" and
+     * "desync"; default all three, [] none. It holds for `desync` and `crash` below and the bug threads' coverage check
+     * too; every other report, and one whose kind cannot be told, waits for a reviewer. `enabled` (default false) and
+     * `maxPerDay` (3) are for those that no policy below covers.
+     */
+    autoApprove?: { enabled?: boolean; maxPerDay?: number; kinds?: ('crash' | 'hang' | 'desync')[] };
     /**
      * FFBox desync PRs (Lothsahn, 2026-10-04; docs/intake.md, "FFBox desync PRs"): a desync diagnosis or its ffbox/* PR
      * is approved at once into a review-and-merge request whose worker follows the desync PR policy, at most maxPerDay a
@@ -127,11 +134,18 @@ export interface IntakeConfig {
      * maxPerDay a day; past that it waits for a reviewer. Default on, 10 a day, inside dailyCap and workLimits.intake.
      */
     crash?: { enabled?: boolean; maxPerDay?: number };
+    /**
+     * Player reports FFBox hands over undiagnosed (lothsahn, 2026-12-22, w10217; docs/intake.md, "Reports handed over by
+     * FFBox"): every one is approved at once and urgent; a repeat joins its open request. At most maxPerDay new requests
+     * a day for each game on its own: FFBox keeps and lists what the cap holds back and offers it again. Default on, 10.
+     */
+    reports?: { enabled?: boolean; maxPerDay?: number };
   };
   /**
    * The bug threads' owners (w1783, docs/intake.md "Every bug thread has an owner"), on by default and read-only on Discord:
-   * an owner's reply that a model judges acknowledges the bug files their own approved request, and a coverage check files
-   * every thread of the last `windowDays` that nothing owns, for a reviewer. `channels`: aliases from the ffbox config
+   * an owner's reply that a model judges acknowledges the bug files their own approved request, and a coverage check lists
+   * every thread of the last `windowDays` that nothing owns and files those that report a crash, a hang or a desync, approved
+   * under `ffbox.crash` and `ffbox.desync`'s daily counts (`coverage.file: false` files none); the rest are left for lothsahn (w11574). `channels`: aliases from the ffbox config
    * (default bug_reports and dev_bug_reports). `owners`: { "<discord id>": "<login>" }, added to intake.discord.trusted's
    * ben and lothsahn and the ffbox config's operators. `judgeModel` default "haiku".
    */
@@ -374,6 +388,13 @@ export interface Config {
    */
   movedAwayWorkers?: 'off' | 'warn' | 'on';
   /**
+   * w11569 (server/cardReview.ts, docs/orchestrators.md "Every card is reviewed first"): whether this project's own
+   * orchestrator reviews each question card before its person sees it. "on" holds the card until the review; "log" shows it
+   * as before and records what the review would have done; "off" reviews nothing (the recovery switch). Unset is the code
+   * default (shared/cardReview.ts CARD_REVIEW_DEFAULT), so a new project has it too. Read live.
+   */
+  cardReview?: 'off' | 'log' | 'on';
+  /**
    * w6998 (server/moveRescue.ts): the move rescue of a worker whose request moves off its computer, by that computer:
    * { default?, machines?: { <id>: mode } } of "off" (the recovery switch), "warn" (its daemon reads the worker's checkouts
    * and temp folder, and the new worker's handover says what is there) or "on" (it also pushes what is not on origin to
@@ -406,12 +427,62 @@ export interface Config {
    */
   lightSweepLeft?: 'off' | 'warn' | 'on';
   /**
-   * w5985 (server/agentCensus.ts, placementCountOf): "on" makes placement count a machine's agents as capFull does (turns
-   * sent and not yet reported included, standing agents too) and take the larger of that and its daemon's census while
-   * the census is under 45 s old; "off" (unset) counts reported mid-turn sandbox sessions, as before (the recovery switch).
-   * It never stops or ends an agent. Read live.
+   * w10750 (server/ciQueue.ts, server/ciQueueWatch.ts): conflict-aware CI queue handling for held-back PRs:
+   * "on" (unset) enables both early conflict detection while waiting and file-overlap concurrency avoidance at admission;
+   * "early" enables early conflict detection only; "off" disables both (the recovery switch). Read live.
    */
-  placementAgentCount?: 'off' | 'on';
+  ciQueueConflicts?: 'off' | 'early' | 'on';
+  /**
+   * w10758 (server/ciQueue.ts, server/ciQueueWatch.ts, server/blockerWatch.ts): anti-death-spiral backlog scaling:
+   * "on" (unset) skips polling held-back PRs in BlockerWatch (O(1) API), merges active PRs immediately on green,
+   * prioritizes queued rechecks over fresh normal PRs, and backfills admission conflicts;
+   * "poll-only" skips held-back polling only; "off" disables all w10758 behaviour at once. Read live.
+   */
+  ciQueueScale?: 'off' | 'poll-only' | 'on';
+  /**
+   * w10758 (server/ciQueue.ts, server/ciQueueWatch.ts): "on" (unset) puts a held-back pull request that passed its gate
+   * before, with only the trunk merged in since, ahead of first gates of its priority, and gives those held back one place
+   * once frantic runs and rechecks together have had them all for 30 to 45 min; "off" puts back the order before it. Read live.
+   */
+  ciOnceGreenFirst?: 'off' | 'on';
+  /**
+   * w10758 (server/ciMetricsDaily.ts): alert lothsahn's FF Factory chat when gates per merged PR rises while the FFU
+   * PR backlog grows ("on" unset = enabled; "off" = disabled at once). Read live.
+   */
+  ciDeathSpiralAlert?: 'off' | 'on';
+  /**
+   * w10758 (server/ciQueueWatch.ts): limit early conflict checks to the front N held-back PRs ("off" unset = uncapped,
+   * preserving w10750's full sweep; "on" = front 5 PRs; integer 1..50 = that front window size). Read live.
+   */
+  ciEarlyConflictFront?: 'off' | 'on' | number;
+  /**
+   * w10758 (server/freshBeforeMerge.ts, server/blockerWatch.ts): cap on automatic pre-merge freshness rechecks per
+   * (request, PR) (integer 0..5; unset = 2; 0 disables automatic freshness rechecks at once). Read live.
+   */
+  ciFreshRecheckMax?: number;
+  /**
+   * w11479 (server/clashCheck.ts, machine/clashGate.ts): before an ffu merge, a type changed on one side and used in the
+   * other side's new code costs one more gate run (unset = "on"; "off" turns it off at once on both routes). Read live.
+   */
+  ciClashCheck?: 'off' | 'on';
+  /**
+   * w10659 (server/lightCap.ts, PlaceAgain.lightRetire): the limit on light agent folders per computer. Unset is on
+   * everywhere, each computer's limit its agent limit (agentCap). `machines` gives a computer its own
+   * mode or its own limit; "warn" journals what would be retired, "off" is the way back. Read live.
+   */
+  lightFolderCap?: LightFolderCapConfig;
+  /**
+   * w10896 (server/folderSaves.ts): "on" (unset) files a request to save or drop what a finished worker's light folder holds
+   * unsaved. "warn" keeps such folders and only reports what it would file; "off" is the way back: no request, and files outside
+   * a repository do not keep a folder. Read live.
+   */
+  folderSaves?: 'off' | 'warn' | 'on';
+  /**
+   * w11377 (server/looseAttachments.ts): "warn" (unset) logs when a finished worker's light folder holds loose files whose
+   * bytes are already in the portal's AttachmentStore without deleting; "on" treats them as saved (daemon re-hashes before
+   * rename, portal touches the matched attachment records); "off" disables it at once (the way back). Read live.
+   */
+  looseAttachments?: 'off' | 'warn' | 'on';
   /**
    * w6050 (server/tmpWriteFence.ts): a worker's shell write into /tmp, /var/tmp, /private/tmp, /var/folders or a Windows
    * system temp folder outside its own folders. "on" (unset) refuses it in the PreToolUse guard; "warn" only notes it after
@@ -433,6 +504,12 @@ export interface Config {
    * process starts, so a change reaches each worker at its next turn.
    */
   junctionRmFence?: 'warn' | 'on';
+  /**
+   * w11622 (docs/ops-worker.md "Read-only diagnosis jobs"): "on" (unset) holds a `diagnose: true` job of the ops worker to
+   * reading: its commands to machines are checked and run where deletes and writes fail. "off" leaves only its instructions.
+   * Read before each of its commands, so a change applies at the next one.
+   */
+  opsReadOnlyGuard?: 'on' | 'off';
   /**
    * The address machines (docs/machines.md) reach this portal at, e.g. the Tailscale Funnel URL
    * "https://<host>.<tailnet>.ts.net". Optional: add_machine can be given it instead.
@@ -519,7 +596,13 @@ export interface Config {
    * portal VM (systemd). drainMinutes (30, at most 60): how long the deploy's drain waits for busy turns. repo (owner/name)
    * and branch (main): default this checkout's origin and main.
    */
-  autoDeploy?: { enabled?: boolean; quietMinutes?: number; maxWaitMinutes?: number; drainMinutes?: number; repo?: string; branch?: string };
+  autoDeploy?: { enabled?: boolean; quietMinutes?: number; urgentQuietMinutes?: number; maxWaitMinutes?: number; drainMinutes?: number; repo?: string; branch?: string };
+  /**
+   * Automatic `@anthropic-ai/claude-agent-sdk` updater (w10137, server/claudeSdkUpdater.ts): checks npm periodically
+   * (default every 6 hours), smoke-tests candidates in an isolated staging directory before touching `main`, skips
+   * known-bad versions, and files an update request when a newer version passes smoke. On unless `enabled` is false.
+   */
+  claudeSdkAutoUpdate?: { enabled?: boolean; checkHours?: number };
   /**
    * Repos whose history is public, and the identity agents commit to them with. The guard refuses a push
    * to one of `repos` (default: this app's own origin) when a commit in it has an author or committer
@@ -546,6 +629,13 @@ export interface Config {
      * or per machine with "*" for the rest: { "*": true, "beast": false }.
      */
     githubFromVault?: boolean | Record<string, boolean>;
+    /**
+     * Only vault GitHub tokens (w11633, docs/vault.md section 13.9; default false): what happens where a GitHub call has no
+     * usable vault token. false: the computer's own gh login answers, and the log says once per use that this rule would have
+     * refused it ("log only, w11633"). true: the call is refused with a plain message. Same shape as githubFromVault, the
+     * machine id "portal" for the portal's own calls.
+     */
+    githubVaultOnly?: boolean | Record<string, boolean>;
     /**
      * Each machine daemon's own clean-up (docs/self-recovery.md): a pass every `everyMinutes` (default 60) and
      * sooner below `softFreeGB` (default 20, w1951). A number for every machine, or per machine with "*" for the rest.
@@ -595,6 +685,11 @@ export interface Config {
      * worker root machine (server/agentTools.ts, w1476). On unless this is false.
      */
     publishAgentToolsAfterDeploy?: boolean;
+    /**
+     * Canary machine updated and Claude smoke-checked first in every rollout (w10137, default `'lothdesktop'`). If the
+     * canary fails its update or smoke check, it is rolled back automatically and the rest of the rollout halts.
+     */
+    rolloutCanary?: string;
   };
   /**
    * Which vault token THIS host's agents run on, per role (docs/accounts.md): the orchestrators on their person's pool
@@ -699,9 +794,11 @@ export interface Config {
    * The data folder's disk guard (w859, server/dataGuard.ts, docs/spend.md "Data guard"): transcripts are kept `retainDays`
    * (default 7) after the last request they served closed; from `gzipAtUsedPercent` (50) of the disk used, idle ones are
    * compressed, from `pruneAtUsedPercent` (75) those past their retention are deleted, and from `alertAtUsedPercent` (90)
-   * it says so when it cannot get below. `gzipIdleHours` (24), `everyMinutes` (60). Set in config.json.
+   * it says so when it cannot get below. `gzipIdleHours` (24), `everyMinutes` (60). `deleteChats` false: it deletes nothing (w11603);
+   * `movePauseDays` (14, 0: no pause): nor for that long after a project's move to its own portal. set_app_config sets
+   * retainDays, pruneAtUsedPercent, deleteChats and movePauseDays from the next pass on; the others in config.json.
    */
-  dataGuard?: { retainDays?: number; gzipAtUsedPercent?: number; pruneAtUsedPercent?: number; alertAtUsedPercent?: number; gzipIdleHours?: number; everyMinutes?: number };
+  dataGuard?: { retainDays?: number; gzipAtUsedPercent?: number; pruneAtUsedPercent?: number; alertAtUsedPercent?: number; gzipIdleHours?: number; everyMinutes?: number; deleteChats?: boolean; movePauseDays?: number };
   /**
    * The portal holds no sandboxes of its own (w510): this is the folder a machine daemon on the portal's own host would keep
    * its sandboxes in (add_machine local takes it as its sandbox_root; the portal's dedicated VM has none), and the default parent of
@@ -731,7 +828,8 @@ export interface Config {
     referenceRepo?: string;
     /**
      * Every how many minutes the base clone, which the orchestrators read, is fetched and moved to defaultBase
-     * (server/baseRefresh.ts, w467). Default 15; 0 turns it off (the portal VM's fff-base-refresh.timer may do it).
+     * (server/baseRefresh.ts, w467). Default 15; 0 turns it off (the portal VM's fff-base-refresh.timer may do it), except
+     * in a project's cell, which always refreshes its own clone (w11565: 0 is the default there).
      */
     refreshMinutes?: number;
   };
@@ -1087,6 +1185,9 @@ export const RETIRED_CONFIG_KEYS: readonly string[] = [
   'claudeTokenFile',
   'machines.useHostClaudeEnv',
   'machines.claudeFromVault',
+  // w11336: pair testing (ciGroupedRecheck) and its hand-merge block (ciPairMergeBlock) were removed (lothsahn: "Keep it off for good").
+  'ciGroupedRecheck',
+  'ciPairMergeBlock',
 ];
 
 /** The retired keys (RETIRED_CONFIG_KEYS) a raw config file sets. */
@@ -1395,6 +1496,16 @@ export function projectFeaturesOn(cfg: Partial<Pick<Config, 'cellMode' | 'hub' |
   return cfg.project?.community === true;
 }
 
+/**
+ * w11565: whether this process looks after the CI of the game's repositories (server/repoCi.ts: ffu and FinalFactory): the
+ * CI queue, the trunk watch and what they do (hold and cancel runs, file a trunk's fix). Exactly one portal does: Final
+ * Factory's own cell, or the one portal of an install not split yet. Two would each file a red trunk's fix.
+ */
+export function ownsGameCi(cfg: Partial<Pick<Config, 'cellMode' | 'hub' | 'project'>>): boolean {
+  if (cfg.cellMode) return cfg.cellMode.project === 'final-factory';
+  return !isPortalOnlyHub(cfg) && isFinalFactoryInstall(cfg);
+}
+
 export function loadConfig(): Config {
   const file = configPath();
   // Damaged by a crash: the newest good version (config.json.1.., or the .prev setAppConfig keeps) takes its place.
@@ -1513,11 +1624,13 @@ export function checkAccountConfig(cfg: Pick<Config, 'claudeAccounts' | 'machine
       if (v !== 'vault') throw new Error(`config claudeAccounts.${role} is "vault" (a person's own vault pool)${VAULT_PINNED_ROLES.includes(role) ? ', "vault:<entry name>" (one named vault token) or "pool:<login>" (one person\'s pool)' : ''}: every Claude process runs on a vault token (w1078)`);
     }
   }
-  const u: unknown = cfg.machines?.githubFromVault;
-  if (u === undefined || typeof u === 'boolean') return;
-  if (typeof u !== 'object' || u === null || Array.isArray(u)) throw new Error('config machines.githubFromVault is true, false or { "<machine id>" | "*": true | false }');
-  for (const [id, v] of Object.entries(u)) {
-    if (typeof v !== 'boolean') throw new Error(`config machines.githubFromVault.${id} is true or false`);
+  for (const key of ['githubFromVault', 'githubVaultOnly'] as const) {
+    const u: unknown = cfg.machines?.[key];
+    if (u === undefined || typeof u === 'boolean') continue;
+    if (typeof u !== 'object' || u === null || Array.isArray(u)) throw new Error(`config machines.${key} is true, false or { "<machine id>" | "*": true | false }`);
+    for (const [id, v] of Object.entries(u)) {
+      if (typeof v !== 'boolean') throw new Error(`config machines.${key}.${id} is true or false`);
+    }
   }
 }
 
@@ -1549,8 +1662,9 @@ export const AGENT_PROVIDERS: readonly AgentProvider[] = ['claude', 'agy'];
 export type ProviderRole = ConnectorRole | 'ops';
 export const PROVIDER_ROLES: readonly ProviderRole[] = [...CONNECTOR_ROLES, 'ops'];
 
-/** The runtime a role's sessions run on (config agentProvider); Claude unless it names agy. */
+/** The runtime a role's sessions run on (config agentProvider); Claude unless it names agy. ops always stays on Claude (w10806). */
 export function agentProviderFor(cfg: Pick<Config, 'agentProvider'>, role: ProviderRole): AgentProvider {
+  if (role === 'ops') return 'claude';
   const v = cfg.agentProvider;
   if (typeof v === 'string') return v;
   return v?.[role] ?? 'claude';
@@ -1568,6 +1682,9 @@ export function checkProviderConfig(cfg: Pick<Config, 'agentProvider'>) {
   for (const [role, v] of Object.entries(c)) {
     if (!PROVIDER_ROLES.includes(role as ProviderRole)) throw new Error(`config agentProvider.${role}: no such role (${PROVIDER_ROLES.join(', ')})`);
     one(v, `agentProvider.${role}`);
+    if (role === 'ops' && v === 'agy') {
+      throw new Error('config agentProvider.ops cannot be "agy": the orchestration worker runs only on Claude inside the fff-ops OS sandbox (fff-ops.socket has no agy runner)');
+    }
   }
 }
 
@@ -1624,9 +1741,10 @@ export function publicIdentityOf(cfg: Pick<Config, 'publicGitIdentity'>): { repo
 }
 
 /** One brief line on committing to public repos ("" when there is none to name). */
-export function publicIdentityLine(cfg: Pick<Config, 'publicGitIdentity'>): string {
+export function publicIdentityLine(cfg: Pick<Config, 'publicGitIdentity'>, identity?: { name: string; email: string }): string {
   const pub = publicIdentityOf(cfg);
   if (!pub.repos.length) return '';
-  const who = pub.name && pub.email ? `\`${pub.name} <${pub.email}>\`` : 'your GitHub noreply address (\`<id>+<login>@users.noreply.github.com\`)';
+  const id = identity?.name && identity.email ? identity : pub.name && pub.email ? { name: pub.name, email: pub.email } : undefined;
+  const who = id ? `\`${id.name} <${id.email}>\`` : 'your GitHub noreply address (`<id>+<login>@users.noreply.github.com`)';
   return `Commits you push to ${pub.repos.map((r) => `\`${r}\``).join(', ')}, or to any other public GitHub repo, are public: commit there as ${who} (your git already commits as it in every clone, fresh clones in your temp folder included). The harness refuses pushes to public repos whose commits carry any other email.\n`;
 }

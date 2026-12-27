@@ -5,7 +5,7 @@ import type { SessionInfo, TranscriptEvent, WorkErrorHandled, WorkItem, WorkPr }
 import type { Config } from './config.ts';
 import { handUpsPending, requestWaitOf } from '../shared/workState.ts';
 import { discordThreadsIn, mergedText } from './mergedIntake.ts';
-import { afterReopen, doneOf, requestDonesOf } from './work.ts';
+import { afterReopen, requestDonesOf } from './work.ts';
 import { onRequest } from '../shared/blockers.ts';
 
 export interface CleanupSettings {
@@ -209,7 +209,7 @@ const harnessOnly = (w: Partial<Pick<WorkItem, 'prs'>>) => !!w.prs?.length && w.
  * its build is live and its notes are posted; a request that asks for a check after the merge (a 2-peer run) or plans
  * several PRs is not done by one; nor is one whose worker's last report says more is coming or waits on someone.
  */
-export function afterMergeReason(w: Pick<WorkItem, 'title' | 'brief' | 'constraints' | 'question' | 'flag' | 'legs'> & Partial<Pick<WorkItem, 'prs'>>, reports: readonly string[]): string | undefined {
+export function afterMergeReason(w: Pick<WorkItem, 'title' | 'brief' | 'constraints' | 'question' | 'flag' | 'legs'> & Partial<Pick<WorkItem, 'id' | 'prs'>>, reports: readonly string[]): string | undefined {
   if (w.question) return 'it waits on a question';
   // w1863: w1789 merged two PRs while its m5 timing leg waited; the leg is work left, not a report's words.
   if (w.legs?.length) return `its leg${w.legs.length > 1 ? 's' : ''} for ${w.legs.map((l) => l.needs.join(' or ')).join(' and ')} ${w.legs.length > 1 ? 'are' : 'is'} queued and not started`;
@@ -218,7 +218,18 @@ export function afterMergeReason(w: Pick<WorkItem, 'title' | 'brief' | 'constrai
   if (isRelease(w)) return 'a release ends when the build is live and the patch notes are posted';
   if (PEER_CHECK.test(brief)) return 'its brief asks for a step after the merge (a check, an audit, a verification)';
   if (PLAN.test(brief)) return 'its brief plans more than one PR';
-  const last = reports.map((r) => r.slice(-700)).find((r) => MORE_COMING.test(r));
+  // w10222: a report that explicitly says DONE for this request (in either order, without a still-open line for it)
+  // is not saying "more is coming" even when its body mentions a follow-up or remaining items elsewhere.
+  const wid = w.id?.toLowerCase();
+  const last = reports
+    .filter((r) => {
+      const dones = doneIdsIn(r);
+      const open = stillOpenIn(r);
+      if (wid) return !(dones.includes(wid) && !open.has(wid));
+      return !(dones.length > 0 && open.size === 0);
+    })
+    .map((r) => r.slice(-700))
+    .find((r) => MORE_COMING.test(r));
   if (last) return `its worker's last report says more is coming: "${last.trim().slice(-160).replace(/\s+/g, ' ')}"`;
   return undefined;
 }
@@ -330,10 +341,11 @@ export const LIMIT_END = /^\W*(you'?ve (hit|reached) your (\w+[ -])?limit|(claud
  * /login", "OAuth token has been revoked", an account or organization disabled, a subscription revoked or ended, or the
  * API's own 401 authentication_error / 403 permission_error. Such a token fails every turn until a person acts, so it is
  * marked unusable (UsageTracker.markRefused), never a rate or usage limit (LIMIT_END, a 429): that case resets by itself.
- * Anchored at the start and short, so a report that quotes the line is not one.
+ * Anchored at the start and short, so a report that quotes the line is not one. Claude Code may put "Failed to authenticate."
+ * before the API's line (w10805); Cloudflare's 403 page behind the same words (w4058) names no refusal and is not one.
  */
 const AUTH_REFUSED_RE = new RegExp(
-  '^\\W*(api error: 40[13]\\b.*(authentication_error|permission_error|oauth|revoked|disabled)|' +
+  '^\\W*(?:failed to authenticate\\.\\s*)?(api error: 40[13]\\b.*(authentication_error|permission_error|oauth|revoked|disabled)|' +
     'your organization has disabled claude|(your |this )?organization (has been|is) (disabled|suspended)|' +
     '(your |this )?account (has been|is) (disabled|suspended|banned|deactivated)|' +
     'invalid api key|oauth token (has been revoked|has expired|is invalid|was revoked)|' +
@@ -540,17 +552,55 @@ export function heldOpenReason(w: Pick<WorkItem, 'id' | 'status' | 'blocked' | '
 
 // ---------------------------------------------------------------- DONE: wNNN (w419)
 
+function stripCodeFences(text: string): string {
+  return (text ?? '').replace(/^([ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1\2[ \t]*$/gm, '');
+}
+
+const DONE_NEGATED = /\b(?:not\s+(?:yet\s+)?done|isn'?t\s+done|aren'?t\s+done|wasn'?t\s+done|weren'?t\s+done|not\s+yet\b)/i;
+
 /**
- * The requests a worker's report says are finished: lines that are only `DONE: w342` (markdown around it allowed), one
- * request per line, several lines allowed. The id may be followed by a parenthesised title, a dash or colon, or bold text
- * (w2614: `DONE: w2555 (make it obvious …) **TL;DR:** …` is one), or by a full stop or semicolon and then prose (w4968:
- * cf9dfb2f's `DONE: w4964. ffu PR #924 merged as ad75b93d, …` was read as no DONE at all, and w4964 sat Stalled for 1.5 h).
- * A mention inside a sentence ("reply DONE: w342") or prose straight after the id ("DONE: w342 and more text") is not one.
+ * The requests a worker's report says are finished: lines that are `DONE: w342` or `w342: DONE` (w10222; markdown around
+ * it allowed), one request per line, several lines allowed. The id (or DONE in the reversed order) may be followed by a
+ * parenthesised title, a dash or colon, or bold text (w2614: `DONE: w2555 (make it obvious …) **TL;DR:** …` is one), or
+ * by a full stop or semicolon and then prose (w4968: cf9dfb2f's `DONE: w4964. ffu PR #924 merged as ad75b93d, …` was read
+ * as no DONE at all, and w4964 sat Stalled for 1.5 h). A mention inside a sentence ("reply DONE: w342"), quoted text, a
+ * fenced code block, a negated sentence ("not DONE"), or prose straight after ("DONE: w342 and more text") is not one.
  */
 export function doneIdsIn(text: string): string[] {
+  const clean = stripCodeFences(text);
   const out = new Set<string>();
-  for (const m of (text ?? '').matchAll(/^[\s*_>`-]*DONE:?\s+(w\d+)(?!\w)(?:[\s.`*_]*$|[`*_]*\s*(?:[(—–:]|-\s|\*\*|__|[.;]\s).*$)/gim)) out.add(m[1].toLowerCase());
+  for (const m of clean.matchAll(/^[\s*_>`-]*DONE:?[*_`]*\s+[*_`]*(w\d+)(?!\w)(?:[\s.`*_]*$|[`*_]*\s*(?:[(—–:]|-\s|\*\*|__|[.;]\s).*$)/gim)) {
+    if (!DONE_NEGATED.test(m[0])) out.add(m[1].toLowerCase());
+  }
+  for (const m of clean.matchAll(/^[\s*_>`-]*(w\d+)[*_`]*\s*[:—–-]\s*[*_`]*DONE(?!\w)(?:[\s.`*_]*$|[`*_]*\s*(?:[(—–:]|-\s|\*\*|__|[.;]\s).*$)/gim)) {
+    if (!DONE_NEGATED.test(m[0])) out.add(m[1].toLowerCase());
+  }
   return [...out];
+}
+
+const DONE_TRAILER = /^[\s*_>`-]*(?:Learned|Ships in|pre-1\.0|FFU)[*_`]*:/i;
+
+/**
+ * w10222: a trailing line that looks like a DONE attempt (`DONE`, `DONE: 10169`, `w10169 DONE`, `DONE: w10169 and w10170`)
+ * that `doneIdsIn` could not accept, so `doneMarkers` sends the worker a rejection reason instead of passing in silence.
+ * Ignores quoted text, fenced code blocks, negated/questioned lines ("not DONE", "DONE?"), `LEG DONE:`, and normal prose.
+ */
+export function malformedDoneLine(text: string): string | undefined {
+  const lines = stripCodeFences(text)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  while (lines.length && DONE_TRAILER.test(lines[lines.length - 1])) lines.pop();
+  const last = lines.at(-1);
+  if (!last) return undefined;
+  if (doneIdsIn(last).length || legDoneIdsIn(last).length || stillOpenIn(last).size || pausedIn(last).size) return undefined;
+  if (/^[\s*_>`-]*["'“‘]/.test(last)) return undefined;
+  if (/\b(?:not|no|never|isn'?t|aren'?t|wasn'?t|weren'?t)\b[^.\n]{0,20}\bdone\b|\bdone\b[^.\n]{0,10}\bnot\b|\bdone\s*\?/i.test(last)) return undefined;
+  const looksDone =
+    /^[\s*_>`-]*DONE(?:\s*[:—–-]\s*.*|\s+w?\d+.*)?[\s.`*_]*$/.test(last) ||
+    /^[\s*_>`-]*w\d+[*_`]*\s*(?:[:—–-]\s*)?[*_`]*done\b/i.test(last) ||
+    /^[\s*_>`-]*done:?[*_`]*\s+[*_`]*w\d+\b/i.test(last);
+  return looksDone ? last.replace(/^[\s*_>`-]+/, '').trim() : undefined;
 }
 
 /**
@@ -731,7 +781,7 @@ export function doneProblem(w: Pick<WorkItem, 'title' | 'brief' | 'constraints' 
 
 /**
  * The `Learned:` line of a DONE report (w741), its text after the colon: the file or PR where the worker wrote down
- * what the request taught it, or "nothing new". A line of its own, markdown around it allowed, or (w4968) a sentence of
+ * what the request taught it, `problem: <what got in the way, where>` (w8978), or "nothing new". A line of its own, markdown around it allowed, or (w4968) a sentence of
  * its own inside a line, after a full stop or semicolon, with a capital L: cf9dfb2f's `DONE: w4964. … pre-1.0: no.
  * Learned: nothing new; …`.
  */
@@ -742,14 +792,15 @@ export function learnedIn(text: string): string | undefined {
 
 /**
  * Why a live DONE needs its `Learned:` line first (w741; Ben, 2026-10-09: "If you learn something after struggling or
- * figure out new ways to do things better, update the harness"): none at all, or "nothing new" on a request a person
+ * figure out new ways to do things better, update the harness"): none at all, or "nothing new" or "problem:" (w8978:
+ * a task may report what got in the way instead of a harness edit, lothsahn for Ben, 2026-12-22) on a request a person
  * reopened (a reopen is a correction: its DONE names the check that would have caught the miss, or why there is none).
  * Asked only of a DONE as it is said (doneMarkers), never of one stored before this rule, so those still close.
  */
 export function learnedProblem(w: Pick<WorkItem, 'reopenedAt'>, report: string): string | undefined {
   const learned = learnedIn(report);
-  if (!learned) return 'say what it taught you: add a line `Learned: <the file or PR where you wrote it down>` or `Learned: nothing new` (the ff-agents evidence-gate skill, lessons/lessons-belong-in-the-harness-repo.md)';
-  if (w.reopenedAt && /^[*_`"]*nothing new\b/i.test(learned)) return 'a person reopened it: the `Learned:` line names the check that would have caught the miss (a file or PR), or says `no check possible: <why>`';
+  if (!learned) return 'say what it taught you: add a line `Learned: <the file or PR where you wrote it down>`, `Learned: problem: <what got in the way, where>` or `Learned: nothing new` (the ff-agents evidence-gate skill, lessons/lessons-belong-in-the-harness-repo.md)';
+  if (w.reopenedAt && /^[*_`"]*(nothing new\b|problem:)/i.test(learned)) return 'a person reopened it: the `Learned:` line names the check that would have caught the miss (a file or PR), or says `no check possible: <why>`';
   return undefined;
 }
 
@@ -822,7 +873,28 @@ export function stallCandidate(w: WorkItem): boolean {
   return true;
 }
 
-/** The finished request that probably covers an old one: a newer finished release for a release, else a strong overlap. */
+/** A request that only looks: its title, or the opening of its brief, says it investigates and fixes nothing (w10349, w9312). */
+export function investigationOnly(w: Pick<WorkItem, 'title' | 'brief'>): boolean {
+  return /\b(?:investigat(?:e|ion)|diagnos(?:e|is)|analysis|audit)[ -]only\b|\bdo(?:es)? not fix (?:the|any) (?:bugs?|faults?|findings?)\b/i.test(`${w.title}\n${w.brief.slice(0, 2000)}`);
+}
+
+/** Whether `w` came out of `y`: `y` handed it up, or `w` names `y` (its related ids, title or brief) and was filed after it. */
+export function cameOutOf(w: WorkItem, y: WorkItem): boolean {
+  if (y.handedUp?.filed.some((id) => id.toLowerCase() === w.id)) return true;
+  if (y.createdAt > w.createdAt) return false;
+  return w.keys.includes(`work:${y.id}`) || (w.relatedIds ?? []).some((id) => id.trim().toLowerCase() === y.id) || new RegExp(`\\b${y.id}\\b`, 'i').test(`${w.title}\n${w.brief}`);
+}
+
+/**
+ * The keys that can show two requests are the same work: not `work:`, which only says that one names the other (or both name
+ * a third). w10681, a fix, named w10349, the audit that found it, and was stalled as superseded by it (w11219).
+ */
+export const sameWorkKeys = (keys: readonly string[]): string[] => keys.filter((k) => !k.startsWith('work:'));
+
+/**
+ * The finished request that probably covers an old one: a newer finished release for a release, else a strong overlap
+ * (`strong`, worked out on sameWorkKeys) that `w` did not come out of and that did more than look, unless `w` only looks too.
+ */
 export function supersededBy(w: WorkItem, finished: readonly WorkItem[], strong: readonly { ref: string }[]): WorkItem | undefined {
   const newer = finished.filter((y) => y.status === 'done' && y.id !== w.id && y.updatedAt > w.createdAt);
   if (isRelease(w)) {
@@ -831,7 +903,7 @@ export function supersededBy(w: WorkItem, finished: readonly WorkItem[], strong:
   }
   for (const o of strong) {
     const y = newer.find((x) => x.id === o.ref);
-    if (y) return y;
+    if (y && !cameOutOf(w, y) && (!investigationOnly(y) || investigationOnly(w))) return y;
   }
   return undefined;
 }

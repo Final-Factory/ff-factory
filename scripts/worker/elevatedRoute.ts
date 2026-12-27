@@ -44,6 +44,7 @@ export const ELEVATED_CODE = [
   'scripts/worker/baselineRunner.ts',
   'scripts/worker/baselineRunner.ps1',
   'scripts/worker/firewall.ps1',
+  'scripts/worker/defender.ps1',
   'scripts/worker/devdrive.ps1',
   'scripts/privileged/devdrive-lib.ps1',
   'scripts/privileged/ffsb-helper.ps1',

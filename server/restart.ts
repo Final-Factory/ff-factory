@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DrainStatus, Requester, SessionInfo, SessionKind } from '../shared/types.ts';
 import { writeJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { relocateProblem } from './machineProtocol.ts';
 
 /**
@@ -609,11 +610,8 @@ export function writeUpdateWanted(dataDir: string, o: { drainMinutes: number; re
 
 /** The server's heartbeat (every 30 s): after an unclean stop it says when the server was last alive. */
 export function writeAlive(dataDir: string, now = Date.now()) {
-  try {
-    writeJsonDurable(path.join(dataDir, ALIVE_FILE), { at: new Date(now).toISOString(), pid: process.pid }, { generations: 0 });
-  } catch {
-    // next beat
-  }
+  // next beat
+  saveJsonSoon(path.join(dataDir, ALIVE_FILE), { at: new Date(now).toISOString(), pid: process.pid }, { generations: 0 });
 }
 
 export function readAlive(dataDir: string): { at: number } | undefined {

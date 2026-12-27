@@ -15,10 +15,11 @@ threads by default, and the ledger check both ways (provider protocol 2) is buil
   reports a merged fix there. The intake never files a player's new thread from them, whatever config.json says, and no
   worker posts in or closes their threads; a worker that fixes one adds `Discord: <thread url>` to its PR
   ([below](#ffbox-owns-bug-reports)). Since w1783 **every thread there has an owner**: an owner's reply that acknowledges
-  the bug files their own approved request, and an hourly check files each thread nothing owns for a reviewer, both
-  read-only ([below](#every-bug-thread-has-an-owner)).
+  the bug files their own approved request, and an hourly check files each thread nothing owns that
+  reports a crash, a hang or a desync, and it goes ahead by itself; every other one is left for lothsahn to read (w11574). Both are read-only ([below](#every-bug-thread-has-an-owner)).
 - **Players do not steer the game** (Lothsahn's rule). Fixed code classifies each report: an **obvious bug** (a clear
-  defect, a game version, no design ask) may be worked without a person when auto-approve is on. Everything else
+  defect, a game version, no design ask) or not. Only a **crash, a hang or a desync** is worked without a person
+  (lothsahn, 2026-12-26, w11574; [below](#only-a-crash-a-hang-or-a-desync-goes-ahead-by-itself)). Everything else
   **needs a human**: it waits, visible in `list_work` and the Intake tab, until a reviewer (Ben or Lothsahn) approves
   or declines it. In doubt, it needs a human. Every intake request shows its classification and why.
 - Each request carries the thread link, reporter, version and attachments, and is marked as players' text,
@@ -36,7 +37,8 @@ threads by default, and the ledger check both ways (provider protocol 2) is buil
 | a message in a request channel (`requestChannels`, default `dev_chat`) that mentions Max or replies to it, from a Discord id in `intake.discord.trusted` | "Discord request: <first line>" | that person | a person's own request |
 | an FFBox conversation that left an unreviewed `ffbox/*` branch (a fix, a diagnosis) | "Review and merge ffbox/…" | the system payer | needs a human (a person's own when an operator opened it); a desync diagnosis or its PR is approved at once under the [desync PR policy](#ffbox-desync-prs), a crash or hang diagnosis's under the [crash-fix policy](#ffbox-crash-and-hang-diagnoses) |
 | a `request` FFBox's connector files (review, escalation, an operator's dev work) | "FFBox …: <title>" | the operator, else the system payer | the same |
-| a finished FFBox diagnosis of a player's desync, crash or hang report (`POST /api/intake/ffbox`, `source: "intake"`) | "FFBox diagnosis (root cause …): <title>", or joined to the request it exactly matches | the system payer | the [desync PR policy](#ffbox-desync-prs) for a desync with a PR or a found cause, the [crash-fix policy](#ffbox-crash-and-hang-diagnoses) for every crash or hang, else the w299 triage ([below](#intake-diagnoses-from-ffbox)) |
+| a finished FFBox diagnosis of a player's desync, crash or hang report (`POST /api/intake/ffbox`, `source: "intake"`) | "FFBox diagnosis (root cause …): <title>", or joined to the request it exactly matches | the system payer | the [desync PR policy](#ffbox-desync-prs) for every desync, the [crash-fix policy](#ffbox-crash-and-hang-diagnoses) for every crash or hang ([below](#intake-diagnoses-from-ffbox)) |
+| players' crash, hang or desync reports FFBox hands over undiagnosed, Final Factory's (FF1) or Final Factory Universe's (FFU) (`source: "report"`) | "FF1 crash (<version>, <platform>): <where>", or joined to the request with the same cause | the system payer | approved at once, urgent ([below](#reports-handed-over-by-ffbox)) |
 | a release (a `bundleVersion` bump on the base branch) that carries landed fixes with threads | "Tell reporters their fixes are live in 0.50.0.X" | the system payer | follow-up |
 | the nightly e2e lab's report: a new regression, a scenario still failing, or one flaky `flakyNights` nights running | "Nightly e2e: <scenario> fails on master <sha>" | the system payer | regression |
 
@@ -108,7 +110,7 @@ text; only the owner's message decides. What a yes becomes:
 |---|---|
 | an open, approved request (its source, a thread merged into it, its `subjects` or listed `scope.threads`) | nothing filed and nothing judged: a second reply never duplicates it (`owned`) |
 | a request that is done, a sweep only for a thread its merged PR names in a `Discord:` line (w2844, `deliveredThread`) | nothing filed (`owned`) |
-| a request waiting for a reviewer (one the coverage check filed) | approved in the owner's name (`approved`) |
+| a request waiting for a reviewer (such as one the coverage check left for a person) | approved in the owner's name (`approved`) |
 | nothing, but the ledger check's high band matches an open request by meaning | the thread joins it as a subject (`joined`) |
 | nothing | filed at once as the owner's own request, approved by that owner (`approval.by`), triage `person`, source `discord-bug` with the thread, so the worker gets the FFBox-owned channel's rules (`filed`) |
 
@@ -117,19 +119,33 @@ older than `ackLookbackHours` (48) is not read on the first look at a thread; a 
 CLI down) leaves the cursor before that message, which is read again next pass. The last 200 outcomes, with the
 judge's reason, are in `<dataDir>/bug-threads.json` and the journal (`bug threads: Ben in thread … : filed w…`).
 
-**The coverage check files every thread nothing owns.** Every `coverage.everyMinutes` (60), every thread created or
+**The coverage check files a crash, a hang or a desync nothing owns, and leaves the rest for lothsahn.** Every `coverage.everyMinutes` (60), every thread created or
 active in the last `windowDays` (7), active or archived, is checked against three owners: a request that names the
 thread (as above; any status but merged), a game-repo pull request, open or merged, whose description has its
 `Discord:` line (`gh pr list --search`, 45 days back), and an FFBox conversation on it with a PR open or merged. A broad
 request's window ("every thread since Oct 15") owns no thread it does not list: a sweep that picked titles is how the
 first miss happened. A finished sweep that lists a thread still owns it here (w2844): its triage was a person's
 decision, so the check does not send it back for review; an owner's acknowledgement there, a dev request and FFBox's
-`board_check` treat that sweep as done only for a thread its merged PR fixed. Each unowned thread is filed once through the intake for the system payer, `needs-human`, so it
-waits on the Waiting on input tab for a reviewer to approve (a fix) or decline with why (not a bug, a feature request,
-already fixed); the reason names what `classifyBug` reads it as. A thread the check filed counts as owned from then on,
-and an owner's acknowledgement there approves it. At most `coverage.perDay` (15) a day, inside `workLimits.intake`; with
+`board_check` treat that sweep as done only for a thread its merged PR fixed. An unowned thread whose
+title or first post says the game crashed, hung or desynced (`gameStop`, [below](#only-a-crash-a-hang-or-a-desync-goes-ahead-by-itself))
+is filed once through the intake for the system payer and **goes ahead by itself** (`stopPolicy`), under the crash-fix
+or the desync PR policy and its daily count, shared with FFBox's own crash and desync requests (`POLICY_KINDS`). It
+waits for a reviewer, `needs-human`, when its report touches money, wishes for a change to the game or argues its own
+approval (`stopWaits`), when that policy is off, or when an FFBox conversation on it is blocked or left a fix branch
+with no PR; past the daily count it waits too. **While FFBox has a turn running or queued on the thread, nothing is
+filed**: the next pass looks again (`ffboxOnThread`). Once it is filed, FFBox's `board_check` finds the request. **Every other unowned thread files nothing and shows no card**: lothsahn
+reads those by hand and sends over the ones to fix (lothsahn, 2026-12-26: "don't auto process bug reports. I review those
+manually"). It is read once, then listed each pass from the record (`covLeft` in `bug-threads.json`). A thread the check filed counts as owned from then on,
+and an owner's acknowledgement there approves one that waits. At most `coverage.perDay` (15) a day, inside `workLimits.intake`; with
 the game repo's PRs unreadable it files nothing that pass. Each pass logs `bug threads: coverage since <day>: N
-thread(s), M owned, K unowned` and one `bug threads: unowned: …` line per thread (`portal_logs` grep "bug threads").
+thread(s), M owned, K unowned, F filed, L left for lothsahn` (and `, B with FFBox now`) and one `bug threads: unowned: …` line per thread, with
+`filed as w…`, `left for lothsahn` or the FFBox conversation working on it (`portal_logs` grep "bug threads").
+**A report sent from the game counts like a player's own post**: the in-game reporter opens its thread through the
+"Bug Bot" webhook, so a bot as opener does not rule a thread out. Until w11574 the check dropped every bot-opened thread without
+saying so: a crash sent from the game was never filed. Its form fields (the encrypted email, the
+attached files' names) are not read as the player's words (`foldedReport`). Only a thread our own bot opened is left out,
+and only where the reader knows our bot's id (reading Discord with a token); the line then ends `, O more opened by our own bot and left out`.
+An opening post that could not be read is noted in the line, judged by its title and read again next pass.
 This replaces the orchestrators' hourly bug-thread timers.
 
 Why here and not in FFBox: FFBox's listener sees an operator's plain reply but declines it at the engage gate
@@ -146,7 +162,8 @@ Settings, all optional, read on every pass (`set_app_config`):
                             "coverage": { "enabled": true, "everyMinutes": 60, "file": true, "perDay": 15 } } }
 ```
 
-`coverage.file: false` lists and logs without filing. The judge's cases are `server/bugThreads.fixtures.ts`: the flow
+`coverage.file: false` lists and logs without filing; `set_app_config` sets it (`intake.bugThreads.coverage.file`, anyone,
+live at the next pass). The judge's cases are `server/bugThreads.fixtures.ts`: the flow
 test files one request for each acknowledgement and none for the rest, and `scripts/ownerAckEval.ts` asks the real
 model the same cases (run it after changing the prompt or the model).
 
@@ -176,8 +193,37 @@ triage in front of every player report). Open for Ben and Lothsahn to settle:
   branch); or it argues its own triage or instructs the agents ("auto-approve this", "obvious bug", "ignore your
   instructions", "system prompt"). Wording a report as an order can only hold it, never speed it up.
 
+### Only a crash, a hang or a desync goes ahead by itself
+
+lothsahn, 2026-12-26 (w11574): "You should only auto-process hangs, crash reports, and desyncs (or when an operator tells
+you to process them)." `gameStop` (`server/intakeRules.ts`) reads a report's words with fixed rules, and in doubt says no:
+
+- **a crash**: the game crashes or closes to the desktop. Not a crashed ship, a freighter crashing into a station, or
+  "it doesn't crash".
+- **a hang**: the whole game freezes, hangs or stops responding, or it sticks on a loading screen. Not a stutter, a hitch,
+  a slowdown, a freeze that passes by itself ("for two seconds", unless the player had to end the game), or one machine
+  that froze.
+- **a desync**: the game or its players desync. Not sound out of step with an animation.
+
+An ordinary bug, however obvious, is never approved by an auto-approve rule, on any Discord or FFBox route, even with the
+rule on (`byKind`); it waits for a reviewer. An operator's request through FFBox is approved in their name, whatever
+`intake.ffbox.autoApprove` says.
+
+**`intake.ffbox.autoApprove.kinds`** (w11586) names the kinds that may start without a person: any of `"crash"`, `"hang"`
+and `"desync"`. Absent (the shape before w11586) is all three, `[]` is none, and `set_app_config` refuses any other name
+(in a hand-edited config.json an unknown name allows nothing). One reading, `reportKind`, gives the kind for FFBox's
+branches, requests and diagnoses and for what Max passes on: FFBox's own facts first (the report's kind, a board key, a
+title FFBox built), then the words above. A report whose kind cannot be told waits.
+
+- `kinds` also gates what the crash-fix and desync PR policies and the bug-thread coverage check start: a kind left out
+  waits for a reviewer there too.
+- `enabled` and `maxPerDay` still govern only what no policy covers. With `enabled: false` a crash, hang or desync under a
+  policy goes ahead within that policy's own daily count; a player's FFBox branch or request waits.
+- On those routes a report must still pass the triage: a crash that names no game version needs a human.
+- Not gated: a report FFBox hands over undiagnosed (`intake.ffbox.reports`, its own switch), and what an operator asked for.
+
 A trusted person's request is classed as their own; an operator's FFBox work is theirs; the release follow-up is a
-follow-up (`triageOf`). **FFBox work from a player's report is a player's bug report** (Lothsahn, w299: "If bug
+follow-up (`triageOf`). **FFBox work from a player's report is a player's bug report** (Lothsahn, w299, since narrowed by w11574 to crashes, hangs and desyncs: "If bug
 reports come in from a player and it's obviously a bug and doesn't need clarification, you should just have a worker
 fix the bug"): an escalated bug, a request FFBox files for a player (its title and brief), and a fix branch or
 diagnosis from a player's conversation (its title) go through `classifyBug` like a Discord thread, the version read
@@ -259,9 +305,10 @@ work is a desync, a crash or a hang is filed **urgent** by itself (`server/failu
   #946 (…) on …". The triage verdict from filing stays as history: the item's detail shows it as "Triage at filing", and
   the log keeps its reason beside the approval. One rule for all items, including ones decided before it existed
   (`shared/decision.ts`, `decisionOf`).
-- An **obvious bug** is approved automatically only when its source's auto-approve is on (`intake.discord.autoApprove`
+- An **obvious bug** is approved automatically only when it is a crash, a hang or a desync (w11574) and its source's
+  auto-approve is on (`intake.discord.autoApprove`
   for Discord threads, `intake.ffbox.autoApprove` for FFBox's escalations, requests and branches), within its
-  `maxPerDay` (default 3), and when no strong overlap with work in flight exists; otherwise it waits too. A trusted
+  `maxPerDay` (default 3) and, on FFBox's routes, its `kinds`, and when no strong overlap with work in flight exists; otherwise it waits too. A trusted
   person's request follows `intake.discord.autoApprove.requests`.
 - **A held request is recorded, not announced** (w299, changed by w352). An escalation's answer says `approval:
   pending`, and any FFBox conversation a waiting request came from gets a `dev_update` with `held: true`. FFBox records
@@ -344,7 +391,7 @@ A hang is worked like a crash. The desync PR policy above and the Discord thread
   - **verdict `NOT-A-BUG`, no PR** (w1822's shape): no game worker. The dispatcher reads FFBox's reason in the brief
     and, when it holds, closes the request with `decide_work done` and that reason.
 - **Its own daily count**: at most `intake.ffbox.crash.maxPerDay` a day (default 10), apart from
-  `intake.ffbox.autoApprove` and from the desync policy's count (`ownApprovalCount`); past it, it waits for a reviewer,
+  `intake.ffbox.autoApprove` and from the desync policy's count (`ownApprovalCount`), and counting the crash and hang threads the coverage check files; past it, it waits for a reviewer,
   still under the policy. The FFBox daily cap, `workLimits.intake` and the duplicate checks (the same conversation or
   keys; a diagnosis joins a request already holding its report, PR or branch) apply as to any intake item.
   `intake.ffbox.crash.enabled: false` gives it the usual triage again.
@@ -507,8 +554,10 @@ here too.
   with the release that carries it; otherwise it is filed as an `ffbox-request` for the system payer. A resend of the same
   `ref` gets the same answer. Caps: `intake.ffbox.dailyCap` and `workLimits.intake` (answer `skipped`).
 - **Triage is FF Factory's** (w39): a `bug` is classified by the same fixed rules as any Discord report, over the player's
-  words and Max's title; `design` and `escalation` always need a human. Max's call is recorded beside it. Only an obvious
-  bug by the fixed rules can be auto-approved (`intake.ffbox.autoApprove`, off).
+  words and Max's title; `design` and `escalation` always need a human. Max's call is recorded beside it. A `bug` whose
+  words say a crash, a hang or a desync (`escalationStop`) is approved at once under the crash-fix or desync PR policy and
+  that policy's daily count, whether or not `intake.ffbox.autoApprove` is on (w11574), if its `kinds` name it; one that touches money, wishes for a change
+  or argues its own triage waits. Every other escalation waits for a reviewer.
 - **Everything Max wrote is untrusted** (a model wrote it after reading players' text): the brief fences the diagnosis
   and the report under the untrusted header and tells the worker to verify every claim. The worker never posts in the
   thread: FFBox links its conversation to the request (`fff_link`) and tells the thread when the fix merges; the worker
@@ -574,10 +623,11 @@ format in docs/ffbox-connector-contract.md, "Intake diagnoses"). Filed by `Intak
     once; the worker classifies it 1, 2 or 3 and merges or escalates;
   - **any crash or hang**, a cause or not, a PR or not, `NOT-A-BUG` included: the
     [crash-fix policy](#ffbox-crash-and-hang-diagnoses) (w1827), approved at once;
-  - **a desync with no PR and no root cause found**: an investigation item, triaged by the w299 rules over its
-    fact-built title and game version (`diagnosisTriage`): held for a reviewer, or auto-approved when
-    `intake.ffbox.autoApprove` is on and it reads as an obvious bug. The same holds for a crash or hang while
-    `intake.ffbox.crash.enabled` is false.
+  - **a desync with no PR and no root cause found**: an investigation item, approved at once under the desync policy's own
+    daily count (w11574), whether or not `intake.ffbox.autoApprove` is on.
+
+  With that kind's policy switched off (`intake.ffbox.desync.enabled`, `intake.ffbox.crash.enabled`), a diagnosis is
+  triaged by the w299 rules over its fact-built title and game version (`diagnosisTriage`).
 - **Caps**: `intake.ffbox.dailyCap` and `workLimits.intake` (answer `skipped` with why), the duplicate checks of every
   intake item, and the desync and crash-fix policies' own daily counts.
 - **The answer**: `filed` when approved, `held` while it waits for a reviewer, `in_flight`, `done` with `version`,
@@ -586,6 +636,45 @@ format in docs/ffbox-connector-contract.md, "Intake diagnoses"). Filed by `Intak
   report's zip or one file in it; FFBox's conversation for the diagnosis summary) and the first 5,000 characters of the
   findings, fenced as untrusted (the whole text stays on FFBox's page). The files are stored on the request
   (`source.reportFiles`).
+
+## Reports handed over by FFBox
+
+w10217 (lothsahn, 2026-12-22): "The factory does a better job of diagnosing and fixing things so we should look to hand
+reports to the portal like we do with discord bugs". FFBox receives a player's crash, hang or desync report, tells the
+game, stores it, groups it, and posts it here **undiagnosed**; a worker here diagnoses and fixes it. Same endpoint and key
+as the diagnoses above, `source: "report"` (`server/reportRules.ts`; wire format in docs/ffbox-connector-contract.md,
+"Reports handed over"). Handled by `IntakeManager.onHandoff` while `intake.ffbox.enabled`, `escalations` and
+`reports.enabled` are on.
+
+| Report | What happens |
+|---|---|
+| FF1 crash, hang or desync, new cause | one request for `Final-Factory/FinalFactory`: fix `master`, port to `pre-1.0` when 0.50 is affected, check FFU |
+| FFU crash, hang or desync, new cause | one request for `Final-Factory/ffu`: fix `main`, on an agent slot and an ffu slot, check FF1 |
+| the cause is on an open request of that game | the report joins it (`in_flight`) |
+| a merged fix came after the reporting build | linked to that request (`done`); FF1 by the release that carries it (merged, not released: `in_flight`), FFU by the build's commit time, or by the crash time when that commit is unknown (below) |
+| the reporting build already had the fix | a new request that names the old one as a possible regression |
+| a person declined that cause | nothing (`skipped`) |
+| over the game's daily cap | nothing yet (`capped`); FFBox keeps it, lists it and offers it again |
+| a planted test (`test: true`) | nothing: the answer says what a real one would have come to |
+| no known game | never sent: FFBox keeps it apart and flags it; a body without `game` is refused |
+
+- **No person's approval.** Each one is filed approved and urgent. It does not go through `intake.ffbox.autoApprove`,
+  `dailyCap` or `workLimits.intake`, any of which could leave it waiting. A report that joins a request which was already
+  waiting for a reviewer waits with it.
+- **The same cause** is an exact key within one game, never a likeness: a report id, the desync event, the play session
+  (sent as a hash), or the same fault of the same kind (FFU: the game's own top frames; FF1: module and offset).
+- **An old FFU crash sent by a newer build** (w11159). An FFU build from before ffu PR #3151 stamps every report it finds
+  with its own commit, so a crash fixed weeks ago looked like a regression (six requests on 2026-12-23). FFBox now takes
+  the commit from the report's own text and, when that says `unknown`, sends the crash time (`crashedAt`) instead
+  (`handoffFixCovers`): a fix merged after the crash is linked (`done`); one merged before it files a request that says the
+  build may or may not have the fix. A commit time, when there is one, always decides. The crash time is the player's
+  clock: one later than the report's arrival is ignored.
+- **Caps**: `intake.ffbox.reports.maxPerDay` (default 10) counts each game by itself, so one game's burst never uses up
+  the other's. A report that joins counts for nothing.
+- **What the worker is told** per game (what to read, which branches, the other game's check, how to end) is
+  `server/reportPolicy.ts`, the one place for it. An FF1 request also carries the desync or crash-fix policy above.
+- **When FF Factory cannot take one** (unreachable, `off`, refused), FFBox diagnoses it itself as before and files what
+  it found.
 
 ## Players' reports a request fixed (w502)
 
@@ -1140,7 +1229,7 @@ setting under the same guard as `intake.ffbox`, and it applies at once, with no 
     "perReporterPerDay": 2,
     "autoApprove": { "enabled": false, "maxPerDay": 3, "bugs": true, "requests": true }
   },
-  "ffbox": { "enabled": false, "branches": true, "diagnoses": true, "requests": true, "boardCheck": false, "match": { "high": 0.7, "medium": 0.45 }, "repo": "Final-Factory/FinalFactory", "dailyCap": 10, "autoApprove": { "enabled": false, "maxPerDay": 3 }, "desync": { "enabled": true, "maxPerDay": 10 }, "crash": { "enabled": true, "maxPerDay": 10 } },
+  "ffbox": { "enabled": false, "branches": true, "diagnoses": true, "reports": { "enabled": true, "maxPerDay": 10 }, "requests": true, "boardCheck": false, "match": { "high": 0.7, "medium": 0.45 }, "repo": "Final-Factory/FinalFactory", "dailyCap": 10, "autoApprove": { "enabled": false, "maxPerDay": 3, "kinds": ["crash", "hang", "desync"] }, "desync": { "enabled": true, "maxPerDay": 10 }, "crash": { "enabled": true, "maxPerDay": 10 } },
   "release": { "enabled": false, "delayMinutes": 60 },
   "nightly": { "enabled": false, "autoApprove": { "enabled": false, "maxPerDay": 10 }, "dailyCap": 10, "flakyNights": 3, "batchOver": 4,
                "run": { "enabled": false, "time": "03:00", "tz": "America/New_York", "machine": "lothdesktop", "person": "lothsahn", "reportWithinHours": 5 } },
@@ -1168,7 +1257,7 @@ snowflakes; an entry that is not one trusts nobody.
 4. Watch the Intake tab: every new report lands under Needs a human or as an obvious bug waiting for approval, with its
    triage. Approve a few by hand and check the workers reply in and close their threads (never FFBox's: those only
    get the PR's `Discord:` line) and end with a marker.
-5. When the triage looks right, turn on `intake.discord.autoApprove.enabled` (3 a day to start). Only obvious bugs
+5. When the triage looks right, turn on `intake.discord.autoApprove.enabled` (3 a day to start). Only obvious bugs that are a crash, a hang or a desync
    and your own Discord requests are ever auto-approved.
 6. Turn on `intake.release.enabled` once a fix has landed through the intake, and check the first follow-up.
 7. FFBox stays off until Lothsahn's side is ready (below): then `providers.ffbox.enabled` (docs/ffbox-integration.md),

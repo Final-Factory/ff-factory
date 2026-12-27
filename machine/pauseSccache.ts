@@ -47,6 +47,8 @@ export interface PauseSccacheDeps {
   /** Processes whose program is one of the sccache copies FF Factory places. */
   procs(): Promise<{ pid: number; cmd: string }[]>;
   kill(pid: number): Promise<boolean>;
+  /** w11563: ffu slot `slot`, or any slot, is held by a worker this portal does not know: that worker's servers are left running. */
+  theirs?(slot?: string): boolean;
   sameRoot(a: string, b: string): boolean;
   wait(ms: number): Promise<void>;
   log(line: string): void;
@@ -82,6 +84,10 @@ export class PauseSccache {
     try {
       for (const s of await this.d.servers()) {
         if (!(await this.d.listening(s.at))) continue;
+        if (!s.runnerRoot && this.d.theirs?.(s.what)) {
+          once(`sccache of ${s.what} (${addrText(s.at)}) left running: a worker this computer's portal does not know holds the slot (w11563)`);
+          continue;
+        }
         if (s.runnerRoot && (await busy(s.runnerRoot))) {
           once(`sccache of ${s.what} (${addrText(s.at)}) left to its running CI job, whose own stop step ends it (stopped here once the job is over)`);
           continue;
@@ -97,7 +103,7 @@ export class PauseSccache {
       }
       // Stragglers on addresses the daemon does not know: only while no CI job runs here, asked now, after the stops above, and
       // again before each kill, so no job's server is cut (a runner's server runs the daemon's own copy, w8117).
-      if (!(await this.d.jobs()).length) {
+      if (!this.d.theirs?.() && !(await this.d.jobs()).length) {
         for (const p of await this.d.procs()) {
           if ((await this.d.jobs()).length) break;
           if (await this.d.kill(p.pid)) done.push(`sccache process ${p.pid} ended (${p.cmd.slice(0, 120)})`);
@@ -135,8 +141,11 @@ export function sccacheProcs<P extends { pid: number; cmd: string }>(procs: read
   });
 }
 
-/** Ends `pid`: asked (SIGTERM; on Windows the same TerminateProcess), then forced after 2 s. Whether it is gone. */
-export async function endPid(pid: number, wait: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<boolean> {
+/**
+ * Ends `pid`: asked (SIGTERM; on Windows the same TerminateProcess), then forced after 2 s. Whether it is gone.
+ * `same` is asked right before each signal: false (another program has the pid by now) sends none.
+ */
+export async function endPid(pid: number, wait: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)), same: () => Promise<boolean> = async () => true): Promise<boolean> {
   const alive = () => {
     try {
       process.kill(pid, 0);
@@ -145,6 +154,7 @@ export async function endPid(pid: number, wait: (ms: number) => Promise<void> = 
       return (e as NodeJS.ErrnoException).code === 'EPERM';
     }
   };
+  if (!(await same())) return !alive();
   try {
     process.kill(pid, 'SIGTERM');
   } catch {
@@ -152,6 +162,7 @@ export async function endPid(pid: number, wait: (ms: number) => Promise<void> = 
   }
   for (let n = 0; n < 20 && alive(); n++) await wait(100);
   if (!alive()) return true;
+  if (!(await same())) return !alive();
   try {
     process.kill(pid, 'SIGKILL');
   } catch {

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { setGithubTokens } from './githubTokens.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -463,34 +464,18 @@ test("w6180: a message_agent whose send is refused links nothing: no notice, no 
   assert.ok(!(after.log ?? []).some((l) => /dispatcher: sent to /.test(l)), `no link stamp: ${(after.log ?? []).join(' | ')}`);
 });
 
-test("w1463: a machine's gh login reaches list_machines, the Capacity block, start_agent's note and the worker's brief, as names only", async (t) => {
-  const token = 'gho_' + 'Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2';
-  const logs: string[] = [];
-  for (const k of ['log', 'warn', 'error'] as const) t.mock.method(console, k, (...a: unknown[]) => void logs.push(a.map(String).join(' ')));
-  // A gh without --json whose answer carries the token, as `gh auth status --show-token` would print it.
-  const gh = async (_cmd: string, args: string[]) =>
-    args.includes('--json')
-      ? { code: 1, stdout: '', stderr: `unknown flag: --json ${token}` }
-      : { code: 0, stdout: `github.com\n  ✓ Logged in to github.com account bryding (keyring)\n  - Active account: true\n  - Token: ${token}\n  - Token scopes: 'gist', 'read:org', 'repo'\n`, stderr: '' };
-  const { store, machines, dispatcher, chat, call } = await setupOnMachine(t, {}, { gh });
-  await until('the daemon reported its gh login', () => !!store.machines.get('pc')?.gh?.ok);
-  assert.deepEqual(store.machines.get('pc')!.gh!.scopes, ['gist', 'read:org', 'repo']);
-  const listed = (await call(dispatcher().info, 'list_machines', {})).text;
-  assert.match(listed, /gh: bryding \(gist, read:org, repo; cannot push \.github\/workflows \(no workflow scope\)\)/);
-  const capacity = (await call(dispatcher().info, 'list_sandboxes', {})).text;
-  assert.match(capacity, /Next work that changes \.github\/workflows \(its push needs a gh token with the workflow scope, w1463\): pc \(no computer reports a gh token with the workflow scope/);
-  await call(chat(BEN).info, 'request_work', { title: 'CI: run the hooks tests', brief: 'Add a step to .github/workflows/main.yml that runs the hooks tests.' });
-  const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Add the CI step.', title: 'Hooks CI step', work_id: 'w1' });
-  assert.equal(started.isError, false, started.text);
-  assert.match(started.text, /Note: this work changes \.github\/workflows, and pc's gh token \(bryding \(gist, read:org, repo\)\) lacks the workflow scope, so GitHub will refuse its push of a workflow file; no computer whose gh may push it has room now/);
-  const id = /Started agent (\w+)/.exec(started.text)![1];
-  const spec = machines.hooks!.specFor(store.sessions.get(id)!, store.machines.get('pc')!);
-  assert.ok(spec.append.includes("- GitHub token: this machine's gh token: bryding (gist, read:org, repo): it cannot push .github/workflows"), 'the brief says it');
-  // No part of the token in anything FF Factory wrote: the record, the tools' answers, the brief, the logs.
-  for (const [what, text] of [['record', JSON.stringify(store.machines.get('pc'))], ['list_machines', listed], ['list_sandboxes', capacity], ['start_agent', started.text], ['brief', spec.append], ['logs', logs.join('\n')]] as const) {
-    assert.ok(!text.includes(token) && !text.includes(token.slice(4)) && !text.includes(token.slice(-12)), `${what} carries the token`);
-  }
-  assert.ok(logs.some((l) => l.includes('gh login: bryding (gist, read:org, repo)')), 'the daemon and the portal log the names');
+test('w11633: list_machines says whether a computer has a working vault token, and never names its own gh login', async (t) => {
+  const { machines, store, dispatcher, call } = await setupOnMachine(t);
+  t.after(() => setGithubTokens(undefined));
+  setGithubTokens({ daemonToken: () => ({ label: 'vault-lothsahn-github …abcd', token: 'ghp_secretvalue' }), missing: () => undefined, health: async () => [] } as never);
+  const ok = (await call(dispatcher().info, 'list_machines', {})).text;
+  assert.match(ok, /GitHub: vault-lothsahn-github …abcd from the vault \(works\)/);
+  assert.ok(!ok.includes('ghp_secretvalue'), 'the value is never listed');
+  setGithubTokens({ daemonToken: () => ({ missing: 'the vault has no GitHub entry for lothsahn' }), missing: () => undefined, health: async () => [] } as never);
+  assert.match((await call(dispatcher().info, 'list_machines', {})).text, /GitHub: NO WORKING VAULT TOKEN \(the vault has no GitHub entry for lothsahn\)/);
+  // An older daemon still sends what it read of the computer's login: nothing is stored or shown of it.
+  (machines as unknown as { onMessage(id: string, m: unknown): void }).onMessage('pc', { type: 'gh_login', login: { checkedAt: '', ok: false, error: 'GitHub refused the login' } });
+  assert.ok(!JSON.stringify(store.machines.get('pc')).includes('refused the login'));
 });
 
 test('w1582: Agents.liveHold keeps a worker whose Live view is up while it waits on a person, never one waiting on a deploy, nor past the hold', async (t) => {
@@ -563,7 +548,7 @@ test('w1600: a Live view marks its request; a bench lock holds its editor; stop_
   assert.match((await move()).text, /beast is on hold \(Ben testing\).*stays on pc\/alpha/);
   cfg.placement = {};
   const places = agents.places.bind(agents);
-  agents.places = () => places().map((p) => (p.id === 'beast' ? { ...p, live: p.maxAgents, midTurn: p.maxAgents, gameMidTurn: p.maxAgents } : p));
+  agents.places = () => places().map((p) => (p.id === 'beast' ? { ...p, live: p.maxAgents, midTurn: p.maxAgents } : p));
   assert.match((await move()).text, /beast has no room for game work now \(\d+ agents mid-turn of \d+\): \w+ stays on pc\/alpha/);
   agents.places = places;
   assert.equal(store.work.get('w1')!.status, 'active');
@@ -599,7 +584,7 @@ test('w1606: a worker declares its build: the build computer is held, a worker t
   // pc is the build computer here (placement.build), and beast is full: the other worker there cannot move, so it is paused.
   cfg.placement = { build: ['pc'] };
   const places = agents.places.bind(agents);
-  agents.places = () => places().map((p) => (p.id === 'beast' ? { ...p, live: p.maxAgents, midTurn: p.maxAgents, gameMidTurn: p.maxAgents } : p));
+  agents.places = () => places().map((p) => (p.id === 'beast' ? { ...p, live: p.maxAgents, midTurn: p.maxAgents } : p));
   putRequests(store, [{ id: 'w1', by: BEN, status: 'active' }, { id: 'w2', by: BEN, status: 'active' }]);
   const a = await startedFor(env, 'w1');
   const b = await startedFor(env, 'w2');
@@ -1221,7 +1206,7 @@ test('w2900: parallel workers on one request each get their own timed leg; a dif
   agentsRoomFacts(agents, { game: ['pc'] });
   putRequests(store, [{ id: 'w1', title: 'FFU engine: fan out every unblocked PLAN.md row to parallel workers', brief: 'Rows D and E, in parallel.' }]);
   const rowE = await startedFor(env, 'w1');
-  const rowD = await startedFor(env, 'w1', { override_duplicate: 'row D of the fan-out, a parallel worker' });
+  const rowD = await startedFor(env, 'w1', { another_worker: 'row D of the fan-out, a parallel worker' });
   assert.notEqual(rowD.id, rowE.id);
   agents.places = () => askFleet();
   const legs = () => [...store.work.values()].filter((x) => x.timedLeg?.for === 'w1');
@@ -1463,6 +1448,28 @@ test('w1944 as it happened: an MP scenario fix is not WRONG beside a free Mac, s
   assert.equal(ok.isError, false, ok.text);
   assert.match(store.work.get('w1')!.log.at(-1)!, /m5 has room but cannot take it: m5 is a Mac/);
   assert.equal((await call(dispatcher().info, 'decide_work', { id: 'w2', action: 'queue', note: 'later' })).isError, true);
+});
+
+test('w10887: a long queue\'s capacity ping writes 20 fitting requests in full and the rest as ids, and each reason for no room once', async (t) => {
+  const { store, agents, o, dispatcher, heard } = setup(t);
+  const at = (n: number) => new Date(Date.parse(T0) + n * 1000).toISOString();
+  for (let n = 1; n <= 25; n++) store.putWork(queuedItem(`w${n}`, `Blueprint paste keeps filter ${n}`, 'normal', at(n)));
+  for (let n = 31; n <= 33; n++) store.putWork(queuedItem(`w${n}`, `Nightly: fix MP-tutorial-e2e-loth ${n}`, 'normal', at(n)));
+  const f: RoomNow = { game: ['m5'], agent: ['m5'], held: [], fit: { m5: { platform: 'darwin' } } };
+  agents.roomNow = () => f.game;
+  agents.roomFacts = () => f;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  o.capacityMayHaveFreed('sandbox m5/slot3 released');
+  t.mock.timers.tick(30_000);
+  // A long queue's pass gives the event loop back between its slices (w10772), so the ping comes some immediates later.
+  const pings = () => heard(dispatcher().info.id, '[ledger] Capacity may have freed').map((e) => e.text);
+  for (let n = 0; n < 5000 && !pings().length; n++) await new Promise((r) => setImmediate(r));
+  t.mock.timers.reset();
+  const ping = pings()[0] ?? '';
+  assert.deepEqual(pingOrder(ping), Array.from({ length: 20 }, (_, i) => `w${i + 1}`), 'the first 20, in order, in full');
+  assert.match(ping, /; and 5 more that fit, in the same order \(list_work id has each\): w21, w22, w23, w24, w25\. Queued with no room/);
+  assert.match(ping, /Queued with no room for them now: w31, w32, w33 \(m5 is a Mac, which refuses the multiplayer client its MP scenario starts \(w665\)\)\. Start what fits now/);
+  assert.equal(ping.split('m5 is a Mac').length - 1, 1, 'the reason once');
 });
 
 test('w1944: the capacity ping names the room a queued request cannot use, lets urgent work that fits past the hourly cap, and is never held past two minutes by a stream of events', async (t) => {

@@ -22,8 +22,6 @@ import { tailnetOnly } from './remoteChat.ts';
  */
 export type MachineLinkMode = 'off' | 'warn' | 'enforce';
 
-export const MACHINE_LINK_MODES: readonly MachineLinkMode[] = ['off', 'warn', 'enforce'];
-
 /** The mode a config value means: unset is "enforce"; an unknown value is "warn" (it lets in, so a typo locks nobody out). */
 export function machineLinkMode(v: unknown): MachineLinkMode {
   if (v === undefined || v === null) return 'enforce';

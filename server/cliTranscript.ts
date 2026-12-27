@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { lastCompactions } from './transcriptTrim.ts';
 import { ContextMeter, type MeterState } from '../shared/spend.ts';
 import { claudeDirs, findTranscript, projectSlug } from './claudeHome.ts';
 
@@ -208,14 +209,43 @@ export function rebuildMeter(file: string | undefined): MeterState | undefined {
 }
 
 /**
+ * The most text a tally is rebuilt from (w11540). Its parsed lines are held at once: a 450 MB transcript took a 1,151 MB process,
+ * and under a project cell's 1.5 GB cap it ended the whole portal process (measured on biscuit, 2026-12-25, Node 24.22.1).
+ */
+export const METER_TEXT_BYTES = 64 * 1024 * 1024;
+
+/** The transcript's text a tally is rebuilt from; undefined when even what follows its second-last compaction is over `max`. */
+async function meterText(file: string, max: number): Promise<string | undefined> {
+  const { size } = await fs.promises.stat(file);
+  const from = size <= max ? 0 : (await lastCompactions(file, size, 2)).at(-1);
+  if (from === undefined || size - from > max) return undefined;
+  const buf = Buffer.alloc(size - from);
+  const fh = await fs.promises.open(file, 'r');
+  try {
+    let got = 0;
+    while (got < buf.length) {
+      const { bytesRead } = await fh.read(buf, got, buf.length - got, from + got);
+      if (!bytesRead) break;
+      got += bytesRead;
+    }
+    return buf.toString('utf8', 0, got);
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
  * rebuildMeter off the event loop's long tasks (w3855): a resumed session's start, which one daemon's turn end right after a portal
  * restart ran for every person's orchestrator in one task. The file is read by the thread pool, and its parse and replay let the loop
- * run every SLICE_MS. The same tally as rebuildMeter (cliTranscript.test.ts).
+ * run every SLICE_MS. The same tally as rebuildMeter (cliTranscript.test.ts), but for a transcript over `max` bytes: that one is
+ * read from its second-last compaction on, which is what a resume still sends (w11540).
  */
-export async function rebuildMeterAsync(file: string | undefined): Promise<MeterState | undefined> {
+export async function rebuildMeterAsync(file: string | undefined, max = METER_TEXT_BYTES): Promise<MeterState | undefined> {
   if (!file) return undefined;
   try {
-    const lines = await finishSliced(cliLinesOf(await fs.promises.readFile(file, 'utf8')));
+    const text = await meterText(file, max);
+    if (text === undefined) return undefined;
+    const lines = await finishSliced(cliLinesOf(text));
     const { meter, calls } = await finishSliced(replaySteps(lines, { hidden: true }));
     meter.drain();
     return calls > 0 ? meter.snapshot() : undefined;

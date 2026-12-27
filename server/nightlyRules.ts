@@ -11,7 +11,7 @@ const MAX_RESULTS = 60;
 /** The most of the lab's report.md a night keeps (a report holds 400,000 characters; the rest is the sections). */
 const MAX_MARKDOWN = 300_000;
 
-export type NightlyClass = 'new' | 'still' | 'flaky';
+export type NightlyClass = 'new' | 'still' | 'flaky' | 'loaded';
 
 /** One failing or flaky scenario of a night, as the lab reports it. */
 export interface NightlyResult {
@@ -54,6 +54,10 @@ export interface NightlyReport {
   /** The night's report.md as the lab wrote it (w2613), when it sends it: filed on the request, so any computer reads it. */
   markdown?: string;
   results: NightlyResult[];
+  /** w11425: speed-floor failures on a loaded lab ("lab loaded, not judged"), queued for a quiet rerun instead of filed as regressions. */
+  loadedReruns?: NightlyResult[];
+  /** w4445: resend that only records the night without filing regressions or posting to #dev-chat. */
+  recordOnly?: boolean;
   /**
    * How the night went (w864; a lab from before says nothing, and its results decide): passed, failed (a new or still
    * failing scenario), or broken (one cause, a failed build or a startup error across the battery, the lab; its
@@ -117,53 +121,59 @@ export function parseNightlyReport(body: unknown): { report: NightlyReport } | {
   // A broken night may end before it knows the commit (the fetch failed).
   if (!/^[0-9a-f]{40}$/.test(sha) && !(status === 'broken' && sha === '')) return { error: 'sha must be the full 40-character commit' };
   if (!Array.isArray(b.results)) return { error: 'results must be a list' };
-  const results: NightlyResult[] = [];
-  for (const raw of b.results.slice(0, MAX_RESULTS)) {
-    const r = obj(raw);
-    const scenario = str(r?.scenario, 80);
-    if (!r || !SCENARIO.test(scenario) || !['new', 'still', 'flaky'].includes(r.class as string)) continue;
-    const ledger = Array.isArray(r.ledger)
-      ? r.ledger
-          .map(obj)
-          .filter((e): e is Record<string, unknown> => !!e && /^[\w.-]{1,20}$/.test(String(e.id ?? '')))
-          .slice(0, 5)
-          .map((e) => ({
-            id: String(e.id),
-            title: str(e.title, 160),
-            status: str(e.status, 20) || 'open',
-          }))
-      : [];
-    const compare = str(r.compare, 200);
-    const file = str(r.file, 120);
-    const rel = release(r.release);
-    const lastGreen = nightSha(r.lastGreen);
-    const firstRed = nightSha(r.firstRed);
-    results.push({
-      scenario,
-      class: r.class as NightlyClass,
-      ...(str(r.title, 160) ? { title: str(r.title, 160) } : {}),
-      ...(SCENARIO_FILE.test(file) ? { file } : {}),
-      ...(str(r.step, 200) ? { step: str(r.step, 200) } : {}),
-      ...(str(r.reason, 600) ? { reason: str(r.reason, 600) } : {}),
-      ...(str(r.firstTry, 400) ? { firstTry: str(r.firstTry, 400) } : {}),
-      ...(str(r.evidence, 300) ? { evidence: str(r.evidence, 300) } : {}),
-      ...(Array.isArray(r.desyncReports) && r.desyncReports.length
-        ? {
-            desyncReports: r.desyncReports
-              .slice(0, 6)
-              .map((x) => str(x, 200))
-              .filter(Boolean),
-          }
-        : {}),
-      ...(lastGreen ? { lastGreen } : {}),
-      ...(firstRed ? { firstRed } : {}),
-      ...(typeof r.flakyNights === 'number' && Number.isFinite(r.flakyNights) ? { flakyNights: Math.max(0, Math.min(365, Math.round(r.flakyNights))) } : {}),
-      ...(ledger.length ? { ledger } : {}),
-      ...(rel ? { release: rel } : {}),
-      ...(COMPARE.test(compare) ? { compare } : {}),
-      ...(str(r.repro, 400) ? { repro: str(r.repro, 400) } : {}),
-    });
-  }
+  const parseList = (rawList: unknown, allowed: readonly string[]): NightlyResult[] => {
+    if (!Array.isArray(rawList)) return [];
+    const out: NightlyResult[] = [];
+    for (const raw of rawList.slice(0, MAX_RESULTS)) {
+      const r = obj(raw);
+      const scenario = str(r?.scenario, 80);
+      if (!r || !SCENARIO.test(scenario) || !allowed.includes(r.class as string)) continue;
+      const ledger = Array.isArray(r.ledger)
+        ? r.ledger
+            .map(obj)
+            .filter((e): e is Record<string, unknown> => !!e && /^[\w.-]{1,20}$/.test(String(e.id ?? '')))
+            .slice(0, 5)
+            .map((e) => ({
+              id: String(e.id),
+              title: str(e.title, 160),
+              status: str(e.status, 20) || 'open',
+            }))
+        : [];
+      const compare = str(r.compare, 200);
+      const file = str(r.file, 120);
+      const rel = release(r.release);
+      const lastGreen = nightSha(r.lastGreen);
+      const firstRed = nightSha(r.firstRed);
+      out.push({
+        scenario,
+        class: r.class as NightlyClass,
+        ...(str(r.title, 160) ? { title: str(r.title, 160) } : {}),
+        ...(SCENARIO_FILE.test(file) ? { file } : {}),
+        ...(str(r.step, 200) ? { step: str(r.step, 200) } : {}),
+        ...(str(r.reason, 600) ? { reason: str(r.reason, 600) } : {}),
+        ...(str(r.firstTry, 400) ? { firstTry: str(r.firstTry, 400) } : {}),
+        ...(str(r.evidence, 300) ? { evidence: str(r.evidence, 300) } : {}),
+        ...(Array.isArray(r.desyncReports) && r.desyncReports.length
+          ? {
+              desyncReports: r.desyncReports
+                .slice(0, 6)
+                .map((x) => str(x, 200))
+                .filter(Boolean),
+            }
+          : {}),
+        ...(lastGreen ? { lastGreen } : {}),
+        ...(firstRed ? { firstRed } : {}),
+        ...(typeof r.flakyNights === 'number' && Number.isFinite(r.flakyNights) ? { flakyNights: Math.max(0, Math.min(365, Math.round(r.flakyNights))) } : {}),
+        ...(ledger.length ? { ledger } : {}),
+        ...(rel ? { release: rel } : {}),
+        ...(COMPARE.test(compare) ? { compare } : {}),
+        ...(str(r.repro, 400) ? { repro: str(r.repro, 400) } : {}),
+      });
+    }
+    return out;
+  };
+  const results = parseList(b.results, ['new', 'still', 'flaky']);
+  const loadedReruns = parseList(b.loadedReruns, ['loaded']);
   const rep = obj(b.report);
   const rel = release(b.release);
   const c = obj(b.counts);
@@ -178,10 +188,11 @@ export function parseNightlyReport(body: unknown): { report: NightlyReport } | {
       sha,
       ...(status ? { status } : {}),
       ...(str(b.cause, 600) ? { cause: str(b.cause, 600) } : {}),
-      ...(c ? { counts: { ran: count(c.ran), passed: count(c.passed), failed: count(c.failed), flaky: count(c.flaky), env: count(c.env) } } : {}),
+      ...(c ? { counts: { ran: count(c.ran), passed: count(c.passed), failed: count(c.failed), flaky: count(c.flaky), env: count(c.env), ...(c.loaded ? { loaded: count(c.loaded) } : {}) } } : {}),
       ...(/^w\d{1,7}$/.test(request) ? { request } : {}),
       ...(rel ? { release: rel } : {}),
       ...(markdown ? { markdown } : {}),
+      ...(b.recordOnly === true ? { recordOnly: true } : {}),
       ...(rep
         ? {
             report: {
@@ -190,6 +201,7 @@ export function parseNightlyReport(body: unknown): { report: NightlyReport } | {
             },
           }
         : {}),
+      ...(loadedReruns.length ? { loadedReruns } : {}),
       results,
     },
   };
@@ -517,4 +529,82 @@ export function parseNightlyJobs(text: string): { jobs: NightlyJob[]; reviewedTh
 export function mentionsScenario(text: string, scenario: string): boolean {
   const esc = scenario.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(?<![\\w-])${esc}(?![\\w-])`, 'i').test(text);
+}
+
+/**
+ * w11425: True only when `date` (YYYY-MM-DD) is current (within 36 hours of `nowMs` UTC), so resends of old nights
+ * never post to #dev-chat.
+ */
+export function isCurrentNight(date: string, nowMs: number = Date.now()): boolean {
+  if (!DATE.test(date)) return false;
+  const nightEndUtc = Date.parse(`${date}T23:59:59Z`);
+  if (!Number.isFinite(nightEndUtc)) return false;
+  return nowMs - nightEndUtc <= 36 * 3_600_000 && nightEndUtc - nowMs <= 36 * 3_600_000;
+}
+
+/**
+ * w11425: The #dev-chat TL;DR message FF Factory posts as Max through FFBox (server/ffboxPost.ts).
+ * Strips markdown bold and any @mention/<@..>/<#..> (FFBox refuses mentions in post_as_max) and fits <= 1900 chars.
+ */
+export function nightlyDevChatText(rep: NightlyReport): string {
+  const st = nightStatus(rep);
+  const sha = rep.sha ? ` on master ${short(rep.sha)}` : '';
+  const head = `Nightly e2e ${rep.date}${sha} (${rep.lab})`;
+  let body = '';
+  const m = rep.markdown ? /^\*\*TL;DR:\*\*\s*(.+)$/m.exec(rep.markdown) : null;
+  if (m) {
+    body = m[1].replace(/\*\*/g, '').trim();
+  } else if (st === 'broken') {
+    body = `No verdict tonight: ${rep.cause || 'broken night'}.`;
+  } else if (rep.counts) {
+    const c = rep.counts;
+    const parts = [`${c.passed} of ${c.ran} passed`];
+    if (c.failed) parts.push(`${c.failed} failed`);
+    if (c.loaded) parts.push(`${c.loaded} speed-floor under load (not judged)`);
+    if (c.flaky) parts.push(`${c.flaky} flaky`);
+    if (c.env) parts.push(`${c.env} lab trouble`);
+    body = `${st === 'passed' ? 'All green' : 'Failed'}: ${parts.join(', ')}.`;
+  } else {
+    body = `Status: ${st}.`;
+  }
+  const safe = `${head}. ${body}`
+    .replace(/<[@#][^>]*>/g, '')
+    .replace(/@(?=\w)/g, '')
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return safe.length <= 1900 ? safe : `${safe.slice(0, 1885).trimEnd()}... (trimmed)`;
+}
+
+/** w11425: Quiet-computer rerun request for speed-floor failures observed on a loaded lab (not filed as a regression). */
+export function loadedRerunDraft(rep: NightlyReport, loaded: readonly NightlyResult[]): IntakeDraft & { priority: WorkPriority; triage: WorkTriage } {
+  const ids = loaded.map((r) => r.scenario);
+  return {
+    title: clip(`Nightly e2e ${rep.date}: quiet rerun of ${ids.length} speed-floor scenario(s) on master ${short(rep.sha)}`, 120),
+    brief: clip(
+      [
+        `On ${rep.date} (\`${rep.lab}\`, master \`${rep.sha}\`), ${ids.length} scenario(s) failed only on the game-speed/UPS floor while the lab CPU was loaded, so they were marked "lab loaded, not judged" rather than filed as game regressions.`,
+        '',
+        'Rerun each scenario on a quiet computer (under a bench ticket / idle machine) against the same commit:',
+        ...loaded.map((r) => `- ${r.scenario}: ${r.reason ?? 'speed-floor under load'}${r.repro ? ` (\`${r.repro}\`)` : ''}`),
+        '',
+        'If a scenario passes on a quiet computer, close this request with the measured rates. If it still fails on a quiet computer, hand up a regression request with the quiet-run evidence.',
+      ].join('\n'),
+      NIGHTLY_BRIEF_MAX,
+    ),
+    priority: 'normal',
+    triage: { class: 'follow-up', reason: `nightly e2e ${rep.date}: quiet rerun of ${ids.length} speed-floor failure(s) under load` },
+    source: {
+      kind: 'nightly',
+      untrusted: false,
+      channel: 'nightly e2e',
+      nightly: {
+        scenarios: [`loaded-rerun-${rep.date}`],
+        date: rep.date,
+        lab: rep.lab,
+        sha: rep.sha,
+        nights: [`${rep.date} loaded-rerun`],
+      },
+    },
+  };
 }

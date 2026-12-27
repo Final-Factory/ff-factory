@@ -156,14 +156,6 @@ function resolvePath(raw: string, ctx: Required<Pick<RootFenceContext, 'home'>> 
 /** Whether `n` (normalised) is strictly inside `root` (normalised). */
 const strictlyInside = (n: string, root: string) => n.startsWith(root + '/');
 
-interface Stmt {
-  verb: string;
-  /** The paths it names, as written. */
-  paths: string[];
-  /** The targets come from the previous stage of a pipeline (Get-ChildItem X | Remove-Item). */
-  piped: boolean;
-}
-
 /** The paths a delete verb names (flags, their values and `--` skipped). */
 function pathsOf(verb: string, args: string[]): string[] {
   const out: string[] = [];

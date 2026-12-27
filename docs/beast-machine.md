@@ -15,7 +15,7 @@ and that's OK."). Backlog step 2 (portal restarts that leave the daemons' agents
 |---|---|
 | Orchestrators, the dispatcher, the ledger, intake, timers, the web UI, the machine manager | Sandbox worktrees in `F:\ffsb`: the pool (`machine/sandboxes.ts`, `SandboxPool`), as on LothDesktop |
 | `RemoteSession`s for BEAST's workers | The workers' Claude processes, children of the daemon (a scheduled task), not of the portal: a portal restart does not stop them |
-| Placement across machines (`server/placement.ts`) | The machine's `max_sandboxes` / `max_unity` / `max_sandbox_agents` / `max_agents_per_sandbox` |
+| Placement across machines (`server/placement.ts`) | The machine's `max_sandboxes` / `max_unity` / agent limit (`machine_settings`) / `max_agents_per_sandbox` |
 | Portal-side clean-up of this computer (below) | The editor watch (dialogs, hang, crash, idle stop): `MacUnityWatch` (Windows branch), the rule table `server/watchdog.ts decide`, its own idle stop (`unity.idleStopMinutes`) |
 | Restarts and updates of the portal itself | The host guard for its drive, disks and the browser reaper (`machine/hostGuard.ts`, [self-recovery.md](self-recovery.md)) |
 
@@ -50,7 +50,7 @@ Machine.local`; at most one, Windows hosts only). A local machine:
 - **Takes its limits and Library seed from `add_machine` only.** Before w510 they came from `limits.maxSandboxes` /
   `maxUnity` / `maxSessions` and `librarySeed` / `librarySeedCopy` / `librarySeedGB` in the portal's config; those keys
   are retired ([README](../README.md#configjson), "Retired config keys"). Pass `max_sandboxes`, `max_unity`,
-  `max_sandbox_agents`, `max_agents_per_sandbox`, `library_seed` and `library_seed_copy` to `add_machine`; omitted on a
+  `agent_limit`, `max_agents_per_sandbox`, `library_seed` and `library_seed_copy` to `add_machine`; omitted on a
   redeploy they are kept, so BEAST's record keeps the limits it already has.
 - **Has no main-clone agents.** Its main clone is the base the sandboxes are worktrees of; a worker there is refused.
 - **Cleans nothing itself** (`cleanup_config` 0/0: `machines.cleanupFor`, `server/index.ts`). The portal's clean-up

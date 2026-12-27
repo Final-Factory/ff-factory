@@ -40,6 +40,11 @@ function icaclsTree(dir: string, own: Record<string, string> = {}): string {
 interface Opts {
   /** The labels the next read of the installed copy finds besides what it inherits. */
   own?: Record<string, string>;
+  /** What `icacls <root>\tools` hands down: entries printed after the folder's own first line. */
+  handed?: string[];
+  /** `--version` runs that time out before one answers, or the answer of every run. */
+  slow?: number;
+  versionFails?: { code: number; stdout: string; stderr: string };
   /** The exit code of `rustup toolchain install` or `rustup default`, when it fails. */
   failInstall?: number;
   failDefault?: number;
@@ -58,10 +63,12 @@ function fake(o: Opts = {}) {
   const urls: string[] = [];
   const cmds: string[] = [];
   const envs: NodeJS.ProcessEnv[] = [];
+  const waits: number[] = [];
   const d: AgentRustDeps = {
     platform: o.platform ?? 'win32',
     arch: o.arch ?? 'x64',
     sha256: sum,
+    retryMs: 1,
     say: (l) => void said.push(l),
     download:
       o.download ??
@@ -96,11 +103,21 @@ function fake(o: Opts = {}) {
         o.own = undefined;
         return { code: 0, stdout: icaclsTree(args[0]!, own), stderr: '' };
       }
+      if (cmd === 'icacls' && o.handed) {
+        const p = args[0]!;
+        return { code: 0, stdout: [`${p} X:(I)(F)`, ...o.handed.map((a) => `${' '.repeat(p.length + 1)}${a}`), '', 'Successfully processed 1 files; Failed processing 0 files'].join('\r\n'), stderr: '' };
+      }
+      if (cmd.endsWith('.exe') && args[0] === '--version') waits.push(opt?.timeoutMs ?? 0);
+      if (cmd.endsWith('.exe') && args[0] === '--version' && o.slow) {
+        o.slow--;
+        return { code: -1, stdout: '', stderr: `\n(stopped after ${opt!.timeoutMs! / 1000} s)` };
+      }
+      if (cmd.endsWith('.exe') && args[0] === '--version' && o.versionFails) return o.versionFails;
       if (cmd.endsWith('.exe') && args[0] === '--version') return { code: 0, stdout: `${fs.readFileSync(cmd, 'utf8')}\n`, stderr: '' };
       return { code: 0, stdout: '', stderr: '' };
     },
   };
-  return { d, said, ran, urls, cmds, envs };
+  return { d, said, ran, urls, cmds, envs, waits };
 }
 
 const rust = (o?: Opts) => fake(o);
@@ -267,7 +284,7 @@ test('a stamp that cannot be written leaves no .old-* copy behind and only warns
   const { d, said } = rust();
   const orig = fs.writeFileSync;
   (fs as { writeFileSync: typeof fs.writeFileSync }).writeFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-    if (String(p) === agentRustStamp(root)) throw Object.assign(new Error('denied'), { code: 'EPERM' });
+    if (String(p) === agentRustStamp(root) || /\.stamp\.part-\d+$/.test(String(p))) throw Object.assign(new Error('denied'), { code: 'EPERM' });
     return (orig as (...a: unknown[]) => void)(p, ...rest);
   }) as typeof fs.writeFileSync;
   try {
@@ -277,6 +294,7 @@ test('a stamp that cannot be written leaves no .old-* copy behind and only warns
   }
   assert.ok(said.some((l) => l.startsWith('WARNING') && l.includes('denied')), said.join('\n'));
   assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json']);
+  assert.equal(fs.readFileSync(path.join(agentRustDir(root), 'bin', 'rustup.exe'), 'utf8'), 'changed', 'the old copy stays (w11165)');
 });
 
 test('each run stages in its own folder, and removes only its own stages and .old-* copies an hour old by the time in their name', async () => {
@@ -460,4 +478,207 @@ test('w9567: leftover rust.old-* copies of earlier runs are removed once an hour
   assert.deepEqual(fs.readdirSync(tools).sort(), ['rust', 'rust.json', fresh, held].sort());
   assert.ok(said.some((l) => l.includes(held) && l.includes('still held')), said.join('\n'));
   assert.ok(!said.some((l) => l.startsWith('WARNING')), said.join('\n'));
+});
+
+/** fs.<name> replaced while `f` runs: `fail` answers the error code a call gets, or nothing for the real one. */
+async function failing<T>(name: 'renameSync' | 'openSync', fail: (a: string, b: string) => string | undefined, f: () => Promise<T>): Promise<T> {
+  const fns = fs as unknown as Record<string, (...a: unknown[]) => unknown>;
+  const orig = fns[name]!;
+  fns[name] = (...a) => {
+    const code = fail(String(a[0]), String(a[1]));
+    if (code) throw Object.assign(new Error(`${code}: ${name}`), { code });
+    return orig(...a);
+  };
+  try {
+    return await f();
+  } finally {
+    fns[name] = orig;
+  }
+}
+/** A root whose placed copy is marked, so a test can tell it from a new one; its stamp no longer matches unless `healthy`. */
+async function placed(healthy = false): Promise<{ root: string; kept: () => boolean }> {
+  const root = tmp();
+  await ensureAgentRust(root, rust().d);
+  const mark = path.join(agentRustDir(root), 'bin', 'note.txt');
+  // As bigint: NTFS ids pass 2^53, and two folders' can round to the same number.
+  const ino = fs.statSync(agentRustDir(root), { bigint: true }).ino;
+  if (!healthy) fs.writeFileSync(mark, 'older');
+  return { root, kept: () => fs.existsSync(agentRustDir(root)) && fs.statSync(agentRustDir(root), { bigint: true }).ino === ino };
+}
+
+test('w11165: entries tools hands down without the "(I)" mark leave a healthy copy where it is; one of its own still replaces it', async () => {
+  const { root, kept } = await placed(true);
+  const a = rust({ own: { '': 'BEAST\\rydin:(OI)(CI)(F)' }, handed: ['BEAST\\rydin:(OI)(CI)(F)'] });
+  assert.equal((await ensureAgentRust(root, a.d))?.status, 'current', a.said.join('\n'));
+  assert.deepEqual(a.urls, []);
+  assert.ok(kept());
+  const b = rust({ own: { '': 'Everyone:(OI)(CI)(F)' }, handed: ['BEAST\\rydin:(OI)(CI)(F)'] });
+  assert.equal((await ensureAgentRust(root, b.d))?.status, 'installed');
+});
+
+test('w11165: a rustc that does not answer in time is asked again with longer, and one that never does is called slow, not wrong', async () => {
+  const a = rust({ slow: 1 });
+  assert.equal((await ensureAgentRust(tmp(), a.d))?.status, 'installed', a.said.join('\n'));
+  assert.equal(a.waits.length, 3, 'rustc twice, cargo once');
+  assert.ok(a.waits[1]! > a.waits[0]!);
+  const { root, kept } = await placed();
+  const b = rust({ slow: 9 });
+  assert.equal(await ensureAgentRust(root, b.d), undefined);
+  assert.ok(b.said.some((l) => l.startsWith('WARNING') && l.includes('the installed rustc did not answer in 30 s, then 180 s')), b.said.join('\n'));
+  assert.ok(kept());
+  const c = rust();
+  assert.equal((await ensureAgentRust(root, c.d))?.status, 'installed', 'the next update heals it');
+});
+
+test('w11165: a rustc that fails is asked once, and the WARNING says how it failed', async () => {
+  const { root, kept } = await placed();
+  const { d, said, waits } = rust({ versionFails: { code: 5, stdout: '', stderr: 'Access is denied.' } });
+  assert.equal(await ensureAgentRust(root, d), undefined);
+  assert.ok(said.some((l) => l.startsWith('WARNING') && l.includes('rustc did not say its version (exit 5: Access is denied.)')), said.join('\n'));
+  assert.equal(waits.length, 1);
+  assert.ok(kept());
+});
+
+test('w11165: a stage held for a moment is waited for with the installed copy still in place; held for good, that copy stays', async () => {
+  const { root, kept } = await placed();
+  const live = agentRustDir(root);
+  let n = 0;
+  const inPlace: boolean[] = [];
+  const isStage = (a: string) => /rust-1\.94\.0\.part-\d+$/.test(a);
+  const forGood = rust();
+  assert.equal(await failing('renameSync', (a) => (isStage(a) ? (inPlace.push(fs.existsSync(live)), 'EPERM') : undefined), () => ensureAgentRust(root, forGood.d)), undefined);
+  assert.deepEqual(inPlace, Array(6).fill(true), 'the installed copy is in place at every try');
+  assert.ok(kept());
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json']);
+  const a = rust();
+  assert.equal((await failing('renameSync', (f) => (isStage(f) && ++n < 4 ? 'EPERM' : undefined), () => ensureAgentRust(root, a.d)))?.status, 'installed', a.said.join('\n'));
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json']);
+});
+
+test('w11165: when the new copy cannot take its place, the one put aside comes back, even if it is held for a moment', async () => {
+  const { root, kept } = await placed();
+  const live = agentRustDir(root);
+  let back = 0;
+  const { d, said } = rust();
+  const r = await failing('renameSync', (a, b) => (b !== live ? undefined : /\.old-\d+$/.test(a) ? (++back < 3 ? 'EBUSY' : undefined) : 'EPERM'), () => ensureAgentRust(root, d));
+  assert.equal(r, undefined);
+  assert.ok(said.some((l) => l.startsWith('WARNING')), said.join('\n'));
+  assert.ok(kept(), 'the copy that was there is back');
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json']);
+});
+
+test('w11165: a toolchain a build is running is never swapped, whether it ran before the download or started during it', async () => {
+  const { root, kept } = await placed();
+  const live = path.join(agentRustDir(root), 'rustup', 'toolchains', TC, 'bin', 'rustc.exe');
+  for (const from of [1, 2]) {
+    let asked = 0;
+    const { d, said, urls } = rust();
+    const r = await failing('openSync', (p, flags) => (p === live && flags === 'r+' && ++asked >= from ? 'EBUSY' : undefined), () => ensureAgentRust(root, d));
+    assert.equal(r, undefined);
+    assert.equal(urls.length, from - 1, 'nothing is downloaded for a swap that cannot happen');
+    assert.ok(said.some((l) => l.includes('rustc.exe is running; it stays until the next rollout')), said.join('\n'));
+    assert.ok(!said.some((l) => l.startsWith('WARNING')), said.join('\n'));
+    assert.ok(kept());
+    assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json']);
+  }
+  assert.equal((await ensureAgentRust(root, rust().d))?.status, 'installed', 'the build has ended');
+});
+
+test('w11165: a build that starts while a held copy is waited for, or as it is put aside, keeps its toolchain', async () => {
+  const { root, kept } = await placed();
+  const live = agentRustDir(root);
+  const exe = path.join('rustup', 'toolchains', TC, 'bin', 'rustc.exe');
+  const only = () => assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json']);
+  let tries = 0;
+  const a = rust();
+  await failing('openSync', (p, f) => (p === path.join(live, exe) && f === 'r+' && tries ? 'EBUSY' : undefined), () =>
+    failing('renameSync', (p) => (p === live && ++tries === 1 ? 'EPERM' : undefined), () => ensureAgentRust(root, a.d)));
+  assert.equal(tries, 1, 'no second try once it runs');
+  assert.ok(kept() && a.said.some((l) => l.includes('rustc.exe is running')), a.said.join('\n'));
+  only();
+  const b = rust();
+  await failing('openSync', (p, f) => (/rust\.old-\d+/.test(p) && f === 'r+' ? 'EBUSY' : undefined), () => ensureAgentRust(root, b.d));
+  assert.ok(kept() && b.said.some((l) => l.includes('started from the rust')), b.said.join('\n'));
+  only();
+  tries = 0;
+  const c = rust();
+  assert.equal((await failing('renameSync', (p) => (p === live && ++tries < 3 ? 'EPERM' : undefined), () => ensureAgentRust(root, c.d)))?.status, 'installed', 'a copy held for a moment is waited for');
+});
+
+test('w11165: a new copy whose files cannot be hashed never takes the place of the old one', async () => {
+  const { root, kept } = await placed();
+  const { d, said } = rust();
+  // Only the hashing read of the new copy fails (openRegular's numeric flags), wherever it stands by then: the stage, or its place once swapped.
+  let refused = 0;
+  const r = await failing('openSync', (p, f) => (/^\d+$/.test(f) && p.endsWith('settings.toml') && said.some((l) => l.includes('replaced')) ? (refused++, 'EIO') : undefined), () => ensureAgentRust(root, d));
+  assert.equal(r, undefined);
+  assert.equal(refused, 1, 'the new copy was read');
+  assert.ok(said.some((l) => l.startsWith('WARNING')), said.join('\n'));
+  assert.ok(kept());
+});
+
+test('w11165: a build that runs the toolchain of an older pin keeps it too', async () => {
+  const { root, kept } = await placed();
+  const chains = path.join(agentRustDir(root), 'rustup', 'toolchains');
+  fs.renameSync(path.join(chains, TC), path.join(chains, '1.80.0-x86_64-pc-windows-msvc'));
+  const { d, said, urls } = rust();
+  await failing('openSync', (p, f) => (p.includes('1.80.0') && p.endsWith('rustc.exe') && f === 'r+' ? 'EBUSY' : undefined), () => ensureAgentRust(root, d));
+  assert.ok(kept() && said.some((l) => l.includes('rustc.exe is running')), said.join('\n'));
+  assert.deepEqual(urls, []);
+});
+
+test('w11165: when the new copy cannot get its stamp, the old copy and its stamp come back', async () => {
+  const { root, kept } = await placed();
+  const stamp = path.join(root, 'tools', 'rust.json');
+  const before = fs.readFileSync(stamp, 'utf8');
+  const { d, said } = rust();
+  const r = await failing('openSync', (p, f) => (p === stamp && f.startsWith('w') ? 'EBUSY' : undefined), () =>
+    failing('renameSync', (_, to) => (to === stamp ? 'EBUSY' : undefined), () => ensureAgentRust(root, d)));
+  assert.equal(r, undefined);
+  assert.ok(said.some((l) => l.startsWith('WARNING')), said.join('\n'));
+  assert.ok(kept());
+  assert.equal(fs.readFileSync(stamp, 'utf8'), before);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'tools')).sort(), ['rust', 'rust.json']);
+});
+
+test('w11165: when neither the stamp nor the old copy can be put in place, the new copy stays rather than none', async () => {
+  const { root } = await placed();
+  const live = agentRustDir(root);
+  const { d } = rust();
+  const r = await failing('renameSync', (from, to) => (to === path.join(root, 'tools', 'rust.json') || (to === live && /\.old-\d+$/.test(from)) ? 'EBUSY' : undefined), () => ensureAgentRust(root, d));
+  assert.equal(r, undefined);
+  assert.ok(fs.existsSync(path.join(live, 'rustup', 'toolchains', TC, 'bin', 'rustc.exe')));
+  assert.equal((await ensureAgentRust(root, rust().d))?.status, 'current', 'its bytes are the ones the stamp names');
+});
+
+test('w11165: the only copy, left aside and held, is waited for and never tidied away', async () => {
+  const { root } = await placed(true);
+  const now = Date.now();
+  const tools = path.join(root, 'tools');
+  const name = `rust.old-${now - LEFTOVER_MS - 1000}`;
+  fs.renameSync(agentRustDir(root), path.join(tools, name));
+  const run = async (fails: number) => {
+    let n = 0;
+    const { d, said } = rust({ download: async () => Promise.reject(new Error('offline')) });
+    d.now = () => now;
+    const r = await failing('renameSync', (p) => (p.endsWith(name) && ++n <= fails ? 'EPERM' : undefined), () => ensureAgentRust(root, d));
+    return { r, said: said.join('\n') };
+  };
+  const held = await run(Infinity);
+  assert.equal(held.r, undefined);
+  assert.deepEqual(fs.readdirSync(tools).sort(), ['rust.json', name], held.said);
+  const freed = await run(2);
+  assert.equal(freed.r?.status, 'current', freed.said);
+});
+
+test('w11165: a copy left aside by an update that stopped halfway goes back before the tidy, network or not', async () => {
+  const { root } = await placed(true);
+  const now = Date.now();
+  const tools = path.join(root, 'tools');
+  fs.renameSync(agentRustDir(root), path.join(tools, `rust.old-${now - LEFTOVER_MS - 1000}`));
+  const { d, said, urls } = rust({ download: async () => Promise.reject(new Error('offline')) });
+  d.now = () => now;
+  assert.equal((await ensureAgentRust(root, d))?.status, 'current', said.join('\n'));
+  assert.deepEqual(urls, []);
+  assert.deepEqual(fs.readdirSync(tools).sort(), ['rust', 'rust.json']);
 });

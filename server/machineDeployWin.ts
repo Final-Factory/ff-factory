@@ -191,6 +191,9 @@ function Invoke-Native([string]$Exe, [string[]]$Argv) {
  */
 export const KEEPER_RX = String.raw`^("[^"]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe"|[^" ]*\\node(-[0-9]+-[0-9]+(-[0-9]+)?)?\.exe) -e "/\*${KEEPER_MARK}\*/`;
 
+/** The command line of a bench ticket helper the daemon holds for a worker (w10523), as Get-FFKillSet matches it. */
+export const HOLD_HELPER_RX = String.raw`bench_queue\.py"? .*\bhold\b.*[\\/]bench-holds[\\/]h[0-9a-f]{16}("|\s|$)`;
+
 export const KILL_SET = `
 function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = '', $KeeperRuns = $null, [string]$KeeperRule = 'warn', $KeeperDirs = $null) {
   $script:FFKeeperUnlisted = @()
@@ -203,6 +206,10 @@ function Get-FFKillSet($all, $marks, $hosts, [bool]$Agents, [string]$KeeperRx = 
     $c = [string]$p.CommandLine
     foreach ($m in $marks) { if ($c.IndexOf($m, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $queue.Enqueue([int]$p.ProcessId) } }
     if (-not $Agents) { foreach ($h in $hosts) { if ($c.IndexOf($h, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $null = $keep.Add([int]$p.ProcessId) } } }
+    # w10523: the helper that holds a worker's bench ticket (machine/benchProxy.ts take: \`bench_queue.py ... hold ... --status
+    # <appDir>\\bench-holds\\h<16 hex>\`) follows the worker's job, which this stop leaves running. Ended with the daemon that
+    # started it, it left six running jobs without their tickets (LothDesktop, 2026-12-23 12:33Z). It ends with its job.
+    if (-not $Agents -and $c -match '${HOLD_HELPER_RX}') { $null = $keep.Add([int]$p.ProcessId) }
     if ($KeeperRx -and [string]$p.Name -cmatch '^node(-[0-9]+-[0-9]+(-[0-9]+)?)?\\.exe$' -and $c -cmatch $KeeperRx) {
       # Only this install's keeper is ours: its command line names one of $KeeperDirs (machine/longRuns.ts keeperScript,
       # /*${KEEPER_RUNS_TAG}<folder>*/ after the mark; review w7775 finding 1).
@@ -321,7 +328,16 @@ function Request-FFSupervisorStop([string]$Why) {
     try {
       [pscustomobject]@{ id = $id; why = $Why; at = $at.ToString('o') } | ConvertTo-Json -Compress | Set-Content -LiteralPath $tmp -Encoding utf8
       # Swapped in, never deleted first: a supervisor that read no file at its start would take this id as already seen.
-      if ([IO.File]::Exists($to)) { [IO.File]::Replace($tmp, $to, [NullString]::Value) } else { [IO.File]::Move($tmp, $to) }
+      # Retry on sharing violation when a live supervisor's Read-Stop holds $to open (w6862).
+      for ($i = 0; $i -lt 20; $i++) {
+        try {
+          if ([IO.File]::Exists($to)) { [IO.File]::Replace($tmp, $to, [NullString]::Value) } else { [IO.File]::Move($tmp, $to) }
+          break
+        } catch {
+          if ($i -eq 19) { throw }
+          Start-Sleep -Milliseconds 50
+        }
+      }
     } catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
   }
   $at

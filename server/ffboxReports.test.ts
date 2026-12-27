@@ -6,7 +6,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { ProviderManager } from './providers.ts';
 import { AttachmentStore } from './attachments.ts';
-import { describeReports, fetchFfboxReport, ffboxReportsArgs } from './ffboxReports.ts';
+import { BUSY_WAIT_MS, describeReports, fetchFfboxReport, ffboxReportsArgs, reportsView } from './ffboxReports.ts';
 import { FROM_CONNECTOR_TYPES, PROVIDER_QUERIES, REPORT_LIMITS, mintProviderToken, tokenSha256 } from './providerProtocol.ts';
 import { CATALOG } from './launch.ts';
 import { MockConnector } from '../e2e/mockConnector.ts';
@@ -87,7 +87,44 @@ test('reports: the args are checked here first; ids that are paths are refused',
   // w5678: game ffu reads FFU's reports; ff or nothing sends no game, so an FFBox without the arg still answers.
   assert.deepEqual(ffboxReportsArgs({ game: 'ffu' }), { args: { limit: 20, offset: 0, game: 'ffu' } });
   assert.deepEqual(ffboxReportsArgs({ game: 'ff' }), { args: { limit: 20, offset: 0 } });
-  assert.match((ffboxReportsArgs({ game: 'ff2' }) as { error: string }).error, /game: ff .* or ffu/);
+  assert.deepEqual(ffboxReportsArgs({ game: 'unknown' }), { args: { limit: 20, offset: 0, game: 'unknown' } });
+  assert.match((ffboxReportsArgs({ game: 'ff2' }) as { error: string }).error, /game: ff .*, ffu .* or unknown/);
+});
+
+test('reports: twelve small ones in a row all arrive from an FFBox that is busy in between (w11158)', async (t) => {
+  const { pm, store, c } = await setup(t);
+  let asks = 0;
+  t.after(
+    onQuery(c, (q) => {
+      // Every second ask is busy, by either limit: FFBox's staged copies, or the portal's own query rate.
+      if (++asks % 2 === 0) return c.send({ type: 'query_result', id: q.id, what: q.what, ok: false, error: asks % 4 ? 'busy' : 'rate_limited' });
+      sendReport(c, q.id, Buffer.from(`report ${asks}`));
+    }),
+  );
+  const slept: number[] = [];
+  for (let i = 0; i < 12; i++) {
+    const r = await fetchFfboxReport(pm, store, { id: RID }, undefined, { leftMs: BUSY_WAIT_MS, sleep: async (ms) => slept.push(ms) });
+    assert.equal(r.records.length, 2);
+  }
+  assert.ok(slept.length >= 11);
+  assert.ok(slept.every((ms) => ms === 3_000));
+});
+
+test('reports: an FFBox that stays busy ends in a sentence with the reason and when to ask again; no other error waits (w11158)', async (t) => {
+  const { pm, store, c } = await setup(t);
+  let answer: Record<string, unknown> = { error: 'busy', reason: 'eight copies are held' };
+  t.after(onQuery(c, (q) => c.send({ type: 'query_result', id: q.id, what: q.what, ok: false, ...answer })));
+  let slept = 0;
+  const wait = () => ({ leftMs: BUSY_WAIT_MS, sleep: async (ms: number) => (slept += ms) });
+  await assert.rejects(fetchFfboxReport(pm, store, { id: RID }, undefined, wait()), /busy.*eight copies are held; waited 200 s here, ask again in about five minutes/);
+  assert.equal(slept, BUSY_WAIT_MS);
+  slept = 0;
+  answer = { error: 'busy' }; // an FFBox from before w11158 gives no reason
+  await assert.rejects(fetchFfboxReport(pm, store, { id: RID }, undefined, wait()), /busy.*at most eight copies.*ask again/);
+  slept = 0;
+  answer = { error: 'not_found' };
+  await assert.rejects(fetchFfboxReport(pm, store, { id: RID }, undefined, wait()), /not_found/);
+  assert.equal(slept, 0);
 });
 
 test('reports: listed live from FFBox, each report with its facts and files, headed as untrusted players\' data', async (t) => {
@@ -194,7 +231,7 @@ test('report: game ffu asks FFBox for an FFU report; ff asks as before (w5678)',
   await fetchFfboxReport(pm, store, { id: RID, game: 'ffu' });
   await fetchFfboxReport(pm, store, { id: RID, file: 'ffu.log', game: 'ff' });
   assert.deepEqual(asked, [{ id: RID, game: 'ffu' }, { id: RID, file: 'ffu.log' }]);
-  await assert.rejects(fetchFfboxReport(pm, store, { id: RID, game: 'ff1' }), /game: ff .* or ffu/);
+  await assert.rejects(fetchFfboxReport(pm, store, { id: RID, game: 'ff1' }), /game: ff .*, ffu .* or unknown/);
   assert.equal(asked.length, 2, 'a bad game asks nothing');
 });
 
@@ -253,7 +290,7 @@ test('no write path: the reports surface is two read-only queries and two inboun
   assert.deepEqual(Object.keys(CATALOG.fetch_ffbox_report).sort(), ['diagnosis', 'file', 'game', 'id', 'run'], 'the worker tool takes an id, its game and file names (and a diagnosis run), nothing else');
   const src = fs.readFileSync(new URL('./ffboxReports.ts', import.meta.url), 'utf8');
   assert.ok(!/\.send\(/.test(src), 'it sends no frame of its own');
-  assert.match(src, /queryTransfer\('report'/, 'the one thing it asks FFBox is the report query');
+  assert.match(src, /transferWhenFree\(providers, 'report'/, 'the one thing it asks FFBox is the report query');
 });
 
 test('w853: a report whose request was declined reads OBSOLETE, and a fixed one only FIXED', () => {
@@ -270,4 +307,17 @@ test('w853: a report whose request was declined reads OBSOLETE, and a fixed one 
   });
   assert.match(text, /- 20261008T213823Z-crash-fcd5598639: crash, diagnosed in FFBox conversation 752, OBSOLETE: declined in w720/);
   assert.match(text, /- 20261005T035612Z-crash-6102d405dc: crash, FIXED by w414$/m);
+});
+
+test('reports: with no game named, each game has its own section, and a named one is the only one asked for (w10217)', async () => {
+  const asked: unknown[] = [];
+  const ask = async (args: Record<string, number | string>) => {
+    asked.push(args.game);
+    return { what: 'reports', live: true, ok: true, data: { reports: args.game === 'unknown' ? [{ id: '20261003T120000Z-crash-00000000a1', kind: 'crash', game_problem: 'no game named' }] : [], offset: 0 } };
+  };
+  const both = await reportsView(ask, { kind: 'crash' });
+  assert.match(both, /0 FF1 report\(s\)[\s\S]*0 FFU report\(s\)/);
+  assert.match(await reportsView(ask, { game: 'unknown' }), /1 UNKNOWN GAME report\(s\)[\s\S]*NO KNOWN GAME: no game named/);
+  assert.deepEqual(asked, [undefined, 'ffu', 'unknown']);
+  assert.match(await reportsView(ask, { game: 'ff2' }), /got "ff2"/);
 });

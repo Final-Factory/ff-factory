@@ -9,6 +9,8 @@
 //   node server/userCli.ts probe --like LOGIN --by LOGIN           the same, holding the projects that login holds (w8913)
 //   node server/userCli.ts probe --projects IDS --owner ...      the same as the owner of final-factory (a member of the rest),
 //                                                                 its browser approved before it signs in (w8939)
+//   node server/userCli.ts probe --projects ID --open REFS ...  and open these files in that project as its page does (w11564):
+//                                                                 uploads/<session>/<id>, att_<id>, /srv/fff/review/<topic>/<file>
 //   node server/userCli.ts probe ... --browser NAME                and, while signed in, drive the portal in a real browser
 //                                                                 with e2e/probe/NAME.spec.ts at a desktop and a phone size;
 //                                                                 its stills become attachments (w8927, server/liveBrowser.ts)
@@ -37,9 +39,9 @@ import { DEVICE_COOKIE, Devices, newDeviceId } from './devices.ts';
 import { Projects } from './projects.ts';
 import { liveScript, runLive } from './liveBrowser.ts';
 import { PROBE_STILLS_DIR, stillsWaitSeconds, type ProbeStillsAnswer, type ProbeStillsRequest } from './probeStills.ts';
-import { describeProbe, parseProbeProjects, probe, probeName, type ProbeCheck } from './loginProbe.ts';
+import { describeProbe, parseProbeOpens, parseProbeProjects, probe, probeName, type ProbeCheck } from './loginProbe.ts';
 
-const USAGE = 'user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none|--like LOGIN --by LOGIN [--owner] [--browser NAME] | add ID --projects IDS --by LOGIN [--name NAME] | link ID [--hours N] --by LOGIN';
+const USAGE = 'user list | delete ID --by LOGIN [--members-only] | admin ID --by LOGIN [--off] | probe --projects IDS|none|--like LOGIN --by LOGIN [--owner] [--browser NAME] [--open REFS] | add ID --projects IDS --by LOGIN [--name NAME] | link ID [--hours N] --by LOGIN';
 const die = (msg: string, code = 2): never => {
   console.error(`user: ${msg}`);
   process.exit(code);
@@ -47,7 +49,7 @@ const die = (msg: string, code = 2): never => {
 
 let parsed;
 try {
-  parsed = parseArgs({ allowPositionals: true, strict: true, options: { by: { type: 'string' }, 'members-only': { type: 'boolean' }, off: { type: 'boolean' }, projects: { type: 'string' }, like: { type: 'string' }, name: { type: 'string' }, hours: { type: 'string' }, browser: { type: 'string' }, owner: { type: 'boolean' } } });
+  parsed = parseArgs({ allowPositionals: true, strict: true, options: { by: { type: 'string' }, 'members-only': { type: 'boolean' }, off: { type: 'boolean' }, projects: { type: 'string' }, like: { type: 'string' }, name: { type: 'string' }, hours: { type: 'string' }, browser: { type: 'string' }, open: { type: 'string' }, owner: { type: 'boolean' } } });
 } catch (e) {
   die(`${(e as Error).message} (${USAGE})`);
 }
@@ -57,6 +59,7 @@ const cfg = loadConfig();
 const waitSeconds = Number(process.env.FFF_USER_DELETE_WAIT_SEC) || 30;
 if (o.browser !== undefined && sub !== 'probe') die('--browser is for probe only');
 if (o.owner && sub !== 'probe') die('--owner is for probe only');
+if (o.open !== undefined && sub !== 'probe') die('--open is for probe only');
 
 if (sub === 'list') {
   if (args.length !== 1 || Object.keys(o).length) die('list takes nothing more');
@@ -157,6 +160,10 @@ if (sub === 'list') {
   const granted = parseProbeProjects(like ?? o.projects, all);
   if (typeof granted === 'string') die(granted);
   const ids = granted as string[];
+  // w11564: --open REFS, files to open in the one project it holds.
+  const opens = o.open === undefined ? [] : parseProbeOpens(o.open);
+  if (typeof opens === 'string') die(opens);
+  if (o.open !== undefined && ids.length !== 1) die('--open goes with --projects naming the one project to open them in');
   // w8939: --owner, the hub's owner (its owner-only pages, the master view's portal choice), a member of the rest.
   const owner = o.owner ? HUB_PROJECT : undefined;
   if (owner && o.like !== undefined) die('--owner goes with --projects, not --like');
@@ -201,7 +208,7 @@ if (sub === 'list') {
             return r.checks;
           }
         : undefined;
-    checks = await probe({ base, fetch, approveWaiting, readyMs, signedIn, device }, name, password, ids, all);
+    checks = await probe({ base, fetch, approveWaiting, readyMs, signedIn, device, opens: opens as string[] }, name, password, ids, all);
   } catch (e) {
     failed = (e as Error).message;
   } finally {

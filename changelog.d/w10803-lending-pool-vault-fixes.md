@@ -1,0 +1,5 @@
+- **Cell lending retry, remote-cell worker machine filter, Google-only pool owners, and Vault share UI (w10803, w10796 PR 4):**
+  - `server/cellProxy.ts`: transient `{ probe: true }` failures (`status === 0` or `5xx`, including 15 s timeouts / unreachable cells) no longer write `sent` (which suppressed retries for 10 min); probes now retry on a bounded short backoff (15 s -> 30 s -> 60 s).
+  - `server/claudeLending.ts` / `server/index.ts`: `lentFor` now sends entries to a remote cell when `machines` includes `*`, `cell.machine`, or any worker machine assigned to the project or reported as enrolled by the cell on `{ probe: true }`.
+  - `server/vault.ts` / `server/index.ts`: `poolPeople()` (`poolPeopleFrom`) and `agents.hasPool` (`hasClaudeFor(u) || hasAgyFor(u)`) now include owners of enabled `antigravity` (Google) sign-ins so Google-only owners can be selected in pool settings.
+  - `web/src/components/Vault.tsx`: exposed `share` (`owner` vs `anyone` / portal pool) in the Grant editor for existing vault entries and removed the stale `"No run uses it yet."` copy from the Antigravity sign-in panel.

@@ -107,7 +107,7 @@ function texts(agents: Agents): { sizes: Record<string, number>; ids: number } {
     ...topics,
   };
   const sizes = Object.fromEntries(Object.entries(all).map(([k, v]) => [k, Buffer.byteLength(v)]));
-  const ids = (descriptions + Object.values(topics).join('\n')).match(/(?<![\w/#-])w\d{3,5}(?![\w-])/g)?.length ?? 0;
+  const ids = (descriptions + Object.values(topics).join('\n')).match(/(?<![\w/#-])w\d{3,9}(?![\w-])/g)?.length ?? 0;
   return { sizes, ids };
 }
 

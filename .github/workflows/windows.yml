@@ -19,6 +19,15 @@ on:
       - '**/*.ps1'
       - 'machine/**'
       - 'server/noFollowDelete.test.ts'
+      - 'server/ownTempDelete.test.ts'
+      - 'server/ownTempDelete.ts'
+      - 'server/checkLane.ts'
+      - 'server/pipedChild.ts'
+      - 'server/planUsage.ts'
+      - 'server/planUsageThread.ts'
+      - 'server/pipedChild.test.ts'
+      - 'server/startChecks.ts'
+      - 'server/startChecksThread.ts'
       - 'server/uvWarm.test.ts'
       - 'scripts/worker/worker.ts'
       - 'scripts/worker/giveList.test.ts'
@@ -29,7 +38,17 @@ on:
       - 'package.json'
       - 'scripts/instance-priority.test.ts'
       - 'scripts/instance/new.ts'
+      - 'scripts/instance/priority.ts'
+      - 'scripts/instance-updater-priority.test.ts'
+      - 'scripts/instance-staged.test.ts'
+      - 'scripts/instance-self-update.test.ts'
+      - 'scripts/instance/staged.ts'
+      - 'scripts/instance-start-tree.test.ts'
+      - 'scripts/instance/startTree.ts'
+      - 'scripts/instance/update-all.ts'
+      - 'scripts/instance/register-updater.ps1'
       - 'scripts/join.test.ts'
+      - 'scripts/test-file-times.ts'
       - 'scripts/test-inflight-reporter.ts'
       - 'scripts/test-watchdog.test.ts'
       - 'scripts/test-watchdog.ts'
@@ -44,7 +63,43 @@ on:
       - 'scripts/worker/elevatedRun.ts'
       - 'scripts/worker/elevatedCheck.ts'
       - 'scripts/worker/portalSsh.ts'
+      - 'server/cellUpdate.ts'
+      - 'server/cellUpdateLookup.test.ts'
       - 'server/cleanup.test.ts'
+      - 'server/w11008RareClones.test.ts'
+      - 'server/w11008DamagedClones.test.ts'
+      - 'server/test/rareClones.fixtures.ts'
+      - 'server/w11265TestReposAside.test.ts'
+      - 'machine/testReposAside.ts'
+      - 'server/w11194CleanupTurns.test.ts'
+      - 'server/w11194CleanupLastLook.test.ts'
+      - 'server/w11194LockedTemp.test.ts'
+      - 'server/w11194ClosedTempPack.test.ts'
+      - 'machine/closedTempPack.ts'
+      - 'server/w11194SaidDone.test.ts'
+      - 'server/saidDone.ts'
+      - 'server/installLeftovers.ts'
+      - 'scripts/cleanupTurnsTestKit.ts'
+      - 'server/w11484TerminalWindows.test.ts'
+      - 'server/w11484HiddenRunnerStart.test.ts'
+      - 'server/w11194KnownFolders.test.ts'
+      - 'server/w11194Worktrees.test.ts'
+      - 'server/w11194WorktreesKept.test.ts'
+      - 'server/w11194WorktreesHeld.test.ts'
+      - 'server/w11491PlacedPaths.test.ts'
+      - 'server/w11491PlacedTestKit.ts'
+      - 'server/w11194WorktreeSiblings.test.ts'
+      - 'scripts/worktreeWorldTestKit.ts'
+      - 'server/borrowers.ts'
+      - 'server/renameAway.ts'
+      - 'server/w11022LocalRemotes.test.ts'
+      - 'server/w11039GitFailsOnce.test.ts'
+      - 'server/w11039GitNotRun.test.ts'
+      - 'server/w11039GitNotRunPass.test.ts'
+      - 'server/w10337PausedClones.test.ts'
+      - 'machine/pausedClones.ts'
+      - 'machine/moveRescue.ts'
+      - 'machine/ownPush.ts'
       - 'server/cleanup.ts'
       - 'server/agentTools.ts'
       - 'server/copyTree.test.ts'
@@ -53,12 +108,22 @@ on:
       - 'server/firefox.test.ts'
       - 'server/hostWatch.test.ts'
       - 'server/ffuSlotLease.test.ts'
+      - 'server/w11639FfuTakeSavesWork.test.ts'
+      - 'server/w11639FfuTakeRefuses.test.ts'
+      - 'server/w11639TestKit.ts'
       - 'server/junctionDelete.test.ts'
       - 'server/junctionRmWarn.test.ts'
       - 'server/junctionRmWarn.ts'
       - 'server/leftovers.test.ts'
+      - 'server/nodeOrphans.test.ts'
+      - 'server/w11614LeftoverDaemon.test.ts'
+      - 'server/w11620BuildTemp.test.ts'
+      - 'server/buildTemp.ts'
+      - 'server/saveWork.ts'
       - 'server/machineDeploy.ts'
       - 'server/machineDeployWin.test.ts'
+      - 'server/machineDeployWinInstall.test.ts'
+      - 'server/test/machineDeployWin.fixtures.ts'
       - 'server/machineDeployWin.ts'
       - 'server/workerSsh.test.ts'
       - 'server/workerSsh.ts'
@@ -109,7 +174,11 @@ on:
       - 'server/remoteGuard.test.ts'
       - 'server/remoteGuard.ts'
       - 'server/republish.test.ts'
+      - 'server/agentGit.ts'
+      - 'server/lowStart.ts'
       - 'server/safeGit.ts'
+      - 'server/fenceGuard.ts'
+      - 'server/fencedFiles.ts'
       - 'server/saveWork.ts'
       - 'server/switchBranch.ts'
       - 'scripts/testEnv.test.ts'
@@ -133,6 +202,7 @@ on:
       - 'server/agentNode.test.ts'
       - 'server/agentNode.ts'
       - 'server/storeLock.test.ts'
+      - 'server/system.ts'
       - 'server/gitHooks/**'
       - 'server/testPowershell.ts'
       - 'server/transcriptLabels.test.ts'
@@ -185,13 +255,16 @@ jobs:
     # its 900 s (runs 48270546835, 48514262061, 48520748743, 48524147438, 2026-12-09/10) and the watchdog ended shard 2
     # with no test failing on three of the four; server/ffuSlots.test.ts alone took 706-764 s on the runner (real git, 99
     # tests one after another), so no shard count gets the shard that holds it under 15 min with room.
-    name: Windows tests (${{ (github.event_name == 'schedule' || inputs.all) && 'the whole suite, ' || '' }}${{ matrix.shard }}/${{ (github.event_name == 'schedule' || inputs.all) && 6 || 4 }})
+    # w11650: the listed files in six shards too. The list had grown to 157 files, and a quarter's whole job took 4.3-8.6 min
+    # on green pull requests of 2026-12-27 against the step's 8 min watchdog, which ended a shard with no test failing (run
+    # 52066325235).
+    name: Windows tests (${{ (github.event_name == 'schedule' || inputs.all) && 'the whole suite, ' || '' }}${{ matrix.shard }}/6)
     runs-on: windows-latest
     timeout-minutes: 27
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON((github.event_name == 'schedule' || inputs.all) && '[1, 2, 3, 4, 5, 6]' || '[1, 2, 3, 4]') }}
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -222,7 +295,7 @@ jobs:
           ALL: ${{ github.event_name == 'schedule' || inputs.all }}
           FF_TEST_FILE_TIMES: ${{ runner.temp }}/file-times.json
         run: |
-          shard=(--test-shard=${{ matrix.shard }}/$([ "$ALL" = true ] && echo 6 || echo 4))
+          shard=(--test-shard=${{ matrix.shard }}/6)
           if [ "$ALL" = true ]; then
             files=(server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts)
           else
@@ -260,7 +333,8 @@ jobs:
           [ -z "$left" ] || { echo "$left" | head -50; echo "::error::the tests changed or left files in the repo (w6864)"; exit 1; }
       - name: Test files' time (the slowest, a file whose process outlives its tests, and a listed file too long for its shard)
         # w7156: on the listed run too. A listed file runs its tests one after another, so one long file sets its shard's
-        # time: past 180 s (the longest on 2026-11-29 took 110-148 s, server/machineDeployWin.test.ts), split it.
+        # time: past 180 s (the longest on 2026-11-29 took 110-148 s, server/machineDeployWin.test.ts), split it. Past two
+        # thirds of that the step warns by name and passes (w11306): act then, not on the pull request it turns red.
         if: always()
         shell: bash
         env:

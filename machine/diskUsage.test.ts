@@ -708,7 +708,7 @@ test('runWalk: after stopWalks no walker is spawned; a new DiskUsage lets walker
   const r = await runWalk({ cmd: 'x', args: [], how: 'test' }, { root: '/r', depth: 1, budgetMs: 1000, workMs: 100, restMs: 100, skip: [] }, ((() => {
     calls++;
     throw new Error('spawned');
-  }) as unknown) as typeof import('node:child_process').spawn);
+  }) as unknown) as typeof import('../server/spawnThread.ts').execFileOffThread);
   assert.equal(calls, 0);
   assert.match(r.error ?? '', /shutting down/);
   const appDir = tmp();
@@ -717,7 +717,7 @@ test('runWalk: after stopWalks no walker is spawned; a new DiskUsage lets walker
     const r2 = await runWalk({ cmd: 'x', args: [], how: 'test' }, { root: '/r', depth: 1, budgetMs: 1000, workMs: 100, restMs: 100, skip: [] }, ((() => {
       calls++;
       throw new Error('spawned');
-    }) as unknown) as typeof import('node:child_process').spawn);
+    }) as unknown) as typeof import('../server/spawnThread.ts').execFileOffThread);
     assert.equal(calls, 1, 'spawned once a new DiskUsage exists');
     assert.match(r2.error ?? '', /spawned/);
   } finally {

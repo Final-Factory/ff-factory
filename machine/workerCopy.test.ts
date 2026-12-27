@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { LOCK_PYTHON } from './writeLock.ts';
 import { LOW_COPY_SCRIPT, isLinkAt, linkIn, plainDirAt, workerCopier, writeFileSafe, type Ran } from './workerCopy.ts';
 
 function tmp(t: TestContext): string {
@@ -114,11 +115,15 @@ test('macOS runs cp inside the Seatbelt fence with its read rules on; Linux unde
   assert.equal(ran[0][0], '/usr/bin/sandbox-exec');
   assert.ok(ran[0][1].includes('/bin/cp'), ran[0][1].join(' '));
   await workerCopier({ platform: 'linux', linuxLock: () => ['--rw', '/w'], run, removeTree: rm })(path.join(d, 'src'), path.join(d, 'dst2'), { links: 'keep' });
-  assert.equal(ran[1][0], 'python3');
+  assert.equal(ran[1][0], LOCK_PYTHON);
   assert.deepEqual(ran[1][1].slice(1), ['--rw', '/w', '--rw', d, '--', 'cp', '-a', '--reflink=auto', path.join(d, 'src'), path.join(d, 'dst2')]);
   await assert.rejects(workerCopier({ platform: 'win32', run, removeTree: rm })(path.join(d, 'src'), path.join(d, 'dst3'), { links: 'keep' }), /no Low node/);
   await workerCopier({ platform: 'win32', lowNode: () => 'C:/low/node.exe', run, removeTree: rm })(path.join(d, 'src'), path.join(d, 'dst4'), { links: 'refuse' });
   assert.deepEqual(ran[2], ['C:/low/node.exe', ['-e', LOW_COPY_SCRIPT, path.join(d, 'src'), path.join(d, 'dst4'), 'refuse']]);
+  // w9796: the daemon's Low node copy is made off its event loop: an answer that comes later is awaited
+  await workerCopier({ platform: 'win32', lowNode: async () => 'C:/low/node2.exe', run, removeTree: rm })(path.join(d, 'src'), path.join(d, 'dst5'), { links: 'keep' });
+  assert.equal(ran[3][0], 'C:/low/node2.exe');
+  await assert.rejects(workerCopier({ platform: 'win32', lowNode: async () => undefined, run, removeTree: rm })(path.join(d, 'src'), path.join(d, 'dst6'), { links: 'keep' }), /no Low node/);
 });
 
 test('LOW_COPY_SCRIPT walks the tree without entering a link: keep makes it again, refuse ends with exit 3', async (t) => {
@@ -132,4 +137,11 @@ test('LOW_COPY_SCRIPT walks the tree without entering a link: keep makes it agai
   assert.equal(fs.readFileSync(path.join(d, 'k', 'a', 'f'), 'utf8'), 'one');
   assert.equal(isLinkAt(path.join(d, 'k', 'a', 'out')), true);
   assert.equal(node(path.join(d, 'r'), 'refuse').status, 3);
+});
+
+test("w11580: a failed Windows copy's error names its cause, not the last lines of node's stack", async (t) => {
+  const d = tmp(t);
+  put(path.join(d, 'src', 'f'));
+  put(path.join(d, 'dst'), 'in the way');
+  await assert.rejects(workerCopier({ platform: 'win32', lowNode, run: realRun, removeTree: async () => {} })(path.join(d, 'src'), path.join(d, 'dst'), { links: 'keep' }), /failed \(1\): Error: EEXIST/);
 });

@@ -35,6 +35,10 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'hostGuard.cleanup.everyMinutes': 45,
   'hostGuard.cleanup.softFreeGB': 70,
   'hostGuard.cleanup.mediaDays': 9,
+  'dataGuard.retainDays': 30,
+  'dataGuard.pruneAtUsedPercent': 80,
+  'dataGuard.deleteChats': false,
+  'dataGuard.movePauseDays': 3,
   'machines.cleanup.everyMinutes': 45,
   'machines.cleanup.softFreeGB': 70,
   'hostGuard.cleanup.staleOutput': { tempHours: 12 },
@@ -48,18 +52,30 @@ const SAMPLES: Record<SettableKey, unknown> = {
   machineLinkTailnet: 'off',
   agentAccount: 'on',
   movedAwayWorkers: 'on',
+  cardReview: 'log',
   moveRescue: { default: 'warn' },
   checkoutPin: { machines: { lothdesktop: 'warn' } },
   portalSsh: { machines: { lothdesktop: 'enforce' } },
-  placementAgentCount: 'on',
   tmpWriteFence: 'warn',
   ffuSlotFence: 'warn',
   junctionRmFence: 'warn',
+  opsReadOnlyGuard: 'off',
   lostCheckIns: 'warn',
   lightSweepLeft: 'off',
+  ciQueueConflicts: 'off',
+  ciQueueScale: 'off',
+  ciOnceGreenFirst: 'off',
+  ciDeathSpiralAlert: 'off',
+  ciEarlyConflictFront: 5,
+  ciFreshRecheckMax: 1,
+  ciClashCheck: 'off',
+  lightFolderCap: { machines: { lothdesktop: 20 } },
+  folderSaves: 'warn',
+  looseAttachments: 'on',
   privacyGuards: false,
   'claudeAccounts.dispatcher': 'pool:ben',
   'machines.githubFromVault': true,
+  'machines.githubVaultOnly': true,
   'machines.activityPause.enabled': true,
   'machines.activityPause.idleMinutes': 30,
   'machines.personPlay.enabled': false,
@@ -87,6 +103,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'providers.ffbox.devRequests': { enabled: true },
   'intake.ffbox': { enabled: true },
   'intake.reviewers': ['ben'],
+  'intake.bugThreads.coverage.file': false,
   'intake.nightly.enabled': true,
   'intake.nightly.run': { enabled: true },
   'intake.nightly.review': { enabled: true },
@@ -133,7 +150,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
 };
 
 /** Keys that take a machine id (they are kept per machine). */
-const PER_MACHINE = (k: SettableKey) => k === 'machines.githubFromVault' || k.startsWith('machines.activityPause.') || k.startsWith('machines.personPlay.') || (k.startsWith('machines.cleanup.') && k !== 'machines.cleanup.staleOutput');
+const PER_MACHINE = (k: SettableKey) => k === 'machines.githubFromVault' || k === 'machines.githubVaultOnly' || k.startsWith('machines.activityPause.') || k.startsWith('machines.personPlay.') || (k.startsWith('machines.cleanup.') && k !== 'machines.cleanup.staleOutput');
 
 const freshConfig = () => ({ voice: { vocabulary: [], ttsVoice: 'af_heart', device: 'auto' }, hostGuard: { cleanup: {} }, protectedPaths: ['C:/live/game'], sandboxRoot: 'F:/ffsb', standingRoot: 'F:/ffsb/_agents', dataDir: 'C:/app/data', repo: { basePath: 'C:/ffsb/_base' }, worker: {}, orchestrator: {} }) as unknown as Config;
 

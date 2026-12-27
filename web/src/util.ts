@@ -1,10 +1,10 @@
-import { createContext, useContext, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { createContext, useContext, useMemo, useSyncExternalStore } from 'react';
 import { agentState, type AgentState, type WaitKind } from '../../shared/agentState.ts';
 import { PAUSED_STATE, unavailableAs } from '../../shared/availability.ts';
 import { portalHash, portalViewOf } from '../../shared/ledgerScope.ts';
 import { ledgerGlance, workLiveAll, type WorkLive } from '../../shared/workState.ts';
 import { agentQueueAll, agentQueueFacts, queueWaitsAll, type AgentQueue, type QueueWait } from '../../shared/queueWaits.ts';
-import type { AppState, BenchLock, AppVersion, CompactionTrigger, ImageInput, Machine, MachineSandbox, MaxSummary, PermissionMode, PersonPlayReport, Provider, Sandbox, SessionInfo, WorkItem, WorkStatus, SessionStatus, UnityState, SandboxStatus, StandingAgent, StandingRunOutcome, StandingTrigger } from '../../shared/types';
+import type { AppState, BenchLock, AppVersion, CompactionTrigger, ImageInput, Machine, MachineSandbox, MaxSummary, PermissionMode, PersonPlayReport, Provider, Sandbox, SessionInfo, WorkItem, WorkStatus, SessionStatus, UnityState, StandingAgent, StandingRunOutcome, StandingTrigger } from '../../shared/types';
 import { computerName, displayName, isUnused } from '../../shared/labels';
 import { questionFor } from '../../shared/types';
 import { playGlance } from '../../shared/personPlay';
@@ -89,14 +89,67 @@ export function fmtClock(iso: string): string {
   return isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
-/** Re-render every `ms` so relative times stay fresh. */
+interface ClockBucket {
+  now: number;
+  listeners: Set<() => void>;
+  timer?: ReturnType<typeof setInterval>;
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => number;
+}
+const clockBuckets = new Map<number, ClockBucket>();
+let visibilityHooked = false;
+
+function hookClockVisibility() {
+  if (visibilityHooked || typeof document === 'undefined') return;
+  visibilityHooked = true;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    const now = Date.now();
+    for (const b of clockBuckets.values()) {
+      if (!b.listeners.size) continue;
+      b.now = now;
+      b.listeners.forEach((l) => l());
+    }
+  });
+}
+
+function getClock(ms: number): ClockBucket {
+  let b = clockBuckets.get(ms);
+  if (!b) {
+    const listeners = new Set<() => void>();
+    const bucket: ClockBucket = {
+      now: Date.now(),
+      listeners,
+      getSnapshot: () => bucket.now,
+      subscribe: (listener: () => void) => {
+        hookClockVisibility();
+        listeners.add(listener);
+        if (!bucket.timer) {
+          bucket.timer = setInterval(() => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            bucket.now = Date.now();
+            listeners.forEach((l) => l());
+          }, ms);
+        }
+        return () => {
+          listeners.delete(listener);
+          if (!listeners.size && bucket.timer) {
+            clearInterval(bucket.timer);
+            bucket.timer = undefined;
+          }
+        };
+      },
+    };
+    clockBuckets.set(ms, bucket);
+    b = bucket;
+  }
+  return b;
+}
+
+/** Re-render every `ms` so relative times stay fresh; shared per interval and paused while the tab is hidden. */
 export function useNow(ms = 15000): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), ms);
-    return () => clearInterval(t);
-  }, [ms]);
-  return now;
+  const clock = getClock(ms);
+  return useSyncExternalStore(clock.subscribe, clock.getSnapshot);
 }
 
 // ---------- status vocab ----------
@@ -153,17 +206,6 @@ export function machineLabel(m: Machine): string {
   if (m.status === 'error') return 'Error';
   if (m.online && m.pause?.paused) return PAUSED_STATE;
   return m.online ? 'Online' : 'Offline';
-}
-
-/** Why a machine is paused (w1532: its tray app, its schedule or a person in use), in two words; undefined while it runs. */
-export function pauseGlance(m: Pick<Machine, 'pause'> | undefined): string | undefined {
-  const p = m?.pause;
-  if (!p?.paused) return undefined;
-  return `paused (${p.reason === 'activity' ? 'in use' : p.reason === 'schedule' ? 'schedule' : 'by hand'})`;
-}
-
-export function sandboxTone(s: SandboxStatus): Tone {
-  return s === 'ready' ? 'green' : s === 'error' ? 'red' : 'blue';
 }
 
 // ---------- standing agents ----------
@@ -316,6 +358,16 @@ export const isOpenWork = (w: Pick<WorkItem, 'status'>) => w.status === 'new' ||
 
 export { chatOwner, otherChats } from './chatRows.ts';
 
+const utilSessionIndexes = new WeakMap<SessionInfo[], Map<string, SessionInfo>>();
+function sessionsMap(sessions: SessionInfo[]): Map<string, SessionInfo> {
+  let m = utilSessionIndexes.get(sessions);
+  if (!m) {
+    m = new Map(sessions.map((s) => [s.id, s]));
+    utilSessionIndexes.set(sessions, m);
+  }
+  return m;
+}
+
 /**
  * What each open or stalled request is doing now (shared/workState.ts, w418), from the page's own sessions: it follows them
  * live. A message held in the send queue shows from the session's own copy (queuedSend), and a Queued request while a
@@ -340,7 +392,7 @@ export function useWorkLive(app: AppState, work: readonly WorkItem[], now: numbe
   const waitKey = useMemo(() => JSON.stringify(queueWaitsAll(app.machineStats)), [app.machineStats]);
   const waits = useMemo(() => JSON.parse(waitKey) as QueueWait[], [waitKey]);
   return useMemo(() => {
-    const byId = new Map(app.sessions.map((s) => [s.id, s]));
+    const byId = sessionsMap(app.sessions);
     // w1841: the workers a release build paused, as the server reads them.
     const holds = app.buildHolds;
     return workLiveAll(work, {
@@ -356,6 +408,8 @@ export function useWorkLive(app: AppState, work: readonly WorkItem[], now: numbe
       ...(app.roomSlots ? { roomSlots: app.roomSlots } : {}),
       ...(holds ? { buildHold: (id: string) => holds[id] } : {}),
       away: Object.fromEntries(app.machines.flatMap((m) => { const a = unavailableAs(m); return a ? [[m.id, a] as const] : []; })),
+      // w11625: the page is not told of an update that runs; a computer it takes down reads offline.
+      notNow: (id: string) => (app.machines.some((m) => m.id === id && !m.online) ? `${id} is offline` : undefined),
       benchLock: (id: string) => locks.get(id),
       queueWaits: waits,
       now,
@@ -407,11 +461,6 @@ export function sameTitle(a: string, b: string): boolean {
   return shared / Math.min(A.size, B.size) >= 0.75;
 }
 
-/** The agent that says most about a place: one waiting on the user, else one working, else the newest. */
-export function leadSession(sessions: SessionInfo[]): SessionInfo | undefined {
-  return sessions.find((s) => s.pendingPermissions.length > 0) ?? sessions.findLast(isBusy) ?? sessions.findLast((s) => s.status === 'error') ?? sessions.at(-1);
-}
-
 const firstLine = (s: string | undefined) => s?.split('\n').find((l) => l.trim())?.trim();
 
 function agentsGlance(name: string, sessions: SessionInfo[], attention: number, unity?: Sandbox['unity'], unused = false): Glance {
@@ -443,6 +492,8 @@ export function machineSandboxGlance(sb: MachineSandbox, sessions: SessionInfo[]
   if (sb.status === 'deleting') return { tone: 'blue', label: 'Deleting', detail: sb.statusDetail, attention, progress: true };
   if (sb.status === 'cleanup') return { tone: 'blue', label: 'Cleanup', detail: sb.statusDetail, attention, progress: true };
   if (sb.status === 'error') return { tone: 'red', label: 'Failed', detail: firstLine(sb.statusDetail), attention };
+  // w11587: a light folder another portal on that computer made.
+  if (sb.otherPortal && !sessions.length) return { tone: 'grey', label: "Another portal's", attention };
   // Free when nobody works there (w575: the label is the sandbox's name and says nothing about use).
   return agentsGlance(sb.id, sessions, attention, sb.unity, sessions.length === 0);
 }
@@ -460,13 +511,22 @@ export function machineGlance(m: Machine, sessions: SessionInfo[], now: number, 
   return g.label === 'Idle' || g.label === 'No agents' ? { ...g, tone: 'green', label: 'Online' } : g;
 }
 
+/** What to say while FFBox is not online: "not known" when the project's portal it is linked to does not say (w11558). */
+export const providerOffWord = (p: Provider): string => (p.home?.state === 'unknown' ? 'not known' : 'offline');
+
 /**
  * FFBox at a glance: switched off, waiting for its connector, offline, updates failing (a checkout its self-updater
  * cannot update, or an updater that has stopped running: shared/updaterHealth.ts), or online with its free slots.
  */
 export function providerGlance(p: Provider, now: number): Glance {
+  if (p.home) {
+    const where = `in ${p.home.name}'s portal`;
+    if (p.home.state === 'unknown') return { tone: 'grey', label: 'Not known', detail: `${p.home.name}'s portal does not say`, attention: 0 };
+    const seen = p.lastSeen ? `seen ${fmtRelative(p.lastSeen, now)}` : 'never connected';
+    return { tone: p.home.state === 'online' ? 'green' : 'red', label: p.home.state === 'online' ? 'Online' : 'Offline', detail: `${where}, ${seen}`, attention: 0 };
+  }
   if (!p.enabled) return { tone: 'grey', label: 'Switched off', attention: 0 };
-  if (!p.tokenSet) return { tone: 'amber', label: 'No connector token', attention: 0 };
+  if (!p.tokenSet) return { tone: 'amber', label: 'No connector token', detail: p.tokenProblem, attention: 0 };
   if (!p.online) return { tone: p.lastSeen ? 'red' : 'grey', label: p.lastSeen ? 'Connector offline' : 'Waiting for the connector', detail: p.lastSeen ? `seen ${fmtRelative(p.lastSeen, now)}` : undefined, attention: 0 };
   const u = updaterHealth(p.updater, now);
   if (u && u.state !== 'ok') return { tone: 'red', label: 'Updates failing', detail: u.line.replace(/^FFBox updates failing: /, ''), attention: 0 };

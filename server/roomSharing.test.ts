@@ -14,7 +14,7 @@ const GB = 1024 ** 3;
  * wait until it drops below 85%), 6 of 10 agents" while the ledger said "but lothdesktop has room" (lothsahn: "(and I don't
  * see any room on LothDesktop)").
  */
-const LOTH_0447: Computer = { id: 'lothdesktop', online: true, live: 6, midTurn: 5, maxAgents: 10, sandboxes: 6, maxSandboxes: 6, freeSandboxes: 0, memUsedBytes: Math.round(0.91 * 64 * GB), memTotalBytes: 64 * GB, editors: 4, maxEditors: 4, agentSeats: 3 };
+const LOTH_0447: Computer = { id: 'lothdesktop', online: true, live: 6, midTurn: 5, maxAgents: 20, sandboxes: 6, maxSandboxes: 6, freeSandboxes: 0, memUsedBytes: Math.round(0.91 * 64 * GB), memTotalBytes: 64 * GB, editors: 4, maxEditors: 4, agentSeats: 3 };
 const M5: Computer = { id: 'm5', online: true, live: 0, midTurn: 0, maxAgents: 6, sandboxes: 3, maxSandboxes: 3, freeSandboxes: 3, memUsedBytes: 20 * GB, memTotalBytes: 64 * GB, editors: 0, maxEditors: 2, agentSeats: 6 };
 
 /** The ids a Capacity block line calls ROOM (a held one too: "ROOM n% but HELD"), read back from the block's text. */
@@ -66,14 +66,14 @@ test("w1089: a held computer (the m5 held for Ben's testing) takes no work, game
 
 test('w1089: a flag explains itself hours later: roomNow keeps each computer\'s numbers at that moment', () => {
   const r = roomNow([{ ...LOTH_0447, memUsedBytes: 40 * GB, freeSandboxes: 2 }]);
-  assert.equal(r.detail?.lothdesktop, '2 of 6 sandboxes free, 5 agents mid-turn of 10 (6 live), RAM 63%');
+  assert.equal(r.detail?.lothdesktop, '2 of 6 sandboxes free, 5 agents mid-turn of 20 (6 live), RAM 63%');
 });
 
 test('w1098: work that needs no editor goes by agent slot alone: no free game sandbox, no editor and high RAM do not matter; the agent cap, seats, holds and avoids do', () => {
-  // LothDesktop at 04:47: BUSY for game work, an agent slot free (5 of 10 mid-turn, 3 seats left).
+  // LothDesktop at 04:47: BUSY for game work, an agent slot free (5 of 20 mid-turn, 3 seats left).
   assert.equal(hasRoom(LOTH_0447), false);
   assert.equal(hasAgentRoom(LOTH_0447), true);
-  assert.deepEqual(agentBusyReasons({ ...LOTH_0447, midTurn: 10 }), ['10 agents mid-turn of 10']);
+  assert.deepEqual(agentBusyReasons({ ...LOTH_0447, midTurn: 20 }), ['20 agents mid-turn of 20', 'RAM 91% used with 20 of 20 agents mid-turn']);
   assert.deepEqual(agentBusyReasons({ ...LOTH_0447, agentSeats: 0 }), ['no agent seat in any sandbox']);
   assert.deepEqual(agentBusyReasons({ ...LOTH_0447, online: false }), ['offline']);
   assert.equal(hasAgentRoom({ ...LOTH_0447, agentSeats: undefined }), true, 'seats unknown: a seat');
@@ -85,11 +85,11 @@ test('w1098: work that needs no editor goes by agent slot alone: no free game sa
   assert.match(nonGameLine(both, undefined, { hold: { m5: 'Ben testing' } }), /: lothdesktop \(the only one with room; m5 is held \(Ben testing\)\)/);
   assert.match(nonGameLine(both, undefined, { avoid: { m5: 'Ben tests there' } }), /: lothdesktop \(/);
   assert.match(nonGameLine(both, undefined, { prefer: ['m5'] }), /: m5 \(first with room in placement\.prefer/);
-  assert.equal(nonGameLine([{ ...LOTH_0447, midTurn: 10 }]), 'No computer has an agent slot for non-game work now.');
+  assert.equal(nonGameLine([{ ...LOTH_0447, midTurn: 20 }]), 'No computer has an agent slot for non-game work now.');
   assert.equal(nonGameLine([M5], undefined, { hold: { m5: 'Ben testing' } }), 'No computer has an agent slot for non-game work now (m5 has room but is held (Ben testing)).');
   // The capacity block says it beside the game verdict, on the same line, and ends with the non-game line.
   const block = capacityLines(both);
-  assert.match(block.find((l) => l.startsWith('- lothdesktop'))!, /BUSY \(RAM 91% used.*; agent slot: free \(5 of 10 mid-turn\)$/);
+  assert.match(block.find((l) => l.startsWith('- lothdesktop'))!, /BUSY \(RAM 91% used.*; agent slot: free \(5 of 20 mid-turn\)$/);
   assert.match(block.at(-1)!, /^Next non-game work /);
   assert.match(placementHint('lothdesktop', both, undefined, {}, undefined, 'agent') ?? '', /^ Note: lothdesktop has \d+% room; the next new non-game work goes to m5/);
 });

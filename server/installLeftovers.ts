@@ -1,8 +1,11 @@
 import fs from 'node:fs';
+import { hasCleanSuffix, packUnchecked, withoutCleanSuffix } from './renameAway.ts';
+import os from 'node:os';
 import path from 'node:path';
-import { dropNested, hasLocalWork, localWorkWhy, neverDelete, unpushedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
+import type { FfuFloorMode } from './ffuFloor.ts';
+import { GIT_NOT_RUN, GIT_REFUSED, dropNested, hasRealCommits, localWorkWhy, isRepoAt, neverDelete, emptyRepo, reposUnder, unpushedWorkWhy, closedWorkWhy, norm, sessionRelaxed, sizeOf, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type RepoVerdictCache } from './cleanup.ts';
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
-import { expandShortNamesAsync, mentions, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
+import { expandShortNamesAsync, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
 import { isLink } from './fsLink.ts';
 import { gitIgnores, strayCargoOutput } from './cleanupFolders.ts';
@@ -12,8 +15,12 @@ import { benchQueueDir } from '../machine/benchQueue.ts';
 import { benchLockDir, pidAlive } from '../machine/benchLock.ts';
 import { bootFor, lockDeadSinceBoot, oursFor } from '../machine/pids.ts';
 import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine/benchRunners.ts';
-import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
+import { FFU_SLOTS_DIR, readSlotState, readSlotStateStrict } from '../machine/ffuSlots.ts';
 import { cargoUnitHashes, idleLeafDirs, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
+import { daemonPlayerCacheAsk, judgePlayerCache, PLAYER_CACHE_RULE_NAME } from './playerCacheRule.ts';
+import { SMALL_LEAVING_RULE, smallLeavings } from './smallLeavings.ts';
+import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
+import { redactTokenShapes } from '../shared/secretShapes.ts';
 
 /**
  * Leftovers inside the install folder (w899, docs/self-recovery.md "Install-folder leftovers"): what w876 had to remove
@@ -206,6 +213,13 @@ export interface InstallLeftoverSettings {
    */
   ffuSlotLowMode: 'trim' | 'whole';
   /**
+   * w10337 (server/ffuFloor.ts): keep the free space a new FFU worker needs. 'on': passes start above that floor, and a pass still
+   * under it at its end takes released slots' whole targets, the longest unwritten first, until it is met. 'warn': the same, but
+   * that last step only says what it would take. 'off': neither, as before w10337.
+   * A daemon runs 'on' unless daemon.json says otherwise (runnerFirstSettings); the default here, for a caller that says nothing, is 'warn'.
+   */
+  ffuFloorMode: FfuFloorMode;
+  /**
    * w9544 (building on w9542): dead-leftover rules for strictly unreusable leftovers that never touch warm caches:
    * stale ParrelSync clones (`<slot>_clone_<N>`), stray sibling cargo targets inside an ffu slot (`target-*` with
    * CACHEDIR.TAG), and old git-ignored `cicd/builds` in a sandbox.
@@ -214,6 +228,33 @@ export interface InstallLeftoverSettings {
    * 'on': deletes verified dead leftovers.
    */
   deadLeftoversMode: 'off' | 'warn' | 'on';
+  /**
+   * w10356: on a low pass, a nested cargo target of an ffu slot (NESTED_TARGETS, made by ffu's own check scripts) goes whole once
+   * nothing uses it and nothing wrote it for `ffuNestedSettleMinutes`, though the slot is held and a build or a test runs from the
+   * rest of its target. 'off': never (the way back, daemon.json `ffuNestedTargetMode`). 'warn': listed only. 'on': removed.
+   * A daemon runs 'on' unless daemon.json says otherwise (runnerFirstSettings); the default here, for a caller that says nothing, is 'warn'.
+   */
+  ffuNestedTargetMode: 'off' | 'warn' | 'on';
+  /**
+   * w10337: an ffu slot's own target/ that cargo never tagged (isSlotCargoTarget), judged by the slot rules like a tagged one.
+   * 'on' (the default): removed. 'warn': what would go is listed. 'off': never looked at, as before (the way back, daemon.json
+   * `ffuUntaggedTargetMode`).
+   */
+  ffuUntaggedTargetMode: 'off' | 'warn' | 'on';
+  /** How long nothing may have written a nested target: longer than the head build a check script runs between its base build and its use. */
+  ffuNestedSettleMinutes: number;
+  /**
+   * w10361: individual entries inside an FFU runner's `_work/_temp/` that predate the current job (with a safety margin) and
+   * that no running process uses go even while Runner.Worker runs a job. 'off': disabled (daemon.json `runnerTempMode`).
+   * 'warn': listed only (default for warn-first rollout). 'on': removed.
+   */
+  runnerTempMode: 'off' | 'warn' | 'on';
+  /**
+   * w10361: replaced tool copies (`<root>/tools/<tool>.old-<ts>` with the live `<tool>` beside it, and `<root>/cache/uv-old-<ts>`)
+   * at least an hour old once nothing runs from them. 'off': disabled (daemon.json `oldToolsMode`).
+   * 'warn': listed only (default for warn-first rollout). 'on': removed.
+   */
+  oldToolsMode: 'off' | 'warn' | 'on';
   /** Stale ParrelSync clones (`<slot>_clone_<N>`) untouched this many days with no running editor go (w9542/w9544). */
   parrelSyncCloneDays: number;
   /** Stray sibling cargo targets inside an ffu slot (`slot<N>/<name>` with CACHEDIR.TAG, not `target/`) untouched this many hours go (w9542/w9544). */
@@ -228,6 +269,15 @@ export interface InstallLeftoverSettings {
   playerCacheKeep: number;
   /** w9594: hours an excess <root>/player-cache/ entry must be untouched before removal (low pass uses lowCacheSettleMinutes). */
   playerCacheUntouchedHours: number;
+  /**
+   * w11176, w11366: the shared rule for cached players (playerCacheRule.ts), which `ff-leftovers` asks too. 'on' (the daemon
+   * default everywhere except m5): it alone decides, in place of playerCacheKeep and playerCacheUntouchedHours. 'warn' (the
+   * default for callers that say nothing and on m5 under Ben's hold): those two decide and the pass lists what the shared rule
+   * would take. 'off': those two alone (daemon.json `playerCacheMode`).
+   */
+  playerCacheMode: 'off' | 'warn' | 'on';
+  /** w11175: the small leavings (smallLeavings.ts). 'warn' (the default): listed, nothing goes; 'on': they go; 'off': not looked at (daemon.json `smallLeavingsMode`). */
+  smallLeavingsMode: 'off' | 'warn' | 'on';
 }
 
 export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
@@ -259,7 +309,13 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   runnerLowMode: 'prune',
   runnerLowKeepHours: 1,
   ffuSlotLowMode: 'trim',
+  ffuFloorMode: 'warn',
   deadLeftoversMode: 'on',
+  ffuNestedTargetMode: 'warn',
+  ffuUntaggedTargetMode: 'on',
+  ffuNestedSettleMinutes: 60,
+  runnerTempMode: 'warn',
+  oldToolsMode: 'warn',
   parrelSyncCloneDays: 7,
   strayTargetHours: 24,
   cicdBuildDays: 7,
@@ -267,21 +323,91 @@ export const INSTALL_LEFTOVER_DEFAULTS: InstallLeftoverSettings = {
   cargoHomeKeepDays: 14,
   playerCacheKeep: 8,
   playerCacheUntouchedHours: 24,
+  playerCacheMode: 'warn',
+  smallLeavingsMode: 'warn',
 };
 
 /**
  * The settings the daemon's low first step plans with (w6547): the defaults, with daemon.json's `runnerFirstMode` ("on", "warn"
  * or "off"; any other value is ignored) over them, so a machine switches the step back to warn or off with no code change.
  */
-export function runnerFirstSettings(cfg: { runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; deadLeftoversMode?: unknown }): InstallLeftoverSettings {
+export function runnerFirstSettings(cfg: { id?: string; runnerFirstMode?: unknown; ffuFirstSweepMode?: unknown; runnerLowMode?: unknown; runnerTargetMode?: unknown; ffuSlotLowMode?: unknown; ffuFloorMode?: unknown; deadLeftoversMode?: unknown; ffuNestedTargetMode?: unknown; ffuUntaggedTargetMode?: unknown; runnerTempMode?: unknown; oldToolsMode?: unknown; playerCacheMode?: unknown; smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): InstallLeftoverSettings {
+  const m5 = typeof cfg.id === 'string' && cfg.id.trim().toLowerCase() === 'm5';
+  const defaultOnExceptM5 = (v: unknown): 'off' | 'warn' | 'on' =>
+    v === undefined ? (m5 ? 'warn' : 'on') : v === 'off' || v === 'warn' || v === 'on' ? v : 'warn';
   return installLeftoverSettings({
     ...(cfg.runnerFirstMode === undefined ? {} : { runnerFirstMode: cfg.runnerFirstMode }),
     ...(cfg.ffuFirstSweepMode === undefined ? {} : { ffuFirstSweepMode: cfg.ffuFirstSweepMode }),
     ...(cfg.runnerLowMode === undefined ? {} : { runnerLowMode: cfg.runnerLowMode }),
     ...(cfg.runnerTargetMode === undefined ? {} : { runnerTargetMode: cfg.runnerTargetMode }),
     ...(cfg.ffuSlotLowMode === undefined ? {} : { ffuSlotLowMode: cfg.ffuSlotLowMode }),
+    // w10337: a daemon enforces the floor step unless daemon.json says otherwise; a mistyped value only warns.
+    ffuFloorMode: cfg.ffuFloorMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.ffuFloorMode as string) ? cfg.ffuFloorMode : 'warn',
     ...(cfg.deadLeftoversMode === undefined ? {} : { deadLeftoversMode: cfg.deadLeftoversMode }),
+    // On unless daemon.json says otherwise (m5's warn pass of 2026-12-23 12:16Z listed eight, 12.7 GB, none written since); a mistyped value lists only.
+    ffuNestedTargetMode: cfg.ffuNestedTargetMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.ffuNestedTargetMode as string) ? cfg.ffuNestedTargetMode : 'warn',
+    // On unless daemon.json says otherwise; a mistyped value lists only.
+    ffuUntaggedTargetMode: cfg.ffuUntaggedTargetMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.ffuUntaggedTargetMode as string) ? cfg.ffuUntaggedTargetMode : 'warn',
+    // w10361: on unless daemon.json says otherwise (LothDesktop's warn passes on 2026-12-23 17:55Z and 18:01Z listed 7 stale _work/_temp entries (~3.7 GB, untouched 17–23 days) and 3 replaced uv.old-* copies (96 MB, 2–12 h old), zero false positives); a mistyped value lists only.
+    runnerTempMode: cfg.runnerTempMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.runnerTempMode as string) ? cfg.runnerTempMode : 'warn',
+    oldToolsMode: cfg.oldToolsMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.oldToolsMode as string) ? cfg.oldToolsMode : 'warn',
+    // w11176, w11366: on by default everywhere except m5 (Ben's hold stays warn) after LothDesktop's verified 2026-12-25 passes; a mistyped value warns.
+    playerCacheMode: defaultOnExceptM5(cfg.playerCacheMode),
+    // w11175: warn until switched on; a mistyped value warns.
+    smallLeavingsMode: cfg.smallLeavingsMode === 'off' || cfg.smallLeavingsMode === 'warn' || cfg.smallLeavingsMode === 'on' ? cfg.smallLeavingsMode : 'warn',
   });
+}
+
+/** The daemon's start line for runnerTempMode (w10361), so a person sees a daemon.json switch took. */
+export function runnerTempModeLine(cfg: { runnerTempMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+  const v = cfg.runnerTempMode;
+  const mode = runnerFirstSettings(cfg, platform).runnerTempMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json runnerTempMode)' : ` (daemon.json runnerTempMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `FFU runners' old _work/_temp entries predating the current job: ${mode}${said} (w10361)`;
+}
+
+/** What `ff-leftovers` is told of playerCacheMode: 'on' only while the stale step, which runs the rule, is on itself (as workerSceneArchives). */
+export const playerCacheModeSaid = (mode: InstallLeftoverSettings['playerCacheMode'], stale: 'off' | 'dry-run' | 'on'): InstallLeftoverSettings['playerCacheMode'] => (mode === 'on' && stale !== 'on' ? 'warn' : mode);
+
+/** The daemon's start line for playerCacheMode (w11176, w11366), so a person sees a daemon.json switch took. */
+export function playerCacheModeLine(cfg: { id?: string; playerCacheMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+  const v = cfg.playerCacheMode;
+  const mode = runnerFirstSettings(cfg, platform).playerCacheMode;
+  const m5 = typeof cfg.id === 'string' && cfg.id.trim().toLowerCase() === 'm5';
+  const said = v === undefined ? (m5 ? " (the default on m5: Ben's hold)" : ' (the default)') : v === mode ? ' (daemon.json playerCacheMode)' : ` (daemon.json playerCacheMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `cached players by the rule ff-leftovers shares: ${mode}${said} (w11176)`;
+}
+
+/** The daemon's start line for smallLeavingsMode (w11175), so a person sees a daemon.json switch took. */
+export function smallLeavingsModeLine(cfg: { smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+  const v = cfg.smallLeavingsMode;
+  const mode = runnerFirstSettings(cfg, platform).smallLeavingsMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json smallLeavingsMode)' : ` (daemon.json smallLeavingsMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `small leavings of gone sandboxes, tools and runs: ${mode}${said} (w11175)`;
+}
+
+/** The daemon's start line for oldToolsMode (w10361), so a person sees a daemon.json switch took. */
+export function oldToolsModeLine(cfg: { oldToolsMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+  const v = cfg.oldToolsMode;
+  const mode = runnerFirstSettings(cfg, platform).oldToolsMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json oldToolsMode)' : ` (daemon.json oldToolsMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `replaced tool copies (tools/*.old-*, cache/uv-old-*) once idle: ${mode}${said} (w10361)`;
+}
+
+/** The daemon's start line for ffuNestedTargetMode (w10356), so a person sees a daemon.json switch took. */
+export function ffuNestedTargetModeLine(cfg: { ffuNestedTargetMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+  const v = cfg.ffuNestedTargetMode;
+  const mode = runnerFirstSettings(cfg, platform).ffuNestedTargetMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuNestedTargetMode)' : ` (daemon.json ffuNestedTargetMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `ffu slots' unused nested targets (${NESTED_TARGETS.join(', ')}) on a low pass, busy slots included: ${mode}${said} (w10356)`;
+}
+
+/** The daemon's start line for ffuUntaggedTargetMode (w10337), so a person sees a daemon.json switch took. */
+export function ffuUntaggedTargetModeLine(cfg: { ffuUntaggedTargetMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+  const v = cfg.ffuUntaggedTargetMode;
+  const mode = runnerFirstSettings(cfg, platform).ffuUntaggedTargetMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuUntaggedTargetMode)' : ` (daemon.json ffuUntaggedTargetMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `ffu slots' own targets without cargo's tag, judged like tagged ones: ${mode}${said} (w10337)`;
 }
 
 /** The daemon's start line for deadLeftoversMode (w9544), so a person sees a daemon.json switch took. */
@@ -308,6 +434,14 @@ export function ffuSlotLowModeLine(cfg: { ffuSlotLowMode?: unknown }): string {
   return `released ffu slot targets above the critical line: ${mode === 'trim' ? 'trimmed to the cap, the newest kept warm' : 'taken whole'}: ${mode}${said} (w8942)`;
 }
 
+/** The daemon's start line for ffuFloorMode (w10337), so a person sees a daemon.json switch took. */
+export function ffuFloorModeLine(cfg: { ffuFloorMode?: unknown }): string {
+  const v = cfg.ffuFloorMode;
+  const mode = runnerFirstSettings(cfg).ffuFloorMode;
+  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json ffuFloorMode)' : ` (daemon.json ffuFloorMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  return `the free space a new FFU worker needs, kept by the clean-up (released slot targets last): ${mode}${said} (w10337)`;
+}
+
 /** The daemon's start line for runnerTargetMode (w8741, rule ffu-runner-target of w6291), so a person sees a daemon.json switch took. */
 export function runnerTargetModeLine(cfg: { runnerTargetMode?: unknown }): string {
   const v = cfg.runnerTargetMode;
@@ -328,7 +462,7 @@ export function runnerFirstModeLine(cfg: { runnerFirstMode?: unknown }): string 
 export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
   const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const d = INSTALL_LEFTOVER_DEFAULTS;
-  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
+  const n = (k: Exclude<keyof InstallLeftoverSettings, 'runnerTargetMode' | 'runnerFirstMode' | 'ffuFirstSweepMode' | 'runnerLowMode' | 'ffuSlotLowMode' | 'deadLeftoversMode' | 'ffuNestedTargetMode' | 'ffuUntaggedTargetMode' | 'ffuFloorMode' | 'runnerTempMode' | 'oldToolsMode' | 'playerCacheMode' | 'smallLeavingsMode'>, min: number, max: number) => (typeof r[k] === 'number' && Number.isFinite(r[k]) && (r[k] as number) >= min && (r[k] as number) <= max ? (r[k] as number) : d[k]);
   return {
     keepBuilds: n('keepBuilds', 1, 20),
     buildUntouchedHours: n('buildUntouchedHours', 1, 24 * 30),
@@ -358,6 +492,12 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     runnerLowMode: r.runnerLowMode === 'prune' || r.runnerLowMode === 'whole' ? r.runnerLowMode : d.runnerLowMode,
     runnerLowKeepHours: n('runnerLowKeepHours', 0, 24 * 365),
     ffuSlotLowMode: r.ffuSlotLowMode === 'trim' || r.ffuSlotLowMode === 'whole' ? r.ffuSlotLowMode : d.ffuSlotLowMode,
+    ffuFloorMode: r.ffuFloorMode === 'off' || r.ffuFloorMode === 'warn' || r.ffuFloorMode === 'on' ? r.ffuFloorMode : d.ffuFloorMode,
+    ffuNestedTargetMode: r.ffuNestedTargetMode === 'off' || r.ffuNestedTargetMode === 'warn' || r.ffuNestedTargetMode === 'on' ? r.ffuNestedTargetMode : d.ffuNestedTargetMode,
+    ffuUntaggedTargetMode: r.ffuUntaggedTargetMode === 'off' || r.ffuUntaggedTargetMode === 'warn' || r.ffuUntaggedTargetMode === 'on' ? r.ffuUntaggedTargetMode : d.ffuUntaggedTargetMode,
+    ffuNestedSettleMinutes: n('ffuNestedSettleMinutes', 15, 7 * 24 * 60),
+    runnerTempMode: r.runnerTempMode === 'off' || r.runnerTempMode === 'warn' || r.runnerTempMode === 'on' ? r.runnerTempMode : d.runnerTempMode,
+    oldToolsMode: r.oldToolsMode === 'off' || r.oldToolsMode === 'warn' || r.oldToolsMode === 'on' ? r.oldToolsMode : d.oldToolsMode,
     deadLeftoversMode: r.deadLeftoversMode === 'off' || r.deadLeftoversMode === 'warn' || r.deadLeftoversMode === 'on' ? r.deadLeftoversMode : d.deadLeftoversMode,
     parrelSyncCloneDays: n('parrelSyncCloneDays', 1, 365),
     strayTargetHours: n('strayTargetHours', 1, 24 * 365),
@@ -366,6 +506,8 @@ export function installLeftoverSettings(raw: unknown): InstallLeftoverSettings {
     cargoHomeKeepDays: n('cargoHomeKeepDays', 1, 365),
     playerCacheKeep: n('playerCacheKeep', 0, 100),
     playerCacheUntouchedHours: n('playerCacheUntouchedHours', 1, 24 * 30),
+    playerCacheMode: r.playerCacheMode === 'off' || r.playerCacheMode === 'warn' || r.playerCacheMode === 'on' ? r.playerCacheMode : d.playerCacheMode,
+    smallLeavingsMode: r.smallLeavingsMode === 'off' || r.smallLeavingsMode === 'warn' || r.smallLeavingsMode === 'on' ? r.smallLeavingsMode : d.smallLeavingsMode,
   };
 }
 
@@ -385,10 +527,33 @@ export function isParrelSyncClone(dir: string): boolean {
 /** Reserved direct children of an ffu slot (`ffu-sandboxes/slot<N>/*`) that are never treated as a stray sibling cargo target. */
 export const FFU_SLOT_RESERVED_CHILDREN = new Set(['target', 'ffu', 'cargo', 'sccache-tmp', 'holder']);
 
+/**
+ * w10361: a slot target already renamed aside for deletion by `setTargetAside` (`machine/ffuSlots.ts`, GONE_TARGET_PREFIX), or
+ * (w10337) by the clean-up's own delete (`target.ffclean-<ms>`, server/renameAway.ts) when that failed half way.
+ */
+export const GONE_SLOT_TARGET = /^target\.gone-\d+$|^target(?:\.ffclean-\d+)+$/i;
+
+/** w10337: when a GONE_SLOT_TARGET was renamed, from its name: the rename leaves the old write times, so they do not show it. */
+const goneSlotTargetAt = (dir: string): number => Number(/-(\d+)$/.exec(path.basename(dir))?.[1] ?? 0);
+
+/** w10337: renamed within the settle time, so its delete may still run or give it its name back. A stamp just ahead of `now` counts: a pass's `now` is its start. */
+export const goneSlotTargetFresh = (dir: string, now: number, settleMs: number): boolean => Math.abs(now - goneSlotTargetAt(dir)) < settleMs;
+
+/** w10361: true when `dir` is a non-link GONE_SLOT_TARGET folder inside an ffu slot (with or without CACHEDIR.TAG). */
+export function isGoneSlotTarget(dir: string): boolean {
+  if (!GONE_SLOT_TARGET.test(path.basename(dir))) return false;
+  try {
+    if (isLink(dir)) return false;
+    return fs.lstatSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** w9542/w9544: a sibling cargo target inside an ffu slot (`slot<N>/<name>`, e.g. `target-mine`), verified by CACHEDIR.TAG. */
 export function isStraySlotCargoTarget(dir: string): boolean {
   const name = path.basename(dir).toLowerCase();
-  if (FFU_SLOT_RESERVED_CHILDREN.has(name)) return false;
+  if (FFU_SLOT_RESERVED_CHILDREN.has(name) || GONE_SLOT_TARGET.test(name)) return false;
   try {
     if (isLink(dir)) return false;
   } catch {
@@ -396,6 +561,19 @@ export function isStraySlotCargoTarget(dir: string): boolean {
   }
   return isCargoTarget(dir);
 }
+
+/** w10361: replaced tool copies in `<root>/tools/` (agentGit, agentNode, agentPython, agentRust, agentSccache, agentUvGh). */
+export const OLD_TOOL_COPY = /^(git|node|python|rust|sccache|uv|gh|agy|shellcheck|gitleaks)\.old-(\d+)$/i;
+/** w10361: replaced uv cache copy in `<root>/cache/` (machine/sharedCaches.ts UV_OLD_NAME). */
+export const OLD_CACHE_COPY = /^uv-old-(\d+)$/i;
+/** w10361: minimum age (by timestamp in the folder name) before a replaced tool copy may be removed (matches LEFTOVER_MS in agent*.ts). */
+export const OLD_TOOL_MIN_AGE_MS = 60 * 60_000;
+/** w10361: safety margin before the current CI job's start time when pruning old `_work/_temp/*` entries on a busy runner. */
+export const RUNNER_TEMP_JOB_MARGIN_MS = 15 * 60_000;
+/** w10361: minimum untouched age for `_work/_temp/*` entries on a normal pass (low pass uses lowCacheSettleMinutes). */
+export const RUNNER_TEMP_IDLE_AGE_MS = 60 * 60_000;
+/** Runner internal `_work/_temp` folders skipped while a job is running. */
+export const RUNNER_TEMP_INTERNAL = /^_(github|runner)_/i;
 
 /**
  * The limits when a sandbox is released (w913): its last worker is gone and its editor is down, so what that worker built is
@@ -477,12 +655,70 @@ export function runnerJobWhy(runner: string, procs: ProcLite[] | undefined, now:
 }
 
 /**
+ * w10361: the newest write time an entry inside `<runner>/_work/_temp/` may have to be pruned safely. When the runner is
+ * busy, entries must predate the current job's start time (from the listener _diag log) minus RUNNER_TEMP_JOB_MARGIN_MS; if
+ * the job start time cannot be read while busy, `skip` is returned so nothing in `_temp` is touched.
+ */
+export function runnerTempCutoff(
+  runner: string,
+  procs: ProcLite[] | undefined,
+  now: number,
+  minAgeMs: number,
+  readLog: (runner: string) => string | undefined = readListenerLog,
+): { cutoff: number; busy: boolean; jobStart?: number } | { skip: string } {
+  if (!procs) return { skip: 'the process list could not be read, so a running job cannot be ruled out' };
+  const busy = runnerJobWhy(runner, procs, now, readLog);
+  if (!busy) return { cutoff: now - minAgeMs, busy: false };
+  const log = listenerLog(readLog(runner));
+  if (log.state !== 'job' || log.at === undefined) {
+    return { skip: `${busy}, and the current job start time could not be read from the runner listener log` };
+  }
+  return { cutoff: Math.min(log.at - RUNNER_TEMP_JOB_MARGIN_MS, now - minAgeMs), busy: true, jobStart: log.at };
+}
+
+/**
+ * w10361: newest write or metadata change of a `_work/_temp/*` entry. Includes top-level `ctimeMs` (when not in the future
+ * relative to `now`) so an archive extracted during the current job with preserved old mtimes is never pruned.
+ * Pass `includeCtime = false` after `renameAway` (when `it.movedTo` is set): the rename itself updates `ctimeMs` to `now`
+ * on both Windows and POSIX, whereas `mtimeMs` (`newestTopWrite`) still reflects writes inside the entry.
+ */
+async function runnerTempActivity(p: string, now: number, includeCtime = true): Promise<number> {
+  const newest = await newestTopWrite(p);
+  if (!newest) return 0;
+  if (!includeCtime) return newest;
+  const st = await fs.promises.lstat(p).catch(() => undefined);
+  const ctime = st && st.ctimeMs <= now + 60_000 ? st.ctimeMs : 0;
+  return Math.max(newest, ctime);
+}
+
+/**
  * The re-check for runCleanup (w5502): for an ffu-runner-work item (and since w6291 an ffu-runner-target one, a sweep of its
  * cargo target or the whole target), runnerJobWhy again with a fresh process list right before the rename, since a job may have
- * been handed out after the plan. Any other item passes. An unreadable list keeps the item.
+ * been handed out after the plan. For ffu-runner-temp (w10361), re-checks that the entry still predates the current job and
+ * that nothing uses it. Any other item passes. An unreadable list keeps the item.
  */
-export function runnerBusyNow(procs: () => Promise<ProcLite[] | undefined>, now: () => number = Date.now, readLog?: (runner: string) => string | undefined): (it: { rule: string; runner?: string }) => Promise<string | undefined> {
+export function runnerBusyNow(
+  procs: () => Promise<ProcLite[] | undefined>,
+  now: () => number = Date.now,
+  readLog?: (runner: string) => string | undefined,
+  places: () => Promise<ProcPlace[] | undefined> = () => procPlaces(),
+  settleMs = INSTALL_LEFTOVER_DEFAULTS.lowCacheSettleMinutes * 60_000,
+): (it: { rule: string; path?: string; movedTo?: string; runner?: string }) => Promise<string | undefined> {
   return async (it) => {
+    if (it.rule === 'ffu-runner-temp' && it.runner && it.path) {
+      const t = now();
+      if (RUNNER_TEMP_INTERNAL.test(path.basename(it.path))) return 'since the plan: runner internal _temp folder is never pruned by ffu-runner-temp';
+      const pList = await procs().catch(() => undefined);
+      const cut = runnerTempCutoff(it.runner, pList, t, settleMs, readLog);
+      if ('skip' in cut) return `since the plan: ${cut.skip}`;
+      const where = await places().catch(() => undefined);
+      const runs = (await runsFromDir(it.path, it.path, pList, where)) ?? (it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, pList, where) : undefined);
+      if (runs) return `since the plan: ${runs}`;
+      const newest = await runnerTempActivity(it.movedTo ?? it.path, t, !it.movedTo);
+      if (!newest) return 'since the plan: its last write could not be read';
+      if (newest > cut.cutoff) return `since the plan: written ${agoText(t - newest)} ago, no longer predating the current job or settle time`;
+      return undefined;
+    }
     if ((it.rule !== 'ffu-runner-work' && it.rule !== 'ffu-runner-target') || !it.runner) return undefined;
     const why = runnerJobWhy(it.runner, await procs(), now(), readLog);
     return why ? `a job may have started on the FFU runner since the plan: ${why}` : undefined;
@@ -506,9 +742,42 @@ export function anyBusyNow(...checks: ((it: CleanupItem) => Promise<string | und
  */
 export const ffuSlotMark = (s: { holder?: string; takenAt?: string; usedAt?: string } | undefined) => `${s?.holder ?? ''}@${s?.takenAt ?? ''}@${s?.usedAt ?? ''}`;
 
-/** Whether an ffu slot's holder runs or can resume, by the guard's in-use and resumable session folders (ffa-<holder>). */
+/** Whether an ffu slot's holder runs or can resume, by the guard's in-use and resumable session folders (ffa-<holder>); one this portal does not know counts as up (w11545). */
 export const ffuHolderUp = (holder: string | undefined, guard: CleanupGuard) =>
-  !!holder && [...guard.inUse, ...(guard.resumable ?? [])].some((k) => !!k && path.basename(k).toLowerCase() === `ffa-${holder}`.toLowerCase());
+  !!holder && (guard.waitersUnknown || (guard.workerTemps && !guard.workerTemps.known(holder)) || [...guard.inUse, ...(guard.resumable ?? [])].some((k) => !!k && path.basename(k).toLowerCase() === `ffa-${holder}`.toLowerCase()));
+
+/**
+ * Whose build output a slot's target is, for the floor step (w10337): its holder, else the worker a sweep freed it from. A worker
+ * whose slot was given back (by its `ffu-slot release`, which refuses while the checkout holds work, or by the daemon for a take cut
+ * off or a start refused) owns nothing there: the next taker builds over it. So its open request does not keep the target. m3, 2026-12-23: two released slots kept 21 GB that way at 13 GB free.
+ */
+const floorOwner = (slot: { holder?: string; freedFrom?: string } | undefined) => slot?.holder ?? slot?.freedFrom;
+
+/** The floor step's slot state (w10337): one that cannot be read names no slot, and a slot it does not name is kept. */
+function slotsOrNone(root: string): ReturnType<typeof readSlotState> {
+  try {
+    return readSlotStateStrict(root);
+  } catch {
+    return { slots: [] };
+  }
+}
+
+/** How long nothing may have written a target before the floor step takes it (w10337): the plan's settle time, asked again at the delete. */
+const FLOOR_SETTLE_MS = 15 * 60_000;
+/** The same for a slot its worker gave back (floorSettleMs). */
+const FLOOR_GIVEN_BACK_SETTLE_MS = 5 * 60_000;
+
+/**
+ * The floor step's settle time for a slot (w10337). The 15 min stand in for not knowing whether a worker is between two builds. A
+ * slot given back (no holder, nobody it was freed from, its use time set by the release) has no such worker, so 5 min are enough:
+ * m3 sat at 15 GB free on 2026-12-23 while two released slots held 20 GB "written 3 min ago" and "5 min ago" at one pass after the
+ * other. Windows keeps the 15: it does not say which folder a program works in, so a test run left behind could go unseen.
+ */
+export const floorSettleMs = (slot: { holder?: string; freedFrom?: string; usedAt?: string } | undefined, platform: string = process.platform) =>
+  slot?.usedAt && !slot.holder && !slot.freedFrom && platform !== 'win32' ? FLOOR_GIVEN_BACK_SETTLE_MS : FLOOR_SETTLE_MS;
+
+/** When a slot's target was last in use for the floor step: its last write, or the release when that came later. */
+const floorLastUse = (newest: number, slot: { usedAt?: string } | undefined) => Math.max(newest, Date.parse(slot?.usedAt ?? '') || 0);
 
 /**
  * The re-check for runCleanup (w6044): for an ffu slot target planned in a pass's first step, right before the rename, slots.json
@@ -521,8 +790,20 @@ export function ffuSlotBusyNow(
   guard?: () => CleanupGuard,
   now: () => number = Date.now,
   places: () => Promise<ProcPlace[] | undefined> = () => procPlaces(),
+  freshProcs: () => Promise<ProcLite[] | undefined> = procs,
 ): (it: CleanupItem) => Promise<string | undefined> {
   return async (it) => {
+    // w10356: a nested target is judged by itself (its slot is usually busy), with the same checks as the plan's, on a
+    // process list read now (`procs` may be some seconds old) and read last: a script that just started is found by its name in it.
+    if (it.rule === 'ffu-slot-nested-target') {
+      const newest = await newestTopWrite(it.movedTo ?? it.path);
+      const where = await places().catch(() => undefined);
+      const procsNow = await freshProcs().catch(() => undefined);
+      // After the rename (movedTo) a program that runs from it shows the new name, and one that was given its path the old one.
+      const moved = it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, procsNow, where) : undefined;
+      const why = moved ?? (await nestedTargetBusy(it.path, procsNow, where, INSTALL_LEFTOVER_DEFAULTS.ffuNestedSettleMinutes * 60_000, now(), newest));
+      return why ? `since the plan: ${why}` : undefined;
+    }
     // w6240: every ffu slot target item (a sweep, a trim, a whole target, a stray ffu/target) is checked again right before its
     // removal for a program running from the slot, which may have started since the plan.
     if ((it.rule === 'ffu-slot-target' || it.rule === 'ffu-slot-stray-target') && root) {
@@ -532,50 +813,86 @@ export function ffuSlotBusyNow(
         const slot = path.join(base, id);
         const stray = path.join(slot, 'ffu', 'target');
         const [t, cwdRoot] = it.rule === 'ffu-slot-stray-target' ? [it.path, it.path] : within(it.path, stray) ? [stray, stray] : [path.join(slot, 'target'), slot];
-        const pList = await procs().catch(() => undefined);
-        const why = runsFromDir(t, cwdRoot, pList, await places().catch(() => undefined));
+        // w10337: the floor step's items by a list read now, and after their rename (movedTo) under the new name too: a program
+        // that runs from the folder shows that one, one that was given its path the old one. A sweep's members are asked about
+        // again while they go (removeMembers): a build of the last seconds is only in a list read now.
+        const where = await places().catch(() => undefined);
+        const pList = await (it.ffuSlot?.strict || it.movedTo || it.members ? freshProcs() : procs()).catch(() => undefined);
+        const why = (await runsFromDir(t, cwdRoot, pList, where)) ?? (it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, pList, where) : undefined);
         if (why) return `since the plan: ${why}`;
         if (it.rule === 'ffu-slot-stray-target') {
-          const runners = cargoTargetRunners(it.path, pList);
+          const runners = await cargoTargetRunners(it.path, pList);
           if (runners.length || (await cargoTargetBusy(it.path, slot, pList, Infinity, now(), runners))) return 'since the plan: a cargo build is running in the stray target';
         }
       }
+    }
+    // w10361: target.gone-* is judged by processes using that folder itself, never by processes using the live slot/target.
+    if (it.rule === 'ffu-slot-gone-target') {
+      const where = await places().catch(() => undefined);
+      const pList = await freshProcs().catch(() => undefined);
+      const why = (await runsFromDir(it.path, it.path, pList, where)) ?? (it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, pList, where) : undefined);
+      if (why) return `since the plan: ${why}`;
+      const settleMs = INSTALL_LEFTOVER_DEFAULTS.lowCacheSettleMinutes * 60_000;
+      if (goneSlotTargetFresh(it.path, now(), settleMs)) return 'renamed for its delete within the settle time';
+      const newest = await newestTopWrite(it.movedTo ?? it.path);
+      if (newest > now() - settleMs) return `since the plan: written ${agoText(now() - newest)} ago, within the settle time`;
+      return undefined;
+    }
+    // w10361: replaced tool copy (tools/*.old-*, cache/uv-old-*) checked again right before removal.
+    if (it.rule === 'old-tool-copy') {
+      const where = await places().catch(() => undefined);
+      const pList = await freshProcs().catch(() => undefined);
+      const why = (await runsFromDir(it.path, it.path, pList, where)) ?? (it.movedTo ? await runsFromDir(it.movedTo, it.movedTo, pList, where) : undefined);
+      if (why) return `since the plan: ${why}`;
+      return undefined;
     }
     if (it.rule === 'parrelsync-clone') {
       const cloneRoot = path.basename(it.path).toLowerCase() === 'library' ? path.dirname(it.path) : it.path;
       const lock = path.join(cloneRoot, 'Temp', 'UnityLockfile');
       const lockSt = fs.statSync(lock, { throwIfNoEntry: false });
       if (lockSt && lockSt.mtimeMs > now() - 24 * HOUR) return 'since the plan: UnityLockfile is present and recent';
-      const why = runsFromDir(cloneRoot, cloneRoot, await procs().catch(() => undefined), await places().catch(() => undefined));
+      const why = await runsFromDir(cloneRoot, cloneRoot, await procs().catch(() => undefined), await places().catch(() => undefined));
       if (why) return `since the plan: ${why}`;
     }
     if (it.rule === 'sandbox-cicd-builds') {
-      const why = runsFromDir(it.path, it.path, await procs().catch(() => undefined), await places().catch(() => undefined));
+      const why = await runsFromDir(it.path, it.path, await procs().catch(() => undefined), await places().catch(() => undefined));
       if (why) return `since the plan: ${why}`;
     }
     if (!it.ffuSlot) return undefined;
     if (!root) return 'no install root to read the slot state again';
-    let slot: { holder?: string; takenAt?: string; usedAt?: string } | undefined;
+    let slot: { holder?: string; freedFrom?: string; takenAt?: string; usedAt?: string } | undefined;
     try {
-      slot = readSlotState(root).slots.find((x) => x.id === it.ffuSlot!.id);
+      // w10337: an unreadable state never reads as "nobody holds a slot"; only one that was never written does.
+      const none = !it.ffuSlot.strict && !fs.existsSync(path.join(root, FFU_SLOTS_DIR, 'slots.json'));
+      slot = (none ? readSlotState : readSlotStateStrict)(root).slots.find((x) => x.id === it.ffuSlot!.id);
     } catch (e) {
       return `the slot state could not be read again (${(e as Error).message})`;
+    }
+    if (it.ffuSlot.strict) {
+      if (!slot) return `the slot state has no ${it.ffuSlot.id}`;
+      const link = await linkOnPath(root, it.movedTo ?? it.path, false);
+      if (link) return link;
+      const newest = floorLastUse(await newestTopWrite(it.movedTo ?? it.path), slot);
+      if (newest > now() - floorSettleMs(slot)) return `written or released ${agoText(now() - newest)} ago, within the settle time`;
     }
     const mark = ffuSlotMark(slot);
     if (mark !== it.ffuSlot.mark) return `ffu ${it.ffuSlot.id} was taken since the plan (holder@takenAt@usedAt ${it.ffuSlot.mark} → ${mark})`;
     // A holder that was down at the plan and runs or can resume now (a fresh guard, not the pass's).
-    if (slot?.holder && guard) {
+    const holder = it.ffuSlot.strict ? floorOwner(slot) : slot?.holder;
+    if (it.ffuSlot.strict && !guard) return 'no sessions to judge its worker by';
+    if (guard && (holder || it.ffuSlot.strict)) {
       let g: CleanupGuard;
       try {
         g = guard();
       } catch (e) {
         return `the sessions could not be read again (${(e as Error).message})`;
       }
-      if (ffuHolderUp(slot.holder, g)) return `ffu ${it.ffuSlot.id}'s holder ${slot.holder} runs or can resume again`;
+      if (it.ffuSlot.strict && g.waitersUnknown) return 'the portal has not said yet which workers a request waits for';
+      if (ffuHolderUp(holder, g)) return `ffu ${it.ffuSlot.id}'s holder ${holder} runs or can resume again`;
     }
-    const list = await procs();
-    if (!list) return 'the process list could not be read again';
-    const runners = cargoTargetRunners(it.path, list);
+    const list = await (it.ffuSlot.strict ? freshProcs() : procs());
+    if (!list || (it.ffuSlot.strict && !list.length)) return 'the process list could not be read again';
+    const runners = await cargoTargetRunners(it.path, list);
     if (runners.length) return `a program runs from it since the plan (pid ${runners[0].pid})`;
     const busy = await cargoTargetBusy(it.path, path.join(path.dirname(it.path), 'ffu'), list, Infinity, now(), runners);
     return busy ? `a build started in it since the plan: ${busy}` : undefined;
@@ -597,19 +914,25 @@ export interface Stray {
 
 export interface InstallPlan extends StalePlan {
   strays: Stray[];
+  /** w10985: every folder of a closed worker the plan keeps, with why, for the daemon's log; absent when it looked at none. */
+  closedKept?: { path: string; why: string }[];
 }
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const GB = 1024 ** 3;
 /** Names that are never looked into, under any place. */
-const NEVER_SEGMENT = /^(library|assets|projectsettings|packages|usersettings|inbox|\.git|\.claude|node_modules)$/i;
+export const NEVER_SEGMENT = /^(library|assets|projectsettings|packages|usersettings|inbox|\.git|\.claude|node_modules)$/i;
 /**
- * Fixture repos of tests (ffbox-test-*; ff-factory's e2e/server.ts ffsb-e2e-<port>/base; the game repo's scripts/tests
- * mkdtemp repos, which Windows leaves half deleted since rmtree(ignore_errors=True) skips git's read-only objects): scratch
- * though they hold commits by design. Any folder on the way to the repo may carry the name.
+ * Fixture repos of tests (ffbox-test-*; ff-factory's e2e/server.ts ffsb-e2e-<port>/base; agentTools.test.ts agent-tools-*;
+ * cleanupFolders.test.ts ffw-w1379-*; the game repo's scripts/tests mkdtemp repos, which Windows leaves half deleted since
+ * rmtree(ignore_errors=True) skips git's read-only objects): scratch though they hold commits by design. Any folder on the
+ * way to the repo may carry the name (w9785).
  */
-const FIXTURE_REPO = /^(ffbox-test-|ffsb-e2e-|build-player-restore-|w\d+-lostlines-|w\d+-lines-)/i;
+const FIXTURE_REPO = /^(ffbox-test-|ffsb-e2e-|build-player-restore-|w\d+-lostlines-|w\d+-lines-|agent-tools-|ffw-w1379-)/i;
+/** Whether `repo` is such a test's: a folder below `base` has the name, and no commit git can show is by anyone else (w10991). */
+const isFixture = async (repo: string, base: string): Promise<boolean> =>
+  norm(repo).slice(norm(base).length).split('/').some((seg) => FIXTURE_REPO.test(seg)) && !(await hasRealCommits(repo));
 /** How deep a stopped session's folder is taken apart when it cannot go whole. */
 const SPLIT_DEPTH = 3;
 /**
@@ -618,13 +941,6 @@ const SPLIT_DEPTH = 3;
  * Windows and Linux players to the clean-up and kept both Mac ones, which nothing saw).
  */
 const BUILD_DEPTH = 6;
-/**
- * How far below an item its git repos are looked for (w1575): a worker's legs nest clones deeper than one level
- * (`demo-222946/portal/base`), and an entry taken alone must not take a repo with work inside it.
- */
-const REPO_DEPTH = 4;
-/** Not looked into for repos: a repo's own insides, dependencies, Unity's caches. */
-const NO_REPO_LOOK = /^(\.git|node_modules|library)$/i;
 /** How deep an idle session's folder is searched for rebuildable caches (w1719): as deep as for player builds. */
 const CACHE_DEPTH = BUILD_DEPTH;
 /** A Unity project's folders the editor rebuilds on open (beside its ProjectSettings/ProjectVersion.txt); Logs since w1813. */
@@ -674,6 +990,27 @@ export function isRunnerCargoTarget(p: string): boolean {
   if (isCargoTarget(p)) return true;
   try {
     return fs.lstatSync(path.join(p, '.rustc_info.json')).isFile() && fs.lstatSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * An ffu slot's own `target/` (w10337): cargo's tag, or else what cargo leaves at the top of a folder it did not make itself. ffu's
+ * check_snapshot_compat.sh builds into `target/compat-base` first; in a slot whose target had been removed that made `target/` a
+ * plain parent folder, which no later build tags. m3's slot1 kept 18 GB that way on 2026-12-25, skipped without a word by every
+ * pass while takes were refused for disk. The signs: `.rustc_info.json`, a profile folder with cargo's own lock, or a tagged
+ * target right inside. Only for `ffu-sandboxes/slot<N>/target`, the folder FF Factory points CARGO_TARGET_DIR at.
+ */
+export function isSlotCargoTarget(p: string): boolean {
+  if (isRunnerCargoTarget(p)) return true;
+  try {
+    if (!fs.lstatSync(p).isDirectory()) return false;
+    return fs.readdirSync(p, { withFileTypes: true }).some((e) => {
+      if (!e.isDirectory()) return false;
+      const lock = fs.lstatSync(path.join(p, e.name, '.cargo-lock'), { throwIfNoEntry: false });
+      return !!lock?.isFile() || isCargoTarget(path.join(p, e.name));
+    });
   } catch {
     return false;
   }
@@ -731,11 +1068,16 @@ export async function cargoTargetBusy(target: string, session: string, procs: (P
  * its deps/ or a profile folder. A long test run kept LothDesktop's ffu slot targets whole for hours (29.8 and 29.3 GB,
  * 2026-11-15) though cargo was done with them; the stale-unit sweep runs beside them, sparing the units they run.
  */
-export function cargoTargetRunners(target: string, procs: (ProcLite & { expanded?: string })[] | undefined): ProcLite[] {
+export async function cargoTargetRunners(target: string, procs: (ProcLite & { expanded?: string })[] | undefined): Promise<ProcLite[]> {
   if (!procs?.length) return [];
-  const realTarget = real(target);
-  return procs.filter((p) => (p.expanded !== undefined ? mentionsKnown(p.expanded, target, realTarget) : mentions(p.cmd, target)) && !CARGO_PROC.test(p.cmd) && !/(^|[\\/\s"'])(cargo|rustc)[\w-]*(\.exe)?(["'\s]|$)/i.test(p.cmd));
+  const realTarget = await realAsync(target);
+  const lines = await expandedLines(procs);
+  return procs.filter((p, i) => mentionsKnown(lines[i]!, target, realTarget) && !CARGO_PROC.test(p.cmd) && !/(^|[\\/\s"'])(cargo|rustc)[\w-]*(\.exe)?(["'\s]|$)/i.test(p.cmd));
 }
+
+/** Each process's command line in long names, worked out off the event loop unless the caller has it already (w10397). */
+const expandedLines = (procs: (ProcLite & { expanded?: string })[]): Promise<string[]> =>
+  Promise.all(procs.map((p) => (p.expanded !== undefined ? p.expanded : expandShortNamesAsync(p.cmd))));
 
 /**
  * Why a cargo target must stay whole now because something runs from it, or undefined (w6240). Checked for an ffu slot's
@@ -745,22 +1087,81 @@ export function cargoTargetRunners(target: string, procs: (ProcLite & { expanded
  * 2026-11-27: the sweep took 62 of 257 test executables from slot4's target while `python3 tools/run_tests_parallel.py`, its
  * working folder the slot's checkout, ran them. A process list or places that cannot be read keep it.
  */
-export function runsFromDir(target: string, cwdRoot: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined): string | undefined {
+export async function runsFromDir(target: string, cwdRoot: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: readonly ProcPlace[] | undefined): Promise<string | undefined> {
   if (!procs) return 'the process list could not be read, so a program running from it cannot be ruled out';
-  const realTarget = real(target);
-  const realCwdRoot = real(cwdRoot);
-  const match = (p: ProcLite & { expanded?: string }, raw: string, resolved: string) => (p.expanded !== undefined ? mentionsKnown(p.expanded, raw, resolved) : mentions(p.cmd, raw));
-  const named = procs.find((p) => match(p, target, realTarget) || match(p, cwdRoot, realCwdRoot));
+  const [realTarget, realCwdRoot] = await Promise.all([realAsync(target), realAsync(cwdRoot)]);
+  const lines = await expandedLines(procs);
+  const named = procs.find((_, i) => mentionsKnown(lines[i]!, target, realTarget) || mentionsKnown(lines[i]!, cwdRoot, realCwdRoot));
   if (named) return `a running process names it (pid ${named.pid}: ${named.cmd.slice(0, 120)})`;
   if (!places) return "the processes' executables and working folders could not be read, so a program running from it cannot be ruled out";
   const targetRoots = [...new Set([target, realTarget])];
   const cwdRoots = [...new Set([cwdRoot, realCwdRoot])];
-  const inside = (p: string | undefined, roots: string[]) => !!p && roots.some((r) => within(p, r) || within(real(p), r));
-  const exe = places.find((x) => inside(x.exe, targetRoots));
+  // Each place resolved off the event loop, once: many processes run one program (w10397).
+  const reals = new Map<string, string>();
+  const firstInside = async (of: (x: ProcPlace) => string | undefined, roots: string[]): Promise<ProcPlace | undefined> => {
+    for (const x of places) {
+      const p = of(x);
+      if (!p) continue;
+      if (roots.some((r) => within(p, r))) return x;
+      let rp = reals.get(p);
+      if (rp === undefined) reals.set(p, (rp = await realAsync(p)));
+      if (roots.some((r) => within(rp!, r))) return x;
+    }
+    return undefined;
+  };
+  const exe = await firstInside((x) => x.exe, targetRoots);
   if (exe) return `a program runs from it (pid ${exe.pid}: ${exe.exe})`;
-  const cwd = places.find((x) => inside(x.cwd, cwdRoots));
+  const cwd = await firstInside((x) => x.cwd, cwdRoots);
   if (cwd) return `a process works in it (pid ${cwd.pid}, working folder ${cwd.cwd}${procs.find((p) => p.pid === cwd.pid) ? `: ${procs.find((p) => p.pid === cwd.pid)!.cmd.slice(0, 120)}` : ''})`;
   return undefined;
+}
+
+/**
+ * The cargo targets ffu's own check scripts keep inside a slot's target (w10356): tools/check_snapshot_compat.sh builds the base
+ * commit's ffu-headless into compat-base, tools/rolling_deploy.sh and tools/sim_switch.sh its ffu-server into deploy-base, and
+ * sim_switch.sh a planted copy into sim-switch-b. Each held 1.7 to 1.8 GB on m5 (2026-12-23). No other build reads
+ * them, and of the tests only ffu's sim_switch and rolling_deploy, which take the server built there from the script that runs them;
+ * so a run elsewhere in the slot's target cannot miss them, and the next run of the script builds its own again.
+ */
+export const NESTED_TARGETS = ['compat-base', 'deploy-base', 'sim-switch-b'] as const;
+/**
+ * Who uses which folder. `script`: the scripts, and the tests of the same names (`cargo test --test sim_switch`,
+ * `sim_switch-<hash>`), which may run without their script. `name`: a path to one of the folders in a form runsFromDir does not
+ * match: relative, or Git Bash's `/d/...`. The two server folders share their users; compat-base has only its own script, so a
+ * workspace test run, which compiles and runs sim_switch and rolling_deploy, does not keep it.
+ */
+const COMPAT_USERS = { script: /check_snapshot_compat/i, name: /[\\/]compat-base(?![\w.-])/i, crateTest: false };
+const SERVER_USERS = { script: /(rolling_deploy|sim_switch)/i, name: /[\\/](deploy-base|sim-switch-b)(?![\w.-])/i, crateTest: true };
+/** The users of the folder at `nested`, under its own name or a removal's; every folder's for a name not known here. */
+const nestedUsers = (nested: string) => {
+  const name = path.basename(withoutCleanSuffix(nested)).toLowerCase();
+  return name === 'compat-base' ? [COMPAT_USERS] : name === 'deploy-base' || name === 'sim-switch-b' ? [SERVER_USERS] : [COMPAT_USERS, SERVER_USERS];
+};
+/** The crate those tests are in, tested by hand: they take the folder's path from the environment, which no process list shows. */
+const NESTED_CRATE_TEST = /\bcargo(\.exe)?\b.*\b(t|test|nextest)\b.*\bffu-server\b/i;
+/** Windows gives only a program's name when it may not read its command line (machine/unity.ts parseWinProcs): what it runs is unknown. */
+const NESTED_UNREADABLE = /^(bash|sh|cargo|ffu[\w-]*)\.exe$/i;
+
+/**
+ * Why a nested target must stay now, or undefined: a process that names it, runs from it or works in it; one of its
+ * scripts running anywhere (between its base build and its use of it, no process names the folder); a write within the settle time; or a
+ * process list or places that cannot be read.
+ */
+export async function nestedTargetBusy(nested: string, procs: (ProcLite & { expanded?: string })[] | undefined, places: ProcPlace[] | undefined, settleMs: number, now: number, lastWrite?: number): Promise<string | undefined> {
+  // No process at all is a list that could not be read, never an idle computer: the scripts are looked for in it by name.
+  if (procs && !procs.length) return 'the process list came back empty, so a build or a script that uses it cannot be ruled out';
+  const runs = await runsFromDir(nested, nested, procs, places);
+  if (runs) return runs;
+  const users = nestedUsers(nested);
+  const script = procs!.find((p) => users.some((u) => u.script.test(p.cmd)));
+  if (script) return `a script or test that uses it runs (pid ${script.pid}: ${script.cmd.slice(0, 120)})`;
+  const other = procs!.find((p) => users.some((u) => u.name.test(p.cmd) || (u.crateTest && NESTED_CRATE_TEST.test(p.cmd))));
+  if (other) return `a process names such a folder, or tests the crate that uses it (pid ${other.pid}: ${other.cmd.slice(0, 120)})`;
+  const unread = procs!.find((p) => NESTED_UNREADABLE.test(p.cmd.trim()));
+  if (unread) return `the command line of ${unread.cmd.trim()} (pid ${unread.pid}) could not be read, so a script that uses it cannot be ruled out`;
+  const newest = lastWrite ?? (await newestTopWrite(nested));
+  if (!newest) return 'its last write could not be read';
+  return newest > now - settleMs ? `written ${agoText(now - newest)} ago, within its settle time of ${settleMs / 60_000} min` : undefined;
 }
 
 /** The newest write in a cargo target's top three levels (cargoTargetBusy reads the same): what a build touches, without its artifacts. */
@@ -965,7 +1366,7 @@ export interface FinishedBulkOptions {
   /** The machine's published files (server/published.ts): evidence published elsewhere may go. */
   published?: Map<string, PublishedRecord[]>;
   /** Why a repo holds work (uncommitted changes, commits on no remote, a stash), or undefined (cleanup.ts localWorkWhy). */
-  localWork?: (repo: string) => Promise<string | undefined>;
+  localWork?: (repo: string, gone?: string) => Promise<string | undefined>;
   /** The evidence files git ignores in a repo's work tree (they go with the clone); undefined when git could not say. */
   ignoredEvidence?: (repo: string) => Promise<string[] | undefined>;
   projectOpen?: (project: string) => boolean;
@@ -997,6 +1398,16 @@ export function gitIgnoredEvidence(repo: string, timeoutMs = 60_000): Promise<st
 }
 
 /**
+ * Why a rebuildable cache stays for a git repo in it, at any depth (w11008), or undefined. A bare repository there is as a rule a
+ * tool's download (cargo's git/db), so only what no remote has keeps it.
+ */
+export async function repoInCache(p: string, unpushedWork: (dir: string, gone?: string) => Promise<unknown>): Promise<string | undefined> {
+  const { repos, unread } = await reposUnder(p);
+  for (const { repo, bare } of repos) if (!bare || (await unpushedWork(repo, p))) return `holds a git repo (${repo})`;
+  return unread && `not every folder in it could be searched for git repos (${unread})`;
+}
+
+/**
  * The rebuildable bulk of a finished worker's temp folder (w2223): every request it was on is closed, and only the reopen
  * hold (server/resumable.ts, w1575) keeps the folder. Beyond the caches idleCachesIn finds (its whole Library included):
  * a git clone, checkout or worktree with nothing on no remote (cloned again on demand) unless git ignores evidence in it
@@ -1011,13 +1422,20 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
   const take: IdleCache[] = [];
   const keep: FinishedBulk['keep'] = [];
   const published = o.published ?? new Map<string, PublishedRecord[]>();
-  const localWork = o.localWork ?? ((d: string) => localWorkWhy(d, 60_000));
+  const localWork = o.localWork ?? ((d: string, gone?: string) => localWorkWhy(d, 60_000, 0, gone));
   const ignoredEvidence = o.ignoredEvidence ?? ((d: string) => gitIgnoredEvidence(d));
   const caches = await idleCachesIn(session, 1, [], { projectOpen: o.projectOpen });
   const cacheAt = new Set(caches.map((c) => norm(c.path)));
   const unpublished = (f: string) => EVIDENCE.test(f) && !isPublished(published, f);
   let evidence = 0;
-  const isRepo = (d: string) => fs.existsSync(path.join(d, '.git'));
+  const isRepo = isRepoAt;
+  const cacheRepos = new Map<string, Promise<string | undefined>>();
+  /** repoInCache, asked once for each cache. */
+  const inCache = (p: string) => {
+    const key = norm(p);
+    if (!cacheRepos.has(key)) cacheRepos.set(key, repoInCache(p, (d, gone) => unpushedWorkWhy(d, 60_000, 0, gone)));
+    return cacheRepos.get(key)!;
+  };
   /** Why `dir` cannot go whole, or undefined: a repo, a Unity project or unpublished evidence in it, or too many entries. */
   const holds = async (dir: string): Promise<string | undefined> => {
     const stack = [dir];
@@ -1029,7 +1447,11 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
       for (const e of await children(d)) {
         if (++seen > BULK_SCAN_BUDGET) return 'too-big';
         const p = path.join(d, e.name);
-        if (cacheAt.has(norm(p)) || e.isSymbolicLink()) continue;
+        if (e.isSymbolicLink()) continue;
+        if (cacheAt.has(norm(p))) {
+          if (await inCache(p)) return 'repo'; // it would go with the folder around the cache (review of w11008)
+          continue;
+        }
         if (e.isFile() && unpublished(p)) return 'evidence';
         if (e.isDirectory() && !(await frameFolder(p))) stack.push(p);
       }
@@ -1049,14 +1471,14 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
       }
       if (!e.isDirectory() || NEVER_SEGMENT.test(e.name)) continue;
       if (isRepo(p)) {
-        const fixture = norm(p).slice(norm(session).length).split('/').some((seg) => FIXTURE_REPO.test(seg));
-        const work = fixture ? undefined : await localWork(p);
+        const fixture = await isFixture(p, session);
+        const work = fixture ? undefined : await localWork(p, session);
         if (work) {
           keep.push({ path: p, why: `a git repo with work on no remote: ${work}` });
           repos.push({ repo: p, taken: false });
           continue;
         }
-        const ignored = await ignoredEvidence(p);
+        const ignored = fs.existsSync(path.join(p, '.git')) ? await ignoredEvidence(p) : []; // a bare one ignores no files
         const un = ignored?.filter(unpublished) ?? [];
         if (!ignored || un.length) {
           keep.push({ path: p, why: ignored ? `git ignores ${un.length} review file(s) in it that were published nowhere else (${path.relative(p, un[0]!)})` : 'git could not list the files it ignores, so its evidence cannot be judged' });
@@ -1068,6 +1490,11 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
         continue;
       }
       if ((await children(p)).filter((c) => LIBRARY_MARK.test(c.name)).length >= 2) {
+        const inside = await inCache(p);
+        if (inside) {
+          keep.push({ path: p, why: `a copy of a Unity project's Library caches kept: ${inside}` });
+          continue;
+        }
         take.push({ path: p, what: "a copy of a Unity project's Library caches" });
         continue;
       }
@@ -1090,6 +1517,11 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
     if (around?.taken) continue;
     if (around && !(await gitIgnores(around.repo, c.path))) continue;
     if (repos.some((r) => within(r.repo, c.path))) continue;
+    const inside = await inCache(c.path);
+    if (inside) {
+      keep.push({ path: c.path, why: `${c.what} kept: ${inside}` });
+      continue;
+    }
     take.push(c);
   }
   if (evidence) keep.push({ path: session, why: `${evidence} review file(s) or folder(s) of them published nowhere else (images, clips, notes, saves): kept until the folder's hold ends` });
@@ -1143,6 +1575,13 @@ const mtimeOf = async (p: string) => (await fs.promises.lstat(p).catch(() => und
 /** A build folder's last activity: the folder itself and the files a build writes at its top. */
 async function lastActivity(dir: string): Promise<number> {
   return Math.max(await mtimeOf(dir), await mtimeOf(path.join(dir, 'build.log')), await mtimeOf(path.join(dir, 'build-manifest.json')));
+}
+
+/** The entries of `dir` (its folders, or what `only` lets through), newest first by last activity: what keepNewest keeps the first of. */
+export async function newestFirst(dir: string, only?: (e: fs.Dirent) => boolean): Promise<fs.Dirent[]> {
+  const es = (await children(dir)).filter((e) => (only ? only(e) : e.isDirectory()));
+  const dated = await Promise.all(es.map(async (e) => ({ e, at: await lastActivity(path.join(dir, e.name)) })));
+  return dated.sort((a, b) => b.at - a.at).map((x) => x.e);
 }
 
 /** The processes that are `pid` or below it. */
@@ -1296,12 +1735,19 @@ export async function linkOnPath(root: string, p: string, walk: boolean, realRoo
  * The re-check for runCleanup (w6291, review w6301): an ffu-runner-target item (and since w8623 an ffu-slot-target one) again right before its removal, by linkOnPath: the
  * whole target walked, or each member (a folder member walked). A link or junction made since the plan keeps the item whole.
  */
-export function runnerTargetLinksNow(root: string | undefined): (it: { rule: string; path: string; members?: string[] }) => Promise<string | undefined> {
+export function runnerTargetLinksNow(root: string | undefined, o: { playerCache?: boolean; platform?: NodeJS.Platform } = {}): (it: { rule: string; path: string; members?: string[] }) => Promise<string | undefined> {
   return async (it) => {
+    // w11176: a cached player under playerCacheMode on. On Windows whatever is under it too; elsewhere only the way to it: a Mac
+    // player may ship links of its own, and rm removes a link without following it.
+    if (o.playerCache && it.rule === PLAYER_CACHE_RULE_NAME) {
+      if (!root) return 'no install folder to check the cached player against';
+      const why = await linkOnPath(root, it.path, (o.platform ?? process.platform) === 'win32');
+      return why && `a link or junction is on the cached player's path (w11176): ${why}`;
+    }
     // w8623 (review of the ffuFirstSweepMode enforce): an ffu slot's target too. Node's lstat calls a junction a folder on
     // Windows and ReFS (diskUsageWalk.ts), so a recursive removal could follow one out of the install folder (LothDesktop's V:
     // to C:); the slot sweeps run on every pass once ffuFirstSweepMode is on.
-    if (it.rule !== 'ffu-runner-target' && it.rule !== 'ffu-slot-target' && it.rule !== 'ffu-slot-stray-target' && it.rule !== 'parrelsync-clone' && it.rule !== 'sandbox-cicd-builds') return undefined;
+    if (it.rule !== 'ffu-runner-target' && it.rule !== 'ffu-runner-temp' && it.rule !== 'ffu-slot-target' && it.rule !== 'ffu-slot-stray-target' && it.rule !== 'ffu-slot-gone-target' && it.rule !== 'ffu-slot-nested-target' && it.rule !== 'old-tool-copy' && it.rule !== 'parrelsync-clone' && it.rule !== 'sandbox-cicd-builds') return undefined;
     if (!root) return 'no install folder to check the target against';
     let rr: string;
     try {
@@ -1332,7 +1778,14 @@ export async function planInstallLeftovers(o: {
   tempRoots: string[];
   guard: CleanupGuard;
   ctx?: StaleContext;
+  /** w11563: another portal's workers use this folder too, so scratch with no request's name may be theirs, and is listed, not taken. */
+  shared?: boolean;
   procs?: ProcLite[];
+  /**
+   * Masks secrets in a command line before it is cut for a log line: the daemon gives its own, which knows its environment's
+   * values too. Not imported here: server/secrets.ts brings the agent SDK, and scripts CI runs with no packages import this file.
+   */
+  mask?: (text: string) => string;
   /**
    * Each process's executable and working folder (w6240, server/procPlaces.ts; tests pass a list). Read once, only when an ffu
    * slot's target is judged; undefined from the reader keeps the slots' targets.
@@ -1342,14 +1795,21 @@ export async function planInstallLeftovers(o: {
   now?: number;
   /** Pids never named a stray (this daemon and its parents). */
   self?: number[];
-  localWork?: (dir: string) => Promise<boolean>;
+  localWork?: (dir: string, gone?: string) => Promise<boolean | string | undefined>;
   /** Whether a repo holds commits on no remote or a stash (tests; default cleanup.ts unpushedWorkWhy). */
-  unpushedWork?: (dir: string) => Promise<boolean>;
+  unpushedWork?: (dir: string, gone?: string) => Promise<boolean | string | undefined>;
+  /** Tests: what of a finished worker's clone is nowhere else (default cleanup.ts closedWorkWhy; unpushedWork when only that is given). */
+  closedWork?: (dir: string, gone?: string) => Promise<boolean | string | undefined>;
   /**
    * Session folders of stopped workers whose requests all closed (w3656: no open, stalled or paused request is on them and
    * none waits for them; the daemon's closedSessionDirs). Absent: the portal has not said, and none is judged closed.
    */
   closed?: string[];
+  /**
+   * w11194: those of `closed` whose worker was told that its temp folder is erased after its DONE and said DONE itself on every
+   * request (server/saidDone.ts): they go with no check for unsaved work. Absent: none, and every folder keeps the check.
+   */
+  saidDone?: string[];
   /** 'sandboxes': only each sandbox's own build and capture output (the sandbox release sweep, w913). 'cargo-cap': only the
    * cargo-target-cap rule over the sessions' temp folders, for the passes the stale-output rules skip (w3471); since w3674 it
    * covers the Unity Library copy cap (library-copy-cap) too. 'ffu-slots': only the released ffu slots' cargo targets, the
@@ -1371,6 +1831,16 @@ export async function planInstallLeftovers(o: {
    * runner's cargo target's stale units instead.
    */
   critical?: boolean;
+  /**
+   * w10337: the pass is low only by the line raised for FFU room, and the drive is still above the floor: a held slot's stale
+   * units narrow only until it fits the cap, as a released one's do, and its warm units stay.
+   */
+  aboveFfuFloor?: boolean;
+  /**
+   * w10337: the plan of a pass's last step (server/ffuFloor.ts), with scope 'ffu-slots': a slot freed from a worker that can still
+   * resume is kept as held, contended or not, and an empty process list counts as unread (a Mac where `ps` may not run gives one).
+   */
+  floor?: boolean;
   /** A low pass says which check kept a temp folder's rebuildable caches once they reach this size (plan.held; default 256 MiB). */
   heldMinBytes?: number;
   /** Session folders of finished workers: stopped, every request they were on closed, held only by the reopen window (w2223). */
@@ -1387,6 +1857,15 @@ export async function planInstallLeftovers(o: {
   alive?: (pid: number) => boolean;
   /** A runner's listener log tail (tests; default benchRunners.ts readListenerLog). */
   runnerLog?: (runner: string) => string | undefined;
+  /** w11176: the sessions that run or have a request not closed, undefined when the portal has not said (then no cached player goes by the shared rule). */
+  sessions?: () => readonly string[] | undefined;
+  /** w11175: every sandbox and light folder here, and those a session not finished names; undefined: not known (then nothing of a gone one is named). */
+  slotIds?: () => readonly string[] | undefined;
+  /** w11175: the timed runs whose results the portal holds; undefined: it has not said, and none of them goes by age. */
+  timedSent?: ReadonlySet<string>;
+  /** w11175: a child daemon of another project runs on this root (its requests are not in ctx), and one that owns the sandboxes here. */
+  childProjects?: boolean;
+  childSlots?: boolean;
   /** Each ffu slot's target size this pass measured (w5912): the daemon caches it for its status, so a report never runs a du. */
   ffuSized?: (slot: string, bytes: number) => void;
   /**
@@ -1403,9 +1882,12 @@ export async function planInstallLeftovers(o: {
   const root = o.root;
   const s = o.settings ?? INSTALL_LEFTOVER_DEFAULTS;
   const now = o.now ?? Date.now();
-  const localWork = o.localWork ?? (o.repoCache ? async (d: string) => (await o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000), now)) !== undefined : (d: string) => hasLocalWork(d, 60_000));
-  const unpushedWork = o.unpushedWork ?? (o.repoCache ? async (d: string) => (await o.repoCache!.check('unpushed', d, () => unpushedWorkWhy(d, 60_000), now)) !== undefined : async (d: string) => (await unpushedWorkWhy(d, 60_000)) !== undefined);
+  const localWork = o.localWork ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000, 0, gone), now) : (d: string, gone?: string) => localWorkWhy(d, 60_000, 0, gone));
+  const unpushedWork = o.unpushedWork ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('unpushed', d, () => unpushedWorkWhy(d, 60_000, 0, gone), now) : (d: string, gone?: string) => unpushedWorkWhy(d, 60_000, 0, gone));
+  /** What keeps a finished worker's clone (w11545): uncommitted and untracked files too, not only commits and stashes. */
+  const closedWorkOf = o.closedWork ?? o.unpushedWork ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('unpushed', d, () => closedWorkWhy(d, 60_000, 0, gone), now) : (d: string, gone?: string) => closedWorkWhy(d, 60_000, 0, gone));
   const closed = new Set((o.closed ?? []).map(norm));
+  const saidDone = new Set((o.saidDone ?? []).map(norm));
   const items = new Map<string, CleanupItem>();
   const listed = new Map<string, string>();
   const held: NonNullable<InstallPlan['held']> = [];
@@ -1463,29 +1945,64 @@ export async function planInstallLeftovers(o: {
   const relaxed = (base: string): CleanupGuard => ({ ...o.guard, keep: o.guard.keep.filter((k) => !(norm(base) === norm(k) || norm(base).startsWith(norm(k) + '/'))) });
   const live = (p: string) => o.guard.inUse.some((k) => k && (within(p, k) || within(k, p)));
 
+  /** w10985: every folder of a closed worker this plan keeps, with why (InstallPlan.closedKept). */
+  const closedKept = new Map<string, string>();
+  const noteClosedKept = () => {
+    // Each path's parents looked up, not every item compared: thousands of both held the event loop for 2 s (review).
+    const going = new Set([...items.keys()].map((i) => norm(i)));
+    const goes = (p: string) => {
+      for (let at = norm(p); at; at = at.slice(0, Math.max(0, at.lastIndexOf('/')))) if (going.has(at)) return true;
+      return false;
+    };
+    const kept = [...closedKept].filter(([p]) => !goes(p));
+    plan.closedKept = kept.map(([p, why]) => ({ path: p, why }));
+  };
+
+  /** w11194: whether takeApart can judge the entries of `p` one by one: a folder, no repo, above SPLIT_DEPTH, with entries that can be listed. */
+  const splits = async (p: string, base: string): Promise<boolean> => {
+    if (norm(p).slice(norm(base).length).split('/').filter(Boolean).length > SPLIT_DEPTH || isRepoAt(p)) return false;
+    return !!(await fs.promises.lstat(p).catch(() => undefined))?.isDirectory() && (await children(p)).length > 0;
+  };
+  /** w11194: whether `p`, an entry at its top or one in its .git was written since `at`: the age of a folder too big, or locked, to read whole. */
+  const topTouched = async (p: string, at: number): Promise<boolean> => {
+    const tops = [p, ...(await children(p)).map((e) => path.join(p, e.name)), ...(await children(path.join(p, '.git'))).map((e) => path.join(p, '.git', e.name))];
+    for (const x of tops) if ((await mtimeOf(x)) >= at) return true;
+    return false;
+  };
+  /** w11194: whether nothing in `p` was written since `at`: a folder too big, or locked, to read whole is asked part by part, and at last by its top. */
+  const agedWhole = async (p: string, base: string, at: number): Promise<boolean> => {
+    const touched = await touchedWhy(p, at);
+    if (!touched) return true;
+    if (touched === 'changed') return false;
+    if (!(await splits(p, base))) return !(await topTouched(p, at));
+    for (const e of await children(p)) if (!(await agedWhole(path.join(p, e.name), base, at))) return false;
+    return true;
+  };
   /** Why `p` must stay, or undefined; `list`: worth showing a person; `split`: the rest of what is in it may still go. */
-  const blocked = async (p: string, base: string, untouchedMs: number | undefined, anyRepo = false, closedWork = false): Promise<{ why: string; list: boolean; split?: boolean } | undefined> => {
+  const blocked = async (p: string, base: string, untouchedMs: number | undefined, anyRepo = false, closedWork = false, erase = false): Promise<{ why: string; list: boolean; split?: boolean } | undefined> => {
     if (!within(p, root)) return { why: 'outside the install folder', list: false };
     if (norm(p) === norm(root) || norm(p) === norm(base)) return { why: 'the install folder or a place itself', list: false };
     const rel = norm(p).slice(norm(base).length).split('/').filter(Boolean);
     if (rel.some((seg) => NEVER_SEGMENT.test(seg))) return { why: 'a Library, Assets, .git or similar folder', list: false };
     const no = neverDelete(p, relaxed(base));
     if (no) return { why: no, list: false };
-    const touched = untouchedMs === undefined ? undefined : await touchedWhy(p, now - untouchedMs);
+    // w11194: its worker said DONE. The folder goes whole or not at all: taken apart, a clone would go beside a program that
+    // still writes its log in the next folder.
+    if (erase) return (await agedWhole(p, base, now - (untouchedMs ?? 0))) ? undefined : { why: 'changed recently', list: false };
+    let touched = untouchedMs === undefined ? undefined : await touchedWhy(p, now - untouchedMs);
+    if (touched === 'unreadable' && closedWork && (await o.guard.openWhole?.(p))) touched = await touchedWhy(p, now - untouchedMs!);
     if (touched === 'changed') return { why: 'changed recently', list: false, split: true };
+    if (touched === 'unreadable') return { why: 'a folder in it could not be read', list: closedWork, split: true };
     if (touched === 'too-big') return { why: 'too many entries to judge its age (over 200,000)', list: true, split: true };
     if (anyRepo) return undefined; // a CI job's checkout: the job recreates it, and its commits are on the remote
-    const repos: string[] = [];
-    const down = async (d: string, depth: number) => {
-      if (fs.existsSync(path.join(d, '.git'))) return void repos.push(d); // its nested repos are submodules: its status covers them
-      if (depth >= REPO_DEPTH) return;
-      for (const e of await children(d)) if (e.isDirectory() && !NO_REPO_LOOK.test(e.name)) await down(path.join(d, e.name), depth + 1);
-    };
-    await down(p, 0);
-    for (const r of repos) {
-      if (norm(r).slice(norm(base).length).split('/').some((seg) => FIXTURE_REPO.test(seg))) continue;
-      if (closedWork ? await unpushedWork(r) : await localWork(r)) return { why: closedWork ? `holds a git repo with commits on no remote or a stash (${r})` : `holds a git repo with uncommitted or unpushed work (${r})`, list: true, split: true };
+    const { repos, unread } = await reposUnder(p);
+    for (const { repo: r } of o.repoCache?.keptFirst(closedWork ? 'unpushed' : 'local', repos) ?? repos) {
+      if (await isFixture(r, base)) continue;
+      const work = await (closedWork ? closedWorkOf : localWork)(r, p);
+      if (typeof work === 'string' && (work.includes(GIT_NOT_RUN) || work.includes(GIT_REFUSED))) return { why: `holds a git repo that could not be judged on this pass (${work.includes(GIT_NOT_RUN) ? GIT_NOT_RUN : GIT_REFUSED}: ${r})`, list: true, split: true };
+      if (work) return { why: closedWork ? `holds a git repo with work that may be nowhere else (${typeof work === 'string' ? `${work}: ` : ''}${r})` : `holds a git repo with uncommitted or unpushed work (${r})`, list: true, split: true };
     }
+    if (unread) return { why: `not every folder in it could be searched for git repos (${unread})`, list: true, split: true };
     return undefined;
   };
   const take = async (p: string, base: string, rule: string, why: string, untouchedMs: number | undefined, anyRepo = false) => {
@@ -1498,30 +2015,51 @@ export async function planInstallLeftovers(o: {
    * A stopped session's folder, or (when it cannot go whole) its entries one by one, down to SPLIT_DEPTH (w1575): a clone with
    * work on no remote stays and is listed, what changed lately stays, the rest goes. A repo is never taken apart.
    */
-  const takeApart = async (p: string, base: string, why: string, untouchedMs: number, depth: number, closedWork = false): Promise<void> => {
+  const takeApart = async (p: string, base: string, why: string, untouchedMs: number, depth: number, closedWork = false, erase = false): Promise<void> => {
     if (items.has(p)) return;
-    const b = await blocked(p, base, untouchedMs, false, closedWork);
-    if (!b) return void items.set(p, { path: p, rule: closedWork ? 'closed-session-temp' : 'stopped-session-temp', why, base });
+    const b = await blocked(p, base, untouchedMs, false, closedWork, erase);
+    if (!b) return void items.set(p, { path: p, rule: closedWork ? 'closed-session-temp' : 'stopped-session-temp', why, base, ...(erase ? { saidDone: true as const } : {}) });
     const st = await fs.promises.lstat(p).catch(() => undefined);
-    if (!b.split || depth >= SPLIT_DEPTH || !st?.isDirectory() || fs.existsSync(path.join(p, '.git'))) {
+    if (!b.split || depth >= SPLIT_DEPTH || !st?.isDirectory() || isRepoAt(p)) {
+      if (closedWork) closedKept.set(p, b.why);
       if (b.list) listed.set(p, b.why);
       return;
     }
-    for (const e of await children(p)) await takeApart(path.join(p, e.name), base, why, untouchedMs, depth + 1, closedWork);
+    const kids = await children(p);
+    // Unreadable, or empty: nothing below it will say why it stays (w10985).
+    if (closedWork && !kids.length) {
+      closedKept.set(p, b.why);
+      if (b.list) listed.set(p, b.why);
+    }
+    for (const e of kids) await takeApart(path.join(p, e.name), base, why, untouchedMs, depth + 1, closedWork, erase);
   };
   /**
    * The folder of a stopped worker whose requests all closed (w3656, lothsahn, 2026-11-08: "once a request closes, why
    * doesn't its temp directory get cleaned up?"): it goes whole once nothing in it was written for closedSessionMinutes,
-   * on every pass, hourly ones included. Only a clone with commits on no remote or a stash stays, listed; uncommitted
-   * changes and an unreadable git do not keep it (cleanup.ts unpushedWorkWhy). A live session, a process naming the folder,
+   * on every pass, hourly ones included. A clone with commits on no remote, a stash, uncommitted or untracked files (w11545),
+   * or one git cannot judge stays, listed (cleanup.ts closedWorkWhy). A live session, a process naming the folder,
    * or an unknown process list keeps it all; Windows' rename before the delete skips a folder with a file open in it.
    * True when the folder was judged here.
    */
   const closedSession = async (dir: string, t: string): Promise<boolean> => {
-    if (!closed.has(norm(dir)) || live(dir)) return false;
-    if (!o.procs || (await procMentioning(dir))) return true;
+    if (!closed.has(norm(dir))) return false;
+    if (live(dir)) {
+      closedKept.set(dir, 'in use: a live session or sandbox holds it');
+      return false;
+    }
+    if (!o.procs) {
+      closedKept.set(dir, 'the running processes could not be listed');
+      return true;
+    }
+    const user = await procMentioning(dir);
+    if (user) {
+      closedKept.set(dir, `process ${user.pid} names it: ${(o.mask ?? redactTokenShapes)(user.cmd).slice(0, 160)}`);
+      return true;
+    }
     const mins = s.closedSessionMinutes || 15;
-    await takeApart(dir, t, `the temp folder of a stopped worker whose requests all closed, untouched for ${mins} min (w3656)`, mins * 60_000, 0, true);
+    // w11194: it was told that its folder is erased, and said DONE itself: nothing in it is asked about unsaved work.
+    const erase = saidDone.has(norm(dir));
+    await takeApart(dir, t, erase ? `the temp folder of a worker that said DONE itself, erased as it was told, untouched for ${mins} min (w11194)` : `the temp folder of a stopped worker whose requests all closed, untouched for ${mins} min (w3656)`, mins * 60_000, 0, true, erase);
     return true;
   };
   /** The player builds under `dir`: a folder holding UnityPlayer.dll or .so, or an .app holding UnityPlayer.dylib. */
@@ -1551,22 +2089,14 @@ export async function planInstallLeftovers(o: {
       if (neverDelete(b, sessionRelaxed(session, relaxed(t)))) continue;
       if (await procMentioning(b)) continue;
       if (await touchedSince(b, now - s.buildUntouchedHours * HOUR)) continue;
+      if (await repoInCache(b, unpushedWork)) continue;
       items.set(b, { path: b, rule: 'session-old-build', why: `a player build beyond its session's newest ${s.keepBuilds}, untouched for ${s.buildUntouchedHours} h (rebuildable)`, base: t, inSession: session });
     }
   };
   /** Why git holds `p`, or undefined: a repo inside it, or the repo around it (below the session's folder) does not ignore it. */
   const gitHolds = async (p: string, session: string): Promise<string | undefined> => {
-    const down = async (d: string, depth: number): Promise<string | undefined> => {
-      if (fs.existsSync(path.join(d, '.git'))) return d;
-      if (depth >= REPO_DEPTH) return undefined;
-      for (const e of await children(d)) if (e.isDirectory() && !NO_REPO_LOOK.test(e.name)) {
-        const r = await down(path.join(d, e.name), depth + 1);
-        if (r) return r;
-      }
-      return undefined;
-    };
-    const inside = await down(p, 0);
-    if (inside) return `holds a git repo (${inside})`;
+    const inside = await repoInCache(p, unpushedWork);
+    if (inside) return inside;
     for (let d = path.dirname(p); within(d, session); d = path.dirname(d)) {
       if (fs.existsSync(path.join(d, '.git'))) return (await gitIgnores(d, p)) ? undefined : `in the work tree of ${d}, which does not ignore it`;
       if (norm(d) === norm(session)) break;
@@ -1766,7 +2296,7 @@ export async function planInstallLeftovers(o: {
     if (!s.idleCacheHours && !quickOn) return;
     if (await procMentioning(session)) return;
     const projectOpen = makeProjectOpen(await expandedProcs());
-    const bulkLocalWork = o.localWhy ?? (o.repoCache ? (d: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000), now) : undefined);
+    const bulkLocalWork = o.localWhy ?? (o.repoCache ? (d: string, gone?: string) => o.repoCache!.check('local', d, () => localWorkWhy(d, 60_000, 0, gone), now) : undefined);
     const bulk = await finishedBulkIn(session, { published: o.published, localWork: bulkLocalWork, ignoredEvidence: o.ignoredEvidence, projectOpen });
     for (const k of bulk.keep) if (k.path !== session) listed.set(k.path, `in a finished worker's folder: ${k.why}`);
     if (!bulk.take.length) return;
@@ -1797,12 +2327,6 @@ export async function planInstallLeftovers(o: {
     for (const c of caches) bytes += await sizeOf(c.path, 300_000);
     if (bytes >= (o.heldMinBytes ?? 256 * 1024 ** 2)) held.push({ path: at, bytes, why: `${caches.length} rebuildable cache(s) kept: ${why}` });
   };
-  /** The entries of `dir`, newest first (by last activity). */
-  const newestFirst = async (dir: string, only?: (e: fs.Dirent) => boolean) => {
-    const es = (await children(dir)).filter((e) => (only ? only(e) : e.isDirectory()));
-    const dated = await Promise.all(es.map(async (e) => ({ e, at: await lastActivity(path.join(dir, e.name)) })));
-    return dated.sort((a, b) => b.at - a.at).map((x) => x.e);
-  };
   /** Keep the newest `keepBuilds` entries of `dir`; the others go once idle for buildUntouchedHours. */
   const keepNewest = async (dir: string, base: string, rule: string, what: string) => {
     for (const e of (await newestFirst(dir)).slice(s.keepBuilds)) {
@@ -1810,7 +2334,7 @@ export async function planInstallLeftovers(o: {
     }
   };
 
-  const settleMs = (s.lowCacheSettleMinutes || 15) * 60_000;
+  const settleMs = o.floor ? FLOOR_SETTLE_MS : (s.lowCacheSettleMinutes || 15) * 60_000;
   const keptBig = async (p: string, why: string) => {
     if (!o.low || !fs.existsSync(p)) return;
     const bytes = await sizeOf(p, 300_000);
@@ -1846,24 +2370,75 @@ export async function planInstallLeftovers(o: {
     //   target only when no worker holds the slot and nothing runs from it;
     // - a low pass: debug/incremental of a held target, the whole target of one no running or resumable worker holds.
     const ffuBase = path.join(root, FFU_SLOTS_DIR);
-    const ffuState = fs.existsSync(ffuBase) ? readSlotState(root) : { slots: [] };
+    const ffuState = o.floor ? slotsOrNone(root) : fs.existsSync(ffuBase) ? readSlotState(root) : { slots: [] };
     const holderUp = (holder: string | undefined) => ffuHolderUp(holder, o.guard);
+    // w10337: a clone or worktree someone made inside a target is not build output: work in it that no remote has keeps the folder.
+    const workSeen = new Map<string, Promise<{ repos: string[]; unread?: string; why?: string }>>();
+    const workOf = (dir: string) => {
+      const look = async () => {
+        const { repos, unread } = await reposUnder(dir);
+        const mine: string[] = [];
+        let why: string | undefined;
+        for (const { repo } of repos) {
+          if (await emptyRepo(repo)) continue;
+          const work = await localWork(repo, dir);
+          if (!work) continue;
+          mine.push(repo);
+          why ??= `a git repo in it holds work no remote has, or could not be judged (${repo}${typeof work === 'string' ? `: ${work}` : ''})`;
+        }
+        if (unread) why ??= `a git repo in it may hold work: not every folder in it could be searched (${unread})`;
+        return { repos: mine, unread, why };
+      };
+      if (!workSeen.has(dir)) workSeen.set(dir, look());
+      return workSeen.get(dir)!;
+    };
+    const workInside = async (dir: string) => (await workOf(dir)).why;
+    // Every other thing the slot rules take of a target (stray ones whole, a sweep's members, an incremental cache, a nested
+    // target) goes without the folders such a repo lies in.
+    const keepSlotWork = async () => {
+      for (const [p, it] of [...items]) {
+        if (!it.rule.startsWith('ffu-slot-') || !within(p, ffuBase)) continue;
+        const [id, a] = path.relative(ffuBase, p).split(path.sep);
+        if (!id || !a) continue;
+        const top = a.toLowerCase() === 'ffu' ? path.join(ffuBase, id, 'ffu', 'target') : path.join(ffuBase, id, a);
+        const work = await workOf(top);
+        if (!work.why) continue;
+        const stays = async (q: string) => work.repos.some((r) => within(r, q) || within(q, r)) || (!!work.unread && !!(await workInside(q)));
+        if (it.members) {
+          const go: string[] = [];
+          for (const m of it.members) if (!(await stays(m))) go.push(m);
+          if (go.length) {
+            it.members = go;
+            if (it.recheck) it.recheck = it.recheck.filter((m) => go.includes(m));
+            it.why += `; ${work.why}: that stays`;
+            continue;
+          }
+        } else if (!(await stays(p))) continue;
+        items.delete(p);
+        sweptFirst.delete(p);
+        if (o.heldMinBytes !== Infinity && !held.some((h) => h.path === top)) held.push({ path: p, bytes: await sizeOf(p), why: `an ffu slot's cargo output kept: ${work.why}` });
+      }
+    };
     // w8942: above the critical line a released target is trimmed, not taken whole; one still over the cap after its trims stays
     // whole only if it is the machine's most recently written slot target (read once, when first asked).
     const trimMode = s.ffuSlotLowMode === 'trim' && !o.critical;
-    let warmestRead: Promise<string | undefined> | undefined;
-    const warmest = () =>
-      (warmestRead ??= (async () => {
+    // An untagged one (w10337) counts when it is removed too, and for its own verdict in warn mode, so that says what `on` would do.
+    const warmestRead = new Map<boolean, Promise<string | undefined>>();
+    const warmest = (untagged: boolean) => {
+      const read = warmestRead.get(untagged) ?? (async () => {
         let best: string | undefined;
         let at = -Infinity;
         for (const d of await children(ffuBase)) {
           const t = path.join(ffuBase, d.name, 'target');
-          if (!d.isDirectory() || !/^slot\d+$/.test(d.name) || !isCargoTarget(t)) continue;
+          if (!d.isDirectory() || !/^slot\d+$/.test(d.name) || !(isCargoTarget(t) || (untagged && isSlotCargoTarget(t)))) continue;
           const w = await newestTopWrite(t);
           if (w > at) [best, at] = [d.name, w];
         }
         return best;
-      })());
+      })();
+      warmestRead.set(untagged, read);
+      return read;
+    };
     // w5796: a cargo target inside a slot's checkout (ffu/target) is a build that missed the slot's own target: a build run with
     // its working folder outside the slot (cargo reads .cargo/config.toml from the working folder up, not from the manifest's),
     // or a script that named $repo/target/<dir> itself (ffu's check_snapshot_compat.sh, rolling_deploy.sh and sim_switch.sh
@@ -1875,9 +2450,9 @@ export async function planInstallLeftovers(o: {
       const stray = path.join(slot, 'ffu', 'target');
       if (items.has(stray) || !fs.existsSync(stray) || !(isCargoTarget(stray) || strayCargoOutput(slot))) return;
       const eps = await expandedProcs();
-      const runners = cargoTargetRunners(stray, eps);
+      const runners = await cargoTargetRunners(stray, eps);
       if (runners.length || (await cargoTargetBusy(stray, path.join(slot, 'ffu'), eps, Infinity, now, runners)) || neverDelete(stray, o.guard)) return;
-      if (runsFromDir(stray, stray, eps, await places())) return;
+      if (await runsFromDir(stray, stray, eps, await places())) return;
       const newest = await newestTopWrite(stray);
       const held = holderUp(ffuState.slots.find((x) => x.id === id)?.holder);
       const keepMs = held ? s.ffuSlotKeepHours * HOUR : settleMs;
@@ -1890,6 +2465,29 @@ export async function planInstallLeftovers(o: {
         base: slot,
       });
     };
+    // w10356: the nested targets something uses, said below: a pass that left them in silence read as one that had none.
+    const nestedKept: { target: string; path: string; why: string }[] = [];
+    // w10356: the unused nested targets of one slot's target, by path with their size and why.
+    const nestedOf = async (target: string, id: string) => {
+      const out = new Map<string, { bytes: number; why: string }>();
+      if (!o.low || s.ffuNestedTargetMode === 'off' || (firstOnly && !firstSweep)) return out;
+      // A renamed copy whose delete was cut short, or that could not be put back, goes too, with or without its tag.
+      const copies = (await children(target)).filter((e) => e.isDirectory() && hasCleanSuffix(e.name) && (NESTED_TARGETS as readonly string[]).includes(withoutCleanSuffix(e.name))).map((e) => e.name);
+      for (const name of [...NESTED_TARGETS, ...copies]) {
+        const p = path.join(target, name);
+        if (items.has(p) || (!isCargoTarget(p) && !copies.includes(name)) || neverDelete(p, o.guard) || (await linkOnPath(root, p, true))) continue;
+        const busy = await nestedTargetBusy(p, await expandedProcs(), await places(), s.ffuNestedSettleMinutes * 60_000, now);
+        if (busy) {
+          nestedKept.push({ target, path: p, why: `an ffu slot's nested cargo target ${name} kept: ${busy}` });
+          continue;
+        }
+        const bytes = await sizeOf(p);
+        out.set(p, { bytes, why: `ffu ${id}'s nested cargo target ${name} (${(bytes / GB).toFixed(1)} GB), the disk is low, no process uses it and nothing in it was written for ${agoText(now - (await newestTopWrite(p)))}; ffu's check script rebuilds it at its next run (w10356)` });
+      }
+      return out;
+    };
+    const nested = new Map<string, Map<string, { bytes: number; why: string }>>();
+    const untaggedWarn = new Set<string>();
     for (const e of await children(ffuBase)) {
       if (!e.isDirectory() || !/^slot\d+$/.test(e.name)) continue;
       if (o.scope === 'ffu-busy-retry' && !(o.slots ?? []).includes(e.name)) continue;
@@ -1897,6 +2495,31 @@ export async function planInstallLeftovers(o: {
       // The first step takes the slots' own targets only: a stray ffu/target or sibling target-* may be in a held slot (review of #1358).
       if (!firstOnly) {
         await strayInTreeTarget(slot, e.name);
+        // w10361: target.gone-* folders (already renamed aside for deletion by setTargetAside) are judged by processes
+        // using that target.gone-* folder itself, never by processes using the live slot or slot/target.
+        for (const ch of await children(slot)) {
+          if (!ch.isDirectory() || ch.isSymbolicLink()) continue;
+          const gone = path.join(slot, ch.name);
+          if (items.has(gone) || !isGoneSlotTarget(gone)) continue;
+          const eps = await expandedProcs();
+          if (neverDelete(gone, o.guard)) continue;
+          if (await runsFromDir(gone, gone, eps, await places())) continue;
+          if (await linkOnPath(root, gone, true)) continue;
+          const newest = await newestTopWrite(gone);
+          if (!newest || newest > now - settleMs || goneSlotTargetFresh(gone, now, settleMs)) continue;
+          const work = await workInside(gone);
+          if (work) {
+            if (o.heldMinBytes !== Infinity) held.push({ path: gone, bytes: await sizeOf(gone), why: `an ffu slot's set-aside target kept: ${work}` });
+            continue;
+          }
+          const bytes = await sizeOf(gone);
+          items.set(gone, {
+            path: gone,
+            rule: 'ffu-slot-gone-target',
+            why: `a renamed-for-deletion target inside ffu ${e.name} (${ch.name}, ${(bytes / GB).toFixed(1)} GB); no process uses ${ch.name} itself and nothing written for ${agoText(now - newest)} (w10361)`,
+            base: slot,
+          });
+        }
         // w9542/w9544: stray sibling cargo targets inside an ffu slot (e.g. slot4/target-mine with CACHEDIR.TAG).
         if (s.deadLeftoversMode !== 'off') {
           for (const ch of await children(slot)) {
@@ -1904,12 +2527,14 @@ export async function planInstallLeftovers(o: {
             const stray = path.join(slot, ch.name);
             if (items.has(stray) || !isStraySlotCargoTarget(stray)) continue;
             const eps = await expandedProcs();
-            const runners = cargoTargetRunners(stray, eps);
+            const runners = await cargoTargetRunners(stray, eps);
             if (runners.length || (await cargoTargetBusy(stray, slot, eps, Infinity, now, runners)) || neverDelete(stray, o.guard)) continue;
-            if (runsFromDir(stray, stray, eps, await places())) continue;
+            if (await runsFromDir(stray, stray, eps, await places())) continue;
             if (await linkOnPath(root, stray, true)) continue;
             const newest = await newestTopWrite(stray);
-            const isHeld = holderUp(ffuState.slots.find((x) => x.id === e.name)?.holder);
+            const holder = ffuState.slots.find((x) => x.id === e.name)?.holder;
+            if (holder && o.guard.workerTemps && !o.guard.workerTemps.known(holder)) continue;
+            const isHeld = holderUp(holder);
             const keepMs = isHeld ? s.strayTargetHours * HOUR : settleMs;
             if (!newest || newest > now - keepMs) continue;
             const bytes = await sizeOf(stray);
@@ -1920,10 +2545,25 @@ export async function planInstallLeftovers(o: {
         }
       }
       const target = path.join(slot, 'target');
-      if (items.has(target) || !isCargoTarget(target)) continue;
+      if (items.has(target)) continue;
+      if (!isCargoTarget(target)) {
+        if (s.ffuUntaggedTargetMode === 'off' || !isSlotCargoTarget(target)) {
+          // w10337: said, so a big folder no rule may judge is not missing from the log (m3 slot1, 2026-12-25).
+          if (o.low && (!firstOnly || firstSweep || o.floor) && o.heldMinBytes !== Infinity && fs.existsSync(target)) {
+            const bytes = await sizeOf(target, 300_000);
+            if (bytes >= (o.heldMinBytes ?? 256 * 1024 ** 2)) held.push({ path: target, bytes, why: `an ffu slot's target kept: it has no CACHEDIR.TAG written by cargo${s.ffuUntaggedTargetMode === 'off' ? ' (ffuUntaggedTargetMode off, w10337)' : ' and nothing else cargo leaves at its top'}` });
+          }
+          continue;
+        }
+        if (s.ffuUntaggedTargetMode === 'warn') untaggedWarn.add(target);
+      }
+      const countUntagged = s.ffuUntaggedTargetMode === 'on' || untaggedWarn.has(target);
+      const own = await nestedOf(target, e.name);
+      if (s.ffuNestedTargetMode === 'on') nested.set(target, own);
+      else for (const [p, n] of own) listed.set(p, `warn-only (ffuNestedTargetMode warn, w10356): would take ${n.why}`);
       const gbs = (b: number) => `${(b / GB).toFixed(1)} GB`;
       const eps = await expandedProcs();
-      const runners = cargoTargetRunners(target, eps);
+      const runners = await cargoTargetRunners(target, eps);
       const cap = s.ffuSlotTargetCapGB * GB;
       // Kept whole: said on every pass once over the cap, not only on a low one (w4258: LothDesktop's 03:29 pass on 2026-11-15
       // kept all four slot targets, 71 GB, without a line saying why).
@@ -1944,7 +2584,7 @@ export async function planInstallLeftovers(o: {
       }
       // w6240: anything running from the slot keeps its whole target (no sweep, no trim): the test executables a run is about
       // to start are files no unit graph can see in use.
-      const runs = runsFromDir(target, slot, eps, await places());
+      const runs = await runsFromDir(target, slot, eps, await places());
       if (runs) {
         if (!firstOnly || firstSweep) await keptSlot(runs);
         continue;
@@ -1952,12 +2592,15 @@ export async function planInstallLeftovers(o: {
       // w8597 (seventh review): a slot freed while others waited and not yet taken counts as its old holder's: a trim there would
       // change the target times the slot rules read as its use, and its warm target waits for the next taker
       const rec = ffuState.slots.find((x) => x.id === e.name);
-      const holder = rec?.holder ?? (rec?.freedContended ? rec.freedFrom : undefined);
+      const holder = o.floor ? floorOwner(rec) : rec?.holder ?? (rec?.freedContended ? rec?.freedFrom : undefined);
       const holding = holderUp(holder) ? `held by running or resumable worker ${holder}` : undefined;
       const running = runners.length ? `${runners.length === 1 ? 'a program runs' : `${runners.length} programs run`} from it (pid ${runners[0].pid}: ${runners[0].cmd.slice(0, 120)})` : undefined;
       if (firstOnly && !firstSweep && (holding || running)) continue;
-      const newest = await newestTopWrite(target);
-      const recent = newest > now - settleMs ? `written ${agoText(now - newest)} ago, within the settle time` : undefined;
+      // w10337: what cannot be read or is not said yet is no proof that a slot is free.
+      if (o.floor && (!eps?.length || !rec || o.guard.waitersUnknown || (await linkOnPath(root, target, false)))) continue;
+      const slotSettleMs = o.floor ? floorSettleMs(rec) : settleMs;
+      const newest = o.floor ? floorLastUse(await newestTopWrite(target), rec) : await newestTopWrite(target);
+      const recent = newest > now - slotSettleMs ? `${o.floor ? 'written or released' : 'written'} ${agoText(now - newest)} ago, within the settle time` : undefined;
       const kept = holding ?? running ?? recent;
       // w6044: the first step takes a released target whole only, on a low pass once settled, on any other pass once idle
       // ffuSlotIdleDays (the rule below's first verdict). Its sweeps and over-cap verdicts stay with the later cap or stale step,
@@ -1965,23 +2608,43 @@ export async function planInstallLeftovers(o: {
       // w8522: in the second part (scope 'ffu-slots-sweep', firstSweep), planned after the first part's removal, these whole
       // verdicts are dropped (they are the first part's) and a slot not taken whole goes on to the sweep below; its items carry no mark (ffuSlotBusyNow
       // refuses a marked item whose holder runs), only the re-check every ffu slot item gets (a program running from it).
+      const keptForWork = async (work: string) => {
+        const why = `an ffu slot's cargo target kept: ${work}`;
+        if (o.heldMinBytes !== Infinity && !held.some((h) => h.path === target && h.why === why)) held.push({ path: target, bytes: await sizeOf(target), why });
+      };
       if (firstOnly) {
-        const ffuSlot = { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)) };
+        const ffuSlot = { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)), ...(o.floor ? { strict: true as const } : {}) };
         const whose = holder ? `its holder ${holder} neither runs nor can resume` : 'no worker holds the slot';
         if (kept) {
+          // w10337: said in the pass's log: a released slot under the cap was kept without a word (m3 slot3, 2026-12-23).
+          if (o.floor && kept === recent && o.heldMinBytes !== Infinity) await keptSlot(kept);
           if (!firstSweep) continue;
-        } else if (o.low && !trimMode) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is ${o.critical ? 'critically low' : 'low'}, ${whose}, nothing runs from it and nothing in it was written for ${settleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
+        } else if (o.low && !trimMode && !(o.aboveFfuFloor && !o.critical)) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, the disk is ${o.critical ? 'critically low' : 'low'}, ${whose}, nothing runs from it and nothing in it was written for ${slotSettleMs / 60_000} min; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
         else if (now - newest > s.ffuSlotIdleDays * DAY) items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target, ${whose}, nothing runs from it and nothing in it was written for ${s.ffuSlotIdleDays} days; taken first in the pass (w6044); the next build in the slot rebuilds it`, base: slot, ffuSlot });
-        if (!firstSweep || items.has(target)) continue;
+        if (items.has(target)) {
+          const work = await workInside(target);
+          if (!work) continue;
+          items.delete(target); // the sweep below still takes its stale units
+          await keptForWork(work);
+        }
+        if (!firstSweep) continue;
       }
-      const bytes = await sizeOf(target);
+      // Without the nested targets that go in this pass, so they never cost a released slot its warm target at the cap.
+      const bytes = (await sizeOf(target)) - [...(nested.get(target)?.values() ?? [])].reduce((sum, n) => sum + n.bytes, 0);
       o.ffuSized?.(e.name, bytes);
       const incremental = path.join(target, 'debug', 'incremental');
       const inc = await sizeOf(incremental);
-      // w8522: a whole target the first step plans carries the slot's mark, as its released-whole verdicts do (it is never held).
-      const whole = (why: string) => {
-        items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target (${gbs(bytes)}), ${why}; the next build in the slot rebuilds it`, base: slot, ...(firstOnly ? { ffuSlot: { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)) } } : {}) });
+      // w8522: a whole target carries the slot's mark, so one taken between the plan and its delete stays (w10337: in every pass,
+      // not only the first step).
+      const whole = async (why: string): Promise<boolean> => {
+        const work = await workInside(target);
+        if (work) {
+          await keptForWork(work);
+          return false;
+        }
+        items.set(target, { path: target, rule: 'ffu-slot-target', why: `ffu ${e.name}'s cargo target (${gbs(bytes)}), ${why}; the next build in the slot rebuilds it`, base: slot, ffuSlot: { id: e.name, mark: ffuSlotMark(ffuState.slots.find((x) => x.id === e.name)) } });
         if (firstOnly) sweptFirst.add(target);
+        return true;
       };
       let trimmed = false;
       const trim = (why: string) => {
@@ -1999,8 +2662,7 @@ export async function planInstallLeftovers(o: {
       };
       const idleFor = now - newest;
       if (!kept && idleFor > s.ffuSlotIdleDays * DAY) {
-        whole(`no running or resumable worker holds the slot and nothing in it was written for ${s.ffuSlotIdleDays} days`);
-        continue;
+        if (await whole(`no running or resumable worker holds the slot and nothing in it was written for ${s.ffuSlotIdleDays} days`)) continue;
       }
       let swept = { bytes: 0, incrementalBytes: 0 };
       // w5503: an incremental cache no build wrote for the settle time goes on this pass anyway (the w5499 trim below), so
@@ -2018,7 +2680,7 @@ export async function planInstallLeftovers(o: {
           hours = h;
           const after = bytes - plan.bytes - Math.max(0, incIdle - plan.incrementalBytes) - leaf.bytes;
           // w8942: a released target on a low pass above the critical line narrows only until it fits the cap.
-          if ((!o.low || (trimMode && released)) && !(cap && after > cap)) break;
+          if ((!o.low || (trimMode && (released || o.aboveFfuFloor))) && !(cap && after > cap)) break;
         }
         const rawMembers = plan?.paths ?? [];
         const deduped = leaf.paths.length ? [...rawMembers.filter((p) => !leaf.paths.some((d) => within(p, d))), ...leaf.paths] : rawMembers;
@@ -2041,17 +2703,17 @@ export async function planInstallLeftovers(o: {
       const left = bytes - swept.bytes;
       const incLeft = Math.max(0, inc - swept.incrementalBytes);
       if (recent) {
-        if (cap && left - Math.max(0, incIdle - swept.incrementalBytes) > cap) await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units, ${recent}`);
+        if (cap && left - Math.max(0, incIdle - swept.incrementalBytes) > cap) await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units, ${[holding, running, recent].filter(Boolean).join(', ')}`);
       } else if (cap && left > cap) {
         if (left - incLeft <= cap || kept) trim(`over the ${s.ffuSlotTargetCapGB} GB slot cap after its stale units, with no cargo process and no write for ${settleMs / 60_000} min${kept ? ` (${kept})` : ''}`);
-        else if (trimMode && (await warmest()) === e.name) {
+        else if (trimMode && (await warmest(countUntagged)) === e.name) {
           trim(`over the ${s.ffuSlotTargetCapGB} GB slot cap after its stale units; the rest is kept as the machine's one warm ffu target, its most recently written (w8942)`);
           await keptSlot(`over the ${s.ffuSlotTargetCapGB} GB cap after its stale units and incremental cache, kept as the machine's one warm ffu target (w8942)`);
-        } else whole(`over the ${s.ffuSlotTargetCapGB} GB slot cap even without its stale units and incremental cache, no worker holds the slot, and nothing was written for ${settleMs / 60_000} min${trimMode ? `; another slot's target (${await warmest()}) is the machine's warm one (w8942)` : ''}`);
+        } else await whole(`over the ${s.ffuSlotTargetCapGB} GB slot cap even without its stale units and incremental cache, no worker holds the slot, and nothing was written for ${settleMs / 60_000} min${trimMode ? `; another slot's target (${await warmest(countUntagged)}) is the machine's warm one (w8942)` : ''}`);
         if (kept && left - incLeft > cap) await keptBig(target, `an ffu slot's cargo target over the ${s.ffuSlotTargetCapGB} GB cap kept whole: ${kept}`);
       } else if (o.low) {
         if (!kept && trimMode) trim(`the disk is low, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min; the rest, under the ${s.ffuSlotTargetCapGB} GB cap, stays warm (w8942)`);
-        else if (!kept) whole(`the disk is ${o.critical ? 'critically low' : 'low'}, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min`);
+        else if (!kept) await whole(`the disk is ${o.critical ? 'critically low' : 'low'}, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min`);
         else trim(`the disk is low and nothing in it was written for ${settleMs / 60_000} min (${kept})`);
       }
       // w5499: ffu slots build with incremental off (machine/ffuSlots.ts writeSlotCargoConfig), so a slot's incremental cache is
@@ -2060,6 +2722,47 @@ export async function planInstallLeftovers(o: {
       const wholeTaken = items.has(target) && !items.get(target)!.members;
       if (incLeft > 0 && !wholeTaken && !trimmed && incIdle > 0) {
         trim(`no build has written it for ${settleMs / 60_000} min and ffu slots now build with incremental off, as ffu CI does (w5499)${kept ? ` (${kept})` : ''}`);
+      }
+    }
+    for (const k of nestedKept) {
+      // Beside its slot's own kept line it joins that line, so its size is not counted twice.
+      const slotLine = held.find((h) => h.path === k.target);
+      if (slotLine) slotLine.why += `; ${k.why}`;
+      else {
+        const bytes = await sizeOf(k.path);
+        if (bytes >= (o.heldMinBytes ?? 256 * 1024 ** 2)) held.push({ path: k.path, bytes, why: k.why });
+      }
+    }
+    // w10356: each nested target as an item of its own, so it goes though the rest of a busy slot stays. Beside a sweep of the
+    // same target it joins the sweep's members (an item inside another is dropped from the plan); a target taken whole has it.
+    for (const [target, own] of nested) {
+      if (!own.size) continue;
+      const it = items.get(target);
+      if (it && !it.members) continue;
+      if (it?.members) {
+        it.members = [...it.members.filter((m) => ![...own.keys()].some((p) => within(m, p))), ...own.keys()];
+        it.recheck = [...own.keys()];
+        it.why += `; and ${[...own.values()].map((n) => n.why).join('; and ')}`;
+        continue;
+      }
+      for (const [p, n] of own) {
+        items.set(p, { path: p, rule: 'ffu-slot-nested-target', why: n.why, base: path.dirname(target) });
+        if (firstOnly) sweptFirst.add(p);
+      }
+    }
+    await keepSlotWork();
+    // w10337: in warn mode nothing of an untagged target goes: what the rules above planned there is listed.
+    for (const target of untaggedWarn) {
+      // What the rules kept of it says so too: the low-disk notice counts no unjudged target as a warm cache (describeShortfall).
+      for (const h of held) if (within(h.path, target)) h.why += '; warn-only (ffuUntaggedTargetMode warn, w10337)';
+      for (const [p, it] of [...items]) {
+        if (!within(p, target)) continue;
+        items.delete(p);
+        sweptFirst.delete(p);
+        const would = `warn-only (ffuUntaggedTargetMode warn, w10337): cargo wrote no CACHEDIR.TAG at its top; would take ${it.why}`;
+        listed.set(p, would);
+        // The floor step's log names only what was kept.
+        if (o.floor && o.heldMinBytes !== Infinity) held.push({ path: p, bytes: await sizeOf(p, 300_000), why: `an ffu slot's cargo target kept: ${would}` });
       }
     }
   };
@@ -2160,6 +2863,33 @@ export async function planInstallLeftovers(o: {
     }
   };
   /**
+   * w10361: individual entries inside `<runner>/_work/_temp/` that predate the current job (with a safety margin) and that
+   * nothing uses, even while Runner.Worker runs a job. Controlled by `runnerTempMode` ('off' | 'warn' | 'on').
+   */
+  const runnerTempEntries = async (runner: string, name: string, work: string) => {
+    if (s.runnerTempMode === 'off') return;
+    const tempDir = path.join(work, '_temp');
+    if (items.has(tempDir) || !fs.existsSync(tempDir) || isLink(tempDir)) return;
+    const minAge = o.low ? settleMs : RUNNER_TEMP_IDLE_AGE_MS;
+    const cut = runnerTempCutoff(runner, o.procs, now, minAge, o.runnerLog);
+    if ('skip' in cut) return;
+    const eps = await expandedProcs();
+    const where = await places();
+    for (const e of await children(tempDir)) {
+      if (e.isSymbolicLink() || RUNNER_TEMP_INTERNAL.test(e.name)) continue;
+      const p = path.join(tempDir, e.name);
+      if (items.has(p) || isLink(p) || neverDelete(p, relaxed(runner))) continue;
+      if (await runsFromDir(p, p, eps, where)) continue;
+      if (await linkOnPath(root, p, e.isDirectory())) continue;
+      const newest = await runnerTempActivity(p, now);
+      if (!newest || newest > cut.cutoff) continue;
+      const why = `old FFU runner ${name} _work/_temp entry (${e.name}), untouched for ${agoText(now - newest)}${cut.busy && cut.jobStart !== undefined ? ` (predates current job started ${new Date(cut.jobStart).toISOString()})` : ', no job running'}, and no process uses it (w10361)`;
+      if (s.runnerTempMode === 'warn') listed.set(p, `warn-only (runnerTempMode warn, w10361): would take ${why}`);
+      else items.set(p, { path: p, rule: 'ffu-runner-temp', why, base: runner, runner });
+    }
+  };
+
+  /**
    * The FFU runners' job folders (rule ffu-runner-work) and their cargo targets (ffu-runner-target): outside a low pass by
    * runnerTargetMode, in a low pass that is not critical by runnerLowMode 'prune' (w8507: stale units, not the job folder).
    * firstStep (w6524): the low first step's run, by runnerFirstMode ('warn' lists, 'on' takes).
@@ -2174,7 +2904,10 @@ export async function planInstallLeftovers(o: {
       if (!entries.length) continue;
       const busy = runnerJobWhy(runner, o.procs, now, o.runnerLog);
       if (busy) {
-        if (!firstStep) await keptBig(work, `an FFU runner's job folders kept: ${busy}`);
+        if (!firstStep) {
+          await keptBig(work, `an FFU runner's job folders kept: ${busy}`);
+          await runnerTempEntries(runner, r.name, work);
+        }
         continue;
       }
       // w8507: whole after the settle time only below the critical line (or runnerLowMode 'whole'); else as when not low.
@@ -2192,6 +2925,7 @@ export async function planInstallLeftovers(o: {
           }
         } else await take(p, runner, 'ffu-runner-work', why, age, true);
       }
+      if (!firstStep) await runnerTempEntries(runner, r.name, work);
       // A critical low pass (or runnerLowMode 'whole') keeps the rule before w8507: the whole job folder goes after the settle
       // time, target and all. A low pass that is not critical prunes the targets' stale units (w8507).
       if (prune) await runnerTargets(runner, r.name, work, entries, true, firstStep && s.runnerFirstMode === 'warn');
@@ -2205,6 +2939,7 @@ export async function planInstallLeftovers(o: {
     dropNested(items);
     plan.items = [...items.values()];
     if (listed.size) plan.listed = [...listed].map(([p, why]) => ({ path: p, why }));
+    if (o.floor && held.length) plan.held = held;
     return plan;
   }
 
@@ -2246,7 +2981,7 @@ export async function planInstallLeftovers(o: {
       for (const e of await children(t)) {
         if (!e.isDirectory() || !/^ffa-/i.test(e.name)) continue;
         const sessionDir = path.join(t, e.name);
-        if (!within(sessionDir, root)) continue;
+        if (!within(sessionDir, root) || packUnchecked(sessionDir)) continue;
         // w9569: run closedSession first so a closed/orphan session planned whole skips capLibraries & capCargo walks.
         await closedSession(sessionDir, t);
         if (items.has(sessionDir)) continue;
@@ -2261,6 +2996,7 @@ export async function planInstallLeftovers(o: {
     if (listed.size) plan.listed = [...listed].map(([p, why]) => ({ path: p, why }));
     const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
     if (kept.length) plan.held = kept;
+    noteClosedKept();
     o.repoCache?.save(now);
     return plan;
   }
@@ -2285,7 +3021,7 @@ export async function planInstallLeftovers(o: {
         const p = path.join(cicdBuilds, e.name);
         if (items.has(p) || isLink(p) || neverDelete(p, relaxed(sb))) continue;
         if (!(cicdIgnored || (await gitIgnores(sb, p)))) continue;
-        if (!o.procs || runsFromDir(p, p, await expandedProcs(), await places())) continue;
+        if (!o.procs || await runsFromDir(p, p, await expandedProcs(), await places())) continue;
         if (await linkOnPath(root, p, e.isDirectory())) continue;
         const newest = await newestTopWrite(p);
         if (!newest || newest > now - s.cicdBuildDays * DAY) continue;
@@ -2299,26 +3035,43 @@ export async function planInstallLeftovers(o: {
 
   // w9542/w9544: stale ParrelSync clones (<slot>_clone_<N>/Library) beside managed sandboxes.
   // Targets Library/ specifically (99.5% of disk space; zero junctions to parent sandbox) and verifies linkOnPath.
+  // w9768: measured as `ff-leftovers folders` measures it (judgeParrelClonePath): the Library's own writes and Temp's, not the
+  // clone's top (its Assets, Packages, ProjectSettings and FMODProject links into the live sandbox). Every clone it keeps is
+  // listed with the reason: m5's slot2_clone_0/Library (25.3 GB, 22 days unwritten) was DELETE in `ff-leftovers folders`
+  // and absent from every daemon pass, with no line saying why.
   if (s.deadLeftoversMode !== 'off' && o.scope !== 'sandboxes') {
     const managed = new Set(o.sandboxes.map((sb) => norm(sb)));
     const parents = [...new Set(o.sandboxes.map((sb) => path.dirname(sb)))];
+    const idleMs = s.parrelSyncCloneDays * DAY;
     for (const parent of parents) {
       if (!within(parent, root)) continue;
       for (const e of await children(parent)) {
         if (!e.isDirectory() || e.isSymbolicLink()) continue;
         const p = path.join(parent, e.name);
         if (managed.has(norm(p)) || !within(p, root) || !isParrelSyncClone(p)) continue;
-        if (fs.existsSync(path.join(p, '.git'))) continue;
         const lib = path.join(p, 'Library');
         if (!fs.existsSync(lib) || isLink(lib) || items.has(lib)) continue;
-        if (neverDelete(lib, o.guard)) continue;
-        if (!o.procs) continue;
-        if (runsFromDir(p, p, await expandedProcs(), await places())) continue;
-        if (await linkOnPath(root, lib, true)) continue;
-        const lockSt = fs.statSync(path.join(p, 'Temp', 'UnityLockfile'), { throwIfNoEntry: false });
-        if (lockSt && lockSt.mtimeMs > now - s.parrelSyncCloneDays * DAY) continue;
-        const newest = Math.max(await newestTopWrite(p), await newestTopWrite(lib));
-        if (!newest || newest > now - s.parrelSyncCloneDays * DAY) continue;
+        const keep = (why: string) => listed.set(lib, `a ParrelSync clone's Library (${e.name}/Library) kept: ${why} (w9768)`);
+        if (fs.existsSync(path.join(p, '.git'))) { keep('the clone holds a .git (a checkout of its own, not a ParrelSync link set)'); continue; }
+        // w9785: relax the sandboxes parent directory itself (cleanupGuard puts it in guard.keep) while keeping every
+        // managed sandbox (e.g. slot2) and any explicit guard entry inside parent intact.
+        const no = neverDelete(lib, relaxed(parent));
+        if (no) { keep(`the guard keeps it (${no})`); continue; }
+        if (!o.procs) { keep('the running processes could not be read'); continue; }
+        const runs = await runsFromDir(p, p, await expandedProcs(), await places());
+        if (runs) { keep(runs); continue; }
+        const held = await procMentioning(p);
+        if (held) { keep(`a running process names it (pid ${held.pid}: ${held.cmd.slice(0, 120)})`); continue; }
+        // POSIX: rm unlinks a link inside without following it, so only the Library's own path is checked; Windows walks it.
+        const link = await linkOnPath(root, lib, process.platform === 'win32');
+        if (link) { keep(link); continue; }
+        // An editor killed or crashed leaves Temp/UnityLockfile behind: a lock whose Temp was not written for the idle days is
+        // not an open editor (judgeParrelClonePath reads it the same way).
+        const tempLast = fs.existsSync(path.join(p, 'Temp', 'UnityLockfile')) ? await newestTopWrite(path.join(p, 'Temp')) : 0;
+        if (tempLast > now - idleMs) { keep(`an editor or batchmode build has it open (Temp/UnityLockfile, Temp written ${agoText(now - tempLast)} ago)`); continue; }
+        const newest = await newestTopWrite(lib);
+        if (!newest) { keep('its write times could not be read'); continue; }
+        if (newest > now - idleMs) { keep(`its Library was written ${agoText(now - newest)} ago, within ${s.parrelSyncCloneDays} days`); continue; }
         const why = `a stale ParrelSync clone's Library (${e.name}/Library) untouched for ${agoText(now - newest)} with no running editor (w9542/w9544)`;
         if (s.deadLeftoversMode === 'warn') listed.set(lib, `warn-only (deadLeftoversMode warn, w9544): would take ${why}`);
         else items.set(lib, { path: lib, rule: 'parrelsync-clone', why, base: parent });
@@ -2359,6 +3112,9 @@ export async function planInstallLeftovers(o: {
   // timing/runs (the results) is the runner's own: it keeps 10.
   const timing = path.join(root, 'timing');
   const timingWhy = timingHeld(root, o.timedBusy?.(), o.alive);
+  // w11576: a project's daemon keeps its runs in timing/projects/<project> (timedRunner.ts timingDirOf). Whether it plays one now is not known
+  // here; it trims its own cache and runs.
+  await keptBig(path.join(timing, 'projects'), "the timed runs' cache, builds and results of this computer's projects kept: each project's own daemon trims them");
   if (timingWhy) {
     await keptBig(path.join(timing, 'cache'), `the timed runs' build cache kept: ${timingWhy}`);
     await keptBig(path.join(timing, 'builds'), `the timed runs' laid-out builds kept: ${timingWhy}`);
@@ -2380,11 +3136,63 @@ export async function planInstallLeftovers(o: {
     writeRunnerWarn(o.runnerWarnFile, runnerWarn);
   }
 
+  // ---- w10361: replaced tool copies (`<root>/tools/<tool>.old-<ts>` and `<root>/cache/uv-old-<ts>`) once at least an
+  // hour old by the timestamp in their name, with the live tool beside them (for tools/), and nothing running from them.
+  if (s.oldToolsMode !== 'off') {
+    const eps = await expandedProcs();
+    const where = await places();
+    const checkOldCopy = async (parent: string, name: string, ts: number, label: string) => {
+      if (Math.abs(now - ts) < OLD_TOOL_MIN_AGE_MS) return;
+      const p = path.join(parent, name);
+      if (items.has(p) || isLink(p) || neverDelete(p, relaxed(parent))) return;
+      if (await runsFromDir(p, p, eps, where)) return;
+      if (await linkOnPath(root, p, true)) return;
+      const newest = await newestTopWrite(p);
+      if (!newest || newest > now - settleMs) return;
+      const why = `replaced ${label} (${name}), put aside ${agoText(Math.abs(now - ts))} ago and nothing runs from it (w10361)`;
+      if (s.oldToolsMode === 'warn') listed.set(p, `warn-only (oldToolsMode warn, w10361): would take ${why}`);
+      else items.set(p, { path: p, rule: 'old-tool-copy', why, base: parent });
+    };
+    const toolsDir = path.join(root, 'tools');
+    for (const e of await children(toolsDir)) {
+      if (!e.isDirectory() || e.isSymbolicLink()) continue;
+      const m = OLD_TOOL_COPY.exec(e.name);
+      if (!m) continue;
+      if (!fs.existsSync(path.join(toolsDir, m[1]!))) continue; // keep if live replacement is missing
+      await checkOldCopy(toolsDir, e.name, Number(m[2]), `tool copy tools/${m[1]}`);
+    }
+    const cacheDir = path.join(root, 'cache');
+    for (const e of await children(cacheDir)) {
+      if (!e.isDirectory() || e.isSymbolicLink()) continue;
+      const m = OLD_CACHE_COPY.exec(e.name);
+      if (!m) continue;
+      await checkOldCopy(cacheDir, e.name, Number(m[1]), 'uv cache copy cache/uv');
+    }
+  }
+
   await ffuSlotTargets();
 
   // ---- w9594: <root>/player-cache/ retention (keeps newest playerCacheKeep entries, matching player_cache.py default 8;
-  // skips hidden/staging entries like .fetch-* and .building-*).
-  if (s.playerCacheKeep > 0) {
+  // skips hidden/staging entries like .fetch-* and .building-*). w11176: under playerCacheMode 'on' the shared rule decides alone.
+  const sharedWould = new Map<string, string>();
+  if (s.playerCacheMode !== 'off') {
+    const playerCache = path.join(root, 'player-cache');
+    const ask = await daemonPlayerCacheAsk({ root, now, low: !!o.low, cmds: o.procs?.map((p) => p.cmd), sessions: o.sessions?.(), places, host: os.hostname().toLowerCase(), alive: o.alive ?? pidAlive });
+    for (const v of ask ? await judgePlayerCache(ask) : []) {
+      if (v.verdict !== 'delete') continue;
+      const why = `cached player ${v.key}: ${v.why} (w11176)`;
+      if (s.playerCacheMode === 'warn') sharedWould.set(v.path, `warn-only (playerCacheMode warn, w11176): would take ${why}`);
+      else await take(v.path, playerCache, PLAYER_CACHE_RULE_NAME, why, undefined);
+    }
+    // A removal cut short leaves the player renamed; the older rule below, off under 'on', took such a name by its age.
+    if (ask && s.playerCacheMode === 'on') {
+      for (const e of await children(playerCache)) {
+        const key = e.name.replace(/\.ffclean-\d+$/, '');
+        if (key !== e.name && e.isDirectory() && PLAYER_CACHE_ENTRY.test(key)) await take(path.join(playerCache, e.name), playerCache, 'leftover', `cached player ${key}, left over from an interrupted removal (w11176)`, settleMs);
+      }
+    }
+  }
+  if (s.playerCacheMode !== 'on' && s.playerCacheKeep > 0) {
     const playerCache = path.join(root, 'player-cache');
     const entries = (await newestFirst(playerCache)).filter((e) => !e.name.startsWith('.'));
     const pcAge = o.low ? settleMs : s.playerCacheUntouchedHours * HOUR;
@@ -2393,6 +3201,8 @@ export async function planInstallLeftovers(o: {
       await take(p, playerCache, 'player-cache-old', `a cached player build beyond the newest ${s.playerCacheKeep}, untouched for ${o.low ? `${pcAge / 60_000} min (the disk is low)` : `${s.playerCacheUntouchedHours} h`} (w9594)`, pcAge);
     }
   }
+  // What the older rule takes in this pass is no warn line: it goes.
+  for (const [p, why] of sharedWould) if (!items.has(p)) listed.set(p, why);
 
   // ---- w9594: bound CARGO_HOME (registry/cache, registry/src, git/checkouts) across shared caches, ffu slots and runners.
   // Never touches .package-cache, bin/, config.toml, registry/index or git/db; skips busy slots/runners and links.
@@ -2421,7 +3231,7 @@ export async function planInstallLeftovers(o: {
       const slotDir = path.join(ffuSandboxesDir, sb.name);
       const slotCargo = path.join(slotDir, 'cargo');
       if (!fs.existsSync(slotCargo)) continue;
-      const busy = !!(o.procs && runsFromDir(slotDir, slotDir, o.procs, await places())) || (await newestTopWrite(slotCargo)) > now - settleMs;
+      const busy = !!(o.procs && await runsFromDir(slotDir, slotDir, await expandedProcs(), await places())) || (await newestTopWrite(slotCargo)) > now - settleMs;
       cargoHomes.push({ dir: slotCargo, capBytes: s.cargoHomeCapGB * GB, base: slotDir, busy });
     }
     const keepCutoff = now - s.cargoHomeKeepDays * DAY;
@@ -2464,13 +3274,40 @@ export async function planInstallLeftovers(o: {
     }
   }
 
-  // ---- stale scratch: named after an open request it stays; the rest goes by age
+  // ---- w11175: the small leavings no other rule judges (smallLeavings.ts)
+  if (s.smallLeavingsMode !== 'off') {
+    const ask = { root, now, slots: o.slotIds?.(), closed: o.childProjects ? undefined : ctx && new Set(ctx.closed.filter((id) => !open.has(id))), sessions: o.childSlots ? undefined : o.sessions?.(), procs: o.procs, places, timedBusy: o.timedBusy, timedSent: o.timedSent };
+    for (const l of await smallLeavings(ask)) {
+      if (items.has(l.path)) continue;
+      // A link has nothing of its own to judge; what it leads to is not looked at.
+      const no = l.link ? neverDelete(l.path, relaxed(l.base)) : undefined;
+      const b = l.held ? { why: l.held, list: true } : l.link ? (no ? { why: no, list: false } : undefined) : await blocked(l.path, l.base, l.untouchedMs);
+      if (b) {
+        if (b.list) listed.set(l.path, `${l.why}, kept: ${b.why} (w11175)`);
+      } else if (s.smallLeavingsMode === 'warn') listed.set(l.path, `warn-only (smallLeavingsMode warn, w11175): would take ${l.why}`);
+      else items.set(l.path, { path: l.path, rule: SMALL_LEAVING_RULE, why: `${l.why} (w11175)`, base: l.base, ...(l.link ? { link: true as const } : {}) });
+    }
+  }
+
+  // ---- stale scratch: named after a request it goes by age only once the portal said that one closed (w11545: an id it does not
+  // know may be another portal's open request); the rest goes by age
+  const closedHere = new Set(ctx?.closed ?? []);
   const scratch = path.join(root, 'scratch');
   for (const e of await children(scratch)) {
     const p = path.join(scratch, e.name);
     const ids = requestIdsIn(e.name);
-    if (ids.some((id) => open.has(id))) continue;
-    await take(p, scratch, 'stale-scratch', `scratch untouched for ${s.scratchDays} days${ids.length ? `, ${ids.join(', ')} not open` : ''}`, s.scratchDays * DAY);
+    // w11545: nor while the ledger's word is missing, as when another daemon on this root has not given its portal's
+    if (ids.some((id) => open.has(id) || !ctx)) continue;
+    const unsure = ids.filter((id) => !closedHere.has(id));
+    if (unsure.length) {
+      if (!(await touchedWhy(p, now - s.scratchDays * DAY))) listed.set(p, `scratch of ${unsure.join(', ')}, kept: this computer's portal has not said ${unsure.length > 1 ? 'they' : 'it'} closed (w11545)`);
+      continue;
+    }
+    if (o.shared && !ids.length) {
+      if (!(await touchedWhy(p, now - s.scratchDays * DAY))) listed.set(p, "scratch that names no request, kept: it may be the work of another portal's worker on this computer (w11563)");
+      continue;
+    }
+    await take(p, scratch, 'stale-scratch', `scratch untouched for ${s.scratchDays} days${ids.length ? `, ${ids.join(', ')} closed` : ''}`, s.scratchDays * DAY);
   }
 
   // ---- sessions' temp folders: stopped ones go; an oversize task output goes with the process still writing it
@@ -2482,9 +3319,11 @@ export async function planInstallLeftovers(o: {
     for (const e of await children(t)) {
       if (!e.isDirectory() || !/^ffa-/i.test(e.name)) continue;
       const dir = path.join(t, e.name);
+      if (packUnchecked(dir)) continue; // w11194: the clean-up puts it back first
       const big = await oversizeOutputs(dir, cap);
       await oldBuilds(dir, t);
       if (live(dir)) {
+        await closedSession(dir, t);
         for (const b of big) listed.set(b.file, `a task output of a LIVE session past ${s.outputCapGB} GB (${(b.bytes / GB).toFixed(1)} GB): kept, someone should look`);
         await idleCaches(dir, t);
         continue;
@@ -2514,6 +3353,7 @@ export async function planInstallLeftovers(o: {
   // A folder that goes whole (its session stopped long enough) is not also said to be kept.
   const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
   if (kept.length) plan.held = kept;
+  noteClosedKept();
   o.repoCache?.save(now);
   return plan;
 }
@@ -2524,5 +3364,5 @@ export function mergePlans(a: StalePlan, b: InstallPlan): InstallPlan {
   for (const it of [...a.items, ...b.items]) items.set(it.path, it);
   const listed = new Map<string, string>();
   for (const l of [...a.listed, ...b.listed]) if (![...items.keys()].some((p) => within(l.path, p))) listed.set(l.path, l.why);
-  return { items: [...items.values()], listed: [...listed].map(([path, why]) => ({ path, why })), strays: b.strays, ...(b.held ? { held: b.held } : {}) };
+  return { items: [...items.values()], listed: [...listed].map(([path, why]) => ({ path, why })), strays: b.strays, ...(b.held ? { held: b.held } : {}), ...(b.closedKept ? { closedKept: b.closedKept } : {}) };
 }

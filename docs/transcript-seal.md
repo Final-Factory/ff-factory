@@ -75,6 +75,16 @@ The pid comes from the SDK's `onProcessSpawned` hook (in its code, not its types
 update drops it) or from a custom spawner's child (the fence, the Linux write lock). A process run by the ops worker's
 spawner reports no pid, so its seals are never final: a line appended after it ended resumes as a tail.
 
+## A very large transcript is cut first (w11540)
+
+Claude Code reads the whole file into memory to resume and sends only what follows the last compaction (measured on biscuit,
+2026-12-25, Claude Code 2.1.358: 148 MB of memory for a 99 MB file, 2,742 MB for 2,263 MB). So once a file of 128 MB or more
+passed its check, `server/transcriptTrim.ts` cuts it to what follows its second-last compaction. The new seal names the whole
+file's too (`was`) and is on disk before the cut file takes the name, so a host that ends in between still resumes. The whole
+file stays beside it as `<session id>.jsonl.<time>.whole.log` for 30 days. Fewer than two compactions, or any error: it resumes
+whole. Checked with the real Claude Code against a local stand-in for the API: 160 MB whole and cut to 40 MB sent the same 67
+messages.
+
 ## What it does not cover yet
 
 - **Windows, while a conversation runs**: with `workerTranscriptLabels` on (below), another *live* conversation's own file

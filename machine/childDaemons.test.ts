@@ -10,13 +10,16 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import type { SpawnOptions } from 'node:child_process';
-import { CHILDREN, ChildDaemons, childConfig, childEnv, childFenceFile, childFiles, childRootOf, childrenFile, inside, lockSecrets, readChildFence, readChildren, type ChildProc } from './childDaemons.ts';
+import { CHILDREN, ChildDaemons, childConfig, childEnv, childFiles, childRootOf, childrenFile, inside, lockSecrets, readChildren, type ChildProc } from './childDaemons.ts';
+import { childFenceFile, readChildFence } from './childFence.ts';
 import { readFenceMode, writeReadFenceMode } from './readFence.ts';
 import { Admission, readChannel, type MachineHolds } from './childAdmission.ts';
 import { Daemon, RECONNECT_MS, readToken, withRootDefaults, type DaemonConfig, type Probes } from './daemon.ts';
 import { hostFolders, hostsDir } from './agentHost.ts';
 import { sameRoot } from './leftovers.ts';
 import { fenceFor } from '../server/workerFence.ts';
+import type { LaunchSpec } from '../server/launch.ts';
+import { carriesFence } from './childRuns.ts';
 import { Store } from '../server/store.ts';
 import { SessionManager, type SessionHandle, type SessionSink } from '../server/sessions.ts';
 import { MachineManager, issueMachineToken, revokeMachineToken } from '../server/machines.ts';
@@ -124,7 +127,7 @@ async function portal(t: { after: (fn: () => void | Promise<void>) => void }, na
 function cellDeps(p: Awaited<ReturnType<typeof portal>>, project: string): CellMachineDeps {
   return {
     has: (id) => p.store.machines.has(id),
-    register: (id, cap) => p.mm.register({ id, host: id, purpose: `assigned to ${project} by the hub`, status: 'ready', repoPath: '', home: '', portalUrl: p.url, noSsh: true, maxSandboxAgents: cap }).token,
+    register: (id, cap) => p.mm.register({ id, host: id, purpose: `assigned to ${project} by the hub`, status: 'ready', repoPath: '', home: '', portalUrl: p.url, noSsh: true, agentLimit: cap }).token,
     issue: (id) => issueMachineToken(p.dataDir, id),
     revoke: (id) => revokeMachineToken(p.dataDir, id),
     log: () => undefined,
@@ -244,11 +247,15 @@ test("a child's environment names nothing of the parent's root or settings; its 
       TEMP: path.join(parentRoot, 'tmp'),
       HOME: path.resolve('/home/u'),
       LANG: 'en_US.UTF-8',
+      FF_ABANDONED_GIT: 'off',
+      FF_ABANDONED_GIT_FILES: 'delete',
     },
     parentRoot,
     root,
     process.platform,
   );
+  assert.equal(env.FF_ABANDONED_GIT, 'off', "the computer's off switch holds for its project daemons (w11147)");
+  assert.equal(env.FF_ABANDONED_GIT_FILES, 'delete');
   assert.equal(env.FF_WORKER_ROOT, undefined);
   assert.equal(env.FF_UNITY_SLOTS, undefined);
   assert.equal(env.CLAUDE_CONFIG_DIR, undefined, 'its entry point sets its own (<root>/claude)');
@@ -308,7 +315,7 @@ test('no project assigned: start() writes nothing, starts nothing and listens on
   assert.deepEqual(fs.readdirSync(root), [], 'nothing in the parent root, not even its daemon folder');
   assert.equal(made.length, 0);
   assert.deepEqual(logs, []);
-  assert.deepEqual(sent, []);
+  assert.deepEqual(sent, [{ type: 'project_unassigned', project: 'wingman' }], 'an unassign of what is not here is answered, so the hub can finish (w11545)');
   assert.equal(kids.active(), false);
   assert.equal(kids.admission.parentRefusal(99, 1, Date.now()), undefined);
 });
@@ -374,7 +381,7 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   const holds: MachineHolds = { total: 3, parentUsed: 0 };
   const locked: string[] = [];
   const kids = new ChildDaemons({
-    cfg: parentCfg(parentRoot, cell.url),
+    cfg: { ...parentCfg(parentRoot, cell.url), childFenceMode: 'on', childGithubMode: 'on', projectsWithoutSocketFence: true },
     appDir: path.join(parentRoot, 'daemon'),
     script: SCRIPT,
     nodeArgs: ['--no-warnings'],
@@ -430,6 +437,12 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   cell.sessions.send(b.info.id, 'long task');
   await until('b mid-turn', () => b.info.status === 'running' && b.live);
   assert.equal(kids.admission.used('wingman', Date.now()), 1);
+  // w11548: the cell sent it without a sandbox; the child runs it inside its root and this OS's fence.
+  const kid = made[0].d as unknown as { entries: Map<string, { spec: LaunchSpec }>; low?: unknown; runSpec(i: { id: string }, s: LaunchSpec): LaunchSpec };
+  const ran = kid.entries.get(b.info.id)!.spec;
+  assert.equal(ran.cwd, path.join(root, 'sandboxes', ran.sandbox!));
+  assert.match(ran.sandbox!, /^own-/);
+  assert.ok(carriesFence(kid.runSpec({ id: b.info.id }, ran), !!kid.low, process.platform));
   const c = cell.mm.createSession('mx', { kind: 'standing', title: 'c', permissionMode: 'default' });
   cell.sessions.send(c.info.id, 'hello');
   await until('c requeued', () => cell.sessions.queued().some((q) => q.id === c.info.id));
@@ -496,7 +509,8 @@ test('the parent keeps its children: a backoff restart after a crash, a restart 
   await kids.sync([{ project: 'wingman', cap: 2, reserve: 2 }, { project: 'newone', cap: 2, reserve: 1 }]);
   assert.deepEqual(kids.projects().map((r) => [r.project, r.cap, r.reserve]), [['wingman', 2, 2]]);
   assert.equal(made[1].stdinEnded, true, "gizmo's child stopped");
-  assert.match((sent.at(-1) as { why?: string }).why ?? '', /assign it again/);
+  assert.ok(sent.some((m) => m.type === 'project_rollout' && m.project === 'newone' && /assign it again/.test(m.why ?? '')));
+  assert.ok(sent.some((m) => m.type === 'project_unassigned' && m.project === 'gizmo'));
 
   // The parent stops: its children with it. It starts again (an update): its children again, from children.json, with a
   // new admission token.
@@ -533,6 +547,55 @@ test('assign refuses what it cannot take, and says so to the hub: Final Factory,
   );
   assert.equal(fs.existsSync(path.join(tmp, 'ff-final-factory')), false);
   assert.equal(new Admission().ids().length, 0);
+});
+
+test('w11546: an unassign or a sync without the project, come while its assign still makes its folders, is not lost; a later assign stands', async (t) => {
+  const tmp = tmpDir('w11546-turns-', t);
+  const root = path.join(tmp, 'ffw');
+  fs.mkdirSync(path.join(root, 'daemon'), { recursive: true });
+  const made: Parameters<typeof fakeSpawn>[0] = [];
+  let go = () => undefined as void;
+  let wait = new Promise<void>((r) => (go = r));
+  const kids = new ChildDaemons({ cfg: parentCfg(root, 'http://127.0.0.1:1'), appDir: path.join(root, 'daemon'), script: SCRIPT, nodeArgs: [], version: 'v', holds: () => ({ total: 4, parentUsed: 0 }), send: () => undefined, log: () => undefined, spawn: fakeSpawn(made), lockSecrets: async (d) => { fs.mkdirSync(d, { recursive: true }); await wait; } });
+  t.after(() => { for (const m of made) m.exit(0); return kids.stopAll(); });
+  for (const end of [() => kids.unassign('wingman'), () => kids.sync([])]) {
+    wait = new Promise<void>((r) => (go = r));
+    const n = made.length;
+    const a = kids.assign('wingman', 2, 1, 'tok-1');
+    const u = end();
+    go();
+    await a;
+    await until('its child to be asked to stop', () => made.slice(n).every((m) => m.stdinEnded));
+    for (const m of made.slice(n)) m.exit(0);
+    await u;
+    assert.equal(kids.active(), false);
+    assert.deepEqual(readChildren(childrenFile(path.join(root, 'daemon'))), []);
+  }
+  const s = kids.sync([]);
+  await Promise.all([s, kids.assign('wingman', 2, 1, 'tok-2')]);
+  assert.equal(kids.active(), true, 'assigned after the sync');
+});
+
+test('w11546: a child that ignores being asked to stop is killed outright, so the next assign of its project runs', async (t) => {
+  const tmp = tmpDir('w11546-stuck-', t);
+  const root = path.join(tmp, 'ffw');
+  fs.mkdirSync(path.join(root, 'daemon'), { recursive: true });
+  const kills: (string | undefined)[] = [];
+  const spawn = () => {
+    const ev = new EventEmitter();
+    return { pid: 1, stdin: { end: () => undefined }, kill: (s?: string) => (kills.push(s), s === 'SIGKILL' && ev.emit('exit', null, s)), once: (n: string, f: (...a: unknown[]) => void) => ev.once(n, f) } as unknown as ChildProc;
+  };
+  const kids = new ChildDaemons({ cfg: parentCfg(root, 'http://127.0.0.1:1'), appDir: path.join(root, 'daemon'), script: SCRIPT, nodeArgs: [], version: 'v', holds: () => ({ total: 4, parentUsed: 0 }), send: () => undefined, log: () => undefined, spawn, lockSecrets: async (d) => void fs.mkdirSync(d, { recursive: true }) });
+  t.after(() => kids.stopAll()); // before the timings are put back
+  shorten(t, { STOP_KILL_MS: 20, STOP_FORCE_MS: 20 });
+  await kids.assign('wingman', 2, 1, 'tok-1');
+  void kids.unassign('wingman');
+  // The kill timers are unref'd: this keeps the test alive while they run.
+  const alive = setInterval(() => undefined, 10);
+  t.after(() => clearInterval(alive));
+  await kids.assign('wingman', 1, 0, 'tok-2');
+  assert.deepEqual(kills, [undefined, 'SIGKILL']);
+  assert.equal(kids.active(), true);
 });
 
 test("lockSecrets: the secrets folder is its owner's alone, and its owner can still write and remove it", async (t) => {

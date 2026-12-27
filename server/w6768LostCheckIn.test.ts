@@ -38,6 +38,7 @@ function wakerSetup(t: { after: (fn: () => void) => void }, send: (id: string) =
     send: (id: string, text: string) => (send(id), sent.push(text), 'u'),
   } as unknown as SessionManager;
   const w = new Waker(sessions, store, path.join(dir, 'wakes.json'));
+  w.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   let now = Date.parse('2026-11-28T09:00:00Z');
   w.now = () => now;
   const lost: { id: string; at: number; note: string; why: string }[] = [];
@@ -73,6 +74,7 @@ test('w6768: after a restart, a saved check-in whose worker is gone is kept and 
   // A new server: w1 no longer exists.
   const sessions = { sessions: { has: () => false }, get: () => { throw new Error('gone'); }, send: () => 'u' } as unknown as SessionManager;
   const b = new Waker(sessions, a.store, path.join(a.dir, 'wakes.json'));
+  b.clock = () => 0; // a slow runner must not put a wake off (WAKE_SLICE)
   b.now = a.w.now;
   const lost: string[] = [];
   b.onLost = (id, _w, why) => lost.push(`${id} ${why}`);
@@ -142,7 +144,7 @@ test('w6768: a merged request whose worker is gone with a due check-in is Stalle
   const now = Date.parse('2026-11-28T10:00:00Z');
   const merged = { prs: [{ repo: 'Final-Factory/ff-factory', number: 1500, state: 'merged' as const }] };
   const before = item(merged);
-  assert.equal(workLive(before, { items: [before], session: () => undefined, now })?.state, 'followup', 'the w6370 reading before the fix');
+  assert.match(workLive(before, { items: [before], session: () => undefined, now })!.why, /^merged, but its follow-up is not done and nothing runs it/, 'without the record: Stalled since w10691 ("Merged, follow-up pending" before)');
   const w = item({ ...merged, lostCheckIn: lostOf() });
   assert.deepEqual(workLive(w, { items: [w], session: () => undefined, now }), { state: 'stalled', why: 'its check-in at 09:45Z is due, and worker e41a69e8 is gone: nothing resumes it (w6768)' });
 });
@@ -220,7 +222,7 @@ async function agentsSetup(t: { after: (fn: () => void | Promise<void>) => void 
   const online = new Set(['lothdesktop']);
   machines.isOnline = (id: string) => online.has(id.toLowerCase());
   const told: string[] = [];
-  agents.orchestrators.toDispatcher = (text: string) => void told.push(text);
+  agents.orchestrators.toDispatcher = (text: string) => told.push(text) > 0;
   const machine = (id: string, o: Partial<Machine> = {}) =>
     store.putMachine({ id, host: id, purpose: 'unused', status: 'ready', online: false, repoPath: '/r', home: '/h', portalUrl: 'http://x', sessionIds: [], createdAt: '', ...o } as Machine);
   const request = (o: Partial<WorkItem> = {}) => {
@@ -642,9 +644,10 @@ test("w6782 (N2): a blocked request's dispatcher line does not name the in-place
 
 test('w6782 (N3): no in-place wake while a message already waits for the worker; it goes once the queue is clear', async (t) => {
   const { agents, request, sent } = await wakeSetup(t);
-  const x = (agents as unknown as { sessions: { queued: () => { id: string }[] } }).sessions;
+  const x = (agents as unknown as { sessions: { queued: () => { id: string }[]; hasQueued: (id: string) => boolean } }).sessions;
   let waiting = [{ id: 'dddd4444' }];
   x.queued = () => waiting;
+  x.hasQueued = (id) => waiting.some((q) => q.id === id);
   request({ id: 'w6500', sessionIds: ['dddd4444'] });
   agents.lostCheckIn('dddd4444', { at: Date.now() - MIN, note: 'x' }, 'could not be woken (at the agent limit)');
   const now = Date.now();

@@ -8,13 +8,14 @@
 // the ones never walked first and then the oldest, until the time budget runs out. A unit not reached this time keeps its
 // numbers from the scan that last walked it, with their age (measured on LothDesktop, 2026-12-04: one depth-first walk of
 // V:\ffw cut by its budget under load walked 26k entries, all in one folder, and every other folder read 0).
-import { spawn } from 'node:child_process';
+import { execFileOffThread } from '../server/spawnThread.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isDiskUsageReport, type DiskUsageAnswer, type DiskUsageReport, type VolumeUsage, type WalkNode, type WalkResult } from '../shared/diskUsage.ts';
 import type { VolumeStat } from '../server/cleanup.ts';
 import { csHelperAsync } from './csHelper.ts';
+import { isSlotCache, slotCloneBytes } from './slotClones.ts';
 
 /** Folder names never entered nor named past (secret folders, lothsahn: "leave secret folders out of the output"). */
 export const DISK_USAGE_SKIP = ['secrets', 'gh-app', 'hosts', 'vault', '.ssh', '.gnupg'];
@@ -152,44 +153,36 @@ export interface WalkRun {
   error?: string;
 }
 
-/** Run one walker: each JSON line it finished. Killed when it outlives its budget by two minutes. */
-export function runWalk(c: WalkCommand, spec: WalkSpec, spawnFn: typeof spawn = spawn): Promise<WalkRun> {
+/**
+ * Run one walker: each JSON line it finished. Killed when it outlives its budget by two minutes. Started off the event loop
+ * (w10397: its start alone held LothDesktop's daemon 38.9 s, 2026-12-23 08:28Z).
+ */
+export function runWalk(c: WalkCommand, spec: WalkSpec, exec: typeof execFileOffThread = execFileOffThread): Promise<WalkRun> {
   return new Promise((resolve) => {
     if (walksStopped) {
       resolve({ results: [], error: 'not started: the daemon is shutting down' });
       return;
     }
-    let out = '';
-    let err = '';
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawnFn(c.cmd, c.args, { stdio: [spec.units ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true });
-    } catch (e) {
-      resolve({ results: [], error: `could not start the walker: ${(e as Error).message}` });
-      return;
-    }
-    liveWalks.add(child);
-    if (child.pid) c.lower?.(child.pid);
-    if (spec.units) {
-      child.stdin?.on('error', () => undefined);
-      child.stdin?.end(`${spec.units.join('\n')}\n`, 'utf8');
-    }
-    const kill = setTimeout(() => child.kill('SIGKILL'), spec.budgetMs + 120_000);
-    child.stdout?.setEncoding('utf8').on('data', (d: string) => {
-      if (out.length < 64 * 1024 * 1024) out += d;
-    });
-    child.stderr?.setEncoding('utf8').on('data', (d: string) => {
-      if (err.length < 4000) err += d;
-    });
-    let done = false;
-    const finish = (why?: string) => {
-      if (done) return;
-      done = true;
-      clearTimeout(kill);
-      liveWalks.delete(child);
+    const gone = new AbortController();
+    let pid: number | undefined;
+    // By pid at once when it is known (a shutdown does not wait for the thread), else as soon as the thread has started it.
+    const live = {
+      kill: () => {
+        gone.abort();
+        if (pid === undefined) return true;
+        try {
+          return process.kill(pid, 'SIGKILL');
+        } catch {
+          return false; // gone already
+        }
+      },
+    };
+    const finish = (stdout: string, stderr: string, why?: string) => {
+      liveWalks.delete(live);
+      const err = stderr.trim() ? `: ${stderr.trim().slice(0, 300)}` : '';
       const results: WalkResult[] = [];
       // Every whole line: a walker cut off mid-line loses only that line.
-      for (const line of out.split('\n')) {
+      for (const line of stdout.split('\n')) {
         try {
           const r = JSON.parse(line) as WalkResult;
           if (Array.isArray(r?.nodes)) results.push(r);
@@ -197,10 +190,30 @@ export function runWalk(c: WalkCommand, spec: WalkSpec, spawnFn: typeof spawn = 
           // a partial or empty line
         }
       }
-      resolve({ results, ...(why || !results.length ? { error: why ?? `the walker gave no result${err.trim() ? `: ${err.trim().slice(0, 300)}` : ''}` } : {}) });
+      resolve({ results, ...(why || !results.length ? { error: why ? `${why}${err}` : `the walker gave no result${err}` } : {}) });
     };
-    child.on('error', (e) => finish(`the walker failed: ${e.message}`));
-    child.on('close', (code, signal) => finish(signal || code ? `the walker ended ${signal ? `on ${signal}` : `with ${code}`}${err.trim() ? `: ${err.trim().slice(0, 300)}` : ''}` : undefined));
+    liveWalks.add(live);
+    try {
+      exec(
+        c.cmd,
+        c.args,
+        {
+          windowsHide: true,
+          timeout: spec.budgetMs + 120_000,
+          maxBuffer: 64 * 1024 * 1024,
+          signal: gone.signal,
+          ...(spec.units ? { input: `${spec.units.join('\n')}\n` } : {}),
+          onPid: (p) => {
+            pid = p;
+            if (walksStopped) live.kill();
+            else c.lower?.(p);
+          },
+        },
+        (e, stdout, stderr) => finish(stdout, stderr, e ? `the walker ${e.signal ? `ended on ${e.signal}` : typeof e.code === 'number' ? `ended with ${e.code}` : `failed: ${e.message.slice(0, 300)}`}` : undefined),
+      );
+    } catch (e) {
+      finish('', '', `could not start the walker: ${(e as Error).message}`);
+    }
   });
 }
 
@@ -212,6 +225,8 @@ export interface DiskUsageDeps {
   appDir: string;
   roots(): DiskRoot[];
   walk: Walker;
+  /** How much of each slot cache is shared clones (default slotCloneBytes: macOS only, w11626). */
+  slotClones?: typeof slotCloneBytes;
   /** Ends the walkers running and refuses new ones (default stopWalks; a test gives its own). */
   stopWalks?: () => number;
   statfs(p: string): Promise<VolumeStat | undefined>;
@@ -403,8 +418,8 @@ export class DiskUsage {
       const n = u.node;
       const prior = u.prior?.at !== undefined ? u.prior : undefined;
       const keep = () => {
-        const { b, f, d, m, l, e, i, at: was } = prior!;
-        Object.assign(n, { b, f, d, m: Math.max(m, n.m), at: was }, l ? { l } : {}, e ? { e } : {}, i ? { i } : {});
+        const { b, f, d, m, l, e, i, s, at: was } = prior!;
+        Object.assign(n, { b, f, d, m: Math.max(m, n.m), at: was }, l ? { l } : {}, e ? { e } : {}, i ? { i } : {}, s ? { s } : {});
       };
       if (!r) {
         // Not reached in this scan: its last counts, with their age, and when it was last tried.
@@ -438,6 +453,18 @@ export class DiskUsage {
       u.shape.entries += r.entries;
       if (r.secret) u.shape.secret = (u.shape.secret ?? 0) + r.secret;
       if (r.sizeKind === 'allocated') u.shape.sizeKind = 'allocated';
+    }
+    // 3. Of the slot caches walked whole now, how much is only shared clones. All of them are read, a clone family counting
+    // once across them. A reading that fails leaves the sizes as du has them and never fails the scan.
+    const slots = units.filter((u) => isSlotCache(u.node.p));
+    if (slots.some((u) => u.node.at === at && !u.node.i)) {
+      const c = await (this.d.slotClones ?? slotCloneBytes)(slots.map((u) => u.abs));
+      this.halt();
+      for (const u of slots) {
+        const s = c.shared.get(u.abs);
+        if (s && u.node.at === at && !u.node.i) u.node.s = Math.min(s, u.node.b);
+      }
+      if (c.error) this.d.log(`disk usage: the slot caches' shared clones were read for ${c.shared.size} of ${slots.length}: ${c.error}`);
     }
     for (const s of shapes) {
       if (kept.has(s)) {
@@ -511,7 +538,7 @@ export function realWalk(appDir: string, log: (s: string) => void): Walker {
         ionice: found(['/usr/bin/ionice', '/bin/ionice']),
         taskpolicy: found(['/usr/sbin/taskpolicy']),
         run: (cmd, args) => {
-          spawn(cmd, args, { stdio: 'ignore', windowsHide: true }).on('error', () => undefined);
+          execFileOffThread(cmd, args, { windowsHide: true }, () => undefined);
         },
       },
       spec,

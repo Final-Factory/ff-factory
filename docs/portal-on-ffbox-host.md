@@ -444,7 +444,7 @@ account `fff` (locked password, no sudo), `0700`:
 | `data/` | everything of today's `data/`, plus the updater's hand-off files (3) | data on BEAST not measured yet ([9](#9-sizing)); 479 transcripts *(measured by w439, the container design, 2026-10-05)* | yes |
 | `home/` | `HOME` of `fff`: `.claude` (session histories, plugins; a `/login` only if D6's fallback is used), `.ssh`, `.config/gh`, `.config/ffbox`, `.local/bin/claude` | session histories: 0.82 GB for LothDesktop's own user *(measured: `~/.claude/projects`, 2026-10-05)*; guess 1-5 GB for the portal | yes, without caches |
 | `app/` | `repo.git` (a bare clone of ff-factory), `releases/<sha12>/` (a worktree each, with its own `node_modules` and web build), `current` and `previous` (symlinks) | per release: measured in CI ([9](#9-sizing)) | no, rebuilt from git |
-| `base/` | the game repo, cloned without LFS files, for orchestrators' reads (`fffctl base-clone`) | git objects 1.27 GiB *(measured by w439, the container design: `git count-objects -vH` in BEAST's base clone)*; working tree without LFS files: guess 3-5 GB | no, re-cloned |
+| `base/` | the game repo, cloned without LFS files, for orchestrators' reads (`fffctl base-clone`); on a main portal whose game work has a portal of its own, an empty folder ([below](#the-main-portal-without-a-clone), w11649) | git objects 1.27 GiB *(measured by w439, the container design: `git count-objects -vH` in BEAST's base clone)*; working tree without LFS files: guess 3-5 GB | no, re-cloned |
 | `agents/` | `standingRoot`: empty, since no standing agent runs in the VM (D16) | 0 | yes |
 | `review/` | `publish_review` media (`review.root`) | grows with clips | [D9](#8-risks-and-open-decisions) |
 | `sandboxes/` | empty: `sandboxRoot` is still required by the config (change 1) | 0 | no |
@@ -469,7 +469,7 @@ The guest install masks `tmp.mount`, systemd's documented way back to the disk; 
 | `fff-health.timer` (30 s) | the unit watchdog (2.4a): restarts any critical unit that is failed or stopped; then `/api/health` from inside, 4 failures in a row after a 5-minute start grace restart the portal, a further restart within the hour after twice the failures of the one before (8, 16, then 32 at most, w1377), each with a line of what the portal's processes were doing; verifies a fresh update (3) | the restart half of `supervise.ps1`, plus a hung-server check BEAST does not have |
 | `fff-update.path` → `.service` | starts the updater when `data/update.wanted` appears | `supervise.ps1`'s update step |
 | `fff-backup.timer` (11:15 UTC) | the encrypted backup (2.2) | none (new) |
-| `fff-base-refresh.timer` (15 min) | fetches the base clone and moves its detached HEAD to `origin/master` when nothing there is modified | change 11, on the VM's side |
+| `fff-base-refresh.timer` (15 min) | fetches the base clone and moves its detached HEAD to `origin/master` when nothing there is modified; the main portal's clone only: a project's cell refreshes its own, with its vault's token (w11565) | change 11, on the VM's side |
 | `fff-guest-firewall.service` | the `inet fff_guest` table (1.4, rule 5) | |
 
 ### 2.4a Every critical unit starts at boot, and a failed one is restarted (w698)
@@ -510,7 +510,7 @@ everything while `/run/fff/watchdog.pause` exists (`fffctl watchdog pause`; gone
 restart in a row waits `WATCHDOG_BACKOFF_SEC` (30) `* 2^(n-1)` seconds, at most 900; after `WATCHDOG_MAX_ATTEMPTS` (6)
 restarts that did not hold it gives up on that unit, tells the dispatcher once, and stops (`fffctl watchdog reset` tries
 again); a unit that ran `WATCHDOG_HEALTHY_SEC` (600) starts over. A unit whose file is missing or that is masked is reported
-as given up, never restarted. **Every restart is logged** (`journalctl -t fff-watchdog`, and `fff-health.service`'s journal)
+as given up, never restarted. Project cells have rules of their own (docs/multi-project.md, §4.7). **Every restart is logged** (`journalctl -t fff-watchdog`, and `fff-health.service`'s journal)
 and written, with the unit, the time and the reason, to `data/unit-watchdog.json`: `fffctl status` / `fffctl units` list the
 last five, and the portal shows them (a banner for a unit it gave up on, a dismissible one for the restarts of the last 24 h,
 and `system_status`). `fffctl units --check` exits 1 while a critical unit is down: the FFBox host's `fff-vm watch` asks it
@@ -538,6 +538,55 @@ CUDA wheels at startup (`server/config.ts:390-396`, `server/voice.ts:67-71`). Th
 over, as they already do when the local engine is missing *(sourced: [voice.md](voice.md), "fallbacks")*. Whisper on
 the CPU (`voice.device: "cpu"`, `voice.cpuThreads`) runs within the VM's vCPUs: `fffctl configure --voice base.en`
 turns it on, without the CUDA wheels (w570; measurements and the choice of model in [voice.md](voice.md), "On the portal VM").
+
+### The main portal without a clone
+
+Game work, its branches and its orchestrators' reads are Final Factory's own portal's, which has its own clone
+(`/srv/fff/projects/final-factory/base`). The main portal's clone (4.8 GB) can therefore go (w11649, asked by lothsahn).
+
+**What replaces it: the same folder, empty.** `repo.basePath` and `repo.url` stay as they are. Three things need the folder:
+
+- The orchestrators' and the dispatcher's chats run in it, and Claude Code files their transcripts under a name made from
+  its path (`home/.claude/projects/-srv-fff-base/`). With another path, or none, a chat would not find its history.
+- `fff-agent-views` bind-mounts it, and a mount follows the folder itself, not its name. So it is emptied in place,
+  never deleted and made again.
+- A clone back into it is the way back.
+
+A small clone of another repo in its place was rejected: it would disagree with `repo.url`, and a repeated split
+(`fffctl migrate-h4`) would hand the wrong repo to the cell.
+
+`data/base-clone-none.json` says the clone is gone on purpose (`server/baseClone.ts`). With it, and no `.git` in the folder:
+
+| who | does |
+|---|---|
+| the chats' brief | says there is no clone, and where to ask instead |
+| `list_branches` | says so, never "no matching branches" |
+| the ledger's and the intake's pull request reads | take the repo's name from `repo.url` |
+| the intake's release check | does nothing: Final Factory's portal follows the releases |
+| `baseRefresh`, `fff-base-refresh` | do nothing, with no alert. A clone that vanished without the marker still alerts |
+| `fffctl status`, `fffctl state` | "none, removed on purpose"; the host's `guest.sh` does not clone it again |
+| `fffctl migrate-h4 dry-run`, `apply` | FAIL a check: `fffctl base-clone restore` first, since a split copies this clone into the cell |
+
+`migrate-h4 rollback` and its rehearsal do not read the clone. After a rollback, game work is the main portal's again, so run
+`fffctl base-clone restore`.
+
+**The removal** (`server/baseCloneRemoval.ts`), by the ops worker once lothsahn or ben said so on a request, or by a person
+in the VM:
+
+1. `fffctl base-clone check` reads only. It asks GitHub itself which commits it has, then names everything that is only in
+   the clone: commits of local branches, the stash, the reflogs and those nothing names any more, tags, changed, untracked
+   and ignored files, and hooks. It searches every local disk for another clone that borrows its objects and for links into
+   it. Linked worktrees, submodules, locks, a merge half done, a running git, a mount inside, another origin, files git is
+   told not to look at, a move under way, a missing clone of Final Factory's own and GitHub not answering are doubts. It
+   prints a plan ID, a hash of the folder and of what is only there.
+2. `fffctl base-clone save --plan ID --by LOGIN`, when something is only there: a git bundle, a tar and patches in
+   `data/base-clone-saved/ID/`, read back, with checksums. A doubt cannot be saved away.
+3. `fffctl base-clone remove --plan ID --by LOGIN` checks again, and refuses on any doubt, another plan or anything unsaved.
+   It deletes as the portal's account, only inside `/srv/fff/base` and only on its disk, and prints the freed space. One
+   that stopped half way goes on with the same command.
+4. `fffctl base-clone restore --by LOGIN` brings the clone back from GitHub.
+
+CI runs all four in the nested VM as the ops worker, and resumes a chat from before the removal after it and a restart.
 
 ## 3. Supervision, updates, hang detection and the nightly restart
 
@@ -639,6 +688,14 @@ turns it on, without the CUDA wheels (w570; measurements and the choice of model
   because data formats move forward: `durable.ts`'s versions cover crashes, not downgrades.
 - **Node and gh** update through unattended-upgrades (their repositories are added to its origins with
   `site=` patterns *(sourced: unattended-upgrades README)*), Node within its major version (`node_24.x`).
+- **Restarts after an upgrade** (w11015): `needrestart` restarts the services that use a replaced library.
+  `/etc/needrestart/conf.d/53-fff.conf` (`deploy/vm/guest/needrestart.conf`) keeps it off `fff-*` and `tailscaled`, which
+  take the new library at the nightly restart at 12:00 UTC. The portal was restarted at 11:01:12 UTC on 2026-12-24, in the
+  daily upgrade's window and in the same second as `systemd-resolved`, in the middle of a deploy. That it was needrestart
+  is an inference: the package logs are not in `portal_logs`. Since then `fff-portal.service`'s `ExecStop`
+  (`fff-stop-note`) writes one journal line at every stop systemd is asked for: which of `systemctl`, `needrestart`,
+  `apt`, `dpkg` and `fffctl` were running, with their parents, and the last package change
+  (`portal_logs {source: "journal", grep: "fff-stop-note"}`).
 - **Tailscale** updates only in the nightly restart (w2474): `fffctl prepare-shutdown` upgrades the package after the
   portal has stopped, so tailscaled's restart falls in the downtime. unattended-upgrades holds it back
   (`Package-Blacklist` in `53fff-third-party`) and Tailscale's own auto-update is off (`tailscale set
@@ -1219,7 +1276,7 @@ it rests on.
 | D4 | Which account the orchestrators and the dispatcher run on | Lothsahn's subscription token (`claude setup-token`, `sk-ant-oat01-…`), kept in `/srv/fff/secrets/claude-oauth-token` and passed to those sessions only as `CLAUDE_CODE_OAUTH_TOKEN` (code change 18). **Superseded by w1078:** vault tokens, and the file is deleted | 5.2; Claude Code authentication docs; `server/secrets.ts` (`hostClaudeEnvFor`) | Lothsahn | **Decided**: every orchestrator and the dispatcher on Lothsahn's subscription token, billed against his Max plan, not per token (Lothsahn, 2026-10-05). **Changed** (Lothsahn, w1078, 2026-10-12): "everything runs off the vault" (5) |
 | D5 | Standing agents' account | Keep them as they are (the host token), so their billing does not change with the move | 5.3 | Ben (the system payer), Lothsahn | **Decided**: as now (Lothsahn, 2026-10-05); since w1078 on the pool of the person the work is for |
 | D6 | Lothsahn's claude.ai `/login` or a long-lived token | The long-lived token (`claude setup-token`), renewed yearly; `/login` (`fffctl claude-login`) stays as a fallback that needs no code | README, [accounts.md](accounts.md) | Lothsahn | **Decided by D4**: the long-lived token; w1078 removed the fallback and `fffctl claude-login` |
-| D7 | The portal's GitHub credential | A fine-grained token on a machine user (not a person's account), read access to the repos the portal queries, write only on the orchestrator-memory repo (`fffctl gh-login`) | 1.1; the `gh` calls in `server/gitStatus.ts:48`, `server/intake.ts:914`, `server/ledgerSweep.ts:273`, `server/publicGit.ts:35` | Ben | **Agreed**: a bot token (Lothsahn, 2026-10-05). w868: it lacks "Actions: Read" (the CI reads that failed from 2026-10-10 07:45Z), and no fine-grained token can read check runs; since w868 the reads for a request can use that request's person's token instead ([vault.md](vault.md) section 13) |
+| D7 | The portal's GitHub credential | A fine-grained token on a machine user (not a person's account), read access to the repos the portal queries, write only on the orchestrator-memory repo (`fffctl gh-login`). Since w11633 the portal's calls use the vault's tokens and this one answers only while `machines.githubVaultOnly` is off for `portal` ([vault.md](vault.md) 13.9) | 1.1; the `gh` calls in `server/gitStatus.ts:48`, `server/intake.ts:914`, `server/ledgerSweep.ts:273`, `server/publicGit.ts:35` | Ben | **Agreed**: a bot token (Lothsahn, 2026-10-05). w868: it lacks "Actions: Read" (the CI reads that failed from 2026-10-10 07:45Z), and no fine-grained token can read check runs; since w868 the reads for a request can use that request's person's token instead ([vault.md](vault.md) section 13) |
 | D8 | Max's Discord token | The VM keeps its own copy now. Later, a separate bot for FF Factory, so the two systems share no credential at all | 1.5; the "nothing shared" rule | Lothsahn | **Accepted** (Lothsahn, 2026-10-05) |
 | D9 | Where `publish_review` media lives | On the portal, seen through the dashboard (no code), left out of the daily backup. Routing it to BEAST so Ben can open it in Explorer is a code change (M) | [review.md](review.md): the folder is on "the portal's computer" | Ben | **Accepted** (Lothsahn, 2026-10-05) |
 | D10 | Voice | Off at cut-over (browser engines); try Whisper on the CPU later | 2.6 | whoever uses voice | **Accepted** (Lothsahn, 2026-10-05) |

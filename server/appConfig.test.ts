@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { OWNER_ONLY_KEYS, SETTABLE_KEYS, checkReviewers, normalizeSetting, readBackSetting, setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
-import { githubFromVault } from './githubTokens.ts';
+import { githubFromVault, githubVaultOnly } from './githubTokens.ts';
 import { FFBOX_HASH_FILE, ffboxTokenHash } from './configMigration.ts';
 import { tokenSha256 } from './providerProtocol.ts';
 import { autoCompactSettings } from './autoCompact.ts';
@@ -306,6 +306,16 @@ test('set_app_config: placement.build (w1606) is a list like placement.live; nul
   assert.deepEqual(cfg.placement, {});
 });
 
+test('set_app_config: machines.githubVaultOnly is off (log only) until set, for one computer or all (w11633)', (t) => {
+  const { file, cfg } = setup(t);
+  assert.equal(githubVaultOnly(cfg, 'm5'), false);
+  setAppConfig(file, cfg, 'machines.githubVaultOnly', true, { machine: 'lothlaptop' });
+  assert.deepEqual([githubVaultOnly(cfg, 'lothlaptop'), githubVaultOnly(cfg, 'm5')], [true, false]);
+  setAppConfig(file, cfg, 'machines.githubVaultOnly', true);
+  assert.equal(githubVaultOnly(cfg, 'm5'), true);
+  assert.throws(() => setAppConfig(file, cfg, 'machines.githubVaultOnly', 'maybe', { machine: 'm5' }), /machines\.githubVaultOnly is true/);
+});
+
 test('set_app_config: machines.githubFromVault switches one machine alone, true and false still set them all (w737, w1078: it was claudeFromVault, now the GitHub one)', (t) => {
   const { file, cfg } = setup(t);
   const on = (id: string) => githubFromVault(cfg, id);
@@ -413,6 +423,20 @@ test('set_app_config intake.nightly.run and .enabled (w864): checked, written, a
   assert.throws(() => normalizeSetting('intake.nightly.run', { key: 'ffsb_x' }, undefined, users), /unknown key/);
   assert.throws(() => normalizeSetting('intake.nightly.enabled', 'yes'), /true or false/);
   assert.equal(OWNER_ONLY_KEYS.has('intake.nightly.run'), false);
+});
+
+test("w11574: intake.bugThreads.coverage.file is a live off switch that keeps the block's other settings", () => {
+  assert.equal(normalizeSetting('intake.bugThreads.coverage.file', 'false'), false);
+  assert.equal(normalizeSetting('intake.bugThreads.coverage.file', true), true);
+  assert.throws(() => normalizeSetting('intake.bugThreads.coverage.file', 'yes'), /is true or false/);
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-bugthreads-')), 'config.json');
+  const intake = { bugThreads: { windowDays: 3, coverage: { perDay: 4 } } };
+  fs.writeFileSync(file, JSON.stringify({ intake }));
+  const cfg = { intake: structuredClone(intake) } as unknown as Config;
+  setAppConfig(file, cfg, 'intake.bugThreads.coverage.file', false);
+  const want = { bugThreads: { windowDays: 3, coverage: { perDay: 4, file: false } } };
+  assert.deepEqual(cfg.intake, want);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).intake, want);
 });
 
 test('toggleNightly (w903): the Intake tab chips flip the flag through set_app_config\'s path and keep the rest of the run block', (t) => {
@@ -688,6 +712,114 @@ test('app config (w6993): lightSweepLeft is "off", "warn" or "on", owner-only, l
   assert.equal(cfg.lightSweepLeft, 'off');
   setAppConfig(file, cfg, 'lightSweepLeft', null);
   assert.equal(cfg.lightSweepLeft, undefined);
+});
+
+test('app config (w10896): folderSaves is "off", "warn" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('folderSaves'));
+  assert.ok(OWNER_ONLY_KEYS.has('folderSaves'));
+  assert.throws(() => normalizeSetting('folderSaves', 'yes'), /"warn"/);
+  setAppConfig(file, cfg, 'folderSaves', 'off');
+  assert.equal(cfg.folderSaves, 'off');
+  setAppConfig(file, cfg, 'folderSaves', null);
+  assert.equal(cfg.folderSaves, undefined);
+});
+
+test('app config (w10750): ciQueueConflicts is "off", "early" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciQueueConflicts'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciQueueConflicts'));
+  assert.throws(() => normalizeSetting('ciQueueConflicts', 'yes'), /"early"/);
+  setAppConfig(file, cfg, 'ciQueueConflicts', 'early');
+  assert.equal(cfg.ciQueueConflicts, 'early');
+  setAppConfig(file, cfg, 'ciQueueConflicts', 'off');
+  assert.equal(cfg.ciQueueConflicts, 'off');
+  setAppConfig(file, cfg, 'ciQueueConflicts', null);
+  assert.equal(cfg.ciQueueConflicts, undefined);
+});
+
+test('app config (w10758): ciQueueScale is "off", "poll-only" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciQueueScale'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciQueueScale'));
+  assert.throws(() => normalizeSetting('ciQueueScale', 'yes'), /"poll-only"/);
+  setAppConfig(file, cfg, 'ciQueueScale', 'poll-only');
+  assert.equal(cfg.ciQueueScale, 'poll-only');
+  setAppConfig(file, cfg, 'ciQueueScale', 'off');
+  assert.equal(cfg.ciQueueScale, 'off');
+  setAppConfig(file, cfg, 'ciQueueScale', null);
+  assert.equal(cfg.ciQueueScale, undefined);
+});
+
+test('app config (w10758): ciOnceGreenFirst is "off" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciOnceGreenFirst'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciOnceGreenFirst'));
+  assert.throws(() => normalizeSetting('ciOnceGreenFirst', 'yes'), /"off"/);
+  setAppConfig(file, cfg, 'ciOnceGreenFirst', 'off');
+  assert.equal(cfg.ciOnceGreenFirst, 'off');
+  setAppConfig(file, cfg, 'ciOnceGreenFirst', null);
+  assert.equal(cfg.ciOnceGreenFirst, undefined);
+});
+
+test('app config (w10758): ciDeathSpiralAlert is "off" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciDeathSpiralAlert'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciDeathSpiralAlert'));
+  assert.throws(() => normalizeSetting('ciDeathSpiralAlert', 'yes'), /"off"/);
+  setAppConfig(file, cfg, 'ciDeathSpiralAlert', 'off');
+  assert.equal(cfg.ciDeathSpiralAlert, 'off');
+  setAppConfig(file, cfg, 'ciDeathSpiralAlert', 'on');
+  assert.equal(cfg.ciDeathSpiralAlert, 'on');
+  setAppConfig(file, cfg, 'ciDeathSpiralAlert', null);
+  assert.equal(cfg.ciDeathSpiralAlert, undefined);
+});
+
+test('app config (w10758): ciEarlyConflictFront is "off", "on" or integer 1..50, owner-only, live; null puts back default ("off")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciEarlyConflictFront'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciEarlyConflictFront'));
+  assert.throws(() => normalizeSetting('ciEarlyConflictFront', 'yes'), /"off"/);
+  assert.throws(() => normalizeSetting('ciEarlyConflictFront', 0), /1\.\.50/);
+  assert.throws(() => normalizeSetting('ciEarlyConflictFront', 51), /1\.\.50/);
+  assert.throws(() => normalizeSetting('ciEarlyConflictFront', 4.5), /1\.\.50/);
+  setAppConfig(file, cfg, 'ciEarlyConflictFront', 'on');
+  assert.equal(cfg.ciEarlyConflictFront, 'on');
+  setAppConfig(file, cfg, 'ciEarlyConflictFront', 5);
+  assert.equal(cfg.ciEarlyConflictFront, 5);
+  setAppConfig(file, cfg, 'ciEarlyConflictFront', 'off');
+  assert.equal(cfg.ciEarlyConflictFront, 'off');
+  setAppConfig(file, cfg, 'ciEarlyConflictFront', null);
+  assert.equal(cfg.ciEarlyConflictFront, undefined);
+});
+
+test('app config (w11479): ciClashCheck is "off" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciClashCheck'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciClashCheck'));
+  assert.throws(() => normalizeSetting('ciClashCheck', false), /"off"/);
+  setAppConfig(file, cfg, 'ciClashCheck', 'off');
+  assert.equal(cfg.ciClashCheck, 'off');
+  setAppConfig(file, cfg, 'ciClashCheck', null);
+  assert.equal(cfg.ciClashCheck, undefined);
+});
+
+test('app config (w10758): ciFreshRecheckMax is integer 0..5, owner-only, live; null puts back default (2)', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciFreshRecheckMax'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciFreshRecheckMax'));
+  assert.throws(() => normalizeSetting('ciFreshRecheckMax', '1'), /0\.\.5/);
+  assert.throws(() => normalizeSetting('ciFreshRecheckMax', -1), /0\.\.5/);
+  assert.throws(() => normalizeSetting('ciFreshRecheckMax', 6), /0\.\.5/);
+  assert.throws(() => normalizeSetting('ciFreshRecheckMax', 1.5), /0\.\.5/);
+  setAppConfig(file, cfg, 'ciFreshRecheckMax', 1);
+  assert.equal(cfg.ciFreshRecheckMax, 1);
+  setAppConfig(file, cfg, 'ciFreshRecheckMax', 0);
+  assert.equal(cfg.ciFreshRecheckMax, 0);
+  setAppConfig(file, cfg, 'ciFreshRecheckMax', 2);
+  assert.equal(cfg.ciFreshRecheckMax, 2);
+  setAppConfig(file, cfg, 'ciFreshRecheckMax', null);
+  assert.equal(cfg.ciFreshRecheckMax, undefined);
 });
 
 test('app config (w7100): checkoutPin is settable by an admin (not owner-only, so the way back needs no owner), validated; null puts back the built-in default', (t) => {

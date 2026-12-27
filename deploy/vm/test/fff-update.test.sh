@@ -61,7 +61,11 @@ case "$1" in
   ci) mkdir -p node_modules/dep/bin node_modules/.bin; echo 'module.exports = 1' >node_modules/dep/index.js
     # Who built it, with which home and NODE_ENV, and the folder's owner and mode while it was built (w5523).
     echo "$(id -un) $HOME ${NODE_ENV:-none} $(stat -c '%U %a' .)" >node_modules/dep/builder
-    echo x >node_modules/dep/bin/x; ln -sfn ../dep/bin/x node_modules/.bin/x ;;
+    echo x >node_modules/dep/bin/x; ln -sfn ../dep/bin/x node_modules/.bin/x
+    # w10137: fake bundled Linux Claude Code CLI for claude_check; fails when $T/evil says badclaude.
+    mkdir -p node_modules/@anthropic-ai/claude-agent-sdk-linux-x64
+    printf '#!/bin/sh\nevil=$(cat "%s" 2>/dev/null || true)\n[ "$evil" != badclaude ] || { echo "broken claude" >&2; exit 1; }\necho "2.1.355 (Claude Code)"\n' "${FAKE_NPM_EVIL:-@EVIL@}" >node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
+    chmod 0755 node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude ;;
   --prefix)
     mkdir -p "$2/dist"; echo built >"$2/dist/index.html"
     case $evil in
@@ -237,6 +241,11 @@ if upd prepare origin/main >/dev/null 2>"$T/evil-nobrowser.log"; then fail "a bu
 [ ! -e "$(r "$S3").ready" ] || fail "nobrowser: the release is marked ready"
 matches "cannot launch the probe's headless Chromium" "$T/evil-nobrowser.log" || { cat "$T/evil-nobrowser.log"; fail "nobrowser: refused for another reason"; }
 ok "a build whose headless Chromium fff cannot launch is refused, not marked ready (w8927)"
+echo badclaude >"$T/evil"
+if upd prepare origin/main >/dev/null 2>"$T/evil-badclaude.log"; then fail "a build whose bundled Claude Code CLI fails was marked ready"; fi
+[ ! -e "$(r "$S3").ready" ] || fail "badclaude: the release is marked ready"
+matches "bundled Claude Code CLI check failed" "$T/evil-badclaude.log" || { cat "$T/evil-badclaude.log"; fail "badclaude: refused for another reason"; }
+ok "a build whose bundled Claude Code CLI fails is refused, not marked ready (w10137)"
 # A process the build account left holding a built file open is ended before the release becomes root's (w5523).
 echo holdfd >"$T/evil"
 upd prepare origin/main >/dev/null 2>"$T/s3.log" || { cat "$T/s3.log"; fail "a build whose leftover writer was ended failed"; }

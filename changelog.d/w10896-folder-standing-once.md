@@ -1,0 +1,1 @@
+- Portal speed (w10896): the light folder sweep reads the ledger once per pass for unsaved-work requests, not once per folder (about 1 s of portal block per pass on 2026-12-24).

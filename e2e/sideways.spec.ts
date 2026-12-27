@@ -118,7 +118,7 @@ for (const width of [360, 412]) {
     const review = path.join(os.tmpdir(), `ffsb-e2e-${port}`, 'review', 'w000-clips').replaceAll(path.sep, '/');
     const app = await appState(page.request);
     const tag = uniq('clip');
-    const still = `![Option A at 1280](<${review}/option-a-1280.png>)`;
+    const still = `![Warden halo glow at 1280](<${review}/option-a-1280.png>)`;
     const clip = `![${CLIP_CAPTION}](<${review}/clip-1080.mp4>)`;
     await sendMessage(page.request, app.orchestratorId!, `Clip in a message ${tag}\n\n${still}\n\n${clip}\n\n${still}`);
     const reply = page.locator('.orch .msg-assistant', { hasText: tag });
@@ -127,8 +127,8 @@ for (const width of [360, 412]) {
       question: `Ship the halo ${tag}? ${still} ${still} ${clip}`,
       about: 'The Warden boss got a glowing halo, and the clip of it is recorded; it ships once you say it looks right',
       options: [
-        { label: `Ship it (${tag})`, description: `Ship it as recorded. ${clip}`, recommended: true },
-        { label: `Wait (${tag})`, description: `Not yet, it waits. ${still}` },
+        { label: `Ship it (${tag})`, description: `Ship it as recorded; no performance change. ${clip}`, recommended: true },
+        { label: `Wait (${tag})`, description: `Not yet, it waits; no change. ${still}` },
       ],
     });
     const card = page.getByTestId('ask').filter({ hasText: tag }).last();

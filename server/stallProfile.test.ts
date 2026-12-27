@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Session } from 'node:inspector';
-import { StallProfiler, summarizeProfile, type CpuProfile } from './stallProfile.ts';
+import { blockPath, LoopTally, PROFILE_LONG_STALL_MS, SAMPLE_GAP_MS, StallProfiler, summarizeProfile, type CpuProfile } from './stallProfile.ts';
 
 function busyLoopForStallTest(ms: number) {
   const end = Date.now() + ms;
@@ -45,6 +45,30 @@ test('w2044: a block\'s own line counts only the samples taken in it, not the re
   const minute = summarizeProfile(profile);
   assert.equal(block.totalMs, minute.totalMs - 3, 'the save\'s three samples are left out');
   assert.deepEqual(minute.under.map((x) => x.fn).sort(), ['places (server/agents.ts:21)', 'save (server/agents.ts:11)']);
+});
+
+test('w11141: a block\'s calls name who called what, split where two callers share the time, small ones left out', () => {
+  const node = (id: number, functionName: string, lineNumber: number, children: number[] = [], url = 'file:///srv/fff/server/agents.ts') => ({ id, callFrame: { functionName, url, lineNumber, columnNumber: 0 }, children });
+  const profile: CpuProfile = {
+    nodes: [
+      node(1, '(root)', 0, [2, 9], ''),
+      node(2, 'step', 9, [3, 5, 7]),
+      node(3, 'fullFor', 19, [4]),
+      node(4, 'places', 29, [8]),
+      node(5, 'deliver', 39, [6]),
+      node(6, 'places', 29),
+      node(7, 'rare', 49),
+      node(8, 'places', 29), // places called itself
+      node(9, 'before', 59),
+    ],
+    startTime: 0,
+    endTime: 40_000,
+    // 5 ms of another call before the block, then 20 ms of it: 12 under fullFor, 7 under deliver, 1 of a rare call.
+    samples: [...Array(5).fill(9), ...Array(6).fill(4), ...Array(6).fill(8), ...Array(7).fill(6), 7],
+    timeDeltas: Array(26).fill(1000),
+  };
+  assert.equal(blockPath(profile, [5.5, 40]).replace(/ \d\.\d/g, ''), 'step agents.ts:10 > [fullFor agents.ts:20 > places agents.ts:30 | deliver agents.ts:40 > places agents.ts:30]');
+  assert.equal(blockPath(profile, [100, 200]), '', 'no sample of ours in the span');
 });
 
 test('w6382: a slow state build gets a line of its own from its samples, with no stall in the window', () => {
@@ -117,6 +141,131 @@ test('w6416: windows overlap, so a roll starts the next profile warm, and each w
   } finally {
     p.stop();
     await new Promise((ok) => setTimeout(ok, 100));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w9235: the loop tally gives each busy sample to our nearest function and starts afresh after a take', () => {
+  const frame = (functionName: string, url = '') => ({ functionName, url, lineNumber: 9, columnNumber: 0 });
+  const p: CpuProfile = {
+    nodes: [
+      { id: 1, callFrame: frame('(root)'), children: [2, 3, 6] },
+      { id: 2, callFrame: frame('(idle)') },
+      { id: 3, callFrame: frame('loopRun', 'file:///app/server/loopWatch.ts'), children: [4] },
+      { id: 4, callFrame: frame('walk', 'file:///app/machine/slotCaches.ts'), children: [5] },
+      { id: 5, callFrame: frame('statSync', 'node:fs') },
+      { id: 6, callFrame: frame('(garbage collector)') },
+    ],
+    startTime: 0,
+    endTime: 10_000,
+    samples: [2, 2, 2, 2, 5, 5, 5, 4, 6, 3],
+    timeDeltas: Array(10).fill(1000),
+  };
+  p.timeDeltas!.push(1000);
+  const t = new LoopTally();
+  assert.equal(t.take(), undefined);
+  t.add(p);
+  t.add(p);
+  assert.deepEqual(t.take(), {
+    busyPct: 60,
+    by: [{ name: 'walk (machine/slotCaches.ts:10)', pct: 40 }, { name: '(garbage collector)', pct: 10 }, { name: 'loopRun (server/loopWatch.ts:10)', pct: 10 }],
+  });
+  assert.equal(t.take(), undefined);
+});
+
+test('w9235: the profiler hands over a window without a stall', async () => {
+  const t = new LoopTally();
+  const lines: string[] = [];
+  const s = new StallProfiler({ dataDir: '/nonexistent', worstLagSince: () => 0, log: (l) => lines.push(l), onWindow: (p) => t.add(p) }).start();
+  try {
+    busyLoopForStallTest(300);
+    s.roll();
+    await new Promise((ok) => setTimeout(ok, 50));
+  } finally {
+    s.stop();
+  }
+  const got = t.take();
+  assert.ok(got && got.by.some((b) => b.name.includes('(server/stallProfile.test.ts:') && b.pct > 30), JSON.stringify({ got, lines }));
+});
+
+test('w11383: a large gap between samples is reported as a gap instead of being charged to the last sampled function', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const frame = (functionName: string, url: string, lineNumber: number) => ({ functionName, url, lineNumber, columnNumber: 0 });
+  // Reproduce the 08:20Z pattern: reclaimPass sampled at 5.90 s, followed by a 34.5 s gap (34_500_000 us),
+  // then 60 normal 10 ms samples of fsync/releaseSteps (0.6 s) before the block ends at 40.96 s.
+  const profile: CpuProfile = {
+    nodes: [
+      { id: 1, callFrame: frame('(root)', '', 0), children: [2, 3] },
+      { id: 2, callFrame: frame('reclaimPass', 'file:///srv/fff/server/placeAgain.ts', 1236) },
+      { id: 3, callFrame: frame('releaseSteps', 'file:///srv/fff/server/placeAgain.ts', 1058), children: [4] },
+      { id: 4, callFrame: frame('fsync', 'node:fs', 10) },
+    ],
+    startTime: 0,
+    endTime: 35_150_000,
+    samples: [2, ...Array(50).fill(4), ...Array(10).fill(3)],
+    timeDeltas: [50_000, 34_500_000, ...Array(59).fill(10_000)],
+  };
+  // Sample 0 (reclaimPass) is at 50 ms, followed by a 34,500 ms gap to 34,550 ms, then 600 ms of fsync/releaseSteps.
+  // Block is [100, 35_000] (34.9 s): sample 0 was slightly BEFORE block start (50 < 100), yet the gap overlaps by 34.45 s.
+  const minute = summarizeProfile(profile);
+  assert.ok(minute.gapMs >= 34_500 && minute.maxGapMs >= 34_500, JSON.stringify(minute));
+  assert.equal(minute.maxGapAfter, 'reclaimPass (server/placeAgain.ts:1237)');
+  const reclaimMinute = minute.self.find((x) => x.fn.includes('reclaimPass'));
+  assert.ok(!reclaimMinute || reclaimMinute.ms <= SAMPLE_GAP_MS, `reclaimPass must not be charged the gap: ${JSON.stringify(minute)}`);
+  assert.ok(minute.totalMs < 1000, `CPU total must exclude the unsampled gap: ${minute.totalMs}`);
+
+  const block = summarizeProfile(profile, 4, [[100, 35_000]]);
+  assert.equal(block.maxGapMs, 34_450);
+  assert.equal(block.maxGapAfter, 'reclaimPass (server/placeAgain.ts:1237)');
+  assert.ok(block.totalMs >= 400 && block.totalMs <= 700, `only genuine post-gap samples counted: ${block.totalMs}`);
+
+  // Even when the pre-gap sample is inside the span, blockPath does not charge 34.5 s to reclaimPass.
+  const pathStr = blockPath(profile, [0, 35_000]);
+  assert.doesNotMatch(pathStr, /reclaimPass.*34\./);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stall-w11383-gap-'));
+  try {
+    const lines: string[] = [];
+    const from = Date.parse('2026-12-25T08:20:07.411Z');
+    const p = new StallProfiler({ dataDir: dir, worstLagSince: () => 34_900, log: (l) => lines.push(l) });
+    await p.keep(profile, 34_900, from, [[from + 35_000, 34_900]]);
+    const minuteLine = lines.find((l) => l.startsWith('stall profile: the loop stalled'));
+    const blockLine = lines.find((l) => l.startsWith('stall profile: block of'));
+    assert.match(minuteLine ?? '', /unsampled gap 34\.5 s \(max 34\.5 s after reclaimPass \(server\/placeAgain\.ts:1237\)\)/, lines.join('\n'));
+    assert.match(blockLine ?? '', /was mostly one 34\.5 s gap between profiler samples \(last sampled: reclaimPass \(server\/placeAgain\.ts:1237\)\); not charged to a function/, lines.join('\n'));
+    assert.doesNotMatch(blockLine ?? '', /reclaimPass \(server\/placeAgain\.ts:1237\) 34\./, lines.join('\n'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w11383: a stall profile of 10 s or more is kept apart from the last-6 rotation', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stall-w11383-keep-'));
+  const profile: CpuProfile = {
+    nodes: [{ id: 1, callFrame: { functionName: '(root)', url: '', lineNumber: 0, columnNumber: 0 } }],
+    startTime: 0,
+    endTime: 1000,
+    samples: [1],
+    timeDeltas: [1000],
+  };
+  try {
+    const p = new StallProfiler({ dataDir: dir, worstLagSince: () => 0, log: () => undefined });
+    const base = Date.parse('2026-12-25T08:20:00Z');
+    await p.keep(profile, PROFILE_LONG_STALL_MS, base, []);
+    for (let i = 1; i <= 8; i++) {
+      await p.keep(profile, 1500, base + i * 60_000, []);
+    }
+    const files = fs.readdirSync(path.join(dir, 'profiles')).sort();
+    const longFiles = files.filter((f) => f.startsWith('long-stall-'));
+    const normalFiles = files.filter((f) => f.startsWith('stall-'));
+    assert.equal(longFiles.length, 1, `long stall must survive normal rotation: ${JSON.stringify(files)}`);
+    assert.equal(normalFiles.length, 6, `normal stalls still cap at 6: ${JSON.stringify(files)}`);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

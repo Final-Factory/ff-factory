@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { jobSection, settingsOfLog } from './updateLog.ts';
-import { linkReportSummary } from './machineRollout.ts';
+import { jobSection, settingsOfLog, trimLog } from './updateLog.ts';
+import { linkReportSummary, toolsResult } from './machineRollout.ts';
 import { linkUpdateMessage } from './opsWorker.ts';
 import { jobLog } from '../scripts/worker/linkJob.ts';
 
@@ -88,4 +88,46 @@ test('w5394: the job writes its own section and its settings into result.json', 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('w11146: a job log over 12,000 characters keeps its header and summary lines, plugin versions included', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w11146-'));
+  try {
+    const f = path.join(dir, 'update-job.log');
+    const noise = (n: number) => Array.from({ length: n }, (_, i) => `  installing step ${i}: ${'x'.repeat(60)}`);
+    const log = [
+      `2026-12-24T18:20:00.000Z FF Factory update job ${THIS}: tools to ff-factory bbbbbbbbbbbb (w1596).`,
+      'Agent tools before: ff-agents 1.29.19, ff-speckit 1.0.2',
+      'Agent tools latest: final-factory-agents a8449abd8457: ff-agents 1.29.20, ff-speckit 1.0.2',
+      ...noise(150),
+      'WARNING: a firewall rule is missing',
+      'Agent tools after: ff-agents 1.29.20, ff-speckit 1.0.2',
+      'Agent tools checkout: /x at a8449abd8457',
+      ...noise(300),
+      `2026-12-24T18:22:50.000Z job ${THIS}: done.`,
+    ];
+    fs.writeFileSync(f, log.join('\n'));
+    const r = jobLog(f, THIS);
+    assert.ok(r.log.length <= 12_000, `${r.log.length}`);
+    const t = toolsResult(0, r.log);
+    assert.equal(t.before?.['ff-agents'], '1.29.19');
+    assert.equal(t.after?.['ff-agents'], '1.29.20');
+    assert.equal(t.latestSha, 'a8449abd8457');
+    assert.deepEqual(t.warnings, ['WARNING: a firewall rule is missing']);
+    assert.equal(jobSection(r.log, THIS), r.log, 'the portal still finds the job in it');
+    assert.match(r.log, /left out/);
+    assert.match(r.log, /job 6ddf0065\S*: done\.$/, 'and its end');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w11146: trimLog leaves a short log alone, never passes its limit, and keeps the last of a repeated line', () => {
+  assert.equal(trimLog('a\nb', 100), 'a\nb');
+  assert.ok(trimLog('y'.repeat(50_000), 12_000).length <= 12_000, 'one endless line');
+  const many = Array.from({ length: 5_000 }, (_, i) => `WARNING: ${i} ${'z'.repeat(900)}`).join('\n');
+  const got = trimLog(`Agent tools before: old\nAgent tools before: ff-agents 1.0.0\n${many}`, 12_000);
+  assert.ok(got.length <= 12_000);
+  assert.match(got, /Agent tools before: ff-agents 1\.0\.0/);
+  assert.doesNotMatch(got, /Agent tools before: old/);
 });

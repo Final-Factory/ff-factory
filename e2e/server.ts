@@ -359,9 +359,13 @@ const { setQueryForTesting } = await import('../server/sessions.ts');
 setQueryForTesting(fakeQuery() as never);
 
 const { internals } = await import('../server/index.ts');
+// The card critic (w9238) starts a real Claude process per ask_person, which no runner has a login for: when it hung until its 15 s
+// abort, the ask outlasted the wait of e2e/fixtures.ts useTool (w11613, run 52002823693). Every card passes it here.
+const { CardCritic } = await import('../server/cardCritic.ts');
+internals.agents.orchestrators.cardCritic = new CardCritic(async () => '{"ok":true}');
 await pc.connect(internals.machines);
 // w8925: juggler's work runs on attacher's pool, so the vault keeps one token per earlier login (e2e/meters.spec.ts counts them).
-internals.agents.setPool(JUGGLER, ATTACHER, 'e2e');
+internals.agents.setPool(JUGGLER, ATTACHER, { by: JUGGLER, name: JUGGLER, via: 'page' });
 // A kept-alive connection is not closed under a request (w1758): Playwright's page.request and route.fetch keep their idle
 // sockets with no time limit (an http.Agent with keepAlive and no timeout, playwright-core), and this server closed an idle
 // one after Node's default 5 s, so a request sent on a socket just as it closed died with "read ECONNRESET" or "socket hang

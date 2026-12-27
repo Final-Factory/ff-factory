@@ -6,7 +6,7 @@ import { MAX_DICTATION_SECONDS, downsample, encodeWav, isEmptyTranscript, micErr
 import { isStopCommand, speakableText, turnReply } from '../../../shared/speech';
 import { UtteranceCapture } from '../../../shared/vad';
 import { api } from '../api';
-import { getState, subscribeStore } from '../store';
+import { getState, sessionIndex, subscribeStore } from '../store';
 import { BrowserSpeech, browserSpeechSupported } from './browserSpeech';
 import { getVoicePrefs, getVoiceStatus, setStatus } from './dictation';
 import { SpeechPlayer, earcon, unlockSpeech, type SpeechEngine } from './player';
@@ -274,7 +274,7 @@ export class VoiceModeController {
     if (this.awaitingMark === null || this.ended) return;
     const st = getState();
     const r = turnReply(st.transcripts[this.sessionId] ?? [], this.awaitingMark);
-    const session = st.app?.sessions.find((s) => s.id === this.sessionId);
+    const session = st.app ? sessionIndex(st.app.sessions).get(this.sessionId) : undefined;
     if (!r && session?.status !== 'error') return;
     const text = r?.text ?? `The session stopped with an error${session?.statusDetail ? `: ${session.statusDetail}` : ''}.`;
     // The next turn (a follow-up sent while this one ran) starts after this result.

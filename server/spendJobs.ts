@@ -3,7 +3,7 @@
  * test can time them against a grown data folder (w2026). On 2026-10-24 the backfill took 206-538 s per start for 35-57 sessions with
  * no turn: each was read whole with readFileSync and parsed in one piece, none was ever marked read, and every start (fff-health
  * restarted the portal every 9-21 minutes) read them all again while the daemons' heartbeats waited. Now a transcript is read off the
- * main thread and parsed in slices (Store.readTranscriptAsync), one larger than SPEND_JOB_MAX_BYTES is left alone, a session with no
+ * main thread and parsed in slices (Store.readSpendEvents), one larger than SPEND_JOB_MAX_BYTES is left alone, a session with no
  * turn is remembered (SpendStore.backfillNone), and every session is followed by a pause, so the loop answers within about a second.
  */
 import type { Store } from './store.ts';
@@ -29,10 +29,13 @@ export async function backfillSpend(store: Store, spend: SpendStore, out: Log = 
   let turns = 0;
   let usd = 0;
   let tooBig = 0;
-  const todo = [...store.sessions.values()].filter((s) => !spend.session(s.id)?.backfilled && !spend.backfillNone.has(s.id) && store.hasTranscript(s.id)).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+  // w11384: read transcript filenames once off the event loop instead of calling synchronous store.hasTranscript (existsSync)
+  // for every un-backfilled session in one loop (0.8 s block at 11:29:41Z after restart).
+  const onDisk = await store.transcriptIdsAsync();
+  const todo = [...store.sessions.values()].filter((s) => !spend.session(s.id)?.backfilled && !spend.backfillNone.has(s.id) && store.hasTranscriptIn(onDisk, s.id)).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
   for (const s of todo) {
     try {
-      const events = await store.readTranscriptAsync(s.id, maxBytes);
+      const events = await store.readSpendEvents(s.id, maxBytes);
       if (!events) tooBig++;
       else {
         const r = spend.backfillSession(s.id, events, s);
@@ -61,7 +64,7 @@ export async function backfillSpend(store: Store, spend: SpendStore, out: Log = 
  * an agy turn (w9202, streamed). A copy of the record is kept first.
  */
 export async function repairSpend(store: Store, spend: SpendStore, out: Log = consoleLog, maxBytes = SPEND_JOB_MAX_BYTES): Promise<void> {
-  spend.backupOnce('pre-w1209');
+  await spend.backupOnce('pre-w1209');
   const acct = spend.repairAccounts();
   if (acct.sessions) out.log(`spend repair: the accounts of ${acct.sessions} corrected session(s) and ${acct.requests} request(s) put right`);
   let looked = 0;
@@ -73,8 +76,8 @@ export async function repairSpend(store: Store, spend: SpendStore, out: Log = co
   const skipped: string[] = [];
   for (const s of [...spend.sessions.values()].filter((x) => x.fixV !== 2 || (isCoordinatorRole(x.role) && x.coordV !== 2))) {
     try {
-      const has = store.hasTranscript(s.id);
-      const events = has ? await store.readTranscriptAsync(s.id, maxBytes) : undefined;
+      const has = await store.hasTranscriptAsync(s.id);
+      const events = has ? await store.readSpendEvents(s.id, maxBytes) : undefined;
       const info = store.sessions.get(s.id);
       if (has && !events) {
         // Too big to read here: left as recorded, and marked so it is not looked at on every start (its coordination days stay as they are).
@@ -127,7 +130,7 @@ export async function repairSpend(store: Store, spend: SpendStore, out: Log = co
   const engineCapped: string[] = [];
   // version 2 (engineV 2) takes out what the turn log billed; a session version 1 read is read again only when it ran agy turns
   const engineDue = (x: SessionSpend) => x.engineV !== 2 && engineReplayDue(x, x.engineV === 1);
-  if ([...spend.sessions.values()].some(engineDue)) spend.backupOnce('pre-w9202b');
+  if ([...spend.sessions.values()].some(engineDue)) await spend.backupOnce('pre-w9202b');
   for (const s of [...spend.sessions.values()].filter((x) => x.engineV !== 2)) {
     try {
       const keep = (line: string) => line.includes('"kind":"result"') || line.includes('"kind":"user"');

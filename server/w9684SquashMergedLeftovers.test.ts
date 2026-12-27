@@ -23,9 +23,9 @@ const git = (cwd: string, ...args: string[]) =>
     env: {
       ...process.env,
       GIT_AUTHOR_NAME: 'Test',
-      GIT_AUTHOR_EMAIL: 'dev@example.com',
+      GIT_AUTHOR_EMAIL: 'dev@finalfactory.com',
       GIT_COMMITTER_NAME: 'Test',
-      GIT_COMMITTER_EMAIL: 'dev@example.com',
+      GIT_COMMITTER_EMAIL: 'dev@finalfactory.com',
     },
   }).trim();
 
@@ -136,6 +136,7 @@ test('w9684: squash-merged PR with [gone] remote branch is DELETE for closed req
     open: [],
     closed: ['w8158'],
     owners: {},
+    known: ['cd35b9c6'],
   };
   const openFacts: CleanupFacts = {
     ...closedFacts,
@@ -269,7 +270,7 @@ test('w9684: grafted shallow clone with multiple unpushed branches requires EVER
 
   // Only one of the two unpushed branches has a merged PR -> must stay KEEP.
   setGithubMergedPr(async (_slug, branch) => branch === 'w8397-stop-bots-inserters');
-  assert.equal(await unpushedWorkWhy(shallow), '1 commit on no remote', 'unverified second branch keeps grafted shallow clone KEEP');
+  assert.equal(await unpushedWorkWhy(shallow), '1 commit on no remote, 1 commit of branch w8378-panel-toggles on no remote', 'unverified second branch keeps grafted shallow clone KEEP');
 
   // Both branches verified (one by merged PR, one by tip SHA on GitHub) -> DELETE.
   setGithubCommitExists(async (_slug, sha) => sha === sha8378);

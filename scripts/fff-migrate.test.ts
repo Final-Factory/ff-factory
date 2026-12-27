@@ -2,7 +2,7 @@
 // (its PowerShell scripts under pwsh, its tar as tar), the VM's portal and BEAST's portal are the real server, and a real
 // machine daemon is moved from one to the other at the cut-over. Linux only, with pwsh (GitHub's ubuntu runners have it);
 // the option parsing runs everywhere. The synthetic BEAST and VM are in fff-migrate.world.ts; the cut-over and the copy
-// tests are in fff-migrate-cutover, -rollback and -copy.test.ts, so node runs them beside this one (w636).
+// tests are in fff-migrate-cutover, -preflight, -rollback and -copy.test.ts, so node runs them beside this one (w636).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

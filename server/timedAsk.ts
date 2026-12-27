@@ -12,9 +12,10 @@
 // refuses a ticket-taking command until the worker has asked (checkTimedAsk). Placement from words stays as w1872 left it:
 // it moves a whole request, most of whose turns are code work, while the ask moves only the leg (docs/machines.md, "Where a
 // timed leg runs").
+import { isCargoRepo, isFfuCargoWork } from '../shared/capacity.ts';
 import { avoidOf, classOf, classRank, holdOf, hasRoom, type Computer, type PlacementPrefs } from './placement.ts';
 import { bySize, notIdle, timedEligible } from './timedLegPlace.ts';
-import type { TimedAskMark, TimedVerdict, TimedVerdictKind } from '../shared/types.ts';
+import type { TimedAskMark, TimedVerdict, TimedVerdictKind, WorkItem } from '../shared/types.ts';
 
 /**
  * A computer at or under this many agent slots is small (a judgment, w1969). An exclusive turn idles every other slot of
@@ -97,6 +98,20 @@ export function unavailableWait(load: number, s: TimedWaitSettings = {}): { ms: 
  * and widens only when no small computer it may use is available (smallTimedStates). Kept for the history the ledger holds.
  */
 export const TIMED_LEG_WAIT_MS = 60 * 60_000;
+
+/** How long a leg pinned to one computer waits Queued before its log says which condition holds it (w10795), and how often again. */
+export const PINNED_STUCK_MS = 2 * 60 * 60_000;
+
+/**
+ * Whether a timed leg is FFU work that opens no Unity editor (w10795), so it needs an agent seat and an ffu slot, not a game
+ * sandbox: w10612, an FFU leg filed as game work, waited hours for a Unity editor's RAM it never used. Read from the
+ * asker's own words, before FF Factory's lines on player builds are added to the brief.
+ */
+export function ffuTimedLeg(w: Pick<WorkItem, 'repo'>, x: { what: string; brief: string }): boolean {
+  const words = `${x.what}\n${x.brief}`.replace(/\b(?:no|not|without|never)\b[^.;\n]{0,20}\bunity\b/gi, '');
+  if (/\bunity\b|\bff1\b|\beditmode\b|\bplaymode\b/i.test(words)) return false;
+  return isCargoRepo(w.repo) || isFfuCargoWork({ needs: 'agent', title: x.what, brief: x.brief });
+}
 
 /** How long a verdict holds for its worker (an A/B investigation's legs span hours); asked again, the new one replaces it. */
 export const TIMED_VERDICT_MS = 12 * 3_600_000;
@@ -229,6 +244,30 @@ export interface TimedPlaceInput {
   pinned?: { id: string; why: string };
 }
 
+/** bench_queue.py MAX_HOLD_MIN (w1832): one exclusive turn. */
+export const TIMED_LEG_MAX_MIN = 30;
+
+const SPAN_RE = /(\d+(?:\.\d+)?|\b(?:an|one|two|three))[\s-]*(hours?|hrs?|h|minutes?|mins?|min)\b/gi;
+const WORD_NUM: Record<string, number> = { an: 1, one: 1, two: 2, three: 3 };
+
+/** The longest stretch of time a leg's line names, in minutes ("61 min ffu GTT memory soak" is 61). */
+export function statedMinutes(what: string): number | undefined {
+  const all = [...what.matchAll(SPAN_RE)].map((m) => (WORD_NUM[m[1].toLowerCase()] ?? Number(m[1])) * (/^h/i.test(m[2]) ? 60 : 1));
+  return all.length ? Math.max(...all) : undefined;
+}
+
+/**
+ * w11514: why a leg this long is not placed, or undefined. w11482's "61 min" soak was told "here" and held biscuit for 62
+ * minutes. With no `minutes`, a line that names a longer time is asked for the number, since it may name something else.
+ */
+export function timedTooLong(minutes: number | undefined, what: string): string | undefined {
+  const split = `Split it into legs that each fit ${TIMED_LEG_MAX_MIN} minutes and ask again with minutes for one leg; when it needs one unbroken stretch and other work beside it does not spoil it (a memory soak), run it under a shared ticket (bench_queue.py run --mode shared), or ask your orchestrator for a longer turn a person approves (w3186).`;
+  if (minutes !== undefined) return minutes > TIMED_LEG_MAX_MIN ? `${minutes} minutes is longer than one exclusive turn (${TIMED_LEG_MAX_MIN}): no computer is held quiet that long (w11514). ${split}` : undefined;
+  const said = statedMinutes(what);
+  if (said === undefined || said <= TIMED_LEG_MAX_MIN) return undefined;
+  return `"${what.slice(0, 80)}" names ${said} minutes, and one exclusive turn is at most ${TIMED_LEG_MAX_MIN} (w11514). If the leg holds the computer for less, ask again with minutes. ${split}`;
+}
+
 /**
  * Where a timed leg runs (w1969), in order: the urgent release's or the nightly's own computer; a computer that takes no
  * timed runs sends it to a small one; the worker's reason for this computer keeps it (both sides of an A/B stay on one
@@ -241,11 +280,38 @@ export function decideTimedPlace(a: TimedPlaceInput): TimedPlaceDecision {
   const os = a.platform === 'win32' ? ' on Windows' : a.platform === 'darwin' ? ' on macOS' : '';
   if (a.exempt === 'approved') return { verdict: 'here', why: `a person approved this worker a longer exclusive turn on ${here?.id ?? 'this computer'} (w3186)` };
   if (a.exempt) return { verdict: 'here', why: 'the nightly times on its own computer (w1832)' };
+  const barOf = (c: Computer | undefined): string | undefined =>
+    !c
+      ? undefined
+      : c.noTimedRuns
+        ? `${c.id} takes no timed runs (${c.noTimedRuns}; w1861)`
+        : c.noGpuWork
+          ? `${c.id} takes no GPU work (${c.noGpuWork}; w8509, w9771)`
+          : c.noLoadTests
+            ? `${c.id} takes no load tests (${c.noLoadTests}; w8509, w9287, w9771)`
+            : c.noBuildWork
+              ? `${c.id} takes no build work (${c.noBuildWork}; w8509)`
+              : undefined;
   if (a.pinned) {
     // w2521: before every other rule, w2055's idle computer and same_machine included: a pin is a hardware need, not a cost.
+    // w9771: except when the pinned machine's work settings bar timed/GPU/load work (noLoadTests, noGpuWork, noBuildWork,
+    // noTimedRuns) — never run there even when the brief names it; measure on a permitted timing machine and scale.
     const id = a.pinned.id;
+    const p = a.places.find((c) => c.id === id) ?? (here?.id === id ? here : undefined);
+    const pinnedBar = barOf(p);
+    if (pinnedBar) {
+      const smallForPin = smallTimedRank(a.places, a.prefs, a.platform, id, a.now, a.waitMs);
+      const allForPin = [...a.places].filter((c) => c.id !== id && !timedEligible(c, a.prefs ?? {}, a.platform)).sort(bySize).map((c) => c.id);
+      const needs = smallForPin.length ? smallForPin.map((c) => c.id) : allForPin;
+      const where = smallForPin.length ? smallForPin.map(sizeText).join(' > ') : needs.length ? needs.join(' > ') : 'a permitted timing machine';
+      return {
+        verdict: 'elsewhere',
+        needs,
+        ...(a.ownLeg ? { ownLeg: a.ownLeg.id } : {}),
+        why: `${pinnedBar}, even though the brief names ${id} (${a.pinned.why}): do not run timed or load work on ${id}. Measure on a permitted timing machine (${where}) instead and scale the numbers for ${id}, labeling scaled numbers as estimates (w9771)`,
+      };
+    }
     if (here?.id === id) return { verdict: 'here', pinned: true, why: `it must run on ${id} (${a.pinned.why}), and this is ${id}` };
-    const p = a.places.find((c) => c.id === id);
     const state = !p ? 'not known to the portal now' : !p.online ? 'offline now' : hasRoom(p) ? 'free now' : `busy now (${p.live} of ${p.maxAgents} agent slot${p.maxAgents === 1 ? '' : 's'} live)`;
     return { verdict: 'elsewhere', needs: [id], pinned: true, ...(a.ownLeg ? { ownLeg: a.ownLeg.id } : {}), why: `it must run on ${id} only (${a.pinned.why}): the leg waits on ${id}, which is ${state}, and starts there by itself when ${id} can take it; it never falls back to another computer, however idle (w2521)` };
   }
@@ -255,11 +321,7 @@ export function decideTimedPlace(a: TimedPlaceInput): TimedPlaceDecision {
   // w4621: the computers a leg was filed for that take no timed runs now (the m3, which runs no game players: w4584 was filed
   // for it before the portal knew) drop out, so the leg never moves toward a computer that cannot run it.
   const filed = a.ownLeg ? ownLegTargets(a.ownLeg.small, a.places) : undefined;
-  const hereNo = here.noTimedRuns
-    ? `${here.id} takes no timed runs (${here.noTimedRuns}; w1861)`
-    : here.noLoadTests
-      ? `${here.id} takes no load tests (${here.noLoadTests}; w8509, w9287)`
-      : undefined;
+  const hereNo = barOf(here);
   if (hereNo && a.ownLeg) {
     const need = filed!.ok.filter((id) => id !== here.id);
     const to = need.length ? need : small.map((c) => c.id);

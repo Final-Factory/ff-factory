@@ -115,7 +115,25 @@ test('push: the base merges in when it conflicts, on --merge-base, or with a git
   assert.match(oldGit.said, /merge-tree --write-tree answered 129/);
   const never = fake({ ...base, 'gh pr view': ok(pr()) });
   assert.equal(prMain(['push', '--no-merge-base'], never), 0);
-  assert.ok(!never.ran.some((l) => l.startsWith('git merge ') || l.startsWith('git merge-tree') || l.startsWith('git fetch')), never.ran.join('\n'));
+  assert.ok(!never.ran.some((l) => l.startsWith('git merge ') || l.startsWith('git merge-tree') || l === 'git fetch -q origin main'), never.ran.join('\n'));
+});
+
+test('push: commits on the remote branch this clone lacks (the CI queue merged the base in on GitHub) are merged before the push (w9702)', () => {
+  const ahead = fake({ ...base, 'gh pr view': ok(pr()), 'git merge-base --is-ancestor origin/w1478-x HEAD': fail(''), 'git merge-tree': ok('') });
+  assert.equal(prMain(['push', '--no-merge-base'], ahead), 0, ahead.said);
+  assert.ok(ahead.ran.includes('git fetch -q origin refs/heads/w1478-x:refs/remotes/origin/w1478-x'), ahead.ran.join('\n'));
+  const merged = ahead.ran.indexOf('git merge --no-edit origin/w1478-x');
+  assert.ok(merged >= 0 && merged < ahead.ran.findIndex((l) => l.startsWith('git push')), ahead.ran.join('\n'));
+  assert.match(ahead.said, /CI queue/);
+  // In step (the remote is an ancestor of HEAD): nothing merged.
+  const even = fake({ ...base, 'gh pr view': ok(pr()), 'git merge-tree': ok('') });
+  assert.equal(prMain(['push'], even), 0, even.said);
+  assert.ok(!even.ran.includes('git merge --no-edit origin/w1478-x'));
+  // A conflict stops before the push.
+  const stuck = fake({ ...base, 'gh pr view': ok(pr()), 'git merge-base --is-ancestor origin/w1478-x HEAD': fail(''), 'git merge --no-edit origin/w1478-x': fail('CONFLICT'), 'git diff --name-only': ok('a.ts\n') });
+  assert.equal(prMain(['push'], stuck), 1);
+  assert.ok(!stuck.ran.some((l) => l.startsWith('git push')));
+  assert.match(stuck.said, /a\.ts/);
 });
 
 test('the git here answers merge-tree --write-tree (no --quiet) with 0 for a clean merge and 1 for a conflict (w7947)', () => {

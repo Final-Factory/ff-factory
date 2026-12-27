@@ -1,0 +1,1 @@
+- Opening a page holds the portal for less time at once: computers and free places are worked out on one turn, the rest on the next (w10983).

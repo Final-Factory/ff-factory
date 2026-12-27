@@ -1,0 +1,1 @@
+- FFU workers started at the same time no longer all count the same free disk space: a build that has started reserves what it still has to write, both when a slot is taken and when a computer is chosen (w10337).

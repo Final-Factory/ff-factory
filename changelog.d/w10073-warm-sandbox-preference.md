@@ -1,0 +1,1 @@
+- Prefer free game sandboxes with a warm running/starting Unity editor in `autoDispatch` (`pickFreeGameSandbox`), and prefer existing free sandboxes and warm idle editors (within 10% load margin) in `pickComputer` for game work (w10073).

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { FfuBusyRetry, busySlotsOf, type FfuBusyRetryMode } from './ffuBusyRetry.ts';
+import { KEPT_SAID_MS, FfuBusyRetry, busySlotsOf, type FfuBusyRetryMode } from './ffuBusyRetry.ts';
 import type { CleanupItem, CleanupRun } from '../server/cleanup.ts';
 import { STALE_OUTPUT_DEFAULTS, type StalePlan } from '../server/staleOutput.ts';
 
@@ -16,6 +16,8 @@ test('w6290: busySlotsOf names only slot targets kept for something running in o
     busy('slot2', 'a running process names it (pid 5: "V:/ffw/ffu-sandboxes/slot2/target/debug/deps/ffu_ui-0c.exe" --test-threads 6)'),
     busy('slot3', 'over the 16 GB cap after its stale units, written 3 min ago, within the settle time'),
     { path: tgt('slot4'), bytes: 17e9, why: "an ffu slot's cargo target kept: refused: protected" },
+    // w10356: a nested target's reason joined behind the slot's own is not the slot's.
+    { path: tgt('slot6'), bytes: 17e9, why: "an ffu slot's cargo target kept: refused: protected; an ffu slot's nested cargo target compat-base kept: a running process uses it" },
     { path: path.join(ROOT, 'tmp', 'ffa-1', 'ffu-target'), bytes: 9e9, why: '1 rebuildable cache(s) kept: a running process uses it' },
     { path: path.join(ROOT, 'ffu-sandboxes', 'slot5', 'ffu', 'target'), bytes: 9e9, why: "an ffu slot's cargo target kept: a running process uses it" },
   ];
@@ -24,7 +26,7 @@ test('w6290: busySlotsOf names only slot targets kept for something running in o
   assert.deepEqual(busySlotsOf(undefined, ROOT), []);
 });
 
-function rig(o: { mode?: FfuBusyRetryMode; staleMode?: 'on' | 'dry-run' | 'off'; plans: StalePlan[]; inPass?: boolean }) {
+function rig(o: { mode?: FfuBusyRetryMode; staleMode?: 'on' | 'dry-run' | 'off'; plans: StalePlan[]; inPass?: boolean; held?: () => boolean; keeps?: string[] }) {
   let now = 1_000_000_000_000;
   const planned: string[][] = [];
   const removed: CleanupItem[][] = [];
@@ -40,10 +42,12 @@ function rig(o: { mode?: FfuBusyRetryMode; staleMode?: 'on' | 'dry-run' | 'off';
     },
     remove: async (items): Promise<CleanupRun> => {
       removed.push(items);
+      if (o.keeps) return { removed: [], failed: items.map((i) => ({ path: i.path, why: o.keeps!.length > 1 ? o.keeps!.shift()! : o.keeps![0]! })), bytes: 0 };
       return { removed: items.map((i) => ({ path: i.path, bytes: 1e9, rule: i.rule, why: i.why })), failed: [], bytes: items.length * 1e9 };
     },
     size: async (items) => items.map((i) => ({ path: i.path, bytes: 2e9, rule: i.rule, why: i.why })),
     passRunning: () => !!o.inPass,
+    held: async () => !!o.held?.(),
     log: (l) => lines.push(l),
     record: (e) => records.push(e),
     now: () => now,
@@ -150,4 +154,38 @@ test('w6290: maybeTick re-checks at most every retryMinutes', async () => {
   x.advance(5);
   await x.r.maybeTick();
   assert.equal(x.planned.length, 2);
+});
+
+test('w10337: tryNow re-checks a slot no pass has noted, at once, and off and warn do nothing', async () => {
+  const x = rig({ mode: 'on', plans: [{ items: [inc('slot1')], listed: [] }] });
+  await x.r.tryNow(['slot1']);
+  assert.deepEqual([x.planned, x.removed.length], [[['slot1']], 1]);
+  for (const mode of ['off', 'warn'] as const) {
+    const y = rig({ mode, plans: [] });
+    assert.equal(await y.r.tryNow(['slot1']), undefined);
+    assert.deepEqual([y.planned, y.r.watched()], [[], []]);
+  }
+});
+
+test('w10337: entries kept again for the same reason are said once in 15 min, a new reason at once, and the slot stays watched', async () => {
+  const x = rig({ mode: 'on', keeps: ['kept: pid 7 runs in it', 'kept: pid 812 runs in it', 'kept: EACCES'], plans: [1, 2, 3, 4, 5].map(() => ({ items: [inc('slot1')], listed: [] })) });
+  const said: number[] = [];
+  for (let i = 0; i < 4; i++) await x.r.tryNow(['slot1']), said.push(x.lines.length);
+  assert.deepEqual([said, x.records.length, x.r.watched()], [[1, 1, 2, 2], 2, ['slot1']]);
+  x.advance(KEPT_SAID_MS / 60_000);
+  await x.r.tryNow(['slot1']);
+  assert.equal(x.lines.length, 3);
+});
+
+test('w10337: a timed run is left alone: no plan beside it, no removal when it started since the plan, and the slot stays watched', async () => {
+  let timed = true;
+  const x = rig({ mode: 'on', plans: [{ items: [inc('slot2')], listed: [] }], held: () => timed });
+  assert.equal(await x.r.tryNow(['slot2']), undefined);
+  assert.deepEqual([x.planned.length, x.r.watched()], [0, ['slot2']]);
+  timed = false;
+  assert.equal((await x.r.tick())!.removed, 1);
+  let asks = 0;
+  const y = rig({ mode: 'on', plans: [{ items: [inc('slot2')], listed: [] }], held: () => asks++ > 0 });
+  assert.equal((await y.r.tryNow(['slot2']))!.deferred, true);
+  assert.deepEqual([y.removed, y.r.watched()], [[], ['slot2']]);
 });

@@ -1,0 +1,1 @@
+- **The FF Factory daemon no longer freezes while it reads where each process runs from** (w9235, for lothsahn): on Windows and the Mac that listing now starts from the daemon's spawn thread. On BEAST, starting its PowerShell held the daemon's main loop for 39 of the first 93 seconds after an update.

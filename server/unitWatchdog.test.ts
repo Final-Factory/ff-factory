@@ -159,6 +159,19 @@ test('the monitor: a new restart is reported once, and shown for 24 hours', () =
   assert.equal(changes.at(-1), undefined);
 });
 
+test('the monitor: a project cell is shown with its cause, and told by cellDownAlert.ts instead (w11540)', () => {
+  const f: { text?: string } = { text: file() };
+  const { m, reports, changes } = monitor(f);
+  m.tick();
+  const cell = { unit: 'fff-cell@legal.service', active: 'failed' };
+  f.text = file({ units: [unit(), unit({ ...cell, state: 'backoff', why: 'it ran out of memory' })], events: [event({ unit: cell.unit, at: '2026-10-08T15:32:00Z' })] });
+  m.tick();
+  f.text = file({ units: [unit(), unit({ ...cell, state: 'gave-up', why: 'it ran out of memory' })] });
+  m.tick();
+  assert.deepEqual(reports, []);
+  assert.equal(changes.at(-1)!.units.find((u) => u.unit === cell.unit)?.why, 'it ran out of memory');
+});
+
 test('the monitor: a half-written file does not make old events look new', () => {
   const f: { text?: string } = { text: file({ events: [event()] }) };
   const { m, reports } = monitor(f);

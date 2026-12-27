@@ -25,7 +25,9 @@ export function UnityLogDrawer({ name, logPath, load: fetchLines, onClose }: { n
 
   useEffect(() => {
     if (!follow) return;
-    const t = setInterval(load, 3000);
+    const t = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') void load();
+    }, 3000);
     return () => clearInterval(t);
   }, [follow, name]);
 

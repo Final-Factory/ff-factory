@@ -8,7 +8,8 @@
 // requests, and file_ffbox_symbols then accepts a version only from a session of one of those requests. The first request
 // whose call files symbols for a version owns them: another request is refused, so it can never overwrite them.
 // FFBox's own release lane files its symbols on FFBox itself and never comes through here (docs/ffbox.md).
-import { checkObject, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkObject, readJsonDurable } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 
 /** urgent/<v>, v four numbers: the urgent lane's pointer at the commit it builds (server/releaseHandBack.ts URGENT_BRANCH). */
 const URGENT_VERSION = /^urgent\/(\d{1,6}\.\d{1,6}\.\d{1,6}\.\d{1,6})$/;
@@ -107,10 +108,6 @@ export class SymbolOwners {
 
   private save() {
     if (!this.file) return;
-    try {
-      writeJsonDurable(this.file, Object.fromEntries(this.versions), { indent: 2 });
-    } catch (e) {
-      console.warn('symbol owners: could not save:', (e as Error).message);
-    }
+    saveJsonSoon(this.file, Object.fromEntries(this.versions), { indent: 2 }, (e) => console.warn('symbol owners: could not save:', e.message));
   }
 }

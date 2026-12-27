@@ -47,6 +47,29 @@ test('machine sandboxes: a worktree of the main clone on its own branch, a warm 
   assert.deepEqual(p.list(), []);
 });
 
+test('w11566: a sandbox whose folder became a link is not deleted, renamed or adopted through it', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  const { p } = pool(r);
+  await p.create({ id: 'sb1', branch: 'sandbox/sb1', base: 'origin/master', seedLibrary: true, startUnity: false });
+  await ready(p, 'sb1');
+  const dir = path.join(r.sbRoot, 'sb1');
+  const other = path.join(r.root, 'other-project');
+  fs.renameSync(dir, `${dir}-aside`);
+  fs.mkdirSync(path.join(other, 'Library'), { recursive: true });
+  fs.writeFileSync(path.join(other, 'Library', 'mine.bin'), 'mine');
+  fs.symlinkSync(other, dir, 'junction');
+  await assert.rejects(p.remove('sb1'), /is a link/);
+  await assert.rejects(p.rename('sb1', 'sb9'), /is a link/);
+  assert.equal(fs.readFileSync(path.join(other, 'Library', 'mine.bin'), 'utf8'), 'mine');
+  assert.ok(fs.lstatSync(dir).isSymbolicLink(), 'left as it was');
+  fs.symlinkSync(other, path.join(r.sbRoot, 'sb3'), 'junction');
+  await assert.rejects(p.create({ id: 'sb3', branch: 'sandbox/sb3', base: 'origin/master', seedLibrary: false, startUnity: false }), /is a link|exists/);
+  fs.unlinkSync(dir);
+  fs.renameSync(`${dir}-aside`, dir);
+  assert.match(await p.remove('sb1'), /Deleted sandbox sb1/, 'the folder itself back in its place: deleted as ever');
+});
+
 test('machine sandboxes: a second one seeds its Library from a sandbox when the main clone has none; limits and bad names are refused', async (t) => {
   const r = repos();
   t.after(r.cleanup);

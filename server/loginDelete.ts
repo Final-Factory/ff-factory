@@ -9,8 +9,9 @@
 // removed. The answer names what went: key names and counts, never a key or a password (only their hashes are kept).
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AppSettings, UserInfo } from '../shared/types.ts';
+import type { AppSettings } from '../shared/types.ts';
 import type { Auth } from './auth.ts';
+import { withoutPerson } from './prefSource.ts';
 import { LOGIN_ID, PROTECTED_LOGINS } from './memberKeys.ts';
 import { memoryTrashDir } from './orchestratorMemory.ts';
 
@@ -22,13 +23,15 @@ const refuse = (msg: string): never => {
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
 export interface LoginDeleteDeps {
-  auth: Pick<Auth, 'accounts' | 'account' | 'project' | 'deleteUser'>;
+  auth: Pick<Auth, 'accounts' | 'accountsNow' | 'account' | 'project' | 'deleteUser'>;
   settings(): AppSettings;
   putSettings(patch: Partial<AppSettings>): void;
   /** The person's own orchestrator session, if they have one (Orchestrators.personalOf). */
   personalOf(userId: string): { id: string; status: string } | undefined;
   /** w8945: their portal orchestrator, if they have one (Orchestrators.personalOf with portal). */
   portalOf?(userId: string): { id: string; status: string } | undefined;
+  /** w11546: forget which computers are recorded as theirs (Projects.forget); returns those. */
+  forgetComputers?(userId: string): string[];
   /** Remove a session: stops its process, drops it and its transcript (SessionManager.remove). */
   removeSession(id: string): void;
   /** The endpoints of the login's push subscriptions, and how to drop one (Notifier). */
@@ -78,7 +81,7 @@ export function loginDeleteProblem(d: Pick<LoginDeleteDeps, 'auth' | 'settings'>
   if (typeof r.by !== 'string' || !LOGIN_ID.test(r.by)) return `--by names the login this is run as (the person who asked): not '${String(r.by).slice(0, 40)}'`;
   // w8913: every login, with its role in this portal's project ("member" for a login without one, so the owner rules
   // below never count it as an owner here).
-  const all = d.auth.accounts().map((a) => ({ userId: a.userId, role: a.projects[d.auth.project] ?? ('member' as const) }));
+  const all = d.auth.accountsNow().map((a) => ({ userId: a.userId, role: a.projects[d.auth.project] ?? ('member' as const) }));
   const info = all.find((u) => u.userId === r.user);
   if (!info) {
     const near = all.find((u) => same(u.userId, r.user));
@@ -92,7 +95,7 @@ export function loginDeleteProblem(d: Pick<LoginDeleteDeps, 'auth' | 'settings'>
     if (info.role !== 'member') return `'${r.user}' is an ${info.role} login: only member logins are deleted here (sudo fffctl user delete is a person's)`;
   }
   const leaning = Object.entries(d.settings().pool ?? {}).filter(([k, v]) => !same(k, r.user) && same(v, r.user)).map(([k]) => k);
-  if (leaning.length) return `${leaning.join(', ')}'s pool setting names '${r.user}''s pool: set it back to self first (Settings), so deleting this login changes no other`;
+  if (leaning.length) return `${leaning.join(', ')}'s pool setting names '${r.user}''s pool: set it to Portal pool first (Settings), so deleting this login changes no other`;
   return undefined;
 }
 
@@ -108,10 +111,12 @@ export function deleteLogin(d: LoginDeleteDeps, r: LoginDeleteRequest): LoginDel
   const portalOrch = d.portalOf?.(r.user);
   if (portalOrch) d.removeSession(portalOrch.id);
   const { keys, sessions, devices } = d.auth.deleteUser(r.user);
+  // w11546: the computers recorded as theirs are nobody's, or a later login of the same id would have them.
+  const computers = d.forgetComputers?.(r.user) ?? [];
 
   const s = d.settings();
   const patch: Partial<AppSettings> = {};
-  const settings: string[] = [];
+  const settings: string[] = computers.length ? ['ownerMachines'] : [];
   const poolKey = Object.keys(s.pool ?? {}).find((k) => same(k, r.user));
   if (poolKey) patch.pool = Object.fromEntries(Object.entries(s.pool!).filter(([k]) => k !== poolKey));
   for (const name of ['heartbeat', 'dismissedEvents'] as const) {
@@ -121,6 +126,7 @@ export function deleteLogin(d: LoginDeleteDeps, r: LoginDeleteRequest): LoginDel
     (patch as Record<string, unknown>)[name] = Object.fromEntries(Object.entries(m!).filter(([x]) => x !== k));
     settings.push(name);
   }
+  if (s.prefChanges) patch.prefChanges = withoutPerson(s.prefChanges, r.user);
   if (Object.keys(patch).length) d.putSettings(patch);
 
   const push = d.pushEndpoints(r.user);
@@ -183,7 +189,7 @@ export function describeLoginDeleted(r: LoginDeleted): string[] {
     `API keys: ${r.keys.length ? r.keys.join(', ') : 'none'}`,
     `sessions ended: ${r.sessions}`,
     `device approvals: ${r.devices}`,
-    `pool entry: ${r.pool ? `removed (its work ran on ${r.pool}'s pool)` : 'none (self)'}`,
+    `pool entry: ${r.pool ? `removed (its work ran on ${r.pool}'s pool)` : 'none (the portal pool)'}`,
     `other settings: ${r.settings.length ? r.settings.join(', ') : 'none'}`,
     `push subscriptions: ${r.pushSubscriptions}`,
     `orchestrator: ${r.orchestrator ? `session ${r.orchestrator.id} removed, its process stopped (was ${r.orchestrator.status})` : 'none'}`,

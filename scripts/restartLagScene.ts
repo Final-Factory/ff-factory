@@ -120,7 +120,11 @@ export function restartScene(o: SceneOptions) {
   // A placement's branch switch goes to the daemon and is answered later (PlaceAgain.move awaits it), as on a connected machine.
   (machines as unknown as { switchBranch: () => Promise<never> }).switchBranch = () => new Promise(() => {});
   // Each sandbox's newest worker is mid-turn there (its sandbox is not free), so a released worker's resume waits for room.
-  for (const id of occupants) store.sessions.get(id)!.status = 'running';
+  for (const id of occupants) {
+    const s = store.sessions.get(id)!;
+    s.status = 'running';
+    store.putSession(s);
+  }
   // Released workers whose message waits for a sandbox on their own computer, queued two minutes ago (past MOVE_AFTER_MS).
   const queue = (sessions as unknown as { queue: unknown[] }).queue;
   for (const id of released.slice(0, Q)) {

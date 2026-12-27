@@ -47,6 +47,34 @@ const URP_DEFAULTS: Record<string, string> = {
 const URP_TEX = /^ {4}- (unity_Lightmaps|unity_LightmapsInd|unity_ShadowMasks):$/;
 const URP_TEX_BODY = ['        m_Texture: {fileID: 0}', '        m_Scale: {x: 1, y: 1}', '        m_Offset: {x: 0, y: 0}'];
 
+/**
+ * URP's AssetVersion MonoBehaviour sub-asset that the Unity editor appends to older .mat files on load/save (w10063:
+ * e088ee96a0 committed CircuitModule2ConnectorItemCircuitModuleMaterialGlow.mat with only this 13-line block appended,
+ * turning PR #4793's "Shared shader and material users" check red). Narrowed to URP's own AssetVersion script GUID.
+ */
+const URP_ASSET_VERSION: RegExp[] = [
+  /^--- !u!114 &-?\d+$/,
+  /^MonoBehaviour:$/,
+  /^ {2}m_ObjectHideFlags: \d+$/,
+  /^ {2}m_CorrespondingSourceObject: \{fileID: 0\}$/,
+  /^ {2}m_PrefabInstance: \{fileID: 0\}$/,
+  /^ {2}m_PrefabAsset: \{fileID: 0\}$/,
+  /^ {2}m_GameObject: \{fileID: 0\}$/,
+  /^ {2}m_Enabled: 1$/,
+  /^ {2}m_EditorHideFlags: 0$/,
+  /^ {2}m_Script: \{fileID: 11500000, guid: d0353a89b1f911e48b9e16bdc9f2e058, type: 3\}$/,
+  /^ {2}m_Name:$/,
+  /^ {2}m_EditorClassIdentifier:(?: (?:Unity\.RenderPipelines\.Universal\.Editor::)?UnityEditor\.Rendering\.Universal\.AssetVersion)?$/,
+  /^ {2}version: \d+$/,
+];
+
+/**
+ * ProjectSettings/URPProjectSettings.asset lines the Unity editor rewrites on its own (w10063: e088ee96a0 committed
+ * `m_ProjectSettingFolderPath: URPDefaultResources` onto PR #4793).
+ */
+export const URP_PROJECT_SETTINGS = 'ProjectSettings/URPProjectSettings.asset';
+const URP_SETTINGS_ADDED = [/^ {2}m_ProjectSettingFolderPath: URPDefaultResources$/];
+
 /** Float properties the game animates on the shared material every frame (BeamVfxPresentationSystem). */
 const ANIMATED = new Set(['_BeamTime']);
 
@@ -91,6 +119,10 @@ function hunkIsNoise(removed: string[], added: string[]): boolean {
       i += URP_TEX_BODY.length;
       continue;
     }
+    if (URP_ASSET_VERSION[0].test(a[i]) && URP_ASSET_VERSION.every((re, k) => i + k < a.length && re.test(a[i + k]))) {
+      i += URP_ASSET_VERSION.length - 1;
+      continue;
+    }
     rest.push(a[i]);
   }
   a = rest;
@@ -104,16 +136,34 @@ function hunkIsNoise(removed: string[], added: string[]): boolean {
   return true;
 }
 
+/** Whether one hunk of ProjectSettings/URPProjectSettings.asset is editor noise (w10063). */
+function urpSettingsHunkIsNoise(removed: string[], added: string[]): boolean {
+  const a = [...added];
+  for (const l of removed) {
+    const k = a.findIndex(
+      (x) =>
+        (l === '  m_EditorClassIdentifier:' &&
+          /^ {2}m_EditorClassIdentifier: (?:Unity\.RenderPipelines\.Universal\.Editor::)?UnityEditor\.Rendering\.Universal\.URPProjectSettings$/.test(x)) ||
+        (l === '  m_ProjectSettingFolderPath:' && x === '  m_ProjectSettingFolderPath: URPDefaultResources'),
+    );
+    if (k < 0) return false;
+    a.splice(k, 1);
+  }
+  return a.every((l) => URP_SETTINGS_ADDED.some((re) => re.test(l)));
+}
+
 /**
- * The files of a `git diff -U0` whose every hunk is editor noise. Only .mat files that were modified (not added, deleted
- * or renamed) count; a file with no changed line is not noise.
+ * The files of a `git diff -U0` whose every hunk is editor noise. Only modified `.mat` files and
+ * `ProjectSettings/URPProjectSettings.asset` (not added, deleted or renamed) count; a file with no changed line is not noise.
  */
 export function noiseFiles(diff: string): string[] {
   const out: string[] = [];
   for (const part of diff.split(/^diff --git /m).slice(1)) {
     const lines = part.split('\n').map((l) => l.replace(/\r$/, ''));
     const file = /^\+\+\+ b\/(.+?)\t?$/m.exec(part.replace(/\r/g, ''))?.[1];
-    if (!file || !file.endsWith('.mat') || !/^--- a\//m.test(part) || /^(new|deleted) file mode|^rename from/m.test(part)) continue;
+    const isMat = !!file && file.endsWith('.mat');
+    const isUrpSettings = file === URP_PROJECT_SETTINGS;
+    if (!file || (!isMat && !isUrpSettings) || !/^--- a\//m.test(part) || /^(new|deleted) file mode|^rename from/m.test(part)) continue;
     const hunks: { r: string[]; a: string[] }[] = [];
     let inHunk = false;
     for (const l of lines) {
@@ -124,7 +174,8 @@ export function noiseFiles(diff: string): string[] {
       else if (l.startsWith('-')) hunks[hunks.length - 1].r.push(l.slice(1).replace(/\s+$/, ''));
       else if (l.startsWith('+')) hunks[hunks.length - 1].a.push(l.slice(1).replace(/\s+$/, ''));
     }
-    if (hunks.length && hunks.every((h) => h.r.length + h.a.length > 0 && hunkIsNoise(h.r, h.a))) out.push(file);
+    const check = isUrpSettings ? urpSettingsHunkIsNoise : hunkIsNoise;
+    if (hunks.length && hunks.every((h) => h.r.length + h.a.length > 0 && check(h.r, h.a))) out.push(file);
   }
   return out;
 }

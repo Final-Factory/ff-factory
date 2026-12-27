@@ -1,10 +1,10 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import webpush from 'web-push';
 import { bus, emit, type Store } from './store.ts';
 import type { SessionHandle, SessionManager, TurnEndMeta } from './sessions.ts';
 import type { DelegationRequest, NotifyKind, NotifyPrefs, Requester, ServerEvent, SessionInfo, StandingAgent, StandingRun, WorkItem } from '../shared/types.ts';
 import { checkArray, isObject, readJsonDurable, writeJsonDurable, type Check } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { addSecretValues, redactValue } from './secrets.ts';
 
@@ -94,7 +94,7 @@ export class Notifier {
     sessions.events.on('turnEnd', (s: SessionHandle, text: string, meta?: TurnEndMeta) => {
       if (s.info.kind === 'standing') return; // runs are reported below, and only when they go wrong
       // An automatic compaction (w535) is nobody's reply: no notification; a person's /compact still says it is done.
-      if (meta?.compaction && meta.compaction !== 'person') return;
+      if (meta?.again || (meta?.compaction && meta.compaction !== 'person')) return;
       if (s.info.status === 'error') return;
       this.fire({ kind: 'turnEnd', title: `${this.name(s.info)} finished`, body: clip(firstLine(text || s.info.lastResult || 'Turn finished.'), 180), url: this.route(s.info), tag: `turn-${s.info.id}` }, this.audience?.(s.info, 'turnEnd'));
     });
@@ -136,8 +136,8 @@ export class Notifier {
   }
 
   /** A host-health step (disk guard, sandbox drive recovery): server/hostHealth.ts. */
-  host(title: string, body: string) {
-    this.fire({ kind: 'host', title, body: clip(body, 240), url: '#/', tag: `host-${title.slice(0, 40)}` });
+  host(title: string, body: string, users?: string[]) {
+    this.fire({ kind: 'host', title, body: clip(body, 240), url: '#/', tag: `host-${title.slice(0, 40)}` }, users);
   }
 
   delegation(d: DelegationRequest) {
@@ -226,7 +226,9 @@ export class Notifier {
   }
 
   private save() {
-    writeJsonDurable(this.file, this.subs, { indent: 2, mode: 0o600 });
+    saveJsonSoon(this.file, this.subs, { indent: 2, mode: 0o600 }, (e) => {
+      console.warn('notify: could not save subscriptions:', e.message);
+    });
   }
 
   // ---------------------------------------------------------------- delivery

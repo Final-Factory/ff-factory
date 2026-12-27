@@ -6,6 +6,7 @@
 
 import { splitMedia, type Ask } from './ask.ts';
 import type { OpenAsk, RecentAsk } from './types.ts';
+import type { OnYouItem } from './waiting.ts';
 
 /** How far back answered/closed cards in other chats are checked (30 days: measured on real history, card 1588 matched card 142238/142621 from 16.9 days earlier). */
 export const RECENT_ASK_WINDOW_MS = 30 * 86_400_000;
@@ -37,6 +38,44 @@ export interface CrossChatSnapshot {
   open: readonly OpenAsk[];
   recent: readonly RecentAsk[];
   timers: readonly CrossChatTimer[];
+  /** w11643: what else waits on the person there: their requests' cards (a worker's question, an approval), in no chat's `open`. */
+  cards?: readonly WorkerCard[];
+  /** The project did not answer: what is open there is not known. */
+  unread?: true;
+}
+
+/** A request's card as the lookup names it. */
+export interface WorkerCard {
+  request: string;
+  title: string;
+  text: string;
+  since: string;
+}
+
+/** The requests' cards in a person's "Waiting on you" list (onYou). */
+export const workerCardsOf = (items: readonly OnYouItem[]): WorkerCard[] =>
+  items.flatMap((i) => {
+    if (i.kind !== 'wait') return [];
+    const { w, text } = i.item;
+    const asked = w.needsYou && !w.needsYou.answered ? w.needsYou.question : undefined;
+    return [{ request: w.id, title: clip(w.title, 120), text: clip(asked || text, 300), since: i.at }];
+  });
+
+/** A project cell's answer to POST /internal/person-asks; one that cannot be read says so, never "nothing open". */
+export function remoteSnapshot(chat: string, r: { status: number; body: string } | undefined): CrossChatSnapshot {
+  const unread: CrossChatSnapshot = { chat, open: [], recent: [], timers: [], unread: true };
+  if (r?.status !== 200) return unread;
+  try {
+    const a = JSON.parse(r.body) as { snapshot?: Partial<CrossChatSnapshot> | null; cards?: unknown } | null;
+    if (!a || typeof a !== 'object') return unread;
+    const s = a.snapshot;
+    if (s && (!Array.isArray(s.open) || !Array.isArray(s.recent) || !Array.isArray(s.timers))) return unread;
+    const str = (v: unknown) => typeof v === 'string';
+    const cards = (Array.isArray(a.cards) ? (a.cards as WorkerCard[]) : []).filter((c) => c && str(c.request) && str(c.title) && str(c.text) && str(c.since));
+    return { open: [], recent: [], timers: [], ...(s ?? {}), chat, cards };
+  } catch {
+    return unread;
+  }
 }
 
 export type CrossChatMatch =
@@ -287,7 +326,12 @@ export function formatOtherChatsLookup(
 
   const sections: string[] = [];
   for (const snap of snapshots) {
+    if (snap.unread) {
+      sections.push(`## ${snap.chat}\n(could not be read just now: what is open there is not known)`);
+      continue;
+    }
     const lines: string[] = [];
+    const cards = (snap.cards ?? []).filter((c) => matchesFilter(`${c.request} ${c.title} ${c.text}`));
     const open = snap.open.filter((c) => matchesFilter(`${c.request ?? ''} ${c.ask.question} ${c.ask.about ?? ''}`));
     const recent = snap.recent.filter((c) => {
       const ms = Date.parse(c.closedAt || c.at) || 0;
@@ -302,6 +346,10 @@ export function formatOtherChatsLookup(
         const req = c.request ? ` [${c.request}]` : '';
         lines.push(`  - #${c.seq}${req} (${c.at.slice(0, 16).replace('T', ' ')} UTC): ${clip(splitMedia(c.ask.question).text.replace(/\s+/g, ' '), 160)}`);
       }
+    }
+    if (cards.length) {
+      lines.push(`Requests waiting on them (${cards.length}):`);
+      for (const c of cards) lines.push(`  - [${c.request}] ${c.title} (since ${c.since.slice(0, 16).replace('T', ' ')} UTC): ${clip(splitMedia(c.text).text.replace(/\s+/g, ' '), 160)}`);
     }
     if (recent.length) {
       lines.push(`Recently answered/closed cards (last ${days}d, ${recent.length}):`);

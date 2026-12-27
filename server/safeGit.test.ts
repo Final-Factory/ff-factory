@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { execFileOffThread } from './spawnThread.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FIXED_GIT_CONFIG, HOOKS, SUBMODULE_GIT_CONFIG, submoduleRecursion, submoduleRefusal, aliasRefusal, gitlinkListArgs, gitlinkIn, gitlinkCovered, gitFence, wholeIndexCall, fenceArgs, firstWinsArgs, firstWinsRefusal, gitExecFile, gitExecFileSync, gitFenceSync, gitOffThread, gitSpawn, gitSpawnSync, isGit, REFUSED_EXIT, SCAN_TIMEOUT_MS, lazyFetchOff, needsScan, parseScan, refusal, scanCut, scannedOverrides, splitGlobal, withConfigFirst } from './safeGit.ts';
+import { execScanCut, SCAN_TIMED_OUT, FIXED_GIT_CONFIG, HOOKS, SUBMODULE_GIT_CONFIG, submoduleRecursion, submoduleRefusal, aliasRefusal, gitlinkListArgs, gitlinkIn, gitlinkCovered, gitFence, wholeIndexCall, fenceArgs, firstWinsArgs, firstWinsRefusal, gitExecFile, gitExecFileSync, gitFenceSync, gitOffThread, gitSpawn, gitSpawnSync, isGit, REFUSED_EXIT, SCAN_TIMEOUT_MS, lazyFetchOff, needsScan, parseScan, refusal, scanCut, scannedOverrides, splitGlobal, withConfigFirst } from './safeGit.ts';
 import { readGitStatus } from './gitStatus.ts';
 import { run } from './proc.ts';
 
@@ -48,6 +49,23 @@ function sources(): string[] {
  * either fences git (calls gitFence or gitFenceSync in its file, as proc.ts, worker.ts and prFlow.ts do) or joins this list.
  */
 const NOT_GIT: Record<string, string> = {
+  'server/baseCloneRemoval.ts|exe': "mkdir, tar, tee, cp, mv, rm or find as the portal's account (runuser), in the main portal's own clone and its saved copy; its git goes through gitSpawnSync (Clone.run, w11649)",
+  'machine/childRunning.ts|q.cmd': "ps, or Windows PowerShell's Get-CimInstance, by lookQuery: one process's start time and command line (w11614)",
+  'server/twoPortalsRig.ts|process.execPath': "node running the two-portal test's daemons and its stand-in CI job, in the test's scratch folder (w11552; test-only)",
+  'server/opsReadOnlyRun.ts|ssh': "the ssh client deploy/vm/guest/fff-ops-ssh names: a read-only ops job's checked command, to one machine (w11622)",
+  'machine/runnerConsoleHook.ts|cmd': "the .NET Framework's csc.exe building the runner console hook, and the runner's own Runner.PluginHost.exe checking that it loads, by full path (w11484)",
+  'machine/shutFolders.ts|exe': 'winShutFolder.cs, built by the daemon: removes empty folders it is given on its input, or gives this account the right to read them, on Windows only (w11194)',
+  'server/fencedFiles.ts|p.cmd': "node (process.execPath) inside a project's worker fence, doing the file work in a run's folder this file spells out (fencedFiles, fencedCopy, w11555)",
+  'server/fenceGuard.ts|cmd': "node (process.execPath) inside a project's worker fence: the long-lived helper that makes this process's file changes in its runs' folders (w11555)",
+  'server/fenceGuard.ts|p.cmd': "node (process.execPath) inside a project's worker fence, writing one file it reads from an open handle into a run's folder (copier, w11555)",
+  'server/fsLink.ts|p.cmd': "node (process.execPath) running PINNED_CHILD, this file's own script, inside the worker fence when a project's runs write the folder (pinnedOps, w11555)",
+  'machine/fencedTestKit.ts|LOCK_PYTHON': 'tests only: python3 asking the kernel for its Landlock version (ff-landlock.py --abi, w11555)',
+  'machine/fencedTestKit.ts|SANDBOX_EXEC': 'tests only: sandbox-exec running /usr/bin/true, to see whether it can (w11555)',
+  'machine/fencedTestKit.ts|launch.cmd': 'tests only: node inside the worker fence, to see whether this token passes integrity labels on Windows (w11555)',
+  'machine/baseline.ts|cmd': "powershell on this machine (scriptCommand of LOCAL) reading the helper baseline's script from its input (localPs, w11127)",
+  'server/cellUpdate.ts|node': 'node (from ff-instances-update task, instances.json nodeDir, or process.execPath) running update-all.ts detached for POST /internal/cell-update (w10801)',
+  'machine/ghRuns.ts|process.execPath': "node running the gh shim's script (gh through FF Factory's GitHub throttle) for ff-runs' page-by-page fallback (w9813)",
+  'machine/ghThrottleClient.ts|gh': 'the real gh, found past the shim on PATH, for `gh api rate_limit` and the shimmed command itself (w9813)',
   'machine/childDaemons.ts|cmd': "whoami.exe and icacls.exe by full path (System32 under SystemRoot), locking a child daemon's secrets folder (lockSecrets), and node (process.execPath) starting a child daemon from the parent's code (ChildDaemons spawn, w8913 S3)",
   'scripts/worker/sleepAware.ts|cmd': "pmset and sysctl, `pmset -g batt` and `sysctl -n kern.sleeptime` on macOS: the power source and last sleep before an update (powerState, w9199)",
   'machine/evalRuns.ts|d.node ?? process.execPath': 'node (the daemon itself, or a test stand-in) running an allow-listed eval script from the deployed code (ff-eval, w8920)',
@@ -57,7 +75,7 @@ const NOT_GIT: Record<string, string> = {
   'server/agyAccounts.ts|cmd': "tar, `tar -xzf` of the pinned Antigravity CLI download into the portal's data folder (AgyRunner.agy, w8013)",
   'server/agyQuery.ts|agy': "the Antigravity CLI, `agy acp` (FF_AGY_PATH or agy on PATH) for a session on agy (agyQuery, w8912, w9154)",
   'server/agyAccounts.ts|c': "the portal's pinned agy, or python3 running its pty relay around it (AgyRunner.run and pty, w8013)",
-  'server/sessionGit.ts|path.join(dir': "the session Git's own cygpath.exe (usr/bin of <root>/tools/git-session/<session>), asked only `-w /tmp` (probeSessionTmp, w8269)",
+  'server/sessionGit.ts|node': "the Low node (<root>/tools/low) starting the session Git's own cygpath.exe (usr/bin of <root>/tools/git-session/<session>), asked only `-w /tmp` (probeSessionTmp, w8269, w11616)",
   'machine/diskUsage.ts|cmd': "ionice by full path (/usr/bin/ionice or /bin/ionice), `ionice -c 3 -p <pid>` on the disk breakdown's walker (realWalk, w8091)",
   'machine/compileCacheBreaker.ts|l.cmd': "the daemon's own sccache (<appDir>/tools/sccache-0.20.1), or the player fence's wrapper around it, asked only --show-stats --stats-format=json or --stop-server of a slot's own server (runDaemonSccache, w7864, w8105)",
   'machine/playersLaunch.ts|cmd': 'a players-broker player, inside the player fence (fencedPlayer: sandbox-exec or the Landlock wrapper around the slot exe, w5615)',
@@ -70,6 +88,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/runnerCopy.ts|process.execPath': "the daemon's own node (process.execPath) running COPY_CHILD, a fixed script that copies a runner's folder into the move's staging folder (copyRunnerFolder, w8259)",
   'server/fsLink.ts|process.execPath': "the daemon's own node (process.execPath) running PINNED_CHILD, a fixed script that writes or removes one named file in a folder under the worker root (pinnedOps, w8106)",
   'server/tmpWriteFence.ts|cygpath': "Git for Windows' cygpath.exe (cygpathCandidates), asked only `cygpath -w /tmp` (gitBashTmpSync, w7771)",
+  'server/spawnThread.ts|process.execPath': "the portal's own node running THREAD, the fixed script that starts programs for it (startCarrier, w10867)",
   'server/spawnThread.ts|m.cmd': 'whatever execFileOffThread is given: its callers fence git (proc.run), and the lint checks each caller as a spawner (w6077)',
   'server/spawnThread.ts|cmd': 'the same, on the main thread when the spawn thread is off: its callers fence git (proc.run; w6077)',
   'server/spawnThread.ts|s.cmd': 'an agent host (node and its script), started detached by launchDetached for machine/agentHost.ts launchHost, never git (w6639)',
@@ -79,7 +98,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/steamStart.ts|exe': 'the Steam client exe from its install record (an absolute path to steam.exe that exists), never git (w6727)',
   'server/supervisorWinRig.ts|powershell!': 'the test rig\'s PowerShell (pwsh or powershell.exe, from server/testPowershell.ts) running run-daemon.ps1 for the supervisor tests, never git (w7031 moved it out of supervisorWin.test.ts)',
   'machine/lowIntegrity.ts|cmd': 'icacls (LowCopies execSync, w5838)',
-  'machine/ownerSecrets.ts|trustedGh(': 'gh auth status, token and login for the owner gh login move (realGhRun, w5749)',
+  'machine/ownerSecrets.ts|gh': 'gh auth status, token and login for the owner gh login move (realGhRun, w5749)',
   'server/claudeHome.ts|process.execPath': 'node running server/slotHomeChild.ts in the slot home, its writes bound to that folder (inSlotHome, w7392; inSlotHomeAsync and the stage sweep in the background, w7646)',
   'machine/timedRunner.ts|process.execPath': 'a node watchdog',
   'machine/timedRunner.ts|e': 'the game player',
@@ -89,6 +108,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/fenceProbe.ts|cmd': 'the fence probe (sandbox-exec, landlock)',
   'machine/maxEventsFence.ts|cmd': 'the Max events probe (/bin/sh under sandbox-exec or landlock, w5552)',
   'machine/workerCaps.ts|exe': 'the Windows job-object helper (w5554)',
+  'machine/ownTempWin.ts|exe': 'the own-temp launcher\'s check before a start (w11505): it runs cmd.exe, never git',
   'machine/csHelper.ts|csc': 'the .NET Framework\'s csc.exe building a C# helper (w7218): under %SystemRoot%, or the Windows folder System32 is in for the elevated read-log step (w7044 N4)',
   'server/transcriptLabels.ts|exe': 'the label helper setting integrity labels on slot plugins (machine/winLabel.cs, w8730)',
   'machine/readLog.ts|exe': 'the read-log ETW helper, stopping its session (machine/winReadLog.cs, w6599)',
@@ -120,6 +140,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/ffuSlots.ts|rustc.cmd': 'rustc, building the native slot hook (ensureNativeSlotHooks, w6062)',
   'server/publicGit.ts|cmd': 'gh and curl',
   'server/voice.ts|c.python': 'python',
+  'server/pipedChild.ts|exe': 'whatever startProgram and startPiped are given: the lint checks each caller as a spawner (w11127)',
   'server/machineDeployWin.ts|cmd': 'powershell or ssh',
   'scripts/worker/ownerWalk.ts|cmd': "Windows PowerShell (machineDeployWin's scriptCommand(LOCAL)) for the installer's owner walk (w8156)",
   'server/deadMounts.ts|cmd': 'umount',
@@ -130,11 +151,13 @@ const NOT_GIT: Record<string, string> = {
   "server/apfsPrivate.ts|o.python ?? '/usr/bin/python3'": 'python',
   'server/guard.ts|evidencePython(all': 'python (pr_evidence.py)',
   'server/videoPreview.ts|this.ffmpeg[0]': 'ffmpeg',
+  'machine/benchHeldBack.ts|r.python': 'python (bench_queue.py limits --held, w11514)',
   'machine/benchQueue.ts|this.o.python ?? pythonExe(this.o.env': 'python (bench_queue.py)',
   'machine/daemon.ts|cmd[0]': 'caffeinate or powershell (keepAwakeCommand)',
   'machine/playerCache.ts|tarCommand(': 'tar',
   'machine/unitySlots.ts|c': 'taskkill or kill (stopTree)',
-  "machine/writeLock.ts|o.python ?? 'python3'": 'python',
+  'machine/writeLock.ts|o.python ?? LOCK_PYTHON': 'python (/usr/bin/python3 where there is one)',
+  'machine/daemon.ts|LOCK_PYTHON': 'python running the path fence and Landlock probes',
 };
 
 /** The names a file imports from node:child_process (aliases resolved), and its namespace imports. */
@@ -176,11 +199,12 @@ export function gitSpawnProblems(files: { rel: string; text: string }[]): string
     const reads = readers.size + [...code.matchAll(/\)\.refused\b|\{[^}=]*\brefused\b(?!\?|\s*:\s*(?:string|undefined)\b)[^}=]*\}\s*=/g)].length;
     if (calls > reads) problems.push(`${rel}: ${calls} gitFence call(s) but ${reads} reader(s) of refused, so a call the fence refuses still runs (read .refused, or use gitFenceEnv, which throws the refusal)`);
     const { names, spaces } = childProcessNames(text);
-    // execFileOffThread starts what it is given (server/spawnThread.ts, w6077): each caller is checked as if it were execFile.
-    for (const m of text.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"][^'"]*spawnThread(?:\.ts)?['"]/g)) {
+    // execFileOffThread and pipedChild.ts's startProgram and startPiped start what they are given (w6077, w11127): each caller
+    // is checked as if it were execFile.
+    for (const m of text.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"][^'"]*(?:spawnThread|pipedChild)(?:\.ts)?['"]/g)) {
       for (const part of m[1].split(',')) {
         const [name, alias] = part.trim().split(/\s+as\s+/);
-        if (name === 'execFileOffThread') names.add((alias ?? name).trim());
+        if (['execFileOffThread', 'startProgram', 'startPiped'].includes(name)) names.add((alias ?? name).trim());
       }
     }
     if (!names.size && !spaces.length) continue;
@@ -226,8 +250,9 @@ test('w5541: the lint catches a raw git spawn, an aliased one and a new generic 
     { rel: 'machine/e.ts', text: "import { spawn } from 'node:child_process';\nimport { run } from './proc.ts';\nspawn('node', []);\nrun('git', []);\nd.spawn('git', []);\n" },
     { rel: 'scripts/f.ts', text: "await must('copy', 'bash', ['-c', `git -C \"$1\" archive HEAD | tar -x`, 'x', src]);\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: (await gitFence([])).env });\nawait must('copy', 'bash', ['-c', `git archive HEAD`], { env: await gitFenceEnv([], 'copy') });\n" },
     { rel: 'machine/g.ts', text: "import { execFileOffThread as eft } from '../server/spawnThread.ts';\neft('git', [], {}, cb);\neft(bin, [], {}, cb);\neft('powershell.exe', [], {}, cb);\n" },
+    { rel: 'machine/h.ts', text: "import { startProgram } from '../server/pipedChild.ts';\nstartProgram('git', [], o);\n" },
   ]);
-  assert.equal(p.length, 9, p.join('\n'));
+  assert.equal(p.length, 10, p.join('\n'));
   assert.match(p[0], /^machine\/a\.ts:2: execFile\('git'/);
   assert.match(p[1], /^machine\/b\.ts:2: ss\('git'/);
   assert.match(p[2], /^machine\/c\.ts:2: cp\.spawn\('git\.exe'/);
@@ -237,6 +262,7 @@ test('w5541: the lint catches a raw git spawn, an aliased one and a new generic 
   assert.match(p[6], /^scripts\/f\.ts: 1 gitFence call\(s\) but 0 reader\(s\) of refused/);
   assert.match(p[7], /^machine\/g\.ts:2: eft\('git'/);
   assert.match(p[8], /^machine\/g\.ts:3: eft\(bin, \.\.\.\) runs a program a variable names/);
+  assert.match(p[9], /^machine\/h\.ts:2: startProgram\('git'/);
 });
 
 test('w6848: the lint catches every way of dropping gitFence\'s refusal, and passes a call that reads it', () => {
@@ -1316,4 +1342,19 @@ test('w6998, the fifth review of PR #1673, N-1: a fenced call in a checkout with
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
+});
+
+test('w10940: a scan cut by its time limit and one cut by its output limit are told apart, by the real errors of both runners', async () => {
+  const run = (via: typeof execFile | typeof execFileOffThread, js: string, o: { timeout?: number; maxBuffer?: number }) =>
+    new Promise<string | undefined>((done) => (via as typeof execFileOffThread)(process.execPath, ['-e', js], { encoding: 'utf8', windowsHide: true, ...o }, (e, out) => done(execScanCut(e, String(out ?? '')))));
+  const hang = 'setInterval(() => {}, 1000)';
+  const flood = "setInterval(() => process.stdout.write('x'.repeat(100000)), 5)";
+  for (const via of [execFile, execFileOffThread]) {
+    assert.equal(await run(via, hang, { timeout: 500 }), SCAN_TIMED_OUT);
+    assert.equal(await run(via, flood, { timeout: 60_000, maxBuffer: 1000 }), 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+    assert.equal(await run(via, '', {}), undefined);
+  }
+  // Ended by someone else, not by this scan's limit; and one ended here never counts by the exit code it then gave.
+  assert.equal(execScanCut({ code: null, signal: 'SIGTERM', killed: false, message: 'x' }, ''), 'ended by SIGTERM');
+  assert.equal(execScanCut({ code: 1, signal: null, killed: true, message: 'x' }, ''), SCAN_TIMED_OUT);
 });

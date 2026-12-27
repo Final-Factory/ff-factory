@@ -1,7 +1,8 @@
-import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { launchedProgram, workersReach } from './safeGit.ts';
+import { execFileOffThread } from './spawnThread.ts';
 
 /**
  * A junction, a mount point or a symbolic link. Missing: false.
@@ -256,7 +257,10 @@ export type OwnFolder = { real: string; dev: bigint; ino: bigint };
  * does not narrow it: fchmod on macOS and Linux; Windows has no modes), `keepMode` takes it from a regular file already at the
  * name instead (looked at in the pinned folder, so never a link's target), and `exec` makes it executable wherever readable.
  */
-export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boolean; mode?: number; keepMode?: boolean; exec?: boolean } | { op: 'remove'; name: string };
+export type PinnedOp = { op: 'write'; name: string; text: string; rename?: boolean; mode?: number; keepMode?: boolean; exec?: boolean } | { op: 'remove'; name: string; only?: { size: number; mtimeMs: number }; atMost?: number } | PinnedCopy | { op: 'rmdir'; name: string };
+
+/** A `remove` with `only` or `atMost` (w11285: a plain file of so many bytes or fewer) leaves any other file. A copy is written as `tmp`, a plain name nobody else knows (else a random one), then renamed: a caller that gave it can remove what a copy cut short left. Copies the plain file `from` (`size` bytes, not changed since `mtimeMs`) to a new file `name`, flushed to disk; `from` is refused when it is anything else (w10897). `rmdir` removes an empty folder, or a link itself. */
+export type PinnedCopy = { op: 'copy'; name: string; from: string; size: number; mtimeMs: number; tmp?: string };
 
 /**
  * The child pinnedOps runs (plain JavaScript for `node -e`). It moves its own working folder onto the root, then down one level
@@ -307,7 +311,38 @@ if (win) {
 const unlink = (n) => { try { fs.unlinkSync(n); } catch (e) { if (e.code !== 'ENOENT') throw e; } };
 for (const o of a.ops) {
   if (o.name.includes('/') || o.name.includes('\\') || o.name === '.' || o.name === '..') no(o.name + ' is not a plain name');
-  if (o.op === 'remove') { unlink(o.name); continue; }
+  if (o.tmp !== undefined && !/^\.[0-9a-f]{24}\.tmp$/.test(o.tmp)) no(o.tmp + ' is not a temp name');
+  if (o.op === 'remove') {
+    // futimes keeps some file systems' times to a coarser step
+    const st = (o.only || o.atMost !== undefined) && fs.lstatSync(o.name, { throwIfNoEntry: false });
+    if (o.atMost !== undefined && !(st && st.isFile() && st.size <= o.atMost)) continue;
+    if (!o.only || (st && st.isFile() && st.size === o.only.size && Math.abs(st.mtimeMs - o.only.mtimeMs) < 2000)) unlink(o.name);
+    continue;
+  }
+  if (o.op === 'rmdir') { try { fs.rmdirSync(o.name); } catch (e) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', 'EPERM', 'ENOTDIR'].includes(e.code)) throw e; } continue; }
+  if (o.op === 'copy') {
+    // O_NONBLOCK: a FIFO put at the name is opened at once and refused below
+    const src = fs.openSync(o.from, win ? 'r' : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const tmp = o.tmp || '.' + crypto.randomBytes(12).toString('hex') + '.tmp';
+    let made = false;
+    try {
+      const st = fs.fstatSync(src);
+      if (!st.isFile() || st.size !== o.size || st.mtimeMs !== o.mtimeMs || fold(fs.realpathSync.native(o.from)) !== fold(o.from)) no(o.from + ' changed while it was copied');
+      const fd = fs.openSync(tmp, 'wx', 0o600 | (st.mode & 0o777));
+      made = true;
+      try {
+        const b = Buffer.alloc(1 << 20);
+        let at = 0;
+        for (let n; (n = fs.readSync(src, b, 0, b.length, null)) > 0; at += n) for (let w = 0; w < n; ) w += fs.writeSync(fd, b, w, n - w);
+        if (at !== o.size) throw new Error(o.from + ' was not copied whole');
+        fs.futimesSync(fd, st.atime, st.mtime);
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      if (fs.lstatSync(o.name, { throwIfNoEntry: false })) throw new Error(o.name + ' is there already');
+      fs.renameSync(tmp, o.name);
+    } catch (e) { if (made) { try { fs.unlinkSync(tmp); } catch {} } throw e; } finally { fs.closeSync(src); }
+    continue;
+  }
   let mode = o.mode;
   if (mode !== undefined && o.keepMode) { const st = fs.lstatSync(o.name, { throwIfNoEntry: false }); if (st && st.isFile()) mode = st.mode & 0o7777; }
   if (mode !== undefined && o.exec) mode |= 0o100 | ((mode & 0o044) >> 2);
@@ -334,22 +369,22 @@ for (const o of a.ops) {
  * makes is made inside the level checked above it, never through a link swapped in there. A child of its own, not the
  * daemon's working folder: the daemon starts programs from another thread, which would start them in the worker's folder.
  * A rejection carries why; `code` ENOENT when a level is missing and `make` was not asked. Asynchronous: the loop is never held
- * (10 s at most).
+ * (10 s at most, or `timeoutMs`).
  */
-export function pinnedOps(root: string, folder: string, opts: { make?: boolean }, ops: PinnedOp[]): Promise<void> {
+export function pinnedOps(root: string, folder: string, opts: { make?: boolean; timeoutMs?: number }, ops: PinnedOp[]): Promise<void> {
   const rel = path.relative(path.resolve(root), path.resolve(folder));
   if (path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`)) return Promise.reject(new Error(`${folder} is not inside ${root}`));
   const parts = rel === '' ? [] : rel.split(path.sep);
   const arg = JSON.stringify({ root: path.resolve(root), parts, make: opts.make === true, ops });
   return new Promise((resolve, reject) => {
-    const child = execFile(process.execPath, ['-e', PINNED_CHILD], { cwd: path.resolve(root), timeout: 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16 }, (err, _out, stderr) => {
+    // the ops go on stdin (w8299 review: a 244 KB hook file in the argument list is E2BIG on Linux, too long on Windows)
+    // In a folder a project's fenced run writes, the child stands inside that fence too (w11555): it reads what it copies by path.
+    const p = (workersReach(folder) && launchedProgram(process.execPath, ['-e', PINNED_CHILD])) || { cmd: process.execPath, args: ['-e', PINNED_CHILD], env: undefined };
+    execFileOffThread(p.cmd, p.args, { ...(p.env ? { env: p.env } : {}), cwd: path.resolve(root), timeout: opts.timeoutMs ?? 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16, input: arg }, (err, _out, stderr) => {
       if (!err) return resolve();
       const why = String(stderr).trim().split('\n').slice(-1)[0] || err.message;
       reject(Object.assign(new Error(`${folder}: ${why}`), (err as { code?: unknown }).code === 3 ? { code: 'ENOENT' } : {}));
     });
-    // the ops go on stdin (w8299 review: a 244 KB hook file in the argument list is E2BIG on Linux, too long on Windows)
-    child.stdin?.on('error', () => {}); // a child that refused before reading (EPIPE): its exit says why
-    child.stdin?.end(arg);
   });
 }
 
@@ -378,23 +413,15 @@ export function writeFresh(file: string, text: string, rename = false): void {
     }
   }
   const tmp = `${file}.${crypto.randomBytes(12).toString('hex')}.tmp`;
-  let made = false;
   try {
-    const fd = fs.openSync(tmp, 'wx');
-    made = true;
-    try {
-      fs.writeFileSync(fd, text);
-    } finally {
-      fs.closeSync(fd);
-    }
+    // One call by path, so that a project's daemon can have it made inside the worker fence (w11555, fenceGuard.ts).
+    fs.writeFileSync(tmp, text, { flag: 'wx' });
     fs.renameSync(tmp, file);
   } catch (e) {
-    if (made) {
-      try {
-        fs.unlinkSync(tmp);
-      } catch {
-        // gone already
-      }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // never made, or gone already
     }
     throw e;
   }
@@ -413,13 +440,8 @@ export function createOnly(file: string, text: string): void {
     return;
   }
   const own = `${file}.${crypto.randomBytes(12).toString('hex')}.new`;
-  const fd = fs.openSync(own, 'wx');
   try {
-    try {
-      fs.writeFileSync(fd, text);
-    } finally {
-      fs.closeSync(fd);
-    }
+    fs.writeFileSync(own, text, { flag: 'wx' });
     fs.linkSync(own, file);
   } finally {
     try {

@@ -134,11 +134,11 @@ test("w7002: the bounds are the ones a person's change meets (add_machine's and 
   for (const [k, v] of [['maxSandboxes', 8], ['maxUnity', 0], ['librarySeedCopy', 'clone'], ['librarySeed', ''], ['librarySeed', '/Users/x/seed'], ['protectedPaths', ['D:\\x']], ['personPlay', { enabled: true, graceMinutes: 5, who: 'lothsahn' }], ['activityPause', { enabled: false, idleMinutes: 90 }], ['cleanup', { everyMinutes: 60, softFreeGB: 50 }], ['cleanup', { everyMinutes: 0, softFreeGB: 10, staleOutput: { tempHours: 48 } }], ['playOnly', '']] as const) {
     assert.equal(portalValueProblem(k, v), undefined, k);
   }
-  for (const [k, v] of [['maxSandboxes', 0], ['maxSandboxes', 2.5], ['maxUnity', 9], ['maxSandboxAgents', 40], ['diskWarnGB', 0], ['diskWarnGB', 12.5], ['diskCriticalGB', 50_000], ['librarySeed', ' '], ['librarySeed', 'not/absolute'], ['slotRepos', 'some'], ['protectedPaths', 'D:\\x'], ['protectedPaths', ['relative']], ['personPlay', { enabled: 'yes', graceMinutes: 5 }], ['personPlay', { enabled: true, graceMinutes: 5, extra: 1 }], ['cleanup', { everyMinutes: 60, softFreeGB: 50, staleOutput: { junk: 1 } }], ['noPlayers', 'x'.repeat(301)], ['nope', 1]] as const) {
+  for (const [k, v] of [['maxSandboxes', 0], ['maxSandboxes', 2.5], ['maxUnity', 9], ['agentLimit', 65], ['diskWarnGB', 0], ['diskWarnGB', 12.5], ['diskCriticalGB', 50_000], ['librarySeed', ' '], ['librarySeed', 'not/absolute'], ['slotRepos', 'some'], ['protectedPaths', 'D:\\x'], ['protectedPaths', ['relative']], ['personPlay', { enabled: 'yes', graceMinutes: 5 }], ['personPlay', { enabled: true, graceMinutes: 5, extra: 1 }], ['cleanup', { everyMinutes: 60, softFreeGB: 50, staleOutput: { junk: 1 } }], ['noPlayers', 'x'.repeat(301)], ['nope', 1]] as const) {
     assert.ok(portalValueProblem(k, v), `${k} ${JSON.stringify(v)}`);
   }
   // The same edges as the portal's own checks (S3): limitOptions and machineDir for the record, normalizeSetting for config.json.
-  for (const [k, [min, max]] of Object.entries({ maxSandboxes: [1, 8], maxAgentsPerSandbox: [1, 8], maxUnity: [0, 8], diskWarnGB: [1, 10_000], diskCriticalGB: [1, 10_000], maxSandboxAgents: [1, 16] })) {
+  for (const [k, [min, max]] of Object.entries({ maxSandboxes: [1, 8], maxAgentsPerSandbox: [1, 8], maxUnity: [0, 8], diskWarnGB: [1, 10_000], diskCriticalGB: [1, 10_000], agentLimit: [1, 16] })) {
     for (const n of [min - 1, min, max, max + 1, min + 0.5]) assert.equal(portalValueProblem(k, n) === undefined, accepts(() => limitOptions({ [k]: n }, undefined)), `${k} ${n}`);
   }
   for (const p of ['D:/x/', '/srv/x', 'rel', 'C:']) assert.equal(portalValueProblem('librarySeed', p) === undefined, accepts(() => machineDir(p, 'p')), p);

@@ -1,0 +1,1 @@
+- A computer no longer keeps 14 GB of disk and a build slot for an FFU worker that will not build: one that gave its slot back, ended its turn, or stopped asking for a slot. Workers about to build still count. The portal's log now says when such a hold keeps FFU work away (`disk hold (w10337)`) (w10337).

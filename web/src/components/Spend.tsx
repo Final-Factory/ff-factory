@@ -8,6 +8,7 @@ import { CATEGORY_LABEL, COORDINATION_NOTE, gemBasis, isCoordinatorRole, type Ge
 import { api } from '../api';
 import { onBaseChange } from '../base';
 import { sessionRoute } from '../attention';
+import { sessionIndex } from '../store';
 import { fmtCost, fmtTokens, href, navigate } from '../util';
 
 type Summary = SpendSummaryReply['requests'];
@@ -26,7 +27,9 @@ function subscribe(l: () => void) {
   listeners.add(l);
   if (!timer) {
     loadSummary();
-    timer = setInterval(loadSummary, 60_000);
+    timer = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') loadSummary();
+    }, 60_000);
   }
   return () => {
     listeners.delete(l);
@@ -125,7 +128,7 @@ export function RequestSpendBlock({ id, app }: { id: string; app: AppState }) {
       <p className="small dim">Sessions (one that served several requests shows this request’s share):</p>
       <ul className="spend-sessions small">
         {r.sessions.map((s) => {
-          const live = app.sessions.find((x) => x.id === s.id);
+          const live = sessionIndex(app.sessions).get(s.id);
           const kept = s.transcript.state === 'pruned' ? `transcript pruned ${s.transcript.prunedAt?.slice(0, 10) ?? ''}` : !s.hasTranscript ? 'transcript gone' : s.keptWhileOpen ? `transcript kept ${s.transcript.state === 'gz' ? '(compressed) ' : ''}while the request is open` : s.keptUntil ? `transcript kept ${s.transcript.state === 'gz' ? '(compressed) ' : ''}until ${s.keptUntil.slice(0, 10)}` : 'transcript kept';
           return (
             <li key={s.id}>
@@ -421,7 +424,7 @@ export function SpendTab() {
         {f.disk ? ` The disk is ${Math.round((f.disk.usedBytes / f.disk.totalBytes) * 100)}% used.` : ''}
       </p>
       <p className="small dim">
-        Kept {g.retainDays} days after their request closes (and for as long as it is open). From {g.gzipAtUsedPercent}% of the disk used, idle ones are compressed; from {g.pruneAtUsedPercent}%, those past their retention are deleted, oldest first; at {g.alertAtUsedPercent}% it tells the owner. A deleted transcript keeps its request’s cost record.
+        Kept {g.retainDays} days after their request closes (and for as long as it is open). From {g.gzipAtUsedPercent}% of the disk used, idle ones are compressed; from {g.pruneAtUsedPercent}%, those past their retention are deleted, oldest first; at {g.alertAtUsedPercent}% it tells the owner.{g.deleteChats === false ? ' Deleting is switched off now.' : ''} A deleted transcript keeps its request’s cost record.
       </p>
       <p className="small dim">
         <button className="link-btn small" onClick={() => navigate({ view: 'dispatcher' })}>

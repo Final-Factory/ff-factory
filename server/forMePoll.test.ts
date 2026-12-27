@@ -389,3 +389,55 @@ test('decidedDelegations (w9012): the delegations decided lately, how, and by wh
     { delegationId: 'd1', approved: true },
   ]);
 });
+
+test('w11141: inputs read in steps: one read for all who wait, kept from when it began, and a failed one is asked again', async () => {
+  const p = project();
+  let slow = 0;
+  let open: () => void = () => {};
+  let fail = false;
+  const inputs = p.waiting.inputs();
+  const w = new WaitingRead(
+    () => ((p.state.reads += 1), inputs),
+    () => p.state.now,
+    async () => {
+      slow += 1;
+      await new Promise<void>((r) => (open = r));
+      if (fail) throw new Error('the read failed');
+      return inputs;
+    },
+  );
+  p.state.reads = 0;
+  const two = Promise.all([w.ready(), w.ready()]);
+  assert.equal(slow, 1);
+  p.state.now += 1000;
+  open();
+  await two;
+  assert.deepEqual(w.onYou(ME, O), p.fresh(ME, true, O));
+  await w.ready();
+  assert.deepEqual([slow, p.state.reads], [1, 0], 'answered from the read in steps');
+
+  // Kept from when the read began, not from when it ended.
+  p.state.now = T0 + WAITING_KEEP_MS + 1;
+  const again = w.ready();
+  assert.equal(slow, 2);
+  // Someone who cannot wait reads at once; the older read in steps does not replace theirs.
+  p.state.now += 10;
+  w.inputs();
+  assert.equal(p.state.reads, 1);
+  open();
+  await again;
+  p.state.now += WAITING_KEEP_MS;
+  w.inputs();
+  assert.equal(p.state.reads, 1, 'the newer read is the one kept');
+
+  p.state.now += 1;
+  fail = true;
+  const failed = w.ready();
+  open();
+  await assert.rejects(failed, /the read failed/);
+  fail = false;
+  const last = w.ready();
+  assert.equal(slow, 4);
+  open();
+  await last;
+});

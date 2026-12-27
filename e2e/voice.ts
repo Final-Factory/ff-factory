@@ -14,6 +14,7 @@ export function fakeVoice({ fakeAudio }: { fakeAudio: boolean }) {
   type Handler<T = void> = ((e: T) => void) | null;
   interface Rec {
     onresult: Handler<unknown>;
+    onerror: Handler<{ error: string }>;
     onend: Handler;
     finish(): void;
   }
@@ -30,6 +31,13 @@ export function fakeVoice({ fakeAudio }: { fakeAudio: boolean }) {
     /** The browser decides the utterance is over. */
     end() {
       speech.live.at(-1)?.finish();
+    },
+    /** A transient speech recognition error (e.g. "network", "no-speech"). */
+    fail(error: string) {
+      const r = speech.live.at(-1);
+      if (!r) throw new Error('nobody is listening');
+      r.onerror?.({ error });
+      r.finish();
     },
   };
   class FakeRecognition implements Rec {

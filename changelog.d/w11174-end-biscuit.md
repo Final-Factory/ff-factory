@@ -1,0 +1,1 @@
+- **Biscuit's daemon ends test programs a closed worker left running on the daemon's node** (w11174, asked by lothsahn), after its log named exactly the right ones. Every other computer still only logs them. `FF_NODE_ORPHANS=log` or `off` in the daemon's settings turns it back.

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { hasLocalWork, neverDelete, runCleanup, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun } from './cleanup.ts';
+import { hasLocalWork, neverDelete, reposUnder, runCleanup, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun } from './cleanup.ts';
 import { descendants, type ProcLite } from './installLeftovers.ts';
 import { expandShortNamesAsync, mentionsKnown, realAsync } from './ownLeftovers.ts';
 
@@ -54,20 +54,6 @@ export interface SweepPlan {
 
 const MIN = 60_000;
 
-/** The folders at `dir` or one level below it that are git clones. */
-async function clonesIn(dir: string): Promise<string[]> {
-  const out: string[] = [];
-  if (fs.existsSync(path.join(dir, '.git'))) out.push(dir);
-  let names: fs.Dirent[] = [];
-  try {
-    names = await fs.promises.readdir(dir, { withFileTypes: true });
-  } catch {
-    // unreadable
-  }
-  for (const e of names) if (e.isDirectory() && fs.existsSync(path.join(dir, e.name, '.git'))) out.push(path.join(dir, e.name));
-  return out;
-}
-
 /**
  * What the sweep would take from one stopped session's folder. `step` 1: all but clones; 2: clones too (a clone with local
  * work is listed and kept). Reads only.
@@ -82,12 +68,13 @@ export async function planSessionSweep(o: {
   self?: number[];
   settings?: SweepSettings;
   now?: number;
-  localWork?: (dir: string) => Promise<boolean>;
+  /** `gone`: the whole session folder, which goes entry by entry: a remote in it proves nothing (w11022). */
+  localWork?: (dir: string, gone: string) => Promise<boolean>;
 }): Promise<SweepPlan> {
   const plan: SweepPlan = { items: [], listed: [], kept: [] };
   const s = o.settings ?? SWEEP_DEFAULTS;
   const now = o.now ?? Date.now();
-  const localWork = o.localWork ?? ((d: string) => hasLocalWork(d, 60_000));
+  const localWork = o.localWork ?? ((d: string, gone: string) => hasLocalWork(d, 60_000, gone));
   const self = new Set(o.self ?? []);
   if (!within(o.dir, o.root) || path.resolve(o.dir) === path.resolve(o.root) || !/^ffa-/i.test(path.basename(o.dir))) return plan;
   // A process that names the folder (a build started in it, a watcher): the whole folder waits.
@@ -120,14 +107,19 @@ export async function planSessionSweep(o: {
       plan.kept.push({ path: p, why: `changed in the last ${s.quietMin} min` });
       continue;
     }
-    const clones = e.isDirectory() ? await clonesIn(p) : [];
-    if (clones.length) {
+    // At any depth, bare ones too (w11022): one level down was looked at, and a clone at `x/y/work` went as if it were none.
+    const { repos, unread } = e.isDirectory() ? await reposUnder(p) : { repos: [], unread: undefined };
+    if (repos.length || unread) {
       if (o.step === 1) {
         plan.kept.push({ path: p, why: 'a git clone: kept for the worker\'s return until step 2' });
         continue;
       }
       let work: string | undefined;
-      for (const c of clones) if (await localWork(c)) work = c;
+      for (const c of repos) if (!work && (await localWork(c.repo, o.dir))) work = c.repo;
+      if (!work && unread) {
+        plan.kept.push({ path: p, why: `not all of it could be searched for git clones (${unread})` });
+        continue;
+      }
       if (work) {
         plan.listed.push({ path: p, why: `holds a git clone with uncommitted or unpushed work (${work})` });
         continue;
@@ -166,7 +158,8 @@ export interface SweeperDeps {
   procs?: () => Promise<ProcLite[]>;
   self?: () => number[];
   settings?: () => SweepSettings;
-  localWork?: (dir: string) => Promise<boolean>;
+  /** `gone`: the whole session folder, which goes entry by entry: a remote in it proves nothing (w11022). */
+  localWork?: (dir: string, gone: string) => Promise<boolean>;
   now?: () => number;
   log?: (line: string) => void;
   /** Runs the items (default: cleanup.ts runCleanup). */

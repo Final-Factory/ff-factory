@@ -1,0 +1,1 @@
+- **Windows computers list their processes without asking WMI** (w10912, for lothsahn): the daemon reads the process list and the commit charge with a small helper program of its own. WMI stays as the fallback, and the log says when it is used. FF_WIN_PROCS=wmi in daemon.json's "env" turns the helper off.

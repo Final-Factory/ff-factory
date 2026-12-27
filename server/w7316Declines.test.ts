@@ -110,6 +110,7 @@ test('w7316: a person\'s cancel with a reason is kept as a decline', async (t) =
   const loth = chat(LOTH).info;
   const f = await call(loth, 'request_work', { title: W7302_TITLE, brief: 'Split it.' });
   const id = /Filed (w\d+)/.exec(f.text)![1];
+  chat(LOTH).lastFrom = 'human'; // his own turn (w10341)
   const c = await call(loth, 'update_work', { id, close: 'cancelled', note: 'I thought we decided not to do this. Doesn\'t that add a lot of complexity?' });
   assert.equal(c.isError, false, c.text);
   const [d] = store.declines.list();

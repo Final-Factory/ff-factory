@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
+import { offLoop } from './fsChecks.ts';
 import { isLink } from './fsLink.ts';
 
 /**
@@ -232,11 +233,46 @@ export function secretReadGuard(rules: SecretRules, cwd: string, platform: NodeJ
 
 /** w5702: the folder a Claude home's `projects` links to (a locked Linux worker's `<root>/transcripts`), so a read there is one inside the home. */
 function linkedProjects(home: string): string[] {
+  const had = remembered?.get(home);
+  if (had) return had;
+  let to: string[] = [];
   try {
     const p = path.join(home, 'projects');
-    return isLink(p) ? [fs.realpathSync.native(p)] : [];
+    to = isLink(p) ? [fs.realpathSync.native(p)] : [];
   } catch {
-    return [];
+    // none to read
+  }
+  remembered?.set(home, to);
+  return to;
+}
+
+const LINK_LOOK_MS = 60_000;
+/** Each home's answer, in the portal only: a worker's daemon looks each time, since there the link may be made any moment. */
+let remembered: Map<string, string[]> | undefined;
+
+/** The portal, at its start: linkedProjects answers from the last look, made again off the main thread every minute (w11167: this
+ * look, at each agent's start, held BEAST's portals for up to 58.2 s). A look that fails leaves the last answer. */
+export async function rememberLinkedProjects(home: string | undefined): Promise<void> {
+  if (!remembered) {
+    remembered = new Map();
+    let looking = false;
+    setInterval(async () => {
+      if (looking) return; // the disk hangs
+      looking = true;
+      for (const h of remembered!.keys()) await lookAtProjects(h);
+      looking = false;
+    }, LINK_LOOK_MS).unref();
+  }
+  if (home) await lookAtProjects(home);
+}
+
+async function lookAtProjects(home: string): Promise<void> {
+  const p = path.join(home, 'projects');
+  try {
+    const [link] = await offLoop('areLinks', [p]);
+    remembered!.set(home, link ? [await fs.promises.realpath(p)] : []);
+  } catch {
+    // the last answer stands; with none, the next call looks
   }
 }
 

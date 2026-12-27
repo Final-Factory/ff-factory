@@ -28,11 +28,12 @@ test('w5616: a session temp folder holds its zsh here-documents and Claude Code 
 
 test('w5616: the daemon spreads fenceEnv before the agent temp env, so a fenced agent keeps its own TMPPREFIX and CLAUDE_CODE_TMPDIR', () => {
   const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
-  const line = src.split('\n').find((l) => l.includes('this.agentTempEnv(info.id'));
+  assert.match(src, /const tempEnv = this\.agentTempEnv\(info\.id/, 'tempEnv is the agent temp env');
+  const line = src.split('\n').find((l) => l.includes('...tempEnv'));
   assert.ok(line, 'the agent launch env line');
   const fence = line.indexOf('fenceEnv(fence)');
   assert.ok(fence >= 0, 'it spreads fenceEnv');
-  assert.ok(fence < line.indexOf('this.agentTempEnv(info.id'), 'fenceEnv comes first, so the session temp wins');
+  assert.ok(fence < line.indexOf('...tempEnv'), 'fenceEnv comes first, so the session temp wins');
 });
 
 test('w5616: Claude Code keeps its messaging socket in the session temp for a long id under each OS\'s worker root', () => {

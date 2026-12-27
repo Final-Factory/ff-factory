@@ -1,0 +1,105 @@
+{
+  "id": 160092186635,
+  "name": "Worker update (windows-latest)",
+  "conclusion": "failure",
+  "run_attempt": 1,
+  "runner_name": "GitHub Actions 1000075850",
+  "completed_at": "2026-12-25T12:27:24Z",
+  "steps": [
+    {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+      "status": "completed",
+      "conclusion": "failure"
+    },
+    {
+      "name": "Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "A git identity (the test's game repo commits)",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "Run npm ci --no-audit --no-fund",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "A systemd user manager for the runner's user (Linux)",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "The leftover reaper on a real Mac",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "The worker fence's tools folder on a real Mac (w5717)",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "ffu-slot --help and unknown flags on a real Mac (w6977)",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "A fresh install reads the machine config file on a real Mac (w7001)",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "Fenced workers reach no sccache server outside the fence on a real Mac (w8066)",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "The macOS worker fence refuses hard links out of its folders on a real Mac (w8297)",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "The update path and the agent tools publish on a real Mac",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "Install a test root, tune it, update it as over ssh, and check what the update promises",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "The test daemon's log",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Update, roll back, restart and unload a test root over its daemon's link, with no ssh (w1596)",
+      "status": "completed",
+      "conclusion": "skipped"
+    },
+    {
+      "name": "The link test's daemon and job logs",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success"
+    }
+  ]
+}

@@ -85,6 +85,15 @@ export function objectsOf(gitDir: string): string {
   return path.join(gitDir, 'objects');
 }
 
+const there = (p: string): Promise<boolean> => fs.promises.access(p).then(() => true, () => false);
+
+/** objectsOf off the event loop (w11127): one existsSync of a fetch took 18.2 s on BEAST. */
+async function objectsOfLater(gitDir: string): Promise<string> {
+  const common = path.join(gitDir, 'commondir');
+  if (await there(common)) return path.join(path.resolve(gitDir, (await fs.promises.readFile(common, 'utf8')).trim()), 'objects');
+  return path.join(gitDir, 'objects');
+}
+
 /** A branch or remote name a refspec may carry: no option, no `:`, `*`, `..` or other ref syntax (w7790). */
 export const plainRefName = (name: string) => /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/.test(name) && !/\.\.|\/\/|\/$|\.lock$|\.$/.test(name);
 
@@ -123,10 +132,10 @@ async function fetchOnce(o: IsolatedFetchOptions): Promise<IsolatedFetchResult> 
   const bad = [remote, ...(o.branches ?? [])].find((n) => !plainRefName(n));
   if (bad !== undefined) return { ok: false, changed: 0, line: `refused by FF Factory: "${bad.slice(0, 80)}" is not a plain branch or remote name (w7790)` };
   const specs = o.branches ? o.branches.map((b) => `+refs/heads/${b}:${prefix}${b}`) : [`+refs/heads/*:${prefix}*`];
-  const objects = objectsOf(o.gitDir);
+  const objects = await objectsOfLater(o.gitDir);
   const env = { ...guardedNetEnv(), GIT_OBJECT_DIRECTORY: objects };
-  if (!fs.existsSync(path.join(o.scratch, 'HEAD'))) {
-    fs.mkdirSync(path.dirname(o.scratch), { recursive: true });
+  if (!(await there(path.join(o.scratch, 'HEAD')))) {
+    await fs.promises.mkdir(path.dirname(o.scratch), { recursive: true });
     const made = await o.raw(['init', '--bare', '--quiet', o.scratch], { timeoutMs: 60_000, signal: o.signal });
     if (made.code !== 0) return { ok: false, changed: 0, line: `could not make the fetch's own git folder ${o.scratch}: ${short(made)}` };
   }
@@ -134,9 +143,9 @@ async function fetchOnce(o: IsolatedFetchOptions): Promise<IsolatedFetchResult> 
   if (typeof before === 'string') return { ok: false, changed: 0, line: before };
   // The scratch folder's refs become the target's tracking refs: a packed-refs file written whole (it is ours alone), and
   // no loose ref left to shadow it.
-  fs.rmSync(path.join(o.scratch, 'refs', 'remotes'), { recursive: true, force: true });
+  await fs.promises.rm(path.join(o.scratch, 'refs', 'remotes'), { recursive: true, force: true });
   const lines = [...before].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([ref, sha]) => `${sha} ${ref}\n`);
-  fs.writeFileSync(path.join(o.scratch, 'packed-refs'), `# pack-refs with: peeled fully-peeled sorted \n${lines.join('')}`);
+  await fs.promises.writeFile(path.join(o.scratch, 'packed-refs'), `# pack-refs with: peeled fully-peeled sorted \n${lines.join('')}`);
   const fetched = await o.raw(
     [
       '--git-dir', o.scratch,

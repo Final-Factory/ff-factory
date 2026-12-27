@@ -165,6 +165,15 @@ test('w5554: the worker caps mode goes through to the installer update as named;
   // w5616: slot fence, off, warn or on from the wire; anything else is dropped.
   for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { slotFence: m }), { source: '/src', slotFence: m });
   assert.deepEqual(updateFlagsOf('/src', { slotFence: 'enforce' as never }), { source: '/src' });
+  // w11505: own temp folder, off, warn or on from the wire; anything else is dropped.
+  for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { ownTemp: m }), { source: '/src', ownTemp: m });
+  assert.deepEqual(updateFlagsOf('/src', { ownTemp: 'enforce' as never }), { source: '/src' });
+  // w11589: the sandboxes root's lock, off, warn or on from the wire; anything else is dropped.
+  for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { sandboxRootLock: m }), { source: '/src', sandboxRootLock: m });
+  assert.deepEqual(updateFlagsOf('/src', { sandboxRootLock: 'enforce' as never }), { source: '/src' });
+  // w11592: the ffu slots folder's lock, off, warn or on from the wire; anything else is dropped.
+  for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { ffuSlotsLock: m }), { source: '/src', ffuSlotsLock: m });
+  assert.deepEqual(updateFlagsOf('/src', { ffuSlotsLock: 'enforce' as never }), { source: '/src' });
   for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { slotClaudeHome: m }), { source: '/src', slotClaudeHome: m });
   assert.deepEqual(updateFlagsOf('/src', { slotClaudeHome: 'enforce' as never }), { source: '/src' });
   // w5616: ffu slot lease, off or on from the wire; anything else is dropped.
@@ -173,8 +182,8 @@ test('w5554: the worker caps mode goes through to the installer update as named;
   // w8814/w9593: ffu cache share, off, cargo or on from the wire; anything else is dropped.
   for (const m of ['off', 'cargo', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { ffuCacheShare: m }), { source: '/src', ffuCacheShare: m });
   assert.deepEqual(updateFlagsOf('/src', { ffuCacheShare: 'warn' as never }), { source: '/src' });
-  // w8623: the delete rules' three switches, off, warn or on from the wire; anything else is dropped.
-  for (const k of ['ffuTakeSweep', 'ffuFirstSweep', 'deadSlotCache', 'ffuTakeAdmission', 'runnerTargetCap'] as const) {
+  // w8623, w11366: the delete rules' switches, off, warn or on from the wire; anything else is dropped.
+  for (const k of ['ffuTakeSweep', 'ffuFirstSweep', 'deadSlotCache', 'ffuTakeAdmission', 'runnerTargetCap', 'smallLeavings', 'playerCache'] as const) {
     for (const m of ['off', 'warn', 'on'] as const) assert.deepEqual(updateFlagsOf('/src', { [k]: m }), { source: '/src', [k]: m });
     assert.deepEqual(updateFlagsOf('/src', { [k]: 'enforce' as never }), { source: '/src' });
   }

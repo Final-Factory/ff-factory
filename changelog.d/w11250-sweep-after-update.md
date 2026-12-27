@@ -1,0 +1,1 @@
+- **Light agent folders are checked after a computer's update, not during it (w11250).** The clean-up asked about a folder seconds after each deploy, and the daemon's own update then cut the check off, so a folder that takes minutes to check was never judged. It now waits for the update to end, and a check cut off by a lost link says so and is asked again in an hour.

@@ -3,7 +3,6 @@
 // can both load it.
 import type { TurnUsage } from './spend.ts';
 import type { GithubPermissionId } from './githubRequirements.ts';
-import type { GhLogin } from './ghLogin.ts';
 import type { SteamClient } from './steam.ts';
 import type { SelfRebootInfo } from './selfReboot.ts';
 import type { DesktopSession } from './desktop.ts';
@@ -12,6 +11,7 @@ import type { MachineConfigReport } from './machineConfig.ts';
 import type { Answered } from './replies.ts';
 import type { Ask } from './ask.ts';
 import type { LostCheckIn } from './lostCheckIn.ts';
+import type { ProjectLink } from './projectLink.ts';
 
 /** 'blocked': the editor is alive but stuck on a modal dialog, or silent for too long while starting (see unity.blocked). */
 /** A working tree's real state, read from git (docs: server/gitStatus.ts). */
@@ -184,6 +184,14 @@ export interface ForYouMark {
   text: string;
 }
 
+/** Why a worker must stay stopped (w11621, shared/noResume.ts). `tookOver`: the worker that does its work now. */
+export interface NoResume {
+  reason: string;
+  by: string;
+  at: string;
+  tookOver?: string;
+}
+
 export interface SessionInfo {
   id: string;
   kind: SessionKind;
@@ -253,11 +261,23 @@ export interface SessionInfo {
    */
   ranAs?: string;
   /**
+   * w11194: its last turn said DONE itself (or LEG DONE): when, and every request it was or had been on then. Cleared when
+   * its next turn starts. With `eraseTold`, its machine erases its temp folder unchecked once they all closed (server/saidDone.ts).
+   */
+  saidDone?: { at: string; on: string[] };
+  /** w11194: its current process started with the instruction that its temp folder is erased after its DONE (server/saidDone.ts). */
+  eraseTold?: true;
+  /**
    * The person whose own Claude tokens (their vault pool or their own token) its current process was started on (w1076);
    * absent when it ran on the machine's account. A live process whose requests now name another person is restarted at
    * its next turn boundary (SessionManager.accountMove), so the next turn runs on theirs.
    */
   ranFor?: string;
+  /**
+   * The person whose GitHub token and commit identity its current process was started on (w10192); absent before w10192.
+   * A live process whose requests now name another GitHub person restarts at its next turn boundary (accountMove).
+   */
+  ranGithubFor?: string;
   /**
    * The FF Factory commit of the daemon that started its current process (w1166), as the machine's hello gave it. An agent
    * host keeps the code it started with (its guard, its system prompt) across daemon updates: on 2026-10-12 workers
@@ -316,6 +336,8 @@ export interface SessionInfo {
    * orchestrator's chat feed while it slept. Delivered to the orchestrator on its next real turn and then cleared.
    */
   displayDigest?: string[];
+  /** w11585: words this chat's person wrote in All projects, routed here with the hub's signed proof (Orchestrators.deliverRouted). */
+  routedWords?: { id: string; at: string; userId: string; words: string }[];
   /** w9224: how many older displayDigest lines were dropped after hitting MAX_DISPLAY_DIGEST. */
   displayDigestOmitted?: number;
   /**
@@ -360,7 +382,7 @@ export interface SessionInfo {
    * as Needs you. Kept by the portal, never by the daemon; gone with its next message (a new turn: it declares again if
    * it still waits). `request` limits it to one request when the worker serves several.
    */
-  waitingOn?: { who: string; what: string; at: string; request?: string; asks?: Ask[]; about?: string; after?: string };
+  waitingOn?: { who: string; what: string; at: string; request?: string; asks?: Ask[]; about?: string; after?: string; /** w11569: its card is checked by the project's orchestrator before anyone sees it. */ review?: 'pending' };
   /**
    * A person's own orchestrator (w1868): its ask_person questions still open, each a card on its person's Waiting on input
    * tab with one-click answers (lothsahn: "make sure that all pending questions that you have show up on the intake portal so
@@ -405,6 +427,8 @@ export interface SessionInfo {
    * Kept by the portal, never by the daemon: no dropped link or restart resumes it until it is sent a message again.
    */
   stoppedOnPurpose?: boolean;
+  /** Workers (w11621): marked "do not resume" (do_not_resume). Nothing starts it while set; its messages are kept. */
+  noResume?: NoResume;
   /**
    * Workers (w1984): stop_agent move_to moved its requests off `machine` to `to` at `at`. Its waiting bench tickets left
    * in that machine's queue are marked away there (Agents.benchPriorities) for BENCH_MOVED_AWAY_MS, so they hold nobody
@@ -425,6 +449,11 @@ export interface SessionInfo {
    * at the "on" stage: run when that computer's daemon says hello again, and its result sent to the requests' new workers.
    */
   rescuePending?: { machine: string; requests: string[]; at: string; to: string; branch?: string; sandbox?: string; tries?: number };
+  /**
+   * w11344: the completed move rescue of this worker (from runPendingRescues or rescueForMove), with who already received
+   * it, so any worker that takes another of `requests` later gets the branch/bundle/attachment too.
+   */
+  rescueDelivered?: { machine: string; requests: string[]; at: string; text: string; foundWork: boolean; heirs: string[] };
   /**
    * Machine sessions (w613): its process ended because its daemon went away (a worker update, a restart, a crash) and
    * not on purpose, at this time. Its sandbox stays its (holdsSandbox, shared/agentState.ts) until it is messaged, stopped
@@ -457,6 +486,17 @@ export interface SessionInfo {
      * or far: its resume waits for a sandbox on its own computer for HOME_WAIT_MS before a room move (server/resumeMove.ts).
      */
     wait?: boolean;
+    /**
+     * w10659 (PlaceAgain.lightRetire): its light folder is retired above the computer's limit while its work is still open.
+     * "asked": its daemon was asked and may yet keep the folder, which is then its own again; "gone": it is never placed in
+     * that folder again. `deleted`: its daemon said so itself, so a folder of that id is another one. `held`: the clones that were in it, for its next message; `path`: where it was.
+     */
+    retired?: 'asked' | 'gone';
+    deleted?: true;
+    held?: string;
+    path?: string;
+    /** w11587: its daemon refused to start it in `sandbox`, which is another portal's or holds others' work (`path`: where it is): not placed in that light folder again, nor for a while in that game sandbox. */
+    refused?: true;
   };
   /**
    * Machine sandbox workers (w3507, server/priorityReclaim.ts): its sandbox was last taken for higher-priority queued work
@@ -479,9 +519,15 @@ export interface SessionInfo {
    * next message says so, then this goes.
    */
   savedWork?: { sha: string; files: number; pushed: boolean; branch: string; at: string; sideRef?: string };
+  /** w10896: the light folders `movedFrom` named before, the last ten: whose work may be in one. */
+  lightLeft?: { sandbox: string; path: string; at: string }[];
   /** Placed again in another sandbox than the one it stopped in (w640): its next message says where, then this goes. */
   /** `shared` (w1135): work that is not the game's, resumed on an agent seat beside another agent; its game tree is that agent's. */
-  movedFrom?: { sandbox: string; path: string; at: string; why: string; branch: string; shared?: true; light?: true };
+  movedFrom?: { sandbox: string; path: string; at: string; why: string; branch: string; shared?: true; light?: true; /** w10659: its light folder was retired; the clones it held, "" when none or not known. */ retired?: string; /** w11587: its daemon refused to start it in that folder. */ refused?: true };
+  /** w10895: when it last lost its light folder while it waited (placeAgain.ts lightRetire), so the next one is left to it for a while. */
+  lightRetiredAt?: string;
+  /** w11604: its `turns` when its light folder was made for a resume; while they are equal it has not worked in it yet (placeAgain.ts noNewLight). */
+  lightMadeAtTurn?: number;
   /**
    * Its Live view ended because its sandbox was released while it waited (w1582, server/placeAgain.ts liveLostNote): its
    * next message asks it to stage the view again with these settings, then this goes.
@@ -618,6 +664,11 @@ export interface AttachmentRef {
   /** What it is from its name alone (never opened): "Final Factory bug report (zip)", "Unity Player.log", ... */
   kind: string;
   mediaType: string;
+  /**
+   * w10944: the portal recorded it as a game player a worker's daemon packed from its computer's player cache
+   * (publish_attachment with player). Only such a file is installed into a player cache; its name alone never is enough.
+   */
+  publishedPlayer?: true;
 }
 
 /** An attachment as one agent got it: where its copy is for that agent, or why it is not there. */
@@ -727,6 +778,18 @@ export interface UnitySlotsReport {
   /** w1949: `session`, the worker that ran it (FF_SESSION_ID), and `position` in the queue (1 first), from a daemon since w1949. */
   waiting: { label: string; count: number; holder: string; since: string; why: string; session?: string; position?: number }[];
   granted: { label: string; count: number; holder: string; since: string }[];
+  /**
+   * w10901: memory claimed there and not held yet, GB (machine/memClaims.ts): by Unity that still grows and workers' builds,
+   * and by CI's steps; and CI jobs held at their first step for a timed run. The placement counts them (server/placement.ts).
+   * Absent: none, or a daemon before w10901.
+   */
+  claimedGB?: number;
+  ciClaimGB?: number;
+  ciParked?: number;
+  /** w11487: what its `jobs` CI jobs may still grow by, GB (machine/ciJobMemory.ts). Absent: none, or an older daemon. */
+  ciGrow?: { gb: number; jobs: number };
+  /** w11487: the Unity start at the head of the queue that only CI's memory keeps waiting, for the portal's log. */
+  ciHolds?: { label: string; since: string };
   at: string;
 }
 
@@ -756,6 +819,8 @@ export interface PlayerSeen {
 
 /** A machine's load, as its daemon last reported it (protocol 4+); not kept in state.json. */
 export interface MachineStats extends HostStats {
+  /** w10898: the memory marks for builds beside a CI job its daemon uses, "8/12" or "off"; absent: a daemon before the setting. */
+  ciMemory?: string;
   /** When the portal received it. */
   at: string;
   /** Its Unity editors against max_unity (w469); absent from a daemon before it. */
@@ -772,11 +837,21 @@ export interface MachineStats extends HostStats {
   playerCache?: PlayerCacheReport;
   /** Its ffu build slots (w5912, machine/ffuSlots.ts slotsReport); absent: an older daemon, or no slot made there yet. */
   ffuSlots?: FfuSlotsReport;
+  /** w10894: its agents and what keeps new work off it, as placement counts them (server/computerCapacity.ts). Added as it goes to the page. */
+  capacity?: ComputerCapacity;
   /**
    * w8913 S4: the other projects' agents there, as this page's person may see them (server/machineCensus.ts labelOthers):
    * a project's name only with a grant to it, the rest summed as "other projects". Added per person as it is sent.
    */
   others?: OtherProjectCount[];
+}
+
+/** w10894: a computer's agents against its agent limit, and in a few words why it takes no new worker or no new FFU worker now. */
+export interface ComputerCapacity {
+  agents: { used: number; limit: number; why?: string };
+  ffuWhy?: string;
+  /** Ffu build slots a new worker could take now: fewer than are free on low disk, or while started workers have yet to take theirs. */
+  ffuTake?: number;
 }
 
 /** w8913 S4: another project's agents on a machine, for one viewer: `project` and `cap` only with a grant to it. */
@@ -810,8 +885,14 @@ export interface FfuSlotView {
   stale: boolean;
   /** w8597: free only on the shorter limits while another worker asks and none is free: the daemon's sweep frees it even from a running holder. */
   contended?: boolean;
+  /** w10898: free as its holder waits on CI with all of it pushed and no build there: the daemon's sweep frees it even from a running holder. */
+  ciWait?: boolean;
   /** w8597: freed on the shorter limits and still unused: the daemon's sweep marks it checked, so a Low worker's take may reset it. */
   recheck?: boolean;
+  /** w10899: above the computer's count (shared/ffuSlotCount.ts): free to nobody, and removed once nobody holds it. */
+  over?: boolean;
+  /** w10337: released, but a worker not in line would be refused it: set aside for one in line, or no disk for a new build. For people to read; placement counts the line and the disk itself. */
+  waits?: 'line' | 'disk';
   /** Why it is or is not free, as `ffu-slot list` says it. Left out of the page state (server/ffuSlotsView.ts pageStats). */
   why?: string;
   /** Its target's size as the daemon's last clean-up pass measured it (bytes), and when (ISO); absent: not measured yet. */
@@ -822,21 +903,37 @@ export interface FfuSlotView {
 export interface FfuSlotsReport {
   /** When the daemon judged them (ISO). */
   at: string;
-  /** The slots a machine may make (FF_FFU_SLOTS_MAX). */
+  /** The slots a machine may have: its count (w10899, shared/ffuSlotCount.ts), as the portal reads it the lower of the count set and the daemon's. */
   max: number;
+  /** w10899: the daemon's own count, on the portal only, when it is not `max`. */
+  reportedMax?: number;
   slots: FfuSlotView[];
+  /** w10337: the GB the holders' builds taken in the last hour still have to write; absent: none, a daemon from before it, or takes that do not wait for the disk. */
+  pendingGB?: number;
+  /** w10337: the GB one build here was measured to add to a slot, only when that is more than a cold build's 14 (machine/ffuSlotAdmission.ts measuredBuildGB). */
+  buildGB?: number;
+  /** w11648: what a build in a warm target was measured to add here (measuredBuildGB), only with the pool's steadyFfu and enough measurements. */
+  warmGB?: number;
+  /** w10337: the sessions that gave their slot back in the last 30 minutes and took none since: they are not about to build. */
+  released?: string[];
   /**
    * w6803: work a sweep saved on a rescue branch that is not on origin yet (machine/ffuSlots.ts pushRescue): kept in the
    * shared clone, and tried again by a later sweep when `due` (RESCUE_RETRY_MS after the last try). `error` is why the last
-   * push failed.
+   * push failed. w11177: `refused`: GitHub refuses it for good, so it is due only until the daemon's sweep has logged that; so is a
+   * pushed one that left out a file GitHub cannot take.
    */
-  unpushedRescues?: { branch: string; holder: string; slot: string; at: string; due: boolean; error?: string }[];
+  unpushedRescues?: { branch: string; holder: string; slot: string; at: string; due: boolean; refused?: true; error?: string }[];
   /**
    * w7581: the workers in line for a slot there (machine/ffuSlots.ts FfuSlotState.waiters, those still in line), oldest first:
    * `since` is when each first asked, `seen` when it last did. The portal offers one that has waited long a move to a computer
    * with a free slot (shared/capacity.ts ffuMoveOffers).
    */
   waiters?: { session: string; since: string; seen: string; branch?: string; disk?: boolean }[];
+  /**
+   * w11593: the resumed workers a slot is set aside for and that have not taken it, whichever portal of the computer resumed
+   * them, in the order they get theirs. Absent from an older daemon.
+   */
+  setAside?: { session: string; at: string }[];
 }
 
 /**
@@ -962,8 +1059,8 @@ export interface ApprovedBenchMark {
  * w3740 (ben, after w3704 crashed his m3 twice in one request: "you really need to stop crashin git"): a machine went
  * offline mid-turn under this request's worker within CRASH_HOLD_WINDOW_MS of a game player or exclusive timing ticket of
  * that worker there, so the request launches no game player on that machine again until a person clears it in their own
- * turn with their verbatim words (clear_crash_hold). `cleared` ends it; a worker that ran on through the drop (a network
- * blip, w2474) ends it too, with `clearedBy` saying so.
+ * turn with their verbatim words (clear_crash_hold). `cleared` ends it. w11611: the drop alone only makes it `unproven`,
+ * which holds nothing and is told to nobody; the machine's next hello settles it by its boot time (crashHolds.ts restarted).
  */
 export interface CrashHold {
   machine: string;
@@ -973,6 +1070,13 @@ export interface CrashHold {
   worker: string;
   /** What it ran there last: the ticket's "what" and when the portal last saw it. */
   why: string;
+  /** w11611: only the link dropped so far; whether the computer went down is not known yet. */
+  unproven?: true;
+  /** w11611: when the portal last heard the machine before the drop (default: `at`), and the boot time its hello had said. */
+  heardAt?: string;
+  bootBefore?: string;
+  /** w11611: the later boot time that proved the computer went down. */
+  booted?: string;
   cleared?: string;
   clearedBy?: string;
   /** The person's own words that cleared it. */
@@ -1249,6 +1353,9 @@ export interface MachinePause {
   at?: string;
 }
 
+/** w11510: whether a person's hold of a machine stops its CI runners too ('everything') or its agents only. */
+export type HoldScope = 'everything' | 'agents';
+
 /** A person's drain of a machine (w5878, Machine.drain): who asked, in their own words, and who set it. */
 export interface MachineDrain {
   /** The person's own words, quoted: "Hold new work on LothDesktop and let the running workers finish". */
@@ -1270,6 +1377,11 @@ export interface MachineDrain {
    * Absent on a drain set before w5895: 'all'.
    */
   resumes?: 'running' | 'all';
+  /**
+   * w11510: what the drain holds. 'everything' (the default, and a drain with none): agents, and the machine's CI runners
+   * stop as each finishes its job (w5916). 'agents': agents only; its runners go on at the ci_runners counts.
+   */
+  scope?: HoldScope;
   /** w5895: the worker sessions mid-turn there when the drain was set. */
   running?: string[];
 }
@@ -1301,6 +1413,8 @@ export type AgentIntegrity = 'untrusted' | 'low' | 'medium' | 'high' | 'system';
 import type { RunnerHoldReport } from './runnerHold.ts';
 
 export interface Machine {
+  /** w11545: in a project's own portal, where the computer stands with it (shared/projectLink.ts), as the main portal last said. */
+  projectLink?: ProjectLink;
   /** Short name, e.g. "m5"; also the MCP/label id. Lower-case (MACHINE_ID). */
   id: string;
   /** The id as it was typed when it has capitals, e.g. "LothDesktop" for lothdesktop: shown in its place. */
@@ -1312,6 +1426,11 @@ export interface Machine {
    * portal reaches it by, and its sshd's host keys, pinned in the portal's known_hosts2.
    */
   ssh?: { user: string; host: string; hostKeys: string[]; at: string };
+  /**
+   * w10946: a registration from this computer whose host keys are not the pinned ones, waiting for an owner on its page.
+   * `ssh` and its pins stay in force meanwhile. `id` names this exact change; fingerprints as `ssh-keygen -lf` prints them.
+   */
+  sshPending?: { id: string; user: string; host: string; hostKeys: string[]; at: string; from: string; fingerprints: string[]; pinned: string[] };
   /**
    * Its worker install has no portal ssh (w4674): it joined with -NoSsh (the worker join, w1596), so no sshd answers on
    * port 22 there by design. Its daemon's hello says so (root.json); the portal and the ops worker then plan no ssh to it
@@ -1411,7 +1530,12 @@ export interface Machine {
    * limits, protectedPaths, librarySeed, the workers' Claude account). At most one machine is local.
    */
   local?: boolean;
-  /** Live agents that may run at once across all its sandboxes (unset: only max_agents_per_sandbox limits them). */
+  /**
+   * w10894: its agent limit, the agents that may be mid-turn on it at once. Every agent takes one slot: in a game sandbox,
+   * in a light agent folder or standing. Unset only on a record without sandboxes (server/machines.ts agentCap).
+   */
+  agentLimit?: number;
+  /** Retired by agentLimit (w10894), read by nothing here: kept for a portal rolled back to a version before it. */
   maxSandboxAgents?: number;
   /** Folders its agents must never touch and its clean-up never deletes, besides its main clone and daemon folder (e.g. a live game). */
   protectedPaths?: string[];
@@ -1421,8 +1545,12 @@ export interface Machine {
   librarySeedCopy?: 'robocopy' | 'clone';
   /** Room a Library copy needs, in GB, on top of disk_warn_gb (default 30). */
   librarySeedGB?: number;
-  /** Its sandbox editors run at below-normal priority, so a game the user plays there wins every contest for the CPU. */
+  /** Its sandbox editors run at below-normal priority. Off is the standard on every machine (w10397). */
   unityBelowNormal?: boolean;
+  /** w11648: this computer keeps one FFU build and its agent going (docs/ffu-sandboxes.md, "A computer that always builds"). Absent: off. */
+  steadyFfu?: boolean;
+  /** w10397: unityBelowNormal is a choice made since off became the standard, so the portal's one-time change to off is done here. */
+  unityPriorityChosen?: true;
   /**
    * w7026: a cap on the frame rate of every game player its daemon starts for a timed run's legs (30 to 1000; unset: none).
    * LothLaptop hard-powered off 2 to 4 minutes into uncapped legs. The daemon appends `-ffFeelFps <cap>` after a variant's own arguments.
@@ -1452,21 +1580,28 @@ export interface Machine {
   noTimedRuns?: string;
   /**
    * Why it runs no game players (w4621, add_machine no_players; server/machines.ts noPlayersOf): placement sends no timed leg
-   * and no pair-run leg there (both run built players or FFU clients); its Unity editor, play mode included, still takes work.
+   * and no pair-run leg there (both run built players or FFU clients), and the guard refuses a worker's own start of one (w11617,
+   * server/workBarsGuard.ts); its Unity editor, play mode included, still takes work.
    * Unset: the default (NO_PLAYERS: m3, Ben's w3740 hold); "" clears it.
    */
   noPlayers?: string;
   /**
-   * w8509: its work settings (noBuildWork, noLoadTests, noGpuWork) as machine_settings set them, with who, why and when. A
+   * w8509: its work settings (noBuildWork, noLoadTests, noGpuWork; w11267: noNewHeavyWork) as machine_settings set them, with who, why and when. A
    * setting with no entry takes its default (shared/workSettings.ts WORK_SETTING_DEFAULTS: LothLaptop no load tests and no
    * GPU work, BEAST no load tests); an entry with on: false turns a default off.
    */
   workSettings?: import('./workSettings.ts').WorkSettingsRecord;
+  /** w10899: how many ffu build slots it may have, as machine_settings ffuBuildSlots set it, with who, why and when. No entry: the default, 4. */
+  ffuSlotCount?: import('./ffuSlotCount.ts').FfuSlotCountEntry;
+  /** w10898: its memory marks for builds beside a CI job, as machine_settings ciMemoryGB set them. No entry: its default. */
+  ciMemory?: import('./ciMemorySetting.ts').CiMemoryEntry;
   /**
    * w9551: how many CI runners of each kind it runs, as ci_runners set them, with who, why and when. A kind with no entry
    * takes its default (shared/ciRunnerCounts.ts CI_RUNNER_COUNT_DEFAULTS), else all its runners.
    */
   ciRunnerCounts?: import('./ciRunnerCounts.ts').CiRunnerCountsRecord;
+  /** w10894: who last set each of its limits with machine_settings, and why; the value in force is its own field (agentLimit). */
+  limitSettings?: { agentLimit?: { count: number; why: string; by: string; at: string } };
   /** w9551: its CI runners and their live state, as its daemon last said (machine/ciRunnerScale.ts). */
   ciRunners?: import('./ciRunnerCounts.ts').CiRunnersReport;
   /**
@@ -1488,11 +1623,11 @@ export interface Machine {
   /** Portal URL the daemon connects to. */
   portalUrl: string;
   sessionIds: string[];
+  /** w11545: the newest sessions the portal removed here, told to its daemon at each welcome: a `remove` reaches only a computer that is online. Not sent to the page. */
+  removedSessions?: string[];
   /** Reported by the daemon. */
   /** baseline (w6603, shared/machineBaseline.ts): its tools' versions and feature keys, for the per-OS drift check. */
   info?: { hostname: string; os: string; node: string; claude?: string; daemon: string; platform?: MachinePlatform; baseline?: MachineBaseline; machineConfig?: MachineConfigReport; terminalWindows?: number };
-  /** Its own gh login as its daemon last read it (w1463, shared/ghLogin.ts): the account and scope names, never the token. */
-  gh?: GhLogin;
   /** Its Steam client as its daemon last read it (w2459, shared/steam.ts): installed, running, the signed-in account id and name. */
   steam?: SteamClient;
   /** Whether it reboots itself when its daemon stays stuck, and when it last did or (warn only) would have (w6792, shared/selfReboot.ts). */
@@ -1528,12 +1663,21 @@ export interface MachineSandbox {
   createdAt: string;
   unity: MachineSandboxUnity;
   sessionIds: string[];
+  /**
+   * w11545: a light folder this portal made, so every worker it ever had is in this portal's books. Set and kept by the portal; without
+   * it, a folder with no worker of this portal in it may be another portal's, and is not deleted (server/placeAgain.ts lightStranger).
+   */
+  madeHere?: boolean;
+  /** w11587: a light folder of another portal on this computer (its own daemon made it): no worker of this portal starts there, and it is neither counted nor cleaned up here. Sent by the daemon. */
+  otherPortal?: true;
   git?: GitStatus;
   /**
    * Old agent hosts whose process trees still run here while the daemon stops them (w799): the sandbox is not free
    * until they are gone. Sent by daemons from w799 on; an older portal ignores it.
    */
   lingering?: { sessionId: string; pid: number; since: string }[];
+  /** w11563: why the sandbox is not free: it may hold unsaved work of a worker its portal does not know (machine/sandboxWorkers.ts). An older portal ignores it. */
+  kept?: string;
   /**
    * Its editor was closed because its Live view sat idle (w1746, docs/live-view.md "Idle editors close"): when, after how
    * many idle minutes, and the scenes saved first. It starts again at the next message to a worker there. Cleared when the
@@ -1572,6 +1716,15 @@ export interface MachineSandboxUnity {
  */
 export const DISK_WARN_GB_DEFAULT = 15;
 export const DISK_CRITICAL_GB_DEFAULT = 10;
+
+/**
+ * w10337: a daemon.json's pool with the standard disk lines in place of its own, for the time between a daemon's start and the
+ * portal's welcome. Its own are whatever an installer once wrote (m3: 50 GB, long after the portal's went to 15), and no tool
+ * changes them; a computer that must differ has its lines on its record in the portal (add_machine disk_warn_gb), which the welcome
+ * brings.
+ */
+export const withStandardDiskLines = <T extends { diskWarnGB: number; diskCriticalGB: number } | null | undefined>(pool: T): T =>
+  pool ? { ...pool, diskWarnGB: DISK_WARN_GB_DEFAULT, diskCriticalGB: DISK_CRITICAL_GB_DEFAULT } : pool;
 /**
  * w3328: a disk clean-up request's worker (WorkItem.diskCleanup) starts past a machine's low-disk gate, the warn and the critical
  * level both, down to this many GB free on every low volume; below it even that worker waits. A fresh worker with one clone
@@ -1590,7 +1743,7 @@ export interface SandboxPoolSettings {
   maxUnity: number;
   diskWarnGB: number;
   diskCriticalGB: number;
-  /** Protocol 6 (docs/beast-machine.md): live agents across all sandboxes; unset: no total. */
+  /** Protocol 6 (docs/beast-machine.md): the computer's agent limit (Machine.agentLimit), for a daemon from before w10894. */
   maxAgents?: number;
   /** Protocol 6: the Library new sandboxes are seeded from first. */
   librarySeed?: string;
@@ -1598,6 +1751,8 @@ export interface SandboxPoolSettings {
   librarySeedGB?: number;
   /** Protocol 6: start sandbox editors at below-normal priority. */
   belowNormal?: boolean;
+  /** w11648: keep one FFU build and its agent going here (Machine.steadyFfu); an older daemon ignores it. */
+  steadyFfu?: boolean;
   /** w7026: cap on a timed leg's player frame rate (Machine.playerMaxFps); an older daemon ignores it. */
   playerMaxFps?: number;
   /** w7026: launch flags no timed leg's player on this computer starts with (Machine.playerRefusedArgs); an older daemon ignores it. */
@@ -1713,6 +1868,8 @@ export interface ProviderIntakeEvent {
   reportId: string;
   kind: 'crash' | 'desync' | 'hang';
   receivedAt: string;
+  /** Whose report it is (w10217); absent is Final Factory. */
+  game?: ReportGame | 'unknown';
   gameVersion: string;
   platform: string;
   bytes: number;
@@ -1812,6 +1969,15 @@ export interface Provider {
   enabled: boolean;
   /** Whether a connector token is configured (its hash; the token itself is never kept). */
   tokenSet: boolean;
+  /** Why no token can be checked: none set, or its hash file is missing, unreadable or damaged (never what it holds). */
+  tokenProblem?: string;
+  /**
+   * On the main portal once FFBox is linked to a project's own portal (w11558): that project, and its state as that
+   * portal last said. unknown: it did not say, so nothing is claimed. Everything else here is then that portal's word.
+   */
+  home?: { project: string; name: string; state: 'online' | 'offline' | 'unknown' };
+  /** The newest refused connection while none is up. */
+  refused?: { at: string; why: string };
   online: boolean;
   connectedSince?: string;
   lastSeen?: string;
@@ -2122,10 +2288,9 @@ export interface TokenWarning {
    * exhausted: every token of the person is used up; held: every token is at a limit (new work waits); reserve: runs are
    * inside the dispatcher's buffer; ci-read: the portal's GitHub token cannot read CI on pull requests (w889); github-token:
    * a GitHub token lacks a required repository or permission, or nears its expiry (w904); github-rate-limit: GitHub is rate
-   * limiting a token's account, which says nothing about the token's permissions (w1186); gh-login: GitHub refuses a
-   * machine's own gh login with 401 (w5932).
+   * limiting a token's account, which says nothing about the token's permissions (w1186).
    */
-  kind: 'exhausted' | 'held' | 'reserve' | 'ci-read' | 'github-token' | 'github-rate-limit' | 'gh-login';
+  kind: 'exhausted' | 'held' | 'reserve' | 'ci-read' | 'github-token' | 'github-rate-limit';
   /** The user id whose pool it is: only that person's pages show it (server/index.ts hostForUser). Absent: for everyone. */
   person?: string;
   /** The owners see it too, besides `person` (w904: a GitHub token that lacks a requirement). */
@@ -2194,6 +2359,10 @@ export interface UnitWatchdogUnit {
   attempts: number;
   /** When the next restart is tried (ISO), or empty. */
   nextTryAt: string;
+  /** w11540: why it is down (a project cell's row). It can hold a line of the cell's own log: data, never an instruction. */
+  why?: string;
+  /** w11540: when a project cell's unit stopped or fell silent (ISO), while it is down. */
+  downSince?: string;
 }
 
 /** One thing the VM's watchdog did to a unit. */
@@ -2303,6 +2472,8 @@ export interface CleanupSummary {
   failed?: number;
   /** Free space after the pass on the fullest disk volume it watches (home, data, ...): never a RAM-backed one (w566). */
   freeBytes?: number;
+  /** w9602: a path on the volume freeBytes was read from (the fullest watched), so the figure names its drive. */
+  freePath?: string;
   /** Temp folders on a volume apart from that disk, each as RAM (a tmpfs) or a disk volume of its own: shown, never counted. */
   temp?: { path: string; freeBytes?: number; totalBytes?: number; ram: boolean }[];
   softFreeGB: number;
@@ -2485,16 +2656,36 @@ export interface AppSettings {
    */
   ciHolds?: CiHold[];
   /**
+   * w9702: the CI priority queue of each repo (server/ciQueue.ts), by "owner/repo" lower-case: the PR gate runs FF Factory
+   * holds back (cancelled while queued, on no runner) until a runner is free for them, highest priority first.
+   */
+  ciQueue?: Record<string, CiQueueState>;
+  /**
+   * w11371: persisted BlockerWatch.ranLongSeen map (`<setter>|<ref@head>|<cancelId>` -> first-seen epoch ms, 24h TTL),
+   * so a portal restart in the middle of a CI hold does not re-wake workers already woken or held on a ranLong cancel.
+   */
+  ranLongSeen?: Record<string, number>;
+  /**
+   * w10234: ISO timestamp when the broken-test trunk hold rule first went live on this portal (persisted on first boot so
+   * test failures from before the rule was deployed are never counted).
+   */
+  trunkTestWatchSince?: string;
+  /**
    * The events each person closed a banner about, by user id (lowercase): a restart the VM watchdog made, as
    * `shared/dismissals.ts` unitEventKey. The banner stays hidden for those events and returns for a new one (w751).
    */
   dismissedEvents?: Record<string, string[]>;
   /**
-   * Whose Claude pool each person's work runs on, by user id (w1717, docs/vault.md section 4, "Whose pool"): another
-   * person's user id; a person with no key runs on their own ("self"). Each operator sets their own, in Settings or with
-   * set_pool. Only the Claude token follows it: the GitHub token stays the person's own.
+   * Whose accounts each person's work runs on, by user id (w1717, docs/vault.md section 4): a value of
+   * shared/poolChoices.ts ("own-first", "vault:<name>" or another person's user id); no key is the portal pool, and so is
+   * an old "self". Each operator sets their own, in Settings or with set_pool. The GitHub token stays the person's own.
    */
   pool?: Record<string, string>;
+  /**
+   * The last change of each setting that a page and an orchestrator's tool both change (w11462, server/prefSource.ts), by
+   * "<kind>:<user id>" ("dispatcher" for its list). None for one last changed before the field.
+   */
+  prefChanges?: Record<string, PrefChange>;
   /**
    * Each person's default Claude model, by user id (w8628, server/modelPrefs.ts): "fable", "opus" or "sonnet" forces that
    * model on their orchestrator and the workers and ops jobs started for them; no key is "auto" (today's
@@ -2512,6 +2703,26 @@ export interface AppSettings {
   modelLists?: Record<string, { chat?: ModelTiers; worker?: ModelTiers; small?: ModelTiers }>;
   /** w9100: the dispatcher's model list, for the whole portal (owners set it); absent: Auto. */
   dispatcherModels?: ModelTiers;
+  /**
+   * On a project cell: the preferences the hub last sent (PUT /internal/user-prefs), so the next push can tell a change
+   * made on the hub from one made here (server/accountBroker.ts mergeHubPrefs). Kept with the settings it was merged
+   * into, so a crash never saves one without the other.
+   */
+  hubPrefs?: { pool: Record<string, string>; modelLists: NonNullable<AppSettings['modelLists']>; dispatcherModels: ModelTiers | null };
+}
+
+export type PrefKind = 'pool' | 'heartbeat' | 'chat' | 'worker' | 'small' | 'dispatcher';
+
+/** Who last changed a setting (AppSettings.prefChanges). */
+export interface PrefChange {
+  at: string;
+  /** The person, or the person whose orchestrator did it. */
+  by: string;
+  name: string;
+  /** "page", the tool ("set_pool", "portal_action", …), or "hub" (a project cell given the hub's value). */
+  via: string;
+  /** What it was before, in words. */
+  was: string;
 }
 
 /** w9100: a model list's two tiers (shared/modelPriority.ts ModelTiers). */
@@ -2553,6 +2764,9 @@ export interface PoolPerson {
  * (docs/orchestrators.md, "Ledger cleanup") moved it out of the active list because nothing is working on it; only its
  * person closes or reopens it.
  */
+/** w11545: `lingering`'s sessionId for no process at all (pid 0): another project's daemon on the computer has the folder, or is about to. */
+export const ANOTHER_PROJECT = 'another-project';
+
 export type WorkStatus = 'new' | 'question' | 'queued' | 'blocked' | 'active' | 'stalled' | 'merged' | 'done' | 'rejected' | 'cancelled';
 export const WORK_OPEN: readonly WorkStatus[] = ['new', 'question', 'queued', 'blocked', 'active'];
 
@@ -2675,6 +2889,8 @@ export interface WorkPair {
   legsSaid?: true;
   /** A leg takes timing measurements (exclusive bench tickets): never on a computer that takes no timed runs (m5, w1861). */
   timed?: boolean;
+  /** w11350: this pair run closed without running the check (preflight refusal, platform blocker, etc.), so it does not count as a result. */
+  didNotRun?: boolean;
   /** When its legs started together, and where: leg 1 (the host) first. */
   started?: { at: string; legs: { session: string; sandbox: string }[] };
   /**
@@ -2755,7 +2971,9 @@ export interface WorkItem {
   relatedIds?: string[];
   /** Its people's update_work notes, oldest first (w496: every worker started for it gets them with the brief). */
   /** `for`: w4238, an owner's answer given for the other owners it waited on (w3606); it settles their wait as their own would. */
-  notes?: { at: string; by: string; text: string; for?: string[] }[];
+  /** `own: false`: w11569, added outside that person's own turn (their orchestrator's words): it answers no open question. */
+  /** `verbatim`: w11569, the parts of the note that are that person's very words, found in their messages when it was written. */
+  notes?: { at: string; by: string; text: string; for?: string[]; own?: boolean; verbatim?: string[] }[];
   /** What overlaps are matched on: "spec:098", "pr:412", "branch:098-belts", "session:ab12cd34". */
   keys: string[];
   /**
@@ -2820,8 +3038,10 @@ export interface WorkItem {
    * the full text of that worker's DONE reports on it, newest last (the last 4000 characters), which a refused DONE is
    * checked against again when its PRs change (w515; absent on DONEs recorded before). `leg`: a `LEG DONE: <id>` (w2972), one
    * leg of a fan-out finished: that worker is no longer on it, but nothing closes the request on it (requestDonesOf).
+   * `refused`: it was not accepted, and the request may close later on somebody else's word (w11194, server/saidDone.ts).
+   * `doubt`: the worker's own words make it no last word on its temp folder (doubtDones there); only a new DONE clears it.
    */
-  done?: Record<string, { at: string; report: string; text?: string; told?: string; leg?: true }>;
+  done?: Record<string, { at: string; report: string; text?: string; /** w10896: the newest report alone, on a request a light folder's delete reads it from. */ last?: string; told?: string; leg?: true; refused?: true; doubt?: true }>;
   /**
    * A hand-off request's last worker report in full (w3105): a timed leg, a pair run's leg, one another request is Blocked on
    * the report of, or one whose report has a `For wNNN:` line. A session's `lastResult` keeps only 1200 characters
@@ -2882,6 +3102,18 @@ export interface WorkItem {
    */
   mainCloneAccess?: { machine: string; by: string; at: string };
   /**
+   * w11163: an owner's own yes that lets this request (`request`, its id) past `machine`'s noLoadTests setting when it is
+   * placed, until it closes (docs/machines.md "An owner's yes for one load test"). `words`: what the owner wrote, at
+   * `saidAt`, checked against their own messages; `at`: when it was recorded. Set only by an owner's orchestrator
+   * (update_work load_test_yes). Placement only: a worker's command guard never reads it.
+   */
+  loadTestYes?: { request: string; machine: string; by: string; userId: string; at: string; saidAt: string; words: string };
+  /** When its last load-test yes ended (the request closed, or it was taken back): words from before it count no more. */
+  loadTestYesEndedAt?: string;
+  /** w11267: the same yes for its heavy work on a computer whose noNewHeavyWork is on (update_work heavy_work_yes). */
+  heavyWorkYes?: { request: string; machine: string; by: string; userId: string; at: string; saidAt: string; words: string };
+  heavyWorkYesEndedAt?: string;
+  /**
    * w3328: its work is freeing disk space on `machine` (a clean-up request): its workers there start past the machine's low-disk
    * gate, down to DISK_CLEANUP_FLOOR_GB free (machine/daemon.ts startRefusal, docs/self-recovery.md "A clean-up request starts
    * on a low disk"). Set by its person's orchestrator (request_work or update_work disk_cleanup), never read from its title.
@@ -2901,6 +3133,12 @@ export interface WorkItem {
    * full with its context, so the page shows it whole and the message goes once per question (server/needsYou.ts).
    */
   needsYou?: WorkNeedsYou;
+  /** w11569: open questions of other workers of this request that the one card slot above has no room for, oldest first. */
+  needsYouMore?: WorkNeedsYou[];
+  /** w11569: the orchestrator's review of this request's newest card (server/cardReview.ts), held or done. */
+  cardReview?: WorkCardReview;
+  /** w11569: the finished reviews, newest last (at most CARD_REVIEWS_KEPT): the round limit, the "answered for you" list and the counts. */
+  cardReviews?: WorkCardReview[];
   /**
    * w2870: the step only an orchestrator can take that a worker of it ended its turn waiting for (its still-open line: "the
    * orchestrator runs the live ffbox_activity demo …"), sent once to its requester's orchestrator as `[orchestrator step]`.
@@ -2913,7 +3151,7 @@ export interface WorkItem {
    * turn, else recorded here unset and handed to the dispatcher, whose hold_machine for this work_id it lets through. `set`
    * once it took effect. system_status and list_machines name an unset one and who still has to set it.
    */
-  holdAsk?: { machine: string; action: 'hold' | 'lift'; words: string; who: string; at: string; except?: string[]; hours?: number; resumes?: 'running' | 'all'; set?: { at: string; by: string } };
+  holdAsk?: { machine: string; action: 'hold' | 'lift'; words: string; who: string; at: string; except?: string[]; hours?: number; resumes?: 'running' | 'all'; scope?: HoldScope; set?: { at: string; by: string } };
   /**
    * w2956: a worker's still-open line handing the dispatcher legs to start ("the dispatcher starts the ten rows above"),
    * sent to the dispatcher once as a `[work update]` (Orchestrators.dispatcherLegs); a re-report of the same line sends nothing.
@@ -3018,13 +3256,17 @@ export interface WorkItem {
    * pull request with no merge_on_green re-arms the merge with this report (Orchestrators.mergeOnGreenAsk). Ffu #588, #593 (three
    * times) and #606 lost their reports so on 2026-11-09. `head`: the commit GitHub refused.
    */
-  keptMergeReport?: { ref: string; head: string; report: string; session: string; at: string };
+  keptMergeReport?: { ref: string; head: string; report: string; session: string; at: string; rechecks?: number };
   /**
    * w1094: the workers its gates' clearing resumed, until each is seen to take the message (it shows in its transcript).
    * The blocker watch's sweep resumes again, loudly, one that has nothing pending for it 5 minutes later (no check-in
    * waiting to fire, no message waiting for a sandbox), and tells the dispatcher after a few tries.
    */
   gateResumes?: GateResume[];
+  /** w10898: the workers resumed for an ffu build slot: it stays set aside for each for SLOT_GRANT_MS (server/ffuSlotWait.ts). `since`: when its wait began. */
+  slotGrants?: SlotGrant[];
+  /** w11593: the resumes its workers took (one per worker, its last): the same one is not delivered again. */
+  resumesTaken?: { session: string; mark: string; seq: number }[];
   /**
    * w5328: the computers a gate resume must run on, set when a worker's blocked_on deploys:[<machine>] cleared and none of the
    * named machines is the worker's own (w5319 waited on m5's update from lothdesktop, and its check after it is m5's). The
@@ -3105,14 +3347,21 @@ export interface WorkItem {
    * on this one's report meanwhile), where it came from and the small computers it waits on. Queued for those; after
    * TIMED_LEG_WAIT_MS (server/timedAsk.ts) its needs widen to every computer that takes timed runs, and `widened` says when.
    * `ask` (w2900): the asked brief, folded (timedAskKey), so only the same worker's repeat of it folds into this leg.
+   * `stuckNotedAt` (w10795): when its log last said which condition a pinned leg still waits on.
    */
-  timedLeg?: { for: string; forSession: string; from: string; small: string[]; widened?: string; platform?: string; ask?: string };
+  timedLeg?: { for: string; forSession: string; from: string; small: string[]; widened?: string; platform?: string; ask?: string; stuckNotedAt?: string };
   /**
    * w2521: the computers this work must run on, for a hardware reason (a display, a GPU, an OS), and why: set by timed_place's
    * `machine` on the leg it files. It goes there or waits for them, never elsewhere (server/machinePin.ts; a request's
    * constraints' words, "must run on X", pin it the same way without this field).
    */
   machinePin?: { ids: string[]; why: string };
+  /** w10896: FF Factory filed it to save or drop the unsaved work in this light folder, in this state (server/folderSaves.ts). */
+  folderSave?: FolderSaveRef;
+  /** w10896: light folders with unsaved work of this request, still open then, that its worker was told of. */
+  foldersTold?: FolderSaveRef[];
+  /** w10896: light folders ("<machine>/<folder>@<made>") a person was asked about, each once. */
+  foldersAsked?: string[];
   /**
    * w2544: its last move off a computer that was offline or paused past the grace (Agents.moveAwayWork): the line its log and
    * list_work's live state show ("moved from lothlaptop (offline 6 min) to lothdesktop/slot2").
@@ -3145,11 +3394,17 @@ export interface WorkItem {
    */
   windowMark?: { window: boolean; at: string; by: string; note: string };
   /**
+   * w10337: whether its work builds an FFU checkout, said outright (decide_work ffu_build true or false): isFfuCargoWork then
+   * reads no words for it. false: it takes no ffu build slot and only the ordinary disk warning line holds for it, not the
+   * 30 GB a cold cargo build needs.
+   */
+  ffuBuildMark?: { build: boolean; at: string; by: string; note: string };
+  /**
    * Its last hand-back (w1532, server/machinePause.ts): its worker's machine was paused, so it was taken off that worker and
    * Queued for another computer, whose worker picks it up from `branch` with `note` (the worker's own line, or where it
    * stopped) and the `message` that would have resumed it, in its handover.
    */
-  handedBack?: { at: string; from: string; session: string; branch?: string; why: string; note: string; how: string; saved?: string; message?: string; to?: string };
+  handedBack?: { at: string; from: string; session: string; branch?: string; why: string; note: string; how: string; saved?: string; message?: string; to?: string; siblingIds?: string[]; rescuedTo?: { worker: string; request: string; at: string; text: string } };
   /**
    * The workers it was taken off (Orchestrators.moveOff: a move, a hand-back, a new session), session id to when (w1983): for
    * such a worker its work here is over (Agents.workOver), so a check-in it set before the move no longer pins its sandbox.
@@ -3235,6 +3490,16 @@ export interface WorkDelegation {
   approvedBy?: Requester;
 }
 
+/** One request a worker handed up, as it wrote it (hand_up_requests). */
+export interface HandUpItem {
+  title: string;
+  brief: string;
+  /** w10341: the repository it is in ("Final-Factory/ffu"); without one it is filed in its parent request's. */
+  repo?: string;
+  /** w10341: ids of the files it takes along (publish_attachment, or the parent request's own). */
+  attachments?: string[];
+}
+
 /** w2969: the follow-up requests a worker handed up to be filed (WorkItem.handedUp). */
 export interface WorkHandedUp {
   worker: string;
@@ -3242,7 +3507,7 @@ export interface WorkHandedUp {
   /** How many requests it hands up: the tool's items, or the number its report names ("the five build requests"), else 1. */
   count: number;
   /** The requests as the worker wrote them (hand_up_requests); empty when only its report said so. */
-  items: { title: string; brief: string }[];
+  items: HandUpItem[];
   /** The report's line that said it could not file them, when that is how it came. */
   line?: string;
   /** The people whose orchestrators were sent it. */
@@ -3283,6 +3548,60 @@ export interface WorkHandedUp {
   droppedItems?: { n: number; at: string; by: string; why: string }[];
 }
 
+/** What became of a card's review (w11569, server/cardReview.ts). */
+export type CardReviewState =
+  /** Waiting for the reviewer. */
+  | 'held'
+  /** Shown to its person as it was, or with corrected wording. */
+  | 'passed'
+  | 'corrected'
+  /** Sent back to who asked, with what is wrong. */
+  | 'returned'
+  /** Answered by the orchestrator, under its person's standing delegation. */
+  | 'answered'
+  /** Closed with a reason: it no longer needs anyone. */
+  | 'moot'
+  /** Shown to its person as "not reviewed": no review came in time, or none could. */
+  | 'timed-out'
+  /** It ended before the review did (a newer card, an answer elsewhere, the request closed). */
+  | 'overtaken'
+  /** An answer or a close its person took back: the question is open again. */
+  | 'undone';
+
+/** One card's review by its project's orchestrator (w11569). Kept on the request, so a restart keeps it. */
+export interface WorkCardReview {
+  /** The card: a needsYou key, `flag:<at>` or `approval:<at>`. */
+  key: string;
+  kind: 'needsYou' | 'flag' | 'approval';
+  /** "log": the card was shown as before, and the outcome is only recorded. */
+  mode: 'on' | 'log';
+  state: CardReviewState;
+  /** When the card was raised, when its review was sent, when it goes on unreviewed, and when it ended (ISO). */
+  at: string;
+  sentAt?: string;
+  due: string;
+  doneAt?: string;
+  urgent?: boolean;
+  /** The person whose orchestrator reviews it. */
+  reviewer: Requester;
+  /** The people the card asks. */
+  to: Requester[];
+  /** The worker that asked. */
+  worker?: string;
+  question: string;
+  /** A flag's or an approval's message, delivered when the review passes it. */
+  message?: string;
+  /** The reviewer's one-line reason, or why it went on without a review. */
+  reason?: string;
+  answer?: string;
+  /** What an answer rests on: the person's own earlier words, checked facts, or a safe and undoable step already asked for. */
+  basis?: 'their_words' | 'facts' | 'safe_undoable';
+  /** With their_words: the person's words it rests on. */
+  quote?: string;
+  /** The card as it was, for undo. */
+  card?: WorkNeedsYou;
+}
+
 /** One pull request linked to a request: where it is, and what it did. */
 /** A wait on a person that reached their orchestrators as `[needs you]` (w1378, server/needsYou.ts). */
 export interface WorkNeedsYou {
@@ -3291,6 +3610,18 @@ export interface WorkNeedsYou {
   kind: 'question' | 'declared' | 'report';
   /** The question in full: the dispatcher's words, or the worker's "what" and its report's line. */
   question: string;
+  /** w11569: the question as it was asked, once its project's orchestrator reworded it: its person and who asked see both. */
+  asWritten?: string;
+  /** w11569: what its project's orchestrator adds under a question only a person decides, whose own words it may not change. */
+  added?: string;
+  /** w11569: its person had this same question before it was asked again: it is not reviewed a second time. */
+  shown?: boolean;
+  /** w11569: its person's orchestrator has this question open to them already (that chat's ask_person card): one card, that one, while it is open. */
+  foldedInto?: { sessionId: string; seq: number };
+  /** w11569: when its person first had this very question, however often it was asked again since: their words after it count. */
+  since?: string;
+  /** w11569: when its worker was asked, once, whether it still needs the answer (its report no longer waited on it). */
+  stillAsked?: string;
   /** Who it waits on, as the page and the message name them. */
   who: string[];
   /** The people whose orchestrators were sent it (user ids). */
@@ -3322,12 +3653,21 @@ export interface WorkNeedsYou {
   after?: string;
   /** Sent in the one-off digest of waits already open when w1378 shipped, or after a restart. */
   digest?: boolean;
+  /** w11569: its project's orchestrator is reviewing it: no person is shown it yet (also on the requests that share it). */
+  held?: boolean;
+  /** w11569: why its person sees it without a review. */
+  notReviewed?: string;
+  /**
+   * w11569 (lothsahn: "If the card truly needs human input, leave it open even if an operator is slow to answer"): it stays
+   * open until it is answered, withdrawn with a reason, replaced by the same worker's newer card, or its request closes.
+   */
+  standing?: boolean;
   /**
    * A person answered it with a note in their own turn: who and when, and on which request when not this one (w1812).
    * `outcome` (w2433): the request's Latest line when it was answered; while it is still that line, the Latest shows the
    * answer instead (shared/latestLine.ts), since the line is the question.
    */
-  answered?: { by: string; at: string; on?: string; outcome?: string; for?: string[] };
+  answered?: { by: string; at: string; on?: string; outcome?: string; for?: string[]; /** w11569: its project's orchestrator answered, returned or closed it (WorkItem.cardReviews says which and why), not a person. */ orchestrator?: boolean };
   /**
    * Of several questions, the ones a person's note answered so far, by index into `asks` (w1868, w1821: the frame look was
    * answered and the Station strip question still waited). The record is answered, and its worker resumes, once all are.
@@ -3361,6 +3701,8 @@ export interface OpenAsk {
   request?: string;
   /** What happens once it is answered, as the orchestrator put it. */
   after?: string;
+  /** How many times the person typed a question back instead of clicking an option (w9238). */
+  askedBack?: number;
 }
 
 /** An ask_person question recently answered or closed (w9232, SessionInfo.recentAsks). */
@@ -3373,6 +3715,10 @@ export interface RecentAsk {
   outcome: 'answered' | 'closed';
   /** The person's chosen option/reply, or the reason it was closed. */
   answer?: string;
+  /** How many times the person typed a question back on this card before it closed (w9238). */
+  askedBack?: number;
+  /** True when the person typed a free-text reply instead of clicking one of the card's options (w9238). */
+  typedReply?: boolean;
 }
 
 export interface WorkPr {
@@ -3403,10 +3749,20 @@ export interface WorkPr {
  * (the nightly lab.lock), a time, the CI checks of a pull request, (w754) a pull request merging, or (w2459) enough
  * computers signed in to Steam for a pair run that needs it.
  */
-export type WorkBlockerKind = 'request' | 'deploy' | 'machine' | 'usage' | 'lock' | 'time' | 'ci' | 'pr' | 'steam' | 'worker' | 'disk';
-export const WORK_BLOCKER_KINDS: readonly WorkBlockerKind[] = ['request', 'deploy', 'machine', 'usage', 'lock', 'time', 'ci', 'pr', 'steam', 'worker', 'disk'];
-/** The kinds decide_work block may set: `steam` (w2459) and `worker` (w2476) only FF Factory sets, so it stays out of the dispatcher's always-loaded schema. */
-export const SET_BLOCKER_KINDS: readonly WorkBlockerKind[] = WORK_BLOCKER_KINDS.filter((k) => k !== 'steam' && k !== 'worker');
+export type WorkBlockerKind = 'request' | 'deploy' | 'machine' | 'usage' | 'lock' | 'time' | 'ci' | 'pr' | 'steam' | 'worker' | 'disk' | 'ffuslot';
+export const WORK_BLOCKER_KINDS: readonly WorkBlockerKind[] = ['request', 'deploy', 'machine', 'usage', 'lock', 'time', 'ci', 'pr', 'steam', 'worker', 'disk', 'ffuslot'];
+/** The kinds decide_work block may set: `steam` (w2459) and `worker` (w2476) only FF Factory sets, `ffuslot` (w10898) only a worker's blocked_on, so it stays out of the dispatcher's always-loaded schema. */
+export const SET_BLOCKER_KINDS: readonly WorkBlockerKind[] = WORK_BLOCKER_KINDS.filter((k) => k !== 'steam' && k !== 'worker' && k !== 'ffuslot');
+
+export interface SlotGrant {
+  session: string;
+  machine: string;
+  since: string;
+  /** When its SLOT_GRANT_MS began: as its resume last went out (w11593), so a worker the agent limit held up still has all of it. */
+  at: string;
+  /** When its gate cleared, once `at` is later: what `at` goes back to when the computer refuses the start. */
+  first?: string;
+}
 
 /** A worker a gate's clearing resumed (w1094, WorkItem.gateResumes). */
 export interface GateResume {
@@ -3419,6 +3775,10 @@ export interface GateResume {
   /** Its transcript's last sequence number when it was resumed: the message comes after it. */
   seq: number;
   tries: number;
+  /** w11625: when it was first resumed (ISO), once the sweep sent it again and `at` moved on. */
+  first?: string;
+  /** w11593: the ffu build slot it was resumed for: judged again as the message goes out (Orchestrators.resumeNow). */
+  slot?: { machine: string; since: string };
 }
 
 export interface WorkBlocker {
@@ -3429,6 +3789,7 @@ export interface WorkBlocker {
    * ci and pr: the pull request ("owner/repo#123"). time and steam: absent (steam reads the blocked pair run itself).
    * worker (w2476): another worker's session id on the same request, whose DONE for its part or final report clears it.
    * disk (w3338): the machine id whose sandbox volume is low on free space.
+   * ffuslot (w10898): the machine id whose ffu build slots its worker waits in line for (server/ffuSlotWait.ts).
    */
   ref?: string;
   /** request (and a lock some request holds): clears when that request closes as done (`done`, default) or reports. */
@@ -3465,6 +3826,13 @@ export interface WorkBlocker {
    */
   read?: { at: string; text: string };
   /**
+   * ci (w10890): until when FF Factory's own CI queue held this wait's run back, by the watch's reads, or when FF Factory last merged the trunk in (a fresh run). The 6 h limit
+   * (BLOCKER_STUCK_MS.ci) counts from here, not from `at`: time in our queue says nothing about the run. `at` stays the
+   * time it was set, which is its place in the queue.
+   * ffuslot (w11596): until when, by the watch's looks, its slot line was kept and handed out nothing (noNewHeavyWork with an end).
+   */
+  heldUntil?: string;
+  /**
    * ci, the merge-on-green pilot (w2045, docs/orchestrators.md "Merge on green, a pilot"): FF Factory merges the pull request
    * itself when every check passed, at this head (--match-head-commit), and files `report` as the worker's report, with no model
    * turn. On red, or a merge that fails, the worker is resumed as without it. `session`: the worker that set it.
@@ -3475,6 +3843,15 @@ export interface WorkBlocker {
     session: string;
     /** w5549: the pull request's head branch as GitHub said when it was armed (the worker's own, server/mergeOwner.ts); the merge checks it again. */
     headRef?: string;
+    /** w10234: pre-merge freshness rechecks already done for this gate (persisted across portal restarts). */
+    rechecks?: number;
+    /** w10234: this head is an in-flight pre-merge freshness recheck; the CI queue never cancels/re-queues it. */
+    recheck?: boolean;
+    /**
+     * w11565: FF Factory asked GitHub to merge `head`, on disk before it asked. A portal that is killed before it reads the
+     * answer finds the pull request merged at its next start, and files the report as after any merge of its own.
+     */
+    merging?: { head: string; at: string };
   };
   /**
    * deploy (w2140): the portal's automatic deploy is held because CI failed on the head of its main, so this gate cannot
@@ -3493,10 +3870,22 @@ export interface WorkBlocker {
    */
   ciHold?: string;
   /**
-   * ci (w7945): another gate of this request already cleared with a CI failure, its worker not woken yet (it still waits on
+   * w7945: another gate of this request already cleared with a CI failure, its worker not woken yet (it still waits on
    * this one): that gate's reason. A repo-wide CI hold never sets this worker's CI aside, and its wake names the failure.
    */
   failedBeside?: string;
+  /**
+   * w11607: why the worker's other waits that cleared while it still waited on this one cleared, in order: its wake tells them
+   * when this gate is one another request took over (setBy), which never holds them back.
+   */
+  clearedBeside?: string[];
+  /**
+   * w11607: a merge wait the blocker watch set in place of a worker's own wait (w5845, Orchestrators.handPrGate): the id of the
+   * worker whose wait it is. `by` stays "blocker watch"; gateSetter reads this, so its clearing resumes that worker.
+   */
+  setBy?: string;
+  /** w11350: pair run(s) whose report gate cleared without running the check while this worker still waited on this gate. */
+  pairDidNotRunBeside?: string[];
   /**
    * w7945: CI waits of the same worker that already cleared with their runs only cancelled while it still waited on this
    * one (their pull request refs): its wake, when this gate clears, says they were cancelled, and whether a hold holds them.
@@ -3510,6 +3899,13 @@ export interface WorkBlocker {
   resultBeside?: true;
   /** w7945, a CI wait a hold set aside: its runs were read cancelled while held, so its given-back wait starts its clocks anew. */
   heldCancelled?: true;
+  /** w11371: the cancelId (or reading text) this held CI wait was already held for, so a portal restart never re-wakes it while a new attempt still wakes. */
+  heldCancelId?: string;
+  /**
+   * ci (w11362): a CI wait held by a mass-merge hold whose PR merged during the batch without its own CI; waits on the
+   * hold's full trunk check instead of waking at merge time.
+   */
+  massMerged?: true;
   /**
    * ci (w7945): a CI wait given back after a repo-wide CI hold cleared. A reading whose runs were all cancelled (the hold's own
    * cancel) holds it for CI_RERUN_WAIT_MS from `at`, waiting for the re-run; then it wakes its worker to re-run it once.
@@ -3536,7 +3932,7 @@ export interface CiHold {
   why: string;
   at: string;
   /** Set once it cleared: every PR merged or closed, it was lifted, it lapsed, or its request closed. */
-  cleared?: { at: string; why: string };
+  cleared?: { at: string; why: string; /** w11362: mass-merge cleared for unmerged PRs on build-only; merged PRs still wait for full trunk check. */ builtOnly?: true };
   /** When it last gave a held request its CI wait back (the next waits CI_HOLD_STAGGER_MS from it). */
   releasedAt?: string;
   /**
@@ -3557,21 +3953,145 @@ export interface CiHold {
   /** w9701, a mass merge: the trunk commit its last trunk check was dispatched at, and when (one check a trunk commit). */
   checkSha?: string;
   checkAt?: string;
+  /** w11362, a mass merge: state of the full trunk check that merged-in-batch PRs wait on. */
+  trunkCheck?: MassMergeTrunkCheck;
 }
 
-/** w9701: a trunk build break, as read from the gate's build step logs (server/trunkHold.ts). */
+/** w11362: parsed failure details from a red mass-merge trunk check, used to wake only the blamed merged PRs. */
+export interface MassMergeFailure {
+  run: number;
+  sha?: string;
+  tests: string[];
+  files: string[];
+  prs: number[];
+  summary: string;
+}
+
+/** w11362: full trunk check tracking for a mass-merge hold's merged-in-batch PRs. */
+export interface MassMergeTrunkCheck {
+  state: 'pending' | 'red' | 'green';
+  run?: number;
+  sha?: string;
+  at?: string;
+  /** Failed trunk check run ids already inspected for blame so each failed run wakes blamed workers once. */
+  blamedRuns?: number[];
+  /** w11438: merged-in-batch request ids woken as blamed by a failed trunk check (so their `[fixes-trunk]` repair PRs pass through). */
+  blamedRequests?: string[];
+  failed?: MassMergeFailure;
+}
+
+/**
+ * w9702: one pull request FF Factory's CI queue holds back: its gate run was cancelled while it queued (or by a hold), and
+ * it is started again (re-run, or the trunk merged in first) when it is admitted.
+ */
+export interface CiQueueEntry {
+  /** "owner/repo#123". */
+  ref: string;
+  /** The head commit whose run was held back (moved to the new head when FF Factory merged the trunk in). */
+  head: string;
+  /** The run cancelled (re-run on admission when the branch already holds the trunk's tip); 0: not known, read on admission. */
+  run: number;
+  /** When it joined the queue: its run's creation, kept through re-pushes, so it keeps its place by age. */
+  since: string;
+  /** Why it is held back: 'queue' (no free runner), or a hold's id that cancelled it. */
+  why: string;
+  /** w11474: its run failed on a break of the trunk a hold waited out: that result is moot, and a fresh run is started all the same. */
+  moot?: true;
+  /** Set when admitted: its run was re-run or the trunk merged in, and its new run is let through. */
+  admittedAt?: string;
+  /** How it was started: 'rerun', or 'merged' (the trunk merged in on GitHub; `head` then names the new head once read). */
+  how?: 'rerun' | 'merged';
+  /** The head before FF Factory merged the trunk in (its waits are moved from it to `head`). */
+  from?: string;
+  /** Set when merging the trunk in conflicted: its worker was woken to resolve it; a new head of its own re-queues it. */
+  conflict?: string;
+  /** w10750: last trunk tip SHA checked for early merge conflicts while waiting at this head. */
+  checkedTrunk?: string;
+  /** w10750: how many times this PR's worker was woken early for a conflict while waiting (capped by EARLY_CONFLICT_MAX_WAKES). */
+  earlyWakes?: number;
+  /** w10750: ISO timestamp of the last early conflict wake (rate-limited by EARLY_CONFLICT_COOLDOWN_MS). */
+  lastEarlyWakeAt?: string;
+  /** w10750: how many times this PR was passed over at admission due to file overlap with an in-flight PR (capped by CONFLICT_PASSOVER_MAX). */
+  passovers?: number;
+  /** w10758: its own content passed its gate before and only the trunk was merged in since (absent: not read yet). */
+  onceGreen?: boolean;
+  /** w10856: tries to start it that GitHub failed with a temporary error (a 5xx, a timeout, a rate limit) since it last ran. */
+  tries?: number;
+  /** w10856: when it is tried again after such an error (ISO); others go first until then, and it keeps its place. */
+  retryAt?: string;
+  /** w10856: what GitHub said to the last failed try. */
+  lastError?: string;
+  /** w10856: a failed try asked GitHub for this, so it may have happened although the answer was an error: looked for before any other try. */
+  asked?: 'rerun' | 'merged';
+  /** w11371: run_attempt of the cancelled run, so a re-run (higher attempt) is told apart from the cancelled attempt tearing down. */
+  attempt?: number;
+}
+
+/**
+ * w10624: a run FF Factory's CI queue cancelled and has not started again yet. It outlives its entry (which ends when its wait
+ * goes), so a wait set again on the same head reads as held back and gets its place back, never as a plain cancel.
+ */
+export interface CiQueueCancel {
+  ref: string;
+  head: string;
+  run: number;
+  since: string;
+  /** The last look that held it back (forgotten CANCEL_MEMORY_MS later). */
+  at: string;
+  /** w11352: why FF Factory cancelled it: 'queue' (absent) or a CI hold's id (e.g. 'ffu-trunk-5'). */
+  why?: string;
+  /** w11474: not cancelled but failed, on the trunk's break (CiQueueEntry.moot). */
+  moot?: true;
+  /** w11371: run_attempt of the cancelled run, so a re-run (higher attempt) is told apart from the cancelled attempt tearing down. */
+  attempt?: number;
+}
+
+/** w9702: a repo's CI queue state (AppSettings.ciQueue). */
+export interface CiQueueState {
+  entries: CiQueueEntry[];
+  /** w10624: the runs it cancelled and has not started again, one a pull request. */
+  cancelled?: CiQueueCancel[];
+  /** w10518: since when, without a break, a frantic run or a trunk fix has waited for a runner (ISO); absent when none does. */
+  franticSince?: string;
+  /** w10758: since when, without a break, a queued recheck has held fresh non-frantic runs out of GitHub's queue (ISO). */
+  recheckSince?: string;
+  /** w10758: since when, without a break, frantic runs, trunk fixes or queued rechecks have had the places alone (ISO). */
+  aloneSince?: string;
+  /** The last look that read the runners and runs (for the listing; the fail-open goes by looks that failed, not by its age: w10845). */
+  lookedAt?: string;
+  /** w10750: last trunk tip SHA observed by the queue, for early conflict re-checks after merges. */
+  lastTrunkTip?: string;
+  /** Counts, for its record and the report. */
+  counts?: { deferred: number; admitted: number; merged: number; conflicts: number; earlyConflicts?: number; conflictPassovers?: number; conflictBackfills?: number };
+}
+
+/** w9701 / w10234: a trunk break (build error or broken test), as read from gate logs or test history (server/trunkHold.ts). */
 export interface TrunkBreak {
+  /** w10234: 'build' (default, compiler/clippy error) or 'test' (same test failing across unrelated PR gates). */
+  kind?: 'build' | 'test';
+  /** w10234: for kind === 'test', the failing test's full name. */
+  test?: string;
+  /** w10234: the frantic fix request id filed or raised for this break. */
+  fixRequest?: string;
+  /** w10234: the PR number fixing this break, once seen. */
+  fixPr?: number;
   /** When the first run seen failing on it was created: a PR run created before it may be on the trunk before the break, so it is not cancelled. */
   since?: string;
-  /** The first error, normalised: "<file>:<line>:<col> <message>". */
+  /** w10234: when the newest run seen failing on it was created (or finished), so fixes merged or passes after it clear the hold. */
+  latestFailAt?: string;
+  /** w10270: when FF Factory last read a new failure on it (the hold lapses TRUNK_QUIET_MS after the later of this and its start). */
+  evidenceAt?: string;
+  /** w10270: the pull request run let through to see whether the trunk is still broken; `doneAt` when it was first seen finished. */
+  probe?: { run: number; pr?: number; at: string; doneAt?: string };
+  /** The first error, normalised: "<file>:<line>:<col> <message>" or "test:<testName>". */
   key: string;
-  /** The file it is in (forward slashes, repo-relative). */
+  /** The file it is in (forward slashes, repo-relative; may be empty for a test break whose log names no file). */
   file: string;
-  /** The error line itself, as the compiler printed it (clipped). */
+  /** The error line itself, as the compiler or test printed it (clipped). */
   error: string;
   /** The trunk commits the failing runs merged into (newest last). */
   bases: string[];
-  /** The runs and branches it was read from (the first two set the hold). */
+  /** The runs and branches it was read from (the first two/three set the hold). */
   runs: number[];
   branches: string[];
   /** The pull request heads whose gate failed on it: a CI wait on one of them is held, not woken (it failed on the trunk). */
@@ -3620,6 +4140,12 @@ export interface HeldCheckIn {
   note: string;
   /** w1128: a gate's resume that came after the request was blocked again (Orchestrators.staleResume), not the worker's own check-in. */
   resume?: true;
+  /**
+   * w11607: its block ended while its worker's computer was offline, paused or on hold (`why`): kept, not handed back, until
+   * that computer takes it, or dropped once outdated (Orchestrators.sweepKeptCheckIns). `lead`: how the block ended;
+   * `workers`: who was on the request then.
+   */
+  kept?: { at: string; why: string; lead: string; workers: string[] };
 }
 
 /** What a request's flag (WorkItem.flag) is, as the ledger and the Waiting tab name it. */
@@ -3694,16 +4220,20 @@ export interface WorkFfboxDev {
   outcome: 'filed' | 'covered' | 'fixed' | 'linked';
 }
 
+/** The game a player's report is from (w10217): Final Factory (`ff`) or Final Factory Universe (`ffu`). */
+export type ReportGame = 'ff' | 'ffu';
+
 /**
  * Where an intake request came from: a Discord #bug-reports thread, a trusted person's request to Max in #dev-chat,
- * an FFBox fix branch or diagnosis, a request FFBox filed, an operator's ffdev turn FFBox handed over (ffbox-dev,
+ * an FFBox fix branch or diagnosis, a player's report FFBox handed over undiagnosed (ffbox-report, w10217), a request
+ * FFBox filed, an operator's ffdev turn FFBox handed over (ffbox-dev,
  * docs/ffbox.md "Dev requests"), a release follow-up the server filed itself, a regression the nightly e2e lab found
  * (docs/intake.md, "Nightly e2e regressions"), or the night's run of that lab, which the portal's nightly schedule files
  * itself (nightly-run, w864; docs/intake.md, "The nightly run"), or a red master batch the game repo's CI found after
  * merges (master-batch, w1180; docs/intake.md, "Master batch reds").
  */
-export type WorkSourceKind = 'discord-bug' | 'discord-request' | 'ffbox-branch' | 'ffbox-diagnosis' | 'ffbox-request' | 'ffbox-dev' | 'release' | 'nightly' | 'nightly-run' | 'nightly-review' | 'master-batch' | 'harness-route';
-export const WORK_SOURCE_KINDS: readonly WorkSourceKind[] = ['discord-bug', 'discord-request', 'ffbox-branch', 'ffbox-diagnosis', 'ffbox-request', 'ffbox-dev', 'release', 'nightly', 'nightly-run', 'nightly-review', 'master-batch', 'harness-route'];
+export type WorkSourceKind = 'discord-bug' | 'discord-request' | 'ffbox-branch' | 'ffbox-diagnosis' | 'ffbox-report' | 'ffbox-request' | 'ffbox-dev' | 'release' | 'nightly' | 'nightly-run' | 'nightly-review' | 'master-batch' | 'harness-route' | 'folder-save';
+export const WORK_SOURCE_KINDS: readonly WorkSourceKind[] = ['discord-bug', 'discord-request', 'ffbox-branch', 'ffbox-diagnosis', 'ffbox-report', 'ffbox-request', 'ffbox-dev', 'release', 'nightly', 'nightly-run', 'nightly-review', 'master-batch', 'harness-route', 'folder-save'];
 
 /** w5914: one worker whose shell approval card waits on a route request (WorkItem.route). */
 export interface RouteWaiter {
@@ -3725,6 +4255,15 @@ export interface WorkRoute {
   landed?: string;
   line?: string;
   told?: string[];
+}
+
+export interface FolderSaveRef {
+  machine: string;
+  folder: string;
+  /** The folder's exact state then (shared/folderState.ts). */
+  mark: string;
+  /** The worker whose work it is. */
+  session: string;
 }
 
 export interface WorkSource {
@@ -3756,6 +4295,10 @@ export interface WorkSource {
   /** FFBox's intake diagnosis (w361): the player reports it is the work for (the lead first), and the desync event's group. */
   reports?: string[];
   desyncGroup?: string;
+  /** The game those reports are from (w10217); absent is Final Factory. */
+  game?: ReportGame;
+  /** Further keys that make another report of that game the same work: its play session, its fault (server/reportRules.ts). */
+  joinKeys?: string[];
   /** Whether FFBox's diagnosis found the root cause. */
   rootCause?: 'found' | 'not_found';
   /** The diagnosis's files, each with where to fetch it (fetch_ffbox_report, or FFBox's conversation). */
@@ -3842,8 +4385,8 @@ export interface NightlyNight {
   reportedAt?: string;
   lab?: string;
   sha?: string;
-  /** The lab's counts: scenarios that ran, passed, failed (new and still), flaky, could not run. */
-  counts?: { ran: number; passed: number; failed: number; flaky: number; env: number };
+  /** The lab's counts: scenarios that ran, passed, failed (new and still), flaky, could not run, loaded (speed-floor under load). */
+  counts?: { ran: number; passed: number; failed: number; flaky: number; env: number; loaded?: number };
   /** Why it broke, why it is missing, or why the schedule could not file it. */
   cause?: string;
   /** Requests the night's regressions were filed as or added to. */
@@ -3852,6 +4395,8 @@ export interface NightlyNight {
   alarmAt?: string;
   /** When its worker was first given the night's API key (w864); the key itself is never stored here. */
   keyGivenAt?: string;
+  /** w11425: whether FF Factory posted this night's TL;DR to #dev-chat as Max. */
+  devChatPosted?: boolean;
 }
 
 /** One file of an FFBox diagnosis (w361): a report's zip or manifest (by report id) or the diagnosis summary (by conversation). */
@@ -3998,7 +4543,8 @@ export interface IntakeSummary {
     boardCheck: boolean;
     sendWork: boolean;
     dailyCap: number;
-    autoApprove: { enabled: boolean; maxPerDay: number };
+    /** `kinds`: which reports may start without a person, the policies below included (w11586). Optional for an older page. */
+    autoApprove: { enabled: boolean; maxPerDay: number; kinds?: readonly ('crash' | 'hang' | 'desync')[] };
     /** The FFBox desync PR policy (w358): such PRs are approved at once, at most maxPerDay a day. Optional for an older page. */
     desync?: { enabled: boolean; maxPerDay: number };
     /** The FFBox crash-fix policy (w1827): crash and hang diagnoses are approved at once, at most maxPerDay a day. Optional for an older page. */
@@ -4132,7 +4678,7 @@ export interface AppState {
   /** Computers with room that placement.minPriority reserves for higher work (w1643), with their lowest priority: a request at that level may use them. */
   reservedRoom?: { id: string; min: 'normal' | 'high' | 'urgent'; for: readonly ('game' | 'agent')[] }[];
   /** Each computer with room, id to its platform and no-timed-runs reason (w1944): work it cannot run is not Queued wrongly beside it. */
-  roomFit?: Record<string, { platform?: string; noTimedRuns?: string; noPlayers?: string; noBuildWork?: string; noLoadTests?: string; noGpuWork?: string }>;
+  roomFit?: Record<string, { platform?: string; noTimedRuns?: string; noPlayers?: string; noBuildWork?: string; noLoadTests?: string; noGpuWork?: string; noNewHeavyWork?: string }>;
   /** Since when each computer has had room, `${kind}:${id}` to epoch ms (w1944): room younger than ROOM_STAND_MS is not yet WRONG. */
   roomSince?: Record<string, number>;
   /** How many more workers each computer with room takes, `${kind}:${id}` (w1944): its room goes to that many queued requests, in queue order. */
@@ -4147,6 +4693,8 @@ export interface AppState {
   settings: AppSettings;
   /** The people the Settings pool menu offers (w1717); absent from a server older than the field. */
   poolPeople?: PoolPerson[];
+  /** w10804: subscription accounts eligible for the caller to pin in Settings (names & metadata only, never values). */
+  poolAccounts?: { name: string; kind: 'claude' | 'antigravity'; owner?: string; share: VaultShare }[];
   /** The live views this person may watch (w1398, docs/live-view.md); absent from a server older than the field. */
   live?: LiveViewInfo[];
   /**
@@ -4527,6 +5075,8 @@ export interface AgySignInView {
   id: string;
   name: string;
   owner?: string;
+  /** w10804: share mode for the new sign-in ('anyone' by default for portal pool, or 'owner' for personal). */
+  share?: VaultShare;
   state: 'starting' | 'link' | 'finishing' | 'done' | 'failed';
   /** The Google sign-in link the person opens (no secret: the code it gives back needs this sign-in's own verifier). */
   url?: string;
@@ -4679,4 +5229,15 @@ export interface VaultClaudeState {
   label: string;
   text: string;
   refused?: { at: string; why: string };
+}
+
+/** w11544: GET and POST /api/projects/<id>/start: whether an owner can start this project's stopped portal now. */
+export interface CellStartView {
+  canStart: boolean;
+  /** Why it cannot be started. */
+  why?: string;
+  /** The server is starting it. */
+  starting?: boolean;
+  /** Why the last start failed. */
+  failed?: string;
 }

@@ -6,7 +6,8 @@
 // goes in the portal journal, in the log of every request the worker holds and in system_status.
 // docs/vault.md section 4, "Default model".
 
-import { readJsonDurable, writeJsonDurable, checkObject } from './durable.ts';
+import { readJsonDurable, checkObject } from './durable.ts';
+import { saveJsonSoon } from './writeLane.ts';
 
 /** One switch, as system_status and the journal say it. */
 export interface ModelSwitchRecord {
@@ -68,11 +69,8 @@ export class ModelSwitches {
   record(r: Omit<ModelSwitchRecord, 'at'>): string {
     this.recent = [...this.recent, { at: new Date(this.now()).toISOString(), ...r }].slice(-KEEP);
     if (this.file) {
-      try {
-        writeJsonDurable(this.file, { recent: this.recent }, { indent: 1, generations: 0 });
-      } catch {
-        // not fatal: the journal and the request logs keep the switches
-      }
+      // not fatal: the journal and the request logs keep the switches
+      saveJsonSoon(this.file, { recent: this.recent }, { indent: 1, generations: 0 });
     }
     return ModelSwitches.line(r);
   }

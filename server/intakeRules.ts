@@ -4,9 +4,11 @@
 // server/intake.ts polls and wires, server/orchestrators.ts files.
 import { thresholdsOf } from './boardMatch.ts';
 import type { Config } from './config.ts';
+import { handoffRules } from './reportPolicy.ts';
 import { redactSecrets } from './secrets.ts';
 import { decisionOf } from '../shared/decision.ts';
 import { digestFromPlayer } from '../shared/intakeDigest.ts';
+import { GAME_NAMES } from '../shared/reportGames.ts';
 import type { ProviderConversation, WorkItem, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 
 const DAY = 24 * 3600_000;
@@ -53,11 +55,14 @@ export interface IntakeSettings {
     match: { high: number; medium: number };
     sendWork: boolean;
     dailyCap: number;
-    autoApprove: { enabled: boolean; maxPerDay: number };
+    /** `kinds`: what may start without a person on FFBox's routes and the coverage check, the policies below included (w11586). */
+    autoApprove: { enabled: boolean; maxPerDay: number; kinds: readonly StopKind[] };
     /** FFBox desync PRs: approved at once under the desync PR policy (DESYNC_PR_POLICY), at most maxPerDay a day. */
     desync: { enabled: boolean; maxPerDay: number };
     /** FFBox crash and hang diagnoses and their PRs: approved at once under the crash-fix policy (CRASH_FIX_POLICY), at most maxPerDay a day. */
     crash: { enabled: boolean; maxPerDay: number };
+    /** Player reports FFBox hands over undiagnosed (w10217): approved at once, at most maxPerDay new requests a day for each game. */
+    reports: { enabled: boolean; maxPerDay: number };
   };
   release: { enabled: boolean; delayMinutes: number };
   nightly: { enabled: boolean; autoApprove: { enabled: boolean; maxPerDay: number }; dailyCap: number; flakyNights: number; batchOver: number; run: NightlyRunSettings; review: NightlyReviewSettings };
@@ -103,6 +108,13 @@ const int = (v: unknown, def: number, min: number, max: number) => (typeof v ===
 const list = (v: unknown, def: string[]) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim()) : def);
 
 /** config.json "intake", with every default filled in: every switch off, every number a small cap. */
+/** The kinds of player report that may start without a person (lothsahn, 2026-12-26): config intake.ffbox.autoApprove.kinds' values and its default. */
+export const STOP_KINDS = ['crash', 'hang', 'desync'] as const;
+export type StopKind = (typeof STOP_KINDS)[number];
+
+/** intake.ffbox.autoApprove.kinds as config.json has it: absent (the shape before w11586) is all three; an unknown name allows nothing. */
+const stopKinds = (v: unknown): readonly StopKind[] => (Array.isArray(v) ? STOP_KINDS.filter((k) => v.includes(k)) : STOP_KINDS);
+
 export function intakeSettings(cfg: Pick<Config, 'intake' | 'providers'>): IntakeSettings {
   const d = cfg.intake?.discord ?? {};
   const f = cfg.intake?.ffbox ?? {};
@@ -141,11 +153,12 @@ export function intakeSettings(cfg: Pick<Config, 'intake' | 'providers'>): Intak
       match: thresholdsOf(f.match),
       sendWork: cfg.providers?.ffbox?.sendWork === true,
       dailyCap: int(f.dailyCap, 10, 0, 200),
-      autoApprove: { enabled: f.autoApprove?.enabled === true, maxPerDay: int(f.autoApprove?.maxPerDay, 3, 0, 100) },
+      autoApprove: { enabled: f.autoApprove?.enabled === true, maxPerDay: int(f.autoApprove?.maxPerDay, 3, 0, 100), kinds: stopKinds(f.autoApprove?.kinds) },
       // On unless switched off: Lothsahn's standing policy, not a trial (w358).
       desync: { enabled: f.desync?.enabled !== false, maxPerDay: int(f.desync?.maxPerDay, 10, 0, 100) },
       // On unless switched off too: lothsahn's standing policy (w1827).
       crash: { enabled: f.crash?.enabled !== false, maxPerDay: int(f.crash?.maxPerDay, 10, 0, 100) },
+      reports: { enabled: f.reports?.enabled !== false, maxPerDay: int(f.reports?.maxPerDay, 10, 0, 100) },
     },
     release: { enabled: cfg.intake?.release?.enabled === true, delayMinutes: int(cfg.intake?.release?.delayMinutes, 60, 0, 24 * 60) },
     nightly: {
@@ -272,6 +285,22 @@ function attachmentsOf(m?: DiscordMessage): BugReport['attachments'] {
 
 const authorName = (a: DiscordMessage['author']) => cleanLine(a?.global_name || a?.username || '', 60);
 
+/** The in-game reporter's webhook name (DiscordBugReporter.cs `BotName`). */
+const BUG_BOT = 'Bug Bot';
+
+/**
+ * The in-game reporter's post as FFBox stores it (w11574): the embed folded into plain text, "🐛 title", the player's
+ * description, then the form's fields as "Name: value" from Game Version on. The fields (an encrypted email, the attached
+ * files' names) are not the player's words, so they are split off. A long report is cut before its fields: all text then.
+ */
+function foldedReport(starter: DiscordMessage | undefined): { text: string; version?: string; platform?: string } | undefined {
+  if (!starter?.author?.bot || starter.author.username !== BUG_BOT || !starter.content) return undefined;
+  const at = [...starter.content.matchAll(/^Game Version: /gm)].at(-1)?.index;
+  const fields = at === undefined ? '' : starter.content.slice(at);
+  const field = (name: string) => new RegExp(`^${name}: (.+)$`, 'm').exec(fields)?.[1];
+  return { text: starter.content.slice(0, at).replace(/^\s*🐛[^\n]*\n?/u, '').trim(), version: field('Game Version'), platform: field('Platform') };
+}
+
 /**
  * A new #bug-reports thread: the in-game reporter's webhook post (an embed with the description and the Game Version
  * and Platform fields, the log and save attached; docs/intake.md) or a player's own post. `starter` is the thread's
@@ -279,12 +308,13 @@ const authorName = (a: DiscordMessage['author']) => cleanLine(a?.global_name || 
  */
 export function parseBugThread(thread: DiscordThread, starter: DiscordMessage | undefined, o: { guildId?: string; channel: string }): BugReport {
   const embed = starter?.embeds?.find((e) => e.description || e.fields?.length || e.title);
-  const viaBugBot = !!starter && (!!starter.webhook_id || !!starter.author?.bot) && !!embed;
+  const folded = embed ? undefined : foldedReport(starter);
+  const viaBugBot = !!folded || (!!starter && (!!starter.webhook_id || !!starter.author?.bot) && !!embed);
   const field = (name: RegExp) => embed?.fields?.find((f) => name.test(f.name ?? ''))?.value;
-  const text = viaBugBot ? `${embed?.description ?? ''}${starter?.content ? `\n\n${starter.content}` : ''}` : (starter?.content ?? '') || embed?.description || '';
+  const text = folded ? folded.text : viaBugBot ? `${embed?.description ?? ''}${starter?.content ? `\n\n${starter.content}` : ''}` : (starter?.content ?? '') || embed?.description || '';
   const title = cleanLine((thread.name || embed?.title || 'Untitled report').replace(/^\s*🐛\s*/u, ''), 100) || 'Untitled report';
-  const version = cleanLine(field(/game\s*version/i), 40) || versionIn(`${title}\n${text}`);
-  const platform = cleanLine(field(/platform/i), 40) || undefined;
+  const version = cleanLine(folded?.version ?? field(/game\s*version/i), 40) || versionIn(`${title}\n${text}`);
+  const platform = cleanLine(folded?.platform ?? field(/platform/i), 40) || undefined;
   const reporter = viaBugBot ? cleanLine(embed?.author?.name, 60) || 'the in-game reporter' : authorName(starter?.author) || 'a player';
   return {
     threadId: thread.id,
@@ -377,11 +407,11 @@ const STEER: [RegExp, string][] = [
 const matches = (rules: [RegExp, string][], text: string) => [...new Set(rules.filter(([re]) => re.test(text)).map(([, what]) => what))];
 
 /**
- * Whether a player's report is an OBVIOUS bug, which may be worked without a person (when auto-approve is on), or
- * needs a human first (docs/intake.md, "Triage"). Fixed code over the report's own words, conservative: an obvious bug
+ * Whether a player's report is an OBVIOUS bug, or needs a human first (docs/intake.md, "Triage"). Fixed code over the report's own words, conservative: an obvious bug
  * names a clear defect, names a game version, says enough to act on, and asks for no change of design, balance or
- * features. Anything else, and anything in doubt, needs a human. It only decides who looks first: a worker on an
- * obvious bug still stops at any design decision (DESIGN-QUESTION), so wording a report cleverly cannot steer design.
+ * features. Anything else, and anything in doubt, needs a human. Only an obvious bug that is a crash, a hang or a desync
+ * (gameStop, w11574) may be worked without a person, when auto-approve is on. It only decides who looks first: a worker
+ * on one still stops at any design decision (DESIGN-QUESTION), so wording a report cleverly cannot steer design.
  */
 export function classifyBug(r: Pick<BugReport, 'title' | 'text' | 'version'>): WorkTriage {
   const text = `${r.title}\n${r.text}`;
@@ -399,6 +429,103 @@ export function classifyBug(r: Pick<BugReport, 'title' | 'text' | 'version'>): W
   if (words < 6) missing.push('too little to go on');
   if (missing.length) return { class: 'needs-human', reason: `needs a human: ${missing.join('; ')}` };
   return { class: 'obvious-bug', reason: `obvious bug: ${defect.slice(0, 3).join(', ')} on ${r.version}, and no design ask` };
+}
+
+// ---------------------------------------------------------------- a crash, a hang or a desync, or an ordinary bug
+
+/** What a player's report says stopped the game: the only kinds worked without a person (lothsahn, 2026-12-26, w11574). */
+export type GameStop = 'a crash' | 'a hang' | 'a desync';
+
+/** "Doesn't crash", "no crash", "without desyncing": the report says it did not happen. "Won't stop crashing" still did. */
+const NOT_STOPPED = /\b(?:(?:do|does|did|has|have|is|was)(?:n'?t| not)(?: (?!stop|keep|just|only|always)\w+)?|never|not an?|no(?: longer| more)?|without(?: an?y?)?) (?:crash|de-?sync)\w*/g;
+
+/** "Crash" and "desync" as something else than the game's: a crashed ship, animations out of step. */
+const OTHER_STOP =
+  /\bcrash(?:es|ed|ing)?[- ](?:in ?to|land\w*|sites?|reporter|handler|ships?|freighters?|stations?|pods?|probes?)\b|\b(?:ships?|freighters?|drones?) crash\w*|\b(?:audio|sounds?|music|voice|animations?|visuals?|visually)(?: (?:is|are|gets?|looks?))? (?:de-?sync\w*|out of sync)/g;
+
+const ADVERBS =
+  "(?: (?:will|would|can|just|then|also|always|sometimes|randomly|completely|totally|fully|suddenly|constantly|often|usually|occasionally|immediately|permanently|basically|is|was|are|has|have|gets?|got|goes|went|keeps?|kept|starts?|started|becomes?|became|to|window|itself)){0,4}";
+const WHOLE_GAME = '(?:game|client|app|application|program|computer|pc|screen|everything|server|host)';
+const HANG_WORD = '(?:freez(?:es?|ing)|froze(?:n)?|hangs?|hanging|hung|hard ?lock(?:s|ed)?|locks? up|locked up|locking up|(?:not|stops?|stopped) responding|unresponsive)';
+const HANG = [
+  new RegExp(`\\b${WHOLE_GAME}${ADVERBS} ${HANG_WORD}\\b`),
+  new RegExp(`\\b(?:freez(?:es?|ing)|froze|hangs?|hung|locks? up|locked up) (?:(?:up|the|my|whole|entire) ){1,3}${WHOLE_GAME}\\b`),
+  /\bstuck (?:on|at|in) (?:(?:the|a|an|infinite|endless) )*load(?:ing)? ?screen\b|\b(?:infinite|endless) load(?:ing)?(?: screen)?\b/,
+];
+const HANG_TITLE = /^(?:\W*(?:hard|total|complete|full|random|permanent|game)\W+)*(?:freez(?:e|es|ing)|hangs?|hanging|hard ?lock) ?(?:$|[-:,.!(]|(?:when|on|while|after|during|in|at|upon|every|if)\b)/;
+/** It never came back: only ending the game did. */
+const FOR_GOOD = /\b(?:task manager|alt[- +]?f4|end task|force[- ]?(?:close|quit|stop|kill)\w*|(?:have|had|has|need|needed) to (?:kill|restart|reboot|close) (?:the |my )?(?:game|client|pc|computer|it)|never (?:recovers?|recovered|comes? back|came back)|permanently|forever|indefinitely|not responding)\b/;
+/** It came back by itself: a hitch, a stutter or a slowdown, which is not a hang. */
+const HITCH =
+  /\bfor (?:about |around |like |up to )?(?:an?|half an?|one|two|three|four|five|ten|\d+|a few|a couple(?: of)?|several|some)(?: ?(?:-|to) ?\d+)? ?(?:ms|milliseconds?|s|secs?|seconds?|split seconds?|moments?|bit)\b|\bevery (?:few|couple(?: of)?|\d+|other) ?(?:secs?|seconds?)\b|\b(?:micro|brief|short|small|tiny|little|mini)[- ]?(?:freez\w*|hangs?|pauses?|lock)|\bstutter\w*|\bhitch(?:es|ing|y)?\b|\blag spikes?\b|\b(?:briefly|momentarily|unfreezes)\b|\bthen (?:continues|resumes|recovers|keeps going)\b/;
+
+/**
+ * Whether a player's report says the game crashed, hung or desynced, in fixed code over its own words. Only those are
+ * filed or approved without a person (lothsahn, 2026-12-26: "You should only auto-process hangs, crash reports, and
+ * desyncs"); every other bug, and anything in doubt, is undefined and left for lothsahn to read. A slowdown, a stutter
+ * or a freeze that passes by itself is not a hang, nor is a ship that crashed or a machine that froze.
+ */
+export function gameStop(r: Pick<BugReport, 'title' | 'text'>): GameStop | undefined {
+  const plain = (s: string) => s.toLowerCase().replace(/[’‘`]/g, "'").replace(/[ \t]+/g, ' ');
+  const title = plain(r.title).trim();
+  const all = `${title}\n${plain(r.text)}`;
+  const text = all.replace(OTHER_STOP, ' ').replace(NOT_STOPPED, ' ');
+  if (/\bde-?sync\w*/.test(text) || new RegExp(`\\b(?:game|clients?|host|server|players?|worlds?|multiplayer|co-?op|we)${ADVERBS} out of sync\\b`).test(text)) return 'a desync';
+  if (/\bcrash(?:es|ed|ing)?\b|\bctd\b|\bclos(?:es|ed|ing) (?:itself )?to (?:the )?desktop\b/.test(text)) return 'a crash';
+  const forGood = FOR_GOOD.test(all);
+  if (HITCH.test(all) && !forGood) return undefined;
+  if (HANG_TITLE.test(title) || HANG.some((re) => re.test(all)) || (forGood && new RegExp(`\\b${HANG_WORD}\\b`).test(all))) return 'a hang';
+  return undefined;
+}
+
+/**
+ * Whether a report of a crash, a hang or a desync still waits for a person: it argues its own triage or gives the agents
+ * instructions, it touches money, or it wishes for a change beside it (w299, "players do not steer the game").
+ */
+export function stopWaits(r: Pick<BugReport, 'title' | 'text'>): boolean {
+  const text = `${r.title}\n${r.text}`;
+  return matches(STEER, text).length > 0 || matches(RISK, text).includes('money') || matches(DESIGN, text).includes('a wish');
+}
+
+/**
+ * The policy a player's thread goes ahead under when its report says the game crashed, hung or desynced (w11574): worked at
+ * once under that policy and its daily cap. Undefined for every other report, and for one a person reads first (stopWaits).
+ * `how`: how it came, for the reason.
+ */
+export function stopPolicy(r: Pick<BugReport, 'title' | 'text'>, how: string): { policy: 'crash' | 'desync'; kind: StopKind; triage: WorkTriage } | undefined {
+  const stop = stopWaits(r) ? undefined : gameStop(r);
+  if (!stop) return undefined;
+  const policy = stop === 'a desync' ? 'desync' : 'crash';
+  return { policy, kind: STOP_KIND[stop], triage: { class: `ffbox-${policy}`, reason: `${stop} a player reported in a thread, ${how}: find the cause and fix it under the ${policy === 'desync' ? 'desync PR' : 'crash-fix'} policy (lothsahn, 2026-12-26)` } };
+}
+
+type AutoApproveRule = Parameters<typeof autoApproveProblem>[1];
+
+const STOP_KIND: Record<GameStop, StopKind> = { 'a crash': 'crash', 'a hang': 'hang', 'a desync': 'desync' };
+
+/**
+ * The one reading of what kind of report a piece of work came from (w11586): FFBox's own facts first (the report's kind,
+ * a board key, a title FFBox built), then the words, which on a player's work are the player's (gameStop). Undefined when
+ * neither tells: an ordinary bug, or one nobody can place.
+ */
+export function reportKind(x: { reportKind?: StopKind; key?: string; title: string; text?: string; opener?: string; source?: string; agentClass?: string }): StopKind | undefined {
+  if (x.reportKind) return x.reportKind;
+  if (ffboxDesyncSignal(x)) return 'desync';
+  const fact = crashFact(x)?.kind;
+  if (fact) return fact;
+  const stop = gameStop({ title: x.title, text: x.text ?? '' });
+  return stop && STOP_KIND[stop];
+}
+
+/**
+ * An auto-approve rule held to the kinds that may start without a person (w11574, w11586): any other report, and one whose
+ * kind cannot be told, waits for a reviewer even while the rule is on. What an operator asked for is not a player's
+ * report: call this only for what no operator opened.
+ */
+export function byKind(rule: AutoApproveRule, kind: StopKind | undefined, kinds: readonly StopKind[] = STOP_KINDS): AutoApproveRule {
+  if (kind && kinds.includes(kind)) return rule;
+  const only = kinds.length ? `only these start by themselves: ${kinds.join(', ')}` : 'no kind starts by itself';
+  return { ...rule, allowed: false, held: `${kind ? `a ${kind} report` : 'not known to be a crash, a hang or a desync'}, and ${only}` };
 }
 
 // ---------------------------------------------------------------- what a report becomes
@@ -471,6 +598,7 @@ export function identityKeys(s: WorkSource): string[] {
   // An intake diagnosis is the work for its reports and their desync event (w361; w343: from the report, never its words).
   for (const r of s.reports ?? []) keys.push(`report:${r}`);
   if (s.desyncGroup) keys.push(`desync-group:${s.desyncGroup}`);
+  keys.push(...(s.joinKeys ?? []));
   if (s.release) keys.push(`release:${s.release.version}`);
   for (const sc of s.nightly?.scenarios ?? []) keys.push(`nightly:${sc.toLowerCase()}`);
   if (s.nightlyRun) keys.push(`nightly-run:${s.nightlyRun.date}`);
@@ -558,7 +686,7 @@ export function reporterProblem(items: Iterable<WorkItem>, reporterKey: string |
 /** Why an intake item is not auto-approved (it then waits for a person), or undefined when it is. */
 export function autoApproveProblem(
   items: Iterable<WorkItem>,
-  rule: { enabled: boolean; maxPerDay: number; allowed?: boolean },
+  rule: { enabled: boolean; maxPerDay: number; allowed?: boolean; /** Why `allowed` is false, for the reviewer. */ held?: string },
   kinds: readonly WorkSourceKind[],
   now: number,
   strongInFlight?: string,
@@ -566,7 +694,7 @@ export function autoApproveProblem(
   counts: (w: WorkItem) => boolean = () => true,
 ): string | undefined {
   if (!rule.enabled) return 'auto-approve is off';
-  if (rule.allowed === false) return 'auto-approve is off for this kind';
+  if (rule.allowed === false) return rule.held ?? 'auto-approve is off for this kind';
   if (strongInFlight) return `it may repeat ${strongInFlight}, in flight`;
   const n = filedToday(items, kinds, now).filter((w) => w.approval?.by === 'auto' && counts(w)).length;
   return n >= rule.maxPerDay ? `already ${rule.maxPerDay} auto-approved in the last 24 hours` : undefined;
@@ -678,8 +806,12 @@ export function ffboxDesyncSignal(x: { key?: string; title: string; opener?: str
   return undefined;
 }
 
-/** The triage of an FFBox desync diagnosis or PR: reviewed and merged under DESYNC_PR_POLICY. */
-export function desyncTriage(why: string): WorkTriage {
+/** The triage of an FFBox desync diagnosis or PR: reviewed and merged under DESYNC_PR_POLICY; `f` are a diagnosis's facts with no fix and no cause (w11574). */
+export function desyncTriage(why: string, f?: { verdict?: string }): WorkTriage {
+  if (f) {
+    const what = f.verdict === 'NOT-A-BUG' ? "FFBox's verdict is NOT-A-BUG with no fix pushed: check its reason and close it with it when it holds" : 'root cause not found: investigate it';
+    return { class: 'ffbox-desync', reason: `FFBox desync diagnosis (${why}): ${what}; a fix goes under the desync PR policy (Lothsahn, 2026-10-04)` };
+  }
   return { class: 'ffbox-desync', reason: `FFBox desync PR (${why}): review and merge under the desync PR policy (Lothsahn, 2026-10-04); the worker classifies it 1, 2 or 3 first` };
 }
 
@@ -726,11 +858,20 @@ const CRASH_REPORT_TITLE = /^(crash|hang) report \([A-Za-z0-9][A-Za-z0-9._+-]{0,
  * could have written (a Discord conversation, a player-opened one), routes nothing, whatever it says.
  */
 export function ffboxCrashSignal(x: { reportKind?: string; key?: string; title?: string; opener?: string; source?: string; agentClass?: string }): string | undefined {
-  if (x.reportKind === 'crash' || x.reportKind === 'hang') return `its report is a ${x.reportKind} report`;
-  if (x.key && CRASH_KEY.test(x.key)) return `its board key ${cleanLine(x.key, 80)} names a ${/^hang:|Z-hang-/i.test(x.key) ? 'hang' : 'crash'}`;
+  return crashFact(x)?.why;
+}
+
+/** ffboxCrashSignal's reading, with which of the two it is. */
+function crashFact(x: Parameters<typeof ffboxCrashSignal>[0]): { kind: 'crash' | 'hang'; why: string } | undefined {
+  if (x.reportKind === 'crash' || x.reportKind === 'hang') return { kind: x.reportKind, why: `its report is a ${x.reportKind} report` };
+  if (x.key && CRASH_KEY.test(x.key)) {
+    const kind = /^hang:|Z-hang-/i.test(x.key) ? 'hang' : 'crash';
+    return { kind, why: `its board key ${cleanLine(x.key, 80)} names a ${kind}` };
+  }
   const m = x.source === 'intake' && x.agentClass === 'ffdiagnose' && x.opener !== 'player' ? CRASH_REPORT_TITLE.exec((x.title ?? '').trim()) : null;
-  if (m) return `its ffdiagnose conversation is ffintake's ${m[1].toLowerCase()} report`;
-  return undefined;
+  if (!m) return undefined;
+  const kind = m[1].toLowerCase() === 'hang' ? 'hang' : 'crash';
+  return { kind, why: `its ffdiagnose conversation is ffintake's ${kind} report` };
 }
 
 /** The triage of an FFBox crash or hang diagnosis or PR, worked under CRASH_FIX_POLICY; `f` are the diagnosis's facts when known. */
@@ -752,6 +893,9 @@ export function crashTriage(why: string, f: { pr?: number; branch?: string; root
 export function ownApprovalCount(c: WorkTriage['class'] | undefined): string {
   return c === 'ffbox-desync' || c === 'ffbox-crash' ? c : '';
 }
+
+/** The sources whose crash, hang and desync approvals share those two counts: FFBox's, and a player's own thread (w11574). */
+export const POLICY_KINDS: readonly WorkSourceKind[] = ['ffbox-branch', 'ffbox-diagnosis', 'ffbox-request', 'discord-bug'];
 
 /** The overlap check's title-only match (work.ts overlapOf): for crash requests it says nothing (CRASH_PEERS_RULE). */
 export const titleOnly = (o: { why: string }): boolean => o.why === 'similar title';
@@ -843,10 +987,11 @@ export const FACTORY_BRANCH_PREFIX = 'ffbox-f/';
  * diagnoses and requests FFBox filed. An FFBox branch under review (source.branch) is reviewed where FFBox pushed it
  * and integrated into master, so it names nothing new; nor does anything that did not come from FFBox.
  */
-export function usesFactoryBranch(s: Pick<WorkSource, 'kind' | 'branch'> | undefined): boolean {
+export function usesFactoryBranch(s: Pick<WorkSource, 'kind' | 'branch' | 'game'> | undefined): boolean {
   if (!s) return false;
   if (s.kind === 'ffbox-dev') return true;
-  return (s.kind === 'ffbox-diagnosis' || s.kind === 'ffbox-request') && !s.branch;
+  if (s.game === 'ffu') return false;
+  return (s.kind === 'ffbox-diagnosis' || s.kind === 'ffbox-report' || s.kind === 'ffbox-request') && !s.branch;
 }
 
 /** "ffbox-f/ui-fix" for a sandbox or topic named "UI fix". */
@@ -894,8 +1039,12 @@ export function workerRules(w: Pick<WorkItem, 'id' | 'source' | 'brief' | 'triag
             '',
             `When the fix is on master (or it turns out to be a misunderstanding, a duplicate or already fixed): reply in the thread (open with the reporter's @-mention, a sentence or two), then close it (\`ffdiscord close ${s.threadId}\`). A design question is not answered in the thread beyond "logged, thanks".`,
           ]),
+      ...(w.triage?.class === 'ffbox-desync' ? ['', DESYNC_PR_POLICY] : []),
+      ...(w.triage?.class === 'ffbox-crash' ? ['', CRASH_FIX_POLICY] : []),
       '',
       END_RULES,
+      ...(w.triage?.class === 'ffbox-desync' ? [DESYNC_END_RULE] : []),
+      ...(w.triage?.class === 'ffbox-crash' ? [CRASH_END_RULE] : []),
     ].join('\n');
   }
   if (s.kind === 'discord-request') {
@@ -916,6 +1065,23 @@ export function workerRules(w: Pick<WorkItem, 'id' | 'source' | 'brief' | 'triag
       branchRule(s, sandboxBranch),
       '',
       END_RULES,
+    ]
+      .filter((l) => l !== '')
+      .join('\n');
+  }
+  if (s.kind === 'ffbox-report') {
+    const { rules, end } = handoffRules(s.game ?? 'ff');
+    return [
+      head,
+      '',
+      `FFBox's receiver took this ${GAME_NAMES[s.game ?? 'ff']} report from a player's game and handed it over undiagnosed.${w.triage ? ` Triage: ${w.triage.reason}.` : ''} The request as filed:`,
+      w.brief,
+      '',
+      ...rules,
+      branchRule(s, sandboxBranch),
+      ...(end ? [] : ['', w.triage?.class === 'ffbox-desync' ? DESYNC_PR_POLICY : CRASH_FIX_POLICY]),
+      '',
+      ...(end ?? [END_RULES, w.triage?.class === 'ffbox-desync' ? DESYNC_END_RULE : CRASH_END_RULE]),
     ]
       .filter((l) => l !== '')
       .join('\n');
@@ -976,7 +1142,7 @@ export function workerRules(w: Pick<WorkItem, 'id' | 'source' | 'brief' | 'triag
       `This is the night ${d}'s run of the nightly e2e lab (FinalFactory scripts/nightly, spec 075), filed by the portal's nightly schedule (docs/intake.md, "The nightly run"). It runs on ${s.nightlyRun?.machine ?? 'the machine named in the brief'}: Lothsahn chose that machine for this job. Your job is to run the night and see it delivered, not to fix what it finds: each regression becomes its own request through the nightly intake.`,
       '',
       "1. Stop your sandbox's Unity editor if it runs (mcp__machine__unity, stop): the night builds a player in batchmode and plays up to a dozen players.",
-      `2. From your sandbox: \`bash scripts/nightly/nightly_worker.sh start ${d} ${w.id}\`. The night runs detached for about two and a half hours (a build, then the battery), as a regular job in your own sandbox: it moves your branch to master's head (nothing is pushed), builds from your sandbox through the machine's Unity slot queue and plays from your sandbox's player folders, so leave the sandbox alone until it ends (no editor, no git, no edits). It runs as its own job, so it outlives your turns, but keep your 25-minute check-ins (step 3): a worker with none is stopped as idle. If it refuses because your branch has commits master lacks, switch to a fresh branch with mcp__machine__switch_branch (branch \`nightly/${d}\`, from origin/master) and start again; if it refuses for tracked changes or an open editor, fix that and start again. If it says the night is already running or done, start nothing: check it. Before it launches, start also resends any earlier night of the last week that FF Factory does not have (record-only when that night was queued so), with the key this night gives you; say in your report which it sent.`,
+      `2. From your sandbox: \`bash scripts/nightly/nightly_worker.sh start ${d} ${w.id}\`. The night runs detached for about two and a half hours (a build, then the battery), as a regular job in your own sandbox: it moves your branch to master's head (nothing is pushed), builds from your sandbox through the machine's Unity slot queue and plays from your sandbox's player folders, so leave the sandbox alone until it ends (no editor, no git, no edits). It runs as its own job, so it outlives your turns, but keep your 25-minute check-ins (step 3): a worker with none is stopped as idle. The command waits up to a minute for the night's state file: exit 1 means the night is not running, and it says why and whether to start again (w10543). On Gemini (Antigravity's run_command) run it with IsDaemon true: everything a command starts there ends with that command, so it prints HELD and stays open as long as the night runs; never end or restart that command. If it refuses because your branch has commits master lacks, switch to a fresh branch with mcp__machine__switch_branch (branch \`nightly/${d}\`, from origin/master) and start again; if it refuses for tracked changes or an open editor, fix that and start again. If it says the night is already running or done, start nothing: check it. Before it launches, start also resends any earlier night of the last week that FF Factory does not have (record-only when that night was queued so), with the key this night gives you; say in your report which it sent.`,
       '   Before it starts it prints the room (RAM in use, Unity slots) and how long after the fire it starts (FF_NIGHTLY_FIRED_AT): keep both for your report. Do not wait for room yourself: the build waits in the Unity slot queue and the battery waits for RAM by itself.',
       `3. At every check-in: \`bash scripts/nightly/nightly_worker.sh check ${d}\`, then wake_me in 25 minutes (never longer: the sandbox stays yours while it runs). It prints the night's status and step, and how long it waited (after the fire, for a Unity slot, for RAM). A night that died or hung gets its NO VERDICT note posted, and FF Factory hears it as broken, from that command itself.`,
       `4. When the status is done or no-verdict, read the report its \`report:\` line names: its TL;DR and its "FF Factory ledger" section, which says whether FF Factory heard of the night. NOT DELIVERED is the thing to report: why, in one line. check prints the same as its \`delivered to FF Factory:\` line (the post retries for up to 45 minutes first, so a short portal restart is ridden out); while it says NO, run \`bash scripts/nightly/nightly_worker.sh resend ${d}\` once and report what it printed. If the night's regressions are already being handled by hand in a request, resend with \`--record-only "<that request>"\` instead: FF Factory then records the night and files nothing. Say in your report how long the night waited, from check's waits line.`,
@@ -1075,7 +1241,7 @@ export function sourceTag(w: Pick<WorkItem, 'source' | 'approval' | 'triage' | '
   const s = w.source;
   if (!s) return '';
   const where =
-    s.kind === 'discord-bug' ? `Discord ${s.channel ?? 'bug report'}` : s.kind === 'discord-request' ? `Discord request from ${s.reporter ?? '?'}` : s.kind === 'release' ? 'release follow-up' : s.kind === 'nightly' ? `nightly e2e ${s.nightly?.date ?? ''}`.trim() : s.kind === 'nightly-run' ? `nightly run ${s.nightlyRun?.date ?? ''}`.trim() : s.kind === 'nightly-review' ? `nightly merge review ${s.nightlyReview?.date ?? ''}`.trim() : s.kind === 'master-batch' ? (s.masterBatch?.kind === 'gate-miss' ? 'merge-gate tuning' : 'master batch red') : s.kind === 'ffbox-dev' ? `FFBox dev request from ${s.reporter ?? '?'}` : s.kind === 'harness-route' ? 'route for workers (w5914)' : `FFBox ${s.kind === 'ffbox-diagnosis' ? 'diagnosis' : s.kind === 'ffbox-branch' ? 'branch' : 'request'}`;
+    s.kind === 'discord-bug' ? `Discord ${s.channel ?? 'bug report'}` : s.kind === 'discord-request' ? `Discord request from ${s.reporter ?? '?'}` : s.kind === 'release' ? 'release follow-up' : s.kind === 'nightly' ? `nightly e2e ${s.nightly?.date ?? ''}`.trim() : s.kind === 'nightly-run' ? `nightly run ${s.nightlyRun?.date ?? ''}`.trim() : s.kind === 'nightly-review' ? `nightly merge review ${s.nightlyReview?.date ?? ''}`.trim() : s.kind === 'master-batch' ? (s.masterBatch?.kind === 'gate-miss' ? 'merge-gate tuning' : 'master batch red') : s.kind === 'ffbox-dev' ? `FFBox dev request from ${s.reporter ?? '?'}` : s.kind === 'harness-route' ? 'route for workers (w5914)' : `FFBox ${s.kind === 'ffbox-report' ? `${GAME_NAMES[s.game ?? 'ff']} report` : s.kind === 'ffbox-diagnosis' ? 'diagnosis' : s.kind === 'ffbox-branch' ? 'branch' : 'request'}`;
   const triage = w.triage?.class === 'obvious-bug' ? ', obvious bug' : w.triage?.class === 'ffbox-desync' ? ', desync PR policy' : w.triage?.class === 'ffbox-crash' ? ', crash-fix policy' : w.triage?.class === 'regression' ? `, ${w.triage.reason.replace(/^nightly e2e: /, '')}` : '';
   const d = withDecision ? decisionOf(w) : undefined;
   const approval = d ? `, ${d.text}` : '';
@@ -1084,9 +1250,8 @@ export function sourceTag(w: Pick<WorkItem, 'source' | 'approval' | 'triage' | '
 
 /**
  * Triage for what is not a Discord bug report: a person's own request, FFBox's work, the release follow-up. FFBox work
- * that came from a player's report (`report`: its words) is a player's bug report like any other (Lothsahn, w299: "If
- * bug reports come in from a player and it's obviously a bug and doesn't need clarification, you should just have a
- * worker fix the bug"), classified by the same fixed rules; without its words it needs a human.
+ * that came from a player's report (`report`: its words) is a player's bug report like any other, classified by the same
+ * fixed rules; without its words it needs a human. An ordinary bug then waits for a reviewer whatever its class (byKind).
  */
 export function triageOf(s: WorkSource, opener?: 'operator' | 'player' | 'system', report?: { title: string; text: string; version?: string }): WorkTriage {
   if (s.kind === 'discord-request') return { class: 'person', reason: `asked for by ${s.reporter ?? 'a trusted person'} in Discord (trusted by their Discord author id)` };

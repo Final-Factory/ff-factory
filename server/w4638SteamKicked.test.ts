@@ -89,7 +89,7 @@ test('w4638: readSteamClient reads steamui_login.txt beside the connection log',
     'c:/games/steam/logs/connection_log.txt': LATE_TAIL.join('\r\n'),
     'c:/games/steam/logs/steamui_login.txt': LOGIN_KICKED.join('\r\n'),
   };
-  const reg: Record<string, string> = { 'HKCU\\Software\\Valve\\Steam': 'SteamPath    REG_SZ    c:/games/steam', 'HKCU\\Software\\Valve\\Steam\\ActiveProcess': 'ActiveUser    REG_DWORD    0x12d687' };
+  const reg: Record<string, string> = { 'HKCU\\Software\\Valve\\Steam': 'SteamPath    REG_SZ    c:/games/steam', 'HKCU\\Software\\Valve\\Steam\\ActiveProcess': 'ActiveUser    REG_DWORD    0x12d687\r\n    pid    REG_DWORD    0x2644' };
   const d: SteamClientDeps = {
     platform: 'win32',
     home: 'c:/users/x',

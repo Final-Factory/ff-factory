@@ -1,0 +1,1 @@
+- An orchestrator's lookups are shorter, so its chat compacts less often: a request shows each worker's newest report whole and the older ones in a line each, the machine list leaves out setup details unless asked, and the system status can be read one part at a time (w10887).

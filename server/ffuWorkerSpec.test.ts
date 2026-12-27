@@ -70,4 +70,8 @@ test('w5616 stage 3: an ffu request\'s worker is marked ffuWorker in its launch 
   const info = (w: string) => ({ id: `sess-${w}`, title: `${w}: a fix`, requestedBy: { userId: 'ben', displayName: 'Ben' }, model: 'opus' }) as unknown as SessionInfo;
   assert.equal(a.machineSandboxSpec(info('w901'), mac, sb).ffuWorker, true);
   assert.equal('ffuWorker' in a.machineSandboxSpec(info('w902'), mac, sb), false);
+  // w10337: no slot is leased for a worker started again after a turn: it asks for one itself when it builds.
+  const at = (turns: number) => ({ ...info('w901'), turns }) as SessionInfo;
+  assert.equal(a.machineSandboxSpec(at(0), mac, sb).ffuWorker, true, 'its first turn: it is about to build');
+  assert.equal('ffuWorker' in a.machineSandboxSpec(at(1), mac, sb), false, 'resumed for its CI, a merge or a report');
 });

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { REAP, UnityReaper, inspectProcs, isSlotWrapper, logFileOf, ownerOf, parsePsClock, verdict, type Judged, type ProcFacts, type ReaperDeps } from '../machine/unityReaper.ts';
+import { REAP, UnityReaper, inspectProcs, isSlotWrapper, logFileOf, machineCpuIdle, ownerOf, parsePsClock, verdict, type Judged, type ProcFacts, type ReaperDeps } from '../machine/unityReaper.ts';
 import type { Proc, UnityPlatform } from '../machine/unity.ts';
 
 /**
@@ -36,11 +36,17 @@ function machine(platform: UnityPlatform, procs: Proc[], places: { id: string; p
     events: [] as string[],
     logs: [] as string[],
     afterKill: 0,
+    /** Cores idle between looks, of 8; and what cannot be read: the machine's CPU, or a pid's. */
+    freeCores: 8,
+    noMachineCpu: false,
+    unread: new Set<number>(),
   };
+  let idleMs = 1;
+  let idleTo = st.now;
   const deps: ReaperDeps = {
     platform,
     procs: async () => st.procs.map((p) => ({ ...p })),
-    inspect: async (pids): Promise<ProcFacts[]> => pids.filter((p) => st.procs.some((x) => x.pid === p)).map((pid) => ({ pid, startedAt: st.born.get(pid), cpuMs: st.cpu.get(pid) })),
+    inspect: async (pids): Promise<ProcFacts[]> => pids.filter((p) => st.procs.some((x) => x.pid === p)).map((pid) => ({ pid, startedAt: st.born.get(pid), cpuMs: st.unread.has(pid) ? undefined : (st.cpu.get(pid) ?? 0) })),
     places: () => places,
     mtime: (f) => st.mtimes.get(f),
     kill: (pid) => {
@@ -51,6 +57,11 @@ function machine(platform: UnityPlatform, procs: Proc[], places: { id: string; p
     remove: (p) => void st.files.delete(p),
     sleep: async () => undefined,
     now: () => st.now,
+    cpuIdle: () => {
+      idleMs += st.freeCores * (st.now - idleTo);
+      idleTo = st.now;
+      return st.noMachineCpu ? undefined : { idleMs, cores: 8 };
+    },
     log: (l) => void st.logs.push(l),
     onEvent: (t) => void st.events.push(t),
     afterKill: async () => void st.afterKill++,
@@ -316,7 +327,7 @@ test('w791: ownerOf: a dead, init, launchd or reused parent is a gone owner; a l
 });
 
 test('w791: verdict: the limits', () => {
-  const base: Judged = { ageMs: 0, owner: { gone: false, why: 'its parent bash (pid 5) is alive' }, orphanLooks: 0, stalledMs: 0, logStalledMs: 0 };
+  const base: Judged = { ageMs: 0, owner: { gone: false, why: 'its parent bash (pid 5) is alive' }, orphanLooks: 0, stalledMs: 0, logStalledMs: 0, quietMs: 0 };
   const v = (o: Partial<Judged>) => verdict({ ...base, ...o });
   const gone = { gone: true, why: 'its parent process 7 is gone' };
   // alive owner
@@ -421,20 +432,29 @@ test('w1874: a build under a unity-slot wrapper whose caller is gone is an orpha
   assert.equal(st.files.has(`${BISCUIT}/Temp/UnityLockfile`), false, 'the Library is unlocked');
 });
 
-test("w1874: the worker that owns a stalled build ends it at once, without the hour; another worker's ask keeps today's rules", async () => {
+test("w1874: the worker that owns a stalled build ends it after 10 min, without the hour; another worker's ask keeps today's rules", async () => {
+  // Asked at the first sight of it, nothing is known of the CPU it could get before (w10397): the daemon's looks start the count.
+  const after10 = async (runs: { pid: number; session?: string }[]) => {
+    const m = biscuitAlive(runs);
+    assert.match(await m.reaper.check({ session: 'cc1272a4', sandbox: 'slot1' }), /No batch build is stuck/);
+    for (let i = 0; i < 10; i++) {
+      m.st.now += MIN;
+      await m.reaper.look();
+    }
+    assert.deepEqual(m.st.killed, []);
+    return m;
+  };
   // The run recorded its session: only that session owns it, even from the same sandbox.
-  const other = biscuit([{ pid: 2460427, session: 'cc1272a4' }]);
-  assert.match(await other.reaper.check({ session: '4d46f2a4', sandbox: 'slot1' }), /No batch build is stuck/);
-  assert.deepEqual(other.st.killed, []);
-
-  const owner = biscuit([{ pid: 2460427, session: 'cc1272a4' }]);
-  const text = await owner.reaper.check({ session: 'cc1272a4', sandbox: 'slot1' });
+  const m = await after10([{ pid: 2460427, session: 'cc1272a4' }]);
+  assert.match(await m.reaper.check({ session: '4d46f2a4', sandbox: 'slot1' }), /No batch build is stuck/);
+  assert.deepEqual(m.st.killed, []);
+  const text = await m.reaper.check({ session: 'cc1272a4', sandbox: 'slot1' });
   assert.match(text, /Ended 1 stuck batch build/);
-  assert.match(text, /stalled, and yours: its log has not grown for 21 min/);
-  assert.deepEqual(owner.st.killed, [2460769, 2460462, 2460427]);
+  assert.match(text, /stalled, and yours: running 32 min, no log or CPU progress for 10 min/);
+  assert.deepEqual(m.st.killed, [2460769, 2460462]);
 
   // A wrapper from before w1874 recorded no session: a worker of the build's sandbox owns it, one of another does not.
-  const old = biscuit([{ pid: 2460427 }]);
+  const old = await after10([{ pid: 2460427 }]);
   assert.match(await old.reaper.check({ session: 'zz', sandbox: 'slot2' }), /No batch build is stuck/);
   assert.match(await old.reaper.check({ session: 'cc1272a4', sandbox: 'slot1' }), /Ended 1 stuck batch build/);
 });
@@ -466,7 +486,7 @@ test('w1874: an owned build with a silent log but a busy tree (a Burst step) is 
 });
 
 test('w1874: verdict: the owner limits; ownerOf looks through a unity-slot wrapper; isSlotWrapper', () => {
-  const base: Judged = { ageMs: 15 * MIN, owner: { gone: false, why: 'x' }, orphanLooks: 0, stalledMs: 0, logStalledMs: 0, owned: true };
+  const base: Judged = { ageMs: 15 * MIN, owner: { gone: false, why: 'x' }, orphanLooks: 0, stalledMs: 0, logStalledMs: 0, quietMs: 0, owned: true };
   const v = (o: Partial<Judged>) => verdict({ ...base, ...o });
   assert.equal(v({ logStalledMs: 19 * MIN, stalledMs: 9 * MIN }).kill, false);
   assert.equal(v({ logStalledMs: 20 * MIN }).kill, true);
@@ -492,7 +512,102 @@ test('w1874: verdict: the owner limits; ownerOf looks through a unity-slot wrapp
 });
 
 test('w1874: an owned build that writes no log file (stdout) is never ended for a silent log alone, only with an idle tree', () => {
-  const base: Judged = { ageMs: 40 * MIN, owner: { gone: false, why: 'x' }, orphanLooks: 0, stalledMs: 1 * MIN, logStalledMs: 40 * MIN, owned: true, logKnown: false };
+  const base: Judged = { ageMs: 40 * MIN, owner: { gone: false, why: 'x' }, orphanLooks: 0, stalledMs: 1 * MIN, logStalledMs: 40 * MIN, quietMs: 40 * MIN, owned: true, logKnown: false };
   assert.equal(verdict(base).kill, false, 'busy, its log unknown: kept');
   assert.equal(verdict({ ...base, stalledMs: 10 * MIN }).kill, true, 'idle for 10 min: ended');
+});
+
+// w10397: LothDesktop pid 487108 (2026-12-26 16:06Z) was ended as hung after 30 quiet minutes on a computer at 100% CPU.
+const STARVE: { platform: UnityPlatform; unity: string; project: string; log: string }[] = [
+  { platform: 'win32', unity: `"${EDITOR}\\Unity.exe"`, project: SLOT4, log: `${SLOT4}\\Logs\\build.log` },
+  { platform: 'darwin', unity: MAC_APP, project: '/Users/u/ffw/sandboxes/slot4', log: '/Users/u/ffw/sandboxes/slot4/Logs/build.log' },
+  { platform: 'linux', unity: '/home/u/Unity/Hub/Editor/6000.3.19f1/Editor/Unity', project: '/home/u/ffw/sandboxes/slot4', log: '/home/u/ffw/sandboxes/slot4/Logs/build.log' },
+];
+
+for (const o of STARVE) {
+  /** A build over an hour old, its shell alive, quiet from now on, with a helper; after its first look. */
+  const quiet = async () => {
+    const m = machine(
+      o.platform,
+      [
+        { pid: 500, ppid: 400, name: 'bash.exe', cmd: '/bin/bash scripts/build_player.sh' },
+        { pid: 600, ppid: 500, name: 'Unity.exe', cmd: `${o.unity} -batchmode -quit -projectPath ${o.project} -executeMethod Editor.B.BuildWindowsMultiplayerDev -logFile ${o.log}` },
+        { pid: 601, ppid: 600, name: 'bee_backend.exe', cmd: 'bee_backend --ipc' },
+      ],
+      [{ id: 'slot4', path: o.project }],
+    );
+    m.st.born.set(500, m.st.now - 3 * HOUR);
+    for (const p of [600, 601]) m.st.born.set(p, m.st.now - 2 * HOUR);
+    m.st.mtimes.set(o.log, m.st.now - MIN);
+    await m.reaper.look();
+    const minutes = async (n: number, each?: () => void) => {
+      let last = '';
+      for (let i = 0; i < n && !m.st.killed.length; i++) {
+        m.st.now += MIN;
+        each?.();
+        last = (await m.reaper.look())[0]?.line ?? '';
+      }
+      return last;
+    };
+    return { ...m, minutes };
+  };
+
+  test(`w10397 (${o.platform}): a build starved on a busy computer is not hung; once CPU is free, 30 more quiet minutes end it`, async () => {
+    const { st, minutes } = await quiet();
+    st.freeCores = 0.3;
+    // What a starved Unity got there: about 0.3 s of CPU in two minutes.
+    const line = await minutes(8 * 60, () => st.cpu.set(600, (st.cpu.get(600) ?? 0) + 150));
+    assert.deepEqual(st.killed, [], 'eight hours without CPU say nothing about it');
+    assert.match(line, /last progress 480 min ago, only 0 min of it with CPU free: kept/);
+    const said = st.logs.filter((l) => /0\.00 core\(s\) with all it started over 60 s while the computer had 0\.3 of 8 cores free/.test(l));
+    assert.equal(said.length, 48, 'said every ten minutes, not every look');
+    st.freeCores = 4;
+    await minutes(29);
+    assert.deepEqual(st.killed, []);
+    assert.match(await minutes(1), /hung: running \d+ min, no log or CPU progress for 30 min with CPU free \(510 min in all/);
+    assert.deepEqual([...st.killed].sort(), [600, 601]);
+  });
+
+  test(`w10397 (${o.platform}): free spells between busy ones add up, and work in between starts the count again`, async () => {
+    const { st, minutes } = await quiet();
+    for (let i = 0; i < 2; i++) {
+      st.freeCores = 4;
+      await minutes(14);
+      st.freeCores = 0;
+      await minutes(60);
+    }
+    st.cpu.set(601, 60_000); // a helper worked a whole minute: the build's own process need not
+    await minutes(1);
+    st.freeCores = 4;
+    await minutes(29);
+    assert.deepEqual(st.killed, []);
+    st.freeCores = 0;
+    await minutes(60);
+    assert.deepEqual(st.killed, []);
+    st.freeCores = 4;
+    await minutes(1);
+    assert.deepEqual([...st.killed].sort(), [600, 601], 'a hung one is ended even on a computer that is free only now and then');
+  });
+
+  test(`w10397 (${o.platform}): a reading that is missing never ends a build: the computer's CPU, or one process of the build`, async () => {
+    for (const miss of ['machine', 'child'] as const) {
+      const { st, minutes } = await quiet();
+      if (miss === 'machine') st.noMachineCpu = true;
+      else st.unread.add(601);
+      await minutes(5 * 60);
+      assert.deepEqual(st.killed, [], miss);
+      st.noMachineCpu = false;
+      st.unread.clear();
+      await minutes(32);
+      assert.deepEqual([...st.killed].sort(), [600, 601], `${miss}: read again, a hung one is ended`);
+    }
+  });
+}
+
+test('w10397: the machine CPU reading: idle time of all cores, none where the system gives none', () => {
+  assert.deepEqual(machineCpuIdle(() => [{ times: { idle: 5 } }, { times: { idle: 7 } }]), { idleMs: 12, cores: 2 });
+  assert.equal(machineCpuIdle(() => []), undefined);
+  assert.equal(machineCpuIdle(() => [{ times: { idle: 0 } }]), undefined);
+  assert.equal(machineCpuIdle(() => { throw new Error('no'); }), undefined);
+  assert.ok(machineCpuIdle()!.idleMs > 0, 'this computer');
 });

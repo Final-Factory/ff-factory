@@ -1,0 +1,1 @@
+- Opening the page downloads less: each request comes without the record fields only the server reads (w10772)

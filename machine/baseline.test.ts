@@ -1,12 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agentClaude, pinnedClaude, probeBaseline, resolveTool, toolCommands, toolSource } from './baseline.ts';
+import { AGENT_GIT_NO_NODE, AGENT_GIT_REFUSED, agentClaude, pinnedClaude, probeBaseline, resolveTool, toolCommands, toolSource } from './baseline.ts';
+import { lowStart } from '../server/lowStart.ts';
 import { installHelpersOf } from './installSsh.ts';
 import { AGENT_NODE } from '../server/agentNode.ts';
 import { AGENT_GIT } from '../server/agentGit.ts';
+import { agentPythonDir, agentPythonStamp, pinnedAgentPythonReady } from '../server/agentPython.ts';
 import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } from '../server/uvGhPin.ts';
 import { DAEMON_RUST_FOLDER, PINNED_RUST, rustToolchainFolder } from '../server/rustPin.ts';
 import { pinnedRust } from './sharedCaches.ts';
@@ -170,16 +173,42 @@ test('w6899: with the daemon\'s folder, the baseline probes the python the daemo
   assert.deepEqual(toolCommands({ ...o, env: {}, exists: (p) => p === own }).python, [own, ['--version']]);
 });
 
-test("w7004: every pin is the version the repo places: node, python, git, and the Agent SDK's claude", () => {
+test("w11610: the baseline asks for the agents' python only where `exists` finds it, though the root really holds a stamped one", async () => {
+  // BEAST's worker root is F:\ffw, the made-up root of the w6899 test above: its real, stamped python was run there.
+  const root = tmpDir('baseline-w11610-');
+  try {
+    const python = path.join(agentPythonDir(root), 'python.exe');
+    fs.mkdirSync(path.dirname(python), { recursive: true });
+    fs.writeFileSync(python, 'python');
+    fs.writeFileSync(agentPythonStamp(root), JSON.stringify({ version: DAEMON_PYTHON.version, tree: true, files: { 'python.exe': crypto.createHash('sha256').update('python').digest('hex') } }));
+    assert.deepEqual(pinnedAgentPythonReady(root), { ok: true, why: 'stamped' });
+    const ran: string[] = [];
+    const run = async (cmd: string) => {
+      ran.push(cmd);
+      return { code: 0, stdout: 'Python 3.13.17', stderr: '' };
+    };
+    const o = { run, cfg: {}, root, appDir: path.join(root, 'daemon'), claude: 'claude', platform: 'win32' as NodeJS.Platform, env: { PATH: '' } };
+    await probeBaseline({ ...o, exists: () => false });
+    assert.deepEqual(ran.filter((c) => /python/i.test(c)), []);
+    await probeBaseline({ ...o, exists: (p) => p === python });
+    assert.deepEqual(ran.filter((c) => /python/i.test(c)), [path.win32.join(agentPythonDir(root), 'python.exe')]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("w7004/w10137: every pinned tool matches the repo's source, and claude is unpinned (tracks the Agent SDK) while staying in ROOT_TOOLS", () => {
   const sh = fs.readFileSync(path.join(import.meta.dirname, '..', 'scripts', 'worker', 'tools.sh'), 'utf8');
   const shVar = (k: string) => new RegExp(`^${k}=(\\S+)$`, 'm').exec(sh)?.[1];
-  const sdk = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'package.json'), 'utf8')) as { claudeCodeVersion: string };
+  const sdk = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'node_modules', '@anthropic-ai', 'claude-agent-sdk', 'package.json'), 'utf8')) as { claudeCodeVersion?: string };
+  assert.ok(sdk.claudeCodeVersion, 'Agent SDK declares claudeCodeVersion');
   for (const os of ['win32', 'darwin', 'linux'] as const) {
     const pins = PINNED_TOOLS[os];
     assert.equal(`v${pins.daemonNode}`, AGENT_NODE.version, os);
     assert.equal(`v${pins.agentNode}`, AGENT_NODE.version, os);
     assert.equal(pins.python, DAEMON_PYTHON.version, os);
-    assert.equal(pins.claude, sdk.claudeCodeVersion, os);
+    assert.equal(pins.claude, undefined, `${os}: claude is not hardcoded in PINNED_TOOLS (w10137)`);
+    assert.ok(ROOT_TOOLS[os].includes('claude'), `${os}: claude stays in ROOT_TOOLS so agents run it from ffw`);
     assert.ok(ROOT_TOOLS[os].includes('uv') && ROOT_TOOLS[os].includes('gh'), os);
     assert.equal(pins.gh, PINNED_GH.version, os);
     assert.equal(pins.agy, PINNED_AGY.version, os);
@@ -210,9 +239,9 @@ test('w7004: pinnedToolsLine names each tool off its pin or not run from the roo
   const b = (tools: Record<string, string>) => ({ tools, flags: {} });
   assert.equal(
     pinnedToolsLine('win32', b({ claude: '2.1.312', 'claude.from': 'profile', uv: '0.11.26', 'uv.from': 'profile', gh: '2.102.0', 'gh.from': 'system', python: '3.13.17', 'python.from': 'ffw' })),
-    'off the pins: claude 2.1.312, not the pinned 2.1.323, from profile; gh 2.102.0, not the pinned 2.106.0, from system; uv 0.11.26, not the pinned 0.13.10, from profile',
+    'off the pins: gh 2.102.0, not the pinned 2.106.0, from system; uv 0.11.26, not the pinned 0.13.10, from profile; claude from profile',
   );
-  assert.equal(pinnedToolsLine('win32', b({ claude: '2.1.323', 'claude.from': 'ffw', git: '2.56.1.windows.1', 'git.from': 'ffw' })), undefined);
+  assert.equal(pinnedToolsLine('win32', b({ claude: '2.1.355', 'claude.from': 'ffw', git: '2.56.1.windows.1', 'git.from': 'ffw' })), undefined);
   // git and bash from the system are expected on a Mac or Linux, and their version has no pin there.
   assert.equal(pinnedToolsLine('linux', b({ git: '2.43.0', 'git.from': 'system', bash: '5.2', 'bash.from': 'system' })), undefined);
   assert.equal(pinnedToolsLine('darwin', b({ daemonNode: '26.5.0' })), 'off the pins: daemonNode 26.5.0, not the pinned 24.22.1');
@@ -308,7 +337,7 @@ test('w7004 step 5: every claude the daemon picks for its agents (Medium, the Lo
   const uses = src.split('\n').filter((l) => /this\.cfg\.claude\b/.test(l));
   assert.equal(uses.length, 2, `only agentClaude() reads daemon.json claude: ${uses.join(' | ')}`);
   assert.ok(src.includes('(spec.claudeExecutable ?? this.agentClaude())'), 'Medium agents');
-  assert.ok(src.includes('const sdkClaude = this.agentClaude() ?? '), 'the Low copy');
+  assert.ok(src.includes('return this.agentClaude() ?? '), 'the Low copy');
   assert.ok(src.includes('this.probes.usage(this.agentClaude())'), 'the usage probe');
   assert.ok(src.includes("run(agentClaude(this.agentClaude()), ['--version']") && src.includes('claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null })'), 'the hello and baseline probes');
   assert.ok(src.includes("const off = this.cfg.pinnedClaude === 'off';"), 'the emergency switch');
@@ -403,4 +432,50 @@ test("w7004: the baseline's rustc and cargo lines use the daemon's decision, nev
   assert.ok(ran.includes('X:/w/rustc.exe') && ran.includes('X:/w/cargo.exe'));
   const src = fs.readFileSync(path.join(import.meta.dirname, 'daemon.ts'), 'utf8');
   assert.equal(src.split('rust: this.pinnedRustDecision() ?? null').length - 1, 2, 'both daemon probes pass it');
+});
+
+test("w11555, w11612: the agents' own git and bash are asked for their versions without this daemon's tokens", async () => {
+  const kept = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = 'secret';
+  try {
+    const seen: { cmd: string; env?: NodeJS.ProcessEnv }[] = [];
+    await probeBaseline({
+      run: async (cmd: string, _a: string[], o: { env?: NodeJS.ProcessEnv }) => (seen.push({ cmd, env: o.env }), { code: 0, stdout: '1.2.3', stderr: '' }),
+      cfg: {}, root: 'F:/ffw', claude: 'claude', platform: 'win32', env: {}, exists: () => true,
+    } as never);
+    for (const exe of [/git\.exe$/, /bash\.exe$/]) {
+      const at = seen.find((s) => exe.test(s.cmd));
+      assert.ok(at?.env, `${exe}: ${seen.map((s) => s.cmd).join()}`);
+      assert.equal(at.env.GH_TOKEN, undefined, at.cmd);
+    }
+  } finally {
+    if (kept === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = kept;
+  }
+});
+
+test("w11616: the agents' git and bash start as agentGitStart says, or not at all; no other tool does", async () => {
+  const probe = async (agentGitStart: (argv: string[]) => string[] | undefined) => {
+    const ran: string[][] = [];
+    const run = async (cmd: string, args: string[]) => (ran.push([cmd, ...args]), { code: 0, stdout: '1.2.3', stderr: '' });
+    const { tools } = await probeBaseline({ run, agentGitStart, cfg: {}, root: 'F:/ffw', claude: 'claude', platform: 'win32', env: {}, exists: () => true } as never);
+    return { ran, tools };
+  };
+  const low = await probe((argv) => lowStart('LOW', argv));
+  const through = low.ran.filter((a) => a[0] === 'LOW').map((a) => a.slice(4));
+  assert.deepEqual(through.map((a) => [path.basename(a[0].replaceAll('\\', '/')), ...a.slice(1)]).sort(), [['bash.exe', '--version'], ['git.exe', '--version']]);
+  assert.deepEqual([low.tools.git, low.tools.bash], ['1.2.3', '1.2.3']);
+  assert.ok(!low.ran.some((a) => a[0] !== 'LOW' && /(git|bash)\.exe$/.test(a[0])));
+  const none = await probe(() => undefined);
+  assert.deepEqual([none.tools.git, none.tools.bash], [AGENT_GIT_NO_NODE, AGENT_GIT_NO_NODE]);
+  assert.ok(!none.ran.some((a) => /(git|bash)\.exe$/.test(a[0])));
+});
+
+test("w11612: the agents' Git with a problem is not run, only named; a light project daemon probes the main install's", () => {
+  const at = (o: Parameters<typeof toolCommands>[0]) => toolCommands({ platform: 'win32', env: {}, ...o });
+  const refused = at({ root: 'F:/ffw', exists: () => true, gitProblem: () => 'a link' });
+  for (const n of ['git', 'bash']) assert.deepEqual(refused[n], ['', [AGENT_GIT_REFUSED]]);
+  const light = at({ root: 'F:/ff-x', parentRoot: 'F:/ffw', exists: (p) => path.resolve(p).startsWith(path.resolve('F:/ffw') + path.sep) });
+  assert.match(light.git[0], /ffw[\\/]tools[\\/]git[\\/]cmd[\\/]git\.exe$/);
+  assert.match(light.bash[0], /ffw[\\/]tools[\\/]git[\\/]bin[\\/]bash\.exe$/);
 });

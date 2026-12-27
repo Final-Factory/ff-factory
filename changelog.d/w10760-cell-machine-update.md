@@ -1,0 +1,1 @@
+- w10760: Support daemon-link `machine_update` with `project` (for project cells over the signed hub↔cell `/internal/machine-update` and `/internal/machine-update-status` channel) and `install_tools: true` (runs `form: 'tools'` after `update` and restarts the daemon so it picks up newly installed pinned binaries such as `agy`).

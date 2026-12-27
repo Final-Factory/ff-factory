@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { acceptsGzip, gzippedFile } from './compress.ts';
+import { fileKey } from './fileStamps.ts';
 import { BUILD_META } from '../shared/freshness.ts';
 
 const TYPES: Record<string, string> = {
@@ -26,21 +27,22 @@ export const IMMUTABLE = 'public, max-age=31536000, immutable';
 /** Kept, but asked about again before each use: an unchanged file costs a 304. */
 export const REVALIDATE = 'no-cache';
 
-const builds = new Map<string, { mtimeMs: number; size: number; html: string; build: string }>();
+const builds = new Map<string, { of: string; html: string; build: string }>();
 
 /** index.html as built, and its build id (a hash of it: it names every hashed bundle); re-read when the file changes. */
 function readIndex(webDir: string): { html: string; build: string } | undefined {
   const file = path.join(webDir, 'index.html');
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(file);
-  } catch {
-    return undefined;
-  }
+  const of = fileKey(file);
+  if (of === 'missing') return undefined;
   const hit = builds.get(file);
-  if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit;
-  const html = fs.readFileSync(file, 'utf8');
-  const entry = { mtimeMs: stat.mtimeMs, size: stat.size, html, build: crypto.createHash('sha256').update(html).digest('hex').slice(0, 12) };
+  if (hit && hit.of === of) return hit;
+  let html: string;
+  try {
+    html = fs.readFileSync(file, 'utf8');
+  } catch {
+    return undefined; // gone since the last look: a build is replacing it
+  }
+  const entry = { of, html, build: crypto.createHash('sha256').update(html).digest('hex').slice(0, 12) };
   builds.set(file, entry);
   return entry;
 }
@@ -127,6 +129,9 @@ function etagMatches(header: string | undefined, etag: string): boolean {
   return !!header && header.split(',').some((t) => t.trim().replace(/^W\//, '') === etag);
 }
 
+/** Whether `file` is `dir` or inside it: a folder beside `dir` whose name starts with `dir`'s is outside (w8916). */
+export const insideDir = (dir: string, file: string): boolean => file === dir || file.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep);
+
 /** Serves a file of the built web UI; any other path is the app (index.html), except a missing bundle. */
 export async function serveStatic(webDir: string, req: http.IncomingMessage, url: URL, res: http.ServerResponse, brand?: WebBrand) {
   let file: string;
@@ -136,11 +141,13 @@ export async function serveStatic(webDir: string, req: http.IncomingMessage, url
     res.writeHead(400, { 'content-type': 'text/plain' });
     return res.end('bad request');
   }
-  if (!file.startsWith(webDir)) {
+  if (!insideDir(path.normalize(webDir), file)) {
     res.writeHead(403, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({ error: 'forbidden' }));
   }
-  const missing = !fs.existsSync(file) || fs.statSync(file).isDirectory();
+  // w11167: looked at off the event loop: every page load comes here, and a slow disk under the app folder held the whole portal
+  const st = await fs.promises.stat(file).catch(() => undefined);
+  const missing = !st || st.isDirectory();
   // A page from an older build asking for one of its bundles that a rebuild removed: index.html in its place
   // would fail as a script with a MIME error, which the page cannot tell from a network error.
   if (missing && url.pathname.startsWith('/assets/')) {
@@ -149,7 +156,7 @@ export async function serveStatic(webDir: string, req: http.IncomingMessage, url
   }
   if (missing || file === path.join(webDir, 'index.html')) return serveIndex(webDir, req, res, brand);
   if (brand && path.extname(file) === '.webmanifest') {
-    const body = Buffer.from(brandedManifest(fs.readFileSync(file, 'utf8'), brand));
+    const body = Buffer.from(brandedManifest(await fs.promises.readFile(file, 'utf8'), brand));
     res.writeHead(200, { 'content-type': TYPES['.webmanifest'], 'cache-control': REVALIDATE, 'content-length': body.length });
     return res.end(body);
   }
@@ -158,7 +165,7 @@ export async function serveStatic(webDir: string, req: http.IncomingMessage, url
     'cache-control': file.includes(`${path.sep}assets${path.sep}`) ? IMMUTABLE : REVALIDATE,
   };
   // The bundle and styles gzipped (made once per build, server/compress.ts).
-  const gz = acceptsGzip(req.headers['accept-encoding']) ? await gzippedFile(file, fs.statSync(file)) : undefined;
+  const gz = acceptsGzip(req.headers['accept-encoding']) ? await gzippedFile(file, st) : undefined;
   if (gz) {
     res.writeHead(200, { ...headers, 'content-encoding': 'gzip', vary: 'Accept-Encoding', 'content-length': gz.length });
     return res.end(gz);

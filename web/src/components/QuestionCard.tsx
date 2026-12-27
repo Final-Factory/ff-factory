@@ -50,12 +50,12 @@ export function Previews({ media, session, base }: { media: CardMedia[]; session
         </figure>
       ))}
       {stills.map(({ m, it }, i) => (
-        // w6825: the file's name under the still, as under a clip, so a still that is still loading is not a blank frame.
+        // w6825 + w9238: show the still's caption (what to look at and which side is which), falling back to its filename.
         <figure key={m.url} className="qc-still-fig">
           <button type="button" className="qc-thumb" data-testid="qc-still" title={`${it.name}: open full size`} aria-label={`Open ${it.name} full size`} onClick={() => openLightbox(stills.map((x) => x.it), i)}>
             <img ref={watchStill('card')} src={it.src} alt={it.name} loading="eager" onError={(e) => (reportStill(e.currentTarget, 'card', 'error'), lost(m.url))} />
           </button>
-          <figcaption className="small dim qc-cap">{m.url.split(/[\\/]/).pop()}</figcaption>
+          <figcaption className="small dim qc-cap">{it.name}</figcaption>
         </figure>
       ))}
     </div>

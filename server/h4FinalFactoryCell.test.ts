@@ -5,8 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { checkState } from './store.ts';
+import { SCRUB_MARKER } from './scrubSecrets.ts';
 import { Vault } from './vault.ts';
-import { H4_REPORT, applyH4Split, h4CountsProblem, joinH4Cell, planH4Split } from './h4FinalFactoryCell.ts';
+import { H4_REPORT, applyH4Split, h4CountsProblem, planH4Split } from './h4FinalFactoryCell.ts';
+import { joinH4Cell } from './h4Join.ts';
+import { ReportStore } from './reports.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
 
 function tmpDir(prefix: string): string {
@@ -18,8 +21,6 @@ function makeFixture(hubRoot: string) {
   const cfgDir = path.join(hubRoot, 'config');
   const secrets = path.join(hubRoot, 'secrets');
   fs.mkdirSync(path.join(data, 'transcripts'), { recursive: true });
-  fs.mkdirSync(path.join(data, 'reports', 'r10'), { recursive: true });
-  fs.mkdirSync(path.join(data, 'reports', 'r11'), { recursive: true });
   fs.mkdirSync(path.join(data, 'orchestrator-memory', 'portal-person-ben'), { recursive: true });
   fs.mkdirSync(path.join(data, 'orchestrator-memory', 'person-ben'), { recursive: true });
   fs.mkdirSync(cfgDir, { recursive: true });
@@ -27,6 +28,7 @@ function makeFixture(hubRoot: string) {
 
   // H3 marker
   fs.writeFileSync(path.join(data, W8945_REPORT), '# w8945 done\n');
+  fs.writeFileSync(path.join(data, SCRUB_MARKER), '{"done":true}');
   fs.writeFileSync(path.join(data, 'claude-lending.json'), JSON.stringify({ choices: { ben: { wingman: true } } }, null, 2));
   fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ port: 8787, publicUrl: 'https://hub.example', repo: { url: '', basePath: path.join(hubRoot, 'base') }, providers: { ffbox: { enabled: true } } }, null, 2));
 
@@ -75,7 +77,7 @@ function makeFixture(hubRoot: string) {
         { id: 'del-hub', workId: 'w8946' },
         { id: 'del-ff', workId: 'w8950' },
       ],
-      machines: [{ id: 'beast', online: true, ssh: { host: '100.1.2.3', user: 'ben' } }],
+      machines: [{ id: 'beast', online: true, ssh: { host: '100.1.2.3', user: 'ben' }, ciRunners: { at: '2026-12-25T22:06:11Z', runners: [] }, ciRunnerCounts: {}, runnerHold: { why: 'h' } }],
       settings: { heartbeatMinutes: 15, dismissedEvents: ['e1'] },
     }),
   );
@@ -91,9 +93,11 @@ function makeFixture(hubRoot: string) {
   fs.writeFileSync(path.join(data, 'timers.json'), JSON.stringify({ timers: [{ id: 't1', owner: 's-p-hub' }, { id: 't2', owner: 's-p-ff' }] }));
   fs.writeFileSync(path.join(data, 'wakes.json'), JSON.stringify({ 's-hub-w1': { at: 1 }, 's-ff-w1': { at: 2 } }));
 
-  // Reports
-  fs.writeFileSync(path.join(data, 'reports', 'r10', 'meta.json'), JSON.stringify({ id: 'r10', request: 'w8946' }));
-  fs.writeFileSync(path.join(data, 'reports', 'r11', 'meta.json'), JSON.stringify({ id: 'r11', request: 'w8950' }));
+  // Reports r1 to r4, filed by the real store (w11551: a file no report has was made up here, and read by the split).
+  const reports = new ReportStore(data);
+  for (const [id, title] of [['w8946', 'H4'], ['w8950', 'Game'], ['w1', 'FF Factory: closed long ago'], ['w2', 'Belts, closed long ago']]) {
+    reports.file({ title: `About ${id}`, kind: 'investigation', body: `Text of ${id}.` }, { id, title, requesters: [] }, undefined);
+  }
 
   // API keys: 1 user MCP key + 1 nightly scoped key
   fs.writeFileSync(
@@ -108,12 +112,16 @@ function makeFixture(hubRoot: string) {
 }
 
 describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --apply / --join)', () => {
-  it('dry-run writes nothing; --apply splits real array-shaped state.json, preserves byte-for-byte vault & agy-ben on hub only, and --join merges back with zero loss', () => {
+  it('dry-run writes nothing; --apply splits real array-shaped state.json, preserves byte-for-byte vault & agy-ben on hub only, and --join merges back with zero loss', async () => {
     const base = tmpDir('ff-w8946-mig-');
     const hubRoot = path.join(base, 'hub');
     const ffRoot = path.join(base, 'ff-cell');
     try {
       const { keyFile } = makeFixture(hubRoot);
+      // The base clone's links stay as git has them (w11565); Windows needs a right to make one.
+      fs.mkdirSync(path.join(hubRoot, 'base'), { recursive: true });
+      fs.writeFileSync(path.join(hubRoot, 'base', 'CLAUDE.md'), 'x');
+      if (process.platform !== 'win32') fs.symlinkSync('CLAUDE.md', path.join(hubRoot, 'base', 'AGENTS.md'));
       const lendingShaBefore = createHash('sha256').update(fs.readFileSync(path.join(hubRoot, 'data', 'claude-lending.json'))).digest('hex');
 
       // 1. Dry run writes nothing
@@ -134,9 +142,18 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
       assert.equal(fs.existsSync(ffRoot), false, 'dry run must not create ffRoot');
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), false, 'dry run must not write H4 marker');
 
+      // w11545: a split that does not say what happens to each computer changes nothing.
+      for (const computers of [undefined, 'm9=1/1']) await assert.rejects(() => applyH4Split(hubRoot, ffRoot, { port: 7411, agyOwner: 'hub', onCopy: true, computers }), /computer/);
+      assert.equal(fs.existsSync(ffRoot), false);
+      assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), false);
+
       // 2. Apply split
-      const applied = applyH4Split(hubRoot, ffRoot, { port: 7411, agyOwner: 'hub', onCopy: true });
+      const applied = await applyH4Split(hubRoot, ffRoot, { port: 7411, agyOwner: 'hub', onCopy: true, computers: 'beast=12/6' });
+      if (process.platform !== 'win32') assert.equal(fs.readlinkSync(path.join(ffRoot, 'base', 'AGENTS.md')), 'CLAUDE.md');
       assert.deepEqual(applied.problems, []);
+      const record = JSON.parse(fs.readFileSync(path.join(hubRoot, 'data', 'projects.json'), 'utf8')).projects.find((p: any) => p.id === 'final-factory');
+      assert.deepEqual(record.machines, { beast: { cap: 12, reserve: 6, profile: 'full', pendingAssign: true } }, 'queued as full: it connects at its next hello');
+      assert.match(fs.readFileSync(path.join(hubRoot, 'data', H4_REPORT), 'utf8'), /Computers queued for the cell: beast 12\/6; left with the portal: none/);
       assert.ok(applied.backupDir && fs.existsSync(applied.backupDir));
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), true);
 
@@ -151,6 +168,10 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
       assert.deepEqual(ffStateAfter.delegations.map((d: any) => d.id), ['del-ff']);
       assert.equal(ffStateAfter.machines[0].ssh, undefined, 'ff machine records must strip ssh');
       assert.equal(ffStateAfter.machines[0].online, false);
+      for (const k of ['ciRunners', 'ciRunnerCounts', 'runnerHold']) assert.equal(k in ffStateAfter.machines[0], false, `${k} stays the main portal's (w11634)`);
+
+      // w11540: both sides know the secret scrub is done, so a new cell does not read every transcript again at its start.
+      for (const root of [hubRoot, ffRoot]) assert.equal(fs.readFileSync(path.join(root, 'data', SCRUB_MARKER), 'utf8'), '{"done":true}');
 
       // Compressed hub transcript (.jsonl.gz + .tail) stays on hub, not moved to ff cell
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', 'transcripts', 's-hub-w1.jsonl.gz')), true);
@@ -179,6 +200,12 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
       const ffKeys = JSON.parse(fs.readFileSync(path.join(ffRoot, 'data', 'api-keys.json'), 'utf8'));
       assert.deepEqual(ffKeys.map((k: any) => k.name), ['nightly']);
 
+      // w11590: Final Factory's portal goes on with numbers of its own; the hub's counter and every old id stay.
+      assert.deepEqual(record.requestNumbers, { from: 100_000, to: 199_999, usedBefore: 9000 });
+      assert.equal(JSON.parse(fs.readFileSync(path.join(hubRoot, 'data', 'work.json'), 'utf8')).seq, 9000);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(ffRoot, 'data', 'work.json'), 'utf8')).seq, 99_999, 'its next request is w100000');
+      assert.equal(applied.ff.workSeq, 99_999);
+
       // Verify hub config & projects.json updated
       const hubCfg = JSON.parse(fs.readFileSync(path.join(hubRoot, 'config', 'config.json'), 'utf8'));
       assert.equal(hubCfg.hub.finalFactoryCell, true);
@@ -202,7 +229,7 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
       assert.equal(joined.mergedWork, 6);
       assert.equal(joined.mergedSessions, 8);
       assert.equal(joined.mergedVault, 3);
-      assert.equal(joined.mergedReports, 2);
+      assert.equal(joined.mergedReports, 4);
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', 'transcripts', 's-post-ff.jsonl')), true);
       assert.equal(fs.existsSync(path.join(hubRoot, 'data', H4_REPORT)), false);
 
@@ -224,5 +251,23 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
     const zero = { ...c, work: 0, sessions: 0 };
     const problems = h4CountsProblem(c, c, zero, [], ['s-missing'], [], [], [], []);
     assert.ok(problems.some((p) => p.includes('dangling hub sessionIds: s-missing')));
+  });
+});
+
+describe('w11551: the split and the reports', () => {
+  it('sends each report where its request goes, by its title once the ledger dropped the request, and each portal lists its own', async () => {
+    const base = tmpDir('ff-w11551-');
+    const [hub, ff] = [path.join(base, 'hub'), path.join(base, 'ff-cell')];
+    try {
+      makeFixture(hub);
+      const r = await applyH4Split(hub, ff, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
+      assert.deepEqual(r.problems, []);
+      const list = (root: string) => new ReportStore(path.join(root, 'data')).list().map((x) => `${x.id} ${x.workId}`).sort();
+      assert.deepEqual(list(hub), ['r1 w8946', 'r3 w1']);
+      assert.deepEqual(list(ff), ['r2 w8950', 'r4 w2']);
+      assert.match(fs.readFileSync(path.join(hub, 'data', 'reports', 'r1', 'rev-1.md'), 'utf8'), /Text of w8946/);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   });
 });

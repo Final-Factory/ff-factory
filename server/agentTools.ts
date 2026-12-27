@@ -247,6 +247,8 @@ export async function publishAgentTools(root: string, d: PublishDeps, o: { claud
   claudeFirstPath(env, o.claude, d.home, d.platform);
   // final-factory-agents is public: no credential helper, no prompt (an ssh session reaches no keychain, w613).
   const anon = ['-c', 'credential.helper=', '-c', 'credential.interactive=never'];
+  // A stalled GitHub transfer fails fast instead of hanging until the 5-minute timeout (w11376).
+  const lowSpeed = ['-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=30'];
 
   // w5597: FF Factory's checkout and this run's fresh clone live in <root>/tools-medium, a root child no worker fence lets a
   // worker write (claudeHome.ts MEDIUM_ONLY_CHILDREN). The old <root>/tools/final-factory-agents, which workers can write, is
@@ -266,7 +268,7 @@ export async function publishAgentTools(root: string, d: PublishDeps, o: { claud
     const emptyGlobal = path.join(tmp, 'gitconfig');
     fs.writeFileSync(emptyGlobal, '');
     const cleanEnv: NodeJS.ProcessEnv = { ...env, GIT_CONFIG_GLOBAL: emptyGlobal, GIT_NO_REPLACE_OBJECTS: '1', GIT_TEMPLATE_DIR: '', ...(d.platform === 'win32' ? {} : { GIT_CONFIG_NOSYSTEM: '1' }) };
-    const git = (args: string[], cwd?: string, timeoutMs = 5 * 60_000) => d.exec('git', [...anon, '-c', `core.hooksPath=${noHooks}`, ...args], { env: cleanEnv, timeoutMs, ...(cwd ? { cwd } : {}) });
+    const git = (args: string[], cwd?: string, timeoutMs = 5 * 60_000) => d.exec('git', [...anon, '-c', `core.hooksPath=${noHooks}`, ...lowSpeed, ...args], { env: cleanEnv, timeoutMs, ...(cwd ? { cwd } : {}) });
 
     const fresh = '; this run publishes from a fresh clone';
     const clone = async (again: string) => {

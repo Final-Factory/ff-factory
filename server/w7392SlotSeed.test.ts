@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CARRIED_MARKER, carrySettings, ensureSlotHome, inSlotHome, moveClaudeHome, MEDIUM_VAR, NotOwnFile, readOwnJson, seedSlotPlugins, SLOT_HOME_VAR, slotHomeReady, slotStageDir, stageLabels, startSlotHomes } from './claudeHome.ts';
 import { isLink } from './fsLink.ts';
+import { pluginEnv } from './pluginPaths.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -267,7 +268,12 @@ test('w7408: one backup per slot, the stage folder gone after each seed, and the
     assert.match(seedSlotPlugins(dir, w.shared, w.medium) ?? '', /^plugins seeded from /);
   }
   assert.deepEqual(fs.readdirSync(slotStageDir(w.shared)), ['agent12.replaced'], 'no stage folder left, one backup');
-  assert.equal(fs.readFileSync(path.join(slotStageDir(w.shared), 'agent12.replaced', 'cache', 'final-factory-agents', 'ff-agents', '0.2.0', 'skills', 'a', 'SKILL.md'), 'utf8'), 'ff-agents 0.2.0');
+  // w9921: the version the replaced folder named (0.2.0) is kept beside the new one for the agents running on it; the backup
+  // holds the rest (0.1.0, carried by the first seed and named by nothing since)
+  const cache = (base: string, v: string) => path.join(base, 'cache', 'final-factory-agents', 'ff-agents', v, 'skills', 'a', 'SKILL.md');
+  assert.equal(fs.readFileSync(cache(path.join(dir, 'plugins'), '0.2.0'), 'utf8'), 'ff-agents 0.2.0');
+  assert.equal(fs.readFileSync(cache(path.join(slotStageDir(w.shared), 'agent12.replaced'), '0.1.0'), 'utf8'), 'ff-agents 0.1.0');
+  assert.equal(fs.existsSync(cache(path.join(dir, 'plugins'), '0.1.0')), false);
   const j = JSON.parse(fs.readFileSync(path.join(dir, 'plugins', 'installed_plugins.json'), 'utf8')) as { plugins: Record<string, { installPath: string }[]> };
   for (const list of Object.values(j.plugins)) for (const e of list) assert.ok(e.installPath.startsWith(path.join(dir, 'plugins') + path.sep), e.installPath);
 });
@@ -328,4 +334,52 @@ test('w7400: the writes run in a child whose working folder is the home, never i
   assert.equal(slotHomeReady(made.dir, w.shared), true);
   // a ready home needs no child at all
   assert.deepEqual(ensureSlotHome(w.shared, 'agent10', undefined, Date.now(), w.medium)!.did, []);
+});
+
+test('w9921: the ff-agents version running agents loaded stays beside the new one, so their FF_SKILLS still leads to its scripts', () => {
+  // BEAST slot2/slot4 and biscuit slot1, 2026-12-19: FF_SKILLS named ff-agents 1.37.202, gone after 1.37.204 was published.
+  const w = world();
+  install(w.shared, { 'ff-agents': '1.37.204', 'ff-speckit': '2.0.0' });
+  install(w.medium, { 'ff-agents': '1.37.204', 'ff-speckit': '2.0.0' });
+  const dir = ensureSlotHome(w.shared, 'slot2', undefined)!.dir;
+  install(dir, { 'ff-agents': '1.37.202', 'ff-speckit': '2.0.0' });
+  const skills = pluginEnv({ env: { CLAUDE_CONFIG_DIR: dir }, home: w.base }).FF_SKILLS!;
+  assert.equal(path.basename(path.dirname(skills)), '1.37.202');
+  const said = seedSlotPlugins(dir, w.shared, w.medium) ?? '';
+  assert.match(said, /^plugins seeded from .*ff-agents 1\.37\.202, which its running agents loaded, kept beside the new plugins/);
+  assert.equal(slotHomeReady(dir, w.shared), true);
+  assert.equal(fs.readFileSync(path.join(skills, 'a', 'SKILL.md'), 'utf8'), 'ff-agents 1.37.202', 'the running agent finds its scripts');
+  // A new launch reads the new version
+  assert.equal(path.basename(path.dirname(pluginEnv({ env: { CLAUDE_CONFIG_DIR: dir }, home: w.base }).FF_SKILLS!)), '1.37.204');
+});
+
+test("w9921: a link on the loaded version's path is never followed: nothing is carried, and the seed still lands", (t) => {
+  const w = world();
+  const dir = ensureSlotHome(w.shared, 'agent21', undefined)!.dir;
+  install(dir, { 'ff-agents': '0.9.0' });
+  const outside = path.join(w.base, 'outside');
+  fs.mkdirSync(path.join(outside, '0.9.0', 'skills'), { recursive: true });
+  const ff = path.join(dir, 'plugins', 'cache', 'final-factory-agents', 'ff-agents');
+  fs.rmSync(ff, { recursive: true });
+  try {
+    fs.symlinkSync(outside, ff, 'junction');
+  } catch {
+    t.skip('no links here');
+    return;
+  }
+  const said = seedSlotPlugins(dir, w.shared, w.medium) ?? '';
+  assert.match(said, /^plugins seeded from /);
+  assert.doesNotMatch(said, /which its running agents loaded/);
+  assert.equal(fs.existsSync(path.join(outside, '0.9.0', 'skills')), true, 'what the link leads to is untouched');
+  assert.equal(fs.existsSync(path.join(dir, 'plugins', 'cache', 'final-factory-agents', 'ff-agents', '0.9.0')), false);
+});
+
+test('w9921: pluginEnv falls back to the newest installed version when the one installed_plugins.json names is gone', () => {
+  const base = tmpDir('w9921-');
+  install(base, { 'ff-agents': '1.37.202' });
+  const cache = path.join(base, 'plugins', 'cache', 'final-factory-agents', 'ff-agents');
+  fs.rmSync(path.join(cache, '1.37.202'), { recursive: true });
+  for (const v of ['1.37.99', '1.37.204', '1.37.203']) fs.mkdirSync(path.join(cache, v, 'skills'), { recursive: true });
+  fs.mkdirSync(path.join(cache, '1.38.0'));  // no skills folder: not a plugin
+  assert.deepEqual(pluginEnv({ env: { CLAUDE_CONFIG_DIR: base }, home: base }), { FF_AGENTS_PLUGIN: path.join(cache, '1.37.204'), FF_SKILLS: path.join(cache, '1.37.204', 'skills') });
 });

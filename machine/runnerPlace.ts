@@ -20,6 +20,7 @@
 // An ffu runner is one whose .runner (the runner's own registration file, written by config.cmd / config.sh) names the
 // organisation runner group ffu-machines or the Final-Factory/ffu repository (w6824); the game repo's runners and any
 // other repository's are left out.
+import { offLoop } from '../server/fsChecks.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
@@ -63,6 +64,18 @@ export function readRegistration(root: string, read: (p: string) => string = rea
   } catch {
     return undefined;
   }
+}
+
+/** readRegistration, with the file read off the event loop (w10397: this read held LothDesktop's daemon for 61.5 s). */
+export async function readRegistrationOffLoop(root: string): Promise<RunnerRegistration | undefined> {
+  const text = await offLoop('readRegularText', path.join(root, '.runner')).catch(() => undefined);
+  return text === undefined ? undefined : readRegistration(root, () => text);
+}
+
+/** Whether a listener outside `root` (`elsewhere`) runs under the registration `name`: its twin, so `root` is not started. */
+export async function twinRuns<L extends { root: string }>(listeners: L[], elsewhere: (l: L) => boolean, name: string, agentName?: (root: string) => string | undefined | Promise<string | undefined>): Promise<boolean> {
+  for (const l of listeners) if (elsewhere(l) && (await agentName?.(l.root)) === name) return true;
+  return false;
 }
 
 /** Whether a registration is an ffu runner's: the org group ffu-machines, or the Final-Factory/ffu repository. */
@@ -197,7 +210,7 @@ export interface RunnerPlaceDeps {
   runners(): Promise<PlacedRunner[]>;
   /** Whether this instance owns the runner (machine/runnerOwner.ts); another instance's is not its to judge. */
   owns(root: string): boolean;
-  registration(root: string): RunnerRegistration | undefined;
+  registration(root: string): RunnerRegistration | undefined | Promise<RunnerRegistration | undefined>;
   /** Whether a path exists (a re-place target already taken). */
   exists?(p: string): boolean;
   log(text: string): void;
@@ -279,7 +292,7 @@ export class RunnerPlace {
     const found: PlaceFinding[] = [];
     let moved = false;
     for (const r of await this.d.runners()) {
-      const reg = this.d.registration(r.root);
+      const reg = await this.d.registration(r.root);
       if (!isFfuRunner(reg) || !this.d.owns(r.root)) continue;
       if (placedInside(r.root, wr, p)) continue;
       const target = placeTarget(r, reg, wr, p);

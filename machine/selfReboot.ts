@@ -47,6 +47,37 @@ export function writeAlive(logsDir: string, linked: boolean, now = new Date(), p
   fs.renameSync(tmp, file);
 }
 
+/**
+ * w9796: writeAlive off the event loop. On BEAST's F: (a ReFS Dev Drive) the sync write held the daemon 26.4 s, 5.9 s and
+ * 5.9 s (daemon.log stall profiles, 2026-12-18). One write at a time, to a temp file of its own, renamed over the heartbeat;
+ * a beat asked for while one is written is skipped (the next one, 30 s on, is newer). Never rejects: a failed write leaves
+ * no temp file, and the supervisor then sees no working daemon, as when the sync write threw. Resolves true when written.
+ */
+let aliveWriting: Promise<boolean> | undefined;
+let aliveSeq = 0;
+export function writeAliveAsync(logsDir: string, linked: boolean, now = new Date(), portalUnreachable?: PortalUnreachable): Promise<boolean> {
+  if (aliveWriting) return aliveWriting.then(() => false);
+  const file = path.join(logsDir, DAEMON_ALIVE);
+  const tmp = `${file}.${process.pid}.${++aliveSeq}.tmp`;
+  const text = JSON.stringify({ pid: process.pid, at: now.toISOString(), linked, ...(!linked && portalUnreachable ? { portalUnreachable } : {}) });
+  aliveWriting = (async () => {
+    try {
+      await fs.promises.writeFile(tmp, text);
+      await fs.promises.rename(tmp, file);
+      return true;
+    } catch {
+      await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+      return false;
+    }
+  })().finally(() => (aliveWriting = undefined));
+  return aliveWriting;
+}
+
+/** w9796: resolves once the heartbeat write in flight (if any) is done; tests await it before they read or remove the folder. */
+export function aliveWritten(): Promise<void> {
+  return (aliveWriting ?? Promise.resolve(true)).then(() => undefined);
+}
+
 /** What the supervisor wrote (Windows), or why this machine is not eligible (macOS, Linux); undefined when there is nothing yet. */
 export function readSelfReboot(logsDir: string, platform: NodeJS.Platform = process.platform): SelfRebootInfo | undefined {
   if (platform !== 'win32') {
@@ -56,6 +87,16 @@ export function readSelfReboot(logsDir: string, platform: NodeJS.Platform = proc
   try {
     // Windows PowerShell 5.1's Set-Content -Encoding utf8 starts the file with a byte order mark.
     return sanitizeSelfReboot(JSON.parse(fs.readFileSync(path.join(logsDir, SELF_REBOOT_STATE), 'utf8').replace(/^﻿/, '')));
+  } catch {
+    return undefined;
+  }
+}
+
+/** readSelfReboot off the event loop (w9796): the same answer, the supervisor's file read with fs.promises. */
+export async function readSelfRebootAsync(logsDir: string, platform: NodeJS.Platform = process.platform): Promise<SelfRebootInfo | undefined> {
+  if (platform !== 'win32') return readSelfReboot(logsDir, platform);
+  try {
+    return sanitizeSelfReboot(JSON.parse((await fs.promises.readFile(path.join(logsDir, SELF_REBOOT_STATE), 'utf8')).replace(/^\uFEFF/, '')));
   } catch {
     return undefined;
   }

@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { run, type RunResult } from './proc.ts';
+import type { PortalGitAccess } from './portalGit.ts';
 import { secretIn } from './orchestratorMemory.ts';
 
 export type MemoryGitState =
@@ -28,11 +29,26 @@ export interface MemoryGitResult {
   detail?: string;
 }
 
+type GhRun = (cmd: string, args: string[], opts: { timeoutMs: number }) => Promise<RunResult>;
+
+/** The branch a project's cell pushes its memory to: `cell/<project>`; undefined on the main portal, which keeps its own (w11565). */
+export const memoryBranchOf = (cfg: { cellMode?: { project: string } }): string | undefined => (cfg.cellMode ? `cell/${cfg.cellMode.project}` : undefined);
+
 export interface MemoryGitOptions {
   /** Runs git; tests pass their own. */
-  git?: (args: string[], cwd: string) => Promise<RunResult>;
+  git?: (args: string[], cwd: string, env?: Record<string, string>) => Promise<RunResult>;
   /** Whether the remote is private: true, false, or undefined when nobody could tell. Default: GitHub, asked through `gh`. */
   isPrivate?: (remoteUrl: string) => boolean | undefined | Promise<boolean | undefined>;
+  /** Runs `gh` for the default isPrivate (w11565: a cell asks with its vault's token); default this account's own login. */
+  gh?: GhRun;
+  /** The credential for the push (w11565, server/portalGit.ts); default none, this account's own login. */
+  access?: (remoteUrl: string) => PortalGitAccess;
+  /**
+   * The branch on origin this memory is pushed to; default the one checked out. A project's cell has its own (w11565,
+   * memoryBranchOf): its memory began as a copy of the main portal's, repository included, and both keep committing. On one
+   * branch the second to push is refused for good, and a merge would carry one portal's deletions into the other's memory.
+   */
+  branch?: string;
   /** Who the commits are by, when the repository has no identity of its own. */
   identity?: { name: string; email: string };
 }
@@ -48,16 +64,16 @@ export function githubKey(url: string): string | undefined {
  * the main thread. Only a plain "true" counts: a repository that is missing, a remote that is not on GitHub and a `gh`
  * that is not logged in are all "could not tell", and what could not be told is not pushed.
  */
-async function githubPrivate(url: string): Promise<boolean | undefined> {
+async function githubPrivate(url: string, gh: GhRun = run): Promise<boolean | undefined> {
   const key = githubKey(url);
   if (!key) return undefined;
   const [, owner, name] = key.split('/');
-  const asked = await run('gh', ['api', `repos/${owner}/${name}`, '--jq', '.private'], { timeoutMs: 15_000 });
+  const asked = await gh('gh', ['api', `repos/${owner}/${name}`, '--jq', '.private'], { timeoutMs: 15_000 });
   const answer = asked.code === 0 ? asked.stdout.trim() : '';
   return answer === 'true' ? true : answer === 'false' ? false : undefined;
 }
 
-const defaultGit = (args: string[], cwd: string) => run('git', args, { cwd, timeoutMs: 60_000 });
+const defaultGit = (args: string[], cwd: string, env?: Record<string, string>) => run('git', args, { cwd, timeoutMs: 60_000, ...(env ? { env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env } } : {}) });
 
 const lastLine = (r: RunResult) => (r.stderr || r.stdout).trim().split('\n').pop() ?? '';
 
@@ -94,7 +110,7 @@ function changedPaths(porcelain: string): string[] {
  */
 export async function versionMemory(root: string, o: MemoryGitOptions = {}): Promise<MemoryGitResult> {
   const git = o.git ?? defaultGit;
-  const isPrivate = o.isPrivate ?? githubPrivate;
+  const isPrivate = o.isPrivate ?? ((url: string) => githubPrivate(url, o.gh));
   const none = (state: MemoryGitState, detail?: string): MemoryGitResult => ({ state, files: [], held: [], detail });
   if (!fs.existsSync(path.join(root, '.git'))) return none('not-a-repo');
   const top = await git(['rev-parse', '--show-toplevel'], root);
@@ -105,8 +121,9 @@ export async function versionMemory(root: string, o: MemoryGitOptions = {}): Pro
     if ((await git(['rev-parse', '-q', '--verify', 'HEAD'], root)).code !== 0) return 0;
     const branch = (await git(['rev-parse', '--abbrev-ref', 'HEAD'], root)).stdout.trim();
     if (!branch || branch === 'HEAD') return 0;
-    if ((await git(['rev-parse', '-q', '--verify', `refs/remotes/origin/${branch}`], root)).code !== 0) return 1;
-    const count = await git(['rev-list', '--count', `refs/remotes/origin/${branch}..HEAD`], root);
+    const there = `refs/remotes/origin/${o.branch ?? branch}`;
+    if ((await git(['rev-parse', '-q', '--verify', there], root)).code !== 0) return 1;
+    const count = await git(['rev-list', '--count', `${there}..HEAD`], root);
     return count.code === 0 ? Number(count.stdout.trim()) || 0 : 0;
   };
 
@@ -116,11 +133,13 @@ export async function versionMemory(root: string, o: MemoryGitOptions = {}): Pro
     const remote = await git(['remote', 'get-url', 'origin'], root);
     if (remote.code !== 0) return committed('no remote named origin: committed here only');
     const url = remote.stdout.trim();
+    const access = o.access?.(url) ?? { env: {} };
     const priv = await isPrivate(url);
     if (priv === false) return committed(`origin (${url}) is public: memory is never pushed to a public repository. Point origin at a private one`);
-    if (priv === undefined) return committed(`could not confirm that origin (${url}) is private: not pushed`);
-    const pushed = await git(['push', '-q', 'origin', 'HEAD'], root);
-    if (pushed.code !== 0) return committed(`git push failed: ${lastLine(pushed)}`);
+    if (priv === undefined) return committed(`could not confirm that origin (${url}) is private: not pushed${access.missing ? ` (${access.missing})` : ''}`);
+    // No hook of the memory's own repository runs with the token in its environment.
+    const pushed = await git([...(access.env.GH_TOKEN ? ['-c', 'core.hooksPath=/dev/null'] : []), 'push', '-q', 'origin', o.branch ? `HEAD:refs/heads/${o.branch}` : 'HEAD'], root, Object.keys(access.env).length ? access.env : undefined);
+    if (pushed.code !== 0) return committed(`git push failed: ${lastLine(pushed)}${access.missing ? ` (${access.missing})` : ''}`);
     return { state: 'pushed', files, held };
   };
 

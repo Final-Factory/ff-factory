@@ -1,0 +1,1 @@
+- **CI priority queue no longer starves its own runs (w9702):** the queue keeps its top 2 PR gate runs in GitHub's queue however busy the pool is. On its first live day it let through only 1 of 17 held-back ffu runs and none of 5 FinalFactory runs (3 frantic), because other people's queued jobs kept its room at 0.

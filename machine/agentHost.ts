@@ -21,9 +21,12 @@
 // process ends the host closes, and the next message starts a new host that resumes the conversation.
 //
 //   node machine/agentHost.ts <host folder>      (started by the daemon; the start record comes on stdin)
+import { guardFiles } from '../server/fenceGuard.ts';
+import { setGitLauncher } from '../server/safeGit.ts';
 import fs from 'node:fs';
 import path from 'node:path';
-import { launchDetached } from '../server/spawnThread.ts';
+import { applyDetachedSetup, launchDetached, type DetachedSetup } from '../server/spawnThread.ts';
+import { ownGitEnvNow, setOwnGitEnv } from '../server/safeGit.ts';
 import { childStarts, type StartStreak } from './startStreak.ts';
 import { pathToFileURL } from 'node:url';
 import { EventEmitter } from 'node:events';
@@ -36,6 +39,7 @@ import { TRANSCRIPTS } from './transcriptLock.ts';
 import { addSecretEnv, redactSecrets, redactValue } from '../server/secrets.ts';
 import type { FromDaemon, SignalName, SignalPos } from '../server/machineProtocol.ts';
 import type { DeliveredAttachment, ImageInput, PermissionMode, Requester, SessionInfo, TranscriptEvent } from '../shared/types.ts';
+import { NO_GITHUB_TOKEN } from '../shared/ghLogin.ts';
 import { meterStates } from '../server/meterStates.ts';
 import { sealStore } from '../server/transcriptSeal.ts';
 import { scopeEndCause, scoped } from './linuxScope.ts';
@@ -43,16 +47,22 @@ import { HOST_WATCH, endHostTree, hostIdentity, pidAlive, realHostProcs, removeH
 import { capNote, capsFor, capsModeOf, keepCapsLines, startWorkerCaps, type CapHit, type CapsMode } from './workerCaps.ts';
 import { pushCapNote } from '../server/workerCapNotes.ts';
 import { isMainModule } from './isMain.ts';
+import { BEAT_STALE_MS, hostFiles, hostLook, readJson, type HostLook, type HostRecord } from './hostLook.ts';
+import { startCheck } from '../server/startChecks.ts';
+import { setOwnGhEnv } from '../server/ownGh.ts';
 
 export { pidAlive };
+export { BEAT_STALE_MS, hostFiles, hostLook, type HostLook, type HostRecord } from './hostLook.ts';
 
 /** Bumped when the files' messages change so that a daemon and a host of different versions would misread each other. */
 export const HOST_PROTOCOL = 1;
-/** How often a host writes its heartbeat, and how old one may be before its host counts as gone. */
+/** How often a host writes its heartbeat (hostLook.ts BEAT_STALE_MS: how old one may be). */
 export const BEAT_MS = 3000;
-export const BEAT_STALE_MS = 30_000;
 /** How often each side reads the other's file. */
 const POLL_MS = 100;
+/** w10826: daemon-side poll interval for idle hosts (not mid-turn, no recent output/commands); snaps back to POLL_MS immediately on activity. */
+const IDLE_POLL_MS = 500;
+const IDLE_AFTER_MS = 2000;
 /** w6595: how long the daemon keeps a host's out.jsonl open between polls (it opens it again after that). */
 const TAIL_KEEP_OPEN_MS = 2000;
 /** A host given no message to deliver this long after it started closes (a daemon died between start and send). */
@@ -156,13 +166,50 @@ export class LineTail {
   /**
    * Read what was appended since the last call. `openOffLoop` (w6695, the daemon's poll timer): when the kept handle has
    * to be opened again, open it off the loop and read on the next poll, as reopening it held BEAST's daemon 6.9 s and 7.9 s
-   * (2026-11-28 04:28Z). Calls that must read now (adopting a host, one that has gone) open it here as before.
+   * (2026-11-28 04:28Z). An open handle's size is asked off the loop too (w11127: one fstat held it for 5.9 s), and only a
+   * file that grew is read; `after` then runs. Calls that must read now (adopting a host, one that has gone) do it all here.
    */
-  poll(openOffLoop = false) {
-    if (openOffLoop && this.fd === undefined && this.keepOpenMs > 0) {
-      this.openLater();
+  poll(openOffLoop = false, after?: () => void) {
+    if (openOffLoop && this.keepOpenMs > 0) {
+      if (this.fd === undefined) this.openLater();
+      else this.lookLater(this.fd, after);
       return;
     }
+    this.read();
+  }
+
+  /** w11127: a size being asked off the loop. */
+  private looking = false;
+
+  private lookLater(fd: number, after?: () => void) {
+    if (this.looking) return;
+    this.looking = true;
+    // As a poll under way: a close() meanwhile leaves the handle open until the answer is here, so its number is not reused.
+    this.depth++;
+    this.closing++;
+    const gen = this.openGen;
+    fs.fstat(fd, (err, st) => {
+      this.looking = false;
+      this.endRead();
+      this.closing--;
+      if (gen !== this.openGen || this.fd !== fd) return;
+      if (err) {
+        console.log(new Date().toISOString(), `reading ${this.file}: ${err.message}`);
+        this.close(true);
+        return;
+      }
+      if (st.size <= this.offset) return;
+      this.read(st.size);
+      after?.();
+    });
+  }
+
+  private endRead() {
+    if (--this.depth === 0) for (const d of this.deferred.splice(0)) this.closeLater(d);
+  }
+
+  /** Reads and handles what is there; `known` is the size, when it was just asked. */
+  private read(known?: number) {
     let fd = this.fd;
     let own = false;
     this.depth++;
@@ -175,7 +222,7 @@ export class LineTail {
           this.closer.unref?.();
         } else own = true;
       }
-      const size = fs.fstatSync(fd).size;
+      const size = known ?? fs.fstatSync(fd).size;
       while (this.offset < size) {
         const buf = Buffer.alloc(Math.min(size - this.offset, 8 * 1024 * 1024));
         const n = fs.readSync(fd, buf, 0, buf.length, this.offset);
@@ -199,7 +246,7 @@ export class LineTail {
     } finally {
       // w6639: off the loop (a close here held BEAST's daemon 6.7 s, 2026-11-28 01:00Z): nothing waits on these.
       if (own && fd !== undefined) this.closeLater(fd);
-      if (--this.depth === 0) for (const d of this.deferred.splice(0)) this.closeLater(d);
+      this.endRead();
     }
   }
 
@@ -268,17 +315,17 @@ export function takeSignalPos(s: unknown, name: SignalName): SignalPos | undefin
   return { host: sp.host, at: sp.at };
 }
 
-export function hostFiles(dir: string) {
-  const f = (n: string) => path.join(dir, n);
-  return { dir, in: f('in.jsonl'), out: f('out.jsonl'), host: f('host.json'), state: f('state.json'), place: f('place.json'), offset: f('daemon.offset'), offsetStop: f('daemon.offset.stop'), signalled: f('daemon.signalled'), key: f('daemon.key'), beat: f('beat'), log: f('host.log'), creds: f('creds.sha'), lockEnv: f('lockenv.sha'), scope: f('scope'), progress: f('daemon.progress') };
-}
 
 const CREDENTIAL_ENV = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'GH_TOKEN'] as const;
 
-/** The credentials a run's environment gives, as a hash (w1745): never the values, so the host folder holds no secret. */
-export function credsOf(env: Record<string, string | undefined> | undefined): string {
+/**
+ * The credentials a run's environment gives, as a hash (w1745): never the values, so the host folder holds no secret. `gitEnv`
+ * (w11548): its host's git is kept from the computer's logins; none leaves the hash as it was.
+ */
+export function credsOf(env: Record<string, string | undefined> | undefined, gitEnv?: Record<string, string | undefined>): string {
   const h = createHash('sha256');
   for (const k of CREDENTIAL_ENV) h.update(`${k}=${env?.[k] ?? ''};`);
+  if (gitEnv) h.update(`git=${JSON.stringify(gitEnv)};`);
   return h.digest('hex').slice(0, 32);
 }
 
@@ -361,6 +408,8 @@ export interface HostStart {
   info: SessionInfo;
   /** The transcript's last seq so far: the host numbers on from it. */
   seq: number;
+  /** w11548: what the host's own git starts with (server/safeGit.ts setOwnGitEnv), in a child daemon that lends no login. */
+  gitEnv?: Record<string, string | undefined>;
   spec: LaunchSpec;
   editorUp?: boolean;
   /**
@@ -370,43 +419,8 @@ export interface HostStart {
   capsMode?: CapsMode;
 }
 
-/** host.json */
-export interface HostRecord {
-  hostProtocol: number;
-  sessionId: string;
-  pid: number;
-  startedAt: string;
-  /** The FF Factory code it loaded (LOADED_CODE) and the tools it serves (toolsOf), w2625; a host from before wrote neither. */
-  code?: string;
-  tools?: string;
-}
 
-const readJson = <T>(file: string): T | undefined => {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8')) as T;
-  } catch {
-    return undefined;
-  }
-};
 
-/**
- * How the host in `dir` looks: `starting` before it wrote host.json, `gone` when its pid is gone, `alive` with a fresh
- * heartbeat, `stale` when its pid runs but its heartbeat is late. A stale host is NOT gone (w799): on BEAST two hosts
- * missed 30 s of heartbeats together under load and beat on for hours after the daemon had dropped them. Whether a
- * stale one is still the host (and not a reused pid) takes its start time (hostWatch.ts hostIdentity).
- */
-export type HostLook = 'starting' | 'alive' | 'stale' | 'gone';
-export function hostLook(dir: string, now = Date.now()): HostLook {
-  const f = hostFiles(dir);
-  const rec = readJson<HostRecord>(f.host);
-  if (!rec) return 'starting';
-  if (!pidAlive(rec.pid)) return 'gone';
-  try {
-    return now - fs.statSync(f.beat).mtimeMs < BEAT_STALE_MS ? 'alive' : 'stale';
-  } catch {
-    return 'stale';
-  }
-}
 
 /** Whether the host in `dir` runs with a fresh heartbeat. */
 export const hostAlive = (dir: string, now = Date.now()): boolean => hostLook(dir, now) === 'alive';
@@ -426,8 +440,13 @@ export interface HostDeps {
   events: EventEmitter;
   /** The tools the portal answers for this session (Daemon.handlers). */
   handlers: () => Partial<Record<CatalogTool, ToolHandler>>;
-  /** The spec for a new host, resolved as the daemon would run it (stdio MCP, temp folders, the slots env). */
-  spec: () => LaunchSpec;
+  /** The spec for a new host, resolved as the daemon would run it (stdio MCP, temp folders, the slots env). `look` (w10397): only to compare its credentials and tools; no folder is made for it. */
+  spec: (look?: boolean) => LaunchSpec;
+  /**
+   * w10397: does the slow file work of the next start (its folders, its Git, its ports) off the event loop, before `spec` is asked
+   * for it. Without it, or when it fails, `spec` does that work itself, as before.
+   */
+  prepare?: () => Promise<void>;
   /** Its sandbox's editor is up (the guard's view), undefined outside sandboxes. */
   editorUp: () => boolean | undefined;
   /** The record or liveness changed (the daemon keeps the machine awake while agents run). */
@@ -452,6 +471,8 @@ export interface HostDeps {
   longRun?: () => string | undefined;
   /** How long a stale host may stay silent before it is stopped (HOST_WATCH.HUNG_MS); tests shorten it. */
   hungMs?: number;
+  /** w11576: why this session is not this portal's to clean up after (Daemon.hostStranger): its host folder, with its logs, then stays. */
+  stranger?: () => string | undefined;
   /** The worker caps' mode for a host about to start (daemon.json `workerCaps`, w5554); unset: warn. */
   capsMode?: () => CapsMode;
   /** Why a host's systemd scope ended (machine/linuxScope.ts scopeEndCause, w2884); tests stand in for journalctl. */
@@ -482,19 +503,33 @@ export function hostCommand(dir: string, start: HostStart, scope: { platform?: N
 }
 
 /**
- * Start a host: detached (outside node's own kill-on-exit job on Windows, its own session on a Mac, its own systemd scope
- * on Linux: machine/linuxScope.ts, w2474), output to host.log.
+ * The environment a host starts with: the daemon's. In a project whose runs are fenced it takes the run's own GitHub token or none,
+ * not the last one the daemon was given: the host's `gh` runs in the clone of a run that was sent without one (w11555).
  */
-export function launchHost(dir: string, start: HostStart, env: NodeJS.ProcessEnv = process.env): number | Promise<number> {
+export const hostEnv = (spec: Pick<LaunchSpec, 'childFenced' | 'env'>, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv =>
+  spec.childFenced ? { ...env, GH_TOKEN: spec.env?.GH_TOKEN || NO_GITHUB_TOKEN, GITHUB_TOKEN: '' } : env;
+
+/**
+ * Start a host: detached (outside node's own kill-on-exit job on Windows, its own session on a Mac, its own systemd scope
+ * on Linux: machine/linuxScope.ts, w2474), output to host.log. `setup` (w11342): the folder removal, creation and initial
+ * files, handed to the spawn thread with the launch so none of them run synchronously on the daemon's event loop.
+ */
+export function launchHost(dir: string, start: HostStart, env: NodeJS.ProcessEnv = process.env, setup?: DetachedSetup): number | Promise<number> {
   const f = hostFiles(dir);
   // Not in its own folder (w799): Windows refuses to delete a folder a live process works in, and the daemon removes it.
   const cmd = hostCommand(dir, start);
-  if (cmd.capped && cmd.unit && !cmd.limited) fs.appendFileSync(f.log, `${new Date().toISOString()} worker caps: its scope has no MemoryMax or TasksMax (this user manager does not delegate them or takes no OOMPolicy=continue): the limits are not applied
-`);
+  const files = [...(setup?.files ?? [])];
+  const append = [...(setup?.append ?? [])];
+  if (cmd.capped && cmd.unit && !cmd.limited) append.push({ path: f.log, data: `${new Date().toISOString()} worker caps: its scope has no MemoryMax or TasksMax (this user manager does not delegate them or takes no OOMPolicy=continue): the limits are not applied\n` });
   // Its systemd scope's name (w2884): read when the host dies, for why (an OOM kill names itself in that scope's journal).
-  if (cmd.unit) fs.writeFileSync(f.scope, cmd.unit);
+  if (cmd.unit) files.push({ path: f.scope, data: cmd.unit });
+  const merged: DetachedSetup | undefined = setup
+    ? { ...setup, files, ...(append.length ? { append } : {}) }
+    : files.length || append.length
+      ? { ...(files.length ? { files } : {}), ...(append.length ? { append } : {}) }
+      : undefined;
   // w6639: started from the spawn thread when it is on (the daemon): the start held BEAST's loop 24.7 s on 2026-11-27.
-  return launchDetached({ cmd: cmd.bin, args: cmd.args, cwd: path.dirname(dir), env, log: f.log, input: JSON.stringify(start), noPid: 'the agent host did not start' });
+  return launchDetached({ cmd: cmd.bin, args: cmd.args, cwd: path.dirname(dir), env, log: f.log, input: JSON.stringify(start), noPid: 'the agent host did not start', ...(merged ? { setup: merged } : {}) });
 }
 
 /**
@@ -513,7 +548,11 @@ export class HostedSession implements SessionHandle {
   private n = 0;
   private sends: Extract<HostCommand, { op: 'send' }>[] = [];
   private tail?: LineTail;
-  private polls = 0;
+  private lastHostLookAt = 0;
+  private lookingAt: LineTail | undefined;
+  private hostRec?: HostRecord;
+  private pollIntervalMs = POLL_MS;
+  private lastActivityAt = Date.now();
   private launchedAt = 0;
   /** w6784: this start is not yet told to the streak counter (it is once the host is alive, or failed). */
   private startUntold = false;
@@ -532,6 +571,11 @@ export class HostedSession implements SessionHandle {
    */
   private cmdQueue: string[] = [];
   private cmdWrite?: Promise<void>;
+  /**
+   * w11342: the off-loop folder setup and launch of start() still in flight; commands queued meanwhile wait in cmdQueue
+   * until it finishes so they land once, in order after the first command, and teardown() waits for it before removing dir.
+   */
+  private startWrite?: Promise<void>;
   /** The daemon is going (detach): an append that finishes later starts no new host. */
   private detached = false;
   private offsetGen = 0;
@@ -564,6 +608,11 @@ export class HostedSession implements SessionHandle {
   private checking = false;
   /** A gone host's journal is being read (endGone, w5973). */
   private goneLooking = false;
+  /** w10397: `prepare` running for the next start; its messages wait in `waiting`, and what came for its host in `early`. */
+  private preparing = false;
+  private early: (() => void)[] = [];
+  /** Whether the turn was open before the message that is being prepared for, so a failed start leaves the mark as it was. */
+  private openBefore: { at?: string } | undefined;
   /** Its host's tree being stopped and its folder removed (w799); messages sent meanwhile wait in `waiting`. */
   private stoppingNow?: Promise<void>;
   private waiting: Omit<Extract<HostCommand, { op: 'send' }>, 'n'>[] = [];
@@ -598,12 +647,12 @@ export class HostedSession implements SessionHandle {
 
   /** A host process runs or starts for it, or its tree is being stopped: the host watch leaves its folder alone. */
   get followed() {
-    return this.running || !!this.stoppingNow;
+    return this.running || this.preparing || !!this.stoppingNow;
   }
 
   /** A host process runs (or is starting) for it: what it is told reaches its agent (w3673's interrupt answer). */
   get hostRunning() {
-    return this.running;
+    return this.running || this.preparing;
   }
 
   /** Its host's tree is being stopped (w799). */
@@ -687,7 +736,10 @@ export class HostedSession implements SessionHandle {
       ...(attachments?.length ? { attachments } : {}),
     } as const;
     let other: string | undefined;
-    if (this.stoppingNow || this.waiting.length || (!this.running && this.commandsPending)) {
+    if (this.early.length) {
+      // w10397: after a stop or an interrupt that waits for the start being prepared, so it goes to the host after them.
+      this.early.push(() => this.sends.push(this.command(cmd) as Extract<HostCommand, { op: 'send' }>));
+    } else if (this.stoppingNow || this.waiting.length || (!this.running && this.commandsPending)) {
       // Its old host's tree is still being stopped (w799): the new host starts once it is gone, with this message. Or the
       // old host's last commands are still being appended (w6695): the new host's folder is made once they are.
       this.waiting.push(cmd);
@@ -699,6 +751,11 @@ export class HostedSession implements SessionHandle {
       this.waiting.push(cmd);
       this.command({ op: 'stop', onPurpose: false });
       this.deps.log(`agent host ${this.info.id}: a message for ${other}: a new host carries it once this one has closed`);
+    } else if (!this.running && this.deps.prepare && !this.detached) {
+      // w10397: starting one held the daemon's loop for up to 42.4 s; its folders are checked off the loop first.
+      this.openBefore = { ...(this.info.turnOpenSince ? { at: this.info.turnOpenSince } : {}) };
+      this.waiting.push(cmd);
+      this.startWaiting();
     } else if (!this.running) {
       // No host started (w665, w691): nothing runs, so it is not mid-turn. Marking it so reported a worker running for
       // hours that had nothing running, and the portal showed its request Working.
@@ -730,8 +787,8 @@ export class HostedSession implements SessionHandle {
    *   A host this daemon started that has not written host.json yet runs this daemon's code from this daemon's spec.
    */
   private otherThanHost(): string | undefined {
-    const spec = this.deps.spec();
-    if (this.creds !== credsOf(spec.env)) return 'other credentials than its host started with (w1745)';
+    const spec = this.deps.spec(true);
+    if (this.creds !== credsOf(spec.env, ownGitEnvNow())) return 'other credentials than its host started with (w1745)';
     const rec = readJson<HostRecord>(this.files.host);
     if (!rec) return undefined;
     if (rec.code !== LOADED_CODE) return `FF Factory code ${LOADED_CODE.slice(0, 7) || 'from a checkout'}, while its host runs ${rec.code === undefined ? 'code from before w2625' : rec.code.slice(0, 7) || 'a checkout'} (w2625)`;
@@ -741,6 +798,7 @@ export class HostedSession implements SessionHandle {
 
   async interrupt() {
     if (this.running) this.command({ op: 'interrupt' });
+    else if (this.preparing) this.early.push(() => void this.interrupt());
   }
 
   /** Compact the agent's conversation (w1469): FF Factory's automatic compaction only, and only while its host runs. */
@@ -754,10 +812,12 @@ export class HostedSession implements SessionHandle {
   async setMode(mode: PermissionMode) {
     this.info.permissionMode = mode;
     if (this.running) this.command({ op: 'mode', mode });
+    else if (this.preparing) this.early.push(() => void this.setMode(mode));
   }
 
   stop(onPurpose = true) {
     if (this.running) this.command({ op: 'stop', onPurpose });
+    else if (this.preparing) this.early.push(() => this.stop(onPurpose));
   }
 
   /**
@@ -765,6 +825,12 @@ export class HostedSession implements SessionHandle {
    * tree (claude, its shells, builds and players under it) ended at once, without the host's own close. Resolves when it is gone.
    */
   endNow(why: string): Promise<void> {
+    // w10397: a start still being prepared ends with it, message included, as the host it would have had by now.
+    if (this.preparing) {
+      this.waiting = [];
+      this.early = [];
+      this.openBefore = undefined;
+    }
     if (this.running || this.liveNow) this.ended(why);
     return this.stoppingNow ?? this.teardown(0);
   }
@@ -787,10 +853,13 @@ export class HostedSession implements SessionHandle {
   /** Deliver a machine-level notice to the worker's next tool result (w9269). */
   note(text: string) {
     if (this.running) this.command({ op: 'note', text });
+    else if (this.preparing) this.early.push(() => this.note(text));
   }
 
   /** The daemon is going (a restart, an update): stop reading, leave the host running for the next daemon. */
   detach() {
+    // w10397: a start still being prepared happens now, as it did before there was a prepare, so its message is not lost.
+    if (this.preparing && !this.stoppingNow && !this.commandsPending) this.startNow();
     this.detached = true;
     clearInterval(this.timer);
     this.tail?.close();
@@ -798,7 +867,7 @@ export class HostedSession implements SessionHandle {
     this.saveOffsetNow();
     // w6695: with no append under way, the queued commands are appended now, as before. With one under way they wait
     // behind it (in order); the daemon waits for flushed() before it exits (Daemon.hostCommandsWritten, w6703's review).
-    if (this.cmdQueue.length && !this.cmdWrite) {
+    if (this.cmdQueue.length && !this.cmdWrite && !this.startWrite) {
       const text = this.cmdQueue.join('');
       this.cmdQueue = [];
       try {
@@ -820,40 +889,49 @@ export class HostedSession implements SessionHandle {
   private start(first: Omit<Extract<HostCommand, { op: 'send' }>, 'n'>): boolean {
     const f = this.files;
     this.offsetGen++;
-    this.tail?.close();
+    // w11342: close off the loop so start() makes no synchronous closeSync here; closing counts it for retryRemove below.
+    this.tail?.close(true);
     // w6639 (7c34d8f7's review): the old tail's handles close off the loop, and one may still be closing; on Windows the
     // folder cannot go until it has, so then the removal retries for up to ~0.6 s (rare: a close is normally instant).
     const closing = (this.tail?.closing ?? 0) > 0;
-    try {
-      fs.rmSync(f.dir, { recursive: true, force: true, ...(closing ? { maxRetries: 3, retryDelay: 100 } : {}) });
-    } catch (e) {
-      // A process still holds the folder (w799: an old host the daemon had lost; the host watch stops such a one).
-      throw new Error(`its agent host folder ${f.dir} is still in use (${(e as Error).message}); an old agent host may still run there and is stopped within minutes`);
-    }
-    fs.mkdirSync(f.dir, { recursive: true });
     const spec = this.deps.spec();
-    const pathKey = Object.keys(spec.env ?? {}).find((k) => k.toUpperCase() === 'PATH');
-    fs.writeFileSync(f.place, JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' }));
-    this.creds = credsOf(spec.env);
-    fs.writeFileSync(f.creds, this.creds);
-    if (this.deps.lockEnv) fs.writeFileSync(f.lockEnv, lockEnvOf(this.deps.lockEnv()));
+    const lockEnv = this.deps.lockEnv ? lockEnvOf(this.deps.lockEnv()) : undefined;
+    const place = placeText(spec);
+    this.creds = credsOf(spec.env, ownGitEnvNow());
     this.restaged = undefined;
-    fs.writeFileSync(f.offset, offsetText(0));
     this.n = 0;
     this.savedOffset = 0;
     this.signalledAt = 0;
     this.hostKey = randomUUID();
-    fs.writeFileSync(f.key, this.hostKey);
-    this.sends = [this.commandNow(first) as Extract<HostCommand, { op: 'send' }>];
-    const start: HostStart = { hostProtocol: HOST_PROTOCOL, info: { ...this.info, pendingPermissions: [] }, seq: this.seq, spec, editorUp: this.deps.editorUp(), ...(this.deps.capsMode ? { capsMode: this.deps.capsMode() } : {}) };
+    this.noteActivity();
+    const firstCmd = { ...first, n: ++this.n } as Extract<HostCommand, { op: 'send' }>;
+    this.sends = [firstCmd];
+    const setup: DetachedSetup = {
+      cleanDir: f.dir,
+      retryRemove: closing,
+      rmBusy: `its agent host folder ${f.dir} is still in use ({err}); an old agent host may still run there and is stopped within minutes`,
+      files: [
+        { path: f.place, data: place },
+        { path: f.creds, data: this.creds },
+        ...(lockEnv !== undefined ? [{ path: f.lockEnv, data: lockEnv }] : []),
+        { path: f.offset, data: offsetText(0) },
+        { path: f.key, data: this.hostKey },
+        { path: f.in, data: JSON.stringify(firstCmd) + '\n' },
+      ],
+    };
+    const start: HostStart = { hostProtocol: HOST_PROTOCOL, info: { ...this.info, pendingPermissions: [] }, seq: this.seq, ...(ownGitEnvNow() ? { gitEnv: ownGitEnvNow() } : {}), spec, editorUp: this.deps.editorUp(), ...(this.deps.capsMode ? { capsMode: this.deps.capsMode() } : {}) };
+    // Tests that pass a custom launch expect the files on disk before launch runs; the daemon uses launchHost, which hands
+    // `setup` to the spawn thread with the launch so no synchronous file call runs on the event loop (w11342).
+    if (this.deps.launch) applyDetachedSetup(setup);
     this.running = true;
     this.launchedAt = Date.now();
     this.progressAt = this.launchedAt;
     this.startUntold = true;
     this.hang = undefined;
     this.staleSince = undefined;
+    this.checking = false;
+    this.goneLooking = false;
     this.pid = undefined;
-    this.follow(0);
     const gen = ++this.launchGen;
     // The mid-turn mark as it was before this start: send() marks the turn open once start() answers true.
     const mark = this.info.turnOpenSince;
@@ -875,21 +953,39 @@ export class HostedSession implements SessionHandle {
     };
     let pid: number | Promise<number>;
     try {
-      pid = (this.deps.launch ?? launchHost)(f.dir, start);
+      pid = this.deps.launch ? this.deps.launch(f.dir, start) : launchHost(f.dir, start, hostEnv(start.spec), setup);
     } catch (e) {
       failed(e);
       return false;
     }
     if (typeof pid === 'number') {
+      this.follow(0);
       started(pid);
       return true;
     }
-    // w6639: the spawn thread answers later. Until then the host counts as starting (START_MS, as a host that has not written
-    // host.json yet), and a failure is told as a failed start was, unless a later start (or a stop) has replaced this one.
-    pid.then(
-      (n) => gen === this.launchGen && started(n),
+    const asyncSetup = !this.deps.launch;
+    // When setup ran synchronously (a test's custom launch), follow immediately as before; when setup runs on the spawn
+    // thread (w11342), wait until the folder is made and the host is launched so the poll never reads an old folder.
+    if (!asyncSetup) this.follow(0);
+    // w6639 / w11342: the spawn thread answers later. Until then the host counts as starting (START_MS, as a host that has
+    // not written host.json yet), commands wait in cmdQueue, and a failure (in setup or spawn) is told as a failed start.
+    const done = pid.then(
+      (n) => {
+        if (this.startWrite === done) this.startWrite = undefined;
+        if (gen !== this.launchGen) return;
+        started(n);
+        if (this.running) {
+          if (asyncSetup && !this.detached) this.follow(0);
+          if (this.cmdQueue.length) this.writeCommands();
+        } else {
+          this.cmdQueue = [];
+        }
+      },
       (e) => {
-        if (gen !== this.launchGen || !this.running) return;
+        if (this.startWrite === done) this.startWrite = undefined;
+        if (gen !== this.launchGen) return;
+        this.cmdQueue = [];
+        if (!this.running) return;
         failed(e);
         // As a start that failed at once (send() then never marks the turn open): no host runs, so it is not mid-turn
         // (7c34d8f7's review of w6639).
@@ -898,31 +994,26 @@ export class HostedSession implements SessionHandle {
         this.deps.changed();
       },
     );
+    if (asyncSetup) this.startWrite = done;
     return true;
   }
 
   /** w6695: a command for the host, appended to in.jsonl off the loop, after every one before it. */
   private command(c: DistributiveOmit<HostCommand, 'n'>): HostCommand {
+    this.noteActivity();
     const cmd = { ...c, n: ++this.n } as HostCommand;
     this.cmdQueue.push(JSON.stringify(cmd) + '\n');
     this.writeCommands();
     return cmd;
   }
 
-  /** The first command of a new host, appended now (start() launches the host right after; nothing is queued then). */
-  private commandNow(c: DistributiveOmit<HostCommand, 'n'>): HostCommand {
-    const cmd = { ...c, n: ++this.n } as HostCommand;
-    fs.appendFileSync(this.files.in, JSON.stringify(cmd) + '\n');
-    return cmd;
-  }
-
   /** Commands queued or being appended (a new host waits for them, and its folder is not removed under them). */
   private get commandsPending() {
-    return !!this.cmdWrite || this.cmdQueue.length > 0;
+    return !!this.cmdWrite || !!this.startWrite || this.cmdQueue.length > 0;
   }
 
   private writeCommands() {
-    if (this.cmdWrite || !this.cmdQueue.length) return;
+    if (this.cmdWrite || this.startWrite || !this.cmdQueue.length) return;
     const text = this.cmdQueue.join('');
     this.cmdQueue = [];
     this.cmdWrite = fs.promises
@@ -936,33 +1027,94 @@ export class HostedSession implements SessionHandle {
       });
   }
 
-  /** w6695: wait until every queued command is appended. */
+  /** w6695 / w11342: wait until any in-flight start setup and every queued command is appended. */
   private async commandsWritten() {
-    while (this.cmdWrite) await this.cmdWrite;
+    while (this.startWrite || this.cmdWrite) {
+      if (this.startWrite) await this.startWrite;
+      if (this.cmdWrite) await this.cmdWrite;
+    }
   }
 
-  /** w6695: resolves once every command given so far is in in.jsonl (tests read it then). */
-  flushed(): Promise<void> {
-    return this.commandsWritten();
+  /** w6695: resolves once every command given so far is in in.jsonl (tests read it then), and the last signal's place is saved. */
+  async flushed(): Promise<void> {
+    await this.commandsWritten();
+    while (this.signalWrite) await this.signalWrite;
+  }
+
+  private noteActivity() {
+    this.lastActivityAt = Date.now();
+    if (this.timer && this.pollIntervalMs !== POLL_MS) this.setPollInterval(POLL_MS);
+  }
+
+  private setPollInterval(ms: number) {
+    if (this.pollIntervalMs === ms && this.timer) return;
+    clearInterval(this.timer);
+    this.pollIntervalMs = ms;
+    this.timer = setInterval(() => this.poll(true), ms);
+    this.timer.unref?.();
   }
 
   private follow(offset: number) {
     clearInterval(this.timer);
+    this.timer = undefined;
     this.tail?.close();
+    this.hostRec = undefined;
+    this.lastHostLookAt = Date.now();
+    this.lastActivityAt = Date.now();
     this.tail = new LineTail(this.files.out, (line) => this.onLine(line), offset, TAIL_KEEP_OPEN_MS);
-    this.timer = setInterval(() => this.poll(true), POLL_MS);
-    this.timer.unref?.();
+    this.setPollInterval(POLL_MS);
   }
 
   /** `timer` (w6695): the poll timer's, whose tail may open its file off the loop; adopt's reads at once. */
   private poll(timer = false) {
     if (!this.tail) return;
-    this.tail.poll(timer);
+    const tail = this.tail;
+    tail.poll(timer, () => {
+      if (this.tail === tail) this.saveOffset();
+    });
     this.saveOffset();
+    const now = Date.now();
+    if (timer) {
+      const idle = this.running && this.liveNow && !isMidTurn(this.info) && !this.commandsPending && now - this.lastActivityAt >= IDLE_AFTER_MS;
+      const want = idle ? IDLE_POLL_MS : POLL_MS;
+      if (this.pollIntervalMs !== want) this.setPollInterval(want);
+    }
     // A host that died without closing (a crash, the machine's power): what it recorded is forwarded above. Looked at
     // every 2 s. One that has not written host.json yet is still starting, for up to START_MS.
-    if (++this.polls % 20 !== 0 || !this.running) return;
-    switch (hostLook(this.files.dir)) {
+    if (!this.running || now - this.lastHostLookAt < 2000) return;
+    this.lastHostLookAt = now;
+    if (timer) {
+      this.lookLaterAtHost(tail);
+      return;
+    }
+    this.hostRec ??= readJson<HostRecord>(this.files.host);
+    this.onHostLook(hostLook(this.files.dir, now, this.hostRec));
+  }
+
+  /**
+   * w11127: the timer's look at the host's files, off the main loop: on BEAST one `stat` of a heartbeat held every agent
+   * for 5.4-5.6 s after a restart. One look at a time; its answer counts only for the host it was asked about.
+   */
+  private lookLaterAtHost(tail: LineTail) {
+    if (this.lookingAt === tail) return;
+    this.lookingAt = tail;
+    const gen = this.launchGen;
+    void startCheck('notes', 'hostLookNow', this.files.dir, this.hostRec)
+      .then(
+        ({ look, rec }) => {
+          if (gen !== this.launchGen || this.tail !== tail || !this.running || this.stoppingNow) return;
+          this.hostRec ??= rec;
+          this.onHostLook(look);
+        },
+        (e: Error) => this.deps.log(`agent host ${this.info.id}: its files could not be looked at, looked at again in 2 s: ${e.message}`),
+      )
+      .finally(() => {
+        if (this.lookingAt === tail) this.lookingAt = undefined;
+      });
+  }
+
+  private onHostLook(look: HostLook) {
+    switch (look) {
       case 'alive':
         this.tellStart(true);
         if (this.staleSince !== undefined) this.deps.log(`agent host ${this.info.id}: its heartbeat is back after ${Math.round((Date.now() - this.staleSince) / 1000)} s`);
@@ -970,7 +1122,7 @@ export class HostedSession implements SessionHandle {
         this.watchProgress();
         return;
       case 'gone':
-        this.tail.poll();
+        this.tail?.poll();
         if (this.running) this.endGone();
         return;
       case 'starting':
@@ -1004,9 +1156,12 @@ export class HostedSession implements SessionHandle {
     const rec = readJson<HostRecord>(this.files.host);
     if (!pid || !rec) return;
     this.checking = true;
+    // w10691: this look can take many seconds on a busy machine, and its host may close and a new one start meanwhile.
+    // Its answer is about this host only: on 2026-12-23 it ended beast's new host 1.7 s after its start, message and all.
+    const gen = this.launchGen;
     void hostIdentity(this.procs, pid, rec.startedAt)
       .then((who) => {
-        if (!this.running || this.stoppingNow) return;
+        if (gen !== this.launchGen || !this.running || this.stoppingNow) return;
         if (who === 'gone' || who === 'other') {
           this.tail?.poll();
           if (who === 'gone') this.endGone();
@@ -1016,7 +1171,9 @@ export class HostedSession implements SessionHandle {
           this.ended(`its agent host gave no heartbeat for ${Math.round((Date.now() - this.staleSince!) / 60_000)} min while its process ran: stopped`);
         }
       })
-      .finally(() => (this.checking = false));
+      .finally(() => {
+        if (gen === this.launchGen) this.checking = false;
+      });
   }
 
   /**
@@ -1120,7 +1277,9 @@ export class HostedSession implements SessionHandle {
   private endGone() {
     if (this.goneLooking) return;
     this.goneLooking = true;
+    const gen = this.launchGen;
     void this.goneWhy('its agent host stopped unexpectedly').then((why) => {
+      if (gen !== this.launchGen) return; // a new host runs by now (w10691)
       this.goneLooking = false;
       if (this.running && !this.stoppingNow) this.ended(why);
     });
@@ -1141,18 +1300,7 @@ export class HostedSession implements SessionHandle {
     const at = this.tail?.position ?? 0;
     if (at === this.savedOffset || this.offsetWrite) return;
     const gen = this.offsetGen;
-    const text = offsetText(at);
-    const write = async () => {
-      const file = await fs.promises.open(this.files.offset, fs.constants.O_RDWR | fs.constants.O_CREAT);
-      try {
-        if (gen !== this.offsetGen) return false;
-        await file.write(text, 0);
-        return true;
-      } finally {
-        await file.close();
-      }
-    };
-    this.offsetWrite = write()
+    this.offsetWrite = this.writeOffset(this.files.offset, at, gen)
       .then(
         (wrote) => {
           this.savedOffset = wrote && gen === this.offsetGen ? at : -1;
@@ -1162,6 +1310,54 @@ export class HostedSession implements SessionHandle {
         },
       )
       .finally(() => (this.offsetWrite = undefined));
+  }
+
+  /** One offset over `to`, off the event loop; false, with nothing written, once a new start of the host has come. */
+  private async writeOffset(to: string, at: number, gen: number): Promise<boolean> {
+    const file = await fs.promises.open(to, fs.constants.O_RDWR | fs.constants.O_CREAT);
+    try {
+      if (gen !== this.offsetGen) return false;
+      await file.write(offsetText(at), 0);
+      return true;
+    } finally {
+      await file.close();
+    }
+  }
+
+  private signalWrite?: Promise<void>;
+
+  /**
+   * How far the forwarded signals go, saved off the event loop (w11127: this write held BEAST's daemon for 23.3 s), one write
+   * at a time and the newest last. A daemon killed before it lands leaves the next one to read the signal again, which the
+   * portal drops by its key and end (w7104); one that goes in order waits for it (flushed). As in saveOffset, a write for an
+   * earlier start of the host writes nothing.
+   */
+  private saveSignalled() {
+    if (this.signalWrite) return;
+    const gen = this.offsetGen;
+    const write = async () => {
+      let saved = -1;
+      try {
+        while (gen === this.offsetGen && saved !== this.signalledAt) {
+          const at = this.signalledAt;
+          if (await this.writeOffset(this.files.signalled, at, gen)) saved = at;
+        }
+      } catch (e) {
+        await this.signalNotSaved(e as Error);
+      }
+      this.signalWrite = undefined;
+      if (gen !== this.offsetGen && this.signalledAt) this.saveSignalled();
+    };
+    this.signalWrite = write();
+  }
+
+  /**
+   * Its folder is gone (the host is done): no daemon reads it again. Anything else is logged (w7104's review): the next daemon
+   * would read this signal again, and the portal drops it as a repeat.
+   */
+  private async signalNotSaved(e: Error) {
+    const there = await fs.promises.access(this.files.dir).then(() => true, () => false);
+    if (there) this.deps.log(`agent host ${this.info.id}: could not save ${this.files.signalled}: ${e.message}`);
   }
 
   /**
@@ -1181,6 +1377,7 @@ export class HostedSession implements SessionHandle {
   }
 
   private onLine(line: string) {
+    this.noteActivity();
     let m: HostMessage;
     try {
       m = JSON.parse(line) as HostMessage;
@@ -1220,13 +1417,15 @@ export class HostedSession implements SessionHandle {
         }
         if (at) {
           this.signalledAt = at;
-          // Synchronous, as it is once a turn or so: the next daemon must never read it short of a signal sent.
-          try {
-            fs.writeFileSync(this.files.signalled, offsetText(at));
-          } catch (e) {
-            // Its folder is gone (the host is done): no daemon reads it again. Anything else is logged (w7104's review): the
-            // next daemon would read this signal again, and the portal drops it as a repeat.
-            if (fs.existsSync(this.files.dir)) this.deps.log(`agent host ${id}: could not save ${this.files.signalled}: ${(e as Error).message}`);
+          if (this.hostKey) this.saveSignalled();
+          else {
+            // A host an older daemon started has no key for the portal to drop a repeat by: the next daemon must never read
+            // this short of a signal sent, so it is written before anything else happens.
+            try {
+              fs.writeFileSync(this.files.signalled, offsetText(at));
+            } catch (e) {
+              void this.signalNotSaved(e as Error);
+            }
           }
         }
         return;
@@ -1378,10 +1577,12 @@ export class HostedSession implements SessionHandle {
     this.tail?.close();
     this.timer = undefined;
     const id = this.info.id;
-    const pid = this.hostPid;
-    const recordStart = readJson<HostRecord>(this.files.host)?.startedAt ?? this.launchedAt;
     this.deps.stopping?.(this, true);
     const work = async () => {
+      // w11342: an off-loop start still in flight finishes first so its pid is known and its files are not written after rm.
+      if (this.startWrite) await this.startWrite;
+      const pid = this.hostPid;
+      const recordStart = readJson<HostRecord>(this.files.host)?.startedAt ?? this.launchedAt;
       if (pid && this.procs.alive(pid)) {
         const r = await endHostTree(this.procs, pid, recordStart, waitExitMs);
         if (r.what !== 'it exited') this.deps.log(`agent host ${id} (pid ${pid}): ${r.what}`);
@@ -1393,9 +1594,15 @@ export class HostedSession implements SessionHandle {
       // The poll's offset write ends first (w6486): its open file would keep the folder on Windows.
       await this.offsetWrite;
       // So are its last commands (w6695): an append still under way would keep the folder on Windows.
-      await this.commandsWritten();
+      await this.flushed();
       // Its caps' mode, peaks and hits outlast the folder, in daemon.log (w5768).
       keepCapsLines(this.files.dir, (line) => this.deps.log(line));
+      // w11576: an unknown worker's logs may be all its own portal has left of it. The host watch removes them once it is known.
+      const stranger = this.deps.stranger?.();
+      if (stranger) {
+        this.deps.log(`agent host ${id}: its folder ${this.files.dir} stays: ${stranger}`);
+        return;
+      }
       const err = await removeHostDir(this.files.dir);
       if (err) this.deps.log(`agent host ${id}: could not remove ${this.files.dir}: ${err}`);
     };
@@ -1412,17 +1619,49 @@ export class HostedSession implements SessionHandle {
   /** Messages that came while its old host was being stopped: a new host carries them, in order. */
   private startWaiting() {
     // w6695: once the old host's last commands are appended (writeCommands calls this again).
-    if (this.commandsPending) return;
+    if (this.commandsPending || this.preparing) return;
+    if (!this.deps.prepare || !this.waiting.length || this.disposed || this.running) return this.startNow();
+    this.preparing = true;
+    void this.deps
+      .prepare()
+      .catch((e: Error) => this.deps.log(`agent host ${this.info.id}: its start was not prepared off the loop (${e.message}); it is done as it starts (w10397)`))
+      .then(() => {
+        if (!this.preparing) return; // started by detach()
+        // Its old host is being stopped again, or its last commands are being written: both start it when they are done.
+        if (this.detached || this.stoppingNow || this.commandsPending) this.preparing = false;
+        else this.startNow();
+      });
+  }
+
+  /** The start itself, with every waiting message, and what was asked of its host while the start was prepared. */
+  private startNow() {
+    this.preparing = false;
     const [first, ...rest] = this.waiting;
+    const early = this.early;
+    const before = this.openBefore;
     this.waiting = [];
+    this.early = [];
+    this.openBefore = undefined;
     if (!first || this.disposed || this.running) return;
+    const open = this.info.turnOpenSince;
+    // As before w10397: the turn counts as open once its host has started, so a failed start leaves the mark as it was.
+    const mark = () => {
+      if (before?.at) this.info.turnOpenSince = before.at;
+      else if (before) delete this.info.turnOpenSince;
+    };
+    mark();
     try {
-      if (this.start(first)) for (const c of rest) this.sends.push(this.command(c) as Extract<HostCommand, { op: 'send' }>);
+      if (!this.start(first)) return;
+      if (open) this.info.turnOpenSince = open;
+      for (const c of rest) this.sends.push(this.command(c) as Extract<HostCommand, { op: 'send' }>);
+      for (const f of early) f();
     } catch (e) {
       this.running = false;
       this.liveNow = false;
-      Object.assign(this.info, { status: 'error', statusDetail: `could not deliver a message: ${(e as Error).message}` });
-      this.deps.out({ type: 'failed', sessionId: this.info.id, error: `could not deliver a message: ${(e as Error).message}` });
+      // A new start's refusal reaches the portal in its own words, as when send() threw it.
+      const error = before ? (e as Error).message : `could not deliver a message: ${(e as Error).message}`;
+      Object.assign(this.info, { status: 'error', statusDetail: error });
+      this.deps.out({ type: 'failed', sessionId: this.info.id, error });
       this.deps.changed();
     }
   }
@@ -1469,6 +1708,8 @@ export function hostFolders(root: string): { sessionId: string; dir: string; rec
 export const readHostState = (dir: string) => readJson<Extract<HostMessage, { op: 'state' }>>(hostFiles(dir).state);
 /** When the agent host in `dir` started (ms, its host.json), or undefined (w3673: what an earlier host left is older). */
 export const hostStartedAt = (dir: string) => Date.parse(readJson<HostRecord>(hostFiles(dir).host)?.startedAt ?? '') || undefined;
+/** The process its host.json names, running or not (w10985). */
+export const hostPidOf = (dir: string) => readJson<HostRecord>(hostFiles(dir).host)?.pid;
 /** hostStartedAt off the loop (w6595). */
 export async function hostStartedAtAsync(dir: string): Promise<number | undefined> {
   try {
@@ -1500,14 +1741,20 @@ async function workerCapsFor(dir: string, env: Record<string, string | undefined
   }
 }
 
+/** What the daemon writes into a host folder's place file (hostPlace) as it starts the host. */
+export function placeText(spec: LaunchSpec): string {
+  const pathKey = Object.keys(spec.env ?? {}).find((k) => k.toUpperCase() === 'PATH');
+  return JSON.stringify({ cwd: spec.cwd, ...(spec.sandbox ? { sandbox: spec.sandbox } : {}), ...(spec.childFenced ? { childFenced: true } : {}), ...(spec.gitLaunch ? { gitFenced: true } : {}), ...(spec.rootFence ? { rootFence: spec.rootFence } : {}), ...(spec.writeLock ? { transcriptsHeld: holdsTranscripts(spec.writeLock, spec.writeLockTranscripts) } : {}), path: (pathKey && spec.env?.[pathKey]) || '' });
+}
+
 /**
  * A host folder's place (its folder and sandbox), for the agent limits and the attachments' Inbox. `transcriptsHeld`
  * (w5702), set for a locked run: whether its lock lets it write in `<root>/transcripts` (the whole folder, or its own
  * conversation's rules), so moving the transcripts there leaves it its own. Missing on a host older than w5702. `path`
  * (w5899): the PATH its agent started with ('' for none), so moving the shims waits for those that still name the old
- * folder. Missing on a host older than w5899.
+ * folder. Missing on a host older than w5899. `childFenced` (w11548): a project's light child started it inside the fence; `gitFenced` (w11555): and gave it a launcher for its own git.
  */
-export const hostPlace = (dir: string) => readJson<{ cwd: string; sandbox?: string; transcriptsHeld?: boolean; path?: string }>(hostFiles(dir).place);
+export const hostPlace = (dir: string) => readJson<{ cwd: string; sandbox?: string; childFenced?: boolean; gitFenced?: boolean; rootFence?: string; transcriptsHeld?: boolean; path?: string }>(hostFiles(dir).place);
 
 /**
  * w5899, w5872's review: the running agents, fenced or not, whose PATH names `dir` (the old shims folder), by session id.
@@ -1540,8 +1787,21 @@ export const holdsTranscripts = (lock: string[], transcripts?: string) => !!tran
 
 // ------------------------------------------------------------------------------------------------ the host process
 
+/** w11555: a host stands outside its run's fence, and the guard asks git about the run's clones at every shell command: that git starts inside it. */
+export function hostGit(spec: Pick<LaunchSpec, 'childFenced' | 'gitLaunch'>): void {
+  if (!spec.childFenced) return;
+  const launch = spec.gitLaunch ?? { refuse: "this project's agent host was given no way to start git inside the worker fence (w11555)" };
+  setGitLauncher(() => launch);
+  guardFiles((line) => console.error(line));
+}
+
 /** The host: run the session from the start record, carry out the daemon's commands, record everything to out.jsonl. */
 export async function runHost(dir: string, start: HostStart): Promise<void> {
+  if (start.gitEnv) setOwnGitEnv(start.gitEnv); // before anything here runs git
+  hostGit(start.spec);
+  // The guard's own gh asks with the run's GitHub token (w11633); a run without one was said, or refused, by its daemon.
+  const gh = start.spec.env?.GH_TOKEN;
+  if (gh) setOwnGhEnv(() => ({ GH_TOKEN: gh }));
   const f = hostFiles(dir);
   const id = start.info.id;
   // The run's secrets, whatever they are called (w1688): the spec's secretEnv names what the vault gave, SECRET_ENV the rest.
@@ -1588,9 +1848,11 @@ export async function runHost(dir: string, start: HostStart): Promise<void> {
   const state = () => {
     if (!s) return;
     const m: HostMessage = { op: 'state', info: s.info, live: s.live, lastFrom: s.lastFrom, turnFrom: s.turnFrom };
-    out(m);
+    // w10826: redact & serialize once for both out.jsonl and state.json.
+    const json = JSON.stringify(redactValue(m));
+    fs.appendFileSync(f.out, json + '\n');
     try {
-      fs.writeFileSync(`${f.state}.tmp`, JSON.stringify(redactValue(m)));
+      fs.writeFileSync(`${f.state}.tmp`, json);
       fs.renameSync(`${f.state}.tmp`, f.state);
     } catch {
       // state.json is only the adopting daemon's start; out.jsonl has every record
@@ -1641,6 +1903,7 @@ export async function runHost(dir: string, start: HostStart): Promise<void> {
       out({ op: 'closed', consumed });
       clearInterval(beatTimer);
       clearInterval(pollTimer);
+      tail.close();
       // The caps log their peaks as they stop (a few seconds at most); then the host goes.
       void Promise.race([stopCaps?.().catch(() => undefined), new Promise((r) => setTimeout(r, 3000))]).finally(() => setTimeout(() => process.exit(0), 200));
     }, CLOSE_GRACE_MS);
@@ -1734,14 +1997,20 @@ export async function runHost(dir: string, start: HostStart): Promise<void> {
         return;
     }
   };
-  const tail = new LineTail(f.in, (line) => {
-    try {
-      apply(JSON.parse(line) as HostCommand);
-    } catch (e) {
-      console.log(new Date().toISOString(), `bad command: ${(e as Error).message}`);
-    }
-  });
-  const pollTimer = setInterval(() => tail.poll(), POLL_MS);
+  // w10826: keep in.jsonl handle open across polls (off-loop reopen) just like the daemon side, avoiding 10 Hz openSync/close per host.
+  const tail = new LineTail(
+    f.in,
+    (line) => {
+      try {
+        apply(JSON.parse(line) as HostCommand);
+      } catch (e) {
+        console.log(new Date().toISOString(), `bad command: ${(e as Error).message}`);
+      }
+    },
+    0,
+    TAIL_KEEP_OPEN_MS,
+  );
+  const pollTimer = setInterval(() => tail.poll(true), POLL_MS);
   tail.poll();
   // Started and never given a message (its daemon died in between): nothing to keep running.
   setTimeout(() => {
@@ -1784,3 +2053,6 @@ if (isMainModule(import.meta.filename)) {
     process.exit(1);
   });
 }
+
+/** Whether a host's place file says its run and its own git are inside the worker fence, as a project's light child always starts them (w11548, w11555). */
+export const hostFenced = (p: { childFenced?: boolean; gitFenced?: boolean } | undefined): boolean => !!p?.childFenced && !!p.gitFenced;

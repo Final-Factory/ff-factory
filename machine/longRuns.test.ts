@@ -244,6 +244,11 @@ test('runs/start warn: says why it could not, off Windows, with no Low node or n
   w.d.platform = 'win32';
   w.d.lowNode = () => undefined;
   assert.match(String((await h()).why), /Low node/);
+  // w9796: the daemon makes the copy off its event loop, so the answer may come later
+  w.d.lowNode = async () => undefined;
+  assert.match(String((await h()).why), /Low node/);
+  w.d.lowNode = async () => 'C:/low/node.exe';
+  assert.match(String((await h()).why ?? ''), /^(?!.*Low node)/);
   w.d.lowNode = () => 'C:/low/node.exe';
   w.d.jobHelper = () => undefined;
   assert.match(String((await h()).why), /job helper/);

@@ -7,6 +7,7 @@ import {
   buildBusyRunners,
   collectUsageSample,
   isUsageSamplingSuppressed,
+  suppressedUsageSample,
   parseDfOutput,
   parseLinuxDiskstats,
   parseLinuxThermal,
@@ -19,7 +20,7 @@ import {
 } from './usageHistory.ts';
 import { spawnSync } from 'node:child_process';
 import { appendUsageSample, readUsageHistory } from '../server/usageHistoryStore.ts';
-import { USAGE_HISTORY_FILE, type UsageSample } from '../shared/usageHistory.ts';
+import { formatUsageSampleLine, sanitizeUsageSample, USAGE_HISTORY_FILE, type UsageSample } from '../shared/usageHistory.ts';
 import { benchLockDir } from './benchLock.ts';
 
 const tmp = (n: string) => fs.mkdtempSync(path.join(os.tmpdir(), `w9691-${n}-`));
@@ -34,6 +35,7 @@ test('w9691: parseWinUsageOut parses drives, disk I/O, thermal zones, terminal c
     'therm|\\_TZ.THRM|345.15|100|0',
     'therm|\\_TZ.TZ01|358.65|80|2',
     'terms|4|1',
+    'conprocs|1328|146',
     `proc|1001|rustc.exe|320.5|2147483648|rustc.exe --crate-name ffu --token ${fakeTok}`,
     'proc|1002|Unity.exe|45.0|8589934592|Unity.exe -batchmode -projectPath ' + 'x'.repeat(200),
     'proc|1003|node.exe|12.0|536870912|node.exe machine/daemon.ts',
@@ -42,6 +44,8 @@ test('w9691: parseWinUsageOut parses drives, disk I/O, thermal zones, terminal c
   const parsed = parseWinUsageOut(out);
   assert.equal(parsed.visibleTerminals, 4);
   assert.equal(parsed.visibleConsoles, 1);
+  assert.equal(parsed.openConsoleProcs, 1328);
+  assert.equal(parsed.conhostProcs, 146);
   assert.equal(parsed.disks?.length, 2);
   const f = parsed.disks?.find((d) => d.drive === 'F:');
   assert.ok(f);
@@ -208,6 +212,24 @@ test('w9691: collectUsageSample skips completely when a timing or bench lock is 
     assert.ok(sample);
     assert.equal(sample.at, '2026-12-18T02:00:00.000Z');
     assert.equal(sample.visibleTerminals, 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w11514: a sampling time inside a timed turn leaves a line that names the turn, and probes nothing', () => {
+  const root = tmp('skipped');
+  try {
+    assert.equal(suppressedUsageSample(root), undefined);
+    const dir = path.join(root, 'daemon', 'bench.queue', 't00000787');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'info.json'), JSON.stringify({ pid: process.pid, owner_pid: process.pid, mode: 'exclusive', what: '61 min soak', at: new Date().toISOString() }));
+    fs.writeFileSync(path.join(dir, 'granted'), JSON.stringify({ at: new Date().toISOString(), ts: Date.now() / 1000 }));
+    const s = suppressedUsageSample(root, false, Date.parse('2026-12-24T19:32:07Z'))!;
+    assert.equal(s.skipped, 'timed turn t00000787 holds this computer ("61 min soak"), and a sample would disturb it');
+    const wire = sanitizeUsageSample(JSON.parse(JSON.stringify(s)))!;
+    assert.equal(formatUsageSampleLine('biscuit', wire), `2026-12-24T19:32:07Z biscuit: not sampled: ${s.skipped}`);
+    assert.match(suppressedUsageSample(path.join(root, 'none'), true)!.skipped!, /^a timed run holds this computer/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

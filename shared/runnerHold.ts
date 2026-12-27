@@ -1,4 +1,4 @@
-// w5916: what a person's hold on a machine does to its CI runners (machine/loadRunners.ts), as the portal shows it.
+// w5916, w9235: what a person's hold on a machine, or its pause, does to its CI runners (machine/loadRunners.ts), as the portal shows it.
 
 /** w5916: what the hold does to this machine's runners, for the portal (list_machines, list_sandboxes, the machine page). */
 export interface RunnerHoldReport {
@@ -11,15 +11,18 @@ export interface RunnerHoldReport {
   busy: string[];
   /** Runners that ended while held and start again when it lifts. */
   startOnLift: string[];
+  /** w9235: the machine's own pause stopped them, not a hold: they start again when it is unpaused. */
+  pause?: true;
 }
 
 /** w5916: the hold's effect on a machine's runners in a few words ("runners draining (1 busy)"), or undefined with none. */
 export function runnerHoldText(r: RunnerHoldReport | undefined): string | undefined {
   if (!r) return undefined;
-  const lift = r.startOnLift.length ? `; ${r.startOnLift.length} start again when it lifts` : '';
+  const lift = r.startOnLift.length ? `; ${r.startOnLift.length} start again ${r.pause ? 'when it is unpaused' : 'when it lifts'}` : '';
+  const by = r.pause ? 'the pause' : 'hold';
   if (r.busy.length) return `runners draining (${r.busy.length} busy: ${r.busy.join(', ')}${r.stopped.length ? `; ${r.stopped.length} stopped` : ''})${lift}`;
-  if (r.stopped.length) return `runners stopped by hold (${r.stopped.join(', ')})${lift}`;
-  return lift ? `runners stopped by hold${lift}` : undefined;
+  if (r.stopped.length) return `runners stopped by ${by} (${r.stopped.join(', ')})${lift}`;
+  return lift ? `runners stopped by ${by}${lift}` : undefined;
 }
 
 const names = (v: unknown): string[] | undefined =>
@@ -35,5 +38,5 @@ export function runnerHoldReportOf(v: unknown): RunnerHoldReport | null | undefi
   const o = v as Record<string, unknown>;
   const stopped = names(o.stopped), busy = names(o.busy), startOnLift = names(o.startOnLift ?? []);
   if (typeof o.why !== 'string' || typeof o.since !== 'string' || !stopped || !busy || !startOnLift) return undefined;
-  return { why: o.why.slice(0, 500), since: o.since, stopped, busy, startOnLift };
+  return { why: o.why.slice(0, 500), since: o.since, stopped, busy, startOnLift, ...(o.pause === true ? { pause: true as const } : {}) };
 }

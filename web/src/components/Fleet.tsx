@@ -1,16 +1,17 @@
 // Every computer and what it is working on (shared/fleet.ts), drawn twice: as collapsible groups in the
 // sidebar, and as one card per computer on the Overview board. A group is its header (name, online, load,
 // sandbox and editor counts) and its sandboxes with their live agents (every worker runs in one, w536).
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { AppState, HostHealth, Provider, SessionInfo, UserInfo } from '../../../shared/types';
 import { benchGlance } from '../../../shared/benchGlance';
 import { BenchStopButtons } from './BenchStop';
 import { cpuPct, disksHint, memPct, metricsLine, metricsStale, rootDisk } from '../../../shared/providerMetrics';
-import { capacityHint, capacityLine, fleetOf, placesLine, slotCall, type FleetComputer, type FleetSandbox, type PersonWait, type PlaceAgents, type SlotCall } from '../../../shared/fleet';
+import { agentLimitHint, agentsLine, capacityHint, capacityLine, ffuLine, fleetOf, placesLine, slotCall, type FleetComputer, type FleetSandbox, type PersonWait, type PlaceAgents, type SlotCall } from '../../../shared/fleet';
 import { liveReady } from '../../../shared/liveReady';
 import { useAttention } from '../attention';
 import { sessionIndex } from '../store';
-import { agentView, fmtBytes, fmtRelative, lsGet, lsSet, machineSandboxGlance, navigate, unityLabel, unityTone, useNow, type Glance, type Route, type Tone } from '../util';
+import { heavyWorkLine } from '../../../shared/workSettings.ts';
+import { agentView, fmtBytes, fmtRelative, lsGet, lsSet, machineSandboxGlance, navigate, providerOffWord, unityLabel, unityTone, useNow, type Glance, type Route, type Tone } from '../util';
 import { PAUSED_STATE } from '../../../shared/availability.ts';
 import { AttentionButton, DrawerButton } from './ShellButtons';
 import { describe, gpuPct, level, ramLvl, ramPct, type Lvl } from './SystemMeters';
@@ -132,7 +133,7 @@ function Meters({ c, health, now }: { c: FleetComputer; health?: HostHealth; now
       )}
       {/* w8913 S4: other projects' agents here; a project's name only for a person with a grant to it (server/machineCensus.ts). */}
       {!!s.others?.length && (
-        <span className="fl-meter" data-testid="other-projects" title="Agents of other projects on this computer. They count against its agent cap.">
+        <span className="fl-meter" data-testid="other-projects" title="Agents of other projects on this computer. They count against its agent limit.">
           Others: {s.others.map((o) => `${o.name} ${o.workers}${o.cap ? `/${o.cap}` : ''}`).join(', ')}
         </span>
       )}
@@ -160,6 +161,7 @@ function Head({ c, health, now, fold, bench = true }: { c: FleetComputer; health
         ? 'blue'
         : 'green';
   const state = c.machine?.status === 'deploying' ? 'setting up' : c.machine?.status === 'error' ? 'error' : c.online ? (c.machine?.pause?.paused ? PAUSED_STATE : 'online') : 'offline';
+  const heavy = heavyWorkLine(c.machine ?? c.daemon, now);
   const daemonState = d ? (d.status === 'deploying' ? 'daemon setting up' : !d.online ? 'daemon offline' : d.status === 'error' ? 'daemon error' : '') : '';
   return (
     <>
@@ -170,12 +172,6 @@ function Head({ c, health, now, fold, bench = true }: { c: FleetComputer; health
           {/* An offline computer without numbers says "offline · seen 3h ago" on the line under it: not twice (w8985). */}
           {[osName(c.platform), c.host ? 'host' : state === 'online' || (state === 'offline' && !c.stats) ? '' : state, daemonState].filter(Boolean).join(' · ')}
         </span>
-        {c.live > 0 && (
-          <span className="fl-agents-sum" data-testid="fl-agents-sum">
-            {c.live} {c.live === 1 ? 'agent' : 'agents'}
-            {c.busy ? `, ${c.busy} busy` : ''}
-          </span>
-        )}
         {c.attention > 0 && (
           <span className="badge badge-amber" title="Waiting on you">
             {c.attention}
@@ -183,7 +179,13 @@ function Head({ c, health, now, fold, bench = true }: { c: FleetComputer; health
         )}
         {fold && <Icon name="chevron" size={12} />}
       </span>
+      {heavy && (
+        <span className="fl-cap" data-testid="fl-no-heavy" title={heavy}>
+          {heavy}
+        </span>
+      )}
       <Meters c={c} health={health} now={now} />
+      <SlotLines c={c} />
       <span className="fl-cap" data-testid="fl-capacity" title={capacityHint(c)}>
         {capacityLine(c)}
       </span>
@@ -415,12 +417,20 @@ function Places({ c, viewer, now, sel, variant, go, onNewSandbox, rows }: { c: F
   // A free slot where a worker waits on the viewer stays a row, so its call shows (w1430).
   // w1838: the badge reads the view with its sandbox's editor (shared/liveReady.ts), so it says "go" only when it can be used.
   const callOf = (sb: FleetSandbox) => slotCall(sb.agents, viewer.views, viewer.me, (v, s) => liveReady(v, { sandbox: sb.machineSandbox, session: s }));
-  const free = variant === 'board' && !rows ? c.sandboxes.filter((s) => s.free && !callOf(s)) : [];
-  const shown = variant === 'board' ? c.sandboxes.filter((s) => !free.includes(s)) : c.sandboxes;
+  const calls = new Map<string, SlotCall | undefined>();
+  const free: FleetSandbox[] = [];
+  const shown: FleetSandbox[] = [];
+  const splitFree = variant === 'board' && !rows;
+  for (const sb of c.sandboxes) {
+    const call = callOf(sb);
+    calls.set(sb.key, call);
+    if (splitFree && sb.free && !call) free.push(sb);
+    else shown.push(sb);
+  }
   return (
     <div className="fl-places">
       {shown.map((sb) => (
-        <SandboxItem key={sb.key} sb={sb} me={viewer.me} call={callOf(sb)} now={now} sel={sel} variant={variant} go={go} page={rows} />
+        <SandboxItem key={sb.key} sb={sb} me={viewer.me} call={calls.get(sb.key)} now={now} sel={sel} variant={variant} go={go} page={rows} />
       ))}
       {free.length > 0 && (
         <div className="fl-free-line" data-testid="fl-free-line">
@@ -432,12 +442,9 @@ function Places({ c, viewer, now, sel, variant, go, onNewSandbox, rows }: { c: F
           ))}
         </div>
       )}
-      {/* w5924: light agent folders, apart from the game sandboxes: one per agent-only worker, no editor. */}
+      {/* w5924: the agents outside a game sandbox, each in a folder of its own: counted in the agents line like any other (w10894). */}
       {(c.lights?.length ?? 0) > 0 && (
         <div className="fl-lights" data-testid="fl-lights">
-          <div className="fl-free-line dim small" title="Agent-only work (another repo, FFU, a review) runs in a light folder of its own: no game checkout, no editor, counted against the agent cap only (w5924)">
-            Light agent folders
-          </div>
           {c.lights.map((sb) => (
             <SandboxItem key={sb.key} sb={sb} me={viewer.me} call={callOf(sb)} now={now} sel={sel} variant={variant} go={go} light page={rows} />
           ))}
@@ -468,9 +475,95 @@ function Places({ c, viewer, now, sel, variant, go, onNewSandbox, rows }: { c: F
 let lastFleet: { key: unknown[]; fleet: FleetComputer[] } | undefined;
 
 /** fleetOf, computed once per change of what it reads (the page re-renders on every server event). */
+function sameAgentInFleet(a: SessionInfo, b: SessionInfo): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.title === b.title &&
+    a.status === b.status &&
+    a.pendingPermissions.length === b.pendingPermissions.length &&
+    a.hostFailure === b.hostFailure &&
+    a.waitingOn === b.waitingOn &&
+    a.wakeAt === b.wakeAt &&
+    a.wakeNote === b.wakeNote &&
+    a.queuedSend === b.queuedSend &&
+    a.queuedOn === b.queuedOn &&
+    a.noResume === b.noResume &&
+    a.heldSince === b.heldSince &&
+    a.placeReleased === b.placeReleased &&
+    a.backgroundTasks === b.backgroundTasks &&
+    a.backgroundJobs === b.backgroundJobs &&
+    a.statusDetail === b.statusDetail
+  );
+}
+
+function sameSandboxInFleet(a: FleetSandbox, b: FleetSandbox): boolean {
+  if (a === b) return true;
+  if (
+    a.key !== b.key ||
+    a.id !== b.id ||
+    a.branch !== b.branch ||
+    a.unity !== b.unity ||
+    a.free !== b.free ||
+    a.machineSandbox !== b.machineSandbox ||
+    a.agents.stopped !== b.agents.stopped ||
+    a.agents.live.length !== b.agents.live.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.agents.live.length; i++) {
+    if (!sameAgentInFleet(a.agents.live[i], b.agents.live[i])) return false;
+  }
+  return true;
+}
+
+function sameFleetComputer(a: FleetComputer, b: FleetComputer): boolean {
+  if (a === b) return true;
+  if (
+    a.key !== b.key ||
+    a.name !== b.name ||
+    a.online !== b.online ||
+    a.stats !== b.stats ||
+    a.machine !== b.machine ||
+    a.daemon !== b.daemon ||
+    a.bench !== b.bench ||
+    agentsLine(a) !== agentsLine(b) ||
+    ffuLine(a) !== ffuLine(b) ||
+    a.ffu?.holders.join() !== b.ffu?.holders.join() ||
+    a.live !== b.live ||
+    a.busy !== b.busy ||
+    a.editors !== b.editors ||
+    a.editorLimit !== b.editorLimit ||
+    a.sandboxLimit !== b.sandboxLimit ||
+    a.sandboxes.length !== b.sandboxes.length ||
+    (a.lights?.length ?? 0) !== (b.lights?.length ?? 0)
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.sandboxes.length; i++) {
+    if (!sameSandboxInFleet(a.sandboxes[i], b.sandboxes[i])) return false;
+  }
+  const al = a.lights ?? [];
+  const bl = b.lights ?? [];
+  for (let i = 0; i < al.length; i++) {
+    if (!sameSandboxInFleet(al[i], bl[i])) return false;
+  }
+  return true;
+}
+
 export function fleetFor(app: AppState): FleetComputer[] {
   const key = [app.sessions, app.machines, app.system, app.machineStats, app.work];
-  if (!lastFleet || key.some((k, i) => k !== lastFleet!.key[i])) lastFleet = { key, fleet: fleetOf(app, sessionIndex(app.sessions)) };
+  if (!lastFleet || key.some((k, i) => k !== lastFleet!.key[i])) {
+    const next = fleetOf(app, sessionIndex(app.sessions));
+    if (lastFleet) {
+      const prevByKey = new Map(lastFleet.fleet.map((c) => [c.key, c]));
+      for (let i = 0; i < next.length; i++) {
+        const prev = prevByKey.get(next[i].key);
+        if (prev && sameFleetComputer(prev, next[i])) next[i] = prev;
+      }
+    }
+    lastFleet = { key, fleet: next };
+  }
   return lastFleet.fleet;
 }
 
@@ -527,36 +620,74 @@ function ComputerFacts({ c, health, now }: { c: FleetComputer; health?: HostHeal
       <span className="machine-facts-text">{facts.join(' · ')}</span>
       {/* Offline, the header already says since when: the meters' "offline · seen 11h ago" would say it again. */}
       {s && <Meters c={c} health={health} now={now} />}
+      <SlotLines c={c} />
     </div>
   );
 }
 
 // ---------------------------------------------------------------- the sidebar's groups
 
-export function FleetGroups({ app, sel, go, onNewSandbox }: { app: AppState; sel: FleetSelection; go: (r: Route) => void; onNewSandbox: () => void }) {
+const ComputerGroup = memo(function ComputerGroup({
+  c,
+  closed,
+  health,
+  viewer,
+  now,
+  sel,
+  go,
+  toggle,
+  onNewSandbox,
+}: {
+  c: FleetComputer;
+  closed: boolean;
+  health?: HostHealth;
+  viewer: Viewer;
+  now: number;
+  sel: FleetSelection;
+  go: (r: Route) => void;
+  toggle: (key: string) => void;
+  onNewSandbox?: () => void;
+}) {
+  return (
+    <div className={`fl-group${closed ? ' collapsed' : ''}`} data-testid={`fl-group-${c.key}`}>
+      <button className="fl-head" onClick={() => toggle(c.key)} aria-expanded={!closed} title={closed ? `Show ${c.name}'s sandboxes and agents` : `Hide ${c.name}'s sandboxes and agents`}>
+        <Head c={c} health={health} now={now} fold />
+      </button>
+      {!closed && <Places c={c} viewer={viewer} now={now} sel={sel} variant="side" go={go} onNewSandbox={onNewSandbox} />}
+    </div>
+  );
+});
+
+export const FleetGroups = memo(function FleetGroups({ app, sel, go, onNewSandbox }: { app: AppState; sel: FleetSelection; go: (r: Route) => void; onNewSandbox: () => void }) {
   const now = useNow(15_000);
   const [collapsed, toggle] = useCollapsed();
-  const viewer = viewerOf(app);
+  const toggleStable = useCallback(toggle, [collapsed]);
+  const liveViews = app.config.live?.enabled ? app.live : undefined;
+  const viewer = useMemo<Viewer>(() => ({ me: app.me, views: liveViews }), [app.me, liveViews]);
+  const fleet = fleetFor(app);
   return (
     <>
       {/* Providers first: a short group with no sandboxes, so it stays in view above the machines' lists. */}
       {(app.providers ?? []).map((p) => (
         <ProviderGroup key={p.id} p={p} now={now} go={go} />
       ))}
-      {fleetFor(app).map((c) => {
-        const closed = collapsed.has(c.key);
-        return (
-          <div key={c.key} className={`fl-group${closed ? ' collapsed' : ''}`} data-testid={`fl-group-${c.key}`}>
-            <button className="fl-head" onClick={() => toggle(c.key)} aria-expanded={!closed} title={closed ? `Show ${c.name}'s sandboxes and agents` : `Hide ${c.name}'s sandboxes and agents`}>
-              <Head c={c} health={c.host ? app.host?.health : undefined} now={now} fold />
-            </button>
-            {!closed && <Places c={c} viewer={viewer} now={now} sel={sel} variant="side" go={go} onNewSandbox={c.host ? onNewSandbox : undefined} />}
-          </div>
-        );
-      })}
+      {fleet.map((c) => (
+        <ComputerGroup
+          key={c.key}
+          c={c}
+          closed={collapsed.has(c.key)}
+          health={c.host ? app.host?.health : undefined}
+          viewer={viewer}
+          now={now}
+          sel={sel}
+          go={go}
+          toggle={toggleStable}
+          onNewSandbox={c.host ? onNewSandbox : undefined}
+        />
+      ))}
     </>
   );
-}
+});
 
 /** "425G": a byte count in the unit's letter only, so the cells fit the sidebar. */
 const short = (n: number) => fmtBytes(n).replace(/ ([KMGT])B$/, '$1');
@@ -572,7 +703,7 @@ function ProviderGroup({ p, now, go }: { p: Provider; now: number; go: (r: Route
   const m = p.metrics;
   const stale = !!m && metricsStale(m, now);
   const tone: Tone = !p.online ? 'grey' : stale || !m ? 'amber' : 'green';
-  const marker = !m ? undefined : !p.online ? `offline · seen ${fmtRelative(p.lastSeen ?? m.receivedAt, now)}` : stale ? `stale · updated ${fmtRelative(m.receivedAt, now)}` : undefined;
+  const marker = !m ? undefined : !p.online ? `${providerOffWord(p)} · seen ${fmtRelative(p.lastSeen ?? m.receivedAt, now)}` : stale ? `stale · updated ${fmtRelative(m.receivedAt, now)}` : undefined;
   const cpu = m && cpuPct(m);
   const ram = m && memPct(m);
   const hasGpu = p.capacity?.classes.some((k) => k.gpu);
@@ -592,10 +723,10 @@ ${disksHint(m)}` }] : []),
     <div className="fl-group" data-testid={`fl-group-provider-${p.id}`}>
       <button className="fl-head" onClick={() => go({ view: 'provider', providerId: p.id })} title={`${p.name}: ${metricsLine(m, now)}`}>
         <span className="fl-title">
-          <Dot tone={tone} title={p.online ? (stale ? 'connected, metrics stale' : 'connected') : 'offline'} />
+          <Dot tone={tone} title={p.online ? (stale ? 'connected, metrics stale' : 'connected') : providerOffWord(p)} />
           <span className="fl-name">{p.name}</span>
           <span className="fl-os" data-testid="fl-os">
-            Linux · provider{m?.cpu ? ` · ${m.cpu.cores} cores` : ''}
+            Linux · provider{p.home ? ` in ${p.home.name}'s portal` : ''}{m?.cpu ? ` · ${m.cpu.cores} cores` : ''}
           </span>
           {marker && (
             <span className={`fl-stale-tag tone-${tone}`} data-testid="provider-metrics-stale">
@@ -605,7 +736,7 @@ ${disksHint(m)}` }] : []),
         </span>
         {!m ? (
           <span className="fl-meters fl-meters-off" data-testid="provider-metrics-off">
-            no metrics
+            {p.home && !p.online ? providerOffWord(p) : 'no metrics'}
           </span>
         ) : (
           <span className={`fl-pv-meters${marker ? ' fl-stale' : ''}`} data-testid="provider-meters">
@@ -715,5 +846,25 @@ export function OverviewBoard({ app, scope = 'project', initialMode, onNewMachin
         </div>
       )}
     </section>
+  );
+}
+
+/** w10894 (lothsahn): a computer's agents used and available, and its FFU build slots with their holders on hover. */
+export function SlotLines({ c }: { c: FleetComputer }) {
+  const agents = agentsLine(c);
+  const ffu = ffuLine(c);
+  return (
+    <>
+      {agents && (
+        <span className="fl-cap" data-testid="fl-agents" title={agentLimitHint(c)}>
+          {agents}
+        </span>
+      )}
+      {ffu && (
+        <span className="fl-cap" data-testid="fl-ffu" title={[ffu, ...c.ffu!.holders].join('\n')}>
+          {ffu}
+        </span>
+      )}
+    </>
   );
 }

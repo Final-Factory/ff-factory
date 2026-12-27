@@ -161,7 +161,7 @@ test('the registry checks its cell fields, and the hub makes each cell secret on
   const p = new Projects(dir, () => 'Final Factory');
   assert.deepEqual(p.list().map((x) => x.id), ['final-factory', 'wingman', 'remote', 'old'], 'a bad record and a second "wingman" are left out');
   assert.deepEqual(p.cells(), [
-    { id: 'wingman', protocol: 'http:', host: '127.0.0.1', port: 9101, remote: false },
+    { id: 'wingman', protocol: 'http:', host: '127.0.0.1', port: 9101, remote: false, hubRelease: true },
     { id: 'remote', protocol: 'https:', host: '100.64.0.5', port: 443, remote: true },
   ]);
   assert.equal(p.cellOf('old'), undefined, 'an archived project has no routable cell');
@@ -186,6 +186,10 @@ test('the registry checks its cell fields, and the hub makes each cell secret on
   assert.equal(checkCellMode(undefined), undefined, 'the hub and every portal today');
   assert.deepEqual(checkCellSettings('wingman', { basePath: '/p/wingman', publicUrl: 'https://hub.example/p/wingman', github: null }), { basePath: '/p/wingman', publicUrl: 'https://hub.example/p/wingman', github: null });
   assert.match(String(checkCellSettings('wingman', { basePath: '/p/other' })), /basePath/);
+  // w11545: which computers are connected to the project; a hub that does not say leaves it out.
+  const machines = { beast: 'connected', m3: 'queued', m5: 'leaving' };
+  assert.deepEqual(checkCellSettings('wingman', { basePath: '/p/wingman', github: null, machines }), { basePath: '/p/wingman', github: null, machines });
+  for (const bad of [[], 'beast', { beast: 'none' }, { '../x': 'connected' }]) assert.match(String(checkCellSettings('wingman', { basePath: '/p/wingman', machines: bad })), /machines/);
 });
 
 interface Portal {
@@ -336,9 +340,10 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
   // stdout (once on the Windows runner, run 48520748743, w8971): wait for the whole line before reading it.
   for (const end = Date.now() + 10_000; !/cell mode \(gizmo\): off: .*\n/.test(cell.log()) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50));
   const off = /cell mode \(gizmo\): off: (.*?)\r?\n/.exec(cell.log())?.[1] ?? '';
-  for (const name of ['Max', 'FFBox provider', 'outside watch', 'lab fixtures', 'path health', 'unit watchdog', 'intake', 'bug threads', 'host health', 'ops worker', 'machine rollout', 'AutoDeploy', 'batch reverts', 'master batch watch', 'ffu post-merge watch', 'CI test history', 'gate tuning', 'voice auto-install', 'logins, passwords, API keys and device approval']) {
+  for (const name of ['Max', 'FFBox provider', 'outside watch', 'lab fixtures', 'path health', 'unit watchdog', 'intake', 'bug threads', 'host health', 'ops worker', 'AutoDeploy', 'batch reverts', 'master batch watch', 'ffu post-merge watch', 'CI test history', 'gate tuning', 'voice auto-install', 'logins, passwords, API keys and device approval']) {
     assert.ok(off.split('; ').includes(name), `§4.8: ${name} is off in a cell (${off})`);
   }
+  assert.ok(!off.split('; ').includes('machine rollout'), `w10802: machine rollout is enabled in a cell (link-only) (${off})`);
   for (const line of ['Max: ', 'intake: started', 'ops worker started', 'trustProxy is false and machineLinkTailnet is enforce']) assert.ok(!cell.log().includes(line), `no "${line}" in a cell's log`);
   const c = `http://127.0.0.1:${cell.port}`;
   const toCell = (method: string, p: string, user: string, body?: unknown, over: Record<string, string> = {}) =>
@@ -486,6 +491,7 @@ test('a hub and its cells: the proxy, the signature, the answers, the sockets, a
   assert.deepEqual((JSON.parse(pushed.body) as { people: { userId: string }[] }).people.map((p) => p.userId).sort(), ['ben', 'scott'], 'the admin holds every project');
   const settings = seen.find((s) => s.url === '/internal/project');
   assert.equal((JSON.parse(settings?.body ?? '{}') as { basePath?: string }).basePath, '/p/wingman');
+  assert.deepEqual((JSON.parse(settings?.body ?? '{}') as { machines?: unknown }).machines, {}, 'w11545: it says when no computer is connected');
 
   // Sockets: the page's own origin only, and none without an Origin (F16).
   assert.equal((await openSocket(`ws://127.0.0.1:${hub.port}/p/wingman/ws`, { cookie: scott })).status, 401, 'no Origin');

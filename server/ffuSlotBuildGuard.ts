@@ -2,7 +2,7 @@
  * w5920 (the enforce step of w5885; lothsahn: "Update instructions so workers block on those slots instead of doing builds in
  * temp directories to workaround and causing space issues"). A worker that holds no ffu slot and runs cargo build, test,
  * check, clippy, run, bench or nextest on ffu outside `<root>/ffu-sandboxes` is refused in the PreToolUse guard
- * (server/guard.ts), and told to wait for a slot: `ffu-slot take --wait 9 --branch <b>`, or a wake_me check-in.
+ * (server/guard.ts), and told to wait for a slot: `ffu-slot take --wait 9 --branch <b>`, or blocked_on with ffu_slot: true (w10898).
  * w5885's warn stage (server/ffuSlotBuildHook.ts, #1299) noted the same commands after they ran; it now uses this file's
  * matcher too, so a note and a refusal always agree.
  *
@@ -36,10 +36,10 @@ export const FFU_BUILD_SUBCOMMANDS = new Set(['build', 'test', 'check', 'clippy'
 const FFU_WORD = /(^|[^a-z0-9_])ffu\d*([^a-z0-9_]|$)/i; // ffu, ffu2, ffu-read
 
 const key = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-const inside = (p: string, dir: string) => key(p) === key(dir) || key(p).startsWith(key(dir) + '/');
+export const inside = (p: string, dir: string) => key(p) === key(dir) || key(p).startsWith(key(dir) + '/');
 
 /** Shell words of one simple command, quotes taken off (a rough split: enough to find the program and its first words). */
-function words(seg: string): string[] {
+export function words(seg: string): string[] {
   const out: string[] = [];
   let cur = '';
   let has = false;
@@ -88,14 +88,14 @@ const RUNNERS: Record<string, RegExp | undefined> = {
   nohup: undefined,
 };
 
-const baseName = (x: string) =>
+export const baseName = (x: string) =>
   x
     .replace(/^.*[\\/]/, '')
     .toLowerCase()
     .replace(/\.exe$/, '');
 
 /** The program's index in a command's words: past env assignments, keywords and runners with their flags, and a leading `(`. */
-function programAt(w: string[]): number {
+export function programAt(w: string[]): number {
   let i = 0;
   while (i < w.length) {
     const x = w[i].replace(/^\(+/, '');
@@ -166,7 +166,7 @@ export function fenceOptedOut(cmd: string): boolean {
  * A slot set up in a command's place (not a mention in an echo; review w7886): "enter" when its env lines are evaluated
  * (`eval "$(ffu-slot take ...)"`, `source`, `iex`), which cds into the slot; "plain" when ffu-slot only runs (`ffu-slot where`).
  */
-function slotSetup(w: string[], at: number): 'enter' | 'plain' | undefined {
+export function slotSetup(w: string[], at: number): 'enter' | 'plain' | undefined {
   const prog = baseName(w[at].replace(/^\(+/, ''));
   if (/^ffu-slot(\.cmd)?$/.test(prog)) return /^(where|take)$/.test(w[at + 1] ?? '') ? 'plain' : undefined;
   if (/^(eval|source|\.|invoke-expression|iex)$/.test(prog) && /ffu-slot(\.cmd)?\s+(where|take)\b/.test(w.slice(at + 1).join(' '))) return 'enter';
@@ -250,7 +250,7 @@ function readText(p: string): string | undefined {
   }
 }
 
-function resolveIn(base: string | undefined, p: string, env: ShellEnv | undefined): string | undefined {
+export function resolveIn(base: string | undefined, p: string, env: ShellEnv | undefined): string | undefined {
   const e = expandVars(p, env);
   if (e === undefined) return undefined;
   const q = /^\/[a-zA-Z]\//.test(e) ? `${e[1]}:${e.slice(2)}` : e; // Git Bash /c/x -> c:/x
@@ -415,7 +415,7 @@ export function ffuSlotRefusal(build: FfuBuild): string {
     `w5920: refused: \`${build.text}\` builds ffu outside an ffu slot${build.dir ? ` (in ${build.dir.replace(/\\/g, '/')})` : ''}, and you hold none. ` +
     `ffu builds only in a slot, whose warm target is shared: take one with \`eval "$(ffu-slot take --branch ${branchHint})"\`, ` +
     `then build in its checkout, chained with \`&&\` (a failed take prints \`false\`, which stops the chain). If none is free (exit 4), wait for one: \`ffu-slot take --wait 9 --branch ${branchHint}\` ` +
-    `(it looks every 30 s), or set a wake_me check-in, end your turn and take again. Never build ffu in your temp folder or a ` +
+    `(it looks every 30 s), or call blocked_on with ffu_slot: true, end your turn and take when resumed. Never build ffu in your temp folder or a ` +
     `clone of your own: their targets filled LothDesktop on 2026-11-25 (w5885). A light clone with no cargo build is fine. ` +
     `ff-factory docs/ffu-sandboxes.md.`
   );

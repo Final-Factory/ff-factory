@@ -824,8 +824,7 @@ test('a pick closes the panel at once, and a send that fails brings it back', as
 
   // The send fails: the panel is back with the message, and a note says why.
   await page.getByTestId('master-ask-final-factory').click();
-  // The view draws its own notes: the project's page, with the app's, is hidden under it.
-  await expect(page.getByTestId('master-view').getByText('Not sent: the project is restarting')).toBeVisible();
+  await expect(page.locator('.toast-error', { hasText: 'Not sent: the project is restarting' })).toBeVisible();
   await expect(ask).toBeVisible();
   await expect(page.getByTestId('master-ask-quote')).toHaveText(words);
   await expect(page.getByTestId('master-pending')).toHaveCount(0);
