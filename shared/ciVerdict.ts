@@ -5,6 +5,8 @@
 // GitHub's log shows `::error title=X::message` as `##[error]message` (the title is lost), so the verdicts are told by their
 // messages. Nothing here reads GitHub.
 
+import { causeLines, tempLeakIn, tempLeakText, withoutPassedTests } from './ciLog.ts';
+
 /** At most this many lines in one message, each clipped to LINE_MAX. */
 export const VERDICT_LINES_MAX = 8;
 const LINE_MAX = 300;
@@ -53,12 +55,13 @@ const verdictOf = (line: string): TestVerdict | undefined => {
 };
 
 /** The lines of a log worth a closer look: a log is tens of thousands of lines, and this runs in the portal's process. */
-const toldLines = (log: string): string[] => log.split('\n').filter((l) => /##\[|error|FAILED|inherited:|temp leak check:/.test(l)).map(bareLine);
+const toldLines = (log: string): string[] => told(withoutPassedTests(log.split('\n')));
+const told = (lines: readonly string[]): string[] => lines.filter((l) => /##\[|error|FAILED|inherited:|temp leak check:/.test(l)).map(bareLine);
 
-/** The failure lines of a log, each once, in order (a test's running time does not make it another line). */
-function failureLines(log: string): string[] {
+/** The failure lines among a log's told lines, each once, in order (a test's running time does not make it another line). */
+function failureLines(lines: readonly string[]): string[] {
   const out = new Map<string, string>();
-  for (const l of toldLines(log)) {
+  for (const l of lines) {
     if (NOISE.test(l) || !(FAILED_LINE.test(l) || verdictOf(l))) continue;
     const said = l.replace(/ <[\d.]+s>$/, '');
     if (!out.has(said)) out.set(said, said);
@@ -68,9 +71,12 @@ function failureLines(log: string): string[] {
 
 /** The lines of a failed run's log that say what failed, the gate's verdicts first; none when it prints none we know. */
 export function verdictLines(log: string): string[] {
-  const all = failureLines(log);
-  const verdicts = all.filter((l) => verdictOf(l));
-  return [...verdicts, ...all.filter((l) => !verdicts.includes(l))].map((l) => l.replace(/^##\[(?:error|warning)\]/, '')).map((l) => (l.length > LINE_MAX ? `${l.slice(0, LINE_MAX - 1)}…` : l));
+  // The gate may give its verdicts in a step after the one that failed; every other line counts only in the failed step (w11744).
+  const verdicts = failureLines(toldLines(log)).filter((l) => verdictOf(l));
+  const cause = causeLines(log);
+  const leak = log.includes('temp leak check: the command left') ? tempLeakIn(cause.map(bareLine)) : undefined;
+  const rest = failureLines(told(cause)).filter((l) => !verdicts.includes(l));
+  return [...verdicts, ...rest.map((l) => (leak && l.startsWith('temp leak check: the command left') ? tempLeakText(leak) : l))].map((l) => l.replace(/^##\[(?:error|warning)\]/, '')).map((l) => (l.length > LINE_MAX ? `${l.slice(0, LINE_MAX - 1)}…` : l));
 }
 
 /** `lines` cut to VERDICT_LINES_MAX, the last saying how many were left out. */
@@ -107,5 +113,5 @@ export function notThisPrs(log: string): string[] | undefined {
   if (!verdicts.some((v) => v.kind !== 'inherited') || lines.filter((l) => /^##\[error\]Process completed with exit code/.test(l)).length > 1) return undefined;
   const said = lines.map((l) => /^inherited: (\d+) failing tests; each runs at main's tip/.exec(l)?.[1]).filter(Boolean);
   if (said.length !== 1 || Number(said[0]) !== tests.length) return undefined;
-  return failureLines(log).every((l) => tests.some((t) => namesWord(l, pathOf(t)))) ? tests : undefined;
+  return failureLines(lines).every((l) => tests.some((t) => namesWord(l, pathOf(t)))) ? tests : undefined;
 }

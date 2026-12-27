@@ -398,7 +398,7 @@ CREATE TABLE IF NOT EXISTS ci_runs(
   repo TEXT NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL, workflow TEXT NOT NULL, name TEXT,
   event TEXT NOT NULL, reason TEXT NOT NULL, branch TEXT, sha TEXT, pr INTEGER, request TEXT,
   status TEXT NOT NULL, conclusion TEXT, created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT,
-  queue_s INTEGER, run_s INTEGER, runner_s INTEGER, green_key TEXT, url TEXT, recorded TEXT NOT NULL, compile_error TEXT, machine_kill TEXT, reruns TEXT, step_timeout TEXT, environment TEXT,
+  queue_s INTEGER, run_s INTEGER, runner_s INTEGER, green_key TEXT, url TEXT, recorded TEXT NOT NULL, compile_error TEXT, machine_kill TEXT, reruns TEXT, step_timeout TEXT, environment TEXT, temp_leak TEXT,
   PRIMARY KEY(repo, run_id, attempt)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs(repo, created_at);
 CREATE INDEX IF NOT EXISTS ci_runs_pr ON ci_runs(repo, pr);
@@ -589,6 +589,7 @@ export type WriterJob =
   | { op: 'noteCompileError'; repo: string; runId: number; attempt: number; error: string }
   | { op: 'noteMachineKill'; repo: string; runId: number; attempt: number; reason: string }
   | { op: 'noteReruns'; repo: string; runId: number; attempt: number; reruns: string }
+  | { op: 'noteTempLeak'; repo: string; runId: number; attempt: number; leak: string }
   | { op: 'noteStepTimeout'; repo: string; runId: number; attempt: number; timeout: string }
   | { op: 'noteEnvironment'; repo: string; runId: number; attempt: number; environment: string };
 export type WriterAsk = { id: number; now: number } & WriterJob;
@@ -626,6 +627,12 @@ export class TestHistory {
     if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'machine_kill')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN machine_kill TEXT');
     // w10822: a database made before the runner's rerun-alone verdicts of a red main run were kept.
     if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'reruns')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN reruns TEXT');
+    // w11744: a database made before the temp leak check's finding was kept. A machine kill read from the line a passing test
+    // prints ("the GPU is out of memory") is forgotten once with it, and those runs' logs are read again.
+    if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'temp_leak')) {
+      this.db.exec('ALTER TABLE ci_runs ADD COLUMN temp_leak TEXT');
+      this.db.exec("UPDATE ci_runs SET machine_kill = NULL WHERE machine_kill LIKE 'resource: %GPU is out of memory%'");
+    }
     // w11419: a database made before a red main run's step time-limit hit was kept.
     if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'step_timeout')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN step_timeout TEXT');
     if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'environment')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN environment TEXT');
@@ -792,6 +799,16 @@ export class TestHistory {
     this.db.prepare("UPDATE ci_runs SET reruns = coalesce(nullif(?, ''), reruns, '') WHERE repo = ? AND run_id = ? AND attempt = ?").run(reruns, repo, runId, attempt);
   }
 
+  /** noteTempLeak in the writer thread. */
+  noteTempLeakApart(repo: string, runId: number, attempt: number, leak: string): Promise<void> {
+    return this.ask({ op: 'noteTempLeak', repo, runId, attempt, leak });
+  }
+
+  /** w11744: keep what the temp leak check of a red main run's failed step found left behind; '' = read, none there (null = not read yet). */
+  noteTempLeak(repo: string, runId: number, attempt: number, leak: string) {
+    this.db.prepare("UPDATE ci_runs SET temp_leak = coalesce(nullif(?, ''), temp_leak, '') WHERE repo = ? AND run_id = ? AND attempt = ?").run(leak.slice(0, 400), repo, runId, attempt);
+  }
+
   /** noteStepTimeout in the writer thread. */
   noteStepTimeoutApart(repo: string, runId: number, attempt: number, timeout: string): Promise<void> {
     return this.ask({ op: 'noteStepTimeout', repo, runId, attempt, timeout });
@@ -827,7 +844,7 @@ export class TestHistory {
    */
   unreadRedMainRuns(repo: string, sinceIso: string, limit: number): { runId: number; attempt: number; jobs: number[]; greenJobs: { id: number; name: string }[] }[] {
     const rows = this.db
-      .prepare("SELECT run_id, attempt FROM ci_runs WHERE repo = ? AND reason = 'main-batch' AND conclusion IN ('failure', 'timed_out') AND (compile_error IS NULL OR machine_kill IS NULL OR reruns IS NULL OR step_timeout IS NULL OR (environment IS NULL AND repo = ? AND compile_error = '')) AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
+      .prepare("SELECT run_id, attempt FROM ci_runs WHERE repo = ? AND reason = 'main-batch' AND conclusion IN ('failure', 'timed_out') AND (compile_error IS NULL OR machine_kill IS NULL OR reruns IS NULL OR step_timeout IS NULL OR temp_leak IS NULL OR (environment IS NULL AND repo = ? AND compile_error = '')) AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
       .all(repo, FFU_REPO, sinceIso, limit) as Row[];
     const jobsOf = this.db.prepare("SELECT job_id, name, conclusion FROM ci_jobs WHERE repo = ? AND run_id = ? AND attempt = ? AND conclusion IN ('failure', 'timed_out', 'success') ORDER BY job_id");
     return rows.map((r) => {
