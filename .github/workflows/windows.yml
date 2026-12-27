@@ -318,11 +318,16 @@ jobs:
         run: |
           shard=(--test-shard=${{ matrix.shard }}/6)
           if [ "$ALL" = true ]; then
-            files=(server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts)
+            # w11713: node gets the patterns, quoted, and finds the files itself (the same files, dealt out the same way).
+            # Windows takes 32,767 characters on one command line: the list outgrew that, and from 2026-12-25 no shard
+            # started node ("Argument list too long").
+            files=('server/*.test.ts' 'scripts/*.test.ts' 'scripts/worker/*.test.ts' 'machine/*.test.ts')
+            n=$(printf '%s\n' ${files[@]} | wc -l)
           else
             mapfile -t files < <(grep -vE '^\s*(#|$)' .github/windows-tests.txt | cut -d'|' -f1 | tr -d ' ')
+            n=${#files[@]}
           fi
-          echo "${#files[@]} test files ${shard[*]}"
+          echo "$n test files ${shard[*]}"
           # w6835: the tests' temp folder is a fresh one, so the next step can count what the suite leaves behind in it. It
           # sits inside the runner's own TEMP, whose permissions it inherits: under $RUNNER_TEMP (D:\a\_temp) the w5717
           # test's Low probe was refused the rename it must show (server/toolsLabelsWin.test.ts:103, run 46193757772).
