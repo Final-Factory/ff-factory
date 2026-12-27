@@ -43,6 +43,8 @@ const inside = (parent: string, child: string) => {
   const r = path.relative(parent, child);
   return r !== '' && r !== '..' && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r);
 };
+/** As FETCH_HEAD writes an address: without a login, a closing slash or `.git`. */
+const plainUrl = (u: string) => u.trim().replace(/^([a-z+]+:\/\/)[^/@]*@/i, '$1').replace(/\/+$/, '').replace(/\.git$/, '');
 const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
 const said = (e: unknown) => (e as Error).message;
 
@@ -59,8 +61,10 @@ export class ComputerFiles {
   answer(o: { fixtures?: boolean; remove?: ComputerFileOrder }): Promise<ComputerFilesAnswer> {
     const ticks = this.d.ticks ?? (() => performance.now());
     const came = ticks();
+    // The other clock too: the first one can stand still while the computer sleeps.
+    const cameAt = Date.now();
     const next = this.busy.then(async (): Promise<ComputerFilesAnswer> => {
-      if (o.remove) return { files: [], unread: [], removed: await this.remove(o.remove, () => ticks() - came > ORDER_MS) };
+      if (o.remove) return { files: [], unread: [], removed: await this.remove(o.remove, () => ticks() - came > ORDER_MS || Math.abs(Date.now() - cameAt) > ORDER_MS) };
       return this.list(!!o.fixtures);
     });
     this.busy = next.catch(() => {});
@@ -165,8 +169,10 @@ export class ComputerFiles {
     const fetched = path.resolve(this.d.repoPath, await git(['rev-parse', '--git-path', 'FETCH_HEAD']));
     const age = (this.d.now ?? Date.now)() - (await fsp.stat(fetched)).mtimeMs;
     if (!(age >= 0 && age <= FETCHED_MS)) throw new Error(`the clone was last fetched ${Math.round(age / DAY)} days ago`);
-    // A fetch that failed leaves the file new and empty.
-    if (!/\tbranch 'master' of /.test(await fsp.readFile(fetched, 'utf8'))) throw new Error("the clone's last fetch did not bring master");
+    // A fetch that failed leaves the file new and empty; one from another folder or remote says nothing of origin's master.
+    const origin = plainUrl(await git(['remote', 'get-url', 'origin']));
+    const from = (await fsp.readFile(fetched, 'utf8')).split('\n').map((l) => /\tbranch 'master' of (.+)$/.exec(l)?.[1]);
+    if (!from.some((u) => u !== undefined && plainUrl(u) === origin)) throw new Error("the clone's last fetch did not bring master");
     const refs = (await git(['for-each-ref', '--format=%(refname)', 'refs/remotes/origin'])).split('\n').filter((r) => TEST_BRANCH.test(r));
     if (!refs.includes('refs/remotes/origin/master')) throw new Error('the clone has no origin/master');
     if ((await git(['cat-file', '-t', 'refs/remotes/origin/master:scripts/nightly'])) !== 'tree') throw new Error('origin/master has no scripts/nightly');

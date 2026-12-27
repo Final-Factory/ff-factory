@@ -65,6 +65,7 @@ function fleet(t: { after(fn: () => void): void }, o: { ahead?: number; retentio
     git: async (args) => {
       if (git.fail) throw new Error('git could not run');
       if (args[0] === 'rev-parse') return { code: 0, out: 'FETCH_HEAD\n', err: '' };
+      if (args[0] === 'remote') return { code: 0, out: 'https://user:x@example.invalid/game.git\n', err: '' };
       if (args[0] === 'for-each-ref') return { code: 0, out: 'refs/remotes/origin/master\nrefs/remotes/origin/someone/branch\n', err: '' };
       if (args[0] === 'cat-file') return { code: 0, out: 'tree\n', err: '' };
       assert.equal(args[0], 'grep');
@@ -448,6 +449,7 @@ test('w11680: with real git: a name in a script marked binary counts, a failed f
   put('{"save": "lab:third.zip"}\n');
   run(clone, 'fetch', '-q', 'origin');
   assert.equal(await named(), false);
+  execFileSync('git', ['clone', '-q', '--no-hardlinks', from, path.join(p.root, 'elsewhere')], { stdio: 'ignore' });
   const blob = run(clone, 'rev-parse', 'origin/master:scripts/nightly/a.json');
   const object = path.join(clone, '.git', 'objects', blob.slice(0, 2), blob.slice(2));
   if (fs.existsSync(object)) {
@@ -455,6 +457,10 @@ test('w11680: with real git: a name in a script marked binary counts, a failed f
     assert.equal(await named(), undefined, 'a script could not be read');
     fs.renameSync(`${object}.away`, object);
   }
+  run(clone, 'fetch', '-q', p.root + '/elsewhere', 'master');
+  assert.equal(await named(), undefined, 'the last fetch was from another folder');
+  run(clone, 'fetch', '-q', 'origin');
+  assert.equal(await named(), false);
   fs.renameSync(from, `${from}-gone`);
   spawnSync('git', ['-C', clone, 'fetch', '-q', 'origin']);
   assert.equal(await named(), undefined, 'the last fetch failed');
