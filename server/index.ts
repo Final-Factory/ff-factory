@@ -125,9 +125,8 @@ import { portalGitAccess } from './portalGit.ts';
 import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
 import { ModelSwitches } from './modelSwitch.ts';
 import { agentsOnLine, autoWorkerModel } from './workerModel.ts';
-import { TokenSwitch, endedTurn, dispatcherMove, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
-import { poolWords } from '../shared/poolChoices.ts';
-import { isSpecialPool, accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
+import { TokenSwitch, endedTurn, dispatcherMove, dispatcherRoom, dispatcherRoomFrom, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
+import { accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
 import { dataSizes } from './dataSizes.ts';
 import { logMemory } from './memoryLog.ts';
 import { scrubAtStart } from './scrubSecrets.ts';
@@ -6639,7 +6638,7 @@ function dispatcherToken(): { key: string; name: string; owner?: string } | unde
     const on = dispatcherAccount();
     const mine = poolTokensOf(pool).find((t) => `token:${t.entry.fingerprint}` === on);
     if (!on || !mine) return undefined;
-    return dispatcherRoomIn(poolTokensOf(pool), on) ? undefined : { key: on, name: `${mine.entry.name} …${mine.entry.last4}`, owner: pool };
+    return dispatcherRoomIn({ pool, named: true }, on) ? undefined : { key: on, name: `${mine.entry.name} …${mine.entry.last4}`, owner: pool };
   }
   const pinned = pinnedDispatcherEntry(cfg);
   const got = pinned !== undefined ? vault.claudeByName(pinned) : undefined;
@@ -6703,60 +6702,42 @@ const personTokenOut = (on: string, person: string) => {
   return orchestratorOut([[pool, personPool(person).map(tokenView)] as const, ...others], account, pool);
 };
 agents.orchestratorTokenOut = (account, pool, person) => (person ? personTokenOut(account, person) : orchestratorOut(poolViews(), vault.currentKey(account), pool));
-/**
- * w5921: a token of `pool` other than `except` the dispatcher may move to now: not used up, retired, capped or held, not marked
- * out, and below the dispatcher's stop line. The one rule for a move off a token that is out and for the stop line (review of
- * #1312: a capped or held token counted as room there and moved nothing, so the stop never fired and nothing moved).
- */
-type GateToken = ReturnType<typeof poolTokensOf>[number];
-function dispatcherRoomIn(pool: readonly GateToken[], except?: string) {
-  return pool.find((t) => {
-    const k = `token:${t.entry.fingerprint}`;
-    return k !== except && !usage.outOf(k) && !['exhausted', 'retired', 'held'].includes(t.view.state) && !t.view.capped && !stopMeters(usage.usageOf(k), poolLimits(cfg)).length;
-  });
+const dispatcherMeters = { out: (key: string) => !!usage.outOf(key), atStop: (key: string) => stopMeters(usage.usageOf(key), poolLimits(cfg)).length > 0 };
+/** A token the dispatcher may move to (dispatcherRoom, the one rule) of those `c` lets it use. */
+const dispatcherRoomIn = (c: DispatcherAccount, except?: string, held = false) => dispatcherRoom(dispatcherTokens(c).map(tokenView), dispatcherMeters, except, held);
+/** The tokens of the pool the dispatcher may use: that person's own, or what is shared with a payer who owns none (w11700). */
+function dispatcherTokens(c: DispatcherAccount) {
+  return c.shared ? personPool(c.pool) : poolTokensOf(c.pool);
 }
 /** w5921: whether the dispatcher would start on a token now, as its config names it (a pin that is not out, or room in its pool). */
 function dispatcherHasRoom(): boolean {
   const c = dispatcherAccountCfg();
   if (c.pinned) return !!c.pinned.key && !usage.outOf(c.pinned.key) && !agents.tokenUnusable?.(c.pinned.key);
-  return !!dispatcherRoomIn(dispatcherTokens(c));
+  return !!dispatcherRoomIn(c, undefined, true);
 }
+/** w11700: whether the dispatcher's next message starts it now: a token to move to, or a model of its list that can run (Gemini included). */
+const dispatcherCanStart = () => dispatcherHasRoom() || !agents.resolveModels('dispatcher', undefined, agents.orchestrators.dispatcherId).none || 'model' in agents.dispatcherFallback();
 /** w5921: why the dispatcher's process on `account` restarts on another token, else undefined (dispatcherMove). */
 function dispatcherMoveWhy(on: string): { why: string; out: boolean } | undefined {
   const account = vault.currentKey(on);
   const c = dispatcherAccountCfg();
-  const mine = dispatcherTokens(c);
-  const room = !!dispatcherRoomIn(mine, account);
-  const views = [[c.pool, mine.map(tokenView)] as const, ...poolViews().filter(([who]) => who.toLowerCase() !== c.pool.toLowerCase())];
-  const serves = c.pinned || c.named ? undefined : vault.claudeServes(account, identity.systemPayer().userId, agents.poolOf(identity.systemPayer().userId));
-  return dispatcherMove(c, views, account, { serves, label: tokenLabel(account), owner: agents.tokenOwner?.(account), room, atStop: room && stopMeters(usage.usageOf(account), poolLimits(cfg)).length > 0 });
+  const from = c.pinned ? { room: false, atStop: false } : dispatcherRoomFrom(dispatcherTokens(c).map(tokenView), dispatcherMeters, account);
+  const pools = c.shared ? [[c.pool, dispatcherTokens(c).map(tokenView)] as const] : poolViews();
+  return dispatcherMove(c, pools, account, { label: tokenLabel(account), owner: agents.tokenOwner?.(account), serves: c.shared ? agents.tokenServes?.(account, c.pool) : undefined, ...from });
 }
 agents.dispatcherAccountMove = dispatcherMoveWhy;
 agents.tokenLabel = tokenLabel;
-agents.dispatcherHeldWhy = () => (dispatcherHasRoom() ? undefined : dispatcherWaitWhy());
+agents.dispatcherHeldWhy = () => (dispatcherCanStart() ? undefined : dispatcherWaitWhy());
 agents.operatorAlert = (line) => agents.orchestrators.toPeople(identity.list().filter((u) => u.role === 'owner' || vault.hasClaudeFor(u.userId)), line, true);
-/** What claudeAccounts.dispatcher names now, as dispatcherMove reads it. */
+/** The Claude accounts the dispatcher may use now: the one rule its model list and its start read too (w11700). */
 function dispatcherAccountCfg(): DispatcherAccount {
-  const pinned = pinnedDispatcherEntry(cfg);
-  if (pinned !== undefined) {
-    const got = vault.claudeByName(pinned);
-    return { pinned: { name: pinned, key: got ? `token:${got.entry.fingerprint}` : undefined, label: got ? `${got.entry.name} …${got.entry.last4}` : undefined }, pool: '', named: false };
-  }
-  const named = dispatcherPoolPerson(cfg);
-  if (named !== undefined) return { pool: named, named: true };
-  const payer = identity.systemPayer().userId;
-  const pool = agents.poolOf(payer);
-  return { pool, named: false, ...(isSpecialPool(pool) ? { words: poolWords(pool, payer) } : {}) };
-}
-/** The tokens the dispatcher may run on: the pool its config names, else what the system payer's own setting offers them (w11685). */
-function dispatcherTokens(c: DispatcherAccount) {
-  return c.pinned ? [] : c.named ? poolTokensOf(c.pool) : personPool(identity.systemPayer().userId);
+  return agents.dispatcherAccount();
 }
 /** w5921: why the dispatcher waits when no token it may run on has room, with the first reset. */
 function dispatcherWaitWhy(): string {
   const c = dispatcherAccountCfg();
-  const tokens = dispatcherTokens(c).map((t) => ({ label: `${t.entry.name} …${t.entry.last4}`, until: usage.outOf(`token:${t.entry.fingerprint}`)?.until ?? (t.view.until ? Date.parse(t.view.until) : undefined) }));
-  return dispatcherWait(c, tokens, Date.now());
+  const tokens = c.pinned ? [] : dispatcherTokens(c).map((t) => ({ label: `${t.entry.name} …${t.entry.last4}`, until: usage.outOf(`token:${t.entry.fingerprint}`)?.until ?? (t.view.until ? Date.parse(t.view.until) : undefined) }));
+  return dispatcherWait(c, tokens, Date.now(), agents.dispatcherFallback());
 }
 // w8703: the log of workers moved to their person's default model, kept like the token switches.
 agents.modelSwitches = new ModelSwitches({ file: path.join(cfg.dataDir, 'model-switches.json') });
@@ -6775,6 +6756,8 @@ const tokenSwitch = new TokenSwitch({
     // A standing agent's new run picks its token at its start, and waits for its pool when no token has room (w1126).
     if (s.kind === 'standing') return true;
     if (s.kind !== 'orchestrator') return limitsClearFor(s);
+    // w11700: no Claude token it may use has room and its list goes on to Gemini: it restarts there (Agents.orchestratorPoolMove).
+    if (agents.toGemini(s)) return true;
     // w5921: the dispatcher's pool (its config's) has a token it would be better on.
     // A config move into a pool with no room is no resume (it waits; the config change alerted, review of #1312).
     if (agents.orchestrators.isDispatcher(s)) return !!s.account && !!dispatcherMoveWhy(s.account) && dispatcherHasRoom();
