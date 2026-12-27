@@ -334,6 +334,21 @@ EOF
     if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
   done
   echo "ok: fff-ops-priv disk-usage reaches fffctl with no option; any other word is refused"
+  # base-clone (w11649): check alone; save and remove with a plan and a name, restore with a name; never the bare clone.
+  [ "$(upriv base-clone check)" = "FFFCTL [base-clone] [check]" ] || fail "priv: base-clone check: $(upriv base-clone check)"
+  for w in save remove; do
+    [ "$(upriv base-clone $w --plan 0123456789ab --by lothsahn)" = "FFFCTL [base-clone] [$w] [--plan] [0123456789ab] [--by] [lothsahn]" ] || fail "priv: base-clone $w: $(upriv base-clone $w --plan 0123456789ab --by lothsahn)"
+  done
+  [ "$(upriv base-clone restore --by ben)" = "FFFCTL [base-clone] [restore] [--by] [ben]" ] || fail "priv: base-clone restore: $(upriv base-clone restore --by ben)"
+  for bad in 'base-clone' 'base-clone check /srv/fff' 'base-clone remove' 'base-clone remove --by lothsahn' 'base-clone remove --plan 0123456789ab' 'base-clone remove --plan 0123456789ab --by kyle' \
+    'base-clone remove --plan ../../etc --by ben' 'base-clone remove --plan 0123456789ab --by ben /srv/fff/projects' 'base-clone remove --by ben --plan 0123456789ab' 'base-clone save --by ben' 'base-clone restore' 'base-clone restore --by' 'base-clone delete'; do
+    rc=0
+    # shellcheck disable=SC2086 # the words are the arguments
+    out=$(upriv $bad) || rc=$?
+    [ "$rc" -eq 2 ] || fail "priv: '$bad' was not refused (exit $rc): $out"
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
+  done
+  echo "ok: fff-ops-priv base-clone: check alone, save and remove with check's plan and a name, restore with a name; no path"
   # agy-cap (w9491): read only; --json and --percent N (a number) only.
   [ "$(upriv agy-cap)" = "FFFCTL [agy-cap]" ] || fail "priv: agy-cap: $(upriv agy-cap)"
   [ "$(upriv agy-cap --percent 50 --json)" = "FFFCTL [agy-cap] [--percent] [50] [--json]" ] || fail "priv: agy-cap --percent 50 --json: $(upriv agy-cap --percent 50 --json)"
@@ -375,7 +390,15 @@ EOF
   [ "$(upriv vault help)" = "FFFCTL [vault] [help]" ] || fail "priv: vault help: $(upriv vault help)"
   [ "$(upriv machine-credential list)" = "FFFCTL [machine-credential] [list]" ] || fail "priv: machine-credential list: $(upriv machine-credential list)"
   [ "$(upriv migrate --help)" = "FFFCTL [migrate] [--help]" ] || fail "priv: migrate --help: $(upriv migrate --help)"
-  for bad in 'vault' 'vault list extra' 'vault list --names extra' 'vault list --file x' 'vault list --stdin' 'vault help extra' 'vault get x' 'vault show x' 'vault status' \
+  # What BEAST's move left (w11650): the comparison reads only; the removal takes a name, and the ID the comparison printed.
+  [ "$(upriv migrate --leftovers)" = "FFFCTL [migrate] [--leftovers]" ] || fail "priv: migrate --leftovers"
+  [ "$(upriv migrate --leftovers --all)" = "FFFCTL [migrate] [--leftovers] [--all]" ] || fail "priv: migrate --leftovers --all"
+  [ "$(upriv migrate --remove-leftovers --by lothsahn --seen 0123456789abcdef)" = "FFFCTL [migrate] [--remove-leftovers] [--by] [lothsahn] [--seen] [0123456789abcdef]" ] || fail "priv: migrate --remove-leftovers"
+  [ "$(upriv migrate --remove-leftovers --by ben --seen 0123456789abcdef --lose 3)" = "FFFCTL [migrate] [--remove-leftovers] [--by] [ben] [--seen] [0123456789abcdef] [--lose] [3]" ] || fail "priv: migrate --remove-leftovers --lose"
+  for bad in 'migrate --leftovers x' 'migrate --leftovers --remove' 'migrate --leftovers --all x' 'migrate --remove-leftovers' 'migrate --remove-leftovers --by lothsahn' \
+    'migrate --remove-leftovers --by kyled --seen 0123456789abcdef' 'migrate --remove-leftovers --by ben --seen ../x' 'migrate --remove-leftovers --by ben --seen 0123456789abcdef --lose' \
+    'migrate --remove-leftovers --by ben --seen 0123456789abcdef --lose x' 'migrate --remove-leftovers --by ben --seen 0123456789abcdef /srv/fff/data' \
+    'vault' 'vault list extra' 'vault list --names extra' 'vault list --file x' 'vault list --stdin' 'vault help extra' 'vault get x' 'vault show x' 'vault status' \
     'vault init' 'vault init --new-key' 'vault export-key --out /tmp/k' 'vault new-key /tmp/k' 'vault add --name x --kind claude --stdin' 'vault put --name x --kind claude --stdin' \
     'vault rotate x --stdin' 'vault grant x --disable' 'vault remove x' 'vault --help' 'vault -h' 'vault LIST' \
     'machine-credential' 'machine-credential list extra' 'machine-credential issue m5 --out /tmp/c' 'machine-credential revoke m5' \

@@ -97,6 +97,8 @@ export interface CleanupFacts {
    * disk below it (machine/ffuSlotAdmission.ts); absent (no pool, an older daemon): DISK_WARN_GB_DEFAULT.
    */
   warnFreeGB?: number;
+  /** w11648: the pool's steadyFfu: how `ffu-slot` judges a warm slot's disk and its disk line (machine/ffuSlots.ts). Absent: off. */
+  steadyFfu?: boolean;
   /**
    * w8391: the daemon trims the Library seed's stale cache entries itself on every clean-up pass (machine/daemon.ts
    * trimSeedLibrary). A worker's `remove` of one failed with EPERM on m3 (422 rows, 8.3 GB): the shared lock (w5615) keeps

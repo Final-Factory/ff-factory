@@ -569,7 +569,8 @@ a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched f
   person's orchestrator, as a read-only diagnosis that needs nobody's approval (`ops_worker send` with `diagnose: true`,
   w7289).
   `machine_cleanup` runs a pass now; the dispatcher's call answers at once and its result comes as a `[clean-up]` message
-  (w5278: a pass walks the whole disk, 153 s on m3), other callers wait for it.
+  (w5278: a pass walks the whole disk, 153 s on m3), other callers wait for it. `ffu_slots: ["slot1"]` clears only those
+  released ffu slots (w11640, [ffu-sandboxes.md](ffu-sandboxes.md#named-slots-only-w11640)).
 - **Standing agents** run on a machine and need one ([standing-agents.md](standing-agents.md)): their folder is `agents/<id>` in the daemon's folder
   (`~/.ff-factory/agents/<id>` by default) on that Mac, runs wait (like a full slot) while the machine is offline, and budgets work unchanged.
 
@@ -2898,6 +2899,10 @@ state like a drain, so it survives portal restarts), wins over the default (an `
 it (a worker there resumes elsewhere only when its own work is barred, as below). `machine_settings` with only a machine
 reads them back, and `list_machines` shows a `work settings` line for every computer: each setting on or off, and who set
 it, when and why, or `(default: ...)`.
+
+`add_machine` with `steady_ffu: true` keeps one FFU build and its agent going on a small computer (w11648; docs/ffu-sandboxes.md,
+"A computer that always builds"). Off everywhere until it is set, on each portal's record.
+
 The same tool sets how many ffu build slots a computer has: setting `ffuBuildSlots`, value 1 to 4 or `default` (4), kept as
 `Machine.ffuSlotCount` (w10899; [ffu-sandboxes.md](ffu-sandboxes.md), "How many slots a computer has is a live setting").
 And it sets the memory marks between which workers' builds wait beside a CI job (w10898; [unity-lifecycle.md](unity-lifecycle.md)):

@@ -215,7 +215,13 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   },
   // Secrets already on disk (w1584): the dry run counts them, paths and counts only; the scrub rewrites files (a person's).
   'scrub-secrets': { allowed: ['--dry-run'], changes: [''] },
-  migrate: { allowed: ['--help'], changes: ['--key', '--dry-run-copy', '--rollback-dry-run', '--cut-over'] },
+  // w11650: --leftovers compares what BEAST's move left in migrate/stage with the portals; --remove-leftovers removes that folder.
+  migrate: {
+    allowed: ['--help', '--leftovers'],
+    changes: ['--key', '--dry-run-copy', '--rollback-dry-run', '--cut-over', '--remove-leftovers'],
+    ops: ['--remove-leftovers'],
+    grant: '--remove-leftovers --by ben|lothsahn --seen ID [--lose N], only after that person said to remove it and saw what --leftovers prints (its ID; N files are nowhere else); it removes /srv/fff/migrate/stage and nothing else (w11650)',
+  },
   // w8946 H4: dry-run, status and help are read-only; apply and rollback (--join) run asynchronously via fff-migrate-h4.service (--by ben) with verified off-VM backup, watchdog pause, and portal stop/start.
   'migrate-h4': {
     allowed: ['dry-run', 'rehearse-rollback', 'check-reports', 'check-files', 'free-originals', 'check-chats', 'status', 'help'],
@@ -231,7 +237,13 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   start: { allowed: [], changes: [''] },
   'tailscale-join': { allowed: [], changes: [''] },
   'gh-login': { allowed: [], changes: [''] },
-  'base-clone': { allowed: [], changes: [''] },
+  // w11649: is anything in the main portal's clone of the game repo only there (check), and its removal once a person said so.
+  'base-clone': {
+    allowed: ['check'],
+    changes: ['', 'save', 'remove', 'restore'],
+    ops: ['save', 'remove', 'restore'],
+    grant: 'check reads only and prints a plan ID; save and remove take --plan ID --by ben|lothsahn, restore --by ben|lothsahn: only once that person said to, on a request',
+  },
   backup: { allowed: [], changes: [''] },
   'backup-config': { allowed: [], changes: [''] },
   // The restore drill (w5529): fetch sends a whole encrypted backup to stdout, drill unpacks one as root and writes its result.
@@ -262,7 +274,7 @@ function confSetProblem(key: string | undefined, value: string | undefined): str
 }
 
 /** The commands whose first word after them is a form: the guard checks that word (fff-ops-priv checks every word). */
-const FFFCTL_FORM_WORD = ['vault', 'machine-credential', 'migrate', 'migrate-h4', 'apikey', 'scrub-secrets', 'user', 'cell'];
+const FFFCTL_FORM_WORD = ['vault', 'machine-credential', 'migrate', 'migrate-h4', 'apikey', 'scrub-secrets', 'user', 'cell', 'base-clone'];
 
 /** scp's and sftp's options that take a value (OpenSSH's getopt strings). */
 const COPY_VALUE_OPTS = { scp: 'cDFiJloPSX', sftp: 'BbcDFiJloPRSX' };
@@ -823,9 +835,10 @@ What you have:
 - \`fffctl config\` / \`--check\`: read portal config.json (no secrets); changing settings is not yours.
 - \`fffctl conf [get <KEY> | set <KEY> <VALUE>]\`: read/set /etc/fff/fff.conf (only when Lothsahn or Ben asks; credentials, repo URLs, VM layout and OPS_* fences are refused; never type secrets).
 - \`fffctl agy-cap [--percent N] [--json]\`: read-only weekly Gemini cap status per Antigravity sign-in.
+- \`fffctl base-clone check\` (w11649): read-only; does the main portal's clone of the game repo hold anything that is not on GitHub, and may it go. \`save\` and \`remove\` (\`--plan ID --by ben|lothsahn\`) and \`restore --by\` change it: only when that person said so on a request, and \`remove\` only with the plan of a check you just read.
 - \`fffctl disk-usage\` (w2267): where the VM's disk went (read-only; takes a few minutes on a full disk).
 - \`fffctl approvals --since YYYY-MM-DD --split YYYY-MM-DD\` (w1097): the permission prompts a person answered, as counts only (read-only).
-- \`fffctl status|state|units [--check]|vault list [--names]|vault help|machine-credential list|migrate --help|logs [N]|logs migrate-h4 [N]|credential list\`: read-only portal checks. \`fffctl credential issue <machine id> --to <ssh target>\`: writes a new machine credential directly to a remote file (drops running daemon within 20 s; issue only for (re)installs, then pass \`--credential-file\`/\`-CredentialFile\` and delete the file).
+- \`fffctl status|state|units [--check]|vault list [--names]|vault help|machine-credential list|migrate --help|migrate --leftovers [--all]|logs [N]|logs migrate-h4 [N]|credential list\`: read-only portal checks. \`fffctl credential issue <machine id> --to <ssh target>\`: writes a new machine credential directly to a remote file (drops running daemon within 20 s; issue only for (re)installs, then pass \`--credential-file\`/\`-CredentialFile\` and delete the file).
 - \`fffctl apikey issue <key> --user <login> [--create-member [--display-name <text>]] --machine <ssh> --path <rel-file>\`: writes a member /mcp API key directly to the remote file (0600, relative path, never unquoted \`~\`, never owner logins; never read it back). \`fffctl apikey list|revoke <key>\` to inspect/clean up.
 - \`fffctl user delete <login> --by <ben|lothsahn>\` (refuses owner logins) and \`fffctl user list\`.
 - \`fff-machine-ssh --check | --key | --pin <user>@<host> <SHA256:fp>\`: check/print portal key or pin a new host's fingerprint ONLY when a person read that fingerprint on the machine itself (never trust network-only or changed keys).

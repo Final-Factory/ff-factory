@@ -367,6 +367,7 @@ test('beast machine: add_machine local takes its settings from the config, deplo
   mm.register({ id: 'm5', host: 'm5', purpose: 'unused', status: 'ready', repoPath: '/r', home: '/h', portalUrl: 'https://p' });
   assert.throws(() => mm.deployMachine({ id: 'm5', local: true }), /a machine reached over ssh; remove it first/);
   await assert.rejects(mm.cleanupNow('beast'), /cleaned by this host's guard/);
+  await assert.rejects(mm.clearFfuSlots('beast', { slots: ['slot1'], by: 'x' }), /cleaned by this host's guard/);
 
   const json = JSON.parse(daemonConfig({ portalUrl: 'http://127.0.0.1:8790', id: 'beast', token: 't', repoPath: 'C:\\ffsb\\_base', extra: o.extra }));
   assert.deepEqual([json.maxEventsFile, json.unityMcpServer.command, json.sandboxIdleStopMinutes], [null, 'uvx.exe', 120]);

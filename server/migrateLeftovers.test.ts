@@ -1,0 +1,208 @@
+// w11650: what BEAST's move left in migrate/stage, against the portals, and its removal.
+import { afterEach, beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { compareLeftovers, describe, onlyHere, recordsIn, removeLeftovers } from './migrateLeftovers.ts';
+
+const SECRET = `ghp_${'b'.repeat(36)}`;
+const TEXT = 'the words of a chat';
+let root: string;
+const put = (rel: string, v: unknown) => {
+  const f = path.join(root, rel);
+  fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(f, typeof v === 'string' || Buffer.isBuffer(v) ? v : JSON.stringify(v));
+};
+const event = (seq: number, text = TEXT) => `${JSON.stringify({ seq, t: `2026-10-01T00:00:0${seq}Z`, kind: 'user', text })}\n`;
+const cli = (uuid: string, text = TEXT) => `${JSON.stringify({ type: 'user', uuid, text })}\n`;
+const B = 'migrate/stage/beast/data';
+const C = 'migrate/stage/claude/-srv-fff';
+const CELL = 'projects/final-factory/data';
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+const blob = (s: string) => `attachments/blobs/${sha(s).slice(0, 2)}/${sha(s)}`;
+const held = async () => Object.fromEntries((await compareLeftovers(root))!.files.map((f) => [f.rel.replace('beast/data/', '').replace('claude/-srv-fff/', 'claude:'), f.held]));
+/** Every path with its size and time, but the stage's. */
+const tree = (at = root) =>
+  (fs.readdirSync(at, { recursive: true }) as string[])
+    .filter((p) => !p.split(path.sep).join('/').startsWith('migrate/stage'))
+    .map((p) => `${p} ${fs.statSync(path.join(at, p)).isFile() ? `${fs.statSync(path.join(at, p)).size} ${fs.statSync(path.join(at, p)).mtimeMs}` : ''}`)
+    .sort();
+
+beforeEach(() => {
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'w11650-')));
+  put('migrate/before-cutover-2026-10-06/data/state.json', {});
+  put('migrate/report-cut-over-1.txt', 'x');
+  put('data/state.json', { sessions: [{ id: 'hub1' }, { id: 'raw' }] });
+  put(`${CELL}/state.json`, { sessions: [{ id: 'cell1' }] });
+  put(`${B}/state.json`, { sessions: [{ id: 'hub1', sdkSessionId: 'sdk1' }, { id: 'cell1' }, { id: 'pruned1', sdkSessionId: 'sdk2' }] });
+  put('data/spend.json', { sessions: { pruned1: { id: 'pruned1', transcript: { state: 'pruned' } } } });
+  put('data/data-guard-deleted.jsonl', `${JSON.stringify({ id: 'gone1', at: '2026-11-01T00:00:00Z' })}\n`);
+});
+afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+test('each kind of file is found where a portal has it now', async () => {
+  // Kept as it was, in the main portal, in the cell, and under another name.
+  put(`${B}/uploads/hub1/a.png`, 'picture a');
+  put('data/uploads/hub1/a.png', 'picture a');
+  put(`${B}/uploads/cell1/b.png`, 'picture b');
+  put('projects/final-factory/review/moved.png', 'picture b');
+  // Histories: grown since, packed since, a secret taken out since, deleted by the guard; the copy's last line cut short.
+  put(`${B}/transcripts/hub1.jsonl`, event(1, 'h') + event(2));
+  put('data/transcripts/hub1.jsonl', event(1, 'h') + event(2) + event(3));
+  put(`${B}/transcripts/cell1.jsonl`, event(1, 'c') + event(2));
+  put(`${CELL}/transcripts/cell1.jsonl.gz`, zlib.gzipSync(event(1, 'c') + event(2) + event(3)));
+  put(`${B}/transcripts/scrubbed.jsonl`, event(1, SECRET) + event(2) + event(3).slice(0, 20));
+  put('data/transcripts/scrubbed.jsonl', event(1, '[secret]') + event(2) + event(3));
+  put(`${B}/transcripts/gone1.jsonl`, event(1));
+  put(`${B}/transcripts/packed.jsonl.gz`, zlib.gzipSync(event(1)));
+  put(`${B}/transcripts/packed.jsonl.gz.tail`, 'x');
+  put('data/transcripts/packed.jsonl', event(1) + event(2));
+  // Pictures and attachments a portal's own rules deleted.
+  put(`${B}/uploads/hub1/old.png`, 'an old picture');
+  put('data/uploads/hub1/.media-removed.json', { 'old.png': { at: '2026-11-01', days: 14, bytes: 3 } });
+  put(`${B}/uploads/pruned1/c.png`, 'picture c');
+  put(`${B}/${blob('old attachment')}`, 'old attachment');
+  put(`${B}/attachments/index.json`, { records: [{ id: 'att_1', sha256: sha('old attachment'), lastUsedAt: '2026-10-01T00:00:00Z' }] });
+  put('data/attachments/index.json', { records: [] });
+  // Claude Code's own files: grown, gone with the chat still there, gone with the chat deleted.
+  put(`${C}/sdk1.jsonl`, cli('u1'));
+  put('home/.claude/projects/-srv-fff/sdk1.jsonl', cli('u1') + cli('u2'));
+  put(`${C}/sdk1/subagents/agent.jsonl`, cli('u9'));
+  put(`${C}/sdk2.jsonl`, cli('u3'));
+  put('migrate/stage/beast.manifest.json', []);
+  const l = (await compareLeftovers(root))!;
+  assert.deepEqual(l.problems, []);
+  assert.deepEqual(await held(), {
+    'uploads/hub1/a.png': 'same', 'uploads/cell1/b.png': 'same',
+    'transcripts/hub1.jsonl': 'text', 'transcripts/cell1.jsonl': 'text', 'transcripts/scrubbed.jsonl': 'changed', 'transcripts/gone1.jsonl': 'deleted',
+    'transcripts/packed.jsonl.gz': 'text', 'transcripts/packed.jsonl.gz.tail': 'tool',
+    'uploads/hub1/old.png': 'deleted', 'uploads/pruned1/c.png': 'deleted', [blob('old attachment')]: 'deleted', 'attachments/index.json': 'older',
+    'claude:sdk1.jsonl': 'text', 'claude:sdk1/subagents/agent.jsonl': 'resume', 'claude:sdk2.jsonl': 'resume',
+    'beast.manifest.json': 'tool', 'state.json': 'older',
+  });
+  const text = describe(l, true).join('\n');
+  assert.match(text, /only here: 0\. Nothing was changed/);
+  for (const s of [SECRET, TEXT]) assert.ok(!text.includes(s), 'no file text is printed');
+});
+
+test('what no portal has is named, with what of it is missing, and no text', async () => {
+  put(`${B}/transcripts/hub1.jsonl`, event(1) + event(2) + event(3));
+  put('data/transcripts/hub1.jsonl', event(1) + event(3));
+  put(`${B}/transcripts/lost.jsonl`, event(1));
+  put(`${B}/work.json`, { seq: 5, items: [{ id: 'w1' }, { id: 'w2' }] });
+  put(`${CELL}/work.json`, { seq: 9, items: [{ id: 'w1' }] });
+  put(`${B}/${blob('new attachment')}`, 'new attachment');
+  put(`${B}/users.json`, [{ id: SECRET }]);
+  put('data/users.json', [{ id: 'ben' }]);
+  put(`${C}/nobody.jsonl`, cli('u1'));
+  // Held only by the split's own backup, which goes one day too.
+  put(`${B}/uploads/hub1/a.png`, 'picture a');
+  put('data/backups/h4-20261225T000000Z/a.png', 'picture a');
+  const l = (await compareLeftovers(root))!;
+  const why = Object.fromEntries(onlyHere(l).map((f) => [f.rel.replace('beast/data/', ''), f.why]));
+  assert.deepEqual(why, {
+    'transcripts/hub1.jsonl': '1 of 3 lines',
+    'transcripts/lost.jsonl': 'no portal has it',
+    'work.json': '1 records: items/w2',
+    [blob('new attachment')]: 'no portal has it',
+    'users.json': 'it may hold secrets: not looked into, and no portal has the same file',
+    'claude/-srv-fff/nobody.jsonl': 'no portal knows its conversation',
+    'uploads/hub1/a.png': 'no portal has it',
+  });
+  const text = describe(l, true).join('\n');
+  for (const s of [SECRET, TEXT, 'picture a']) assert.ok(!text.includes(s), 'no file text is printed');
+});
+
+test('the comparison writes nothing; the removal takes the stage and nothing beside it', async () => {
+  put(`${B}/uploads/hub1/only.png`, 'picture');
+  const before = tree();
+  const l = (await compareLeftovers(root))!;
+  assert.deepEqual(tree(), before);
+  await assert.rejects(removeLeftovers(root, { seen: l.seen, lose: 0 }), /1 files are only here, and --lose says 0/);
+  await assert.rejects(removeLeftovers(root, { seen: '0'.repeat(16), lose: 1 }), /is not what was seen/);
+  put(`${B}/uploads/hub1/more.png`, 'another');
+  await assert.rejects(removeLeftovers(root, { seen: l.seen, lose: 1 }), /is not what was seen/);
+  const again = (await compareLeftovers(root))!;
+  const r = await removeLeftovers(root, { seen: again.seen, lose: 2 });
+  assert.equal(r.files, again.files.length);
+  assert.ok(!fs.existsSync(path.join(root, 'migrate/stage')));
+  assert.deepEqual(tree(), before);
+  assert.equal(await compareLeftovers(root), undefined);
+  await assert.rejects(removeLeftovers(root, { seen: again.seen, lose: 2 }), /nothing to remove/);
+});
+
+test('it is not removed while a portal lost what the comparison saw there', async () => {
+  put(`${B}/uploads/hub1/a.png`, 'picture a');
+  put('data/uploads/hub1/a.png', 'picture a');
+  const l = (await compareLeftovers(root))!;
+  fs.rmSync(path.join(root, 'data/uploads/hub1/a.png'));
+  await assert.rejects(removeLeftovers(root, { seen: l.seen, lose: 0 }), /is not what was seen/);
+});
+
+test('it is not removed with a move pending, without a cut-over, or without both portals', async () => {
+  const refused = async (why: RegExp) => {
+    const l = (await compareLeftovers(root))!;
+    assert.match(l.problems.join('; '), why);
+    assert.match(describe(l).join('\n'), /It would not be removed now/);
+    await assert.rejects(removeLeftovers(root, { seen: l.seen, lose: onlyHere(l).length }), why);
+    assert.ok(fs.existsSync(path.join(root, B, 'state.json')));
+  };
+  for (const f of ['migrate/dry-run.json', 'data/migrate-h4.request', 'data/migrate-h4.mutating']) {
+    put(f, {});
+    await refused(new RegExp(path.basename(f).replace(/\./g, '\\.')));
+    fs.rmSync(path.join(root, f));
+  }
+  const h4 = fs.readFileSync(new URL('../deploy/vm/guest/fff-migrate-h4', import.meta.url), 'utf8');
+  assert.match(h4, /^MARK_NAME=migrate-h4\.mutating\b/m);
+  assert.match(h4, /^REQ_FILE=\$DATA\/migrate-h4\.request$/m);
+  fs.renameSync(path.join(root, 'projects'), path.join(root, 'projects-away'));
+  await refused(/Final Factory's own portal has no data/);
+  fs.renameSync(path.join(root, 'projects-away'), path.join(root, 'projects'));
+  fs.rmSync(path.join(root, 'migrate/before-cutover-2026-10-06'), { recursive: true });
+  fs.rmSync(path.join(root, 'migrate/report-cut-over-1.txt'));
+  await refused(/no sign of a cut-over/);
+});
+
+// Node on Windows calls a junction a folder; the portal's server is Linux.
+test('a link in the stage, or in its place, stops it, and what it points at stays', { skip: process.platform === 'win32' }, async () => {
+  const inside = path.join(root, B, 'uploads-link');
+  fs.symlinkSync(path.join(root, 'data'), inside);
+  const l = (await compareLeftovers(root))!;
+  assert.match(l.problems.join(), /uploads-link is not a plain file or folder/);
+  await assert.rejects(removeLeftovers(root, { seen: l.seen, lose: 0 }), /uploads-link/);
+  fs.rmSync(inside);
+  const stage = path.join(root, 'migrate/stage');
+  fs.renameSync(stage, path.join(root, 'elsewhere'));
+  fs.symlinkSync(path.join(root, 'elsewhere'), stage);
+  const linked = (await compareLeftovers(root))!;
+  await assert.rejects(removeLeftovers(root, { seen: linked.seen, lose: 0 }), /not a plain folder at its own path/);
+  assert.ok(fs.existsSync(path.join(root, 'elsewhere/beast/data/state.json')));
+  assert.ok(fs.existsSync(path.join(root, 'data/state.json')));
+});
+
+test('a stage another account may write in is not removed', { skip: process.platform === 'win32' }, async () => {
+  fs.chmodSync(path.join(root, 'migrate/stage'), 0o770);
+  const l = (await compareLeftovers(root))!;
+  await assert.rejects(removeLeftovers(root, { seen: l.seen, lose: 0 }), /another account may write/);
+});
+
+test('recordsIn names records by id, else by what they hold', () => {
+  assert.deepEqual([...recordsIn({ seq: 1, items: [{ id: 'w1' }], byDay: { d1: 2 }, tags: ['a'] })], ['seq', 'items/w1', 'byDay/d1', 'tags/a']);
+  assert.match([...recordsIn({ x: [{ a: 1 }] })][0], /^x\/#[0-9a-f]{12}$/);
+});
+
+test('the command: the comparison ends with what the removal needs; any other word is refused', () => {
+  const run = (...a: string[]) => spawnSync(process.execPath, [path.join(import.meta.dirname, 'migrateLeftovers.ts'), ...a], { encoding: 'utf8' });
+  const seen = /Seen: ([0-9a-f]{16}), only here: 0\./.exec(run(root).stdout)?.[1];
+  assert.ok(seen);
+  for (const bad of [[], [root, '--remove'], [root, '--remove', '--by', 'ben'], [root, '--remove', '--by', 'ben', '--seen', 'x'], [root, '--all', '--remove'], ['--remove', '--by', 'ben', '--seen', seen]]) assert.equal(run(...bad).status, 2, bad.join(' '));
+  assert.ok(fs.existsSync(path.join(root, B)));
+  const r = run(root, '--remove', '--by', 'lothsahn', '--seen', seen);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^Removed .*stage: 1 files, by lothsahn\. The disk has /);
+  assert.match(run(root).stdout, /nothing is left over/);
+});

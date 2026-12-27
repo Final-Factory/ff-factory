@@ -59,9 +59,10 @@ import { desktopLabel, sanitizeDesktop } from '../shared/desktop.ts';
 import { isFetchingDetail } from '../shared/attachments.ts';
 import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './usage.ts';
 import type { AttachmentStore } from './attachments.ts';
+import { ffuSlotsAsked, type FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import type { ComputerCapacity, BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, FfuSlotsReport, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
-import { ffuSlotFreeOf, keptFfuReport } from '../shared/capacity.ts';
+import { ffuSlotFreeOf, keptFfuReport, steadyFloorGB } from '../shared/capacity.ts';
 import { pageStats } from './ffuSlotsView.ts';
 import type { StaleContext } from './staleOutput.ts';
 import { SEND_AGAIN_MAX, UNREPORTED_MS, UnreportedSends, type UnreportedSend } from './unreportedSends.ts';
@@ -266,7 +267,7 @@ export interface SandboxLimits {
 }
 
 /** A machine's pool extras (docs/beast-machine.md): the Library seed, editor priority and the folders never to touch. */
-export type PoolExtras = Pick<Machine, 'librarySeed' | 'librarySeedCopy' | 'librarySeedGB' | 'unityBelowNormal' | 'unityPriorityChosen' | 'playerMaxFps' | 'playerRefusedArgs' | 'slotRepos' | 'commitCheck' | 'protectedPaths' | 'noTimedRuns' | 'noPlayers' | 'playOnly'>;
+export type PoolExtras = Pick<Machine, 'librarySeed' | 'librarySeedCopy' | 'librarySeedGB' | 'unityBelowNormal' | 'steadyFfu' | 'unityPriorityChosen' | 'playerMaxFps' | 'playerRefusedArgs' | 'slotRepos' | 'commitCheck' | 'protectedPaths' | 'noTimedRuns' | 'noPlayers' | 'playOnly'>;
 
 /**
  * The machines that take no timed runs unless their record says otherwise (w1861). lothsahn, 2026-10-23, after Ben's
@@ -335,6 +336,7 @@ export function poolSettingsOf(m: Pick<Machine, 'sandboxRoot'> & SandboxLimits &
     ...(m.librarySeedCopy ? { librarySeedCopy: m.librarySeedCopy } : {}),
     ...(m.librarySeedGB !== undefined ? { librarySeedGB: m.librarySeedGB } : {}),
     ...(m.unityBelowNormal ? { belowNormal: true } : {}),
+    ...(m.steadyFfu ? { steadyFfu: true } : {}),
     ...(m.playerMaxFps ? { playerMaxFps: m.playerMaxFps } : {}),
     ...(m.playerRefusedArgs?.length ? { playerRefusedArgs: m.playerRefusedArgs } : {}),
     ...(m.slotRepos === 'new' || m.slotRepos === 'all' ? { slotRepos: m.slotRepos } : {}),
@@ -1056,6 +1058,7 @@ export class MachineManager {
       librarySeedCopy: m.librarySeedCopy,
       librarySeedGB: m.librarySeedGB,
       unityBelowNormal: m.unityBelowNormal,
+      steadyFfu: m.steadyFfu,
       playerMaxFps: m.playerMaxFps,
       playerRefusedArgs: m.playerRefusedArgs,
       slotRepos: m.slotRepos,
@@ -1643,6 +1646,8 @@ export class MachineManager {
   /** w9691: 10-minute machine usage sample from a daemon, kept on the portal for usage_history (wired by index.ts). */
   usageSample?: (machineId: string, sample: UsageSample) => void;
   private readonly cleanupCalls = new Map<string, { resolve: (s: CleanupSummary) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  /** w11640: ffu_slots clean-ups waiting for their daemon's ffu_slots_cleared. */
+  private readonly ffuSlotClearCalls = new Map<string, { resolve: (r: FfuSlotClearResult) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** w8518: firewall_remove_gone runs waiting for their daemon's remove_gone_result. */
   private readonly removeGoneCalls = new Map<string, { resolve: (a: { ok: boolean; output: string; error?: string }) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** w8091: disk_usage_now calls waiting for their disk_usage_result. */
@@ -2053,6 +2058,33 @@ export class MachineManager {
       } catch (e) {
         clearTimeout(timer);
         this.cleanupCalls.delete(id);
+        reject(e as Error);
+      }
+    });
+  }
+
+  /**
+   * w11640: remove the build output of the named, released ffu slots on the machine and nothing else (machine/ffuSlotClear.ts). A
+   * daemon from before w11640 ignores the message and removes nothing.
+   */
+  async clearFfuSlots(machineId: string, opts: { slots: string[]; dryRun?: boolean; by: string; timeoutMs?: number }): Promise<FfuSlotClearResult> {
+    const m = this.require(machineId);
+    const slots = ffuSlotsAsked(opts.slots) ?? ffuSlotsAsked([])!;
+    if (m.local) throw new Error(`${m.id} is this host: its disk is cleaned by this host's guard (host_recovery "cleanup"), not by its daemon`);
+    if (!this.links.has(m.id)) throw new Error(`machine ${m.id} is offline`);
+    const id = randomUUID();
+    const ms = opts.timeoutMs ?? 30 * 60_000;
+    return new Promise<FfuSlotClearResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.ffuSlotClearCalls.delete(id);
+        reject(new Error(`${m.id} did not answer within ${Math.round(ms / 60_000)} min: its daemon is from before w11640 (then nothing was removed; it must update first), or the link dropped or the delete goes on (cleanup_log shows each slot it removed)`));
+      }, ms);
+      this.ffuSlotClearCalls.set(id, { resolve, reject, timer });
+      try {
+        this.post(m.id, { type: 'ffu_slots_clear', id, slots, ...(opts.dryRun ? { dryRun: true } : {}), by: opts.by });
+      } catch (e) {
+        clearTimeout(timer);
+        this.ffuSlotClearCalls.delete(id);
         reject(e as Error);
       }
     });
@@ -2853,11 +2885,11 @@ export class MachineManager {
    * w11131: the seats taken on `id`, for placement and start_agent: runningOn and the new workers whose first message is
    * held; and per sandbox. The send check compares the same count (capFull).
    */
-  seatsOn(id: string): { total: number; held: number; inSandbox: ReadonlyMap<string | undefined, number> } {
+  seatsOn(id: string): { total: number; held: number; kept: number; inSandbox: ReadonlyMap<string | undefined, number> } {
     const c = this.liveCountsOf(id);
     const inSandbox = new Map(c.bySandbox);
     for (const [sb, n] of c.heldBySandbox) inSandbox.set(sb, (inSandbox.get(sb) ?? 0) + n);
-    return { total: c.total + c.held + this.othersCounted(id), held: c.held, inSandbox };
+    return { total: c.total + c.held + this.othersCounted(id), held: c.held, kept: this.countOthers ? this.occupancy.keptOn(id, Date.now()) : 0, inSandbox };
   }
 
   /**
@@ -2982,9 +3014,9 @@ export class MachineManager {
     return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${notes ? ` (${notes})` : ''} (its agent cap ${cap})` : undefined;
   }
 
-  /** w8913 S4: the other projects' agents mid-turn on `id` that placement here counts against its cap (none in a cell). */
+  /** w8913 S4: the other projects' agents mid-turn on `id` (w11648: and the places its daemon keeps for them) that placement here counts against its cap (none in a cell). */
   othersCounted(id: string, now = Date.now()): number {
-    return this.countOthers ? this.occupancy.workersOn(id, now) : 0;
+    return this.countOthers ? this.occupancy.takenOn(id, now) : 0;
   }
 
   /** Re-attach a persisted session on boot. */
@@ -3233,6 +3265,7 @@ export class MachineManager {
       librarySeedCopy: opts.librarySeedCopy ?? prev?.librarySeedCopy,
       librarySeedGB: opts.librarySeedGB ?? prev?.librarySeedGB,
       unityBelowNormal: opts.unityBelowNormal ?? prev?.unityBelowNormal,
+      steadyFfu: opts.steadyFfu ?? prev?.steadyFfu,
       unityPriorityChosen: true, // w10397: this record is past the migration
       playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, prev?.playerMaxFps),
       playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, prev?.playerRefusedArgs),
@@ -3295,6 +3328,7 @@ export class MachineManager {
       ...(opts.librarySeedCopy !== undefined ? { librarySeedCopy: opts.librarySeedCopy } : {}),
       ...(opts.librarySeedGB !== undefined ? { librarySeedGB: opts.librarySeedGB } : {}),
       ...(opts.unityBelowNormal !== undefined ? { unityBelowNormal: opts.unityBelowNormal, unityPriorityChosen: true as const } : {}),
+      ...(opts.steadyFfu !== undefined ? { steadyFfu: opts.steadyFfu } : {}),
       ...(opts.playerMaxFps !== undefined ? { playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, undefined) } : {}),
       ...(opts.playerRefusedArgs !== undefined ? { playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, undefined) } : {}),
       ...(opts.slotRepos !== undefined ? { slotRepos: opts.slotRepos } : {}),
@@ -3345,6 +3379,7 @@ export class MachineManager {
       ...(opts.librarySeed !== undefined ? { librarySeed: opts.librarySeed === '' ? undefined : opts.librarySeed } : {}),
       ...(opts.librarySeedCopy !== undefined ? { librarySeedCopy: opts.librarySeedCopy } : {}),
       ...(opts.unityBelowNormal !== undefined ? { unityBelowNormal: opts.unityBelowNormal, unityPriorityChosen: true as const } : {}),
+      ...(opts.steadyFfu !== undefined ? { steadyFfu: opts.steadyFfu } : {}),
       ...(opts.playerMaxFps !== undefined ? { playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, undefined) } : {}),
       ...(opts.playerRefusedArgs !== undefined ? { playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, undefined) } : {}),
       ...(opts.slotRepos !== undefined ? { slotRepos: opts.slotRepos } : {}),
@@ -3853,7 +3888,7 @@ export class MachineManager {
     const r = this.stats.get(id)?.ffuSlots;
     if (!r) return;
     const disk = this.diskRoom(id);
-    const now = ffuSlotFreeOf(r, 0, disk?.freeBytes, disk?.warnGB);
+    const now = ffuSlotFreeOf(r, 0, disk?.freeBytes, disk?.warnGB, disk?.floorGB);
     const was = this.ffuTakes.get(id);
     this.ffuTakes.set(id, now);
     if (now && was === false) this.onFfuSlotFreed?.(id);
@@ -4970,6 +5005,15 @@ export class MachineManager {
         else call.reject(new Error(msg.error ?? `${id}: the clean-up pass failed`));
         return;
       }
+      case 'ffu_slots_cleared': {
+        const call = this.ffuSlotClearCalls.get(msg.id);
+        if (!call) return;
+        clearTimeout(call.timer);
+        this.ffuSlotClearCalls.delete(msg.id);
+        if (msg.ok && msg.result) call.resolve(msg.result);
+        else call.reject(new Error(msg.error ?? `${id}: the ffu slots' clean-up failed`));
+        return;
+      }
       case 'remove_gone_result': {
         const call = this.removeGoneCalls.get(msg.id);
         if (!call) return;
@@ -5123,13 +5167,14 @@ export class MachineManager {
    * line it is judged by, its pool's disk_warn_gb from the machine's record here. Not the daemon's own level: a daemon that
    * just started judges by its daemon.json's number (50 GB on lothdesktop, 80 on beast) until the portal's welcome brings the
    * pool's (15), so its level flips low and fine again at the same free space. Undefined when the machine has no pool or
-   * its daemon has not reported yet.
+   * its daemon has not reported yet. `floorGB` (w11648, steadyFfu alone, and only while memory pressure reads normal): what a new FFU worker needs there, in place of cargoFloorGB.
    */
-  diskRoom(id: string): { freeBytes: number; warnGB: number } | undefined {
+  diskRoom(id: string): { freeBytes: number; warnGB: number; floorGB?: number } | undefined {
     const m = this.store.machines.get(id.toLowerCase());
     const pool = m ? poolSettingsOf(m) : undefined;
     const free = this.disks.get(id.toLowerCase())?.freeBytes;
-    return pool && free !== undefined ? { freeBytes: free, warnGB: pool.diskWarnGB } : undefined;
+    const stats = this.statsOf(id.toLowerCase());
+    return pool && free !== undefined ? { freeBytes: free, warnGB: pool.diskWarnGB, ...(pool.steadyFfu && stats?.memPressure === 'normal' ? { floorGB: steadyFloorGB(pool.diskWarnGB, stats.ffuSlots) } : {}) } : undefined;
   }
 
   /** A machine's sandbox by id or name. */

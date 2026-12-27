@@ -390,7 +390,14 @@ export function onYou(input: OnYouInput): OnYou {
   // Answering or closing the question closes the card too (Orchestrators.handUpCardAnswered).
   const askedAbout = new Set(asks.flatMap((a) => (a.w && !a.closedRequest ? [a.w.id] : [])));
   const foldedHandUp = (i: WaitingItem) => !!i.live.handUpCard && askedAbout.has(i.w.id) && !i.w.question && !i.w.flag && !(i.w.needsYou && !i.w.needsYou.answered);
-  const mine = queue.filter((i) => (i.mine || askedOf.has(i.w.id)) && !foldedHandUp(i));
+  // w11569: a card the review found to ask what the orchestrator's open question asks: that question shows, for as long as it
+  // is open. Closed without an answer, this card is on the tab again.
+  const foldedCard = (i: WaitingItem) => {
+    const r = i.w.needsYou;
+    const f = r && !r.answered && !i.w.needsYouMore?.length ? r.foldedInto : undefined;
+    return !!f && asks.some((a) => a.sessionId === f.sessionId && a.a.seq === f.seq);
+  };
+  const mine = queue.filter((i) => (i.mine || askedOf.has(i.w.id)) && !foldedHandUp(i) && !foldedCard(i));
   const others = queue.filter((i) => !(i.mine || askedOf.has(i.w.id)));
   // w11141: a request's workers by id, not every session for every card (part of 1 to 2 s portal blocks, 2026-12-24).
   const byId = new Map(sessions.map((s) => [s.id, s]));

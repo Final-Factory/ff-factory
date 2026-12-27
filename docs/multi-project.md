@@ -934,6 +934,8 @@ the page used to show a login form for it, a second sign-in that could not work.
   against the machine's agent limit (`agentLimit`), each project's cap and reserve, and the holds. A reserve is a
   floor only while the project has work waiting: when a slot frees, a project under its reserve with a start waiting
   gets it first. Nothing running is stopped. A refused start goes back to its dispatcher's queue with the reason.
+  With `steadyFfu` on the computer (w11648, off by default) the reserve of each running child is a floor at all times (never the computer's last place, and no start of it under memory pressure): a
+  project whose portal reads the computer as full sends no start, so no refusal says that it waits.
 - **Sweeps.** Children's roots are siblings, so the parent's clean-up, leftovers and disk scan never walk them. The
   leftover reaper compares worker roots exactly (`sameRoot`, machine/leftovers.ts:956), so another root's processes
   are left alone. A test proves both (§12).
@@ -997,7 +999,8 @@ the page used to show a login form for it, a second sign-in that could not work.
   parent-admission.json`. The token is new at each start of the parent.
   - The child asks `/admit` before each worker start and reports its census every 15 s.
   - The parent decides against its pause, an exclusive bench ticket granted, its agent limit as the machine's total,
-    each project's cap, and the reserves of projects with a start refused in the last 5 minutes.
+    each project's cap, and the reserves of projects with a start refused in the last 5 minutes (with `steadyFfu`: of every
+    running child; one takes no start in its kept place while memory pressure is `warn` or `critical`).
   - An admitted start holds its slot until the child counts it, or for 1 minute.
   - While it has children, the parent's own starts are counted against the same total.
   - A refusal ends `(the machine's admission)` and matches `AGENT_CAP_REFUSAL`, so the cell requeues it with the
@@ -1072,7 +1075,8 @@ The code is in server/machineCensus.ts; the tests are in server/w8913MachineCens
 
 - **The beat.** The parent daemon's `stats` carries `projects: ProjectOccupancy[]` (server/machineProtocol.ts) while any
   child runs there: per project, its agents mid-turn (the child's loopback count plus admitted starts not yet counted,
-  `ChildDaemons.occupancy`), its cap and reserve, and whether its child runs. This is optional and needs no protocol bump
+  `ChildDaemons.occupancy`), its cap and reserve, whether its child runs, and `kept`, the places kept free for it now
+  (w11648; the other portals count them as taken and show only the agents that run). This is optional and needs no protocol bump
   (the fingerprint note in machineProtocol.test.ts). A beat without it means no other project is there.
 - **The hub.**
   - `Machines.occupancy` keeps each machine's list for 45 s (`OCCUPANCY_FRESH_MS`) and drops it when the machine goes

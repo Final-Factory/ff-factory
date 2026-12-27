@@ -177,6 +177,8 @@ import { publishedFile, readPublished, recordPublished } from '../server/publish
 import { Borrowers } from '../server/borrowers.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
 import { FfuBusyRetry } from './ffuBusyRetry.ts';
+import { clearFfuSlots } from './ffuSlotClear.ts';
+import type { FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import { FfuFloorRetry } from './ffuFloorRetry.ts';
 import { SlotGrowthStop, slotGrowthStopLine, slotGrowthStopMode } from './slotGrowthStop.ts';
 import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, staleOutputSettings, workerSceneArchives, type StaleContext, type StalePlace } from '../server/staleOutput.ts';
@@ -206,7 +208,7 @@ import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn,
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
 import { cloneStranger, SandboxWorkers, UNRECORDED, everyWorkerNoted, workersNoted } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
-import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
+import { FfuSlotAutoSweep, slotGivenBack } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
 import { agentNodePathDir, pinnedPosixNode, shimNode } from '../server/agentNode.ts';
 import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
@@ -1601,6 +1603,11 @@ export class Daemon {
       this.keepCheckoutPin(),
       this.sharedWrite(() => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: liveFfuSlotMax(this.cfg.root!), checkoutPin: this.checkoutPinMode() }), ffuSlotOwnedPaths(this.cfg.root!))
     ),
+    // w11648: on warn too, the released and saved slots above the count a person set.
+    retire: () => (
+      this.keepCheckoutPin(),
+      this.sharedWrite(() => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: liveFfuSlotMax(this.cfg.root!), checkoutPin: this.checkoutPinMode(), overCount: true }), ffuSlotOwnedPaths(this.cfg.root!))
+    ),
     log,
   });
   /** w10397: git's own maintenance of the slots' shared clone, daily, which the slots' git no longer runs under their lock. */
@@ -2310,6 +2317,7 @@ export class Daemon {
         nodeArgs: hostNodeArgs(),
         version: readVersion(),
         holds: () => this.machineHolds(),
+        steady: () => !!this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure !== undefined,
         locks: () => ({ sharedLock: this.sharedLock, storeLock: this.storeLock.locked ? 'on' : 'off' }),
         reportReply: (project) => ({
           paused: this.pause.current(),
@@ -3993,6 +4001,38 @@ export class Daemon {
     });
   }
 
+  private clearingFfuSlots = false;
+  /** w11640: the target folders of named, released ffu slots (machine/ffuSlotClear.ts): no pass, so staleOutput and the timed passes' settings are not read. */
+  private async clearFfuSlots(o: { slots: string[]; dryRun?: boolean; by: string }): Promise<FfuSlotClearResult> {
+    if (!this.cleansRoot()) throw new Error("this computer's disk is cleaned by its main daemon, for every project on it: ask for the pass in the main portal (w11545)");
+    if (this.pool.listUnread) throw new Error(this.pool.listUnread);
+    const root = this.cfg.root;
+    if (!root) throw new Error('this computer has no worker install folder, so it has no ffu slots');
+    if (this.clearingFfuSlots) throw new Error('another ffu_slots clean-up is running on this computer; try again in a few minutes. Nothing was removed by this one.');
+    this.clearingFfuSlots = true;
+    try {
+      const r = await clearFfuSlots(
+        {
+          root,
+          guard: () => this.cleanupGuard(),
+          procs: () => (this.freshProcs ?? this.procs)(),
+          places: () => this.procPlaces(),
+          around: (folders, f) => asDaemonWrite(this.sharedWrites, root, [...folders, ...ffuSlotOwnedPaths(root)], f),
+          record: (e) => {
+            appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
+            this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
+          },
+          log,
+        },
+        o,
+      );
+      for (const x of r.rows) if (x.outcome === 'removed') this.ffuSized(x.slot, 0);
+      return r;
+    } finally {
+      this.clearingFfuSlots = false;
+    }
+  }
+
   /** Asked right before each removal (runnerBusyNow, ffuSlotBusyNow): a runner's job or a slot taken since the plan keeps it. */
   private cleanupBusyNow() {
     // Only what the shared rule planned: under off and warn the older rule (w9594) has the same rule name and its own waits.
@@ -5380,6 +5420,7 @@ export class Daemon {
       ...(this.pool.isSettled && this.currentPool()?.diskCriticalGB !== undefined ? { criticalFreeGB: this.currentPool()!.diskCriticalGB } : {}),
       // w8726: the pool's warning line; an ffu-slot take keeps a cold build from taking free disk below it (ffuSlotAdmission.ts).
       ...(this.pool.isSettled && this.currentPool()?.diskWarnGB !== undefined ? { warnFreeGB: this.currentPool()!.diskWarnGB } : {}),
+      ...(this.pool.isSettled && this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure === 'normal' ? { steadyFfu: true } : {}), // w11648: the usual rules under memory pressure, and while it is not known
       ...(this.timed ? { timedRuns: this.timed.active() } : {}),
       // w5280: the pool's Library seed, whose stale cache entries ff-leftovers lists (cleanupFolders.ts judgeSeedLibraryPath).
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
@@ -7159,7 +7200,8 @@ export class Daemon {
   private refreshFfuReport() {
     // w11555: ffu-slot starts its git in a process of its own, outside a light child's fence, and a light project has no ffu slots.
     if (fencesAll(this.cfg)) return;
-    if (!this.cfg.root || this.ffuReporting || Date.now() - this.ffuReportAt < FFU_REPORT_MS) return;
+    if (!this.cfg.root || this.ffuReporting) return;
+    if (Date.now() - this.ffuReportAt < FFU_REPORT_MS) return void this.lookForFreedSlot(this.cfg.root);
     this.ffuReporting = true;
     this.ffuReportAt = Date.now();
     const root = this.cfg.root;
@@ -7174,6 +7216,23 @@ export class Daemon {
         void this.dropRetired();
       })
       .finally(() => void (this.ffuReporting = false));
+  }
+
+  private slotLooking = false;
+  /** w11648: a slot given back since the last report is reported now, so the next worker in line is woken. One small read, off the event loop. */
+  private async lookForFreedSlot(root: string): Promise<void> {
+    if (this.slotLooking || !this.ffuReport?.slots.some((s) => s.holder)) return;
+    this.slotLooking = true;
+    try {
+      const { slots } = JSON.parse(await fs.promises.readFile(path.join(root, FFU_SLOTS_DIR, 'slots.json'), 'utf8')) as { slots?: { id: string; holder?: string }[] };
+      if (!Array.isArray(slots) || this.ffuReporting || !slotGivenBack(this.ffuReport, slots)) return;
+      this.ffuReportAt = 0;
+      this.refreshFfuReport();
+    } catch {
+      // Being written, or gone: the next look or the next report says it.
+    } finally {
+      this.slotLooking = false;
+    }
   }
 
   private droppingRetired = false;
@@ -7242,6 +7301,12 @@ export class Daemon {
     if (was === count) return;
     log(`ffu slots: this computer's count is ${count} now (was ${was}; machine_settings ffuBuildSlots, w10899)`);
     this.ffuReportAt = 0;
+  }
+
+  /** w11648: this computer's memory pressure as last read (a Mac says it), when it is not normal. */
+  private memPressed(): 'warn' | 'critical' | undefined {
+    const p = this.lastStats?.stats.memPressure;
+    return p === 'warn' || p === 'critical' ? p : undefined;
   }
 
   /** RAM in use, %: the last stats (a Mac's counts file cache as free), else Windows' own numbers; undefined: unknown. */
@@ -11489,7 +11554,8 @@ export class Daemon {
     const p = this.pause.current();
     const guard = this.guard?.blockReason('agent');
     const held = this.agentsHold();
-    return { ...(guard ? { guard } : {}), ...(held ? { agentsHold: held } : {}), ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.effectiveTotalCap(), parentUsed: this.census().midTurn.length };
+    const pressure = this.memPressed();
+    return { ...(pressure ? { pressure } : {}), ...(guard ? { guard } : {}), ...(held ? { agentsHold: held } : {}), ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.effectiveTotalCap(), parentUsed: this.census().midTurn.length };
   }
 
   /** w8913 S3 / w8946: a child's census + grow state to its parent; syncs parent pause, devDriveHold, and hubSessions. */
@@ -12032,6 +12098,14 @@ export class Daemon {
             if (msg.id) this.send({ type: 'cleanup_result', id: msg.id, ok: false, error: (e as Error).message });
           },
         );
+        return;
+      case 'ffu_slots_clear':
+        void this.clearFfuSlots(msg)
+          .then(
+            (result) => ({ ok: true, result }),
+            (e: unknown) => ({ ok: false, error: (e as Error)?.message ?? String(e) }),
+          )
+          .then((a) => this.out({ type: 'ffu_slots_cleared', id: msg.id, ...a }));
         return;
       case 'cleanup_room':
         if (!this.cleansRoot()) return log(`clean-up for FFU room (${msg.why}): the parent daemon frees this disk, not this one (w11545)`);

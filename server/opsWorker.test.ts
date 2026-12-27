@@ -73,6 +73,8 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     'fffctl vault help',
     'fffctl machine-credential list',
     'fffctl migrate --help',
+    'fffctl migrate --leftovers',
+    'fffctl migrate --remove-leftovers --by lothsahn --seen 0123456789abcdef',
     'fffctl credential issue m5 --to m5',
     // w1415: a member login's API key, straight into a file on a machine
     'fffctl apikey issue w1021-m3 --user w1021-test --create-member --machine m3 --path ~/.ff-factory/w1021-m3.key',
