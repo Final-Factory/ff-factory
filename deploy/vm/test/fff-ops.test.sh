@@ -654,12 +654,12 @@ EOF
   kpriv migrate-h4 undo-copy-files --by ben >/dev/null || fail "priv: migrate-h4 undo-copy-files failed"
   kpriv migrate-h4 free-originals >/dev/null || fail "priv: migrate-h4 free-originals failed"
   ro=$tmp/fffroot/data/ops-readonly.json
-  for word in '' '{"readOnly":true}' 'torn {'; do
+  for word in '' '{"readOnly":true,"freePlans":["20261227T050000Z-abc123"]}' 'torn {' '{"readOnly":false}' '{"readOnly":false,"freePlans":["20261227T050000Z-abc124"]}' '{"readOnly":false,"freePlans":"20261227T050000Z-abc123"}'; do
     rm -f "$ro"; [ -z "$word" ] || printf '%s' "$word" >"$ro"
     if out=$(kpriv migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn); then fail "priv: free-originals --apply ran with ops-readonly.json '$word'"; fi
-    printf '%s' "$out" | matches 'read-only diagnosis job' || fail "priv: free-originals --apply with ops-readonly.json '$word' said: $out"
+    printf '%s' "$out" | matches 'has not asked this job for it' || fail "priv: free-originals --apply with ops-readonly.json '$word' said: $out"
   done
-  printf '{"readOnly":false}' >"$ro"
+  printf '{"readOnly":false,"freePlans":["20261227T050000Z-abc123"]}' >"$ro"
   kpriv migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn --batches 2 >/dev/null || fail "priv: migrate-h4 free-originals --apply failed"
   kpriv migrate-h4 check-chats >/dev/null || fail "priv: migrate-h4 check-chats failed"
   kpriv migrate-h4 check-chats --missing >/dev/null || fail "priv: migrate-h4 check-chats --missing failed"

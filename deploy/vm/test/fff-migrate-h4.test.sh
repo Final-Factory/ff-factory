@@ -570,6 +570,38 @@ wait
 [ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] || fail "a rollback put back lost the log of the files that went: $out"
 rm -r "$W/srv/fff/data/h4-duplicates"
 [ "$sum0" = "$(hub_sum)" ] || fail "a rollback put back after a first batch changed more than its log"
+# The same when the wait runs out while the batch is still at work.
+log_when_held() {
+  local n=0
+  until { compgen -G "$W/srv/fff/.h4-undo.*/data" >/dev/null && [ -e "$W/run/portal.hold" ]; } || [ $((n += 1)) -gt 600 ]; do sleep 0.1; done
+  mkdir -p "$W/srv/fff/data/h4-duplicates"
+  echo '{"state":"removed"}' >"$W/srv/fff/data/h4-duplicates/removed.jsonl"
+}
+sleep 300 & held=$!
+printf '{"who":"free-originals","pid":%s}' "$held" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
+log_when_held & logs=$!
+h4 rollback --no-wait --by ben >/dev/null || fail "rollback whose wait runs out: request failed"
+if out=$(FFF_MEDIA_WAIT=5 FFF_MEDIA_POLL=1 h4 run-request); then fail "a rollback ran beside a first batch: $out"; fi
+wait "$logs"
+[ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] || fail "a rollback whose wait ran out lost the log of the files that went: $out"
+rm -r "$W/srv/fff/data/h4-duplicates"
+[ "$sum0" = "$(hub_sum)" ] || fail "a rollback whose wait ran out changed more than the log"
+# And when the rollback is killed in its wait: the batch ends after it, and the next rollback puts the old snapshot back first.
+h4 rollback --no-wait --by ben >/dev/null || fail "rollback killed in its wait: request failed"
+(export FFF_MEDIA_WAIT=60 FFF_MEDIA_POLL=1; h4 run-request >"$W/killed.out" 2>&1) & bg=$!
+log_when_held
+kid=$(pgrep -P "$bg" -f fff-migrate-h4 | head -n 1 || true)
+[ -n "$kid" ] || fail "no rollback to kill in its wait: $(cat "$W/killed.out")"
+kill -KILL "$kid"
+wait "$bg" 2>/dev/null || true
+kill "$held"
+wait "$held" 2>/dev/null || true
+h4 rollback --no-wait --by ben >/dev/null || fail "rollback after a killed one: request failed"
+if out=$(FAKE_JOIN_FAIL=live h4 run-request); then fail "a rollback after a killed one passed though its join died: $out"; fi
+printf '%s\n' "$out" | matches -F "left the hub's data half changed; putting back" || fail "the killed rollback's snapshot was not put back: $out"
+[ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] || fail "a rollback after a killed one lost the log of the files that went: $out"
+rm -r "$W/srv/fff/data/h4-duplicates"
+[ "$sum0" = "$(hub_sum)" ] || fail "a rollback after a killed one changed more than the log"
 echo "ok: a rollback put back keeps the log of a deletion that began while it waited"
 printf '{"who":"free-originals","pid":%s,"began":"1"}' "$$" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
 echo "ok: a rollback waits for a deletion at work, then gives up and puts the hub back"

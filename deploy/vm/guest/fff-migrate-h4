@@ -700,6 +700,16 @@ take_undo() {
 put_hub_back() {
   local p
   [ -n "$UNDO_DIR" ] && [ -d "$UNDO_DIR" ] || return 1
+  # free-originals may have begun its log after the snapshot (a rollback waits for its batch): put back, the hub must still
+  # know what went. Before the moves, so that a cut-off leaves the log in both or in the one still to be put back; a hard
+  # link, so that a full disk does not stop it.
+  local freed="$DATA/h4-duplicates/removed.jsonl" kept="$UNDO_DIR/data/h4-duplicates/removed.jsonl"
+  if [ -d "$UNDO_DIR/data" ] && [ -s "$freed" ] && ! cmp -s "$freed" "$kept"; then
+    if [ ! -d "${kept%/*}" ]; then
+      mkdir -- "${kept%/*}" && chown --reference="${freed%/*}" -- "${kept%/*}" && chmod --reference="${freed%/*}" -- "${kept%/*}" || return 1
+    fi
+    ln -f -- "$freed" "$kept" || return 1
+  fi
   for p in "${UNDO_PARTS[@]}"; do
     [ -e "$UNDO_DIR/$p" ] || continue
     if [ -e "$FFF_ROOT/$p" ]; then mv -- "$FFF_ROOT/$p" "$UNDO_DIR/$p.failed" || return 1; fi
@@ -1172,9 +1182,6 @@ cmd_rollback() {
   SPLIT_STARTED=1
   STAGE=rollback-wait-deletion
   wait_media_locks
-  # The batch waited for may have begun the log after the undo snapshot: put back, the hub must still know what went.
-  local freed="$DATA/h4-duplicates/removed.jsonl" kept="$UNDO_DIR/data/h4-duplicates/removed.jsonl"
-  if [ -s "$freed" ] && ! cmp -s "$freed" "$kept"; then mkdir -p "${kept%/*}" && cp -p -- "$freed" "$kept.new" && mv -- "$kept.new" "$kept"; fi
   STAGE=rollback
   if [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ]; then
     "$FFF_LIB/fff-cell" archive "$FF_CELL_ID"

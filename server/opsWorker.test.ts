@@ -662,6 +662,49 @@ test('w7289: diagnose opens a read-only diagnosis job in a harness turn, headed 
   ops.close();
 });
 
+test('w11651: free-originals --apply is open only to the plan lothsahn\'s orchestrator named, in a turn of lothsahn\'s, for that job', async () => {
+  const { ops, st, settle } = freshJobRig();
+  const deps = (ops as unknown as { d: { file: string; readOnlyGuard?: () => boolean } }).d;
+  const plans = () => {
+    ops.readOnlyGate();
+    return JSON.parse(fs.readFileSync(path.join(path.dirname(deps.file), 'ops-readonly.json'), 'utf8')).freePlans;
+  };
+  const [a, b] = ['20261227T050000Z-abc123', '20261228T050000Z-def456'];
+  const go = (id: string) => `Go: fffctl migrate-h4 free-originals --apply --plan ${id} --by lothsahn`;
+  const loth = orch('lo', LOTH);
+  st.personTurn = true;
+  ops.send(loth, 'list them: fffctl migrate-h4 free-originals');
+  await settle();
+  assert.deepEqual(plans(), []);
+  ops.send(loth, go(a), false, [], false, true);
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  // A harness turn's follow-up (a check-in, a timer) adds none.
+  st.personTurn = false;
+  ops.send(loth, go(b));
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  // A diagnosis job has none, with its switch off too.
+  st.personTurn = true;
+  ops.send(loth, go(a), false, [], false, false, undefined, true);
+  await settle();
+  deps.readOnlyGuard = () => false;
+  assert.deepEqual(plans(), []);
+  // A job that ended has none, nor has the one a timer opens then; ben's has none.
+  ops.send(loth, go(a));
+  await settle();
+  assert.deepEqual(plans(), [a]);
+  st.clock += OPS_LIMITS.jobMs + 1;
+  assert.deepEqual(plans(), []);
+  ops.timerFired(`[timer t-1 "x"] ${go(a)}`, { person: LOTH, workIds: [] });
+  await settle();
+  assert.deepEqual(plans(), []);
+  ops.send(orch('bo', BEN), go(a));
+  await settle();
+  assert.deepEqual(plans(), []);
+  ops.close();
+});
+
 test('w11622: a read-only job is told to the ssh wrapper before every command, and the VM\'s own changing commands are refused in it', async () => {
   const { ops, st, settle } = freshJobRig();
   const deps = (ops as unknown as { d: { file: string; machines?: () => { id: string; target?: string; platform?: string }[]; readOnlyGuard?: () => boolean } }).d;
@@ -682,7 +725,7 @@ test('w11622: a read-only job is told to the ssh wrapper before every command, a
   ops.send(loth, 'why is it slow', false, [], false, false, undefined, true);
   await settle();
   assert.equal(await refused('ssh beast hostname'), undefined);
-  assert.deepEqual(state(), { readOnly: true, machines: [{ id: 'beast', target: 'someone@beast', platform: 'win32' }] });
+  assert.deepEqual(state(), { readOnly: true, machines: [{ id: 'beast', target: 'someone@beast', platform: 'win32' }], freePlans: [] });
   assert.match((await refused('fffctl restart')) ?? '', /read-only/);
   // The switch.
   on = false;

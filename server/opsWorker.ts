@@ -915,6 +915,11 @@ interface OpsJob {
   workIds?: string[];
   /** w7289: a read-only diagnosis job (ops_worker send diagnose): it reads and changes nothing, enforced by readOnlyGate (w11622). */
   readOnly?: boolean;
+  /**
+   * w11651: the free-originals plans Lothsahn's orchestrator told this job to apply, in a turn of Lothsahn's own. No timer,
+   * machine job or diagnosis job has one, so fff-ops-priv refuses the deletion there.
+   */
+  freePlans?: string[];
   /** w10800: originating orchestrator session id that opened or last followed up on this job. */
   callerSessionId?: string;
 }
@@ -1619,6 +1624,10 @@ export class OpsWorker {
       if (theirTurn && this.job.readOnly) delete this.job.readOnly;
       this.job.callerSessionId = caller.id;
     }
+    if (this.job && theirTurn && !this.job.readOnly && person.userId.toLowerCase() === 'lothsahn') {
+      const plans = [...body.matchAll(/\bfree-originals\s+--apply\s+--plan\s+(\d{8}T\d{6}Z-[a-f0-9]{6})\b/g)].map((m) => m[1]);
+      if (plans.length) this.job.freePlans = [...new Set([...(this.job.freePlans ?? []), ...plans])];
+    }
     // w7289: a read-only job says so on every message, until the person's own follow-up lifts it.
     const header = this.job?.readOnly ? `${opsDiagnoseHeader(person.displayName)}\n\n` : '';
     const fullText = `${header}${body}${ids.length ? opsWorkRule(ids) : ''}`;
@@ -1644,9 +1653,11 @@ export class OpsWorker {
    */
   readOnlyGate(): { readOnly: boolean; problem?: string } {
     const readOnly = !!this.job?.readOnly && (this.d.readOnlyGuard?.() ?? true);
+    const job = this.job;
+    const freePlans = job && !job.readOnly && this.now() - Date.parse(job.at) < OPS_LIMITS.jobMs ? (job.freePlans ?? []) : [];
     const file = path.join(path.dirname(this.d.file), 'ops-readonly.json');
     try {
-      fs.writeFileSync(`${file}.new`, `${JSON.stringify({ readOnly, machines: readOnly ? (this.d.machines?.() ?? []) : [] })}\n`, { mode: 0o600 });
+      fs.writeFileSync(`${file}.new`, `${JSON.stringify({ readOnly, machines: readOnly ? (this.d.machines?.() ?? []) : [], freePlans })}\n`, { mode: 0o600 });
       fs.renameSync(`${file}.new`, file);
       return { readOnly };
     } catch (e) {

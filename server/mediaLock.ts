@@ -120,7 +120,8 @@ export type CleanTurn = { lock: string } | { held: string };
 
 /**
  * The lock for a clean-up of the running portal. A full disk has no room for a lock and needs the clean-up most: it goes on
- * without one while nobody alive holds it. The deletion of originals writes to the same disk, so it cannot begin there.
+ * without one while nobody alive holds it. A deletion of originals that begins beside it, on the space it frees, loses
+ * nothing: it stops at a file that went, and it needs Final Factory's age clean-up off.
  */
 export function takeToClean(dataDir: string, who: string): CleanTurn {
   const file = path.join(dataDir, MEDIA_LOCK);

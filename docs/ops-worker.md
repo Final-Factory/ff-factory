@@ -471,8 +471,9 @@ every `REFUSED` and every `not judged`.
 job read-only, and each machine's system); `fff-ops-ssh`, which every `ssh`, `scp` and `sftp` of the worker goes
 through, reads it. A file it cannot read, or a check that cannot start, runs nothing. In such a job the VM's own changing
 commands (`fffctl restart`, `fffctl conf set`, `fff-machine-ssh --pin`) are refused too; `fffctl migrate-h4 free-originals
---apply`, which deletes files, by `fff-ops-priv` itself, however the command is wrapped, also when the file is missing. The person's own follow-up lifts
-all of it for that job.
+--apply`, which deletes files, by `fff-ops-priv` itself, however the command is wrapped, in every job but one whose message
+from lothsahn's orchestrator names that plan (`freePlans` in the same file). The person's own follow-up lifts the read-only
+limit for that job.
 
 **The switch.** `opsReadOnlyGuard` in the portal's `config.json`: `on` (the default) or `off`, for an owner, applied without
 a restart. `off` leaves the header's words, as before.
