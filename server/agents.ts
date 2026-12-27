@@ -9742,7 +9742,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     this.launchedGitEmail.set(info.id, publicGit.email);
     const authority = this.githubAuthority(info);
     this.launchedAuthority.set(info.id, authority);
-    this.launchedGuardErrors.set(info.id, this.cfg.guardErrors ?? 'on');
+    // A spec is built for every message, also one to a live process, which keeps the mode it started with.
+    if (!this.sessions.sessions.get(info.id)?.live) this.launchedGuardErrors.set(info.id, this.cfg.guardErrors ?? 'on');
     const clone = this.mainCloneGrantOf(info, m);
     const cleanup = this.diskCleanupOf(info, m).length > 0;
     // w10337: only until its first turn has ended. A worker resumed later (its CI, a merge, a report, a new token) takes a slot itself

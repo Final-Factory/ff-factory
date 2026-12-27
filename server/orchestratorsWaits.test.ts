@@ -1808,6 +1808,12 @@ test('w1166: a worker whose process outlived a daemon update restarts on the new
   cfg.guardErrors = 'warn';
   assert.match(move({}) ?? '', /an owner set guardErrors to "warn"/);
   assert.equal(move({ backgroundTasks: 1 }), undefined, 'a background task runs');
+  w.info.backgroundTasks = 1;
+  w.send('A note while it works.', 'system');
+  await until('the note ran', () => w.info.status === 'idle' && store.readTranscript(id).some((e) => e.kind === 'user' && (e as { text: string }).text.includes('A note while it works.')));
+  assert.ok(w.live, 'the note went to the running process');
+  assert.match(move({ backgroundTasks: 0 }) ?? '', /an owner set guardErrors to "warn"/, 'a message to the running process does not count as its restart');
+  w.info.backgroundTasks = undefined;
   cfg.guardErrors = 'on';
   assert.equal(move({}), undefined, 'unset and "on" are the same mode');
 });

@@ -121,12 +121,21 @@ test('w11665 item 8: a file a command only names is no script it runs', () => {
     'named.py': 'import subprocess, sys\nsubprocess.run(["python3", sys.argv[1]])',
     'load.mjs': 'await import(process.argv[2]);',
     'spawn.mjs': 'import { spawnSync } from "node:child_process";\nspawnSync(process.execPath, process.argv.slice(2));',
+    'text.py': 'import os, sys\nos.system("echo start; python3 " + sys.argv[1])',
+    'piped.py': 'import os, sys\nos.system("cat " + sys.argv[1] + " | python3")',
+    'alias.py': 'import subprocess as s, sys\ns.run([sys.executable, sys.argv[1]])',
+    'alias.mjs': 'import * as child from "node:child_process";\nchild.spawn(process.execPath, process.argv.slice(2));',
+    'viahelper.py': 'import sys\nfrom helper import launch\nlaunch(sys.argv[1])',
+    'helper.py': 'import subprocess, sys\ndef launch(f):\n  subprocess.run([sys.executable, f])',
+    'viahelper.mjs': 'import { launch } from "./helper.mjs";\nlaunch(process.argv[2]);',
+    'helper.mjs': 'import { fork } from "node:child_process";\nexport const launch = (f) => fork(f);',
+    'regex.py': 'import re, sys\ndef run(p): return len(re.compile("x").findall(open(p).read()))\nrun(sys.argv[1])',
     'with.sh': 'set -e\n"$@"',
   };
   const read = (f: string) => (/guard\.ts$|jobs\.py$/.test(f) ? 'await Promise.all(xs.map((x) => run(["gh", "api", x])))' : outer[path.posix.basename(f)]);
-  const runners = ['python3 path.py jobs.py', 'python3 sub.py jobs.py', 'python3 named.py --file=jobs.py', 'node load.mjs jobs.py', 'node spawn.mjs jobs.py', 'bash with.sh jobs.py', 'python3 - jobs.py < path.py', "python3 - jobs.py <<'E'\nimport runpy, sys\nrunpy.run_path(sys.argv[1])\nE", 'python3 unread.py jobs.py', 'python3 sub.py "python3 jobs.py"', `bash -c 'python3 "$0"' jobs.py`];
+  const runners = [...['text.py', 'piped.py', 'alias.py', 'viahelper.py'].map((f) => `python3 ${f} jobs.py`), 'node alias.mjs jobs.py', 'node viahelper.mjs jobs.py', 'python3 path.py jobs.py', 'python3 sub.py jobs.py', 'python3 named.py --file=jobs.py', 'node load.mjs jobs.py', 'node spawn.mjs jobs.py', 'bash with.sh jobs.py', 'python3 - jobs.py < path.py', "python3 - jobs.py <<'E'\nimport runpy, sys\nrunpy.run_path(sys.argv[1])\nE", 'python3 unread.py jobs.py', 'python3 sub.py "python3 jobs.py"', `bash -c 'python3 "$0"' jobs.py`];
   for (const c of runners) assert.ok(fanOutRefusal(c, {}, '/w', read), c);
-  for (const c of ['node -e "1" server/guard.ts', 'python3 count.py server/guard.ts', 'python3 log.py server/guard.ts', 'node a.mjs server/guard.ts', 'python3 fixed.py jobs.py', 'python3 - jobs.py < count.py', "python3 - server/guard.ts <<'E'\nimport sys\nprint(open(sys.argv[1]).read())\nE",'node --check a.mjs; grep -n x server/guard.ts', 'echo "node server/guard.ts"']) {
+  for (const c of ['node -e "1" server/guard.ts', 'python3 count.py server/guard.ts', 'python3 log.py server/guard.ts', 'python3 regex.py server/guard.ts', './count.sh server/guard.ts', 'node a.mjs server/guard.ts', 'python3 fixed.py jobs.py', 'python3 - jobs.py < count.py', "python3 - server/guard.ts <<'E'\nimport sys\nprint(open(sys.argv[1]).read())\nE",'node --check a.mjs; grep -n x server/guard.ts', 'echo "node server/guard.ts"']) {
     assert.equal(fanOutRefusal(c, {}, '/w', read), undefined, c);
   }
   for (const c of ['python3 jobs.py', 'python3 -u jobs.py a.ts', 'node --import ./guard.ts x.mjs', 'bash -c "python3 jobs.py"']) assert.ok(fanOutRefusal(c, {}, '/w', read), c);
