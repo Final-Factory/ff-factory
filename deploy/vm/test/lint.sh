@@ -17,7 +17,7 @@ scripts=(deploy/vm/host/install.sh deploy/vm/host/uninstall.sh deploy/vm/host/vm
   deploy/vm/test/lint.sh deploy/vm/test/ci-vm-e2e.sh deploy/vm/test/fff-vm-nightly.test.sh deploy/vm/test/vm-grow-disk.test.sh deploy/vm/test/fff-vm-path.test.sh deploy/vm/test/fff-machine-ssh.test.sh
   deploy/vm/guest/fff-ops-launch deploy/vm/guest/fff-agent-launch deploy/vm/guest/fff-agent-views deploy/vm/guest/fff-cell deploy/vm/guest/fff-ops-priv deploy/vm/guest/fff-ops-ssh deploy/vm/guest/fff-ops-scp-ssh deploy/vm/guest/fff-ops-sync
   deploy/vm/guest/ops-bin/ssh deploy/vm/guest/ops-bin/fffctl deploy/vm/guest/ops-bin/scp deploy/vm/guest/ops-bin/sftp deploy/vm/guest/ops-bin/fff-machine-ssh deploy/vm/test/fff-ops.test.sh
-  deploy/vm/test/fff-ops-socket.test.sh deploy/vm/guest/fff-watchdog deploy/vm/guest/fff-stop-note deploy/vm/test/fff-stop-note.test.sh deploy/vm/test/fff-cell-logs.test.sh deploy/vm/test/fff-cell-start.test.sh deploy/vm/test/fff-watchdog.test.sh deploy/vm/test/fff-health.test.sh deploy/vm/test/fff-units.test.sh deploy/vm/test/fff-vault-sync.test.sh deploy/vm/test/fff-vault-add.test.sh deploy/vm/test/fff-conf.test.sh deploy/vm/test/fff-disk-usage.test.sh deploy/vm/test/fff-update.test.sh deploy/vm/test/fff-fence-check.test.sh deploy/vm/test/fff-root-links.test.sh deploy/vm/test/fff-apt-keys.test.sh deploy/vm/test/fff-config-host.test.sh deploy/vm/test/fff-agents.test.sh deploy/vm/test/fff-migrate-h4.test.sh)
+  deploy/vm/test/fff-ops-socket.test.sh deploy/vm/guest/fff-watchdog deploy/vm/guest/fff-stop-note deploy/vm/test/fff-stop-note.test.sh deploy/vm/test/fff-cell-logs.test.sh deploy/vm/test/fff-cell-start.test.sh deploy/vm/test/fff-watchdog.test.sh deploy/vm/test/fff-health.test.sh deploy/vm/test/fff-units.test.sh deploy/vm/test/fff-vault-sync.test.sh deploy/vm/test/fff-vault-add.test.sh deploy/vm/test/fff-conf.test.sh deploy/vm/test/fff-disk-usage.test.sh deploy/vm/test/fff-migrate-leftovers.test.sh deploy/vm/test/fff-update.test.sh deploy/vm/test/fff-fence-check.test.sh deploy/vm/test/fff-root-links.test.sh deploy/vm/test/fff-apt-keys.test.sh deploy/vm/test/fff-config-host.test.sh deploy/vm/test/fff-agents.test.sh deploy/vm/test/fff-migrate-h4.test.sh)
 for f in "${scripts[@]}"; do bash -n "$f"; done
 echo "bash -n: ${#scripts[@]} files parse"
 shellcheck --version | sed -n 2p
@@ -63,6 +63,8 @@ deploy/vm/test/fff-vault-sync.test.sh
 deploy/vm/test/fff-vault-add.test.sh
 # `fffctl disk-usage` (w2267): sizes, counts and dates only, nothing written, no file's text, logs counted by program.
 deploy/vm/test/fff-disk-usage.test.sh
+# `fffctl migrate --leftovers` and --remove-leftovers (w11650): what BEAST's move left, compared, and that folder alone removed.
+deploy/vm/test/fff-migrate-leftovers.test.sh
 # What the portal's own account can open (w5506): fffctl fence-check, unprivileged.
 deploy/vm/test/fff-fence-check.test.sh
 # fff-update's trust in what it runs as root (w5505): the move to root's clone and releases, release_problem's refusals,

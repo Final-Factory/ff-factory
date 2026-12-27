@@ -375,7 +375,15 @@ EOF
   [ "$(upriv vault help)" = "FFFCTL [vault] [help]" ] || fail "priv: vault help: $(upriv vault help)"
   [ "$(upriv machine-credential list)" = "FFFCTL [machine-credential] [list]" ] || fail "priv: machine-credential list: $(upriv machine-credential list)"
   [ "$(upriv migrate --help)" = "FFFCTL [migrate] [--help]" ] || fail "priv: migrate --help: $(upriv migrate --help)"
-  for bad in 'vault' 'vault list extra' 'vault list --names extra' 'vault list --file x' 'vault list --stdin' 'vault help extra' 'vault get x' 'vault show x' 'vault status' \
+  # What BEAST's move left (w11650): the comparison reads only; the removal takes a name, and the ID the comparison printed.
+  [ "$(upriv migrate --leftovers)" = "FFFCTL [migrate] [--leftovers]" ] || fail "priv: migrate --leftovers"
+  [ "$(upriv migrate --leftovers --all)" = "FFFCTL [migrate] [--leftovers] [--all]" ] || fail "priv: migrate --leftovers --all"
+  [ "$(upriv migrate --remove-leftovers --by lothsahn --seen 0123456789abcdef)" = "FFFCTL [migrate] [--remove-leftovers] [--by] [lothsahn] [--seen] [0123456789abcdef]" ] || fail "priv: migrate --remove-leftovers"
+  [ "$(upriv migrate --remove-leftovers --by ben --seen 0123456789abcdef --lose 3)" = "FFFCTL [migrate] [--remove-leftovers] [--by] [ben] [--seen] [0123456789abcdef] [--lose] [3]" ] || fail "priv: migrate --remove-leftovers --lose"
+  for bad in 'migrate --leftovers x' 'migrate --leftovers --remove' 'migrate --leftovers --all x' 'migrate --remove-leftovers' 'migrate --remove-leftovers --by lothsahn' \
+    'migrate --remove-leftovers --by kyled --seen 0123456789abcdef' 'migrate --remove-leftovers --by ben --seen ../x' 'migrate --remove-leftovers --by ben --seen 0123456789abcdef --lose' \
+    'migrate --remove-leftovers --by ben --seen 0123456789abcdef --lose x' 'migrate --remove-leftovers --by ben --seen 0123456789abcdef /srv/fff/data' \
+    'vault' 'vault list extra' 'vault list --names extra' 'vault list --file x' 'vault list --stdin' 'vault help extra' 'vault get x' 'vault show x' 'vault status' \
     'vault init' 'vault init --new-key' 'vault export-key --out /tmp/k' 'vault new-key /tmp/k' 'vault add --name x --kind claude --stdin' 'vault put --name x --kind claude --stdin' \
     'vault rotate x --stdin' 'vault grant x --disable' 'vault remove x' 'vault --help' 'vault -h' 'vault LIST' \
     'machine-credential' 'machine-credential list extra' 'machine-credential issue m5 --out /tmp/c' 'machine-credential revoke m5' \
