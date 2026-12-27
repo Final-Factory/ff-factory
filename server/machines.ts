@@ -1,4 +1,5 @@
 import { mayErase, TEMP_ERASED_RULE } from './saidDone.ts';
+import { type LeavingRun, leavingRuns } from '../machine/childAdmission.ts';
 import { withOutsideText } from '../shared/outsideText.ts';
 import type { LongRunHold } from '../machine/longRunHold.ts';
 import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
@@ -204,6 +205,17 @@ export const RESUME_DELAY_MS = { value: 3000 };
  * its parent's, goes back to its dispatcher's queue with the reason.
  */
 export const AGENT_CAP_REFUSAL = /agents running in this machine's sandboxes \(max_sandbox_agents \d+\)|agents mid-turn in sandbox \S+ \(max_agents_per_sandbox\)|agents mid-turn on this machine, in its sandboxes and standing agents together \(its agent cap \d+\)|\(the machine's admission\)/;
+
+/**
+ * w11668: the admission's refusals for a hold on the whole computer, not for a count of agents (machine/childAdmission.ts
+ * refusal: an exclusive bench ticket, a pause, a Dev Drive grow, a hold for agents, its guard, memory pressure), said with
+ * the computer's name: "biscuit is held by an exclusive bench ticket (w11514 quiet check, 0055a004)". Each ends by itself.
+ * Undefined for any other refusal.
+ */
+export function machineHoldRefusal(id: string, error: string): string | undefined {
+  const m = /^this machine((?:'s memory pressure is| is (?:paused:|growing its Dev Drive|held for agents:|held by an exclusive bench ticket)| starts no agent now:).*?)(?:; send again when [^;]*)? \(the machine's admission\)$/s.exec(error.trim());
+  return m ? `${id}${m[1]}` : undefined;
+}
 
 /**
  * w7656: the daemon's refusal of a start while its host guard grows the Dev Drive (machine/hostGuard.ts blockReason): a wait
@@ -711,6 +723,12 @@ export interface MachineHooks {
   freshHandOff?: (info: SessionInfo, opening?: string) => string;
   /** w8703: a worker's new process was sent its start on another model than its last one ran on (`from`): logged by Agents. */
   modelMoved?: (info: SessionInfo, from: string | undefined, why: string) => void;
+}
+
+/** w11573: a project_unassign that waits: since when, and for which workers. */
+export interface ProjectLeaving {
+  since?: string;
+  running: LeavingRun[];
 }
 
 /**
@@ -2321,7 +2339,9 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; ownGithub?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; cellSecrets?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; ownGithub?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; projectForce?: boolean; cellSecrets?: boolean }>();
+  /** w11573: what each project being disconnected still runs on a computer, by computer and project, as its daemon said last. Not kept: it says it again when asked again. */
+  private readonly projectLeavings = new Map<string, Map<string, ProjectLeaving>>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -4234,6 +4254,7 @@ export class MachineManager {
     this.daemonOnly.delete(id);
     this.liveCountsChanged();
     this.hellos.delete(id);
+    this.projectLeavings.delete(id);
     this.voices.delete(id);
     this.voiceDown.delete(id);
     for (const [cid, c] of this.transcribeCalls) {
@@ -4401,7 +4422,7 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.ownGithub ? { ownGithub: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.ownGithub ? { ownGithub: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.projectForce ? { projectForce: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // And one that runs its own git and gh on the vault its token (w11633).
@@ -4608,6 +4629,14 @@ export class MachineManager {
           this.sessions.requeueRefused(msg.sessionId, messageOf(sent), `${id}/${s.info.machineSandbox} is not free for it (${msg.error})${moves ? '; it is placed in another folder' : '; it waits for that one, as its branch may not be whole on GitHub'}`, Date.now(), 'machine');
           return;
         }
+        // w11668: refused for a hold on the whole computer that ends by itself (an exclusive bench ticket, a pause, a grow): the
+        // message waits for that, Blocked on it by name, and is tried again every CAP_REFUSED_HOLD_MS.
+        const holdOn = sent && machineHoldRefusal(id, msg.error);
+        if (holdOn) {
+          this.capRefused?.(id, msg.error);
+          this.sessions.requeueRefused(msg.sessionId, messageOf(sent), holdOn, Date.now(), 'machine');
+          return;
+        }
         // w3597: refused at an agent cap (a slot the portal counted free was not): the message waits for a slot in the
         // send queue, Queued, instead of the worker ending in error with nothing to retry it.
         if (sent && AGENT_CAP_REFUSAL.test(msg.error)) {
@@ -4765,9 +4794,20 @@ export class MachineManager {
         // w8913 S3: a child daemon not linked to its cell in time, or an assignment its parent could not carry out.
         if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) this.childAlert?.(id, msg.project, msg.ok === true, typeof msg.why === 'string' ? msg.why.slice(0, 500) : undefined);
         return;
+      case 'project_leaving': {
+        // w11573: what a project_unassign waits for there.
+        const running = leavingRuns(msg.running);
+        if (typeof msg.project !== 'string' || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project) || !running) return;
+        const of = this.projectLeavings.get(id) ?? new Map<string, ProjectLeaving>();
+        this.projectLeavings.set(id, of.set(msg.project, { ...(typeof msg.since === 'string' && Number.isFinite(Date.parse(msg.since)) ? { since: msg.since } : {}), running }));
+        return;
+      }
       case 'project_unassigned':
         // w11545: nothing of the project runs there any more: its share and its credential can go.
-        if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) this.onUnassigned?.(id, msg.project);
+        if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) {
+          this.projectLeavings.get(id)?.delete(msg.project);
+          this.onUnassigned?.(id, msg.project);
+        }
         return;
       case 'cell_secret_saved':
         // w8913 S5a: whether the machine kept a remote cell's secret.
@@ -5682,6 +5722,16 @@ export class MachineManager {
     if (!this.isOnline(machineId)) return undefined;
     const h = this.hellos.get(machineId);
     return { childDaemons: !!h?.childDaemons, fullProfileChild: !!h?.fullProfileChild };
+  }
+
+  /** w11573: whether its daemon, online now, can disconnect a project without waiting for its workers. */
+  projectForce(machineId: string): boolean {
+    return this.isOnline(machineId) && !!this.hellos.get(machineId)?.projectForce;
+  }
+
+  /** w11573: what `project`, being disconnected from the computer, still runs there; undefined while its daemon has not said. */
+  projectLeaving(machineId: string, project: string): ProjectLeaving | undefined {
+    return this.projectLeavings.get(machineId)?.get(project);
   }
 
   /** w11545: whether its daemon, online now, keeps a full-profile child's workers and its own apart on the root they share. */

@@ -429,7 +429,7 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   const a = cell.mm.createSession('mx', { kind: 'standing', title: 'a', permissionMode: 'default' });
   cell.sessions.send(a.info.id, 'hello');
   await until('requeued', () => cell.sessions.queued().some((q) => q.id === a.info.id));
-  assert.match(cell.sessions.queued().find((q) => q.id === a.info.id)!.why, /this machine is paused: paused from the tray/);
+  assert.match(cell.sessions.queued().find((q) => q.id === a.info.id)!.why, /^mx is paused: paused from the tray$/);
   assert.notEqual(a.info.status, 'error');
 
   // Running: admitted. The machine's total (3) with the parent's 2 leaves one: a second start of the child is refused.

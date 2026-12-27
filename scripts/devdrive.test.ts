@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, DEV_DRIVE_SIZES, defaultMaxGB, devDriveDirs, devDriveNeedGB, devDriveGuard, linkRootFolders, moveSandboxes, ourLiveDumpPath, parseDevDriveOutput, type MoveDeps, type PoolRec } from './worker/devdrive.ts';
+import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, DEV_DRIVE_SIZES, defaultMaxGB, devDriveDirs, devDriveNeedGB, devDriveGuard, linkRootFolders, liveDumpRetireDecision, moveSandboxes, ourLiveDumpPath, parseDevDriveOutput, type MoveDeps, type PoolRec } from './worker/devdrive.ts';
 import { daemonJson, devDriveFlags, layoutOf, manifestFor, parseArgs, planUpdate, preflightProblems, type Facts, type InstallOptions, type Manifest } from './worker/worker.ts';
 import { saveWork } from '../server/saveWork.ts';
 import { fenceToRoot } from '../server/cleanup.ts';
@@ -786,4 +786,18 @@ test('live dumps (w9528): an update reads our LiveKernelReportsPath from reg que
   assert.equal(ourLiveDumpPath(out('\\??\\d:\\work\\ffw\\livedumps'), 'D:\\work\\ffw\\'), '\\??\\d:\\work\\ffw\\livedumps');
   assert.equal(ourLiveDumpPath(out('\\??\\E:\\dumps'), 'D:\\work\\ffw'), '');
   assert.equal(ourLiveDumpPath('', 'D:\\work\\ffw'), '');
+});
+
+test('live dumps (w9528, second review): the update a computer runs by itself after a deploy never prompts for the removal', () => {
+  // The daemon's link: its task runs at LeastPrivilege with no console, so not elevated and not run by a person.
+  assert.equal(liveDumpRetireDecision({ elevated: false, personRan: false }), 'report');
+  assert.equal(liveDumpRetireDecision({ elevated: false, personRan: true }), 'prompt');
+  assert.equal(liveDumpRetireDecision({ elevated: true, personRan: false }), 'remove');
+  const src = fs.readFileSync(path.join(import.meta.dirname, 'worker', 'worker.ts'), 'utf8');
+  const fn = src.slice(src.indexOf('async function retireLiveDumpFolder('), src.indexOf('async function wantDevDriveGrow('));
+  const ask = fn.indexOf('devDriveEnsure(');
+  assert.ok(ask > 0, 'the prompt is still there for an update run at the PC');
+  assert.ok(fn.indexOf("if (d === 'report') return") > 0 && fn.indexOf("if (d === 'report') return") < ask, 'report returns before any administrator step');
+  assert.ok(fn.indexOf("if (d === 'prompt')") < ask, 'the administrator step runs only on prompt');
+  assert.doesNotMatch(fn, /noteHelperDeclined|helperAskDecision/, 'no declined record: an unattended update never asks, so none is needed');
 });

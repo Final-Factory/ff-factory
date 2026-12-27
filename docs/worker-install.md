@@ -1749,8 +1749,11 @@ Windows' own folder, `C:\Windows\LiveKernelReports` (w9528, lothsahn: "Please pu
 daily cleanup task"): w9489 had pointed `LiveKernelReportsPath` (`CrashControl\LiveKernelReports`) at `\??\<host folder>\livedumps`
 and pruned it with the `ffsb-helper-livedumps` task. `ensure` now removes that one value where it is ours (any other value stays),
 unregisters the task (`Remove-LiveDumpLeftovers`) and deletes `<host folder>\livedumps` only if it is empty and not on the system
-drive. An update that finds the task or the value still there (`retireLiveDumpFolder`, worker.ts) runs the elevated `ensure`
-with one administrator prompt, as for a missing helper task above (an elevated update needs none). Nothing else on C: is touched.
+drive. Only an update a person asks for does that (`retireLiveDumpFolder` and `liveDumpRetireDecision`, worker.ts and
+devdrive.ts): an elevated one (an administrator's ssh session) in its own `ensure`, with no prompt, or one run at the PC's
+console, with one administrator prompt. The update each computer runs by itself over the daemon's link after a deploy (not
+elevated, no console) only says the task or the value is still there: no prompt, no Windows setting changed. Nothing else on C:
+is touched.
 Open a dump with WinDbg: `!analyze -v`, `!locks`, `!stacks 2`.
 
 **The boot mount.** `scripts/install-privileged-helpers.ps1` (run by the installer, elevated) copies

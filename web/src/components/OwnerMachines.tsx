@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, type OwnerMachinesMode, type OwnerMachinesSetting, type PeopleView, type ProjectComputer, type ProjectComputers } from '../api';
+import { leavingText } from '../util';
 import { PROJECT } from '../base';
 import { toast, toastError, useStore } from '../store';
 
@@ -94,6 +95,7 @@ export function OwnerComputers() {
                 <small className="dim">
                   {m.share!.lapsed ? `not connected any more${m.usable && m.share!.profile !== 'full' ? ': Change and Save connects it again' : ''}` : m.share!.pendingAssign ? 'joins when it is back' : m.online ? 'online' : 'offline'} · up to {m.share!.cap} {m.share!.cap === 1 ? 'agent' : 'agents'}, {m.share!.reserve} kept for this project
                   {m.usable ? '' : ' · only the admin can change it'}
+                  {m.share!.leaving ? ` · being disconnected${m.running ? `: ${leavingText(m.running)}` : ''}` : ''}
                 </small>
                 {m.usable && editing !== m.id && (
                   <span style={{ whiteSpace: 'nowrap' }}>

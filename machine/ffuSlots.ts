@@ -1342,7 +1342,9 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   const live = f.live.includes(s.holder) || taken > Date.parse(f.at);
   // w11545: a holder this portal does not know is never judged finished, stopped or idle: it may work for a project's own portal, and a
   // take would reset its checkout. (A take newer than the facts counts as running until they are written again.)
-  if (!(taken > Date.parse(f.at)) && !knowsWorker(f, s.holder)) return { free: false, why: `held by ${s.holder}: ${unknownWorkerWhy(s.holder)}` };
+  // w11573: but one of a project disconnected here has no portal left to end its hold: free once nothing used the slot for the limit, its work saved first.
+  const gone = !!f.retired?.includes(s.holder) && !live;
+  if (!(taken > Date.parse(f.at)) && !knowsWorker(f, s.holder) && !gone) return { free: false, why: `held by ${s.holder}: ${unknownWorkerWhy(s.holder)}` };
   const said = holderState(f, s.holder);
   const state = said === 'finished' && taken > (Date.parse(f.ownersAt ?? f.at) || 0) ? 'unknown' : said;
   const idle = d.now() - slotLastUsed(d, s);
@@ -1375,6 +1377,10 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   // w8597 (second review): on the older rules a process keeps the slot while its holder runs or the slot was used within
   // FFU_SLOT_IDLE_MS; a leftover process naming a gone holder's slot unused for longer keeps it no more
   const keep = () => (live || idle < FFU_SLOT_IDLE_MS ? busy() : undefined);
+  if (gone && !knowsWorker(f, s.holder)) {
+    if (idle < FFU_SLOT_IDLE_MS) return { free: false, why: `held by ${s.holder}, whose project was disconnected from this computer, used ${mins(idle)} ago: free once unused for ${mins(FFU_SLOT_IDLE_MS)}` };
+    return busy() ?? free(`held by ${s.holder}, whose project was disconnected from this computer`);
+  }
   if (state === 'finished') return keep() ?? free(`held by ${s.holder}, which is on no open request`);
   // w10898: it waits on CI with all of it pushed: free now, before anyone asks. Never on a guess: a partial view, an unreadable
   // process list, a build that runs or stands paused, or anything not pushed leaves it to the rules below.

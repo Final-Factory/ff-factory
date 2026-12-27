@@ -21,6 +21,8 @@ export const SHARED_ROOT = {
   WRITE_MS: 15_000,
   /** Older than this they may be wrong: the other daemon is stopped, hung or cut off. */
   MAX_AGE_MS: 90_000,
+  /** w11573: a word dated further ahead than this is not taken for a new one: the computer's clock was set back since. */
+  AHEAD_MS: 5000,
   /** How long one read of the other's file answers for. */
   READ_MS: 1000,
   /** w10397: how often the daemon reads the other's file (and the light folders) off its loop, and how long one such read answers for. */
@@ -124,6 +126,13 @@ function factsOf(text: string): SharedRootFacts | undefined {
   }
 }
 
+/** w11573: whether a word dated `at` was said lately. One dated ahead of the clock may be of any age. */
+const lately = (at: number, now: number) => now - at <= SHARED_ROOT.MAX_AGE_MS && at - now <= SHARED_ROOT.AHEAD_MS;
+/** How old a word is, for a person to read. */
+const ageSaid = (at: number, now: number) => (at - now > SHARED_ROOT.AHEAD_MS ? `is dated ${Math.round((at - now) / 1000)} s ahead of this computer's clock, which was set back` : `is ${Math.round((now - at) / 1000)} s old`);
+/** A date as a lower bound: one ahead of the clock says nothing. */
+const noLater = (at: number, now: number) => (at - now > SHARED_ROOT.AHEAD_MS ? 0 : Math.min(at, now));
+
 /**
  * w11579: whether the main daemon's fence is there for a project's daemon to use, by a word of its that is fresh and from a
  * process that still runs: `on`, `why` it is not (for good), or `wait` with what is missing meanwhile.
@@ -131,8 +140,8 @@ function factsOf(text: string): SharedRootFacts | undefined {
 export function mainFence(f: SharedRootFacts | undefined, alive: (pid: number) => boolean, now = Date.now()): { on: true } | { why: string } | { wait: string; settingUp?: true } {
   if (!f) return { wait: 'it has said nothing yet' };
   if (!alive(f.pid)) return { wait: 'the process that spoke last has ended' };
-  const age = now - Date.parse(f.at);
-  if (Math.abs(age) > SHARED_ROOT.MAX_AGE_MS) return { wait: `its last word is ${Math.round(age / 1000)} s old` };
+  const at = Date.parse(f.at);
+  if (!lately(at, now)) return { wait: `its last word ${ageSaid(at, now)}` };
   if (!f.fence) return { wait: 'it does not say how its fence is' };
   if (f.fence.state === 'on') return { on: true };
   if (f.fence.state === 'setting_up') return { wait: 'it is still setting its fence up', settingUp: true };
@@ -182,6 +191,15 @@ export function writeSharedRootFacts(file: string, f: SharedRootFacts): void {
   fs.renameSync(tmp, file);
 }
 
+/** w11573: light folder `id` of a disconnected project is gone: its last facts name it no more, and the number can be used again. */
+export function forgetLightFolder(file: string, id: string): void {
+  const f = readSharedRootFacts(file);
+  if (!f) return;
+  const other = (x: string | undefined) => x?.toLowerCase() !== id.toLowerCase();
+  const owners = f.owners && Object.fromEntries(Object.entries(f.owners).map(([sid, { sandbox, ...o }]) => [sid, other(sandbox) && sandbox !== undefined ? { ...o, sandbox } : o]));
+  writeSharedRootFacts(file, { ...f, folders: f.folders.filter(other), ...(f.made ? { made: f.made.filter(other) } : {}), ...(owners ? { owners } : {}) });
+}
+
 /** w11587: said of a light folder of another portal's; the portal goes by it (server/machines.ts, PEER_FOLDER_REFUSAL). */
 export const PEER_OWNS = 'belongs to another portal on this machine (its daemon made it)';
 
@@ -205,6 +223,10 @@ export interface PeerView {
   owners: Record<string, SessionOwner>;
   wakes: Map<string, number>;
   mayReturn: Set<string>;
+  /** w11573: the workers of the projects that were disconnected here, which no connected one knows: they are never coming back by themselves. */
+  retired: Set<string>;
+  /** w11573: the light folders (lower case) that only a disconnected project holds, and its name: a person may free one. */
+  left: Map<string, string>;
   /** The light folders one of them waits for caches for (w11579). */
   clones: Set<string>;
   pool: PeerSandbox[];
@@ -234,6 +256,8 @@ export function peerView(peers: SharedRootPeer[], now = Date.now(), read: (file:
     owners: {},
     wakes: new Map(),
     mayReturn: new Set(),
+    retired: new Set(),
+    left: new Map(),
     pool: [],
     clones: new Set(),
     places: [],
@@ -246,6 +270,9 @@ export function peerView(peers: SharedRootPeer[], now = Date.now(), read: (file:
     bench: [],
     ffuQueued: [],
   };
+  // What the connected ones hold: never a disconnected one's to give up, whichever is read first.
+  const held = new Set<string>();
+  const theirs = new Set<string>();
   for (const p of peers) {
     const f = read(p.file);
     if (!f) {
@@ -264,6 +291,8 @@ export function peerView(peers: SharedRootPeer[], now = Date.now(), read: (file:
     for (const id of f.made ?? []) {
       v.folders.add(id.toLowerCase());
       v.made.add(id.toLowerCase());
+      if (p.retired) v.left.set(id.toLowerCase(), f.project);
+      else held.add(id.toLowerCase());
     }
     if (!f.made && !p.retired) v.madeUnknown ??= `project ${f.project}'s daemon does not say which light folders are its own (older code)`;
     if (p.retired) {
@@ -274,13 +303,19 @@ export function peerView(peers: SharedRootPeer[], now = Date.now(), read: (file:
         v.resumable.add(id);
         v.mayReturn.add(id);
       }
+      for (const id of [...f.sessions, ...f.resumable, ...Object.keys(f.owners ?? {}), ...(f.mayReturn ?? []), ...(f.known ?? [])]) v.retired.add(id);
       // A light folder that one of them works in may be the parent's: nobody else is put beside its files.
-      for (const id of [...f.folders, ...Object.values(f.owners ?? {}).map((o) => o.sandbox)]) if (id && isLightId(id)) v.folders.add(id.toLowerCase());
+      for (const id of [...f.folders, ...Object.values(f.owners ?? {}).map((o) => o.sandbox)]) if (id && isLightId(id)) {
+        v.folders.add(id.toLowerCase());
+        v.left.set(id.toLowerCase(), f.project);
+      }
       continue;
     }
     // What it held last still holds, however old: only "nothing else is held" needs fresh facts.
     for (const id of f.live) v.live.add(id);
     for (const id of f.sessions) v.sessions.add(id);
+    for (const id of [...f.folders, ...Object.values(f.owners ?? {}).map((o) => o.sandbox)]) if (id) held.add(id.toLowerCase());
+    for (const id of [...f.sessions, ...f.live, ...f.resumable, ...Object.keys(f.owners ?? {}), ...(f.mayReturn ?? []), ...(f.known ?? []), ...(f.partKnown ?? [])]) theirs.add(id.toLowerCase());
     for (const id of f.folders) v.folders.add(id.toLowerCase());
     for (const id of f.resumable) v.resumable.add(id);
     Object.assign(v.owners, f.owners);
@@ -292,21 +327,25 @@ export function peerView(peers: SharedRootPeer[], now = Date.now(), read: (file:
     for (const id of f.context?.open ?? []) v.open.add(id);
     for (const id of f.context?.closed ?? []) v.closed.add(id);
     if (f.bench) v.bench.push(f.bench);
-    if (now - Date.parse(f.at) <= SHARED_ROOT.MAX_AGE_MS) {
+    const at = Date.parse(f.at);
+    const fresh = lately(at, now);
+    if (fresh) {
       v.pids.push(f.pid);
       v.ffuQueued.push(...(f.ffuQueued ?? []));
       if (f.unity) v.unity.push({ ...f.unity, project: f.project });
     }
-    v.at = Math.min(v.at ?? Infinity, Date.parse(f.at));
-    v.ownersAt = Math.min(v.ownersAt ?? Infinity, Date.parse(f.ownersAt ?? '') || 0);
-    const age = now - Date.parse(f.at);
-    if (age > SHARED_ROOT.MAX_AGE_MS || (!f.owners && !f.neverLinked)) v.silent ??= `project ${f.project}'s daemon has not said lately where its workers work`;
-    if (age <= SHARED_ROOT.MAX_AGE_MS) for (const id of f.clones ?? []) v.clones.add(id.toLowerCase());
-    if (age > SHARED_ROOT.MAX_AGE_MS) v.poolUnknown ??= `project ${f.project}'s daemon has not said lately which sandboxes it has`;
-    if (age > SHARED_ROOT.MAX_AGE_MS) v.unknown ??= `project ${f.project}'s daemon last said what it holds ${Math.round(age / 1000)} s ago`;
+    v.at = Math.min(v.at ?? Infinity, noLater(at, now));
+    v.ownersAt = Math.min(v.ownersAt ?? Infinity, noLater(Date.parse(f.ownersAt ?? '') || 0, now));
+    const clock = at - now > SHARED_ROOT.AHEAD_MS ? ` (its last word ${ageSaid(at, now)})` : '';
+    if (!fresh || (!f.owners && !f.neverLinked)) v.silent ??= `project ${f.project}'s daemon has not said lately where its workers work${clock}`;
+    if (fresh) for (const id of f.clones ?? []) v.clones.add(id.toLowerCase());
+    if (!fresh) v.poolUnknown ??= `project ${f.project}'s daemon has not said lately which sandboxes it has${clock}`;
+    if (!fresh) v.unknown ??= clock ? `project ${f.project}'s daemon has not said lately what it holds${clock}` : `project ${f.project}'s daemon last said what it holds ${Math.round((now - at) / 1000)} s ago`;
     else if (!f.connected) v.unknown ??= `project ${f.project}'s daemon is not linked to its portal`;
     else if (!f.owners || !f.mayReturn || !f.context) v.unknown ??= `project ${f.project}'s portal has not said which workers its requests are on`;
   }
+  for (const id of v.retired) if (theirs.has(id.toLowerCase())) v.retired.delete(id);
+  for (const id of held) v.left.delete(id);
   return v;
 }
 
