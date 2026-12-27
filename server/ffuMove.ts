@@ -1,7 +1,7 @@
 import type { FfuSlotsReport, SessionInfo, WorkItem } from '../shared/types.ts';
 import { ffuMoveOffers, ffuSlotsToTake } from '../shared/capacity.ts';
 import { FFU_MOVE_AFTER_MS } from '../shared/ffuSlots.ts';
-import { avoidOf, hasAgentRoom, holdOf, loadOf, placeId, type Computer, type PlacementPrefs } from './placement.ts';
+import { avoidOf, forFirstFfu, hasAgentRoom, holdOf, loadOf, placeId, type Computer, type PlacementPrefs } from './placement.ts';
 import { isMidTurn } from './sessions.ts';
 
 /** What one pass of ffuMovePass reads and does (AgentManager wires it; tests fake it). */
@@ -43,7 +43,7 @@ export function ffuMovePass(d: FfuMoveDeps, now: number): string[] {
       // w8420/w10073: a computer that takes no build/test work or is under FFU disk admission (cargoShort) is never offered as a move target;
       // its report stays so a worker waiting there for a slot is still offered a move off it.
       const eligible = !p.noBuildWork && !p.noNewHeavyWork && !p.cargoShort; // w11267: an ffu move is new heavy work
-      return { id: p.id, online: p.online, room: hasAgentRoom(p) && eligible, ...(p.ffuSlotFree && eligible ? { ffuSlotFree: true } : {}), ...(r ? { report: r } : {}), ...(d.pausedOn ? { paused: d.pausedOn(p.id) } : {}) };
+      return { id: p.id, online: p.online, room: hasAgentRoom(forFirstFfu(p)) && eligible, ...(p.ffuSlotFree && eligible ? { ffuSlotFree: true } : {}), ...(r ? { report: r } : {}), ...(d.pausedOn ? { paused: d.pausedOn(p.id) } : {}) };
     }),
     now,
   );

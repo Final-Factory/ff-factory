@@ -133,6 +133,7 @@ export const PORTAL_CONFIG_KEYS = [
   'librarySeedCopy',
   'librarySeedGB',
   'unityBelowNormal',
+  'steadyFfu',
   'playerMaxFps',
   'playerRefusedArgs',
   'slotRepos',
@@ -163,6 +164,7 @@ export const PORTAL_KEY_HOMES: Readonly<Record<(typeof PORTAL_CONFIG_KEYS)[numbe
   librarySeedCopy: 'record',
   librarySeedGB: 'record',
   unityBelowNormal: 'record',
+  steadyFfu: 'record',
   playerMaxFps: 'record',
   playerRefusedArgs: 'record',
   slotRepos: 'record',
@@ -238,6 +240,7 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   librarySeedCopy: 'config',
   librarySeedGB: 'config',
   unityBelowNormal: 'config',
+  steadyFfu: 'config',
   unityPriorityChosen: 'state',
   playerMaxFps: 'config',
   playerRefusedArgs: 'config',
@@ -807,6 +810,7 @@ export function portalValueProblem(k: string, v: unknown): string | undefined {
       case 'librarySeedCopy':
         return v === 'robocopy' || v === 'clone';
       case 'unityBelowNormal':
+      case 'steadyFfu':
       case 'noSsh':
         return typeof v === 'boolean';
       case 'slotRepos':

@@ -36,6 +36,8 @@ export const CHILDREN = {
   BACKOFF_MS: 2_000,
   BACKOFF_MAX_MS: 5 * 60_000,
   UP_RESET_MS: 10 * 60_000,
+  /** w11648: the places kept for a child stay kept this long after its process ended, while the next one starts. */
+  KEEP_PLACES_MS: 5 * 60_000,
   /** A child asked to stop (its stdin ended) that is still running after this long is killed. */
   STOP_KILL_MS: 30_000,
   /** w11545: how often a wait for the game sandboxes to change hands, either way, is looked at again. */
@@ -372,6 +374,8 @@ export interface ChildDaemonsDeps {
   /** The parent's daemon version (a child on another one is not on the parent's commit). */
   version: string;
   holds(): MachineHolds;
+  /** w11648: whether this computer keeps each running child's reserve at all times (the pool's steadyFfu). */
+  steady?(): boolean;
   /** w11579: the locks on the shared folders as the parent decided them for this run, which a full-profile child takes over. */
   locks?(): Pick<DaemonConfig, 'sharedLock' | 'storeLock'>;
   /** w8946: parent control state piggybacked onto /report responses. */
@@ -405,6 +409,8 @@ interface Child {
   token?: string;
   proc?: ChildProc;
   startedAt?: number;
+  /** w11648: when its process last ended after a good run (UP_RESET_MS), or the parent took it on: its places are kept a while for its next one (keepsPlaces). */
+  endedAt: number;
   attempts: number;
   /** Stopped on purpose (unassign, shutdown): no restart. */
   stopping?: boolean;
@@ -447,7 +453,7 @@ function moveSandboxList(from: string, to: string, fresh: boolean): boolean {
 
 /** The parent's children: assign, unassign, keep running, and admission over them. */
 export class ChildDaemons {
-  readonly admission = new Admission();
+  readonly admission = new Admission((project) => !!this.d.steady?.() && this.keepsPlaces(project));
   private readonly children = new Map<string, Child>();
   private server?: { url: string; close(): Promise<void> };
   private serving?: Promise<void>;
@@ -615,13 +621,28 @@ export class ChildDaemons {
    */
   occupancy(): ProjectOccupancy[] {
     const now = this.now();
-    return [...this.children.values()].map((c) => ({
-      project: c.rec.project,
-      workers: this.admission.used(c.rec.project, now),
-      cap: c.rec.cap,
-      reserve: c.rec.reserve,
-      running: !!c.proc && !c.stopping,
-    }));
+    return [...this.children.values()].map((c) => {
+      const kept = this.admission.kept(c.rec.project, now, this.d.holds().total);
+      return {
+        project: c.rec.project,
+        workers: this.admission.used(c.rec.project, now),
+        cap: c.rec.cap,
+        reserve: c.rec.reserve,
+        running: this.runs(c.rec.project),
+        ...(kept ? { kept } : {}), // w11648
+      };
+    });
+  }
+
+  /** w11648: a child that runs, or is on its way back; not one that leaves, which starts nothing more. */
+  private keepsPlaces(project: string): boolean {
+    const c = this.children.get(project);
+    return !!c && !c.rec.leaving && !c.stopping && (!!c.proc || this.now() - c.endedAt < CHILDREN.KEEP_PLACES_MS);
+  }
+
+  private runs(project: string): boolean {
+    const c = this.children.get(project);
+    return !!c?.proc && !c.stopping;
   }
 
   /** w11545: why the list of the children cannot be read; the game sandboxes are left alone until it can. */
@@ -658,7 +679,7 @@ export class ChildDaemons {
     for (const rec of list) {
       try {
         const root = childRootOf(this.d.cfg.root ?? '', rec.project, this.platform, { allowFinalFactory: rec.profile === 'full' });
-        this.children.set(rec.project, { rec, root, attempts: 0 });
+        this.children.set(rec.project, { rec, root, attempts: 0, endedAt: this.now() });
         this.admission.set(rec.project, { cap: rec.cap, reserve: rec.reserve });
       } catch (e) {
         this.d.log(`child daemons: ${rec.project}: ${(e as Error).message}`);
@@ -727,7 +748,7 @@ export class ChildDaemons {
         c.waitSaid = undefined;
       } else {
         this.save([...this.projects(), rec]);
-        c = { rec, root, attempts: 0 };
+        c = { rec, root, attempts: 0, endedAt: this.now() };
         this.children.set(project, c);
       }
       taken = c;
@@ -1213,6 +1234,8 @@ export class ChildDaemons {
         over = true;
         clearTimeout(c.killTimer);
         if (c.proc === proc) c.proc = undefined;
+        // w11648: one that keeps crashing renews nothing, so its places are given up in the end
+        if (this.now() - (c.startedAt ?? 0) >= CHILDREN.UP_RESET_MS) c.endedAt = this.now();
         if (run && !unkept) this.forget(run);
         // What it said of its workers was that process's: the next one says it anew.
         c.drained = false;
