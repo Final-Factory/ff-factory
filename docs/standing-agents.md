@@ -192,7 +192,8 @@ that way, and links those four to w524 (`DELEGATIONS_HANDLED`, server/standing.t
 ## Example charter (documentation only)
 
 A PR reviewer, with trigger `every 30 minutes`, groups `shell_read` + `github_comment`, budget
-$3/run and $15/day. It needs `gh auth login` on its machine; comments post as that account.
+$3/run and $15/day. Its `gh` runs on its person's vault GitHub token ([vault.md](vault.md) section 13); comments post as
+that account. Nobody signs `gh` in on its machine (w11633).
 
 > Review open, non-draft pull requests on example-org/example-game. Each run: list them with
 > `gh pr list -R example-org/example-game --state open --json number,title,headRefOid,isDraft,author`.

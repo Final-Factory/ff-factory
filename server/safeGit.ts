@@ -1203,9 +1203,29 @@ export function setOwnGitEnv(env: Env | undefined): void {
 export const ownGitEnvNow = (): Env | undefined => ownGitEnv;
 const callEnv = (env: Env | undefined): Env => (ownGitEnv ? { ...(env ?? process.env), ...ownGitEnv } : (env ?? process.env));
 
+/** What a daemon's git calls that can reach a remote get (w11633, machine/vaultGithub.ts): its vault GitHub token. */
+export interface NetGitEnv {
+  /** Settles once the first token can be known; the calls that can wait, wait for it. */
+  ready(): Promise<void>;
+  /** What to add to this call's environment, or undefined. */
+  env(args: readonly string[], env: Env): Env | undefined;
+}
+let netGitEnv: NetGitEnv | undefined;
+export function setNetGitEnv(n: NetGitEnv | undefined): void {
+  netGitEnv = n;
+}
+/** A child daemon that lends no login (setOwnGitEnv) keeps its git without any. */
+const asksNet = (args: string[]): boolean => netGitEnv !== undefined && ownGitEnv === undefined && LFS_VERBS.has(args[splitGlobal(args).sub] ?? '');
+/** callEnv, with the daemon's vault token for a call that can reach a remote. */
+const netCallEnv = (args: string[], env: Env | undefined): Env => {
+  const base = callEnv(env);
+  const add = asksNet(args) ? netGitEnv!.env(args, base) : undefined;
+  return add ? { ...base, ...add } : base;
+};
+
 /** The arguments and environment for a git call in a checkout a worker may have written (sync). */
 export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } = {}): Fenced {
-  const l = launchOf(callEnv(opts.env));
+  const l = launchOf(netCallEnv(args, opts.env));
   if ('args' in l) return l;
   const { env, launch } = l;
   const as = (f: Fenced): Fenced => (launch ? { ...f, launch } : f);
@@ -1249,8 +1269,9 @@ export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } =
 }
 
 /** The arguments and environment for a git call in a checkout a worker may have written. */
-export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {}): Promise<Fenced> {
-  const l = launchOf(callEnv(opts.env));
+export async function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {}): Promise<Fenced> {
+  if (asksNet(args)) await netGitEnv!.ready();
+  const l = launchOf(netCallEnv(args, opts.env));
   if ('args' in l) return Promise.resolve(l);
   const { env, launch } = l;
   const as = (f: Fenced): Fenced => (launch ? { ...f, launch } : f);
@@ -1315,7 +1336,8 @@ export async function gitFenceEnv(args: string[], what: string, opts: { cwd?: st
  * worker can write, its config neither: git then starts without the launcher (setGitLauncher), whose fence could not write it.
  */
 export async function gitOffThread(args: string[], opts: { cwd?: string; env?: Env; timeoutMs?: number; bin?: string; pre?: string[]; daemonOnly?: boolean } = {}): Promise<RunResult> {
-  const l: { launch?: GitLaunch; env: Env; refused?: string } = opts.daemonOnly ? { env: callEnv(opts.env) } : launchOf(callEnv(opts.env));
+  if (asksNet(args)) await netGitEnv!.ready();
+  const l: { launch?: GitLaunch; env: Env; refused?: string } = opts.daemonOnly ? { env: netCallEnv(args, opts.env) } : launchOf(netCallEnv(args, opts.env));
   if (l.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(l.refused) };
   const { env, launch } = l;
   const git = (a: string[], timeoutMs: number, o: { cwd?: string; env: Env; maxBuffer?: number }, bin?: string) => {

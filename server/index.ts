@@ -138,13 +138,13 @@ import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, coordinatorGeminiModel } fr
 import { MODEL_CATALOG, agyGeminiQuota, firstOfEngine, migrateModelSettings, modelListProblem, storedModelTiers, type AnyModelList } from '../shared/modelPriority.ts';
 import { TrunkWatch } from './trunkWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
-import { GithubTokens, ghRunner, githubFromVault, githubPersonOf, githubTokens, portalFromVault, setGithubTokens } from './githubTokens.ts';
+import { GithubTokens, ghRunner, githubFromVault, githubPersonOf, githubTokens, githubVaultOnly, portalFromVault, setGithubTokens } from './githubTokens.ts';
+import { setOwnGhEnv } from './ownGh.ts';
 import { NEUTRAL_GIT_IDENTITY } from './publicGit.ts';
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
 import { startThrottleLog } from './ghThrottleHub.ts';
 import { CiReadWatch, ciReadBanner, ciReadLine, repoSlug } from './ciReadHealth.ts';
-import { ghLoginBanner, ghLoginStatusLines } from '../shared/ghLogin.ts';
 import { GITHUB_REQUIRED_REPOS } from '../shared/githubRequirements.ts';
 import { collectNetwork, loadOutsideWatchState, outsideWatchConfig, saveOutsideWatchState, watchedPortalUrl, watcherOf } from './outsideWatch.ts';
 import { endMaybeGzip } from './compress.ts';
@@ -419,8 +419,13 @@ const versionMemoryNow = () => {
   // w11565: a cell's account has no GitHub login: it asks and pushes with its vault's token, on a branch of its own. The
   // first pass can come before the vault is open: the next one, ten minutes on, does it.
   if (cfg.cellMode && !githubTokens()) return;
-  const cell = cfg.cellMode ? { gh: ghRunner(undefined, 'the orchestrator memory'), access: (url: string) => portalGitAccess(url), branch: memoryBranchOf(cfg) } : {};
-  void versionMemory(memoryRoot, { identity: { ...NEUTRAL_GIT_IDENTITY }, ...cell })
+  // w11633: the main portal does too where its calls use the vault. While machines.githubVaultOnly is off, a push the vault's
+  // token could not make (the memory's repository may not be one it was given) is made again on the portal's own login.
+  const vaulted = portalFromVault(cfg) && !!githubTokens();
+  const identity = { ...NEUTRAL_GIT_IDENTITY };
+  const access = { ...(vaulted ? { gh: ghRunner(undefined, 'the orchestrator memory'), access: (url: string) => portalGitAccess(url) } : {}), ...(cfg.cellMode ? { branch: memoryBranchOf(cfg) } : {}) };
+  void versionMemory(memoryRoot, { identity, ...access })
+    .then((r) => (r.state === 'committed' && vaulted && !cfg.cellMode && githubTokens()!.ownLogin('the orchestrator memory push') ? versionMemory(memoryRoot, { identity }) : r))
     .then((r) => {
       const line = describeMemoryGit(r);
       // A push that keeps failing says so once, not every ten minutes.
@@ -602,6 +607,11 @@ sessions.keepTranscript = (id) => {
 const machines = new MachineManager(cfg, store, sessions);
 // GitHub App tokens go to the machines whose runs use vault GitHub tokens (machines.githubFromVault), granted by the app's entry.
 machines.ghAppTokensFor = (id) => (githubFromVault(cfg, id) ? githubApps.forMachine(id) : []);
+// Each daemon's own git and gh run on a vault token (w11633): at its hello, when the vault changes, and within a minute of a
+// setting or a token's health changing. Nothing is sent where nothing changed.
+machines.ownGithubFor = (id) => ({ ...github.daemonToken(id), vaultOnly: githubVaultOnly(cfg, id) });
+setInterval(() => machines.pushOwnGithub(), 60_000).unref();
+setOwnGhEnv((what) => github.ownGhEnv(what));
 githubApps.start();
 // The machines' host keys, pinned from their records (w568): a rebuilt or moved portal writes them again.
 if (!dryRun()) machines.pinHostKeys();
@@ -3423,7 +3433,7 @@ const vaultChanged = () => {
   // from what the vault holds), and what the checks below find shows when they are done.
   refreshTokenWarnings();
   // A grant may have changed which machines get an app: they get the new set either way.
-  void Promise.allSettled([github.tick(), githubApps.tick().then(() => machines.pushGhAppTokens())]).then(() => refreshTokenWarnings());
+  void Promise.allSettled([github.tick().then(() => machines.pushOwnGithub()), githubApps.tick().then(() => machines.pushGhAppTokens())]).then(() => refreshTokenWarnings());
   void gemini.tick();
   void agyAccounts.tick();
 };
@@ -5924,7 +5934,7 @@ setVaultContext({
     const key = `${person ?? '-'}@${machineId}@${new Date().toISOString().slice(0, 10)}`;
     if (noGithubToken.has(key)) return;
     noGithubToken.add(key);
-    hostNotice(`No GitHub token for ${person ?? 'a run with no person'}`, `${what} on ${machineId} found no usable vault GitHub token for ${person ?? 'its person'}, so it pushes and opens PRs as the machine's own gh login, not as ${person ?? 'them'} (w1031). Add or rotate vault-${person ?? '<person>'}-github (docs/vault.md section 13).`);
+    hostNotice(`No GitHub token for ${person ?? 'a run with no person'}`, `${what} on ${machineId} found no usable vault GitHub token for ${person ?? 'its person'}, so ${githubVaultOnly(cfg, machineId) ? 'its git push and gh calls to GitHub are refused' : "until machines.githubVaultOnly is on, the computer's own gh login answers where it has one"} (w1031, w11633). Add or rotate vault-${person ?? '<person>'}-github (docs/vault.md section 13).`);
   },
   onProblem: (line) => {
     if (vaultProblems.at(-1)?.line !== line) console.warn(`vault: ${line}`);
@@ -6321,12 +6331,10 @@ agents.usagePollChanged = () => {
   machines.pushUsageConfig();
 };
 agents.machineStatusLines = () => machines.list().map((m) => machineLoadLine(m, machines.statsOf(m.id), machines.isOnline(m.id), machines.protocolOf(m.id)));
-/** Each machine's own gh login as the warnings read it (w5932). */
-const ghLoginMachines = () => machines.list().map((m) => ({ id: m.id, online: machines.isOnline(m.id), ...(m.gh ? { gh: m.gh } : {}) }));
 agents.extraStatusLines = (user) => {
   const ffbox = providers.visibleTo(user) ? providers.statusLine() : undefined;
   const idle = liveIdleStatusLine(cfg.live?.enabled === true, cfg.live?.idleCloseMinutes ?? LIVE_IDLE_DEFAULT_MINUTES, machines.list(), liveIdle.keptOpen());
-  return [...(ffbox ? [ffbox] : []), ...(idle ? [idle] : []), max.statusLine(), ...outsideWatchLines(), ...pathHealth.statusLines(), ...unitWatchdog.statusLines(), ...backupStatusLines(), ...vaultLines(), ciReadLine(ciRead.health), ...ghLoginStatusLines(ghLoginMachines()), ...tokenReport().lines, ...(tokenStop.statusLine() ? [tokenStop.statusLine()!] : []), ...tokenSwitchLines(), ...agents.modelSwitches.statusLines(agents.modelMovesDue()), ...(retiredKeys ? [retiredKeys] : [])];
+  return [...(ffbox ? [ffbox] : []), ...(idle ? [idle] : []), max.statusLine(), ...outsideWatchLines(), ...pathHealth.statusLines(), ...unitWatchdog.statusLines(), ...backupStatusLines(), ...vaultLines(), ciReadLine(ciRead.health), ...tokenReport().lines, ...(tokenStop.statusLine() ? [tokenStop.statusLine()!] : []), ...tokenSwitchLines(), ...agents.modelSwitches.statusLines(agents.modelMovesDue()), ...(retiredKeys ? [retiredKeys] : [])];
 };
 /** The vault's summary for system_status, and its fallbacks in the last 24 hours (docs/vault.md). Never a value. */
 const vaultLines = () => {
@@ -6394,9 +6402,6 @@ function tokenReport(now = Date.now(), opts?: { warningsOnly?: boolean }): { lin
   // CI the portal cannot read (w889): for everyone, as a CI wait is anybody's.
   const ci = ciReadBanner(ciRead.health);
   if (ci) warnings.push({ id: 'ci-read', kind: 'ci-read', text: ci });
-  // A machine's own gh login that GitHub refuses with 401 (w5932): for the owners, whose login it is.
-  const ghl = ghLoginBanner(ghLoginMachines());
-  if (ghl) warnings.push({ id: 'gh-login', kind: 'gh-login', owners: true, text: ghl });
   // A GitHub token that lacks a required repository or permission (w904), or GitHub rate limiting its account (w1186): for its person and the owners.
   for (const b of github.banners()) warnings.push({ id: b.id, kind: b.kind, ...(b.person ? { person: b.person } : {}), owners: true, text: b.text });
   return { lines, warnings };

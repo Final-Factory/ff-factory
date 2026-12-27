@@ -20,6 +20,7 @@ import { ghAppPaths, readGhAppTokens } from './ghApp.ts';
 import { appTokenFor } from '../shared/githubAppRoute.ts';
 import { run as runAsync } from '../server/proc.ts';
 import { startProgram, type PipedChild } from '../server/pipedChild.ts';
+import { ownGhEnv } from '../server/ownGh.ts';
 
 export type BenchMode = 'shared' | 'exclusive';
 
@@ -625,12 +626,12 @@ export const trustedBenchScript = (appDir: string) => path.join(appDir, 'trusted
 export const TRUSTED_BENCH_MAX_AGE_MS = 10 * 60_000;
 
 /**
- * Fetches master's bench_queue.py with gh on a trusted PATH, in the daemon's folder: the machine's gh login (or the host's
- * GH_TOKEN), and when that cannot read it, a GitHub App installation token the portal gave this daemon (machine/ghApp.ts).
+ * Fetches master's bench_queue.py with gh on a trusted PATH, in the daemon's folder: this process's vault token
+ * (server/ownGh.ts, w11633), and when that cannot read it, a GitHub App installation token the portal gave this daemon (machine/ghApp.ts).
  */
 const GH_BENCH_ARGS = ['api', '-H', 'Accept: application/vnd.github.raw+json', `repos/${BENCH_REPO}/contents/${BENCH_SCRIPT_PATH}?ref=master`];
-const ghBenchEnv = (extra: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({ ...process.env, GH_PROMPT_DISABLED: '1', ...extra });
-/** The GitHub App token to try when the gh login cannot read the file, if the portal gave one. */
+const ghBenchEnv = (extra: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({ ...process.env, GH_PROMPT_DISABLED: '1', ...(extra.GH_TOKEN ? extra : ownGhEnv('gh api (the bench script)')) });
+/** The GitHub App token to try when the vault token cannot read the file, if the portal gave one. */
 function benchAppToken(appDir: string): string | undefined {
   const tokens = readGhAppTokens(ghAppPaths(appDir).file);
   return appTokenFor(tokens, BENCH_REPO.toLowerCase(), [...new Set(tokens.map((t) => t.app))], Date.now())?.token;

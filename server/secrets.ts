@@ -2,7 +2,7 @@ import { HOST_ROLES, PROVIDER_ROLES, dispatcherPoolOf, pinnedVaultEntry, type Cl
 import type { Requester, SessionInfo, SessionKind } from '../shared/types.ts';
 import { poolChoice, poolValue } from '../shared/poolChoices.ts';
 import { PoolHeldError, isSamePerson, vaultContext, type VaultContext, type VaultEntryMeta, type VaultRole } from './vault.ts';
-import { githubFromVault } from './githubTokens.ts';
+import { githubFromVault, githubVaultOnly } from './githubTokens.ts';
 import { tokenKey, usageEnv } from './usage.ts';
 import { poolLimits, reserveOf, reserveReason, type PoolLimits, type Reserve } from './tokenPool.ts';
 import { noSessionLimit, type PlanUsage } from '../shared/types.ts';
@@ -557,11 +557,11 @@ export function machineRunEnv(
     { claude: !agy, github: wantGithub, githubUsable: ctx.githubUsable, usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, reservedFor: ctx.reservedFor, now: ctx.now },
   );
   for (const p of s.problems) ctx.onProblem?.(p);
-  // GitHub (w868): the person's own token (or the request's reachable GitHub owner, w9511), else the machine's own gh login as before.
+  // GitHub (w868): the person's own token (or the request's reachable GitHub owner, w9511), else none: machines.githubVaultOnly refuses the computer's own login, or the log names each use of it (w11633).
   const github = s.github ? { github: `${s.github.name} …${s.github.last4}` } : {};
   if (s.github) ctx.onGithubUse?.(s.github, `given to a ${run.role} run on ${refId(machine)}${githubPerson ? ` for ${githubPerson}` : ''}`);
   else if (wantGithub) {
-    ctx.onProblem?.(`no usable vault GitHub token for a ${run.role} run on ${refId(machine)}${githubPerson ? ` for ${githubPerson}` : ''}; it uses the machine's own gh login`);
+    ctx.onProblem?.(`no usable vault GitHub token for a ${run.role} run on ${refId(machine)}${githubPerson ? ` for ${githubPerson}` : ''}; ${githubVaultOnly(cfg, refId(machine)) ? 'its GitHub calls are refused' : 'the machine\'s own gh login answers where it has one (log only, w11633)'}`);
     ctx.onGithubMissing?.(githubPerson, refId(machine), `a ${run.role} run`);
   }
   // GitHub Apps (w1519, docs/github-apps.md): the apps this run may use, by name. Its daemon keeps their installation tokens,
