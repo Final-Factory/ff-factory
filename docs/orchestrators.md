@@ -2030,6 +2030,26 @@ server/orchestrators.ts. The hold model (`CiHold.kind`: `prs`, `trunk-red` or `m
 the portal's settings, one record per hold, per repo) is what w9702 (the shared CI priority queue) builds on. Tests:
 server/w9701TrunkHold.test.ts and server/w9701TrunkWatch.test.ts.
 
+### What a red run wakes its worker for (w11691)
+
+A pull request's worker is woken by a red run only when it has something to do. `BlockerWatch.readReds` reads the failed
+jobs' logs once (`server/redRun.ts`) and puts their verdict lines in the wake ("Its log says: ..."): the `##[error]` lines,
+compiler errors and `test ... FAILED`, at most 8 (`shared/ciVerdict.ts`). `ff-pr merge` prints the same on red. A log that
+cannot be read delays no wake.
+
+Nobody is woken when ffu's gate says that every failure is not the pull request's (`notThisPrs`; a job whose failures are
+all main's own passes the gate, so if it is red, something else failed, and that wakes the worker) and an open request already
+fixes each of those tests (`openFixes`: the `test:<test>` key, or the test's name in its title, or in its brief under a title
+about a failure in the test's module). The wait then holds on that fix (`waitsFix`), and once the fix merges the CI queue merges today's trunk in and
+starts one run; only a green run merges. **A failure nobody is fixing is never run again by FF Factory:** it wakes the worker,
+since a flaky test is fixed at its cause (Ben). The worker is also woken when the fix closes unmerged, stalls or takes 24
+hours (`FIX_WAIT_MAX_MS`), when the same test fails again after its fix, and on a conflict. FinalFactory's and ff-factory's
+gates give no such verdict, so their red runs always wake the worker.
+
+The queue never merges the trunk into a branch whose worker is in a turn, or whose sandbox holds commits not pushed
+(`branchInUse`): the wait keeps its place without taking another's turn, and wakes the worker after an hour
+(`IN_USE_WAKE_MS`). A merge on green whose freshness check would merge the trunk in waits the same way. A light folder reports no git state, so there only the turn is known. Tests: server/w11691RedRun.test.ts.
+
 ### The CI priority queue (w9702)
 
 GitHub hands a repo's queued jobs to its self-hosted runners knowing nothing of request priority, and **not oldest first**

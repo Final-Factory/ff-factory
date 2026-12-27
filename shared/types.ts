@@ -3869,6 +3869,14 @@ export interface WorkBlocker {
    */
   heldUntil?: string;
   /**
+   * ci (w11691): its run at `head` is red only on `tests` that are not this pull request's, and the requests `fixes` are open
+   * for them: its worker sleeps, and FF Factory runs it again on today's trunk once each merged a pull request it had not yet
+   * merged (`merged`: those it had) when this was set (`at`). server/redRun.ts.
+   */
+  waitsFix?: { at: string; head: string; tests: string[]; fixes: { id: string; merged: number[] }[] };
+  /** ci (w11691): the tests whose fix this wait has waited for once: one that fails again wakes its worker. */
+  fixWaited?: string[];
+  /**
    * ci, the merge-on-green pilot (w2045, docs/orchestrators.md "Merge on green, a pilot"): FF Factory merges the pull request
    * itself when every check passed, at this head (--match-head-commit), and files `report` as the worker's report, with no model
    * turn. On red, or a merge that fails, the worker is resumed as without it. `session`: the worker that set it.
@@ -4057,6 +4065,8 @@ export interface CiQueueEntry {
   retryAt?: string;
   /** w10856: what GitHub said to the last failed try. */
   lastError?: string;
+  /** w11691: since when (ISO) its start waits for its worker's turn to end, or its unpushed commits to be pushed (branchInUse). */
+  inUseSince?: string;
   /** w10856: a failed try asked GitHub for this, so it may have happened although the answer was an error: looked for before any other try. */
   asked?: 'rerun' | 'merged';
   /** w11371: run_attempt of the cancelled run, so a re-run (higher attempt) is told apart from the cancelled attempt tearing down. */
