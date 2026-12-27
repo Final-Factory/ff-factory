@@ -309,12 +309,14 @@ export const shownRoles = (cfg: Pick<Config, 'claudeAccounts'>): HostRole[] => H
  * How many live processes run on the credential `key` (SessionInfo.account), not counting `except`'s own: what the pool's
  * one-at-a-time slot counts. The dispatcher never counts (w996): its reserve is the rule that keeps workers off its token,
  * so its own process must not also fill a pooled token's single slot. It is still named under the token in system_status.
+ * `now` (Vault.keyNow) counts a process started before its entry was rotated on that entry (w11675).
  */
-export function liveOnAccount(sessions: Iterable<{ id?: string; account?: string; status?: string; kind?: string; orchestratorRole?: string }>, key: string, except?: string): number {
+export function liveOnAccount(sessions: Iterable<{ id?: string; account?: string; status?: string; kind?: string; orchestratorRole?: string }>, key: string, except?: string, now: (account: string) => string = (a) => a): number {
   let n = 0;
   for (const s of sessions) {
-    if (s.id === except || s.account !== key || s.status === 'stopped' || s.status === 'error') continue;
+    if (s.id === except || !s.account || s.status === 'stopped' || s.status === 'error') continue;
     if (s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher') continue;
+    if (s.account !== key && now(s.account) !== key) continue;
     n++;
   }
   return n;
@@ -324,14 +326,15 @@ export function liveOnAccount(sessions: Iterable<{ id?: string; account?: string
  * w6381: liveOnAccount for every key at once, from one pass over `sessions`: the same count for each (key, except), without
  * a scan of every session per token. Built fresh for each pick (vault.pools, forRun), so a process started since counts.
  */
-export function liveCounter(sessions: Iterable<{ id?: string; account?: string; status?: string; kind?: string; orchestratorRole?: string }>): (key: string, except?: string) => number {
+export function liveCounter(sessions: Iterable<{ id?: string; account?: string; status?: string; kind?: string; orchestratorRole?: string }>, now: (account: string) => string = (a) => a): (key: string, except?: string) => number {
   const byKey = new Map<string, number>();
   const keyOf = new Map<string, string>();
   for (const s of sessions) {
     if (!s.account || s.status === 'stopped' || s.status === 'error') continue;
     if (s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher') continue;
-    byKey.set(s.account, (byKey.get(s.account) ?? 0) + 1);
-    if (s.id !== undefined) keyOf.set(s.id, s.account);
+    const key = now(s.account);
+    byKey.set(key, (byKey.get(key) ?? 0) + 1);
+    if (s.id !== undefined) keyOf.set(s.id, key);
   }
   return (key, except) => (byKey.get(key) ?? 0) - (except !== undefined && keyOf.get(except) === key ? 1 : 0);
 }

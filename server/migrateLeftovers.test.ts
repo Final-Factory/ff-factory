@@ -238,13 +238,13 @@ test('a chat whose portal may delete it by age is kept; one whose portal keeps e
   const all = { 'transcripts/same.jsonl': 'same', 'transcripts/grown.jsonl': 'text', 'transcripts/pics.jsonl': 'text', 'transcripts/cell1.jsonl': 'text', 'uploads/pics/c.png': 'only' };
   assert.deepEqual(await chats(), all);
   const mainOnly = { 'transcripts/same.jsonl': 'only', 'transcripts/grown.jsonl': 'only', 'transcripts/pics.jsonl': 'only', 'transcripts/cell1.jsonl': 'text', 'uploads/pics/c.png': 'only' };
-  for (const c of [{}, { dataGuard: { deleteChats: true } }]) {
-    put('config/config.json', c);
-    assert.deepEqual(await chats(), mainOnly);
-  }
+  put('config/config.json', {});
+  assert.deepEqual(await chats(), all, 'unset keeps every chat (w11647)');
+  put('config/config.json', { dataGuard: { deleteChats: true } });
+  assert.deepEqual(await chats(), mainOnly);
   assert.match(onlyHere((await compareLeftovers(root))!).find((f) => f.rel.endsWith('grown.jsonl'))!.why!, /may delete it by age/);
   put('config/config.json', KEEPS);
-  put('projects/final-factory/config/config.json', {});
+  put('projects/final-factory/config/config.json', { dataGuard: { deleteChats: true } });
   assert.deepEqual(await chats(), { ...all, 'transcripts/cell1.jsonl': 'only' });
 });
 
