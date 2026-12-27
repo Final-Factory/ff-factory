@@ -50,7 +50,7 @@ import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
 import { FfuPostMergeWatch } from './ffuPostMerge.ts';
-import { CELL_AGENTS_CALL, cellAgentLines, cellAgentRows } from './cellAgents.ts';
+import { CELL_AGENTS_CALL, cellAgentLines, cellAgentRows, cellCardReview } from './cellAgents.ts';
 import { TEST_HISTORY_CALL, cellTestHistoryAnswer, hubTestHistoryQuery, type TestHistoryQuery } from './testHistoryCell.ts';
 import { LOCAL_RUN_BODY_MAX, LOCAL_RUN_CALL, cellLocalRunAnswer, dropOldMoveBackup, moveLocalRuns, noteLocalRunStart, recordLocalRun, sendLocalRun, type LocalRunAsk, type LocalRunsDeps } from './testHistoryLocal.ts';
 import { TestHistory, FFU_REPO, repoNamed, queryTestHistory, recentPrGateTestFailures, recentTestPasses, trunkRunTestFailures, type QueryArgs } from './testHistory.ts';
@@ -163,6 +163,8 @@ import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { fileWrites } from './writeLane.ts';
 import { checkoutPinMode } from './checkoutPin.ts';
 import { HostWorkerTemps } from './hostWorkerTemps.ts';
+import { procPlaces } from './procPlaces.ts';
+import { realDeps as realUnityDeps } from '../machine/unity.ts';
 import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, staleOutputSettings, hostSceneArchives, type StalePlace } from './staleOutput.ts';
 import { TASK_NAME, checkElevation } from './elevation.ts';
 import { Drainer, clearPendingRestart, describeUncleanStop, isBusy, mayRecoverUnclean, parseRestartRequest, readAlive, survivesRestart, systemdSupervised, takePendingRestart, takeResumeFile, writeAlive, writePendingRestart, writeResumeFile, writeUpdateWanted, type RestartRequest } from './restart.ts';
@@ -1895,6 +1897,9 @@ const hostTemps = new HostWorkerTemps({
   roots: [os.tmpdir(), cleanupEnv.tmp],
   file: path.join(cfg.dataDir, 'removed-worker-temps.json'),
   notClosed: (ids, removed) => machines.notClosed(ids, removed),
+  saidDone: (id, removed) => machines.saidDone(id, removed),
+  procs: () => realUnityDeps(process.platform === 'win32' || process.platform === 'linux' ? process.platform : 'darwin').procs(),
+  places: () => procPlaces(),
   log: (line) => console.log(line),
 });
 bus.on('event', hostTemps.heard);
@@ -5026,6 +5031,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         agentAccounts: () => ({
           status: 200,
           body: {
+            cardReview: cellCardReview(cfg.cardReview),
             agents: cellAgentRows({
               sessions: () => store.nonStoppedSessions.values(),
               keyNow: () => vault.keyNow(),

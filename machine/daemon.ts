@@ -101,6 +101,7 @@ import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { type GitRun, isLightId, LightFolders, looseFiles, scanRepos, unsavedWork } from './lightFolders.ts';
 import { absent, lookBegins, unsavedFiles } from './closedTempUnsaved.ts';
 import { savedInBuildWhy } from '../server/savedInBuild.ts';
+import { WorkerFilesLook, folderUserOf } from './workerFilesLook.ts';
 import { DeleteLog, lastCommits } from './deleteLog.ts';
 import { DeleteJournal } from '../server/cleanupJournal.ts';
 import { splitFolderState } from '../shared/folderState.ts';
@@ -172,7 +173,7 @@ import { ComputerFiles } from './computerFiles.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
 import { cargoFloorGB } from '../shared/capacity.ts';
-import { CLOSED_LATELY, CleanupRunner, closedWorkWhy, reposUnder, sizeOf, touchedWhy, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLogOffLoop, staleAtOffLoop, passMarkerOffLoop, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, putBackInto, within as pathIn } from '../server/cleanup.ts';
+import { CLOSED_LATELY, CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLogOffLoop, staleAtOffLoop, passMarkerOffLoop, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, putBackInto, within as pathIn } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { type RescueRefusals, leftOutText } from './rescueRefusal.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
@@ -5078,10 +5079,10 @@ export class Daemon {
       let since = 0;
       if (!erase) {
         // The worker was stopped a moment ago: what it started gets some seconds to end.
-        let user = await this.programIn(temp);
+        let user = await this.filesLook.programIn(temp);
         for (let n = 0; user && n < 5; n++) {
           await new Promise((r) => setTimeout(r, this.removalUserMs));
-          user = await this.programIn(temp);
+          user = await this.filesLook.programIn(temp);
         }
         if (user) return kept(user);
         since = await lookBegins();
@@ -5111,7 +5112,7 @@ export class Daemon {
       let doomed = temp;
       if (!erase) {
         doomed = await renameAway(temp);
-        const used = await this.folderInUse(doomed, temp, since).then(async (w) => w ?? (await waitsNow()), (e: Error) => `it could not be looked at again (${e.message})`);
+        const used = await this.filesLook.inUse(doomed, temp, since).then(async (w) => w ?? (await waitsNow()), (e: Error) => `it could not be looked at again (${e.message})`);
         if (used) return kept(`${used} (${(await putBackInto(temp, doomed)) ?? `it could not be put back from ${doomed}`})`);
       }
       await (workersReach(doomed) ? removeTree(doomed) : fs.promises.rm(doomed, { recursive: true, force: true, maxRetries: 2 }));
@@ -5263,7 +5264,9 @@ export class Daemon {
     // A cache of a worker that may be back goes by its own rule; a file saved in it since the plan keeps it (w11706).
     if (it.inSession && it.rule !== 'finished-session-bulk') return savedInBuildWhy(it.movedTo ?? it.path, path.basename(it.path));
     const waits = async () => (await this.rootPeers.readForDelete()) ?? (it.rule === 'finished-session-bulk' ? this.finishedBusyNow(id) : (this.notClosedNow(id) ?? this.closedLately(id)));
-    return (await waits()) ?? (await this.workerFilesBusyNow(it, of)) ?? (await waits()); // the looks between took time
+    // Of a finished worker's bulk only caches, frames and published files are planned beside clones.
+    const files = () => this.filesLook.busyNow(it, of.rest, { unsaved: (repos) => it.rule !== 'finished-session-bulk' || (!!repos && !this.saidDone.has(of.id)) });
+    return (await waits()) ?? (await files()) ?? (await waits()); // the looks between took time
   }
 
   /** Why the bulk of finished worker `id`'s folder must stay (finished-session-bulk), or undefined. */
@@ -5274,61 +5277,8 @@ export class Daemon {
     return this.doneSince.closedMs(id) >= this.closedMinutes() * 60_000 ? undefined : `${CLOSED_LATELY} ${this.closedMinutes()} min`;
   }
 
-  /** Entries a last look walks at most: a whole Library copy has several 100,000, and the plan judged it by its own clock. */
-  private static readonly LOOK_ENTRIES = 5_000_000;
-
-  /** When the last look through each item's files began that found nothing to keep, by its path: the later asks only seek what changed since. */
-  private readonly lookedAt = new Map<string, { it: CleanupItem; since: number }>();
-
-  /** w11679: the process that uses the folder at `at` (`gone`: its path before its rename), or undefined. */
-  private async programIn(at: string, gone?: string): Promise<string | undefined> {
-    const named = gone && (await procNaming((await (this.freshProcs ?? this.procs)()).map((p) => p.cmd), gone));
-    const user = named || (await this.folderUser(at));
-    return user ? `a program works in it: ${user}` : undefined;
-  }
-
-  /** w11679: programIn, or that something in it was written since `since` (default: within the wait of a closed worker's folder). */
-  private async folderInUse(at: string, gone?: string, since?: number): Promise<string | undefined> {
-    const user = await this.programIn(at, gone);
-    if (user) return user;
-    const touched = await touchedWhy(at, since ?? Date.now() - this.closedMinutes() * 60_000, Daemon.LOOK_ENTRIES, since !== undefined);
-    return touched && (touched === 'changed' ? 'something in it was written lately' : `when it was last written cannot be told (${touched})`);
-  }
-
-  /**
-   * w11679: why something in worker folder `of` must stay for what uses it or what is in it, or undefined. The first ask looks at all
-   * of it, git included; the later ones, after its rename too, only at the processes and at what changed since that look began. Git is
-   * not asked under the new name: a clone's worktree or borrowed objects are found by their old path, so it would read as damaged.
-   */
-  private async workerFilesBusyNow(it: CleanupItem, of: { dir: string; id: string; rest: string }): Promise<string | undefined> {
-    const at = it.movedTo ?? it.path;
-    const gone = it.movedTo && it.path;
-    if (await absent(at)) return undefined;
-    if (it.rule === 'leftover') return this.programIn(at, gone);
-    const before = this.lookedAt.get(it.path);
-    if (before && (gone || before.it === it)) {
-      if (gone) this.lookedAt.delete(it.path);
-      return this.folderInUse(at, gone, before.since);
-    }
-    const since = await lookBegins();
-    const inUse = await this.folderInUse(at, gone);
-    if (inUse) return inUse;
-    const { repos, unread } = await reposUnder(at);
-    if (unread) return `not every folder in it could be searched for git repos (${unread})`;
-    for (const { repo } of repos) {
-      const work = await closedWorkWhy(repo, 60_000, 0, gone && path.join(gone, path.relative(at, repo)));
-      if (work) return `it holds a git repo with work that may be nowhere else (${work})`;
-    }
-    const saved = await savedInBuildWhy(at, path.basename(it.path));
-    if (saved) return saved;
-    // Of a finished worker's bulk only caches, frames and published files are planned beside clones.
-    if (it.rule !== 'finished-session-bulk' || (repos.length && !this.saidDone.has(of.id))) {
-      const files = await unsavedFiles(at, of.rest, gone);
-      if (files.why ?? files.unread) return files.why ?? files.unread;
-    }
-    this.lookedAt.set(it.path, { it, since });
-    return undefined;
-  }
+  /** w11679: the looks at a worker's files right before a delete; the portal host's own clean-up has the same (w11686). */
+  private readonly filesLook = new WorkerFilesLook({ procs: () => (this.freshProcs ?? this.procs)(), user: (dir) => this.folderUser(dir), closedMinutes: () => this.closedMinutes() });
 
   /** w11194: those of closedSessionDirs (so of workers this portal knows, w11545) that go with no check for unsaved work: the portal says so now, and nothing may bring the worker back. */
   private erasedSessionDirs(): string[] {
@@ -5438,7 +5388,7 @@ export class Daemon {
     if (process.platform !== 'win32' || !this.welcomed || !this.owners) return;
     const stray = gitBashStrayRoot(agentTempRoot(this.cfg.tempDir));
     if (!stray || !fs.existsSync(stray)) return;
-    const r = await sweepGitBashStray(stray, gitBashStrayTop(stray), (id) => this.closedLongEnough(id), dryRun, this.borrowers, (p, gone, since) => this.folderInUse(p, gone, since)).catch((e) => {
+    const r = await sweepGitBashStray(stray, gitBashStrayTop(stray), (id) => this.closedLongEnough(id), dryRun, this.borrowers, (p, gone, since) => this.filesLook.inUse(p, gone, since)).catch((e) => {
       log(`clean-up: the stray temp folder ${stray} could not be read: ${(e as Error).message}`);
       return undefined;
     });
@@ -5452,14 +5402,8 @@ export class Daemon {
   }
 
   /** The first process, listed now, that names a folder or runs in it (its working folder or program); throws when they cannot be read. */
-  private async folderUser(dir: string): Promise<string | undefined> {
-    const named = await procNaming((await (this.freshProcs ?? this.procs)()).map((pr) => pr.cmd), dir);
-    if (named) return named;
-    const places = await this.procPlaces();
-    if (!places) throw new Error('where the running processes run from could not be read');
-    const real = await fs.promises.realpath(dir);
-    const p = places.find((x) => [x.cwd, x.exe].some((at) => at && (pathIn(at, dir) || pathIn(at, real))));
-    return p && `process ${p.pid}, ${p.cwd && (pathIn(p.cwd, dir) || pathIn(p.cwd, real)) ? `working in ${p.cwd}` : `running ${p.exe}`}`;
+  private folderUser(dir: string): Promise<string | undefined> {
+    return folderUserOf(dir, () => (this.freshProcs ?? this.procs)(), () => this.procPlaces());
   }
 
   /** What was said of each closed worker's clone, and when each had its turn, kept across restarts (w11194). */
@@ -12839,6 +12783,13 @@ export class Daemon {
       }
       case 'send': {
         const id = msg.info.id;
+        const portal = this.portals.only;
+        const taken = this.portals.idTaken(portal, id, this.labels.session(id));
+        if (taken) {
+          log(`start of ${id} refused: ${taken}`);
+          this.out({ type: 'failed', sessionId: id, error: taken });
+          return;
+        }
         const mine = this.childSpec(msg.spec, id);
         if ('refuse' in mine) {
           log(`start of ${id} refused: ${mine.refuse}`);
@@ -12846,7 +12797,7 @@ export class Daemon {
           return;
         }
         msg.spec = mine;
-        const portal = this.portals.only;
+        portal.sentTo.add(id);
         portal.strangers.delete(id);
         portal.removed.delete(id);
         if (isLightId(msg.spec.sandbox)) this.lightSent.set(msg.spec.sandbox!, Date.now());
@@ -13261,6 +13212,7 @@ export class Daemon {
         const erase = !this.notErasable(msg.sessionId); // w11194: asked before it is let go too
         const known = this.ownPortalKnows(msg.sessionId); // w11545: asked before it is let go; what another portal's worker left stays
         const waits = this.removalWaits(msg.sessionId); // w11194: likewise
+        portal.sentTo.delete(msg.sessionId);
         portal.strangers.delete(msg.sessionId);
         if (!portal.partKnown.has(msg.sessionId)) portal.removed.add(msg.sessionId); // w11563: one the other portal has too stays that portal's
         e?.s.stop();

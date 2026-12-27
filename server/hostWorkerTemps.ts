@@ -1,17 +1,22 @@
 /**
  * w11652: the temp folders (ffa-<session>) of workers in the portal host's system temp folder, where a daemon on this host with no
  * `tempDir` puts them. Its clean-up pass and the removal of a session ask what a daemon asks (w11194, machine/daemon.ts
- * workerBusyNow): is the worker closed, and has it been for 30 minutes, right before each rename and again after it.
- * A removed session's folder is left to that pass, whose rules keep one with unpushed work or a recent write.
+ * workerBusyNow): is the worker closed, and has it been for 30 minutes, right before each rename and again after it; and since w11686
+ * whether a program uses the folder, whether it was written lately, and whether it holds work or files that are nowhere else, after the
+ * rename only programs and what changed since (machine/workerFilesLook.ts). A removed session's folder is left to that pass.
+ * Nothing archives what is kept here: it stays until a person looks (docs/self-recovery.md).
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ServerEvent } from '../shared/types.ts';
+import type { ServerEvent, SessionInfo } from '../shared/types.ts';
 import { ClosedSince } from '../machine/closedSince.ts';
 import { workerFolderOf } from '../machine/closedKeptLog.ts';
+import { WorkerFilesLook, folderUserOf, type Procs } from '../machine/workerFilesLook.ts';
 import { CLOSED_LATELY, sessionTempDir, type CleanupItem } from './cleanup.ts';
 import { readJsonDurable, writeJsonDurable } from './durable.ts';
 import { INSTALL_LEFTOVER_DEFAULTS } from './installLeftovers.ts';
+import type { ProcPlace } from './procPlaces.ts';
+import { savedInBuildWhy } from './savedInBuild.ts';
 
 const CLOSED_MINUTES = INSTALL_LEFTOVER_DEFAULTS.closedSessionMinutes;
 
@@ -19,6 +24,8 @@ const CLOSED_MINUTES = INSTALL_LEFTOVER_DEFAULTS.closedSessionMinutes;
 export interface RemovedTemp {
   createdAt?: string;
   wakeAt?: string;
+  /** Its DONE, when it was told that its folder goes on it. */
+  saidDone?: SessionInfo['saidDone'];
 }
 
 export interface HostWorkerTempsDeps {
@@ -28,6 +35,11 @@ export interface HostWorkerTempsDeps {
   file: string;
   /** Which of these workers do not count as closed, each with why (server/machines.ts notClosed). */
   notClosed(ids: string[], removed: ReadonlyMap<string, RemovedTemp>): Map<string, string>;
+  /** Whether this worker said DONE itself: its folder goes with no check for unsaved work (server/machines.ts saidDone). */
+  saidDone(id: string, removed?: RemovedTemp): boolean;
+  /** The processes and where each runs from, listed now: when they cannot be, no folder goes. */
+  procs: Procs;
+  places(): Promise<ProcPlace[] | undefined>;
   log(line: string): void;
   now?: () => number;
 }
@@ -38,6 +50,7 @@ export class HostWorkerTemps {
   private readonly now: () => number;
   private readonly closedSince: ClosedSince;
   private readonly gone: Map<string, RemovedTemp>;
+  private readonly files: WorkerFilesLook;
   /** The workers with a folder here, as the last look read them. */
   private ids: string[] = [];
 
@@ -46,6 +59,7 @@ export class HostWorkerTemps {
     this.roots = [...new Set(d.roots)];
     this.now = d.now ?? Date.now;
     this.closedSince = new ClosedSince(this.now);
+    this.files = new WorkerFilesLook({ procs: d.procs, user: (dir) => folderUserOf(dir, d.procs, d.places), closedMinutes: () => CLOSED_MINUTES });
     this.gone = new Map(Object.entries(this.read()));
   }
 
@@ -84,9 +98,14 @@ export class HostWorkerTemps {
 
   /** Why the worker whose temp folder `it` is or lies in keeps it now, or undefined (runCleanup's busyNow). */
   busyNow = async (it: CleanupItem): Promise<string | undefined> => {
-    const id = workerFolderOf(it.path, this.roots)?.id.toLowerCase();
-    if (!id || it.inSession) return undefined;
-    return this.d.notClosed([id], this.gone).get(id) ?? this.closedLately(id);
+    const of = workerFolderOf(it.path, this.roots);
+    if (!of) return undefined;
+    // A cache goes by its own rule; a file saved in it since the plan keeps it (w11706), as in the daemon's workerBusyNow.
+    if (it.inSession) return savedInBuildWhy(it.movedTo ?? it.path, path.basename(it.path));
+    const id = of.id.toLowerCase();
+    const waits = () => this.d.notClosed([id], this.gone).get(id) ?? this.closedLately(id);
+    // The looks take time: its worker may be back since.
+    return waits() ?? (await this.files.busyNow(it, of.rest, { saidDone: this.d.saidDone(id, this.gone.get(id)) })) ?? waits();
   };
 
   /** A session that runs starts its wait again, also when it ends before the next look; a removed one with a folder here is kept in mind. */
@@ -95,7 +114,7 @@ export class HostWorkerTemps {
     if (e.type !== 'session_removed') return;
     const id = e.id.toLowerCase();
     if (!this.ids.includes(id) && !this.here(id)) return;
-    this.gone.set(id, { ...(e.createdAt ? { createdAt: e.createdAt } : {}), ...(e.wakeAt ? { wakeAt: e.wakeAt } : {}) });
+    this.gone.set(id, { ...(e.createdAt ? { createdAt: e.createdAt } : {}), ...(e.wakeAt ? { wakeAt: e.wakeAt } : {}), ...(e.saidDone ? { saidDone: e.saidDone } : {}) });
     this.save();
   };
 

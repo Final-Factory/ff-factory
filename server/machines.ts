@@ -244,9 +244,10 @@ export const DEV_DRIVE_GROW_REFUSAL = /the Dev Drive is being grown to \d+ GB/;
 /**
  * w10691: the daemon's other refusals that pass by themselves (machine/daemon.ts localStartRefusal, machine/hostWatch.ts
  * lingeringRefusal): the worker's old agent host is still stopping, a child's parent grows the drive, its sandbox is still
- * being set up. The message waits in the queue; before, it left the worker in error and a check-in was gone.
+ * being set up, or another portal of that computer has not said yet whether the worker is its own (machine/portalFacts.ts idTaken,
+ * w11567). The message waits in the queue; before, it left the worker in error and a check-in was gone.
  */
-export const PASSING_REFUSAL = /is still being stopped; (?:send again|the sandbox is free once)|parent hold\); send again|^sandbox \S+ is (?:creating|cleanup)\b/;
+export const PASSING_REFUSAL = /is still being stopped; (?:send again|the sandbox is free once)|parent hold\); send again|is not known yet; send again$|^sandbox \S+ is (?:creating|cleanup)\b/;
 
 /**
  * w11587: the daemon's refusals of a folder that a later try there does not cure (machine/daemon.ts sharedStartRefusal,
@@ -4161,6 +4162,15 @@ export class MachineManager {
       return !!i && (i.kind === 'standing' || waiting.has(id) || this.sessions.hasQueued(id) || !!i.heldSince || (!!i.turnOpenSince && !i.stoppedOnPurpose && !['starting', 'running', 'idle'].includes(i.status)));
     };
     return ids.filter(back).sort();
+  }
+
+  /**
+   * w11686: whether worker `id` said DONE itself, so that its temp folder goes with no check for unsaved work (server/saidDone.ts mayErase),
+   * for the portal host's own clean-up. `removed`: what the portal kept of it when it was removed.
+   */
+  saidDone(id: string, removed?: Pick<SessionInfo, 'saidDone'>): boolean {
+    const s = this.store.sessions.get(id) ?? (removed?.saidDone && { id, kind: 'worker' as const, eraseTold: true as const, saidDone: removed.saidDone });
+    return mayErase(s, this.store.work);
   }
 
   /**
