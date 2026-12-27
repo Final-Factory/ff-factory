@@ -58,6 +58,7 @@ import {
   stillOpenIn,
   sameWorkKeys,
   supersededBy,
+  type LinkedPr,
   type OpenedPr,
   type PrRecord,
 } from './ledgerRules.ts';
@@ -68,6 +69,12 @@ import { holdsItsPlace } from '../shared/agentState.ts';
 import { appVersion } from './version.ts';
 import { baseCloneNone } from './baseClone.ts';
 import { repoSlug } from './ciReadHealth.ts';
+import { HUB_PROJECT } from './auth.ts';
+import { isPortalOnlyHub } from './config.ts';
+import { inNumbers, numberOfId } from './requestNumbers.ts';
+import { isPortalRepo } from '../shared/portalWork.ts';
+
+const prKey = (p: { repo: string; number: number }) => `${p.repo.toLowerCase()}#${p.number}`;
 
 const CHECK_EVERY_MS = 5 * 60_000;
 /** How long a full pass waits for a running pass to end before giving up this turn. */
@@ -575,11 +582,50 @@ export class LedgerSweep {
     }
   }
 
+  /**
+   * w11742: the PRs among `links` that name `w`'s number but are another ledger's. The main portal and Final Factory's own
+   * portal both used some numbers (w11590), and both read the game's and this app's repos: #2912 of this app said
+   * `Request: w11540` for the main portal's w11540, and Final Factory's portal closed its own w11540, never started, on it.
+   * This app's own work is the main portal's and never a project's, so its repo tells the two apart. A PR this request's own
+   * worker opened is this request's, wherever it is. 'unknown': a project's portal that has not heard its numbers from the
+   * main portal yet (they come soon after it starts) and has such a PR, so the PR step waits for a later pass.
+   */
+  private async otherLedgers(w: WorkItem, links: readonly (WorkPr | LinkedPr)[], opened: readonly OpenedPr[]): Promise<Set<string> | 'unknown'> {
+    const { cfg, store } = this.d;
+    const cell = !!cfg.cellMode;
+    const none = new Set<string>();
+    // One portal with one ledger: no number is used twice.
+    if (!cell && !isPortalOnlyHub(cfg)) return none;
+    const named = links.filter((p) => (p.via === 'line' || p.via === 'title') && isPortalRepo(p.repo) === cell);
+    if (!named.length) return none;
+    const rule = store.numberRule;
+    const own = rule && 'own' in rule ? rule.own : undefined;
+    if (cell && !own) return 'unknown';
+    const n = numberOfId(w.id);
+    // Final Factory's portal and the main one know which numbers both used; any other project counted from w1 before it had its own.
+    const shared = store.usedTwice?.(w.id) || (own && cfg.cellMode?.project !== HUB_PROJECT && (n === undefined || !inNumbers(own, n)));
+    if (!shared) return none;
+    // A worker the request was moved off opened its PRs for it too.
+    const mine = new Set([...opened, ...(await this.openedBy(w, this.movedOffWorkers(w)))].map(prKey));
+    return new Set(named.map(prKey).filter((k) => !mine.has(k)));
+  }
+
   /** Link PRs, note what changed, close or leave open. True when the request was closed (it needs nothing more). */
   private async prStep(w: WorkItem, workers: readonly SessionInfo[], all: readonly PrRecord[], acts: Action[], reporters: readonly SessionInfo[] = workers): Promise<boolean> {
-    const found = prsOf(w, all, { opened: await this.openedBy(w, workers) });
+    const opened = await this.openedBy(w, workers);
+    const linked = prsOf(w, all, { opened });
+    // w11742: another ledger's request can have the same number, and a PR that names the number may be that one's.
+    const strangers = await this.otherLedgers(w, [...(w.prs ?? []), ...linked], opened);
+    if (strangers === 'unknown') return false;
+    const ours = <P extends WorkPr | LinkedPr>(list: readonly P[]) => list.filter((p) => !strangers.has(prKey(p)));
+    const found = ours(linked);
     // A linked PR the list no longer reaches was read by number already this pass (refreshStates).
-    let prs = mergePrs(w.prs ?? [], found);
+    let prs = mergePrs(ours(w.prs ?? []), found);
+    const dropped = (w.prs ?? []).filter((p) => strangers.has(prKey(p)));
+    if (dropped.length) {
+      const names = dropped.map((p) => `${p.repo}#${p.number}`).join(', ');
+      this.d.orchestrators.ledgerEdit(w.id, `no longer linked: ${names}, which names another ledger's ${w.id} (both ledgers used this number, w11742)`, (x) => void (x.prs = prs.length ? prs : undefined), true);
+    }
     if (!prs.length) return false;
     const fresh = prs.filter((p) => !(w.prs ?? []).some((q) => q.repo === p.repo && q.number === p.number));
     const keep = (next: WorkPr[]) => {
