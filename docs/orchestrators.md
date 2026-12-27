@@ -186,6 +186,10 @@ next message on, with no restart; `orchestrator.routineAfterMinutes` (0-1440) ch
 
 ### Which model a worker starts on (w2010)
 
+A session keeps the name it was asked for (`opus`) in `SessionInfo.model`, never the full id its process reports, so
+each start and resume runs the latest version Claude Code knows (w11694, `keptModel` in `server/workerModel.ts`). The
+version that answers is `activeModel`. An id a person named (`claude-opus-5-5`) is kept as asked.
+
 lothsahn, 2026-10-24: "workers should be opus medium thinking", then "if the dispatcher is confident the task is
 small, it can start a sonnet worker directly". A worker starts on its person's own default model when they set one
 (Settings, read live at the start, w8628/w8744), else on Auto: config `defaultModel` is `"auto"`, which starts it on Opus

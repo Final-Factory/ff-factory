@@ -31,6 +31,7 @@ import { ffuSlotBuildHook } from './ffuSlotBuildHook.ts';
 import { closedTempHook, tmpWriteHook } from './tmpWriteFence.ts';
 import { agyQuery, isAgyEnv } from './agyQuery.ts';
 import { AGY_CAP_MOVE_WHY } from './agyCap.ts';
+import { keptModel } from './workerModel.ts';
 
 /** A session is mid-turn: working, starting or waiting for a permission answer. Only these count toward the agent limits (w384). */
 export const MID_TURN: ReadonlySet<SessionInfo['status']> = new Set(['running', 'starting', 'waiting_permission']);
@@ -1320,7 +1321,8 @@ export class AgentSession implements SessionHandle {
             c.init = true;
             console.log(`launch timing: ${this.info.kind} ${this.info.id}: Claude Code started ${secs(Date.now() - c.spawnedAt)} after its spawn (w5931)`);
           }
-          this.update({ sdkSessionId: m.session_id, model: m.model, status: this.info.status === 'starting' ? 'running' : this.info.status });
+          // w11694: not the id it reports, which every later start would pass again (keptModel).
+          this.update({ sdkSessionId: m.session_id, model: keptModel(this.liveModel, m.model), status: this.info.status === 'starting' ? 'running' : this.info.status });
         } else if (m.subtype === 'session_state_changed') {
           this.stateEvents = true;
           if (m.state === 'running') this.update({ status: 'running' });
