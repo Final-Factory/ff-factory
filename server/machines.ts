@@ -207,6 +207,17 @@ export const RESUME_DELAY_MS = { value: 3000 };
 export const AGENT_CAP_REFUSAL = /agents running in this machine's sandboxes \(max_sandbox_agents \d+\)|agents mid-turn in sandbox \S+ \(max_agents_per_sandbox\)|agents mid-turn on this machine, in its sandboxes and standing agents together \(its agent cap \d+\)|\(the machine's admission\)/;
 
 /**
+ * w11668: the admission's refusals for a hold on the whole computer, not for a count of agents (machine/childAdmission.ts
+ * refusal: an exclusive bench ticket, a pause, a Dev Drive grow, a hold for agents, its guard, memory pressure), said with
+ * the computer's name: "biscuit is held by an exclusive bench ticket (w11514 quiet check, 0055a004)". Each ends by itself.
+ * Undefined for any other refusal.
+ */
+export function machineHoldRefusal(id: string, error: string): string | undefined {
+  const m = /^this machine((?:'s memory pressure is| is (?:paused:|growing its Dev Drive|held for agents:|held by an exclusive bench ticket)| starts no agent now:).*?)(?:; send again when [^;]*)? \(the machine's admission\)$/s.exec(error.trim());
+  return m ? `${id}${m[1]}` : undefined;
+}
+
+/**
  * w7656: the daemon's refusal of a start while its host guard grows the Dev Drive (machine/hostGuard.ts blockReason): a wait
  * of a minute or two for the drive, queued again by the portal like an agent cap, so a check-in or a gate resume that fires
  * during the grow resumes its worker once the drive is back instead of ending it in error.
@@ -4616,6 +4627,14 @@ export class MachineManager {
         if (sent && s.info.machineSandbox && PEER_FOLDER_REFUSAL.test(msg.error)) {
           const moves = this.leaveRefused(m, s.info, msg.error);
           this.sessions.requeueRefused(msg.sessionId, messageOf(sent), `${id}/${s.info.machineSandbox} is not free for it (${msg.error})${moves ? '; it is placed in another folder' : '; it waits for that one, as its branch may not be whole on GitHub'}`, Date.now(), 'machine');
+          return;
+        }
+        // w11668: refused for a hold on the whole computer that ends by itself (an exclusive bench ticket, a pause, a grow): the
+        // message waits for that, Blocked on it by name, and is tried again every CAP_REFUSED_HOLD_MS.
+        const holdOn = sent && machineHoldRefusal(id, msg.error);
+        if (holdOn) {
+          this.capRefused?.(id, msg.error);
+          this.sessions.requeueRefused(msg.sessionId, messageOf(sent), holdOn, Date.now(), 'machine');
           return;
         }
         // w3597: refused at an agent cap (a slot the portal counted free was not): the message waits for a slot in the

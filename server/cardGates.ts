@@ -39,6 +39,15 @@ export const PERSON_GATES: readonly Gate[] = [
  */
 const NO_LOSS = /\b(nothing (is|gets|was|will be|would be) (deleted|overwritten|removed|lost|replaced)|(deletes|overwrites|removes|replaces) nothing|without (deleting|overwriting|removing|replacing|losing) anything|no (data|files?) (is|are|gets|get|will be) (deleted|overwritten|removed|lost))\b/gi;
 
+/**
+ * w11668: FF Factory's own features named by what they did ("the ledger cleanup resumed worker X", "closed by the ledger
+ * cleanup"), and its own fixed words on a card of an errored turn (Orchestrators.escalateError). They ask nothing of the
+ * person. Only these closed forms: "clean up the ledger", "run the ledger cleanup" and whatever else the sentence says
+ * still count.
+ */
+const OWN_FEATURE =
+  /\[ledger clean-?up\]|\bby the ledger clean-?up\b|\bthe ledger clean-?up (?=(?:resumed|could|cannot|did|asked|closed|stalled|escalated|raised|sent|opened|marked|flagged|took|read)\b)|\bis held by an exclusive bench ticket\b|\bit refused the start: this machine is held\b|\bIts machine refused to start it at an agent cap\b|\bagents mid-turn on (?=\S+ by its daemon's count\b)|\blast turn on w\d+ ended in an error\b|\bfix what fails \(a tool, a machine, a setting\)/gi;
+
 /** The same for work and time a step takes, which the question tool asks workers to state: no money. */
 const NO_COST = /\b(costs?(?: is| are|:)? (nothing|no money|only time|unknown|not (yet )?(measured|known)|(about |around |roughly |under |at most |up to |less than )?(an?|one|two|three|\d+([.-]\d+)?) (more |extra |few )?(seconds?|minutes?|min|hours?|days?|turns?|builds?|runs?))|(at )?no (extra )?cost)\b/gi;
 
@@ -311,7 +320,7 @@ export function gateProblem(c: GatedCard): string | undefined {
   if (c.approval) return 'an intake approval is given only by a reviewer';
   if (c.flag === 'design') return 'a design question is answered only by a person';
   if (c.shows) return 'it shows a picture or a clip to judge, which only a person does';
-  const text = plain(c.texts.filter(Boolean).join('\n'));
+  const text = plain(c.texts.filter(Boolean).join('\n')).replace(OWN_FEATURE, ' ; ');
   if (unreadable(text)) return 'it has text this check cannot read (another language or script), so a person decides';
   // Once as written, once with words cut by a hyphen put together.
   for (const t of [text, text.replace(/(?<=\p{L})-(?=\p{L})/gu, '')]) {
@@ -321,7 +330,7 @@ export function gateProblem(c: GatedCard): string | undefined {
     }
   }
   const data = PERSON_GATES[0]!;
-  const m = data.words.exec(plain(c.title ?? '').replace(NO_LOSS, ' '));
+  const m = data.words.exec(plain(c.title ?? '').replace(OWN_FEATURE, ' ; ').replace(NO_LOSS, ' '));
   if (m) return `its request is about ${data.what} ("${m[0].trim()}"), which only a person decides`;
   return undefined;
 }
