@@ -221,11 +221,14 @@ test('w11722: w11354\'s note no longer keeps its pinned leg from starting; a rea
   assert.doesNotMatch(JSON.stringify(step('w2')), /excluded/);
   assert.match(step('w3').conflict?.why ?? '', /pc.*never on pc/);
   (o as unknown as { now: () => Date }).now = () => new Date(Date.parse(T0) + 60_000);
+  const starts: string[] = [];
+  agents.startTimedLeg = (w) => (starts.push(w.id), true);
   const told: string[] = [];
   const portal: unknown[] = [];
   o.toPeople = (_p, text, _e, inPortal) => void (told.push(text), portal.push(inPortal));
   o.timedLegBound();
   o.timedLegBound();
+  assert.deepEqual([...new Set(starts)], ['w2'], "w11354's leg starts; the one its words keep off pc does not");
   const mine = told.filter((x) => /w3/.test(x));
   assert.equal(mine.length, 1, told.join('\n'));
   assert.match(mine[0]!, /pinned to pc.*never on pc.*may run on pc/s);
