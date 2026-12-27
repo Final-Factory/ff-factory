@@ -52,12 +52,13 @@ function inputQueue() {
   };
 }
 
-function run(opts: Partial<Options> = {}) {
+function run(opts: Partial<Options> = {}, platform?: NodeJS.Platform) {
   const dir = tmpDir('agyq-');
   const logFile = path.join(dir, 'acp.log');
   const input = inputQueue();
   const q = agyQuery({
     tmpDir: dir,
+    ...(platform ? { platform } : {}),
     spawn: (_cmd, args, o) => spawn(process.execPath, [FAKE, ...args], { cwd: o.cwd, env: { ...o.env, FAKE_ACP_LOG: logFile }, stdio: 'pipe' }),
   })({ prompt: input, options: { cwd: dir, env: { FF_AGY_BUNDLE: BUNDLE, CLAUDE_CODE_OAUTH_TOKEN: 'sk-should-not-pass', PATH: process.env.PATH ?? '' }, ...opts } as Options });
   const seen: SDKMessage[] = [];
@@ -178,6 +179,19 @@ test('w8946: agy MCP titles map to Claude Code names; permission rules match as 
   assert.equal(permissionRule('Edit', { permissionMode: 'acceptEdits' }), 'allow');
   assert.equal(permissionRule('mcp__ffsb__x', { permissionMode: 'bypassPermissions', disallowedTools: ['mcp__ffsb'] }), 'deny');
   assert.equal(permissionRule('Bash', undefined), undefined);
+});
+
+test('w11676: the guards are told that a shell call on Windows runs in PowerShell, and only there', async (t) => {
+  for (const [platform, shell] of [['win32', 'PowerShell'], ['darwin', undefined]] as const) {
+    const seen: unknown[] = [];
+    const deny = { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: 'fenced' } };
+    const r = run({ hooks: { PreToolUse: [{ hooks: [async (i) => (seen.push([(i as { tool_name?: string }).tool_name, (i as { shell?: string }).shell]), deny)] }] } }, platform);
+    t.after(() => r.q.close());
+    await r.until((m) => m.type === 'system');
+    r.input.push('tool');
+    await r.until(isResult);
+    assert.deepEqual(seen[0], ['Bash', shell]);
+  }
 });
 
 test('a PreToolUse guard that denies stops the tool before canUseTool is asked', async () => {
