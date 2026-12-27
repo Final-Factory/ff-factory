@@ -300,3 +300,161 @@ export function readStepTimeout(json: unknown): StepTimeoutEvidence | null {
     return null;
   }
 }
+
+/** What one job log says of failures the graphics card caused, not the code (w11629). */
+export interface JobEnvironment {
+  /** The marker's kind and first words, without the process list it ends with; null: no marker. */
+  reason: string | null;
+  /** Failed tests of the test programs that carry the marker, as test history names them. */
+  explained: string[];
+  /** Failed tests of test programs without it. */
+  unexplained: string[];
+  /** The marker accounts for everything the job names as failed. */
+  only: boolean;
+}
+
+/** The same for a red main run's jobs together, kept as JSON in ci_runs.environment. */
+export interface EnvironmentEvidence {
+  reason: string;
+  /** Tests that failed only in test programs with the marker, in any job. */
+  tests: string[];
+  /** Every failed job failed for the marker's reason, or for another fault of its machine. */
+  only: boolean;
+  /** Jobs whose log could not be read: the cause then stays what it would be without this evidence. */
+  unreadable: number[];
+}
+
+/** ffu's gpu_mem.py prints it behind the failed test program's own output. "programs-did-not-start" is another matter and not read. */
+const ENVIRONMENT_RE = /^(?:##\[error\])?FFU_ENVIRONMENT_FAILURE ((?:gpu-out-of-memory|gpu-hung-on-a-full-card): .*)/;
+const UNIT_HEADER_RE = /^\s+Running (\S+) (test|lib|bin) (\S+) \(/;
+const UNIT_TIMEOUT_RE = /^(?:##\[error\])?run_tests_parallel: (\S+) (test|lib|bin) (\S+): (\S+) timed out after /;
+const RUNNER_LINE_RE = /^(?:##\[error\])?run_tests_parallel: /;
+const FAILED_LIST_RE = /^(?:##\[error\])?run_tests_parallel: FAILED: (.*)/;
+const STEP_FAILED_RE = /^##\[error\]Process completed with exit code \d+/;
+
+/**
+ * Which failures of one ffu job the graphics card explains (w11629). run_tests_parallel.py prints each test program's section
+ * whole: its "Running" line, its tests, then the marker when the card failed it. So the marker speaks for that program's failed
+ * tests and no others, and the closing FAILED list says whether anything else failed.
+ */
+export function jobEnvironmentIn(log: string): JobEnvironment {
+  interface Section {
+    /** `<crate>/<target>` */
+    unit: string;
+    merged: boolean;
+    marked: boolean;
+    failed: string[];
+  }
+  const sections: Section[] = [];
+  const timedOut: { unit: string; merged: boolean; test: string }[] = [];
+  const loose: string[] = [];
+  const listed: string[] = [];
+  let reason: string | null = null;
+  let failedSteps = 0;
+  let cur: Section | null = null;
+  const unitOf = (crate: string, shown: string) => ({ unit: `${crate}/${shown.replace(/^it::/, '')}`, merged: shown.startsWith('it::') });
+  for (const raw of log.split(/\r?\n/)) {
+    const line = raw.replace(LOG_NOISE_RE, '');
+    const head = UNIT_HEADER_RE.exec(line);
+    if (head) {
+      cur = { ...unitOf(head[1]!, head[3]!), marked: false, failed: [] };
+      sections.push(cur);
+      continue;
+    }
+    const test = RUST_FAILED_TEST_RE.exec(line)?.[1];
+    if (test) {
+      if (cur) cur.failed.push(test);
+      else loose.push(test);
+      continue;
+    }
+    const marker = cur ? ENVIRONMENT_RE.exec(line)?.[1] : undefined;
+    if (marker) {
+      cur!.marked = true;
+      reason ??= marker.replace(/ \(.*/, '').slice(0, 200);
+      continue;
+    }
+    if (STEP_FAILED_RE.test(line)) failedSteps++;
+    if (!RUNNER_LINE_RE.test(line)) continue;
+    // A line of the runner's own ends the section: what a test run again alone prints after it belongs to no program above.
+    cur = null;
+    const late = UNIT_TIMEOUT_RE.exec(line);
+    if (late) timedOut.push({ ...unitOf(late[1]!, late[3]!), test: late[4]! });
+    const list = FAILED_LIST_RE.exec(line)?.[1];
+    if (list) listed.push(...failedItems(list));
+  }
+  const nameOf = (s: { unit: string; merged: boolean }, test: string) => {
+    const target = `${s.unit.split('/')[1]}::`;
+    return `${s.unit}::${s.merged && test.startsWith(target) ? test.slice(target.length) : test}`;
+  };
+  const markedUnits = new Set(sections.filter((s) => s.marked).map((s) => s.unit));
+  const explained = new Set<string>();
+  const unexplained = new Set<string>();
+  for (const s of sections) {
+    for (const t of s.failed) (s.marked ? explained : unexplained).add(nameOf(s, t));
+    if (s.marked) explained.add(`${s.unit}::(binary)`);
+  }
+  for (const t of timedOut) (markedUnits.has(t.unit) ? explained : unexplained).add(nameOf(t, t.test));
+  const known = [...explained, ...unexplained];
+  for (const t of loose) if (!known.some((n) => n.endsWith(`/${t}`) || n.endsWith(`::${t}`))) unexplained.add(t);
+  let other = false;
+  for (const item of listed) {
+    const unit = /^(\S+)\/(?:test|lib|bin)\/(\S+)$/.exec(item);
+    if (unit) {
+      const name = `${unit[1]}/${unit[2]}`;
+      if (markedUnits.has(name)) continue;
+      other = true;
+      if (![...unexplained].some((n) => n.startsWith(`${name}::`))) unexplained.add(`${name}::(binary)`);
+    } else if (!item.startsWith('suite timed out')) other = true; // the time limit names no failing test: a program hung on a full card uses it up
+  }
+  return {
+    reason,
+    explained: [...explained],
+    unexplained: [...unexplained],
+    only: reason !== null && listed.length > 0 && !other && unexplained.size === 0 && failedSteps <= 1,
+  };
+}
+
+/** `a/test/b (exit 1: timed out: x (limit 9s); peak 55 MB); doctests` -> `a/test/b`, `doctests`. */
+function failedItems(list: string): string[] {
+  let s = list;
+  for (let was = ''; was !== s; ) {
+    was = s;
+    s = s.replace(/\s*\([^()]*\)/g, '');
+  }
+  return s.split(';').map((x) => x.trim()).filter(Boolean);
+}
+
+/**
+ * The evidence of a red run (w11629), or null when no log carries the marker and all were read. `excused`: the job failed for
+ * another fault of its machine. `green`: the job passed, so only its failed tests count (they passed when run again alone).
+ */
+export function joinEnvironment(jobs: readonly { env: JobEnvironment; excused?: boolean; green?: boolean }[], unreadable: readonly number[]): EnvironmentEvidence | null {
+  const red = jobs.filter((j) => !j.green);
+  const reason = red.map((j) => j.env.reason).find(Boolean) ?? '';
+  if (!reason && !unreadable.length) return null;
+  const elsewhere = jobs.flatMap((j) => j.env.unexplained);
+  const isElsewhere = (t: string) => elsewhere.some((u) => u === t || t.endsWith(`/${u}`) || t.endsWith(`::${u}`));
+  const explained = [...new Set(red.flatMap((j) => j.env.explained))];
+  return {
+    reason,
+    tests: explained.filter((t) => !isElsewhere(t)),
+    only: !!reason && !explained.some(isElsewhere) && red.every((j) => j.env.only || !!j.excused),
+    unreadable: [...unreadable],
+  };
+}
+
+/** ci_runs.environment back from JSON, or null when not read or nothing was noted. */
+export function readEnvironment(json: unknown): EnvironmentEvidence | null {
+  if (typeof json !== 'string' || !json) return null;
+  try {
+    const v = JSON.parse(json) as Partial<EnvironmentEvidence>;
+    return {
+      reason: typeof v.reason === 'string' ? v.reason : '',
+      tests: Array.isArray(v.tests) ? v.tests.map(String) : [],
+      only: v.only === true,
+      unreadable: Array.isArray(v.unreadable) ? v.unreadable.map(Number) : [],
+    };
+  } catch {
+    return null;
+  }
+}

@@ -5,7 +5,7 @@
 // run that failed with no test named) from the first red run of its workflow to the run that shows it repaired. Episodes that
 // begin in the same run are one break unless a merged fix blames different pull requests for them.
 import type { MainBreakCause, MainBreakSummary } from '../shared/ciMetrics.ts';
-import { readBlames, readReruns, readStepTimeout, type PrBlames, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
+import { readBlames, readEnvironment, readReruns, readStepTimeout, type EnvironmentEvidence, type PrBlames, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
 import type { ReadRows, Row, TestHistory } from './testHistory.ts';
 
 const HOUR_MS = 3_600_000;
@@ -30,7 +30,7 @@ export function classifyBreakCause(opts: {
   culpritPrGateStale: boolean;
   /** A job log of the red run shows a compile error (ci_runs.compile_error). */
   compileError?: boolean;
-  /** A job log of the red run shows a machine/OOM kill with no real test/compile failure (ci_runs.machine_kill). */
+  /** A job log of the red run shows a machine/OOM kill with no real test/compile failure (ci_runs.machine_kill), or every red run failed only because of its graphics card (ci_runs.environment, w11629). */
   machineKill?: boolean;
   /** A job log of the red run shows a step/suite time-limit hit with no real failure before the limit and no repeated cut-off hang (ci_runs.step_timeout, w11419). */
   stepTimeout?: boolean;
@@ -88,6 +88,7 @@ interface MainRunRow {
   machineKill: string | null;
   reruns: RerunVerdicts | null;
   stepTimeout: StepTimeoutEvidence | null;
+  environment: EnvironmentEvidence | null;
 }
 
 interface FailedTest {
@@ -106,6 +107,8 @@ interface RedSigns {
   compile: boolean;
   /** Failed with neither a test nor a compile error to name: keyed by cause-kind and failed step name so consecutive identical runs collapse (w11419). */
   other: string | null;
+  /** Failed here only because of the machine's graphics card (w11629): says neither that the test is broken nor that it is repaired. */
+  unjudged: ReadonlySet<string>;
 }
 
 /** One thing that went red (a test's name, or COMPILE / OTHER) and the red runs that showed it. */
@@ -181,7 +184,7 @@ function episodesOf(runs: readonly MainRunRow[], signsOf: (r: MainRunRow) => Red
     if (signs.compile) now.add(COMPILE);
     if (signs.other) now.add(signs.other);
     for (const [key, e] of open) {
-      if (now.has(key) || !repairedIn(e, signs, legs)) continue;
+      if (now.has(key) || signs.unjudged.has(key) || !repairedIn(e, signs, legs)) continue;
       e.fixed = run;
       open.delete(key);
     }
@@ -236,7 +239,7 @@ export async function deriveMainBreaks(
   const lookbackIso = new Date(sinceMs - LOOKBACK_MS).toISOString();
   const lookaheadIso = new Date(untilMs + LOOKAHEAD_MS).toISOString();
   const runRows = await read(
-    `SELECT run_id, attempt, workflow, reason, sha, conclusion, created_at, completed_at, coalesce(runner_s, 0) AS runner_s, compile_error, machine_kill, reruns, step_timeout
+    `SELECT run_id, attempt, workflow, reason, sha, conclusion, created_at, completed_at, coalesce(runner_s, 0) AS runner_s, compile_error, machine_kill, reruns, step_timeout, environment
        FROM ci_runs
       WHERE repo = ? AND reason IN ('main-batch', 'culprit') AND created_at >= ? AND created_at < ?
       ORDER BY created_at ASC, run_id ASC, attempt ASC`,
@@ -258,6 +261,7 @@ export async function deriveMainBreaks(
     machineKill: (r.machine_kill as string | null) || null,
     reruns: readReruns(r.reruns),
     stepTimeout: readStepTimeout(r.step_timeout),
+    environment: readEnvironment(r.environment),
   }));
   const inWindow = (r: MainRunRow) => r.createdAt >= sinceIso && r.createdAt < untilIso;
   const redMainRunnerS = runs.filter((r) => inWindow(r) && (r.reason === 'culprit' || isRed(r))).reduce((s, r) => s + r.runnerS, 0);
@@ -311,25 +315,33 @@ export async function deriveMainBreaks(
       const label = was && was.label !== 'fp' ? was.label : labelOf(r, f);
       tests.set(name, { name, label, reason: String(f.reason ?? '') || (was?.reason ?? ''), legTests: Math.max(was?.legTests ?? 0, Number(f.tests)), legsFailed: (was?.legsFailed ?? 0) + 1 });
     }
-    const compile = !!r.compileError || (tests.size === 0 && stepsOf(r).some((s) => s.category === 'compile'));
+    // w11629: tests that failed only in programs whose graphics card was full or hung are not the code's. With an unreadable log
+    // nothing is taken out; nor when no other failure has a name and some job failed for a reason of its own.
+    const env = r.environment && r.environment.reason && !r.environment.unreadable.length ? r.environment : null;
+    const byCard = new Set(env ? env.tests.filter((t) => tests.has(t)) : []);
+    const unjudged = env && (env.only || byCard.size < tests.size) ? byCard : new Set<string>();
+    for (const t of unjudged) tests.delete(t);
+    const isCardOnly = !!env?.only;
+    const compile = !!r.compileError || (tests.size === 0 && !isCardOnly && stepsOf(r).some((s) => s.category === 'compile'));
     // w11419: a test that passed alone on a green job did not fail the run; when a step timeout or machine kill explains the
     // red run and every recorded test failure passed alone, treat the run as that step/machine failure so consecutive red runs
     // on the same step collapse into one break.
     const allPassedAlone =
       tests.size > 0 &&
       [...tests.values()].every((t) => !!r.reruns && !r.reruns.failed.includes(t.name) && (r.reruns.passed[t.name] ?? 0) >= t.legsFailed);
-    if (!compile && (tests.size === 0 || (allPassedAlone && (!!r.stepTimeout || !!r.machineKill)))) {
+    if (!compile && (tests.size === 0 || (allPassedAlone && (!!r.stepTimeout || !!r.machineKill || isCardOnly)))) {
       tests.clear();
       const stepName = stepsOf(r)[0] ? String(stepsOf(r)[0]!.name) : '';
-      const other =
-        r.stepTimeout && !r.stepTimeout.failedBeforeLimit
+      const other = isCardOnly
+        ? `\0infra:${stepName}`
+        : r.stepTimeout && !r.stepTimeout.failedBeforeLimit
           ? `\0timeout:${stepName}`
           : r.machineKill
             ? `\0infra:${stepName}`
             : `\0other:${stepName}`;
-      return { tests, compile, other };
+      return { tests, compile, other, unjudged };
     }
-    return { tests, compile, other: null };
+    return { tests, compile, other: null, unjudged };
   };
 
   // ------------------------------------------------ episodes
@@ -544,7 +556,8 @@ export async function deriveMainBreaks(
     const steps = redRuns.flatMap(stepsOf);
     const jobs = redRuns.flatMap(jobsOf);
     const compileError = isCompile(b) ? (redRuns.map((r) => r.compileError).find(Boolean) ?? null) : null;
-    const machineKill = !compileError && failedTests.length === 0 && redRuns.some((r) => !!r.machineKill);
+    const isCardOnly = redRuns.some((r) => signsOf(r).other?.startsWith('\0infra:') && r.environment?.only) && redRuns.every((r) => r.environment?.only || r.machineKill);
+    const machineKill = !compileError && failedTests.length === 0 && (redRuns.some((r) => !!r.machineKill) || isCardOnly);
     const sortedReds = [...redRuns].sort((x, y) => x.createdAt.localeCompare(y.createdAt) || x.runId - y.runId || x.attempt - y.attempt);
     const stepTimeout =
       !compileError &&
@@ -599,6 +612,7 @@ export async function deriveMainBreaks(
       runnerHours: round2(cost.get(b)! / 3600),
       redRuns: redRuns.filter(inWindow).length,
       carriedIn: first.createdAt < sinceIso,
+      ...(redRuns.some((r) => r.environment?.unreadable.length) ? { logUnreadable: true } : {}),
     });
   }
   breaks.sort((a, b) => a.startedAt.localeCompare(b.startedAt));

@@ -24,6 +24,7 @@ import { failureNames, osOfMode, testsOfFailure, type TestFailure, type TestPass
 import { DatabaseSync } from 'node:sqlite';
 import type { GateTuning } from './gateTuning.ts';
 import type { SpendStore } from './spend.ts';
+import { readEnvironment } from './breakEvidence.ts';
 import { buildScoreboard, deriveMainBreaks, formatScoreboardText } from './ciMetrics.ts';
 import type { MainCommit } from './mergeCoverage.ts';
 import { MAIN_BREAK_CAUSE_LABEL, MERGE_BREAK_CAUSES, NO_CULPRIT_LABEL } from '../shared/ciMetrics.ts';
@@ -397,7 +398,7 @@ CREATE TABLE IF NOT EXISTS ci_runs(
   repo TEXT NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL, workflow TEXT NOT NULL, name TEXT,
   event TEXT NOT NULL, reason TEXT NOT NULL, branch TEXT, sha TEXT, pr INTEGER, request TEXT,
   status TEXT NOT NULL, conclusion TEXT, created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT,
-  queue_s INTEGER, run_s INTEGER, runner_s INTEGER, green_key TEXT, url TEXT, recorded TEXT NOT NULL, compile_error TEXT, machine_kill TEXT, reruns TEXT, step_timeout TEXT,
+  queue_s INTEGER, run_s INTEGER, runner_s INTEGER, green_key TEXT, url TEXT, recorded TEXT NOT NULL, compile_error TEXT, machine_kill TEXT, reruns TEXT, step_timeout TEXT, environment TEXT,
   PRIMARY KEY(repo, run_id, attempt)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs(repo, created_at);
 CREATE INDEX IF NOT EXISTS ci_runs_pr ON ci_runs(repo, pr);
@@ -586,7 +587,8 @@ export type WriterJob =
   | { op: 'noteCompileError'; repo: string; runId: number; attempt: number; error: string }
   | { op: 'noteMachineKill'; repo: string; runId: number; attempt: number; reason: string }
   | { op: 'noteReruns'; repo: string; runId: number; attempt: number; reruns: string }
-  | { op: 'noteStepTimeout'; repo: string; runId: number; attempt: number; timeout: string };
+  | { op: 'noteStepTimeout'; repo: string; runId: number; attempt: number; timeout: string }
+  | { op: 'noteEnvironment'; repo: string; runId: number; attempt: number; environment: string };
 export type WriterAsk = { id: number; now: number } & WriterJob;
 export type WriterAnswer = { id: number; result?: unknown; error?: string };
 
@@ -624,6 +626,7 @@ export class TestHistory {
     if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'reruns')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN reruns TEXT');
     // w11419: a database made before a red main run's step time-limit hit was kept.
     if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'step_timeout')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN step_timeout TEXT');
+    if (!(this.db.prepare('PRAGMA table_info(ci_runs)').all() as Row[]).some((c) => c.name === 'environment')) this.db.exec('ALTER TABLE ci_runs ADD COLUMN environment TEXT');
     if (!(this.db.prepare('PRAGMA table_info(ci_prs)').all() as Row[]).some((c) => c.name === 'blames')) this.db.exec('ALTER TABLE ci_prs ADD COLUMN blames TEXT');
     this.db.prepare('UPDATE tests SET repo = ? WHERE repo IS NULL').run(GAME_REPO);
     this.db.exec('CREATE INDEX IF NOT EXISTS tests_repo ON tests(repo)');
@@ -758,9 +761,9 @@ export class TestHistory {
     return this.ask({ op: 'noteReruns', repo, runId, attempt, reruns });
   }
 
-  /** w10822: keep what a red main run's logs say of the tests its runner ran again alone (breakEvidence.ts RerunVerdicts as JSON); '' = read, none there (null = not read yet). */
+  /** w10822: keep what a red main run's logs say of the tests its runner ran again alone (breakEvidence.ts RerunVerdicts as JSON); '' = read, none there (null = not read yet). A later read that finds none (the log is gone) keeps what an earlier one found. */
   noteReruns(repo: string, runId: number, attempt: number, reruns: string) {
-    this.db.prepare('UPDATE ci_runs SET reruns = ? WHERE repo = ? AND run_id = ? AND attempt = ?').run(reruns, repo, runId, attempt);
+    this.db.prepare("UPDATE ci_runs SET reruns = coalesce(nullif(?, ''), reruns, '') WHERE repo = ? AND run_id = ? AND attempt = ?").run(reruns, repo, runId, attempt);
   }
 
   /** noteStepTimeout in the writer thread. */
@@ -773,15 +776,33 @@ export class TestHistory {
     this.db.prepare("UPDATE ci_runs SET step_timeout = coalesce(nullif(?, ''), step_timeout, '') WHERE repo = ? AND run_id = ? AND attempt = ?").run(timeout, repo, runId, attempt);
   }
 
+  /** noteEnvironment in the writer thread. */
+  noteEnvironmentApart(repo: string, runId: number, attempt: number, environment: string): Promise<void> {
+    return this.ask({ op: 'noteEnvironment', repo, runId, attempt, environment });
+  }
+
+  /**
+   * w11629: keep what a red main run's logs say of failures the graphics card caused, and which logs could not be read
+   * (breakEvidence.ts EnvironmentEvidence as JSON); '' = read, none there (null = not read yet). A later read of a log that is
+   * gone keeps what an earlier one found.
+   */
+  noteEnvironment(repo: string, runId: number, attempt: number, environment: string) {
+    const had = this.db.prepare('SELECT environment FROM ci_runs WHERE repo = ? AND run_id = ? AND attempt = ?').get(repo, runId, attempt) as Row | undefined;
+    const isRead = typeof had?.environment === 'string' && !readEnvironment(had.environment)?.unreadable.length;
+    if (isRead && (!environment || readEnvironment(environment)?.unreadable.length)) return;
+    this.db.prepare('UPDATE ci_runs SET environment = ? WHERE repo = ? AND run_id = ? AND attempt = ?').run(environment, repo, runId, attempt);
+  }
+
   /**
    * w10304, w10546, w10822, w11419: red main batches since `sinceIso` whose logs no one has read for a compile error, a machine
    * kill, the runner's rerun verdicts, or a step time-limit hit, newest first, with their failed/timed-out jobs and their green
-   * ones (a test that failed and then passed alone leaves its job green).
+   * ones (a test that failed and then passed alone leaves its job green). w11629: or ffu's for a graphics card's failure, unless
+   * main did not compile, which decides the cause by itself.
    */
   unreadRedMainRuns(repo: string, sinceIso: string, limit: number): { runId: number; attempt: number; jobs: number[]; greenJobs: { id: number; name: string }[] }[] {
     const rows = this.db
-      .prepare("SELECT run_id, attempt FROM ci_runs WHERE repo = ? AND reason = 'main-batch' AND conclusion IN ('failure', 'timed_out') AND (compile_error IS NULL OR machine_kill IS NULL OR reruns IS NULL OR step_timeout IS NULL) AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
-      .all(repo, sinceIso, limit) as Row[];
+      .prepare("SELECT run_id, attempt FROM ci_runs WHERE repo = ? AND reason = 'main-batch' AND conclusion IN ('failure', 'timed_out') AND (compile_error IS NULL OR machine_kill IS NULL OR reruns IS NULL OR step_timeout IS NULL OR (environment IS NULL AND repo = ? AND compile_error = '')) AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
+      .all(repo, FFU_REPO, sinceIso, limit) as Row[];
     const jobsOf = this.db.prepare("SELECT job_id, name, conclusion FROM ci_jobs WHERE repo = ? AND run_id = ? AND attempt = ? AND conclusion IN ('failure', 'timed_out', 'success') ORDER BY job_id");
     return rows.map((r) => {
       const jobs = jobsOf.all(repo, Number(r.run_id), Number(r.attempt)) as Row[];
@@ -2121,6 +2142,7 @@ export async function queryTestHistory(
         red_h: b.redHours,
         runner_h: b.runnerHours,
         red_runs: b.redRuns,
+        log: b.logUnreadable ? 'not readable' : '',
       }));
     return `Main breaks for ${repo} (last ${days} days, ${breaks.length} distinct breaks, ${breaks.filter((b) => MERGE_BREAK_CAUSES.some((c) => c === b.cause)).length} of them caused by a merge):\n${table(rows, '(no main breaks in window)')}`;
   }
