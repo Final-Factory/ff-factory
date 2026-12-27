@@ -579,6 +579,7 @@ export type WriterJob =
   | { op: 'addRun'; run: RunInfo; tests: readonly TestCase[] }
   | { op: 'addNunit'; run: RunInfo; xmlFile: string }
   | { op: 'prune'; keepDays: number }
+  | { op: 'backupOnce'; to: string; mark: string }
   | { op: 'dedupeCiFiles' }
   | { op: 'addCiRuns'; runs: readonly CiRunRecord[] }
   | { op: 'relabelRechecks'; repo: string; after: RunCursor; limit: number }
@@ -719,6 +720,30 @@ export class TestHistory {
   /** prune in the writer thread (a day of old results is hundreds of thousands of rows). */
   pruneApart(keepDays = KEEP_RESULTS_DAYS): Promise<number> {
     return this.ask({ op: 'prune', keepDays });
+  }
+
+  /** backupOnce in the writer thread: it reads the whole database. */
+  backupOnceApart(to: string, mark: string): Promise<boolean> {
+    return this.ask({ op: 'backupOnce', to, mark });
+  }
+
+  /**
+   * w11632: copy the whole database to `to`, once: `mark` in meta says when it was made. False: it was made before. The copy
+   * is whole or not there (written beside it, then renamed), and it is not started without room for it.
+   */
+  backupOnce(to: string, mark: string): boolean {
+    if (this.meta(mark)) return false;
+    const tmp = `${to}.tmp`;
+    fs.rmSync(tmp, { force: true }); // sync-ok: the writer thread
+    const page = this.db.prepare('SELECT (SELECT page_count FROM pragma_page_count) * (SELECT page_size FROM pragma_page_size) AS bytes').get() as Row;
+    const disk = fs.statfsSync(path.dirname(to)); // sync-ok: the writer thread
+    const [need, free] = [Number(page.bytes) + 2 * 1024 ** 3, disk.bavail * disk.bsize];
+    if (free < need) throw new Error(`no room to back up ${this.file}: ${Math.round(free / 1024 ** 2)} MB free, ${Math.round(need / 1024 ** 2)} MB needed`);
+    this.db.prepare('VACUUM INTO ?').run(tmp);
+    fs.chmodSync(tmp, 0o600); // sync-ok: the writer thread
+    fs.renameSync(tmp, to); // sync-ok: the writer thread
+    this.setMeta(mark, new Date(this.now()).toISOString());
+    return true;
   }
 
   /** w10240: batch-insert CI runs, jobs and steps in the writer thread so the portal loop never blocks. */

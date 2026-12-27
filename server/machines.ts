@@ -18,6 +18,7 @@ import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLim
 import fs from 'node:fs';
 import { gitExecFileSync } from './safeGit.ts';
 import type { SaveResult } from './saveWork.ts';
+import type { LocalRunAnswer } from './testHistoryLocal.ts';
 import type { MoveRescueReport } from './moveRescue.ts';
 import type { CheckoutPinMode } from './checkoutPin.ts';
 import path from 'node:path';
@@ -4978,13 +4979,17 @@ export class MachineManager {
         const file = String(msg.file ?? '').slice(0, 80);
         const sandbox = String(msg.sandbox ?? '').slice(0, 80);
         if (!this.testHistory) return;
-        // Answered once the run is stored (w6415: the portal records it in its writer thread), or with why not.
-        const refused = (e: unknown) => ({ ok: false, error: String((e as Error)?.message ?? e).slice(0, 200) });
-        const answer = (ack: { ok: boolean; error?: string }) => this.post(id, { type: 'test_history_ack', sandbox, file, ...ack }, false);
+        // Answered once the run is stored (w6415: the portal records it in its writer thread), or refused for good. A run that
+        // could not be stored now gets no answer (w11632): the daemon deletes the file on any answer, a refusal too, and
+        // sends it again after half an hour without one.
+        const unstored = (e: unknown) => console.warn(`test history: ${sandbox}/${file} of ${id} was not stored, its daemon sends it again: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
         try {
-          void Promise.resolve(this.testHistory(id, sandbox, file, String(msg.record ?? ''))).then(answer, (e) => answer(refused(e)));
+          void Promise.resolve(this.testHistory(id, sandbox, file, String(msg.record ?? ''))).then((a) => {
+            if (a.retry) unstored(a.error);
+            else this.post(id, { type: 'test_history_ack', sandbox, file, ok: a.ok, ...(a.error ? { error: a.error } : {}) }, false);
+          }, unstored);
         } catch (e) {
-          answer(refused(e));
+          unstored(e);
         }
         return;
       }
@@ -5362,8 +5367,8 @@ export class MachineManager {
   benchHours?: (machineId: string, rows: unknown) => void;
   /** w8920: what an ff-eval run spent (machine/evalRuns.ts), for a session on that machine: charged to its request. */
   evalCost?: (sessionId: string, msg: Extract<FromDaemon, { type: 'eval_cost' }>) => void;
-  /** w4922: a sandbox's local test run (server/testHistory.ts); answers what to tell the daemon (ok: keep no more). */
-  testHistory?: (machineId: string, sandbox: string, file: string, record: string) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
+  /** w4922: a sandbox's local test run (server/testHistory.ts); answers what to tell the daemon (ok: keep no more; retry: tell it nothing). */
+  testHistory?: (machineId: string, sandbox: string, file: string, record: string) => LocalRunAnswer | Promise<LocalRunAnswer>;
   testHistoryStarted?: (machineId: string, sandbox: string, file: string) => void;
   timedReport?: (machineId: string, msg: Extract<FromDaemon, { type: 'timed_run_status' | 'timed_run_done' | 'timed_run_result' }>) => void;
 

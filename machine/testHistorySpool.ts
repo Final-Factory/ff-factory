@@ -4,7 +4,8 @@
 // own Library/FFTestHistory/. This sends each file to the portal as a `test_history` message and deletes it once the portal
 // answers that it kept it (`test_history_ack` ok), so every local run reaches the database with no step of anyone's. A
 // file the portal refused (unreadable) is deleted too; one never answered (an older portal, a dropped link) is sent again
-// after RESEND_MS.
+// after RESEND_MS. So the portal answers nothing while it cannot store a run (w11632). Of two daemons on one worker root
+// only the full-profile child sends (daemon.ts): the runs are its project's.
 //
 // A run writes <name>.running.json when it starts and replaces it with <name>.json when it ends. A running file whose
 // recorder stopped writing STALE_MS ago (the editor crashed, was killed, or a batch run died) is sent as it is, and the

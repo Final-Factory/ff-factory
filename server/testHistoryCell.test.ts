@@ -10,7 +10,7 @@ import { CellProxy } from './cellProxy.ts';
 import { isPortalOnlyHub, projectFeaturesOn } from './config.ts';
 import { Projects, cellSecret } from './projects.ts';
 import { FFU_REPO, TestHistory, queryTestHistory, type QueryArgs } from './testHistory.ts';
-import { HUB_LOCAL_NOTE, HUB_LOCAL_TITLE, TEST_HISTORY_CALL, cellTestHistoryAnswer, hubTestHistoryQuery, type TestHistoryQuery } from './testHistoryCell.ts';
+import { TEST_HISTORY_CALL, cellTestHistoryAnswer, hubTestHistoryQuery, type TestHistoryQuery } from './testHistoryCell.ts';
 
 const send = (res: http.ServerResponse, status: number, body: unknown) => {
   res.writeHead(status, { 'content-type': 'application/json' });
@@ -80,7 +80,6 @@ describe('w11630: a hub without project features answers test_history from the c
         const c = projects.cellOf(HUB_PROJECT);
         return c && proxy.call(c, 'POST', '/internal/test-history', body, true, TEST_HISTORY_CALL);
       },
-      own: answers(hub),
     });
   });
   after(async () => {
@@ -110,12 +109,10 @@ describe('w11630: a hub without project features answers test_history from the c
     assert.deepEqual(by(hub), []);
   });
 
-  it('keeps the local runs only the hub has, in a list of their own', async () => {
+  it('w11632: answers local runs from the cell alone, with no list or note of the hub', async () => {
     const text = await ask({ query: 'local_runs' }, 'worker:w1');
-    const [fromCell, fromHub] = text.split(HUB_LOCAL_TITLE);
-    assert.match(fromCell, /cell-run/);
-    assert.match(fromHub, /hub-only-run/);
-    assert.ok((await ask({ query: 'summary' }, 'worker:w1')).endsWith(HUB_LOCAL_NOTE));
+    assert.match(text, /cell-run/);
+    for (const t of [text, await ask({ query: 'summary' }, 'worker:w1')]) assert.doesNotMatch(t, /hub/i);
   });
 
   it('carries an answer over the 64 KB an internal call holds by default', async () => {
@@ -135,9 +132,8 @@ describe('w11630: a hub without project features answers test_history from the c
     } finally {
       older = false;
     }
-    const own = answers(hub);
-    await assert.rejects(hubTestHistoryQuery({ call: () => undefined, own })({ query: 'ci_markers' }, 'x'), /none registered/);
-    const down = hubTestHistoryQuery({ call: async () => ({ status: 0, body: 'connect ECONNREFUSED' }), own });
+    await assert.rejects(hubTestHistoryQuery({ call: () => undefined })({ query: 'ci_markers' }, 'x'), /none registered/);
+    const down = hubTestHistoryQuery({ call: async () => ({ status: 0, body: 'connect ECONNREFUSED' }) });
     await assert.rejects(down({ query: 'local_runs' }, 'x'), /no connection: connect ECONNREFUSED/);
     assert.equal(NO_SUCH_CALL, 'no such internal call');
   });
