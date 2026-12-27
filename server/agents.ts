@@ -118,7 +118,7 @@ import { LIGHT_CAP_FLOOR, lightCapOf } from './lightCap.ts';
 /** What machine_settings changes: the on/off work settings, and the agent limit, a number (w10894). */
 const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING, CI_MEMORY_SETTING] as const;
 type MachineSettingKey = (typeof MACHINE_SETTINGS)[number];
-import { MAIN_CLONE_NO_AGENTS, agentCap, defaultAgentLimit, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, timedPlacementRefusalOf } from './machines.ts';
+import { MAIN_CLONE_NO_AGENTS, agentCap, defaultAgentLimit, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, UNSURE_ACCOUNT_MS, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
 import { searchTranscripts } from './search.ts';
 import { describeTurnTimings, turnTimings } from './turnTiming.ts';
@@ -1981,7 +1981,7 @@ export class Agents {
     const job = i.machineId && !this.workOver(i) ? this.machines.busyJobOf(i.machineId, i.id) : undefined;
     if (job) return `its own background job is still at work on ${i.machineId} (${job.pids.length} process(es), ${job.cpuSec} s of CPU a minute: ${job.what})`;
     // w8417: a night runs under its process (its daemon's stats, machine/longRunHold.ts); stopping the process ends it.
-    const night = i.machineId ? this.machines.longRunOf(i.machineId, i.id) : undefined;
+    const night = i.machineId ? this.machines.nightOrUnsure(i.machineId, i.id) : undefined;
     if (night) return `${night} runs under its process (w8417)`;
     if (this.sessions.hasQueued(i.id)) return 'a message to it is queued';
     // w10897: until its daemon reports the turn it still reads idle, and a stop on purpose drops the message for good.
@@ -4922,9 +4922,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * code and account it started on; the move comes with its first message after the night ends. Logged once per night.
    * w11689: held too while its machine has not said (Machines.longRunUnsure): a move can wait, a night cannot start over.
    */
-  private nightHolds(i: SessionInfo, onto: string): boolean {
+  private nightHolds(i: SessionInfo, onto: string, unsureMs = Infinity): boolean {
     const night = i.machineId ? this.machines.longRunOf(i.machineId, i.id) : undefined;
     const unsure = !night && i.machineId ? this.machines.longRunUnsure(i.machineId) : undefined;
+    if (unsure && this.machines.longRunUnsureFor(i.machineId!) > unsureMs) {
+      console.warn(`sessions: worker ${i.id} is moved onto ${onto} although a night may run under its process: ${unsure}, for over ${unsureMs / 60_000} min (w11689)`);
+      return false;
+    }
     if (unsure) {
       if (this.nightSaid.get(i.id) !== 'unsure') {
         this.nightSaid.set(i.id, 'unsure');
@@ -5058,7 +5062,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (i.kind !== 'worker' || !i.machineId || !s.live || i.backgroundTasks || isMidTurn(i)) return undefined;
     const plan = this.modelPlan(i, undefined, { live: true });
     if (!plan) return undefined;
-    if (ask ? this.machines.longRunOf(i.machineId, i.id) ?? this.machines.longRunUnsure(i.machineId) : this.nightHolds(i, `${plan.model} (w8703)`)) return undefined;
+    if (ask ? this.machines.nightOrUnsure(i.machineId, i.id) : this.nightHolds(i, `${plan.model} (w8703)`)) return undefined;
     return `its process runs on ${i.model ?? 'another model'} and ${plan.why}, so it restarts on ${plan.model} before this turn (w8703)`;
   }
 
@@ -5163,7 +5167,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         const hand = [...new Set([...[...new Set([...h.held, ...h.paused.keys()])].sort(), ...[...new Set(h.served)].sort()])].flatMap((id) => byId.get(id) ?? []);
         const plan = this.modelPlan(i, hand, { live: this.sessions.sessions.get(i.id)?.live ?? false });
         if (!plan) continue;
-        const wait = isMidTurn(i) ? 'mid-turn: after this turn' : i.backgroundTasks ? 'a background task runs: after it' : this.machines.longRunOf(i.machineId, i.id) ? 'a night runs under it: after it (w8417)' : undefined;
+        const wait = isMidTurn(i) ? 'mid-turn: after this turn' : i.backgroundTasks ? 'a background task runs: after it' : this.machines.longRunOf(i.machineId, i.id) ? 'a night runs under it: after it (w8417)' : this.machines.longRunUnsure(i.machineId) ? 'a night may run under it: once its computer says (w11689)' : undefined;
         out.push({ sessionId: i.id, from: i.model ?? 'unknown', to: plan.model, ...(plan.person ? { person: plan.person } : {}), ...(plan.owner ? { owner: plan.owner } : {}), ...(!plan.person && !plan.auto ? { reason: plan.why } : {}), requests: plan.requests, ...(wait ? { wait } : {}) });
       }
     } finally {
@@ -5237,7 +5241,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const why = this.accountMoveWhy(s);
     // w8417: not while a night runs under it. Here and not in accountMoveWhy, which autoCompact also asks (its "about to
     // move" keeps a /compact off a used-up token, w1745), and only between turns, so the log names the move it holds.
-    if (why && why !== OWNER_ONLY_MOVE && s.info.kind === 'worker' && !isMidTurn(s.info) && this.nightHolds(s.info, 'another Claude account (w1076)')) return undefined;
+    if (why && why !== OWNER_ONLY_MOVE && s.info.kind === 'worker' && !isMidTurn(s.info) && this.nightHolds(s.info, 'another Claude account (w1076)', UNSURE_ACCOUNT_MS)) return undefined;
     // w1745: remember the token it leaves, so the start that follows is logged as a switch (server/tokenSwitch.ts).
     if (why) this.accountMoving?.(s.info, why);
     return why;
@@ -7713,7 +7717,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       canSave: this.machines.canSaveWork(info.machineId!),
       benchHeld: !r && !!sb?.path && benchLockIn(this.machines.statsOf(info.machineId!)?.benchLock, sb.path),
       ...(() => {
-        const night = this.machines.longRunOf(info.machineId!, info.id);
+        const night = this.machines.nightOrUnsure(info.machineId!, info.id);
         // Its name only ("night 2026-12-05 (w8398)"): the step and attempt change through the night, and the stay line with them
         // would log and save the queue again at each step.
         return night ? { longRun: night.split(',')[0] } : {};
@@ -8396,7 +8400,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (info.turns === 0 && !info.sdkSessionId) return { stays: 'it is starting' };
     if (this.roomMoving.has(info.id) || this.handing.has(`${info.machineId}/${sb.id}`)) return { stays: 'it is being moved already' };
     // w8425: before the release of a worker with no request left: a stop ends a night under its process (w8414).
-    const night = this.machines.longRunOf(info.machineId!, info.id);
+    const night = this.machines.nightOrUnsure(info.machineId!, info.id);
     if (night) return { stays: `${night.split(',')[0]} runs under its process (w8425)` };
     const reqs = this.openWorkOf(info);
     const special = reqs.find((w) => w.timedLeg || w.pair);
@@ -8507,7 +8511,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (ex) return ex === 'approved' ? `${info.id} has a person-approved bench turn` : `${info.id} is the nightly`;
     if (this.liveHub?.running(info.id)) return `${info.id}'s Live view is up`;
     // w8425: its sandbox is not reclaimed while a night runs under its process (keepIdle would refuse the stop anyway).
-    const night = this.machines.longRunOf(info.machineId!, info.id);
+    const night = this.machines.nightOrUnsure(info.machineId!, info.id);
     if (night) return `${night.split(',')[0]} runs under ${info.id}'s process (w8425)`;
     const st = this.machines.statsOf(info.machineId!);
     if (sb.path && benchLockIn(st?.benchLock, sb.path)) return 'a timed run from it holds the bench lock';

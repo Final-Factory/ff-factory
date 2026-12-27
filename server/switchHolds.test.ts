@@ -71,6 +71,8 @@ test("w11689: a night whose builds folder is the machine's shared player cache i
     assert.equal(nightsIn({ ...reads, checkout: SLOT1, sessions: ['1dd88208'] }).length, 0, "not another worker's");
     assert.equal(nightsIn({ ...reads, alive: () => false, checkout: SLOT2, sessions: ['d8b37e1a'] }).length, 0, 'its process is gone');
     assert.equal(runningNights(reads).length, 1);
+    assert.equal(runningNights({ ...reads, boot: STARTED * 1000 + 3600_000 }).length, 0, 'begun before the last boot: its pid is another process now');
+    assert.equal(runningNights({ ...reads, boot: STARTED * 1000 - 3600_000 }).length, 1);
     // watchdog.py's parse_value makes an all-digit session a number.
     assert.ok(nightOf({ workerSession: 123456 } as NightState, '00123456'));
     assert.ok(!nightOf({ workerSession: '' } as NightState, ''));
@@ -99,6 +101,15 @@ test('w11689: a state file or folder that cannot be read counts as it last read,
     const before = said.length;
     assert.equal(nightsIn({ roots: [path.join(root, 'never')], platform: 'win32', checkout: SLOT1, alive: () => true, now: NOW, seen, problem: (w) => said.push(w) }).length, 0);
     assert.equal(said.length, before, 'a folder never there is no problem');
+    // Never read before (the daemon just started): no night is known, and the answer says it may miss one.
+    fs.writeFileSync(file, '{"status": "runn');
+    const first = (now: number) => {
+      const unknown: boolean[] = [];
+      const nights = nightsIn({ roots: [root], platform: 'win32', checkout: SLOT1, alive: () => true, now, seen: new Map(), problem: (_w, u) => unknown.push(u) });
+      return [nights.length, ...unknown];
+    };
+    assert.deepEqual(first(Date.now()), [0, true]);
+    assert.deepEqual(first(Date.now() + 2 * 86400_000), [0, false], 'untouched for two days: no night of now');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

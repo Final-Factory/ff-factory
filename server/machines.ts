@@ -113,6 +113,11 @@ export const VOICE_RETRY_MS = { value: 2 * 60_000 };
  * out a few missed reports. An older one still holds the workers it names, and for the others it is unsure (w11689).
  */
 export const LONG_RUN_FRESH_MS = 5 * 60_000;
+/**
+ * w11689: how long an account move waits while it is not known whether a night runs. A worker on a used-up or refused token
+ * cannot work until it moves, so it does not wait without end; new code and another model do.
+ */
+export const UNSURE_ACCOUNT_MS = 10 * 60_000;
 /** Statuses of an agent in the middle of a turn. */
 const MID_TURN = new Set(['running', 'starting', 'waiting_permission']);
 /** Run-state fields the daemon clears (absent from its JSON report once cleared). */
@@ -1004,15 +1009,17 @@ export class MachineManager {
   elsewhere?: () => string[];
 
   /** w8417: each machine's last report of its live agents a night runs under (machine/longRunHold.ts), and when it came. */
-  private readonly longRuns = new Map<string, { holds: LongRunHold[]; at: number }>();
+  private readonly longRuns = new Map<string, { holds: LongRunHold[]; at: number; unknown?: string }>();
+  /** w11689: since when it is not known whether nights run on a machine (longRunUnsure). */
+  private readonly unsureFrom = new Map<string, number>();
 
   /**
    * w8417: what machine `id`'s daemon said with its stats, every report (absent from an older daemon: none). Only its own
    * sessions are ever looked up under its id (longRunOf), so a machine can hold no other machine's moves.
    */
-  noteLongRuns(id: string, holds: unknown, now = Date.now()) {
+  noteLongRuns(id: string, holds: unknown, now = Date.now(), unknown?: unknown) {
     const ok = (h: unknown): h is LongRunHold => !!h && typeof (h as LongRunHold).session === 'string' && typeof (h as LongRunHold).what === 'string';
-    this.longRuns.set(id, { holds: Array.isArray(holds) ? holds.filter(ok).map((h) => ({ session: h.session, what: h.what.slice(0, 300) })) : [], at: now });
+    this.longRuns.set(id, { holds: Array.isArray(holds) ? holds.filter(ok).map((h) => ({ session: h.session, what: h.what.slice(0, 300) })) : [], at: now, ...(typeof unknown === 'string' && unknown ? { unknown: unknown.slice(0, 300) } : {}) });
   }
 
   /**
@@ -1027,14 +1034,33 @@ export class MachineManager {
   }
 
   /**
-   * w11689: why it is not known whether a night runs under a worker of online machine `id`: its daemon has sent no stats
-   * yet (this portal just started) or none for LONG_RUN_FRESH_MS. Undefined when its last report is fresh.
+   * w11689: why it is not known whether a night runs under a worker of online machine `id`: its daemon has not reported yet
+   * (this portal just started, or its link dropped), not for LONG_RUN_FRESH_MS, or could not read a night's state.
+   * Undefined when it is known. The words stay the same while the reason does (callers log and save them).
    */
   longRunUnsure(id: string, now = Date.now()): string | undefined {
-    if (!this.isOnline(id)) return undefined;
     const r = this.longRuns.get(id);
-    if (!r) return `${id} has not reported its running nights yet`;
-    return now - r.at > LONG_RUN_FRESH_MS ? `${id} last reported its running nights ${Math.round((now - r.at) / 60_000)} min ago` : undefined;
+    const why = !this.isOnline(id)
+      ? undefined
+      : !r
+        ? `${id} has not reported its running nights yet`
+        : (r.unknown ?? (now - r.at > LONG_RUN_FRESH_MS ? `${id} last reported its running nights over ${LONG_RUN_FRESH_MS / 60_000} min ago` : undefined));
+    if (!why) this.unsureFrom.delete(id);
+    else if (!this.unsureFrom.has(id)) this.unsureFrom.set(id, now);
+    return why;
+  }
+
+  /** How long longRunUnsure has answered so for `id`, ms. */
+  longRunUnsureFor(id: string, now = Date.now()): number {
+    return now - (this.unsureFrom.get(id) ?? now);
+  }
+
+  /** The night under a worker, or "perhaps a night (why)" while it is not known: what keeps its process from an idle stop or a move. */
+  nightOrUnsure(id: string, session: string): string | undefined {
+    const night = this.longRunOf(id, session);
+    if (night) return night;
+    const unsure = this.longRunUnsure(id);
+    return unsure ? `perhaps a night (${unsure.replaceAll(',', ';')})` : undefined;
   }
 
   statsOf(id: string): MachineStats | undefined {
@@ -4371,6 +4397,9 @@ export class MachineManager {
     // w11318: on reconnect its first slot report may show free slots after unknown-counted-as-held; mark false so noteFfuTakes wakes queued FFU work.
     if (this.ffuTakes.has(id)) this.ffuTakes.set(id, false);
     this.pageCaps.delete(id);
+    // w11689: what it reported before the link dropped may miss a night begun since; the ones it named still hold.
+    const nights = this.longRuns.get(id);
+    if (nights) nights.unknown = `${id} has not reported its running nights since its link dropped`;
     if (this.stats.delete(id)) emit({ type: 'machine_stats', id, stats: null });
     if (this.occupancyFromBeats) this.occupancy.clear(id);
     const m = this.store.machines.get(id);
@@ -5143,9 +5172,12 @@ export class MachineManager {
         if (Array.isArray(msg.benchWarnings) && msg.benchWarnings.length) this.onBenchWarnings?.(id, msg.benchWarnings);
         this.noteCensus(id, msg.agents);
         // w8417: its live agents a night runs under; a daemon that predates it sends none (nothing held, as before).
-        this.noteLongRuns(id, msg.longRuns);
+        this.noteLongRuns(id, msg.longRuns, Date.now(), msg.longRunsUnknown);
         return;
       }
+      case 'long_runs':
+        this.noteLongRuns(id, msg.longRuns, Date.now(), msg.longRunsUnknown);
+        return;
       case 'usage':
         // The portal's own host: its login is this host's, polled here already (UsageTracker).
         if (!m.local) this.onUsage?.(id, msg.account, msg.usage);

@@ -10,6 +10,7 @@
 //     its project (--project), or a batchmode Unity has that project open (started outside the gate, it counts all the same).
 import fs from 'node:fs';
 import path from 'node:path';
+import { lockDeadSinceBoot } from './pids.ts';
 import type { UnityPlatform } from './unity.ts';
 import type { SlotRequest, UnityProcess } from './unitySlots.ts';
 
@@ -58,6 +59,14 @@ export function nightOf(n: NightState, session: string): boolean {
   return !!w && w === session;
 }
 
+const mtimeOf = (file: string, otherwise: number) => {
+  try {
+    return fs.statSync(file).mtimeMs;
+  } catch {
+    return otherwise;
+  }
+};
+
 export interface NightReads {
   roots: string[];
   platform: UnityPlatform;
@@ -68,8 +77,13 @@ export interface NightReads {
    * lock, a drive gone) counts as it last read, so a running night is not dropped for it (its process is still checked).
    */
   seen?: Map<string, NightState>;
-  /** A state file or folder that could not be read, in words (not a folder that was never there). */
-  problem?: (what: string) => void;
+  /**
+   * A state file or folder that could not be read, in words (not a folder that was never there). `unknown`: it was never
+   * read before, so a night may run that this answer leaves out (not for a file untouched for longer than a night lasts).
+   */
+  problem?: (what: string, unknown: boolean) => void;
+  /** When this machine booted (ms): a night from before it is dead, whoever has its pid now (pids.ts lockDeadSinceBoot). */
+  boot?: number;
 }
 
 /** Every night running on this machine, wherever it runs. */
@@ -83,19 +97,21 @@ export function runningNights(opts: NightReads): (NightState & { file: string })
       for (const f of opts.seen?.keys() ?? []) if (path.dirname(f) === dir && !names.includes(path.basename(f))) opts.seen!.delete(f);
     } catch (e) {
       names = [...(opts.seen?.keys() ?? [])].filter((f) => path.dirname(f) === dir).map((f) => path.basename(f));
-      if (names.length || (e as NodeJS.ErrnoException).code !== 'ENOENT') opts.problem?.(`${dir}: ${(e as Error).message}`);
+      if (names.length || (e as NodeJS.ErrnoException).code !== 'ENOENT') opts.problem?.(`${dir}: ${(e as Error).message}`, !names.length);
     }
     for (const n of names) {
       const file = path.join(dir, n);
       let st: NightState | undefined;
       try {
         st = JSON.parse(fs.readFileSync(file, 'utf8')) as NightState;
-        opts.seen?.set(file, st);
+        if (st?.status === 'running') opts.seen?.set(file, st);
+        else opts.seen?.delete(file);
       } catch (e) {
         st = opts.seen?.get(file);
-        opts.problem?.(`${file}: ${(e as Error).message}${st ? ' (taken as it last read)' : ''}`);
+        opts.problem?.(`${file}: ${(e as Error).message}${st ? ' (taken as it last read)' : ''}`, !st && opts.now - mtimeOf(file, opts.now) < NIGHT_MAX_MS);
       }
       if (!st || st.status !== 'running') continue;
+      if (typeof st.started === 'number' && typeof st.pid === 'number' && lockDeadSinceBoot(st.started * 1000, st.pid, opts.boot)) continue;
       // A night whose shell is gone (TerminateProcess, a crash) may stay "running" in its file: it holds nothing.
       if (typeof st.pid === 'number' && st.pid > 0 && !opts.alive(st.pid)) continue;
       if (typeof st.started === 'number' && opts.now - st.started * 1000 > NIGHT_MAX_MS) continue;

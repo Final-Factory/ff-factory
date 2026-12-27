@@ -3753,6 +3753,7 @@ export class Daemon {
         if (jl) log(jl);
         // w7104: where an agent host's signal came from, so the portal drops one the next daemon reads again.
         const pos = takeSignalPos(s, name);
+        if (name === 'turnEnd') this.sendLongRuns();
         this.out({ type: 'signal', name, sessionId: s.info.id, arg: name === 'permission' ? undefined : arg, ...(meta?.compaction ? { meta: { compaction: meta.compaction } } : {}), ...(pos ? { pos } : {}) });
         this.awake();
       });
@@ -7403,6 +7404,7 @@ export class Daemon {
 
   /** This Mac's CPU, RAM, GPU and disk (the disk holding the clone), for the portal's meters (protocol 4), with its Unity editors (w469). */
   private async reportStats() {
+    this.sendLongRuns();
     // The GPU Whisper gives its VRAM back to the editors even while the link is down (w615).
     if (this.ws?.readyState !== WebSocket.OPEN && !this.voice) return;
     try {
@@ -7433,7 +7435,7 @@ export class Daemon {
       this.refreshFfuReport();
       const ffuSlots = this.ffuReport;
       // w8417: its live agents a night runs under (machine/longRunHold.ts): the portal moves none of them between turns.
-      this.send({ type: 'stats', stats, ciMemory: this.ciMemoryNow(), ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), longRuns: this.longRunHolds(), ...(this.children?.active() ? { projects: this.children.occupancy() } : {}) });
+      this.send({ type: 'stats', stats, ciMemory: this.ciMemoryNow(), ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), ...this.longRunReport(), ...(this.children?.active() ? { projects: this.children.occupancy() } : {}) });
     } catch (e) {
       log('stats:', (e as Error).message);
     }
@@ -11583,10 +11585,26 @@ export class Daemon {
     return [...this.entries.values()].filter((e) => e.s.live).length;
   }
 
+  /** longRunHolds as the portal gets it. */
+  private longRunReport(): { longRuns: LongRunHold[]; longRunsUnknown?: string } {
+    const longRuns = this.longRunHolds();
+    return { longRuns, ...(this.nightsUnknown ? { longRunsUnknown: this.nightsUnknown } : {}) };
+  }
+
+  /**
+   * w11689: the same in a message of its own: before each stats report, whose other readings may fail, and before a turn's
+   * end, at which the portal may move the worker at once: a night started in that turn is known by then.
+   */
+  private sendLongRuns() {
+    if (this.ws?.readyState === WebSocket.OPEN) this.send({ type: 'long_runs', ...this.longRunReport() });
+  }
+
   /** w11689: each night's state file as last read (switchHolds.ts NightReads.seen), and what was logged about them, once each. */
   private readonly nightsSeen = new Map<string, NightState>();
   private readonly nightsSaid = new Set<string>();
   private lastLongRuns: LongRunHold[] = [];
+  /** Why the last longRunHolds may leave a night out; undefined when it read everything. */
+  private nightsUnknown?: string;
 
   private sayNight(line: string) {
     if (this.nightsSaid.has(line)) return;
@@ -11603,7 +11621,10 @@ export class Daemon {
     const platform = machinePlatformOf(process.platform);
     const all = [...(staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? []), ...defaultNightlyRoots(this.cfg.root)];
     const roots = [...new Map(all.map((r) => [holdKey(r, platform), r])).values()];
-    return { roots, platform, alive: isAlive, now: Date.now(), seen: this.nightsSeen, problem: (what: string) => this.sayNight(`nights (w11689): cannot read ${what}`) };
+    return { roots, platform, alive: isAlive, now: Date.now(), boot: bootedAtMs(), seen: this.nightsSeen, problem: (what: string, unknown: boolean) => {
+      this.sayNight(`nights (w11689): cannot read ${what}`);
+      if (unknown) this.nightsUnknown = `a night's state could not be read (${what.slice(0, 200)})`;
+    } };
   }
 
   /** w8417: the nights running in a checkout: also one a worker of it started (w11689), `session` among them. */
@@ -11619,6 +11640,7 @@ export class Daemon {
    * (w1166 new code, w1076 another account, which a w1745 token switch's resend takes) that would stop their process and the night with it.
    */
   private longRunHolds(): LongRunHold[] {
+    this.nightsUnknown = undefined;
     try {
       // w10826: memoize nightsUnder by cwd within a single stats tick so agents sharing a checkout scan nightly state once.
       const byCwd = new Map<string, ReturnType<Daemon['nightsUnder']>>();
@@ -11636,13 +11658,14 @@ export class Daemon {
       // w11689: a night no live worker here is tied to is held by nothing: said once, so a hold that misses one shows.
       const held = holds.map((h) => h.what).join('; ');
       for (const n of runningNights(this.nightReads())) {
-        if (!held.includes(nightWords(n))) this.sayNight(`long-run holds (w11689): night ${n.tag ?? n.date ?? n.file}, attempt ${n.attempt ?? 1}, pid ${n.pid ?? 'unknown'} runs under no live worker of this daemon (its worker ${n.workerSession || 'unnamed'}, checkout ${n.checkout || 'unnamed'}): no worker's moves wait for it here`);
+        if (!held.includes(`pid ${n.pid}`)) this.sayNight(`long-run holds (w11689): night ${n.tag ?? n.date ?? n.file}, attempt ${n.attempt ?? 1}, pid ${n.pid ?? 'unknown'} runs under no live worker of this daemon (its worker ${n.workerSession || 'unnamed'}, checkout ${n.checkout || 'unnamed'}): no worker's moves wait for it here`);
       }
       this.lastLongRuns = holds;
       return holds;
     } catch (e) {
       // w11689: not knowing is no "no night": the last answer stands for the workers still live.
       log(`long-run holds (w8417): ${(e as Error).message}; the last answer stands (${this.lastLongRuns.length} held)`);
+      this.nightsUnknown = `its nights could not be read (${(e as Error).message.slice(0, 200)})`;
       return this.lastLongRuns.filter((h) => this.entries.get(h.session)?.s.live);
     }
   }

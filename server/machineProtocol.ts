@@ -828,7 +828,9 @@ export type FromDaemon =
    * queue's mode, holders and waiters (machine/benchState.ts), for the machine view. `projects` (w8913 S4): the other
    * projects' child daemons there and their agents mid-turn (machine/childDaemons.ts occupancy); only while it runs any.
    */
-  | { type: 'stats'; stats: HostStats; ciMemory?: string; unity?: UnitySlotsReport; benchLock?: BenchLock; benchQueue?: BenchQueueReport; benchWarnings?: BenchWarning[]; bench?: BenchState; personPlay?: PersonPlayReport; playerCache?: PlayerCacheReport; ffuSlots?: FfuSlotsReport; agents?: AgentCensus; longRuns?: LongRunHold[]; projects?: ProjectOccupancy[] }
+  | { type: 'stats'; stats: HostStats; ciMemory?: string; unity?: UnitySlotsReport; benchLock?: BenchLock; benchQueue?: BenchQueueReport; benchWarnings?: BenchWarning[]; bench?: BenchState; personPlay?: PersonPlayReport; playerCache?: PlayerCacheReport; ffuSlots?: FfuSlotsReport; agents?: AgentCensus; longRuns?: LongRunHold[]; longRunsUnknown?: string; projects?: ProjectOccupancy[] }
+  /** w11689: the live agents a night runs under, on its own (also before a turn's end), and why the list may miss one. */
+  | { type: 'long_runs'; longRuns: LongRunHold[]; longRunsUnknown?: string }
   /** The plan usage of the Mac's own Claude login (not the host token), every config usagePollMinutes and on usage_now (protocol 4+). */
   | { type: 'usage'; account: AccountIdentity; usage: PlanUsage }
   /** A clean-up pass finished; `notice` only when it could not get above the soft threshold (then the orchestrator is told). */

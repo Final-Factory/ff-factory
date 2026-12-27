@@ -726,9 +726,15 @@ it running, mid-turn or idle. The next daemon takes it back.
   night). Now each daemon's `stats` report (every 15 s) carries `longRuns`: the live agents whose checkout (their spec's
   cwd) a running night is in, read from the same state files a branch switch refuses on (`nightsIn`,
   machine/switchHolds.ts; status "running", its pid alive, no older than 36 h), on every OS (machine/longRunHold.ts).
-  While its machine's report (no older than 5 minutes) names a worker, the portal holds the w1166 restart and the account
+  A night is also in the checkout of the worker its state names (`workerSession`, w11689): from 2026-12-25 `nightly.sh` pointed
+  `builds`, the only tie read until then, at the shared player cache once its build began, and on 2026-12-27 at 10:04Z the
+  portal restarted worker d8b37e1a on LothDesktop under its night. A night tied to no live worker is logged once.
+  While its machine's last report names a worker, the portal holds the w1166 restart and the account
   move (w1076) of it (`Agents.nightHolds`, logged once per night: "is not moved onto ... while night ... runs under its
-  process"). Its messages then go to the process it has, on the code it started on, and the move comes with its first
+  process"). It holds them too while it cannot tell (w11689, `longRunUnsure`: no report since the portal started
+  or the link dropped, none for 5 minutes, or a state file the daemon could not read), and logs that; the account move then waits 10
+  minutes at most. The idle reap, the reclaim and the moves below ask the same. The daemon reports with its stats and right
+  before each turn's end (`long_runs`). Its messages then go to the process it has, on the code it started on, and the move comes with its first
   message after the night. The daemon holds its own restage too (`restageIfOther`), and the idle reap keeps it (`keepIdle`).
   The moves of its work to another computer hold too (w8425, `MoveFacts.longRun` in server/resumeMove.ts `moveDecision`):
   the w2046 room move fires on machine load as well ("N agents mid-turn on X", by the portal's count or its daemon's

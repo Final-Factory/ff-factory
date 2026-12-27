@@ -237,6 +237,8 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // older), and an older portal never sends it.
 // w8417 (no bump): `longRuns` on `stats` (daemon to portal): the live agents a night runs under, optional; an older portal
 // drops it, and from an older daemon none comes, so the portal holds no move (as before).
+// w11689 (no bump): `long_runs` (daemon to portal, new) and `longRunsUnknown` on `stats` (optional): an older portal drops both
+// and reads `longRuns` on stats as before; from an older daemon neither comes.
 // w8518 (no bump): `remove_gone_now` (portal to daemon) and `remove_gone_result` (daemon to portal), both new; an older daemon
 // has no case for remove_gone_now and drops it (the worker's firewall_remove_gone ends at its 22-minute limit saying the
 // daemon is older), and an older portal never sends it.
@@ -389,7 +391,7 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w11567 (no bump): `gone` on `project_sync`, optional: the projects the portal says this machine no longer serves. An older
 // daemon ignores it and unassigns what the list lacks, as before; an older portal never sends it, and a newer daemon then keeps
 // a child the list lacks (its credential is revoked at the portal all the same).
-const DECIDED = { protocol: 9, fingerprint: '89939c8e11c1ea8c' };
+const DECIDED = { protocol: 9, fingerprint: '15945a323e3cfca1' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
