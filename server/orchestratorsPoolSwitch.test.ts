@@ -36,7 +36,7 @@ function twoPools(t: { after: (fn: () => void) => void }, env: Env) {
         // Workers only: the dispatcher keeps running (it moved off the held token on 2026-12-06, w5921).
         if (run.role !== 'workers') return forRun(run as never, o as never);
         const pool = run.claudeOwner ?? run.userId ?? 'ben';
-        if (o.claude && serving[pool] === false) return { env: {}, problems: [], claudeHold: { why: `every token is at a limit (vault-${pool}-1: weekly 100%): the first frees up Mon 12:50Z`, next: POOL_HELD_UNTIL } };
+        if (o.claude && serving[pool] === false) return { env: {}, problems: [], claudeHold: { why: `every token is at a limit (vault-${pool}-1: weekly 100%): the first frees up Mon 12:50Z`, next: POOL_HELD_UNTIL, account: { label: `vault-${pool}-1 …${tok(pool, pool === 'ben' ? 'CAAA' : 'EAAA').last4}`, owner: pool, why: 'weekly 100%', until: POOL_HELD_UNTIL } } };
         if (o.claude) asked.push(pool);
         return forRun({ ...run, userId: pool } as never, o as never);
       }) as never,

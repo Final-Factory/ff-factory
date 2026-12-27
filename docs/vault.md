@@ -911,6 +911,16 @@ and covered by `server/dispatcherStop.test.ts`:
   holds two people's requests (`Orchestrators.gateWho`). An account not granted to workers, or not to that worker's computer,
   is no room: the start would only be held again. Someone whose setting offers no
   account waits, unless another provider has room for them. A gate with no known person asks the owner's pool, as before.
+- **A start no account may serve names the held account from fields, not from the error's text** (w11709). `PoolHeldError.hold`
+  (`PoolHold` in `server/vault.ts`) carries the person the start was for and the held account's label, owner, reason and
+  reset; `forRun` fills it from the pick (`heldReason` in `server/tokenPool.ts`): the account that frees first, one Claude
+  refuses only when there is no other. `Agents.poolBlock` blocks the worker's requests on that account: "vault-ben-1 …nQAA
+  (ben's account) is held and no other account lothsahn's work may use has room: weekly 100% ...". Until w11709 it looked
+  for the person's own pool in the error's words, so a person with only other people's shared accounts, or whose setting is
+  `own-first` or one pinned account, could stay Queued with no row. A setting that leaves no account at all (a pinned
+  account no longer in the vault, or not granted to that computer) has none to name: that message stays Queued with the reason, as does a pair run's.
+  An account not granted to the worker's computer, or that does not open with this vault key, is no room for the gate
+  (`claudePoolFor` with `on`): the start would be held again.
 - **No new job on the token from the same reading.** A meter at the stop line counts as **inside the dispatcher's reserve**
   (`reserveOf`: `stopWeekly`, `stopSession`), so the token is `pool:reserved`: no worker or standing agent is handed it (they
   move to another token of the person's, or are held when none has room), and the person's own orchestrator still takes it when
