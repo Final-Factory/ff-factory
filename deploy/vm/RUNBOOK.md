@@ -407,7 +407,9 @@ Anything else counts as only there: a chat the portals deleted, an attachment no
 `work.json` whose records are all in a newer one (their text is not compared). A copy that a portal overwrites or deletes by
 itself shows nothing: older generations (`work.json.3`), rotated logs, `orchestrator-memory.backup`, `review`, Claude Code's own
 folder, hidden and unfinished folders, a cell set aside (`projects/final-factory.failed-<time>`), the split's copies
-(`data/backups`, `data/h4-recovered`) and `data/archive`.
+(`data/backups`, `data/h4-recovered`) and `data/archive`. Nor does a portal's chat while its data guard may delete old chats
+(`dataGuard.deleteChats` is not `false` in that portal's `config.json`; a move's pause ends by itself and is not enough): those
+chats are archived too, so set it to `false` in both portals first, or the archive holds most of the 2.3 GB.
 
 The removal compares again first, and removes nothing when anything differs from what was seen, when it finds a link, a mount
 or another disk in the folder, or while a dry run or a split is pending. It touches nothing else in `/srv/fff/migrate`.

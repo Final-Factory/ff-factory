@@ -12,6 +12,8 @@ import { compareLeftovers, describe, onlyHere, onlyMasked, recordsIn, removeLeft
 
 const SECRET = `ghp_${'b'.repeat(36)}`;
 const TEXT = 'the words of a chat';
+/** A portal that never deletes a chat by age. */
+const KEEPS = { dataGuard: { deleteChats: false } };
 let root: string;
 const put = (rel: string, v: unknown) => {
   const f = path.join(root, rel);
@@ -43,6 +45,7 @@ beforeEach(() => {
   put(`${CELL}/state.json`, { sessions: [{ id: 'cell1' }] });
   for (const at of [`${B}/state.json`, 'data/kept/state.json']) put(at, { sessions: [{ id: 'hub1' }, { id: 'cell1' }] });
   for (const at of ['data', CELL]) put(`${at}/attachments/index.json`, { records: [] });
+  for (const at of ['config', 'projects/final-factory/config']) put(`${at}/config.json`, KEEPS);
   put('data/data-guard-deleted.jsonl', `${JSON.stringify({ id: 'gone1', at: '2026-11-01T00:00:00Z', pictures: ['c.png'] })}\n`);
 });
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -221,6 +224,45 @@ test('a copy that a portal deletes or overwrites by itself, or set aside, holds 
   assert.deepEqual((await compareLeftovers(root))!.files.filter((f) => f.held !== 'only').map((f) => f.rel), ['beast/data/state.json']);
 });
 
+test('a chat whose portal may delete it by age is kept; one whose portal keeps every chat is not', async () => {
+  const same = event(1, 'same');
+  for (const [id, now] of [['same', same], ['grown', event(1, 'g') + event(2)], ['pics', event(1, 'p') + event(2)]]) {
+    put(`${B}/transcripts/${id}.jsonl`, id === 'same' ? same : event(1, id[0]));
+    put(`data/transcripts/${id}.jsonl`, now);
+  }
+  put(`${B}/transcripts/cell1.jsonl`, event(1, 'c'));
+  put(`${CELL}/transcripts/cell1.jsonl`, event(1, 'c') + event(2));
+  put('data/data-guard-deleted.jsonl', `${JSON.stringify({ id: 'pics', pictures: ['c.png'] })}\n`);
+  put(`${B}/uploads/pics/c.png`, 'picture c');
+  const chats = async () => Object.fromEntries(Object.entries(await held()).filter(([f]) => /^(transcripts|uploads)/.test(f)));
+  const all = { 'transcripts/same.jsonl': 'same', 'transcripts/grown.jsonl': 'text', 'transcripts/pics.jsonl': 'text', 'transcripts/cell1.jsonl': 'text', 'uploads/pics/c.png': 'only' };
+  assert.deepEqual(await chats(), all);
+  const mainOnly = { 'transcripts/same.jsonl': 'only', 'transcripts/grown.jsonl': 'only', 'transcripts/pics.jsonl': 'only', 'transcripts/cell1.jsonl': 'text', 'uploads/pics/c.png': 'only' };
+  for (const c of [{}, { dataGuard: { deleteChats: true } }]) {
+    put('config/config.json', c);
+    assert.deepEqual(await chats(), mainOnly);
+  }
+  assert.match(onlyHere((await compareLeftovers(root))!).find((f) => f.rel.endsWith('grown.jsonl'))!.why!, /may delete it by age/);
+  put('config/config.json', KEEPS);
+  put('projects/final-factory/config/config.json', {});
+  assert.deepEqual(await chats(), { ...all, 'transcripts/cell1.jsonl': 'only' });
+});
+
+test('a chat that goes during the last look stops the removal', async () => {
+  for (const id of ['one', 'two']) {
+    put(`${B}/transcripts/${id}.jsonl`, event(1, id));
+    put(`data/transcripts/${id}.jsonl`, event(1, id) + event(2));
+  }
+  for (const gone of ['one', 'two']) {
+    const l = (await compareLeftovers(root))!;
+    fs.appendFileSync(path.join(root, 'data/transcripts/two.jsonl'), event(3)); // so that the last look has a file to judge again
+    const looking = l.lost(); // it runs up to its first wait: the first look at what changed is done
+    fs.rmSync(path.join(root, `data/transcripts/${gone}.jsonl`));
+    assert.ok((await looking).includes(`beast/data/transcripts/${gone}.jsonl`), gone);
+    put(`data/transcripts/${gone}.jsonl`, event(1, gone) + event(2));
+  }
+});
+
 test('a note is held only in its own order', async () => {
   put(`${B}/notes/a.md`, 'Do\nx\nNever\ny\n');
   put('data/notes/a.md', 'Do\ny\nNever\nx\n');
@@ -250,7 +292,7 @@ test('nothing is removed when a copy is damaged, or a portal lost its own, while
     // It went on since: held by its lines.
     put('data/transcripts/t.jsonl', event(1, 't') + event(2));
     put('data/uploads/hub1/a.png', 'picture a');
-    put('config/config.json', { url: 'new' });
+    put('config/config.json', { ...KEEPS, url: 'new' });
   };
   const during = async (what: (archive: string) => void) => {
     fresh();
@@ -281,7 +323,7 @@ test('nothing is removed when a copy is damaged, or a portal lost its own, while
       fs.rmSync(live(`${rel}.new`));
     }), /changed or deleted its own copy of 1 files/, rel);
   }
-  await assert.rejects(during(() => put('config/config.json', { url: '' })), /meanwhile \(beast\/config\.json\)/);
+  await assert.rejects(during(() => put('config/config.json', { ...KEEPS, url: '' })), /meanwhile \(beast\/config\.json\)/);
   assert.ok(fs.existsSync(live(`${B}/transcripts/t.jsonl`)));
   // A chat that only went on, and was packed, is no reason; nor is a picture written again as it was.
   await during(() => {
@@ -388,7 +430,7 @@ test('an old login file goes only when the portal\'s own is newer and has all it
     put(`${B}/${rel}`, v);
     fs.utimesSync(path.join(root, B, rel), 1e9, 1e9);
   };
-  put('config/config.json', { fff: { url: SECRET }, port: 2, pools: [{ id: 'one' }], prompt: '' });
+  put('config/config.json', { ...KEEPS, fff: { url: SECRET }, port: 2, pools: [{ id: 'one' }], prompt: '' });
   put('data/users.json', [{ username: 'ben', hash: 'n' }]);
   put(`${CELL}/users.json`, [{ username: 'kyled', hash: 'n' }]);
   put('data/api-keys.json', [{ name: 'a', sha256: 'n' }]);

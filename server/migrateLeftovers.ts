@@ -16,6 +16,7 @@ import zlib from 'node:zlib';
 import { PROJECT_ID } from './auth.ts';
 import { DELETED_FILE } from './dataGuard.ts';
 import { RECOVERED_DIR, lstat, plainSize } from './h4Files.ts';
+import { guardDeletes } from './h4KeepSettings.ts';
 import { archiveFiles } from './leftoversArchive.ts';
 import { readTombstone } from './mediaRetention.ts';
 import { redactSecrets } from './secrets.ts';
@@ -160,13 +161,17 @@ class Live {
   readonly used = new Map<string, { f: string; st: fs.Stats }[]>();
   /** `<chat>/<file name>` of each picture the data guard deleted. */
   readonly guarded = new Set<string>();
+  /** The chat folders of the portals whose data guard may delete old chats: no proof that a chat stays. */
+  private readonly deleting = new Set<string>();
 
   constructor(root: string, sizes: ReadonlySet<number>) {
     const own = portals(root);
     this.datas = own.map((r) => path.join(r, 'data'));
     for (const r of own) {
       // Neither `review` (stills are pruned) nor Claude Code's own folder (it deletes old chats) is a lasting copy.
-      const skip = new Set(NOT_LIVE.map((n) => path.join(r, 'data', n)));
+      const chats = path.join(r, 'data', 'transcripts');
+      if (guardDeletes(r)) this.deleting.add(chats);
+      const skip = new Set([...NOT_LIVE.map((n) => path.join(r, 'data', n)), ...this.deleting]);
       for (const top of ['config', 'data', 'secrets']) {
         for (const { file, size } of plainFiles(path.join(r, top), skip)) {
           if (sizes.has(size)) this.bySize.set(size, [...(this.bySize.get(size) ?? []), file]);
@@ -200,14 +205,14 @@ class Live {
     })).map(([rel]) => rel);
   }
 
-  /** The files a portal keeps `rel` (under data/) in: itself and packed. */
-  versions(rel: string): string[] {
+  /** The files a portal keeps `rel` (under data/) in: itself and packed; with `any`, also those its data guard may delete. */
+  versions(rel: string, any = false): string[] {
     const dirs = rel.split('/').slice(0, -1);
     if (NOT_LIVE.includes(dirs[0]) || dirs.some((n) => SHORT_LIVED.test(n))) return [];
     const base = path.posix.basename(rel).replace(/\.gz$/, '');
     return this.datas.flatMap((d) => {
       const dir = path.join(d, path.posix.dirname(rel));
-      if (!lstat(dir)?.isDirectory()) return [];
+      if (!lstat(dir)?.isDirectory() || (!any && this.deleting.has(path.join(d, rel.split('/')[0])))) return [];
       return fs
         .readdirSync(dir)
         .filter((n) => (n === base || n === `${base}.gz`))
@@ -513,13 +518,15 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
     const [top, second] = data.split('/');
 
     if (live.datas.some((d) => Object.hasOwn(readTombstone(path.join(d, path.posix.dirname(data))), path.posix.basename(data)))) return { held: 'deleted' };
-    if (top === 'uploads' && live.guarded.has(data.slice('uploads/'.length)) && !live.versions(`transcripts/${second}.jsonl`).length) return { held: 'deleted' };
+    if (top === 'uploads' && live.guarded.has(data.slice('uploads/'.length)) && !live.versions(`transcripts/${second}.jsonl`, true).length) return { held: 'deleted' };
 
     // A tail file holds the last lines of its chat, and the packed chat beside it may be damaged or gone.
     const text = data.replace(/\.gz\.tail$/, '');
     if (TEXT.test(text)) {
-      const now = live.versions(text.replace(/(\.\d+)?(\.gz)?$/, ''));
-      return now.length ? textIn(rel, file, now, st.size, sha) : { held: 'only', why: 'no portal has it' };
+      const name = text.replace(/(\.\d+)?(\.gz)?$/, '');
+      const now = live.versions(name);
+      if (now.length) return textIn(rel, file, now, st.size, sha);
+      return { held: 'only', why: live.versions(name, true).length ? 'a portal has this chat and may delete it by age (dataGuard.deleteChats is not false there)' : 'no portal has it' };
     }
     const json = JSON_FILE.exec(data)?.[1];
     if (json && live.datas.some((d) => plainSize(path.join(d, json)) !== undefined)) {
@@ -540,11 +547,14 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
   const lost = async () => {
     const again = new Set([...live.touched(), ...files.filter((f) => f.held === 'login' || f.held === 'deleted').map((f) => f.rel)]);
     if (!again.size) return [];
+    const before = live.used;
     live = new Live(root, sizes);
+    for (const [rel, u] of before) if (!again.has(rel)) live.used.set(rel, u);
     liveRecords.clear();
     const out: string[] = [];
     for (const f of found) if (again.has(f.rel) && (await judge(f.rel, f.file, f.st)).held === 'only') out.push(f.rel);
-    return out;
+    // This look took a while too: whatever changed during it is not shown to be there.
+    return [...new Set([...out, ...live.touched()])];
   };
   return { stage, files, diskBytes, problems, seen: h.digest('hex').slice(0, 16), lost };
 }
