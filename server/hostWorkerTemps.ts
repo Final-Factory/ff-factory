@@ -2,7 +2,7 @@
  * w11652: the temp folders (ffa-<session>) of workers in the portal host's system temp folder, where a daemon on this host with no
  * `tempDir` puts them. Its clean-up pass and the removal of a session ask what a daemon asks (w11194, machine/daemon.ts
  * workerBusyNow): is the worker closed, and has it been for 30 minutes, right before each rename and again after it.
- * A removed session's folder is left to that pass, whose rules keep one with unpushed work, a program in it or a recent write.
+ * A removed session's folder is left to that pass, whose rules keep one with unpushed work or a recent write.
  */
 import fs from 'node:fs';
 import path from 'node:path';

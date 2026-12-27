@@ -1287,6 +1287,8 @@ soon as the wait can be over. The portal host's own clean-up of the system temp 
 by the same rule (an open request, a check-in, a queued message or requests in the other portal still hold it), and keeps one with
 unpushed work. `data/removed-worker-temps.json` remembers such sessions over a restart, since a folder of a worker the portal does
 not know stays. A daemon there still removes a removed worker's folder itself, as above.
+A project's own portal runs no such pass, and the hub's keeps the folders of that project's workers, which it does not know: a daemon of
+a project on the portal's host needs a `temp_dir`.
 
 **A worker that said DONE itself: its temp folder is erased, unpushed work in it too (w11194).** lothsahn (2026-12-25): "can we just
 give the workers clear instructions that when they are done that the temp folder is going to be erased and everything they need saved
