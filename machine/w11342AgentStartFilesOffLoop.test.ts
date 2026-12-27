@@ -32,9 +32,14 @@ const SYNC_FS_CALLS = [
   'realpathSync',
 ] as const;
 
-/** Removed by withFakeHostAndSpawnThread, once the host whose folder it is has ended: Windows removes no running process's folder. */
+/**
+ * The hosts folder of an app folder of its own (a host keeps its meters and its job helper beside `hosts`). The app folder is
+ * removed by withFakeHostAndSpawnThread, once the host has ended: Windows removes no running process's folder.
+ */
 function tmp(name: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), `w11342-${name}-`));
+  const root = path.join(fs.mkdtempSync(path.join(os.tmpdir(), `w11342-${name}-`)), 'hosts');
+  fs.mkdirSync(root);
+  return root;
 }
 
 async function until(what: string, cond: () => boolean, ms = 30_000): Promise<void> {
@@ -81,7 +86,7 @@ function withFakeHostAndSpawnThread(t: TestContext, root: string, end: () => Pro
     useSpawnThread(false);
     if (prevFake === undefined) delete process.env.FF_AGENT_HOST_FAKE;
     else process.env.FF_AGENT_HOST_FAKE = prevFake;
-    removeTmp(root);
+    removeTmp(path.dirname(root));
   });
 }
 
