@@ -11,6 +11,7 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { HostedSession, credsOf, hostFiles, lockEnvOf, offsetText, type HostDeps } from './agentHost.ts';
 import { useSpawnThread } from '../server/spawnThread.ts';
+import { removeTmp } from '../server/testTmp.ts';
 import type { FromDaemon } from '../server/machineProtocol.ts';
 import type { SessionInfo } from '../shared/types.ts';
 
@@ -31,10 +32,14 @@ const SYNC_FS_CALLS = [
   'realpathSync',
 ] as const;
 
-function tmp(t: TestContext, name: string): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), `w11342-${name}-`));
-  t.after(() => fs.rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }));
-  return d;
+/**
+ * The hosts folder of an app folder of its own (a host keeps its meters and its job helper beside `hosts`). The app folder is
+ * removed by withFakeHostAndSpawnThread, once the host has ended: Windows removes no running process's folder.
+ */
+function tmp(name: string): string {
+  const root = path.join(fs.mkdtempSync(path.join(os.tmpdir(), `w11342-${name}-`)), 'hosts');
+  fs.mkdirSync(root);
+  return root;
 }
 
 async function until(what: string, cond: () => boolean, ms = 30_000): Promise<void> {
@@ -72,7 +77,7 @@ async function syncFsCallsOnLoop<T>(t: TestContext, fn: () => Promise<T> | T): P
 
 /** The hooks of a test run in the order they were added, so `end` (the host's own end) goes first: with the spawn thread
  * already gone nobody reaps the ended host, and endNow() waited its whole 30 s for a pid that was a zombie (w11543). */
-function withFakeHostAndSpawnThread(t: TestContext, end: () => Promise<void> | void) {
+function withFakeHostAndSpawnThread(t: TestContext, root: string, end: () => Promise<void> | void) {
   const prevFake = process.env.FF_AGENT_HOST_FAKE;
   process.env.FF_AGENT_HOST_FAKE = '1';
   useSpawnThread(true, () => {});
@@ -81,6 +86,7 @@ function withFakeHostAndSpawnThread(t: TestContext, end: () => Promise<void> | v
     useSpawnThread(false);
     if (prevFake === undefined) delete process.env.FF_AGENT_HOST_FAKE;
     else process.env.FF_AGENT_HOST_FAKE = prevFake;
+    removeTmp(path.dirname(root));
   });
 }
 
@@ -107,14 +113,14 @@ function makeSession(root: string, id: string, extra: Partial<HostDeps> = {}) {
 }
 
 test('w11342: agentHost.start() makes no synchronous file calls on the event loop when the spawn thread is on', { timeout: 60_000 }, async (t) => {
-  const root = tmp(t, 'no-sync-fs');
+  const root = tmp('no-sync-fs');
   // Pre-create an old host folder so rmSync has real work to do off-loop.
   const oldDir = path.join(root, 's1');
   fs.mkdirSync(oldDir, { recursive: true });
   fs.writeFileSync(path.join(oldDir, 'stale.txt'), 'old');
 
   const h = makeSession(root, 's1');
-  withFakeHostAndSpawnThread(t, async () => {
+  withFakeHostAndSpawnThread(t, root, async () => {
     await h.s.endNow('test cleanup');
     await h.s.settled();
   });
@@ -137,9 +143,9 @@ test('w11342: agentHost.start() makes no synchronous file calls on the event loo
 });
 
 test('w11342: commands sent straight after start() wait for the off-loop setup and arrive once, in order', { timeout: 60_000 }, async (t) => {
-  const root = tmp(t, 'order');
+  const root = tmp('order');
   const h = makeSession(root, 's2');
-  withFakeHostAndSpawnThread(t, async () => {
+  withFakeHostAndSpawnThread(t, root, async () => {
     await h.s.endNow('test cleanup');
     await h.s.settled();
   });
@@ -168,13 +174,13 @@ test('w11342: commands sent straight after start() wait for the off-loop setup a
 });
 
 test('w11342: a failed file write during off-loop start fails the start cleanly and does not leave it live or mid-turn', { timeout: 60_000 }, async (t) => {
-  const root = tmp(t, 'fail');
+  const root = tmp('fail');
   // Put a regular file where `hostsRoot` is so mkdirSync(<root>/s3) fails on the spawn thread.
   const blocker = path.join(root, 'not-a-dir');
   fs.writeFileSync(blocker, 'blocker');
 
   const h = makeSession(blocker, 's3');
-  withFakeHostAndSpawnThread(t, () => h.s.detach());
+  withFakeHostAndSpawnThread(t, root, () => h.s.detach());
 
   h.s.send('first', 'orchestrator');
   h.s.send('second', 'orchestrator');
@@ -195,9 +201,9 @@ test('w11342: a failed file write during off-loop start fails the start cleanly 
 });
 
 test('w11342: detach() while an off-loop start is in flight still flushes queued commands in order', { timeout: 60_000 }, async (t) => {
-  const root = tmp(t, 'detach');
+  const root = tmp('detach');
   const h = makeSession(root, 's4');
-  withFakeHostAndSpawnThread(t, async () => {
+  withFakeHostAndSpawnThread(t, root, async () => {
     await h.s.endNow('test cleanup');
     await h.s.settled();
   });

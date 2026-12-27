@@ -503,7 +503,9 @@ test("w1688: a worker that prints vault secrets, whatever they are called, leave
   const forms = (v: string) => [v, encodeURIComponent(v), Buffer.from(v).toString('base64').replace(/=+$/, '')];
   const leaks = (text: string) => [A, B].flatMap(forms).filter((f) => text.includes(f)).length;
   const filesIn = (dir: string): string[] => (fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.join(e.parentPath, e.name)) : []);
-  const readAll = (dir: string) => filesIn(dir).map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+  // Windows lets nobody else open the lock a running daemon holds; it has no text of a worker's in it.
+  const held = (f: string) => process.platform === 'win32' && path.basename(path.dirname(f)) === 'daemon-lock';
+  const readAll = (dir: string) => filesIn(dir).filter((f) => !held(f)).map((f) => fs.readFileSync(f, 'utf8')).join('\n');
 
   daemon();
   await until('online', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined, 60_000, logs);

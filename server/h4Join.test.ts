@@ -6,6 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { H4_REPORT, applyH4Split } from './h4FinalFactoryCell.ts';
@@ -359,10 +360,12 @@ describe('w11547: joining the hub and the Final Factory cell again', () => {
       fs.rmSync(hub, { recursive: true });
       fs.cpSync(saved, hub, { recursive: true, preserveTimestamps: true });
       const was = tree(hub);
-      const script = `import { joinH4Cell } from ${JSON.stringify(path.join(import.meta.dirname, 'h4Join.ts'))};
+      const script = `import { joinH4Cell } from ${JSON.stringify(pathToFileURL(path.join(import.meta.dirname, 'h4Join.ts')).href)};
         joinH4Cell(${JSON.stringify(hub)}, ${JSON.stringify(cell)}, { now: new Date(${JSON.stringify(now)}), onStep: (n) => { if (n === ${at}) process.kill(process.pid, 'SIGKILL'); } });`;
       const p = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
-      assert.equal(p.signal, 'SIGKILL', p.stderr);
+      // Windows has no signals: a process that kills itself so ends with code 1 and says nothing.
+      if (process.platform === 'win32') assert.deepEqual([p.status, p.stderr], [1, '']);
+      else assert.equal(p.signal, 'SIGKILL', p.stderr);
       assert.notDeepEqual(tree(hub), was, `step ${at} had changed something`);
       joinH4Cell(hub, cell, { now: new Date(now) });
       assert.deepEqual(tree(hub), whole, `killed after step ${at} of ${steps}`);

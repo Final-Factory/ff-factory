@@ -267,10 +267,14 @@ on:
         description: Every test file, as the daily run does
         type: boolean
         default: false
+      files:
+        description: Only these test files, separated by spaces (to try a Windows fix without the whole suite)
+        type: string
+        default: ''
 
 concurrency:
   # The daily or a dispatched whole-suite run in a group of its own, so it never cancels a push's run on main.
-  group: windows-${{ github.event.pull_request.number || github.ref }}-${{ (github.event_name == 'schedule' || inputs.all) && 'all' || 'listed' }}
+  group: windows-${{ github.event.pull_request.number || github.ref }}-${{ (github.event_name == 'schedule' || inputs.all) && 'all' || inputs.files && 'files' || 'listed' }}
   cancel-in-progress: true
 
 permissions:
@@ -291,13 +295,17 @@ jobs:
     # w11650: the listed files in six shards too. The list had grown to 157 files, and a quarter's whole job took 4.3-8.6 min
     # on green pull requests of 2026-12-27 against the step's 8 min watchdog, which ended a shard with no test failing (run
     # 52066325235).
-    name: Windows tests (${{ (github.event_name == 'schedule' || inputs.all) && 'the whole suite, ' || '' }}${{ matrix.shard }}/6)
+    # w11713: the whole suite in ten. In six, three shards were still running tests at the 20 min watchdog (run 52127520479,
+    # 2026-12-27, 1,313 files; the other three took 13-17 min).
+    # Its watchdog is 27 min, 1.4x the slowest green shard of ten: the slowest took 18.1 and 19.0 min (runs 52136815578 and
+    # 52133797372), and the same shard differed by up to 9 min between the two.
+    name: Windows tests (${{ (github.event_name == 'schedule' || inputs.all) && 'the whole suite, ' || inputs.files && 'chosen files, ' || '' }}${{ matrix.shard }}/${{ (github.event_name == 'schedule' || inputs.all) && 10 || inputs.files && 1 || 6 }})
     runs-on: windows-latest
-    timeout-minutes: 27
+    timeout-minutes: 34
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: ${{ fromJSON((github.event_name == 'schedule' || inputs.all) && '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]' || inputs.files && '[1]' || '[1, 2, 3, 4, 5, 6]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -324,19 +332,28 @@ jobs:
         # pull requests' shard 1 took 402-466 s (runs 52128565022, 52126593196, 52123124296), and w11712's was ended at 480 s with every
         # test passing and its last file near its end (run 52130369295). scripts/testEnv.ts first, as
         # `npm test` loads it on a worker's machine (w6273): with it no test's git asks the runner's credential manager.
-        timeout-minutes: 22
+        timeout-minutes: 29
         shell: bash
         env:
           ALL: ${{ github.event_name == 'schedule' || inputs.all }}
+          FILES: ${{ inputs.files }}
           FF_TEST_FILE_TIMES: ${{ runner.temp }}/file-times.json
         run: |
-          shard=(--test-shard=${{ matrix.shard }}/6)
+          shard=(--test-shard=${{ matrix.shard }}/${{ strategy.job-total }})
           if [ "$ALL" = true ]; then
-            files=(server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts)
+            # w11713: node gets the patterns, quoted, and finds the files itself (the same files, dealt out the same way).
+            # Windows takes 32,767 characters on one command line: the list outgrew that, and from 2026-12-25 no shard
+            # started node ("Argument list too long").
+            files=('server/*.test.ts' 'scripts/*.test.ts' 'scripts/worker/*.test.ts' 'machine/*.test.ts')
+            n=$(printf '%s\n' ${files[@]} | wc -l)
+          elif [ -n "$FILES" ]; then
+            read -ra files <<< "$FILES"
+            n=${#files[@]}
           else
             mapfile -t files < <(grep -vE '^\s*(#|$)' .github/windows-tests.txt | cut -d'|' -f1 | tr -d ' ')
+            n=${#files[@]}
           fi
-          echo "${#files[@]} test files ${shard[*]}"
+          echo "$n test files ${shard[*]}"
           # w6835: the tests' temp folder is a fresh one, so the next step can count what the suite leaves behind in it. It
           # sits inside the runner's own TEMP, whose permissions it inherits: under $RUNNER_TEMP (D:\a\_temp) the w5717
           # test's Low probe was refused the rename it must show (server/toolsLabelsWin.test.ts:103, run 46193757772).
@@ -345,7 +362,7 @@ jobs:
           echo "FF_TESTS_TMP=$d" >> "$GITHUB_ENV"
           t="$(cygpath -w "$d")"
           export TEMP="$t" TMP="$t" TMPDIR="$t"
-          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 20 || echo 11) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
+          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] || [ -n "$FILES" ] && echo 27 || echo 11) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
       - name: Nothing left in the tests' temp folder
         # w6835: a full Windows run with a fresh TEMP leaves 0 entries (w6476 made it so, PR #1498; freezeWatch and the
         # ffbox tests slipped back). Each entry is a test's folder or file that no teardown removed: use server/testTmp.ts.
@@ -355,7 +372,7 @@ jobs:
           left="$(ls -A "$FF_TESTS_TMP" 2>/dev/null)"
           n=$(printf '%s' "$left" | grep -c . || true)
           echo "$n entries left in the tests' temp folder"
-          [ "$n" = 0 ] || { echo "$left" | head -50; echo "::error::$n entries left in the tests' temp folder (w6835)"; exit 1; }
+          [ "$n" = 0 ] || { echo "$left" | head -50; (cd "$FF_TESTS_TMP" && find . -mindepth 2 -maxdepth 4 | head -60); echo "::error::$n entries left in the tests' temp folder (w6835)"; exit 1; }
       - name: The repo is as checked out
         # w6864: a test's PowerShell wrote Microsoft/Windows/PowerShell/ModuleAnalysisCache into the repo, and it was committed
         # (ab9e9042). Every file a test writes belongs in its temp folder (server/testTmp.ts), never in the checkout.

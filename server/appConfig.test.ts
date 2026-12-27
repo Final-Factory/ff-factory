@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { tmpDir } from './testTmp.ts';
 import { OWNER_ONLY_KEYS, SETTABLE_KEYS, checkReviewers, normalizeSetting, readBackSetting, setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
 import { githubFromVault, githubVaultOnly } from './githubTokens.ts';
 import { FFBOX_HASH_FILE, ffboxTokenHash } from './configMigration.ts';
@@ -429,7 +430,7 @@ test("w11574: intake.bugThreads.coverage.file is a live off switch that keeps th
   assert.equal(normalizeSetting('intake.bugThreads.coverage.file', 'false'), false);
   assert.equal(normalizeSetting('intake.bugThreads.coverage.file', true), true);
   assert.throws(() => normalizeSetting('intake.bugThreads.coverage.file', 'yes'), /is true or false/);
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-bugthreads-')), 'config.json');
+  const file = path.join(tmpDir('ff-bugthreads-'), 'config.json');
   const intake = { bugThreads: { windowDays: 3, coverage: { perDay: 4 } } };
   fs.writeFileSync(file, JSON.stringify({ intake }));
   const cfg = { intake: structuredClone(intake) } as unknown as Config;
