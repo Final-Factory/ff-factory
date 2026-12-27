@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
+import { tmpDir } from './testTmp.ts';
 import { FILE_WRITES, overlap } from './fileWriteOps.ts';
 import { WriteLane, withPending } from './writeLane.ts';
 
@@ -15,8 +15,7 @@ const SHORT = { refusedMs: 2500, startMs: 1500 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function folder(t: TestContext) {
-  const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-writes-')));
-  t.after(() => fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const d = fs.realpathSync.native(tmpDir('ff-writes-', t));
   return d;
 }
 
@@ -519,7 +518,8 @@ if (${JSON.stringify(mode)} === 'deploy') {
     assert.equal(dn.pending?.update, true, `${mode}: deploy-notice.json pending preserved`);
     if (mode === 'deploy') assert.ok(fs.existsSync(path.join(dir, 'update.request')), 'deploy wrote update.request');
   };
-  await Promise.all([runCase('sigterm'), runCase('deploy')]);
+  // Windows has no signals: kill('SIGTERM') ends the process at once, so only the deploy's restart is looked at there (w11713).
+  await Promise.all([...(process.platform === 'win32' ? [] : [runCase('sigterm')]), runCase('deploy')]);
 
   // Verify server/index.ts stopServer wires SIGTERM/deploy shutdown through close/flush + fileWrites.settleSync() before process.exit(0).
   const idx = fs.readFileSync(path.join(import.meta.dirname, 'index.ts'), 'utf8');

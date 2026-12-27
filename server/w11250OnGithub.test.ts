@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { tmpDir } from './testTmp.ts';
 import { CHECK_MS, LIGHT_DIR, LightFolders, onlyHere, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
 import { ancestorsKept, forgetAncestors, githubAsker, githubSlug, keepAncestorsIn, onGithub, type AskGithub, type GithubAnswer } from '../machine/onGithub.ts';
 import { GITHUB_LATER, UNCHECKED } from '../shared/folderState.ts';
@@ -336,8 +337,7 @@ test('w11250: more saved commits than one check asks about are done at the next,
 });
 
 test('w11250: what GitHub proved outlives a daemon restart, and only while a remote lists the tip', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-kept-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = tmpDir('ff-kept-', t);
   const file = path.join(dir, 'saved.txt');
   const restart = async () => {
     await ancestorsKept();

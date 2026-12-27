@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { tmpDir } from '../server/testTmp.ts';
 import { installMktempShim, mktempShimText } from './mktempShim.ts';
 
-const dir = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'w11505-mktemp-')));
+const dir = () => fs.realpathSync(tmpDir('w11505-mktemp-'));
 
 test('w11505: the shim is written on macOS over the system mktemp only, and never over a file that is not ours', () => {
   const bin = dir();
