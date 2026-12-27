@@ -81,7 +81,8 @@ function legal(t: { after: (fn: () => void) => void }, o: { dispatcher?: string;
   const agents = new Agents(cfg, store, sessions, new MachineManager(cfg, store, sessions), new Identity(cfg, () => PEOPLE));
   setVaultContext({ vault, payer: () => 'ben', poolOf: (u) => agents.poolOf(u), usageOf: (fp) => usage(nameOf.get(fp)!), agyPath: () => '/opt/agy' } as VaultContext);
   agents.agyQuota = () => (googleOut ? { out: googleOut } : { resetsAt: new Date(Date.now() + 3 * DAY).toISOString(), score: 1, hasSessionLimit: true });
-  agents.tokenOwner = (account) => vault.accountEntry(account)?.owner;
+  agents.tokenOwner = (account) => (account.startsWith('token:') ? vault.accountEntry(account)?.owner : undefined);
+  agents.tokenServes = (account, person) => vault.claudeServes(account, person, agents.poolOf(person));
   if (o.list !== null) agents.setModelList('ben', 'dispatcher', o.list ?? { primary: ['opus'], fallback: [NEON] }, page('Ben'));
   // as index.ts dispatcherMoveWhy: the move check reads the same account rule
   const move = (name: string) => {
@@ -204,14 +205,14 @@ test('w11700: a person\'s own orchestrator: its list, its start and its move che
   const w = legal(t);
   w.agents.setModelList('ben', 'chat', { primary: ['opus'], fallback: [NEON] }, page('Ben'));
   const r = w.agents.resolveModels('chat', 'ben');
-  const env = w.agents.orchestratorEnv('ben', 'ben-chat');
+  const env = w.agents.orchestratorEnv({ userId: 'ben', displayName: 'Ben' }, 'ben-chat');
   assert.equal(r.model, 'opus');
   assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, claudeToken('vault-lothsahn-1'), 'a person may use a shared token');
   const h = w.live('vault-lothsahn-1');
-  Object.assign(h.info, { orchestratorRole: undefined, requestedBy: { userId: 'ben', displayName: 'Ben' } });
-  assert.equal(w.agents.orchestrators.ownerOf(h.info), 'ben');
+  Object.assign(h.info, { orchestratorRole: 'personal', requestedBy: { userId: 'ben', displayName: 'Ben' } });
+  assert.equal(w.agents.orchestrators.ownerOf(h.info)?.userId, 'ben');
   assert.equal(w.nextMessage(h), undefined, 'so it is not stopped for it');
   w.refused.add('vault-lothsahn-1');
   assert.match(w.nextMessage(h) ?? '', /its model list picks gemini-4-neon now/);
-  assert.equal(w.agents.orchestratorEnv('ben', 'ben-chat').FF_AGY_BUNDLE, bundle('vault-ben-gemini-1'));
+  assert.equal(w.agents.orchestratorEnv({ userId: 'ben', displayName: 'Ben' }, 'ben-chat').FF_AGY_BUNDLE, bundle('vault-ben-gemini-1'));
 });
