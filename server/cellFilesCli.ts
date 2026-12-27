@@ -6,8 +6,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ATTACHMENT_DEFAULTS } from './attachments.ts';
-import { DEFAULT_CLEANUP } from './config.ts';
+import { retentionSettings } from './retention.ts';
 import { dataGuardSettings, diskOf } from './dataGuard.ts';
 import { guardRecord } from './h4Chats.ts';
 import { readTombstone } from './mediaRetention.ts';
@@ -50,12 +49,14 @@ function deletedChats(data: string) {
 export function cellFiles(root: string, all = false) {
   const data = path.join(root, 'data');
   const cfg = readJson<{ dataGuard?: object; attachments?: { retentionDays?: number }; hostGuard?: { cleanup?: { mediaDays?: number } } }>(path.join(root, 'config', 'config.json')) ?? {};
+  const rule = retentionSettings(cfg);
+  const general = rule.delete ? rule.days : 0;
   const deleted = deletedChats(data);
   const disk = diskOf(root);
   return {
     folders: Object.fromEntries(Object.entries(FOLDERS).map(([k, rel]) => [k, count(path.join(root, rel))])),
     diskUsedPercent: disk && Math.round((disk.usedBytes / disk.totalBytes) * 1000) / 10,
-    settings: { dataGuard: dataGuardSettings(cfg), mediaDays: cfg.hostGuard?.cleanup?.mediaDays ?? DEFAULT_CLEANUP.mediaDays, attachmentDays: cfg.attachments?.retentionDays ?? ATTACHMENT_DEFAULTS.retentionDays },
+    settings: { dataGuard: dataGuardSettings(cfg), mediaDays: rule.mediaDays ?? general, attachmentDays: rule.attachmentDays ?? general },
     // A chat that was deleted and restored since is still in the guard's record.
     chatsDeletedByTheGuard: deleted.length,
     ...(all ? { deleted } : { newestDeleted: deleted.slice(0, 5) }),

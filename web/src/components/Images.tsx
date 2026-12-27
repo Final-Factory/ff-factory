@@ -32,7 +32,7 @@ export function PreviewVideo({ src, onBroken }: { src: string; onBroken: () => v
 
 /**
  * Why a clip is gone when the portal's media retention removed it (w2268): the server answers 410 with the words to show,
- * "[video removed after 14 days]". undefined for anything else (a machine away, a file never there). A removed still
+ * "[video removed: clip.mp4, 27 Jan 2027, unused for 30 days]". undefined for anything else (a machine away, a file never there). A removed still
  * needs none of this: its URL answers a placeholder image with the same words.
  */
 export async function removedReason(src: string): Promise<string | undefined> {

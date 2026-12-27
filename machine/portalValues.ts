@@ -118,6 +118,7 @@ const LOOKS: { [T in ToDaemon['type']]: Look<T> } = {
   cleanup_config: null,
   // Its lists of ids are only compared with the names of folders found here. Its pool is looked at apart (poolRootProblem):
   // refusing the whole message would take the computer away from its portal.
+  marked: null,
   welcome: null,
   resumable: null,
   // A reason to show and a time (w11545).

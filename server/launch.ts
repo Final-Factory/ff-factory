@@ -32,6 +32,12 @@ import { REPORT_KINDS } from '../shared/types.ts';
 import { MAX_REPORT_BODY } from './reports.ts';
 import { QUERIES as TEST_HISTORY_QUERIES, SOURCES as TEST_HISTORY_SOURCES } from './testHistory.ts';
 
+/**
+ * w11647 (lothsahn: "Keep all transcript text"): Claude Code deletes a computer's own transcripts this many days after their last
+ * change, 30 by default, each time a session starts. Its settings reference gives 3650 as the value that keeps them (0 is refused).
+ */
+export const KEEP_TRANSCRIPT_DAYS = 3650;
+
 /** list_reports' filters (w2541), for workers and orchestrators alike. */
 export const REPORT_FILTER = {
   query: z.string().max(200).optional().describe('Words that must all be in its title, text, kind, request or operators.'),
@@ -881,7 +887,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     systemPrompt: { type: 'preset', preset: 'claude_code', append: spec.append },
     ...(spec.tools ? { tools: spec.tools } : {}),
     ...(spec.disallowedTools ? { disallowedTools: spec.disallowedTools } : {}),
-    ...(spec.settings ? { settings: spec.settings } : {}),
+    settings: { cleanupPeriodDays: KEEP_TRANSCRIPT_DAYS, ...spec.settings },
     strictMcpConfig: spec.strictMcp,
     mcpServers,
     ...(spec.maxBudgetUsd !== undefined ? { maxBudgetUsd: spec.maxBudgetUsd } : {}),

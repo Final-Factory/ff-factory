@@ -20,6 +20,8 @@ import { tmpDir } from './testTmp.ts';
 /** The data guard's live settings, the pause of a project's move, its deletion record and the pictures it keeps (w11603). */
 
 const DAY = 86_400_000;
+/** A portal a person set to delete chats (w11647: none does by default). */
+const DELETES = { ...DATA_GUARD_DEFAULTS, deleteChats: true };
 const T0 = Date.parse('2026-12-26T18:00:00Z');
 const PNG = Buffer.from('89504e47', 'hex');
 const GB = 1024 ** 3;
@@ -85,7 +87,7 @@ function hub() {
     has: (id: string) => fs.existsSync(path.join(transcripts, `${id}.jsonl`)) || fs.existsSync(path.join(transcripts, `${id}.jsonl.gz`)),
     pictures: (id: string) => (fs.existsSync(path.join(uploads, id)) ? fs.readdirSync(path.join(uploads, id)).sort() : []),
     pass: (o: { config?: typeof DATA_GUARD_DEFAULTS; move?: { until: number }; used?: number } = {}) =>
-      runDataGuard({ dir: transcripts, spend, store, config: o.config ?? DATA_GUARD_DEFAULTS, move: o.move, now: T0, disk: () => ({ usedBytes: (o.used ?? 84) * GB, totalBytes: 100 * GB }) }),
+      runDataGuard({ dir: transcripts, spend, store, config: o.config ?? DELETES, move: o.move, now: T0, disk: () => ({ usedBytes: (o.used ?? 84) * GB, totalBytes: 100 * GB }) }),
   };
 }
 
@@ -111,6 +113,9 @@ for (const cellMode of [undefined, { project: 'final-factory' }]) {
     assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).dataGuard.deleteChats, false, 'kept across a restart');
 
     setAppConfig(file, cfg, 'dataGuard.deleteChats', null);
+    assert.equal((await w.pass({ config: dataGuardSettings(cfg), used: 97 })).pruned, 0, 'the default keeps every chat (w11647)');
+
+    setAppConfig(file, cfg, 'dataGuard.deleteChats', true);
     setAppConfig(file, cfg, 'dataGuard.retainDays', 3650);
     assert.equal((await w.pass({ config: dataGuardSettings(cfg) })).pruned, 0, 'a longer retention covers both paths too');
 
@@ -134,7 +139,26 @@ test('the guard settings: what set_app_config refuses, and a hand-written "false
   assert.throws(() => normalizeSetting('dataGuard.movePauseDays', 61, cfg), /1 to 60/);
   assert.equal(normalizeSetting('dataGuard.movePauseDays', 0, cfg), 0);
   assert.equal(dataGuardSettings({ dataGuard: { deleteChats: 'false' as unknown as boolean } }).deleteChats, false);
-  assert.deepEqual([dataGuardSettings({}).retainDays, dataGuardSettings({}).pruneAtUsedPercent, dataGuardSettings({}).deleteChats], [7, 75, true]);
+  assert.deepEqual([dataGuardSettings({}).retainDays, dataGuardSettings({}).pruneAtUsedPercent, dataGuardSettings({}).deleteChats], [7, 75, false]);
+  assert.equal(dataGuardSettings({ dataGuard: { deleteChats: 'true' as unknown as boolean } }).deleteChats, false, 'only a real true deletes');
+});
+
+test('w11647: with the defaults a chat older than any limit keeps every byte of its text, compressed or not, however full the disk', async () => {
+  const w = hub();
+  w.chat('ancient');
+  w.chat('removed', { removed: true });
+  const ages = 1500 * DAY;
+  const text = (id: string) => {
+    const f = path.join(w.transcripts, `${id}.jsonl`);
+    return fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : zlib.gunzipSync(fs.readFileSync(`${f}.gz`)).toString('utf8');
+  };
+  for (const id of ['ancient', 'removed']) fs.utimesSync(path.join(w.transcripts, `${id}.jsonl`), (T0 - ages) / 1000, (T0 - ages) / 1000);
+  const before = ['ancient', 'removed'].map(text);
+  for (const used of [50, 84, 99]) {
+    const run = await w.pass({ config: dataGuardSettings(undefined), used });
+    assert.equal(run.pruned, 0, `${used}%`);
+  }
+  assert.deepEqual(['ancient', 'removed'].map(text), before);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------

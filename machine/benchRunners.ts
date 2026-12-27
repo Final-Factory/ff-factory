@@ -235,6 +235,8 @@ export interface BenchRunnersDeps {
   owns?(root: string): boolean;
   /** Listener pids the load gate or a person's hold suspended (machine/loadRunners.ts, w5916): left to it, never continued here. */
   othersPaused?(): Set<number>;
+  /** w11667: at the turn's end, whether the load gate keeps this paused listener suspended (a hold, a pause, the ci_runners setting): it is its own then. */
+  takeOver?(pid: number, root: string): boolean;
   /**
    * w9960: mark the ticket a CI job started in (writeCiStarted): the game repo's `bench_queue.py timed` reads the mark and
    * warns its holder to drop the samples timed since. Answers why it could not be written, nothing when written.
@@ -336,6 +338,10 @@ export class BenchRunners {
       for (const p of this.st.paused) {
         // the pid may be another program's after a reboot: only a listener of that runner is continued
         if (!listening.has(`${p.pid} ${p.root}`)) continue;
+        if (this.d.takeOver?.(p.pid, p.root)) {
+          this.d.log(`bench runners: ${this.st.ticket ?? 'the turn'} ended: runner ${p.root} (listener pid ${p.pid}) stays suspended: a hold, a pause or the ci_runners setting keeps it off (w11667)`);
+          continue;
+        }
         const err = await this.d.signal(p.pid, 'SIGCONT');
         this.d.log(`bench runners: ${this.st.ticket ?? 'the turn'} ended: runner ${p.root} (listener pid ${p.pid}) ${err ? `could not be continued: ${err}` : 'continued: it takes CI jobs again'}`);
       }
