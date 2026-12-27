@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { callReadings, toolInputOf, toolNameOf } from './agyQuery.ts';
-import { FolderTrail, type Place } from './shellSteps.ts';
+import { FolderTrail, startedSteps, type Place } from './shellSteps.ts';
 import { checkShell, type ShellContext } from './guard.ts';
 import { OWNER_ONLY_REPOS } from './githubAuthority.ts';
 
@@ -262,4 +262,34 @@ test('w11721: the folders a shell can go back to, move by move', () => {
   outer.move(['pushd', 'a'], { dir: 'start' }, (dir) => ({ dir }));
   outer.copy().move(['popd'], { dir: 'a' }, (dir) => ({ dir }));
   assert.deepEqual(outer.move(['popd'], { dir: 'a' }, (dir) => ({ dir })), { dir: 'start' }, "a subshell's return is its own");
+});
+
+test('w11721: text that may not reach a shell takes back no refusal', () => {
+  // `@@` is the folder the text names, `@` the one the shell stays in.
+  const both = (cmds: string[]) => {
+    const as = (stay: string) => cmds.map((c) => c.replaceAll('@@', 'V:/w/ffu').replaceAll('@', `V:/w/${stay}`));
+    assert.deepEqual(passing(as('ff')), []);
+    assert.deepEqual(refused(as('ffu')), []);
+  };
+  both([
+    '. cd @; "cd @@" | ? { $false } | iex; git push origin HEAD',
+    '. cd @; "cd @@" | Select-Object -Skip 1 | iex; ff-pr push',
+    '. cd @; if ($false) { "cd @@" | iex }; ff-pr push',
+    '. cd @; "cd @@" | iex; ff-pr push',
+    `. cd @; iex "cd @@; it's"; ff-pr push`,
+    `$x=pushd @ -PassThru; iex "cd @@; it's"; git push origin HEAD`,
+    '. cd @; iex "`ncd @@"; ff-pr push',
+  ]);
+});
+
+test('w11721: long text built line by line passes, and is judged when a shell gets it', () => {
+  const lines = (first: string, use: string) => `$s = '${first}'\n${'$s += "<tr><td>worker</td><td>12</td><td>refused</td></tr>`n"\n'.repeat(200)}${use}`;
+  const here = (n: number) => `$s = @'\n${'plain words\n'.repeat(n)}'@\nSet-Content -Path x.txt -Value $s`;
+  assert.deepEqual(refused([lines('', 'Set-Content -Path x.txt -Value $s'), here(21_000)]), []);
+  // A write in `$s += …` is refused by the older readings whatever the folder, so what is read is looked at here.
+  const read = startedSteps("$s = 'cd V:/w/ffu;'; $s += ' git status'; $s | pwsh", 'PowerShell');
+  assert.ok(Array.isArray(read) && read.some((s) => s.words?.join(' ') === 'cd V:/w/ffu') && read.some((s) => s.words?.join(' ') === 'git status'));
+  assert.match(checkShell(`$s = 'git status;'; ${'$s = $(echo $s $s); '.repeat(13)}echo ${'$s '.repeat(9000)}| pwsh`, ctx) ?? '', /million characters/);
+  assert.match(checkShell(`printf '${'x'.repeat(20_000)}%.0s' ${'1 '.repeat(40_000)}| bash`, { ...ctx, shell: 'Bash' }) ?? '', /million characters/);
+  assert.equal(inBash(['echo "cd V:/w/ff; ff-pr push" | { bash; }', 'echo "cd V:/w/ffu; ff-pr push" | { bash; }']).length, 1);
 });

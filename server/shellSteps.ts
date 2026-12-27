@@ -45,9 +45,15 @@ const MAX_DEPTH = 12;
 /** The characters of kept and piped text startedSteps reads for one command: text built from itself doubles with every step. */
 const MAX_TEXT = 1_000_000;
 let textRead = 0;
+/** Whether startedSteps reads as it did before w11721, which guard.ts judges too: what that refused stays refused. */
+let older = false;
 const spend = (texts: readonly string[]) => {
   for (const t of texts) textRead += t.length;
   if (textRead > MAX_TEXT) throw new TooMuch();
+};
+const fits = (texts: readonly string[]) => {
+  let n = textRead;
+  for (const t of texts) if ((n += t.length) > MAX_TEXT) throw new TooMuch();
 };
 
 /** The text does not parse: an open quote, or nesting deeper than anything a worker writes. */
@@ -75,8 +81,9 @@ export function shellSteps(command: string, shell: 'Bash' | 'PowerShell' = 'Bash
  * step of its own, in the folder it is told to run in, and what PowerShell assigns or returns is a command. `'too deep'`
  * when they nest further than this follows, `'too much'` when the texts they are given add up to more than it reads.
  */
-export function startedSteps(command: string, shell: 'Bash' | 'PowerShell' = 'Bash'): ShellStep[] | 'too deep' | 'too much' | undefined {
+export function startedSteps(command: string, shell: 'Bash' | 'PowerShell' = 'Bash', asBefore = false): ShellStep[] | 'too deep' | 'too much' | undefined {
   textRead = 0;
+  older = asBefore;
   try {
     return shell === 'PowerShell' ? new PowerShellReader(command.replace(HERE_CALL, '$PWD'), 0, true).read() : new BashReader(command, 0, true).read();
   } catch (e) {
@@ -238,7 +245,7 @@ abstract class Reader {
 
   /** After the command before a `|`: what it prints is the next one's input. */
   protected pipe(): void {
-    if (!this.started) return;
+    if (!this.started || older) return;
     this.input = this.printed ?? (this.held.length ? [this.held.join('\n')] : undefined);
     this.printed = undefined;
     this.held = [];
@@ -312,6 +319,7 @@ abstract class Reader {
 
   /** Keeps what a command prints, when its text shows it. */
   private prints(all: readonly string[], quoted: readonly boolean[], held: readonly string[], input: readonly string[] | undefined): void {
+    if (older) return;
     // `{ …` and `while …` give their commands what they read; after `}` or `done` the whole group's texts are piped.
     if (input && /^(?:\{|while|until|if|for)$/.test(all[0])) this.stdin = input;
     if (all.length === 1 && /^(?:\}|done|fi|esac)$/.test(all[0])) {
@@ -325,7 +333,7 @@ abstract class Reader {
     const kept = this.assigned(words, quoted.slice(first), held);
     if (kept) {
       // `$x = 'text' | pwsh` pipes the text: what is piped on is the right side, which prints nothing by itself.
-      this.printed = kept.filter((t) => t.trim());
+      this.printed = [...new Set(kept)].filter((t) => t.trim());
       spend(this.printed);
       return;
     }
@@ -352,7 +360,7 @@ abstract class Reader {
 
   /** The commands a shell reads from its standard input: `echo "…" | bash`, `"…" | pwsh -WorkingDirectory <dir>`, `… | iex`. */
   private fed(words: readonly string[], input: readonly string[] | undefined): ShellStep[] {
-    const name = input && readsInput(words);
+    const name = !older && input && readsInput(words);
     if (!name) return [];
     spend(input);
     const shell = SHELLS.test(name) ? 'Bash' : 'PowerShell';
@@ -421,8 +429,8 @@ abstract class Reader {
     try {
       return reader.read();
     } catch (e) {
-      // The text reading still judges it. w11721: a shell runs the commands before the one that does not parse.
-      if (e instanceof Unread) return this.started ? reader.out : [];
+      // The text reading still judges it. w11721: Bash runs the commands before the one that does not parse; PowerShell runs none, which the older reading covers.
+      if (e instanceof Unread) return this.started && !older ? reader.out : [];
       throw e;
     }
   }
@@ -496,6 +504,7 @@ function printfText(args: readonly string[]): string {
       return kind === 'b' ? unescaped(v) : v;
     });
     if (used === before) break;
+    if (out.length > MAX_TEXT) throw new TooMuch();
   } while (used < values.length);
   return out;
 }
@@ -964,7 +973,7 @@ class PowerShellReader extends Reader {
       const at = /^[$[]/.test(words[0]) ? words.findIndex((w) => w.includes('=')) : -1;
       const glued = at < 0 ? '' : words[at].slice(words[at].indexOf('=') + 1);
       const right = [...(glued ? [glued] : []), ...words.slice(at + 1)];
-      if (at < 0 || (right.length < 2 && !POPS.test(programOf(right[0] ?? '')))) return [...parts, { words, bare }];
+      if (at < 0 || (right.length < 2 && (older || !POPS.test(programOf(right[0] ?? ''))))) return [...parts, { words, bare }];
       parts.push({ words: words.slice(0, glued ? at + 1 : at + 2), bare });
       words = right;
     }
@@ -976,7 +985,8 @@ class PowerShellReader extends Reader {
     if (!/^\$[\w:{}]+$/.test(name)) return undefined;
     const text = held.join('\n');
     const all = glued?.[2] || (!glued && words[1] === '+=') ? (this.texts.get(textKey(name)) ?? '') + text : text;
-    spend([all]);
+    fits([all]);
+    spend([text]);
     const at = glued ? (glued[3] ? 0 : 1) : 2;
     const right = glued?.[3] ? [glued[3], ...words.slice(1)] : words.slice(at);
     const value = this.value(right, !!glued?.[3] || quoted[at], held);
@@ -993,7 +1003,11 @@ class PowerShellReader extends Reader {
   protected override printedText(words: readonly string[], literal: boolean, held: readonly string[]): string[] | undefined {
     const at = /^\$[\w:{}]+$/.test(words[0] ?? '');
     const known = words.map((w) => this.texts.get(textKey(w)) || undefined);
-    if (known.some((t) => t !== undefined) && (at || /^(?:echo|write|write-output)$/i.test(words[0]))) return [words.map((w, i) => known[i] ?? w).slice(at ? 0 : 1).join(' ')];
+    if (known.some((t) => t !== undefined) && (at || /^(?:echo|write|write-output)$/i.test(words[0]))) {
+      const said = words.map((w, i) => known[i] ?? w).slice(at ? 0 : 1);
+      fits(said);
+      return [said.join(' ')];
+    }
     return literal || (words[0]?.startsWith(OUTPUT) && held.length) ? [held.join('\n'), held.join(''), words.join(' ')].filter((t) => !t.startsWith(OUTPUT)) : undefined;
   }
 
@@ -1133,7 +1147,7 @@ class PowerShellReader extends Reader {
     const { s } = this;
     if (s[this.i] === '`') {
       const next = s[this.i + 1] ?? '';
-      this.add((this.started && PS_ESCAPES[next]) || next);
+      this.add((this.started && !older && PS_ESCAPES[next]) || next);
       this.i += 2;
     } else if (s[this.i] === '$' && s[this.i + 1] === '(') {
       this.i += 2;

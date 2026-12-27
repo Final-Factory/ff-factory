@@ -2688,8 +2688,12 @@ function checkReading(command: string, ctx: ShellContext | undefined, ps: boolea
     const stepped = again(steps);
     if (stepped) return stepped;
     // w11681: and with what it starts, in the folder it starts it in.
+    // First as it was read before w11721, so that text which only may reach a shell takes back no refusal.
+    const before = startedSteps(text, ctx?.shell, true);
+    const refusedBefore = Array.isArray(before) && !sameSteps(before, steps) ? again(before) : undefined;
+    if (refusedBefore) return refusedBefore;
     const started = startedSteps(text, ctx?.shell);
-    if (started === 'too deep') return 'A command that starts commands more than 12 deep is refused (w11681): the check does not follow it that far. Run the inner command on its own.';
+    if (started === 'too deep' || before === 'too deep') return 'A command that starts commands more than 12 deep is refused (w11681): the check does not follow it that far. Run the inner command on its own.';
     if (started === 'too much') return 'A command that builds or pipes more than a million characters of text in itself is refused (w11721): the check does not read that much. Put the text in a file and run that.';
     // w11721: and back in the folders it returns to. A second look, since a return may not run (a branch, a failed command).
     return started && (!sameSteps(started, steps) || goesBack(started)) ? again(started) ?? again(started, true) : undefined;
