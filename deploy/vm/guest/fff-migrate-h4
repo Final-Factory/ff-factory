@@ -820,7 +820,7 @@ wait_media_locks() {
   for f in "$DATA/media-deletion.lock" "$FF_CELL_ROOT/data/media-deletion.lock"; do
     while [ -f "$f" ]; do
       pid=$(jq -r '.pid // empty' "$f" 2>/dev/null) || pid=""
-      [[ $pid =~ ^[0-9]+$ ]] && pid_there "$pid" || break
+      if ! [[ $pid =~ ^[0-9]+$ ]] || ! pid_there "$pid"; then break; fi
       # Another process may have its number by now.
       began=$(jq -r '.began // empty' "$f" 2>/dev/null) || began=""
       now=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f20) || now=""

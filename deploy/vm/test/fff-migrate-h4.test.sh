@@ -576,7 +576,7 @@ log_when_held() {
   mkdir -p "$W/srv/fff/data/h4-duplicates"
   echo '{"state":"removed"}' >"$W/srv/fff/data/h4-duplicates/removed.jsonl"
 }
-matches "^create final-factory --port " "$W/cell.log" && ! matches "^archive" "$W/cell.log" || fail "a rollback held off left the cell down"
+{ matches "^create final-factory --port " "$W/cell.log" && ! matches "^archive" "$W/cell.log"; } || fail "a rollback held off left the cell down"
 [ -f "$W/units/fff-portal.service" ] && [ ! -e "$W/run/portal.hold" ] && [ ! -e "$W/srv/fff/data/migrate-h4.mutating" ] || fail "a rollback held off left the portal down or held"
 ! compgen -G "$W/srv/fff/.h4-undo.*/data" >/dev/null || fail "a rollback held off left a snapshot"
 # A batch that begins the log of what went while the rollback waits for it: put back, the hub still has that log.
@@ -670,7 +670,7 @@ cp "$W/etc/final-factory/cell.json" "$W/cell.before"
 : >"$W/cell.log"
 for bad in "$W/no-backup" ""; do
   if out=$(h4 rollback --restore-backup "$bad" --by ben); then fail "--restore-backup '$bad' ran: $out"; fi
-  [ ! -s "$W/cell.log" ] && cmp -s "$W/cell.before" "$W/etc/final-factory/cell.json" || fail "--restore-backup '$bad' archived the cell before it looked for the folder: $out"
+  { [ ! -s "$W/cell.log" ] && cmp -s "$W/cell.before" "$W/etc/final-factory/cell.json"; } || fail "--restore-backup '$bad' archived the cell before it looked for the folder: $out"
   [ "$sum0" = "$(hub_sum)" ] && [ ! -e "$W/srv/fff/data/migrate-h4.mutating" ] || fail "--restore-backup '$bad' changed the hub: $out"
 done
 if PATH="$tmp/bin:$PATH" cp --version >/dev/null 2>&1; then
@@ -931,7 +931,7 @@ kill_between_moves() {
   kill -KILL "$KID" 2>/dev/null || true # it first: with its sleep gone it would go on to the second move
   for pid in $kids; do kill -KILL "$pid" 2>/dev/null || true; done
   wait "$BG" 2>/dev/null || true
-  [ ! -e "$W/srv/fff/data" ] && compgen -G "$W/srv/fff/.h4-undo.*/data.failed" >/dev/null || fail "$1: the kill was not between the two moves: $(cat "$W/bg.out")"
+  { [ ! -e "$W/srv/fff/data" ] && compgen -G "$W/srv/fff/.h4-undo.*/data.failed" >/dev/null; } || fail "$1: the kill was not between the two moves: $(cat "$W/bg.out")"
 }
 rolled_back() {
   out=$(h4 rollback --no-wait --by ben) || fail "$1: rollback request failed: $out"
