@@ -15,6 +15,7 @@ import path from 'node:path';
 import { isDiskUsageReport, type DiskUsageAnswer, type DiskUsageReport, type VolumeUsage, type WalkNode, type WalkResult } from '../shared/diskUsage.ts';
 import type { VolumeStat } from '../server/cleanup.ts';
 import { csHelperAsync } from './csHelper.ts';
+import { isSlotCache, slotCloneBytes } from './slotClones.ts';
 
 /** Folder names never entered nor named past (secret folders, lothsahn: "leave secret folders out of the output"). */
 export const DISK_USAGE_SKIP = ['secrets', 'gh-app', 'hosts', 'vault', '.ssh', '.gnupg'];
@@ -224,6 +225,8 @@ export interface DiskUsageDeps {
   appDir: string;
   roots(): DiskRoot[];
   walk: Walker;
+  /** How much of each slot cache is shared clones (default slotCloneBytes: macOS only, w11626). */
+  slotClones?: typeof slotCloneBytes;
   /** Ends the walkers running and refuses new ones (default stopWalks; a test gives its own). */
   stopWalks?: () => number;
   statfs(p: string): Promise<VolumeStat | undefined>;
@@ -415,8 +418,8 @@ export class DiskUsage {
       const n = u.node;
       const prior = u.prior?.at !== undefined ? u.prior : undefined;
       const keep = () => {
-        const { b, f, d, m, l, e, i, at: was } = prior!;
-        Object.assign(n, { b, f, d, m: Math.max(m, n.m), at: was }, l ? { l } : {}, e ? { e } : {}, i ? { i } : {});
+        const { b, f, d, m, l, e, i, s, at: was } = prior!;
+        Object.assign(n, { b, f, d, m: Math.max(m, n.m), at: was }, l ? { l } : {}, e ? { e } : {}, i ? { i } : {}, s ? { s } : {});
       };
       if (!r) {
         // Not reached in this scan: its last counts, with their age, and when it was last tried.
@@ -450,6 +453,18 @@ export class DiskUsage {
       u.shape.entries += r.entries;
       if (r.secret) u.shape.secret = (u.shape.secret ?? 0) + r.secret;
       if (r.sizeKind === 'allocated') u.shape.sizeKind = 'allocated';
+    }
+    // 3. Of the slot caches walked whole now, how much is only shared clones. All of them are read, a clone family counting
+    // once across them. A reading that fails leaves the sizes as du has them and never fails the scan.
+    const slots = units.filter((u) => isSlotCache(u.node.p));
+    if (slots.some((u) => u.node.at === at && !u.node.i)) {
+      const c = await (this.d.slotClones ?? slotCloneBytes)(slots.map((u) => u.abs));
+      this.halt();
+      for (const u of slots) {
+        const s = c.shared.get(u.abs);
+        if (s && u.node.at === at && !u.node.i) u.node.s = Math.min(s, u.node.b);
+      }
+      if (c.error) this.d.log(`disk usage: the slot caches' shared clones were read for ${c.shared.size} of ${slots.length}: ${c.error}`);
     }
     for (const s of shapes) {
       if (kept.has(s)) {
