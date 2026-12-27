@@ -30,6 +30,7 @@ const AROUND = 160;
 const UNFINISHED = /\.(tmp|partial)([.-]|$)/i;
 /** What is packed may be a text, but for an archive of files. */
 const PACKED = /(?<!\.tar)\.gz$/i;
+const PACKED_NOTE = /\.(jsonl|ndjson|md|txt|log)(\.[\w-]+)?\.gz$/i;
 
 export interface Candidate {
   rel: string;
@@ -74,10 +75,10 @@ export function isPacked(file: string): boolean {
   }
 }
 
-/** Whether a packed file is part of a repository an agent checked out: a damaged one there is a test's file, no chat or note. */
+/** Whether a packed file that is no chat, note or log by its name is part of a repository an agent checked out: a damaged one there is a test's file. */
 function inCheckout(file: string, portals: string[]): boolean {
   const agents = portals.map((p) => path.join(p, 'agents')).find((a) => file.startsWith(a + path.sep));
-  if (!agents || !/\.gz$/i.test(file)) return false;
+  if (!agents || !/\.gz$/i.test(file) || PACKED_NOTE.test(file)) return false;
   for (let d = path.dirname(file); d.startsWith(agents + path.sep); d = path.dirname(d)) if (fs.existsSync(path.join(d, '.git'))) return true;
   return false;
 }
@@ -151,9 +152,11 @@ export class Texts {
       there = [];
       for (const file of o.list()) {
         const name = path.basename(file);
-        if (name.startsWith(DELETED_FILE) || (LARGE.test(name) && !PACKED.test(name)) || skipped.some((s) => `${file}${path.sep}`.startsWith(s))) continue;
         const st = fs.lstatSync(file, { throwIfNoEntry: false });
         if (!st) continue;
+        // A folder comes only when it could not be listed: whatever its name, what is in it is not known.
+        const folder = st.isDirectory();
+        if (!folder && (name.startsWith(DELETED_FILE) || (LARGE.test(name) && !PACKED.test(name)) || skipped.some((s) => `${file}${path.sep}`.startsWith(s)))) continue;
         there.push(file);
         const of = `${st.ino} ${st.size} ${st.mtimeMs} ${st.ctimeMs}`;
         if (this.read.get(file)?.of === of) continue;
@@ -166,7 +169,7 @@ export class Texts {
         } catch (e) {
           // A copy that was never finished is cut short by its nature: what it gave counts.
           if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
-          got.torn = !UNFINISHED.test(name) && !inCheckout(file, o.portals);
+          got.torn = folder || (!UNFINISHED.test(name) && !inCheckout(file, o.portals));
         }
         this.read.set(file, got);
       }

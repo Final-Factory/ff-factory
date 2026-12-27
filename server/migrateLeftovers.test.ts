@@ -490,10 +490,28 @@ test('a longer or an unreadable retention.days keeps the pictures, and a text th
   // A test's file in a repository an agent checked out, and an empty one, say nothing; the same file elsewhere may be a note.
   put('data/transcripts/empty.jsonl.gz', '');
   put('agents/a1/repo/.git/HEAD', 'ref');
-  put('agents/a1/repo/test/cut.jsonl.gz', zlib.gzipSync(event(1).repeat(50)).subarray(0, 40));
+  put('agents/a1/repo/test/cut.bin.gz', zlib.gzipSync(event(1).repeat(50)).subarray(0, 40));
   assert.equal(await is(), 'unused');
-  put('agents/a1/notes.md.gz', zlib.gzipSync(event(1).repeat(50)).subarray(0, 40));
-  assert.match((await is())!, /could not be read to its end/);
+  for (const note of ['agents/a1/notes.md.gz', 'agents/a1/repo/chat.jsonl.gz']) {
+    put(note, zlib.gzipSync(event(1).repeat(50)).subarray(0, 40));
+    assert.match((await is())!, /could not be read to its end/, note);
+    fs.rmSync(path.join(root, note));
+  }
+  // A folder that cannot be listed, whatever its name.
+  for (const name of ['plain', 'odd.save', 'x.tmp']) {
+    const dir = path.join(root, 'data/notes', name);
+    fs.mkdirSync(dir, { recursive: true });
+    const read = fs.readdirSync;
+    const m = mock.method(fs, 'readdirSync', (...a: Parameters<typeof read>) => {
+      if (a[0] === dir) throw Object.assign(new Error('no'), { code: 'EIO' });
+      return read(...a);
+    });
+    try {
+      assert.match((await is())!, /could not be read to its end/, name);
+    } finally {
+      m.mock.restore();
+    }
+  }
 });
 
 test('a packed text is read whatever its name, and a folder setting that is a file is a text', async () => {
