@@ -1,5 +1,5 @@
 import { execFile, spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { childRuleMode } from './childRuns.ts';
+import { childRuleMode, childRulesFor } from './childRuns.ts';
 import { childFenceFile, type ChildFence } from './childFence.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -96,7 +96,7 @@ export function childFiles(root: string) {
 }
 
 /** What the child takes from its parent's config as it is: the worker fence and the agents' settings, which are the machine's. */
-const COPIED = ['projectsWithoutSocketFence', 'closedCloneRepos', 'childFenceMode', 'childGithubMode', 'ffuTakeAdmissionMode', 'workerFence', 'ownTemp', 'sandboxRootLock', 'ffuSlotsLock', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
+const COPIED = ['projectsWithoutSocketFence', 'closedCloneRepos', 'ffuTakeAdmissionMode', 'workerFence', 'ownTemp', 'sandboxRootLock', 'ffuSlotsLock', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
 
 /**
  * w11579: what a full-profile child takes besides, since its workers are the computer's own kind: they share the main
@@ -111,6 +111,7 @@ const FULL_COPIED = [
 
 /** The main daemon's settings a full-profile child goes without, and why (a test keeps this and the lists above whole). */
 export const FULL_LEFT_OUT: Partial<Record<keyof DaemonConfig, string>> = {
+  childRuleModes: 'read by the main daemon, which writes each project its own childFenceMode and childGithubMode',
   ownRunners: 'CI runners are the main daemon\'s',
   runnerOwnership: 'CI runners are the main daemon\'s',
   runnerTempMode: 'CI runners are the main daemon\'s',
@@ -182,6 +183,7 @@ export function childConfig(parent: DaemonConfig, project: string, cap: number, 
   const f = childFiles(root);
   const copied: Record<string, unknown> = {};
   for (const k of COPIED) if (parent[k] !== undefined) copied[k] = parent[k];
+  Object.assign(copied, childRulesFor(parent, project).rules);
   const resolvedParentAppDir = parentAppDir ?? parent.appDir ?? (parent.root ? path.join(parent.root, 'daemon') : undefined);
   return {
     ...copied,
@@ -221,6 +223,7 @@ export function fullChildConfig(parent: DaemonConfig, project: string, cap: numb
   const f = childFiles(childDir);
   const copied: Record<string, unknown> = {};
   for (const k of [...COPIED, ...FULL_COPIED]) if (parent[k] !== undefined) copied[k] = parent[k];
+  Object.assign(copied, childRulesFor(parent, project).rules);
   return {
     ...copied,
     ...MACHINE_WIDE_OFF,
@@ -945,11 +948,17 @@ export class ChildDaemons {
     this.d.send({ type: 'project_unassigned', project });
   }
 
-  /** project_sync at each welcome: what is no longer assigned stops; a cap or reserve changed is taken. */
-  async sync(list: { project: string; cap: number; reserve: number }[]): Promise<void> {
+  /**
+   * project_sync at each welcome: a cap or reserve changed is taken; a project the portal names as `gone` stops. One it names in
+   * neither list goes on (w11567): a list cut short, or from a portal that lost its records, never ends a project's workers.
+   */
+  async sync(list: { project: string; cap: number; reserve: number }[], goneList?: string[]): Promise<void> {
     const want = new Map(list.filter((p) => p && typeof p.project === 'string').map((p) => [p.project, p]));
     // All asked at once, in each project's own turn: an assign that comes after this sync is not undone by it.
-    const gone = [...new Set([...this.children.keys(), ...this.turns.keys()])].filter((project) => !want.has(project));
+    const named = new Set(Array.isArray(goneList) ? goneList : []);
+    const missing = [...new Set([...this.children.keys(), ...this.turns.keys()])].filter((project) => !want.has(project));
+    const gone = missing.filter((project) => named.has(project));
+    for (const project of missing) if (!named.has(project)) this.d.log(`child daemons: the portal's list leaves out project ${project} without saying it was unassigned: it goes on (w11567)`);
     await Promise.all([...gone.map((project) => this.unassign(project)), ...[...want].map(([project, p]) => this.turns.run(project, async () => this.syncOne(project, p)))]);
   }
 
@@ -1197,13 +1206,16 @@ export class ChildDaemons {
     } catch {
       // no log yet
     }
+    const rules = childRulesFor(this.d.cfg, c.rec.project);
+    if (rules.own.length) this.d.log(`project ${c.rec.project}: its own rules on this computer (childRuleModes): ${rules.own.join(', ')} (w11556)`);
+    for (const odd of rules.odd) this.d.log(`project ${c.rec.project}: ${odd}: not used (w11556)`);
     const fd = fs.openSync(f.log, 'a');
     let proc: ChildProc;
     const from = Date.now();
     try {
       proc = this.spawn(process.execPath, [...this.d.nodeArgs, this.d.script, f.config], {
         cwd: path.dirname(path.dirname(this.d.script)),
-        env: childEnv(this.d.env ?? process.env, this.d.cfg.root ?? '', c.root, this.platform, c.rec.profile === 'full', childRuleMode(this.d.cfg.childGithubMode) === 'on'),
+        env: childEnv(this.d.env ?? process.env, this.d.cfg.root ?? '', c.root, this.platform, c.rec.profile === 'full', childRuleMode(rules.rules.childGithubMode) === 'on'),
         stdio: ['pipe', fd, fd],
         windowsHide: true,
       });

@@ -1333,8 +1333,8 @@ export type RescueProof = { sha: string; on: string } | { why: string };
  * itself. The remote's branches are read now (git ls-remote, no GitHub API call); containment is read from this clone's
  * tracking refs, and only a ref that still stands where the remote's branch does counts. Anything unread is no proof.
  */
-export async function rescueKept(dir: string, url: string, branch: string, env?: Record<string, string | undefined>): Promise<RescueProof> {
-  const run = (args: string[]) => gitOffThread(['-c', 'core.commitGraph=false', ...args], { cwd: dir, bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 20_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_GRAFT_FILE: os.devNull, GIT_NO_REPLACE_OBJECTS: '1' } });
+export async function rescueKept(dir: string, url: string, branch: string, env?: Record<string, string | undefined>, bin = trustedGit()): Promise<RescueProof> {
+  const run = (args: string[]) => gitOffThread(['-c', 'core.commitGraph=false', ...args], { cwd: dir, bin, pre: TRUSTED_GIT, timeoutMs: 20_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_GRAFT_FILE: os.devNull, GIT_NO_REPLACE_OBJECTS: '1' } });
   try {
     // A second push address, or one that is not where the branches are read from, would delete where nothing was proved.
     const [push, fetch] = [await run(['remote', 'get-url', '--push', '--all', 'origin']), await run(['remote', 'get-url', '--all', 'origin'])].map((r) => (r.code === 0 ? (r.stdout ?? '').split(/\r?\n/).filter(Boolean) : []));

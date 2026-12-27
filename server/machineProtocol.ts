@@ -612,10 +612,11 @@ export type ToDaemon =
   /** w8913 S3: the assignment is over: the child daemon stops; its folder stays. Sent only to a daemon that offered `childDaemons`. */
   | { type: 'project_unassign'; project: string }
   /**
-   * w8913 S3: every project this machine is assigned to, at each welcome: a child of a project not listed stops (unassigned
-   * while the link was down); a listed one takes its cap and reserve. Sent only to a daemon that offered `childDaemons`.
+   * w8913 S3: every project this machine is assigned to, at each welcome: a listed one takes its cap and reserve. A child of a
+   * project in `gone` stops (unassigned while the link was down). One in neither list goes on (w11567); a daemon from before that
+   * stops every child not in `projects`. Sent only to a daemon that offered `childDaemons`.
    */
-  | { type: 'project_sync'; projects: { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[] }
+  | { type: 'project_sync'; projects: { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[]; gone?: string[] }
   /**
    * w8913 S5a (docs/multi-project.md §4.6): the hub's secret for a remote cell this machine runs (an instance put under the
    * hub in place). The daemon keeps it in `<root>/secrets/cells/<project>/hub-secret` (machine/cellSecrets.ts), the file the

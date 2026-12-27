@@ -58,8 +58,10 @@ test("w8913 S3: setMachine assigns a machine with its cap and reserve and unassi
   projects.setMachine('wingman', 'm5', { cap: 1, reserve: 1 });
   assert.deepEqual(projects.assignedTo('beast'), [{ project: 'legal', cap: 3, reserve: 1 }, { project: 'wingman', cap: 2, reserve: 0 }]);
   assert.deepEqual(projects.assignedTo('m5'), [{ project: 'wingman', cap: 1, reserve: 1 }]);
+  assert.deepEqual(projects.notOn('m5'), ['legal'], 'w11567: named as gone; a built-in project never is');
   projects.update('legal', { archived: true });
   assert.deepEqual(projects.assignedTo('beast'), [{ project: 'wingman', cap: 2, reserve: 0 }], 'an archived project has no running cell');
+  assert.deepEqual(projects.notOn('beast'), ['legal']);
   assert.equal(projects.setMachine('wingman', 'beast', null).machines?.beast, undefined);
   assert.equal(projects.setMachine('wingman', 'm5', null).machines, undefined, 'the last one out takes the field with it');
   assert.deepEqual(projects.assignedTo('m5'), []);

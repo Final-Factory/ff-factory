@@ -131,6 +131,7 @@ import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, pool
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, servesPerson, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { vaultScopeOf } from '../shared/vaultScope.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
@@ -150,6 +151,7 @@ import { collectNetwork, loadOutsideWatchState, outsideWatchConfig, saveOutsideW
 import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
+import { whileCleaning } from './whileCleaning.ts';
 import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
 import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { fileWrites } from './writeLane.ts';
@@ -621,8 +623,11 @@ if (!dryRun()) machines.pinHostKeys();
 const attachments = new AttachmentStore(cfg.dataDir, () => cfg.attachments);
 machines.attachments = attachments;
 const pruneAttachments = async () => {
+  // w11651: never beside another that deletes these files; the next hour's pass does it.
   try {
-    const r = await attachments.pruneSoon();
+    const turn = await whileCleaning(cfg.dataDir, "attachments' retention", () => attachments.pruneSoon());
+    if ('held' in turn) return console.log(`attachments: retention skipped, ${turn.held} is deleting files`);
+    const r = turn.done;
     if (r.records || r.blobs || r.partials) console.log(`attachments: retention removed ${r.records} record(s), ${r.blobs} stored file(s), ${r.partials} unfinished upload(s)`);
   } catch (e) {
     console.warn(`attachments: retention failed: ${(e as Error).message}`);
@@ -1066,6 +1071,7 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
 // and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
 if (!cfg.cellMode) {
   machines.projectsFor = (id) => projects.assignedTo(id);
+  machines.projectsGone = (id) => projects.notOn(id);
   console.log(fullAssignmentsLine(projects.list()));
   // w8946: when a machine reconnects advertising fullProfileChild, automatically issue credentials & send project_assign
   // for any pending full-profile (or offline-queued) assignments on it.
@@ -3427,7 +3433,10 @@ const requireOwner = (req: http.IncomingMessage) => {
 };
 const vaultView = () => ({
   status: vault.status(),
-  entries: vault.list(),
+  entries: vault.list().map((e) => {
+    const s = vaultScopeOf(e);
+    return { ...e, scope: s.scope, hostPath: s.hostPath };
+  }),
   kinds: VAULT_KINDS,
   roles: VAULT_ROLES,
   people: identity.list().map((u) => ({ userId: u.userId, displayName: u.displayName })),
@@ -5171,7 +5180,7 @@ const server = http.createServer(async (req, res) => {
       // 2 MB: the night's report.md rides along (w2613; the portal keeps 300,000 characters of it).
       const parsed = parseNightlyReport(await readJson(req, 2 * 1024 * 1024));
       if ('error' in parsed) return send(res, 400, { error: parsed.error });
-      // The nightly lab ran (and let go of its lab.lock): a lock blocker on it clears (w643).
+      // The nightly lab ran (and let go of its lab.lock): a lock blocker on it clears (w643), and no other (w11654).
       nightlyAt = Date.now();
       blockerWatch.kick();
       // Every night is recorded, its regressions filed while the intake is on (w864); `recorded` says which night.

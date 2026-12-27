@@ -578,3 +578,22 @@ export function realMoveDeps(run: (cmd: string, args: string[], o?: { timeoutMs?
 
 /** GB of a size in bytes, one decimal (the report's numbers). */
 export const gbOf = (bytes: number) => Math.round((bytes / GB) * 10) / 10;
+
+/** w9528: the LiveKernelReportsPath w9489 set (`\??\<host>\livedumps`), read from `reg query` output; '' where it is not ours. */
+export function ourLiveDumpPath(regOut: string, host: string): string {
+  const m = /LiveKernelReportsPath\s+REG_\w+\s+(.+)/i.exec(regOut);
+  const v = m ? m[1].trim() : '';
+  const want = `\\??\\${host.replace(/\\+$/, '')}\\livedumps`;
+  return v && v.replace(/\\+$/, '').toLowerCase() === want.toLowerCase() ? v : '';
+}
+
+/**
+ * w9528 (second review, before the second portal deploy): who takes w9489's live-dump task and folder setting away. Only an
+ * update a person asked for: one run elevated (an administrator's ssh session, which needs no prompt) or one run at the
+ * PC's console (a person is there for the prompt). The update every computer runs by itself over the daemon's link after a
+ * deploy is neither: it only reports what is left, raises no administrator prompt and changes no Windows setting.
+ */
+export function liveDumpRetireDecision(o: { elevated: boolean; personRan: boolean }): 'remove' | 'prompt' | 'report' {
+  if (o.elevated) return 'remove';
+  return o.personRan ? 'prompt' : 'report';
+}

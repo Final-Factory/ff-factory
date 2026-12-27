@@ -28,6 +28,7 @@ import { appendCleanupLog, passMarkerFile, staleAtFile, type PassMarker } from '
 import { writeCheckoutPinFile } from './checkoutPin.ts';
 import { prepareSlotHome, slotHomeReady } from './claudeHome.ts';
 import { isLink } from './fsLink.ts';
+import { giveBack, takeToClean } from './mediaLock.ts';
 
 const TOOLS = { uv: pinnedUv, gh: pinnedGh, agy: pinnedAgy, shellcheck: pinnedShellcheck, gitleaks: pinnedGitleaks, python: pinnedAgentPython, rust: pinnedRust };
 
@@ -90,6 +91,8 @@ const CHECKS = {
   startupEntryOf,
   quietOrphansOf,
   readMachineConfigReport,
+  takeToClean,
+  giveBack,
   lowFileWork: (s: Parameters<typeof lowFileWork>[0]) => lowFileWork(s),
 };
 

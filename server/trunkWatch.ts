@@ -212,6 +212,16 @@ export class TrunkWatch {
         }
       }
     }
+    // w11660: a gate that merged the broken trunk can fail on it after the hold cleared: noted on the break, so the CI queue
+    // does not take it for a failure of the pull request's own (onceGreen). It holds and wakes nobody.
+    for (const { h } of this.holds(c)) {
+      if (h.kind !== 'trunk-red' || !h.cleared || !h.trunk || h.trunk.kind === 'test') continue;
+      const { key, runs, lateRuns = [] } = h.trunk;
+      const late = all.filter((f) => !f.trunk && f.key === key && !runs.includes(f.run) && !lateRuns.includes(f.run)).map((f) => f.run);
+      if (!late.length) continue;
+      h.trunk.lateRuns = [...lateRuns, ...late].slice(-200);
+      this.d.ledger.putRepoCiHold(h);
+    }
     // 3. Mass merge: its trunk check, and its clearing (also keeps watching a built-only cleared hold until a full green run or hold end, even if 0 merged PRs remain).
     const massChecking = this.holds(c).filter(({ h }) => h.kind === 'mass-merge' && (!h.cleared || (h.cleared.builtOnly && h.trunkCheck?.state !== 'green')));
     for (const m of massChecking) await this.massMerge(gh, c, m.h, m.holderOpen, now);
