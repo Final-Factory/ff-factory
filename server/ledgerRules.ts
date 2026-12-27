@@ -385,6 +385,13 @@ export function cutOffOf(s: Pick<SessionInfo, 'status' | 'statusDetail' | 'turnO
 /** A turn the CLI ended with an error subtype instead of a report: its result reads "stopped: error_during_execution". */
 const STOPPED_RESULT = /^stopped: (error_[a-z_]+)/;
 /**
+ * w11728: a turn agy ended with no final text again and again, after its nudges ran out (agyQuery.ts); the result carries the
+ * last guard refusal. The worker can go another way, so it is resumed once with the reason, whatever the refusal's words
+ * ("denied by", "gh auth login") would say of another error; the same end after that is escalated.
+ */
+const AGY_SILENT_END = /^stopped: error_during_execution: (\(agy ended the turn with no final text .*)/;
+export const agySilentEnd = (result: string | undefined) => AGY_SILENT_END.exec((result ?? '').trim())?.[1];
+/**
  * A turn the API ended: its whole result is Claude Code's error line (w1733: "API Error: Can't reach the API server …"),
  * or that line behind "Failed to authenticate." (w4058: "Failed to authenticate. API Error: 403 Attention Required! |
  * Cloudflare", Cloudflare's challenge page for the machine's address, which Claude Code does not retry for an OAuth token).
@@ -434,7 +441,9 @@ export function turnTroubleOf(
   const text = [s.statusDetail ?? '', ...tools, ...evidence, result].join('\n');
   const needs = NEEDS_PERSON.find(([re]) => re.test(text))?.[1];
   const onPurpose = !!s.stoppedOnPurpose || evidence.some((e) => INTERRUPTED.test(e.trim()));
-  if (stopped && onPurpose) return { kind: 'interrupt', reason: `its turn was interrupted on purpose (${stopped})`, turnAt };
+  if (stopped && onPurpose && (s.stoppedOnPurpose || !agySilentEnd(result))) return { kind: 'interrupt', reason: `its turn was interrupted on purpose (${stopped})`, turnAt };
+  const silent = s.turnOpenSince || s.status === 'error' || s.stoppedOnPurpose ? undefined : agySilentEnd(result);
+  if (silent) return { kind: 'error', cause: 'error', reason: `its last turn ended in ${stopped}: ${silent.replace(/\s+/g, ' ').slice(0, 400)}`, turnAt };
   const cut = reported ? undefined : cutOffOf(s, evidence);
   if (cut) return { kind: 'error', cause: cut.kind, reason: cut.reason, turnAt, ...(needs ? { needs } : {}) };
   if (stopped) {

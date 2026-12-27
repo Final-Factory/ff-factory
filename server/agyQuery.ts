@@ -490,7 +490,17 @@ export function toolResultText(u: Json, lastRefusal?: string): string {
 }
 
 /**
- * w9509: one-time nudge sent when agy ends a turn ok with no final reply (typically after a PreToolUse guard
+ * w11728: how often one turn is nudged on after agy ended it with no final text. In a row with no progress between: 2, since
+ * the first other way a worker tries is often refused by another guard (1dd07484 on 2026-12-27: w2015, then w3784 23 s
+ * later), while a third refusal with nothing done between is a loop. In the whole turn: 10, since a nudge is one more
+ * prompt over the whole context and real work met 2 refusals in 50 model calls (07a22575 that day), so 10 is a worker that
+ * works against the guards, whatever succeeds between. Past either the turn fails with the refusal, for the ledger.
+ */
+export const NUDGES_IN_A_ROW = 2;
+export const NUDGES_PER_TURN = 10;
+
+/**
+ * w9509: nudge sent when agy ends a turn ok with no final reply (typically after a PreToolUse guard
  * returned reject_once over ACP, which carries no reason field and causes agy to abort the turn immediately).
  * Passing the guard's refusal reason(s) lets the model see why the tool was refused and continue cleanly.
  */
@@ -970,6 +980,10 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     let lastSaid = '';
     let turnRefusals: string[] = [];
     let refusedSinceText = false;
+    // Since the last nudge (w11728): a tool call that succeeded, and text.
+    let toolOkSinceNudge = false;
+    let textSinceNudge = false;
+    const refusedCalls = new Set<string>();
     const toolsSeen = new Set<string>();
     const done = new Set<string>();
 
@@ -978,7 +992,10 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         case 'agent_message_chunk': {
           const t = blocksText(u.content);
           if (!t) return;
-          if (t.trim()) refusedSinceText = false;
+          if (t.trim()) {
+            refusedSinceText = false;
+            textSinceNudge = true;
+          }
           turnOutChars += t.length;
           stepSeenSinceUpdate = true;
           if (thought) {
@@ -1014,6 +1031,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           }
           if ((u.status === 'completed' || u.status === 'failed') && !done.has(id)) {
             done.add(id);
+            if (u.status === 'completed' && !refusedCalls.has(id)) toolOkSinceNudge = true;
             const out = toolResultText(u, turnRefusals[turnRefusals.length - 1]);
             push({ msg: { type: 'user', ...base(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: out.slice(0, 200_000), is_error: u.status === 'failed' }] } } as never });
           }
@@ -1072,6 +1090,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       // ACP carries no reason with a refusal: the agent learns it was refused, and the portal's words reach it as a tool result
       const refusalReason = decision.message || 'refused';
       turnRefusals.push(refusalReason);
+      refusedCalls.add(toolUseID);
       refusedSinceText = true;
       push({ msg: { type: 'user', ...base(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseID, content: refusalReason, is_error: true }] } } as never });
       const id = pick(['reject_once', 'reject_always']);
@@ -1237,7 +1256,12 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
             );
           sendPrompt();
           let noModelRetried = false;
-          let emptyRetried = false;
+          let nudges = 0;
+          let nudgesInRow = 0;
+          let nudgedRefusals = 0; // how many of turnRefusals the nudges so far have told
+          let nudgedFor: string | undefined; // the refusal the last nudge was for
+          toolOkSinceNudge = false;
+          textSinceNudge = false;
           for (;;) {
             const it = await take();
             if ('msg' in it) {
@@ -1268,25 +1292,35 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
               throw new Error(`agy (the Antigravity CLI) could not start a turn on ${model}: ${said.trim().slice(0, 300)} (twice, the model set before each; w9497)`);
             }
             // w9509: agy aborts a turn with stopReason end_turn and no final text after a permission refusal (cc3fe005,
-            // cff1b819). Nudge it once with the guard's refusal reason(s); if it still ends with no final text, report
-            // the turn as failed (error_during_execution) instead of silently ok.
+            // cff1b819). Nudge it with the guard's refusal reason(s), again after progress (w11728: a tool call that succeeded,
+            // or text, though not words before the very same refusal), within NUDGES_IN_A_ROW and NUDGES_PER_TURN; past them
+            // report the turn as failed (error_during_execution) with the last refusal instead of silently ok.
             let emptyFailure = '';
             const silentEmpty = ok && (!lastSaid.trim() || (refusedSinceText && !said.trim()));
             if (silentEmpty) {
-              if (!emptyRetried) {
-                emptyRetried = true;
-                const nudge = emptyTurnNudge(turnRefusals);
-                options?.stderr?.(`agy: turn ended ok with no final text${turnRefusals.length ? ' after a tool refusal' : ''}; nudging once (w9509)\n`);
+              const newRefusals = turnRefusals.slice(nudgedRefusals);
+              const refusal = newRefusals[newRefusals.length - 1];
+              if (toolOkSinceNudge || (textSinceNudge && refusal !== nudgedFor)) nudgesInRow = 0;
+              if (nudgesInRow < NUDGES_IN_A_ROW && nudges < NUDGES_PER_TURN) {
+                nudges++;
+                nudgesInRow++;
+                nudgedRefusals = turnRefusals.length;
+                nudgedFor = refusal;
+                toolOkSinceNudge = false;
+                textSinceNudge = false;
+                const nudge = emptyTurnNudge(newRefusals);
+                options?.stderr?.(`agy: turn ended ok with no final text${newRefusals.length ? ' after a tool refusal' : ''}; nudge ${nudges} of this turn (w9509, w11728)\n`);
                 refusedSinceText = false;
                 lastSaid = '';
                 sendPrompt([{ type: 'text', text: nudge }]);
                 continue;
               }
               ok = false;
-              const lastRefusal = turnRefusals[turnRefusals.length - 1]?.replace(/\s+/g, ' ').trim().slice(0, 200);
+              const lastRefusal = turnRefusals[turnRefusals.length - 1]?.replace(/\s+/g, ' ').trim().slice(0, 300);
+              const after = `after ${nudges} nudges`;
               emptyFailure = lastRefusal
-                ? `(agy ended the turn with no final text after a nudge; last guard refusal: ${lastRefusal})`
-                : '(agy ended the turn with no final text after a nudge)';
+                ? `(agy ended the turn with no final text ${after}; last guard refusal: ${lastRefusal})`
+                : `(agy ended the turn with no final text ${after})`;
               options?.stderr?.(`agy: ${emptyFailure} (w9509)\n`);
             }
             const tu = collectTurnUsage();
@@ -1295,6 +1329,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
               subtype: ok ? 'success' : 'error_during_execution',
               is_error: !ok,
               result: ok ? lastSaid : emptyFailure || `${lastSaid}${lastSaid ? '\n\n' : ''}(agy stopped: ${stop})`,
+              ...(emptyFailure ? { _agyStop: emptyFailure } : {}),
               total_cost_usd: costUSD,
               modelUsage: tu.modelUsage,
               usage: tu.usage,

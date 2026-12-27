@@ -2920,6 +2920,9 @@ worker's last report is not a `DONE` for it. `turnTroubleOf` (`server/ledgerRule
   error after `ERROR_RESUMES` (2) resumes, a refused tool (it would be refused again), or an error only a person can clear:
   a login ("Not logged in", "/login", an expired token), a permission (a GitHub token without `workflows`, "Resource not
   accessible by personal access token") or a machine (offline, disk full), read in its last events and failed tools.
+  A turn agy ended silently after its nudges ran out (w11728, [agy-runtime.md](agy-runtime.md)) is resumed once with the last
+  guard refusal, not escalated as a refused tool, and by the five-minute pass; every other error waits for the full pass
+  (`everyHours`) unless a merged pull request brings it up sooner.
   A result that is the API's own error line ("API Error: Can't reach the API server", w1733) is an error result too.
   A turn that ended with a report, with no turn open since, is never one, whatever the report says: its own "refused" or
   "limit" is not a refused tool or a cut-off (the live check after the deploy read w1867's "`ff-pr merge` reported #562

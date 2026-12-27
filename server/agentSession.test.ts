@@ -299,6 +299,17 @@ test('a failed turn is recorded as not ok', async (t) => {
   assert.equal(s.info.lastResult, 'stopped: error_during_execution');
 });
 
+test("w11728: agy's failed turn keeps why on the result's one line, in the transcript and for the ledger", async (t) => {
+  const { store, sessions, worker } = setup(t);
+  const s = worker();
+  sessions.send(s.info.id, '#fail agy');
+  await until(() => s.info.status === 'idle', 'idle');
+  const want = 'stopped: error_during_execution: (agy ended the turn; DONE: w1)';
+  assert.equal(s.info.lastResult, want);
+  assert.equal(s.info.lastResultOk, false);
+  assert.ok(texts(store, s.info.id).includes(want));
+});
+
 test('w384: with every running slot of its place busy a message is queued, not refused, and delivered when a turn ends; the orchestrator never waits', async (t) => {
   const { sessions, worker, store } = setup(t);
   // Workers are on a machine (w510: the portal runs none itself); its place holds 2 mid-turn agents at most.

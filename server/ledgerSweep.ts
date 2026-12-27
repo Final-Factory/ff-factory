@@ -46,6 +46,7 @@ import {
   toolErrors,
   turnEvidence,
   turnTroubleOf,
+  agySilentEnd,
   type TurnTrouble,
   mergePrs,
   ownerAt,
@@ -285,7 +286,12 @@ export class LedgerSweep {
         }
         try {
           if (prs && (await this.prStep(live, workers, prs, acts, reporters))) continue;
-          if (!full) continue;
+          if (!full) {
+            // w11728: a worker agy left silent after its guards refused it is stopped until it is resumed: not in up to
+            // everyHours (1dd07484 sat idle until a person's hourly check), but at the first pass after ERROR_SETTLE_MS.
+            if (agySilentEnd(this.latest(workers)?.lastResult)) this.troubleStep(live, workers, acts);
+            continue;
+          }
           // w11668: the pull request step can have sent a worker on, and its computer not have taken it yet: it waits, as above.
           if (workers.some((s) => this.d.startWaits?.(s.id))) continue;
           // An errored or interrupted turn acted on now ends the request's pass; one handled before still lets it be asked
