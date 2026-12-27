@@ -16,6 +16,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { loopRun } from '../server/loopWatch.ts';
+import type { Handling } from './handling.ts';
 import { inProject, projectNow, type ProjectRun } from '../server/projectRun.ts';
 
 /** Who called: the session the token was made for, and the sandbox it ran in (none for a standing agent or the daemon's own). */
@@ -155,6 +156,8 @@ export interface DaemonRpcOptions {
   handlers: Record<string, RpcHandler>;
   benchLock?: string;
   log?: (line: string) => void;
+  /** Keeps on disk whose call is being handled (machine/handling.ts, w11567). */
+  handling?: Pick<Handling, 'run'>;
   /** Tests: a fixed port. */
   port?: number;
   /** w8920: a larger body limit for named ops (eval/run carries an eval's arm texts); every other op keeps MAX_BODY. */
@@ -225,7 +228,9 @@ export class DaemonRpc {
       res.on('close', () => {
         if (!res.writableFinished) gone.abort();
       });
-      const out = await loopRun(`rpc ${m![1]}`, () => inProject(by.project, () => handler(caller, body as Record<string, unknown>, gone.signal)));
+      const what = `rpc ${m![1]}`;
+      const handle = () => handler(caller, body as Record<string, unknown>, gone.signal);
+      const out = await loopRun(what, () => inProject(by.project, () => (this.o.handling ? this.o.handling.run(what, handle) : handle())));
       answer(200, { ok: true, ...(out && typeof out === 'object' ? out : {}) });
     } catch (e) {
       const err = e as Error;

@@ -174,6 +174,7 @@ server/w11567Door.test.ts | machine/door.ts, machine/portalCalls.ts | whose work
 server/w11567PortalFacts.test.ts | machine/portalFacts.ts | what each portal said is kept per project, and read across them it fails closed (w11567)
 server/w11567ProjectRun.test.ts | server/projectRun.ts, server/safeGit.ts, server/fenceGuard.ts | two projects' git and file calls side by side in one process, each through its own real fence (w11567)
 server/w11567ProjectSecrets.test.ts | machine/daemonRpc.ts, server/secrets.ts | each project's call key, made, kept and refused on Windows' files, and its masked values (w11567)
+server/w11567Handling.test.ts | machine/handling.ts | whose message a killed daemon was handling, read from its file by the next one, and the file gone after an exit in order, with real processes (w11567)
 server/w11567HostEnv.test.ts | machine/hostEnvList.ts | the names an agent host gets of the daemon's environment, in Windows' upper and lower case, and node started with those alone (w11567)
 server/w11567FolderLock.test.ts | machine/folderLock.ts | the folder lock by Windows' share mode, with a hung and a killed process and a child it left (w11567)
 server/w11567InsideRecord.test.ts | machine/childInside.ts, machine/handoverCode.ts, scripts/worker/codeHeal.ts, machine/childDaemons.ts | the check before a put-back finds app.old's files where Windows keeps them, and refuses before the rollback script runs (w11567)

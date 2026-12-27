@@ -1055,6 +1055,13 @@ the page used to show a login form for it, a second sign-in that could not work.
     there and cannot be read is no longer replaced by a new one, which shut every running agent out for good: that project's agents
     get no token until the daemon starts again and can read it, and the others' go on. A project that moves inside brings its key file
     and its `rpc.json` with it, so its running agents' tokens stay good.
+  - **Whose message is being handled** (w11567, `machine/handling.ts`): a daemon keeps the last 8 messages and workers' calls, each with
+    its project, type and time, in `<app dir>/handling/<pid>.json`. The main loop writes them to shared memory and a thread to disk,
+    so a slow disk holds nothing. An exit in order removes the file. The next daemon says what a dead one left: `handling: the daemon
+    started … (pid N) did not end in order; it was still handling link X of <project>`. A hang, a SIGKILL or a native crash inside a
+    message names it. A death after a message's first `await`, in a timer or by running out of memory often says `no message was open`
+    and gives the last ones: that names no culprit, so a rule that sets a project aside may count only an open one. The daemon only
+    logs this. `FF_HANDLING=off` (daemon.json `env`) keeps nothing.
   - **A child that hangs as it starts** (w11614) leaves in its log: `connecting to <url>`; `start: the main loop turns` at once,
     after 10 s and after 60 s, written past the log thread; and the freeze watch thread's own `its thread runs` and, a minute
     on, when the main loop last beat. The missing lines name the part that hung. The parent's "said no hello" report quotes
