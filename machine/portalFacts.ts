@@ -26,6 +26,8 @@ export class PortalFacts {
   sessions = new Set<string>();
   /** w11545: workers some of whose requests are in another portal (the welcome's `partKnown`): what they left is not this portal's to judge. */
   partKnown = new Set<string>();
+  /** The workers it sent a message to since that welcome, which may not list them. */
+  readonly sentTo = new Set<string>();
   /** w11545: agents running here that its last welcome did not name. They run on, and nothing of theirs is judged finished. */
   readonly strangers = new Set<string>();
   /** w11545: sessions it had removed here: their hosts are this daemon's to end (hostWatch), known or not. */
@@ -107,6 +109,7 @@ export class PortalFacts {
     if (msg.resumable) this.resumable = new Set(msg.resumable);
     this.takeLists(msg);
     this.sessions = new Set(msg.sessions.map((s) => s.id));
+    this.sentTo.clear();
     this.partKnown = new Set(msg.partKnown);
     // w11563: restored since, so it is no longer this portal's to end once it moves to another
     for (const id of [...this.sessions, ...this.partKnown]) this.removed.delete(id);
@@ -148,6 +151,21 @@ export class Portals {
   /** Whether a scope is another portal's here than `p`. */
   another(p: PortalFacts, scope: string | undefined): boolean {
     return this.all.some((x) => x !== p && x.scope() === scope);
+  }
+
+  /**
+   * Why worker `id` is not `p`'s to start. An id is eight characters that each portal draws by itself, and everything here goes by it
+   * (the host's folder, the temp folder, the notes, the slots), so one id is one worker on a computer: the first project to have it
+   * keeps it. `label`: whose its host here is. A host whose project says the worker is gone was moved to `p`'s portal, and one that a
+   * portal calls `partKnown` is the same worker in both: neither is a clash.
+   */
+  idTaken(p: PortalFacts, id: string, label: string | undefined): string | undefined {
+    for (const x of this.all) {
+      if (x === p || x.partKnown.has(id) || p.partKnown.has(id)) continue;
+      if (x.sessions.has(id) || x.sentTo.has(id)) return `worker id ${id} is taken on this computer by a worker of ${x.scope()}: start this work as a new worker`;
+      if (label === x.scope() && !x.welcomed) return `whose worker ${id} is on this computer is not known yet; send again`;
+    }
+    return undefined;
   }
 
   // With one portal each of these is that portal's own set, not a copy: the daemon adds to some.

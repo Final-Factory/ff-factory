@@ -238,9 +238,10 @@ export const DEV_DRIVE_GROW_REFUSAL = /the Dev Drive is being grown to \d+ GB/;
 /**
  * w10691: the daemon's other refusals that pass by themselves (machine/daemon.ts localStartRefusal, machine/hostWatch.ts
  * lingeringRefusal): the worker's old agent host is still stopping, a child's parent grows the drive, its sandbox is still
- * being set up. The message waits in the queue; before, it left the worker in error and a check-in was gone.
+ * being set up, or another portal of that computer has not said yet whether the worker is its own (machine/portalFacts.ts idTaken,
+ * w11567). The message waits in the queue; before, it left the worker in error and a check-in was gone.
  */
-export const PASSING_REFUSAL = /is still being stopped; (?:send again|the sandbox is free once)|parent hold\); send again|^sandbox \S+ is (?:creating|cleanup)\b/;
+export const PASSING_REFUSAL = /is still being stopped; (?:send again|the sandbox is free once)|parent hold\); send again|is not known yet; send again$|^sandbox \S+ is (?:creating|cleanup)\b/;
 
 /**
  * w11587: the daemon's refusals of a folder that a later try there does not cure (machine/daemon.ts sharedStartRefusal,

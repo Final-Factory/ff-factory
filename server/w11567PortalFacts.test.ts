@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { PortalFacts, Portals } from '../machine/portalFacts.ts';
 import type { RpcMessage } from '../machine/portalCalls.ts';
 import type { ToDaemon } from './machineProtocol.ts';
+import { PASSING_REFUSAL } from './machines.ts';
 
 type Welcome = Extract<ToDaemon, { type: 'welcome' }>;
 const welcome = (ids: string[], more: Record<string, unknown> = {}) =>
@@ -90,4 +91,29 @@ test('a daemon takes no second portal yet, and a step that names none fails with
   assert.equal(all.sessions, p.sessions);
   assert.equal(all.strangers, p.strangers);
   assert.throws(() => two().all.only, /several portals/);
+});
+
+test('one id is one worker on a computer: the project that has it first keeps it', () => {
+  const { a, b, all } = two();
+  const early = all.idTaken(b.p, 'w', 'hub');
+  assert.match(early!, PASSING_REFUSAL);
+  a.p.takeWelcome(welcome(['w']), idle);
+  const taken = all.idTaken(b.p, 'w', undefined);
+  assert.match(taken!, /taken .* by a worker of hub/);
+  assert.doesNotMatch(taken!, PASSING_REFUSAL);
+  assert.equal(all.idTaken(a.p, 'w', 'hub'), undefined);
+
+  assert.equal(all.idTaken(b.p, 'new', undefined), undefined);
+  a.p.sentTo.add('new');
+  assert.match(all.idTaken(b.p, 'new', undefined)!, /taken/);
+});
+
+test('a worker that moved to another portal, or is in both, starts there', () => {
+  const { a, b, all } = two();
+  a.p.takeWelcome(welcome([]), idle);
+  assert.equal(all.idTaken(b.p, 'moved', 'hub'), undefined);
+  a.p.takeWelcome(welcome(['both']), idle);
+  b.p.takeWelcome(welcome(['both'], { partKnown: ['both'] }), idle);
+  assert.equal(all.idTaken(b.p, 'both', 'hub'), undefined);
+  assert.equal(all.idTaken(a.p, 'both', 'hub'), undefined);
 });
