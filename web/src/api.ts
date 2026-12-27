@@ -416,7 +416,7 @@ export const api = {
   decideSshKey: (id: string, change: string, verdict: 'confirm' | 'reject') => request<Machine>('POST', at(`/api/machines/${enc(id)}/ssh-key/${verdict}`), { change }),
   removeMachine: (id: string) => request<{ note: string }>('DELETE', at(`/api/machines/${enc(id)}`)),
   /** w11573: free a light folder a disconnected project left. */
-  freeLeftFolder: (machine: string, folder: string) => request<{ note: string }>('DELETE', `/api/machines/${enc(machine)}/left-folders/${enc(folder)}`),
+  freeLeftFolder: (machine: string, folder: string) => request<{ note: string }>('DELETE', at(`/api/machines/${enc(machine)}/left-folders/${enc(folder)}`)),
   machineSandboxUnity: (machine: string, sandbox: string, action: 'start' | 'stop') =>
     request<{ note: string }>('POST', at(`/api/machines/${enc(machine)}/sandboxes/${enc(sandbox)}/unity`), { action }),
   // w6993: a sandbox's every agent (the page's state names only those at work).

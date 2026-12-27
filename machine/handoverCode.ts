@@ -3,7 +3,7 @@
  * sandboxes over (machine/sharedRoot.ts). Code from before it knows nothing of that: put on a computer where a project with the
  * full profile is connected, it would not see the project's workers, and its list of sandboxes is with the project's daemon.
  */
-import { childrenFile, readChildren } from './childDaemons.ts';
+import { childrenFile, readChildren } from './childrenList.ts';
 
 /** The file that code which shares a root has, and code from before it lacks. */
 export const HANDOVER_FILE = 'machine/sharedRoot.ts';

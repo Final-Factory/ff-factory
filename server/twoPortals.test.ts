@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { hostFiles, pidAlive } from '../machine/agentHost.ts';
 import { MACHINE, PROJECT, Rig, until, type RigOptions, type Worker } from './twoPortalsRig.ts';
+import { killTree } from './proc.ts';
 import { CAP_REFUSED_HOLD_MS } from './sessions.ts';
 
 const OPEN: Record<string, string> = {};
@@ -594,17 +595,23 @@ computer('a disconnect by force', { config: { agentHosts: true } }, async (r, su
   await r.connect(5);
   const c = await r.worker('cell', { text: '#wait 600' });
   await r.running(c);
-  const host = await until('its host', () => (JSON.parse(fs.readFileSync(hostFiles(path.join(r.appDir('cell'), 'hosts', c.id)).host, 'utf8')) as { pid?: number }).pid, () => r.tail('cell'));
+  const hostOf = (side: 'hub' | 'cell', id: string) => until('its host', () => (JSON.parse(fs.readFileSync(hostFiles(path.join(r.appDir(side), 'hosts', id)).host, 'utf8')) as { pid?: number }).pid, () => r.tail(side));
+  const [host, mains] = [await hostOf('cell', c.id), await hostOf('hub', h.id)];
   r.files(c.temp, { 'unsaved.txt': 'x' });
-  await sub('a worker that never ends is ended, its files stay, and the main portal\'s worker goes on', async () => {
-    r.unassign();
-    await until('what the disconnect waits for', () => r.hub.mm.projectLeaving(MACHINE, PROJECT)?.running.some((x) => x.id === c.id), () => r.tail('hub'));
-    r.unassign(true);
-    await r.gone();
-    assert.ok(!pidAlive(host), 'its process is gone');
-    assert.ok(has(c.temp, 'unsaved.txt'));
-    assert.equal(r.info(h).status, 'running');
-  });
+  try {
+    await sub('a worker that never ends is ended, its files stay, and the main portal\'s worker goes on', async () => {
+      r.unassign();
+      await until('what the disconnect waits for', () => r.hub.mm.projectLeaving(MACHINE, PROJECT)?.running.some((x) => x.id === c.id), () => r.tail('hub'));
+      r.unassign(true);
+      await r.gone();
+      assert.ok(!pidAlive(host), 'its process is gone');
+      assert.ok(has(c.temp, 'unsaved.txt'));
+      assert.equal(r.info(h).status, 'running');
+    });
+  } finally {
+    // Its turn outlasts the test, and Windows removes no folder that a program works in.
+    await killTree(mains, 1000);
+  }
 });
 
 // ---------------------------------------------------------------- a project daemon that hangs (w11614)

@@ -2,6 +2,9 @@ import type { Page } from '@playwright/test';
 import type { AppState } from '../shared/types.ts';
 import { ALPHA, expect, sandboxHash, signIn, test } from './fixtures.ts';
 
+// WebKit: the page's service worker would make its requests, past page.route.
+test.use({ serviceWorkers: 'block' });
+
 /** The app as it is, with one more folder on ALPHA's computer: the light folder a disconnected project left (w11573). */
 async function withLeftFolder(page: Page) {
   const [mid, slot] = ALPHA.split('/');
