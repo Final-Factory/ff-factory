@@ -1708,7 +1708,12 @@ export class Vault {
   agyServes(account: string, person: string, poolPref?: string): boolean {
     this.reload();
     const e = this.entryOf(account);
-    return !e || same(e.owner, person) || (!!poolPref && same(e.owner, poolPref)) || servesPerson(e, person);
+    if (!e) return true;
+    // w11696: a pin or another person's pool names its accounts strictly, as agyCandidatesFor picks them.
+    const pref = poolPref?.trim();
+    if (pref?.toLowerCase().startsWith('vault:')) return same(e.name, pref.slice(6).trim()) && servesPerson(e, person);
+    if (pref && !['pool', 'own-first'].includes(pref.toLowerCase()) && !same(pref, person)) return same(e.owner, pref);
+    return servesPerson(e, person);
   }
 
   /**

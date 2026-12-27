@@ -266,6 +266,8 @@ test("settings: the Account pool row (w1717, w10804) defaults to the portal pool
   await mine.selectOption('own-first');
   await expect.poll(async () => (await appState(page.request)).settings.pool?.tester).toBe('own-first');
   await expect(mine).toHaveValue('own-first');
+  // w11696: the rule is on the page, not only in a tooltip
+  await expect(pools.getByTestId('pool-rule')).toContainText('every account of yours is used until none has room');
   // the server refuses what the menu never offers
   const bad = await page.request.post('/api/settings', { data: { pool: 'nobody' } });
   expect(bad.status()).toBe(400);

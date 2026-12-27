@@ -76,7 +76,8 @@ import { usable as poolViewUsable } from './tokenPool.ts';
 import { OWN_FIRST, PORTAL_POOL, poolChoice, poolChoices, poolText, poolValue, poolValueOf, poolWords, type PoolChoice } from '../shared/poolChoices.ts';
 import type { AppSettings, PrefChange, PrefKind } from '../shared/types.ts';
 import { byTool, changeText, prefChangeOf, prefGuard, sourceText, withPrefChange, type PrefSource } from './prefSource.ts';
-import { PoolHeldError, SUBSCRIPTION_KINDS, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
+import type { DispatcherAccount, DispatcherFallback } from './tokenSwitch.ts';
+import { PoolHeldError, SUBSCRIPTION_KINDS, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, poolPreferenceOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { opsGithub } from './opsGithub.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens, githubVaultOnly } from './githubTokens.ts';
@@ -158,7 +159,7 @@ import { ReportError, audienceOf, type ReportStore } from './reports.ts';
 import { REPORT_FILTER, TEST_HISTORY_ARGS } from './launch.ts';
 import { REPORT_KINDS, questionFor, type HandUpItem, type ReportSummary } from '../shared/types.ts';
 import { INBOX_DIR, MAX_ATTACHMENTS, attachmentLine, fmtBytes, playerAttachmentOf, publishedAttachmentText } from '../shared/attachments.ts';
-import { MACHINE_ACCOUNT, SECRET_KEYS, coordinatorAgyEnv, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, pinnedDispatcherEntry, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
+import { isSpecialPool, MACHINE_ACCOUNT, SECRET_KEYS, coordinatorAgyEnv, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, pinnedDispatcherEntry, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
 import { isAgyEnv } from './agyQuery.ts';
 import { Identity, forLine } from './identity.ts';
 import { crossOwnerLine, DECISION_WORDS_HOURS, DECISION_WORDS_MIN, FOLLOW_UP_FILINGS_PER_MESSAGE, INVESTIGATE_AT, loopGuards, moveBeforeOf, type MoveBefore, Orchestrators, personsResume, OWNER_LOOP_MESSAGES_PER_HOUR, PERSON_MESSAGE_CHARS, timerFilings, unpushedText } from './orchestrators.ts';
@@ -5008,10 +5009,21 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const starting = first && isOpen(first) && !first.movedOff?.[i.id] ? first : undefined;
     const w = (i.ranFor && hand.length > 1 ? hand.find((x) => isSamePerson(personForWork(this.cfg, x), i.ranFor!)) : undefined) ?? hand[0] ?? starting;
     const person = (w ? this.modelPersonFor(w.id, undefined) : undefined) ?? i.ranFor ?? i.requestedBy?.userId;
-    const out = fromProvider.workerOut(person, { live: opts?.live, info: i });
-    if (!out) return undefined;
-    const picked = this.pickFallbackModel(fromEngine, person, i.modelList === 'small', { allowHeldTarget: out.cap });
-    if (!picked) return undefined;
+    let out = fromProvider.workerOut(person, { live: opts?.live, info: i });
+    let picked: { model: string; engine: ModelEngine } | undefined;
+    if (out) {
+      picked = this.pickFallbackModel(fromEngine, person, i.modelList === 'small', { allowHeldTarget: out.cap });
+    } else if (person && this.ownFirst(person) && !i.modelPinned && !hand.some((x) => startedAsked(x.log, i.id)) && i.account && isSamePerson(vaultContext()?.vault.accountEntry?.(i.account)?.owner, person)) {
+      // w11696: own-first, and the worker runs on one of the person's own accounts: with every own account of this provider
+      // out, their list's pick on another provider's own account comes before a shared account of this one. A worker already
+      // on a shared account stays, as after any fallback (no context-losing bounce).
+      out = fromProvider.workerOut(person, { live: opts?.live, ownPool: true });
+      if (!out) return undefined;
+      const r = this.resolveModels(i.modelList === 'small' ? 'small' : 'worker', person);
+      const ownRoom = !r.none && r.engine !== fromEngine && !this.providerOf(r.engine)?.workerOut(person, { ownPool: true });
+      if (ownRoom) picked = { model: r.model, engine: r.engine };
+    }
+    if (!out || !picked) return undefined;
     const toProvider = this.providerOf(picked.engine);
     const why = out.cap ? out.why : `${clip(out.why, 160)} (w9590)`;
     const handOffOpening = out.cap
@@ -5327,6 +5339,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const i = s.info;
     if (!s.live || isMidTurn(i) || !i.account) return undefined;
     const owner = this.orchestrators.ownerOf(i);
+    // w11700: before this message, not up to 30 s later (applyAccountConfig): a turn on the Claude token would be refused.
+    const gemini = this.toGemini(i);
+    if (gemini) return `its model list picks ${gemini} now, so it restarts there before this message (w11700)`;
     // w11675: a dispatcher on a Google sign-in is not on a Claude pool: dispatcherAccountMove, which knows Claude tokens only,
     // called its account "no longer in the vault" and restarted it before every message.
     if (!owner && i.orchestratorRole === 'dispatcher' && onGoogle(i.account)) {
@@ -5354,7 +5369,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w10805: also when no other account has room: it then waits, as a new start would, and never goes on with a withdrawn one.
     if (owner && this.tokenGone?.(i.account)) return `its process runs on ${goneAccount(i.account)}, so it restarts on one it may use before this message (w10805)`;
     // Not under config orchestrator.agySignIn, which is every coordinator's sign-in: the restart would land on it again.
-    const withdrawn = owner && !this.cfg.orchestrator.agySignIn && this.googleWithdrawn(i.account, this.poolOf(person)); // as coordinatorAgy picks: for the pool's person
+    const withdrawn = owner && !this.coordinatorSignIn(person) && this.googleWithdrawn(i.account, person); // as coordinatorAgy picks: for the person, by their pool setting
     if (withdrawn) return `${withdrawn}, so it restarts on one they may use before this message (w11675)`;
     const replaced = this.replacedMove(i);
     if (replaced) return replaced;
@@ -5689,6 +5704,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
               if (ctx) {
                 const poolPref = person ? (opts.ownPool ? person : (ctx.poolOf?.(person) ?? person)) : undefined;
                 const picked = this.cachedPickAgy(ctx, person, poolPref, !!opts.ownPool);
+                // w11696: a pinned account or another person's pool with no Google sign-in in it: no run of this worker can start there.
+                if (!picked && person && ['pin', 'owner'].includes(poolPreferenceOf(this.store.settings.pool, person).mode)) {
+                  return { why: `Gemini is unavailable (no Google sign-in in ${poolWords(poolPref, person)})` };
+                }
                 if (picked) {
                   if (!picked.entry) {
                     return { why: `Gemini is unavailable (${clip(picked.held?.why ?? 'no Google sign-in available', 160)})` };
@@ -5781,7 +5800,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     const ctx = vaultContext();
     if (!ctx) return { out: 'no vault' };
-    const pin = o.coordinator ? this.cfg.orchestrator.agySignIn : undefined;
+    const pin = o.coordinator ? this.coordinatorSignIn(o.dispatcher ? undefined : o.person) : undefined;
     if (pin && !pin.trim().startsWith('pool:')) {
       // config orchestrator.agySignIn: a specific pinned sign-in for every coordinator (w8996)
       const got = ctx.vault.agyForPin?.(pin);
@@ -5800,13 +5819,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       whose = `config orchestrator.agySignIn (${pin})`;
     } else if (o.dispatcher) {
       person = this.identity.systemPayer().userId;
-      poolPref = person;
+      poolPref = this.dispatcherGooglePool();
       whose = "the system payer's pool";
     } else {
       person = o.person;
       poolPref = o.person ? (o.ownPool ? o.person : (ctx.poolOf?.(o.person) ?? o.person)) : undefined;
       ownPoolOnly = !!o.ownPool;
-      whose = poolWords(poolPref, person);
+      whose = ownPoolOnly ? `${person}'s own accounts` : poolWords(poolPref, person);
     }
     const picked = this.cachedPickAgy(ctx, person, poolPref, ownPoolOnly);
     if (!picked) return { out: `no Antigravity sign-in in ${whose}` };
@@ -5852,9 +5871,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   resolveModels(kind: AnyModelList, person: string | undefined, sessionId?: string): ModelResolution {
     const { tiers, auto } = this.modelList(kind, person);
     const dispatcher = kind === 'dispatcher';
-    const pinnedName = dispatcher ? pinnedDispatcherEntry(this.cfg) : undefined;
-    const ownPool = dispatcher ? dispatcherPoolPerson(this.cfg) : undefined;
-    const claudeWho = dispatcher ? (ownPool ?? this.identity.systemPayer().userId) : person;
+    const mine = dispatcher ? this.dispatcherAccount() : undefined;
     const worker = kind === 'worker' || kind === 'small';
     // A check that throws (a vault without that call, a sign-in half read) judges nothing: never a start refused by it.
     const ask = (f: () => ModelState): ModelState => {
@@ -5865,13 +5882,102 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         return {};
       }
     };
+    const now = vaultContext()?.now?.() ?? Date.now();
+    // w11696 (lothsahn: "it's about fully using all my own subs first before falling back. The pool setting should have
+    // priority over the model selection"): under own-first the whole list is tried on the person's own accounts, every
+    // provider's, before any of it is tried on a shared one. A check that throws is no proof of room there.
+    if (person && !dispatcher && this.ownFirst(person)) {
+      const own = resolveModelTiers(
+        tiers,
+        (_m, engine) => {
+          try {
+            return engine === 'agy' ? this.gemini({ person, ownPool: true, coordinator: kind === 'chat', sessionId }) : this.claudePool(person, true, { worker });
+          } catch (e) {
+            return { out: `availability check failed: ${(e as Error).message}` };
+          }
+        },
+        auto,
+        now,
+      );
+      if (!own.none) return own;
+    }
     return resolveModelTiers(
       tiers,
       (_m, engine) =>
-        ask(() => (engine === 'agy' ? this.gemini({ person, dispatcher, coordinator: dispatcher || kind === 'chat', sessionId }) : pinnedName !== undefined ? this.pinnedDispatcherClaudeState(pinnedName) : this.claudePool(claudeWho, !!ownPool, { worker }))),
+        ask(() => (engine === 'agy' ? this.gemini({ person, dispatcher, coordinator: dispatcher || kind === 'chat', sessionId }) : mine?.pinned ? this.pinnedDispatcherClaudeState(mine.pinned.name) : this.claudePool(mine ? mine.pool : person, !!mine, { worker }))),
       auto,
-      vaultContext()?.now?.() ?? Date.now(),
+      now,
     );
+  }
+
+  /**
+   * w11700: the Claude accounts the dispatcher may use: the one rule its model list (resolveModels), its start
+   * (orchestratorEnv) and its move and wait (index.ts dispatcherMoveWhy, dispatcherWaitWhy) all read. Config
+   * claudeAccounts.dispatcher's token or pool; else the system payer's pool setting: the account it pins, or the tokens owned
+   * by the person it names (themselves for the portal pool and own-first). Never a token another person shares or lends
+   * (lothsahn, 2026-11-26: "The dispatcher should obey its pool config... It shouldn't use a different pool").
+   */
+  dispatcherAccount(): DispatcherAccount {
+    const pin = (name: string, by?: string): DispatcherAccount => {
+      const got = vaultContext()?.vault.claudeByName?.(name);
+      return { pinned: { name, ...(got ? { key: `token:${got.entry.fingerprint}`, label: `${got.entry.name} …${got.entry.last4}` } : {}), ...(by ? { by } : {}) }, pool: '', named: false };
+    };
+    const pinned = pinnedDispatcherEntry(this.cfg);
+    if (pinned !== undefined) return pin(pinned);
+    const named = dispatcherPoolPerson(this.cfg);
+    if (named !== undefined) return { pool: named, named: true };
+    const payer = this.identity.systemPayer().userId;
+    const pool = this.poolOf(payer);
+    if (pool.toLowerCase().startsWith('vault:')) return pin(pool.slice(6).trim(), `${payer}'s pool setting`);
+    return { pool: isSpecialPool(pool) ? payer : pool, named: false };
+  }
+
+  /** w11700: the Google pool of the dispatcher with no orchestrator.agySignIn: the system payer's, by their pool setting unless claudeAccounts.dispatcher overrides it. */
+  private dispatcherGooglePool(): string {
+    const payer = this.identity.systemPayer().userId;
+    return dispatcherOwnAccount(this.cfg) ? payer : this.poolOf(payer);
+  }
+
+  /** w11700: what the dispatcher goes on with while no Claude token it may use has room: its list's Gemini model (or w9590's, for a list with none), else why not. */
+  dispatcherFallback(): DispatcherFallback {
+    const id = this.orchestrators.dispatcherId;
+    const r = this.resolveModels('dispatcher', undefined, id);
+    if (!r.none && r.engine === 'agy') return { model: r.model };
+    const skipped = r.skipped.filter((x) => engineOf(x.model) === 'agy');
+    if (skipped.length) return { why: skipped.map((x) => `${x.model}: ${x.why}`).join('; ') };
+    if ((this.cfg.orchestrator.gemini ?? '').trim() === 'off') return { why: 'its model list names no Gemini model and config orchestrator.gemini is off' };
+    const model = coordinatorGeminiModel(this.cfg.orchestrator.gemini) ?? 'gemini-4-neon';
+    const g = this.gemini({ dispatcher: true, coordinator: true, sessionId: id });
+    return g.out ? { why: `${model}: ${g.out}` } : { model };
+  }
+
+  /** w11700: the Gemini model a coordinator on a Claude account goes on with, its list having no Claude model that can run, else undefined. */
+  toGemini(i: SessionInfo): string | undefined {
+    if (i.kind !== 'orchestrator' || !i.account || onGoogle(i.account) || !(this.agyReady?.() ?? true)) return undefined;
+    const r = this.coordinatorModels(i);
+    return r && !r.none && r.engine === 'agy' ? r.model : undefined;
+  }
+
+  /** w11696: whether `person`'s pool setting is "Use my own accounts first". */
+  private ownFirst(person: string): boolean {
+    return poolPreferenceOf(this.store.settings.pool, person).mode === 'own-first';
+  }
+
+  /**
+   * w11696: config orchestrator.agySignIn as it applies to a coordinator of `person` (undefined: the dispatcher). It is the
+   * portal's default sign-in, so a person who chose a pool (own-first, a pin, another person's) is served by that choice.
+   */
+  private coordinatorSignIn(person: string | undefined): string | null | undefined {
+    if (person && poolPreferenceOf(this.store.settings.pool, person).mode !== 'pool') return undefined;
+    return this.cfg.orchestrator.agySignIn;
+  }
+
+  /** w8996, w9100: whose Google sign-in a coordinator of `owner` runs on: config orchestrator.agySignIn's, else their pool setting's (the dispatcher's: the system payer's). */
+  private coordinatorAgyRun(owner: string | undefined): { signIn?: string | null; payer: string; pool?: string } {
+    const signIn = this.coordinatorSignIn(owner);
+    if (signIn) return { signIn, payer: this.identity.systemPayer().userId };
+    if (!owner) return { payer: this.identity.systemPayer().userId, pool: this.dispatcherGooglePool() };
+    return { payer: owner, pool: this.poolOf(owner) };
   }
 
   /**
@@ -14730,9 +14836,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     // w9100: config orchestrator.agySignIn, when set, is every coordinator's sign-in (w8996); else a person's own orchestrator
     // runs on the Antigravity sign-in of the pool their pool setting names, as their workers do, and the dispatcher on the
     // system payer's.
-    const ctx = vaultContext();
-    const pin = this.cfg.orchestrator.agySignIn;
-    const run = pin || !owner ? { signIn: pin, payer: this.identity.systemPayer().userId } : { payer: ctx?.poolOf?.(owner) ?? owner };
+    const run = this.coordinatorAgyRun(owner);
     try {
       return coordinatorAgyEnv({ model, ...run, home: path.join(this.cfg.dataDir, 'agy-home', sessionId) }).env;
     } catch (e) {
@@ -14767,9 +14871,9 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     const claudeOnly = Boolean(sessionId);
     try {
       if (owner) return poolRunEnv({ role: 'orchestrator', personId: owner.userId, sessionId, claudeOnly }).env;
-      // w5891: "pool:<login>": any token of that person's own pool with room, never another pool (their pool setting included).
-      const pool = dispatcherPoolPerson(this.cfg);
-      if (pool !== undefined) return poolRunEnv({ role: 'orchestrator', personId: pool, sessionId, ownPool: true, claudeOnly }).env;
+      // w5891, w11700: any token of the one pool it may use with room (dispatcherAccount), never another pool's.
+      const mine = this.dispatcherAccount();
+      if (!mine.pinned) return poolRunEnv({ role: 'orchestrator', personId: mine.pool, sessionId, ownPool: true, dispatcher: !mine.named, claudeOnly }).env;
       return (pinnedDispatcherEnv(this.cfg, undefined, claudeOnly) ?? poolRunEnv({ role: 'orchestrator', personId: this.identity.systemPayer().userId, sessionId, dispatcher: true, claudeOnly })).env;
     } catch (e) {
       // w9590: if Claude is exhausted/refused even on a Claude-only Chat/Dispatcher list, fall back to agy when it has room.
@@ -14777,9 +14881,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
         const gem = this.gemini({ person: owner?.userId, dispatcher: !owner, coordinator: true, sessionId });
         if (!gem.out) {
           const model = coordinatorGeminiModel(this.cfg.orchestrator.gemini) ?? 'gemini-4-neon';
-          const ctx = vaultContext();
-          const pin = this.cfg.orchestrator.agySignIn;
-          const run = pin || !owner ? { signIn: pin, payer: this.identity.systemPayer().userId } : { payer: ctx?.poolOf?.(owner.userId) ?? owner.userId };
+          const run = this.coordinatorAgyRun(owner?.userId);
           try {
             const fb = coordinatorAgyEnv({ model, ...run, home: path.join(this.cfg.dataDir, 'agy-home', sessionId) }).env;
             const line = `Claude pool unavailable (${clip(e.message.replace(/\s+/g, ' '), 180)}): answering on ${model} (the Antigravity CLI) until Claude has room (w9590).`;

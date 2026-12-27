@@ -6671,6 +6671,8 @@ function dispatcherHasRoom(): boolean {
   if (c.pinned) return !!c.pinned.key && !usage.outOf(c.pinned.key) && !agents.tokenUnusable?.(c.pinned.key);
   return !!dispatcherRoomIn(c.pool);
 }
+/** w11700: whether the dispatcher's next message starts it now: a token to move to, or a model of its list that can run (Gemini included). */
+const dispatcherCanStart = () => dispatcherHasRoom() || !agents.resolveModels('dispatcher', undefined, agents.orchestrators.dispatcherId).none || 'model' in agents.dispatcherFallback();
 /** w5921: why the dispatcher's process on `account` restarts on another token, else undefined (dispatcherMove). */
 function dispatcherMoveWhy(on: string): { why: string; out: boolean } | undefined {
   const account = vault.currentKey(on);
@@ -6680,23 +6682,17 @@ function dispatcherMoveWhy(on: string): { why: string; out: boolean } | undefine
 }
 agents.dispatcherAccountMove = dispatcherMoveWhy;
 agents.tokenLabel = tokenLabel;
-agents.dispatcherHeldWhy = () => (dispatcherHasRoom() ? undefined : dispatcherWaitWhy());
+agents.dispatcherHeldWhy = () => (dispatcherCanStart() ? undefined : dispatcherWaitWhy());
 agents.operatorAlert = (line) => agents.orchestrators.toPeople(identity.list().filter((u) => u.role === 'owner' || vault.hasClaudeFor(u.userId)), line, true);
-/** What claudeAccounts.dispatcher names now, as dispatcherMove reads it. */
+/** The Claude accounts the dispatcher may use now: the one rule its model list and its start read too (w11700). */
 function dispatcherAccountCfg(): DispatcherAccount {
-  const pinned = pinnedDispatcherEntry(cfg);
-  if (pinned !== undefined) {
-    const got = vault.claudeByName(pinned);
-    return { pinned: { name: pinned, key: got ? `token:${got.entry.fingerprint}` : undefined, label: got ? `${got.entry.name} …${got.entry.last4}` : undefined }, pool: '', named: false };
-  }
-  const named = dispatcherPoolPerson(cfg);
-  return { pool: named ?? agents.poolOf(identity.systemPayer().userId), named: named !== undefined };
+  return agents.dispatcherAccount();
 }
 /** w5921: why the dispatcher waits when no token it may run on has room, with the first reset. */
 function dispatcherWaitWhy(): string {
   const c = dispatcherAccountCfg();
   const tokens = c.pinned ? [] : poolTokensOf(c.pool).map((t) => ({ label: `${t.entry.name} …${t.entry.last4}`, until: usage.outOf(`token:${t.entry.fingerprint}`)?.until ?? (t.view.until ? Date.parse(t.view.until) : undefined) }));
-  return dispatcherWait(c, tokens, Date.now());
+  return dispatcherWait(c, tokens, Date.now(), agents.dispatcherFallback());
 }
 // w8703: the log of workers moved to their person's default model, kept like the token switches.
 agents.modelSwitches = new ModelSwitches({ file: path.join(cfg.dataDir, 'model-switches.json') });
@@ -6715,6 +6711,8 @@ const tokenSwitch = new TokenSwitch({
     // A standing agent's new run picks its token at its start, and waits for its pool when no token has room (w1126).
     if (s.kind === 'standing') return true;
     if (s.kind !== 'orchestrator') return limitsClearFor(s);
+    // w11700: no Claude token it may use has room and its list goes on to Gemini: it restarts there (Agents.orchestratorPoolMove).
+    if (agents.toGemini(s)) return true;
     // w5921: the dispatcher's pool (its config's) has a token it would be better on.
     // A config move into a pool with no room is no resume (it waits; the config change alerted, review of #1312).
     if (agents.orchestrators.isDispatcher(s)) return !!s.account && !!dispatcherMoveWhy(s.account) && dispatcherHasRoom();
