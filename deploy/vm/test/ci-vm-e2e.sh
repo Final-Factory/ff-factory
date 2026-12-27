@@ -99,7 +99,7 @@ EOF
 if [ "$MODE" = zvol ]; then
   apt-get install -y -q zfsutils-linux >/dev/null
   modprobe zfs
-  truncate -s 40G /var/tmp/fffci.img
+  truncate -s 80G /var/tmp/fffci.img
   zpool create -f fffci /var/tmp/fffci.img
 fi
 ssh-keygen -q -t ed25519 -N '' -C ci-admin -f /root/ci-admin
@@ -1175,6 +1175,49 @@ wait_for 300 "the portal answers after going back" health
 sed -i '/^VM_VCPUS=5000$/d' /etc/fff-vm/fff-vm.conf
 /usr/local/sbin/fff-vm status | matches -Fx '  definition: matches fff-vm.conf' || fail "fff-vm status after fff-vm.conf is put back"
 echo "ok: a size libvirt cannot run is not kept; the VM runs its previous definition"
+
+if [ "$MODE" = zvol ]; then
+  step "the disk grows while the VM runs, and vm-rollback.sh still goes back to a snapshot from before it (w11624)"
+  VOL=fffci/fff-vm/disk0
+  rootfs_gib() { g "df -BG --output=size / | tail -n 1 | tr -dc 0-9"; }
+  volsize_gib() { echo $(($(zfs get -H -p -o value volsize "$VOL") / 1073741824)); }
+  g 'echo before | sudo tee /srv/fff/grow-marker >/dev/null; sync'
+  zfs snapshot "$VOL@keep-e2e-before-grow"
+  g 'echo after | sudo tee /srv/fff/grow-marker >/dev/null; sync'
+  b1=$(boot_id)
+  pid1=$(cat /run/libvirt/qemu/$VM.pid)
+  echo "MEASURE before the grow: guest / $(rootfs_gib) GiB; $(zfs list -H -o space "$VOL")"
+  deploy/vm/host/vm-grow-disk.sh --check
+  deploy/vm/host/vm-grow-disk.sh --dry-run --to 20
+  [ "$(volsize_gib)" = 16 ] || fail "the dry run grew the disk"
+  if deploy/vm/host/vm-grow-disk.sh --yes --to 12; then fail "a shrink was not refused"; fi
+  if deploy/vm/host/vm-grow-disk.sh --yes --to 500; then fail "a size the pool cannot hold was not refused"; fi
+  [ "$(volsize_gib)" = 16 ] || fail "a refused grow changed the disk"
+  t0=$(date +%s)
+  deploy/vm/host/vm-grow-disk.sh --yes --to 20
+  echo "MEASURE the grow took $(($(date +%s) - t0)) s"
+  echo "MEASURE after the grow: guest / $(rootfs_gib) GiB; $(zfs list -H -o space "$VOL")"
+  [ "$(boot_id)" = "$b1" ] || fail "the grow restarted the guest"
+  [ "$(cat /run/libvirt/qemu/$VM.pid)" = "$pid1" ] || fail "the grow restarted QEMU"
+  [ "$(rootfs_gib)" -ge 18 ] || fail "the guest's / did not grow"
+  [ "$(zfs get -H -p -o value refreservation "$VOL")" -ge $((20 * 1073741824)) ] || fail "the new space is not reserved"
+  deploy/vm/host/vm-grow-disk.sh --yes --to 20 || fail "a second run did not find everything done"
+  /usr/local/sbin/fff-vm nightly --now
+  wait_for 300 "the portal answers after a cold restart on the grown disk" health
+  [ "$(rootfs_gib)" -ge 18 ] || fail "the guest's / is small again after a cold restart"
+
+  deploy/vm/host/vm-rollback.sh --yes keep-e2e-before-grow
+  wait_for 600 "the portal answers after the rollback" health
+  [ "$(volsize_gib)" = 16 ] || fail "the rollback did not bring the 16 GiB disk back"
+  [ "$(g 'sudo cat /srv/fff/grow-marker')" = before ] || fail "the rollback did not bring the old data back"
+  echo "MEASURE after the rollback: guest / $(rootfs_gib) GiB"
+  zfs list -o space -r fffci/fff-vm
+  deploy/vm/host/vm-grow-disk.sh --yes --to 20
+  [ "$(rootfs_gib)" -ge 18 ] || fail "the guest's / did not grow after the rollback"
+  # uninstall.sh deletes disk0 alone; the volume the rollback set aside is a clone of it by now.
+  for old in $(zfs list -H -o name -r fffci/fff-vm | grep 'disk0-before-rollback-'); do zfs destroy -r "$old"; done
+  echo "ok: grown while running, rolled back to the smaller disk, grown again"
+fi
 
 step "hang detection: neither the agent nor the portal answers -> reset"
 b1=$(boot_id)
