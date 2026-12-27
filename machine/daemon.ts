@@ -2294,7 +2294,7 @@ export class Daemon {
 
   /** w11573: whether the newer process that answers this machine's Unity slots is a newer copy of this daemon, for which this one ends: not a project's own daemon. */
   private newerTwin(pid: number): boolean {
-    if (this.children?.runs(pid)) return false;
+    if (this.children?.ownsPid(pid)) return false;
     this.yieldToNewer(pid);
     return true;
   }

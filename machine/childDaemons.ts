@@ -489,7 +489,7 @@ export class ChildDaemons {
   }
 
   /** w11573: whether process `pid` is one of its projects' daemons. */
-  runs(pid: number): boolean {
+  ownsPid(pid: number): boolean {
     return [...this.children.values()].some((c) => c.proc?.pid === pid) || this.left().some((r) => r.pid === pid);
   }
 
