@@ -69,7 +69,7 @@ test('pauseTimers: every recurring timer in machine/daemon.ts is classified in D
   for (const mustKeep of ['heartbeat', 'trayState', 'selfReboot', 'selfUpdate.tick', 'offerSelfUpdate', 'reportStats', 'outsideWatch.tick', 'loadGate.tick', 'cleaner.tick']) {
     assert.equal(DAEMON_TIMER_POLICIES[mustKeep], 'keep', `${mustKeep} must stay 'keep' while paused`);
   }
-  for (const quiet of ['sweeper.tick', 'ffuRetry.tick', 'ffuFloorRetry.tick', 'pool.tick', 'ciRunnerScale.tick']) {
+  for (const quiet of ['sweeper.tick', 'ffuRetry.tick', 'ffuFloorRetry.tick', 'steadySlotTrim.tick', 'pool.tick', 'ciRunnerScale.tick']) {
     assert.equal(DAEMON_TIMER_POLICIES[quiet], 'skip-when-paused-quiet', `${quiet} must skip once paused and quiet`);
   }
   // Every recurring timer goes through timerFn: the callback is one, or a const made by one
