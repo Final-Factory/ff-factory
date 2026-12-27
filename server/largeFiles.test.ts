@@ -1,15 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { AttachmentStore } from './attachments.ts';
+import { Auth, HUB_PROJECT } from './auth.ts';
 import { cellInternal, type CellInternalDeps } from './cellIdentity.ts';
-import { describeList, LargeFiles, swapWords } from './largeFiles.ts';
+import { CellProxy } from './cellProxy.ts';
+import { describeList, LARGE_FILES_CALL, LargeFiles, swapWords } from './largeFiles.ts';
 import { takeMediaLock } from './mediaLock.ts';
 import { readTombstone } from './mediaRetention.ts';
+import { Projects } from './projects.ts';
 import { retentionSettings } from './retention.ts';
 
 const DAY = 86_400_000;
@@ -331,6 +336,42 @@ test('w11647: the two halves of a split portal: nothing goes until the other has
   hub.put('review/misc/late.png', 90);
   l = await hub.files.list();
   assert.deepEqual([l.due.length, l.places.review.unknown.files], [0, 2]);
+});
+
+test('w11647: over the real call to the cell, a word that names thousands of files arrives whole', async (t) => {
+  const hub = portal(t, {}, 'the Final Factory portal');
+  const cell = portal(t, {}, 'the main portal');
+  hub.put('review/misc/old.png', 90);
+  await hub.files.list();
+  // Checksums do not compress: 4,000 files are about 200 KB, and every other answer of a cell is held to 64 KB.
+  const contents = Array.from({ length: 4000 }, (_, i) => `${i}:${randomBytes(32).toString('hex')}`);
+  await cell.files.list();
+  const word = JSON.parse(gunzipSync(Buffer.from((await cell.files.word())!.gz, 'base64')).toString('utf8')) as object;
+  const gz = gzipSync(JSON.stringify({ ...word, contents })).toString('base64');
+  assert.ok(gz.length > 128 * 1024);
+
+  const server = http.createServer((req, res) => {
+    req.resume().on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ gz }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const { port } = server.address() as { port: number };
+  fs.writeFileSync(path.join(hub.data, 'projects.json'), JSON.stringify({ projects: [{ id: HUB_PROJECT, name: 'Final Factory', cell: { port } }] }));
+  const projects = new Projects(hub.data, () => 'Final Factory', { finalFactoryCell: true });
+  const proxy = new CellProxy({
+    auth: new Auth(hub.data, { trustProxy: false, portalOnly: true, onTailnet: () => true }),
+    projects, secretsDir: path.join(hub.root, 'secrets'), send: () => {}, machineLinkMode: () => 'off', publicUrl: () => 'http://127.0.0.1',
+  });
+  const over = (o?: object) => (body: unknown) => proxy.call(projects.cellOf(HUB_PROJECT)!, 'POST', '/internal/large-files', body, true, o);
+  await assert.rejects(swapWords(hub.files, over()), /no answer: an answer over 65536 bytes/, 'the reason is in the log');
+  await swapWords(hub.files, over(LARGE_FILES_CALL));
+  assert.doesNotMatch((await hub.files.list()).unread.join(), /has not said lately/);
 });
 
 test('w11647: with deleting on in both portals, what a stopped worker that did not finish or an open, blocked or stalled request points at stays in both, and goes once that ends', async (t) => {
