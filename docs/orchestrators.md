@@ -3986,7 +3986,7 @@ with `review_card`:
 | `return` | who asked hears what is wrong and carries on; nobody saw the card. On a card the orchestrator may not answer from facts itself (what only a person decides, a step not on the list, another person's card) who asked hears only fixed sentences (`wrong`: facts, one_decision, options, unclear, research, asked_before), and the reason stays on the log; `text` may only name the wrong part, copied from the card; elsewhere a text that gives an answer or leave ("it is decided", "go on") is refused. With `moot`, at most 2 times a day per asker and request |
 | `return` with `asked_before`, while the orchestrator's own `ask_person` card on that request is open to the same person | nobody is woken: the two are one card, the orchestrator's (`WorkNeedsYou.foldedInto`), and who asked waits on its answer. If that card closes without an answer, the worker's card shows. Logged as `passed`, "one card with ..." |
 | `answer` | who asked gets the answer, said as the orchestrator's under the person's standing delegation |
-| `moot` | it closes with the reason (answered elsewhere, or overtaken) on the log; who asked hears only that nothing was left to decide. Only a card still in review that the orchestrator could answer from facts, and with the review on log, none. A card its person already has is refused: whoever asked can take it back |
+| `moot` | it closes with the reason (answered elsewhere, or overtaken) on the log; who asked hears only that nothing was left to decide. Only a card still in review that the orchestrator could answer from facts, and with the review on log, none. A card its person already has is refused: whoever asked can take it back. The ledger cleanup's own card on an errored turn can be closed once its worker is past that error (it runs, its message waits for its computer, or it reported since); the same error raises a card again. FF Factory's own feature names on a card ("the ledger cleanup resumed …") are not read as a question of deleting; what is asked is (w11668) |
 
 Each outcome has a one-line reason and is on the request's log. **Who reviews:** the orchestrator, in the card's own project, of
 the person the request runs for, also when the card is meant for someone else. When that person
@@ -4486,6 +4486,12 @@ or not, takes no slot. Orchestrators never count. The Unity editor limits are un
   sends `failed`; the portal puts that message back in the send queue (`SessionManager.requeueRefused`) instead of marking
   the worker in error. The request shows Queued for a free agent slot; the message is tried again when any turn ends or
   after `CAP_REFUSED_HOLD_MS` (1 min), and may move to a computer with room (w2046).
+- **A hold on the whole computer is waited for by name** (w11668, 2026-12-27: an exclusive bench ticket on one computer became
+  question cards on four requests). A daemon that refuses a start for a bench ticket, a pause, a Dev Drive grow, a hold for
+  agents, its guard or memory pressure (`machineHoldRefusal`, `server/machines.ts`) leaves the message in the send queue, over a
+  portal restart too. The request shows Blocked on the ticket ("biscuit is held by an exclusive bench ticket (…)"), and the
+  message is tried again every minute until the computer takes it. It does not move to another computer. While a message
+  waits for its computer this way, at an agent cap too, the ledger cleanup neither raises a card nor resumes the worker.
 - **A worker's brief is never lost** (w496, 2026-10-06: two workers started while LothDesktop's daemon was outdated got
   only the dispatcher's later "Start your brief now"). `start_agent`'s first prompt is sent with `hold`: whatever would
   refuse it now (a machine's daemon that is outdated or offline, a sandbox's attachments not fetchable

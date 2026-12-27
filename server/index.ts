@@ -2107,6 +2107,7 @@ const ledgerSweep = new LedgerSweep({
   store,
   orchestrators: agents.orchestrators,
   resume: (id, text) => void sessions.send(id, text, 'system'),
+  startWaits: (id) => sessions.startWaits(id),
   limitsClear: (s) => limitsClearFor(s),
   intakeMerged: () => intake.checkMerged(false),
   // A request whose last step is machine updates closes once each connected machine runs its merge (w631).
