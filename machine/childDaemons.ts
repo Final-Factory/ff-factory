@@ -536,6 +536,10 @@ export class ChildDaemons {
     return [...this.children.values()].some((c) => c.proc?.pid === pid) || this.left().some((r) => r.pid === pid);
   }
 
+  isFull(project: string): boolean {
+    return this.children.get(project)?.rec.profile === 'full';
+  }
+
   leaving(project: string): { leaving: boolean; leavingSince?: string } {
     const rec = this.children.get(project)?.rec;
     return { leaving: !!rec?.leaving, ...(rec?.leavingSince ? { leavingSince: rec.leavingSince } : {}) };

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { norm, within } from '../server/cleanup.ts';
+import { journaled } from '../server/cleanupJournal.ts';
 import { gitDirOf, hasCleanSuffix } from '../server/renameAway.ts';
 import { gitExecFile, NO_GIT_REWRITES } from '../server/safeGit.ts';
 import { startCheck } from '../server/startChecks.ts';
@@ -419,8 +420,11 @@ export async function sweepPausedClones(d: PausedClonesDeps): Promise<{ dir: str
           await say(dir, `${what(bytes)} stay: ${change}`);
           continue;
         }
-        await removeFiles(dir, new Date(now()));
-        const freed = bytes - (await files());
+        let freed = 0;
+        await journaled({ path: dir, bytes, rule: 'paused-clone-files', why: "the unchanged files of a stopped worker's clone; its git folder stays" }, async () => {
+          await removeFiles(dir, new Date(now()));
+          return (freed = bytes - (await files()));
+        });
         d.log(`removed ${what(freed)}; its git folder stays, and ${CLONE_NOTE} in it says how to get them back`);
         done.push({ dir, bytes: freed });
       } catch (e) {

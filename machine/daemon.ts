@@ -99,6 +99,7 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { type GitRun, isLightId, LightFolders, looseFiles, scanRepos, unsavedWork } from './lightFolders.ts';
 import { DeleteLog, lastCommits } from './deleteLog.ts';
+import { DeleteJournal } from '../server/cleanupJournal.ts';
 import { splitFolderState } from '../shared/folderState.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
@@ -317,6 +318,8 @@ import { ANOTHER_PROJECT, DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, withStand
 import { isMainModule } from './isMain.ts';
 import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
+import { MainRunners } from './mainRunners.ts';
+import type { CiRunnersReport } from '../shared/ciRunnerCounts.ts';
 import { ADMISSION_TAG, LEAVING_RUNS_MAX, askAdmission, reportToParentFull, type LeavingRun, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons, type HostRun } from './childDaemons.ts';
 import { readChildFence } from './childFence.ts';
@@ -1122,10 +1125,18 @@ export function cliTempFolders(tempRoot: string): string[] {
 }
 
 /** The clean-up settings the portal last sent, kept in the daemon's folder so they hold while it is down. */
-/** A clean-up log entry for the portal: its item lists cut to 300 each, so one frame stays small. */
+/** A clean-up log entry for the portal: its item lists cut to 300 each, so one frame stays small; how many removed items that left out is said (w11635). */
 export function trimLogEntry(e: object): Record<string, unknown> {
   const out: Record<string, unknown> = { ...(e as Record<string, unknown>) };
-  for (const k of ['removedAll', 'failedAll', 'plannedAll', 'listedAll', 'heldAll', 'planned', 'listed', 'held']) if (Array.isArray(out[k])) out[k] = (out[k] as unknown[]).slice(0, 300);
+  for (const [k, more] of [['removedAll', 'removedMore'], ['earlierAll', 'earlierMore']]) {
+    const all = out[k];
+    if (Array.isArray(all) && all.length > 300) {
+      // The biggest, and what did not end: a cut-off pass's list has them first already.
+      if (k === 'removedAll' && !out.cutOff) out[k] = [...(all as { bytes: number }[])].sort((a, b) => b.bytes - a.bytes);
+      out[more] = (Number(out[more]) || 0) + all.length - 300;
+    }
+  }
+  for (const k of ['removedAll', 'earlierAll', 'failedAll', 'plannedAll', 'listedAll', 'heldAll', 'planned', 'listed', 'held']) if (Array.isArray(out[k])) out[k] = (out[k] as unknown[]).slice(0, 300);
   return out;
 }
 
@@ -2381,6 +2392,8 @@ export class Daemon {
           devDriveHold: Date.now() - this.growAskedAt < GROW_ASK_MS || !!this.guard?.blockReason('agent')?.toLowerCase().includes('grow'),
           ...(this.children?.leaving(project) ?? { leaving: false }),
           hubSessions: [...new Set([...this.entries.keys(), ...this.hostSessions.keys()])],
+          // w11634: only a full-profile project is shown the runners' names and folders
+          ...(this.children?.isFull(project) ? { ...(this.ciRunnersLast ? { ciRunners: this.ciRunnersLast } : {}), runnerHold: this.loadGate.holdReport() ?? null } : {}),
         }),
         onFullProfileChange: (active) => {
           log(`full-profile child ${active ? 'active: parent yielding game sandboxes and Unity slots' : 'inactive: parent resuming game sandboxes and Unity slots'}`);
@@ -2546,6 +2559,7 @@ export class Daemon {
     // w8946: machine-wide CI runner managers run ONLY in the parent daemon, never in a child daemon.
     // w11583: that is every one of them, and the state files they keep in the worker root, which a full-profile child shares.
     const runnersMine = ownsCiRunners(cfg);
+    if (!runnersMine) this.mainRunners = new MainRunners();
     const machineReal = real && runnersMine;
     const runnerStateRoot = runnersMine ? cfg.root : undefined;
     this.realRun = real;
@@ -3934,6 +3948,7 @@ export class Daemon {
       },
       // w5795: a pass a restart cuts off said at the next start, and every start said, so the log shows passes lost to restarts.
       marker: passMarkerOffLoop(appDirOfConfig(cfg), log),
+      journal: new DeleteJournal(appDirOfConfig(cfg), log),
       started: (trigger, low) => log(`clean-up (${trigger}): pass started${low ? ', below the soft threshold' : ''}`),
       // w8603: the portal keeps it too (portal_logs cleanup), with the step, the time and what went, sent once linked (out's outbox).
       cutOff: (text, m) => {
@@ -6177,10 +6192,7 @@ export class Daemon {
       this.timers.push(setInterval(usageTick, USAGE_HISTORY_EVERY_MS).unref());
     }
     this.timers.push(
-      setInterval(this.timerFn('testHistory.tick', () => {
-        if (this.ws?.readyState !== WebSocket.OPEN) return;
-        void this.testHistory.tick().catch((e: Error) => log(`test history: ${e.message}`));
-      }), TEST_HISTORY_MS),
+      setInterval(this.timerFn('testHistory.tick', () => this.testHistoryTick()), TEST_HISTORY_MS),
     );
     if (this.cleansRoot()) {
       const leavingsTick = this.timerFn('sweepLeavings', () => void this.sweepLeavings().catch((e: Error) => log(`light folders: what deleted ones left could not be looked at: ${e.message} (w10895)`)));
@@ -6606,7 +6618,7 @@ export class Daemon {
 
   /** w5916: tell the portal what a hold does to this machine's CI runners (draining, stopped), when that changes. */
   sendRunnerHold() {
-    const report = this.loadGate.holdReport() ?? null;
+    const report = this.mainRunners ? this.mainRunners.hold(Date.now()) : (this.loadGate.holdReport() ?? null);
     const key = JSON.stringify(report);
     if (key === this.runnerHoldKey || this.ws?.readyState !== WebSocket.OPEN) return;
     this.runnerHoldKey = key;
@@ -6630,13 +6642,23 @@ export class Daemon {
 
   /** The last ci_runners report sent on this link (w9551), without its time, so it goes only when it changes. */
   private ciRunnersKey?: string;
+  /** The last look's report, for a full-profile child's portal (w11634). */
+  private ciRunnersLast?: CiRunnersReport;
+  /** w11634: a project's daemon only: the main daemon's word on the runners, for this daemon's portal. */
+  private mainRunners?: MainRunners;
 
   /** w9551: look at the CI runners (machine/ciRunnerScale.ts) and tell the portal their state when it changed. */
   async sendCiRunners() {
+    if (this.mainRunners) {
+      const passed = this.ws?.readyState === WebSocket.OPEN ? this.mainRunners.next(Date.now()) : undefined;
+      if (passed) this.send({ type: 'ci_runners', report: passed });
+      return;
+    }
     const report = await this.ciRunnerScale?.tick().catch((e: unknown) => {
       log(`ci runners: the look failed: ${(e as Error).message}`);
       return undefined;
     });
+    if (report) this.ciRunnersLast = report;
     if (!report || this.ws?.readyState !== WebSocket.OPEN) return;
     const key = JSON.stringify({ ...report, at: '' });
     if (key === this.ciRunnersKey) return;
@@ -11266,6 +11288,14 @@ export class Daemon {
     return { paused: true, quiet: !busy };
   }
 
+  /** Send the portal the test runs that wait on this root. */
+  private testHistoryTick() {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    // w11632: both daemons of a shared root read the same spool, and its runs are the full-profile child's project's.
+    if (this.children?.hasFullProfile()) return;
+    void this.testHistory.tick().catch((e: Error) => log(`test history: ${e.message}`));
+  }
+
   /** w9235: wrap a recurring daemon timer callback with its pause policy and LoopWatch label. */
   private timerFn<T extends keyof typeof DAEMON_TIMER_POLICIES>(name: T, fn: () => void): () => void {
     return loopLabel(`timer ${name}`, pauseGated(DAEMON_TIMER_POLICIES[name], () => this.pauseTimerState(), fn));
@@ -11571,6 +11601,9 @@ export class Daemon {
         this.leaveRoot(reply.leaving === true, reply.leavingSince);
         if (reply.hubSessions) this.parentHubSessions = new Set(reply.hubSessions);
       }
+      this.mainRunners?.take(reply, Date.now());
+      this.sendRunnerHold();
+      void this.sendCiRunners();
     });
   }
 
@@ -11893,6 +11926,7 @@ export class Daemon {
         return;
       case 'runner_hold':
         // w5916: a person's hold on this machine (placement.hold or a drain): its CI runners drain, and start again on the lift
+        if (!ownsCiRunners(this.cfg)) return; // w11634: a project's hold is no hold on the computer's runners
         void this.loadGate.setHold(typeof msg.why === 'string' && msg.why.trim() ? msg.why.trim() : undefined).then(() => this.sendRunnerHold());
         return;
       case 'portal_ssh': {
@@ -12156,6 +12190,7 @@ export class Daemon {
         this.sendRunnerHold();
         // w9551: the CI runners' state, again for this link
         this.ciRunnersKey = undefined;
+        this.mainRunners?.relinked();
         void this.sendCiRunners();
         // A portal from before protocol 5 sends no pool settings: keep daemon.json's. So does a worker root install
         // (w513) whose record has no pool yet (an enrollment, never deployed from the portal): its hello tells it.

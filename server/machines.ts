@@ -9,7 +9,7 @@ import { heavyEndOf } from './heavyWork.ts';
 import { findWork, unreadWork } from './peerLedger.ts';
 import { ffuSlotCountOf, limitFfuReport } from '../shared/ffuSlotCount.ts';
 import { ciMemoryOf } from '../shared/ciMemorySetting.ts';
-import { ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
+import { ciReadingOldMs, ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
 import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
@@ -19,6 +19,7 @@ import { JoinCodes, checkJoinLimits, joinRefusal, machineJoinsFile, type JoinLim
 import fs from 'node:fs';
 import { gitExecFileSync } from './safeGit.ts';
 import type { SaveResult } from './saveWork.ts';
+import type { LocalRunAnswer } from './testHistoryLocal.ts';
 import type { MoveRescueReport } from './moveRescue.ts';
 import type { CheckoutPinMode } from './checkoutPin.ts';
 import path from 'node:path';
@@ -1728,6 +1729,7 @@ export class MachineManager {
     for (const id of this.links.keys()) {
       if (only && id !== only) continue;
       this.syncAgentsHold(id, false, now);
+      if (this.runnersElsewhere(id)) continue;
       const why = this.runnerHoldFor?.(id) ?? null;
       const last = this.runnerHoldSent.get(id);
       if (last && last.why === why && (why === null || now - last.at < RUNNER_HOLD_REPEAT_MS)) continue;
@@ -1756,10 +1758,24 @@ export class MachineManager {
   /** What each linked daemon was last sent of its ci_runners plan, and when. */
   private ciPlanSent = new Map<string, { key: string; at: number }>();
 
+  /**
+   * w11634: whether `id`'s CI runners are run by the computer's main daemon for the main portal: this portal is a project's,
+   * or the daemon linked here is a project's. This portal then only shows them: it sends no plan and no hold for them.
+   */
+  runnersElsewhere(id: string): boolean {
+    return !!this.cfg.cellMode || this.isChildManaged(id);
+  }
+
+  /** w11634: how old `id`'s CI runner reading is when it is not the state now (shared/ciRunnerCounts.ts ciReadingOldMs), else undefined. */
+  ciReadingOld(id: string, now = Date.now()): number | undefined {
+    const r = this.store.machines.get(id)?.ciRunners;
+    return r && ciReadingOldMs(r, now, this.isOnline(id) && !this.runnersElsewhere(id));
+  }
+
   /** w9551: machine `id`'s ci_runners plan now, or undefined until its daemon reported its runners and GitHub was read. */
   ciRunnerPlanOf(id: string): CiRunnerPlan | undefined {
     const m = this.store.machines.get(id);
-    return this.ciGithub && m ? planFor(id, m.ciRunners, m.ciRunnerCounts, this.ciGithub) : undefined;
+    return this.ciGithub && m && !this.runnersElsewhere(id) ? planFor(id, m.ciRunners, m.ciRunnerCounts, this.ciGithub) : undefined;
   }
 
   /**
@@ -4148,7 +4164,7 @@ export class MachineManager {
       .catch((e: Error) => console.warn(`machine ${id}: portal ssh audit config: ${e.message}`));
     this.syncAgentsHold(id, true); // w11545: before any project's daemon may start an agent there
     // w5916: its hold, at every connect (null too: a hold lifted while the link was down lifts now)
-    if (this.runnerHoldFor) {
+    if (this.runnerHoldFor && !this.runnersElsewhere(id)) {
       const why = this.runnerHoldFor(id) ?? null;
       this.runnerHoldSent.set(id, { why, at: Date.now() });
       ws.send(JSON.stringify({ type: 'runner_hold', why } satisfies ToDaemon));
@@ -4999,13 +5015,17 @@ export class MachineManager {
         const file = String(msg.file ?? '').slice(0, 80);
         const sandbox = String(msg.sandbox ?? '').slice(0, 80);
         if (!this.testHistory) return;
-        // Answered once the run is stored (w6415: the portal records it in its writer thread), or with why not.
-        const refused = (e: unknown) => ({ ok: false, error: String((e as Error)?.message ?? e).slice(0, 200) });
-        const answer = (ack: { ok: boolean; error?: string }) => this.post(id, { type: 'test_history_ack', sandbox, file, ...ack }, false);
+        // Answered once the run is stored (w6415: the portal records it in its writer thread), or refused for good. A run that
+        // could not be stored now gets no answer (w11632): the daemon deletes the file on any answer, a refusal too, and
+        // sends it again after half an hour without one.
+        const unstored = (e: unknown) => console.warn(`test history: ${sandbox}/${file} of ${id} was not stored, its daemon sends it again: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
         try {
-          void Promise.resolve(this.testHistory(id, sandbox, file, String(msg.record ?? ''))).then(answer, (e) => answer(refused(e)));
+          void Promise.resolve(this.testHistory(id, sandbox, file, String(msg.record ?? ''))).then((a) => {
+            if (a.retry) unstored(a.error);
+            else this.post(id, { type: 'test_history_ack', sandbox, file, ok: a.ok, ...(a.error ? { error: a.error } : {}) }, false);
+          }, unstored);
         } catch (e) {
-          answer(refused(e));
+          unstored(e);
         }
         return;
       }
@@ -5383,8 +5403,8 @@ export class MachineManager {
   benchHours?: (machineId: string, rows: unknown) => void;
   /** w8920: what an ff-eval run spent (machine/evalRuns.ts), for a session on that machine: charged to its request. */
   evalCost?: (sessionId: string, msg: Extract<FromDaemon, { type: 'eval_cost' }>) => void;
-  /** w4922: a sandbox's local test run (server/testHistory.ts); answers what to tell the daemon (ok: keep no more). */
-  testHistory?: (machineId: string, sandbox: string, file: string, record: string) => { ok: boolean; error?: string } | Promise<{ ok: boolean; error?: string }>;
+  /** w4922: a sandbox's local test run (server/testHistory.ts); answers what to tell the daemon (ok: keep no more; retry: tell it nothing). */
+  testHistory?: (machineId: string, sandbox: string, file: string, record: string) => LocalRunAnswer | Promise<LocalRunAnswer>;
   testHistoryStarted?: (machineId: string, sandbox: string, file: string) => void;
   timedReport?: (machineId: string, msg: Extract<FromDaemon, { type: 'timed_run_status' | 'timed_run_done' | 'timed_run_result' }>) => void;
 

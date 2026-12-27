@@ -288,13 +288,17 @@ async function readInDataAsync(d: PortalLogsDeps, file: string, maxBytes: number
 }
 
 /** One clean-up pass as lines: its summary, then each item removed, planned or kept, each starting with the pass's time. */
-function passLines(e: CleanupSummary & { failedAll?: { path: string; why: string }[]; removedAll?: { path: string; bytes: number; rule: string; why?: string }[]; heldAll?: { path: string; bytes: number; why: string }[] }): string[] {
+function passLines(e: CleanupSummary & { removedMore?: number; earlierAll?: { path: string; bytes: number; rule: string; why?: string; at?: string }[]; earlierMore?: number; failedAll?: { path: string; why: string }[]; removedAll?: { path: string; bytes: number; rule: string; why?: string; at?: string }[]; heldAll?: { path: string; bytes: number; why: string }[] }): string[] {
   const gb = (b: number) => (b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : `${(b / 1024 ** 2).toFixed(0)} MB`);
   const tag = `[${e.at}]`;
   const out = [`${tag} ${describeCleanup(e)}`];
   if (e.media) out.push(`${tag} ${describeMedia(e.media)}`);
-  const item = (kind: string, x: { path: string; bytes: number; why?: string; rule?: string }) => `${tag} ${kind}: ${x.path}  ${gb(x.bytes)}  (${x.why ?? x.rule ?? ''})`;
+  const item = (kind: string, x: { path: string; bytes: number; why?: string; rule?: string; at?: string }) => `${tag} ${kind}: ${x.path}  ${gb(x.bytes)}  (${x.why ?? x.rule ?? ''})${x.at ? ` at ${x.at}` : ''}`;
   if (!e.dryRun) for (const x of [...(e.removedAll ?? e.top ?? [])].sort((a, b) => b.bytes - a.bytes)) out.push(item('removed', x));
+  if (e.removedMore) out.push(`${tag} removed: ${e.removedMore} more, not named here${e.cutOff ? '' : " (all are in the computer's own cleanup-log.jsonl)"}`);
+  // A pass that went on after a restart: what it had removed before that (w11635).
+  for (const x of e.earlierAll ?? []) out.push(item('removed before the restart', x));
+  if (e.earlierMore) out.push(`${tag} removed before the restart: ${e.earlierMore} more, not named here`);
   for (const x of e.failedAll ?? []) out.push(`${tag} could not remove: ${x.path}  (${x.why})`);
   for (const x of e.planned ?? []) out.push(item(e.dryRun ? 'would remove' : 'would remove (dry-run mode)', x));
   for (const x of e.listed ?? []) out.push(item('kept for a person', x));

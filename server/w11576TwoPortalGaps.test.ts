@@ -333,3 +333,37 @@ test('w11576: a kept host folder does not hinder the worker: its next start begi
   assert.match(fs.readFileSync(f.in, 'utf8'), /go on/);
   await s.endNow('the test is over');
 });
+
+// ---------------------------------------------------------------- the test runs (w11632)
+
+test("w11632: of two daemons on one worker root, only the full-profile child sends the root's test runs", async (t) => {
+  const root = tmpDir('w11632-', t);
+  type Sender = { ws: object; children: object; send(m: { type: string }): void; testHistoryTick(): void; testHistory: { ack(sandbox: string, file: string, ok: boolean): Promise<void> } };
+  const sent: string[] = [];
+  const linked = (who: string, extra: object, full: boolean) => {
+    const d = daemon(t, root, who, extra) as unknown as Sender;
+    d.ws = { readyState: 1, close() {}, terminate() {}, removeAllListeners() {} };
+    if (who === 'hub') d.children = { hasFullProfile: () => full, stopAll() {}, stop() {} };
+    d.send = (m) => void sent.push(`${who}: ${m.type}`);
+    return d;
+  };
+  const looked = async () => {
+    for (let i = 0; i < 100 && !sent.length; i++) await new Promise((r) => setTimeout(r, 20));
+  };
+  put(path.join(root, 'test-history', 'slot1', '20261226T101500123Z-0a1b2c3d.json'), '{}');
+
+  const parent = linked('hub', {}, true);
+  parent.testHistoryTick();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(sent, [], "the hub's daemon leaves them");
+  linked('final-factory', FULL, false).testHistoryTick();
+  await looked();
+  assert.deepEqual(sent, ['final-factory: test_history']);
+
+  // A machine with no daemon of the cell's: the hub gets them, and passes them on.
+  sent.length = 0;
+  parent.children = { ...parent.children, hasFullProfile: () => false };
+  parent.testHistoryTick();
+  await looked();
+  assert.deepEqual(sent, ['hub: test_history']);
+});

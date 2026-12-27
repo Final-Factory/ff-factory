@@ -1031,6 +1031,11 @@ Departures from the plan above:
   slots and writes their mode files (`ffu-take-sweep.json`, `ffu-take-admission.json`, `checkout-pin.json`,
   `ffu-rescue-refusals.json`). A hold set in the project's portal stops no runner: set it in the main one. The parent never
   gives the runners up, so a disconnect hands nothing back (machine/ciRunnerOwner.ts and its test).
+  **What the project's portal shows of them (w11634)** is the parent's word: each answer to a full-profile child's 15 s report
+  carries the parent's last look, its plan and what a hold does, and the child passes it to its portal when it changes and
+  every 5 minutes (machine/mainRunners.ts). The project's portal sends that computer no plan and no hold for the runners,
+  refuses a `ci_runners` count, and marks a reading over 15 minutes old `OLD READING` with its age; placement ignores one. A
+  light child gets none. The copy of the main portal's records made at the move leaves the runners' state and counts out.
 - **The limits of one computer count both daemons (w11584)** where a full-profile child shares the parent's root. Each daemon
   keeps its own queue of Unity starts and says in its `shared-root-facts.json` who waits there for memory, which slots it
   granted whose Unity has not shown yet, and its portal's bench marks (machine/sharedRoot.ts, machine/sharedLimits.test.ts):

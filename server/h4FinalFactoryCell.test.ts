@@ -77,7 +77,7 @@ function makeFixture(hubRoot: string) {
         { id: 'del-hub', workId: 'w8946' },
         { id: 'del-ff', workId: 'w8950' },
       ],
-      machines: [{ id: 'beast', online: true, ssh: { host: '100.1.2.3', user: 'ben' } }],
+      machines: [{ id: 'beast', online: true, ssh: { host: '100.1.2.3', user: 'ben' }, ciRunners: { at: '2026-12-25T22:06:11Z', runners: [] }, ciRunnerCounts: {}, runnerHold: { why: 'h' } }],
       settings: { heartbeatMinutes: 15, dismissedEvents: ['e1'] },
     }),
   );
@@ -168,6 +168,7 @@ describe('w8946 PR 7: H4 data migration & symmetric rollback (--dry-run / --appl
       assert.deepEqual(ffStateAfter.delegations.map((d: any) => d.id), ['del-ff']);
       assert.equal(ffStateAfter.machines[0].ssh, undefined, 'ff machine records must strip ssh');
       assert.equal(ffStateAfter.machines[0].online, false);
+      for (const k of ['ciRunners', 'ciRunnerCounts', 'runnerHold']) assert.equal(k in ffStateAfter.machines[0], false, `${k} stays the main portal's (w11634)`);
 
       // w11540: both sides know the secret scrub is done, so a new cell does not read every transcript again at its start.
       for (const root of [hubRoot, ffRoot]) assert.equal(fs.readFileSync(path.join(root, 'data', SCRUB_MARKER), 'utf8'), '{"done":true}');
