@@ -742,7 +742,7 @@ test('w8924: authRefused knows auth and entitlement refusals, never a rate or us
 });
 
 test('w11685: the refusal codes as the API and the CLI word them', () => {
-  for (const line of ['Failed to authenticate: oauth_org_not_allowed', 'API Error: 400 {"error":{"type":"invalid_request_error","message":"oauth_org_not_allowed"}}']) assert.equal(authRefused(line), true, line);
+  for (const line of ['Failed to authenticate. API Error: 401 Invalid bearer token', 'Failed to authenticate: OAuth token revoked. Set CLAUDE_CODE_OAUTH_TOKEN', 'Failed to authenticate: oauth_org_not_allowed', 'API Error: 400 {"error":{"type":"invalid_request_error","message":"oauth_org_not_allowed"}}']) assert.equal(authRefused(line), true, line);
   assert.equal(authRefused('API Error: 400 {"error":{"type":"invalid_request_error","message":"prompt is too long"}}'), false);
 });
 
@@ -815,7 +815,7 @@ test('w8924: the refused state shows in system_status and on the vault page', (t
   w.sw.turnEnded(h.info);
   const status = w.sw.statusLines(w.usage.outsNow(), () => ['worker w-a'], w.usage.refusedNow()).join('\n');
   assert.match(status, /Token refused \(w8924\): vault-ben-1 …\w{4}: Claude refuses it since \d{4}-\d\d-\d\d \d\d:\d\dZ: "Your organization has disabled Claude subscription access/);
-  assert.match(status, /Unusable for every job until an owner clears the mark/);
+  assert.match(status, /Unusable for every job until Claude answers it again .*an owner clears the mark/);
   assert.match(status, /Still on it: worker w-a/);
   // The vault page and the pool lines read the pool's label and line (index.ts vaultClaudeStates, system_status's pool lines).
   const list = [...w.pools().values()].flat();

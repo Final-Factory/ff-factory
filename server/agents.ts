@@ -5345,7 +5345,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private replacedMove(i: SessionInfo): string | undefined {
     if (!i.account || !this.tokenReplaced?.(i.account)) return undefined;
     const said = (i.lastResult || i.statusDetail || '').trim();
-    if (!authRefused(said) && !(onGoogle(i.account) && said.length <= 400 && GOOGLE_REFUSED.test(said))) return undefined;
+    if ((i.lastResultOk || !authRefused(said)) && !(onGoogle(i.account) && said.length <= 400 && GOOGLE_REFUSED.test(said))) return undefined;
     return `its process started with an earlier value of its ${onGoogle(i.account) ? 'Google sign-in' : 'Claude token'}, which was refused, so it restarts on the new one before this turn (w11675)`;
   }
 

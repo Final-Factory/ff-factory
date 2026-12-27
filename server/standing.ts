@@ -155,6 +155,8 @@ export class StandingAgents {
   private readonly deps: StandingDeps;
   private readonly now: () => Date;
   private readonly active = new Map<string, ActiveRun>();
+  /** w11685: re-runs that wait for another person's run to end, by agent: joined to it, they would be billed to that person. */
+  private readonly reruns = new Map<string, { text: string; by?: Requester }[]>();
   /** migrateDelegations ran (once per server start). */
   private migrated = false;
   /** 'run' (agent, run) when a run ends; 'delegation' (request) when one is filed. */
@@ -325,6 +327,7 @@ export class StandingAgents {
     if (act) act.stopReason = { outcome: 'stopped', summary: 'The agent was deleted.' };
     this.active.delete(a.id);
     if (this.hasSession(a.sessionId)) this.sessions.remove(a.sessionId);
+    this.reruns.delete(a.id);
     this.store.removeStanding(a.id);
   }
 
@@ -372,8 +375,15 @@ export class StandingAgents {
     const a = this.require(id);
     refuseInDryRun(`a run of ${a.name}`);
     if (!a.machineId) throw new Error(`${a.name}: ${STANDING_NEEDS_MACHINE}`);
-    if (this.active.has(a.id)) throw new Error(`${a.name} is already running`);
-    if (a.pending) return this.runNow(id, 'message', text, a.pending.requestedBy);
+    if (a.pending && a.pending.requestedBy?.userId === requestedBy?.userId) {
+      a.pending = { ...a.pending, text: [a.pending.text, text].filter(Boolean).join('\n\n') };
+      this.store.putStanding(a);
+      return 'A run is already waiting for a slot; this goes with it.';
+    }
+    if (a.pending || this.active.has(a.id)) {
+      this.reruns.set(a.id, [...(this.reruns.get(a.id) ?? []), { text, by: requestedBy }]);
+      return "It runs again after the run in progress or waiting, which is another person's.";
+    }
     return this.enqueue(a, 'manual', this.now(), text, requestedBy);
   }
 
@@ -420,6 +430,8 @@ export class StandingAgents {
       } else if (a.pending && !this.active.has(a.id)) {
         this.tryStart(a);
       }
+      const next = !a.pending && !this.active.has(a.id) ? this.reruns.get(a.id)?.shift() : undefined;
+      if (next) this.rerun(a.id, next.text, next.by);
     }
   }
 

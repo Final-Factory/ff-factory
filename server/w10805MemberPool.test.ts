@@ -399,6 +399,11 @@ test('w11685: with every account it may use refused, the orchestrator waits and 
   assert.equal(w.sessions.queued().filter((q) => q.id === o.info.id).length, 2);
   assert.equal(w.store.readTranscript(o.info.id).filter((e) => e.kind === 'result').length, before, 'no further turn on the refused account');
   assert.notEqual(o.info.account, tokenKey(PRIVATE), "and never on another person's");
+  // The mark is cleared before the plan works again (Refresh usage right after paying): refused anew, the messages are kept again.
+  w.refusals.clear();
+  w.sessions.drain();
+  await until('the second mark', () => w.refusals.has(tokenKey(LOTH)));
+  await until('the message kept again', () => w.sessions.queued().filter((q) => q.id === o.info.id).length > 0 && o.info.status !== 'running');
   // Its owner renews the plan and the mark goes: both are delivered by themselves, on the account the setting names.
   refusedByClaude.clear();
   w.refusals.clear();

@@ -346,11 +346,11 @@ export const LIMIT_END = /^\W*(you'?ve (hit|reached) your (\w+[ -])?limit|(claud
  * usually because your plan has ended or a payment is past due", and the API's own code for it is oauth_org_not_allowed. Cloudflare's 403 page behind the same words (w4058) names no refusal and is not one.
  */
 const AUTH_REFUSED_RE = new RegExp(
-  '^\\W*(?:failed to authenticate[.:]\\s*)?(api error: 40[13]\\b.*(authentication_error|permission_error|oauth|revoked|disabled)|api error: 400\\b.*oauth_org_not_allowed|' +
+  '^\\W*(?:failed to authenticate[.:]\\s*)?(api error: 40[13]\\b.*(authentication_error|permission_error|oauth|revoked|disabled|invalid bearer token|invalid authentication credentials)|api error: 400\\b.*oauth_org_not_allowed|' +
     'your organization has disabled claude|(your |this )?organization (has been|is) (disabled|suspended)|' +
     '(your |this )?account (has been|is) (disabled|suspended|banned|deactivated)|' +
     'claude code can[\'’]t use your claude subscription|oauth_org_not_allowed\\b|' +
-    'invalid api key|oauth token (has been revoked|has expired|is invalid|was revoked)|' +
+    'invalid api key|oauth token (revoked|has been revoked|has expired|is invalid|was revoked)|' +
     '(your )?(claude )?(subscription|plan) (access )?(has been |was |is )?(revoked|disabled|cancell?ed|ended|expired|inactive)|' +
     'claude (code|subscription) access (has been |is )?(disabled|revoked))',
   'i',

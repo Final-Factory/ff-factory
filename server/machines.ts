@@ -115,7 +115,7 @@ export const LONG_RUN_FRESH_MS = 5 * 60_000;
 /** Statuses of an agent in the middle of a turn. */
 const MID_TURN = new Set(['running', 'starting', 'waiting_permission']);
 /** Run-state fields the daemon clears (absent from its JSON report once cleared). */
-const CLEARABLE = ['turnOpenSince', 'backgroundTasks', 'backgroundJobs', 'statusDetail'] as const;
+const CLEARABLE = ['turnOpenSince', 'backgroundTasks', 'backgroundJobs', 'statusDetail', 'lastResultOk'] as const;
 /**
  * The fields of a session a machine's report may set (w5515, finding 10 of the w5452 security audit): the run state its
  * agent's process produces (server/sessions.ts AgentSession.update and its hosted copy, machine/agentHost.ts). Everything
@@ -130,7 +130,7 @@ const CLEARABLE = ['turnOpenSince', 'backgroundTasks', 'backgroundJobs', 'status
  */
 export const DAEMON_RUN_FIELDS = [
   'status', 'statusDetail', 'lastActivityAt', 'turns', 'costUsd', 'sdkCostUsd', 'agySdkCostUsd', 'lastTurnCostUsd', 'pendingPermissions',
-  'lastResult', 'lastResultAt', 'sdkSessionId', 'model', 'activeModel', 'contextTokens', 'lastCompaction', 'turnOpenSince',
+  'lastResult', 'lastResultOk', 'lastResultAt', 'sdkSessionId', 'model', 'activeModel', 'contextTokens', 'lastCompaction', 'turnOpenSince',
   'backgroundTasks', 'backgroundJobs', 'editorRefused', 'conversationLost',
 ] as const satisfies readonly (keyof SessionInfo)[];
 const DAEMON_RUN_SET: ReadonlySet<string> = new Set(DAEMON_RUN_FIELDS);
