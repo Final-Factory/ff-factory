@@ -1209,7 +1209,7 @@ if [ "$MODE" = zvol ]; then
   deploy/vm/host/vm-rollback.sh --yes keep-e2e-before-grow
   wait_for 600 "the portal answers after the rollback" health
   [ "$(volsize_gib)" = 16 ] || fail "the rollback did not bring the 16 GiB disk back"
-  [ "$(g 'cat /srv/fff/grow-marker')" = before ] || fail "the rollback did not bring the old data back"
+  [ "$(g 'sudo cat /srv/fff/grow-marker')" = before ] || fail "the rollback did not bring the old data back"
   echo "MEASURE after the rollback: guest / $(rootfs_gib) GiB"
   zfs list -o space -r fffci/fff-vm
   deploy/vm/host/vm-grow-disk.sh --yes --to 20

@@ -459,6 +459,8 @@ sudo deploy/vm/host/vm-grow-disk.sh --yes --to 220       # last line: "done: ...
 - **There is no way back to a smaller disk that keeps the data.** Snapshots from before the grow stay, and each keeps the
   size the disk had then: `vm-rollback.sh` to one brings back the smaller disk with that day's data. Run the grow again after
   it. As after any rollback, the volume then has no reservation (`--check` warns).
+  The disk the rollback set aside (`disk0-before-rollback-<time>`) keeps its own full reservation until it is destroyed, so
+  the pool may have no room for the second grow before that.
 - It takes `fff-before-grow-<time>` first, while the VM runs (as after a power cut). It counts as one of the nightly's
   `SNAPSHOTS_KEEP` and is pruned with them.
 
