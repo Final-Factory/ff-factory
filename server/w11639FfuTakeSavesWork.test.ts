@@ -1,59 +1,12 @@
 import { NOW, at, git, own, target, world, type Owners } from './ffuSlotsTestKit.ts';
+import { LIVE, commit, mail, put, read, released, rescue, take } from './w11639TestKit.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CHECKOUT_LOOK_TAG, readSlotState, releaseSlot, slotCheckout, slotTarget, sweepSlots, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { releaseSlot, readSlotState, slotCheckout, slotTarget, sweepSlots, takeSlot } from '../machine/ffuSlots.ts';
 
-/**
- * w11639: what a worker left in a slot it released is safe before the next take resets it: on a rescue branch in the shared
- * clone and on origin, or the take is refused with the files as they were.
- */
-const LIVE = ['aaaa1111', 'bbbb2222'];
-const mail = ['-c', 'user.name=t', '-c', 'user.email=t@users.noreply.github.com'];
-type World = { root: string; remote: string; wt: string };
-
-/** slot1, released clean by aaaa1111 on `feat`; what a test then does there is a leftover nobody told the take of. */
-function released(t: Parameters<typeof world>[0]): World {
-  const { root, remote } = world(t);
-  const a = at(root, 'aaaa1111', NOW, { live: LIVE });
-  takeSlot(a, { branch: 'feat', remote });
-  releaseSlot(a);
-  return { root, remote, wt: slotCheckout(root, 'slot1') };
-}
-const put = (w: World, f: string, text: string) => fs.writeFileSync(path.join(w.wt, f), text);
-const read = (w: World, f: string) => fs.readFileSync(path.join(w.wt, f), 'utf8');
-const commit = (w: World, m: string) => {
-  git(['add', '-A'], w.wt);
-  git([...mail, 'commit', '-qm', m], w.wt);
-  return git(['rev-parse', 'HEAD'], w.wt);
-};
-/** bbbb2222's take; `change` may break its git. What it said about the checkout. */
-function take(w: World, branch?: string, change?: (d: FfuSlotDeps) => void) {
-  const d = at(w.root, 'bbbb2222', NOW + 60_000, { live: LIVE });
-  change?.(d);
-  let error: Error | undefined;
-  try {
-    takeSlot(d, { branch, remote: w.remote });
-  } catch (e) {
-    error = e as Error;
-  }
-  const lines = d.said.filter((l) => l.includes(CHECKOUT_LOOK_TAG));
-  assert.equal(lines.length, 1, `one line per take: ${d.said.join('')}`);
-  assert.ok(fs.readFileSync(path.join(w.root, 'ffu-sandboxes', 'take-sweep.log'), 'utf8').includes(lines[0]!.slice(lines[0]!.indexOf(CHECKOUT_LOOK_TAG)).trim()), 'the same line is in the log');
-  return { error, line: lines[0]!, said: d.said.join('') };
-}
-/** The one rescue the take listed: its branch, there in the shared clone and on origin at the same commit. */
-function rescue(w: World) {
-  const all = readSlotState(w.root).rescues ?? [];
-  assert.equal(all.length, 1, JSON.stringify(all));
-  const { branch, sha } = all[0]!;
-  assert.equal(git(['rev-parse', branch], path.join(w.root, 'ffu-sandboxes', 'repo')), sha);
-  assert.equal(git(['rev-parse', branch], w.remote), sha);
-  return { branch, sha, show: (f: string) => git(['show', `${branch}:${f}`], w.remote) };
-}
-/** The slot is still released, and holds what it held. */
-const untaken = (w: World) => assert.equal(readSlotState(w.root).slots[0]!.holder, undefined);
+/** w11639: what a take finds in a released slot is saved before the reset, and a slot another request comes back to goes last. */
 
 test('w11639: modified, staged and untracked files are on a rescue branch, and the take says where', (t) => {
   const w = released(t);
@@ -140,75 +93,6 @@ test('w11639: files in a checkout with no .git are moved aside, never deleted, a
   const d = at(w.root, '', NOW + 120_000, { live: LIVE, max: 0 });
   sweepSlots(d);
   assert.ok(fs.existsSync(path.join(dir, kept, 'mine.rs')), d.said.join(''));
-});
-
-// Each look and each step of the save, failing as a timeout or a git that did not start does (127).
-const breaks: [string, (args: string[]) => boolean][] = [
-  ['the look at the files', (a) => a.includes('status')],
-  ['the look at marked files', (a) => a[0] === 'ls-files' && a.includes('-v')],
-  ['the look at the stashes', (a) => a.includes('refs/stash')],
-  ['the rescue commit', (a) => a.includes('commit')],
-  ['the copy to the shared clone', (a) => a[0] === 'fetch' && a.at(-1)!.includes('rescue/')],
-  ['the read-back', (a) => a.at(-1)!.endsWith('^{commit}') && a.at(-1)!.includes('rescue/')],
-];
-for (const [what, hit] of breaks)
-  test(`w11639: when ${what} fails, the take is refused, says so, and every file is still there`, (t) => {
-    const w = released(t);
-    const looks = what === 'the look at the stashes';
-    if (!looks) put(w, 'feat.rs', '// edited\n');
-    git(['checkout', '-q', '--detach'], w.wt);
-    const sha = looks ? commit0(w) : git(['rev-parse', 'HEAD'], w.wt);
-    const { error, line } = take(w, undefined, (d) => {
-      const real = d.git;
-      d.git = (args, ...rest) => (hit(args) ? { code: 127, out: '', err: 'spawnSync git ETIMEDOUT' } : real(args, ...rest));
-    });
-    assert.ok(error, 'refused');
-    assert.match(line, /slot1: not taken, its files left as they were: /);
-    untaken(w);
-    // a commit made before the failing step holds the edit instead of the files alone: nothing moved off it
-    assert.equal(read(w, looks ? 'c.rs' : 'feat.rs'), looks ? 'c' : '// edited\n');
-    if (!looks && !/shared clone|read-back/.test(what)) assert.equal(git(['rev-parse', 'HEAD'], w.wt), sha);
-  });
-function commit0(w: World) {
-  put(w, 'c.rs', 'c');
-  return commit(w, 'detached');
-}
-
-test('w11639: when the look for unpushed commits fails, the commit is saved all the same', (t) => {
-  const w = released(t);
-  git(['checkout', '-q', '--detach'], w.wt);
-  const sha = commit0(w);
-  const { error, line } = take(w, undefined, (d) => {
-    const real = d.git;
-    d.git = (args, ...rest) => (args[0] === 'log' && args.includes('--remotes') ? { code: 127, out: '', err: 'spawnSync git ETIMEDOUT' } : real(args, ...rest));
-  });
-  assert.equal(error, undefined);
-  assert.equal(rescue(w).sha, sha);
-  assert.match(line, /its commits cannot be read .*; saved on rescue\//);
-});
-
-test('w11639: a rescue that reads back as another commit refuses the take', (t) => {
-  const w = released(t);
-  put(w, 'feat.rs', '// edited\n');
-  const { error } = take(w, undefined, (d) => {
-    const real = d.git;
-    d.git = (args, ...rest) => (args.at(-1)!.includes('rescue/') && args.at(-1)!.endsWith('^{commit}') ? { code: 0, out: `${'0'.repeat(40)}\n`, err: '' } : real(args, ...rest));
-  });
-  assert.match(error!.message, /reads back as 00000000.*was not saved/);
-  assert.equal(read(w, 'feat.rs'), '// edited\n');
-});
-
-test('w11639: a look for the branch that fails is not "no such branch": the local branch keeps its unpushed commits', (t) => {
-  const w = released(t);
-  put(w, 'more.rs', '1');
-  const sha = commit(w, 'not pushed');
-  git(['checkout', '-q', '--detach', 'origin/main'], w.wt);
-  const { error } = take(w, 'feat', (d) => {
-    const real = d.git;
-    d.git = (args, ...rest) => (args.at(-1) === 'refs/heads/feat' && args[0] === 'rev-parse' ? { code: 127, out: '', err: 'ETIMEDOUT' } : real(args, ...rest));
-  });
-  assert.match(error!.message, /whether refs\/heads\/feat exists cannot be read/);
-  assert.equal(git(['rev-parse', 'feat'], w.wt), sha);
 });
 
 test("w11639: a slot whose build output an open request comes back to goes last, and the taker is told when it gets it", (t) => {

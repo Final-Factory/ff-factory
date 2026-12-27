@@ -508,7 +508,7 @@ never resets or cleans a checkout that still holds uncommitted or untracked chan
 released (and wrote in after) are saved the same way, as `rescue/ffu-slot/<slot>-released-<sha8>`, and `prepare` itself
 refuses the reset while `git status` shows any change or cannot be read.
 
-**What a take looks for before the reset** (w11639, `saveBeforeReset`; test: `server/w11639FfuTakeSavesWork.test.ts`):
+**What a take looks for before the reset** (w11639, `saveBeforeReset`; tests: `server/w11639FfuTakeSavesWork.test.ts`, `server/w11639FfuTakeRefuses.test.ts`):
 
 | Left in the slot | What the take does |
 | --- | --- |
