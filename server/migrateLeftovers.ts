@@ -526,7 +526,7 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
       const name = text.replace(/(\.\d+)?(\.gz)?$/, '');
       const now = live.versions(name);
       if (now.length) return textIn(rel, file, now, st.size, sha);
-      return { held: 'only', why: live.versions(name, true).length ? 'a portal has this chat and may delete it by age (dataGuard.deleteChats is not false there)' : 'no portal has it' };
+      return { held: 'only', why: live.versions(name, true).length ? 'a portal has this chat and may delete it by age (dataGuard.deleteChats is true there)' : 'no portal has it' };
     }
     const json = JSON_FILE.exec(data)?.[1];
     if (json && live.datas.some((d) => plainSize(path.join(d, json)) !== undefined)) {

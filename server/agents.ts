@@ -53,7 +53,7 @@ import { WORK_LIVE_LABEL, queuedNeeds, WORK_LIVE_STATES, asksAPerson, benchWaitO
 import { prsIn, reportTail, whoOf, type NeedsYouWait } from './needsYou.ts';
 import { declineMatches, declineNotes } from './declines.ts';
 import { addedLines, asksLookOk, decidedRefusal, notesSettle, personNotes, quoteCovered, quotedPhrases, relatedRequests, settledRefusal } from './priorDecisions.ts';
-import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
+import { authRefused, isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { ciWaitGates } from './resumable.ts';
 import { sweepEnded } from './heavyWork.ts';
 import { findWork, missingWork, unreadWork } from './peerLedger.ts';
@@ -894,7 +894,11 @@ export function benchTopPriority(open: readonly WorkItem[], served: ReadonlySet<
 }
 
 /** What a process runs on once its vault entry is gone (w10805, `tokenGone`). */
-const GONE_ACCOUNT = 'an account that was removed, disabled or is no longer lent to this project';
+const goneAccount = (account: string) => `${onGoogle(account) ? 'a Google sign-in (Antigravity)' : 'a Claude account'} that was removed, disabled or is no longer lent to this project`;
+/** Whether a session's account key is a Google sign-in's (Antigravity), not a Claude token's. */
+const onGoogle = (account: string | undefined) => !!account?.startsWith('agy:');
+/** A turn that ended on Google refusing the sign-in itself, as `authRefused` is for Claude. */
+const GOOGLE_REFUSED = /invalid_grant|unauthenticated|\b(not|no longer) (logged|signed) in\b/i;
 
 /** w8934: why an owner's worker a member now drives restarts without the right to change FF Factory's own repository. */
 const OWNER_ONLY_MOVE = 'its process may change FF Factory\'s own repository and a member of Final Factory now drives it, so it restarts without that before this turn (w8934)';
@@ -1004,6 +1008,8 @@ export class Agents {
    * disabled, or taken back by the hub when its owner stopped lending it here. Wired by index.ts (Vault.gone).
    */
   tokenGone?: (account: string) => boolean;
+  /** Whether the vault entry of a process's account was given a new value since the process started (w11675, Vault.currentKey). */
+  tokenReplaced?: (account: string) => boolean;
   /** Whether a person has a Claude pool (Vault.hasClaudeFor), checked before the pool setting names them (w1717); wired by index.ts. */
   hasPool?: (userId: string) => boolean;
   /**
@@ -5240,26 +5246,19 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (unusable) return `its process runs on ${unusable}, which the Claude token pool skips for every new job, so it restarts on its person's usable account before this turn (w1375)`;
     // w10804: live idle agy worker whose current Google sign-in is now capped/unhealthy rotates to another free Google sign-in.
     if (i.account?.startsWith('agy:') && !isMidTurn(i)) {
-      if (this.tokenGone?.(i.account)) return `its process runs on ${GONE_ACCOUNT}, so it restarts on one its person may use before this turn (w10805)`;
-      const ctx = vaultContext();
-      const fp = i.account.slice(4);
-      const cur = ctx?.vault.agySignIns?.().find((x) => x.entry.fingerprint === fp);
-      if (cur && ctx) {
-        const curHeld = ctx.agyHeld?.(cur.entry.name) || ctx.agyInfo?.(cur.entry.name)?.unhealthy;
-        if (curHeld) {
-          const wantPerson = this.tokenUserOf(i.id) ?? i.ranFor ?? i.requestedBy?.userId;
-          const poolPref = wantPerson ? (ctx.poolOf?.(wantPerson) ?? wantPerson) : undefined;
-          const next = this.cachedPickAgy(ctx, wantPerson, poolPref);
-          if (next?.entry && next.entry.name !== cur.entry.name) {
-            return `its Google sign-in ${cur.entry.name} is unavailable (${curHeld.why}), so it rotates to ${next.entry.name} before this turn (w10804)`;
-          }
-        }
-      }
+      if (this.tokenGone?.(i.account)) return `its process runs on ${goneAccount(i.account)}, so it restarts on one its person may use before this turn (w10805)`;
+      const person = this.tokenUserOf(i.id) ?? i.ranFor ?? i.requestedBy?.userId;
+      const withdrawn = this.googleWithdrawn(i.account, person);
+      if (withdrawn) return `${withdrawn}, so it restarts on one they may use before this turn (w11675)`;
+      const held = this.googleHeld(i.account, person);
+      if (held) return `${held} before this turn (w10804)`;
     }
+    const replaced = isMidTurn(i) ? undefined : this.replacedMove(i);
+    if (replaced) return replaced;
     if (!i.ranFor) return undefined;
     const want = this.tokenUserOf(i.id) ?? i.requestedBy?.userId;
     if (!want) return undefined;
-    if (!isSamePerson(want, i.ranFor)) return `its process runs on ${i.ranFor}'s Claude tokens and its requests are ${want}'s now, so it restarts on ${want}'s before this turn (w1076)`;
+    if (!isSamePerson(want, i.ranFor)) return `its process runs on ${i.ranFor}'s ${onGoogle(i.account) ? 'Google sign-in' : 'Claude tokens'} and its requests are ${want}'s now, so it restarts on ${want}'s before this turn (w1076)`;
     // w10192: restart at a turn boundary when the session's GitHub attribution person changed (e.g. a reused session taking
     // another person's request, or an unattributed request approved by another owner), or when a session started on the
     // neutral fallback before its person's GitHub identity finished probing.
@@ -5278,6 +5277,37 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return `its process runs on ${owner}'s Claude pool and ${want}'s work runs on ${poolWords(pool, want, true)} now (their pool setting), so it restarts there before this turn (w1717)`;
   }
 
+  /** w10804: a Google sign-in that is capped or unhealthy, while another one `person` may use has room. */
+  private googleHeld(account: string, person: string | undefined): string | undefined {
+    const ctx = vaultContext();
+    const fp = (ctx?.vault.currentKey?.(account) ?? account).slice(4);
+    const cur = ctx?.vault.agySignIns?.().find((x) => x.entry.fingerprint === fp);
+    const held = cur && (ctx!.agyHeld?.(cur.entry.name) || ctx!.agyInfo?.(cur.entry.name)?.unhealthy);
+    if (!cur || !held) return undefined;
+    const next = this.cachedPickAgy(ctx!, person, person ? (ctx!.poolOf?.(person) ?? person) : undefined);
+    if (!next?.entry || next.entry.name === cur.entry.name) return undefined;
+    return `its Google sign-in ${cur.entry.name} is unavailable (${held.why}), so it rotates to ${next.entry.name}`;
+  }
+
+  /** w11675: a Google sign-in still in the vault that `person` may not use any more: its owner stopped sharing it, or their pool setting left it (what w1717 is for a Claude token). */
+  private googleWithdrawn(account: string, person: string | undefined): string | undefined {
+    const vault = onGoogle(account) && person ? vaultContext()?.vault : undefined;
+    if (!vault || vault.agyServes?.(account, person!, this.poolOf(person!)) !== false) return undefined;
+    return `its process runs on Google sign-in ${vault.accountEntry(account)?.name}, which ${person} may not use any more (no longer shared with them, or not in the pool their setting names)`;
+  }
+
+  /**
+   * w11675: a rotated vault entry is the same account, so a process on its earlier value goes on: Google honours the value it
+   * was refreshed from. A person may also rotate an entry because the old value was revoked: once a turn ended on it being
+   * refused, the process restarts on the new one.
+   */
+  private replacedMove(i: SessionInfo): string | undefined {
+    if (!i.account || !this.tokenReplaced?.(i.account)) return undefined;
+    const said = (i.lastResult || i.statusDetail || '').trim();
+    if (!authRefused(said) && !(onGoogle(i.account) && said.length <= 400 && GOOGLE_REFUSED.test(said))) return undefined;
+    return `its process started with an earlier value of its ${onGoogle(i.account) ? 'Google sign-in' : 'Claude token'}, which was refused, so it restarts on the new one before this turn (w11675)`;
+  }
+
   /**
    * Why an idle orchestrator's process must restart on another Claude pool before its next message (w1717): its person's
    * pool setting (the dispatcher's: the system payer's, unless it is pinned to its own token) names another pool than the
@@ -5288,6 +5318,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const i = s.info;
     if (!s.live || isMidTurn(i) || !i.account) return undefined;
     const owner = this.orchestrators.ownerOf(i);
+    // w11675: a dispatcher on a Google sign-in is not on a Claude pool: dispatcherAccountMove, which knows Claude tokens only,
+    // called its account "no longer in the vault" and restarted it before every message.
+    if (!owner && i.orchestratorRole === 'dispatcher' && onGoogle(i.account)) {
+      if (this.tokenGone?.(i.account)) return `its process runs on ${goneAccount(i.account)}, so it restarts on one it may use before this message (w10805)`;
+      const held = this.cfg.orchestrator.agySignIn ? undefined : this.googleHeld(i.account, this.identity.systemPayer().userId);
+      return held ? `${held} before this message (w10804)` : this.replacedMove(i);
+    }
     // w5921: the dispatcher follows its own config (a pinned token, one person's pool, or the payer's), and moves within its
     // pool off a token that is out; index.ts reads the vault for it.
     if (!owner && i.orchestratorRole === 'dispatcher' && this.dispatcherAccountMove) {
@@ -5306,7 +5343,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const person = owner?.userId ?? (dispatcherOwnAccount(this.cfg) ? undefined : this.identity.systemPayer().userId);
     if (!person) return undefined;
     // w10805: also when no other account has room: it then waits, as a new start would, and never goes on with a withdrawn one.
-    if (owner && this.tokenGone?.(i.account)) return `its process runs on ${GONE_ACCOUNT}, so it restarts on one it may use before this message (w10805)`;
+    if (owner && this.tokenGone?.(i.account)) return `its process runs on ${goneAccount(i.account)}, so it restarts on one it may use before this message (w10805)`;
+    // Not under config orchestrator.agySignIn, which is every coordinator's sign-in: the restart would land on it again.
+    const withdrawn = owner && !this.cfg.orchestrator.agySignIn && this.googleWithdrawn(i.account, this.poolOf(person)); // as coordinatorAgy picks: for the pool's person
+    if (withdrawn) return `${withdrawn}, so it restarts on one they may use before this message (w11675)`;
+    const replaced = this.replacedMove(i);
+    if (replaced) return replaced;
     const pool = this.poolOf(person);
     // w1745: its token is out (used up, refused by Claude, or retired) and the pool its work runs on has a token that is not:
     // it restarts there before this message.
@@ -5388,7 +5430,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private personPoolMove(s: SessionHandle): string | undefined {
     const person = this.orchestrators.ownerOf(s.info)?.userId;
     if (!person || !s.info.account) return undefined;
-    if (this.tokenGone?.(s.info.account)) return `its process runs on ${GONE_ACCOUNT} (w10805)`;
+    if (this.tokenGone?.(s.info.account)) return `its process runs on ${goneAccount(s.info.account)} (w10805)`;
     const pool = this.poolOf(person);
     const on = this.tokenOwner?.(s.info.account);
     if (!on || isSamePerson(on, pool) || this.tokenServes?.(s.info.account, person)) return undefined;
