@@ -208,6 +208,8 @@ import {
   type HubAccountStatePayload,
   type HubUserPrefsPayload,
 } from './accountBroker.ts';
+import { PoolAsks } from './poolAsks.ts';
+import { MAIN_PORTAL } from '../shared/poolChoices.ts';
 import type { ProjectPoolPolicy } from './projects.ts';
 import { cellProblem, changeOwnerMachines, inScope, profileNeeded, profileProblem, roomFor, takingProblem } from './ownerMachines.ts';
 import { MasterRouter, sdkRouteModel } from './masterRouter.ts';
@@ -492,6 +494,8 @@ const gemini = new GeminiAccounts({ vault: () => vault, log: (line) => console.w
 // w10805: hub-authoritative account broker state (on cells: last-known hub lease + event outbox; on hub: cross-cell live occupancy).
 const cellAccountBroker = cfg.cellMode ? new CellAccountBroker(cfg.dataDir) : undefined;
 const cellAccountEvents = cfg.cellMode ? new CellAccountEvents() : undefined;
+/** w11736: Account pool changes made in this project, until the main portal answers them. */
+const poolAsks = cfg.cellMode ? new PoolAsks() : undefined;
 const hubOccupancy = !cfg.cellMode ? new HubOccupancyTracker() : undefined;
 // w8013: Antigravity CLI sign-ins (a person's Google account on agy, made on the vault page), read as often as the Claude accounts (w9097).
 // w9100: the Gemini model of a person's agy run that names none: the first Gemini model of their Workers list.
@@ -1085,6 +1089,7 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
           pool,
           modelLists,
           dispatcherModels: store.settings.dispatcherModels ?? null,
+          poolSet: agents.poolSetFor(people),
         };
       },
       // w10805: ingest cell-observed markOut/markRefused/rateLimit events and live occupancy, then fan out updated state.
@@ -1103,6 +1108,8 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
         }
         if (changed) void cellProxy?.pushAll();
       },
+      // w11736: the Account pool setting is this portal's one record for every project; a change made in one is decided here.
+      settlePool: (cellId, ask) => agents.takePoolAsk(ask, projects.list().find((p) => p.id === cellId)?.name ?? cellId, (u) => !!auth.roleIn(u, cellId)),
     });
 // w8913 S3: at each welcome, a parent daemon is told the projects its machine is assigned to (one unassigned meanwhile stops),
 // and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
@@ -4637,7 +4644,7 @@ route('POST', '/api/settings', async (req) => {
   if (p !== undefined) {
     const me = requesterOf(req);
     try {
-      agents.setPool(me.userId, p, src);
+      await agents.changePool(me.userId, p, src);
     } catch (e) {
       throw new HttpError(400, (e as Error).message);
     }
@@ -5053,7 +5060,8 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         // w10805: cell-observed rate-limits, markOut, markRefused, and live occupancy polled by the hub.
         accountEvents: (body) => {
           const { liveClaude, liveAgy } = localLiveAccounts();
-          return cellAccountEvents!.answer(body, liveClaude, liveAgy);
+          const asks = poolAsks!.take();
+          return { ...cellAccountEvents!.answer(body, liveClaude, liveAgy), ...(asks.length ? { poolAsks: asks } : {}) };
         },
         // w10805: hub-authoritative per-user model lists and pool preferences.
         userPrefs: (body) => {
@@ -5062,6 +5070,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           // w11685: applied as a save on this portal's own Settings page is; `kept` goes back for the hub's log.
           const { changed, ...rest } = agents.takeHubPrefs(prefs);
           if (changed) broadcast({ type: 'settings', settings: store.settings });
+          poolAsks!.settle(prefs.poolAnswers ?? []); // w11736: after the values they led to are stored
           return { status: 200, body: { ok: true, changed, ...rest } };
         },
         // w8913 S4: the hub's machine census (server/machineCensus.ts).
@@ -6094,7 +6103,11 @@ usage.personTokens = () => vault.claudeTokens();
 if (cellAccountBroker) {
   usage.skipPollKey = (key) => !!cellAccountBroker.isLeaseActive() && vault.list().some((e) => e.kind === 'claude' && !!e.fromHub && `token:${e.fingerprint}` === key);
 }
-if (cellProxy) agents.onPrefsChanged = () => void cellProxy.pushAll();
+if (cellProxy) {
+  agents.onPrefsChanged = () => void cellProxy.pushAll();
+  agents.poolWhere = MAIN_PORTAL;
+}
+if (poolAsks) agents.askMainPool = (a) => poolAsks.ask(a);
 /** Recent reasons a run did not get what the vault should give it (a fallback, an entry that would not open), newest last. */
 const vaultProblems: { at: string; line: string }[] = [];
 /** Live sessions whose process started on this credential key, not counting `except` (the asking session's own). */

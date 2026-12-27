@@ -2751,7 +2751,21 @@ export interface AppSettings {
    * made on the hub from one made here (server/accountBroker.ts mergeHubPrefs). Kept with the settings it was merged
    * into, so a crash never saves one without the other.
    */
-  hubPrefs?: { pool: Record<string, string>; modelLists: NonNullable<AppSettings['modelLists']>; dispatcherModels: ModelTiers | null };
+  hubPrefs?: {
+    pool: Record<string, string>;
+    modelLists: NonNullable<AppSettings['modelLists']>;
+    dispatcherModels: ModelTiers | null;
+    /**
+     * w11736: present once the main portal keeps the Account pool setting for every project: each of this project's people
+     * with the main record's last change (null: none recorded). Absent: a main portal of a release before, or none.
+     */
+    poolSet?: Record<string, PrefChange | null>;
+  };
+  /**
+   * w11736, on a project cell: a person's (lowercase user id) own pool setting of this project from before the setting was one for all
+   * projects, still used here until they choose. `seen`: the main record's last change when it was held; a newer one ends it.
+   */
+  poolHeld?: Record<string, { value: string; seen: string | null }>;
 }
 
 export type PrefKind = 'pool' | 'heartbeat' | 'chat' | 'worker' | 'small' | 'dispatcher';
@@ -2766,6 +2780,8 @@ export interface PrefChange {
   via: string;
   /** What it was before, in words. */
   was: string;
+  /** w11736, the Account pool only: the portal it was changed in, "the main portal" or a project's name. */
+  where?: string;
 }
 
 /** w9100: a model list's two tiers (shared/modelPriority.ts ModelTiers). */

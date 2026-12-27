@@ -7,11 +7,13 @@
 // - Hub -> Cell: PUT /internal/claude        (sealed credentials for allowed pool/personal entries; zero secrets logged)
 // - Hub -> Cell: PUT /internal/account-state (read-only usage, marks, refusals, agy health/cap, other-cell live counts, lease TTL; ZERO secrets)
 // - Hub -> Cell: PUT /internal/user-prefs    (per-user modelLists + pool preferences; ZERO secrets)
-// - Hub <- Cell: POST /internal/account-events (polled every 5s: cell-observed markOut/markRefused/rateLimit + live occupancy)
+// - Hub <- Cell: POST /internal/account-events (polled every 5s: cell-observed markOut/markRefused/rateLimit + live occupancy,
+//   and the Account pool changes made there, w11736: server/poolAsks.ts)
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
-import type { AgyQuotaGroup, AppSettings, ModelTiers, PlanUsage, PrefKind } from '../shared/types.ts';
-import { PORTAL_POOL, keptPools, type KeptPool } from '../shared/poolChoices.ts';
+import type { AgyQuotaGroup, AppSettings, ModelTiers, PlanUsage, PrefChange, PrefKind } from '../shared/types.ts';
+import { PORTAL_POOL, keptPools, poolValueOf, type KeptPool } from '../shared/poolChoices.ts';
+import { checkPoolAnswers, checkPoolAsks, type PoolAnswer, type PoolAsk } from './poolAsks.ts';
 import { withPrefChange } from './prefSource.ts';
 import { checkObject, readJsonDurable } from './durable.ts';
 import { saveJsonSoon } from './writeLane.ts';
@@ -123,6 +125,8 @@ export interface CellAccountEventsAnswer {
   events: CellAccountEvent[];
   liveClaude: Record<string, number>;
   liveAgy: Record<string, number>;
+  /** w11736: changes of the Account pool setting made in this project, for the main portal to settle. */
+  poolAsks?: PoolAsk[];
 }
 
 export interface HubUserPrefsPayload {
@@ -135,6 +139,13 @@ export interface HubUserPrefsPayload {
   dispatcherModels?: ModelTiers | null;
   /** w11685: a person asked, on the main portal's Settings page, that this project take its setting in place of `here`. */
   followPool?: KeptPool & { name: string };
+  /**
+   * w11736: the main portal keeps the Account pool setting for every project: each of this cell's people with the main record's
+   * last change. A cell of a release before ignores it and keeps its own setting as before.
+   */
+  poolSet?: Record<string, PrefChange | null>;
+  /** w11736: the answers to the changes this cell asked for, sent with the values they led to. */
+  poolAnswers?: PoolAnswer[];
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -285,7 +296,8 @@ export function checkCellAccountEventsAnswer(v: unknown): CellAccountEventsAnswe
   const liveAgy = checkLiveMap(v.liveAgy, NAME_RE);
   if (!liveAgy) return 'malformed liveAgy';
 
-  return { boot: v.boot, seq: v.seq as number, events, liveClaude, liveAgy };
+  const poolAsks = checkPoolAsks(v.poolAsks);
+  return { boot: v.boot, seq: v.seq as number, events, liveClaude, liveAgy, ...(poolAsks.length ? { poolAsks } : {}) };
 }
 
 /** Validate PUT /internal/user-prefs body on a cell. */
@@ -333,7 +345,22 @@ export function checkUserPrefsBody(v: unknown): HubUserPrefsPayload | string {
     followPool = { person: f.person, here: f.here as string, main: f.main as string, name: f.name as string };
   }
 
-  return { version: 1, pool, modelLists, ...(dispatcherModels !== undefined ? { dispatcherModels } : {}), ...(followPool ? { followPool } : {}) };
+  // w11736: the main portal keeps the pool setting for all projects, and answers the changes asked for here.
+  let poolSet: HubUserPrefsPayload['poolSet'];
+  if (v.poolSet !== undefined) {
+    if (!isObj(v.poolSet)) return 'poolSet must be an object';
+    poolSet = {};
+    for (const [u, c] of Object.entries(v.poolSet)) {
+      const texts = isObj(c) ? [c.at, c.by, c.name, c.via, c.was, c.where ?? ''] : [];
+      if (!USER_RE.test(u) || (c !== null && (!texts.length || !texts.every((x) => typeof x === 'string' && x.length <= 300)))) return `malformed poolSet for ${u.slice(0, 40)}`;
+      const r = c as PrefChange | null;
+      poolSet[u] = r && { at: r.at, by: r.by, name: r.name, via: r.via, was: r.was, ...(r.where ? { where: r.where } : {}) };
+    }
+  }
+  const poolAnswers = v.poolAnswers === undefined ? undefined : checkPoolAnswers(v.poolAnswers);
+  if (v.poolAnswers !== undefined && !poolAnswers) return 'malformed poolAnswers';
+
+  return { version: 1, pool, modelLists, ...(dispatcherModels !== undefined ? { dispatcherModels } : {}), ...(followPool ? { followPool } : {}), ...(poolSet ? { poolSet } : {}), ...(poolAnswers ? { poolAnswers } : {}) };
 }
 
 /**
@@ -520,7 +547,7 @@ export class HubOccupancyTracker {
   }
 }
 
-type PrefSettings = Pick<AppSettings, 'pool' | 'modelLists' | 'dispatcherModels' | 'hubPrefs' | 'prefChanges'>;
+type PrefSettings = Pick<AppSettings, 'pool' | 'modelLists' | 'dispatcherModels' | 'hubPrefs' | 'prefChanges' | 'poolHeld'>;
 
 const tiersText = (t: unknown): string | undefined => {
   const n = normalizeModelTiers(t);
@@ -528,11 +555,49 @@ const tiersText = (t: unknown): string | undefined => {
 };
 
 /**
+ * w11736: whose main record wins outright where a project held another value when the setting became one for all projects:
+ * lothsahn asked for that ("One setting for all projects"). Anyone else's project value stays until they choose (poolHeld),
+ * so nobody's work moves to other accounts unasked. Read only at that switch, once per project.
+ */
+const MAIN_WINS_AT_SWITCH = 'lothsahn';
+
+/**
+ * w11736: a cell's pool settings under a main portal that keeps them for all projects (`poolSet`): the main record's, each
+ * person's, with who set it, when and where; and the values still held from before (settings.poolHeld).
+ */
+function mainPools(settings: PrefSettings, prefs: HubUserPrefsPayload, poolSet: NonNullable<HubUserPrefsPayload['poolSet']>): Required<Pick<AppSettings, 'pool' | 'poolHeld' | 'prefChanges'>> {
+  const base = settings.hubPrefs;
+  const people = new Map(Object.entries(poolSet).map(([u, c]) => [u.toLowerCase(), c] as const));
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  const poolHeld: NonNullable<AppSettings['poolHeld']> = {};
+  if (!base?.poolSet) {
+    for (const k of keptPools(settings.pool, prefs.pool)) {
+      const u = k.person.toLowerCase();
+      if (people.has(u) && u !== MAIN_WINS_AT_SWITCH) poolHeld[u] = { value: k.here, seen: people.get(u)?.at ?? null };
+    }
+  } else {
+    for (const [u, h] of Object.entries(settings.poolHeld ?? {})) {
+      const main = poolValueOf(prefs.pool, u);
+      if (people.has(u) && (people.get(u)?.at ?? null) === h.seen && same(main, poolValueOf(base.pool, u)) && !same(main, h.value)) poolHeld[u] = h;
+    }
+  }
+  const pool = Object.fromEntries(Object.entries(prefs.pool).filter(([u]) => !poolHeld[u.toLowerCase()]));
+  for (const [u, h] of Object.entries(poolHeld)) pool[Object.keys(poolSet).find((k) => same(k, u)) ?? u] = h.value;
+  let prefChanges = settings.prefChanges ?? {};
+  for (const [u, c] of people) {
+    if (poolHeld[u]) continue;
+    const { [`pool:${u}`]: _old, ...rest } = prefChanges;
+    prefChanges = c ? { ...rest, [`pool:${u}`]: c } : rest;
+  }
+  return { pool, poolHeld, prefChanges };
+}
+
+/**
  * Merge the hub's people's preferences into a cell's settings: a preference moves only when the hub's own value moved
  * since its last push (`settings.hubPrefs`), so one set on the cell alone survives every resend, while a hub change or
  * clear reaches the cell. On the first push, with no last push to compare, the hub's value wins where it has one and the
- * cell's stays where it has none. A cell's own setting is never sent to the hub: there it would bill the person's work
- * in every project. `poolPeople`: whose pool setting changed. `kept`: whose pool setting stays another here than on the hub,
+ * cell's stays where it has none. A cell's own setting is never sent to the hub. The Account pool is that way only under a
+ * main portal of a release before w11736: with `poolSet` the main record is every project's (mainPools). `poolPeople`: whose pool setting changed. `kept`: whose pool setting stays another here than on the hub,
  * which the cell answers so the hub's log says it (w11685). `changes` names each old value, so an overwritten one can be read back from the cell's log.
  */
 export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload, at = new Date().toISOString()): { patch: Partial<AppSettings>; changes: string[]; poolPeople: string[]; kept: string[] } {
@@ -563,10 +628,13 @@ export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload
     return out;
   };
 
-  const pool = merge('pool', 'pool', settings.pool ?? {}, prefs.pool, base?.pool ?? {}, (v) => v);
+  const main = prefs.poolSet && mainPools(settings, prefs, prefs.poolSet);
+  const pool = main?.pool ?? merge('pool', 'pool', settings.pool ?? {}, prefs.pool, base?.pool ?? {}, (v) => v);
+  if (main) prefChanges = main.prefChanges;
   const here = new Map(Object.entries(pool).map(([u, v]) => [u.toLowerCase(), v]));
   const was = new Map(Object.entries(settings.pool ?? {}).map(([u, v]) => [u.toLowerCase(), v]));
   const poolPeople = [...new Set([...was.keys(), ...here.keys()])].filter((u) => was.get(u) !== here.get(u));
+  if (main) for (const u of poolPeople) changes.push(`${u}'s pool: ${was.get(u) ?? 'unset'} -> ${here.get(u) ?? 'unset'}`);
   const plain = (v: string) => v.replace(/\s+/g, ' ').trim();
   const kept = keptPools(pool, prefs.pool).map((k) => `${plain(k.person)}: ${plain(k.here)} here, ${plain(k.main)} on the main portal`);
 
@@ -595,10 +663,14 @@ export function mergeHubPrefs(settings: PrefSettings, prefs: HubUserPrefsPayload
     pool: prefs.pool,
     modelLists: prefs.modelLists,
     dispatcherModels: prefs.dispatcherModels !== undefined ? prefs.dispatcherModels : (base?.dispatcherModels ?? null),
+    ...(prefs.poolSet ? { poolSet: prefs.poolSet } : {}),
   };
+  const differs = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b);
   const patch: Partial<AppSettings> = {
     ...(changes.length ? { pool, modelLists, dispatcherModels, prefChanges } : {}),
-    ...(JSON.stringify(base) !== JSON.stringify(hubPrefs) ? { hubPrefs } : {}),
+    ...(differs(base, hubPrefs) ? { hubPrefs } : {}),
+    ...(differs(settings.prefChanges ?? {}, prefChanges ?? {}) ? { prefChanges } : {}),
+    ...(differs(settings.poolHeld ?? {}, main?.poolHeld ?? {}) ? { poolHeld: main?.poolHeld ?? {} } : {}),
   };
   return { patch, changes, poolPeople, kept };
 }

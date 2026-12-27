@@ -27,6 +27,7 @@ import { checkCellMachines } from './claudeLending.ts';
 import type { UserRole } from '../shared/types.ts';
 import type { KeptPool, ProjectPool } from '../shared/poolChoices.ts';
 import { ACCOUNT_LEASE_REFRESH_MS, checkCellAccountEventsAnswer, type CellAccountEventsAnswer, type HubAccountStatePayload, type HubUserPrefsPayload } from './accountBroker.ts';
+import type { PoolAnswer, PoolAsk } from './poolAsks.ts';
 
 /** The CSP every file the portal hands out gets (index.ts's FileReply; §4.2 forces it on a cell's non-JSON answers). */
 export const FILE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
@@ -219,6 +220,8 @@ export interface CellProxyDeps {
   userPrefs?: (cell: CellTarget, people: string[]) => HubUserPrefsPayload | undefined;
   /** w10805: handle account events (markOut, markRefused, rateLimit) and live occupancy polled from a cell. */
   onAccountEvents?: (cellId: string, answer: CellAccountEventsAnswer) => void;
+  /** w11736: settle an Account pool change asked for in a project (Agents.takePoolAsk). */
+  settlePool?: (cellId: string, ask: PoolAsk) => PoolAnswer;
 }
 
 interface Piped {
@@ -255,6 +258,8 @@ export class CellProxy {
   private readonly noUserPrefsRoute = new Set<string>();
   /** The pool settings a cell last said it holds another value of (w11685), by cell id. */
   private readonly prefsKept = new Map<string, string>();
+  /** w11736: the answers given to projects' Account pool asks, by "<cell> <ask>", so a repeated ask is settled once. */
+  private readonly poolAnswers = new Map<string, { at: number; answer: PoolAnswer }>();
   /**
    * The cells that answered the hub's `{probe: true}` with a 200 since it last saw them fail: only they are sent a token.
    * A cell older than w8926 (404) or one whose vault key is missing (503) never is.
@@ -838,10 +843,10 @@ export class CellProxy {
   }
 
   /** Send `cell` its people's preferences now and return its answer, or why there is none (w11685, the Settings page's two calls). */
-  private async askPrefs(cell: CellTarget, followPool?: HubUserPrefsPayload['followPool']): Promise<{ keptPools?: KeptPool[]; followError?: string; error?: string }> {
+  private async askPrefs(cell: CellTarget, extra: Pick<HubUserPrefsPayload, 'followPool' | 'poolAnswers'> = {}): Promise<{ keptPools?: KeptPool[]; followError?: string; error?: string }> {
     const r = await this.inTurn(cell, async () => {
       const prefs = this.d.userPrefs?.(cell, this.peopleOf(cell.id).map((p) => p.userId));
-      return prefs && this.call(cell, 'PUT', '/internal/user-prefs', followPool ? { ...prefs, followPool } : prefs, true);
+      return prefs && this.call(cell, 'PUT', '/internal/user-prefs', { ...prefs, ...extra }, true);
     });
     if (!r) return { error: 'this portal sends projects no settings' };
     const a = parsed(r.body) as { keptPools?: unknown; followError?: unknown } | undefined;
@@ -869,7 +874,7 @@ export class CellProxy {
   async followPool(id: string, ask: KeptPool & { name: string }): Promise<void> {
     const cell = this.d.projects.cells().find((c) => c.id === id);
     if (!cell || !this.d.auth.roleIn(ask.person, id)) throw new Error('you are in no such project');
-    const { error, followError } = await this.askPrefs(cell, ask);
+    const { error, followError } = await this.askPrefs(cell, { followPool: ask });
     if (error || followError) throw new Error(followError ?? `the project did not confirm the change: ${error}`);
   }
 
@@ -1155,8 +1160,26 @@ export class CellProxy {
       if (typeof a === 'string') return `POST /internal/account-events: a bad answer: ${a}`;
       this.accountEventsAt.set(cell.id, { boot: a.boot, seq: a.seq });
       this.d.onAccountEvents?.(cell.id, a);
-      return undefined;
+      return a.poolAsks?.length ? this.settlePools(cell, a.poolAsks) : undefined;
     });
+  }
+
+  /**
+   * w11736: the Account pool changes asked for in a project, each settled once (a repeated ask gets its first answer) and
+   * answered with the preferences they led to. An answer that did not arrive goes again with the next poll, while it is asked.
+   */
+  private async settlePools(cell: CellTarget, asks: readonly PoolAsk[]): Promise<string | undefined> {
+    if (!this.d.settlePool) return undefined;
+    const now = this.now();
+    for (const [k, v] of this.poolAnswers) if (now - v.at > RESEND_MS) this.poolAnswers.delete(k);
+    const poolAnswers = asks.map((ask) => {
+      const key = `${cell.id} ${ask.id}`;
+      const answer = this.poolAnswers.get(key)?.answer ?? this.d.settlePool!(cell.id, ask);
+      this.poolAnswers.set(key, { at: now, answer });
+      return answer;
+    });
+    const { error } = await this.askPrefs(cell, { poolAnswers });
+    return error && `PUT /internal/user-prefs with an Account pool answer: ${error}`;
   }
 
   /**

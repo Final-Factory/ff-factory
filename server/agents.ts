@@ -80,6 +80,7 @@ import { byTool, changeText, prefChangeOf, prefGuard, sourceText, withPrefChange
 import type { DispatcherAccount, DispatcherFallback } from './tokenSwitch.ts';
 import { PoolHeldError, SUBSCRIPTION_KINDS, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, poolPreferenceOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool, type PoolHold } from './vault.ts';
 import { mergeHubPrefs, type HubUserPrefsPayload } from './accountBroker.ts';
+import type { PoolAnswer, PoolAsk } from './poolAsks.ts';
 import type { GateWho } from './usageGate.ts';
 import { opsGithub } from './opsGithub.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
@@ -5639,16 +5640,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * `src`: who, by which page or tool (kept as the setting's last change, w11462). Returns the pool now set, as poolOf.
    */
   setPool(person: string, from: string | null | undefined, src: PrefSource): string {
-    const people = this.identity.list().map((u) => u.userId);
-    person = people.find((u) => isSamePerson(u, person)) ?? person;
+    if (this.mainKeepsPool()) throw new Error('the main portal keeps the Account pool setting for all projects: it is changed there (changePool)');
+    const { person: whose, pools } = this.checkedPools(person, from);
+    person = whose;
     const before = this.poolOf(person);
-    const ctx = vaultContext();
-    const hasEntry = (name: string) =>
-      !!ctx?.vault.list().some((e) => (e.kind === 'claude' || e.kind === 'antigravity') && !e.disabled && e.name.toLowerCase() === name.toLowerCase() && servesPerson(e, person));
-    const pools = withPool(this.store.settings.pool, person, from, people, (u) => this.hasPool?.(u) ?? false, ctx ? hasEntry : undefined);
     const was = poolText(this.poolChoiceOf(person));
     const moved = !isSamePerson(before, poolOwnerOf(pools, person));
-    this.store.putSettings({ pool: pools, ...this.prefRecord('pool', person, src, was, moved) });
+    src = { ...src, where: src.where ?? this.poolWhere };
+    // A choice made in a project is recorded even when it is what is set: it ends a project's older value held for them (poolHeld).
+    this.store.putSettings({ pool: pools, ...this.prefRecord('pool', person, src, was, moved || src.where !== this.poolWhere) });
     const after = this.poolOf(person);
     if (moved) {
       console.log(`pool setting (w1717): ${person}'s account pool is now ${poolText(this.poolChoiceOf(person))} (was ${was}), set by ${sourceText(src)}`);
@@ -5656,6 +5656,75 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     }
     this.onPrefsChanged?.();
     return after;
+  }
+
+  /** The pool settings with `person`'s changed, or a throw with why they may not have it (setPool's checks, nothing stored). */
+  private checkedPools(person: string, from: string | null | undefined): { person: string; pools: Record<string, string> } {
+    const people = this.identity.list().map((u) => u.userId);
+    person = people.find((u) => isSamePerson(u, person)) ?? person;
+    const ctx = vaultContext();
+    const hasEntry = (name: string) =>
+      !!ctx?.vault.list().some((e) => (e.kind === 'claude' || e.kind === 'antigravity') && !e.disabled && e.name.toLowerCase() === name.toLowerCase() && servesPerson(e, person));
+    return { person, pools: withPool(this.store.settings.pool, person, from, people, (u) => this.hasPool?.(u) ?? false, ctx ? hasEntry : undefined) };
+  }
+
+  /** w11736, on the main portal of projects: MAIN_PORTAL, where a pool setting changed here was changed. */
+  poolWhere?: string;
+  /** w11736, on a project cell: asks the main portal for a change (server/poolAsks.ts). */
+  askMainPool?: (a: Omit<PoolAsk, 'id'>) => Promise<void>;
+
+  /** w11736: whether this is a project whose main portal keeps the Account pool setting for all projects. */
+  private mainKeepsPool(): boolean {
+    return !!this.store.settings.hubPrefs?.poolSet;
+  }
+
+  /** `person`'s own setting of this project from before it was one for all projects, and the main one, while it is held (w11736). */
+  poolHeldOf(person: string): KeptPool | undefined {
+    const h = this.store.settings.poolHeld?.[person.toLowerCase()];
+    return h && { person, here: h.value, main: poolValueOf(this.store.settings.hubPrefs?.pool, person) };
+  }
+
+  /**
+   * w11736: change `person`'s Account pool setting, the one setting of all projects, from any of them: on the main portal (and
+   * one with no main portal) as setPool; in a project checked here, then asked of the main portal, which checks it again. Resolves
+   * once it is set here too; throws with nothing changed here when it is refused or the main portal cannot be reached.
+   */
+  async changePool(person: string, from: string | null | undefined, src: PrefSource): Promise<void> {
+    if (!this.mainKeepsPool()) return void this.setPool(person, from, src);
+    const c = this.checkedPools(person, from);
+    if (!this.askMainPool) throw new Error('this project has no way to ask the main portal; nothing was changed');
+    const set = Object.entries(this.store.settings.hubPrefs?.poolSet ?? {}).find(([u]) => isSamePerson(u, c.person))?.[1];
+    await this.askMainPool({ person: c.person, pool: poolValueOf(c.pools, c.person), by: src.by, via: src.via, seen: set?.at ?? null });
+  }
+
+  /**
+   * w11736, on the main portal: a change asked for in project `where`. The project says who and what, and this portal decides:
+   * both people hold a grant to it (`inProject`), nobody but an owner of this portal sets another's, and setPool's checks of
+   * the account run on this portal's own vault. One made without knowing the last change is refused, so of two at nearly the
+   * same time the first to arrive stands and the other's maker is told.
+   */
+  takePoolAsk(a: PoolAsk, where: string, inProject: (userId: string) => boolean): PoolAnswer {
+    try {
+      const by = this.identity.get(a.by);
+      if (!by || !inProject(a.by) || !inProject(a.person)) throw new Error('that person holds no grant to this project');
+      const own = isSamePerson(a.by, a.person);
+      if (!own && (a.via === 'page' || by.role !== 'owner')) throw new Error(`the Account pool setting is one for all projects, so only an owner of the main portal sets another person's; ${a.person} sets their own in Settings, "Account pool"`);
+      const { change, now } = this.prefNow('pool', a.person);
+      if ((change?.at ?? null) !== a.seen && !isSamePerson(this.poolChoiceOf(a.person).value, poolValue(a.pool, a.person))) throw new Error(`the setting was changed meanwhile: it is ${now}, ${changeText(change)}. Nothing was changed; choose again if you still want another`);
+      this.setPool(a.person, a.pool, { by: by.userId, name: by.displayName, via: a.via, where });
+      return { id: a.id };
+    } catch (e) {
+      return { id: a.id, error: (e as Error).message };
+    }
+  }
+
+  /** w11736, on the main portal: each of `people` with the last change of their pool setting, for a project's preferences push. */
+  poolSetFor(people: readonly string[]): Record<string, PrefChange | null> {
+    const cut = (c: PrefChange): PrefChange => ({ ...c, name: c.name.slice(0, 100), was: c.was.slice(0, 300) });
+    return Object.fromEntries(people.map((u) => {
+      const c = this.prefNow('pool', u).change;
+      return [u, c ? cut(c) : null];
+    }));
   }
 
   /** What follows a change of `person`'s pool setting, made here or on the main portal (w11685: one path for both). */
@@ -5708,6 +5777,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
     if (eq(now, want)) return false;
     if (!eq(now, here) || !eq(want, main)) throw new Error(`your Account pool setting changed since this page showed it (now ${now} in this project, ${want} on the main portal), so nothing was set`);
+    if (this.mainKeepsPool()) {
+      // w11736: the choice is this project's alone, to stop holding its older value, so the main portal need not be asked.
+      const { [person.toLowerCase()]: _held, ...poolHeld } = this.store.settings.poolHeld ?? {};
+      const { patch } = mergeHubPrefs({ ...this.store.settings, poolHeld }, { version: 1, pool: hub.pool, modelLists: hub.modelLists, poolSet: hub.poolSet });
+      this.store.putSettings({ ...patch, poolHeld });
+      console.log(`w11736: ${person} chose the main portal's pool setting for this project too: ${now} -> ${want}`);
+      this.poolSettingMoved(person);
+      return true;
+    }
     this.setPool(person, want, src);
     return true;
   }
@@ -5738,7 +5816,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const change = prefChangeOf(this.store.settings, kind, person);
     if (kind === 'pool') {
       const c = this.poolChoiceOf(person);
-      return { what: `${person}'s account pool`, now: poolText(c), chosen: c.value !== PORTAL_POOL, change };
+      return { what: `${person}'s account pool`, now: poolText(c), chosen: c.value !== PORTAL_POOL, change: change && this.poolWhere && !change.where ? { ...change, where: this.poolWhere } : change };
     }
     if (kind === 'heartbeat') {
       const min = Object.entries(this.store.settings.heartbeat ?? {}).find(([k]) => isSamePerson(k, person))?.[1];
@@ -12481,12 +12559,15 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             if (other && !owner) throw new Error("only an owner's orchestrator reads another person's account settings");
             const who = this.identity.list().find((u) => isSamePerson(u.userId, other ?? by.userId))?.userId;
             if (!who) throw new Error(`${other ?? by.userId} is not a login here (${this.identity.list().map((u) => u.userId).join(', ')})`);
+            const held = this.poolHeldOf(who);
             const kinds: PrefKind[] = ['pool', ...MODEL_LIST_KINDS, ...(owner ? (['dispatcher'] as const) : []), 'heartbeat'];
             return [
               ...kinds.map((k) => {
                 const p = this.prefNow(k, who);
                 return `${p.what}: ${p.now}${k === 'pool' ? `, ${this.poolChoiceOf(who).meaning}` : ''}; ${changeText(p.change)}`;
               }),
+              ...(held ? [`This project still uses ${who}'s older setting of its own; on the main portal and in every project that follows it, it is ${poolText(poolChoice(held.main, this.identity.list(), this.pinnable(who)))}. It stays until they choose: set_pool, or their Settings page.`] : []),
+              `The account pool is one setting for all projects: a change in any of them changes it everywhere.`,
               `Account pool choices on ${who}'s Settings page (set_pool takes the value in brackets):`,
               ...this.poolChoicesFor(who).map((c) => `- ${poolText(c)}: ${c.meaning}`),
             ].join('\n');
@@ -12494,7 +12575,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ),
         tool(
           'set_pool',
-          "Choose whose accounts all of your person's work runs on (w1717, w11462, docs/vault.md section 4, \"Whose accounts your work runs on\"): the choices of their Settings page, \"Account pool\", by the same values: `pool` (\"Portal pool (shared accounts)\", the default: every account that serves them, their own and the shared ones), `own-first` (\"Use my own accounts first\"), another login (\"<Name>\u2019s pool\"), or `vault:<account>` (\"Pin: <account>\"). account_settings lists them with what is set now, who set it and when: read it first. A choice they made on the page is not replaced unless they typed, after making it, that they want this one: quote that in words (a click on a card does not count); else the call changes nothing and says what is set. It moves all of their Claude billing: their workers and standing agents (new requests, and those they take over by acting on them), you, their orchestrator, and the ops worker's jobs for you. The picked pool keeps its own limits: workers wait while it is held, never on another pool; you and the ops worker use it past its caps as on their own. Their GitHub token stays their own. A live idle worker, and you, restart on the new pool at the next message. Only when your person asks for it, in their own words.",
+          "Choose whose accounts all of your person's work runs on, in every project (one setting for all of them, kept by the main portal; w11736, w1717, w11462, docs/vault.md section 4, \"Whose accounts your work runs on\"): the choices of their Settings page, \"Account pool\", by the same values: `pool` (\"Portal pool (shared accounts)\", the default: every account that serves them, their own and the shared ones), `own-first` (\"Use my own accounts first\"), another login (\"<Name>\u2019s pool\"), or `vault:<account>` (\"Pin: <account>\"). account_settings lists them with what is set now, who set it and when: read it first. A choice they made on the page is not replaced unless they typed, after making it, that they want this one: quote that in words (a click on a card does not count); else the call changes nothing and says what is set. It moves all of their Claude billing: their workers and standing agents (new requests, and those they take over by acting on them), you, their orchestrator, and the ops worker's jobs for you. The picked pool keeps its own limits: workers wait while it is held, never on another pool; you and the ops worker use it past its caps as on their own. Their GitHub token stays their own. A live idle worker, and you, restart on the new pool at the next message. Only when your person asks for it, in their own words.",
           {
             pool: z.string().describe('"pool", "own-first", "vault:<account>" or another login (account_settings lists the ones they have). "self" is refused: it never said which of the first two it meant.'),
             words: OWN_WORDS,
@@ -12514,11 +12595,11 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             const whose = this.identity.list().find((u) => isSamePerson(u.userId, who))?.userId ?? who;
             const to = toolPoolValue(pool, whose);
             const before = this.prefNow('pool', whose);
-            if (isSamePerson(this.poolChoiceOf(whose).value, to)) return `Nothing changed: ${before.what} is already ${before.now}, ${changeText(before.change)}.`;
+            if (isSamePerson(this.poolChoiceOf(whose).value, to) && !this.poolHeldOf(whose)) return `Nothing changed: ${before.what} is already ${before.now}, ${changeText(before.change)}.`;
             this.guardPrefs(['pool'], whose, by, personChat(), words, { allowRouted: true });
-            this.setPool(whose, to, byTool(by, 'set_pool'));
+            await this.changePool(whose, to, byTool(by, 'set_pool'));
             const now = this.poolChoiceOf(whose);
-            return `${before.what} is now ${poolText(now)}: ${now.meaning}. It was ${before.now}, ${changeText(before.change)}. It applies from each process's next start (${other ? 'their orchestrator' : 'this orchestrator'}'s at the next message after this turn).`;
+            return `${before.what} is now ${poolText(now)}, in all projects: ${now.meaning}. It was ${before.now}, ${changeText(before.change)}. It applies from each process's next start (${other ? 'their orchestrator' : 'this orchestrator'}'s at the next message after this turn).`;
           }),
         ),
         tool(

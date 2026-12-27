@@ -60,7 +60,7 @@ test('w11462: 15:43 the page, 15:44 a click on a card, 15:45 set_pool: the choic
   assert.equal((await tool('set_pool', { pool: 'pool' })).isError, true);
   const back = await tool('set_pool', { pool: 'pool', words: 'Put me back on the portal pool' });
   assert.equal(back.isError, false, back.text);
-  assert.match(back.text, /^ben's account pool is now "Portal pool \(shared accounts\)" \(pool\): .* It was "Use my own accounts first" \(own-first\), set by Ben on the Settings page at /);
+  assert.match(back.text, /^ben's account pool is now "Portal pool \(shared accounts\)" \(pool\), in all projects: .* It was "Use my own accounts first" \(own-first\), set by Ben on the Settings page at /);
   assert.deepEqual(store.settings.pool, {});
   assert.ok(logs.some((l) => l.includes(`ben's account pool is now "Portal pool (shared accounts)" (pool) (was "Use my own accounts first" (own-first)), set by Ben's orchestrator (set_pool)`)), logs.join('\n'));
 });
@@ -91,7 +91,7 @@ test('w11462: every choice the page offers goes through set_pool under the same 
   await typed('Try each of my pool choices in turn.');
   for (const c of [...choices.slice(1), choices[0]]) {
     const r = await tool('set_pool', { pool: c.value, words: 'Try each of my pool choices' });
-    assert.ok(r.text.startsWith(`ben's account pool is now ${poolText(c)}: ${c.meaning}.`), r.text);
+    assert.ok(r.text.startsWith(`ben's account pool is now ${poolText(c)}, in all projects: ${c.meaning}.`), r.text);
     assert.deepEqual(agents.poolChoiceOf('ben'), c);
     const read = await tool('account_settings', {});
     assert.ok(read.text.includes(`ben's account pool: ${poolText(c)}, ${c.meaning}; set by Ben's orchestrator (set_pool) at `), read.text);

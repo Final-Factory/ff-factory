@@ -475,24 +475,43 @@ my default pool for another operator (ben) and then all my billing goes there, o
   owner's orchestrator sets it for them in advance: `set_pool` with `person` (`{ person: "cassidy", pool: "ben" }`), in a
   turn the owner started, checked by the same `withPool`. A member's orchestrator naming another person is refused. The
   refusal's text names both routes.
-- **Set on the hub or on one project's cell (w10805).** Set on the hub, a pool, model list or dispatcher list goes to every
-  project the person is in (`PUT /internal/user-prefs`). Set on a cell, it holds on that cell only and is never sent to the
-  hub, where it would bill the person's work in every project. The cell keeps what the hub last sent
-  (`AppSettings.hubPrefs`) and moves a preference only when the hub's own value changed or was cleared since
-  (`mergeHubPrefs`, `server/accountBroker.ts`), so a cell's own setting outlives resends, restarts and updates until the hub's
-  value for that person next changes. On the first push the hub's value wins where it has one. Each overwritten value is in
-  the cell's log (`w10805: preferences from the hub: cassidy's pool: ben -> scott`).
-- **A change from the hub acts at once, as a save on the cell does (w11685).** Before, the cell only stored it: an idle
-  orchestrator stayed on its old account until the 30-second check or its next message, and Blocked requests were not
-  released for the person. Now `Agents.takeHubPrefs` runs the same steps as `Agents.setPool` (`poolSettingMoved`). The cell
-  also answers which pool settings it keeps at another value, and the hub's log says so once per change (`cell
-  final-factory: its own pool setting stays for lothsahn: own-first here, vault:vault-lothsahn-1 on the main portal`), so a
-  setting that does not reach a project can be seen.
-- **Both Settings pages say when a project keeps another pool setting (w11685).** The project's page names the main portal's
-  setting; the main portal's page names each such project (`GET /api/pool-projects`, asked of every cell the person is in),
-  and a project that could not be asked, with why. One button makes the project follow the main setting (`POST
-  /api/pool-follow` with the two values the page showed; from the main portal it travels as `followPool` in the preferences
-  push). `Agents.followMainPool` sets nothing when either value changed since, so a newer choice is never overwritten.
+- **The Account pool is one setting for all projects, kept by the main portal (w11736).** lothsahn, 2026-12-27: "One setting
+  for all projects." It can be changed from the Settings page or with `set_pool` in any project or on the main portal; the
+  main record changes, and every project gets it, with who set it, when, through what and where (`prefChanges[..].where`, "in
+  Lens Scout"). Before, a project kept a value of its own until the main one next changed (w10805).
+  - **How a project's change travels.** Only the main portal calls a project, never the other way. The project checks the
+    choice, then hangs it on its answer to the main portal's 5-second poll (`poolAsks` of `POST /internal/account-events`,
+    `server/poolAsks.ts`). The main portal decides (`Agents.takePoolAsk`) and answers in `PUT /internal/user-prefs`
+    (`poolAnswers`), beside the new value. The page or tool call waits for that, at most 20 seconds.
+  - **Main portal not reachable:** the change fails and says so. The project stores nothing before the answer, and an ask that
+    timed out is withdrawn, so it is never applied later. If the main portal had collected the ask but its answer never came,
+    the message says the change is not confirmed and to look at the setting first. A lost answer goes again with the next poll
+    and the change is made once.
+  - **Two changes at nearly the same time:** the first to reach the main portal stands. An ask carries the time of the last
+    change its project knew (`seen`); when the main record has changed since, the ask is refused and names the present value.
+    A project that was offline takes the present value at the first push after it is back.
+  - **Permissions:** checked in the project and again on the main portal, against its own accounts: both people hold a grant to
+    that project, only an owner of the main portal sets another person's (and only with `set_pool`), and `withPool` refuses an
+    account the person may not use.
+  - **Releases that differ.** `poolSet` in the push (each person's last change) marks a main portal that keeps the setting. An
+    older project ignores it and a project under an older main portal does not get it; both keep the rule of w10805: the
+    project's own value holds until the main one moves. Putting the main portal back to an older release changes no value.
+  - **At the switch** (a project's first push with `poolSet`) the main record wins for lothsahn (`MAIN_WINS_AT_SWITCH`), whose
+    decision this is. Anyone else whose project had another value keeps it there (`AppSettings.poolHeld`) until they choose:
+    their Settings page and `account_settings` name both, with a button for each, and any new choice ends it.
+- **Model lists and the dispatcher list, set on the hub or on one project's cell (w10805).** Set on the hub, one goes to every
+  project the person is in (`PUT /internal/user-prefs`). Set on a cell, it holds on that cell only. The cell keeps what the
+  hub last sent (`AppSettings.hubPrefs`) and moves a preference only when the hub's own value changed or was cleared since
+  (`mergeHubPrefs`, `server/accountBroker.ts`). On the first push the hub's value wins where it has one. Each overwritten value
+  is in the cell's log (`w10805: preferences from the hub: ...`).
+- **A change from the hub acts at once, as a save on the cell does (w11685).** `Agents.takeHubPrefs` runs the same steps as
+  `Agents.setPool` (`poolSettingMoved`): an idle orchestrator moves and Blocked requests are released. The cell also answers
+  which pool settings it still holds at another value, and the hub's log says so once per change (`cell lens-scout: its own
+  pool setting stays for cassidy: ...`).
+- **Both Settings pages say when a project still uses another pool setting (w11685).** The main portal's page names each such
+  project (`GET /api/pool-projects`, asked of every cell the person is in), and a project that could not be asked, with why.
+  One button makes the project follow (`POST /api/pool-follow` with the two values the page showed; from the main portal it
+  travels as `followPool` in the preferences push). `Agents.followMainPool` sets nothing when either value changed since.
 - **A pool setting of the other kind moves a worker too (w11685).** A Google worker whose person now allows only Claude
   accounts, or the other way round, starts fresh with its hand-over on what the setting allows, at its next message, live or
   stopped. With no room there the message waits and goes on by itself; before, a Google worker stopped with an error.

@@ -5843,6 +5843,10 @@ button.react-chip:hover {
   margin: 0 0 6px;
 }
 
+.pool-differs .btn {
+  margin: 0 6px 6px 0;
+}
+
 .voice-sub {
   margin-top: 10px;
   font-weight: 600;
