@@ -25,7 +25,7 @@ A person's own orchestrator (Lothsahn's or Ben's) has the `ops_worker` tool:
 
 | action | what it does |
 |---|---|
-| `send` (`text`, `follow_up`, `fresh`, `diagnose`) | gives it a job. `diagnose: true` is a read-only diagnosis job, which opens in any turn of the orchestrator with no person's words or card (w7289, [below](#c-on-every-machine-read-always-never-write-w7015)). **Every send in a turn the person started is a new job: a fresh conversation and a fresh process, without asking** (w738, w1133): no context and no token carries over from the last job, whoever it was for, so the text stands alone. `follow_up: true` is the explicit way to carry on the same job (an answer to its question, the next step, a correction): it keeps the conversation, and works only within the caller's own open job (12 hours), else it is refused. The orchestrator's harness turns (a check-in, a timer, its `[ops worker]` report) cannot open a job, so within the first hour of the open job each is a follow-up with no flag and no count (w627); after that hour one is refused, and the job needs the person's own turn (a new job, or `follow_up: true`) (w5508). A new job is refused while the worker is still in a turn of the open job (it would cut that turn off): wait for the report, follow up, `interrupt`, or pass `fresh: true` to cut the turn off and start over. See [A new job, a follow-up](#a-new-job-a-follow-up-w1133) |
+| `send` (`text`, `follow_up`, `fresh`, `diagnose`) | gives it a job. `diagnose: true` is a [read-only diagnosis job](#read-only-diagnosis-jobs), which opens in any turn of the orchestrator with no person's words or card (w7289, [below](#c-on-every-machine-read-always-never-write-w7015)). **Every send in a turn the person started is a new job: a fresh conversation and a fresh process, without asking** (w738, w1133): no context and no token carries over from the last job, whoever it was for, so the text stands alone. `follow_up: true` is the explicit way to carry on the same job (an answer to its question, the next step, a correction): it keeps the conversation, and works only within the caller's own open job (12 hours), else it is refused. The orchestrator's harness turns (a check-in, a timer, its `[ops worker]` report) cannot open a job, so within the first hour of the open job each is a follow-up with no flag and no count (w627); after that hour one is refused, and the job needs the person's own turn (a new job, or `follow_up: true`) (w5508). A new job is refused while the worker is still in a turn of the open job (it would cut that turn off): wait for the report, follow up, `interrupt`, or pass `fresh: true` to cut the turn off and start over. See [A new job, a follow-up](#a-new-job-a-follow-up-w1133) |
 | `deploy` (`text`: the person's words) | a portal deploy by hand (`fffctl update`); merged code also deploys by itself, [Automatic deploys](#automatic-deploys-w1634). Only in a turn the person started with their own message: never a check-in, a timer, a relayed report or a job's follow-up. See [Deploys](#deploys) |
 | `status` | its state, the job and whose it is, its limits, and its last 20 steps |
 | `interrupt` | ends its turn |
@@ -421,14 +421,61 @@ diagnose problems without approval. Please make that change to the rules and har
 otherwise opens only in a turn its person started (w1133); a read-only diagnosis opens in any turn. `ops_worker send` with
 `diagnose: true` opens one in any turn of Lothsahn's or Ben's own orchestrator, a check-in, a `[dispatch]`, a relayed worker
 report or a timer included, with no card, no "may the ops worker read" question and no person's words. The harness heads
-that job's text, and every later message to it that the person's own words did not send, with `opsDiagnoseHeader`: read
+that job's text, and every message to it until the person's own follow-up, with `opsDiagnoseHeader`: read
 anything on any machine (C: on Windows included: listings, logs, event logs, minidumps, crash and reliability records,
 config, scheduled tasks, services, the registry), change nothing (no write, copy into, move, rename or delete; no registry,
 task, service, power or setting change; no install, update, restart, kill, reboot or deploy), and run scripts inline
 (`powershell -NoProfile -Command -` on stdin over ssh), never as a script file put on C:. A change the diagnosis finds is
-reported and waits for a job the person asks for; a follow-up in the person's own turn lifts the read-only limit. Deploys,
+reported and waits for a job the person asks for; a follow-up in the person's own turn lifts the read-only limit. Since w11622 the limit is enforced, not only said:
+[Read-only diagnosis jobs](#read-only-diagnosis-jobs). Deploys,
 restarts and machine updates keep their own gates. The sandbox workers' C: rules, the worker fences and the read log are
 unchanged.
+
+## Read-only diagnosis jobs
+
+Until w11622 a `diagnose: true` job was read-only by its header's words alone: `checkOpsShell` checked what ran on the
+portal VM and skipped everything after `ssh`. On 2026-12-26 a diagnosis sent beast a script on stdin with
+`function rd($p) { ... }`, a helper meant to read a log. In PowerShell an alias wins over a function, `rd` is an alias of
+`Remove-Item`, and 32 files of the daemon's folder were deleted. Now two layers stand between such a job and a machine,
+and each stops that script on its own.
+
+**1. The text is checked before the machine is asked** (`server/opsReadOnly.ts`). The command and the script on its stdin
+are read as what they are (PowerShell, cmd, `sh`/`bash`/`zsh`, Python, Node; `-Command`, `-EncodedCommand`, `-c`, `-e` and
+nested shells are opened). A delete, write, move, setting change, service or process change, install or restart is refused,
+and so is a PowerShell function named like an alias. The refusal names the line, says what it does and gives the read-only
+way. Nothing of the script has run.
+
+**2. The machine's own system refuses the write** (`server/opsReadOnlyRun.ts`), for what a text check cannot see: a script
+file already on the machine, a path built at run time, a program's side effect. It changes no setting of the machine and
+leaves nothing on it.
+
+| | the limit | what it does not cover |
+|---|---|---|
+| Windows | the PowerShell that runs the command lowers its own token to low integrity, which every child inherits; its changing cmdlets are replaced by functions that refuse | folders labelled low integrity; stopping a service when the ssh login is an administrator (the text check refuses it) |
+| macOS | `sandbox-exec` with every file write denied | `ps`, `top`, `log` and `launchctl` run outside it, or they do not run at all; the text check refuses `launchctl`'s changing forms |
+| Linux | `bwrap --ro-bind / /`, when bubblewrap is installed and may make a namespace | without it only the text check applies, and stderr says so; killing a process or asking a daemon over its socket |
+| `scp`, `sftp` | the machine's `sftp-server -R` (read-only); a legacy `scp -t` is refused | |
+
+At low integrity Windows hides other accounts' processes without an error (2 of 152 seen, CI run 52023815064), so a
+command that lists processes or firewall rules, or compiles C# with `Add-Type`, runs without the lowered token: the text
+check and the refusing functions still apply, and stderr says which part was left out. A script file on the machine that
+lists processes comes back short; send its text on stdin instead. `sudo` does not work inside the macOS and Linux limits.
+
+**What is not refused, but written down.** A pattern the check cannot judge (a script file it cannot see, a command
+held in a variable) runs inside the limit and leaves a journal line: `journalctl -t fff-ops-ssh | grep 'read-only'` shows
+every `REFUSED` and every `not judged`.
+
+**How the job reaches the wrapper.** Before every command of the worker the portal writes `data/ops-readonly.json` (is this
+job read-only, and each machine's system); `fff-ops-ssh`, which every `ssh`, `scp` and `sftp` of the worker goes
+through, reads it. A file it cannot read, or a check that cannot start, runs nothing. In such a job the VM's own changing
+commands (`fffctl restart`, `fffctl conf set`, `fff-machine-ssh --pin`) are refused too. The person's own follow-up lifts
+all of it for that job.
+
+**The switch.** `opsReadOnlyGuard` in the portal's `config.json`: `on` (the default) or `off`, for an owner, applied without
+a restart. `off` leaves the header's words, as before.
+
+**Two habits the brief asks for as well**: name a PowerShell helper Verb-Noun (`Read-Log`), never like an alias (`rd`, `rm`,
+`del`, `ri`, `sc`, `mv`, `cp`, `ps`, `h`, `r`...); and run a new script on one file before a folder.
 
 ## How it runs
 

@@ -300,6 +300,15 @@ jobs:
           set -o pipefail
           node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/w11576TwoPortalGaps.test.ts 2>&1 | tee two-portal-gaps.txt
           grep -E '^ℹ skipped 0' two-portal-gaps.txt >/dev/null || { echo '::error::a case was skipped'; exit 1; }
+      # Not about two portals: this job is the one that runs on each OS a computer of ours has.
+      - name: A read-only diagnosis job cannot delete or write (w11622)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -y -q bubblewrap; fi
+          node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/opsReadOnly.test.ts server/opsReadOnlyRun.test.ts 2>&1 | tee read-only.txt
+          grep -E '^ℹ skipped 0' read-only.txt >/dev/null || { echo '::error::the live limit was skipped'; exit 1; }
 
   coverage:
     # The shards' coverage added up (scripts/lcov-merge.ts): the table one run of the whole suite printed before w5679.

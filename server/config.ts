@@ -505,6 +505,12 @@ export interface Config {
    */
   junctionRmFence?: 'warn' | 'on';
   /**
+   * w11622 (docs/ops-worker.md "Read-only diagnosis jobs"): "on" (unset) holds a `diagnose: true` job of the ops worker to
+   * reading: its commands to machines are checked and run where deletes and writes fail. "off" leaves only its instructions.
+   * Read before each of its commands, so a change applies at the next one.
+   */
+  opsReadOnlyGuard?: 'on' | 'off';
+  /**
    * The address machines (docs/machines.md) reach this portal at, e.g. the Tailscale Funnel URL
    * "https://<host>.<tailnet>.ts.net". Optional: add_machine can be given it instead.
    */

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { FFFCTL_FORMS, OPS_FFFCTL, OPS_CELL_START_GRANT, OPS_GRANT, OPS_RESTART_GRANT, OPS_GITHUB_ROUTE, OPS_ID, OPS_LIMITS, OPS_PATHS, OpsWorker, SHARED_LOCK_DELAY_NOTE, checkOpsShell, defaultOpsProcessAlive, inScratch, opsBrief, opsAllowedOrchestrator, opsGuard, opsHeader, opsSpawner, pollProblem, sdkVersion, installerUrl, workerToolsRemote, workerUpdateFlags, workerUpdateRemote, machineUpdateSshFlags } from './opsWorker.ts';
+import { FFFCTL_FORMS, OPS_FFFCTL, OPS_CELL_START_GRANT, OPS_GRANT, OPS_RESTART_GRANT, OPS_GITHUB_ROUTE, OPS_ID, OPS_LIMITS, OPS_PATHS, OpsWorker, SHARED_LOCK_DELAY_NOTE, checkOpsShell, defaultOpsProcessAlive, inScratch, opsBrief, opsAllowedOrchestrator, opsGuard, vmChangeProblem, opsHeader, opsSpawner, pollProblem, sdkVersion, installerUrl, workerToolsRemote, workerUpdateFlags, workerUpdateRemote, machineUpdateSshFlags } from './opsWorker.ts';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { isMidTurn, OPS_SEND_REFUSED, SessionManager, setQueryForTesting } from './sessions.ts';
 import { Store } from './store.ts';
@@ -652,12 +652,60 @@ test('w7289: diagnose opens a read-only diagnosis job in a harness turn, headed 
   ops.send(loth, 'harness follow-up after the person spoke');
   await settle();
   assert.equal(headed(), 3);
-  // In the person's own turn, diagnose is an ordinary new job with no header (their words are the job).
+  // In the person's own turn, diagnose is read-only too (w11622).
   st.personTurn = true;
+  assert.equal(ops.readOnlyGate().readOnly, false);
   ops.send(loth, 'diagnose in person turn', false, [], false, false, undefined, true);
   await settle();
-  assert.equal(headed(), 3);
+  assert.equal(headed(), 4);
+  assert.equal(ops.readOnlyGate().readOnly, true);
   ops.close();
+});
+
+test('w11622: a read-only job is told to the ssh wrapper before every command, and the VM\'s own changing commands are refused in it', async () => {
+  const { ops, st, settle } = freshJobRig();
+  const deps = (ops as unknown as { d: { file: string; machines?: () => { id: string; target?: string; platform?: string }[]; readOnlyGuard?: () => boolean } }).d;
+  const state = () => JSON.parse(fs.readFileSync(path.join(path.dirname(deps.file), 'ops-readonly.json'), 'utf8'));
+  let on = true;
+  deps.machines = () => [{ id: 'beast', target: 'someone@beast', platform: 'win32' }];
+  deps.readOnlyGuard = () => on;
+  const guard = opsGuard(() => {}, undefined, () => undefined, undefined, () => ops.readOnlyGate());
+  const refused = async (command: string) => {
+    const r = await guard({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, session_id: 's', transcript_path: '', cwd: '' } as never, undefined, { signal: new AbortController().signal });
+    return (r as { hookSpecificOutput?: { permissionDecisionReason?: string } }).hookSpecificOutput?.permissionDecisionReason;
+  };
+  const loth = orch('lo', LOTH);
+  ops.send(loth, 'an ordinary job');
+  await settle();
+  assert.equal(await refused('ssh beast hostname'), undefined);
+  assert.equal(state().readOnly, false);
+  ops.send(loth, 'why is it slow', false, [], false, false, undefined, true);
+  await settle();
+  assert.equal(await refused('ssh beast hostname'), undefined);
+  assert.deepEqual(state(), { readOnly: true, machines: [{ id: 'beast', target: 'someone@beast', platform: 'win32' }] });
+  assert.match((await refused('fffctl restart')) ?? '', /read-only/);
+  // The switch.
+  on = false;
+  assert.equal(await refused('ssh beast hostname'), undefined);
+  assert.equal(state().readOnly, false);
+  on = true;
+  // The person's own follow-up lifts it.
+  st.personTurn = true;
+  ops.send(loth, 'fix it', false, [], false, true);
+  await settle();
+  assert.equal(await refused('ssh beast hostname'), undefined);
+  assert.equal(state().readOnly, false);
+  // A read-only job whose file cannot be written runs nothing.
+  ops.send(loth, 'look again', false, [], false, false, undefined, true);
+  await settle();
+  deps.file = path.join(path.dirname(deps.file), 'gone', 'ops-worker.json');
+  assert.match((await refused('ssh beast hostname')) ?? '', /nothing was run/i);
+  ops.close();
+});
+
+test('w11622: which of the VM\'s own commands change something', () => {
+  for (const ok of ['fffctl', 'fffctl status', 'fffctl state', 'fffctl conf', 'fffctl conf get BACKUP_TIME', 'fffctl logs 50', 'fffctl vault list --names', 'fffctl config --check', 'fffctl approvals --since 2026-12-01 --split 2026-12-02', 'fffctl cell logs final-factory --since 2026-12-26T22:40Z -n 2000', 'fffctl cell status final-factory', 'fffctl cell help 2>&1 | head -20', 'fffctl project list', 'fffctl --help', 'fff-machine-ssh --check', 'ssh m5 uptime']) assert.equal(vmChangeProblem(ok), undefined, ok);
+  for (const bad of ['fffctl conf set BACKUP_TIME 03:00', 'fffctl restart', 'fffctl update', 'fffctl agents off', 'fffctl user delete x --by ben', 'fffctl apikey revoke x', 'cd /tmp; fffctl restart', 'fff-machine-ssh --pin a@b SHA256:x']) assert.match(vmChangeProblem(bad) ?? '', /read-only/, bad);
 });
 
 test('w5508: a harness-turn follow-up is accepted at 59 minutes and refused at 61; a person-turn follow_up still works', async () => {

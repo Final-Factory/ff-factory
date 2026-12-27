@@ -1629,6 +1629,8 @@ export class Agents {
         const m = store.machines.get(id);
         return m ? { id: m.id, root: m.root, platform: m.platform, target: m.ssh ? `${m.ssh.user}@${m.ssh.host}` : m.host, local: m.local } : undefined;
       },
+      machines: () => [...store.machines.values()].map((m) => ({ id: m.id, platform: m.platform, target: m.ssh ? `${m.ssh.user}@${m.ssh.host}` : m.host })),
+      readOnlyGuard: () => cfg.opsReadOnlyGuard !== 'off',
       ownRequestProblem: (id, personId) => {
         const w = store.work.get(id);
         if (!w) return missingWork(store, id, `no request ${id}`);
@@ -11714,7 +11716,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             project: z.string().max(64).optional().describe('action machine_update (w10760): target a worker-root machine in a project cell (e.g. "lens-scout") over the hub↔cell signed internal channel instead of the hub\'s own machines. Omit for hub machines.'),
             install_tools: z.boolean().optional().describe('action machine_update (w10760): after the daemon-link update succeeds, also run the agent tools step (form: "tools", installing pinned tools such as agy, uv, gh, node, python, rust) and restart the daemon so it picks up the newly installed binaries. Works on both hub and project-cell machines.'),
             runner: z.string().optional().describe('action ffu_runner_adopt (w7650, docs/ops-worker.md): the registered ffu runner\'s name ("ffu-lothlaptop-1"), ffu-[a-z0-9-]+. The daemon finds it in <root>/sandboxes/**/ffu-runners/<name>, copies its registration to <root>/ffu-runners/<name>, runs ffu\'s installer at a pinned commit (no token, no config.cmd), writes the machine\'s fixed .env list and starts its task. Nothing else of yours reaches the machine. Takes machine and exactly one work_ids entry, your person\'s own open request.'),
-            diagnose: z.boolean().optional().describe("action send (w7289): a read-only diagnosis job: the ops worker reads whatever it needs on any machine, C: on Windows included (listings, logs, event logs, minidumps, config, the registry), and changes nothing. It opens in any turn of yours, a check-in, a [dispatch], a relayed report or a timer included, with no person's words and no card: reading needs nobody's approval (lothsahn, 2026-11-30). The harness heads the job with the read-only rule. Not with follow_up."),
+            diagnose: z.boolean().optional().describe("action send (w7289): a read-only diagnosis job: the ops worker reads whatever it needs on any machine, C: on Windows included (listings, logs, event logs, minidumps, config, the registry), and changes nothing. It opens in any turn of yours, a check-in, a [dispatch], a relayed report or a timer included, with no person's words and no card: reading needs nobody's approval (lothsahn, 2026-11-30). The harness heads the job with the read-only rule and enforces it (w11622): a delete, a write or a change on a machine is refused, in your person's own turn too; their follow_up lifts it. Not with follow_up."),
             max_sandboxes: z.number().int().min(1).max(16).optional().describe('action machine_update: set the machine\'s sandbox count (a worker-root install gets it only from its installer). Omitted: kept.'),
             max_agents_per_sandbox: z.number().int().min(1).max(16).optional().describe('action machine_update: agents that may share one game sandbox, not its agent limit (machine_settings agentLimit). Refused with project. Omitted: kept.'),
             max_unity: z.number().int().min(1).max(16).optional().describe('action machine_update: set its Unity editor limit. Omitted: kept.'),
@@ -14680,7 +14682,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       // No ToolSearch in its tools, so all of its few tools load in every call; the manifest marks them always (w1163).
       mcpServers: { portal: createSdkMcpServer({ name: 'portal', version: '1.0.0', tools: belt.map((t) => sdkTool(t.name, branded(t.description, this.cfg), inputSchemaOf(t), t.handler, sdkExtras('ops', t.name))) }) },
       settings: { autoMemoryEnabled: false, disableClaudeAiConnectors: true },
-      hooks: { PreToolUse: [{ hooks: [opsGuard(undefined, undefined, undefined, (target) => this.machines.sshTargetProblem(target))] }] },
+      hooks: { PreToolUse: [{ hooks: [opsGuard(undefined, undefined, undefined, (target) => this.machines.sshTargetProblem(target), () => this.ops.readOnlyGate())] }] },
       maxBudgetUsd: OPS_LIMITS.budgetUsd,
       // The worker runs on the pool of the person whose orchestrator gave it this job (w738, w1078: nothing else), picked at each
       // process start; OpsWorker.send starts a fresh process for every new job and every change of caller.

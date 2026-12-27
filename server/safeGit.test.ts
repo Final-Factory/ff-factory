@@ -51,6 +51,7 @@ function sources(): string[] {
 const NOT_GIT: Record<string, string> = {
   'machine/childRunning.ts|q.cmd': "ps, or Windows PowerShell's Get-CimInstance, by lookQuery: one process's start time and command line (w11614)",
   'server/twoPortalsRig.ts|process.execPath': "node running the two-portal test's daemons and its stand-in CI job, in the test's scratch folder (w11552; test-only)",
+  'server/opsReadOnlyRun.ts|ssh': "the ssh client deploy/vm/guest/fff-ops-ssh names: a read-only ops job's checked command, to one machine (w11622)",
   'machine/runnerConsoleHook.ts|cmd': "the .NET Framework's csc.exe building the runner console hook, and the runner's own Runner.PluginHost.exe checking that it loads, by full path (w11484)",
   'machine/shutFolders.ts|exe': 'winShutFolder.cs, built by the daemon: removes empty folders it is given on its input, or gives this account the right to read them, on Windows only (w11194)',
   'server/fencedFiles.ts|p.cmd': "node (process.execPath) inside a project's worker fence, doing the file work in a run's folder this file spells out (fencedFiles, fencedCopy, w11555)",

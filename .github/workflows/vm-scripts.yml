@@ -22,7 +22,7 @@ name: Portal VM scripts
 on:
   pull_request:
     branches: [main]
-    paths: ['deploy/vm/**', '.github/workflows/vm-scripts.yml', 'server/restart.ts', 'server/index.ts', 'package.json', 'package-lock.json', 'web/package.json', 'web/package-lock.json']
+    paths: ['deploy/vm/**', '.github/workflows/vm-scripts.yml', 'server/opsReadOnly*.ts', 'server/restart.ts', 'server/index.ts', 'package.json', 'package-lock.json', 'web/package.json', 'web/package-lock.json']
   schedule:
     - cron: '17 6 * * *'
   workflow_dispatch:
@@ -92,6 +92,8 @@ jobs:
                   deploy/vm/measure/*) lint=true; why+=" $f (lint only);" ;;
                   deploy/vm/host/* | deploy/vm/test/* | .github/workflows/vm-scripts.yml) lint=true e2e=true host=true; why+=" $f (all three);" ;;
                   deploy/vm/*) lint=true e2e=true; why+=" $f;" ;;
+                  # fff-ops-ssh runs it; fff-ops.test.sh tests the two together (w11622).
+                  server/opsReadOnly*.ts) lint=true; why+=" $f (lint only);" ;;
                   server/restart.ts | package.json | package-lock.json | web/package.json | web/package-lock.json) e2e=true; why+=" $f;" ;;
                   server/index.ts)
                     patch=$(git diff HEAD^1 HEAD -- server/index.ts)
