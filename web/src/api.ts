@@ -1,5 +1,6 @@
 import { at, atOrHub, BASE, hub, isHubPath, onBaseChange, socketUrl } from './base';
 import { SOCKET_PING_MS } from '../../shared/types';
+import type { ProjectPool } from '../../shared/poolChoices';
 import type { CellStartView, ModelListView, ModelTiers } from '../../shared/types';
 import type { AnyModelList, CatalogModel } from '../../shared/modelPriority';
 import { SOCKET_CLOSE_RESTART, SOCKET_CONNECT_TIMEOUT_MS, SOCKET_SPARE_MAX_MS, socketBackoffMs, socketConnectTimeoutMs, socketRetryAfterSpareClosedMs, socketSlowAfterFailure, socketSpareExpired, socketVerdict, socketWakeAction } from '../../shared/socketPolicy';
@@ -355,6 +356,9 @@ export const api = {
   /** Close a banner about these events for the signed-in person (shared/dismissals.ts). */
   dismissEvents: (keys: string[]) => request<AppSettings>('POST', at('/api/dismiss'), { keys }),
   setSettings: (patch: Partial<AppSettings>) => request<AppSettings>('POST', at('/api/settings'), patch),
+  /** w11685: where a project keeps another Account pool setting (main portal), and the click that makes it follow. */
+  poolProjects: () => request<{ projects: ProjectPool[] }>('GET', at('/api/pool-projects')),
+  followPool: (ask: { project?: string; here: string; main: string }) => request<AppSettings>('POST', at('/api/pool-follow'), ask),
   /** Whose Claude pool the signed-in person's work runs on (w1717): a user id, or "self". */
   setPool: (from: string) => request<AppSettings>('POST', at('/api/settings'), { pool: from }),
   /** The signed-in person's default Claude model and Antigravity model (w8628): "auto" or a choice of server/modelPrefs.ts. */

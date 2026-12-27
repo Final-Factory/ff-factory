@@ -469,6 +469,10 @@ export function agySessionEnv(person: string | undefined, what: string, ctx: Vau
   const picked = pickAgyFor(ctx, person, { poolPref: pool });
   if (!picked) {
     const whose = other ? `${pool}'s (${person}'s pool setting names it)` : `${person ?? pool ?? 'its person'}'s`;
+    // w11685: a pin, or own accounts first, that leaves no Google sign-in: another setting or account cures it, so the message is
+    // kept (as for Claude). A pin to a Claude account is no fault of the vault's, so only the other is reported as one.
+    if (excludes(pool) && !pool?.toLowerCase().startsWith('vault:')) ctx.onProblem?.(`the vault holds no Google sign-in ${whose.replace(/'s$/, '')} may use for ${what}`);
+    if (excludes(pool)) throw new PoolHeldError(`${person ?? 'its person'}'s Account pool setting is "${poolChoice(poolValue(pool, '')).label}", and it leaves no Google sign-in for ${what}. It starts by itself once an account that setting allows has room, or ${person ?? 'its person'} picks another setting (docs/vault.md)`, undefined, true);
     const why = `${what} runs on the Antigravity CLI (config agentProvider), and the vault holds no Antigravity sign-in of ${whose} or shared with anyone: sign one in on the vault page (docs/vault.md section 16)`;
     ctx.onProblem?.(why);
     throw new PoolHeldError(why);

@@ -81,7 +81,7 @@ export function cellAgentRows(d: CellAgentsDeps): CellAgentRow[] {
     // An account the vault does not know is never quoted: its key says nothing a reader could use.
     const who = e
       ? { account: `${e.name} …${e.last4}`, ...(e.owner ? { owner: e.owner } : {}) }
-      : { account: key === HOST_LOGIN ? 'host login' : "not in this project's vault (removed, or no longer lent)" };
+      : { account: key === HOST_LOGIN ? 'host login' : `a ${key.startsWith('agy:') ? 'Google sign-in' : 'Claude account'} not in this project's vault under that value (replaced by a newer sign-in, removed, or no longer lent); it restarts on one its person may use at its next message` };
     const refused = d.refused(key);
     if (refused) return { ...who, state: 'refused', why: refused.why };
     const out = d.out(key);

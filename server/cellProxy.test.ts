@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -13,7 +14,7 @@ import { Auth } from './auth.ts';
 import { CellIdentity, CHANNEL_HEADER, checkCellSettings, signHeaders } from './cellIdentity.ts';
 import { CellProxy, csrfRefusal, FILE_CSP, keptStatus, keptType, matchCellPath, responseHeaders } from './cellProxy.ts';
 import { checkCellMode } from './config.ts';
-import { cellSecret, checkProject, Projects } from './projects.ts';
+import { cellSecret, checkProject, Projects, type CellTarget } from './projects.ts';
 import { tmpDir } from './testTmp.ts';
 
 const tmp = () => tmpDir('w8913-s2a-');
@@ -656,4 +657,95 @@ test('a login made seconds ago reaches the cell before its first request (w8913,
   const started = Date.now();
   await proxy.peopleFirst(cell, 'cassidy');
   assert.ok(Date.now() - started < 6_000, `waited ${Date.now() - started} ms`);
+});
+
+test("w11685: the main portal asks each of a person's projects which pool setting it keeps, and passes on their one click", async (t) => {
+  const secrets = fs.mkdtempSync(path.join(os.tmpdir(), 'cell-pools-'));
+  t.after(() => fs.rmSync(secrets, { recursive: true, force: true }));
+  const got: { id: string; body: { followPool?: { person: string } } }[] = [];
+  // More than the 500 characters an answer is cut to elsewhere.
+  const others = Array.from({ length: 6 }, (_, i) => ({ person: `person-${i}`, here: 'vault:vault-somebody-gemini-1', main: 'vault:vault-somebody-claude-1' }));
+  const answers: Record<string, [number, object]> = {
+    many: [200, { ok: true, kept: [], keptPools: [...others, { person: 'loth', here: 'pool', main: 'vault:c' }] }],
+    game: [200, { ok: true, kept: [], keptPools: [{ person: 'Loth', here: 'vault:g', main: 'vault:c' }, { person: 'ben', here: 'pool', main: 'own-first' }] }],
+    same: [200, { ok: true, kept: [], keptPools: [] }],
+    old: [200, { ok: true, changed: false, kept: ['loth: a here, b on the main portal'] }],
+    broken: [500, {}],
+    notmine: [200, { ok: true, keptPools: [{ person: 'loth', here: 'pool', main: 'vault:c' }] }],
+  };
+  const cells: CellTarget[] = [];
+  for (const id of Object.keys(answers)) {
+    const s = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        got.push({ id, body: JSON.parse(body) as { followPool?: { person: string } } });
+        res.statusCode = answers[id][0];
+        res.end(JSON.stringify(answers[id][1]));
+      });
+    });
+    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+    t.after(() => {
+      s.closeAllConnections();
+      s.close();
+    });
+    cells.push({ id, protocol: 'http:', host: '127.0.0.1', port: (s.address() as { port: number }).port, remote: false });
+  }
+  const proxy = new CellProxy({
+    auth: { accounts: () => [{ userId: 'loth', displayName: 'Loth' }], roleIn: (_u: string, id: string) => (id === 'notmine' ? undefined : 'member') } as unknown as Auth,
+    projects: { cells: () => cells, list: () => [{ id: 'game', name: 'The Game' }] } as unknown as Projects,
+    secretsDir: secrets,
+    machineLinkMode: () => 'tailnet' as never,
+    publicUrl: () => undefined,
+    send: () => undefined,
+    log: () => undefined,
+    userPrefs: () => ({ version: 1, pool: { loth: 'vault:c' }, modelLists: {} }),
+  });
+  assert.deepEqual(await proxy.poolsKept('loth'), [
+    { id: 'many', name: 'many', here: 'pool', main: 'vault:c' },
+    { id: 'game', name: 'The Game', here: 'vault:g', main: 'vault:c' },
+    { id: 'old', name: 'old', error: 'it runs an older release that cannot say' },
+    { id: 'broken', name: 'broken', error: 'it answered 500' },
+  ]);
+  assert.ok(!got.some((g) => g.id === 'notmine'), 'a project they are not in is not asked');
+  const ask = { person: 'loth', name: 'Loth', here: 'vault:g', main: 'vault:c' };
+  got.length = 0;
+  await proxy.followPool('game', ask);
+  assert.deepEqual(got.map((g) => g.body.followPool), [ask]);
+  await assert.rejects(proxy.followPool('notmine', ask), /no such project/);
+  await assert.rejects(proxy.followPool('broken', ask), /did not confirm the change: it answered 500/);
+  answers.game = [200, { ok: true, keptPools: [], followError: 'your setting changed' }];
+  await assert.rejects(proxy.followPool('game', ask), /your setting changed/);
+});
+
+test('w11685: a question from the Settings page waits for a push under way, and a push asked for meanwhile waits for it', async () => {
+  const cell = { id: 'game' } as CellTarget;
+  const proxy = new CellProxy({
+    auth: { accounts: () => [], roleIn: () => 'member' } as unknown as Auth,
+    projects: { cells: () => [cell], list: () => [] } as unknown as Projects,
+    userPrefs: () => ({ version: 1, pool: {}, modelLists: {} }),
+  } as unknown as ConstructorParameters<typeof CellProxy>[0]);
+  const order: string[] = [];
+  const open: (() => void)[] = [];
+  const step = (name: string) => new Promise<void>((r) => (order.push(`${name} starts`), open.push(() => (order.push(`${name} ends`), r()))));
+  const inner = proxy as unknown as { pushCell: () => Promise<void>; call: () => Promise<{ status: number; body: string }> };
+  inner.pushCell = () => step('push');
+  inner.call = () => step('question').then(() => ({ status: 200, body: '{"keptPools":[]}' }));
+  const settle = () => new Promise((r) => setImmediate(r));
+  const first = proxy.pushAll();
+  const asked = proxy.poolsKept('loth');
+  await settle();
+  assert.deepEqual(order, ['push starts']);
+  open[0]();
+  await first;
+  await settle();
+  const second = proxy.pushAll();
+  await settle();
+  assert.deepEqual(order.slice(1), ['push ends', 'question starts']);
+  open[1]();
+  assert.deepEqual(await asked, []);
+  await settle();
+  open[2]();
+  await second;
+  assert.deepEqual(order.slice(3), ['question ends', 'push starts', 'push ends']);
 });

@@ -25,6 +25,7 @@ import { tailnetOnly } from './remoteChat.ts';
 import type { LentClaude } from './vault.ts';
 import { checkCellMachines } from './claudeLending.ts';
 import type { UserRole } from '../shared/types.ts';
+import type { KeptPool, ProjectPool } from '../shared/poolChoices.ts';
 import { ACCOUNT_LEASE_REFRESH_MS, checkCellAccountEventsAnswer, type CellAccountEventsAnswer, type HubAccountStatePayload, type HubUserPrefsPayload } from './accountBroker.ts';
 
 /** The CSP every file the portal hands out gets (index.ts's FileReply; §4.2 forces it on a cell's non-JSON answers). */
@@ -820,6 +821,58 @@ export class CellProxy {
     return entry.done;
   }
 
+  /**
+   * Run `send` in `cell`'s push lane (w11685), so an older body never lands after a newer one. A push asked for meanwhile
+   * runs after it, and who asked for that push waits for it.
+   */
+  private async inTurn<T>(cell: CellTarget, send: () => Promise<T>): Promise<T> {
+    for (let running = this.pushing.get(cell.id); running; running = this.pushing.get(cell.id)) await running.done.catch(() => undefined);
+    const entry = { again: false, force: false, done: Promise.resolve() };
+    const mine = Promise.resolve().then(send);
+    entry.done = mine.then(() => undefined, () => undefined).then(() => {
+      this.pushing.delete(cell.id);
+      return entry.again ? this.pushOne(cell, entry.force) : undefined;
+    });
+    this.pushing.set(cell.id, entry);
+    return mine;
+  }
+
+  /** Send `cell` its people's preferences now and return its answer, or why there is none (w11685, the Settings page's two calls). */
+  private async askPrefs(cell: CellTarget, followPool?: HubUserPrefsPayload['followPool']): Promise<{ keptPools?: KeptPool[]; followError?: string; error?: string }> {
+    const r = await this.inTurn(cell, async () => {
+      const prefs = this.d.userPrefs?.(cell, this.peopleOf(cell.id).map((p) => p.userId));
+      return prefs && this.call(cell, 'PUT', '/internal/user-prefs', followPool ? { ...prefs, followPool } : prefs, true);
+    });
+    if (!r) return { error: 'this portal sends projects no settings' };
+    const a = parsed(r.body) as { keptPools?: unknown; followError?: unknown } | undefined;
+    if (r.status < 200 || r.status >= 300) return { error: r.status ? `it answered ${r.status}` : 'it did not answer' };
+    if (!Array.isArray(a?.keptPools)) return { error: 'it runs an older release that cannot say' };
+    const kept = a.keptPools.filter((k): k is KeptPool => !!k && ['person', 'here', 'main'].every((f) => typeof (k as Record<string, unknown>)[f] === 'string'));
+    return { keptPools: kept, ...(typeof a.followError === 'string' ? { followError: a.followError.slice(0, 300) } : {}) };
+  }
+
+  /** w11685: each project `person` is in whose Account pool setting for them is another than here, or that could not say. */
+  async poolsKept(person: string): Promise<ProjectPool[]> {
+    const mine = this.d.projects.cells().filter((c) => this.d.auth.roleIn(person, c.id));
+    const all = await Promise.all(mine.map(async (cell): Promise<ProjectPool | undefined> => {
+      const id = cell.id;
+      const name = this.d.projects.list().find((p) => p.id === id)?.name ?? id;
+      const { keptPools: kept, error } = await this.askPrefs(cell);
+      if (error) return { id, name, error };
+      const k = kept?.find((x) => x.person.toLowerCase() === person.toLowerCase());
+      return k && { id, name, here: k.here, main: k.main };
+    }));
+    return all.filter((x) => x !== undefined);
+  }
+
+  /** w11685: make project `id` take this portal's pool setting for a person; throws the reason when it did not. */
+  async followPool(id: string, ask: KeptPool & { name: string }): Promise<void> {
+    const cell = this.d.projects.cells().find((c) => c.id === id);
+    if (!cell || !this.d.auth.roleIn(ask.person, id)) throw new Error('you are in no such project');
+    const { error, followError } = await this.askPrefs(cell, ask);
+    if (error || followError) throw new Error(followError ?? `the project did not confirm the change: ${error}`);
+  }
+
   private numbersOpen(id: string): boolean {
     const n = this.d.projects.list().find((p) => p.id === id)?.requestNumbers;
     return !!n && n.usedBefore === undefined;
@@ -927,7 +980,8 @@ export class CellProxy {
           }
         }
       }
-      const r = await this.call(cell, 'PUT', p, body);
+      // Whole for the preferences: its answer lists every person's differing setting (w11685).
+      const r = await this.call(cell, 'PUT', p, body, p === '/internal/user-prefs');
       if (r.status >= 200 && r.status < 300) {
         this.sent.set(key, { at: now, body: text });
         if (p === '/internal/account-state') this.noAccountStateRoute.delete(cell.id);
