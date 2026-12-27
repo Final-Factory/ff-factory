@@ -2348,7 +2348,7 @@ export class SessionManager {
     // w8934: never while background tasks run (a restart would end them); the message waits until they end.
     if (!isMidTurn(s.info) && !s.info.backgroundTasks && (since === undefined || Date.now() - since > MOVE_RESTOP_MS)) {
       this.moving.set(s.info.id, Date.now());
-      this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? 'on another Claude account' : model ? `on another model, ${model.includes(AGY_CAP_MOVE_WHY) ? 'in a new conversation opened with a hand-off' : 'its conversation kept'}` : "on its machine's FF Factory code"}: ${why}.` });
+      this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? (s.info.account?.startsWith('agy:') ? 'to change its Google sign-in' : 'on another Claude account') : model ? `on another model, ${model.includes(AGY_CAP_MOVE_WHY) ? 'in a new conversation opened with a hand-off' : 'its conversation kept'}` : "on its machine's FF Factory code"}: ${why}.` });
       s.stop(false);
     }
     return why;
@@ -3080,11 +3080,11 @@ export class SessionManager {
     s.dispose?.(by);
     this.sessions.delete(id);
     this.store.removeSession(id);
-    // The transcript outlives its session while its request's spend is being looked at (w859): the data guard deletes it then.
+    // The transcript outlives its session (w859), with no time limit (w11647) unless dataGuard.deleteChats is true.
     if (!this.keepTranscript?.(id)) this.store.deleteTranscript(id);
   }
 
-  /** Whether a removed session's transcript must stay for now (its request closed less than the retention ago): wired by index.ts. */
+  /** Whether a removed session's transcript stays: always, unless this portal deletes chats (dataGuard.deleteChats, w11647). Wired by index.ts. */
   keepTranscript?: (sessionId: string) => boolean;
 
   /**

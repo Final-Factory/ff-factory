@@ -337,7 +337,17 @@ export interface SessionInfo {
    */
   displayDigest?: string[];
   /** w11585: words this chat's person wrote in All projects, routed here with the hub's signed proof (Orchestrators.deliverRouted). */
-  routedWords?: { id: string; at: string; userId: string; words: string }[];
+  routedWords?: {
+    id: string;
+    /** When they arrived. */
+    at: string;
+    userId: string;
+    words: string;
+    /** w11674: when the person wrote them, by the hub's signature. */
+    wrote?: string;
+    /** w11674: the hub signed only when they were written, not that it was the turn that routed them: no hold rests on them. */
+    earlier?: boolean;
+  }[];
   /** w9224: how many older displayDigest lines were dropped after hitting MAX_DISPLAY_DIGEST. */
   displayDigestOmitted?: number;
   /**
@@ -351,6 +361,13 @@ export interface SessionInfo {
    * process dies with the server, so a crash cannot make a mid-turn agent look finished.
    */
   turnOpenSince?: string;
+  /**
+   * w11647: when the turn began (or its last result came, if later) that its computer's link, or a portal restart, cut off. Kept when turnOpenSince goes, so its files
+   * count as in use (server/inUse.ts) until a later turn ends (lastResultAt) or it is stopped on purpose.
+   */
+  cutOffSince?: string;
+  /** w11647: when the last of its requests the ledger has since forgotten had closed (Store.dropWork): it is finished, not unknown. */
+  requestsClosedAt?: string;
   /** Background tasks (a background command, a watcher) still open: they would have re-invoked it; a restart ends them. */
   backgroundTasks?: number;
   /** Its pending wake_me (w475): when it comes due (ISO). Kept in step by the server (Agents.syncWaiting). */
@@ -3014,6 +3031,13 @@ export interface WorkItem {
    * dispatcher's destructive tools (DESTRUCTIVE_TOOLS, server/belts.ts) still need their words in a turn of their own.
    */
   askedFromRecord?: boolean;
+  /**
+   * w11674: not humanAsked, but its person's own words from All projects ask for it, by the hub's signature. It opens
+   * add_machine for a computer's settings (Agents.userAskedProblem) and nothing else, for 72 hours from `at`, when they wrote it. The next
+   * note, filing or hand-off, or another owner's note, close or reopen, clears it. `said`: the quoted sentences that are no
+   * question and no "don't"; the computer must be named in them.
+   */
+  portalAsk?: { at: string; words: string; said: string; by: string; userId: string };
   status: WorkStatus;
   createdAt: string;
   updatedAt: string;
@@ -4822,7 +4846,8 @@ export type ServerEvent =
   | { type: 'state'; state: AppState }
   | { type: 'live'; views: LiveViewInfo[] }
   | { type: 'session'; session: SessionInfo }
-  | { type: 'session_removed'; id: string }
+  /** `wakeAt`: the check-in it still had (w11652). */
+  | { type: 'session_removed'; id: string; createdAt?: string; wakeAt?: string }
   | { type: 'report'; report: ReportSummary }
   | { type: 'standing'; agent: StandingAgent }
   | { type: 'standing_removed'; id: string }

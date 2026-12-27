@@ -138,7 +138,7 @@ describe('w11564: files a finished split left behind', () => {
     assert.deepEqual(pictures, { referenced: 6, inCell: 1, toCopy: 2, portalOwned: 1, missing: 2, missingRemoved: 1, files: 4, filesRecovered: 0, filesInCell: 0, nameTaken: 0, unknownOwner: 1 });
     assert.deepEqual(attachments, { referenced: 6, inCell: 0, waiting: 0, toCopy: 3, portalOwned: 1, gamePlayers: 1, missing: 1, files: 3, filesRecovered: 0 });
     assert.equal(counts.bytes, b1 + b2);
-    assert.deepEqual(counts.cleanUpDays, { mainPortal: { attachments: 30, pictures: 14 }, cell: { attachments: 30, pictures: 14 } });
+    assert.deepEqual(counts.cleanUpDays, { mainPortal: { attachments: 0, pictures: 0 }, cell: { attachments: 0, pictures: 0 } });
     assert.deepEqual(missing, { pictures: ['s-ff/gone', 's-ff/lost'], attachments: [id('nofile')], recent: [], portalOwned: [id('hubs'), 's-hub/h1'].sort() });
   });
 
@@ -668,7 +668,7 @@ describe('w11564: files a finished split left behind', () => {
     edited({ at: new Date(Date.now() + 3_600_000).toISOString() });
     await assert.rejects(freeBeside(portal, { plan }), /dated in the future/);
     edited({});
-    for (const dataGuard of [{ deleteChats: true }, undefined]) {
+    for (const dataGuard of [{ deleteChats: true }]) {
       const cfg = JSON.parse(fs.readFileSync(path.join(cell, 'config/config.json'), 'utf8'));
       put(cell, 'config/config.json', { ...cfg, dataGuard });
       await assert.rejects(freeBeside(portal, { plan }), /data guard may delete old chats/);
@@ -800,7 +800,7 @@ describe('w11564: files a finished split left behind', () => {
       assert.deepEqual(p.saved().attachments, { maxMB: 50, retentionDays: 3650 });
       await run('--apply'); // again: what was recorded first stays
       assert.equal((await run('--undo')).pictures, 4);
-      assert.deepEqual([p.cfg.hostGuard.cleanup.mediaDays, p.cfg.attachments.retentionDays], [14, undefined]);
+      assert.deepEqual([p.cfg.hostGuard.cleanup.mediaDays, p.cfg.attachments.retentionDays], [undefined, undefined]);
       assert.deepEqual([p.saved().attachments, p.saved().hostGuard?.cleanup?.mediaDays], [{ maxMB: 50 }, undefined]);
       assert.ok(!has(cell, KEEP_RECORD));
     } finally {

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # `fffctl migrate --leftovers` and `--remove-leftovers` (w11650) through fffctl and fff-migrate: what server/migrateLeftovers.ts
-# is started with. No root and no VM: run by lint.sh, on a machine without node_modules, so the release here is a stand-in that
+# is started with. No VM: run by lint.sh, on a machine without node_modules, so the release here is a stand-in that
 # prints its arguments. The command itself, what it compares and refuses: server/migrateLeftovers.test.ts.
+# As root (lint.sh --units) it also keeps files with --archive's own code (server/leftoversArchive.ts) in another account's folder.
 set -o errexit -o nounset -o pipefail
 cd "$(dirname "$0")/../../.."
 G=deploy/vm/guest
@@ -34,6 +35,7 @@ id=0123456789abcdef
 starts 'leftovers: ' --leftovers
 starts 'leftovers: --all' --leftovers --all
 starts "leftovers: --remove --by ben --seen $id --lose 1" --remove-leftovers --by ben --seen "$id" --lose 1
+starts "leftovers: --remove --by ben --seen $id --archive 2" --remove-leftovers --by ben --seen "$id" --archive 2
 # The check can never become the removal.
 for bad in "--leftovers --remove --by ben --seen $id" '--leftovers x' '--leftovers --all --remove'; do
   # shellcheck disable=SC2086 # the words are the arguments
@@ -47,4 +49,36 @@ out=$(ctl --help) || fail "migrate --help: $out"
 rm "$app/server/migrateLeftovers.ts"
 if out=$(ctl --leftovers); then fail "an older release was not refused: $out"; fi
 [[ $out == *'older than w11650'* ]] || fail "an older release: $out"
+# As root, in a data folder another account owns: the copies are that account's and closed, and the originals stay root's.
+if [ "$(id -u)" = 0 ]; then
+  chmod 711 "$tmp"
+  stage=$tmp/stage data=$tmp/data
+  mkdir -p "$stage/beast/data/transcripts"
+  echo 'a chat' >"$stage/beast/data/transcripts/a.jsonl"
+  head -c 3000000 /dev/urandom >"$stage/b.bin"
+  chmod -R go= "$stage"
+  install -d -o nobody -g "$(id -gn nobody)" -m 700 "$data"
+  cat >"$tmp/keep.mjs" <<'EOF'
+import fs from 'node:fs';
+const [module, stage, data] = process.argv.slice(2);
+const { archiveFiles } = await import(module);
+const files = ['beast/data/transcripts/a.jsonl', 'b.bin'].map((rel) => ({ rel, bytes: fs.statSync(`${stage}/${rel}`).size, mtimeMs: 1e12 }));
+const keep = () => archiveFiles({ data, stage, name: 'kept', files, by: 'ben', freeBytes: () => 2e9 });
+await keep();
+if ((await keep()) !== `${data}/archive/kept`) throw new Error('not the folder it made'); // a second run compares it
+if (process.geteuid() !== 0 || process.getegid() !== 0) throw new Error('not root again');
+EOF
+  node "$tmp/keep.mjs" "$PWD/server/leftoversArchive.ts" "$stage" "$data" || fail 'root could not keep files in the data folder'
+  gzip -dc "$data/archive/kept/files/b.bin.gz" | cmp - "$stage/b.bin" || fail 'the copy differs'
+  [ "$(gzip -dc "$data/archive/kept/files/beast/data/transcripts/a.jsonl.gz")" = 'a chat' ] || fail 'the copied chat differs'
+  odd=$(find "$data" \( ! -user nobody -o -perm /077 \) -print)
+  [ -z "$odd" ] || fail "not the account's own, or open to others: $odd"
+  # A link that account put in the folder's place is not followed.
+  rm -rf "$data/archive"
+  mkdir "$tmp/other"
+  ln -s "$tmp/other" "$data/archive"
+  if node "$tmp/keep.mjs" "$PWD/server/leftoversArchive.ts" "$stage" "$data" 2>/dev/null; then fail 'it wrote through a link'; fi
+  [ -z "$(ls -A "$tmp/other")" ] || fail 'it wrote through a link'
+  echo "ok: root keeps files in the portal account's folder as that account"
+fi
 echo "ok: fffctl migrate --leftovers starts only the comparison, --remove-leftovers the removal, the rest the move"

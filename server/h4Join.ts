@@ -19,7 +19,7 @@ import { HUB_PROJECT } from './auth.ts';
 import { FF_ONLY_DATA_FILES, H4_REPORT, buildSplitData, listDirs, listFiles, readReportFile, splitHubConfig, splitSpend, type AgyOwner, type StateFileRaw, type StateRecord, type VaultEntryRaw, type VaultFileRaw } from './h4FinalFactoryCell.ts';
 import { COPIED_FILE, FREED_SUFFIX } from './h4Files.ts';
 import { KEEP_RECORD, KEEP_REQUEST } from './h4KeepSettings.ts';
-import { ownerOf } from './h4Reports.ts';
+import { ownerOf } from './asOwner.ts';
 import { H4JoinRefusal, isObj, joinTranscripts, newerSide, rejoin, rewriteJson, rewriter, unionLines, type Prefer, type RejoinCtx, type Renumbered } from './h4Rejoin.ts';
 import { lockMedia, MEDIA_LOCK } from './mediaLock.ts';
 import { readTombstone, TOMBSTONE } from './mediaRetention.ts';

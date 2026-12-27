@@ -262,6 +262,7 @@ export class AbandonedGitFinder {
       if (!this.view?.read) {
         const was = this.view?.why;
         this.view = await this.d.partial();
+        if (was && !this.view.why) this.d.log('abandoned git: the process list can be read now, so it looks from here on (w11147)');
         if (this.view.why && this.view.why !== was) this.d.log(`abandoned git: not looked for: ${this.view.why}${this.view.read ? '' : '; asked again at each look'} (w11147)`);
       }
       if (this.view.why) return;
@@ -280,8 +281,8 @@ export class AbandonedGitFinder {
       const due = all.filter((g) => now - this.first.get(key(g))! >= GRACE_MS && !(mode === 'end' ? this.ended : this.said).has(key(g)));
       if (due.length) await this.act(due, mode, now);
       if (this.filesAt === undefined || now - this.filesAt >= FILES_EVERY_MS) await this.files(now);
-      // Counted only once the files were looked at in this run: a computer where a git always runs has shown nothing.
-      if (this.filesAt !== undefined) this.filesDay.look();
+      // Counted only while the files' last look is not overdue: a computer where a git always runs shows nothing new.
+      if (this.filesAt !== undefined && now - this.filesAt < FILES_EVERY_MS) this.filesDay.look();
       this.summaryAt ??= now - SUMMARY_EVERY_MS + FIRST_SUMMARY_MS;
       if (now - this.summaryAt >= SUMMARY_EVERY_MS) {
         this.d.log(`abandoned git: ${this.looks} look(s), ${this.found} found since the last such line; ${this.filesSaid} (${mode}${dayWords}, files ${this.d.filesMode()}${this.filesDay.words()}, w11147)`);

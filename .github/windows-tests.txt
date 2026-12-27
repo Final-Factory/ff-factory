@@ -16,6 +16,7 @@ server/supervisorWinHold.test.ts | server/machineDeployWin.ts, server/supervisor
 server/supervisorWinReboot.test.ts | server/machineDeployWin.ts, server/supervisorWinRig.ts | the self-reboot under Windows PowerShell 5.1: its stuck episode, its guards, the live stage's fake reboots and its eligibility check (w6792)
 server/machineDialogs.test.ts | server/watchdog.ts, scripts/unity-windows.ps1 | real WinForms windows listed and closed
 server/republish.test.ts | scripts/republish-public.ps1, scripts/common.ps1 | Windows PowerShell 5.1 with Win32_Process (Get-Supervisor) and .cmd shims
+server/githubStep.test.ts | server/githubStep.ts, server/deployToken.ts, shared/gitCredential.ts | the vault token handed over on file descriptor 3 and git for Windows' own shell running the credential helper (w11642)
 server/updateSteps.test.ts | scripts/update-steps.ps1 | the portal host's updater under Windows PowerShell 5.1 with the real npm.cmd (Linux runs it under pwsh 7)
 server/machineSandboxesEditors.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS
 server/machineSandboxesWaitLoop.test.ts | server/proc.ts, machine/sandboxes.ts | git worktrees copied with robocopy and removed with rd on NTFS (split out of machineSandboxesEditors.test.ts: w7767)
@@ -146,6 +147,7 @@ server/w11194LockedTemp.test.ts | machine/shutFolders.ts, machine/winShutFolder.
 server/w11194ClosedTempPack.test.ts | machine/closedTempPack.ts | a whole folder packed, read back and renamed away on NTFS: a junction in it, long names, and the tar of Git for Windows that unpacks it (w11194)
 server/w11194SaidDone.test.ts | server/saidDone.ts, server/installLeftovers.ts, server/borrowers.ts, server/cleanup.ts | a said-DONE worker's whole folder renamed away and erased, real clones, borrowers and worktrees in it (w11194)
 server/w11194ClosedWait.test.ts | machine/closedSince.ts, server/cleanup.ts, server/sessionSweep.ts, server/gitBashPath.ts | a closed worker's folder renamed for its delete and put back on NTFS when the worker returns (w11194)
+server/w11677Review.test.ts | machine/daemon.ts, machine/closedTempUnsaved.ts, machine/closedCloneRescue.ts, server/gitBashPath.ts | what keeps a closed worker's folder on NTFS, and the last look after its rename (w11679)
 server/w11194Worktrees.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
 server/w11194WorktreesKept.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
 server/w11194WorktreesHeld.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
@@ -167,3 +169,4 @@ server/w11614LeftoverDaemon.test.ts | machine/childRunning.ts, machine/childDaem
 machine/w11595ProjectTools.test.ts | machine/daemon.ts, server/agentGit.ts | a light project daemon gives its workers the main install's Git, and reads NOT READY without one (w11612)
 server/w11620BuildTemp.test.ts | server/buildTemp.ts, server/saveWork.ts | a build's process looked up and found gone by Windows, and its settings told from a worker's edit in a checkout with CRLF files (w11620)
 server/w11567LeftHosts.test.ts | machine/leftHosts.ts, machine/daemon.ts | a starting host's folder kept and taken back, and a host of another protocol left alone mid-turn, with real processes and Windows' folder rules (w11567)
+server/w11567ScopeLabels.test.ts | machine/scopeLabel.ts, machine/sandboxWorkers.ts | whose each folder is, written beside it with Windows' paths and renames (w11567)

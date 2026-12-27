@@ -118,6 +118,7 @@ const LOOKS: { [T in ToDaemon['type']]: Look<T> } = {
   cleanup_config: null,
   // Its lists of ids are only compared with the names of folders found here. Its pool is looked at apart (poolRootProblem):
   // refusing the whole message would take the computer away from its portal.
+  marked: null,
   welcome: null,
   resumable: null,
   // A reason to show and a time (w11545).
@@ -152,6 +153,7 @@ const LOOKS: { [T in ToDaemon['type']]: Look<T> } = {
   cleanup_room: null,
   daemon_control: null,
   disk_usage_now: null,
+  computer_files_now: (m) => m.remove && first(ifSet(sandboxId)(m.remove.folder), fileName(m.remove.name), ifSet(sha256)(m.remove.sha256)),
   ffu_slot_count: null,
   ffu_slots_clear: null,
   gh_app_tokens: null,

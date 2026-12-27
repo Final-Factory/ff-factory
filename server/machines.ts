@@ -12,6 +12,7 @@ import { ciMemoryOf } from '../shared/ciMemorySetting.ts';
 import { ciReadingOldMs, ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
 import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
+import type { ComputerFileOrder, ComputerFilesAnswer } from '../shared/computerFiles.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
 import { PLAYER_MAX_FPS_BOUNDS, playerRefusedArgsOf, playerRefusedArgsProblem, PORTAL_KEY_HOMES, portalConfigSync, samePortalValue, SANDBOX_LIMIT_BOUNDS, sanitizeMachineConfigReport, storedMachineDir, type PortalConfigSync } from '../shared/machineConfig.ts';
 import { MACHINE_ID, dropStagedToken, enrolledMachines, issueMachineToken, machineTokensFile, promoteStagedToken, matchMachineToken, readMachineTokensCached, replacedKey, revokeMachineToken, stageMachineToken, stagedKey } from './machineTokens.ts';
@@ -50,6 +51,7 @@ import { isLightId, lightName } from '../machine/lightFolders.ts';
 import { queueWaitingSessions } from '../shared/agentBudget.ts';
 import type { DaemonExtras, DeployOptions, DeployResult, MachineDirs } from './machineDeploy.ts';
 import { openPr } from './gitStatus.ts';
+import { unknownWorkerWhy } from './knownWorker.ts';
 import { ownersIn, resumableIn, resumableIndex, type ResumableIndex, type SessionOwner } from './resumable.ts';
 import { liveLostNote, movedNote, neverRan, savedNote, workerBranch } from './placeAgain.ts';
 import { safeImage } from './images.ts';
@@ -157,6 +159,14 @@ export function sessionAccount(env: Record<string, string | undefined> | undefin
 export function cutOffMidTurn(i: Pick<SessionInfo, 'kind' | 'status' | 'turnOpenSince' | 'lastActivityAt' | 'stoppedOnPurpose'>, seenLive: boolean, now: number): boolean {
   if (i.kind !== 'worker' || !seenLive || i.stoppedOnPurpose || !(MID_TURN.has(i.status) || i.turnOpenSince)) return false;
   return now - (Date.parse(i.lastActivityAt) || 0) <= RESUME_WITHIN_MS;
+}
+
+/** A result can come before the turn ends (a queued message goes on in it): only a later one ends what was cut off. */
+const cutOffAt = (i: SessionInfo, turn: string) => (i.lastResultAt && i.lastResultAt > turn ? i.lastResultAt : turn);
+
+/** A worker whose turn is about to lose its mark without having ended: its files stay in use (w11647, SessionInfo.cutOffSince). */
+function noteCutOff(i: SessionInfo) {
+  if (i.kind === 'worker' && !i.stoppedOnPurpose && (i.turnOpenSince || MID_TURN.has(i.status))) i.cutOffSince = cutOffAt(i, i.turnOpenSince ?? i.lastActivityAt);
 }
 
 /** Agents cut off longer ago than this are reported, not resumed. */
@@ -1672,6 +1682,8 @@ export class MachineManager {
   private readonly removeGoneCalls = new Map<string, { resolve: (a: { ok: boolean; output: string; error?: string }) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** w8091: disk_usage_now calls waiting for their disk_usage_result. */
   private readonly diskUsageCalls = new Map<string, { resolve: (a: DiskUsageAnswer) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  /** w11680: computer_files_now calls waiting for their computer_files_result. */
+  private readonly computerFilesCalls = new Map<string, { machineId: string; resolve: (a: ComputerFilesAnswer) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** A machine's clean-up could not get above its soft threshold (wired by index.ts: the orchestrator and a push). */
   cleanupNotice?: (machineId: string, text: string) => void;
   /** A machine was paused or unpaused from its tray app, schedule or a person's input (w1532; wired by Agents: the hand-back). */
@@ -2000,6 +2012,28 @@ export class MachineManager {
     const ids = [...this.links.keys()];
     for (const id of ids) this.post(id, { type: 'usage_now' }, false);
     return ids.length;
+  }
+
+  /** w11680: the attachment copies and lab fixtures a machine holds, or the removal of one (server/computerFiles.ts). */
+  computerFiles(machineId: string, req: { fixtures?: boolean; remove?: ComputerFileOrder }, timeoutMs = 120_000): Promise<ComputerFilesAnswer> {
+    const m = this.require(machineId);
+    if (m.local) return Promise.reject(new Error('this host has no daemon'));
+    if (!this.links.has(m.id)) return Promise.reject(new Error('offline'));
+    const id = randomUUID();
+    return new Promise<ComputerFilesAnswer>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.computerFilesCalls.delete(id);
+        reject(new Error(`no answer within ${Math.round(timeoutMs / 1000)} s (its daemon may be from before w11680)`));
+      }, timeoutMs);
+      this.computerFilesCalls.set(id, { machineId: m.id, resolve, reject, timer });
+      try {
+        this.post(m.id, { type: 'computer_files_now', id, ...req });
+      } catch (e) {
+        clearTimeout(timer);
+        this.computerFilesCalls.delete(id);
+        reject(e as Error);
+      }
+    });
   }
 
   /**
@@ -3046,7 +3080,10 @@ export class MachineManager {
     if (!info.machineId || !this.store.machines.has(info.machineId)) return undefined;
     // A turn mark left by the JSON-drop bug on an agent idle for hours is stale: kept, the next restart's resume
     // file (collectResume) would resume it as mid-turn.
-    if (info.turnOpenSince && now - (Date.parse(info.lastActivityAt) || 0) > RESUME_WITHIN_MS) delete info.turnOpenSince;
+    if (info.turnOpenSince && now - (Date.parse(info.lastActivityAt) || 0) > RESUME_WITHIN_MS) {
+      noteCutOff(info);
+      delete info.turnOpenSince;
+    }
     return new RemoteSession(info, this);
   }
 
@@ -4034,7 +4071,7 @@ export class MachineManager {
     const named = new Set(sessions.map((s) => s.id));
     this.forgetRestored(this.store.machines.get(m.id) ?? m);
     const removed = ((this.store.machines.get(m.id) ?? m).removedSessions ?? []).filter((id) => !named.has(id) && !this.store.sessions.has(id) && !split?.({ id }));
-    return { type: 'welcome' as const, machineId: m.id, ...(removed.length ? { removed } : {}), ...(partKnown.length ? { partKnown } : {}), ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
+    return { type: 'welcome' as const, marks: true as const, machineId: m.id, ...(removed.length ? { removed } : {}), ...(partKnown.length ? { partKnown } : {}), ...(timedSent ? { timedSent } : {}), maxSessions: agentCap(m), agentLimit: agentCap(m), sessions, sandboxes: pool, resumable, wakes, owners, mayReturn, ...(saidDone.length ? { saidDone } : {}), ...(ffuQueued.length ? { ffuQueued } : {}), ...(lightLimit === undefined ? {} : { lightLimit }) };
   }
 
   /** What each daemon was last told of its resumable sessions (joined ids), so a change is sent once. */
@@ -4070,12 +4107,47 @@ export class MachineManager {
    * a dead host cut off mid-turn, one a build paused. Its daemon ends no program of these (machine/leftovers.ts nodePass).
    */
   private mayReturnOf(m: Machine): string[] {
-    const waiting = new Set([...this.sessions.parked().map((q) => q.id), ...this.unreported.of().map((e) => e.id), ...(this.cutOff.get(m.id)?.sessions ?? []), ...(this.buildPaused?.(m.sessionIds) ?? [])]);
+    return this.mayReturnIn(m.sessionIds, this.cutOff.get(m.id)?.sessions);
+  }
+
+  private mayReturnIn(ids: string[], cutOff: string[] = []): string[] {
+    const waiting = new Set([...this.sessions.parked().map((q) => q.id), ...this.unreported.of().map((e) => e.id), ...cutOff, ...(this.buildPaused?.(ids) ?? [])]);
     const back = (id: string): boolean => {
       const i = this.store.sessions.get(id);
       return !!i && (i.kind === 'standing' || waiting.has(id) || this.sessions.hasQueued(id) || !!i.heldSince || (!!i.turnOpenSince && !i.stoppedOnPurpose && !['starting', 'running', 'idle'].includes(i.status)));
     };
-    return m.sessionIds.filter(back).sort();
+    return ids.filter(back).sort();
+  }
+
+  /**
+   * w11652: which of `ids` do not count as closed, each with why: what a daemon is told of its sessions (resumableNow) and asks
+   * before it removes a temp folder (machine/daemon.ts sessionNotClosed), for the portal host's own clean-up. `removed`: those
+   * the portal removed, with when each was made and its check-in. Such a one is held by what still names it: a request, a check-in, a message.
+   */
+  notClosed(ids: string[], removed: ReadonlyMap<string, { createdAt?: string; wakeAt?: string }> = new Map()): Map<string, string> {
+    const out = new Map<string, string>();
+    if (!ids.length) return out;
+    const index = resumableIndex(this.store.work.values());
+    const held = new Set(index.held.map((h) => h.session));
+    const queued = new Set([...this.sessions.queuedSessionIds(), ...this.sessions.parked().map((q) => q.id)]);
+    const back = new Set(this.mayReturnIn(ids, [...this.cutOff.values()].flatMap((c) => c.sessions)));
+    const why = (id: string): string | undefined => {
+      const info = this.store.sessions.get(id);
+      const gone = info ? undefined : removed.get(id);
+      if (this.sessions.sessions.get(id)?.live) return 'it runs';
+      if (!info && !gone) return unknownWorkerWhy(id);
+      if (this.store.split?.(info ?? { id, createdAt: gone?.createdAt })) return 'some of its requests are in another portal';
+      if (index.waited.has(id)) return 'it is on a request that is not closed';
+      if (held.has(id) || info?.wakeAt || Date.parse(gone?.wakeAt ?? '') > Date.now()) return 'it has a check-in set';
+      if (queued.has(id)) return 'a message waits for it';
+      if (back.has(id)) return 'it may be started again (a standing agent, a message on its way, a cut-off turn or a build that paused it)';
+      return undefined;
+    };
+    for (const id of ids) {
+      const w = why(id);
+      if (w) out.set(id, w);
+    }
+    return out;
   }
 
   /** w10073: priority ranks of open Queued FFU requests that can run on `machineId` (from the single-pass resumableIndex). */
@@ -4246,6 +4318,7 @@ export class MachineManager {
   private detach(id: string) {
     const heardAt = this.links.get(id)?.lastPong ?? Date.now();
     this.links.delete(id);
+    this.ignored.delete(id);
     // w7002: a write sent on this link may be lost with it; the next hello sends it again.
     this.mcWrites.delete(id);
     clearTimeout(this.mcRetry.get(id));
@@ -4332,6 +4405,7 @@ export class MachineManager {
         s.info.heldSince = new Date().toISOString();
         touched = true;
       }
+      noteCutOff(s.info);
       if (s.info.status !== 'stopped' && s.info.status !== 'error') {
         Object.assign(s.info, { status: 'stopped', statusDetail: offlineDetail(id), pendingPermissions: [] });
         touched = true;
@@ -4415,6 +4489,47 @@ export class MachineManager {
   private handle(sessionId: string) {
     const s = this.sessions.sessions.get(sessionId);
     return s instanceof RemoteSession ? s : undefined;
+  }
+
+  /** w11647: per computer, the sessions whose transcripts got lines since its last answered `mark`. */
+  private readonly unsaved = new Map<string, Set<string>>();
+  private textUnsaved(id: string, sessionId: string) {
+    let s = this.unsaved.get(id);
+    if (!s) this.unsaved.set(id, (s = new Set()));
+    s.add(sessionId);
+  }
+
+  /**
+   * w11647: tells a daemon its transcript lines so far are on this disk, which lets that computer remove its own copy, but for the
+   * sessions named in `not`: the disk refuses one of their lines, or this portal has no such session on that computer.
+   */
+  private answerMark(id: string, n: number): Promise<void> {
+    const ws = this.links.get(id)?.ws; // the link it came on: another link's lines are counted by themselves
+    // one after the other: a second mark must not be answered while the first still waits for its lines
+    const next = (this.marking.get(id) ?? Promise.resolve()).then(() => this.answerMarkNow(id, n, ws)).catch((e: Error) => console.warn(`machine ${id}: its mark was not answered: ${e.message}`));
+    this.marking.set(id, next);
+    return next;
+  }
+  private readonly marking = new Map<string, Promise<void>>();
+
+  /** Sessions a computer sent text of that this portal does not have there, until its link closes. */
+  private readonly ignored = new Map<string, Set<string>>();
+  private textIgnored(id: string, sessionId: string) {
+    let s = this.ignored.get(id);
+    if (!s) this.ignored.set(id, (s = new Set()));
+    if (!s.has(sessionId)) console.warn(`machine ${id}: text of ${sessionId} was not stored: no such session there; the computer keeps its files (w11647)`);
+    s.add(sessionId);
+  }
+
+  private async answerMarkNow(id: string, n: number, ws: WebSocket | undefined) {
+    if (!ws || this.links.get(id)?.ws !== ws) return;
+    const asked = [...(this.unsaved.get(id) ?? [])];
+    this.unsaved.delete(id);
+    const saved = await Promise.all(asked.map((s) => this.store.transcriptSaved(s)));
+    const left = asked.filter((_, i) => !saved[i]);
+    for (const s of left) this.textUnsaved(id, s);
+    const not = [...new Set([...left, ...(this.ignored.get(id) ?? [])])];
+    if (this.links.get(id)?.ws === ws) ws.send(JSON.stringify({ type: 'marked', n, ...(not.length ? { not } : {}) } satisfies ToDaemon));
   }
 
   private onMessage(id: string, msg: FromDaemon) {
@@ -4561,11 +4676,16 @@ export class MachineManager {
         if (reported !== undefined && reported !== s.info.account && this.handedAccounts.get(s.info.id)?.has(reported)) s.info.account = reported;
         // w11194: a turn that began by itself (a background job's notice) after its DONE: that DONE says nothing of it.
         if (s.info.saidDone && run.turnOpenSince && run.turnOpenSince > s.info.saidDone.at) delete s.info.saidDone;
+        const openTurn = s.info.turnOpenSince;
+        // By the results before this message: it may bring that turn's own result, and then the turn was not cut off.
+        const cutAt = openTurn && cutOffAt(s.info, openTurn);
         Object.assign(s.info, run);
         // It ended before its host came up (w691): the same dead host as a start that threw.
         if (run.status === 'stopped' && hostStartFailed(run.statusDetail)) s.info.hostFailure ??= { at: new Date().toISOString(), error: run.statusDetail! };
         // JSON drops a field the daemon cleared: take the absence as cleared, or a finished turn stays marked mid-turn.
         for (const k of CLEARABLE) if (!(k in run)) delete s.info[k];
+        // It ended with its turn open, and its daemon took the mark away in the same message (w11647).
+        if (cutAt && !s.info.turnOpenSince && s.info.kind === 'worker' && !s.info.stoppedOnPurpose && (run.status === 'stopped' || run.status === 'error')) s.info.cutOffSince = cutAt;
         // w9304: a conversation its process found lost is never asked for again (JSON dropped the sdkSessionId it cleared).
         if (run.conversationLost && s.info.sdkSessionId === run.conversationLost.id) delete s.info.sdkSessionId;
         s.liveFlag = msg.live;
@@ -4579,12 +4699,19 @@ export class MachineManager {
       case 'event':
         if (this.handle(msg.sessionId)?.info.machineId === id) {
           this.hostStarted(this.handle(msg.sessionId)!);
-          this.store.appendFull(msg.sessionId, msg.event);
+          this.store.appendRemote(msg.sessionId, msg.event);
+          this.textUnsaved(id, msg.sessionId);
           if (msg.event.kind === 'user' && msg.event.uuid) this.messageShown(this.handle(msg.sessionId)!, msg.event.uuid);
-        }
+        } else this.textIgnored(id, msg.sessionId);
         return;
       case 'amend':
-        if (this.handle(msg.sessionId)?.info.machineId === id) this.store.amend(msg.sessionId, msg.seq, msg.patch);
+        if (this.handle(msg.sessionId)?.info.machineId === id) {
+          this.store.amendRemote(msg.sessionId, msg.seq, msg.patch);
+          this.textUnsaved(id, msg.sessionId);
+        } else this.textIgnored(id, msg.sessionId);
+        return;
+      case 'mark':
+        void this.answerMark(id, msg.n);
         return;
       case 'delta':
         if (this.handle(msg.sessionId)?.info.machineId === id) {
@@ -5029,6 +5156,15 @@ export class MachineManager {
           for (const s of msg.samples.slice(-144)) if (s && typeof s === 'object') this.usageSample?.(id, s);
         }
         return;
+      case 'computer_files_result': {
+        const call = this.computerFilesCalls.get(msg.id);
+        if (!call || call.machineId !== id) return;
+        clearTimeout(call.timer);
+        this.computerFilesCalls.delete(msg.id);
+        if (msg.ok && msg.answer) call.resolve(msg.answer);
+        else call.reject(new Error(msg.error ?? `${id}: its files could not be listed`));
+        return;
+      }
       case 'disk_usage_result': {
         const call = this.diskUsageCalls.get(msg.id);
         if (!call) return;

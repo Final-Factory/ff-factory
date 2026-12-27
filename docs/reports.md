@@ -20,8 +20,8 @@ The operators on a report are the request's `requesters` when it is filed or rev
 **Kinds** (`REPORT_KINDS`, `shared/types.ts`): analysis, profile, investigation, root-cause, design, research, other.
 
 **Media.** A still or clip the Markdown shows from review media (`publish_review`) is copied into `media/` when it is
-filed and its link is rewritten to `/api/reports/<id>/media/<name>`: review media is deleted after 14 days
-(`server/mediaRetention.ts`) and a report is kept. Any other local path is left as written and named back to the worker
+filed and its link is rewritten to `/api/reports/<id>/media/<name>`: the two then age apart. A report's text is kept;
+its pictures go when the report and its request have been closed for 30 days (docs/retention.md). Any other local path is left as written and named back to the worker
 ("Not kept"), so it publishes and revises. The text is redacted (`redactValue`) before it is stored.
 
 **Attachments** (`publish_attachment` ids) filed with a report are held as long as it is: `AttachmentStore.prune` skips

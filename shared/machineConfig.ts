@@ -476,7 +476,7 @@ export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: s
       continue;
     }
     if (CHILD_RULE_KEYS.includes(k)) {
-      kept.push(`${k}: daemon.json ${shown(o.daemon[k])} kept (the file says ${shown(want)}; a person changes it in daemon.json)`);
+      kept.push(`${k}: daemon.json ${shown(o.daemon[k])} kept (the file says ${shown(want)}; a person changes it in daemon.json, or one project's by machine_update project_rules)`);
       continue;
     }
     changed.push(`${k}: ${shown(o.daemon[k])} -> ${shown(want)}`);

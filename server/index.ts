@@ -92,6 +92,7 @@ import { keepMessageImages } from './inlineImages.ts';
 import { AttachmentError, AttachmentStore, downloadDisposition, machineAttachment, machineUploadHttp, pairPlayerIds, publicRef } from './attachments.ts';
 import { TimedRuns } from './timedRuns.ts';
 import { LabFixtures } from './labFixtures.ts';
+import { ComputerFiles, startComputerFiles } from './computerFiles.ts';
 import { BenchHoursStore } from './benchHoursStore.ts';
 import { rememberLinkedProjects } from './secretGuard.ts';
 import { REVIEW_DEFAULTS, ReviewStore, reviewHttp } from './review.ts';
@@ -151,12 +152,15 @@ import { GITHUB_REQUIRED_REPOS } from '../shared/githubRequirements.ts';
 import { collectNetwork, loadOutsideWatchState, outsideWatchConfig, saveOutsideWatchState, watchedPortalUrl, watcherOf } from './outsideWatch.ts';
 import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
-import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
 import { whileCleaning } from './whileCleaning.ts';
-import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
+import { MEDIA_FILE, placeholderSvg, removedMedia, removedText } from './mediaRetention.ts';
+import { EXCHANGE_MAX_BYTES, LargeFiles, startLargeFiles, swapWords } from './largeFiles.ts';
+import { retentionSettings } from './retention.ts';
+import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat, type CleanupGuard } from './cleanup.ts';
 import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { fileWrites } from './writeLane.ts';
 import { checkoutPinMode } from './checkoutPin.ts';
+import { HostWorkerTemps } from './hostWorkerTemps.ts';
 import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, staleOutputSettings, hostSceneArchives, type StalePlace } from './staleOutput.ts';
 import { TASK_NAME, checkElevation } from './elevation.ts';
 import { Drainer, clearPendingRestart, describeUncleanStop, isBusy, mayRecoverUnclean, parseRestartRequest, readAlive, survivesRestart, systemdSupervised, takePendingRestart, takeResumeFile, writeAlive, writePendingRestart, writeResumeFile, writeUpdateWanted, type RestartRequest } from './restart.ts';
@@ -215,7 +219,7 @@ import { movedChatNotice } from '../shared/movedChat.ts';
 import { checkMasterReplyBody, masterFollowUpTo, masterReplySeq, masterReplyTo } from '../shared/masterMessage.ts';
 import { accessView } from '../shared/portalAccess.ts';
 import { ProjectAsks } from './projectAsk.ts';
-import { ProjectRoutes, routeWordsVerified } from './projectRoute.ts';
+import { ProjectRoutes, routeWordsVerified, routeWordsWrote, signWrote } from './projectRoute.ts';
 import { MasterInbox, MasterOutbox, signPersonWordsProof, verifyPersonWordsProof } from './masterMessage.ts';
 import { REFUSED_HEADER, type ToDaemon } from './machineProtocol.ts';
 import { checkCellLogins, importCellLogins, loginImportLine, type LoginImport } from './cellLogins.ts';
@@ -601,12 +605,14 @@ setTimeout(async () => {
 }, 5000);
 const sessions = new SessionManager(cfg, store);
 sessions.keepTranscript = (id) => {
+  // w11647: transcript text is kept with no time limit, whoever's chat it was, unless a person switched deleting on.
+  const guard = dataGuardSettings(cfg);
+  if (!guard.deleteChats) return true;
   // A removed chat (an orchestrator's or the ops worker's) goes with its session; a worker's stays while its request's numbers are looked at.
   const role = spend.session(id)?.role;
   if (role === 'dispatcher' || role === 'personal' || role === 'ops') return false;
   // The guard deletes it at its first pass past the retention (w11603: only it knows a move's pause, records what went and keeps
   // the pictures still named). One the spend record does not know goes now, unless nothing may be deleted.
-  const guard = dataGuardSettings(cfg);
   return spend.protectedUntil(id, guard.retainDays) !== undefined || !!guardPause(guard, moveHolds.now(guard.movePauseDays));
 };
 const machines = new MachineManager(cfg, store, sessions);
@@ -927,18 +933,20 @@ function localLiveAccounts(): { liveClaude: Record<string, number>; liveAgy: Rec
   const liveAgy: Record<string, number> = {};
   // w11384: liveCounter skips stopped/error sessions, so iterate nonStoppedSessions (~50–150) instead of activeSessions (~10k+).
   const active = [...store.nonStoppedSessions.values()];
-  const counter = liveCounter(active);
+  const now = vault.keyNow();
+  const counter = liveCounter(active, now);
   const seen = new Set<string>();
   for (const s of active) {
-    if (!s.account || seen.has(s.account)) continue;
-    seen.add(s.account);
-    if (s.account.startsWith('token:')) {
-      const n = counter(s.account);
-      if (n > 0) liveClaude[s.account] = n;
-    } else if (s.account.startsWith('agy:') || s.account.startsWith('account agy:')) {
-      const h = agyAccounts.signInOf(s.account);
+    const key = s.account && now(s.account);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    if (key.startsWith('token:')) {
+      const n = counter(key);
+      if (n > 0) liveClaude[key] = n;
+    } else if (key.startsWith('agy:') || key.startsWith('account agy:')) {
+      const h = agyAccounts.signInOf(key);
       if (h) {
-        const n = counter(s.account);
+        const n = counter(key);
         if (n > 0) liveAgy[h.name] = (liveAgy[h.name] ?? 0) + n;
       }
     }
@@ -1461,6 +1469,22 @@ setInterval(() => {
 // w1996: a computer timing another worker's run hosts more than its own worker, so its bench queue keeps the turn limits
 machines.timedRunsOn = (id) => timedRuns.runsOn(id).length;
 machines.timedSent = (id) => attachments.timedResults(id);
+// w11680: the same rule for attachment copies and lab fixtures on the computers. Lists only, until retention.deleteOnComputers.
+if (!isDryRun) {
+  const computers = () => machines.list().filter((m) => !m.local).map((m) => ({ id: m.id, online: machines.isOnline(m.id) }));
+  const computerFiles = new ComputerFiles({
+    dataDir: cfg.dataDir,
+    attachments,
+    judge: (items, deleting) => largeFiles.judgeOther(items, deleting),
+    machines: computers,
+    ask: (id, req) => machines.computerFiles(id, req),
+    fixtures: !projectFeatureSkips('lab fixtures'),
+    settings: () => retentionSettings(cfg),
+    log: (line) => console.log(line),
+  });
+  startComputerFiles(computerFiles, { settings: () => retentionSettings(cfg), machines: computers, log: (line) => console.warn(line) });
+}
+
 machines.timedHello = (id, active, bootedAt) => timedRuns.onHello(id, active, bootedAt);
 machines.timedReport = (id, msg) => timedRuns.onReport(id, msg);
 // The nightly lab's fixtures for workers on any computer (w3939): the portal's attachment store caches them, copied from the
@@ -1565,8 +1589,40 @@ agents.reports = reports;
 }
 agents.onReport = (report) => broadcast({ type: 'report', report });
 // w4613: and the packed players open pair runs name, kept while the run waits for room (w4622).
-attachments.keepBefore = splitAtNow();
-attachments.keep = () => [...reports.attachmentIds(), ...pairPlayerIds(store.work.values(), isOpen)];
+const playersInUse = () => pairPlayerIds(store.work.values(), isOpen);
+attachments.keep = () => [...reports.attachmentIds(), ...playersInUse()];
+
+// The one retention rule for pictures, videos, attachments and recordings (w11647, docs/retention.md). It only lists until
+// `retention.delete` is on.
+const largeFiles = new LargeFiles({
+  dataDir: cfg.dataDir,
+  uploadsDir: store.uploadsDir,
+  reviewRoot: review.root,
+  reportsRoot: reports.root,
+  attachments,
+  uses: {
+    sessions: () => store.sessions.values(),
+    work: () => store.work.values(),
+    standing: () => store.standing.values(),
+    reports: () => reports.list(),
+    keptAttachments: playersInUse,
+    jsonFiles: ['timers.json', 'wakes.json', 'send-queue.json'].map((f) => path.join(cfg.dataDir, f)),
+    memoryRoots: [memoryRootOf(cfg), path.join(cfg.dataDir, 'orchestrator-inbox')],
+    transcript: (id) => path.join(store.transcriptsDir, `${id}.jsonl`),
+  },
+  settings: () => retentionSettings(cfg),
+  ...(store.peer || splitAtNow() !== undefined ? { other: cfg.cellMode ? 'the main portal' : 'the Final Factory portal' } : {}),
+  free: async () => (await volumeStat(cfg.dataDir))?.free,
+  log: (line) => console.log(line),
+});
+if (!isDryRun) {
+  const swap = async () => {
+    if (!isPortalOnlyHub(cfg)) return;
+    const cell = projects.cellOf(HUB_PROJECT);
+    if (cell && cellProxy) await swapWords(largeFiles, (body) => cellProxy.call(cell, 'POST', '/internal/large-files', body, true, LOCAL_RUN_CALL));
+  };
+  startLargeFiles(largeFiles, { swap, settings: () => retentionSettings(cfg), log: (line) => console.warn(line) });
+}
 
 /**
  * The signed-in person making this request, as work records them (a route only runs for a signed-in user). A session
@@ -1814,12 +1870,22 @@ const cleanupEnv = { ...hostCleanupEnv(), sandboxRoots: [cfg.sandboxRoot], cache
  * What clean-up never touches here: the sandbox root (this host's own daemon's), the old standing agents' folders, the
  * base clone, this app and its data, and the temp folders of agents running now.
  */
-const hostCleanupGuard = () => ({
+const hostCleanupGuard = (): CleanupGuard => ({
   keep: [...cfg.protectedPaths, cfg.sandboxRoot, cfg.standingRoot, cfg.repo.basePath, ROOT, cfg.dataDir, cfg.hostGuard.devDriveVhdx].filter(Boolean),
   // The orchestrators, and the agents this host's own daemon runs (they get their temp folder under the same %TEMP%).
-  inUse: [...sessions.sessions.values()].filter((s) => s.live && (!s.info.machineId || store.machines.get(s.info.machineId)?.local)).map((s) => sessionTempDir(os.tmpdir(), s.info.id)),
+  // And those of stopped ones that are not closed, or not for 30 minutes yet (w11652).
+  inUse: [...[...sessions.sessions.values()].filter((s) => s.live && (!s.info.machineId || store.machines.get(s.info.machineId)?.local)).map((s) => sessionTempDir(os.tmpdir(), s.info.id)), ...hostTemps.waitingDirs()],
   home: cleanupEnv.home,
 });
+/** w11652: the temp folders of workers in this host's system temp folder, by the daemon's rule for a closed worker's. */
+const hostTemps = new HostWorkerTemps({
+  roots: [os.tmpdir(), cleanupEnv.tmp],
+  file: path.join(cfg.dataDir, 'removed-worker-temps.json'),
+  notClosed: (ids, removed) => machines.notClosed(ids, removed),
+  log: (line) => console.log(line),
+});
+bus.on('event', hostTemps.heard);
+setInterval(() => void hostTemps.look().catch((e) => console.log(`worker temp folders here: ${(e as Error).message}`)), 30_000).unref();
 /**
  * Where agents work on this host, for the stale-output rules (w459): its own daemon's sandboxes (that daemon cleans
  * nothing itself, machines.cleanupFor), each with whether its editor is known to be stopped, and the base clone.
@@ -1861,25 +1927,21 @@ const hostHealth = new HostHealthMonitor({
   runHelper: async (action) => ({ action, ok: false, at: new Date().toISOString(), detail: 'the portal has no sandbox drive (w510)' }),
   cleanup: {
     pass: async (low, opts) => {
+      await hostTemps.look();
       const guard = hostCleanupGuard();
       const libraries = cfg.hostGuard.cleanup.libraryDeleteDays > 0 ? { roots: [cleanupEnv.home], deleteDays: cfg.hostGuard.cleanup.libraryDeleteDays } : undefined;
       const settings = staleOutputSettings(cfg.hostGuard.cleanup.staleOutput);
       // A sandbox's Builds/ is the stale-output rules' (attributed, or listed): the old 7-day age rule only when they are off.
       // Scene archives (w10378) are only listed here, never removed: the sandboxes are their own daemon's.
       const env = { ...cleanupEnv, ...(settings.mode === 'off' ? {} : { sandboxRoots: [] }), sceneArchives: hostSceneArchives(settings) };
-      const r = await cleanupPass({
+      return cleanupPass({
         opts,
         guard,
         mode: settings.mode,
         regular: () => planCleanup({ rules: cleanupRules(env, cfg.hostGuard.cleanup), guard, low, critical: opts.critical, libraries }),
         stale: () => planStaleOutput({ places: hostStalePlaces(), nightlyRoots: settings.nightlyRoots ?? defaultNightlyRoots(), ctx: staleContextOf(store.work.values()), settings, guard }),
+        busyNow: hostTemps.busyNow,
       });
-      // The pictures and videos of idle conversations (w2268, server/mediaRetention.ts): only inside data/uploads and the
-      // review folder, which the guard above keeps whole, so they get a pass of their own, logged with this one. A dry-run
-      // portal can share the real review folder: it removes nothing there.
-      const splitAt = splitAtNow();
-      const media = await runMediaRetention({ uploadDir: store.uploadsDir, reviewRoot: review.root, days: isDryRun ? 0 : cfg.hostGuard.cleanup.mediaDays, sessions: store.sessions.values(), work: store.work.values(), dryRun: opts.dryRun, split: splitAt === undefined ? undefined : { at: splitAt, part: (s) => store.split?.(s) ?? false } });
-      return withMedia(r, media, opts.dryRun);
     },
     consumers: () => biggestConsumers(cleanupEnv, [cfg.hostGuard.devDriveVhdx].filter(Boolean)),
     stale: async () => (await staleUnityLibraries([cleanupEnv.home], cfg.hostGuard.cleanup.libraryReportDays)).filter((l) => !neverDelete(l.path, hostCleanupGuard())),
@@ -4066,7 +4128,7 @@ route('GET', '/api/uploads/([\\w-]+)/([\\w-]+)', async (_r, [sessionId, imageId]
   if (!f) {
     // Removed by the media retention (w2268): its words where the picture was, never a broken image.
     const gone = store.removedImage(sessionId, imageId);
-    if (gone) return new FileReply('image/svg+xml', placeholderSvg(gone.days));
+    if (gone) return new FileReply('image/svg+xml', placeholderSvg(gone.name, gone));
     throw new HttpError(404, 'no such image');
   }
   await fileWrites.landed(f);
@@ -4143,8 +4205,8 @@ route('GET', '/api/image', async (_r, _p, url) => {
   } catch (e) {
     // A review file the media retention removed (w2268): a still gets its placeholder, a clip 410 with the words to show.
     const gone = review.contains(file) ? removedMedia(path.resolve(file)) : undefined;
-    if (gone && VIDEO_FILE.test(file)) throw new HttpError(410, removedText(file, gone.days));
-    if (gone) return new FileReply('image/svg+xml', placeholderSvg(gone.days));
+    if (gone && VIDEO_FILE.test(file)) throw new HttpError(410, removedText(file, gone));
+    if (gone) return new FileReply('image/svg+xml', placeholderSvg(file, gone));
     // w2576: what the page cannot show, in the journal (portal_logs grep "[image]").
     console.log(`[image] 404 ${file}${where.machine ? ` via ${where.machine}` : ''}: ${(e as Error).message}`);
     throw new HttpError(404, (e as Error).message);
@@ -4192,6 +4254,9 @@ route('GET', '/api/reports/(r[0-9]+)', async (_r, [id], url) => {
 });
 route('GET', '/api/reports/(r[0-9]+)/media/([^/]+)', async (_r, [id, name]) => {
   const file = reports.mediaFile(id, decodeURIComponent(name));
+  const lost = file ? undefined : reports.removedMedia(id, decodeURIComponent(name));
+  if (lost && (VIDEO_FILE.test(name) || !MEDIA_FILE.test(name))) throw new HttpError(410, removedText(name, lost));
+  if (lost) return new FileReply('image/svg+xml', placeholderSvg(decodeURIComponent(name), lost));
   if (!file) throw new HttpError(404, `${id} keeps no file ${name}`);
   try {
     if (VIDEO_FILE.test(file)) {
@@ -4941,7 +5006,8 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           const me = auth.userInfo(b.person);
           if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
           const verified = routeWordsVerified(readCellModeSecret(cfg.cellMode?.secretFile), cfg.cellMode?.project, b);
-          const mine = agents.orchestrators.deliverRouted(me, b, verified);
+          const wrote = routeWordsWrote(readCellModeSecret(cfg.cellMode?.secretFile), cfg.cellMode?.project, b);
+          const mine = agents.orchestrators.deliverRouted(me, b, verified, wrote);
           console.log(`w9008: routed ${b.id} from ${me.userId}'s master orchestrator at the hub, to their orchestrator ${mine.info.id}`);
           return { status: 200, body: { ok: true } };
         },
@@ -4971,10 +5037,21 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           const bad = store.peer.take(body);
           if (!bad && peerSplit) {
             peerSplit.take((body as { split?: unknown }).split);
-            attachments.keepBefore = splitAtNow();
           }
           return bad ? { status: 400, body: { error: bad } } : { status: 200, body: store.peer.message(blockerWatch.ownLedger()) };
         },
+        // w11647 (server/largeFiles.ts): what the main portal uses of the large files both halves of the split hold, and what this one does.
+        ...(peerSplit
+          ? {
+              largeFiles: {
+                maxBytes: EXCHANGE_MAX_BYTES,
+                answer: async (body: unknown) => {
+                  const bad = await largeFiles.take(body);
+                  return bad ? { status: 400, body: { error: bad } } : { status: 200, body: (await largeFiles.word()) ?? {} };
+                },
+              },
+            }
+          : {}),
         masterOutbox: (body) => masterOutbox?.answer(body) ?? { boot: 'none', seq: 0, messages: [] },
         masterReply: async (body) => {
           const b = checkMasterReplyBody(body);
@@ -5770,10 +5847,8 @@ bus.on('event', (e: ServerEvent) => {
   if (!atWorkDue.size) setTimeout(sendAtWorkMoved, AT_WORK_COALESCE_MS).unref();
   atWorkDue.add(e.session.machineId);
 });
-// A removed session's own temp folder goes with it (docs/self-recovery.md "Per-agent hygiene").
 bus.on('event', (e: ServerEvent) => {
   if (e.type === 'session_removed') void liveHub.sessionGone(e.id);
-  if (e.type === 'session_removed') void fs.promises.rm(sessionTempDir(os.tmpdir(), e.id), { recursive: true, force: true, maxRetries: 2 }).catch(() => undefined);
 });
 // The images an agent's message shows are copied into the transcript's store as it arrives (server/inlineImages.ts).
 bus.on('event', (e: ServerEvent) => {
@@ -5919,12 +5994,12 @@ if (cellProxy) agents.onPrefsChanged = () => void cellProxy.pushAll();
 /** Recent reasons a run did not get what the vault should give it (a fallback, an entry that would not open), newest last. */
 const vaultProblems: { at: string; line: string }[] = [];
 /** Live sessions whose process started on this credential key, not counting `except` (the asking session's own). */
-const liveOnKey = (key: string, except?: string) => liveOnAccount(store.nonStoppedSessions.values(), key, except);
+const liveOnKey = (key: string, except?: string) => liveOnAccount(store.nonStoppedSessions.values(), key, except, vault.keyNow());
 /** w6381, w10805: liveOn by fingerprint including cross-cell occupancy from hub broker. */
 const liveOnNow = () => {
   let count: ((key: string, except?: string) => number) | undefined;
   return (fp: string, except?: string) =>
-    (count ??= liveCounter(store.nonStoppedSessions.values()))(`token:${fp}`, except) +
+    (count ??= liveCounter(store.nonStoppedSessions.values(), vault.keyNow()))(`token:${fp}`, except) +
     (cellAccountBroker?.otherClaudeLive(fp) ?? hubOccupancy?.cellsClaudeLive(`token:${fp}`) ?? 0);
 };
 /** Whether a vault Claude token is the dispatcher's pinned one (w971, w996), and for whom its reserve is kept. */
@@ -5941,7 +6016,7 @@ if (!isDryRun) {
   const retire = setInterval(() => {
     const vaultKeys = new Set(vault.claudeTokens().map((v) => `token:${v.fingerprint}`));
     const pinned = pinnedDispatcherEntry(cfg);
-    const dispatcherOnVault = (pinned === undefined || !!vault.claudeByName(pinned)) && [...store.sessions.values()].some((s) => s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher' && !!s.account && vaultKeys.has(s.account));
+    const dispatcherOnVault = (pinned === undefined || !!vault.claudeByName(pinned)) && [...store.sessions.values()].some((s) => s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher' && !!s.account && vaultKeys.has(vault.currentKey(s.account)));
     try {
       const r = retireOldTokenFile({ configFile: configPath(), secretsDir: secretsDirOf(configPath()), dataDir: cfg.dataDir, sha: appVersion().sha, dispatcherOnVault });
       if (r.deleted) console.warn(`config: deleted the retired Claude token file ${r.deleted} (w1078): the deploy verified and the dispatcher runs on a vault token`);
@@ -6254,10 +6329,17 @@ if (cellProxy) {
         return undefined;
       }
     },
+    signWrote: (project, a) => {
+      try {
+        return signWrote(cellSecret(secretsDirOf(configPath()), project), { project, ...a });
+      } catch {
+        return undefined;
+      }
+    },
     localRoute: (a) => {
       const me = auth.userInfo(a.person);
       if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
-      agents.orchestrators.deliverRouted(me, a, !!a.personWordsVerified);
+      agents.orchestrators.deliverRouted(me, a, !!a.personWordsVerified, a.wrote);
       return { status: 200, body: { ok: true } };
     },
     localReply: (a) => {
@@ -6382,6 +6464,7 @@ if (cellProxy) {
 }
 if (masterOutbox) {
   agents.messageMaster = (a) => masterOutbox.enqueue(a);
+  agents.orchestrators.hubHeardAt = () => masterOutbox.hubHeardAt;
   agents.orchestrators.onPersonWrote = (sid) => masterOutbox.personWrote(sid);
 }
 // w7474: ownerDeviceApproval set to "enforce" (set_app_config) ends the owner sessions enforce would not have let in.
@@ -6412,7 +6495,8 @@ function tokenReport(now = Date.now(), opts?: { warningsOnly?: boolean }): { lin
   const warningsOnly = !!opts?.warningsOnly;
   // w8703: each agent with the model it runs on, and the model its next turn starts on when its person's default moves it.
   const due = warningsOnly ? undefined : new Map(agents.modelMovesDue().map((d) => [d.sessionId, d.to]));
-  const agentsOn = (key: string) => [...store.sessions.values()].filter((s) => s.account === key && s.status !== 'stopped' && s.status !== 'error').map((s) => ({ title: s.title, model: s.activeModel ?? s.model, next: due?.get(s.id) }));
+  const keyNow = vault.keyNow();
+  const agentsOn = (key: string) => [...store.sessions.values()].filter((s) => !!s.account && s.status !== 'stopped' && s.status !== 'error' && (s.account === key || keyNow(s.account) === key)).map((s) => ({ title: s.title, model: s.activeModel ?? s.model, next: due?.get(s.id) }));
   const pools = vault.pools({ usageOf: (fp) => usageOfKey(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), now: () => now, reservedFor });
   const lines: string[] = [];
   const warnings: TokenWarning[] = [];
@@ -6455,7 +6539,7 @@ function tokenReport(now = Date.now(), opts?: { warningsOnly?: boolean }): { lin
   const stray = Object.keys(poolLimits(cfg).weeklyCaps ?? {}).filter((n) => !named.has(n));
   if (stray.length) lines.push(`WARNING: vault.pool.weeklyCapPercent names ${stray.join(', ')}, which ${stray.length === 1 ? 'is' : 'are'} no Claude token in the vault: that cap does nothing`);
   const others = (key: string, role: 'dispatcher') =>
-    role === 'dispatcher' ? [...store.sessions.values()].filter((s) => s.account === key && s.status !== 'stopped' && s.status !== 'error' && !(s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher')).length : 0;
+    role === 'dispatcher' ? [...store.sessions.values()].filter((s) => !!s.account && s.status !== 'stopped' && s.status !== 'error' && (s.account === key || keyNow(s.account) === key) && !(s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher')).length : 0;
   const reserves = reserveLines(cfg, usageOfKey, others, now);
   for (const r of reserves) lines.push(r.line);
   // Only for the person whose pool holds the dispatcher's token, else the owners (w1108).
@@ -6488,7 +6572,8 @@ setTimeout(refreshTokenWarnings, 8_000).unref();
 /** The credential key the dispatcher's process runs on (or last ran on), for its reserve on a pool (w5891). */
 function dispatcherAccount(): string | undefined {
   const id = agents.orchestrators.dispatcherId;
-  return id ? store.sessions.get(id)?.account : undefined;
+  const account = id ? store.sessions.get(id)?.account : undefined;
+  return account && vault.currentKey(account);
 }
 /** The enabled tokens of `person`'s own Claude pool as the gate reads them now (case-insensitive). */
 function poolTokensOf(person: string) {
@@ -6528,18 +6613,21 @@ const tokenStop = new DispatcherStop({
 });
 agents.tokenStopped = (account) => {
   const t = dispatcherToken();
-  return t && t.key === account && stopMeters(usage.usageOf(t.key), poolLimits(cfg)).length ? t.name : undefined;
+  return t && t.key === vault.currentKey(account) && stopMeters(usage.usageOf(t.key), poolLimits(cfg)).length ? t.name : undefined;
 };
 // w1375: a retired or used-up token is one the pool skips for every new job; a live worker process on it restarts on its person's usable account at its next message.
 // w1717: who owns the vault token a live process runs on, so a pool setting change moves an idle worker at its next message.
-agents.tokenOwner = (account) => vault.list().find((e) => e.kind === 'claude' && `token:${e.fingerprint}` === account)?.owner;
+// w11675: a process keeps the key of the value it started with; every lookup here goes through the vault, which knows a rotated entry's earlier values.
+agents.tokenOwner = (account) => (account.startsWith('token:') ? vault.accountEntry(account)?.owner : undefined);
 agents.tokenServes = (account, person) => vault.claudeServes(account, person, agents.poolOf(person));
 agents.tokenGone = (account) => vault.gone(account);
+agents.tokenReplaced = (account) => vault.currentKey(account) !== account;
 agents.hasPool = (userId) => vault.hasClaudeFor(userId) || vault.hasAgyFor(userId);
 agents.tokenUnusable = (account) => {
+  const key = vault.currentKey(account);
   for (const list of gatePoolsRaw().values()) {
     for (const t of list) {
-      if (`token:${t.entry.fingerprint}` !== account || !outOfPool(t.view)) continue;
+      if (`token:${t.entry.fingerprint}` !== key || !outOfPool(t.view)) continue;
       return `vault token ${t.entry.name} …${t.entry.last4} (${t.view.why})`;
     }
   }
@@ -6553,18 +6641,19 @@ agents.tokenUnusable = (account) => {
 // their next turn (accountMove above), one the limit stopped is resumed there at once, or held when the pool has no room, and
 // each switch is logged on the request and in system_status (server/tokenSwitch.ts, docs/vault.md "When a token runs out").
 const tokenLabel = (account: string) => {
-  const e = vault.list().find((x) => x.kind === 'claude' && `token:${x.fingerprint}` === account);
+  const e = account.startsWith('token:') ? vault.accountEntry(account) : undefined;
   return e ? `${e.name} …${e.last4}` : undefined;
 };
 const tokenView = (t: { entry: { name: string; last4: string; fingerprint: string }; view: PoolView }) => ({ key: `token:${t.entry.fingerprint}`, label: `${t.entry.name} …${t.entry.last4}`, state: t.view.state, why: t.view.why, ...(t.view.capped ? { capped: true } : {}) });
 const poolViews = () => [...gatePoolsRaw()].map(([person, list]) => [person, list.map(tokenView)] as const);
 // w10805: a person's orchestrator moves within every account it may run on (personPool), not only those one person owns.
-const personTokenOut = (account: string, person: string) => {
+const personTokenOut = (on: string, person: string) => {
+  const account = vault.currentKey(on);
   const pool = agents.poolOf(person);
   const others = poolViews().filter(([who]) => who.toLowerCase() !== pool.toLowerCase());
   return orchestratorOut([[pool, personPool(person).map(tokenView)] as const, ...others], account, pool);
 };
-agents.orchestratorTokenOut = (account, pool, person) => (person ? personTokenOut(account, person) : orchestratorOut(poolViews(), account, pool));
+agents.orchestratorTokenOut = (account, pool, person) => (person ? personTokenOut(account, person) : orchestratorOut(poolViews(), vault.currentKey(account), pool));
 /**
  * w5921: a token of `pool` other than `except` the dispatcher may move to now: not used up, retired, capped or held, not marked
  * out, and below the dispatcher's stop line. The one rule for a move off a token that is out and for the stop line (review of
@@ -6583,7 +6672,8 @@ function dispatcherHasRoom(): boolean {
   return !!dispatcherRoomIn(c.pool);
 }
 /** w5921: why the dispatcher's process on `account` restarts on another token, else undefined (dispatcherMove). */
-function dispatcherMoveWhy(account: string): { why: string; out: boolean } | undefined {
+function dispatcherMoveWhy(on: string): { why: string; out: boolean } | undefined {
+  const account = vault.currentKey(on);
   const c = dispatcherAccountCfg();
   const room = !c.pinned && !!dispatcherRoomIn(c.pool, account);
   return dispatcherMove(c, poolViews(), account, { label: tokenLabel(account), owner: agents.tokenOwner?.(account), room, atStop: room && stopMeters(usage.usageOf(account), poolLimits(cfg)).length > 0 });
@@ -6613,8 +6703,10 @@ agents.modelSwitches = new ModelSwitches({ file: path.join(cfg.dataDir, 'model-s
 const tokenSwitch = new TokenSwitch({
   file: path.join(cfg.dataDir, 'token-switches.json'),
   label: tokenLabel,
-  meters: (account) => usage.usageOf(account),
-  markOut: (account, mark, label) => {
+  meters: (account) => usage.usageOf(vault.currentKey(account)),
+  replaced: (account) => agents.tokenReplaced?.(account) ?? false,
+  markOut: (on, mark, label) => {
+    const account = vault.currentKey(on);
     usage.markOut(account, mark, label);
     cellAccountEvents?.record({ kind: 'markOut', key: account, ...(label ? { label } : {}), mark });
   },
@@ -6649,7 +6741,7 @@ const tokenSwitch = new TokenSwitch({
     agents.orchestrators.toPeople(to, line, true);
   },
   dispatcherId: () => agents.orchestrators.dispatcherId,
-  outUntil: (account) => usage.outOf(account)?.until,
+  outUntil: (account) => usage.outOf(vault.currentKey(account))?.until,
   dispatcherWait: dispatcherWaitWhy,
   // w8924: a token Claude refuses itself (organization disabled, subscription or token revoked) is unusable until a person
   // clears it; its owner's orchestrator is told once (only one that exists: telling starts none).
@@ -6813,7 +6905,7 @@ if (!isDryRun) {
 const tokenSwitchLines = () =>
   tokenSwitch.statusLines(
     usage.outsNow(),
-    (key) => [...store.sessions.values()].filter((s) => s.account === key && s.status !== 'stopped' && s.status !== 'error').map((s) => `${s.kind} ${s.id}`),
+    (key) => [...store.sessions.values()].filter((s) => !!s.account && s.status !== 'stopped' && s.status !== 'error' && (s.account === key || vault.currentKey(s.account) === key)).map((s) => `${s.kind} ${s.id}`),
     // w8924: only tokens still in the vault: a removed one's mark is kept for a rotation's sake but names nothing live.
     usage.refusedNow().filter(([k]) => !!tokenLabel(k)),
   );
