@@ -1,13 +1,17 @@
 /**
- * w11479: `ff-pr merge`'s clash check, after CI is green and before `gh pr merge`: the pull request's diff against the trunk's
- * since its green gate run was created, by server/clashCheck.ts, from the checkout's own git (no GitHub API call).
- * Flagged: not merged once; the worker merges the trunk in and waits for one more gate run. The clone's git config remembers
- * the head it was flagged at (`ff-pr.clash<n>`), so the head after it merges whatever the check says. The portal holds the
- * switch (live config ciClashCheck) and the log, through the daemon (`pr/clash`). Anything that goes wrong merges, with a line.
+ * What `ff-pr merge` asks after CI is green and before `gh pr merge`, of the pull request's diff and the trunk's since its
+ * green gate run was created, from the checkout's own git (no GitHub API call): does the new code of one side use a type the
+ * other changed (w11479, server/clashCheck.ts), and did the trunk move on in the same source files (w11697,
+ * server/staleFiles.ts)?
+ * A yes: not merged once; the worker merges the trunk in and waits for one more gate run. The clone's git config remembers
+ * the head each check held (`ff-pr.clash<n>`, `ff-pr.stale<n>`), so the head after it passes that check whatever it says. The
+ * portal holds the switches (live config ciClashCheck, ciStaleFilesCheck) and the log, through the daemon (`pr/clash`).
+ * Anything that goes wrong merges, with a line.
  */
 import { spawnSync } from 'node:child_process';
 import { clashTypes, clashesOf, filesToRead, parseRustDiff, sideOf, type Clash, type SideDiff } from '../server/clashCheck.ts';
 import { repoCi } from '../server/repoCi.ts';
+import { STALE_MIN_MERGES, staleFilesOf, type StaleFiles } from '../server/staleFiles.ts';
 import { rpcCall } from './daemonRpc.ts';
 import { isMainModule } from './isMain.ts';
 import type { PrDeps, WorkflowRun } from './prFlow.ts';
@@ -17,8 +21,10 @@ export const CLASH_OP = 'pr/clash';
 export interface ClashAnswer {
   on?: boolean;
   why?: string;
+  /** w11697: the stale files check's own answer. Absent: a portal from before it. */
+  stale?: { on?: boolean; why?: string };
 }
-/** Asks the portal (`op` ask) or tells it (flag, open), through this machine's daemon. Throws when it cannot. */
+/** Asks the portal (`op` ask) or tells it (flag, open, stale, stale-open), through this machine's daemon. Throws when it cannot. */
 export type ClashPortal = (body: Record<string, unknown>) => ClashAnswer;
 
 export interface ClashPr {
@@ -41,78 +47,150 @@ export function greenSince(runs: readonly WorkflowRun[]): string | undefined {
 
 const DIFF = ['diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/'];
 
-/** The clashes of `pr` with its base branch since `since`, from local git. Throws when git cannot answer. */
-export function localClashes(d: Pick<PrDeps, 'run'>, pr: ClashPr, since: string): Clash[] {
-  const git = (...args: string[]) => {
+/** Where the trunk stood at the green gate (`base`) and stands now (`tip`), and where the pull request left it. */
+export interface TrunkMove {
+  base: string;
+  tip: string;
+  forkPoint: string;
+}
+
+const gitOf =
+  (d: Pick<PrDeps, 'run'>) =>
+  (...args: string[]): string => {
     const r = d.run('git', args);
     if (r.code !== 0) throw new Error(`git ${args[0]}: ${(r.err || r.out).trim().slice(0, 200) || `exit ${r.code}`}`);
     return r.out;
   };
+
+/** What the trunk did since `since`, from local git after one fetch; undefined: it has not moved. Throws when git cannot answer. */
+export function trunkMove(d: Pick<PrDeps, 'run'>, pr: ClashPr, since: string): TrunkMove | undefined {
+  const git = gitOf(d);
   const trunk = `refs/remotes/origin/${pr.base}`;
   git('fetch', '-q', 'origin', `+refs/heads/${pr.base}:${trunk}`, `refs/pull/${pr.number}/head`);
   const tip = git('rev-parse', trunk).trim();
   const base = git('rev-list', '--first-parent', `--before=${since}`, '-1', trunk).trim();
   if (!base) throw new Error(`no commit of ${pr.base} before ${since}`);
-  if (base === tip) return [];
-  const forkPoint = git('merge-base', tip, pr.head).trim();
+  if (base === tip) return undefined;
+  return { base, tip, forkPoint: git('merge-base', tip, pr.head).trim() };
+}
+
+/** The clashes of `pr` with its base branch (w11479), from local git. */
+export function localClashes(d: Pick<PrDeps, 'run'>, pr: ClashPr, m: TrunkMove): Clash[] {
+  const git = gitOf(d);
   const side = (from: string, to: string): SideDiff => {
     const files = parseRustDiff(git(...DIFF, from, to, '--', 'crates'));
     const texts = new Map(filesToRead(files).map((f) => [`${f.side}:${f.path}`, git('show', `${f.side === 'new' ? to : from}:${f.path}`)]));
     return sideOf(files, (s, p) => texts.get(`${s}:${p}`) ?? '');
   };
-  return clashesOf(side(forkPoint, pr.head), side(base, tip), pr.base);
+  return clashesOf(side(m.forkPoint, pr.head), side(m.base, m.tip), pr.base);
+}
+
+/** Whether the base branch moved on in the pull request's own source files (w11697), from local git. */
+export function localStale(d: Pick<PrDeps, 'run'>, head: string, m: TrunkMove): StaleFiles | undefined {
+  const git = gitOf(d);
+  const merges = Number(git('rev-list', '--first-parent', '--merges', '--count', `${m.base}..${m.tip}`).trim());
+  if (merges < STALE_MIN_MERGES) return undefined;
+  const changed = (from: string, to: string) => git('diff', '--name-only', '--no-renames', '--no-ext-diff', '-z', from, to, '--', 'crates').split('\0').filter(Boolean);
+  return staleFilesOf(changed(m.forkPoint, head), changed(m.base, m.tip), merges);
+}
+
+/** One of the two checks: what it is called, how it looks, and what it says and logs when it holds. */
+interface Check<T> {
+  name: string;
+  /** The clone's git config key that remembers the head it held. */
+  key: string;
+  openOp: string;
+  find: (m: TrunkMove) => T | undefined;
+  log: (found: T) => [op: string, body: Record<string, unknown>];
+  say: (found: T) => string;
 }
 
 /** Whether `ff-pr merge` holds this pull request for one more gate run; it has then said why. */
-export function clashHolds(d: PrDeps, pr: ClashPr, runs: readonly WorkflowRun[]): boolean {
+export function heldBeforeMerge(d: PrDeps, pr: ClashPr, runs: readonly WorkflowRun[]): boolean {
   const ref = `${pr.repo}#${pr.number}`;
   if (!d.clashPortal || !repoCi(pr.repo)?.freshBeforeMerge) return false;
   const tell = (op: string, more: Record<string, unknown> = {}) => d.clashPortal!({ op, repo: pr.repo, pr: pr.number, ...more });
-  const open = (why: string) => {
-    d.write(`ff-pr: clash check: not checked (${why}); merging\n`);
+  const open = (name: string, why: string) => {
+    d.write(`ff-pr: ${name}: not checked (${why}); merging\n`);
     return false;
   };
+  let answer: ClashAnswer;
   try {
-    const a = tell('ask', { headRef: pr.headRef });
-    if (!a.on) return open(a.why ?? 'the portal says it is off');
+    answer = tell('ask', { headRef: pr.headRef });
   } catch (e) {
-    return open((e as Error).message);
+    return open('clash and stale files checks', (e as Error).message);
   }
-  try {
-    const since = greenSince(runs);
-    if (!since) throw new Error('no creation time of its green gate run');
-    const key = `ff-pr.clash${pr.number}`;
-    const flagged = d.run('git', ['config', '--local', '--get', key]).out.trim();
-    if (flagged && flagged !== pr.head) {
-      d.write(`ff-pr: clash check: its one extra gate run is used (flagged at ${flagged.slice(0, 10)}); merging\n`);
-      return false;
+
+  // One fetch for both checks: read at the first look, and a failure is each check's own.
+  let read: { m?: TrunkMove } | undefined;
+  const move = () => {
+    if (!read) {
+      const since = greenSince(runs);
+      if (!since) throw new Error('no creation time of its green gate run');
+      read = { m: trunkMove(d, pr, since) };
     }
-    const clashes = localClashes(d, pr, since);
-    if (!clashes.length) return false;
-    const kept = d.run('git', ['config', '--local', key, pr.head]);
-    if (kept.code !== 0) throw new Error(`cannot note the flag in git config: ${(kept.err || kept.out).trim().slice(0, 200)}`);
-    if (!flagged) {
-      try {
-        tell('flag', { head: pr.head, types: clashTypes(clashes), detail: clashes.map((c) => c.text).join('; ') });
-      } catch (e) {
-        d.write(`ff-pr: clash check: the portal did not log this flag (${(e as Error).message})\n`);
-      }
-    }
-    d.write(
-      `ff-pr: not merged: ${ref} may not compile with what landed on ${pr.base} since its green gate (w11479, a text check that can be wrong):\n` +
-        clashes.map((c) => `  - ${c.type}: ${c.text}\n`).join('') +
-        `Run \`ff-pr push --merge-base\`, fix what no longer compiles, and block on CI again. It is held once: the new head merges on green.\n`,
-    );
-    return true;
-  } catch (e) {
-    const why = (e as Error).message;
+    return read.m;
+  };
+
+  const holds = <T>(c: Check<T>, a: ClashAnswer | undefined): boolean => {
+    if (!a?.on) return open(c.name, a?.why ?? 'the portal says it is off');
     try {
-      tell('open', { why });
-    } catch {
-      /* the line below still says it */
+      const flagged = d.run('git', ['config', '--local', '--get', c.key]).out.trim();
+      if (flagged && flagged !== pr.head) {
+        d.write(`ff-pr: ${c.name}: its one extra gate run is used (flagged at ${flagged.slice(0, 10)}); not checked again\n`);
+        return false;
+      }
+      const m = move();
+      const found = m && c.find(m);
+      if (!found) return false;
+      const kept = d.run('git', ['config', '--local', c.key, pr.head]);
+      if (kept.code !== 0) throw new Error(`cannot note the flag in git config: ${(kept.err || kept.out).trim().slice(0, 200)}`);
+      if (!flagged) {
+        const [op, body] = c.log(found);
+        try {
+          tell(op, { head: pr.head, ...body });
+        } catch (e) {
+          d.write(`ff-pr: ${c.name}: the portal did not log this hold (${(e as Error).message})\n`);
+        }
+      }
+      d.write(`${c.say(found)}Run \`ff-pr push --merge-base\`, fix what no longer compiles, and block on CI again. It is held once for this: the new head merges on green.\n`);
+      return true;
+    } catch (e) {
+      const why = (e as Error).message;
+      try {
+        tell(c.openOp, { why });
+      } catch {
+        /* the line below still says it */
+      }
+      return open(c.name, why);
     }
-    return open(why);
-  }
+  };
+
+  const clash: Check<Clash[]> = {
+    name: 'clash check',
+    key: `ff-pr.clash${pr.number}`,
+    openOp: 'open',
+    find: (m) => {
+      const clashes = localClashes(d, pr, m);
+      return clashes.length ? clashes : undefined;
+    },
+    log: (clashes) => ['flag', { types: clashTypes(clashes), detail: clashes.map((c) => c.text).join('; ') }],
+    say: (clashes) =>
+      `ff-pr: not merged: ${ref} may not compile with what landed on ${pr.base} since its green gate (w11479, a text check that can be wrong):\n` +
+      clashes.map((c) => `  - ${c.type}: ${c.text}\n`).join(''),
+  };
+  const stale: Check<StaleFiles> = {
+    name: 'stale files check',
+    key: `ff-pr.stale${pr.number}`,
+    openOp: 'stale-open',
+    find: (m) => localStale(d, pr.head, m),
+    log: (s) => ['stale', { merges: s.merges, files: s.files }],
+    say: (s) =>
+      `ff-pr: not merged: ${pr.base} took ${s.merges} merges since the green gate of ${ref} and changed ${s.files.length} of the same source files (w11697):\n` +
+      s.files.slice(0, 10).map((f) => `  - ${f}\n`).join('') +
+      (s.files.length > 10 ? `  - and ${s.files.length - 10} more\n` : ''),
+  };
+  return holds(clash, answer) || holds(stale, answer.stale ?? { on: false, why: 'the portal does not know this check yet' });
 }
 
 /** The portal through this machine's daemon, for ff-pr's synchronous CLI: this module run as a child makes the call. */

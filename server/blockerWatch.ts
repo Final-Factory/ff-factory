@@ -37,6 +37,7 @@ import { steamShortIn } from '../shared/capacity.ts';
 import { awayLabels, awayLabelsOf, awayNote, failedNote, isAwayLeg, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, offlineByMachine, type Leg, type Runner as AwayRunner } from '../machine/awayRunners.ts';
 import { mergeTimeProblem } from './mergeOwner.ts';
 import type { GithubStatusRead } from './githubStatus.ts';
+import { checkStaleAtCap, staleHeldLine, type StaleCheckResult } from './staleFiles.ts';
 import { checkClashAtCap, clashFlagLine, clashTypes, type ClashCheckResult } from './clashCheck.ts';
 import { checkPreMergeFreshness, MAX_FRESH_RECHECKS, type FreshCheckResult } from './freshBeforeMerge.ts';
 import { ciQueueScaleMode, isHeldBackText } from './ciQueue.ts';
@@ -156,6 +157,10 @@ export interface BlockerWatchDeps {
   clashCheckOn?: () => boolean;
   /** w11479: the clash check at the recheck cap (server/clashCheck.ts); default checkClashAtCap, unless freshCheck is injected. */
   clashCheck?: (ref: string, head: string, person?: string) => Promise<ClashCheckResult>;
+  /** w11697: live config ciStaleFilesCheck; false: no stale-files check at the recheck cap. Absent: on. */
+  staleFilesOn?: () => boolean;
+  /** w11697: the stale-files check at the recheck cap (server/staleFiles.ts); default checkStaleAtCap, unless freshCheck is injected. */
+  staleCheck?: (ref: string, head: string, person?: string) => Promise<StaleCheckResult>;
   /**
    * w3110: where the default merge finds pr_evidence.py. The portal passes its own checkout (machine/evidenceGate.ts
    * portalPrEvidence): this runs on the portal, which has no plugin cache or FF_SKILLS. Default: findLocalPrEvidence.
@@ -1112,7 +1117,8 @@ export class BlockerWatch {
    * `why` (w11156) says why without a further recheck and how many it used, for the one journal line of the merge
    * (logUnchecked), and is absent for a repo without the check.
    * w11479: at the recheck cap a text check of both diffs (server/clashCheck.ts) may still ask for one recheck more, once:
-   * the count then stands above the cap.
+   * the count then stands above the cap. w11697: so may the same source files changed by a trunk 3 or more merges on
+   * (server/staleFiles.ts); the two share that one recheck.
    * Throws on a merge conflict so afterRefusal keeps the report and wakes the worker to resolve it.
    */
   private async checkFreshBeforeMerge(w: WorkItem, g: { ref?: string; head?: string; mergeOnGreen?: { head: string; headRef?: string; rechecks?: number } }): Promise<{ defer: true } | { defer: false; why?: string }> {
@@ -1129,22 +1135,31 @@ export class BlockerWatch {
     if (this.d.orchestrators.isTrunkFixWork?.(w, m[1], Number(m[2]), g.mergeOnGreen.headRef)) return mergeNow('it fixes a red trunk');
     if (!maxRechecks) return mergeNow('automatic rechecks are off (ciFreshRecheckMax 0)');
     const atCap = n >= maxRechecks;
-    if (n > maxRechecks || (atCap && this.d.clashCheckOn?.() === false)) return mergeNow('the recheck cap is reached');
+    if (n > maxRechecks) return mergeNow('the recheck cap is reached');
     const person = this.d.githubPerson?.(w);
     const head = g.mergeOnGreen.head;
     const pr = Number(m[2]);
-    let res: ClashCheckResult;
+    let res: ClashCheckResult & StaleCheckResult = { action: 'merge' };
     if (!atCap) res = this.d.freshCheck ? await this.d.freshCheck(g.ref!, head, person) : await checkPreMergeFreshness(ghRunner(person, `freshness check of ${g.ref}`), c!, pr, head);
-    else if (this.d.clashCheck) res = await this.d.clashCheck(g.ref!, head, person);
-    else res = this.d.freshCheck ? { action: 'merge' } : await checkClashAtCap(ghRunner(person, `clash check of ${g.ref}`), c!, pr, head);
+    else {
+      if (this.d.clashCheckOn?.() !== false) {
+        if (this.d.clashCheck) res = await this.d.clashCheck(g.ref!, head, person);
+        else if (!this.d.freshCheck) res = await checkClashAtCap(ghRunner(person, `clash check of ${g.ref}`), c!, pr, head);
+      }
+      if (res.action === 'merge' && !res.clashes?.length && this.d.staleFilesOn?.() !== false) {
+        if (this.d.staleCheck) res = await this.d.staleCheck(g.ref!, head, person);
+        else if (!this.d.freshCheck) res = await checkStaleAtCap(ghRunner(person, `stale files check of ${g.ref}`), c!, pr, head);
+      }
+    }
     if (res.clashes?.length) console.log(clashFlagLine({ route: 'merge-on-green', pr: g.ref!, head, types: clashTypes(res.clashes), request: w.id, detail: res.clashes.map((x) => x.text).join('; ') }));
+    if (res.stale) console.log(staleHeldLine({ route: 'merge-on-green', pr: g.ref!, head, request: w.id, ...res.stale }));
     if (atCap && res.action === 'merge') return mergeNow('the recheck cap is reached');
     if (res.action === 'merge') return mergeNow(res.why ?? 'the freshness check found nothing stale');
     if (res.action === 'conflict') throw new Error(`not merged: Pull request is not mergeable (${res.why})`);
     if (!this.d.orchestrators.moveCiHead) return mergeNow(`stale (${res.why}), but its CI wait cannot be moved to the new head`);
     this.freshRechecks.set(key, n + 1);
     this.d.orchestrators.moveCiHead(g.ref!, g.mergeOnGreen.head, res.newHead, { by: 'fresh-before-merge', recheck: true });
-    console.log(`blocker watch: ${w.id}: ${g.ref} stale before merge (${res.why}); merged trunk -> ${res.newHead.slice(0, 10)} for fast recheck (${n + 1}/${maxRechecks}${atCap ? ', one more for a possible type clash' : ''})`);
+    console.log(`blocker watch: ${w.id}: ${g.ref} stale before merge (${res.why}); merged trunk -> ${res.newHead.slice(0, 10)} for fast recheck (${n + 1}/${maxRechecks}${atCap ? `, one more for ${res.stale ? 'the same source files changed' : 'a possible type clash'}` : ''})`);
     return { defer: true };
   }
 

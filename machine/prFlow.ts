@@ -12,7 +12,7 @@
 //
 // Exit codes: 0 done (pushed and landed, green, merged), 1 the worker must act (a conflict, red CI, a push that did not
 // land, no PR and no title), 2 usage, 3 CI still running (wait with blocked_on, then run it again) or, once per pull request,
-// held for one more gate run because a type it uses changed on the base (machine/clashGate.ts, w11479).
+// held for one more gate run because a type it uses, or the same source files, changed on the base (machine/clashGate.ts, w11479, w11697).
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,7 +22,7 @@ import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunne
 import { MAX_FILES, noPrCi, workflowTrigger } from './ciPaths.ts';
 import { fontAtlasNoise, mayBeDynamicFont } from '../server/editorNoise.ts';
 import { pinnedClaude } from './baseline.ts';
-import { clashHolds, daemonClashPortal, type ClashPortal } from './clashGate.ts';
+import { heldBeforeMerge, daemonClashPortal, type ClashPortal } from './clashGate.ts';
 import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateEvidencePlugin } from './evidenceGate.ts';
 import { isMainModule } from './isMain.ts';
 
@@ -45,7 +45,7 @@ export interface PrDeps {
    * Answers what went wrong, or undefined when it worked. None: such a refusal stands.
    */
   updatePlugin?: () => string | undefined;
-  /** w11479: asks and tells the portal about `merge`'s clash check (machine/clashGate.ts). None: no check. */
+  /** w11479: asks and tells the portal about `merge`'s clash and stale files checks (machine/clashGate.ts). None: no check. */
   clashPortal?: ClashPortal;
   /** The environment ff-pr runs in, named when gh cannot authenticate (w5430). None: nothing is named. */
   env?: NodeJS.ProcessEnv;
@@ -703,7 +703,7 @@ export function merge(d: PrDeps, o: Opts): number {
     return v.state === 'red' ? 1 : 3;
   }
   if (!evidencePasses(d, pr)) return 1;
-  if (v.state === 'green' && clashHolds(d, { repo: repoOf(pr.url), number: pr.number, head: pr.headRefOid, headRef: pr.headRefName, base: pr.baseRefName }, got.runs)) return 3;
+  if (v.state === 'green' && heldBeforeMerge(d, { repo: repoOf(pr.url), number: pr.number, head: pr.headRefOid, headRef: pr.headRefName, base: pr.baseRefName }, got.runs)) return 3;
   const m = d.run('gh', ['pr', 'merge', String(pr.number), '--merge', '--match-head-commit', pr.headRefOid]);
   if (m.code !== 0) {
     // w1867: a 502 from GitHub can come back on a merge it made ("Merge already in progress" on the retry, the PR page

@@ -341,6 +341,8 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // older portal ignores `looseFiles`/`onlyLoose` and never sends `savedLoose`.
 // w11479 (no bump): `pr_clash` on `rpc` (daemon to portal): ff-pr merge's clash check. An older portal answers "not available to
 // this session" and the merge goes ahead unchecked, as before; an older daemon never sends it.
+// w11697 (no bump): `pr_clash`'s `ask` also answers `stale` (the stale files check's switch), and it takes the ops `stale` and
+// `stale-open`. An older portal's answer has no `stale`, so ff-pr skips that check; an older ff-pr ignores the field.
 // w11194 (no bump): `saidDone?` on `welcome` and `resumable` (portal to daemon, optional). An older daemon ignores it; an older
 // portal omits it, and this daemon then checks every closed worker's temp folder for unsaved work, as before.
 // w11505 (no bump): `ownTemp`, optional, in the update flags (portal to daemon) and in LaunchSpec (daemon

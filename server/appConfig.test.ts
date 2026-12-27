@@ -804,6 +804,17 @@ test('app config (w11479): ciClashCheck is "off" or "on", owner-only, live; null
   assert.equal(cfg.ciClashCheck, undefined);
 });
 
+test('app config (w11697): ciStaleFilesCheck is "off" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciStaleFilesCheck'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciStaleFilesCheck'));
+  assert.throws(() => normalizeSetting('ciStaleFilesCheck', false), /"off"/);
+  setAppConfig(file, cfg, 'ciStaleFilesCheck', 'off');
+  assert.equal(cfg.ciStaleFilesCheck, 'off');
+  setAppConfig(file, cfg, 'ciStaleFilesCheck', null);
+  assert.equal(cfg.ciStaleFilesCheck, undefined);
+});
+
 test('app config (w10758): ciFreshRecheckMax is integer 0..5, owner-only, live; null puts back default (2)', (t) => {
   const { file, cfg } = setup(t);
   assert.ok(SETTABLE_KEYS.includes('ciFreshRecheckMax'));

@@ -81,7 +81,8 @@ import { opsGithub } from './opsGithub.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens, githubVaultOnly } from './githubTokens.ts';
 import { ghRpc } from './ghThrottleHub.ts';
-import { clashCheckOn, clashRpc } from './clashCheck.ts';
+import { clashCheckOn } from './clashCheck.ts';
+import { mergeCheckRpc, staleFilesOn } from './staleFiles.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
 import { CONTEXT_PORTAL_EVENTS, readPortalLogs, readTranscriptTail, realJournal, type PortalLogsInput } from './portalLogs.ts';
@@ -1785,10 +1786,13 @@ export class Agents {
         }),
       clashRpc: (info, args) => {
         const work = [...this.workOf(info.id)];
-        return clashRpc(args, {
+        const open = work.filter((w) => WORK_OPEN.includes(w.status));
+        return mergeCheckRpc(args, {
           on: () => clashCheckOn(this.cfg.ciClashCheck),
+          staleOn: () => staleFilesOn(this.cfg.ciStaleFilesCheck),
+          redFix: (repo, pr, headRef) => this.orchestrators.isOwnTrunkFix(open, repo, pr, headRef),
           paused: (repo) => this.orchestrators.ciQueuePaused(repo),
-          request: work.find((w) => WORK_OPEN.includes(w.status))?.id,
+          request: open[0]?.id,
           log: (line) => console.log(line),
         });
       },
