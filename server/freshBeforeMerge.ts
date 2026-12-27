@@ -110,25 +110,28 @@ interface GhCommitLite {
 /**
  * w10234: walk the first-parent chain of `commits` (newest first, as returned by GitHub's `/commits?sha=trunk&since=...`)
  * so a merged feature branch's older parent never pulls hours of unrelated trunk history into `changedFiles(base, tip)`.
+ * `merges` counts the merge commits among its `count` commits (w11697).
  */
-export function firstParentRange(commits: readonly GhCommitLite[]): { base?: string; tip?: string; count: number } {
+export function firstParentRange(commits: readonly GhCommitLite[]): { base?: string; tip?: string; count: number; merges: number } {
   const tip = commits[0]?.sha;
-  if (!tip) return { count: 0 };
+  if (!tip) return { count: 0, merges: 0 };
   const bySha = new Map<string, GhCommitLite>();
   for (const c of commits) if (c.sha) bySha.set(c.sha, c);
   let cur: GhCommitLite | undefined = commits[0];
   let count = 0;
+  let merges = 0;
   const seen = new Set<string>();
   while (cur?.sha && !seen.has(cur.sha)) {
     seen.add(cur.sha);
     count++;
+    if ((cur.parents?.length ?? 0) > 1) merges++;
     const p0 = cur.parents?.[0]?.sha;
-    if (!p0) return { tip, count };
+    if (!p0) return { tip, count, merges };
     const next = bySha.get(p0);
-    if (!next) return { base: p0, tip, count };
+    if (!next) return { base: p0, tip, count, merges };
     cur = next;
   }
-  return { base: cur?.parents?.[0]?.sha, tip, count };
+  return { base: cur?.parents?.[0]?.sha, tip, count, merges };
 }
 
 /** The trunk's first-parent range since `head`'s green gate run was created (count 0: it has not moved); `unread`: why it could not be read. */
@@ -136,7 +139,7 @@ export async function trunkSinceGreen(
   gh: Runner,
   c: RepoCi,
   head: string,
-): Promise<{ base?: string; tip?: string; count: number; since: string } | { unread: string; detail: string }> {
+): Promise<{ base?: string; tip?: string; count: number; merges: number; since: string } | { unread: string; detail: string }> {
   // 1. Find the green gate run for this exact head commit to know when GitHub built its merge with trunk.
   // w10758: filter by head_sha when a full 40-char SHA is known so busy PR bursts (>20 green runs) cannot push this
   // PR's green run off page 1 and cause a silent fail-open.

@@ -241,10 +241,10 @@ test('w9569: cargo-cap removes closed/orphan ffa-* folders first, finds cargo ta
 
   // Orphan/closed session folder with a file
   const orphan = path.join(tmp, 'ffa-deadbeef');
-  fs.mkdirSync(orphan, { recursive: true });
-  fs.writeFileSync(path.join(orphan, 'note.txt'), 'orphan');
-  fs.utimesSync(path.join(orphan, 'note.txt'), old, old);
-  fs.utimesSync(orphan, old, old);
+  const cache = path.join(orphan, 'node-compile-cache');
+  fs.mkdirSync(cache, { recursive: true });
+  fs.writeFileSync(path.join(cache, 'a'), 'orphan');
+  for (const p of [path.join(cache, 'a'), cache, orphan]) fs.utimesSync(p, old, old);
 
   // Live session with a cargo target (tagged with CACHEDIR.TAG)
   const liveSess = path.join(tmp, 'ffa-live1234');

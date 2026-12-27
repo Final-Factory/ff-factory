@@ -151,7 +151,7 @@ export function childPoolSettings(sent: SandboxPoolSettings | null | undefined, 
 
 const OWN_RUN = /^own-[a-z0-9][a-z0-9-]{0,34}$/;
 const SANDBOX_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
-const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /** The sandbox id a run sent without one gets: its standing agent's id, else its session's. */
 export function ownRunId(spec: Pick<LaunchSpec, 'env' | 'guard'>, session: string): string {
@@ -183,7 +183,7 @@ const CELL_FF_ENV =
 const cellMaySet = (k: string) => !LOADER_ENV.test(k) && (!/^FFU?_/i.test(k) || CELL_FF_ENV.test(k));
 
 /** What only this daemon may put in a launch: the fence itself, and the programs it starts. */
-const DAEMON_ONLY = ['fence', 'writeLock', 'writeLockTranscripts', 'writeLockSlotClaude', 'ownTemp', 'transcriptLabels', 'claudeExecutable', 'stdioMcp', 'childFenced', 'gitLaunch', 'rootFence'] as const;
+const DAEMON_ONLY = ['fence', 'writeLock', 'writeLockTranscripts', 'writeLockSlotClaude', 'transcriptLabels', 'claudeExecutable', 'stdioMcp', 'childFenced', 'gitLaunch', 'rootFence'] as const;
 
 export interface ChildSpec {
   spec: LaunchSpec;
@@ -411,6 +411,24 @@ export function refusalReply(msg: ToDaemon, why: string): Record<string, unknown
       return { type: 'move_rescue_result', id: msg.id, ok: false, error: why };
     case 'remove_gone_now':
       return { type: 'remove_gone_result', id: msg.id, ok: false, output: '', error: why };
+    case 'interrupt':
+      return msg.id ? { type: 'interrupt_result', id: msg.id, delivered: false, stopped: false, text: why } : undefined;
+    case 'cleanup_now':
+      return msg.id ? { type: 'cleanup_result', id: msg.id, ok: false, error: why } : undefined;
+    case 'ffu_slots_clear':
+      return { type: 'ffu_slots_cleared', id: msg.id, ok: false, error: why };
+    case 'disk_usage_now':
+      return { type: 'disk_usage_result', id: msg.id, ok: false, error: why };
+    case 'relocate':
+      return { type: 'relocate_result', id: msg.id, ok: false, error: why };
+    case 'self_update':
+      return { type: 'self_update_ack', id: msg.id, ok: false, error: why };
+    case 'daemon_control':
+      return { type: 'daemon_control_result', id: msg.id, ok: false, error: why };
+    case 'project_assign':
+      return { type: 'project_rollout', project: msg.project, ok: false, why };
+    case 'cell_secret':
+      return { type: 'cell_secret_saved', project: msg.project, ok: false, why };
     default:
       return undefined;
   }

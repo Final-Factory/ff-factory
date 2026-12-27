@@ -18,7 +18,6 @@ import { foreignTimedHold, ownTimedHold, readBenchRefusal, readCrashHold, readTi
 import { personHoldReason } from '../machine/personPlay.ts';
 import { closedRefusalFor } from '../machine/benchTurn.ts';
 import { writeLockSpawner } from '../machine/writeLock.ts';
-import { ownTempSpawn, ownTempSpawner, type OwnTempFence } from '../machine/ownTempWin.ts';
 import { standingGuard } from './standingGuard.ts';
 import { ghSpendHooks, rateLimitReader } from './ghSpendHook.ts';
 import { readChainHook } from './readChainHook.ts';
@@ -80,7 +79,6 @@ import { rangedNumber } from './forgiving.ts';
 import { EXPORT_GROUPS, EXPORT_ROLES, EXPORT_VIEWS } from './spendExport.ts';
 import { fenceSpawner, type WorkerFence } from './workerFence.ts';
 import type { GitLaunch } from './safeGit.ts';
-import { isAgyEnv, markFencedSpawner } from './agyQuery.ts';
 import { lowTranscriptSpawner } from './transcriptLabels.ts';
 
 /** w5222: agent_transcript's time window and turn timing (server/turnTiming.ts, Store.readTranscriptBetween), for every role that has it. */
@@ -258,8 +256,6 @@ export interface LaunchSpec {
   writeLock?: string[];
   /** Windows Low fence with daemon.json `workerTranscriptLabels`: this agent's own conversation is labelled Low around its claude (server/transcriptLabels.ts, w5703). */
   transcriptLabels?: boolean;
-  /** w11505, Windows, daemon.json `ownTemp` "on": this agent and all it starts write only their own folder of the temp root (machine/ownTempWin.ts). */
-  ownTemp?: OwnTempFence;
   /** w5702: the transcripts folder, when the lock lets claude write only its own conversation's (machine/transcriptLock.ts). */
   writeLockTranscripts?: string;
   /** w5616: slot fence "on" on Linux: this agent's slot Claude home; a launch in another home gets `claude` whole (writeLock.ts slotClaudeArgs). */
@@ -346,7 +342,7 @@ export const CATALOG = {
     what: z.string().max(100).optional().describe('The timed leg in one line: "RoundRobin belt output A/B on PR #2347" (with cancel: the reason; not needed with status).'),
     brief: z.string().max(6000).optional().describe('What the leg runs, as a new worker on another computer needs it: the branch and the commit of each side, the save, the script and its settings (probe_ab_win.sh rounds), what to report. Needed when it is handed off.'),
     platform: z.enum(['windows', 'mac', 'any']).optional().describe('The OS the leg needs (default any: both sides run on one computer, whichever OS).'),
-    machine: z.string().max(41).optional().describe('w2521: the one computer the leg must run on, for a hardware reason (its display, its GPU, its OS): "m5" for a Mac; never "lothlaptop", which takes no timed run (w8420). It runs there or waits Queued there, never on an idle or bigger computer. Say why in what or brief.'),
+    machine: z.string().max(41).optional().describe('w2521: the one computer the leg must run on, for a hardware reason (its display, its GPU, its OS): "m5" for a Mac; "lothlaptop" on its dedicated GPU only, never its integrated one (w9857). It runs there or waits Queued there, never on an idle or bigger computer. Say why in what or brief.'),
     minutes: z.number().positive().max(24 * 60).optional().describe('How many minutes the leg holds the computer in one go, its settle time included. One exclusive turn is at most 30: a longer leg is refused, so split it into legs of 30 or less (w11514).'),
     same_machine: z.string().max(300).optional().describe('Only when its numbers must come from THIS computer (a side of the A/B already ran here, the brief names it): why. It then runs here. A leg that must run on another named computer is machine, not this.'),
     via: z.enum(['leg', 'timed_run']).optional().describe('timed_run: a Windows player A/B (a save played by two builds), built here and timed by a computer that takes timed runs (w1946, w1996); leg: anything else timed, handed to a new worker on a small computer. Unset: timed_run when such a computer is up, and the answer says when to ask again with leg.'),
@@ -883,9 +879,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     env: agentEnv,
     ...(spec.claudeExecutable ? { pathToClaudeCodeExecutable: spec.claudeExecutable } : {}),
     ...(spec.fence ? { spawnClaudeCodeProcess: fenceSpawner(spec.fence) } : {}),
-    ...(spec.transcriptLabels && process.platform === 'win32' ? { spawnClaudeCodeProcess: lowTranscriptSpawner(spec.ownTemp ? { run: ownTempSpawn(spec.ownTemp) } : {}) } : {}),
-    // w11505: without labels, and for agy (which only takes a marked spawner), the own-temp launcher alone.
-    ...(spec.ownTemp && process.platform === 'win32' && (!spec.transcriptLabels || isAgyEnv(agentEnv)) ? { spawnClaudeCodeProcess: markFencedSpawner(ownTempSpawner(spec.ownTemp)) } : {}),
+    ...(spec.transcriptLabels && process.platform === 'win32' ? { spawnClaudeCodeProcess: lowTranscriptSpawner() } : {}),
     ...(spec.writeLock && process.platform === 'linux' ? { spawnClaudeCodeProcess: writeLockSpawner(spec.writeLock, { transcripts: spec.writeLockTranscripts, ...(spec.writeLockSlotClaude ? { slotClaude: spec.writeLockSlotClaude } : {}) }) } : {}),
   };
 }

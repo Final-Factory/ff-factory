@@ -298,7 +298,8 @@ builds stay warm in the one target, and the sweep below keeps both while either 
 Two FFU requests may edit the same file at once (w5197, lothsahn: "Let FFU look requests run at once; each merges main
 before pushing, and the later PR fixes conflicts"). When yours shares files with other FFU work in flight, your start
 prompt says which and with whom, and a request started after yours on your files is announced to you in a message headed
-"[ffu files shared with work in flight (w5197)]". Merge `origin/main` into your branch only when it conflicts (`ff-pr push`
+"[ffu files shared with work in flight (w5197)]" (asleep on wake_me or blocked_on, you get it with your next wake, w11698).
+Merge `origin/main` into your branch only when it conflicts (`ff-pr push`
 checks and does; w7947), and if the other pull request merged first, resolve the conflicts in yours. Never merge main in
 just to refresh CI or before merging: a pull request's run already tests the branch merged with main, and main's batch
 catches the rest (w7947, lothsahn, 2026-12-03: "merge main only on conflict, no up-to-date rule, the main batch catches
@@ -747,6 +748,15 @@ computer. It was made for m3 (18 GB RAM, usually 15 to 40 GB free, one build slo
   placed there, nobody asleep in the slot line is woken, the main daemon starts none of the agents (FFU work or not) of a project
   whose places it keeps, and the disk is judged by the usual rules. A take reads the pressure itself. Only a Mac reports memory
   pressure, and unknown never counts as normal: on Windows and Linux the setting changes nothing.
+
+- **Old build output.** Every minute the main daemon looks whether the disk is low or refused a worker's take (any project's: the
+  refused take stands in `slots.json`). If so, it removes the stale build output inside the `target` of a slot nobody holds, by the
+  low pass's own rule below and at most every 5 minutes, also while `machines.cleanup.staleOutput` is in `dry-run`
+  (`machine/steadySlotTrim.ts`). It never takes a whole target, a checkout or a temp folder. A slot with a holder, one freed from a
+  worker while others waited, one `slots.json` does not name, or one it cannot read is kept whole. A take that waits ends it at
+  its next check. A refused take counts for 20 minutes, longer only while the disk is still short. Each trim is
+  in the daemon's log ("ffu slot trim") and the clean-up log (trigger `steady-slot-trim`) with the slot, the GB and why.
+  `machines.cleanup.steadySlotTrim: "off"` (`set_app_config`, for one machine or all) stops it, and so does `staleOutput` `off`.
 
 It does not change the slot count, the 40 GB a new slot needs, or the clean-up's own lines.
 

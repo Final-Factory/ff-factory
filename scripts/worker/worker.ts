@@ -20,7 +20,7 @@
 
 import type { ChildRecord } from '../../machine/childDaemons.ts';
 import { childrenFile, readChildren } from '../../machine/childrenList.ts';
-import { HANDOVER_FILE, handoverProblem } from '../../machine/handoverCode.ts';
+import { handoverProblem } from '../../machine/handoverCode.ts';
 import { PROJECT_RULES_FORM, applyProjectRules, parseProjectRules, projectRulesReadBack } from '../../shared/projectRules.ts';
 import { UNRECORDED, workersNoted } from '../../machine/sandboxWorkers.ts';
 import type { CleanupFacts } from '../../server/cleanupFolders.ts';
@@ -3172,7 +3172,7 @@ export interface UpdateFlags {
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616 (stage 3 of w5544): daemon.json slotFence: warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, refusing nothing; on is the enforcing fence (not built yet: the daemon runs it as warn); off (the default) stops the watch. macOS and Linux take effect, any OS writes it (docs/worker-fence.md "Per-slot fence"). */
   slotFence?: 'off' | 'warn' | 'on';
-  /** w11505: daemon.json ownTemp: each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
+  /** w11505: daemon.json ownTemp: each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the temp root takes no new file or folder from a worker, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
   ownTemp?: 'off' | 'warn' | 'on';
   /** w11556: one project's rules, merged into daemon.json childRuleModes (shared/projectRules.ts); every OS. Unset: carried. */
   projectRules?: string;
@@ -3917,7 +3917,7 @@ export async function portalSha(portalUrl: string, fetcher: typeof fetch = fetch
 export async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promise<{ from: string; commit: string }> {
   if (f.source) {
     if (!fs.existsSync(path.join(f.source, 'machine', 'daemon.ts'))) throw new Error(`--source ${f.source} is not an ff-factory checkout (no machine/daemon.ts)`);
-    const old = await handoverProblem(l.daemon, `--source ${f.source}`, () => fs.existsSync(path.join(f.source!, HANDOVER_FILE)));
+    const old = await handoverProblem(l.daemon, `--source ${f.source}`, (file) => fs.existsSync(path.join(f.source!, file)));
     if (old) throw new Error(old);
     return { from: f.source, commit: (await must('git rev-parse', 'git', ['-C', f.source, 'rev-parse', 'HEAD'])).trim() };
   }
@@ -3944,7 +3944,7 @@ export async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string)
     const onMain = await exec('git', ['-C', l.src, 'merge-base', '--is-ancestor', commit, 'refs/remotes/github/main']);
     if (onMain.code !== 0) throw new Error(`ff-factory ${commit.slice(0, 12)} is not on ff-factory's main (fetched from ${FF_FACTORY}): refusing to install it, nothing was changed`);
   }
-  const old = await handoverProblem(l.daemon, `ff-factory ${commit.slice(0, 12)}`, async () => (await must('git ls-tree', 'git', ['-C', l.src, 'ls-tree', '--name-only', commit, '--', HANDOVER_FILE])).trim() !== '');
+  const old = await handoverProblem(l.daemon, `ff-factory ${commit.slice(0, 12)}`, async (file) => (await must('git ls-tree', 'git', ['-C', l.src, 'ls-tree', '--name-only', commit, '--', file])).trim() !== '');
   if (old) throw new Error(old);
   await must('checking out the daemon code', 'git', ['-C', l.src, '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--force', '--detach', commit]);
   return { from: l.src, commit };
@@ -5877,8 +5877,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              the default and the way back, stops the watch; daemon.json slotFence; send on only with a person's go;
              default: as daemon.json has it, off if it has none)
             [--own-temp off|warn|on] (w11505, every OS: each worker writes temp files only in its own folder <root>/tmp/ffa-<id>;
-             warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker
-             starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write
+             warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the temp root
+             takes no new file or folder from a worker, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write
              to another folder in the temp root is refused with the right folder named; off, the default, is the way back; applies to
              workers started after it; daemon.json ownTemp; default: as daemon.json has it, off if it has none)
             [--project-rules <project>:fence=<off|warn|on>+github=<off|warn|on>] (w11556, every OS: one connected project's own rules on

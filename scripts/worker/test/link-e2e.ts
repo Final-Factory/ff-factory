@@ -31,6 +31,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { HOLDER_FILE, lockFolder } from '../../../machine/folderLock.ts';
 import { layoutOf } from '../worker.ts';
 import { linuxCodeFolder } from '../linuxCode.ts';
 
@@ -185,6 +186,19 @@ const daemonRegistered = () =>
       : fs.existsSync(path.join(os.homedir(), 'Library', 'LaunchAgents', `${service}.plist`));
 const registration = isWin ? 'task' : isLinux ? 'systemd unit' : 'LaunchAgent';
 const daemonLog = () => (fs.existsSync(path.join(l.logs, 'daemon.log')) ? fs.readFileSync(path.join(l.logs, 'daemon.log'), 'utf8') : '');
+/**
+ * w11567: which daemon took its folder's lock last; each of this code takes it, so the one before it let go: after an update, a
+ * put-back and a restart. Not from daemon.log: on Windows the supervisor moves that aside at every start.
+ */
+const lockHolder = () => {
+  const file = path.join(lockFolder(l.daemon), HOLDER_FILE);
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+};
+/** Another daemon than `before` has it; an empty read is one being written. */
+const lockMoved = (before: string) => {
+  const now = lockHolder();
+  return now !== '' && now !== before;
+};
 const jobLog = () => fs.readFileSync(path.join(l.daemon, 'logs', 'update-job.log'), 'utf8');
 /** w7121: a process that takes the daemon's update lock (scripts/worker/updateLock.ts) as another updater would, and holds it until `go`. */
 function holdUpdateLock(what: string) {
@@ -244,6 +258,8 @@ try {
   check(up.ok && !!up.report?.ok, 'an update to B over the link', up.error ?? up.report?.note ?? '');
   check(version().startsWith(short(B)), "the daemon's code is B", version());
   check(await waitFor('the portal to see B', async () => (await linkState()).daemon?.startsWith(short(B)) === true, 60_000), 'the portal sees the daemon online on B');
+  check(await waitFor("B's daemon to take the folder lock", async () => lockMoved(''), 60_000), "B's daemon holds its folder's lock (w11567)");
+  const lockB = lockHolder();
   check(connects() > before, 'the daemon restarted for it (a new connection in its log)', `${before} -> ${connects()}`);
   // w5727: on Linux the job is the user manager's own transient unit, not launchJob's fallback (a plain detached process).
   if (isLinux) check(/started as the transient systemd unit/.test(daemonLog()), 'the job ran as a transient systemd user unit', (daemonLog().match(/job \S+ started as [^\n]*/g) ?? []).pop() ?? '(no "started as" line)');
@@ -288,6 +304,8 @@ try {
   check(fs.existsSync(path.join(failedDir, 'machine', 'VERSION')) && fs.readFileSync(path.join(failedDir, 'machine', 'VERSION'), 'utf8').trim().startsWith(short(C)), "C's code is kept aside in app.failed");
   if (process.platform === 'linux') check(fs.lstatSync(path.join(l.daemon, 'app')).isSymbolicLink() && fs.readlinkSync(path.join(l.daemon, 'app')) === path.join('code', 'app'), 'the daemon runs behind the code link after the updates and the rollback (w6434)');
   check(await waitFor('the portal to see B again', async () => (await linkState()).daemon?.startsWith(short(B)) === true, 60_000), 'the portal sees the daemon online on B again');
+  check(await waitFor('the folder lock after the put-back', async () => lockMoved(lockB), 90_000), 'the daemon put back holds the lock again (w11567)');
+  const lockBack = lockHolder();
 
   // 4. A restart over the link.
   const c0 = connects();
@@ -296,6 +314,7 @@ try {
   // canLink, not only online (w4926): an unload sent between the reconnect and the daemon's hello was refused ("does not
   // take a uninstall over its link") on a slow macOS runner, run 44784287853.
   check(await waitFor('a new connection', async () => connects() > c0 && (await linkState()).canLink), 'the supervisor started the daemon again and it is back online, offering updates over its link');
+  check(await waitFor('the folder lock after the restart', async () => lockMoved(lockBack), 90_000), 'the restarted daemon holds the lock again (w11567)');
 
   // 4b. w7121: app left without code (the 2026-11-29 overlap) and good code in app.old: the installer's update puts app.old
   // back first, so the daemon runs again whatever the update meets, then updates. app.old here is a copy of the code in app.

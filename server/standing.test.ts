@@ -231,6 +231,49 @@ test('manager: a scheduled run starts at its slot, sleeps after its turn, and bo
   assert.equal(after.spend.usd, 0.4);
 });
 
+test("w11685: a refused run never joins another person's waiting run; it runs after it, for its own person", (t) => {
+  const { st, port, advance, cleanup } = setup();
+  t.after(cleanup);
+  const a = st.create({ ...def });
+  const ann = { userId: 'ann', displayName: 'Ann' };
+  const bo = { userId: 'bo', displayName: 'Bo' };
+  st.runNow(a.id, 'message', 'work of Bo', bo);
+  st.rerun(a.id, '[token refused] again', ann);
+  assert.deepEqual(st.require(a.id).runs.at(-1)!.requestedBy, bo);
+  const s = port.get(a.sessionId);
+  assert.doesNotMatch(s.sent.join('\n'), /again/);
+  st.tick();
+  assert.doesNotMatch(s.sent.join('\n'), /again/, 'not while the other run goes on');
+  s.finishTurn('done', 0);
+  advance(1);
+  st.tick();
+  assert.deepEqual(st.require(a.id).runs.at(-1)!.requestedBy, ann);
+  assert.match(s.sent.at(-1)!, /\[token refused\] again/);
+  // Still waiting for a slot: the same person's joins, another's does not.
+  s.finishTurn('done', 0);
+  const p = st.require(a.id);
+  p.pending = { trigger: 'manual', dueAt: new Date(0).toISOString(), deadline: new Date(0).toISOString(), text: 'waiting', requestedBy: bo };
+  st.rerun(a.id, 'for Ann', ann);
+  assert.equal(p.pending.text, 'waiting');
+  st.rerun(a.id, 'for Bo', bo);
+  assert.equal(p.pending!.text, 'waiting\n\nfor Bo');
+});
+
+test('w11685: a run Claude refused runs again for the person it was for, never for nobody', (t) => {
+  const { st, port, advance, cleanup } = setup();
+  t.after(cleanup);
+  const a = st.create({ ...def });
+  const by = { userId: 'lothsahn', displayName: 'Lothsahn' };
+  st.runNow(a.id, 'manual', undefined, by);
+  const s = port.get(a.sessionId);
+  s.finishTurn('Claude refused it', 0);
+  advance(1);
+  st.rerun(a.id, '[token refused] again', by);
+  assert.deepEqual(st.require(a.id).runs.at(-1)!.requestedBy, by);
+  assert.match(s.sent.at(-1)!, /\[token refused\] again/);
+  assert.doesNotMatch(s.sent.at(-1)!, /says:/);
+});
+
 test('manager: no overlap — a slot that comes due mid-run is skipped, and Run now refuses', (t) => {
   const { st, port, advance, cleanup } = setup();
   t.after(cleanup);

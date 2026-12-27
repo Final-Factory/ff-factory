@@ -14,6 +14,7 @@ import { FFU_SLOTS_DIR, readSlotState } from '../machine/ffuSlots.ts';
 import type { PublishedRecord } from './published.ts';
 import { AGENT_SLOT, expandShortNamesAsync, leaseLive, mentions, mentionsKnown, OWN_LEFTOVER_DEFAULTS, real, realAsync, type SlotLease } from './ownLeftovers.ts';
 import { apfsPrivateBytes } from './apfsPrivate.ts';
+import { absent, unsavedFiles, type UnsavedFiles } from '../machine/closedTempUnsaved.ts';
 import { borrowedBySaid, type BorrowedSaid } from './borrowers.ts';
 import type { ProcPlace } from './procPlaces.ts';
 
@@ -1193,9 +1194,10 @@ const unlessRunning = async <R extends FolderRow>(r: R, slots: SlotContext | und
 /**
  * One path judged by the ledger, then by the git repos in it (planFolders, and `ff-leftovers check`). A temp folder of a
  * worker whose requests all closed, or of no request, is held by what the daemon's own pass finds in it (cleanup.ts
- * closedWorkWhy: uncommitted files too since w11545); every other DELETE row by any local work (localWorkWhy).
+ * closedWorkWhy: uncommitted files too since w11545), and by files in no repository or ignored by git anywhere in that worker's
+ * folder (closedTempUnsaved.ts, w11687); every other DELETE row by any local work (localWorkWhy).
  */
-export async function judgeWithGit(p: string, f: CleanupFacts, now: number, slots?: SlotContext, o: { localWork?: (dir: string, gone?: string) => Promise<string | undefined>; unpushedWork?: (dir: string, gone?: string) => Promise<string | undefined> } = {}): Promise<FolderRow> {
+export async function judgeWithGit(p: string, f: CleanupFacts, now: number, slots?: SlotContext, o: { localWork?: (dir: string, gone?: string) => Promise<string | undefined>; unpushedWork?: (dir: string, gone?: string) => Promise<string | undefined>; unsaved?: (dir: string) => Promise<UnsavedFiles> } = {}): Promise<FolderRow> {
   const judged = (await judgeFfuSlotPath(p, f, now, slots)) ?? (await judgeParrelClonePath(p, f, now, slots)) ?? (await judgeSandboxCicdPath(p, f, now, slots)) ?? (await judgeSandboxLibraryPath(p, f, slots, now)) ?? (await judgeSeedLibraryPath(p, f, slots, now)) ?? (await judgeRunnerWorkPath(p, f, now, slots)) ?? (await judgePlayerCachePath(p, f, now, slots)) ?? (await judgeOldToolPath(p, f, now, slots)) ?? (await judgeBuildCachePath(p, f, now)) ?? judgePath(p, f, now, slots);
   // A runner's checkout is CI's own scratch (w5235): actions/checkout (clean: true, its default) runs git clean -ffdx and
   // git reset --hard before every job, so its uncommitted files are a build's leftovers that the next job wipes anyway.
@@ -1204,7 +1206,23 @@ export async function judgeWithGit(p: string, f: CleanupFacts, now: number, slot
   // The cheap look first: a folder a program runs in needs no git check.
   const run = await unlessRunning(judged, slots);
   if (run.verdict !== judged.verdict) return run;
-  return unlessBorrowed(await withGitCheck(judged, f.root, closed ? (o.unpushedWork ?? ((d: string, gone?: string) => closedWorkWhy(d, 60_000, 0, gone))) : o.localWork), f);
+  const r = await unlessBorrowed(await withGitCheck(judged, f.root, closed ? (o.unpushedWork ?? ((d: string, gone?: string) => closedWorkWhy(d, 60_000, 0, gone))) : o.localWork), f);
+  return closed ? unlessUnsaved(r, f, o.unsaved ?? unsavedFiles) : r;
+}
+
+/**
+ * w11687: a DELETE row in a closed worker's temp folder is KEEP while files that are nowhere else lie anywhere in that folder: the
+ * daemon's pass (installLeftovers.ts closedSession) then keeps all of it, for closedTempPack.ts to save whole. What cannot be looked
+ * at keeps it too. The facts do not say which workers said DONE themselves: theirs read KEEP here, and the daemon erases them itself.
+ */
+async function unlessUnsaved(r: FolderRow, f: CleanupFacts, unsaved: (dir: string) => Promise<UnsavedFiles>): Promise<FolderRow> {
+  const temp = r.verdict === 'delete' ? tempRootsOf(f).find((t) => within(r.path, t)) : undefined;
+  if (!temp) return r;
+  const dir = path.join(temp, path.relative(temp, r.path).split(/[\\/]/)[0]!);
+  if (await absent(dir).catch(() => false)) return r;
+  const { why, unread } = await unsaved(dir);
+  const says = why ? `${why}, saved nowhere else` : unread;
+  return says ? { ...r, verdict: 'keep', why: `${norm(dir) === norm(r.path) ? '' : `in its worker's folder ${dir}: `}${says}; the daemon's own pass keeps the whole folder for that and archives it later if it is within the limits (w11679, w11687, w11707). The ledger alone said: ${r.why}` } : r;
 }
 
 /** w11176: a DELETE row the daemon's pass keeps for a clone that borrows from it (w11049) is KEEP, with the pass's own reason. */
@@ -1226,7 +1244,7 @@ export async function finishedRows(dir: string, f: CleanupFacts, o: { now?: numb
   // The daemon sweep's own clock (installLeftovers.ts idleCacheHours, lowCacheSettleMinutes); read here, not at load: the modules import each other.
   const FINISHED_IDLE_HOURS = INSTALL_LEFTOVER_DEFAULTS.idleCacheHours;
   const FINISHED_LOW_MIN = INSTALL_LEFTOVER_DEFAULTS.lowCacheSettleMinutes;
-  const bulk = await finishedBulkIn(dir, { published: o.published, localWork: o.localWork, ignoredEvidence: o.ignoredEvidence });
+  const bulk = await finishedBulkIn(dir, { published: o.published, localWork: o.localWork, ignoredEvidence: o.ignoredEvidence, keepFiles: true });
   const rows: FolderRow[] = bulk.keep.filter((k) => k.path !== dir).map((k) => ({ path: k.path, kind: 'session-bulk', verdict: 'keep', why: k.why }));
   if (!bulk.take.length) return rows;
   const cut = now - (f.low ? FINISHED_LOW_MIN * 60_000 : FINISHED_IDLE_HOURS * 3_600_000);
@@ -1252,7 +1270,7 @@ const SIZES_GRACE_MS = 8_000;
  * With a `clock` (w10362) no step is waited for past its limit: a folder whose check stalls is a KEEP row that says so, the
  * ones never reached are `unjudged`. `jobs` folders are judged at once; `onRow` and `onStall` hear each as it happens.
  */
-export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'all' | 'delete' | 'none'; localWork?: (dir: string) => Promise<string | undefined>; unpushedWork?: (dir: string) => Promise<string | undefined>; published?: Map<string, PublishedRecord[]>; ignoredEvidence?: (repo: string) => Promise<string[] | undefined>; slots?: SlotContext; platform?: NodeJS.Platform; privateBytes?: (paths: string[]) => Promise<(number | null)[] | undefined>; cacheCost?: boolean; clock?: PlanClock; jobs?: number; onRow?: (r: FolderRow) => void; onStall?: (what: string) => void } = {}): Promise<FolderPlan> {
+export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'all' | 'delete' | 'none'; localWork?: (dir: string) => Promise<string | undefined>; unpushedWork?: (dir: string) => Promise<string | undefined>; unsaved?: (dir: string) => Promise<UnsavedFiles>; published?: Map<string, PublishedRecord[]>; ignoredEvidence?: (repo: string) => Promise<string[] | undefined>; slots?: SlotContext; platform?: NodeJS.Platform; privateBytes?: (paths: string[]) => Promise<(number | null)[] | undefined>; cacheCost?: boolean; clock?: PlanClock; jobs?: number; onRow?: (r: FolderRow) => void; onStall?: (what: string) => void } = {}): Promise<FolderPlan> {
   const now = o.now ?? Date.now();
   const watch = new StepWatch(o.clock, o.onStall);
   const stale = async (kind: string, project: string, scan: () => Promise<StaleEntry[]>): Promise<StaleEntry[]> => {
@@ -1326,7 +1344,11 @@ export async function planFolders(f: CleanupFacts, o: { now?: number; sizes?: 'a
       beat(`the git checks of ${dir}`);
       return check(dir, gone);
     };
-    const g = { localWork: step(o.localWork ?? ((d, gone) => localWorkWhy(d, 60_000, 0, gone))), unpushedWork: step(o.unpushedWork ?? ((d, gone) => closedWorkWhy(d, 60_000, 0, gone))) };
+    const g = { localWork: step(o.localWork ?? ((d, gone) => localWorkWhy(d, 60_000, 0, gone))), unpushedWork: step(o.unpushedWork ?? ((d, gone) => closedWorkWhy(d, 60_000, 0, gone))), unsaved: async (dir: string): Promise<UnsavedFiles> => {
+      if (over()) return { unread: 'not checked' };
+      beat(`the look for unsaved files in ${dir}`);
+      return (o.unsaved ?? unsavedFiles)(dir);
+    } };
     const got: FolderRow[] = [];
     const r = await judgeWithGit(p, f, now, o.slots, g);
     // An emptied slot is no candidate (w5168): nothing to free, and its folder stays.

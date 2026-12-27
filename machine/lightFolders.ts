@@ -16,6 +16,8 @@ import { comparedBefore, comparedEver, inputsIn, rememberCompared, type InputsOf
 import { cameFromGithub, GITHUB_LATER, githubAsker, githubSlug, MAX_CALLS, MAX_COMMITS, onGithub, type AskGithub } from './onGithub.ts';
 import { DOWNLOAD_LIMITS } from '../server/gitLimits.ts';
 import { NO_GIT_REWRITES } from '../server/safeGit.ts';
+import { UNFINISHED } from '../server/cleanup.ts';
+import { savedInBuildFolder, toolFile } from '../server/savedInBuild.ts';
 import { startCheck } from '../server/startChecks.ts';
 import type { DaemonSandbox, LooseFileHash, SavedLooseFile } from '../server/machineProtocol.ts';
 
@@ -125,8 +127,9 @@ export function reposIn(dir: string, depth = SCAN_DEPTH): string[] {
 
 /** `github`: how GitHub is asked about a commit (machine/onGithub.ts). Without it only git says what a remote has. `relied`: told of each commit a remote lists that a check took as proof. `until`: when a check starts on no further commit (CHECK_MS). */
 export type GitRun = ((cwd: string, args: string[], env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>) & { github?: AskGithub; relied?: (repo: string, tip: string) => void; until?: number };
+/** For a check: it writes nothing either, so that the look after it can tell what others wrote (w11679: `status` rewrites the index). */
 const noRewrites = (git: GitRun): GitRun =>
-  Object.assign((cwd: string, args: string[], env?: Record<string, string>) => git(cwd, args, { ...NO_GIT_REWRITES, ...env }), {
+  Object.assign((cwd: string, args: string[], env?: Record<string, string>) => git(cwd, args, { ...NO_GIT_REWRITES, GIT_OPTIONAL_LOCKS: '0', ...env }), {
     ...(git.github ? { github: git.github } : {}),
     ...(git.relied ? { relied: git.relied } : {}),
     ...(git.until !== undefined ? { until: git.until } : {}),
@@ -505,6 +508,8 @@ export async function unsavedWork(dir: string, git: GitRun = realGit, over?: Uns
 
 /** Names an install or the system makes again wherever they are: a retired folder may lose them. */
 const REBUILT = new Set(['node_modules', '.cargo', '.rustup', '.venv', 'venv', '__pycache__', '.pytest_cache', '.DS_Store', 'Thumbs.db', 'desktop.ini']);
+/** Whether `name` is a folder or file that nothing is lost with: a tool makes it again. */
+export const rebuiltName = (name: string): boolean => REBUILT.has(name);
 /** Build caches where git ignores them. What a worker saved goes at their top (target/bench.csv): a data file there keeps the folder. */
 const CACHES = new Set(['target', 'Library', '.cache', '.vite', '.turbo', 'test-results', 'playwright-report']);
 /** Build output where git ignores the whole folder; a note, a secret or a data file in one still keeps it. */
@@ -529,31 +534,44 @@ interface Found {
   hidden: string[];
   /** A folder in it could not be read. */
   unread?: true;
+  /** Those folders. Apart from `loose`: a file may have any name (w11706). */
+  unreadable?: string[];
 }
 
 /**
  * Walks all of `dir`, repositories and build output too, for what no check of its `repos` would see. Asynchronous, so a cargo
  * target of 100,000 files does not hold the daemon's loop. Each list stops at `max`. Outside repositories it also names what is
- * not the tool's own in a `.cargo` or `.rustup`, and the data files at the top of a tagged cache (w10897).
+ * not the tool's own in a `.cargo` or `.rustup`, and what somebody saved in a tagged cache (w10897), a node_modules or a venv (w11706).
  */
-export async function looseFiles(dir: string, repos: string[], max = 5, leftover: (name: string) => boolean = () => false): Promise<Found> {
+export async function looseFiles(dir: string, repos: string[], max = 5, leftover: (name: string, p: string) => boolean = () => false): Promise<Found> {
   const known = new Set(repos);
   const f: Found = { loose: [], hidden: [] };
-  const add = (list: string[], p: string, note = '') => void (list.length < max && list.push(`${path.relative(dir, p) || '.'}${note}`));
+  const add = (list: string[], p: string) => void (list.length < max && list.push(path.relative(dir, p) || '.'));
+  const saved = new Set<string>();
   const walk = async (d: string, covered: boolean, inRepo = false, home = false): Promise<void> => {
     let names: fs.Dirent[];
     try {
       names = await fs.promises.readdir(d, { withFileTypes: true });
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT' || stillListed(d)) {
-        add(f.loose, d, ' (unreadable)');
+        add((f.unreadable ??= []), d);
         f.unread = true;
       }
       return;
     }
     const has = (n: string) => names.some((x) => x.name === n);
+    const tagged = has(CACHE_TAG);
     const isRepo: boolean = has('.git') || (has('HEAD') && has('objects') && has('refs'));
     if (isRepo && !known.has(d)) add(f.hidden, d);
+    if (!inRepo && !isRepo && !home && (tagged || REBUILT.has(path.basename(d)))) {
+      // What cannot be read in it, the walk below comes to and says.
+      for (const n of await savedInBuildFolder(d).catch(() => [])) {
+        const p = path.join(d, n);
+        if (saved.has(p) || leftover(path.basename(p), p)) continue;
+        saved.add(p);
+        add(f.loose, p);
+      }
+    }
     for (const n of names) {
       if (f.loose.length >= max || f.hidden.length >= max) return;
       const p = path.join(d, n.name);
@@ -564,18 +582,21 @@ export async function looseFiles(dir: string, repos: string[], max = 5, leftover
         continue;
       }
       const free = !inRepo && !isRepo;
-      if (free && n.isFile() && has(CACHE_TAG) && n.name !== CACHE_TAG && dataFile(n.name)) {
-        if (!leftover(n.name)) add(f.loose, p);
+      if (free && n.isFile() && tagged && n.name !== CACHE_TAG && dataFile(n.name) && !toolFile(n.name)) {
+        if (!saved.has(p) && !leftover(n.name, p)) add(f.loose, p);
         continue;
       }
-      const known = (home && free ? n.name === 'tmp' : covered) || isRepo || has(CACHE_TAG) || REBUILT.has(n.name) || (d === path.join(dir, INBOX_DIR) && inboxCopy(n.name));
+      const known = (home && free ? n.name === 'tmp' : covered) || isRepo || tagged || REBUILT.has(n.name) || (d === path.join(dir, INBOX_DIR) && inboxCopy(n.name));
       if (n.isDirectory()) await walk(p, known, inRepo || isRepo);
-      else if (!known && !leftover(n.name)) add(f.loose, p);
+      else if (!known && !leftover(n.name, p)) add(f.loose, p);
     }
   };
   await walk(dir, false);
   return f;
 }
+
+/** Loose files and unreadable folders as one list for a person. */
+const withUnreadable = (loose: string[], unreadable: string[] = []): string[] => [...loose, ...unreadable.map((d) => `${d} (unreadable)`)];
 
 /** The ignored files `git status --ignored -z` lists that nothing builds again. */
 async function ignoredKept(repo: string, status: string): Promise<string[]> {
@@ -586,11 +607,14 @@ async function ignoredKept(repo: string, status: string): Promise<string[]> {
     const cache = parts.findIndex((n) => CACHES.has(n));
     if (cache >= 0) {
       if (!f.endsWith('/')) {
-        if (cache === parts.length - 2 && dataFile(parts.at(-1)!)) kept.push(f);
+        if (cache === parts.length - 2 && dataFile(parts.at(-1)!) && !toolFile(parts.at(-1)!)) kept.push(f);
       } else if (cache === parts.length - 1) {
         const top = await fs.promises.readdir(path.join(repo, f), { withFileTypes: true }).catch(() => undefined);
         if (!top) kept.push(`${f} (unreadable)`);
-        else kept.push(...top.filter((n) => !n.isDirectory() && dataFile(n.name)).map((n) => `${f}${n.name}`));
+        else {
+          const saved = await savedInBuildFolder(path.join(repo, f)).catch(() => ['(unreadable)']);
+          kept.push(...[...new Set([...top.filter((n) => !n.isDirectory() && dataFile(n.name) && !toolFile(n.name)).map((n) => n.name), ...saved])].map((n) => `${f}${n}`));
+        }
       }
       continue;
     }
@@ -606,9 +630,6 @@ async function ignoredKept(repo: string, status: string): Promise<string[]> {
   }
   return kept;
 }
-
-/** What git leaves in its folder while a rebase, merge, cherry-pick, revert or bisect is half-way: status can read clean beside them. */
-const UNFINISHED = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'sequencer'];
 
 /** Commits given to one git call: Windows takes 32,767 characters of command line. */
 const SHAS_AT_ONCE = 300;
@@ -866,8 +887,9 @@ export const canFetchFrom = (name: string): boolean => !/^-|[=\s\p{Cc}~^:?*[\\]/
  */
 async function newestTrunks(repo: string, git: GitRun, tips: { now: string; name: string }[]): Promise<{ has: string[]; git: GitRun; done: () => Promise<void> }> {
   let scratch: string | undefined;
+  let dated: (() => Promise<void>) | undefined;
   const done = async (): Promise<void> => {
-    if (scratch) await removeTree(scratch).catch(() => undefined);
+    if (scratch) await removeTree(scratch).then(dated).catch(() => undefined);
   };
   const has: string[] = [];
   const names = [...new Set(tips.map((t) => t.name))].filter(canFetchFrom);
@@ -877,6 +899,9 @@ async function newestTrunks(repo: string, git: GitRun, tips: { now: string; name
     const dir = gitFolderOf(repo);
     const objects = dir && objectsOf(path.resolve(dir));
     if (!objects || isLink(objects)) return { has, git, done };
+    // w11679: this look is no write of the worker's, and one made meanwhile has a date of its own further in.
+    const was = await fs.promises.stat(objects);
+    dated = () => fs.promises.utimes(objects, was.atime, was.mtime);
     scratch = await fs.promises.mkdtemp(path.join(objects, FETCH_DIR));
     const env = { GIT_OBJECT_DIRECTORY: scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects };
     const conf = [...DOWNLOAD_LIMITS, '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'fetch.writeCommitGraph=false'];
@@ -1042,7 +1067,8 @@ export async function onlyHere(
   const { repos } = scanRepos(dir);
   const found: string[] = [];
   const max = over ? Infinity : loose ? LOOSE_FILES_MAX + 1 : 5;
-  const { loose: rawFiles, hidden, unread: blind } = await looseFiles(dir, repos, max, over ? isLog : undefined);
+  const { loose: files0, hidden, unread: blind, unreadable } = await looseFiles(dir, repos, max, over ? isLog : undefined);
+  const rawFiles = withUnreadable(files0, unreadable);
   const files = filterLoose ? await filterLoose(rawFiles, !!blind) : rawFiles;
   if (over) {
     over.files = over.files.concat(hidden, files);
@@ -1066,7 +1092,8 @@ async function unseenHere(dir: string, git: GitRun): Promise<string[]> {
   const { repos } = scanRepos(dir);
   // The walk stops at this many repositories inside others, so what comes after them was not looked at.
   const max = 1000;
-  const { loose, hidden, unread } = await looseFiles(dir, repos, max);
+  const { loose: files, hidden, unread, unreadable } = await looseFiles(dir, repos, max);
+  const loose = withUnreadable(files, unreadable);
   if (hidden.length >= max) return ['more repositories inside others than one look reads'];
   const found = [...(loose.length ? [outside(loose)] : []), ...(unread && !loose.length ? ['its files outside every repository could not be read to the end'] : [])];
   const inner = hidden.map((h) => path.join(dir, h));

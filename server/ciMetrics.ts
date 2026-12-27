@@ -404,27 +404,43 @@ export async function deriveWindowSnapshot(
   let totalTokens = 0;
   let ciTurns = 0;
   let ciTokens = 0;
+  let otherTurns = 0;
   if (opts.spend) {
+    // w11699: a request's spend is shared by all its merged pull requests; whole for each, one with 26 counted 26 times.
+    const requests = [...new Set(prRows.map((p) => p.request as string | null).filter((id): id is string => !!id))];
+    const prsOf = new Map(
+      (requests.length
+        ? await read(`SELECT request, COUNT(*) AS n FROM ci_prs WHERE request IN (${requests.map(() => '?').join(',')}) AND merged_at IS NOT NULL GROUP BY request`, ...requests)
+        : []
+      ).map((r) => [String(r.request), Number(r.n)]),
+    );
     for (const p of prRows) {
       const reqId = p.request as string | null;
       if (!reqId) continue;
       const reqSpend = opts.spend.request(reqId);
       if (!reqSpend || reqSpend.turns <= 0) continue;
       agentSamplePrs++;
-      const reqTok = allTokens(reqSpend.total);
-      totalTurns += reqSpend.turns;
+      const share = 1 / Math.max(1, prsOf.get(reqId) ?? 1);
+      const reqTurns = reqSpend.turns * share;
+      const reqTok = allTokens(reqSpend.total) * share;
+      totalTurns += reqTurns;
       totalTokens += reqTok;
       // After-push phase share from SpendStore's measured phaseDays meter (fallback 0.35 if phase meter empty)
+      // w11699: a later pull request's work after its own push is after-push work too; the rest of `other-pr` (after a merge, building
+      // the next one) is shown apart.
       let afterPushUsd = 0;
+      let otherUsd = 0;
       let allPhaseUsd = 0;
       for (const d of Object.values(reqSpend.phaseDays ?? {})) {
-        const ap = d['after-push'] ?? 0;
-        const tot = (d.research ?? 0) + (d.implement ?? 0) + ap;
-        afterPushUsd += ap;
+        const pushed = d.otherPushed ?? 0;
+        const tot = (d.research ?? 0) + (d.implement ?? 0) + (d['after-push'] ?? 0) + (d['other-pr'] ?? 0);
+        afterPushUsd += (d['after-push'] ?? 0) + pushed;
+        otherUsd += (d['other-pr'] ?? 0) - pushed;
         allPhaseUsd += tot;
       }
       const afterPushShare = allPhaseUsd > 0 ? Math.min(1, afterPushUsd / allPhaseUsd) : 0.35;
-      ciTurns += reqSpend.turns * afterPushShare;
+      ciTurns += reqTurns * afterPushShare;
+      if (allPhaseUsd > 0) otherTurns += reqTurns * Math.min(1, Math.max(0, otherUsd / allPhaseUsd));
       ciTokens += reqTok * afterPushShare;
     }
   }
@@ -496,6 +512,7 @@ export async function deriveWindowSnapshot(
     pr_queue_min_p50: speed.runnerWaitMin.p50,
     agent_ci_turns_per_pr: agentSamplePrs > 0 ? round1(ciTurns / agentSamplePrs) : null,
     agent_ci_tokens_per_pr: agentSamplePrs > 0 ? Math.round(ciTokens / agentSamplePrs) : null,
+    agent_other_turns_per_pr: agentSamplePrs > 0 ? round1(otherTurns / agentSamplePrs) : null,
   };
   // Only expose active metrics in snapshot.metrics (retired metrics stop being collected/shown)
   const metrics: Record<string, number | null> = {};

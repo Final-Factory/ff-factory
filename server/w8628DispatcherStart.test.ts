@@ -136,3 +136,29 @@ test("w8888: a start on the person's default reads it when the worker starts, no
   assert.equal(sessions.get(b!).info.modelAuto, 'opus', 'and a return to Auto moves it back');
   assert.match(toSonnet.text, /on sonnet \(Lothsahn's default model\)/);
 });
+
+test('w11692: a "small:" start that names no model takes the Small tasks list, Sonnet on Auto, and keeps its label in the log', async (t) => {
+  const { store, agents, call, sessions, dispatcher } = await setup(t);
+  const now = new Date().toISOString();
+  for (const id of ['w1', 'w2']) store.putWork({ id, title: `Work ${id}`, brief: 'Do it.', priority: 'normal', keys: [], requestedBy: LOTH, requesters: [], humanAsked: true, status: 'queued', createdAt: now, updatedAt: now, sessionIds: [], overlaps: [], asks: 0, log: [] });
+  store.workSeq = Math.max(store.workSeq, 2);
+  const auto = await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Fix the typo.', title: 'A typo', work_id: 'w1', model_reason: 'small: one doc file' });
+  assert.equal(auto.isError, false, auto.text);
+  assert.equal(sessions.get(auto.text.match(/agent (\S+)/)![1]).info.model, 'sonnet', 'not Opus');
+  assert.match(auto.text, /on sonnet \(small: one doc file; \S+ Small tasks list is Auto\)/);
+  // lothsahn's own lists: Gemini first, then Sonnet, with no Antigravity sign-in his pool can use.
+  store.putSettings({ modelLists: { lothsahn: { worker: { primary: ['opus'], fallback: [] }, small: { primary: ['gemini-4-neon'], fallback: ['sonnet'] } } } });
+  const list = await call(dispatcher(), 'start_agent', { sandbox: 'pc/beta', prompt: 'Fix the typo.', title: 'A typo', work_id: 'w2', model_reason: 'small: one doc file' });
+  assert.equal(list.isError, false, list.text);
+  const s = sessions.get(list.text.match(/agent (\S+)/)![1]).info;
+  assert.equal(s.model, 'sonnet');
+  assert.equal(s.modelList, 'small');
+  assert.match(list.text, /on sonnet \(small: one doc file; \S+ Small tasks list\)/);
+  // Its Claude account at its limit too: it waits for Sonnet, never for a Gemini sign-in the pool does not have.
+  const a = agents as unknown as { claudePool(): object; gemini(): object };
+  a.claudePool = () => ({ out: 'used up until 18:00' });
+  a.gemini = () => ({ out: "no Antigravity sign-in in the pool of vault-lothsahn-1" });
+  assert.equal(agents.workerForcedModel('lothsahn', true), 'sonnet');
+  a.gemini = () => ({ out: 'agy-loth-1: weekly quota used up' });
+  assert.equal(agents.workerForcedModel('lothsahn', true), 'gemini-4-neon', 'a sign-in that is only used up is waited for in list order');
+});

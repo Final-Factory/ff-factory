@@ -8,6 +8,8 @@ import { foldersMain } from '../machine/leftovers.ts';
 
 /** w10362: on LothDesktop `ff-leftovers folders` ran 19 minutes without a word, one slow git after another. */
 const never = () => new Promise<never>(() => {});
+/** The repos here are empty `.git` folders, which the real look (w11687) cannot read and so keeps. */
+const unsaved = async () => ({});
 
 /** Orphan temp folders (DELETE by the ledger), those in `repos` each with a git repo at `ff`. */
 function world(t: TestContext, plain: string[], repos: string[]) {
@@ -28,6 +30,7 @@ test('w10362: a git check that never answers is given up, named and kept; the ot
     sizes: 'none', // measuring real folders can itself take 200 ms on a loaded machine
     clock: { stepMs: 200, endAt: Date.now() + 60_000 },
     unpushedWork: (d) => (d.includes('b2b2b2b2') ? never() : Promise.resolve(undefined)),
+    unsaved,
     onRow: (r) => printed.push(r),
     onStall: (s) => stalls.push(s),
   });
@@ -40,6 +43,21 @@ test('w10362: a git check that never answers is given up, named and kept; the ot
   assert.deepEqual(rows.stalled, stalls);
   assert.equal(printed.length, rows.length, 'every row is handed on as it is judged');
   assert.match(renderFolders(rows, facts), /STALLED: 1 step[^]*INCOMPLETE/);
+});
+
+test('w11687: a look for unsaved files that never answers is given up the same way, and its folder kept', async (t) => {
+  const { facts } = world(t, [], ['b2b2b2b2', 'c3c3c3c3']);
+  const rows = await planFolders(facts, {
+    sizes: 'none',
+    clock: { stepMs: 200, endAt: Date.now() + 60_000 },
+    unpushedWork: async () => undefined,
+    unsaved: (d) => (d.includes('b2b2b2b2') ? never() : unsaved()),
+  });
+  const row = (sid: string) => rows.find((r) => r.path.endsWith(sid))!;
+  assert.equal(row('b2b2b2b2').verdict, 'keep');
+  assert.match(row('b2b2b2b2').why, /not judged: the look for unsaved files in .*ffa-b2b2b2b2: no answer in/);
+  assert.equal(row('c3c3c3c3').verdict, 'delete');
+  assert.equal(rows.stalled!.length, 1);
 });
 
 test('w10362: when the time runs out the step in hand is named and the folders never reached are listed, not judged', async (t) => {
@@ -66,7 +84,7 @@ test('w10362: each repo of a folder has its own limit, so a folder of many slow 
   const { root, facts } = world(t, [], ['b2b2b2b2']);
   for (const n of ['r1', 'r2', 'r3', 'r4']) fs.mkdirSync(path.join(root, 'tmp', 'ffa-b2b2b2b2', n, '.git'), { recursive: true });
   const slow = () => new Promise<undefined>((r) => setTimeout(() => r(undefined), 400));
-  const rows = await planFolders(facts, { sizes: 'none', clock: { stepMs: 1500, endAt: Date.now() + 60_000 }, unpushedWork: slow });
+  const rows = await planFolders(facts, { sizes: 'none', clock: { stepMs: 1500, endAt: Date.now() + 60_000 }, unpushedWork: slow, unsaved });
   assert.equal(rows.stalled, undefined);
   assert.equal(rows[0]!.verdict, 'delete');
 });

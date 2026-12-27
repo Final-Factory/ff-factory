@@ -1,0 +1,1 @@
+- **VM**: `fffctl migrate --remove-leftovers` now names the five largest files it removed, with their sizes, and how many more there were (w11717).

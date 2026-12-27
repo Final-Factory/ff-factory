@@ -259,3 +259,11 @@ by job start. Median seconds of the step, and median minutes of the whole job. F
 - **Main's commits (`ci_main_commits`, w10994):** when a finished full run is new, the collector reads the commits up to its head, back to the first one already kept: a page or two of 100 for each such run, about 12 a day in ffu, and once about 10 days of them (about 70 pages for ffu, 80 at most). The scoreboard itself asks GitHub nothing.
 - **Bounded storage (`TestHistory.prune`):** `ci_main_commits` 30 days, `ci_steps` 60 days, `ci_jobs` 180 days, `ci_runs` / `ci_reason_changes` / `ci_prs` / `ci_markers` / `ci_metric_history` 365 days.
 - **Daily check (`server/ciMetricsDaily.ts`):** runs once a day (default 09:00 UTC), snapshots active metrics into `ci_metric_history`, and compares the last 24 h against the previous 7 days. Silent on normal days; files at most 1 de-duplicated fix request per repo per day (capped at 2/day total) with measured evidence when a metric clearly worsens or a single break cause exceeds threshold. Never auto-changes gates, runners, or tests.
+
+### Agent turns per merged PR (w11699)
+
+`agent_ci_turns_per_pr` and `agent_ci_tokens_per_pr` take a request's worker turns times its after-push share
+([spend.md](spend.md), "The phase split"): the work on each pull request after its own push, up to its merge.
+`agent_other_turns_per_pr` is the rest after a session's first push: work after a merge, and building the next pull request.
+A request's turns are shared by all its merged pull requests; before w11699 each of them counted the whole request.
+Both changes lower the after-push figures without any saving, so read them only between dates on the same side of the marker.

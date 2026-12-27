@@ -88,7 +88,7 @@ export function feedStream(m: ContextMeter, d: D) {
   if (d.type === 'system' && d.subtype === 'compact_boundary') m.summary(d.compactMetadata?.postTokens ?? 0);
   else if (isPrompt(d) && !cliWritten(d.message.content, false)) m.addUser(d.message.content.length + 200);
   else if (d.type === 'user' && Array.isArray(d.message?.content) && !d.isMeta) {
-    for (const b of d.message.content) if (b?.type === 'tool_result' && b.tool_use_id) m.addToolResult(b.tool_use_id, textOf(b.content).length, imagesIn(b.content));
+    for (const b of d.message.content) if (b?.type === 'tool_result' && b.tool_use_id) m.addToolResult(b.tool_use_id, textOf(b.content).length, imagesIn(b.content), { text: textOf(b.content), isError: !!b.is_error });
   } else if (d.type === 'assistant' && d.message?.id && d.message.usage) {
     const u = d.message.usage;
     m.call({ id: d.message.id, model: d.message.model, in: u.input_tokens ?? 0, out: u.output_tokens ?? 0, cr: u.cache_read_input_tokens ?? 0, cw: u.cache_creation_input_tokens ?? 0, cw5: u.cache_creation?.ephemeral_5m_input_tokens ?? 0 });

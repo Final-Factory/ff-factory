@@ -234,7 +234,7 @@ export interface LinkUpdateFlags {
   slotFence?: 'off' | 'warn' | 'on';
   /** w11556: one project's rules on this computer, merged into daemon.json `childRuleModes` (shared/projectRules.ts has the form), any OS; unset: carried. A daemon that predates it ignores it. */
   projectRules?: string;
-  /** w11505: daemon.json `ownTemp`, off (the default), warn or on, every OS; unset: carried. A daemon that predates it ignores it. each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
+  /** w11505: daemon.json `ownTemp`, off (the default), warn or on, every OS; unset: carried. A daemon that predates it ignores it. each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the temp root takes no new file or folder from a worker, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
   ownTemp?: 'off' | 'warn' | 'on';
   /** w11589, Windows: daemon.json `sandboxRootLock`: whether a worker may make files and folders right in <root>/sandboxes and its agent-work, beside the other workers' folders (machine/sandboxRootLock.ts). warn (the default) changes no label and the sandbox root audit counts what on would refuse; on labels those two folders so that only the daemon makes things in them, and puts the old label back if its own check fails; off is the way back and stops the audit. Unset: carried. A daemon that predates it ignores it. */
   sandboxRootLock?: 'off' | 'warn' | 'on';
@@ -435,7 +435,7 @@ export type ToDaemon =
   /** Watch this portal's host from outside (machine/outsideWatch.ts); null: this machine does not watch. Kept on the Mac. */
   | { type: 'outside_watch'; config: OutsideWatchConfig | null }
   /** The daemon's clean-up settings (server/cleanup.ts), at connect and when they change. Kept on the machine. */
-  | { type: 'cleanup_config'; config: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; /** w7100: unset (an older portal) is "warn". */ checkoutPin?: 'warn' | 'enforce' } }
+  | { type: 'cleanup_config'; config: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; /** w11648 (machine/steadySlotTrim.ts): unset is "on". */ steadySlotTrim?: 'on' | 'off'; /** w7100: unset (an older portal) is "warn". */ checkoutPin?: 'warn' | 'enforce' } }
   /** w10899: how many ffu build slots this machine may have (shared/ffuSlotCount.ts), at connect and when it changes. Kept on the machine. */
   | { type: 'ffu_slot_count'; count: number }
   /** w10898: its memory marks for builds beside a CI job, "8/12" or "off" (shared/ciMemorySetting.ts), at connect and when they change. Kept on the machine. */
@@ -795,7 +795,7 @@ export type FromDaemon =
   | { type: 'failed'; sessionId: string; error: string; reason?: 'host_start' }
   /** An MCP tool call to be answered by the portal. */
   // w9813: or one of the GitHub throttle's calls (server/ghThrottleHub.ts GH_RPC_METHODS), or ff-pr merge's clash check
-  // (server/clashCheck.ts clashRpc, w11479), which no MCP tool has.
+  // (server/staleFiles.ts mergeCheckRpc, w11479 and w11697), which no MCP tool has.
   | { type: 'rpc'; id: string; sessionId: string; method: CatalogTool | 'gh_permit' | 'gh_done' | 'gh_runs' | 'gh_jobs' | 'pr_clash'; args: Record<string, unknown>; rescue?: string }
   | { type: 'status'; git?: Machine['git'] }
   /** An image a session produced (a tool result), stored by the portal under this id before the event naming it. */
@@ -828,7 +828,9 @@ export type FromDaemon =
    * queue's mode, holders and waiters (machine/benchState.ts), for the machine view. `projects` (w8913 S4): the other
    * projects' child daemons there and their agents mid-turn (machine/childDaemons.ts occupancy); only while it runs any.
    */
-  | { type: 'stats'; stats: HostStats; ciMemory?: string; unity?: UnitySlotsReport; benchLock?: BenchLock; benchQueue?: BenchQueueReport; benchWarnings?: BenchWarning[]; bench?: BenchState; personPlay?: PersonPlayReport; playerCache?: PlayerCacheReport; ffuSlots?: FfuSlotsReport; agents?: AgentCensus; longRuns?: LongRunHold[]; projects?: ProjectOccupancy[] }
+  | { type: 'stats'; stats: HostStats; ciMemory?: string; unity?: UnitySlotsReport; benchLock?: BenchLock; benchQueue?: BenchQueueReport; benchWarnings?: BenchWarning[]; bench?: BenchState; personPlay?: PersonPlayReport; playerCache?: PlayerCacheReport; ffuSlots?: FfuSlotsReport; agents?: AgentCensus; longRuns?: LongRunHold[]; longRunsUnknown?: string; projects?: ProjectOccupancy[] }
+  /** w11689: the live agents a night runs under, on its own (also before a turn's end), and why the list may miss one. */
+  | { type: 'long_runs'; longRuns: LongRunHold[]; longRunsUnknown?: string }
   /** The plan usage of the Mac's own Claude login (not the host token), every config usagePollMinutes and on usage_now (protocol 4+). */
   | { type: 'usage'; account: AccountIdentity; usage: PlanUsage }
   /** A clean-up pass finished; `notice` only when it could not get above the soft threshold (then the orchestrator is told). */

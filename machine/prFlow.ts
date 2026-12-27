@@ -12,7 +12,7 @@
 //
 // Exit codes: 0 done (pushed and landed, green, merged), 1 the worker must act (a conflict, red CI, a push that did not
 // land, no PR and no title), 2 usage, 3 CI still running (wait with blocked_on, then run it again) or, once per pull request,
-// held for one more gate run because a type it uses changed on the base (machine/clashGate.ts, w11479).
+// held for one more gate run because a type it uses, or the same source files, changed on the base (machine/clashGate.ts, w11479, w11697).
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,9 +22,10 @@ import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunne
 import { MAX_FILES, noPrCi, workflowTrigger } from './ciPaths.ts';
 import { fontAtlasNoise, mayBeDynamicFont } from '../server/editorNoise.ts';
 import { pinnedClaude } from './baseline.ts';
-import { clashHolds, daemonClashPortal, type ClashPortal } from './clashGate.ts';
+import { heldBeforeMerge, daemonClashPortal, type ClashPortal } from './clashGate.ts';
 import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateEvidencePlugin } from './evidenceGate.ts';
 import { isMainModule } from './isMain.ts';
+import { capLines, verdictLines } from '../shared/ciVerdict.ts';
 
 export interface Ran {
   code: number;
@@ -45,7 +46,7 @@ export interface PrDeps {
    * Answers what went wrong, or undefined when it worked. None: such a refusal stands.
    */
   updatePlugin?: () => string | undefined;
-  /** w11479: asks and tells the portal about `merge`'s clash check (machine/clashGate.ts). None: no check. */
+  /** w11479: asks and tells the portal about `merge`'s clash and stale files checks (machine/clashGate.ts). None: no check. */
   clashPortal?: ClashPortal;
   /** The environment ff-pr runs in, named when gh cannot authenticate (w5430). None: nothing is named. */
   env?: NodeJS.ProcessEnv;
@@ -676,6 +677,12 @@ function notOwnPr(d: PrDeps, o: Opts, pr: Pr): string | undefined {
   return `its head branch is ${pr.headRefName}, and this checkout is on ${mine || 'no branch'}`;
 }
 
+/** w11691: what the logs of the newest red runs say failed (shared/ciVerdict.ts), or nothing when they cannot be read. */
+function redLines(d: PrDeps, pr: Pr, v: CiVerdict): string[] {
+  const runs = v.red.flatMap((l) => /, run (\d+)\)$/.exec(l)?.[1] ?? []).slice(0, 3);
+  return capLines(runs.flatMap((id) => verdictLines(d.run('gh', ['run', 'view', id, '-R', repoOf(pr.url), '--log-failed']).out)));
+}
+
 export function merge(d: PrDeps, o: Opts): number {
   const got = prAndCi(d, o);
   if (typeof got === 'number') return got;
@@ -699,11 +706,12 @@ export function merge(d: PrDeps, o: Opts): number {
   const skip = v.state === 'none' ? prSkipsCi(d, pr) : undefined;
   if (skip?.skips) d.write(`ff-pr: ${noCiLine(pr, skip.why)}; merging on the head check\n`);
   else if (v.state !== 'green') {
-    d.write(`ff-pr: not merged: ${pr.url} ${ciLine(v)}${skip ? ` (CI is expected: ${skip.why})` : ''}\n${v.state === 'red' ? 'Read a red run with gh run view <run> --log-failed, fix, and ff-pr push.\n' : `${waitLine(pr, pr.headRefOid)}\n`}`);
+    const said = v.state === 'red' ? redLines(d, pr, v) : [];
+    d.write(`ff-pr: not merged: ${pr.url} ${ciLine(v)}${skip ? ` (CI is expected: ${skip.why})` : ''}\n${v.state === 'red' ? `${said.map((l) => `  ${l}\n`).join('')}Read a red run with gh run view <run> --log-failed, fix, and ff-pr push.\n` : `${waitLine(pr, pr.headRefOid)}\n`}`);
     return v.state === 'red' ? 1 : 3;
   }
   if (!evidencePasses(d, pr)) return 1;
-  if (v.state === 'green' && clashHolds(d, { repo: repoOf(pr.url), number: pr.number, head: pr.headRefOid, headRef: pr.headRefName, base: pr.baseRefName }, got.runs)) return 3;
+  if (v.state === 'green' && heldBeforeMerge(d, { repo: repoOf(pr.url), number: pr.number, head: pr.headRefOid, headRef: pr.headRefName, base: pr.baseRefName }, got.runs)) return 3;
   const m = d.run('gh', ['pr', 'merge', String(pr.number), '--merge', '--match-head-commit', pr.headRefOid]);
   if (m.code !== 0) {
     // w1867: a 502 from GitHub can come back on a merge it made ("Merge already in progress" on the retry, the PR page

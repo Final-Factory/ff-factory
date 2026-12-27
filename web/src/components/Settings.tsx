@@ -232,6 +232,13 @@ function PoolSettings() {
           </select>
         </label>
       )}
+      {choices.length > 1 && (
+        <p className="dim small" data-testid="pool-rule">
+          This decides which accounts your work may use; your model lists then choose among those. With “Use my own accounts
+          first”, every account of yours is used until none has room for a model in the list. Only then does work go to shared
+          accounts.
+        </p>
+      )}
     </div>
   );
 }

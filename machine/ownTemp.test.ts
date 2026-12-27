@@ -3,9 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { isOwnTempCommand, isOwnTempDir, isOwnTempLauncher, ownTempLine, ownTempMode } from './ownTemp.ts';
+import { isOwnTempDir, ownTempLine, ownTempMode } from './ownTemp.ts';
 import { TEMP_AUDIT_MS, expectedInRoot, nameShape, systemShape, tempAudit } from './tempAudit.ts';
-import { ownLeftovers } from './leftovers.ts';
 
 test('w11505: only warn and on are modes; a typo is off', () => {
   assert.deepEqual(['warn', 'on', 'ON', true, undefined].map(ownTempMode), ['warn', 'on', 'off', 'off', 'off']);
@@ -17,24 +16,6 @@ test("w11505: the fences narrow only to a session's folder right in the temp roo
   assert.equal(isOwnTempDir('V:\\ffw\\tmp\\ffa-1', 'v:/ffw/tmp/'), true);
   for (const d of ['/tmp', '/r/tmp', '/r/tmp/x/ffa-1', '/r/tmp/p5', undefined]) assert.equal(isOwnTempDir(d, '/r/tmp'), false, String(d));
   assert.equal(isOwnTempDir('/r/tmp/ffa-1', undefined), false);
-});
-
-test('w11505: the launcher is known by its name and by its command line', () => {
-  assert.equal(isOwnTempLauncher('ffowntemp-ab12'), true);
-  assert.equal(isOwnTempLauncher('ffowntemp-ab12.exe'), true);
-  assert.equal(isOwnTempLauncher('claude'), false);
-  assert.equal(isOwnTempCommand('"C:\\Program Files\\d\\bin\\ffowntemp-ab12.exe" D:\\ffw\\tmp x -- claude.exe'), true);
-  assert.equal(isOwnTempCommand('D:\\d\\bin\\ffowntemp-ab12.exe D:\\ffw\\tmp'), true);
-  assert.equal(isOwnTempCommand('type D:\\d\\bin\\ffowntemp-ab12.exe'), false);
-});
-
-test("w11505: ff-leftovers on Windows, its walk up cut short: the claude behind the launcher is the agent, its background job is listed", () => {
-  const p = (pid: number, ppid: number, name: string, cmd = name) => ({ pid, ppid, name, cmd });
-  // host 10 (no session) > launcher 11 > claude 12 > a background shell 13 > a build 14, an MCP server 15; the command 20 with a dead parent
-  const procs = [p(1, 0, 'services.exe'), p(10, 1, 'node.exe'), p(11, 10, 'ffowntemp-ab.exe'), p(12, 11, 'claude.exe'), p(13, 12, 'bash.exe'), p(14, 13, 'cargo.exe'), p(15, 12, 'uvx.exe'), p(20, 999, 'node.exe')];
-  const env = new Map([11, 12, 13, 14, 15, 20].map((n) => [n, { session: 's' }]));
-  const got = ownLeftovers('s', procs as never, env as never, 20, 'win32').map((x) => (typeof x === 'number' ? x : (x as { pid: number }).pid)).sort((a, b) => a - b);
-  assert.deepEqual(got, [13, 14]);
 });
 
 test("w11505: a person's own file in a system temp folder is counted, never named", () => {

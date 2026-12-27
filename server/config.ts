@@ -467,6 +467,12 @@ export interface Config {
    */
   ciClashCheck?: 'off' | 'on';
   /**
+   * w11697 (server/staleFiles.ts, machine/clashGate.ts): before an ffu merge, a trunk that took 3 or more merges since the
+   * green gate and changed 2 or more of the pull request's own source files costs one more gate run (unset = "on"; "off"
+   * turns it off at once on both routes). Read live.
+   */
+  ciStaleFilesCheck?: 'off' | 'on';
+  /**
    * w10659 (server/lightCap.ts, PlaceAgain.lightRetire): the limit on light agent folders per computer. Unset is on
    * everywhere, each computer's limit its agent limit (agentCap). `machines` gives a computer its own
    * mode or its own limit; "warn" journals what would be retired, "off" is the way back. Read live.
@@ -652,6 +658,11 @@ export interface Config {
       softFreeGB?: number | Record<string, number>;
       /** The stale build and run output rules on every machine (server/staleOutput.ts, w459); absent: their defaults (on). */
       staleOutput?: Partial<StaleOutputSettings>;
+      /**
+       * w11648 (machine/steadySlotTrim.ts): on a computer with steady_ffu, the old build output inside a released ffu slot's
+       * target goes when the disk is low or refused a take, also with staleOutput in dry-run. "off" stops it. Absent: on.
+       */
+      steadySlotTrim?: 'on' | 'off' | Record<string, 'on' | 'off'>;
     };
     /**
      * Backlog step 2 (docs/beast-machine.md), off by default: a portal restart or update leaves the agents daemons run
@@ -901,9 +912,11 @@ export interface Config {
    * all work). Set with placement.minPriority. `spillAtPercent` (w2054): the load past which new work spills down the list
    * (placement.ts SPILL_AT_PCT, 50 when unset). Set with placement.spillAtPercent. `exclusions` (w6754): what FF Factory
    * does with a machine exclusion that cites no live reason (server/exclusionAudit.ts): warn (log it, the default), enforce
-   * (drop it and re-queue) or off. Set with placement.exclusions.
+   * (drop it and re-queue) or off. Set with placement.exclusions. `openPrLimit` (w11690): repository to the open pull requests at
+   * which no new request starts there, or "off"; unset: Final-Factory/ffu 25, every other repository none
+   * (server/openPrLimit.ts). Set with placement.openPrLimit.
    */
-  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number; exclusions?: ExclusionMode };
+  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number; exclusions?: ExclusionMode; openPrLimit?: Record<string, number | 'off'> };
   /** Paths no sandbox agent may write to or mention in a shell command (e.g. the live co-op checkout). */
   protectedPaths: string[];
   limits: {
@@ -979,7 +992,7 @@ export interface Config {
     messagesPerPerson?: number;
     /**
      * The model of the coordinators' routine turns, those no person's own message started (w1158, server/turnModel.ts,
-     * docs/orchestrators.md "Which model answers a turn"). Default claude-sonnet-5-5; "off" keeps every turn on `model`.
+     * docs/orchestrators.md "Which model answers a turn"). Default sonnet (the latest); "off" keeps every turn on `model`.
      * Workers never use it.
      */
     routineModel?: string | null;
@@ -1151,7 +1164,7 @@ const DEFAULTS: Omit<Config, 'sandboxRoot' | 'standingRoot' | 'repo' | 'unity' |
   protectedPaths: [],
   limits: { minFreeRamGB: 10 },
   hostDiskPaths: [],
-  // claude-fable-5-2 by its id for the pickers (w5, Ben: the Lens Scout weighing on Fable 5.2); start_agent also takes
+  // claude-fable-5-2 by its id (w5, Ben: the Lens Scout weighing on Fable 5.2); the pickers offer the families only (w11694); start_agent also takes
   // any full id of a listed family (server/workerModel.ts modelAllowed).
   models: [...DEFAULT_CONFIG_MODELS],
   // The portal-wide default is Auto (w8744, lothsahn, 2026-12-06: "The global default should always be auto for both Claude
@@ -1388,12 +1401,14 @@ export function machinePersonPlay(cfg: Pick<Config, 'machines'>, id: string): { 
 }
 
 /** What machine `id`'s daemon runs its clean-up with (config machines.cleanup, else the defaults). */
-export function machineCleanupSettings(cfg: Pick<Config, 'machines'>, id: string): { everyMinutes: number; softFreeGB: number; staleOutput: StaleOutputSettings } {
+export function machineCleanupSettings(cfg: Pick<Config, 'machines'>, id: string): { everyMinutes: number; softFreeGB: number; staleOutput: StaleOutputSettings; steadySlotTrim: 'on' | 'off' } {
   const c = cfg.machines?.cleanup;
+  const trim = typeof c?.steadySlotTrim === 'object' && c.steadySlotTrim ? (c.steadySlotTrim[id] ?? c.steadySlotTrim['*']) : c?.steadySlotTrim;
   return {
     everyMinutes: perMachine(c?.everyMinutes, id) ?? MACHINE_CLEANUP_DEFAULTS.everyMinutes,
     softFreeGB: perMachine(c?.softFreeGB, id) ?? MACHINE_CLEANUP_DEFAULTS.softFreeGB,
     staleOutput: staleOutputSettings(c?.staleOutput),
+    steadySlotTrim: trim === undefined || trim === 'on' ? 'on' : 'off',
   };
 }
 

@@ -29,7 +29,10 @@ portal_logs {source: "journal", grep: "fff-ops", offset: 200}     # the next pag
 | `journal` | the server, the updater and the health check interleaved: what `fffctl logs` shows | `since` / `until`, default the last hour |
 | `portal`, `updater`, `health` | one of those units alone (`fff-portal`, `fff-update`, `fff-health`) | the same |
 | `tailscaled` | the VM's Tailscale daemon (`tailscaled.service`, w1420): its control connection (`PollNetMap`, `dial plan`), link changes, DERP, Funnel hand-offs and the packet filter's `Drop:` lines; a Tailscale login link in it is masked | the same |
-| `cell_oom` | the kernel's out-of-memory kills in the project cells' cgroups (`fff-cell@<id>.service`, w11542), rebuilt from the parsed fields (`server/cellOom.ts`), and no other kernel line: the time in UTC, process, pid, anon-rss, total-vm, the cgroup that hit its limit and the largest processes. `grep` a cell's id for that cell alone. A cell's own journal is not a source: the tool does not ask which project a session works for, and one project's log is not another's to read; the ops worker reads it with `fffctl cell logs ID` | `since` / `until`, default the last 7 days |
+| `base_refresh` | the refresh of the base clone the orchestrators read (`fff-base-refresh.service`, every 15 minutes, w11642): the commit it moved to, and which GitHub login its fetch used (`grep: "github login"`; the lines are explained in docs/vault.md 13.10) |
+| `cell_oom` | the kernel's out-of-memory kills in the project cells' cgroups (`fff-cell@<id>.service`, w11542), rebuilt from the parsed fields (`server/cellOom.ts`), and no other kernel line: the time in UTC, process, pid, anon-rss, total-vm, the cgroup that hit its limit and the largest processes. `grep` a cell's id for that cell alone. A cell's own journal is the source `cell`, which not every session may read | `since` / `until`, default the last 7 days |
+| `cell`, with `project` | one project cell's own journal (`fff-cell@<id>.service`, w11695). **Only the ops worker and a hub owner's own orchestrator** ([below](#cell-and-cell_agents-one-project-cells-log-and-accounts-w11695)) | `since` / `until`, default the last hour |
+| `cell_agents`, with `project` | one project cell's live agents and the account each runs on (w11695). The same callers only | live now: no `since` or `until` |
 | `cleanup` | one computer's clean-up passes as the portal keeps them (`data/cleanup/<machine>/cleanup-log.jsonl` and its rotated `.1`; no `machine`: this host's own `data/cleanup-log.jsonl`): one line per pass, then one per item removed, would-remove or kept for a person, with size and why, each starting with the pass's time. A pass a restart cut off names what it had deleted, with the time of each, and the pass that goes on after it says it again as `removed before the restart` (w11635); a list cut short ends with `N more, not named here` | `since` / `until` on the pass's time |
 | `update_result`, `update_verified`, `update_prepared`, `update_verifying`, `machine_rollout`, `auto_deploy`, `unit_watchdog` | the JSON files of the same names (`update.result.json` …, `machine-rollout.json`, `auto-deploy.json`, `unit-watchdog.json`), pretty-printed, in order | the file as it is; `since` and `until` do not apply |
 | `path_health` | the FFBox host's path watch (`deploy/vm/host/pathwatch.sh`, w4729) as of its last pass: `/run/fff/path-health.json` in the VM, pretty-printed, every layer's verdict and line and its **last repair** with its time. A tailscaled restart by layer 2, 8 or 9 shows here even after it fixed things, when the portal's journal said nothing | the file as it is |
@@ -43,6 +46,32 @@ more than 100 characters (the pattern runs on the portal). `limit` is 200 by def
 characters; the answer says `more: offset N for the next page`, how many lines the window held, whether it held more than
 one call reads (the journal read stops at 20,000 lines: narrow it with `since`, `until` or `grep`), and how many lines were
 left out. Lines are cut at 1,000 characters. The journal and the clean-up passes come newest first.
+
+### cell and cell_agents: one project cell's log and accounts (w11695)
+
+```
+portal_logs {source: "cell", project: "final-factory", since: "2026-12-26T18:00:00Z", grep: "refused"}
+portal_logs {source: "cell_agents", project: "final-factory", grep: "state: refused"}
+```
+
+The first line of `cell_agents` is the project's card review mode (w11569): `card review: log (default)`, or `(set in this
+project)` when it has its own `cardReview` setting.
+
+Then `cell_agents` gives one line per agent that is neither stopped nor failed: its id, role, person, account (name and last
+four characters), the account's owner, and a state: `ok`, `refused` (Claude refused the account itself), `used up` (with
+the time it has room again), `unusable` (the pool gives it no work, with why) or `unknown` (no account recorded, or one
+that project's vault does not hold). The state is what the cell itself knows, so a mark only the hub holds is not in it.
+
+**Who may read them.** One project's log is not another project's to read, so these two sources check their caller
+(`mayReadCells` in `server/cellAgents.ts`, asked by `Agents.portalLogsFor` before anything is read): at the hub, the ops
+worker, or the own orchestrator of a person who holds the portal grant. Every other session is refused, with the same
+answer whether or not the project exists: a worker, a standing agent, the dispatcher, another person's orchestrator, and
+every session inside a cell. The other sources read nothing of one project's and stay open to every worker.
+
+`project` is looked up in the hub's list of cells, and the unit name is built from the record found there. A cell on another host
+has no journal here, and says so. The accounts come from the cell by the hub's signed `POST /internal/agent-accounts`,
+which carries names and marks and never a token, a key or a fingerprint; a cell from before w11695 answers that it cannot
+yet. Both answers are redacted like every other source, before `grep` or `regex` sees them.
 
 ### usage_history: 10-minute machine usage samples (w9691)
 

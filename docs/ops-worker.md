@@ -182,8 +182,24 @@ machine takes the update and grows; the pause gates neither ([worker-install.md]
 
 Its `ssh`, `scp`, `sftp`, `fffctl` and `fff-machine-ssh` are wrappers on its PATH (`/usr/local/lib/fff/ops-bin`).
 `fffctl machine-ssh-check` still works: it is `fff-machine-ssh --check`. It also has `list_machines`,
-`list_sandboxes` and `system_status` (read only), `ops_github` ([GitHub jobs](#git-and-github-jobs-w1869)), its own `wake_me`, and its own timers (`set_timer`, `list_timers`,
+`list_sandboxes`, `system_status` and `portal_logs` (read only; [a project cell's log and accounts](#a-project-cells-log-and-accounts-w11695)), `ops_github` ([GitHub jobs](#git-and-github-jobs-w1869)), its own `wake_me`, and its own timers (`set_timer`, `list_timers`,
 `update_timer`, `cancel_timer`; [Polls and waits](#polls-and-waits-timers-w1106)). `ops_worker status` lists its timers.
+
+### A project cell's log and accounts (w11695)
+
+Two sources of the read-only tool `portal_logs` read one named project cell, with no shell and no `fffctl`:
+
+```
+portal_logs {source: "cell", project: "final-factory", since: "2026-12-26T18:00:00Z"}   # its journal, fff-cell@<id>.service
+portal_logs {source: "cell_agents", project: "final-factory"}                          # its live agents and their accounts
+```
+
+`cell_agents` lists each live agent's id, role, person, and the account it runs on (name, last four characters, owner)
+with whether that account is refused or used up, after a first line with the project's card review mode (w11569). Only this worker and a hub owner's own orchestrator may read the two;
+every other session is refused. Secrets are masked as in every `portal_logs` source, and no token is ever sent. The rest
+(the states, the caller check, an older cell) is in
+[portal-logs.md](portal-logs.md#cell-and-cell_agents-one-project-cells-log-and-accounts-w11695). `fffctl cell logs ID` still works, and
+adds the kernel's out-of-memory kills.
 
 ### Starting Steam on a Windows PC (w6727)
 
@@ -475,12 +491,23 @@ every `REFUSED` and every `not judged`.
 
 **How the job reaches the wrapper.** Before every command of the worker the portal writes `data/ops-readonly.json` (is this
 job read-only, and each machine's system); `fff-ops-ssh`, which every `ssh`, `scp` and `sftp` of the worker goes
-through, reads it. A file it cannot read, or a check that cannot start, runs nothing. In such a job the VM's own changing
-commands (`fffctl restart`, `fffctl conf set`, `fff-machine-ssh --pin`) are refused too; `fffctl migrate-h4 free-originals
---apply`, which deletes files, by `fff-ops-priv` itself, however the command is wrapped, in every job but one whose message
-from lothsahn's orchestrator names that plan (`freePlans` in the same file, empty in a read-only turn). The person's own
-follow-up lifts the read-only limit for that job. A timer or a `wake_me` set in the job keeps the limit when it fires,
-whatever job is open then ([Polls and waits](#polls-and-waits-timers-w1106), w11657).
+through, reads it. A file it cannot read, or a check that cannot start, runs nothing. When the disk takes no change, so that the
+file can be neither written nor removed, a job still runs if the file that is there allows no more than its own would (w11656):
+an ordinary job when that file says `readOnly` false and names no plan, a read-only one when it says `readOnly` true
+for the same machines and names no plan. Any other job then runs nothing. In a read-only job the VM's own changing commands
+(`fffctl restart`, `fffctl conf set`, `fff-machine-ssh --pin`) are refused too. The changing forms of `fffctl migrate-h4`
+(`apply`, `rollback`, `restore-reports`, `copy-files`, `undo-copy-files`, `restore-chats`, `undo-restore-chats`) are refused by
+`fff-ops-priv` itself, as root, however the command is wrapped (w11656), and so when the file cannot be read as one record that
+says `readOnly` false. The person's own follow-up lifts the read-only limit for that job.
+A timer or a `wake_me` set in the job keeps the limit when it fires, whatever job is open then
+([Polls and waits](#polls-and-waits-timers-w1106), w11657).
+
+`fffctl migrate-h4 free-originals --apply` deletes files, so `fff-ops-priv` refuses it in every job but one whose message from
+lothsahn's orchestrator, in a turn of lothsahn's own, names that plan (`freePlans` in the same file, empty in a
+read-only turn). The whole command, `free-originals --apply --plan <id>`, stands on one line of the message. The message is
+judged whole: one that says anywhere not, no, never, don't (or dont), stop, wait, hold, until, later or the like gives no
+plan, so the go is sent in a message of its own. A later message to the same job that says such a word takes every plan back,
+whoever's turn it is, and whatever it was about: the go is then sent again (w11656). An option such as `--no-wait` is no such word.
 
 **The switch.** `opsReadOnlyGuard` in the portal's `config.json`: `on` (the default) or `off`, for an owner, applied without
 a restart. `off` leaves the header's words, as before.
@@ -535,7 +562,8 @@ process of the portal: it would get the portal's account and everything that acc
 | ssh to the enrolled machines with the portal's key | `sudoers.d/fff-ops` lets it run `fff-ops-ssh` as `fff`, and nothing else as `fff`. That wrapper takes a machine (`m5`, `user@host`) and never an ssh option: `-o ProxyCommand` or `-F` would run a command as `fff`. Its options are fixed: `StrictHostKeyChecking=yes` (only host keys pinned in `known_hosts` or `known_hosts2`), no agent, X11 or port forwarding, no `LocalCommand`, no proxy, no shared connection, `BatchMode`. The tailnet policy lets the portal's tag reach only the machines (beast, lothdesktop, m3, m5, biscuit) on port 22 (RUNBOOK section 1) |
 | run the worker installer on a machine (an update, a sandbox count, a reinstall: [Updating and re-running a machine's installer](#updating-and-re-running-a-machines-installer-w855)) | ssh, above. The installer runs on the machine, with the machine's disk and network. A setting change opens a job only from a turn its person started, or with `ops_worker machine_update` for one of that person's own open requests (the server writes the command) |
 | copy files to and from the machines with scp and sftp (w612) | `/usr/bin/scp` and `/usr/bin/sftp` run as `fff-ops` (its PATH's `scp` and `sftp` add `-S fff-ops-scp-ssh`), so the local side of a copy is only what `fff-ops` may read and write: its scratch, never `/srv/fff` or the vault key. `fff-ops-scp-ssh` takes the arguments scp and sftp give their ssh, lets through only their own fixed safe settings (no `-o ProxyCommand`, `-F`, `-i`, `-J`, `-S`, port 22 only) and hands the machine alone to `fff-ops-ssh --sftp TARGET`, the machine's sftp subsystem (or, for `scp -O`, scp's own `scp -t`/`scp -f` command). The machine side is the same ssh as above: the portal's key, pinned host keys, the same network. The guard refuses scp's ssh options and the portal's files as a source or destination, with a reason |
-| read the portal's state | `fff-ops-priv` (`status`, `state`, `config [--check]`, `units [--check]`, `logs N` redacted, `machine-ssh --check`, `credential list`) and the read-only tools `list_machines`, `list_sandboxes` and `system_status` |
+| read the portal's state | `fff-ops-priv` (`status`, `state`, `config [--check]`, `units [--check]`, `logs N` redacted, `machine-ssh --check`, `credential list`) and the read-only tools `list_machines`, `list_sandboxes`, `system_status` and `portal_logs` |
+| read a project cell's journal and which account each of its live agents runs on (w11695) | `portal_logs` sources `cell` and `cell_agents`, which refuse every session but this one and a hub owner's own orchestrator (`mayReadCells`, `server/cellAgents.ts`); redacted, read-only |
 | read the vault, machine credentials and the migration's usage (w745) | `fffctl vault list` (the entries: name, kind, env, last four characters, a 12-character fingerprint of the value's hash, grants and the Claude pools' meters), `fffctl vault list --names`, `fffctl vault help`, `fffctl machine-credential list` (the same as `credential list`) and `fffctl migrate --help`. `fff-ops-priv` passes exactly these forms. Never a value: `vault list` shows what `show` in `server/vaultCli.ts` shows anyone who runs it, and there is no `vault get`. Every other vault form (`init`, `export-key`, `add`, `add-claude`, `put`, `rotate`, `grant`, `remove`, `rename`, `new-key`, and `export`, the one that prints a value, root to root for the FFBox host's nightly copy: docs/vault.md section 12), `machine-credential issue` and `revoke`, and every `migrate` mode stay a person's |
 | see what BEAST's move left in `/srv/fff/migrate/stage`, and remove it when a person says so (w11650) | `fffctl migrate --leftovers [--all]` compares every file of that folder with both portals (`server/migrateLeftovers.ts`, as root, at idle priority): paths, sizes, dates, counts and record ids, never a file's text; it writes nothing and ends with an ID. `fffctl migrate --remove-leftovers --by ben\|lothsahn --seen ID [--lose N \| --archive N]` compares again and removes that one folder only when the ID is still the same and N is how many files are nowhere else; `--archive N` first keeps those in `/srv/fff/data/archive`, compared file by file. See RUNBOOK.md, "What the cut-over leaves" |
 | read the portal's config and check it holds no secret (w1078) | `fffctl config` and `fffctl config --check` (`fff-ops-priv config`, `FFFCTL_FORMS` in `server/opsWorker.ts`; exactly these two forms, anything else is refused with exit 2). `fffctl config` prints config.json as `jq` (`cmd_config`, `deploy/vm/guest/fffctl`): every setting, a value that looks like a secret as "[not shown]", the retired keys left out, so even a config the new release has not started on shows none. `fffctl config --check` (`config_check`) says, by key names and last four characters only, whether config.json and each saved version beside it hold a secret, FFBox's connector hash file (its path, mode and owner, last four characters; missing or not `0600` counts as a failure), and whether the retired Claude token file is gone; it exits 1 while a file holds a secret or the hash file is wrong. Changing a setting is not the worker's: it reports it. The checklist for the w1078 deploy is [accounts.md](accounts.md), "After the w1078 deploy: the check" |

@@ -12,13 +12,13 @@
 // by-request list keeps, 0 for every one (w2043: a pilot's arms are compared request by request).
 //
 // w2018: it also splits each session's list-price dollars by phase (research before the first edit, implementing, after the
-// first push; the same rules as the portal's meter, shared/spend.ts nextPhase) and counts its pushes, overall and for the
+// first push; the same rules as the portal's meter, shared/spend.ts PhaseTracker) and counts its pushes, overall and for the
 // requests that cost most (the request a session's first message names). The method: docs/spend.md, "Where a worker
 // session's money goes, by phase".
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PHASES, PHASE_LABEL, listUsd, nextPhase, type Phase } from '../shared/spend.ts';
+import { PHASES, PHASE_LABEL, PhaseTracker, listUsd, type Phase } from '../shared/spend.ts';
 
 interface Args {
   root: string;
@@ -46,7 +46,7 @@ function parseArgs(argv: string[]): Args {
   return a;
 }
 
-type Tool = { name: string; input: Record<string, unknown>; id: string };
+type Tool = { name: string; input: Record<string, unknown>; id: string; result?: { text: string; isError: boolean } };
 interface Call {
   ctx: number;
   tools: Tool[];
@@ -94,6 +94,7 @@ function readCalls(file: string): { calls: Call[]; turns: number; waitsUnder30: 
   let turns = 0;
   let waitsUnder30 = 0;
   let blockedSleeps = 0;
+  const tools = new Map<string, Tool>();
   for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
     if (!line) continue;
     let e: any;
@@ -113,6 +114,7 @@ function readCalls(file: string): { calls: Call[]; turns: number; waitsUnder30: 
       for (const b of m.content ?? []) {
         if (b.type !== 'tool_use') continue;
         c.tools.push({ name: b.name, input: b.input ?? {}, id: b.id });
+        tools.set(b.id, c.tools[c.tools.length - 1]);
         const k = kindOf(c.tools[c.tools.length - 1]);
         if (k === 'wait' || k === 'ci-poll') started.set(b.id, t);
       }
@@ -128,6 +130,9 @@ function readCalls(file: string): { calls: Call[]; turns: number; waitsUnder30: 
         const t0 = started.get(b.tool_use_id);
         if (t0 !== undefined && t - t0 < 30_000) waitsUnder30++;
         const text = typeof b.content === 'string' ? b.content : '';
+        const tool = tools.get(b.tool_use_id);
+        // w11699: whether a merge went through is in its result
+        if (tool && /\b(gh\s+pr|ff-pr)\s+merge\b/.test(String(tool.input.command ?? ''))) tool.result = { text: text || (Array.isArray(b.content) ? b.content : []).map((x: { text?: string }) => x.text ?? '').join('\n'), isError: !!b.is_error };
         if (text.startsWith('<tool_use_error>Blocked:') && /sleep/.test(text.slice(0, 60))) blockedSleeps++;
       }
     }
@@ -189,14 +194,13 @@ export interface PhaseSplit {
 /** A session's dollars by phase and its pushes (w2018): each call is charged to the phase it ran in, then its tools move the phase. */
 export function sessionPhases(calls: readonly Pick<Call, 'usd' | 'tools'>[]): { usd: Record<Phase, number>; pushes: number } {
   const usd = Object.fromEntries(PHASES.map((p) => [p, 0])) as Record<Phase, number>;
-  let phase: Phase = 'research';
+  const at = new PhaseTracker();
   let pushes = 0;
   for (const c of calls) {
-    usd[phase] += c.usd;
+    usd[at.phase] += c.usd;
     for (const t of c.tools) {
-      const n = nextPhase(phase, t.name, t.input);
-      phase = n.phase;
-      if (n.push) pushes++;
+      if (at.tool(t.id, t.name, t.input)) pushes++;
+      if (t.result) at.result(t.id, t.result.text, t.result.isError);
     }
   }
   return { usd, pushes };

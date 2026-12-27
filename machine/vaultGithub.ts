@@ -9,6 +9,7 @@
 import { githubCredentialEnv } from '../server/launch.ts';
 import { addSecretValues } from '../server/secrets.ts';
 import { setOwnGhEnv } from '../server/ownGh.ts';
+import { projectNow, type ProjectRun } from '../server/projectRun.ts';
 import { setNetGitEnv } from '../server/safeGit.ts';
 import { GITHUB_LOG_ONLY, GITHUB_REFUSED, NO_VAULT_GITHUB, NO_VAULT_GITHUB_TOKEN } from '../shared/ghLogin.ts';
 
@@ -102,12 +103,21 @@ export class OwnGithub {
   }
 }
 
-/** This process's own. Idle (adds nothing, says nothing) until a daemon starts it. */
-export const ownGithub = new OwnGithub();
+const vaults = new WeakMap<ProjectRun, OwnGithub>();
+/** The one of the project whose work this is (server/projectRun.ts). Idle (adds nothing, says nothing) until a daemon starts it. */
+export function ownGithub(): OwnGithub {
+  const p = projectNow();
+  const had = vaults.get(p);
+  if (had) return had;
+  const made = new OwnGithub();
+  vaults.set(p, made);
+  return made;
+}
 
-/** At the daemon's start, before its first fetch: its git calls ask `ownGithub` from here on. */
+/** At the daemon's start, before its first fetch: the git calls of this project's work ask its ownGithub() from here on. */
 export function useVaultGithub(log: (line: string) => void, waitMs?: number): void {
-  ownGithub.start(log, waitMs);
-  setOwnGhEnv((what) => ownGithub.env(what));
-  setNetGitEnv({ ready: () => ownGithub.ready(), env: (args, env) => ownGithub.gitEnv(args, env) });
+  const vault = ownGithub();
+  vault.start(log, waitMs);
+  setOwnGhEnv((what) => vault.env(what));
+  setNetGitEnv({ ready: () => vault.ready(), env: (args, env) => vault.gitEnv(args, env) });
 }

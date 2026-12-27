@@ -146,7 +146,7 @@ export function prOfRun(r: ActionsRun): number | undefined {
   return r.pull_requests?.[0]?.number;
 }
 
-async function ghJson<T>(gh: Runner, args: string[]): Promise<T> {
+export async function ghJson<T>(gh: Runner, args: string[]): Promise<T> {
   const r = await gh('gh', ['api', ...args]);
   if (r.code !== 0) throw new Error(`gh api ${args[args.length - 1]}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
   return JSON.parse(r.stdout) as T;
@@ -176,7 +176,7 @@ export function builtIn(c: RepoCi, jobs: readonly ActionsJob[]): boolean {
   return js.length > 0 && js.every((j) => j.steps?.some((st) => c.trunkBuild.step.test(st.name ?? '') && st.conclusion === 'success'));
 }
 
-export async function runJobs(gh: Runner, c: RepoCi, run: number): Promise<ActionsJob[]> {
+export async function runJobs(gh: Runner, c: Pick<RepoCi, 'repo'>, run: number): Promise<ActionsJob[]> {
   return (await ghJson<{ jobs?: ActionsJob[] }>(gh, [`repos/${c.repo}/actions/runs/${run}/jobs?per_page=100`])).jobs ?? [];
 }
 
@@ -191,7 +191,7 @@ export async function runsOfHead(gh: Runner, c: RepoCi, head: string): Promise<A
 }
 
 /** A job's whole log (plain text; gh refuses its escape sequences unless told they are fine). */
-export async function jobLog(gh: Runner, c: RepoCi, job: number): Promise<string> {
+export async function jobLog(gh: Runner, c: Pick<RepoCi, 'repo'>, job: number): Promise<string> {
   const r = await gh('gh', ['api', '--allow-escape-sequences', `repos/${c.repo}/actions/jobs/${job}/logs`]);
   if (r.code !== 0) throw new Error(`the log of job ${job}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
   return r.stdout;

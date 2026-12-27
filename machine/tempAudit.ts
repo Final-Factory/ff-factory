@@ -9,6 +9,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { SHARED_TEMP } from '../server/tmpWriteFence.ts';
 import type { OwnTempMode } from './ownTemp.ts';
+import { PROBE_NAME } from './sandboxRootLock.ts';
 
 export const TEMP_AUDIT_MS = 60 * 60_000;
 /** With nothing new the portal still hears of it this often, so silence is never read as zero. */
@@ -38,8 +39,8 @@ export function systemShape(n: string): string {
   return k ? `${k[1]}*` : '<other>';
 }
 
-/** Whether a name of the worker temp root is one that belongs there: a session's folder, an editor's, or a shared one. */
-export const expectedInRoot = (n: string): boolean => /^(ffa|editor)-/i.test(n) || (SHARED_TEMP as readonly string[]).includes(n.toLowerCase());
+/** Whether a name of the worker temp root is one that belongs there: a session's folder, an editor's, a shared one, or a daemon's start check. */
+export const expectedInRoot = (n: string): boolean => /^(ffa|editor)-/i.test(n) || n.startsWith(PROBE_NAME) || (SHARED_TEMP as readonly string[]).includes(n.toLowerCase());
 
 export interface AuditPlace {
   dir: string;
