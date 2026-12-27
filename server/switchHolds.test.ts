@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { batchUnityIn, holdKey, nightsIn, slotRunsFor, switchHoldRefusal } from '../machine/switchHolds.ts';
+import { batchUnityIn, holdKey, nightOf, nightsIn, runningNights, slotRunsFor, switchHoldRefusal, type NightState } from '../machine/switchHolds.ts';
 import type { SlotRequest } from '../machine/unitySlots.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -58,4 +58,48 @@ test("w3626: the w3610 case: a unity-slot batch build holding slot1's slot refus
   // A batchmode Unity started outside the gate on slot1's project holds it too; an interactive one is the editor rule's.
   assert.match(switchHoldRefusal('slot1', { nights: [], runs: [], batch })!, /a batchmode Unity has its project open \(pid 40101\)/);
   assert.equal(switchHoldRefusal('slot1', { nights: [], runs: [], batch: [] }), undefined, 'nothing holds it: the switch goes on');
+});
+
+test("w11689: a night whose builds folder is the machine's shared player cache is still its worker's (LothDesktop, 2026-12-27, worker d8b37e1a)", () => {
+  // nightly.sh since w11425: --start writes the sandbox's Builds/cache, then `state --set step=build --set builds=<player cache>`.
+  const SLOT2 = 'V:\\ffw\\sandboxes\\slot2';
+  const st = { ...night, tag: '2026-12-27', date: '2026-12-27', request: 'w100069', step: 'build', builds: '/v/ffw/player-cache', workerSession: 'd8b37e1a' };
+  const root = history({ '2026-12-27.json': st });
+  const reads = { roots: [root], platform: 'win32' as const, alive: () => true, now: NOW };
+  try {
+    assert.equal(nightsIn({ ...reads, checkout: SLOT2, sessions: ['d8b37e1a'] }).length, 1, 'tied by its worker');
+    assert.equal(nightsIn({ ...reads, checkout: SLOT1, sessions: ['1dd88208'] }).length, 0, "not another worker's");
+    assert.equal(nightsIn({ ...reads, alive: () => false, checkout: SLOT2, sessions: ['d8b37e1a'] }).length, 0, 'its process is gone');
+    assert.equal(runningNights(reads).length, 1);
+    // watchdog.py's parse_value makes an all-digit session a number.
+    assert.ok(nightOf({ workerSession: 123456 } as NightState, '00123456'));
+    assert.ok(!nightOf({ workerSession: '' } as NightState, ''));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('w11689: a state file or folder that cannot be read counts as it last read, and says so; one that is gone counts no more', () => {
+  const root = history({ 'n.json': night });
+  const file = path.join(root, 'state', 'n.json');
+  const seen = new Map<string, NightState>();
+  const said: string[] = [];
+  const read = (alive = true) => nightsIn({ roots: [root], platform: 'win32', checkout: SLOT1, alive: () => alive, now: NOW, seen, problem: (w) => said.push(w) }).length;
+  try {
+    assert.equal(read(), 1);
+    fs.writeFileSync(file, '{"status": "runn');
+    assert.equal(read(), 1, 'torn: as it last read');
+    assert.match(said[0], /n\.json: .*taken as it last read/);
+    assert.equal(read(false), 0, 'its process is still checked');
+    fs.renameSync(path.join(root, 'state'), path.join(root, 'away'));
+    assert.equal(read(), 1, 'the folder gone from view');
+    assert.equal(said.length, 4, 'each failed read said: the file twice, then the folder and the file');
+    fs.mkdirSync(path.join(root, 'state'));
+    assert.equal(read(), 0, 'the file deleted');
+    const before = said.length;
+    assert.equal(nightsIn({ roots: [path.join(root, 'never')], platform: 'win32', checkout: SLOT1, alive: () => true, now: NOW, seen, problem: (w) => said.push(w) }).length, 0);
+    assert.equal(said.length, before, 'a folder never there is no problem');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

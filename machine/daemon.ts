@@ -122,8 +122,8 @@ import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, swee
 import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
 import { clearUnusedSeedMark, judgeUnusedSeed, setAsideUnusedSeed, unusedSeedMode, unusedSeedModeLine, unusedSeedRests, type UnusedSeedDeps } from './unusedSeed.ts';
 import { describeCounted, type AgentCensus, type CensusAgent } from '../server/agentCensus.ts';
-import { batchUnityIn, holdParts, nightsIn, slotRunsFor, switchHoldRefusal } from './switchHolds.ts';
-import { longRunHolds, type LongRunHold } from './longRunHold.ts';
+import { batchUnityIn, holdKey, holdParts, nightsIn, runningNights, slotRunsFor, switchHoldRefusal, type NightState } from './switchHolds.ts';
+import { longRunHolds, nightWords, type LongRunHold } from './longRunHold.ts';
 import { liveRunGuardModeOf } from './liveRunGuard.ts';
 import { ReadLog, readLogModeOf } from './readLog.ts';
 import { gitPackagesModeOf } from './gitPackages.ts';
@@ -11361,7 +11361,7 @@ export class Daemon {
       // w8417: a night running in its checkout keeps its agent from a restage, which would end the night with it.
       longRun: () => {
         const cwd = holder.e?.spec?.cwd;
-        return cwd ? longRunHolds([{ session: info.id, cwd, live: true }], (c) => this.nightsUnder(c))[0]?.what : undefined;
+        return cwd ? longRunHolds([{ session: info.id, cwd, live: true }], (c) => this.nightsUnder(c, info.id))[0]?.what : undefined;
       },
       editorUp: () => {
         const sb = holder.e?.spec?.sandbox;
@@ -11583,11 +11583,35 @@ export class Daemon {
     return [...this.entries.values()].filter((e) => e.s.live).length;
   }
 
-  /** w8417: the nights running in a checkout, from this machine's nightly roots (any OS). */
-  private nightsUnder(checkout: string) {
+  /** w11689: each night's state file as last read (switchHolds.ts NightReads.seen), and what was logged about them, once each. */
+  private readonly nightsSeen = new Map<string, NightState>();
+  private readonly nightsSaid = new Set<string>();
+  private lastLongRuns: LongRunHold[] = [];
+
+  private sayNight(line: string) {
+    if (this.nightsSaid.has(line)) return;
+    if (this.nightsSaid.size >= 200) this.nightsSaid.clear();
+    this.nightsSaid.add(line);
+    log(line);
+  }
+
+  /**
+   * How a hold reads this machine's nights (any OS). w11689: the default folders count beside configured ones, so a
+   * nightlyRoots that names another folder, or lost every entry to withoutBadRoots, hides no night.
+   */
+  private nightReads() {
     const platform = machinePlatformOf(process.platform);
-    const roots = staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? defaultNightlyRoots(this.cfg.root);
-    return nightsIn({ roots, checkout, platform, alive: isAlive, now: Date.now() });
+    const all = [...(staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? []), ...defaultNightlyRoots(this.cfg.root)];
+    const roots = [...new Map(all.map((r) => [holdKey(r, platform), r])).values()];
+    return { roots, platform, alive: isAlive, now: Date.now(), seen: this.nightsSeen, problem: (what: string) => this.sayNight(`nights (w11689): cannot read ${what}`) };
+  }
+
+  /** w8417: the nights running in a checkout: also one a worker of it started (w11689), `session` among them. */
+  private nightsUnder(checkout: string, session?: string) {
+    const reads = this.nightReads();
+    const key = holdKey(checkout, reads.platform);
+    const sessions = [...this.entries].filter(([, e]) => e.spec?.cwd && holdKey(e.spec.cwd, reads.platform) === key).map(([id]) => id);
+    return nightsIn({ ...reads, checkout, sessions: session ? [...sessions, session] : sessions });
   }
 
   /**
@@ -11598,7 +11622,7 @@ export class Daemon {
     try {
       // w10826: memoize nightsUnder by cwd within a single stats tick so agents sharing a checkout scan nightly state once.
       const byCwd = new Map<string, ReturnType<Daemon['nightsUnder']>>();
-      return longRunHolds(
+      const holds = longRunHolds(
         [...this.entries].map(([session, e]) => ({ session, cwd: e.spec?.cwd, live: e.s.live })),
         (cwd) => {
           let hit = byCwd.get(cwd);
@@ -11609,9 +11633,17 @@ export class Daemon {
           return hit;
         },
       );
+      // w11689: a night no live worker here is tied to is held by nothing: said once, so a hold that misses one shows.
+      const held = holds.map((h) => h.what).join('; ');
+      for (const n of runningNights(this.nightReads())) {
+        if (!held.includes(nightWords(n))) this.sayNight(`long-run holds (w11689): night ${n.tag ?? n.date ?? n.file}, attempt ${n.attempt ?? 1}, pid ${n.pid ?? 'unknown'} runs under no live worker of this daemon (its worker ${n.workerSession || 'unnamed'}, checkout ${n.checkout || 'unnamed'}): no worker's moves wait for it here`);
+      }
+      this.lastLongRuns = holds;
+      return holds;
     } catch (e) {
-      log(`long-run holds (w8417): ${(e as Error).message}`);
-      return [];
+      // w11689: not knowing is no "no night": the last answer stands for the workers still live.
+      log(`long-run holds (w8417): ${(e as Error).message}; the last answer stands (${this.lastLongRuns.length} held)`);
+      return this.lastLongRuns.filter((h) => this.entries.get(h.session)?.s.live);
     }
   }
 
@@ -11622,8 +11654,7 @@ export class Daemon {
   private async liveRunIn(id: string, sandboxPath: string): Promise<string[]> {
     if (liveRunGuardModeOf(this.cfg.liveRunGuard) === 'off') return [];
     const platform = machinePlatformOf(process.platform);
-    const roots = staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? defaultNightlyRoots(this.cfg.root);
-    const nights = nightsIn({ roots, checkout: sandboxPath, platform, alive: isAlive, now: Date.now() });
+    const nights = this.nightsUnder(sandboxPath);
     const holds = await this.slots.holds();
     return holdParts({ nights, runs: slotRunsFor(holds.reqs, id, sandboxPath, platform), batch: batchUnityIn(holds.unity, sandboxPath, platform) });
   }
@@ -11641,8 +11672,7 @@ export class Daemon {
   /** switchHold's check from holds already read (the slot cache refresh reads them once per tick and fails closed). */
   private switchHoldIn(sb: { id: string; path: string }, holds: Awaited<ReturnType<UnitySlots['holds']>>): string | undefined {
     const platform = machinePlatformOf(process.platform);
-    const roots = staleOutputSettings(this.cleanupSettings.staleOutput).nightlyRoots ?? defaultNightlyRoots(this.cfg.root);
-    const nights = nightsIn({ roots, checkout: sb.path, platform, alive: isAlive, now: Date.now() });
+    const nights = this.nightsUnder(sb.path);
     return switchHoldRefusal(sb.id, { nights, runs: slotRunsFor(holds.reqs, sb.id, sb.path, platform), batch: batchUnityIn(holds.unity, sb.path, platform) });
   }
 

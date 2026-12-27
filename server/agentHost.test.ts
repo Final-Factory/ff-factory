@@ -269,13 +269,13 @@ test('w8417: a night running in a worker\'s checkout: its daemon reports it, the
   const pid = hostPid(id);
   assert.equal(mm.longRunOf('mx', id), undefined, 'no night yet');
 
-  // The night: a live process, and its state file as scripts/nightly writes it (nightly.sh's builds folder in the worker's
-  // checkout, watchdog.py's float start).
+  // The night: a live process, and its state file as scripts/nightly writes it once its build step began (w11689: builds is
+  // the machine's shared player cache, outside the worker's checkout; workerSession names the worker), watchdog.py's float start.
   const night = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { env: { ...process.env, NODE_V8_COVERAGE: '' }, stdio: 'ignore' });
   t.after(() => void night.kill('SIGKILL'));
   const stateFile = path.join(nightly, 'state', '2026-12-05.json');
   const state = (status: string) =>
-    fs.writeFileSync(stateFile, JSON.stringify({ tag: '2026-12-05', status, request: 'w8398', attempt: 1, step: 'BAL-early-economy-gatling', started: Date.now() / 1000, pid: night.pid, builds: path.join(tmp, 'app', 'agents', 'sb', 'Builds', 'cache') }));
+    fs.writeFileSync(stateFile, JSON.stringify({ tag: '2026-12-05', status, request: 'w8398', attempt: 1, step: 'BAL-early-economy-gatling', started: Date.now() / 1000, pid: night.pid, builds: path.join(tmp, 'player-cache'), workerSession: id }));
   state('running');
   const reported = () => /^night 2026-12-05 \(w8398\), attempt 1, step BAL-early-economy-gatling, pid \d+$/.test(mm.longRunOf('mx', id) ?? '');
   await until('its daemon reports the night under it', reported, 40_000, logs);

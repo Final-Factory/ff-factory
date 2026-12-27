@@ -2,6 +2,7 @@ import { mayErase, TEMP_ERASED_RULE } from './saidDone.ts';
 import { type LeavingRun, leavingRuns } from '../machine/childAdmission.ts';
 import { withOutsideText } from '../shared/outsideText.ts';
 import type { LongRunHold } from '../machine/longRunHold.ts';
+import { NIGHT_MAX_MS } from '../machine/switchHolds.ts';
 import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
 import { noteBench, recentPlayers, type DropFacts, type PlayerSeen } from './crashHolds.ts';
 import { kindBarOf, setWorkSettingsSource, settingSays, workBarsOf, type HeavyBar, type ShellBars, type WorkSettingEntry } from '../shared/workSettings.ts';
@@ -108,8 +109,8 @@ export const VOICE_PING_MS = { value: 2000 };
  */
 export const VOICE_RETRY_MS = { value: 2 * 60_000 };
 /**
- * w8417: how long a daemon's report of a night running under a worker holds its moves. Its stats come every 15 s; a guess
- * that rides out a few missed reports, while a link down longer than this moves it as before.
+ * w8417: how long a daemon's report says which workers a night runs under. Its stats come every 15 s; a guess that rides
+ * out a few missed reports. An older one still holds the workers it names, and for the others it is unsure (w11689).
  */
 export const LONG_RUN_FRESH_MS = 5 * 60_000;
 /** Statuses of an agent in the middle of a turn. */
@@ -1016,12 +1017,24 @@ export class MachineManager {
 
   /**
    * w8417: the night that runs under worker `session` on machine `id`, in words, or undefined: its daemon's last stats
-   * (every 15 s) named it, within LONG_RUN_FRESH_MS. A report older than that (the link down) holds nothing: as before.
+   * (every 15 s) named it. w11689: an old report (LONG_RUN_FRESH_MS) that names one still counts, for as long as a night
+   * may last: the night does not end because its computer stopped reporting.
    */
   longRunOf(id: string, session: string, now = Date.now()): string | undefined {
     const r = this.longRuns.get(id);
-    if (!r || now - r.at > LONG_RUN_FRESH_MS) return undefined;
+    if (!r || now - r.at > NIGHT_MAX_MS) return undefined;
     return r.holds.find((h) => h.session === session)?.what;
+  }
+
+  /**
+   * w11689: why it is not known whether a night runs under a worker of online machine `id`: its daemon has sent no stats
+   * yet (this portal just started) or none for LONG_RUN_FRESH_MS. Undefined when its last report is fresh.
+   */
+  longRunUnsure(id: string, now = Date.now()): string | undefined {
+    if (!this.isOnline(id)) return undefined;
+    const r = this.longRuns.get(id);
+    if (!r) return `${id} has not reported its running nights yet`;
+    return now - r.at > LONG_RUN_FRESH_MS ? `${id} last reported its running nights ${Math.round((now - r.at) / 60_000)} min ago` : undefined;
   }
 
   statsOf(id: string): MachineStats | undefined {

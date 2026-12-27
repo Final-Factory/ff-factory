@@ -1842,9 +1842,16 @@ test('w8417: a worker a night runs under is not restarted onto new code (w1166) 
   machines.noteLongRuns('pc', []);
   assert.match(move() ?? '', /restarts on the new code/, 'the night over: it moves');
   assert.match(acct() ?? '', /\(w1076\)/, 'and the account move comes too');
-  // A report older than LONG_RUN_FRESH_MS (the link down) holds nothing either.
+  // w11689: a report older than LONG_RUN_FRESH_MS still holds the night it names, and with none named it is unsure: held too.
   machines.noteLongRuns('pc', [{ session: id, what: night }], Date.now() - LONG_RUN_FRESH_MS - 1000);
-  assert.match(move() ?? '', /restarts on the new code/, 'a stale report holds nothing');
+  assert.equal(move(), undefined, 'a stale report that names the night holds it');
+  machines.noteLongRuns('pc', [], Date.now() - LONG_RUN_FRESH_MS - 1000);
+  assert.equal(move(), undefined, 'a stale report that names none is unsure: held');
+  assert.equal(acct(), undefined, 'the account move as well');
+  (machines as unknown as { longRuns: Map<string, unknown> }).longRuns.delete('pc');
+  assert.equal(move(), undefined, 'no report yet (the portal just started): held');
+  machines.noteLongRuns('pc', []);
+  assert.match(move() ?? '', /restarts on the new code/, 'a fresh report of no night: it moves');
 
   // The night ended (its daemon's next stats name none): the next message restarts it on the new code first, as w1166.
   machines.noteLongRuns('pc', []);

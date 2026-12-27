@@ -4920,9 +4920,18 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * stopped for a move to `onto`: the night lives in that process's tree (on Windows its job, which lets nothing break
    * away), and stopping it ended the nights of w6962, w7915, w7932 and w8414. Its message goes to the process it has, on the
    * code and account it started on; the move comes with its first message after the night ends. Logged once per night.
+   * w11689: held too while its machine has not said (Machines.longRunUnsure): a move can wait, a night cannot start over.
    */
   private nightHolds(i: SessionInfo, onto: string): boolean {
     const night = i.machineId ? this.machines.longRunOf(i.machineId, i.id) : undefined;
+    const unsure = !night && i.machineId ? this.machines.longRunUnsure(i.machineId) : undefined;
+    if (unsure) {
+      if (this.nightSaid.get(i.id) !== 'unsure') {
+        this.nightSaid.set(i.id, 'unsure');
+        console.warn(`sessions: worker ${i.id} is not moved onto ${onto}: ${unsure}, so a night may run under its process: its message goes to the process it has (w11689)`);
+      }
+      return true;
+    }
     if (!night) {
       this.nightSaid.delete(i.id);
       return false;
@@ -5049,7 +5058,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (i.kind !== 'worker' || !i.machineId || !s.live || i.backgroundTasks || isMidTurn(i)) return undefined;
     const plan = this.modelPlan(i, undefined, { live: true });
     if (!plan) return undefined;
-    if (ask ? this.machines.longRunOf(i.machineId, i.id) : this.nightHolds(i, `${plan.model} (w8703)`)) return undefined;
+    if (ask ? this.machines.longRunOf(i.machineId, i.id) ?? this.machines.longRunUnsure(i.machineId) : this.nightHolds(i, `${plan.model} (w8703)`)) return undefined;
     return `its process runs on ${i.model ?? 'another model'} and ${plan.why}, so it restarts on ${plan.model} before this turn (w8703)`;
   }
 
