@@ -286,7 +286,7 @@ test('w1109: a stopped worker\'s requests are Blocked on the token\'s limit by a
   assert.match(String(w1.log.at(-1) ?? ''), /worker wA stopped at the dispatcher's token's stop line: blocked on vault-lothsahn-1 …EAAA's usage limit/);
   assert.equal(store.work.get('w2')!.status, 'active', 'another token\'s worker\'s request is untouched');
   assert.deepEqual(o.tokenStopBlocked('wA', gate), [], 'only active requests: blocking twice does nothing');
-  // The gate clears on the pool's answer (index.ts usageClear: ownerPoolServes), open while the pool cannot serve a worker.
+  // The gate clears on the pool's answer (index.ts usageClear: gateServes), open while the pool cannot serve a worker.
   const f = (clear: boolean) => ({ now: NOW, work: (id: string) => store.work.get(id), usageClear: () => clear });
   assert.equal(blockerVerdict(w1.blocked!, f(false)).state, 'open');
   assert.equal(blockerVerdict(w1.blocked!, f(true)).state, 'clear');

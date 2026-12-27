@@ -134,7 +134,7 @@ import { scrubAtStart } from './scrubSecrets.ts';
 import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser, type PoolView } from './tokenPool.ts';
-import { poolForRef, type GatePoolToken } from './usageGate.ts';
+import { gatePool, gateServes, usagePoolOf, type GateFacts, type GatePoolToken, type GateWho } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, servesPerson, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { vaultScopeOf } from '../shared/vaultScope.ts';
@@ -2265,9 +2265,9 @@ const blockerWatch = new BlockerWatch({
   online: (id) => (store.machines.has(id.toLowerCase()) ? machines.hasHello(id.toLowerCase()) : undefined),
   paused: (id) => !!store.machines.get(id.toLowerCase())?.pause?.paused,
   workerAway: (id) => agents.workerAway(id),
-  // A usage gate naming a vault token (w1109: the dispatcher token's stop) clears when that token's owner's pool can serve a
-  // worker again, on that token or another; any other account when its meters are clear.
-  usageClear: (account) => ownerPoolServes(account) ?? accountClear(account),
+  // A usage gate naming a vault token (w1109: the dispatcher token's stop) clears when an account the waiting request's person
+  // may use can serve a worker (w11701; with no known person, one of the token's owner's); any other account when its meters are clear.
+  usageClear: (account, gate, waiter) => gateServes(account, agents.orchestrators.gateWho(waiter, gate), gateFacts) ?? accountClear(account),
   disk: (id) => machines.diskRoom(id),
   ffuSlot: (id, session) => agents.ffuSlotTurn(id, session),
   nightlyAt: () => nightlyAt,
@@ -2306,9 +2306,9 @@ const blockerWatch = new BlockerWatch({
 setTimeout(() => void agents.orchestrators.boardWarmed(intake.settings.lookbackDays), 5_000).unref();
 agents.blockerWatch = blockerWatch;
 // A usage gate keeps the pool's own name for its ref and the hold's end (w1126: "vault-lothsahn-1" never matched and never cleared).
-agents.usageRef = (ref) => usageRefOf(ref);
+agents.usageRef = (ref, who) => usageRefOf(ref, who);
 // w8685: a usage gate naming a pool its person no longer runs on is released or moved when their pool setting changes.
-agents.usagePool = (ref) => poolForRef(ref, gatePools());
+agents.usagePool = (ref, who) => usagePoolOf(ref, who, gateFacts);
 // w8737: an owner's orchestrator lists and clears token-out marks (clear_token_mark); a clear polls at once, as the button does.
 agents.tokenMarks = {
   list: () => usage.outsList(),
@@ -6021,7 +6021,7 @@ const usage = new UsageTracker(cfg, () => {
   if (usage.usage) broadcast({ type: 'usage', usage: usage.usage });
   broadcast({ type: 'accounts', accounts: accountsNow() });
   // w8685: usage gates a pool switch left behind before this start (set_pool "self" on 2026-12-06 left about 40) go quietly,
-  // once, at the first usage reading (the pools cannot be read before it: gatePools needs this tracker): nothing is started,
+  // once, at the first usage reading (the pools cannot be read before it: gatePoolsRaw needs this tracker): nothing is started,
   // and the dispatcher is told the list.
   if (!poolPassDone) {
     poolPassDone = true;
@@ -6157,50 +6157,46 @@ function sourceOf(s: SessionInfo): string {
   }
   return sessionSource(s);
 }
+/** Whose accounts a session's next process runs on: the person of the requests it has in hand, else its own requester. */
+const personOfSession = (s: SessionInfo): string | undefined => agents.orchestrators.sessionPersonOf(s.id) ?? s.requestedBy?.userId;
 /** Whether the Claude account a session ran on has room again (no meter at 90% or more), or undefined when unknown (the ledger cleanup, before it resumes a worker a limit cut off). */
 function limitsClearFor(s: SessionInfo): boolean | undefined {
   // w1375: a resume starts on the pool's pick, never on the account that hit its limit, so what matters is whether its person's pool
   // can serve a worker now (the rule a new job gets, retired and used-up accounts skipped), not that one account's meters.
-  const person = agents.orchestrators.sessionPersonOf(s.id) ?? s.requestedBy?.userId;
+  const person = personOfSession(s);
   // w1717: the pool the person's setting picks, their own unless they chose another's.
   // w10805: with the accounts shared with every member, so someone with no account of their own is judged by those.
   const pool = person ? personPool(person) : [];
-  if (pool.length) return pool.some((t) => t.priority);
+  // w11701: of those, only the ones granted to its role and machine, or it would be resumed only to be held again.
+  if (person && pool.length) return personPool(person, { role: s.kind === 'standing' ? 'standing' : 'workers', machineId: s.machineId }).some((t) => t.priority);
   const source = sourceOf(s);
   const u = accountsNow().find((a) => a.sources.includes(source))?.usage;
   if (!u?.available) return undefined;
   return [u.weekly, u.session, ...u.models].filter((m): m is NonNullable<typeof m> => !!m).every((m) => m.percent < 90);
 }
-/**
- * Whether the pool of the vault token called `label` ("vault-lothsahn-1 …EAAA", the name a usage gate gives it) can serve a new
- * worker now (w1109: some token of its owner's pool is the one pickPool would hand a worker), or undefined when no vault
- * token has that label.
- */
-function ownerPoolServes(label: string): boolean | undefined {
-  const p = poolForRef(label, gatePools());
-  if (!p) return undefined;
-  if (p.serves) return true;
-  // w9590: a request blocked on a Claude pool's usage limit can resume on any other configured provider with room.
-  return agents.otherProviderHasRoom('claude', p.person, { ownPool: true });
-}
 /** Every person's pool as a usage gate reads it (server/usageGate.ts). */
 function gatePoolsRaw() {
   return vault.pools({ usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), reservedFor });
 }
-/** w10805: the Claude accounts `person`'s work may run on now: their pool setting's, with those shared with every member. */
-function personPool(person: string) {
-  return vault.claudePoolFor(person, { poolPref: agents.poolOf(person), usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), reservedFor });
+/** w10805: the Claude accounts `person`'s work may run on now: their pool setting's, with those shared with every member; with `on`, those granted to that role and machine. */
+function personPool(person: string, on?: { role: 'workers' | 'standing'; machineId?: string }) {
+  return vault.claudePoolFor(person, { on, poolPref: agents.poolOf(person), usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), reservedFor });
 }
-function gatePools(): [string, GatePoolToken[]][] {
-  const pools = gatePoolsRaw();
-  return [...pools].map(([person, list]) => [person, list.map((t) => ({ name: t.entry.name, last4: t.entry.last4, priority: t.priority, view: t.view }))]);
-}
+const gateToken = (t: { entry: { name: string; last4: string }; priority: boolean; view: PoolView }): GatePoolToken => ({ name: t.entry.name, last4: t.entry.last4, priority: t.priority, view: t.view });
+/** What a usage gate asks (server/usageGate.ts): the pools by owner, the waiting person's own choice of accounts (w11701), the other providers. */
+const gateFacts: GateFacts = {
+  pools: () => [...gatePoolsRaw()].map(([person, list]): [string, GatePoolToken[]] => [person, list.map(gateToken)]),
+  personPool: (person, machineId) => personPool(person, { role: 'workers', machineId }).map(gateToken),
+  offered: (person) => personPool(person).map(gateToken),
+  otherProvider: (person, o) => agents.otherProviderHasRoom('claude', person, o),
+};
 /**
  * What a usage gate's ref names (w1126): a vault pool (its token's label and when its hold lifts, server/usageGate.ts), else an
- * account by its email, label or id; undefined for nothing, so decide_work refuses a gate that could never clear.
+ * account by its email, label or id; undefined for nothing, so decide_work refuses a gate that could never clear. The hold's
+ * end is that of the accounts `who`'s work may use (w11701), the owner's pool's with no person.
  */
-function usageRefOf(ref: string): { ref: string; until?: string } | undefined {
-  const p = poolForRef(ref, gatePools());
+function usageRefOf(ref: string, who?: GateWho): { ref: string; until?: string } | undefined {
+  const p = gatePool(ref, who, gateFacts);
   if (p) return { ref: p.ref, ...(p.until ? { until: p.until } : {}) };
   const n = ref.trim().toLowerCase();
   return accountsNow().some((a) => [a.id, a.label, a.email ?? ''].some((x) => x.toLowerCase() === n)) ? { ref: ref.trim() } : undefined;
@@ -6815,6 +6811,7 @@ const tokenSwitch = new TokenSwitch({
     return newly;
   },
   ownerOf: (account) => agents.tokenOwner?.(account),
+  personOf: personOfSession,
   say: (s, line) => store.append(s.id, { kind: 'system', text: line }),
   tellOwner: (account, line) => {
     const owner = agents.tokenOwner?.(account);
