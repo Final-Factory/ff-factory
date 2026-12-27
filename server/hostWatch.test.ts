@@ -11,7 +11,7 @@ import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { HostedSession, cpuSince, hostFiles, hostFolders, hostLook, pidAlive, HOST_PROTOCOL, type HostDeps } from '../machine/agentHost.ts';
-import { HOST_WATCH, HostWatch, folderLastWrite, lingeringRefusal, realHostProcs, removeHostDir, sameHost, waitGone, type LingeringHost } from '../machine/hostWatch.ts';
+import { HOST_WATCH, HostWatch, folderLastWrite, lingeringRefusal, realHostProcs, removeHostDir, sameHost, trimOutbox, unsentBytes, waitGone, type LingeringHost } from '../machine/hostWatch.ts';
 import type { FromDaemon } from './machineProtocol.ts';
 import type { SessionInfo } from '../shared/types.ts';
 
@@ -649,4 +649,58 @@ test('w6554: daemon.progress is written off the event loop, and a failed write l
   assert.equal(tries, 2, 'no second write races the held one, and the minute between saves holds');
   release();
   await until('the progress saved', () => savedProgress(dir) > 0);
+});
+
+test('w11647: a gone host whose output the portal did not get all of keeps its folder, however old; one fully forwarded goes', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w11647-unsent-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const text = '{"op":"event","text":"the last words"}\n';
+  const old = new Date(Date.now() - 400 * 24 * 3600_000);
+  for (const [name, offset, stop] of [['unsent', 0, undefined], ['sent', text.length, undefined], ['unconfirmed', text.length, undefined], ['sent-by-stop', 3, text.length], ['no-offset', undefined, undefined]] as const) {
+    const d = path.join(root, name);
+    fs.mkdirSync(d);
+    const f = hostFiles(d);
+    fs.writeFileSync(f.host, JSON.stringify({ hostProtocol: HOST_PROTOCOL, sessionId: name, pid: 2 ** 22 + 12345, startedAt: old.toISOString() }));
+    fs.writeFileSync(f.out, text);
+    if (offset !== undefined) fs.writeFileSync(f.offset, String(offset).padStart(16, '0'));
+    if (stop !== undefined) fs.writeFileSync(f.offsetStop, String(stop).padStart(16, '0'));
+    // handed to a link, but the portal never said it has it
+    if (name === 'unconfirmed') fs.writeFileSync(f.delivered, '0'.padStart(16, '0'));
+    for (const n of fs.readdirSync(d)) fs.utimesSync(path.join(d, n), old, old);
+    fs.utimesSync(d, old, old);
+  }
+  const logs: string[] = [];
+  const watch = new HostWatch({
+    procs: realHostProcs(),
+    folders: () => hostFolders(root),
+    protocol: HOST_PROTOCOL,
+    followed: () => false,
+    sandboxOf: () => undefined,
+    lastWrite: folderLastWrite,
+    unsent: unsentBytes,
+    removeDir: (dir) => removeHostDir(dir),
+    lingering: () => undefined,
+    log: (l) => logs.push(l),
+    event: () => undefined,
+    now: () => Date.now(),
+  });
+  await watch.tick();
+  await watch.tick();
+  assert.deepEqual(fs.readdirSync(root).sort(), ['no-offset', 'unconfirmed', 'unsent']);
+  assert.equal(fs.readFileSync(hostFiles(path.join(root, 'unsent')).out, 'utf8'), text);
+  assert.equal(logs.filter((l) => /unsent: its folder .* is kept: the portal did not get the last \d+ bytes/.test(l)).length, 1, 'said once');
+});
+
+test('w11647: a full outbox drops the oldest messages but never a transcript line', () => {
+  const box: string[] = [];
+  const line = (n: number) => JSON.stringify({ type: 'event', sessionId: 's', event: { n } });
+  for (let n = 0; n < 60; n++) {
+    for (const m of [line(n), JSON.stringify({ type: 'amend', sessionId: 's', seq: n, patch: {} }), JSON.stringify({ type: 'stats', n })]) {
+      box.push(m);
+      trimOutbox(box, 20);
+    }
+  }
+  assert.deepEqual(box.filter((m) => m.includes('"event"')), Array.from({ length: 60 }, (_, n) => line(n)));
+  assert.equal(box.filter((m) => m.includes('"amend"')).length, 60, 'nor a change to one');
+  assert.ok(box.length < 120 + 5, `the rest is trimmed: ${box.length}`);
 });

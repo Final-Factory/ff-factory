@@ -573,7 +573,8 @@ assert.equal(afterOpen.reverts['final-factory/ffu#42'], 77);
 let now = Date.parse('2026-12-25T00:00:00Z');
 const attDir = path.join(dir, 'att');
 const store = new AttachmentStore(attDir, () => ({ retentionDays: 1, maxMB: 1, maxPerMessage: 5 }), () => now);
-const src = path.join(dir, 'a.txt');
+// w11647: only a packed game player goes by age here.
+const src = path.join(dir, 'player-' + 'a'.repeat(40) + '-linux.tar.gz');
 fs.writeFileSync(src, 'hello');
 const rec = await store.addFile(src);
 assert.ok(rec, 'finish returned record');
@@ -581,7 +582,7 @@ const indexAfterFinish = JSON.parse(fs.readFileSync(path.join(attDir, 'attachmen
 assert.ok(indexAfterFinish.records.some((r) => r.id === rec.id), 'index.json must carry new record when finish() resolves');
 const blob = store.blobPath(rec.sha256);
 assert.ok(fs.existsSync(blob));
-now += 2 * 86_400_000;
+now += 3 * 86_400_000;
 const pruned = await store.pruneSoon();
 assert.equal(pruned.records, 1);
 assert.equal(pruned.blobs, 1);
