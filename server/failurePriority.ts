@@ -63,6 +63,28 @@ const HITCH = /\b(?:hitch(?:es|ing|y)?|stutter(?:s|ing)?|lag(?:s|gy|ging)?|lag s
 /** A request about the failure-priority rules themselves or a test of them names the words without being one. */
 const META = /\b(?:urgent by default|priority of (?:every )?(?:desync|crash|hang))/i;
 
+/**
+ * Phrases that hold a failure word without naming a failure (w11690: "No crash or hang", "crash reports" and "hangs off the
+ * cursor" let two FFU requests past the open pull request limit). They are taken out before the words are looked for, so a
+ * real failure named beside one still counts. A phrase that may be a real failure stays in: when unsure, it is one.
+ */
+const FAILING = String.raw`(?:crash(?:e[sd]|ing)?|hang(?:s|ing)?|hung|freez(?:es?|ing)|froze|frozen|desync(?:s|ed|ing)?|soft[- ]?lock(?:s|ed)?)\b`;
+const NOT_FAILURES: readonly RegExp[] = [
+  // "no crash or hang", "does not crash", "never crashes", "not a desync". Kept in: a goal ("no crash on quit", "should not
+  // crash", "never crash printing", "no longer crashes") and a missing trace of a real one ("dies with no crash dump").
+  new RegExp(
+    String.raw`(?<!\b(?:must|should|expect\w*|needs?|wants?)\b[^.\n]{0,40})` +
+      String.raw`\b(?:no|not an?|(?:does|did|is|was|has|have)(?: not|n['’]?t)(?: an?)?|never(?! (?:crash|hang|freeze|desync)\b)) ${FAILING}` +
+      String.raw`(?:(?: ?[,/] ?| )(?:(?:or|and|nor) )?(?:an? |no )?${FAILING})*` +
+      String.raw`(?! (?:when|while|on|after|before|during|if|unless|until|except|with|at|as|dump|log|reports?|trace|stack|file|message)\b| in (?!(?:the|this|its|any|either) (?:logs?|runs?|tests?)\b))`,
+    'gi',
+  ),
+  // The reporting feature. Kept in: reports as evidence ("3 crash reports", "crash reports from players").
+  /(?<!\b(?:\d+|two|three|four|five|several|many|new|these|those|from|player|players|players['’]|player['’]s) )\b(?:crash|hang|desync) (?:reports(?! (?:from|about|of|when|after|show|say|name|point)\b)|reporter|reporting)\b/gi,
+  // Something drawn or placed over an edge. Kept in: a program that hangs, and "from the start", "over LAN", "off and on".
+  /(?<!\b(?:game|client|server|host|app|engine|editor|player|process|thread|launcher|window|screen|ffu) )\bhang(?:s|ing)? (?:off(?! and\b)|from(?! (?:time|then|launch|startup|\d|the (?:start|beginning|moment|first))\b)|over(?! (?:and|time|lan|steam|\d|the (?:network|internet))\b))\b/gi,
+];
+
 /** How much of a brief the word check reads: its opening, where a request says what it is (a long brief names everything). */
 export const BRIEF_HEAD = 400;
 
@@ -71,8 +93,9 @@ export function wordFailure(title: string, brief = ''): Failure | undefined {
   const head = brief.slice(0, BRIEF_HEAD);
   // A hitch named anywhere in the title or the brief's opening makes its hang words a performance problem.
   const hitch = HITCH.test(title) || HITCH.test(head);
-  for (const [where, text] of [['title', title], ['brief', head]] as const) {
-    if (!text || META.test(text)) continue;
+  for (const [where, said] of [['title', title], ['brief', head]] as const) {
+    if (!said || META.test(said)) continue;
+    const text = NOT_FAILURES.reduce((t, re) => t.replace(re, ' ; '), said);
     for (const [kind, re] of WORDS) {
       const m = re.exec(text);
       if (!m) continue;
