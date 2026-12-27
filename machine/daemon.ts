@@ -4337,7 +4337,7 @@ export class Daemon {
       root: this.cfg.root ? [this.cfg.root, ...(this.cfg.extraRoots ?? [])] : undefined,
       guard,
       first: this.ffuFirstStep(true, guard, `, alone ${why ?? `during a ${duringLow ? 'low pass past its own first step (w8603)' : 'pass that is not low'}`} (${trigger}${mode === 'on' ? '' : ', report-only'})`, trigger === 'critical'),
-      busyNow: (it) => this.cleanupBusyNow()(it),
+      busyNow: this.cleanupBusyNow(),
     });
     // The w6142 review: what the step alone frees shows in the clean-up history, not only in its log line.
     if (run && run.removed.length > 0) {
