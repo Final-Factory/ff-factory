@@ -15,6 +15,7 @@ echo one >"$root/migrate/stage/beast/data/uploads/s/a.png"
 echo keep >"$root/migrate/before-cutover-1/x"
 printf 'FFF_ROOT=%s\nFFF_USER=fff-no-such-user\n' "$root" >"$tmp/fff.conf"
 # No scope of systemd's: this runs without root.
+# shellcheck disable=SC2016 # the stub expands them
 printf '#!/usr/bin/env bash\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n' >"$tmp/bin/systemd-run"
 chmod +x "$tmp/bin/systemd-run"
 # lib.sh sets a PATH of its own.
