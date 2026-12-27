@@ -5,7 +5,7 @@
 
 import { gatesOf } from '../shared/blockers.ts';
 import { readsAsFfuWork } from '../shared/capacity.ts';
-import type { WorkItem } from '../shared/types.ts';
+import { atLeast, priorityRank, type WorkItem } from '../shared/types.ts';
 import { failureOf } from './failurePriority.ts';
 import { startProblem, capacityOrder } from './work.ts';
 
@@ -23,6 +23,8 @@ export const OPEN_PR_TRICKLE_MS = 15 * 60_000;
 export const OPEN_PR_PENDING_MS = 24 * 60 * 60_000;
 /** A request free to start this long without starting (its computers are busy) no longer keeps the place from the next one. */
 export const OPEN_PR_TURN_MS = 30 * 60_000;
+/** One held this long since its turn or its last release gets a new turn, so none waits for good behind one that cannot start. */
+export const OPEN_PR_TURN_AGAIN_MS = 2 * 60 * 60_000;
 
 /** The most held requests one look lets go: the rest go in the next minutes, highest first. */
 export const OPEN_PR_RELEASES = 25;
@@ -171,7 +173,7 @@ export const firstStart = (w: WorkItem): number | undefined => {
 
 /**
  * What one repository may start now. `of` is every open request for it; `candidates` those of them the limit places (not
- * exempt); `turns` how long each has been free to start without starting.
+ * exempt); `turns` how long each has been free to start without starting; `last` when each had its turn or was last let go.
  */
 export function planOpenPrs(x: {
   key: string;
@@ -182,6 +184,7 @@ export function planOpenPrs(x: {
   candidates: readonly WorkItem[];
   underWay: (id: string) => boolean;
   turns: ReadonlyMap<string, number>;
+  last: ReadonlyMap<string, number>;
 }): OpenPrPlan {
   const { key, limit: { repo, limit }, count, now } = x;
   const starting = x.of.filter((w) => !hadWorker(w) && x.underWay(w.id));
@@ -213,11 +216,11 @@ export function planOpenPrs(x: {
   // One let go before stays free while there is any room: held again for the next one's turn, it would go back and forth
   // between Blocked and Queued for as long as every computer is busy.
   const kept = room ? order.filter((w) => had(w) && !heldOn(w)) : [];
-  // The least tried goes first (each release adds to its turn), or the first of them would take every place left.
-  const again = order
-    .filter((w) => had(w) && heldOn(w))
-    .sort((a, b) => x.turns.get(a.id)! - x.turns.get(b.id)!)
-    .slice(0, Math.max(0, room - kept.length));
+  // By priority, then the least recently let go. One kept free takes a place only from those of its priority or lower.
+  const again: WorkItem[] = [];
+  for (const w of order.filter((o) => had(o) && heldOn(o)).sort((a, b) => priorityRank(b.priority) - priorityRank(a.priority) || (x.last.get(a.id) ?? 0) - (x.last.get(b.id) ?? 0))) {
+    if (kept.filter((k) => atLeast(k.priority, w.priority)).length + again.length < room) again.push(w);
+  }
   const free = new Set([...order.filter((w) => !had(w)).slice(0, room), ...kept, ...again].map((w) => w.id));
   return { repo, limit, room, free, what, ...(unknown ? { unknown } : {}) };
 }

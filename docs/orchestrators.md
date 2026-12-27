@@ -1755,7 +1755,9 @@ work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrato
   way, a request started in the last 24 hours with no pull request, and one whose pull request is newer than the count. So
   one merge frees one start. Places go by priority, then age. A request free to start for 30 minutes that found no computer
   stops keeping the next one from trying, and stays Queued itself while there is any room; every start checks the limit
-  again, so many Queued never start past it. With no room left all are held again, and they take turns anew. A request's
+  again, so many Queued never start past it. With no room left all are held again. When there is room
+  again, those that had their turn go by priority, then the least recently let go, beside those that had none; one held two
+  hours since gets a new turn, so none waits for good behind one that cannot start. A request's
   log has its first hold and first turn only. One look, each minute, lets at most 25 go, so a raised limit or `"off"` never
   starts everything at once.
 - **The count** is read by the CI metrics collector (`server/ciMetricsCollect.ts`) at its look every 5 minutes, one page
@@ -1766,7 +1768,7 @@ work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrato
   `start_agent`, `message_agent` or `decide_work queue`. That passes the limit for that request only, and only when it
   has no other gate: words given for another gate do not. "Start now" on a delegation passes it too.
 
-The 24 hours, 30 minutes, hour and 15 minutes are judgments, constants at the top of `server/openPrLimit.ts`.
+The 24 hours, two hours, 30 minutes, hour and 15 minutes are judgments, constants at the top of `server/openPrLimit.ts`.
 
 ### A repo-wide CI hold (w7945)
 

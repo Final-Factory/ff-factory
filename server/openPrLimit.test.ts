@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import type { WorkBlocker, WorkItem } from '../shared/types.ts';
 import { blockerProblem } from '../shared/blockers.ts';
 import { BlockerWatch } from './blockerWatch.ts';
+import { LedgerSweep } from './ledgerSweep.ts';
 import {
   DEFAULT_OPEN_PR_LIMIT, hadWorker, limitedRepoOf, OPEN_PR_COUNT_OLD_MS, OPEN_PR_PENDING_MS, OPEN_PR_TRICKLE_MS, OPEN_PR_TURN_MS,
   openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, readOpenPrLimit, waitedOnByStarted, type OpenPrCount,
@@ -32,7 +33,7 @@ const plan = (o: { open?: number; count?: OpenPrCount; of: WorkItem[]; limit?: n
     key: KEY, limit: { repo: FFU, limit: o.limit ?? 25 }, now: NOW, of: o.of,
     count: 'count' in o ? o.count : { at: ago(MIN), open: o.open!, newest: 3000 },
     candidates: o.of.filter((w) => openPrCandidate(w) && !openPrExempt(w, NONE) && !o.underWay?.includes(w.id)),
-    underWay: (id) => !!o.underWay?.includes(id), turns: o.turns ?? new Map(),
+    underWay: (id) => !!o.underWay?.includes(id), turns: o.turns ?? new Map(), last: new Map(),
   });
 
 test('w11690: Final-Factory/ffu has 25 by default, no other repository has a limit, and the setting overrides either', () => {
@@ -470,4 +471,86 @@ test('w11690: a New request let go again counts as undecided from then, not from
     e.o.openPrPass();
     assert.deepEqual([e.status('w1'), Date.parse(e.store.work.get('w1')!.undecided!.since)], ['new', e.at.now]);
   }
+});
+
+/** `counted`, with one look a minute, and `begin`: ordinary request `id` starts and is finished a look later. */
+function minutes(t: Parameters<typeof setup>[0], open: number) {
+  const e = counted(t, open);
+  const look = (to = e.at.open!) => {
+    e.at.open = to;
+    e.at.countAt = e.at.now += MIN;
+    return e.o.openPrPass().map(([id]) => id);
+  };
+  const begin = (id: string) => {
+    e.start(id);
+    look();
+    e.store.putWork({ ...e.store.work.get(id)!, status: 'done' });
+  };
+  return { ...e, look, begin };
+}
+
+test('w11690: an urgent request that had its turn is let go at every place, however many ordinary ones had theirs', (t) => {
+  const e = minutes(t, 24);
+  putRequests(e.store, [row(1, { priority: 'urgent' }), ...Array.from({ length: 6 }, (_, i) => row(i + 2))]);
+  for (let n = 0; n < 31 * 7; n++) e.look(24);
+  putRequests(e.store, Array.from({ length: 10 }, (_, i) => row(i + 10)));
+  let next = 20;
+  for (let c = 0; c < 30; c++) {
+    putRequests(e.store, [row(next++)]);
+    e.look(25);
+    const went = e.look(24);
+    assert.ok(went.includes('w1'), `place ${c}: ${went.join()}`);
+    const fresh = went.find((id) => Number(id.slice(1)) >= 10);
+    if (fresh) e.begin(fresh);
+  }
+});
+
+test('w11690: ordinary requests kept free by a busy computer do not keep an urgent one held, though room never runs out', (t) => {
+  const e = minutes(t, 25);
+  putRequests(e.store, [row(1, { priority: 'urgent' }), row(2), row(3), row(4)]);
+  for (let n = 0; n < 130; n++) e.look(24);
+  e.look(25);
+  const w1 = e.store.work.get('w1')!;
+  e.store.putWork({ ...w1, priority: 'normal' });
+  putRequests(e.store, [row(8), row(9)]);
+  for (let n = 0; n < 5; n++) e.look(22);
+  const held = [...e.store.openWork.values()].filter((w) => w.status === 'blocked').map((w) => w.id);
+  assert.ok(held.length, 'some are still held');
+  const last = held.at(-1)!;
+  e.store.putWork({ ...e.store.work.get(last)!, priority: 'urgent' });
+  assert.ok(e.look(22).includes(last), `${last}, raised to urgent, goes at the next look`);
+});
+
+test('w11690: an urgent request is not held for good behind a frantic one that cannot start, with a steady backlog', (t) => {
+  const e = minutes(t, 24);
+  putRequests(e.store, [row(1, { priority: 'frantic' }), row(2, { priority: 'urgent' }), ...Array.from({ length: 5 }, (_, i) => row(i + 3))]);
+  let next = 10;
+  const w2: number[] = [];
+  for (let n = 0; n < 60 * 24; n++) {
+    e.look(24);
+    if (e.status('w2') === 'queued') w2.push(n);
+    if (n > 70 && n % 35 === 0) {
+      putRequests(e.store, [row(next++)]);
+      const free = [...e.store.openWork.values()].find((w) => w.status === 'queued' && w.priority === 'normal');
+      if (free) e.begin(free.id);
+    }
+  }
+  const gaps = [...w2, 60 * 24].map((n, i) => n - (w2[i - 1] ?? 0));
+  assert.ok(Math.max(...gaps) <= 4 * 60, `w2 waited ${Math.max(...gaps)} min for a place`);
+});
+
+test('w11690: the ledger cleanup does not stall a New request just let go after a day held', async (t) => {
+  const e = minutes(t, 25);
+  putRequests(e.store, [row(1, { status: 'new', queuedFor: undefined })]);
+  e.look(25);
+  e.look(24);
+  e.look(25);
+  e.at.now += 26 * 60 * MIN;
+  e.look(24);
+  assert.equal(e.status('w1'), 'new');
+  e.look(24);
+  const sweep = new LedgerSweep({ cfg: e.cfg, store: e.store, orchestrators: e.o, repos: async () => [], prs: async () => [], viewPr: async () => undefined, resume: () => {}, limitsClear: () => true, appRepo: async () => undefined, portalSha: () => undefined, daemons: () => [], contains: async () => undefined, now: () => e.at.now } as any);
+  t.after(() => sweep.close());
+  await sweep.run();
+  assert.equal(e.status('w1'), 'new');
 });

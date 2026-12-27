@@ -792,7 +792,8 @@ export class LedgerSweep {
   }
 
   private lastActivity(w: WorkItem, workers: readonly SessionInfo[]): number {
-    return Math.max(Date.parse(w.updatedAt) || 0, ...workers.map((s) => Date.parse(s.lastActivityAt) || 0));
+    // A release under the open pull request limit leaves updatedAt alone (w11690); its end of the hold is activity.
+    return Math.max(Date.parse(w.updatedAt) || 0, w.gateEndedAt ?? 0, ...workers.map((s) => Date.parse(s.lastActivityAt) || 0));
   }
 
   /**

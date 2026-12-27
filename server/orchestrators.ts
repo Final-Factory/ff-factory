@@ -141,7 +141,7 @@ import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, result
 import { SLOT_GRANT_MS, promisesSlot, withoutSlotPromise } from './ffuSlotWait.ts';
 import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
-import { firstStart, hadWorker, limitedRepoOf, OPEN_PR_RELEASES, OPEN_PR_TURN_MS, openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, waitedOnByStarted, type OpenPrCount, type OpenPrPlan } from './openPrLimit.ts';
+import { firstStart, hadWorker, limitedRepoOf, OPEN_PR_RELEASES, OPEN_PR_TURN_AGAIN_MS, OPEN_PR_TURN_MS, openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, waitedOnByStarted, type OpenPrCount, type OpenPrPlan } from './openPrLimit.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
 import { LET_GO, PLACES_SLICE, runSliced, runWhole, type Steps } from './slices.ts';
@@ -12476,6 +12476,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   openPrCount?: (repo: string) => OpenPrCount | 'off' | undefined;
   /** How long each request has been free to start under the limit without starting. */
   private readonly openPrTurns = new Map<string, number>();
+  /** When each had its turn, or was last let go. */
+  private readonly openPrLast = new Map<string, number>();
   private openPrPassAt?: number;
   private readonly openPrSaid = new Map<string, string>();
 
@@ -12514,7 +12516,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const facts = this.trunkFixFacts(limit.repo);
       for (const w of of) exempt.set(w.id, openPrExempt(w, { waitedOn, fixesTrunk: () => this.isTrunkFixWork(w, limit.repo, undefined, undefined, facts) }));
       const candidates = of.filter((w) => !exempt.get(w.id) && (w.id === starting || openPrCandidate(w)) && !underWay(w.id));
-      const plan = planOpenPrs({ key, limit, count: counts.get(key), now: this.now().getTime(), of, candidates, underWay, turns: this.openPrTurns });
+      const plan = planOpenPrs({ key, limit, count: counts.get(key), now: this.now().getTime(), of, candidates, underWay, turns: this.openPrTurns, last: this.openPrLast });
       all.set(key, { plan, candidates });
     }
     return {
@@ -12618,12 +12620,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * OPEN_PR_RELEASES a look, since each works the plans out again (a raised limit that freed 400 at once took 6.5 s).
    */
   openPrPass(): [string, string][] {
+    for (const [id, turn] of this.openPrTurns) {
+      if (turn < OPEN_PR_TURN_MS || this.store.work.get(id)?.status !== 'blocked') continue;
+      if (this.now().getTime() - (this.openPrLast.get(id) ?? 0) >= OPEN_PR_TURN_AGAIN_MS) this.openPrTurns.delete(id);
+    }
     const plans = this.openPrPlans() ?? { of: () => undefined, all: new Map<string, { plan: OpenPrPlan; candidates: WorkItem[] }>() };
     const now = this.now().getTime();
     const since = Math.min(OPEN_PR_TURN_MS / 10, Math.max(0, now - (this.openPrPassAt ?? now)));
     this.openPrPassAt = now;
     const candidates = new Set([...plans.all.values()].flatMap((x) => x.candidates.map((w) => w.id)));
-    for (const id of this.openPrTurns.keys()) if (!candidates.has(id)) this.openPrTurns.delete(id);
+    for (const turns of [this.openPrTurns, this.openPrLast]) for (const id of turns.keys()) if (!candidates.has(id)) turns.delete(id);
     for (const w of this.store.openWork.values()) {
       const at = hadWorker(w) && !w.firstStartAt ? firstStart(w) : undefined;
       if (at === undefined || !plans.of(w)) continue;
@@ -12631,14 +12637,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.store.putWork(w);
     }
     for (const [key, { plan, candidates: of }] of plans.all) {
-      // All had their turn: it begins again for those held since, so none waits for good behind the first.
-      if (of.every((w) => (this.openPrTurns.get(w.id) ?? 0) >= OPEN_PR_TURN_MS)) for (const w of of) if (w.status === 'blocked') this.openPrTurns.delete(w.id);
       for (const w of of) {
         if (!plan.free.has(w.id)) this.holdOnOpenPrs(w, plan);
         else if (w.status !== 'blocked') {
-          // Time counts up to one turn: past it only releases add, so those that had theirs alternate.
           const had = this.openPrTurns.get(w.id) ?? 0;
-          if (had < OPEN_PR_TURN_MS) this.openPrTurns.set(w.id, Math.min(OPEN_PR_TURN_MS, had + since));
+          if (had < OPEN_PR_TURN_MS && had + since >= OPEN_PR_TURN_MS) this.openPrLast.set(w.id, now);
+          this.openPrTurns.set(w.id, had + since);
         }
       }
       const said = plan.unknown ?? plan.what;
@@ -12657,11 +12661,15 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (gates.length > 1) this.dropOpenPrGate(w, 'it waits on something else first; the limit is looked at again after that');
       else if (!at || at.exempt || !at.candidate) this.releaseOpenPr(w, at?.exempt ?? 'no limit applies to it now');
       else if (at.plan.free.has(w.id)) {
-        this.openPrTurns.set(w.id, (this.openPrTurns.get(w.id) ?? 0) + 60_000);
+        this.openPrLast.set(w.id, now);
         this.releaseOpenPr(w, `it is its turn: ${at.plan.what}`, true);
       }
       else continue;
       did.push([w.id, `no longer held on open pull requests${at?.exempt ? ` (${at.exempt})` : ''}`]);
+    }
+    // All had their turn: those still held begin again. Last, so that no release is read against turns it was not made by.
+    for (const { candidates: of } of plans.all.values()) {
+      if (of.every((w) => (this.openPrTurns.get(w.id) ?? 0) >= OPEN_PR_TURN_MS)) for (const w of of) if (w.status === 'blocked') this.openPrTurns.delete(w.id);
     }
     return did;
   }
