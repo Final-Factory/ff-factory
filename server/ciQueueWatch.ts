@@ -4,7 +4,7 @@
 // held-back ones as runners free, on today's trunk. Never throws; a failed read does nothing this look (fail open).
 import type { CiQueueCancel, CiQueueEntry, CiQueueState, WorkPriority } from '../shared/types.ts';
 import { isTemporaryGithubError, type Runner } from './githubTokens.ts';
-import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, EARLY_CONFLICT_WAKES_PER_LOOK, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, ONCE_GREEN_READS_PER_LOOK, QUEUE_LOOK_MS, admitRetryMs, cancelOf, ciEarlyConflictFrontLimit, ciOnceGreenFirstOn, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, matchesCancelledRun, needsPool, heldSinceOf, isMootRead, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand, type QueueFailing, pickReason, pickText } from './ciQueue.ts';
+import { ADMIT_DROP_MS, ADMIT_GRACE_MS, CANCEL_MEMORY_MS, CONFLICT_PASSOVER_MAX, EARLY_CONFLICT_COOLDOWN_MS, EARLY_CONFLICT_MAX_WAKES, EARLY_CONFLICT_WAKES_PER_LOOK, FILE_FETCH_BUDGET_PER_LOOK, MAX_CONFLICT_BACKFILLS, IN_USE_WAKE_MS, ONCE_GREEN_READS_PER_LOOK, QUEUE_LOOK_MS, admitRetryMs, cancelOf, ciEarlyConflictFrontLimit, ciOnceGreenFirstOn, ciQueueConflictsMode, ciQueueScaleMode, entryOf, leads, matchesCancelledRun, needsPool, heldSinceOf, isMootRead, placeOf, poolOf, queueAlive, queueLine, queuePlan, sameSha, heldBackText, type QueueCand, type QueueFailing, pickReason, pickText } from './ciQueue.ts';
 import { REPO_CI, behindTrunk, cancelRun, isTrunkMergeOf, onceGreen, type OnceGreen, orgRunners, prFilePaths, prHead, prOfRun, prsMergeable, rerunRun, reservedRunners, runJobs, runOf, runsOfHead, trunkTip, unfinishedRuns, updateBranch, workflowOf, type ActionsRun, type ActionsRunner, type RepoCi } from './repoCi.ts';
 import { isRevertBranch } from './trunkHold.ts';
 
@@ -36,6 +36,8 @@ export interface CiQueueLedger {
   moveCiHead(ref: string, from: string, to: string, opts?: { by?: 'ci-queue' | 'fresh-before-merge'; recheck?: boolean }): void;
   /** Merging the trunk in conflicted: wake the requests waiting on `ref` with `why`. */
   wakeCiWait(ref: string, why: string): string[];
+  /** w11691: why the trunk may not be merged into `ref`'s branch now (its worker is in a turn, or has unpushed commits). */
+  branchInUse?: (ref: string, head: string) => { why: string } | undefined;
   /** w11660: the pull request gate runs of `repo` that failed on a break of the trunk. */
   trunkBreakRuns?: (repo: string) => ReadonlySet<number>;
   /** w10234: PR numbers of open automatic batch-revert PRs in `repo` (first in the CI queue). */
@@ -75,7 +77,7 @@ const iso = (t: number) => new Date(t).toISOString();
 const ALREADY_STARTED = /expected.head.sha|already running/i;
 /** w10856: `e` was started (or its worker has it): nothing is left of its failed tries. */
 const started = (e: CiQueueEntry) => {
-  for (const k of ['tries', 'retryAt', 'lastError', 'asked'] as const) delete e[k];
+  for (const k of ['tries', 'retryAt', 'lastError', 'asked', 'inUseSince'] as const) delete e[k];
 };
 
 export class CiQueueWatch {
@@ -404,11 +406,20 @@ export class CiQueueWatch {
       if (mine) {
         e = entryOf(mine, w.ref);
         s.entries.push(e);
-        this.log(`${w.ref} ${w.request}: back in the queue, waiting since ${e.since.slice(11, 16)}Z (${e.why === 'queue' ? 'the queue' : e.why} ${e.moot ? 'waited out the trunk break it failed on' : `cancelled run ${e.run || 'not known yet'}`})`);
+        this.log(`${w.ref} ${w.request}: back in the queue, waiting since ${e.since.slice(11, 16)}Z (${e.why === 'queue' ? 'the queue' : e.why}${e.moot ? ': what it failed on is fixed on the trunk' : ` cancelled run ${e.run || 'not known yet'}`})`);
       }
       const since = Math.min(Date.parse(w.at) || now, e ? Date.parse(e.since) || now : now);
       if (e && !e.conflict && wh && (sameSha(wh, e.head) || (e.from && sameSha(wh, e.from)))) {
         const queued = gate.find((r) => r.status !== 'in_progress' && r.head_sha && sameSha(r.head_sha, e.head));
+        // w11691: its turn came while its branch was in use: it takes no other's turn until that ends, and wakes its worker after an hour.
+        const use = e.inUseSince && !queued ? this.d.ledger.branchInUse?.(e.ref, e.head) : undefined;
+        if (!use) delete e.inUseSince;
+        else if (now - Date.parse(e.inUseSince!) >= IN_USE_WAKE_MS) {
+          delete e.inUseSince;
+          const woke = this.d.ledger.wakeCiWait(w.ref, `${w.ref}: FF Factory's CI queue would start its CI, but ${use.why}, for an hour now, so it does not merge ${c.trunk} into the branch: push what you have (ff-pr push --merge-base), and block on CI again`);
+          this.log(`${w.ref}: ${use.why}; woke ${woke.join(', ') || 'nobody'}`);
+          continue;
+        }
         cands.push({
           ref: w.ref,
           pr: w.pr,
@@ -419,7 +430,7 @@ export class CiQueueWatch {
           ...(w.priority ? { priority: w.priority } : {}),
           since,
           ...(e.admittedAt ? { admitted: true } : {}),
-          ...(!e.admittedAt && !queued && (unsettled.has(e) || (e.retryAt && Date.parse(e.retryAt) > now)) ? { backoff: true } : {}),
+          ...(!e.admittedAt && !queued && (use || unsettled.has(e) || (e.retryAt && Date.parse(e.retryAt) > now)) ? { backoff: true } : {}),
           ...(e.passovers ? { passovers: e.passovers } : {}),
           ...(w.trunkFix ? { trunkFix: true } : {}),
           ...(w.recheck ? { recheck: true } : {}),
@@ -611,6 +622,15 @@ export class CiQueueWatch {
       let asked: CiQueueEntry['asked'];
       try {
         const behind = await behindTrunk(gh, c, x.head);
+        // w11691: a branch never moves under its worker: the entry keeps its place, and from the next look on takes no turn (inUse, step 3).
+        const use = behind === 0 ? undefined : this.d.ledger.branchInUse?.(x.ref, x.head);
+        if (use) {
+          e.inUseSince = iso(now);
+          this.log(`admit ${x.ref}: ${use.why}, so ${c.trunk} is not merged into it now; it keeps its place`);
+          save();
+          continue;
+        }
+        delete e.inUseSince;
         // Saved as admitted before GitHub is asked, so a portal stopped in between follows the merged head on its next start;
         // had GitHub not been asked yet, the entry runs out (ADMIT_GRACE_MS, ADMIT_DROP_MS) and `cancelled` re-queues it.
         delete e.passovers;

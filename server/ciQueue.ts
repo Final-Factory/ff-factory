@@ -86,6 +86,8 @@ export const FILE_FETCH_BUDGET_PER_LOOK = 12;
 export const RECHECK_ALONE_MS = 30 * 60_000;
 /** w10758: max extra held-back candidates tried per look when admission-time updateBranch hits a conflict. */
 export const MAX_CONFLICT_BACKFILLS = 4;
+/** w11691: a branch in use (branchInUse: its worker's turn, or commits not pushed) this long wakes its worker: nothing else would. */
+export const IN_USE_WAKE_MS = 60 * 60_000;
 
 export type CiQueueConflictsMode = 'off' | 'early' | 'on';
 
@@ -499,7 +501,7 @@ export function heldBackText(ref: string, p: { place: number; of: number; entry:
   if (e.conflict) return `${ref}: held back in FF Factory's CI queue; merging the trunk in conflicted (${e.conflict}): resolve, ff-pr push, and block on CI again`;
   if (e.admittedAt) return `${ref}: admitted from FF Factory's CI queue at ${e.admittedAt.slice(11, 16)}Z (${e.how === 'merged' ? 'the trunk merged in, a fresh run starting' : 'its run re-run'})`;
   const by = e.why === 'queue' ? 'no free runner' : `held by ${e.why}`;
-  const again = e.retryAt ? `; GitHub failed to start it (${e.tries ?? 1} so far), tried again from ${e.retryAt.slice(11, 16)}Z` : '';
+  const again = e.inUseSince ? "; its turn came, and it waits for its worker's turn to end or its commits to be pushed" : e.retryAt ? `; GitHub failed to start it (${e.tries ?? 1} so far), tried again from ${e.retryAt.slice(11, 16)}Z` : '';
   return `${ref}: ${HELD_BACK}${p.place} of ${p.of} (${by}, since ${e.since.slice(11, 16)}Z)${again}; it starts on today's trunk when admitted: do not re-run it`;
 }
 

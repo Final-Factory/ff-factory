@@ -132,7 +132,7 @@ export function holderOf(h: Pick<CiHold, 'id'>): string {
 /** The hint a worker woken for cancelled runs gets while a hold holds its repo (a request that also waited on other things). */
 export function heldNote(h: CiHold): string {
   if (waitsForTrunk(h))
-    return ` Its runs were cancelled, not failed, and on purpose: PR CI on ${h.repo} is held for ${holdWaitsFor(h)} (${h.id}, ${h.by}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"). Do not re-run, re-push, merge ${trunkOf(h)} again or dispatch its CI now: block on its CI again (blocked_on), and FF Factory holds that wait until the hold clears, then wakes you once to merge ${trunkOf(h)} and push (\`ff-pr push --merge-base\`).`;
+    return ` Its runs were cancelled, not failed, and on purpose: PR CI on ${h.repo} is held for ${holdWaitsFor(h)} (${h.id}, ${h.by}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"). Do not re-run, re-push, merge ${trunkOf(h)} again or dispatch its CI now: block on its CI again (blocked_on), and FF Factory holds that wait until the hold clears, then ${repoCi(h.repo)?.queue.mode === 'on' ? `merges ${trunkOf(h)} in and starts your CI itself; a conflict or a red run wakes you` : `wakes you once to merge ${trunkOf(h)} and push (\`ff-pr push --merge-base\`)`}.`;
   return ` Its runs were cancelled, not failed, and on purpose (if its log says a job hit its time limit, it hung: that is yours to fix): ${h.by} holds PR CI on ${h.repo} until ${prList(h.prs)} merge (${h.id}: "${h.why.length > 120 ? `${h.why.slice(0, 119)}…` : h.why}"). Do not re-run, re-push or dispatch its CI now: block on its CI again (blocked_on), and FF Factory holds that wait until the hold clears and then gives it back.`;
 }
 
