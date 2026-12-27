@@ -7,6 +7,7 @@ import { tokenKey, usageEnv } from './usage.ts';
 import { poolLimits, reserveOf, reserveReason, type PoolLimits, type Reserve } from './tokenPool.ts';
 import { noSessionLimit, type PlanUsage } from '../shared/types.ts';
 import { maybeTokenShape, redactTokenShapes, secretEnvNames } from '../shared/secretShapes.ts';
+import { projectNow, type ProjectRun } from './projectRun.ts';
 
 /**
  * Secrets agents may set but nobody may read back (set_app_config's write-only keys): FFBox's connector token (the Claude
@@ -42,9 +43,15 @@ const lastFour = (m: string) => m.slice(-4);
 export const MIN_SECRET_LENGTH = 8;
 /** From this length a mask shows the value's last four characters; a shorter value's mask shows none (4 of 8 is half of it). */
 export const SHOW_LAST4_FROM = 16;
-/** Values kept: the newest first. Each daemon learns a run's secrets at every launch, so the set is small (tens). */
+/** Values kept for each project: the newest first. Each daemon learns a run's secrets at every launch, so the set is small (tens). */
 const MAX_VALUES = 2000;
 
+/**
+ * What each project taught (w11567, step 3e; the process's own record while it has one): one project's many values never push out
+ * another's. Text is masked by all of them, whoever's it is: a log or a file of the computer may hold any project's.
+ */
+const byProject = new Map<ProjectRun, string[]>();
+/** The values of every project. */
 let knownValues: string[] = [];
 /** Bumped whenever a value is learnt that was not known: the transcript scrubbers (server/cliScrub.ts) scan again for it. */
 let valuesVersion = 0;
@@ -87,7 +94,8 @@ function valueMatcher() {
 
 function setValues(values: string[], recent = false) {
   const before = new Set(knownValues);
-  knownValues = values;
+  byProject.set(projectNow(), values);
+  knownValues = byProject.size === 1 ? values : [...new Set([...byProject.values()].flat())];
   matcher = byteMatcher = null;
   const fresh = values.filter((v) => !before.has(v));
   if (fresh.length) {
@@ -100,7 +108,7 @@ function setValues(values: string[], recent = false) {
 
 const usable = (v: unknown): v is string => typeof v === 'string' && v.length >= MIN_SECRET_LENGTH;
 
-/** The values to redact, replacing the ones known (the portal, from its vault at each load and change). */
+/** The values to redact, replacing the ones this project taught (the portal, from its vault at each load and change). */
 export function registerSecretValues(values: readonly string[]) {
   setValues([...new Set(values.filter(usable))].slice(0, MAX_VALUES));
 }
@@ -111,8 +119,9 @@ export function registerSecretValues(values: readonly string[]) {
  * and the scrubbers need not look back for them.
  */
 export function addSecretValues(values: readonly string[], o: { recent?: boolean } = {}): number {
-  const fresh = [...new Set(values.filter(usable))].filter((v) => !knownValues.includes(v));
-  return fresh.length ? setValues([...fresh, ...knownValues].slice(0, MAX_VALUES), o.recent) : 0;
+  const own = byProject.get(projectNow()) ?? [];
+  const fresh = [...new Set(values.filter(usable))].filter((v) => !own.includes(v));
+  return fresh.length ? setValues([...fresh, ...own].slice(0, MAX_VALUES), o.recent) : 0;
 }
 
 /**
