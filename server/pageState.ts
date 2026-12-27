@@ -51,6 +51,7 @@ export const PAGE_OMITTED_WORK_FIELDS = [
   'unattributedAs',
   'humanAsked',
   'askedFromRecord',
+  'portalAsk',
   'reopenedAt',
   'declineOverride',
   'finalOutcome',

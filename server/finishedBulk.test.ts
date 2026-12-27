@@ -111,7 +111,7 @@ const EXPECTED = ['after/run1/Player.log', 'after/run1/published.png', 'after/ru
 test("w2223: a finished worker's rebuildable bulk goes; unpushed work, unpublished evidence and an open request's folder stay", async (t) => {
   const { root, tmp, done, open, published } = await fixture(t);
   const guard: CleanupGuard = { keep: [], inUse: [], resumable: [done, open], home: path.join(root, 'home') };
-  const p = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [tmp], guard, procs: [], settings, now: NOW, finished: [done], published });
+  const p = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [tmp], guard, procs: [], settings, now: NOW, finished: [done], finishedTold: [done], published });
   const fromDone = p.items.filter((i) => i.inSession === done).map((i) => rel(done, i.path)).sort();
   assert.deepEqual(fromDone, EXPECTED);
   for (const i of p.items.filter((i) => i.rule === 'finished-session-bulk')) assert.match(i.why, /finished worker/);
@@ -136,13 +136,13 @@ test('w2223: a finished worker written within the day keeps its bulk, unless dis
   const late = (NOW - 1 * HOUR) / 1000;
   for (const p of ['after/run3/late.log', 'after/run3', 'after', '.']) fs.utimesSync(path.join(done, p), late, late);
   const guard: CleanupGuard = { keep: [], inUse: [], resumable: [done], home: path.join(root, 'home') };
-  const calm = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [tmp], guard, procs: [], settings, now: NOW, finished: [done], published });
+  const calm = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [tmp], guard, procs: [], settings, now: NOW, finished: [done], finishedTold: [done], published });
   assert.deepEqual(calm.items.filter((i) => i.rule === 'finished-session-bulk'), []);
-  const low = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [tmp], guard, procs: [], settings, now: NOW, finished: [done], published, low: true });
+  const low = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [tmp], guard, procs: [], settings, now: NOW, finished: [done], finishedTold: [done], published, low: true });
   const taken = low.items.filter((i) => i.inSession === done).map((i) => rel(done, i.path)).sort();
   assert.deepEqual(taken, [...EXPECTED, 'after/run3'].sort());
   // A process naming the folder still holds it.
-  const named = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [tmp], guard, procs: [{ pid: 9, ppid: 1, cmd: `node ${done}/x.js` }], settings, now: NOW, finished: [done], published, low: true });
+  const named = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [tmp], guard, procs: [{ pid: 9, ppid: 1, cmd: `node ${done}/x.js` }], settings, now: NOW, finished: [done], finishedTold: [done], published, low: true });
   assert.deepEqual(named.items.filter((i) => i.rule === 'finished-session-bulk'), []);
 });
 
@@ -163,7 +163,11 @@ test('w2223: ff-leftovers folders lists a finished worker\'s bulk as DELETE insi
   };
   const rows = await planFolders(facts, { now: NOW, sizes: 'none', published });
   const del = rows.filter((r) => r.verdict === 'delete').map((r) => rel(done, r.path)).sort();
-  assert.deepEqual(del, EXPECTED);
+  // The facts do not say who was told that their files go, so the list is the daemon's for a worker that was not (w11687).
+  const guard: CleanupGuard = { keep: [], inUse: [], resumable: [done, open], home: path.join(root, 'home') };
+  const untold = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [tmp], guard, procs: [], settings, now: NOW, finished: [done], finishedTold: [], published });
+  assert.deepEqual(del, untold.items.filter((i) => i.inSession === done).map((i) => rel(done, i.path)).sort());
+  assert.ok(del.includes('w2093-head') && !del.includes('bench.log'), 'a pushed clone goes, a loose log stays');
   assert.ok(rows.some((r) => r.path === done && r.verdict === 'keep'));
   assert.ok(rows.some((r) => r.path === open && r.verdict === 'keep'));
   assert.ok(!rows.some((r) => within(r.path, open) && r.path !== open));

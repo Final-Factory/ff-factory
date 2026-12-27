@@ -1,4 +1,5 @@
 import { moveRescueConfigError, type MoveRescueConfig } from './moveRescue.ts';
+import { readOpenPrLimit } from './openPrLimit.ts';
 import { lightCapConfigError, type LightFolderCapConfig } from './lightCap.ts';
 import { checkoutPinConfigError, type CheckoutPinConfig } from './checkoutPin.ts';
 import { portalSshConfigError, type PortalSshConfig } from './machineSsh.ts';
@@ -48,7 +49,13 @@ export const SETTABLE_KEYS = [
   // The continuous clean-up's pace and soft threshold, on this host and on the machines (optional `machine`).
   'hostGuard.cleanup.everyMinutes',
   'hostGuard.cleanup.softFreeGB',
-  // The portal's pictures and videos of idle conversations (w2268, server/mediaRetention.ts): days, 0 never.
+  // The one rule for large files nothing uses (w11647, server/retention.ts): the days, the switch that lets it delete, its hourly batch.
+  'retention.days',
+  'retention.delete',
+  'retention.deleteOnComputers',
+  'retention.batchMB',
+  'retention.batchFiles',
+  // This portal's own days for pictures, videos and recordings: 0 never.
   'hostGuard.cleanup.mediaDays',
   // The data guard's deleting of old chats (w11603, server/dataGuard.ts): how long they stay, from how full a disk they go, the
   // switch that keeps them all, and the pause after a project's move.
@@ -58,6 +65,7 @@ export const SETTABLE_KEYS = [
   'dataGuard.movePauseDays',
   'machines.cleanup.everyMinutes',
   'machines.cleanup.softFreeGB',
+  'machines.cleanup.steadySlotTrim',
   // The stale build and run output rules (w459, server/staleOutput.ts): this host's, and every machine's.
   'hostGuard.cleanup.staleOutput',
   'machines.cleanup.staleOutput',
@@ -106,6 +114,9 @@ export const SETTABLE_KEYS = [
   'portalSsh',
   'tmpWriteFence',
   'ffuSlotFence',
+  // w11665: a worker's call whose guard hit an error of its own: "on" (unset: refused) or "warn" (let through: the recovery
+  // switch); null puts back "on".
+  'guardErrors',
   // w8067: a Windows worker's rm -r of a folder holding a junction: "on" (unset: refused, with the rd command) or "warn"
   // (only warned: the recovery switch); null puts back "on".
   'junctionRmFence',
@@ -134,6 +145,7 @@ export const SETTABLE_KEYS = [
   'ciFreshRecheckMax',
   // w11479: the text check for a changed type the other side's new code uses, before an ffu merge ("on" unset; "off" disables at once).
   'ciClashCheck',
+  'ciStaleFilesCheck',
   'lightFolderCap',
   'folderSaves',
   'looseAttachments',
@@ -242,6 +254,9 @@ export const SETTABLE_KEYS = [
   // What the minute audit does with a machine exclusion that cites no live reason (w6754, docs/machines.md "Placing work"):
   // warn (the default: it logs), enforce (it drops it and re-queues the request) or off.
   'placement.exclusions',
+  // The open pull requests a repository may have before no new request starts there (w11690, docs/orchestrators.md "The open
+  // pull request limit"); unset: Final-Factory/ffu 25, every other repository none. "off" lifts one.
+  'placement.openPrLimit',
   // When the orchestrators compact their conversations by themselves (w535, server/autoCompact.ts): the context in
   // tokens, and a turn's cost in USD. 0 turns either trigger off.
   'orchestrator.compactAtTokens',
@@ -290,7 +305,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['cardReview', 'opsReadOnlyGuard', 'live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'machines.githubVaultOnly', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['cardReview', 'opsReadOnlyGuard', 'live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'machines.githubVaultOnly', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'guardErrors', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'ciStaleFilesCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -802,6 +817,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === 'on' || value === 'off') return value;
       throw new Error('ciClashCheck is "on" (default: before an ffu merge, a type changed on one side and used in the other side\'s new code costs one more gate run, at most once per pull request on each merge route) or "off" (no such check, at once); null puts back "on" (w11479)');
     }
+    case 'ciStaleFilesCheck': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'off') return value;
+      throw new Error('ciStaleFilesCheck is "on" (default: before an ffu merge, a main that took 3 or more merges since the green gate and changed 2 or more of the same source files costs one more gate run, at most once per pull request on each merge route) or "off" (no such check, at once); null puts back "on" (w11697)');
+    }
     case 'folderSaves': {
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'warn' || value === 'off') return value;
@@ -845,6 +865,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'warn') return value;
       throw new Error('tmpWriteFence is "on" (refuse a worker shell write into /tmp or a system temp folder outside its own folders) or "warn" (only note it after it ran: the recovery switch); null puts back "on"');
+    }
+    case 'guardErrors': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'warn') return value;
+      throw new Error('guardErrors is "on" (refuse a worker\'s call whose guard hit an error of its own) or "warn" (let it through with a log line: the recovery switch); null puts back "on" (w11665)');
     }
     case 'ffuSlotFence': {
       if (value === undefined || value === null) return undefined;
@@ -1042,6 +1067,24 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'hostGuard.cleanup.staleOutput':
     case 'machines.cleanup.staleOutput':
       return checkStaleOutput(key, value);
+    case 'retention.days':
+    case 'retention.batchMB':
+    case 'retention.batchFiles': {
+      const n = Number(value);
+      const max = key === 'retention.days' ? 3650 : 10_000;
+      if (typeof value === 'boolean' || !Number.isInteger(n) || n < 1 || n > max) throw new Error(`${key} is a whole number from 1 to ${max}`);
+      return n;
+    }
+    case 'retention.delete': {
+      if (value === true || value === 'true') return true;
+      if (value === false || value === 'false') return false;
+      throw new Error(`${key} is true (large files nothing uses are deleted in small batches) or false (they are only listed)`);
+    }
+    case 'retention.deleteOnComputers': {
+      if (value === true || value === 'true') return true;
+      if (value === false || value === 'false') return false;
+      throw new Error(`${key} is true (old attachment copies and lab fixtures on the computers are deleted in small batches) or false (they are only listed)`);
+    }
     case 'hostGuard.cleanup.mediaDays': {
       const n = Number(value);
       if (!Number.isInteger(n) || n < 0 || n > 3650) throw new Error(`${key} is 0 (never) or a whole number of days from 1 to 3650`);
@@ -1069,6 +1112,9 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (typeof value === 'boolean' || value === '' || !Number.isInteger(n) || n < 0 || n > 60) throw new Error(`${key} is 0 (no pause) or a whole number of days from 1 to 60`);
       return n;
     }
+    case 'machines.cleanup.steadySlotTrim':
+      if (value === 'on' || value === 'off') return value;
+      throw new Error(`${key} is "on" (with steady_ffu, a released FFU slot's old build output goes when the disk is low or refused a take, also with staleOutput in dry-run) or "off"`);
     case 'hostGuard.cleanup.softFreeGB':
     case 'machines.cleanup.softFreeGB': {
       // The portal's at or below its warn level is fine (w1101: its default is warnFreeGB); above its critical level.
@@ -1203,6 +1249,8 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (Object.keys(out).length > 12) throw new Error(`${name} names at most 12 computers`);
       return Object.keys(out).length ? out : undefined;
     }
+    case 'placement.openPrLimit':
+      return readOpenPrLimit(value, cfg?.repo.url);
     case 'placement.minPriority': {
       // w1643, lothsahn: "If normal (all work), if high, high and urgent, if urgent, urgent only". normal is the default, so
       // it is not stored: a computer left out takes all work.
@@ -1385,7 +1433,7 @@ export function readBackSetting(cfg: Config, key: SettableKey, after: unknown): 
 export function setMachineAppConfigFields(file: string, cfg: Config, id: string, key: 'personPlay' | 'activityPause' | 'cleanup', value: Record<string, unknown>): void {
   const was = (key === 'personPlay' ? machinePersonPlay(cfg, id) : key === 'activityPause' ? machineActivityPause(cfg, id) : machineCleanupSettings(cfg, id)) as unknown as Record<string, unknown>;
   for (const [field, v] of Object.entries(value)) {
-    if (key === 'cleanup' && field === 'staleOutput') continue;
+    if (key === 'cleanup' && (field === 'staleOutput' || field === 'steadySlotTrim')) continue;
     if (JSON.stringify(was[field]) === JSON.stringify(v)) continue;
     setAppConfig(file, cfg, `machines.${key}.${field}` as SettableKey, v, { machine: id });
   }
@@ -1439,6 +1487,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   // enforce that locks the portal out) takes effect at once, with no restart.
   else if (key === 'portalSsh') cfg.portalSsh = v as PortalSshConfig | undefined;
   else if (key === 'tmpWriteFence') cfg.tmpWriteFence = v as 'warn' | 'on' | undefined;
+  else if (key === 'guardErrors') cfg.guardErrors = v as 'warn' | 'on' | undefined;
   else if (key === 'ffuSlotFence') cfg.ffuSlotFence = v as 'warn' | 'on' | undefined;
   else if (key === 'opsReadOnlyGuard') cfg.opsReadOnlyGuard = v as 'on' | 'off' | undefined;
   else if (key === 'junctionRmFence') cfg.junctionRmFence = v as 'warn' | 'on' | undefined;
@@ -1454,6 +1503,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'ciEarlyConflictFront') cfg.ciEarlyConflictFront = v as 'off' | 'on' | number | undefined;
   else if (key === 'ciFreshRecheckMax') cfg.ciFreshRecheckMax = v as number | undefined;
   else if (key === 'ciClashCheck') cfg.ciClashCheck = v as 'off' | 'on' | undefined;
+  else if (key === 'ciStaleFilesCheck') cfg.ciStaleFilesCheck = v as 'off' | 'on' | undefined;
   else if (key === 'privacyGuards') {
     if (v === undefined) delete cfg.privacyGuards;
     else cfg.privacyGuards = v as boolean;
@@ -1549,9 +1599,9 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
     else t[field] = v as number;
     cfg.timing = Object.keys(t).length ? t : undefined;
   }
-  else if (key === 'placement.prefer' || key === 'placement.avoid' || key === 'placement.hold' || key === 'placement.live' || key === 'placement.build' || key === 'placement.minPriority' || key === 'placement.spillAtPercent' || key === 'placement.exclusions') {
+  else if (key === 'placement.prefer' || key === 'placement.avoid' || key === 'placement.hold' || key === 'placement.live' || key === 'placement.build' || key === 'placement.minPriority' || key === 'placement.spillAtPercent' || key === 'placement.exclusions' || key === 'placement.openPrLimit') {
     const p = { ...cfg.placement };
-    const field = key === 'placement.exclusions' ? 'exclusions' : key === 'placement.spillAtPercent' ? 'spillAtPercent' : key === 'placement.prefer' ? 'prefer' : key === 'placement.avoid' ? 'avoid' : key === 'placement.live' ? 'live' : key === 'placement.build' ? 'build' : key === 'placement.minPriority' ? 'minPriority' : 'hold';
+    const field = key === 'placement.openPrLimit' ? 'openPrLimit' : key === 'placement.exclusions' ? 'exclusions' : key === 'placement.spillAtPercent' ? 'spillAtPercent' : key === 'placement.prefer' ? 'prefer' : key === 'placement.avoid' ? 'avoid' : key === 'placement.live' ? 'live' : key === 'placement.build' ? 'build' : key === 'placement.minPriority' ? 'minPriority' : 'hold';
     const split = field === 'hold' ? splitHold(v) : undefined;
     if (v === undefined) delete p[field];
     else (p as Record<string, unknown>)[field] = split ? split.hold : v;
@@ -1590,8 +1640,18 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'usagePollMinutes') cfg.usagePollMinutes = (v as number | undefined) ?? DEFAULT_USAGE_POLL_MINUTES;
   else if (key === 'hostGuard.cleanup.everyMinutes') cfg.hostGuard.cleanup.everyMinutes = (v as number | undefined) ?? DEFAULT_CLEANUP.everyMinutes;
   else if (key === 'hostGuard.cleanup.softFreeGB') cfg.hostGuard.cleanup.softFreeGB = (v as number | undefined) ?? DEFAULT_CLEANUP.softFreeGB;
-  // Live: the next clean-up pass reads it (index.ts, the host's pass).
-  else if (key === 'hostGuard.cleanup.mediaDays') cfg.hostGuard.cleanup.mediaDays = (v as number | undefined) ?? DEFAULT_CLEANUP.mediaDays;
+  // Live: the large-file rule reads its settings at each pass, and `delete` before every file (server/largeFiles.ts).
+  else if (key === 'hostGuard.cleanup.mediaDays') {
+    if (v === undefined) delete cfg.hostGuard.cleanup.mediaDays;
+    else cfg.hostGuard.cleanup.mediaDays = v as number;
+  }
+  else if (key === 'retention.days' || key === 'retention.delete' || key === 'retention.deleteOnComputers' || key === 'retention.batchMB' || key === 'retention.batchFiles') {
+    const r: Record<string, unknown> = { ...cfg.retention };
+    const field = key.slice('retention.'.length);
+    if (v === undefined) delete r[field];
+    else r[field] = v;
+    cfg.retention = r;
+  }
   // Live: the host guard reads its levels at every look (server/hostHealth.ts).
   else if (key === 'hostGuard.warnFreeGB') cfg.hostGuard.warnFreeGB = (v as number | undefined) ?? HOST_GUARD_DEFAULTS.warnFreeGB;
   else if (key === 'hostGuard.criticalFreeGB') cfg.hostGuard.criticalFreeGB = (v as number | undefined) ?? HOST_GUARD_DEFAULTS.criticalFreeGB;
@@ -1607,6 +1667,9 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'machines.cleanup.everyMinutes' || key === 'machines.cleanup.softFreeGB') {
     const field = key === 'machines.cleanup.everyMinutes' ? 'everyMinutes' : 'softFreeGB';
     cfg.machines = { ...cfg.machines, cleanup: { ...cfg.machines?.cleanup, [field]: next as number | Record<string, number> | undefined } };
+  }
+  else if (key === 'machines.cleanup.steadySlotTrim') {
+    cfg.machines = { ...cfg.machines, cleanup: { ...cfg.machines?.cleanup, steadySlotTrim: next as 'on' | 'off' | Record<string, 'on' | 'off'> | undefined } };
   }
   else if (key === 'publicGitIdentity.name' || key === 'publicGitIdentity.email') {
     const field = key === 'publicGitIdentity.name' ? 'name' : 'email';

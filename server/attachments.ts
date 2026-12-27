@@ -7,7 +7,8 @@ import { Transform } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ATTACHMENT_ID, CHUNK_BYTES, INBOX_DIR, MAX_ATTACHMENTS, MAX_CHUNK_BYTES, attachmentKind, attachmentName, fmtBytes, inboxName, PLAYER_KIND, PLAYER_MAX_BYTES, PLAYER_RETENTION_DAYS, playerAttachmentOf } from '../shared/attachments.ts';
 import type { AttachmentRef, AttachmentSettings, DeliveredAttachment } from '../shared/types.ts';
-import { isObject, readJsonDurable, type Check } from './durable.ts';
+import { dataRecoveries, isObject, readJsonDurable, type Check } from './durable.ts';
+import { removedWords } from './mediaRetention.ts';
 import { fileWrites } from './writeLane.ts';
 import { isLink } from './fsLink.ts';
 
@@ -46,6 +47,16 @@ export interface AttachmentRecord extends AttachmentRef {
   createdAt: string;
   /** Uploaded, sent with a message or handed to an agent: retention counts from the last of these. */
   lastUsedAt: string;
+}
+
+/** What is left of an attachment the retention removed (w11647). */
+export interface ExpiredAttachment {
+  name: string;
+  size: number;
+  at: string;
+  days: number;
+  /** Its content, for the copies on the computers (w11680). */
+  sha256?: string;
 }
 
 /** The worker session that published it: its own field, or what an older record's source says. */
@@ -142,8 +153,12 @@ export class AttachmentStore {
   private readonly now: () => number;
   /** Attachment ids something still holds whatever their age (w2541: the ones a report names); retention keeps them. */
   keep: () => Iterable<string> = () => [];
-  /** w11545: records made up to then (ms) are never too old, but for a packed player, which is built again: the portal was split, and one may belong to a request or report that moved. */
-  keepBefore?: number;
+  /** w11647: what the retention removed, by id: its name and date, shown in the file's place. */
+  private readonly expired: Record<string, ExpiredAttachment>;
+  private readonly expiredFile: string;
+  /** w11647: files a damaged or missing index.json no longer names. They stay; 'all' when which they are cannot be read. */
+  private readonly unlisted: ReadonlySet<string> | 'all';
+  private readonly unlistedFile: string;
 
   constructor(dataDir: string, config: () => Partial<AttachmentConfig> | undefined = () => undefined, now: () => number = Date.now) {
     this.root = path.join(dataDir, 'attachments');
@@ -154,8 +169,13 @@ export class AttachmentStore {
     this.now = now;
     fs.mkdirSync(this.blobDir, { recursive: true });
     fs.mkdirSync(this.partialDir, { recursive: true });
+    const recovered = dataRecoveries.length;
     const saved = readJsonDurable<{ records: AttachmentRecord[] }>(this.indexFile, { check: checkIndex });
     for (const r of saved?.records ?? []) this.records.set(r.id, r);
+    this.unlistedFile = path.join(this.root, 'unlisted.json');
+    this.unlisted = this.keepUnlisted(!saved || dataRecoveries.slice(recovered).some((r) => r.file === this.indexFile));
+    this.expiredFile = path.join(this.root, 'removed.json');
+    this.expired = readJsonDurable<Record<string, ExpiredAttachment>>(this.expiredFile) ?? {};
     void this.takeImports();
   }
 
@@ -460,7 +480,9 @@ export class AttachmentStore {
     if (want.length > max) throw new AttachmentError(400, `attachments: at most ${max} at once (${want.length} given); pass the rest in another call`);
     return want.map((id) => {
       const r = ATTACHMENT_ID.test(id) ? this.records.get(id) : undefined;
-      if (!r) throw new AttachmentError(404, `no attachment "${id}" (ids look like att_k2m9x0q7p3a1; one unused for ${this.settings.retentionDays} days is deleted, a packed game player once no open pair run names it and it is unused for ${PLAYER_RETENTION_DAYS} days)`);
+      const gone = r ? undefined : this.expired[id];
+      if (gone) throw new AttachmentError(410, `[attachment ${removedWords(gone.name, gone.at, gone.days)}]`);
+      if (!r) throw new AttachmentError(404, `no attachment "${id}" (ids look like att_k2m9x0q7p3a1; a packed game player is deleted once no open pair run names it and it is unused for ${PLAYER_RETENTION_DAYS} days)`);
       return r;
     });
   }
@@ -530,8 +552,8 @@ export class AttachmentStore {
   // ---------------------------------------------------------------- retention
 
   /**
-   * Delete what retention says is old: records not used for retentionDays, then every stored file no record names,
-   * and uploads left unfinished for a day. Returns what went.
+   * Delete packed game players past their two days, then every stored file no record names, and uploads left unfinished for a day.
+   * Returns what went.
    */
   prune(listed = this.listNow()): { records: number; blobs: number; partials: number } {
     const now = this.now();
@@ -540,22 +562,70 @@ export class AttachmentStore {
     return { records, ...this.pruneFiles(listed, now) };
   }
 
+  /** w11647: only a packed game player goes by age here (PLAYER_RETENTION_DAYS); every other file is the one rule's (largeFiles.ts). */
   private pruneRecords(now: number): number {
     const days = this.settings.retentionDays;
+    if (!(days > 0)) return 0;
     let records = 0;
-    if (days > 0) {
-      const kept = new Set(this.keep());
-      for (const r of [...this.records.values()]) {
-        // w4613: a packed game player keeps for PLAYER_RETENTION_DAYS at most.
-        const keepDays = playerAttachmentOf(r.name) ? Math.min(days, PLAYER_RETENTION_DAYS) : days;
-        if (this.keepBefore !== undefined && !playerAttachmentOf(r.name) && !(Date.parse(r.createdAt) > this.keepBefore)) continue;
-        if (!kept.has(r.id) && !this.pinned.has(r.id) && now - Date.parse(r.lastUsedAt) > keepDays * 86_400_000) {
-          this.records.delete(r.id);
-          records++;
-        }
-      }
+    const kept = new Set(this.keep());
+    for (const r of [...this.records.values()]) {
+      if (!playerAttachmentOf(r.name) || kept.has(r.id) || this.pinned.has(r.id)) continue;
+      if (now - Date.parse(r.lastUsedAt) <= Math.min(days, PLAYER_RETENTION_DAYS) * 86_400_000) continue;
+      this.records.delete(r.id);
+      records++;
     }
     return records;
+  }
+
+  /** Every record, for the retention (largeFiles.ts). */
+  all(): AttachmentRecord[] {
+    return [...this.records.values()];
+  }
+
+  /** What the retention rule removed under this id: its name, size and when. */
+  removedByRule(id: string): Readonly<ExpiredAttachment> | undefined {
+    return Object.hasOwn(this.expired, id) ? this.expired[id] : undefined;
+  }
+
+  isPinned(id: string): boolean {
+    return this.pinned.has(id);
+  }
+
+  /**
+   * w11647: one stored file and every record of it, when all of them may go as they are now. Its name and date are on disk before the
+   * records go, and the records before the file. False, and nothing changed, when one is kept.
+   */
+  async expire(ids: string[], due: (records: AttachmentRecord[]) => boolean, gone: { at: string; days: number }): Promise<boolean> {
+    const sha = this.records.get(ids[0])?.sha256;
+    const mine = () => this.all().filter((r) => r.sha256 === sha);
+    const may = () => {
+      const now = mine();
+      return now.length > 0 && now.every((r) => ids.includes(r.id) && !this.pinned.has(r.id)) && due(now);
+    };
+    if (!sha || !may()) return false;
+    for (const r of mine()) this.expired[r.id] = { name: r.name, size: r.size, at: gone.at, days: gone.days, sha256: r.sha256 };
+    const undo = () => {
+      for (const id of ids) delete this.expired[id];
+      return fileWrites.writeJson(this.expiredFile, this.expired);
+    };
+    await fileWrites.writeJson(this.expiredFile, this.expired);
+    if (!may()) {
+      await undo();
+      return false;
+    }
+    const records = mine();
+    for (const r of records) this.records.delete(r.id);
+    try {
+      await this.writeIndex();
+    } catch (e) {
+      for (const r of records) if (!this.records.has(r.id)) this.records.set(r.id, r);
+      await undo().catch(() => undefined);
+      throw e;
+    }
+    // The same content may have come in again meanwhile: then its file stays.
+    // sync-ok: an upload of the same content between this look and the removal would lose its file
+    if (!mine().length) fs.rmSync(this.blobPath(sha), { force: true });
+    return true;
   }
 
   private pruneFiles(listed: Listed, now: number): { blobs: number; partials: number } {
@@ -564,7 +634,7 @@ export class AttachmentStore {
     for (const [sub, names] of listed.blobs) {
       const dir = path.join(this.blobDir, sub);
       for (const f of names) {
-        if (SHA256.test(f) && wanted.has(f)) continue;
+        if (this.unlisted === 'all' || this.unlisted.has(f) || (SHA256.test(f) && wanted.has(f))) continue;
         fs.rmSync(path.join(dir, f), { force: true });
         blobs++;
       }
@@ -585,6 +655,32 @@ export class AttachmentStore {
       if (!g.size) this.grants.delete(m);
     }
     return { blobs, partials };
+  }
+
+  /**
+   * w11647: an index.json that came back from an older version, or is gone, does not name every file it did, and a file without a
+   * record is deleted at the next prune. Those there when it happened are written down and kept: a person deletes unlisted.json
+   * once they are looked at.
+   */
+  private keepUnlisted(lost: boolean): ReadonlySet<string> | 'all' {
+    try {
+      // sync-ok: start-up, and nothing may be pruned before it is read
+      const had = fs.existsSync(this.unlistedFile) ? (JSON.parse(fs.readFileSync(this.unlistedFile, 'utf8')) as string[]) : [];
+      if (!Array.isArray(had)) throw new Error('not a list');
+      if (!lost) return new Set(had);
+      const wanted = new Set([...this.records.values()].map((r) => r.sha256));
+      const now = this.listNow().blobs.flatMap(([, names]) => names).filter((f) => SHA256.test(f) && !wanted.has(f));
+      const all = [...new Set([...had, ...now])];
+      if (all.length > had.length) {
+        console.warn(`attachments: index.json was lost or restored: ${now.length} stored file(s) it does not name are kept (${this.unlistedFile})`);
+        // sync-ok: start-up, as above
+        fs.writeFileSync(this.unlistedFile, JSON.stringify(all));
+      }
+      return new Set(all);
+    } catch (e) {
+      console.warn(`attachments: no stored file is cleaned up: ${this.unlistedFile}: ${(e as Error).message}`);
+      return 'all';
+    }
   }
 
   private listNow(): Listed {

@@ -8,6 +8,7 @@ import { WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
 import os from 'node:os';
 import path from 'node:path';
 import { denyRules } from './ownTempDelete.ts';
+import { failClosed } from './failClosed.ts';
 import { sandboxGuard } from './guard.ts';
 import { factoryInstalls, type PrivacyContext } from './privacyGuard.ts';
 import { portalDropReader } from './rerunGuard.ts';
@@ -17,7 +18,6 @@ import { foreignTimedHold, ownTimedHold, readBenchRefusal, readCrashHold, readTi
 import { personHoldReason } from '../machine/personPlay.ts';
 import { closedRefusalFor } from '../machine/benchTurn.ts';
 import { writeLockSpawner } from '../machine/writeLock.ts';
-import { ownTempSpawn, ownTempSpawner, type OwnTempFence } from '../machine/ownTempWin.ts';
 import { standingGuard } from './standingGuard.ts';
 import { ghSpendHooks, rateLimitReader } from './ghSpendHook.ts';
 import { readChainHook } from './readChainHook.ts';
@@ -31,6 +31,12 @@ import { WORKER_RULE_TOPICS } from './workerRules.ts';
 import { REPORT_KINDS } from '../shared/types.ts';
 import { MAX_REPORT_BODY } from './reports.ts';
 import { QUERIES as TEST_HISTORY_QUERIES, SOURCES as TEST_HISTORY_SOURCES } from './testHistory.ts';
+
+/**
+ * w11647 (lothsahn: "Keep all transcript text"): Claude Code deletes a computer's own transcripts this many days after their last
+ * change, 30 by default, each time a session starts. Its settings reference gives 3650 as the value that keeps them (0 is refused).
+ */
+export const KEEP_TRANSCRIPT_DAYS = 3650;
 
 /** list_reports' filters (w2541), for workers and orchestrators alike. */
 export const REPORT_FILTER = {
@@ -68,11 +74,11 @@ export const TEST_HISTORY_ARGS = {
 };
 import { DESCRIPTION_CHARS, LABEL_INPUT_CHARS, MAX_OPTIONS, MEDIA_CHARS, MIN_OPTIONS } from '../shared/ask.ts';
 import { CARD_QUESTION_CHARS, MAX_ASKS } from '../shared/questionCard.ts';
+import { GITHUB_HELPER, githubCredentialEnv } from '../shared/gitCredential.ts';
 import { rangedNumber } from './forgiving.ts';
 import { EXPORT_GROUPS, EXPORT_ROLES, EXPORT_VIEWS } from './spendExport.ts';
 import { fenceSpawner, type WorkerFence } from './workerFence.ts';
 import type { GitLaunch } from './safeGit.ts';
-import { isAgyEnv, markFencedSpawner } from './agyQuery.ts';
 import { lowTranscriptSpawner } from './transcriptLabels.ts';
 
 /** w5222: agent_transcript's time window and turn timing (server/turnTiming.ts, Store.readTranscriptBetween), for every role that has it. */
@@ -207,6 +213,8 @@ export interface LaunchSpec {
     tmpWriteFence?: 'warn' | 'on';
     /** w5920: "on" refuses a slotless worker's cargo build of ffu outside ffu-sandboxes (server/ffuSlotBuildGuard.ts); "warn" or absent (an older portal) only notes it. */
     ffuSlotFence?: 'warn' | 'on';
+    /** w11665: "on" or absent refuses a call whose check hit an error of its own (server/failClosed.ts); "warn" lets it through with a log line. */
+    guardErrors?: 'warn' | 'on';
     /** w8067: "on" refuses a Windows worker's `rm -r` of a folder holding a junction (server/junctionRmWarn.ts); "warn" or absent (an older portal) only warns. */
     junctionRmFence?: 'warn' | 'on';
     /**
@@ -248,8 +256,6 @@ export interface LaunchSpec {
   writeLock?: string[];
   /** Windows Low fence with daemon.json `workerTranscriptLabels`: this agent's own conversation is labelled Low around its claude (server/transcriptLabels.ts, w5703). */
   transcriptLabels?: boolean;
-  /** w11505, Windows, daemon.json `ownTemp` "on": this agent and all it starts write only their own folder of the temp root (machine/ownTempWin.ts). */
-  ownTemp?: OwnTempFence;
   /** w5702: the transcripts folder, when the lock lets claude write only its own conversation's (machine/transcriptLock.ts). */
   writeLockTranscripts?: string;
   /** w5616: slot fence "on" on Linux: this agent's slot Claude home; a launch in another home gets `claude` whole (writeLock.ts slotClaudeArgs). */
@@ -336,7 +342,7 @@ export const CATALOG = {
     what: z.string().max(100).optional().describe('The timed leg in one line: "RoundRobin belt output A/B on PR #2347" (with cancel: the reason; not needed with status).'),
     brief: z.string().max(6000).optional().describe('What the leg runs, as a new worker on another computer needs it: the branch and the commit of each side, the save, the script and its settings (probe_ab_win.sh rounds), what to report. Needed when it is handed off.'),
     platform: z.enum(['windows', 'mac', 'any']).optional().describe('The OS the leg needs (default any: both sides run on one computer, whichever OS).'),
-    machine: z.string().max(41).optional().describe('w2521: the one computer the leg must run on, for a hardware reason (its display, its GPU, its OS): "m5" for a Mac; never "lothlaptop", which takes no timed run (w8420). It runs there or waits Queued there, never on an idle or bigger computer. Say why in what or brief.'),
+    machine: z.string().max(41).optional().describe('w2521: the one computer the leg must run on, for a hardware reason (its display, its GPU, its OS): "m5" for a Mac; "lothlaptop" on its dedicated GPU only, never its integrated one (w9857). It runs there or waits Queued there, never on an idle or bigger computer. Say why in what or brief.'),
     minutes: z.number().positive().max(24 * 60).optional().describe('How many minutes the leg holds the computer in one go, its settle time included. One exclusive turn is at most 30: a longer leg is refused, so split it into legs of 30 or less (w11514).'),
     same_machine: z.string().max(300).optional().describe('Only when its numbers must come from THIS computer (a side of the A/B already ran here, the brief names it): why. It then runs here. A leg that must run on another named computer is machine, not this.'),
     via: z.enum(['leg', 'timed_run']).optional().describe('timed_run: a Windows player A/B (a save played by two builds), built here and timed by a computer that takes timed runs (w1946, w1996); leg: anything else timed, handed to a new worker on a small computer. Unset: timed_run when such a computer is up, and the answer says when to ask again with leg.'),
@@ -668,28 +674,8 @@ function publicGitEnvFor(spec: LaunchSpec, baseEnv: NodeJS.ProcessEnv): Record<s
   return spec.publicGit ? gitIdentityEnv(spec.publicGit, baseEnv) : {};
 }
 
-/**
- * The git credential helper for a run the token vault gave a GitHub token (docs/vault.md, w512): for https://github.com
- * only, the helpers git would otherwise use are cleared (an empty value resets the list) and one reads GH_TOKEN from the
- * environment when git asks. So git pushes as that token whatever helper the machine has (a keyring, Git Credential
- * Manager), and the token is never written to any config. Command-scope config entries (GIT_CONFIG_*), appended after
- * the ones already in `prior` (the public identity's).
- */
-export const GITHUB_HELPER = '!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f';
-export function githubCredentialEnv(prior: Record<string, string | undefined>): Record<string, string> {
-  const n = Number(prior.GIT_CONFIG_COUNT ?? 0) || 0;
-  // A run with GitHub Apps (w1519, machine/ghApp.ts): its daemon's helper, which answers by repository, so git must send the
-  // repository's path (useHttpPath); it answers GH_TOKEN for every repository no app covers.
-  const app = prior.FF_GH_APP_HELPER;
-  return {
-    [`GIT_CONFIG_KEY_${n}`]: 'credential.https://github.com.helper',
-    [`GIT_CONFIG_VALUE_${n}`]: '',
-    [`GIT_CONFIG_KEY_${n + 1}`]: 'credential.https://github.com.helper',
-    [`GIT_CONFIG_VALUE_${n + 1}`]: app || GITHUB_HELPER,
-    ...(app ? { [`GIT_CONFIG_KEY_${n + 2}`]: 'credential.https://github.com.useHttpPath', [`GIT_CONFIG_VALUE_${n + 2}`]: 'true' } : {}),
-    GIT_CONFIG_COUNT: String(n + (app ? 3 : 2)),
-  };
-}
+// In a file of its own with no imports: the deploy scripts use it before any npm package is there (w11642).
+export { GITHUB_HELPER, githubCredentialEnv };
 
 /**
  * The git credential helper for a Low worker with no vault GitHub token (w5430): the daemon set GH_CONFIG_DIR to the
@@ -800,7 +786,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
   // w9813: and its commands that would fan GitHub calls out in parallel are refused (server/ghFanOut.ts).
   const spend = spec.env?.GH_TOKEN ? ghSpendHooks(rateLimitReader(spec.env.GH_TOKEN), Date.now, { env: agentEnv }) : undefined;
   const hooks = [
-    sandboxGuard({
+    failClosed('command', sandboxGuard({
       sandboxId: g.id,
       sandboxPath: g.ownPath,
       protectedPaths: g.protectedPaths,
@@ -840,9 +826,9 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       ...(g.workerRoot ? { timingHold: () => ownTimedHold(g.workerRoot, agentEnv.FF_SESSION_ID), session: agentEnv.FF_SESSION_ID, host: os.hostname().split('.')[0].toLowerCase() } : {}),
       // w1969: on a big computer, no exclusive timing ticket before the worker asked timed_place where its leg runs.
       ...(g.workerRoot ? { timedAsk: () => readTimedAsk(g.workerRoot, agentEnv.FF_SESSION_ID) } : {}),
-    }),
-    ...(g.standing ? [standingGuard(g.standing)] : []),
-    ...(spend ? [spend.pre] : []),
+    }), g.guardErrors),
+    ...(g.standing ? [failClosed('standing-worker', standingGuard(g.standing), g.guardErrors)] : []),
+    ...(spend ? [failClosed('GitHub spend', spend.pre, g.guardErrors)] : []),
   ];
   // w1628: a sandbox's editor compiles, imports and runs tests only in its turn in the machine's bench queue, never
   // beside a timed leg (machine/editorBenchGate.ts). Its own matcher, so it may wait longer than a plain hook. Its tickets
@@ -881,7 +867,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     systemPrompt: { type: 'preset', preset: 'claude_code', append: spec.append },
     ...(spec.tools ? { tools: spec.tools } : {}),
     ...(spec.disallowedTools ? { disallowedTools: spec.disallowedTools } : {}),
-    ...(spec.settings ? { settings: spec.settings } : {}),
+    settings: { cleanupPeriodDays: KEEP_TRANSCRIPT_DAYS, ...spec.settings },
     strictMcpConfig: spec.strictMcp,
     mcpServers,
     ...(spec.maxBudgetUsd !== undefined ? { maxBudgetUsd: spec.maxBudgetUsd } : {}),
@@ -893,9 +879,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     env: agentEnv,
     ...(spec.claudeExecutable ? { pathToClaudeCodeExecutable: spec.claudeExecutable } : {}),
     ...(spec.fence ? { spawnClaudeCodeProcess: fenceSpawner(spec.fence) } : {}),
-    ...(spec.transcriptLabels && process.platform === 'win32' ? { spawnClaudeCodeProcess: lowTranscriptSpawner(spec.ownTemp ? { run: ownTempSpawn(spec.ownTemp) } : {}) } : {}),
-    // w11505: without labels, and for agy (which only takes a marked spawner), the own-temp launcher alone.
-    ...(spec.ownTemp && process.platform === 'win32' && (!spec.transcriptLabels || isAgyEnv(agentEnv)) ? { spawnClaudeCodeProcess: markFencedSpawner(ownTempSpawner(spec.ownTemp)) } : {}),
+    ...(spec.transcriptLabels && process.platform === 'win32' ? { spawnClaudeCodeProcess: lowTranscriptSpawner() } : {}),
     ...(spec.writeLock && process.platform === 'linux' ? { spawnClaudeCodeProcess: writeLockSpawner(spec.writeLock, { transcripts: spec.writeLockTranscripts, ...(spec.writeLockSlotClaude ? { slotClaude: spec.writeLockSlotClaude } : {}) }) } : {}),
   };
 }

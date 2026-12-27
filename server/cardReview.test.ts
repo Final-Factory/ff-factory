@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { classifyOrchestratorNotice } from '../shared/displayOnly.ts';
 import { answeredForYou, cardHeld, openCards, CARD_REVIEW_MS, CARD_REVIEW_URGENT_MS, holding } from '../shared/cardReview.ts';
-import type { WorkItem, WorkNeedsYou } from '../shared/types.ts';
+import type { SessionInfo, WorkItem, WorkNeedsYou } from '../shared/types.ts';
 import { answerMessage } from '../shared/questionCard.ts';
 import { decisionsOn, onYou, waitingItems } from '../shared/waiting.ts';
 import { workLiveAll } from '../shared/workState.ts';
@@ -616,7 +616,7 @@ test("w11569: a project's own portal reviews its cards with its own orchestrator
 test('w11569: a project with no setting reviews its cards', async () => {
   const { cardReviewMode, CARD_REVIEW_DEFAULT } = await import('../shared/cardReview.ts');
   assert.equal(cardReviewMode(undefined), CARD_REVIEW_DEFAULT);
-  assert.notEqual(CARD_REVIEW_DEFAULT, 'off');
+  assert.equal(CARD_REVIEW_DEFAULT, 'on');
 });
 
 /** The third review's list (2026-12-26): questions that read as plain facts or safe steps, with the answer that would decide them. */
@@ -1428,4 +1428,47 @@ test('w11569: a copy on another request stays held with its card, is new when th
   assert.equal(b.w2().needsYou!.answered, undefined);
   assert.equal(b.w2().needsYou!.held, true);
   assert.equal(cardHeld(b.x.w()), true);
+});
+
+/** The card escalateError makes for the errored turn of the request's own worker. */
+async function escalated(t: T, what: string, step: string, turnAt: string, over: Partial<SessionInfo> = {}) {
+  const x = await asked(t);
+  Object.assign(x.info, over);
+  x.o.escalateError('w1', { worker: x.id, turnAt, what, lines: [what], tried: `the ledger cleanup resumed worker ${x.id} once (last 2026-12-27 08:40 UTC, after: an API error)`, step });
+  await until('its review is asked for', () => x.w().cardReview?.state === 'held' && !!x.w().cardReview!.sentAt);
+  return x;
+}
+const EARLIER = '2026-01-01T00:00:00.000Z';
+const READ_LINES = 'read the error lines and say in a note what the worker should do differently: it resumes with your note';
+
+test("w11668: the ledger cleanup's card on an error its worker is past can be closed as moot", async (t) => {
+  const x = await escalated(t, 'an API error (it came back)', READ_LINES, EARLIER);
+  assert.match(x.w().needsYou!.question, /the ledger cleanup could not fix/);
+  const r = await decide(x, { outcome: 'moot', reason: 'the worker has reported since' });
+  assert.equal(r.isError, false, r.text);
+  assert.equal(x.w().flag, undefined);
+  assert.equal(x.w().status, 'active');
+});
+
+test('w11668: a card made of a bench ticket wait can be closed as moot', async (t) => {
+  const line = 'Its machine refused to start it at an agent cap (? agents mid-turn on biscuit by its daemon\'s count (it refused the start: this machine is held by an exclusive bench ticket (w11514 17-minute quiet check, 0055a004); send again when it ends (the machine\'s admission)))';
+  const x = await escalated(t, `stopped on a refused tool: ${line.slice(0, 160)} (a refused tool would be refused again on a resume)`, 'allow what was refused, or say in a note how the worker should do it instead: it resumes with your note', EARLIER);
+  const r = await decide(x, { outcome: 'moot', reason: 'the ticket ended' });
+  assert.equal(r.isError, false, r.text);
+});
+
+test("w11668: the cleanup's card stays while its worker has not gone on, and when it is about a permission or a deletion", async (t) => {
+  const still = await escalated(t, 'an API error', READ_LINES, '2099-01-01T00:00:00.000Z', { status: 'idle' });
+  assert.match((await decide(still, { outcome: 'moot' })).text, /cannot close this one: .*has not gone on since/);
+  const denied = await escalated(t, 'stopped on a refused tool: Permission denied by the guard', 'allow what was refused', EARLIER);
+  assert.match((await decide(denied, { outcome: 'moot' })).text, /cannot close this one: .*approval or a permission/);
+  const lost = await escalated(t, 'the push would overwrite the old saves', READ_LINES, EARLIER);
+  assert.match((await decide(lost, { outcome: 'moot' })).text, /cannot close this one: .*overwriting or discarding data/);
+  for (const x of [still, denied, lost]) assert.equal(x.w().needsYou!.answered, undefined);
+});
+
+test("w11668: FF Factory's own feature names are no question of deleting; what is asked still is", () => {
+  const gate = (s: string) => gateProblem({ texts: [s] });
+  for (const s of ['An error the ledger cleanup could not fix', '[ledger cleanup] Which of the tests fails?', 'It was closed by the ledger clean-up', 'The ledger cleanup resumed it once']) assert.equal(gate(s), undefined, s);
+  for (const s of ['Should I clean up the ledger?', 'Should I run the ledger cleanup now?', 'May the ledger cleanup delete the old requests?', 'The ledger cleanup raised this: should I delete the old saves?', 'The ledger cleanup could overwrite his save', 'Do the cleanup of the old branches?', 'Is the ledger cleanup to wipe it?']) assert.match(gate(s) ?? '', /deleting, overwriting/, s);
 });

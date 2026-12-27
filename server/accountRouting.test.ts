@@ -84,6 +84,8 @@ class FakeDiscord implements DiscordReader {
 function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-route-'));
   const cfg = {
+    // w11569: a card reaches its person at once here; the orchestrator's review before that has its own tests (cardReview.test.ts).
+    cardReview: 'log',
     dataDir: dir,
     sandboxRoot: dir,
     standingRoot: path.join(dir, '_agents'),

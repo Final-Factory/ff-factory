@@ -76,6 +76,8 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }, nee
   });
   const online = new Set(['lothdesktop', 'm5', 'biscuit']);
   machines.isOnline = (id: string) => online.has(id.toLowerCase());
+  // Each daemon reports its running nights with its stats (none here); until it has, no worker of it is moved (w11689).
+  for (const id of online) machines.noteLongRuns(id, []);
   const x = agents as unknown as Internals;
   let places = [pcx('lothdesktop'), pcx('m5', { platform: 'darwin' }), pcx('biscuit')];
   x.places = () => places.map((p) => ({ ...p, online: online.has(p.id) }));

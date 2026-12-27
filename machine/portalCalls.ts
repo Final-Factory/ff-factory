@@ -84,6 +84,11 @@ export class PortalCalls {
     }
   }
 
+  /** The session whose call waits under this id (machine/door.ts). */
+  sessionOf(id: string): string | undefined {
+    return this.pending.get(id)?.msg.sessionId;
+  }
+
   answer(id: string, ok: boolean, text: string) {
     const p = this.pending.get(id);
     if (!p) return;

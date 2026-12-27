@@ -33,8 +33,9 @@
 #                                      `--rollback-dry-run` and `--cut-over` change state: a person's
 #   fffctl migrate --leftovers [--all] what that move left in /srv/fff/migrate/stage, compared with the portals (w11650): paths,
 #                                      sizes, dates and record ids, never a file's text. Read only
-#   fffctl migrate --remove-leftovers --by ben|lothsahn --seen ID [--lose N]
-#                                      removes that one folder, as --leftovers showed it, once that person has said so
+#   fffctl migrate --remove-leftovers --by ben|lothsahn --seen ID [--lose N | --archive N]
+#                                      removes that one folder, as --leftovers showed it, once that person has said so;
+#                                      --archive first keeps the N files only there in /srv/fff/data/archive
 #   fffctl scrub-secrets --dry-run     how many vault values and token shapes are still on disk (w1584): paths and counts,
 #                                      never a value, then "remaining: N". The scrub itself (no --dry-run) is a person's
 #   fffctl fence-check                 what the portal's own account can open (w5506): refused or OPENED, and credential names
@@ -127,6 +128,15 @@ set -o errexit -o nounset -o pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 FFF_LIB=${FFF_LIB:-/usr/local/lib/fff}
 refuse() { echo "fffctl (orchestration worker): $*" >&2; exit 2; }
+# not_read_only WHAT: refuses in a read-only diagnosis job (w11656). The portal writes the file before every command of the
+# worker (OpsWorker.readOnlyGate) and looks at the command's own words; this holds however the command was wrapped (bash -c, a
+# script). As fff-ops-ssh reads it: no file is no such job, and one that cannot be read may be one.
+not_read_only() {
+  local state=$DATA/ops-readonly.json
+  if [ ! -e "$state" ] && [ ! -L "$state" ]; then return 0; fi
+  jq -se 'length == 1 and .[0].readOnly == false' "$state" >/dev/null 2>&1 ||
+    refuse "$1 changes the portal's data, and this is a read-only diagnosis job (or $state cannot be read): nothing was run"
+}
 [ "$(id -u)" -eq 0 ] || refuse "run through sudo (the worker's fffctl does it)"
 FFFCTL=${FFFCTL:-/usr/local/sbin/fffctl} # overridable like FFF_LIB; sudo's env_reset drops it for the real worker
 # shellcheck source=lib.sh
@@ -444,11 +454,11 @@ case "${1:-help}" in
         ;;
       --remove-leftovers)
         # w11650: removes that one folder, only as --leftovers showed it (ID), and only after that person said so.
-        [[ ( $# -eq 6 || ( $# -eq 8 && $7 == --lose && $8 =~ ^[0-9]{1,6}$ ) ) && $3 == --by && ( $4 == ben || $4 == lothsahn ) && $5 == --seen && $6 =~ ^[0-9a-f]{16}$ ]] || refuse "migrate --remove-leftovers --by ben|lothsahn --seen ID [--lose N] (ID and N from migrate --leftovers)"
+        [[ ( $# -eq 6 || ( $# -eq 8 && ( $7 == --lose || $7 == --archive ) && $8 =~ ^[0-9]{1,6}$ ) ) && $3 == --by && ( $4 == ben || $4 == lothsahn ) && $5 == --seen && $6 =~ ^[0-9a-f]{16}$ ]] || refuse "migrate --remove-leftovers --by ben|lothsahn --seen ID [--lose N | --archive N] (ID and N from migrate --leftovers)"
         exec "$FFFCTL" migrate "${@:2}"
         ;;
     esac
-    [ $# -eq 2 ] && [ "$2" = --help ] || refuse "migrate --help | --leftovers [--all] | --remove-leftovers --by ben|lothsahn --seen ID [--lose N] (the migration itself, and migrate --key, which trusts a new host key, are a person's)"
+    [ $# -eq 2 ] && [ "$2" = --help ] || refuse "migrate --help | --leftovers [--all] | --remove-leftovers --by ben|lothsahn --seen ID [--lose N | --archive N] (the migration itself, and migrate --key, which trusts a new host key, are a person's)"
     exec "$FFFCTL" migrate --help
     ;;
   migrate-h4)
@@ -533,25 +543,30 @@ case "${1:-help}" in
           esac
         done
         [ "$h4_by" = ben ] || refuse "migrate-h4 apply requires --by ben"
+        not_read_only "migrate-h4 apply"
         exec "$FFFCTL" migrate-h4 apply "${h4_args[@]}" --by ben
         ;;
       rollback)
         [ $# -eq 4 ] && [ "$3" = --by ] && [ "$4" = ben ] || refuse "migrate-h4 rollback --by ben (uses --join asynchronously via fff-migrate-h4.service)"
+        not_read_only "migrate-h4 rollback"
         exec "$FFFCTL" migrate-h4 rollback --no-wait --by ben
         ;;
       restore-reports)
         # w11551: adds the main portal's own reports from the cell; stops nothing, replaces nothing.
         [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 restore-reports --by ben|lothsahn"
+        not_read_only "migrate-h4 restore-reports"
         exec "$FFFCTL" migrate-h4 restore-reports --by "$4"
         ;;
       copy-files | undo-copy-files)
         # w11564: adds Final Factory's chat pictures and attachments to its cell, or takes those copies back; stops nothing.
         [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 $2 --by ben|lothsahn"
+        not_read_only "migrate-h4 $2"
         exec "$FFFCTL" migrate-h4 "$2" --by "$4"
         ;;
       restore-chats | undo-restore-chats)
         # w11564: adds the chats Final Factory's portal deleted, out of the split's backup, or takes those copies back.
         [[ $# -eq 4 && $3 == --by && ( $4 == ben || $4 == lothsahn ) ]] || refuse "migrate-h4 $2 --by ben|lothsahn"
+        not_read_only "migrate-h4 $2"
         exec "$FFFCTL" migrate-h4 "$2" --by "$4"
         ;;
       free-originals)
@@ -564,7 +579,7 @@ case "${1:-help}" in
         # every command of the worker (OpsWorker.readOnlyGate). A diagnosis job, a timer's and a machine's name none, and
         # however the command was wrapped, it is read here. No such word, no deletion.
         jq -se --arg id "$5" 'length == 1 and .[0].readOnly == false and (.[0].freePlans | type == "array" and index($id) != null)' "$DATA/ops-readonly.json" >/dev/null 2>&1 ||
-          refuse "lothsahn's orchestrator has not asked this job for it: its message must say free-originals --apply --plan $5 (never in a read-only diagnosis job or a timer's)"
+          refuse "lothsahn's orchestrator has not asked this job for it: its message must say free-originals --apply --plan $5 whole on one line, in a message of its own that says nowhere not, no, never, don't, stop, wait, until or the like; a later message that says so takes it back (never in a read-only diagnosis job or a timer's)"
         shift
         exec "$FFFCTL" migrate-h4 "$@"
         ;;

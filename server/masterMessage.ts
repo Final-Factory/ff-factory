@@ -236,8 +236,12 @@ export class MasterOutbox {
     return `sent to ${a.displayName}'s All projects (master) orchestrator as ${id}. Its reply comes back as a [master reply ${id}] line once it finishes its turn.`;
   }
 
+  /** w11674: when the hub last polled this project, or when this portal started (epoch ms). */
+  hubHeardAt = Date.now();
+
   /** Answer POST /internal/master-outbox `{ boot?, after? }` from the hub (same cursor protocol as NoticeLog). */
   answer(body: unknown): MasterOutboxAnswer {
+    this.hubHeardAt = this.now();
     const b = (body && typeof body === 'object' ? body : {}) as { boot?: unknown; after?: unknown };
     if (typeof b.boot !== 'string') return { boot: this.boot, seq: this.seq, messages: [] };
     const after = b.boot === this.boot && Number.isSafeInteger(b.after) && (b.after as number) >= 0 ? (b.after as number) : 0;

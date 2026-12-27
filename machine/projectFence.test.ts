@@ -14,7 +14,6 @@ import { removeTmp, tmpDir } from '../server/testTmp.ts';
 import type { DaemonConfig } from './daemon.ts';
 import { fencedSession } from './fencedTestKit.ts';
 import { fenceSpawner, SANDBOX_EXEC } from '../server/workerFence.ts';
-import { ownTempSpawner } from './ownTempWin.ts';
 import { FULL_LEFT_OUT, fullChildConfig } from './childDaemons.ts';
 import { childFenceFile } from './childFence.ts';
 import { LOW_LABEL } from './lowIntegrity.ts';
@@ -64,7 +63,7 @@ async function tryWrites(launch: LaunchSpec, files: string[]): Promise<Record<st
   // The Linux lock leaves /tmp create-only: node would leave an empty coverage file there, which fails the whole shard.
   const env = { ...process.env, ...launch.env, NODE_V8_COVERAGE: '' } as Record<string, string>;
   const o = { command, args: ['-e', TRY, JSON.stringify(files)], cwd: launch.cwd, env, signal: new AbortController().signal };
-  const spawner = process.platform === 'darwin' ? fenceSpawner(launch.fence!) : process.platform === 'linux' ? writeLockSpawner(launch.writeLock!, {}) : launch.ownTemp ? ownTempSpawner(launch.ownTemp) : spawnPlain;
+  const spawner = process.platform === 'darwin' ? fenceSpawner(launch.fence!) : process.platform === 'linux' ? writeLockSpawner(launch.writeLock!, {}) : spawnPlain;
   const child = spawner(o as never) as unknown as import('node:child_process').ChildProcess;
   let text = '';
   child.stdout!.on('data', (c) => (text += c));

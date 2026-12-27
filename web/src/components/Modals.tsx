@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { modelName, pickerModels } from '../../../shared/models';
 import { EFFORT_LEVELS, type AppState, type EffortLevel, type PermissionMode } from '../../../shared/types';
 import { api } from '../api';
 import { sessionRoute } from '../attention';
@@ -147,7 +148,7 @@ export function NewAgentModal({ app, target, onClose }: { app: AppState; target:
     }
   };
 
-  const models = app.config.models.includes(def) ? app.config.models : [def, ...app.config.models];
+  const models = pickerModels(app.config.models, def);
 
   return (
     <Modal
@@ -202,7 +203,7 @@ export function NewAgentModal({ app, target, onClose }: { app: AppState; target:
             <select className="input" value={model} onChange={(e) => setModel(e.target.value)}>
               {models.map((m) => (
                 <option key={m} value={m}>
-                  {m}
+                  {modelName(m)}
                   {m === def ? ' (default)' : ''}
                 </option>
               ))}

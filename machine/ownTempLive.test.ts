@@ -1,7 +1,7 @@
 // w11505: the kernel's verdict on "a sandbox worker writes temp files in its own temp folder only" (docs/worker-fence.md
 // "Own temp folder only"): the worker itself, a process it starts, a link in its own folder that leads out, another worker's
 // folder, the temp root and, on macOS, the user's Darwin temp folder, which macOS programs use whatever TMPDIR says.
-// Windows, where the token decides: ownTempWin.test.ts.
+// Windows, where the temp root's label decides: tempRootLockWin.test.ts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

@@ -613,3 +613,38 @@ test('rechecks stored without a mark or an earlier green become pr-gates once, a
     cleanup();
   }
 });
+
+test('w11690: the look counts each limited repository, every page of it, and a failed read keeps the last count with its time', async () => {
+  const { dir, history, cleanup } = tmpHistory();
+  try {
+    let now = Date.parse('2026-12-27T12:00:00Z');
+    let down = false;
+    const asked: string[] = [];
+    const logged: string[] = [];
+    const gh: CiMetricsGh = {
+      runs: async () => [],
+      jobs: async () => [],
+      prs: async () => [],
+      openPrs: async (repo, page) => {
+        asked.push(`${repo} ${page}`);
+        if (down) throw new Error('GitHub said 502');
+        return page === 1 ? Array.from({ length: 100 }, (_, i) => 3200 - i) : [3000, 2990];
+      },
+    };
+    const make = () => new CiMetricsCollector({ cfg: { dataDir: dir, testHistory: { enabled: true, repo: GAME_REPO, ffuRepo: FFU_REPO } }, history, gh, now: () => now, log: (s) => void logged.push(s) });
+    const collector = make();
+    assert.equal(collector.openPrs(FFU_REPO), undefined);
+    await collector.look();
+    const counted = { at: '2026-12-27T12:00:00.000Z', open: 102, newest: 3200 };
+    assert.deepEqual(collector.openPrs(FFU_REPO), counted);
+    assert.deepEqual(asked, [`${FFU_REPO} 1`, `${FFU_REPO} 2`], 'one page after the other, and no repository without a limit');
+    down = true;
+    now += 5 * 60_000;
+    await collector.look();
+    assert.deepEqual(collector.openPrs(FFU_REPO), counted);
+    assert.ok(logged.some((l) => /open pull request limit: could not count Final-Factory\/ffu's: GitHub said 502/.test(l)));
+    assert.deepEqual(make().openPrs(FFU_REPO), counted, 'a restarted portal reads it back');
+  } finally {
+    cleanup();
+  }
+});

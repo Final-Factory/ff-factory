@@ -49,6 +49,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   resendBaseline: 'skip-when-paused',
   recheckProjectTools: 'skip-when-paused',
   tempAudit: 'skip-when-paused',
+  ownTempRemake: 'skip-when-paused-quiet', // a worker may still run while the machine is paused
   sandboxRootAudit: 'skip-when-paused',
   ffuSlotsAudit: 'skip-when-paused',
   'runnerCache.tick': 'skip-when-paused',
@@ -89,6 +90,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'benchTurn.tick': 'skip-when-paused-quiet',
   'benchRunners.tick': 'skip-when-paused-quiet',
   'benchQuiet.tick': 'skip-when-paused-quiet',
+  'nightlyPlayers.tick': 'skip-when-paused-quiet',
   'readLog.tick': 'skip-when-paused-quiet',
   'winCiFirst.tick': 'skip-when-paused-quiet',
   'winCiFirst.held': 'skip-when-paused-quiet',
@@ -110,6 +112,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   writeCleanupFacts: 'skip-when-paused-quiet',
   'ffuRetry.tick': 'skip-when-paused-quiet',
   'ffuFloorRetry.tick': 'skip-when-paused-quiet',
+  'steadySlotTrim.tick': 'skip-when-paused-quiet',
   'slotGrowthStop.tick': 'skip-when-paused-quiet',
   // A ci_runners change (setPlan) and the gate's changes look at the runners by themselves while this is skipped.
   'ciRunnerScale.tick': 'skip-when-paused-quiet',

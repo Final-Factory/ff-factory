@@ -22,6 +22,7 @@ import { daemonGrows, growEventOf, growFollowUp, withDaemonOutcome, type GrowEve
 import { FULL_COMMIT, portalCommit } from './version.ts';
 import { PREFER_TOOLS } from './bashNudge.ts';
 import { SYSTEM_SETTINGS_HOLDS } from '../shared/machineConfig.ts';
+import { PROJECT_RULES_FORM, parseProjectRules } from '../shared/projectRules.ts';
 import { MACHINE_ID } from './machineTokens.ts';
 
 /**
@@ -220,7 +221,7 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
     allowed: ['--help', '--leftovers'],
     changes: ['--key', '--dry-run-copy', '--rollback-dry-run', '--cut-over', '--remove-leftovers'],
     ops: ['--remove-leftovers'],
-    grant: '--remove-leftovers --by ben|lothsahn --seen ID [--lose N], only after that person said to remove it and saw what --leftovers prints (its ID; N files are nowhere else); it removes /srv/fff/migrate/stage and nothing else (w11650)',
+    grant: '--remove-leftovers --by ben|lothsahn --seen ID [--lose N | --archive N], only after that person said to remove it and saw what --leftovers prints (its ID; N files are nowhere else: --archive keeps them in /srv/fff/data/archive, --lose does not); it removes /srv/fff/migrate/stage and nothing else (w11650)',
   },
   // w8946 H4: dry-run, status and help are read-only; apply and rollback (--join) run asynchronously via fff-migrate-h4.service (--by ben) with verified off-VM backup, watchdog pause, and portal stop/start.
   'migrate-h4': {
@@ -844,6 +845,7 @@ What you have:
 - \`fff-machine-ssh --check | --key | --pin <user>@<host> <SHA256:fp>\`: check/print portal key or pin a new host's fingerprint ONLY when a person read that fingerprint on the machine itself (never trust network-only or changed keys).
 - New machine setup (docs/ops-worker.md): after a person adds the machine record, grants tailnet access, installs the portal key and gives the fingerprint: pin it, verify \`ssh <user>@<host> whoami\`, issue credential, run installer non-interactively with all flags (\`--root --portal-url --max-sandboxes --max-agents-per-sandbox --max-unity --credential-file\`), delete credential file, verify online in \`list_machines\`.
 - \`list_machines\`, \`list_sandboxes\`, \`system_status\`, \`wake_me\`: read-only portal state and one-off wake.
+- \`portal_logs\`: redacted logs; with \`project: <cell id>\`, \`source: cell\` (its journal) or \`cell_agents\` (its agents' accounts).
 - \`set_timer\`, \`list_timers\`, \`update_timer\`, \`cancel_timer\` (lothsahn: polls use timers so they survive portal updates): use timers for every poll/wait, with standalone notes (exact command, condition, approved action, report), and cancel when done. Never background shell/sleep loops (\`&\`, \`nohup\`): refused by guard. Foreground loops of a few minutes are fine.
 - Windows over ssh: feed scripts inline via \`powershell -NoProfile -Command -\` (never write a script file to C:); name helper functions Verb-Noun (Read-Part), never like an alias (rd, rm, del, ri, sc, mv, ps...): the alias wins, and a function rd deleted 32 files (w11622); try a script on one file before a folder; run pre-installed scripts with \`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>\` (never \`&\`). Verify each install/change step before moving to the next.
 - C: on every machine is yours to read, always (lothsahn: "allow ops workers to always read. The C drive... This is just for reads"; "without approval"): listings, logs, event logs, minidumps, config, tasks, registry — never stop to ask permission. Read-only diagnosis jobs (\`[read-only diagnosis job]\`) change nothing, and are held to it: a refusal names the line and how to read instead. Never write, modify or delete on C: yourself.
@@ -1013,7 +1015,7 @@ export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdate
 }
 
 /** What ops_worker machine_update may change on a machine (w855 and every daemon.json switch since; docs/ops-worker.md). */
-export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; updateLock?: 'warn' | 'enforce'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; runnerListenerHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; workerIsolation?: string; workerSsh?: 'off' | 'refuse'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; ownTemp?: 'off' | 'warn' | 'on'; sandboxRootLock?: 'off' | 'warn' | 'on'; ffuSlotsLock?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; machineConfigWriters?: 'warn' | 'enforce'; machineStandard?: 'warn' | 'heal'; runnerPlace?: 'warn' | 'move' | 'off'; integrityLockGameData?: 'on' | 'off'; transcriptLabels?: 'on' | 'off'; slotClaudeHome?: 'off' | 'warn' | 'on'; ffuSlotLease?: 'off' | 'on' | 'start'; ffuCacheShare?: 'off' | 'cargo' | 'on'; ffuTakeSweep?: 'off' | 'warn' | 'on'; ffuFirstSweep?: 'off' | 'warn' | 'on'; deadSlotCache?: 'off' | 'warn' | 'on'; ffuTakeAdmission?: 'off' | 'warn' | 'on'; runnerTargetCap?: 'off' | 'warn' | 'on'; smallLeavings?: 'off' | 'warn' | 'on'; playerCache?: 'off' | 'warn' | 'on'; editorFence?: 'true' | 'false'; workerPrefFence?: 'true' | 'false'; playerMaxFps?: number; playerRefusedArgs?: string[]; rustBuildJobs?: number; installTools?: boolean };
+export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; updateLock?: 'warn' | 'enforce'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; runnerListenerHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; workerIsolation?: string; workerSsh?: 'off' | 'refuse'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; ownTemp?: 'off' | 'warn' | 'on'; projectRules?: string; sandboxRootLock?: 'off' | 'warn' | 'on'; ffuSlotsLock?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; machineConfigWriters?: 'warn' | 'enforce'; machineStandard?: 'warn' | 'heal'; runnerPlace?: 'warn' | 'move' | 'off'; integrityLockGameData?: 'on' | 'off'; transcriptLabels?: 'on' | 'off'; slotClaudeHome?: 'off' | 'warn' | 'on'; ffuSlotLease?: 'off' | 'on' | 'start'; ffuCacheShare?: 'off' | 'cargo' | 'on'; ffuTakeSweep?: 'off' | 'warn' | 'on'; ffuFirstSweep?: 'off' | 'warn' | 'on'; deadSlotCache?: 'off' | 'warn' | 'on'; ffuTakeAdmission?: 'off' | 'warn' | 'on'; runnerTargetCap?: 'off' | 'warn' | 'on'; smallLeavings?: 'off' | 'warn' | 'on'; playerCache?: 'off' | 'warn' | 'on'; editorFence?: 'true' | 'false'; workerPrefFence?: 'true' | 'false'; playerMaxFps?: number; playerRefusedArgs?: string[]; rustBuildJobs?: number; installTools?: boolean };
 
 /**
  * w5616: an update that turns slotClaudeHome to warn or on runs the agent tools publish after it. The new daemon makes each
@@ -1036,11 +1038,11 @@ export function slotHomeToolsMessage(machine: string, workId: string, r: LinkUpd
 
 /** w7007: a machine update's settings as its daemon link's flags (w1596): the ones named, nothing unset or false. */
 export const machineUpdateLinkFlags = (o: MachineUpdateSettings): LinkUpdateFlags =>
-  Object.fromEntries(Object.entries({ maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity, devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, updateLock: o.updateLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock, winCiFirst: o.winCiFirst, sharedLock: o.sharedLock, runnerPriority: o.runnerPriority, hostRestage: o.hostRestage, longRuns: o.longRuns, runnerEnvHeal: o.runnerEnvHeal, runnerListenerHeal: o.runnerListenerHeal, liveRunGuard: o.liveRunGuard, workerIsolation: o.workerIsolation, workerSsh: o.workerSsh, editorGitPackages: o.editorGitPackages, readLog: o.readLog, slotFence: o.slotFence, ownTemp: o.ownTemp, sandboxRootLock: o.sandboxRootLock, ffuSlotsLock: o.ffuSlotsLock, helperHeal: o.helperHeal, machineConfig: o.machineConfig, machineConfigWriters: o.machineConfigWriters, machineStandard: o.machineStandard, runnerPlace: o.runnerPlace, integrityLockGameData: o.integrityLockGameData, transcriptLabels: o.transcriptLabels, slotClaudeHome: o.slotClaudeHome, ffuSlotLease: o.ffuSlotLease, ffuCacheShare: o.ffuCacheShare, ffuTakeSweep: o.ffuTakeSweep, ffuFirstSweep: o.ffuFirstSweep, deadSlotCache: o.deadSlotCache, ffuTakeAdmission: o.ffuTakeAdmission, runnerTargetCap: o.runnerTargetCap, smallLeavings: o.smallLeavings, playerCache: o.playerCache, editorFence: o.editorFence, workerPrefFence: o.workerPrefFence, rustBuildJobs: o.rustBuildJobs }).filter(([, v]) => v !== undefined && v !== false));
+  Object.fromEntries(Object.entries({ maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity, devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, updateLock: o.updateLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock, winCiFirst: o.winCiFirst, sharedLock: o.sharedLock, runnerPriority: o.runnerPriority, hostRestage: o.hostRestage, longRuns: o.longRuns, runnerEnvHeal: o.runnerEnvHeal, runnerListenerHeal: o.runnerListenerHeal, liveRunGuard: o.liveRunGuard, workerIsolation: o.workerIsolation, workerSsh: o.workerSsh, editorGitPackages: o.editorGitPackages, readLog: o.readLog, slotFence: o.slotFence, ownTemp: o.ownTemp, projectRules: o.projectRules, sandboxRootLock: o.sandboxRootLock, ffuSlotsLock: o.ffuSlotsLock, helperHeal: o.helperHeal, machineConfig: o.machineConfig, machineConfigWriters: o.machineConfigWriters, machineStandard: o.machineStandard, runnerPlace: o.runnerPlace, integrityLockGameData: o.integrityLockGameData, transcriptLabels: o.transcriptLabels, slotClaudeHome: o.slotClaudeHome, ffuSlotLease: o.ffuSlotLease, ffuCacheShare: o.ffuCacheShare, ffuTakeSweep: o.ffuTakeSweep, ffuFirstSweep: o.ffuFirstSweep, deadSlotCache: o.deadSlotCache, ffuTakeAdmission: o.ffuTakeAdmission, runnerTargetCap: o.runnerTargetCap, smallLeavings: o.smallLeavings, playerCache: o.playerCache, editorFence: o.editorFence, workerPrefFence: o.workerPrefFence, rustBuildJobs: o.rustBuildJobs }).filter(([, v]) => v !== undefined && v !== false));
 
 /** w7007: the same settings as the installer's own command-line flags, for the ssh route (install.ps1 -Update, install.sh --update). */
 export const machineUpdateSshFlags = (platform: string | undefined, o: MachineUpdateSettings): string[] =>
-  workerUpdateFlags(platform, { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity }, { devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB }, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock, o.winCiFirst, o.sharedLock, o.runnerPriority, o.hostRestage, o.longRuns, o.liveRunGuard, o.editorGitPackages, o.readLog, o.slotFence, o.helperHeal, o.machineConfig, o.slotClaudeHome, o.runnerEnvHeal, o.machineConfigWriters, o.updateLock, o.workerIsolation, o.workerSsh, o.ffuSlotLease, o.machineStandard, o.runnerPlace, o.integrityLockGameData, o.transcriptLabels, o.editorFence, o.workerPrefFence, o.ffuTakeSweep, o.ffuFirstSweep, o.deadSlotCache, o.ffuTakeAdmission, o.runnerTargetCap, o.ffuCacheShare, o.rustBuildJobs, o.runnerListenerHeal, o.smallLeavings, o.playerCache, o.ownTemp, o.sandboxRootLock, o.ffuSlotsLock);
+  workerUpdateFlags(platform, { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity }, { devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB }, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock, o.winCiFirst, o.sharedLock, o.runnerPriority, o.hostRestage, o.longRuns, o.liveRunGuard, o.editorGitPackages, o.readLog, o.slotFence, o.helperHeal, o.machineConfig, o.slotClaudeHome, o.runnerEnvHeal, o.machineConfigWriters, o.updateLock, o.workerIsolation, o.workerSsh, o.ffuSlotLease, o.machineStandard, o.runnerPlace, o.integrityLockGameData, o.transcriptLabels, o.editorFence, o.workerPrefFence, o.ffuTakeSweep, o.ffuFirstSweep, o.deadSlotCache, o.ffuTakeAdmission, o.runnerTargetCap, o.ffuCacheShare, o.rustBuildJobs, o.runnerListenerHeal, o.smallLeavings, o.playerCache, o.ownTemp, o.sandboxRootLock, o.ffuSlotsLock, o.projectRules);
 
 /** The settings an installer update may change (w855), as its command-line flags: only those named, whole numbers. */
 export function workerUpdateFlags(
@@ -1093,6 +1095,7 @@ export function workerUpdateFlags(
   ownTemp?: 'off' | 'warn' | 'on',
   sandboxRootLock?: 'off' | 'warn' | 'on',
   ffuSlotsLock?: 'off' | 'warn' | 'on',
+  projectRules?: string,
 ): string[] {
   const win = platform === 'win32';
   return (
@@ -1147,8 +1150,9 @@ export function workerUpdateFlags(
           ownTemp && `-OwnTemp ${ownTemp}`,
           sandboxRootLock && `-SandboxRootLock ${sandboxRootLock}`,
           ffuSlotsLock && `-FfuSlotsLock ${ffuSlotsLock}`,
+          projectRules && `-ProjectRules ${projectRules}`,
         ]
-      : [nums.maxSandboxes !== undefined && `--max-sandboxes ${nums.maxSandboxes}`, nums.maxAgentsPerSandbox !== undefined && `--max-agents-per-sandbox ${nums.maxAgentsPerSandbox}`, nums.maxUnity !== undefined && `--max-unity ${nums.maxUnity}`, workerFence && `--worker-fence ${workerFence}`, workerCaps && `--worker-caps ${workerCaps}`, transcriptLock && `--transcript-lock ${transcriptLock}`, storeLock && `--store-lock ${storeLock}`, editorTmpdir && `--editor-tmpdir ${editorTmpdir}`, pathFence && `--path-fence ${pathFence}`, mediumAgentFolders && `--medium-agent-folders ${mediumAgentFolders}`, daemonTmpdir && `--daemon-tmpdir ${daemonTmpdir}`, sharedLock && `--shared-lock ${sharedLock}`, hostRestage && `--host-restage ${hostRestage}`, longRuns && `--long-runs ${longRuns}`, liveRunGuard && `--live-run-guard ${liveRunGuard}`, editorGitPackages && `--editor-git-packages ${editorGitPackages}`, readLog && `--read-log ${readLog}`, slotFence && `--slot-fence ${slotFence}`, helperHeal && `--helper-heal ${helperHeal}`, machineConfig && `--machine-config ${machineConfig}`, slotClaudeHome && `--slot-claude-home ${slotClaudeHome}`, runnerEnvHeal && `--runner-env-heal ${runnerEnvHeal}`, runnerListenerHeal && `--runner-listener-heal ${runnerListenerHeal}`, machineConfigWriters && `--machine-config-writers ${machineConfigWriters}`, updateLock && `--update-lock ${updateLock}`, workerIsolation && `--worker-isolation ${workerIsolation}`, workerSsh && `--worker-ssh ${workerSsh}`, ffuSlotLease && `--ffu-slot-lease ${ffuSlotLease}`, machineStandard && `--machine-standard ${machineStandard}`, runnerPlace && `--runner-place ${runnerPlace}`, integrityLockGameData && `--integrity-lock-game-data ${integrityLockGameData}`, transcriptLabels && `--transcript-labels ${transcriptLabels}`, editorFence && `--editor-fence ${editorFence}`, workerPrefFence && `--worker-pref-fence ${workerPrefFence}`, ffuTakeSweep && `--ffu-take-sweep ${ffuTakeSweep}`, ffuFirstSweep && `--ffu-first-sweep ${ffuFirstSweep}`, deadSlotCache && `--dead-slot-cache ${deadSlotCache}`, ffuTakeAdmission && `--ffu-take-admission ${ffuTakeAdmission}`, runnerTargetCap && `--runner-target-cap ${runnerTargetCap}`, smallLeavings && `--small-leavings ${smallLeavings}`, playerCache && `--player-cache ${playerCache}`, ffuCacheShare && `--ffu-cache-share ${ffuCacheShare}`, rustBuildJobs !== undefined && `--rust-build-jobs ${rustBuildJobs}`, ownTemp && `--own-temp ${ownTemp}`, sandboxRootLock && `--sandbox-root-lock ${sandboxRootLock}`, ffuSlotsLock && `--ffu-slots-lock ${ffuSlotsLock}`]
+      : [nums.maxSandboxes !== undefined && `--max-sandboxes ${nums.maxSandboxes}`, nums.maxAgentsPerSandbox !== undefined && `--max-agents-per-sandbox ${nums.maxAgentsPerSandbox}`, nums.maxUnity !== undefined && `--max-unity ${nums.maxUnity}`, workerFence && `--worker-fence ${workerFence}`, workerCaps && `--worker-caps ${workerCaps}`, transcriptLock && `--transcript-lock ${transcriptLock}`, storeLock && `--store-lock ${storeLock}`, editorTmpdir && `--editor-tmpdir ${editorTmpdir}`, pathFence && `--path-fence ${pathFence}`, mediumAgentFolders && `--medium-agent-folders ${mediumAgentFolders}`, daemonTmpdir && `--daemon-tmpdir ${daemonTmpdir}`, sharedLock && `--shared-lock ${sharedLock}`, hostRestage && `--host-restage ${hostRestage}`, longRuns && `--long-runs ${longRuns}`, liveRunGuard && `--live-run-guard ${liveRunGuard}`, editorGitPackages && `--editor-git-packages ${editorGitPackages}`, readLog && `--read-log ${readLog}`, slotFence && `--slot-fence ${slotFence}`, helperHeal && `--helper-heal ${helperHeal}`, machineConfig && `--machine-config ${machineConfig}`, slotClaudeHome && `--slot-claude-home ${slotClaudeHome}`, runnerEnvHeal && `--runner-env-heal ${runnerEnvHeal}`, runnerListenerHeal && `--runner-listener-heal ${runnerListenerHeal}`, machineConfigWriters && `--machine-config-writers ${machineConfigWriters}`, updateLock && `--update-lock ${updateLock}`, workerIsolation && `--worker-isolation ${workerIsolation}`, workerSsh && `--worker-ssh ${workerSsh}`, ffuSlotLease && `--ffu-slot-lease ${ffuSlotLease}`, machineStandard && `--machine-standard ${machineStandard}`, runnerPlace && `--runner-place ${runnerPlace}`, integrityLockGameData && `--integrity-lock-game-data ${integrityLockGameData}`, transcriptLabels && `--transcript-labels ${transcriptLabels}`, editorFence && `--editor-fence ${editorFence}`, workerPrefFence && `--worker-pref-fence ${workerPrefFence}`, ffuTakeSweep && `--ffu-take-sweep ${ffuTakeSweep}`, ffuFirstSweep && `--ffu-first-sweep ${ffuFirstSweep}`, deadSlotCache && `--dead-slot-cache ${deadSlotCache}`, ffuTakeAdmission && `--ffu-take-admission ${ffuTakeAdmission}`, runnerTargetCap && `--runner-target-cap ${runnerTargetCap}`, smallLeavings && `--small-leavings ${smallLeavings}`, playerCache && `--player-cache ${playerCache}`, ffuCacheShare && `--ffu-cache-share ${ffuCacheShare}`, rustBuildJobs !== undefined && `--rust-build-jobs ${rustBuildJobs}`, ownTemp && `--own-temp ${ownTemp}`, sandboxRootLock && `--sandbox-root-lock ${sandboxRootLock}`, ffuSlotsLock && `--ffu-slots-lock ${ffuSlotsLock}`, projectRules && `--project-rules ${projectRules}`]
   ).filter((f): f is string => !!f);
 }
 
@@ -1238,6 +1242,27 @@ interface DevDriveWatch {
   /** w10800: originating orchestrator session id that requested the machine update. */
   callerSessionId?: string;
 }
+
+/** The words that hold a deletion back, with and without their apostrophe. */
+const HOLDS_BACK =
+  /\b(?:not|never|no|cannot|stop|wait|hold|cancel|abort|pause|until|unless|later|without|before|once|skip|avoid|postpone|delay|forbid(?:den|s)?|refuse[ds]?|revoke[ds]?|withdraw[ns]?|(?:do|does|did|is|are|was|were|has|have|had|could|should|would|must|need|might|ought)nt|wont|cant|shant|aint)\b|n['\u2019\u2018\u00b4`]t\b/i;
+/** An option like --no-wait is no such word; "--not", "--wait for my ok" and "--hold off" stay ones. */
+const OPTION = /(^|\s)--no-[a-z][\w-]*/gi;
+
+/**
+ * Whether a message says anywhere not to do something (w11651, w11656). It is judged whole, not by the line: "Not yet:" stands on
+ * the line before a command as often as on its own. A needless refusal costs a message, the other mistake costs the files.
+ */
+const holdsBack = (body: string) => HOLDS_BACK.test(body.replace(OPTION, '$1'));
+
+/** The free-originals plans a message allows: the whole command on one line, in a message that holds nothing back. */
+export function namedFreePlans(body: string): string[] {
+  if (holdsBack(body)) return [];
+  return [...body.matchAll(/\bfree-originals[ \t]+--apply[ \t]+--plan[ \t]+(\d{8}T\d{6}Z-[a-f0-9]{6})\b/g)].map((m) => m[1]);
+}
+
+/** What a follow-up leaves of the plans allowed before (w11656): none when it holds anything back ("Stop.", "Do not delete yet."). */
+export const keepFreePlans = (plans: string[], body: string): string[] => (holdsBack(body) ? [] : plans);
 
 export class OpsWorker {
   private readonly d: OpsDeps;
@@ -1677,17 +1702,14 @@ export class OpsWorker {
       // A follow-up within the job adds requests to it; one in the person's own turn lifts a read-only job's limit (w7289).
       if (ids.length) this.job.workIds = [...new Set([...(this.job.workIds ?? []), ...ids])];
       if (theirTurn && this.job.readOnly) delete this.job.readOnly;
+      if (this.job.freePlans) this.job.freePlans = keepFreePlans(this.job.freePlans, body);
       // w11657: the job has its own rights again after a read-only timer's turn. A harness follow-up that joins that turn while
       // it runs gives it none; the person's own does.
       if (theirTurn || !(isMidTurn(h.info) || this.recovering)) delete this.job.turnReadOnly;
       this.job.callerSessionId = caller.id;
     }
     if (this.job && theirTurn && !this.job.readOnly && person.userId.toLowerCase() === 'lothsahn') {
-      // A line that says not to names none: a needless refusal costs a message, the other mistake costs the files.
-      const plans = body
-        .split('\n')
-        .filter((line) => !/\b(?:not|never|no)\b|n['\u2019]?t\b/i.test(line.replace(/--\S+/g, '')))
-        .flatMap((line) => [...line.matchAll(/\bfree-originals\s+--apply\s+--plan\s+(\d{8}T\d{6}Z-[a-f0-9]{6})\b/g)].map((m) => m[1]));
+      const plans = namedFreePlans(body);
       if (plans.length) this.job.freePlans = [...new Set([...(this.job.freePlans ?? []), ...plans])];
     }
     // w7289: a read-only job says so on every message, until the person's own follow-up lifts it.
@@ -1732,7 +1754,7 @@ export class OpsWorker {
   /**
    * Whether the open job is a read-only diagnosis, told to the VM's ssh wrapper too (w11622): it writes ops-readonly.json beside
    * the job record, which deploy/vm/guest/fff-ops-ssh reads on every ssh, scp and sftp of the worker. The guard calls it before
-   * every shell command. A read-only job whose file cannot be written runs nothing.
+   * every shell command. A read-only job whose file cannot be written runs nothing, unless the file there already says the same.
    */
   readOnlyGate(): { readOnly: boolean; problem?: string } {
     const readOnly = this.readOnlyNow() && (this.d.readOnlyGuard?.() ?? true);
@@ -1745,17 +1767,35 @@ export class OpsWorker {
       fs.renameSync(`${file}.new`, file);
       return { readOnly };
     } catch (e) {
-      // What an earlier job was allowed must not stand for this one: with no file, fff-ops-priv refuses the deletion.
-      let stale = readOnly;
-      if (!readOnly) {
+      // What an earlier job was allowed must not stand for this one: with no file, fff-ops-priv refuses the deletion. On a disk
+      // that takes no change at all, the file that stays may still say what is so (w11656), so that disk can be looked at.
+      let stale = false;
+      if (readOnly) stale = !this.staleGateFits(file, true);
+      else {
         try {
           fs.rmSync(file, { force: true });
         } catch {
-          stale = true;
+          stale = !this.staleGateFits(file, false);
         }
       }
       console.warn(`ops-worker: cannot write ${file}: ${e instanceof Error ? e.message : String(e)}`);
       return { readOnly, ...(stale ? { problem: `${readOnly ? 'this is a read-only diagnosis job, and ' : ''}the file that tells the ssh wrapper ${readOnly ? 'so' : 'what this job may do'} could not be written: nothing was run` } : {}) };
+    }
+  }
+
+  /**
+   * Whether the ops-readonly.json an earlier command left, which can be neither replaced nor removed, is safe for the open job
+   * (w11656). An ordinary job needs one that limits nothing and allows no deletion; a read-only one needs its own limit in it,
+   * for the ssh wrapper goes by the file. One that cannot be read fits none.
+   */
+  private staleGateFits(file: string, readOnly: boolean): boolean {
+    try {
+      const old = JSON.parse(fs.readFileSync(file, 'utf8')) as { readOnly?: unknown; machines?: unknown; freePlans?: unknown } | null;
+      if (!old || old.readOnly !== readOnly) return false;
+      if (old.freePlans !== undefined && !(Array.isArray(old.freePlans) && old.freePlans.length === 0)) return false;
+      return !readOnly || JSON.stringify(old.machines) === JSON.stringify(this.d.machines?.() ?? []);
+    } catch {
+      return false;
     }
   }
 
@@ -1873,6 +1913,8 @@ export class OpsWorker {
     // w6665: the install's administrator helpers (firewall groups, player-slot file, portal ssh key), Windows only, with one prompt on the PC's desktop.
     // w5616: the per-slot write and signal fence (daemon.json `slotFence`), every OS can write it; its effect is macOS and Linux only.
     if (o.slotFence !== undefined && o.slotFence !== 'off' && o.slotFence !== 'warn' && o.slotFence !== 'on') throw new Error('slot_fence: off, warn or on');
+    // w11556: one project's rules on this computer (daemon.json `childRuleModes`), every OS. Checked whole: over ssh it goes into a command line.
+    if (o.projectRules !== undefined && !parseProjectRules(o.projectRules)) throw new Error(`project_rules: ${PROJECT_RULES_FORM}`);
     // w11505: each worker's own temp folder only (daemon.json `ownTemp`), every OS.
     if (o.ownTemp !== undefined && o.ownTemp !== 'off' && o.ownTemp !== 'warn' && o.ownTemp !== 'on') throw new Error('own_temp: off, warn or on');
     if (o.sandboxRootLock !== undefined && o.sandboxRootLock !== 'off' && o.sandboxRootLock !== 'warn' && o.sandboxRootLock !== 'on') throw new Error('sandbox_root_lock: off, warn or on');
@@ -2035,6 +2077,7 @@ export class OpsWorker {
     if (o.playerMaxFps !== undefined || o.playerRefusedArgs !== undefined) {
       throw new Error('player_max_fps and player_refused_args are portal record settings and cannot be sent over /internal/machine-update');
     }
+    if (o.projectRules !== undefined) throw new Error("project_rules is set on this portal's own computers, whose daemons run the projects': leave project out");
     // w10894: over this route it is only an installer flag, which no daemon runs by (docs/worker-install.md, w2474).
     if (o.maxAgentsPerSandbox !== undefined) throw new Error("max_agents_per_sandbox changes nothing on a project cell's computer from here: how many agents run on it is its agent limit, machine_settings agentLimit in that project's own chat");
     const nums = { maxSandboxes: o.maxSandboxes, maxUnity: o.maxUnity };

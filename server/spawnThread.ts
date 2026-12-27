@@ -16,6 +16,7 @@
  */
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { probeBegin } from './probeGuard.ts';
 import { countSpawn } from './spawnCount.ts';
@@ -175,6 +176,7 @@ export function portalSpawnMode(env: NodeJS.ProcessEnv, platform: NodeJS.Platfor
 const THREAD = `
 const { execFile, spawn } = require('node:child_process');
 const fs = require('node:fs');
+const path = require('node:path');
 const kids = new Map();
 ${GROUP_EXEC_JS}
 parentPort.on('message', (m) => {
@@ -208,6 +210,24 @@ parentPort.on('message', (m) => {
 // w11342: its folder setup (rmSync, mkdirSync, initial files) runs here too, before opening its log and spawning it.
 function applySetup(s) {
   if (!s) return;
+  if (s.keep) {
+    try {
+      // sync-ok: the spawn thread, one step with the removal below
+      fs.mkdirSync(path.dirname(s.keep.to), { recursive: true });
+      for (let left = 3; ; left--) {
+        try {
+          // sync-ok: the spawn thread, one step with the removal below
+          fs.renameSync(s.keep.from, s.keep.to);
+          break;
+        } catch (e) {
+          if (e.code === 'ENOENT' || !left) throw e;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); // Windows: a scanner may hold it for a moment
+        }
+      }
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw new Error('the unsent text in ' + s.keep.from + ' could not be put aside: ' + e.message);
+    }
+  }
   if (s.cleanDir) {
     try {
       fs.rmSync(s.cleanDir, { recursive: true, force: true, ...(s.retryRemove ? { maxRetries: 3, retryDelay: 100 } : {}) });
@@ -479,6 +499,8 @@ export function endSpawnThreadForTest(): Promise<unknown> | undefined {
 
 /** w11342: host folder file setup run on the spawn thread right before opening its log and spawning the host. */
 export interface DetachedSetup {
+  /** A file of `cleanDir` moved out of it first (text the portal may not have, w11647). */
+  keep?: { from: string; to: string };
   /** Folder removed (if present) and made fresh before writing `files`. */
   cleanDir?: string;
   /** Retry the removal on Windows while a keep-open tail handle may still be closing (w6639). */
@@ -508,6 +530,24 @@ export interface DetachedStart {
 /** Runs `s` on the calling thread (the spawn thread off, or a test that mocks `HostDeps.launch`). */
 export function applyDetachedSetup(s?: DetachedSetup): void {
   if (!s) return;
+  if (s.keep) {
+    try {
+      // sync-ok: the spawn thread, one step with the removal below
+      fs.mkdirSync(path.dirname(s.keep.to), { recursive: true });
+      for (let left = 3; ; left--) {
+        try {
+          // sync-ok: the spawn thread, one step with the removal below
+          fs.renameSync(s.keep.from, s.keep.to);
+          break;
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code === 'ENOENT' || !left) throw e;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); // Windows: a scanner may hold it for a moment
+        }
+      }
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('the unsent text in ' + s.keep.from + ' could not be put aside: ' + (e as Error).message);
+    }
+  }
   if (s.cleanDir) {
     try {
       fs.rmSync(s.cleanDir, { recursive: true, force: true, ...(s.retryRemove ? { maxRetries: 3, retryDelay: 100 } : {}) });

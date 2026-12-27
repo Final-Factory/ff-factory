@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { FFFCTL_FORMS, OPS_FFFCTL, OPS_CELL_START_GRANT, OPS_GRANT, OPS_RESTART_GRANT, OPS_GITHUB_ROUTE, OPS_ID, OPS_LIMITS, OPS_PATHS, OpsWorker, SHARED_LOCK_DELAY_NOTE, checkOpsShell, defaultOpsProcessAlive, inScratch, opsBrief, opsAllowedOrchestrator, opsGuard, vmChangeProblem, opsHeader, opsSpawner, pollProblem, sdkVersion, installerUrl, workerToolsRemote, workerUpdateFlags, workerUpdateRemote, machineUpdateSshFlags } from './opsWorker.ts';
+import { keepFreePlans, namedFreePlans, FFFCTL_FORMS, OPS_FFFCTL, OPS_CELL_START_GRANT, OPS_GRANT, OPS_RESTART_GRANT, OPS_GITHUB_ROUTE, OPS_ID, OPS_LIMITS, OPS_PATHS, OpsWorker, SHARED_LOCK_DELAY_NOTE, checkOpsShell, defaultOpsProcessAlive, inScratch, opsBrief, opsAllowedOrchestrator, opsGuard, vmChangeProblem, opsHeader, opsSpawner, pollProblem, sdkVersion, installerUrl, workerToolsRemote, workerUpdateFlags, workerUpdateRemote, machineUpdateSshFlags } from './opsWorker.ts';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { isMidTurn, OPS_SEND_REFUSED, SessionManager, setQueryForTesting } from './sessions.ts';
 import { Store } from './store.ts';
@@ -76,6 +76,7 @@ test('the shell seatbelt: orchestration passes, local fetching, installing and s
     'fffctl migrate --help',
     'fffctl migrate --leftovers',
     'fffctl migrate --remove-leftovers --by lothsahn --seen 0123456789abcdef',
+    'fffctl migrate --remove-leftovers --by lothsahn --seen 0123456789abcdef --archive 90',
     'fffctl credential issue m5 --to m5',
     // w1415: a member login's API key, straight into a file on a machine
     'fffctl apikey issue w1021-m3 --user w1021-test --create-member --machine m3 --path ~/.ff-factory/w1021-m3.key',
@@ -730,7 +731,7 @@ test('w11651: free-originals --apply is open only to the plan lothsahn\'s orches
   await settle();
   assert.deepEqual(plans(), []);
   // A file that cannot be written leaves no earlier job's plan behind.
-  ops.send(loth, `Not the listing again.\n${go(a)}`);
+  ops.send(loth, `The listing was good.\n${go(a)}`);
   await settle();
   assert.deepEqual(plans(), [a]);
   const file = path.join(path.dirname(deps.file), 'ops-readonly.json');
@@ -738,6 +739,78 @@ test('w11651: free-originals --apply is open only to the plan lothsahn\'s orches
   assert.deepEqual(ops.readOnlyGate(), { readOnly: false });
   assert.ok(!fs.existsSync(file));
   fs.rmdirSync(`${file}.new`);
+  // A follow-up that forbids a plan takes it back, in a harness turn too (w11656).
+  ops.send(loth, `${go(a)}\n${go(b)}`);
+  await settle();
+  assert.deepEqual(plans(), [a, b]);
+  st.personTurn = false;
+  ops.send(loth, `Please do not run plan ${a} after all.`);
+  await settle();
+  assert.deepEqual(plans(), []);
+  st.personTurn = true;
+  ops.send(loth, go(b));
+  await settle();
+  ops.send(loth, 'I want the current agent count.', false, [], false, true);
+  await settle();
+  assert.deepEqual(plans(), [b]);
+  ops.send(loth, "Don't run free-originals --apply yet.", false, [], false, true);
+  await settle();
+  assert.deepEqual(plans(), []);
+  ops.close();
+});
+
+test('w11656: which messages allow a free-originals plan, and which take it back', () => {
+  const [a, b] = ['20261227T050000Z-abc123', '20261228T050000Z-def456'];
+  const cmd = (id: string) => `fffctl migrate-h4 free-originals --apply --plan ${id} --by lothsahn`;
+  for (const line of ['I want this:', 'The current go:', 'As the agent said,', 'Important:', 'With --no-wait elsewhere:']) {
+    assert.deepEqual(namedFreePlans(`${line} ${cmd(a)}`), [a], line);
+    assert.deepEqual(keepFreePlans([a, b], line), [a, b], line);
+  }
+  assert.deepEqual(namedFreePlans(`${cmd(a)}\n${cmd(b)}`), [a, b]);
+  assert.deepEqual(namedFreePlans(`free-originals --apply\n--plan ${a}`), [], 'over two lines');
+  const no = ['do not run', 'never', 'no:', 'you cannot run', "don't run", 'don\u2019t run', 'dont run', 'wont run', 'cant run', "isn't it time for", 'you shouldnt run', 'you mustnt run', 'this isnt a go for', "--don't", '--not', 'Stop.', 'Wait for me:', 'Cancel', 'Hold', 'Only later:', 'Look at the list without running', 'Before running this, ask me:', 'Once I confirm, run', 'Skip', 'Avoid', 'Postpone', '--wait for my ok:', '--hold off:', 'don\u2018t run', 'don`t run', 'don\u00b4t run'];
+  for (const line of no) {
+    assert.deepEqual(namedFreePlans(`${line} ${cmd(a)}`), [], line);
+    assert.deepEqual(namedFreePlans(`${line}\n${cmd(a)}`), [], `${line} (the line before)`);
+    assert.deepEqual(namedFreePlans(`${cmd(a)}\n\n${line}`), [], `${line} (a line after)`);
+    assert.deepEqual(keepFreePlans([a, b], line), [], `${line} (a follow-up)`);
+  }
+});
+
+test('w11656: on a disk that takes no change, a command runs when the file that stays is safe for the job', async () => {
+  const { ops, st, settle } = freshJobRig();
+  const deps = (ops as unknown as { d: { file: string; machines?: () => { id: string }[]; readOnlyGuard?: () => boolean } }).d;
+  deps.machines = () => [{ id: 'beast' }];
+  const file = path.join(path.dirname(deps.file), 'ops-readonly.json');
+  const loth = orch('lo', LOTH);
+  const real = { write: fs.writeFileSync, rm: fs.rmSync };
+  const gate = (stale: string | undefined) => {
+    if (stale === undefined) fs.rmSync(file, { force: true });
+    else fs.writeFileSync(file, stale);
+    const erofs = () => {
+      throw new Error('EROFS: read-only file system');
+    };
+    fs.writeFileSync = erofs as never;
+    if (stale !== undefined) fs.rmSync = erofs as never;
+    try {
+      return ops.readOnlyGate().problem;
+    } finally {
+      fs.writeFileSync = real.write;
+      fs.rmSync = real.rm;
+    }
+  };
+  const left = (readOnly: boolean, freePlans: unknown = [], machines: unknown[] = []) => JSON.stringify({ readOnly, machines, freePlans });
+  st.personTurn = true;
+  ops.send(loth, 'an ordinary job');
+  await settle();
+  assert.equal(gate(undefined), undefined);
+  assert.equal(gate(left(false)), undefined);
+  for (const bad of [left(false, ['20261227T050000Z-abc123']), left(false, 'x'), left(true), 'torn {', 'null', '{}']) assert.match(gate(bad) ?? '', /nothing was run/, bad);
+  ops.send(loth, 'look only', false, [], false, false, undefined, true);
+  await settle();
+  // The ssh wrapper goes by the file: a diagnosis job runs only under one that already limits it to the same machines.
+  assert.equal(gate(left(true, [], [{ id: 'beast' }])), undefined);
+  for (const bad of [undefined, left(false), left(true), left(true, ['20261227T050000Z-abc123'], [{ id: 'beast' }]), 'torn {']) assert.match(gate(bad) ?? '', /nothing was run/, String(bad));
   ops.close();
 });
 
@@ -1522,6 +1595,14 @@ test('w855: machine_update opens a job in a harness turn, for the person\'s own 
   }
   assert.deepEqual(machineUpdateSshFlags('win32', { sandboxRootLock: 'off' }), ['-SandboxRootLock off']);
   assert.deepEqual(machineUpdateSshFlags('linux', { sandboxRootLock: 'warn' }), ['--sandbox-root-lock warn'], 'written everywhere, acts on Windows');
+  // w11556: one project's rules, exactly the form, as they go into a command line; never over a project cell's route.
+  for (const bad of ['', 'demo', 'demo:fence=enforce', 'demo:fence=on; ls']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', projectRules: bad }), /project_rules: <project>:fence=/);
+  ops.machineInstall(ben, { machine: 'beast', workId: 'w847', projectRules: 'demo:fence=on+github=warn' });
+  await turnEnded(sessions);
+  const prWin = store.readTranscript(OPS_ID, 360).filter((e) => e.kind === 'user').at(-1) as { text: string };
+  assert.ok(prWin.text.includes('-ProjectRules demo:fence=on+github=warn -MachineConfig warn"\''), prWin.text);
+  assert.deepEqual(machineUpdateSshFlags('linux', { projectRules: 'demo:fence=on' }), ['--project-rules demo:fence=on']);
+  await assert.rejects(ops.cellMachineInstall(ben, { project: 'demo', machine: 'beast', workId: 'w847', projectRules: 'demo:fence=off' }), /project_rules is set on this portal's own computers/);
   // w11592: the ffu slots folder's lock, off, warn or on and nothing else; the link and ssh routes both carry it.
   for (const bad of ['yes', 'enforce', '']) assert.throws(() => ops.machineInstall(ben, { machine: 'beast', workId: 'w847', ffuSlotsLock: bad as never }), /ffu_slots_lock: off, warn or on/);
   for (const m of ['off', 'warn', 'on'] as const) {

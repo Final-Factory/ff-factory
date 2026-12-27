@@ -52,6 +52,12 @@ The guard knows which tool runs the command. For the PowerShell tool a backslash
 value, as the command leaves it (`$env:TEMP = ...` earlier in the command counts). A command it is not sure how to read
 keeps its paths as written, which stays refused. `$env:GH_REPO` and `$env:GIT_*` set in the command count as they do in
 Bash, except that one literal `$env:GH_REPO = 'owner/repo'` is read as that repository.
+A Gemini worker's shell calls are all named Bash, but on Windows its shell is PowerShell, so there they are read by these
+rules too (w11676, `agyShell` in [server/agyQuery.ts](../server/agyQuery.ts)).
+
+**A folder git could not answer about stays refused, and the refusal says why** (w11676, `readRemotes`). Git that runs out
+of time (a busy computer) is asked once more with a longer limit; then the worker is told to run the same command again
+in a minute. Any other failure is quoted. Only git's own "not a git repository", or a folder that does not exist, reads as "not a git repo".
 
 **The line that enters an ffu slot is read** (w11598, [server/ffuSlotLine.ts](../server/ffuSlotLine.ts)), for Bash and the
 Monitor tool: `eval "$(ffu-slot where)"; cd "${FFU_DIR:?no ffu slot}" || exit 1; git push origin HEAD`, or the same with
@@ -95,9 +101,33 @@ an unsafe one. These forms pass. Each is judged as the shell will run it, and th
 | Work left in an FFU slot you released (`server/ffuSlotGitGuard.ts`, `machine/ffuSlotHooks`) | `git -C <slot> format-patch --stdout <base>..<sha> > <file>`; `git -C <slot> push origin <full sha>:refs/heads/rescue/ffu-slot/<name>-<session>` as the whole command (or after `cd <slot> &&`) while no session holds the slot | the push while a session holds it, any other write, `--force`, `--no-verify`, a rescue branch that already stands |
 
 **Counting refusals.** `sandboxGuard` logs `w11653 guard refusal [<kind>] session <id>`, never the command, which may hold a
-secret. Kinds: `gh-api-variable`, `pr-edit-variable`, `ffu-dir`, `process-end`, `rescue-delete`, `released-slot`,
+secret. The line reaches that computer's `daemon.log` and the portal's journal (the `junctionRm` signal,
+`SIGNAL_LINE_PREFIXES` in `server/junctionRmWarn.ts`, w11672). Kinds: `gh-api-variable`, `pr-edit-variable`, `ffu-dir`, `process-end`, `rescue-delete`, `released-slot`,
 `daemon-read`. A Mac's `ps` is refused by the fence, not the guard, so it is not counted
 ([worker-fence.md](worker-fence.md#setuid-programs-ps-top-w5397)).
+
+## How a command is read (w11665)
+
+The guard reads one command several ways and refuses when any reading does, so a new reading adds refusals and takes
+none away. One thing passes that did not: a quoted folder with a space, once refused as unreadable, is now read and judged by its repository.
+
+- **As written, and with its continued lines joined** (a trailing backslash, a backtick in PowerShell).
+- **Word by word** (`server/shellSteps.ts`): the simple commands the shell would run, each with its real words. A quoted folder
+  with a space is one word, a heredoc's body and a quoted title are text, `bash -c` and `$(...)` are commands of their own.
+  Text that does not parse is judged by the older readings alone.
+
+What follows from it:
+
+| Case | Passes | Refused |
+| --- | --- | --- |
+| `gh api` | judged by its own endpoint, `..` resolved, whatever a header, a title or a body mentions | a method-override header counts as a write |
+| A variable outside quotes, or a whole extra word, beside `-R` in a `gh` write | as a flag's value or the pull request's number (`gh pr merge $N -R <repo> --match-head-commit $SHA`) | anywhere else, where it could add a second `-R`: write the flag out. Files to upload to a release and the numbers of `gh issue edit` may be quoted variables |
+| A push whose branches come from its input (`xargs`, `parallel`, a deletion inside `ForEach-Object`) | reading commands fed the same way | the push: name the branches |
+| `ff-leftovers end` | your own session, `ff-leftovers list` for any | with another session's `FF_SESSION_ID` |
+| More than 100 folders, remotes or pull requests to look up in one command | split into several commands | the whole command |
+
+**An error in the check itself refuses the call** (`server/failClosed.ts`); its recovery switch is `guardErrors`
+([worker-fence.md](worker-fence.md#an-error-in-the-guard-itself-w11665)).
 
 ## What this does not stop
 
@@ -130,6 +160,8 @@ machine's own login is lent only to a run with none, and only while `machines.gi
   repository are judged as written; a `$p` read from a file or an earlier command that holds `../../ff-factory/...` is not
   seen (one written in the same command is refused). In Bash, `GIT_DIR=<clone>/.git ff-pr merge <n>` aims ff-pr at another
   clone and is not read; in PowerShell it is refused (w11588).
+- **A variable as a flag's value or as the pull request's number**, outside quotes, whose value holds a second `-R`: passes unless
+  the value is written in the same command. Refusing it would refuse `gh pr merge $N --match-head-commit $SHA`.
 - **The daemon's own pushes.** When a worker stops, the daemon saves its unpushed commits by pushing the branch to the
   clone's `origin` (machine/saveWork.ts, switchBranch.ts, moveRescue.ts). A member's worker that cloned FF Factory's
   repository itself gets its feature branch saved there. A branch alone changes nothing on `main`: a PR or a merge of it

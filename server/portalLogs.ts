@@ -6,6 +6,7 @@ import { contextCyclesSliced, contextReport, portalCyclesSliced } from './contex
 import { run } from './proc.ts';
 import { cellOomKills, oomKillLines, unattributedNote } from './cellOom.ts';
 import { redactLogText, stillLooksSecret } from './logRedact.ts';
+import { CELL_READ_REFUSED } from './cellAgents.ts';
 import type { CleanupSummary, TranscriptEvent } from '../shared/types.ts';
 import { HOUR_MS, type BenchHourRow } from '../shared/benchHours.ts';
 import { formatThrottleLogLine, sanitizeThrottleEvent, THROTTLE_LOG_FILE, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
@@ -62,6 +63,8 @@ export const JOURNAL_UNITS = { portal: 'fff-portal.service', updater: 'fff-updat
 type SourceDef =
   | { kind: 'journal'; units: string[]; what: string }
   | { kind: 'cell_oom'; what: string }
+  | { kind: 'cell_log'; what: string }
+  | { kind: 'cell_agents'; what: string }
   | { kind: 'cleanup'; what: string }
   | { kind: 'doc'; file: string; what: string }
   | { kind: 'context'; what: string }
@@ -79,10 +82,16 @@ export const LOG_SOURCES: Record<string, SourceDef> = {
   // w1420: the Funnel outages of 2026-10-13..17 could not be traced because only a person could read this journal.
   tailscaled: { kind: 'journal', units: ['tailscaled.service'], what: "the portal VM's Tailscale daemon (tailscaled.service): its control connection (PollNetMap, dial plan), link changes, DERP, Funnel hand-offs (peerapi, ingress) and the packet filter's Drop lines" },
   // w9538: H4 cut-over migration service journal, so any worker or ops-worker can diagnose backup or split failures.
+  // w11642: its `github login: base: fetch` line is the one that shows GitHub taking the vault's token (docs/vault.md 13.10).
+  base_refresh: { kind: 'journal', units: ['fff-base-refresh.service'], what: "the refresh of the base clone the orchestrators read, every 15 minutes (fff-base-refresh.service): the commit it moved to, and which GitHub login its fetch used" },
   migrate_h4: { kind: 'journal', units: ['fff-migrate-h4.service'], what: 'the H4 migration service (fff-migrate-h4.service): off-VM backup, split, verification and rollback' },
-  // w11542: the kernel's lines are parsed (server/cellOom.ts) and nothing else of them is shown. A cell's own journal is not
-  // offered: this tool asks no session which project it works for, and a project's log is not another project's to read.
-  cell_oom: { kind: 'cell_oom', what: "the kernel's out-of-memory kills in the project cells' cgroups (fff-cell@<id>.service), and no other kernel line: time (UTC), process, pid, anon-rss, total-vm, the cgroup that hit its limit, the largest processes. A cell's own log is the ops worker's: fffctl cell logs ID" },
+  // w11542: the kernel's lines are parsed (server/cellOom.ts) and nothing else of them is shown, so any
+  // session may read it. A cell's own journal is `cell` below, behind a caller check.
+  cell_oom: { kind: 'cell_oom', what: "the kernel's out-of-memory kills in the project cells' cgroups (fff-cell@<id>.service), and no other kernel line: time (UTC), process, pid, anon-rss, total-vm, the cgroup that hit its limit, the largest processes. A cell's own log is the source cell" },
+  // w11695: a project's log is not another project's to read, so these two answer only the ops worker and a hub owner's own
+  // orchestrator (server/cellAgents.ts mayReadCells, asked by Agents.portalLogsFor); every other session is refused.
+  cell: { kind: 'cell_log', what: "one project cell's own journal (fff-cell@<id>.service; project: its id), for the ops worker and a hub owner's own orchestrator only" },
+  cell_agents: { kind: 'cell_agents', what: "one project cell's live agents (project: its id): each one's id, role, person, and the account it runs on (name, last four characters, owner) with whether that account is refused or used up, after a first line with the project's card review mode, for the ops worker and a hub owner's own orchestrator only" },
   cleanup: { kind: 'cleanup', what: "a computer's clean-up passes as the portal keeps them (data/cleanup/<machine>/cleanup-log.jsonl; no machine: this host's own), one line per pass, per item removed, kept or planned" },
   update_result: { kind: 'doc', file: 'update.result.json', what: "data/update.result.json: how the last portal update ended (ok or the error, the commit before and after)" },
   update_verified: { kind: 'doc', file: 'update.verified.json', what: 'data/update.verified.json: the last update the VM verified healthy (its commit); the machines are updated after it' },
@@ -108,6 +117,8 @@ export const LOG_SOURCE_NAMES = Object.keys(LOG_SOURCES);
 export interface PortalLogsInput {
   source?: string;
   machine?: string;
+  /** cell and cell_agents: the project whose cell is read. */
+  project?: string;
   since?: string;
   until?: string;
   grep?: string;
@@ -133,6 +144,16 @@ export interface PortalLogsDeps {
   coordinators?(): { label: string; file?: string; portal?: () => readonly TranscriptEvent[] }[];
   /** path_health: the FFBox host watch's last status file in the VM as text (server/pathHealth.ts filePathHealth), undefined when there is none. */
   pathHealth?(): string | undefined;
+  /**
+   * w11695: the project cells, given only for a caller who may read them (server/cellAgents.ts mayReadCells). Absent: the
+   * cell and cell_agents sources are refused.
+   */
+  cells?: {
+    /** The registered cells; `remote`: one whose unit runs on another host. */
+    list(): { id: string; remote: boolean }[];
+    /** One line per live agent of that cell, or an error that says why there is none. */
+    agents(id: string): Promise<string[]>;
+  };
 }
 
 // ---------------------------------------------------------------- redaction
@@ -164,6 +185,7 @@ interface Parsed {
   sinceMs?: number;
   untilMs?: number;
   machine?: string;
+  project?: string;
   match: (line: string) => boolean;
   limit: number;
   offset: number;
@@ -192,7 +214,7 @@ function parse(d: PortalLogsDeps, input: PortalLogsInput): Parsed {
   const needle = input.grep?.toLowerCase();
   const limit = Math.min(Math.max(Math.trunc(Number(input.limit ?? DEFAULT_LIMIT)) || DEFAULT_LIMIT, 1), LIMIT_MAX);
   const offset = Math.max(Math.trunc(Number(input.offset ?? 0)) || 0, 0);
-  return { def, name, ...t, machine: input.machine, match: (line) => (needle ? line.toLowerCase().includes(needle) : true) && (re ? re.test(line) : true), limit, offset };
+  return { def, name, ...t, machine: input.machine, project: input.project, match: (line) => (needle ? line.toLowerCase().includes(needle) : true) && (re ? re.test(line) : true), limit, offset };
 }
 
 /** What a source gave, before the filter: lines newest first (a document: in order). */
@@ -208,6 +230,9 @@ interface Raw {
   /** Lines shown at the top of every page, outside grep, regex and the page count (bench_hours' totals). */
   top?: string[];
 }
+
+/** A project id as projects.ts gives them out. */
+const CELL_ID = /^[a-z0-9][a-z0-9-]{1,31}$/;
 
 const isoOf = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, 'Z');
 
@@ -232,6 +257,32 @@ async function readCellOom(d: PortalLogsDeps, p: Parsed): Promise<Raw> {
     order: 'newest first',
     label: "cell_oom (the kernel's out-of-memory kills in the project cells)",
   };
+}
+
+/** The cell a call names, from the registry's own list: the call's text never becomes a unit name. */
+function cellNamed(d: PortalLogsDeps, p: Parsed): { id: string; remote: boolean } {
+  // The caller check comes first: a refused session does not learn which projects there are.
+  if (!d.cells) throw new Error(`${p.name}: ${CELL_READ_REFUSED}`);
+  const cells = d.cells.list();
+  const known = `The project cells: ${cells.map((c) => c.id).join(', ') || 'none'}.`;
+  if (!p.project) throw new Error(`${p.name} needs project, the id of one project cell. ${known}`);
+  const cell = cells.find((c) => c.id === p.project);
+  if (!cell || !CELL_ID.test(cell.id)) throw new Error(`project: no project cell has that id. ${known}`);
+  return cell;
+}
+
+async function readCellLog(d: PortalLogsDeps, p: Parsed): Promise<Raw> {
+  const cell = cellNamed(d, p);
+  if (cell.remote) throw new Error(`the cell of ${cell.id} runs on another host (projects.json names it by url), so its journal is not on this one.`);
+  const raw = await readJournal(d, { ...p, def: { kind: 'journal', units: [`fff-cell@${cell.id}.service`], what: '' } });
+  return { ...raw, label: `cell (fff-cell@${cell.id}.service)` };
+}
+
+async function readCellAgents(d: PortalLogsDeps, p: Parsed): Promise<Raw> {
+  const cell = cellNamed(d, p);
+  if (p.sinceMs !== undefined || p.untilMs !== undefined) throw new Error('cell_agents shows the agents live now: it takes no since or until.');
+  const lines = await d.cells!.agents(cell.id);
+  return { lines, order: 'in order', label: `cell_agents (${cell.id}: its live agents and their accounts, as the cell knows them, at ${isoOf(d.now())})` };
 }
 
 /** The tail of a file below the data folder, read-only, never through a link. */
@@ -648,11 +699,16 @@ export async function readPortalLogs(d: PortalLogsDeps, input: PortalLogsInput):
 ${await journalHealth(d)}`;
   const p = parse(d, input);
   if (p.machine && p.def.kind !== 'cleanup' && p.def.kind !== 'bench_hours' && p.def.kind !== 'process_throttle' && p.def.kind !== 'usage_history') throw new Error(`machine: only the cleanup, bench_hours, process_throttle and usage_history sources take one (${p.name} is the portal's own).`);
+  if (p.project && p.def.kind !== 'cell_log' && p.def.kind !== 'cell_agents') throw new Error(`project: only the cell and cell_agents sources take one (${p.name} is the portal's own).`);
   const raw =
     p.def.kind === 'journal'
       ? await readJournal(d, p as never)
       : p.def.kind === 'cell_oom'
       ? await readCellOom(d, p)
+      : p.def.kind === 'cell_log'
+      ? await readCellLog(d, p)
+      : p.def.kind === 'cell_agents'
+      ? await readCellAgents(d, p)
       : p.def.kind === 'cleanup'
         ? readCleanup(d, p)
         : p.def.kind === 'context'

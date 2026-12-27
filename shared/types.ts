@@ -1,6 +1,7 @@
 // The wire contract between the server and the web UI. Both sides import this file; keep it
 // free of runtime code other than constants so the browser bundle and Node's type stripping
 // can both load it.
+import type { HeldNotice } from './heldNotices.ts';
 import type { TurnUsage } from './spend.ts';
 import type { GithubPermissionId } from './githubRequirements.ts';
 import type { SteamClient } from './steam.ts';
@@ -303,6 +304,8 @@ export interface SessionInfo {
   pendingPermissions: PendingPermission[];
   /** Last assistant text of the most recent finished turn, trimmed; for cards and summaries. */
   lastResult?: string;
+  /** Whether that turn ended well; false on an error result (w11685: a refusal by Claude is one, a report quoting it is not). */
+  lastResultOk?: boolean;
   /** When that turn ended (w1504): a person-wait its report names is settled by a note or a merge after it. Absent on sessions older than this field and not backfilled (Store.backfillResultTimes). */
   lastResultAt?: string;
   /**
@@ -337,7 +340,22 @@ export interface SessionInfo {
    */
   displayDigest?: string[];
   /** w11585: words this chat's person wrote in All projects, routed here with the hub's signed proof (Orchestrators.deliverRouted). */
-  routedWords?: { id: string; at: string; userId: string; words: string }[];
+  routedWords?: {
+    id: string;
+    /** When they arrived. */
+    at: string;
+    userId: string;
+    words: string;
+    /** w11674: when the person wrote them, by the hub's signature. */
+    wrote?: string;
+    /** w11674: the hub signed only when they were written, not that it was the turn that routed them: no hold rests on them. */
+    earlier?: boolean;
+  }[];
+  /**
+   * w11698: notices this sleeping worker can do nothing about yet, oldest first (SessionManager.holdNotice). They go above the
+   * next message that wakes it, in one block, and are then cleared. Saved with the session, so a portal restart keeps them.
+   */
+  heldNotices?: HeldNotice[];
   /** w9224: how many older displayDigest lines were dropped after hitting MAX_DISPLAY_DIGEST. */
   displayDigestOmitted?: number;
   /**
@@ -351,6 +369,13 @@ export interface SessionInfo {
    * process dies with the server, so a crash cannot make a mid-turn agent look finished.
    */
   turnOpenSince?: string;
+  /**
+   * w11647: when the turn began (or its last result came, if later) that its computer's link, or a portal restart, cut off. Kept when turnOpenSince goes, so its files
+   * count as in use (server/inUse.ts) until a later turn ends (lastResultAt) or it is stopped on purpose.
+   */
+  cutOffSince?: string;
+  /** w11647: when the last of its requests the ledger has since forgotten had closed (Store.dropWork): it is finished, not unknown. */
+  requestsClosedAt?: string;
   /** Background tasks (a background command, a watcher) still open: they would have re-invoked it; a restart ends them. */
   backgroundTasks?: number;
   /** Its pending wake_me (w475): when it comes due (ISO). Kept in step by the server (Agents.syncWaiting). */
@@ -2464,6 +2489,18 @@ export interface MediaSummary {
   dryRun?: boolean;
 }
 
+/** w11707: what machine/closedTempPack.ts can never archive on one computer, and how full its archive store is. */
+export interface ClosedPacks {
+  /** `bytes` is absent when the store could not be read. */
+  store: { path: string; bytes?: number; limitBytes: number };
+  /** The biggest 50, biggest first. `atLeast`: not all of it was measured. */
+  never: { path: string; bytes: number; entries: number; atLeast?: boolean; why: string }[];
+  neverCount: number;
+  neverBytes: number;
+  /** Closed workers' folders no pass has looked at yet since the daemon started. */
+  unjudged?: number;
+}
+
 export interface CleanupSummary {
   at: string;
   /** hourly: the regular pass; low-space: below the soft threshold; critical: the host guard's critical level; asked: by hand. */
@@ -2496,6 +2533,8 @@ export interface CleanupSummary {
   listed?: { path: string; bytes: number; why: string }[];
   /** Rebuildable caches a low pass saw in a worker's temp folder and kept, with the check that kept them (w1813). */
   held?: { path: string; bytes: number; why: string }[];
+  /** Closed workers' folders that can never be archived, and the archive store (w11707). Absent: an older daemon, or the rule did not run. */
+  packs?: ClosedPacks;
   /** When it could not get above the soft threshold: the biggest remaining consumers. */
   consumers?: { path: string; bytes: number }[];
   /** Unity Libraries of projects not opened for a long time: reported, removed only past a longer age. */
@@ -2589,8 +2628,8 @@ export interface PlanUsage {
   reading?: { kind: 'persisted' | 'stale'; asOf: string; ageMs: number; why: string };
   /**
    * w8924: Claude refused the token itself (an auth or entitlement refusal: organization disabled, subscription revoked, an
-   * invalid or revoked token), as UsageTracker.markRefused recorded it: unusable for every job until a person clears the mark
-   * (clear_token_mark, the Refresh usage button) or the token is rotated. Never stored with the reading; added when read.
+   * invalid or revoked token), as UsageTracker.markRefused recorded it: unusable for every job until a re-check is
+   * served (w11685), a person clears the mark (clear_token_mark, the Refresh usage button) or the token is rotated. Never stored with the reading; added when read.
    */
   refused?: { at: string; why: string };
 }
@@ -2703,6 +2742,8 @@ export interface AppSettings {
    * Auto. Replaces `model` and `geminiModel`, migrated into it once at load (migrateModelSettings) and not read after.
    */
   modelLists?: Record<string, { chat?: ModelTiers; worker?: ModelTiers; small?: ModelTiers }>;
+  /** w11694: the saved sessions' versioned model ids were turned back into aliases (server/workerModel.ts unversionSessions). */
+  sessionModelsUnversioned?: boolean;
   /** w9100: the dispatcher's model list, for the whole portal (owners set it); absent: Auto. */
   dispatcherModels?: ModelTiers;
   /**
@@ -3014,6 +3055,13 @@ export interface WorkItem {
    * dispatcher's destructive tools (DESTRUCTIVE_TOOLS, server/belts.ts) still need their words in a turn of their own.
    */
   askedFromRecord?: boolean;
+  /**
+   * w11674: not humanAsked, but its person's own words from All projects ask for it, by the hub's signature. It opens
+   * add_machine for a computer's settings (Agents.userAskedProblem) and nothing else, for 72 hours from `at`, when they wrote it. The next
+   * note, filing or hand-off, or another owner's note, close or reopen, clears it. `said`: the quoted sentences that are no
+   * question and no "don't"; the computer must be named in them.
+   */
+  portalAsk?: { at: string; words: string; said: string; by: string; userId: string };
   status: WorkStatus;
   createdAt: string;
   updatedAt: string;
@@ -3412,6 +3460,16 @@ export interface WorkItem {
    * such a worker its work here is over (Agents.workOver), so a check-in it set before the move no longer pins its sandbox.
    */
   movedOff?: Record<string, string>;
+  /** w11690: a person asked to start it by name, past its repository's limit on open pull requests (placement.openPrLimit). */
+  openPrPass?: { at: string; by: string };
+  /** w11690: when its first worker started; unlike `links`, a later message to that worker leaves it alone. */
+  firstStartAt?: string;
+  /** w11690: what the open pull request limit took it from, given back at its release: Queued, and the computers it was queued for. */
+  openPrHeld?: { queued?: true; needs?: string[] };
+  /** w11690: its log has its first hold on the limit and first turn; later ones are left out. */
+  openPrTurnLogged?: boolean;
+  /** w11690: one of its turns was passed to auto-dispatch, not held again at once: later ones do not wake the dispatcher for computers all away. */
+  openPrTurnTold?: boolean;
   /**
    * Sessions a message for a worker it had been moved off put on it beside another worker still on it (w8545, w8661:
    * Orchestrators.markRescue, from Agents.startFreshSession or the same session put back), session id to when: a
@@ -3751,10 +3809,10 @@ export interface WorkPr {
  * (the nightly lab.lock), a time, the CI checks of a pull request, (w754) a pull request merging, or (w2459) enough
  * computers signed in to Steam for a pair run that needs it.
  */
-export type WorkBlockerKind = 'request' | 'deploy' | 'machine' | 'usage' | 'lock' | 'time' | 'ci' | 'pr' | 'steam' | 'worker' | 'disk' | 'ffuslot';
-export const WORK_BLOCKER_KINDS: readonly WorkBlockerKind[] = ['request', 'deploy', 'machine', 'usage', 'lock', 'time', 'ci', 'pr', 'steam', 'worker', 'disk', 'ffuslot'];
-/** The kinds decide_work block may set: `steam` (w2459) and `worker` (w2476) only FF Factory sets, `ffuslot` (w10898) only a worker's blocked_on, so it stays out of the dispatcher's always-loaded schema. */
-export const SET_BLOCKER_KINDS: readonly WorkBlockerKind[] = WORK_BLOCKER_KINDS.filter((k) => k !== 'steam' && k !== 'worker' && k !== 'ffuslot');
+export type WorkBlockerKind = 'request' | 'deploy' | 'machine' | 'usage' | 'lock' | 'time' | 'ci' | 'pr' | 'steam' | 'worker' | 'disk' | 'ffuslot' | 'openprs';
+export const WORK_BLOCKER_KINDS: readonly WorkBlockerKind[] = ['request', 'deploy', 'machine', 'usage', 'lock', 'time', 'ci', 'pr', 'steam', 'worker', 'disk', 'ffuslot', 'openprs'];
+/** The kinds decide_work block may set: `steam` (w2459) and `worker` (w2476) only FF Factory sets, `ffuslot` (w10898) only a worker's blocked_on, so it stays out of the dispatcher's always-loaded schema. `openprs` (w11690) only FF Factory sets. */
+export const SET_BLOCKER_KINDS: readonly WorkBlockerKind[] = WORK_BLOCKER_KINDS.filter((k) => k !== 'steam' && k !== 'worker' && k !== 'ffuslot' && k !== 'openprs');
 
 export interface SlotGrant {
   session: string;
@@ -3834,6 +3892,14 @@ export interface WorkBlocker {
    * ffuslot (w11596): until when, by the watch's looks, its slot line was kept and handed out nothing (noNewHeavyWork with an end).
    */
   heldUntil?: string;
+  /**
+   * ci (w11691): its run at `head` is red only on `tests` that are not this pull request's, and the requests `fixes` are open
+   * for them: its worker sleeps, and FF Factory runs it again on today's trunk once each merged a pull request it had not yet
+   * merged (`merged`: those it had) when this was set (`at`). server/redRun.ts.
+   */
+  waitsFix?: { at: string; head: string; tests: string[]; fixes: { id: string; merged: number[] }[] };
+  /** ci (w11691): the tests whose fix this wait has waited for once: one that fails again wakes its worker. */
+  fixWaited?: string[];
   /**
    * ci, the merge-on-green pilot (w2045, docs/orchestrators.md "Merge on green, a pilot"): FF Factory merges the pull request
    * itself when every check passed, at this head (--match-head-commit), and files `report` as the worker's report, with no model
@@ -4023,6 +4089,8 @@ export interface CiQueueEntry {
   retryAt?: string;
   /** w10856: what GitHub said to the last failed try. */
   lastError?: string;
+  /** w11691: since when (ISO) its start waits for its worker's turn to end, or its unpushed commits to be pushed (branchInUse). */
+  inUseSince?: string;
   /** w10856: a failed try asked GitHub for this, so it may have happened although the answer was an error: looked for before any other try. */
   asked?: 'rerun' | 'merged';
   /** w11371: run_attempt of the cancelled run, so a re-run (higher attempt) is told apart from the cancelled attempt tearing down. */
@@ -4822,7 +4890,8 @@ export type ServerEvent =
   | { type: 'state'; state: AppState }
   | { type: 'live'; views: LiveViewInfo[] }
   | { type: 'session'; session: SessionInfo }
-  | { type: 'session_removed'; id: string }
+  /** `wakeAt`: the check-in it still had (w11652). `saidDone`: that of a worker told that its temp folder goes on its DONE (w11686). */
+  | { type: 'session_removed'; id: string; createdAt?: string; wakeAt?: string; saidDone?: SessionInfo['saidDone'] }
   | { type: 'report'; report: ReportSummary }
   | { type: 'standing'; agent: StandingAgent }
   | { type: 'standing_removed'; id: string }

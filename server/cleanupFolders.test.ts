@@ -30,7 +30,7 @@ function world(t: { after: (fn: () => void) => void }, over: Partial<CleanupFact
     fs.writeFileSync(path.join(root, rel, 'player.bin'), 'x'.repeat(100));
     return path.join(root, rel);
   };
-  for (const sid of ['a735f37c', 'b0b0b0b0', 'c1c1c1c1', 'd2d2d2d2']) mk(`tmp/ffa-${sid}/builds`);
+  for (const sid of ['a735f37c', 'b0b0b0b0', 'c1c1c1c1', 'd2d2d2d2']) mk(`tmp/ffa-${sid}/builds/node_modules`); // a file nobody can rebuild keeps a closed worker's folder (w11687)
   mk('scratch/w1332-clips');
   mk('scratch/w900-old');
   mk('scratch/w77-gone');
@@ -525,9 +525,10 @@ test('w1387: a folder the ledger frees stays KEEP while a git repo in it holds w
   fs.writeFileSync(path.join(ff, 'notes', 'brief.md'), 'job brief');
   assert.equal(await foldersMain('check', [path.join(ff, 'notes')], env, Date.now(), say), 1);
   assert.match(out.join(''), /KEEP .*notes\n\s+holds a git repo .*\(around it\)/);
-  // An ignored folder inside the clone (its Builds/) takes nothing git holds: the ledger's verdict stands.
+  // An ignored folder inside a closed worker's clone (its Builds/) is in no push: the daemon's own pass keeps it (w11687).
   fs.mkdirSync(path.join(ff, 'Builds', 'x'), { recursive: true });
-  assert.equal(await foldersMain('check', [path.join(ff, 'Builds')], env, Date.now(), say), 0);
+  assert.equal(await foldersMain('check', [path.join(ff, 'Builds')], env, Date.now(), say), 1, out.join(''));
+  assert.match(out.join(''), /KEEP .*Builds\n.*ignored files, which are not pushed \(Builds\/\)/);
 });
 
 test("w1387: a sandbox's ignored build output stays deletable though the sandbox's own worktree has work", async (t) => {
@@ -836,8 +837,12 @@ test('w3707, w11545: ff-leftovers check keeps a closed worker folder whose .git 
   assert.match(out.join(''), /^KEEP .*ffa-b0b0b0b0/m);
   assert.equal((await planFolders(facts, { now: Date.now() + 1000 })).find((r) => norm(r.path) === norm(closed))!.verdict, 'keep');
   fs.rmSync(path.join(closed, 'build-player-restore-1', '.git'), { recursive: true });
-  const row = (await planFolders(facts, { now: Date.now() + 1000 })).find((r) => norm(r.path) === norm(closed))!;
-  assert.equal(row.verdict, 'delete', 'the listing agrees');
+  const listed = async () => (await planFolders(facts, { now: Date.now() + 1000 })).find((r) => norm(r.path) === norm(closed))!;
+  // What is left is a file in no repository, which the daemon's own pass keeps too (w11687).
+  assert.match((await listed()).why, /files in no git repository \(.*Player\.log\)/);
+  assert.equal((await listed()).verdict, 'keep');
+  fs.rmSync(path.join(closed, 'build-player-restore-1', 'Player.log'));
+  assert.equal((await listed()).verdict, 'delete', 'the listing agrees');
 
   // A clone with a commit on no remote in the same folder still keeps it, in check and in the listing.
   const remotes = path.join(root, 'remotes');
@@ -890,8 +895,8 @@ test('w4394: remove refuses a KEEP folder: a stopped worker on an open request, 
   assert.equal(await remove(stalled, live), 1);
   assert.match(out.join(''), /KEEP .*ffa-a735f37c\n\s+not removed: .*w1332 \(stalled\)/);
   assert.match(out.join(''), /KEEP .*ffa-d2d2d2d2\n\s+not removed:/);
-  assert.ok(fs.existsSync(path.join(stalled, 'builds', 'player.bin')));
-  assert.ok(fs.existsSync(path.join(live, 'builds', 'player.bin')));
+  assert.ok(fs.existsSync(path.join(stalled, 'builds', 'node_modules', 'player.bin')));
+  assert.ok(fs.existsSync(path.join(live, 'builds', 'node_modules', 'player.bin')));
   assert.equal(fs.existsSync(log), false, 'nothing removed, nothing logged');
 });
 
@@ -926,7 +931,7 @@ test('w4394: remove refuses a link and a path through a link that escapes, and a
   fs.mkdirSync(path.join(outside, 'inner'));
   fs.writeFileSync(path.join(outside, 'inner', 'precious.txt'), 'x');
   const orphan = path.join(tempRoot, 'ffa-c1c1c1c1');
-  const link = path.join(orphan, 'escape');
+  const link = path.join(orphan, 'builds', 'node_modules', 'escape');
   fs.symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
   assert.equal(await remove(link, path.join(link, 'inner')), 1);
   assert.match(out.join(''), /KEEP .*escape\n\s+not removed: a symbolic link or junction/);

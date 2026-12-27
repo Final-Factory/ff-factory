@@ -46,8 +46,34 @@ export interface RouteBody {
   personWords?: string;
   /** w10807: harness-signed proof that `personWords` came verbatim from a human turn at the hub. */
   personWordsProof?: PersonWordsProof;
+  /** w11674: harness-signed proof of when the person wrote `personWords`, in this or an earlier message of theirs at the hub. */
+  personWordsWrote?: WroteProof;
   /** w10807: for /internal/route-reply follow-up polling, return the next completed turn referencing `id` after this seq. */
   afterSeq?: number;
+}
+
+/**
+ * w11674: the hub's signed word that `person` wrote `personWords`, as one verbatim quote, in a message of their own in All
+ * projects at `wrote` (epoch ms). Not PersonWordsProof, which says it was in the turn they wrote them: a project takes this
+ * one for a computer's settings alone (Orchestrators.portalAskOf).
+ */
+export interface WroteProof {
+  v: 1;
+  wrote: number;
+  /** Hex HMAC-SHA256 over `wroteSignedString(...)`. */
+  sig: string;
+}
+
+export function checkWroteProof(v: unknown): WroteProof | undefined {
+  const o = v as Record<string, unknown> | null;
+  if (!o || typeof o !== 'object' || o.v !== 1) return undefined;
+  if (!Number.isSafeInteger(o.wrote) || (o.wrote as number) <= 0) return undefined;
+  if (typeof o.sig !== 'string' || !/^[0-9a-f]{64}$/.test(o.sig)) return undefined;
+  return { v: 1, wrote: o.wrote as number, sig: o.sig };
+}
+
+export function wroteSignedString(a: { project: string; id: string; person: string; wrote: number; personWords: string }): string {
+  return ['pw-wrote-v1', a.project.toLowerCase(), a.id, a.person.toLowerCase(), String(a.wrote), a.personWords].join('\n');
 }
 
 /** The body of POST /internal/route (or /internal/route-reply with needMessage=false), checked; a string is why it is refused. */
@@ -64,12 +90,14 @@ export function checkRouteBody(body: unknown, needMessage = true): RouteBody | s
   if (o.message.length > ROUTE_MSG_MAX) return `message: at most ${ROUTE_MSG_MAX} characters`;
   const personWords = typeof o.personWords === 'string' && o.personWords.trim() ? o.personWords.slice(0, ROUTE_WORDS_MAX) : undefined;
   const personWordsProof = personWords ? checkPersonWordsProof(o.personWordsProof) : undefined;
+  const personWordsWrote = personWords ? checkWroteProof(o.personWordsWrote) : undefined;
   return {
     id: o.id,
     person: o.person,
     message: o.message,
     ...(personWords ? { personWords } : {}),
     ...(personWordsProof ? { personWordsProof } : {}),
+    ...(personWordsWrote ? { personWordsWrote } : {}),
   };
 }
 
@@ -80,7 +108,7 @@ const fence = (s: string) => s.replace(/\r\n?/g, '\n').replace(/[`~]{3,}/g, (m) 
  * their master ("All projects") orchestrator so the target project's orchestrator can act on it (file work, update
  * requests, answer) and report back.
  */
-export function routeLine(a: { id: string; displayName: string; message: string; personWords?: string; personWordsVerified?: boolean }): string {
+export function routeLine(a: { id: string; displayName: string; message: string; personWords?: string; personWordsVerified?: boolean; wroteAt?: string }): string {
   const lines = [
     `${ROUTED_TAG}${a.id}] ${a.displayName} sent a message in their All projects (master) chat, and their master orchestrator routed this part to you to act on for ${a.displayName}.`,
     `Handle it in this project as requested (file work, check status, update requests, or answer), and reply clearly in this turn so your summary goes back to the All projects chat. ` +
@@ -93,12 +121,15 @@ export function routeLine(a: { id: string; displayName: string; message: string;
     lines.push(
       a.personWordsVerified
         ? `${a.displayName}'s verified verbatim words in All projects (harness-signed human-turn proof):`
-        : `${a.displayName}'s exact words in All projects:`,
+        : a.wroteAt
+          ? `${a.displayName}'s verbatim words in All projects, from their own message of ${a.wroteAt.slice(0, 16).replace('T', ' ')} UTC (checked and signed by the main portal):`
+          : `What the All projects orchestrator says are ${a.displayName}'s words (NOT verified: they open nothing):`,
       '~~~text',
       fence(a.personWords).slice(0, ROUTE_WORDS_MAX),
       '~~~',
     );
-    if (a.personWordsVerified) lines.push("If they decide a machine hold or its lift, quote them verbatim in update_work's `words` with `hold`: it is set at once.");
+    if (a.personWordsVerified) lines.push("If they decide a machine hold or its lift, or account/model settings (set_pool, set_default_model, set_heartbeat), quote them verbatim in `words`: it applies at once.");
+    if (a.wroteAt) lines.push("If they decide a computer's settings (add_machine), quote them verbatim in request_work's or update_work's `words`: the dispatcher may then make that change for the request (w11674).");
   }
   return lines.join('\n');
 }

@@ -118,6 +118,8 @@ interface Rec {
   unmade?: boolean;
   /** w11600: a delete that began: what it was before, and `cleared` once every check passed, so that one cut short goes on without them. */
   removal?: { from: SandboxStatus; cleared?: boolean };
+  /** w11567: whose list it is in ('hub' or the project), written at every save: a list handed on is its new daemon's (machine/scopeLabel.ts). */
+  scope?: string;
 }
 
 /** The editor side of one sandbox: its MacUnity and hang/crash watch (a fake in tests). */
@@ -159,6 +161,8 @@ export interface PoolDeps {
 export interface PoolOptions {
   repoPath: string;
   stateFile: string;
+  /** w11567: whose sandboxes these are ('hub' or the project). */
+  scope?: string;
   settings?: SandboxPoolSettings | null;
   /**
    * w3518: `settings` are daemon.json's, which can be stale (disk_warn_gb 50 or 80 where the portal's pool says 15): the disk
@@ -771,6 +775,7 @@ export class SandboxPool {
     if (this.yielded !== undefined || this.unread !== undefined) return;
     try {
       fs.mkdirSync(path.dirname(this.o.stateFile), { recursive: true });
+      if (this.o.scope) for (const r of this.recs.values()) r.scope = this.o.scope;
       // Fsynced, with the last good versions kept beside it (server/durable.ts). In place (w5957): workers' fences give
       // sandboxes.json back (server/daemonReads.ts FENCE_FILE_WRITERS), and a rename would make a file they cannot read.
       writeJsonDurable(this.o.stateFile, [...this.recs.values()], { indent: 2, inPlace: true });
@@ -963,6 +968,17 @@ export class SandboxPool {
   /** The path of a sandbox (the daemon's guard and image roots). */
   pathOf(id: string): string | undefined {
     return this.recs.get(id)?.path;
+  }
+
+  /** w11567: whose sandbox `id` is, by its label. */
+  scopeOf(id: string): string | undefined {
+    return this.recs.get(id)?.scope;
+  }
+
+  /** The same for the sandbox a path lies in. */
+  scopeAt(file: string): string | undefined {
+    const at = path.resolve(file);
+    return [...this.recs.values()].find((r) => !path.relative(r.path, at).startsWith('..') && !path.isAbsolute(path.relative(r.path, at)))?.scope;
   }
 
   paths(): string[] {

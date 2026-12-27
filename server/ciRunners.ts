@@ -172,7 +172,7 @@ export function ciRunnersText(id: string, report: CiRunnersReport | undefined, e
     const seen = gh.readAt();
     lines.push(`  runners (daemon ${report.at.slice(0, 19).replace('T', ' ')}Z${report.planAt ? `, plan from ${report.planAt.slice(0, 16).replace('T', ' ')}Z` : ', no plan yet: its code defaults hold'}; GitHub ${seen === undefined ? 'not read yet' : `read ${Math.round((now - seen) / 1000)} s ago`}):`);
     if (!report.runners.length) lines.push('    none installed');
-    for (const r of report.runners) lines.push(`    ${ciRunnerStateText(r, gh.get(r.name), hold?.stops?.slice(0, 120))}`);
+    for (const r of report.runners) lines.push(`    ${ciRunnerStateText(r, gh.get(r.name), hold?.stops?.slice(0, 120), seen === undefined ? undefined : `read ${Math.max(0, Math.round((now - seen) / 1000))} s ago`)}`);
   }
   return lines.join('\n');
 }

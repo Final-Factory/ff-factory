@@ -1,3 +1,5 @@
+import type { WebSocket } from 'ws';
+import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -6,7 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from './store.ts';
 import { promptText, reportClip, SessionManager, setQueryForTesting, type SessionHandle } from './sessions.ts';
-import { LONG_RUN_FRESH_MS, MachineManager, STANDING_CAP_NO_POOL, agentCap, type RemoteSession } from './machines.ts';
+import { NIGHT_MAX_MS } from '../machine/switchHolds.ts';
+import { LONG_RUN_FRESH_MS, MachineManager, STANDING_CAP_NO_POOL, UNSURE_ACCOUNT_MS, agentCap, type RemoteSession } from './machines.ts';
 import { Agents } from './agents.ts';
 import { SpendStore } from './spend.ts';
 import { Identity } from './identity.ts';
@@ -1802,6 +1805,20 @@ test('w1166: a worker whose process outlived a daemon update restarts on the new
   assert.match(move({ ranOn: undefined }) ?? '', /started on FF Factory from before w1166/, 'a process from before ranOn was recorded counts as other code');
   hello.daemon = undefined;
   assert.equal(move({}), undefined, 'the machine did not say what it runs: nothing to compare');
+
+  // w11665: a worker's guard keeps the guardErrors its process started with, so a change restarts it too.
+  const { cfg } = sessions as unknown as { cfg: { guardErrors?: 'warn' | 'on' } };
+  cfg.guardErrors = 'warn';
+  assert.match(move({}) ?? '', /an owner set guardErrors to "warn"/);
+  assert.equal(move({ backgroundTasks: 1 }), undefined, 'a background task runs');
+  w.info.backgroundTasks = 1;
+  w.send('A note while it works.', 'system');
+  await until('the note ran', () => w.info.status === 'idle' && store.readTranscript(id).some((e) => e.kind === 'user' && (e as { text: string }).text.includes('A note while it works.')));
+  assert.ok(w.live, 'the note went to the running process');
+  assert.match(move({ backgroundTasks: 0 }) ?? '', /an owner set guardErrors to "warn"/, 'a message to the running process does not count as its restart');
+  w.info.backgroundTasks = undefined;
+  cfg.guardErrors = 'on';
+  assert.equal(move({}), undefined, 'unset and "on" are the same mode');
 });
 
 test('w8417: a worker a night runs under is not restarted onto new code (w1166) while the night runs; its message goes to the process it has, and the move comes once the night is over', async (t) => {
@@ -1833,6 +1850,8 @@ test('w8417: a worker a night runs under is not restarted onto new code (w1166) 
   assert.equal(w.info.ranOn, OLD, 'the turn ran in the process it had, on the code it started on');
   assert.doesNotMatch(user('Check the night.')!.text, /\[updated\]/);
   const move = (i: Partial<SessionInfo> = {}) => (sessions as unknown as { codeMove(s: SessionHandle): string | undefined }).codeMove({ info: { ...w.info, ...i }, live: true } as unknown as SessionHandle);
+  // Its real daemon reported at that turn's end (w11689) and knows of no night: this test's stands in again.
+  machines.noteLongRuns('pc', [{ session: id, what: night }]);
   assert.equal(move(), undefined, 'held');
   // Nor is it moved onto another person's account (w1076) while the night runs.
   const acct = () => (sessions as unknown as { accountMove(s: SessionHandle): string | undefined }).accountMove({ info: { ...w.info, ranFor: 'lothsahn' }, live: true } as unknown as SessionHandle);
@@ -1842,9 +1861,34 @@ test('w8417: a worker a night runs under is not restarted onto new code (w1166) 
   machines.noteLongRuns('pc', []);
   assert.match(move() ?? '', /restarts on the new code/, 'the night over: it moves');
   assert.match(acct() ?? '', /\(w1076\)/, 'and the account move comes too');
-  // A report older than LONG_RUN_FRESH_MS (the link down) holds nothing either.
+  // w11689: a report older than LONG_RUN_FRESH_MS still holds the night it names, and with none named it is unsure: held too.
   machines.noteLongRuns('pc', [{ session: id, what: night }], Date.now() - LONG_RUN_FRESH_MS - 1000);
-  assert.match(move() ?? '', /restarts on the new code/, 'a stale report holds nothing');
+  assert.equal(move(), undefined, 'a stale report that names the night holds it');
+  machines.noteLongRuns('pc', [], Date.now() - LONG_RUN_FRESH_MS - 1000);
+  assert.equal(move(), undefined, 'a stale report that names none is unsure: held');
+  assert.equal(acct(), undefined, 'the account move as well');
+  assert.match(machines.nightOrUnsure('pc', id) ?? '', /^perhaps a night \(pc last reported its running nights over 5 min ago\)$/);
+  assert.match((sessions as unknown as { keepIdle(s: SessionHandle): string | undefined }).keepIdle({ info: { ...w.info }, live: true } as unknown as SessionHandle) ?? '', /perhaps a night/, 'nor is it reaped as idle');
+  // An account move waits UNSURE_ACCOUNT_MS at most: a refused token cannot work. New code waits on.
+  const from = (machines as unknown as { unsureFrom: Map<string, number> }).unsureFrom;
+  from.set('pc', Date.now() - UNSURE_ACCOUNT_MS - 1000);
+  assert.match(acct() ?? '', /\(w1076\)/, 'the account move comes after 10 min');
+  assert.equal(move(), undefined);
+  // No doubt outlasts a night: a state folder that never reads does not hold the machine for good.
+  from.set('pc', Date.now() - NIGHT_MAX_MS - 1000);
+  assert.match(move() ?? '', /restarts on the new code/, 'the new code comes after 36 h unsure');
+  assert.equal(machines.nightOrUnsure('pc', id), undefined, 'and it may be stopped as idle');
+  // A report that knows ends the doubt: the next one counts from its own start.
+  machines.noteLongRuns('pc', [{ session: id, what: night }]);
+  machines.noteLongRuns('pc', [], Date.now(), 'unreadable');
+  assert.equal(acct(), undefined, 'a new doubt: the account move waits again');
+  // Its daemon answers, but could not read a night's state.
+  machines.noteLongRuns('pc', [], Date.now(), "a night's state could not be read");
+  assert.equal(move(), undefined, 'the daemon is unsure: held');
+  (machines as unknown as { longRuns: Map<string, unknown> }).longRuns.delete('pc');
+  assert.equal(move(), undefined, 'no report yet (the portal just started): held');
+  machines.noteLongRuns('pc', []);
+  assert.match(move() ?? '', /restarts on the new code/, 'a fresh report of no night: it moves');
 
   // The night ended (its daemon's next stats name none): the next message restarts it on the new code first, as w1166.
   machines.noteLongRuns('pc', []);
@@ -1852,6 +1896,20 @@ test('w8417: a worker a night runs under is not restarted onto new code (w1166) 
   await until('the turn ran on a new process', () => w.info.ranOn === NEW && w.info.status === 'idle' && !!user('The night is done.'));
   assert.equal(restarts(), 1, 'one restart, after the night');
   assert.match(user('The night is done.')!.text, /^\[updated\]/);
+});
+
+test('w11689: a daemon that redials before its old link is seen dead: its last report counts as unknown until the next one', async (t) => {
+  const { store, machines } = await setupOnMachine(t);
+  store.putMachine({ ...store.machines.get('pc')!, id: 'pc2', sessionIds: [] });
+  const link = () => Object.assign(new EventEmitter(), { send() {}, ping() {}, close() {}, terminate() {}, readyState: 1 }) as unknown as WebSocket;
+  machines.attach('pc2', link());
+  machines.noteLongRuns('pc2', [{ session: 'named', what: 'night 2026-12-27' }]);
+  assert.equal(machines.longRunUnsure('pc2'), undefined);
+  machines.attach('pc2', link());
+  assert.match(machines.longRunUnsure('pc2') ?? '', /since it reconnected/);
+  assert.equal(machines.longRunOf('pc2', 'named'), 'night 2026-12-27', 'the night it named still holds');
+  machines.noteLongRuns('pc2', []);
+  assert.equal(machines.longRunUnsure('pc2'), undefined);
 });
 
 test('w1076: sessionPerson: the person of the requests in hand, never the session\'s starter; a mixed session keeps the person it ran for', () => {

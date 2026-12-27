@@ -391,10 +391,10 @@ export class AutoDispatchTracker {
     }
   }
 
-  recordLiveOutcome(workId: string, outcome: 'started' | 'queued' | 'fallback', detail: string) {
+  recordLiveOutcome(workId: string, outcome: 'started' | 'queued' | 'held' | 'fallback', detail: string) {
     if (outcome === 'started') this.counters.liveStarted++;
     else if (outcome === 'queued') this.counters.liveQueued++;
-    else this.counters.liveFallbacks++;
+    else if (outcome === 'fallback') this.counters.liveFallbacks++;
     this.log(`[auto-dispatch] live ${outcome} work=${workId} detail=${clip(detail, 240)}`);
   }
 

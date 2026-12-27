@@ -376,8 +376,12 @@ export interface CellInternalDeps {
   ledger?: (body: unknown) => { status: number; body: unknown };
   /** w11630 (server/testHistoryCell.ts): POST /internal/test-history, a test_history query of the hub's, answered from this cell's history. */
   testHistory?: (body: unknown) => Promise<{ status: number; body: unknown }>;
+  /** w11695 (server/cellAgents.ts): POST /internal/agent-accounts, this cell's live agents and the account each runs on, for portal_logs at the hub. */
+  agentAccounts?: () => { status: number; body: unknown };
   /** w11632 (server/testHistoryLocal.ts): POST /internal/test-history-run, a worker's local test run that reached the hub, recorded here. */
   testHistoryRun?: { maxBytes: number; answer: (body: unknown) => Promise<{ status: number; body: unknown }> };
+  /** w11647 (server/largeFiles.ts): POST /internal/large-files, the large files each half of a split portal uses. */
+  largeFiles?: { maxBytes: number; answer: (body: unknown) => Promise<{ status: number; body: unknown }> };
 }
 
 /** The answer to an /internal call this cell's code does not have; the hub tells an older cell by it (CellProxy.triggerCellUpdate, w10938). */
@@ -483,8 +487,17 @@ export async function cellInternal(d: CellInternalDeps, req: http.IncomingMessag
     const r = await d.testHistory(await d.readJson(req));
     return d.send(res, r.status, r.body);
   }
+  if (pathname === '/internal/agent-accounts' && req.method === 'POST' && d.agentAccounts) {
+    await d.readJson(req);
+    const r = d.agentAccounts();
+    return d.send(res, r.status, r.body);
+  }
   if (pathname === '/internal/test-history-run' && req.method === 'POST' && d.testHistoryRun) {
     const r = await d.testHistoryRun.answer(await d.readJson(req, d.testHistoryRun.maxBytes));
+    return d.send(res, r.status, r.body);
+  }
+  if (pathname === '/internal/large-files' && req.method === 'POST' && d.largeFiles) {
+    const r = await d.largeFiles.answer(await d.readJson(req, d.largeFiles.maxBytes));
     return d.send(res, r.status, r.body);
   }
   if (pathname === '/internal/badge' && req.method === 'POST' && d.badge) {

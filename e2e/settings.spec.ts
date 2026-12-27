@@ -266,6 +266,8 @@ test("settings: the Account pool row (w1717, w10804) defaults to the portal pool
   await mine.selectOption('own-first');
   await expect.poll(async () => (await appState(page.request)).settings.pool?.tester).toBe('own-first');
   await expect(mine).toHaveValue('own-first');
+  // w11696: the rule is on the page, not only in a tooltip
+  await expect(pools.getByTestId('pool-rule')).toContainText('every account of yours is used until none has room');
   // the server refuses what the menu never offers
   const bad = await page.request.post('/api/settings', { data: { pool: 'nobody' } });
   expect(bad.status()).toBe(400);
@@ -323,7 +325,7 @@ test('settings: model lists (w9100) start on Auto, are the operator\'s own, reor
   const worker = lists.getByTestId('model-list-worker');
   await worker.getByTestId('model-add-worker-primary').selectOption('sonnet');
   await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker?.primary).toEqual(['gemini-4-neon', 'opus', 'sonnet']);
-  await worker.getByRole('button', { name: 'Move Sonnet 5.5 up' }).click();
+  await worker.getByRole('button', { name: 'Move Sonnet up' }).click();
   await expect.poll(async () => (await appState(page.request)).settings.modelLists?.tester?.worker?.primary).toEqual(['gemini-4-neon', 'sonnet', 'opus']);
   await expect(worker.getByTestId('model-list-worker-auto')).toBeHidden();
   const models = await (await page.request.get('/api/models')).json();

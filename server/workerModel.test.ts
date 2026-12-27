@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MODEL_REASON_HELP, MODEL_REASON_MAX, agentsOnLine, modelAllowed, modelChoices, modelFamily, sameModel, startedAsked, startedOnDefault, workerModelChoice, workerModelWant } from './workerModel.ts';
+import { MODEL_REASON_HELP, MODEL_REASON_MAX, agentsOnLine, keptModel, modelAllowed, modelChoices, modelFamily, sameModel, startedAsked, startedOnDefault, unversioned, unversionSessions, workerModelChoice, workerModelWant } from './workerModel.ts';
 import { DEFAULT_CONFIG_MODELS, DEFAULT_WORKER_EFFORT, DEFAULT_WORKER_MODEL } from './config.ts';
 
 const cfg = { models: ['opus', 'sonnet', 'haiku'], defaultModel: 'opus' };
@@ -143,4 +143,40 @@ test("w8742: on Auto, an orchestrator naming a model as the person's default sta
   assert.equal(workerModelChoice(fable, { model: 'fable', model_reason: 'asked: "Fable, my default model"' }, 'orchestrator').model, 'fable', 'asked: kept');
   assert.equal(workerModelChoice(fable, { model: 'sonnet', model_reason: 'small: one doc file' }, 'orchestrator').model, 'sonnet');
   assert.equal(workerModelChoice(fable, { model: 'fable', model_reason: "lothsahn's default model" }, 'orchestrator', 'fable').model, undefined, 'a forced default: started on it, as before');
+});
+
+test('w11694: a session keeps the name it was asked for, not the version its process reports', () => {
+  assert.equal(keptModel('opus', 'claude-opus-5-5'), 'opus');
+  assert.equal(keptModel('opus[1m]', 'claude-opus-5-5[1m]'), 'opus[1m]');
+  assert.equal(keptModel('claude-opus-5-5', 'claude-opus-5-5'), 'claude-opus-5-5', 'an id someone named');
+  assert.equal(keptModel('fable', 'claude-opus-5-5'), 'opus', 'a process on another model: that model, by its alias');
+  assert.equal(keptModel(undefined, 'claude-sonnet-5-6'), 'sonnet');
+  assert.equal(keptModel('gemini-4-neon', 'gemini-4-neon'), 'gemini-4-neon');
+  assert.equal(keptModel('opus', undefined), 'opus');
+  assert.equal(unversioned('claude-haiku-4-5-20251001'), 'haiku');
+  assert.equal(unversioned('opus'), 'opus');
+});
+
+test('w11694: the ids saved before go back to aliases once, except the ones someone named', () => {
+  const s = [
+    { id: 'plain', model: 'claude-opus-5-5', modelAuto: 'claude-opus-5-5' },
+    { id: 'long', model: 'claude-opus-5-5[1m]' },
+    { id: 'askedAlias', model: 'claude-fable-5-2', modelPinned: 'asked' as const },
+    { id: 'askedId', model: 'claude-opus-5-5', modelPinned: 'asked' as const },
+    { id: 'noLine', model: 'claude-opus-5-5', modelPinned: 'asked' as const },
+    { id: 'standing', model: 'claude-sonnet-5-5' },
+    { id: 'gemini', model: 'gemini-4-neon' },
+    { id: 'alias', model: 'opus' },
+  ];
+  const logs = [
+    ['10:00 started worker plain in pc/alpha'],
+    ['10:00 started worker long in pc/alpha on claude-opus-5-5 (asked: "that one")'],
+    ['10:00 started worker askedAlias in pc/alpha on fable (asked: "use fable")', '10:01 started worker askedId in pc/beta on claude-opus-5-5 (asked: "5.5")'],
+    undefined,
+  ];
+  const { moved, kept } = unversionSessions(s, logs, (id) => (id === 'standing' ? 'claude-sonnet-5-5' : undefined));
+  assert.deepEqual(s.map((x) => x.model), ['opus', 'opus[1m]', 'fable', 'claude-opus-5-5', 'claude-opus-5-5', 'claude-sonnet-5-5', 'gemini-4-neon', 'opus']);
+  assert.equal(s[0].modelAuto, 'opus');
+  assert.deepEqual(moved.map((m) => m.split(' ')[0]), ['plain', 'long', 'askedAlias']);
+  assert.deepEqual(kept.map((m) => m.split(' ')[0]), ['askedId', 'noLine', 'standing']);
 });

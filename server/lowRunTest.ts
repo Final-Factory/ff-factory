@@ -86,10 +86,10 @@ export function testsAsDaemon(dir: string, files: string[], flags: string[] = []
  * Runs cmd.exe lines with a worker's token (LOWRUN), its scripts and output in `dir`. `status` is cmd's exit code; `launch`
  * says the launcher itself failed (a refused write must not be read off a launcher that never started cmd).
  */
-export function lowRunner(dir: string): (line: string) => { status: number | null; out: string; launch?: string } {
+export function lowRunner(dir: string, script = LOWRUN): (line: string) => { status: number | null; out: string; launch?: string } {
   fs.mkdirSync(dir, { recursive: true });
   const launcher = path.join(dir, 'lowrun.ps1');
-  fs.writeFileSync(launcher, LOWRUN);
+  fs.writeFileSync(launcher, script);
   const cmdExe = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe');
   let n = 0;
   return (line) => {

@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import type { LaunchSpec } from '../server/launch.ts';
+import { inProject, projectEnv } from '../server/projectRun.ts';
 import { gitExecFile, gitSpawnSync, setOwnGitEnv, setGitLauncher } from '../server/safeGit.ts';
 import type { SessionHandle } from '../server/sessions.ts';
 import type { FromDaemon, ToDaemon } from '../server/machineProtocol.ts';
@@ -473,8 +474,11 @@ test('a real light child ends an agent host with no mark of the fence that speak
 });
 
 test('each rule only warns until this computer turns it on, for a light child, a full one and no parent', () => {
-  for (const v of [undefined, 'warn', 'off', 'yes', true, 1, null]) assert.equal(childRuleMode(v), 'warn', String(v));
+  for (const v of [undefined, 'warn', 'yes', true, 1, null]) assert.equal(childRuleMode(v), 'warn', String(v));
   for (const v of ['on', ' ON ']) assert.equal(childRuleMode(v), 'on');
+  for (const v of ['off', ' OFF ']) assert.equal(childRuleMode(v), 'off');
+  assert.deepEqual([fencesAll({ parentAdmission: 'x', childFenceMode: 'off' } as never), lendsNoLogin({ parentAdmission: 'x', childGithubMode: 'off' } as never)], [false, false]);
+  assert.match(String(childRulesLine({ parentAdmission: 'x', childFenceMode: 'off', childGithubMode: 'on' } as never)), /fenced: off;.*lent: on/);
   const light = { project: 'demo', parentAdmission: 'c.json' };
   const on = { childFenceMode: 'on', childGithubMode: 'on' };
   const is = (cfg: object) => [fencesAll(cfg as never), lendsNoLogin(cfg as never)];
@@ -487,7 +491,7 @@ test('each rule only warns until this computer turns it on, for a light child, a
   assert.match(String(childRulesLine({ ...light, ...on } as never)), /fenced: on;.*lent: on/);
   assert.match(String(childRulesLine({ ...light, ...on, sharedRoot: true } as never)), /not for a full-profile project/);
   assert.equal(childRulesLine(on as never), undefined);
-  assert.match(String(childRulesLine({ ...light, childFenceMode: 'enforce' } as never)), /fenced: warn \(daemon\.json says "enforce", which is not "on" or "warn"\)/);
+  assert.match(String(childRulesLine({ ...light, childFenceMode: 'enforce' } as never)), /fenced: warn \(daemon\.json says "enforce", which is not "on", "warn" or "off"\)/);
 });
 
 test("the two rules come from the computer's own file, for both kinds of child on each OS", () => {
@@ -576,6 +580,18 @@ test('a real light child with neither rule turned on: every run as before, and t
   assert.ok(!said.some((l) => /s-out: childGithubMode|SECRET-VALUE/.test(l)), 'a project with its own token is not named, and no value is logged');
 });
 
+test('w11556: a rule in off changes nothing for a run and logs nothing, while the other still warns', (t) => {
+  const lines: string[] = [];
+  t.mock.method(console, 'log', (...a: unknown[]) => void lines.push(a.join(' ')));
+  const c = childDaemon(t, { childFenceMode: 'off', childGithubMode: 'warn', workerFence: undefined, writeLock: false, workerIntegrity: undefined });
+  const x = c.x as unknown as { childSpec(s: LaunchSpec, id: string): LaunchSpec };
+  const sent = specOf({ cwd: path.dirname(c.root), env: { LANG: 'C' } });
+  assert.equal(x.childSpec(sent, 's-off'), sent);
+  const said = lines.filter((l) => l.includes('(warn only, w11548)'));
+  assert.ok(said.some((l) => /s-off: childGithubMode "on" would leave it/.test(l)), said.join('\n'));
+  assert.ok(!said.some((l) => /childFenceMode/.test(l)), said.join('\n'));
+});
+
 test("a real child's own git keeps the project's token when another run is sent without one", (t) => {
   const c = childDaemon(t, {});
   const x = c.x as unknown as { ownGitEnv: boolean; childSpec(s: LaunchSpec, id: string): LaunchSpec };
@@ -583,9 +599,12 @@ test("a real child's own git keeps the project's token when another run is sent 
   t.after(() => void (was === undefined ? delete process.env.GH_TOKEN : (process.env.GH_TOKEN = was)));
   process.env.GH_TOKEN = NO_GITHUB_TOKEN;
   x.ownGitEnv = true;
-  x.childSpec(specOf({}), 's-1');
-  assert.equal(process.env.GH_TOKEN, NO_GITHUB_TOKEN);
-  x.childSpec(specOf({ env: { GH_TOKEN: 'the-projects' } }), 's-2');
-  x.childSpec(specOf({}), 's-3');
-  assert.equal(process.env.GH_TOKEN, 'the-projects');
+  inProject({}, () => {
+    x.childSpec(specOf({}), 's-1');
+    assert.equal(projectEnv().GH_TOKEN, NO_GITHUB_TOKEN);
+    x.childSpec(specOf({ env: { GH_TOKEN: 'the-projects' } }), 's-2');
+    x.childSpec(specOf({}), 's-3');
+    assert.equal(projectEnv().GH_TOKEN, 'the-projects');
+    assert.equal(process.env.GH_TOKEN, NO_GITHUB_TOKEN, 'the environment every project shares holds no login (w11567)');
+  });
 });
