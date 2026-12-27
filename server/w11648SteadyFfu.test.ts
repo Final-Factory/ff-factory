@@ -99,6 +99,63 @@ const waits: SlotWait[] = [{ session: 'bbbb', machine: 'm3', since: iso(2), rank
 const turn = (r: FfuSlotsReport, freeGB: number, steady: boolean) =>
   slotTurn({ machine: 'm3', session: 'bbbb', waits, report: r, freeBytes: freeGB * GB, warnGB: 10, ...(steady ? { floorGB: steadyFloorGB(10, r) } : {}), rankOf: () => priorityRank('normal') }).ready;
 
+// ---- the slot line: a sleeper its portal does not resume
+
+/** Slot1 is held until minute `freed`; bbbb2222 was refused it at minute 1 and sleeps in line since minute 2. */
+function slotLine(t: TestContext, steady: boolean, freed = 5) {
+  const { root, remote } = world(t);
+  const as = (session: string, min: number, over: Partial<Owners[string]> = {}): FfuSlotDeps & { said: string[] } => {
+    const asleep = min >= 2 ? { bbbb2222: { ...own('blocked'), slotWait: iso(2), ...over } } : { bbbb2222: own('active') };
+    const d = at(root, session, NOW + min * MIN, { live, max: 1, owners: { aaaa1111: own('active'), cccc3333: own('active'), ...asleep } });
+    Object.assign(d.facts!, { warnFreeGB: 5, ...(steady ? { steadyFfu: true } : {}) });
+    d.freeGB = () => 100;
+    return d;
+  };
+  takeSlot(as('aaaa1111', 0), { remote });
+  assert.equal(ffuSlotMain(['take', '--branch', 'feat'], as('bbbb2222', 1)), 4);
+  assert.equal(readSlotState(root).waiters?.[0]?.disk, undefined);
+  releaseSlot(as('aaaa1111', freed));
+  const take = (min: number, over: Partial<Owners[string]> = {}) => {
+    const d = as('cccc3333', min, over);
+    return { code: ffuSlotMain(['take', '--branch', 'feat'], d), said: d.said.join('') };
+  };
+  return { root, as, take };
+}
+
+test('w11648: a sleeper nobody resumes holds a released slot for 10 minutes, then the one that asks has it', (t) => {
+  const { root, as, take } = slotLine(t, true);
+  assert.equal(take(14).code, 4, 'its portal has time to resume it');
+  assert.equal(slotsReport(as('aaaa1111', 14)).slots[0].waits, 'line');
+  const c = take(15);
+  assert.equal(c.code, 0, c.said);
+  const st = readSlotState(root);
+  assert.equal(st.slots[0].holder, 'cccc3333');
+  assert.deepEqual(st.waiters?.map((w) => [w.session, w.since]), [['bbbb2222', iso(1)]], 'it keeps its place');
+});
+
+test('w11648: such a slot reads as free to all in the report', (t) => {
+  const { as } = slotLine(t, true);
+  assert.equal(slotsReport(as('aaaa1111', 200)).slots[0].waits, undefined);
+});
+
+test('w11648: without steadyFfu a sleeper holds it as long as it sleeps, as before', (t) => {
+  assert.equal(slotLine(t, false).take(200).code, 4);
+});
+
+test('w11648: a slot set aside for a resumed worker is its alone, however long the slot stood free', (t) => {
+  const { take } = slotLine(t, true);
+  assert.equal(take(60, { slotGranted: iso(55) }).code, 4);
+});
+
+test('w11648: a worker that still asks is not passed', (t) => {
+  const { root, as, take } = slotLine(t, true, 5);
+  const st = readSlotState(root);
+  st.waiters![0].seen = iso(19);
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify(st));
+  assert.equal(take(20, { slotWait: iso(2) }).code, 4);
+  assert.equal(slotsReport(as('aaaa1111', 20)).slots[0].waits, 'line');
+});
+
 test('w11648: a worker asleep since a refusal for disk is woken once the room is there, and not before', () => {
   const r = report({ warmGB: 11, pendingGB: 3, waiters: [{ session: 'bbbb', since: iso(1), seen: iso(9), disk: true }] });
   assert.equal(turn(r, 23.5, true), false, 'under 10 + 11 and the 3 another build still writes');

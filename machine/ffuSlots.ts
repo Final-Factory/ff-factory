@@ -162,6 +162,12 @@ export const FETCH_FRESH_MS = 2 * 60_000;
  */
 export const WAITER_ACTIVE_MS = 3 * 60_000;
 export const WAITER_KEEP_MS = 30 * 60_000;
+/**
+ * w11648 (the pool's steadyFfu): how long a slot nobody took since its release is kept for the workers asleep in line before it. Their
+ * portal resumes one within a minute or two of a release; one it did not resume by then (no agent place, no disk by its own rules, a portal
+ * that is away) holds the slot from nobody, and keeps its place. On m3 (2026-12-27 12:55Z) one asleep since 11:25Z held the only slot for 3 hours.
+ */
+export const SLEEPER_HOLD_MS = 10 * 60_000;
 
 export interface FfuSlot {
   id: string;
@@ -2652,7 +2658,8 @@ function freeSlotWaits(d: FfuSlotDeps, st: FfuSlotState, open: readonly FfuSlot[
   const out = new Map<string, { waits: 'line' | 'disk'; why: string }>();
   const now = d.now();
   let left = [...open];
-  const line = lineOf(d, st).filter((w) => !w.disk && asksNow(d, w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
+  const passed = sleepersPassed(d, st);
+  const line = lineOf(d, st).filter((w) => !w.disk && asksNow(d, w) && !(passed && asleepInLine(d, st, w)) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
   const granted = (w: FfuWaiter) => grantedSlot(d.facts, st, w.session, now);
   for (const w of [...reservedFor(d, st), ...line.filter((x) => !granted(x))]) {
     const s = left[0];
@@ -3108,6 +3115,21 @@ function grantedMeanwhile(d: FfuSlotDeps, st: FfuSlotState, pick: FfuSlot, known
   return setAside(reserved, others, slotsToMake(st.slots, d.max)).served < reserved.length ? late : undefined;
 }
 
+/** Whether a waiter with no slot set aside for it sleeps in line: it said so after its last look, or that look is old. */
+const asleepInLine = (d: FfuSlotDeps, st: FfuSlotState, w: FfuWaiter): boolean => {
+  const now = d.now();
+  const seen = Date.parse(w.seen) || 0;
+  return !grantedSlot(d.facts, st, w.session, now) && sleepsInLine(d.facts, w.session, now) && (now - seen >= WAITER_ACTIVE_MS || Date.parse(d.facts?.owners?.[w.session]?.slotWait ?? '') >= (seen || Infinity));
+};
+
+/** w11648: whether a released slot stood untaken for SLEEPER_HOLD_MS, so the workers asleep in line hold none from one that asks now. */
+const sleepersPassed = (d: FfuSlotDeps, st: FfuSlotState): boolean =>
+  !!d.facts?.steadyFfu &&
+  st.slots.some((s) => {
+    const since = Math.max(Date.parse(s.usedAt ?? '') || 0, Date.parse(s.freedAt ?? '') || 0);
+    return !s.holder && !overSlotCount(s.id, d.max) && since > 0 && d.now() - since >= SLEEPER_HOLD_MS;
+  });
+
 /**
  * w7548: the waiters still asking (seen within WAITER_ACTIVE_MS) who asked before this session (all of them, if it is not in
  * line). w8726: those refused a slot, or with `disk` those refused for disk (they wait for room, not a slot: admit holds them).
@@ -3124,14 +3146,14 @@ export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState, disk = false): Ff
   const rank = (session: string) => sessionPriority(d.facts, session);
   const mine = rank(d.session);
   const granted = (session: string) => grantedSlot(d.facts, st, session, now);
-  // Asleep: it said so after its last look, or that look is old.
-  const asleep = (w: FfuWaiter) => !granted(w.session) && sleepsInLine(d.facts, w.session, now) && (now - (Date.parse(w.seen) || 0) >= WAITER_ACTIVE_MS || Date.parse(d.facts?.owners?.[w.session]?.slotWait ?? '') >= (Date.parse(w.seen) || Infinity));
+  const asleep = (w: FfuWaiter) => asleepInLine(d, st, w);
   const resumed = granted(d.session);
   if (!disk) {
+    const passed = sleepersPassed(d, st);
     const reserved = reservedFor(d, st);
     const at = reserved.findIndex((w) => w.session === d.session);
     if (at >= 0) return reserved.slice(0, at);
-    const rest = me < 0 ? line.filter((w) => rank(w.session) >= mine) : line.slice(0, me);
+    const rest = (me < 0 ? line.filter((w) => rank(w.session) >= mine) : line.slice(0, me)).filter((w) => !(passed && asleep(w)));
     return [...reserved, ...rest.filter((w) => w.session !== d.session && !w.disk && !granted(w.session) && asksNow(d, w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER)];
   }
   // w11648: on a computer with steadyFfu a sleeper holds the room from nobody, not for 3 minutes either: the portal resumes it when there is room
@@ -5121,10 +5143,13 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
       }
       if (line) o.log(`ffu slots: ${a.slot} for ${c.session} in ${c.sandbox}: ${line}`);
     }
-    o.log(`ffu slots: ${argv.join(' ')} for ${c.session} in ${c.sandbox}: exit ${code}${a.slot ? `, ${a.slot}` : ''}${signal?.aborted ? ' (the caller hung up)' : ''}`);
+    o.log(`ffu slots: ${argv.join(' ')} for ${c.session} in ${c.sandbox}: exit ${code}${a.slot ? `, ${a.slot}` : ''}${signal?.aborted ? ' (the caller hung up)' : ''}${code !== 0 && a.say.trim() ? `: ${sayTail(a.say)}` : ''}`);
     return { code, ...(a.slot ? { slot: a.slot } : {}), say: a.say };
   };
 }
+
+/** w11648: why a command failed, for the daemon's log: the last line it told the worker, its reason. */
+const sayTail = (say: string): string => (say.trim().split('\n').pop() ?? '').replace(/^ffu-slot: /, '').slice(0, 300);
 
 /**
  * w8726: ask the daemon's ffu first clean-up step for a take the disk refused (FFU_FIRST_CLEANUP_RPC), from a take that runs
