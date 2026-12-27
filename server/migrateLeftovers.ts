@@ -27,7 +27,7 @@ export const HELD = {
   text: 'every line is in a portal\'s file now',
   changed: 'every event is in a portal\'s file now, some with a secret masked since and nothing else changed',
   deleted: 'a portal deleted it by its own rules (old pictures and attachments, never a chat)',
-  tool: 'the move\'s own list, or a shortcut made from a file beside it',
+  tool: 'the move\'s own list of files',
   login: 'an old login file: the portal\'s current one is newer and has every entry it names, or it expired',
   only: 'ONLY HERE, or not shown to be anywhere else',
 } as const;
@@ -52,6 +52,8 @@ export interface Leftovers {
   problems: string[];
   /** Names this state of the folder and what is only in it: --remove takes it. */
   seen: string;
+  /** The portals' files the answers rest on that are not as they were read any more. */
+  changed: () => string[];
 }
 
 const slash = (p: string) => p.split(path.sep).join('/');
@@ -122,7 +124,7 @@ function portals(root: string): string[] {
   return [root, ...own].filter((r) => lstat(path.join(r, 'data'))?.isDirectory());
 }
 
-/** Plain files under `dir`, links not followed. */
+/** Plain files under `dir`, links not followed; not in its hidden folders: a stopped copy or restore leaves its unfinished one there. */
 function* plainFiles(dir: string, skip: ReadonlySet<string>): Generator<{ file: string; size: number }> {
   let list: fs.Dirent[];
   try {
@@ -133,7 +135,9 @@ function* plainFiles(dir: string, skip: ReadonlySet<string>): Generator<{ file: 
   for (const e of list) {
     const file = path.join(dir, e.name);
     if (skip.has(file)) continue;
-    if (e.isDirectory()) yield* plainFiles(file, skip);
+    if (e.isDirectory()) {
+      if (!e.name.startsWith('.')) yield* plainFiles(file, skip);
+    }
     else if (e.isFile()) {
       const size = plainSize(file);
       if (size !== undefined) yield { file, size };
@@ -141,12 +145,17 @@ function* plainFiles(dir: string, skip: ReadonlySet<string>): Generator<{ file: 
   }
 }
 
+/** Folders of data/ that are not a portal's own: the split's undo data and what it recovered, and what --archive kept. */
+const NOT_LIVE = ['backups', 'archive', RECOVERED_DIR];
+
 class Live {
   readonly datas: string[];
   private readonly bySize = new Map<number, string[]>();
   /** Claude Code's files by their name's start, the conversation's id. */
   readonly claude = new Map<string, string[]>();
-  private readonly hashes = new Map<string, Promise<string | undefined>>();
+  private readonly hashes = new Map<string, { st: fs.Stats; sha: Promise<string | undefined> }>();
+  /** Each file an answer rests on, as it was before it was read. */
+  private readonly used = new Map<string, fs.Stats>();
   /** `<chat>/<file name>` of each picture the data guard deleted. */
   readonly guarded = new Set<string>();
 
@@ -154,8 +163,7 @@ class Live {
     const own = portals(root);
     this.datas = own.map((r) => path.join(r, 'data'));
     for (const r of own) {
-      // Not a portal's own: the split's undo data and what it recovered, and what --archive kept.
-      const skip = new Set(['backups', 'archive', RECOVERED_DIR].map((n) => path.join(r, 'data', n)));
+      const skip = new Set(NOT_LIVE.map((n) => path.join(r, 'data', n)));
       for (const top of ['config', 'data', 'review', 'secrets', path.join('home', '.claude')]) {
         for (const { file, size } of plainFiles(path.join(r, top), skip)) {
           if (sizes.has(size)) this.bySize.set(size, [...(this.bySize.get(size) ?? []), file]);
@@ -169,14 +177,37 @@ class Live {
 
   async has(size: number, sha: string): Promise<boolean> {
     for (const f of this.bySize.get(size) ?? []) {
-      if (!this.hashes.has(f)) this.hashes.set(f, hashStart(f));
-      if ((await this.hashes.get(f)) === sha) return true;
+      let h = this.hashes.get(f);
+      if (!h) {
+        const st = lstat(f);
+        if (!st) continue;
+        this.hashes.set(f, (h = { st, sha: hashStart(f) }));
+      }
+      if ((await h.sha) === sha) {
+        this.use(f, h.st);
+        return true;
+      }
     }
     return false;
   }
 
+  use(file: string, st: fs.Stats) {
+    if (!this.used.has(file)) this.used.set(file, st);
+  }
+
+  /** The used files that are gone, replaced or shorter now; a history may have grown, any other file may not have changed. */
+  changed(): string[] {
+    return [...this.used].filter(([f, was]) => {
+      const st = lstat(f);
+      if (!st?.isFile() || st.ino !== was.ino || st.birthtimeMs !== was.birthtimeMs || st.size < was.size) return true;
+      return !TEXT.test(f) && (st.size !== was.size || st.mtimeMs !== was.mtimeMs);
+    }).map(([f]) => f);
+  }
+
   /** The files a portal keeps `rel` (under data/) in: itself, packed, and its older parts (a.log.1). */
   versions(rel: string): string[] {
+    const dirs = rel.split('/').slice(0, -1);
+    if (NOT_LIVE.includes(dirs[0]) || dirs.some((n) => n.startsWith('.'))) return [];
     const base = path.posix.basename(rel).replace(/\.gz$/, '');
     return this.datas.flatMap((d) => {
       const dir = path.join(d, path.posix.dirname(rel));
@@ -221,6 +252,7 @@ function open(file: string): NodeJS.ReadableStream & AsyncIterable<Buffer> {
   if (!file.endsWith('.gz')) return raw as never;
   const z = zlib.createGunzip({ chunkSize: 1 << 20 });
   raw.on('error', (e) => z.destroy(e));
+  z.on('close', () => raw.destroy()); // a reader that stops early closes the file too
   return raw.pipe(z) as never;
 }
 
@@ -272,16 +304,32 @@ function eventKey(b: Buffer): string | undefined {
 
 /** Whether `now` is `was` with secrets masked (server/secrets.ts) and not one other character changed; false in doubt. */
 export function onlyMasked(was: string, now: string): boolean {
-  const [first, ...rest] = now.split(/\[redacted[^\][\n]{0,80}\]/);
+  // The masks (odd places) and what is around them.
+  const all = now.split(/(\[redacted[^\][\n]{0,80}\])/);
+  const masks = all.filter((_, i) => i % 2);
+  const [first, ...rest] = all.filter((_, i) => !(i % 2));
   if (!rest.length || !was.startsWith(first)) return false;
   let at = first.length;
   for (const [i, part] of rest.entries()) {
     const next = i === rest.length - 1 ? was.length - part.length : was.indexOf(part, at + 1);
-    // What a mask stands for has no blank and no quote in it, so it hides no words.
-    if (next <= at || !was.startsWith(part, next) || !/^[^\s"]{4,2000}$/.test(was.slice(at, next))) return false;
+    // A mask names the last four characters it stands for (a short secret's does not: in doubt). A secret has no blank, no
+    // quote, no escape and no letter beyond ASCII in it, so it hides no words.
+    const end = / …([!-~]{4})\]$/.exec(masks[i])?.[1];
+    const gap = was.slice(at, next);
+    if (next <= at || !end || !gap.endsWith(end) || !was.startsWith(part, next) || !/^[!#-[\]-~]{4,2000}$/.test(gap)) return false;
     at = next + part.length;
   }
   return true;
+}
+
+/** The first line of a tail file (server/store.ts writeTailFile), which is about the file and no line of the chat. */
+function isTailHeader(b: Buffer): boolean {
+  try {
+    const h = JSON.parse(b.toString('utf8')) as { of?: unknown; whole?: unknown };
+    return typeof h?.of === 'number' && typeof h.whole === 'boolean' && Object.keys(h).length === 2;
+  } catch {
+    return false;
+  }
 }
 
 /** Whether the live files together have every line of `file`; `missing` counts the lines they do not. */
@@ -303,8 +351,11 @@ async function compareText(file: string, live: string[], size: number, sha: stri
   let of = 0;
   let missing = 0;
   const lost = new Map<string, string[]>();
+  let first = true;
   for await (const { line } of linesOf(file)) {
-    if (!line.length) continue;
+    const header = first && file.endsWith('.tail') && isTailHeader(line);
+    first = false;
+    if (!line.length || header) continue;
     of++;
     if (have.has(lineHash(line))) continue;
     missing++;
@@ -348,9 +399,10 @@ export function recordsIn(v: unknown): Set<string> {
 
 // ---------------------------------------------------------------- the login files
 
-/** The settings in a config by their place (`fff/url`), never their value. */
+/** The settings in a config by their place (`fff/url`, `pools/0/id`), never their value; an empty one is none. */
 function settingsIn(v: unknown, at = ''): string[] {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) return [at];
+  if (v === null || v === undefined || (typeof v === 'string' && !v.trim())) return [];
+  if (typeof v !== 'object') return [at];
   return Object.entries(v).flatMap(([k, x]) => settingsIn(x, `${at}/${JSON.stringify(k)}`));
 }
 /** Each entry's name; undefined when one has none: then nothing can be said of the file. */
@@ -397,8 +449,10 @@ function loginKept(file: string, st: fs.Stats, name: string, root: string, datas
 
 const TEXT = /\.(jsonl|log|md|txt|ndjson)(\.\d+)?(\.gz)?$/;
 const JSON_FILE = /^(.*\.json)(\.[\w.-]+)?$/;
-/** A record's id as it may be printed. */
-const shown = (r: string) => (/^[\w./:@#-]{1,120}$/.test(r) && redactSecrets(r) === r ? r : '(an id not shown)');
+const ID = String.raw`w\d+|[0-9a-f][0-9a-f-]{5,63}|att_[\w-]{1,64}|\d{4}-\d\d-\d\d(T[\d:.]+Z)?|\d{1,16}|#[0-9a-f]{12}`;
+const KEY = '[a-z][A-Za-z]{0,30}';
+/** A record's id as it may be printed: only what has an id's shape, or a key's name in the file; a name or a text may be a secret. */
+const shown = (r: string, inList: boolean) => (new RegExp(inList ? `^(${ID})$` : `^${KEY}(/(${ID}))?$`).test(r) && redactSecrets(r) === r ? r : '(an id not shown)');
 
 export async function compareLeftovers(rootArg: string, now = Date.now()): Promise<Leftovers | undefined> {
   const root = path.resolve(rootArg);
@@ -431,22 +485,27 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
 
   const textIn = async (file: string, now: string[], size: number, sha: string): Promise<{ held: Held; why?: string }> => {
     try {
+      const before = now.map((f) => ({ f, st: lstat(f) }));
       const c = await compareText(file, now, size, sha);
+      if ('held' in c) for (const { f, st } of before) if (st) live.use(f, st);
       return 'held' in c ? c : { held: 'only', why: `${c.missing} of ${c.of} lines` };
     } catch {
       return { held: 'only', why: 'it cannot be unpacked' };
     }
   };
 
+  const logins: { rel: string; kept: () => string | undefined }[] = [];
   const judge = async (rel: string, file: string, st: fs.Stats): Promise<{ held: Held; why?: string }> => {
-    if (/^(beast|claude)\.manifest\.json$/.test(rel) || rel.endsWith('.jsonl.gz.tail')) return { held: 'tool' };
+    if (/^(beast|claude)\.manifest\.json$/.test(rel)) return { held: 'tool' };
     const sha = await hashStart(file);
     if (sha === undefined) return { held: 'only', why: 'it cannot be read' };
     if (await live.has(st.size, sha)) return { held: 'same' };
     // Its text is not looked into, so that nothing of it can be printed.
     const login = rel.replace(/(\.json)\..*$/, '$1');
     if (secret.has(login) || login.startsWith('beast/data/password-link')) {
-      const why = loginKept(file, st, path.posix.basename(login), root, live.datas, now);
+      const kept = () => loginKept(file, st, path.posix.basename(login), root, live.datas, now);
+      const why = kept();
+      if (why === undefined) logins.push({ rel, kept });
       return why === undefined ? { held: 'login' } : { held: 'only', why: `it may hold secrets: ${why}` };
     }
 
@@ -463,8 +522,10 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
     if (top === 'uploads' && live.guarded.has(data.slice('uploads/'.length)) && !live.versions(`transcripts/${second}.jsonl`).length) return { held: 'deleted' };
     if (top === 'attachments' && second === 'blobs' && expired(path.posix.basename(data))) return { held: 'deleted' };
 
-    if (TEXT.test(data)) {
-      const now = live.versions(data.replace(/(\.\d+)?(\.gz)?$/, ''));
+    // A tail file holds the last lines of its chat, and the packed chat beside it may be damaged or gone.
+    const text = data.replace(/\.gz\.tail$/, '');
+    if (TEXT.test(text)) {
+      const now = live.versions(text.replace(/(\.\d+)?(\.gz)?$/, ''));
       return now.length ? textIn(file, now, st.size, sha) : { held: 'only', why: 'no portal has it' };
     }
     const json = JSON_FILE.exec(data)?.[1];
@@ -474,7 +535,7 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
       const have = recordsNow(json);
       const gone = [...recordsIn(v)].filter((r) => !have.has(r));
       // Ids alone do not show that a record's text is the same.
-      return { held: 'only', why: gone.length ? `${gone.length} records: ${gone.map(shown).join(', ')}` : 'an older version: a portal has every record it names, their text was not compared' };
+      return { held: 'only', why: gone.length ? `${gone.length} records: ${gone.map((r) => shown(r, Array.isArray(v))).join(', ')}` : 'an older version: a portal has every record it names, their text was not compared' };
     }
     return { held: 'only', why: 'no portal has it' };
   };
@@ -483,7 +544,8 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
   for (const f of found) files.push({ rel: f.rel, bytes: f.st.size, mtimeMs: f.st.mtimeMs, ...(await judge(f.rel, f.file, f.st)) });
   const h = createHash('sha256');
   for (const f of files) h.update(`${f.rel}\0${f.bytes}\0${f.mtimeMs}\0${f.held === 'only' ? f.why : ''}\n`);
-  return { stage, files, diskBytes, problems, seen: h.digest('hex').slice(0, 16) };
+  const changed = () => [...live.changed(), ...logins.filter((f) => f.kept() !== undefined).map((f) => `what replaced ${f.rel}`)];
+  return { stage, files, diskBytes, problems, seen: h.digest('hex').slice(0, 16), changed };
 }
 
 export const onlyHere = (l: Leftovers) => l.files.filter((f) => f.held === 'only');
@@ -514,6 +576,9 @@ export async function removeLeftovers(root: string, o: { seen: string; lose?: nu
       throw new Error(`nothing was removed: the archive failed: ${(e as Error).message}`);
     }
   }
+  // The archive took a while: the portals went on writing and deleting.
+  const changed = l.changed();
+  if (changed.length) throw new Error(`nothing was removed: a portal changed ${changed.length} files meanwhile that the comparison rests on (${redactSecrets(changed.slice(0, 3).join(', '))}): run it again`);
   fs.rmSync(l.stage, { recursive: true }); // removes a link itself, never what it points at
   if (lstat(l.stage)) throw new Error('the stage is still there');
   if (beside() !== siblings) throw new Error('the stage is removed, and what is beside it changed meanwhile: look at the migrate folder');

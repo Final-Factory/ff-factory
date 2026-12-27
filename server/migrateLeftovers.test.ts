@@ -1,5 +1,5 @@
 // w11650: what BEAST's move left in migrate/stage, against the portals, and its removal.
-import { afterEach, beforeEach, test } from 'node:test';
+import { afterEach, beforeEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -20,6 +20,7 @@ const put = (rel: string, v: unknown) => {
 };
 const event = (seq: number, text = TEXT) => `${JSON.stringify({ seq, t: `2026-10-01T00:00:0${seq}Z`, kind: 'user', text })}\n`;
 const cli = (uuid: string, text = TEXT) => `${JSON.stringify({ type: 'user', uuid, text })}\n`;
+const tail = (text: string) => `${JSON.stringify({ of: 5, whole: true })}\n${text}`;
 const B = 'migrate/stage/beast/data';
 const C = 'migrate/stage/claude/-srv-fff';
 const CELL = 'projects/final-factory/data';
@@ -62,7 +63,7 @@ test('each kind of file is found where a portal has it now', async () => {
   put(`${B}/transcripts/cut.jsonl`, event(1) + event(2).slice(0, 20));
   put('data/transcripts/cut.jsonl', event(1) + event(2) + event(3));
   put(`${B}/transcripts/packed.jsonl.gz`, zlib.gzipSync(event(1)));
-  put(`${B}/transcripts/packed.jsonl.gz.tail`, 'x');
+  put(`${B}/transcripts/packed.jsonl.gz.tail`, tail(event(1)));
   put('data/transcripts/packed.jsonl', event(1) + event(2));
   // Pictures and attachments a portal's own rules deleted.
   put(`${B}/uploads/hub1/old.png`, 'an old picture');
@@ -80,7 +81,7 @@ test('each kind of file is found where a portal has it now', async () => {
   assert.deepEqual(await held(), {
     'uploads/hub1/a.png': 'same', 'uploads/cell1/b.png': 'same',
     'transcripts/hub1.jsonl': 'text', 'transcripts/cell1.jsonl': 'text', 'transcripts/scrubbed.jsonl': 'changed', 'transcripts/cut.jsonl': 'text',
-    'transcripts/packed.jsonl.gz': 'text', 'transcripts/packed.jsonl.gz.tail': 'tool',
+    'transcripts/packed.jsonl.gz': 'text', 'transcripts/packed.jsonl.gz.tail': 'text',
     'uploads/hub1/old.png': 'deleted', 'uploads/gone1/c.png': 'deleted', [blob('old attachment')]: 'deleted', 'attachments/index.json': 'same',
     'claude:sdk1.jsonl': 'text',
     'beast.manifest.json': 'tool', 'state.json': 'same',
@@ -171,8 +172,92 @@ test('text that is in no portal is kept, whatever a portal deleted or renamed', 
 test('onlyMasked: a masked secret and nothing else', () => {
   const now = 'a ghp_[redacted …bbbb] b [redacted vault secret …cccc].';
   assert.ok(onlyMasked(`a ${SECRET} b hunter2cccc.`, now));
+  assert.ok(!onlyMasked('a hunter2 b', 'a [redacted vault secret] b'), 'a mask that names no end says nothing');
+  assert.ok(!onlyMasked('a the/only/link b', 'a [redacted …zzzz] b'));
+  for (const gap of ['x\\ndeploy\\nbbbb', '我们不要部署bbbb', 'say"no"bbbb']) assert.ok(!onlyMasked(`a ${gap} b`, 'a [redacted …bbbb] b'), gap);
   for (const was of [`a ${SECRET} c hunter2cccc.`, `a ${SECRET} b two words cccc.`, `a ${SECRET} b hunter2cccc. more`, `a ghp_ b hunter2cccc.`, now]) assert.ok(!onlyMasked(was, now), was);
   assert.ok(!onlyMasked('was', 'now'));
+});
+
+test('a tail file is its chat\'s last lines: held only when a portal has them', async () => {
+  const t = (id: string) => `${B}/transcripts/${id}.jsonl.gz`;
+  // The packed chat beside it is damaged, or gone.
+  put(t('cut'), zlib.gzipSync(event(1) + event(2, 'the end')).subarray(0, 30));
+  put(`${t('cut')}.tail`, tail(event(1) + event(2, 'the end')));
+  put('data/transcripts/cut.jsonl', event(1));
+  put(`${t('alone')}.tail`, tail(event(3)));
+  put(`${t('nohead')}.tail`, 'not a header\n');
+  put('data/transcripts/nohead.jsonl', event(1));
+  put(`${t('same')}.tail`, tail(event(4)));
+  put('data/transcripts/same.jsonl.gz.tail', tail(event(4)));
+  const why = Object.fromEntries((await compareLeftovers(root))!.files.map((f) => [path.basename(f.rel), f.why ?? f.held]));
+  delete why['state.json'];
+  assert.deepEqual(why, {
+    'cut.jsonl.gz': 'it cannot be unpacked', 'cut.jsonl.gz.tail': '1 of 2 lines', 'alone.jsonl.gz.tail': 'no portal has it',
+    'nohead.jsonl.gz.tail': '1 of 1 lines', 'same.jsonl.gz.tail': 'same',
+  });
+});
+
+test('an unfinished copy and the undo data of a portal hold nothing', async () => {
+  put(`${B}/transcripts/c.jsonl`, event(1, 'c'));
+  put(`${CELL}/.h4-chats-1/c.jsonl`, event(1, 'c'));
+  put(`${B}/reports/d.md`, 'd\n');
+  put('data/reports/.restore-9/d.md', 'd\n');
+  for (const dir of ['backups/old', 'archive/old', 'h4-recovered', 'notes/.old']) {
+    put(`${B}/${dir}/n.md`, `${dir}\n`);
+    put(`data/${dir}/n.md`, `${dir}\nmore\n`);
+  }
+  const l = (await compareLeftovers(root))!;
+  assert.deepEqual(l.files.filter((f) => f.held !== 'only').map((f) => f.rel), ['beast/data/state.json']);
+});
+
+test('only what has the shape of an id is printed', async () => {
+  put(`${B}/notes.json`, { notes: { 'hunter2-Correct-Horse': {}, 'some words': {} }, items: [{ id: 'Tr0ub4dor_and_3' }, { id: 'w7' }], days: { '2026-10-01': 1 } });
+  put(`${B}/list.json`, [{ id: 'hunter' }, { id: 'w8' }]);
+  for (const f of ['notes', 'list']) put(`data/${f}.json`, {});
+  const text = describe((await compareLeftovers(root))!, true).join('\n');
+  for (const s of ['items/w7', 'days/2026-10-01', 'w8']) assert.ok(text.includes(s), s);
+  for (const s of ['hunter', 'words', 'Tr0ub']) assert.ok(!text.includes(s), s);
+});
+
+test('nothing is removed when a copy is damaged, or a portal lost its own, while it was archived', async () => {
+  put(`${B}/transcripts/lost.jsonl`, event(1, 'lost'));
+  put(`${B}/transcripts/t.jsonl`, event(1, 't'));
+  put(`${B}/uploads/hub1/a.png`, 'picture a');
+  put('migrate/stage/beast/config.json', { url: 'old' });
+  fs.utimesSync(path.join(root, 'migrate/stage/beast/config.json'), 1e9, 1e9);
+  const fresh = () => {
+    put('data/transcripts/t.jsonl', event(1, 't'));
+    put('data/uploads/hub1/a.png', 'picture a');
+    put('config/config.json', { url: 'new' });
+  };
+  const during = async (what: (archive: string) => void) => {
+    fresh();
+    fs.rmSync(path.join(root, 'data/archive'), { recursive: true, force: true });
+    const { seen } = (await compareLeftovers(root))!;
+    const rename = fs.renameSync;
+    const m = mock.method(fs, 'renameSync', (a: string, b: string) => {
+      rename(a, b);
+      what(b);
+    });
+    try {
+      return await removeLeftovers(root, { seen, archive: 1 });
+    } finally {
+      m.mock.restore();
+    }
+  };
+  const live = (rel: string) => path.join(root, rel);
+  await assert.rejects(during((at) => fs.writeFileSync(path.join(at, 'files/beast/data/transcripts/lost.jsonl.gz'), zlib.gzipSync('x'))), /is not the same file/);
+  for (const rel of ['data/transcripts/t.jsonl', 'data/uploads/hub1/a.png']) {
+    await assert.rejects(during(() => fs.rmSync(live(rel))), /a portal changed 1 files meanwhile/, rel);
+    await assert.rejects(during(() => fs.writeFileSync(live(rel), 'x')), /a portal changed 1 files meanwhile/, rel);
+  }
+  await assert.rejects(during(() => fs.writeFileSync(live('data/uploads/hub1/a.png'), 'another, longer picture')), /a portal changed 1 files/);
+  await assert.rejects(during(() => put('config/config.json', { url: '' })), /what replaced beast\/config\.json/);
+  assert.ok(fs.existsSync(live(`${B}/transcripts/t.jsonl`)));
+  // A chat that only went on is no reason.
+  await during(() => fs.appendFileSync(live('data/transcripts/t.jsonl'), event(2)));
+  assert.ok(!fs.existsSync(live('migrate/stage')));
 });
 
 test('an archive a stopped run finished is compared, and taken only when it is whole', async () => {
@@ -271,7 +356,7 @@ test('an old login file goes only when the portal\'s own is newer and has all it
     put(`${B}/${rel}`, v);
     fs.utimesSync(path.join(root, B, rel), 1e9, 1e9);
   };
-  put('config/config.json', { fff: { url: SECRET }, port: 2 });
+  put('config/config.json', { fff: { url: SECRET }, port: 2, pools: [{ id: 'one' }], prompt: '' });
   put('data/users.json', [{ username: 'ben', hash: 'n' }]);
   put(`${CELL}/users.json`, [{ username: 'kyled', hash: 'n' }]);
   put('data/api-keys.json', [{ name: 'a', sha256: 'n' }]);
@@ -281,6 +366,10 @@ test('an old login file goes only when the portal\'s own is newer and has all it
   put('migrate/stage/beast/config.json', { fff: { url: 'old' } });
   fs.utimesSync(path.join(root, 'migrate/stage/beast/config.json'), 1e9, 1e9);
   old('users.json', [{ username: 'ben', hash: SECRET }, { username: 'kyled', hash: SECRET }]);
+  put(`${B}/users.json.2`, [{ username: 'ben', hash: SECRET }]);
+  fs.utimesSync(path.join(root, B, 'users.json.2'), new Date(), new Date(Date.now() + 60_000));
+  put('migrate/stage/beast/config.json.1', { fff: { url: 'old' }, pools: [{ id: 'one' }, { id: 'two' }], prompt: 'words' });
+  fs.utimesSync(path.join(root, 'migrate/stage/beast/config.json.1'), 1e9, 1e9);
   old('users.json.1', [{ username: 'gone', hash: SECRET }]);
   old('api-keys.json', [{ name: 'a', sha256: SECRET }, { name: 'revoked', sha256: SECRET }]);
   old('machine-tokens.json', { beast: SECRET, 'was:m9': SECRET });
@@ -297,6 +386,8 @@ test('an old login file goes only when the portal\'s own is newer and has all it
   const kept = (w: string) => `it may hold secrets: ${w}`;
   assert.deepEqual(by, {
     'config.json': 'login', 'users.json': 'login', 'machine-tokens.json': 'login', 'auth-sessions.json': 'login',
+    'users.json.2': kept('the portal\'s own is not newer'),
+    'config.json.1': kept('2 of its 4 entries are in no portal\'s file now'),
     'users.json.1': kept('1 of its 1 entries are in no portal\'s file now'),
     'api-keys.json': kept('1 of its 2 entries are in no portal\'s file now'),
     'auth-sessions.json.1': kept('1 of its 1 entries are in no portal\'s file now'),

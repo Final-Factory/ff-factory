@@ -405,18 +405,19 @@ A file counts as held only when that is shown: a portal has the same file, or al
 secret), or a portal's own rules deleted it (an old picture or attachment). Anything else counts as only there: a chat the
 portals deleted, a chat's file of Claude Code's that no portal has, an older `state.json` or `work.json` whose records are
 all in a newer one (their text is not compared). Neither the split's own copies (`data/backups`, `data/h4-recovered`) nor
-`data/archive` count. The removal compares again first, and removes nothing when anything differs from what was seen, when it
+`data/archive` nor a hidden folder (an unfinished copy) count. The removal compares again first, and removes nothing when anything differs from what was seen, when it
 finds a link, a mount or another disk in the folder, or while a dry run or a split is pending. It touches nothing else in
 `/srv/fff/migrate`.
 
 `--archive N` first copies the N files that are only there to `/srv/fff/data/archive/beast-move-<ID>/files/<path>.gz` (the
-portal account's, folders 0700, files 0600; `archive.json` lists them with their SHA-256), then unpacks every copy from the disk
-and compares it with its original. When a copy differs or the disk is short, nothing is removed. A run that stopped after
+portal account's, folders 0700, files 0600; `archive.json` lists them with their SHA-256), then reads every copy back, unpacked,
+and compares it with its original. When a copy differs or the disk is short, nothing is removed; nor when a portal's file the comparison rests
+on was deleted, replaced or cut short meanwhile (run the comparison again then). A run that stopped after
 the copies can be started again with the same words. The portal's backups take the archive in, and its secret scrub masks
 tokens in it, so a chat's SHA-256 may differ later. `--lose N` removes the N files for good.
 
 An old login file counts as superseded, and is not kept, when the main portal's own is newer and the portals' files have an
-entry for everything it names (settings, logins, keys, machines), or all its sessions expired; the check never prints a value.
+entry for everything it names (settings that are not empty, logins, keys, machines), or all its sessions expired; the check never prints a value.
 
 ### Rollback
 

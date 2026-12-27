@@ -49,7 +49,7 @@ async function shaOf(fd: number, unpack: boolean): Promise<string> {
 
 /**
  * Copies `files` of `stage` to <data>/archive/<name>/files/<rel>.gz as the data folder's owner, who alone may read them, and
- * then compares every one, unpacked from the disk, with its original. Only its return says the originals may go. The folder
+ * then reads every one back, unpacked, and compares it with its original. Only its return says the originals may go. The folder
  * has its name only when it is whole; one that a stopped run finished is compared the same way, not written again.
  */
 export async function archiveFiles(o: { data: string; stage: string; name: string; files: ArchiveFile[]; by: string; freeBytes?: () => number }): Promise<string> {
