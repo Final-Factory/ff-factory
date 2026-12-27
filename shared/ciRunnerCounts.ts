@@ -124,6 +124,24 @@ export interface CiRunnersReport {
   /** When the plan in force came from the portal; absent: no plan yet (the machine's code defaults hold). */
   planAt?: string;
   at: string;
+  /** w11634: the plan's own words (CiRunnerPlan.why): the counts in force, for a portal that does not set them. */
+  planWhy?: string;
+  /** w11634: a project's daemon passed on the main daemon's report: `at` is the main daemon's look. */
+  via?: 'main';
+}
+
+/** w11634: a reading nothing keeps current is called old past this. A project's daemon passes a fresh one on every 5 minutes. */
+export const CI_READING_OLD_MS = 15 * 60_000;
+
+/**
+ * w11634: how old a report is once it can no longer be taken for the state now, else undefined. `linked`: the runners' own
+ * daemon is linked to this portal, and it reports every change, so its last report holds however long ago it was.
+ */
+export function ciReadingOldMs(report: CiRunnersReport, now: number, linked: boolean): number | undefined {
+  if (linked) return undefined;
+  const at = Date.parse(report.at);
+  const age = Number.isFinite(at) ? now - at : Infinity;
+  return age > CI_READING_OLD_MS ? age : undefined;
 }
 
 /** The plan the portal sends a daemon: the runners to run (on) and to drain (off), by name; one it does not name is left as it is. */
@@ -225,7 +243,13 @@ export function ciRunnersReportOf(v: unknown): CiRunnersReport | undefined {
       ...(health ? { health } : {}),
     });
   }
-  return { runners, at: o.at.slice(0, 40), ...(typeof o.planAt === 'string' ? { planAt: o.planAt.slice(0, 40) } : {}) };
+  return {
+    runners,
+    at: o.at.slice(0, 40),
+    ...(typeof o.planAt === 'string' ? { planAt: o.planAt.slice(0, 40) } : {}),
+    ...(typeof o.planWhy === 'string' && o.planWhy ? { planWhy: o.planWhy.slice(0, 500) } : {}),
+    ...(o.via === 'main' ? { via: 'main' as const } : {}),
+  };
 }
 
 /** A runner's GitHub side, as the portal last read it (org and repository runner lists). */

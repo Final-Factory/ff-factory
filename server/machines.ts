@@ -8,7 +8,7 @@ import { heavyEndOf } from './heavyWork.ts';
 import { findWork, unreadWork } from './peerLedger.ts';
 import { ffuSlotCountOf, limitFfuReport } from '../shared/ffuSlotCount.ts';
 import { ciMemoryOf } from '../shared/ciMemorySetting.ts';
-import { ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
+import { ciReadingOldMs, ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
 import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
@@ -1721,6 +1721,7 @@ export class MachineManager {
     for (const id of this.links.keys()) {
       if (only && id !== only) continue;
       this.syncAgentsHold(id, false, now);
+      if (this.runnersElsewhere(id)) continue;
       const why = this.runnerHoldFor?.(id) ?? null;
       const last = this.runnerHoldSent.get(id);
       if (last && last.why === why && (why === null || now - last.at < RUNNER_HOLD_REPEAT_MS)) continue;
@@ -1749,10 +1750,24 @@ export class MachineManager {
   /** What each linked daemon was last sent of its ci_runners plan, and when. */
   private ciPlanSent = new Map<string, { key: string; at: number }>();
 
+  /**
+   * w11634: whether `id`'s CI runners are run by the computer's main daemon for the main portal: this portal is a project's,
+   * or the daemon linked here is a project's. This portal then only shows them: it sends no plan and no hold for them.
+   */
+  runnersElsewhere(id: string): boolean {
+    return !!this.cfg.cellMode || this.isChildManaged(id);
+  }
+
+  /** w11634: how old `id`'s CI runner reading is when it is not the state now (shared/ciRunnerCounts.ts ciReadingOldMs), else undefined. */
+  ciReadingOld(id: string, now = Date.now()): number | undefined {
+    const r = this.store.machines.get(id)?.ciRunners;
+    return r && ciReadingOldMs(r, now, this.isOnline(id) && !this.runnersElsewhere(id));
+  }
+
   /** w9551: machine `id`'s ci_runners plan now, or undefined until its daemon reported its runners and GitHub was read. */
   ciRunnerPlanOf(id: string): CiRunnerPlan | undefined {
     const m = this.store.machines.get(id);
-    return this.ciGithub && m ? planFor(id, m.ciRunners, m.ciRunnerCounts, this.ciGithub) : undefined;
+    return this.ciGithub && m && !this.runnersElsewhere(id) ? planFor(id, m.ciRunners, m.ciRunnerCounts, this.ciGithub) : undefined;
   }
 
   /**
@@ -4139,7 +4154,7 @@ export class MachineManager {
       .catch((e: Error) => console.warn(`machine ${id}: portal ssh audit config: ${e.message}`));
     this.syncAgentsHold(id, true); // w11545: before any project's daemon may start an agent there
     // w5916: its hold, at every connect (null too: a hold lifted while the link was down lifts now)
-    if (this.runnerHoldFor) {
+    if (this.runnerHoldFor && !this.runnersElsewhere(id)) {
       const why = this.runnerHoldFor(id) ?? null;
       this.runnerHoldSent.set(id, { why, at: Date.now() });
       ws.send(JSON.stringify({ type: 'runner_hold', why } satisfies ToDaemon));
