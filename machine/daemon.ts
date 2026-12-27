@@ -103,7 +103,7 @@ import { splitFolderState } from '../shared/folderState.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
 import { childGitHomeDir, childGitLaunch, runPlaces, socketFenceProblem } from './childGit.ts';
-import { LOGIN_NOT_LENT, NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
+import { NO_GITHUB_TOKEN, NO_PROJECT_GITHUB, NO_VAULT_GITHUB } from '../shared/ghLogin.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
@@ -293,7 +293,7 @@ import { PauseStop } from './pauseStop.ts';
 import { trayView } from './pauseRules.ts';
 import { TrayHost, trayInstance } from './tray.ts';
 import { FirefoxCloser, closeFirefox, firefoxFile, winFirefoxDeps } from './firefox.ts';
-import { GhLoginWatch, LOOK_EVERY_MS as GH_LOOK_EVERY_MS, lookHostsFile, type GhLoginDeps } from './ghLogin.ts';
+import { ownGithub, useVaultGithub } from './vaultGithub.ts';
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
 import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
@@ -1172,8 +1172,6 @@ export interface Probes {
   usage: (claude: string | undefined) => Promise<{ reply: UsageReply; account: AccountIdentity }>;
   /** Git Bash's /tmp, made when missing (Windows; server/gitBashTmp.ts). Tests leave it out: the host's is not theirs. */
   bashTmp?: () => Promise<{ dir?: string; made: boolean; error?: string }>;
-  /** gh, for the machine's gh login and its token's scopes (w1463, machine/ghLogin.ts). Tests leave it out: the host's gh is not theirs. */
-  gh?: GhLoginDeps['run'];
   /** The Steam client's keys, files and process (w2459, machine/steamClient.ts). Tests leave it out: the host's Steam is not theirs. */
   steam?: () => SteamClientDeps;
   /** Starting the installed Steam client in the desktop session (w6727, machine/steamStart.ts), Windows only. Tests leave it out. */
@@ -1185,7 +1183,6 @@ const REAL_PROBES: Probes = {
   // the machine's own login stays in the legacy folder (w5305: the Keychain entry's name follows CLAUDE_CONFIG_DIR on macOS)
   usage: (claude) => planUsageOffLoop(usageEnv(loginClaudeEnv(process.env)), { cwd: HOME, claudeExecutable: claude }),
   bashTmp: () => ensureGitBashTmp(),
-  gh: run,
   steam: realSteamDeps,
   steamStart: realSteamStartDeps,
 };
@@ -1486,8 +1483,6 @@ export class Daemon {
   private leavingsKept: Leaving[] = [];
   /** The machine's limit on light folders while they are retired there, as the portal last said. */
   private lightLimit?: number;
-  /** The machine's gh login and its token's scopes, names only (w1463, machine/ghLogin.ts); none when the probes have no gh. */
-  private ghLogin?: GhLoginWatch;
   /** The machine's Steam client: installed, running, signed in, as which account (w2459, machine/steamClient.ts). */
   private steamClient?: SteamClientWatch;
   /** What it last sent of the supervisor's self-reboot file (w6792), as JSON: sent again only when it changes, and after each hello. */
@@ -5075,7 +5070,7 @@ export class Daemon {
     const mode = closedCloneMode(this.cfg.closedCloneRescueMode);
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
     const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
-    const token = async () => (await this.machineGhRead()).GH_TOKEN;
+    const token = async () => (await this.machineGhRead('the rescue of closed workers\' clones')).GH_TOKEN;
     const until = Date.now() + 5 * 60_000;
     const appDir = appDirOfConfig(this.cfg);
     const say = (line: string) => log(`clean-up: ${line} (w11194)`);
@@ -5727,16 +5722,9 @@ export class Daemon {
     } else this.pause.setTray(process.platform === 'win32' ? 'off (daemon.json tray)' : 'none (Windows only)');
     // w7646: after the link to the portal and the tray: the slot homes are filled in the background, never before them.
     this.startSlotHomes();
-    // The machine's gh login and its token's scopes (w1463): read now, every 30 minutes, and when gh's hosts file changes.
     // w7004 step 4: decide the pinned gh now, so every gh the daemon runs from here on is the same one (trustedGh too).
-    const pinnedGhExe = this.pinnedGhDecision();
+    this.pinnedGhDecision();
     void this.lookAtPinnedTools();
-    if (this.probes.gh && !lendsNoLogin(this.cfg)) {
-      const probe = this.probes.gh;
-      this.ghLogin = new GhLoginWatch({ run: (cmd, args, o) => probe(cmd === 'gh' && pinnedGhExe ? pinnedGhExe : cmd, args, o), look: () => lookHostsFile(), now: () => new Date(), send: (gh) => this.send({ type: 'gh_login', gh }), log: (line) => log(line) });
-      this.timers.push(setInterval(this.timerFn('ghLogin.tick', () => void this.ghLogin!.tick()), GH_LOOK_EVERY_MS));
-      if (!this.pause.paused) void this.ghLogin.tick();
-    }
     // The machine's Steam client (w2459): read now and every 5 minutes, for pair runs that need Steam.
     if (this.probes.steam) {
       this.steamClient = new SteamClientWatch({ ...this.probes.steam(), send: (steam, desktop) => this.send({ type: 'steam_client', steam, ...(desktop ? { desktop } : {}) }), log: (line) => log(line) });
@@ -6945,6 +6933,8 @@ export class Daemon {
       ...MOVE_RESCUE_HELLO,
       // It keeps GitHub App installation tokens for its runs (w1519, gh_app_tokens).
       ...(this.ghApp ? { ghApp: true } : {}),
+      // Its own git and gh run on a vault token the portal sends (w11633, own_github).
+      ownGithub: true,
       // It streams a sandbox's running game for a live view (w1398, docs/live-view.md), and says which views run (w1509).
       liveView: true,
       liveIdleClose: true,
@@ -7016,9 +7006,6 @@ export class Daemon {
     this.calls.linkUp();
     this.reportSandboxes();
     void this.reportStats();
-    // The last gh login reading (w1463): a portal that restarted, or a new one, has it at once.
-    this.ghLogin?.resend();
-    if (lendsNoLogin(this.cfg)) this.send({ type: 'gh_login', gh: { checkedAt: new Date().toISOString(), ok: false, error: LOGIN_NOT_LENT } }); // w11548
     this.steamClient?.resend();
     // w6792: a portal that restarted has the self-reboot state at once, and the supervisor sees this daemon linked now.
     this.selfRebootSent = undefined;
@@ -8381,7 +8368,8 @@ export class Daemon {
     // w5553/w5560: the owner's secrets (gh login, ~/.ssh, browser profiles, the Keychain) are closed with the read fence,
     // on its own off switch; the gh folder stays open only to a run with no GitHub token at all (ownerReadDenied).
     // w5747: wired in ownerSecrets.ts ownerRunWiring, whose test pins what follows the switch and what follows the token.
-    const ow = ownerRunWiring({ sandbox: !!spec.sandbox, enforced: !readOff, platform: process.platform, home: os.homedir(), env: process.env, specEnv: spec.env, root: this.cfg.root, machineGh: () => this.machineGh(), child: lendsNoLogin(this.cfg) });
+    const ow = ownerRunWiring({ sandbox: !!spec.sandbox, enforced: !readOff, platform: process.platform, home: os.homedir(), env: process.env, specEnv: spec.env, root: this.cfg.root, machineGh: () => this.machineGh(), child: lendsNoLogin(this.cfg) || ownGithub.vaultOnly });
+    if (!hasOwnGithub(spec.env) && !lendsNoLogin(this.cfg)) ownGithub.note(`agent ${info.id}`);
     const { ghMachine, owner } = ow;
     const lock = lockArgs ? { writeLock: readOff ? lockArgs : [...lockArgs, ...this.readLock, ...owner.flatMap((o) => ['--no-read', o]), ...(owner.length ? ownerSocketDenyArgs(process.env.XDG_RUNTIME_DIR) : []), ...(ownDir ? ['--read', ownDir] : [])], ...(this.lockMemo?.transcripts ? { writeLockTranscripts: this.lockMemo.transcripts } : {}), ...(scope ? { writeLockSlotClaude: { sandbox: scope.sandbox, claudeHome: scope.claudeHome, claudeDir: scope.claudeDir } } : {}) } : {};
     const unslotted = spec.sandbox ? this.workerFence : undefined;
@@ -8643,15 +8631,20 @@ export class Daemon {
     this.ghReading = machineGhToken()
       .then((token) => {
         this.ghMemo = { at: Date.now(), token };
-        if (had !== Boolean(token)) log(token ? 'owner secrets: runs with no vault GitHub token get the machine gh login as GH_TOKEN (w5548)' : "owner secrets: gh auth token gave no machine login token; runs with no vault GitHub token fall back to the login's folder (w5548)");
+        // Only what a run with no vault token would get while machines.githubVaultOnly is off; a login that gives none is no problem (w11633).
+        if (token && !had) log('owner secrets: a run with no vault GitHub token gets the machine gh login as GH_TOKEN while machines.githubVaultOnly is off (w5548, w11633)');
       })
       .finally(() => (this.ghReading = undefined));
     return this.ghReading;
   }
 
-  /** machineGh once a read has landed (the probes, which run off the launch path and may wait for it). */
-  private async machineGhRead(): Promise<Record<string, string>> {
+  /** The GitHub token of the daemon's own work `what`: the vault's (w11633), else the machine login's while that is allowed. */
+  private async machineGhRead(what: string): Promise<Record<string, string>> {
+    await ownGithub.ready();
+    if (ownGithub.token) return { GH_TOKEN: ownGithub.token };
     if (lendsNoLogin(this.cfg)) return {}; // w11548
+    ownGithub.note(what);
+    if (ownGithub.vaultOnly) return {};
     if (!this.ghMemo || Date.now() - this.ghMemo.at > 30 * 60_000) await this.readMachineGh();
     return machineGhEnv({}, this.ghMemo?.token);
   }
@@ -10295,7 +10288,7 @@ export class Daemon {
    */
   private async lowGhSelfTest(root: string, gh: string | undefined, exec: (cmd: string, args: string[], o?: { timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>, say: (l: string) => void): Promise<void> {
     if (lendsNoLogin(this.cfg)) return; // w11548: its runs never get the login this tests
-    const loud = (why: string) => log(`worker integrity: WARNING gh cannot authenticate for Low workers (${why}): ff-pr push, gh pr create and git push fail in every sandbox until it does (w5430). Log gh in as this machine's user (gh auth login), or set GH_CONFIG_DIR for the daemon.`);
+    const loud = (why: string) => log(`worker integrity: WARNING gh cannot authenticate for Low workers (${why}): ff-pr push, gh pr create and git push fail in every sandbox until it does (w5430). Runs use the vault's GitHub tokens (docs/vault.md section 13): look at their health on the vault page.`);
     try {
       if (!gh) return loud(`no gh login here: no GH_CONFIG_DIR and no hosts.yml under ${process.env.APPDATA ?? '%APPDATA%'}\\GitHub CLI`);
       // w7004 step 4: the pinned gh agents run, once it is placed; else the first gh.exe on the daemon's PATH.
@@ -10308,12 +10301,13 @@ export class Daemon {
       // w5838: nothing of the daemon's environment but the system's folders and the Low worker's gh login (bareEnv).
       // w5749: test the route a run with no vault token takes (ownerRunWiring): the machine login's token as GH_TOKEN when
       // the daemon read one, which is the only route left once the owner's gh folder carries No-Read-Up; else the folder.
-      const token = (await this.machineGhRead()).GH_TOKEN;
+      const token = (await this.machineGhRead('the Low gh self-test')).GH_TOKEN;
+      if (!token && ownGithub.vaultOnly) return loud(NO_VAULT_GITHUB);
       const env = { ...bareEnv(), ...pickEnv(['USERPROFILE']), ...lowEnv(root, undefined, 'PATH', process.env.PATH, token ? undefined : gh), GH_TOKEN: token ?? '', GITHUB_TOKEN: '', GH_NO_UPDATE_NOTIFIER: '1', GH_PROMPT_DISABLED: '1' };
       const r = await run(copy, ['auth', 'status', '--hostname', 'github.com'], { timeoutMs: 60_000, env });
       const said = `${r.stdout}\n${r.stderr}`.split(/\r?\n/).filter((l) => l.trim() && !/token:/i.test(l));
       if (r.code !== 0) return loud(`gh auth status at Low exited ${r.code}: ${said.slice(0, 3).join(' / ').trim().slice(0, 300)}`);
-      log(`worker integrity: gh authenticates for Low workers (${token ? "the machine login's token as GH_TOKEN" : 'the login folder'}: ${said.find((l) => /Logged in/i.test(l))?.trim() ?? 'gh auth status ok'})`);
+      log(`worker integrity: gh authenticates for Low workers (${token ? 'a token as GH_TOKEN' : 'the login folder'}: ${said.find((l) => /Logged in/i.test(l))?.trim() ?? 'gh auth status ok'})`);
     } catch (e) {
       loud((e as Error).message);
     }
@@ -10523,7 +10517,7 @@ export class Daemon {
     const appDir = appDirOfConfig(this.cfg);
     const holdFile = keychainHoldFile(appDir);
     const version = readVersion();
-    const { legs, skipped } = ownerToolLegs({ platform: process.platform, gh: trustedGh(root, appDir), token: (await this.machineGhRead()).GH_TOKEN, ghConfigDir: workerGhConfigDir(root), credentialEnv: githubCredentialEnv(process.env), keychainHeld: keychainHeld(holdFile, version) });
+    const { legs, skipped } = ownerToolLegs({ platform: process.platform, gh: trustedGh(root, appDir), token: (await this.machineGhRead('the read fence\'s probe')).GH_TOKEN, ghConfigDir: workerGhConfigDir(root), credentialEnv: githubCredentialEnv(process.env), keychainHeld: keychainHeld(holdFile, version) });
     const said: ToolLegVerdict[] = [];
     for (const leg of legs) {
       const argv = fenced(leg.cmd, leg.args);
@@ -12303,6 +12297,14 @@ export class Daemon {
         );
         return;
       }
+      case 'own_github': {
+        // The vault token of this daemon's own git and gh (w11633): set() teaches it to redaction first; memory only.
+        const s = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+        ownGithub.set({ token: s(msg.token), label: s(msg.label), missing: s(msg.missing), vaultOnly: msg.vaultOnly === true });
+        // A child that finds no login of the computer's (useChildLogins) reads the project's token here.
+        if (this.ownGitEnv && ownGithub.token) process.env.GH_TOKEN = ownGithub.token;
+        break;
+      }
       case 'gh_app_tokens': {
         // GitHub App installation tokens (w1519): learnt by redaction first, then the file the runs' helper and gh shim read.
         if (!this.ghApp || !Array.isArray(msg.tokens)) break;
@@ -12780,6 +12782,8 @@ if (isMainModule(import.meta.filename)) {
   // w11127: FF_LOG_THREAD=off (daemon.json "env") writes the log on the loop again.
   const logThread = process.env.FF_LOG_THREAD !== 'off' && logOffLoop();
   log(`log thread: ${logThread ? 'on' : 'off'} (w11127)`);
+  // w11633: the daemon's own git and gh ask the vault token its portal sends, from the first call on.
+  useVaultGithub((line) => log(line));
   // w6077: programs start from a thread of their own, not the loop (server/spawnThread.ts): starting one PowerShell held BEAST's
   // loop up to 35.5 s. FF_SPAWN_THREAD=off (daemon.json "env") starts them on the loop again; a thread that keeps dying does too.
   useSpawnThread(process.env.FF_SPAWN_THREAD !== 'off', (line) => log(line));

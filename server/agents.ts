@@ -76,7 +76,7 @@ import type { AppSettings, PrefChange, PrefKind } from '../shared/types.ts';
 import { byTool, changeText, prefChangeOf, prefGuard, sourceText, withPrefChange, type PrefSource } from './prefSource.ts';
 import { PoolHeldError, SUBSCRIPTION_KINDS, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
-import { ghRunner, githubFromVault, githubPersonOf, githubTokens } from './githubTokens.ts';
+import { ghRunner, githubFromVault, githubPersonOf, githubTokens, githubVaultOnly } from './githubTokens.ts';
 import { ghRpc } from './ghThrottleHub.ts';
 import { clashCheckOn, clashRpc } from './clashCheck.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
@@ -196,7 +196,7 @@ import { SteamJobs, branchOf, describeJob, parseAsk, readClaim, refuseUpload } f
 import { BUILD_PLAN_DOC, BuildPlans, NOT_RELEASE, type BuildPlan, type SeatResult } from './buildPlans.ts';
 import { SEAT_GRACE_MS, seatAction, seatNotice } from './releaseSeat.ts';
 import { RELEASE_RULES } from './releaseLanes.ts';
-import { canPushWorkflows, changesWorkflows, ghBriefLine, ghLoginLabel, ghMachineLine } from '../shared/ghLogin.ts';
+import { ghBriefLine, vaultGithubLine } from '../shared/ghLogin.ts';
 import { steamLabel, steamLacks } from '../shared/steam.ts';
 import { desktopLabel, desktopLacks, linuxLockWarn, needsWindow, pairDrivesMenus, saysNone, screenUnlockAskProblem, windowLacks } from '../shared/desktop.ts';
 import { dataDirClearedText, gameCommitAt, pairAskWords, pairDataDirAt, gameDataDirAt, type CommitVerdict, type DataDirVerdict, type PairDataDirVerdict } from './gameDataDir.ts';
@@ -1180,7 +1180,7 @@ export class Agents {
       benchQueue: (id) => this.machines.statsOf(id)?.benchQueue,
       machineOnline: (id) => this.machines.isOnline(id) && !this.store.machines.get(placeId(id))?.pause?.paused,
       // A release build keeps its own rule (w1643): it counts as urgent work, so placement.minPriority never keeps it off.
-      releaseTarget: () => pickComputer(this.places(), this.lastPlaced, forPriority(this.placement(), 'urgent'), 'game', false, 'build')?.pick.id,
+      releaseTarget: () => pickComputer(this.places(), this.lastPlaced, forPriority(this.placement(), 'urgent'), 'game', 'build')?.pick.id,
       moveTarget: (info, from) => {
         const open = this.openWorkOf(info);
         const kind: NeedKind = open.every((w) => needsOf(w) === 'agent') ? 'agent' : 'game';
@@ -7209,14 +7209,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w6774 (review w6773, nit 1): a start_agent or FF Factory's timed leg start for it under way is a start too.
     if (this.lostStarting.has(w.id) || this.startUnderWay(w.id) || now - (this.lostFailed.get(w.id) ?? -Infinity) < 10 * 60_000) return undefined;
     const pin = this.pinOf(w);
-    // w6774 (review w6773, nit 4): placed as start_agent places it: where its .github/workflows push is allowed, and a Live
+    // w6774 (review w6773, nit 4): placed as start_agent places it: a Live
     // view, a player build or timed work on the computers that come first for it.
-    const workflows = changesWorkflows(`${w.title}\n${w.brief}\n${w.repo ?? ''}\n`);
     // w8509 second review: never a computer whose work settings bar it (startMoved would refuse it, and the restart wait 10 minutes)
-    const places = heavyLetIn([w], workflows ? this.placesFor(personForWork(this.cfg, w)) : this.places()).filter((p) => (!pin?.ids?.length || namesMachine(pin.ids, p.id)) && !barredWorkOf(workBarsOf(p.id), w, '', p.id));
+    const places = heavyLetIn([w], this.places()).filter((p) => (!pin?.ids?.length || namesMachine(pin.ids, p.id)) && !barredWorkOf(workBarsOf(p.id), w, '', p.id));
     const kind: NeedKind = needsOf(w) === 'agent' ? 'agent' : 'game';
     const first: FirstKind | false = needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w));
-    const pick = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), w.priority), w.id), isFfuCargoWork(w) && !w.pair), kind, workflows, first);
+    const pick = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), w.priority), w.id), isFfuCargoWork(w) && !w.pair), kind, first);
     if (!pick) {
       this.lostFailed.set(w.id, now);
       console.log(`lost check-in: ${w.id}: ${lostLine(l)}; no computer has room for a fresh worker now, tried again in 10 min (w6768)`);
@@ -9491,7 +9490,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     ].join('');
   }
 
-  private machineSandboxBrief(m: Machine, sb: MachineSandbox, account = MACHINE_ACCOUNT, github?: string, clone?: { path: string; requests: string[]; by: string }, workflowMachines: readonly string[] = [], grants = '', gitIdentity?: { name: string; email: string }) {
+  private machineSandboxBrief(m: Machine, sb: MachineSandbox, account = MACHINE_ACCOUNT, github?: string, clone?: { path: string; requests: string[]; by: string }, grants = '', gitIdentity?: { name: string; email: string }) {
     const mac = platformNoun(m.platform);
     const project = projectOf(this.cfg);
     const deployment = projectBrief(this.cfg, 'workerBriefFile');
@@ -9518,7 +9517,7 @@ ${light ? `- Light folder: **${sb.id}** (\`${m.id}/${sb.id}\`; its label is its 
 - Worktree: \`${sb.path}\` on branch \`${branch}\`, a git worktree of the machine's main clone. Work only inside this directory.`}
 - Title: the dashboard shows what this sandbox is doing by its agents' titles, yours among them: the request you are on and what it is ("w513: LothDesktop fresh install"). The dispatcher sets it whenever it hands you a request; you set no label.
 - Claude account: you run on ${account}, set by the portal for its agents only.
-${ghBriefLine(m.id, m.gh, github, workflowMachines)}${github ? `\n- GitHub: that token (GH_TOKEN) is the GitHub account of the person this work is for (docs/vault.md section 13); \`gh auth status\` shows whose it is. A fine-grained token cannot read check runs, so \`gh pr checks\` and \`--json statusCheckRollup\` answer "Resource not accessible by personal access token": read CI with \`gh run list --commit <head sha>\` and \`gh run view\`. FFBox takes a pull request comment or review from an FFBox operator's account (lothsahn's) as that operator's own instruction (#codereview, and any comment on its ffbox/ pull requests), billed to them: post none there unless the person asked for it.` : ''}
+${ghBriefLine(github, githubVaultOnly(this.cfg, m.id))}${github ? `\n- GitHub: that token (GH_TOKEN) is the GitHub account of the person this work is for (docs/vault.md section 13); \`gh auth status\` shows whose it is. A fine-grained token cannot read check runs, so \`gh pr checks\` and \`--json statusCheckRollup\` answer "Resource not accessible by personal access token": read CI with \`gh run list --commit <head sha>\` and \`gh run view\`. FFBox takes a pull request comment or review from an FFBox operator's account (lothsahn's) as that operator's own instruction (#codereview, and any comment on its ffbox/ pull requests), billed to them: post none there unless the person asked for it.` : ''}
 ${clone ? mainCloneGrantBrief(clone) : `- Protected: the machine's main clone \`${m.repoPath}\` (the user's own work) and the FF Factory daemon's folder. Never write there or run commands naming them; the harness blocks it.`}
 - The daemon's folder \`${appDirOf(m)}\` you may READ, by full path, with read-only commands (the guard, server/daemonReads.ts, refuses the whole command on any other): each daemon read is its own command with a full path to the file (no cd into the folder, no \`VAR=value\` prefix, no \`$(...)\`); read with cat, head, tail, less, wc, zcat, grep, rg, sort, uniq, cut, jq, sed -n '1,40p', ls or find (no -exec or -delete) or Get-Content, Select-String, Get-ChildItem, and git -C <daemon>/src log, show, diff or status; pipe it only into head, tail, grep, sort, wc, uniq, cut or jq (anything else in the same command, such as awk, mkdir, a second ls of another folder or a script, is refused; a redirect out to \`$TMPDIR\` is fine); for anything more, copy first (\`tail -n 2000 <log> > "$TMPDIR/daemon.log"\`) and work on the copy in $TMPDIR. Readable: its logs (\`logs/daemon.log\`, rolled \`.gz\` copies, \`update-job.log\`), code (\`src\` or \`app\`), \`sandboxes.json\`, \`pause.json\`, the clean-up files and \`devdrive.json\` beside it. Its \`daemon.json\`, \`gh-app\`, \`hosts\` and \`secrets\` stay closed, and every write there is refused.
 - Machine steps are yours, not a person's: an editor open on a project you must change, your sandbox's or a person's own project folder, you close cleanly (save its scenes, or back up unsaved edits), then you do the work, and reopen it if a person was using it. Closing or opening Unity, git commands, copying files and installers are never handed to a person (a "what you need to do" list for a person is a miss); a person is asked only for what the rules reserve to them: approvals, design decisions, spending, publishing, admin acts that need their own words. If the harness refuses a step (the main clone is protected above), name the tool and path it refused and hand that step to your orchestrator for the ops worker or ssh.
@@ -9724,7 +9723,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       // w2002: and a share compacts earlier, marked in the prompt (server/autoCompact.ts withEarlyCompactMark).
       // w2014: and a share gets the read-chain nudge, marked in the prompt (server/readChain.ts).
       // w15: "Ryding Factory" in place of "FF Factory" on an install that is not Final Factory's (config.ts branded).
-      append: branded(withReadChainMark(withEarlyCompactMark(this.machineSandboxBrief(m, sb, run.account, run.github, clone, this.workflowMachines(), this.readGrantLines(info), publicGit), info.id, this.cfg), info.id, this.cfg), this.cfg),
+      append: branded(withReadChainMark(withEarlyCompactMark(this.machineSandboxBrief(m, sb, run.account, run.github, clone, this.readGrantLines(info), publicGit), info.id, this.cfg), info.id, this.cfg), this.cfg),
       ...(inReadChainPilot(info.id, this.cfg) ? { readChainNudge: true } : {}),
       strictMcp: false,
       // The Unity bridge of this sandbox's editor only (machine/unityMcp.ts): Claude Code has none registered for a new worktree.
@@ -10896,8 +10895,6 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ...(st?.unity ? { editorsDetail: unitySlotsLine(st.unity).replace(/^editors \d+ of \S+: /, '') } : {}),
         // Its GPU Whisper for the portal's mic, while loaded (w615): VRAM the editors share.
         ...voiceVram(this.machines.voiceMachines().find((v) => v.machine === m.id)?.status),
-        // Its own gh login (w1463): whether work here may push .github/workflows.
-        ...(m.gh ? { gh: ghLoginLabel(m.gh), ...(canPushWorkflows(m.gh) !== undefined ? { workflows: canPushWorkflows(m.gh) } : {}) } : {}),
         // A timed run's bench lock there (w1600): Live view work waits for it before its editor starts.
         ...(st?.benchLock ? { benchLock: st.benchLock } : {}),
         // Its timed legs, running or waiting (w1628): a release build goes to another build computer meanwhile.
@@ -11025,14 +11022,12 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   }
 
   /**
-   * The placement note for new work about to go on `on` (w416), read before it is placed (it would count itself). `workflows`
-   * (w1463): the work changes .github/workflows, for `person`, whose vault GitHub token (where machines.githubFromVault is on)
-   * takes the place of each machine's own login.
+   * The placement note for new work about to go on `on` (w416), read before it is placed (it would count itself).
    */
-  private placeNote(on: string | undefined, kind: NeedKind = 'game', workflows?: { person: string | undefined }, live: boolean | FirstKind = false, priority?: WorkPriority, work?: string, ffu = false): string {
+  private placeNote(on: string | undefined, kind: NeedKind = 'game', live: boolean | FirstKind = false, priority?: WorkPriority, work?: string, ffu = false): string {
     // Read for the request's priority now (w1643): a computer placement.minPriority reserves above it counts as held for it.
     // w6876: and a hold that lets the request through is no hold for it.
-    return on ? (placementHint(on, workflows ? this.placesFor(workflows.person) : this.places(), this.lastPlaced, forFfu(forWork(forPriority(this.placement(), priority), work), ffu), this.review?.root, kind, !!workflows, live) ?? '') : '';
+    return on ? (placementHint(on, this.places(), this.lastPlaced, forFfu(forWork(forPriority(this.placement(), priority), work), ffu), this.review?.root, kind, live) ?? '') : '';
   }
 
   /**
@@ -11041,7 +11036,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    */
   private placedLog(id: string, on: string, kind: NeedKind, live: boolean | FirstKind, priority?: WorkPriority, ffu = false): string {
     const places = this.places();
-    const p = pickComputer(places, this.lastPlaced, forFfu(forPriority(this.placement(), priority), ffu), kind, false, live);
+    const p = pickComputer(places, this.lastPlaced, forFfu(forPriority(this.placement(), priority), ffu), kind, live);
     const all = places.filter((x) => x.online).map(loadText).join(', ');
     return `placement: ${id} ${kind} work${live ? ` (${live === true ? 'live' : live})` : ''} started on ${on}; placement named ${p ? `${p.pick.id} (${p.why})` : 'no computer with room'}; every online computer's load now: ${all}`;
   }
@@ -11165,19 +11160,6 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       if (r?.to === target && w) return `${w.id} "${clip(w.title, 60)}", which was told to time on ${info.machineId} when no small computer could`;
     }
     return undefined;
-  }
-
-  /** places() for one person's work (w1463): a machine where their runs get a vault GitHub token counts as able to push workflow files. */
-  private placesFor(person: string | undefined): Computer[] {
-    return this.places().map((p) => {
-      const entry = githubTokens()?.entryFor(p.id, person);
-      return entry ? { ...p, workflows: true, gh: `${entry} from the vault for ${person ?? 'the system payer'} (the machine's own: ${p.gh ?? 'not reported'})` } : p;
-    });
-  }
-
-  /** The machines whose own gh login may push .github/workflows (w1463), for a worker's brief. */
-  private workflowMachines(): string[] {
-    return this.machines.list().filter((m) => poolSettingsOf(m) && canPushWorkflows(m.gh) === true).map((m) => m.id);
   }
 
   /** An ffu slot's holder as list_sandboxes names it (w5912): its title and the requests it is on. */
@@ -11319,7 +11301,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             const timedPin = this.timedPinProblem(on.toLowerCase(), timedKind(needsTimed(w)));
             if (timedPin) throw new Error(timedPin);
             // Read before it is made: the new sandbox would count as in use (w416).
-            const hint = this.placeNote(on.toLowerCase(), w?.needs ?? 'game', undefined, needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w)), w?.priority, w?.id, isFfuCargoWork(w) && !w?.pair);
+            const hint = this.placeNote(on.toLowerCase(), w?.needs ?? 'game', needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w)), w?.priority, w?.id, isFfuCargoWork(w) && !w?.pair);
             const made = await this.machines.createSandbox(on, { name: a.name, branch, base: a.base, startUnity: a.start_unity, seedLibrary: a.seed_library });
             this.lastPlaced = on.toLowerCase();
             return `${made}${hint}`;
@@ -12210,7 +12192,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             // An object (intake.ffbox) is a loose object, unknown keys kept for normalizeSetting to name: z.record breaks the
             // MCP SDK's tools/list for the whole belt (w224).
             value: z.union([z.string(), z.number(), z.boolean(), z.array(z.string()), z.array(z.object({ path: z.string(), olderThanDays: z.number() })), z.looseObject({}), z.null()]),
-            machine: z.string().optional().describe('For machines.githubFromVault, machines.activityPause.*, machines.personPlay.* and machines.cleanup.* only: the machine id to set (e.g. "m5"; "portal" for machines.githubFromVault\'s portal reads); absent: every machine not named.'),
+            machine: z.string().optional().describe('For machines.githubFromVault, machines.githubVaultOnly, machines.activityPause.*, machines.personPlay.* and machines.cleanup.* only: the machine id to set (e.g. "m5"; "portal" for machines.githubFromVault\'s portal reads); absent: every machine not named.'),
             user_asked: z.literal(true).describe('Must be true: the user asked for this change.'),
             words: OWN_WORDS,
           },
@@ -12404,7 +12386,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const standing = m.sessionIds.filter((id) => this.store.sessions.get(id)?.kind === 'standing');
     return [
       `- "${displayName(m)}" (machine ${m.id}${m.name ? ` "${m.name}"` : ''}, ${machineKind(m)}, ${m.local ? "this host itself (the portal's own computer), no ssh" : m.noSsh ? 'no ssh (joined with -NoSsh: updated over its link, w4674)' : `ssh ${m.host}`}): ${this.machines.isOnline(m.id) ? (m.pause?.paused ? PAUSED_STATE : 'online') : `offline${m.lastSeen ? ` since ${m.lastSeen}` : ''}${projectLinkText(m.projectLink) ? ` (${projectLinkText(m.projectLink)})` : ''}`}${m.daemonStopped ? ' (daemon stopped on purpose; machine_daemon start brings it back)' : ''}${this.machines.isOnline(m.id) && m.pause?.paused ? ` (${pauseHold(m.pause, Date.now())}): nothing is placed, queued or planned here, and what waits here moves, as for an offline computer; only work pinned here waits, Blocked. Its updates still reach it: the deploy rollout and ops_worker machine_update run on a paused computer and leave it paused (w6873), so an update never needs an unpause` : `; ${m.status}`}${m.statusDetail ? ` (${m.statusDetail})` : ''}`,
-      `  repo ${m.repoPath || '?'}; ${m.info ? `${m.info.os}, node ${m.info.node}, claude ${m.info.claude ?? '?'}` : 'no daemon report yet'}; ${ghMachineLine(m.gh)}${githubFromVault(this.cfg, m.id) ? ' (runs for a person with a vault GitHub token use theirs instead: machines.githubFromVault)' : ''}; Steam: ${steamLabel(m.steam)}; screen: ${desktopLabel(m.desktop)}; ${pool ? 'workers in its sandboxes' : 'no workers (no sandbox_root)'}; up to ${agentCap(m)} agents in all, standing agents included; Claude account of its agents: ${MACHINE_ACCOUNT}`,
+      `  repo ${m.repoPath || '?'}; ${m.info ? `${m.info.os}, node ${m.info.node}, claude ${m.info.claude ?? '?'}` : 'no daemon report yet'}; ${vaultGithubLine(githubTokens()?.daemonToken(m.id) ?? { missing: 'the portal has no vault' })}${githubFromVault(this.cfg, m.id) ? ' for its own fetches; each run uses its person\'s' : ''}; Steam: ${steamLabel(m.steam)}; screen: ${desktopLabel(m.desktop)}; ${pool ? 'workers in its sandboxes' : 'no workers (no sandbox_root)'}; up to ${agentCap(m)} agents in all, standing agents included; Claude account of its agents: ${MACHINE_ACCOUNT}`,
       // w8913 S4: the other projects' agents there, counts only (docs/multi-project.md §6).
       ...(this.othersLine(m.id) ? [this.othersLine(m.id)!] : []),
       // w11595: always shown, not only in detail: work placed there would have no compiler or run the computer's own versions.
@@ -14985,17 +14967,12 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       computers.again();
     }
     const newOn = lightOn ?? this.newWorkOn(a.sandbox, a.machine);
-    // Work that changes .github/workflows goes where its push is allowed (w1463): said in the note, by request, brief or prompt.
-    const workflows = changesWorkflows(`${w ? `${w.title}
-${w.brief}
-${w.repo ?? ''}
-` : ''}${a.prompt}`) ? { person: w ? personForWork(this.cfg, w) : requestedBy.userId } : undefined;
     // Work that needs a Live view goes to placement.live first (w1600): said in the note, by request or prompt.
     // w2054: what placement named for it and each computer's load at that moment, read before it is placed; portal_logs shows it.
     // w10866: both only read, from one reading of the computers.
     const first = needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt));
     const { hint, placedLog } = computers.once(() => ({
-      hint: this.placeNote(newOn, needs, workflows, first, w?.priority, w?.id, ffuCargo && !w?.pair),
+      hint: this.placeNote(newOn, needs, first, w?.priority, w?.id, ffuCargo && !w?.pair),
       placedLog: newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, first, w?.priority, ffuCargo && !w?.pair) : undefined,
     }));
     // w11141: the checks above and the start below held the loop in one run (0.8 s of a 1.0 s block on 2026-12-25), so others
@@ -15197,7 +15174,6 @@ ${w.repo ?? ''}
         const facts = (memo.facts ??= this.roomFacts());
         const fitting = roomForWork(facts, fresh, pinIds);
         for (const u of fitting.unfit) this.machines.diskRefused(fresh.id, u.id, u.why);
-        const workflows = changesWorkflows(`${fresh.title}\n${fresh.brief}\n${fresh.repo ?? ''}\n`);
         const first: FirstKind | false = needsLive(fresh, prompt) ? 'live' : needsBuild(fresh, prompt) ? 'build' : timedKind(needsTimed(fresh, prompt));
         const timed = timedKind(needsTimed(fresh, prompt));
 
@@ -15205,7 +15181,7 @@ ${w.repo ?? ''}
         const unfitReasons: string[] = fitting.unfit.map((u) => `${u.id}: ${u.why}`);
         if (fitting.short) unfitReasons.push(fitting.short);
 
-        const allPlaces = workflows ? this.placesFor(personForWork(this.cfg, fresh)) : this.places();
+        const allPlaces = this.places();
         for (const id of fitting.ids) {
           if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt, id)) continue;
           if (this.awayProblem(id, fresh)) continue;
@@ -15233,8 +15209,8 @@ ${w.repo ?? ''}
           fittingMachines,
           pickBest: (ids) => {
             const allowed = new Set(ids.map((x) => placeId(x)));
-            const places = heavyLetIn([fresh], workflows ? this.placesFor(personForWork(this.cfg, fresh)) : this.places()).filter((p) => allowed.has(placeId(p.id)));
-            const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), fresh.priority), fresh.id), isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.pair), kind, workflows, first);
+            const places = heavyLetIn([fresh], this.places()).filter((p) => allowed.has(placeId(p.id)));
+            const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), fresh.priority), fresh.id), isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.pair), kind, first);
             return p ? { id: p.pick.id, why: p.why } : undefined;
           },
           unfitSummary: unfitReasons.slice(0, 4).join('; '),

@@ -1021,7 +1021,7 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
 
   The runner's programs come from the official zip, which the script checks by its SHA-256. No registration token is used.
 - **The installer.** ffu's own `tools/ci-runners/install-ffu-runner.ps1` at a pinned commit, fetched with `gh api` (the
-  machine's login, then a GitHub App token, then the person's vault token) and run only when its SHA-256 matches the pin
+  daemon's vault token, w11633, then a GitHub App token, then the person's vault token) and run only when its SHA-256 matches the pin
   (`ADOPT_SCRIPT`). It runs as `powershell.exe -File <script> <labels> -Name <name>` with:
   - `FFU_RUNNER_SKIP_CONFIG=1` (ffu#1492: no token and no `config.cmd`);
   - `FFU_RUNNER_NO_START=1`;
@@ -3641,58 +3641,17 @@ LothDesktop and Beast, not just when BEAST is full").
   measured here. The daemon runs as the machine's own user, so HKCU is that user's Steam. It reads every 2 minutes, and
   also the tail of `<Steam>/logs/connection_log.txt` (connected or not) and the desktop session (locked or not): "Pair
   runs" below.
-- **Work that changes `.github/workflows` goes where its push is allowed** (w1463, Ben: "the harness, not memory, stops this
-  from happening a fifth time", after four pushes of a workflow file were refused for a machine's gh token without the
-  `workflow` scope, the latest w1459's on BEAST; final-factory-agents PR #241). GitHub refuses to create or change a file
-  under `.github/workflows/` with an OAuth or classic token that lacks the `workflow` scope; `repo` does not include it.
-  - **The facts.** Each daemon reads its machine's own gh login (`machine/ghLogin.ts`): `gh auth status --active --hostname
-    github.com --json hosts` (gh 2.71 and later; the text form for an older gh), at start, every 30 minutes, and within a
-    minute of gh's hosts file changing (gh writes it on `gh auth login`, `refresh` and `switch`: a guess, not measured; the 30-minute read covers a change that does not touch it:
-    `$GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh`, `%AppData%\GitHub CLI` on Windows, else `~/.config/gh`). It sends the account,
-    the scope names and where gh found the token (`keyring`, `oauth_token`, `GH_TOKEN`) as `gh_login`; the portal keeps them
-    on the machine record (`Machine.gh`) after `sanitizeGhLogin` (`shared/ghLogin.ts`) has dropped anything that is not
-    GitHub-shaped, so no token, path or gh text can reach a brief or a log through it. The token itself is never asked for
-    (no `--show-token`) and no line of gh's output is logged or sent. *Measured on BEAST (2026-10-18, gh 2.102.0):* `bryding`,
-    `gist, read:org, repo`, no `workflow`; w1452 found the m3's `bryding` login has it. A fine-grained token reports no scopes,
-    so its ability is "unknown". *The first live reports* (the portal's journal after the deploy of 494f867, 2026-10-18
-    15:23-15:30Z): beast `bryding (gist, read:org, repo)`, lothdesktop `Lothsahn (gist, read:org, repo, workflow)`, biscuit
-    "named no github.com account". A gh before `--active` (2.40) answers "unknown flag: --active", so the text form is asked
-    again without it, and a reading it still cannot understand names gh's version and exit code (`readGhLogin`). Biscuit's
-    cause is a guess until its next reading says which gh it runs.
-  - **Where it shows.** `list_machines`: "gh: bryding (gist, read:org, repo; cannot push .github/workflows (no workflow
-    scope))", or "not reported yet" for a daemon from before w1463. Every worker's brief: a "GitHub token:" line saying
-    whether this machine may push `.github/workflows` and, if not, the machines that can and to hand that push on
-    (`ghBriefLine`). The Capacity block's last line: "Next work that changes .github/workflows …: m3 (…)" and each
-    computer's login (`workflowLine`, `server/placement.ts`).
-  - **Placement.** `pickComputer(…, workflows: true)` picks among the computers whose gh may push such a file first, by the
-    usual rules (prefer, avoid, hold, room), and only then any other, saying "its workflow push must go from elsewhere".
-    `start_agent` decides it from the request's title, brief and repo and the start prompt (`changesWorkflows`:
-    ".github/workflows", "workflow file/scope/permission", "change the CI workflow", "main.yml … job"), and its note says
-    when the sandbox's machine lacks the scope and which has it, even when that machine is otherwise the next one. It
-    never refuses or moves anything, like every placement note.
-  - **A person's vault GitHub token** (docs/vault.md section 13, w1031) takes the machine login's place for their work where
-    `machines.githubFromVault` is on: such a machine counts as able for them (`GithubTokens.entryFor`), and the brief names
-    the vault entry instead. Its Workflows permission (required of every vault token, 13.2) cannot be probed without
-    writing, so the brief says what to do if GitHub refuses the push anyway.
-  - **A login GitHub refuses (401)** (w5932): gh 2.102.0 answers an invalid, expired or revoked token with exit 0,
-    `"state":"error"`, an empty login and an error naming "401 Unauthorized" in its JSON form, and "Failed to log in … The
-    token in keyring is invalid." in its text form (measured on BEAST with a made-up token). Both read as "GitHub refused
-    the token (HTTP 401 …)" (`REFUSED_401`, `ghLoginRefused`), and a connected machine with such a reading gets a
-    `WARNING: gh login (w5932)` line in system_status (`ghLoginStatusLines`) and an owners' banner (`ghLoginBanner`, kind
-    `gh-login`). **A 401 over ssh is not a bad login**: on 2026-11-26 the ops worker's `ssh beast 'gh api …'` got
-    "Requires authentication (HTTP 401)" ("The token in default is invalid", the same on 2026-11-08) while beast's daemon
-    read `bryding (gist, read:org, repo, workflow)` at 05:14Z and 06:19Z and a worker's `gh api user` there answered 200.
-    A Windows ssh session with key sign-in cannot read Credential Manager (a Mac's ssh cannot read the login Keychain), so
-    gh sends no token at all; GitHub's "Bad credentials" is the sign of a token that is really refused. Check a machine's
-    gh from its daemon's reading (list_machines) or a worker there, never over ssh. "default" is gh's own name for that
-    case (gh's `TokenForUser` returns `TokenSourceDefault` when neither its keyring nor hosts.yml gave a token), so a
-    reading with that source says `REFUSED_NO_TOKEN` ("gh found no token it could read"), still a refused login with
-    its warning, never `REFUSED_401` (w5546). The ops worker's GitHub route skips the Windows PCs for this reason
-    (docs/ops-worker.md, "Where").
-  - **Fixing a machine:** on it, as its user, `gh auth refresh -h github.com -s workflow` (a browser sign-in); the daemon
-    sees the hosts file change within a minute. Tests: `server/ghLogin.test.ts`, and the w1463 case in
-    `server/orchestrators*.test.ts` (a daemon with a stand-in gh whose output carries a token, through list_machines,
-    start_agent and the brief).
+- **A computer's own gh login is its owner's; FF Factory neither uses nor reports it** (w11633, lothsahn: "Why are you
+  complaining about no local GitHub?  We should only use GitHub from the vault"). The daemon's own git and gh, and every
+  run, use a token from the vault ([vault.md](vault.md) 13.9).
+  - **Where it shows.** `list_machines`: "GitHub: vault-lothsahn-github …abcd from the vault (works)", or "GitHub: NO WORKING
+    VAULT TOKEN (why)" (`vaultGithubLine`, `shared/ghLogin.ts`). A worker's brief names its own token (`ghBriefLine`).
+  - **What is gone** (w1463, w5932): the daemon's reading of `gh auth status`, its `gh_login` message (an older daemon's is
+    dropped), the `gh-login` banner and system_status lines, and the placement rule for work that changes
+    `.github/workflows`. A vault token can push the same files from every computer, so placement has nothing to choose.
+  - **A 401 over ssh is not a bad login** (w5546): a Windows ssh session with key sign-in cannot read Credential Manager, and
+    a Mac's ssh cannot read the login Keychain, so gh there sends no token ("The token in default is invalid", HTTP 401).
+    This still matters for the ops worker's route ([ops-worker.md](ops-worker.md), "Git and GitHub jobs").
 - **Work that needs a Live view goes to BEAST first** (w1600, Ben, 2026-10-19: "can you prioritize beast for stuff that
   needs live view? live view is often too slow"; the w1466 Siege Carapace view had run at about 3 fps on lothdesktop). A
   Live view streams the sandbox editor's game to a person ([live-view.md](live-view.md)), so the editor's machine sets its
