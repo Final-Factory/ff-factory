@@ -1875,7 +1875,8 @@ function countLines(file: string) {
 }
 
 /** The host folders a daemon finds at its start: each a session whose agent may still run. */
-export function hostFolders(root: string): { sessionId: string; dir: string; record?: HostRecord }[] {
+export type HostFolderEntry = { sessionId: string; dir: string; record?: HostRecord };
+export function hostFolders(root: string): HostFolderEntry[] {
   let names: string[] = [];
   try {
     names = fs.readdirSync(root);
@@ -1883,6 +1884,54 @@ export function hostFolders(root: string): { sessionId: string; dir: string; rec
     return [];
   }
   return names.map((n) => ({ sessionId: n, dir: path.join(root, n), record: readJson<HostRecord>(path.join(root, n, 'host.json')) }));
+}
+
+/** How old a kept list may be before a call reads the folders itself. */
+const HOST_LIST_KEEP_MS = 60_000;
+
+/**
+ * w10397: hostFolders for the daemon's regular looks, read off its loop (one held LothDesktop's for 5.6 s, 2026-12-27). A list may
+ * be seconds old: a host started since is in the daemon's own sessions, and one gone since is judged by its process, as before.
+ */
+export class HostFolderList {
+  private had?: { at: number; list: HostFolderEntry[] };
+  private reading?: Promise<HostFolderEntry[]>;
+  private readonly root: () => string;
+
+  constructor(root: () => string) {
+    this.root = root;
+  }
+
+  list(): HostFolderEntry[] {
+    return this.had && performance.now() - this.had.at < HOST_LIST_KEEP_MS ? this.had.list : hostFolders(this.root());
+  }
+
+  /** The list read again, kept for list() meanwhile. Never throws. */
+  refresh(): Promise<HostFolderEntry[]> {
+    return (this.reading ??= this.read().finally(() => (this.reading = undefined)));
+  }
+
+  private async read(): Promise<HostFolderEntry[]> {
+    const at = performance.now();
+    const root = this.root();
+    let names: string[];
+    try {
+      names = await fs.promises.readdir(root);
+    } catch (e) {
+      // Not made yet is none; a folder that cannot be read keeps what is known until a call looks itself.
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return this.list();
+      names = [];
+    }
+    const list = await Promise.all(
+      names.map(async (n) => {
+        const dir = path.join(root, n);
+        const record = await fs.promises.readFile(hostFiles(dir).host, 'utf8').then((t) => JSON.parse(t) as HostRecord).catch(() => undefined);
+        return { sessionId: n, dir, record };
+      }),
+    );
+    this.had = { at, list };
+    return list;
+  }
 }
 
 /** The session's last record a host wrote (state.json), or undefined before its first. */

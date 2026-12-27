@@ -75,7 +75,7 @@ import { heavyBars } from './heavyBar.ts';
 import { HEAVY_WORK_CARRY_ON, HEAVY_WORK_WAIT } from '../shared/workSettings.ts';
 import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, FFU_LONG_SESSION_GB, FFU_WARM_TARGET_MIN_GB, GROWTH_BUILD_GB, GROWTH_WALK_MS, admissionLine, admissionNeedGB, growthNow, judgeAdmission, liveAdmissionMode, measuredBuildGB, pendingGB, targetSizeGB, type SlotGrowth, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
 import { RPC_ENV, TOKEN_ENV, RpcDropped, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
-import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, SLEEPERS_DIR, dropPlace, grantEnds, grantedAt, grantedSlot, keepPlace, leftSlotLine, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleptLately, sleepsInLine, standingRefusal, withSetAsides, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
+import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, SLEEPERS_DIR, dropPlace, grantEnds, grantedAt, grantedSlot, keepPlace, keepSetAsides, keepSleepers, leftSlotLine, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleptLately, sleepsInLine, standingRefusal, withSetAsides, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
 export const FFU_SLOTS_DIR = 'ffu-sandboxes';
@@ -486,6 +486,34 @@ export function readSlotState(root: string): FfuSlotState {
   } catch {
     return { slots: [] };
   }
+}
+
+/**
+ * What a portal says of its workers in the slot line, on file beside the slots (ffuSlotPlaces.ts): the slots it set aside (w11593)
+ * and, while its daemon is linked to it, its sleepers (w10397): a word last heard before that ages. True when a set-aside changed.
+ * Run on the daemon's file-check thread: its writes held LothDesktop's loop for 15.3 s (2026-12-27 09:36Z).
+ */
+export function keepSlotWord(root: string, by: string, owners: NonNullable<CleanupFacts['owners']>, now: number, linked: boolean): { changed: boolean; errors: string[] } {
+  const errors: string[] = [];
+  let changed = false;
+  try {
+    changed = keepSetAsides(slotsBase(root), by, owners, now);
+  } catch (e) {
+    errors.push(`could not keep the slots set aside on file: ${(e as Error).message}`);
+  }
+  if (!linked) return { changed, errors };
+  try {
+    let st: FfuSlotState | undefined;
+    const served = (session: string, since: number) => {
+      st ??= readSlotState(root);
+      const after = (iso?: string) => (Date.parse(iso ?? '') || 0) >= since;
+      return st.slots.some((s) => s.holder === session && after(s.takenAt)) || !!st.released?.some((r) => r.session === session && after(r.at));
+    };
+    keepSleepers(slotsBase(root), by, owners, now, { rank: (id) => sessionPriority({ owners } as CleanupFacts, id), served });
+  } catch (e) {
+    errors.push(`could not keep the sleeping workers' places on file: ${(e as Error).message}`);
+  }
+  return { changed, errors };
 }
 
 /** readSlotState for a caller that deletes by it (w10337): a missing, unreadable or cut-short state throws, never reads as "nobody holds a slot". */

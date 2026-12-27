@@ -83,7 +83,7 @@ import { pinnedSccacheReadyOffLoop, type SccacheReady } from '../server/sccacheR
 import { enforcedShimDir, guardOldShimBin, guardShimModes, pathFenceLine, pathFenceMode, readyShimDir, shimDirFor, shimQuarantineDir, unlinkShimBinLink, watchShimBin, retryShimWrite, type ShimModeGuard } from './pathFence.ts';
 import { isSlotRepo } from './slotRepo.ts';
 import { moveSandboxSidecars } from './sandboxRename.ts';
-import { HANG_WATCH, HOST_PROTOCOL, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPidOf, hostFenced, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
+import { HANG_WATCH, HOST_PROTOCOL, HostFolderList, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPidOf, hostFenced, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
 import { capsModeOf, jobHelper, keepCapsLines } from './workerCaps.ts';
 import { rustBuildJobsEnv } from './rustBuildJobs.ts';
 import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
@@ -212,8 +212,8 @@ import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
-import { SleeperClock, keepSetAsides, keepSleepers } from './ffuSlotPlaces.ts';
-import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, sessionPriority, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase, type FfuSlotState } from './ffuSlots.ts';
+import { SleeperClock } from './ffuSlotPlaces.ts';
+import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
 import { cloneStranger, SandboxWorkers, UNRECORDED, everyWorkerNoted, workersNoted } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
@@ -338,7 +338,7 @@ import { MainRunners } from './mainRunners.ts';
 import type { CiRunnersReport } from '../shared/ciRunnerCounts.ts';
 import { ADMISSION_TAG, LEAVING_RUNS_MAX, askAdmission, reportToParentFull, type LeavingRun, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons, type HostRun } from './childDaemons.ts';
-import { readChildFence } from './childFence.ts';
+import { ChildFenceFile } from './childFence.ts';
 import { projectToolsFlag, projectToolsLogLine, stampedLfsDir, type ProjectToolLooks } from './projectTools.ts';
 import { bringMovedNotes } from './movedNotes.ts';
 import { sharedBench, type BenchSent, type BenchWord } from './sharedBench.ts';
@@ -1314,6 +1314,8 @@ const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a.map(
 
 /** w10397: a start prepared longer ago than this is checked again by runSpec: its folders may have changed since. */
 const PREPARED_RUN_MS = 60_000;
+/** w10397: how long a light child's git goes on with its Low node while that is hashed again off the loop. */
+const GIT_NODE_KEEP_MS = 5 * 60_000;
 interface PreparedRun {
   at: number;
   ports?: string;
@@ -1586,7 +1588,26 @@ export class Daemon {
   }
   private lowCheck(copy: string): string | undefined {
     const copies = this.lowCopiesNow();
+    const passed = this.lowPassed.get(copy);
+    if (passed && Date.now() - passed.at < PREPARED_RUN_MS && copies?.stillThe(passed)) return copy;
     return copies && this.cfg.root ? this.asLowWrite([lowToolsDir(this.lowRoot)], () => copies.check(copy)) : undefined;
+  }
+  /** w10397: the copies lowCheckAsync passed: lowCheck takes one for as long as neither it nor its source was written since. */
+  private readonly lowPassed = new Map<string, { path: string; key: string; at: number }>();
+  /** w10397: lowCheck off the event loop, which the copy's hash alone held for 5.3 s (LothDesktop, 2026-12-27). False: lowCheck must look itself. */
+  private async lowCheckAsync(copy: string): Promise<boolean> {
+    const copies = this.lowCopiesNow();
+    if (!copies || !this.cfg.root) return false;
+    const at = Date.now();
+    const end = this.sharedWrites.begin([lowToolsDir(this.lowRoot)]);
+    try {
+      const passed = await copies.checkAsync(copy);
+      if (passed) this.lowPassed.set(copy, { ...passed, at });
+      else this.lowPassed.delete(copy);
+      return !!passed;
+    } finally {
+      end?.();
+    }
   }
   /** The GitHub App shims and tokens' file (w1519, machine/ghApp.ts), once written. */
   private ghApp?: GhAppSetup;
@@ -1698,6 +1719,10 @@ export class Daemon {
   /** The ledger's facts for the stale-output rules (w459), as the portal last sent them; kept in memory only. */
   private staleCtxOwn?: StaleContext;
 
+  /** w10397: what the parent wrote for this child (childFence.ts), read off the loop. */
+  private readonly childFence = new ChildFenceFile(() => appDirOfConfig(this.cfg));
+  /** w10397: the agent hosts' folders for the regular looks, read off the loop. */
+  private readonly hostList = new HostFolderList(() => this.hostsRoot);
   /**
    * w11545: the daemons that share this worker root (machine/sharedRoot.ts): a full-profile child's parent, and a parent's
    * full-profile child, now or before. What each says holds a folder here holds it for this daemon too, so every rule below
@@ -1708,7 +1733,7 @@ export class Daemon {
   private sharedRootPeers(): SharedRootPeer[] {
     if (this.cfg.parentAdmission) {
       if (!this.cfg.sharedRoot) return [];
-      const parent = readChildFence(appDirOfConfig(this.cfg))?.codeAppDir;
+      const parent = this.childFence.get()?.codeAppDir;
       // No fence file: the parent's folder is not known, and a file that cannot be there says "unknown".
       return [{ file: sharedRootFactsFile(parent ?? path.join(appDirOfConfig(this.cfg), 'no-parent-known')) }];
     }
@@ -2074,6 +2099,7 @@ export class Daemon {
   private peerFolders = '';
   /** w10397: the light folders, then the other daemons' words, read off the loop for all who ask in the next seconds (ownLight needs that order). */
   private async sharedLook(): Promise<void> {
+    if (this.hosted) await this.hostList.refresh();
     await this.light.refresh();
     await this.rootPeers.refresh();
   }
@@ -2224,6 +2250,7 @@ export class Daemon {
    * are read: of two daemons that make one number at the same moment, at least one sees the other and gives it up.
    */
   private async makeOwnLight(id: string): Promise<string> {
+    await this.leavings?.settled(id); // w10397: what an older folder of this number left is out of its way
     // Its claim below must stay on file: no older facts may land on it (w10397).
     await sharedRootFactsSettled(sharedRootFactsFile(appDirOfConfig(this.cfg)));
     if (!this.rootPeers.view() || this.light.onDisk(id) !== false) return this.createLight(id);
@@ -2260,40 +2287,41 @@ export class Daemon {
 
   /**
    * w11593: the slots its portal set aside, on file beside the slots, where the takes of every daemon's workers here see them at
-   * once. A change is reported within a stats pass or two: the portal waits for it before it tells the worker.
+   * once. A change is reported within a stats pass or two: the portal waits for it before it tells the worker. w10397: and its
+   * workers asleep in the slot line (ffuSlotPlaces.ts SLEEPERS_DIR), only while it is linked.
    */
-  private writeSetAsides(): void {
-    if (!this.cfg.root || !this.ownersOwn || fencesAll(this.cfg)) return;
-    try {
-      if (keepSetAsides(path.join(this.cfg.root, FFU_SLOTS_DIR), this.cfg.project ?? 'hub', this.ownersOwn, Date.now())) this.ffuReportAt = 0;
-    } catch (e) {
-      log(`ffu slots: could not keep the slots set aside on file: ${(e as Error).message}`);
+  private writeSlotWord(): void {
+    const { root } = this.cfg;
+    const owners = this.ownersOwn;
+    if (!root || !owners || fencesAll(this.cfg)) return;
+    if (this.slotWordWriting) {
+      this.slotWordAgain = true;
+      return;
     }
-    this.writeSleepers(this.cfg.root, this.ownersOwn);
+    const linked = this.ws?.readyState === WebSocket.OPEN && this.welcomed;
+    this.slotWordWriting = offLoop('keepSlotWord', root, this.cfg.project ?? 'hub', owners, Date.now(), linked)
+      .then(({ changed, errors }) => {
+        if (changed) this.ffuReportAt = 0;
+        for (const e of errors) log(`ffu slots: ${e}`);
+      })
+      .catch((e: Error) => log(`ffu slots: could not keep the portal's word on the slot line on file: ${e.message}`))
+      .finally(() => {
+        this.slotWordWriting = undefined;
+        if (!this.slotWordAgain) return;
+        this.slotWordAgain = false;
+        this.writeSlotWord();
+      });
   }
-
-  /** w10397: its portal's workers asleep in the slot line, on file too (machine/ffuSlotPlaces.ts SLEEPERS_DIR), only while it is linked: a word it last heard before that ages. */
-  private writeSleepers(root: string, owners: Record<string, SessionOwner>): void {
-    if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed) return;
-    try {
-      let st: FfuSlotState | undefined;
-      const served = (session: string, since: number) => {
-        st ??= readSlotState(root);
-        const after = (iso?: string) => (Date.parse(iso ?? '') || 0) >= since;
-        return st.slots.some((s) => s.holder === session && after(s.takenAt)) || !!st.released?.some((r) => r.session === session && after(r.at));
-      };
-      keepSleepers(slotsBase(root), this.cfg.project ?? 'hub', owners, Date.now(), { rank: (id) => sessionPriority({ owners } as CleanupFacts, id), served });
-    } catch (e) {
-      log(`ffu slots: could not keep the sleeping workers' places on file: ${(e as Error).message}`);
-    }
-  }
+  /** w10397: one write at a time, off the loop; a word that comes meanwhile is written after it, as it is then. */
+  private slotWordWriting: Promise<void> | undefined;
+  private slotWordAgain = false;
 
   /** This daemon's own word for the others on this root: never the merged view (machine/sharedRoot.ts). */
   private writeSharedRootFacts(soon = false): void {
     // Its sandboxes are not known yet: the others go by its last word, and keep all once that is old.
     if (this.pool?.listUnread) return;
     if (!this.cfg.root || !(this.cfg.parentAdmission ? this.cfg.sharedRoot : this.children?.hasFullProfile())) return;
-    const hosted = this.hosted ? hostFolders(this.hostsRoot).map((h) => h.sessionId) : [];
+    const hosted = this.hosted ? this.hostList.list().map((h) => h.sessionId) : [];
     // w11679: one a message is on its way to, or whose process starts in a moment, counts as running, or the other daemon takes its folder.
     const coming = [...this.sending.keys(), ...this.comingUpNow()];
     const sessions = [...new Set([...this.entries.keys(), ...hosted, ...coming])];
@@ -5934,11 +5962,11 @@ export class Daemon {
   /** What a clean-up worker may delete is judged by the ledger's facts, not by a list in its brief (server/cleanupFolders.ts, w1379). */
   private cleanupFacts(): CleanupFacts {
     const steady = this.pool.isSettled && !!this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure === 'normal'; // w11648: the usual rules under memory pressure, and while it is not known
-    const sleepersSince = this.sleeperClock.note(steady && this.ws?.readyState === WebSocket.OPEN && this.welcomed, path.join(this.cfg.root ?? '', FFU_SLOTS_DIR), Date.now());
+    const sleepersSince = this.sleeperClock.note(steady && this.ws?.readyState === WebSocket.OPEN && this.welcomed, this.slotAside, Date.now());
     const c = this.cfg;
     const peer = this.rootPeers.view();
     // w3217: a session whose agent host runs counts even with no entry here (one not adopted, or not yet listed).
-    const hosted = this.hosted ? hostFolders(this.hostsRoot).map((h) => h.sessionId) : [];
+    const hosted = this.hosted ? this.hostList.list().map((h) => h.sessionId) : [];
     const sessionIds = [...new Set([...this.entries.keys(), ...hosted, ...(peer?.live ?? [])])].filter((id) => this.sessionLive(id));
     return {
       at: this.olderOf(new Date().toISOString(), peer?.at),
@@ -5993,6 +6021,8 @@ export class Daemon {
 
   /** w11648: since when the portal could have resumed a worker asleep in the slot line. */
   private readonly sleeperClock = new SleeperClock();
+  /** w10397: whether a slot is set aside, as last read (factsLook); what cannot be read counts as one, which only keeps slots longer. */
+  private slotAside = true;
 
   /**
    * w8518 (lothsahn, for w8483): `worker.ts prompt-rules --remove-gone` on this worker install, run by the daemon for a worker
@@ -6052,22 +6082,26 @@ export class Daemon {
       return;
     }
     const file = cleanupFactsFile(appDirOfConfig(this.cfg));
-    try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      // In place, not by rename (w5546 lockout review): a fenced worker's grant on this file (Landlock, by inode) and its
-      // Windows read label stay on the file a rename would replace.
-      // w10397: off the loop (its open alone held LothDesktop's daemon 44.7 s, 2026-12-23 08:11Z)
-      this.factsWriting = offLoop('writeInPlace', file, JSON.stringify(this.cleanupFacts()))
-        .catch((e: Error) => log(`clean-up facts: could not write ${file}: ${e.message}`))
-        .finally(() => {
-          this.factsWriting = undefined;
-          if (!this.factsAgain) return;
-          this.factsAgain = false;
-          this.writeCleanupFacts();
-        });
-    } catch (e) {
-      log(`clean-up facts: could not write ${file}: ${(e as Error).message}`);
-    }
+    // In place, not by rename (w5546 lockout review): a fenced worker's grant on this file (Landlock, by inode) and its
+    // Windows read label stay on the file a rename would replace.
+    // w10397: off the loop (its open alone held LothDesktop's daemon 44.7 s, 2026-12-23 08:11Z), and what it says is read so too
+    this.factsWriting = this.factsLook()
+      .then(() => fs.promises.mkdir(path.dirname(file), { recursive: true }))
+      .then(() => offLoop('writeInPlace', file, JSON.stringify(this.cleanupFacts())))
+      .catch((e: Error) => log(`clean-up facts: could not write ${file}: ${e.message}`))
+      .finally(() => {
+        this.factsWriting = undefined;
+        if (!this.factsAgain) return;
+        this.factsAgain = false;
+        this.writeCleanupFacts();
+      });
+  }
+
+  /** w10397: what cleanupFacts reads from the disk, read off the loop just before. */
+  private async factsLook(): Promise<void> {
+    const { root } = this.cfg;
+    if (this.hosted) await this.hostList.refresh();
+    this.slotAside = root ? await quickLook('slotSetAside', root, Date.now()).catch(() => true) : false;
   }
 
   /** Git Bash's /tmp (Windows): looked up again, and made when something removed it (w603). */
@@ -6580,7 +6614,7 @@ export class Daemon {
     if (this.hosted) {
       this.hostWatch = new HostWatch({
         procs: realHostProcs(),
-        folders: () => hostFolders(this.hostsRoot),
+        folders: () => this.hostList.refresh(),
         protocol: HOST_PROTOCOL,
         followed: (id) => !!this.hostSessions.get(id)?.followed || this.leftHosts.isStarting(id),
         stranger: (id) => this.hostStranger(id),
@@ -8197,7 +8231,7 @@ export class Daemon {
       out.set(id, { sessionId: id, pid: s.hostPid ?? 0, ...(sandbox ? { sandbox } : {}), since: new Date().toISOString() });
     }
     // w11545: a host this daemon could not take over, of a worker its portal does not know: left running, so its sandbox is not free.
-    for (const h of hostFolders(this.hostsRoot)) {
+    for (const h of this.hostList.list()) {
       if (out.has(h.sessionId) || this.hostSessions.get(h.sessionId)?.followed || this.entries.has(h.sessionId) || !h.record || !pidAlive(h.record.pid) || !this.hostStranger(h.sessionId) || this.hostPidReused(h.record)) continue;
       const sandbox = hostPlace(h.dir)?.sandbox;
       if (sandbox) out.set(h.sessionId, { sessionId: h.sessionId, pid: h.record.pid, sandbox, since: h.record.startedAt });
@@ -8963,6 +8997,8 @@ export class Daemon {
     // w10379: first, so no trim takes the caches of a folder whose worker is on its way up (sandboxInUse), then the ones it lacks
     this.startingIn.set(spec.sandbox.toLowerCase(), Date.now() + STARTING_MS);
     this.writeSharedRootFacts();
+    await this.leavings?.settled(spec.sandbox);
+    if (this.cfg.parentAdmission) await this.childFence.fresh();
     await this.startClones(spec.sandbox);
     const root = this.cfg.root;
     const run: PreparedRun = { at: 0, dirs: new Set() };
@@ -8983,6 +9019,9 @@ export class Daemon {
     const dirs = [...(this.shellGroupsOn ? [shellGroupsSlotDir(this.slotMailbox, spec.sandbox)] : []), ...Object.values(testHistoryEnv(root, spec.sandbox))];
     // A folder that cannot be made is runSpec's to try again and to decide on.
     for (const d of dirs) await offLoop('ensureOwnDir', d).then(() => run.dirs.add(d), () => undefined);
+    // Last, so little time passes before runSpec's own lowCheck takes the answer.
+    const copies = [this.low?.claude, isAgyEnv(spec.env) ? this.low?.agy : undefined];
+    for (const copy of copies) if (copy) await step('Low copies were', async () => void (await this.lowCheckAsync(copy)));
     run.at = Date.now();
     this.preparedRuns.set(id, run);
   }
@@ -9730,7 +9769,7 @@ export class Daemon {
   /** The main install's tool locations, for a project's daemon (light w10802, full w11595), which places none of its own; empty for a main daemon. */
   private pinnedToolParents(): { parentRoot?: string; parentAppDir?: string } {
     const parentRoot = this.cfg.parentRoot;
-    const parentAppDir = this.cfg.parentAppDir ?? (this.cfg.parentAdmission ? readChildFence(appDirOfConfig(this.cfg))?.codeAppDir : undefined);
+    const parentAppDir = this.cfg.parentAppDir ?? (this.cfg.parentAdmission ? this.childFence.get()?.codeAppDir : undefined);
     return { ...(parentRoot ? { parentRoot } : {}), ...(parentAppDir ? { parentAppDir } : {}) };
   }
   /**
@@ -10808,6 +10847,7 @@ export class Daemon {
         const copy = await this.lowMakeAsync(process.execPath);
         if (!copy) return this.lowFail('no Low copy of node could be made for this daemon\'s git');
         this.gitNode = { copy, at: Date.now() };
+        void this.lowCheckAsync(copy).catch(() => false);
         makeSharedLockDirs(root);
       }
       // w6284: the slot caches' first tick may have run before the Low node copy its copies need; try what it lacks again now.
@@ -11033,13 +11073,13 @@ export class Daemon {
   private get secretsDirs(): string[] {
     // w8913 S3 (review item 1): a parent's runs are fenced from its children's credentials, and a child's from its parent's
     // and its siblings' (fence.json, which the parent keeps).
-    const more = this.cfg.parentAdmission ? (readChildFence(appDirOfConfig(this.cfg))?.secrets ?? []) : (this.children?.secretsDirs() ?? []);
+    const more = this.cfg.parentAdmission ? (this.childFence.get()?.secrets ?? []) : (this.children?.secretsDirs() ?? []);
     return this.cfg.root ? [...secretsDirs(this.cfg.root, this.cfg.tokenFile), ...more, ...this.loginFiles.closed] : [];
   }
 
   /** The daemon folder whose code runs here: a child daemon runs its parent's (readFenceOnHeld looks at its `app` link). */
   private get fenceCodeDir(): string {
-    return (this.cfg.parentAdmission ? readChildFence(appDirOfConfig(this.cfg))?.codeAppDir : undefined) ?? appDirOfConfig(this.cfg);
+    return (this.cfg.parentAdmission ? this.childFence.get()?.codeAppDir : undefined) ?? appDirOfConfig(this.cfg);
   }
 
   /**
@@ -11475,16 +11515,30 @@ export class Daemon {
   }
 
   /** The Low node a light child's git starts through, hashed again (lowCheck, about 100 ms) at most once a minute. */
-  private gitNode?: { copy: string; at: number; bad?: boolean };
+  private gitNode?: { copy: string; at: number; bad?: boolean; again?: Promise<void> };
   private gitLowNode(): string | undefined {
     if (process.platform !== 'win32' || !this.gitNode) return undefined;
     const n = this.gitNode;
     if (Date.now() - n.at > 60_000) {
+      // w10397: hashed again off the loop while it is still the file that passed; one that no longer passes is checked here, next.
+      const passed = this.lowPassed?.get(n.copy);
+      if (!n.bad && passed && Date.now() - n.at < GIT_NODE_KEEP_MS && this.lowCopies?.stillThe(passed)) {
+        n.again ??= this.lowCheckAsync(n.copy)
+          .catch(() => false)
+          .then((ok) => {
+            n.at = ok ? Date.now() : 0;
+            n.again = undefined;
+          });
+        return n.copy;
+      }
       // Set first: the check's own file work asks for this node again. One that fails is tried again a minute later.
       n.at = Date.now();
       n.bad = true;
       const copy = this.lowCheck(n.copy);
-      if (copy) this.gitNode = { copy, at: Date.now() };
+      if (copy) {
+        this.gitNode = { copy, at: Date.now() };
+        void this.lowCheckAsync(copy).catch(() => false); // so the next one can go off the loop
+      }
     }
     return this.gitNode.bad ? undefined : this.gitNode.copy;
   }
@@ -12150,7 +12204,7 @@ export class Daemon {
   }
 
   private hostOfUnknownFolder(): boolean {
-    return this.hosted && hostFolders(this.hostsRoot).some((h) => !this.entries.get(h.sessionId)?.spec && this.sessionLive(h.sessionId));
+    return this.hosted && this.hostList.list().some((h) => !this.entries.get(h.sessionId)?.spec && this.sessionLive(h.sessionId));
   }
 
   private lowCopiesSaid = '';
@@ -12891,7 +12945,7 @@ export class Daemon {
       case 'resumable':
         this.portals.only.takeResumable(msg);
         this.noteClosed();
-        this.writeSetAsides();
+        this.writeSlotWord();
         this.writeSharedRootFacts();
         this.writeCleanupFacts();
         return;
@@ -12940,7 +12994,7 @@ export class Daemon {
         this.noteWorkers();
         this.resumeRevokesOnce();
         void this.workersOf.look();
-        this.writeSetAsides();
+        this.writeSlotWord();
         this.writeSharedRootFacts();
         this.writeCleanupFacts(); // w10337: with the portal's pool settings and owners at once, not at the next pass
         this.sayUnknownRule();

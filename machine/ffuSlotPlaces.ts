@@ -65,9 +65,10 @@ export function readSetAsides(base: string, now: number): SetAsides {
  */
 export class SleeperClock {
   private from: number | undefined;
-  note(steady: boolean, base: string, now: number): string | undefined {
+  /** `aside`: whether a slot is set aside for a resumed worker now (readSetAsides, read off the daemon's loop: w10397). */
+  note(steady: boolean, aside: boolean, now: number): string | undefined {
     if (!steady) return void (this.from = undefined);
-    if (this.from === undefined || Object.keys(readSetAsides(base, now)).length) this.from = now;
+    if (this.from === undefined || aside) this.from = now;
     return new Date(this.from).toISOString();
   }
 }
@@ -194,15 +195,17 @@ export function keepSleepers(base: string, by: string, owners: NonNullable<Clean
     const slept = Date.parse(own.slotWait ?? '');
     if (!slept || !/^[\w-]+$/.test(session)) continue;
     const granted = Date.parse(own.slotGranted ?? '');
-    if (granted && now >= granted + SLOT_GRANT_MS) continue; // its set-aside ran out: marked awake below
+    // Its set-aside ran out and its portal still brings its resume (server/ffuSlotWait.ts resumeOnItsWay): awake, so it holds back
+    // nobody, and stamped again, so its place outlasts SLEEPER_KEEP_MS.
+    const asleep = !(granted && now >= granted + SLOT_GRANT_MS);
     const was = files.get(session);
     files.delete(session);
     if (o.served(session, slept)) {
       if (was) drop(session);
       continue;
     }
-    const next: SleeperFile = { since: Math.min(slept, was && sleeperStands(was, now) ? was.since : Infinity), at: now, asleep: true, rank: o.rank(session), by };
-    if (was && was.asleep && was.by === by && was.since === next.since && was.rank === next.rank && now - was.at < SLEEPER_STAMP_MS && was.at <= now) continue;
+    const next: SleeperFile = { since: Math.min(slept, was && sleeperStands(was, now) ? was.since : Infinity), at: now, asleep, rank: o.rank(session), by };
+    if (was && was.asleep === asleep && was.by === by && was.since === next.since && was.rank === next.rank && now - was.at < SLEEPER_STAMP_MS && was.at <= now) continue;
     put(session, next);
   }
   for (const [session, x] of files) {

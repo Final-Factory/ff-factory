@@ -4,6 +4,8 @@
 // 2026-12-22 and 2026-12-23), during which it answered nothing. The checks themselves are unchanged: only where they run is.
 import { readHookEnv, readRunnerEnv } from '../machine/hookRestart.ts';
 import { queueTickets } from '../machine/benchQueue.ts';
+import { readSetAsides } from '../machine/ffuSlotPlaces.ts';
+import { keepSlotWord, slotsBase } from '../machine/ffuSlots.ts';
 import { readClaims, writeClaim } from '../machine/memClaims.ts';
 import { ensureOwnDir } from '../machine/ownDir.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry } from '../machine/compileCachePorts.ts';
@@ -12,6 +14,7 @@ import { slotPortsText } from '../machine/compileCache.ts';
 import { pidAlive } from '../machine/pids.ts';
 import { writeInPlace } from '../machine/readFence.ts';
 import { serveChecks } from './checkLane.ts';
+import type { CleanupFacts } from './cleanupFolders.ts';
 import { fenceThread } from './fenceGuard.ts';
 import { isLink, ownFolderUnder, readRegularText } from './fsLink.ts';
 import { makeSessionGit } from './sessionGit.ts';
@@ -31,6 +34,8 @@ const CHECKS = {
   slotPorts: (file: string, root: string, ids: number[]) => slotPortsText(root, ids, portRegistry(file, { lockWaitMs: DAEMON_LOCK_WAIT_MS })),
   // `boot` is the daemon's own (bootFor): this thread never learned the boot anchor
   queueTickets: (lock: string, boot: number | undefined) => queueTickets(lock, pidAlive, boot),
+  keepSlotWord: (root: string, by: string, owners: NonNullable<CleanupFacts['owners']>, now: number, linked: boolean) => keepSlotWord(root, by, owners, now, linked),
+  slotSetAside: (root: string, now: number) => Object.keys(readSetAsides(slotsBase(root), now)).length > 0,
   writeClaim: (root: string, pid: number, leftGB: number, now: number) => writeClaim(root, pid, leftGB, now),
   readClaims: (root: string, now: number, own: number, peers?: number[]) => readClaims(root, { now, own, alive: pidAlive, peers }),
   readClaimsWithPids: (root: string, now: number, own: number, peers?: number[]) => {

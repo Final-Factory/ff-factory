@@ -148,15 +148,36 @@ test('w10895: a tool cache folder slotCaches.ts is still merging from is left to
 
 test('w10895: a tool cache that could not be moved goes at the next pass, at a number within the limit too', async (t) => {
   const r = rig(t, { used: [] });
-  const rename = fs.renameSync;
-  t.mock.method(fs, 'renameSync', () => {
+  const rename = fs.promises.rename;
+  t.mock.method(fs.promises, 'rename', async () => {
     throw Object.assign(new Error('busy'), { code: 'EBUSY' });
   });
   assert.match((await r.l.dropCache('agent2')).kept[0].why, /could not be moved aside \(EBUSY\)/);
   t.mock.restoreAll();
-  assert.equal(fs.renameSync, rename);
+  assert.equal(fs.promises.rename, rename);
   await r.l.sweep(7);
   assert.ok(!fs.existsSync(path.join(r.root, 'cache/slots/agent2')));
+});
+
+test('w10397: a number whose leavings are being moved aside is settled only once they are', async (t) => {
+  const r = rig(t, { used: [] });
+  const rename = fs.promises.rename;
+  let go = () => {};
+  const held = new Promise<void>((done) => (go = done));
+  let begun = () => {};
+  const began = new Promise<void>((done) => (begun = done));
+  t.mock.method(fs.promises, 'rename', async (a: string, b: string) => (begun(), await held, rename(a, b)));
+  const drop = r.l.dropCache('agent2');
+  await began;
+  let settled = false;
+  const wait = r.l.settled('agent2').then(() => (settled = true));
+  await r.l.settled('agent3'); // another number waits for nothing
+  await new Promise((done) => setTimeout(done, 20));
+  assert.equal(settled, false);
+  go();
+  await wait;
+  assert.ok(!fs.existsSync(path.join(r.root, 'cache/slots/agent2')));
+  await drop;
 });
 
 test('w10895: an agent whose folder is not known holds every number, and that is told', async (t) => {

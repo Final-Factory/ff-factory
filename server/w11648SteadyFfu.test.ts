@@ -7,7 +7,7 @@ import { CHILDREN, ChildDaemons } from '../machine/childDaemons.ts';
 import { ADMISSION_TAG, Admission, type MachineHolds } from '../machine/childAdmission.ts';
 import { FFU_COLD_BUILD_GB, FFU_HANDOVER_GB, FFU_WARM_TARGET_MIN_GB, admissionNeedGB, judgeAdmission } from '../machine/ffuSlotAdmission.ts';
 import { ffuSlotMain, readSlotState, releaseSlot, sayTail, slotTarget, slotsReport, takeSlot, waitersAhead, type FfuSlotDeps } from '../machine/ffuSlots.ts';
-import { SleeperClock, keepSetAsides } from '../machine/ffuSlotPlaces.ts';
+import { SleeperClock, keepSetAsides, readSetAsides } from '../machine/ffuSlotPlaces.ts';
 import { FFU_WARM_TARGET_GB, cargoFloorGB, cargoShortOf, ffuSlotFreeOf, ffuSlotsFullOf, steadyFloorGB } from '../shared/capacity.ts';
 import { priorityRank, type FfuSlotView, type FfuSlotsReport } from '../shared/types.ts';
 import { slotTurn, type SlotWait } from './ffuSlotWait.ts';
@@ -175,7 +175,7 @@ test('w11648: the sleepers\' clock starts anew after memory pressure and after a
   const { root } = world(t);
   const base = path.join(root, 'ffu-sandboxes');
   const clock = new SleeperClock();
-  const note = (min: number, steady = true) => clock.note(steady, base, NOW + min * MIN);
+  const note = (min: number, steady = true) => clock.note(steady, Object.keys(readSetAsides(base, NOW + min * MIN)).length > 0, NOW + min * MIN);
   assert.equal(note(0), iso(0));
   assert.equal(note(5), iso(0));
   assert.equal(note(6, false), undefined);

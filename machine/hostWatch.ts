@@ -214,7 +214,7 @@ export interface HostFolder {
 export interface HostWatchDeps {
   procs: HostProcs;
   /** The host folders now (agentHost.ts hostFolders). */
-  folders(): HostFolder[];
+  folders(): HostFolder[] | Promise<HostFolder[]>;
   /** The host protocol this daemon speaks: a host of another one is left alone, as adoptHosts leaves it. */
   protocol: number;
   /** A session this daemon follows (its host runs, starts or is being stopped): never the watch's. */
@@ -261,7 +261,7 @@ export class HostWatch {
     const did: string[] = [];
     try {
       const orphansNow = new Set<string>();
-      for (const h of this.d.folders()) {
+      for (const h of await this.d.folders()) {
         if (this.d.followed(h.sessionId)) continue;
         if (h.record && h.record.hostProtocol !== this.d.protocol) continue;
         const stranger = this.d.stranger?.(h.sessionId);
