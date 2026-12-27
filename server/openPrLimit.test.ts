@@ -625,3 +625,26 @@ test('w11690: a start that keeps failing does not count as never tried, so the n
   }
   assert.ok(n <= 60, `w2 was free after ${n} min`);
 });
+
+test('w11690: one that had its turn is let go at each place though filings take every place and a higher one cannot start', (t) => {
+  const e = minutes(t, 24);
+  putRequests(e.store, [row(1, { priority: 'urgent' }), row(2)]);
+  for (let n = 0; n < 62; n++) e.look(24);
+  for (let c = 0; c < 6; c++) {
+    e.look(25);
+    putRequests(e.store, [row(100 + c)]);
+    assert.ok(e.look(24).includes('w2'), `place ${c}`);
+    e.store.putWork({ ...e.store.work.get(`w${100 + c}`)!, status: 'done' });
+  }
+});
+
+test('w11690: let go again with its computers all away, a request does not wake the dispatcher', async (t) => {
+  const e = await setupOnMachine(t, { autoDispatch: 'live' });
+  putRequests(e.store, [{ id: 'w1', status: 'queued', needs: 'agent', repo: FFU, queuedFor: { at: ago(0), needs: ['pc'] } }]);
+  const agents = e.agents as unknown as { awayProblem: () => string; assessAndRunAutoDispatch(w: WorkItem, trigger: string): Promise<string> };
+  agents.awayProblem = () => 'pc is offline';
+  const assess = () => agents.assessAndRunAutoDispatch(e.store.work.get('w1')!, 'capacity_freed');
+  assert.equal(await assess(), 'wake_model', 'never held on the limit: as before');
+  e.store.putWork({ ...e.store.work.get('w1')!, openPrTurnLogged: true });
+  assert.equal(await assess(), 'handled');
+});
