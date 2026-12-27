@@ -151,6 +151,8 @@ export interface Computer {
   cpuPct?: number;
   /** w11648 (steadyFfu): it runs no FFU build, has a slot to take and its memory pressure is normal: its CPU alone bars no FFU work (forFirstFfu). */
   firstFfuBuild?: true;
+  /** w11648 (steadyFfu): its ffu build slots all stand empty with one to take: FFU work that fits goes there first (emptySlotFirst). */
+  emptyFfuSlot?: true;
   /** w11648: read for that build (forFirstFfu): swampedWhy says nothing. */
   cpuWaived?: true;
 }
@@ -604,7 +606,7 @@ export function slotsOf(p: Computer, kind: NeedKind): number {
 }
 
 /** What decides which work can run on `p` (RoomNow.fit, shared/capacity.ts unfitWhy). */
-export const fitOf = (p: Computer): RoomFit => ({ ...(p.platform ? { platform: p.platform } : {}), ...(p.noTimedRuns ? { noTimedRuns: p.noTimedRuns } : {}), ...(p.noPlayers ? { noPlayers: p.noPlayers } : {}), ...(p.noBuildWork ? { noBuildWork: p.noBuildWork } : {}), ...(p.noNewHeavyWork ? { noNewHeavyWork: p.noNewHeavyWork } : {}), ...(p.noLoadTests ? { noLoadTests: p.noLoadTests } : {}), ...(p.noGpuWork ? { noGpuWork: p.noGpuWork } : {}), ...(p.steam ? { steam: p.steam } : {}), ...(p.desktop ? { desktop: p.desktop } : {}), ...(p.cargoShort ? { cargoShort: p.cargoShort } : {}), ...(p.ffuSlotsFull ? { ffuSlotsFull: p.ffuSlotsFull } : {}), ...(p.ffuSlotFree && !p.noBuildWork && !p.noNewHeavyWork ? { ffuSlotFree: true } : {}), ...(p.ffuSlotsFree !== undefined ? { ffuSlotsFree: p.ffuSlotsFree } : {}), ...(p.playerCache?.entries.length ? { playerCache: p.playerCache } : {}), ...(p.fence ? { fence: p.fence } : {}), ...(p.agentIntegrity ? { agentIntegrity: p.agentIntegrity } : {}), ...(p.agentIntegrityWhy ? { agentIntegrityWhy: p.agentIntegrityWhy } : {}) });
+export const fitOf = (p: Computer): RoomFit => ({ ...(p.emptyFfuSlot ? { emptyFfuSlot: true as const } : {}), ...(p.platform ? { platform: p.platform } : {}), ...(p.noTimedRuns ? { noTimedRuns: p.noTimedRuns } : {}), ...(p.noPlayers ? { noPlayers: p.noPlayers } : {}), ...(p.noBuildWork ? { noBuildWork: p.noBuildWork } : {}), ...(p.noNewHeavyWork ? { noNewHeavyWork: p.noNewHeavyWork } : {}), ...(p.noLoadTests ? { noLoadTests: p.noLoadTests } : {}), ...(p.noGpuWork ? { noGpuWork: p.noGpuWork } : {}), ...(p.steam ? { steam: p.steam } : {}), ...(p.desktop ? { desktop: p.desktop } : {}), ...(p.cargoShort ? { cargoShort: p.cargoShort } : {}), ...(p.ffuSlotsFull ? { ffuSlotsFull: p.ffuSlotsFull } : {}), ...(p.ffuSlotFree && !p.noBuildWork && !p.noNewHeavyWork ? { ffuSlotFree: true } : {}), ...(p.ffuSlotsFree !== undefined ? { ffuSlotsFree: p.ffuSlotsFree } : {}), ...(p.playerCache?.entries.length ? { playerCache: p.playerCache } : {}), ...(p.fence ? { fence: p.fence } : {}), ...(p.agentIntegrity ? { agentIntegrity: p.agentIntegrity } : {}), ...(p.agentIntegrityWhy ? { agentIntegrityWhy: p.agentIntegrityWhy } : {}) });
 
 /**
  * Whether pair run `w` could ever get all its legs at once (w3530): pairRoom over every computer that is online and not held
@@ -879,6 +881,21 @@ function spread(open: Computer[], last: string | undefined, kind: NeedKind): { p
 }
 
 /**
+ * w11648: a computer with `steadyFfu` is to have an FFU build going whenever FFU work waits, so its empty slot is filled before
+ * that work goes anywhere else, whatever the load or the order of the others: on 2026-12-27 m3's one slot stood empty for 33 to
+ * 112 minutes, three times, while work that fits it went to computers with more room. Before placement.avoid too, which keeps
+ * other work off such a computer; never before a hold. With several, the one with the least load.
+ */
+function emptySlotFirst(places: readonly Computer[], prefs: PlacementPrefs): { pick: Computer; why: string } | undefined {
+  const hold = holdOf(prefs);
+  const empty = places.filter((p) => p.emptyFfuSlot && hasRoomFor(p, 'agent') && !hold.has(p.id));
+  if (!empty.length) return undefined;
+  const pick = pickLeastLoaded(empty, ffuLoadOf, false);
+  const avoided = avoidOf(prefs).get(pick.id);
+  return { pick, why: `its ffu build slot stands empty and steady_ffu keeps one building there, so FFU work goes there first${avoided ? `, though it is avoided for other work (${avoided})` : ''} (w11648)` };
+}
+
+/**
  * Where the next piece of new work goes, and why. In order: the first computer in prefs.prefer with room; then the
  * others not avoided, spread by room (w416); then, only when nothing else has room, an avoided one. A held computer
  * (prefs.hold, w1089) is never picked. `kind`: game work needs a game sandbox and an editor's worth of RAM, other work
@@ -918,6 +935,10 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
         return { pick: p.pick, why: `FFU work, and ${usableFull.map((x) => `${x.id}: ${x.ffuSlotsFull ?? x.cargoShort}`).join('; ')}: passed over for a computer with an ffu slot to take; ${p.why}` };
       }
       return p;
+    }
+    if (kind === 'agent' && !live) {
+      const p = emptySlotFirst(places, prefs);
+      if (p) return p;
     }
   }
   const firstKind: FirstKind | undefined = live === true ? 'live' : live || undefined;
@@ -1243,6 +1264,8 @@ export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'b
     if (why) unfit.push({ id, why });
     else ids.push(id);
   }
+  // w11648: an empty slot that is to be building comes first, as pickComputer has it
+  if (w.needs === 'agent' && !w.pair && isFfuCargoWork(w)) ids.sort((a, b) => Number(!!r.fit?.[b]?.emptyFfuSlot) - Number(!!r.fit?.[a]?.emptyFfuSlot));
   // w7548: FFU work leaves a computer whose ffu build slots are all held to one it fits with a slot to take (soft: only then).
   // Not a pair run, whose legs need computers at once. With its room share (shared/workState.ts roomShares), the pass that
   // made against the room older work leaves, so this names the computer its share does (the second of two FFU requests with
