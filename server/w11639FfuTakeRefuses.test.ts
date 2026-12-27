@@ -1,5 +1,5 @@
 import { git } from './ffuSlotsTestKit.ts';
-import { at, commit, commit0, put, read, released, rescue, take, untaken } from './w11639TestKit.ts';
+import { commit, commit0, put, read, released, rescue, take, untaken } from './w11639TestKit.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 

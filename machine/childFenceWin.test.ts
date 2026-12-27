@@ -1,7 +1,8 @@
 /**
- * The live worker-fence tests (childGit.test.ts, fenceGuard.test.ts, childFenceStart.test.ts; w11555; closedFenced.test.ts, w11561) as a signed-in person's daemon runs them on
+ * The live worker-fence tests (childGit.test.ts, fenceGuard.test.ts, childFenceStart.test.ts; w11555) as a signed-in person's daemon runs them on
  * Windows: a Medium token with Administrators deny-only and no privilege but SeChangeNotify. A GitHub runner's own token
  * passes every integrity label, so there they skip, and this is their only run.
+ * Those of closedFenced.test.ts and closedFencedPush.test.ts (w11561) are run by childFenceClosedWin.test.ts (w11727).
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -11,20 +12,12 @@ import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { lowRunner, testsAsDaemon } from '../server/lowRunTest.ts';
 import { tmpDir } from '../server/testTmp.ts';
-import { ELEVATED, fencedSession, win } from './fencedTestKit.ts';
+import { holdsAsDaemon } from './daemonRunTestKit.ts';
+import { fencedSession, win } from './fencedTestKit.ts';
 
-test('the live fence tests hold for an unelevated daemon', { skip: !win && 'needs Windows', timeout: 290_000 }, (t) => {
-  const fenced = fencedSession();
-  if (fenced) return t.skip(fenced);
-  const files = ['childGit', 'fenceGuard', 'childFenceStart', 'closedFenced'].map((n) => path.join(import.meta.dirname, `${n}.test.ts`));
-  const { status, out, err } = testsAsDaemon(tmpDir('w11555-win-', t), files);
-  // Which of them take this file's time (w11727).
-  for (const l of out.split(/\r?\n/).filter((x) => /\(\d{4,}(\.\d+)?ms\)/.test(x))) t.diagnostic(l.trim());
-  assert.equal(status, 0, `${err}\n${out.slice(-12_000)}`);
-  assert.ok(!out.includes(ELEVATED), out);
+test('the live fence tests hold for an unelevated daemon', { skip: !win && 'needs Windows', timeout: 290_000 }, (t) =>
   // One is left out on Windows: the junction swapped again and again (childGit.test.ts).
-  assert.match(out, /^\S+ skipped 1\r?$/m, out);
-});
+  holdsAsDaemon(t, ['childGit', 'fenceGuard', 'childFenceStart'], 1));
 
 /** Runs a diskpart script (elevated only, as a GitHub runner is). */
 const diskpart = (dir: string, lines: string[]) => {
