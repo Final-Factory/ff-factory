@@ -10,6 +10,7 @@ import { DAEMON_TMP_CHILD } from '../server/claudeHome.ts';
 import { clearDeadMounts } from '../server/deadMounts.ts';
 import { readPlain } from '../server/fenceGuard.ts';
 import { isLink, linkTarget } from '../server/fsLink.ts';
+import { journaled } from '../server/cleanupJournal.ts';
 import { PACK_MARK, SAVED_MARK, hasCleanSuffix, removeTree, renameAway, type Unlock } from '../server/renameAway.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { REFUSED_MARK } from './closedCloneRescue.ts';
@@ -558,7 +559,7 @@ async function packOne(d: PackDeps, dir: string, now: () => number, done: { dir:
     if (lost.length) d.log(`${lost.length} links in ${dir} lead to folders that are gone, and Windows does not say where (${lost.slice(0, 5).join(', ')}): the archive has their names only`);
     d.log(`removing ${what}; all of it is in ${archive} (${mb(size)}), checked, with no age limit; docs/self-recovery.md says how to unpack it`);
     try {
-      await removeTree(doomed, process.platform, d.unlock);
+      await journaled({ path: dir, bytes: l.bytes, rule: 'closed-temp-packed', why: `a closed worker's temp folder, packed in ${archive}` }, () => removeTree(doomed, process.platform, d.unlock));
     } catch (e) {
       return `it is saved in ${archive}, but its removal failed half way (${reason(e)}); a later pass removes the rest, ${doomed}`;
     }

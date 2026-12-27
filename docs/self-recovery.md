@@ -1022,6 +1022,12 @@ Now the host guard and every machine daemon clean up by themselves (`server/clea
     then (`removed`, `freedBytes`, before w8603 always 0) and the log line (`text`): on 2026-12-06 m3's and m5's passes cut
     off by deploy restarts showed in no portal log, and finding why took a worker on each machine (`cutOffEntry`,
     `server/cleanup.ts`).
+  - Since w11635 that entry also names what the pass had deleted (`removedAll`: path, size, rule, why, when; at most 1,000,
+    300 in the portal's copy, `removedMore` for the rest). On 2026-12-25 BEAST's cut-off pass had removed 62 items (28.8 GB) and
+    nobody could say which. Each delete is a line in `cleanup-pass-removed.jsonl` beside the marker before it starts
+    (`server/cleanupJournal.ts`; no fsync, so it survives the daemon's end, not a power cut), and a second line when it
+    ends; one with no second line reads "its delete had not ended". A resumed pass goes on with the same list and names the
+    first part's in its own entry (`earlierAll`). A sweep of many entries in one folder is one line, with their number.
   - The summary and the log carry `passMs` and `phasesMs`, which time each step: `regular`, `stale` or `cap`, `own`,
     `listed` (sizing what is kept for a person), `remove` and `ownRemove`.
   - **The `listed` step is bounded** (w8623). It only measures what the pass keeps for a person. On m3 on 2026-12-06 it
