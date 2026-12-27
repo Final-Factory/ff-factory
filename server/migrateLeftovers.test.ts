@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { archiveFiles } from './leftoversArchive.ts';
+import { each } from './leftoversUnused.ts';
 import { compareLeftovers, describe, onlyHere, onlyMasked, recordsIn, removeLeftovers } from './migrateLeftovers.ts';
 
 const SECRET = `ghp_${'b'.repeat(36)}`;
@@ -429,35 +430,41 @@ test('a picture is unused only when it is old and no text of a portal names it',
   then(`uploads/gone1/${PIC(9)}.png`, 'young', '2026-12-10');
   then('uploads/gone1/a-sheet.png', 'a name that is no id');
   then(`uploads/gone1/${PIC(1)}.md`, 'a text');
-  const own = `beast/data/uploads/gone1/${PIC(1)}.png`;
+  const listed = `beast/data/uploads/gone1/${PIC(1)}.png (1.0 kB, 2026-10-01): x`;
   // The list this comparison prints, across two parts of a long text, and a name cut by the parts' border.
   const pad = (n: number) => 'x'.repeat(n);
-  put('data/transcripts/hub1.jsonl', `${event(1, `${own} (1 kB)`)}${pad((1 << 20) - 150)}${own}${pad(2 << 20)}`);
+  put('data/transcripts/hub1.jsonl', `${event(1, `${listed}, no portal has it`)}${pad((1 << 20) - 700)}${listed}${pad(2 << 20)}`);
   put(`${CELL}/transcripts/cell1.jsonl`, `${pad((1 << 20) - 20)}${PIC(2).toUpperCase()}`);
   put('data/transcripts/packed.jsonl.gz', zlib.gzipSync(event(1, `uploads/gone1/${PIC(3)}.png`)));
   put('data/reports/r1.html', `<img src="${PIC(4)}.png">`);
   put('projects/final-factory/config/notes.md', PIC(5));
   // No lasting text of a portal: what the guard deleted, an older generation, the split's undo data, a rule's list.
   put('data/data-guard-deleted.jsonl.1', `${JSON.stringify({ id: 'x', names: [PIC(6)] })}\n`);
-  put('data/work.json.3', { items: [PIC(6)] });
+  put('data/orchestrator-memory/p/plan.old.md', PIC(8));
   put('data/backups/h4/state.json', [PIC(7)]);
   put('data/large-files/list.json', [PIC(7)]);
   // A portal still knows its chat, and that names no picture.
   then(`uploads/hub1/${PIC(1)}.webp`, 'of a chat that is there');
+  then(`uploads/hub1/${PIC(2)}.webp`, 'named by its path');
+  put('review/w1/index.html', `<img src="${PIC(1).replace('1111', '2222')}.png">`);
+  then(`uploads/gone1/${PIC(1).replace('1111', '2222')}.png`, 'on a review page');
+  put('projects/final-factory/agents/x/NOTES.md', PIC(1).replace('1111', '3333'));
+  then(`uploads/gone1/${PIC(1).replace('1111', '3333')}.png`, 'in an agent\'s notes');
   const { l, by } = await look();
   const chat = 'no portal has it, and a chat kept now names it';
   const note = 'no portal has it, and a record or a note kept now names it';
   assert.deepEqual(by, {
     [`${PIC(1)}.png`]: 'unused', [`${PIC(2)}.png`]: chat, [`${PIC(3)}.png`]: chat, [`${PIC(4)}.png`]: note, [`${PIC(5)}.png`]: note,
-    [`${PIC(6)}.png`]: 'unused', [`${PIC(7)}.png`]: 'unused', [`${PIC(8)}.png`]: 'unused',
+    [`${PIC(6)}.png`]: 'unused', [`${PIC(7)}.png`]: 'unused', [`${PIC(8)}.png`]: note, [`uploads/hub1/${PIC(2)}.webp`]: chat,
+    [`${PIC(1).replace('1111', '2222')}.png`]: note, [`${PIC(1).replace('1111', '3333')}.png`]: note,
     [`${PIC(9)}.png`]: 'used in the last 30 days', 'a-sheet.png': 'no portal has it', [`${PIC(1)}.md`]: 'no portal has it',
     [`uploads/hub1/${PIC(1)}.webp`]: 'unused', 'state.json': 'same',
   });
   assert.deepEqual(l.notes, []);
   const text = describe(l, true, 1000).join('\n');
-  assert.match(text, /Would go for good: 5 files.*: 5 pictures and 0 attachments/);
-  assert.match(text, new RegExp(`--seen ${l.seen} --archive 7 --unused 5\\n`));
-  assert.match(text, /only here: 7, unused: 5\. Nothing was changed/);
+  assert.match(text, /Would go for good: 4 files.*: 4 pictures and 0 attachments/);
+  assert.match(text, new RegExp(`--seen ${l.seen} --archive 11 --unused 4\\n`));
+  assert.match(text, /only here: 11, unused: 4\. Nothing was changed/);
 });
 
 test('a longer or an unreadable retention.days keeps the pictures, and a text that cannot be read is told', async () => {
@@ -472,8 +479,11 @@ test('a longer or an unreadable retention.days keeps the pictures, and a text th
   put(config, { ...KEEPS, hostGuard: { cleanup: { mediaDays: 0 } } });
   const before = await look();
   assert.deepEqual(before.l.notes, ['projects/final-factory keeps its own pictures with no time limit (hostGuard.cleanup.mediaDays)']);
+  put('data/transcripts/a.partial.gz', zlib.gzipSync(event(1).repeat(50)).subarray(0, 40));
+  assert.equal((await look()).l.seen, before.l.seen);
   put('data/transcripts/torn.jsonl.gz', zlib.gzipSync(event(1).repeat(50)).subarray(0, 40));
-  const { l } = await look();
+  const { l, by } = await look();
+  assert.match(by[`${PIC(1)}.png`]!, /a text of a portal could not be read to its end/);
   assert.ok(l.notes.includes('it could not be read to its end, so what it names is not known: data/transcripts/torn.jsonl.gz'));
   assert.notEqual(l.seen, before.l.seen);
 });
@@ -487,6 +497,8 @@ test('an attachment is unused only with a whole old record, and when no portal h
   put(`${B}/attachments/index.json`, { records });
   put(`${CELL}/attachments/index.json`, { records: [{ ...records[2], id: 'att_zzzzzzzzzzzz' }] });
   put('data/work.json', { items: [{ id: 'w1', attachments: [id(4)] }] });
+  // The line this comparison prints of an older list of attachments.
+  put('data/transcripts/hub1.jsonl', event(1, `  beast/data/attachments/index.json (1.0 kB, 2026-10-01): 2 records: records/${id(1)}, records/${id(5)}`));
   const { l, by } = await look();
   assert.deepEqual([1, 2, 3, 4, 5, 6, 7].map((n) => by[blob(`file ${n}`)]), [
     'unused', 'used in the last 30 days', 'no portal has it, and a portal\'s list of attachments names it',
@@ -505,11 +517,32 @@ test('unused files go only when --unused says how many, and are not archived', a
   const l = (await compareLeftovers(root))!;
   await assert.rejects(removeLeftovers(root, { seen: l.seen, archive: 1 }), /1 unused .* --unused says 0/);
   await assert.rejects(removeLeftovers(root, { seen: l.seen, archive: 1, unused: 2 }), /--unused says 2/);
-  await assert.rejects(removeLeftovers(root, { seen: l.seen, archive: 2 }), /--archive says 2/);
+  await assert.rejects(removeLeftovers(root, { seen: l.seen, archive: 2, unused: 1 }), /--archive says 2/);
   assert.deepEqual(tree(), before);
   const r = await removeLeftovers(root, { seen: l.seen, archive: 1, unused: 1 });
   const list = JSON.parse(fs.readFileSync(path.join(r.archived!, 'archive.json'), 'utf8')) as { files: { path: string }[] };
   assert.deepEqual(list.files.map((f) => f.path), ['beast/data/transcripts/gone1.jsonl']);
+});
+
+test('--archive with both counts keeps the unused files too', async () => {
+  then(`uploads/gone1/${PIC(1)}.png`, 'picture');
+  then('transcripts/gone1.jsonl', event(1));
+  const l = (await compareLeftovers(root))!;
+  const r = await removeLeftovers(root, { seen: l.seen, archive: 2 });
+  assert.equal(unpacked(path.join(r.archived!, `files/beast/data/uploads/gone1/${PIC(1)}.png.gz`)), 'picture');
+});
+
+test('ids are found whatever the parts a text comes in', async () => {
+  const s = sha('x');
+  const listed = `beast/data/uploads/s/${PIC(3)}.png (1.0 kB, 2026-10-01): x`;
+  const text = Buffer.from(`${PIC(1)} é%2F${s.toUpperCase()}" att_abcdefghijk1/b ${listed} ${'ab'.repeat(3000)} a${PIC(2)} ${listed}beast/data/uploads/s/${PIC(4)}.png`);
+  for (const size of [1, 7, 64, 159, 161, 500, 4095, 4097, 1e6]) {
+    const got: string[] = [];
+    await each((async function* () {
+      for (let i = 0; i < text.length; i += size) yield text.subarray(i, i + size);
+    })(), (i) => got.push(i));
+    assert.deepEqual(got.filter((i) => !/^[ab]+$/.test(i) && !i.startsWith('2f')), [PIC(1), s, 'att_abcdefghijk1', PIC(2), PIC(4)], `in parts of ${size}`);
+  }
 });
 
 test('a picture that a chat names while the archive is made stops the removal', async () => {

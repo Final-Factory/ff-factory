@@ -425,10 +425,10 @@ words. The portal's backups take the archive in, and its secret scrub masks toke
 A picture (`uploads`) or an attachment that no portal has is `unused`, and `--unused M` lets those M go for good instead of into
 the archive, when the retention rule ([docs/retention.md](../../docs/retention.md)) would let it go: its date and its last sending
 are more than `retention.days` ago (the longest of the portals'), and no lasting text of any portal names its id: no chat, request,
-report, note or list of attachments. Anything in doubt is archived. Chats, records, notes and conversations are never `unused`. The
-comparison names, under "To know", each text it could not read to its end and each portal with a longer time of its own for the
+report, note, review page or list of attachments. Anything in doubt is archived: one text that cannot be read to its end keeps them all. Chats, records, notes and conversations are never `unused`. The
+comparison names, under "To know", each such text and each portal with a longer time of its own for the
 pictures or attachments it has. It also measures what the archive would take, says about how much the removal would free, and
-prints the command. Just before the removal all texts are read again: one that names such a file by then stops it.
+prints the command; `--archive` with both counts and no `--unused` keeps the unused files too. Just before the removal every text that changed is read again: one that names such a file by then stops it.
 
 An old login file counts as superseded, and is not kept, when the main portal's own is newer and the portals' files have an
 entry for everything it names (settings that are not empty, logins, keys, machines), or all its sessions expired; the check

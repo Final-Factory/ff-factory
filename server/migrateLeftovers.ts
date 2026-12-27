@@ -19,7 +19,7 @@ import { DELETED_FILE } from './dataGuard.ts';
 import { RECOVERED_DIR, lstat, plainSize } from './h4Files.ts';
 import { guardDeletes } from './h4KeepSettings.ts';
 import { archiveFiles, packedBytes } from './leftoversArchive.ts';
-import { candidate, namedIds, ownTimes, unusedDays, usedBy, type Candidate } from './leftoversUnused.ts';
+import { candidate, ownTimes, Texts, unusedDays, usedBy, type Candidate } from './leftoversUnused.ts';
 import { readTombstone } from './mediaRetention.ts';
 import { redactSecrets } from './secrets.ts';
 import { SECRET_FILES } from './vmMigration.ts';
@@ -155,6 +155,23 @@ function* plainFiles(dir: string, skip: ReadonlySet<string>): Generator<{ file: 
   }
 }
 
+/** Every plain file under `dir`, links not followed, but programs' packages, git's own files and the split's undo data. Fails when a folder cannot be read. */
+function* everyFile(dir: string, skip: ReadonlySet<string>): Generator<string> {
+  let list: fs.Dirent[];
+  try {
+    list = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw e;
+  }
+  for (const e of list) {
+    const file = path.join(dir, e.name);
+    if (skip.has(file) || e.name === 'node_modules' || e.name === '.git' || e.name.startsWith('.h4-')) continue;
+    if (e.isDirectory()) yield* everyFile(file, skip);
+    else if (e.isFile()) yield file;
+  }
+}
+
 /** Folders of data/ that are not a portal's own: the split's undo data and what it recovered, and what --archive kept. */
 const NOT_LIVE = ['backups', 'archive', RECOVERED_DIR];
 
@@ -203,12 +220,18 @@ class Live {
     return false;
   }
 
-  /** Every lasting file of the portals, the chats a data guard may delete too. */
-  *lasting(): Generator<string> {
+  /** Every file of the portals that may name another one: older copies, and the chats a data guard may delete, too. */
+  *texts(): Generator<string> {
+    const dirs = new Set<string>();
+    const skip = new Set<string>();
     for (const r of this.own) {
-      const skip = new Set(NOT_LIVE.map((n) => path.join(r, 'data', n)));
-      for (const top of ['config', 'data']) for (const { file } of plainFiles(path.join(r, top), skip)) yield file;
+      for (const n of NOT_LIVE) skip.add(path.join(r, 'data', n));
+      const cfg = readJson(path.join(r, 'config', 'config.json')) as { review?: { root?: unknown }; standingRoot?: unknown; orchestrator?: { memoryRoot?: unknown } } | undefined;
+      for (const d of ['config', 'data', 'review', 'agents']) dirs.add(path.join(r, d));
+      for (const d of [cfg?.review?.root, cfg?.standingRoot, cfg?.orchestrator?.memoryRoot]) if (typeof d === 'string' && path.isAbsolute(d)) dirs.add(path.resolve(d));
     }
+    const inside = (d: string) => [...dirs].some((o) => o !== d && d.startsWith(o + path.sep));
+    for (const d of dirs) if (!inside(d)) yield* everyFile(d, skip);
   }
 
   /** Whether Claude Code's own folder of a portal has this conversation, grown since or not. */
@@ -505,6 +528,10 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
   if (!live.datas.some((d) => path.resolve(d) === path.join(root, 'data'))) problems.push('the main portal has no data folder: nothing to compare with');
   if (!lstat(path.join(root, 'projects', 'final-factory', 'data'))?.isDirectory()) problems.push('Final Factory\'s own portal has no data folder here: nothing to compare with');
 
+  for (const n of lstat(path.join(root, 'projects'))?.isDirectory() ? fs.readdirSync(path.join(root, 'projects')) : []) {
+    const data = lstat(path.join(root, 'projects', n, 'data'));
+    if (lstat(path.join(root, 'projects', n))?.isSymbolicLink() || data?.isSymbolicLink()) problems.push(`projects/${n} is a link, or its data folder is: it is not compared with`);
+  }
   const liveRecords = new Map<string, Set<string>>();
   const recordsNow = (rel: string) => {
     let s = liveRecords.get(rel);
@@ -528,6 +555,7 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
     }
   };
 
+  const texts = new Texts();
   const attachmentsThen = readJson(path.join(stage, 'beast', 'data', 'attachments', 'index.json'));
   const judge = async (rel: string, file: string, st: fs.Stats): Promise<{ held: Held; why?: string; candidate?: Candidate }> => {
     if (/^(beast|claude)\.manifest\.json$/.test(rel)) return { held: 'tool' };
@@ -579,7 +607,7 @@ export async function compareLeftovers(rootArg: string, now = Date.now()): Promi
     const files: (StageFile & { candidate?: Candidate })[] = [];
     for (const f of list) files.push({ rel: f.rel, bytes: f.st.size, mtimeMs: f.st.mtimeMs, ...(await judge(f.rel, f.file, f.st)) });
     const ids = new Set(files.flatMap((f) => f.candidate?.ids ?? []));
-    const named = await namedIds({ root, portals: live.own, ids, list: () => live.lasting(), open });
+    const named = await texts.named({ root, portals: live.own, ids, list: () => live.texts(), open });
     const days = unusedDays(live.own);
     for (const f of files) {
       if (!f.candidate) continue;
@@ -627,8 +655,9 @@ export async function removeLeftovers(root: string, o: { seen: string; lose?: nu
   const only = onlyHere(l).length;
   const [word, n] = o.archive === undefined ? ['--lose', o.lose ?? 0] : ['--archive', o.archive];
   if (o.archive !== undefined && o.lose !== undefined) throw new Error('nothing was removed: --lose or --archive, not both');
-  if (only !== n) throw new Error(`nothing was removed: ${only} files are only here, and ${word} says ${n}`);
-  const going = unused(l).length;
+  const all = o.archive === only + unused(l).length && o.unused === undefined; // the unused ones too
+  const going = all ? 0 : unused(l).length;
+  if (only !== n && !all) throw new Error(`nothing was removed: ${only} files are only here, and ${word} says ${n}`);
   if (going !== (o.unused ?? 0)) throw new Error(`nothing was removed: ${going} unused pictures and attachments would go for good, and --unused says ${o.unused ?? 0}`);
   const free = () => {
     const s = fs.statfsSync(path.dirname(l.stage));
@@ -639,7 +668,7 @@ export async function removeLeftovers(root: string, o: { seen: string; lose?: nu
   let archived: string | undefined;
   if (o.archive) {
     try {
-      archived = await archiveFiles({ data: path.join(path.resolve(root), 'data'), stage: l.stage, name: archiveName(l.seen), files: onlyHere(l), by: o.by ?? '' });
+      archived = await archiveFiles({ data: path.join(path.resolve(root), 'data'), stage: l.stage, name: archiveName(l.seen), files: all ? l.files.filter((f) => f.held === 'only' || f.held === 'unused') : onlyHere(l), by: o.by ?? '' });
     } catch (e) {
       throw new Error(`nothing was removed: the archive failed: ${(e as Error).message}`);
     }
@@ -686,7 +715,7 @@ export function describe(l: Leftovers, all = false, packed?: number): string[] {
   if (!all && only.length > SHOWN) out.push(`  and ${only.length - SHOWN} more (--all lists them)`);
   const going = unused(l);
   const late = going.filter((f) => f.rel.startsWith('beast/data/attachments/'));
-  if (going.length) out.push('', `Would go for good: ${going.length} files, ${sum(going)}, ${span(going)}: ${going.length - late.length} pictures and ${late.length} attachments.`);
+  if (going.length) out.push('', `Would go for good: ${going.length} files, ${sum(going)}, ${span(going)}: ${going.length - late.length} pictures and ${late.length} attachments. --archive ${only.length + going.length} without --unused would keep them too.`);
   if (all) for (const f of going) out.push(`  ${f.rel} (${size(f.bytes)}, ${day(f.mtimeMs)})`);
   if (l.notes.length) out.push('', 'To know:', ...l.notes.map((n) => `  ${n}`));
   if (only.length) out.push('', `The removal with --archive ${only.length} would keep the files that are only here in ${path.join(path.resolve(l.stage, '../..'), 'data', 'archive', archiveName(l.seen))}.`);
@@ -715,7 +744,7 @@ async function main(argv: string[]) {
     console.error(USAGE);
     process.exit(2);
   }
-  const r = await removeLeftovers(root, { seen: m[2], by: m[1], ...(m[3] === 'archive' ? { archive: Number(m[4]) } : { lose: Number(m[4] ?? 0) }), unused: Number(m[5] ?? 0) });
+  const r = await removeLeftovers(root, { seen: m[2], by: m[1], ...(m[3] === 'archive' ? { archive: Number(m[4]) } : { lose: Number(m[4] ?? 0) }), unused: m[5] === undefined ? undefined : Number(m[5]) });
   if (r.archived) console.log(`Archived ${m[4]} files that were only there, or may be, in ${r.archived}, each compared with its original.`);
   if (Number(m[5] ?? 0)) console.log(`${m[5]} unused pictures and attachments went with it, and are kept nowhere.`);
   console.log(`Removed ${r.stage}: ${r.files} files, by ${m[1]}. The disk has ${size(r.freedBytes)} more free.`);
