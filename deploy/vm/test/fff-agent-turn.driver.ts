@@ -19,7 +19,7 @@ import { z } from 'zod';
 import { AGENT_SOCKET_VAR, agentAccountMode, agentProcessOptions, configureAgentAccount } from '../../../server/agentAccount.ts';
 
 const [step, memory, cwd, earlier] = process.argv.slice(2);
-if (!['turn', 'hang'].includes(step) || !memory || !cwd) throw new Error('usage: fff-agent-turn.driver.ts turn|hang <memory dir> <cwd>');
+if (!['turn', 'resume', 'hang'].includes(step) || !memory || !cwd || (step === 'resume') !== !!earlier) throw new Error('usage: fff-agent-turn.driver.ts turn|hang <memory dir> <cwd>, or resume <memory dir> <cwd> <session>');
 const fail = (why: string): never => {
   console.log(`FAIL: ${why}`);
   process.exit(1);

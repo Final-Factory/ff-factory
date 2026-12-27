@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { NO_CLONE_FILE } from './baseClone.ts';
 import { writeFileDurable } from './durable.ts';
+import { gitSpawnSync, setGitLauncher } from './safeGit.ts';
 
 /**
  * `fffctl base-clone check | save | remove` (w11649): prove that the main portal's clone of the game repo holds nothing
@@ -97,24 +98,28 @@ class Clone {
   constructor(t: BaseCloneTarget) {
     this.t = t;
     this.gitDir = path.join(t.base, '.git');
+    // Every git, safeGit's own look at the clone's config too, runs as the portal's account.
+    const [cmd, ...pre] = t.as ?? [];
+    if (cmd) setGitLauncher(() => ({ cmd, pre, env: { HOME: path.join(t.root, 'home') } }));
   }
 
   /** A command as the portal's account. */
   run(cmd: string[], o: { cwd?: string; input?: string; env?: Record<string, string> } = {}): Out {
-    const [exe, ...args] = [...(this.t.as ?? []), ...cmd];
-    const r = spawnSync(exe, args, {
+    const opts = {
       cwd: o.cwd ?? '/',
       input: o.input ?? '',
-      encoding: 'utf8',
+      encoding: 'utf8' as const,
       maxBuffer: 1024 ** 3,
       env: { ...process.env, ...(this.t.as?.length ? { HOME: path.join(this.t.root, 'home') } : {}), GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_LFS_SKIP_SMUDGE: '1', LC_ALL: 'C', ...o.env },
-    });
+    };
+    const [exe, ...args] = [...(cmd[0] === 'git' ? [] : (this.t.as ?? [])), ...cmd];
+    const r = exe === 'git' ? gitSpawnSync(args, opts) : spawnSync(exe, args, opts);
     return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr || r.error?.message || '' };
   }
 
   /** git in the clone; a failure throws, so that no check passes because git did not answer. */
   git(args: string[], input?: string): string {
-    const r = this.run(['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', this.t.base, ...args], { input });
+    const r = this.run(['git', '-C', this.t.base, ...args], { input });
     if (r.code !== 0) throw new Error(`git ${args[0]} failed in ${this.t.base}: ${r.stderr.trim().split('\n')[0]}`);
     return r.stdout;
   }
@@ -209,9 +214,9 @@ function gameCloneDoubts(t: BaseCloneTarget, c: Clone): string[] {
   if (!isDir(path.join(other, '.git'))) return [`Final Factory's own clone is not at ${other}: this one may be the only one`];
   const [a, b] = [fs.statSync(t.base), fs.statSync(other)];
   if (inside(fs.realpathSync(other), t.base) || (a.dev === b.dev && a.ino === b.ino)) return [`Final Factory's clone ${other} is this same folder`];
-  // Read as a file, so nothing runs in that clone.
-  const r = spawnSync('git', ['config', '--file', path.join(other, '.git', 'config'), '--get', 'remote.origin.url'], { encoding: 'utf8', cwd: '/' });
-  const slug = slugOfUrl(r.stdout ?? '');
+  // Read as a file, so nothing runs in that clone; handed over as text, because the portal's account may not read it.
+  const r = c.run(['git', 'config', '--file', '-', '--get', 'remote.origin.url'], { input: fs.readFileSync(path.join(other, '.git', 'config'), 'utf8') });
+  const slug = slugOfUrl(r.stdout);
   return slug === slugOfUrl(c.t.url) ? [] : [`Final Factory's clone ${other} is of "${slug}", not of ${slugOfUrl(c.t.url)}`];
 }
 
@@ -520,7 +525,7 @@ function main(argv: string[]) {
   const r = removeBaseClone(t, plan, by);
   console.log(`removed: ${base} is an empty folder now (the same one: chats and mounts keep it), for ${by}`);
   console.log(`freed: ${mb(r.freedBytes)} by its size; free on the disk: ${mb(r.availBefore)} before, ${mb(r.availAfter)} after`);
-  console.log('to go back: fffctl base-clone (a fresh clone from GitHub)');
+  console.log('to go back: fffctl base-clone restore --by LOGIN (a fresh clone from GitHub)');
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {

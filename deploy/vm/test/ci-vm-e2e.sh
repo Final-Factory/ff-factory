@@ -790,7 +790,7 @@ g 'sudo fffctl state' | jq -e .baseClone >/dev/null || fail "fffctl state asks t
 g 'sudo fffctl status' | matches -F 'base clone: none, removed on purpose' || fail "fffctl status does not say the clone is gone on purpose"
 g 'sudo systemctl restart fff-portal.service'
 wait_for 120 "the portal answers with no clone" health
-out=$(g "$as_portal node $drv resume $cimem /srv/fff/base $sid 2>&1" | grep -E '^(mode|ok|FAIL)' || true)
+out=$(g "$as_portal node $drv resume $cimem /srv/fff/base $sid 2>&1" || true)
 echo "$out"
 printf '%s\n' "$out" | matches -F "of session $sid reached the model with the first turn in its history" || { agent_journal; fail "a chat from before the removal does not resume after it and a restart: $out"; }
 out=$(probe "$bcl restore --by lothsahn" 2>&1) || fail "base-clone restore: $out"
