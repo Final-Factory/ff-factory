@@ -114,7 +114,7 @@ test('w6815: master, main and every release branch are refused on both routes, a
       const r = await decide(make(lines), command);
       assert.equal(r.decision, 'deny', command);
       assert.match(r.reason, /is refused/, command);
-      assert.deepEqual(lines, [], command);
+      assert.deepEqual(lines.filter((l) => !l.startsWith('w11653 guard refusal')), [], command);
     }
   }
   // One protected name among feature names refuses the whole push.

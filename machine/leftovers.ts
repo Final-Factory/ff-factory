@@ -2649,8 +2649,15 @@ export async function leftoversMain(argv: string[], e: NodeJS.ProcessEnv = proce
   const platform: UnityPlatform = t.platform ?? (process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin');
   if (session && cmd === 'launch' && argv.length > 1) return (await launchForPerson(argv.slice(1), session, e, platform)).code;
   if (!session || !['list', 'end'].includes(cmd)) {
-    process.stdout.write(`usage: ff-leftovers [list|end|launch <program> [args]...|folders [--cache-cost] [--seconds <n>]|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders); --cache-cost also measures the per-agent slot caches' apparent and real (APFS clone) size, a few minutes (w9542). Rows are printed as they are judged; it stops after 90 s (--seconds <n>, 0 for no limit), names each step that stalled and each folder not judged, and exits 3 (w10362)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
+    process.stdout.write(`usage: ff-leftovers [list|end [<pid>...]|launch <program> [args]...|folders [--cache-cost] [--seconds <n>]|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop; with process ids from \`list\`, only those (w11653)\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders); --cache-cost also measures the per-agent slot caches' apparent and real (APFS clone) size, a few minutes (w9542). Rows are printed as they are judged; it stops after 90 s (--seconds <n>, 0 for no limit), names each step that stalled and each folder not judged, and exits 3 (w10362)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
     return help || cmd === 'help' ? 0 : session ? 2 : 1;
+  }
+  // w11653: `end <pid>...` ends only those, and only this session's own.
+  const picked = cmd === 'end' ? argv.slice(1) : [];
+  const badPid = picked.find((a) => !/^[1-9]\d{0,9}$/.test(a));
+  if (badPid !== undefined) {
+    process.stdout.write(`ff-leftovers end: ${badPid} is not a process id, so nothing was ended. \`ff-leftovers list\` shows the ids; \`ff-leftovers end <pid>...\` ends those, \`ff-leftovers end\` all of them.\n`);
+    return 2;
   }
   // w11194: every worker runs this before its DONE, so it is told here again.
   process.stdout.write(`${BEFORE_DONE}\n`);
@@ -2682,7 +2689,15 @@ export async function leftoversMain(argv: string[], e: NodeJS.ProcessEnv = proce
     topBatch = new Set(unityProcesses(procs, platform).filter((u) => u.kind === 'batch').map((u) => u.pid));
     return ownLeftovers(session, procs, env, process.pid, platform, { callers: callerPids(e.FF_LEFTOVERS_CALLERS), born: (pid) => facts.get(pid)?.startedAt, tempRoot, msys });
   };
-  const mine = await scan();
+  let mine = await scan();
+  if (picked.length) {
+    const other = picked.filter((a) => !mine.some((p) => p.pid === Number(a)));
+    if (other.length) {
+      process.stdout.write(`ff-leftovers end: refused, and nothing was ended: pid ${other.join(', ')} is not running from your session (${session}). \`ff-leftovers list\` shows what is.\n`);
+      return 2;
+    }
+    mine = mine.filter((p) => picked.includes(String(p.pid)));
+  }
   const line = (p: Proc) => {
     const born = facts.get(p.pid)?.startedAt;
     const age = born === undefined ? '' : ` up ${ago(Date.now() - born)}`;
@@ -2715,12 +2730,13 @@ export async function leftoversMain(argv: string[], e: NodeJS.ProcessEnv = proce
     killed += left.length;
     await wait(500);
     for (const p of todo) if (!ended.some((x) => x.pid === p.pid && x.cmd === p.cmd)) ended.push(p);
-    todo = await scan();
+    // w11653: with ids named, only those same processes: a pid may be another's by now, and the rest of the session's run on.
+    todo = (await scan()).filter((p) => !picked.length || mine.some((x) => x.pid === p.pid && x.cmd === p.cmd));
   }
   const done = ended.filter((p) => !todo.some((x) => x.pid === p.pid && x.cmd === p.cmd));
-  process.stdout.write(`Ended ${done.length} of ${ended.length} process(es) your session (${session}) started${killed ? ` (${killed} needed SIGKILL)` : ''}:\n${ended.map(line).join('\n')}\n${todo.length ? `Still running:\n${todo.map(line).join('\n')}\n` : 'None is left.\n'}`);
+  process.stdout.write(`Ended ${done.length} of ${ended.length} process(es) your session (${session}) started${killed ? ` (${killed} needed SIGKILL)` : ''}:\n${ended.map(line).join('\n')}\n${todo.length ? `Still running:\n${todo.map(line).join('\n')}\n` : picked.length ? 'The rest of what your session started runs on.\n' : 'None is left.\n'}`);
   // Once their daemons are gone the mounts answer "not connected": take them off, so clean-up can delete the folder.
-  const mountsLeft = (await mountsIn(tempDir)).length ? unmountText(await unmountOwnFuse(tempDir)) : 0;
+  const mountsLeft = !picked.length && (await mountsIn(tempDir)).length ? unmountText(await unmountOwnFuse(tempDir)) : 0;
   return todo.length || mountsLeft ? 1 : 0;
 }
 
