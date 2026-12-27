@@ -130,10 +130,28 @@ export function repo(p: P, dir: string, ...clone: string[]) {
   g(dir, 'clone', '-q', ...clone, `file://${origin}`, w);
   return w;
 }
-export function age(d: string) {
+function setBack(d: string) {
   const when = new Date(Date.now() - 600 * MIN);
-  for (const e of fs.readdirSync(d, { withFileTypes: true })) { const x = path.join(d, e.name); if (e.isDirectory()) age(x); else if (!e.isSymbolicLink()) fs.utimesSync(x, when, when); }
+  for (const e of fs.readdirSync(d, { withFileTypes: true })) { const x = path.join(d, e.name); if (e.isDirectory()) setBack(x); else if (!e.isSymbolicLink()) fs.utimesSync(x, when, when); }
   fs.utimesSync(d, when, when);
+}
+/** What in `d` was written in the last 5 hours, by its path there. */
+export function lately(d: string): string[] {
+  const at = Date.now() - 300 * MIN;
+  return ['', ...(fs.readdirSync(d, { recursive: true }) as string[])].filter((n) => (fs.lstatSync(path.join(d, n), { throwIfNoEntry: false })?.mtimeMs ?? 0) > at).map((n) => n || '.');
+}
+/**
+ * Sets the times in `d` back, again until they hold: on Windows a folder gets a new time when a lock file git deleted really goes, or a
+ * handle on a file closes, after git has returned (w11720, seen once on CI: a clone just made read as written lately).
+ */
+export function age(d: string, quietMs = process.platform === 'win32' ? 100 : 10) {
+  for (let n = 0; ; n++) {
+    setBack(d);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, quietMs);
+    const late = lately(d);
+    if (!late.length) return;
+    assert.ok(n < 50, `written while its times were set back: ${late.slice(0, 5).join(', ')}`);
+  }
 }
 
 export const posix = { skip: process.platform === 'win32' ? 'folder modes do not stop a rename there' : false };

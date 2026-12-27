@@ -892,6 +892,8 @@ test('w10750 watch (a): early conflict detection wakes held PR while keeping que
   await s.run(2, 2);
   assert.equal(s.wakes.length, 1);
   assert.match(s.wakes[0].note, /caught early, before admission/);
+  assert.match(s.wakes[0].note, /python3 tools\/keep_sorted\.py --remerge <files>/);
+  assert.ok(s.lines.includes('ci queue: ffu conflict: route=early pr=Final-Factory/ffu#103 request=w3 woke=w3'), s.lines.join('\n'));
   assert.equal(queueState(s)?.counts?.earlyConflicts, 1);
   assert.equal(queueState(s)?.entries[0]?.earlyWakes, 1);
   assert.equal(queueState(s)?.entries[0]?.since, at(-20 * MIN), 'keeps original queue place');

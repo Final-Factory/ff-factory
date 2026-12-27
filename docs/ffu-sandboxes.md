@@ -300,7 +300,8 @@ before pushing, and the later PR fixes conflicts"). When yours shares files with
 prompt says which and with whom, and a request started after yours on your files is announced to you in a message headed
 "[ffu files shared with work in flight (w5197)]" (asleep on wake_me or blocked_on, you get it with your next wake, w11698).
 Merge `origin/main` into your branch only when it conflicts (`ff-pr push`
-checks and does; w7947), and if the other pull request merged first, resolve the conflicts in yours. Never merge main in
+checks and does; w7947; it runs `tools/keep_sorted.py --remerge` on the conflicted files first, and commits without pushing
+when that settles them all, so you compile and test before the next `ff-pr push`; w11720), and if the other pull request merged first, resolve the conflicts in yours. Never merge main in
 just to refresh CI or before merging: a pull request's run already tests the branch merged with main, and main's batch
 catches the rest (w7947, lothsahn, 2026-12-03: "merge main only on conflict, no up-to-date rule, the main batch catches
 the rest"). The dispatcher's side:
