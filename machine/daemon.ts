@@ -103,7 +103,7 @@ import { type GitRun, isLightId, LightFolders, looseFiles, scanRepos, unsavedWor
 import { DeleteLog, lastCommits } from './deleteLog.ts';
 import { DeleteJournal } from '../server/cleanupJournal.ts';
 import { splitFolderState } from '../shared/folderState.ts';
-import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
+import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
 import { childGitHomeDir, childGitLaunch, runPlaces, socketFenceProblem } from './childGit.ts';
 import { NO_GITHUB_TOKEN, NO_PROJECT_GITHUB, NO_VAULT_GITHUB } from '../shared/ghLogin.ts';
@@ -826,10 +826,11 @@ export interface DaemonConfig {
   closedTempPackMode?: 'off' | 'warn' | 'on';
   /**
    * w11548: this computer's two rules for the projects connected to it (machine/childRuns.ts), copied into each child's file:
-   * every run of a light child fenced to its root or refused; the computer's GitHub login never lent. "warn" (unset) only logs.
+   * every run of a light child fenced to its root or refused; the computer's GitHub login never lent. "warn" (unset) only logs,
+   * "off" does not even log.
    */
-  childFenceMode?: 'warn' | 'on';
-  childGithubMode?: 'warn' | 'on';
+  childFenceMode?: 'off' | 'warn' | 'on';
+  childGithubMode?: 'off' | 'warn' | 'on';
   /** w11556: the same two rules for one project of this computer, over the two above: `{ "<project>": { "childGithubMode": "warn" } }`. */
   childRuleModes?: Record<string, { childFenceMode?: 'warn' | 'on'; childGithubMode?: 'warn' | 'on' }>;
   /**
@@ -2855,7 +2856,7 @@ export class Daemon {
     log(closedTempPackModeLine(cfg.closedTempPackMode));
     const rules = childRulesLine(cfg);
     if (rules) log(rules);
-    if (isChild(cfg) && !lendsNoLogin(cfg)) this.wouldOnce('own git', "this daemon's own git and gh, and its agents' guards, use this computer's logins; childGithubMode \"on\" would leave them the project's token or none");
+    if (isChild(cfg) && !lendsNoLogin(cfg)) this.wouldOnce('childGithubMode', 'own git', "this daemon's own git and gh, and its agents' guards, use this computer's logins; childGithubMode \"on\" would leave them the project's token or none");
     log(unusedSeedModeLine(cfg.unusedSeedMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     // w11583: both files are the root's, so its own daemon's: a full-profile child's "off" would switch them for every worker here.
@@ -8372,7 +8373,7 @@ export class Daemon {
       if (ref.publishedPlayer === true && playerAttachmentOf(ref.name)) {
         // Its cache is a folder workers write, and this daemon unpacks into it outside the fence (w11548).
         if (fencesAll(this.cfg)) throw new Error("this is a project's daemon with light agent folders only: it keeps no game players (w11548)");
-        if (isLightChild(this.cfg)) this.wouldOnce('player', 'a game player for the shared player cache: childFenceMode "on" would refuse it');
+        if (isLightChild(this.cfg)) this.wouldOnce('childFenceMode', 'player', 'a game player for the shared player cache: childFenceMode "on" would refuse it');
         if (!ATTACHMENT_ID.test(ref.id) || path.basename(ref.name) !== ref.name) throw new Error('not an attachment of this portal: its id or name is not plain');
         const root = playerCacheRoot(this.cfg.root);
         if (!root) throw new Error('this computer has no player cache (no worker root and no FF_PLAYER_CACHE): build the player here instead');
@@ -8740,7 +8741,7 @@ export class Daemon {
     const rootFence = spec.sandbox ? this.rootFenceMark() : undefined;
     if (rootFence) launch.rootFence = rootFence;
     else delete launch.rootFence;
-    if (!look && !!spec.sandbox && isLightChild(this.cfg) && !fencesAll(this.cfg) && !carriesFence(launch, !!low, process.platform)) this.wouldOnce(`bare ${info.id}`, `agent ${info.id}: it starts without this computer's worker fence; childFenceMode "on" would fence it or refuse it`);
+    if (!look && !!spec.sandbox && isLightChild(this.cfg) && !fencesAll(this.cfg) && !carriesFence(launch, !!low, process.platform)) this.wouldOnce('childFenceMode', `bare ${info.id}`, `agent ${info.id}: it starts without this computer's worker fence; childFenceMode "on" would fence it or refuse it`);
     return launch;
   }
 
@@ -11968,7 +11969,7 @@ export class Daemon {
     const own = this.cfg.sandboxes?.root ?? path.join(this.cfg.root, 'sandboxes');
     const kept = childPoolSettings(sent, { sandboxRoot: own }) ?? null;
     if (!fencesAll(this.cfg)) {
-      if (sent && kept && kept.root !== sent.root) this.wouldOnce('pool', `its portal named the sandbox folder ${sent.root}: childFenceMode "on" would use this project's own, ${own}`);
+      if (sent && kept && kept.root !== sent.root) this.wouldOnce('childFenceMode', 'pool', `its portal named the sandbox folder ${sent.root}: childFenceMode "on" would use this project's own, ${own}`);
       return sent;
     }
     if (sent && kept && kept.root !== sent.root) log(`its portal named the sandbox folder ${sent.root}: this project's own, ${own}, is used (w11548)`);
@@ -12015,13 +12016,13 @@ export class Daemon {
   }
 
   private leftoverWouldSay(session: string, place: { childFenced?: boolean } | undefined): void {
-    if (isLightChild(this.cfg) && !fencesAll(this.cfg) && !place?.childFenced) this.wouldOnce(`left ${session}`, `agent host ${session}: it carries no mark of the fence; a daemon started with childFenceMode "on" would end it once, and its next message would start it inside`);
+    if (isLightChild(this.cfg) && !fencesAll(this.cfg) && !place?.childFenced) this.wouldOnce('childFenceMode', `left ${session}`, `agent host ${session}: it carries no mark of the fence; a daemon started with childFenceMode "on" would end it once, and its next message would start it inside`);
   }
 
   private readonly wouldSaid = new Set<string>();
-  /** A line for the log, once per `key`: what a rule in "warn" would have done (w11548). */
-  private wouldOnce(key: string, line: string): void {
-    if (this.wouldSaid.has(key) || this.wouldSaid.size >= 2000) return;
+  /** A line for the log, once per `key`: what a rule in "warn" would have done (w11548); none for a rule in "off" (w11556). */
+  private wouldOnce(rule: 'childFenceMode' | 'childGithubMode', key: string, line: string): void {
+    if (childRuleMode(this.cfg[rule]) === 'off' || this.wouldSaid.has(key) || this.wouldSaid.size >= 2000) return;
     this.wouldSaid.add(key);
     log(`${line} (warn only, w11548)`);
   }
@@ -12030,19 +12031,19 @@ export class Daemon {
   private childWouldSay(sent: LaunchSpec, session: string): void {
     try {
       if (!lendsNoLogin(this.cfg) && !hasOwnGithub(withGhToken(sent).env))
-        this.wouldOnce(`gh ${session}`, `agent ${session}: childGithubMode "on" would leave it without a GitHub login: its project sent no token, so today it can use this computer's`);
+        this.wouldOnce('childGithubMode', `gh ${session}`, `agent ${session}: childGithubMode "on" would leave it without a GitHub login: its project sent no token, so today it can use this computer's`);
       const { root } = this.cfg;
       if (!isLightChild(this.cfg) || fencesAll(this.cfg) || !root) return;
       const sandboxRoot = this.cfg.sandboxes?.root ?? path.join(root, 'sandboxes'); // the one "on" keeps to (childPool)
       const gap = this.socketGap(true);
-      if (gap) this.wouldOnce('sockets', `childFenceMode "on" would refuse every agent here: ${gap}`);
+      if (gap) this.wouldOnce('childFenceMode', 'sockets', `childFenceMode "on" would refuse every agent here: ${gap}`);
       const r = fencedChildSpec(sent, { session, project: this.cfg.project, root, sandboxRoot, platform: process.platform });
-      if ('refuse' in r) return this.wouldOnce(`run ${session}`, `agent ${session}: childFenceMode "on" would refuse it: ${r.refuse}`);
-      if (r.movedFrom) return this.wouldOnce(`run ${session}`, `agent ${session}: it runs outside the worker fence today; childFenceMode "on" would run it inside, in ${r.spec.cwd} instead of ${r.movedFrom}, with a new conversation`);
+      if ('refuse' in r) return this.wouldOnce('childFenceMode', `run ${session}`, `agent ${session}: childFenceMode "on" would refuse it: ${r.refuse}`);
+      if (r.movedFrom) return this.wouldOnce('childFenceMode', `run ${session}`, `agent ${session}: it runs outside the worker fence today; childFenceMode "on" would run it inside, in ${r.spec.cwd} instead of ${r.movedFrom}, with a new conversation`);
       const dropped = Object.keys(sent.env ?? {}).filter((k) => !(k in (r.spec.env ?? {})));
-      if (dropped.length) this.wouldOnce(`run ${session}`, `agent ${session}: childFenceMode "on" would drop these variables its portal set: ${dropped.slice(0, 20).join(', ')}`);
+      if (dropped.length) this.wouldOnce('childFenceMode', `run ${session}`, `agent ${session}: childFenceMode "on" would drop these variables its portal set: ${dropped.slice(0, 20).join(', ')}`);
     } catch (e) {
-      this.wouldOnce('failed', `could not tell what the project rules would change: ${(e as Error).message}`);
+      this.wouldOnce('childFenceMode', 'failed', `could not tell what the project rules would change: ${(e as Error).message}`);
     }
   }
 
@@ -12123,7 +12124,7 @@ export class Daemon {
       return;
     }
     const no = isLightChild(this.cfg) ? lightChildRefusal(msg) : undefined;
-    if (no && !fencesAll(this.cfg)) this.wouldOnce(`message ${msg.type}`, `${msg.type}: childFenceMode "on" would refuse it: ${no.refuse}`);
+    if (no && !fencesAll(this.cfg)) this.wouldOnce('childFenceMode', `message ${msg.type}`, `${msg.type}: childFenceMode "on" would refuse it: ${no.refuse}`);
     else if (no) {
       log(`${msg.type}: refused: ${no.refuse}`);
       if (no.reply) this.send(no.reply as unknown as Parameters<Daemon['send']>[0]);

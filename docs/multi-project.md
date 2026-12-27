@@ -247,7 +247,12 @@ projects they name a token, then set the keys to `on` and restart that computer'
 One project can differ from its computer (w11556): `childRuleModes` in the same file goes first for the projects it names, so
 `"childGithubMode": "on", "childRuleModes": { "demo": { "childGithubMode": "warn" } }` turns the rule on for all but
 `demo`, say while its vault has no token. A project or rule it does not name follows the two keys. The computer's daemon logs a
-project's own rules at each start of that project's daemon; a misspelled project id is not logged, so check `project rules: ...`. The
+project's own rules at each start of that project's daemon; a misspelled project id is not logged, so check `project rules: ...`.
+`ops_worker machine_update project_rules` sets it without a hand edit, on Windows, macOS and Linux:
+`demo:fence=on+github=warn`, either rule or both, each `off`, `warn` or `on` (`off` enforces nothing and logs nothing). It is
+merged in: that project's other rule, the other projects and the two keys stay. The update restarts the daemon, and its report
+reads back from `daemon.json`, in two `Project rules` lines, the project's rules, whether it is connected to that computer, and the
+two keys. A successful report without those lines comes from a daemon older than the setting, which ignored it: update again. The
 computer's machine config file never moves any of these keys; an update copies them into it. The first start with the fence rule `on`
 ends each agent still running from before once, and an agent from before the GitHub rule keeps the old logins in its guard until
 its next message, which starts it anew. The start-up line
