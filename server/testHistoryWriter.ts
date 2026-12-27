@@ -21,6 +21,7 @@ function work(m: WriterAsk): unknown {
   if (m.op === 'noteCompileError') return h.noteCompileError(m.repo, m.runId, m.attempt, m.error);
   if (m.op === 'noteMachineKill') return h.noteMachineKill(m.repo, m.runId, m.attempt, m.reason);
   if (m.op === 'noteReruns') return h.noteReruns(m.repo, m.runId, m.attempt, m.reruns);
+  if (m.op === 'noteTempLeak') return h.noteTempLeak(m.repo, m.runId, m.attempt, m.leak);
   if (m.op === 'noteStepTimeout') return h.noteStepTimeout(m.repo, m.runId, m.attempt, m.timeout);
   if (m.op === 'noteEnvironment') return h.noteEnvironment(m.repo, m.runId, m.attempt, m.environment);
   // A missing or empty file records nothing, as on the loop before (ingestArtifact's `if (!xml)`).

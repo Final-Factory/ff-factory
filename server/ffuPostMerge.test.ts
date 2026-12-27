@@ -804,3 +804,24 @@ test('w8162: parseJobs keeps a job with its runner and end, and drops a malforme
     ],
   );
 });
+
+test('w11744: [ffu main RED] says what each red job\'s log says failed, or that the cause is not known', async (t) => {
+  const { people, gh, make } = setup(t);
+  gh.list = [run(180, { status: 'in_progress', conclusion: null })];
+  gh.jobsOf.set(180, [job('test (Windows)', 'failure', { id: 1801 }), job('check-release', 'failure', { id: 1802 })]);
+  const at = '2026-12-27T21:33:21.0Z ';
+  gh.jobLogById = async (_repo, id) =>
+    [
+      '##[group]Run cargo test',
+      ...(id === 1801 ? ['temp leak check: the command left 1 entries in its temp folder /t/ffu-leak-check.Oe3E1Y:', '  ffu-save-unreadable-KPoVyM', 'Make each scratch folder'] : ['plain']),
+      '##[error]Process completed with exit code 1.',
+      '##[group]Run ./golden.sh',
+      'running 1 test',
+      'ffu: the GPU is out of memory (Out of Memory)',
+      'test mesh::tests::an_error ... ok',
+      'test result: ok. 1 passed; 0 failed;',
+    ].map((l) => at + l).join('\n');
+  await make().tick();
+  assert.equal(people.length, 1);
+  assert.match(people[0].text, /What its log says: test \(Windows\): temp leak check: 1 entry left behind: ffu-save-unreadable-KPoVyM; check-release: cause not known\. /);
+});
