@@ -2,6 +2,7 @@
 //   "hello"      → two message chunks, a usage update, end_turn
 //   "tool"       → a tool call that asks permission; on allow it completes, on reject it fails
 //   "shell {…}" → the same with that raw input (w11681)
+//   "unasked {…}" → that tool call, reported without asking, then waits as "slow" does (w11734)
 //   "slow"       → a chunk, then waits for session/cancel and answers stopReason cancelled
 //   "mcp"        → starts the session's first stdio MCP server, lists its tools, and says their names
 //   compaction (w8996): the portal's summary ask → a summary (none when its focus is "nothing"); the seed of the new
@@ -78,6 +79,11 @@ async function prompt(id, p) {
     }
     update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ran ${ran}` } });
     return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (text.startsWith('unasked ')) {
+    update(sid, { sessionUpdate: 'tool_call', ...JSON.parse(text.slice(8)) });
+    await new Promise((r) => (cancel = r));
+    return send({ id, result: { stopReason: 'cancelled' } });
   }
   if (text === 'slow') {
     update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } });

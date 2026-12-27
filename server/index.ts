@@ -522,7 +522,7 @@ const agyDeps = {
 };
 const agyAccounts = new AgyAccounts(agyDeps);
 defaultAgySignIn = (role, person) => {
-  const pin = role === 'dispatcher' || role === 'personal' || role === 'ops' ? cfg.orchestrator.agySignIn : undefined;
+  const pin = role === 'dispatcher' || role === 'personal' ? cfg.orchestrator.agySignIn : undefined;
   if (pin) {
     const got = vault.agyForPin?.(pin);
     if (got) return `Antigravity sign-in ${got.entry.name}`;

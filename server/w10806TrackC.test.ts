@@ -6,7 +6,7 @@ import { checkOpsShell, OPS_PATHS, opsSpawner } from './opsWorker.ts';
 import { checkStandingShell, scanShell } from './standingGuard.ts';
 import { agentProviderFor, checkProviderConfig } from './config.ts';
 import { poolRunEnv, runsOnAgy } from './secrets.ts';
-import { agyQuery, isFencedSpawner, isOpsSpawner } from './agyQuery.ts';
+import { agyQuery, isFencedSpawner, isOpsSpawner, markOpsSpawner } from './agyQuery.ts';
 import { Vault, newKeyText, type VaultContext } from './vault.ts';
 import { removeTmp, tmpDir } from './testTmp.ts';
 
@@ -88,15 +88,12 @@ test('w10806: scanShell keeps heredocs refused for standing agents while not tok
   assert.match(why ?? '', /heredoc/);
 });
 
-test('w10806: ops-worker provider config & sandbox safety block agy and keep ops on Claude inside fff-ops.socket', async (t) => {
-  // Config validation rejects explicit agentProvider.ops = 'agy', while string 'agy' keeps ops on Claude.
-  assert.throws(
-    () => checkProviderConfig({ agentProvider: { ops: 'agy' } }),
-    /agentProvider\.ops cannot be "agy".*fff-ops OS sandbox/,
-  );
+test('w10806: ops-worker: the pool env never hands it an agy of its own, and a spawner without the sandbox one is refused', async (t) => {
+  // w11734: ops may be on agy, by its own route (Agents.opsRun, opsAgyEnv), only inside the fff-ops sandbox.
+  assert.doesNotThrow(() => checkProviderConfig({ agentProvider: { ops: 'agy' } }));
   assert.doesNotThrow(() => checkProviderConfig({ agentProvider: { ops: 'claude', workers: 'agy' } }));
   assert.doesNotThrow(() => checkProviderConfig({ agentProvider: 'agy' }));
-  assert.equal(agentProviderFor({ agentProvider: 'agy' }, 'ops'), 'claude');
+  assert.equal(agentProviderFor({ agentProvider: 'agy' }, 'ops'), 'agy');
   assert.equal(agentProviderFor({ agentProvider: { ops: 'claude', workers: 'agy' } }, 'ops'), 'claude');
 
   // runsOnAgy and poolRunEnv keep ops on Claude even when providerOf returns 'agy'.
@@ -120,8 +117,9 @@ test('w10806: ops-worker provider config & sandbox safety block agy and keep ops
   assert.equal(env.env.CLAUDE_CODE_OAUTH_TOKEN, B1);
   assert.equal(env.env.FF_AGY_BUNDLE, undefined);
 
-  // Defense in depth: opsSpawner is marked and agyQuery refuses to bypass it.
-  const sp = opsSpawner('/nonexistent/ops.sock');
+  // Defense in depth: opsSpawner is marked, and agyQuery refuses a marked spawner that has no sandboxed agy.
+  assert.equal(isOpsSpawner(opsSpawner('/nonexistent/ops.sock')), true);
+  const sp = markOpsSpawner(() => assert.fail('nothing may start'));
   assert.equal(isOpsSpawner(sp), true);
   assert.equal(isFencedSpawner(sp), false);
   const q = agyQuery()({

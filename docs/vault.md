@@ -2228,6 +2228,9 @@ account is held as an **Antigravity CLI (`agy`) sign-in** on his Google AI plan,
 kind **`antigravity`** holds the files `agy` writes when a Google account signs in, sealed like every other entry. The
 section 15 `gemini` key kind stays: no run is given one, and it checks only keys that exist.
 
+**The orchestration worker** (w11734) gets no part of a sign-in: its sandbox holds placeholders, and a proxy in the portal puts
+the real token in ([ops-worker.md](ops-worker.md#on-claude-code-or-on-the-antigravity-cli-w11734)).
+
 **How agy keeps its sign-in** (w8013's research):
 
 - On macOS it keeps it in the Keychain (Windows: Credential Manager) and falls back to a token file when the keychain is

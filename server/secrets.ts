@@ -427,7 +427,7 @@ export function pinnedDispatcherEnv(cfg: Pick<Config, 'claudeAccounts'>, ctx: Va
 }
 
 /** What a machine run starts with (machineRunEnv): its environment, whether it drops the daemon's own credentials, and its account for people. */
-/** w8912: whether a role's sessions run on agy (config agentProvider, handed to the vault context as providerOf). ops stays on Claude (w10806). */
+/** w8912: whether a role's sessions run on agy (config agentProvider, handed to the vault context as providerOf). ops is picked per job instead (w11734: Agents.opsRun, opsAgyEnv). */
 export function runsOnAgy(role: string, ctx: VaultContext | undefined = vaultContext()): boolean {
   if (role === 'ops') return false;
   return !!ctx?.providerOf && (PROVIDER_ROLES as readonly string[]).includes(role) && ctx.providerOf(role as ProviderRole) === 'agy';
@@ -502,6 +502,17 @@ export function agySessionEnv(person: string | undefined, what: string, ctx: Vau
     env.FF_AGY_PATH = agy;
   }
   return { env, account: `Antigravity sign-in ${picked.entry.name} (${picked.entry.owner ?? 'shared'}'s Google account${other ? `, ${person}'s pool setting names ${pool}'s` : ''}, docs/vault.md section 16)` };
+}
+
+/**
+ * w11734: the environment of an ops-worker process on agy: the job's person's Antigravity sign-in, by their pool setting. It names
+ * no agy of the portal's: the only one it may run is the guest's own, inside the fff-ops sandbox (opsSpawner). The bundle stays
+ * in the portal: the sandbox gets placeholders (server/opsAgyProxy.ts).
+ */
+export function opsAgyEnv(person: string, model: string, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } {
+  if (!ctx) throw new PoolHeldError(NO_VAULT);
+  const a = agySessionEnv(person, 'the orchestration worker', ctx, false, model, ctx.poolOf?.(person) ?? person);
+  return { env: { ...hostBaseEnv(), ...a.env }, account: a.account };
 }
 
 /**

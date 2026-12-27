@@ -1,5 +1,5 @@
 import { ISOLATION_VALUES } from './workerIsolation.ts';
-import { execFile } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -14,6 +14,8 @@ import type { Store } from './store.ts';
 import { readProblem, realReadFs, type ReadCtx, type SecretRules } from './secretGuard.ts';
 import { scanShell } from './standingGuard.ts';
 import { markOpsSpawner } from './agyQuery.ts';
+import { startOpsAgyProxy, type OpsAgyProxy } from './opsAgyProxy.ts';
+import { PINNED_AGY } from './uvGhPin.ts';
 import { redactSecrets } from './secrets.ts';
 import type { TimerAuthority } from './timers.ts';
 import type { LinkUpdateFlags, LinkUpdateReport } from './machineProtocol.ts';
@@ -26,7 +28,7 @@ import { PROJECT_RULES_FORM, parseProjectRules } from '../shared/projectRules.ts
 import { MACHINE_ID } from './machineTokens.ts';
 
 /**
- * The orchestration worker (w597, docs/ops-worker.md): ONE Claude Code session with a real shell, for Lothsahn's and
+ * The orchestration worker (w597, docs/ops-worker.md): ONE agent session (Claude Code, or agy since w11734) with a real shell, for Lothsahn's and
  * Ben's own orchestrators only, that lives in the portal VM. No Unity, no game workspace, no git, no downloads: it
  * orchestrates (ssh to the enrolled machines with the portal's key, read-only portal state, machine credentials) and
  * runs anything heavy on the target machine over ssh.
@@ -137,6 +139,8 @@ const DENIED: Record<string, string> = Object.fromEntries([
   ...['eval', 'exec', 'source', '.'].map((c) => [c, 'no eval, exec or source: run the command itself']),
   ['steamcmd', 'Steam is a person\'s'],
   ['fff-vm', 'the host is a person\'s'],
+  // w11734: agy's own commands, first on the PATH of a shell it starts.
+  ...['agy', 'antigravity', 'agentapi'].map((c) => [c, 'no second agent: use your own tools']),
 ]);
 
 /** Prefixes that run the next word as a command. */
@@ -321,7 +325,7 @@ function copyProblem(name: 'scp' | 'sftp', args: string[], read: ReadCtx, rules:
 /** What it may not read: FF Factory's own files and secrets in the VM, and any process's environment. */
 export function opsSecretRules(): SecretRules {
   return {
-    deny: ['/srv/fff', '/etc/fff', '/etc/fff-vm', '/run/credentials', '/root', '/etc/sudoers', '/etc/sudoers.d', '/etc/shadow', '/var/lib/fff-ops', `${OPS_PATHS.home}/.claude/.credentials.json`, `${OPS_PATHS.home}/.ssh`],
+    deny: ['/srv/fff', '/etc/fff', '/etc/fff-vm', '/run/credentials', '/root', '/etc/sudoers', '/etc/sudoers.d', '/etc/shadow', '/var/lib/fff-ops', `${OPS_PATHS.home}/.claude/.credentials.json`, `${OPS_PATHS.home}/.gemini/antigravity-cli/antigravity-oauth-token`, `${OPS_PATHS.home}/.ssh`],
     allow: [],
   };
 }
@@ -618,6 +622,26 @@ export function opsHeader(o: Pick<SpawnOptions, 'args' | 'env'>, version: string
 }
 
 /**
+ * w11734: the header for a run on agy. A launcher from before it knew agy answers ERR (no Agent SDK version in it), and
+ * starts nothing. The sign-in is not in it: `tokenFile` holds placeholders, `proxy` and `ca` are good for this run alone.
+ */
+export function opsAgyHeader(p: Pick<OpsAgyProxy, 'url' | 'ca' | 'tokenFile'>, version = PINNED_AGY.version): string {
+  return `${JSON.stringify({ v: 1, runtime: 'agy', agyVersion: version, args: [], env: {}, tokenFile: p.tokenFile, ca: p.ca, proxy: p.url })}\n`;
+}
+
+/** The MCP relay as the sandbox has it: agyMcpRelay.mjs is under /srv/fff, which fff-ops cannot enter, and so is node. */
+export const opsMcpRelay = (port: number) => ({ command: '/usr/bin/python3', args: ['-I', '-S', '/usr/local/lib/fff/fff-ops-mcp-relay', String(port)] });
+
+/** Whether the VM holds the agy this portal pins for its sandbox (fff-ops-agy installs it): without it the worker runs on Claude. */
+export function opsAgyReady(file = '/usr/local/lib/fff/ops/agy.version', version = PINNED_AGY.version): boolean {
+  try {
+    return fs.readFileSync(file, 'utf8').trim() === version;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Each socket's newest process, settled once its connection is closed at both ends (its Claude Code has exited, or the
  * connection never got going). fff-ops.socket takes one connection at a time (MaxConnections=1) and drops any other the
  * moment it arrives (systemd: "Too many incoming connections (1), dropping connection."), so a new process waits here
@@ -688,14 +712,15 @@ const INTERRUPT = (id: string) => `${JSON.stringify({ type: 'control_request', r
  * has exited. systemd frees the connection a moment after that (it stops the unit first), so a connection dropped
  * without a word is tried again every OPS_SLOT.retryMs until OPS_SLOT.waitMs has passed. The SDK hears of a stop at
  * once; the wait is the next process's.
+ *
+ * w11734: agy starts the same way, in the same unit, through the mark agyQuery looks for (OpsAgyStart).
  */
-export function opsSpawner(socketPath = OPS_PATHS.socket, version = sdkVersion(), connect: (p: string) => net.Socket = (p) => net.createConnection({ path: p, allowHalfOpen: true }), slot = OPS_SLOT) {
-  return markOpsSpawner((o: SpawnOptions): SpawnedProcess => {
+export function opsSpawner(socketPath = OPS_PATHS.socket, version = sdkVersion(), connect: (p: string) => net.Socket = (p) => net.createConnection({ path: p, allowHalfOpen: true }), slot = OPS_SLOT, startProxy: typeof startOpsAgyProxy = startOpsAgyProxy) {
+  const launch = (header: string, signal: AbortSignal | undefined, lastWords: () => string, ended: () => void = () => {}): SpawnedProcess => {
     const ev = new EventEmitter();
     // The SDK writes at once; what it writes waits here until the launcher's OK, then flows to the socket.
     const stdin = new PassThrough();
     const stdout = new PassThrough();
-    const header = opsHeader(o, version);
     let sock: net.Socket | undefined;
     let killed = false;
     let exitCode: number | null = null;
@@ -706,7 +731,7 @@ export function opsSpawner(socketPath = OPS_PATHS.socket, version = sdkVersion()
     let release!: () => void;
     const mine = new Promise<void>((r) => (release = r));
     opsSlots.set(socketPath, mine);
-    void mine.then(() => opsSlots.get(socketPath) === mine && opsSlots.delete(socketPath));
+    void mine.then(() => opsSlots.get(socketPath) === mine && opsSlots.delete(socketPath)).then(ended);
     const deadline = Date.now() + slot.waitMs;
     const finish = (code: number | null, signal: NodeJS.Signals | null, err?: Error) => {
       if (done) return;
@@ -783,7 +808,7 @@ export function opsSpawner(socketPath = OPS_PATHS.socket, version = sdkVersion()
     const hangUp = (s: net.Socket) => {
       if (s.writableEnded || s.destroyed) return;
       stdin.unpipe(s);
-      s.end(INTERRUPT(`ops-stop-${Date.now()}`));
+      s.end(lastWords());
       const t = setTimeout(() => s.destroy(), slot.waitMs);
       t.unref?.();
       s.once('close', () => clearTimeout(t));
@@ -795,7 +820,7 @@ export function opsSpawner(socketPath = OPS_PATHS.socket, version = sdkVersion()
       finish(null, signal);
       if (sock) acked ? hangUp(sock) : sock.destroy();
     };
-    o.signal?.addEventListener('abort', () => stop('SIGTERM'));
+    signal?.addEventListener('abort', () => stop('SIGTERM'));
     return {
       stdin,
       stdout,
@@ -816,13 +841,39 @@ export function opsSpawner(socketPath = OPS_PATHS.socket, version = sdkVersion()
       once: (e: string, l: (...a: unknown[]) => void) => void ev.once(e, l),
       off: (e: string, l: (...a: unknown[]) => void) => void ev.off(e, l),
     } as unknown as SpawnedProcess;
-  });
+  };
+  return markOpsSpawner(
+    (o: SpawnOptions): SpawnedProcess => launch(opsHeader(o, version), o.signal, () => INTERRUPT(`ops-stop-${Date.now()}`)),
+    async ({ bundle, signal }) => {
+      const proxy = await startProxy(bundle);
+      if (signal.aborted) {
+        proxy.close();
+        throw new Error('it was stopped');
+      }
+      // Its input's end is agy's sign to exit; the proxy lasts until it has.
+      return { proc: launch(opsAgyHeader(proxy), signal, () => '', () => proxy.close()) as unknown as ChildProcess, relay: opsMcpRelay };
+    },
+  );
 }
 
 // ---------------------------------------------------------------- the brief
 
-export function opsBrief(ownerName: string | undefined): string {
-  return `
+/** w11734: what an ops process is told when it takes over an open job from the other runtime. */
+export function opsMovedNote(agy: boolean, lastResult: string | undefined): string {
+  const last = (lastResult ?? '').trim().slice(0, 4000);
+  return `\n\n## You take over an open job\nIts earlier turns ran on ${agy ? 'Claude Code' : 'Gemini (the Antigravity CLI)'}, which cannot run now; you do not see them. Check what was already done before you repeat any step that changes something.${last ? ` The last turn ended with:\n${last}` : ''}`;
+}
+
+/** w11734: how the brief's rules read in agy, whose tools have other names and defaults. */
+const OPS_AGY_BRIEF = `
+Your tools here are read_file, write_file, edit_file, run_command and manage_task, and FF Factory's own MCP tools (server "portal"). Where this text says Bash, Read, Write or Edit it means these.
+- Give read_file, write_file and edit_file absolute paths, with no "..". Search with grep or find in run_command.
+- Give every run_command \`WaitMsBeforeAsync\` 10000. A command that goes on after that becomes a task: wait for it with manage_task before you end your turn.
+- Anything not on this list is refused, and the attempt ends your process.
+`;
+
+export function opsBrief(ownerName: string | undefined, agy = false): string {
+  return (agy ? OPS_AGY_BRIEF : '') + `
 ## You are FF Factory's orchestration worker (docs/ops-worker.md)
 You run inside the FF Factory portal's VM (fff, on Loth2400) as \`fff-ops\`, with a real shell. You take jobs only from Lothsahn's and Ben's own orchestrators; each message says whose it is. ${PREFER_TOOLS} ${ownerName ? `The portal's owner is ${ownerName}.` : ''} Your job is orchestration: ssh/scp to machines (beast, lothdesktop, m3, m5, biscuit, new ones), reading portal state, pinning new host keys, and issuing machine credentials and member API keys. Anything heavy runs on the target machine over ssh, never here.
 
@@ -1691,6 +1742,7 @@ export class OpsWorker {
     if (fresh || (opening && !isMidTurn(h.info))) {
       if (h.live) h.stop(true);
       delete h.info.sdkSessionId;
+      delete h.info.otherRuntimeSession; // w11734: nor what the other runtime holds of an earlier job
       this.d.store.putSession(h.info);
       this.d.store.append(OPS_ID, { kind: 'system', text: `A new job from ${person.displayName}'s orchestrator: a fresh conversation.` });
     }
@@ -2132,6 +2184,7 @@ export class OpsWorker {
     if (!isMidTurn(g.h.info)) {
       if (g.h.live) g.h.stop(true);
       delete g.h.info.sdkSessionId;
+      delete g.h.info.otherRuntimeSession;
     }
     this.d.store.append(OPS_ID, { kind: 'system', text: `A new job (${label}) from ${g.person.displayName}'s orchestrator: a fresh conversation.` });
     g.h.info.requestedBy = g.person;
@@ -2275,6 +2328,7 @@ Report to ${person.displayName}, in plain words: whether the project's portal an
     if (!jobOpen) {
       if (h.live) h.stop(true);
       delete h.info.sdkSessionId;
+      delete h.info.otherRuntimeSession; // w11734: nor what the other runtime holds of an earlier job
       this.job = { by: person, at: new Date(this.now()).toISOString(), what: `a timer of ${person.displayName}'s job: ${text.split('\n')[0].slice(0, 100)}`, ...(open.length ? { workIds: open } : {}), ...(authority.readOnly ? { readOnly: true } : {}), ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}) };
       h.info.requestedBy = person;
       this.d.store.putSession(h.info);
@@ -2339,7 +2393,7 @@ Report to ${person.displayName}, in plain words: whether the project's portal an
     const rec = this.recovering ? ' (recovering after portal restart, waiting for previous process to exit)' : '';
     const state = !i ? `never started${rec}` : `${i.status}${h?.live ? '' : ' (no process)'}${rec}, last active ${i.lastActivityAt}, ${i.turns} turn(s), $${i.costUsd.toFixed(2)} so far`;
     const job = this.job ? `job of ${this.job.by.displayName} since ${this.job.at}: ${this.job.what}` : 'no job yet';
-    return `Orchestration worker ${OPS_ID} (portal VM, account fff-ops; not game capacity): ${state}; ${job}. Model ${OPS_LIMITS.model} (or the Default model of the job's person, w8628), effort ${OPS_LIMITS.effort}, $${OPS_LIMITS.budgetUsd} a process, stopped after ${OPS_LIMITS.idleStopMs / 60_000} min idle, a turn interrupted after ${OPS_LIMITS.turnMaxMs / 3_600_000} h. Only Lothsahn's and Ben's own orchestrators message it (ops_worker).`;
+    return `Orchestration worker ${OPS_ID} (portal VM, account fff-ops; not game capacity): ${state}; ${job}. ${i?.runtime === 'agy' ? 'On Gemini through the Antigravity CLI' : 'On Claude Code'} at its last start; model: the pick of the job's person's Workers list that their Account pool can run (w11734), effort ${OPS_LIMITS.effort}, $${OPS_LIMITS.budgetUsd} a process, stopped after ${OPS_LIMITS.idleStopMs / 60_000} min idle, a turn interrupted after ${OPS_LIMITS.turnMaxMs / 3_600_000} h. Only Lothsahn's and Ben's own orchestrators message it (ops_worker).`;
   }
 
   /** Its line for list_sandboxes and list_machines: a group of its own, never counted as game capacity. */

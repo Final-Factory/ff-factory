@@ -1,0 +1,4 @@
+# shellcheck shell=bash
+# fff-ops-shell-env (w11734, docs/ops-worker.md): BASH_ENV of the orchestration worker's Antigravity CLI: each bash it starts
+# for a command reads this first and drops what only agy itself needs, so no command has the proxy to Google.
+unset HTTPS_PROXY NO_PROXY AGY_CA_CERT AGY_CLI_FORCE_FILE_TOKEN_STORAGE ANTIGRAVITY_LS_ADDRESS FF_MCP_RELAY_KEY BASH_ENV
