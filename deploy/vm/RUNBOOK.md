@@ -390,6 +390,23 @@ date" runs it too, for the running release. A rollback goes back to the older co
 system setup, except `fff-portal.service`: the older release's own unit goes back with a daemon-reload, because it says
 how that code gets its vault key (`OpenFile=` since w5506, `LoadCredential=` before; [docs/vault.md](../../docs/vault.md)).
 
+### What the cut-over leaves
+
+The copy of BEAST's data it pulled stays in `/srv/fff/migrate/stage` (2.3 GB in December 2026), with BEAST's logins and
+tokens of that day. Only another `fffctl migrate` would use it: no backup, and nothing of Final Factory's split
+(`fffctl migrate-h4`) or its rollback, reads it. Compare it with the portals, then remove it (w11650):
+
+```bash
+sudo fffctl migrate --leftovers          # read only; --all lists every file that is nowhere else
+sudo fffctl migrate --remove-leftovers --by <login> --seen <ID it printed> [--lose <N files only there>]
+```
+
+A file counts as held when a portal has the same file, all its lines or all its records, or deleted it by its own rules;
+Claude Code's own file of a conversation counts as held when a portal has that chat's history. The split's backups under
+`data/backups` do not count: they go one day too. The removal compares again first, and removes nothing when anything
+differs from what was seen, when it finds a link, a mount or another disk in the folder, or while a dry run or a split is
+pending. It touches nothing else in `/srv/fff/migrate`.
+
 ### Rollback
 
 `sudo fffctl rollback` (or an update that fails its health check) goes back to the previous release as above. Across
