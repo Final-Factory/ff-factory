@@ -951,6 +951,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
 | `ci` | the pull request, "owner/repo#123" | none of its checks is still running (it says which failed: a failed, timed-out or cancelled run is finished too; runs that were only cancelled are told "cancelled, not failed", and a repo-wide CI hold parks the wait, w7945, "A repo-wide CI hold"), or it merged or closed (`gh pr view`, at most every 2 minutes, w846; where GitHub refuses the checks, its head commit's Actions runs, w829). Checks it cannot read for 15 minutes clear it too, and its worker looks itself | 6 hours: it clears, and its worker looks at the hung run (w1094) |
 | `pr` (w754) | the pull request, "owner/repo#123" | it MERGED (`gh pr view`, at most every 2 minutes). Closed without merging: it asks its requester. For "wait for #1291 to merge"; `ci` also clears when the checks finish unmerged, and a request closes later than its PR merges | 7 days |
 | `steam` (w2459) | none | the fleet has as many pool computers signed in to different Steam accounts as the pair run has legs (busy and offline ones count), or the request is no pair run that needs Steam (`steamPairShort`, [machines.md](machines.md) "Pair runs"). Set by FF Factory itself, never asked for: a Steam pair run is Blocked on it, not Queued, when the fleet lacks the computers; the gate names each computer and what it lacks | 7 days |
+| `openprs` (w11690) | the repository | the repository has fewer open pull requests than `placement.openPrLimit` and it is the request's turn; only FF Factory sets it ("The open pull request limit", below) | never |
 
 The stuck times are judgments (`shared/blockers.ts` `BLOCKER_STUCK_MS`): a CI run takes minutes to an hour; a lock held
 a day is a run that never ended; a machine away three days is down, not asleep; a weekly usage limit resets within 7
@@ -1733,6 +1734,34 @@ state with its count above the list: any number can be on at once, and the list 
 "All" or "Clear" turns them off. Each list's choice is kept in the browser (localStorage) across reloads (Lothsahn: "I'd
 like to be able to select multiple types"). Each row's state and reason follow its workers live.
 A Working row names the machine its working workers run on, after its id and before its people (w1104, lothsahn: "show which machine working runs are running on after the work item number and before the user"): `WorkLive.machines`, each machine once, the machine part of "<machine>/<slot>"; no other state shows one. An FFBox dev request reads "<operator> (FFBox)" in the row (w1105), and its detail names the operator once (no "reported by", no "for" when it is the same person) with a short "untrusted" marking (`shared/workLabels.ts`).
+
+### The open pull request limit
+
+Automatic placement starts an unstarted request only while its repository has fewer open pull requests than its limit
+(w11690, lothsahn, 2026-12-27: "Let's do your recommendations including limiting the number of open prs"), so finished
+work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrators.openPrPass` holds and releases.
+
+- **The setting** is `placement.openPrLimit`, live through `set_app_config`: a repository to a whole number from 1 to 500,
+  or `"off"`. Unset, `Final-Factory/ffu` has 25 and no other repository has a limit. For example
+  `{ "Final-Factory/ffu": 40 }` raises it and `{ "Final-Factory/ffu": "off" }` ends it. The game repository is refused. A
+  request that names no repository counts as FFU work when it reads as FFU work.
+- **Never held**: a crash, hang or desync; a fix for a broken main; a request for the game repository; a request that
+  started work waits on, directly or through others (its gates, its pair runs and timed legs); a request that ever had a
+  worker; a disk clean-up. A high priority alone does not exempt a request.
+- **A held request is Blocked** on an `openprs` gate that gives the count and the limit, in `list_work` and on the
+  dashboard. It never stalls. A request blocked on something else keeps that gate alone, and meets the limit when it clears.
+- **Room** is the limit, less the open pull requests, less the starts whose pull request is still to come: a start under
+  way, a request started in the last 24 hours with no pull request, and one whose pull request is newer than the count. So
+  one merge frees one start. Places go by priority, then age. A request free to start for 30 minutes that found no computer
+  stops keeping the next one from trying.
+- **The count** is read by the CI metrics collector (`server/ciMetricsCollect.ts`) at its look every 5 minutes, one page
+  after another with ETags, and kept in the test history database. With no count, or one over an hour old, one request
+  starts every 15 minutes until a new count comes: work never stops for good and never all starts at once. The portal's log
+  says so and why ("open pull request limit: ..."). A portal without the collector holds nothing.
+- **Starting one anyway**: "Start now" on the dashboard, or `override_gate` with the person's words on `start_agent`,
+  `message_agent` or `decide_work queue`. It passes the limit for that request only.
+
+The 24 hours, 30 minutes, hour and 15 minutes are judgments, constants at the top of `server/openPrLimit.ts`.
 
 ### A repo-wide CI hold (w7945)
 

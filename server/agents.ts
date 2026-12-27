@@ -2,6 +2,7 @@ import { movedChatBrief } from '../shared/movedChat.ts';
 import { PORTAL_REPO } from '../shared/portalWork.ts';
 import { projectLinkText } from '../shared/projectLink.ts';
 import { TEMP_ERASED_RULE } from './saidDone.ts';
+import { OpenPrHeld } from './openPrLimit.ts';
 import { AutoDispatchTracker, assessWork, autoDispatchMode, autoDispatchPrompt, earlyDeferReason, type AutoDispatchAssessContext, type AutoDispatchEarlyContext, type AutoDispatchPlan, type AutoDispatchTrigger } from './autoDispatch.ts';
 import { agentOthersLine } from './machineCensus.ts';
 import { capacityOf } from './computerCapacity.ts';
@@ -1530,6 +1531,7 @@ export class Agents {
       holdReadback: (machine) => this.holdReadbackOf(machine),
       holdAskState: (a) => this.holdAskState(a),
       autoDispatch: this.autoDispatch,
+      startUnderWay: (id) => this.startUnderWay(id),
       autoAssessAndRun: (w, trigger) => this.assessAndRunAutoDispatch(w, trigger),
       autoAssess: (w, trigger) => this.assessAutoDispatch(w, trigger),
       autoAssessOnce: (fn) => this.assessOnce(fn),
@@ -11634,6 +11636,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             // when the gates clear and it is resumed. A message_agent would also mark it active and drop the gates.
             const gated = item ? this.orchestrators.gateProblem(item, override_gate) : undefined;
             if (gated) throw new Error(`${gated} What people write to it meanwhile is kept with the request and goes to its worker when it resumes.`);
+            if (item) this.openPrRefusal(item, override_gate);
             // A request the worker is not on is new work on its computer (w1643): it follows placement.minPriority there, while
             // the requests the worker already has go on.
             const reserved = item && !linked ? this.reservedProblem(w.info.machineId, item) : undefined;
@@ -14965,6 +14968,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       if (problem) throw new Error(problem);
       const gated = this.orchestrators.gateProblem(w, a.override_gate);
       if (gated) throw new Error(gated);
+      this.openPrRefusal(w, a.override_gate);
       const repeats = this.orchestrators.blockingOverlaps(w);
       if (repeats.length && !override) {
         throw new Error(
@@ -15400,6 +15404,13 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     return () => this.runAutoDispatchPlan(fresh, plan, prompt, trigger);
   }
 
+  /** w11690: refuses a start of `w` over its repository's limit on open pull requests; a person's override passes it for good. */
+  private openPrRefusal(w: WorkItem, override: string | undefined) {
+    if (override?.trim()) this.orchestrators.passOpenPrLimit(w, `a person ("${override.trim().slice(0, 120)}")`);
+    const held = this.orchestrators.openPrStart(w);
+    if (held) throw new OpenPrHeld(`${w.id} is not started: ${held} (w11690). It starts by itself when there is room; start it now only on a person's own word to start this request: override_gate, with their words.`);
+  }
+
   /** Carries out what assessAutoDispatch planned: the start or the queueing. */
   private async runAutoDispatchPlan(fresh: WorkItem, plan: Extract<AutoDispatchPlan, { decision: 'start' | 'queue' }>, prompt: string, trigger: AutoDispatchTrigger): Promise<'handled' | 'wake_model'> {
     if (plan.decision === 'start') {
@@ -15419,6 +15430,10 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
         // w11131/w11318: starts planned with it took the seats or ffu build slots: a request already Queued stays so until the next frees.
         if ((e instanceof AtAgentLimit || e instanceof FfuSlotsFull) && trigger === 'capacity_freed') {
           this.autoDispatch.recordLiveOutcome(fresh.id, 'queued', e.message);
+          return 'handled';
+        }
+        if (e instanceof OpenPrHeld) {
+          this.autoDispatch.recordLiveOutcome(fresh.id, 'held', e.message);
           return 'handled';
         }
         this.autoDispatch.recordLiveOutcome(fresh.id, 'fallback', (e as Error).message);

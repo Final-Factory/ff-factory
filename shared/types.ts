@@ -3436,6 +3436,8 @@ export interface WorkItem {
    * such a worker its work here is over (Agents.workOver), so a check-in it set before the move no longer pins its sandbox.
    */
   movedOff?: Record<string, string>;
+  /** w11690: a person asked to start it by name, past its repository's limit on open pull requests (placement.openPrLimit). */
+  openPrPass?: { at: string; by: string };
   /**
    * Sessions a message for a worker it had been moved off put on it beside another worker still on it (w8545, w8661:
    * Orchestrators.markRescue, from Agents.startFreshSession or the same session put back), session id to when: a
@@ -3775,10 +3777,10 @@ export interface WorkPr {
  * (the nightly lab.lock), a time, the CI checks of a pull request, (w754) a pull request merging, or (w2459) enough
  * computers signed in to Steam for a pair run that needs it.
  */
-export type WorkBlockerKind = 'request' | 'deploy' | 'machine' | 'usage' | 'lock' | 'time' | 'ci' | 'pr' | 'steam' | 'worker' | 'disk' | 'ffuslot';
-export const WORK_BLOCKER_KINDS: readonly WorkBlockerKind[] = ['request', 'deploy', 'machine', 'usage', 'lock', 'time', 'ci', 'pr', 'steam', 'worker', 'disk', 'ffuslot'];
-/** The kinds decide_work block may set: `steam` (w2459) and `worker` (w2476) only FF Factory sets, `ffuslot` (w10898) only a worker's blocked_on, so it stays out of the dispatcher's always-loaded schema. */
-export const SET_BLOCKER_KINDS: readonly WorkBlockerKind[] = WORK_BLOCKER_KINDS.filter((k) => k !== 'steam' && k !== 'worker' && k !== 'ffuslot');
+export type WorkBlockerKind = 'request' | 'deploy' | 'machine' | 'usage' | 'lock' | 'time' | 'ci' | 'pr' | 'steam' | 'worker' | 'disk' | 'ffuslot' | 'openprs';
+export const WORK_BLOCKER_KINDS: readonly WorkBlockerKind[] = ['request', 'deploy', 'machine', 'usage', 'lock', 'time', 'ci', 'pr', 'steam', 'worker', 'disk', 'ffuslot', 'openprs'];
+/** The kinds decide_work block may set: `steam` (w2459) and `worker` (w2476) only FF Factory sets, `ffuslot` (w10898) only a worker's blocked_on, so it stays out of the dispatcher's always-loaded schema. `openprs` (w11690) only FF Factory sets. */
+export const SET_BLOCKER_KINDS: readonly WorkBlockerKind[] = WORK_BLOCKER_KINDS.filter((k) => k !== 'steam' && k !== 'worker' && k !== 'ffuslot' && k !== 'openprs');
 
 export interface SlotGrant {
   session: string;

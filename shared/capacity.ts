@@ -536,7 +536,7 @@ export function isFfuCargoWork(
 }
 
 /** FFU work by its repo and words alone (w10337): what a computer barred from build work goes by (buildWorkOf), whatever is said of its checkout. */
-function readsAsFfuWork(w: Partial<Pick<WorkItem, 'repo' | 'needs' | 'title' | 'brief'>>, text = ''): boolean {
+export function readsAsFfuWork(w: Partial<Pick<WorkItem, 'repo' | 'needs' | 'title' | 'brief'>>, text = ''): boolean {
   if (isCargoRepo(w.repo)) return true;
   if (w.repo?.trim()) return false;
   if (w.needs === 'game') return false;
