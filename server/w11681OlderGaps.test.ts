@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { callReadings, toolInputOf, toolNameOf } from './agyQuery.ts';
+import { FolderTrail, type Place } from './shellSteps.ts';
 import { checkShell, type ShellContext } from './guard.ts';
 import { OWNER_ONLY_REPOS } from './githubAuthority.ts';
 
@@ -205,4 +206,60 @@ test('w11721: text piped to any other program stays text', () => {
 
 test('w11721: long chains of returns and pipes are read to the end', () => {
   for (const c of [`echo "git status" ${'| cat '.repeat(2000)}| bash`, `${'pushd a; '.repeat(500)}${'popd; '.repeat(500)}`, `echo "git status" ${'| bash '.repeat(500)}`]) assert.deepEqual([...inBash([c]), ...refused([c])], []);
+});
+
+test('w11721: a return that may not run leaves the folder before it judged', () => {
+  judgedByRepo([
+    "$x=pushd V:/w/@ -PassThru; if ($LASTEXITCODE) { popd; throw 'x' }; ff-pr push",
+    '$x=pushd V:/w/@ -PassThru; try { npm ci } catch { popd; throw }; ff-pr push',
+    '. pushd V:/w/@; if ($false) { popd }; ff-pr push',
+    'cd V:/w/@; pushd V:/w/ffu; $null = popd; git push origin HEAD',
+  ]);
+});
+
+test('w11721: text kept, returned or written over lines is judged when a shell gets it', () => {
+  judgedByRepo(['"cd V:/w/@`nff-pr push" | pwsh', "$out = 'cd V:/w/@; ff-pr push' | pwsh", "return 'cd V:/w/@; ff-pr push' | pwsh", "$s = 'cd V:/w/@; ff-pr push'; $s | pwsh"]);
+  assert.deepEqual(passing(["$out = @('cd V:/w/ff','ff-pr push') | pwsh"]), []);
+  assert.deepEqual(refused(["$out = @('cd V:/w/ffu','ff-pr push') | pwsh", "$s = 'cd V:/w/ff; ff-pr push'; $s | Out-Null"]), []);
+  const partly = (r: string) => `echo "cd V:/w/${r}\ngit push origin HEAD\necho it's done" | bash`;
+  assert.deepEqual([inBash([partly('ff')]).length, inBash([partly('ffu')]).length], [1, 0]);
+});
+
+test('w11721: text that grows from itself is refused past a limit, quickly', () => {
+  const grows = (n: number) => `$s = 'git status;'; ${'$s = $(echo $s $s); '.repeat(n)}$s | pwsh`;
+  assert.deepEqual(refused([grows(3)]), []);
+  assert.match(checkShell(grows(40), ctx) ?? '', /million characters/);
+  const wide = `$s = '${'git status; '.repeat(1500)}'; ${'$s | pwsh; '.repeat(1500)}`;
+  assert.match(checkShell(wide, ctx) ?? '', /million characters/);
+  assert.deepEqual(inBash([`echo "${'git status; '.repeat(400)}" | (${'bash; '.repeat(40)}true)`]), []);
+  assert.doesNotThrow(() => checkShell(`echo "${'git status; '.repeat(400)}" | (${'bash; '.repeat(400)}true)`, { ...ctx, shell: 'Bash' }));
+});
+
+test('w11721: the folders a shell can go back to, move by move', () => {
+  const walk = (ps: boolean, ...moves: string[]) => {
+    const trail = new FolderTrail(ps);
+    let at: Place = { dir: 'start' };
+    for (const m of moves) at = trail.move(m.split(' '), at, (dir) => ({ dir })) ?? at;
+    return at.dir ?? `lost: ${at.lost}`;
+  };
+  for (const [ps, moves, end] of [
+    [false, ['cd a', 'cd b', 'cd -'], 'a'],
+    [false, ['cd a', 'cd b', 'cd -', 'cd -'], 'b'],
+    [false, ['pushd a', 'pushd'], 'start'],
+    [false, ['pushd a', 'pushd', 'pushd'], 'a'],
+    [false, ['pushd a', 'pushd -n b'], 'a'],
+    [false, ['pushd a', 'pushd -n b', 'popd'], 'b'],
+    [false, ['pushd a', 'popd -n'], 'a'],
+    [false, ['pushd a', 'popd +0'], 'lost: popd +0'],
+    [false, ['popd'], 'start'],
+    [true, ['cd a', 'cd b', 'cd -'], 'a'],
+    [true, ['cd a', 'cd b', 'cd -', 'cd +'], 'b'],
+    [true, ['cd a', 'pushd', 'cd b', 'popd'], 'a'],
+    [true, ['cd a', 'pushd b -StackName x', 'popd'], 'b'],
+    [true, ['cd a', 'pushd b -StackName x', 'popd -StackName x'], 'a'],
+  ] as const) assert.equal(walk(ps, ...moves), end, `${ps ? 'PowerShell' : 'Bash'}: ${moves.join('; ')}`);
+  const outer = new FolderTrail(false);
+  outer.move(['pushd', 'a'], { dir: 'start' }, (dir) => ({ dir }));
+  outer.copy().move(['popd'], { dir: 'a' }, (dir) => ({ dir }));
+  assert.deepEqual(outer.move(['popd'], { dir: 'a' }, (dir) => ({ dir })), { dir: 'start' }, "a subshell's return is its own");
 });

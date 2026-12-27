@@ -126,6 +126,9 @@ none away. One thing passes that did not: a quoted folder with a space, once ref
   followed, the folder counts as unreadable. Text a command prints into a shell that reads its commands from its input
   (`bash`, `pwsh`, also with `-WorkingDirectory`) is judged as commands of that shell. Text piped to any other program stays
   text, and so does what the guard cannot see: a file's content or a download.
+  Text is judged up to the part that cannot be parsed, and a command that builds more than a million characters of it is
+  refused. This reading only adds refusals: an older one that does not follow returns still refuses a write after a visit
+  to the owner-only repository, so start the write with its own `cd`.
 
 What follows from it:
 
@@ -165,6 +168,9 @@ machine's own login is lent only to a run with none, and only while `machines.gi
   blocking force pushes and deletion is an owner's act on GitHub; not chosen for now (above).
 - **Code the worker runs.** A script (node's `fetch`, python's `requests`), a build step or a test can do what the commands
   above cannot. The guard reads commands, not programs.
+- **Returns and piped text it does not follow** (w11721). Every return written in a command counts as run, also one on a
+  branch that may not run; returns inside loops, functions and aliases are not worked out. Text that reaches a shell by
+  another way than a plain pipe, or through a program that rewrites it, is not judged.
 - **Spellings it cannot read.** A command assembled at run time and then run: `eval "$x"`, `bash -c "$x"`, `iex $x`, a
   decoded string piped to a shell, a script file it writes and runs, an alias or function from an earlier command. Two
   reviews found many such spellings; each one found is refused and tested, but the list cannot be complete. Only the token
