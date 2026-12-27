@@ -296,6 +296,34 @@ test('w11648: a full CPU does not bar the first FFU build, and still bars everyt
   assert.deepEqual(roomForWork(roomNow([m3()]), ffuWork).ids, [], 'not flagged');
 });
 
+test('w11648: FFU work fills the empty slot first, before a computer with more room, the preferred one or though it is avoided', () => {
+  const big = m3({ id: 'biscuit', platform: 'linux', midTurn: 0, live: 0, maxAgents: 12, cpuPct: 1, ffuSlotsFree: 4 });
+  const small = m3({ cpuPct: 60 });
+  const empty = m3({ cpuPct: 60, emptyFfuSlot: true });
+  const prefs = { prefer: ['biscuit'], spillAtPercent: 80 };
+  assert.equal(pickComputer([big, small], undefined, forFfu(prefs, true), 'agent')?.pick.id, 'biscuit', 'without the setting');
+  const p = pickComputer([big, empty], undefined, forFfu(prefs, true), 'agent');
+  assert.equal(p?.pick.id, 'm3');
+  assert.match(p!.why, /stands empty/);
+  assert.equal(pickComputer([big, empty], undefined, prefs, 'agent')?.pick.id, 'biscuit', 'other work: as before');
+  const avoided = pickComputer([big, empty], undefined, forFfu({ ...prefs, avoid: { m3: 'small' } }, true), 'agent');
+  assert.deepEqual([avoided?.pick.id, /avoided for other work \(small\)/.test(avoided!.why)], ['m3', true]);
+  assert.deepEqual(roomForWork(roomNow([big, empty]), ffuWork).ids, ['m3', 'biscuit'], 'the dispatcher reads it first too');
+  assert.deepEqual(roomForWork(roomNow([big, empty]), other).ids, ['biscuit', 'm3']);
+});
+
+test('w11648: an empty slot is passed over while held, full, barred or out of agent places', () => {
+  const big = m3({ id: 'biscuit', platform: 'linux', midTurn: 0, live: 0, maxAgents: 12, cpuPct: 1 });
+  const at = (over: Partial<Computer>, prefs = {}) => pickComputer([big, m3({ cpuPct: 60, emptyFfuSlot: true, ...over })], undefined, forFfu(prefs, true), 'agent')?.pick.id;
+  assert.equal(at({}), 'm3');
+  assert.equal(at({}, { hold: { m3: 'a person' } }), 'biscuit');
+  assert.equal(at({ midTurn: 4 }), 'biscuit');
+  assert.equal(at({ noNewHeavyWork: 'its settings' }), 'biscuit');
+  assert.equal(at({ noBuildWork: 'its settings' } as Partial<Computer>), 'biscuit');
+  assert.equal(at({ cargoShort: 'low' }), 'biscuit');
+  assert.equal(at({ online: false }), 'biscuit');
+});
+
 test('w11648: a kept place counts against the agent limit, and is no load', () => {
   const p = { midTurn: 2, maxAgents: 4, cpuPct: 99, memTotalBytes: 100, memUsedBytes: 10 };
   assert.match(swampedWhy(p) ?? '', /2 of 4/);

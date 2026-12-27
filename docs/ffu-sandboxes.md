@@ -743,6 +743,10 @@ computer. It was made for m3 (18 GB RAM, usually 15 to 40 GB free, one build slo
   (`shared/capacity.ts` `steadyFloorGB`), and never more than 30 GB asks. With a line of 10 GB and builds measured at 11 GB that is
   21 GB beside another build, on top of what that one may still write, 20 GB with none writing (the take then asks its fixed figures at most), and 24 GB for a cold slot.
   The size comes from the clean-up passes, or from the take and the release (`sized` in `slots.json`), whichever is newer: a project's own daemon runs no pass.
+- **Its empty slot comes first.** FFU work that needs only an agent goes to a computer whose build slots all stand empty, with the disk for a
+  build and the pressure normal, before it goes anywhere else: before `placement.prefer`, the spread by room, and although
+  `placement.avoid` keeps other work off it (`server/placement.ts` `emptySlotFirst`). Never past a hold, the agent limit, a
+  computer the request is pinned to or cannot run on (a game player on a Mac that starts none), or a worker that goes on where it was.
 - **CPU.** The computer's first FFU build does not wait for a CPU that other agents fill (`server/placement.ts` `forFirstFfu`).
   Other work, and a second FFU build, wait as before, and so does a portal that counts another project's agents there.
 - **The agent place.** The main daemon keeps each project's reserve free at all times, not only for 5 minutes after it refused
