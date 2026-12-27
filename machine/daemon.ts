@@ -254,7 +254,7 @@ import { runnerCpuMode } from './runnerCpu.ts';
 import { RunnerConsoleHook } from './runnerConsoleHook.ts';
 import { TerminalWindowsPass } from './terminalWindows.ts';
 import { daemonTempDir } from './daemonTemp.ts';
-import { FolderLock } from './folderLock.ts';
+import { FolderLock, folderLockMode } from './folderLock.ts';
 import { labelTempFolder, scopeOf } from './scopeLabel.ts';
 import { doorHolds, doorMode, doorRefusal, type DoorLink, type Owners } from './door.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
@@ -13560,8 +13560,6 @@ if (isMainModule(import.meta.filename)) {
   // w11127: FF_LOG_THREAD=off (daemon.json "env") writes the log on the loop again.
   const logThread = process.env.FF_LOG_THREAD !== 'off' && logOffLoop();
   log(`log thread: ${logThread ? 'on' : 'off'} (w11127)`);
-  // w11567: whether another daemon runs from this folder: said, never waited for. FF_FOLDER_LOCK=off (daemon.json "env") takes no lock.
-  if (process.env.FF_FOLDER_LOCK !== 'off') void new FolderLock({ appDir: appDirOfConfig(cfg), log: (line) => log(line) }).start();
   // w11633: the daemon's own git and gh ask the vault token its portal sends, from the first call on.
   useVaultGithub((line) => log(line));
   // w6077: programs start from a thread of their own, not the loop (server/spawnThread.ts): starting one PowerShell held BEAST's
@@ -13575,6 +13573,26 @@ if (isMainModule(import.meta.filename)) {
   // w11174: a stopped worker's programs that run the daemon's own node: FF_NODE_ORPHANS=off|log|end (machine/nodeOrphans.ts).
   log(`node orphans: ${nodeOrphanMode(process.env.FF_NODE_ORPHANS)} (w11174)`);
   log(`probe guard: ${useProbeGuard(process.env.FF_PROBE_GUARD, (line) => log(line))} (w6784)`);
+  // w11567: after the line above, by which an update knows a daemon that is starting, and before anything on disk is touched.
+  void folderIsOurs(cfg).then(() => runDaemon(cfg));
+}
+
+/** w11567: waits while another daemon runs from this folder (machine/folderLock.ts). No top-level await: a module that imports this one would wait too. */
+async function folderIsOurs(cfg: DaemonConfig): Promise<void> {
+  const mode = folderLockMode(process.env.FF_FOLDER_LOCK);
+  if (mode === 'off') return;
+  const lock = new FolderLock({ appDir: appDirOfConfig(cfg), log: (line) => log(line) });
+  if (mode === 'log') return void lock.start();
+  // A child whose parent goes meanwhile has nothing to start for.
+  const parentGone = () => process.exit(0);
+  const stdin = cfg.parentAdmission ? process.stdin : undefined;
+  stdin?.once('end', parentGone).once('close', parentGone).resume();
+  await lock.wait();
+  stdin?.off('end', parentGone).off('close', parentGone);
+}
+
+/** The daemon's start proper, once its folder is its own. */
+function runDaemon(cfg: DaemonConfig): void {
   // w11147: the git helpers a timeout or a restart leaves behind: FF_ABANDONED_GIT=off|log|end, and their files: FF_ABANDONED_GIT_FILES=log|delete (server/gitTree.ts).
   markDaemonGit(gitMark(cfg));
   const notLooked = abandonedGitNotLooked(cfg);
