@@ -328,8 +328,8 @@ there should also be an "Auto" option that will pick the best model. That should
 should use Neon", and "The model setting should be per user, as it is today for the pool selection".
 - **The settings.** Two per person, beside the pool setting: `AppSettings.model` and `AppSettings.geminiModel`
   (`data/state.json`, by user id; `server/modelPrefs.ts`). No key is **Auto**, the default, so nobody's work changed on
-  deploy. Each person sets their own in **Settings**, **Claude pool**, under "Bill my work to": **Default model** (Auto, Fable
-  `claude-fable-5-2`, Opus `claude-opus-5-5`, Sonnet `claude-sonnet-5-5`) and **Default Gemini model** (Auto, Neon
+  deploy. Each person sets their own in **Settings**, **Claude pool**, under "Bill my work to": **Default model** (Auto, Fable,
+  Opus, Sonnet: the aliases, always the latest version of each, w11694) and **Default Gemini model** (Auto, Neon
   `gemini-4-neon`, Neon extra-high `gemini-4-neon-xhigh`, Helium `gemini-helium`, Helium extra-high `gemini-helium-xhigh`), through `POST /api/settings` `{ model: "sonnet" }` /
   `{ geminiModel: "neon" }` (`"auto"` or `null` clears it). Their orchestrator does it with `set_default_model` (`model`,
   `gemini_model`), only on their own words; an owner's may name another login with `person`. The server refuses, nothing

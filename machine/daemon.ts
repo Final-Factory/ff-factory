@@ -61,8 +61,8 @@ import { childExtraReadBack, ensureDaemonOnlyDirs, ensureReadBackDirs, judgeRead
 import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
-import { isOwnTempCommand, isOwnTempDir, ownTempLine, ownTempMode } from './ownTemp.ts';
-import { ownTempHelper, type OwnTempFence } from './ownTempWin.ts';
+import { isOwnTempDir, ownTempLine, ownTempMode } from './ownTemp.ts';
+import { OWN_TEMP_REMAKE_MS, TEMP_LOCK_RETRY_MS, applyTempRootLock, remakeOwnTemp, sharedTempDirs, tempRootLockMode } from './tempRootLock.ts';
 import { TEMP_AUDIT_MS, auditPlaces, tempAudit } from './tempAudit.ts';
 import { ROOT_AUDIT_MS, SandboxRootAudit, applySandboxRootLock, inMadeFolders, sandboxRootMode, type SandboxRootMode } from './sandboxRootLock.ts';
 import { installMktempShim } from './mktempShim.ts';
@@ -182,6 +182,7 @@ import { Borrowers } from '../server/borrowers.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
 import { FfuBusyRetry } from './ffuBusyRetry.ts';
 import { clearFfuSlots } from './ffuSlotClear.ts';
+import { SteadySlotTrim, steadySlotTrimMode } from './steadySlotTrim.ts';
 import type { FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import { FfuFloorRetry } from './ffuFloorRetry.ts';
 import { SlotGrowthStop, slotGrowthStopLine, slotGrowthStopMode } from './slotGrowthStop.ts';
@@ -1658,6 +1659,7 @@ export class Daemon {
   readonly diskUsage: DiskUsage;
   private ffuRetry?: FfuBusyRetry;
   private ffuFloorRetry?: FfuFloorRetry;
+  private steadySlotTrim?: SteadySlotTrim;
   private slotGrowthStop?: SlotGrowthStop;
   /** The shared uv cache's daily `uv cache prune` (w5281); only with a worker root. */
   private uvPruner?: UvCachePruner;
@@ -1683,7 +1685,7 @@ export class Daemon {
   private ownersAt?: string;
   /** w10073: priority ranks of open Queued FFU requests on the portal that can run here. */
   private ffuQueued: number[] = [];
-  private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
+  private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; steadySlotTrim?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
 
   /**
    * w7100: what a checkout pin's warning does on this machine (server/checkoutPin.ts): the portal's checkoutPin setting, pushed
@@ -3795,6 +3797,7 @@ export class Daemon {
     if (cfg.root) this.mediumUvPruner = new UvCachePruner({ dir: mediumUvCacheDir(cfg.root), uv: () => this.pinnedUvDecision()?.uv ?? findUv(), run: runQuiet, log, around: pruneAround(mediumUvCacheDir(cfg.root)) });
     this.ffuRetry = this.makeFfuRetry();
     this.ffuFloorRetry = this.makeFfuFloorRetry();
+    this.steadySlotTrim = this.makeSteadySlotTrim();
     this.slotGrowthStop = this.makeSlotGrowthStop();
     this.computerFiles = new ComputerFiles({
       root: cfg.root,
@@ -4130,6 +4133,53 @@ export class Daemon {
         appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
+    });
+  }
+
+  /** w11648: why the released slots' old build output is not trimmed here (machine/steadySlotTrim.ts), or undefined when it is. */
+  private steadyTrimOff(): string | undefined {
+    if (!this.cleansRoot()) return "this computer's disk is cleaned by its main daemon";
+    if (this.pool.listUnread) return this.pool.listUnread;
+    if (!this.currentPool()?.steadyFfu) return 'steady_ffu is not on for this computer';
+    if (steadySlotTrimMode(this.cleanupSettings.steadySlotTrim) !== 'on') return 'machines.cleanup.steadySlotTrim is off';
+    return staleOutputSettings(this.cleanupSettings.staleOutput).mode === 'off' ? 'machines.cleanup.staleOutput is off' : undefined;
+  }
+
+  /** w11648: with steadyFfu, a released ffu slot's old build output goes when the disk is low or refused a take, dry-run or not. */
+  private makeSteadySlotTrim(): SteadySlotTrim | undefined {
+    const root = this.cfg.root;
+    if (!root) return undefined;
+    return new SteadySlotTrim({
+      root,
+      off: () => this.steadyTrimOff(),
+      waits: async () => {
+        // In dry-run a pass removes nothing of a slot, and one can run for an hour: only one that removes is waited for.
+        if (this.clearingFfuSlots || this.ffuRetry?.busy || (this.cleaner.inPass && staleOutputSettings(this.cleanupSettings.staleOutput).mode === 'on')) return true;
+        const hold = this.timedHoldBytes();
+        return hold !== undefined && ((await this.sandboxFree()) ?? 0) >= hold;
+      },
+      short: async () => {
+        const free = await this.sandboxFree();
+        const warn = this.currentPool()?.diskWarnGB;
+        return free !== undefined && warn !== undefined && free < cargoFloorGB(warn) * 1024 ** 3;
+      },
+      busyNow: (it) => this.cleanupBusyNow()(it),
+      low: () => !!this.cleaner.last?.belowSoft || this.pool.diskState().level !== 'ok',
+      plan: async (slots) => {
+        const p = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard: this.cleanupGuard(), procs: await (this.freshProcs ?? this.procs)().catch(() => undefined), self: [process.pid, process.ppid], scope: 'ffu-busy-retry', slots, low: true, ffuSized: this.ffuSized, settings: runnerFirstSettings(this.cfg) });
+        return fenceToRoot(p.items, [root]).inside;
+      },
+      remove: (items, busy) => {
+        const own = this.cleanupBusyNow();
+        return runCleanup(items, this.cleanupGuard(), async (it) => (await busy(it)) ?? (await own(it)) ?? busy(it));
+      },
+      around: (folders, f) => asDaemonWrite(this.sharedWrites, root, [...folders, ...ffuSlotOwnedPaths(root)], f),
+      record: (e) => {
+        appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
+        this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
+      },
+      trimmed: () => void (this.ffuReportAt = 0),
+      log,
     });
   }
 
@@ -6405,6 +6455,7 @@ export class Daemon {
       this.timers.push(setInterval(this.timerFn('ffuRetry.tick', () => void this.ffuRetry?.maybeTick().catch((e) => log(`clean-up: ffu busy re-check failed (w6290): ${(e as Error).message}`))), 60_000));
       this.timers.push(setInterval(this.timerFn('ffuFloorRetry.tick', () => void this.ffuFloorRetry?.maybeTick().catch((e) => log(`clean-up: ffu floor re-check failed (w10337): ${(e as Error).message}`))), 60_000));
       this.timers.push(setInterval(this.timerFn('slotGrowthStop.tick', () => void this.slotGrowthStop?.tick().catch((e) => log(`slot growth check failed (w10337): ${(e as Error).message}`))), 15_000));
+      this.timers.push(setInterval(this.timerFn('steadySlotTrim.tick', () => void this.steadySlotTrim?.maybeTick().catch((e) => log(`ffu slot trim failed (w11648): ${(e as Error).message}`))), 60_000));
     } else log(`clean-up: the disk of ${this.cfg.root ?? 'this root'} is the parent daemon's to free; this project's daemon runs no pass of its own (w11545)`);
     // Its own logs (w2038): every run's kept, the old ones gzipped, the folder capped (machine/logRetention.ts).
     const logsDir = path.join(appDirOfConfig(this.cfg), 'logs');
@@ -8747,8 +8798,8 @@ export class Daemon {
     const slotOwn = this.lockEnvFor(spec.sandbox);
     const tempEnv = this.agentTempEnv(info.id, !!spec.sandbox);
     void labelTempFolder(tempEnv.TMPDIR, info.id, scopeOf(this.cfg));
-    const ot = this.ownTempSpec(!!spec.sandbox, tempEnv.TMPDIR ?? tempEnv.TMP, fence, spec.cwd);
-    const launch: LaunchSpec = { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(ot.fence ? { fence: ot.fence } : {}), ...(ot.ownTemp ? { ownTemp: ot.ownTemp } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...tempEnv, ...ot.env, ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && (this.cfg.ffuCacheShare === 'on' || this.cfg.ffuCacheShare === 'cargo') ? { [FFU_CACHE_SHARE_VAR]: this.cfg.ffuCacheShare } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...(agyExecutable ? { [AGY_PATH_ENV]: agyExecutable } : {}), ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+    const ot = this.ownTempSpec(!!spec.sandbox, tempEnv.TMPDIR ?? tempEnv.TMP, fence);
+    const launch: LaunchSpec = { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(ot.fence ? { fence: ot.fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...tempEnv, ...ot.env, ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && (this.cfg.ffuCacheShare === 'on' || this.cfg.ffuCacheShare === 'cargo') ? { [FFU_CACHE_SHARE_VAR]: this.cfg.ffuCacheShare } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...(agyExecutable ? { [AGY_PATH_ENV]: agyExecutable } : {}), ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
     // w11548: the last look, after everything above that builds it: no run of a project's light child leaves without its fence.
     if (!look && fencesAll(this.cfg) && !carriesFence(launch, !!low, process.platform)) throw new Error(`agent ${info.id} was not started: a project's agents run only inside the worker fence, and this start carries none (w11548)`);
     if (!look && fencesAll(this.cfg)) {
@@ -9203,22 +9254,28 @@ export class Daemon {
   private slotNoLayerLogged = false;
   private slotNotEnforcedLogged = false;
   private slotGateMade = new Set<string>();
-  /** Only a real daemon (no test session factory, pool or run) builds the launcher and reads the machine's temp folders. */
+  /** Only a real daemon (no test session factory, pool or run) reads the machine's temp folders. */
   private realRun = false;
-  /** w11505: the Windows launcher's exe, built at the start while ownTemp is wanted; undefined until it is, or when it cannot be. */
-  private ownTempExe?: string;
   private startOwnTemp(): void {
     const mode = ownTempMode(this.cfg.ownTemp);
     const line = ownTempLine(mode);
     if (line) log(line);
     if (mode === 'off' || !this.realRun) return;
-    if (process.platform === 'win32')
-      void ownTempHelper(appDirOfConfig(this.cfg), log)
-        .then((exe) => {
-          this.ownTempExe = exe;
-          if (exe) log(`own temp: the launcher is ready (${path.basename(exe)})`);
-        })
-        .catch((e) => log(`own temp: the launcher could not be built: ${(e as Error).message}`));
+    // In a closed temp root no worker can make a folder that is gone (its own, or a shared one the clean-up took), so the daemon does.
+    if (process.platform === 'win32' && this.tempRootLock().mode === 'on') {
+      const own = () => [...this.entries].filter(([, e]) => e.s.live && e.spec?.sandbox).map(([id]) => [sessionTempDir(agentTempRoot(this.cfg.tempDir), id), id] as const);
+      const failed = new Set<string>();
+      const again = () => {
+        const ids = new Map(own());
+        const shared = this.cfg.tempDir ? sharedTempDirs(this.cfg.tempDir) : [];
+        void remakeOwnTemp([...ids.keys(), ...shared], log, async (d) => void (ids.has(d) && (await labelTempFolder(d, ids.get(d)!, scopeOf(this.cfg)))), failed);
+        if (this.tempLockFailedAt && Date.now() - this.tempLockFailedAt >= TEMP_LOCK_RETRY_MS) {
+          this.tempLockFailedAt = 0;
+          void this.lockTempRoot().catch((e: Error) => log(`own temp: WARNING: ${e.message}`));
+        }
+      };
+      this.timers.push(setInterval(this.timerFn('ownTempRemake', again), OWN_TEMP_REMAKE_MS));
+    }
     const look = () =>
       void tempAudit({
         mode,
@@ -9259,6 +9316,31 @@ export class Daemon {
       reach: async (w) => (node ? this.lowReach(node, w, 'the check of the sandboxes root') : { ok: false, why: 'no Low node copy' }),
       log,
     });
+  }
+  private tempRootLock(): ReturnType<typeof tempRootLockMode> {
+    return tempRootLockMode(this.cfg.ownTemp, { fencesAll: fencesAll(this.cfg) });
+  }
+  /** When the temp root's lock last failed to hold under "on"; 0 while it holds or a try runs. */
+  private tempLockFailedAt = 0;
+  /** w11505: the label of the worker temp root, after the same setup; it acts at once on workers that already run. */
+  private async lockTempRoot(): Promise<void> {
+    const tempRoot = this.cfg.tempDir;
+    if (!tempRoot) return;
+    const { mode, why } = this.tempRootLock();
+    if (why) log(`own temp: on is set, but ${why}, so Windows itself refuses nothing here; the guard does`);
+    if (!this.low) {
+      if (mode === 'on') log('own temp: workers do not run at Low here, so Windows itself refuses nothing; the guard does');
+      return;
+    }
+    const node = mode === 'on' ? await this.lowMakeAsync(process.execPath) : undefined;
+    const held = await applyTempRootLock({
+      mode,
+      tempRoot,
+      exec: (cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000 }),
+      reach: async (w) => (node ? this.lowReach(node, w, 'the check of the temp root') : { ok: false, why: 'no Low node copy' }),
+      log,
+    });
+    if (mode === 'on' && !held) this.tempLockFailedAt = Date.now();
   }
   /** w11592: the label of `<root>\ffu-sandboxes`, after the same setup. */
   private async lockFfuSlots(): Promise<void> {
@@ -9302,14 +9384,12 @@ export class Daemon {
   }
 
   /** w11505: what `ownTemp` adds to a sandbox agent's spec, given the temp folder its environment names. */
-  private ownTempSpec(sandbox: boolean, temp: string | undefined, fence: WorkerFence | undefined, cwd?: string): { env: Record<string, string>; fence?: WorkerFence; ownTemp?: OwnTempFence } {
+  private ownTempSpec(sandbox: boolean, temp: string | undefined, fence: WorkerFence | undefined): { env: Record<string, string>; fence?: WorkerFence } {
     const mode = sandbox ? ownTempMode(this.cfg.ownTemp) : 'off';
     if (mode === 'off' || !isOwnTempDir(temp, this.cfg.tempDir)) return { env: {}, ...(fence ? { fence } : {}) };
-    if (mode === 'on' && process.platform === 'win32' && !this.ownTempExe) log(`own temp: ${path.basename(temp!)} starts without the fence: the launcher is not built (yet)`);
     return {
       env: { [OWN_TEMP_VAR]: mode },
       ...(fence ? { fence: mode === 'on' && process.platform === 'darwin' ? { ...fence, darwinTempClosed: true } : fence } : {}),
-      ...(mode === 'on' && this.ownTempExe ? { ownTemp: { exe: this.ownTempExe, tempRoot: this.cfg.tempDir!, own: temp!, ...(cwd ? { sandbox: cwd } : {}), low: !!this.low } } : {}),
     };
   }
 
@@ -10053,7 +10133,9 @@ export class Daemon {
           void this.lockSandboxRoot()
             .catch((e: Error) => log(`sandbox root lock: WARNING: ${e.message}`))
             .then(() => this.lockFfuSlots())
-            .catch((e: Error) => log(`ffu slots lock: WARNING: ${e.message}`));
+            .catch((e: Error) => log(`ffu slots lock: WARNING: ${e.message}`))
+            .then(() => this.lockTempRoot())
+            .catch((e: Error) => log(`own temp: WARNING: ${e.message}`));
         }
         else if (this.fence.state.state === 'setting_up') await this.lowJoin();
       }
@@ -11272,11 +11354,7 @@ export class Daemon {
     if (!this.hosted) return undefined;
     try {
       const procs = await this.procs();
-      const below = procs.filter((p) => p.ppid === hostPid && p.pid !== hostPid).flatMap((c) => {
-        // w11505: behind the own-temp launcher the claude is the launcher's child.
-        const roots = isOwnTempCommand(c.cmd) ? procs.filter((p) => p.ppid === c.pid && p.pid !== c.pid) : [c];
-        return roots.flatMap((r) => treeOf(r.pid, procs).slice(1));
-      });
+      const below = procs.filter((p) => p.ppid === hostPid && p.pid !== hostPid).flatMap((c) => treeOf(c.pid, procs).slice(1));
       if (!below.length) return new Map();
       const facts = await inspectProcs(machinePlatformOf(process.platform), [...new Set(below)]);
       return new Map(facts.filter((f) => f.cpuMs !== undefined).map((f) => [`${f.pid}@${f.startedAt ?? ''}`, f.cpuMs!]));
