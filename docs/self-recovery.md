@@ -1262,7 +1262,7 @@ once more under its new name, where a yes puts it back. Not asked are the rules 
 design. While the portal is not connected, no closed worker's folder goes. A standing agent may always start again, so its folder stays.
 This holds for the main daemon and a project's own, on every OS. A worker the portal removes loses its folder without the wait, but
 keeps it while a request that is not closed, a check-in or the other daemon on the root holds it, or while it
-holds unsaved files (next paragraph); the portal no longer knows such a worker, so no later pass takes the folder. The first pass after a daemon starts finds every wait at its start, so the second comes as
+holds unsaved files (next paragraph); then only the pass that packs folders takes it, later (w11687, below). The first pass after a daemon starts finds every wait at its start, so the second comes as
 soon as the wait can be over. The portal host's own clean-up of the system temp folder follows the same rule (w11652,
 `server/hostWorkerTemps.ts`), from the portal's own records (`server/machines.ts` `notClosed`): it matters for a daemon there with no
 `temp_dir`. A session removed from the portal no longer loses its folder there at once: the same pass takes it,
@@ -1273,8 +1273,8 @@ before the rename whether a program uses the folder, whether anything was writte
 work, and whether it holds loose files or files git ignores (next paragraph); right before the rename and after it only programs and what
 changed since. A removed session's folder gets the same. A worker that said DONE itself (`mayErase`, below) is not asked for unsaved work,
 removed or not; `removed-worker-temps.json` keeps its DONE. **Nothing archives what is kept there**: `machine/closedTempPack.ts` runs in a daemon, over that daemon's own
-temp folders. A daemon there with an install `root` and no `temp_dir` has the same system temp folder, and packs the folder of a worker its portal still knows;
-that of a removed session stays, with the reason in the clean-up log, until a person looks and deletes it. A daemon there still removes a removed worker's folder itself, as above.
+temp folders. A daemon there with an install `root` and no `temp_dir` has the same system temp folder, and packs the folder of a worker its portal still knows,
+or removed from that daemon (w11687, below); that of any other removed session stays, with the reason in the clean-up log, until a person looks and deletes it. A daemon there still removes a removed worker's folder itself, as above.
 A project's own portal runs no such pass, and the hub's keeps the folders of that project's workers, which it does not know: a daemon of
 a project on the portal's host needs a `temp_dir`.
 
@@ -1285,7 +1285,7 @@ folders, package caches, Claude Code's own files. A file somebody saved in a bui
 was told to see no change in (`--assume-unchanged`, `--skip-worktree`), and a rebase, merge, cherry-pick, revert or bisect that stopped
 half-way (w11706: `git rebase --autostash` keeps the edits it set aside in `.git/rebase-merge/autostash` alone). A folder that cannot be read
 stays. The rule that packs what is left (w11194, below) saves such a folder whole after 48 hours, 24 while the disk is low, and only then
-deletes it; not one over its limit of 1 GB, a removed worker's, or a Git Bash leftover: those stay until a person looks. The same check guards the bulk of a finished worker that
+deletes it, a removed worker's and a Git Bash leftover too (w11687); one over its limit of 1 GB stays until a person looks. The same check guards the bulk of a finished worker that
 said no DONE, the sweep of stopped workers' folders, a removed worker's folder, and the Git Bash leftovers on Windows.
 
 **Files somebody saved in a build folder (w11706).** One check, `server/savedInBuild.ts`, answers this for every rule that takes such a folder: a
@@ -1297,6 +1297,7 @@ notes, tables, results, logs, pictures, clips, scripts, archives, saves and secr
 | Folder | Where it looks |
 |---|---|
 | a cargo `target` (by name, or by what cargo writes in it) | the top, and every folder in it that cargo, its plugins or ffu's scripts do not make |
+| a game player build, whatever its name (a folder holding `UnityPlayer.dll` or `.so`, or an `.app`), also inside a `build` folder (w11712) | all of it but the program's own parts: `*_Data`, `MonoBleedingEdge`, `D3D12`, `*_DoNotShip`, `*_BackUpThisFolder*`, a Mac bundle's `Contents`, and what the game's build steps add (`AgentKit/`, the `.csv` files at the top of `Localization/`, which on a Mac lies beside the `.app`) |
 | `build`, `builds`, `dist` | all of it but copied packages and a program's own parts; beside a web page's `index.html` only notes, tables, archives, patches and secrets count |
 | another folder with a `CACHEDIR.TAG`, in no repository | the top, and every folder in it not named like a cache's version (`wheels-v5`) |
 | `Library`, `obj`, `node_modules`, `.venv`, `venv` | the top |
@@ -1306,7 +1307,9 @@ notes, tables, results, logs, pictures, clips, scripts, archives, saves and secr
 
 - anything inside a target's `debug/`, `release/`, `doc/`, `package/`, `tmp/`, `criterion/`, `coverage/`, `dxc/`, `play/`, `steamos/` or a folder cargo builds a profile in;
 - anything below the top of `Library`, `obj`, `node_modules`, a virtual environment or a tool's cache, and `lib/`, `_deps/`, `CMakeFiles/`, `*_Data/`,
-  `*.app` and folders whose name begins with a dot in a build folder;
+  and folders whose name begins with a dot in a build folder;
+- in a game player build: anything inside the parts the table names, so a file saved in `finalfactory_Data/`, in `AgentKit/` or in a Mac
+  bundle's `Contents/`, and a `.csv` edited or added in `Localization/`. The build writes the same types there, and counting them would keep every build;
 - a file whose type is not in the list (`target/notes`, with no ending, or `target/a.bin`), or whose name a tool uses too: `README*`, `LICENSE*`,
   `CHANGELOG*`, `package.json`, `manifest.json`, `CMakeCache.txt`, `ffu-test-mem.json`, `ffu-test-times.json`;
 - a picture, page or JSON file beside a web build's `index.html`, and a JSON or log file at the top of a Unity `Library`;
@@ -1321,12 +1324,30 @@ notes, tables, results, logs, pictures, clips, scripts, archives, saves and secr
   path and would read as damaged. Any yes, or a look that fails, puts the folder back. Were the daemon stopped between the rename and that last look, a later pass
   asks only whether the worker is still closed and a program uses the leftover: the full look before the rename stands.
 - **A removed worker's folder** (`removeSessionTemp`) does not wait the 30 minutes, but gets the same looks before and after a rename. What
-  is kept is said in the log and stays for good: the portal no longer knows its worker, so no later pass takes or packs it.
+  is kept is said in the log, and archived later (next point).
+- **What a removed worker left is archived whole (w11687).** The portal no longer knows such a worker, and a folder of a worker the portal
+  does not know is never touched (w11545), so what was kept used to stay for good. Now the daemon writes down whom its own portal removed
+  (`removed-workers.json` in its folder, `machine/removedWorkers.ts`), from the remove message and from the list in each welcome. The pack takes
+  the folder of a worker on that record by its usual rules: 48 hours after the last write (24 on a low disk), at most 1 GB, at most 5 GB of
+  archives, checked before anything is deleted, put back on any doubt. It keeps the folder while either portal knows the worker, a request or
+  a check-in names it, or it runs. A worker leaves the record when it is known again, or when nothing of it is left here. An unknown worker that is not on the
+  record is still never packed, and every other rule still keeps both. A record that cannot be read counts as empty: the folders stay.
+- **`machine_cleanup`'s folder list says the same (w11687).** `judgeWithGit` (`server/cleanupFolders.ts`), which `ff-leftovers check`, `folders` and `remove`
+  use too, asks the same question (`unsavedFiles`) of the worker's whole folder, so a closed worker's clone with ignored files, or with loose files beside it, reads KEEP
+  with the file named, also when only the clone is asked about. A finished worker's bulk is listed the same way. The list does not know who said DONE,
+  so it says KEEP of those folders as well; the daemon erases them itself.
 - **Two daemons on one root** (`machine/sharedRoot.ts`, `shared-root-facts.json`): each writes at once, before the process starts, that a
   worker gets a message or a start. Each last question reads the other's file again, and a delete takes only facts under 30 seconds
   old; older ones, or none, keep the folder. What is left is the few milliseconds between that read and the delete.
 - **Git Bash leftovers on Windows** (w3707, `server/gitBashPath.ts` `sweepGitBashStray`): a folder an agent made under a wrongly read
-  path gets the same questions, before and after a rename. Those that stay are only listed: no archive is made of them.
+  path gets the same questions, before and after a rename. Those that stay are listed, and archived whole by the same
+  rules as a removed worker's folder (w11687): into the install's own archive folder, never through a link.
+- **Folders that can never be archived are listed, and the operators told once (w11707).** Past 1 GB, past 200,000 files and folders, or when the
+  5 GB of archives have no room left, a folder stays for good, and only a log line said so. Now every pass that packs says which they are, with the
+  measured size and the reason, and how full the archive store is: in a dry run of `machine_cleanup`, in the clean-up log, and as one sentence in the computer's last clean-up
+  (`server/closedPacks.ts`). The operators get one notice per computer when the archives pass 80% of their limit, and one when such folders together
+  pass 5 GB; another comes only after the figure fell a tenth below its line and rose again. What was told is in the portal's `data/closed-packs-told.json`, so
+  a restart does not repeat it. Nothing is deleted for it: a person or a worker looks at the folder, or moves old archives away.
 - **Not counted as work: commits only the reflog names**, such as those a `git reset --hard` or a deleted branch left behind. They go with
   the clone, 30 minutes after the worker closed. Git keeps them only for a time itself, and nearly every rebase and amend leaves some, so
   counting them would keep nearly every clone. A commit worth keeping needs a branch, a tag or a stash.

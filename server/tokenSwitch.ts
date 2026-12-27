@@ -115,6 +115,8 @@ export interface TokenSwitchDeps {
   tellOwner?: (account: string, line: string) => void;
   /** w11685: whose account it is, for a line people read. */
   ownerOf?: (account: string) => string | undefined;
+  /** w11701: whose accounts the agent runs on, for the row of a request that waits. */
+  personOf?: (s: SessionInfo) => string | undefined;
   /** w11685: a line in the agent's own chat. */
   say?: (s: SessionInfo, line: string) => void;
 }
@@ -187,16 +189,44 @@ export function orchestratorOut(pools: Iterable<readonly [string, readonly PoolT
 }
 
 /**
- * What the dispatcher's config names for its Claude account (w5891, w5921): a pinned vault token (`pinned`: its name, and
- * its key once the vault has it), else one pool (`pool`: "pool:<login>" when `named`, else the system payer's by their pool
- * setting).
+ * What the dispatcher's config names for its Claude account (w5891, w5921): a pinned vault token (`pinned`: its name, its
+ * key once the vault has it, and `by`, what pins it), else one pool (`pool`: "pool:<login>" when `named`, else the system payer's by their pool
+ * setting). A `by` pin with no `key` is no Claude token the payer may use (a Google account, or one no longer shared). `shared`:
+ * the payer owns no Claude token, so their portal pool is what others share with or lend to them.
  */
 export interface DispatcherAccount {
-  pinned?: { name: string; key?: string; label?: string };
+  pinned?: { name: string; key?: string; label?: string; by?: string };
   pool: string;
   named: boolean;
+  shared?: boolean;
   /** The words for `pool` when it is no person's login (own accounts first, a pinned account; w11685). */
   words?: string;
+}
+
+/** What the dispatcher's token lookup reads of a token beside its pool state: marked out (`out`), at the dispatcher's stop line (`atStop`). */
+export interface DispatcherMeters {
+  out: (key: string) => boolean;
+  atStop: (key: string) => boolean;
+}
+
+/**
+ * w5921: a token of `tokens` other than `except` the dispatcher may move to now: not used up, retired, capped or held, not
+ * marked out, and below the dispatcher's stop line. The one rule for a move off a token that is out and for the stop line
+ * (review of #1312: a capped or held token counted as room there and moved nothing, so the stop never fired and nothing
+ * moved). `held` (w11700): off a used-up token, or for a start, a token held or at its weekly line is room, as the start takes it.
+ */
+export function dispatcherRoom<T extends PoolTokenView>(tokens: readonly T[], m: DispatcherMeters, except?: string, held = false): T | undefined {
+  return tokens.find((t) => {
+    if (t.key === except || m.out(t.key) || t.state === 'exhausted' || t.capped) return false;
+    return held || (t.state !== 'retired' && t.state !== 'held' && !m.atStop(t.key));
+  });
+}
+
+/** w11700: for dispatcherMove, whether `tokens` has one to move to from `account`, and whether `account` is at the stop line with one below it. */
+export function dispatcherRoomFrom(tokens: readonly PoolTokenView[], m: DispatcherMeters, account: string): { room: boolean; atStop: boolean } {
+  const room = !!dispatcherRoom(tokens, m, account);
+  const usedUp = m.out(account) || tokens.some((t) => t.key === account && (t.state === 'exhausted' || !!t.capped));
+  return { room: room || (usedUp && !!dispatcherRoom(tokens, m, account, true)), atStop: room && m.atStop(account) };
 }
 
 const poolSaid = (c: DispatcherAccount) => c.words ?? `${c.pool}'s pool`;
@@ -213,8 +243,9 @@ const poolSaid = (c: DispatcherAccount) => c.words ?? `${c.pool}'s pool`;
 export function dispatcherMove(c: DispatcherAccount, pools: Iterable<readonly [string, readonly PoolTokenView[]]>, account: string, on: { label?: string; owner?: string; /** Whether the token may serve the system payer under their setting (Vault.claudeServes, w11685); absent: its owner is `pool`. */ serves?: boolean; room: boolean; atStop?: boolean }): { why: string; out: boolean } | undefined {
   const label = on.label ?? 'a token no longer in the vault';
   if (c.pinned) {
+    if (!c.pinned.key && c.pinned.by) return { why: `its process runs on vault token ${label} and ${c.pinned.by} pins ${c.pinned.name}, which is no Claude token it may use, so it stops there (w11700)`, out: false };
     if (!c.pinned.key || c.pinned.key === account) return undefined;
-    return { why: `its process runs on vault token ${label} and claudeAccounts.dispatcher pins vault token ${c.pinned.label ?? c.pinned.name} now, so it restarts there (w5921)`, out: false };
+    return { why: `its process runs on vault token ${label} and ${c.pinned.by ?? 'claudeAccounts.dispatcher'} pins vault token ${c.pinned.label ?? c.pinned.name} now, so it restarts there (w5921)`, out: false };
   }
   // w11685: by the payer's setting itself: compared with `pool`, an account shared with everyone, or any account under own
   // accounts first or a pin, never matched, so it restarted before every message.
@@ -228,13 +259,22 @@ export function dispatcherMove(c: DispatcherAccount, pools: Iterable<readonly [s
   return undefined;
 }
 
-/** w5921: why the dispatcher waits when no token it may run on has room, with the first of `tokens` (its pool's) to reset. */
-export function dispatcherWait(c: DispatcherAccount, tokens: readonly { label: string; until?: number }[], now: number): string {
-  if (c.pinned) return `it is pinned to vault token ${c.pinned.label ?? c.pinned.name} (claudeAccounts.dispatcher), so it waits for that token's reset; a pinned dispatcher never moves to another token ("pool:<login>" lets it use any token of that pool, w5891)`;
+/** w11700: the model the dispatcher goes on with when no Claude token it may use has room (`model`), else why it has none (`why`). */
+export type DispatcherFallback = { model: string } | { why: string };
+
+/** w5921: why the dispatcher waits when no token it may run on has room, with the first of `tokens` (its pool's) to reset, and what became of its list's fallback (w11700). */
+export function dispatcherWait(c: DispatcherAccount, tokens: readonly { label: string; until?: number }[], now: number, fallback?: DispatcherFallback): string {
+  if (fallback && 'model' in fallback) {
+    const what = c.pinned ? `vault token ${c.pinned.label ?? c.pinned.name}, which ${c.pinned.by ?? 'claudeAccounts.dispatcher'} pins,` : `every token of ${poolSaid(c)} (${c.named ? 'claudeAccounts.dispatcher' : "the system payer's"})`;
+    return `${what} is out, so its next message runs on ${fallback.model} until Claude has room there (w11700)`;
+  }
+  const unused = fallback ? `; no fallback was used: ${fallback.why}` : '';
+  if (c.pinned?.by && !c.pinned.key) return `${c.pinned.by} pins ${c.pinned.name}, which is no Claude token it may use, so it waits for that account${unused}`;
+  if (c.pinned) return `it is pinned to vault token ${c.pinned.label ?? c.pinned.name} (${c.pinned.by ?? 'claudeAccounts.dispatcher'}), so it waits for that token's reset; a pinned dispatcher never moves to another token ("pool:<login>" lets it use any token of that pool, w5891)${unused}`;
   let first: { at: number; label: string } | undefined;
   for (const t of tokens) if (t.until !== undefined && Number.isFinite(t.until) && t.until > now && (!first || t.until < first.at)) first = { at: t.until, label: t.label };
   const when = first ? `; the first to reset is ${first.label}, at ${hhmm(first.at)}` : '';
-  return `every token of ${poolSaid(c)} (${c.named ? 'claudeAccounts.dispatcher' : "the system payer's"}) is out, so it waits and never runs on another pool${when}`;
+  return `every token of ${poolSaid(c)} (${c.named ? 'claudeAccounts.dispatcher' : "the system payer's"}) is out, so it waits and never runs on another pool${when}${unused}`;
 }
 
 const hhmm = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + 'Z';
@@ -352,7 +392,7 @@ export class TokenSwitch {
     const dispatcher = s.kind === 'orchestrator' && s.orchestratorRole === 'dispatcher';
     const reason = (dispatcher ? this.d.dispatcherWait?.() : undefined) ?? 'no token in its pool has room';
     if (s.kind === 'worker') {
-      const blocked = this.d.hold(s, label, `${label} ran out and ${reason}`);
+      const blocked = this.d.hold(s, label, `${this.owned(account, label)} ran out and ${this.noRoom(s) ?? reason}`);
       this.d.log(`token switch (w1745): ${who} stopped on ${label}, which is out, and ${reason}: ${blocked.length ? `${blocked.join(', ')} blocked on its usage limit, resumed when a token of the pool has room` : 'nothing to block'}`);
     } else {
       this.d.log(`token switch (w1745): ${who} stopped on ${label}, which is out, and ${reason}: it waits (its next message or run starts when a token has room)`);
@@ -421,7 +461,7 @@ export class TokenSwitch {
     const whose = this.d.ownerOf?.(account);
     this.d.say?.(s, `${label}${whose ? ` (${whose}'s account)` : ''} is refused by Claude: "${line}". No other account this ${s.kind === 'worker' ? 'worker' : 'chat'} may use has room, so it waits; it never moves to an account outside its person's Account pool setting. It goes on when ${whose ?? 'its owner'} renews the plan or rotates the token (then Refresh usage, or FF Factory's own check every few hours), or when the setting names another account (w11685).${s.kind === 'orchestrator' ? ' Every message not yet answered is kept and runs again then.' : ''}`);
     if (s.kind === 'worker') {
-      const blocked = this.d.hold(s, label, `Claude refuses ${label} and no other token in its pool has room`);
+      const blocked = this.d.hold(s, label, `Claude refuses ${this.owned(account, label)} and ${this.noRoom(s) ?? 'no other token in its pool has room'}`);
       this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses, and no token in its pool has room: ${blocked.length ? `${blocked.join(', ')} blocked on its usage limit` : 'nothing to block'}`);
     } else {
       this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses, and no token in its pool has room: it waits`);
@@ -453,6 +493,18 @@ export class TokenSwitch {
     const st = this.streaks.get(sessionId);
     const until = st ? this.untilOf(st) : 0;
     return st && until > this.now() ? `rate-limited on ${st.label} until ${hhmm(until)}` : undefined;
+  }
+
+  /** w11701: the token with whose account it is, for the row of a request that waits. */
+  private owned(account: string, label: string): string {
+    const owner = this.d.ownerOf?.(account);
+    return owner ? `${label} (${owner}'s account)` : label;
+  }
+
+  /** w11701: "no other account ann's work may use has room", or undefined when nobody says whose work it is. */
+  private noRoom(s: SessionInfo): string | undefined {
+    const person = this.d.personOf?.(s);
+    return person ? `no other account ${person}'s work may use has room` : undefined;
   }
 
   /** Count a turn of an orchestrator that ended on the limit on `account`; the streak once it reaches LIMIT_STREAK and is not alerted yet. */

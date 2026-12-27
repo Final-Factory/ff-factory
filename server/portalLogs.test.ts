@@ -217,6 +217,19 @@ test('w1420: the journal of tailscaled is a source of its own (Funnel, control r
   assert.ok(LOG_SOURCES.tailscaled, 'tailscaled is listed');
 });
 
+test('w11642: base_refresh reads the journal of the base clone refresh, which says which GitHub login its fetch used', async (t) => {
+  const lines = ['2026-12-27T15:50:00+0000 fff fff-base-refresh[1]: 2026-12-27T15:50:00Z fff: github login: base: fetch: vault token example …abcd (w11642)'];
+  let asked: Parameters<JournalReader>[0] | undefined;
+  const d = deps(tmpData(t), async (q) => {
+    asked = q;
+    return { lines };
+  });
+  const out = await readPortalLogs(d, { source: 'base_refresh', grep: 'github login' });
+  assert.deepEqual(asked?.units, ['fff-base-refresh.service']);
+  assert.match(out, /base_refresh \(fff-base-refresh\.service\)/);
+  assert.match(out, /base: fetch: vault token example …abcd/);
+});
+
 test('w9538: migrate_h4 reads fff-migrate-h4.service journal with secrets redacted', async (t) => {
   const secret = 'ghp_' + 'a'.repeat(36);
   const lines = [

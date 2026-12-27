@@ -1064,8 +1064,9 @@ without one means it is off or failing, worth a person's look.
   `machineRunEnv`), and `PoolHeldError` was queued only for a worker's first prompt, so the sweep said "the message never
   reached it" three times each and handed them to the dispatcher. Now:
   - a usage ref is matched by the token's label, its bare name, its person or "<person>'s pool" (`server/usageGate.ts`
-    `poolForRef`), kept as the label, with `until` the pool's first reset (`firstFree`); one nothing answers to is refused;
-  - the gate clears when the pool can serve a worker or at `until`, whichever comes first; the watch looks on every usage
+    `poolForRef`), kept as the label, with `until` the first reset (`firstFree`)
+    among the accounts the request's person may use (w11701, docs/vault.md); one nothing answers to is refused;
+  - the gate clears when one of those accounts can serve a worker or at `until`, whichever comes first; the watch looks on every usage
     reading too, not only each minute;
   - its clearing resumes the request's newest worker, as CI's and a deploy's do (`gateOwner`); with no worker, the dispatcher
     starts the request;

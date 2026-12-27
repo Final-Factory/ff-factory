@@ -13,8 +13,26 @@ portal's `ci:` gate and CI-read health read pull-request heads (`server/blockerW
 `fffctl update` by hand builds `origin/main` without asking CI (`deploy/vm/guest/fff-update`). The one reader of `main`'s
 CI is the portal's automatic deploy (w1634, [ops-worker.md](ops-worker.md) "Automatic deploys"): it deploys a commit only
 once its push runs and its pull request's runs have finished green. Still on `main`: the nightly VM
-run and the daily whole Windows suite (schedules). The whole suite on `main` by hand: `gh workflow run ci.yml --ref
+run and the daily whole Windows suite (schedules; who is told when one stays red: "A scheduled workflow that stays red" below). The whole suite on `main` by hand: `gh workflow run ci.yml --ref
 main` (likewise `vm-scripts.yml`, `windows.yml -f all=true`, `worker-update.yml`, `dev-drive.yml`).
+
+**A scheduled workflow that stays red** (w11716): a schedule's run on a trunk belongs to no pull request, so its failure
+shows nowhere (`windows.yml`'s daily suite was red from 2026-12-17 to 12-27 before a person saw it, the last run without
+running a test). The portal (`server/scheduledRuns.ts`) reads the finished scheduled runs on the trunk of ff-factory, ffu and
+FinalFactory every 15 minutes, every workflow with a `schedule:`, new ones too:
+
+- **Red twice in a row files one high priority request**, approved, in that repo, on the system payer's account; the
+  dispatcher gives it to a worker like any other. It names the workflow, the first and the newest red run, and the newest
+  one's failing jobs, steps and tests. One red run files nothing. An open request that already names one of those runs (its
+  number or link in the title, brief or log) is taken as the request, with a note, and none is filed.
+- **While it is open there is no second one.** Once it is done, two red runs started after that file another. One a person
+  declined or cancelled stays quiet until the workflow has been green again.
+- **Green again** is noted on the request and told to its worker, or to the dispatcher when none is on it. The request stays
+  open: whoever has it closes it.
+- Cancelled and skipped runs count neither way. **A green `windows.yml` run whose logs count no test is red**
+  (`RUNS_TESTS`; it reads node's `ℹ tests N` summary, so a reporter without that line needs `testsCounted` changed).
+- Not here: FinalFactory's `master-batch.yml`, whose own watch files for it (intake.md, "Master batch reds"); a schedule
+  that stops running; runs started by hand. State: `<dataDir>/scheduled-runs.json`. The portal's log says `scheduled runs:`.
 
 **CI scripts and runner tooling run on every OS** (lothsahn, 2026-11-29, w6996): a change to a workflow's scripts, a
 runner's tooling or a gate on the runners is built for the Windows, macOS and Linux runners together, an OS left out only

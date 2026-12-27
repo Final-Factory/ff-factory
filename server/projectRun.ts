@@ -20,6 +20,8 @@ export interface ProjectRun {
   token?: string;
   /** Its workers' Claude Code folder, where that is not the process's own CLAUDE_CONFIG_DIR. */
   claudeDir?: string;
+  /** The names its daemon.json gives in "env": its agent hosts get those whatever the list says (hostEnvList.ts). */
+  envNames?: readonly string[];
 }
 
 const own: ProjectRun = {};

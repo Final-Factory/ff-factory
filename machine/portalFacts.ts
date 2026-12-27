@@ -137,11 +137,11 @@ export class Portals {
   }
 
   /**
-   * Refused until a run's login, environment, secrets and keys are kept per project too (steps 3b to 3e): with a second portal before
-   * that, one project's worker could get another's login. `untilReady` is for the tests of this file.
+   * Refused until the switch itself is built (step 4) and start-up work and timers name their project: with a second portal before
+   * that, one project's work could still take another's login. `untilReady` is for the tests of this file.
    */
   add(p: PortalFacts, untilReady?: 'test'): void {
-    if (untilReady !== 'test') throw new Error(`a second portal (${p.scope()}) cannot join this daemon yet: logins and keys are not kept per project (w11567)`);
+    if (untilReady !== 'test') throw new Error(`a second portal (${p.scope()}) cannot join this daemon yet: not all of its work names its project (w11567)`);
     if (this.all.some((x) => x.scope() === p.scope())) throw new Error(`this daemon has a portal of ${p.scope()} already (w11567)`);
     this.all.push(p);
   }

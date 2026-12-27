@@ -20,6 +20,8 @@ import { startCheck } from './startChecks.ts';
 import { AFTER_BORROWERS, borrowersFirst, type Borrowers } from './borrowers.ts';
 import { boundedDeletes, journaled, passJournal, type DeleteJournal, type JournalItem } from './cleanupJournal.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
+import type { ClosedPacks } from '../shared/types.ts';
+import { packsLine, packsRows } from './closedPacks.ts';
 import { daemonTempDir, systemTempDir, systemTempEnv } from '../machine/daemonTemp.ts';
 
 export { DEFAULT_CLEANUP, type CleanupPolicy } from './config.ts';
@@ -3736,6 +3738,8 @@ export interface CleanupRunnerDeps {
   /** One pass: plan and remove (`low`: below the soft threshold); `opts.dryRun`: plan only. */
   pass(low: boolean, opts: PassOptions): Promise<CleanupRun>;
   consumers(): Promise<{ path: string; bytes: number }[]>;
+  /** What the pass found of closed workers' folders that can never be archived (w11707). */
+  packs?(): ClosedPacks | undefined;
   /** For tests: AFTER_PASS_MS. */
   afterPassMs?: number;
   /**
@@ -4063,6 +4067,7 @@ export class CleanupRunner {
       let after = vols.free;
       const soft = softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? vols.total : undefined);
       const belowSoft = after !== undefined && after < soft;
+      const packs = this.d.packs?.();
       const summary: CleanupSummary = {
         at: new Date(this.now()).toISOString(),
         trigger,
@@ -4081,6 +4086,7 @@ export class CleanupRunner {
         ...(r.planned?.length ? { planned: r.planned.slice(0, 200), plannedBytes: r.planned.reduce((n, x) => n + x.bytes, 0) } : {}),
         ...(r.listed?.length ? { listed: listedFirst(r.listed, this.d.root?.()).slice(0, 50) } : {}),
         ...(r.held?.length ? { held: r.held.slice(0, 50) } : {}),
+        ...(packs ? { packs } : {}),
         ...(r.media ? { media: r.media } : {}),
         ...(r.phasesMs ? { phasesMs: r.phasesMs } : {}),
         passMs,
@@ -4289,7 +4295,7 @@ export function describeCleanup(s: CleanupSummary): string {
   const listed = s.listed?.length ? ` ${s.listed.length} stale-looking item(s) it kept for a person: not attributable to a request, or outside the worker install folder.` : '';
   const held = s.held?.length ? ` Rebuildable caches it kept in worker folders: ${s.held.length} place(s), ${gb(s.held.reduce((n, h) => n + h.bytes, 0))}, each with the check that kept it.` : '';
   const alone = s.ffuFirstAlone ? `, the released ffu slots' first step alone beside a ${s.duringLow ? 'low pass' : 'pass that is not low'}` : '';
-  return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}${alone}${s.dryRun ? ', dry run' : ''}${s.stale ? ', with stale output' : ''}): ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}${s.failed ? `, ${s.failed} skipped` : ''}${free}.${temp}${planned}${listed}${held}${staleLine(s)}`;
+  return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}${alone}${s.dryRun ? ', dry run' : ''}${s.stale ? ', with stale output' : ''}): ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}${s.failed ? `, ${s.failed} skipped` : ''}${free}.${temp}${planned}${listed}${held}${packsLine(s.packs)}${staleLine(s)}`;
 }
 
 /** The newest passes of a cleanup-log.jsonl (appendCleanupLog), in full, for the cleanup_log tool. */
@@ -4323,6 +4329,7 @@ export function describeCleanupItems(s: CleanupSummary, removed: { path: string;
   if (s.planned?.length) parts.push(`${s.dryRun ? 'Would remove' : 'Would remove (warn-first or dry-run rules)'} (biggest first):`, ...s.planned.map(line));
   if (s.listed?.length) parts.push('Kept, for a person (not attributable to a request, or outside the worker install folder; look at these):', ...s.listed.map((x) => `- ${x.path}  ${gb(x.bytes)}  (${x.why})`));
   if (s.held?.length) parts.push('Kept, rebuildable caches in worker folders (with the check that kept them, w1813):', ...s.held.map((x) => `- ${x.path}  ${gb(x.bytes)}  (${x.why})`));
+  parts.push(...packsRows(s.packs));
   return parts.join('\n');
 }
 

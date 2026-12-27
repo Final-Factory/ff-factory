@@ -46,6 +46,7 @@ import { portalPrEvidence } from '../machine/evidenceGate.ts';
 import { GithubStatus } from './githubStatus.ts';
 import { BlockerWatch, ghCompileVerdict, ghEvidenceRefusal, ghPrHealth } from './blockerWatch.ts';
 import { MasterBatchWatch } from './masterBatch.ts';
+import { ScheduledRunsWatch } from './scheduledRuns.ts';
 import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
 import { intakeSettings } from './intakeRules.ts';
@@ -108,6 +109,7 @@ import { diskCriticalNotice, gatesOf } from '../shared/blockers.ts';
 import { withOutsideText } from '../shared/outsideText.ts';
 import { CELL_DOWN_FILE, CellDownAlert, type WatchedCell } from './cellDownAlert.ts';
 import { NO_COMPUTERS_FILE, NoComputersAlert } from './noComputersAlert.ts';
+import { CLOSED_PACKS_FILE, ClosedPacksAlert } from './closedPacks.ts';
 import { UNIT_WATCHDOG_FILE, UnitWatchdogMonitor, fileUnitWatchdog } from './unitWatchdog.ts';
 import { backupStatusLines } from './backupStatus.ts';
 import { ActScope, NOT_YOURS, type ActPolicy } from '../shared/actAccess.ts';
@@ -124,16 +126,15 @@ import { portalGitAccess } from './portalGit.ts';
 import { DispatcherStop, stopMeters } from './dispatcherStop.ts';
 import { ModelSwitches } from './modelSwitch.ts';
 import { agentsOnLine, autoWorkerModel } from './workerModel.ts';
-import { TokenSwitch, endedTurn, dispatcherMove, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
-import { poolWords } from '../shared/poolChoices.ts';
-import { isSpecialPool, accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
+import { TokenSwitch, endedTurn, dispatcherMove, dispatcherRoom, dispatcherRoomFrom, dispatcherWait, orchestratorOut, type DispatcherAccount, type RateLimitInfo } from './tokenSwitch.ts';
+import { accountSetupLines, addSecretEnv, addSecretValues, dispatcherPoolPerson, reserveLines, reserveWarnings, hostRoleOf, liveCounter, liveOnAccount, pinnedDispatcherEntry, reservedCredentials, shownRoles } from './secrets.ts';
 import { dataSizes } from './dataSizes.ts';
 import { logMemory } from './memoryLog.ts';
 import { scrubAtStart } from './scrubSecrets.ts';
 import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
 import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser, type PoolView } from './tokenPool.ts';
-import { poolForRef, type GatePoolToken } from './usageGate.ts';
+import { gatePool, gateServes, usagePoolOf, type GateFacts, type GatePoolToken, type GateWho } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, servesPerson, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { vaultScopeOf } from '../shared/vaultScope.ts';
@@ -858,6 +859,28 @@ machines.cleanupNotice = (machineId, text) => {
   notifier.host(`Disk space on ${machineId}`, text);
   machines.report?.(withOutsideText(`[machine ${machineId}] Clean-up cannot free enough disk space.`, { kind: 'computer', id: machineId }, text));
 };
+const closedPacksFile = path.join(cfg.dataDir, CLOSED_PACKS_FILE);
+const closedPacks = new ClosedPacksAlert({
+  load: () => {
+    try {
+      return JSON.parse(fs.readFileSync(closedPacksFile, 'utf8'));
+    } catch {
+      return undefined;
+    }
+  },
+  save: (v) => {
+    try {
+      writeJsonDurable(closedPacksFile, v);
+    } catch (e) {
+      console.warn(`closed packs alert: could not write ${CLOSED_PACKS_FILE}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  },
+  notice: (machineId, text) => {
+    notifier.host(`Kept worker folders on ${machineId}`, text);
+    machines.report?.(withOutsideText(`[machine ${machineId}] Closed workers' temp folders need a look.`, { kind: 'computer', id: machineId }, text));
+  },
+});
+machines.closedPacks = (machineId, packs) => closedPacks.note(machineId, packs);
 // The outside watchdog (docs/self-recovery.md): a Mac watches this host and alerts the user's phone through ntfy.
 const outside = loadOutsideWatchState(cfg.dataDir);
 const outsideConfiguredMachine = isPortalOnlyHub(cfg) && cfg.outsideWatch?.machine === providers.id ? undefined : cfg.outsideWatch?.machine;
@@ -2242,9 +2265,9 @@ const blockerWatch = new BlockerWatch({
   online: (id) => (store.machines.has(id.toLowerCase()) ? machines.hasHello(id.toLowerCase()) : undefined),
   paused: (id) => !!store.machines.get(id.toLowerCase())?.pause?.paused,
   workerAway: (id) => agents.workerAway(id),
-  // A usage gate naming a vault token (w1109: the dispatcher token's stop) clears when that token's owner's pool can serve a
-  // worker again, on that token or another; any other account when its meters are clear.
-  usageClear: (account) => ownerPoolServes(account) ?? accountClear(account),
+  // A usage gate naming a vault token (w1109: the dispatcher token's stop) clears when an account the waiting request's person
+  // may use can serve a worker (w11701; with no known person, one of the token's owner's); any other account when its meters are clear.
+  usageClear: (account, gate, waiter) => gateServes(account, agents.orchestrators.gateWho(waiter, gate), gateFacts) ?? accountClear(account),
   disk: (id) => machines.diskRoom(id),
   ffuSlot: (id, session) => agents.ffuSlotTurn(id, session),
   nightlyAt: () => nightlyAt,
@@ -2283,9 +2306,9 @@ const blockerWatch = new BlockerWatch({
 setTimeout(() => void agents.orchestrators.boardWarmed(intake.settings.lookbackDays), 5_000).unref();
 agents.blockerWatch = blockerWatch;
 // A usage gate keeps the pool's own name for its ref and the hold's end (w1126: "vault-lothsahn-1" never matched and never cleared).
-agents.usageRef = (ref) => usageRefOf(ref);
+agents.usageRef = (ref, who) => usageRefOf(ref, who);
 // w8685: a usage gate naming a pool its person no longer runs on is released or moved when their pool setting changes.
-agents.usagePool = (ref) => poolForRef(ref, gatePools());
+agents.usagePool = (ref, who) => usagePoolOf(ref, who, gateFacts);
 // w8737: an owner's orchestrator lists and clears token-out marks (clear_token_mark); a clear polls at once, as the button does.
 agents.tokenMarks = {
   list: () => usage.outsList(),
@@ -2409,6 +2432,13 @@ if (!projectFeatureSkips('batch reverts')) batchReverts.start();
 // after FF Factory opened the revert (w1180, w7754, docs/intake.md).
 const masterBatch = new MasterBatchWatch({ cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts });
 if (!projectFeatureSkips('master batch watch')) masterBatch.start();
+// w11716: a scheduled workflow red twice in a row on a trunk files one request, FF Factory's own repo included.
+const scheduledRuns = new ScheduledRunsWatch({
+  cfg,
+  orchestrators: agents.orchestrators,
+  gh: (repo) => ghRunner(identity.systemPayer().userId, `w11716 scheduled runs of ${repo}`),
+  who: () => identity.systemPayer().userId,
+}).start();
 // w5914: a worker's "no other route" for a shell command files a request to build that route, and the waiting cards are
 // denied with the route once it deploys (server/routeRequests.ts, docs/bash-nudge.md).
 const routeRequests = new RouteRequests({ store, sessions, orchestrators: agents.orchestrators, systemPayer: () => identity.systemPayer(), lookbackDays: () => intakeSettings(cfg).lookbackDays, portalSha: () => appVersion().sha }).start();
@@ -5963,6 +5993,7 @@ function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set(
   ledgerSweep.close();
   blockerWatch.close();
   masterBatch.close();
+  scheduledRuns.close();
   ffuPostMerge.close();
   batchReverts.close();
   testHistoryCi.close();
@@ -5998,7 +6029,7 @@ const usage = new UsageTracker(cfg, () => {
   if (usage.usage) broadcast({ type: 'usage', usage: usage.usage });
   broadcast({ type: 'accounts', accounts: accountsNow() });
   // w8685: usage gates a pool switch left behind before this start (set_pool "self" on 2026-12-06 left about 40) go quietly,
-  // once, at the first usage reading (the pools cannot be read before it: gatePools needs this tracker): nothing is started,
+  // once, at the first usage reading (the pools cannot be read before it: gatePoolsRaw needs this tracker): nothing is started,
   // and the dispatcher is told the list.
   if (!poolPassDone) {
     poolPassDone = true;
@@ -6134,50 +6165,46 @@ function sourceOf(s: SessionInfo): string {
   }
   return sessionSource(s);
 }
+/** Whose accounts a session's next process runs on: the person of the requests it has in hand, else its own requester. */
+const personOfSession = (s: SessionInfo): string | undefined => agents.orchestrators.sessionPersonOf(s.id) ?? s.requestedBy?.userId;
 /** Whether the Claude account a session ran on has room again (no meter at 90% or more), or undefined when unknown (the ledger cleanup, before it resumes a worker a limit cut off). */
 function limitsClearFor(s: SessionInfo): boolean | undefined {
   // w1375: a resume starts on the pool's pick, never on the account that hit its limit, so what matters is whether its person's pool
   // can serve a worker now (the rule a new job gets, retired and used-up accounts skipped), not that one account's meters.
-  const person = agents.orchestrators.sessionPersonOf(s.id) ?? s.requestedBy?.userId;
+  const person = personOfSession(s);
   // w1717: the pool the person's setting picks, their own unless they chose another's.
   // w10805: with the accounts shared with every member, so someone with no account of their own is judged by those.
   const pool = person ? personPool(person) : [];
-  if (pool.length) return pool.some((t) => t.priority);
+  // w11701: of those, only the ones granted to its role and machine, or it would be resumed only to be held again.
+  if (person && pool.length) return personPool(person, { role: s.kind === 'standing' ? 'standing' : 'workers', machineId: s.machineId }).some((t) => t.priority);
   const source = sourceOf(s);
   const u = accountsNow().find((a) => a.sources.includes(source))?.usage;
   if (!u?.available) return undefined;
   return [u.weekly, u.session, ...u.models].filter((m): m is NonNullable<typeof m> => !!m).every((m) => m.percent < 90);
 }
-/**
- * Whether the pool of the vault token called `label` ("vault-lothsahn-1 …EAAA", the name a usage gate gives it) can serve a new
- * worker now (w1109: some token of its owner's pool is the one pickPool would hand a worker), or undefined when no vault
- * token has that label.
- */
-function ownerPoolServes(label: string): boolean | undefined {
-  const p = poolForRef(label, gatePools());
-  if (!p) return undefined;
-  if (p.serves) return true;
-  // w9590: a request blocked on a Claude pool's usage limit can resume on any other configured provider with room.
-  return agents.otherProviderHasRoom('claude', p.person, { ownPool: true });
-}
 /** Every person's pool as a usage gate reads it (server/usageGate.ts). */
 function gatePoolsRaw() {
   return vault.pools({ usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), reservedFor });
 }
-/** w10805: the Claude accounts `person`'s work may run on now: their pool setting's, with those shared with every member. */
-function personPool(person: string) {
-  return vault.claudePoolFor(person, { poolPref: agents.poolOf(person), usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), reservedFor });
+/** w10805: the Claude accounts `person`'s work may run on now: their pool setting's, with those shared with every member; with `on`, those granted to that role and machine. */
+function personPool(person: string, on?: { role: 'workers' | 'standing'; machineId?: string }) {
+  return vault.claudePoolFor(person, { on, poolPref: agents.poolOf(person), usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), reservedFor });
 }
-function gatePools(): [string, GatePoolToken[]][] {
-  const pools = gatePoolsRaw();
-  return [...pools].map(([person, list]) => [person, list.map((t) => ({ name: t.entry.name, last4: t.entry.last4, priority: t.priority, view: t.view }))]);
-}
+const gateToken = (t: { entry: { name: string; last4: string }; priority: boolean; view: PoolView }): GatePoolToken => ({ name: t.entry.name, last4: t.entry.last4, priority: t.priority, view: t.view });
+/** What a usage gate asks (server/usageGate.ts): the pools by owner, the waiting person's own choice of accounts (w11701), the other providers. */
+const gateFacts: GateFacts = {
+  pools: () => [...gatePoolsRaw()].map(([person, list]): [string, GatePoolToken[]] => [person, list.map(gateToken)]),
+  personPool: (person, machineId) => personPool(person, { role: 'workers', machineId }).map(gateToken),
+  offered: (person) => personPool(person).map(gateToken),
+  otherProvider: (person, o) => agents.otherProviderHasRoom('claude', person, o),
+};
 /**
  * What a usage gate's ref names (w1126): a vault pool (its token's label and when its hold lifts, server/usageGate.ts), else an
- * account by its email, label or id; undefined for nothing, so decide_work refuses a gate that could never clear.
+ * account by its email, label or id; undefined for nothing, so decide_work refuses a gate that could never clear. The hold's
+ * end is that of the accounts `who`'s work may use (w11701), the owner's pool's with no person.
  */
-function usageRefOf(ref: string): { ref: string; until?: string } | undefined {
-  const p = poolForRef(ref, gatePools());
+function usageRefOf(ref: string, who?: GateWho): { ref: string; until?: string } | undefined {
+  const p = gatePool(ref, who, gateFacts);
   if (p) return { ref: p.ref, ...(p.until ? { until: p.until } : {}) };
   const n = ref.trim().toLowerCase();
   return accountsNow().some((a) => [a.id, a.label, a.email ?? ''].some((x) => x.toLowerCase() === n)) ? { ref: ref.trim() } : undefined;
@@ -6620,7 +6647,7 @@ function dispatcherToken(): { key: string; name: string; owner?: string } | unde
     const on = dispatcherAccount();
     const mine = poolTokensOf(pool).find((t) => `token:${t.entry.fingerprint}` === on);
     if (!on || !mine) return undefined;
-    return dispatcherRoomIn(poolTokensOf(pool), on) ? undefined : { key: on, name: `${mine.entry.name} …${mine.entry.last4}`, owner: pool };
+    return dispatcherRoomIn({ pool, named: true }, on) ? undefined : { key: on, name: `${mine.entry.name} …${mine.entry.last4}`, owner: pool };
   }
   const pinned = pinnedDispatcherEntry(cfg);
   const got = pinned !== undefined ? vault.claudeByName(pinned) : undefined;
@@ -6684,60 +6711,42 @@ const personTokenOut = (on: string, person: string) => {
   return orchestratorOut([[pool, personPool(person).map(tokenView)] as const, ...others], account, pool);
 };
 agents.orchestratorTokenOut = (account, pool, person) => (person ? personTokenOut(account, person) : orchestratorOut(poolViews(), vault.currentKey(account), pool));
-/**
- * w5921: a token of `pool` other than `except` the dispatcher may move to now: not used up, retired, capped or held, not marked
- * out, and below the dispatcher's stop line. The one rule for a move off a token that is out and for the stop line (review of
- * #1312: a capped or held token counted as room there and moved nothing, so the stop never fired and nothing moved).
- */
-type GateToken = ReturnType<typeof poolTokensOf>[number];
-function dispatcherRoomIn(pool: readonly GateToken[], except?: string) {
-  return pool.find((t) => {
-    const k = `token:${t.entry.fingerprint}`;
-    return k !== except && !usage.outOf(k) && !['exhausted', 'retired', 'held'].includes(t.view.state) && !t.view.capped && !stopMeters(usage.usageOf(k), poolLimits(cfg)).length;
-  });
+const dispatcherMeters = { out: (key: string) => !!usage.outOf(key), atStop: (key: string) => stopMeters(usage.usageOf(key), poolLimits(cfg)).length > 0 };
+/** A token the dispatcher may move to (dispatcherRoom, the one rule) of those `c` lets it use. */
+const dispatcherRoomIn = (c: DispatcherAccount, except?: string, held = false) => dispatcherRoom(dispatcherTokens(c).map(tokenView), dispatcherMeters, except, held);
+/** The tokens of the pool the dispatcher may use: that person's own, or what is shared with a payer who owns none (w11700). */
+function dispatcherTokens(c: DispatcherAccount) {
+  return c.shared ? personPool(c.pool) : poolTokensOf(c.pool);
 }
 /** w5921: whether the dispatcher would start on a token now, as its config names it (a pin that is not out, or room in its pool). */
 function dispatcherHasRoom(): boolean {
   const c = dispatcherAccountCfg();
   if (c.pinned) return !!c.pinned.key && !usage.outOf(c.pinned.key) && !agents.tokenUnusable?.(c.pinned.key);
-  return !!dispatcherRoomIn(dispatcherTokens(c));
+  return !!dispatcherRoomIn(c, undefined, true);
 }
+/** w11700: whether the dispatcher's next message starts it now: a token to move to, or a model of its list that can run (Gemini included). */
+const dispatcherCanStart = () => dispatcherHasRoom() || !agents.resolveModels('dispatcher', undefined, agents.orchestrators.dispatcherId).none || 'model' in agents.dispatcherFallback();
 /** w5921: why the dispatcher's process on `account` restarts on another token, else undefined (dispatcherMove). */
 function dispatcherMoveWhy(on: string): { why: string; out: boolean } | undefined {
   const account = vault.currentKey(on);
   const c = dispatcherAccountCfg();
-  const mine = dispatcherTokens(c);
-  const room = !!dispatcherRoomIn(mine, account);
-  const views = [[c.pool, mine.map(tokenView)] as const, ...poolViews().filter(([who]) => who.toLowerCase() !== c.pool.toLowerCase())];
-  const serves = c.pinned || c.named ? undefined : vault.claudeServes(account, identity.systemPayer().userId, agents.poolOf(identity.systemPayer().userId));
-  return dispatcherMove(c, views, account, { serves, label: tokenLabel(account), owner: agents.tokenOwner?.(account), room, atStop: room && stopMeters(usage.usageOf(account), poolLimits(cfg)).length > 0 });
+  const from = c.pinned ? { room: false, atStop: false } : dispatcherRoomFrom(dispatcherTokens(c).map(tokenView), dispatcherMeters, account);
+  const pools = c.shared ? [[c.pool, dispatcherTokens(c).map(tokenView)] as const] : poolViews();
+  return dispatcherMove(c, pools, account, { label: tokenLabel(account), owner: agents.tokenOwner?.(account), serves: c.shared ? agents.tokenServes?.(account, c.pool) : undefined, ...from });
 }
 agents.dispatcherAccountMove = dispatcherMoveWhy;
 agents.tokenLabel = tokenLabel;
-agents.dispatcherHeldWhy = () => (dispatcherHasRoom() ? undefined : dispatcherWaitWhy());
+agents.dispatcherHeldWhy = () => (dispatcherCanStart() ? undefined : dispatcherWaitWhy());
 agents.operatorAlert = (line) => agents.orchestrators.toPeople(identity.list().filter((u) => u.role === 'owner' || vault.hasClaudeFor(u.userId)), line, true);
-/** What claudeAccounts.dispatcher names now, as dispatcherMove reads it. */
+/** The Claude accounts the dispatcher may use now: the one rule its model list and its start read too (w11700). */
 function dispatcherAccountCfg(): DispatcherAccount {
-  const pinned = pinnedDispatcherEntry(cfg);
-  if (pinned !== undefined) {
-    const got = vault.claudeByName(pinned);
-    return { pinned: { name: pinned, key: got ? `token:${got.entry.fingerprint}` : undefined, label: got ? `${got.entry.name} …${got.entry.last4}` : undefined }, pool: '', named: false };
-  }
-  const named = dispatcherPoolPerson(cfg);
-  if (named !== undefined) return { pool: named, named: true };
-  const payer = identity.systemPayer().userId;
-  const pool = agents.poolOf(payer);
-  return { pool, named: false, ...(isSpecialPool(pool) ? { words: poolWords(pool, payer) } : {}) };
-}
-/** The tokens the dispatcher may run on: the pool its config names, else what the system payer's own setting offers them (w11685). */
-function dispatcherTokens(c: DispatcherAccount) {
-  return c.pinned ? [] : c.named ? poolTokensOf(c.pool) : personPool(identity.systemPayer().userId);
+  return agents.dispatcherAccount();
 }
 /** w5921: why the dispatcher waits when no token it may run on has room, with the first reset. */
 function dispatcherWaitWhy(): string {
   const c = dispatcherAccountCfg();
-  const tokens = dispatcherTokens(c).map((t) => ({ label: `${t.entry.name} …${t.entry.last4}`, until: usage.outOf(`token:${t.entry.fingerprint}`)?.until ?? (t.view.until ? Date.parse(t.view.until) : undefined) }));
-  return dispatcherWait(c, tokens, Date.now());
+  const tokens = c.pinned ? [] : dispatcherTokens(c).map((t) => ({ label: `${t.entry.name} …${t.entry.last4}`, until: usage.outOf(`token:${t.entry.fingerprint}`)?.until ?? (t.view.until ? Date.parse(t.view.until) : undefined) }));
+  return dispatcherWait(c, tokens, Date.now(), agents.dispatcherFallback());
 }
 // w8703: the log of workers moved to their person's default model, kept like the token switches.
 agents.modelSwitches = new ModelSwitches({ file: path.join(cfg.dataDir, 'model-switches.json') });
@@ -6756,6 +6765,8 @@ const tokenSwitch = new TokenSwitch({
     // A standing agent's new run picks its token at its start, and waits for its pool when no token has room (w1126).
     if (s.kind === 'standing') return true;
     if (s.kind !== 'orchestrator') return limitsClearFor(s);
+    // w11700: no Claude token it may use has room and its list goes on to Gemini: it restarts there (Agents.orchestratorPoolMove).
+    if (agents.toGemini(s)) return true;
     // w5921: the dispatcher's pool (its config's) has a token it would be better on.
     // A config move into a pool with no room is no resume (it waits; the config change alerted, review of #1312).
     if (agents.orchestrators.isDispatcher(s)) return !!s.account && !!dispatcherMoveWhy(s.account) && dispatcherHasRoom();
@@ -6792,6 +6803,7 @@ const tokenSwitch = new TokenSwitch({
     return newly;
   },
   ownerOf: (account) => agents.tokenOwner?.(account),
+  personOf: personOfSession,
   say: (s, line) => store.append(s.id, { kind: 'system', text: line }),
   tellOwner: (account, line) => {
     const owner = agents.tokenOwner?.(account);
