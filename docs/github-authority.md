@@ -53,7 +53,10 @@ value, as the command leaves it (`$env:TEMP = ...` earlier in the command counts
 keeps its paths as written, which stays refused. `$env:GH_REPO` and `$env:GIT_*` set in the command count as they do in
 Bash, except that one literal `$env:GH_REPO = 'owner/repo'` is read as that repository.
 A Gemini worker's shell calls are all named Bash, but on Windows its shell is PowerShell, so there they are read by these
-rules too (w11676, `agyShell` in [server/agyQuery.ts](../server/agyQuery.ts)).
+rules too (w11676, `agyShell` in [server/agyQuery.ts](../server/agyQuery.ts)). Its call can carry the command under more
+than one name, a folder, and an MCP tool's name beside them: the call is judged as each (`callReadings`, w11681), and one
+refusal refuses it. A live call has `CommandLine`, `WaitMsBeforeAsync` and `toolSummary` (transcripts, 2026-12-21 to 27);
+the worker host's log names the fields of one that has more than one reading.
 
 **A folder git could not answer about stays refused, and the refusal says why** (w11676, `readRemotes`). Git that runs out
 of time (a busy computer) is asked once more with a longer limit; then the worker is told to run the same command again
@@ -115,6 +118,9 @@ none away. One thing passes that did not: a quoted folder with a space, once ref
 - **Word by word** (`server/shellSteps.ts`): the simple commands the shell would run, each with its real words. A quoted folder
   with a space is one word, a heredoc's body and a quoted title are text, `bash -c` and `$(...)` are commands of their own.
   Text that does not parse is judged by the older readings alone.
+- **With what it starts** (w11681, `startedSteps`), judged beside the two above: the program of `Start-Process`, `Start-Job`,
+  `pwsh -WorkingDirectory` or cmd's `start /d`, in the folder it is told to run in, and what PowerShell assigns or returns
+  (`$x = cd <folder>` moves the folder). A folder that cannot be read refuses a write in it, and starts more than 12 deep are refused.
 
 What follows from it:
 

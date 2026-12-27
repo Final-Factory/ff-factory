@@ -21,6 +21,16 @@ export const FROM_INPUT = '${xargs-input}';
 
 const SHELLS = /^(?:bash|sh|zsh|dash|ksh)$/;
 const POWERSHELLS = /^(?:powershell|pwsh)$/;
+const JOBS = /^(?:start-job|sajb)$/;
+/** PowerShell's commands that start another program or a job, and cmd's `start`. */
+const STARTERS = new RegExp(`^(?:start-process|saps|start)$|${JOBS.source}`);
+/** Options of cmd's `start`: `/d`, `/wait`, `/dC:/x`, `/wait/dC:/x` (`//d` in Git Bash). */
+const CMD_OPTION = /^(?:\/{1,2}(?:min|max|separate|shared|low|normal|high|realtime|abovenormal|belownormal|wait|b|i|affinity|node|machine))*(?:\/{1,2}d(.*))?$/i;
+const CMD_VALUED = /\/(?:affinity|node|machine)$/i;
+/** Start-Process's parameters that take no value. */
+const SWITCHES = ['wait', 'nonewwindow', 'passthru', 'loaduserprofile', 'usenewenvironment', 'whatif', 'confirm', 'verbose', 'debug'];
+/** What may stand before a command's first word: a keyword, a wrapper or its option, a variable set for it. */
+const BEFORE_COMMAND = /^(?:return|then|do|else|if|while|until|call|time|nohup|env|command|exec|sudo|!|\.|-\S*|\w+=.*)$/i;
 const TEXT_WORD = new RegExp(`^(?:${TEXT_FLAG})$`);
 const TEXT_WORD_EQUALS = new RegExp(`^((?:${TEXT_FLAG})=)`);
 const TOPLEVEL = /^\s*git\s+rev-parse\s+--show-toplevel\s*$/;
@@ -28,6 +38,9 @@ const MAX_DEPTH = 12;
 
 /** The text does not parse: an open quote, or nesting deeper than anything a worker writes. */
 class Unread extends Error {}
+
+/** Commands that start commands, nested deeper than MAX_DEPTH. */
+class TooDeep extends Error {}
 
 const programOf = (w: string) => w.toLowerCase().replace(/^.*[\\/]/, '').replace(/\.exe$/, '');
 
@@ -41,23 +54,47 @@ export function shellSteps(command: string, shell: 'Bash' | 'PowerShell' = 'Bash
   }
 }
 
+/**
+ * w11681: a second reading, judged beside shellSteps' own, never in its place: a program or job that a command starts is a
+ * step of its own, in the folder it is told to run in, and what PowerShell assigns or returns is a command. `'too deep'`
+ * when they nest further than this follows.
+ */
+export function startedSteps(command: string, shell: 'Bash' | 'PowerShell' = 'Bash'): ShellStep[] | 'too deep' | undefined {
+  try {
+    return shell === 'PowerShell' ? new PowerShellReader(command.replace(HERE_CALL, '$PWD'), 0, true).read() : new BashReader(command, 0, true).read();
+  } catch (e) {
+    if (e instanceof TooDeep) return 'too deep';
+    if (e instanceof Unread) return undefined;
+    throw e;
+  }
+}
+
+/** The folder the shell is in: `(Get-Location)`, `$PWD`, `$PWD.Path`, cmd's `%CD%`. */
+const HERE_CALL = /\$?\((?:get-location|gl|pwd)\)(?:\.(?:provider)?path)?/gi;
+const HERE = /^(?:\$(?:pwd|\{pwd\})(?:\.(?:provider)?path)?|%cd%)$/i;
+
 abstract class Reader {
   protected i = 0;
   protected readonly out: ShellStep[] = [];
   protected words: string[] = [];
   protected bare = new Set<string>();
   private quotedWords: boolean[] = [];
+  /** Where in `out` the steps of the blocks and brackets of the command being read begin. */
+  private from = 0;
   protected word = '';
   protected has = false;
   protected quoted = false;
   protected bareWord = false;
   protected readonly s: string;
   protected readonly depth: number;
+  /** Whether this is startedSteps' reading. */
+  protected readonly started: boolean;
 
-  constructor(s: string, depth: number) {
+  constructor(s: string, depth: number, started = false) {
     if (depth > MAX_DEPTH) throw new Unread();
     this.s = s;
     this.depth = depth;
+    this.started = started;
   }
 
   protected add(text: string): void {
@@ -81,24 +118,53 @@ abstract class Reader {
     this.words = [];
     this.bare = new Set();
     this.quotedWords = [];
+    const from = this.from;
+    this.from = this.out.length;
     if (!words.length) return;
     if (data) {
-      this.out.push({ words, bare, data });
+      this.from = this.out.push({ words, bare, data });
       return;
     }
-    const inner = this.nestedShell(fromInput({ words: [...words], bare: new Set(bare) }).words);
+    const raw = fromInput({ words: [...words], bare: new Set(bare) });
     // The text a person reads (a title, a message) is not judged, as in guard.ts withoutTextArgs.
     for (let k = 0; k < words.length; k++) {
       if (words[k].includes(OUTPUT)) continue;
       if (k > 0 && quotedWords[k] && TEXT_WORD.test(words[k - 1])) words[k] = '';
       else if (quotedWords[k]) words[k] = words[k].replace(new RegExp(`${TEXT_WORD_EQUALS.source}[\\s\\S]*$`), '$1');
     }
-    this.push(fromInput({ words, bare }));
-    this.out.push(...inner);
+    const step = fromInput({ words, bare });
+    if (this.started) {
+      const { steps, folder } = this.nested(this.parts(raw).at(-1)!.words, 0);
+      // The blocks a command was given run in its folder too.
+      const own = [...this.out.splice(folder === undefined ? this.out.length : from), ...this.parts(step), ...steps];
+      append(this.out, folder === undefined ? own : inFolder(folder, own));
+    } else {
+      this.push(step);
+      append(this.out, this.nestedShell(raw.words));
+    }
+    this.from = this.out.length;
   }
 
   protected push(step: ShellStep): void {
     this.out.push(step);
+  }
+
+  /** The commands in one, the one that runs last: PowerShell's assignment holds another. */
+  protected parts(step: ShellStep): ShellStep[] {
+    return [step];
+  }
+
+  /** What a command starts (another shell's text, the program Start-Process names), and the folder it is told to run in. */
+  private nested(words: string[], level: number): { steps: ShellStep[]; folder?: string } {
+    if (level > MAX_DEPTH) throw new TooDeep();
+    const started = startedBy(words);
+    const folder = started ? started.folder : shellFolder(words);
+    const elsewhere = folder === undefined || HERE.test(folder) ? undefined : folder;
+    if (!started) return { steps: this.nestedShell(words), folder: elsewhere };
+    if (!started.command.length) return { steps: [], folder: elsewhere };
+    const inner = this.nested(started.command, level + 1);
+    const steps = [{ words: started.command, bare: new Set(started.command.filter((w) => /[$@]/.test(w))) }, ...inner.steps];
+    return { steps: inner.folder === undefined ? [mark('open'), ...steps, mark('close')] : inFolder(inner.folder, steps), folder: elsewhere };
   }
 
   /** The steps of a command given to another shell as text: `bash -c "…"`, `eval "…"`, `pwsh -Command "…"`, `cmd /c …`. */
@@ -115,11 +181,15 @@ abstract class Reader {
     } else if (POWERSHELLS.test(name)) {
       const flag = rest.findIndex((w) => /^[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$/i.test(w));
       if (flag >= 0) text = rest.slice(flag + 1).join(' ');
+      else if (this.started) text = rest[rest.findIndex((w) => /^-(?:cwa|commandw[a-z]*)$/i.test(w)) + 1 || rest.length];
       shell = 'PowerShell';
     } else if (name === 'eval') text = rest.join(' ');
     else if (name === 'cmd') {
       const flag = rest.findIndex((w) => /^\/{1,2}[ck]$/i.test(w));
       if (flag >= 0) text = rest.slice(flag + 1).join(' ');
+      // In cmd a backslash separates folders and never escapes.
+      const slashed = this.started && flag >= 0 ? this.sub(cmdText(rest.slice(flag + 1)), shell) : [];
+      if (slashed.length) return [mark('open'), ...slashed, mark('close')];
     } else {
       text = rest.filter((w) => !/^-command$/i.test(w)).join(' ');
       shell = 'PowerShell';
@@ -130,8 +200,9 @@ abstract class Reader {
   }
 
   private sub(text: string, shell: 'Bash' | 'PowerShell'): ShellStep[] {
+    if (this.started && this.depth >= MAX_DEPTH) throw new TooDeep();
     try {
-      return shell === 'PowerShell' ? new PowerShellReader(text, this.depth + 1).read() : new BashReader(text, this.depth + 1).read();
+      return shell === 'PowerShell' ? new PowerShellReader(text, this.depth + 1, this.started).read() : new BashReader(text, this.depth + 1, this.started).read();
     } catch (e) {
       if (e instanceof Unread) return []; // the text reading still judges it
       throw e;
@@ -139,7 +210,93 @@ abstract class Reader {
   }
 }
 
+/** `out.push(...steps)` for any number of steps: a spread that long overflows the stack. */
+const append = (out: ShellStep[], steps: readonly ShellStep[]) => {
+  for (const s of steps) out.push(s);
+};
+
+/** What `cmd /c` was given, as text: a word that was quoted keeps its quotes, unless it is a command line itself. */
+const cmdText = (words: readonly string[]) => (words.length > 1 ? words.map((w) => (/\s/.test(w) && !/[&|"]/.test(w) ? `"${w}"` : w)) : words).join(' ').replace(/\\/g, '/');
+
 const mark = (scope: 'open' | 'close'): ShellStep => ({ words: [], bare: new Set(), scope });
+
+/** `steps` as they run in `folder`, which does not outlive them. */
+const inFolder = (folder: string, steps: readonly ShellStep[]): ShellStep[] => [mark('open'), { words: ['cd', folder], bare: new Set() }, ...steps, mark('close')];
+
+/** A PowerShell parameter (`-Name`, `-Name:value`; a long dash is one too), its name in lower case. */
+function parameter(w: string): { name: string; value?: string } | undefined {
+  const m = /^[-\u2013-\u2015]([a-z]\w*)(?::([\s\S]*))?$/i.exec(w);
+  return m ? { name: m[1].toLowerCase(), value: m[2] || undefined } : undefined;
+}
+
+/** Whether a parameter's name is `full` or a start of it at least `least` letters long. */
+const names = (name: string, full: string, least = 1) => name.length >= least && full.startsWith(name);
+
+/** The folder `pwsh -WorkingDirectory <dir>` (`-wd`) starts in. */
+function shellFolder(words: readonly string[]): string | undefined {
+  const at = words.findIndex((w) => POWERSHELLS.test(programOf(w)));
+  if (at < 0 || /^(?:echo|printf|write-(?:output|host))$/i.test(words[0])) return undefined;
+  for (let i = at + 1; i < words.length; i++) {
+    const p = parameter(words[i].replace(/^(?:--|\/)(?=[a-z]+$)/i, '-'));
+    if (!p) continue;
+    if (names(p.name, 'command')) return undefined;
+    if (p.name === 'wd' || names(p.name, 'workingdirectory', 2)) return p.value ?? words[i + 1] ?? '';
+  }
+  return undefined;
+}
+
+const unassigned = (w: string) => w.replace(/^\$[^=]*=/, '');
+
+/** The program and arguments a STARTERS command runs, and the folder it is told to run them in. */
+function startedBy(words: readonly string[]): { command: string[]; folder?: string } | undefined {
+  // Past an assignment (`$p = Start-Process ...`), to the command's first word.
+  const at = words.findIndex((w, i) => STARTERS.test(programOf(unassigned(w))) && words.slice(0, i).every((b) => BEFORE_COMMAND.test(b) || /^[$[]|=$/.test(b)));
+  if (at < 0) return undefined;
+  const name = programOf(unassigned(words[at]));
+  const rest = words.slice(at + 1);
+  if (name === 'start' && rest.slice(0, 4).some((w) => CMD_OPTION.test(w)) && !rest.some((w) => names(parameter(w)?.name ?? '', 'workingdirectory', 2))) return startedByCmd(rest);
+  const job = JOBS.test(name);
+  const free: string[] = [];
+  let program: string | undefined;
+  let args: string | undefined;
+  let folder: string | undefined;
+  for (let i = 0; i < rest.length; i++) {
+    // `'a', 'b'` is one value.
+    const value = (first: string): string => {
+      let v = first;
+      while (i + 1 < rest.length && (v.endsWith(',') || rest[i + 1].startsWith(','))) v += rest[++i];
+      return v;
+    };
+    const p = parameter(rest[i]);
+    // A splat's values are not read: one may be a folder.
+    if (!p && /^@\w/.test(rest[i])) folder ??= rest[i];
+    else if (!p) free.push(value(rest[i]));
+    else if (names(p.name, 'workingdirectory', 2)) folder = p.value ?? rest[++i] ?? '';
+    else if (job) continue;
+    else if (names(p.name, 'filepath') || p.name === 'pspath') program = p.value ?? rest[++i];
+    else if (names(p.name, 'argumentlist') || p.name === 'args') args = value(p.value ?? rest[++i] ?? '');
+    else if (p.value === undefined && !SWITCHES.some((s) => names(p.name, s))) i++;
+  }
+  if (job) return { command: [], folder };
+  program ??= free.shift();
+  const given = [...(args === undefined ? [] : [args]), ...free];
+  return { command: program ? [program, ...given.flatMap(argumentWords)] : [], folder };
+}
+
+/** cmd's `start ["title"] [/d <dir>] [/options] <program> <arguments>`. */
+function startedByCmd(rest: readonly string[]): { command: string[]; folder?: string } {
+  let folder: string | undefined;
+  let i = CMD_OPTION.test(rest[0]) ? 0 : 1;
+  for (; i < rest.length && CMD_OPTION.test(rest[i]); i++) {
+    const d = CMD_OPTION.exec(rest[i])?.[1];
+    if (d !== undefined) folder = d || rest[++i] || '';
+    else if (CMD_VALUED.test(rest[i])) i++;
+  }
+  return { command: rest.slice(i), folder };
+}
+
+/** Start-Process's arguments as the program gets them: joined with spaces, and taken apart again outside double quotes. */
+const argumentWords = (list: string): string[] => (list.match(/(?:"[^"]*"|[^\s,"])+/g) ?? []).map((w) => w.replace(/"/g, ''));
 
 /** xargs' and parallel's options that take the next word. */
 const XARGS_VALUED = /^(?:-[adEeLlnPsSRjN]|--(?:arg-file|delimiter|eof|max-lines|max-args|max-procs|max-chars|process-slot-var|jobs|colsep))$/;
@@ -237,7 +394,7 @@ class BashReader extends Reader {
 
   /** A nested list as steps of its own, before the command it stands in. Starts past its opening bracket. */
   private inner(end: ')', data = false): void {
-    const r = new BashReader(this.s, this.depth + 1);
+    const r = new BashReader(this.s, this.depth + 1, this.started);
     r.i = this.i;
     r.list(end, data);
     this.i = r.i;
@@ -339,7 +496,7 @@ class BashReader extends Reader {
   }
 
   private output(text: string, inDouble: boolean): void {
-    const r = new BashReader(text, this.depth + 1);
+    const r = new BashReader(text, this.depth + 1, this.started);
     this.out.push(mark('open'), ...r.read(), mark('close'));
     this.add(TOPLEVEL.test(text) ? this.toplevel() : OUTPUT);
     if (!inDouble) this.bareWord = true;
@@ -405,7 +562,7 @@ class BashReader extends Reader {
       return;
     }
     while (s[this.i] === ' ' || s[this.i] === '\t') this.i++;
-    const target = new BashReader(s, this.depth + 1);
+    const target = new BashReader(s, this.depth + 1, this.started);
     target.i = this.i;
     target.oneWord();
     this.i = target.i;
@@ -446,9 +603,9 @@ class BashReader extends Reader {
         if ((h.tabs ? line.replace(/^\t+/, '') : line).replace(/\r$/, '') === h.delim) break;
         body += `${line}\n`;
       }
-      if (h.shell) this.out.push(mark('open'), ...new BashReader(body, this.depth + 1).read(), mark('close'));
+      if (h.shell) this.out.push(mark('open'), ...new BashReader(body, this.depth + 1, this.started).read(), mark('close'));
       else if (!h.quoted) {
-        const r = new BashReader(body, this.depth + 1);
+        const r = new BashReader(body, this.depth + 1, this.started);
         while (r.i < body.length) {
           if (body[r.i] === '\\') r.i += 2;
           else if (body[r.i] === '`' || (body[r.i] === '$' && body[r.i + 1] === '(')) r.dollar(true);
@@ -475,6 +632,24 @@ class PowerShellReader extends Reader {
     if (words.length > 3 && /^\$[\w:{}]+$/.test(words[0]) && /^[-+*/.?]*=$/.test(words[1])) {
       this.out.push({ words: words.slice(0, 3), bare }, { words: words.slice(2), bare });
     } else this.out.push(step);
+  }
+
+  /** `$x = cmd`, `$x=cmd`, `$a = $b = cmd`, `[type]$x = cmd`, `return cmd` and `. cmd` run `cmd` in this shell. */
+  protected override parts({ words, bare }: ShellStep): ShellStep[] {
+    const parts: ShellStep[] = [];
+    for (;;) {
+      if (parts.length > MAX_DEPTH) throw new TooDeep();
+      if (words.length > 1 && /^(?:return|\.)$/i.test(words[0])) {
+        words = words.slice(1);
+        continue;
+      }
+      const at = /^[$[]/.test(words[0]) ? words.findIndex((w) => w.includes('=')) : -1;
+      const glued = at < 0 ? '' : words[at].slice(words[at].indexOf('=') + 1);
+      const right = [...(glued ? [glued] : []), ...words.slice(at + 1)];
+      if (at < 0 || right.length < 2) return [...parts, { words, bare }];
+      parts.push({ words: words.slice(0, glued ? at + 1 : at + 2), bare });
+      words = right;
+    }
   }
 
   private list(end: ')' | '}' | undefined): void {
@@ -552,7 +727,7 @@ class PowerShellReader extends Reader {
   }
 
   private inner(end: ')' | '}'): void {
-    const r = new PowerShellReader(this.s, this.depth + 1);
+    const r = new PowerShellReader(this.s, this.depth + 1, this.started);
     r.i = this.i;
     r.list(end);
     this.i = r.i;

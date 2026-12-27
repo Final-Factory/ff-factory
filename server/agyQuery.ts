@@ -311,18 +311,10 @@ export function agyArgs(home: string): string[] {
  * name ends when it or the tool holds an underscore.
  */
 export function toolNameOf(call: Json, servers: readonly string[] = []): string {
-  const mcp = mcpCallOf(call);
-  if (mcp) return `mcp__${mcp.server}__${mcp.tool}`;
-  const title = String(call.title ?? call.name ?? '');
-  const bare = title.trim().replace(/^Run\s+(?=mcp_)/, '');
-  if (/^mcp__[\w-]+__[\w-]+$/.test(bare)) return bare;
-  const one = /^mcp_([\w-]+)$/.exec(bare)?.[1];
-  if (one) {
-    const server = [...servers].sort((a, b) => b.length - a.length).find((s) => one.startsWith(`${s}_`));
-    if (server) return `mcp__${server}__${one.slice(server.length + 1)}`;
-    const m = /^([a-z0-9-]+)_(.+)$/i.exec(one);
-    if (m) return `mcp__${m[1]}__${m[2]}`;
-  }
+  // w11681: a shell call that carries a command runs it, whatever its title says; callReadings has both names judged.
+  if (call.kind === 'execute' && commandsOf(call).length) return 'Bash';
+  const mcp = mcpNameOf(call, servers);
+  if (mcp) return mcp;
   switch (call.kind) {
     case 'execute':
       return 'Bash';
@@ -337,8 +329,27 @@ export function toolNameOf(call: Json, servers: readonly string[] = []): string 
     case 'fetch':
       return 'WebFetch';
     default:
-      return title || String(call.kind ?? 'tool');
+      return titleOf(call) || String(call.kind ?? 'tool');
   }
+}
+
+const titleOf = (call: Json) => String(call.title ?? call.name ?? '');
+
+/** The MCP tool a call names, in its raw input or its title. */
+function mcpNameOf(call: Json, servers: readonly string[]): string | undefined {
+  const mcp = mcpCallOf(call);
+  if (mcp) return `mcp__${mcp.server}__${mcp.tool}`;
+  const title = titleOf(call);
+  const bare = title.trim().replace(/^Run\s+(?=mcp_)/, '');
+  if (/^mcp__[\w-]+__[\w-]+$/.test(bare)) return bare;
+  const one = /^mcp_([\w-]+)$/.exec(bare)?.[1];
+  if (one) {
+    const server = [...servers].sort((a, b) => b.length - a.length).find((s) => one.startsWith(`${s}_`));
+    if (server) return `mcp__${server}__${one.slice(server.length + 1)}`;
+    const m = /^([a-z0-9-]+)_(.+)$/i.exec(one);
+    if (m) return `mcp__${m[1]}__${m[2]}`;
+  }
+  return undefined;
 }
 
 /** Whether a Claude Code permission rule ("Read", "mcp__machine", "mcp__machine__*", "mcp__machine__read_work") names a tool. */
@@ -367,7 +378,7 @@ export function permissionRule(name: string, o: Pick<Options, 'permissionMode' |
  * 2026-12-10, the coordinator 2d51f7d4). Read by its title alone it was "Bash" and a coordinator's own portal tool was refused.
  */
 function mcpCallOf(call: Json): { server: string; tool: string; args: Record<string, unknown> } | undefined {
-  const raw = (call.rawInput && typeof call.rawInput === 'object' ? call.rawInput : {}) as Record<string, unknown>;
+  const raw = rawInputOf(call);
   const server = raw.ServerName ?? raw.serverName;
   const tool = raw.ToolName ?? raw.toolName;
   if (typeof server !== 'string' || typeof tool !== 'string' || !/^[\w-]+$/.test(server) || !/^[\w-]+$/.test(tool)) return undefined;
@@ -375,16 +386,61 @@ function mcpCallOf(call: Json): { server: string; tool: string; args: Record<str
   return { server, tool, args: args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {} };
 }
 
+const rawInputOf = (call: Json): Record<string, unknown> => (call.rawInput && typeof call.rawInput === 'object' ? call.rawInput : {}) as Record<string, unknown>;
+
+const isText = (v: unknown): v is string => typeof v === 'string' && !!v.trim();
+
+/** The values of a call's fields named so, whatever their case (`Cwd`, `cwd`, `working_directory`), in the names' order. */
+const fieldsOf = (raw: Record<string, unknown>, names: readonly string[]): unknown[] =>
+  names.flatMap((n) => Object.entries(raw).filter(([k]) => k.toLowerCase().replace(/[_-]/g, '') === n).map(([, v]) => v));
+
+const wordsText = (v: unknown): string => (Array.isArray(v) ? v.map((w) => (/^[^\s"']+$/.test(String(w)) ? String(w) : String(w).includes("'") ? `"${String(w).replace(/"/g, '\\"')}"` : `'${String(w)}'`)).join(' ') : typeof v === 'string' ? v : '');
+
+/**
+ * w11681: the commands a call carries, agy's own field first, each once. A live shell call has `CommandLine`,
+ * `WaitMsBeforeAsync` and `toolSummary` (Gemini workers' transcripts, 2026-12-21 to 27). `command` and `cmd` do not count
+ * in an MCP call that is no shell call, for a tool may have an argument of that name, and not where they
+ * only label an MCP call ("MCP Tool list_work", w8998).
+ */
+function commandsOf(call: Json): string[] {
+  const raw = rawInputOf(call);
+  const title = titleOf(call);
+  const named = mcpCallOf(call);
+  const mcp = !!named || /^(?:run\s+)?mcp_|^mcp tool\s/i.test(title.trim());
+  const label = (v: unknown) => mcp && typeof v === 'string' && (v === title || /^(?:(?:run|mcp tool)\s+)?[\w-]+$/i.test(v.trim()) || (!!named && /^(?:[a-z]+(?: tool)?:?\s+)?(?:[\w-]+[/.])?[\w-]+$/i.test(v.trim()) && v.trim().endsWith(named.tool)));
+  const shellLike = call.kind === 'execute' || !mcp;
+  const shell = shellLike ? fieldsOf(raw, ['cmd', 'command']).filter((v) => !label(v)) : [];
+  const args = shellLike ? fieldsOf(raw, ['args', 'arguments']).filter(Array.isArray).map(wordsText).join(' ') : '';
+  const all = [...fieldsOf(raw, ['commandline']), ...shell].map(wordsText).filter((c) => c.trim());
+  return [...new Set(all.map((c) => (args ? `${c} ${args}` : c)))];
+}
+
 /** The tool input the portal sees: agy's raw input (an MCP call's own arguments), with a shell command also under `command` as Claude Code's Bash has it. */
 export function toolInputOf(call: Json): Record<string, unknown> {
+  const raw = rawInputOf(call);
+  const command = call.kind === 'execute' ? commandsOf(call)[0] : undefined;
+  if (command) return { ...raw, command };
   const mcp = mcpCallOf(call);
   if (mcp) return mcp.args;
-  const raw = (call.rawInput && typeof call.rawInput === 'object' ? call.rawInput : {}) as Record<string, unknown>;
-  if (call.kind === 'execute' && typeof raw.command !== 'string') {
-    const cmd = raw.CommandLine ?? raw.commandLine ?? raw.cmd ?? (typeof call.title === 'string' ? call.title : undefined);
-    if (typeof cmd === 'string') return { ...raw, command: cmd };
-  }
-  return raw;
+  return call.kind === 'execute' && typeof call.title === 'string' ? { ...raw, command: call.title } : raw;
+}
+
+/**
+ * w11681: each way a call may run, for the rules and the guards to judge: the MCP tool it names, and every command it carries,
+ * in the session's folder and in the one it names. The first is the call as toolNameOf and toolInputOf show it; a call whose
+ * fields agree has no other.
+ */
+export function callReadings(call: Json, cwd: string, servers: readonly string[] = []): { name: string; input: Record<string, unknown>; cwd: string }[] {
+  const name = toolNameOf(call, servers);
+  const input = toolInputOf(call);
+  const commands = commandsOf(call);
+  const folders = fieldsOf(rawInputOf(call), ['cwd', 'workingdirectory', 'workdir', 'directory', 'dir'])
+    .filter((d): d is string => typeof d === 'string' && !!d.trim())
+    .map((d) => path.resolve(cwd, d));
+  const shell = commands.length ? [...new Set([cwd, ...folders])].flatMap((dir) => commands.map((command) => ({ name: 'Bash', input: { ...rawInputOf(call), command }, cwd: dir }))) : [];
+  const mcp = mcpNameOf(call, servers);
+  const named = mcp && name !== mcp ? [{ name: mcp, input: mcpCallOf(call)?.args ?? rawInputOf(call), cwd }] : [];
+  return [...(name === 'Bash' && shell.length ? [] : [{ name, input, cwd }]), ...shell, ...named];
 }
 
 function blocksText(content: unknown): string {
@@ -988,11 +1044,21 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       const name = toolNameOf(call, servers);
       const input = toolInputOf(call);
       const toolUseID = String(call.toolCallId ?? `p${++msgId}`);
+      const readings = callReadings(call, cwd, servers);
+      if (readings.length > 1) console.log(`agy ${sessionId}: a call's fields (${Object.keys(rawInputOf(call)).join(', ').slice(0, 200)}) name more than one tool, command or folder; each was judged (w11681)`);
+      const judge = async (): Promise<{ deny?: string }> => {
+        for (const r of readings) {
+          const answer = await preToolUse(options, r.name, r.input, { sessionId, toolUseID, cwd: r.cwd, shell: agyShell(r.name, deps.platform) }, abort.signal);
+          if (answer.deny) return answer;
+        }
+        return {};
+      };
       // w8996: a session limited to some built-in tools (options.tools, a coordinator's Read/Glob/Grep/Write/Edit) gets no other
       // of agy's: no shell, no web. MCP tools are the allowed and disallowed rules' and the hooks' to judge.
-      const outside = Array.isArray(options?.tools) && !name.startsWith('mcp__') && !(options.tools as string[]).includes(name);
-      const hook = outside ? { deny: `${name} is not among this session's tools` } : await preToolUse(options, name, input, { sessionId, toolUseID, cwd, shell: agyShell(name, deps.platform) }, abort.signal);
-      const rule = hook.deny ? undefined : permissionRule(name, options);
+      const outside = readings.find((r) => Array.isArray(options?.tools) && !r.name.startsWith('mcp__') && !(options.tools as string[]).includes(r.name))?.name;
+      const hook = outside ? { deny: `${outside} is not among this session's tools` } : await judge();
+      const rules = readings.map((r) => permissionRule(r.name, options));
+      const rule = hook.deny ? undefined : rules.includes('deny') ? 'deny' : rules.every((r) => r === 'allow') ? 'allow' : undefined;
       let decision: PermissionResult = hook.deny
         ? { behavior: 'deny', message: hook.deny }
         : rule === 'deny'
