@@ -1040,6 +1040,9 @@ the page used to show a login form for it, a second sign-in that could not work.
     question for the whole computer reads all of them and fails closed: not welcomed until every portal said so, owners not known
     until every portal sent them, no worker a stranger or removed while any portal lists it. A daemon has one portal today and
     refuses a second; a step that has not been told which portal it means throws with several.
+    Its workers' priorities, its bar on heavy work and its hold on game players (`bench_priorities`) are in that record too, and are
+    put together as for two daemons on one root (`machine/sharedBench.ts`): a hold either sets holds for the computer. Of
+    `personPlay` only the main portal's counts.
   - **One id is one worker** (w11567, `idTaken`): a worker's id is eight characters its portal draws, and its host folder, temp
     folder, notes and slots go by it alone. So that they need no new names, a start is refused when another portal of the same
     daemon has a worker of that id (about one pair in four billion); that message fails with words to start a new worker. While
