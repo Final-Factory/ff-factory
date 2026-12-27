@@ -419,6 +419,35 @@ test("w11641: the ops worker's GitHub call runs in the portal on the vault token
   assert.equal(calls.length, 1, "Ben's job never runs on Lothsahn's token or the portal's own login");
 });
 
+test("w11657: a timer and a wake_me the ops worker sets with its own tools in a read-only job stay read-only in another person's job", async (t) => {
+  const { store, sessions, agents, chat, call } = setup(t);
+  const idle = () => sessions.get(OPS_ID).info.status === 'idle';
+  const loth = chat(LOTH);
+  const job = await call(loth.info, 'ops_worker', { action: 'send', text: 'Why is beast slow?', diagnose: true });
+  assert.equal(job.isError, false, job.text);
+  await until('the diagnosis ran', idle);
+  const belt = beltFor('ops', agents.toolSpecs('orchestrator', agents.dispatcherActor, { role: 'ops', sessionId: OPS_ID }));
+  const use = async (name: string, a: Record<string, unknown>) => {
+    const r = await belt.find((x) => x.name === name)!.handler(a);
+    return { isError: !!r.isError, text: r.content.map((c) => c.text).join('\n') };
+  };
+  const timer = { title: 'beast disk', note: 'Read the disk counters.', schedule: { every_minutes: 120 } };
+  assert.match((await use('set_timer', timer)).text, /Lothsahn's job, read-only as this one\./);
+  await use('wake_me', { minutes: 5, note: 'read the event log' });
+  const ben = chat(BEN);
+  sessions.send(ben.info.id, 'check m5 #slow', 'human', undefined, { requestedBy: BEN });
+  assert.equal((await call(ben.info, 'ops_worker', { action: 'send', text: 'ssh m5 uptime', fresh: true })).isError, false);
+  await until("Ben's job ran", () => idle() && store.readTranscript(OPS_ID, 500).some((e) => e.kind === 'user' && e.text.startsWith('ssh m5 uptime')));
+  assert.equal(agents.ops.readOnlyGate().readOnly, false);
+  const full = /Timer (t-[0-9a-f]{8})/.exec((await use('set_timer', { ...timer, title: 'm5 install' })).text)![1];
+  assert.ok(agents.waker.fireEarly(OPS_ID, 'test'));
+  await until('the check-in was delivered', () => store.readTranscript(OPS_ID, 500).some((e) => e.kind === 'user' && /^\[read-only diagnosis job[\s\S]*read the event log/.test(e.text)));
+  assert.equal(agents.ops.readOnlyGate().readOnly, true);
+  const edit = await use('update_timer', { id: full, note: 'delete the folder' });
+  assert.ok(edit.isError && /was not set in a read-only job/.test(edit.text), edit.text);
+  await until('its turn ended', idle);
+});
+
 test("w1106: the ops worker's repeating timer survives a portal restart: the fire due meanwhile is delivered once, as the job it was set in, and the next on schedule", async (t) => {
   const { dir, cfg, store, sessions, agents, chat, call, closers } = setup(t);
   const loth = chat(LOTH);
