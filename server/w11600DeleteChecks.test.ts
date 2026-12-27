@@ -164,19 +164,22 @@ function daemon(t: TestContext, root: string, whose: 'main' | 'project') {
 
 for (const whose of ['main', 'project'] as const) {
   test(`w11600: a removed worker's temp folder goes only with nothing unsaved in it (${whose} portal)`, async (t) => {
-    for (const s of STATES) {
+    for (const s of [...STATES, 'loose'] as const) {
       const root = tmpDir('w11600-temp-', t);
       const { origin } = repos(root);
       const temp = path.join(root, 'tmp', `ffa-${ID}`);
       cloned(origin, path.join(temp, 'work'));
-      put(temp, 'scratch.log');
-      leave(path.join(temp, 'work'), s);
+      put(temp, s === 'loose' ? 'scratch.log' : 'node-compile-cache/a');
+      leave(path.join(temp, 'work'), s === 'loose' ? 'clean' : s);
       const d = daemon(t, root, whose);
       d.i.onMessage({ type: 'remove', sessionId: ID, by: 'Ben, from the dashboard' });
       const line = await d.line();
       if (s === 'clean') {
-        assert.match(line, /^folder deleted: .*ffa-04aee803; whose: 04aee803; asked by: Ben, from the dashboard; checked: nothing unsaved in its 1 git repositor.*scratch\.log; last commit: .*[0-9a-f]{7,} on develop, held by origin\/develop.* \(w11600\)$/, s);
+        assert.match(line, /^folder deleted: .*ffa-04aee803; whose: 04aee803; asked by: Ben, from the dashboard; checked: nothing unsaved in its 1 git repositories, and no file outside them; last commit: .*[0-9a-f]{7,} on develop, held by origin\/develop.* \(w11600\)$/, s);
         assert.ok(!fs.existsSync(temp), s);
+      } else if (s === 'loose') {
+        assert.match(line, /^folder kept: .*why: it holds files in no git repository \(scratch\.log\)/);
+        assert.ok(fs.existsSync(path.join(temp, 'scratch.log')));
       } else {
         assert.match(line, /^folder kept: .*ffa-04aee803; whose: 04aee803; .*why: it holds work saved nowhere else \(work: /, s);
         assert.ok(fs.existsSync(path.join(temp, 'work', '.gitignore')), s);

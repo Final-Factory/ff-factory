@@ -125,8 +125,9 @@ export function reposIn(dir: string, depth = SCAN_DEPTH): string[] {
 
 /** `github`: how GitHub is asked about a commit (machine/onGithub.ts). Without it only git says what a remote has. `relied`: told of each commit a remote lists that a check took as proof. `until`: when a check starts on no further commit (CHECK_MS). */
 export type GitRun = ((cwd: string, args: string[], env?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>) & { github?: AskGithub; relied?: (repo: string, tip: string) => void; until?: number };
+/** For a check: it writes nothing either, so that the look after it can tell what others wrote (w11679: `status` rewrites the index). */
 const noRewrites = (git: GitRun): GitRun =>
-  Object.assign((cwd: string, args: string[], env?: Record<string, string>) => git(cwd, args, { ...NO_GIT_REWRITES, ...env }), {
+  Object.assign((cwd: string, args: string[], env?: Record<string, string>) => git(cwd, args, { ...NO_GIT_REWRITES, GIT_OPTIONAL_LOCKS: '0', ...env }), {
     ...(git.github ? { github: git.github } : {}),
     ...(git.relied ? { relied: git.relied } : {}),
     ...(git.until !== undefined ? { until: git.until } : {}),
@@ -505,6 +506,8 @@ export async function unsavedWork(dir: string, git: GitRun = realGit, over?: Uns
 
 /** Names an install or the system makes again wherever they are: a retired folder may lose them. */
 const REBUILT = new Set(['node_modules', '.cargo', '.rustup', '.venv', 'venv', '__pycache__', '.pytest_cache', '.DS_Store', 'Thumbs.db', 'desktop.ini']);
+/** Whether `name` is a folder or file that nothing is lost with: a tool makes it again. */
+export const rebuiltName = (name: string): boolean => REBUILT.has(name);
 /** Build caches where git ignores them. What a worker saved goes at their top (target/bench.csv): a data file there keeps the folder. */
 const CACHES = new Set(['target', 'Library', '.cache', '.vite', '.turbo', 'test-results', 'playwright-report']);
 /** Build output where git ignores the whole folder; a note, a secret or a data file in one still keeps it. */
@@ -536,7 +539,7 @@ interface Found {
  * target of 100,000 files does not hold the daemon's loop. Each list stops at `max`. Outside repositories it also names what is
  * not the tool's own in a `.cargo` or `.rustup`, and the data files at the top of a tagged cache (w10897).
  */
-export async function looseFiles(dir: string, repos: string[], max = 5, leftover: (name: string) => boolean = () => false): Promise<Found> {
+export async function looseFiles(dir: string, repos: string[], max = 5, leftover: (name: string, p: string) => boolean = () => false): Promise<Found> {
   const known = new Set(repos);
   const f: Found = { loose: [], hidden: [] };
   const add = (list: string[], p: string, note = '') => void (list.length < max && list.push(`${path.relative(dir, p) || '.'}${note}`));
@@ -552,6 +555,7 @@ export async function looseFiles(dir: string, repos: string[], max = 5, leftover
       return;
     }
     const has = (n: string) => names.some((x) => x.name === n);
+    const tagged = has(CACHE_TAG);
     const isRepo: boolean = has('.git') || (has('HEAD') && has('objects') && has('refs'));
     if (isRepo && !known.has(d)) add(f.hidden, d);
     for (const n of names) {
@@ -564,13 +568,13 @@ export async function looseFiles(dir: string, repos: string[], max = 5, leftover
         continue;
       }
       const free = !inRepo && !isRepo;
-      if (free && n.isFile() && has(CACHE_TAG) && n.name !== CACHE_TAG && dataFile(n.name)) {
-        if (!leftover(n.name)) add(f.loose, p);
+      if (free && n.isFile() && tagged && n.name !== CACHE_TAG && dataFile(n.name)) {
+        if (!leftover(n.name, p)) add(f.loose, p);
         continue;
       }
-      const known = (home && free ? n.name === 'tmp' : covered) || isRepo || has(CACHE_TAG) || REBUILT.has(n.name) || (d === path.join(dir, INBOX_DIR) && inboxCopy(n.name));
+      const known = (home && free ? n.name === 'tmp' : covered) || isRepo || tagged || REBUILT.has(n.name) || (d === path.join(dir, INBOX_DIR) && inboxCopy(n.name));
       if (n.isDirectory()) await walk(p, known, inRepo || isRepo);
-      else if (!known && !leftover(n.name)) add(f.loose, p);
+      else if (!known && !leftover(n.name, p)) add(f.loose, p);
     }
   };
   await walk(dir, false);
@@ -866,8 +870,9 @@ export const canFetchFrom = (name: string): boolean => !/^-|[=\s\p{Cc}~^:?*[\\]/
  */
 async function newestTrunks(repo: string, git: GitRun, tips: { now: string; name: string }[]): Promise<{ has: string[]; git: GitRun; done: () => Promise<void> }> {
   let scratch: string | undefined;
+  let dated: (() => Promise<void>) | undefined;
   const done = async (): Promise<void> => {
-    if (scratch) await removeTree(scratch).catch(() => undefined);
+    if (scratch) await removeTree(scratch).then(dated).catch(() => undefined);
   };
   const has: string[] = [];
   const names = [...new Set(tips.map((t) => t.name))].filter(canFetchFrom);
@@ -877,6 +882,9 @@ async function newestTrunks(repo: string, git: GitRun, tips: { now: string; name
     const dir = gitFolderOf(repo);
     const objects = dir && objectsOf(path.resolve(dir));
     if (!objects || isLink(objects)) return { has, git, done };
+    // w11679: this look is no write of the worker's, and one made meanwhile has a date of its own further in.
+    const was = await fs.promises.stat(objects);
+    dated = () => fs.promises.utimes(objects, was.atime, was.mtime);
     scratch = await fs.promises.mkdtemp(path.join(objects, FETCH_DIR));
     const env = { GIT_OBJECT_DIRECTORY: scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects };
     const conf = [...DOWNLOAD_LIMITS, '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'fetch.writeCommitGraph=false'];
