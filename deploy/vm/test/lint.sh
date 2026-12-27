@@ -63,7 +63,7 @@ deploy/vm/test/fff-vault-sync.test.sh
 deploy/vm/test/fff-vault-add.test.sh
 # `fffctl disk-usage` (w2267): sizes, counts and dates only, nothing written, no file's text, logs counted by program.
 deploy/vm/test/fff-disk-usage.test.sh
-# `fffctl migrate --leftovers` and --remove-leftovers (w11650): what BEAST's move left, compared, and that folder alone removed.
+# `fffctl migrate --leftovers` and --remove-leftovers (w11650): each starts what it says, and the check never the removal.
 deploy/vm/test/fff-migrate-leftovers.test.sh
 # What the portal's own account can open (w5506): fffctl fence-check, unprivileged.
 deploy/vm/test/fff-fence-check.test.sh
