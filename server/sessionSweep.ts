@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { hasLocalWork, neverDelete, reposUnder, runCleanup, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun } from './cleanup.ts';
+import { hasLocalWork, neverDelete, reposUnder, runCleanup, touchedSince, touchedWhy, within, type CleanupGuard, type CleanupItem, type CleanupRun } from './cleanup.ts';
 import { descendants, type ProcLite } from './installLeftovers.ts';
 import { expandShortNamesAsync, mentionsKnown, realAsync } from './ownLeftovers.ts';
 
@@ -173,6 +173,8 @@ interface Track {
   since: number;
   /** The steps done. */
   done: 0 | 1 | 2;
+  /** w11194: not looked at before this: something in it was written lately. */
+  next?: number;
 }
 
 /**
@@ -211,12 +213,17 @@ export class SessionSweeper {
         const age = now - t.since;
         const step: 1 | 2 | undefined = t.done < 2 && age >= s.cloneKeepHours * 60 * MIN ? 2 : t.done < 1 && age >= s.graceMin * MIN ? 1 : undefined;
         const back = this.d.busyNow;
-        if (!step || back?.(id)) continue;
+        if (!step || now < (t.next ?? 0) || back?.(id)) continue;
         const dir = this.d.dirOf(id);
         const roots = [this.d.tempRoot(), this.d.mediumTempRoot?.()].filter((t): t is string => !!t);
         if (!roots.some((t) => within(dir, t))) continue;
         if (!fs.existsSync(dir)) {
           t.done = 2;
+          continue;
+        }
+        // w11194: the wait counts from the last write anywhere in the folder.
+        if (s.quietMin > 0 && (await touchedWhy(dir, now - s.quietMin * MIN)) === 'changed') {
+          t.next = now + 10 * MIN;
           continue;
         }
         const plan = await planSessionSweep({ dir, step, root: this.d.root, guard: this.d.guard(), procs: await this.d.procs?.().catch(() => undefined), self: this.d.self?.(), settings: s, now, localWork: this.d.localWork });

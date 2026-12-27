@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Daemon } from '../machine/daemon.ts';
 import { ClosedSince, CLOSED_GAP_MS } from '../machine/closedSince.ts';
-import { runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
+import { CleanupRunner, cleanupRules, DEFAULT_CLEANUP, planCleanup, runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
 import { sweepGitBashStray } from './gitBashPath.ts';
 import { planInstallLeftovers } from './installLeftovers.ts';
 import { removeTree } from './renameAway.ts';
@@ -65,6 +65,7 @@ interface Inner {
   wakes: Map<string, number>;
   entries: Map<string, unknown>;
   closedSince: ClosedSince;
+  doneSince: ClosedSince;
   sweeper: SessionSweeper;
   cleanupSettings: { staleOutput?: object };
   noteClosed(): void;
@@ -98,6 +99,7 @@ function place(t: TestContext) {
   i.cleanupSettings = { ...i.cleanupSettings, staleOutput: { ...i.cleanupSettings.staleOutput, mode: 'on' } };
   let now = Date.now();
   i.closedSince = new ClosedSince(() => now);
+  i.doneSince = new ClosedSince(() => now);
   const pass = (min: number) => {
     for (let n = 0; n < min; n++) {
       now += MIN;
@@ -161,7 +163,7 @@ test('w11194: a queued message, a cut-off turn, a check-in or a portal that does
   assert.equal(i.sessionClosed(A), false);
 });
 
-for (const rule of ['closed-session-temp', 'stopped-session-temp', 'session-end-temp', 'agent-temp'])
+for (const rule of ['closed-session-temp', 'stopped-session-temp', 'session-end-temp', 'agent-temp', 'temp-old', 'temp-clones'])
   for (const when of [1, 2, 3])
     test(`w11194: a worker that returns during a pass keeps its folder (${rule}, at question ${when})`, async (t) => {
       const { i, folder, pass } = place(t);
@@ -190,12 +192,16 @@ test('w11194: other rules ask for the worker too, but not where they take caches
   const sub = path.join(dir, 'Library');
   i.owners = { [A]: { requests: [] } };
   assert.match((await ask(item(sub, { rule: 'finished-session-bulk', inSession: dir }))) ?? '', /something waits for it/);
-  assert.match((await ask(item(sub, { rule: 'any-other' }))) ?? '', /may come back/);
+  assert.match((await ask(item(sub, { rule: 'any-other' }))) ?? '', /on a request that is not closed/);
+  i.noteClosed();
   assert.equal(await ask(item(sub, { rule: 'any-other', inSession: dir })), undefined);
   i.owners = {};
   i.resumable = new Set([A]); // held only by the reopen window
+  assert.match((await ask(item(sub, { rule: 'finished-session-bulk', inSession: dir }))) ?? '', /less than 30 min/);
+  pass(31);
   assert.equal(await ask(item(sub, { rule: 'finished-session-bulk', inSession: dir })), undefined);
   i.resumable = new Set();
+  i.noteClosed();
   assert.equal(await ask(item(sub, { rule: 'finished-session-bulk', inSession: dir })), undefined);
   i.ws = { ...(i.ws as object), readyState: 3 };
   assert.match((await ask(item(dir))) ?? '', /portal is not connected/);
@@ -227,7 +233,8 @@ test('w11194: the sweep of stopped workers asks before each entry, and again onc
 });
 
 test("w11194: the daemon's own sweep waits the 30 minutes too, and not for a worker with a queued message", async (t) => {
-  const { i, pass } = place(t);
+  const { i, pass, folder } = place(t);
+  folder(A);
   const deps = (i.sweeper as unknown as { d: { busyNow(id: string): string | undefined; settings(): { quietMin: number }; sessions(): { id: string; resumable?: boolean }[] } }).d;
   assert.match(deps.busyNow(A) ?? '', /less than 30 min/);
   pass(31);
@@ -255,9 +262,9 @@ test('w11194: a worker the portal removes keeps its temp folder while a request,
 test('w11194: it is asked again after the checks of its folder', async (t) => {
   const { i, folder } = place(t);
   const dir = folder(A);
-  i.ensureBashTmp = async () => void setTimeout(() => (i.wakes = new Map([[A, Date.now() + 1e6]])), 0);
-  const live = i as unknown as { sessionLive(id: string): boolean };
-  live.sessionLive = () => true;
+  // After the first question, and before the last one.
+  const x = i as unknown as { workerTempsKept(): boolean };
+  x.workerTempsKept = () => ((i.wakes = new Map([[A, Date.now() + 1e6]])), false);
   i.onMessage({ type: 'remove', sessionId: A });
   await new Promise((r) => setTimeout(r, 1500));
   assert.equal(fs.existsSync(dir), true);
@@ -272,4 +279,106 @@ test("w11194: Git Bash's stray temp folder: a worker that returns while its fold
   assert.match(r.kept[0]?.why ?? '', /came back/);
   await sweepGitBashStray(temp, temp, () => true);
   assert.equal(fs.existsSync(dir), false);
+});
+
+/** What the general rules (agent-temp, temp-old) take here, removed as a pass does. */
+async function general(i: Inner, temp: string) {
+  const guard = i.cleanupGuard();
+  const env = { platform: process.platform as 'linux', home: path.join(path.dirname(temp), 'home'), tmp: temp };
+  const items = await planCleanup({ rules: cleanupRules(env, DEFAULT_CLEANUP), guard, low: false });
+  return { rules: items.map((x) => x.rule), run: await runCleanup(items, guard, i.cleanupBusyNow()) };
+}
+for (const [rule, min] of [['agent-temp', 600], ['temp-old', 9 * 24 * 60]] as const)
+  test(`w11194: the general rules wait and ask too (${rule}): just closed, portal away, a standing agent, then gone`, async (t) => {
+    const { i, folder, pass, temp } = place(t);
+    const dir = folder(A, min);
+    i.noteClosed();
+    const first = await general(i, temp);
+    assert.ok(first.rules.length, 'planned');
+    assert.match(first.run.failed[0]?.why ?? '', /less than 30 min/);
+    pass(31);
+    i.ws = { ...(i.ws as object), readyState: 3 };
+    assert.match((await general(i, temp)).run.failed[0]?.why ?? '', /portal is not connected/);
+    i.ws = { ...(i.ws as object), readyState: 1 };
+    i.welcomedLink = i.ws;
+    i.mayReturn = new Set([A]); // a standing agent is always in it
+    assert.equal((await general(i, temp)).run.removed.length, 0);
+    assert.ok(fs.existsSync(dir));
+    i.mayReturn = new Set();
+    assert.equal((await general(i, temp)).run.removed.length, 1);
+    assert.equal(fs.existsSync(dir), false);
+  });
+
+test("w11194: what is left of a cut-off delete gets its name back when its worker may return", async (t) => {
+  const { i, folder, pass } = place(t);
+  const dir = folder(A);
+  fs.renameSync(dir, `${dir}.ffclean-1766700000000`);
+  pass(31);
+  i.mayReturn = new Set([A]);
+  const left = item(`${dir}.ffclean-1766700000000`, { rule: 'leftover' });
+  const r = await runCleanup([left], i.cleanupGuard(), i.cleanupBusyNow());
+  assert.deepEqual([r.removed.length, fs.readFileSync(path.join(dir, 'notes.txt'), 'utf8')], [0, 'x']);
+});
+
+test('w11194: one file written lately keeps the older ones beside it, by the pass and by the sweep', async (t) => {
+  const { folder, pass, plan, temp } = place(t);
+  const dir = folder(A);
+  fs.writeFileSync(path.join(dir, 'new.txt'), 'y');
+  pass(60);
+  assert.deepEqual((await plan()).items, []);
+  let now = Date.now();
+  const s = new SessionSweeper({
+    root: path.dirname(temp), tempRoot: () => temp, sessions: () => [{ id: A, live: false }], dirOf: () => dir, now: () => now, procs: async () => [], self: () => [process.pid],
+    guard: () => ({ keep: [], inUse: [], home: path.join(path.dirname(temp), 'home') }),
+    settings: () => ({ graceMin: 10, cloneKeepHours: 6, quietMin: 30 }),
+  });
+  await s.tick();
+  now += 11 * MIN;
+  await s.tick();
+  assert.equal(fs.readdirSync(dir).length, 2);
+  now += 31 * MIN;
+  await s.tick();
+  assert.equal(fs.existsSync(dir), false);
+});
+
+test('w11194: a worker that ran and ended between two looks starts its wait again', (t) => {
+  const { i, folder, pass } = place(t);
+  folder(A);
+  pass(31);
+  assert.deepEqual(i.closedLatelyDirs(), []);
+  const info = { id: A, title: 'x', kind: 'worker', createdAt: '', updatedAt: '' };
+  i.entries.set(A, { s: { live: false, info: { ...info } }, seq: 0 });
+  (i as unknown as { entry(info: object, seq: number, spec?: object): unknown }).entry(info, 0);
+  i.noteClosed();
+  assert.equal(i.closedLatelyDirs().length, 1);
+  i.entries.delete(A);
+});
+
+test('w11194: the second pass after a start comes once the wait can be over, the later ones at the usual hour', async () => {
+  let now = 1e12;
+  const settings = { softFreeGB: 0, everyMinutes: 60 };
+  const r = new CleanupRunner({
+    settings: () => settings,
+    diskPaths: () => ['C:/', 'C:/'],
+    statfs: async () => ({ free: 1e12, total: 2e12 }),
+    pass: async () => ({ removed: [], failed: [], bytes: 0 }),
+    consumers: async () => [],
+    stale: async () => [],
+    log: () => undefined,
+    done: () => undefined,
+    now: () => now,
+    secondPassMinutes: () => 35,
+  });
+  assert.equal((await r.tick())?.trigger, 'hourly');
+  now += 34 * MIN;
+  assert.equal(await r.tick(), undefined);
+  now += MIN;
+  settings.everyMinutes = 0;
+  assert.equal(await r.tick(), undefined, 'off stays off');
+  settings.everyMinutes = 60;
+  assert.equal((await r.tick())?.trigger, 'hourly');
+  now += 59 * MIN;
+  assert.equal(await r.tick(), undefined);
+  now += MIN;
+  assert.equal((await r.tick())?.trigger, 'hourly');
 });

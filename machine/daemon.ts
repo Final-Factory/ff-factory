@@ -1631,6 +1631,8 @@ export class Daemon {
   private readonly sweeper: SessionSweeper;
   /** w11194: since when each worker counts as closed (machine/closedSince.ts). */
   private closedSince = new ClosedSince();
+  /** Likewise since when each is finished or closed (finishedSessionDirs), for the bulk of a finished worker's folder. */
+  private doneSince = new ClosedSince();
   /**
    * Sessions here that a request still waits for, as the portal last said (welcome, `resumable`; server/resumable.ts, w1097):
    * their temp folders stay while they are stopped. A portal from before w1097 sends none, and the sweep works as before.
@@ -3693,6 +3695,7 @@ export class Daemon {
       log,
     });
     this.cleaner = new CleanupRunner({
+      secondPassMinutes: () => this.closedMinutes() + 5,
       // Below the pool's disk_critical_gb a pass may take a live Unity cache, the last resort (w2752).
       settings: () => ({ everyMinutes: this.cleanupSettings.everyMinutes, softFreeGB: this.cleanupSettings.softFreeGB, ...this.ffuRoom(), criticalFreeGB: this.currentPool()?.diskCriticalGB, staleOutput: staleOutputSettings(this.cleanupSettings.staleOutput) }),
       // The portal's one soft threshold for every machine, fitted to this one's drive (w1918: an empty 80 GB V: read as low).
@@ -3737,7 +3740,7 @@ export class Daemon {
             await this.sweepTestRepos(opts.dryRun);
             passOpts.step?.('closed workers\' temp folders to pack', kept, soFar());
             before.push(...(await this.packClosedTemp(low, opts.dryRun)));
-            if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.closedLongEnough(id), log), [sessionGitParent(this.cfg.root)]);
+            if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
           }
         } finally {
           this.dryPass = false;
@@ -4848,9 +4851,14 @@ export class Daemon {
    * them, server/resumable.ts ownersOf). Empty until the portal's welcome has said both, so nothing is judged finished blind.
    */
   private finishedSessionDirs(): string[] {
+    return this.finishedIds().flatMap((id) => this.sessionTemps(id));
+  }
+
+  private finishedIds(): string[] {
     if (!this.welcomed || !this.owners) return [];
     const owners = this.owners;
-    return [...this.resumableOwn].filter((id) => !owners[id] && !this.sessionLive(id) && !this.heldByPeer(id) && !this.mayStartAgain(id)).flatMap((id) => this.sessionTemps(id));
+    const may = this.mayReturn;
+    return [...this.resumableOwn].filter((id) => !owners[id] && !this.sessionLive(id) && !this.heldByPeer(id) && may?.has(id) === false);
   }
 
   /**
@@ -4881,9 +4889,22 @@ export class Daemon {
     return this.closedSessionDirs().filter((d) => this.closedLately(path.basename(d).replace(/^ffa-/i, '')));
   }
 
-  /** w11194: tells closedSince who counts as closed now. Each half minute, at each word of the portal, and before a plan. */
+  /**
+   * w11194: tells closedSince who counts as closed now. Each half minute, at each word of the portal, and before a plan. Only the
+   * workers with a folder here are asked about: a portal knows thousands, and one whose folder is made later starts its wait then.
+   */
   private noteClosed(): void {
-    this.closedSince.note([...new Set([...this.portalSessions, ...this.entries.keys(), ...(this.rootPeers.view()?.known ?? [])])].filter((id) => this.sessionClosed(id)));
+    const stray = process.platform === 'win32' ? gitBashStrayRoot(agentTempRoot(this.cfg.tempDir)) : undefined;
+    const ids = [...this.agentTempRoots(), ...(stray ? [stray] : [])].flatMap((r) => {
+      try {
+        return fs.readdirSync(r).flatMap((n) => /^ffa-(.+?)(?:\.ffclean-\d+)*$/i.exec(n)?.[1] ?? []);
+      } catch {
+        return [];
+      }
+    });
+    const closed = [...new Set(ids)].filter((id) => this.sessionClosed(id));
+    this.closedSince.note(closed);
+    this.doneSince.note([...closed, ...this.finishedIds()]);
   }
 
   private closedMinutes(): number {
@@ -4899,11 +4920,6 @@ export class Daemon {
   /** w11194: sessionClosed, and for as long as its folder must wait. */
   private closedLongEnough(id: string): boolean {
     return this.sessionClosed(id) && !this.closedLately(id);
-  }
-
-  /** w11194: a queued message or a cut-off turn may start `id` again. Not a standing agent, which is always in that list. */
-  private mayStartAgain(id: string): boolean {
-    return this.mayReturn?.has(id) !== false && this.entries.get(id)?.s.info.kind !== 'standing';
   }
 
   /** w11194: whether something still waits for worker `id`, by the portal's last word and the other daemon's, or that word is missing. */
@@ -4925,14 +4941,13 @@ export class Daemon {
     if (it.saidDone) return undefined; // saidDoneBusyNow's
     const id = workerFolderOf(it.path, this.agentTempRoots())?.id;
     if (!id) return undefined;
-    if (it.rule === 'closed-session-temp') return this.notClosedNow(id) ?? this.closedLately(id);
-    if (it.rule === 'finished-session-bulk') return this.sessionClosed(id) || this.finishedSessionDirs().some((d) => path.basename(d).toLowerCase() === `ffa-${id}`.toLowerCase()) ? undefined : 'its worker is back, or something waits for it';
+    if (it.rule === 'finished-session-bulk') {
+      if (this.ws?.readyState !== WebSocket.OPEN) return 'the portal is not connected';
+      if (!this.sessionClosed(id) && !this.finishedIds().some((x) => x.toLowerCase() === id.toLowerCase())) return 'its worker is back, or something waits for it';
+      return this.doneSince.closedMs(id) >= this.closedMinutes() * 60_000 ? undefined : `${CLOSED_LATELY} ${this.closedMinutes()} min`;
+    }
     if (it.inSession) return undefined;
-    if (!this.welcomed || this.rootPeers.view()?.unknown) return 'the portal does not say which workers may come back';
-    if (!this.portalKnows(id)) return unknownWorkerWhy(id);
-    if (this.sessionLive(id)) return 'its worker runs';
-    if (this.resumable.has(id) || this.owners?.[id] || this.wakes.has(id) || this.mayStartAgain(id) || this.heldByPeer(id)) return 'its worker may come back';
-    return undefined;
+    return this.notClosedNow(id) ?? this.closedLately(id);
   }
 
   /** w11194: those of closedSessionDirs (so of workers this portal knows, w11545) that go with no check for unsaved work: the portal says so now, and nothing may bring the worker back. */
@@ -11169,9 +11184,12 @@ export class Daemon {
       holder.e = e;
       this.entries.set(info.id, e);
       this.closedSince.drop(info.id);
+      this.doneSince.drop(info.id);
     } else if (!e.s.live) {
       // The portal owns naming, model and mode; a resume id only if this daemon has none (it restarted).
       Object.assign(e.s.info, { title: info.title, model: info.model, permissionMode: info.permissionMode, sdkSessionId: e.s.info.sdkSessionId ?? info.sdkSessionId });
+      this.closedSince.drop(info.id); // w11194: also when it ends again before the next look
+      this.doneSince.drop(info.id);
     }
     e.seq = Math.max(e.seq, lastSeq);
     if (e.s instanceof HostedSession) e.s.seq = Math.max(e.s.seq, lastSeq);
@@ -11244,6 +11262,7 @@ export class Daemon {
       holder.e = e;
       this.entries.set(h.sessionId, e);
       this.closedSince.drop(h.sessionId);
+      this.doneSince.drop(h.sessionId);
       if (s.adopt()) {
         e.seq = s.seq;
         kept++;

@@ -2066,6 +2066,11 @@ export async function planInstallLeftovers(o: {
     const mins = s.closedSessionMinutes || 15;
     // w11194: it was told that its folder is erased, and said DONE itself: nothing in it is asked about unsaved work.
     const erase = saidDone.has(norm(dir));
+    // w11194: the wait counts from the last write anywhere in it, so nothing older in it goes before that.
+    if (!erase && (await touchedWhy(dir, now - mins * 60_000)) === 'changed') {
+      closedKept.set(dir, 'changed recently');
+      return true;
+    }
     await takeApart(dir, t, erase ? `the temp folder of a worker that said DONE itself, erased as it was told, untouched for ${mins} min (w11194)` : `the temp folder of a stopped worker whose requests all closed, untouched for ${mins} min (w3656)`, mins * 60_000, 0, true, erase);
     return true;
   };

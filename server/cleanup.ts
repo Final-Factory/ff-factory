@@ -2936,7 +2936,8 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
     const busy = busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined;
     if (busy === SPACE_BACK || busy === TURNED_OFF) return; // enough went, or the rule was turned off: the rest stay by design, no failure
     if (busy) {
-      out.failed.push({ path: it.path, why: `kept: ${busy}` });
+      // w11194: a worker's whole folder, cut off in its delete or not put back then: its worker finds it under its name.
+      out.failed.push({ path: it.path, why: `kept: ${busy}${was && /^ffa-/i.test(path.basename(was)) ? await putBack() : ''}` });
       return;
     }
     // Half removed already, or a cargo target's units and a scene archive: none of them lends anything, but for leftoverOf's.
@@ -2999,8 +3000,11 @@ type BusyNow = (it: CleanupItem) => Promise<string | undefined>;
 /** An item inside a slot or runner that may be busy: the check before the size walk is too old by the rename, so it is asked again (w10356, w10361), as a slot's whole target is (w10337). */
 const NESTED_RULE = 'ffu-slot-nested-target';
 const RECHECK_RULES = new Set([NESTED_RULE, 'ffu-runner-temp', 'ffu-slot-gone-target', 'old-tool-copy', 'player-cache-old', 'small-leaving', 'leftover']);
-/** w11194: what these take is in a worker's temp folder, and its worker may come back while a pass works through its list. */
-const WORKER_TEMP_RULES = new Set(['closed-session-temp', 'stopped-session-temp', 'finished-session-bulk', 'session-end-temp', 'agent-temp']);
+/**
+ * w11194: in the temp folder of a worker that may come back while a pass works through its list, whatever the rule. Not what a rule
+ * takes from a running or waiting worker by design (inSession), but for the bulk of a finished one.
+ */
+const inWorkerTemp = (it: CleanupItem) => (!it.inSession || it.rule === 'finished-session-bulk') && /(^|[\\/])ffa-[^\\/]/i.test(it.path);
 /** What the clean-up says of a worker that has not counted as closed for long enough (w11194), before the minutes. */
 export const CLOSED_LATELY = 'its worker counts as closed for less than';
 const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
@@ -3045,7 +3049,7 @@ async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow)
   const busy = await askAgain({ ...it, movedTo: doomed }, busyNow);
   if (!busy) return undefined;
   // w11194: a scanner may hold a file in it for a moment, so it is tried a few times.
-  for (let i = 0; (it.saidDone || WORKER_TEMP_RULES.has(it.rule)) && i < PUT_BACK_TRIES; i++) {
+  for (let i = 0; (it.saidDone || inWorkerTemp(it)) && i < PUT_BACK_TRIES; i++) {
     if (i) await new Promise((r) => setTimeout(r, PUT_BACK_MS));
     const back = await putBackInto(it.path, doomed);
     if (back) return `kept: ${busy} (${back})`;
@@ -3071,7 +3075,7 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
   }
   const bytes = await sizeOf(it.path);
   const nested = it.rule === NESTED_RULE;
-  const recheck = RECHECK_RULES.has(it.rule) || WORKER_TEMP_RULES.has(it.rule) || !!it.ffuSlot || !!it.saidDone;
+  const recheck = RECHECK_RULES.has(it.rule) || inWorkerTemp(it) || !!it.ffuSlot || !!it.saidDone;
   const busy = recheck ? await askAgain(it, busyNow) : undefined;
   if (busy) {
     out.failed.push({ path: it.path, why: `kept: ${busy}` });
@@ -3750,6 +3754,8 @@ export interface CleanupRunnerDeps {
    * and six asked passes were all dropped, while free space can swing 40 GB in minutes). `trigger` says which. Absent: none.
    */
   firstAlone?(trigger: CleanupSummary['trigger'], duringLow?: boolean, why?: string): Promise<unknown>;
+  /** w11194: the second pass after the start comes this soon at the latest, where hourly passes are on. */
+  secondPassMinutes?(): number;
 }
 
 /**
@@ -3763,6 +3769,8 @@ export function beforeOrInFirstStep(name: string): boolean {
 /** When to run a pass, and what to say about it. Shared by the host guard and the machine daemons. */
 export class CleanupRunner {
   private lastPassAt = 0;
+  /** Passes since the start (w11194: the second one may come sooner). */
+  private passes = 0;
   /** When the last pass ended (w10337, forRoom). */
   private lastEndAt = -Infinity;
   /** The stale-output rules' last turn: their first comes a full interval after start, never right at a deploy. */
@@ -3882,7 +3890,9 @@ export class CleanupRunner {
     // w10337: under the FFU line alone, a pass that freed little is not repeated every 15 min while the floor itself holds.
     const idle = this.last !== undefined && (this.last.freedBytes ?? 0) < ROOM_PASS_WORTH_BYTES && !(s.room && freeBytes !== undefined && freeBytes < s.room.floorGB * GB);
     if (freeBytes !== undefined && freeBytes < passLineBytes(s, totalBytes) && since >= (idle ? ROOM_IDLE_PASS_MINUTES : LOW_PASS_MINUTES)) return 'low-space';
-    if (s.everyMinutes > 0 && since >= s.everyMinutes) return 'hourly';
+    // w11194: a closed worker's wait starts at the daemon's start, so the first pass finds none that is over.
+    const every = this.passes === 1 ? Math.min(s.everyMinutes, this.d.secondPassMinutes?.() ?? Infinity) : s.everyMinutes;
+    if (s.everyMinutes > 0 && since >= every) return 'hourly';
     return undefined;
   }
 
@@ -3972,6 +3982,7 @@ export class CleanupRunner {
       const st = s.staleOutput;
       const withStale = !!st && st.mode !== 'off' && (dryRun || low || !!resume?.stale || staleDue(this.now(), this.lastStaleAt, st.everyHours, this.d.localHour?.(this.now())));
       if (!dryRun) {
+        this.passes++;
         this.lastPassAt = this.now();
         if (withStale) {
           this.lastStaleAt = this.now();
