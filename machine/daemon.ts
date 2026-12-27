@@ -6105,10 +6105,7 @@ export class Daemon {
       this.timers.push(setInterval(usageTick, USAGE_HISTORY_EVERY_MS).unref());
     }
     this.timers.push(
-      setInterval(this.timerFn('testHistory.tick', () => {
-        if (this.ws?.readyState !== WebSocket.OPEN) return;
-        void this.testHistory.tick().catch((e: Error) => log(`test history: ${e.message}`));
-      }), TEST_HISTORY_MS),
+      setInterval(this.timerFn('testHistory.tick', () => this.testHistoryTick()), TEST_HISTORY_MS),
     );
     if (this.cleansRoot()) {
       const leavingsTick = this.timerFn('sweepLeavings', () => void this.sweepLeavings().catch((e: Error) => log(`light folders: what deleted ones left could not be looked at: ${e.message} (w10895)`)));
@@ -11187,6 +11184,14 @@ export class Daemon {
     if (!this.pause.paused) return { paused: false, quiet: false };
     const busy = this.liveCount() > 0 || [...this.hostSessions.values()].some((h) => h.live) || this.pool.list().some((sb) => this.pool.editorUp(sb.id));
     return { paused: true, quiet: !busy };
+  }
+
+  /** Send the portal the test runs that wait on this root. */
+  private testHistoryTick() {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    // w11632: both daemons of a shared root read the same spool, and its runs are the full-profile child's project's.
+    if (this.children?.hasFullProfile()) return;
+    void this.testHistory.tick().catch((e: Error) => log(`test history: ${e.message}`));
   }
 
   /** w9235: wrap a recurring daemon timer callback with its pause policy and LoopWatch label. */
