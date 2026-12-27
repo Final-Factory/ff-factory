@@ -396,7 +396,9 @@ export class CiQueueWatch {
     }));
     // 3. The candidates: each wait's queued gate run, or its held-back entry.
     const cands: QueueCand[] = [];
+    const told = new Set<string>();
     for (const w of waits) {
+      if (told.has(w.ref.toLowerCase())) continue;
       const wh = waitHead(w);
       let e = s.entries.find((x) => x.ref.toLowerCase() === w.ref.toLowerCase());
       // w10624 / w11352 / w11371: a wait set again (or moved to another grouped request, or set after cancel) on a head whose
@@ -416,6 +418,8 @@ export class CiQueueWatch {
         if (!use) delete e.inUseSince;
         else if (now - Date.parse(e.inUseSince!) >= IN_USE_WAKE_MS) {
           delete e.inUseSince;
+          // Another wait on it does not start it in this look, under the worker just told.
+          told.add(w.ref.toLowerCase());
           const woke = this.d.ledger.wakeCiWait(w.ref, `${w.ref}: FF Factory's CI queue would start its CI, but ${use.why}, for an hour now, so it does not merge ${c.trunk} into the branch: push what you have (ff-pr push --merge-base), and block on CI again`);
           this.log(`${w.ref}: ${use.why}; woke ${woke.join(', ') || 'nobody'}`);
           continue;

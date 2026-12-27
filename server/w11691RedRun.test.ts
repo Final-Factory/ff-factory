@@ -354,6 +354,9 @@ test('w11691 fixes: the fix itself, a request that waits on this one, a stalled 
   assert.equal(find(w('w50', { ...FIX, status: 'stalled' })), undefined);
   assert.equal(find(w('w50', { ...FIX, prs: [{ repo: FFU, number: 50, state: 'merged' }] as never })), undefined, 'its fix is in already');
   assert.equal(find(w('w50', { ...FIX, status: 'blocked', blocked: { kind: 'request', ref: 'w1', what: '', at: at(0), by: 'worker s' } as never })), undefined, 'waits on this one');
+  assert.equal(find(w('w50', { title: 'Port two_ships_dock_at_once to the new harness' })), undefined, 'a title that is not about a failure');
+  for (const own of [{ title: 'Fix flaky near::two_ships_dock_at_once' }, { title: 'Fix two_ships_dock_at_once', repo: undefined }, { brief: 'two_ships_dock_at_once hangs' }])
+    assert.equal(find(w('w60', FIX), w('w1', { ...own, status: 'blocked' })), undefined, `itself about the test: ${JSON.stringify(own)}`);
   assert.equal(find(w('w60', FIX), w('w1', { ...FIX, status: 'blocked' })), undefined, 'this one is a fix of it itself');
 });
 
@@ -421,6 +424,13 @@ test('w11691 guard: the freshness check before a merge does not move the branch 
   s.session('s-w1');
   await s.look(6, 8);
   assert.deepEqual([asked, s.merged], [1, [`${FFU}#101`]]);
+  // Not stale: nothing would move, so nothing waits.
+  const f = await setup(t, { freshCheck: async () => assert.fail('it may move the branch'), freshAssess: async () => ({ action: 'merge' }) });
+  f.waiter('w1', 101);
+  f.run(1, HEAD, 'success');
+  f.session('s-w1', { status: 'running' });
+  await f.look(1);
+  assert.deepEqual(f.merged, [`${FFU}#101`]);
 });
 
 test('w11691: a red run that cannot be looked into wakes its worker, and stops no other request', async (t) => {

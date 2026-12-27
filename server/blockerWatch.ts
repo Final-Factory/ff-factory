@@ -38,7 +38,7 @@ import { awayLabels, awayLabelsOf, awayNote, failedNote, isAwayLeg, mergeRunners
 import { mergeTimeProblem } from './mergeOwner.ts';
 import type { GithubStatusRead } from './githubStatus.ts';
 import { checkClashAtCap, clashFlagLine, clashTypes, type ClashCheckResult } from './clashCheck.ts';
-import { checkPreMergeFreshness, MAX_FRESH_RECHECKS, type FreshCheckResult } from './freshBeforeMerge.ts';
+import { assessPreMergeFreshness, checkPreMergeFreshness, MAX_FRESH_RECHECKS, type FreshAssessResult, type FreshCheckResult } from './freshBeforeMerge.ts';
 import { ciQueueScaleMode, IN_USE_WAKE_MS, isHeldBackText } from './ciQueue.ts';
 import { repoCi } from './repoCi.ts';
 import { PLACES_SLICE, runSliced, runWhole } from './slices.ts';
@@ -161,6 +161,8 @@ export interface BlockerWatchDeps {
   merge?: (ref: string, head: string, person?: string) => Promise<void>;
   /** w10154: pre-merge freshness check for merge-on-green; default checkPreMergeFreshness on repos with freshBeforeMerge. */
   freshCheck?: (ref: string, head: string, person?: string) => Promise<FreshCheckResult>;
+  /** w11691: the same check without moving the branch, for one whose worker is using it; default gh. */
+  freshAssess?: (ref: string, head: string, person?: string) => Promise<FreshAssessResult>;
   /** w11479: live config ciClashCheck; false: no clash check at the recheck cap. Absent: on. */
   clashCheckOn?: () => boolean;
   /** w11479: the clash check at the recheck cap (server/clashCheck.ts); default checkClashAtCap, unless freshCheck is injected. */
@@ -249,7 +251,7 @@ export class BlockerWatch {
   private readonly swept = new Set<string>();
   /** w11691: what the log of each red run said (its failure lines, and its tests when none is the pull request's), and when it was read. */
   /** w11691: since when a green merge waits for its worker's turn or unpushed commits, per request and pull request. */
-  private readonly freshInUse = new Map<string, number>();
+  private readonly freshInUse = new Map<string, { at: number; head: string }>();
   private readonly redSeen = new Map<string, { at: number; lines: string[]; tests?: string[] }>();
   /** w829: pull requests whose checks could not be read: since when, why, and when that was last logged. */
   private readonly ciFailing = new Map<string, Failing>();
@@ -1153,8 +1155,16 @@ export class BlockerWatch {
     // w11691: this may merge the trunk into the branch, which never moves under its worker: the merge waits for it.
     const use = this.d.orchestrators.branchInUse?.(g.ref!, head);
     if (use) {
-      const since = this.freshInUse.get(key) ?? this.now();
-      this.freshInUse.set(key, since);
+      const was = this.freshInUse.get(key);
+      const since = was && sameCommit(was.head, head) ? was.at : undefined;
+      if (since === undefined) {
+        // Nothing to merge in: no branch moves, so nothing waits. Read once, as the wait starts.
+        const fresh = atCap ? undefined : this.d.freshAssess ? await this.d.freshAssess(g.ref!, head, person) : this.d.freshCheck ? undefined : await assessPreMergeFreshness(ghRunner(person, `freshness check of ${g.ref}`), c!, pr, head);
+        if (fresh?.action === 'merge') return mergeNow(fresh.why ?? 'the freshness check found nothing stale');
+        this.freshInUse.set(key, { at: this.now(), head });
+        console.log(`blocker watch: ${w.id}: ${g.ref} is green and stale, and ${use.why}: its merge waits for that`);
+        return { defer: true };
+      }
       if (this.now() - since < IN_USE_WAKE_MS) return { defer: true };
       this.freshInUse.delete(key);
       throw new Error(`not merged: ${use.why}, for an hour now; push them or finish, then merge`);
@@ -1727,7 +1737,7 @@ export class BlockerWatch {
         }
         if (again.length) ended = ` ${again.join(', ')} failed again after the fix it waited for.`;
       }
-      if (ended || red.lines.length) ci.set(key, { ...r, said: `${ended}${red.lines.length ? ` Its log says: ${(on.some(({ w }) => gatesOf(w).length > 1) ? red.lines.slice(0, 2) : red.lines).join(' | ')}` : ''}` });
+      if (ended || red.lines.length) ci.set(key, { ...r, said: `${ended}${red.lines.length ? ` Its log says: ${(on.some(({ w }) => gatesOf(w).length > 1) ? red.lines.slice(0, 2).map((l) => clipLine(l, 120)) : red.lines).join(' | ')}` : ''}` });
     };
     for (const key of keys) {
       const r = ci.get(key);

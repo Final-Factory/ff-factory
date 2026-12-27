@@ -56,7 +56,7 @@ export async function readRedLogs(gh: Runner, repo: string, head: string): Promi
 /** Open and under way or about to be: a stalled request, or one a person must answer first, fixes nothing by itself. */
 const FIXING = new Set(['new', 'queued', 'blocked', 'active']);
 /** A title about a test that fails, for a request that names the test only in its brief. */
-const ABOUT_FAILING = /\b(flak\w*|intermittent\w*|time[sd]?[ -]?outs?|timing out|hangs?|failing|fails|failures?)\b/i;
+const ABOUT_FAILING = /\b(flak\w*|intermittent\w*|time[sd]?[ -]?outs?|timing out|hangs?|failing|fails|failures?|fix(?:e[sd])?)\b/i;
 
 /** How long a fix that closed as done may take to have its merge read. */
 const CLOSING_MS = 30 * 60_000;
@@ -74,10 +74,14 @@ export function namesTest(w: WorkItem, repo: string, test: string): boolean {
   const short = test.split('::').pop()!;
   // A short or one-word name ("new", "roundtrip") is in too many texts to tell a request by.
   if (short.length < 8 || !short.includes('_') || w.repo?.toLowerCase() !== repo.toLowerCase()) return false;
-  if ([w.title, ...prsOn(w, repo).filter((p) => p.state === 'open').map((p) => p.title ?? '')].some((t) => namesTestIn(t ?? '', test))) return true;
+  if ([w.title, ...prsOn(w, repo).filter((p) => p.state === 'open').map((p) => p.title ?? '')].some((t) => ABOUT_FAILING.test(t ?? '') && namesTestIn(t ?? '', test))) return true;
   const modules = test.split('::').slice(1, -1).filter((m) => m !== 'tests' && m !== 'test');
   return ABOUT_FAILING.test(w.title ?? '') && modules.some((m) => namesWord(w.title, m)) && namesTestIn(w.brief ?? '', test);
 }
+
+/** Whether a request whose own pull request is red on `test` may itself be about it: told loosely, since it must then not wait for another. */
+const mayBeAbout = (w: WorkItem, test: string) =>
+  keyed(w, test) || [w.title, w.brief, ...(w.prs ?? []).map((p) => p.title)].some((t) => namesWord(t ?? '', test.split('::').pop()!));
 
 /** Whether `from` waits, through any chain of open waits, on one of `on` (so waiting on `from` would never end). */
 function waitsOnAny(from: WorkItem, on: ReadonlySet<string>, work: ReadonlyMap<string, WorkItem>): boolean {
@@ -103,7 +107,7 @@ function waitsOnAny(from: WorkItem, on: ReadonlySet<string>, work: ReadonlyMap<s
  * when one test has none, or a waiter is itself about one of them, or a fix waits on a waiter.
  */
 export function openFixes(work: ReadonlyMap<string, WorkItem>, repo: string, tests: readonly string[], waiters: readonly WorkItem[]): { id: string; merged: number[] }[] | undefined {
-  if (!tests.length || waiters.some((w) => tests.some((t) => namesTest(w, repo, t)))) return undefined;
+  if (!tests.length || waiters.some((w) => tests.some((t) => mayBeAbout(w, t)))) return undefined;
   const mine = new Set(waiters.map((w) => w.id));
   const out = new Map<string, { id: string; merged: number[] }>();
   for (const t of tests) {

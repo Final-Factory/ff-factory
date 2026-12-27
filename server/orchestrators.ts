@@ -8624,13 +8624,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         if (g.kind !== 'ci' || g.ref?.toLowerCase() !== ref.toLowerCase() || (g.head && !sameCommit(g.head, head))) continue;
         const setter = g.mergeOnGreen?.session ?? gateSetter(g);
         for (const sid of new Set([...(setter ? [setter] : []), ...w.sessionIds])) {
+          // Its commits not pushed are asked of the wait's own worker alone: another's old sandbox is not its to push.
           const s = this.store.sessions.get(sid);
           if (!s) continue;
           const git = s.machineId && s.machineSandbox ? this.store.machines.get(s.machineId)?.sandboxes?.find((x) => x.id === s.machineSandbox)?.git : undefined;
           const here = git && (git.pr ? git.pr.number === pr : g.mergeOnGreen?.headRef ? git.branch === g.mergeOnGreen.headRef : undefined);
           // The wait's own worker counts unless it is seen on another branch; the request's others only when seen on this one.
           if (BUSY.includes(s.status) && (sid === setter ? here !== false : here)) return { why: `its worker ${s.id.slice(0, 8)} is in a turn` };
-          if (here && git?.ahead) return { why: `${git.branch} has ${git.ahead} commit${git.ahead === 1 ? '' : 's'} in ${s.machineId}/${s.machineSandbox} that are not pushed` };
+          if (sid === setter && here && git?.ahead) return { why: `${git.branch} has ${git.ahead} commit${git.ahead === 1 ? '' : 's'} in ${s.machineId}/${s.machineSandbox} that are not pushed` };
         }
       }
     }

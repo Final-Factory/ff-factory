@@ -2038,7 +2038,7 @@ gates give no such verdict, so their red runs always wake the worker.
 
 The queue never merges the trunk into a branch whose worker is in a turn, or whose sandbox holds commits not pushed
 (`branchInUse`): the wait keeps its place without taking another's turn, and wakes the worker after an hour
-(`IN_USE_WAKE_MS`). The freshness check before a merge on green waits the same way. A light folder reports no git state, so there only the turn is known. Tests: server/w11691RedRun.test.ts.
+(`IN_USE_WAKE_MS`). A merge on green whose freshness check would merge the trunk in waits the same way. A light folder reports no git state, so there only the turn is known. Tests: server/w11691RedRun.test.ts.
 
 ### The CI priority queue (w9702)
 
