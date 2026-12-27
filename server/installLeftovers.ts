@@ -22,6 +22,7 @@ import { SMALL_LEAVING_RULE, smallLeavings } from './smallLeavings.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { redactTokenShapes } from '../shared/secretShapes.ts';
 import { unsavedFiles } from '../machine/closedTempUnsaved.ts';
+import { cargoParts, savedInBuildWhy } from './savedInBuild.ts';
 
 /**
  * Leftovers inside the install folder (w899, docs/self-recovery.md "Install-folder leftovers"): what w876 had to remove
@@ -1323,6 +1324,16 @@ export async function idleCachesIn(dir: string, depth = 1, out: IdleCache[] = []
   return out;
 }
 
+/**
+ * What may go of the cache `c` (w11706): all of it, or, when somebody saved a file in it, nothing but a cargo target's debug/ and
+ * release/. `why`: what keeps the rest. Asked by every rule that takes a cache whole.
+ */
+async function cacheToTake(c: IdleCache): Promise<{ take: IdleCache[]; why?: string }> {
+  const why = await savedInBuildWhy(c.path);
+  if (!why) return { take: [c] };
+  return { take: isCargoTarget(c.path) ? (await cargoParts(c.path)).map((p) => ({ path: p, what: `${path.basename(p)}/ of ${c.what}` })) : [], why };
+}
+
 /** "12 min", "5.2 h" or "3.1 days". */
 const agoText = (ms: number) => (ms < 2 * HOUR ? `${Math.max(0, Math.round(ms / 60_000))} min` : ms < 2 * DAY ? `${(ms / HOUR).toFixed(1)} h` : `${(ms / DAY).toFixed(1)} days`);
 
@@ -1454,6 +1465,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
         if (e.isSymbolicLink()) continue;
         if (cacheAt.has(norm(p))) {
           if (await inCache(p)) return 'repo'; // it would go with the folder around the cache (review of w11008)
+          if (await savedInBuildWhy(p)) return 'saved';
           continue;
         }
         if (e.isFile() && unpublished(p)) return 'evidence';
@@ -1502,7 +1514,7 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
         continue;
       }
       if ((await children(p)).filter((c) => LIBRARY_MARK.test(c.name)).length >= 2) {
-        const inside = await inCache(p);
+        const inside = (await inCache(p)) ?? (await savedInBuildWhy(p, 'Library'));
         if (inside) {
           keep.push({ path: p, why: `a copy of a Unity project's Library caches kept: ${inside}` });
           continue;
@@ -1538,7 +1550,9 @@ export async function finishedBulkIn(session: string, o: FinishedBulkOptions = {
       keep.push({ path: c.path, why: `${c.what} kept: ${inside}` });
       continue;
     }
-    take.push(c);
+    const part = await cacheToTake(c);
+    take.push(...part.take);
+    if (part.why) keep.push({ path: c.path, why: `${c.what} kept${part.take.length ? ', but for debug/ and release/' : ''}: ${part.why}` });
   }
   if (evidence) keep.push({ path: session, why: `${evidence} review file(s) or folder(s) of them published nowhere else (images, clips, notes, saves): kept until the folder's hold ends` });
   if (loose) keep.push({ path: session, why: `${loose} file(s) or folder(s) of them in no repository, of a worker that did not say DONE itself (w11679)` });
@@ -2197,14 +2211,14 @@ export async function planInstallLeftovers(o: {
     const sizeOfTarget = (c: { bytes: number }) => `${gb(c.bytes)}, ${over}`;
     targets.sort((a, b) => a.newest - b.newest || a.path.localeCompare(b.path));
     const why = `with no cargo process and no write for ${settle} min (rebuildable)`;
-    const idle: { path: string; what: string; bytes: number; inc: number }[] = [];
+    const idle: { path: string; what: string; bytes: number; inc: number; saved?: string }[] = [];
     for (const c of targets) {
       const busy = await cargoTargetBusy(c.path, session, await expandedProcs(), now - settle * 60_000, now);
       const no = busy ?? neverDelete(c.path, sessionRelaxed(session, relaxed(t))) ?? (await gitHolds(c.path, session));
       // On every pass, not only a low one (w3471): an hourly pass lists no kept item, so a target over the cap that stays
       // could not be told from a rule that never looked at it.
       if (no) held.push({ path: c.path, bytes: c.bytes, why: `1 rebuildable cache(s) kept: ${sizeOfTarget(c)}, but ${no}` });
-      else idle.push({ ...c, inc: await sizeOf(path.join(c.path, 'debug', 'incremental')) });
+      else idle.push({ ...c, saved: await savedInBuildWhy(c.path), inc: await sizeOf(path.join(c.path, 'debug', 'incremental')) });
     }
     // Measured on BEAST (w3426, ffu main, a rebuild after an edit to ffu-sim): 30 s with the target whole, 52 s without
     // debug/incremental, 173 s without debug/deps and incremental, 215 s without debug (a clean build: 213 s). So incremental
@@ -2223,6 +2237,15 @@ export async function planInstallLeftovers(o: {
     for (const c of idle) {
       if (total <= capBytes) break;
       if (trimmed.has(c.path)) continue;
+      if (c.saved) {
+        const parts = await cargoParts(c.path);
+        held.push({ path: c.path, bytes: c.bytes, why: `1 rebuildable cache(s) kept${parts.length ? ', but for debug/ and release/' : ''}: ${sizeOfTarget(c)}, but ${c.saved}` });
+        for (const p of parts) {
+          items.set(p, { path: p, rule: 'cargo-target-cap', why: `${path.basename(p)}/ of ${c.what}, ${sizeOfTarget(c)}, ${why}`, base: t, inSession: session });
+          total -= await sizeOf(p, 300_000);
+        }
+        continue;
+      }
       items.set(c.path, { path: c.path, rule: 'cargo-target-cap', why: `${c.what}, ${sizeOfTarget(c)}, ${why}`, base: t, inSession: session });
       total -= c.bytes;
     }
@@ -2259,7 +2282,7 @@ export async function planInstallLeftovers(o: {
         : c.newest > now - settle * 60_000
           ? `its Library was written ${agoText(now - c.newest)} ago, within ${settle} min`
           : undefined;
-      const no = busy ?? neverDelete(c.library, sessionRelaxed(session, relaxed(t))) ?? (await gitHolds(c.library, session));
+      const no = busy ?? neverDelete(c.library, sessionRelaxed(session, relaxed(t))) ?? (await gitHolds(c.library, session)) ?? (await savedInBuildWhy(c.library));
       if (no) {
         held.push({ path: c.library, bytes: c.bytes, why: `1 rebuildable cache(s) kept: ${gb(c.bytes)}, ${over}, but ${no}` });
         continue;
@@ -2300,8 +2323,13 @@ export async function planInstallLeftovers(o: {
         }
         const g = sessionRelaxed(session, relaxed(t));
         const no = neverDelete(c.path, g) ?? (await gitHolds(c.path, session));
-        if (no) await hold(c.path, [c], no);
-        else if (!items.has(c.path)) items.set(c.path, { path: c.path, rule: 'live-session-cargo-target', why: `${c.what}, in a running or blocked worker's temp folder, with no cargo process and no write for ${s.lowCacheSettleMinutes} min while disk is low (rebuildable)`, base: t, inSession: session });
+        if (no) {
+          await hold(c.path, [c], no);
+          continue;
+        }
+        const part = await cacheToTake(c);
+        if (part.why) await hold(c.path, [c], part.why);
+        for (const x of part.take) if (!items.has(x.path)) items.set(x.path, { path: x.path, rule: 'live-session-cargo-target', why: `${x.what}, in a running or blocked worker's temp folder, with no cargo process and no write for ${s.lowCacheSettleMinutes} min while disk is low (rebuildable)`, base: t, inSession: session });
       }
       if (!rest.length) return;
       return hold(session, rest, isLive ? 'its worker runs: a live session (a stopped one whose request resumed it counts too)' : `a running process names it (pid ${named!.pid}: ${named!.cmd.slice(0, 160)})`);
@@ -2323,8 +2351,13 @@ export async function planInstallLeftovers(o: {
     for (const c of caches) {
       if (items.has(c.path) || !within(c.path, root)) continue;
       const no = neverDelete(c.path, g) ?? (await gitHolds(c.path, session));
-      if (no) await hold(c.path, [c], no);
-      else items.set(c.path, { path: c.path, rule: 'session-idle-cache', why: `${c.what}, in a worker's temp folder ${after} (rebuildable)`, base: t, inSession: session });
+      if (no) {
+        await hold(c.path, [c], no);
+        continue;
+      }
+      const part = await cacheToTake(c);
+      if (part.why) await hold(c.path, [c], part.why);
+      for (const x of part.take) if (!items.has(x.path)) items.set(x.path, { path: x.path, rule: 'session-idle-cache', why: `${x.what}, in a worker's temp folder ${after} (rebuildable)`, base: t, inSession: session });
     }
   };
   /**

@@ -100,6 +100,7 @@ import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
 import { type GitRun, isLightId, LightFolders, looseFiles, scanRepos, unsavedWork } from './lightFolders.ts';
 import { absent, lookBegins, unsavedFiles } from './closedTempUnsaved.ts';
+import { savedInBuildWhy } from '../server/savedInBuild.ts';
 import { DeleteLog, lastCommits } from './deleteLog.ts';
 import { DeleteJournal } from '../server/cleanupJournal.ts';
 import { splitFolderState } from '../shared/folderState.ts';
@@ -5259,7 +5260,8 @@ export class Daemon {
     const id = of.id.toLowerCase();
     // One runaway output file between two turns: the disk's guard, also for a standing agent, which never counts as closed.
     if (it.rule === 'oversize-output') return this.sessionLive(id) || this.sending.has(id) ? 'its worker runs' : undefined;
-    if (it.inSession && it.rule !== 'finished-session-bulk') return undefined;
+    // A cache of a worker that may be back goes by its own rule; a file saved in it since the plan keeps it (w11706).
+    if (it.inSession && it.rule !== 'finished-session-bulk') return savedInBuildWhy(it.movedTo ?? it.path, path.basename(it.path));
     const waits = async () => (await this.rootPeers.readForDelete()) ?? (it.rule === 'finished-session-bulk' ? this.finishedBusyNow(id) : (this.notClosedNow(id) ?? this.closedLately(id)));
     return (await waits()) ?? (await this.workerFilesBusyNow(it, of)) ?? (await waits()); // the looks between took time
   }
@@ -5317,6 +5319,8 @@ export class Daemon {
       const work = await closedWorkWhy(repo, 60_000, 0, gone && path.join(gone, path.relative(at, repo)));
       if (work) return `it holds a git repo with work that may be nowhere else (${work})`;
     }
+    const saved = await savedInBuildWhy(at, path.basename(it.path));
+    if (saved) return saved;
     // Of a finished worker's bulk only caches, frames and published files are planned beside clones.
     if (it.rule !== 'finished-session-bulk' || (repos.length && !this.saidDone.has(of.id))) {
       const files = await unsavedFiles(at, of.rest, gone);
