@@ -1013,6 +1013,12 @@ the page used to show a login form for it, a second sign-in that could not work.
     (`holder.json` beside it), starts all the same, and logs when it got it. `not taken, going on without it` means this computer
     or file system gives none. A release before this one takes no lock, so the checks by pid above stay. `FF_FOLDER_LOCK=off`
     (daemon.json `env`) turns it off.
+  - **A project inside the main daemon** (w11567, `machine/childInside.ts`). `inside` in a project's record in children.json means its
+    work runs in the main daemon. **Nothing writes it yet**; this release only obeys it: no daemon is started for the project, an
+    assign or unassign of it is refused, its files and sandboxes are left alone, and its portal is told. Code without that file would
+    start a second daemon, so no update, install or put-back goes to such code while the mark is there (`machine/handoverCode.ts`).
+    A failed update then keeps the new code, waits for its daemon and says `NOT put back: ...` with the reason. The same check now
+    also stops a put-back to code from before #2827 once a project holds the game sandboxes.
   - **A child that hangs as it starts** (w11614) leaves in its log: `connecting to <url>`; `start: the main loop turns` at once,
     after 10 s and after 60 s, written past the log thread; and the freeze watch thread's own `its thread runs` and, a minute
     on, when the main loop last beat. The missing lines name the part that hung. The parent's "said no hello" report quotes
