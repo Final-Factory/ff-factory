@@ -2,6 +2,12 @@
 
 The portal automatically collects every completed GitHub Actions workflow run's jobs, steps, and PR metadata for both **`Final-Factory/ffu`** and **`Final-Factory/FinalFactory`** into the existing per-test SQLite database (`<dataDir>/test-history.db`, [test-history.md](test-history.md)). No agent or model turn is needed to record runs.
 
+**After the split (H4) the numbers live in the Final Factory cell (w11630).** The collector runs where the project
+features run: on a portal-only hub that is the `final-factory` cell, whose `test-history.db` it fills. The hub's
+`test_history` tool asks that cell (`POST /internal/test-history`, `server/testHistoryCell.ts`) and the hub's
+`/api/ci-metrics/*` go on to it (`server/h4Forward.ts`). If the cell does not answer, the tool says so; it never shows the
+hub's old copy, which ends at the split.
+
 ## One-line query for orchestrators and workers
 
 Use the existing `test_history` tool:

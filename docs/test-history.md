@@ -301,6 +301,11 @@ only; `set_label` is its one write.
 | `{query: "ci_mark", repo: "ffu", comparePr: 3006, reason: "..."}` | mark a merged change on the CI trend for before/after comparison (`ci_markers` lists them) |
 | `{query: "sql", sql: "SELECT ..."}` | one read-only SELECT (or WITH), at most 200 rows, stopped after 10 s |
 
+**On a portal-only hub (H4) every query and write goes to the Final Factory cell** (w11630, `server/testHistoryCell.ts`):
+CI's runs are recorded there, and the hub's own `test-history.db` stopped at the split. Some workers' local runs still reach
+only the hub, so `local_runs` adds the hub's list under the cell's, and the other queries that count local runs end with a
+note. A cell that is down or older than w11630 is an error, never an old answer.
+
 `sources` limits any query to some sources (`["pr-gate", "master-batch"]`), and `days` sets the window (30).
 
 **`never_caught` only suggests.** A test that caught nothing in a month may still guard something rare. Read
