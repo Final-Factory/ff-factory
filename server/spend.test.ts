@@ -588,7 +588,7 @@ test('runDataGuard: compresses, prunes past retention, keeps the cost record, le
   w.spend.observe('openS', resultEvent(T0 - 30 * 86_400_000, { cum: { m: tok({ usd: 1, cr: 100 }) } }, 1));
   w.spend.syncWork();
   const store = { sessions: new Map(sessions.map((s) => [s.id, s])) };
-  const run = await runDataGuard({ dir: tdir, spend: w.spend, store, config: DATA_GUARD_DEFAULTS, now: T0, disk: () => ({ usedBytes: 80 * GB, totalBytes: 100 * GB }) });
+  const run = await runDataGuard({ dir: tdir, spend: w.spend, store, config: { ...DATA_GUARD_DEFAULTS, deleteChats: true }, now: T0, disk: () => ({ usedBytes: 80 * GB, totalBytes: 100 * GB }) });
   assert.equal(run.level, 'prune');
   assert.ok(!fs.existsSync(path.join(tdir, 'old.jsonl')) && !fs.existsSync(path.join(tdir, 'old.jsonl.gz')), 'past its retention');
   assert.ok(fs.existsSync(path.join(tdir, 'openS.jsonl.gz')), 'its request is open: compressed, kept');

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { onDisk } from './reviewMedia.ts';
 import { readJsonDurable, writeFileDurable, writeJsonDurable, isObject } from './durable.ts';
 import { redactValue } from './secrets.ts';
+import { removedMedia } from './mediaRetention.ts';
 import { localPath, MD_IMAGE } from '../shared/imagePaths.ts';
 import { REPORT_KINDS, type AttachmentRef, type Report, type ReportAudience, type ReportHit, type ReportKind, type ReportRevision, type ReportSummary, type Requester, type WorkItem } from '../shared/types.ts';
 
@@ -14,7 +15,7 @@ import { REPORT_KINDS, type AttachmentRef, type Report, type ReportAudience, typ
  *   reports/r12/report.json     what the list shows: title, kind, request, its operators, times, revisions, attachments
  *   reports/r12/rev-1.md        the text of each revision, written once and never rewritten (a revision adds a file)
  *   reports/r12/media/…         copies of the stills and clips its text shows, taken from review media when it is filed:
- *                               review media is deleted after 14 days (server/mediaRetention.ts), a report is kept
+ *                               they go by the report's own use (server/largeFiles.ts), its text never
  *
  * Every summary and latest text is held in memory: a few hundred reports of tens of kB each is a few MB, and search
  * reads them all.
@@ -332,6 +333,12 @@ export class ReportStore {
     if (!this.files.has(id) || name !== safeName(name)) return undefined;
     const file = path.join(this.dir(id), 'media', name);
     return fs.existsSync(file) ? file : undefined;
+  }
+
+  /** A file of a report the retention removed (w11647): when, and after how many days. */
+  removedMedia(id: string, name: string) {
+    if (!this.files.has(id) || name !== safeName(name)) return undefined;
+    return removedMedia(path.join(this.dir(id), 'media', name));
   }
 
   /** The reports `filter` picks, newest first; `query` matches every word in its title, text, kind, request or operators. */

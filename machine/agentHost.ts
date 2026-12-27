@@ -47,6 +47,7 @@ import { HOST_WATCH, endHostTree, hostIdentity, pidAlive, realHostProcs, removeH
 import { capNote, capsFor, capsModeOf, keepCapsLines, startWorkerCaps, type CapHit, type CapsMode } from './workerCaps.ts';
 import { pushCapNote } from '../server/workerCapNotes.ts';
 import { isMainModule } from './isMain.ts';
+import type { Delivered } from './delivery.ts';
 import { BEAT_STALE_MS, hostFiles, hostLook, readJson, type HostLook, type HostRecord } from './hostLook.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { setOwnGhEnv } from '../server/ownGh.ts';
@@ -106,6 +107,9 @@ export function cpuSince(before: Map<string, number>, after: Map<string, number>
 }
 
 const SIGNALS: SignalName[] = ['turnEnd', 'permission', 'result', 'ended', 'rateLimit', 'tempSize', 'workerCap', 'junctionRm'];
+
+/** How long the end of a session waits for the portal to confirm its last lines before it leaves the folder for later (w11647). */
+const DELIVER_WAIT_MS = 5000;
 
 export const hostsDir = (appDir: string) => path.join(appDir, 'hosts');
 
@@ -436,6 +440,8 @@ export interface HostDeps {
   root: string;
   /** Forward to the portal (Daemon.out: queued while the link is down). */
   out: (msg: FromDaemon) => void;
+  /** Which transcript lines given to `out` the portal has on its disk (w11647); without it, all of them as soon as given. */
+  delivery?: Delivered;
   /** The daemon's signal listeners (they forward the signal and keep the machine awake). */
   events: EventEmitter;
   /** The tools the portal answers for this session (Daemon.handlers). */
@@ -473,6 +479,8 @@ export interface HostDeps {
   hungMs?: number;
   /** w11576: why this session is not this portal's to clean up after (Daemon.hostStranger): its host folder, with its logs, then stays. */
   stranger?: () => string | undefined;
+  /** Another session object has this session, and its folder, by now (w11647). */
+  replaced?: () => boolean;
   /** The worker caps' mode for a host about to start (daemon.json `workerCaps`, w5554); unset: warn. */
   capsMode?: () => CapsMode;
   /** Why a host's systemd scope ended (machine/linuxScope.ts scopeEndCause, w2884); tests stand in for journalctl. */
@@ -697,7 +705,13 @@ export class HostedSession implements SessionHandle {
     const look = hostLook(f.dir);
     const alive = look === 'alive' || look === 'stale';
     this.running = alive;
-    this.follow(offset);
+    // w11647: transcript lines the daemon before had sent, but not known to have arrived, go again first (the portal ignores those it
+    // has); nothing else of that stretch does: a tool call must not be answered twice.
+    const delivered = readFileOr(f.delivered, '');
+    const from = delivered && this.deps.delivery ? Math.min(offset, Number(delivered) || 0) : offset;
+    this.againTo = offset;
+    this.confirmedEnd = from;
+    this.follow(from);
     // The hang watch's clock goes on across daemons (w3673): 316ded29 was adopted "running, live" ten times in its 12 h
     // without a word. What the daemon before last saw, else when out.jsonl was last written; lines read now are older.
     this.adopting = true;
@@ -714,7 +728,10 @@ export class HostedSession implements SessionHandle {
       // Gone with nothing more to say: whatever it recorded is forwarded; the session is not live, so the portal resumes
       // it when it was mid-turn (resumeCutOff, with its sdkSessionId) and the next message starts a new host.
       this.poll();
-      this.ended('its agent host is gone');
+      // Said by a daemon before this one, whose folder stays for a last line cut short: not again at every start (w11647).
+      // sync-ok: once per folder of a gone host at the daemon's start, as the reads above
+      if (fs.existsSync(f.endTold)) this.ended(undefined);
+      else this.ended('its agent host is gone');
       return false;
     }
     this.command({ op: 'attach' });
@@ -894,6 +911,7 @@ export class HostedSession implements SessionHandle {
     // w6639 (7c34d8f7's review): the old tail's handles close off the loop, and one may still be closing; on Windows the
     // folder cannot go until it has, so then the removal retries for up to ~0.6 s (rare: a close is normally instant).
     const closing = (this.tail?.closing ?? 0) > 0;
+    this.tail = undefined; // the old folder's: an end before the new one is followed must not use its position (w11647)
     const spec = this.deps.spec();
     const lockEnv = this.deps.lockEnv ? lockEnvOf(this.deps.lockEnv()) : undefined;
     const place = placeText(spec);
@@ -901,12 +919,18 @@ export class HostedSession implements SessionHandle {
     this.restaged = undefined;
     this.n = 0;
     this.savedOffset = 0;
+    this.savedDelivered = 0;
+    const keep = this.keepUnsent();
+    this.marks = [];
+    this.confirmedEnd = 0;
+    this.againTo = 0;
     this.signalledAt = 0;
     this.hostKey = randomUUID();
     this.noteActivity();
     const firstCmd = { ...first, n: ++this.n } as Extract<HostCommand, { op: 'send' }>;
     this.sends = [firstCmd];
     const setup: DetachedSetup = {
+      ...(keep ? { keep } : {}),
       cleanDir: f.dir,
       retryRemove: closing,
       rmBusy: `its agent host folder ${f.dir} is still in use ({err}); an old agent host may still run there and is stopped within minutes`,
@@ -915,6 +939,7 @@ export class HostedSession implements SessionHandle {
         { path: f.creds, data: this.creds },
         ...(lockEnv !== undefined ? [{ path: f.lockEnv, data: lockEnv }] : []),
         { path: f.offset, data: offsetText(0) },
+        ...(this.deps.delivery ? [{ path: f.delivered, data: offsetText(0) }] : []),
         { path: f.key, data: this.hostKey },
         { path: f.in, data: JSON.stringify(firstCmd) + '\n' },
       ],
@@ -1285,6 +1310,65 @@ export class HostedSession implements SessionHandle {
     });
   }
 
+  /** Where out.jsonl was read and handled to: never back into what adopt() sends again. */
+  private get readTo(): number {
+    const at = this.tail?.position ?? 0;
+    return Number.isFinite(this.againTo) ? Math.max(at, this.againTo) : at;
+  }
+
+  /** w11647: transcript lines given to the portal and not confirmed: each one's number and its end in out.jsonl, oldest first. */
+  private marks: { n: number; end: number }[] = [];
+  /** The end of the last confirmed one. */
+  private confirmedEnd = 0;
+  private savedDelivered = -1;
+  private deliveredWrite?: Promise<void>;
+
+  private outText(msg: Extract<FromDaemon, { type: 'event' | 'amend' }>) {
+    this.deps.out(msg);
+    const d = this.deps.delivery;
+    if (!d) return;
+    d.note(this.info.id, d.taken);
+    this.marks.push({ n: d.taken, end: this.tail?.lineEnd ?? 0 });
+  }
+
+  private textAgain(line: string) {
+    try {
+      const m = JSON.parse(line) as HostMessage;
+      if (m.op === 'event') {
+        this.seq = Math.max(this.seq, m.event.seq); // a new host numbers on from here
+        this.outText({ type: 'event', sessionId: this.info.id, event: m.event });
+      } else if (m.op === 'amend') this.outText({ type: 'amend', sessionId: this.info.id, seq: m.seq, patch: m.patch });
+    } catch {
+      // said when it was first read
+    }
+  }
+
+  /** How far the portal has all of out.jsonl's text on its disk: past everything read once nothing waits. */
+  private deliveredTo(): number {
+    const done = this.deps.delivery?.confirmed ?? Infinity;
+    if (this.deps.delivery?.refused(this.info.id)) return this.confirmedEnd; // the portal lacks some of it: sent again by the next daemon
+    let i = 0;
+    while (i < this.marks.length && this.marks[i].n <= done) this.confirmedEnd = this.marks[i++].end;
+    if (i) this.marks.splice(0, i);
+    return this.marks.length ? this.confirmedEnd : (this.tail?.position ?? this.confirmedEnd);
+  }
+
+  /** daemon.delivered, off the loop and only when it moved; the host watch and the next daemon read it (w11647). */
+  private saveDelivered() {
+    if (!this.deps.delivery || this.deliveredWrite) return;
+    const at = this.deliveredTo();
+    if (at === this.savedDelivered) return;
+    const gen = this.offsetGen;
+    this.deliveredWrite = this.writeOffset(this.files.delivered, at, gen)
+      .then(
+        (wrote) => {
+          if (wrote && gen === this.offsetGen) this.savedDelivered = at;
+        },
+        () => undefined,
+      )
+      .finally(() => (this.deliveredWrite = undefined));
+  }
+
   /**
    * The poll's save of how far it read, off the event loop (w6486), one write at a time: the next poll writes what it
    * read meanwhile. A folder that is gone is never made again (the open fails); kept in memory, the next poll tries
@@ -1297,7 +1381,8 @@ export class HostedSession implements SessionHandle {
    * read 9990 until the truncate, w6519), whenever the daemon exits.
    */
   private saveOffset() {
-    const at = this.tail?.position ?? 0;
+    this.saveDelivered();
+    const at = this.readTo;
     if (at === this.savedOffset || this.offsetWrite) return;
     const gen = this.offsetGen;
     this.offsetWrite = this.writeOffset(this.files.offset, at, gen)
@@ -1316,7 +1401,8 @@ export class HostedSession implements SessionHandle {
   private async writeOffset(to: string, at: number, gen: number): Promise<boolean> {
     const file = await fs.promises.open(to, fs.constants.O_RDWR | fs.constants.O_CREAT);
     try {
-      if (gen !== this.offsetGen) return false;
+      // `replaced`: a newer object of this session started the folder afresh; this one's generation does not know it (w11647).
+      if (gen !== this.offsetGen || this.deps.replaced?.()) return false;
       await file.write(offsetText(at), 0);
       return true;
     } finally {
@@ -1340,7 +1426,8 @@ export class HostedSession implements SessionHandle {
       try {
         while (gen === this.offsetGen && saved !== this.signalledAt) {
           const at = this.signalledAt;
-          if (await this.writeOffset(this.files.signalled, at, gen)) saved = at;
+          if (!(await this.writeOffset(this.files.signalled, at, gen))) break; // a newer start has the folder
+          saved = at;
         }
       } catch (e) {
         await this.signalNotSaved(e as Error);
@@ -1365,7 +1452,17 @@ export class HostedSession implements SessionHandle {
    * may land after it with an older offset, so then it goes to daemon.offset.stop as well, which adopt() reads too.
    */
   private saveOffsetNow() {
-    const at = this.tail?.position ?? 0;
+    const got = this.deliveredTo();
+    // sync-ok: the process exits right after, as the offset below
+    if (this.deps.delivery && got !== this.savedDelivered && fs.existsSync(this.files.dir)) {
+      try {
+        fs.writeFileSync(this.files.delivered, offsetText(got)); // sync-ok: as above
+        this.savedDelivered = got;
+      } catch {
+        // the older one stands: more goes again than needed
+      }
+    }
+    const at = this.readTo;
     if (at === this.savedOffset || !fs.existsSync(this.files.dir)) return;
     try {
       fs.writeFileSync(this.files.offset, offsetText(at));
@@ -1376,7 +1473,14 @@ export class HostedSession implements SessionHandle {
     }
   }
 
+  /** adopt(): up to here in out.jsonl only the transcript lines go again (w11647); Infinity once its host is gone (rest()). */
+  private againTo = 0;
+
   private onLine(line: string) {
+    if ((this.tail?.lineEnd ?? 0) <= this.againTo) {
+      this.textAgain(line);
+      return;
+    }
     this.noteActivity();
     let m: HostMessage;
     try {
@@ -1393,10 +1497,10 @@ export class HostedSession implements SessionHandle {
         return;
       case 'event':
         this.seq = Math.max(this.seq, m.event.seq);
-        this.deps.out({ type: 'event', sessionId: id, event: m.event });
+        this.outText({ type: 'event', sessionId: id, event: m.event });
         return;
       case 'amend':
-        this.deps.out({ type: 'amend', sessionId: id, seq: m.seq, patch: m.patch });
+        this.outText({ type: 'amend', sessionId: id, seq: m.seq, patch: m.patch });
         return;
       case 'image':
         this.deps.out({ type: 'image', sessionId: id, id: m.id, mediaType: m.mediaType, data: m.data });
@@ -1567,6 +1671,73 @@ export class HostedSession implements SessionHandle {
   }
 
   /**
+   * w11647: what of this ended host's text the portal is not known to have, or undefined when it has all of it. What the host wrote
+   * as it closed is read and sent first; the portal then has DELIVER_WAIT_MS to say it is on its disk.
+   */
+  private async undelivered(): Promise<{ why: string; later?: boolean } | undefined> {
+    const size = await fs.promises.stat(this.files.out).then(
+      (s) => s.size,
+      (e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? 0 : undefined),
+    );
+    if (size === undefined) return { why: 'its output cannot be read' };
+    // Never followed (a start that failed at once): what it wrote is read now.
+    if (!this.tail) {
+      if (!size) return undefined;
+      this.tail = new LineTail(this.files.out, (line) => this.onLine(line), 0, TAIL_KEEP_OPEN_MS);
+    }
+    if (size > this.tail.position) {
+      this.againTo = Infinity;
+      this.tail.poll();
+      this.tail.close();
+      // Read, so the next daemon only sends its text again: a tool call in it must not run then.
+      this.saveOffset();
+      await this.offsetWrite;
+    }
+    const d = this.deps.delivery;
+    const got = !d || (await d.wait(d.open(this.info.id) ?? 0, this.info.id, DELIVER_WAIT_MS));
+    this.saveDelivered();
+    await this.deliveredWrite;
+    if (!got) return { why: this.deps.delivery?.refused(this.info.id) ? 'the portal could not store all of its text' : 'the portal has not confirmed the last of its text; it goes once it has', later: true };
+    // A last line cut short by a crash is not whole text, but it is all there is of it.
+    return size > this.tail.position ? { why: `its last ${size - this.tail.position} bytes are not a whole line` } : undefined;
+  }
+
+  /**
+   * w11647: a new start clears the folder. Text in it that the portal is not known to have is put aside first, in `unsent-text` beside
+   * the hosts folder, and goes once the portal has it; when it never says so, the file stays.
+   */
+  private keepUnsent(): { from: string; to: string } | undefined {
+    const d = this.deps.delivery;
+    const id = this.info.id;
+    const last = d?.open(id);
+    if (!d || (last === undefined && !d.refused(id))) return undefined;
+    const to = path.join(path.dirname(path.dirname(this.files.dir)), 'unsent-text', `${id}-${Date.now()}.jsonl`);
+    this.deps.log(`agent host ${id}: the portal has not confirmed all of its last text: kept in ${to}`);
+    const lost = d.isLost(id);
+    void (async () => {
+      if (!lost && !(await d.wait(last ?? 0, id))) return; // lost since: the file stays
+      await new Promise<void>((r) => setImmediate(r)); // start() sets startWrite after this call
+      await this.startWrite?.catch(() => undefined); // moved there by then
+      if (!lost) await fs.promises.rm(to, { force: true });
+      else if (await fs.promises.stat(to).catch(() => undefined)) d.setAside(id);
+    })().catch(() => undefined);
+    return { from: this.files.out, to };
+  }
+
+  /** The folder of an ended host goes when the portal has its text, unless a new host uses it by then. */
+  private removeOnceDelivered() {
+    if (!this.deps.delivery) return;
+    const last = this.deps.delivery.open(this.info.id) ?? 0;
+    const gen = this.launchGen;
+    void this.deps.delivery.wait(last, this.info.id).then((ok) => {
+      if (!ok || gen !== this.launchGen || this.running || this.stoppingNow || this.preparing || this.deps.replaced?.()) return;
+      this.deps.log(`agent host ${this.info.id}: the portal has all of its text now`);
+      // the whole of it again: messages wait for it, and whose worker it is, is asked now
+      void this.teardown(0);
+    });
+  }
+
+  /**
    * Its host is done (w799): its process tree ended (once it is known to be the host: pid and start time) and gone,
    * then its folder removed, retrying while Windows still holds it. A host that cannot be stopped keeps its folder, and
    * the host watch tries again. Messages sent meanwhile start a new host afterwards.
@@ -1593,17 +1764,23 @@ export class HostedSession implements SessionHandle {
       }
       // The poll's offset write ends first (w6486): its open file would keep the folder on Windows.
       await this.offsetWrite;
+      await this.deliveredWrite;
       // So are its last commands (w6695): an append still under way would keep the folder on Windows.
       await this.flushed();
       // Its caps' mode, peaks and hits outlast the folder, in daemon.log (w5768).
       keepCapsLines(this.files.dir, (line) => this.deps.log(line));
       // w11576: an unknown worker's logs may be all its own portal has left of it. The host watch removes them once it is known.
-      const stranger = this.deps.stranger?.();
-      if (stranger) {
-        this.deps.log(`agent host ${id}: its folder ${this.files.dir} stays: ${stranger}`);
+      // Its text goes first all the same: at a daemon's start the portal has not said yet which workers are its own (w11647).
+      const left = this.deps.replaced?.() ? undefined : await this.undelivered();
+      const other = () => (this.deps.replaced?.() ? 'a newer start of this session uses it' : undefined);
+      const stranger = other() ?? this.deps.stranger?.();
+      if (left?.later) this.removeOnceDelivered();
+      else if (left && !this.deps.replaced?.()) await fs.promises.writeFile(this.files.endTold, '').catch(() => undefined);
+      if (left || stranger) {
+        this.deps.log(`agent host ${id}: its folder ${this.files.dir} stays: ${left?.why ?? stranger}`);
         return;
       }
-      const err = await removeHostDir(this.files.dir);
+      const err = await removeHostDir(this.files.dir, { stop: other });
       if (err) this.deps.log(`agent host ${id}: could not remove ${this.files.dir}: ${err}`);
     };
     this.stoppingNow = work()
