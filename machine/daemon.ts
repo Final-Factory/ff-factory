@@ -174,7 +174,7 @@ import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { ComputerFiles } from './computerFiles.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
-import { cargoFloorGB } from '../shared/capacity.ts';
+import { cargoFloorGB, steadyFloorGB } from '../shared/capacity.ts';
 import { CLOSED_LATELY, CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLogOffLoop, staleAtOffLoop, passMarkerOffLoop, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, putBackInto, within as pathIn } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { type RescueRefusals, leftOutText } from './rescueRefusal.ts';
@@ -4287,6 +4287,13 @@ export class Daemon {
         const free = await this.sandboxFree();
         const warn = this.currentPool()?.diskWarnGB;
         return free !== undefined && warn !== undefined && free < cargoFloorGB(warn) * 1024 ** 3;
+      },
+      startShort: async () => {
+        const free = await this.sandboxFree();
+        const warn = this.currentPool()?.diskWarnGB;
+        if (free === undefined || warn === undefined || !this.ffuReport) return undefined;
+        const floor = steadyFloorGB(warn, this.ffuReport);
+        return free < floor * 1024 ** 3 ? `${(free / 1024 ** 3).toFixed(1)} GB free is under the ${floor} GB a new FFU worker needs here` : undefined;
       },
       busyNow: (it) => this.cleanupBusyNow()(it),
       low: () => !!this.cleaner.last?.belowSoft || this.pool.diskState().level !== 'ok',

@@ -742,6 +742,7 @@ computer. It was made for m3 (18 GB RAM, usually 15 to 40 GB free, one build slo
 - **Where new FFU work may start.** With free disk of the warning line (`disk_warn_gb`) plus that charge, in place of 30 GB
   (`shared/capacity.ts` `steadyFloorGB`), and never more than 30 GB asks. With a line of 10 GB and builds measured at 11 GB that is
   21 GB beside another build, on top of what that one may still write, 20 GB with none writing (the take then asks its fixed figures at most), and 24 GB for a cold slot.
+  With every slot held and no more to be made, the smallest held slot counts, since a new worker gets one of those; one of unknown size counts as cold.
   The size comes from the clean-up passes, or from the take and the release (`sized` in `slots.json`), whichever is newer: a project's own daemon runs no pass.
 - **CPU.** The computer's first FFU build does not wait for a CPU that other agents fill (`server/placement.ts` `forFirstFfu`).
   Other work, and a second FFU build, wait as before, and so does a portal that counts another project's agents there.
@@ -755,7 +756,8 @@ computer. It was made for m3 (18 GB RAM, usually 15 to 40 GB free, one build slo
   pressure, and unknown never counts as normal: on Windows and Linux the setting changes nothing.
 
 - **Old build output.** Every minute the main daemon looks whether the disk is low or refused a worker's take (any project's: the
-  refused take stands in `slots.json`). If so, it removes the stale build output inside the `target` of a slot nobody holds, by the
+  refused take stands in `slots.json`), or a slot stands released with less free disk than a new FFU start needs (above; the portal's
+  refusals never reach the computer). If so, it removes the stale build output inside the `target` of a slot nobody holds, by the
   low pass's own rule below and at most every 5 minutes, also while `machines.cleanup.staleOutput` is in `dry-run`
   (`machine/steadySlotTrim.ts`). It never takes a whole target, a checkout or a temp folder. A slot with a holder, one freed from a
   worker while others waited, one `slots.json` does not name, or one it cannot read is kept whole. A take that waits ends it at

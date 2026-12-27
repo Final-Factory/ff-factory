@@ -9,6 +9,9 @@
  * there), a slot slots.json does not name, and a state that cannot be read are left whole. The checks are asked before the slots'
  * lock is taken and again under it while the removal goes; at the next one a waiting take ends it.
  *
+ * It also runs with nobody in line, once free disk is under what the portal asks for a new FFU start there (`startShort`): a start
+ * refused for that never reaches this computer, so nothing here would ask for the trim that lets it in.
+ *
  * It runs by the minute in the root's own daemon. A take the disk refused stands in the shared slots.json as a waiter marked `disk`,
  * from every project's workers, so that mark is the whole request: nothing else can be asked for through it.
  */
@@ -38,6 +41,8 @@ export interface SteadySlotTrimDeps {
   low: () => boolean;
   /** Free disk is under the floor for new FFU work (cargoFloorGB). Unknown is not short. */
   short: () => Promise<boolean>;
+  /** Free disk is under what the portal asks before it starts a new FFU worker here (steadyFloorGB): how much of what. Unknown is not short. */
+  startShort: () => Promise<string | undefined>;
   /** The slot rule's plan of a low pass, for these slots only. */
   plan: (slots: string[]) => Promise<CleanupItem[]>;
   /** The daemon's own busy checks of one item, asked before the slots' lock is taken, so a busy slot never takes it. Under the lock they are asked again. */
@@ -104,7 +109,8 @@ export class SteadySlotTrim {
       }
       const asks = state.waiters?.filter((w) => w.disk) ?? [];
       const waiter = asks.find((w) => now() - (Date.parse(w.seen) || 0) < STEADY_TRIM_ASK_MS) ?? (asks.length && (await this.d.short()) ? asks[0] : undefined);
-      const why = waiter ? `the disk refused the take of worker ${waiter.session}` : this.d.low() ? 'the disk is low' : undefined;
+      const released = state.slots.some((s) => !s.holder);
+      const why = waiter ? `the disk refused the take of worker ${waiter.session}` : this.d.low() ? 'the disk is low' : released ? await this.d.startShort() : undefined;
       if (!why) return undefined;
       const freed = state.slots.filter((s) => !s.holder && s.freedContended);
       if (freed.length) this.once(`ffu slot trim (w11648): ${freed.map((s) => `${s.id}: kept though ${why}: freed from ${s.freedFrom ?? 'a worker'}, which may still build there`).join('; ')}`);

@@ -565,12 +565,16 @@ export const cargoFloorGB = (warnGB?: number, buildGB?: number): number => (warn
 /**
  * w11648: the free space (GB) a new FFU worker needs on a computer with `steadyFfu`, in place of cargoFloorGB's 30 and never more: its
  * warning line and what a take there is charged on another branch (machine/ffuSlotAdmission.ts judgeAdmission) in the fullest of its
- * free warm slots, else a cold build. With no other build writing the take asks no more than the fixed figures (its `alone`), so neither does this.
+ * free warm slots, else a cold build. With every slot held and no more to be made, a new worker gets one of those once it is given back,
+ * so the smallest of them counts (one of unknown size is cold). With no other build writing the take asks no more than the fixed figures (its `alone`), so neither does this.
  */
 export const steadyFloorGB = (warnGB: number, r?: FfuSlotsReport): number => Math.min(cargoFloorGB(warnGB), steadyNeedGB(warnGB, r, !!r?.pendingGB));
 /** The same uncapped; `beside` other builds that still write, the take charges what was measured, however much that is. */
 function steadyNeedGB(warnGB: number, r: FfuSlotsReport | undefined, beside: boolean): number {
-  const warm = Math.max(0, ...(r?.slots ?? []).filter((s) => s.free).map((s) => (s.targetBytes ?? 0) / 1024 ** 3));
+  const sizes = (free: boolean) => (r?.slots ?? []).filter((s) => !free || s.free).map((s) => (s.targetBytes ?? 0) / 1024 ** 3);
+  // m3, 2026-12-27: its one slot held, 13 starts were refused under 24 GB, a cold build's, while its takes were charged 7 or 9 GB.
+  const allHeld = !!r && r.slots.length > 0 && r.slots.length >= r.max && !r.slots.some((s) => s.free);
+  const warm = allHeld ? Math.min(...sizes(false)) : Math.max(0, ...sizes(true));
   const isWarm = warm >= FFU_WARM_TARGET_GB;
   const lacks = FFU_COLD_BUILD_GB - warm;
   const measured = isWarm ? Math.max(r?.warmGB ?? 10, lacks) : ffuBuildGB(r?.buildGB);

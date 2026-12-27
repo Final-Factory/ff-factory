@@ -254,6 +254,21 @@ test('w11648: placement\'s floor follows the line of the computer and what its s
   assert.match(cargoShortOf(20 * GB, 10, 21) ?? '', /21/);
 });
 
+test('w11648: with every slot held, a start is judged by the slot it will get, not as a cold build', () => {
+  const held = (n: number, gb?: number): FfuSlotView => ({ ...view(n, 'aaaa'), targetBytes: gb === undefined ? undefined : gb * GB });
+  const floor = (slots: FfuSlotView[], over: Partial<FfuSlotsReport> = {}) => steadyFloorGB(10, report({ warmGB: 9, slots, max: slots.length, ...over }));
+  assert.equal(floor([held(1, 23)]), 19);
+  assert.equal(floor([held(1, 23)], { pendingGB: 5 }), 19, "the holder's own growth is kept apart, by ffuSlotsFullOf");
+  assert.equal(floor([held(1)]), 24, 'size unknown: cold');
+  assert.equal(floor([held(1, 1)]), 24, 'cold');
+  assert.equal(floor([held(1, 23), held(2, 1)]), 24, 'it may get the cold one');
+  assert.equal(floor([held(1, 23)], { max: 2 }), 24, 'one more may be made, and that is cold');
+  assert.equal(floor([held(1, 1), view(2)]), 19, 'a free warm one: as before');
+  // What the take of that slot is then charged is never more than the start was asked for.
+  const v = judgeAdmission({ slot: 'slot1', target: { gb: 23, whole: true }, ownBranch: false, freeGB: 19, others: [], warnGB: 10, measuredGB: 9, steady: true });
+  assert.deepEqual([v.fits, v.needGB], [true, 9]);
+});
+
 test('w11648: a release records the size of what was built, and the report gives it', (t) => {
   for (const steady of [true, false]) {
     const { root, remote } = world(t);
