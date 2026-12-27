@@ -23,7 +23,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { WORK_OPEN, type MediaSummary, type MediaTally, type SessionInfo, type WorkItem } from '../shared/types.ts';
 import type { CleanupRun } from './cleanup.ts';
-import { mediaLockHolder, takeMediaLock } from './mediaLock.ts';
+import { whileCleaning } from './whileCleaning.ts';
 export type { MediaSummary, MediaTally };
 
 /** The pictures (PNG, JPG, GIF, WebP, SVG) and videos (MP4, M4V, WebM, MOV) the rule removes. */
@@ -170,17 +170,10 @@ interface RetentionOptions {
 export async function runMediaRetention(o: RetentionOptions): Promise<MediaRun> {
   if (o.dryRun || !(o.days > 0)) return retentionPass(o);
   // w11651: never beside another that deletes these files; the next pass does it.
-  const dataDir = path.dirname(o.uploadDir);
-  const release = takeMediaLock(dataDir, 'media clean-up');
-  if (!release) {
-    console.log(`media clean-up: skipped, ${mediaLockHolder(dataDir)} is deleting files`);
-    return retentionPass({ ...o, days: 0 });
-  }
-  try {
-    return await retentionPass(o);
-  } finally {
-    release();
-  }
+  const r = await whileCleaning(path.dirname(o.uploadDir), 'media clean-up', () => retentionPass(o));
+  if ('done' in r) return r.done;
+  console.log(`media clean-up: skipped, ${r.held} is deleting files`);
+  return retentionPass({ ...o, days: 0 });
 }
 
 async function retentionPass(o: RetentionOptions): Promise<MediaRun> {

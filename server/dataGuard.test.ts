@@ -8,6 +8,7 @@ import { normalizeSetting, setAppConfig } from './appConfig.ts';
 import { DATA_GUARD_DEFAULTS, dataGuardSettings, DELETED_FILE, guardLine, runDataGuard, type DeletedChat } from './dataGuard.ts';
 import { COPIED_FILE } from './h4Files.ts';
 import { H4_REPORT } from './h4FinalFactoryCell.ts';
+import { takeMediaLock } from './mediaLock.ts';
 import { GUARD_STATE, MoveHolds } from './moveHold.ts';
 import { PeerSplit } from './splitWorkers.ts';
 import { SpendStore } from './spend.ts';
@@ -231,6 +232,19 @@ test('a pass counts chats and pictures, and records each with its ids', async ()
 // ---------------------------------------------------------------------------------------------------------------------
 // item 4: pictures something still names
 // ---------------------------------------------------------------------------------------------------------------------
+
+test('beside another that deletes these files a pass deletes nothing; the next one does (w11651)', async () => {
+  const w = hub();
+  w.chat('old', { pictures: [randomUUID()] });
+  const release = takeMediaLock(w.dir, 'free-originals')!;
+  const run = await w.pass();
+  assert.deepEqual([run.pruned, run.pictures, run.held?.chats], [0, 0, 1]);
+  assert.match(run.held!.why, /free-originals .* is deleting files/);
+  assert.ok(w.has('old') && w.pictures('old').length === 1);
+  release();
+  assert.equal((await w.pass()).pruned, 1);
+  assert.ok(!w.has('old') && !fs.existsSync(path.join(w.dir, 'media-deletion.lock')));
+});
 
 test('a picture named by an open request, a waiting card or an orchestrator chat stays when its chat goes', async () => {
   const w = hub();

@@ -18,7 +18,7 @@ import { KeySearch } from './h4Names.ts';
 import { KEEP_RECORD, KEEP_REQUEST, keepCellFiles, releaseCellFiles, takeKeepRequest } from './h4KeepSettings.ts';
 import { setAppConfig } from './appConfig.ts';
 import { joinH4Cell } from './h4Join.ts';
-import { MEDIA_LOCK, takeMediaLock } from './mediaLock.ts';
+import { MEDIA_LOCK, takeMediaLock, takeToClean } from './mediaLock.ts';
 import { TOMBSTONE } from './mediaRetention.ts';
 import { SCRUB_MARKER } from './scrubSecrets.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
@@ -28,6 +28,7 @@ let base: string;
 let hub: string;
 let cell: string;
 const NOW = new Date('2026-12-26T12:00:00Z');
+const ASIDE = `${path.sep}aside${path.sep}`;
 
 const put = (root: string, rel: string, v: unknown) => {
   const f = path.join(root, rel);
@@ -93,7 +94,7 @@ function live() {
   for (const root of [hub, cell]) {
     const file = path.join(root, 'config/config.json');
     const was = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
-    put(root, 'config/config.json', { ...was, review: { root: path.join(root, 'review') }, ...(root === cell ? { hostGuard: { cleanup: { mediaDays: 0 } }, attachments: { retentionDays: 3650 } } : {}) });
+    put(root, 'config/config.json', { ...was, review: { root: path.join(root, 'review') }, ...(root === cell ? { hostGuard: { cleanup: { mediaDays: 0 } }, attachments: { retentionDays: 3650 }, dataGuard: { deleteChats: false } } : {}) });
   }
 }
 
@@ -497,7 +498,7 @@ describe('w11564: files a finished split left behind', () => {
     const during = async (when: (from: string) => void) => {
       const rename = fs.renameSync;
       (fs as any).renameSync = (a: string, b: string) => {
-        if (String(b).includes('.freeing-')) when(a);
+        if (String(b).includes(ASIDE)) when(a);
         return rename(a, b);
       };
       try {
@@ -530,7 +531,7 @@ describe('w11564: files a finished split left behind', () => {
     const file = path.join(hub, 'review/w91-look/1.png');
     const rm = fs.rmSync;
     (fs as any).rmSync = (f: string, o: object) => {
-      if (String(f).includes('.freeing-')) throw new Error('killed');
+      if (String(f).includes(ASIDE)) throw new Error('killed');
       return rm(f, o);
     };
     const portal = new AttachmentStore(path.join(hub, 'data'));
@@ -541,6 +542,78 @@ describe('w11564: files a finished split left behind', () => {
     assert.equal((await freeBeside(portal, { plan })).namedSince, 1);
     assert.equal(fs.readFileSync(file, 'utf8'), 'shot 1');
     assert.deepEqual(fs.readdirSync(path.dirname(file)), ['1.png']);
+  });
+
+  it('what any cut off run left aside goes back first, by a list or a deletion; another file in its place stops both', async () => {
+    live();
+    for (const n of [1, 2]) review(`w91-look/${n}.png`, `shot ${n}`);
+    const { plan } = await planH4Originals(hub, cell);
+    const portal = new AttachmentStore(path.join(hub, 'data'));
+    const file = path.join(hub, 'review/w91-look/1.png');
+    const aside = at(hub, `${DUPLICATES_DIR}/aside/review/w91-look/1.png`);
+    const cutOff = () => {
+      fs.mkdirSync(path.dirname(aside), { recursive: true });
+      fs.renameSync(file, aside);
+    };
+    cutOff();
+    const again = await planH4Originals(hub, cell);
+    assert.deepEqual([again.kinds.review.free, fs.existsSync(aside)], [t('shot 1', 'shot 2'), false]);
+    // Cut off after it was put back: both names are the same file.
+    cutOff();
+    fs.linkSync(aside, file);
+    await planH4Originals(hub, cell);
+    assert.ok(fs.existsSync(file) && !fs.existsSync(aside));
+    // Written again since, with other bytes: neither goes.
+    cutOff();
+    fs.writeFileSync(file, 'another');
+    await assert.rejects(planH4Originals(hub, cell), /another file took its place/);
+    await assert.rejects(freeBeside(portal, { plan }), /another file took its place/);
+    assert.deepEqual([fs.readFileSync(file, 'utf8'), fs.readFileSync(aside, 'utf8')], ['another', 'shot 1']);
+    // The same bytes: one is enough.
+    fs.writeFileSync(file, 'shot 1');
+    const done = await freeBeside(portal, { plan });
+    assert.deepEqual([done.removed.review, done.stopped, fs.existsSync(aside)], [t('shot 1', 'shot 2'), undefined, false]);
+  });
+
+  it('keeps what a report page, an agent folder or an attachment\'s own path names, and all of a topic whose page stays', async () => {
+    live();
+    put(hub, 'data/work.json', { seq: 100, items: [{ ...WORK.items[0], reviewTopics: ['shared-look'] }] });
+    put(cell, 'data/work.json', { seq: 100, items: [{ ...WORK.items[1], reviewTopics: ['tour', 'going'] }] });
+    for (const n of ['by-page', 'by-agent', 'free']) review(`w91-look/${n}-shot.png`, n);
+    put(hub, 'review/shared-look/index.html', '<img src="../w91-look/by-page-shot.png">');
+    put(hub, 'agents/a/notes.md', 'by-agent-shot.png');
+    review('tour/index.html', '<img src=x>', '<img src=y>');
+    review('tour/x-shot.png', 'of the page');
+    review('going/index.html', '<img src=z>');
+    review('going/z-shot.png', 'goes with its page');
+    await copied();
+    put(hub, 'data/transcripts/s-hub.jsonl', `/srv/fff/data/${blob('bytes of work')}`);
+    const { kinds, plan } = await planH4Originals(hub, cell);
+    assert.deepEqual(planOf(plan).files.filter((f) => f.kind === 'review').map((f) => f.rel).sort(), ['going/index.html', 'going/z-shot.png', 'w91-look/free-shot.png']);
+    assert.deepEqual([kinds.review.kept.agentNames, kinds.attachments.kept.portalNames], [t('by-agent'), t('bytes of work')]);
+  });
+
+  it('an undo runs though a deletion was cut off before its list was in place', async () => {
+    live();
+    await copied();
+    put(hub, `data/attachments/import/.x${FREED_SUFFIX}/${IMPORT_LIST}`, { forget: [id('work')] });
+    undoH4Files(hub, cell);
+    put(hub, `data/attachments/import/x${FREED_SUFFIX}/${IMPORT_LIST}`, { forget: [id('work')] });
+    assert.throws(() => undoH4Files(hub, cell), /just dropping its originals/);
+  });
+
+  it('on a full disk a clean-up goes on without the lock, unless another holds it', () => {
+    const dir = at(hub, '');
+    const release = takeMediaLock(dir, 'free-originals')!;
+    const write = fs.writeFileSync;
+    (fs as any).writeFileSync = () => { throw Object.assign(new Error('no space'), { code: 'ENOSPC' }); };
+    try {
+      assert.match((takeToClean(dir, 'media') as { held: string }).held, /^free-originals/);
+      release();
+      assert.deepEqual(takeToClean(dir, 'media'), { lock: '' });
+    } finally {
+      (fs as any).writeFileSync = write;
+    }
   });
 
   it('while it works no undo and no rollback runs, and it stops when one is under way', async () => {
@@ -585,7 +658,15 @@ describe('w11564: files a finished split left behind', () => {
     await assert.rejects(freeBeside(portal, { plan }), /another computer/);
     edited({ at: new Date(Date.now() - 8 * 86_400_000).toISOString() });
     await assert.rejects(freeBeside(portal, { plan }), /older than 7 days/);
+    edited({ at: new Date(Date.now() + 3_600_000).toISOString() });
+    await assert.rejects(freeBeside(portal, { plan }), /dated in the future/);
     edited({});
+    for (const dataGuard of [{ deleteChats: true }, undefined]) {
+      const cfg = JSON.parse(fs.readFileSync(path.join(cell, 'config/config.json'), 'utf8'));
+      put(cell, 'config/config.json', { ...cfg, dataGuard });
+      await assert.rejects(freeBeside(portal, { plan }), /data guard may delete old chats/);
+      put(cell, 'config/config.json', cfg);
+    }
     for (const days of [{ cleanup: { mediaDays: 14 } }, {}]) {
       const cfg = JSON.parse(fs.readFileSync(path.join(cell, 'config/config.json'), 'utf8'));
       put(cell, 'config/config.json', { ...cfg, hostGuard: days });
@@ -846,6 +927,35 @@ describe('w11564: a new split and its rollback', () => {
       (fs as any).statfsSync = real;
     }
     assert.deepEqual(tree(hub), was);
+  });
+
+  it('a real rollback asks for room only for what it copies, and counts what a dead one had staged as room', async () => {
+    await applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
+    live();
+    put(cell, 'data/uploads/s-ff/p9.png', 'since the split');
+    const staged = path.join(hub, '.h4-join-dead');
+    put(hub, '.h4-join-dead/data/x', 'staged');
+    const real = fs.statfsSync;
+    (fs as any).statfsSync = () => ({ bavail: fs.existsSync(staged) ? 1 : 1e9, bsize: 4096 });
+    try {
+      joinH4Cell(hub, cell);
+      assert.ok(has(hub, 'uploads/s-ff/p9.png') && !fs.existsSync(staged));
+    } finally {
+      (fs as any).statfsSync = real;
+    }
+  });
+
+  it('a real rollback with nothing to copy runs on a full disk', async () => {
+    await applyH4Split(hub, cell, { port: 7412, agyOwner: 'hub', onCopy: true, computers: 'none' });
+    live();
+    const real = fs.statfsSync;
+    (fs as any).statfsSync = () => ({ bavail: 1, bsize: 4096 });
+    try {
+      joinH4Cell(hub, cell);
+    } finally {
+      (fs as any).statfsSync = real;
+    }
+    assert.ok(!has(hub, H4_REPORT));
   });
 
   it('a rollback before the cell took them in, or after an undo, loses none', async () => {

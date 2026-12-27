@@ -562,6 +562,19 @@ printf '%s\n' "$out" | matches -F "still deletes files: roll back after it" || f
 printf '{"who":"free-originals","pid":%s,"began":"1"}' "$$" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
 echo "ok: a rollback waits for a deletion at work, then gives up and puts the hub back"
 
+# A backup does not bring back what free-originals deleted (w11651): refused before anything is stopped or written.
+mkdir -p "$W/srv/fff/data/h4-duplicates" "$W/old-backup/data"
+printf '{}\n' >"$W/srv/fff/data/h4-duplicates/removed.jsonl"
+sum0=$(hub_sum)
+: >"$W/sc.log"
+if out=$(h4 rollback --restore-backup "$W/old-backup" --by ben); then fail "--restore-backup ran after free-originals: $out"; fi
+printf '%s\n' "$out" | matches -F "use a plain rollback, or add --without-freed-files" || fail "--restore-backup does not say why it refuses: $out"
+[ "$sum0" = "$(hub_sum)" ] && ! matches -E "^(stop|start) " "$W/sc.log" || fail "a refused --restore-backup changed something"
+if out=$(h4 rollback --restore-backup "$W/old-backup" --without-freed-files --by ben); then fail "--restore-backup ran beside the portal: $out"; fi
+printf '%s\n' "$out" | matches -F "stop fff-portal.service before rollback" || fail "--without-freed-files did not lift the refusal: $out"
+rm -r "$W/srv/fff/data/h4-duplicates" "$W/old-backup"
+echo "ok: --restore-backup refuses after free-originals, unless told to leave the freed files"
+
 # rollback --no-wait + run-request: --join, the cell archived, the portal back, the watchdog resumed.
 out=$(h4 rollback --no-wait --by ben) || fail "rollback --no-wait failed: $out"
 out=$(h4 run-request) || fail "run-request rollback failed: $out"

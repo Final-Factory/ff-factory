@@ -2,6 +2,8 @@
 // nothing does, so this looks for each file's own key (a picture's id, an attachment's id, a report file's name) in every byte
 // of the main portal's data and of its agents' own histories, in any case and whatever stands around it: a link, a path on the
 // disk, an escaped line in JSON, a bare name. A word that only looks like the name keeps the file; that costs disk, nothing else.
+// Not found: a name whose plain letters, digits, `_`, `-` or `.` are themselves encoded (`%2D`, `\u002d`, `&#45;`). Neither
+// encodeURIComponent, JSON nor the portal's own HTML writes them so.
 import fs from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -19,6 +21,8 @@ const PIECE = 1024 * 1024;
 const AGAIN = 64 * 1024;
 /** A picture's id is random: this much of it tells it from any other. */
 const KEY_CHARS = 24;
+/** Report files that are text and may show or link others. */
+const REVIEW_TEXT = /\.(html?|md|txt|json|csv|svg|css|m?js)$/i;
 
 // ---------------------------------------------------------------- many keys at once (Aho-Corasick)
 
@@ -107,11 +111,13 @@ export class HubNames {
   private readonly hubRoot: string;
   private readonly cellRoot: string;
   private readonly moved: (session: string) => boolean;
+  private readonly reviewText: (rel: string) => boolean;
 
-  constructor(hubRoot: string, cellRoot: string, keys: Iterable<string>, moved: (session: string) => boolean) {
+  constructor(hubRoot: string, cellRoot: string, keys: Iterable<string>, moved: (session: string) => boolean, reviewText: (rel: string) => boolean = () => true) {
     this.hubRoot = hubRoot;
     this.cellRoot = cellRoot;
     this.moved = moved;
+    this.reviewText = reviewText;
     this.search = new KeySearch(keys);
   }
 
@@ -164,7 +170,9 @@ export class HubNames {
       const sid = f.startsWith(transcripts) ? /^([^/\\]+?)\.jsonl(\.gz(\.tail)?)?$/.exec(f.slice(transcripts.length))?.[1] : undefined;
       yield [f, sid && this.moved(sid) ? 'moved' : f.startsWith(agents) ? 'agent' : 'portal'];
     }
-    for (const f of walk(path.join(this.hubRoot, 'home', '.claude'))) yield [f, 'agent'];
+    const review = path.join(this.hubRoot, 'review');
+    for (const f of walk(review)) if (REVIEW_TEXT.test(f) && this.reviewText(path.relative(review, f).split(path.sep).join('/'))) yield [f, 'portal'];
+    for (const dir of [path.join('home', '.claude'), 'agents']) for (const f of walk(path.join(this.hubRoot, dir))) yield [f, 'agent'];
   }
 
   /** False when the file is gone. */

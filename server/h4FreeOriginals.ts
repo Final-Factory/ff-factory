@@ -13,7 +13,8 @@
 //     same SHA-256;
 //   - it is Final Factory's alone: a session's, an attachment's or a review topic's request is, or a copy (h4Files.ts) listed it;
 //   - nothing the main portal has names it (h4Names.ts): no chat, request, card, report or note, in whatever form. A file named
-//     only by a chat that moved to Final Factory, or only by an agent's own history, stays too, counted apart.
+//     only by a chat that moved to Final Factory, or only by an agent's own history, stays too, counted apart. A report's
+//     page (HTML, Markdown) that stays keeps every file of its topic, for it may show any of them.
 // Both portals' deletion locks (mediaLock.ts) are held for a batch: an undo of the copy, a rollback and the clean-ups wait.
 // Chats are never deleted: identical ones are only listed. Nothing brings an original back but the cell's copy: a rollback's
 // join copies that to the main portal again, so going back needs as much free disk as this freed.
@@ -26,7 +27,7 @@ import type { WorkItem } from '../shared/types.ts';
 import { IMPORT_DIR, IMPORT_LIST, SHA256, sourceSession, type AttachmentImport, type AttachmentRecord } from './attachments.ts';
 import { H4_REPORT } from './h4FinalFactoryCell.ts';
 import { dropsWaiting, entries, FREED_SUFFIX, importName, lstat, plainSize, readRuns, records, references, writeWhole, type AsOwner, type FileSide } from './h4Files.ts';
-import { keepsFiles } from './h4KeepSettings.ts';
+import { guardDeletes, keepsFiles } from './h4KeepSettings.ts';
 import { HubNames, keyOf, NAMED_BY, pictureKey, type NamedBy } from './h4Names.ts';
 import { lockMedia } from './mediaLock.ts';
 import { TOMBSTONE, topicRequest } from './mediaRetention.ts';
@@ -39,6 +40,10 @@ export const PLAN_ID = /^\d{8}T\d{6}Z-[a-f0-9]{6}$/;
 export const BATCH = { bytes: 1024 ** 3, files: 2000 };
 /** A plan is of this computer and no older than this. */
 const PLAN_DAYS = 7;
+/** Below DUPLICATES_DIR: where a file waits, by its kind and place, while it is made sure that it is the one that was read. */
+const ASIDE = 'aside';
+/** A report's page: it may show any file of its topic. */
+const PAGE = /\.(html?|md)$/i;
 /** What a split or a rollback under way leaves in the main portal's data (deploy/vm/guest/fff-migrate-h4). */
 const MIGRATING = ['migrate-h4.mutating', 'migrate-h4.request'];
 const UNDOING = "Final Factory's portal has yet to drop attachments an undo-copy-files listed: run this again in a few minutes";
@@ -199,7 +204,7 @@ function readWhole(file: string, open: AsOwner = direct): Read | undefined {
     const buf = Buffer.allocUnsafe(1 << 20);
     for (let n = fs.readSync(fd, buf); n > 0; n = fs.readSync(fd, buf)) h.update(buf.subarray(0, n));
     const after = lstat(file);
-    if (!after || after.ino !== st.ino || after.dev !== st.dev || after.size !== st.size || after.mtimeMs !== st.mtimeMs) return undefined;
+    if (!after || after.ino !== st.ino || after.dev !== st.dev || after.size !== st.size || after.mtimeMs !== st.mtimeMs || after.ctimeMs !== st.ctimeMs) return undefined;
     return { sha256: h.digest('hex'), st };
   } catch {
     return undefined;
@@ -269,7 +274,8 @@ const videoOf = (name: string) => name.replace(/\.mp4$/, '');
 function keysOf(f: FileName): string[] {
   const name = path.posix.basename(f.rel);
   if (f.kind === 'pictures') return [pictureKey(name.slice(0, name.lastIndexOf('.')))];
-  if (f.kind === 'attachments') return f.ids ?? [];
+  // Its file is named by its SHA-256: an agent is given that path.
+  if (f.kind === 'attachments') return [...(f.ids ?? []), name];
   return [keyOf(f.rel.includes('/.preview/') ? videoOf(name) : name)];
 }
 
@@ -287,7 +293,21 @@ function namer(names: HubNames) {
   };
 }
 
-const readNames = (hubRoot: string, cellRoot: string, files: FileName[], o: FreeOptions) => new HubNames(hubRoot, cellRoot, files.flatMap(keysOf), (sid) => o.ownerOf(sid) === 'ff');
+/** Reports of the main portal are read for names; Final Factory's own are not, or each would keep itself. */
+const readNames = (hubRoot: string, cellRoot: string, files: FileName[], o: FreeOptions, ownerWhy: (f: FileName) => Why | undefined) =>
+  new HubNames(hubRoot, cellRoot, files.flatMap(keysOf), (sid) => o.ownerOf(sid) === 'ff', (rel) => !!ownerWhy({ kind: 'review', rel }));
+
+/** Whether a page of a file's topic stays, `free` being all that may go. */
+function pagesStay(review: string, free: FileName[]): (f: FileName) => boolean {
+  const going = new Set(free.filter((f) => f.kind === 'review').map((f) => f.rel));
+  const stays = new Map<string, boolean>();
+  return (f) => {
+    if (f.kind !== 'review') return false;
+    const topic = f.rel.split('/')[0];
+    if (!stays.has(topic)) stays.set(topic, [...walk(review, topic)].some((rel) => PAGE.test(rel) && !going.has(rel)));
+    return stays.get(topic)!;
+  };
+}
 
 const itemsOf = (data: string): WorkItem[] => {
   const f = path.join(data, 'work.json');
@@ -383,6 +403,14 @@ export async function planFreeOriginals(hubRoot: string, cellRoot: string, o: Fr
   const [hubData, cellData] = [path.join(hubRoot, 'data'), path.join(cellRoot, 'data')];
   const [hub, cell] = [basesOf(hubRoot), basesOf(cellRoot)];
   if (dropsWaiting(cellData)) throw new Error(UNDOING);
+  if (leftAside(hubRoot).length) {
+    const release = lockMedia([[hubData, asOwner], [cellData, asCell]], 'free-originals');
+    try {
+      asOwner(() => putAllBack(hubRoot, hub));
+    } finally {
+      release();
+    }
+  }
   const candidates: FileName[] = [];
   for (const sid of entries(hub.pictures, 'dirs')) {
     for (const name of entries(path.join(hub.pictures, sid), 'files')) {
@@ -396,12 +424,12 @@ export async function planFreeOriginals(hubRoot: string, cellRoot: string, o: Fr
   for (const rel of walk(hub.review)) if (path.posix.basename(rel) !== TOMBSTONE) candidates.push({ kind: 'review', rel });
   const both = (f: FileName) => !!lstat(path.join(cell[f.kind], f.rel));
 
-  const names = readNames(hubRoot, cellRoot, candidates.filter(both), o);
+  const ownerWhy = owners(hubData, cellData, await references(cellData, o.now ?? new Date(), { review: true }), o);
+  const names = readNames(hubRoot, cellRoot, candidates.filter(both), o, ownerWhy);
   await names.refresh();
   const namedBy = namer(names);
-  const ownerWhy = owners(hubData, cellData, await references(cellData, o.now ?? new Date(), { review: true }), o);
   const kinds = Object.fromEntries(KINDS.map((k): [Kind, KindCounts] => [k, { total: tally(), free: tally(), bytesLinkedElsewhere: 0, kept: {} }])) as Record<Kind, KindCounts>;
-  const files: PlannedFile[] = [];
+  let files: (PlannedFile & { nlink: number })[] = [];
   const movedExamples: Example[] = [];
 
   for (const f of candidates) {
@@ -420,10 +448,15 @@ export async function planFreeOriginals(hubRoot: string, cellRoot: string, o: Fr
     if (!pair.ok) keep(pair.why);
     else if (f.kind === 'attachments' && pair.original.sha256 !== path.posix.basename(f.rel)) keep('differs');
     else {
-      add(c.free, bytes);
-      if (pair.original.st.nlink > 1) c.bytesLinkedElsewhere += bytes;
-      files.push({ ...f, bytes, sha256: pair.original.sha256 });
+      files.push({ ...f, bytes, sha256: pair.original.sha256, nlink: pair.original.st.nlink });
     }
+  }
+  const pageStays = pagesStay(hub.review, files);
+  for (const f of files) if (pageStays(f)) add((kinds.review.kept.portalNames ??= tally()), f.bytes);
+  files = files.filter((f) => !pageStays(f));
+  for (const f of files) {
+    add(kinds[f.kind].free, f.bytes);
+    if (f.nlink > 1) kinds[f.kind].bytesLinkedElsewhere += f.bytes;
   }
 
   const chats = sameChats(hubRoot, cellRoot);
@@ -432,7 +465,7 @@ export async function planFreeOriginals(hubRoot: string, cellRoot: string, o: Fr
   const dir = path.join(hubData, DUPLICATES_DIR);
   asOwner(() => {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeWhole(path.join(dir, `plan-${id}.json`), { id, at, host: os.hostname(), hubRoot, cellRoot, files, chats } satisfies FreePlan);
+    writeWhole(path.join(dir, `plan-${id}.json`), { id, at, host: os.hostname(), hubRoot, cellRoot, files: files.map(({ nlink: _, ...f }) => f), chats } satisfies FreePlan);
   });
   const bytes = files.reduce((n, f) => n + f.bytes, 0);
   const disk = fs.statfsSync(hubData);
@@ -458,6 +491,7 @@ function readPlan(hubRoot: string, cellRoot: string, id: string): FreePlan {
   if (plan.host !== os.hostname()) throw new Error(`plan ${id} was made on another computer (${plan.host})`);
   const age = Date.now() - Date.parse(plan.at);
   if (!(age < PLAN_DAYS * 86_400_000)) throw new Error(`plan ${id} is older than ${PLAN_DAYS} days: list again`);
+  if (age < -60_000) throw new Error(`plan ${id} is dated in the future: is this computer's clock right? List again`);
   for (const f of plan.files) {
     const parts = typeof f.rel === 'string' ? f.rel.split('/') : [];
     const fine = KINDS.includes(f.kind) && parts.length > 1 && !parts.some((p) => !p || p === '.' || p === '..') && SHA256.test(f.sha256) && Number.isSafeInteger(f.bytes);
@@ -469,32 +503,66 @@ function readPlan(hubRoot: string, cellRoot: string, id: string): FreePlan {
 
 const sameFile = (a: fs.Stats | undefined, b: fs.Stats) => !!a?.isFile() && a.ino === b.ino && a.dev === b.dev && a.size === b.size && a.mtimeMs === b.mtimeMs;
 
-/** Where a file waits while it is made sure that it is the one that was read. A run cut off there leaves it; the next puts it back. */
-const asideOf = (file: string) => path.join(path.dirname(file), `.freeing-${createHash('sha256').update(path.basename(file)).digest('hex').slice(0, 16)}`);
+/** Neither it nor anything about it changed (its rename does: the time of that change is asked only before). */
+const untouched = (a: fs.Stats | undefined, b: fs.Stats) => sameFile(a, b) && a!.ctimeMs === b.ctimeMs;
 
-/** Back in its place, unless another is there now. */
-function putBack(file: string): boolean {
-  const aside = asideOf(file);
-  if (!lstat(aside)) return true;
+const asideRoot = (hubRoot: string) => path.join(hubRoot, 'data', DUPLICATES_DIR, ASIDE);
+const asideOf = (hubRoot: string, f: FileName) => path.join(asideRoot(hubRoot), f.kind, f.rel);
+
+/** What a run that was cut off left aside. */
+const leftAside = (hubRoot: string): FileName[] => KINDS.flatMap((kind) => [...walk(path.join(asideRoot(hubRoot), kind))].map((rel) => ({ kind, rel })));
+
+/** Deletes what waits aside, and the folders this leaves empty. */
+function dropAside(hubRoot: string, f: FileName) {
+  const aside = asideOf(hubRoot, f);
+  fs.rmSync(aside);
+  for (let dir = path.dirname(aside); dir.startsWith(asideRoot(hubRoot)); dir = path.dirname(dir)) {
+    try {
+      fs.rmdirSync(dir);
+    } catch {
+      return; // not empty
+    }
+  }
+}
+
+/** Back in its place; false when another file is there now. */
+function putBack(hubRoot: string, f: FileName, file: string): boolean {
+  const aside = asideOf(hubRoot, f);
+  const was = lstat(aside);
+  if (!was) return true;
   try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.linkSync(aside, file);
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
-    throw e;
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    const there = lstat(file);
+    // Cut off after it was put back, or the same bytes were written again: it is there.
+    const same = there?.ino === was.ino && there.dev === was.dev;
+    const read = same ? undefined : readWhole(file);
+    if (!same && (!read || read.sha256 !== readWhole(aside)?.sha256)) return false;
   }
-  fs.rmSync(aside);
+  dropAside(hubRoot, f);
   return true;
 }
 
+/** Everything a cut off run left aside goes back first, whatever plan it was of. */
+function putAllBack(hubRoot: string, hub: Bases) {
+  for (const f of leftAside(hubRoot)) {
+    const file = path.join(hub[f.kind], f.rel);
+    if (!putBack(hubRoot, f, file)) throw new Error(`an earlier run left ${asideOf(hubRoot, f)}, and another file took its place at ${file}: look at both`);
+  }
+}
+
 /** Deletes `file` if it is still the one `read` is of; else it stays and this says why. */
-function removeRead(file: string, read: Read): string | undefined {
-  const aside = asideOf(file);
+function removeRead(hubRoot: string, f: FileName, file: string, read: Read): string | undefined {
+  const aside = asideOf(hubRoot, f);
   if (lstat(aside)) return `an earlier run left ${aside}`;
-  if (!sameFile(lstat(file), read.st)) return 'it changed since it was read';
+  if (!untouched(lstat(file), read.st)) return 'it changed since it was read';
+  fs.mkdirSync(path.dirname(aside), { recursive: true, mode: 0o700 });
   // Another file may take its name right now: what was moved away is looked at again, and only that goes.
   fs.renameSync(file, aside);
-  if (!sameFile(lstat(aside), read.st)) return `it changed since it was read${putBack(file) ? '' : `; the version in between is ${aside}`}`;
-  fs.rmSync(aside);
+  if (!sameFile(lstat(aside), read.st)) return `it changed since it was read${putBack(hubRoot, f, file) ? '' : `; the version in between is ${aside}`}`;
+  dropAside(hubRoot, f);
   return undefined;
 }
 
@@ -512,6 +580,7 @@ function refuseBeside(hubRoot: string, cellRoot: string) {
   if (dropsWaiting(cellData)) throw new Error(UNDOING);
   if (dropsWaiting(hubData)) throw new Error('the main portal has yet to drop attachments an earlier run listed: is it running? Run this again in a few minutes');
   if (!keepsFiles(cellRoot)) throw new Error("Final Factory's portal deletes files for their age (hostGuard.cleanup.mediaDays must be 0 and attachments.retentionDays 3650, as copy-files sets them): its copy would be the only one");
+  if (guardDeletes(cellRoot)) throw new Error("Final Factory's data guard may delete old chats, and their pictures with them: set dataGuard.deleteChats to false in its settings first, and leave it so, for its copy would be the only one");
 }
 
 /** Deletes the next batches of a plan. It never deletes a file the plan does not list. */
@@ -538,41 +607,51 @@ export async function freeOriginals(hubRoot: string, cellRoot: string, o: ApplyO
   const fileOf = (f: PlannedFile) => path.join(hub[f.kind], f.rel);
   const copyOf = (f: PlannedFile) => path.join(cell[f.kind], f.rel);
   const line = (f: PlannedFile) => ({ kind: f.kind, file: fileOf(f), copy: copyOf(f), bytes: f.bytes, sha256: f.sha256, ...(f.ids ? { ids: f.ids } : {}) });
-  const gone = (f: PlannedFile, hubs: Map<string, AttachmentRecord>) => (f.ids ? !f.ids.some((id) => hubs.has(id)) : !lstat(fileOf(f)) && !lstat(asideOf(fileOf(f))));
+  const gone = (f: PlannedFile, hubs: Map<string, AttachmentRecord>) => (f.ids ? !f.ids.some((id) => hubs.has(id)) : !lstat(fileOf(f)));
   const recordsNow = () => new Map(records(hubData, 'the main portal').map((r) => [r.id, r]));
   const removed = (f: PlannedFile) => {
     add(out.removed[f.kind], f.bytes);
     out.bytes += f.bytes;
   };
 
+  /** Under both locks, with nothing under way beside it. */
+  const locked = () => {
+    const release = lockMedia([[hubData, asOwner], [cellData, asCell]], 'free-originals');
+    try {
+      refuseBeside(hubRoot, cellRoot);
+      asOwner(() => putAllBack(hubRoot, hub));
+      return release;
+    } catch (e) {
+      release();
+      throw e;
+    }
+  };
+
   let todo: PlannedFile[];
+  locked()();
   {
     const hubs = recordsNow();
     todo = plan.files.filter((f) => !gone(f, hubs));
     out.alreadyGone = plan.files.length - todo.length;
   }
-  const names = readNames(hubRoot, cellRoot, todo, o);
-  let cellNamed: CellNames | undefined;
-  /** Leaves out what the main portal's data names by now. */
+  const cellNamed = await references(cellData, new Date(), { review: true });
+  const names = readNames(hubRoot, cellRoot, todo, o, owners(hubData, cellData, cellNamed, o));
+  /** Leaves out what the main portal's data names by now. All of the plan that is left, for the pages among it. */
   const unnamed = async (files: PlannedFile[]) => {
     await names.refresh();
     if (names.unreadable.length) throw new Error(`${names.unreadable.length} histories of the main portal do not unpack: what they name is unknown, so nothing more was deleted`);
     const namedBy = namer(names);
-    const free = files.filter((f) => !namedBy(f));
+    const nameless = files.filter((f) => !namedBy(f));
+    const pageStays = pagesStay(hub.review, nameless);
+    const free = nameless.filter((f) => !pageStays(f));
     out.namedSince += files.length - free.length;
     return free;
   };
 
   const wanted = o.batches ?? 1;
   while (todo.length && out.batches < wanted && !out.stopped) {
-    const release = lockMedia([[hubData, asOwner], [cellData, asCell]], 'free-originals');
+    const release = locked();
     try {
-      refuseBeside(hubRoot, cellRoot);
-      asOwner(() => {
-        for (const f of todo) if (!f.ids && lstat(asideOf(fileOf(f))) && !putBack(fileOf(f))) throw new Error(`an earlier run left ${asideOf(fileOf(f))}, and another file took its place: look at both`);
-      });
-      todo = await unnamed(todo);
-      cellNamed ??= await references(cellData, new Date(), { review: true });
       const ownerWhy = owners(hubData, cellData, cellNamed, o);
       const owned = todo.filter((f) => {
         const why = ownerWhy(f);
@@ -580,7 +659,7 @@ export async function freeOriginals(hubRoot: string, cellRoot: string, o: ApplyO
         return !why || why === 'notInCell';
       });
       out.ownerSince += todo.length - owned.length;
-      todo = owned;
+      todo = await unnamed(owned);
 
       const batch: PlannedFile[] = [];
       for (let bytes = 0; batch.length < todo.length && batch.length < size.files; ) {
@@ -591,7 +670,6 @@ export async function freeOriginals(hubRoot: string, cellRoot: string, o: ApplyO
       }
       if (!batch.length) break;
       out.batches++;
-      const rest = todo.slice(batch.length);
       const hubs = recordsNow();
       const cells = new Map(records(cellData, 'the cell').map((r) => [r.id, r]));
       const users = groupBy([...hubs.values()], (r) => r.sha256);
@@ -613,14 +691,16 @@ export async function freeOriginals(hubRoot: string, cellRoot: string, o: ApplyO
       // Nothing of a batch goes before all of it was read.
       if (out.stopped) break;
       // Reading took a while: what was written meanwhile may name one of them.
-      const go = await unnamed([...read.keys()]);
+      todo = await unnamed(todo);
+      const free = new Set(todo);
+      const go = [...read.keys()].filter((f) => free.has(f));
       const files = go.filter((f) => !f.ids);
       if (files.length) note('removing', files.map(line));
       const done: PlannedFile[] = [];
       try {
         for (const f of files) {
           const pair = read.get(f)!;
-          const why = sameFile(lstat(copyOf(f)), pair.copy.st) ? asOwner(() => removeRead(fileOf(f), pair.original)) : "Final Factory's copy changed since it was read";
+          const why = untouched(lstat(copyOf(f)), pair.copy.st) ? asOwner(() => removeRead(hubRoot, f, fileOf(f), pair.original)) : "Final Factory's copy changed since it was read";
           if (why) {
             stop(f, why);
             break;
@@ -635,7 +715,7 @@ export async function freeOriginals(hubRoot: string, cellRoot: string, o: ApplyO
       }
       const listed = go.filter((f) => f.ids);
       if (listed.length && !out.stopped) {
-        const changed = listed.find((f) => !sameFile(lstat(copyOf(f)), read.get(f)!.copy.st));
+        const changed = listed.find((f) => !untouched(lstat(copyOf(f)), read.get(f)!.copy.st));
         if (changed) {
           stop(changed, "Final Factory's copy changed since it was read");
           break;
@@ -651,7 +731,10 @@ export async function freeOriginals(hubRoot: string, cellRoot: string, o: ApplyO
         note('dropped', listed.map((f) => ({ kind: f.kind, sha256: f.sha256, ids: f.ids })));
         listed.forEach(removed);
       }
-      if (!out.stopped) todo = rest;
+      if (!out.stopped) {
+        const did = new Set(batch);
+        todo = todo.filter((f) => !did.has(f));
+      }
     } finally {
       release();
     }

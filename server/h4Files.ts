@@ -676,7 +676,7 @@ function undo(hubRoot: string, cellRoot: string, o: UndoOptions): Undone {
   const now = (o.now ?? new Date()).toISOString();
   const n = { pictures: 0, attachments: 0, changedSince: 0, onlyCopy: 0 };
   const sources = [path.join(hubRoot, 'data'), path.join(hubRoot, 'data', RECOVERED_DIR)];
-  if (entries(path.join(sources[0], 'attachments', IMPORT_DIR), 'dirs').some((d) => d.endsWith(FREED_SUFFIX))) throw new Error('the main portal is just dropping its originals: run this again in a few minutes');
+  if (entries(path.join(sources[0], 'attachments', IMPORT_DIR), 'dirs').some((d) => !d.startsWith('.') && d.endsWith(FREED_SUFFIX))) throw new Error('the main portal is just dropping its originals: run this again in a few minutes');
   const originals = new Set(sources.flatMap((d) => records(d, 'the main portal').filter((r) => plainSize(blobOf(d, r.sha256)) === r.size).map((r) => r.id)));
   return asOwner(() => {
     const runs = readRuns(cellData);

@@ -67,13 +67,15 @@
 #       chat or a picture that is there. It refuses while the cell's config.json does not turn its guard's deleting off
 #       (dataGuard.deleteChats false), when the archive is not the one the split made (SHA-256), and when the disk is short.
 #       undo-restore-chats takes back the ones that say what they said then (the cell's data/h4-chats-restored.json).
-#   fff-migrate-h4 rollback [--restore-backup DIR] [--by LOGIN] [--no-wait]
+#   fff-migrate-h4 rollback [--restore-backup DIR [--without-freed-files]] [--by LOGIN] [--no-wait]
 #       --no-wait: writes data/migrate-h4.request (action=rollback, using --join) and starts fff-migrate-h4.service, which
 #       runs the same join on copies first and stops nothing when that refuses.
 #       Without --no-wait: requires both fff-portal.service and fff-cell@final-factory.service stopped. Archives
 #       final-factory cell, runs h4FinalFactoryCell.ts --join, restores fff:fff ownership, verifies hub vault. After a
 #       run that was cut off it first puts back the undo snapshot that run left.
 #       --restore-backup DIR puts back DIR instead: everything BOTH sides wrote since that backup is lost.
+#       After free-originals deleted files it refuses, for it does not bring those back: a plain rollback does.
+#       --without-freed-files restores all the same; they are then only in the archived cell's folder.
 #   fff-migrate-h4 after-stop
 #       fff-migrate-h4.service's ExecStopPost (w9971): when the service ended without success and its exit trap never
 #       recorded the failure (a SIGKILL), starts fff-portal.service (or keeps it held when data/migrate-h4.mutating
@@ -1135,10 +1137,11 @@ finish_old_undo() {
 }
 
 cmd_rollback() {
-  local backup_dir="" by="" no_wait=0
+  local backup_dir="" by="" no_wait=0 without_freed=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --restore-backup) backup_dir=${2:-}; shift ;;
+      --without-freed-files) without_freed=1 ;;
       --by) by=${2:-}; shift ;;
       --no-wait) no_wait=1 ;;
       *) die "unknown option $1" ;;
@@ -1155,6 +1158,9 @@ cmd_rollback() {
     return 0
   fi
 
+  if [ -n "$backup_dir" ] && [ "$without_freed" = 0 ] && [ -s "$DATA/h4-duplicates/removed.jsonl" ]; then
+    die "free-originals deleted files here that only $FF_CELL_ROOT still has (data/h4-duplicates/removed.jsonl names them), and --restore-backup does not bring them back: use a plain rollback, or add --without-freed-files and keep $FF_CELL_ROOT"
+  fi
   ! sc is-active --quiet fff-portal.service || die "stop fff-portal.service before rollback"
   ! sc is-active --quiet "fff-cell@$FF_CELL_ID.service" || die "stop fff-cell@$FF_CELL_ID.service before rollback"
   rm -f "$DATA/alive.json" "$FF_CELL_ROOT/data/alive.json" # both services are stopped (checked above)
@@ -1172,7 +1178,6 @@ cmd_rollback() {
   fi
   if [ -n "$backup_dir" ]; then
     [ -d "$backup_dir/data" ] || die "backup directory $backup_dir/data not found"
-    [ ! -s "$DATA/h4-duplicates/removed.jsonl" ] || warn "free-originals deleted files here that only $FF_CELL_ROOT still has (data/h4-duplicates/removed.jsonl names them): --restore-backup does not bring them back, a plain rollback does. Keep $FF_CELL_ROOT."
     cp -a "$backup_dir/data/." "$FFF_ROOT/data/"
     [ ! -f "$backup_dir/config/config.json" ] || cp -a "$backup_dir/config/config.json" "$FFF_ROOT/config/config.json"
     rm -f "$FFF_ROOT/data/h4-final-factory-cell.md"

@@ -2,7 +2,9 @@
 // takes this lock of that portal's data folder first and deletes nothing when another holds it: the hourly media clean-up
 // (mediaRetention.ts), the attachments' retention (attachments.ts), and `fffctl migrate-h4 free-originals`
 // (h4FreeOriginals.ts), a process of its own, which takes both portals' so that neither side of a pair goes meanwhile, as do
-// `undo-copy-files` (h4Files.ts) and a rollback's join (h4Join.ts).
+// `undo-copy-files` (h4Files.ts) and a rollback's join (h4Join.ts). The portal's own passes, the data guard's too
+// (dataGuard.ts: a chat's pictures go with it), take it on a thread (whileCleaning.ts).
+// sync-ok-file: runs in helper processes and on the start-check thread, never on the daemon's loop
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -111,6 +113,29 @@ export function takeMediaLock(dataDir: string, who: string, now = Date.now()): (
     fs.rmSync(turn, { force: true });
   }
   return create(file, mine) ? release : undefined;
+}
+
+/** What a clean-up of the portal got: the lock's text to give back (none on a full disk), or who holds it. */
+export type CleanTurn = { lock: string } | { held: string };
+
+/**
+ * The lock for a clean-up of the running portal. A full disk has no room for a lock and needs the clean-up most: it goes on
+ * without one while nobody holds it. The deletion of originals writes to the same disk, so it cannot begin there.
+ */
+export function takeToClean(dataDir: string, who: string): CleanTurn {
+  const file = path.join(dataDir, MEDIA_LOCK);
+  try {
+    const lock = takeMediaLock(dataDir, who) ? readText(file) : undefined;
+    return lock ? { lock } : { held: mediaLockHolder(dataDir) };
+  } catch (e) {
+    if (!['ENOSPC', 'EDQUOT'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+    return readText(file) === undefined ? { lock: '' } : { held: mediaLockHolder(dataDir) };
+  }
+}
+
+export function giveBack(dataDir: string, lock: string): void {
+  const file = path.join(dataDir, MEDIA_LOCK);
+  if (lock && readText(file) === lock) fs.rmSync(file, { force: true });
 }
 
 /** Takes the locks of several data folders, each as the account that owns it, or throws and takes none. */

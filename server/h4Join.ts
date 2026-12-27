@@ -332,8 +332,6 @@ export function joinH4Cell(hubRoot: string, ffCellRoot: string, opts: H4JoinOpti
     throw new H4JoinRefusal((e as Error).message);
   }
   try {
-    const { need, free } = mediaToCopy(hubRoot, ffCellRoot);
-    if (free < need + SPARE_BYTES) throw new H4JoinRefusal(`the chat pictures, attachments and report media only the cell has take ${need} bytes and the disk has ${free} free: make room first`);
     return join(hubRoot, ffCellRoot, opts);
   } finally {
     release();
@@ -360,7 +358,11 @@ function join(hubRoot: string, ffCellRoot: string, opts: H4JoinOptions): H4JoinR
   if (fs.existsSync(imports) && fs.readdirSync(imports).some((d) => !d.startsWith('.') && d.endsWith(FREED_SUFFIX))) {
     throw new H4JoinRefusal('the hub has not yet dropped the attachments free-originals listed: let its portal run a minute, then try again');
   }
-  clearCutOff(hubRoot);
+  clearCutOff(hubRoot); // First: what a dead join had staged is room.
+  if (!opts.onCopy) {
+    const { need, free } = mediaToCopy(hubRoot, ffCellRoot);
+    if (need && free < need + SPARE_BYTES) throw new H4JoinRefusal(`the chat pictures, attachments and report media only the cell has take ${need} bytes and the disk has ${free} free: make room first`);
+  }
   const base = readMarker(hubRoot);
   const at = opts.now ?? new Date();
   const stamp = at.toISOString().replace(/[-:.]/g, '');

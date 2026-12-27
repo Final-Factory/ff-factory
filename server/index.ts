@@ -150,7 +150,7 @@ import { collectNetwork, loadOutsideWatchState, outsideWatchConfig, saveOutsideW
 import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
-import { mediaLockHolder, takeMediaLock } from './mediaLock.ts';
+import { whileCleaning } from './whileCleaning.ts';
 import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
 import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { fileWrites } from './writeLane.ts';
@@ -623,15 +623,13 @@ const attachments = new AttachmentStore(cfg.dataDir, () => cfg.attachments);
 machines.attachments = attachments;
 const pruneAttachments = async () => {
   // w11651: never beside another that deletes these files; the next hour's pass does it.
-  const release = takeMediaLock(cfg.dataDir, "attachments' retention");
-  if (!release) return console.log(`attachments: retention skipped, ${mediaLockHolder(cfg.dataDir)} is deleting files`);
   try {
-    const r = await attachments.pruneSoon();
+    const turn = await whileCleaning(cfg.dataDir, "attachments' retention", () => attachments.pruneSoon());
+    if ('held' in turn) return console.log(`attachments: retention skipped, ${turn.held} is deleting files`);
+    const r = turn.done;
     if (r.records || r.blobs || r.partials) console.log(`attachments: retention removed ${r.records} record(s), ${r.blobs} stored file(s), ${r.partials} unfinished upload(s)`);
   } catch (e) {
     console.warn(`attachments: retention failed: ${(e as Error).message}`);
-  } finally {
-    release();
   }
 };
 setTimeout(pruneAttachments, 60_000).unref();
