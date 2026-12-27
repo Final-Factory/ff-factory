@@ -54,7 +54,8 @@ test("w11643: a direct reply to the portal's own card leaves the All projects nu
     ],
     after: 'The portal restarts and runs the fixes.',
   });
-  const card = page.getByTestId('waiting-panel').locator('.qc').filter({ hasText: question });
+  // Open or folded: the panel opens one card at a time, and another test's card on this login may be the open one.
+  const card = page.getByTestId('waiting-panel').locator('.wp-open, .wp-row').filter({ hasText: question });
   await expect(card).toHaveCount(1);
   // Other tests ask this login too, so the two numbers are compared with each other, never with a fixed one.
   const agree = async () => (await portalPart(page)) - Number((await page.getByTestId('waiting-panel-count').textContent()) || 0);
