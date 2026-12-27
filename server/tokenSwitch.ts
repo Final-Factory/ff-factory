@@ -179,12 +179,14 @@ export function orchestratorOut(pools: Iterable<readonly [string, readonly PoolT
 /**
  * What the dispatcher's config names for its Claude account (w5891, w5921): a pinned vault token (`pinned`: its name, its
  * key once the vault has it, and `by`, what pins it), else one pool (`pool`: "pool:<login>" when `named`, else the system payer's by their pool
- * setting).
+ * setting). A `by` pin with no `key` is no Claude token the payer may use (a Google account, or one no longer shared). `shared`:
+ * the payer owns no Claude token, so their portal pool is what others share with or lend to them.
  */
 export interface DispatcherAccount {
   pinned?: { name: string; key?: string; label?: string; by?: string };
   pool: string;
   named: boolean;
+  shared?: boolean;
 }
 
 /**
@@ -196,13 +198,14 @@ export interface DispatcherAccount {
  * it may move to (`room`, the caller's one rule, shared with the stop line: review of #1312); it moves at its next message
  * or turn's end. A pin the vault lacks: it stays (its start would fail). Only that one pool is read.
  */
-export function dispatcherMove(c: DispatcherAccount, pools: Iterable<readonly [string, readonly PoolTokenView[]]>, account: string, on: { label?: string; owner?: string; room: boolean; atStop?: boolean }): { why: string; out: boolean } | undefined {
+export function dispatcherMove(c: DispatcherAccount, pools: Iterable<readonly [string, readonly PoolTokenView[]]>, account: string, on: { label?: string; owner?: string; serves?: boolean; room: boolean; atStop?: boolean }): { why: string; out: boolean } | undefined {
   const label = on.label ?? 'a token no longer in the vault';
   if (c.pinned) {
+    if (!c.pinned.key && c.pinned.by) return { why: `its process runs on vault token ${label} and ${c.pinned.by} pins ${c.pinned.name}, which is no Claude token it may use, so it stops there (w11700)`, out: false };
     if (!c.pinned.key || c.pinned.key === account) return undefined;
     return { why: `its process runs on vault token ${label} and ${c.pinned.by ?? 'claudeAccounts.dispatcher'} pins vault token ${c.pinned.label ?? c.pinned.name} now, so it restarts there (w5921)`, out: false };
   }
-  if (!on.owner || on.owner.trim().toLowerCase() !== c.pool.trim().toLowerCase()) {
+  if (c.shared ? !on.serves : !on.owner || on.owner.trim().toLowerCase() !== c.pool.trim().toLowerCase()) {
     return { why: `its process runs on vault token ${label}${on.owner ? ` (${on.owner}'s pool)` : ''} and ${c.named ? `claudeAccounts.dispatcher names ${c.pool}'s pool` : `it runs on the system payer's pool, ${c.pool}'s by their pool setting`} now, so it restarts on a token of that pool (w5921)`, out: false };
   }
   if (!on.room) return undefined;
@@ -222,6 +225,7 @@ export function dispatcherWait(c: DispatcherAccount, tokens: readonly { label: s
     return `${what} is out, so its next message runs on ${fallback.model} until Claude has room there (w11700)`;
   }
   const unused = fallback ? `; no fallback was used: ${fallback.why}` : '';
+  if (c.pinned?.by && !c.pinned.key) return `${c.pinned.by} pins ${c.pinned.name}, which is no Claude token it may use, so it waits for that account${unused}`;
   if (c.pinned) return `it is pinned to vault token ${c.pinned.label ?? c.pinned.name} (${c.pinned.by ?? 'claudeAccounts.dispatcher'}), so it waits for that token's reset; a pinned dispatcher never moves to another token ("pool:<login>" lets it use any token of that pool, w5891)${unused}`;
   let first: { at: number; label: string } | undefined;
   for (const t of tokens) if (t.until !== undefined && Number.isFinite(t.until) && t.until > now && (!first || t.until < first.at)) first = { at: t.until, label: t.label };

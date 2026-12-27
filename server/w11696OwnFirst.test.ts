@@ -53,6 +53,7 @@ function setup(t: { after: (fn: () => void) => void }, accounts: Acct[], pool: s
     secret.set(value, name);
     nameOf.set(e.fingerprint, name);
   }
+  const live = new Map<string, string[]>(); // the workers live on each account
   const pct = new Map<string, { session?: number; weekly?: number }>();
   const at = (name: string) => ({ session: name.startsWith('shared') ? 0 : 10, weekly: name.startsWith('shared') ? 0 : 10, ...pct.get(name) });
   const usage = (name: string): PlanUsage => ({
@@ -88,6 +89,7 @@ function setup(t: { after: (fn: () => void) => void }, accounts: Acct[], pool: s
     usageOf: (fp) => usage(nameOf.get(fp)!),
     agyPath: () => '/opt/agy',
     agyHeld: held,
+    liveOn: (fp, except) => (live.get(nameOf.get(fp)!) ?? []).filter((id) => id !== except).length,
   };
   setVaultContext(ctx);
   // Gemini scores far above Claude: whatever keeps work on an own Claude account below is the pool setting, not the ranking.
@@ -115,7 +117,7 @@ function setup(t: { after: (fn: () => void) => void }, accounts: Acct[], pool: s
     const [fp] = [...nameOf].find(([, n]) => n === name)!;
     return `${name.includes('google') ? 'agy' : 'token'}:${fp}`;
   };
-  return { agents, store, vault, pct, pick, fill, free, lists, keyOf };
+  return { agents, store, vault, live, pct, pick, fill, free, lists, keyOf };
 }
 
 const KINDS = ['chat', 'worker', 'small'] as const;
@@ -229,4 +231,26 @@ test('w11696: a worker on Gemini whose person pins a Claude account moves to it 
   assert.equal(env.vault.agyServes(i.account!, 'lothsahn', 'vault:own-claude-1'), false);
   assert.equal(env.vault.agyServes(i.account!, 'lothsahn', 'own-first'), true);
   assert.equal(env.vault.agyServes(i.account!, 'lothsahn', 'ben'), true);
+});
+
+test('w11696: a worker does not count itself in the one-at-a-time slot of its own account near the weekly line', (t) => {
+  const env = setup(t, [OWN_1, OWN_G, SHARED_C], 'own-first');
+  env.lists(['opus'], [NEON]);
+  env.pct.set('own-claude-1', { weekly: 96 });
+  const i = { id: 's1', kind: 'worker', machineId: 'pc', status: 'idle', model: 'opus', account: env.keyOf('own-claude-1'), requestedBy: LOTH, sdkSessionId: 'c1' } as SessionInfo;
+  const plan = () => (env.agents as unknown as { modelPlan(i: SessionInfo, h: WorkItem[]): { model: string } | undefined }).modelPlan(i, []);
+  env.live.set('own-claude-1', ['s1']);
+  assert.equal(plan(), undefined, 'the slot is its own');
+  env.live.set('own-claude-1', ['s2']);
+  assert.equal(plan()?.model, NEON, 'another worker has it');
+});
+
+test('w11696: an own Claude token for some computers or other roles is no room for a worker that may start anywhere', (t) => {
+  const env = setup(t, [OWN_1, OWN_G, SHARED_C], 'own-first');
+  env.lists(['opus'], [NEON]);
+  assert.equal(env.pick('worker'), 'opus on own-claude-1');
+  env.vault.update('own-claude-1', { machines: ['other'] });
+  assert.equal(env.pick('worker'), `${NEON} on own-google-1`);
+  env.vault.update('own-claude-1', { machines: ['*'], roles: ['standing'] });
+  assert.equal(env.pick('worker'), `${NEON} on own-google-1`);
 });

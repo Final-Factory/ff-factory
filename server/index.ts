@@ -6590,7 +6590,7 @@ function dispatcherToken(): { key: string; name: string; owner?: string } | unde
     const on = dispatcherAccount();
     const mine = poolTokensOf(pool).find((t) => `token:${t.entry.fingerprint}` === on);
     if (!on || !mine) return undefined;
-    return dispatcherRoomIn(pool, on) ? undefined : { key: on, name: `${mine.entry.name} …${mine.entry.last4}`, owner: pool };
+    return dispatcherRoomIn({ pool, named: true }, on) ? undefined : { key: on, name: `${mine.entry.name} …${mine.entry.last4}`, owner: pool };
   }
   const pinned = pinnedDispatcherEntry(cfg);
   const got = pinned !== undefined ? vault.claudeByName(pinned) : undefined;
@@ -6659,17 +6659,23 @@ agents.orchestratorTokenOut = (account, pool, person) => (person ? personTokenOu
  * out, and below the dispatcher's stop line. The one rule for a move off a token that is out and for the stop line (review of
  * #1312: a capped or held token counted as room there and moved nothing, so the stop never fired and nothing moved).
  */
-function dispatcherRoomIn(pool: string, except?: string) {
-  return poolTokensOf(pool).find((t) => {
+function dispatcherRoomIn(c: DispatcherAccount, except?: string, held = false) {
+  return dispatcherTokens(c).find((t) => {
     const k = `token:${t.entry.fingerprint}`;
+    // w11700 (`held`): off a used-up token, or for a start, a token held or at its weekly line is room, as the start takes it.
+    if (held) return k !== except && !usage.outOf(k) && t.view.state !== 'exhausted' && !t.view.capped;
     return k !== except && !usage.outOf(k) && !['exhausted', 'retired', 'held'].includes(t.view.state) && !t.view.capped && !stopMeters(usage.usageOf(k), poolLimits(cfg)).length;
   });
+}
+/** The tokens of the pool the dispatcher may use: that person's own, or what is shared with a payer who owns none (w11700). */
+function dispatcherTokens(c: DispatcherAccount) {
+  return c.shared ? personPool(c.pool) : poolTokensOf(c.pool);
 }
 /** w5921: whether the dispatcher would start on a token now, as its config names it (a pin that is not out, or room in its pool). */
 function dispatcherHasRoom(): boolean {
   const c = dispatcherAccountCfg();
   if (c.pinned) return !!c.pinned.key && !usage.outOf(c.pinned.key) && !agents.tokenUnusable?.(c.pinned.key);
-  return !!dispatcherRoomIn(c.pool);
+  return !!dispatcherRoomIn(c, undefined, true);
 }
 /** w11700: whether the dispatcher's next message starts it now: a token to move to, or a model of its list that can run (Gemini included). */
 const dispatcherCanStart = () => dispatcherHasRoom() || !agents.resolveModels('dispatcher', undefined, agents.orchestrators.dispatcherId).none || 'model' in agents.dispatcherFallback();
@@ -6677,8 +6683,10 @@ const dispatcherCanStart = () => dispatcherHasRoom() || !agents.resolveModels('d
 function dispatcherMoveWhy(on: string): { why: string; out: boolean } | undefined {
   const account = vault.currentKey(on);
   const c = dispatcherAccountCfg();
-  const room = !c.pinned && !!dispatcherRoomIn(c.pool, account);
-  return dispatcherMove(c, poolViews(), account, { label: tokenLabel(account), owner: agents.tokenOwner?.(account), room, atStop: room && stopMeters(usage.usageOf(account), poolLimits(cfg)).length > 0 });
+  const room = !c.pinned && !!dispatcherRoomIn(c, account);
+  const usedUp = !c.pinned && (!!usage.outOf(account) || dispatcherTokens(c).some((t) => `token:${t.entry.fingerprint}` === account && t.view.state === 'exhausted'));
+  const pools = c.shared ? [[c.pool, dispatcherTokens(c).map(tokenView)] as const] : poolViews();
+  return dispatcherMove(c, pools, account, { label: tokenLabel(account), owner: agents.tokenOwner?.(account), serves: c.shared && agents.tokenServes?.(account, c.pool), room: room || (usedUp && !!dispatcherRoomIn(c, account, true)), atStop: room && stopMeters(usage.usageOf(account), poolLimits(cfg)).length > 0 });
 }
 agents.dispatcherAccountMove = dispatcherMoveWhy;
 agents.tokenLabel = tokenLabel;
@@ -6691,7 +6699,7 @@ function dispatcherAccountCfg(): DispatcherAccount {
 /** w5921: why the dispatcher waits when no token it may run on has room, with the first reset. */
 function dispatcherWaitWhy(): string {
   const c = dispatcherAccountCfg();
-  const tokens = c.pinned ? [] : poolTokensOf(c.pool).map((t) => ({ label: `${t.entry.name} …${t.entry.last4}`, until: usage.outOf(`token:${t.entry.fingerprint}`)?.until ?? (t.view.until ? Date.parse(t.view.until) : undefined) }));
+  const tokens = c.pinned ? [] : dispatcherTokens(c).map((t) => ({ label: `${t.entry.name} …${t.entry.last4}`, until: usage.outOf(`token:${t.entry.fingerprint}`)?.until ?? (t.view.until ? Date.parse(t.view.until) : undefined) }));
   return dispatcherWait(c, tokens, Date.now(), agents.dispatcherFallback());
 }
 // w8703: the log of workers moved to their person's default model, kept like the token switches.

@@ -30,7 +30,7 @@ const NEON = 'gemini-4-neon';
 const claudeToken = (n: string) => `sk-ant-oat01-${n}-`.padEnd(70, 'x');
 const bundle = (n: string) => JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': Buffer.from(JSON.stringify({ n })).toString('base64') } });
 
-function legal(t: { after: (fn: () => void) => void }, o: { dispatcher?: string; benPool?: string; list?: { primary: string[]; fallback: string[] } | null } = {}) {
+function legal(t: { after: (fn: () => void) => void }, o: { dispatcher?: string; benPool?: string; list?: { primary: string[]; fallback: string[] } | null; own?: boolean; extra?: readonly (readonly ['vault-lothsahn-gemini-1', 'antigravity', 'lothsahn', 'anyone'])[] } = {}) {
   const dir = tmpDir('ffsb-w11700-');
   const keyFile = path.join(dir, 'vault.key');
   fs.writeFileSync(keyFile, newKeyText(), { mode: 0o600 });
@@ -38,8 +38,8 @@ function legal(t: { after: (fn: () => void) => void }, o: { dispatcher?: string;
   const secret = new Map<string, string>();
   const nameOf = new Map<string, string>();
   for (const [name, kind, owner, share] of [
-    ['vault-ben-1', 'claude', 'ben', 'anyone'],
-    ['vault-ben-2', 'claude', 'ben', 'anyone'],
+    ...(o.own === false ? [] : ([['vault-ben-1', 'claude', 'ben', 'anyone'], ['vault-ben-2', 'claude', 'ben', 'anyone']] as const)),
+    ...(o.extra ?? []),
     ['vault-lothsahn-1', 'claude', 'lothsahn', 'anyone'],
     ['vault-ben-gemini-1', 'antigravity', 'ben', 'anyone'],
   ] as const) {
@@ -87,9 +87,11 @@ function legal(t: { after: (fn: () => void) => void }, o: { dispatcher?: string;
   // as index.ts dispatcherMoveWhy: the move check reads the same account rule
   const move = (name: string) => {
     const account = keyOf(name);
-    return dispatcherMove(agents.dispatcherAccount(), [], account, { label: name, owner: vault.accountEntry(account)?.owner, room: false });
+    const c = agents.dispatcherAccount();
+    return dispatcherMove(c, [], account, { serves: agents.tokenServes?.(account, c.pool), label: name, owner: vault.accountEntry(account)?.owner, room: false });
   };
   const keyOf = (name: string) => `${name.includes('gemini') ? 'agy' : 'token'}:${[...nameOf].find(([, n]) => n === name)![0]}`;
+  agents.tokenUnusable = (a) => (refused.has(nameOf.get(a.split(':')[1])!) ? 'refused' : undefined);
   agents.dispatcherAccountMove = (a) => move(nameOf.get(a.split(':')[1])!);
   let stops = 0;
   const live = (name: string) => {
@@ -118,7 +120,7 @@ function legal(t: { after: (fn: () => void) => void }, o: { dispatcher?: string;
     }
   };
   const nextMessage = (h: SessionHandle) => (agents as unknown as { orchestratorPoolMove(s: SessionHandle): string | undefined }).orchestratorPoolMove(h);
-  return { agents, refused, start, move, live, nextMessage, stops: () => stops, googleOut: (why?: string) => (googleOut = why) };
+  return { agents, store, vault, refused, start, move, live, nextMessage, stops: () => stops, googleOut: (why?: string) => (googleOut = why) };
 }
 
 test('w11700: the Legal set-up: ben\'s Claude tokens are refused and a lent one has room: the dispatcher starts on Gemini, and returns to Claude', (t) => {
@@ -215,4 +217,50 @@ test('w11700: a person\'s own orchestrator: its list, its start and its move che
   w.refused.add('vault-lothsahn-1');
   assert.match(w.nextMessage(h) ?? '', /its model list picks gemini-4-neon now/);
   assert.equal(w.agents.orchestratorEnv({ userId: 'ben', displayName: 'Ben' }, 'ben-chat').FF_AGY_BUNDLE, bundle('vault-ben-gemini-1'));
+});
+
+test('w11700: a list with no Gemini model: it stays on Gemini while Claude is out, and one on the refused token goes there at its next message', (t) => {
+  const w = legal(t, { list: { primary: ['opus'], fallback: [] } });
+  const g = w.live('vault-ben-gemini-1');
+  assert.deepEqual(w.agents.applyAccountConfig('test'), [], 'no stop between every two turns');
+  assert.equal(w.nextMessage(g), undefined);
+  assert.match(w.nextMessage(w.live('vault-ben-1')) ?? '', /picks gemini-4-neon now/);
+  w.live('vault-ben-gemini-1');
+  w.refused.delete('vault-ben-1');
+  assert.deepEqual(w.agents.applyAccountConfig('test'), ['disp'], 'Claude has room again');
+});
+
+test('w11700: the payer pins a Google account, or one no longer shared with them: a dispatcher on an excluded Claude token stops', (t) => {
+  const g = legal(t, { benPool: 'vault:vault-ben-gemini-1' });
+  g.refused.clear();
+  assert.equal(g.start(), `${NEON} on vault-ben-gemini-1`);
+  g.googleOut('weekly 100%');
+  assert.match(g.start(), /^waits: /);
+  assert.match(g.move('vault-ben-2')?.why ?? '', /ben's pool setting pins vault-ben-gemini-1, which is no Claude token it may use/);
+  g.live('vault-ben-2');
+  assert.deepEqual(g.agents.applyAccountConfig('test'), ['disp']);
+  const u = legal(t, { benPool: 'vault:vault-lothsahn-1' });
+  assert.equal(u.move('vault-lothsahn-1'), undefined);
+  u.vault.update('vault-lothsahn-1', { share: 'owner' });
+  assert.match(u.start(), /^waits: /);
+  assert.ok(u.move('vault-lothsahn-1'), 'withdrawn: it is not left running there');
+});
+
+test("w11700: a dispatcher on a Google account follows the payer's pool setting", (t) => {
+  const w = legal(t, { extra: [['vault-lothsahn-gemini-1', 'antigravity', 'lothsahn', 'anyone']] });
+  w.refused.add('vault-lothsahn-1');
+  const g = w.live('vault-ben-gemini-1');
+  assert.equal(w.nextMessage(g), undefined);
+  w.store.putSettings({ pool: { ben: 'lothsahn' } });
+  assert.match(w.nextMessage(g) ?? '', /may not use any more/);
+  assert.equal(w.start(), `${NEON} on vault-lothsahn-gemini-1`);
+  assert.equal(w.nextMessage(w.live('vault-lothsahn-gemini-1')), undefined, 'and stays where it started');
+});
+
+test('w11700: a payer who owns no Claude token (a portal on lent ones): the dispatcher runs on what is shared with them, and is not restarted for it', (t) => {
+  const w = legal(t, { own: false });
+  assert.equal(w.start(), 'opus on vault-lothsahn-1');
+  assert.equal(w.move('vault-lothsahn-1'), undefined);
+  w.refused.add('vault-lothsahn-1');
+  assert.equal(w.start(), `${NEON} on vault-ben-gemini-1`);
 });

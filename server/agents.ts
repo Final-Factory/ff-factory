@@ -5017,7 +5017,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // w11696: own-first, and the worker runs on one of the person's own accounts: with every own account of this provider
       // out, their list's pick on another provider's own account comes before a shared account of this one. A worker already
       // on a shared account stays, as after any fallback (no context-losing bounce).
-      out = fromProvider.workerOut(person, { live: opts?.live, ownPool: true });
+      out = fromProvider.workerOut(person, { live: opts?.live, ownPool: true, except: i.id }); // it holds its own one-at-a-time slot
       if (!out) return undefined;
       const r = this.resolveModels(i.modelList === 'small' ? 'small' : 'worker', person);
       const ownRoom = !r.none && r.engine !== fromEngine && !this.providerOf(r.engine)?.workerOut(person, { ownPool: true });
@@ -5311,9 +5311,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /** w11675: a Google sign-in still in the vault that `person` may not use any more: its owner stopped sharing it, or their pool setting left it (what w1717 is for a Claude token). */
-  private googleWithdrawn(account: string, person: string | undefined): string | undefined {
+  private googleWithdrawn(account: string, person: string | undefined, pool?: string): string | undefined {
     const vault = onGoogle(account) && person ? vaultContext()?.vault : undefined;
-    if (!vault || vault.agyServes?.(account, person!, this.poolOf(person!)) !== false) return undefined;
+    if (!vault || vault.agyServes?.(account, person!, pool ?? this.poolOf(person!)) !== false) return undefined;
     return `its process runs on Google sign-in ${vault.accountEntry(account)?.name}, which ${person} may not use any more (no longer shared with them, or not in the pool their setting names)`;
   }
 
@@ -5346,7 +5346,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // called its account "no longer in the vault" and restarted it before every message.
     if (!owner && i.orchestratorRole === 'dispatcher' && onGoogle(i.account)) {
       if (this.tokenGone?.(i.account)) return `its process runs on ${goneAccount(i.account)}, so it restarts on one it may use before this message (w10805)`;
-      const held = this.cfg.orchestrator.agySignIn ? undefined : this.googleHeld(i.account, this.identity.systemPayer().userId);
+      const payer = this.identity.systemPayer().userId;
+      const withdrawn = this.cfg.orchestrator.agySignIn ? undefined : this.googleWithdrawn(i.account, payer, this.dispatcherGooglePool());
+      if (withdrawn) return `${withdrawn}, so it restarts on one it may use before this message (w11700)`;
+      const held = this.cfg.orchestrator.agySignIn ? undefined : this.googleHeld(i.account, payer);
       return held ? `${held} before this message (w10804)` : this.replacedMove(i);
     }
     // w5921: the dispatcher follows its own config (a pinned token, one person's pool, or the payer's), and moves within its
@@ -5403,7 +5406,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const onAgy = i.account.startsWith('agy:');
       // w9100: its Chat list (the dispatcher's list for the dispatcher) moves it too, the same way.
       const gemini = this.coordinatorGemini(i.id);
-      if (onAgy !== !!gemini && (onAgy || (this.agyReady?.() ?? true))) {
+      // w11700: one that answers on Gemini because its Claude-only list can run nothing stays there until Claude has room.
+      if (onAgy !== !!gemini && (onAgy ? !this.unlistedGemini(i) : (this.agyReady?.() ?? true))) {
         const r = this.coordinatorModels(i);
         const runtimeWhy = onAgy ? `its model list picks ${r?.model ?? 'Claude'} now${r?.skipped.length ? ` (${r.skipped.map((x) => `${x.model}: ${x.why}`).join('; ')})` : ''}, so it runs on Claude` : `its model list picks ${gemini} (the Antigravity CLI) now`;
         console.log(`runtime move (w8996): ${i.id} restarts between turns: ${runtimeWhy} (${cause})`);
@@ -5578,13 +5582,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * used up/refused/capped, or for a worker (`opts.worker`) every one held/retired/reserved/slot-taken so `machineRunEnv`
    * would throw PoolHeldError), else the winning token from `vault.pools` with its `score`, `resetsAt`, and `hasSessionLimit`.
    */
-  claudePool(person: string | undefined, ownPool = false, opts: { worker?: boolean } = {}): ModelState {
+  claudePool(person: string | undefined, ownPool = false, opts: { worker?: boolean; except?: string } = {}): ModelState {
     const ctx = vaultContext();
     if (!ctx || typeof ctx.vault.pools !== 'function') return {}; // no vault (tests, a dry run): nothing to judge, so Claude is not skipped
     if (!person) return { out: 'no pool' };
     const poolPref = ownPool ? person : (ctx.poolOf?.(person) ?? person);
-    const poolKey = `${person.toLowerCase()}|${poolPref.toLowerCase()}|${ownPool ? '1' : '0'}`;
-    let list: { entry: { name: string }; view: import('./tokenPool.ts').PoolView }[];
+    const poolKey = `${person.toLowerCase()}|${poolPref.toLowerCase()}|${ownPool ? '1' : '0'}|${opts.except ?? ''}`;
+    const live = ctx.liveOnNow?.() ?? ctx.liveOn;
+    const liveOn = live && opts.except ? (fp: string, except?: string) => live(fp, except ?? opts.except) : live;
+    let list: { entry: { name: string; roles?: readonly string[]; machines?: readonly string[] }; view: import('./tokenPool.ts').PoolView }[];
     if (typeof ctx.vault.claudePoolFor === 'function') {
       const cached = this.claudePoolForPassMemo?.get(poolKey);
       if (cached) {
@@ -5594,7 +5600,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
           poolPref,
           ownPoolOnly: ownPool,
           usageOf: ctx.usageOf,
-          liveOn: ctx.liveOnNow?.() ?? ctx.liveOn,
+          liveOn,
           limits: ctx.limits,
           now: ctx.now,
           reservedFor: ctx.reservedFor,
@@ -5607,6 +5613,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       list = pools.get(poolPref.toLowerCase()) ?? [];
     }
     const poolLabel = poolValue(poolPref, person) === poolPref ? poolWords(poolPref, person) : `${poolPref.toLowerCase()}'s Claude pool`;
+    // w11696: an own token granted to other roles or only to some computers proves no room for a worker that may start anywhere.
+    if (ownPool && opts.worker) list = list.filter((t) => (t.entry.roles?.includes('workers') ?? true) && (t.entry.machines?.includes('*') ?? true));
     if (!list.length) return { out: `${poolLabel}: no Claude token` };
     const avail = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
     if (!avail.length) {
@@ -5631,11 +5639,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /** w9590: availability of a pinned dispatcher Claude token (`claudeAccounts.dispatcher: "vault:<name>"`). */
-  private pinnedDispatcherClaudeState(name: string): ModelState {
+  private pinnedDispatcherClaudeState({ name, key, by }: NonNullable<DispatcherAccount['pinned']>): ModelState {
     const ctx = vaultContext();
     if (!ctx || typeof ctx.vault.pools !== 'function') return {};
     const got = ctx.vault.claudeByName?.(name);
-    if (!got) return { out: `pinned dispatcher token ${name} is not usable in the vault` };
+    if (!got || (by && !key)) return { out: `pinned dispatcher token ${name} is not usable in the vault` };
     const all = [...ctx.vault.pools({ usageOf: ctx.usageOf, limits: ctx.limits, now: ctx.now }).values()].flat();
     const entry = all.find((t) => t.entry.name.toLowerCase() === name.toLowerCase());
     if (entry && (entry.view.state === 'exhausted' || entry.view.capped)) {
@@ -5652,7 +5660,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private providerOf(engine: ModelEngine): {
     engine: ModelEngine;
     label: string;
-    workerOut: (person: string | undefined, opts: { live?: boolean; ownPool?: boolean; info?: SessionInfo }) => { why: string; cap?: boolean } | undefined;
+    workerOut: (person: string | undefined, opts: { live?: boolean; ownPool?: boolean; except?: string; info?: SessionInfo }) => { why: string; cap?: boolean } | undefined;
     defaultModel: (person: string | undefined, small: boolean) => string;
   } | undefined {
     switch (engine) {
@@ -5674,7 +5682,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
             if (!person) return undefined;
             // w10804: allow idle Claude workers on 5-hour holds (and retired/exhausted/refused pools) to shift to
             // Gemini when Gemini has headroom (pickFallbackModel only moves when another provider has room).
-            const st = this.claudePool(person, !!opts.ownPool, { worker: true });
+            const st = this.claudePool(person, !!opts.ownPool, { worker: true, except: opts.except });
             return st.out ? { why: st.out } : undefined;
           },
           defaultModel: (_person, small) => {
@@ -5904,7 +5912,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return resolveModelTiers(
       tiers,
       (_m, engine) =>
-        ask(() => (engine === 'agy' ? this.gemini({ person, dispatcher, coordinator: dispatcher || kind === 'chat', sessionId }) : mine?.pinned ? this.pinnedDispatcherClaudeState(mine.pinned.name) : this.claudePool(mine ? mine.pool : person, !!mine, { worker }))),
+        ask(() => (engine === 'agy' ? this.gemini({ person, dispatcher, coordinator: dispatcher || kind === 'chat', sessionId }) : mine?.pinned ? this.pinnedDispatcherClaudeState(mine.pinned) : this.claudePool(mine ? mine.pool : person, !!mine && !mine.shared, { worker }))),
       auto,
       now,
     );
@@ -5914,13 +5922,16 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * w11700: the Claude accounts the dispatcher may use: the one rule its model list (resolveModels), its start
    * (orchestratorEnv) and its move and wait (index.ts dispatcherMoveWhy, dispatcherWaitWhy) all read. Config
    * claudeAccounts.dispatcher's token or pool; else the system payer's pool setting: the account it pins, or the tokens owned
-   * by the person it names (themselves for the portal pool and own-first). Never a token another person shares or lends
+   * by the person it names (themselves for the portal pool and own-first). Never a token another person shares or lends,
+   * unless the payer owns no Claude token at all: then what is shared with them (`shared`)
    * (lothsahn, 2026-11-26: "The dispatcher should obey its pool config... It shouldn't use a different pool").
    */
   dispatcherAccount(): DispatcherAccount {
     const pin = (name: string, by?: string): DispatcherAccount => {
       const got = vaultContext()?.vault.claudeByName?.(name);
-      return { pinned: { name, ...(got ? { key: `token:${got.entry.fingerprint}`, label: `${got.entry.name} …${got.entry.last4}` } : {}), ...(by ? { by } : {}) }, pool: '', named: false };
+      // w11700: a pin by the payer's pool setting is theirs to use only while they own it or it is shared with them.
+      const may = got && (!by || servesPerson(got.entry, this.identity.systemPayer().userId));
+      return { pinned: { name, ...(may ? { key: `token:${got.entry.fingerprint}`, label: `${got.entry.name} …${got.entry.last4}` } : {}), ...(by ? { by } : {}) }, pool: '', named: false };
     };
     const pinned = pinnedDispatcherEntry(this.cfg);
     if (pinned !== undefined) return pin(pinned);
@@ -5929,7 +5940,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const payer = this.identity.systemPayer().userId;
     const pool = this.poolOf(payer);
     if (pool.toLowerCase().startsWith('vault:')) return pin(pool.slice(6).trim(), `${payer}'s pool setting`);
-    return { pool: isSpecialPool(pool) ? payer : pool, named: false };
+    if (!isSpecialPool(pool) && !isSamePerson(pool, payer)) return { pool, named: false };
+    // A payer who owns no Claude token (a cell on lent ones): the portal pool is what is shared with them, as their start took.
+    return { pool: payer, named: false, ...(vaultContext()?.vault.hasClaudeFor?.(payer) === false ? { shared: true } : {}) };
   }
 
   /** w11700: the Google pool of the dispatcher with no orchestrator.agySignIn: the system payer's, by their pool setting unless claudeAccounts.dispatcher overrides it. */
@@ -5951,11 +5964,21 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return g.out ? { why: `${model}: ${g.out}` } : { model };
   }
 
+  /** w9590, w11700: the Gemini model orchestratorEnv answers on for a coordinator whose list has no model that can run now, else undefined. */
+  private unlistedGemini(i: SessionInfo): string | undefined {
+    if ((this.cfg.orchestrator.gemini ?? '').trim() === 'off' || !this.coordinatorModels(i)?.none) return undefined;
+    const owner = this.orchestrators.ownerOf(i)?.userId;
+    const g = this.gemini({ person: owner, dispatcher: !owner, coordinator: true, sessionId: i.id });
+    return g.out ? undefined : (coordinatorGeminiModel(this.cfg.orchestrator.gemini) ?? 'gemini-4-neon');
+  }
+
   /** w11700: the Gemini model a coordinator on a Claude account goes on with, its list having no Claude model that can run, else undefined. */
   toGemini(i: SessionInfo): string | undefined {
     if (i.kind !== 'orchestrator' || !i.account || onGoogle(i.account) || !(this.agyReady?.() ?? true)) return undefined;
     const r = this.coordinatorModels(i);
-    return r && !r.none && r.engine === 'agy' ? r.model : undefined;
+    if (r && !r.none && r.engine === 'agy') return r.model;
+    // A capped token is not used up: the start may keep it, so only a dead one sends a Claude-only list to Gemini.
+    return this.tokenUnusable?.(i.account) ? this.unlistedGemini(i) : undefined;
   }
 
   /** w11696: whether `person`'s pool setting is "Use my own accounts first". */
@@ -14873,7 +14896,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       if (owner) return poolRunEnv({ role: 'orchestrator', personId: owner.userId, sessionId, claudeOnly }).env;
       // w5891, w11700: any token of the one pool it may use with room (dispatcherAccount), never another pool's.
       const mine = this.dispatcherAccount();
-      if (!mine.pinned) return poolRunEnv({ role: 'orchestrator', personId: mine.pool, sessionId, ownPool: true, dispatcher: !mine.named, claudeOnly }).env;
+      if (!mine.pinned) return poolRunEnv({ role: 'orchestrator', personId: mine.pool, sessionId, ...(mine.shared ? {} : { ownPool: true }), dispatcher: !mine.named, claudeOnly }).env;
       return (pinnedDispatcherEnv(this.cfg, undefined, claudeOnly) ?? poolRunEnv({ role: 'orchestrator', personId: this.identity.systemPayer().userId, sessionId, dispatcher: true, claudeOnly })).env;
     } catch (e) {
       // w9590: if Claude is exhausted/refused even on a Claude-only Chat/Dispatcher list, fall back to agy when it has room.
