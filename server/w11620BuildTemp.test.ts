@@ -95,9 +95,11 @@ test('w11620 other work beside a killed build is saved, without the setting', as
 
 test("w11645 a killed build whose pid another process got counts as gone, and its setting is put back", async (t) => {
   const s = sandbox(t);
+  const spawned = Date.now();
   const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120_000)'], { stdio: 'ignore' });
   t.after(() => other.kill());
-  s.build(other.pid!, Date.now() - 60_000); // the build declared itself a minute before this process started
+  // The build declared itself just before this process started: 1.3 s, as measured on Windows. ps gives whole seconds.
+  s.build(other.pid!, spawned - (process.platform === 'win32' ? 1_300 : 3_000));
   s.write('a.cs', 'edited\n');
   await s.save();
   assert.equal(other.exitCode, null, 'the pid still answers');
@@ -110,8 +112,9 @@ test('w11645 a pid that answers is the build only when its process started befor
   const b = { pid: 42, startedMs: 1_000_000, scopes: [], files: [] };
   const runs = (born: number | undefined, ...answers: boolean[]) => buildRuns(b, 1_010_000, async () => born, () => answers.shift()!);
   assert.equal(await runs(990_000, true), true);
-  assert.equal(await runs(1_000_900, true), true, 'whole seconds');
-  assert.equal(await runs(1_006_000, true), false, 'another process');
+  assert.equal(await runs(1_000_999, true, true), true, 'started is cut to the whole second');
+  assert.equal(await runs(1_001_001, true, true), false, 'another process, a second later');
+  assert.equal(await runs(1_001_307, true, true), false, 'the bash.exe of run 52058335573');
   assert.equal(await runs(undefined, true, true), true, 'unreadable: left alone');
   assert.equal(await runs(undefined, true, false), false, 'ended during the look');
   assert.equal(await runs(990_000, false), false);

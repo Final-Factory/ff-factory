@@ -51,8 +51,13 @@ export function parseBuildTemp(text: string): BuildTemp | undefined {
   return out.pid > 0 && out.startedMs > 0 ? out : undefined;
 }
 
-/** `started` and a process's start time are whole seconds in places, and a build declares itself after it starts. */
-const START_SLACK_MS = 5_000;
+/**
+ * The build's own shell writes `started` (`date +%s`, build_temp.sh), so its process is always the older of the two; but
+ * `started` is cut to the whole second, so that process can seem up to a second younger. Past that it is another one: on
+ * a GitHub runner a killed build's pid was a bash's 1.3 s after `started`. Within it the two cannot be told apart, and
+ * the files are left alone until the next save.
+ */
+const START_ROUNDING_MS = 1_000;
 
 function pidAnswers(pid: number): boolean {
   try {
@@ -79,7 +84,7 @@ async function startOf(pid: number): Promise<number | undefined> {
 export async function buildRuns(b: BuildTemp, now = Date.now(), startTime = startOf, answers = pidAnswers): Promise<boolean> {
   if (now - b.startedMs > BUILD_MAX_MS || !answers(b.pid)) return false;
   const born = await startTime(b.pid);
-  if (born !== undefined) return born <= b.startedMs + START_SLACK_MS;
+  if (born !== undefined) return born <= b.startedMs + START_ROUNDING_MS;
   return answers(b.pid);
 }
 
