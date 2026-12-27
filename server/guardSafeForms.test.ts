@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { checkShell, checkShellAsync, inNoRepository, refusalKind, rescueKept, sandboxGuard, type RescueProof, type ShellContext } from './guard.ts';
 import { OWNER_ONLY_REPOS } from './githubAuthority.ts';
 import { checkFfuSlotGitWrite, gitReadOnly, fullPath, isRescuePush, ownRescueBranch } from './ffuSlotGitGuard.ts';
@@ -303,12 +304,8 @@ test('w11653 items 5 and 6: a folder is written so that the guard and every shel
 });
 
 test('w11653 item 5: rescueKept proves containment from the remote as it stands', async (t) => {
-  // A git call that hits its time limit on a busy computer is no proof (the guard refuses then); here it is asked again.
-  const proof = async (...a: Parameters<typeof rescueKept>) => {
-    let r = await rescueKept(...a);
-    for (let i = 0; i < 3 && 'why' in r && r.why === 'the remote could not be read'; i++) r = await rescueKept(...a);
-    return r;
-  };
+  // The git on the PATH: a Windows worker's account may not start the shell of the installed one, which a remote in a folder needs.
+  const proof = (dir: string, url: string, branch: string) => rescueKept(dir, url, branch, undefined, 'git');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w11653-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const [remote, a, b] = ['r.git', 'a', 'b'].map((n) => path.join(root, n));
@@ -344,11 +341,14 @@ test('w11653 item 5: rescueKept proves containment from the remote as it stands'
   git(root, 'clone', '-q', '--bare', remote, fake);
   git(b, 'push', '-q', fake, `${later}:refs/heads/side2`, `${later}:refs/heads/rescue/new-40ffdeed`);
   git(b, 'update-ref', 'refs/remotes/origin/side2', later);
-  git(b, 'config', `remote.${remote}.url`, fake);
-  assert.match(git(b, 'ls-remote', remote), /side2/, 'the address alone reads the other repository');
-  assert.match(JSON.stringify(await proof(b, remote, 'rescue/new-40ffdeed')), /no other pushed branch/);
+  // As a file: address: git takes no remote name that starts with `/`, which a path does on macOS and Linux.
+  const address = pathToFileURL(remote).href;
+  git(b, 'remote', 'set-url', 'origin', address);
+  git(b, 'config', `remote.${address}.url`, fake);
+  assert.match(git(b, 'ls-remote', address), /side2/, 'the address alone reads the other repository');
+  assert.match(JSON.stringify(await proof(b, address, 'rescue/new-40ffdeed')), /no other pushed branch/);
   git(b, 'remote', 'set-url', 'origin', path.join(root, 'none.git'));
-  assert.match(JSON.stringify(await rescueKept(b, path.join(root, 'none.git'), OWN)), /could not be read/);
+  assert.match(JSON.stringify(await proof(b, path.join(root, 'none.git'), OWN)), /could not be read/);
 });
 
 test('w11653 item 6: format-patch reads only with --stdout; the rescue push has one form', () => {
