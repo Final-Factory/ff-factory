@@ -598,8 +598,9 @@ export class CiMetricsCollector {
     }
   }
 
-  /** The last count of a repository's open pull requests, whatever its age (w11690). */
-  openPrs(repo: string): OpenPrCount | undefined {
+  /** The last count of a repository's open pull requests, whatever its age (w11690); 'off' with test history off, when none is taken. */
+  openPrs(repo: string): OpenPrCount | 'off' | undefined {
+    if (!testHistorySettings(this.d.cfg).enabled) return 'off';
     try {
       const c = JSON.parse(this.d.history.meta(openPrMeta(repo)) ?? 'null') as OpenPrCount | null;
       return c && Number.isFinite(Date.parse(c.at)) && Number.isInteger(c.open) && Number.isInteger(c.newest) ? c : undefined;

@@ -15404,10 +15404,13 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     return () => this.runAutoDispatchPlan(fresh, plan, prompt, trigger);
   }
 
-  /** w11690: refuses a start of `w` over its repository's limit on open pull requests; a person's override passes it for good. */
+  /**
+   * w11690: refuses a start of `w` over its repository's limit on open pull requests. A person's override passes it for good,
+   * once the request is held on the limit: words given for another gate say nothing of this one.
+   */
   private openPrRefusal(w: WorkItem, override: string | undefined) {
-    if (override?.trim()) this.orchestrators.passOpenPrLimit(w, `a person ("${override.trim().slice(0, 120)}")`);
-    const held = this.orchestrators.openPrStart(w);
+    if (override?.trim() && gatesOf(w).some((g) => g.kind === 'openprs')) this.orchestrators.passOpenPrLimit(w, `a person ("${override.trim().slice(0, 120)}")`);
+    const held = this.orchestrators.openPrStart(w, { starting: true });
     if (held) throw new OpenPrHeld(`${w.id} is not started: ${held} (w11690). It starts by itself when there is room; start it now only on a person's own word to start this request: override_gate, with their words.`);
   }
 

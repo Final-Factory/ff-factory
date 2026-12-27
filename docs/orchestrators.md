@@ -1747,19 +1747,22 @@ work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrato
   request that names no repository counts as FFU work when it reads as FFU work.
 - **Never held**: a crash, hang or desync; a fix for a broken main; a request for the game repository; a request that
   started work waits on, directly or through others (its gates, its pair runs and timed legs); a request that ever had a
-  worker; a disk clean-up. A high priority alone does not exempt a request.
+  worker or already has an open pull request of its own; a disk clean-up. A high priority alone does not exempt a request.
 - **A held request is Blocked** on an `openprs` gate that gives the count and the limit, in `list_work` and on the
-  dashboard. It never stalls. A request blocked on something else keeps that gate alone, and meets the limit when it clears.
+  dashboard. It never stalls. A request blocked on something else keeps that gate alone, and meets the limit when it clears. A request
+  held out of the queue goes back to it on release, for the same computers.
 - **Room** is the limit, less the open pull requests, less the starts whose pull request is still to come: a start under
   way, a request started in the last 24 hours with no pull request, and one whose pull request is newer than the count. So
   one merge frees one start. Places go by priority, then age. A request free to start for 30 minutes that found no computer
-  stops keeping the next one from trying.
+  stops keeping the next one from trying; once all have had 30 minutes, the turns begin again. One look, each minute, lets
+  at most 25 go, so a raised limit or `"off"` never starts everything at once.
 - **The count** is read by the CI metrics collector (`server/ciMetricsCollect.ts`) at its look every 5 minutes, one page
   after another with ETags, and kept in the test history database. With no count, or one over an hour old, one request
   starts every 15 minutes until a new count comes: work never stops for good and never all starts at once. The portal's log
-  says so and why ("open pull request limit: ..."). A portal without the collector holds nothing.
-- **Starting one anyway**: "Start now" on the dashboard, or `override_gate` with the person's words on `start_agent`,
-  `message_agent` or `decide_work queue`. It passes the limit for that request only.
+  says so and why ("open pull request limit: ..."). A portal without the collector, or with test history off, holds nothing.
+- **Starting one anyway**: a person says to start it, and the dispatcher passes their words as `override_gate` on
+  `start_agent`, `message_agent` or `decide_work queue`. That passes the limit for that request only, and only once it is
+  held on the limit: words given for another gate do not. "Start now" on a delegation passes it too.
 
 The 24 hours, 30 minutes, hour and 15 minutes are judgments, constants at the top of `server/openPrLimit.ts`.
 

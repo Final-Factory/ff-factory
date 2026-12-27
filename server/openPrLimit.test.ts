@@ -135,10 +135,10 @@ test('w11690: nobody sets this gate by hand', () => {
 function counted(t: Parameters<typeof setup>[0], open: number | undefined) {
   const e = setup(t, { autoDispatch: 'live' });
   const at = { now: NOW, open, countAt: NOW };
-  const d = (e.o as unknown as { d: { autoAssess?: unknown; startUnderWay?: unknown } }).d;
+  const d = (e.o as unknown as { d: { autoAssessAndRun?: unknown } }).d;
   (e.o as unknown as { now: () => Date }).now = () => new Date(at.now);
   const released: string[] = [];
-  d.autoAssess = (w: WorkItem) => (released.push(w.id), 'handled');
+  d.autoAssessAndRun = async (w: WorkItem) => (released.push(w.id), 'handled');
   e.o.openPrCount = () => (at.open === undefined ? undefined : { at: new Date(at.countAt).toISOString(), open: at.open, newest: 3000 });
   const start = (id: string, over: Partial<WorkItem> = {}) => e.store.putWork({ ...e.store.work.get(id)!, status: 'active', sessionIds: ['s1'], links: { s1: { at: new Date(at.now).toISOString() } } as unknown as WorkItem['links'], blocked: undefined, ...over });
   const status = (id: string) => e.store.work.get(id)!.status;
@@ -267,4 +267,114 @@ test('w11690: start_agent and auto-dispatch start nothing over the limit, and ov
   const yes = await e.call(e.dispatcher().info, 'start_agent', { ...args, override_gate: 'Ben: "start w1 now"' });
   assert.equal(yes.isError, false, yes.text);
   await until('w1 runs', () => e.store.work.get('w1')!.status === 'active');
+});
+
+const setLinks = (e: ReturnType<typeof counted>, id: string, at: number) => {
+  const w = e.store.work.get(id)!;
+  e.store.putWork({ ...w, links: { s1: { ...w.links!.s1!, at: new Date(at).toISOString() } } as WorkItem['links'] });
+};
+
+test('w11690: a held request goes back to the queue for the computers it was queued for', async (t) => {
+  const e = counted(t, 25);
+  putRequests(e.store, [row(1, { queuedFor: { at: ago(MIN), needs: ['m5'] } }), row(2, { status: 'new', queuedFor: undefined })]);
+  e.o.openPrPass();
+  assert.deepEqual([e.status('w1'), e.store.work.get('w1')!.queuedFor], ['blocked', undefined]);
+  e.at.open = 20;
+  e.o.openPrPass();
+  assert.deepEqual([e.status('w1'), e.store.work.get('w1')!.queuedFor?.needs, e.status('w2')], ['queued', ['m5'], 'new']);
+  assert.deepEqual(e.released, ['w1', 'w2']);
+
+  e.at.open = 25;
+  putRequests(e.store, [row(3, { status: 'new', queuedFor: undefined })]);
+  const r = await e.call(e.dispatcher().info, 'decide_work', { id: 'w3', action: 'queue', needs: ['m5'], note: 'must run on m5' });
+  assert.match(r.text, /w3 is not queued: .*25 open pull requests/);
+  e.at.open = 20;
+  e.o.openPrPass();
+  assert.deepEqual(e.store.work.get('w3')!.queuedFor?.needs, ['m5']);
+});
+
+test('w11690: messages to a started worker neither stop the trickle nor keep its place past a day', (t) => {
+  const e = counted(t, undefined);
+  putRequests(e.store, [row(1), row(2)]);
+  e.start('w1');
+  let went = false;
+  for (let n = 0; n < 4 && !went; n++) {
+    went = e.o.openPrPass().some(([id]) => id === 'w2');
+    e.at.now += 10 * MIN;
+    setLinks(e, 'w1', e.at.now);
+  }
+  assert.ok(went, 'the unknown count lets the next one go though w1 is messaged every 10 min');
+
+  const f = counted(t, 24);
+  putRequests(f.store, [row(1), row(2)]);
+  f.start('w1');
+  f.o.openPrPass();
+  assert.equal(f.status('w2'), 'blocked');
+  f.at.now += OPEN_PR_PENDING_MS + MIN;
+  f.at.countAt = f.at.now;
+  setLinks(f, 'w1', f.at.now);
+  assert.deepEqual(f.o.openPrPass().map(([id]) => id), ['w2']);
+});
+
+test('w11690: when all have had their turn the turns begin again, so none waits for good behind one that cannot start', (t) => {
+  const e = counted(t, 24);
+  putRequests(e.store, [row(1), row(2), row(3)]);
+  const tried = new Set<string>();
+  const late = new Set<string>();
+  for (let n = 0; n < 60 * 8; n++) {
+    for (const [id] of e.o.openPrPass()) (n < 60 * 4 ? tried : late).add(id);
+    e.at.now += MIN;
+    e.at.countAt = e.at.now;
+  }
+  assert.ok(tried.has('w2') && tried.has('w3'), [...tried].join());
+  assert.ok(late.has('w2') && late.has('w3'), `still tried hours later: ${[...late].join()}`);
+});
+
+test('w11690: raising the limit or turning it off lets at most 25 go a minute, highest first', (t) => {
+  const e = counted(t, 40);
+  putRequests(e.store, Array.from({ length: 30 }, (_, i) => row(i + 1, i === 29 ? { priority: 'high' } : {})));
+  e.o.openPrPass();
+  e.cfg.placement = { openPrLimit: { [FFU]: 'off' } };
+  const first = e.o.openPrPass().map(([id]) => id);
+  assert.deepEqual([first.length, first[0]], [25, 'w30']);
+  assert.equal(e.o.openPrPass().length, 5);
+});
+
+test('w11690: requests held already are let go once nothing counts pull requests', (t) => {
+  for (const none of [undefined, () => 'off' as const]) {
+    const e = counted(t, 40);
+    putRequests(e.store, [row(1)]);
+    e.o.openPrPass();
+    assert.equal(e.status('w1'), 'blocked');
+    e.o.openPrCount = none;
+    assert.deepEqual(e.o.openPrPass().map(([id]) => id), ['w1']);
+  }
+});
+
+test('w11690: a request whose own pull request is open is not new work; one an old rule guessed for it counts for nothing', () => {
+  assert.match(openPrExempt(item('w1', { prs: [{ ...pr(2901), via: 'line' as const }] }), NONE)!, /open pull request already/);
+  assert.equal(openPrExempt(item('w1', { prs: [pr(2901)] }), NONE), undefined);
+  assert.equal(openPrExempt(item('w1', { prs: [{ ...pr(2901, 'merged'), via: 'line' as const }] }), NONE), undefined);
+});
+
+test('w11690: another gate, cleared or overridden with words about it, does not let a start past the limit; message_agent is refused too', async (t) => {
+  const e = await setupOnMachine(t, { autoDispatch: 'live' });
+  agentsRoom(e.agents, ['pc']);
+  const REPO = 'Final-Factory/ff-factory';
+  e.cfg.placement = { openPrLimit: { [REPO]: 2 } };
+  e.o.openPrCount = () => ({ at: new Date().toISOString(), open: 5, newest: 10 });
+  putRequests(e.store, [
+    { id: 'w1', status: 'blocked', needs: 'agent', repo: REPO, blocked: gate('request', 'w9') },
+    { id: 'w2', status: 'blocked', needs: 'agent', repo: REPO, blocked: gate('lock', 'release-hold') },
+    { id: 'w9', status: 'done', repo: REPO },
+  ]);
+  const start = (id: string, extra: Record<string, unknown> = {}) => e.call(e.dispatcher().info, 'start_agent', { machine: 'pc', prompt: 'Do it', title: id, work_id: id, ...extra });
+  for (const r of [await start('w1'), await start('w2', { override_gate: 'the release went out, so the hold is over' })]) {
+    assert.equal(r.isError, true);
+    assert.match(r.text, /5 open pull requests; no new work starts there at 2 or more/);
+  }
+  for (const id of ['w1', 'w2']) {
+    const w = e.store.work.get(id)!;
+    assert.deepEqual([w.blocked?.kind, w.openPrPass, w.sessionIds.length], ['openprs', undefined, 0], id);
+  }
 });

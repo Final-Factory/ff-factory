@@ -141,7 +141,7 @@ import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, result
 import { SLOT_GRANT_MS, promisesSlot, withoutSlotPromise } from './ffuSlotWait.ts';
 import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
-import { hadWorker, limitedRepoOf, OPEN_PR_TURN_MS, openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, waitedOnByStarted, type OpenPrCount, type OpenPrPlan } from './openPrLimit.ts';
+import { firstStart, hadWorker, limitedRepoOf, OPEN_PR_RELEASES, OPEN_PR_TURN_MS, openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, waitedOnByStarted, type OpenPrCount, type OpenPrPlan } from './openPrLimit.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
 import { LET_GO, PLACES_SLICE, runSliced, runWhole, type Steps } from './slices.ts';
@@ -7073,8 +7073,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // A gated request is not waiting for capacity (w754): queueing it would drop the gates.
       const gated = this.gateProblem(w, input.override_gate);
       if (gated) throw new Error(`${gated} It waits for those, not for capacity: leave it blocked.`);
-      if (input.override_gate?.trim()) this.passOpenPrLimit(w, `a person ("${clip(input.override_gate.trim(), 120)}")`);
-      const overPrs = this.openPrStart(w);
+      if (input.override_gate?.trim() && gatesOf(w).some((g) => g.kind === 'openprs')) this.passOpenPrLimit(w, `a person ("${clip(input.override_gate.trim(), 120)}")`);
+      const overPrs = this.openPrStart(w, { starting: true, needs: [...new Set((input.needs ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean))] });
       if (overPrs) return `${w.id} is not queued: ${overPrs}. That is no capacity wait; it starts by itself when there is room.`;
       // Queued is capacity only (w643): with a computer that could take it free, it is started or blocked, not queued.
       const needs = [...new Set((input.needs ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean))];
@@ -11268,6 +11268,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const wasOn = onRequest(w, s.id);
     const settled = !wasOn ? this.settleQuestion(w, 'the dispatcher') : undefined;
     if (settled) what += `; ${settled.line}`;
+    if (!hadWorker(w)) w.firstStartAt = this.now().toISOString();
+    w.openPrHeld = undefined;
     w.sessionIds = [...new Set([...w.sessionIds, s.id])];
     w.links = { ...w.links, [s.id]: { at: this.now().toISOString(), how: 'sent' } };
     // w8545: started or placed on it on purpose, so it holds the request as any worker does (Agents marks a rescue session
@@ -12465,18 +12467,27 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
 
   // ---------------------------------------------------------------- the open pull request limit (w11690, server/openPrLimit.ts)
 
-  /** A repository's open pull requests as last counted (server/index.ts sets it); unset, no limit holds anything. */
-  openPrCount?: (repo: string) => OpenPrCount | undefined;
+  /** A repository's open pull requests as last counted (server/index.ts sets it); unset or 'off', nothing counts them and no limit holds. */
+  openPrCount?: (repo: string) => OpenPrCount | 'off' | undefined;
   /** How long each request has been free to start under the limit without starting. */
   private readonly openPrTurns = new Map<string, number>();
   private openPrPassAt?: number;
   private readonly openPrSaid = new Map<string, string>();
 
-  /** What each limited repository may start now, worked out afresh; undefined when nothing counts open pull requests here. */
-  private openPrPlans(): { of: (w: WorkItem) => { plan: OpenPrPlan; candidate: boolean; exempt?: string } | undefined; all: Map<string, { plan: OpenPrPlan; candidates: WorkItem[] }> } | undefined {
+  /**
+   * What each limited repository may start now, worked out afresh; undefined when nothing counts open pull requests here.
+   * `starting`: a request whose other gates its start already passed.
+   */
+  private openPrPlans(starting?: string): { of: (w: WorkItem) => { plan: OpenPrPlan; candidate: boolean; exempt?: string } | undefined; all: Map<string, { plan: OpenPrPlan; candidates: WorkItem[] }> } | undefined {
     const count = this.openPrCount;
     if (!count) return undefined;
     const limits = openPrLimits(this.d.cfg.placement?.openPrLimit);
+    const counts = new Map<string, OpenPrCount | undefined>();
+    for (const [key, { repo }] of limits) {
+      const c = count(repo);
+      if (c === 'off') limits.delete(key);
+      else counts.set(key, c);
+    }
     const open = [...this.store.openWork.values()];
     const keys = new Map<string, string>();
     const byRepo = new Map<string, WorkItem[]>();
@@ -12497,8 +12508,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const of = byRepo.get(key) ?? [];
       const facts = this.trunkFixFacts(limit.repo);
       for (const w of of) exempt.set(w.id, openPrExempt(w, { waitedOn, fixesTrunk: () => this.isTrunkFixWork(w, limit.repo, undefined, undefined, facts) }));
-      const candidates = of.filter((w) => !exempt.get(w.id) && openPrCandidate(w) && !underWay(w.id));
-      const plan = planOpenPrs({ key, limit, count: count(limit.repo), now: this.now().getTime(), of, candidates, underWay, turns: this.openPrTurns });
+      const candidates = of.filter((w) => !exempt.get(w.id) && (w.id === starting || openPrCandidate(w)) && !underWay(w.id));
+      const plan = planOpenPrs({ key, limit, count: counts.get(key), now: this.now().getTime(), of, candidates, underWay, turns: this.openPrTurns });
       all.set(key, { plan, candidates });
     }
     return {
@@ -12513,28 +12524,34 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /**
    * Why unstarted request `w` may not start now under its repository's limit, held on it (Blocked) by this call; undefined
    * when it may. Every automatic start asks it right before it starts, so starts made together never pass the limit.
-   * `tell`: say so to the people who asked, for a request just filed.
+   * `tell`: say so to the people who asked, for a request just filed. `starting`: a start whose check of its other gates
+   * passed (each cleared, or overridden), so those neither excuse it nor stay on it. `needs`: the computers to queue it for.
    */
-  openPrStart(w: WorkItem, opts: { tell?: boolean } = {}): string | undefined {
+  openPrStart(w: WorkItem, opts: { tell?: boolean; starting?: boolean; needs?: string[] } = {}): string | undefined {
     if (hadWorker(w)) return undefined;
-    const at = this.openPrPlans()?.of(w);
+    const at = this.openPrPlans(opts.starting ? w.id : undefined)?.of(w);
     if (!at || at.exempt) return undefined;
     // A question keeps its status: its answer brings it back here.
     if (w.status === 'question') return at.plan.room > 0 ? undefined : at.plan.what;
     if (!at.candidate || (at.plan.room > 0 && at.plan.free.has(w.id))) return undefined;
     const before = gatesOf(w).length;
     const what = this.holdOnOpenPrs(w, at.plan);
-    if (opts.tell && !before) this.toPeople(w.requesters, dispatchNotice(w, `it waits: ${what}. It starts by itself when there is room, by priority then age; "Start now" on the dashboard starts it anyway`));
+    if (opts.needs) {
+      w.openPrHeld = { queued: true, ...(opts.needs.length ? { needs: opts.needs } : {}) };
+      this.store.putWork(w);
+    }
+    if (opts.tell && !before) this.toPeople(w.requesters, dispatchNotice(w, `it waits: ${what}. It starts by itself when there is room, by priority then age; say to start ${w.id} now, and it starts anyway`));
     return what;
   }
 
   private holdOnOpenPrs(w: WorkItem, plan: OpenPrPlan): string {
     const had = gatesOf(w).find((g) => g.kind === 'openprs');
     const gate = this.makeGate({ kind: 'openprs', ref: plan.repo, what: plan.what }, had?.at ?? this.now().toISOString(), 'FF Factory');
-    if (had?.what === gate.what) return gate.what;
+    if (had?.what === gate.what && gatesOf(w).length === 1) return gate.what;
     w.blocked = gate;
     w.alsoBlocked = undefined;
     if (!had) {
+      w.openPrHeld = w.status === 'queued' ? { queued: true, ...(w.queuedFor?.needs?.length ? { needs: w.queuedFor.needs } : {}) } : undefined;
       w.queuedFor = undefined;
       w.stalled = undefined;
       w.status = 'blocked';
@@ -12546,19 +12563,35 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return gate.what;
   }
 
-  /** `w` loses its limit gate and keeps any other; with none left it is New, for its caller to dispatch. */
+  /** `w` loses its limit gate and keeps any other; with none left it is Queued or New, as before, for its caller to dispatch. */
   private dropOpenPrGate(w: WorkItem, why: string) {
     const gates = gatesOf(w);
     const rest = gates.filter((g) => g.kind !== 'openprs');
     if (rest.length === gates.length) return;
     w.blocked = rest[0];
     w.alsoBlocked = rest.length > 1 ? rest.slice(1) : undefined;
+    const held = w.openPrHeld;
+    w.openPrHeld = undefined;
     if (!rest.length && w.status === 'blocked') {
-      w.status = 'new';
+      w.status = held?.queued ? 'queued' : 'new';
+      if (held?.queued) w.queuedFor = { at: this.now().toISOString(), ...(held.needs ? { needs: held.needs } : {}) };
       w.gateEndedAt = this.now().getTime();
     }
     this.stamp(w, `no longer held on open pull requests: ${why}${rest.length ? `; still blocked on ${gatesName(rest, this.now().getTime())}` : ''}`);
     this.store.putWork(w);
+  }
+
+  /** The release: auto-dispatch places it, as capacity freed when it was triaged into the queue before the hold. */
+  private releaseOpenPr(w: WorkItem, why: string) {
+    this.dropOpenPrGate(w, why);
+    console.log(`ledger: ${w.id}: no longer held on open pull requests: ${why}`);
+    const overlaps = w.overlaps.filter((o) => o.kind === 'work').map((o) => o.ref).slice(0, 8);
+    this.dispatchOrSend(
+      w,
+      w.status === 'queued' ? 'capacity_freed' : 'start_now',
+      w.requestedBy,
+      `[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) is no longer held on open pull requests: ${why}.${w.queuedFor?.needs?.length ? ` It was queued for ${w.queuedFor.needs.join(' or ')}.` : ''}${overlaps.length ? ` It overlaps ${overlaps.join(', ')}: read them first.` : ''} Start it if any place fits (start_agent with its work_id); if none does, decide_work queue.`,
+    );
   }
 
   /** A person asked to start this request by name: the limit holds it no more. */
@@ -12571,17 +12604,25 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
 
   /**
    * The blocker watch's minute look (w11690): unstarted requests over their repository's limit are held, those whose turn
-   * it is are released to auto-dispatch, and a held one's words follow the count. Answers each release.
+   * it is are released to auto-dispatch, and a held one's words follow the count. Answers each release: at most
+   * OPEN_PR_RELEASES a look, since each works the plans out again (a raised limit that freed 400 at once took 6.5 s).
    */
   openPrPass(): [string, string][] {
-    const plans = this.openPrPlans();
-    if (!plans) return [];
+    const plans = this.openPrPlans() ?? { of: () => undefined, all: new Map<string, { plan: OpenPrPlan; candidates: WorkItem[] }>() };
     const now = this.now().getTime();
     const since = Math.min(OPEN_PR_TURN_MS / 10, Math.max(0, now - (this.openPrPassAt ?? now)));
     this.openPrPassAt = now;
     const candidates = new Set([...plans.all.values()].flatMap((x) => x.candidates.map((w) => w.id)));
     for (const id of this.openPrTurns.keys()) if (!candidates.has(id)) this.openPrTurns.delete(id);
+    for (const w of this.store.openWork.values()) {
+      const at = hadWorker(w) && !w.firstStartAt ? firstStart(w) : undefined;
+      if (at === undefined || !plans.of(w)) continue;
+      w.firstStartAt = new Date(at).toISOString();
+      this.store.putWork(w);
+    }
     for (const [key, { plan, candidates: of }] of plans.all) {
+      // All had their turn and none could start: the turns begin again, so none waits for good behind the first.
+      if (of.length && of.every((w) => (this.openPrTurns.get(w.id) ?? 0) >= OPEN_PR_TURN_MS)) for (const w of of) this.openPrTurns.delete(w.id);
       for (const w of of) {
         if (!plan.free.has(w.id)) this.holdOnOpenPrs(w, plan);
         else if (w.status !== 'blocked') this.openPrTurns.set(w.id, (this.openPrTurns.get(w.id) ?? 0) + since);
@@ -12594,13 +12635,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       else console.log(line);
     }
     const did: [string, string][] = [];
-    for (const w of [...this.store.openWork.values()]) {
+    const held = [...this.store.openWork.values()].filter((w) => w.status === 'blocked' && gatesOf(w).some((g) => g.kind === 'openprs')).sort(capacityOrder);
+    for (const w of held) {
+      if (did.length >= OPEN_PR_RELEASES) break;
       const gates = gatesOf(w);
-      if (w.status !== 'blocked' || !gates.some((g) => g.kind === 'openprs')) continue;
       const at = plans.of(w);
       if (gates.length > 1) this.dropOpenPrGate(w, 'it waits on something else first; the limit is looked at again after that');
-      else if (!at || at.exempt || !at.candidate) this.unblock(w.id, at?.exempt ?? 'no limit applies to it now');
-      else if (at.plan.free.has(w.id)) this.unblock(w.id, `it is its turn: ${at.plan.what}`);
+      else if (!at || at.exempt || !at.candidate) this.releaseOpenPr(w, at?.exempt ?? 'no limit applies to it now');
+      else if (at.plan.free.has(w.id)) this.releaseOpenPr(w, `it is its turn: ${at.plan.what}`);
       else continue;
       did.push([w.id, `no longer held on open pull requests${at?.exempt ? ` (${at.exempt})` : ''}`]);
     }

@@ -3438,6 +3438,10 @@ export interface WorkItem {
   movedOff?: Record<string, string>;
   /** w11690: a person asked to start it by name, past its repository's limit on open pull requests (placement.openPrLimit). */
   openPrPass?: { at: string; by: string };
+  /** w11690: when its first worker started; unlike `links`, a later message to that worker leaves it alone. */
+  firstStartAt?: string;
+  /** w11690: what the open pull request limit took it from, given back at its release: Queued, and the computers it was queued for. */
+  openPrHeld?: { queued?: true; needs?: string[] };
   /**
    * Sessions a message for a worker it had been moved off put on it beside another worker still on it (w8545, w8661:
    * Orchestrators.markRescue, from Agents.startFreshSession or the same session put back), session id to when: a

@@ -24,6 +24,9 @@ export const OPEN_PR_PENDING_MS = 24 * 60 * 60_000;
 /** A request free to start this long without starting (its computers are busy) no longer keeps the place from the next one. */
 export const OPEN_PR_TURN_MS = 30 * 60_000;
 
+/** The most held requests one look lets go: the rest go in the next minutes, highest first. */
+export const OPEN_PR_RELEASES = 25;
+
 /** What the collector read of a repository: `newest` is its highest open pull request number, which tells a later one apart. */
 export interface OpenPrCount {
   at: string;
@@ -126,6 +129,7 @@ export function waitedOnByStarted(open: Iterable<WorkItem>, find: (id: string) =
 /** Why the limit never holds `w`, or undefined when it does. */
 export function openPrExempt(w: WorkItem, facts: { waitedOn: () => ReadonlySet<string>; fixesTrunk: () => boolean }): string | undefined {
   if (hadWorker(w)) return 'it already had a worker';
+  if (w.prs?.some((p) => p.via && p.state === 'open')) return 'it has an open pull request already';
   if (w.openPrPass) return `${w.openPrPass.by} asked to start it`;
   if (w.diskCleanup) return 'it is a disk clean-up';
   const failure = failureOf(w);
@@ -154,7 +158,13 @@ export function openPrCandidate(w: WorkItem): boolean {
 }
 
 const prsIn = (w: WorkItem, key: string) => (w.prs ?? []).filter((p) => repoKey(p.repo) === key);
-const firstLink = (w: WorkItem): number | undefined => {
+/**
+ * When a request's first worker started. A message to a worker renews its `links` time, so that is read only for one started
+ * before `firstStartAt` was kept.
+ */
+export const firstStart = (w: WorkItem): number | undefined => {
+  const kept = Date.parse(w.firstStartAt ?? '');
+  if (Number.isFinite(kept)) return kept;
   const at = Object.values(w.links ?? {}).map((l) => Date.parse(l.at)).filter(Number.isFinite);
   return at.length ? Math.min(...at) : undefined;
 };
@@ -185,15 +195,15 @@ export function planOpenPrs(x: {
       const prs = prsIn(w, key);
       if (prs.length) return prs.some((p) => p.state === 'open' && p.number > count.newest);
       if (w.status === 'stalled' || w.report || w.pair || w.timedLeg || w.diskCleanup) return false;
-      const since = firstLink(w);
+      const since = firstStart(w);
       return since !== undefined && now - since < OPEN_PR_PENDING_MS;
     });
     const pending = coming.length + starting.length;
     room = Math.max(0, limit - count.open - pending);
-    what = `${repo} has ${count.open} open pull requests${pending ? ` and ${pending} started request${pending === 1 ? '' : 's'} whose pull request is still to come` : ''}; no new work starts there at ${limit} or more (placement.openPrLimit)`;
+    what = `${repo} has ${count.open} open pull requests${pending ? ` and ${pending} started request${pending === 1 ? '' : 's'} whose pull request is still to come` : ''}; no new work starts there at ${limit} or more (placement.openPrLimit)${room ? `; the ${room} free place${room === 1 ? ' goes' : 's go'} by priority, then age` : ''}`;
   } else {
     unknown = count ? `the last count is from ${count.at.slice(0, 16)}Z, over ${OPEN_PR_COUNT_OLD_MS / 60_000} min old` : 'they have not been counted yet';
-    const last = Math.max(0, ...x.of.flatMap((w) => Object.values(w.links ?? {}).map((l) => Date.parse(l.at) || 0)));
+    const last = Math.max(0, ...x.of.map((w) => firstStart(w) ?? 0));
     room = !starting.length && now - last >= OPEN_PR_TRICKLE_MS ? 1 : 0;
     what = `${repo} may have ${limit} open pull requests (placement.openPrLimit), but ${unknown}: one request starts every ${OPEN_PR_TRICKLE_MS / 60_000} min until a new count`;
   }
