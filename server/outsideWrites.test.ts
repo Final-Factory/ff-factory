@@ -134,6 +134,7 @@ const KNOWN: Record<string, [number, string]> = {
   'server/cliTranscript.ts': [2, 'reads only: Claude Code\'s folder where CLAUDE_CONFIG_DIR is unset, and the legacy ~/.claude a pre-w5305 transcript is in'],
   'server/daemonReads.ts': [1, 'guard: reads only'],
   'server/discordConfig.ts': [2, 'reads the ffdiscord config'],
+  'server/githubStep.ts': [1, 'a deploy or set-up script\'s own scratch (w11642): which words git asked its login helper, no secret; removed when the step ends'],
   'server/guard.ts': [6, 'guard: path lists only'],
   'server/index.ts': [3, 'the portal\'s own defaults'],
   'server/launch.ts': [3, 'guard allow list; reads only (w11186 denyRules): the deny rules in ~/.claude/settings.json, when the worker has no CLAUDE_CONFIG_DIR; reads only (w7343 workerIsolationFor): the person\'s home, to put its PATH entries last and name the tool folders there (rustup, pyenv, nvm, uv) a worker with its own HOME keeps; writes only under <root>/home/workers'],

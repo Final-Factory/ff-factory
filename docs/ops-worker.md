@@ -181,7 +181,7 @@ machine takes the update and grows; the pause gates neither ([worker-install.md]
 
 Its `ssh`, `scp`, `sftp`, `fffctl` and `fff-machine-ssh` are wrappers on its PATH (`/usr/local/lib/fff/ops-bin`).
 `fffctl machine-ssh-check` still works: it is `fff-machine-ssh --check`. It also has `list_machines`,
-`list_sandboxes` and `system_status` (read only), its own `wake_me`, and its own timers (`set_timer`, `list_timers`,
+`list_sandboxes` and `system_status` (read only), `ops_github` ([GitHub jobs](#git-and-github-jobs-w1869)), its own `wake_me`, and its own timers (`set_timer`, `list_timers`,
 `update_timer`, `cancel_timer`; [Polls and waits](#polls-and-waits-timers-w1106)). `ops_worker status` lists its timers.
 
 ### Starting Steam on a Windows PC (w6727)
@@ -213,35 +213,40 @@ runners of each kind (`game`, `ffu`, `ffu-gpu`, `ffu-world`, `other`) run, live,
 
 ## Git and GitHub jobs (w1869)
 
-lothsahn, 2026-10-23: "Analyze your recent tool failures and make it so they don't happen in the future." The job that
-deleted w1788's three branches first failed: the worker tried `gh` in the VM, its guard refused it ("no git here"), and it
-reported that the VM has no GitHub access. A follow-up from lothsahn's orchestrator had to name the route ("using a worker
-machine's own GitHub login over ssh is the intended route. First choice: m3 ... else beast").
+lothsahn, w11633: "We should only use GitHub from the vault". Since w11641 the worker's GitHub calls go through its portal tool
+`ops_github` (`server/opsGithub.ts`). The portal makes the call in its own process, on the vault token of the person the
+open job is for (`GithubTokens.runner`, [vault.md](vault.md) section 13), so no token enters the worker's shell and no
+computer's own `gh` login is used. The person comes from the job, never from the tool's arguments, and with no open job the
+call is refused. With no usable vault token it follows `machines.githubVaultOnly` ([vault.md](vault.md) 13.9).
 
-The VM keeps no git and no GitHub token of its own: its network reaches only Anthropic's API and the tailnet
-(`fff-ops@.service` `IPAddressDeny=any`), and a token there would be one more secret in a shell that people's
-orchestrators drive. The route is the machines' own logins, over the ssh the worker already has. It is the one
-use of a computer's own login w11633 left ("We should only use GitHub from the vault"); a portal tool on a vault token is to
-replace it:
+Until then these jobs ran over ssh on m3's or biscuit's own gh login (w1869, after the job that deleted w1788's three branches
+failed on "no git here"). The VM still has no git: its network reaches only Anthropic's API and the tailnet.
 
-- **Where**: m3 first (its gh login), else biscuit; never a machine on hold or one the job rules out, and never a
-  Windows PC (beast, lothdesktop). gh on Windows keeps its login in Credential Manager, which an ssh session signed in
-  with a key cannot read: gh then sends no token and says "The token in default is invalid" (HTTP 401) while the login
-  is good (w5546, 2026-11-26; docs/machines.md, "A 401 over ssh is not a bad login"). Check first: `ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'`
-  and `gh api repos/OWNER/REPO --jq .permissions`. A Mac's non-interactive ssh shell has no Homebrew on its PATH, hence the
-  export.
-- **A branch delete** needs no clone: `gh api repos/OWNER/REPO/branches/BRANCH --jq .commit.sha` (it is there),
-  `gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH`, then `git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH`
-  prints nothing. This is the sequence the w1788 job ran (the portal's journal, 2026-10-23 15:16Z).
-  Since w6815 (2026-11-28) a sandbox worker deletes a feature branch itself, by the same API call or `git push origin
-  --delete`, so such a job comes here only when no worker holds the request. Master, main and the release branches in
-  `server/protectedBranches.ts` are refused to workers; deleting one is a person's call, made in their words.
-- **A job that needs a clone** makes it in a new `mktemp -d` folder on the machine, never in a person's clone or a sandbox.
-- Only what the job names is deleted, closed or merged; no token is printed (`grep -v Token` on `gh auth status`).
+It does what the worker's jobs were measured to need (the portal's journal of 2026-12-25 and 26, and transcripts back to
+November), which was almost only reads:
 
-Where it is said: the worker's brief (`opsBrief`, `server/opsWorker.ts`), the guard's refusal of `git`, `gh` and `git-lfs`
-in the VM (`OPS_GITHUB_ROUTE`: it names the same route, so a worker that tries locally learns it at once), and the
-`ops_worker` tool's description. Test: `server/opsWorker.test.ts` (w1869).
+- **`read`**: one REST GET. `repos/Final-Factory/<repo>/…` (contents, git refs and trees, branches, commits, compare, pulls,
+  issues, releases, activity, Actions runs, jobs, a job's log, runners), `orgs/Final-Factory/repos` and `actions/runners`,
+  `search/issues`, `search/code` and `search/commits` scoped to the organisation, and `rate_limit`. `as: "raw"` gives a file's text and
+  `"diff"` a pull request's diff. `jq` cuts the answer, `match` keeps the lines that hold a text, and an answer over 20,000
+  characters comes in pages; the next page (`offset`) comes from the portal's memory for 10 minutes and costs no call.
+  A jq filter with `env` in it is refused, since gh's jq can read the environment that holds the token. Answers pass
+  through `redactSecrets`.
+- **`delete_branch`**: one feature branch the job names. It reads the branch's commit first, stops if `expect_sha` says another,
+  deletes, and answers the commit, so the report says how to restore it. Refused: the protected and release branches of
+  `server/protectedBranches.ts` (the same list as the sandbox workers'), a tag or another ref, any branch in a read-only
+  diagnosis job, and a branch of FF Factory's own repository when someone the job is for has no portal grant
+  ([github-authority.md](github-authority.md)). Each delete is a line in the portal's journal: `ops-worker: deleted the branch …`.
+- **Not here**: a merge, a pull request change, a push and a clone are a sandbox worker's; the worker says in its report what
+  is needed. A sandbox worker also deletes its own feature branches (w6815). A CI runner's registration token is a secret, so
+  runners are set up by `ops_worker runner_adopt`. Deleting a protected branch is a person's own act on GitHub.
+
+The guard refuses `gh`, `git` and `git-lfs` in the VM, and `gh` in the command it sends a machine over ssh, with the tool's name
+in the refusal (`OPS_GITHUB_ROUTE`). `gh auth status` and `gh --version` still pass over ssh, to see how a machine is set up.
+It reads the plain forms, not the text of a script file it runs there. The worker signs no computer out of gh.
+
+Where it is said: the brief (`opsBrief`), the refusal, and the `ops_worker` and `ops_github` descriptions. Tests:
+`server/opsGithub.test.ts`, `server/opsWorker.test.ts` (w1869, w11641).
 
 ## A new machine
 

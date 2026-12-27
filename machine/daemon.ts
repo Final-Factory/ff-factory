@@ -177,6 +177,8 @@ import { publishedFile, readPublished, recordPublished } from '../server/publish
 import { Borrowers } from '../server/borrowers.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
 import { FfuBusyRetry } from './ffuBusyRetry.ts';
+import { clearFfuSlots } from './ffuSlotClear.ts';
+import type { FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import { FfuFloorRetry } from './ffuFloorRetry.ts';
 import { SlotGrowthStop, slotGrowthStopLine, slotGrowthStopMode } from './slotGrowthStop.ts';
 import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, staleOutputSettings, workerSceneArchives, type StaleContext, type StalePlace } from '../server/staleOutput.ts';
@@ -3991,6 +3993,38 @@ export class Daemon {
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
     });
+  }
+
+  private clearingFfuSlots = false;
+  /** w11640: the target folders of named, released ffu slots (machine/ffuSlotClear.ts): no pass, so staleOutput and the timed passes' settings are not read. */
+  private async clearFfuSlots(o: { slots: string[]; dryRun?: boolean; by: string }): Promise<FfuSlotClearResult> {
+    if (!this.cleansRoot()) throw new Error("this computer's disk is cleaned by its main daemon, for every project on it: ask for the pass in the main portal (w11545)");
+    if (this.pool.listUnread) throw new Error(this.pool.listUnread);
+    const root = this.cfg.root;
+    if (!root) throw new Error('this computer has no worker install folder, so it has no ffu slots');
+    if (this.clearingFfuSlots) throw new Error('another ffu_slots clean-up is running on this computer; try again in a few minutes. Nothing was removed by this one.');
+    this.clearingFfuSlots = true;
+    try {
+      const r = await clearFfuSlots(
+        {
+          root,
+          guard: () => this.cleanupGuard(),
+          procs: () => (this.freshProcs ?? this.procs)(),
+          places: () => this.procPlaces(),
+          around: (folders, f) => asDaemonWrite(this.sharedWrites, root, [...folders, ...ffuSlotOwnedPaths(root)], f),
+          record: (e) => {
+            appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
+            this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
+          },
+          log,
+        },
+        o,
+      );
+      for (const x of r.rows) if (x.outcome === 'removed') this.ffuSized(x.slot, 0);
+      return r;
+    } finally {
+      this.clearingFfuSlots = false;
+    }
   }
 
   /** Asked right before each removal (runnerBusyNow, ffuSlotBusyNow): a runner's job or a slot taken since the plan keeps it. */
@@ -12032,6 +12066,14 @@ export class Daemon {
             if (msg.id) this.send({ type: 'cleanup_result', id: msg.id, ok: false, error: (e as Error).message });
           },
         );
+        return;
+      case 'ffu_slots_clear':
+        void this.clearFfuSlots(msg)
+          .then(
+            (result) => ({ ok: true, result }),
+            (e: unknown) => ({ ok: false, error: (e as Error)?.message ?? String(e) }),
+          )
+          .then((a) => this.out({ type: 'ffu_slots_cleared', id: msg.id, ...a }));
         return;
       case 'cleanup_room':
         if (!this.cleansRoot()) return log(`clean-up for FFU room (${msg.why}): the parent daemon frees this disk, not this one (w11545)`);

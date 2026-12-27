@@ -119,11 +119,10 @@ export function opsAllowedOrchestrator(info: Pick<SessionInfo, 'kind' | 'orchest
 // ---------------------------------------------------------------- the guard
 
 /**
- * Where git and GitHub jobs run (w1869: w1788's branch deletes failed on "no git here" until lothsahn's orchestrator said to
- * use m3's gh login): over ssh on a machine whose gh is signed in, checked first. A non-interactive ssh shell on a Mac has
- * no Homebrew on its PATH, hence the export (the command that worked, 2026-10-23 15:16Z, the portal's journal).
+ * Where GitHub jobs run (w1869, w11641): the portal's own tool, on the vault token of the person the job is for
+ * (server/opsGithub.ts). Never a computer's own gh login (lothsahn, w11633: "We should only use GitHub from the vault").
  */
-export const OPS_GITHUB_ROUTE = `run git and gh on a machine whose gh is signed in, over ssh (m3 first, else biscuit; never a Windows PC, whose gh login an ssh key sign-in cannot read): \`ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token; gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH'\` (docs/ops-worker.md, "Git and GitHub jobs")`;
+export const OPS_GITHUB_ROUTE = 'use your tool ops_github, which runs in the portal on the vault token of the person this job is for: {action: "read", path: "repos/OWNER/REPO/pulls/N"} reads, {action: "delete_branch", repo, branch} deletes a feature branch. Never a computer\'s own gh login; a merge, a push or a clone is a sandbox worker\'s (docs/ops-worker.md, "Git and GitHub jobs")';
 
 /** Commands that fetch, install, build or change things locally, which the worker runs on the target machine instead. */
 const DENIED: Record<string, string> = Object.fromEntries([
@@ -344,7 +343,12 @@ export function checkOpsShell(cmd: string, read: ReadCtx, rules = opsSecretRules
     const first = words[i];
     if (!first) continue;
     const name = path.posix.basename(first);
-    if (name === 'ssh') continue; // the rest runs on the machine
+    if (name === 'ssh') {
+      // The rest runs on the machine, but not on that computer's own gh login (w11641).
+      const why = remoteGhProblem(words.slice(i + 1));
+      if (why) return why;
+      continue;
+    }
     if (name === 'sudo') return 'no sudo: the wrappers on your PATH (ssh, fffctl) carry the rights you have';
     // `set -e` and `export X=1` are harmless; bare `set`, `export -p` print the environment.
     const harmless = (name === 'set' && /^[-+]/.test(words[i + 1] ?? '')) || (name === 'export' && words.slice(i + 1).length > 0 && words.slice(i + 1).every((w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)));
@@ -388,6 +392,35 @@ export function checkOpsShell(cmd: string, read: ReadCtx, rules = opsSecretRules
     }
   }
   return undefined;
+}
+
+/**
+ * Why an ssh command (the words after `ssh`) is refused: it runs gh on that machine, on the computer's own login (w11641).
+ * Asking gh which login it has, or its version, passes. A seatbelt for the plain forms, a nested `bash -lc` included; a
+ * script file's own text is not read.
+ */
+export function remoteGhProblem(words: readonly string[]): string | undefined {
+  let i = 0;
+  for (; i < words.length && words[i].startsWith('-'); i++) if (words[i].length === 2 && SSH_VALUE_OPTS.includes(words[i][1])) i++;
+  const runsGh = (text: string, depth: number): boolean => scanShell(text).commands.some((c) => {
+    let k = 0;
+    for (; k < c.length; k++) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(c[k]) || /^(?:&|then|do|else|if|while|until|!|\{|\()$/.test(c[k])) continue;
+      if (!WRAPPERS.has(path.posix.basename(c[k]))) break;
+      if (/^-[vV]$/.test(c[k + 1] ?? '')) return false; // `command -v gh` only asks where it is
+      while (/^(?:-.*|\d+[smh]?)$/.test(c[k + 1] ?? '')) k++;
+    }
+    const name = path.win32.basename(c[k] ?? '').toLowerCase().replace(/\.exe$/, '');
+    const rest = c.slice(k + 1);
+    if (name === 'gh') {
+      const asks = /^(?:--version|version)$/.test(rest[0] ?? '') || (rest[0] === 'auth' && rest[1] === 'status' && !rest.some((w) => /^(?:-[a-z]*t|--show-token)/.test(w)));
+      return !asks;
+    }
+    const flag = SHELLS.has(name) ? /^-[a-z]*c$/ : /^(?:powershell|pwsh)$/.test(name) ? /^-c(?:ommand)?$/i : name === 'cmd' ? /^\/c$/i : undefined;
+    const at = flag ? rest.findIndex((w) => flag.test(w)) : -1;
+    return at >= 0 && depth < 2 && runsGh(rest.slice(at + 1).join(' '), depth + 1);
+  });
+  return runsGh(words.slice(i + 1).join(' '), 0) ? `gh on a machine uses that computer's own login: ${OPS_GITHUB_ROUTE}` : undefined;
 }
 
 /** Whether `p` is inside its scratch folder (posix, `..` resolved). */
@@ -801,10 +834,10 @@ What you have:
 - \`set_timer\`, \`list_timers\`, \`update_timer\`, \`cancel_timer\` (lothsahn: polls use timers so they survive portal updates): use timers for every poll/wait, with standalone notes (exact command, condition, approved action, report), and cancel when done. Never background shell/sleep loops (\`&\`, \`nohup\`): refused by guard. Foreground loops of a few minutes are fine.
 - Windows over ssh: feed scripts inline via \`powershell -NoProfile -Command -\` (never write a script file to C:); name helper functions Verb-Noun (Read-Part), never like an alias (rd, rm, del, ri, sc, mv, ps...): the alias wins, and a function rd deleted 32 files (w11622); try a script on one file before a folder; run pre-installed scripts with \`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>\` (never \`&\`). Verify each install/change step before moving to the next.
 - C: on every machine is yours to read, always (lothsahn: "allow ops workers to always read. The C drive... This is just for reads"; "without approval"): listings, logs, event logs, minidumps, config, tasks, registry — never stop to ask permission. Read-only diagnosis jobs (\`[read-only diagnosis job]\`) change nothing, and are held to it: a refusal names the line and how to read instead. Never write, modify or delete on C: yourself.
-- Git and GitHub jobs (w1869: delete a remote branch, read PRs/refs) run over ssh on a machine whose gh is signed in: m3 first (its own login), else biscuit; never held machines or never a Windows PC (beast, lothdesktop) — Credential Manager is unavailable over ssh. On a Mac: \`ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'\`. A branch delete needs no clone: \`gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH\`, then verify \`git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH\` is empty. If a clone is needed, use \`mktemp -d\`.
+- GitHub jobs (w1869, w11641: read pull requests, branches, runs and files; delete a remote branch) go through your tool \`ops_github\`: it runs in the portal on the vault token of the person this job is for, and you never hold a token. A read is a REST path: \`{action: "read", path: "repos/OWNER/REPO/pulls/12", jq: ".state, .head.sha"}\`; cut it with jq or match, and paginate only when you need every page. A branch delete, only of a branch the job names: \`{action: "delete_branch", repo: "OWNER/REPO", branch, expect_sha}\`; it answers the commit the branch was at, for your report. Never use a computer's own gh login over ssh (only \`gh auth status\` passes there), and sign no computer out of gh. A merge, a push or a clone is a sandbox worker's: say so in your report.
 - Scratch folder: ${OPS_PATHS.scratch} (2 GiB; your only writable area).
 
-Enforced limits: no git here (git and GitHub jobs run over ssh, above), no downloads/installs/builds/interpreters/Unity; network limited to Anthropic API and tailnet; no sudo except wrappers; no reading portal data/secrets/keys. Reserved for a person: portal rollbacks, ungranted deploys/restarts, app settings, vault, portal deletes, Steam, spending, publishing. Ask before deleting anything outside the job's own scope.
+Enforced limits: no git here (GitHub jobs go through ops_github, above), no downloads/installs/builds/interpreters/Unity; network limited to Anthropic API and tailnet; no sudo except wrappers; no reading portal data/secrets/keys. Reserved for a person: portal rollbacks, ungranted deploys/restarts, app settings, vault, portal deletes, Steam, spending, publishing. Ask before deleting anything outside the job's own scope.
 
 Your shell guard refuses a command with \`$(...)\` or backticks: run each command on its own and single-quote remote ssh commands.
 
@@ -1635,6 +1668,16 @@ export class OpsWorker {
     console.log(`ops-worker: message from ${person.userId}'s orchestrator${opening ? ' (a new job)' : ''}${ids.length ? ` for ${ids.join(', ')}` : ''}: ${redactSecrets(body).replace(/\s+/g, ' ').slice(0, 300)}`);
     this.d.sessions.send(OPS_ID, fullText, 'orchestrator', undefined, { requestedBy: person, ops: 'orchestrator' });
     return `Sent to the orchestration worker (${OPS_ID})${opening ? ` as a new job of ${person.displayName}'s, in a fresh conversation (it remembers nothing of earlier jobs, so the text must stand alone; to continue this job later, send with follow_up: true)` : ' as a follow-up in your open job'}. Its turn's end comes back to you as an [ops worker] message; its transcript is on the dashboard (Orchestration worker) and in agent_transcript ${OPS_ID}.`;
+  }
+
+  /**
+   * Whom a GitHub call of its is for (ops_github, w11641): the person of the job it is on, whose vault token the call uses,
+   * with the job's requests and whether it may only read. Refused with no job.
+   */
+  githubJob(): { person: Requester; workIds: string[]; readOnly: boolean } {
+    const job = this.job;
+    if (!job || !OPS_PEOPLE.includes(job.by.userId.toLowerCase())) throw new Error("a GitHub call is made for a job's person, and there is no open job: ask the orchestrator that needs it to send one");
+    return { person: job.by, workIds: [...(job.workIds ?? [])], readOnly: !!job.readOnly && (this.d.readOnlyGuard?.() ?? true) };
   }
 
   /**

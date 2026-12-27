@@ -123,6 +123,8 @@ export const TOOL_MANIFEST = {
   remove_machine: { group: 'machines', kinds: [D, R] },
   host_recovery: { group: 'machines', kinds: [D, R] },
   ops_worker: { group: 'machines', kinds: [P] },
+  // w11641: its GitHub reads and branch deletes, on the vault token of the job's person.
+  ops_github: { group: 'machines', kinds: [O], always: [O] },
   portal_logs: { group: 'machines', kinds: [W] },
   timed_run: { group: 'machines', kinds: [W] },
   // w1969: where a timed leg runs, asked before an exclusive bench ticket.

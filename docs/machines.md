@@ -569,7 +569,8 @@ a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched f
   person's orchestrator, as a read-only diagnosis that needs nobody's approval (`ops_worker send` with `diagnose: true`,
   w7289).
   `machine_cleanup` runs a pass now; the dispatcher's call answers at once and its result comes as a `[clean-up]` message
-  (w5278: a pass walks the whole disk, 153 s on m3), other callers wait for it.
+  (w5278: a pass walks the whole disk, 153 s on m3), other callers wait for it. `ffu_slots: ["slot1"]` clears only those
+  released ffu slots (w11640, [ffu-sandboxes.md](ffu-sandboxes.md#named-slots-only-w11640)).
 - **Standing agents** run on a machine and need one ([standing-agents.md](standing-agents.md)): their folder is `agents/<id>` in the daemon's folder
   (`~/.ff-factory/agents/<id>` by default) on that Mac, runs wait (like a full slot) while the machine is offline, and budgets work unchanged.
 
@@ -3657,7 +3658,7 @@ LothDesktop and Beast, not just when BEAST is full").
     `.github/workflows`. A vault token can push the same files from every computer, so placement has nothing to choose.
   - **A 401 over ssh is not a bad login** (w5546): a Windows ssh session with key sign-in cannot read Credential Manager, and
     a Mac's ssh cannot read the login Keychain, so gh there sends no token ("The token in default is invalid", HTTP 401).
-    This still matters for the ops worker's route ([ops-worker.md](ops-worker.md), "Git and GitHub jobs").
+    The ops worker no longer uses a computer's login (w11641; [ops-worker.md](ops-worker.md), "Git and GitHub jobs").
 - **Work that needs a Live view goes to BEAST first** (w1600, Ben, 2026-10-19: "can you prioritize beast for stuff that
   needs live view? live view is often too slow"; the w1466 Siege Carapace view had run at about 3 fps on lothdesktop). A
   Live view streams the sandbox editor's game to a person ([live-view.md](live-view.md)), so the editor's machine sets its

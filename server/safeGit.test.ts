@@ -91,6 +91,8 @@ const NOT_GIT: Record<string, string> = {
   'server/spawnThread.ts|m.cmd': 'whatever execFileOffThread is given: its callers fence git (proc.run), and the lint checks each caller as a spawner (w6077)',
   'server/spawnThread.ts|cmd': 'the same, on the main thread when the spawn thread is off: its callers fence git (proc.run; w6077)',
   'server/spawnThread.ts|s.cmd': 'an agent host (node and its script), started detached by launchDetached for machine/agentHost.ts launchHost, never git (w6639)',
+  'server/githubStep.ts|process.execPath': 'node running server/deployToken.ts, which reads the vault and starts nothing (readToken, w11642)',
+  'server/githubStep.ts|cmd': "git, from scripts/update-steps.ps1 only: the updater's own fetch and pull in the portal's own checkout, a person's or the updater task's run, in no folder a worker writes and never in the daemon (w11642)",
   'server/rerunGuard.ts|trustedGh(': 'gh (resolved from a trusted PATH, w5542)',
   'machine/ownerSecrets.ts|cmd': 'gh auth token (trustedGh, w5548)',
   'server/workerSsh.ts|csc': 'csc.exe of .NET Framework 4 under %WINDIR%\Microsoft.NET by full path (windowsCsc), building the refusing ssh.exe on Windows (w7344)',

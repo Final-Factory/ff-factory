@@ -1,0 +1,1 @@
+- A worker's question that repeats a card the orchestrator already has open to the same person becomes one card with it. The worker keeps waiting on the answer instead of being woken to ask again (w11569).

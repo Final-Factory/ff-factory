@@ -289,6 +289,7 @@ const LIGHT_CHILD_DOES: Record<ToDaemon['type'], boolean> = {
   cleanup_context: true,
   cleanup_now: true,
   cleanup_room: true,
+  ffu_slots_clear: true,
   compact: true,
   daemon_control: true,
   decide: true,
