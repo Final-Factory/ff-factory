@@ -23,6 +23,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { WORK_OPEN, type MediaSummary, type MediaTally, type SessionInfo, type WorkItem } from '../shared/types.ts';
 import type { CleanupRun } from './cleanup.ts';
+import { mediaLockHolder, takeMediaLock } from './mediaLock.ts';
 export type { MediaSummary, MediaTally };
 
 /** The pictures (PNG, JPG, GIF, WebP, SVG) and videos (MP4, M4V, WebM, MOV) the rule removes. */
@@ -149,12 +150,7 @@ const add = (t: MediaTally, bytes: number) => {
   t.bytes += bytes;
 };
 
-/**
- * One pass over the uploads and the review folder: plan, and unless `dryRun` remove, with a tombstone per folder. Deletes
- * only media files (MEDIA_FILE) directly inside `<uploadDir>/<session>/` and `<reviewRoot>/<topic>/` (and that topic's
- * `.preview/`), never a link, a folder or anything else.
- */
-export async function runMediaRetention(o: {
+interface RetentionOptions {
   uploadDir: string;
   reviewRoot: string;
   days: number;
@@ -164,7 +160,30 @@ export async function runMediaRetention(o: {
   dryRun?: boolean;
   /** w11545: this portal's data was split at `at` (ms); `part`: a session with requests in the other portal too. */
   split?: { at: number; part: (s: SessionLike) => boolean };
-}): Promise<MediaRun> {
+}
+
+/**
+ * One pass over the uploads and the review folder: plan, and unless `dryRun` remove, with a tombstone per folder. Deletes
+ * only media files (MEDIA_FILE) directly inside `<uploadDir>/<session>/` and `<reviewRoot>/<topic>/` (and that topic's
+ * `.preview/`), never a link, a folder or anything else.
+ */
+export async function runMediaRetention(o: RetentionOptions): Promise<MediaRun> {
+  if (o.dryRun || !(o.days > 0)) return retentionPass(o);
+  // w11651: never beside another that deletes these files; the next pass does it.
+  const dataDir = path.dirname(o.uploadDir);
+  const release = takeMediaLock(dataDir, 'media clean-up');
+  if (!release) {
+    console.log(`media clean-up: skipped, ${mediaLockHolder(dataDir)} is deleting files`);
+    return retentionPass({ ...o, days: 0 });
+  }
+  try {
+    return await retentionPass(o);
+  } finally {
+    release();
+  }
+}
+
+async function retentionPass(o: RetentionOptions): Promise<MediaRun> {
   const now = o.now ?? Date.now();
   const days = o.days;
   const summary: MediaSummary = { days, removedFiles: 0, freedBytes: 0, inventory: { uploads: { files: 0, bytes: 0 }, review: { files: 0, bytes: 0 } }, keptReferenced: { files: 0, bytes: 0 }, keptYoung: { files: 0, bytes: 0 }, ...(o.dryRun ? { dryRun: true } : {}) };

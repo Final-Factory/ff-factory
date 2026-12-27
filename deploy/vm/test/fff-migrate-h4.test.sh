@@ -462,7 +462,7 @@ out=$(h4 check-files) || fail "check-files failed: $out"
 h4 check-files --missing >/dev/null || fail "check-files --missing failed"
 matches -F -- "$files_js --missing" "$W/node.log" || fail "check-files --missing: $(cat "$W/node.log")"
 in_scope "$files_js --missing"
-for bad in 'check-files x' 'check-files --apply' 'copy-files' 'copy-files --by' 'copy-files --by ben x' 'undo-copy-files' 'undo-copy-files --missing' 'free-originals --apply' 'free-originals --by ben' 'free-originals --apply --by'; do
+for bad in 'check-files x' 'check-files --apply' 'copy-files' 'copy-files --by' 'copy-files --by ben x' 'undo-copy-files' 'undo-copy-files --missing' 'free-originals --apply' 'free-originals --by ben' 'free-originals --apply --by ben' 'free-originals --apply --plan x --by ben' 'free-originals --apply --plan 20261227T050000Z-abc123 --by' 'free-originals --apply --plan 20261227T050000Z-abc123 --by ben --batches 0' 'free-originals --apply --plan 20261227T050000Z-abc123 --by ben --batches'; do
   # shellcheck disable=SC2086 # the words are the arguments
   if out=$(h4 $bad); then fail "'$bad' was accepted"; fi
 done
@@ -470,7 +470,7 @@ for f in migrate-h4.mutating migrate-h4.request; do
   touch "$W/srv/fff/data/$f"
   if out=$(h4 copy-files --by lothsahn); then fail "copy-files ran beside $f"; fi
   if out=$(h4 undo-copy-files --by lothsahn); then fail "undo-copy-files ran beside $f"; fi
-  if out=$(h4 free-originals --apply --by lothsahn); then fail "free-originals --apply ran beside $f"; fi
+  if out=$(h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn); then fail "free-originals --apply ran beside $f"; fi
   rm -f "$W/srv/fff/data/$f"
 done
 out=$(h4 free-originals) || fail "free-originals failed: $out"
@@ -484,11 +484,11 @@ printf '%s\n' "$out" | matches -F "by lothsahn" || fail "copy-files does not say
 h4 undo-copy-files --by lothsahn >/dev/null || fail "undo-copy-files failed"
 matches -F -- "$files_js --undo" "$W/node.log" || fail "undo-copy-files did not undo: $(cat "$W/node.log")"
 in_scope "$files_js --undo"
-out=$(h4 free-originals --apply --by lothsahn) || fail "free-originals --apply failed: $out"
-matches -F -- "$files_js --free-originals" "$W/node.log" || fail "free-originals --apply did not delete: $(cat "$W/node.log")"
-in_scope "$files_js --free-originals"
+out=$(h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn --batches 3) || fail "free-originals --apply failed: $out"
+matches -F -- "$files_js --free-originals 20261227T050000Z-abc123 lothsahn 3" "$W/node.log" || fail "free-originals --apply did not delete: $(cat "$W/node.log")"
+in_scope "$files_js --free-originals 20261227T050000Z-abc123 lothsahn 3"
 ! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "the files commands touched a service: $(cat "$W/sc.log")"
-echo "ok: check-files and free-originals only count; copy-files, undo-copy-files and free-originals --apply need a name, wait for no migration to be pending, and stop nothing"
+echo "ok: check-files and free-originals only count; copy-files, undo-copy-files and free-originals --apply need a name (the last a plan too), wait for no migration to be pending, and stop nothing"
 
 # check-chats, restore-chats and undo-restore-chats (w11564): beside the running portals, from the archive this apply made.
 : >"$W/sc.log"

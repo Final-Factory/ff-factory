@@ -10,12 +10,14 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { AttachmentStore, type AttachmentRecord } from './attachments.ts';
-import { applyH4CopyFiles, checkH4CopyFiles, freeH4Originals } from './h4CopyFiles.ts';
+import { applyH4CopyFiles, checkH4CopyFiles, freeH4Originals, planH4Originals } from './h4CopyFiles.ts';
 import { H4_REPORT, applyH4Split } from './h4FinalFactoryCell.ts';
 import { COPIED_FILE, FREED_SUFFIX, copyH4Files, undoH4Files } from './h4Files.ts';
+import { DUPLICATES_DIR, REMOVED_LOG, reviewNames, type FreePlan } from './h4FreeOriginals.ts';
 import { KEEP_RECORD, KEEP_REQUEST, keepCellFiles, releaseCellFiles, takeKeepRequest } from './h4KeepSettings.ts';
 import { setAppConfig } from './appConfig.ts';
 import { joinH4Cell } from './h4Join.ts';
+import { MEDIA_LOCK, takeMediaLock } from './mediaLock.ts';
 import { TOMBSTONE } from './mediaRetention.ts';
 import { SCRUB_MARKER } from './scrubSecrets.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
@@ -261,97 +263,194 @@ describe('w11564: files a finished split left behind', () => {
     assert.ok(got.grew < 200 * MB, `grew by ${Math.round(got.grew / MB)} MB`);
   });
 
-  /** Frees the originals beside a running main portal. */
-  async function freeBeside(portal: AttachmentStore) {
+  /** Lists, then deletes what the list says beside a running main portal. */
+  async function freeBeside(portal: AttachmentStore, o: Partial<Parameters<typeof freeH4Originals>[2]> = {}) {
+    const plan = o.plan ?? (await planH4Originals(hub, cell)).plan;
     const timer = setInterval(() => void portal.takeImports(), 20);
     try {
-      return await freeH4Originals(hub, cell, { apply: true, pollMs: 5 });
+      return await freeH4Originals(hub, cell, { by: 'lothsahn', pollMs: 5, ...o, plan });
     } finally {
       clearInterval(timer);
     }
   }
-  const NONE = { notInCell: 0, differs: 0, sharedSession: 0, portalNames: 0, gamePlayer: 0 };
-
-  it('frees the originals the cell has too: only counts unless told to, and never what the portal has or names', async () => {
+  const t = (...texts: string[]) => ({ files: texts.length, bytes: texts.join('').length });
+  const planOf = (id: string) => JSON.parse(read(hub, `${DUPLICATES_DIR}/plan-${id}.json`)) as FreePlan;
+  const logged = () => (has(hub, `${DUPLICATES_DIR}/${REMOVED_LOG}`) ? read(hub, `${DUPLICATES_DIR}/${REMOVED_LOG}`).trim().split('\n').map((l) => JSON.parse(l) as { file: string; bytes: number; sha256: string; by: string; plan: string; ids?: string[] }) : []);
+  const withoutPlans = (dir: string) => Object.fromEntries(Object.entries(tree(dir)).filter(([f]) => !f.includes(DUPLICATES_DIR)));
+  /** Final Factory's portal with every file copied and taken in. */
+  async function copied() {
     const store = new AttachmentStore(path.join(cell, 'data'));
     await applyH4CopyFiles(hub, cell);
     await store.takeImports();
+    return store;
+  }
+  const review = (rel: string, text: string, copy: string | false = text) => {
+    put(hub, `review/${rel}`, text);
+    if (copy !== false) put(cell, `review/${rel}`, copy);
+  };
+
+  it('lists the files both have and why others stay, deletes nothing; then deletes just those, and logs each', async () => {
+    const store = await copied();
     put(hub, 'data/transcripts/s-hub.jsonl', shows('h1'));
-    const was = tree(base);
-    const list = await freeH4Originals(hub, cell);
-    assert.deepEqual(tree(base), was, 'the list writes nothing');
-    assert.deepEqual([list.freed, list.pictures.files, list.pictures.kept, list.attachments.records, list.attachments.files, list.attachments.kept], [false, 2, { ...NONE, sharedSession: 1 }, 3, 3, NONE]);
-    assert.equal(list.bytes, 'picture onenobody names me'.length + 'bytes of workbytes of oldbytes of person'.length);
+    const was = withoutPlans(base);
+    const list = await planH4Originals(hub, cell);
+    assert.deepEqual(withoutPlans(base), was, 'the list deletes nothing');
+    assert.deepEqual(list.kinds.pictures, { total: t('picture one', 'nobody names me', 'both', "the portal's own", 'whose?'), free: t('picture one', 'nobody names me'), bytesLinkedElsewhere: 0, kept: { notInCell: t("the portal's own", 'whose?'), sharedSession: t('both') } });
+    assert.deepEqual(list.kinds.attachments.free, t('bytes of work', 'bytes of old', 'bytes of person'));
+    assert.deepEqual(list.kinds.attachments.kept, { notInCell: t('bytes of other', 'bytes of hubs', 'bytes of hidden', 'bytes of player') });
+    assert.equal(list.rollback.needsFreeBytes, list.bytes);
+    assert.ok(list.examples.free.some((e) => e.mainPortalLink === '/api/uploads/s-ff/p1' && e.finalFactoryLink === '/p/final-factory/api/uploads/s-ff/p1'));
 
     const portal = new AttachmentStore(path.join(hub, 'data'));
-    const done = await freeBeside(portal);
-    assert.deepEqual({ ...done, freed: false }, list, 'it does what the list said');
+    const done = await freeBeside(portal, { plan: list.plan });
+    assert.deepEqual([done.removed.pictures, done.removed.attachments, done.bytes, done.left, done.stopped], [list.kinds.pictures.free, list.kinds.attachments.free, list.bytes, t(), undefined]);
+    assert.deepEqual(logged().map((l) => [l.sha256, l.bytes, l.by, l.plan]).sort(), planOf(list.plan).files.map((f) => [f.sha256, f.bytes, 'lothsahn', list.plan]).sort());
     await portal.pruneSoon();
     for (const f of ['s-ff/p1.png', 's-ff/p2.png']) assert.ok(!has(hub, `uploads/${f}`) && has(cell, `uploads/${f}`), f);
     for (const f of ['s-both/b1.png', 's-hub/h1.png', 's-nobody/n1.png', `s-ff/${TOMBSTONE}`]) assert.ok(has(hub, `uploads/${f}`), f);
     for (const n of ['work', 'old', 'person']) assert.ok(!portal.get(id(n)) && !has(hub, blob(`bytes of ${n}`)) && store.get(id(n)) && has(cell, blob(`bytes of ${n}`)), n);
     for (const n of ['other', 'hubs', 'hidden']) assert.ok(portal.get(id(n)) && has(hub, blob(`bytes of ${n}`)), n);
+    assert.ok(!has(hub, MEDIA_LOCK) && !has(cell, MEDIA_LOCK));
 
-    const again = await freeBeside(portal);
-    assert.deepEqual([again.bytes, again.pictures.gone, again.attachments.gone], [0, 2, 3]);
+    const again = await freeBeside(portal, { plan: list.plan });
+    assert.deepEqual([again.bytes, again.batches, again.alreadyGone], [0, 0, 5]);
     // The cell's copy is the only one now.
-    const cellWas = tree(at(cell, 'uploads'));
     assert.deepEqual(undoH4Files(hub, cell), { pictures: 2, attachments: 0, changedSince: 0, onlyCopy: 5 });
     await store.takeImports();
     await store.pruneSoon();
-    assert.deepEqual(Object.keys(cellWas).filter((f) => !has(cell, `uploads/${f}`)).sort(), [path.join('s-both', 'b1.png'), path.join('s-ff', TOMBSTONE)].sort());
     for (const n of ['work', 'old', 'person']) assert.equal(fs.readFileSync(store.pathOf(store.get(id(n))!), 'utf8'), `bytes of ${n}`);
   });
 
-  it('keeps an original whose copy is gone, differs by a byte or was undone, and one the main portal names or shares', async () => {
-    const store = new AttachmentStore(path.join(cell, 'data'));
+  it('keeps an original whose copy is gone, differs by a byte or is a link, and one the main portal names or shares', async () => {
     const index = JSON.parse(read(hub, 'attachments/index.json')) as { records: AttachmentRecord[] };
     // A record of the portal's own with the same content.
     index.records.push({ ...index.records.find((r) => r.id === id('old'))!, id: id('twin'), source: undefined, session: 's-hub' });
     put(hub, 'data/attachments/index.json', index);
-    put(hub, 'data/uploads/s-ff/p3.png', 'copied, then lost');
-    put(hub, 'data/uploads/s-ff/p4.png', 'the portal shows me');
-    await applyH4CopyFiles(hub, cell);
-    assert.equal((await freeH4Originals(hub, cell)).attachments.kept.notInCell, 3, 'copies the cell has not taken in yet do not count');
-    await store.takeImports();
+    for (const [f, text] of [['p3', 'copied, then lost'], ['p4', 'the portal shows me'], ['p5', 'linked back'], ['p6', 'a moved chat shows me']]) put(hub, `data/uploads/s-ff/${f}.png`, text);
+    await copied();
     put(cell, 'data/uploads/s-ff/p1.png', 'picture onE');
     fs.rmSync(at(cell, 'uploads/s-ff/p3.png'));
+    fs.rmSync(at(cell, 'uploads/s-ff/p5.png'));
+    fs.symlinkSync(at(hub, 'uploads/s-ff/p5.png'), at(cell, 'uploads/s-ff/p5.png'));
     put(cell, `data/${blob('bytes of work')}`, 'bytes of wOrk');
     put(hub, 'data/transcripts/s-hub.jsonl', `${JSON.stringify({ text: `/api/uploads/s-ff/p4.png and ${id('person')}` })}\n`);
-    const linked = path.join(base, 'snapshot');
-    fs.linkSync(at(hub, 'uploads/s-ff/p2.png'), linked);
+    put(hub, 'data/transcripts/s-ff.jsonl', shows('p6'));
+    fs.linkSync(at(hub, 'uploads/s-ff/p2.png'), path.join(base, 'snapshot'));
 
-    const portal = new AttachmentStore(path.join(hub, 'data'));
-    const done = await freeBeside(portal);
-    assert.deepEqual([done.pictures.files, done.pictures.bytesLinkedElsewhere, done.pictures.kept], [1, 'nobody names me'.length, { ...NONE, differs: 1, notInCell: 1, sharedSession: 1, portalNames: 1 }]);
-    assert.deepEqual([done.attachments.records, done.attachments.files, done.attachments.kept], [1, 0, { ...NONE, differs: 1, portalNames: 1 }], 'the twin keeps the file');
-    await portal.pruneSoon();
-    for (const f of ['p1', 'p3', 'p4']) assert.ok(has(hub, `uploads/s-ff/${f}.png`), f);
-    for (const n of ['work', 'person', 'twin']) assert.ok(fs.existsSync(portal.pathOf(portal.get(id(n))!)), n);
-
-    put(hub, 'data/uploads/s-ff/p2.png', 'nobody names me');
-    undoH4Files(hub, cell);
-    const undone = await freeH4Originals(hub, cell);
-    assert.deepEqual([undone.bytes, undone.pictures.kept, undone.attachments.kept], [0, NONE, NONE], 'an undone copy frees nothing');
+    const { kinds, examples } = await planH4Originals(hub, cell);
+    assert.deepEqual([kinds.pictures.free, kinds.pictures.bytesLinkedElsewhere], [t('nobody names me'), 'nobody names me'.length]);
+    assert.deepEqual(kinds.pictures.kept, { sharedSession: t('both'), differs: t('picture one'), notInCell: t('copied, then lost', "the portal's own", 'whose?'), portalNames: t('the portal shows me'), copyNotReadable: t('linked back'), movedChatNames: t('a moved chat shows me') });
+    assert.deepEqual(examples.keptForMovedChats.map((e) => e.mainPortalLink), ['/api/uploads/s-ff/p6']);
+    assert.deepEqual([kinds.attachments.free, kinds.attachments.kept.differs, kinds.attachments.kept.portalNames], [t(), t('bytes of work'), t('bytes of person')], 'the twin keeps the file');
   });
 
-  it('frees nothing beside a history it cannot read, and leaves no list behind when the main portal does not answer', async () => {
-    const store = new AttachmentStore(path.join(cell, 'data'));
-    await applyH4CopyFiles(hub, cell);
-    await store.takeImports();
+  it('lists report media of Final Factory\'s requests, never what the main portal has or names', async () => {
+    put(cell, 'data/work.json', { seq: 100, items: [{ ...WORK.items[1], reviewTopics: ['belts'] }] });
+    put(hub, 'data/work.json', { seq: 100, items: [{ ...WORK.items[0], reviewTopics: ['shared-look'] }] });
+    review('w91-look/a.png', 'free');
+    review('w91-look/.preview/b.webm.mp4', 'preview');
+    review('belts/c.png', 'by its topic');
+    review('w91-look/named one.png', 'named');
+    review('w91-look/link.png', 'linked');
+    review('w91-more/d.png', 'folder named');
+    review('w91-look/changed.png', 'one', 'two');
+    review('w91-look/only.png', 'only here', false);
+    review('w90-look/e.png', 'the portal\'s');
+    review('shared-look/f.png', 'the portal\'s too');
+    review('mystery/g.png', 'whose');
+    review(`w91-look/${TOMBSTONE}`, '{}');
+    put(hub, 'data/transcripts/s-hub.jsonl', `${JSON.stringify({ text: '![x](/srv/fff/review/w91-look/named one.png) and /srv/fff/projects/final-factory/review/w91-look/a.png, see review/w91-more/' })}\n`);
+    put(hub, 'data/reports/r2/rev-1.md', `![y](/api/image?path=${encodeURIComponent('/srv/fff/review/w91-look/link.png')})`);
+    const { kinds, plan } = await planH4Originals(hub, cell);
+    assert.deepEqual(planOf(plan).files.filter((f) => f.kind === 'review').map((f) => f.rel).sort(), ['belts/c.png', 'w91-look/.preview/b.webm.mp4', 'w91-look/a.png']);
+    assert.deepEqual(kinds.review.kept, { portalNames: t('named', 'linked', 'folder named'), differs: t('one'), notInCell: t('only here'), sharedSession: t("the portal's", "the portal's too"), unknownOwner: t('whose') });
+    const done = await freeBeside(new AttachmentStore(path.join(hub, 'data')), { plan });
+    assert.deepEqual(done.removed.review, kinds.review.free);
+    assert.ok(!fs.existsSync(path.join(hub, 'review/w91-look/a.png')) && fs.existsSync(path.join(cell, 'review/w91-look/a.png')) && fs.existsSync(path.join(hub, 'review/w91-look/link.png')));
+  });
+
+  it('reads a review path out of a text as widely as it can', () => {
+    const names = reviewNames(new Set(['w1-a/shot.png.', 'w2-b', 'w3-c/long', 'w4-d/clip.webm:12', 'w']));
+    for (const f of ['w1-a/shot.png', 'w2-b/x/y.png', 'w3-c/long name.png', 'w4-d/clip.webm', 'w4-d/.preview/clip.webm.mp4']) assert.ok(names(f), f);
+    for (const f of ['w1-a/other.png', 'w2-bb/x.png', 'w5/x.png']) assert.ok(!names(f), f);
+  });
+
+  it('works in batches, leaves what the main portal names since, and stops at the first file that is not as planned', async () => {
+    for (const n of [1, 2, 3, 4, 5]) review(`w91-look/${n}.png`, `shot ${n}`);
+    const portal = new AttachmentStore(path.join(hub, 'data'));
+    const { plan } = await planH4Originals(hub, cell);
+    const left = () => [1, 2, 3, 4, 5].filter((n) => fs.existsSync(path.join(hub, `review/w91-look/${n}.png`)));
+    const one = await freeBeside(portal, { plan, batch: { bytes: 1000, files: 2 } });
+    assert.deepEqual([one.batches, one.removed.review, one.left, left()], [1, t('shot 1', 'shot 2'), t('shot 3', 'shot 4', 'shot 5'), [3, 4, 5]]);
+    put(hub, 'data/transcripts/s-hub.jsonl', `${JSON.stringify({ text: 'review/w91-look/3.png' })}\n`);
+    put(cell, 'review/w91-look/4.png', 'shot X');
+    const two = await freeBeside(portal, { plan, batches: 9, batch: { bytes: 6, files: 9 } });
+    assert.deepEqual([two.namedSince, two.bytes, two.stopped?.file, left()], [1, 0, path.join(hub, 'review/w91-look/4.png'), [3, 4, 5]]);
+    // Both changed alike: not what was planned either.
+    put(hub, 'review/w91-look/4.png', 'shot X');
+    assert.match((await freeBeside(portal, { plan })).stopped!.why, /since the plan/);
+    fs.rmSync(path.join(cell, 'review/w91-look/4.png'));
+    assert.match((await freeBeside(portal, { plan })).stopped!.why, /no such file/);
+    assert.deepEqual(left(), [3, 4, 5]);
+    assert.equal(logged().length, 2);
+  });
+
+  it('lists identical chats and never deletes one', async () => {
+    for (const root of [hub, cell]) {
+      put(root, 'home/.claude/projects/-w/c1.jsonl', 'the same chat');
+      put(root, 'data/transcripts/s-same.jsonl', 'same\n');
+    }
+    put(hub, 'home/.claude/projects/-w/c2.jsonl', 'chat a');
+    put(cell, 'home/.claude/projects/-w/c2.jsonl', 'chat b');
+    const list = await planH4Originals(hub, cell);
+    assert.deepEqual([list.chats.files, list.chats.deleted], [2, 0]);
+    assert.deepEqual(planOf(list.plan).chats.map((c) => [c.rel, c.sha256]), [['home/.claude/projects/-w/c1.jsonl', shaOf('the same chat')], ['data/transcripts/s-same.jsonl', shaOf('same\n')]]);
+    await freeBeside(new AttachmentStore(path.join(hub, 'data')), { plan: list.plan });
+    assert.ok(fs.existsSync(path.join(hub, 'home/.claude/projects/-w/c1.jsonl')) && has(hub, 'transcripts/s-same.jsonl'));
+  });
+
+  it('deletes nothing beside another clean-up, a history it cannot read, a damaged plan or a main portal that does not answer', async () => {
+    await copied();
+    const { plan } = await planH4Originals(hub, cell);
+    const was = withoutPlans(hub);
+    const free = (o = {}) => freeH4Originals(hub, cell, { plan, by: 'ben', waitMs: 30, pollMs: 5, ...o });
+    for (const root of [hub, cell]) {
+      const release = takeMediaLock(path.join(root, 'data'), 'media clean-up')!;
+      await assert.rejects(free(), /media clean-up .* is deleting files/);
+      release();
+    }
     put(hub, 'data/transcripts/s-hub.jsonl.gz', 'not a gz');
-    const was = tree(hub);
-    assert.equal((await freeH4Originals(hub, cell)).unreadableHistories, 1);
-    await assert.rejects(freeH4Originals(hub, cell, { apply: true }), /do not unpack/);
-    assert.deepEqual(tree(hub), was);
+    assert.equal((await planH4Originals(hub, cell)).unreadableHistories, 1);
+    await assert.rejects(free(), /do not unpack/);
     fs.rmSync(at(hub, 'transcripts/s-hub.jsonl.gz'));
-    await assert.rejects(freeH4Originals(hub, cell, { apply: true, waitMs: 30, pollMs: 5 }), /is it running/);
+    await assert.rejects(free({ plan: '../../x' }), /no plan's id/);
+    const bad = planOf(plan);
+    const out = '20260101T000000Z-bbbbbb';
+    put(hub, `data/${DUPLICATES_DIR}/plan-${out}.json`, { ...bad, id: out, files: [{ ...bad.files[0], rel: '../state.json' }] });
+    await assert.rejects(free({ plan: out }), /damaged/);
+    assert.deepEqual(withoutPlans(hub), was);
+    await assert.rejects(free(), /is it running/);
     assert.deepEqual(fs.readdirSync(at(hub, 'attachments/import')), []);
-    assert.ok(new AttachmentStore(path.join(hub, 'data')).get(id('work')));
+    assert.ok(new AttachmentStore(path.join(hub, 'data')).get(id('work')) && has(hub, blob('bytes of work')) && !has(hub, MEDIA_LOCK));
     // While the list waits, neither an undo nor a rollback runs.
     put(hub, `data/attachments/import/x${FREED_SUFFIX}/list.json`, { forget: [] });
     assert.throws(() => undoH4Files(hub, cell), /in a few minutes/);
     assert.throws(() => joinH4Cell(hub, cell, { onCopy: true }), /has not yet dropped/);
+  });
+
+  it('one holds the deletion lock at a time; a dead or old holder does not keep it', () => {
+    const dir = at(hub, '');
+    const release = takeMediaLock(dir, 'one')!;
+    assert.equal(takeMediaLock(dir, 'two'), undefined);
+    release();
+    put(hub, `data/${MEDIA_LOCK}`, { who: 'dead', pid: spawnSync(process.execPath, ['-e', '0']).pid, at: new Date().toISOString() });
+    const next = takeMediaLock(dir, 'two')!;
+    release(); // the first one's again: not its lock any more
+    assert.ok(has(hub, MEDIA_LOCK));
+    next();
+    put(hub, `data/${MEDIA_LOCK}`, { who: 'old', pid: process.pid, at: new Date(Date.now() - 7 * 3_600_000).toISOString() });
+    takeMediaLock(dir, 'three')!();
+    assert.ok(!has(hub, MEDIA_LOCK));
   });
 
   it('refuses, writing nothing, without a marked split; the command prints counts, and names only when asked', () => {
@@ -363,10 +462,14 @@ describe('w11564: files a finished split left behind', () => {
     const originals = JSON.parse(run('--originals').stdout);
     assert.deepEqual([originals.action, originals.freed, originals.bytes], ['free-originals', false, 0]);
     assert.equal(run('--apply', '--undo').status, 2);
+    assert.equal(run('--free-originals').status, 2);
+    assert.equal(run('--free-originals', originals.plan, 'ben', '0').status, 2);
+    assert.equal(run('--free-originals', '20260101T000000Z-aaaaaa', 'ben').status, 1);
+    assert.deepEqual(JSON.parse(run('--free-originals', originals.plan, 'ben').stdout).left, { files: 0, bytes: 0 });
     assert.ok(!has(cell, COPIED_FILE));
     fs.rmSync(at(hub, H4_REPORT));
     const was = tree(base);
-    for (const flag of ['--apply', '--undo', '--originals', '--free-originals']) assert.equal(run(flag).status, 1);
+    for (const flag of [['--apply'], ['--undo'], ['--originals'], ['--free-originals', originals.plan, 'ben']]) assert.equal(run(...flag).status, 1);
     assert.deepEqual(tree(base), was);
   });
 
@@ -503,8 +606,9 @@ describe('w11564: a new split and its rollback', () => {
     await store.takeImports();
     const portal = new AttachmentStore(path.join(hub, 'data'));
     const timer = setInterval(() => void portal.takeImports(), 20);
-    const done = await freeH4Originals(hub, cell, { apply: true, pollMs: 5 }).finally(() => clearInterval(timer));
-    assert.ok(done.pictures.files >= 2 && done.attachments.records === 3, JSON.stringify(done));
+    const { plan } = await planH4Originals(hub, cell);
+    const done = await freeH4Originals(hub, cell, { plan, by: 'ben', pollMs: 5 }).finally(() => clearInterval(timer));
+    assert.ok(done.removed.pictures.files >= 2 && done.removed.attachments.files === 3 && !done.stopped, JSON.stringify(done));
     await portal.pruneSoon();
     fileWrites.settleSync();
     assert.ok(!has(hub, 'uploads/s-ff/p1.png') && !has(hub, blob('bytes of work')));

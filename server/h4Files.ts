@@ -131,7 +131,7 @@ async function pieces(file: string, lines: boolean, each: (text: string) => void
   const endOf = (b: Buffer) => {
     if (lines) return b.lastIndexOf(LINE) + 1;
     let i = b.length;
-    while (i > 0 && /[\w/-]/.test(String.fromCharCode(b[i - 1]))) i--;
+    while (i > 0 && /[\w/.%-]/.test(String.fromCharCode(b[i - 1]))) i--;
     return i;
   };
   let held: Buffer[] = [];
@@ -155,9 +155,15 @@ const ownCopy = (s: string) => Buffer.from(s, 'latin1').toString('latin1');
 interface Named {
   pictures: Set<string>;
   attachments: Set<string>;
+  /** Report media: what follows `review/` in a path or a link, as latin1 text of its bytes. Only when asked for. */
+  review?: Set<string>;
   /** With where each was found first: a request, a waiting card or a chat. */
   recent: Map<string, string>;
 }
+
+/** A path or link into a review folder, `/` written as %2F in a link; never one into Final Factory's own folder. */
+const REVIEW_REF = /(?:(?<=%2F)|(?<![a-z0-9-]))review(?:\/|%2F)([^\s"'`\\<>()|?&#*,;[\]{}]{1,400})/gi;
+const CELL_REVIEW = /projects(?:\/|%2F)final-factory(?:\/|%2F)_?$/i;
 
 /** `since`: a transcript's events from then on (`"t"`, their time) name recent files. */
 function scan(text: string, sid: string | undefined, named: Named, since: string) {
@@ -189,6 +195,12 @@ function scan(text: string, sid: string | undefined, named: Named, since: string
   };
   for (const m of text.matchAll(/(?<![a-z0-9_])att_[a-z0-9]{12}(?![a-z0-9])/g)) add(named.attachments, m[0], m.index);
   for (const m of text.matchAll(/\/api\/uploads\/([\w-]+)\/([\w-]+)/g)) add(named.pictures, `${m[1]}/${m[2]}`, m.index);
+  if (named.review) {
+    for (const m of text.matchAll(REVIEW_REF)) {
+      if (CELL_REVIEW.test(text.slice(Math.max(0, m.index - 40), m.index))) continue;
+      named.review.add(ownCopy(m[1].replace(/%([0-9a-f]{2})/gi, (_, h: string) => String.fromCharCode(parseInt(h, 16)))));
+    }
+  }
   if (!sid) return;
   // A transcript event's pictures: "images":[{ id, mediaType }]. Inside a text it would be written \"images\".
   for (let i = text.indexOf('"images":['); i >= 0; ) {
@@ -207,15 +219,23 @@ function scan(text: string, sid: string | undefined, named: Named, since: string
 
 const CLOSED: readonly WorkStatus[] = ['merged', 'done', 'rejected', 'cancelled'];
 
-/** Every picture (`<session>/<id>`) and attachment id a portal's chats, requests and reports name. */
-export async function references(cellData: string, now: Date) {
-  const named: Named = { pictures: new Set(), attachments: new Set(), recent: new Map() };
+/** Folders of a portal's data, beside chats and reports, whose text may name report media. */
+const MORE_TEXT = ['orchestrator-memory', 'orchestrator-inbox', 'cell-requests', 'cell-results'];
+
+/**
+ * Every picture (`<session>/<id>`) and attachment id a portal's chats, requests and reports name; with `review`, report media
+ * too. `moved` says which chats are the other portal's now: what they name is kept apart, in the result's `moved`.
+ */
+export async function references(cellData: string, now: Date, o: { review?: boolean; moved?: (sid: string) => boolean } = {}) {
+  const none = (): Named => ({ pictures: new Set(), attachments: new Set(), recent: new Map(), ...(o.review ? { review: new Set<string>() } : {}) });
+  const named = none();
+  const moved = none();
   const since = new Date(now.getTime() - RECENT_DAYS * 86_400_000).toISOString();
   let unreadable = 0;
   const read = async (file: string, sid?: string) => {
     if (plainSize(file) === undefined) return;
     try {
-      await pieces(file, sid !== undefined, (text) => scan(text, sid, named, since));
+      await pieces(file, sid !== undefined, (text) => scan(text, sid, sid !== undefined && o.moved?.(sid) ? moved : named, since));
     } catch (e) {
       // A damaged .gz; what came before the damage counts.
       if (!(e as NodeJS.ErrnoException).code?.startsWith('Z_')) throw e;
@@ -230,6 +250,13 @@ export async function references(cellData: string, now: Date) {
   for (const f of entries(cellData, 'files')) if (f.endsWith('.json') && f !== COPIED_FILE) await read(path.join(cellData, f));
   const reports = path.join(cellData, 'reports');
   for (const r of entries(reports, 'dirs')) for (const f of entries(path.join(reports, r), 'files')) if (/\.(json|md)$/.test(f)) await read(path.join(reports, r, f));
+  if (o.review) {
+    const walk = async (dir: string): Promise<void> => {
+      for (const f of entries(dir, 'files')) if (/\.(json|jsonl|md|txt)$/.test(f)) await read(path.join(dir, f));
+      for (const d of entries(dir, 'dirs')) await walk(path.join(dir, d));
+    };
+    for (const d of MORE_TEXT) await walk(path.join(cellData, d));
+  }
   // Open requests and waiting cards name recent files, however old the name is.
   const json = (f: string) => (lstat(path.join(cellData, f)) ? JSON.parse(fs.readFileSync(path.join(cellData, f), 'utf8')) : {}) as { items?: WorkItem[]; sessions?: SessionInfo[] };
   const live: [string, unknown][] = [
@@ -242,7 +269,7 @@ export async function references(cellData: string, now: Date) {
     // A request says more than a chat.
     for (const ref of [...open.pictures, ...open.attachments]) named.recent.set(ref, where);
   }
-  return { ...named, unreadable };
+  return { ...named, moved, unreadable };
 }
 
 // ---------------------------------------------------------------- the plan
