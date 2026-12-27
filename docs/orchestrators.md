@@ -789,7 +789,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
      orchestrator turn `noBuildWork` (no build or test work), `noLoadTests` (no load, stress, soak or CPU-saturation test)
      or `noGpuWork` (no Unity editor, game player, player build, window, capture or timed run; CPU builds, tests and FFU
      work still go) `on` or `off` for a computer with a `why` (quote the person's words when a person asked), or back to its
-     `default` (LothLaptop: noLoadTests and noGpuWork; BEAST: noLoadTests). It persists across portal restarts, is logged with
+     `default` (LothLaptop: noLoadTests and noGpuWork, both set off since 2026-12-19, w9857: dedicated GPU only; BEAST: noLoadTests). It persists across portal restarts, is logged with
      who and why, steers only new work and never ends a running worker; `list_machines` shows them for every computer,
      and `machine_settings` with only `machine` reads them back ([machines.md](machines.md), "A computer's work settings").
      **`noNewHeavyWork`** (w11267) keeps new heavy work (FFU or Unity builds, editors, play, timings) off a computer while light

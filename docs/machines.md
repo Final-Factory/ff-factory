@@ -2843,6 +2843,9 @@ visible to you"). Each computer has these three settings and `noNewHeavyWork` (b
 Defaults hold where nothing is set (`shared/workSettings.ts` `WORK_SETTING_DEFAULTS`, so no hand step is needed after a
 deploy): LothLaptop has noLoadTests and noGpuWork on (its integrated GPU; it overheated under load, w8413), BEAST has
 noLoadTests on (lothsahn: "Avoid load tests on beast as it has a failing CPU"). No computer has noBuildWork by default.
+On LothLaptop both defaults have been turned off with `machine_settings` since 2026-12-19 (w9857; lothsahn: "Leave it off;
+dedicated-GPU load tests are fine there"): timed runs and load tests may go there on its dedicated GPU, never its integrated
+one. BEAST still takes no load tests.
 
 **noNewHeavyWork** (w11267) keeps new heavy work off a computer while light agents still start there. Heavy work is what the
 settings above call build and test work, GPU work or a load test (`shared/capacity.ts` `heavyWorkOf`): an FFU checkout, a game
