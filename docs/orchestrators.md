@@ -2083,6 +2083,12 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
     of first gates of its priority (it passes about 9 times in 10 and in less time). Every 4th place stays the oldest's. The
     queue reads this from GitHub (`onceGreen` in `server/repoCi.ts`), so a wait that was cleared and set again keeps it.
     It changes the order only: the run on today's trunk is still made.
+  - *What clears the mark (w11660):* a commit of the worker's own (a merge of the trunk they pushed themselves included), or a
+    gate that failed on the pull request's own content. The queue's merges of the trunk never do, nor a gate that failed on the
+    trunk's own break: one a trunk-red hold recorded, also when it finished after the hold cleared (`lateRuns`). A break only
+    one pull request failed on makes no hold, so it still clears the mark.
+  - *In the log (w11660):* each `admit` line ends with why it was picked: `; picked over <pull request>: ` and `main fix`,
+    `recheck`, `priority`, `green before`, `longest waiting`, `fairness place` (the oldest's 4th place) or `overlap pass-over`.
   - *A place for those held back:* while frantic runs, trunk fixes or queued rechecks have the places, one clock runs over all
     of them (`aloneSince`). After 45 min with a frantic run or trunk fix waiting, 30 min with rechecks alone, one held-back PR
     is admitted at a time; queued rechecks no longer use that place up. (On 2026-12-24 nothing held back was admitted from

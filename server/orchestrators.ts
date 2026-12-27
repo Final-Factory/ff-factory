@@ -8433,6 +8433,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return this.allCiHolds().some(({ h, holderOpen }) => holderOpen && !h.cleared && h.repo.toLowerCase() === repo.toLowerCase());
   }
 
+  /** w11660: the pull request gate runs of `repo` that failed on a break of the trunk, by its trunk-red holds (cleared ones a week). */
+  trunkBreakRuns(repo: string): Set<number> {
+    const r = repo.toLowerCase();
+    return new Set(this.allCiHolds().flatMap(({ h }) => (h.kind === 'trunk-red' && h.trunk && h.repo.toLowerCase() === r ? [...h.trunk.runs, ...(h.trunk.lateRuns ?? [])] : [])));
+  }
+
   getCiQueue(repo: string): CiQueueState | undefined {
     return this.store.settings.ciQueue?.[repo.toLowerCase()];
   }
