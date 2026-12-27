@@ -40,10 +40,14 @@ export const isChild = (cfg: ChildCfg): boolean => !!cfg.parentAdmission;
 /**
  * How far this computer holds its projects to the two rules (its own daemon.json `childFenceMode` and `childGithubMode`, copied
  * into each child's; nothing a cell sends reaches either): "on" does what this file says, "warn" (unset, or a value it does not
- * know) changes nothing for a run and logs what "on" would have done. Unset is "warn" until the live projects are ready.
+ * know) changes nothing for a run and logs what "on" would have done, "off" changes nothing and logs nothing (w11556). Unset is
+ * "warn" until the live projects are ready.
  */
-export type ChildRuleMode = 'warn' | 'on';
-export const childRuleMode = (v: unknown): ChildRuleMode => (typeof v === 'string' && v.trim().toLowerCase() === 'on' ? 'on' : 'warn');
+export type ChildRuleMode = 'off' | 'warn' | 'on';
+export function childRuleMode(v: unknown): ChildRuleMode {
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  return s === 'on' || s === 'off' ? s : 'warn';
+}
 const RULE_KEYS = ['childFenceMode', 'childGithubMode'] as const;
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 /**
@@ -78,7 +82,7 @@ export const lendsNoLogin = (cfg: ChildCfg & ChildRuleCfg): boolean => isChild(c
 /** The start-up line that says which rules hold; undefined in a daemon that is no child. */
 export function childRulesLine(cfg: ChildCfg & ChildRuleCfg): string | undefined {
   if (!isChild(cfg)) return undefined;
-  const say = (v: unknown) => `${childRuleMode(v)}${v === undefined ? ' (the default)' : childRuleMode(v) === 'warn' && v !== 'warn' ? ` (daemon.json says ${JSON.stringify(v)}, which is not "on" or "warn")` : ''}`;
+  const say = (v: unknown) => `${childRuleMode(v)}${v === undefined ? ' (the default)' : childRuleMode(v) === 'warn' && v !== 'warn' ? ` (daemon.json says ${JSON.stringify(v)}, which is not "on", "warn" or "off")` : ''}`;
   return `project rules: every run fenced: ${isLightChild(cfg) ? say(cfg.childFenceMode) : 'not for a full-profile project'}; the computer's GitHub login never lent: ${say(cfg.childGithubMode)} (w11548)`;
 }
 
@@ -321,6 +325,7 @@ const LIGHT_CHILD_DOES: Record<ToDaemon['type'], boolean> = {
   daemon_control: true,
   decide: true,
   disk_usage_now: true,
+  computer_files_now: true,
   ffu_slot_count: true,
   fs: true,
   gh_app_tokens: true,
@@ -382,6 +387,8 @@ export function refusalReply(msg: ToDaemon, why: string): Record<string, unknown
       return { type: 'steam_start_result', id: msg.id, ok: false, state: 'refused', text: why };
     case 'steam_upload':
       return { type: 'steam_upload_state', id: msg.id, state: 'failed', error: why };
+    case 'computer_files_now':
+      return { type: 'computer_files_result', id: msg.id, ok: false, error: why };
     case 'claude_smoke':
       return { type: 'claude_smoke_result', id: msg.id, ok: false, error: why };
     case 'unity':

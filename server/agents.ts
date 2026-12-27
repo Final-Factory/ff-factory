@@ -53,7 +53,7 @@ import { WORK_LIVE_LABEL, queuedNeeds, WORK_LIVE_STATES, asksAPerson, benchWaitO
 import { prsIn, reportTail, whoOf, type NeedsYouWait } from './needsYou.ts';
 import { declineMatches, declineNotes } from './declines.ts';
 import { addedLines, asksLookOk, decidedRefusal, notesSettle, personNotes, quoteCovered, quotedPhrases, relatedRequests, settledRefusal } from './priorDecisions.ts';
-import { isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
+import { authRefused, isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { ciWaitGates } from './resumable.ts';
 import { sweepEnded } from './heavyWork.ts';
 import { findWork, missingWork, unreadWork } from './peerLedger.ts';
@@ -894,7 +894,11 @@ export function benchTopPriority(open: readonly WorkItem[], served: ReadonlySet<
 }
 
 /** What a process runs on once its vault entry is gone (w10805, `tokenGone`). */
-const GONE_ACCOUNT = 'an account that was removed, disabled or is no longer lent to this project';
+const goneAccount = (account: string) => `${onGoogle(account) ? 'a Google sign-in (Antigravity)' : 'a Claude account'} that was removed, disabled or is no longer lent to this project`;
+/** Whether a session's account key is a Google sign-in's (Antigravity), not a Claude token's. */
+const onGoogle = (account: string | undefined) => !!account?.startsWith('agy:');
+/** A turn that ended on Google refusing the sign-in itself, as `authRefused` is for Claude. */
+const GOOGLE_REFUSED = /invalid_grant|unauthenticated|\b(not|no longer) (logged|signed) in\b/i;
 
 /** w8934: why an owner's worker a member now drives restarts without the right to change FF Factory's own repository. */
 const OWNER_ONLY_MOVE = 'its process may change FF Factory\'s own repository and a member of Final Factory now drives it, so it restarts without that before this turn (w8934)';
@@ -1004,6 +1008,8 @@ export class Agents {
    * disabled, or taken back by the hub when its owner stopped lending it here. Wired by index.ts (Vault.gone).
    */
   tokenGone?: (account: string) => boolean;
+  /** Whether the vault entry of a process's account was given a new value since the process started (w11675, Vault.currentKey). */
+  tokenReplaced?: (account: string) => boolean;
   /** Whether a person has a Claude pool (Vault.hasClaudeFor), checked before the pool setting names them (w1717); wired by index.ts. */
   hasPool?: (userId: string) => boolean;
   /**
@@ -5247,26 +5253,19 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (unusable) return `its process runs on ${unusable}, which the Claude token pool skips for every new job, so it restarts on its person's usable account before this turn (w1375)`;
     // w10804: live idle agy worker whose current Google sign-in is now capped/unhealthy rotates to another free Google sign-in.
     if (i.account?.startsWith('agy:') && !isMidTurn(i)) {
-      if (this.tokenGone?.(i.account)) return `its process runs on ${GONE_ACCOUNT}, so it restarts on one its person may use before this turn (w10805)`;
-      const ctx = vaultContext();
-      const fp = i.account.slice(4);
-      const cur = ctx?.vault.agySignIns?.().find((x) => x.entry.fingerprint === fp);
-      if (cur && ctx) {
-        const curHeld = ctx.agyHeld?.(cur.entry.name) || ctx.agyInfo?.(cur.entry.name)?.unhealthy;
-        if (curHeld) {
-          const wantPerson = this.tokenUserOf(i.id) ?? i.ranFor ?? i.requestedBy?.userId;
-          const poolPref = wantPerson ? (ctx.poolOf?.(wantPerson) ?? wantPerson) : undefined;
-          const next = this.cachedPickAgy(ctx, wantPerson, poolPref);
-          if (next?.entry && next.entry.name !== cur.entry.name) {
-            return `its Google sign-in ${cur.entry.name} is unavailable (${curHeld.why}), so it rotates to ${next.entry.name} before this turn (w10804)`;
-          }
-        }
-      }
+      if (this.tokenGone?.(i.account)) return `its process runs on ${goneAccount(i.account)}, so it restarts on one its person may use before this turn (w10805)`;
+      const person = this.tokenUserOf(i.id) ?? i.ranFor ?? i.requestedBy?.userId;
+      const withdrawn = this.googleWithdrawn(i.account, person);
+      if (withdrawn) return `${withdrawn}, so it restarts on one they may use before this turn (w11675)`;
+      const held = this.googleHeld(i.account, person);
+      if (held) return `${held} before this turn (w10804)`;
     }
+    const replaced = isMidTurn(i) ? undefined : this.replacedMove(i);
+    if (replaced) return replaced;
     if (!i.ranFor) return undefined;
     const want = this.tokenUserOf(i.id) ?? i.requestedBy?.userId;
     if (!want) return undefined;
-    if (!isSamePerson(want, i.ranFor)) return `its process runs on ${i.ranFor}'s Claude tokens and its requests are ${want}'s now, so it restarts on ${want}'s before this turn (w1076)`;
+    if (!isSamePerson(want, i.ranFor)) return `its process runs on ${i.ranFor}'s ${onGoogle(i.account) ? 'Google sign-in' : 'Claude tokens'} and its requests are ${want}'s now, so it restarts on ${want}'s before this turn (w1076)`;
     // w10192: restart at a turn boundary when the session's GitHub attribution person changed (e.g. a reused session taking
     // another person's request, or an unattributed request approved by another owner), or when a session started on the
     // neutral fallback before its person's GitHub identity finished probing.
@@ -5285,6 +5284,37 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return `its process runs on ${owner}'s Claude pool and ${want}'s work runs on ${poolWords(pool, want, true)} now (their pool setting), so it restarts there before this turn (w1717)`;
   }
 
+  /** w10804: a Google sign-in that is capped or unhealthy, while another one `person` may use has room. */
+  private googleHeld(account: string, person: string | undefined): string | undefined {
+    const ctx = vaultContext();
+    const fp = (ctx?.vault.currentKey?.(account) ?? account).slice(4);
+    const cur = ctx?.vault.agySignIns?.().find((x) => x.entry.fingerprint === fp);
+    const held = cur && (ctx!.agyHeld?.(cur.entry.name) || ctx!.agyInfo?.(cur.entry.name)?.unhealthy);
+    if (!cur || !held) return undefined;
+    const next = this.cachedPickAgy(ctx!, person, person ? (ctx!.poolOf?.(person) ?? person) : undefined);
+    if (!next?.entry || next.entry.name === cur.entry.name) return undefined;
+    return `its Google sign-in ${cur.entry.name} is unavailable (${held.why}), so it rotates to ${next.entry.name}`;
+  }
+
+  /** w11675: a Google sign-in still in the vault that `person` may not use any more: its owner stopped sharing it, or their pool setting left it (what w1717 is for a Claude token). */
+  private googleWithdrawn(account: string, person: string | undefined): string | undefined {
+    const vault = onGoogle(account) && person ? vaultContext()?.vault : undefined;
+    if (!vault || vault.agyServes?.(account, person!, this.poolOf(person!)) !== false) return undefined;
+    return `its process runs on Google sign-in ${vault.accountEntry(account)?.name}, which ${person} may not use any more (no longer shared with them, or not in the pool their setting names)`;
+  }
+
+  /**
+   * w11675: a rotated vault entry is the same account, so a process on its earlier value goes on: Google honours the value it
+   * was refreshed from. A person may also rotate an entry because the old value was revoked: once a turn ended on it being
+   * refused, the process restarts on the new one.
+   */
+  private replacedMove(i: SessionInfo): string | undefined {
+    if (!i.account || !this.tokenReplaced?.(i.account)) return undefined;
+    const said = (i.lastResult || i.statusDetail || '').trim();
+    if (!authRefused(said) && !(onGoogle(i.account) && said.length <= 400 && GOOGLE_REFUSED.test(said))) return undefined;
+    return `its process started with an earlier value of its ${onGoogle(i.account) ? 'Google sign-in' : 'Claude token'}, which was refused, so it restarts on the new one before this turn (w11675)`;
+  }
+
   /**
    * Why an idle orchestrator's process must restart on another Claude pool before its next message (w1717): its person's
    * pool setting (the dispatcher's: the system payer's, unless it is pinned to its own token) names another pool than the
@@ -5295,6 +5325,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const i = s.info;
     if (!s.live || isMidTurn(i) || !i.account) return undefined;
     const owner = this.orchestrators.ownerOf(i);
+    // w11675: a dispatcher on a Google sign-in is not on a Claude pool: dispatcherAccountMove, which knows Claude tokens only,
+    // called its account "no longer in the vault" and restarted it before every message.
+    if (!owner && i.orchestratorRole === 'dispatcher' && onGoogle(i.account)) {
+      if (this.tokenGone?.(i.account)) return `its process runs on ${goneAccount(i.account)}, so it restarts on one it may use before this message (w10805)`;
+      const held = this.cfg.orchestrator.agySignIn ? undefined : this.googleHeld(i.account, this.identity.systemPayer().userId);
+      return held ? `${held} before this message (w10804)` : this.replacedMove(i);
+    }
     // w5921: the dispatcher follows its own config (a pinned token, one person's pool, or the payer's), and moves within its
     // pool off a token that is out; index.ts reads the vault for it.
     if (!owner && i.orchestratorRole === 'dispatcher' && this.dispatcherAccountMove) {
@@ -5313,7 +5350,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const person = owner?.userId ?? (dispatcherOwnAccount(this.cfg) ? undefined : this.identity.systemPayer().userId);
     if (!person) return undefined;
     // w10805: also when no other account has room: it then waits, as a new start would, and never goes on with a withdrawn one.
-    if (owner && this.tokenGone?.(i.account)) return `its process runs on ${GONE_ACCOUNT}, so it restarts on one it may use before this message (w10805)`;
+    if (owner && this.tokenGone?.(i.account)) return `its process runs on ${goneAccount(i.account)}, so it restarts on one it may use before this message (w10805)`;
+    // Not under config orchestrator.agySignIn, which is every coordinator's sign-in: the restart would land on it again.
+    const withdrawn = owner && !this.cfg.orchestrator.agySignIn && this.googleWithdrawn(i.account, this.poolOf(person)); // as coordinatorAgy picks: for the pool's person
+    if (withdrawn) return `${withdrawn}, so it restarts on one they may use before this message (w11675)`;
+    const replaced = this.replacedMove(i);
+    if (replaced) return replaced;
     const pool = this.poolOf(person);
     // w1745: its token is out (used up, refused by Claude, or retired) and the pool its work runs on has a token that is not:
     // it restarts there before this message.
@@ -5395,7 +5437,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private personPoolMove(s: SessionHandle): string | undefined {
     const person = this.orchestrators.ownerOf(s.info)?.userId;
     if (!person || !s.info.account) return undefined;
-    if (this.tokenGone?.(s.info.account)) return `its process runs on ${GONE_ACCOUNT} (w10805)`;
+    if (this.tokenGone?.(s.info.account)) return `its process runs on ${goneAccount(s.info.account)} (w10805)`;
     const pool = this.poolOf(person);
     const on = this.tokenOwner?.(s.info.account);
     if (!on || isSamePerson(on, pool) || this.tokenServes?.(s.info.account, person)) return undefined;
@@ -11784,6 +11826,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             long_runs: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6367: the long-run route (machine/longRuns.ts) that starts a sanctioned long run (the nightly) outside its worker's agent host; warn (the default) logs and refuses so the caller starts it as before, on starts it, off refuses; warn or off is the way back, though off does not end runs already live (they end at their 20 h limit or by runs/stop). Written as daemon.json longRuns; takes effect at the daemon's next start, which this update makes. Send on only with a person's go (lothsahn's lockout rule; docs/worker-fence.md 'Long runs'); warn and off need none."),
             read_log: z.enum(['off', 'warn']).optional().describe("action machine_update: w6599: the worker read log, Windows only: warn (the default) records what workers open outside the work folder and not on its allowlist, refusing nothing; off runs no ETW session (the way back)."),
             slot_fence: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w5616 (stage 3 of w5544): the per-slot write and signal fence on macOS and Linux (docs/worker-fence.md \"Per-slot fence\"). warn logs each change in the worker-root folders the per-slot fence would close to every sandbox worker (all but each slot's sandbox, temp, cache clones, game data and transcripts), whoever made it, and refuses nothing; on is the enforcing fence, not built yet: until it lands the daemon runs it as warn and says so; off (the default, and the recovery) stops the watch. Written as daemon.json slotFence; takes effect at the daemon's next start, which this update makes. Send on only with a person's go, after the warn lines were read (lothsahn's lockout rule); warn and off need none. Unset: as daemon.json has it."),
+            project_rules: z.string().optional().describe("action machine_update, one of this portal's own computers: w11556: one connected project's own rules there, as `<project>:fence=<off|warn|on>+github=<off|warn|on>`, either or both, such as `demo:fence=on+github=warn` (docs/multi-project.md 3.2). fence: every run of the project inside the worker fence, or refused (nothing for final-factory, which keeps its computer's own fence); github: never lend it the computer's GitHub login. on enforces, warn logs what on would do, off does neither. Merged into daemon.json childRuleModes: the project's other rule, the other projects and the computer's own childFenceMode and childGithubMode stay. In force when the update restarts the daemon. The report's `Project rules (read back from daemon.json)` line says what is on disk and whether the project is connected there; a successful report without that line means the computer's daemon predated the setting and ignored it: run the update again. on needs the person's go. Unset: as daemon.json has it."),
             own_temp: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w11505: each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md \"Own temp folder only\"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. Written as daemon.json ownTemp. Unset: as daemon.json has it."),
             sandbox_root_lock: z.enum(['off', 'warn', 'on']).optional().describe('action machine_update: w11589, Windows: whether a worker may make files and folders right in <root>/sandboxes and its agent-work, beside the other workers\' folders (machine/sandboxRootLock.ts). warn (the default) changes no label and the sandbox root audit counts what on would refuse; on labels those two folders so that only the daemon makes things in them, and puts the old label back if its own check fails; off is the way back and stops the audit. Takes effect at the daemon\'s next start. Left out: the install keeps what it has.'),
             ffu_slots_lock: z.enum(['off', 'warn', 'on']).optional().describe('action machine_update: w11592, Windows: whether a worker may make files and folders right in <root>/ffu-sandboxes, beside the ffu slots (machine/ffuSlotsLock.ts). warn (the default) changes no label and the ffu slots audit counts what on would refuse; on (needs ffuSlotLease; warn without it) labels that folder so that only the daemon makes things in it, and puts the old label back if its own check fails; off is the way back and stops the audit. Takes effect at the daemon\'s next start. Left out: the install keeps what it has.'),
@@ -11813,7 +11856,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             worker_pref_fence: z.enum(['true', 'false']).optional().describe("action machine_update, macOS only: w6340 (w5659): refuse macOS fenced workers' and sandbox editors' preference writes (cfprefsd); false is the recovery."),
             rust_build_jobs: z.number().int().min(0).max(256).optional().describe("action machine_update: w5768: daemon.json `rustBuildJobs`, every OS: cap the parallel rustc and linker jobs of this machine's workers, a whole number from 1 to 256. Every worker started after the update gets CARGO_BUILD_JOBS and FF_RUST_BUILD_JOBS set to it (cargo's own job cap, and FFU's build_gate linker-thread cap). 0 clears it. Omitted: kept (unset, the default, gives cargo's own default and sets neither variable). Set it where a build's memory use nears the worker's cap (w5768: biscuit, 12). Takes effect for each worker started after the update; the update restarts the daemon."),
           },
-          wrap(async ({ action, text, cell, memory_max, fresh, follow_up, diagnose, work_ids, machine, project, install_tools, runner, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, update_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, worker_isolation, worker_ssh, editor_git_packages, read_log, slot_fence, own_temp, sandbox_root_lock, ffu_slots_lock, helper_heal, machine_config, machine_config_writers, machine_standard, runner_place, integrity_lock_game_data, transcript_labels, slot_claude_home, ffu_slot_lease, ffu_cache_share, rust_build_jobs, ffu_take_sweep, ffu_first_sweep, dead_slot_cache, ffu_take_admission, runner_target_cap, small_leavings, player_cache, runner_env_heal, runner_listener_heal, player_max_fps, player_refused_args, editor_fence, worker_pref_fence, words }) => {
+          wrap(async ({ action, text, cell, memory_max, fresh, follow_up, diagnose, work_ids, machine, project, install_tools, runner, max_sandboxes, max_agents_per_sandbox, max_unity, dev_drive, move_to_dev_drive, dev_drive_max_gb, worker_fence, worker_caps, transcript_lock, store_lock, update_lock, editor_tmpdir, path_fence, medium_agent_folders, daemon_tmpdir, tools_disk_lock, win_ci_first, shared_lock, runner_priority, host_restage, long_runs, live_run_guard, worker_isolation, worker_ssh, editor_git_packages, read_log, slot_fence, own_temp, project_rules, sandbox_root_lock, ffu_slots_lock, helper_heal, machine_config, machine_config_writers, machine_standard, runner_place, integrity_lock_game_data, transcript_labels, slot_claude_home, ffu_slot_lease, ffu_cache_share, rust_build_jobs, ffu_take_sweep, ffu_first_sweep, dead_slot_cache, ffu_take_admission, runner_target_cap, small_leavings, player_cache, runner_env_heal, runner_listener_heal, player_max_fps, player_refused_args, editor_fence, worker_pref_fence, words }) => {
             const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
             if (ctx.role !== 'personal' || !opsAllowedOrchestrator(caller)) throw new Error(OPS_REFUSED);
             // w8913 (§4.8): the ops worker is the host's; a project's cell has none.
@@ -11824,8 +11867,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             if (action === 'cell_start') return this.ops.startCell(caller, { cell, memoryMax: memory_max, note: text, workIds: work_ids, words });
             if (action === 'machine_update') {
               if (!machine || (work_ids ?? []).length !== 1) throw new Error('machine_update takes machine and exactly one work_ids entry: the person\'s own open request that asks for the update');
-              if (project?.trim()) return await this.ops.cellMachineInstall(caller, { project, machine, workId: work_ids![0], installTools: install_tools, maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, updateLock: update_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, workerIsolation: worker_isolation, workerSsh: worker_ssh, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, ownTemp: own_temp, sandboxRootLock: sandbox_root_lock, ffuSlotsLock: ffu_slots_lock, helperHeal: helper_heal, machineConfig: machine_config, machineConfigWriters: machine_config_writers, machineStandard: machine_standard, runnerPlace: runner_place, integrityLockGameData: integrity_lock_game_data, transcriptLabels: transcript_labels, slotClaudeHome: slot_claude_home, ffuSlotLease: ffu_slot_lease, ffuCacheShare: ffu_cache_share, rustBuildJobs: rust_build_jobs, ffuTakeSweep: ffu_take_sweep, ffuFirstSweep: ffu_first_sweep, deadSlotCache: dead_slot_cache, ffuTakeAdmission: ffu_take_admission, runnerTargetCap: runner_target_cap, smallLeavings: small_leavings, playerCache: player_cache, runnerEnvHeal: runner_env_heal, runnerListenerHeal: runner_listener_heal, editorFence: editor_fence, workerPrefFence: worker_pref_fence, playerMaxFps: player_max_fps, playerRefusedArgs: player_refused_args });
-              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], installTools: install_tools, maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, updateLock: update_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, workerIsolation: worker_isolation, workerSsh: worker_ssh, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, ownTemp: own_temp, sandboxRootLock: sandbox_root_lock, ffuSlotsLock: ffu_slots_lock, helperHeal: helper_heal, machineConfig: machine_config, machineConfigWriters: machine_config_writers, machineStandard: machine_standard, runnerPlace: runner_place, integrityLockGameData: integrity_lock_game_data, transcriptLabels: transcript_labels, slotClaudeHome: slot_claude_home, ffuSlotLease: ffu_slot_lease, ffuCacheShare: ffu_cache_share, rustBuildJobs: rust_build_jobs, ffuTakeSweep: ffu_take_sweep, ffuFirstSweep: ffu_first_sweep, deadSlotCache: dead_slot_cache, ffuTakeAdmission: ffu_take_admission, runnerTargetCap: runner_target_cap, smallLeavings: small_leavings, playerCache: player_cache, runnerEnvHeal: runner_env_heal, runnerListenerHeal: runner_listener_heal, editorFence: editor_fence, workerPrefFence: worker_pref_fence, playerMaxFps: player_max_fps, playerRefusedArgs: player_refused_args });
+              if (project?.trim()) return await this.ops.cellMachineInstall(caller, { project, machine, workId: work_ids![0], installTools: install_tools, maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, updateLock: update_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, workerIsolation: worker_isolation, workerSsh: worker_ssh, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, ownTemp: own_temp, projectRules: project_rules, sandboxRootLock: sandbox_root_lock, ffuSlotsLock: ffu_slots_lock, helperHeal: helper_heal, machineConfig: machine_config, machineConfigWriters: machine_config_writers, machineStandard: machine_standard, runnerPlace: runner_place, integrityLockGameData: integrity_lock_game_data, transcriptLabels: transcript_labels, slotClaudeHome: slot_claude_home, ffuSlotLease: ffu_slot_lease, ffuCacheShare: ffu_cache_share, rustBuildJobs: rust_build_jobs, ffuTakeSweep: ffu_take_sweep, ffuFirstSweep: ffu_first_sweep, deadSlotCache: dead_slot_cache, ffuTakeAdmission: ffu_take_admission, runnerTargetCap: runner_target_cap, smallLeavings: small_leavings, playerCache: player_cache, runnerEnvHeal: runner_env_heal, runnerListenerHeal: runner_listener_heal, editorFence: editor_fence, workerPrefFence: worker_pref_fence, playerMaxFps: player_max_fps, playerRefusedArgs: player_refused_args });
+              return this.ops.machineInstall(caller, { machine, workId: work_ids![0], installTools: install_tools, maxSandboxes: max_sandboxes, maxAgentsPerSandbox: max_agents_per_sandbox, maxUnity: max_unity, devDrive: dev_drive, moveToDevDrive: move_to_dev_drive, devDriveMaxGB: dev_drive_max_gb, workerFence: worker_fence, workerCaps: worker_caps, transcriptLock: transcript_lock, storeLock: store_lock, updateLock: update_lock, editorTmpdir: editor_tmpdir, pathFence: path_fence, mediumAgentFolders: medium_agent_folders, daemonTmpdir: daemon_tmpdir, toolsDiskLock: tools_disk_lock, winCiFirst: win_ci_first, sharedLock: shared_lock, runnerPriority: runner_priority, hostRestage: host_restage, longRuns: long_runs, liveRunGuard: live_run_guard, workerIsolation: worker_isolation, workerSsh: worker_ssh, editorGitPackages: editor_git_packages, readLog: read_log, slotFence: slot_fence, ownTemp: own_temp, projectRules: project_rules, sandboxRootLock: sandbox_root_lock, ffuSlotsLock: ffu_slots_lock, helperHeal: helper_heal, machineConfig: machine_config, machineConfigWriters: machine_config_writers, machineStandard: machine_standard, runnerPlace: runner_place, integrityLockGameData: integrity_lock_game_data, transcriptLabels: transcript_labels, slotClaudeHome: slot_claude_home, ffuSlotLease: ffu_slot_lease, ffuCacheShare: ffu_cache_share, rustBuildJobs: rust_build_jobs, ffuTakeSweep: ffu_take_sweep, ffuFirstSweep: ffu_first_sweep, deadSlotCache: dead_slot_cache, ffuTakeAdmission: ffu_take_admission, runnerTargetCap: runner_target_cap, smallLeavings: small_leavings, playerCache: player_cache, runnerEnvHeal: runner_env_heal, runnerListenerHeal: runner_listener_heal, editorFence: editor_fence, workerPrefFence: worker_pref_fence, playerMaxFps: player_max_fps, playerRefusedArgs: player_refused_args });
             }
             if (action === 'ffu_runner_adopt') {
               // w7650: the daemon's named runner adoption, answered by it directly (no ops worker job, no shell).

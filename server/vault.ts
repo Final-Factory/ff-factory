@@ -40,6 +40,30 @@ interface VaultEntry extends VaultEntryMeta {
   sealed: Sealed;
   /** Which key sealed it (a hash prefix of the key): after a new key, the entries sealed with the old one are named, and rotating one re-seals it. */
   keyId: string;
+  /**
+   * w11675: the fingerprints of this entry's earlier values, oldest first, so a process started before a rotation is still
+   * known to run on this account (`currentKey`). An Antigravity sign-in gets a new value by itself whenever Google refreshes
+   * it. Hash prefixes only, never a value, and left out of every listing (`meta`).
+   */
+  former?: string[];
+}
+
+/** A session's account key that names a vault entry (SessionInfo.account, usage.ts accountKeyOf). */
+const ACCOUNT_KEY = /^(token|agy):([0-9a-f]{12})$/;
+
+/** How many earlier fingerprints an entry keeps: over a week even with a new value at every quota check. */
+const FORMER_MAX = 2000;
+
+/** Give `e` the fingerprint of its new value and remember the one it had (w11675). */
+function refingerprint(e: VaultEntry, fp: string) {
+  if (e.fingerprint === fp) return;
+  e.former = [...(e.former ?? []).filter((x) => x !== fp && x !== e.fingerprint), e.fingerprint].slice(-FORMER_MAX);
+  e.fingerprint = fp;
+}
+
+/** Another email is another account: what ran on the earlier values does not run on this one (w11675). */
+function forgetOtherAccount(e: VaultEntry, email: string | undefined, was = e.email) {
+  if (was && email && !same(was, email)) delete e.former;
 }
 
 /**
@@ -775,7 +799,7 @@ function checkVaultPicks(v: unknown): string | undefined {
 }
 
 /** Shape-check of a vault file: entries with the fields the code reads. */
-function checkVault(v: unknown): string | undefined {
+export function checkVault(v: unknown): string | undefined {
   const c = checkObject(v);
   if (c) return c;
   const f = v as Partial<VaultFile>;
@@ -928,7 +952,7 @@ export class Vault {
   }
 
   private meta(e: VaultEntry): VaultEntryMeta {
-    const { sealed: _s, keyId: _k, ...meta } = e;
+    const { sealed: _s, keyId: _k, former: _f, ...meta } = e;
     return { ...meta, roles: [...meta.roles], machines: [...meta.machines], ...(meta.fromHub ? { fromHub: { ...meta.fromHub } } : {}) };
   }
 
@@ -1019,7 +1043,8 @@ export class Vault {
       const dup = this.data.entries.find((x) => x.fingerprint === fp && x.id !== e.id);
       if (dup) throw new Error(`that value is already in the vault as ${dup.name}`);
       const at = this.now();
-      Object.assign(e, { fingerprint: fp, last4: lastFourOf(e.kind, value), rotatedAt: at, updatedAt: at, sealed: seal(key!, e, value), keyId: keyIdOf(key!) });
+      refingerprint(e, fp);
+      Object.assign(e, { last4: lastFourOf(e.kind, value), rotatedAt: at, updatedAt: at, sealed: seal(key!, e, value), keyId: keyIdOf(key!) });
       return this.meta(e);
     }, true);
   }
@@ -1038,7 +1063,9 @@ export class Vault {
       if (typeof next.email === 'string') next.email = next.email.trim();
       if (!next.email) delete next.email;
       if (next.share === 'owner' && !next.owner) throw new Error('an entry for its owner\'s own work needs an owner');
+      forgetOtherAccount(next, p.email?.trim(), e.email);
       Object.assign(e, next, { updatedAt: this.now() });
+      if (!next.former) delete e.former;
       if (!next.owner) delete e.owner;
       if (!next.email) delete e.email;
       if (!next.disabled) delete e.disabled;
@@ -1243,12 +1270,14 @@ export class Vault {
         e.share = i.share;
         e.roles = [...i.roles];
         e.machines = i.machines.map((m) => m.toLowerCase());
+        forgetOtherAccount(e, i.email);
         if (i.email) e.email = i.email;
         else delete e.email;
         delete e.disabled;
       };
       const reseal = (e: VaultEntry, i: LentClaude) => {
-        Object.assign(e, { fingerprint: fingerprintOf(i.value), last4: lastFourOf(i.kind ?? 'claude', i.value), rotatedAt: at, sealed: seal(key!, e, i.value), keyId: keyIdOf(key!) });
+        refingerprint(e, fingerprintOf(i.value));
+        Object.assign(e, { last4: lastFourOf(i.kind ?? 'claude', i.value), rotatedAt: at, sealed: seal(key!, e, i.value), keyId: keyIdOf(key!) });
       };
       const wanted = new Set(take.map((i) => i.id));
       let pickChanged = false;
@@ -1632,12 +1661,54 @@ export class Vault {
     });
   }
 
-  /** w10805: whether a session's account key names no enabled entry here any more: `token:<fingerprint>` (Claude) or `agy:<fingerprint>` (Google). */
+  /** The entry a session's account key names (`token:<fingerprint>` Claude, `agy:<fingerprint>` Google), by its value now, else by an earlier one (w11675). */
+  private entryOf(account: string): VaultEntry | undefined {
+    const [, scheme, fp] = ACCOUNT_KEY.exec(account) ?? [];
+    if (!fp) return undefined;
+    const mine = this.data.entries.filter((e) => e.kind === (scheme === 'agy' ? 'antigravity' : 'claude'));
+    return mine.find((e) => e.fingerprint === fp) ?? mine.find((e) => e.former?.includes(fp));
+  }
+
+  /** The entry a session's account key names, disabled ones too, whether or not it was rotated since the process started (w11675). */
+  accountEntry(account: string): VaultEntryMeta | undefined {
+    this.reload();
+    const e = this.entryOf(account);
+    return e && this.meta(e);
+  }
+
+  /**
+   * w11675: `account` as the vault keys it now. A process keeps the key of the value it started with, and a rotated entry is
+   * still the same account: compare keys through this, never a process's own key with an entry's fingerprint. A key of no
+   * entry comes back as it is. `keyNow` is the same for many sessions, from one look at the file.
+   */
+  currentKey(account: string): string {
+    return this.keyNow()(account);
+  }
+
+  keyNow(): (account: string) => string {
+    this.reload();
+    return (account) => {
+      const e = this.entryOf(account);
+      return e ? `${account.slice(0, account.indexOf(':'))}:${e.fingerprint}` : account;
+    };
+  }
+
+  /** w10805: whether a session's account key names no enabled entry here any more. A rotated entry is not gone (w11675). */
   gone(account: string): boolean {
-    const [, scheme, fp] = /^(token|agy):([0-9a-f]{12})$/.exec(account) ?? [];
-    if (!fp) return false;
-    const kind = scheme === 'agy' ? 'antigravity' : 'claude';
-    return !this.list().some((e) => e.kind === kind && !e.disabled && e.fingerprint === fp);
+    if (!ACCOUNT_KEY.test(account)) return false;
+    this.reload();
+    const e = this.entryOf(account);
+    return !e || !!e.disabled;
+  }
+
+  /**
+   * w11675: whether the Google sign-in `account` may serve `person`'s worker under their pool setting: theirs, shared, lent
+   * by the hub, or of the person whose pool they use (every sign-in `agyCandidatesFor` offers them). True for a key of no entry (`gone`).
+   */
+  agyServes(account: string, person: string, poolPref?: string): boolean {
+    this.reload();
+    const e = this.entryOf(account);
+    return !e || same(e.owner, person) || (!!poolPref && same(e.owner, poolPref)) || servesPerson(e, person);
   }
 
   /**
@@ -1647,7 +1718,8 @@ export class Vault {
   claudeServes(account: string, person: string, poolPref?: string): boolean {
     this.reload();
     const run: VaultRun = { machineId: '*', role: 'orchestrator', userId: person, ...(poolPref ? { claudeOwner: poolPref } : {}) };
-    return this.data.entries.some((e) => e.kind === 'claude' && `token:${e.fingerprint}` === account && eligible(e, run));
+    const e = this.entryOf(account);
+    return e?.kind === 'claude' && eligible(e, run);
   }
 
   /** The fingerprint of the Claude entry a session ran on last (persisted across restarts, w10138), for attributing its stopped session. */

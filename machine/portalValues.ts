@@ -153,6 +153,7 @@ const LOOKS: { [T in ToDaemon['type']]: Look<T> } = {
   cleanup_room: null,
   daemon_control: null,
   disk_usage_now: null,
+  computer_files_now: (m) => m.remove && first(ifSet(sandboxId)(m.remove.folder), fileName(m.remove.name), ifSet(sha256)(m.remove.sha256)),
   ffu_slot_count: null,
   ffu_slots_clear: null,
   gh_app_tokens: null,

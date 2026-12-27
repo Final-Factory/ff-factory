@@ -3,6 +3,7 @@
 import type { RunnerHoldReport } from '../shared/runnerHold.ts';
 import type { CiRunnerPlan, CiRunnersReport } from '../shared/ciRunnerCounts.ts';
 import type { DiskUsageAnswer as DiskUsageAnswerWire } from '../shared/diskUsage.ts';
+import type { ComputerFileOrder, ComputerFilesAnswer } from '../shared/computerFiles.ts';
 import type { MachineConfigReport } from '../shared/machineConfig.ts';
 import type { AgentCensus } from './agentCensus.ts';
 import type { LongRunHold } from '../machine/longRunHold.ts';
@@ -231,6 +232,8 @@ export interface LinkUpdateFlags {
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616: daemon.json `slotFence`, off (the default), warn or on: the per-slot write and signal fence, macOS and Linux only in effect, any OS writes it; on is not built yet, the daemon runs it as warn; unset: carried. A daemon that predates it ignores it. */
   slotFence?: 'off' | 'warn' | 'on';
+  /** w11556: one project's rules on this computer, merged into daemon.json `childRuleModes` (shared/projectRules.ts has the form), any OS; unset: carried. A daemon that predates it ignores it. */
+  projectRules?: string;
   /** w11505: daemon.json `ownTemp`, off (the default), warn or on, every OS; unset: carried. A daemon that predates it ignores it. each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
   ownTemp?: 'off' | 'warn' | 'on';
   /** w11589, Windows: daemon.json `sandboxRootLock`: whether a worker may make files and folders right in <root>/sandboxes and its agent-work, beside the other workers' folders (machine/sandboxRootLock.ts). warn (the default) changes no label and the sandbox root audit counts what on would refuse; on labels those two folders so that only the daemon makes things in them, and puts the old label back if its own check fails; off is the way back and stops the audit. Unset: carried. A daemon that predates it ignores it. */
@@ -484,6 +487,11 @@ export type ToDaemon =
    * daemon ignores it (the portal times out).
    */
   | { type: 'disk_usage_now'; id: string; refresh?: boolean }
+  /**
+   * w11680: the attachment copies and (with `fixtures`) lab fixtures this computer holds, answered by `computer_files_result`; with
+   * `remove`, that one file is removed if it is still the one listed (machine/computerFiles.ts). An older daemon never answers.
+   */
+  | { type: 'computer_files_now'; id: string; fixtures?: boolean; remove?: ComputerFileOrder }
   /**
    * w10137: run a minimal 1-turn Claude Code smoke session on this daemon's active `claude` binary (`server/claudeSmoke.ts`)
    * to verify the CLI starts and reports its resolved model id; sent only to a daemon whose hello offered `claudeSmoke`,
@@ -841,6 +849,8 @@ export type FromDaemon =
   | { type: 'remove_gone_result'; id: string; ok: boolean; output: string; error?: string }
   /** The answer to a `disk_usage_now` (w8091): the last breakdown kept, and the scan running now. */
   | { type: 'disk_usage_result'; id: string; ok: boolean; answer?: DiskUsageAnswerWire; error?: string }
+  /** The answer to a `computer_files_now` (w11680). */
+  | { type: 'computer_files_result'; id: string; ok: boolean; answer?: ComputerFilesAnswer; error?: string }
   /** w10137: the answer to a `claude_smoke` health check. An older portal drops it. */
   | { type: 'claude_smoke_result'; id: string; ok: boolean; cliVersion?: string; sdkVersion?: string; modelId?: string; error?: string; durationMs?: number }
   /** A timed run's progress, its end (the table, the legs, the logs' size and hash) and the logs' attachment (w1946). */

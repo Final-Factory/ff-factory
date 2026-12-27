@@ -18,7 +18,10 @@
 //
 //   node scripts/instance/new.ts --name <slug> --project "<Project Name>" --repo <git url> --port <n> --dir <folder>
 //     [--machines a,b,c] [--owner <Name>] [--payer <id>] [--public-url <url>] [--list <instances.json>]
-//     [--from <ff-factory checkout, default this one>] [--dry-run]
+//     [--from <ff-factory checkout, default this one>] [--vault-from <config.json of a portal on this computer>] [--dry-run]
+//
+// GitHub (w11642, docs/vault.md 13.10): the new portal has no vault before step 3, so its two clones use the token of the
+// vault --vault-from names, else the login this computer has; each says which.
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -27,6 +30,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { loadConfig } from '../../server/config.ts';
+import { type StepToken, githubStepSync, readToken } from '../../server/githubStep.ts';
 import { MACHINE_ID } from '../../server/machineTokens.ts';
 import { newKeyText } from '../../server/vault.ts';
 import { priorityTypePs } from './priority.ts';
@@ -45,6 +49,8 @@ export interface NewOptions {
   publicUrl?: string;
   list?: string;
   from: string;
+  /** w11642: the config.json of a portal on this computer whose vault token the clones use; the new one has no vault yet. */
+  vaultFrom?: string;
   dryRun: boolean;
 }
 
@@ -109,6 +115,18 @@ export function configFor(o: Pick<NewOptions, 'project' | 'repo' | 'port' | 'dir
     deviceApproval: 'members',
   };
 }
+
+/**
+ * The GitHub token for a new instance's clones (w11642). It has no vault yet: its key is made in step 3, and its people add
+ * their tokens on its page after that. So: the vault the person running this names (--vault-from), never one it picks by
+ * itself, since that would use one project's token for another; else the login this computer has, said in the log.
+ */
+export const firstToken = (vaultFrom: string | undefined, read: typeof readToken = readToken): StepToken =>
+  vaultFrom ? read(vaultFrom) : { missing: 'first-time set-up: this portal has no vault yet (--vault-from names a portal on this computer whose vault to use)' };
+
+/** What to do about a base clone that failed: a private project whose token nobody has given yet. */
+export const baseLater = (o: Pick<NewOptions, 'dir'>) =>
+  `add a GitHub token that reads it on the new portal's Token vault page, then clone it with that token: cd "${under(o.dir, 'app')}" && FFSB_CONFIG="${under(o.dir, 'config.json')}" node server/setup.ts`;
 
 /** Throws the portal's own complaint about a config (loadConfig reads FFSB_CONFIG). The file goes in a temp folder. */
 export function checkConfig(cfg: Record<string, unknown>): void {
@@ -392,8 +410,8 @@ export function nextSteps(o: NewOptions, here: { host: string; win: boolean; hom
 
 const isWin = process.platform === 'win32';
 
-function sh(cmd: string, args: string[], cwd?: string) {
-  const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+function sh(cmd: string, args: string[], cwd?: string, env: Record<string, string | undefined> = process.env) {
+  const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...env, GIT_TERMINAL_PROMPT: '0' } });
   return { code: r.status ?? 1, out: ((r.stdout ?? '') + (r.stderr ?? '')).trim() };
 }
 const ps = (script: string) => sh('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
@@ -442,13 +460,13 @@ function defaultList(from: string): string | undefined {
 }
 
 const USAGE =
-  'usage: node scripts/instance/new.ts --name <slug> --project "<Project Name>" --repo <git url> --port <n> --dir <folder> [--machines a,b,c] [--owner <Name>] [--payer <id>] [--public-url <url>] [--list <instances.json>] [--from <ff-factory checkout>] [--dry-run]';
+  'usage: node scripts/instance/new.ts --name <slug> --project "<Project Name>" --repo <git url> --port <n> --dir <folder> [--machines a,b,c] [--owner <Name>] [--payer <id>] [--public-url <url>] [--list <instances.json>] [--from <ff-factory checkout>] [--vault-from <config.json of a portal on this computer>] [--dry-run]';
 
 export function parseOptions(argv: string[]): NewOptions {
   const { values: v } = parseArgs({
     args: argv,
     options: Object.fromEntries([
-      ...['name', 'project', 'repo', 'port', 'dir', 'machines', 'owner', 'payer', 'public-url', 'list', 'from'].map((k) => [k, { type: 'string' as const }]),
+      ...['name', 'project', 'repo', 'port', 'dir', 'machines', 'owner', 'payer', 'public-url', 'list', 'from', 'vault-from'].map((k) => [k, { type: 'string' as const }]),
       ['dry-run', { type: 'boolean' as const }],
     ]),
     strict: true,
@@ -467,6 +485,7 @@ export function parseOptions(argv: string[]): NewOptions {
     publicUrl: str('public-url') || undefined,
     list: str('list') ? path.resolve(str('list')!) : undefined,
     from: path.resolve(str('from') ?? path.join(import.meta.dirname, '..', '..')),
+    vaultFrom: str('vault-from') ? path.resolve(str('vault-from')!) : undefined,
     dryRun: v['dry-run'] === true,
   };
 }
@@ -501,6 +520,7 @@ async function main() {
   const origin = sh('git', ['-C', o.from, 'config', '--get', 'remote.origin.url']);
   if (head.code !== 0 || !/^[0-9a-f]{40}$/.test(head.out)) bad.push(`--from ${o.from} is not a git checkout of ff-factory`);
   else if (origin.code !== 0 || !origin.out) bad.push(`--from ${o.from} has no origin to clone from`);
+  if (o.vaultFrom && !fs.existsSync(o.vaultFrom)) bad.push(`--vault-from ${o.vaultFrom} is not there (a portal's config.json)`);
   const cfg = configFor(o);
   try {
     checkConfig(cfg);
@@ -519,13 +539,21 @@ async function main() {
     if (dry) say(`would make ${path.join(o.dir, d)}`);
     else fs.mkdirSync(path.join(o.dir, d), { recursive: true });
   }
+  const github = (step: string, args: string[]) =>
+    githubStepSync({ step: `new instance: ${step}`, log: say, token: () => firstToken(o.vaultFrom) }, (env) => sh('git', args, undefined, env), (r) => r.code === 0);
   const run = (what: string, cmd: string, args: string[], cwd?: string) => {
     if (dry) return say(`would run: ${cmd} ${args.join(' ')}`);
     say(`${what}...`);
     const r = sh(cmd, args, cwd);
     if (r.code !== 0) throw new Error(`${what} failed: ${formatGitError(r.out)}`);
   };
-  run('clone ff-factory', 'git', ['clone', '--quiet', '-c', 'core.autocrlf=false', ...winGitFlags(), origin.out, app]);
+  const cloneArgs = ['clone', '--quiet', '-c', 'core.autocrlf=false', ...winGitFlags(), origin.out, app];
+  if (dry) say(`would run: git ${cloneArgs.join(' ')}`);
+  else {
+    say('clone ff-factory...');
+    const r = github('clone ff-factory', cloneArgs);
+    if (r.code !== 0) throw new Error(`clone ff-factory failed: ${formatGitError(r.out)}`);
+  }
   run(`check out ${head.out.slice(0, 9)}`, 'git', ['-C', app, '-c', 'advice.detachedHead=false', ...winGitFlags(), 'checkout', '--quiet', '--detach', head.out]);
   const nodeDir = path.dirname(process.execPath);
   if (dry) say(`would build ${app} (npm ci, the web's npm ci and build: update-all's build)`);
@@ -533,12 +561,12 @@ async function main() {
     say('npm ci and the web build...');
     await realDeps({ version: 1, leader: { url: '' }, instances: [], nodeDir }, path.join(o.dir, 'instance-new.log')).build(app);
   }
-  // The orchestrators read the project from here; a clone that fails (no GitHub login here) is a next step, not a stop.
+  // The orchestrators read the project from here; a clone that fails (no token or login that reads it) is a next step, not a stop.
   let baseNote = '';
   if (dry) say(`would run: git clone ${o.repo} ${path.join(o.dir, 'base')}`);
   else {
-    const r = sh('git', ['clone', '--quiet', o.repo, path.join(o.dir, 'base')]);
-    baseNote = r.code === 0 ? '' : `the project's base clone failed (${r.out.split('\n').pop()}): git clone ${o.repo} "${under(o.dir, 'base')}"`;
+    const r = github("clone the project's base", ['clone', '--quiet', o.repo, path.join(o.dir, 'base')]);
+    baseNote = r.code === 0 ? '' : `the project's base clone failed (${r.out.split('\n').pop()}): ${baseLater(o)}`;
     say(baseNote || `cloned ${o.repo} into ${path.join(o.dir, 'base')}`);
   }
 

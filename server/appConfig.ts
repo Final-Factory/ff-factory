@@ -51,6 +51,7 @@ export const SETTABLE_KEYS = [
   // The one rule for large files nothing uses (w11647, server/retention.ts): the days, the switch that lets it delete, its hourly batch.
   'retention.days',
   'retention.delete',
+  'retention.deleteOnComputers',
   'retention.batchMB',
   'retention.batchFiles',
   // This portal's own days for pictures, videos and recordings: 0 never.
@@ -1068,6 +1069,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === false || value === 'false') return false;
       throw new Error(`${key} is true (large files nothing uses are deleted in small batches) or false (they are only listed)`);
     }
+    case 'retention.deleteOnComputers': {
+      if (value === true || value === 'true') return true;
+      if (value === false || value === 'false') return false;
+      throw new Error(`${key} is true (old attachment copies and lab fixtures on the computers are deleted in small batches) or false (they are only listed)`);
+    }
     case 'hostGuard.cleanup.mediaDays': {
       const n = Number(value);
       if (!Number.isInteger(n) || n < 0 || n > 3650) throw new Error(`${key} is 0 (never) or a whole number of days from 1 to 3650`);
@@ -1622,7 +1628,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
     if (v === undefined) delete cfg.hostGuard.cleanup.mediaDays;
     else cfg.hostGuard.cleanup.mediaDays = v as number;
   }
-  else if (key === 'retention.days' || key === 'retention.delete' || key === 'retention.batchMB' || key === 'retention.batchFiles') {
+  else if (key === 'retention.days' || key === 'retention.delete' || key === 'retention.deleteOnComputers' || key === 'retention.batchMB' || key === 'retention.batchFiles') {
     const r: Record<string, unknown> = { ...cfg.retention };
     const field = key.slice('retention.'.length);
     if (v === undefined) delete r[field];

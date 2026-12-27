@@ -37,6 +37,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'hostGuard.cleanup.mediaDays': 9,
   'retention.days': 45,
   'retention.delete': true,
+  'retention.deleteOnComputers': true,
   'retention.batchMB': 100,
   'retention.batchFiles': 50,
   'dataGuard.retainDays': 30,
