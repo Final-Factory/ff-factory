@@ -7073,8 +7073,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // A gated request is not waiting for capacity (w754): queueing it would drop the gates.
       const gated = this.gateProblem(w, input.override_gate);
       if (gated) throw new Error(`${gated} It waits for those, not for capacity: leave it blocked.`);
-      if (input.override_gate?.trim() && gatesOf(w).some((g) => g.kind === 'openprs')) this.passOpenPrLimit(w, `a person ("${clip(input.override_gate.trim(), 120)}")`);
+      if (input.override_gate?.trim() && gatesOf(w).every((g) => g.kind === 'openprs')) this.passOpenPrLimit(w, `a person ("${clip(input.override_gate.trim(), 120)}")`);
+      const legs = w.pair?.started ? undefined : input.pair_legs;
+      if (legs !== undefined && !(Number.isInteger(legs) && legs >= 1 && legs <= PAIR_MAX_LEGS)) throw new Error(`pair_legs is the number of legs of a pair run, 1 to ${PAIR_MAX_LEGS}, not ${legs}`);
       const overPrs = this.openPrStart(w, { starting: true, needs: [...new Set((input.needs ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean))] });
+      if (overPrs && legs) {
+        w.pair = { ...(w.pair ?? {}), legs, legsSaid: true };
+        this.store.putWork(w);
+      }
       if (overPrs) return `${w.id} is not queued: ${overPrs}. That is no capacity wait; it starts by itself when there is room.`;
       // Queued is capacity only (w643): with a computer that could take it free, it is started or blocked, not queued.
       const needs = [...new Set((input.needs ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean))];
@@ -11269,6 +11275,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const settled = !wasOn ? this.settleQuestion(w, 'the dispatcher') : undefined;
     if (settled) what += `; ${settled.line}`;
     if (!hadWorker(w)) w.firstStartAt = this.now().toISOString();
+    w.openPrTurnLogged = undefined;
     w.openPrHeld = undefined;
     w.sessionIds = [...new Set([...w.sessionIds, s.id])];
     w.links = { ...w.links, [s.id]: { at: this.now().toISOString(), how: 'sent' } };
@@ -12556,7 +12563,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       w.stalled = undefined;
       w.status = 'blocked';
       this.roomFlags.delete(w.id);
-      this.stamp(w, `FF Factory: blocked: ${gate.what} (w11690)`);
+      if (!w.openPrTurnLogged) this.stamp(w, `FF Factory: blocked: ${gate.what} (w11690)`);
       console.log(`ledger: ${w.id}: blocked: ${gate.what}`);
     }
     this.store.putWork(w);
@@ -12564,7 +12571,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** `w` loses its limit gate and keeps any other; with none left it is Queued or New, as before, for its caller to dispatch. */
-  private dropOpenPrGate(w: WorkItem, why: string) {
+  private dropOpenPrGate(w: WorkItem, why: string, turn = false) {
     const gates = gatesOf(w);
     const rest = gates.filter((g) => g.kind !== 'openprs');
     if (rest.length === gates.length) return;
@@ -12577,13 +12584,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (held?.queued) w.queuedFor = { at: this.now().toISOString(), ...(held.needs ? { needs: held.needs } : {}) };
       w.gateEndedAt = this.now().getTime();
     }
-    this.stamp(w, `no longer held on open pull requests: ${why}${rest.length ? `; still blocked on ${gatesName(rest, this.now().getTime())}` : ''}`);
+    // Its log keeps 40 lines: only the first hold and the first turn are written, not each time the count crosses the limit.
+    if (!turn || !w.openPrTurnLogged) this.stamp(w, `no longer held on open pull requests: ${why}${turn ? ' (later holds and turns are not logged)' : ''}${rest.length ? `; still blocked on ${gatesName(rest, this.now().getTime())}` : ''}`);
+    if (turn) w.openPrTurnLogged = true;
     this.store.putWork(w);
   }
 
   /** The release: auto-dispatch places it, as capacity freed when it was triaged into the queue before the hold. */
-  private releaseOpenPr(w: WorkItem, why: string) {
-    this.dropOpenPrGate(w, why);
+  private releaseOpenPr(w: WorkItem, why: string, turn = false) {
+    if (hadWorker(w)) return this.unblock(w.id, why);
+    this.dropOpenPrGate(w, why, turn);
     console.log(`ledger: ${w.id}: no longer held on open pull requests: ${why}`);
     const overlaps = w.overlaps.filter((o) => o.kind === 'work').map((o) => o.ref).slice(0, 8);
     this.dispatchOrSend(
@@ -12621,8 +12631,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.store.putWork(w);
     }
     for (const [key, { plan, candidates: of }] of plans.all) {
-      // All had their turn and none could start: the turns begin again, so none waits for good behind the first.
-      if (of.length && of.every((w) => (this.openPrTurns.get(w.id) ?? 0) >= OPEN_PR_TURN_MS)) for (const w of of) this.openPrTurns.delete(w.id);
+      // All had their turn: it begins again for those held since, so none waits for good behind the first.
+      if (of.every((w) => (this.openPrTurns.get(w.id) ?? 0) >= OPEN_PR_TURN_MS)) for (const w of of) if (w.status === 'blocked') this.openPrTurns.delete(w.id);
       for (const w of of) {
         if (!plan.free.has(w.id)) this.holdOnOpenPrs(w, plan);
         else if (w.status !== 'blocked') this.openPrTurns.set(w.id, (this.openPrTurns.get(w.id) ?? 0) + since);
@@ -12642,7 +12652,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const at = plans.of(w);
       if (gates.length > 1) this.dropOpenPrGate(w, 'it waits on something else first; the limit is looked at again after that');
       else if (!at || at.exempt || !at.candidate) this.releaseOpenPr(w, at?.exempt ?? 'no limit applies to it now');
-      else if (at.plan.free.has(w.id)) this.releaseOpenPr(w, `it is its turn: ${at.plan.what}`);
+      else if (at.plan.free.has(w.id)) this.releaseOpenPr(w, `it is its turn: ${at.plan.what}`, true);
       else continue;
       did.push([w.id, `no longer held on open pull requests${at?.exempt ? ` (${at.exempt})` : ''}`]);
     }

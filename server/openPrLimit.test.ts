@@ -316,18 +316,28 @@ test('w11690: messages to a started worker neither stop the trickle nor keep its
   assert.deepEqual(f.o.openPrPass().map(([id]) => id), ['w2']);
 });
 
-test('w11690: when all have had their turn the turns begin again, so none waits for good behind one that cannot start', (t) => {
+test('w11690: when all have had their turn the turns begin again for those held since, so none waits for good', (t) => {
   const e = counted(t, 24);
   putRequests(e.store, [row(1), row(2), row(3)]);
-  const tried = new Set<string>();
-  const late = new Set<string>();
-  for (let n = 0; n < 60 * 8; n++) {
-    for (const [id] of e.o.openPrPass()) (n < 60 * 4 ? tried : late).add(id);
-    e.at.now += MIN;
-    e.at.countAt = e.at.now;
-  }
-  assert.ok(tried.has('w2') && tried.has('w3'), [...tried].join());
-  assert.ok(late.has('w2') && late.has('w3'), `still tried hours later: ${[...late].join()}`);
+  const pass = (minutes: number) => {
+    const let_go = new Set<string>();
+    for (let n = 0; n < minutes; n++) {
+      for (const [id] of e.o.openPrPass()) let_go.add(id);
+      e.at.now += MIN;
+      e.at.countAt = e.at.now;
+    }
+    return let_go;
+  };
+  const first = pass(240);
+  assert.ok(first.has('w2') && first.has('w3'), [...first].join());
+  assert.deepEqual(['w1', 'w2', 'w3'].map(e.status), ['queued', 'queued', 'queued'], 'each stays free');
+  e.at.open = 25;
+  pass(1);
+  assert.deepEqual(['w1', 'w2', 'w3'].map(e.status), ['blocked', 'blocked', 'blocked']);
+  e.at.open = 24;
+  assert.equal(e.o.openPrPass().length, 1, 'one place, one release');
+  const again = pass(240);
+  assert.ok(again.has('w2') && again.has('w3'), `tried again: ${[...again].join()}`);
 });
 
 test('w11690: raising the limit or turning it off lets at most 25 go a minute, highest first', (t) => {
@@ -377,4 +387,53 @@ test('w11690: another gate, cleared or overridden with words about it, does not 
     const w = e.store.work.get(id)!;
     assert.deepEqual([w.blocked?.kind, w.openPrPass, w.sessionIds.length], ['openprs', undefined, 0], id);
   }
+});
+
+test('w11690: three days of a full fleet: each request is let go once and stays free, its log and updatedAt left alone', (t) => {
+  const e = counted(t, 15);
+  putRequests(e.store, Array.from({ length: 40 }, (_, i) => row(i + 1)));
+  let released = 0;
+  for (let n = 0; n < 60 * 72; n++) {
+    released += e.o.openPrPass().length;
+    e.at.now += MIN;
+    e.at.countAt = e.at.now;
+  }
+  assert.equal(released, 30);
+  const w30 = e.store.work.get('w30')!;
+  assert.deepEqual([w30.status, w30.log.length], ['queued', 2], JSON.stringify(w30.log));
+
+  const before = w30.updatedAt;
+  for (let n = 0; n < 20; n++) {
+    e.at.open = n % 2 ? 15 : 25;
+    e.at.countAt = e.at.now += 5 * MIN;
+    e.o.openPrPass();
+  }
+  assert.deepEqual([e.store.work.get('w30')!.log.length, e.store.work.get('w30')!.updatedAt], [2, before]);
+});
+
+test('w11690: a person\'s words start a request with no other gate at the first try, a question too', async (t) => {
+  const e = await setupOnMachine(t, { autoDispatch: 'live' });
+  agentsRoom(e.agents, ['pc']);
+  const REPO = 'Final-Factory/ff-factory';
+  e.cfg.placement = { openPrLimit: { [REPO]: 2 } };
+  e.o.openPrCount = () => ({ at: new Date().toISOString(), open: 5, newest: 10 });
+  putRequests(e.store, [
+    { id: 'w1', status: 'question', needs: 'agent', repo: REPO, question: { text: 'Which one?', at: ago(MIN) } },
+    { id: 'w2', status: 'new', needs: 'agent', repo: REPO },
+  ]);
+  for (const id of ['w1', 'w2']) {
+    const r = await e.call(e.dispatcher().info, 'start_agent', { machine: 'pc', prompt: 'Do it', title: 'Limit test job', work_id: id, override_gate: `Loth: "start ${id} now, whatever the limit"` });
+    assert.equal(r.isError, false, r.text);
+  }
+});
+
+test('w11690: a pair run queued over the limit keeps its legs', async (t) => {
+  const e = counted(t, 25);
+  putRequests(e.store, [row(1, { status: 'new', queuedFor: undefined })]);
+  const r = await e.call(e.dispatcher().info, 'decide_work', { id: 'w1', action: 'queue', pair_legs: 2, note: 'a pair run' });
+  assert.match(r.text, /w1 is not queued/);
+  assert.equal(e.store.work.get('w1')!.pair?.legs, 2);
+  e.at.open = 20;
+  e.o.openPrPass();
+  assert.deepEqual([e.status('w1'), e.store.work.get('w1')!.pair?.legs], ['queued', 2]);
 });

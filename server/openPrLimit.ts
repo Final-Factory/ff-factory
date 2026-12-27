@@ -209,6 +209,11 @@ export function planOpenPrs(x: {
   }
   const order = [...x.candidates].sort(capacityOrder);
   const had = (w: WorkItem) => (x.turns.get(w.id) ?? 0) >= OPEN_PR_TURN_MS;
-  const free = new Set([...order.filter((w) => !had(w)).slice(0, room), ...order.filter(had).slice(0, room)].map((w) => w.id));
+  const heldOn = (w: WorkItem) => gatesOf(w).some((g) => g.kind === 'openprs');
+  // One let go before stays free while there is any room: held again for the next one's turn, it would go back and forth
+  // between Blocked and Queued for as long as every computer is busy.
+  const kept = room ? order.filter((w) => had(w) && !heldOn(w)) : [];
+  const again = order.filter((w) => had(w) && heldOn(w)).slice(0, Math.max(0, room - kept.length));
+  const free = new Set([...order.filter((w) => !had(w)).slice(0, room), ...kept, ...again].map((w) => w.id));
   return { repo, limit, room, free, what, ...(unknown ? { unknown } : {}) };
 }

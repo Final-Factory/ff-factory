@@ -3442,6 +3442,8 @@ export interface WorkItem {
   firstStartAt?: string;
   /** w11690: what the open pull request limit took it from, given back at its release: Queued, and the computers it was queued for. */
   openPrHeld?: { queued?: true; needs?: string[] };
+  /** w11690: its log has its first hold on the limit and first turn; later ones are left out. */
+  openPrTurnLogged?: boolean;
   /**
    * Sessions a message for a worker it had been moved off put on it beside another worker still on it (w8545, w8661:
    * Orchestrators.markRescue, from Agents.startFreshSession or the same session put back), session id to when: a
