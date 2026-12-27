@@ -63,13 +63,25 @@ const SHELL_LIKE = /\.(?:sh|ps1|rb|pl)$/i;
 /**
  * Whether a program may run a file it is given: it reads its arguments and starts code other than a named reader (`git`, `rg`).
  * One that names a way to start programs, but shows no start this knows, may.
+ * `texts`: the program and the modules it imports. Each is judged alone, so a start this knows in one hides none in another.
  */
-export function mayRunItsArguments(text: string, shellLike = false): boolean {
-  if (!TAKES_ARGS.test(text)) return false;
-  if (shellLike || LOADS_CODE.test(text)) return true;
+export function mayRunItsArguments(texts: readonly string[], shellLike = false): boolean {
+  return texts.some((t) => TAKES_ARGS.test(t)) && (shellLike || texts.some(startsCode));
+}
+
+function startsCode(text: string): boolean {
+  if (LOADS_CODE.test(text)) return true;
   if (!STARTER.test(text)) return false;
   const starts = [...text.matchAll(STARTS)];
   return !starts.length || starts.some((m) => !(m[1] && READS.test(nameOf(m[1]))) || /[;&|]/.test(m[2] ?? '') || INTO_INTERPRETER.test(text.slice(m.index, m.index + 400)));
+}
+
+/** What an awk program hands a shell: all of a `system(…)`, whose parts awk joins, and its strings when it pipes to or from a command. */
+function awkStarts(program: string): string[] {
+  const plain = (t: string) => t.replace(/\\?["'`,[\]()]/g, ' ');
+  const calls = [...program.matchAll(/\bsystem\s*\(((?:"(?:\\.|[^"\\]){0,2000}"|\([^()]*\)|[^()])*)/g)].map((m) => plain(m[1]));
+  const pipes = /(?<!\|)\|&?\s*(?:getline\b|\\?")/.test(program);
+  return pipes ? [...calls, ...[...program.matchAll(/"((?:\\.|[^"\\]){0,2000})"/g)].map((m) => plain(m[1]))] : calls;
 }
 
 const MAX_MODULES = 20;
@@ -87,8 +99,8 @@ function modulesOf(text: string, dir: string, python: boolean): string[] {
   return names.map((n) => `${dir}${n.replace(/\./g, '/')}.py`);
 }
 
-/** A program's text with the modules of its own folders that it imports, as one of them may do the starting. */
-function withModules(own: string | undefined, file: string, textOf: (s: string) => string | undefined): string | undefined {
+/** A program's text, then the modules of its own folders that it imports, as one of them may do the starting. */
+function withModules(own: string | undefined, file: string, textOf: (s: string) => string | undefined): string[] | undefined {
   if (own === undefined) return undefined;
   const texts = [own];
   const seen = new Set([file]);
@@ -103,7 +115,7 @@ function withModules(own: string | undefined, file: string, textOf: (s: string) 
       next.push({ text, file: f });
     }
   }
-  return texts.join('\n');
+  return texts;
 }
 
 /** The files a program given in the command (`python3 -c`, `node -e`, a heredoc) loads or starts. */
@@ -181,7 +193,7 @@ function scriptsIn(command: string, depth: number, handed: Handed[]): string[] {
     if (!program) continue;
     const name = nameOf(program);
     const rest = words.slice(i + 1);
-    if (/^[gmn]?awk$/i.test(name)) for (const w of rest) for (const m of w.matchAll(/\bsystem\s*\(\s*(['"'])([^\n]*?)\1/g)) out.push(...scriptsIn(m[2], depth + 1, handed));
+    if (/^[gmn]?awk$/i.test(name)) for (const t of rest.flatMap(awkStarts)) out.push(...scriptsIn(t, depth + 1, handed));
     if (READS.test(name) && !(name === 'git' && rest.some((w) => /^(?:-x|--exec|foreach|run)$/.test(w)))) {
       if (piped) for (const w of rest) out.push(...(/\s/.test(w) ? scriptsIn(w, depth + 1, handed) : SCRIPT.test(w) ? [w] : []));
       continue;
