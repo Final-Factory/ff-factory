@@ -4794,6 +4794,21 @@ LothDesktop and Beast, not just when BEAST is full").
     never itself a reason. The capacity block carries `Crash holds now (w3740, the live list ...)`, so the dispatcher
     reads holds from the live list and nowhere else.
   - Tests: `server/w6687ExclusionAudit.test.ts`, `server/w6754ExclusionEnforce.test.ts`.
+- **What a request's words rule out** (w11722, `server/machineWords.ts`, read by the timed legs' placement and by the
+  audit above). A computer is out when a negation stands at most 40 characters before its name in one sentence, unless the
+  sentence has one of a few forms known to be about something else: a report ("no save has a median of 30 ms on
+  biscuit"), a state and then where the work goes ("Not stalled: it waits for a quiet turn on LothDesktop"), "not only
+  on", "not excluded from". Any other words keep the computer out: a lost exclusion is worse than a wait.
+  - Texts are read oldest first. A later note lifts an exclusion only when one of its sentences says that and nothing
+    more ("It may run on BEAST.", "BEAST is allowed again."). A note on the request a leg is for lifts only that request's
+    own words, and a note in an orchestrator's words (`own: false`) lifts nothing a person said. A request keeps its last
+    20 notes: once a lifting note drops off, the exclusion stands again, and a pinned leg's orchestrator is told.
+  - A computer's settings (`noTimedRuns`, `noLoadTests`, `noBuildWork`, `noGpuWork`), holds and pauses are checked apart
+    from the words, and no words lift them.
+  - A leg pinned to a computer its words rule out does not start: the words stand, and its person's orchestrator gets
+    `PIN CONTRADICTED (w11722)` in the first pass that sees it, once per contradiction, and once more when a newer note names the
+    computer and lifts nothing.
+  - Tests: `server/w11722MachineWords.test.ts`, `server/w9287TimedLegExclusions.test.ts`.
 - **The numbers are judgments**: 85% RAM (BEAST at 86% was overloaded, LothDesktop at 47% had room; one more editor
   takes 8-12 GB, about 15% of 64 GB) and the 10-point margin (one agent of ten slots, or about 6 GB of 64). Live agents
   count, not only mid-turn ones, because an idle agent's process holds its memory too (docs/orchestrators.md, "Agent

@@ -229,7 +229,8 @@ import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
 import { decideTimedPlace, fleetLoad, isSmallTimed, smallTimedStates, timedAskMark, timedTooLong, unavailableWait, TIMED_VERDICT_MS, TIMED_WAIT_IDLE_MIN } from './timedAsk.ts';
 import { machinePinOf, pinFromText, pinRefusal, type MachinePin } from './machinePin.ts';
 import { awayLead, awayLine, awayOf, longAway, namesMachine, type Away, type AwayFacts } from './machineAway.ts';
-import { excludedMachinesFromText, notIdle, pinnedLegHold, pinnedLegStep, reachesBig, timedEligible, timedLegStep, timedRelocateStep, timedStartProblem, type LegStep, type Occupant, type PinnedLeg } from './timedLegPlace.ts';
+import { exclusionText, lastNoteNaming, textExclusions, type PinConflict, type TextExclusion } from './machineWords.ts';
+import { notIdle, pinnedLegHold, pinnedLegStep, reachesBig, timedEligible, timedLegStep, timedRelocateStep, timedStartProblem, type LegStep, type Occupant, type PinnedLeg } from './timedLegPlace.ts';
 import { machineAskProblem, placementForkProblem } from '../shared/machineAsk.ts';
 import { releaseBranchAskProblem } from '../shared/releaseBranchAsk.ts';
 import { StandingAgents } from './standing.ts';
@@ -8851,23 +8852,29 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /** w9287: explicit machine exclusions from a timed leg's brief/constraints (and its parent's brief/constraints/notes). */
   private timedLegExclusions(w: WorkItem): Record<string, string> {
-    const known = this.knownMachines();
-    const parent = w.timedLeg?.for ? this.store.work.get(w.timedLeg.for) : undefined;
-    const sources: (string | undefined)[] = [
-      w.brief,
-      w.constraints,
-      ...(w.notes ?? []).map((n) => n.text),
-      parent?.brief,
-      parent?.constraints,
-      ...(parent?.notes ?? []).map((n) => n.text),
-    ];
-    const out: Record<string, string> = {};
-    for (const src of sources) {
-      for (const [id, why] of Object.entries(excludedMachinesFromText(src, known))) {
-        if (!out[id]) out[id] = why;
-      }
-    }
-    return out;
+    return Object.fromEntries(Object.entries(this.timedLegWords(w)).map(([id, e]) => [id, exclusionText(id, e)]));
+  }
+
+  private timedLegWords(w: WorkItem): Record<string, TextExclusion> {
+    return textExclusions(w, w.timedLeg?.for ? this.store.work.get(w.timedLeg.for) : undefined, this.knownMachines());
+  }
+
+  /**
+   * w11722: a pinned leg that can start on none of its computers because its own words rule one out. The words stand (a lost
+   * exclusion is worse than a wait), and its orchestrator is told at once. Words are no reason where a setting bars the leg
+   * anyway: no words lift those.
+   */
+  private pinConflict(w: WorkItem, pin: MachinePin, places: readonly Computer[]): PinConflict | undefined {
+    const words = this.timedLegWords(w);
+    const barred = (id: string) => places.some((c) => c.id === id && (c.noTimedRuns || c.noLoadTests || c.noBuildWork || (needsOf(w) === 'game' && c.noGpuWork)));
+    const byWords = pin.ids.filter((id) => words[id] && !barred(id));
+    if (!byWords.length || !pin.ids.every((id) => words[id] || barred(id))) return undefined;
+    return {
+      why: `it is pinned to ${pin.ids.join(' or ')} (${pin.why}), and ${byWords.map((id) => `${words[id]!.request}'s ${exclusionText(id, words[id]!)}`).join('; ')}`,
+      on: byWords[0]!,
+      person: words[byWords[0]!]!.person,
+      ...(lastNoteNaming(w, byWords) ? { noteAt: lastNoteNaming(w, byWords) } : {}),
+    };
   }
 
   /**
@@ -8894,7 +8901,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * one timed_place was asked for; a leg from before w2055 has none, and goes by its small computers' platform when they
    * share one.
    */
-  timedLegStepFor(w: WorkItem): { step: LegStep; big: boolean; pinned?: boolean } | undefined {
+  timedLegStepFor(w: WorkItem): { step: LegStep; big: boolean; pinned?: boolean; conflict?: PinConflict } | undefined {
     const leg = w.timedLeg;
     if (!leg) return undefined;
     const places = this.places();
@@ -8906,7 +8913,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const input = { id: w.id, priority: w.priority, ...(platform ? { platform } : {}), places, prefs: this.placement(), occupants, now: Date.now(), blipMs: this.timedBlip().ms, ...(Object.keys(exclude).length ? { exclude } : {}) };
     // w2521: a leg pinned to its computer (a display, a GPU) starts or waits there alone, and never widens.
     const pin = this.pinOf(w);
-    if (pin) return { step: pinnedLegStep({ ...input, kind: needsOf(w), ffu: isFfuCargoWork(w) }, pin), big: false, pinned: true };
+    if (pin) {
+      const conflict = this.pinConflict(w, pin, places);
+      return { step: pinnedLegStep({ ...input, kind: needsOf(w), ffu: isFfuCargoWork(w) }, pin), big: false, pinned: true, ...(conflict ? { conflict } : {}) };
+    }
     const step = timedLegStep(input);
     const ids = 'widen' in step ? step.widen : 'wait' in step ? step.wait : [];
     return { step, big: reachesBig(ids, places) };
