@@ -18,7 +18,8 @@ import { freeOriginals, type FreeOptions } from './h4FreeOriginals.ts';
 import { copyH4Files, planH4Files, undoH4Files, type FileSide, type H4FilesOptions } from './h4Files.ts';
 import { readMarker } from './h4Join.ts';
 import { keepCellFiles, releaseCellFiles } from './h4KeepSettings.ts';
-import { ownerOf, splitTime } from './h4Reports.ts';
+import { ownerOf } from './asOwner.ts';
+import { splitTime } from './h4Reports.ts';
 import { readTombstone } from './mediaRetention.ts';
 
 type Sessions = Parameters<typeof classifySessions>[0];

@@ -7,7 +7,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { compareLeftovers, describe, onlyHere, recordsIn, removeLeftovers } from './migrateLeftovers.ts';
+import { archiveFiles } from './leftoversArchive.ts';
+import { compareLeftovers, describe, onlyHere, onlyMasked, recordsIn, removeLeftovers } from './migrateLeftovers.ts';
 
 const SECRET = `ghp_${'b'.repeat(36)}`;
 const TEXT = 'the words of a chat';
@@ -24,6 +25,7 @@ const C = 'migrate/stage/claude/-srv-fff';
 const CELL = 'projects/final-factory/data';
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const blob = (s: string) => `attachments/blobs/${sha(s).slice(0, 2)}/${sha(s)}`;
+const unpacked = (f: string) => zlib.gunzipSync(fs.readFileSync(f)).toString();
 const held = async () => Object.fromEntries((await compareLeftovers(root))!.files.map((f) => [f.rel.replace('beast/data/', '').replace('claude/-srv-fff/', 'claude:'), f.held]));
 /** Every path with its size and time, but the stage's. */
 const tree = (at = root) =>
@@ -38,9 +40,9 @@ beforeEach(() => {
   put('migrate/report-cut-over-1.txt', 'x');
   put('data/state.json', { sessions: [{ id: 'hub1' }, { id: 'raw' }] });
   put(`${CELL}/state.json`, { sessions: [{ id: 'cell1' }] });
-  put(`${B}/state.json`, { sessions: [{ id: 'hub1', sdkSessionId: 'sdk1' }, { id: 'cell1' }, { id: 'pruned1', sdkSessionId: 'sdk2' }] });
-  put('data/spend.json', { sessions: { pruned1: { id: 'pruned1', transcript: { state: 'pruned' } } } });
-  put('data/data-guard-deleted.jsonl', `${JSON.stringify({ id: 'gone1', at: '2026-11-01T00:00:00Z' })}\n`);
+  for (const at of [`${B}/state.json`, 'data/state.json.3']) put(at, { sessions: [{ id: 'hub1' }, { id: 'cell1' }] });
+  for (const at of ['data', CELL]) put(`${at}/attachments/index.json`, { records: [] });
+  put('data/data-guard-deleted.jsonl', `${JSON.stringify({ id: 'gone1', at: '2026-11-01T00:00:00Z', pictures: ['c.png'] })}\n`);
 });
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -50,39 +52,38 @@ test('each kind of file is found where a portal has it now', async () => {
   put('data/uploads/hub1/a.png', 'picture a');
   put(`${B}/uploads/cell1/b.png`, 'picture b');
   put('projects/final-factory/review/moved.png', 'picture b');
-  // Histories: grown since, packed since, a secret taken out since, deleted by the guard; the copy's last line cut short.
+  // Histories: grown since, packed since, a secret taken out since, and the last line cut short in both.
   put(`${B}/transcripts/hub1.jsonl`, event(1, 'h') + event(2));
   put('data/transcripts/hub1.jsonl', event(1, 'h') + event(2) + event(3));
   put(`${B}/transcripts/cell1.jsonl`, event(1, 'c') + event(2));
   put(`${CELL}/transcripts/cell1.jsonl.gz`, zlib.gzipSync(event(1, 'c') + event(2) + event(3)));
-  put(`${B}/transcripts/scrubbed.jsonl`, event(1, SECRET) + event(2) + event(3).slice(0, 20));
-  put('data/transcripts/scrubbed.jsonl', event(1, '[secret]') + event(2) + event(3));
-  put(`${B}/transcripts/gone1.jsonl`, event(1));
+  put(`${B}/transcripts/scrubbed.jsonl`, event(1, `use ${SECRET} now`) + event(2));
+  put('data/transcripts/scrubbed.jsonl', event(1, 'use ghp_[redacted …bbbb] now') + event(2) + event(3));
+  put(`${B}/transcripts/cut.jsonl`, event(1) + event(2).slice(0, 20));
+  put('data/transcripts/cut.jsonl', event(1) + event(2) + event(3));
   put(`${B}/transcripts/packed.jsonl.gz`, zlib.gzipSync(event(1)));
   put(`${B}/transcripts/packed.jsonl.gz.tail`, 'x');
   put('data/transcripts/packed.jsonl', event(1) + event(2));
   // Pictures and attachments a portal's own rules deleted.
   put(`${B}/uploads/hub1/old.png`, 'an old picture');
   put('data/uploads/hub1/.media-removed.json', { 'old.png': { at: '2026-11-01', days: 14, bytes: 3 } });
-  put(`${B}/uploads/pruned1/c.png`, 'picture c');
+  put(`${B}/uploads/gone1/c.png`, 'picture c');
   put(`${B}/${blob('old attachment')}`, 'old attachment');
   put(`${B}/attachments/index.json`, { records: [{ id: 'att_1', sha256: sha('old attachment'), lastUsedAt: '2026-10-01T00:00:00Z' }] });
-  put('data/attachments/index.json', { records: [] });
-  // Claude Code's own files: grown, gone with the chat still there, gone with the chat deleted.
+  put('data/old/index.json', fs.readFileSync(path.join(root, B, 'attachments/index.json')));
+  // Claude Code's own file, grown.
   put(`${C}/sdk1.jsonl`, cli('u1'));
   put('home/.claude/projects/-srv-fff/sdk1.jsonl', cli('u1') + cli('u2'));
-  put(`${C}/sdk1/subagents/agent.jsonl`, cli('u9'));
-  put(`${C}/sdk2.jsonl`, cli('u3'));
   put('migrate/stage/beast.manifest.json', []);
   const l = (await compareLeftovers(root))!;
   assert.deepEqual(l.problems, []);
   assert.deepEqual(await held(), {
     'uploads/hub1/a.png': 'same', 'uploads/cell1/b.png': 'same',
-    'transcripts/hub1.jsonl': 'text', 'transcripts/cell1.jsonl': 'text', 'transcripts/scrubbed.jsonl': 'changed', 'transcripts/gone1.jsonl': 'deleted',
+    'transcripts/hub1.jsonl': 'text', 'transcripts/cell1.jsonl': 'text', 'transcripts/scrubbed.jsonl': 'changed', 'transcripts/cut.jsonl': 'text',
     'transcripts/packed.jsonl.gz': 'text', 'transcripts/packed.jsonl.gz.tail': 'tool',
-    'uploads/hub1/old.png': 'deleted', 'uploads/pruned1/c.png': 'deleted', [blob('old attachment')]: 'deleted', 'attachments/index.json': 'older',
-    'claude:sdk1.jsonl': 'text', 'claude:sdk1/subagents/agent.jsonl': 'resume', 'claude:sdk2.jsonl': 'resume',
-    'beast.manifest.json': 'tool', 'state.json': 'older',
+    'uploads/hub1/old.png': 'deleted', 'uploads/gone1/c.png': 'deleted', [blob('old attachment')]: 'deleted', 'attachments/index.json': 'same',
+    'claude:sdk1.jsonl': 'text',
+    'beast.manifest.json': 'tool', 'state.json': 'same',
   });
   const text = describe(l, true).join('\n');
   assert.match(text, /only here: 0\. Nothing was changed/);
@@ -110,11 +111,93 @@ test('what no portal has is named, with what of it is missing, and no text', asy
     'work.json': '1 records: items/w2',
     [blob('new attachment')]: 'no portal has it',
     'users.json': 'it may hold secrets: the portal has no such file of its own now',
-    'claude/-srv-fff/nobody.jsonl': 'no portal knows its conversation',
+    'claude/-srv-fff/nobody.jsonl': 'no portal has it',
     'uploads/hub1/a.png': 'no portal has it',
   });
   const text = describe(l, true).join('\n');
   for (const s of [SECRET, TEXT, 'picture a']) assert.ok(!text.includes(s), 'no file text is printed');
+});
+
+test('text that is in no portal is kept, whatever a portal deleted or renamed', async () => {
+  const why = async () => Object.fromEntries(onlyHere((await compareLeftovers(root))!).map((f) => [f.rel.replace('beast/data/', '').replace('claude/-srv-fff/', 'claude:'), f.why]));
+  // A chat the guard deleted, and a picture it does not name; the pictures of a chat that is still there.
+  put(`${B}/transcripts/gone1.jsonl`, event(1, 'a deleted chat'));
+  put(`${B}/uploads/gone1/unnamed.png`, 'unnamed');
+  put('data/data-guard-deleted.jsonl.1', `${JSON.stringify({ id: 'hub1', at: '2026-11-01T00:00:00Z', pictures: ['a.png'] })}\n`);
+  put('data/transcripts/hub1.jsonl', event(9));
+  put(`${B}/uploads/hub1/a.png`, 'picture of a chat');
+  put('data/uploads/hub1/.media-removed.json', {});
+  put(`${B}/uploads/hub1/constructor`, 'no tombstone');
+  // Words changed, and an end that is nowhere else.
+  put(`${B}/transcripts/reworded.jsonl`, event(1, 'the first words') + event(2));
+  put('data/transcripts/reworded.jsonl', event(1, 'other words') + event(2));
+  put(`${B}/transcripts/end.jsonl.gz`, zlib.gzipSync(event(1) + 'the end'));
+  put('data/transcripts/end.jsonl', event(1));
+  put(`${B}/transcripts/damaged.jsonl.gz`, zlib.gzipSync(event(1)).subarray(0, 12));
+  put('data/transcripts/damaged.jsonl', event(1));
+  // Claude Code's file of a chat a portal has, and its helper's.
+  put(`${C}/sdk1.jsonl`, cli('u1'));
+  put(`${C}/sdk1/subagents/agent.jsonl`, cli('u9'));
+  // The same ids, other text; a bare text in a list.
+  put(`${B}/work.json`, { items: [{ id: 'w1', text: 'before' }], notes: ['a private note'] });
+  put('data/work.json', { items: [{ id: 'w1', text: 'after' }], notes: ['a private note'] });
+  put(`${B}/max.json`, { notes: ['another private note'] });
+  put('data/max.json', { notes: [] });
+  // An old attachment a portal still has a record of.
+  put(`${B}/${blob('kept attachment')}`, 'kept attachment');
+  const records = { records: [{ id: 'att_2', sha256: sha('kept attachment'), lastUsedAt: '2026-10-01T00:00:00Z' }] };
+  put(`${B}/attachments/index.json`, records);
+  put(`${CELL}/attachments/index.json`, records);
+  // Only what the split recovered has it.
+  put(`${B}/transcripts/recovered.jsonl`, event(5));
+  put('data/h4-recovered/transcripts/recovered.jsonl', event(5));
+  const got = await why();
+  assert.match(got['max.json']!, /^1 records: notes\/#[0-9a-f]{12}$/);
+  delete got['max.json'];
+  assert.deepEqual(got, {
+    'transcripts/gone1.jsonl': 'no portal has it', 'uploads/gone1/unnamed.png': 'no portal has it', 'uploads/hub1/a.png': 'no portal has it', 'uploads/hub1/constructor': 'no portal has it',
+    'transcripts/reworded.jsonl': '1 of 2 lines', 'transcripts/end.jsonl.gz': '1 of 2 lines', 'transcripts/damaged.jsonl.gz': 'it cannot be unpacked',
+    'claude:sdk1.jsonl': 'no portal has it', 'claude:sdk1/subagents/agent.jsonl': 'no portal has it',
+    'work.json': 'an older version: a portal has every record it names, their text was not compared',
+    [blob('kept attachment')]: 'no portal has it', 'transcripts/recovered.jsonl': 'no portal has it',
+  });
+  // Without a readable list of a portal's attachments nothing says one was deleted.
+  put(`${CELL}/attachments/index.json`, { records: [] });
+  assert.equal((await why())[blob('kept attachment')], undefined);
+  put('data/attachments/index.json', 'x');
+  assert.equal((await why())[blob('kept attachment')], 'no portal has it');
+});
+
+test('onlyMasked: a masked secret and nothing else', () => {
+  const now = 'a ghp_[redacted …bbbb] b [redacted vault secret …cccc].';
+  assert.ok(onlyMasked(`a ${SECRET} b hunter2cccc.`, now));
+  for (const was of [`a ${SECRET} c hunter2cccc.`, `a ${SECRET} b two words cccc.`, `a ${SECRET} b hunter2cccc. more`, `a ghp_ b hunter2cccc.`, now]) assert.ok(!onlyMasked(was, now), was);
+  assert.ok(!onlyMasked('was', 'now'));
+});
+
+test('an archive a stopped run finished is compared, and taken only when it is whole', async () => {
+  put(`${B}/transcripts/lost.jsonl`, event(1));
+  put(`${B}/transcripts/lost.jsonl.gz`, zlib.gzipSync(event(2)));
+  const stage = path.join(root, 'migrate/stage');
+  const l = (await compareLeftovers(root))!;
+  const o = { data: path.join(root, 'data'), stage, name: `beast-move-${l.seen}`, files: onlyHere(l), by: 'ben' };
+  await assert.rejects(archiveFiles({ ...o, freeBytes: () => 9e8 }), /MB free, and the disk has 900/);
+  const at = await archiveFiles(o);
+  assert.deepEqual(fs.readdirSync(path.join(at, 'files/beast/data/transcripts')).sort(), ['lost.jsonl.gz', 'lost.jsonl.gz.gz']);
+  const copy = path.join(at, 'files/beast/data/transcripts/lost.jsonl.gz');
+  const good = fs.readFileSync(copy);
+  const refused = (why: RegExp) => assert.rejects(removeLeftovers(root, { seen: l.seen, archive: 2 }), why);
+  for (const bad of [zlib.gzipSync(event(3)), good.subarray(0, 15)]) {
+    fs.writeFileSync(copy, bad);
+    await refused(/the copy of beast\/data\/transcripts\/lost\.jsonl in .* is not the same file/);
+  }
+  fs.writeFileSync(copy, good);
+  put(`data/archive/beast-move-${l.seen}/files/more`, 'x');
+  await refused(/has 3 files, not 2/);
+  fs.rmSync(path.join(at, 'files/more'));
+  assert.ok(fs.existsSync(stage));
+  assert.equal((await removeLeftovers(root, { seen: l.seen, archive: 2 })).archived, at);
+  assert.ok(!fs.existsSync(stage));
 });
 
 test('the comparison writes nothing; the removal takes the stage and nothing beside it', async () => {
@@ -154,14 +237,14 @@ test('--archive keeps what is only there, whole and closed, before the stage goe
   const r = await removeLeftovers(root, { seen: l.seen, archive: 2, by: 'lothsahn' });
   const at = path.join(root, 'data/archive', `beast-move-${l.seen}`);
   assert.equal(r.archived, at);
-  assert.equal(fs.readFileSync(path.join(at, 'files/beast/data/transcripts/lost.jsonl'), 'utf8'), event(1));
-  assert.equal(fs.readFileSync(path.join(at, 'files/beast/data/work.json.1'), 'utf8'), JSON.stringify({ items: [{ id: 'w2' }] }));
-  assert.ok(!fs.existsSync(path.join(at, 'files/beast/data/transcripts/kept.jsonl')));
+  assert.equal(unpacked(path.join(at, 'files/beast/data/transcripts/lost.jsonl.gz')), event(1));
+  assert.equal(unpacked(path.join(at, 'files/beast/data/work.json.1.gz')), JSON.stringify({ items: [{ id: 'w2' }] }));
+  assert.ok(!fs.existsSync(path.join(at, 'files/beast/data/transcripts/kept.jsonl.gz')));
   const list = JSON.parse(fs.readFileSync(path.join(at, 'archive.json'), 'utf8'));
   assert.equal(list.by, 'lothsahn');
   assert.deepEqual(list.files.map((f: { path: string }) => f.path).sort(), only.map((f) => f.rel).sort());
   assert.deepEqual(fs.readdirSync(path.dirname(at)), [path.basename(at)]);
-  for (const f of only) assert.equal(Math.round(fs.statSync(path.join(at, 'files', f.rel)).mtimeMs / 1000), Math.round(f.mtimeMs / 1000));
+  for (const f of only) assert.equal(Math.round(fs.statSync(path.join(at, 'files', `${f.rel}.gz`)).mtimeMs / 1000), Math.round(f.mtimeMs / 1000));
   if (process.platform !== 'win32') {
     assert.equal(fs.statSync(at).mode & 0o777, 0o700);
     for (const p of fs.readdirSync(at, { recursive: true }) as string[]) assert.equal(fs.statSync(path.join(at, p)).mode & 0o077, 0, p);
@@ -178,7 +261,7 @@ test('a failed archive removes nothing', async () => {
   await refused(/nothing was removed: the archive failed: .*not a plain folder/);
   fs.rmSync(path.join(root, 'data/archive'));
   put(`data/archive/beast-move-${l.seen}/x`, 'x');
-  await refused(/nothing was removed: the archive failed: .*is there already/);
+  await refused(/nothing was removed: the archive failed: .*is not a plain folder/);
   assert.equal(fs.readFileSync(path.join(root, B, 'transcripts/lost.jsonl'), 'utf8'), event(1));
   assert.deepEqual(fs.readdirSync(path.join(root, `data/archive/beast-move-${l.seen}`)), ['x']);
 });
@@ -279,7 +362,7 @@ test('a stage another account may write in is not removed', { skip: process.plat
 });
 
 test('recordsIn names records by id, else by what they hold', () => {
-  assert.deepEqual([...recordsIn({ seq: 1, items: [{ id: 'w1' }], byDay: { d1: 2 }, tags: ['a'] })], ['seq', 'items/w1', 'byDay/d1', 'tags/a']);
+  assert.deepEqual([...recordsIn({ seq: 1, items: [{ id: 'w1' }], byDay: { d1: 2 }, tags: ['a'] })], ['seq', 'items/w1', 'byDay/d1', `tags/#${createHash('sha1').update('"a"').digest('hex').slice(0, 12)}`]);
   assert.match([...recordsIn({ x: [{ a: 1 }] })][0], /^x\/#[0-9a-f]{12}$/);
 });
 

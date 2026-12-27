@@ -23,7 +23,8 @@ import { dataGuardSettings, listTranscripts } from './dataGuard.ts';
 import { sessionSides } from './h4CopyFiles.ts';
 import { planH4Files } from './h4Files.ts';
 import { H4JoinRefusal, readMarker } from './h4Join.ts';
-import { KEEP_FREE_BYTES, copyFile, ownerOf, splitTime } from './h4Reports.ts';
+import { ownerOf } from './asOwner.ts';
+import { KEEP_FREE_BYTES, copyFile, splitTime } from './h4Reports.ts';
 
 /** In the cell's data once chats were restored: which, with the hash of what each says, so that it can be undone. */
 export const CHATS_RECORD = 'h4-chats-restored.json';
