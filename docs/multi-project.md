@@ -1009,10 +1009,13 @@ the page used to show a login form for it, a second sign-in that could not work.
     - An unassign, and giving the game sandboxes back, wait for its end too. One of a project no longer assigned is ended at the start.
   - **One daemon per folder** (w11567, `machine/folderLock.ts`). Every daemon, the computer's own and each project's, takes an
     operating-system lock on `<appDir>/daemon-lock/lock` as it starts. It ends with the process, however that ends, and no agent host
-    holds it on. **Report only:** a daemon that finds it held logs `folder lock: another process has it` with who took it last
-    (`holder.json` beside it), starts all the same, and logs when it got it. `not taken, going on without it` means this computer
-    or file system gives none. A release before this one takes no lock, so the checks by pid above stay. `FF_FOLDER_LOCK=off`
-    (daemon.json `env`) turns it off.
+    holds it on. A daemon that finds it held waits before it
+    touches anything: it logs `folder lock: another process has it (waiting for it ...)` with who took it last (`holder.json`
+    beside it) and `still waiting` every 15 s, and starts when the other one ends. After 5 minutes it logs `starting without it` and
+    starts all the same (a hung daemon ends itself after 3), so a lock that stays held never stops a computer's work. An update takes
+    a daemon that waits for one that is starting (its log grows) and puts nothing back meanwhile. `not taken, going on without it`
+    means this computer or file system gives no lock; such a start does not wait. A release before this lock takes none, so the
+    checks by pid above stay. `FF_FOLDER_LOCK` (daemon.json `env`): `log` only says that it is held, `off` takes no lock.
   - **A project inside the main daemon** (w11567, `machine/childInside.ts`). `inside` in a project's record in children.json means its
     work runs in the main daemon. **Nothing writes it yet**; this release only obeys it: no daemon is started for the project, an
     assign or unassign of it is refused, its files and sandboxes are left alone, and its portal is told. Code without that file would
