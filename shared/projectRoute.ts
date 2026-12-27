@@ -128,7 +128,7 @@ export function routeLine(a: { id: string; displayName: string; message: string;
       fence(a.personWords).slice(0, ROUTE_WORDS_MAX),
       '~~~',
     );
-    if (a.personWordsVerified) lines.push("If they decide a machine hold or its lift, quote them verbatim in update_work's `words` with `hold`: it is set at once.");
+    if (a.personWordsVerified) lines.push("If they decide a machine hold or its lift, or account/model settings (set_pool, set_default_model, set_heartbeat), quote them verbatim in `words`: it applies at once.");
     if (a.wroteAt) lines.push("If they decide a computer's settings (add_machine), quote them verbatim in request_work's or update_work's `words`: the dispatcher may then make that change for the request (w11674).");
   }
   return lines.join('\n');

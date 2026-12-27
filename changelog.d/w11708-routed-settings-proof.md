@@ -1,0 +1,1 @@
+- Project-cell account and model settings tools (`set_pool`, `set_default_model`, `set_heartbeat`, and `portal_action` `POST /api/settings`) now honor a hub-signed human-turn proof (`personWordsProof`) delivered via `route_to_project` (`[routed from All projects]` turns), while keeping forged/unsigned/missing proofs and destructive or non-settings tools refused (w11708).

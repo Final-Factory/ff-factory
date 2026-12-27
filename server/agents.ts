@@ -5651,8 +5651,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * (server/prefSource.ts prefGuard): their page change stands until they type that they want another. `chatId`: the
    * caller's chat with its person, none for a remote client. The dispatcher's list is any owner's own.
    */
-  private guardPrefs(kinds: readonly PrefKind[], person: string, by: Requester, chatId: string | undefined, words: string | undefined) {
-    const ask = chatId ? this.orchestrators.settingAsk(chatId, words) : {};
+  private guardPrefs(kinds: readonly PrefKind[], person: string, by: Requester, chatId: string | undefined, words: string | undefined, o: { allowRouted?: boolean } = {}) {
+    const ask = chatId ? this.orchestrators.settingAsk(chatId, words, o) : {};
     for (const kind of new Set(kinds)) {
       const p = this.prefNow(kind, person);
       const why = prefGuard({ change: p.change, chosen: p.chosen, acts: ask.acts, quoted: ask.quoted, ownPerson: kind === 'dispatcher' || isSamePerson(person, by.userId), now: Date.now() });
@@ -12200,7 +12200,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             const next = off ? null : (minutes ?? 15);
             const before = this.prefNow('heartbeat', who.userId);
             if (before.now === heartbeatText(next)) return `Nothing changed: the heartbeat is already ${before.now}, ${changeText(before.change)}.`;
-            this.guardPrefs(['heartbeat'], who.userId, who, personChat(), words);
+            this.guardPrefs(['heartbeat'], who.userId, who, personChat(), words, { allowRouted: true });
             this.setHeartbeat(who.userId, next, byTool(who, 'set_heartbeat'));
             return `${next ? `Heartbeat every ${next} min while ${who.displayName}'s workers are busy.` : 'Heartbeat off.'} It was ${before.now}, ${changeText(before.change)}.`;
           }),
@@ -12238,7 +12238,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           wrap(async ({ pool, person, words }) => {
             if (ctx.role === 'personal') {
               const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
-              if (caller && !this.personTurn(caller.id, words)) throw new Error(`the pool setting changes only on ${ctx.owner?.displayName ?? 'your person'}'s own words: ${this.personTurnNeed(caller.id, words)}`);
+              if (caller && !this.personTurn(caller.id, words, { allowRouted: true })) throw new Error(`the pool setting changes only on ${ctx.owner?.displayName ?? 'your person'}'s own words: ${this.personTurnNeed(caller.id, words, { allowRouted: true })}`);
             }
             const by = ctx.owner ?? actor();
             // An owner may set another login's (w13): a member with no Claude token of their own gets no orchestrator until an
@@ -12250,7 +12250,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             const to = toolPoolValue(pool, whose);
             const before = this.prefNow('pool', whose);
             if (isSamePerson(this.poolChoiceOf(whose).value, to)) return `Nothing changed: ${before.what} is already ${before.now}, ${changeText(before.change)}.`;
-            this.guardPrefs(['pool'], whose, by, personChat(), words);
+            this.guardPrefs(['pool'], whose, by, personChat(), words, { allowRouted: true });
             this.setPool(whose, to, byTool(by, 'set_pool'));
             const now = this.poolChoiceOf(whose);
             return `${before.what} is now ${poolText(now)}: ${now.meaning}. It was ${before.now}, ${changeText(before.change)}. It applies from each process's next start (${other ? 'their orchestrator' : 'this orchestrator'}'s at the next message after this turn).`;
@@ -12275,7 +12275,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             if (!named.length && model === undefined && gemini_model === undefined) throw new Error('name chat, workers, small_workers, dispatcher, model or gemini_model');
             if (ctx.role === 'personal') {
               const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
-              if (caller && !this.personTurn(caller.id, words)) throw new Error(`the model lists change only on ${ctx.owner?.displayName ?? 'your person'}'s own words: ${this.personTurnNeed(caller.id, words)}`);
+              if (caller && !this.personTurn(caller.id, words, { allowRouted: true })) throw new Error(`the model lists change only on ${ctx.owner?.displayName ?? 'your person'}'s own words: ${this.personTurnNeed(caller.id, words, { allowRouted: true })}`);
             }
             const by = ctx.owner ?? actor();
             const owner = this.identity.get(by.userId)?.role === 'owner';
@@ -12300,7 +12300,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             // A list named as it already is undoes nothing, so it needs no words.
             const asked = new Map(named.map(([k, v]) => [k, normalizeModelTiers(asList(v))] as const));
             const moves = before.filter(({ k, now }) => (model !== undefined && k !== 'dispatcher') || (gemini_model !== undefined && k === 'worker') || now !== listText(asked.get(k) ? { tiers: asked.get(k)!, auto: false } : { ...this.modelList(k, undefined), auto: true }));
-            this.guardPrefs(moves.map((m) => m.k), canon, by, personChat(), words);
+            this.guardPrefs(moves.map((m) => m.k), canon, by, personChat(), words, { allowRouted: true });
             const out: string[] = [];
             if (model !== undefined) out.push(`all lists ${this.setModelPref(who, 'claude', model, from)}`);
             if (gemini_model !== undefined) out.push(`Gemini ${this.setModelPref(who, 'gemini', gemini_model, from)}`);
@@ -13806,14 +13806,16 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           const pathname = a.path.split('?')[0];
           const hit = matchAction(a.method, pathname, this.portalActConsts);
           if (hit.refused) throw new Error(hit.refused);
+          const isAccountSettings = a.method === 'POST' && pathname === '/api/settings';
           if (hit.rule) {
             if (hit.rule.cls === 'own-turn' && (c.turnFrom ?? c.lastFrom) !== 'human') throw new Error(`${hit.rule.what}: only in a turn ${owner.displayName} started with a message of their own; a check-in, a timer or a relayed message is not one`);
-            if (!this.personTurn(c.info.id, a.words)) throw new Error(`${hit.rule.what} is done only on ${owner.displayName}'s own words: ${this.personTurnNeed(c.info.id, a.words)}`);
+            const turnOpt = isAccountSettings ? { allowRouted: true } : {};
+            if (!this.personTurn(c.info.id, a.words, turnOpt)) throw new Error(`${hit.rule.what} is done only on ${owner.displayName}'s own words: ${this.personTurnNeed(c.info.id, a.words, turnOpt)}`);
           }
           // w11462: the Settings page's own route: a choice of the person's own there stands here as it does for set_pool.
-          if (a.method === 'POST' && pathname === '/api/settings') {
+          if (isAccountSettings) {
             if (typeof a.body?.pool === 'string') toolPoolValue(a.body.pool, owner.userId);
-            this.guardPrefs(settingsKinds(a.body ?? {}), owner.userId, owner, c.info.id, a.words);
+            this.guardPrefs(settingsKinds(a.body ?? {}), owner.userId, owner, c.info.id, a.words, { allowRouted: true });
           }
           const r = await this.portalAct(owner.userId, a.method, a.path, a.body);
           if (hit.rule) console.log(`portal_action: ${a.method} ${pathname} for ${owner.userId} by their orchestrator ${c.info.id} -> ${r.status}${a.words ? ` (their words: ${JSON.stringify(a.words.slice(0, 200))})` : ''}`);
@@ -14784,7 +14786,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
    * Whether this orchestrator's current turn is its person's (the dispatcher has none: nobody writes to it), which
    * memory writes need (server/orchestratorMemory.ts): a turn the harness started may be relaying injected text.
    */
-  private personTurn(id: string, words?: string, o: { thisTurn?: boolean } = {}): boolean {
+  private personTurn(id: string, words?: string, o: { thisTurn?: boolean; allowRouted?: boolean } = {}): boolean {
     const h = this.sessions.sessions.get(id);
     // w5507: a turn a relayed message joined (SessionHandle.turnRelayed) is theirs only with their words quoted; w5896: or
     // their earlier words that decided it, quoted (Orchestrators.turnOwnWords).
@@ -14792,7 +14794,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
   }
 
   /** w5896: what would pass a gate reserved for the person's own words in this chat now (Orchestrators.ownWordsNeed). */
-  private personTurnNeed(id: string, words?: string, o: { thisTurn?: boolean } = {}): string {
+  private personTurnNeed(id: string, words?: string, o: { thisTurn?: boolean; allowRouted?: boolean } = {}): string {
     return this.orchestrators.ownWordsNeed(id, words, o) ?? 'their own words';
   }
 
