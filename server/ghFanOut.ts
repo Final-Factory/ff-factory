@@ -30,23 +30,49 @@ const VALUED = /^(?:--(?:with|from|python|project|directory|env-file|signal|kill
 
 /** An interpreter's options whose next word is a file it loads, or that say it loads one. */
 const LOADS = /^(?:--(?:import|require|loader|experimental-loader)|-r)(?:=(.*))?$/;
+/** An interpreter's options whose next word is a file it does not run as its script. */
+const FILE_OPTION = /^--(?:env-file(?:-if-exists)?|watch-path|rcfile|init-file)$/;
 /** The program is in the command (`-c`, `-e`) or comes on standard input (`-`): the words after it are its arguments. */
 const GIVEN_HERE = /^(?:-[a-z]*c|-p?e|-p|--eval|--print|-)$/;
+const SHELL = /^(?:bash|sh|zsh|dash|ksh)$/i;
+/** Commands that only read, write or name what they are given: a path or a command in their arguments is not run. */
+const READS = /^(?:echo|printf|e?grep|fgrep|rg|ag|cat|head|tail|less|jq|wc|sort|uniq|cut|diff|cmp|ls|test|\[|which|type|git|gh|ff-pr|sed|awk|cp|mv|rm|mkdir|touch|chmod|ln|stat|file|du|tee|read)$/i;
+const MAX_NESTED = 4;
+
+const nameOf = (w: string) => w.replace(/\\/g, '/').split('/').pop()!.replace(/\.exe$/i, '');
+
+/** The files a program given in the command (`python3 -c`, `node -e`, a heredoc) loads or starts. */
+function inlineLoads(text: string, depth: number): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/\b(?:(?:import|from|require|fork|run_path|execfile)\s*\(?\s*|exec\s*\(\s*(?:compile\s*\(\s*)?(?:open|Path|pathlib\.Path)\s*\(\s*)["'`]([^"'`\n]+)["'`]/g)) if (SCRIPT.test(m[1])) out.push(m[1]);
+  // `subprocess.run(["python3", "jobs.py"])`, `os.system("python3 jobs.py")`: its words as a command.
+  for (const m of text.matchAll(/\b(?:run|Popen|call|check_call|check_output|system|popen|spawn(?:Sync)?|exec(?:Sync|File|FileSync)?)\s*\(([^)\n]*)/g)) out.push(...scriptsIn(m[1].replace(/["'`,[\]]/g, ' '), depth + 1));
+  return out;
+}
 
 /**
  * The files an interpreter given `args` runs: what it loads first and its script; with `--test` every file named. The words
- * after the script are its arguments, and nothing runs those (w11665).
+ * after the script are its arguments, and nothing runs those (w11665), but for a command among them (`with-env.sh python3 x.py`).
  */
-function interpreted(args: readonly string[], inline: boolean): string[] {
+function interpreted(args: readonly string[], shell: boolean, depth: number): string[] {
   const out: string[] = [];
   const all = args.includes('--test');
   for (let i = 0; i < args.length; i++) {
     const load = LOADS.exec(args[i]);
-    if (load) {
+    if (load && !shell) {
       const f = load[1] ?? args[++i] ?? '';
       if (SCRIPT.test(f)) out.push(f);
-    } else if (inline && GIVEN_HERE.test(args[i])) break;
-    else if (SCRIPT.test(args[i]) && !args[i].startsWith('-')) {
+    } else if (FILE_OPTION.test(args[i])) i++;
+    else if (GIVEN_HERE.test(args[i])) {
+      if (shell) out.push(...scriptsIn(args[i + 1] ?? '', depth + 1));
+      else {
+        const program = args[i + 1] ?? '';
+        out.push(...inlineLoads(program, depth));
+        // `node -e "import(process.argv[1])" ./x.mjs`: the program loads what it is given.
+        if (/\bargv\b/.test(program) && /\b(?:import|require|exec|run_path)\s*\(/.test(program)) out.push(...args.slice(i + 2).filter((w) => SCRIPT.test(w)));
+      }
+      break;
+    } else if (SCRIPT.test(args[i]) && !args[i].startsWith('-')) {
       out.push(args[i]);
       if (!all) break;
     }
@@ -54,18 +80,30 @@ function interpreted(args: readonly string[], inline: boolean): string[] {
   return out;
 }
 
+/** The bodies of a command's heredocs: a script it writes and then runs, or a program for an interpreter. */
+const heredocs = (command: string): string[] => [...command.matchAll(/<<-?[ \t]*\\?(["']?)([\w.-]+)\1[^\n]*\n([\s\S]*?)\n[ \t]*\2(?=[ \t\r]*(?:\n|$))/g)].map((m) => m[3]);
+/** A script on an interpreter's standard input: `python3 < x.py`, `python3 - < x.py`. */
+const STDIN_SCRIPT = /(?:^|[\s;&|(/])(?:python[\d.]*|py|node|bash|sh|zsh|ruby|perl|deno|bun)(?:[ \t]+-\S*)*[ \t]*<[ \t]*["']?([^\s"'<>|;&()]+)/gi;
+/** Text or files piped into an interpreter that has no script of its own: `echo "…" | bash`, `cat x.py | python3 -`. */
+const PIPED_IN = /\|[ \t]*(?:[\w./-]*\/)?(?:python[\d.]*|node|bash|sh|zsh)(?:[ \t]+-[su]?)*[ \t]*(?:$|[\n;&|)<])/i;
+
 /**
  * The script files a command runs, as written (quotes off): the program of a simple command (`./a.sh`), or a script handed to
- * an interpreter (`python x.py`, `node --import ./t.ts y.ts`, `uv run --with x python3 z.py`). A script only named as an
- * argument (`grep -n x machine/daemon.ts`, `cat a.py`) is not run, so it is not read.
+ * an interpreter (`python x.py`, `node --import ./t.ts y.ts`, `uv run --with x python3 z.py`), in the command itself or in a
+ * command it gives another program as text (`ssh h "…"`, a heredoc, `cmd="…"; $cmd`). A script only named as an argument
+ * (`grep -n x machine/daemon.ts`, `cat a.py`) is not run, so it is not read.
  */
-export function scriptsOf(command: string): string[] {
+export const scriptsOf = (command: string): string[] => [...new Set(scriptsIn(command, 0))];
+
+function scriptsIn(command: string, depth: number): string[] {
   const out: string[] = [];
-  const steps = shellSteps(command)?.filter((s) => !s.data && !s.scope).map((s) => s.words);
+  if (depth > MAX_NESTED || !command.trim()) return out;
+  const steps = shellSteps(command)?.filter((s) => !s.scope).map((s) => s.words);
+  const piped = PIPED_IN.test(command);
   // A command that does not parse is split at its separators and spaces.
   for (const words of steps ?? command.split(/&&|\|\||[;&|\n()]/).map((seg) => seg.trim().split(/\s+/).map((w) => w.replace(/^["']|["']$/g, '')).filter(Boolean))) {
     let i = 0;
-    while (i < words.length && /^\w+=/.test(words[i])) i++;
+    for (; i < words.length && /^\w+=/.test(words[i]); i++) if (/\s/.test(words[i])) out.push(...scriptsIn(words[i].replace(/^\w+=/, ''), depth + 1));
     // Past wrappers and their options (`timeout 60`, `uv run -q --with pillow`) to the program.
     for (let wrapped = false; i < words.length; ) {
       const w = words[i];
@@ -75,11 +113,27 @@ export function scriptsOf(command: string): string[] {
     }
     const program = words[i];
     if (!program) continue;
-    const name = program.replace(/\\/g, '/').split('/').pop()!.replace(/\.exe$/i, '');
+    const name = nameOf(program);
+    const rest = words.slice(i + 1);
+    if (READS.test(name) && !(name === 'git' && rest.some((w) => /^(?:-x|--exec|foreach|run)$/.test(w)))) {
+      if (piped) for (const w of rest) out.push(...(/\s/.test(w) ? scriptsIn(w, depth + 1) : SCRIPT.test(w) ? [w] : []));
+      continue;
+    }
     if (SCRIPT.test(program)) out.push(program);
-    else if (INTERPRETER.test(name)) out.push(...interpreted(words.slice(i + 1), !/^(?:bash|sh|zsh)$/i.test(name)));
+    // The first interpreter, and one given to it or to another program as a command.
+    let own = true;
+    for (let k = i; k < words.length; k++) {
+      const n = nameOf(words[k]);
+      if (!INTERPRETER.test(n) || (k > i && !/^(?:python[\d.]*|node|bash|sh|zsh|tsx|bun|deno|ruby|perl)$/.test(n))) continue;
+      out.push(...interpreted(words.slice(k + 1), SHELL.test(n), depth));
+      if (k === i) own = SHELL.test(n);
+    }
+    // A command given as text, but not to a program whose arguments are its own data (`python3 a.py "…"`).
+    if (own) for (const w of rest) if (/\s/.test(w)) out.push(...scriptsIn(w, depth + 1));
   }
-  return [...new Set(out)];
+  for (const body of heredocs(command)) out.push(...scriptsIn(body, depth + 1), ...inlineLoads(body, depth));
+  for (const m of command.matchAll(STDIN_SCRIPT)) if (SCRIPT.test(m[1])) out.push(m[1]);
+  return out;
 }
 
 /** A path as the command wrote it, with $VAR and ${VAR} filled from `env`, a Git Bash /c/… path as C:/…, relative to `cwd`. */

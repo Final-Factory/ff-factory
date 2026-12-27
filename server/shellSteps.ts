@@ -86,7 +86,7 @@ abstract class Reader {
       this.out.push({ words, bare, data });
       return;
     }
-    const inner = this.nestedShell(words);
+    const inner = this.nestedShell(fromInput({ words: [...words], bare: new Set(bare) }).words);
     // The text a person reads (a title, a message) is not judged, as in guard.ts withoutTextArgs.
     for (let k = 0; k < words.length; k++) {
       if (words[k].includes(OUTPUT)) continue;

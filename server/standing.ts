@@ -951,6 +951,7 @@ ${a.charter}
         protectedPaths: place.protectedPaths,
         gameRepos: place.gameRepos,
         publicIdentity: publicIdentityOf(this.cfg),
+        guardErrors: this.cfg.guardErrors ?? 'on',
         standing: { folder: a.folder, groups: a.tools, offLimits: place.offLimits, secrets: place.secrets },
       },
       // w3093: it commits as the noreply identity in every clone, as a sandbox worker does (server/publicGit.ts gitIdentityEnv).

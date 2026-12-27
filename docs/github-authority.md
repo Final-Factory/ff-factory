@@ -101,8 +101,8 @@ secret. Kinds: `gh-api-variable`, `pr-edit-variable`, `ffu-dir`, `process-end`, 
 
 ## How a command is read (w11665)
 
-The guard reads one command several ways and refuses when any reading does, so a new reading never lets through what an
-older one refused:
+The guard reads one command several ways and refuses when any reading does, so a new reading adds refusals and takes
+none away. One thing passes that did not: a quoted folder with a space, once refused as unreadable, is now read and judged by its repository.
 
 - **As written, and with its continued lines joined** (a trailing backslash, a backtick in PowerShell).
 - **Word by word** (`server/shellSteps.ts`): the simple commands the shell would run, each with its real words. A quoted folder
@@ -114,8 +114,8 @@ What follows from it:
 | Case | Passes | Refused |
 | --- | --- | --- |
 | `gh api` | judged by its own endpoint, `..` resolved, whatever a header, a title or a body mentions | a method-override header counts as a write |
-| A variable outside quotes, or a whole extra word, beside `-R` in a `gh` write | as a flag's value or the pull request's number (`gh pr merge $N -R <repo> --match-head-commit $SHA`) | anywhere else, where it could add a second `-R`: write the flag out |
-| A push whose branches come from its input (`xargs`, `parallel`, `ForEach-Object`) | reading commands fed the same way | the push: name the branches |
+| A variable outside quotes, or a whole extra word, beside `-R` in a `gh` write | as a flag's value or the pull request's number (`gh pr merge $N -R <repo> --match-head-commit $SHA`) | anywhere else, where it could add a second `-R`: write the flag out. Files to upload to a release and the numbers of `gh issue edit` may be quoted variables |
+| A push whose branches come from its input (`xargs`, `parallel`, a deletion inside `ForEach-Object`) | reading commands fed the same way | the push: name the branches |
 | `ff-leftovers end` | your own session, `ff-leftovers list` for any | with another session's `FF_SESSION_ID` |
 | More than 100 folders, remotes or pull requests to look up in one command | split into several commands | the whole command |
 

@@ -4,7 +4,7 @@ import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 export const checkBroke = (name: string, error: unknown): string =>
   `Refused (w11665): FF Factory's ${name} check hit an error of its own on this call and could not judge it (${String(error instanceof Error ? error.message : error).replace(/\s+/g, ' ').slice(0, 300)}). Your call may be fine. ` +
   'The way on: send it again once, then in a simpler form (one command at a time, paths written out). If simple commands such as `pwd` are refused with this text too, the check is broken for every worker: end your turn and say so. ' +
-  'An owner of Final Factory sets the config key `guardErrors` to "warn" (set_app_config or the portal\'s settings; no deploy), and each worker then runs again from its next turn while the check is fixed (docs/worker-fence.md).';
+  'An owner of Final Factory sets the config key `guardErrors` to "warn" (set_app_config or the portal\'s settings; no deploy), and each worker then runs again from the next message it gets while the check is fixed (docs/worker-fence.md).';
 
 /**
  * w11665: a PreToolUse hook whose own error refuses the call. Claude Code lets a call go ahead when its hook throws. The

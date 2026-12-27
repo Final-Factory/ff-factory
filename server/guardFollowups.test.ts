@@ -51,6 +51,8 @@ test('w11665 item 2: a command with more lookups than the check reads is refused
 test('w11665 item 3: a folder with a space in its name is judged by its whole path', () => {
   refuses(['git -C "V:/w/my ffu" push origin --delete master', 'cd "V:/w/my ff" && git push origin HEAD:main', 'cd "V:/w/my ff" && gh pr merge 5 --squash', 'cd "V:/w/my ff" && ff-pr merge']);
   refuses(['git -C "V:/w/my ffu" push origin --delete master', 'Set-Location "V:/w/my ff"; gh pr merge 5 --squash'], PS);
+  refuses(['git -C "V:\\w\\my ffu" push origin --delete master'], PS);
+  passes(['git -C "V:\\w\\my ffu" push origin HEAD', 'Set-Location "V:\\w\\my ffu"; git push origin HEAD'], PS);
   passes(['git -C "V:/w/my ffu" push origin w1-x', 'cd "V:/w/my ffu" && git push origin w1-x', 'cd "V:/w/my ffu" && gh pr merge 5 --squash', 'cd "V:/w/my ffu" && ff-pr merge', 'git -C "V:/w/my ffu" status']);
   passes(['git -C "V:/w/my ffu" push origin w1-x', 'Set-Location "V:/w/my ffu"; gh pr merge 5 --squash'], PS);
 });
@@ -58,6 +60,10 @@ test('w11665 item 3: a folder with a space in its name is judged by its whole pa
 test('w11665 item 4: a variable that may add a flag beside a named repository', () => {
   refuses(['gh pr edit 5 -R Final-Factory/ffu $X --title y', 'gh pr comment 5 -R Final-Factory/ffu $X --body y', 'gh pr edit 5 -R Final-Factory/ffu "$X" --title y']);
   refuses(['gh pr edit 5 -R Final-Factory/ffu @X --title y'], PS);
+  refuses(['gh pr create -R Final-Factory/ffu $ARGS --title y', 'gh issue create -R Final-Factory/ffu $ARGS']);
+  const several = ['gh release upload v1 "$TMPDIR/a.zip" "$TMPDIR/b.zip" -R Final-Factory/ffu', 'gh release create v1 "$TMPDIR/a.zip" -R Final-Factory/ffu --title v1', 'gh issue edit 5 6 "$N" -R Final-Factory/ffu --add-label bug'];
+  passes(several);
+  passes(several, PS);
   passes(['N=5; gh pr edit $N -R Final-Factory/ffu --title y', 'gh pr edit 5 -R Final-Factory/ffu --title "$T" --body-file "$TMPDIR/b.md"', 'gh pr merge $N -R Final-Factory/ffu --squash --match-head-commit $SHA']);
   passes(['gh pr edit 5 -R Final-Factory/ffu --title "$T"', 'gh pr edit $n -R Final-Factory/ffu --title y'], PS);
 });
@@ -69,6 +75,9 @@ test('w11665 item 5: an api call is judged by its own path and method', () => {
     'gh api -H "X-HTTP-Method-Override: PATCH" repos/Final-Factory/ff-factory/pulls/5',
     'gh api -X PATCH repos/Final-Factory/ffu/../ff-factory/pulls/5 -f title=x',
     'gh api -X PATCH repos/Final-Factory/ffu/%2e%2e/ff-factory/pulls/5 -f title=x',
+    'gh api -X PATCH https://API.GITHUB.COM/repos/Final-Factory/ff-factory/pulls/5 -f title=x',
+    'gh api -X PATCH "repos/Final-Factory/ff-factory/pulls/5%3Fa=repos/Final-Factory/ffu" -f title=x',
+    'gh api -X PATCH repos/{owner}/ff-factory/pulls/5 -f title=x',
   ];
   refuses(bad);
   refuses(bad, PS);
@@ -77,6 +86,8 @@ test('w11665 item 5: an api call is judged by its own path and method', () => {
     'gh api -X PATCH repos/Final-Factory/ffu/pulls/5 -f title="see repos/Final-Factory/ff-factory/pulls/5"',
     'gh api repos/Final-Factory/ff-factory/compare/main...w1-x --jq .status',
     'gh api repos/Final-Factory/ff-factory/pulls/5 --jq .title',
+    'gh api repos/Final-Factory/ff-factory/pulls/5 > "$TMPDIR/pr.json"',
+    "gh api repos/Final-Factory/ff-factory/pulls/5 --jq '. as $x | $x.title'",
   ];
   passes(good);
   passes(good, PS);
@@ -84,6 +95,8 @@ test('w11665 item 5: an api call is judged by its own path and method', () => {
 
 test('w11665 item 6: a push whose branches come from its input', () => {
   refuses(['echo rescue/x | xargs git push origin --delete', 'cat list.txt | xargs -n1 git push origin --delete', 'cat list.txt | xargs -I{} git push origin --delete {}', 'cat list.txt | parallel git push origin --delete']);
+  refuses(['-r', '-t', '-0', '-d "\\n"', '-P 1', '--max-args 1', '--'].map((o) => `cat list.txt | xargs ${o} git push origin --delete`));
+  refuses(['cat list.txt | xargs /usr/bin/git push origin --delete', 'cat list.txt | xargs -I{} sh -c "git push origin {}"']);
   refuses(['Get-Content list.txt | ForEach-Object { git push origin --delete $_ }'], PS);
   passes(['ls | xargs git add', 'git push origin --delete w1-feature', 'echo a b | xargs -n1 echo', 'git ls-files -m | xargs git diff --']);
   passes(['git push origin --delete w1-feature', 'Get-Content list.txt | ForEach-Object { git show $_ }'], PS);
@@ -91,6 +104,7 @@ test('w11665 item 6: a push whose branches come from its input', () => {
 
 test('w11665 item 7: ending leftovers is for the own session', () => {
   refuses(['FF_SESSION_ID=deadbeef ff-leftovers end', 'export FF_SESSION_ID=deadbeef; ff-leftovers end', 'env FF_SESSION_ID=deadbeef ff-leftovers end']);
+  refuses(['for FF_SESSION_ID in deadbeef; do export FF_SESSION_ID; ff-leftovers end; done']);
   refuses(['$env:FF_SESSION_ID = "deadbeef"; ff-leftovers end'], PS);
   passes(['ff-leftovers end', 'ff-leftovers list && ff-leftovers end', 'FF_SESSION_ID=40ffdeed ff-leftovers end', 'FF_SESSION_ID=deadbeef ff-leftovers list']);
   passes(['ff-leftovers end', '$env:FF_SESSION_ID = "40ffdeed"; ff-leftovers end'], PS);
@@ -102,6 +116,7 @@ test('w11665 item 8: a file a command only names is no script it runs', () => {
     assert.equal(fanOutRefusal(c, {}, '/w', read), undefined, c);
   }
   for (const c of ['python3 jobs.py', 'python3 -u jobs.py a.ts', 'node --import ./guard.ts x.mjs', 'bash -c "python3 jobs.py"']) assert.ok(fanOutRefusal(c, {}, '/w', read), c);
+  for (const c of ['cat jobs.py | python3', 'python3 < jobs.py', 'python3 - < jobs.py', 'uv run jobs.py', 'timeout 60 python3 jobs.py']) assert.ok(fanOutRefusal(c, {}, '/w', read), c);
   assert.deepEqual(scriptsOf('python3 a.py b.py && node --test c.test.ts d.test.ts'), ['a.py', 'c.test.ts', 'd.test.ts']);
 });
 

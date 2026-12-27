@@ -1262,12 +1262,14 @@ the portal's settings).
 - `"on"` (unset) refuses a call whose check broke.
 - `"warn"` lets it through with the log line. What a working check refuses stays refused.
 
-The portal sends the mode in each worker's launch spec, so a change reaches a worker at its next turn. Every tool that is not
+The portal sends the mode in each worker's launch spec. An idle worker started with another mode restarts before its next
+message; one with background work running, or a night run, keeps its mode until that ends. A standing worker takes it at its
+next run. Every tool that is not
 judged by a broken check, and every worker's plain message, still works, so a worker can end its turn and say what broke.
 
 - **Not the SDK's `onFailure: 'block'`:** it gives the worker no text, so no way back, and a Claude Code that does not know it
   refuses to start.
-- **A hook that hangs** blocks the call at its time limit already.
+- **A hook that hangs** blocks the call at its time limit already (Claude Code's default, 600 s); `"warn"` does not change that.
 - **An error the guard handles itself** (the temp write fence above, an unreadable remote) keeps its own rule.
 - **Not covered:** the unity editor's gate and the orchestrators' and operations worker's hooks.
 
