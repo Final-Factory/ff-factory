@@ -36,7 +36,7 @@ const FILE_OPTION = /^--(?:env-file(?:-if-exists)?|watch-path|rcfile|init-file)$
 const GIVEN_HERE = /^(?:-[a-z]*c|-p?e|-p|--eval|--print|-)$/;
 const SHELL = /^(?:bash|sh|zsh|dash|ksh)$/i;
 /** Commands that only read, write or name what they are given: a path or a command in their arguments is not run. */
-const READS = /^(?:echo|printf|e?grep|fgrep|rg|ag|cat|head|tail|less|jq|wc|sort|uniq|cut|diff|cmp|ls|test|\[|which|type|git|gh|ff-pr|sed|awk|cp|mv|rm|mkdir|touch|chmod|ln|stat|file|du|tee|read)$/i;
+const READS = /^(?:echo|printf|e?grep|fgrep|rg|ag|cat|head|tail|less|jq|wc|sort|uniq|cut|diff|cmp|ls|test|\[|which|type|git|gh|ff-pr|sed|[gmn]?awk|cp|mv|rm|mkdir|touch|chmod|ln|stat|file|du|tee|read)$/i;
 const MAX_NESTED = 4;
 
 const nameOf = (w: string) => w.replace(/\\/g, '/').split('/').pop()!.replace(/\.exe$/i, '');
@@ -56,7 +56,7 @@ const LOADS_CODE = /\brunpy\b|\bimportlib\b|\b__import__\b|\bexecfile\b|\bcreate
 const STARTER = /subprocess|child_process|\bos\.(?:system|popen|exec|spawn|posix_spawn|startfile)|\bfrom\s+os\s+import\b|\bpty\b|\bpexpect\b|\bexeca|["']zx["']|cross-spawn|["'](?:node:)?cluster["']|\bBun\.(?:spawn|\$)|\bDeno\.(?:run|Command)|\bcommands\.getoutput/;
 /** A start: its first word when that is written out, and the rest of that text. */
 const STARTS = /(?:\b(?:subprocess|sp|child_process|cp|Bun|Deno)\.\w*|\bos\.(?:system|popen|exec|spawn|posix_spawn|startfile)\w*|(?<![.\w])(?:run|Popen|call|check_call|check_output|getoutput|system|popen|spawn(?:Sync)?|exec(?:Sync|File|FileSync|a)?|fork|\$))\s*(?:\(\s*\[?|`)\s*(?:f?["'`]?([\w./-]+)(?=["'`\s])([^"'`\n]*))?/g;
-const INTO_INTERPRETER = /[;&|]\s*(?:python[\d.]*|node|ba?sh|zsh|xargs|env|ruby|perl|deno|bun)(?![\w-])/;
+const INTO_INTERPRETER = /[;&|]\s*(?:[\w./-]*\/)?(?:python[\d.]*|node|ba?sh|zsh|xargs|env|ruby|perl|deno|bun)(?![\w-])/;
 /** Shell, Ruby and Perl run a word of theirs in too many ways to tell apart. */
 const SHELL_LIKE = /\.(?:sh|ps1|rb|pl)$/i;
 
@@ -69,25 +69,41 @@ export function mayRunItsArguments(text: string, shellLike = false): boolean {
   if (shellLike || LOADS_CODE.test(text)) return true;
   if (!STARTER.test(text)) return false;
   const starts = [...text.matchAll(STARTS)];
-  return !starts.length || starts.some((m) => !(m[1] && READS.test(nameOf(m[1]))) || /[;&|]/.test(m[2] ?? '') || INTO_INTERPRETER.test(text.slice(m.index, m.index + 400).split('\n', 1)[0]));
+  return !starts.length || starts.some((m) => !(m[1] && READS.test(nameOf(m[1]))) || /[;&|]/.test(m[2] ?? '') || INTO_INTERPRETER.test(text.slice(m.index, m.index + 400)));
 }
 
 const MAX_MODULES = 20;
-/** A script's text with the modules of its own folders that it imports, as one of them may do the starting. */
-function withModules(file: string, textOf: (s: string) => string | undefined): string | undefined {
-  const texts: string[] = [];
-  const seen = new Set([file]);
-  for (const f of seen) {
-    const text = textOf(f);
-    if (text === undefined) continue;
-    texts.push(text);
-    const dir = f.replace(/[^\\/]*$/, '');
-    const names = /\.pyw?$/i.test(f)
-      ? [...text.matchAll(/^[ \t]*(?:from[ \t]+\.*([\w.]+)[ \t]+import\b|import[ \t]+([\w., \t]+))/gm)].flatMap((m) => (m[1] ?? m[2]).split(',').map((n) => `${n.trim().split(/\s/)[0].replace(/\./g, '/')}.py`))
-      : [...text.matchAll(/(?:\bfrom|\bimport|\brequire\s*\()\s*["'](\.{1,2}\/[^"'\n]+)["']/g)].map((m) => (SCRIPT.test(m[1]) ? m[1] : `${m[1]}.js`));
-    for (const n of names) if (seen.size < MAX_MODULES) seen.add(dir + n);
+const MAX_LOOKUPS = 400;
+/** The files that may hold the modules a program imports from its own folders: Python's by name, the others by `./`. */
+function modulesOf(text: string, dir: string, python: boolean): string[] {
+  if (!python) return [...text.matchAll(/(?:\bfrom|\bimport|\brequire\s*\()\s*["'](\.{1,2}\/[^"'\n]+)["']/g)].flatMap((m) => (SCRIPT.test(m[1]) ? [m[1]] : ['.js', '.ts', '.mjs', '.cjs', '/index.js', '/index.ts'].map((e) => m[1] + e))).map((f) => dir + f);
+  const names: string[] = [];
+  for (const m of text.matchAll(/(?:^|;)[ \t]*(?:from[ \t]+([\w.]+)[ \t]+import[ \t]+\(?([\w, \t]*)|import[ \t]+([\w., \t]+))/gm)) {
+    const listed = (m[2] ?? m[3]).split(',').map((n) => n.trim().split(/\s/)[0]).filter(Boolean).slice(0, MAX_LOOKUPS);
+    const from = m[1]?.replace(/^\.+/, '');
+    if (from === undefined) names.push(...listed);
+    else names.push(...(from ? [from] : []), ...listed.map((n) => (from ? `${from}.${n}` : n)));
   }
-  return texts.length ? texts.join('\n') : undefined;
+  return names.map((n) => `${dir}${n.replace(/\./g, '/')}.py`);
+}
+
+/** A program's text with the modules of its own folders that it imports, as one of them may do the starting. */
+function withModules(own: string | undefined, file: string, textOf: (s: string) => string | undefined): string | undefined {
+  if (own === undefined) return undefined;
+  const texts = [own];
+  const seen = new Set([file]);
+  const next = [{ text: own, file }];
+  for (const at of next) {
+    for (const f of modulesOf(at.text, at.file.replace(/[^\\/]*$/, ''), !/\.[cm]?[jt]s$/i.test(at.file))) {
+      if (seen.has(f) || texts.length > MAX_MODULES || seen.size > MAX_LOOKUPS) continue;
+      seen.add(f);
+      const text = textOf(f);
+      if (text === undefined) continue;
+      texts.push(text);
+      next.push({ text, file: f });
+    }
+  }
+  return texts.join('\n');
 }
 
 /** The files a program given in the command (`python3 -c`, `node -e`, a heredoc) loads or starts. */
@@ -165,7 +181,7 @@ function scriptsIn(command: string, depth: number, handed: Handed[]): string[] {
     if (!program) continue;
     const name = nameOf(program);
     const rest = words.slice(i + 1);
-    if (/^[gm]?awk$/i.test(name)) for (const w of rest) out.push(...inlineLoads(w, depth, handed));
+    if (/^[gmn]?awk$/i.test(name)) for (const w of rest) for (const m of w.matchAll(/\bsystem\s*\(\s*(['"'])([^\n]*?)\1/g)) out.push(...scriptsIn(m[2], depth + 1, handed));
     if (READS.test(name) && !(name === 'git' && rest.some((w) => /^(?:-x|--exec|foreach|run)$/.test(w)))) {
       if (piped) for (const w of rest) out.push(...(/\s/.test(w) ? scriptsIn(w, depth + 1, handed) : SCRIPT.test(w) ? [w] : []));
       continue;
@@ -229,15 +245,17 @@ export function textsOf(command: string, env: Record<string, string | undefined>
 
 /** Whether a program may run the scripts it is handed; one whose text cannot be read may. */
 function runsThem(h: Handed, command: string, direct: string[], textOf: (s: string) => string | undefined): boolean {
-  if (h.text !== undefined) return mayRunItsArguments(h.text) || /\$(?:[@*0-9]|\{[@*0-9])/.test(h.text);
+  // A program with no file of its own imports from the folder it runs in, in either language.
+  const inline = (text: string) => [withModules(text, '', textOf)!, withModules(text, '.js', textOf)!];
+  if (h.text !== undefined) return inline(h.text).some((t) => mayRunItsArguments(t)) || /\$(?:[@*0-9]|\{[@*0-9])/.test(h.text);
   if (h.by === '-') {
-    const texts = [...heredocs(command), ...direct.map((s) => withModules(s, textOf))];
+    const texts = [...heredocs(command).flatMap(inline), ...direct.map((s) => withModules(textOf(s), s, textOf))];
     return !texts.length || texts.some((t) => t === undefined || mayRunItsArguments(t));
   }
   const by = h.by!;
   // The command may write the script it then runs (`cat > a.py <<'E'`): its text is in the command.
   const written = command.split(/[\s"'>]+/).filter((w) => w.endsWith(nameOf(by))).length > 1 ? heredocs(command) : [];
-  const texts = [withModules(by, textOf), ...written].filter((t) => t !== undefined);
+  const texts = [withModules(textOf(by), by, textOf), ...written.map((t) => withModules(t, by, textOf))].filter((t) => t !== undefined);
   return !texts.length || texts.some((t) => mayRunItsArguments(t, SHELL_LIKE.test(by)));
 }
 

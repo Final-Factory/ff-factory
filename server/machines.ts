@@ -2771,7 +2771,7 @@ export class MachineManager {
   }
 
   /** Whether a turn this portal just sent `s` counts as mid-turn before its daemon says so (w3597). */
-  private isStarting(s: SessionHandle) {
+  isStarting(s: SessionHandle) {
     const st = this.starting.get(s.info.id);
     return !!st && Date.now() - st.at < START_COUNT_MS;
   }
