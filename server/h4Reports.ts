@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WorkItem } from '../shared/types.ts';
+import { ownerOf } from './asOwner.ts';
 import { listDirs, readReportFile, reportSide, type ReportFileRaw } from './h4FinalFactoryCell.ts';
 import { H4JoinRefusal, readMarker, sameReport } from './h4Join.ts';
 import { REPORT_ID } from './reports.ts';
@@ -118,29 +119,6 @@ function plan(hubRoot: string, cellRoot: string) {
 
 /** Counts what a restore would do; writes nothing. */
 export const planH4Reports = (hubRoot: string, cellRoot: string): H4ReportsCounts => plan(hubRoot, cellRoot).counts;
-
-/**
- * Runs `fn` as the account that owns `dir`: root reads one portal's files, but writes into the other's folders,
- * which that account could have put links in, only with that account's rights.
- */
-export function ownerOf(dir: string): <T>(fn: () => T) => T {
-  const { uid, gid } = fs.statSync(dir);
-  if (process.geteuid?.() !== 0 || uid === 0) return (fn) => fn();
-  return (fn) => {
-    // Root's other groups too: with them a file could be read that the account itself cannot.
-    const groups = process.getgroups!();
-    process.setgroups!([gid]);
-    process.setegid!(gid);
-    process.seteuid!(uid);
-    try {
-      return fn();
-    } finally {
-      process.seteuid!(0);
-      process.setegid!(0);
-      process.setgroups!(groups);
-    }
-  };
-}
 
 export function copyFile(src: string, dst: string, asOwner: <T>(fn: () => T) => T) {
   const from = fs.openSync(src, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);

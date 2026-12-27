@@ -36,12 +36,13 @@ export const applyTempRootLock = (d: Omit<RootLockDeps, 'sandboxRoot' | 'name' |
 
 export const OWN_TEMP_REMAKE_MS = 15_000;
 
-/** Makes the running workers' own temp folders that are gone: in a closed temp root a worker that removed its own cannot. */
-export async function remakeOwnTemp(own: readonly string[], log: (line: string) => void): Promise<void> {
+/** Makes the running workers' own temp folders that are gone: in a closed temp root a worker that removed its own cannot. `made` gives each the owner's note (scopeLabel.ts). */
+export async function remakeOwnTemp(own: readonly string[], log: (line: string) => void, made?: (dir: string) => Promise<void>): Promise<void> {
   for (const d of own) {
     try {
       await fs.promises.mkdir(d); // never the root with it
       log(`own temp: made ${path.basename(d)} again: its worker removed it`);
+      await made?.(d);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'EEXIST') continue;
       log(`own temp: ${path.basename(d)} is gone and could not be made again: ${(e as Error).message}`);

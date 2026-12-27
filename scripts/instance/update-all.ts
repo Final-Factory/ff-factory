@@ -44,6 +44,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { type StepToken, githubStepSync, readToken } from '../../server/githubStep.ts';
 import { raiseOwnPriority, raiseTaskPs } from './priority.ts';
 import { endProcs, endStart, listProcs, lookOf, raiseStart, type StartLook, startOf } from './startTree.ts';
 import { asideDir, putTree, sealTree, STAMP, stagingDir, stampOf, TREE, treeCommit } from './staged.ts';
@@ -1454,6 +1455,17 @@ function task(name: string, verb: 'Disable' | 'Enable' | 'Start') {
   if (r.code !== 0) throw new Error(`${verb}-ScheduledTask ${name}: ${r.out.trim()}`);
 }
 
+/** The GitHub token of the first of these instances whose vault has one (w11642); else why the first has none. */
+export function instanceToken(list: readonly Instance[], env: NodeJS.ProcessEnv, read: typeof readToken = readToken): StepToken {
+  let first: StepToken | undefined;
+  for (const i of list) {
+    const t = read(i.config ?? path.join(i.dir, 'config.json'), env);
+    if ('env' in t) return t;
+    first ??= t;
+  }
+  return first ?? { missing: 'no portal is in the instance list' };
+}
+
 export function realDeps(l: InstanceList, logFile: string, stateFile?: string): Deps {
   const env = { ...process.env, ...(l.nodeDir ? { PATH: `${l.nodeDir}${path.delimiter}${process.env.PATH ?? ''}` } : {}) };
   const limitMs = (l.installMinutes ?? DEFAULTS.installMinutes) * 60_000;
@@ -1482,7 +1494,18 @@ export function realDeps(l: InstanceList, logFile: string, stateFile?: string): 
       log(`  ${what} in ${app}: ${span(r.ms)}`);
     }
   };
-  const gitIn = (cwd: string, args: string[]) => sh('git', args, cwd, { ...env, GIT_TERMINAL_PROMPT: '0' }, GIT_TIMEOUT_MS);
+  const gitEnv = { ...env, GIT_TERMINAL_PROMPT: '0' };
+  // w11642: a fetch uses the instance's own vault token, then, logged, the login this computer has. The updater's own checkout
+  // is no portal's: the first vault in the list that has a token.
+  const gitIn = (cwd: string, args: string[]) => {
+    if (args[0] !== 'fetch') return sh('git', args, cwd, gitEnv, GIT_TIMEOUT_MS);
+    const own = l.instances.find((i) => (i.app ?? path.join(i.dir, 'app')) === cwd);
+    return githubStepSync(
+      { step: `${own?.name ?? 'updater'}: git fetch`, log, env: gitEnv, token: () => instanceToken(own ? [own] : l.instances, gitEnv) },
+      (e) => sh('git', args, cwd, e as NodeJS.ProcessEnv, GIT_TIMEOUT_MS),
+      (r) => r.code === 0,
+    );
+  };
   const clear = async (i: Resolved) => {
     for (const x of [stagingDir(i), asideDir(i)]) await fs.promises.rm(x, { recursive: true, force: true, maxRetries: 10, retryDelay: 1000 });
     gitIn(i.app, ['worktree', 'prune']);

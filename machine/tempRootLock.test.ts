@@ -59,8 +59,10 @@ test("w11505: a running worker's own folder that is gone is made again, never th
   const { root, logs, log } = setup(t);
   const [a, b] = ['ffa-a', 'ffa-b'].map((n) => path.join(root, n)) as [string, string];
   fs.mkdirSync(a);
-  await remakeOwnTemp([a, b], log);
+  const made: string[] = [];
+  await remakeOwnTemp([a, b], log, async (d) => void made.push(d));
   assert.ok(fs.existsSync(b));
+  assert.deepEqual(made, [b]);
   assert.deepEqual(logs.length, 1);
   await remakeOwnTemp([a, b], log);
   assert.equal(logs.length, 1);

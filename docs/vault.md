@@ -1813,6 +1813,7 @@ signs it out, and nothing of FF Factory's needs it.
   - A project's child daemon with `childGithubMode` on lends no login whatever this switch says (docs/multi-project.md 3.2).
   - The ops worker's GitHub jobs run in the portal on the job's person's vault token (`ops_github`, w11641;
     [ops-worker.md](ops-worker.md#git-and-github-jobs-w1869)), so the switch's `portal` key covers them.
+  - The deploy and set-up scripts take the vault's token first and keep the computer's login as a logged fallback (13.10).
 
 ## Decisions
 
@@ -1973,6 +1974,57 @@ from then get it.
 
 **Cut a machine off:** `sudo fffctl machine-credential revoke <id>` (or ✕ beside it in the dialog). Its link drops
 within 20 s; its sandboxes and sessions stay for when it is enrolled again.
+
+### 13.10 The deploy and set-up scripts (w11642)
+
+The scripts that deploy the portal and set a portal or a project up run beside a portal that may be down, so they open its
+vault themselves (`server/deployToken.ts`, read-only) and take the token of the person of 13.9: the one
+`vault.unattributed.intake` names, else the system payer. Each GitHub call is one *step*: `githubStep` (`server/githubStep.ts`)
+in TypeScript, `github_step` (`deploy/vm/guest/lib.sh`) in the VM's scripts, `GitHubStep` in `scripts/update-steps.ps1`.
+
+| Script | Steps |
+|---|---|
+| `fff-update` (the VM's portal deploy) | `app: first clone`, `app: fetch into the first clone`, `app: clone again`, `app: fetch into the new clone`, `app: fetch` |
+| `fff-base-refresh`, `fffctl base-clone` | `base: fetch`, `base: first clone` |
+| `scripts/update-steps.ps1` (a portal on Windows) | `portal: look for the new name`, `portal: git fetch`, `portal: git pull` |
+| `scripts/instance/update-all.ts` | `<instance>: git fetch`, `updater: git fetch` |
+| `scripts/instance/new.ts` | `new instance: clone ff-factory`, `new instance: clone the project's base` |
+| `server/setup.ts` | `setup: clone the base`, `setup: fetch the base`, `setup: check out the base` (LFS) |
+
+**A deploy never depends on the vault.** A step runs with the vault's token first. When there is none (vault locked,
+unreadable, damaged, slow over 20 s, no token, a release too old or too broken to read it), or the command fails with it, the
+same command runs once more with the login the computer has. Both are logged, with the reason. `machines.githubVaultOnly`
+(13.9) does not apply to these scripts: with it on and the vault locked, no deploy could bring the fix.
+
+**The token is in the environment of that one git command only**: not in an argument, a file, a log line or a trace. The
+script gets it from `deployToken.ts` over file descriptor 3; run by hand, that program prints no token.
+
+**Reading a log.** Every line has `github login: <step>:` and ends in `(w11642)`:
+
+| Line says | Meaning |
+|---|---|
+| `vault token <name …last4>` | GitHub asked for a login and took the vault's token |
+| `no login asked for (a public repository); vault token … was ready` | GitHub asked for none. ff-factory is public, so `app:` steps say this |
+| `FALLBACK to this computer's own login: <why>` | the vault token was missing, refused (`GitHub refused vault token …`) or the command failed with it. The next line says what then answered |
+| `this computer's own login` | the fallback worked |
+| `failed with this computer's own login too` | the step failed; the script's own error follows |
+
+(The VM's scripts write "machine" for "computer".) In the VM: `journalctl -u fff-update -u fff-base-refresh | grep w11642`,
+or `portal_logs` with `w11642`. A deploy starts with the scripts the deploy before it installed, so the deploy that brings
+w11642 writes no `app:` line; the next one does. `fff-base-refresh` writes `base: fetch` from its first run after that
+deploy, and as the game's repository is private, that line shows the token really used.
+
+**A new portal has no vault yet.** Its first clones say `FALLBACK …: first-time set-up: …` and use the login the computer has:
+in the VM the one `fffctl gh-login` gives it (the installer asks for it, deploy/vm/RUNBOOK.md); elsewhere the person's `gh auth login`.
+A public repository needs none. Then add a GitHub token on the new portal's Token vault page: every later step takes it by
+itself. `scripts/instance/new.ts --vault-from <config.json>` takes the token of a portal already on this computer instead;
+without a login for a private base, let `new.ts` finish, add the token, then run `FFSB_CONFIG=<config.json> node server/setup.ts`.
+
+**A new use of a computer's own login fails `npm test`**: `scripts/deployLogin.test.ts` reads these scripts and lists the
+allowed exceptions, each with its reason (`fffctl gh-login`, `scripts/republish-public.ps1`, ...).
+
+**Taking the fallback out** is a later change, once a real deploy's log shows the vault token used and no `FALLBACK`. First-time
+set-up must keep a way in without a vault.
 
 ## 14. Secrets in what the portal keeps, and the scrub (w1584)
 
