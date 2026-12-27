@@ -649,6 +649,9 @@ computer('a project daemon left hanging by a restart', { config: { agentHosts: t
         assert.ok(ended >= 0 && log.indexOf(': it did not stop by itself: ended (', ended) > ended, r.tail('hub'));
         assert.ok(log.indexOf(`daemon (pid ${now.pid})`) > log.indexOf(': it did not stop by itself: ended (', ended), `ended first, then started${r.tail('hub')}`);
       }
+      const last = `(pid ${old}) did not end in order; `;
+      await until('the new one to say what the old one handled last', () => r.logOf('cell').includes(last), () => r.tail('cell'));
+      assert.match(r.logOf('cell').split(last)[1].split('\n')[0], new RegExp(`link \\w+ of ${PROJECT}\\b`), 'named with its project (w11567)');
       assert.ok(pidAlive(host), "the worker's host was not touched");
       assert.ok(now.live.includes(w.id), `the new one took the worker back${r.tail('cell')}`);
     });

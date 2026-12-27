@@ -181,6 +181,8 @@ fs.writeFileSync(
       host: '127.0.0.1',
       trustProxy: false,
       ownerName: 'Tester',
+      // w11569: a card reaches its person at once here; the review before that has its own tests (server/cardReview.test.ts).
+      cardReview: 'log',
       // The ledger cleanup links no repo's PRs here (it would ask GitHub); its quiet-request rule still runs.
       ledger: { cleanup: { repos: [] } },
       dataDir,

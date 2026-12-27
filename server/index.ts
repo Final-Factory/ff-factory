@@ -158,7 +158,8 @@ import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { whileCleaning } from './whileCleaning.ts';
 import { MEDIA_FILE, placeholderSvg, removedMedia, removedText } from './mediaRetention.ts';
-import { EXCHANGE_MAX_BYTES, LargeFiles, startLargeFiles, swapWords } from './largeFiles.ts';
+import { readRuns } from './h4Files.ts';
+import { EXCHANGE_MAX_BYTES, LARGE_FILES_CALL, LargeFiles, startLargeFiles, swapWords } from './largeFiles.ts';
 import { retentionSettings } from './retention.ts';
 import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat, type CleanupGuard } from './cleanup.ts';
 import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
@@ -1651,6 +1652,7 @@ const largeFiles = new LargeFiles({
   },
   settings: () => retentionSettings(cfg),
   ...(store.peer || splitAtNow() !== undefined ? { other: cfg.cellMode ? 'the main portal' : 'the Final Factory portal' } : {}),
+  ...(peerSplit ? { moved: { splitAt: peerSplit.at, runs: () => readRuns(cfg.dataDir) } } : {}),
   free: async () => (await volumeStat(cfg.dataDir))?.free,
   log: (line) => console.log(line),
 });
@@ -1658,7 +1660,7 @@ if (!isDryRun) {
   const swap = async () => {
     if (!isPortalOnlyHub(cfg)) return;
     const cell = projects.cellOf(HUB_PROJECT);
-    if (cell && cellProxy) await swapWords(largeFiles, (body) => cellProxy.call(cell, 'POST', '/internal/large-files', body, true, LOCAL_RUN_CALL));
+    if (cell && cellProxy) await swapWords(largeFiles, (body) => cellProxy.call(cell, 'POST', '/internal/large-files', body, true, LARGE_FILES_CALL));
   };
   startLargeFiles(largeFiles, { swap, settings: () => retentionSettings(cfg), log: (line) => console.warn(line) });
 }

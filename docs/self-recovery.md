@@ -1354,6 +1354,39 @@ notes, tables, results, logs, pictures, clips, scripts, archives, saves and secr
 - **Price:** more disk. Loose test output of a worker that said no DONE stays up to 48 hours, and a folder over the packing limit
   (1 GB) stays until a person or a worker looks at it.
 
+**A finished worker's light folder goes by the same checks (w11705).** The portal's sweep of light agent folders
+(`server/placeAgain.ts` `lightSweep`) counted 15 minutes from the folder's creation, looked at no switch, and looked for programs once,
+before the rename. It now sends the workers of the folder with its delete, and the daemon asks what it asks for a closed worker's temp folder,
+with the same functions (`machine/daemon.ts` `lightSweepChecks`):
+
+- **30 minutes from the close** of its last worker (`closedSessionMinutes`), as the daemon saw it, and nothing written in it for as long. The clock is
+  in memory: a daemon restart starts it again. Requests that other workers took over do not hold it.
+- **`machines.cleanup.staleOutput` `dry-run`** deletes none; the portal's log says which stay for it. `off` stops only the
+  passes over old output, for light folders as for temp folders, so the sweep goes on.
+- **Loose files, files git ignores and unpushed work** keep it. This is stricter than for a temp folder: they do so after a DONE too, since the
+  DONE promise is about the temp folder only. Output that a build or a test makes again does not. A worker that never said DONE also keeps what the closed-worker check
+  keeps and the light folder's own check lets go: a loose log file, for one, is then asked about in a save-or-drop request.
+- **A second look** right before the rename and again under the new name: a program in it, anything written since the look began, a worker that runs, starts,
+  has a check-in or a message on its way, here or at the other daemon on the root, or a lost link to the portal. Any yes puts it back.
+  Its name meanwhile ends in `.look`, which the trash pass never takes: a daemon that stops right then puts it back at its next start or pass.
+
+What frees a light folder that was kept, so that none pile up:
+
+| Kept because | Goes |
+|---|---|
+| its worker closed, or something was written, under 30 minutes ago; something uses it | the sweep asks again every 10 minutes (`LIGHT_WAITS_MS`), so within about 10 minutes of the wait's end. Nobody is told, and its worker keeps its place in it |
+| the same for 6 hours (`LIGHT_WAITS_SAY_MS`): its worker's request is stalled, or a program nobody ends works in it | said once in the portal's report. It is still asked about every 10 minutes and goes once the request closes or the program ends; from then on `lightFolderCap` may retire it too, by its own checks. The 6 hours start again when its worker works in it again, or when the portal restarts |
+| list-only (`dry-run`) | within about 10 minutes of the switch going back to `on`. Until then finished workers' folders do add up |
+| it holds unsaved work or files | one request is filed to save or drop them (`folderSaves`, w10896), and its DONE clears that state for the next sweep. With `folderSaves` off, a worker or a person clears it; it is asked about every 6 hours |
+| part of it could not be read, or a remote did not answer | asked again after 1 or 6 hours |
+| its look was cut short, or it could not be put back | put back at the daemon's next start or pass, then as above. Its number is not given out meanwhile |
+
+`lightSweepLeft` decides, before any of this, whether workers that left the folder earlier hold it. Under `on` the daemon is told who they are: their open requests, check-ins and
+queued messages do not hold it, a run of theirs does, and their 30 minutes count. `lightFolderCap` retires the folders of workers that still **wait**; one whose
+workers are all finished it leaves to the sweep, so it cannot go round the 30 minutes or the switch, until the sweep has waited 6 hours for it. It has its own switch, and
+`staleOutput` does not stop it. Light folders on disk never stop work: a computer over its limit still makes a folder for a new worker (docs/machines.md, w10659).
+A person's delete goes by the older checks, and so does the sweep while the portal or the daemon is older than this rule.
+
 **A worker that said DONE itself: its temp folder is erased, unpushed work in it too (w11194).** lothsahn (2026-12-25): "can we just
 give the workers clear instructions that when they are done that the temp folder is going to be erased and everything they need saved
 must be pushed to the branch?" Every worker's instructions say so (`server/agents.ts` DISK_HYGIENE), and `ff-leftovers list` and

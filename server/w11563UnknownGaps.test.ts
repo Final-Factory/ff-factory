@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { tmpDir } from './testTmp.ts';
 import { Daemon } from '../machine/daemon.ts';
 import { BenchTurn, type BenchTurnDeps } from '../machine/benchTurn.ts';
 import { UnityReaper, type ReaperDeps } from '../machine/unityReaper.ts';
@@ -38,8 +39,7 @@ const git = (cwd: string, ...a: string[]) =>
   });
 
 function folder(t: TestContext) {
-  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'ff-gaps-'));
-  t.after(() => removeTree(root));
+  const root = fs.realpathSync.native(tmpDir('ff-gaps-', t));
   return root;
 }
 

@@ -1009,10 +1009,13 @@ the page used to show a login form for it, a second sign-in that could not work.
     - An unassign, and giving the game sandboxes back, wait for its end too. One of a project no longer assigned is ended at the start.
   - **One daemon per folder** (w11567, `machine/folderLock.ts`). Every daemon, the computer's own and each project's, takes an
     operating-system lock on `<appDir>/daemon-lock/lock` as it starts. It ends with the process, however that ends, and no agent host
-    holds it on. **Report only:** a daemon that finds it held logs `folder lock: another process has it` with who took it last
-    (`holder.json` beside it), starts all the same, and logs when it got it. `not taken, going on without it` means this computer
-    or file system gives none. A release before this one takes no lock, so the checks by pid above stay. `FF_FOLDER_LOCK=off`
-    (daemon.json `env`) turns it off.
+    holds it on. A daemon that finds it held waits before it
+    touches anything: it logs `folder lock: another process has it (waiting for it ...)` with who took it last (`holder.json`
+    beside it) and `still waiting` every 15 s, and starts when the other one ends. After 5 minutes it logs `starting without it` and
+    starts all the same (a hung daemon ends itself after 3), so a lock that stays held never stops a computer's work. An update takes
+    a daemon that waits for one that is starting (its log grows) and puts nothing back meanwhile. `not taken, going on without it`
+    means this computer or file system gives no lock; such a start does not wait. A release before this lock takes none, so the
+    checks by pid above stay. `FF_FOLDER_LOCK` (daemon.json `env`): `log` only says that it is held, `off` takes no lock.
   - **A project inside the main daemon** (w11567, `machine/childInside.ts`). `inside` in a project's record in children.json means its
     work runs in the main daemon. **Nothing writes it yet**; this release only obeys it: no daemon is started for the project, an
     assign or unassign of it is refused, its files and sandboxes are left alone, and its portal is told. Code without that file would
@@ -1055,6 +1058,13 @@ the page used to show a login form for it, a second sign-in that could not work.
     there and cannot be read is no longer replaced by a new one, which shut every running agent out for good: that project's agents
     get no token until the daemon starts again and can read it, and the others' go on. A project that moves inside brings its key file
     and its `rpc.json` with it, so its running agents' tokens stay good.
+  - **Whose message is being handled** (w11567, `machine/handling.ts`): a daemon keeps the last 8 messages and workers' calls, each with
+    its project, type and time, in `<app dir>/handling/<pid>.json`. The main loop writes them to shared memory and a thread to disk,
+    so a slow disk holds nothing. An exit in order removes the file. The next daemon says what a dead one left: `handling: the daemon
+    started … (pid N) did not end in order; it was still handling link X of <project>`. A hang, a SIGKILL or a native crash inside a
+    message names it. A death after a message's first `await`, in a timer or by running out of memory often says `no message was open`
+    and gives the last ones: that names no culprit, so a rule that sets a project aside may count only an open one. The daemon only
+    logs this. `FF_HANDLING=off` (daemon.json `env`) keeps nothing.
   - **A child that hangs as it starts** (w11614) leaves in its log: `connecting to <url>`; `start: the main loop turns` at once,
     after 10 s and after 60 s, written past the log thread; and the freeze watch thread's own `its thread runs` and, a minute
     on, when the main loop last beat. The missing lines name the part that hung. The parent's "said no hello" report quotes

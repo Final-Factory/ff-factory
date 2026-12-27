@@ -37,7 +37,14 @@ function leave(repo: string, s: State) {
   if (s === 'untracked') put(repo, 'new.txt');
   if (s === 'stash') git(repo, 'stash');
   if (s === 'unpushed') (put(repo, 'more.txt'), git(repo, 'add', '.'), git(repo, 'commit', '-q', '-m', 'not pushed'));
-  if (s === 'check-failed') fs.statSync(path.join(repo, '.git')).isDirectory() ? fs.writeFileSync(path.join(repo, '.git', 'HEAD'), 'broken') : fs.writeFileSync(path.join(repo, '.git'), 'gitdir: /nowhere/at/all\n');
+  if (s === 'check-failed') {
+    const dotGit = path.join(repo, '.git');
+    if (fs.statSync(dotGit).isDirectory()) fs.writeFileSync(path.join(dotGit, 'HEAD'), 'broken');
+    else {
+      fs.rmSync(dotGit); // git hides a worktree's .git file on Windows, which opens no hidden file to write it anew
+      fs.writeFileSync(dotGit, 'gitdir: /nowhere/at/all\n');
+    }
+  }
 }
 
 /** A bare origin with one commit, and a main clone of it. */

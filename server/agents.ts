@@ -176,6 +176,7 @@ import { DEFAULT_WAIT_SECONDS, MAX_SEND_CHARS, MAX_TOOL_FILE_BYTES, MAX_WAIT_SEC
 import { agentProcessOptions } from './agentAccount.ts';
 import { OPS_ID, OPS_LIMITS, OPS_PATHS, OPS_PEOPLE, OPS_REFUSED, OpsWorker, opsAllowedOrchestrator, opsBrief, opsGuard, opsSpawner } from './opsWorker.ts';
 import { deleteMemoryFile, MEMORY_TRASH_DAYS, memoryDirFor, memoryGuard, memoryKey, memoryRootOf, memoryTrashDir, restoreMemoryFile } from './orchestratorMemory.ts';
+import { failClosed } from './failClosed.ts';
 import { ownerDataReads, portalSecretRules, secretFilesOf, secretReadGuard, type SecretRules } from './secretGuard.ts';
 import { readableConfigFiles } from './configMigration.ts';
 import { conditionalLine, HELD_MARK } from '../shared/conditional.ts';
@@ -1358,13 +1359,13 @@ export class Agents {
       },
       light: (id) => machines.offersLight(id),
       makeLight: (id, why) => machines.createLightFolder(id, why),
-      dropLight: (id, sb) =>
+      dropLight: (id, sb, sweep) =>
         dropLightWithAttachments({
           machineId: id,
           folder: sb,
           mode: () => this.cfg.looseAttachments,
           attachments: this.attachments,
-          del: (savedLoose) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb), undefined, savedLoose),
+          del: (savedLoose) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb), undefined, savedLoose, sweep),
         }),
       daemonUpdating: (id) => this.rollout.updating(id),
       split: (s) => !!store.split?.(s),
@@ -4897,6 +4898,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
 
   /** w8934: whether each session's latest launch spec let it change the owner-only repos (machineSandboxSpec). */
   private readonly launchedAuthority = new Map<string, boolean>();
+  /** The guardErrors each worker's process started with (codeMove, w11665). */
+  private readonly launchedGuardErrors = new Map<string, 'warn' | 'on'>();
   /** w8934: everyone who has messaged each session (sticky, in memory), so one member's message keeps the rule on it. */
   private readonly drivers = new Map<string, Set<string>>();
   private noteDriver(sessionId: string, userId: string): void {
@@ -5277,6 +5280,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private codeMove(s: SessionHandle): string | undefined {
     const i = s.info;
     if (i.kind !== 'worker' || !i.machineId || !s.live || i.backgroundTasks || isMidTurn(i)) return undefined;
+    // w11665: its hooks keep the guardErrors they started with, so a change reaches it by a restart. A process from before
+    // this portal's start is not known: it restarts for "warn", the recovery switch, only.
+    const mode = this.cfg.guardErrors ?? 'on';
+    if ((this.launchedGuardErrors.get(i.id) ?? 'on') !== mode && !this.nightHolds(i, `guardErrors "${mode}" (w11665)`))
+      return `an owner set guardErrors to "${mode}", which its guard reads when its process starts (w11665)`;
     const now = this.machines.daemonCommit(i.machineId);
     if (!now || (i.ranOn && sameCommit(i.ranOn, now))) return undefined;
     if (this.nightHolds(i, 'new code (w1166)')) return undefined;
@@ -10089,6 +10097,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     this.launchedGitEmail.set(info.id, publicGit.email);
     const authority = this.githubAuthority(info);
     this.launchedAuthority.set(info.id, authority);
+    // A spec is built for every message, also one to a process that runs or is starting, which keeps the mode it started with.
+    const had = this.sessions.sessions.get(info.id);
+    if (!had || !(had.live || this.machines.isStarting(had))) this.launchedGuardErrors.set(info.id, this.cfg.guardErrors ?? 'on');
     const clone = this.mainCloneGrantOf(info, m);
     const cleanup = this.diskCleanupOf(info, m).length > 0;
     // w10337: only until its first turn has ended. A worker resumed later (its CI, a merge, a report, a new token) takes a slot itself
@@ -10175,6 +10186,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         tmpWriteFence: this.cfg.tmpWriteFence ?? 'on',
         // w5920: a slotless worker's cargo build of ffu outside its slots is refused (config ffuSlotFence "warn" is the recovery switch).
         ffuSlotFence: this.cfg.ffuSlotFence ?? 'on',
+        // w11665: a call whose guard hit an error of its own is refused (config guardErrors "warn" is the recovery switch).
+        guardErrors: this.cfg.guardErrors ?? 'on',
         // w8067: a Windows worker's rm -r of a folder holding a junction is refused (config junctionRmFence "warn" is the recovery switch).
         junctionRmFence: this.cfg.junctionRmFence ?? 'on',
         // w3670: it reads the daemon's logs and other non-secret files in that protected folder (server/daemonReads.ts).
@@ -15149,7 +15162,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       // No ToolSearch in its tools, so all of its few tools load in every call; the manifest marks them always (w1163).
       mcpServers: { portal: createSdkMcpServer({ name: 'portal', version: '1.0.0', tools: belt.map((t) => sdkTool(t.name, branded(t.description, this.cfg), inputSchemaOf(t), t.handler, sdkExtras('ops', t.name))) }) },
       settings: { autoMemoryEnabled: false, disableClaudeAiConnectors: true, cleanupPeriodDays: KEEP_TRANSCRIPT_DAYS },
-      hooks: { PreToolUse: [{ hooks: [opsGuard(undefined, undefined, undefined, (target) => this.machines.sshTargetProblem(target), () => this.ops.readOnlyGate())] }] },
+      hooks: { PreToolUse: [{ hooks: [failClosed('operations worker', opsGuard(undefined, undefined, undefined, (target) => this.machines.sshTargetProblem(target), () => this.ops.readOnlyGate()), () => this.cfg.guardErrors, undefined, 'ops')] }] },
       maxBudgetUsd: OPS_LIMITS.budgetUsd,
       // The worker runs on the pool of the person whose orchestrator gave it this job (w738, w1078: nothing else), picked at each
       // process start; OpsWorker.send starts a fresh process for every new job and every change of caller.
@@ -15190,7 +15203,18 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       // files from, and for Lothsahn's and Ben's own data/'s reports, logs and state (w650); Write and Edit only in its
       // memory folder.
       // w11564: a Read of an old review path (/srv/fff/review/...) opens this portal's own copy.
-      hooks: { PreToolUse: [{ hooks: [secretReadGuard(this.orchestratorSecrets(memory, info), cwd), oldReviewReads(() => reviewRootOf(this.cfg), !agy), memoryGuard(memory, () => this.personStartedTurn(info.id))] }] },
+      // w11670: each refuses a call it breaks on; the setting is read live, since these hooks run in the portal's own process.
+      hooks: {
+        PreToolUse: [
+          {
+            hooks: [
+              failClosed('secret read', secretReadGuard(this.orchestratorSecrets(memory, info), cwd), () => this.cfg.guardErrors, undefined, 'orchestrator'),
+              failClosed('review path', oldReviewReads(() => reviewRootOf(this.cfg), !agy), () => this.cfg.guardErrors, undefined, 'orchestrator'),
+              failClosed('memory write', memoryGuard(memory, () => this.personStartedTurn(info.id)), () => this.cfg.guardErrors, undefined, 'orchestrator'),
+            ],
+          },
+        ],
+      },
       // Who pays (docs/orchestrators.md, docs/accounts.md): a person's own orchestrator runs on their own vault pool; the
       // dispatcher on the vault token config claudeAccounts.dispatcher pins (w996), else on the system payer's pool (w1078).
       env,
