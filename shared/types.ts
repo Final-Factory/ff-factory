@@ -2606,8 +2606,8 @@ export interface PlanUsage {
   reading?: { kind: 'persisted' | 'stale'; asOf: string; ageMs: number; why: string };
   /**
    * w8924: Claude refused the token itself (an auth or entitlement refusal: organization disabled, subscription revoked, an
-   * invalid or revoked token), as UsageTracker.markRefused recorded it: unusable for every job until a person clears the mark
-   * (clear_token_mark, the Refresh usage button) or the token is rotated. Never stored with the reading; added when read.
+   * invalid or revoked token), as UsageTracker.markRefused recorded it: unusable for every job until a re-check is
+   * served (w11685), a person clears the mark (clear_token_mark, the Refresh usage button) or the token is rotated. Never stored with the reading; added when read.
    */
   refused?: { at: string; why: string };
 }

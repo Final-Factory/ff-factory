@@ -342,12 +342,14 @@ export const LIMIT_END = /^\W*(you'?ve (hit|reached) your (\w+[ -])?limit|(claud
  * API's own 401 authentication_error / 403 permission_error. Such a token fails every turn until a person acts, so it is
  * marked unusable (UsageTracker.markRefused), never a rate or usage limit (LIMIT_END, a 429): that case resets by itself.
  * Anchored at the start and short, so a report that quotes the line is not one. Claude Code may put "Failed to authenticate."
- * before the API's line (w10805); Cloudflare's 403 page behind the same words (w4058) names no refusal and is not one.
+ * before the API's line (w10805). w11685: an ended or unpaid plan reads "Claude Code can't use your Claude subscription,
+ * usually because your plan has ended or a payment is past due", and the API's own code for it is oauth_org_not_allowed. Cloudflare's 403 page behind the same words (w4058) names no refusal and is not one.
  */
 const AUTH_REFUSED_RE = new RegExp(
   '^\\W*(?:failed to authenticate\\.\\s*)?(api error: 40[13]\\b.*(authentication_error|permission_error|oauth|revoked|disabled)|' +
     'your organization has disabled claude|(your |this )?organization (has been|is) (disabled|suspended)|' +
     '(your |this )?account (has been|is) (disabled|suspended|banned|deactivated)|' +
+    'claude code can[\'’]t use your claude subscription|oauth_org_not_allowed\\b|' +
     'invalid api key|oauth token (has been revoked|has expired|is invalid|was revoked)|' +
     '(your )?(claude )?(subscription|plan) (access )?(has been |was |is )?(revoked|disabled|cancell?ed|ended|expired|inactive)|' +
     'claude (code|subscription) access (has been |is )?(disabled|revoked))',

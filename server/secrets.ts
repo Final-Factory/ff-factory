@@ -395,6 +395,9 @@ export function pinnedDispatcherEnv(cfg: Pick<Config, 'claudeAccounts'>, ctx: Va
   const name = pinnedDispatcherEntry(cfg);
   if (name === undefined) return undefined;
   const got = ctx?.vault.claudeByName(name);
+  // w11685: never another turn on an account Claude refuses; it starts when the mark goes (the re-check, its owner's refresh, a rotation).
+  const refused = got && ctx?.usageOf?.(got.entry.fingerprint)?.refused;
+  if (refused) throw new PoolHeldError(`the dispatcher is pinned to vault token ${got.entry.name} (claudeAccounts.dispatcher), ${got.entry.owner ? `${got.entry.owner}'s account, ` : ''}which is refused by Claude (${refused.why}): it waits until its owner renews the plan or rotates the token, or an owner pins another`);
   if (got) return { env: { ...hostBaseEnv(), CLAUDE_CODE_OAUTH_TOKEN: got.token }, account: `vault token ${got.entry.name} …${got.entry.last4} (the dispatcher's, docs/vault.md)` };
   const why = ctx
     ? `the dispatcher is pinned to vault token ${name} (claudeAccounts.dispatcher), but the vault has no usable Claude entry of that name, so it does not start: fix the entry (\`fffctl vault list\`), or pin another`
@@ -483,7 +486,7 @@ export function agySessionEnv(person: string | undefined, what: string, ctx: Vau
  * unpinned pools), whoever it is for, that model, the portal's agy, and `home`, the folder its agy conversations are kept in across processes.
  * Throws PoolHeldError with the reason when it cannot (no such sign-in, all capped/exhausted/unhealthy, agy not in place): the caller then runs it on Claude.
  */
-export function coordinatorAgyEnv(run: { model: string; signIn?: string | null; payer?: string; home: string }, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } {
+export function coordinatorAgyEnv(run: { model: string; signIn?: string | null; payer?: string; /** `payer`'s pool setting (w11685). */ poolPref?: string; home: string }, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } {
   if (!ctx) throw new PoolHeldError(NO_VAULT);
   let entry: VaultEntryMeta | undefined;
   let token: string | undefined;
@@ -497,7 +500,7 @@ export function coordinatorAgyEnv(run: { model: string; signIn?: string | null; 
   } else {
     const poolOwner = run.signIn ? run.signIn.trim().slice(5) : run.payer;
     const ownPoolOnly = !!run.signIn;
-    const picked = pickAgyFor(ctx, poolOwner, { poolPref: ownPoolOnly ? poolOwner : undefined, ownPoolOnly });
+    const picked = pickAgyFor(ctx, poolOwner, { poolPref: ownPoolOnly ? poolOwner : run.poolPref, ownPoolOnly });
     if (!picked) throw new PoolHeldError(run.signIn ? `the vault has no usable Antigravity sign-in for ${run.signIn} (config orchestrator.agySignIn)` : `the vault holds no Antigravity sign-in of ${run.payer ?? 'the system payer'}'s or shared with anyone (set config orchestrator.agySignIn to one)`);
     if (!picked.entry || !picked.token) throw new PoolHeldError(picked.held?.why ?? 'no Google sign-in is available', picked.held?.next);
     entry = picked.entry;
@@ -621,10 +624,10 @@ export function poolRunEnv(run: { role: 'orchestrator' | 'ops'; personId: string
   if (s.claude) return { env: { ...hostBaseEnv(), CLAUDE_CODE_OAUTH_TOKEN: s.claude.token }, account: run.ownPool ? `vault token ${s.claude.entry.name} …${s.claude.entry.last4} (the dispatcher's, from ${pool}'s pool: claudeAccounts.dispatcher "pool:${pool}", docs/vault.md)` : poolAccount(s.claude, pool, run.personId, other ? run.personId : undefined) };
   // Only a pool whose every token is used up gets here (pickPool's use-it-up for both roles): Claude would refuse them all.
   if (s.claudeHold) {
-    if (run.ownPool) throw new PoolHeldError(`${pool}'s Claude token pool, which claudeAccounts.dispatcher names, is used up, so the dispatcher waits for its first token to reset (w5921: never another pool): ${s.claudeHold.why}`, s.claudeHold.next);
+    if (run.ownPool) throw new PoolHeldError(`${pool}'s Claude token pool, which claudeAccounts.dispatcher names, is ${s.claudeHold.refused ? 'held' : 'used up'}, so the dispatcher waits ${s.claudeHold.refused ? 'until one is renewed or rotated' : 'for its first token to reset'} (w5921: never another pool): ${s.claudeHold.why}`, s.claudeHold.next);
     const stop = run.role === 'ops' ? ", so the orchestration worker cannot start until a token resets (Claude refuses a used-up token; the pool's limits never hold it, w1112)" : '';
     const forWhom = other ? ` (${run.personId}'s work runs on ${pool}'s pool: their pool setting, w1717)` : '';
-    throw new PoolHeldError(`${heldWords(pool, run.personId, 'used up')}${forWhom}${stop}: ${s.claudeHold.why}`, s.claudeHold.next);
+    throw new PoolHeldError(`${heldWords(pool, run.personId, s.claudeHold.refused ? 'held' : 'used up')}${forWhom}${stop}: ${s.claudeHold.why}`, s.claudeHold.next);
   }
   const why = noTokenWhy(poolPerson(pool, run.personId), s, `${what}${other ? ` for ${run.personId}` : ''}`) + (other ? `; ${run.personId}'s pool setting picks ${pool}'s pool (w1717): set it to Portal pool in Settings` : settingNote(pool));
   ctx.onProblem?.(why);

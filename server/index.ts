@@ -198,7 +198,6 @@ import {
   HubOccupancyTracker,
   checkHubAccountState,
   checkUserPrefsBody,
-  mergeHubPrefs,
   type HubAccountStatePayload,
   type HubUserPrefsPayload,
 } from './accountBroker.ts';
@@ -4962,20 +4961,10 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         userPrefs: (body) => {
           const prefs = checkUserPrefsBody(body);
           if (typeof prefs === 'string') return { status: 400, body: { error: prefs } };
-          const { patch, changes, poolChanged } = mergeHubPrefs(store.settings, prefs);
-          if (Object.keys(patch).length) store.putSettings(patch);
-          if (changes.length) {
-            console.log(`w10805: preferences from the hub: ${changes.join('; ')}`);
-            broadcast({ type: 'settings', settings: store.settings });
-          }
-          if (poolChanged) {
-            try {
-              agents.orchestrators.poolChanged(undefined, { quiet: true });
-            } catch {
-              // best effort
-            }
-          }
-          return { status: 200, body: { ok: true, changed: changes.length > 0 } };
+          // w11685: applied as a save on this portal's own Settings page is; `kept` goes back for the hub's log.
+          const { changed, kept } = agents.takeHubPrefs(prefs);
+          if (changed) broadcast({ type: 'settings', settings: store.settings });
+          return { status: 200, body: { ok: true, changed, kept } };
         },
         // w8913 S4: the hub's machine census (server/machineCensus.ts).
         // w8936 (shared/projectAsk.ts): a question from a person's orchestrator at the hub, for the same person's own
@@ -6750,6 +6739,8 @@ const tokenSwitch = new TokenSwitch({
     if (newly) cellAccountEvents?.record({ kind: 'markRefused', key: account, ...(label ? { label } : {}), refusal: r });
     return newly;
   },
+  ownerOf: (account) => agents.tokenOwner?.(account),
+  say: (s, line) => store.append(s.id, { kind: 'system', text: line }),
   tellOwner: (account, line) => {
     const owner = agents.tokenOwner?.(account);
     const to = owner ? identity.list().filter((u) => u.userId.toLowerCase() === owner.toLowerCase()) : [];

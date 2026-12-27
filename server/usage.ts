@@ -690,14 +690,22 @@ interface UsageFile {
  * w8924: Claude refused a vault token itself, not by a limit: a turn ended on an auth or entitlement refusal (ledgerRules
  * authRefused: "Your organization has disabled Claude subscription access for Claude Code", "Invalid API key", a revoked
  * token, a disabled account). Unlike an out mark it has no reset: the token is unusable for every job until a person clears
- * it (clearOuts: clear_token_mark, the Refresh usage button) or rotates the token (a new value is a new key).
+ * it (clearOuts: clear_token_mark, the Refresh usage button) or rotates the token (a new value is a new key), or one
+ * sparse re-check is served (w11685, recheckRefusals: every REFUSAL_RECHECK_MS, by the portal that keeps the token).
  */
 export interface TokenRefusal {
   /** Epoch ms: when it was refused. */
   at: number;
   /** What refused it and where: the refusal's own words, the session. */
   why: string;
+  /** Epoch ms: when FF Factory last asked Claude again (w11685, recheckRefusals). */
+  checkedAt?: number;
 }
+
+/** How often a refused token is asked one small request again (w11685): a renewed plan serves within hours with nobody clearing the mark, and an ended one costs four refused requests a day. */
+export const REFUSAL_RECHECK_MS = 6 * 3_600_000;
+/** The soonest after a start, so a portal that restarts often asks no more. */
+const REFUSAL_RECHECK_MIN_MS = 60_000;
 
 /**
  * A vault token Claude refused (w1745, docs/vault.md "When a token runs out"): a session on it got a rejected rate-limit answer
@@ -868,6 +876,7 @@ export class UsageTracker {
           this.armRecheck(k);
         }
         for (const [k, r] of Object.entries(f.refused ?? {})) if (r && typeof r.at === 'number' && typeof r.why === 'string') this.refusals.set(k, r);
+        this.armRefusalRecheck();
       }
     } catch {
       // first run
@@ -899,13 +908,14 @@ export class UsageTracker {
 
   /**
    * w8924: Claude refused this token itself (an auth or entitlement refusal, ledgerRules authRefused). It is unusable for every
-   * job, every role's pick included, until a person clears it (clearOuts) or rotates the token. True when it is newly marked
+   * job, every role's pick included, until a re-check is served (w11685), a person clears it (clearOuts) or rotates the token. True when it is newly marked
    * (the caller tells the token's owner once); false when it already was, or the key is no vault token's.
    */
   markRefused(key: string, r: TokenRefusal, label?: string): boolean {
     if (!key.startsWith('token:') || this.refusals.has(key)) return false;
     this.refusals.set(key, r);
-    this.log(`usage: ${label ?? 'a vault token'} is refused (w8924): ${r.why}; it is unusable for every job until a person clears its mark (clear_token_mark, Refresh usage) or rotates it`);
+    this.armRefusalRecheck();
+    this.log(`usage: ${label ?? 'a vault token'} is refused (w8924): ${r.why}; it is unusable for every job until its owner renews the plan or rotates it (asked again every ${REFUSAL_RECHECK_MS / 3_600_000} hours; clear_token_mark or Refresh usage clears it at once)`);
     this.save();
     this.changed();
     return true;
@@ -990,6 +1000,56 @@ export class UsageTracker {
       this.changed();
     }
     return cleared;
+  }
+
+  private refusalTimer?: ReturnType<typeof setTimeout>;
+
+  /** When a refusal is next asked again. */
+  private refusalDue = (r: TokenRefusal) => (r.checkedAt ?? r.at) + REFUSAL_RECHECK_MS;
+
+  /** One timer for the next refusal due (w11685). */
+  private armRefusalRecheck() {
+    clearTimeout(this.refusalTimer);
+    this.refusalTimer = undefined;
+    if (!this.refusals.size) return;
+    // A token the hub keeps is asked there: this portal only looks again an interval later, in case it is no longer the hub's.
+    const next = Math.min(...[...this.refusals].map(([k, r]) => (this.skipPollKey?.(k) ? Date.now() + REFUSAL_RECHECK_MS : this.refusalDue(r))));
+    this.refusalTimer = setTimeout(() => void this.recheckRefusals(), Math.max(REFUSAL_RECHECK_MIN_MS, next - Date.now()));
+    this.refusalTimer.unref();
+  }
+
+  /**
+   * The sparse re-check of refused tokens (w11685): each one whose last refusal or check is REFUSAL_RECHECK_MS old is asked one
+   * real request (probeToken). Served, or answered by a plan limit (its plan works again): the mark goes and the pool uses it
+   * by its readings. Refused (401 or 403), or not reachable: the mark stays and the next check is an interval later. Never a
+   * job's turn, and never a token the hub keeps for this project (skipPollKey: the hub asks, and its answer comes with the state).
+   */
+  async recheckRefusals(now: number = Date.now()): Promise<void> {
+    const due = [...this.refusals].filter(([k, r]) => this.refusalDue(r) <= now && !this.skipPollKey?.(k));
+    let changed = false;
+    await Promise.all(
+      due.map(async ([key, was]) => {
+        const r = { ...was, checkedAt: now };
+        this.refusals.set(key, r);
+        const token = this.tokens().find((x) => tokenKey(x.token) === key)?.token;
+        if (!token) return;
+        const label = this.outLabel(key);
+        try {
+          await this.probe(token);
+          if (this.refusals.get(key) !== r) return;
+          this.refusals.delete(key);
+          changed = true;
+          this.log(`usage: ${label} is no longer refused (w11685): Claude answered its re-check, so its mark (${r.why}) has ended; a refusal marks it again`);
+        } catch (e) {
+          const status = e instanceof UsageFetchError ? e.status : undefined;
+          const what = status === 401 || status === 403 ? `Claude still refuses it (HTTP ${status})` : `the re-check could not be made (${scrub(e instanceof Error ? e.message : String(e)).slice(0, 150)})`;
+          this.log(`usage: ${label} stays refused (w11685): ${what}; asked again in ${REFUSAL_RECHECK_MS / 3_600_000} hours`);
+        }
+      }),
+    );
+    if (due.length) this.save();
+    if (changed) this.changed();
+    this.armRefusalRecheck();
   }
 
   /** One timer per mark, for its one re-check just after its reset (w8737); a new mark for the token replaces it. */
@@ -1143,6 +1203,7 @@ export class UsageTracker {
       if (item.refused) {
         if (!prevRef || prevRef.at !== item.refused.at || prevRef.why !== item.refused.why) {
           this.refusals.set(key, item.refused);
+          this.armRefusalRecheck();
           dirty = true;
         }
       } else if (item.refused === null && prevRef && !pendingRef) {
@@ -1234,6 +1295,7 @@ export class UsageTracker {
     clearTimeout(this.next);
     clearTimeout(this.soon);
     this.soon = undefined;
+    clearTimeout(this.refusalTimer);
   }
 
   /** The next scheduled poll: one interval after the last one, whatever started it. Again after the interval changes. */

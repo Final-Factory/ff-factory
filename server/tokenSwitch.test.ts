@@ -720,6 +720,11 @@ test('w8924: authRefused knows auth and entitlement refusals, never a rate or us
     'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}',
     'API Error: 403 {"type":"error","error":{"type":"permission_error","message":"Your organization has been disabled."}}',
     'Your subscription has been cancelled.',
+    // w11685: Claude Code's wording for an ended plan or a late payment (2026-12-27), and its error code.
+    "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly)",
+    'Claude Code can\u2019t use your Claude subscription, usually because your plan has ended',
+    'API Error: 403 {"type":"error","error":{"type":"oauth_org_not_allowed","message":"OAuth authentication is not allowed for this organization."}}',
+    'oauth_org_not_allowed',
     'Failed to authenticate. API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}',
   ])
     assert.ok(authRefused(line), line);

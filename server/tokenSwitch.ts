@@ -102,7 +102,7 @@ export interface TokenSwitchDeps {
   /** w5921: when the token's out mark ends (UsageTracker.outOf, epoch ms), the one time system_status shows; undefined: not out. */
   outUntil?: (account: string) => number | undefined;
   /**
-   * w8924: mark the token refused by Claude itself (UsageTracker.markRefused): unusable for every job until a person clears it.
+   * w8924: mark the token refused by Claude itself (UsageTracker.markRefused): unusable for every job until a re-check is served (w11685) or a person clears it.
    * True when newly marked. Absent: an auth refusal is not acted on.
    */
   markRefused?: (account: string, r: TokenRefusal, label: string) => boolean;
@@ -113,6 +113,10 @@ export interface TokenSwitchDeps {
    * owner). `line` names the token by vault name and last four only.
    */
   tellOwner?: (account: string, line: string) => void;
+  /** w11685: whose account it is, for a line people read. */
+  ownerOf?: (account: string) => string | undefined;
+  /** w11685: a line in the agent's own chat. */
+  say?: (s: SessionInfo, line: string) => void;
 }
 
 /**
@@ -384,6 +388,9 @@ export class TokenSwitch {
       this.d.log(`token refused (w8924): ${who} stopped on ${label} again after its resume: its process is still there, so it moves at its next message`);
       return true;
     }
+    // w11685: said in its chat too: a person saw only Claude's own words, turn after turn, with no account named.
+    const whose = this.d.ownerOf?.(account);
+    this.d.say?.(s, `${label}${whose ? ` (${whose}'s account)` : ''} is refused by Claude: "${line}". No other account this ${s.kind === 'worker' ? 'worker' : 'chat'} may use has room, so it waits; it never moves to an account outside its person's Account pool setting. It goes on when ${whose ?? 'its owner'} renews the plan or rotates the token (then Refresh usage, or FF Factory's own check every few hours), or when the setting names another account (w11685).`);
     if (s.kind === 'worker') {
       const blocked = this.d.hold(s, label, `Claude refuses ${label} and no other token in its pool has room`);
       this.d.log(`token refused (w8924): ${who} stopped on ${label}, which Claude refuses, and no token in its pool has room: ${blocked.length ? `${blocked.join(', ')} blocked on its usage limit` : 'nothing to block'}`);

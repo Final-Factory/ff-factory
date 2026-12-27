@@ -222,7 +222,7 @@ export interface PoolView {
   /**
    * w8924: Claude refused the token itself (an auth or entitlement refusal, UsageTracker.markRefused). Its state is `exhausted`,
    * so every role's pick (workers, orchestrators' use-it-up, the ops worker, the dispatcher) skips it and its agents move, but
-   * it is shown as `pool:refused` with the reason, and it has no reset: a person clears it.
+   * it is shown as `pool:refused` with the reason, and it has no reset: a re-check (w11685) or a person clears it.
    */
   refused?: boolean;
 }
@@ -276,7 +276,7 @@ export function judge(t: PoolToken, limits: PoolLimits, now: number = Date.now()
   const meters = m.known ? numbers : `${NO_NUMBERS_YET}${capText}`;
   // w8924: refused by Claude itself (organization disabled, subscription revoked, token revoked): unusable whatever the meters say.
   if (t.usage?.refused) {
-    const why = `refused by Claude since ${t.usage.refused.at.slice(0, 16).replace('T', ' ')}Z (${t.usage.refused.why}): unusable for every job until a person clears it (clear_token_mark, Refresh usage) or rotates the token`;
+    const why = `refused by Claude since ${t.usage.refused.at.slice(0, 16).replace('T', ' ')}Z (${t.usage.refused.why}): unusable for every job until its owner renews the plan or rotates the token (FF Factory asks Claude again every few hours; Refresh usage or clear_token_mark clears it at once)`;
     return { ...base, state: 'exhausted', refused: true, why, shown: why };
   }
   if (m.weekly >= 100 || m.session >= 100) {
@@ -453,7 +453,7 @@ export interface PoolPick {
   /** Every token's state, by id. */
   views: Map<string, PoolView>;
   /** The pool has tokens and none may serve this run now: why, and when the first one frees up (ISO). */
-  held?: { why: string; next?: string };
+  held?: { why: string; next?: string; refused?: true };
 }
 
 /**
@@ -501,11 +501,13 @@ export function pickPool(tokens: readonly PoolToken[], o: { orchestrator: boolea
 }
 
 /** Why no token of a non-empty pool serves a run, and when the first frees up. */
-export function heldReason(tokens: readonly PoolToken[], views: ReadonlyMap<string, PoolView>): { why: string; next?: string } {
+export function heldReason(tokens: readonly PoolToken[], views: ReadonlyMap<string, PoolView>): { why: string; next?: string; refused?: true } {
   const list = tokens.map((t) => views.get(t.id)!);
   const next = firstFree(list);
   const kind = poolKind(list);
-  const each = tokens.map((t) => `${t.name}: ${views.get(t.id)!.why}`).join('; ');
+  // w11685: a refused account is named with its owner, who alone can renew it.
+  const each = tokens.map((t) => `${t.name}${views.get(t.id)!.refused && t.owner ? ` (${t.owner}'s account)` : ''}: ${views.get(t.id)!.why}`).join('; ');
+  if (list.length && list.every((v) => v.refused)) return { why: `Claude refuses every account (${each})`, refused: true };
   // "Over its caps" only when every token is held, retired or used up; a token busy with its one job is not over anything (w747).
   const head = kind === 'used-up' ? 'every token is used up' : kind === 'over' ? 'every token is at a limit' : 'no token is free for a new job right now';
   const when =

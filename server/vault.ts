@@ -668,11 +668,24 @@ export function servesPerson(e: Pick<VaultEntryMeta, 'share' | 'owner' | 'fromHu
   return e.share === 'anyone' || same(e.owner, person) || (!!e.fromHub && !!person);
 }
 
+const OWN_FIRST_POOL = 'own-first';
+const isOwnFirst = (pool: string | undefined) => pool?.trim().toLowerCase() === OWN_FIRST_POOL;
+
+/**
+ * `servesPerson` under `person`'s pool setting (w11685): with "Use my own accounts first" the accounts after their own are
+ * those shared with anyone. One of another person's kept for its owner's work never serves them, lent by the hub or not: on
+ * 2026-12-27 lothsahn's orchestrator in a project ran on Ben's ended account that way, against lothsahn's setting.
+ */
+function servesUnder(e: Pick<VaultEntryMeta, 'share' | 'owner' | 'fromHub'>, person: string | undefined, pool: string | undefined): boolean {
+  return isOwnFirst(pool) ? e.share === 'anyone' || same(e.owner, person) : servesPerson(e, person);
+}
+
 /**
  * Whether `e` may serve `run` at all (enabled and granted to the run's role and machine).
  * w10804: both `claude` and other entries with `share: 'anyone'` are eligible for any authenticated user in the unified
  * portal pool (zero per-user `settings.pool` setup). `share: 'owner'` entries stay restricted to their owner (or someone
- * explicitly billed to that owner's pool via `run.claudeOwner`), except one the hub lent to this project (`servesPerson`).
+ * explicitly billed to that owner's pool via `run.claudeOwner`), except one the hub lent to this project (`servesPerson`),
+ * which own-first leaves out (`servesUnder`, w11685).
  * `run.ownPoolOnly` enforces a strict owner silo (w5891).
  */
 export function eligible(e: VaultEntryMeta, run: VaultRun): boolean {
@@ -690,10 +703,10 @@ export function eligible(e: VaultEntryMeta, run: VaultRun): boolean {
       const pin = co.slice(6).trim();
       return same(e.name, pin) && servesPerson(e, run.userId);
     }
-    if (co && co.toLowerCase() !== 'pool' && co.toLowerCase() !== 'own-first' && !same(co, run.userId)) {
+    if (co && co.toLowerCase() !== 'pool' && !isOwnFirst(co) && !same(co, run.userId)) {
       return same(e.owner, co);
     }
-    return servesPerson(e, run.userId);
+    return servesUnder(e, run.userId, co);
   }
   if (e.kind === 'github') return e.share === 'anyone' || same(e.owner, run.githubOwner ?? run.userId);
   return e.share === 'anyone' || same(e.owner, run.userId);
@@ -760,7 +773,7 @@ export interface RunSecrets {
    * The run's person has Claude tokens in the vault and none may serve this run now (every one over its caps or used up):
    * the run is held (a worker) or stopped (an orchestrator or the ops worker: every token used up), with this reason and when the first frees up.
    */
-  claudeHold?: { why: string; next?: string };
+  claudeHold?: { why: string; next?: string; /** Every one is refused by Claude (w11685). */ refused?: true };
   /** How many Claude tokens the run's person has (enabled, granted to the run): 0 is the transition, today's account. */
   poolSize?: number;
   /** With `github`: the GitHub entry given as GH_TOKEN (w868), never its value. */
@@ -1387,7 +1400,8 @@ export class Vault {
    * - `ownPoolOnly`: only `person`'s own sign-ins.
    * - `poolPref = "vault:<name>"`: that pinned sign-in, if it serves `person` (`servesPerson`).
    * - `poolPref = "<otherLogin>"`: that owner's sign-ins.
-   * - default (`'pool'` or `'own-first'`): every sign-in that serves `person` (`servesPerson`): own, shared with anyone, lent by the hub.
+   * - default (`'pool'`): every sign-in that serves `person` (`servesPerson`): own, shared with anyone, lent by the hub;
+   *   `'own-first'`: the same without another person's owner-only one (`servesUnder`).
    */
   agyCandidatesFor(
     person: string | undefined,
@@ -1400,10 +1414,10 @@ export class Vault {
       const pin = pref.slice(6).trim();
       return all.filter((x) => same(x.entry.name, pin) && servesPerson(x.entry, person));
     }
-    if (pref && pref.toLowerCase() !== 'pool' && pref.toLowerCase() !== 'own-first' && !same(pref, person)) {
+    if (pref && pref.toLowerCase() !== 'pool' && !isOwnFirst(pref) && !same(pref, person)) {
       return all.filter((x) => same(x.entry.owner, pref));
     }
-    return all.filter((x) => servesPerson(x.entry, person));
+    return all.filter((x) => servesUnder(x.entry, person, pref));
   }
 
   /**
@@ -1708,7 +1722,7 @@ export class Vault {
   agyServes(account: string, person: string, poolPref?: string): boolean {
     this.reload();
     const e = this.entryOf(account);
-    return !e || same(e.owner, person) || (!!poolPref && same(e.owner, poolPref)) || servesPerson(e, person);
+    return !e || same(e.owner, person) || (!!poolPref && same(e.owner, poolPref)) || servesUnder(e, person, poolPref);
   }
 
   /**
@@ -1720,6 +1734,26 @@ export class Vault {
     const run: VaultRun = { machineId: '*', role: 'orchestrator', userId: person, ...(poolPref ? { claudeOwner: poolPref } : {}) };
     const e = this.entryOf(account);
     return e?.kind === 'claude' && eligible(e, run);
+  }
+
+  /**
+   * w11685: the account of `run`'s person's own that a start under own-first would get now (as forRun picks it), or undefined
+   * when none of theirs may serve the run or their setting is another. A process on a shared account goes back to it.
+   */
+  ownFirstPick(run: VaultRun, o: Omit<Parameters<Vault['forRun']>[1], 'claude'>): VaultEntryMeta | undefined {
+    if (!isOwnFirst(run.claudeOwner) || !run.userId) return undefined;
+    this.reload();
+    const { key } = this.key();
+    if (!key) return undefined;
+    const own = this.data.entries.filter((e) => e.kind === 'claude' && same(e.owner, run.userId) && eligible(e, run) && !!this.open(key, e));
+    if (!own.length) return undefined;
+    const limits = o.limits?.() ?? POOL_DEFAULTS;
+    const now = o.now?.() ?? Date.now();
+    const tokens = own.map((e) => this.poolToken(e, o.usageOf, o.liveOn, run.sessionId, now, o.reservedFor, limits));
+    const sticky = run.sessionId ? this.lastPick.get(run.sessionId) : undefined;
+    const pick = pickPool(tokens, { orchestrator: run.role === 'orchestrator', ops: run.role === 'ops', limits, sticky, preferOwner: run.userId, now });
+    const e = pick.token && this.byId(pick.token.id);
+    return e ? this.meta(e) : undefined;
   }
 
   /** The fingerprint of the Claude entry a session ran on last (persisted across restarts, w10138), for attributing its stopped session. */
@@ -1764,7 +1798,7 @@ export class Vault {
       const limits = o.limits?.() ?? POOL_DEFAULTS;
       const now = o.now?.() ?? Date.now();
       const tried = new Set<string>();
-      const ownFirst = run.claudeOwner?.toLowerCase() === 'own-first' && !!run.userId;
+      const ownFirst = isOwnFirst(run.claudeOwner) && !!run.userId;
       // A token that does not open (sealed by another key) is skipped for the next best.
       const tryList = (subset: VaultEntry[]): boolean => {
         for (;;) {

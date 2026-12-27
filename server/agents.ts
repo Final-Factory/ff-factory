@@ -76,6 +76,7 @@ import { usable as poolViewUsable } from './tokenPool.ts';
 import { OWN_FIRST, PORTAL_POOL, poolChoice, poolChoices, poolText, poolValue, poolValueOf, poolWords, type PoolChoice } from '../shared/poolChoices.ts';
 import type { AppSettings, PrefChange, PrefKind } from '../shared/types.ts';
 import { byTool, changeText, prefChangeOf, prefGuard, sourceText, withPrefChange, type PrefSource } from './prefSource.ts';
+import { mergeHubPrefs, type HubUserPrefsPayload } from './accountBroker.ts';
 import { PoolHeldError, SUBSCRIPTION_KINDS, githubPersonForWork, isSamePerson, personForWork, poolOwnerOf, servesPerson, unattributedKind, unattributedPerson, vaultContext, withPool } from './vault.ts';
 import { opsGithub } from './opsGithub.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
@@ -5282,8 +5283,39 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w1717: the person's pool setting changed since the process started (to another person's pool, or back to the portal pool).
     const pool = this.poolOf(want);
     const owner = i.account ? this.tokenOwner?.(i.account) : undefined;
+    const back = isMidTurn(i) ? undefined : this.ownAccountBack(i, want, 'workers', i.machineId);
+    if (back) return `${back}, so it restarts there before this turn (w11685)`;
     if (!owner || isSamePerson(owner, pool) || this.tokenServes?.(i.account!, want)) return undefined;
     return `its process runs on ${owner}'s Claude pool and ${want}'s work runs on ${poolWords(pool, want, true)} now (their pool setting), so it restarts there before this turn (w1717)`;
+  }
+
+  /** w11685: the own account `person`'s run would start on now under "Use my own accounts first" (Vault.ownFirstPick), else undefined. */
+  private ownFirstPick(i: SessionInfo, person: string, role: 'workers' | 'orchestrator', machineId: string) {
+    const ctx = vaultContext();
+    return ctx?.vault.ownFirstPick?.(
+      { machineId, role, userId: person, claudeOwner: this.poolOf(person), sessionId: i.id },
+      { usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, reservedFor: ctx.reservedFor, now: ctx.now },
+    );
+  }
+
+  /**
+   * w11685: why a process on somebody else's shared account goes back to one of `person`'s own: their setting is "Use my own
+   * accounts first" and a start would get one of theirs now. The same pick decides, so its restart lands there.
+   */
+  private ownAccountBack(i: SessionInfo, person: string, role: 'workers' | 'orchestrator', machineId: string): string | undefined {
+    if (!i.account?.startsWith('token:') || isSamePerson(this.tokenOwner?.(i.account) ?? '', person)) return undefined;
+    const own = this.ownFirstPick(i, person, role, machineId);
+    return own ? `its process runs on ${this.tokenLabel?.(i.account) ?? 'a shared account'}, and ${person}'s setting is their own accounts first, where ${own.name} has room again` : undefined;
+  }
+
+  /** w11685: `account`'s name, owner and refusal while Claude refuses it (UsageTracker.markRefused), else undefined. */
+  private refusedAccount(account: string): string | undefined {
+    const ctx = vaultContext();
+    if (!account.startsWith('token:')) return undefined;
+    const r = ctx?.usageOf?.((ctx.vault.currentKey?.(account) ?? account).slice('token:'.length))?.refused;
+    if (!r) return undefined;
+    const owner = this.tokenOwner?.(account);
+    return `${this.tokenLabel?.(account) ?? 'a vault token'}${owner ? ` (${owner}'s account)` : ''}, which Claude refuses (${r.why})`;
   }
 
   /** w10804: a Google sign-in that is capped or unhealthy, while another one `person` may use has room. */
@@ -5327,6 +5359,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const i = s.info;
     if (!s.live || isMidTurn(i) || !i.account) return undefined;
     const owner = this.orchestrators.ownerOf(i);
+    // w11685: also when no other account has room: no pick gives a refused one, so its next start waits instead of spending
+    // another turn on the same refusal.
+    const refused = this.refusedAccount(i.account);
+    if (refused) return `its process runs on ${refused}, so it restarts on an account it may use, or waits for one, before this message (w11685)`;
     // w11675: a dispatcher on a Google sign-in is not on a Claude pool: dispatcherAccountMove, which knows Claude tokens only,
     // called its account "no longer in the vault" and restarted it before every message.
     if (!owner && i.orchestratorRole === 'dispatcher' && onGoogle(i.account)) {
@@ -5354,7 +5390,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w10805: also when no other account has room: it then waits, as a new start would, and never goes on with a withdrawn one.
     if (owner && this.tokenGone?.(i.account)) return `its process runs on ${goneAccount(i.account)}, so it restarts on one it may use before this message (w10805)`;
     // Not under config orchestrator.agySignIn, which is every coordinator's sign-in: the restart would land on it again.
-    const withdrawn = owner && !this.cfg.orchestrator.agySignIn && this.googleWithdrawn(i.account, this.poolOf(person)); // as coordinatorAgy picks: for the pool's person
+    const withdrawn = owner && !this.cfg.orchestrator.agySignIn && this.googleWithdrawn(i.account, person); // as coordinatorAgy picks
     if (withdrawn) return `${withdrawn}, so it restarts on one they may use before this message (w11675)`;
     const replaced = this.replacedMove(i);
     if (replaced) return replaced;
@@ -5362,7 +5398,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w1745: its token is out (used up, refused by Claude, or retired) and the pool its work runs on has a token that is not:
     // it restarts there before this message.
     const out = i.orchestratorRole === 'dispatcher' ? undefined : this.orchestratorTokenOut?.(i.account, pool, person);
-    if (out) return `its process runs on ${out}, so it restarts on a token with room in ${poolWords(pool, person)} before this message (w1745)`;
+    // w11685: under own accounts first a start keeps an own account that still has room, whatever a shared one has: no move
+    // that would land on it again.
+    const stays = !!out && this.ownFirstPick(i, person, 'orchestrator', 'portal')?.fingerprint === i.account.slice('token:'.length);
+    if (out && !stays) return `its process runs on ${out}, so it restarts on a token with room in ${poolWords(pool, person)} before this message (w1745)`;
+    const back = owner && this.ownAccountBack(i, person, 'orchestrator', 'portal');
+    if (back) return `${back}, so it restarts there before this message (w11685)`;
     const on = this.tokenOwner?.(i.account);
     if (!on || isSamePerson(on, pool) || this.tokenServes?.(i.account, person)) return undefined;
     return `its process runs on ${on}'s Claude pool and ${person}'s pool setting names ${poolWords(pool, person, true)} now, so it restarts there before this message (w1717)`;
@@ -5477,14 +5518,38 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const after = this.poolOf(person);
     if (moved) {
       console.log(`pool setting (w1717): ${person}'s account pool is now ${poolText(this.poolChoiceOf(person))} (was ${was}), set by ${sourceText(src)}`);
-      // w5921: their orchestrator (and the dispatcher, when it runs on the payer's pool) moves now, not at its next message.
-      this.applyAccountConfig(`${person}'s pool setting changed`);
-      // w8685: their requests Blocked on the old pool's usage limit are released now (the new pool has room: their workers
-      // start there) or follow the setting to the new pool's limit.
-      this.orchestrators.poolChanged(person);
+      this.poolSettingMoved(person);
     }
     this.onPrefsChanged?.();
     return after;
+  }
+
+  /** What follows a change of `person`'s pool setting, made here or on the main portal (w11685: one path for both). */
+  private poolSettingMoved(person: string) {
+    // w5921: their orchestrator (and the dispatcher, when it runs on the payer's pool) moves now, not at its next message.
+    this.applyAccountConfig(`${person}'s pool setting changed`);
+    // w8685: their requests Blocked on the old pool's usage limit are released now (the new pool has room: their workers
+    // start there) or follow the setting to the new pool's limit.
+    this.orchestrators.poolChanged(person);
+  }
+
+  /**
+   * A cell's copy of its people's preferences from the main portal (PUT /internal/user-prefs, mergeHubPrefs): kept, logged,
+   * and applied exactly as a save on this portal's own Settings page (w11685: a pool change was only stored, so an idle
+   * orchestrator stayed on the old account until a later check). `kept` names each pool setting that stays another here.
+   */
+  takeHubPrefs(prefs: HubUserPrefsPayload): { changed: boolean; kept: string[] } {
+    const { patch, changes, poolPeople, kept } = mergeHubPrefs(this.store.settings, prefs);
+    if (Object.keys(patch).length) this.store.putSettings(patch);
+    if (changes.length) console.log(`w10805: preferences from the hub: ${changes.join('; ')}`);
+    for (const person of poolPeople) {
+      try {
+        this.poolSettingMoved(person);
+      } catch (e) {
+        console.warn(`w11685: ${person}'s new pool setting is stored, but applying it failed: ${(e as Error).message}`);
+      }
+    }
+    return { changed: changes.length > 0, kept };
   }
 
   /** `person`'s pool setting as their Settings page shows it (w11462). */
@@ -14732,7 +14797,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     // system payer's.
     const ctx = vaultContext();
     const pin = this.cfg.orchestrator.agySignIn;
-    const run = pin || !owner ? { signIn: pin, payer: this.identity.systemPayer().userId } : { payer: ctx?.poolOf?.(owner) ?? owner };
+    const run = pin || !owner ? { signIn: pin, payer: this.identity.systemPayer().userId } : { payer: owner, poolPref: ctx?.poolOf?.(owner) };
     try {
       return coordinatorAgyEnv({ model, ...run, home: path.join(this.cfg.dataDir, 'agy-home', sessionId) }).env;
     } catch (e) {
@@ -14779,7 +14844,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
           const model = coordinatorGeminiModel(this.cfg.orchestrator.gemini) ?? 'gemini-4-neon';
           const ctx = vaultContext();
           const pin = this.cfg.orchestrator.agySignIn;
-          const run = pin || !owner ? { signIn: pin, payer: this.identity.systemPayer().userId } : { payer: ctx?.poolOf?.(owner.userId) ?? owner.userId };
+          const run = pin || !owner ? { signIn: pin, payer: this.identity.systemPayer().userId } : { payer: owner.userId, poolPref: ctx?.poolOf?.(owner.userId) };
           try {
             const fb = coordinatorAgyEnv({ model, ...run, home: path.join(this.cfg.dataDir, 'agy-home', sessionId) }).env;
             const line = `Claude pool unavailable (${clip(e.message.replace(/\s+/g, ' '), 180)}): answering on ${model} (the Antigravity CLI) until Claude has room (w9590).`;
