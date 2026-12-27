@@ -445,15 +445,21 @@ export function turnTroubleOf(
   return undefined;
 }
 
+/**
+ * w11668: the send queue's own line that a computer did not take a start yet (SessionManager.requeueRefused). The message is
+ * kept and sent again, so it is no refused tool: read as one, four requests waiting for a bench ticket became question cards.
+ */
+const startRefused = (e: TranscriptEvent) => e.kind === 'system' && /^Its machine refused to start it (at an agent cap|for now) \(/.test(e.text);
+
 /** The text of a worker's last few transcript events that can say how its turn ended (its errors, system lines, results, words). */
-export const turnEvidence = (events: readonly TranscriptEvent[]) => events.flatMap((e) => (e.kind === 'error' || e.kind === 'system' || e.kind === 'result' || e.kind === 'assistant' ? [e.text] : []));
+export const turnEvidence = (events: readonly TranscriptEvent[]) => events.filter((e) => !startRefused(e)).flatMap((e) => (e.kind === 'error' || e.kind === 'system' || e.kind === 'result' || e.kind === 'assistant' ? [e.text] : []));
 /** Its failed tools' output: what a person may have to give (a login, a permission), never a cut-off by itself. */
 export const toolErrors = (events: readonly TranscriptEvent[]) => events.flatMap((e) => (e.kind === 'tool_result' && e.isError ? [e.text] : []));
 
 /** The last error lines of a worker's transcript, for an escalation (w1870): its errors, system lines, failed tools and results. */
 export const errorLinesOf = (events: readonly TranscriptEvent[], n = 3) =>
   events
-    .filter((e) => e.kind === 'error' || e.kind === 'system' || (e.kind === 'result' && !e.ok && !STOPPED_RESULT.test(e.text.trim())) || (e.kind === 'tool_result' && e.isError))
+    .filter((e) => e.kind === 'error' || (e.kind === 'system' && !startRefused(e)) || (e.kind === 'result' && !e.ok && !STOPPED_RESULT.test(e.text.trim())) || (e.kind === 'tool_result' && e.isError))
     .slice(-n)
     .map((e) => (e as { text: string }).text.replace(/\s+/g, ' ').trim().slice(0, 240))
     .filter(Boolean);

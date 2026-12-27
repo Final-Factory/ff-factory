@@ -2722,6 +2722,8 @@ test('w11194: the daemon erases a said-DONE worker\'s folder only on the word of
   const w = { id: 'w9004', title: 'x', status: 'done', sessionIds: [id], done: { [id]: { at } }, requesters: [], requestedBy: { userId: 'l', displayName: 'L' }, createdAt: '', updatedAt: '', log: [] } as unknown as WorkItem;
   store.putWork(w);
   const d = daemon();
+  // Its worker has counted as closed for the 30 minutes (w11194ClosedWait.test.ts has that wait).
+  (d as unknown as { closedSince: object }).closedSince = { note: () => undefined, drop: () => undefined, closedMs: () => 3600_000 };
   const inner = d as unknown as { notErasable: (id: string) => string | undefined; saidDoneBusyNow: (it: object) => Promise<string | undefined>; agentTempRoots: () => string[]; mayReturn?: Set<string>; ws: unknown };
   const why = () => inner.notErasable(id);
   const beat = () => (mm as unknown as { heartbeat: () => void }).heartbeat();

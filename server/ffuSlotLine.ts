@@ -8,6 +8,8 @@
  *  - once for a line that failed: the shell stays in its old folder. `${FFU_DIR:?}` ends the command there when it is empty
  *    (measured in bash; zsh documents the same for a shell that is not interactive), so what follows it is left out of that
  *    reading, only where the text shows that it runs in the command's own shell.
+ * w11653: the failed reading is left out when that old folder is in no repository and nothing in the command could leave it or
+ * make one there (staysOut): git, gh and ff-pr then find no repository to change, and what the command names is judged per slot.
  * Whatever is not plainly this line is not read at all (undefined), and the guard judges the command as written.
  */
 
@@ -173,12 +175,29 @@ function withoutStopped(s: string, list: Statement[], first: number, line: State
 /** `${NAME:?text}` as `${NAME}`: the same value, and a shell that finds none ends the command instead of going on. */
 export const withoutRequired = (command: string) => command.replace(REQUIRED, '${$1}');
 
+/** `"$FFU_DIR"` or `"${FFU_DIR:?no slot}"`: with FFU_DIR empty, `cd ""` and `git -C ""` stay in the folder. Unquoted, cd goes home. */
+const QUOTED_DIR = String.raw`"(?:\$FFU_DIR|\$\{FFU_DIR(?::\?[^}'"${'`'}$\\\r\n]*)?\})"`;
+/** An argument of the one command after the line: plain, quoted, or a file in the worker's temp folder. */
+const ARGUMENT = String.raw`(?:'[^'\\\r\n]*'|"(?:[^"\\$${'`'}\r\n]|\$TMPDIR(?!\w)|\$\{TMPDIR\})*"|[\w./:@+,=-]+)`;
+/** What may follow the slot line for `staysOut`: `cd "$FFU_DIR"`, then one push or pull request command, its output cut or not. */
+const REST = new RegExp(
+  String.raw`^[ \t]*(?:\|\|[ \t]*exit(?:[ \t]+1)?[ \t]*)?(?:;|&&|\n)\s*(?:cd[ \t]+${QUOTED_DIR}[ \t]*(?:\|\|[ \t]*exit(?:[ \t]+1)?[ \t]*)?(?:;|&&|\n)\s*)?(?:ff-pr[ \t]+(?:push|status|merge)|git[ \t]+(?:-C[ \t]+${QUOTED_DIR}[ \t]+)?push)((?:[ \t]+${ARGUMENT})*)[ \t]*(?:2>&1[ \t]*)?(?:\|[ \t]*tail[ \t]+-(?:n[ \t]*)?\d+[ \t]*)?;?\s*$`,
+);
+/** An option that names another repository or runs a program. */
+const ELSEWHERE = /(?:^|[ \t])['"]?-(?:[a-z]*[CR]|c|-(?:git-dir|work-tree|repo|exec|receive-pack))/;
+
+/** w11653: whether a command whose slot line failed runs on in the folder it started in: the line and one exact form after it, nothing else. */
+function staysOut(s: string, line: Statement): boolean {
+  const m = s.slice(0, line.start).trim() ? null : REST.exec(s.slice(line.end));
+  return !!m && !ELSEWHERE.test(m[1]);
+}
+
 /**
  * The readings of a Bash command that enters an ffu slot by the taught line, for the repo guard to judge each: the failed
  * line's first, then one per slot. Undefined when the command has no such line, or it cannot be read for certain (more than
- * one line, FFU_DIR changed by the command, a slot that is not known).
+ * one line, FFU_DIR changed by the command, a slot that is not known). `outside`: the shell starts in no repository.
  */
-export function ffuSlotReadings(command: string, slots: ((verb: 'where' | 'take') => string[]) | undefined, env: Record<string, string | undefined> = {}): string[] | undefined {
+export function ffuSlotReadings(command: string, slots: ((verb: 'where' | 'take') => string[]) | undefined, env: Record<string, string | undefined> = {}, outside: () => boolean = () => false): string[] | undefined {
   if (!slots || !/\bffu-slot\b/.test(command)) return undefined;
   const s = command.replace(/\r\n/g, '\n');
   // FFU_DIR only ever read.
@@ -197,5 +216,7 @@ export function ffuSlotReadings(command: string, slots: ((verb: 'where' | 'take'
   if (!dirs.length || dirs.some((d) => !/^(?:[a-z]:)?\/[\w./+@-]+$/i.test(d))) return undefined;
   const known = Object.entries(env).some(([k, v]) => k.toLowerCase() === 'ffu_dir' && v);
   const failed = known ? `${s.slice(0, line.start)}:${s.slice(line.end)}` : withoutStopped(s, list, at + 1, line);
-  return [failed, ...dirs.map((d) => `${s.slice(0, line.start)}FFU_DIR='${d}' && cd '${d}'${s.slice(line.end)}`)];
+  const slotReadings = dirs.map((d) => `${s.slice(0, line.start)}FFU_DIR='${d}' && cd '${d}'${s.slice(line.end)}`);
+  const pointed = Object.entries(env).some(([k, v]) => /^(?:GIT_(?:DIR|WORK_TREE|COMMON_DIR)|GH_REPO)$/i.test(k) && v);
+  return !known && !pointed && staysOut(s, line) && outside() ? slotReadings : [failed, ...slotReadings];
 }

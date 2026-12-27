@@ -615,6 +615,33 @@ test("w11587: a worker refused in the other portal's light folder goes on in a n
   }
 });
 
+test("w11573 case 3: a disconnected project's light folder is listed with the project it is left by, and a person can free it", async (t) => {
+  const { parent, child, childFacts, at, tell, ask, reported } = lightPair(t);
+  tell();
+  for (const sandbox of ['agent2', 'agent3', 'agent4']) assert.match(await ask(child, { op: 'create', sandbox }), /^true Made/);
+  fs.writeFileSync(path.join(at('agent3'), 'notes.txt'), 'not saved anywhere');
+  tell();
+  const left = () => Object.fromEntries(reported(parent).list.filter((s) => s.kind === 'light').map((s) => [s.id, (s as { leftBy?: string }).leftBy]));
+  assert.deepEqual(left(), { agent2: undefined, agent3: undefined, agent4: undefined }, 'connected: nothing is left behind');
+  assert.match(await ask(parent, { op: 'delete', sandbox: 'agent2' }), /^false/, 'and it is not this portal\'s to delete');
+
+  const inner = parent as unknown as { sharedRootPeers(): unknown[] };
+  inner.sharedRootPeers = () => [{ file: childFacts, retired: true }];
+  parent.rootPeers.reread();
+  assert.deepEqual(left(), { agent2: 'final-factory', agent3: 'final-factory', agent4: 'final-factory' });
+  assert.match(await ask(parent, { op: 'create', sandbox: 'agent2' }), /^false/, 'no worker is put there');
+  assert.ok(parent.sharedStartRefusal('agent2', 'dddddddd'));
+  assert.match(await ask(parent, { op: 'delete', sandbox: 'agent2' }), /^true/);
+  assert.equal(fs.existsSync(at('agent2')), false);
+  // What is not saved stays, forced or not.
+  assert.match(await ask(parent, { op: 'delete', sandbox: 'agent3', force: true }), /^false .*notes\.txt/s);
+  assert.ok(fs.existsSync(path.join(at('agent3'), 'notes.txt')));
+  assert.deepEqual(left(), { agent3: 'final-factory', agent4: 'final-factory' });
+  // Freed, its number is the main portal's to use.
+  assert.match(await ask(parent, { op: 'create', sandbox: 'agent2' }), /^true Made/);
+  assert.equal(left().agent2, undefined);
+});
+
 test("w11587: the main portal lists the project's light folders as the other portal's: none counted, none free, none deleted", async (t) => {
   const { root, parent, child, at, tell, ask, reported } = lightPair(t);
   tell();

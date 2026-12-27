@@ -17,6 +17,8 @@ import { linkControlWaitMs, PendingCalls, type UpdateBundle, UpdateBundles, bund
 import type { FromDaemon, LinkUpdateReport } from './machineProtocol.ts';
 import { Daemon, RECONNECT_MS, REOFFER_MS, type DaemonConfig, type Probes } from '../machine/daemon.ts';
 import { ANSWERS, SelfUpdater, alive, checkPublished, checkoutFromBundle, downloadBundle, fetchError, inFlightRefusal, JOB_LIMIT, jobToEnd, keepRootJson, processCommand, readJson, rootBackupOf, selfUpdateProblem, updateFiles, writeJson, type UpdateJob } from '../machine/selfUpdate.ts';
+import { childrenFile } from '../machine/childDaemons.ts';
+import { HANDOVER_FILE } from '../machine/handoverCode.ts';
 import type { JobSpec } from '../machine/osJob.ts';
 import type { Config } from './config.ts';
 import { tmpDir } from './testTmp.ts';
@@ -351,6 +353,25 @@ test('w1596: the bundle goes only to the machine it was offered to, with its own
 
   // The portal moved on (its checkout at another commit than a rollout asked for): no bundle.
   await assert.rejects(s.mm.bundles.prepare('0'.repeat(40)), /checkout is at .*, not 000000000000/);
+});
+
+test('w11573 case 8: an update to code from before two portals could share a computer is refused while a full-profile project is connected there', async (t) => {
+  const { s, update, f } = await thinSetup(t);
+  const children = childrenFile(s.appDir);
+  const connected = (on: boolean) => fs.writeFileSync(children, JSON.stringify(on ? [{ project: 'game', profile: 'full', cap: 2, reserve: 1, assignedAt: new Date().toISOString() }] : []));
+  connected(true);
+  await assert.rejects(s.mm.linkUpdate('mx'), /"game" is connected here: disconnect it from this computer first/);
+  assert.equal(s.launched.length, 0, 'no job started');
+  connected(false);
+  assert.equal((await update()).ok, true, 'disconnected: the same code goes on');
+  // Code that has the hand-over goes on with the project connected.
+  connected(true);
+  fs.mkdirSync(path.join(s.repo.root, 'machine'), { recursive: true });
+  fs.writeFileSync(path.join(s.repo.root, ...HANDOVER_FILE.split('/')), '');
+  git(s.repo.root, 'add', '-A');
+  const now = portalRepo(s.repo.root, 'with the hand-over').commit;
+  assert.equal((await update()).ok, true);
+  assert.equal(git(f.src, 'rev-parse', 'HEAD'), now);
 });
 
 test('w1596: a restart over the link answers, then the daemon exits for its supervisor; an unload starts its job; a daemon outside a worker root is not sent either', async (t) => {

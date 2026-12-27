@@ -34,7 +34,17 @@ interface TestEventData {
 }
 
 interface TestFailData extends TestEventData {
-  details?: { error?: { message?: string; failureType?: string; cause?: unknown } };
+  details?: { error?: { message?: string; failureType?: string; cause?: unknown; exitCode?: number | null; signal?: string | null } };
+}
+
+/**
+ * How a test file's process ended, for a file that failed with no failing test of its own (w11658): node says only 'test
+ * failed' there, and childFenceStart.test.ts died in CI (run 52074762128) with nothing to tell a crash from an early exit.
+ */
+export function endedHow(err: { exitCode?: number | null; signal?: string | null } | undefined): string {
+  if (err?.signal) return ` (its process was ended by ${err.signal}, with no failing test: a crash, or a kill from outside)`;
+  if (typeof err?.exitCode === 'number') return ` (its process exited with code ${err.exitCode}, with no failing test)`;
+  return '';
 }
 
 /** GitHub stops showing a step's error annotations after 10; a few past that still say how many there were. */
@@ -53,7 +63,7 @@ export function failAnnotation(d: TestFailData, cwd: string): string | undefined
   const cause = err?.cause;
   const raw = (cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : undefined) ?? err?.message ?? '';
   const first = raw.split('\n').find((l) => l.trim()) ?? 'failed';
-  const message = `${d.name}: ${first.trim().slice(0, 300)}`;
+  const message = `${d.name}: ${first.trim().slice(0, 300)}${endedHow(err)}`;
   const file = d.file ? path.relative(cwd, d.file.startsWith('file:') ? new URL(d.file).pathname : d.file).split(path.sep).join('/') : '';
   const props = [file && `file=${escProp(file)}`, file && d.line ? `line=${d.line}` : '', `title=${escProp('Test failed')}`].filter(Boolean);
   return `::error ${props.join(',')}::${escData(message)}\n`;

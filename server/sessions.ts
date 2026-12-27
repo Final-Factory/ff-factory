@@ -2493,6 +2493,11 @@ export class SessionManager {
     return q.uuid;
   }
 
+  /** w11668: a message to it waits because its computer refused the start, and goes by itself ("do not resume" ones do not). */
+  startWaits(id: string): boolean {
+    return !this.sessions.get(id)?.info.noResume && this.queue.some((q) => q.id === id && !!q.refusedAt);
+  }
+
   private clearCapRefused() {
     for (const q of this.queue) delete q.capRefusedAt;
   }
