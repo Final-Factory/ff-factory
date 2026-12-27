@@ -2,7 +2,8 @@
 // noLoadTests (BEAST), m5's no-timing rule (w1861), a brief exclusion, or an old machine after a pin is set mid-start.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { excludedMachinesFromText, timedEligible, timedLegStep, type LegInput } from './timedLegPlace.ts';
+import { excludedMachinesFromText } from './machineWords.ts';
+import { timedEligible, timedLegStep, type LegInput } from './timedLegPlace.ts';
 import { decideTimedPlace } from './timedAsk.ts';
 import { auditExclusions, exclusionReason, liveCrashHoldList, type ExclusionFacts } from './exclusionAudit.ts';
 import type { Computer, PlacementPrefs } from './placement.ts';

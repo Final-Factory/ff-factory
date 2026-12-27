@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { band, concepts, DEFAULT_THRESHOLDS, entryMatch, indexOf, type MatchThresholds } from './boardMatch.ts';
 import { LOOP_GUARD_RANGE, isPortalOnlyHub, type Config } from './config.ts';
+import type { PinConflict } from './machineWords.ts';
 import type { Store } from './store.ts';
 import { clearedByHand, isWith, gateOwnerOf, blockerName, blockerProblem, blockerVerdict, CI_RERUN_WAIT_MS, RAN_LONG_RE, closedOutcome, followMerged, workClosed, gateSetter, gateWaitsOn, isHandedGate, latestWorker, heardOn, newestFirst, offSince, onRequest, RESUME_SWEEP_MS, DISK_RESUME_MARGIN_GB, diskAboveLine, gatesName, gatesOf, MAX_GATES, othersGates, ownPrMergeBy, ownPrMergeRefusal, prRefOf, sameGate, type BlockerFacts, type PrHealth, type PrLeg } from '../shared/blockers.ts';
 import { workerBranch } from './placeAgain.ts';
@@ -603,7 +604,7 @@ export interface OrchestratorsDeps {
    */
   timedSmall?: () => { states: SmallState[]; waitWhy: string };
   /** A Queued timed leg's next step, and whether its needs reach the big computers (w2055, Agents.timedLegStepFor). */
-  timedLegStep?: (w: WorkItem) => { step: LegStep; big: boolean; pinned?: boolean } | undefined;
+  timedLegStep?: (w: WorkItem) => { step: LegStep; big: boolean; pinned?: boolean; conflict?: PinConflict } | undefined;
   /**
    * w2417: the files request `w`'s workers published (publish_attachment), as one "Published files" block, or '' (Agents
    * publishedFilesOf). Every relay of a request's report to a worker waiting on it carries it outside the report's cut.
@@ -9971,6 +9972,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const r = this.d.timedLegStep?.(w);
       if (!r) continue;
       const { step, big } = r;
+      this.notePinConflict(w, r.conflict);
       if (r.pinned && 'wait' in step) this.notePinnedStuck(w, step.short?.join('; ') || step.why);
       if ('start' in step || 'preempt' in step) {
         const to = 'start' in step ? step.start : step.preempt;
@@ -10012,6 +10014,30 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         `[ledger] Timed legs that may now go to a big computer (w2048 fallback; w2055: high or urgent with no idle or freeable small computer, or every smaller class offline): ${waiting.map((id) => `${id} "${clip(this.store.work.get(id)?.title ?? '', 80)}"`).join('; ')}. Start each on the first of its needs with room (start_agent with its work_id). Its worker calls timed_place there and is told: ${bigFallbackRules('that computer')}.`,
       );
     return done;
+  }
+
+  /**
+   * w11722: a leg whose words rule out the computer it is pinned to tells its person's orchestrator in the first pass that
+   * sees it: w11354 waited over 12 h on one with only a line in its log. Once per contradiction, and once more when a newer
+   * note seems to allow the computer and did not lift it.
+   */
+  private notePinConflict(w: WorkItem, conflict: PinConflict | undefined): void {
+    if (!w.timedLeg || !conflict) return;
+    const told = w.timedLeg.conflictTold;
+    if (told?.why === conflict.why && !(Date.parse(conflict.noteAt ?? '') > Date.parse(told.at))) return;
+    w.timedLeg = { ...w.timedLeg, conflictTold: { why: conflict.why, at: this.now().toISOString() } };
+    this.stamp(w, `ledger: PIN CONTRADICTED (w11722): ${conflict.why}. It waits; its orchestrator was told`);
+    this.store.putWork(w);
+    const note = `a note on ${w.id} (update_work) that says only "It may run on ${conflict.on}." and nothing more`;
+    const settle = conflict.person
+      ? `Those are a person's words: ask them. Only that very sentence from them lifts it: when they have written "It may run on ${conflict.on}.", add ${note}, with their message in words`
+      : `If it may run there, add ${note}: no other wording lifts it`;
+    this.toPeople(
+      w.requesters.length ? w.requesters : [w.requestedBy],
+      `[ledger] Timed leg ${w.id} "${clip(w.title, 80)}" can start nowhere, PIN CONTRADICTED (w11722): ${conflict.why}. It waits until you settle it. ${settle}. If it must stay off, have the dispatcher pin it to another computer or lift the pin.`,
+      false,
+      this.inPortalLedger(w.id),
+    );
   }
 
   /**
