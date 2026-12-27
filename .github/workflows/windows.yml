@@ -85,6 +85,7 @@ on:
       - 'server/w11194ClosedWait.test.ts'
       - 'server/w11677Review.test.ts'
       - 'server/w11679ClosedTemp.test.ts'
+      - 'server/w11705LightSweep.test.ts'
       - 'server/w11652HostTemps.test.ts'
       - 'server/hostWorkerTemps.ts'
       - 'server/w11706BuildFolders.test.ts'

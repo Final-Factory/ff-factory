@@ -8,6 +8,8 @@ import { absent, lookBegins, unsavedFiles } from './closedTempUnsaved.ts';
 
 /** Entries a last look walks at most: a whole Library copy has several 100,000, and the plan judged it by its own clock. */
 const LOOK_ENTRIES = 5_000_000;
+/** In the answer of `inUse`: the folder could not be read, which time alone does not change (w11705). */
+export const UNTOLD = 'cannot be told';
 
 export type Procs = () => Promise<{ cmd: string }[]>;
 
@@ -60,7 +62,7 @@ export class WorkerFilesLook {
     const user = await this.programIn(at, gone);
     if (user) return user;
     const touched = await touchedWhy(at, since ?? Date.now() - this.d.closedMinutes() * 60_000, LOOK_ENTRIES, since !== undefined);
-    return touched && (touched === 'changed' ? 'something in it was written lately' : `when it was last written cannot be told (${touched})`);
+    return touched && (touched === 'changed' ? 'something in it was written lately' : `when it was last written ${UNTOLD} (${touched})`);
   }
 
   /**

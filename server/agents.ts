@@ -1359,13 +1359,13 @@ export class Agents {
       },
       light: (id) => machines.offersLight(id),
       makeLight: (id, why) => machines.createLightFolder(id, why),
-      dropLight: (id, sb) =>
+      dropLight: (id, sb, sweep) =>
         dropLightWithAttachments({
           machineId: id,
           folder: sb,
           mode: () => this.cfg.looseAttachments,
           attachments: this.attachments,
-          del: (savedLoose) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb), undefined, savedLoose),
+          del: (savedLoose) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb), undefined, savedLoose, sweep),
         }),
       daemonUpdating: (id) => this.rollout.updating(id),
       split: (s) => !!store.split?.(s),

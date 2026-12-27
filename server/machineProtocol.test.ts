@@ -399,7 +399,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // a child the list lacks (its credential is revoked at the portal all the same).
 // w11648 (no bump): `steadySlotTrim` on `cleanup_config`, optional. An older daemon ignores it and has no such trim; an older portal
 // never sends it, and a newer daemon then takes it as "on", which does something only with steady_ffu.
-const DECIDED = { protocol: 9, fingerprint: '66bafe8fcb882539' };
+// w11705 (no bump): `sweep` on `sandbox` delete, optional: the workers of a finished light folder. An older daemon ignores it and deletes
+// by its own checks, as before; an older portal never sends it, and a newer daemon then does the same.
+const DECIDED = { protocol: 9, fingerprint: '6822d2d7de7f5a47' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
