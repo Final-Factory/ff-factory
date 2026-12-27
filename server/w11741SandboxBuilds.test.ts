@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { runCleanup, type CleanupGuard } from './cleanup.ts';
 import { planInstallLeftovers } from './installLeftovers.ts';
-import { PLAYER_BUILD_RULES, savedWithPlayers } from './savedInBuild.ts';
+import { notesWhy, PLAYER_BUILD_RULES, savedWithPlayers } from './savedInBuild.ts';
 import { planStaleOutput, STALE_OUTPUT_DEFAULTS } from './staleOutput.ts';
 
 const DAY = 86_400_000;
@@ -150,4 +150,17 @@ test('a folder with no player build in it is not held by a run\'s files, and an 
   const run = await runCleanup([{ path: d, rule: 'stale-build', why: 'x', base: sb }], { ...guard, keep: [] });
   fs.chmodSync(path.join(d, 'leg1'), 0o755);
   assert.match(run.failed[0]?.why ?? '', /could not be told/);
+});
+
+test('a leftover temp folder is held by a note, a table or an archive at any depth, and by nothing a tool put there', async (t) => {
+  const { sb } = sandbox(t);
+  for (const f of ['findings.md', 'runs/leg1/bench.csv', 'win/results.zip', '.env']) {
+    const d = path.join(sb, 'tmp', f.replaceAll('/', '-'));
+    put(path.join(d, 'run.log'));
+    put(path.join(d, f));
+    assert.ok((await notesWhy(d))?.includes(f), f);
+  }
+  const d = path.join(sb, 'tmp', 'tools');
+  for (const f of ['node_modules/x/guide.md', 'pkg/README.md', 'win/UnityPlayer.dll', 'win/Localization/de.csv', 'run.log', 'step.sh', 'repo/.git/HEAD', 'repo/notes.md']) put(path.join(d, f));
+  assert.equal(await notesWhy(d), undefined);
 });

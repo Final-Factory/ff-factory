@@ -162,6 +162,29 @@ export async function savedWithPlayers(dir: string, name = path.basename(dir)): 
 /** Why the folder `dir`, which one of PLAYER_BUILD_RULES would take, must not go, or undefined. */
 export const savedWithPlayersWhy = (dir: string, name?: string): Promise<string | undefined> => whyOf(() => savedWithPlayers(dir, name));
 
+/**
+ * w11741: why the leftover temp folder `dir` must not go, or undefined: the notes, tables and archives in it (server/smallLeavings.ts).
+ * Scripts, logs and pictures do not count there, and a repository is not entered: the caller judges those by themselves.
+ */
+export const notesWhy = (dir: string): Promise<string | undefined> =>
+  whyOf(async () => {
+    const found: string[] = [];
+    let entries = 0;
+    const walk = async (d: string, rel: string): Promise<void> => {
+      const es = await fs.promises.readdir(d, { withFileTypes: true });
+      if ((entries += es.length) > MAX_ENTRIES) throw new Error(`more than ${MAX_ENTRIES.toLocaleString('en-US')} entries in it`);
+      const names = es.map((e) => e.name);
+      if (names.includes('.git') || (names.includes('HEAD') && names.includes('objects') && names.includes('refs'))) return;
+      const player = isPlayer(path.basename(d), names);
+      for (const e of es) {
+        if (e.isFile() && note(e.name)) found.push(`${rel}${e.name}`);
+        if (e.isDirectory() && !PRODUCT_DIR.test(e.name) && !(player && /^(?:contents|agentkit|localization)$/i.test(e.name))) await walk(path.join(d, e.name), `${rel}${e.name}/`);
+      }
+    };
+    await walk(dir, '');
+    return found;
+  });
+
 /** Of the cargo target `dir`, which does not go whole: the folders in it that only cargo writes in. */
 export async function cargoParts(dir: string): Promise<string[]> {
   const parts: string[] = [];
