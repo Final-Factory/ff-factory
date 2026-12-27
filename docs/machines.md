@@ -1287,6 +1287,16 @@ restarts, each entry with who set it, when and why), and the daemon applies it o
   a hold, so an idle listener is suspended at once and a busy one when its job ends (`ci runners: runner X (listener pid N)
   suspended: the ci_runners setting scaled its kind down ...`). GitHub then shows it offline after a minute or so and hands
   it no job. Its registration, folder and scheduled task stay as they are.
+- **A runner that is off stays off through a daemon stop, an update and a restart** (w11667). Its listener stays suspended
+  while no daemon runs. A new daemon resumes no suspended listener until it has found the runner folders and matched them to
+  the kept plan (`CiRunnerScale.ready`); it used to resume them all 5 seconds after its start, and LothLaptop's
+  ffu-lothlaptop-4 took a job that way on 2026-12-27. If the plan's file is lost, runners suspended as scaled down stay so
+  until the portal's next plan. A plan that leaves a runner out (GitHub refused one of the lists) does not turn it on. A
+  timed run that ends hands an off runner to the load gate instead of continuing it. Two gaps remain, and in both a job
+  already taken runs to its end before the suspend: after a reboot a runner's own service may start it before the daemon
+  does; and after 7 days off a listener is resumed for 10 minutes, or GitHub would remove its registration after 14 days.
+- `ci_runners` shows how old the GitHub reading is beside each runner, and marks it `STALE or late` where it disagrees with
+  the computer ("busy" with no job there, "online" while suspended).
 - **Scaling up** resumes a suspended listener on the daemon's next pass (15 s), and, on Windows, starts an off runner that is
   stopped, registered and installed (its `.runner` in place) through its own scheduled task or `run.cmd`
   (`hostGuard.ts runnerRestartScript`), at most once every 10 minutes per runner, never during a portal hold or a timed run,

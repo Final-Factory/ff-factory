@@ -2830,6 +2830,7 @@ export class Daemon {
       owns: (root) => !machineReal || owners.mine(root, 'bench runners'),
       // w5916: a listener the load gate or a hold suspended stays the gate's: a turn's end never continues it
       othersPaused: () => new Set(this.loadGate.state().suspended.map((p) => p.pid)),
+      takeOver: (pid, root) => this.loadGate.takeOver(pid, root),
       // w9960: a CI job that starts inside the turn marks its ticket, which bench_queue.py timed warns its holder of
       flag: (ticket, mark) => (machineReal && cfg.root ? writeCiStarted(cfg.root, ticket, mark) : 'not a real daemon'),
       read: () => (runnerStateRoot ? readRunnersFile(runnerStateRoot) : undefined),
@@ -2959,6 +2960,9 @@ export class Daemon {
       // w9551: the runners the ci_runners setting scaled down drain like a hold's
       scaledOff: (root) => !!this.ciRunnerScale?.scaledOff(root),
       scaledAny: () => !!this.ciRunnerScale?.scaledAny(),
+      // w11667: after a restart, not before the runners are found: until then none of them reads as scaled down
+      scaleReady: async () => (await this.ciRunnerScale?.ready()) ?? true,
+      scalePlanned: () => !this.ciRunnerScale || !!this.ciRunnerScale.plan(),
       ...(winStart
         ? {
             start: async (root: string) => {

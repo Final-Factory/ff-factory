@@ -116,7 +116,8 @@ export const HOLD_LAPSE_MS = 12 * 3_600_000;
 /**
  * w5916: GitHub removes a non-ephemeral self-hosted runner it has not seen connect for 14 days (changelog 2022-08-03,
  * docs "Removing self-hosted runners"), and a suspended listener does not connect. So a listener suspended this long is
- * resumed for RECONNECT_FOR_MS to reconnect (it may take a job then, and is suspended again once it ends): a hold of weeks
+ * resumed for RECONNECT_FOR_MS to reconnect (w11667: a runner the ci_runners setting keeps off too, for losing its
+ * registration would be worse; it may take a job then, and is suspended again once it ends): a hold of weeks
  * never costs a runner its registration.
  */
 export const RECONNECT_AFTER_MS = 7 * 24 * 3_600_000;
@@ -172,6 +173,10 @@ export interface LoadGateDeps {
   scaledOff?(root: string): boolean;
   /** w9551: whether the setting scales any runner here down now (the look then suspends idle ones even with no hold). */
   scaledAny?(): boolean;
+  /** w11667: whether scaledOff can be relied on yet (a restarted daemon must find the runners first). Until then nothing is resumed or started. */
+  scaleReady?(): Promise<boolean>;
+  /** w11667: whether this daemon holds a ci_runners plan. False (its kept file is gone or unreadable): a runner suspended as scaled down stays so until the portal's plan. */
+  scalePlanned?(): boolean;
   read(): LoadGateState | undefined;
   write(s: LoadGateState): void;
   log(text: string): void;
@@ -217,6 +222,9 @@ export class LoadGate {
   private unpaused = false;
   /** w9235: no full look before this while nothing changed on a paused machine (PAUSED_LOOK_MS). */
   private nextLook = 0;
+  /** w11667: the last look knew which runners the ci_runners setting scales down. */
+  private scaleKnown = false;
+  private scaleSaid = false;
 
   constructor(d: LoadGateDeps) {
     this.d = d;
@@ -304,6 +312,8 @@ export class LoadGate {
   }
 
   private async step() {
+    // w11667: asked first, for a listener an earlier daemon left suspended is resumed below unless something wants it off
+    this.scaleKnown = await this.askScale();
     const g = this.d.settings;
     const now = this.d.now();
     const h = this.st.hold;
@@ -372,23 +382,54 @@ export class LoadGate {
     // w7060: mustResume is a listener that took a job as it was suspended and whose resume failed: resumed whatever the gate says.
     // w8348: an entry from the old <root>/tmp file (old) is resumed whatever the gate says, and suspended again by this look if
     // the gate or a hold wants it: a forged one never stands for a listener that is in fact running (review of w8348)
-    const off = this.st.suspended.filter((p) => p.mustResume || p.old || !wants(p.root));
+    // w11667: nothing else is resumed before it is known which runners are scaled down, nor one the lost plan scaled down
+    const planLost = this.d.scalePlanned?.() === false;
+    const off = this.st.suspended.filter((p) => p.mustResume || (this.scaleKnown && (p.old || (!wants(p.root) && !(p.scaled && planLost)))));
     const stale = this.st.suspended.filter((p) => now - Date.parse(p.at) > RECONNECT_AFTER_MS);
     if (this.hold()?.pause && !off.length && !stale.length && !this.reconnect.size && now < this.nextLook) return;
     if (off.length) await this.resume(off, why);
-    this.lifted = false;
-    this.unpaused = false;
+    if (this.scaleKnown) {
+      this.lifted = false;
+      this.unpaused = false;
+    }
     if (stale.length) {
       for (const p of stale) this.reconnect.set(p.pid, now + RECONNECT_FOR_MS);
       await this.resume(stale, `suspended over ${RECONNECT_AFTER_MS / 86_400_000} days: it reconnects to GitHub for ${RECONNECT_FOR_MS / 60_000} minutes, so GitHub never removes it (14 days offline; w5916)`);
     }
     for (const [pid, until] of this.reconnect) if (until <= now) this.reconnect.delete(pid);
-    if (!held && this.st.startOnLift?.length) await this.startLifted();
+    if (!held && this.scaleKnown && this.st.startOnLift?.length) await this.startLifted();
     if (held || cpuClosed || memClosed || this.d.scaledAny?.()) await this.suspendIdle(wants, scaled);
     else {
       this.report = undefined;
       this.watch([]);
     }
+  }
+
+  private async askScale(): Promise<boolean> {
+    try {
+      const known = (await this.d.scaleReady?.()) ?? true;
+      if (known) this.scaleSaid = false;
+      return known;
+    } catch (e) {
+      if (!this.scaleSaid) this.d.log(`ci load gate: which CI runners are scaled down is not known yet (${(e as Error).message}): no suspended runner is resumed until it is (w11667)`);
+      this.scaleSaid = true;
+      return false;
+    }
+  }
+
+  /**
+   * w11667: a timed run that paused this listener has ended (machine/benchRunners.ts). One that a hold, a pause or the
+   * ci_runners setting keeps off (or may: not known yet) is not continued: it becomes this gate's, suspended as it is, and
+   * is resumed when that ends. Answers whether the gate took it.
+   */
+  takeOver(pid: number, root: string): boolean {
+    if (this.d.opsRunner?.(root) || (this.scaleKnown && !this.drains(root))) return false;
+    if (!this.st.suspended.some((p) => p.pid === pid)) {
+      const scaled = !this.hold() && !!this.d.scaledOff?.(root);
+      this.st.suspended.push({ pid, root, at: new Date(this.d.now()).toISOString(), ...(scaled ? { scaled: true as const } : {}) });
+      this.d.write(this.st);
+    }
+    return true;
   }
 
   /** w9235: say when a pause starts and ends, and look at once then. */
