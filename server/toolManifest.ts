@@ -54,6 +54,7 @@ export const TOOL_MANIFEST = {
   ask_person: { group: 'core', kinds: [P], always: [P] },
   other_chat_asks: { group: 'core', kinds: [P] },
   close_question: { group: 'core', kinds: [P] },
+  review_card: { group: 'core', kinds: [P] },
   message_person: { group: 'core', kinds: [P], always: [P] },
   // ledger
   list_work: { group: 'ledger', kinds: [D, P, R], always: [D, P] },
@@ -105,6 +106,7 @@ export const TOOL_MANIFEST = {
   clear_token_mark: { group: 'machines', kinds: [P] },
   add_machine: { group: 'machines', kinds: [D, R] },
   set_machine_label: { group: 'machines', kinds: [D, R] },
+  do_not_resume: { group: 'workers', kinds: [D, P] },
   hold_machine: { group: 'machines', kinds: [D] },
   machine_settings: { group: 'machines', kinds: [D, P] },
   ci_runners: { group: 'machines', kinds: [D, P] },
@@ -121,7 +123,10 @@ export const TOOL_MANIFEST = {
   remove_machine: { group: 'machines', kinds: [D, R] },
   host_recovery: { group: 'machines', kinds: [D, R] },
   ops_worker: { group: 'machines', kinds: [P] },
-  portal_logs: { group: 'machines', kinds: [W] },
+  // w11641: its GitHub reads and branch deletes, on the vault token of the job's person.
+  ops_github: { group: 'machines', kinds: [O], always: [O] },
+  // w11695: a person's orchestrator and the ops worker too, for a project cell's log and accounts.
+  portal_logs: { group: 'machines', kinds: [P, O, W], always: [O] },
   timed_run: { group: 'machines', kinds: [W] },
   // w1969: where a timed leg runs, asked before an exclusive bench ticket.
   timed_place: { group: 'machines', kinds: [W] },

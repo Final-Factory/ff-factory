@@ -54,6 +54,8 @@ async function until(what: string, cond: () => boolean, ms = 5000) {
 function setup(t: { after: (fn: () => void | Promise<void>) => void }, ledger: Config['ledger'] = {}, now = NOW) {
   const dir = tmpDir('ffsb-ledger-');
   const cfg = {
+    // w11569: the clean-up's own cards, as their person gets them; the review before that has its own tests.
+    cardReview: 'log',
     dataDir: dir,
     sandboxRoot: dir,
     standingRoot: path.join(dir, '_agents'),
@@ -1328,7 +1330,7 @@ test('w3281: a worker that holds two requests, files DONE on one through merge o
 test('w3248: SUPERSEDED closes a request the worker holds or names, with what covers it; anything else goes to the dispatcher', async (t) => {
   const { request, worker, o, get, store } = setup(t);
   const toDispatcher: string[] = [];
-  o.toDispatcher = (text: string) => void toDispatcher.push(text);
+  o.toDispatcher = (text: string) => toDispatcher.push(text) > 0;
   // w3245's case: the release worker found w3254's fix fully covered by #3244, already on master.
   request('w3245', { title: 'Release 1.0.0.40', requestedBy: LOTH, requesters: [LOTH], brief: 'Ship it. FFBox fix w3254 may be in it.', sessionIds: ['s1'] });
   request('w3254', { title: 'FFBox crash fix', sessionIds: ['s0'] });
@@ -1743,6 +1745,47 @@ test('w1870: the merged-PR close and the deploy close, on an errored last turn: 
   assert.equal(get('w1').log.filter((l) => /escalated by the ledger cleanup/.test(l)).length, 1);
 });
 
+test('w11728: a worker agy left silent after its nudges is resumed once with the refusal by the five-minute pass, then escalated on the same end', async (t) => {
+  const { dir, request, worker, world, sweep, get, store } = setup(t);
+  // The refusal's words read as a refused tool and as a login a person gives: the worker can go another way all the same.
+  const result = 'stopped: error_during_execution: (agy ended the turn with no final text after 2 nudges; last guard refusal: blocked by guard: never run gh auth login (w3784))';
+  const end = (hours: number) => {
+    lastTurn(dir, 's1', ago(hours), [{ kind: 'tool_result', text: 'blocked by guard: never run gh auth login (w3784)' }, { kind: 'result', text: result }]);
+    return { lastResult: result, lastResultAt: ago(hours), lastActivityAt: ago(hours) };
+  };
+  request('w1', { sessionIds: ['s1'] });
+  worker('s1', end(0.1));
+  // Another error waits for the full pass, as before.
+  request('w2', { sessionIds: ['s2'] });
+  worker('s2', { lastResult: 'stopped: error_during_execution', lastResultAt: ago(1), lastActivityAt: ago(1) });
+  await sweep.checkPrs();
+  assert.equal(world.resumed.length, 0, 'not within ten minutes of its end');
+  store.putSession({ ...store.sessions.get('s1')!, ...end(0.5) });
+  await sweep.checkPrs();
+  await sweep.checkPrs();
+  assert.deepEqual(world.resumed.map((r) => r.id), ['s1'], 'once');
+  assert.match(world.resumed[0].text, /last guard refusal: blocked by guard: never run gh auth login \(w3784\)/);
+  store.putSession({ ...store.sessions.get('s1')!, ...end(0.2) });
+  await sweep.checkPrs();
+  assert.equal(world.resumed.length, 1, 'not resumed a second time');
+  assert.equal(get('w1').flag?.kind, 'error');
+  assert.match(get('w1').flag!.text, /last guard refusal: blocked by guard/);
+});
+
+test('w11728: the five-minute pass leaves a worker interrupted, open or crashed after an agy silent end to the full pass', async (t) => {
+  const { dir, request, worker, world, sweep, get } = setup(t);
+  const lastResult = 'stopped: error_during_execution: (agy ended the turn with no final text after 2 nudges; last guard refusal: forbidden)';
+  const since = { s1: { stoppedOnPurpose: true }, s2: {}, s3: { turnOpenSince: ago(0.5) }, s4: { status: 'error' as const } };
+  for (const [i, [sid, extra]] of Object.entries(since).entries()) {
+    lastTurn(dir, sid, ago(1), [{ kind: 'result', text: lastResult }, ...(sid === 's2' ? [{ kind: 'system' as const, text: 'Interrupted.' }] : [])]);
+    request(`w${i + 1}`, { sessionIds: [sid] });
+    worker(sid, { lastResult, lastResultAt: ago(1), lastActivityAt: ago(0.1), ...extra });
+  }
+  await sweep.checkPrs();
+  assert.equal(world.resumed.length, 0);
+  for (const id of ['w1', 'w2', 'w3', 'w4']) assert.deepEqual([get(id).errorHandled, get(id).flag], [undefined, undefined], id);
+});
+
 test('w1870: an error only a person can clear (a permission) is escalated at once; a refused DONE whose worker errored since is not closed on the merge', async (t) => {
   const { dir, request, worker, pr, world, sweep, get } = setup(t);
   request('w1', { sessionIds: ['s1'] });
@@ -1820,7 +1863,12 @@ test('w1870: an escalation is answered like any question: a note clears it and t
   assert.equal(get('w1').flag?.kind, 'error');
   assert.match(get('w1').flag!.text, /it needs a login/);
   const ben = o.personalFor(BEN);
-  ben.lastFrom = 'human';
+  // w11569: a note from the orchestrator's own turn answers nothing: the escalation waits for the person's words.
+  const turnOf = (from: 'human' | 'system') => Object.defineProperty(ben, 'turnFrom', { configurable: true, get: () => from });
+  turnOf('system');
+  o.update(ben, { id: 'w1', note: 'Probably logged in by now.' });
+  assert.equal(get('w1').flag?.kind, 'error');
+  turnOf('human');
   o.update(ben, { id: 'w1', note: 'Logged in again on m3.' });
   assert.equal(get('w1').flag, undefined);
   assert.notEqual(get('w1').status, 'question');

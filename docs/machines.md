@@ -346,7 +346,7 @@ daemon.json `"env"`.
 
 **Abandoned git (w11147).** On Windows a git that runs out of time leaves its helpers (`git remote-https`, `fetch-pack`, `index-pack`)
 running with nobody waiting: on 2026-12-24 six held 23.5 GB on BEAST. `FF_ABANDONED_GIT` (in the daemon's environment, daemon.json `env`) says
-what a daemon does with the ones its own git left: `end` ends them and logs each; with no setting a daemon does that too, but only logs for its first day of looks (288, counted across restarts, so a computer that sleeps takes longer; looks made under `log` count too; the summary line says how many are made); `log` only writes `abandoned git: ... would be ended` to its log,
+what a daemon does with the ones its own git left: `end` ends them and logs each; with no setting a daemon does that too, but only logs for its first day of looks (288, counted across restarts, so a computer that sleeps takes longer; looks made under `log` count too, a look the daemon could not make never does; the summary line says how many are made); `log` only writes `abandoned git: ... would be ended` to its log,
 `off` does neither; a value it does not know, or one that is not text, counts as `log`, and a misspelt name is said in the log at start. They are looked for every 5 minutes, and must be seen so for 10 (`machine/abandonedGit.ts`, whose
 header lists what proves one abandoned; whatever cannot be read is kept). A line 15 minutes after a daemon's first look, then every 6 hours, says how many were found, none included, and how many left-over files in how many clones. A worker's
 own git is the leftover reaper's, and a person's carries no mark, so it is kept. A light folder's delete check fetches from a remote only when the folder has
@@ -354,7 +354,7 @@ commits nothing fetched before accounts for: first the remote's commits alone (n
 answer, each into a folder of its own in the clone's objects (`tmp_ff-fetch-*`), so a fetch cut off leaves nothing among the clone's packs. After one that
 ran out of time it does not try again for 6 hours, or until the daemon restarts (`machine/lightFolders.ts`). A daemon that cannot see every process (low integrity) looks for
 nothing and says so. A project's own daemon looks for its own git too, with the leftover reaper off (`leftovers: false`) as well, and one that the computer's own daemon starts follows that daemon's settings. Two daemons that share an install folder have a mark each, so neither takes the other's git. Every 6 hours (not with `off`) the clones in light folders are looked through for what cut-off fetches left: `tmp_pack_*`,
-a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`; every clone the delete check can fetch into, as deep as that check looks, w11285; in the main clone of a linked worktree only git's own prune clears them). `FF_ABANDONED_GIT_FILES=log` (the default) says `would be deleted`, `delete` deletes them.
+a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched for a day (`machine/gitLeftFiles.ts`; every clone the delete check can fetch into, as deep as that check looks, w11285; in the main clone of a linked worktree only git's own prune clears them). Of these only git's unfinished pack files directly in the pack folder (`tmp_pack_*`, `tmp_idx_*`, `tmp_rev_*`) are ever deleted; the rest is only named in the log. One goes when nothing touched it for a day, no git program at all runs on the computer (asked again right before each delete; when one runs, the next try is half an hour later), it lies inside the worker install folder, and every worker that was in the clone's agent folder is known to this computer's portal (its notes, w11563, which must have begun while the folder was new or empty: one that is older keeps its files until it is emptied or deleted; so does one another project's daemon holds). A `tmp_pack_*` whose header counts fewer than 2 objects, or whose first object is no commit or tag, stays: a cut-off `git add` of a large file or `git fast-import` writes such a one, and it may be the only copy. Two rare cases cannot be told from a download, and go after the day: a `git bundle unbundle` cut off part way (or a fetch from another clone on the computer), which matters only when the bundle or that clone was deleted since; and a `git fast-import` whose first commit changes no file, stopped in the moment between git writing the real count and giving the pack its final name. A copy a person names `tmp_pack_` and six letters or digits goes too, as with git's own prune; a git in WSL or a container, or another user's on a Linux with `hidepid`, is not seen, so there only the day without a change protects its file. A daemon first only logs `would be deleted` for a day of looks of its own (288, counted once it has looked at the files since its start). `FF_ABANDONED_GIT_FILES=log` turns the deleting off; so does any value but `delete`, and `FF_ABANDONED_GIT` set to `log`, unless this one says `delete`, or to `off`, whatever this one says.
 
 - **Auth.** A 256-bit token per machine; the portal keeps only its SHA-256 (state.json) and compares
   in constant time. `/machine` is on the public Funnel URL, so a bad token is logged and throttled.
@@ -569,7 +569,8 @@ a `.keep` naming a fetch that no longer runs, `tmp_ff-fetch-*`, each untouched f
   person's orchestrator, as a read-only diagnosis that needs nobody's approval (`ops_worker send` with `diagnose: true`,
   w7289).
   `machine_cleanup` runs a pass now; the dispatcher's call answers at once and its result comes as a `[clean-up]` message
-  (w5278: a pass walks the whole disk, 153 s on m3), other callers wait for it.
+  (w5278: a pass walks the whole disk, 153 s on m3), other callers wait for it. `ffu_slots: ["slot1"]` clears only those
+  released ffu slots (w11640, [ffu-sandboxes.md](ffu-sandboxes.md#named-slots-only-w11640)).
 - **Standing agents** run on a machine and need one ([standing-agents.md](standing-agents.md)): their folder is `agents/<id>` in the daemon's folder
   (`~/.ff-factory/agents/<id>` by default) on that Mac, runs wait (like a full slot) while the machine is offline, and budgets work unchanged.
 
@@ -725,9 +726,15 @@ it running, mid-turn or idle. The next daemon takes it back.
   night). Now each daemon's `stats` report (every 15 s) carries `longRuns`: the live agents whose checkout (their spec's
   cwd) a running night is in, read from the same state files a branch switch refuses on (`nightsIn`,
   machine/switchHolds.ts; status "running", its pid alive, no older than 36 h), on every OS (machine/longRunHold.ts).
-  While its machine's report (no older than 5 minutes) names a worker, the portal holds the w1166 restart and the account
+  A night is also in the checkout of the worker its state names (`workerSession`, w11689): from 2026-12-25 `nightly.sh` pointed
+  `builds`, the only tie read until then, at the shared player cache once its build began, and on 2026-12-27 at 10:04Z the
+  portal restarted worker d8b37e1a on LothDesktop under its night. A night tied to no live worker is logged once.
+  While its machine's last report names a worker, the portal holds the w1166 restart and the account
   move (w1076) of it (`Agents.nightHolds`, logged once per night: "is not moved onto ... while night ... runs under its
-  process"). Its messages then go to the process it has, on the code it started on, and the move comes with its first
+  process"). It holds them too while it cannot tell (w11689, `longRunUnsure`: no report since the portal started
+  or the link dropped, none for 5 minutes, or a state file the daemon could not read), and logs that; the account move then waits 10
+  minutes at most, the rest `NIGHT_MAX_MS` (36 h). The idle reap, the reclaim and the moves below ask the same. The daemon reports with its stats and right
+  before each turn's end (`long_runs`). Its messages then go to the process it has, on the code it started on, and the move comes with its first
   message after the night. The daemon holds its own restage too (`restageIfOther`), and the idle reap keeps it (`keepIdle`).
   The moves of its work to another computer hold too (w8425, `MoveFacts.longRun` in server/resumeMove.ts `moveDecision`):
   the w2046 room move fires on machine load as well ("N agents mid-turn on X", by the portal's count or its daemon's
@@ -1021,7 +1028,7 @@ what `install-ffu-runner.ps1` does from a person's shell. The first users were w
 
   The runner's programs come from the official zip, which the script checks by its SHA-256. No registration token is used.
 - **The installer.** ffu's own `tools/ci-runners/install-ffu-runner.ps1` at a pinned commit, fetched with `gh api` (the
-  machine's login, then a GitHub App token, then the person's vault token) and run only when its SHA-256 matches the pin
+  daemon's vault token, w11633, then a GitHub App token, then the person's vault token) and run only when its SHA-256 matches the pin
   (`ADOPT_SCRIPT`). It runs as `powershell.exe -File <script> <labels> -Name <name>` with:
   - `FFU_RUNNER_SKIP_CONFIG=1` (ffu#1492: no token and no `config.cmd`);
   - `FFU_RUNNER_NO_START=1`;
@@ -1286,6 +1293,16 @@ restarts, each entry with who set it, when and why), and the daemon applies it o
   a hold, so an idle listener is suspended at once and a busy one when its job ends (`ci runners: runner X (listener pid N)
   suspended: the ci_runners setting scaled its kind down ...`). GitHub then shows it offline after a minute or so and hands
   it no job. Its registration, folder and scheduled task stay as they are.
+- **A runner that is off stays off through a daemon stop, an update and a restart** (w11667). Its listener stays suspended
+  while no daemon runs. A new daemon resumes no suspended listener until it has found the runner folders and matched them to
+  the kept plan (`CiRunnerScale.ready`); it used to resume them all 5 seconds after its start, and LothLaptop's
+  ffu-lothlaptop-4 took a job that way on 2026-12-27. If the plan's file is lost, runners suspended as scaled down stay so
+  until the portal's next plan. A plan that leaves a runner out (GitHub refused one of the lists) does not turn it on. A
+  timed run that ends hands an off runner to the load gate instead of continuing it. Two gaps remain, and in both a job
+  already taken runs to its end before the suspend: after a reboot a runner's own service may start it before the daemon
+  does; and after 7 days off a listener is resumed for 10 minutes, or GitHub would remove its registration after 14 days.
+- `ci_runners` shows how old the GitHub reading is beside each runner, and marks it `STALE or late` where it disagrees with
+  the computer ("busy" with no job there, "online" while suspended).
 - **Scaling up** resumes a suspended listener on the daemon's next pass (15 s), and, on Windows, starts an off runner that is
   stopped, registered and installed (its `.runner` in place) through its own scheduled task or `run.cmd`
   (`hostGuard.ts runnerRestartScript`), at most once every 10 minutes per runner, never during a portal hold or a timed run,
@@ -1300,6 +1317,9 @@ restarts, each entry with who set it, when and why), and the daemon applies it o
   it on the machine first (an organization admin), then raise the count.
 - The daemon reports its runners (`ci_runners`, every 15 s when they change); its lines start `ci runners:` in the daemon
   log, the portal's `[machines] <id> ci_runners plan:`. Tests: `server/w9551CiRunners.test.ts`.
+- **In a project's portal** (w11634) the runners are only shown: its read-back names the main daemon's plan, or says
+  `OLD READING` with the age. Set counts and holds in the main portal ([multi-project.md](multi-project.md)). In the main
+  portal the `daemon` time is the last change, since a linked daemon reports every change; an offline one's reading turns old.
 
 
 ### Setting up a Windows PC (for its owner)
@@ -1701,6 +1721,36 @@ said them, and optionally `hours` (it lifts by itself) and `except` (requests th
   dispatcher's notes, and the w2046 moves put w5838, w5857, w5863 and w5834 on LothDesktop between 17:54 and 19:12
   (-07:00) on 2026-11-25, each logging "first with room in placement.prefer" with no hold named.
 
+### Lift a hold for some workers only, and "do not resume" (w11621)
+
+A message to a stopped worker on a held computer waits, and starts it the moment the hold lifts, even when a newer worker
+elsewhere has taken over its work. On 2026-12-26 beast, m5 and m3 were held and 9 of beast's 43 stopped workers had to stay
+stopped. Two tools say who starts:
+
+- **`do_not_resume`** (the dispatcher and an owner's own orchestrator) marks a worker: `{action: "set", session_ids: ["1a2b3c4d"],
+  reason: "its work moved to 5e6f7a8b", took_over: "5e6f7a8b"}`. `took_over` is a worker or request id and optional. `clear` (with
+  a reason) ends the mark, and `list` (with an optional `machine`) shows the marked workers and the messages kept for them.
+  - While the mark stands nothing starts the worker: no message, timer, check-in, cleared gate, ledger event, restart or lift. One
+    rule in `SessionManager.send` and the queue's drain covers them all, before any rule about the computer.
+  - A person's or an orchestrator's message is refused at once with the reason and who took over. FF Factory's own (a check-in, a
+    cleared gate) is kept, the same text once. Messages already waiting when the mark is set are kept too. Clearing the mark
+    sends them in order.
+  - The session, chat, folder and unsaved work are not touched, and the clean-up judges the folder as it did before. The mark is
+    on the session's record, so it survives a restart. The worker's page shows it.
+  - FF Factory does not move a marked worker's work off a computer that is away. `stop_agent move_to` still does, since a
+    coordinator asks for it by name.
+  - A worker mid-turn is refused: stop it first. One between turns with a live process is marked, and the reply says to stop it,
+    since a background job of its own could wake it.
+- **A hold's `except` takes worker ids beside request ids**, up to 60, in `hold_machine`, `update_work hold` and
+  `placement.hold`. A worker id lets only that worker resume. A request id lets every worker of the request resume, and a new one
+  start. The mark wins over an exception.
+- **The read-back names them** when a hold has an exception or a worker there is marked: `MAY START here now`, `HELD until the
+  lift` and `DO NOT RESUME, a lift starts none of them`, each with its waiting messages.
+
+To open a held computer for some workers: mark the ones that must stay stopped, then either lift the hold, or set it again with
+`except` naming the workers that may run and read the three lines. With no mark and no worker id, nothing behaves differently.
+Tests: `server/w11621DoNotResume.test.ts`.
+
 ### A person's hold reaches what sets it, and is read back (w5895)
 
 lothsahn answered w5814's card at 22:08 UTC on 2026-11-25 ("Hold new work on LothDesktop and let the running workers
@@ -1911,11 +1961,13 @@ daemon's portal does not know, or nobody has a record of who was there:
 
 - While that worker runs (its host's process lives, or it was noted in the last 5 minutes), nobody starts there and nothing there is
   switched, saved, renamed, deleted or stopped.
-- When it has stopped, the daemon looks for a process that uses the sandbox and at the files with git. A process, an open Unity project,
-  an uncommitted, untracked or ignored file Unity does not make again, or a commit on no branch keeps the sandbox (`kept`, shown as
-  "not free: ..."); a delete also stops at a stash and at a commit on no remote. What cannot be read counts as unsaved.
-- With nothing left there, the sandbox is free and the unknown worker's file goes. With only a stash or pushed-nowhere commits left, the
-  file is marked `clean`: others may work there, and a delete still keeps it.
+- When it has stopped, the daemon looks for a process that uses the sandbox and at the files with git. A process, an
+  uncommitted or untracked file, or a commit on no branch keeps the sandbox (`kept`, shown as "not free: ..."). `Temp/UnityLockfile`
+  alone does not: a crashed editor leaves it behind, so it counts only while an editor runs that names no project (one that names this
+  project is a process there). A delete also stops at an ignored file Unity does not make again, a stash and a commit on no remote.
+  What cannot be read counts as unsaved.
+- With nothing left there, the sandbox is free and the unknown worker's file goes. With only what a delete would lose left, the file is
+  marked `clean`: others may work there, the ignored files stay where they are, and a delete still keeps the sandbox.
 
 A worker that was in the sandbox last may always come back to it. A light folder is not looked at with git, so while it holds anything of
 an unknown worker, no other worker starts there. Sandboxes without a note get one as soon as the daemon is linked, from its own memory of
@@ -1993,8 +2045,9 @@ sandbox agents in all), `max_unity: 2`.
   (tracking origin); never master, main or develop (retired, w1137).
 - A sandbox's label is its name (slot1..N on a worker root) and never changes (w575): there is no `set_sandbox_label`,
   and `create_sandbox` takes no label.
-- `delete_sandbox {sandbox: "lothdesktop/sb1", user_asked}`
-  (stops its agents and editor, removes the Library, the worktree and the folder; the branch stays),
+- `delete_sandbox {sandbox: "lothdesktop/sb1", user_asked, work_id?, lose_words?}`
+  (stops its agents and editor, removes the Library, the worktree and the folder; the branch stays; unsaved work is
+  saved first or nothing is deleted, see "Unsaved work and the log of deletes" below),
   `unity {sandbox: "lothdesktop/sb1", action}` (status, start, stop, restart, log), `start_agent {sandbox:
   "lothdesktop/sb1", prompt, ...}`, `switch_branch {sandbox: "lothdesktop/sb1", branch}` (refused while its editor
   runs: stop it first, or Unity stops on "The open scene(s) have been modified externally"; and while another agent
@@ -2279,6 +2332,34 @@ on `switch` and `unity`, and the daemon's `sandboxes` snapshots, `sandbox_result
 an idle editor stopped). A protocol-4 daemon would ignore the `sandbox` field and act on the main clone, so the
 portal never sends it one: it says the daemon is being redeployed.
 
+### Unsaved work and the log of deletes (w11600)
+
+No delete of a sandbox, a light agent folder or a worker's temp folder takes work that is saved nowhere else. When a look
+fails, times out or cannot run, the folder stays. A project's own daemon runs the same code as the main portal's.
+
+- **A game sandbox** (`SandboxPool.remove`): uncommitted and new files are committed to its branch and pushed by the save
+  that every release uses (`server/saveWork.ts`), then it is looked at again. Branches and stashes stay in the main clone.
+  Files git ignores and nothing makes again (screenshots, captures, attachments; three used sandboxes on m5 had 99 to 131
+  entries each) go into no commit: they are moved to `<root>/backups/sandbox-files/<sandbox>-<time>/`
+  (`<root>/tmp-daemon/sandbox-files/` where runs are fenced). Nothing deletes that folder by itself.
+  The delete is refused, naming what is left, when the save or the move fails, the sandbox is on no branch, a git
+  repository inside it is not ignored, or a look fails.
+- **Delete it anyway**: `lose_words` on `delete_sandbox` takes a person's own words, quoted, from a message they wrote in
+  the last 72 hours to the dispatcher or (with `work_id`) to their own orchestrator: "delete slot5 and lose these files".
+  They must name the sandbox. An agent alone cannot use it, and a question or a "don't" does not pass
+  (`Orchestrators.loseWordsProblem`). What a worker unknown to the portal left (w11563) is kept even then.
+- **A light agent folder** (`LightFolders.remove`): refused for uncommitted, new or unpushed work, stashes, and files outside
+  a repository, with `folderSaves` on or off.
+- **A removed worker's temp folder**: kept while a repository in it holds unsaved work, a program runs in it or stale output
+  is on dry-run. A worker that said DONE itself, with its requests closed, is still erased unchecked (w11194).
+
+Each says so once in the computer's `logs/daemon.log`; a folder that stays says it once for each reason:
+
+```
+folder deleted: <path>; whose: <worker or sandbox>; asked by: <who>; checked: <what was found>; last commit: <sha> on <branch>, held by <remote branch> (w11600)
+folder kept: <path>; whose: <worker or sandbox>; asked by: <who>; why: <reason> (w11600)
+```
+
 ### Slot repos (w5614)
 
 Stage 1 of the per-slot isolation design w5544 (report r384, lothsahn). With `slot_repos` set, a sandbox is **its own
@@ -2371,7 +2452,7 @@ older daemon ignores it and keeps making worktrees.
   and is the way back.
 - **CI jobs go first on a Windows CI-first machine** (w6110; docs/self-recovery.md "CI jobs go first on LothDesktop"):
   `ops_worker` `machine_update` `win_ci_first` (`off`, `warn` or `enforce`, Windows only) writes daemon.json `winCiFirst`;
-  the daemon restarts with it. `enforce` lowers agents' tools to Idle while a CI job runs (the jobs themselves run BelowNormal); `warn` (unset) only logs
+  the daemon restarts with it. `enforce` lowers agents' FFU servers, bots and windowless runs to BelowNormal while a CI job runs, never a build or what may start one (w10397); `warn` (unset) only logs
   what they use and raises back anything lowered, the way back.
 - **The ffu CI runners at Normal priority** (w6163, machine/runnerPriority.ts): `ops_worker` `machine_update` `runner_priority` (`off`, `warn` or `enforce`, Windows only) writes daemon.json `runnerPriority`;
   the daemon restarts with it. `enforce` sets the runners' scheduled tasks to priority 4 and raises their listeners to Normal; `warn` (the default everywhere but the machines in `RUNNER_PRIORITY_ENFORCE`, and the recovery) only logs what it reads; `off` stops it. Unset leaves it as it is.
@@ -2452,7 +2533,9 @@ takes such work".
   the game sandbox's tree and branch are not its, and uncommitted files left there fall to the orphan save (w2358), as for
   any release, so nothing is lost. It is told so (`movedNote`, `movedFrom.light`).
 - **Clean-up.** Each release pass (`PlaceAgain.lightSweep`) deletes a light folder older than `LIGHT_GRACE_MS` (15 min)
-  whose workers are all stopped with their work over, or that holds none. Those workers are marked released first, so a
+  whose workers are all stopped with their work over, or that holds none. Since w11705 the daemon first asks what it asks before a
+  closed worker's temp folder goes (30 minutes from the close, `staleOutput` on, nothing uses it, before and after the rename), and the portal asks
+  again every 10 minutes while only that keeps it: [self-recovery.md](self-recovery.md), *A finished worker's light folder*. Those workers are marked released first, so a
   reopen places them in a new folder. The daemon refuses the delete while a repository in the folder holds uncommitted or
   untracked files, commits its remotes lack (on a detached HEAD or any ref of its own, tags among them), an annotated tag or a ref
   to a file that no remote lists, or a stash (`unsavedWork`),
@@ -2552,6 +2635,17 @@ takes such work".
     w10897), folders being made counted; it was made at once before, and stood while the message waited. `early` does not
     switch this. An idle process is also kept while a message just sent to it has no report from its daemon (`keepIdle`):
     a stop then lost the message.
+  - **After a lifted hold, a connect or a portal restart (w11604)** every waiting message is asked at once. On 2026-12-26 biscuit's
+    hold was lifted and 23 folders were made for 5 places, 2.40 GB of slot caches each: its daemon refused the starts at the limit
+    of every project together, and a refused worker is not mid-turn, so its place read as free for the next one. A project's
+    portal cannot count the other portal's agents at all. So (`PlaceAgain.noNewLight`): a worker that waits in a folder made for
+    this resume takes a place; folders are made one at a time, the next once the daemon took the last start; after a refusal
+    none is made until that worker is in (3 minutes at most, renewed by each refusal); and the free disk must hold a folder
+    (`lightFolderGB`: 1 GB on Linux and macOS since w11605 (`docs/worker-root.md` §4.4), 3 GB on Windows, where a drive that is
+    no Dev Drive still copies the caches in full) above the computer's `disk_warn_gb`. The others stay in the send queue with the reason and no
+    folder. A worker whose own folder stands resumes in it and is asked none of this. The queue goes by the priority of the
+    worker's work, the oldest message first within one; a bench ticket's holder still goes first. Tests:
+    `server/w11604LiftHold.test.ts`, and "a lifted hold" in `server/twoPortals.test.ts` with real daemons on every OS.
 - **Not while the daemon is updated (w11250).** A deploy restarts the portal, whose first sweep came seconds after the rollout
   had begun to update lothdesktop's daemon. The daemon restarted minutes later, the check was lost with it, and agent9 was
   "kept: did not answer in 10 minutes" after six deploys in a row on 2026-12-25. The sweep now passes over a computer whose
@@ -2707,6 +2801,18 @@ No pair-run leg goes there either (`shared/capacity.ts` `unfitWhy`, used by pair
 STATE flag). Its daemon's bench queue is unchanged (it follows `no_timed_runs` alone), so a worker already there may still
 time its editor.
 
+The hold also stops a player started by hand (w11617). The portal sends it to the computer's daemon with the work bars
+(`MachineManager.benchPrioritiesMsg`; a change arrives with the next minute's push), the daemon writes it in
+`bench.queue/priorities.json`, and every worker's guard there reads it (`server/workBarsGuard.ts`). It refuses the shell
+commands that start a built player or an FFU client: the player's own binary, `player_slots.py launch` and `acquire`,
+`cargo run -p ffu-client`, `ffu` (offscreen too), a script that launches one, and macOS `open` of the game (its path, `-a`, `-b`
+or a `steam://` link; `noGpuWork` refuses these too since w11617). The refusal names the hold and its reason. Still allowed:
+the Unity editor and its builds, `cargo build` and `cargo test`, headless FFU (`ffu-headless`, `ffu-server`), and stopping a
+player that runs. A computer that the main portal and a project's portal share has one such file (`machine/sharedBench.ts`),
+so a hold set in either portal stands for the workers of both. It takes both sides' code: a portal from before w11617 does
+not send the hold, and a daemon from before it does not enforce it. Not caught: a target the command does not name
+(`find ... -exec open {}`) and AppleScript's `activate`.
+
 **A computer's work settings: noBuildWork, noLoadTests, noGpuWork** (w8509; lothsahn, 2026-12-05: "lothLaptop can do
 build and test work. It just can't run load tests or stuff on its integrated GPU", then "We should have a no build work
 setting per worker, and you should be able to control all 3 settings you just mentioned, so you can adjust load on
@@ -2745,11 +2851,17 @@ visible to you"). Each computer has these three settings and `noNewHeavyWork` (b
 Defaults hold where nothing is set (`shared/workSettings.ts` `WORK_SETTING_DEFAULTS`, so no hand step is needed after a
 deploy): LothLaptop has noLoadTests and noGpuWork on (its integrated GPU; it overheated under load, w8413), BEAST has
 noLoadTests on (lothsahn: "Avoid load tests on beast as it has a failing CPU"). No computer has noBuildWork by default.
+On LothLaptop both defaults have been turned off with `machine_settings` since 2026-12-19 (w9857; lothsahn: "Leave it off;
+dedicated-GPU load tests are fine there"): timed runs and load tests may go there on its dedicated GPU, never its integrated
+one. BEAST still takes no load tests.
 
 **noNewHeavyWork** (w11267) keeps new heavy work off a computer while light agents still start there. Heavy work is what the
 settings above call build and test work, GPU work or a load test (`shared/capacity.ts` `heavyWorkOf`): an FFU checkout, a game
 sandbox or editor, a pair run, timed work, a player build, a window. A request with no mark needs a game sandbox, so it is
-heavy. It replaces a note on a request: on 2026-12-24 a note asking for this (w11226) was ignored by automatic placement,
+heavy. Work that builds nothing is let in by its mark, never by its words (w11636): a disk clean-up of that computer
+(`disk_cleanup`, w3328), whose words are not read since they name what it deletes, and agent work marked `decide_work
+ffu_build: false`, whatever its repo. A clean-up that is also marked as a build (needs a game sandbox, `ffu_build: true`, a pair run, timed,
+a window) is still refused, and neither mark gives a worker a build slot there. It replaces a note on a request: on 2026-12-24 a note asking for this (w11226) was ignored by automatic placement,
 which reads no notes. While it is on:
 - Automatic placement, `start_agent`, `message_agent` with a request the worker is not on, moves, pair legs, pins and timed
   runs pass the computer over or refuse, naming the setting and its reason. Urgent work waits too when it fits nowhere else.
@@ -2764,9 +2876,22 @@ which reads no notes. While it is on:
   cover two projects, set it in each portal. CI runners are not touched (`ci_runners`).
 - Only a person with the owner role sets or lifts it (`Agents.heavyWorkRight`): through their own orchestrator, or by the
   dispatcher with `work_id`, an open request an owner asked for; the entry records both. The machine record names no owner of its own.
-- No new build slot is handed out there. The portal wakes a worker asleep in the computer's ffu slot line and tells it why and
-  how to go on: push the branch and let CI build and test it, or push and ask for another computer. `blocked_on` with
-  `ffu_slot` is refused the same way. The daemon hears which of this portal's workers are barred (`heavyBar` in
+- No new build slot is handed out there. What happens to the workers waiting asleep in the computer's ffu slot line depends on
+  when the setting ends (w11596, `linePauseEnd` in `shared/workSettings.ts`):
+  - **It has an end** (`until` or `until_request`): the line is kept. Nobody in it is woken, `blocked_on` with `ffu_slot` still
+    joins it, and slots go out in the same order when the setting ends. Each waiting request says "paused: no new slot is
+    handed out on m5 until ..." with the end, after its worker's own words. A waiter that another computer with a free slot
+    may take is offered to the dispatcher at once (`ffuMoveOffers`), not after 20 minutes in line.
+  - **It keeps the line for a day at most**, counted from when it was set, so nobody waits for days unseen. An `until` past that
+    day, with no `until_request`, releases the waiters at once; a setting still on after the day, for example because its request
+    is still open, releases them then. An entry with no end releases them at once too.
+  - **Released** means the portal wakes the worker and tells it why and how to go on: push the branch and let CI build and test
+    it, or push and ask for another computer. `blocked_on` with `ffu_slot` is then refused the same way.
+  - The time a line is paused does not count toward the day after which a slot wait is shown as stuck; two days of waiting in
+    all does. The setting, the waits and the daemon's line are all on disk, so a portal restart changes none of it. On a
+    computer two projects share, only the project that set it waits: its sleepers keep their places and hold no slot back
+    from the other project's workers.
+  The daemon hears which of this portal's workers are barred (`heavyBar` in
   `bench_priorities`, kept in `<root>/no-new-heavy-work.<project>.json`, `machine/heavyBar.ts`), so `ffu-slot take` and a Unity
   batch run are refused a **new** slot with the same words, and the `unity` and `live_view` tools start no new editor. A slot a
   worker holds stays its own, an editor that is up may be restarted, a worker whose editor or run holds a Unity slot may take more, and a session no portal named is refused nothing. An older daemon ignores the field and goes on handing out slots.
@@ -2785,7 +2910,7 @@ which reads no notes. While it is on:
 
 On: `machine_settings {machine: "m5", setting: "noNewHeavyWork", value: "on", why: "...", work_id: "w11226"}`, with
 `until: "2026-12-25T15:00:00Z"` or `until_request: "w11226"` for another end. Tests: `server/w11267NoNewHeavyWork.test.ts`,
-`server/w11267HeavyWorkEnds.test.ts`.
+`server/w11267HeavyWorkEnds.test.ts`, `server/w11596HeavyPauseLine.test.ts`.
 
 The dispatcher and a person's orchestrator change them at runtime with **`machine_settings`** (machine, setting, value
 `on`, `off` or `default`, why): an entry is kept on the machine record (`Machine.workSettings`, saved with the store's
@@ -2795,6 +2920,11 @@ state like a drain, so it survives portal restarts), wins over the default (an `
 it (a worker there resumes elsewhere only when its own work is barred, as below). `machine_settings` with only a machine
 reads them back, and `list_machines` shows a `work settings` line for every computer: each setting on or off, and who set
 it, when and why, or `(default: ...)`.
+
+`add_machine` with `steady_ffu: true` keeps one FFU build and its agent going on a small computer (w11648; docs/ffu-sandboxes.md,
+"A computer that always builds"). Off everywhere until it is set, on each portal's record. It also trims old build output of
+released slots when the disk is short; `machines.cleanup.steadySlotTrim` `off` stops that part alone.
+
 The same tool sets how many ffu build slots a computer has: setting `ffuBuildSlots`, value 1 to 4 or `default` (4), kept as
 `Machine.ffuSlotCount` (w10899; [ffu-sandboxes.md](ffu-sandboxes.md), "How many slots a computer has is a live setting").
 And it sets the memory marks between which workers' builds wait beside a CI job (w10898; [unity-lifecycle.md](unity-lifecycle.md)):
@@ -3414,6 +3544,7 @@ LothDesktop and Beast, not just when BEAST is full").
     - Stored split, so every reader of `placement.hold` still gets reasons: the reasons in `placement.hold`, the
       exceptions in `placement.holdExcept` (`server/appConfig.ts` `splitHold`). Setting the hold again replaces both, and
       `null` clears both.
+    - An exception may also be a worker's id, which lets only that worker resume (w11621, "Lift a hold for some workers only").
     - A machine paused from its tray app, or held for a coming build, lets nothing through (`Agents.placement()` drops the
       exceptions for those computers).
     - New placement on a held computer was never refused, only noted ("… is held …"), so `start_agent` for w1785 there
@@ -3456,6 +3587,9 @@ LothDesktop and Beast, not just when BEAST is full").
     - **A timed run's pause is left to it.** A listener the bench paused (w3112) counts as stopped and is not touched; a turn's
       end never continues one the hold suspended. Tests: `server/w5916RunnerHold.test.ts`; the real suspend, crash and lift on
       a fake `Runner.Listener.exe`: the PR's evidence.
+- **A repository may have a limit on its open pull requests** (w11690): `placement.openPrLimit` (25 for
+  `Final-Factory/ffu`, none for others) holds unstarted requests while the repository is at it
+  ([orchestrators.md](orchestrators.md#the-open-pull-request-limit)).
 - **A computer can be reserved for higher work** (w1643, lothsahn, 2026-10-20: "Instead of a single setting, let's make
   the setting the minimum priority work that can go to a machine. If normal (all work), if high, high and urgent, if
   urgent, urgent only"). `placement.minPriority`, set with `set_app_config` and kept across restarts, names each computer's
@@ -3543,58 +3677,17 @@ LothDesktop and Beast, not just when BEAST is full").
   measured here. The daemon runs as the machine's own user, so HKCU is that user's Steam. It reads every 2 minutes, and
   also the tail of `<Steam>/logs/connection_log.txt` (connected or not) and the desktop session (locked or not): "Pair
   runs" below.
-- **Work that changes `.github/workflows` goes where its push is allowed** (w1463, Ben: "the harness, not memory, stops this
-  from happening a fifth time", after four pushes of a workflow file were refused for a machine's gh token without the
-  `workflow` scope, the latest w1459's on BEAST; final-factory-agents PR #241). GitHub refuses to create or change a file
-  under `.github/workflows/` with an OAuth or classic token that lacks the `workflow` scope; `repo` does not include it.
-  - **The facts.** Each daemon reads its machine's own gh login (`machine/ghLogin.ts`): `gh auth status --active --hostname
-    github.com --json hosts` (gh 2.71 and later; the text form for an older gh), at start, every 30 minutes, and within a
-    minute of gh's hosts file changing (gh writes it on `gh auth login`, `refresh` and `switch`: a guess, not measured; the 30-minute read covers a change that does not touch it:
-    `$GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh`, `%AppData%\GitHub CLI` on Windows, else `~/.config/gh`). It sends the account,
-    the scope names and where gh found the token (`keyring`, `oauth_token`, `GH_TOKEN`) as `gh_login`; the portal keeps them
-    on the machine record (`Machine.gh`) after `sanitizeGhLogin` (`shared/ghLogin.ts`) has dropped anything that is not
-    GitHub-shaped, so no token, path or gh text can reach a brief or a log through it. The token itself is never asked for
-    (no `--show-token`) and no line of gh's output is logged or sent. *Measured on BEAST (2026-10-18, gh 2.102.0):* `bryding`,
-    `gist, read:org, repo`, no `workflow`; w1452 found the m3's `bryding` login has it. A fine-grained token reports no scopes,
-    so its ability is "unknown". *The first live reports* (the portal's journal after the deploy of 494f867, 2026-10-18
-    15:23-15:30Z): beast `bryding (gist, read:org, repo)`, lothdesktop `Lothsahn (gist, read:org, repo, workflow)`, biscuit
-    "named no github.com account". A gh before `--active` (2.40) answers "unknown flag: --active", so the text form is asked
-    again without it, and a reading it still cannot understand names gh's version and exit code (`readGhLogin`). Biscuit's
-    cause is a guess until its next reading says which gh it runs.
-  - **Where it shows.** `list_machines`: "gh: bryding (gist, read:org, repo; cannot push .github/workflows (no workflow
-    scope))", or "not reported yet" for a daemon from before w1463. Every worker's brief: a "GitHub token:" line saying
-    whether this machine may push `.github/workflows` and, if not, the machines that can and to hand that push on
-    (`ghBriefLine`). The Capacity block's last line: "Next work that changes .github/workflows …: m3 (…)" and each
-    computer's login (`workflowLine`, `server/placement.ts`).
-  - **Placement.** `pickComputer(…, workflows: true)` picks among the computers whose gh may push such a file first, by the
-    usual rules (prefer, avoid, hold, room), and only then any other, saying "its workflow push must go from elsewhere".
-    `start_agent` decides it from the request's title, brief and repo and the start prompt (`changesWorkflows`:
-    ".github/workflows", "workflow file/scope/permission", "change the CI workflow", "main.yml … job"), and its note says
-    when the sandbox's machine lacks the scope and which has it, even when that machine is otherwise the next one. It
-    never refuses or moves anything, like every placement note.
-  - **A person's vault GitHub token** (docs/vault.md section 13, w1031) takes the machine login's place for their work where
-    `machines.githubFromVault` is on: such a machine counts as able for them (`GithubTokens.entryFor`), and the brief names
-    the vault entry instead. Its Workflows permission (required of every vault token, 13.2) cannot be probed without
-    writing, so the brief says what to do if GitHub refuses the push anyway.
-  - **A login GitHub refuses (401)** (w5932): gh 2.102.0 answers an invalid, expired or revoked token with exit 0,
-    `"state":"error"`, an empty login and an error naming "401 Unauthorized" in its JSON form, and "Failed to log in … The
-    token in keyring is invalid." in its text form (measured on BEAST with a made-up token). Both read as "GitHub refused
-    the token (HTTP 401 …)" (`REFUSED_401`, `ghLoginRefused`), and a connected machine with such a reading gets a
-    `WARNING: gh login (w5932)` line in system_status (`ghLoginStatusLines`) and an owners' banner (`ghLoginBanner`, kind
-    `gh-login`). **A 401 over ssh is not a bad login**: on 2026-11-26 the ops worker's `ssh beast 'gh api …'` got
-    "Requires authentication (HTTP 401)" ("The token in default is invalid", the same on 2026-11-08) while beast's daemon
-    read `bryding (gist, read:org, repo, workflow)` at 05:14Z and 06:19Z and a worker's `gh api user` there answered 200.
-    A Windows ssh session with key sign-in cannot read Credential Manager (a Mac's ssh cannot read the login Keychain), so
-    gh sends no token at all; GitHub's "Bad credentials" is the sign of a token that is really refused. Check a machine's
-    gh from its daemon's reading (list_machines) or a worker there, never over ssh. "default" is gh's own name for that
-    case (gh's `TokenForUser` returns `TokenSourceDefault` when neither its keyring nor hosts.yml gave a token), so a
-    reading with that source says `REFUSED_NO_TOKEN` ("gh found no token it could read"), still a refused login with
-    its warning, never `REFUSED_401` (w5546). The ops worker's GitHub route skips the Windows PCs for this reason
-    (docs/ops-worker.md, "Where").
-  - **Fixing a machine:** on it, as its user, `gh auth refresh -h github.com -s workflow` (a browser sign-in); the daemon
-    sees the hosts file change within a minute. Tests: `server/ghLogin.test.ts`, and the w1463 case in
-    `server/orchestrators*.test.ts` (a daemon with a stand-in gh whose output carries a token, through list_machines,
-    start_agent and the brief).
+- **A computer's own gh login is its owner's; FF Factory neither uses nor reports it** (w11633, lothsahn: "Why are you
+  complaining about no local GitHub?  We should only use GitHub from the vault"). The daemon's own git and gh, and every
+  run, use a token from the vault ([vault.md](vault.md) 13.9).
+  - **Where it shows.** `list_machines`: "GitHub: vault-lothsahn-github …abcd from the vault (works)", or "GitHub: NO WORKING
+    VAULT TOKEN (why)" (`vaultGithubLine`, `shared/ghLogin.ts`). A worker's brief names its own token (`ghBriefLine`).
+  - **What is gone** (w1463, w5932): the daemon's reading of `gh auth status`, its `gh_login` message (an older daemon's is
+    dropped), the `gh-login` banner and system_status lines, and the placement rule for work that changes
+    `.github/workflows`. A vault token can push the same files from every computer, so placement has nothing to choose.
+  - **A 401 over ssh is not a bad login** (w5546): a Windows ssh session with key sign-in cannot read Credential Manager, and
+    a Mac's ssh cannot read the login Keychain, so gh there sends no token ("The token in default is invalid", HTTP 401).
+    The ops worker no longer uses a computer's login (w11641; [ops-worker.md](ops-worker.md), "Git and GitHub jobs").
 - **Work that needs a Live view goes to BEAST first** (w1600, Ben, 2026-10-19: "can you prioritize beast for stuff that
   needs live view? live view is often too slow"; the w1466 Siege Carapace view had run at about 3 fps on lothdesktop). A
   Live view streams the sandbox editor's game to a person ([live-view.md](live-view.md)), so the editor's machine sets its
@@ -3995,7 +4088,8 @@ LothDesktop and Beast, not just when BEAST is full").
       itself. The log line names who was told and who not, and why. When two or more requests' gates on one PR would
       clear at once (red CI, a conflict), only one is woken (`BlockerWatch.oneWakePerPr`: the owner, else the newest
       `blocked_on`) and the others' gates become a `pr:` wait for that PR to merge (`Orchestrators.handPrGate`), with a
-      log line saying who works on it. Learned (w5845, 2026-11-25): ffu#1140 (w5476's, M6.13 blueprints, `Request: w5476`
+      log line saying who works on it. That wait stays its worker's own (`setBy`) and never holds back its other results
+      (w11607, docs/orchestrators.md). Learned (w5845, 2026-11-25): ffu#1140 (w5476's, M6.13 blueprints, `Request: w5476`
       and `Part of: w2895`) and ffu#1097 (w5472's, M6.6 turrets) conflicted, and the notice went to the planner w2895's
       worker 00d724a6 as "w2895's" while w5476's own worker was on #1140 and w2895's other worker was already merging main
       into #1097: a `Part of:` line names the parent planner, not the PR's owner, so it never routes a notice while a
@@ -4137,6 +4231,15 @@ LothDesktop and Beast, not just when BEAST is full").
     dynamic TMP font atlas growth (`fontAtlasNoise`, w5067) are restored the same way. Auto-save commit messages list the
     saved files so a resuming worker sees what the commit holds (w10063). All 346 `.mat` diffs in the 187 earlier auto-saves were noise by that
     rule; of 799 in other master commits it flagged 28, each itself editor noise or a revert of it (measured).
+    Tracked files a build changes for its own use are taken out too (w11620, `server/buildTemp.ts`): the game's
+    `scripts/nightly/build_player.sh` declares them in `ff-build-temp` in the worktree's own git dir (its pid, the folders
+    it rewrites, and each file's blob before and after its change) and removes that once they are back. A file that holds
+    just what the build wrote is left out: put back to HEAD when the build's process is gone, untouched while it runs. A
+    process that started after the declaration only got the build's pid, so the build is gone (w11645). A
+    file a worker edited too is saved with only the build's change taken out; where the two overlap, or the build was
+    killed before it declared a file in its folders, the file goes to the side branch `ff-saved/<branch>-build-<id>`,
+    which the commit message and the notes name. A save that finds only a running build's settings is refused, so the
+    sandbox stays held and is tried again. A branch whose build script predates the declaration is saved as before.
     GitHub refuses a file over 100 MiB and warns from 50 MiB ("About large files on GitHub"), and a worker's new
     scripts and `.meta` files are a few kB each; on the M3 on 2026-10-07 slot1 held 41,491 untracked files, about
     10 GB of builds, clips and audit runs (measured), which belong in the temp folder, not on a branch. A daemon from
@@ -4691,6 +4794,21 @@ LothDesktop and Beast, not just when BEAST is full").
     never itself a reason. The capacity block carries `Crash holds now (w3740, the live list ...)`, so the dispatcher
     reads holds from the live list and nowhere else.
   - Tests: `server/w6687ExclusionAudit.test.ts`, `server/w6754ExclusionEnforce.test.ts`.
+- **What a request's words rule out** (w11722, `server/machineWords.ts`, read by the timed legs' placement and by the
+  audit above). A computer is out when a negation stands at most 40 characters before its name in one sentence, unless the
+  sentence has one of a few forms known to be about something else: a measurement ("no save has a median of 30 ms on
+  biscuit"), a state and then where the work goes ("Not stalled: it waits for a quiet turn on LothDesktop"), "not only
+  on", "not excluded from". The sentence must end at the name and ask for nothing ("make sure it was not run on BEAST").
+  Any other words keep the computer out: a lost exclusion is worse than a wait.
+  - Texts are read oldest first. A later note lifts an exclusion only when it says that and nothing more ("It may run on BEAST.", "BEAST is allowed again."). A note on the request a leg is for lifts only that request's
+    own words, and what a person said is lifted only by a person's very words (the note's `verbatim`). A request keeps its last
+    20 notes: once a lifting note drops off, the exclusion stands again, and a pinned leg's orchestrator is told.
+  - A computer's settings (`noTimedRuns`, `noLoadTests`, `noBuildWork`, `noGpuWork`), holds and pauses are checked apart
+    from the words, and no words lift them.
+  - A leg pinned to a computer its words rule out does not start: the words stand, and its person's orchestrator gets
+    `PIN CONTRADICTED (w11722)` in the first pass that sees it, once per contradiction, and once more when a newer note
+    seems to allow the computer and lifts nothing.
+  - Tests: `server/w11722MachineWords.test.ts`, `server/w9287TimedLegExclusions.test.ts`.
 - **The numbers are judgments**: 85% RAM (BEAST at 86% was overloaded, LothDesktop at 47% had room; one more editor
   takes 8-12 GB, about 15% of 64 GB) and the 10-point margin (one agent of ten slots, or about 6 GB of 64). Live agents
   count, not only mid-turn ones, because an idle agent's process holds its memory too (docs/orchestrators.md, "Agent
@@ -4792,6 +4910,8 @@ must hold its main clone.
 - **In-place game root, isolated child secrets:** The child sets `sharedRoot` to the parent's worker root so it uses `<root>/repo`, `<root>/sandboxes`, and Unity in place without cloning or moving 50+ GB of sandboxes, while keeping its own `daemon.json`, `secrets/`, `temp/`, and `rpc/` under `<root>/children/<project>/`.
 - **Ownership handover (`gameOwner`):** On `project-assign` with `profile: 'full'`, the parent hands over `sandboxes.json` and yields game/Unity ownership (`gameOwner`) to the child once no worker of the parent holds a sandbox and nothing of the pool runs; on `project-unassign`, the parent reclaims it once the child's workers have finished (docs/multi-project.md, w11545).
 - **One clean-up per computer (w11545):** Only the parent sweeps, frees low disk and stops slot growth on the shared root. The child does none of it. Each writes what its portal says holds work to `shared-root-facts.json` in its own app folder every 15 s (`machine/sharedRoot.ts`), and judges by both. While the other's facts are missing or older than 90 s, nothing on the root is taken for finished.
+- **Each portal keeps to its own light folders (w11587):** Each daemon also writes which light agent folders it made (`made`), used or not. The main daemon's are those on disk that no project's daemon made. A daemon starts no worker in, makes, releases or deletes none of the other's, empty or not, and its portal lists them as another portal's (`otherPortal`): not counted, not free, not swept. A worker refused a start there gets a new light folder on the same computer, and the old one stays. While the other's facts are missing, or are from code that does not say what it made, a folder this daemon does not know as its own may be the other's: nobody starts there, and the worker waits instead of moving.
+- **What a disconnected project leaves (w11573):** Its last facts stay in `shared-root-retired/<project>.json`. Its light folders are listed with `leftBy` and are still not counted, free or swept. A person frees one (`DELETE /api/machines/:id/left-folders/:folder`, admin, or `delete_sandbox`) through the daemon's usual checks; `force` does not override them there. Facts dated more than 5 s ahead of the clock count as old.
 - **Offline machines (`pendingAssign`):** Assigning a full-profile project while a machine is offline is refused, as its daemon cannot say `fullProfileShared` (w11545). A share queued before that rule has `pendingAssign: true` in `projects.json`; when the machine reconnects (`onFullProfileHello`), the hub issues the cell credential and pushes the assignment automatically.
 
 ## Not in v1

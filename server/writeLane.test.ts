@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
+import { tmpDir } from './testTmp.ts';
 import { FILE_WRITES, overlap } from './fileWriteOps.ts';
 import { WriteLane, withPending } from './writeLane.ts';
 
@@ -15,8 +15,7 @@ const SHORT = { refusedMs: 2500, startMs: 1500 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function folder(t: TestContext) {
-  const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-writes-')));
-  t.after(() => fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const d = fs.realpathSync.native(tmpDir('ff-writes-', t));
   return d;
 }
 
@@ -193,6 +192,21 @@ test('w11167: while the disk refuses a file: its readers go on, a stop names it,
   await lane.idle();
   assert.ok(!fs.existsSync(gone), 'a line refused before the removal does not bring the file back');
   assert.equal(text(path.join(d, 'ran')).match(/rewrite/g)?.length, 1, 'rewrites that wait go as one');
+});
+
+test('w11621: a line the disk refuses while its file is being removed is given up, as one that still waits is', async (t) => {
+  const d = folder(t);
+  const lane = laneOn(t, d);
+  const gone = path.join(d, 'gone.jsonl');
+  await lane.appendLines(gone, '1\n');
+  flag(d, 'refuse-all');
+  flag(d, 'stall');
+  const lost = lane.appendLines(gone, '2\n');
+  assert.ok(lane.writing(gone), 'the thread has it');
+  const removed = lane.remove(gone);
+  clear(d, 'stall');
+  await Promise.all([lost, removed]);
+  assert.ok(!fs.existsSync(gone));
 });
 
 test('w11167: a reader of lines that wait behind refused ones goes on, and a stop gives them up as soon as the refused ones', { timeout: 60_000 }, async (t) => {
@@ -504,7 +518,8 @@ if (${JSON.stringify(mode)} === 'deploy') {
     assert.equal(dn.pending?.update, true, `${mode}: deploy-notice.json pending preserved`);
     if (mode === 'deploy') assert.ok(fs.existsSync(path.join(dir, 'update.request')), 'deploy wrote update.request');
   };
-  await Promise.all([runCase('sigterm'), runCase('deploy')]);
+  // Windows has no signals: kill('SIGTERM') ends the process at once, so only the deploy's restart is looked at there (w11713).
+  await Promise.all([...(process.platform === 'win32' ? [] : [runCase('sigterm')]), runCase('deploy')]);
 
   // Verify server/index.ts stopServer wires SIGTERM/deploy shutdown through close/flush + fileWrites.settleSync() before process.exit(0).
   const idx = fs.readFileSync(path.join(import.meta.dirname, 'index.ts'), 'utf8');
@@ -558,7 +573,8 @@ assert.equal(afterOpen.reverts['final-factory/ffu#42'], 77);
 let now = Date.parse('2026-12-25T00:00:00Z');
 const attDir = path.join(dir, 'att');
 const store = new AttachmentStore(attDir, () => ({ retentionDays: 1, maxMB: 1, maxPerMessage: 5 }), () => now);
-const src = path.join(dir, 'a.txt');
+// w11647: only a packed game player goes by age here.
+const src = path.join(dir, 'player-' + 'a'.repeat(40) + '-linux.tar.gz');
 fs.writeFileSync(src, 'hello');
 const rec = await store.addFile(src);
 assert.ok(rec, 'finish returned record');
@@ -566,7 +582,7 @@ const indexAfterFinish = JSON.parse(fs.readFileSync(path.join(attDir, 'attachmen
 assert.ok(indexAfterFinish.records.some((r) => r.id === rec.id), 'index.json must carry new record when finish() resolves');
 const blob = store.blobPath(rec.sha256);
 assert.ok(fs.existsSync(blob));
-now += 2 * 86_400_000;
+now += 3 * 86_400_000;
 const pruned = await store.pruneSoon();
 assert.equal(pruned.records, 1);
 assert.equal(pruned.blobs, 1);

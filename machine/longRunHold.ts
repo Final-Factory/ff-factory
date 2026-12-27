@@ -7,7 +7,7 @@
 // OS all the same, so a move never stops a night's worker anywhere, and a lab moved to a Mac or Linux box keeps it.
 //
 // So the daemon says, with each stats report (every 15 s), which of its live agents have a night running in their own
-// checkout (their spec's cwd): the same state files switch_branch reads (machine/switchHolds.ts nightsIn, any OS). The
+// checkout (their spec's cwd) or started by them (w11689): the same state files switch_branch reads (machine/switchHolds.ts nightsIn, any OS). The
 // portal then skips the between-turns moves that would stop that process (server/agents.ts codeMove and accountMove; a
 // token switch's resend goes through the latter), as it already does for a Claude Code background task, and the daemon skips its own
 // restage (agentHost.ts restageIfOther). The worker's next message goes to the process it has, on the code it started

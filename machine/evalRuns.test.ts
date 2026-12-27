@@ -50,7 +50,8 @@ test('w8920: only the listed scripts run, with checked arguments', () => {
 
 test('w8920: the run\'s environment keeps the basics and no credential, whatever the daemon\'s own holds', () => {
   const base = { PATH: '/bin', HOME: '/h', CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-x', ANTHROPIC_API_KEY: 'sk-ant-api03-y', GH_TOKEN: 'ghp_z', FF_DAEMON_TOKEN: 't', AWS_SECRET_ACCESS_KEY: 'a', NODE_OPTIONS: '--require evil.js' };
-  const env = evalEnv(base, '/runs/r1', 5);
+  const env = evalEnv({ ...base, CLAUDE_CODE_GIT_BASH_PATH: 'F:/ffw/tools/git/bin/bash.exe' }, '/runs/r1', 5);
+  assert.equal(env.CLAUDE_CODE_GIT_BASH_PATH, undefined, "the workers' own bash, which a claude would hand this run's credential (w11616)");
   assert.equal(env.PATH, '/bin');
   assert.equal(env.HOME, '/h');
   for (const k of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'GH_TOKEN', 'FF_DAEMON_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'NODE_OPTIONS']) assert.equal(env[k], undefined, k);

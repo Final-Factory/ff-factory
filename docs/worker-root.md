@@ -115,7 +115,7 @@ BEAST `C:\Users\rydin\.ff-factory`, LothDesktop `D:\work\.ff-factory` (its `app_
 | `~/final-factory-agents/` | a person's checkout of final-factory-agents (publish-skills edits it; `registerAgents.sh` ran from it). Claude Code installs from its own marketplace clone, `~/.claude/plugins/marketplaces/final-factory-agents`, not from here. FF Factory never touches it: its agent tools publish runs from a fresh clone beside `<root>/tools-medium/final-factory-agents` (w1476, w5597, [worker-install.md](worker-install.md#the-agent-tools-w1476)) | a person | M | 3.8 MB | no | CLAUDE.md of the game repo; `server/agentTools.ts` |
 | `~/.local/bin/` (`claude.exe`, the `unity` CLI shim) | Claude Code's native binary; the editor-ops fallback | installers | M | 236 MB | no | `server/machineDeployWin.ts:269,354`; ff-agents `editor-ops/references/recovery.md:193` |
 | `~/.gitconfig` | user git config; on BEAST its GitHub credential helper is `gh auth git-credential` (measured) | a person | M | tiny | no | — |
-| gh's token: Windows Credential Manager (BEAST: "keyring", measured), `~/.config/gh` on a Mac, `%APPDATA%\GitHub CLI` | GitHub API and git pushes | `gh auth login` | M | — | **yes** | `server/secretGuard.ts:173-176` |
+| gh's token: Windows Credential Manager (BEAST: "keyring", measured), `~/.config/gh` on a Mac, `%APPDATA%\GitHub CLI` | GitHub API and git pushes | `gh auth login`, by its owner for their own use (FF Factory needs none, w11633) | M | — | **yes** | `server/secretGuard.ts:173-176` |
 | `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n` | the commit identity (`user.name`, `user.email`) in every clone, per worker (w3093) | daemon | A | — | no | `server/publicGit.ts` `gitIdentityEnv` |
 | `~/.ssh/` | keys for ssh peers (`beast`, `m3`) used by lab and audit scripts; the portal's deploy key on BEAST | a person | M | not read | **yes** | `scripts/nightly/lab.py:97-111`; `server/secretGuard.ts:170` |
 | `C:\ProgramData\ssh\administrators_authorized_keys` | the portal's public key for deploys over ssh | the owner (admin) | M | — | no (public key) | docs/machines.md "Setting up a Windows PC" step 3 |
@@ -934,7 +934,18 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   `<root>\tools\git.json` (the version and the SHA-256 of `cmd\git.exe` and `bin\bash.exe` when `tools` put it
   there). A stamp that does not match is a Git put there again, from the pinned download unpacked into the run's own
   folder and labelled Low before the swap. The daemon's Low fence probe runs the agent bash with only `SystemRoot`,
-  `windir` and `SystemDrive` (`bareEnv`, `machine/maxEventsFence.ts`), so a planted bash sees no token.
+  `windir` and `SystemDrive` (`bareEnv`, `machine/maxEventsFence.ts`), so a planted bash sees no token; its version check
+  runs the agents' git and bash the same way (w11612).
+  Windows starts a program at the lower of the caller's level and the file's own label, so the installed Git runs at Low
+  even from the daemon. A worker can change which file that is (w11612, measured on a Windows CI runner by
+  `machine/agentGitProbeWin.test.ts`): a junction in place of `cmd` or `bin` to a Low folder that holds a Medium-labelled
+  program made a Medium caller start that program at Medium, and a Low worker could rename such a program into `cmd`. Windows
+  refused it a junction to a Medium folder, and to that runner's FAT volume. So the daemon runs neither unless
+  both are at their own path with no link on the way and match the stamp (`agentGitProblem`); its log and the machine's tool
+  list say when it refused. A worker could still swap one between
+  that look and the start, so the daemon starts them through its Low node (`<root>\tools\low`, `server/lowStart.ts`,
+  w11616): the same swapped-in Medium program then starts at Low (the same test). Without a Low node it runs neither and says
+  so. The check of a session's own Git (`sessionGitBash: "warn"`) starts that Git's `cygpath` the same way, with a bare environment.
 - **`<root>\tools` is Medium; each folder in it but `node` is Low on its own** (w5717). Before, `tools` was Low, and a
   Low folder's FILE_DELETE_CHILD let a Low worker rename the Medium `tools\node` aside and put its own `node.exe` there,
   which Medium agents (their PATH), BEAST's instance portals, the updater task and the elevated `worker.ts tools` run.
@@ -1742,10 +1753,29 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
       Residual: uv itself hard-links archive files into a project's `.venv` on Linux (its default `link-mode`), so a
       program that edits an installed file in place, instead of reinstalling, would change the seed's copy and every
       linked slot's. uv's own cache has this property on any machine with one shared cache; a reinstall replaces the file.
-    - **Never under `sharedLock` `"on"`.** Its fence (lockIn.ts) requires the seed's files to have one link each, since a
+    - **Never under `sharedLock` `"on"`**, nor in a run where a new sandbox holds an asked "on" to "warn" (w11579). Its fence (lockIn.ts) requires the seed's files to have one link each, since a
       link is a way in. Under `"on"` a linked tool counts as missing: `sharedLockBlockers` names the folder, and the
       clones' pass remakes it as a copy once the sandbox is idle. daemon.json `slotCacheLinks: "off"` turns linking off
       everywhere (default on; Linux only).
+    - **Under `"on"`, symlinks into the seed instead** (w11605): every light folder's full copy cost 2.40 GB on biscuit. The
+      seed is read-only to workers there, and a write through a symlink is a write to the seed's own path, so the lock
+      refuses it (a hard link would be a second, writable name). `SlotCacheTool.symlink` names the folders whose files the
+      clone links (GNU `cp -Rs`, with a worker's rights); the folders themselves are the slot's own, so a tool adds, replaces
+      and deletes files there as in a copy, and what it adds goes back to the seed at the daily refresh (a link never does).
+
+      | Cache | In the clone |
+      | --- | --- |
+      | npm | `_cacache/content-v<N>` symlinked; `index-v5` (appended to in place) copied |
+      | Playwright | the folders inside each browser revision symlinked; its marker files, which Playwright writes again, and `.links` copied |
+      | cargo | `registry/cache` (the `.crate` files) symlinked; `registry/src` and `git/checkouts` left out, since cargo unpacks them again, offline; the index and `git/db` copied |
+      | uv, pip, NuGet, UPM, .NET | copied: next to nothing in a Linux seed (uv's archives never go back there) |
+
+      The marker lists these tools as `symlinked`; such a clone is a whole one. A link whose seed file is gone reads as a
+      missing file: npm fetches it again; for cargo and Playwright nothing removes a seed's entries, so whoever empties one
+      by hand has the clones made again. While the lock is lowered to `"warn"` or `"off"` later, the links lead to seeds
+      workers may write, as the hard links above do. A full copy made before this becomes links at its next refresh or when
+      its folder is made again. Disks with block clones (macOS, a Windows Dev Drive, Btrfs, XFS) keep them; on Windows a file
+      symlink needs a privilege Low workers lack. `slotCacheLinks: "off"` turns this off too.
     - **The uv seed is pruned before it is cloned** (`UvCachePruner.fresh`, unless a prune ran in the last 6 h), so its
       garbage (6.1 GB freed on biscuit at one prune) is never copied into a new clone.
     - **No clone while the disk is short of space.** While the pool's disk state is not `ok`, or the last clean-up pass
@@ -1959,7 +1989,9 @@ tools, Mac/Linux per-slot fences". This is stage 2. One daemon.json setting, `sh
   tree, as `switch_branch` judges it (`switchHold`: a `unity-slot run` holding slots for it, a batchmode Unity with its
   project open, a night running in it). The holds are read once per tick (`idleForRefresh`, machine/slotCaches.ts); a read
   that fails or takes over 90 s counts every sandbox busy (review w6281), and a tick whose sandbox list takes over 120 s
-  gives up until the next one, so a hung read never stops later refreshes. A first clone is made idle or not (its folder is
+  gives up until the next one, so a hung read never stops later refreshes. Idle is asked again right before each cache is
+  swapped (w11580): the copy takes minutes on a disk without block clones, and a worker of this daemon or of a project's
+  that started, or is starting, meanwhile keeps the cache it has; the copy is dropped. A first clone is made idle or not (its folder is
   renamed in and named only in the next run's environment).
 - **Light agent folders get their clones too** (w6393): `agent1`, `agent2`, ... are in the tick's list beside the game
   sandboxes, and a light folder's create makes its clones before it answers (`SlotCaches.ensure`, `lightClones` in

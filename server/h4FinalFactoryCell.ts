@@ -4,7 +4,7 @@
 // Usage:
 //   node server/h4FinalFactoryCell.ts <hubRoot> <ffCellRoot> [--port N] [--public-url URL] [--agy-owner hub|final-factory]
 //       Dry run (default): reads only, writes nothing, prints Markdown report + counts to stdout.
-//   node server/h4FinalFactoryCell.ts <hubRoot> <ffCellRoot> --apply [--on-copy] [--port N] [--public-url URL] [--agy-owner hub|final-factory]
+//   node server/h4FinalFactoryCell.ts <hubRoot> <ffCellRoot> --apply [--on-copy] [--port N] [--public-url URL] [--agy-owner hub|final-factory] [--computers LIST|none]
 //       Backs up hub files, splits data, verifies every before/after count + byte-for-byte vault equality.
 //   node server/h4FinalFactoryCell.ts --join <hubRoot> <ffCellRoot> [--on-copy] [--snapshot DIR]
 //       The way back (server/h4Join.ts, w11547): joins what both sides wrote since the split into <hubRoot>. Prints counts,
@@ -19,7 +19,9 @@ import { namesPortal } from '../shared/portalWork.ts';
 import type { WorkItem } from '../shared/types.ts';
 import { HUB_PROJECT } from './auth.ts';
 import { ownCellPaths } from './configMigration.ts';
+import { planComputers, projectComputers, type H4Computers } from './h4Computers.ts';
 import { copyH4Files, type H4FilesCounts } from './h4Files.ts';
+import { freeBlock, type RequestNumbers } from './requestNumbers.ts';
 import { SCRUB_MARKER } from './scrubSecrets.ts';
 import { checkState } from './store.ts';
 import { W8945_REPORT } from './w8945PortalLedger.ts';
@@ -47,7 +49,7 @@ export const FF_ONLY_DATA_FILES = [
 ] as const;
 
 /** Data files copied identically to both hub and FF cell. */
-const COPY_BOTH_DATA_FILES = ['usage.json', SCRUB_MARKER] as const;
+const COPY_BOTH_DATA_FILES = ['usage.json', 'scheduled-runs.json', SCRUB_MARKER] as const;
 
 export type AgyOwner = 'hub' | 'final-factory' | 'both';
 export type Side = 'hub' | 'ff' | 'both';
@@ -58,6 +60,8 @@ export interface H4Options {
   agyOwner?: AgyOwner;
   onCopy?: boolean;
   now?: Date;
+  /** w11545: what happens to each computer the project had (h4Computers.ts); the split refuses without it. */
+  computers?: string;
 }
 
 export interface H4Counts {
@@ -88,6 +92,8 @@ export interface H4PlanResult {
   backupDir?: string;
   /** w11564: the chat pictures and attachments copied to the cell (after a split). */
   files?: H4FilesCounts;
+  /** w11545: the computers queued for the cell, and those left with the hub (after a split). */
+  computers?: H4Computers;
   problems: string[];
 }
 
@@ -171,7 +177,8 @@ function copyIfExists(src: string, dst: string): boolean {
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   const st = fs.statSync(src);
   if (st.isDirectory()) {
-    fs.cpSync(src, dst, { recursive: true, force: true });
+    // Links as they are: by default cpSync makes a relative one absolute, which git reads as a modified file (w11565).
+    fs.cpSync(src, dst, { recursive: true, force: true, verbatimSymlinks: true });
   } else {
     fs.copyFileSync(src, dst);
   }
@@ -317,10 +324,12 @@ export function h4CountsProblem(
   beforeVault: readonly VaultEntryRaw[],
   hubVault: readonly VaultEntryRaw[],
   ffVault: readonly VaultEntryRaw[],
+  /** w11590: the cell's counter starts at its own block. */
+  ffSeq = before.workSeq,
 ): string[] {
   const problems: string[] = [];
   if (hub.work + ff.work !== before.work) problems.push(`work count mismatch: hub(${hub.work}) + ff(${ff.work}) !== before(${before.work})`);
-  if (hub.workSeq !== before.workSeq || ff.workSeq !== before.workSeq) problems.push(`work seq mismatch: hub(${hub.workSeq}), ff(${ff.workSeq}) !== before(${before.workSeq})`);
+  if (hub.workSeq !== before.workSeq || ff.workSeq !== ffSeq) problems.push(`work seq mismatch: hub(${hub.workSeq}) !== before(${before.workSeq}), or ff(${ff.workSeq}) !== its first number less one (${ffSeq})`);
   if (hub.notes + ff.notes !== before.notes) problems.push(`notes mismatch: hub(${hub.notes}) + ff(${ff.notes}) !== before(${before.notes})`);
   if (hub.logLines + ff.logLines !== before.logLines) problems.push(`logLines mismatch: hub(${hub.logLines}) + ff(${ff.logLines}) !== before(${before.logLines})`);
   if (hub.sessions + ff.sessions !== before.sessions + sharedHistoricalWorkers.length) {
@@ -393,7 +402,8 @@ export function buildSplitData(hubRoot: string, agyOwner: AgyOwner) {
 
   const ffMachines: StateRecord[] = [];
   for (const m of asIdList(stateRaw.machines)) {
-    const { ssh: _ssh, sshPending: _sp, daemonExtras: _de, ...rest } = m;
+    // w11634: the CI runners stay the main portal's: a copy of their state or counts would never be refreshed there
+    const { ssh: _ssh, sshPending: _sp, daemonExtras: _de, ciRunners: _cr, ciRunnerCounts: _cc, runnerHold: _rh, ...rest } = m;
     ffMachines.push({ ...rest, id: m.id, online: false });
   }
 
@@ -511,12 +521,19 @@ export function buildSplitData(hubRoot: string, agyOwner: AgyOwner) {
   };
 }
 
+/** w11590: the numbers Final Factory's requests get from the split on: a block free of the other projects' and of every number used. */
+function ffNumbersOf(hubData: string, seq: number): RequestNumbers {
+  const projects = readJson<{ projects?: { id?: unknown }[] }>(path.join(hubData, 'projects.json'))?.projects;
+  return freeBlock((Array.isArray(projects) ? projects : []).filter((p) => p?.id !== HUB_PROJECT), seq);
+}
+
 /** Dry run: reads `<hubRoot>`, computes exact before/after counts without writing a single byte. */
 export function planH4Split(hubRoot: string, _ffCellRoot: string, opts: H4Options = {}): H4PlanResult {
   const agyOwner: AgyOwner = opts.agyOwner ?? 'hub';
   const hubData = path.join(hubRoot, 'data');
   const before = countSide(hubData);
   const split = buildSplitData(hubRoot, agyOwner);
+  const ffNumbers = ffNumbersOf(hubData, split.workRaw.seq);
 
   const tFiles = listTranscriptFiles(path.join(hubData, 'transcripts'));
   let hubTranscripts = 0;
@@ -545,7 +562,7 @@ export function planH4Split(hubRoot: string, _ffCellRoot: string, opts: H4Option
   };
   const ff: H4Counts = {
     work: split.ffWorkItems.length,
-    workSeq: split.workRaw.seq,
+    workSeq: ffNumbers.from - 1,
     notes: split.ffWorkItems.reduce((n, w) => n + (w.notes?.length ?? 0), 0),
     logLines: split.ffWorkItems.reduce((n, w) => n + (w.log?.length ?? 0), 0),
     sessions: (split.ffState.sessions ?? []).length,
@@ -569,6 +586,7 @@ export function planH4Split(hubRoot: string, _ffCellRoot: string, opts: H4Option
     split.vaultEntries,
     split.hubVaultEntries,
     split.ffVaultEntries,
+    ffNumbers.from - 1,
   );
   const hubStateErr = checkState(split.hubState);
   if (hubStateErr) problems.push(`hub state.json failed checkState: ${hubStateErr}`);
@@ -608,7 +626,7 @@ export const splitHubConfig = (cfg: Record<string, any>): Record<string, any> =>
 });
 
 /** Apply H4 split: backs up hub files first, splits data into hub + ffCell, updates configs & projects.json, verifies all invariants. */
-export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Options = {}): H4PlanResult {
+export async function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Options = {}): Promise<H4PlanResult> {
   const agyOwner: AgyOwner = opts.agyOwner ?? 'hub';
   const port = opts.port ?? 7411;
   const hubData = path.join(hubRoot, 'data');
@@ -625,6 +643,8 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
   if (fs.existsSync(path.join(hubData, H4_REPORT))) {
     throw new Error(`refusing --apply: H4 marker ${H4_REPORT} already exists in ${hubData} (already applied)`);
   }
+
+  const computers = planComputers(projectComputers(hubRoot), opts.computers);
 
   const before = countSide(hubData);
   const split = buildSplitData(hubRoot, agyOwner);
@@ -655,9 +675,10 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
   for (const f of COPY_BOTH_DATA_FILES) copyIfExists(path.join(hubData, f), path.join(ffData, f));
   copyIfExists(path.join(hubData, 'reports', 'seq.json'), path.join(ffData, 'reports', 'seq.json'));
 
-  // 5. Write split JSON files (work, state, vault, api-keys, timers, wakes)
+  // 5. Write split JSON files (work, state, vault, api-keys, timers, wakes); w11590: Final Factory goes on with numbers of its own
+  const ffNumbers = ffNumbersOf(hubData, split.workRaw.seq);
   writeJson(path.join(hubData, 'work.json'), { seq: split.workRaw.seq, items: split.hubWorkItems });
-  writeJson(path.join(ffData, 'work.json'), { seq: split.workRaw.seq, items: split.ffWorkItems });
+  writeJson(path.join(ffData, 'work.json'), { seq: ffNumbers.from - 1, items: split.ffWorkItems });
 
   writeJson(path.join(hubData, 'state.json'), split.hubState);
   writeJson(path.join(ffData, 'state.json'), split.ffState);
@@ -732,9 +753,9 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
   }
   copyIfExists(path.join(hubData, 'spend-days.json'), path.join(ffData, 'spend-days.json'));
 
-  // w11564: chat pictures and attachments, now that all that names them is in the cell. The hub keeps its own copies: its
-  // clean-up removes them in time, and a rollback finds them there. The cell takes the attachments in when it starts.
-  const files = copyH4Files(hubRoot, ffCellRoot, { ownerOf: (sid) => split.sessionOwners.get(sid) ?? 'ff', now: opts.now });
+  // w11564: chat pictures and attachments, now that all that names them is in the cell. The hub keeps its own copies
+  // until `fffctl migrate-h4 free-originals --apply`; a rollback's join brings back what the hub has no more. The cell takes the attachments in when it starts.
+  const files = await copyH4Files(hubRoot, ffCellRoot, { ownerOf: (sid) => split.sessionOwners.get(sid) ?? 'ff', now: opts.now });
 
   // 11. Update hub config.json, ff config.json, and hub projects.json
   const hubCfg = readJson<Record<string, any>>(path.join(hubConfigDir, 'config.json'));
@@ -769,8 +790,11 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
     id: HUB_PROJECT,
     name: 'Final Factory',
     cell: { dir: ffCellRoot, port },
+    // Every number up to the split is one request's in one of the two ledgers, so none is used twice.
+    requestNumbers: { ...ffNumbers, usedBefore: split.workRaw.seq },
     createdBy: 'h4-migration',
     createdAt: (opts.now ?? new Date()).toISOString(),
+    ...(Object.keys(computers.machines).length ? { machines: computers.machines } : {}),
   });
   writeJson(path.join(hubData, 'projects.json'), { ...projRaw, projects: projList });
 
@@ -789,6 +813,7 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
     split.vaultEntries,
     hubVaultAfter,
     ffVaultAfter,
+    ffNumbers.from - 1,
   );
 
   const [filesDone, filesDue] = [files.copied.pictures + files.copied.attachments + files.damaged, files.pictures.files + files.attachments.files];
@@ -812,6 +837,7 @@ export function applyH4Split(hubRoot: string, ffCellRoot: string, opts: H4Option
     agyOwner,
     backupDir,
     files,
+    computers,
     problems,
   };
 
@@ -832,6 +858,7 @@ export function formatH4Report(r: H4PlanResult): string {
     ...(r.backupDir ? [`- Backup: \`${r.backupDir}\``] : []),
     `- Shared historical workers: ${r.sharedHistoricalWorkers.length}`,
     `- Pre-existing pruned session refs (already absent from pre-split state.json): ${r.preExistingMissingSessions.length}`,
+    ...(r.computers ? [`- Computers queued for the cell: ${Object.entries(r.computers.machines).map(([id, m]) => `${id} ${m.cap}/${m.reserve}`).join(', ') || 'none'}; left with the portal: ${r.computers.out.join(', ') || 'none'}`] : []),
     `- Problems: ${r.problems.length ? r.problems.join('; ') : 'none'}`,
     '',
     '| Metric | Before | Hub (portal) | Final Factory cell |',
@@ -869,6 +896,7 @@ async function main(argv: string[]) {
   let port: number | undefined;
   let publicUrl: string | undefined;
   let agyOwner: AgyOwner = 'hub';
+  let computers: string | undefined;
   const pos: string[] = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -880,6 +908,7 @@ async function main(argv: string[]) {
     else if (a === '--snapshot') snapshot = argv[++i];
     else if (a === '--port') port = Number(argv[++i]);
     else if (a === '--public-url') publicUrl = argv[++i];
+    else if (a === '--computers') computers = argv[++i];
     else if (a === '--agy-owner') {
       const v = argv[++i];
       if (v !== 'hub' && v !== 'final-factory') throw new Error('--agy-owner must be "hub" or "final-factory"');
@@ -893,7 +922,7 @@ async function main(argv: string[]) {
     return;
   }
   if (joinUndo || pos.length !== 2) {
-    console.error('Usage: node server/h4FinalFactoryCell.ts [--join [--on-copy] [--snapshot DIR] | --apply [--on-copy]] <hubRoot> <ffCellRoot> [--port N] [--public-url URL] [--agy-owner hub|final-factory] | --join-undo <hubRoot> --snapshot DIR');
+    console.error('Usage: node server/h4FinalFactoryCell.ts [--join [--on-copy] [--snapshot DIR] | --apply [--on-copy]] <hubRoot> <ffCellRoot> [--port N] [--public-url URL] [--agy-owner hub|final-factory] [--computers ID=AGENTS/KEPT|ID=out,...|none] | --join-undo <hubRoot> --snapshot DIR');
     process.exit(2);
   }
   const [hubRoot, ffCellRoot] = pos.map((p) => path.resolve(p));
@@ -904,7 +933,7 @@ async function main(argv: string[]) {
     console.log(JSON.stringify({ ok: true, action: 'join', ...res }, null, 2));
     return;
   }
-  const res = apply ? applyH4Split(hubRoot, ffCellRoot, { port, publicUrl, agyOwner, onCopy }) : planH4Split(hubRoot, ffCellRoot, { port, publicUrl, agyOwner });
+  const res = apply ? await applyH4Split(hubRoot, ffCellRoot, { port, publicUrl, agyOwner, onCopy, computers }) : planH4Split(hubRoot, ffCellRoot, { port, publicUrl, agyOwner });
   console.log(formatH4Report(res));
   if (res.problems.length) process.exit(1);
 }

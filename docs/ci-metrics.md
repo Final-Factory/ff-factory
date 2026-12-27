@@ -2,6 +2,12 @@
 
 The portal automatically collects every completed GitHub Actions workflow run's jobs, steps, and PR metadata for both **`Final-Factory/ffu`** and **`Final-Factory/FinalFactory`** into the existing per-test SQLite database (`<dataDir>/test-history.db`, [test-history.md](test-history.md)). No agent or model turn is needed to record runs.
 
+**After the split (H4) the numbers live in the Final Factory cell (w11630).** The collector runs where the project
+features run: on a portal-only hub that is the `final-factory` cell, whose `test-history.db` it fills. The hub's
+`test_history` tool asks that cell (`POST /internal/test-history`, `server/testHistoryCell.ts`) and the hub's
+`/api/ci-metrics/*` go on to it (`server/h4Forward.ts`). If the cell does not answer, the tool says so; it never shows the
+hub's old copy, which ends at the split.
+
 ## One-line query for orchestrators and workers
 
 Use the existing `test_history` tool:
@@ -66,6 +72,15 @@ green on every merge while the full batch stays red):
   another runner, so a test that fails for what one job's machine lacks passes there. `limited_checks` (2026-12-24) needed a
   `python3` that pull request gates put on PATH and main's `test` job did not.
 - **A step time-limit hit is its own cause (`ran out of time`), excluded from caused-by-a-merge** (w11419). The collector reads the runner's or GitHub Actions' own time-limit message (`ci_runs.step_timeout`, JSON: never from duration alone), along with the test programs/tests still running when cut off. Consecutive red runs with the same step and same cause collapse into one break unless a green full run lies between them (even when another job had a test that failed and then passed alone). A true hang caused by a merge is not hidden: if the same test or program is cut off in two consecutive runs, or a named test failed before the limit, it stays a real break.
+- **A full or hung graphics card is infrastructure** (w11629). ffu's test runner writes `FFU_ENVIRONMENT_FAILURE gpu-out-of-memory:`
+  or `gpu-hung-on-a-full-card:` under a GPU test program that failed for its machine. The collector keeps which tests failed only
+  in such programs (`ci_runs.environment`, JSON: null = not read yet, empty = none). Those tests are not blamed, and a red run
+  with nothing else failing is infrastructure. It stays a code break when the same test also failed without the marker in another
+  job, or when the job has another failure the marker does not explain (another test program, doctests, a second failed step);
+  the break then names that failure. The suite's own time limit beside the marker is not another failure: the hang used up the
+  time. A compile error counts whatever the marker says. A test only the card failed neither starts nor ends a break, so one that
+  was broken before stays one break. If a log of the run cannot be read, the result is the one without this rule and the row says
+  `log not readable`. This changes blame only: main still counts as red, and no merge gate, hold or alert reads the cause.
 - **Two counts, side by side** (w10822, w11419): `breaks_per_merged_pr_pct` counts every red cause, as before;
   `merge_breaks_per_merged_pr_pct` leaves out flaky tests, infrastructure, and step time-limit hits. The second is lower because of how it counts, not
   because main got better: compare each only with itself.
@@ -216,9 +231,39 @@ Single-PR repeats only; the 28 grouped ones are left out.
   had a batch that began 20 minutes or more before. FFBox's `ffcompilecache` cannot supply it today either: it lets only a `push` to main
   write, and main's batch has been a `workflow_dispatch` since w8666.
 
+**After the repair (24-hour check, read 12-26T18:00Z).** Source: `ci_steps`, the gate's test build step, successful single-PR repeats
+by job start. Median seconds of the step, and median minutes of the whole job. FFBox's cache was replaced at 12-24T22:50Z.
+
+| Computer | Before ffu#3166: runs | Build | Job | Cold cache (15:10Z to 22:50Z): runs | Build | Job | After repair: runs | Build | Job |
+|---|---|---|---|---|---|---|---|---|---|
+| FFBox (loth2400) | 51 | 397 | 9.7 | 8 | 805 | 17.1 | 52 | 422 | 10.3 |
+| LothLaptop | 30 | 365 | 8.0 | 13 | 506 | 11.0 | 55 | 527 | 10.9 |
+| BEAST | 17 | 764 | 17.6 | 7 | 958 | 36.5 | 48 | 435 | 10.0 |
+| biscuit | 13 | 240 | 5.9 | 0 | | | 18 | 224 | 4.4 |
+| LothDesktop | 0 | | | 0 | | | 19 | 470 | 9.6 |
+| All | 111 | 396 | 9.7 | 28 | 655 | 14.8 | 192 | 443 | 10.1 |
+
+- **The repair ended the cold builds, and did not take repeats below their earlier level.** The logs of 80 of the 192 (the slowest of
+  each computer, and most of LothLaptop's) show 2 cold builds: one on biscuit (947 s), and the first gate job of the new runner
+  `ffu-lothlaptop-2` (564 s). None was on FFBox. All 80 compiled `ffu-sim` again.
+- **FFBox has accepted every cache save since ffbox#117:** 8 of 8 in the rebuilds of 12-25 and 12-26.
+- **LothLaptop is slower partly because its gates now share it.** Before 12-24T15:10Z every repeat built there alone (356 s). A second
+  runner took its first job at 12-24T16:24Z: since then a repeat that shared the computer for at least a quarter of its build took
+  about 525 to 560 s (57 runs), and one that did not took 429 s (15 runs). The rest of the rise is not explained.
+- **BEAST's fall is not this change.** Its cause was not measured. ffu#3671 (build gate admission) and ffu#3703 (wide repeats also on
+  Linux) merged on 12-25.
+
 ## Collection, retention, and daily regression check
 
 - **Collector (`server/ciMetricsCollect.ts`):** runs every 5 min with conditional ETag requests (`ghGet`), backs off below `GH_LOW_REMAINING` (500), reads the newest 100 completed runs of the trunk apart from the newest 100 of the repository (a main batch of two hours is past the latter before it completes), uses day-sliced backfill (`created=YYYY-MM-DD`) to avoid GitHub's 1,000-result pagination cap, reads slices of six hours of the past again on every look for the runs those pages never show (w10272: a run that completed, or was run again, after 100 newer ones; the last two days about every 20 min, the rest of the backfill window about every 10 h, with the earlier attempts of a run that was run again), and writes off-loop through `server/testHistoryWriter.ts`.
 - **Main's commits (`ci_main_commits`, w10994):** when a finished full run is new, the collector reads the commits up to its head, back to the first one already kept: a page or two of 100 for each such run, about 12 a day in ffu, and once about 10 days of them (about 70 pages for ffu, 80 at most). The scoreboard itself asks GitHub nothing.
 - **Bounded storage (`TestHistory.prune`):** `ci_main_commits` 30 days, `ci_steps` 60 days, `ci_jobs` 180 days, `ci_runs` / `ci_reason_changes` / `ci_prs` / `ci_markers` / `ci_metric_history` 365 days.
 - **Daily check (`server/ciMetricsDaily.ts`):** runs once a day (default 09:00 UTC), snapshots active metrics into `ci_metric_history`, and compares the last 24 h against the previous 7 days. Silent on normal days; files at most 1 de-duplicated fix request per repo per day (capped at 2/day total) with measured evidence when a metric clearly worsens or a single break cause exceeds threshold. Never auto-changes gates, runners, or tests.
+
+### Agent turns per merged PR (w11699)
+
+`agent_ci_turns_per_pr` and `agent_ci_tokens_per_pr` take a request's worker turns times its after-push share
+([spend.md](spend.md), "The phase split"): the work on each pull request after its own push, up to its merge.
+`agent_other_turns_per_pr` is the rest after a session's first push: work after a merge, and building the next pull request.
+A request's turns are shared by all its merged pull requests; before w11699 each of them counted the whole request.
+Both changes lower the after-push figures without any saving, so read them only between dates on the same side of the marker.

@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { GIT_NOT_RUN, GIT_REFUSED, RESCUE_BEGUN, RESCUE_UNFINISHED, localRemotePath, norm, rescueMarkDirs, unpushedWorkWhy, unsavedCounter } from '../server/cleanup.ts';
 import { Borrowers, type GitWalk, gitWalk, inside, lenders, needsNothing } from '../server/borrowers.ts';
+import { journaled } from '../server/cleanupJournal.ts';
 import { SAVED_MARK, gitDirOf, hasCleanSuffix, removeTree, renameAway, withoutCleanSuffix, type Unlock } from '../server/renameAway.ts';
 import type { MoveRescueCheckout } from '../server/moveRescue.ts';
 import { type GitRun, savedScans } from './lightFolders.ts';
 import { clonesIn } from './moveRescue.ts';
 import { CLONE_NOTE, UNDER_WAY, cloneGit, lastUsed, filterWhy, linkWhy, lookWhy, reason, restoreFiles, structureWhy } from './pausedClones.ts';
+import { savedInBuildFolder } from '../server/savedInBuild.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { CloneLedger, SOON_MS, VERDICT_MS, cloneStamp } from './cloneLedger.ts';
 
@@ -114,15 +116,37 @@ const stashes = (dir: string) => cloneGit(dir, ['stash', 'list', '--format=%H'])
 const REBUILT_DIR = /^(?:target|node_modules|dist|build|builds|Library|obj|__pycache__|\.(?:venv|vs|gradle|turbo|vite|next|parcel-cache|pytest_cache|mypy_cache|ruff_cache))$/;
 const REBUILT_FILE = /^(?:\.ds_store|thumbs\.db|desktop\.ini)$|\.(?:pyc|tsbuildinfo|dwo)$/i;
 
-/** The ignored files that no rebuild brings back: they are not pushed (one may be a secret), so they keep the clone. */
-async function ignoredWhy(dir: string): Promise<string | undefined> {
+/** The files git was told to see no change in (assume-unchanged, skip-worktree) that differ from what it holds: no status names an edit in one. */
+async function unseenEditsWhy(dir: string): Promise<string | undefined> {
+  const flagged = (await cloneGit(dir, ['ls-files', '-v', '-s', '-z'], 5 * 60_000)).split('\0').flatMap((l) => {
+    const m = /^[a-zS] \d+ (\w+) \d\t([^]+)$/.exec(l);
+    return m ? [{ sha: m[1]!, f: m[2]! }] : [];
+  });
+  const edited: string[] = [];
+  let asked = 0;
+  for (const { sha, f } of flagged) {
+    if (await fs.promises.lstat(path.join(dir, f)).then(() => false, (e: NodeJS.ErrnoException) => e.code === 'ENOENT' || e.code === 'ENOTDIR')) continue;
+    const same = ++asked <= 200 && (await cloneGit(dir, ['hash-object', '--', f]).catch(() => '')).trim() === sha;
+    if (!same) edited.push(f);
+  }
+  return edited.length ? `git was told to see no change in ${edited.length} of its files that may hold one (${edited.slice(0, 3).join(', ')})` : undefined;
+}
+
+/**
+ * The files in a clone that a push does not carry and git does not report: ignored ones that no rebuild brings back (one may be a
+ * secret), and those it was told to see no change in (w11679). They keep the clone.
+ */
+export async function ignoredWhy(dir: string): Promise<string | undefined> {
   // A folder is named whole ("target/") only when git tracks nothing in it; a file inside a tracked build/ is named itself.
   // An untracked folder that is not ignored but holds only ignored files is named before what it holds: what it holds decides.
-  const found = (await cloneGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], 5 * 60_000))
+  const listed = (await cloneGit(dir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], 5 * 60_000))
     .split('\0')
     .filter((f, i, all) => !(f.endsWith('/') && all[i + 1]?.startsWith(f)))
-    .filter((f) => f && f !== CLONE_NOTE && !(f.endsWith('/') ? REBUILT_DIR : REBUILT_FILE).test(path.posix.basename(f)));
-  return found.length ? `it holds ignored files, which are not pushed (${found.slice(0, 3).join(', ')}${found.length > 3 ? `, ${found.length - 3} more` : ''})` : undefined;
+    .filter((f) => f && f !== CLONE_NOTE && !(!f.endsWith('/') && REBUILT_FILE.test(path.posix.basename(f))));
+  const built = (f: string) => f.endsWith('/') && REBUILT_DIR.test(path.posix.basename(f));
+  const found = (await Promise.all(listed.map((f) => (built(f) ? savedInBuildFolder(path.join(dir, f)).then((l) => l.map((n) => `${f}${n}`)) : [f])))).flat();
+  if (!found.length) return unseenEditsWhy(dir);
+  return `it holds ignored files, which are not pushed (${found.slice(0, 3).join(', ')}${found.length > 3 ? `, ${found.length - 3} more` : ''})`;
 }
 
 /** Writes a mark in the clone's git folder anew: never through a link somebody put there. */
@@ -760,7 +784,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
       d.log(`removing ${what}; its work is on ${refs}`);
       // Gone before the first file is: half a clone, should the daemon stop now, is never given its name back.
       if (!tree) fs.rmSync(path.join(doomed, '.git', SAVED_MARK), { force: true });
-      await removeTree(doomed, process.platform, d.unlock);
+      await journaled({ path: dir, bytes, rule: 'closed-clone', why: `a closed worker's clone; its work is on ${refs}` }, () => removeTree(doomed, process.platform, d.unlock));
       done.push({ dir, bytes });
     } finally {
       settling.delete(norm(dir));

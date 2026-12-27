@@ -311,18 +311,10 @@ export function agyArgs(home: string): string[] {
  * name ends when it or the tool holds an underscore.
  */
 export function toolNameOf(call: Json, servers: readonly string[] = []): string {
-  const mcp = mcpCallOf(call);
-  if (mcp) return `mcp__${mcp.server}__${mcp.tool}`;
-  const title = String(call.title ?? call.name ?? '');
-  const bare = title.trim().replace(/^Run\s+(?=mcp_)/, '');
-  if (/^mcp__[\w-]+__[\w-]+$/.test(bare)) return bare;
-  const one = /^mcp_([\w-]+)$/.exec(bare)?.[1];
-  if (one) {
-    const server = [...servers].sort((a, b) => b.length - a.length).find((s) => one.startsWith(`${s}_`));
-    if (server) return `mcp__${server}__${one.slice(server.length + 1)}`;
-    const m = /^([a-z0-9-]+)_(.+)$/i.exec(one);
-    if (m) return `mcp__${m[1]}__${m[2]}`;
-  }
+  // w11681: a shell call that carries a command runs it, whatever its title says; callReadings has both names judged.
+  if (call.kind === 'execute' && commandsOf(call).length) return 'Bash';
+  const mcp = mcpNameOf(call, servers);
+  if (mcp) return mcp;
   switch (call.kind) {
     case 'execute':
       return 'Bash';
@@ -337,8 +329,27 @@ export function toolNameOf(call: Json, servers: readonly string[] = []): string 
     case 'fetch':
       return 'WebFetch';
     default:
-      return title || String(call.kind ?? 'tool');
+      return titleOf(call) || String(call.kind ?? 'tool');
   }
+}
+
+const titleOf = (call: Json) => String(call.title ?? call.name ?? '');
+
+/** The MCP tool a call names, in its raw input or its title. */
+function mcpNameOf(call: Json, servers: readonly string[]): string | undefined {
+  const mcp = mcpCallOf(call);
+  if (mcp) return `mcp__${mcp.server}__${mcp.tool}`;
+  const title = titleOf(call);
+  const bare = title.trim().replace(/^Run\s+(?=mcp_)/, '');
+  if (/^mcp__[\w-]+__[\w-]+$/.test(bare)) return bare;
+  const one = /^mcp_([\w-]+)$/.exec(bare)?.[1];
+  if (one) {
+    const server = [...servers].sort((a, b) => b.length - a.length).find((s) => one.startsWith(`${s}_`));
+    if (server) return `mcp__${server}__${one.slice(server.length + 1)}`;
+    const m = /^([a-z0-9-]+)_(.+)$/i.exec(one);
+    if (m) return `mcp__${m[1]}__${m[2]}`;
+  }
+  return undefined;
 }
 
 /** Whether a Claude Code permission rule ("Read", "mcp__machine", "mcp__machine__*", "mcp__machine__read_work") names a tool. */
@@ -367,7 +378,7 @@ export function permissionRule(name: string, o: Pick<Options, 'permissionMode' |
  * 2026-12-10, the coordinator 2d51f7d4). Read by its title alone it was "Bash" and a coordinator's own portal tool was refused.
  */
 function mcpCallOf(call: Json): { server: string; tool: string; args: Record<string, unknown> } | undefined {
-  const raw = (call.rawInput && typeof call.rawInput === 'object' ? call.rawInput : {}) as Record<string, unknown>;
+  const raw = rawInputOf(call);
   const server = raw.ServerName ?? raw.serverName;
   const tool = raw.ToolName ?? raw.toolName;
   if (typeof server !== 'string' || typeof tool !== 'string' || !/^[\w-]+$/.test(server) || !/^[\w-]+$/.test(tool)) return undefined;
@@ -375,16 +386,61 @@ function mcpCallOf(call: Json): { server: string; tool: string; args: Record<str
   return { server, tool, args: args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {} };
 }
 
+const rawInputOf = (call: Json): Record<string, unknown> => (call.rawInput && typeof call.rawInput === 'object' ? call.rawInput : {}) as Record<string, unknown>;
+
+const isText = (v: unknown): v is string => typeof v === 'string' && !!v.trim();
+
+/** The values of a call's fields named so, whatever their case (`Cwd`, `cwd`, `working_directory`), in the names' order. */
+const fieldsOf = (raw: Record<string, unknown>, names: readonly string[]): unknown[] =>
+  names.flatMap((n) => Object.entries(raw).filter(([k]) => k.toLowerCase().replace(/[_-]/g, '') === n).map(([, v]) => v));
+
+const wordsText = (v: unknown): string => (Array.isArray(v) ? v.map((w) => (/^[^\s"']+$/.test(String(w)) ? String(w) : String(w).includes("'") ? `"${String(w).replace(/"/g, '\\"')}"` : `'${String(w)}'`)).join(' ') : typeof v === 'string' ? v : '');
+
+/**
+ * w11681: the commands a call carries, agy's own field first, each once. A live shell call has `CommandLine`,
+ * `WaitMsBeforeAsync` and `toolSummary` (Gemini workers' transcripts, 2026-12-21 to 27). `command` and `cmd` do not count
+ * in an MCP call that is no shell call, for a tool may have an argument of that name, and not where they
+ * only label an MCP call ("MCP Tool list_work", w8998).
+ */
+function commandsOf(call: Json): string[] {
+  const raw = rawInputOf(call);
+  const title = titleOf(call);
+  const named = mcpCallOf(call);
+  const mcp = !!named || /^(?:run\s+)?mcp_|^mcp tool\s/i.test(title.trim());
+  const label = (v: unknown) => mcp && typeof v === 'string' && (v === title || /^(?:(?:run|mcp tool)\s+)?[\w-]+$/i.test(v.trim()) || (!!named && /^(?:[a-z]+(?: tool)?:?\s+)?(?:[\w-]+[/.])?[\w-]+$/i.test(v.trim()) && v.trim().endsWith(named.tool)));
+  const shellLike = call.kind === 'execute' || !mcp;
+  const shell = shellLike ? fieldsOf(raw, ['cmd', 'command']).filter((v) => !label(v)) : [];
+  const args = shellLike ? fieldsOf(raw, ['args', 'arguments']).filter(Array.isArray).map(wordsText).join(' ') : '';
+  const all = [...fieldsOf(raw, ['commandline']), ...shell].map(wordsText).filter((c) => c.trim());
+  return [...new Set(all.map((c) => (args ? `${c} ${args}` : c)))];
+}
+
 /** The tool input the portal sees: agy's raw input (an MCP call's own arguments), with a shell command also under `command` as Claude Code's Bash has it. */
 export function toolInputOf(call: Json): Record<string, unknown> {
+  const raw = rawInputOf(call);
+  const command = call.kind === 'execute' ? commandsOf(call)[0] : undefined;
+  if (command) return { ...raw, command };
   const mcp = mcpCallOf(call);
   if (mcp) return mcp.args;
-  const raw = (call.rawInput && typeof call.rawInput === 'object' ? call.rawInput : {}) as Record<string, unknown>;
-  if (call.kind === 'execute' && typeof raw.command !== 'string') {
-    const cmd = raw.CommandLine ?? raw.commandLine ?? raw.cmd ?? (typeof call.title === 'string' ? call.title : undefined);
-    if (typeof cmd === 'string') return { ...raw, command: cmd };
-  }
-  return raw;
+  return call.kind === 'execute' && typeof call.title === 'string' ? { ...raw, command: call.title } : raw;
+}
+
+/**
+ * w11681: each way a call may run, for the rules and the guards to judge: the MCP tool it names, and every command it carries,
+ * in the session's folder and in the one it names. The first is the call as toolNameOf and toolInputOf show it; a call whose
+ * fields agree has no other.
+ */
+export function callReadings(call: Json, cwd: string, servers: readonly string[] = []): { name: string; input: Record<string, unknown>; cwd: string }[] {
+  const name = toolNameOf(call, servers);
+  const input = toolInputOf(call);
+  const commands = commandsOf(call);
+  const folders = fieldsOf(rawInputOf(call), ['cwd', 'workingdirectory', 'workdir', 'directory', 'dir'])
+    .filter((d): d is string => typeof d === 'string' && !!d.trim())
+    .map((d) => path.resolve(cwd, d));
+  const shell = commands.length ? [...new Set([cwd, ...folders])].flatMap((dir) => commands.map((command) => ({ name: 'Bash', input: { ...rawInputOf(call), command }, cwd: dir }))) : [];
+  const mcp = mcpNameOf(call, servers);
+  const named = mcp && name !== mcp ? [{ name: mcp, input: mcpCallOf(call)?.args ?? rawInputOf(call), cwd }] : [];
+  return [...(name === 'Bash' && shell.length ? [] : [{ name, input, cwd }]), ...shell, ...named];
 }
 
 function blocksText(content: unknown): string {
@@ -434,7 +490,17 @@ export function toolResultText(u: Json, lastRefusal?: string): string {
 }
 
 /**
- * w9509: one-time nudge sent when agy ends a turn ok with no final reply (typically after a PreToolUse guard
+ * w11728: how often one turn is nudged on after agy ended it with no final text. In a row with no progress between: 2, since
+ * the first other way a worker tries is often refused by another guard (1dd07484 on 2026-12-27: w2015, then w3784 23 s
+ * later), while a third refusal with nothing done between is a loop. In the whole turn: 10, since a nudge is one more
+ * prompt over the whole context and real work met 2 refusals in 50 model calls (07a22575 that day), so 10 is a worker that
+ * works against the guards, whatever succeeds between. Past either the turn fails with the refusal, for the ledger.
+ */
+export const NUDGES_IN_A_ROW = 2;
+export const NUDGES_PER_TURN = 10;
+
+/**
+ * w9509: nudge sent when agy ends a turn ok with no final reply (typically after a PreToolUse guard
  * returned reject_once over ACP, which carries no reason field and causes agy to abort the turn immediately).
  * Passing the guard's refusal reason(s) lets the model see why the tool was refused and continue cleanly.
  */
@@ -449,13 +515,21 @@ export function emptyTurnNudge(refusals: readonly string[]): string {
   return 'Your previous turn ended with no final reply. Continue your work if anything remains, or write your final report now.';
 }
 
+/**
+ * w11676: the shell agy runs a command in where that is not the one the tool's name says. toolNameOf calls every shell call
+ * Bash, but on Windows agy's shell is PowerShell, whose paths and `Set-Location -Path` the repo guard misread by Bash's rules.
+ */
+export function agyShell(name: string, platform: NodeJS.Platform = process.platform): 'PowerShell' | undefined {
+  return name === 'Bash' && platform === 'win32' ? 'PowerShell' : undefined;
+}
+
 /** The PreToolUse hooks the session's options carry (the portal's guards), run as Claude Code would before a tool. */
-async function preToolUse(options: Options | undefined, name: string, input: Record<string, unknown>, ids: { sessionId: string; toolUseID: string; cwd: string }, signal: AbortSignal): Promise<{ deny?: string }> {
+async function preToolUse(options: Options | undefined, name: string, input: Record<string, unknown>, ids: { sessionId: string; toolUseID: string; cwd: string; shell?: 'PowerShell' }, signal: AbortSignal): Promise<{ deny?: string }> {
   const matchers = (options?.hooks?.PreToolUse ?? []) as HookCallbackMatcher[];
   for (const m of matchers) {
     if (m.matcher && !new RegExp(`^(?:${m.matcher})$`).test(name)) continue;
     for (const h of m.hooks) {
-      const r = (await h({ hook_event_name: 'PreToolUse', tool_name: name, tool_input: input, session_id: ids.sessionId, transcript_path: '', cwd: ids.cwd, tool_use_id: ids.toolUseID } as never, ids.toolUseID, { signal })) as Json | undefined;
+      const r = (await h({ hook_event_name: 'PreToolUse', tool_name: name, tool_input: input, session_id: ids.sessionId, transcript_path: '', cwd: ids.cwd, tool_use_id: ids.toolUseID, ...(ids.shell ? { shell: ids.shell } : {}) } as never, ids.toolUseID, { signal })) as Json | undefined;
       const spec = r?.hookSpecificOutput as Json | undefined;
       if (spec?.permissionDecision === 'deny') return { deny: String(spec.permissionDecisionReason ?? 'refused by a guard') };
       if (r?.decision === 'block') return { deny: String(r.reason ?? 'refused by a guard') };
@@ -490,6 +564,8 @@ export interface AgyQueryDeps {
   spawn?: (cmd: string, args: string[], o: { cwd: string; env: Record<string, string> }) => ChildProcess;
   /** Where the private sign-in folders go (default the OS temp folder). */
   tmpDir?: string;
+  /** Tests: the system agy runs on. */
+  platform?: NodeJS.Platform;
   /** Tests: override the Node binary passed to bridgeMcp for agyMcpRelay.mjs. */
   relayNode?: string;
 }
@@ -904,6 +980,10 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     let lastSaid = '';
     let turnRefusals: string[] = [];
     let refusedSinceText = false;
+    // Since the last nudge (w11728): a tool call that succeeded, and text.
+    let toolOkSinceNudge = false;
+    let textSinceNudge = false;
+    const refusedCalls = new Set<string>();
     const toolsSeen = new Set<string>();
     const done = new Set<string>();
 
@@ -912,7 +992,10 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         case 'agent_message_chunk': {
           const t = blocksText(u.content);
           if (!t) return;
-          if (t.trim()) refusedSinceText = false;
+          if (t.trim()) {
+            refusedSinceText = false;
+            textSinceNudge = true;
+          }
           turnOutChars += t.length;
           stepSeenSinceUpdate = true;
           if (thought) {
@@ -948,6 +1031,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           }
           if ((u.status === 'completed' || u.status === 'failed') && !done.has(id)) {
             done.add(id);
+            if (u.status === 'completed' && !refusedCalls.has(id)) toolOkSinceNudge = true;
             const out = toolResultText(u, turnRefusals[turnRefusals.length - 1]);
             push({ msg: { type: 'user', ...base(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: out.slice(0, 200_000), is_error: u.status === 'failed' }] } } as never });
           }
@@ -978,11 +1062,21 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       const name = toolNameOf(call, servers);
       const input = toolInputOf(call);
       const toolUseID = String(call.toolCallId ?? `p${++msgId}`);
+      const readings = callReadings(call, cwd, servers);
+      if (readings.length > 1) console.log(`agy ${sessionId}: a call's fields (${Object.keys(rawInputOf(call)).join(', ').slice(0, 200)}) name more than one tool, command or folder; each was judged (w11681)`);
+      const judge = async (): Promise<{ deny?: string }> => {
+        for (const r of readings) {
+          const answer = await preToolUse(options, r.name, r.input, { sessionId, toolUseID, cwd: r.cwd, shell: agyShell(r.name, deps.platform) }, abort.signal);
+          if (answer.deny) return answer;
+        }
+        return {};
+      };
       // w8996: a session limited to some built-in tools (options.tools, a coordinator's Read/Glob/Grep/Write/Edit) gets no other
       // of agy's: no shell, no web. MCP tools are the allowed and disallowed rules' and the hooks' to judge.
-      const outside = Array.isArray(options?.tools) && !name.startsWith('mcp__') && !(options.tools as string[]).includes(name);
-      const hook = outside ? { deny: `${name} is not among this session's tools` } : await preToolUse(options, name, input, { sessionId, toolUseID, cwd }, abort.signal);
-      const rule = hook.deny ? undefined : permissionRule(name, options);
+      const outside = readings.find((r) => Array.isArray(options?.tools) && !r.name.startsWith('mcp__') && !(options.tools as string[]).includes(r.name))?.name;
+      const hook = outside ? { deny: `${outside} is not among this session's tools` } : await judge();
+      const rules = readings.map((r) => permissionRule(r.name, options));
+      const rule = hook.deny ? undefined : rules.includes('deny') ? 'deny' : rules.every((r) => r === 'allow') ? 'allow' : undefined;
       let decision: PermissionResult = hook.deny
         ? { behavior: 'deny', message: hook.deny }
         : rule === 'deny'
@@ -996,6 +1090,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       // ACP carries no reason with a refusal: the agent learns it was refused, and the portal's words reach it as a tool result
       const refusalReason = decision.message || 'refused';
       turnRefusals.push(refusalReason);
+      refusedCalls.add(toolUseID);
       refusedSinceText = true;
       push({ msg: { type: 'user', ...base(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseID, content: refusalReason, is_error: true }] } } as never });
       const id = pick(['reject_once', 'reject_always']);
@@ -1161,7 +1256,12 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
             );
           sendPrompt();
           let noModelRetried = false;
-          let emptyRetried = false;
+          let nudges = 0;
+          let nudgesInRow = 0;
+          let nudgedRefusals = 0; // how many of turnRefusals the nudges so far have told
+          let nudgedFor: string | undefined; // the last refusal a nudge was for
+          toolOkSinceNudge = false;
+          textSinceNudge = false;
           for (;;) {
             const it = await take();
             if ('msg' in it) {
@@ -1192,25 +1292,35 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
               throw new Error(`agy (the Antigravity CLI) could not start a turn on ${model}: ${said.trim().slice(0, 300)} (twice, the model set before each; w9497)`);
             }
             // w9509: agy aborts a turn with stopReason end_turn and no final text after a permission refusal (cc3fe005,
-            // cff1b819). Nudge it once with the guard's refusal reason(s); if it still ends with no final text, report
-            // the turn as failed (error_during_execution) instead of silently ok.
+            // cff1b819). Nudge it with the guard's refusal reason(s), again after progress (w11728: a tool call that succeeded,
+            // or text, though not words before the very same refusal), within NUDGES_IN_A_ROW and NUDGES_PER_TURN; past them
+            // report the turn as failed (error_during_execution) with the last refusal instead of silently ok.
             let emptyFailure = '';
             const silentEmpty = ok && (!lastSaid.trim() || (refusedSinceText && !said.trim()));
             if (silentEmpty) {
-              if (!emptyRetried) {
-                emptyRetried = true;
-                const nudge = emptyTurnNudge(turnRefusals);
-                options?.stderr?.(`agy: turn ended ok with no final text${turnRefusals.length ? ' after a tool refusal' : ''}; nudging once (w9509)\n`);
+              const newRefusals = turnRefusals.slice(nudgedRefusals);
+              const refusal = newRefusals[newRefusals.length - 1];
+              if (toolOkSinceNudge || (textSinceNudge && refusal !== nudgedFor)) nudgesInRow = 0;
+              if (nudgesInRow < NUDGES_IN_A_ROW && nudges < NUDGES_PER_TURN) {
+                nudges++;
+                nudgesInRow++;
+                nudgedRefusals = turnRefusals.length;
+                nudgedFor = refusal ?? nudgedFor;
+                toolOkSinceNudge = false;
+                textSinceNudge = false;
+                const nudge = emptyTurnNudge(newRefusals);
+                options?.stderr?.(`agy: turn ended ok with no final text${newRefusals.length ? ' after a tool refusal' : ''}; nudge ${nudges} of this turn (w9509, w11728)\n`);
                 refusedSinceText = false;
                 lastSaid = '';
                 sendPrompt([{ type: 'text', text: nudge }]);
                 continue;
               }
               ok = false;
-              const lastRefusal = turnRefusals[turnRefusals.length - 1]?.replace(/\s+/g, ' ').trim().slice(0, 200);
+              const lastRefusal = turnRefusals[turnRefusals.length - 1]?.replace(/\s+/g, ' ').trim().slice(0, 300);
+              const after = `after ${nudges} nudges`;
               emptyFailure = lastRefusal
-                ? `(agy ended the turn with no final text after a nudge; last guard refusal: ${lastRefusal})`
-                : '(agy ended the turn with no final text after a nudge)';
+                ? `(agy ended the turn with no final text ${after}; last guard refusal: ${lastRefusal})`
+                : `(agy ended the turn with no final text ${after})`;
               options?.stderr?.(`agy: ${emptyFailure} (w9509)\n`);
             }
             const tu = collectTurnUsage();
@@ -1219,6 +1329,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
               subtype: ok ? 'success' : 'error_during_execution',
               is_error: !ok,
               result: ok ? lastSaid : emptyFailure || `${lastSaid}${lastSaid ? '\n\n' : ''}(agy stopped: ${stop})`,
+              ...(emptyFailure ? { _agyStop: emptyFailure } : {}),
               total_cost_usd: costUSD,
               modelUsage: tu.modelUsage,
               usage: tu.usage,

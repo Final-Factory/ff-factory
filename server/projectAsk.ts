@@ -49,7 +49,7 @@ export class ProjectAsks {
       attempt: (k) => this.retry(k),
       onSent: (k) => this.delivered(k.id, k.data),
       onGivenUp: (k) =>
-        d.send(k.data.askerSession, answerLine({ id: k.id, project: k.data.project.name, problem: `It was NEVER delivered and is no longer kept: ${k.why}. The question was: ${k.data.question.slice(0, 600)}` })),
+        d.send(k.data.askerSession, answerLine({ id: k.id, project: k.data.project.name, projectId: k.data.project.id, problem: `It was NEVER delivered and is no longer kept: ${k.why}. The question was: ${k.data.question.slice(0, 600)}` })),
       now: d.now,
       later: d.later,
       log: d.log,
@@ -124,11 +124,19 @@ export class ProjectAsks {
       }
       if (reply?.done) {
         this.d.log?.(`w8936: ask_project ${q.id}: ${q.project.id} answered (${reply.text.length} characters)`);
-        return finish(answerLine({ id: q.id, project: q.project.name, text: reply.text || '(an empty reply)' }));
+        return finish(answerLine({ id: q.id, project: q.project.name, projectId: q.project.id, text: reply.text || '(an empty reply)' }));
       }
       if (this.now() >= q.until) {
         this.d.log?.(`w8936: ask_project ${q.id}: no answer from ${q.project.id} in time`);
-        return finish(answerLine({ id: q.id, project: q.project.name, problem: `Its orchestrator did not finish a turn on it in ${Math.round(ASK_WAIT_MS / 60_000)} minutes${reply?.text ? `; what it had said so far: ${reply.text.slice(0, 600)}` : ''}. Answer your person with what you know, or ask again later.` }));
+        return finish(
+          answerLine({
+            id: q.id,
+            project: q.project.name,
+            projectId: q.project.id,
+            problem: `Its orchestrator did not finish a turn on it in ${Math.round(ASK_WAIT_MS / 60_000)} minutes${reply?.text ? ' (partial text below)' : ''}. Answer your person with what you know, or ask again later.`,
+            ...(reply?.text ? { partial: reply.text } : {}),
+          }),
+        );
       }
       later(() => void step(), ASK_POLL_MS);
     };

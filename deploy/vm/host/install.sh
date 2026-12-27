@@ -413,7 +413,7 @@ if [ "$VM_DISK_MODE" = zvol ] && [ -n "$VM_ZFS_MOUNTPOINT" ] && zfs list -H "$VM
   run_cmd zfs set mountpoint="$VM_ZFS_MOUNTPOINT" "$VM_ZVOL_PARENT"
 fi
 if [ "$disk_exists" = yes ]; then
-  log "the disk exists ($disk): left as it is (never overwritten; grow it by hand)"
+  log "the disk exists ($disk): left as it is (never overwritten; vm-grow-disk.sh grows it)"
 else
   img="ubuntu-$VM_OS_VERSION-server-cloudimg-amd64.img"
   url="https://cloud-images.ubuntu.com/releases/$VM_OS_RELEASE/release"

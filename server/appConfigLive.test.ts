@@ -35,8 +35,18 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'hostGuard.cleanup.everyMinutes': 45,
   'hostGuard.cleanup.softFreeGB': 70,
   'hostGuard.cleanup.mediaDays': 9,
+  'retention.days': 45,
+  'retention.delete': true,
+  'retention.deleteOnComputers': true,
+  'retention.batchMB': 100,
+  'retention.batchFiles': 50,
+  'dataGuard.retainDays': 30,
+  'dataGuard.pruneAtUsedPercent': 80,
+  'dataGuard.deleteChats': false,
+  'dataGuard.movePauseDays': 3,
   'machines.cleanup.everyMinutes': 45,
   'machines.cleanup.softFreeGB': 70,
+  'machines.cleanup.steadySlotTrim': 'off',
   'hostGuard.cleanup.staleOutput': { tempHours: 12 },
   'machines.cleanup.staleOutput': { tempHours: 12 },
   usagePollMinutes: 30,
@@ -48,12 +58,15 @@ const SAMPLES: Record<SettableKey, unknown> = {
   machineLinkTailnet: 'off',
   agentAccount: 'on',
   movedAwayWorkers: 'on',
+  cardReview: 'log',
   moveRescue: { default: 'warn' },
   checkoutPin: { machines: { lothdesktop: 'warn' } },
   portalSsh: { machines: { lothdesktop: 'enforce' } },
   tmpWriteFence: 'warn',
   ffuSlotFence: 'warn',
+  guardErrors: 'warn',
   junctionRmFence: 'warn',
+  opsReadOnlyGuard: 'off',
   lostCheckIns: 'warn',
   lightSweepLeft: 'off',
   ciQueueConflicts: 'off',
@@ -63,12 +76,14 @@ const SAMPLES: Record<SettableKey, unknown> = {
   ciEarlyConflictFront: 5,
   ciFreshRecheckMax: 1,
   ciClashCheck: 'off',
+  ciStaleFilesCheck: 'off',
   lightFolderCap: { machines: { lothdesktop: 20 } },
   folderSaves: 'warn',
   looseAttachments: 'on',
   privacyGuards: false,
   'claudeAccounts.dispatcher': 'pool:ben',
   'machines.githubFromVault': true,
+  'machines.githubVaultOnly': true,
   'machines.activityPause.enabled': true,
   'machines.activityPause.idleMinutes': 30,
   'machines.personPlay.enabled': false,
@@ -116,6 +131,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'placement.minPriority': { m3: 'high' },
   'placement.spillAtPercent': 80,
   'placement.exclusions': 'enforce',
+  'placement.openPrLimit': { 'Final-Factory/ffu': 30 },
   'orchestrator.compactAtTokens': 200000,
   'orchestrator.compactAtTurnUsd': 5,
   'orchestrator.compactIdleSeconds': 300,
@@ -143,7 +159,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
 };
 
 /** Keys that take a machine id (they are kept per machine). */
-const PER_MACHINE = (k: SettableKey) => k === 'machines.githubFromVault' || k.startsWith('machines.activityPause.') || k.startsWith('machines.personPlay.') || (k.startsWith('machines.cleanup.') && k !== 'machines.cleanup.staleOutput');
+const PER_MACHINE = (k: SettableKey) => k === 'machines.githubFromVault' || k === 'machines.githubVaultOnly' || k.startsWith('machines.activityPause.') || k.startsWith('machines.personPlay.') || (k.startsWith('machines.cleanup.') && k !== 'machines.cleanup.staleOutput');
 
 const freshConfig = () => ({ voice: { vocabulary: [], ttsVoice: 'af_heart', device: 'auto' }, hostGuard: { cleanup: {} }, protectedPaths: ['C:/live/game'], sandboxRoot: 'F:/ffsb', standingRoot: 'F:/ffsb/_agents', dataDir: 'C:/app/data', repo: { basePath: 'C:/ffsb/_base' }, worker: {}, orchestrator: {} }) as unknown as Config;
 

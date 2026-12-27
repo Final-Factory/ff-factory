@@ -45,10 +45,11 @@ import { needsAwayText } from './availability.ts';
 import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Requester, type SessionInfo, type WorkItem } from './types.ts';
 import { agentState, comesBackByItself, holdsSandbox, hostFailureText } from './agentState.ts';
 import { isFetchingDetail } from './attachments.ts';
-import { gatesName, gatesOf, onRequest, waitElsewhere } from './blockers.ts';
+import { clearedByHand, gatesName, gatesOf, onRequest, resumeComing, waitElsewhere } from './blockers.ts';
 import { admitsPriority, ffuMissingText, ffuSlotsPass, holdLetsThrough, isFfuCargoWork, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
 import type { QueueWait } from './queueWaits.ts';
 import { lostLine, lostStands } from './lostCheckIn.ts';
+import { CARD_PENDING_MS, cardHeld } from './cardReview.ts';
 
 export type WorkLiveState = 'working' | 'sleeping' | 'waiting' | 'queued' | 'blocked' | 'paused' | 'followup' | 'stalled';
 export const WORK_LIVE_STATES: readonly WorkLiveState[] = ['working', 'sleeping', 'waiting', 'queued', 'blocked', 'paused', 'followup', 'stalled'];
@@ -99,6 +100,8 @@ export interface WorkLive {
   backlog?: boolean;
   /** w5577: the hand-up's card: its person files or drops the follow-ups with one click (WorkHandedUp.card). */
   handUpCard?: boolean;
+  /** w11569: Working: its question is being checked by the project's orchestrator before a person sees it. */
+  inReview?: boolean;
 }
 
 /**
@@ -159,6 +162,8 @@ export interface WorkLiveFacts {
   agentRoom?: readonly string[];
   /** Computers that take no work now (shared/availability.ts): offline past the blip grace, or paused. */
   away?: Readonly<Record<string, 'offline' | 'paused'>>;
+  /** w11625: why a computer takes no message this moment ("m3 is being updated", "m3 is offline"), or undefined; unlike `away`, at once. */
+  notNow?: (machineId: string) => string | undefined;
   /**
    * Computers with room that a placement hold keeps work off (w1089), with who and why: a Queued request says so. `except`
    * (w6876): the requests the hold lets through, for which that computer is room.
@@ -266,8 +271,18 @@ export function holdsOf(sessionId: string, items: readonly WorkItem[], byId?: Re
 const NEEDS_PERSON =
   /\b(needs?|waiting (for|on)|blocked on) (your|a person'?s|a human'?s|the (user|owner|requester)'?s|human|their|his|her|ben'?s|lothsahn'?s) (decision|input|approval|answer|confirmation|go-?ahead|ok|call)\b|\b(please|can you|could you|should I) (decide|confirm|approve|choose|pick|tell me)\b|\bdecision needed\b|\bwhich (option|one) (do you|should)\b|\?\s*$/i;
 
-/** Whether a worker's last report ends asking a person to decide (its tail, as the cleanup reads reports). */
-export const asksAPerson = (report: string | undefined) => !!report && NEEDS_PERSON.test(report.trim().slice(-600));
+/**
+ * w11728: a turn agy ended with no final text again and again, after its nudges ran out (server/agyQuery.ts); the result
+ * carries the last guard refusal, whose words are the guard's, never the worker's.
+ */
+const AGY_SILENT_END = /^stopped: error_during_execution: (\(agy ended the turn with no final text .*)/;
+export const agySilentEnd = (result: string | undefined) => AGY_SILENT_END.exec((result ?? '').trim())?.[1];
+
+/**
+ * Whether a worker's last report ends asking a person to decide (its tail, as the cleanup reads reports). Never a guard's
+ * refusal quoted in a silent end ("this needs a person's approval", w11728): the worker asked nobody anything.
+ */
+export const asksAPerson = (report: string | undefined) => !!report && !agySilentEnd(report) && NEEDS_PERSON.test(report.trim().slice(-600));
 
 /**
  * The line of a report's end that asks the person (w1868: "17e0097f stopped asking for a decision" never said which): the
@@ -796,10 +811,11 @@ export function answerAfter(items: readonly Pick<WorkItem, 'id' | 'notes' | 'nee
     if (!best || Date.parse(c.at) > Date.parse(best.at)) best = c;
   };
   for (const x of items) {
-    const note = [...(x.notes ?? [])].reverse().find((n) => after(n.at) && people.has(personKey(n.by)));
+    const note = [...(x.notes ?? [])].reverse().find((n) => n.own !== false && after(n.at) && people.has(personKey(n.by)));
     if (note) take({ on: x.id, by: note.by, at: note.at, note: note.text });
     const a = x.needsYou?.answered;
-    if (a && (!share || questionShareKey(x.needsYou!.key) === share) && after(a.at) && people.has(personKey(a.by))) {
+    // w11569: never what their orchestrator answered for them, whose name begins with theirs.
+    if (a && !a.orchestrator && (!share || questionShareKey(x.needsYou!.key) === share) && after(a.at) && people.has(personKey(a.by))) {
       // Its words: the note it was answered with, on the request it was answered on (kept a moment before the answer).
       const on = items.find((i) => i.id === (a.on ?? x.id));
       const words = [...(on?.notes ?? [])].reverse().find((n) => after(n.at) && Date.parse(n.at) <= Date.parse(a.at) && people.has(personKey(n.by)));
@@ -831,10 +847,12 @@ export function personWaitSettled(w: Pick<WorkItem, 'notes' | 'needsYou' | 'prs'
   // w4238: an owner's answer for the owner it waited on (w3606) settles it as theirs would (`for`): before, w4196, w4216
   // and w4125 kept showing "Waiting on input on Ben" after lothsahn answered, until the worker reported again.
   const answers = (x: { by: string; for?: string[] }) => people.has(personKey(x.by)) || (x.for ?? []).some((p) => people.has(personKey(p)));
-  const note = partial ? undefined : [...(w.notes ?? [])].reverse().find((n) => after(n.at) && answers(n) && !by?.elsewhere(Date.parse(n.at) || 0));
+  const note = partial ? undefined : [...(w.notes ?? [])].reverse().find((n) => n.own !== false && after(n.at) && answers(n) && !by?.elsewhere(Date.parse(n.at) || 0));
   if (note) return `${note.by} answered it with a note at ${minute(note.at)}`;
   const a = w.needsYou?.answered;
   const theirs = !by || !w.needsYou?.worker || w.needsYou.worker === by.id;
+  // w11569: its project's orchestrator answered it, sent it back or closed it in the review: it waits on nobody.
+  if (a?.orchestrator && theirs && after(a.at)) return `${a.by} settled it in the card review at ${minute(a.at)}`;
   if (a && theirs && after(a.at) && answers(a)) return `${a.by} answered it at ${minute(a.at)}`;
   const named = prsNamedIn(line);
   const pr = (w.prs ?? []).find((p) => p.state === 'merged' && named.has(p.number) && after(p.at));
@@ -858,7 +876,7 @@ function sharedCiGates(w: WorkItem, workers: readonly SessionInfo[], items: Iter
 }
 
 /** Blocked on a thing (w643): the gates it records, each named, with what the first waits for and who set it. */
-function blockedLive(gates: readonly NonNullable<WorkItem['blocked']>[], now: number, where = '', unread?: (id: string) => string | undefined): WorkLive {
+function blockedLive(w: Pick<WorkItem, 'requestedBy'>, gates: readonly NonNullable<WorkItem['blocked']>[], now: number, where = '', unread?: (id: string) => string | undefined): WorkLive {
   const first = gates[0];
   const more = gates.length > 1 ? `; also ${gates.slice(1).map((g) => g.what).join('; ')}` : '';
   // w1094: what the blocker watch last read of a CI gate's checks, so a gate that is still open says why.
@@ -869,7 +887,11 @@ function blockedLive(gates: readonly NonNullable<WorkItem['blocked']>[], now: nu
   const lost = gates.map((g) => (g.kind === 'request' && g.ref ? unread?.(g.ref) : undefined)).find(Boolean);
   const held = gates.find((g) => g.kind === 'deploy' && g.held)?.held;
   const hold = held ? `${held.text} (since ${ago(held.at, now)}): ` : '';
-  return { state: 'blocked', why: `${hold}${first.what}${more} (since ${ago(first.at, now)}, set by ${first.by})${where}${ci}${lost ? `; ${lost}, so it keeps waiting` : ''}`, waitsOn: gates.map((g) => gatesName([g], now)) };
+  // w11654: a hold nothing clears by itself names who can, so it is not forgotten.
+  const who = `${w.requestedBy.displayName}'s orchestrator`;
+  const byHand = gates.filter(clearedByHand);
+  const hand = byHand.length ? `; ${byHand.map((g) => (g.kind === 'lock' && g.ref) || g.what).join(', ')} never clears by itself: ${who}, the dispatcher or ${w.requestedBy.displayName} must clear it` : '';
+  return { state: 'blocked', why: `${hold}${first.what}${more} (since ${ago(first.at, now)}, set by ${first.by})${where}${ci}${lost ? `; ${lost}, so it keeps waiting` : ''}${hand}`, waitsOn: gates.map((g) => (clearedByHand(g) ? `${who} or the dispatcher to clear ${(g.kind === 'lock' && g.ref) || g.what}` : gatesName([g], now))) };
 }
 
 /** w7751: a gate's Blocked line, with the follow-ups its worker handed up that still wait to be filed. */
@@ -1227,8 +1249,21 @@ export function canonicalPerson(name: string, people: readonly { userId: string;
   return /^[a-z]/.test(shown) ? shown[0].toUpperCase() + shown.slice(1) : shown;
 }
 
+/** w11569: a request whose question its project's orchestrator still checks waits on no person yet: Working, on that orchestrator. */
+function inReviewLive(w: WorkItem, f: WorkLiveFacts, l: WorkLive | undefined): WorkLive | undefined {
+  if (l?.state !== 'waiting' || l.outside || l.orchestrator || l.handUpCard) return l;
+  const s = l.worker ? f.session(l.worker) : undefined;
+  if (s?.status === 'waiting_permission') return l;
+  const d = s?.waitingOn;
+  // Declared, and its card not made yet (the turn's end makes it): a minute at most, so a lost one still shows.
+  const coming = !!d && d.review === 'pending' && f.now - (Date.parse(d.at) || 0) < CARD_PENDING_MS + Math.max(0, (Date.parse(s!.lastActivityAt) || 0) - (Date.parse(d.at) || 0)) && w.needsYou?.key !== `declared:${s!.id}:${d.at}`;
+  if (!cardHeld(w) && !coming) return l;
+  const by = w.cardReview?.state === 'held' ? `${w.cardReview.reviewer.displayName}'s orchestrator` : "the project's orchestrator";
+  return { state: 'working', inReview: true, why: `its question is being checked by ${by} before anyone sees it` };
+}
+
 function workLiveRaw(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string) => Holds): WorkLive | undefined {
-  const l = workLiveOf(w, f, holdsFor);
+  const l = inReviewLive(w, f, workLiveOf(w, f, holdsFor));
   const m = w.awayMove;
   if (!l || !m || f.now - Date.parse(m.at) > AWAY_MOVE_SHOWN_MS) return l;
   return { ...l, why: `${l.why}; ${m.line} at ${m.at.slice(11, 16)} UTC (w2544)` };
@@ -1405,7 +1440,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // Blocked on its gates (w754): a request that waits on other requests or pull requests is Blocked, whatever check-ins its
   // worker left behind (w750 showed "Working" for an hour while its worker polled gh every 20 minutes). Nothing a worker
   // polls moves a gate. A job it runs meanwhile (CI, a build) is still work.
-  if (w.status === 'blocked' && gates.length && !(coming && coming.a.kind === 'job')) return withHandUp(blockedLive(gates, f.now, '', f.unread), handUp);
+  if (w.status === 'blocked' && gates.length && !(coming && coming.a.kind === 'job')) return withHandUp(blockedLive(w, gates, f.now, '', f.unread), handUp);
 
   // w6768: its worker's own check-in came due and nothing could deliver it (the worker gone, or its computer away past the
   // grace): Stalled with that reason, not Sleeping, "stopped until its check-in" or "Merged, follow-up pending", until a
@@ -1428,8 +1463,9 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   }
 
   // A message to one of its workers waits in the send queue: for a free slot (Queued) or for its machine (Blocked).
-  const held = serving.map((s) => ({ s, why: f.queuedSend?.(s.id) ?? s.queuedSend, on: s.queuedOn })).find((x) => x.why);
-  if (held?.on === 'machine') return { state: 'blocked', why: `a message to ${held.s.id} waits for its machine (${held.why})`, waitsOn: [held.s.machineId ?? 'its machine'] };
+  // w11621: not one marked "do not resume": its kept messages hold nothing up.
+  const held = serving.filter((s) => !s.noResume).map((s) => ({ s, why: f.queuedSend?.(s.id) ?? s.queuedSend, on: s.queuedOn })).find((x) => x.why);
+  if (held?.on === 'machine') return { state: 'blocked', why: `a message to ${held.s.id} waits for its machine (${held.why})`, waitsOn: [/\bexclusive bench ticket \(.*\)/s.exec(held.why ?? '')?.[0] ?? held.s.machineId ?? 'its machine'] };
   // w1094: a worker resumed after its sandbox went to other work waits for a sandbox on its machine: Queued, named so.
   if (held) {
     const why = `a message to ${held.s.id} waits for a ${/^(no sandbox on|being placed again|its branch )/.test(held.why ?? '') ? 'sandbox on its machine' : 'free agent slot'} (${held.why})`;
@@ -1443,8 +1479,17 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
     return elsewhere.length ? { state: 'queued', why: `${why}, but ${elsewhere.join(', ')} ${elsewhere.length > 1 ? 'have' : 'has'} ${kind === 'agent' ? 'an agent slot' : 'room'}: it should move there (w2046)`, roomOn: elsewhere } : { state: 'queued', why };
   }
 
+  // w11625: its gate cleared and the resume has not reached its worker (its computer was updating, or its link dropped with the
+  // message on it): the sweep sends it again by itself. Past RESUME_LATE_MS, or once the sweep gave up, it is Stalled below.
+  const late = serving.filter((s) => !s.noResume).map((s) => ({ s, r: resumeComing(w, s, f.now) })).find((x) => x.r);
+  if (late) {
+    const on = late.s.machineId ?? 'its computer';
+    const why = (late.s.machineId && f.notNow?.(late.s.machineId)) ?? `the message has not reached it on ${on}`;
+    return { state: 'blocked', why: `its wait cleared ${ago(late.r!.first ?? late.r!.at, f.now)} and ${late.s.id} is being resumed, but ${why}: FF Factory sends it again by itself (w11625)`, waitsOn: [on] };
+  }
+
   // Blocked on a thing (w643): the blocker it records.
-  if (w.status === 'blocked' && gates.length) return blockedLive(gates, f.now, '', f.unread);
+  if (w.status === 'blocked' && gates.length) return blockedLive(w, gates, f.now, '', f.unread);
 
   // Not decided yet: the dispatcher has it (its [work request] went out when it was filed or reopened). w2217: past the bound
   // it was offered again (Orchestrators.undecidedBound); still undecided UNDECIDED_STALL_MS after that, it is Stalled.
@@ -1489,7 +1534,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // w10691: its worker waits on the CI of a pull request it shares with another request, and recorded the wait only there
   // (w10385 beside w10547 on ffu#3196 on 2026-12-23): the wait's end wakes the worker for both, so both are Blocked on it.
   const shared = sharedCiGates(w, workers, f.ledger?.near(workers.map((s) => s.id)) ?? f.items);
-  if (shared) return blockedLive(shared.gates, f.now, ` (recorded on ${shared.id}, the same worker's and pull request's)`, f.unread);
+  if (shared) return blockedLive(w, shared.gates, f.now, ` (recorded on ${shared.id}, the same worker's and pull request's)`, f.unread);
 
   // The cleanup stalled it: its own reason, which says more than anything derived here (w418: kept as it is).
   // w10691: not while its worker's wait on another of its requests is open (used below, after a wait on a person).
@@ -1532,7 +1577,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   if (orchLate) return orchestratorLive(w, orchLate.s.id, orchLate.l.line);
 
   // w10691: its worker waits on another of its requests, whose gate's end resumes it for this one too.
-  if (elsewhere) return blockedLive(gatesOf(elsewhere), f.now, ` (recorded on ${elsewhere.id}, which the same worker holds and which resumes it)`, f.unread);
+  if (elsewhere) return blockedLive(elsewhere, gatesOf(elsewhere), f.now, ` (recorded on ${elsewhere.id}, which the same worker holds and which resumes it)`, f.unread);
 
   // Merged, follow-up pending: its pull requests merged, none is open, and the request is still open.
   const prs = w.prs ?? [];

@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BenchLock, BenchPriority, BenchQueueReport, CrashHoldMark, NoTimedRuns, TimedAskMark } from '../shared/types.ts';
-import type { WorkBars } from '../shared/workSettings.ts';
+import type { ShellBars } from '../shared/workSettings.ts';
 import type { TimedAskState } from '../server/timedAsk.ts';
 import { pidAlive } from './pids.ts';
 import { benchQueueDir, queueTickets, type QueueTicket } from './benchQueue.ts';
@@ -79,7 +79,7 @@ export function readBenchQueue(root: string | undefined, alive: (pid: number) =>
  * `no_timed_runs` {why, elsewhere} (w1861): this machine takes no timed runs, so bench_queue.py refuses every exclusive
  * ticket here and names the machines in `elsewhere`. Errors are logged, never thrown: the queue then goes on in its old order.
  */
-export function writeBenchPriorities(root: string | undefined, sessions: Record<string, BenchPriority>, at = new Date(), singleWorker?: boolean, noTimedRuns?: NoTimedRuns, timedAsk?: TimedAskMark, passed?: Record<string, PassedMark>, placed?: Record<string, string>, workBars?: WorkBars): string | undefined {
+export function writeBenchPriorities(root: string | undefined, sessions: Record<string, BenchPriority>, at = new Date(), singleWorker?: boolean, noTimedRuns?: NoTimedRuns, timedAsk?: TimedAskMark, passed?: Record<string, PassedMark>, placed?: Record<string, string>, workBars?: ShellBars): string | undefined {
   if (!root) return undefined;
   const dir = benchQueueDir(benchLockDir(root));
   const file = path.join(dir, 'priorities.json');
@@ -95,7 +95,7 @@ export function writeBenchPriorities(root: string | undefined, sessions: Record<
     // w2413: `placed` {session: sandbox}, where each worker session runs now: bench_queue.py own_sandboxes lets that
     // sandbox's editor ride along with the session's exclusive ticket (a worker placed again elsewhere, a timed_run ticket)
     const where = placed && Object.keys(placed).length ? { placed } : {};
-    // w9771: `work_bars` {noBuildWork?, noLoadTests?, noGpuWork?}: this machine's active work settings, enforced by sandboxGuard.
+    // w9771: `work_bars` {noBuildWork?, noLoadTests?, noGpuWork?, noPlayers?}: this machine's active work settings and its no-players hold (w11617), enforced by sandboxGuard.
     const bars = workBars && Object.keys(workBars).length ? { work_bars: workBars } : {};
     fs.writeFileSync(tmp, JSON.stringify({ at: at.toISOString(), ...marks, ...(noTimedRuns ? { no_timed_runs: noTimedRuns } : {}), ...(timedAsk ? { timed_ask: timedAsk } : {}), ...kept, ...where, ...bars, sessions }));
     fs.renameSync(tmp, file);
@@ -106,17 +106,18 @@ export function writeBenchPriorities(root: string | undefined, sessions: Record<
   }
 }
 
-/** w9771: this machine's active work settings (noBuildWork, noLoadTests, noGpuWork) in priorities.json, or undefined. */
-export function readWorkBars(root: string | undefined): WorkBars | undefined {
+/** w9771: this machine's active work settings (noBuildWork, noLoadTests, noGpuWork) and no-players hold (w11617) in priorities.json, or undefined. */
+export function readWorkBars(root: string | undefined): ShellBars | undefined {
   if (!root) return undefined;
   try {
-    const d = JSON.parse(fs.readFileSync(path.join(benchQueueDir(benchLockDir(root)), 'priorities.json'), 'utf8')) as { work_bars?: WorkBars };
+    const d = JSON.parse(fs.readFileSync(path.join(benchQueueDir(benchLockDir(root)), 'priorities.json'), 'utf8')) as { work_bars?: ShellBars };
     const wb = d.work_bars;
     if (!wb || typeof wb !== 'object') return undefined;
-    const out: WorkBars = {};
+    const out: ShellBars = {};
     if (typeof wb.noBuildWork === 'string' && wb.noBuildWork.trim()) out.noBuildWork = wb.noBuildWork;
     if (typeof wb.noLoadTests === 'string' && wb.noLoadTests.trim()) out.noLoadTests = wb.noLoadTests;
     if (typeof wb.noGpuWork === 'string' && wb.noGpuWork.trim()) out.noGpuWork = wb.noGpuWork;
+    if (typeof wb.noPlayers === 'string' && wb.noPlayers.trim()) out.noPlayers = wb.noPlayers;
     return Object.keys(out).length ? out : undefined;
   } catch {
     return undefined;

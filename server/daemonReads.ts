@@ -84,7 +84,15 @@ export const HOST_READ_ALLOW = ['devdrive.json', 'moved.json'];
  * on every agent's PATH (FF_PINNED_RUST_BIN), and rustc loads librustc_driver from its lib folder, so without it `rustc -V`
  * aborted in every fenced agent on m5 (dyld: file system sandbox blocked open()). Code only, no secret; read and run only.
  */
-export const FENCE_READ_ALLOW = [...DAEMON_READ_ALLOW.filter((p) => !p.startsWith('update/')), 'update', 'gh-app/bin', 'unity-mcp', 'rpc', DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER, DAEMON_AGY_FOLDER, DAEMON_SHELLCHECK_FOLDER, DAEMON_GITLEAKS_FOLDER, AGENT_PYTHON_FOLDER, DAEMON_RUST_FOLDER];
+export const PINNED_TOOL_FOLDERS: readonly string[] = [DAEMON_NODE_FOLDER, DAEMON_PYTHON_FOLDER, DAEMON_GIT_LFS_FOLDER, DAEMON_UV_FOLDER, DAEMON_GH_FOLDER, DAEMON_AGY_FOLDER, DAEMON_SHELLCHECK_FOLDER, DAEMON_GITLEAKS_FOLDER, AGENT_PYTHON_FOLDER, DAEMON_RUST_FOLDER];
+export const FENCE_READ_ALLOW = [...DAEMON_READ_ALLOW.filter((p) => !p.startsWith('update/')), 'update', 'gh-app/bin', 'unity-mcp', 'rpc', ...PINNED_TOOL_FOLDERS];
+
+/**
+ * What a project's daemon's workers read and run in the main install's daemon folder (`codeAppDir`): its code (`app`, w8946,
+ * and the Linux folder it links to) and exactly the pinned tools' folders (w11595), which the project's daemon runs from
+ * there instead of a copy of its own. Read only: nothing there is writable, and the rest of that folder stays closed.
+ */
+export const codeReadBack = (codeAppDir: string, join: (...p: string[]) => string = path.join): string[] => ['app', 'code', ...PINNED_TOOL_FOLDERS].map((f) => join(codeAppDir, f));
 
 /**
  * w5957 (N5): the files in FENCE_READ_ALLOW must keep their give-back when the daemon rewrites them. A Landlock grant is by
@@ -209,7 +217,9 @@ export function daemonShell(cmd: string, r: DaemonReads): { named: boolean; why?
     why:
       `Refused in the FF Factory daemon's folder ${r.dir}: ${why}. A worker only reads there (w3670): cat, head, tail, less, wc, zcat, grep, rg, ls, find (no -exec or -delete), ` +
       `Get-Content, Select-String, Get-ChildItem, and read-only git in its src folder, of ${DAEMON_READ_ALLOW.join(', ')}, and ${HOST_READ_ALLOW.join(', ')} beside it. ` +
-      'Writing, deleting, moving or running anything there stays refused; copy a log into your $TMPDIR with `tail -n 2000 <log> > "$TMPDIR/daemon.log"` to work on it.',
+      'Writing, deleting, moving or running anything there stays refused; copy a log into your $TMPDIR with `tail -n 2000 <log> > "$TMPDIR/daemon.log"` to work on it. ' +
+      // w11653: the exact form, and where another daemon's log is read.
+      `The form that works, as a command of its own: \`tail -n 200 "${r.dir.replace(/\\/g, '/')}/logs/daemon.log"\`. For the portal's events, or another install's daemon, use mcp__machine__portal_logs.`,
   });
   // A word as the path it names: home spellings to "~", a flag's inline value (-Path:x, --file=x) to x.
   const asPath = (w: string) => {

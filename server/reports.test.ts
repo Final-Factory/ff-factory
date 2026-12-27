@@ -238,3 +238,12 @@ test('w6382: warmExcerpts works out every excerpt ahead, and all() then lists th
   assert.deepEqual(fresh.all(), open().all());
   assert.equal(fresh.all().find((r) => r.id === 'r1')?.excerpt, 'Result Measured: 41 ms a frame on M3.');
 });
+
+test("a still named by the main portal's review path is copied from this portal's own review folder (w11564)", (t) => {
+  const { store, review } = setup(t);
+  fs.writeFileSync(path.join(review, 'w2531', 'old.png'), 'old-bytes');
+  const r = store.file({ title: 'T', kind: 'profile', body: '![old](/srv/fff/review/w2531/old.png)' }, w2531, 's');
+  assert.deepEqual(r.notKept, []);
+  assert.match(store.get('r1')!.body, /\/api\/reports\/r1\/media\/old\.png/);
+  assert.equal(fs.readFileSync(store.mediaFile('r1', 'old.png')!, 'utf8'), 'old-bytes');
+});

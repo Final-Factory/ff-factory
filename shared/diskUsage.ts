@@ -28,6 +28,8 @@ export interface WalkNode {
   at?: number;
   /** When a unit walk was last tried, finished or cut short (ms since the epoch): units are taken stalest by max(at, t) first. */
   t?: number;
+  /** Bytes of b that are only shared copy-on-write clones (a slot cache on macOS, w11626); absent: not measured. */
+  s?: number;
 }
 
 export interface WalkResult {
@@ -43,6 +45,8 @@ export interface WalkResult {
   nodes: WalkNode[];
   /** Secret folders left out by name: how many, never their names nor what is in them. */
   secret?: number;
+  /** The clone reader's answer for a slot cache (machine/slotClones.ts): its shared bytes. Never on a walker's result. */
+  shared?: number;
   /** Why the walk could not start or stopped early. */
   error?: string;
   /**
@@ -99,6 +103,8 @@ export interface UsageNode {
   walkedAt?: number;
   /** Units under it never walked yet (their counts are 0). */
   unwalked: number;
+  /** Bytes under it known to be shared clones, counted in bytes too: it takes at most bytes - shared. */
+  shared: number;
   children: UsageNode[];
 }
 
@@ -110,7 +116,7 @@ export function rollUp(r: Pick<WalkResult, 'nodes'>): UsageNode {
   const by = new Map<string, UsageNode>();
   const make = (p: string): UsageNode => {
     const parts = p ? p.split('/') : [];
-    return { path: p, name: parts[parts.length - 1] ?? '', depth: parts.length, bytes: 0, files: 0, dirs: 0, newest: 0, links: 0, errors: 0, incomplete: false, unwalked: 0, children: [] };
+    return { path: p, name: parts[parts.length - 1] ?? '', depth: parts.length, bytes: 0, files: 0, dirs: 0, newest: 0, links: 0, errors: 0, incomplete: false, unwalked: 0, shared: 0, children: [] };
   };
   const root = make('');
   by.set('', root);
@@ -123,6 +129,7 @@ export function rollUp(r: Pick<WalkResult, 'nodes'>): UsageNode {
     u.newest = Math.max(u.newest, n.m);
     u.links += n.l ?? 0;
     u.errors += n.e ?? 0;
+    u.shared += Math.min(n.s ?? 0, n.b);
     if (n.i) u.incomplete = true;
     if (n.u && n.at === undefined) u.unwalked++;
     if (n.at !== undefined) u.walkedAt = Math.min(u.walkedAt ?? Infinity, n.at);
@@ -149,6 +156,7 @@ export function rollUp(r: Pick<WalkResult, 'nodes'>): UsageNode {
     up.errors += n.errors;
     if (n.incomplete) up.incomplete = true;
     up.unwalked += n.unwalked;
+    up.shared += n.shared;
     if (n.walkedAt !== undefined) up.walkedAt = Math.min(up.walkedAt ?? Infinity, n.walkedAt);
   }
   const sort = (n: UsageNode) => {
@@ -208,8 +216,12 @@ function staleText(n: UsageNode, since: number, now: number): string {
   return `${n.incomplete ? ', INCOMPLETE (budget ran out: a floor)' : ''}${old}`;
 }
 
+/** "1.52 GB", or with clones known in it "1.52 GB (1.50 GB of it shared clones: takes at most 0.02 GB)". */
+const sizeText = (bytes: number, shared: number): string =>
+  shared > 0 ? `${gbText(bytes)} (${gbText(shared)} of it shared clones: takes at most ${gbText(bytes - shared)})` : gbText(bytes);
+
 const line = (n: UsageNode, indent: string, since: number, now: number, label = n.name || '.') =>
-  `${indent}${label}  ${gbText(n.bytes)}, ${countText(n.files)} files, ${countText(n.dirs)} folders, newest ${timeText(n.newest)}${staleText(n, since, now)}${n.errors ? `, ${n.errors} unreadable` : ''}${n.links ? `, ${n.links} links not followed` : ''}`;
+  `${indent}${label}  ${sizeText(n.bytes, n.shared)}, ${countText(n.files)} files, ${countText(n.dirs)} folders, newest ${timeText(n.newest)}${staleText(n, since, now)}${n.errors ? `, ${n.errors} unreadable` : ''}${n.links ? `, ${n.links} links not followed` : ''}`;
 
 /** "120 folders walked whole: 80 in this scan, 40 kept from earlier (the oldest 2 d ago), 0 not yet". */
 function unitsText(w: WalkResult, now: number): string {
@@ -231,7 +243,7 @@ export function renderDiskUsage(r: DiskUsageReport, o: RenderOptions = {}): stri
   const allDone = r.roots.every((x) => x.complete && !x.error);
   out.push(`${r.machine ? `${r.machine}: ` : ''}disk breakdown scanned ${timeText(ended)} (${agoText(now - ended)} ago, ${r.why}), took ${agoText(took).replace(/^0 min$/, '<1 min')}, ${allDone ? 'complete' : 'NOT complete (see below)'}; ${r.how}.`);
   const kinds = new Set(r.roots.map((x) => x.sizeKind));
-  out.push(`Sizes are ${[...kinds].map((k) => (k === 'allocated' ? 'allocated blocks (du; hard links counted once)' : "the files' lengths (Windows; hard links and block clones counted per copy, so a cache of clones can read larger than the disk it takes)")).join(' / ')}.`);
+  out.push(`Sizes are ${[...kinds].map((k) => (k === 'allocated' ? 'allocated blocks (du; hard links counted once, copy-on-write clones counted in full per copy: a line says how much of it is shared clones where that was measured, the slot caches on macOS)' : "the files' lengths (Windows; hard links and block clones counted per copy, so a cache of clones can read larger than the disk it takes)")).join(' / ')}.`);
   out.push('Volumes (df):');
   for (const v of r.volumes) {
     const used = v.totalBytes !== undefined && v.freeBytes !== undefined ? ` (${Math.round(((v.totalBytes - v.freeBytes) / v.totalBytes) * 100)}% used)` : '';
@@ -256,7 +268,7 @@ export function renderDiskUsage(r: DiskUsageReport, o: RenderOptions = {}): stri
       tree = hit;
       prefix = joinShown(w.root, want);
     }
-    const head = `${prefix}  ${gbText(tree.bytes)}, ${countText(tree.files)} files, ${countText(tree.dirs)} folders, newest ${timeText(tree.newest)}; walked ${countText(w.entries)} entries in ${agoText(w.ms).replace(/^0 min$/, '<1 min')}${unitsText(w, now)}${w.complete ? '' : '; NOT COMPLETE: the time budget ran out, so some numbers are floors or older'}${w.error ? ` (${w.error})` : ''}`;
+    const head = `${prefix}  ${sizeText(tree.bytes, tree.shared)}, ${countText(tree.files)} files, ${countText(tree.dirs)} folders, newest ${timeText(tree.newest)}; walked ${countText(w.entries)} entries in ${agoText(w.ms).replace(/^0 min$/, '<1 min')}${unitsText(w, now)}${w.complete ? '' : '; NOT COMPLETE: the time budget ran out, so some numbers are floors or older'}${w.error ? ` (${w.error})` : ''}`;
     out.push(head);
     if (w.secret) out.push(`  (${w.secret} secret folder${w.secret === 1 ? '' : 's'} left out: not listed, not counted)`);
     const root = rollUp(w);
@@ -279,8 +291,8 @@ function walkLines(n: UsageNode, indent: string, per: number, minBytes: number, 
     if (c.bytes >= minBytes && c.bytes > 0) walkLines(c, `${indent}  `, per, minBytes, out, budget, levels - 1, since, now);
   }
   if (rest.length && budget.left > 0) {
-    const sum = rest.reduce((a, c) => ({ b: a.b + c.bytes, f: a.f + c.files, m: Math.max(a.m, c.newest), u: a.u + c.unwalked }), { b: 0, f: 0, m: 0, u: 0 });
-    out.push(`${indent}+${rest.length} more: ${gbText(sum.b)}, ${countText(sum.f)} files, newest ${timeText(sum.m)}${sum.u ? `, ${sum.u} of them NOT WALKED YET` : ''}`);
+    const sum = rest.reduce((a, c) => ({ b: a.b + c.bytes, f: a.f + c.files, m: Math.max(a.m, c.newest), u: a.u + c.unwalked, s: a.s + c.shared }), { b: 0, f: 0, m: 0, u: 0, s: 0 });
+    out.push(`${indent}+${rest.length} more: ${sizeText(sum.b, sum.s)}, ${countText(sum.f)} files, newest ${timeText(sum.m)}${sum.u ? `, ${sum.u} of them NOT WALKED YET` : ''}`);
     budget.left--;
   }
 }

@@ -365,6 +365,34 @@ test("the Low node's check each minute asks for itself once, and one that fails 
   assert.deepEqual([d.gitLowNode(), calls], ['n22', 3]);
 });
 
+test("w10397: a Low node still the file that passed goes on while it is hashed again off the loop; one that no longer passes is checked at the next ask", async (t) => {
+  const { Daemon } = await import('./daemon.ts');
+  type Node = { copy: string; at: number; again?: Promise<void> };
+  const d = Object.create(Daemon.prototype) as { gitNode: Node; lowPassed: Map<string, unknown>; lowCopies: unknown; lowCheck(c: string): string | undefined; lowCheckAsync(c: string): Promise<boolean>; gitLowNode(): string | undefined };
+  const real = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  t.after(() => Object.defineProperty(process, 'platform', real));
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  const calls: string[] = [];
+  let passes = true;
+  let same = true;
+  d.lowCheck = (c) => (calls.push('here'), c);
+  d.lowCheckAsync = async () => (calls.push('beside'), passes);
+  d.lowCopies = { stillThe: () => same };
+  d.lowPassed = new Map([['n', {}]]);
+  d.gitNode = { copy: 'n', at: Date.now() - 61_000 };
+  assert.deepEqual([d.gitLowNode(), d.gitLowNode(), calls.splice(0)], ['n', 'n', ['beside']], 'one check at a time');
+  await d.gitNode.again;
+  assert.deepEqual([d.gitLowNode(), calls.splice(0)], ['n', []], 'good for another minute');
+  passes = false;
+  d.gitNode.at -= 61_000;
+  d.gitLowNode();
+  await d.gitNode.again;
+  assert.deepEqual([d.gitLowNode(), calls.splice(0)], ['n', ['beside', 'here', 'beside']]);
+  same = false;
+  d.gitNode.at -= 61_000;
+  assert.deepEqual([d.gitLowNode(), calls.splice(0)], ['n', ['here', 'beside']], 'a file written since is checked before it is used');
+});
+
 test('a link at the name of a tool Windows keeps Medium takes no run folder out of the fence', (t) => {
   const root = path.join(fs.realpathSync.native(tmpDir('w11555-kept-', t)), 'root');
   const runs = path.join(root, 'sandboxes');

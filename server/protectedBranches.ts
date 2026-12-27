@@ -43,6 +43,9 @@ export const PROTECTED_BRANCHES: readonly ProtectedBranch[] = [
   { pattern: /^(?:backup|backups|ff-backup|ff-saved|rescue)\//i, why: "a safety copy of someone's work" },
 ];
 
+/** w11653: whether a branch is a safety copy: its own worker may delete it on proof (server/guard.ts), and it proves nothing for another. */
+export const isSafetyCopy = (name: string) => /^(?:refs\/heads\/)?(?:backup|backups|ff-backup|ff-saved|rescue)\//i.test(name);
+
 /** The matching entry of PROTECTED_BRANCHES for a branch name, or undefined (refs/heads/ and case ignored). */
 export function protectedBranch(name: string): ProtectedBranch | undefined {
   const b = name.replace(/^refs\/heads\//i, '');

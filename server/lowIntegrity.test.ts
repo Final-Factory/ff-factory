@@ -522,6 +522,29 @@ test('LowCopies names the copy by size and mtime, labels it Low and read-only, a
   assert.equal(copies.check(path.join(root, 'tools', 'low', 'not-ours.exe')), undefined, 'a path it did not make is never passed');
 });
 
+test('w10397: a Low copy checked off the loop is the one checked only while neither it nor its source is written', async () => {
+  const root = tmpDir('lowcopy-');
+  const exe = path.join(root, 'claude.exe');
+  fs.writeFileSync(exe, 'the real claude');
+  const copies = new LowCopies(root, () => {}, icaclsSync().exec, 'BEAST\\rydin');
+  const copy = copies.make(exe)!;
+  assert.ok(copy);
+  const c = (await copies.checkAsync(copy))!;
+  assert.equal(c.path, copy);
+  assert.equal(copies.stillThe(c), true);
+  fs.chmodSync(copy, 0o666);
+  fs.writeFileSync(copy, 'the fake claude');
+  assert.equal(copies.stillThe(c), false, 'a write of the same size shows');
+  assert.equal(await copies.checkAsync(copy), undefined, 'made again: the start checks that one itself');
+  const again = copies.check(copy)!;
+  assert.equal(fs.readFileSync(again, 'utf8'), 'the real claude');
+  const d = (await copies.checkAsync(again))!;
+  assert.equal(copies.stillThe(d), true);
+  fs.writeFileSync(exe, 'a newer claude, longer');
+  assert.equal(copies.stillThe(d), false, 'a new source: the copy is an old one');
+  assert.equal(await copies.checkAsync(path.join(root, 'not-ours.exe')), undefined);
+});
+
 test('w5838: a replaced Low copy is not run: check makes it again from its source, with a WARNING', () => {
   const root = tmpDir('lowcopy-');
   const exe = path.join(root, 'claude.exe');

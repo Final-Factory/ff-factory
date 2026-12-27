@@ -108,12 +108,12 @@ test('a base clone not fetched for an hour is said once, over a restart too, and
   now += 15 * 60_000;
   await a.failed('fetch failed: no login');
   assert.equal(said.length, 1);
-  assert.match(said[0], /^The base clone is not being fetched: No fetch has worked for 60 minutes.*fetch failed: no login/);
+  assert.match(said[0], /^The base clone is not being refreshed: No refresh has worked for 60 minutes.*fetch failed: no login/);
   now += 15 * 60_000;
   await start().failed('fetch failed: no login');
   assert.equal(said.length, 1, 'once');
   await a.fetched();
-  assert.match(said[1], /^The base clone fetches again/);
+  assert.match(said[1], /^The base clone is refreshed again/);
   await a.fetched();
   assert.equal(said.length, 2);
 });
@@ -126,7 +126,7 @@ test('a clone that never fetched counts from its first failure', async (t) => {
   assert.equal(said.length, 0);
   now += 60 * 60_000;
   await a.failed('x');
-  assert.deepEqual(said, ['The base clone is not being fetched']);
+  assert.deepEqual(said, ['The base clone is not being refreshed']);
 });
 
 test('what counts as a failed fetch, and what is only logged', async () => {
@@ -141,6 +141,9 @@ test('what counts as a failed fetch, and what is only logged', async () => {
   assert.deepEqual(got, ['failed', 'ok', 'ok', 'failed', 'failed']);
   assert.equal(await refreshTick({ ...cfg, repo: { basePath: '/b' } }, alert, async () => 'no base clone at /b'), undefined, 'a project with no repository');
   assert.equal(got.length, 5);
+  // Fetched, but HEAD could not move: the orchestrators read old code all the same.
+  for (const line of ['checkout of origin/develop failed: x', 'git status failed: x', 'modified files could not be saved aside, HEAD left where it is: x']) await refreshTick(cfg, alert, async () => line);
+  assert.deepEqual(got.slice(5), ['failed', 'failed', 'failed']);
 });
 
 test('a cell refreshes its own base clone even where its config says 0, as cells made before did', () => {

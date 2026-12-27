@@ -10,7 +10,8 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import type { SpawnOptions } from 'node:child_process';
-import { CHILDREN, ChildDaemons, childConfig, childEnv, childFenceFile, childFiles, childRootOf, childrenFile, inside, lockSecrets, readChildFence, readChildren, type ChildProc } from './childDaemons.ts';
+import { CHILDREN, ChildDaemons, childConfig, childEnv, childFiles, childRootOf, childrenFile, inside, lockSecrets, readChildren, type ChildProc } from './childDaemons.ts';
+import { childFenceFile, readChildFence } from './childFence.ts';
 import { readFenceMode, writeReadFenceMode } from './readFence.ts';
 import { Admission, readChannel, type MachineHolds } from './childAdmission.ts';
 import { Daemon, RECONNECT_MS, readToken, withRootDefaults, type DaemonConfig, type Probes } from './daemon.ts';
@@ -41,10 +42,10 @@ const VERSION = (() => {
   }
 })();
 
-const until = async (what: string, cond: () => boolean, ms = 20_000) => {
+const until = async (what: string, cond: () => boolean, ms = 20_000, more = () => '') => {
   const end = Date.now() + ms;
   while (!cond()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}${more()}`);
     await new Promise((r) => setTimeout(r, 25));
   }
 };
@@ -139,7 +140,8 @@ function daemonSpawn(made: { args: string[]; opts: SpawnOptions; d: Daemon; proc
     const file = args[args.length - 1];
     const cfg: DaemonConfig = withRootDefaults({ ...(JSON.parse(fs.readFileSync(file, 'utf8')) as DaemonConfig), configFile: file });
     cfg.token = readToken(cfg);
-    Object.assign(cfg, { claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null });
+    // A child always wants its fence, and Windows' needs a program to make the Low copy of: node stands in for claude (w11713).
+    Object.assign(cfg, { claude: process.platform === 'win32' ? process.execPath : 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null });
     const d = new Daemon(cfg, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
     d.start();
     const ev = new EventEmitter();
@@ -307,7 +309,7 @@ test('no project assigned: start() writes nothing, starts nothing and listens on
   const kids = new ChildDaemons({ cfg: parentCfg(root, 'http://127.0.0.1:1'), appDir: path.join(root, 'daemon'), script: SCRIPT, nodeArgs: [], version: VERSION, holds: () => ({ total: 4, parentUsed: 0 }), send: (m) => sent.push(m), log: (l) => logs.push(l), spawn: fakeSpawn(made), lockSecrets: async () => assert.fail('no secrets folder') });
   const before = fs.readdirSync(tmp);
   await kids.start();
-  await kids.sync([]);
+  await kids.sync([], ['wingman']);
   await kids.unassign('wingman');
   await kids.stopAll();
   assert.deepEqual(fs.readdirSync(tmp), before, 'no sibling root');
@@ -342,7 +344,7 @@ test("no project assigned, a whole daemon: its hello says it can run children, t
   await until('online', () => hub.mm.isOnline('mx') && (d as unknown as { welcomed: boolean }).welcomed);
   await until('the sync', () => sends.some((m) => m.type === 'project_sync'));
   assert.deepEqual(asked, ['mx']);
-  assert.deepEqual(sends.find((m) => m.type === 'project_sync'), { type: 'project_sync', projects: [] });
+  assert.deepEqual(sends.find((m) => m.type === 'project_sync'), { type: 'project_sync', projects: [], gone: [] });
   assert.ok(d.children, 'a root install can run children');
   assert.equal(d.children.active(), false);
   assert.deepEqual(d.children.projects(), []);
@@ -380,7 +382,7 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   const holds: MachineHolds = { total: 3, parentUsed: 0 };
   const locked: string[] = [];
   const kids = new ChildDaemons({
-    cfg: { ...parentCfg(parentRoot, cell.url), childFenceMode: 'on', childGithubMode: 'on', projectsWithoutSocketFence: true },
+    cfg: { ...parentCfg(parentRoot, cell.url), childFenceMode: 'on', childGithubMode: 'warn', childRuleModes: { wingman: { childGithubMode: 'on' } }, projectsWithoutSocketFence: true },
     appDir: path.join(parentRoot, 'daemon'),
     script: SCRIPT,
     nodeArgs: ['--no-warnings'],
@@ -393,7 +395,7 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
       locked.push(dir);
       fs.mkdirSync(dir, { recursive: true });
     },
-    env: { FF_WORKER_ROOT: parentRoot, PATH: process.env.PATH ?? '' },
+    env: { FF_WORKER_ROOT: parentRoot, PATH: process.env.PATH ?? '', GH_TOKEN: 'the-computers-own' },
   });
   t.after(() => kids.stopAll());
 
@@ -404,6 +406,8 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   assert.equal(made[0].opts.cwd, REPO);
   assert.deepEqual(made[0].opts.stdio?.slice(0, 1), ['pipe'], 'its stdin is how its parent stops it');
   assert.equal((made[0].opts.env as Record<string, string>).FF_WORKER_ROOT, undefined);
+  assert.equal((made[0].opts.env as Record<string, string>).GH_TOKEN, undefined, "the project's own rule goes before the computer's");
+  assert.ok(logs.some((l) => /project wingman: its own rules.*childGithubMode on/.test(l)), logs.join('\n'));
   assert.deepEqual(locked, [f.secrets], 'the secrets folder locked before the credential is in it');
   assert.equal(fs.readFileSync(f.token, 'utf8').trim(), token);
   assert.ok(!logs.some((l) => l.includes(token)), 'the credential is never logged');
@@ -425,8 +429,8 @@ test("assign: the cell's credential, the child's daemon.json and secrets, the ch
   holds.paused = 'paused from the tray';
   const a = cell.mm.createSession('mx', { kind: 'standing', title: 'a', permissionMode: 'default' });
   cell.sessions.send(a.info.id, 'hello');
-  await until('requeued', () => cell.sessions.queued().some((q) => q.id === a.info.id));
-  assert.match(cell.sessions.queued().find((q) => q.id === a.info.id)!.why, /this machine is paused: paused from the tray/);
+  await until('requeued', () => cell.sessions.queued().some((q) => q.id === a.info.id), 20_000, () => `: ${JSON.stringify([a.info, cell.sessions.queued()])}\n${logs.slice(-15).join('\n')}`);
+  assert.match(cell.sessions.queued().find((q) => q.id === a.info.id)!.why, /^mx is paused: paused from the tray$/);
   assert.notEqual(a.info.status, 'error');
 
   // Running: admitted. The machine's total (3) with the parent's 2 leaves one: a second start of the child is refused.
@@ -505,7 +509,11 @@ test('the parent keeps its children: a backoff restart after a crash, a restart 
   assert.equal((JSON.parse(fs.readFileSync(childFiles(childRootOf(root, 'wingman')).config, 'utf8')) as DaemonConfig).sandboxes?.maxAgents, 3);
 
   // The hub's sync at a welcome: a project no longer listed stops; a changed share is taken; one the parent lacks is said.
-  await kids.sync([{ project: 'wingman', cap: 2, reserve: 2 }, { project: 'newone', cap: 2, reserve: 1 }]);
+  // w11567: a list cut short ends nothing; only a project named as gone stops, and one in both lists stays.
+  for (const gone of [undefined, [], ['other'], 'gizmo' as unknown as string[]]) await kids.sync([], gone);
+  assert.deepEqual(kids.projects().map((r) => r.project).sort(), ['gizmo', 'wingman']);
+  assert.equal(made[1].stdinEnded, false, "gizmo's child runs on");
+  await kids.sync([{ project: 'wingman', cap: 2, reserve: 2 }, { project: 'newone', cap: 2, reserve: 1 }], ['gizmo', 'wingman']);
   assert.deepEqual(kids.projects().map((r) => [r.project, r.cap, r.reserve]), [['wingman', 2, 2]]);
   assert.equal(made[1].stdinEnded, true, "gizmo's child stopped");
   assert.ok(sent.some((m) => m.type === 'project_rollout' && m.project === 'newone' && /assign it again/.test(m.why ?? '')));
@@ -557,7 +565,7 @@ test('w11546: an unassign or a sync without the project, come while its assign s
   let wait = new Promise<void>((r) => (go = r));
   const kids = new ChildDaemons({ cfg: parentCfg(root, 'http://127.0.0.1:1'), appDir: path.join(root, 'daemon'), script: SCRIPT, nodeArgs: [], version: 'v', holds: () => ({ total: 4, parentUsed: 0 }), send: () => undefined, log: () => undefined, spawn: fakeSpawn(made), lockSecrets: async (d) => { fs.mkdirSync(d, { recursive: true }); await wait; } });
   t.after(() => { for (const m of made) m.exit(0); return kids.stopAll(); });
-  for (const end of [() => kids.unassign('wingman'), () => kids.sync([])]) {
+  for (const end of [() => kids.unassign('wingman'), () => kids.sync([], ['wingman'])]) {
     wait = new Promise<void>((r) => (go = r));
     const n = made.length;
     const a = kids.assign('wingman', 2, 1, 'tok-1');
@@ -570,7 +578,7 @@ test('w11546: an unassign or a sync without the project, come while its assign s
     assert.equal(kids.active(), false);
     assert.deepEqual(readChildren(childrenFile(path.join(root, 'daemon'))), []);
   }
-  const s = kids.sync([]);
+  const s = kids.sync([], ['wingman']);
   await Promise.all([s, kids.assign('wingman', 2, 1, 'tok-2')]);
   assert.equal(kids.active(), true, 'assigned after the sync');
 });

@@ -3,7 +3,7 @@
 // pure: server/ledgerSweep.ts gathers the facts and applies the result.
 import type { SessionInfo, TranscriptEvent, WorkErrorHandled, WorkItem, WorkPr } from '../shared/types.ts';
 import type { Config } from './config.ts';
-import { handUpsPending, requestWaitOf } from '../shared/workState.ts';
+import { agySilentEnd, handUpsPending, requestWaitOf } from '../shared/workState.ts';
 import { discordThreadsIn, mergedText } from './mergedIntake.ts';
 import { afterReopen, requestDonesOf } from './work.ts';
 import { onRequest } from '../shared/blockers.ts';
@@ -342,13 +342,15 @@ export const LIMIT_END = /^\W*(you'?ve (hit|reached) your (\w+[ -])?limit|(claud
  * API's own 401 authentication_error / 403 permission_error. Such a token fails every turn until a person acts, so it is
  * marked unusable (UsageTracker.markRefused), never a rate or usage limit (LIMIT_END, a 429): that case resets by itself.
  * Anchored at the start and short, so a report that quotes the line is not one. Claude Code may put "Failed to authenticate."
- * before the API's line (w10805); Cloudflare's 403 page behind the same words (w4058) names no refusal and is not one.
+ * before the API's line (w10805). w11685: an ended or unpaid plan reads "Claude Code can't use your Claude subscription,
+ * usually because your plan has ended or a payment is past due", and the API's own code for it is oauth_org_not_allowed. Cloudflare's 403 page behind the same words (w4058) names no refusal and is not one.
  */
 const AUTH_REFUSED_RE = new RegExp(
-  '^\\W*(?:failed to authenticate\\.\\s*)?(api error: 40[13]\\b.*(authentication_error|permission_error|oauth|revoked|disabled)|' +
+  '^\\W*(?:failed to authenticate[.:]\\s*)?(api error: 40[13]\\b.*(authentication_error|permission_error|oauth|revoked|disabled|invalid bearer token|invalid authentication credentials)|api error: 400\\b.*oauth_org_not_allowed|' +
     'your organization has disabled claude|(your |this )?organization (has been|is) (disabled|suspended)|' +
     '(your |this )?account (has been|is) (disabled|suspended|banned|deactivated)|' +
-    'invalid api key|oauth token (has been revoked|has expired|is invalid|was revoked)|' +
+    'claude code can[\'’]t use your claude subscription|oauth_org_not_allowed\\b|' +
+    'invalid api key|oauth token (revoked|has been revoked|has expired|is invalid|was revoked)|' +
     '(your )?(claude )?(subscription|plan) (access )?(has been |was |is )?(revoked|disabled|cancell?ed|ended|expired|inactive)|' +
     'claude (code|subscription) access (has been |is )?(disabled|revoked))',
   'i',
@@ -414,7 +416,7 @@ const NEEDS_PERSON: readonly [RegExp, string][] = [
  */
 export type TurnTrouble =
   | { kind: 'interrupt'; reason: string; turnAt: string }
-  | { kind: 'error'; cause: 'error' | 'limit' | 'restart' | 'refused' | 'crash'; reason: string; turnAt: string; needs?: string };
+  | { kind: 'error'; cause: 'error' | 'limit' | 'restart' | 'refused' | 'crash'; reason: string; turnAt: string; needs?: string; /** agySilentEnd's (w11728). */ silent?: true };
 
 export function turnTroubleOf(
   s: Pick<SessionInfo, 'status' | 'statusDetail' | 'turnOpenSince' | 'stoppedOnPurpose' | 'lastActivityAt' | 'lastResultAt'> & { lastResult?: string },
@@ -431,8 +433,13 @@ export function turnTroubleOf(
   if (reported && s.status !== 'error') return undefined;
   const text = [s.statusDetail ?? '', ...tools, ...evidence, result].join('\n');
   const needs = NEEDS_PERSON.find(([re]) => re.test(text))?.[1];
-  const onPurpose = !!s.stoppedOnPurpose || evidence.some((e) => INTERRUPTED.test(e.trim()));
+  // w11728: an interrupted agy turn leaves no result, so the silent end of an earlier turn stays the last one: only an
+  // "Interrupted." after it is this turn's.
+  const from = agySilentEnd(result) ? evidence.findLastIndex((e) => agySilentEnd(e)) + 1 : 0;
+  const onPurpose = !!s.stoppedOnPurpose || evidence.slice(from).some((e) => INTERRUPTED.test(e.trim()));
   if (stopped && onPurpose) return { kind: 'interrupt', reason: `its turn was interrupted on purpose (${stopped})`, turnAt };
+  const silent = s.turnOpenSince || s.status === 'error' ? undefined : agySilentEnd(result);
+  if (silent) return { kind: 'error', cause: 'error', reason: `its last turn ended in ${stopped}: ${silent.replace(/\s+/g, ' ').slice(0, 400)}`, turnAt, silent: true };
   const cut = reported ? undefined : cutOffOf(s, evidence);
   if (cut) return { kind: 'error', cause: cut.kind, reason: cut.reason, turnAt, ...(needs ? { needs } : {}) };
   if (stopped) {
@@ -445,15 +452,21 @@ export function turnTroubleOf(
   return undefined;
 }
 
+/**
+ * w11668: the send queue's own line that a computer did not take a start yet (SessionManager.requeueRefused). The message is
+ * kept and sent again, so it is no refused tool: read as one, four requests waiting for a bench ticket became question cards.
+ */
+const startRefused = (e: TranscriptEvent) => e.kind === 'system' && /^Its machine refused to start it (at an agent cap|for now) \(/.test(e.text);
+
 /** The text of a worker's last few transcript events that can say how its turn ended (its errors, system lines, results, words). */
-export const turnEvidence = (events: readonly TranscriptEvent[]) => events.flatMap((e) => (e.kind === 'error' || e.kind === 'system' || e.kind === 'result' || e.kind === 'assistant' ? [e.text] : []));
+export const turnEvidence = (events: readonly TranscriptEvent[]) => events.filter((e) => !startRefused(e)).flatMap((e) => (e.kind === 'error' || e.kind === 'system' || e.kind === 'result' || e.kind === 'assistant' ? [e.text] : []));
 /** Its failed tools' output: what a person may have to give (a login, a permission), never a cut-off by itself. */
 export const toolErrors = (events: readonly TranscriptEvent[]) => events.flatMap((e) => (e.kind === 'tool_result' && e.isError ? [e.text] : []));
 
 /** The last error lines of a worker's transcript, for an escalation (w1870): its errors, system lines, failed tools and results. */
 export const errorLinesOf = (events: readonly TranscriptEvent[], n = 3) =>
   events
-    .filter((e) => e.kind === 'error' || e.kind === 'system' || (e.kind === 'result' && !e.ok && !STOPPED_RESULT.test(e.text.trim())) || (e.kind === 'tool_result' && e.isError))
+    .filter((e) => e.kind === 'error' || (e.kind === 'system' && !startRefused(e)) || (e.kind === 'result' && !e.ok && !STOPPED_RESULT.test(e.text.trim())) || (e.kind === 'tool_result' && e.isError))
     .slice(-n)
     .map((e) => (e as { text: string }).text.replace(/\s+/g, ' ').trim().slice(0, 240))
     .filter(Boolean);

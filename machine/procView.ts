@@ -46,7 +46,9 @@ export async function cmdlinePartialViewAsync(platform: NodeJS.Platform = proces
   if (platform !== 'win32') return { why: cmdlinePartialView(platform), read: true };
   const r = await ask(whoamiExe(), ['/groups'], { timeoutMs: 15_000 });
   const level = r.code === 0 ? integrityOf(r.stdout) : undefined;
-  return { why: windowsPartialWhy(level), read: level !== undefined };
+  const why = windowsPartialWhy(level);
+  const unread = r.timedOut ? 'whoami did not answer in 15 s' : r.code !== 0 ? `whoami ended with ${r.code}` : "no level in whoami's answer";
+  return { why: why && level === undefined ? `${why}: ${unread}` : why, read: level !== undefined };
 }
 
 /** One of this user's processes: the error code reading its working folder gave (undefined: read), and for a refused one what it is. */
@@ -138,7 +140,7 @@ export function linuxPartialWhy(links: OwnLink[]): string | undefined {
 const whoamiExe = (): string => path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'whoami.exe');
 const windowsPartialWhy = (level: string | undefined): string | undefined =>
   level === 'medium' || level === 'high' || level === 'system' ? undefined : `at ${level ?? 'an unread'} integrity the process list is partial (w8544)`;
-function windowsIntegrity(): string | undefined {
+export function windowsIntegrity(): string | undefined {
   const whoami = whoamiExe();
   const r = spawnSync(whoami, ['/groups'], { encoding: 'utf8', windowsHide: true, timeout: 15_000 });
   return r.status === 0 ? integrityOf(r.stdout ?? '') : undefined;

@@ -97,7 +97,7 @@ test('sessions: persisted as hashes, survive a restart, end on logout and on a p
   assert.equal(b.user(req({ cookie: benCookie })), 'ben');
 
   // Logout ends that session only, and clears the cookie.
-  assert.match(b.logout(req({ cookie: benCookie })), /Max-Age=0/);
+  assert.match(b.logout(req({ cookie: benCookie })).join(), /Max-Age=0/);
   assert.equal(b.user(req({ cookie: benCookie })), undefined);
   assert.equal(b.user(req({ cookie: kyleCookie })), 'kyle');
 
@@ -198,6 +198,31 @@ test('API keys: a key minted with a scope says so, so /mcp can refuse it; an unk
   assert.throws(() => a.createApiKey('x-lab', undefined, 'admin' as never), /key scope/);
 });
 
+test('w11601: each use of a key that names no person is logged once per request, by name and never by value, and still works', async (t) => {
+  const a = new Auth(dataDir(t), { trustProxy: false });
+  await a.setUser('ben', 'correct horse battery');
+  const old = a.createApiKey('old-key');
+  const bound = a.createApiKey('ben-mac', 'ben');
+  const nightly = a.createApiKey('nightly-lab', undefined, 'nightly');
+  const lines: string[] = [];
+  t.mock.method(console, 'warn', (line: string) => void lines.push(line));
+  const call = (k: string) =>
+    Object.assign(req({ ip: '100.64.0.9', headers: { authorization: `Bearer ${k}`, 'user-agent': 'claude-code/2\nforged' } }), { method: 'POST', url: `/mcp?key=${k}` });
+
+  const first = call(old);
+  assert.deepEqual(a.bearer(first), { ok: true, name: 'old-key' });
+  assert.deepEqual(a.bearer(first), { ok: true, name: 'old-key' });
+  assert.deepEqual(lines, ['API key "old-key" has no person (w11601): used from 100.64.0.9, POST "/mcp", client "claude-code/2\\u000aforged"']);
+  assert.deepEqual(a.bearer(call(old)), { ok: true, name: 'old-key' });
+  assert.equal(lines.length, 2, 'the next request is another use');
+  assert.ok(!lines.some((l) => l.includes(old)));
+
+  assert.equal(a.bearer(call(bound)).ok, true);
+  assert.equal(a.bearer(call(nightly)).ok, true);
+  assert.equal(a.bearer(call(`ffsb_${'x'.repeat(43)}`)).ok, false);
+  assert.deepEqual(lines.slice(2), ['bad API key from 100.64.0.9'], 'keys with a person or a scope, and bad keys, are no such use');
+});
+
 test('w3714: a one-time set-password link sets the password once, within its hours, and logs that browser in', async (t) => {
   const dir = dataDir(t);
   const a = new Auth(dir, { trustProxy: false });
@@ -293,16 +318,16 @@ test('w5521: failures expire, and the sweep on its timer removes them', async (t
   await a.setUser('ben', 'correct horse battery');
   for (let i = 0; i < 5; i++) await a.login(req({ ip: '203.0.113.60' }), 'ben', 'not a password');
   assert.equal(statusOf(await a.login(req({ ip: '203.0.113.60' }), 'ben', 'correct horse battery')), 429);
-  assert.deepEqual(a.failureCounts(), { addresses: 1, users: 1, keys: 0 });
+  assert.deepEqual(a.failureCounts(), { addresses: 1, pairs: 1, users: 1, keys: 0 });
   c.advance(15 * 60_000);
   // Expired is expired before any sweep: the address gets in (which clears its records itself)...
   assert.equal((await a.login(req({ ip: '203.0.113.60' }), 'ben', 'correct horse battery')).ok, true);
   // ...and records nobody clears go when the sweep timer fires.
   await a.login(req({ ip: '203.0.113.61' }), 'nobody', 'not a password');
-  assert.deepEqual(a.failureCounts(), { addresses: 1, users: 1, keys: 0 });
+  assert.deepEqual(a.failureCounts(), { addresses: 1, pairs: 1, users: 1, keys: 0 });
   c.advance(15 * 60_000);
   t.mock.timers.tick(60_000);
-  assert.deepEqual(a.failureCounts(), { addresses: 0, users: 0, keys: 0 });
+  assert.deepEqual(a.failureCounts(), { addresses: 0, pairs: 0, users: 0, keys: 0 });
 });
 
 test('w5521: the attempted username is logged quoted and escaped, so it cannot forge a log line', async (t) => {

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { setGithubTokens } from './githubTokens.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -294,6 +295,8 @@ test('w1129: a message to a worker while its Claude pool is held is queued, not 
   agentsRoom(agents, ['pc']);
   putRequests(store, [{ id: 'w1' }]);
   const a = await startedFor(env, 'w1');
+  // A pair run: the one kind of request a pool hold leaves Queued (any other is Blocked on the held account, w2231, w11709).
+  store.putWork({ ...store.work.get('w1')!, pair: { legs: 2 } as never });
   held.on = true;
   // The dispatcher's follow-up (it was refused: "lothsahn's Claude token pool is held").
   const sent = await call(dispatcher().info, 'message_agent', { session_id: a.id, work_id: 'w1', text: 'Fix the Test Runner failure on #1552.' });
@@ -463,34 +466,18 @@ test("w6180: a message_agent whose send is refused links nothing: no notice, no 
   assert.ok(!(after.log ?? []).some((l) => /dispatcher: sent to /.test(l)), `no link stamp: ${(after.log ?? []).join(' | ')}`);
 });
 
-test("w1463: a machine's gh login reaches list_machines, the Capacity block, start_agent's note and the worker's brief, as names only", async (t) => {
-  const token = 'gho_' + 'Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2';
-  const logs: string[] = [];
-  for (const k of ['log', 'warn', 'error'] as const) t.mock.method(console, k, (...a: unknown[]) => void logs.push(a.map(String).join(' ')));
-  // A gh without --json whose answer carries the token, as `gh auth status --show-token` would print it.
-  const gh = async (_cmd: string, args: string[]) =>
-    args.includes('--json')
-      ? { code: 1, stdout: '', stderr: `unknown flag: --json ${token}` }
-      : { code: 0, stdout: `github.com\n  ✓ Logged in to github.com account bryding (keyring)\n  - Active account: true\n  - Token: ${token}\n  - Token scopes: 'gist', 'read:org', 'repo'\n`, stderr: '' };
-  const { store, machines, dispatcher, chat, call } = await setupOnMachine(t, {}, { gh });
-  await until('the daemon reported its gh login', () => !!store.machines.get('pc')?.gh?.ok);
-  assert.deepEqual(store.machines.get('pc')!.gh!.scopes, ['gist', 'read:org', 'repo']);
-  const listed = (await call(dispatcher().info, 'list_machines', {})).text;
-  assert.match(listed, /gh: bryding \(gist, read:org, repo; cannot push \.github\/workflows \(no workflow scope\)\)/);
-  const capacity = (await call(dispatcher().info, 'list_sandboxes', {})).text;
-  assert.match(capacity, /Next work that changes \.github\/workflows \(its push needs a gh token with the workflow scope, w1463\): pc \(no computer reports a gh token with the workflow scope/);
-  await call(chat(BEN).info, 'request_work', { title: 'CI: run the hooks tests', brief: 'Add a step to .github/workflows/main.yml that runs the hooks tests.' });
-  const started = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Add the CI step.', title: 'Hooks CI step', work_id: 'w1' });
-  assert.equal(started.isError, false, started.text);
-  assert.match(started.text, /Note: this work changes \.github\/workflows, and pc's gh token \(bryding \(gist, read:org, repo\)\) lacks the workflow scope, so GitHub will refuse its push of a workflow file; no computer whose gh may push it has room now/);
-  const id = /Started agent (\w+)/.exec(started.text)![1];
-  const spec = machines.hooks!.specFor(store.sessions.get(id)!, store.machines.get('pc')!);
-  assert.ok(spec.append.includes("- GitHub token: this machine's gh token: bryding (gist, read:org, repo): it cannot push .github/workflows"), 'the brief says it');
-  // No part of the token in anything FF Factory wrote: the record, the tools' answers, the brief, the logs.
-  for (const [what, text] of [['record', JSON.stringify(store.machines.get('pc'))], ['list_machines', listed], ['list_sandboxes', capacity], ['start_agent', started.text], ['brief', spec.append], ['logs', logs.join('\n')]] as const) {
-    assert.ok(!text.includes(token) && !text.includes(token.slice(4)) && !text.includes(token.slice(-12)), `${what} carries the token`);
-  }
-  assert.ok(logs.some((l) => l.includes('gh login: bryding (gist, read:org, repo)')), 'the daemon and the portal log the names');
+test('w11633: list_machines says whether a computer has a working vault token, and never names its own gh login', async (t) => {
+  const { machines, store, dispatcher, call } = await setupOnMachine(t);
+  t.after(() => setGithubTokens(undefined));
+  setGithubTokens({ daemonToken: () => ({ label: 'vault-lothsahn-github …abcd', token: 'ghp_secretvalue' }), missing: () => undefined, health: async () => [] } as never);
+  const ok = (await call(dispatcher().info, 'list_machines', {})).text;
+  assert.match(ok, /GitHub: vault-lothsahn-github …abcd from the vault \(works\)/);
+  assert.ok(!ok.includes('ghp_secretvalue'), 'the value is never listed');
+  setGithubTokens({ daemonToken: () => ({ missing: 'the vault has no GitHub entry for lothsahn' }), missing: () => undefined, health: async () => [] } as never);
+  assert.match((await call(dispatcher().info, 'list_machines', {})).text, /GitHub: NO WORKING VAULT TOKEN \(the vault has no GitHub entry for lothsahn\)/);
+  // An older daemon still sends what it read of the computer's login: nothing is stored or shown of it.
+  (machines as unknown as { onMessage(id: string, m: unknown): void }).onMessage('pc', { type: 'gh_login', login: { checkedAt: '', ok: false, error: 'GitHub refused the login' } });
+  assert.ok(!JSON.stringify(store.machines.get('pc')).includes('refused the login'));
 });
 
 test('w1582: Agents.liveHold keeps a worker whose Live view is up while it waits on a person, never one waiting on a deploy, nor past the hold', async (t) => {

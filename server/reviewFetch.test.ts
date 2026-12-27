@@ -62,3 +62,9 @@ test('fetch_review: each file becomes an attachment granted to that machine only
   assert.ok(!store.granted('beast', id));
   assert.match(r.text, /1 review file/);
 });
+
+test("fetch_review: a path as the main portal answered it is this portal's own file (w11564)", async (t) => {
+  const { root } = setup(t);
+  assert.deepEqual(await reviewFilesFor(root, { files: ['/srv/fff/review/w4877-clips/swallow.mp4'] }), [real(path.join(root, 'w4877-clips', 'swallow.mp4'))]);
+  await assert.rejects(reviewFilesFor(root, { files: ['/srv/fff/review/../outside.txt'] }));
+});

@@ -7,6 +7,12 @@
 #   fffctl migrate --dry-run-copy        a defused copy of BEAST's portal here (FFSB_DRY_RUN=1, no Funnel), checked
 #   fffctl migrate --rollback-dry-run    back to this VM's own portal; the copy and its secrets wiped
 #   fffctl migrate --cut-over            BEAST's portal drains, sends its daemons here and stops; this one takes over
+#   fffctl migrate --leftovers [--all]   what the cut-over left in $FFF_ROOT/migrate/stage, compared with the portals (w11650);
+#                                        read only: paths, sizes, dates and record ids, never a file's text
+#   fffctl migrate --remove-leftovers --by LOGIN --seen ID [--lose N | --archive N] [--unused M]
+#                                        removes that one folder, as --leftovers showed it (its ID), with the N files only there;
+#                                        --archive first keeps those in $FFF_ROOT/data/archive; --unused: the M pictures and
+#                                        attachments nothing used for 30 days and nothing names go for good
 #   options: --ssh USER@HOST (default rydin@beast) and the rest: fffctl migrate --help
 set -o errexit -o nounset -o pipefail
 # shellcheck source=lib.sh
@@ -15,4 +21,21 @@ need_root
 load_conf
 app=$(readlink -e "$CURRENT") || die "no release at $CURRENT: install the portal first (deploy/vm/guest/install.sh)"
 [ -f "$app/scripts/fff-migrate.ts" ] || die "the release at $app has no scripts/fff-migrate.ts (older than w499): fffctl update first"
+case "${1:-}" in
+  --leftovers | --remove-leftovers)
+    [ -f "$app/server/migrateLeftovers.ts" ] || die "the release at $app has no server/migrateLeftovers.ts (older than w11650): fffctl update first"
+    if [ "$1" = --remove-leftovers ]; then
+      flags=(--remove)
+    else
+      flags=()
+      case "$*" in --leftovers | "--leftovers --all") ;; *) die "migrate --leftovers [--all]" ;; esac
+    fi
+    shift
+    # Beside the running portals: idle priority, and at most 2 GB in a scope of its own when systemd runs the VM.
+    run=(nice -n 19)
+    if command -v ionice >/dev/null; then run+=(ionice -c 3); fi
+    if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null; then run+=(systemd-run --scope --quiet --collect -p MemoryAccounting=yes -p MemoryMax=2G --); fi
+    exec "${run[@]}" node "$app/server/migrateLeftovers.ts" "$FFF_ROOT" ${flags[@]+"${flags[@]}"} "$@"
+    ;;
+esac
 exec node "$app/scripts/fff-migrate.ts" --root "$FFF_ROOT" --port "$FFF_PORT" --user "$FFF_USER" --claude "$FFF_ROOT/home/.local/bin/claude" "$@"

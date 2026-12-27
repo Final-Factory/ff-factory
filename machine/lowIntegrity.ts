@@ -1581,6 +1581,34 @@ export class LowCopies {
    * cannot be made again: the caller does not run it.
    */
   check(copy: string): string | undefined {
+    return this.drive(this.checkSteps(copy));
+  }
+
+  /**
+   * w10397: check, with its reads and programs off the daemon's event loop: a sandbox agent's start held it for 6.9 s and 5.3 s
+   * (LothDesktop, 2026-12-26 and 2026-12-27). `stillThe` tells the start itself whether the copy is the one checked.
+   */
+  async checkAsync(copy: string): Promise<{ path: string; key: string } | undefined> {
+    const ok = await this.driveAsync(this.checkSteps(copy, true));
+    const key = ok && this.checkedKey.get(ok);
+    return ok && key ? { path: ok, key } : undefined;
+  }
+
+  /** Whether a copy checkAsync passed moments ago is still that file, unwritten (statKey), of a source unchanged. */
+  stillThe(c: { path: string; key: string }): boolean {
+    const source = this.copies.get(c.path)?.source;
+    try {
+      return !!source && !this.folderOpen && statKey(c.path) === c.key && this.sources.get(source)?.key === statKey(source);
+    } catch {
+      return false;
+    }
+  }
+
+  /** What checkAsync's copies showed before their bytes were read: a write during or after the read shows as another key. */
+  private readonly checkedKey = new Map<string, string>();
+
+  private *checkSteps(copy: string, note = false): Generator<Step, string | undefined, Ran> {
+    if (note) this.checkedKey.delete(copy);
     const c = this.copies.get(copy);
     if (!c) return undefined;
     try {
@@ -1588,12 +1616,17 @@ export class LowCopies {
       // BEAST). Its stat is no proof: a worker that could write it can put its times back after a same-size rewrite.
       if (this.folderOpen) this.sweep(path.dirname(copy));
       const sourceSame = this.sources.get(c.source)?.key === statKey(c.source);
-      if (sourceSame && this.hash(copy) === this.drive(this.sourceHash(c.source))) return copy;
+      const key = note ? statKey(copy) : '';
+      if (sourceSame && (yield { file: 'hash', path: copy }).stdout === (yield* this.sourceHash(c.source))) {
+        if (note) this.checkedKey.set(copy, key);
+        return copy;
+      }
       if (sourceSame) this.say(`worker integrity: WARNING: the Low copy ${copy} was changed since it was made from ${c.source}; made again before this run (w5838)`);
     } catch (e) {
       this.say(`worker integrity: WARNING: the Low copy ${copy} could not be checked (${(e as Error).message}); made again before this run (w5838)`);
     }
-    return this.make(c.source);
+    // One made again has no key: the start checks it itself.
+    return yield* this.makeSteps(c.source);
   }
 
 }
@@ -1923,6 +1956,38 @@ export async function labelNoReadUp(t: readonly LabelTarget[], exec: Exec, say: 
   return failed.size === 0;
 }
 
+/** One file as it is now, so one made anew at the same path is told apart; undefined when it is not there. */
+const fileMark = (p: string): string | undefined => {
+  try {
+    const s = fs.statSync(p);
+    return s.isFile() ? `${s.ino}:${s.birthtimeMs}` : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * w11582: gives back the files of noReadUpTargets that were made after the label pass. A pass labels only what is there, and a
+ * file made later in the daemon's folder inherits that folder's No-Read-Up, so a project daemon's first start, whose portal
+ * sends person-play.json and cleanup.json seconds after the labels, had them refused and its read fence taken off. Only
+ * given-back files are looked at: this opens what the pass itself would have opened, and closes nothing. `seen` holds the files
+ * already found labelled (path to fileMark), so a repeated look starts no icacls. False when one could not be labelled.
+ */
+export async function labelMadeLater(t: readonly LabelTarget[], seen: Map<string, string>, exec: Exec, say: (line: string) => void, o: { systemDrive?: (p: string) => boolean; mark?: (p: string) => string | undefined } = {}): Promise<boolean> {
+  const sys = o.systemDrive ?? ((p: string) => onSystemDrive(p));
+  const mark = o.mark ?? fileMark;
+  const fresh: { x: LabelTarget; m: string }[] = [];
+  for (const x of t) {
+    if (x.sddl !== READ_BACK.file) continue;
+    const m = mark(x.path);
+    if (m && seen.get(x.path) !== m && !sys(x.path)) fresh.push({ x, m });
+  }
+  if (!fresh.length) return true;
+  if (!(await labelNoReadUp(fresh.map((f) => f.x), exec, say, { systemDrive: sys, what: 'given-back files made after the label pass, w11582' }))) return false;
+  for (const { x, m } of fresh) seen.set(x.path, m);
+  return true;
+}
+
 /**
  * Takes the No-Read-Up labels off again (w5546 lockout review B1: the read fence off or warn, or a reverted build): each
  * closed path that still carries an explicit NR label gets the plain No-Write-Up one. A path without one is not touched
@@ -1941,7 +2006,9 @@ export async function openNoReadUp(t: readonly LabelTarget[], exec: Exec, say: (
 /**
  * The C# of relabelInside: walks each root, never into a reparse point nor below a skipped (read-back) folder, leaves the
  * label targets themselves alone (but walks into them), and on every other path with an EXPLICIT label at Medium or above
- * adds No-Read-Up (close) or takes it off (open), keeping the label's level, flags and other rights. Prints `set <path>`,
+ * adds No-Read-Up (close) or takes it off (open), keeping the label's level, flags and other rights. A path with an explicit
+ * label below Medium (w11615) is raised to Medium with No-Read-Up on close, except at or under a `low` path; open leaves it
+ * Medium. Prints `was <its old label, owner and times> <path>` before raising one, `set <path>`,
  * `err <code> <path>`, `stopped <looked at>` once the stop file no longer holds the wanted mode (w6120; checked every 256
  * paths, an empty stop file name never), and last `done <looked at> <changed> <failed>`. No `$` or backtick inside: it sits in a PowerShell
  * here-string.
@@ -1974,7 +2041,17 @@ public static class FfWalk {
     if (stopFile.Length == 0) return true;
     try { return File.ReadAllText(stopFile).Trim() == wantMode; } catch { return false; }
   }
-  public static string[] Run(string[] roots, string[] skip, string[] targets, bool close, string stopFile, string wantMode) {
+  static bool Under(string p, string[] tops) {
+    foreach (var t in tops) { string q = t.TrimEnd('\\'); if (p.Equals(q, StringComparison.OrdinalIgnoreCase) || p.StartsWith(q + "\\", StringComparison.OrdinalIgnoreCase)) return true; }
+    return false;
+  }
+  static string Origin(string p, bool dir) {
+    string owner = "?", t = "?";
+    try { owner = (dir ? (System.Security.AccessControl.FileSystemSecurity)Directory.GetAccessControl(p, System.Security.AccessControl.AccessControlSections.Owner) : File.GetAccessControl(p, System.Security.AccessControl.AccessControlSections.Owner)).GetOwner(typeof(System.Security.Principal.SecurityIdentifier)).Value; } catch { }
+    try { t = "made=" + File.GetCreationTimeUtc(p).ToString("o") + " written=" + File.GetLastWriteTimeUtc(p).ToString("o"); } catch { }
+    return "owner=" + owner + " " + t;
+  }
+  public static string[] Run(string[] roots, string[] skip, string[] targets, bool close, string stopFile, string wantMode, string[] low) {
     var o = new List<string>(); var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     var sk = new HashSet<string>(skip, StringComparer.OrdinalIgnoreCase); var tg = new HashSet<string>(targets, StringComparer.OrdinalIgnoreCase);
     var rx = new Regex(@"\(ML;([A-Z]*);([A-Z]*);;;([A-Z0-9-]+)\)");
@@ -1991,7 +2068,12 @@ public static class FfWalk {
         if (l == null) { failed++; o.Add("err " + err + " " + p); }
         else {
           Match m = rx.Match(l);
-          if (m.Success && !Inherited(m.Groups[1].Value) && Level(m.Groups[3].Value) >= 0x2000) {
+          int level = m.Success && !Inherited(m.Groups[1].Value) ? Level(m.Groups[3].Value) : -1;
+          if (close && level >= 0 && level < 0x2000 && !Under(p, low)) {
+            o.Add("was " + m.Value + " " + Origin(p, (a & FileAttributes.Directory) != 0) + " " + p);
+            uint se = Set(p, "S:(ML;" + m.Groups[1].Value + ";NWNR;;;ME)"); if (se == 0) { changed++; o.Add("set " + p); } else { failed++; o.Add("err " + se + " " + p); }
+          }
+          if (level >= 0x2000) {
             string f = m.Groups[1].Value, rights = m.Groups[2].Value, lv = m.Groups[3].Value, want = null;
             bool nr = rights.Contains("NR");
             if (close && !nr) want = "S:(ML;" + f + ";" + rights + "NR;;;" + lv + ")";
@@ -2010,9 +2092,9 @@ public static class FfWalk {
 }`;
 
 /** The PowerShell that runs RELABEL_CS on these roots. Exported for tests. */
-export function relabelScript(roots: readonly string[], skip: readonly string[], targets: readonly string[], close: boolean, stop?: { file: string; want: string }): string {
+export function relabelScript(roots: readonly string[], skip: readonly string[], targets: readonly string[], close: boolean, stop?: { file: string; want: string }, low: readonly string[] = []): string {
   const arr = (a: readonly string[]) => `@(${a.map(psq).join(', ')})`;
-  return ["$ErrorActionPreference = 'Stop'", 'Add-Type -TypeDefinition @"', RELABEL_CS, '"@', `[FfWalk]::Run([string[]]${arr(roots)}, [string[]]${arr(skip)}, [string[]]${arr(targets)}, $${close}, ${psq(stop?.file ?? '')}, ${psq(stop?.want ?? '')})`].join('\n');
+  return ["$ErrorActionPreference = 'Stop'", 'Add-Type -TypeDefinition @"', RELABEL_CS, '"@', `[FfWalk]::Run([string[]]${arr(roots)}, [string[]]${arr(skip)}, [string[]]${arr(targets)}, $${close}, ${psq(stop?.file ?? '')}, ${psq(stop?.want ?? '')}, [string[]]${arr(low)})`].join('\n');
 }
 
 /**
@@ -2020,22 +2102,26 @@ export function relabelScript(roots: readonly string[], skip: readonly string[],
  * EXPLICIT label keeps it, and the first label wins, so a file a High (elevated) process made inside a closed folder,
  * which gets `S:(ML;;NW;;;HI)` of its own, would stay readable by Low under the folder's No-Read-Up (suspected on the
  * Windows CI runner; there the cause was the child's enabled SeBackupPrivilege, docs/worker-fence.md, but a daemon that
- * once ran elevated can leave such files). Medium creators give no explicit label, Low ones an explicit Low label, which this leaves
- * alone (workers write there). So after labelNoReadUp (`close`) every explicitly labelled path at Medium or above inside the
+ * once ran elevated can leave such files). Medium creators give no explicit label. So after labelNoReadUp (`close`) every explicitly labelled path at Medium or above inside the
  * closed folders gets NR too, keeping its level; `open` takes that NR off again. Read-back folders, the label targets
  * themselves, reparse points and the system drive are never touched. Returns whether every path that needed it was set;
  * never throws.
+ *
+ * w11615: a Low creator's file carries an explicit Low label, and keeps it when it is moved in, so inside a closed folder
+ * every Low worker could read and rewrite it (seen once, on the Windows CI runner: a mirror's daemon.json, by a labeller
+ * not found). `close` raises it to Medium with No-Read-Up and says its old label, owner and times, which name where it came
+ * from; `open` leaves it Medium. `low` is what the config lets workers write there (workerIntegrityAllow): kept Low.
  *
  * `stopUnless` (w6120, close only): the read fence's mode file and the mode this pass sets; the walk stops once the file
  * holds another (checked every 256 paths), and false is returned, said as a stop. Stopping leaves fewer paths closed,
  * never more. `open` always walks to the end: it is the way back.
  */
-export async function relabelInside(t: readonly LabelTarget[], mode: 'close' | 'open', exec: Exec, say: (line: string) => void, o: { systemDrive?: (p: string) => boolean; stopUnless?: { file: string; want: string; onStop?: () => void } } = {}): Promise<boolean> {
+export async function relabelInside(t: readonly LabelTarget[], mode: 'close' | 'open', exec: Exec, say: (line: string) => void, o: { systemDrive?: (p: string) => boolean; stopUnless?: { file: string; want: string; onStop?: () => void }; low?: readonly string[] } = {}): Promise<boolean> {
   const sys = o.systemDrive ?? ((p: string) => onSystemDrive(p));
   const roots = t.filter((x) => x.sddl === NO_READ_UP.dir && !sys(x.path)).map((x) => x.path);
   if (!roots.length) return true;
   const skip = t.filter((x) => x.sddl === READ_BACK.dir).map((x) => x.path);
-  const script = relabelScript(roots, skip, t.map((x) => x.path), mode === 'close', mode === 'close' ? o.stopUnless : undefined);
+  const script = relabelScript(roots, skip, t.map((x) => x.path), mode === 'close', mode === 'close' ? o.stopUnless : undefined, o.low);
   const r = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { timeoutMs: 10 * 60_000 });
   const lines = r.stdout.split(/\r?\n/).map((l) => l.trim());
   const done = lines.map((l) => /^done (\d+) (\d+) (\d+)$/.exec(l)).find(Boolean);
@@ -2045,6 +2131,9 @@ export async function relabelInside(t: readonly LabelTarget[], mode: 'close' | '
   }
   const errs = lines.filter((l) => l.startsWith('err '));
   for (const e of errs.slice(0, 20)) say(`worker integrity: explicit label inside a closed folder: ${e}`);
+  const raised = lines.filter((l) => l.startsWith('was '));
+  for (const w of raised.slice(0, 20)) say(`worker integrity: explicit label below Medium inside a closed folder, which Low workers could read: ${w}`);
+  if (raised.length > 20) say(`worker integrity: ... and ${raised.length - 20} more below Medium inside the closed folders`);
   const [looked, changed, failed] = done.slice(1).map(Number);
   const stopped = lines.some((l) => /^stopped \d+$/.test(l));
   if (stopped) o.stopUnless?.onStop?.();

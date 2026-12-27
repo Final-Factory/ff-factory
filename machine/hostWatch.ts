@@ -15,9 +15,11 @@
 //     the portal has the transcript);
 //   - while a host's tree is being stopped its sandbox counts as taken (the daemon refuses a new agent there and tells
 //     the portal, which does not count it free), so no slot is handed out twice.
+import { isTranscriptLine } from './delivery.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
+import { hostFiles } from './hostLook.ts';
 import { pidAlive } from './pids.ts';
 import { inspectProcs } from './unityReaper.ts';
 import { realDeps as realUnityDeps, treeOf, type UnityPlatform } from './unity.ts';
@@ -164,12 +166,14 @@ const RETRY = new Set(['EPERM', 'EBUSY', 'ENOTEMPTY', 'EACCES']);
  * Windows' access-denied before Node 24.21 and wait 0 ms between tries (CONTRIBUTING.md, nodejs/node#64698). Returns
  * undefined when it is gone, else the last error's message.
  */
-export async function removeHostDir(dir: string, o: { rm?: (dir: string) => void; sleep?: (ms: number) => Promise<void>; tries?: number } = {}): Promise<string | undefined> {
+export async function removeHostDir(dir: string, o: { rm?: (dir: string) => void; sleep?: (ms: number) => Promise<void>; tries?: number; stop?: () => string | undefined } = {}): Promise<string | undefined> {
   const rm = o.rm ?? ((d: string) => fs.rmSync(d, { recursive: true, force: true }));
   const wait = o.sleep ?? sleep;
   const tries = o.tries ?? 8;
   let last = '';
   for (let i = 0; i < tries; i++) {
+    const stop = o.stop?.();
+    if (stop) return stop;
     try {
       rm(dir);
       return undefined;
@@ -210,7 +214,7 @@ export interface HostFolder {
 export interface HostWatchDeps {
   procs: HostProcs;
   /** The host folders now (agentHost.ts hostFolders). */
-  folders(): HostFolder[];
+  folders(): HostFolder[] | Promise<HostFolder[]>;
   /** The host protocol this daemon speaks: a host of another one is left alone, as adoptHosts leaves it. */
   protocol: number;
   /** A session this daemon follows (its host runs, starts or is being stopped): never the watch's. */
@@ -225,6 +229,8 @@ export interface HostWatchDeps {
   /** A host's tree is being stopped (true) or is gone (false): the daemon tells the portal its sandbox is taken. */
   lingering(h: LingeringHost, on: boolean): void;
   log(line: string): void;
+  /** Bytes of the host's output not forwarded to the portal yet (w11647): its folder is the only copy of them, so it stays. */
+  unsent?(dir: string): number;
   /** Told to the portal (a sandbox event). */
   event(text: string, sandbox?: string): void;
   now(): number;
@@ -239,6 +245,8 @@ export class HostWatch {
   private busy = false;
   /** Looks in a row that saw each orphan. */
   private readonly seen = new Map<string, number>();
+  /** Folders kept for text the portal does not have, already named in the log. */
+  private readonly keptFor = new Set<string>();
   /** Strangers already named in the log. */
   private readonly said = new Set<string>();
 
@@ -253,7 +261,7 @@ export class HostWatch {
     const did: string[] = [];
     try {
       const orphansNow = new Set<string>();
-      for (const h of this.d.folders()) {
+      for (const h of await this.d.folders()) {
         if (this.d.followed(h.sessionId)) continue;
         if (h.record && h.record.hostProtocol !== this.d.protocol) continue;
         const stranger = this.d.stranger?.(h.sessionId);
@@ -278,6 +286,7 @@ export class HostWatch {
         // Its host is gone: the folder goes once it is old enough.
         const at = this.d.lastWrite(h.dir);
         if (at !== undefined && this.d.now() - at < HOST_WATCH.SWEEP_AFTER_MS) continue;
+        if (this.keepsText(h)) continue;
         const err = await this.d.removeDir(h.dir);
         const line = err ? `agent host ${h.sessionId}: could not remove its folder ${h.dir} (its host is gone): ${err}` : `agent host ${h.sessionId}: removed its folder (its host is gone)`;
         this.d.log(line);
@@ -288,6 +297,15 @@ export class HostWatch {
       this.busy = false;
     }
     return did;
+  }
+
+  /** Whether the host's folder holds output the portal never got (w11647: transcript text is never deleted): said once. */
+  private keepsText(h: HostFolder): boolean {
+    const bytes = this.d.unsent?.(h.dir) ?? 0;
+    if (!bytes) return false;
+    if (!this.keptFor.has(h.sessionId)) this.d.log(`agent host ${h.sessionId}: its folder ${h.dir} is kept: the portal did not get the last ${bytes} bytes of its output (w11647)`);
+    this.keptFor.add(h.sessionId);
+    return true;
   }
 
   private async stopOrphan(h: HostFolder, pid: number): Promise<string> {
@@ -305,7 +323,7 @@ export class HostWatch {
         return line;
       }
       this.seen.delete(h.sessionId);
-      const err = await this.d.removeDir(h.dir);
+      const err = this.keepsText(h) ? 'the portal did not get all of its output' : await this.d.removeDir(h.dir);
       const line = `Agent host ${h.sessionId} (pid ${pid})${where} still ran after this machine's daemon had dropped its session (nobody read it; its tool calls went unanswered): ${r.what}${err ? `; its folder stays: ${err}` : ', and removed its folder'}.`;
       this.d.log(line);
       this.d.event(line, sandbox);
@@ -313,6 +331,46 @@ export class HostWatch {
     } finally {
       this.d.lingering(l, false);
     }
+  }
+}
+
+/** Messages a daemon holds for a portal it cannot reach, before the oldest go. */
+export const OUTBOX_MAX = 20_000;
+
+/**
+ * Keep the outbox near OUTBOX_MAX: the oldest messages go, never a transcript line (w11647: before, a long outage dropped those
+ * too). Trimmed a tenth at a time, so a long outage does not scan it for every message.
+ */
+export function trimOutbox(outbox: string[], max = OUTBOX_MAX): void {
+  if (outbox.length <= max || outbox.length % Math.max(1, Math.floor(max / 10))) return;
+  // only what may go counts: a queue full of text does not push out every session record
+  let over = outbox.reduce((n, m) => n + (isTranscriptLine(m) ? 0 : 1), 0) - max;
+  if (over <= 0) return;
+  const kept = outbox.filter((m) => isTranscriptLine(m) || over-- <= 0);
+  outbox.length = 0;
+  for (const m of kept) outbox.push(m); // no spread: a long queue is more arguments than a call takes
+}
+
+/**
+ * Bytes of out.jsonl past what a daemon last noted as forwarded (the larger of its two offsets, as AgentHost.adopt reads them), or
+ * past what the portal confirmed, where a daemon noted that too (daemon.delivered).
+ */
+export function unsentBytes(dir: string): number {
+  const f = hostFiles(dir);
+  const n = (file: string) => {
+    try {
+      return Number(fs.readFileSync(file, 'utf8')) || 0; // sync-ok: 16 bytes, only for a folder that is about to go
+    } catch {
+      return 0;
+    }
+  };
+  try {
+    const sent = Math.max(n(f.offset), n(f.offsetStop));
+    // sync-ok: only for a folder that is about to go
+    return Math.max(0, fs.statSync(f.out).size - (fs.existsSync(f.delivered) ? Math.min(sent, n(f.delivered)) : sent));
+  } catch (e) {
+    // no output file: nothing to lose; one that cannot be read may hold text
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 0 : 1;
   }
 }
 

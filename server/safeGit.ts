@@ -69,6 +69,7 @@ import { secretEnvNames } from '../shared/secretShapes.ts';
 import { runOffThread } from './hostProbe.ts';
 import { execFileOffThread, type ThreadExecOptions } from './spawnThread.ts';
 import type { RunResult } from './proc.ts';
+import { projectEnv, projectNow } from './projectRun.ts';
 import { fileURLToPath } from 'node:url';
 
 type Env = NodeJS.ProcessEnv;
@@ -1066,23 +1067,23 @@ export interface GitLaunch {
 /** Why nothing is started, and still where the runs write. */
 export type GitRefusal = { refuse: string } & Pick<GitLaunch, 'open' | 'shut'>;
 
-let gitLauncher: (() => GitLaunch | GitRefusal) | undefined;
 /**
  * w11555: every git this process starts goes through this launcher, or is refused with its reason and never started. The scan
  * below reads a worker's config before git does, so a program put there in between ran as the daemon; a project's child daemon
  * therefore starts its git, the scans too, inside the fence its workers run in (machine/childGit.ts), where such a program can do
- * no more than the worker that wrote it. Undefined: git starts as it did.
+ * no more than the worker that wrote it. Undefined: git starts as it did. Set for the project whose work sets it (projectRun.ts), as
+ * are setOwnGitEnv and setNetGitEnv.
  */
-export function setGitLauncher(launcher: typeof gitLauncher): void {
-  gitLauncher = launcher;
+export function setGitLauncher(launcher: (() => GitLaunch | GitRefusal) | undefined): void {
+  projectNow().gitLauncher = launcher;
 }
 
 /** The launcher's answer now, to hand to a thread of this process (checkLane.ts laneFence). */
-export const gitLauncherNow = (): GitLaunch | GitRefusal | undefined => gitLauncher?.();
+export const gitLauncherNow = (): GitLaunch | GitRefusal | undefined => projectNow().gitLauncher?.();
 
 /** w11555: whether `p` is where a fenced run can write, so that this process works on it only inside the fence. False with no launcher. */
 export function workersReach(p: string): boolean {
-  const l = gitLauncher?.();
+  const l = gitLauncherNow();
   if (!l) return false;
   const at = spelled(p);
   const within = (d: string, self: boolean) => (at === d ? self : at.startsWith(d + path.sep));
@@ -1127,7 +1128,7 @@ export function gitStart(f: Pick<Fenced, 'args' | 'launch'>, args: string[] = f.
  * Undefined: no launcher is set. Throws where the launcher refuses, so nothing runs outside.
  */
 export function launchedProgram(cmd: string, args: string[], env: Env = process.env): { cmd: string; args: string[]; env: Env } | undefined {
-  const l = gitLauncher?.();
+  const l = gitLauncherNow();
   if (!l) return undefined;
   if ('refuse' in l) throw new Error(l.refuse);
   return { cmd: l.cmd, args: [...l.pre, cmd, ...args], env: { ...plainEnv(env), ...NO_COVERAGE(), ...l.env } };
@@ -1135,7 +1136,7 @@ export function launchedProgram(cmd: string, args: string[], env: Env = process.
 
 /** The launcher's answer for one call: how to start git and the call's environment, or a refused call. */
 function launchOf(env: Env): { launch?: GitLaunch; env: Env } | Fenced {
-  const l = gitLauncher?.();
+  const l = gitLauncherNow();
   if (!l) return { env };
   if ('refuse' in l) return { args: [`--${l.refuse.replace(/\s+/g, '-')}`], env: withConfigFirst(env, FIXED_GIT_CONFIG), refused: l.refuse };
   return { launch: l, env: { ...withoutCredentials(env), ...NO_COVERAGE(), ...l.env } };
@@ -1191,21 +1192,42 @@ const scanEnv = (env: Env) => withConfigFirst({ ...env, GIT_TERMINAL_PROMPT: '0'
  */
 export const lfsConfigEnv = (env: Env): Env => ({ ...scanEnv(env), GIT_NO_LAZY_FETCH: '1' });
 
-let ownGitEnv: Env | undefined;
 /**
  * w11548: what every git this process starts itself gets, over whatever its caller gave: a project's child daemon asks remotes
  * that a worker names, so its git finds none of the computer's logins (machine/childRuns.ts childGitHome). Undefined: as it was.
  */
 export function setOwnGitEnv(env: Env | undefined): void {
-  ownGitEnv = env;
+  projectNow().gitEnv = env;
 }
 /** What setOwnGitEnv set: a daemon hands it to its agent hosts, whose guard asks remotes a worker names too. */
-export const ownGitEnvNow = (): Env | undefined => ownGitEnv;
-const callEnv = (env: Env | undefined): Env => (ownGitEnv ? { ...(env ?? process.env), ...ownGitEnv } : (env ?? process.env));
+export const ownGitEnvNow = (): Env | undefined => projectNow().gitEnv;
+const callEnv = (env: Env | undefined): Env => {
+  const own = ownGitEnvNow();
+  return own ? { ...projectEnv(env), ...own } : projectEnv(env);
+};
+
+/** What a daemon's git calls that can reach a remote get (w11633, machine/vaultGithub.ts): its vault GitHub token. */
+export interface NetGitEnv {
+  /** Settles once the first token can be known; the calls that can wait, wait for it. */
+  ready(): Promise<void>;
+  /** What to add to this call's environment, or undefined. */
+  env(args: readonly string[], env: Env): Env | undefined;
+}
+export function setNetGitEnv(n: NetGitEnv | undefined): void {
+  projectNow().netGitEnv = n;
+}
+/** A child daemon that lends no login (setOwnGitEnv) keeps its git without any. */
+const asksNet = (args: string[]): boolean => projectNow().netGitEnv !== undefined && ownGitEnvNow() === undefined && LFS_VERBS.has(args[splitGlobal(args).sub] ?? '');
+/** callEnv, with the daemon's vault token for a call that can reach a remote. */
+const netCallEnv = (args: string[], env: Env | undefined): Env => {
+  const base = callEnv(env);
+  const add = asksNet(args) ? projectNow().netGitEnv!.env(args, base) : undefined;
+  return add ? { ...base, ...add } : base;
+};
 
 /** The arguments and environment for a git call in a checkout a worker may have written (sync). */
 export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } = {}): Fenced {
-  const l = launchOf(callEnv(opts.env));
+  const l = launchOf(netCallEnv(args, opts.env));
   if ('args' in l) return l;
   const { env, launch } = l;
   const as = (f: Fenced): Fenced => (launch ? { ...f, launch } : f);
@@ -1249,8 +1271,9 @@ export function gitFenceSync(args: string[], opts: { cwd?: string; env?: Env } =
 }
 
 /** The arguments and environment for a git call in a checkout a worker may have written. */
-export function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {}): Promise<Fenced> {
-  const l = launchOf(callEnv(opts.env));
+export async function gitFence(args: string[], opts: { cwd?: string; env?: Env } = {}): Promise<Fenced> {
+  if (asksNet(args)) await projectNow().netGitEnv!.ready();
+  const l = launchOf(netCallEnv(args, opts.env));
   if ('args' in l) return Promise.resolve(l);
   const { env, launch } = l;
   const as = (f: Fenced): Fenced => (launch ? { ...f, launch } : f);
@@ -1315,7 +1338,8 @@ export async function gitFenceEnv(args: string[], what: string, opts: { cwd?: st
  * worker can write, its config neither: git then starts without the launcher (setGitLauncher), whose fence could not write it.
  */
 export async function gitOffThread(args: string[], opts: { cwd?: string; env?: Env; timeoutMs?: number; bin?: string; pre?: string[]; daemonOnly?: boolean } = {}): Promise<RunResult> {
-  const l: { launch?: GitLaunch; env: Env; refused?: string } = opts.daemonOnly ? { env: callEnv(opts.env) } : launchOf(callEnv(opts.env));
+  if (asksNet(args)) await projectNow().netGitEnv!.ready();
+  const l: { launch?: GitLaunch; env: Env; refused?: string } = opts.daemonOnly ? { env: netCallEnv(args, opts.env) } : launchOf(netCallEnv(args, opts.env));
   if (l.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(l.refused) };
   const { env, launch } = l;
   const git = (a: string[], timeoutMs: number, o: { cwd?: string; env: Env; maxBuffer?: number }, bin?: string) => {
@@ -1388,6 +1412,53 @@ export function gitSpawn(args: string[], opts: SpawnOptions = {}): ChildProcess 
   // A refused call starts git with an option it rejects: an unlaunched one reads no repository.
   const g = gitStart(f);
   return spawn(g.cmd, g.args, { windowsHide: true, ...opts, env: f.env });
+}
+
+/**
+ * w11561: what git prints in a repository a worker may have written, handed to a git in a repository of the daemon's own that no
+ * worker can write. `from` starts as every git here does (inside the worker fence, with no credentials); `into` starts outside it,
+ * as gitOffThread's `daemonOnly` calls do, and sees of the other only its bytes. Answers the first of the two that failed.
+ */
+export async function gitPipe(from: { args: string[]; cwd?: string; env?: Env; input: string }, into: { args: string[]; cwd: string; env?: Env }, timeoutMs: number): Promise<RunResult> {
+  const f = await gitFence(from.args, { cwd: from.cwd, env: from.env });
+  if (f.refused !== undefined) return { code: REFUSED_EXIT, stdout: '', stderr: refusedStderr(f.refused) };
+  const o = unscanned(into.args, callEnv(into.env));
+  const g = gitStart(f);
+  const reader = spawn(g.cmd, g.args, { cwd: from.cwd, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  const writer = spawn('git', o.args, { cwd: into.cwd, env: o.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let late = false;
+  const stop = () => {
+    for (const c of [reader, writer]) {
+      c.kill('SIGKILL');
+      // A child of theirs that lives on would hold the pipes open, and 'close' would never come.
+      for (const s of [c.stdin, c.stdout, c.stderr]) s.destroy();
+    }
+  };
+  const ended = (c: ChildProcessWithoutNullStreams): Promise<RunResult> =>
+    new Promise((resolve) => {
+      let stderr = '';
+      c.stderr.on('data', (b: Buffer) => (stderr = (stderr + b.toString('utf8')).slice(-4000)));
+      c.stdin.on('error', () => undefined);
+      c.stdout.on('error', () => undefined);
+      c.stderr.on('error', () => undefined);
+      c.once('error', (e) => resolve({ code: -1, stdout: '', stderr: e.message }));
+      c.once('close', (code) => resolve({ code: code ?? -1, stdout: '', stderr }));
+    });
+  const read = ended(reader);
+  const wrote = ended(writer);
+  const timer = setTimeout(() => ((late = true), stop()), timeoutMs);
+  let out = '';
+  writer.stdout.on('data', (b: Buffer) => (out = (out + b.toString('utf8')).slice(-4000)));
+  reader.stdout.pipe(writer.stdin);
+  reader.stdin.end(from.input);
+  const w = await wrote;
+  // Nothing takes its output any more.
+  if (w.code !== 0) reader.kill('SIGKILL'), reader.stdout.destroy();
+  const r = await read;
+  clearTimeout(timer);
+  if (late) return { code: -1, stdout: '', stderr: `not done in ${Math.round(timeoutMs / 1000)} s` };
+  if (r.code !== 0 && (r.stderr || w.code === 0)) return { ...r, stderr: r.stderr || `exit ${r.code}` };
+  return { ...w, stdout: out };
 }
 
 /**

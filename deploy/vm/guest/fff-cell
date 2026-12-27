@@ -48,6 +48,11 @@
 #                           kernel's out-of-memory kills in its cgroup and no other kernel line (the 7 days before
 #                           --until without --since); --oom: the kills alone. T is UTC, 2026-12-25T22:40Z. Redacted with
 #                           the cell's and the hub's vault values; nothing is printed when the release has no redactor.
+#   fff-cell files ID [--deleted | --find (review|uploads|transcripts|attachments)/PATH]
+#                           read-only (w11564, server/cellFilesCli.ts, as the cell's account): how many files and bytes the
+#                           cell keeps in those folders, the settings that delete, the disk, and the chats its data guard
+#                           deleted (--deleted: every one's id and time). --find: one file's size, date and SHA-256, or when
+#                           the clean-up removed it. Never a file's contents.
 #   fff-cell apply          every request the hub left in data/cell-requests (fff-cell-apply.path): each one acted on,
 #                           answered in data/cell-results/<id>.json, then removed. Never fails: a bad request gets ok:false.
 #   fff-cell restart-running
@@ -886,15 +891,21 @@ cmd_apply() {
 
 # cell_memory_lines ID: status's lines on memory, restarts and the last start asked for (w11544), for whoever watches a start.
 cell_memory_lines() {
-  local id=$1 u=fff-cell@$1.service cg now="" peak="" last=$FFF_CELLS_ETC/$1/last-start.json
+  local id=$1 u=fff-cell@$1.service cg cap now="" peak="" own="" cache="" last=$FFF_CELLS_ETC/$1/last-start.json
   cg=$(unit_cgroup "$u")
   if [ -n "$cg" ]; then
     now=$(cat "$cg/memory.current" 2>/dev/null || true)
     peak=$(cat "$cg/memory.peak" 2>/dev/null || true)
+    own=$(cg_stat_mb "$cg" anon)
+    cache=$(cg_stat_mb "$cg" file)
   fi
+  cap=$(cell_cap_mb "$id")
   [[ $now =~ ^[0-9]+$ ]] && now="$((now / 1048576)) MB" || now=unknown
   [[ $peak =~ ^[0-9]+$ ]] && peak="$((peak / 1048576)) MB" || peak=unknown
-  echo "  memory:  cap $(cell_cap_mb "$id") MB; now $now, peak since it started $peak"
+  # w11540: a total near the cap was read as a leak when 3 GB of it was file cache, so own memory comes first and apart.
+  echo "  memory:  own memory (anon) ${own:-unknown}${own:+ MB}, cap $cap MB; act now when own memory is over $((cap * 2 / 3)) MB (two thirds of the cap)"
+  echo "  memory:  file cache ${cache:-unknown}${cache:+ MB}, which the kernel takes back when programs need room"
+  echo "  memory:  total now $now, peak total since it started $peak; both count the file cache, so at the cap they are no alarm"
   echo "  running: since $(unit_get "$u" ActiveEnterTimestamp | grep . || echo never); restarted by systemd $(unit_get "$u" NRestarts | grep . || echo '?') times"
   if [ -f "$last" ]; then
     echo "  start:   last asked for at $(jq -r '"\(.at) by \(.by): " + (if .ok then "it answered" else "failed: \(.error)" end)' "$last" 2>/dev/null || echo '?')"
@@ -1104,6 +1115,25 @@ cmd_logs() {
   journalctl _TRANSPORT=kernel --no-pager -o short-iso --utc "${ksince[@]}" "${range[@]}" | (cd "$CURRENT" && node server/cellOomCli.ts "$id") | cell_redact
 }
 
+cmd_files() {
+  local id=${1:-} p out use="fff-cell files ID [--deleted | --find (review|uploads|transcripts|attachments)/PATH]"
+  [ $# -ge 1 ] || die "$use"
+  p=$(id_problem "$id")
+  [ -z "$p" ] || die "$p"
+  [ -f "$FFF_CELLS_ETC/$id/cell.json" ] || die "there is no cell $id"
+  shift
+  case $# in
+    0) ;;
+    1) [ "$1" = --deleted ] || die "$use" ;;
+    2) [ "$1" = --find ] && [[ $2 =~ ^(review|uploads|transcripts|attachments)(/[A-Za-z0-9_@+-][A-Za-z0-9_.@+-]{0,199}){1,6}$ ]] || die "$use" ;;
+    *) die "$use" ;;
+  esac
+  [ -f "$CURRENT/server/cellFilesCli.ts" ] || die "the portal's release has no server/cellFilesCli.ts"
+  out=$(as_cell "$id" node "$CURRENT/server/cellFilesCli.ts" "$PROJECTS/$id" "$@") || exit $?
+  [ -n "$out" ] || die "server/cellFilesCli.ts printed nothing: that is no answer about $id"
+  printf '%s\n' "$out"
+}
+
 case "${1:-help}" in
   create) shift; cmd_create "$@" ;;
   check-port) shift; cmd_check_port "$@" ;;
@@ -1129,6 +1159,7 @@ case "${1:-help}" in
   list) cmd_list ;;
   status) shift; cmd_status "$@" ;;
   logs) shift; cmd_logs "$@" ;;
+  files) shift; cmd_files "$@" ;;
   apply) cmd_apply ;;
   start) shift; cmd_start "$@" ;;
   restart-running) cmd_restart_running ;;

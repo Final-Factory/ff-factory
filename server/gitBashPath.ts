@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Borrowers } from './borrowers.ts';
-import { sizeOf } from './cleanup.ts';
+import { lookBegins, unsavedFiles } from '../machine/closedTempUnsaved.ts';
+import { closedWorkWhy, putBackInto, reposUnder, sizeOf } from './cleanup.ts';
 import { removeTree } from './proc.ts';
+import { renameAway, withoutCleanSuffix } from './renameAway.ts';
 import { workersReach } from './safeGit.ts';
 
 /**
@@ -67,13 +69,31 @@ export interface StraySweep {
   emptied: string[];
 }
 
+/** Why a stray folder must stay for what uses it, or undefined. `gone`: its path before its rename, once it has one; `since`: when the look before that began. */
+export type StrayUser = (p: string, gone?: string, since?: number) => Promise<string | undefined>;
+
+const strayWork = async (p: string): Promise<string | undefined> => {
+  const { repos, unread } = await reposUnder(p);
+  if (unread) return `not every folder in it could be searched for git repos (${unread})`;
+  for (const { repo } of repos) {
+    const work = await closedWorkWhy(repo, 60_000);
+    if (work) return `it holds a git repo with work that may be nowhere else (${work})`;
+  }
+  const files = await unsavedFiles(p);
+  return files.why ?? files.unread;
+};
+
 /**
  * Remove the temp folders of closed workers from the stray root (w3707, lothsahn, 2026-11-08: "There's also a v:/v/ffw folder
  * that looks like workers used the wrong path. Please have it clean that up"). Only this one known path, outside the install
  * folder: `ffa-<id>` folders whose worker `closed(id)` says is stopped with every request closed; anything else in it stays and
  * is listed. Then the chain's folders are removed while empty, up to the drive's first folder (rmdir, never recursive).
+ *
+ * w11679: with the checks a closed worker's own temp folder gets, before its rename and again after it: work and files that are
+ * nowhere else keep it, and so does what `user` finds. Without `user` nothing says whether a program is in it, so nothing goes.
+ * What is kept for that is archived later, as in the temp root itself (machine/closedTempPack.ts, w11687).
  */
-export async function sweepGitBashStray(stray: string, top: string, closed: (sid: string) => boolean, dryRun = false, borrowers?: Pick<Borrowers, 'of'>): Promise<StraySweep> {
+export async function sweepGitBashStray(stray: string, top: string, closed: (sid: string) => boolean, dryRun = false, borrowers?: Pick<Borrowers, 'of'>, user?: StrayUser): Promise<StraySweep> {
   const out: StraySweep = { removed: [], kept: [], emptied: [] };
   let names: string[];
   try {
@@ -82,26 +102,45 @@ export async function sweepGitBashStray(stray: string, top: string, closed: (sid
     return out;
   }
   for (const n of names) {
-    const p = path.join(stray, n);
-    const sid = /^ffa-([\w-]+)$/i.exec(n)?.[1];
+    const p = path.join(stray, withoutCleanSuffix(n));
+    const sid = /^ffa-([\w-]+)$/i.exec(path.basename(p))?.[1];
     if (!sid) {
-      out.kept.push({ path: p, why: 'not a worker temp folder' });
+      out.kept.push({ path: path.join(stray, n), why: 'not a worker temp folder' });
+      continue;
+    }
+    // Renamed by a sweep that was cut off: judged whole again, under its own name.
+    if (n !== path.basename(p) && (dryRun || !(await putBackInto(p, path.join(stray, n))))) {
+      out.kept.push({ path: path.join(stray, n), why: 'renamed for a delete that was cut off' });
       continue;
     }
     if (!closed(sid)) {
       out.kept.push({ path: p, why: `worker ${sid} is on a request that has not closed, or still runs` });
       continue;
     }
-    const lent = await borrowers?.of(p);
-    if (lent) {
-      out.kept.push({ path: p, why: lent.why });
+    const since = await lookBegins();
+    // Under its new name git is not asked again (a worktree is found by its old path): only what changed since the first look.
+    const look = async (at: string, gone?: string): Promise<string | undefined> => {
+      const why = (await borrowers?.of(at))?.why ?? (user ? await user(at, gone, gone ? since : undefined) : 'whether a program uses it was not asked') ?? (gone ? undefined : await strayWork(at));
+      // w11194: the looks took time.
+      return why ?? (closed(sid) ? undefined : `worker ${sid} came back`);
+    };
+    const asked = (at: string, gone?: string) => look(at, gone).catch((e) => `it could not be looked at (${(e as Error).message.split('\n')[0]})`);
+    const bytes = await sizeOf(p).catch(() => 0);
+    const why = await asked(p);
+    if (why) {
+      out.kept.push({ path: p, why });
       continue;
     }
-    const bytes = await sizeOf(p).catch(() => 0);
     if (!dryRun) {
       try {
-        if (workersReach(p)) await removeTree(p);
-        else await fs.promises.rm(p, { recursive: true, force: true, maxRetries: 2 });
+        const doomed = await renameAway(p);
+        const back = doomed === p ? undefined : await asked(doomed, p);
+        if (back) {
+          out.kept.push({ path: p, why: `${back} (${(await putBackInto(p, doomed)) ?? `it could not be put back from ${doomed} yet`})` });
+          continue;
+        }
+        if (workersReach(doomed)) await removeTree(doomed);
+        else await fs.promises.rm(doomed, { recursive: true, force: true, maxRetries: 2 });
       } catch (e) {
         out.kept.push({ path: p, why: `could not be removed (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` });
         continue;

@@ -85,11 +85,19 @@ export class WaitingRead {
 
   private readonly readSliced: (() => Promise<WaitingInputs>) | undefined;
   private reading: Promise<void> | undefined;
+  private drops = 0;
 
   constructor(read: () => WaitingInputs, now: () => number = Date.now, readSliced?: () => Promise<WaitingInputs>) {
     this.read = read;
     this.now = now;
     this.readSliced = readSliced;
+  }
+
+  /** w11643: something opened or closed: the next answer reads again, and a read under way is not kept. */
+  drop() {
+    this.kept = undefined;
+    this.reading = undefined;
+    this.drops++;
   }
 
   /**
@@ -98,12 +106,17 @@ export class WaitingRead {
    */
   ready(): Promise<void> {
     if (!this.readSliced || (this.kept && this.now() - this.kept.at <= WAITING_KEEP_MS)) return Promise.resolve();
+    if (this.reading) return this.reading;
     const at = this.now();
-    return (this.reading ??= this.readSliced()
+    const drops = this.drops;
+    const reading: Promise<void> = this.readSliced()
       .then((v) => {
-        if (!this.kept || this.kept.at < at) this.kept = { at, v };
+        if (drops === this.drops && (!this.kept || this.kept.at < at)) this.kept = { at, v };
       })
-      .finally(() => (this.reading = undefined)));
+      .finally(() => {
+        if (this.reading === reading) this.reading = undefined;
+      });
+    return (this.reading = reading);
   }
 
   inputs(): WaitingInputs {

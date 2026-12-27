@@ -601,8 +601,8 @@ test("mergeHubPrefs: the hub's value wins on the first push, logins match in any
   const first = mergeHubPrefs({ pool: { Cassidy: 'ben', kyled: 'ben' } }, hub({ cassidy: 'scott' }));
   assert.deepEqual(first.patch.pool, { kyled: 'ben', cassidy: 'scott' });
   assert.deepEqual(first.changes, ["cassidy's pool: ben -> scott"]);
-  assert.equal(first.poolChanged, true);
+  assert.deepEqual(first.poolPeople, ['cassidy']);
 
   const again = mergeHubPrefs({ pool: { kyled: 'ben', cassidy: 'scott' }, hubPrefs: first.patch.hubPrefs }, hub({ cassidy: 'scott' }));
-  assert.deepEqual(again, { patch: {}, changes: [], poolChanged: false });
+  assert.deepEqual(again, { patch: {}, changes: [], poolPeople: [], kept: ['kyled: ben here, pool on the main portal'] });
 });

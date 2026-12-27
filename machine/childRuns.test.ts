@@ -10,15 +10,16 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import type { LaunchSpec } from '../server/launch.ts';
+import { inProject, projectEnv } from '../server/projectRun.ts';
 import { gitExecFile, gitSpawnSync, setOwnGitEnv, setGitLauncher } from '../server/safeGit.ts';
 import type { SessionHandle } from '../server/sessions.ts';
 import type { FromDaemon, ToDaemon } from '../server/machineProtocol.ts';
 import type { SandboxPoolSettings, SessionInfo } from '../shared/types.ts';
-import { ghBriefLine, LOGIN_NOT_LENT, NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
+import { ghBriefLine, NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { childConfig, childEnv, childFiles, fullChildConfig } from './childDaemons.ts';
 import { runPlaces } from './childGit.ts';
-import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, childRulesLine, fencedChildSpec, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, ownRunId, realPlace, withGhToken, withGithubNote } from './childRuns.ts';
+import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, childRulesFor, childRulesLine, fencedChildSpec, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, ownRunId, realPlace, withGhToken, withGithubNote } from './childRuns.ts';
 import { Daemon, useChildLogins, withRootDefaults, type DaemonConfig, type Probes } from './daemon.ts';
 import { FenceGate, fenceWanted } from './fenceGate.ts';
 import { credsOf, HOST_PROTOCOL, HostedSession, type HostStart } from './agentHost.ts';
@@ -180,9 +181,9 @@ test('a run with no project token is told so, once, and so is the portal', () =>
   assert.equal(withGithubNote(told), told);
   const own = specOf({ env: { GH_TOKEN: 't' } });
   assert.equal(withGithubNote(own), own);
-  const gh = { checkedAt: '', ok: false, error: LOGIN_NOT_LENT };
-  assert.match(ghBriefLine('pc', gh, undefined, []), /GitHub token: none: this project has no GitHub token of its own/);
-  assert.match(ghBriefLine('pc', gh, 'vault-1', []), /use vault-1 from the vault/);
+  assert.match(ghBriefLine(undefined), /GitHub token: none: .*If GitHub refuses/);
+  assert.match(ghBriefLine(undefined, true), /do not work in this run until it has one/);
+  assert.match(ghBriefLine('vault-1'), /use vault-1 from the vault/);
 });
 
 test('messages that start a program outside the fence are refused in a light child, each with the answer its sender waits for', () => {
@@ -242,9 +243,9 @@ test('a real light child: its fence is on whatever its file says; an unfenceable
   assert.throws(() => c.x.runSpec({ id: 's-bare' }, specOf({ cwd: path.join(c.root, 'sandboxes') })), /was not started: a project's agents run only inside the worker fence/);
 });
 
-test('a real full child: no fence is forced, and an unsandboxed run still never gets the login', (t) => {
+test('a real full child waits for the main daemon\'s fence, and an unsandboxed run still never gets the login', (t) => {
   const c = childDaemon(t, { sharedRoot: true });
-  assert.equal(c.x.fence.state.state, 'off');
+  assert.equal(c.x.fence.state.state, 'setting_up');
   const s = c.x.runSpec({ id: 's-full' }, specOf({ cwd: c.root }));
   assert.equal(s.env?.GH_TOKEN, NO_GITHUB_TOKEN);
   assert.ok(s.env?.GH_CONFIG_DIR?.startsWith(c.root));
@@ -473,8 +474,11 @@ test('a real light child ends an agent host with no mark of the fence that speak
 });
 
 test('each rule only warns until this computer turns it on, for a light child, a full one and no parent', () => {
-  for (const v of [undefined, 'warn', 'off', 'yes', true, 1, null]) assert.equal(childRuleMode(v), 'warn', String(v));
+  for (const v of [undefined, 'warn', 'yes', true, 1, null]) assert.equal(childRuleMode(v), 'warn', String(v));
   for (const v of ['on', ' ON ']) assert.equal(childRuleMode(v), 'on');
+  for (const v of ['off', ' OFF ']) assert.equal(childRuleMode(v), 'off');
+  assert.deepEqual([fencesAll({ parentAdmission: 'x', childFenceMode: 'off' } as never), lendsNoLogin({ parentAdmission: 'x', childGithubMode: 'off' } as never)], [false, false]);
+  assert.match(String(childRulesLine({ parentAdmission: 'x', childFenceMode: 'off', childGithubMode: 'on' } as never)), /fenced: off;.*lent: on/);
   const light = { project: 'demo', parentAdmission: 'c.json' };
   const on = { childFenceMode: 'on', childGithubMode: 'on' };
   const is = (cfg: object) => [fencesAll(cfg as never), lendsNoLogin(cfg as never)];
@@ -487,7 +491,7 @@ test('each rule only warns until this computer turns it on, for a light child, a
   assert.match(String(childRulesLine({ ...light, ...on } as never)), /fenced: on;.*lent: on/);
   assert.match(String(childRulesLine({ ...light, ...on, sharedRoot: true } as never)), /not for a full-profile project/);
   assert.equal(childRulesLine(on as never), undefined);
-  assert.match(String(childRulesLine({ ...light, childFenceMode: 'enforce' } as never)), /fenced: warn \(daemon\.json says "enforce", which is not "on" or "warn"\)/);
+  assert.match(String(childRulesLine({ ...light, childFenceMode: 'enforce' } as never)), /fenced: warn \(daemon\.json says "enforce", which is not "on", "warn" or "off"\)/);
 });
 
 test("the two rules come from the computer's own file, for both kinds of child on each OS", () => {
@@ -498,6 +502,29 @@ test("the two rules come from the computer's own file, for both kinds of child o
     for (const c of both({ ...parent, childFenceMode: 'on', childGithubMode: 'on' })) assert.deepEqual([c.childFenceMode, c.childGithubMode], ['on', 'on']);
     const env = childEnv({ GH_TOKEN: 'a' }, `${os.out}${os.sep}ffw`, os.root, os.platform, false, false);
     assert.equal(env.GH_TOKEN, 'a', 'and the environment a child starts with is as before until then');
+  }
+});
+
+test('one project can be held back from a rule, or start with one, whatever its computer says', () => {
+  for (const os of OSES) {
+    const parent = { root: path.resolve('/w/ffw'), portalUrl: 'https://hub.example', id: 'mx', token: 'x', repoPath: path.resolve('/w/ffw/repo'), ...os.key };
+    const modes = (extra: object, project: string) =>
+      [childConfig({ ...parent, ...extra } as never, project, 1, path.resolve(`/w/ff-${project}`)), fullChildConfig({ ...parent, ...extra } as never, project, 1, path.resolve(`/w/ffw/children/${project}`))].map((c) => {
+        assert.equal(c.childRuleModes, undefined, "no project's daemon is told of another's");
+        return [c.childFenceMode, c.childGithubMode];
+      });
+    const back = { childFenceMode: 'on', childGithubMode: 'on', childRuleModes: { wingman: { childGithubMode: 'warn' } } };
+    assert.deepEqual(modes(back, 'wingman'), [['on', 'warn'], ['on', 'warn']]);
+    assert.deepEqual(modes(back, 'legal'), [['on', 'on'], ['on', 'on']]);
+    const first = { childRuleModes: { legal: { childFenceMode: 'on', childGithubMode: 'on' } } };
+    assert.deepEqual(modes(first, 'legal'), [['on', 'on'], ['on', 'on']]);
+    assert.deepEqual(modes(first, 'wingman'), [[undefined, undefined], [undefined, undefined]]);
+  }
+  const on = { childFenceMode: 'on', childGithubMode: 'on' };
+  assert.deepEqual(childRulesFor({ ...on, childRuleModes: {} }, 'constructor'), { rules: on, own: [], odd: [] });
+  for (const bad of ['warn', ['legal'], null, { legal: 'warn' }, { legal: { childGitHubMode: 'warn' } }]) {
+    const r = childRulesFor({ ...on, childRuleModes: bad }, 'legal');
+    assert.deepEqual([r.rules, r.odd.length], [on, 1], JSON.stringify(bad));
   }
 });
 
@@ -553,6 +580,18 @@ test('a real light child with neither rule turned on: every run as before, and t
   assert.ok(!said.some((l) => /s-out: childGithubMode|SECRET-VALUE/.test(l)), 'a project with its own token is not named, and no value is logged');
 });
 
+test('w11556: a rule in off changes nothing for a run and logs nothing, while the other still warns', (t) => {
+  const lines: string[] = [];
+  t.mock.method(console, 'log', (...a: unknown[]) => void lines.push(a.join(' ')));
+  const c = childDaemon(t, { childFenceMode: 'off', childGithubMode: 'warn', workerFence: undefined, writeLock: false, workerIntegrity: undefined });
+  const x = c.x as unknown as { childSpec(s: LaunchSpec, id: string): LaunchSpec };
+  const sent = specOf({ cwd: path.dirname(c.root), env: { LANG: 'C' } });
+  assert.equal(x.childSpec(sent, 's-off'), sent);
+  const said = lines.filter((l) => l.includes('(warn only, w11548)'));
+  assert.ok(said.some((l) => /s-off: childGithubMode "on" would leave it/.test(l)), said.join('\n'));
+  assert.ok(!said.some((l) => /childFenceMode/.test(l)), said.join('\n'));
+});
+
 test("a real child's own git keeps the project's token when another run is sent without one", (t) => {
   const c = childDaemon(t, {});
   const x = c.x as unknown as { ownGitEnv: boolean; childSpec(s: LaunchSpec, id: string): LaunchSpec };
@@ -560,9 +599,12 @@ test("a real child's own git keeps the project's token when another run is sent 
   t.after(() => void (was === undefined ? delete process.env.GH_TOKEN : (process.env.GH_TOKEN = was)));
   process.env.GH_TOKEN = NO_GITHUB_TOKEN;
   x.ownGitEnv = true;
-  x.childSpec(specOf({}), 's-1');
-  assert.equal(process.env.GH_TOKEN, NO_GITHUB_TOKEN);
-  x.childSpec(specOf({ env: { GH_TOKEN: 'the-projects' } }), 's-2');
-  x.childSpec(specOf({}), 's-3');
-  assert.equal(process.env.GH_TOKEN, 'the-projects');
+  inProject({}, () => {
+    x.childSpec(specOf({}), 's-1');
+    assert.equal(projectEnv().GH_TOKEN, NO_GITHUB_TOKEN);
+    x.childSpec(specOf({ env: { GH_TOKEN: 'the-projects' } }), 's-2');
+    x.childSpec(specOf({}), 's-3');
+    assert.equal(projectEnv().GH_TOKEN, 'the-projects');
+    assert.equal(process.env.GH_TOKEN, NO_GITHUB_TOKEN, 'the environment every project shares holds no login (w11567)');
+  });
 });

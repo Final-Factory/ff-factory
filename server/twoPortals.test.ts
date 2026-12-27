@@ -9,7 +9,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Rig, until, type RigOptions, type Worker } from './twoPortalsRig.ts';
+import { hostFiles, pidAlive } from '../machine/agentHost.ts';
+import { MACHINE, PROJECT, Rig, until, type RigOptions, type Worker } from './twoPortalsRig.ts';
+import { killTree } from './proc.ts';
 import { CAP_REFUSED_HOLD_MS } from './sessions.ts';
 
 const OPEN: Record<string, string> = {};
@@ -55,11 +57,13 @@ async function keepers(r: Rig, sides: Side[] = ['hub', 'cell']): Promise<Folder[
   for (const make of [add, addClone]) make('a worker no portal here knows', path.join(r.root, 'tmp', `ffa-5c0ff${String(++strangers).padStart(3, '0')}`));
   return all;
 }
+/** A cache: a loose file would keep the folder of a worker that said no DONE (w11679). */
+const FILE = 'node-compile-cache/a';
 /** A finished worker of `side`, with nothing unsaved: its own portal's clean-up removes this one, so the pass did look. */
 async function finished(r: Rig, side: Side): Promise<Worker> {
   const w = await r.worker(side);
   await until('its turn over', () => r.info(w).turns === 1);
-  r.files(w.temp, { 'scratch.txt': 'x' });
+  r.files(w.temp, { [FILE]: 'x' });
   await r.finish(w);
   return w;
 }
@@ -79,10 +83,12 @@ computer('clean-up keeps the other portal\'s workers\' folders', { limit: 60 }, 
       const mine = await finished(r, side);
       const theirs = await finished(r, other[side]);
       const one = await r.oneCleaner();
-      await r.cleanup(one ? 'hub' : side);
+      const cleaner = one ? 'hub' : side;
+      const did = await r.cleanup(cleaner);
+      const why = has(mine.temp, FILE) ? `; ${mine.id} stayed: ${JSON.stringify(await r.op(cleaner, 'whyKept'))} ${JSON.stringify(did)}`.slice(0, 4000) : '';
       // With one cleaner for both portals, a finished worker's folder of either is its to remove.
-      assertKept([...keep, ...(one ? [] : [{ what: `${SAY[other[side]]} finished worker's, which its own portal cleans`, dir: theirs.temp, files: ['scratch.txt'] }])]);
-      assert.ok(!has(mine.temp, 'scratch.txt'), 'its own finished worker\'s folder went: the pass did look at these folders');
+      assertKept([...keep, ...(one ? [] : [{ what: `${SAY[other[side]]} finished worker's, which its own portal cleans`, dir: theirs.temp, files: [FILE] }])]);
+      assert.ok(!has(mine.temp, FILE), `its own finished worker's folder went: the pass did look at these folders${why}`);
     });
     await sub(`${SAY[side]} clean-up keeps its own finished worker's uncommitted and untracked work`, async () => {
       const w = await finished(r, side);
@@ -265,6 +271,24 @@ computer('light folders', { limit: 20 }, async (r, sub) => {
     await r.cleanup('hub');
     assert.ok(has(two, 'notes.md'));
   });
+  await sub('one a disconnected project left is named to the main portal, stays while it holds unsaved work, and a person can delete it after (w11573)', async () => {
+    const two = path.join(path.dirname(one), 'agent2');
+    r.clone(path.join(two, 'work'), true);
+    r.unassign();
+    await r.gone();
+    const left = () => r.hub.store.machines.get(MACHINE)?.sandboxes?.find((s) => s.leftBy === PROJECT);
+    await until('the folder left', left, () => r.tail('hub'));
+    assert.equal(left()!.id, 'agent2');
+    await r.cleanup('hub');
+    await assert.rejects(r.hub.mm.deleteLightFolder(MACHINE, 'agent2'));
+    await assert.rejects(r.hub.mm.deleteLightFolder(MACHINE, 'agent2', true), 'nor by force');
+    assert.ok(has(two, 'work', 'untracked.txt'));
+    fs.rmSync(path.join(two, 'work'), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(path.join(two, 'notes.md'), { force: true });
+    await r.hub.mm.deleteLightFolder(MACHINE, 'agent2');
+    assert.ok(!has(two), 'freed');
+    assert.ok(has(one, 'half-written.md'), "the main portal's own stays");
+  });
 });
 
 computer('FFU slots', { limit: 20, ffuSlots: 2 }, async (r, sub) => {
@@ -426,6 +450,68 @@ computer('the reserve', { limit: 3 }, async (r, sub) => {
   });
 });
 
+// ---------------------------------------------------------------- a lifted hold and light folders (w11604)
+
+const lightFolders = (r: Rig) => {
+  const dir = path.join(r.root, 'sandboxes', 'agent-work');
+  return fs.existsSync(dir) ? fs.readdirSync(dir).filter((d) => /^agent\d+$/.test(d)) : [];
+};
+/** `n` stopped workers of `side` that gave their light folders up, each with a message waiting for `side`'s held computer. */
+async function heldWorkers(r: Rig, side: Side, n: number): Promise<Worker[]> {
+  const p = r.portal(side);
+  const m = p.store.machines.get('mx')!;
+  p.store.putMachine({ ...m, drain: { words: 'hold it for agents', who: 'lothsahn', by: 'the test', at: new Date().toISOString(), resumes: 'running', scope: 'agents' } } as unknown as typeof m);
+  r.placeAgain(side);
+  const all: Worker[] = [];
+  for (let i = 0; i < n; i++) {
+    const w = await r.worker(side, { start: false });
+    Object.assign(r.info(w), { kind: 'worker', status: 'stopped', turns: 1, machineSandbox: `agent${50 + i}`, placeReleased: { at: new Date().toISOString(), sandbox: `agent${50 + i}`, branch: '', why: 'it waited' } });
+    p.sessions.send(w.id, 'long task', 'system');
+    all.push(w);
+  }
+  return all;
+}
+/** The hold's end, then the send queue's rounds until `n` of the workers run and three more rounds change nothing. */
+async function lift(r: Rig, side: Side, workers: Worker[], n: number): Promise<void> {
+  const p = r.portal(side);
+  const m = p.store.machines.get('mx')!;
+  p.store.putMachine({ ...m, drain: undefined } as typeof m);
+  const running = () => workers.filter((w) => r.info(w).status === 'running').length;
+  // Each round is past the hold a refused start has, as the queue's later passes are.
+  let round = 0;
+  const pass = () => p.sessions.drain(Date.now() + ++round * (CAP_REFUSED_HOLD_MS + 1000));
+  pass();
+  await until(`${n} of ${side}'s workers mid-turn`, () => {
+    if (running() < n) pass();
+    return running() >= n;
+  }, () => ` (${running()} run; ${workers.map((w) => r.queuedWhy(w) ?? 'sent').join(' | ')})${r.tail(side)}`);
+  for (let i = 0; i < 3; i++) {
+    pass();
+    // The daemon's own answer to a further message comes after its answers to the starts of this round.
+    await r.look(side);
+    await until('no folder being made and no start unanswered', () => !p.mm.startPending('mx') && !workers.some((w) => /^being placed/.test(r.queuedWhy(w) ?? '')));
+  }
+  assert.equal(running(), n);
+}
+computer('a lifted hold', { limit: 3 }, async (r, sub) => {
+  await sub('8 stopped workers of the main portal and 3 places: 3 folders, one for each that runs', async () => {
+    const all = await heldWorkers(r, 'hub', 8);
+    assert.deepEqual(lightFolders(r), [], 'none while it is held');
+    await lift(r, 'hub', all, 3);
+    assert.equal(lightFolders(r).length, 3);
+  });
+});
+computer('a lifted hold with the other portal\'s workers there', { limit: 3 }, async (r, sub) => {
+  await r.connect(3);
+  await sub("8 stopped workers of the second portal, 3 places and 2 of them the main portal's: no more folders than places", async () => {
+    for (let i = 0; i < 2; i++) await r.running(await r.worker('hub', { long: true }));
+    const all = await heldWorkers(r, 'cell', 8);
+    await lift(r, 'cell', all, 1);
+    // Its portal cannot see the main portal's two: it learns of them by one refused start, whose folder stays for that worker.
+    assert.ok(lightFolders(r).length <= 2, `${lightFolders(r).join(', ')}`);
+  });
+});
+
 // ---------------------------------------------------------------- holds and settings, from the first moment
 
 computer('a paused computer', { limit: 6 }, async (r, sub) => {
@@ -479,6 +565,8 @@ computer('connect, disconnect, reconnect', { limit: 20 }, async (r, sub) => {
     for (let i = 0; i < 40; i++) await r.look('hub');
     await new Promise((res) => setTimeout(res, 1500));
     assert.equal(r.info(c).status, 'running', 'cut off mid-turn');
+    // w11573: the main portal knows which worker it waits for.
+    await until('what the disconnect waits for', () => r.hub.mm.projectLeaving(MACHINE, PROJECT)?.running.some((x) => x.id === c.id), () => r.tail('hub'));
     await r.endTurn(c);
     await r.cellDown();
     await goesOn();
@@ -501,6 +589,88 @@ computer('connect, disconnect, reconnect', { limit: 20 }, async (r, sub) => {
     await r.restart();
     assert.ok(has(c.temp, 'work', 'untracked.txt') && has(h.temp, 'notes.txt'));
   });
+});
+
+// ---------------------------------------------------------------- a disconnect that cannot wait (w11573)
+
+computer('a disconnect by force', { config: { agentHosts: true } }, async (r, sub) => {
+  const h = await r.worker('hub', { text: '#wait 600' });
+  await r.running(h);
+  await r.connect(5);
+  const c = await r.worker('cell', { text: '#wait 600' });
+  await r.running(c);
+  const hostOf = (side: 'hub' | 'cell', id: string) => until('its host', () => (JSON.parse(fs.readFileSync(hostFiles(path.join(r.appDir(side), 'hosts', id)).host, 'utf8')) as { pid?: number }).pid, () => r.tail(side));
+  const [host, mains] = [await hostOf('cell', c.id), await hostOf('hub', h.id)];
+  r.files(c.temp, { 'unsaved.txt': 'x' });
+  try {
+    await sub('a worker that never ends is ended, its files stay, and the main portal\'s worker goes on', async () => {
+      r.unassign();
+      await until('what the disconnect waits for', () => r.hub.mm.projectLeaving(MACHINE, PROJECT)?.running.some((x) => x.id === c.id), () => r.tail('hub'));
+      r.unassign(true);
+      await r.gone();
+      assert.ok(!pidAlive(host), 'its process is gone');
+      assert.ok(has(c.temp, 'unsaved.txt'));
+      assert.equal(r.info(h).status, 'running');
+    });
+  } finally {
+    // Its turn outlasts the test, and Windows removes no folder that a program works in.
+    await killTree(mains, 1000);
+  }
+});
+
+// ---------------------------------------------------------------- a project daemon that hangs (w11614)
+
+computer('a project daemon left hanging by a restart', { config: { agentHosts: true } }, async (r, sub) => {
+  await r.connect(5);
+  const { pid: old } = await r.look('cell');
+  const w = await r.worker('cell', { text: '#wait 15' });
+  const said = () => r.cell.store.readTranscript(w.id).flatMap((e) => (e.kind === 'assistant' ? [e.text] : []));
+  await until('the worker mid-turn in its host', () => said().some((t) => /Working for 15 s/.test(t)), () => r.tail('cell'));
+  const host = (JSON.parse(fs.readFileSync(hostFiles(path.join(r.appDir('cell'), 'hosts', w.id)).host, 'utf8')) as { pid: number }).pid;
+  const ends: string[] = [];
+  r.cell.sessions.events.on('turnEnd', (_s: unknown, text: string) => ends.push(text));
+  try {
+    await sub('the next main daemon ends it before it starts another, and leaves its worker running', async () => {
+      await r.op('cell', 'freeze');
+      await new Promise((x) => setTimeout(x, 500));
+      await r.stopParent(true);
+      // Windows ends it with the main daemon: libuv puts a child in a job that dies with its parent. Its worker's host is detached.
+      const left = process.platform !== 'win32';
+      if (left) assert.ok(pidAlive(old), 'it hangs on past the main daemon, as on m5');
+      else await until('Windows to end it with the main daemon', () => !pidAlive(old));
+      await r.startParent();
+      await r.cellUp();
+      const now = await r.look('cell');
+      assert.notEqual(now.pid, old);
+      assert.ok(!pidAlive(old), 'the old one is gone');
+      const log = r.logOf('hub');
+      if (left) {
+        const ended = log.indexOf(`(pid ${old}, started`);
+        assert.ok(ended >= 0 && log.indexOf(': it did not stop by itself: ended (', ended) > ended, r.tail('hub'));
+        assert.ok(log.indexOf(`daemon (pid ${now.pid})`) > log.indexOf(': it did not stop by itself: ended (', ended), `ended first, then started${r.tail('hub')}`);
+      }
+      const last = `(pid ${old}) did not end in order; `;
+      await until('the new one to say what the old one handled last', () => r.logOf('cell').includes(last), () => r.tail('cell'));
+      assert.match(r.logOf('cell').split(last)[1].split('\n')[0], new RegExp(`link \\w+ of ${PROJECT}\\b`), 'named with its project (w11567)');
+      assert.ok(pidAlive(host), "the worker's host was not touched");
+      assert.ok(now.live.includes(w.id), `the new one took the worker back${r.tail('cell')}`);
+    });
+    await sub("the worker's turn goes on to its end, and is told once", async () => {
+      await until("the turn's end at the second portal", () => ends.length > 0, () => r.tail('cell'));
+      assert.equal(r.info(w).status, 'idle');
+      assert.equal(ends.length, 1);
+      assert.equal(said().filter((t) => /Working for 15 s/.test(t)).length, 1, 'the turn was not started again');
+      assert.ok(pidAlive(host));
+    });
+  } finally {
+    for (const pid of [old, host]) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // gone
+      }
+    }
+  }
 });
 
 // ---------------------------------------------------------------- disk

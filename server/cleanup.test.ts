@@ -110,7 +110,7 @@ test('rules per platform: Windows (checked with Windows paths anywhere) and macO
   assert.deepEqual(tempOld.except, ['claude', 'claude-*'], "Claude Code's temp has its own rule");
   // w7241: the runner move's state file and its marker in the daemon's own temp are never aged out; other temps are as before
   const dt = cleanupRules({ platform: 'linux', home: '/home/u', tmp: '/tmp', daemonTemp: '/home/u/ffw/tmp-daemon' }, DEFAULT_CLEANUP).filter((r) => r.id === 'temp-old');
-  assert.deepEqual(dt.find((r) => r.dir === '/home/u/ffw/tmp-daemon')?.except, ['claude', 'claude-*', 'runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', 'abandoned-git-looks*.json', '*.migrated']);
+  assert.deepEqual(dt.find((r) => r.dir === '/home/u/ffw/tmp-daemon')?.except, ['claude', 'claude-*', 'runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', 'abandoned-git-looks*.json', '*.migrated', 'closed-temp', 'sandbox-files']);
   assert.deepEqual(dt.find((r) => r.dir === '/tmp')?.except, ['claude', 'claude-*']);
   const withAgentTemp = cleanupRules({ platform: 'darwin', home: '/Users/ben', tmp: '/var/folders/xy/T', agentTemp: '/Volumes/scratch/agents' }, DEFAULT_CLEANUP);
   assert.deepEqual(at(withAgentTemp, 'agent-temp'), ['/var/folders/xy/T', '/Volumes/scratch/agents']);
@@ -337,10 +337,10 @@ test('thresholds: host soft default, per-machine settings, and what set_app_conf
   assert.equal(hostSoftFreeGB({ warnFreeGB: 80, cleanup: { ...DEFAULT_CLEANUP } }), 80, 'unset: the warn level (w1101), no longer warn + 40');
   assert.equal(hostSoftFreeGB({ warnFreeGB: 80, cleanup: { ...DEFAULT_CLEANUP, softFreeGB: 150 } }), 150);
   // A new machine with nothing in config: a 20 GB soft threshold (w1951; it was 80).
-  assert.deepEqual(machineCleanupSettings({}, 'm3'), { everyMinutes: 60, softFreeGB: 20, staleOutput: STALE_OUTPUT_DEFAULTS });
+  assert.deepEqual(machineCleanupSettings({}, 'm3'), { everyMinutes: 60, softFreeGB: 20, staleOutput: STALE_OUTPUT_DEFAULTS, steadySlotTrim: 'on' });
   const machines = { cleanup: { softFreeGB: { '*': 70, m3: 40 }, everyMinutes: 30 } };
-  assert.deepEqual(machineCleanupSettings({ machines }, 'm3'), { everyMinutes: 30, softFreeGB: 40, staleOutput: STALE_OUTPUT_DEFAULTS });
-  assert.deepEqual(machineCleanupSettings({ machines }, 'lothdesktop'), { everyMinutes: 30, softFreeGB: 70, staleOutput: STALE_OUTPUT_DEFAULTS });
+  assert.deepEqual(machineCleanupSettings({ machines }, 'm3'), { everyMinutes: 30, softFreeGB: 40, staleOutput: STALE_OUTPUT_DEFAULTS, steadySlotTrim: 'on' });
+  assert.deepEqual(machineCleanupSettings({ machines }, 'lothdesktop'), { everyMinutes: 30, softFreeGB: 70, staleOutput: STALE_OUTPUT_DEFAULTS, steadySlotTrim: 'on' });
   assert.equal(machineCleanupSettings({ machines: { cleanup: { staleOutput: { mode: 'dry-run', shaBuildDays: 5 } } } }, 'm5').staleOutput.mode, 'dry-run', 'machines.cleanup.staleOutput reaches every daemon');
 
   const cfg = { hostGuard: { warnFreeGB: 80, criticalFreeGB: 40, cleanup: { ...DEFAULT_CLEANUP } } } as unknown as Config;

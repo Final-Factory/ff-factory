@@ -69,7 +69,7 @@ test('w11167: what fffctl wrote a moment ago counts at a sign-in, and no edit of
   const at = (ip: string) => ({ socket: { remoteAddress: ip }, headers: {} }) as unknown as http.IncomingMessage;
   assert.equal((await portal.usePasswordLink(at('203.0.113.8'), link, 'picked by ann herself')).ok, true, 'a new link works at once');
   const bad = await Promise.all(Array.from({ length: 40 }, () => portal.usePasswordLink(at('203.0.113.9'), 'x', 'picked by nobody')));
-  assert.equal(bad.filter((r) => !r.ok && r.status === 401).length, 2, 'at most two wait for the files');
+  assert.equal(bad.filter((r) => !r.ok && r.status === 401).length, 5, 'each counts before it waits for the files, so the address limit stops the rest');
 
   const seen = new Devices(data);
   const d = seen.upsert('ann', 'aa', req, '203.0.113.7', 'pending');

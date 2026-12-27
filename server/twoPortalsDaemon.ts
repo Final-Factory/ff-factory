@@ -16,6 +16,7 @@ import type { HelperResult } from './privileged.ts';
 import type { MachineGuardEffects } from '../machine/hostGuard.ts';
 import { cleanupFactsFile, Daemon, readToken, RECONNECT_MS, withRootDefaults, type DaemonConfig } from '../machine/daemon.ts';
 import { CHILDREN } from '../machine/childDaemons.ts';
+import { LEFTOVER } from '../machine/childRunning.ts';
 import { liveFfuSlotMax, NoFreeSlot, readSlotState, slotFree, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import { readCleanupFacts } from '../machine/leftovers.ts';
 import { gitSpawnSync } from './safeGit.ts';
@@ -86,6 +87,15 @@ interface Inside {
   pause: { command(paused: boolean): void };
   cfg: { parentAdmission?: unknown };
   reportToParent(linked: boolean): void;
+  closedSince?: object;
+  doneSince?: object;
+  noteClosed?(): void;
+  lookTempIds?(): Promise<void>;
+  tempIds?: Set<string>;
+  mayReturn?: Set<string>;
+  notClosedNow?(id: string): string | undefined;
+  closedLately?(id: string): string | undefined;
+  rootPeers?: { reread?(): void };
   /** Only a daemon that shares its worker root with another says these (w11545). */
   sharedRootTick?(): void;
   entries: Map<string, { s: SessionHandle }>;
@@ -118,6 +128,7 @@ async function main() {
   // The waits between two daemons, shortened: what they decide does not depend on their length.
   RECONNECT_MS.value = 100;
   for (const [k, v] of Object.entries({ HANDOVER_LOOK_MS: 100 })) if (k in CHILDREN) (CHILDREN as Record<string, number>)[k] = v;
+  Object.assign(LEFTOVER, { SELF_MS: 1_000, TERM_MS: 1_000 });
   const shared = (await import(new URL('../machine/sharedRoot.ts', import.meta.url).href).catch(() => undefined)) as { SHARED_ROOT?: Record<string, number> } | undefined;
   if (shared?.SHARED_ROOT) Object.assign(shared.SHARED_ROOT, { WRITE_MS: 250, READ_MS: 50 });
 
@@ -171,6 +182,8 @@ async function main() {
     procs: () => [],
   });
   me.awake = () => undefined;
+  let waited = 0;
+  for (const c of [me.closedSince, me.doneSince]) if (c) Object.assign(c, { now: () => Date.now() + waited });
   if (me.children) Object.assign(me.children.d, { script: import.meta.filename, nodeArgs: ['--no-warnings'] });
 
   // A message's answer goes to whoever asked: the test when it handed the message in here, else the portal.
@@ -201,6 +214,7 @@ async function main() {
       holds: me.machineHolds(),
       ended,
       owned: Object.keys(me.owners ?? {}),
+      mayReturn: [...(me.mayReturn ?? [])],
       scalesRunners: !!me.ciRunnerScale,
       watchesDisk: !!me.guard,
     }),
@@ -226,6 +240,18 @@ async function main() {
       }
       return ended;
     },
+    /** The 30 minutes a closed worker's folder waits pass, looked at each minute as its own timer does (w11194). */
+    waits: async () => {
+      await me.lookTempIds?.();
+      // What the other daemon said last is remembered for seconds (LOOK_KEPT_MS); the looks below all come within a moment.
+      me.rootPeers?.reread?.();
+      for (let i = 0; i <= 31; i++) {
+        me.noteClosed?.();
+        if (i < 31) waited += 60_000;
+      }
+    },
+    /** Why each worker folder on the root is not a closed worker's to this daemon, for a failure's text. */
+    whyKept: () => [...(me.tempIds ?? [])].map((id) => `${id}: ${me.notClosedNow?.(id) ?? me.closedLately?.(id) ?? 'closed'}`),
     /** Whether `session` would be given FFU slot `slot` now, judged on the facts this daemon wrote for its workers. */
     slot: ({ slot, session }: { slot: string; session: string }) => {
       me.writeCleanupFacts();
@@ -262,6 +288,11 @@ async function main() {
     },
     /** Its tray's pause, on or off. */
     pause: ({ on }: { on: boolean }) => void me.pause.command(on),
+    /** Its main thread hangs for good, once it has answered (w11614). */
+    freeze: () => {
+      setTimeout(() => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0), 200);
+      return null;
+    },
     quit: () => {
       setImmediate(quit);
       return null;

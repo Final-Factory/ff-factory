@@ -363,3 +363,65 @@ test('GitHub permission refused (w1186): a real 403 still says "A GitHub token n
   await expect(page.locator('.gbar', { hasText: 'GitHub is rate limiting us.' })).toHaveCount(0);
   await testInfo.attach('banner-github-token', { body: await page.screenshot(), contentType: 'image/png' });
 });
+
+// w11725 (CI run 52143146781, WebKit): a bar that came between a tap's press and its release pushed the page down, the
+// release landed beside the button and the browser made no click of it: the menu did not open, Done did not stop the mic.
+test('a bar that comes or goes under a finger waits for the tap: the button pressed still gets its click', async ({ authed: page }) => {
+  let push = (_tokenWarnings: TokenWarning[]) => {};
+  await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((m) => server.send(m));
+    let host: object = {};
+    server.onMessage((m) => {
+      const ev = JSON.parse(String(m));
+      if (ev.type === 'state') host = ev.state.host = { ...ev.state.host, tokenWarnings: [] };
+      else if (ev.type === 'host') return; // the server's own host news would take the test's warning away
+      ws.send(JSON.stringify(ev));
+    });
+    push = (tokenWarnings) => ws.send(JSON.stringify({ type: 'host', host: { ...host, tokenWarnings } }));
+  });
+  await page.reload(); // onto the routed socket
+  const bar = page.locator('.gbar', { hasText: 'A bar under the finger' });
+  // On a phone the Menu button, first in the page's header.
+  const button = isMobile(page) ? page.getByRole('button', { name: 'Menu' }) : page.locator('main button:visible').first();
+  await expect(button).toBeVisible();
+  await expect(bar).toHaveCount(0);
+  // The desktop button's own action (it may cover the page) stays out of the test; the phone's menu is part of it.
+  await button.evaluate((el, quiet) => {
+    el.addEventListener('click', (e) => {
+      el.dataset.clicks = String(Number(el.dataset.clicks ?? 0) + 1);
+      if (quiet) e.stopPropagation();
+    });
+  }, !isMobile(page));
+
+  const press = async (during: () => Promise<void>) => {
+    const b = (await button.boundingBox())!;
+    await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+    await page.mouse.down();
+    await during();
+    // Within the pixel a pressed button sinks by (:active); a bar is 36 px.
+    expect.soft(Math.abs((await button.boundingBox())!.y - b.y), 'the button stays under the finger').toBeLessThan(3);
+    await page.mouse.up();
+    return b.y;
+  };
+  // It comes: the tap counts, then the bar has its room above the page.
+  const y = await press(async () => {
+    push([{ id: 'w11725', kind: 'github-token', text: 'A bar under the finger. It says something.' }]);
+    await expect(bar).toBeAttached();
+  });
+  await expect(button).toHaveAttribute('data-clicks', '1');
+  if (isMobile(page)) {
+    await expect(page.locator('.shell.drawer-open')).toBeAttached();
+    await page.locator('.scrim').click({ position: { x: 380, y: 400 } });
+    await expect(page.locator('.shell.drawer-open')).toHaveCount(0);
+  }
+  await expect(bar).toBeVisible();
+  await expect.poll(async () => (await button.boundingBox())!.y).toBeGreaterThan(y + 20);
+  // It goes: the same.
+  await press(async () => {
+    push([]);
+    await expect(bar).toHaveCount(0);
+  });
+  await expect(button).toHaveAttribute('data-clicks', '2');
+  await expect.poll(async () => (await button.boundingBox())!.y).toBe(y);
+});

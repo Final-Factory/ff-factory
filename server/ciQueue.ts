@@ -86,6 +86,8 @@ export const FILE_FETCH_BUDGET_PER_LOOK = 12;
 export const RECHECK_ALONE_MS = 30 * 60_000;
 /** w10758: max extra held-back candidates tried per look when admission-time updateBranch hits a conflict. */
 export const MAX_CONFLICT_BACKFILLS = 4;
+/** w11691: a branch in use (branchInUse: its worker's turn, or commits not pushed) this long wakes its worker: nothing else would. */
+export const IN_USE_WAKE_MS = 60 * 60_000;
 
 export type CiQueueConflictsMode = 'off' | 'early' | 'on';
 
@@ -204,6 +206,43 @@ export function queueOrder(cands: readonly QueueCand[], admittedSoFar = 0): Queu
   return out;
 }
 
+/** w11660: why a held-back pull request was started before the next one that waited. */
+export type PickWhy = 'main fix' | 'recheck' | 'priority' | 'green before' | 'longest waiting' | 'fairness place' | 'overlap pass-over' | 'only one waiting';
+
+/** w11660: the pick's reason, and the waiting pull request it was picked over (absent when no other waited). */
+export interface PickReason {
+  why: PickWhy;
+  over?: string;
+}
+
+/** The part of the order above priority: trunk fixes, then rechecks (both by age among themselves). */
+const rank = (c: QueueCand) => (c.trunkFix ? 2 : c.recheck ? 1 : 0);
+
+/**
+ * w11660: the first rule that puts `x` before the best of the others left (`left`: those after it in the order it was picked
+ * from). `oldest`: its place was one kept for the oldest waiter; `by`: the order the place would have had otherwise.
+ */
+function reasonOf(x: QueueCand, left: readonly QueueCand[], oldest: boolean, by: typeof byAge = byPriority): PickReason {
+  const next = left.filter((c) => c !== x && !c.queued && !c.admitted && !c.backoff).sort((a, b) => rank(b) - rank(a) || (rank(a) ? byAge(a, b) : by(a, b)))[0];
+  if (!next) return { why: 'only one waiting' };
+  const over = next.ref;
+  if (rank(x) !== rank(next)) return { why: x.trunkFix ? 'main fix' : 'recheck', over };
+  if (rank(x)) return { why: 'longest waiting', over };
+  if (oldest && by(next, x) < 0) return { why: 'fairness place', over };
+  if (by === byPriority && prio(x) !== prio(next)) return { why: 'priority', over };
+  return { why: !!x.onceGreen !== !!next.onceGreen ? 'green before' : 'longest waiting', over };
+}
+
+/** w11660: why `x` was next in `order` (queueOrder's, for `admittedSoFar`), with those in `taken` no longer waiting. */
+export function pickReason(order: readonly QueueCand[], x: QueueCand, admittedSoFar = 0, taken?: { has(c: QueueCand): boolean }): PickReason {
+  const at = order.indexOf(x);
+  const k = order.slice(0, at).filter((c) => !rank(c) && !c.admitted).length;
+  return reasonOf(x, order.slice(at + 1).filter((c) => !taken?.has(c)), oldestTurn(admittedSoFar + k));
+}
+
+/** w11660: how the log says it, after what the admission did. */
+export const pickText = (r: PickReason | undefined): string => (r ? `; picked${r.over ? ` over ${r.over}` : ''}: ${r.why}` : '');
+
 export interface QueuePlan {
   /** Gate runs (in jobs) GitHub's queue may hold now. */
   room: number;
@@ -212,6 +251,8 @@ export interface QueuePlan {
   cancel: QueueCand[];
   /** Held-back runs to start now. */
   admit: QueueCand[];
+  /** w11660: why each of `admit` was picked. */
+  why: Map<QueueCand, PickReason>;
   /** w10750: held-back candidates passed over this look because their files overlap an in-flight/admitted PR. */
   passedOver?: QueueCand[];
 }
@@ -229,10 +270,12 @@ function pickConflictAwareAdmits(
   order: readonly QueueCand[],
   places: number,
   inFlightFiles: ReadonlySet<string>,
-): { admit: QueueCand[]; passedOver: QueueCand[] } {
+  admittedSoFar: number,
+): Pick<QueuePlan, 'admit' | 'why'> & { passedOver: QueueCand[] } {
   const top = order.slice(0, places);
   const need = top.filter((c) => !c.queued && !c.admitted).length;
-  if (!need) return { admit: [], passedOver: [] };
+  const why: QueuePlan['why'] = new Map();
+  if (!need) return { admit: [], why, passedOver: [] };
   const active = new Set<string>(inFlightFiles);
   for (const c of top) {
     if ((c.queued || c.admitted) && c.files) for (const f of c.files) active.add(f);
@@ -259,11 +302,12 @@ function pickConflictAwareAdmits(
         passedOverSet.add(head);
       }
     }
+    why.set(pick, pick === head ? pickReason(order, pick, admittedSoFar, chosen) : { why: 'overlap pass-over', over: head.ref });
     chosen.add(pick);
     admit.push(pick);
     if (pick.files) for (const f of pick.files) active.add(f);
   }
-  return { admit, passedOver: [...passedOverSet] };
+  return { admit, why, passedOver: [...passedOverSet] };
 }
 
 /**
@@ -287,10 +331,15 @@ export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQ
   const full = queueOrder(o.cands, o.admittedSoFar ?? 0);
   if (full.some((c) => c.backoff)) return { ...queuePlan({ ...o, cands: o.cands.filter((c) => !c.backoff) }), order: full };
   const order = full;
+  const soFar = o.admittedSoFar ?? 0;
+  const starting = (picked: readonly QueueCand[], reason = (c: QueueCand) => pickReason(order, c, soFar)): Pick<QueuePlan, 'admit' | 'why'> => {
+    const admit = picked.filter((c) => !c.queued && !c.admitted);
+    return { admit, why: new Map(admit.map((c) => [c, reason(c)])) };
+  };
   const room = Math.max(0, Math.floor((o.idle + QUEUE_BUFFER - o.otherQueued - o.pending) / Math.max(1, o.jobs)));
   // w11438: while paused (a hold is active), ordinary PRs are neither admitted nor cancelled, but a recognised trunk
   // repair whose run was cancelled (e.g. before it was linked to its red-main request) is restarted immediately.
-  if (o.paused) return { room, order, cancel: [], admit: order.filter((c) => c.trunkFix && !c.queued && !c.admitted) };
+  if (o.paused) return { room, order, cancel: [], ...starting(order.filter((c) => c.trunkFix)) };
   const protectedCount = order.filter((c) => c.trunkFix || c.admitted || c.recheck).length;
   const hasQueuedTrunkFix = order.some((c) => c.trunkFix && c.queued);
   const places = hasQueuedTrunkFix ? Math.max(room, protectedCount) : Math.max(room, o.floor ?? QUEUE_FLOOR, protectedCount);
@@ -307,10 +356,13 @@ export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQ
       ? Math.max(0, Math.max(spare, overdue ? 1 : 0) - others.filter(kept).length)
       : placesLeft(spare - others.filter(kept).length, FRANTIC_ALONE_MS);
     const waiting = others.filter((c) => !kept(c));
-    if (o.aloneFor === undefined ? overdue : o.aloneFor >= FRANTIC_ALONE_MS) waiting.sort(o.aloneFor === undefined || oldestTurn(o.admittedSoFar ?? 0) ? byAge : byOnceGreen);
+    const pastLimit = o.aloneFor === undefined ? overdue : o.aloneFor >= FRANTIC_ALONE_MS;
+    const oldest = o.aloneFor === undefined || oldestTurn(soFar);
+    if (pastLimit) waiting.sort(oldest ? byAge : byOnceGreen);
     const start = [...lead.slice(0, places), ...others.filter(kept), ...waiting.slice(0, left)];
     const back = [...lead.slice(hasQueuedTrunkFix ? places : places + 1), ...waiting.slice(left)];
-    return { room, order, admit: start.filter((c) => !c.queued && !c.admitted), cancel: back.filter((c) => c.queued && !kept(c) && !c.trunkFix) };
+    const reason = (c: QueueCand) => (pastLimit && waiting.includes(c) ? reasonOf(c, waiting.slice(waiting.indexOf(c) + 1), oldest, byOnceGreen) : pickReason(order, c, soFar));
+    return { room, order, ...starting(start, reason), cancel: back.filter((c) => c.queued && !kept(c) && !c.trunkFix) };
   }
   // w10758: when a pre-merge freshness recheck is waiting in GitHub's queue (and no frantic/trunk-fix leads),
   // hold back fresh non-admitted runs beyond spare idle runners so the recheck grabs the next free runner immediately
@@ -324,15 +376,14 @@ export function queuePlan(o: { cands: readonly QueueCand[]; idle: number; otherQ
     const left = o.aloneFor === undefined ? Math.max(0, Math.max(spare, overdue ? 1 : 0)) : placesLeft(spare, RECHECK_ALONE_MS);
     const start = [...order.filter(kept), ...others.slice(0, left)];
     const back = others.slice(left);
-    return { room, order, admit: start.filter((c) => !c.queued && !c.admitted), cancel: back.filter((c) => c.queued && !kept(c) && !c.trunkFix) };
+    return { room, order, ...starting(start), cancel: back.filter((c) => c.queued && !kept(c) && !c.trunkFix) };
   }
   const cancel = order.slice(hasQueuedTrunkFix ? places : places + 1).filter((c) => c.queued && !c.admitted && !c.trunkFix && !c.recheck);
   if (o.conflictAware) {
-    const { admit, passedOver } = pickConflictAwareAdmits(order, places, o.inFlightFiles ?? new Set());
-    return { room, order, cancel, admit, ...(passedOver.length ? { passedOver } : {}) };
+    const { admit, why, passedOver } = pickConflictAwareAdmits(order, places, o.inFlightFiles ?? new Set(), soFar);
+    return { room, order, cancel, admit, why, ...(passedOver.length ? { passedOver } : {}) };
   }
-  const admit = order.slice(0, places).filter((c) => !c.queued && !c.admitted);
-  return { room, order, cancel, admit };
+  return { room, order, cancel, ...starting(order.slice(0, places)) };
 }
 
 /** A held-back wait's place, for its CI wait's text and ci_hold's listing (1-based), with the line to show. */
@@ -450,7 +501,7 @@ export function heldBackText(ref: string, p: { place: number; of: number; entry:
   if (e.conflict) return `${ref}: held back in FF Factory's CI queue; merging the trunk in conflicted (${e.conflict}): resolve, ff-pr push, and block on CI again`;
   if (e.admittedAt) return `${ref}: admitted from FF Factory's CI queue at ${e.admittedAt.slice(11, 16)}Z (${e.how === 'merged' ? 'the trunk merged in, a fresh run starting' : 'its run re-run'})`;
   const by = e.why === 'queue' ? 'no free runner' : `held by ${e.why}`;
-  const again = e.retryAt ? `; GitHub failed to start it (${e.tries ?? 1} so far), tried again from ${e.retryAt.slice(11, 16)}Z` : '';
+  const again = e.inUseSince ? "; its turn came, and it waits for its worker's turn to end or its commits to be pushed" : e.retryAt ? `; GitHub failed to start it (${e.tries ?? 1} so far), tried again from ${e.retryAt.slice(11, 16)}Z` : '';
   return `${ref}: ${HELD_BACK}${p.place} of ${p.of} (${by}, since ${e.since.slice(11, 16)}Z)${again}; it starts on today's trunk when admitted: do not re-run it`;
 }
 

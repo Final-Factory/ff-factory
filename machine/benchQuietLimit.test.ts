@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BenchQuiet, CHAIN_BREAK_MS, OUTSIDE, PAUSE_CAP_MS, TURN_PAUSE_CAP_MS, TURN_PAUSE_CHAIN_MS, type QuietHolder, type QuietLook, type QuietState } from './benchQuiet.ts';
+import { BenchQuiet, CHAIN_BREAK_MS, OUTSIDE, standingServer, PAUSE_CAP_MS, TURN_PAUSE_CAP_MS, TURN_PAUSE_CHAIN_MS, type QuietHolder, type QuietLook, type QuietState } from './benchQuiet.ts';
 import { BenchOverlap, OVERLAP_FILE, QUIET_WATCH_FILE, overlapLines, readOverlap, writeOverlap, writeQuietWatch, type OverlapRecord } from './benchOverlap.ts';
 import { heldBackArgs } from './benchHeldBack.ts';
 import { BENCH_WARN_LEAD_MIN, turnDraining, turnNearEnd } from './benchLock.ts';
@@ -40,6 +40,7 @@ function machine(o: Os, start: { procs: Proc[]; envs: Record<number, ProcEnv>; h
   const make = () =>
     new BenchQuiet({
       mode: 'enforce',
+      workerRoot: o.os === 'win32' ? 'D:\\ffw' : '/home/u/ffw',
       holder: () => w.holder,
       procs: async () => w.procs,
       envOf: async (pids) => new Map(pids.flatMap((p) => (w.envs[p] ? [[p, w.envs[p]] as const] : []))),
@@ -220,7 +221,7 @@ test("a person's build beside the turn is listed, the holder's own is not (w1151
 
 const lookOf = (ticket: string, running: QuietLook['running'] = []): QuietLook => ({ holder: holderOf(ticket), procs: [], running, paused: [] });
 
-test('the record goes on after a restart, names the time nobody looked, and joins a build seen again at once (w11514)', () => {
+test('the record goes on after a restart, names the time nobody looked, and joins a build seen again at once (w11514)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w11514-'));
   try {
     const dir = path.join(root, 'daemon', 'bench.queue', 't00000001');
@@ -257,7 +258,7 @@ test('the record goes on after a restart, names the time nobody looked, and join
     assert.match(overlapLines({ v: 1, first: now / 1000 - 60, last: now / 1000, items: [], gaps: [] }, now)[0], /^quiet to its end/);
     assert.match(overlapLines(undefined, now)[0], /^NOT RECORDED/);
 
-    assert.equal(writeQuietWatch(root, T0), undefined);
+    assert.equal(await writeQuietWatch(root, T0), undefined);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'daemon', 'bench.queue', QUIET_WATCH_FILE), 'utf8')), { ts: T0 / 1000 });
     // a ticket let go meanwhile is not made again, and no other name is a path
     assert.ok(writeOverlap(root, 't00000002', r));
@@ -287,4 +288,69 @@ test('a queue script from before w11514 is asked once a turn, not every 15 secon
 test('a turn hears what it holds back only from its last minutes on (w11514)', () => {
   assert.equal(turnNearEnd(T0 + 20 * MIN, T0), false);
   assert.equal(turnNearEnd(T0 + BENCH_WARN_LEAD_MIN * MIN, T0), true);
+});
+
+for (const o of OSES) {
+  test(`${o.os}: an installed FFU server beside the turn is named, and the turn is still quiet (w11514, t00000801)`, async () => {
+    const world = o.os === 'win32' ? 'C:\\u\\ffu-world\\bin\\ffu-server.exe' : '/home/u/ffu-world/bin/ffu-server';
+    const prog = world.replace(/\\/g, '/');
+    const m = machine(o, { procs: [{ pid: 500, ppid: 1, cmd: `${world} --dir x/sector --listen 100.64.0.1:7778` }], envs: {}, holder: holderOf('t00000001') });
+    await m.tick();
+    const look = m.w.looks[0];
+    assert.deepEqual(look.running, []);
+    assert.deepEqual(look.standing, [prog]);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'w11514-'));
+    try {
+      fs.mkdirSync(path.join(root, 'daemon', 'bench.queue', 't00000001'), { recursive: true });
+      let now = T0;
+      const ov = new BenchOverlap({ read: (t) => readOverlap(root, t), write: (t, r) => writeOverlap(root, t, r), log: () => undefined, now: () => now });
+      for (let i = 0; i < 3; i++, now += 5_000) ov.look(look);
+      const lines = overlapLines(readOverlap(root, 't00000001'), now);
+      assert.match(lines[0], /^quiet to its end/);
+      assert.equal(lines[1], `standing server beside it, as beside every turn here: ${prog} (w11514)`);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const o of OSES) {
+  test(`${o.os}: the shared worlds right under the worker folder are standing servers (w11514, t00000814)`, async () => {
+    const at = (w: string) => (o.os === 'win32' ? `D:\\ffw\\${w}\\bin\\ffu-server.exe` : `/home/u/ffw/${w}/bin/ffu-server`);
+    const [main, ff1] = [at('ffu-world'), at('ffu-world-ff1')];
+    const m = machine(o, {
+      procs: [
+        { pid: 500, ppid: 1, cmd: `${main} --dir x/ffu-world/sector --start factory:2000:1 --tps 16 --listen 100.64.0.1:7777` },
+        { pid: 501, ppid: 500, cmd: `${main} --ffu-crash-monitor @ffu-crash-500-1 x/crashes ffu-server 500` },
+        { pid: 600, ppid: 1, cmd: `${ff1} --dir x/ffu-world-ff1/sector --start world-file:x/start.world --tps 16 --listen 100.64.0.1:7778` },
+        { pid: 601, ppid: 600, cmd: `${ff1} --ffu-crash-monitor @ffu-crash-600-1 x/crashes ffu-server 600` },
+      ],
+      envs: {},
+      holder: holderOf('t00000814'),
+    });
+    await m.tick();
+    assert.deepEqual(m.w.looks[0].running, []);
+    assert.deepEqual(m.w.looks[0].standing, [main, ff1].map((p) => p.replace(/\\/g, '/')));
+    assert.deepEqual([...m.w.stopped], []);
+  });
+}
+
+test('a server from a cargo target, a worker install or a session is no standing one (w11514)', async () => {
+  const none = () => false;
+  for (const cmd of [
+    '/home/u/src/ffu/target/release/ffu-server --listen :1',
+    '/home/u/ffw/ffu-slots/2/bin/ffu-server --listen :1',
+    'D:\\ffw\\ffu-slots\\2\\bin\\ffu-server.exe --listen :1',
+    '/home/u/ffw/sandboxes/agent-work/a/ffu-world/bin/ffu-server --listen :1',
+    '/home/u/ffw/tmp/ffa-1/ffu-world/bin/ffu-server --listen :1',
+    '/home/u/ffw/ffu-worlds/bin/ffu-server --listen :1',
+    '/home/u/ffw/ffu-world/target/release/bin/ffu-server --listen :1',
+    '/home/u/ffu-world/bin/ffu-headless serve',
+    'ffu-server --listen :1',
+  ])
+    assert.equal(standingServer({ cmd }, cmd.startsWith('D:') ? 'd:/ffw/' : '/home/u/ffw', none), undefined, cmd);
+  const cmd = '/home/u/ffu-world/bin/ffu-server --listen :1';
+  const m = machine(L, { procs: [{ pid: 500, ppid: 1, cmd }], envs: { 500: { person: 'p' } }, holder: holderOf('t00000001') });
+  await m.tick();
+  assert.deepEqual(m.w.looks[0].running, [{ who: OUTSIDE, image: 'ffu-server', why: "a person's work is never paused" }]);
 });

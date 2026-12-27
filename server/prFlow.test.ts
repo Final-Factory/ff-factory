@@ -206,6 +206,11 @@ test('merge: merges on green with --match-head-commit; running waits (exit 3); r
   const red = fake({ 'gh pr view': ok(pr()), 'gh run list': runs([{ databaseId: 9, workflowName: 'ci', status: 'completed', conclusion: 'failure' }]) });
   assert.equal(prMain(['merge'], red), 1);
   assert.match(red.said, /red: ci \(failure, run 9\)/);
+  // w11691: with what its log says failed.
+  const log = "gate\tthe tests\t2026-12-27T08:00:00.0000000Z ##[error]ffu-sim/lib::a::b passes at main's tip ab0613e21a: this pull request breaks it.\n";
+  const told = fake({ 'gh pr view': ok(pr()), 'gh run list': runs([{ databaseId: 9, workflowName: 'ci', status: 'completed', conclusion: 'failure' }]), 'gh run view 9 -R Final-Factory/ff-factory --log-failed': ok(log) });
+  assert.equal(prMain(['merge'], told), 1);
+  assert.match(told.said, /run 9\)\n  ffu-sim\/lib::a::b passes at main's tip ab0613e21a: this pull request breaks it\.\nRead a red run/);
   const none = fake({ 'gh pr view': ok(pr()), 'gh run list': runs([]) });
   assert.equal(prMain(['merge'], none), 3);
 });

@@ -24,49 +24,6 @@ import { atLeast, type WorkPriority } from '../shared/types.ts';
 import { MEM_RESERVE_GB, UNITY_LAUNCH_MEM_GB, UNITY_MEM_SHARE } from '../shared/unityMemory.ts';
 import { agentBusyReasons, avoidOf, busyReasons, classOf, classRank, classText, holdOf, placeId, SIZE_CLASSES, type Computer, type PlacementPrefs, type SizeClass } from './placement.ts';
 
-const NOT_A_NAME = String.raw`(?!(?:not|never|no|avoid|except|without|off|on|to|in|at|or|and|nor)\b)[\w-]+`;
-const RUNNER_SETUP = new RegExp(
-  String.raw`\b(?:no|without|(?:not|never|don['’]t)\s+(?:to\s+)?(?:add|install|register|create|make|set\s+up|change|start))` +
-    String.raw`(?:\s+${NOT_A_NAME}){0,3}?\s+(?:runners?(?:\s+(?:count|slots?|services?|changes?|settings?|restarts?))?|(?:config(?:uration)?|settings?)(?:\s+changes?)?|reboots?|restarts?)` +
-    String.raw`(?:\s+(?:is\s+|are\s+)?(?:needed|required|wanted))?` +
-    String.raw`\s+(?:on|to|of|for|at|in)\s+(?:the\s+)?${NOT_A_NAME}(?:(?:\s*[,/]\s*(?:(?:or|and|nor)\s+)?|\s+(?:or|and|nor)\s+)(?:(?:on|to|of|for|at|in)\s+)?${NOT_A_NAME})*`,
-  'gi',
-);
-
-/**
- * `text` without its phrases about how a computer is set up ("no extra runner on biscuit", "do not install a runner on
- * m3"): they say what not to change there, not that the work stays off it. w10842's link leg, pinned to biscuit, was read
- * as barred from it by that phrase and waited 4 h (w10922). Each becomes ";", which ends the reach of a "not" before it.
- */
-export function withoutSetupPhrases(text: string): string {
-  return text.replace(RUNNER_SETUP, ';');
-}
-
-/**
- * Explicit machine exclusions in a timed leg's brief or constraints (w9287: e.g. "Do NOT run on BEAST or LothLaptop").
- * Strips FF Factory's auto-appended timed-leg boilerplate and ignores clauses citing a stale "crash hold" (w6687).
- */
-export function excludedMachinesFromText(text: string | undefined, known: readonly string[]): Record<string, string> {
-  if (!text?.trim() || !known.length) return {};
-  const body = withoutSetupPhrases(text.replace(/\n\nFF Factory filed this for worker[\s\S]*/, ''));
-  const out: Record<string, string> = {};
-  for (const raw of known) {
-    const id = placeId(raw);
-    if (!id || out[id]) continue;
-    const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(String.raw`\b(?:not|never|no|avoid|except|without|off)\b[^.;\n]{0,40}\b${escaped}\b`, 'gi');
-    for (const m of body.matchAll(re)) {
-      const start = Math.max(0, body.lastIndexOf('\n', m.index ?? 0) + 1);
-      const end = body.indexOf('\n', (m.index ?? 0) + m[0].length);
-      const line = body.slice(start, end === -1 ? body.length : end);
-      if (/\bcrash\s+hold\b/i.test(line)) continue;
-      out[id] = `brief rules out ${id}: "${m[0].replace(/\s+/g, ' ').trim().slice(0, 80)}"`;
-      break;
-    }
-  }
-  return out;
-}
-
 /** A worker that holds a sandbox on a computer, and whether it can leave it for a timed leg (Agents.preemptFacts). */
 export interface Occupant {
   session: string;

@@ -561,7 +561,7 @@ test("w3572: replay of ffu#397: requests waiting for another request's PR to mer
   assert.match(did.get('w1') ?? '', /^told: PR #397 conflicts with main/);
   await until("the owner's worker is told", () => told().length === 1);
   const text = (told()[0] as { text: string }).text;
-  assert.match(text, /w2, w3 wait for it to merge\. It is w1's: merge main into its branch, resolve, push, and wait on its CI again/);
+  assert.match(text, /w2, w3 wait for it to merge\. It is w1's: merge main into its branch, resolve \(ff-pr push runs `python3 tools\/keep_sorted\.py --remerge <files>`.*\), push, and wait on its CI again/);
   assert.match(store.work.get('w1')!.log.join('\n'), new RegExp(`${ref} conflicts at aaaaaaa: told ${owner.id}`));
   // The next looks (still conflicting, same head): nobody is woken or told again.
   for (let i = 0; i < 3; i++) {

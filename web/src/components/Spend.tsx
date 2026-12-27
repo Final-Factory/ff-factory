@@ -424,7 +424,9 @@ export function SpendTab() {
         {f.disk ? ` The disk is ${Math.round((f.disk.usedBytes / f.disk.totalBytes) * 100)}% used.` : ''}
       </p>
       <p className="small dim">
-        Kept {g.retainDays} days after their request closes (and for as long as it is open). From {g.gzipAtUsedPercent}% of the disk used, idle ones are compressed; from {g.pruneAtUsedPercent}%, those past their retention are deleted, oldest first; at {g.alertAtUsedPercent}% it tells the owner. A deleted transcript keeps its request’s cost record.
+        {g.deleteChats
+          ? `Kept ${g.retainDays} days after their request closes (and for as long as it is open). From ${g.gzipAtUsedPercent}% of the disk used, idle ones are compressed; from ${g.pruneAtUsedPercent}%, those past their retention are deleted, oldest first; at ${g.alertAtUsedPercent}% it tells the owner. A deleted transcript keeps its request’s cost record.`
+          : `Kept with no time limit. From ${g.gzipAtUsedPercent}% of the disk used, idle ones are compressed and stay readable and searchable; at ${g.alertAtUsedPercent}% it tells the owner.`}
       </p>
       <p className="small dim">
         <button className="link-btn small" onClick={() => navigate({ view: 'dispatcher' })}>

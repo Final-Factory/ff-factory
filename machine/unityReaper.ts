@@ -23,6 +23,7 @@
 // main clone, a person's own checkout), a build whose owner is alive and that shows progress. Pure decisions are
 // `ownerOf` and `verdict`; `UnityReaper` gathers the facts and acts.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
 import { parsePsJson } from '../server/watchdog.ts';
@@ -55,6 +56,10 @@ const MIN = 60_000;
  *   clock in its progress lines bounds each silence (Unity's log has no clock of its own). So a build its owner asks about
  *   is stalled after 10 min with neither log nor CPU (a Burst step keeps its CPU busy), or 20 min of silent log whatever
  *   its CPU (2x the longest measured, for a slower machine's Burst; a spinning hang).
+ * - FREE_CPU_SHARE: a guess (w10397). On 2026-12-26 LothDesktop's build pid 487108 was ended as hung after 30 min, on a
+ *   computer at 100% CPU: it was starved. So every stall is counted only over looks between which at least this share of the
+ *   machine's cores (and one whole core) stood idle: then anything that wanted a core got one, whatever its priority. A look
+ *   whose CPU could not be read counts nothing. A hung build on a machine that is never free is kept, and logged every STARVED_LOG_EVERY_MS.
  * - ORPHAN_LOOKS: an orphan must be seen as one by two looks in a row, so one odd process listing never counts.
  */
 export const REAP = {
@@ -67,6 +72,9 @@ export const REAP = {
   OWNED_STALL_MS: 10 * MIN,
   OWNED_LOG_STALL_MS: 20 * MIN,
   ORPHAN_LOOKS: 2,
+  FREE_CPU_SHARE: 0.1,
+  /** A build kept waiting by a busy computer is logged this often, with what it used. */
+  STARVED_LOG_EVERY_MS: 10 * MIN,
   /** How often the daemon looks by itself. */
   LOOK_EVERY_MS: MIN,
 } as const;
@@ -99,6 +107,8 @@ export interface ReaperDeps {
   remove(p: string): void;
   sleep(ms: number): Promise<void>;
   now(): number;
+  /** Idle CPU time of all cores together so far, ms, and how many cores; undefined when it cannot be read. */
+  cpuIdle(): { idleMs: number; cores: number } | undefined;
   log(line: string): void;
   /** Something the orchestrator should hear: a build was killed. */
   onEvent(text: string): void;
@@ -156,10 +166,12 @@ export interface Judged {
   owner: Owner;
   /** Looks in a row that saw the owner gone. */
   orphanLooks: number;
-  /** Time since the log last grew or the tree last used CPU (counted from first sight at the earliest). */
+  /** Time with free CPU on the machine since the log last grew or the tree last used CPU (from first sight at the earliest). */
   stalledMs: number;
-  /** Time since the log last grew (from first sight when it has no log file). */
+  /** Time with free CPU on the machine since the log last grew (from first sight at the earliest). */
   logStalledMs: number;
+  /** As stalledMs, by the clock, busy machine or not. */
+  quietMs: number;
   /** The worker asking owns it (w1874): it may be ended as soon as it is stalled, whatever its age. */
   owned?: boolean;
   /** It writes a -logFile whose time was read (false: stdout, or no file yet): only then does a silent log alone count. */
@@ -168,7 +180,8 @@ export interface Judged {
 
 export function verdict(j: Judged): { kill: boolean; why: string } {
   const min = (ms: number) => `${Math.round(ms / MIN)} min`;
-  const state = `running ${min(j.ageMs)}, no log or CPU progress for ${min(j.stalledMs)}`;
+  const busy = j.quietMs - j.stalledMs >= MIN ? ` with CPU free (${min(j.quietMs)} in all; the computer was too busy to tell for the rest)` : '';
+  const state = `running ${min(j.ageMs)}, no log or CPU progress for ${min(j.stalledMs)}${busy}`;
   if (j.owned) {
     if (j.logKnown !== false && j.logStalledMs >= REAP.OWNED_LOG_STALL_MS) return { kill: true, why: `stalled, and yours: its log has not grown for ${min(j.logStalledMs)} (a healthy build's log is silent ${min(REAP.OWNED_LOG_STALL_MS / 2)} at most, measured), running ${min(j.ageMs)}` };
     if (j.stalledMs >= REAP.OWNED_STALL_MS) return { kill: true, why: `stalled, and yours: ${state}` };
@@ -182,7 +195,7 @@ export function verdict(j: Judged): { kill: boolean; why: string } {
   }
   if (j.ageMs >= REAP.HUNG_MIN_AGE_MS && j.stalledMs >= REAP.HUNG_STALL_MS) return { kill: true, why: `hung: ${state} (${j.owner.why}, but it does nothing)` };
   if (j.ageMs >= REAP.SPIN_MAX_AGE_MS && j.logStalledMs >= REAP.HUNG_STALL_MS) return { kill: true, why: `hung: running ${min(j.ageMs)} with a log silent for ${min(j.logStalledMs)} (${j.owner.why}; it still uses CPU)` };
-  return { kill: false, why: `${j.owner.why}; running ${min(j.ageMs)}, last progress ${min(j.stalledMs)} ago: kept${ownNote}` };
+  return { kill: false, why: `${j.owner.why}; running ${min(j.ageMs)}, last progress ${min(j.quietMs)} ago${busy ? `, only ${min(j.stalledMs)} of it with CPU free` : ''}: kept${ownNote}` };
 }
 
 /** The -logFile of a Unity command line, relative ones against the project (where our scripts and Unity's batch mode work). `-` (stdout) is none. */
@@ -219,10 +232,19 @@ interface Seen {
   born: number;
   firstSeen: number;
   orphanLooks: number;
-  cpuMs?: number;
-  /** When cpuMs was read. */
-  cpuReadAt?: number;
+  /** Each process's CPU time at the last look, by pid; undefined when one could not be read. */
+  cpu?: Map<number, number>;
+  /** When the last look was, and the machine's idle time then. */
+  readAt: number;
+  idle?: { idleMs: number; cores: number };
+  /** The log's last write at the last look. */
+  logAt?: number;
+  /** By the clock: when the tree last used CPU. */
   cpuAt: number;
+  /** Judged.stalledMs and logStalledMs so far. */
+  stalledMs: number;
+  logStalledMs: number;
+  starvedLogAt?: number;
 }
 
 export interface Reaped {
@@ -355,6 +377,7 @@ export class UnityReaper {
     const runs = asker ? (d.runs?.() ?? []) : [];
     const facts = new Map((await d.inspect([...wanted])).map((f) => [f.pid, f]));
     const now = d.now();
+    const idle = d.cpuIdle();
     const out: Reaped[] = [];
     const live = new Set<string>();
     for (const { u, place } of cands) {
@@ -370,21 +393,39 @@ export class UnityReaper {
       const key = `${u.pid}|${cmd}`;
       live.add(key);
       let s = this.seen.get(key);
-      if (!s || Math.abs(s.born - born) > 5_000) this.seen.set(key, (s = { born, firstSeen: now, orphanLooks: 0, cpuAt: now }));
+      if (!s || Math.abs(s.born - born) > 5_000) this.seen.set(key, (s = { born, firstSeen: now, orphanLooks: 0, cpuAt: now, readAt: now, stalledMs: 0, logStalledMs: 0 }));
       const owner = ownerOf(u, procs, facts, d.platform);
       s.orphanLooks = owner.gone ? s.orphanLooks + 1 : 0;
       const tree = treeOf(procs, u.pid);
-      const cpu = tree.reduce((n, pid) => n + (facts.get(pid)?.cpuMs ?? 0), 0);
+      const cpu = tree.every((pid) => facts.get(pid)?.cpuMs !== undefined) ? new Map(tree.map((pid) => [pid, facts.get(pid)!.cpuMs!])) : undefined;
+      const span = now - s.readAt;
+      // CPU used since the last look, by process: one that ended takes nothing off, one started since counts whole.
+      const before = s.cpu;
+      const used = cpu && before ? [...cpu].reduce((n, [pid, ms]) => n + Math.max(0, ms - (before.get(pid) ?? 0)), 0) : undefined;
       // Progress is CPU at a working rate since the last read, not any CPU at all (w1874: a hung Unity idles at ~3%).
-      if (s.cpuMs !== undefined && s.cpuReadAt !== undefined && now > s.cpuReadAt && cpu - s.cpuMs >= REAP.CPU_BUSY_SHARE * (now - s.cpuReadAt)) s.cpuAt = now;
-      s.cpuMs = cpu;
-      s.cpuReadAt = now;
+      const worked = used !== undefined && span > 0 && used >= REAP.CPU_BUSY_SHARE * span;
+      const freeCores = idle && s.idle && idle.cores === s.idle.cores && span > 0 ? (idle.idleMs - s.idle.idleMs) / span : undefined;
+      const free = freeCores !== undefined && freeCores >= Math.max(1, REAP.FREE_CPU_SHARE * idle!.cores);
+      // Time that says something about the build: the machine had CPU to spare, and what the build used was read.
+      const fair = free && used !== undefined ? span : 0;
       const logFile = logFileOf(cmd, u.project!, d.platform);
       const logAt = logFile ? d.mtime(logFile) : undefined;
-      const logStalledMs = now - Math.min(now, logAt ?? s.firstSeen);
-      const stalledMs = now - Math.min(now, Math.max(s.cpuAt, logAt ?? 0, s.firstSeen));
+      const grew = logAt !== undefined && logAt > (s.logAt ?? s.readAt);
+      const sinceLog = grew ? Math.min(fair, Math.max(0, now - logAt)) : fair;
+      s.logStalledMs = grew ? sinceLog : s.logStalledMs + fair;
+      s.stalledMs = worked ? 0 : grew ? sinceLog : s.stalledMs + fair;
+      if (worked) s.cpuAt = now;
+      const quietMs = now - Math.min(now, Math.max(s.cpuAt, logAt ?? 0, s.firstSeen));
+      if (freeCores !== undefined && !free && !worked && now - (s.starvedLogAt ?? -Infinity) >= REAP.STARVED_LOG_EVERY_MS) {
+        s.starvedLogAt = now;
+        d.log(`unity reaper: ${label} used ${used === undefined ? 'an unread amount of CPU' : `${(used / span).toFixed(2)} core(s) with all it started`} over ${Math.round(span / 1000)} s while the computer had ${freeCores.toFixed(1)} of ${idle!.cores} cores free: this time does not count as hung (w10397)`);
+      }
+      s.cpu = cpu;
+      s.readAt = now;
+      s.idle = idle;
+      if (logAt !== undefined) s.logAt = logAt;
       const owned = this.ownedBy(asker, u, place, procs, runs);
-      const v = verdict({ ageMs: Math.max(0, now - born), owner, orphanLooks: s.orphanLooks, stalledMs, logStalledMs, owned, logKnown: logAt !== undefined });
+      const v = verdict({ ageMs: Math.max(0, now - born), owner, orphanLooks: s.orphanLooks, stalledMs: s.stalledMs, logStalledMs: s.logStalledMs, quietMs, owned, logKnown: logAt !== undefined });
       const unknown = v.kill ? this.unknownWork?.(place.id, this.runSession(u, procs)) : undefined;
       if (unknown) {
         out.push({ pid: u.pid, sandbox: place.id, killed: false, line: `${label}: kept: ${unknown} (w11563)` });
@@ -464,6 +505,17 @@ export async function inspectProcs(platform: UnityPlatform, pids: number[], now 
     });
 }
 
+/** Idle time of all cores so far, on every OS; undefined when the system gives none (then no stall is counted, w10397). */
+export function machineCpuIdle(cpus: () => { times: { idle: number } }[] = () => os.cpus()): { idleMs: number; cores: number } | undefined {
+  try {
+    const all = cpus();
+    const idleMs = all.reduce((n, c) => n + c.times.idle, 0);
+    return all.length && idleMs > 0 ? { idleMs, cores: all.length } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The reaper's hands on the real machine, from the daemon's Unity process deps (listing, kill, file effects). */
 export function realReaperDeps(platform: UnityPlatform, u: UnityDeps, o: Pick<ReaperDeps, 'places' | 'log' | 'onEvent' | 'afterKill' | 'runs'>): ReaperDeps {
   return {
@@ -482,6 +534,7 @@ export function realReaperDeps(platform: UnityPlatform, u: UnityDeps, o: Pick<Re
     remove: (p) => u.remove(p),
     sleep: (ms) => u.sleep(ms),
     now: () => u.now(),
+    cpuIdle: machineCpuIdle,
     ...o,
   };
 }

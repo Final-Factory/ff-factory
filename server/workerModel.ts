@@ -4,6 +4,7 @@
 // the reason goes into the request's log and the start reply. docs/orchestrators.md "Which model a worker starts on".
 
 import { isAskedReason } from './modelPrefs.ts';
+import { engineOf } from '../shared/modelPriority.ts';
 
 /** What start_agent says when an orchestrator names another model with no reason. */
 export const MODEL_REASON_HELP =
@@ -33,6 +34,12 @@ export const autoWorkerModel = (cfg: { defaultModel: string }): string => {
   return m && m !== 'auto' ? m : 'opus';
 };
 
+/** Whether a model reason marks a small task ("small: <why>"): the person's Small tasks list applies (w9100). */
+export const isSmallReason = (reason: string | undefined): boolean => /^\s*small\s*:/i.test(reason ?? '');
+
+/** The model Auto starts a small task on (w11692): Sonnet, where config models admits it, else what Auto starts any worker on. */
+export const autoSmallModel = (cfg: { models: string[]; defaultModel: string }): string => (modelAllowed(cfg.models, 'sonnet') ? 'sonnet' : autoWorkerModel(cfg));
+
 /** What a model parameter's description says it takes. */
 export const modelChoices = (cfg: { models: string[]; defaultModel: string }) =>
   `One of ${cfg.models.join(', ')} or their full ids, or a Gemini model such as gemini-4-neon or gemini-helium (runs on agy). Omit it: the person's default (Settings, read live), else Auto (${autoWorkerModel(cfg)}).`;
@@ -52,14 +59,27 @@ export const autoModelRefusal = (cfg: { defaultModel: string }, model: string, w
  * w8888: the start line's model words when the person's default changed between start_agent reading it (`was`) and the
  * worker's start reading it again (`now`): startWorker took `now`, so the line says that, not the note made from `was`.
  */
-export function liveDefaultNote(cfg: { defaultModel: string }, note: string, was: string | undefined, now: string | undefined, who: string | undefined): string {
+export function liveDefaultNote(cfg: { models: string[]; defaultModel: string }, note: string, was: string | undefined, now: string | undefined, who: string | undefined, reason?: string): string {
   if (was === now) return note;
+  if (isSmallReason(reason)) return smallNote(now ?? autoSmallModel(cfg), reason, who, !now);
   const whose = who ? `${who}'s` : "the person's";
   return now ? ` on ${now} (${whose} default model)` : ` on ${autoWorkerModel(cfg)} (${whose} default model is Auto now)`;
 }
 
+/** w11711: the start line's model words for a worker its start moved to another provider (startWorker): what it runs on too. */
+export function movedAtStartNote(runsOn: string | undefined, note: string): string {
+  const named = /^ on (\S+)/.exec(note)?.[1];
+  return named && runsOn && engineOf(named) !== engineOf(runsOn) ? `${note}, moved at its start to ${runsOn}` : note;
+}
+
 /** At most this many characters of a reason are kept in the log. */
 export const MODEL_REASON_MAX = 200;
+
+/** w11692: a small start's words when its model came from a list: the reason stays in the log, so small starts can be counted. */
+function smallNote(model: string, reason: string | undefined, who: string | undefined, auto = false): string {
+  const why = (reason ?? '').replace(/\s+/g, ' ').trim().slice(0, MODEL_REASON_MAX);
+  return ` on ${model} (${why}; ${who ? `${who}'s` : "the person's"} Small tasks list${auto ? ' is Auto' : ''})`;
+}
 
 /**
  * The model a start names and the words its log line carries (" on sonnet (small: one doc file)"), or throws: an unknown
@@ -83,6 +103,7 @@ export function workerModelChoice(
   // (a dashboard start, or "asked: <their words>") still wins. startWorker puts the forced one on a start that names none.
   if (forced) {
     const asked = !!model && (from === 'human' || isAskedReason(a.model_reason));
+    if (!asked && isSmallReason(a.model_reason)) return { model: undefined, note: smallNote(forced, a.model_reason, who) };
     if (!asked) return { model: undefined, note: ` on ${forced} (${who ? `${who}'s` : "the person's"} default model)` };
     const reason = a.model_reason?.replace(/\s+/g, ' ').trim().slice(0, MODEL_REASON_MAX);
     // w8742: asked for the model that is their default as well: still asked, so a later default change leaves it alone.
@@ -90,6 +111,8 @@ export function workerModelChoice(
     if (!modelAllowed(cfg.models, model)) throw new Error(`model must be one of ${cfg.models.join(', ')} or a full id of one of those families (default ${forced})`);
     return { model, note: ` on ${model}${reason ? ` (${reason})` : ''}`, asked: true };
   }
+  // w11692: a small task that names no model starts on Auto's small model, not on the default one (it fell to Opus).
+  if (!model && isSmallReason(a.model_reason)) return { model: autoSmallModel(cfg), note: smallNote(autoSmallModel(cfg), a.model_reason, who, true) };
   if (!model || model === auto) return { model, note: '', ...(named ? { asked: true as const } : {}) };
   // w8742 (lothsahn, 2026-12-06): on Auto, a model an orchestrator names because it is "the person's default model" is a
   // stale copy (the default is read here, at the start, as `forced`): the worker starts on the default instead.
@@ -99,7 +122,7 @@ export function workerModelChoice(
   if (from === 'orchestrator' && !reason) throw new Error(MODEL_REASON_HELP);
   // w8744 (lothsahn: "It should be honored unless I specifically tell you to dispatch a workitem with a different model"):
   // under Auto an orchestrator names another model only for a small task (sonnet, haiku) or on the person's words.
-  if (from === 'orchestrator' && !isAskedReason(reason) && !(/^\s*small\s*:/i.test(reason ?? '') && SMALL_MODELS.has(modelFamily(model)))) {
+  if (from === 'orchestrator' && !isAskedReason(reason) && !(isSmallReason(reason) && SMALL_MODELS.has(modelFamily(model)))) {
     throw new Error(autoModelRefusal(cfg, model, who));
   }
   return { model, note: ` on ${model}${reason ? ` (${reason})` : ''}`, ...(named ? { asked: true as const } : {}) };
@@ -107,7 +130,7 @@ export function workerModelChoice(
 
 /**
  * The family a model names ("fable" for "fable", "claude-fable-5-2" and "claude-fable-5-2[1m]"), else the name itself in
- * lower case. A session's `model` is the alias it was started with until its process reports the full id (w8703).
+ * lower case. A session's `model` is the name it was started with (keptModel), its `activeModel` the full id that answers.
  */
 export function modelFamily(model: string | undefined): string {
   const m = (model ?? '').trim().toLowerCase().replace(/\[[^\]]*\]$/, '');
@@ -116,6 +139,62 @@ export function modelFamily(model: string | undefined): string {
 
 /** Whether two model names are the same family ("opus" and "claude-opus-5-5"). */
 export const sameModel = (a: string | undefined, b: string | undefined) => !!a && !!b && modelFamily(a) === modelFamily(b);
+
+/**
+ * w11694: a versioned Claude id as its alias ("claude-opus-5-5[1m]" is "opus[1m]"), which Claude Code resolves to the
+ * newest version it knows at each start. An alias and a Gemini name stay as they are.
+ */
+export function unversioned(model: string): string {
+  const m = /^claude-(opus|sonnet|haiku|fable|mythos)-[\w.-]+(\[[^\]]*\])?$/i.exec(model.trim());
+  return m ? `${m[1]}${m[2] ?? ''}`.toLowerCase() : model;
+}
+
+/**
+ * w11694: the `model` a session keeps once its process reports the id it runs on. The next start passes `model` again, so
+ * keeping the reported id held a resumed session on the version of its first start for good. The name it was asked for
+ * stays (an alias, or an id someone named); a process that reports another model leaves that model's alias. The version
+ * that answers is `activeModel`.
+ */
+export function keptModel(asked: string | undefined, reported: string | undefined): string | undefined {
+  if (!reported) return asked;
+  return sameModel(asked, reported) ? asked : unversioned(reported);
+}
+
+/**
+ * w11694, once: the sessions saved before keptModel hold the id their process reported. Each goes back to its alias, so its
+ * next start is on the latest version, unless someone named that id: its start line in a request's log does ("started
+ * worker <id> ... on claude-opus-5-5"), or `named` does (its standing agent's or the config's own model). A worker whose
+ * model a person picked, with no start line left to read, keeps its id too. Changes the sessions in place; says which.
+ */
+export function unversionSessions(
+  sessions: Iterable<{ id: string; model?: string; modelPinned?: 'asked' | 'auto'; modelAuto?: string }>,
+  logs: Iterable<readonly string[] | undefined>,
+  named: (id: string) => string | undefined,
+): { moved: string[]; kept: string[] } {
+  const starts = new Map<string, string[]>();
+  for (const log of logs) {
+    for (const l of log ?? []) {
+      const id = /\bstarted worker (\S+) /.exec(l)?.[1];
+      if (id) starts.set(id, [...(starts.get(id) ?? []), l]);
+    }
+  }
+  const moved: string[] = [];
+  const kept: string[] = [];
+  for (const s of sessions) {
+    const id = s.model;
+    if (!id || unversioned(id) === id) continue;
+    const lines = starts.get(s.id);
+    const inLine = lines?.some((l) => l.split(' on ').some((rest) => rest.startsWith(id) && !/^[\w[-]/.test(rest.slice(id.length))));
+    if (named(s.id) === id || inLine || (s.modelPinned === 'asked' && !lines)) {
+      kept.push(`${s.id} (${id})`);
+      continue;
+    }
+    s.model = unversioned(id);
+    if (s.modelAuto) s.modelAuto = unversioned(s.modelAuto);
+    moved.push(`${s.id} (${id})`);
+  }
+  return { moved, kept };
+}
 
 /**
  * w8703 (lothsahn, 2026-12-06: "Can we switch the workers to fable?", "When the model is switched on the UI it should

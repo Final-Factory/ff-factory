@@ -857,7 +857,7 @@ export class DevRequests {
     let conversation = input.conversation?.trim();
     if (input.request?.trim()) {
       w = o.devTarget(input.request);
-      if (!w) throw new Error(`no request "${input.request}"; list_work shows them`);
+      if (!w) throw new Error(o.noSuchRequest(input.request));
       const mine = o.devLinksOf(w).filter((x) => same(x.link.person.userId, owner.userId));
       const convs = [...new Set(mine.map((x) => x.link.conversation))];
       if (!convs.length) throw new Error(`${w.id} has no FFBox conversation of ${owner.displayName}'s to answer`);

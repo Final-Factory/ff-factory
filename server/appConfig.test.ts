@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { tmpDir } from './testTmp.ts';
 import { OWNER_ONLY_KEYS, SETTABLE_KEYS, checkReviewers, normalizeSetting, readBackSetting, setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
-import { githubFromVault } from './githubTokens.ts';
+import { githubFromVault, githubVaultOnly } from './githubTokens.ts';
 import { FFBOX_HASH_FILE, ffboxTokenHash } from './configMigration.ts';
 import { tokenSha256 } from './providerProtocol.ts';
 import { autoCompactSettings } from './autoCompact.ts';
@@ -306,6 +307,16 @@ test('set_app_config: placement.build (w1606) is a list like placement.live; nul
   assert.deepEqual(cfg.placement, {});
 });
 
+test('set_app_config: machines.githubVaultOnly is off (log only) until set, for one computer or all (w11633)', (t) => {
+  const { file, cfg } = setup(t);
+  assert.equal(githubVaultOnly(cfg, 'm5'), false);
+  setAppConfig(file, cfg, 'machines.githubVaultOnly', true, { machine: 'lothlaptop' });
+  assert.deepEqual([githubVaultOnly(cfg, 'lothlaptop'), githubVaultOnly(cfg, 'm5')], [true, false]);
+  setAppConfig(file, cfg, 'machines.githubVaultOnly', true);
+  assert.equal(githubVaultOnly(cfg, 'm5'), true);
+  assert.throws(() => setAppConfig(file, cfg, 'machines.githubVaultOnly', 'maybe', { machine: 'm5' }), /machines\.githubVaultOnly is true/);
+});
+
 test('set_app_config: machines.githubFromVault switches one machine alone, true and false still set them all (w737, w1078: it was claudeFromVault, now the GitHub one)', (t) => {
   const { file, cfg } = setup(t);
   const on = (id: string) => githubFromVault(cfg, id);
@@ -419,7 +430,7 @@ test("w11574: intake.bugThreads.coverage.file is a live off switch that keeps th
   assert.equal(normalizeSetting('intake.bugThreads.coverage.file', 'false'), false);
   assert.equal(normalizeSetting('intake.bugThreads.coverage.file', true), true);
   assert.throws(() => normalizeSetting('intake.bugThreads.coverage.file', 'yes'), /is true or false/);
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-bugthreads-')), 'config.json');
+  const file = path.join(tmpDir('ff-bugthreads-'), 'config.json');
   const intake = { bugThreads: { windowDays: 3, coverage: { perDay: 4 } } };
   fs.writeFileSync(file, JSON.stringify({ intake }));
   const cfg = { intake: structuredClone(intake) } as unknown as Config;
@@ -792,6 +803,17 @@ test('app config (w11479): ciClashCheck is "off" or "on", owner-only, live; null
   assert.equal(cfg.ciClashCheck, 'off');
   setAppConfig(file, cfg, 'ciClashCheck', null);
   assert.equal(cfg.ciClashCheck, undefined);
+});
+
+test('app config (w11697): ciStaleFilesCheck is "off" or "on", owner-only, live; null puts back the default ("on")', (t) => {
+  const { file, cfg } = setup(t);
+  assert.ok(SETTABLE_KEYS.includes('ciStaleFilesCheck'));
+  assert.ok(OWNER_ONLY_KEYS.has('ciStaleFilesCheck'));
+  assert.throws(() => normalizeSetting('ciStaleFilesCheck', false), /"off"/);
+  setAppConfig(file, cfg, 'ciStaleFilesCheck', 'off');
+  assert.equal(cfg.ciStaleFilesCheck, 'off');
+  setAppConfig(file, cfg, 'ciStaleFilesCheck', null);
+  assert.equal(cfg.ciStaleFilesCheck, undefined);
 });
 
 test('app config (w10758): ciFreshRecheckMax is integer 0..5, owner-only, live; null puts back default (2)', (t) => {

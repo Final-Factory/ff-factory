@@ -14,7 +14,7 @@ const BEN_TOKEN = 'vault-ben-1 …CAAA';
 type Env = Awaited<ReturnType<typeof setupOnMachine>>;
 
 /**
- * Ben's and lothsahn's pools, each serving or held as `serving` says: as the usage gate reads them (index.ts gatePools) and
+ * Ben's and lothsahn's pools, each serving or held as `serving` says: as the usage gate reads them (index.ts gateFacts) and
  * as the vault answers a run (a held pool's run waits: machineRunEnv throws PoolHeldError). `asked` is the pool of each run
  * the vault gave a token to. Lothsahn's work starts on ben's pool, his setting on the morning of 2026-12-06.
  */
@@ -36,7 +36,7 @@ function twoPools(t: { after: (fn: () => void) => void }, env: Env) {
         // Workers only: the dispatcher keeps running (it moved off the held token on 2026-12-06, w5921).
         if (run.role !== 'workers') return forRun(run as never, o as never);
         const pool = run.claudeOwner ?? run.userId ?? 'ben';
-        if (o.claude && serving[pool] === false) return { env: {}, problems: [], claudeHold: { why: `every token is at a limit (vault-${pool}-1: weekly 100%): the first frees up Mon 12:50Z`, next: POOL_HELD_UNTIL } };
+        if (o.claude && serving[pool] === false) return { env: {}, problems: [], claudeHold: { why: `every token is at a limit (vault-${pool}-1: weekly 100%): the first frees up Mon 12:50Z`, next: POOL_HELD_UNTIL, account: { label: `vault-${pool}-1 …${tok(pool, pool === 'ben' ? 'CAAA' : 'EAAA').last4}`, owner: pool, why: 'weekly 100%', until: POOL_HELD_UNTIL } } };
         if (o.claude) asked.push(pool);
         return forRun({ ...run, userId: pool } as never, o as never);
       }) as never,

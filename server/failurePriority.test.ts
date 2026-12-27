@@ -64,3 +64,63 @@ test('w4810: urgent for a failure; a higher priority is kept; no failure keeps w
   assert.equal(failurePriority(undefined, undefined), 'normal');
   assert.equal(failurePriority('high', undefined), 'high');
 });
+
+test('w11690: a failure word that names no failure exempts and raises nothing', () => {
+  // The two FFU requests the open pull request limit let past by mistake.
+  assert.equal(wordFailure('FFU: held building bigger than one tile hangs off the cursor by its low corner'), undefined);
+  assert.equal(
+    wordFailure(
+      'FFU: imported 327-station FF1 save runs at 8.5 steps/s and client uses 3-5 GB, CR-0573',
+      'The save imports and plays, but slowly. The client has crash reports on. No crash or hang.',
+    ),
+    undefined,
+  );
+  for (const text of [
+    'Slow import, no crash',
+    'The run was slow. No crashes, hangs or desyncs.',
+    'No desync, no crash, cargo balanced',
+    'It does not crash, it only looks wrong',
+    "It didn't hang or crash",
+    'The save never crashes',
+    'A slow bash start is not a hang',
+    'No crash or hang in the log',
+    'Crash reports page: sort by version',
+    'The crash reporter window has no close button',
+    'Desync reports: written to disk, sent with consent',
+    'A sign hanging from the wall is unlit',
+    'The label hangs over the edge of the panel',
+  ])
+    assert.equal(wordFailure(text), undefined, text);
+});
+
+test('w11690: a real crash, hang or desync stays one, an unsure one too', () => {
+  const real: [string, string][] = [
+    // Titles of real requests and pull requests.
+    ['Game crashes to desktop when docking', 'crash'],
+    ['Fix 80 GB OOM and hang importing large divided FF1 saves', 'hang'],
+    ["fix the full map's crash under 4x MSAA and main's test compile break", 'crash'],
+    ['A covered Wayland window no longer freezes the game or reports a hang', 'hang'],
+    ['Wardens pick their ships before any Warden heals (desync 1-47328-1)', 'desync'],
+    ['the subtitle timeline can no longer hang the tutorial', 'hang'],
+    ['Undocking hauler no longer crashes on a landing zone not on the grid', 'crash'],
+    ['no crash on quit after a failed game setup', 'crash'],
+    ["bench_queue: never crash printing a holder's text on cp1252 stdout", 'crash'],
+    ['fix the ffu --audio segfault', 'crash'],
+    // Beside a phrase that names none.
+    ['No desync, but the client crashes on load', 'crash'],
+    ['The game hangs. No crash.', 'hang'],
+    ['Not a crash but a desync', 'desync'],
+    // Unsure: kept.
+    ['The game should not crash', 'crash'],
+    ['The server dies with no crash dump', 'crash'],
+    ["I can't play ten minutes without a crash", 'crash'],
+    ['3 crash reports name the dock', 'crash'],
+    ['Crash reports from players on 1.0.0.70', 'crash'],
+    ['Crash report (1.0.0.70, windows)', 'crash'],
+    ['The game hangs over a bad connection', 'hang'],
+    ['Loading hangs from the start', 'hang'],
+    ['It hangs over and over', 'hang'],
+    ['It hangs off and on', 'hang'],
+  ];
+  for (const [text, kind] of real) assert.equal(wordFailure(text)?.kind, kind, text);
+});

@@ -11,7 +11,8 @@ import https from 'node:https';
 import type net from 'node:net';
 import type stream from 'node:stream';
 import type { Auth } from './auth.ts';
-import { HUB_USER, NO_SUCH_CALL, signHeaders, type Reach } from './cellIdentity.ts';
+import { HUB_USER, NO_SUCH_CALL, signHeaders, type CellSettings, type Reach } from './cellIdentity.ts';
+import { linkOf } from '../shared/projectLink.ts';
 import { clientAddress } from './clientAddress.ts';
 import type { OwnLedger, PeerLedger } from './peerLedger.ts';
 import type { SplitWord } from './splitWorkers.ts';
@@ -22,7 +23,9 @@ import { checkMachineLink, type MachineLinkMode } from './machineLinkGate.ts';
 import { cellSecret, type CellTarget, type Projects } from './projects.ts';
 import { tailnetOnly } from './remoteChat.ts';
 import type { LentClaude } from './vault.ts';
+import { checkCellMachines } from './claudeLending.ts';
 import type { UserRole } from '../shared/types.ts';
+import type { KeptPool, ProjectPool } from '../shared/poolChoices.ts';
 import { ACCOUNT_LEASE_REFRESH_MS, checkCellAccountEventsAnswer, type CellAccountEventsAnswer, type HubAccountStatePayload, type HubUserPrefsPayload } from './accountBroker.ts';
 
 /** The CSP every file the portal hands out gets (index.ts's FileReply; §4.2 forces it on a cell's non-JSON answers). */
@@ -132,7 +135,7 @@ const PROVIDER_AUTH = /^Bearer\s+\S+$/;
 
 /** How long the hub waits for a cell to connect and answer (its status and headers), and for a 101 (S2a review, M3). */
 const CELL_HEADERS_MS = 60_000;
-/** The most an /internal answer may hold, and the longest an /internal call may take (S2a review, H3). */
+/** The most an /internal answer may hold, and the longest an /internal call may take (S2a review, H3), unless the call names its own. */
 const CALL_BODY_MAX = 64 * 1024;
 const CALL_DEADLINE_MS = 15_000;
 /**
@@ -196,6 +199,8 @@ export interface CellProxyDeps {
   machineLinkMode: () => MachineLinkMode;
   /** The hub's publicUrl, for the cell's (§3.3: <hub URL>/p/<id>). */
   publicUrl: () => string | undefined;
+  /** w11590: a cell took its request numbers (from `from`), and used numbers up to `usedBefore` before. */
+  tookNumbers?(id: string, from: number, usedBefore: number): void;
   send(res: http.ServerResponse, status: number, body: unknown): void;
   log?: (line: string) => void;
   now?: () => number;
@@ -227,6 +232,8 @@ interface Piped {
 
 /** How often the hub sends each cell its people and settings again even when nothing changed (a restarted cell). */
 const RESEND_MS = 10 * 60_000;
+/** w11590: until a project has said that it took its request numbers: the release before took the settings without them. */
+const NUMBERS_RESEND_MS = 5_000;
 /** Bounded backoff for transient `{ probe: true }` failures (status 0 / 5xx): 15 s -> 30 s -> 60 s (w10803). */
 const CLAUDE_PROBE_BACKOFF_MIN_MS = 15_000;
 const CLAUDE_PROBE_BACKOFF_MAX_MS = 60_000;
@@ -246,6 +253,8 @@ export class CellProxy {
   /** w10805: cells that answered PUT /internal/account-state or PUT /internal/user-prefs with 404 (older than w10805), logged once each. */
   private readonly noAccountStateRoute = new Set<string>();
   private readonly noUserPrefsRoute = new Set<string>();
+  /** The pool settings a cell last said it holds another value of (w11685), by cell id. */
+  private readonly prefsKept = new Map<string, string>();
   /**
    * The cells that answered the hub's `{probe: true}` with a 200 since it last saw them fail: only they are sent a token.
    * A cell older than w8926 (404) or one whose vault key is missing (503) never is.
@@ -253,8 +262,12 @@ export class CellProxy {
   private readonly claudeReady = new Set<string>();
   /** w10803: per-cell bounded backoff after a transient `{ probe: true }` failure (status 0 or 5xx). */
   private readonly claudeProbeBackoff = new Map<string, { fails: number; retryAt: number }>();
-  /** w10803: worker machines each cell reported as enrolled when answering `{ probe: true }`. */
+  /** w10803, w10946: hub-verified worker machines for each cell after checking `{ probe: true }` against the hub's record. */
   private readonly claudeCellMachines = new Map<string, string[]>();
+  /** w10946: unapproved machine names a cell reported on `{ probe: true }` (ignored for lending). */
+  private readonly claudeUnapprovedMachines = new Map<string, string[]>();
+  /** w10946: last logged ignored-machine key per cell so repeated probes do not spam the log. */
+  private readonly ignoredMachinesLogged = new Map<string, string>();
   /** The cells the hub sent no list because its own vault key could not open the entries, logged once each. */
   private readonly claudeHeld = new Set<string>();
   private readonly log: (line: string) => void;
@@ -644,9 +657,14 @@ export class CellProxy {
     void this.pushAll(true);
   }
 
-  /** w10803: worker machines a cell reported as enrolled on `{ probe: true }`. */
+  /** w10803, w10946: hub-verified worker machines for a cell (never unapproved self-reported names). */
   enrolledMachinesOf(id: string): string[] {
     return this.claudeCellMachines.get(id) ?? [];
+  }
+
+  /** w10946: unapproved machine names a cell reported on `{ probe: true }` (ignored for lending). */
+  unapprovedMachinesOf(id: string): string[] {
+    return this.claudeUnapprovedMachines.get(id) ?? [];
   }
 
   /**
@@ -694,17 +712,29 @@ export class CellProxy {
   }
 
   /** The settings the hub owns for the cell `id` (§3.3, §4.5 PUT /internal/project). */
-  settingsOf(id: string): { basePath: string; publicUrl?: string; github: { login: string; token?: string } | null } {
+  settingsOf(id: string): CellSettings {
     const p = this.d.projects.list().find((x) => x.id === id);
     const base = this.d.publicUrl()?.replace(/\/+$/, '');
-    return { basePath: `/p/${id}`, ...(base ? { publicUrl: `${base}/p/${id}` } : {}), github: p?.github ?? null };
+    const machines = Object.fromEntries(Object.entries(p?.machines ?? {}).flatMap(([mid, m]) => {
+      const link = linkOf(m);
+      return link === 'none' ? [] : [[mid, link] as const];
+    }));
+    const n = p?.requestNumbers;
+    return { basePath: `/p/${id}`, ...(base ? { publicUrl: `${base}/p/${id}` } : {}), github: p?.github ?? null, machines, ...(n ? { requestNumbers: { from: n.from, to: n.to, ...(n.both ? { both: n.both } : {}) } } : {}) };
   }
 
   /**
    * One /internal call to a cell, signed as the hub. Resolves to the status (0: unreachable) and the answer's first 500
    * characters, or all of it (at most CALL_BODY_MAX bytes) when `whole`.
    */
-  call(cell: CellTarget, method: string, p: string, body: unknown, whole = false): Promise<{ status: number; body: string }> {
+  call(
+    cell: CellTarget,
+    method: string,
+    p: string,
+    body: unknown,
+    whole = false,
+    { maxBytes = CALL_BODY_MAX, deadlineMs = CALL_DEADLINE_MS }: { maxBytes?: number; deadlineMs?: number } = {},
+  ): Promise<{ status: number; body: string }> {
     return new Promise((resolve) => {
       const json = JSON.stringify(body);
       let headers: http.OutgoingHttpHeaders;
@@ -727,17 +757,17 @@ export class CellProxy {
       const deadline = setTimeout(() => {
         out.destroy(new Error('timed out'));
         finish({ status: 0, body: 'timed out' });
-      }, CALL_DEADLINE_MS);
+      }, deadlineMs);
       deadline.unref?.();
       out.on('response', (r) => {
         const chunks: Buffer[] = [];
         let size = 0;
         r.on('data', (c: Buffer) => {
           size += c.length;
-          if (size > CALL_BODY_MAX) {
+          if (size > maxBytes) {
             r.destroy();
             out.destroy();
-            finish({ status: 0, body: `an answer over ${CALL_BODY_MAX} bytes` });
+            finish({ status: 0, body: `an answer over ${maxBytes} bytes` });
             return;
           }
           chunks.push(c);
@@ -791,6 +821,63 @@ export class CellProxy {
     return entry.done;
   }
 
+  /**
+   * Run `send` in `cell`'s push lane (w11685), so an older body never lands after a newer one. A push asked for meanwhile
+   * runs after it, and who asked for that push waits for it.
+   */
+  private async inTurn<T>(cell: CellTarget, send: () => Promise<T>): Promise<T> {
+    for (let running = this.pushing.get(cell.id); running; running = this.pushing.get(cell.id)) await running.done.catch(() => undefined);
+    const entry = { again: false, force: false, done: Promise.resolve() };
+    const mine = Promise.resolve().then(send);
+    entry.done = mine.then(() => undefined, () => undefined).then(() => {
+      this.pushing.delete(cell.id);
+      return entry.again ? this.pushOne(cell, entry.force) : undefined;
+    });
+    this.pushing.set(cell.id, entry);
+    return mine;
+  }
+
+  /** Send `cell` its people's preferences now and return its answer, or why there is none (w11685, the Settings page's two calls). */
+  private async askPrefs(cell: CellTarget, followPool?: HubUserPrefsPayload['followPool']): Promise<{ keptPools?: KeptPool[]; followError?: string; error?: string }> {
+    const r = await this.inTurn(cell, async () => {
+      const prefs = this.d.userPrefs?.(cell, this.peopleOf(cell.id).map((p) => p.userId));
+      return prefs && this.call(cell, 'PUT', '/internal/user-prefs', followPool ? { ...prefs, followPool } : prefs, true);
+    });
+    if (!r) return { error: 'this portal sends projects no settings' };
+    const a = parsed(r.body) as { keptPools?: unknown; followError?: unknown } | undefined;
+    if (r.status < 200 || r.status >= 300) return { error: r.status ? `it answered ${r.status}` : 'it did not answer' };
+    if (!Array.isArray(a?.keptPools)) return { error: 'it runs an older release that cannot say' };
+    const kept = a.keptPools.filter((k): k is KeptPool => !!k && ['person', 'here', 'main'].every((f) => typeof (k as Record<string, unknown>)[f] === 'string'));
+    return { keptPools: kept, ...(typeof a.followError === 'string' ? { followError: a.followError.slice(0, 300) } : {}) };
+  }
+
+  /** w11685: each project `person` is in whose Account pool setting for them is another than here, or that could not say. */
+  async poolsKept(person: string): Promise<ProjectPool[]> {
+    const mine = this.d.projects.cells().filter((c) => this.d.auth.roleIn(person, c.id));
+    const all = await Promise.all(mine.map(async (cell): Promise<ProjectPool | undefined> => {
+      const id = cell.id;
+      const name = this.d.projects.list().find((p) => p.id === id)?.name ?? id;
+      const { keptPools: kept, error } = await this.askPrefs(cell);
+      if (error) return { id, name, error };
+      const k = kept?.find((x) => x.person.toLowerCase() === person.toLowerCase());
+      return k && { id, name, here: k.here, main: k.main };
+    }));
+    return all.filter((x) => x !== undefined);
+  }
+
+  /** w11685: make project `id` take this portal's pool setting for a person; throws the reason when it did not. */
+  async followPool(id: string, ask: KeptPool & { name: string }): Promise<void> {
+    const cell = this.d.projects.cells().find((c) => c.id === id);
+    if (!cell || !this.d.auth.roleIn(ask.person, id)) throw new Error('you are in no such project');
+    const { error, followError } = await this.askPrefs(cell, ask);
+    if (error || followError) throw new Error(followError ?? `the project did not confirm the change: ${error}`);
+  }
+
+  private numbersOpen(id: string): boolean {
+    const n = this.d.projects.list().find((p) => p.id === id)?.requestNumbers;
+    return !!n && n.usedBefore === undefined;
+  }
+
   private async pushCell(cell: CellTarget, force: boolean): Promise<void> {
     const now = this.now();
     const people = this.peopleOf(cell.id);
@@ -823,7 +910,7 @@ export class CellProxy {
     for (const [p, initialBody, opts] of bodies) {
       let body = initialBody;
       const key = `${cell.id} ${p}`;
-      const resendMs = opts?.resendMs ?? RESEND_MS;
+      const resendMs = opts?.resendMs ?? (p === '/internal/project' && this.numbersOpen(cell.id) ? NUMBERS_RESEND_MS : RESEND_MS);
       let text = createHash('sha256').update(JSON.stringify(opts?.hashBody ?? body)).digest('hex');
       const last = this.sent.get(key);
       if (!force && last && last.body === text && now - last.at < resendMs) continue;
@@ -856,29 +943,64 @@ export class CellProxy {
         this.claudeProbeBackoff.delete(cell.id);
         this.noClaudeRoute.delete(cell.id);
         this.claudeReady.add(cell.id);
-        // w10803: a cell may report its directly-enrolled worker machines in its probe answer; recompute lent entries if so.
+        // w10803, w10946: check any worker machines a cell reports in its probe answer against the hub's own record.
+        // Pre-w10946 projects (approvedMachines omitted) auto-approve today's reported machines once, then lock.
+        let reported: string[] = [];
         try {
           const parsed = JSON.parse(q.body) as { machines?: unknown };
           if (Array.isArray(parsed.machines)) {
-            const list = parsed.machines.filter((m): m is string => typeof m === 'string' && m.length > 0 && m.length <= 64);
-            this.claudeCellMachines.set(cell.id, list);
-            if (list.length && this.d.claude) {
-              const refreshed = this.d.claude(cell);
-              if (refreshed) {
-                body = { entries: refreshed };
-                text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
-              }
-            }
+            reported = parsed.machines.filter((m): m is string => typeof m === 'string' && m.length > 0 && m.length <= 64);
           }
         } catch {
           // older cell or non-JSON probe answer
         }
+        const bootstrapped = typeof this.d.projects.approveReportedMachinesOnce === 'function' ? this.d.projects.approveReportedMachinesOnce(cell.id, reported) : undefined;
+        if (bootstrapped && bootstrapped.length) {
+          this.log(`cell ${cell.id}: approved today's directly-enrolled machine(s) for Claude lending: ${bootstrapped.join(', ')} (w10946; future new names need an owner's approval)`);
+        }
+        const proj = this.d.projects.list().find((pr) => pr.id === cell.id);
+        const { allowed, ignored } = checkCellMachines(proj, reported);
+        this.claudeCellMachines.set(cell.id, allowed);
+        if (ignored.length) {
+          this.claudeUnapprovedMachines.set(cell.id, ignored);
+          const key = [...ignored].map((s) => s.toLowerCase()).sort().join(',');
+          if (this.ignoredMachinesLogged.get(cell.id) !== key) {
+            this.ignoredMachinesLogged.set(cell.id, key);
+            this.log(`cell ${cell.id}: ignored unapproved reported machine(s) for Claude lending: ${ignored.join(', ')} (w10946; assign or approve on the project's page to allow)`);
+          }
+        } else {
+          this.claudeUnapprovedMachines.delete(cell.id);
+          this.ignoredMachinesLogged.delete(cell.id);
+        }
+        if ((allowed.length || bootstrapped?.length) && this.d.claude) {
+          const refreshed = this.d.claude(cell);
+          if (refreshed) {
+            body = { entries: refreshed };
+            text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+          }
+        }
       }
-      const r = await this.call(cell, 'PUT', p, body);
+      // Whole for the preferences: its answer lists every person's differing setting (w11685).
+      const r = await this.call(cell, 'PUT', p, body, p === '/internal/user-prefs');
       if (r.status >= 200 && r.status < 300) {
         this.sent.set(key, { at: now, body: text });
         if (p === '/internal/account-state') this.noAccountStateRoute.delete(cell.id);
-        if (p === '/internal/user-prefs') this.noUserPrefsRoute.delete(cell.id);
+        if (p === '/internal/user-prefs') {
+          this.noUserPrefsRoute.delete(cell.id);
+          // w11685: whether the project took a changed setting, and which it holds another value of, so a setting that does
+          // not reach a project shows in this portal's log (on 2026-12-27 nothing said why one had not).
+          const a = parsed(r.body) as { changed?: unknown; kept?: unknown } | undefined;
+          const kept = Array.isArray(a?.kept) ? a.kept.filter((x): x is string => typeof x === 'string').slice(0, 20).map((x) => x.slice(0, 200)).join('; ') : '';
+          if (a?.changed === true) this.log(`cell ${cell.id}: took the people's changed preferences`);
+          if (kept !== (this.prefsKept.get(cell.id) ?? '')) {
+            this.prefsKept.set(cell.id, kept);
+            this.log(`cell ${cell.id}: ${kept ? `its own pool setting stays for ${kept} (set there; it follows the next change made on the main portal)` : "every pool setting is the main portal's again"}`);
+          }
+        }
+        if (p === '/internal/project') {
+          const n = (parsed(r.body) as { requestNumbers?: { from?: unknown; usedBefore?: unknown } } | undefined)?.requestNumbers;
+          if (typeof n?.from === 'number' && typeof n.usedBefore === 'number') this.d.tookNumbers?.(cell.id, n.from, n.usedBefore);
+        }
         if ('people' in body) this.delivered.set(cell.id, new Set((body as { people: { userId: string }[] }).people.map((x) => x.userId)));
         if (p === '/internal/claude') {
           this.noClaudeRoute.delete(cell.id);
@@ -920,6 +1042,8 @@ export class CellProxy {
   private readonly accountEventsAt = new Map<string, { boot: string; seq: number }>();
   /** w10694: settable handler for polled master-outbox messages (wired once MasterInbox exists). */
   onMasterMessage?: (id: string, name: string, msg: OutboxMasterMessage) => Promise<void> | void;
+  /** w11643: each cell's mark of what waits there, as of its last counts. */
+  private readonly waitsAt = new Map<string, string>();
   /** Per cell, its people's "waiting on you" counts, and when the hub got them. */
   private readonly badges = new Map<string, { at: number; counts: Record<string, number>; provider?: CellProviderReport }>();
   /** w8984: when each cell last did not answer its badge poll at all (unreachable, or a 502 to 504 in front of it). */
@@ -943,9 +1067,9 @@ export class CellProxy {
     }
   }
 
-  private async poll(kind: 'notices' | 'badge' | 'census' | 'master' | 'accounts' | 'ledger', each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
+  private async poll(kind: 'notices' | 'badge' | 'census' | 'master' | 'accounts' | 'ledger', only: string | undefined, each: (cell: CellTarget) => Promise<string | undefined>): Promise<void> {
     await Promise.all(
-      this.d.projects.cells().map(async (cell) => {
+      this.d.projects.cells().filter((c) => only === undefined || c.id === only).map(async (cell) => {
         const key = `${cell.id} ${kind}`;
         if (this.polling.has(key)) return;
         this.polling.add(key);
@@ -965,7 +1089,7 @@ export class CellProxy {
    * not sent.
    */
   pollNotices(): Promise<void> {
-    return this.poll('notices', async (cell) => {
+    return this.poll('notices', undefined, async (cell) => {
       const at = this.noticeAt.get(cell.id);
       const r = await this.call(cell, 'POST', '/internal/notices', at ? { boot: at.boot, after: at.seq } : {}, true);
       if (r.status !== 200) return `POST /internal/notices failed (${r.status || 'unreachable'})`;
@@ -975,6 +1099,15 @@ export class CellProxy {
       const now = this.now();
       for (const n of a.notices) if (now - n.at < NOTICE_MAX_AGE_MS) this.d.relay?.(cell.id, relayedNotice(cell.id, name, n.notice), n.users);
       this.noticeAt.set(cell.id, { boot: a.boot, seq: a.seq });
+      // w11643: a card opened or closed there: its counts are asked for now, not at the next 15 s poll.
+      if (a.waits !== undefined && a.waits !== this.waitsAt.get(cell.id)) {
+        const before = this.badges.get(cell.id);
+        await this.pollBadges(cell.id);
+        // Not when it failed, or a badge poll was under way already (it may have been answered before the change): the next
+        // ask tries again.
+        const now = this.badges.get(cell.id);
+        if (now && now !== before) this.waitsAt.set(cell.id, a.waits);
+      }
       return undefined;
     });
   }
@@ -987,7 +1120,7 @@ export class CellProxy {
   pollMasterOutbox(): Promise<void> {
     const handler = this.onMasterMessage ?? this.d.relayMaster;
     if (!handler) return Promise.resolve();
-    return this.poll('master', async (cell) => {
+    return this.poll('master', undefined, async (cell) => {
       const at = this.masterOutboxAt.get(cell.id);
       const r = await this.call(cell, 'POST', '/internal/master-outbox', at ? { boot: at.boot, after: at.seq } : {}, true);
       if (r.status === 404) return undefined;
@@ -1013,7 +1146,7 @@ export class CellProxy {
    */
   pollAccountEvents(): Promise<void> {
     if (!this.d.onAccountEvents) return Promise.resolve();
-    return this.poll('accounts', async (cell) => {
+    return this.poll('accounts', undefined, async (cell) => {
       const at = this.accountEventsAt.get(cell.id);
       const r = await this.call(cell, 'POST', '/internal/account-events', at ? { boot: at.boot, after: at.seq } : {}, true);
       if (r.status === 404) return undefined;
@@ -1031,7 +1164,7 @@ export class CellProxy {
    * their ids are their own. A cell that is down, or of a release without the call, leaves its requests not read here.
    */
   exchangeLedger(peer: PeerLedger, own: () => OwnLedger, /** w11545: the workers in both portals (server/splitWorkers.ts). */ split?: () => SplitWord): Promise<void> {
-    return this.poll('ledger', async (cell) => {
+    return this.poll('ledger', undefined, async (cell) => {
       if (cell.id !== 'final-factory') return undefined;
       const r = await this.call(cell, 'POST', '/internal/ledger', { ...peer.message(own()), ...(split ? { split: split() } : {}) }, true);
       if (r.status !== 200) {
@@ -1043,9 +1176,9 @@ export class CellProxy {
     });
   }
 
-  /** Ask every cell for its people's "waiting on you" counts (the tab bar's badges). */
-  pollBadges(): Promise<void> {
-    return this.poll('badge', async (cell) => {
+  /** Ask every cell for its people's "waiting on you" counts (the tab bar's badges); `only`: one cell. */
+  pollBadges(only?: string): Promise<void> {
+    return this.poll('badge', only, async (cell) => {
       const r = await this.call(cell, 'POST', '/internal/badge', {}, true);
       const silent = r.status === 0 || (r.status >= 502 && r.status <= 504);
       this.answers.set(cell.id, !silent);
@@ -1071,7 +1204,7 @@ export class CellProxy {
    * that does not answer is logged once, as the polls are.
    */
   pushCensus(bodyFor: (cell: string, people: string[]) => unknown): Promise<void> {
-    return this.poll('census', async (cell) => {
+    return this.poll('census', undefined, async (cell) => {
       const r = await this.call(cell, 'PUT', '/internal/census', bodyFor(cell.id, this.peopleOf(cell.id).map((p) => p.userId)));
       return r.status >= 200 && r.status < 300 ? undefined : `PUT /internal/census failed (${r.status || 'unreachable'})`;
     });

@@ -114,7 +114,8 @@ test("w11267: an owner's own yes lets one request's heavy work onto the computer
   assert.equal(e.machines.benchPrioritiesMsg('pc', {}).heavyBar?.sessions.includes(id), false);
   const wait = { ...w5, status: 'blocked', blocked: { kind: 'ffuslot', ref: 'pc', what: 'a slot', at: AT, by: `worker ${id}` } } as WorkItem;
   assert.equal(slotWaitsOf([wait, e.store.work.get('w2')!], T).length, 1, 'it keeps its place in line');
-  assert.equal(slotWaitsOf([wait], T).length, 0, 'control');
+  assert.equal(slotWaitsOf([wait, e.store.work.get('w2')!], T)[0]!.paused, undefined, 'and may have a slot');
+  assert.deepEqual(slotWaitsOf([wait], T).map((x) => x.paused), [true], 'control');
 });
 
 test('w11267: a worker there is offered no freed slot: it is woken and told how to carry on, and the daemon hears it is barred', async (t) => {
@@ -125,6 +126,7 @@ test('w11267: a worker there is offered no freed slot: it is woken and told how 
   assert.equal(e.agents.ffuSlotTurn('pc', id).ready, false, 'control: off, not in line');
   assert.equal(e.machines.benchPrioritiesMsg('pc', {}).heavyBar, undefined);
   await e.set();
+  delete e.store.machines.get('pc')!.workSettings!.noNewHeavyWork!.untilRequest; // w11596: with an end the line is kept instead
   const turn = e.agents.ffuSlotTurn('pc', id);
   assert.equal(turn.ready, true);
   assert.match(turn.why, /^no slot is coming: pc takes no new heavy work.*let CI build and test it/);

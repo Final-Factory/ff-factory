@@ -227,6 +227,19 @@ export class WriteLane {
     if (last) await new Promise<void>((r) => last.lookers.push(r));
   }
 
+  /** landed, and whether it did: false while the disk refuses it and it waits to be tried again (w11647). */
+  async saved(file: string): Promise<boolean> {
+    const key = keyOf(file);
+    // A rewrite may take what waited into its own entry, so an entry that is gone is not yet a line on disk: look until none is left.
+    for (let i = 0; i < 5; i++) {
+      const last = this.queue.findLast((e) => e.key === key);
+      if (!last) return true;
+      await new Promise<void>((r) => last.lookers.push(r));
+      if (this.queue.includes(last)) return false;
+    }
+    return !this.queue.some((e) => e.key === key);
+  }
+
   /** landed, waiting at most `maxMs`: an answer that should mean "saved" where the disk is quick, and still be given where it is not. */
   async landedWithin(file: string, maxMs: number): Promise<void> {
     if (this.busy(file)) await this.within(this.landed(file), maxMs);
@@ -408,9 +421,11 @@ export class WriteLane {
   }
 
   private failed(e: Entry, err: Error): void {
+    // Its file is removed next: nothing is lost, as for a write that still waited (drop).
+    if (e.dropped) return this.finish(e, (w) => w.resolve(undefined));
     const lost = err instanceof LaneLost;
     // A folder that is gone (a test's temp folder, or the data drive) leaves nothing to append to.
-    const over = e.dropped || (!lost && (!KEPT.has(e.op) || (err as NodeJS.ErrnoException).code === 'ENOENT'));
+    const over = !lost && (!KEPT.has(e.op) || (err as NodeJS.ErrnoException).code === 'ENOENT');
     if (over) return this.finish(e, (w) => w.reject(err));
     // Again: the same step, before everything asked after it.
     e.posted = false;

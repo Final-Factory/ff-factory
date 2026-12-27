@@ -771,7 +771,7 @@ test('w7745 (w7795 review 2, w7800 review 3): an install\'s own --machine-config
   }
 });
 
-test('w7745 (lothsahn, 2026-12-03): the final write raises below-normal priority in a Windows file\'s portal section, which the portal takes from it', async () => {
+test('w7745, w10397: the final write puts editors at Normal and slot repos at all in the file\'s portal section, which the portal takes from it', async () => {
   const dir = tmp('belownormal');
   try {
     const file = path.join(dir, 'machine.json');
@@ -782,15 +782,15 @@ test('w7745 (lothsahn, 2026-12-03): the final write raises below-normal priority
     assert.ok(plain.state === 'read' && !/unityBelowNormal/.test(plain.text), 'no heal asked: nothing raised');
     const again = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
     const out = await machineConfigWrite(file, again, live, { platform: 'win32', repair: async () => [], heal: true });
-    assert.match(out.join('\n'), /raised 2 portal setting\(s\) in the file .*unityBelowNormal: unset -> true; slotRepos: unset -> "all"/);
+    assert.match(out.join('\n'), /raised 2 portal setting\(s\) in the file .*unityBelowNormal: unset -> false; slotRepos: unset -> "all"/);
     const now = readMachineConfigFile(file);
     assert.ok(now.state === 'read');
     const portal = (JSON.parse(now.text) as { portal: Record<string, unknown> }).portal;
-    assert.equal(portal.unityBelowNormal, true);
+    assert.equal(portal.unityBelowNormal, false);
     assert.equal(portal.slotRepos, 'all');
     // The portal takes it: no agreement on the key and the portal unset, so the file's value is the record's.
     const sync = portalConfigSync(portal, { maxSandboxes: 4 }, undefined);
-    assert.deepEqual(sync.plan.take.find((t) => t.key === 'unityBelowNormal')?.to, true);
+    assert.deepEqual(sync.plan.take.find((t) => t.key === 'unityBelowNormal')?.to, false);
     assert.deepEqual(sync.plan.take.find((t) => t.key === 'slotRepos')?.to, 'all');
     // The next update finds it there and raises nothing again.
     const third = convergeDaemonConfig({ daemon: live, id: 'm5', platform: 'linux', read: readMachineConfigFile(file) });
@@ -814,12 +814,12 @@ test('w7745 review 11 (P2): a value the heal wrote never overwrites one the port
     const portal = (JSON.parse(now.text) as { portal: Record<string, unknown> }).portal;
     assert.equal(portal.slotRepos, 'all');
     // A person's choices on the portal, with no agreement yet (a first turn-on) and with an older agreement.
-    for (const base of [undefined, { slotRepos: 'off', unityBelowNormal: false }]) {
-      const sync = portalConfigSync(portal, { slotRepos: 'off', unityBelowNormal: false }, base);
+    for (const base of [undefined, { slotRepos: 'off', unityBelowNormal: true }]) {
+      const sync = portalConfigSync(portal, { slotRepos: 'off', unityBelowNormal: true }, base);
       assert.equal(sync.plan.take.find((t) => t.key === 'slotRepos'), undefined, `slot repos off stands (base ${JSON.stringify(base)})`);
-      assert.equal(sync.plan.take.find((t) => t.key === 'unityBelowNormal'), undefined, `below-normal false stands (base ${JSON.stringify(base)})`);
+      assert.equal(sync.plan.take.find((t) => t.key === 'unityBelowNormal'), undefined, `a person's below-normal true stands (base ${JSON.stringify(base)})`);
       assert.equal(sync.write.slotRepos, 'off');
-      assert.equal(sync.write.unityBelowNormal, false);
+      assert.equal(sync.write.unityBelowNormal, true);
     }
     assert.equal(portalConfigSync(portal, { slotRepos: 'new' }, undefined).write.slotRepos, 'new', "a person's new stands too");
     // Unset on the portal (biscuit, LothLaptop): it takes the heal's value; once agreed, a file change is taken as before.
@@ -857,14 +857,14 @@ test('w11366: smallLeavingsMode and playerCacheMode are taken from machine.json 
 });
 
 test('w11548: an enforced file never turns off the rules for the projects connected to a computer, and records what daemon.json says', () => {
-  const on = { childFenceMode: 'on', childGithubMode: 'on' };
+  const on = { childFenceMode: 'on', childGithubMode: 'on', childRuleModes: { wingman: { childGithubMode: 'warn' } } };
   for (const platform of ['win32', 'darwin', 'linux'] as const)
     for (const said of [{}, { childFenceMode: 'warn', childGithubMode: 'warn' }]) {
       const file: MachineConfig = { version: 1, id: 'm5', daemon: said, portal: {}, holds: {} };
       const c = convergeDaemonConfig({ daemon: { id: 'm5', portalUrl: 'https://p', machineConfig: 'enforce', [workerFenceOf(platform).key]: workerFenceOf(platform).want, ...on }, id: 'm5', platform, read: read(file) });
-      assert.deepEqual([c.daemon.childFenceMode, c.daemon.childGithubMode], ['on', 'on']);
+      assert.deepEqual([c.daemon.childFenceMode, c.daemon.childGithubMode, c.daemon.childRuleModes], ['on', 'on', on.childRuleModes]);
       assert.match((c.kept ?? []).join(), /childFenceMode: daemon\.json "on" kept.*childGithubMode: daemon\.json "on" kept/);
       const written = machineConfigAfter(c.base!, c.daemon).config.daemon;
-      assert.deepEqual([written.childFenceMode, written.childGithubMode], ['on', 'on']);
+      assert.deepEqual([written.childFenceMode, written.childGithubMode, written.childRuleModes], ['on', 'on', on.childRuleModes]);
     }
 });

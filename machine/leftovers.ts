@@ -43,7 +43,6 @@
 // (VBCSCompiler, MSBuild nodes, bee) while it still uses CPU, since another worker's build may be using it; anything
 // before the portal's welcome since the daemon started (until then who is live or waited for is not known). Every end is
 // logged with what, why and whose, and told to the portal.
-import { isOwnTempLauncher } from './ownTemp.ts';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -731,7 +730,7 @@ export class LeftoverReaper {
     const cliEnv = unread.length ? await d.envOf(unread).catch(() => new Map<number, ProcEnv>()) : new Map<number, ProcEnv>();
     const owner = new Map<number, string>();
     for (const p of procs) {
-      if (p.pid <= 0 || self.has(p.pid) || prog(p) === 'claude' || isOwnTempLauncher(prog(p))) continue;
+      if (p.pid <= 0 || self.has(p.pid) || prog(p) === 'claude') continue;
       const e = env.get(p.pid);
       if (e?.run || forPerson(e)) continue;
       const kind = kindOf(p, d.platform, topBatch);
@@ -1734,6 +1733,29 @@ export async function readEnvs(platform: UnityPlatform, pids: number[], opts: { 
   return out;
 }
 
+/** Windows (w11487): RUNNER_TEMP of those of `pids` whose environment holds one: a CI job's process, and which runner's. */
+export function winRunnerTempsScript(pids: number[]): string {
+  const list = pids.filter((p) => Number.isInteger(p) && p > 4).join(',');
+  return [
+    `Add-Type -TypeDefinition @'\n${WIN_ENV_CS}\n'@`,
+    `foreach ($id in @(${list || '0'})) { $b = $null; try { $b = [FFProcEnv]::Block([int]$id) } catch { }; if ($b) { foreach ($kv in $b.Split([char]0)) { if ($kv -match '^RUNNER_TEMP=(.+)$') { "$id $($matches[1])"; break } } } }`,
+    `'read'`,
+  ].join('\n');
+}
+
+/** What winRunnerTempsScript printed; it throws when the script did not get to its end. */
+export function parseRunnerTemps(stdout: string): Map<number, string> {
+  if (!/^read\s*$/m.test(stdout)) throw new Error('the reading of the environments did not finish');
+  return new Map([...stdout.matchAll(/^(\d+) (.+?)\s*$/gm)].map((m) => [Number(m[1]), m[2]]));
+}
+
+export async function readRunnerTemps(pids: number[]): Promise<Map<number, string>> {
+  if (!pids.length) return new Map();
+  const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', winRunnerTempsScript(pids)], { timeoutMs: 120_000 });
+  if (r.code !== 0) throw new Error(`exit ${r.code}: ${r.stderr.trim().slice(0, 200)}`);
+  return parseRunnerTemps(r.stdout);
+}
+
 /** Every lease file under the slot roots. */
 export function readLeases(roots: string[]): PlayerLease[] {
   const out: PlayerLease[] = [];
@@ -1991,8 +2013,6 @@ export function ownLeftovers(session: string, procs: Proc[], env: Map<number, Pr
     if (born !== undefined && parentBorn !== undefined && parentBorn > born + 2_000) continue;
     chain.add(p.pid);
   }
-  // w11505: on Windows the agent process may be the own-temp launcher, with claude as its only child: that is the agent too.
-  for (const p of procs) if (chain.has(p.ppid) && isOwnTempLauncher(byPid.get(p.ppid)?.name)) chain.add(p.pid);
   const out = new Set<number>();
   const skip = new Set<number>();
   const sub = (root: number, into: Set<number>) => {
@@ -2618,14 +2638,23 @@ export const BEFORE_DONE = 'Before DONE: push what must be kept to your branch, 
 /** `ff-leftovers [list|end]`: what this worker's session started that still runs, and ending it. */
 /** `t`: a test's hands (the readers, the signal sender, the waits, the platform); the real ones otherwise. */
 export async function leftoversMain(argv: string[], e: NodeJS.ProcessEnv = process.env, t: { read?: ProcReaders; signal?: (pid: number, sig: 'SIGTERM' | 'SIGKILL') => unknown; wait?: (ms: number) => Promise<void>; platform?: UnityPlatform } = {}): Promise<number> {
-  const cmd = argv[0] ?? 'list';
+  // w11619: help wherever it stands (`end --help` ended what it asked about); after `launch <program>` it is the program's.
+  const help = (argv[0] === 'launch' ? argv.slice(0, 2) : argv).some((a) => a === '--help' || a === '-h');
+  const cmd = help ? 'help' : (argv[0] ?? 'list');
   if (cmd === 'folders' || cmd === 'check' || cmd === 'remove-slot' || cmd === 'remove') return foldersMain(cmd, argv.slice(1), e, undefined, undefined, undefined, performance.timeOrigin);
   const session = e.FF_SESSION_ID;
   const platform: UnityPlatform = t.platform ?? (process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin');
   if (session && cmd === 'launch' && argv.length > 1) return (await launchForPerson(argv.slice(1), session, e, platform)).code;
   if (!session || !['list', 'end'].includes(cmd)) {
-    process.stdout.write(`usage: ff-leftovers [list|end|launch <program> [args]...|folders [--cache-cost] [--seconds <n>]|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders); --cache-cost also measures the per-agent slot caches' apparent and real (APFS clone) size, a few minutes (w9542). Rows are printed as they are judged; it stops after 90 s (--seconds <n>, 0 for no limit), names each step that stalled and each folder not judged, and exits 3 (w10362)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
-    return session ? 2 : 1;
+    process.stdout.write(`usage: ff-leftovers [list|end [<pid>...]|launch <program> [args]...|folders [--cache-cost] [--seconds <n>]|check <path>...|remove <path>...|remove-slot <slot>...]\n  list: what this worker's session (FF_SESSION_ID) started that still runs: players, Xvfb, builds, servers, background jobs\n  end: end them (SIGTERM, then SIGKILL after 5 s), before DONE or a stop; with process ids from \`list\`, only those (w11653)\n  launch <program> [args]...: start a program a person goes on using (a launcher, an installer's window, a desktop app) so that neither \`end\` nor FF Factory's sweep ever ends it or what it starts (w4047): without your session's FF_* variables and credentials, marked FF_FOR_PERSON, detached, from your home folder. A Mac: \`ff-leftovers launch open -a "<app>"\`; Windows: a Windows path to an .exe, or \`cmd /c start "" "<file>"\`. Never for a game player or a run of your own\n  folders: a clean-up's candidates under the install folder, each KEEP or DELETE by the ledger (a request not closed keeps its worker's folders); --cache-cost also measures the per-agent slot caches' apparent and real (APFS clone) size, a few minutes (w9542). Rows are printed as they are judged; it stops after 90 s (--seconds <n>, 0 for no limit), names each step that stalled and each folder not judged, and exits 3 (w10362)\n  check <path>...: the same verdict for paths you mean to delete; exit 1 if any is to be kept. Only paths in the install folder: on Windows never one on C: or another drive, apart from the game's AppData Never Games folders, which are always KEEP (w1755)\n  remove <path>...: delete what check judges DELETE, only inside the install folder: judged again just before the delete; refuses a link, the main clone and a running or resumable worker's folder; a player slot it empties and keeps, as remove-slot does (w5168); logs each removal and the bytes it freed: hard links to files kept elsewhere (a slot's build) do not count (w4394)\n  remove-slot <slot>...: empty idle player slots (<install>/players/slot<K>-<P>); refused while a lease lives, a fill runs or a process plays from it (w3204)\n${session ? '' : 'FF_SESSION_ID is not set: run it from a worker of FF Factory.\n'}`);
+    return help || cmd === 'help' ? 0 : session ? 2 : 1;
+  }
+  // w11653: `end <pid>...` ends only those, and only this session's own.
+  const picked = cmd === 'end' ? argv.slice(1) : [];
+  const badPid = picked.find((a) => !/^[1-9]\d{0,9}$/.test(a));
+  if (badPid !== undefined) {
+    process.stdout.write(`ff-leftovers end: ${badPid} is not a process id, so nothing was ended. \`ff-leftovers list\` shows the ids; \`ff-leftovers end <pid>...\` ends those, \`ff-leftovers end\` all of them.\n`);
+    return 2;
   }
   // w11194: every worker runs this before its DONE, so it is told here again.
   process.stdout.write(`${BEFORE_DONE}\n`);
@@ -2657,7 +2686,15 @@ export async function leftoversMain(argv: string[], e: NodeJS.ProcessEnv = proce
     topBatch = new Set(unityProcesses(procs, platform).filter((u) => u.kind === 'batch').map((u) => u.pid));
     return ownLeftovers(session, procs, env, process.pid, platform, { callers: callerPids(e.FF_LEFTOVERS_CALLERS), born: (pid) => facts.get(pid)?.startedAt, tempRoot, msys });
   };
-  const mine = await scan();
+  let mine = await scan();
+  if (picked.length) {
+    const other = picked.filter((a) => !mine.some((p) => p.pid === Number(a)));
+    if (other.length) {
+      process.stdout.write(`ff-leftovers end: refused, and nothing was ended: pid ${other.join(', ')} is not running from your session (${session}). \`ff-leftovers list\` shows what is.\n`);
+      return 2;
+    }
+    mine = mine.filter((p) => picked.includes(String(p.pid)));
+  }
   const line = (p: Proc) => {
     const born = facts.get(p.pid)?.startedAt;
     const age = born === undefined ? '' : ` up ${ago(Date.now() - born)}`;
@@ -2690,12 +2727,13 @@ export async function leftoversMain(argv: string[], e: NodeJS.ProcessEnv = proce
     killed += left.length;
     await wait(500);
     for (const p of todo) if (!ended.some((x) => x.pid === p.pid && x.cmd === p.cmd)) ended.push(p);
-    todo = await scan();
+    // w11653: with ids named, only those same processes: a pid may be another's by now, and the rest of the session's run on.
+    todo = (await scan()).filter((p) => !picked.length || mine.some((x) => x.pid === p.pid && x.cmd === p.cmd));
   }
   const done = ended.filter((p) => !todo.some((x) => x.pid === p.pid && x.cmd === p.cmd));
-  process.stdout.write(`Ended ${done.length} of ${ended.length} process(es) your session (${session}) started${killed ? ` (${killed} needed SIGKILL)` : ''}:\n${ended.map(line).join('\n')}\n${todo.length ? `Still running:\n${todo.map(line).join('\n')}\n` : 'None is left.\n'}`);
+  process.stdout.write(`Ended ${done.length} of ${ended.length} process(es) your session (${session}) started${killed ? ` (${killed} needed SIGKILL)` : ''}:\n${ended.map(line).join('\n')}\n${todo.length ? `Still running:\n${todo.map(line).join('\n')}\n` : picked.length ? 'The rest of what your session started runs on.\n' : 'None is left.\n'}`);
   // Once their daemons are gone the mounts answer "not connected": take them off, so clean-up can delete the folder.
-  const mountsLeft = (await mountsIn(tempDir)).length ? unmountText(await unmountOwnFuse(tempDir)) : 0;
+  const mountsLeft = !picked.length && (await mountsIn(tempDir)).length ? unmountText(await unmountOwnFuse(tempDir)) : 0;
   return todo.length || mountsLeft ? 1 : 0;
 }
 

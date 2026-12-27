@@ -89,6 +89,18 @@ test('w1894: person.json holds new work while fresh, says who and until when, an
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(personFile(root), 'utf8'))), ['at']);
 });
 
+test('w11584: a daemon with person play off leaves the hold of the other daemon on its root alone, and takes back its own', () => {
+  const root = tmpRoot();
+  const { w, s } = watch({ root });
+  w.seen([4242]);
+  const other = watch({ root, settings: { enabled: false } });
+  for (let i = 0; i < 2; i++) other.w.seen([4242]);
+  assert.match(personHoldReason(root, s.now) ?? 'the hold is gone', /^lothsahn is playing/);
+  s.settings = { ...s.settings, enabled: false };
+  w.seen([4242]);
+  assert.equal(personHoldReason(root, s.now), undefined);
+});
+
 test('w1894: a daemon restart keeps a game seen just before it until its first look', () => {
   const root = tmpRoot();
   const a = watch({ root });

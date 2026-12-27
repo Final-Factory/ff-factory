@@ -133,6 +133,7 @@ export const PORTAL_CONFIG_KEYS = [
   'librarySeedCopy',
   'librarySeedGB',
   'unityBelowNormal',
+  'steadyFfu',
   'playerMaxFps',
   'playerRefusedArgs',
   'slotRepos',
@@ -163,6 +164,7 @@ export const PORTAL_KEY_HOMES: Readonly<Record<(typeof PORTAL_CONFIG_KEYS)[numbe
   librarySeedCopy: 'record',
   librarySeedGB: 'record',
   unityBelowNormal: 'record',
+  steadyFfu: 'record',
   playerMaxFps: 'record',
   playerRefusedArgs: 'record',
   slotRepos: 'record',
@@ -195,6 +197,7 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   sshPending: 'state',
   status: 'state',
   statusDetail: 'state',
+  projectLink: 'state',
   online: 'state',
   lastSeen: 'state',
   platform: 'install',
@@ -237,6 +240,8 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   librarySeedCopy: 'config',
   librarySeedGB: 'config',
   unityBelowNormal: 'config',
+  steadyFfu: 'config',
+  unityPriorityChosen: 'state',
   playerMaxFps: 'config',
   playerRefusedArgs: 'config',
   slotRepos: 'config',
@@ -250,7 +255,6 @@ export const MACHINE_RECORD_KEY_HOMES: Readonly<Record<keyof Machine, 'config' |
   sessionIds: 'state',
   removedSessions: 'state',
   info: 'state',
-  gh: 'state',
   steam: 'state',
   selfReboot: 'state',
   desktop: 'state',
@@ -392,7 +396,7 @@ export function writersWords(writers: string, how = ''): string {
  */
 export const FENCE_DAEMON_KEYS: readonly string[] = ['workerIntegrity', 'workerFence', 'writeLock'];
 /** w11548: the rules for the projects connected to a computer, a fence too: a person sets them in daemon.json, and the write-back records them. */
-export const CHILD_RULE_KEYS: readonly string[] = ['childFenceMode', 'childGithubMode'];
+export const CHILD_RULE_KEYS: readonly string[] = ['childFenceMode', 'childGithubMode', 'childRuleModes', 'closedCloneRepos'];
 
 export function workerFenceOf(platform: NodeJS.Platform): { key: string; want: unknown } {
   if (platform === 'win32') return { key: 'workerIntegrity', want: 'low' };
@@ -472,7 +476,7 @@ export function convergeDaemonConfig(o: { daemon: Record<string, unknown>; id: s
       continue;
     }
     if (CHILD_RULE_KEYS.includes(k)) {
-      kept.push(`${k}: daemon.json ${shown(o.daemon[k])} kept (the file says ${shown(want)}; a person changes it in daemon.json)`);
+      kept.push(`${k}: daemon.json ${shown(o.daemon[k])} kept (the file says ${shown(want)}; a person changes it in daemon.json, or one project's by machine_update project_rules)`);
       continue;
     }
     changed.push(`${k}: ${shown(o.daemon[k])} -> ${shown(want)}`);
@@ -742,7 +746,8 @@ export function portalStoredValue(k: string, v: unknown): unknown {
     return kept.length ? kept : undefined;
   }
   if (k === 'cleanup' && isObject(v)) {
-    const { staleOutput: _, ...own } = v;
+    // steadySlotTrim (w11648) is set on the portal only, as staleOutput is: a machine's file neither keeps nor sets it.
+    const { staleOutput: _, steadySlotTrim: _trim, ...own } = v;
     return own;
   }
   return v;
@@ -806,6 +811,7 @@ export function portalValueProblem(k: string, v: unknown): string | undefined {
       case 'librarySeedCopy':
         return v === 'robocopy' || v === 'clone';
       case 'unityBelowNormal':
+      case 'steadyFfu':
       case 'noSsh':
         return typeof v === 'boolean';
       case 'slotRepos':
@@ -824,7 +830,7 @@ export function portalValueProblem(k: string, v: unknown): string | undefined {
         return isObject(v) && typeof v.enabled === 'boolean' && isInt(v.idleMinutes, 1, 1440) && Object.keys(v).every((x) => ['enabled', 'idleMinutes'].includes(x));
       case 'cleanup':
         // Its staleOutput is every machine's (config machines.cleanup.staleOutput), so the plan reports it apart.
-        return isObject(v) && (v.everyMinutes === 0 || isInt(v.everyMinutes, 15, 1440)) && isInt(v.softFreeGB, 10, 2000) && (v.staleOutput === undefined || (isObject(v.staleOutput) && Object.keys(v.staleOutput).every((x) => STALE_OUTPUT_KEYS.includes(x)))) && Object.keys(v).every((x) => ['everyMinutes', 'softFreeGB', 'staleOutput'].includes(x));
+        return isObject(v) && (v.everyMinutes === 0 || isInt(v.everyMinutes, 15, 1440)) && isInt(v.softFreeGB, 10, 2000) && (v.staleOutput === undefined || (isObject(v.staleOutput) && Object.keys(v.staleOutput).every((x) => STALE_OUTPUT_KEYS.includes(x)))) && (v.steadySlotTrim === undefined || v.steadySlotTrim === 'on' || v.steadySlotTrim === 'off') && Object.keys(v).every((x) => ['everyMinutes', 'softFreeGB', 'staleOutput', 'steadySlotTrim'].includes(x));
       default:
         return false;
     }

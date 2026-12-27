@@ -366,6 +366,9 @@ unit_cgroup() {
   p=$(unit_get "$1" ControlGroup)
   case $p in /?*) echo "${FFF_CGROUP_ROOT:-/sys/fs/cgroup}$p" ;; esac
 }
+# cg_stat_mb FOLDER KEY: KEY of the cgroup's memory.stat in whole MB (anon: its programs' own memory; file: file cache, which
+# the kernel takes back), or nothing when it cannot be read.
+cg_stat_mb() { awk -v k="$2" '$1 == k { printf "%d", $2 / 1048576 }' "$1/memory.stat" 2>/dev/null || true; }
 # enable_state_ok STATE: UnitFileState values that start at boot (static and indirect units are pulled in by another).
 enable_state_ok() { case "$1" in enabled | enabled-runtime | static | indirect | generated | alias | transient) return 0 ;; *) return 1 ;; esac; }
 
@@ -397,6 +400,76 @@ render_unit() {
 # nothing wrong with it: code running as fff (the portal, its agents) can ask for an update of a commit on
 # origin/$FFF_BRANCH (data/update.wanted, fff-update.path) and nothing more. docs/portal-on-ffbox-host.md, "Releases".
 
+# github_step STEP CMD...: a command that talks to GitHub (w11642, docs/vault.md 13.10): with the portal's vault token first,
+# then, when there is none or CMD fails with it, once more with the login this machine already has. So a vault that is
+# locked, gone or holds a bad token, or a release whose code is broken, never stops an update. Each step says on stderr
+# which login it used: lines "github login: STEP: ... (w11642)". server/githubStep.ts is the same for the Node scripts.
+# The token comes over a pipe from the current release's reader (server/deployToken.ts, as root, like fffctl vault), stays
+# in this shell and goes to CMD in its environment only: never in an argument, a file or a line. CMD may be a function.
+github_step() {
+  local step=$1 got="" why="" label="" mark rc=0 said cap=() nl=$'\n' line
+  shift
+  set +x # and it stays off: a trace would print the token
+  mark=$(mktemp) || mark=/dev/null
+  local -x FF_GITHUB_MARK=$mark
+  # git's helpers run as whichever account CMD runs git as, and write only the words get, store and erase in it.
+  [ "$mark" = /dev/null ] || chmod 0666 "$mark"
+  if [ ! -e "${CURRENT:-}/server/deployToken.ts" ]; then
+    why="no current release that can read the vault (first-time set-up, or a release from before w11642)"
+  else
+    ! command -v timeout >/dev/null || cap=(timeout -k 5 20)
+    got=$(cd "$CURRENT" && FF_TOKEN_FD=3 FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$FFF_ROOT/config/config.json \
+      ${cap[@]+"${cap[@]}"} node server/deployToken.ts 3>&1 >/dev/null 2>/dev/null) || got=""
+    case "$got" in
+      "token "*GH_TOKEN=*) label=${got%%"$nl"*} label=${label#token } ;;
+      "missing "*) why=${got#missing } ;;
+      *) why="the vault reader failed or did not answer in time" ;;
+    esac
+  fi
+  if [ -n "$label" ]; then
+    if (
+      got=${got#*"$nl"}
+      while [ -n "$got" ]; do # not a here-string: an older bash puts one in a file
+        line=${got%%"$nl"*}
+        export "${line?}"
+        case "$got" in *"$nl"*) got=${got#*"$nl"} ;; *) got="" ;; esac
+      done
+      "$@"
+    ); then
+      if [ -s "$mark" ]; then log "github login: $step: vault token $label (w11642)"
+      else log "github login: $step: no login asked for (a public repository); vault token $label was ready (w11642)"; fi
+      [ "$mark" = /dev/null ] || rm -f "$mark"
+      return 0
+    fi
+    said=$(cat "$mark")
+    case "$said" in
+      *erase*) why="GitHub refused vault token $label" ;;
+      "") why="it failed with vault token $label, which was not asked for" ;;
+      *) why="it failed with vault token $label" ;;
+    esac
+    [ "$mark" = /dev/null ] || : >"$mark"
+  fi
+  got=""
+  log "github login: $step: FALLBACK to this machine's own login: $why (w11642)"
+  (
+    n=${GIT_CONFIG_COUNT:-0}
+    export "GIT_CONFIG_KEY_$n=credential.https://github.com.helper" GIT_CONFIG_COUNT=$((n + 1))
+    # shellcheck disable=SC2016 # git's shell expands it
+    export "GIT_CONFIG_VALUE_$n"='!f() { echo "$1" 2>/dev/null >>"$FF_GITHUB_MARK"; }; f'
+    "$@"
+  ) || rc=$?
+  said=$(cat "$mark")
+  if [ "$rc" = 0 ]; then
+    case "$said" in
+      *store*) log "github login: $step: this machine's own login (w11642)" ;;
+      *) log "github login: $step: no login asked for (a public repository) (w11642)" ;;
+    esac
+  elif [ -n "$said" ]; then log "github login: $step: failed with this machine's own login too (w11642)"
+  else log "github login: $step: failed, and no login was asked for (w11642)"; fi
+  [ "$mark" = /dev/null ] || rm -f "$mark"
+  return "$rc"
+}
+
 # git_root ARGS...: git as root, in root's clone and release trees only, with no hooks and no fsmonitor command.
 git_root() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
 
@@ -420,9 +493,9 @@ reclone_repo() {
   local why=$1 new=$REPO.new old w
   warn "root's clone $REPO is corrupt ($why); cloning $FFF_REPO_URL again beside it"
   rm -rf "$new"
-  git_root clone --bare --quiet "$FFF_REPO_URL" "$new" >&2 || { rm -rf "$new"; die "git clone of $FFF_REPO_URL failed; the corrupt clone $REPO is left as it was"; }
+  github_step "app: clone again" git_root clone --bare --quiet "$FFF_REPO_URL" "$new" >&2 || { rm -rf "$new"; die "git clone of $FFF_REPO_URL failed; the corrupt clone $REPO is left as it was"; }
   git_root -C "$new" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
-  git_root -C "$new" fetch --prune --quiet origin >&2 || { rm -rf "$new"; die "git fetch of $FFF_REPO_URL into a new clone failed; the corrupt clone $REPO is left as it was"; }
+  github_step "app: fetch into the new clone" git_root -C "$new" fetch --prune --quiet origin >&2 || { rm -rf "$new"; die "git fetch of $FFF_REPO_URL into a new clone failed; the corrupt clone $REPO is left as it was"; }
   for w in "$REPO"/worktrees/*; do
     [ -d "$w" ] && [ ! -L "$w" ] || continue
     mkdir -p "$new/worktrees"
@@ -440,7 +513,7 @@ reclone_repo() {
 # that fails otherwise (the network, GitHub) dies as before.
 fetch_repo() {
   local why
-  git_root -C "$REPO" fetch --prune --quiet origin >&2 && return 0
+  github_step "app: fetch" git_root -C "$REPO" fetch --prune --quiet origin >&2 && return 0
   why=$(repo_corrupt)
   [ -n "$why" ] || die "git fetch of $FFF_REPO_URL failed"
   reclone_repo "$why"

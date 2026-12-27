@@ -122,10 +122,11 @@ const roundPhaseDays = (days: Record<string, PhaseDay>): Record<string, PhaseDay
   Object.fromEntries(Object.entries(days).map(([d, v]) => [d, Object.fromEntries(Object.entries(v).map(([k, x]) => [k, Math.round((x ?? 0) * 1e4) / 1e4]))]));
 
 /** Add a turn's phase reading to a day (w2018); `f` its share (a split turn) or -1 to take it back out. */
-export function addPhaseDay(days: Record<string, PhaseDay>, d: string, m: Pick<MeterTurn, 'phases' | 'pushes'>, f = 1): Record<string, PhaseDay> {
+export function addPhaseDay(days: Record<string, PhaseDay>, d: string, m: Pick<MeterTurn, 'phases' | 'pushes' | 'otherPushed'>, f = 1): Record<string, PhaseDay> {
   const o: PhaseDay = { ...(days[d] ?? {}) };
   for (const [ph, usd] of Object.entries(m.phases ?? {}) as [Phase, number][]) o[ph] = (o[ph] ?? 0) + usd * f;
   if (m.pushes) o.pushes = (o.pushes ?? 0) + m.pushes * f;
+  if (m.otherPushed) o.otherPushed = (o.otherPushed ?? 0) + m.otherPushed * f;
   return { ...days, [d]: o };
 }
 
@@ -2289,7 +2290,7 @@ export function renderReport(r: SpendReport): string {
     if (r.reread) lines.push(`Re-reads: ${Math.round(r.reread.n)} reads of a range already read in the same session, ${fmtTokens(r.reread.chars / 3.5)} tokens of results${r.reread.afterCompact ? `, ${Math.round(r.reread.afterCompact)} of them after a compaction` : ''}.`);
   } else lines.push('', 'No context readings yet in this window: they come from agents that run the w859 code (a machine daemon updated after it).');
   if (r.phases) {
-    lines.push('', "By phase (w2018; the workers' metered list-price dollars: research until the first edit, implementing until the first push, then after it; pushes per worker session):");
+    lines.push('', "By phase (w2018; the workers' metered list-price dollars: research until the first edit, implementing until the first push, after it until that PR merges or the session goes to another branch, then the rest (w11699: readings before it have that rest inside 'after the first push'); pushes per worker session):");
     lines.push(`- all workers: ${phaseLine(r.phases.fleet)}`);
     for (const m of r.phases.machines) lines.push(`- ${m.machine}: ${phaseLine(m)}`);
     for (const q of r.phases.requests) lines.push(`- ${q.id} "${q.title.slice(0, 60)}": ${phaseLine(q)}`);

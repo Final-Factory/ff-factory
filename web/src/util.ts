@@ -408,6 +408,8 @@ export function useWorkLive(app: AppState, work: readonly WorkItem[], now: numbe
       ...(app.roomSlots ? { roomSlots: app.roomSlots } : {}),
       ...(holds ? { buildHold: (id: string) => holds[id] } : {}),
       away: Object.fromEntries(app.machines.flatMap((m) => { const a = unavailableAs(m); return a ? [[m.id, a] as const] : []; })),
+      // w11625: the page is not told of an update that runs; a computer it takes down reads offline.
+      notNow: (id: string) => (app.machines.some((m) => m.id === id && !m.online) ? `${id} is offline` : undefined),
       benchLock: (id: string) => locks.get(id),
       queueWaits: waits,
       now,
@@ -484,12 +486,22 @@ function agentsGlance(name: string, sessions: SessionInfo[], attention: number, 
   return { tone: 'grey', label: 'Idle', detail: about(last), attention, sessionId: last.id };
 }
 
+/** w11573: the workers a disconnect waits for, in words. */
+export function leavingText(running: { id: string; sandbox?: string; what: string }[]): string {
+  if (!running.length) return 'no worker runs there now: it goes in a moment';
+  return `waits for ${running.map((r) => `worker ${r.id.slice(0, 8)}${r.sandbox ? ` in ${r.sandbox}` : ''} (${r.what})`).join(', ')}`;
+}
+
 export function machineSandboxGlance(sb: MachineSandbox, sessions: SessionInfo[]): Glance {
   const attention = sessions.reduce((n, s) => n + s.pendingPermissions.length, 0);
   if (sb.status === 'creating') return { tone: 'blue', label: 'Creating', detail: sb.statusDetail, attention, progress: true };
   if (sb.status === 'deleting') return { tone: 'blue', label: 'Deleting', detail: sb.statusDetail, attention, progress: true };
   if (sb.status === 'cleanup') return { tone: 'blue', label: 'Cleanup', detail: sb.statusDetail, attention, progress: true };
   if (sb.status === 'error') return { tone: 'red', label: 'Failed', detail: firstLine(sb.statusDetail), attention };
+  // w11573: what a project disconnected from that computer left there.
+  if (sb.leftBy && !sessions.length) return { tone: 'grey', label: `Left by ${sb.leftBy}`, attention };
+  // w11587: a light folder another portal on that computer made.
+  if (sb.otherPortal && !sessions.length) return { tone: 'grey', label: "Another portal's", attention };
   // Free when nobody works there (w575: the label is the sandbox's name and says nothing about use).
   return agentsGlance(sb.id, sessions, attention, sb.unity, sessions.length === 0);
 }

@@ -138,3 +138,10 @@ test('LOW_COPY_SCRIPT walks the tree without entering a link: keep makes it agai
   assert.equal(isLinkAt(path.join(d, 'k', 'a', 'out')), true);
   assert.equal(node(path.join(d, 'r'), 'refuse').status, 3);
 });
+
+test("w11580: a failed Windows copy's error names its cause, not the last lines of node's stack", async (t) => {
+  const d = tmp(t);
+  put(path.join(d, 'src', 'f'));
+  put(path.join(d, 'dst'), 'in the way');
+  await assert.rejects(workerCopier({ platform: 'win32', lowNode, run: realRun, removeTree: async () => {} })(path.join(d, 'src'), path.join(d, 'dst'), { links: 'keep' }), /failed \(1\): Error: EEXIST/);
+});

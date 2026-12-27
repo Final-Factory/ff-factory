@@ -155,6 +155,8 @@ export class StandingAgents {
   private readonly deps: StandingDeps;
   private readonly now: () => Date;
   private readonly active = new Map<string, ActiveRun>();
+  /** w11685: re-runs that wait for another person's run to end, by agent: joined to it, they would be billed to that person. */
+  private readonly reruns = new Map<string, { text: string; by?: Requester }[]>();
   /** migrateDelegations ran (once per server start). */
   private migrated = false;
   /** 'run' (agent, run) when a run ends; 'delegation' (request) when one is filed. */
@@ -325,6 +327,7 @@ export class StandingAgents {
     if (act) act.stopReason = { outcome: 'stopped', summary: 'The agent was deleted.' };
     this.active.delete(a.id);
     if (this.hasSession(a.sessionId)) this.sessions.remove(a.sessionId);
+    this.reruns.delete(a.id);
     this.store.removeStanding(a.id);
   }
 
@@ -362,6 +365,26 @@ export class StandingAgents {
       throw new Error(`${a.name} already has a run waiting for an agent slot`);
     }
     return this.enqueue(a, trigger, this.now(), text === undefined ? undefined : this.said(text, requestedBy), requestedBy);
+  }
+
+  /**
+   * w11685: the harness runs a run again whose turn Claude's refusal or limit ended (server/tokenSwitch.ts), for the person that
+   * run was for: with nobody named it was billed to the system payer. `text` is FF Factory's, so it is not headed as theirs.
+   */
+  rerun(id: string, text: string, requestedBy?: Requester): string {
+    const a = this.require(id);
+    refuseInDryRun(`a run of ${a.name}`);
+    if (!a.machineId) throw new Error(`${a.name}: ${STANDING_NEEDS_MACHINE}`);
+    if (a.pending && a.pending.requestedBy?.userId === requestedBy?.userId) {
+      a.pending = { ...a.pending, text: [a.pending.text, text].filter(Boolean).join('\n\n') };
+      this.store.putStanding(a);
+      return 'A run is already waiting for a slot; this goes with it.';
+    }
+    if (a.pending || this.active.has(a.id)) {
+      this.reruns.set(a.id, [...(this.reruns.get(a.id) ?? []), { text, by: requestedBy }]);
+      return "It runs again after the run in progress or waiting, which is another person's.";
+    }
+    return this.enqueue(a, 'manual', this.now(), text, requestedBy);
   }
 
   /** A person's note to a run, headed with who wrote it. */
@@ -407,6 +430,8 @@ export class StandingAgents {
       } else if (a.pending && !this.active.has(a.id)) {
         this.tryStart(a);
       }
+      const next = !a.pending && !this.active.has(a.id) ? this.reruns.get(a.id)?.shift() : undefined;
+      if (next) this.rerun(a.id, next.text, next.by);
     }
   }
 
@@ -951,6 +976,7 @@ ${a.charter}
         protectedPaths: place.protectedPaths,
         gameRepos: place.gameRepos,
         publicIdentity: publicIdentityOf(this.cfg),
+        guardErrors: this.cfg.guardErrors ?? 'on',
         standing: { folder: a.folder, groups: a.tools, offLimits: place.offLimits, secrets: place.secrets },
       },
       // w3093: it commits as the noreply identity in every clone, as a sandbox worker does (server/publicGit.ts gitIdentityEnv).

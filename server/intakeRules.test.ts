@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {
   UNTRUSTED_HEADER,
   autoApproveProblem,
+  byKind,
+  reportKind,
+  STOP_KINDS,
   bugBrief,
   bugSource,
   bugTitle,
@@ -78,6 +81,41 @@ test('settings: everything is off by default, numbers are small caps, a malforme
   assert.equal(t.discord.pollMinutes, 2, 'clamped');
   assert.equal(t.discord.dailyCap, 200, 'clamped');
   assert.equal(t.ffbox.sendWork, true);
+});
+
+test('w11586: autoApprove.kinds is crash, hang and desync unless set; the old shape reads as all three, an unknown name allows nothing', () => {
+  const kinds = (autoApprove?: object) => intakeSettings({ intake: { ffbox: { autoApprove } } } as never).ffbox.autoApprove;
+  assert.deepEqual(kinds(), { enabled: false, maxPerDay: 3, kinds: ['crash', 'hang', 'desync'] });
+  assert.deepEqual(kinds({ enabled: true, maxPerDay: 5 }), { enabled: true, maxPerDay: 5, kinds: ['crash', 'hang', 'desync'] }, 'the shape before w11586');
+  assert.deepEqual(kinds({ enabled: true, kinds: ['desync', 'crash'] }).kinds, ['crash', 'desync']);
+  assert.deepEqual(kinds({ enabled: true, kinds: ['bug'] }).kinds, []);
+  assert.deepEqual(kinds({ enabled: true, kinds: [] }).kinds, []);
+  // set_app_config: the three names or a refusal; the old shape still passes, unchanged.
+  const ok = { enabled: true, autoApprove: { enabled: true, maxPerDay: 3, kinds: ['crash', 'hang', 'desync'] } };
+  assert.deepEqual(checkFfboxIntake(ok), ok);
+  assert.deepEqual(checkFfboxIntake({ autoApprove: { enabled: true, maxPerDay: 3 } }), { autoApprove: { enabled: true, maxPerDay: 3 } });
+  assert.deepEqual(checkFfboxIntake({ autoApprove: { enabled: true, kinds: [] } }), { autoApprove: { enabled: true, kinds: [] } });
+  for (const bad of [['bug'], ['crash', 'bug'], 'crash', { crash: true }, [1]]) assert.throws(() => checkFfboxIntake({ autoApprove: { kinds: bad } }), /intake\.ffbox\.autoApprove\.kinds is a list of/);
+  assert.throws(() => checkFfboxIntake({ crash: { kinds: ['crash'] } }), /intake\.ffbox\.crash: unknown key/, 'only autoApprove takes kinds');
+});
+
+test('w11586: one reading of the kind: FFBox\'s facts, then the words; what neither tells is held', () => {
+  const kind = (x: Partial<Parameters<typeof reportKind>[0]>) => reportKind({ title: 'x', opener: 'player', ...x });
+  for (const k of STOP_KINDS) assert.equal(kind({ reportKind: k, title: 'The research panel is wrong' }), k, "the report's own kind wins");
+  assert.equal(kind({ key: 'crash:1.0.0' }), 'crash');
+  assert.equal(kind({ key: 'report:20261023T045839Z-hang-6900f39040' }), 'hang');
+  assert.equal(kind({ key: 'report:20261004T090000Z-desync-3a9f01c2d4', opener: 'system' }), 'desync');
+  assert.equal(kind({ title: 'Docking', text: 'The game crashes to desktop every time I dock.' }), 'crash');
+  assert.equal(kind({ title: 'Game freezes when loading', text: 'It never recovers, I had to force close it.' }), 'hang');
+  assert.equal(kind({ title: 'Co-op', text: 'We desynced twice tonight.' }), 'desync');
+  assert.equal(kind({ title: 'Research panel', text: 'The button stopped working after I loaded my save.' }), undefined);
+  assert.equal(kind({ title: 'Something is odd' }), undefined);
+
+  const rule = { enabled: true, maxPerDay: 3 };
+  for (const k of STOP_KINDS) assert.equal(byKind(rule, k), rule);
+  assert.match(autoApproveProblem([], byKind(rule, undefined), ['ffbox-request'], NOW)!, /not known to be a crash, a hang or a desync/);
+  assert.match(autoApproveProblem([], byKind(rule, 'hang', ['crash']), ['ffbox-request'], NOW)!, /a hang report, and only these start by themselves: crash/);
+  assert.match(autoApproveProblem([], byKind(rule, 'crash', []), ['ffbox-request'], NOW)!, /no kind starts by itself/);
 });
 
 test('untrusted text: quoted under its header in a fence it cannot close, secrets and invisible characters out', () => {

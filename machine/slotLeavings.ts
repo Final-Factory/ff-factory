@@ -197,6 +197,8 @@ export function asideStands(root: string, dir: string): 'gone' | 'ours' | 'not o
 export class SlotLeavings {
   private readonly o: LeavingsOptions;
   private running?: Promise<LeavingsPass>;
+  /** w10397: the entries being renamed aside, by number: the number is not made or used until they are done (settled). */
+  private readonly moving = new Map<string, Set<Promise<unknown>>>();
 
   constructor(o: LeavingsOptions) {
     this.o = o;
@@ -287,6 +289,11 @@ export class SlotLeavings {
     return pass;
   }
 
+  /** Resolves once no entry of number `id` is being renamed aside: wait for it before the number is made or used. */
+  async settled(id: string): Promise<void> {
+    while (this.moving.has(id)) await Promise.allSettled([...this.moving.get(id)!]);
+  }
+
   /** Renames `id`'s entry aside and answers its new path; undefined when it stays. */
   private async moveAside(place: Place, id: string, pass: LeavingsPass, lane: StartLane): Promise<string | undefined> {
     const dir = path.join(place.parent, id);
@@ -297,7 +304,16 @@ export class SlotLeavings {
       if (!look.plain || !this.left(id)) return undefined;
       const why = look.why ?? (look.mail && this.mailboxHeld(look.mail));
       if (why) return void pass.kept.push({ path: dir, why });
-      fs.renameSync(dir, aside);
+      // w10397: off the loop, which one rename held for 5.4 s (LothDesktop, 2026-12-27).
+      const move = fs.promises.rename(dir, aside);
+      const under = this.moving.get(id) ?? new Set();
+      this.moving.set(id, under.add(move));
+      try {
+        await move;
+      } finally {
+        under.delete(move);
+        if (!under.size) this.moving.delete(id);
+      }
       return aside;
     } catch (e) {
       // Another look at the same number moved it first.
@@ -313,9 +329,10 @@ export class SlotLeavings {
     const err = await Promise.resolve((this.o.remove ?? removeTree)(dir)).then(() => undefined, (e: Error) => e.message);
     let still = true;
     try {
-      still = lstat(dir) !== undefined;
-    } catch {
+      await fs.promises.lstat(dir);
+    } catch (e) {
       // Not readable is not gone.
+      still = (e as NodeJS.ErrnoException).code !== 'ENOENT';
     }
     if (still) pass.kept.push({ path: dir, why: `it could not be removed${err ? ` (${err})` : ''}; tried again at the next pass` });
     else pass.removed.push(dir);

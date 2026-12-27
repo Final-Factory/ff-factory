@@ -14,6 +14,7 @@
 //   4. the daemon that runs afterwards (the new one, or the old one put back) sends that result as self_update_report.
 //
 // No module here may need an npm package: linkJob.ts imports these from a checkout that has none.
+import { handoverProblem } from './handoverCode.ts';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { gitExecFile, isScanTimeout } from '../server/safeGit.ts';
@@ -480,6 +481,11 @@ export async function checkoutFromBundle(src: string, bundle: string, commit: st
   await git(['-C', src, '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--force', '--detach', commit]);
 }
 
+/** Whether `commit` in the checkout `src` has `file`. */
+async function hasFile(src: string, commit: string, file: string): Promise<boolean> {
+  return (await git(['-C', src, 'ls-tree', '--name-only', commit, '--', file])).trim() !== '';
+}
+
 /** Where ff-factory's code is published: a daemon takes over its link only commits on this branch (w5516). */
 export interface PublishedOrigin {
   url: string;
@@ -780,7 +786,11 @@ export class SelfUpdater {
     try {
       this.deps.log(`update over the link: ${msg.form} to ff-factory ${msg.commit.slice(0, 12)}; fetching the bundle (${msg.bundle.size} bytes)`);
       const bundle = await downloadBundle(this.deps.portalUrl(), this.deps.token, msg.bundle, f.dir, this.deps.fetch, { log: (l) => this.deps.log(l) });
-      await checkoutFromBundle(f.src, bundle, msg.commit, (src) => checkPublished(src, msg.commit, this.deps.published?.() ?? FF_PUBLISHED));
+      await checkoutFromBundle(f.src, bundle, msg.commit, async (src) => {
+        await checkPublished(src, msg.commit, this.deps.published?.() ?? FF_PUBLISHED);
+        const old = await handoverProblem(this.deps.appDir, `ff-factory ${msg.commit.slice(0, 12)}`, (file) => hasFile(src, msg.commit, file));
+        if (old) throw new Error(old);
+      });
       removeOldBundles(this.deps.appDir, bundle);
       const how = await this.start(this.job(msg.form, msg.id, inst.service, { commit: msg.commit, ...(msg.flags ? { flags: msg.flags } : {}) }), inst.service);
       this.deps.log(`update over the link: the bundle checked (SHA-256 and commit), job ${msg.id} started as ${how}`);

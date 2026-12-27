@@ -76,7 +76,7 @@ What to have at hand (the installer asks for each, and stores it):
 | the alerts' ntfy URL | FF Factory's outside-watch topic | `/etc/fff-vm/ntfy-url` (0600) |
 | the portal's owner name (config `ownerName`) | | `fff-vm.conf` |
 | Ben's Tailscale auth key (`tskey-auth-...`) | | `/etc/fff-vm/secrets/tailscale-authkey`, deleted once the node has joined |
-| the portal's GitHub token (D7, `github_pat_...`); skipping it needs an explicit yes | | `/etc/fff-vm/secrets/gh-token` |
+| the portal's GitHub token (D7, `github_pat_...`); skipping it needs an explicit yes. A new VM has no vault yet; once the vault has a GitHub token the scripts use that one and keep this as a logged fallback (docs/vault.md 13.10) | | `/etc/fff-vm/secrets/gh-token` |
 | the backups: the sftp target (`fff-backup@beast`) and the age public keys; both may be left empty | | `fff-vm.conf`, `/etc/fff-vm/backup-recipients.txt` |
 
 Secrets are typed without echo, checked for their format (and the Tailscale key for its age: older than a day, it has
@@ -390,6 +390,52 @@ date" runs it too, for the running release. A rollback goes back to the older co
 system setup, except `fff-portal.service`: the older release's own unit goes back with a daemon-reload, because it says
 how that code gets its vault key (`OpenFile=` since w5506, `LoadCredential=` before; [docs/vault.md](../../docs/vault.md)).
 
+### What the cut-over leaves
+
+The copy of BEAST's data it pulled stays in `/srv/fff/migrate/stage` (2.3 GB in December 2026), with BEAST's logins and
+tokens of that day. Only another `fffctl migrate` would use it: no backup, and nothing of Final Factory's split
+(`fffctl migrate-h4`) or its rollback, reads it. Compare it with the portals, then remove it (w11650):
+
+```bash
+sudo fffctl migrate --leftovers          # read only; --all lists every file that is nowhere else
+sudo fffctl migrate --remove-leftovers --by <login> --seen <ID it printed> [--archive <N files only there> | --lose <N>] [--unused <M>]
+```
+
+A file counts as held only when that is shown: a lasting file of a portal is the same, or has all its lines (a line may differ
+by a masked secret; a note must be whole and in its order), or the portal's own record says it deleted that old picture.
+Anything else counts as only there: a chat the portals deleted, an attachment no portal has, an older `state.json` or
+`work.json` whose records are all in a newer one (their text is not compared). A copy that a portal overwrites or deletes by
+itself shows nothing: older generations (`work.json.3`), rotated logs, `orchestrator-memory.backup`, `review`, Claude Code's own
+folder, hidden and unfinished folders, a cell set aside (`projects/final-factory.failed-<time>`), the split's copies
+(`data/backups`, `data/h4-recovered`) and `data/archive`. Nor does a portal's chat while its data guard may delete old chats
+(`dataGuard.deleteChats` is `true` in that portal's `config.json`; a move's pause ends by itself and is not enough): those
+chats are archived too, so set it to `false` in both portals first, or the archive holds most of the 2.3 GB.
+
+The removal compares again first, and removes nothing when anything differs from what was seen, when it finds a link, a mount
+or another disk in the folder, or while a dry run or a split is pending. It touches nothing else in `/srv/fff/migrate`.
+
+`--archive N` first copies the N files that are only there to `/srv/fff/data/archive/beast-move-<ID>/files/<path>.gz` (the
+portal account's, folders 0700, files 0600; `archive.json` lists them with their SHA-256), then reads every copy back, unpacked,
+and compares it with its original. When a copy differs or the disk is short, nothing is removed. The portals go on meanwhile:
+each of their files the comparison rests on that changed is compared again just before the removal, and when one no longer has
+what it had, nothing is removed (compare again then). A run that stopped after the copies can be started again with the same
+words. The portal's backups take the archive in, and its secret scrub masks tokens in it, so a chat's SHA-256 may differ later.
+`--lose N` removes the N files for good.
+
+A picture (`uploads`) or an attachment that no portal has is `unused`, and `--unused M` lets those M go for good instead of
+into the archive, when the retention rule ([docs/retention.md](../../docs/retention.md)) would let it go: its date and its
+last sending are more than `retention.days` ago (the longest of the portals'), and no lasting text of any portal names its id:
+no chat, request, report, note, review page or list of attachments. Anything in doubt is archived: one text that cannot be
+read to its end keeps them all. Chats, records, notes and conversations are never `unused`. The comparison names, under "To
+know", each such text and each portal with a longer time of its own for the pictures or attachments it has. It also measures
+what the archive would take, says about how much the removal would free, and prints the command; `--archive` with both counts
+and no `--unused` keeps the unused files too. Just before the removal every text that changed is read again: one that names
+such a file by then stops it.
+
+An old login file counts as superseded, and is not kept, when the main portal's own is newer and the portals' files have an
+entry for everything it names (settings that are not empty, logins, keys, machines), or all its sessions expired; the check
+never prints a value.
+
 ### Rollback
 
 `sudo fffctl rollback` (or an update that fails its health check) goes back to the previous release as above. Across
@@ -440,6 +486,30 @@ A host installed before 2026-10-06 (w537) has the older `fff-vm`, which restarts
 update the host's scripts once, `sudo git -C /opt/ff-factory pull && sudo /opt/ff-factory/deploy/vm/host/install.sh --host-only
 --yes` (it leaves the running VM alone).
 
+### Growing the VM's disk (w11624)
+
+`vm-grow-disk.sh` grows the ZFS volume, the running VM's view of it, the guest's partition and its file system, online: no
+restart, and the portal keeps answering. `VM_DISK_GB` in `fff-vm.conf` alone does nothing to a disk that exists.
+
+```bash
+sudo git -C /opt/ff-factory pull --ff-only
+cd /opt/ff-factory
+sudo deploy/vm/host/vm-grow-disk.sh --check              # read only: sizes, the pool's free space, the largest --to
+sudo deploy/vm/host/vm-grow-disk.sh --dry-run --to 220   # every check, and what it would run; 220 is the new total
+sudo deploy/vm/host/vm-grow-disk.sh --yes --to 220       # last line: "done: ... the portal answers, nothing was restarted"
+```
+
+- It refuses to shrink, and refuses a size the pool has no room for: twice the added size (the reservation, then the
+  snapshots of it once it is full), what the snapshot it takes first needs, and 20 GiB kept free.
+- Stopped half way, the same command goes on from there.
+- **There is no way back to a smaller disk that keeps the data.** Snapshots from before the grow stay, and each keeps the
+  size the disk had then: `vm-rollback.sh` to one brings back the smaller disk with that day's data. Run the grow again after
+  it. As after any rollback, the volume then has no reservation (`--check` warns).
+  The disk the rollback set aside (`disk0-before-rollback-<time>`) keeps its own full reservation until it is destroyed, so
+  the pool may have no room for the second grow before that.
+- It takes `fff-before-grow-<time>` first, while the VM runs (as after a power cut). It counts as one of the nightly's
+  `SNAPSHOTS_KEEP` and is pruned with them.
+
 ## 8. /tmp on the VM's disk (a VM installed before 2026-10-06)
 
 Ubuntu 26.04 keeps `/tmp` in RAM, half of it: 1.9 GiB in the 4 GiB VM. The portal's clean-up counts that as its free
@@ -488,7 +558,7 @@ lines to read first, in the order they help (`portal_logs` for a worker, `fffctl
 
 - `event loop: blocked for N s` (the portal, since w1377): its one thread was held; the lines just before it name what ran.
   `/api/health` carries the last minute's worst lag as `loopLagMs`.
-- `before the restart: load …, … available, the portal's cgroup … MB; its processes, busiest first: …` (fff-health): which
+- `before the restart: load …, … available, the portal's own memory (anon) … MB and file cache … MB; its processes, busiest first: …` (fff-health): which
   process was busy, node or a Claude, when it gave up on the portal.
 - `fff-portal.service: Consumed X CPU time over Y wall clock time`: X above Y means more than a core the whole run (the
   cgroup's total, its Claude processes included); on 10-15 every run of the loop was about 5 min in 4.
@@ -505,8 +575,9 @@ A project other than Final Factory runs as a cell: its own portal, account (`fff
 
 ```bash
 sudo fffctl cell list                                   # id, port, recorded state, the unit's state, name
-sudo fffctl cell status ID                              # the record, unit, folder and key owners and modes, health
+sudo fffctl cell status ID                              # the record, unit, folder and key owners and modes, health; own memory apart from file cache
 sudo fffctl cell logs ID --since 2026-12-25T22:40Z -n 500  # its journal, redacted, then the kernel's OOM kills in it (--oom: those alone)
+sudo fffctl cell files ID  # what it keeps, and the chats its guard deleted (--deleted: each one; --find review/TOPIC/FILE: one file)
 sudo fffctl cell create ID --port 7411 --name 'Light Tree' --public-url https://fff.tailedfcad.ts.net/p/ID
 sudo fffctl cell start ID [--memory-max 2G] [--check]   # start a stopped or failed cell as recorded; --check changes nothing
 sudo fffctl cell archive ID                             # stop and disable; the folder, account, key and port stay

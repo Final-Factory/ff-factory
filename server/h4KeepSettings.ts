@@ -4,6 +4,7 @@
 // before are recorded, and undo-copy-files asks for them back. Only these two settings, whatever the request holds.
 import fs from 'node:fs';
 import path from 'node:path';
+import { dataGuardSettings } from './dataGuard.ts';
 import type { AsOwner } from './h4Files.ts';
 
 export const KEEP_SETTINGS = { 'hostGuard.cleanup.mediaDays': 0, 'attachments.retentionDays': 3650 } as const;
@@ -48,6 +49,22 @@ export function takeKeepRequest(dataDir: string, set: (key: Key, value: number |
 function valuesOf(cellRoot: string): Values {
   const cfg = readJson<any>(path.join(cellRoot, 'config', 'config.json'));
   return { 'hostGuard.cleanup.mediaDays': cfg?.hostGuard?.cleanup?.mediaDays ?? null, 'attachments.retentionDays': cfg?.attachments?.retentionDays ?? null };
+}
+
+/** Whether the cell's portal deletes no picture, report media or attachment for its age. */
+export function keepsFiles(cellRoot: string): boolean {
+  const v = valuesOf(cellRoot);
+  return v['hostGuard.cleanup.mediaDays'] === 0 && (v['attachments.retentionDays'] ?? 0) >= KEEP_SETTINGS['attachments.retentionDays']!;
+}
+
+/**
+ * Whether the cell's guard may delete chats: read from its config.json, and only as this release's guard reads it, so a
+ * setting the guard does not know counts for nothing. A move's pause (w11603) is not enough: it ends by itself, and the
+ * guard would then delete the same chats again.
+ */
+export function guardDeletes(cellRoot: string, settings: (c: object) => object = dataGuardSettings): boolean {
+  const cfg = readJson<object>(path.join(cellRoot, 'config', 'config.json')) ?? {};
+  return (settings(cfg) as { deleteChats?: boolean }).deleteChats !== false;
 }
 
 export interface KeepOptions {

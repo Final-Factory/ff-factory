@@ -88,13 +88,48 @@ export class ClaudeLending {
 }
 
 /**
+ * w10946: resolve which machines count for a project cell's Claude sign-in lending.
+ * Hub-known machines are `project.cell?.machine`, active entries in `project.machines` (not `lapsed`),
+ * and `project.approvedMachines`. Any machine name a remote cell reports on `{ probe: true }` counts only if
+ * the hub already ties it to the project; any other name is returned in `ignored` so the hub ignores and logs it.
+ */
+export function checkCellMachines(
+  project: { cell?: { machine?: string }; machines?: Record<string, { lapsed?: boolean }>; approvedMachines?: readonly string[] } | undefined,
+  reported: readonly string[],
+): { allowed: string[]; ignored: string[] } {
+  const knownLower = new Set<string>();
+  const allowed: string[] = [];
+  const addAllowed = (name: string) => {
+    const low = name.toLowerCase();
+    if (!low || knownLower.has(low)) return;
+    knownLower.add(low);
+    allowed.push(name);
+  };
+  if (project?.cell?.machine) knownLower.add(project.cell.machine.toLowerCase());
+  for (const [mid, share] of Object.entries(project?.machines ?? {})) {
+    if (!share?.lapsed) addAllowed(mid);
+  }
+  for (const m of project?.approvedMachines ?? []) addAllowed(m);
+  const ignored: string[] = [];
+  const ignoredLower = new Set<string>();
+  for (const r of reported) {
+    const low = r.toLowerCase();
+    if (!low || knownLower.has(low) || ignoredLower.has(low)) continue;
+    ignoredLower.add(low);
+    ignored.push(r);
+  }
+  return { allowed, ignored };
+}
+
+/**
  * w10805: What `cell` gets from the hub's authoritative account pool:
  * - If `cell.pool?.mode === 'off'`, returns `[]` (admin restricted this project; takes back any lent entries).
  * - Otherwise, default-ON for all portal-pool (`share === 'anyone'`) entries across every project regardless of which
  *   owner created the project, unless the entry's owner explicitly opted out (`choice === false`) or `cell.pool` is an
  *   allowlist that excludes the entry name.
  * - Personal (`share === 'owner'`) entries ONLY go to cells where their owner holds a role (`owner` or `member`) and
- *   has not opted out — so personal accounts never reach projects their owner is not in. In a project they do reach, they serve every member (`servesPerson`, server/vault.ts).
+ *   has not opted out — so personal accounts never reach projects their owner is not in. In a project they do reach, they serve every member on the portal pool, and
+ *   nobody else's work under "Use my own accounts first" (`servesUnder`, server/vault.ts, w11685).
  * - For a remote cell, entries must also match `machines` (`*`, `cell.machine`, or any worker machine in `cell.machines`).
  * - Undefined when an owner's entries cannot be read now (the hub's vault key): the hub sends nothing so the cell keeps what it has.
  */

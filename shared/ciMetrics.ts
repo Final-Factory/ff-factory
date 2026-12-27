@@ -176,6 +176,16 @@ export const CI_METRICS: readonly CiMetricDef[] = [
     decision: 'Reduce post-push rework and CI failure loops when token cost per PR rises',
     status: 'active',
   },
+  {
+    id: 'agent_other_turns_per_pr',
+    group: 'agent',
+    label: 'Agent turns after a merge or building the next PR / PR',
+    unit: 'turns',
+    direction: 'lower-is-better',
+    goal: 'Show work outside a PR\'s own CI phase apart, so the after-push turns measure that PR only',
+    decision: 'Read a fall in after-push turns beside this one: turns that only moved here are no saving',
+    status: 'active',
+  },
 ];
 
 export const activeCiMetrics = (): CiMetricDef[] => CI_METRICS.filter((m) => m.status === 'active');
@@ -234,6 +244,8 @@ export interface MainBreakSummary {
   redRuns: number;
   /** It began before the window asked for (w10304): shown, but counted in the window it began in. */
   carriedIn?: boolean;
+  /** A failed job's log of one of its red runs could not be read (w11629), so the cause may miss what only the log says. */
+  logUnreadable?: boolean;
 }
 
 export interface CostCauseRow {

@@ -8,10 +8,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { CellIdentity } from './cellIdentity.ts';
 import { Auth } from './auth.ts';
-import { describeProbe, parseProbeProjects, probeName } from './loginProbe.ts';
+import { describeProbe, parseProbeOpens, parseProbeProjects, probeName } from './loginProbe.ts';
 import { deleteLogin, serveLoginDeletes } from './loginDelete.ts';
 import type { AppSettings } from '../shared/types.ts';
 
@@ -30,6 +30,12 @@ test('probe: --projects and the login name', () => {
   const lines = describeProbe('probe-1', [], [{ what: 'a', want: '1', got: '2', ok: false }]);
   assert.match(lines[0], /no project/);
   assert.match(lines.at(-1)!, /1 of 1 checks FAILED/);
+});
+
+test('probe: --open takes a chat picture, an attachment and a review path, and nothing else (w11564)', () => {
+  assert.deepEqual(parseProbeOpens('uploads/303d4711/ab-1,att_oddd7gnrdon2,/srv/fff/review/w1-x/a.png'), ['uploads/303d4711/ab-1', 'att_oddd7gnrdon2', '/srv/fff/review/w1-x/a.png']);
+  for (const bad of ['', '/api/me', 'uploads/../x', '/srv/fff/review/../secrets/x', '/srv/fff/review/.uploads/x.png', '/srv/fff/data/a.png', 'att_x', 'https://x.example/a.png']) assert.match(String(parseProbeOpens(bad)), /--open: not/, bad);
+  assert.match(String(parseProbeOpens(Array.from({ length: 11 }, (_, i) => `uploads/s/${i}`).join())), /at most 10/);
 });
 
 test('probe: against a running hub, per role, and the login is gone after', { timeout: 240_000 }, async (t) => {
@@ -100,6 +106,11 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
       ],
     }),
   );
+  // w11564: this portal's own review folder, which its chats call /srv/fff/review.
+  const reviewRoot = path.join(base, 'own-review');
+  const still = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  fs.mkdirSync(path.join(reviewRoot, 'w1-x'), { recursive: true });
+  fs.writeFileSync(path.join(reviewRoot, 'w1-x', 'a.png'), still);
   const repo = path.join(base, 'repo');
   fs.mkdirSync(repo, { recursive: true });
   const config = path.join(base, 'config.json');
@@ -113,6 +124,7 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
       // w8939: an owner probe meets owner device approval at its strictest, and is never held.
       ownerDeviceApproval: 'enforce',
       dataDir: data,
+      review: { root: reviewRoot },
       sandboxRoot: path.join(base, 'sandboxes'),
       repo: { url: repo, basePath: repo },
       unity: { editorPath: path.join(base, 'no-unity', 'Unity.exe'), watchdog: { stallMinutes: 0, runningPollSeconds: 0, autoDismiss: false } },
@@ -171,6 +183,16 @@ test('probe: against a running hub, per role, and the login is gone after', { ti
     return { code, out };
   };
 
+  // w11564: an old review link opens from this portal's own folder, over the page's own route; one that is not there fails.
+  const shown = await run('probe', '--projects', 'final-factory', '--open', '/srv/fff/review/w1-x/a.png', '--by', 'ben');
+  assert.equal(shown.code, 0, shown.out);
+  assert.match(shown.out, new RegExp(`opens /srv/fff/review/w1-x/a\\.png.*200 image/png, ${still.length} bytes, sha256 ${createHash('sha256').update(still).digest('hex')}`));
+  const missing = await run('probe', '--projects', 'final-factory', '--open', '/srv/fff/review/w1-x/gone.png', '--by', 'ben');
+  assert.notEqual(missing.code, 0, missing.out);
+  assert.match(missing.out, /FAIL.*opens \/srv\/fff\/review\/w1-x\/gone\.png/);
+  const two = await run('probe', '--projects', 'final-factory,gizmo', '--open', 'att_oddd7gnrdon2', '--by', 'ben');
+  assert.match(two.out, /--open goes with --projects naming the one project/);
+
   for (const [projects, tabs] of [
     ['final-factory', 'want final-factory, got final-factory'],
     ['gizmo', 'want gizmo, got gizmo'],
@@ -224,7 +246,7 @@ ${log.slice(-2000)}`);
   const added = await run('add', 'kyle-test', '--projects', 'gizmo', '--name', 'Kyle Test', '--by', 'ben');
   assert.equal(added.code, 0, added.out);
   assert.match(added.out, /^kyle-test \("Kyle Test"\) added, projects gizmo=member \(asked by ben\)$/m);
-  assert.match(added.out, /one-time link for the admin to send on \(fffctl user link kyle-test --by ben, or Settings > Projects & People/);
+  assert.match(added.out, /one-time link for the admin to send on, made at Settings > Projects & People, kyle-test: .*fffctl user link kyle-test --by ben/);
   assert.deepEqual(new Auth(data, { trustProxy: false }).account('kyle-test'), { userId: 'kyle-test', displayName: 'Kyle Test', admin: false, projects: { gizmo: 'member' }, portal: false });
   for (const [args, why] of [
     [['add', 'Kyle-Test', '--projects', 'gizmo', '--by', 'ben'], /exists already/],
@@ -244,7 +266,8 @@ ${log.slice(-2000)}`);
   }
   assert.ok(!new Auth(data, { trustProxy: false }).account('kyle-2'), 'nothing made by a refused add');
   // `fffctl user link` (Ben: "give me the link yourself so i can send it to kyle, stop telling me to click in the UI for
-  // this stuff"): a member login's one-time link, printed for the admin who asked, which sets its password once.
+  // this stuff"): a member login's one-time link, which sets its password once. It is not printed (w10947): it waits for the
+  // admin on their People page.
   const noUrl = await run('link', 'kyle-test', '--by', 'ben');
   assert.equal(noUrl.code, 2, noUrl.out);
   assert.match(noUrl.out, /no publicUrl/);
@@ -263,20 +286,26 @@ ${log.slice(-2000)}`);
     assert.equal(r.code, 2, `${args.join(' ')}: ${r.out}`);
     assert.match(r.out, why, args.join(' '));
   }
-  const first = await run('link', 'kyle-test', '--by', 'ben');
+  const linkFile = path.join(data, 'password-link-kyle-test.txt');
+  const kept = () => new RegExp(`^http://127\\.0\\.0\\.1:${port}/set-password#t=([A-Za-z0-9_-]{43})\n$`).exec(fs.readFileSync(linkFile, 'utf8'))?.[1];
+  await run('link', 'kyle-test', '--by', 'ben');
+  const earlier = kept();
+  assert.ok(earlier);
   const linked = await run('link', 'kyle-test', '--hours', '2', '--by', 'ben');
   assert.equal(linked.code, 0, linked.out);
   assert.match(linked.out, /^ben made a set-password link for kyle-test \("Kyle Test"\), open once, until \S+Z; it replaces any earlier one$/m);
-  const token = new RegExp(`^http://127\\.0\\.0\\.1:${port}/set-password#t=([A-Za-z0-9_-]{43})$`, 'm').exec(linked.out)?.[1];
-  assert.ok(token, linked.out);
-  assert.equal(linked.out.split(token).length, 2, 'the token is printed once, in the link');
+  const token = kept();
+  assert.ok(token);
+  assert.doesNotMatch(linked.out, /#t=/);
+  assert.ok(!linked.out.includes(token), 'the token is never printed');
+  assert.match(linked.out, /is not printed: ben opens Settings > Projects & People, kyle-test, "Show the waiting link"/);
   const setPw = (t: string) => fetch(`http://127.0.0.1:${port}/api/set-password`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: t, password: 'kyle-test-own-password-1' }) });
-  const earlier = /#t=([A-Za-z0-9_-]{43})$/m.exec(first.out)![1];
   assert.equal((await setPw(earlier)).status >= 400, true, 'a newer link replaces the earlier one');
   const used = await setPw(token);
   assert.equal(used.status, 200);
   assert.deepEqual(await used.json(), { username: 'kyle-test' });
   assert.equal((await setPw(token)).status >= 400, true, 'a link opens once');
+  assert.ok(!fs.existsSync(linkFile), 'and its file goes with it');
   delete runEnv.FFSB_CONFIG;
   const like = await run('probe', '--like', 'kyle-test', '--by', 'ben');
   assert.equal(like.code, 0, like.out);

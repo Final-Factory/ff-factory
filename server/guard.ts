@@ -1,4 +1,5 @@
 import { gitOffThread } from './safeGit.ts';
+import type { RunResult } from './proc.ts';
 import { runOffThread } from './hostProbe.ts';
 import { ghOffThread } from './guardGh.ts';
 import { STALE_EVIDENCE, TRUSTED_GIT, checkoutScript, evidenceGated, evidenceRefusal, evidenceVerdict, noScriptRefusal, refreshTrustedCheckout, trustedAgentsCheckout, trustedAppDir, trustedEvidenceRun, trustedGit } from '../machine/evidenceGate.ts';
@@ -17,12 +18,13 @@ import { checkMainCloneShell, flatten, normPath, pathSpellings, spellingsRegex, 
 import { checkTiming } from './timingGuard.ts';
 import { checkWorkBarsLaunch, shellCommandOf } from './workBarsGuard.ts';
 import type { BenchRefusalMark } from '../machine/benchLock.ts';
-import type { WorkBars } from '../shared/workSettings.ts';
+import type { ShellBars } from '../shared/workSettings.ts';
 import { checkGameRepoClone } from './cloneGuard.ts';
 import { checkPrivateFfuTarget } from './ffuTargetGuard.ts';
 import { checkFfuBuildOutsideSlot } from './ffuSlotBuildGuard.ts';
-import { checkFfuSlotGitWrite } from './ffuSlotGitGuard.ts';
-import { heldSlots, readSlotState, slotDir, slotWriteRefusal } from '../machine/ffuSlots.ts';
+import { checkFfuSlotGitWrite, fullPath, ownRescueBranch } from './ffuSlotGitGuard.ts';
+import { heldSlots, readSlotState, slotCheckout, slotDir, slotWriteRefusal } from '../machine/ffuSlots.ts';
+import { ffuSlotReadings, withoutRequired } from './ffuSlotLine.ts';
 import { checkTimedAsk, type TimedAskState } from './timedAsk.ts';
 import { checkDetachedBench } from './benchDetachGuard.ts';
 import { checkWinDetachedConsole } from './winDetachedConsoleGuard.ts';
@@ -31,12 +33,15 @@ import { checkFlakyRerun, type MachineDropReader, type RerunReader } from './rer
 import { checkSearchTool, checkWholeDiskSearch, type WholeDiskContext } from './wholeDiskSearch.ts';
 import { checkPrivacyRead, checkPrivacyShell, type PrivacyContext } from './privacyGuard.ts';
 import { checkWorkerSsh } from './workerSsh.ts';
-import { judgeBranchDelete } from './protectedBranches.ts';
+import { isSafetyCopy, judgeBranchDelete } from './protectedBranches.ts';
+import { withLiteralVars } from './shellLiterals.ts';
 import os from 'node:os';
 import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import type { CrashHoldMark } from '../shared/types.ts';
 import { ownerOnlyWhy } from './githubAuthority.ts';
+import { FolderTrail, FROM_INPUT, goesBack, shellSteps, startedSteps, type ShellStep } from './shellSteps.ts';
+import { TEXT_FLAG, powershellDir, powershellEnv, powershellReadable, powershellWithoutText, type ShellEnv } from './powershellPaths.ts';
 
 /**
  * A PreToolUse hook that runs even in bypassPermissions mode (canUseTool does not).
@@ -160,6 +165,8 @@ export function sandboxGuard(opts: {
    * or "warn", the recovery switch) only warns. A walk that runs out of budget warns either way.
    */
   junctionRmEnforce?: boolean;
+  /** w11653: whether a rescue branch's commits are on another pushed branch. Default: rescueKept. */
+  rescueProof?: (dir: string, url: string, branch: string) => Promise<RescueProof>;
   /** w6815: reads the sha a remote branch points at for the delete's audit line. Default: branchSha (git ls-remote). */
   branchSha?: (url: string, branch: string, env?: Record<string, string | undefined>) => Promise<string | undefined>;
   /** w6815: reads which of some refs a remote has (a plain-name push delete must be a branch, not a tag). Default: lsRemoteRefs. */
@@ -227,9 +234,10 @@ export function sandboxGuard(opts: {
   /**
    * w9771: this machine's active work settings (noBuildWork, noLoadTests, noGpuWork; machine/benchLock.ts readWorkBars),
    * else undefined. On a noGpuWork machine, game players, FFU clients and screen captures are refused; on a noLoadTests
-   * machine, uncapped/frame-rate/timing/load/bench runs are refused (server/workBarsGuard.ts). Absent: not checked.
+   * machine, uncapped/frame-rate/timing/load/bench runs are refused (server/workBarsGuard.ts). w11617: under its no-players hold
+   * (noPlayers), game players and FFU clients are refused. Absent: not checked.
    */
-  workBars?: () => WorkBars | undefined;
+  workBars?: () => ShellBars | undefined;
   /**
    * w9771: this worker session's recent refused exclusive bench-lock attempt on this machine (machine/benchLock.ts
    * readBenchRefusal), else undefined. Once refused, game/FFU/uncapped/load runs cannot run unticketed here. Absent: not checked.
@@ -276,9 +284,12 @@ export function sandboxGuard(opts: {
   let pinned = false;
   const daemon = opts.daemonReads ? { ...opts.daemonReads, ...(opts.home ? { home: opts.home } : {}), ...(opts.platform ? { platform: opts.platform } : {}) } : undefined;
 
-  const deny = (reason: string) => ({
-    hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: reason },
-  });
+  const deny = (reason: string) => {
+    // w11653: one line per refusal of these kinds, so they can be counted from the log. Never the command: it may hold a secret.
+    const kind = refusalKind(reason);
+    if (kind) log(`w11653 guard refusal [${kind}] session ${opts.session ?? '-'}`);
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: reason } };
+  };
   const timing = (tool: string, args: Record<string, unknown>, cwd: string) =>
     opts.timingHold
       ? checkTiming(tool, args, { project: opts.sandboxPath, cwd, env: opts.env, root: opts.workerRoot, session: opts.session, sandbox: opts.sandboxId, host: opts.host, ownHold: opts.timingHold })
@@ -361,6 +372,9 @@ export function sandboxGuard(opts: {
     return note ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, additionalContext: note } } : r;
   };
 
+  // w11676: agy names every shell call Bash, and on Windows its shell is PowerShell; agyQuery says so beside the tool's name.
+  const shellOf = (input: { tool_name?: string; shell?: unknown }): 'Bash' | 'PowerShell' => (input.tool_name === 'PowerShell' || input.shell === 'PowerShell' ? 'PowerShell' : 'Bash');
+
   const check: HookCallback = async (input, toolUseID) => {
     if (input.hook_event_name !== 'PreToolUse') return {};
     const tool = input.tool_name;
@@ -395,7 +409,7 @@ export function sandboxGuard(opts: {
     }
     if (tool === 'Monitor' && opts.ownerOnlyRepos?.length) {
       const cmd = String(args.command ?? '');
-      const monitorReason = await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ownerOnly: opts.ownerOnlyRepos });
+      const monitorReason = await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], ...(opts.remotes ? { remotes: opts.remotes } : remoteLookup()), branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ownerOnly: opts.ownerOnlyRepos, ...sessionFfuSlots(opts.workerRoot, opts.session), noRepo: inNoRepository, session: opts.session, rescueProof: opts.rescueProof ?? ((dir, url, branch) => rescueKept(dir, url, branch, opts.env)) });
       if (monitorReason) return deny(monitorReason);
     }
     // w10789: every tool that runs a shell command meets the machine's work bars, whichever provider's it is (the Monitor
@@ -411,7 +425,7 @@ export function sandboxGuard(opts: {
       // first: it may ask the portal whether the runner's machine went down (w4136), which is async.
       const flakyRerun = await checkFlakyRerun(cmd, { cwd: input.cwd || opts.sandboxPath, env: opts.env, reader: opts.rerunJobs, drops: opts.machineDrops });
       const reason =
-        (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], remotes: opts.remotes ?? gitRemotes, branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ...(opts.ownerOnlyRepos?.length ? { ownerOnly: opts.ownerOnlyRepos } : {}) })) ??
+        (await checkShellAsync(cmd, { deletes: deletesFor(toolUseID ?? input.tool_use_id), remoteRefs: (url, refs) => (opts.remoteRefs ?? lsRemoteRefs)(url, refs, opts.env), cwd: input.cwd || opts.sandboxPath, gameRepos: opts.gameRepos ?? [], ...(opts.remotes ? { remotes: opts.remotes } : remoteLookup()), branch: opts.branch ?? ((d) => (fs.existsSync(d) ? repoBranch(d) : undefined)), prBase: opts.prBase ?? ghPrBase, evidence: opts.evidence ?? ghEvidence, publicIdentity: opts.publicIdentity, env: opts.env, ...(opts.ownerOnlyRepos?.length ? { ownerOnly: opts.ownerOnlyRepos, ...sessionFfuSlots(opts.workerRoot, opts.session), noRepo: inNoRepository } : {}), session: opts.session, rescueProof: opts.rescueProof ?? ((dir, url, branch) => rescueKept(dir, url, branch, opts.env)), shell: shellOf(input) })) ??
         (opts.privacy ? checkPrivacyShell(withoutTextArgs(cmd), { ...opts.privacy, cwd: input.cwd || opts.sandboxPath }) : undefined) ??
         (opts.workerSsh ? checkWorkerSsh(withoutTextArgs(cmd), 0, cmd) : undefined) ??
         (opts.editorRunning?.() ? checkEditorSwitch(cmd, input.cwd || opts.sandboxPath, opts.sandboxPath, opts.env) : undefined) ??
@@ -445,7 +459,7 @@ export function sandboxGuard(opts: {
         checkWinDetachedConsole(cmd) ??
         checkWholeDiskSearch(cmd, disk(input.cwd || opts.sandboxPath)) ??
         (opts.workerRoot ? checkOutsideRootDelete(cmd, { root: opts.workerRoot, cwd: input.cwd || opts.sandboxPath, allow: [opts.sandboxPath], saveTag }) : undefined) ??
-        (tool === 'PowerShell' && opts.workerRoot ? checkGitBashPathInPowerShell(cmd, opts.workerRoot) : undefined) ??
+        (shellOf(input) === 'PowerShell' && opts.workerRoot ? checkGitBashPathInPowerShell(cmd, opts.workerRoot) : undefined) ??
         (opts.workerRoot ? checkOffDriveScan(cmd, { root: opts.workerRoot, cwd: input.cwd || opts.sandboxPath, allow: [opts.sandboxPath, ...(daemon ? [daemon.dir] : [])] }) : undefined);
       if (reason) return deny(reason);
       if (opts.tmpWriteEnforce) {
@@ -453,7 +467,7 @@ export function sandboxGuard(opts: {
         // command run: a bug in the fence must not lock a worker out of its shell.
         let tmp: string | undefined;
         try {
-          tmp = checkSystemTempWrite(cmd, { root: opts.workerRoot, temp: opts.env?.TMPDIR, sandbox: opts.sandboxPath, cwd: input.cwd || opts.sandboxPath, home: opts.home, env: opts.env, shell: tool, bashTmp: opts.gitBashTmp ?? (() => gitBashTmpSync(opts.env ?? process.env)) });
+          tmp = checkSystemTempWrite(cmd, { root: opts.workerRoot, temp: opts.env?.TMPDIR, sandbox: opts.sandboxPath, cwd: input.cwd || opts.sandboxPath, home: opts.home, env: opts.env, shell: shellOf(input), bashTmp: opts.gitBashTmp ?? (() => gitBashTmpSync(opts.env ?? process.env)) });
         } catch {
           tmp = undefined;
         }
@@ -464,7 +478,7 @@ export function sandboxGuard(opts: {
       if (opts.env?.[OWN_TEMP_VAR] === 'on') {
         let other: string | undefined;
         try {
-          other = checkOtherTempWrite(cmd, { root: opts.workerRoot, temp: opts.env.TMPDIR, sandbox: opts.sandboxPath, cwd: input.cwd || opts.sandboxPath, home: opts.home, env: opts.env, shell: tool, bashTmp: opts.gitBashTmp ?? (() => gitBashTmpSync(opts.env ?? process.env)) });
+          other = checkOtherTempWrite(cmd, { root: opts.workerRoot, temp: opts.env.TMPDIR, sandbox: opts.sandboxPath, cwd: input.cwd || opts.sandboxPath, home: opts.home, env: opts.env, shell: shellOf(input), bashTmp: opts.gitBashTmp ?? (() => gitBashTmpSync(opts.env ?? process.env)) });
         } catch {
           other = undefined;
         }
@@ -1134,16 +1148,69 @@ async function trustedGitOut(args: string[], timeoutMs: number): Promise<string 
   }
 }
 
-export const gitRemotes: RemoteResolver = async (dir) => {
-  const out = await trustedGitOut(['-C', dir, 'remote', '-v'], 5000);
-  if (out === undefined) return undefined;
-  const m = new Map<string, string>();
-  for (const line of out.split('\n')) {
-    const [name, url, kind] = line.trim().split(/\s+/);
-    if (name && url && kind === '(push)') m.set(name, url);
+/** w11676: why git could not say what a folder's remotes are, when that is not "no repository here". */
+export interface RemotesUnread {
+  /** Git gave no answer in time (a busy computer): the same command may pass a minute later. */
+  busy: boolean;
+  why: string;
+}
+
+/** The first call's limit, and the second's when the first ran out of time (w11676: a loaded computer). */
+const REMOTES_TIMEOUT_MS = [5_000, 20_000];
+
+/**
+ * A folder's remotes, and why they are unknown when git failed for any reason but "not a repository". Every failure used
+ * to read as "not a git repo", so a worker whose computer was slow for a moment met a dead end (w11676). Unknown stays
+ * unknown here: the caller refuses either way, and only its words differ.
+ */
+export async function readRemotes(dir: string, git: (args: string[], timeoutMs: number) => Promise<RunResult> = (args, timeoutMs) => gitOffThread(args, { bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs })): Promise<{ remotes?: Map<string, string>; unread?: RemotesUnread }> {
+  let unread: RemotesUnread | undefined;
+  for (const limit of REMOTES_TIMEOUT_MS) {
+    let r: RunResult;
+    try {
+      r = await git(['-C', dir, 'remote', '-v'], limit);
+    } catch (e) {
+      r = { code: -1, stdout: '', stderr: (e as Error).message };
+    }
+    if (r.code === 0) {
+      const m = new Map<string, string>();
+      for (const line of r.stdout.split('\n')) {
+        const [name, url, kind] = line.trim().split(/\s+/);
+        if (name && url && kind === '(push)') m.set(name, url);
+      }
+      return { remotes: m };
+    }
+    if (/not a git repository|cannot change to .*no such file or directory/i.test(r.stderr)) return {};
+    // No exit (-1) with no time-out is git that never started or a probe thread that ended: also the computer, not the folder.
+    unread = { busy: !!r.timedOut || (r.code < 0 && !/ENOENT/.test(r.stderr)) || /\btimed out\b/i.test(r.stderr), why: r.stderr.trim().split('\n')[0].slice(0, 300) || `git ended with ${r.code}` };
+    if (!unread.busy) break;
   }
-  return m;
-};
+  return { unread };
+}
+
+export const gitRemotes: RemoteResolver = async (dir) => (await readRemotes(dir)).remotes;
+
+/** One check's lookup of remotes, which keeps why a folder's could not be read for the refusal's words (w11676). */
+function remoteLookup(): Pick<ShellContext, 'remotes' | 'unread'> {
+  const failed = new Map<string, RemotesUnread>();
+  return {
+    remotes: async (dir) => {
+      const r = await readRemotes(dir);
+      if (r.unread) failed.set(dir, r.unread);
+      return r.remotes;
+    },
+    unread: (dir) => failed.get(dir),
+  };
+}
+
+/** Why `dir`'s remotes are unknown, as a refusal says it. */
+function unreadWhy(ctx: ShellContext, dir: string, plain: string): string {
+  const u = ctx.unread?.(dir);
+  if (!u) return plain;
+  return u.busy
+    ? `git gave no answer about ${dir} in time (${u.why}): this computer is busy or restarting something, and the command itself may be fine. Wait a minute and run the same command again`
+    : `git could not read ${dir}: ${u.why}`;
+}
 
 /** One spelling per repo: "github.com/owner/name" for every GitHub URL form and gh's OWNER/REPO, else the normalised URL or path. */
 export function repoKey(url: string): string {
@@ -1246,6 +1313,8 @@ export interface ShellContext {
   remoteRefs?: (url: string, refs: string[]) => Maybe<Map<string, string> | undefined>;
   gameRepos: string[];
   remotes: RemoteResolver;
+  /** w11676: why `remotes` answered undefined for a folder, when git failed rather than found no repository. Read after it. */
+  unread?: (dir: string) => RemotesUnread | undefined;
   /** w3111: the branch checked out in a folder (`git push origin HEAD` pushes it under its own name). Absent: HEAD is not resolved. */
   branch?: (dir: string) => string | undefined;
   /** w1166: reads a PR's base for `gh pr merge` and `gh api .../pulls/<n>/merge`, so a merge into the retired develop is refused. Absent: not checked. */
@@ -1257,6 +1326,114 @@ export interface ShellContext {
   env?: Record<string, string | undefined>;
   /** w8934: repos this worker may not change (sandboxGuard ownerOnlyRepos, server/githubAuthority.ts). Absent: none. */
   ownerOnly?: string[];
+  /** w11588: the tool that runs the command. For `ownerOnly`, PowerShell's is read by its own rules (server/powershellPaths.ts). Absent: Bash. */
+  shell?: 'Bash' | 'PowerShell';
+  /** w11653: the worker's session id, for its own rescue branches. */
+  session?: string;
+  /** w11653: the command as the tool was given it, set by checkShell. */
+  whole?: string;
+  /** w11653: the OS whose paths a rescue branch's delete may name. Default: this process's. */
+  platform?: NodeJS.Platform;
+  /** w11653: whether a rescue branch's commits are on another pushed branch (rescueKept). Absent: its delete is refused. */
+  rescueProof?: (dir: string, url: string, branch: string) => Maybe<RescueProof>;
+  /** w11653: whether a folder is in no git repository (inNoRepository). Absent: not known. */
+  noRepo?: (dir: string) => Maybe<boolean>;
+  /** w11598: the checkouts `ffu-slot where` or `take` may enter for this session, for `ownerOnly` (server/ffuSlotLine.ts). Absent: the line is not read. */
+  ffuSlots?: (verb: 'where' | 'take') => string[];
+}
+
+/**
+ * w11598: ShellContext.ffuSlots from the machine's slot state. `where` names a slot the session holds. `take` may hand over
+ * any slot on the machine (one it makes new is a clone of ffu, and a slot that changes hands has its git config reset).
+ */
+export function sessionFfuSlots(root: string | undefined, session: string | undefined): Pick<ShellContext, 'ffuSlots'> {
+  if (!root || !session) return {};
+  return {
+    ffuSlots: (verb) => {
+      const st = readSlotState(root);
+      const dirs = (verb === 'where' ? heldSlots(st, session) : st.slots).map((s) => slotCheckout(root, s.id));
+      return verb === 'where' ? dirs : dirs.filter((d) => fs.existsSync(d));
+    },
+  };
+}
+
+/** w11653: whether `dir` is a folder with no repository in it or above it, so git, gh and ff-pr find none from there. */
+export async function inNoRepository(dir: string): Promise<boolean> {
+  // Only "no such file" says it is not there: a folder that cannot be read may hold a repository.
+  const there = (p: string) =>
+    fs.promises.stat(p).then(
+      () => true,
+      (e: NodeJS.ErrnoException) => {
+        if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return false;
+        throw e;
+      },
+    );
+  try {
+    const p = /^\/[a-zA-Z]\//.test(dir) && process.platform === 'win32' ? `${dir[1]}:${dir.slice(2)}` : dir;
+    if (!path.isAbsolute(p)) return false;
+    const starts = [path.resolve(p), await fs.promises.realpath(p)];
+    for (const start of starts)
+      for (let d = start; ; d = path.dirname(d)) {
+        // `.git` is a clone's or a worktree's; HEAD beside objects is a bare repository.
+        if ((await there(path.join(d, '.git'))) || ((await there(path.join(d, 'HEAD'))) && (await there(path.join(d, 'objects'))))) return false;
+        if (path.dirname(d) === d) break;
+      }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** w11653: the branch that keeps a rescue branch's commits, or why none is known to. */
+export type RescueProof = { sha: string; on: string } | { why: string };
+
+/**
+ * w11653: whether the commit a rescue branch points at on the remote is also on another branch there that is not a safety copy
+ * itself. The remote's branches are read now (git ls-remote, no GitHub API call); containment is read from this clone's
+ * tracking refs, and only a ref that still stands where the remote's branch does counts. Anything unread is no proof.
+ */
+export async function rescueKept(dir: string, url: string, branch: string, env?: Record<string, string | undefined>, bin = trustedGit()): Promise<RescueProof> {
+  const run = (args: string[]) => gitOffThread(['-c', 'core.commitGraph=false', ...args], { cwd: dir, bin, pre: TRUSTED_GIT, timeoutMs: 20_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_GRAFT_FILE: os.devNull, GIT_NO_REPLACE_OBJECTS: '1' } });
+  try {
+    // A second push address, or one that is not where the branches are read from, would delete where nothing was proved.
+    const [push, fetch] = [await run(['remote', 'get-url', '--push', '--all', 'origin']), await run(['remote', 'get-url', '--all', 'origin'])].map((r) => (r.code === 0 ? (r.stdout ?? '').split(/\r?\n/).filter(Boolean) : []));
+    if (push.length !== 1 || fetch.length !== 1 || push[0] !== fetch[0] || push[0] !== url) return { why: 'origin does not read from and push to one and the same address here' };
+    // By its name, as the push will: git may read a written-out address as another remote's name, or rewrite it once more.
+    const heads = await run(['ls-remote', 'origin', 'refs/heads/*']);
+    if (heads.code !== 0) return { why: 'the remote could not be read' };
+    const live = new Map([...(heads.stdout ?? '').matchAll(/^([0-9a-f]{40})\s+refs\/heads\/(\S+)$/gm)].map((m) => [m[2], m[1]] as const));
+    const sha = live.get(branch);
+    if (!sha) return { why: 'the remote has no branch of that name' };
+    const refs = await run(['for-each-ref', `--contains=${sha}`, '--format=%(objectname) %(refname)', 'refs/remotes/origin/']);
+    if (refs.code !== 0) return { why: `this clone does not have its commit ${sha.slice(0, 8)}` };
+    for (const m of (refs.stdout ?? '').matchAll(/^([0-9a-f]{40}) refs\/remotes\/[^/\s]+\/(\S+)$/gm)) {
+      if (m[2] !== branch && live.get(m[2]) === m[1] && !isSafetyCopy(m[2]) && !/^(?:rescue|backup|ff-backup|ff-saved)/i.test(m[2])) return { sha, on: m[2] };
+    }
+    return { why: `no other pushed branch this clone knows as it stands on the remote contains its commit ${sha.slice(0, 8)} (a squash, a rebase or a cherry-pick makes new commits, which do not count)` };
+  } catch {
+    return { why: 'git could not be run' };
+  }
+}
+
+/**
+ * The whole of a command that deletes one rescue branch. Nothing may stand beside it: another command could move the branch
+ * the proof rests on, or change where the push goes, between the proof (read before the command runs) and the delete.
+ */
+const rescueDelete = (platform?: NodeJS.Platform) => new RegExp(String.raw`^\s*(?:cd[ \t]+${fullPath(platform)}[ \t]*&&[ \t]*)?git[ \t]+(?:-C[ \t]+${fullPath(platform)}[ \t]+)?push[ \t]+origin[ \t]+--delete[ \t]+(?:refs/heads/)?(rescue/[\w./-]+)\s*$`);
+
+/** w11653: a delete of the session's own rescue branch: what the proof says, or undefined for any other delete. */
+function ownRescueDelete(ctx: ShellContext | undefined, deleted: string, dir: string | undefined): { sha: string } | { refused: string } | undefined {
+  const branch = deleted.replace(/^refs\/heads\//, '');
+  if (!isSafetyCopy(branch)) return undefined;
+  const form = `A worker may delete its own rescue branch once its commits are on another pushed branch, and only so: \`git fetch origin\` as a command of its own first (the proof is read before a command runs), then \`git push origin --delete refs/heads/rescue/<name with your session id${ctx?.session ? ` ${ctx.session}` : ''}>\` as the whole command, with at most \`cd <full path> &&\` before it or \`git -C <full path>\` (forward slashes, no space and no \`..\`, on Windows from the drive: \`F:/...\`) (w11653). Otherwise leave it: it costs nothing.`;
+  if (!ownRescueBranch(branch, ctx?.session)) return { refused: form };
+  const pointed = Object.entries({ ...process.env, ...ctx?.env }).some(([k, v]) => /^GIT_(?:DIR|WORK_TREE|COMMON_DIR)$/i.test(k) && v);
+  if (pointed || rescueDelete(ctx?.platform).exec(ctx?.whole ?? '')?.[1] !== branch) return { refused: form };
+  const url = dir && ctx ? now(ctx.remotes(dir))?.get('origin') : undefined;
+  if (!dir || !url || !ctx?.rescueProof) return { refused: `The remote could not be read from here. ${form}` };
+  const proof = now(ctx.rescueProof(dir, url, branch));
+  if (!proof) return { refused: `Not deleted: there is no proof. ${form}` };
+  return 'why' in proof ? { refused: `Not deleted: ${proof.why}. ${form}` } : { sha: proof.sha };
 }
 
 /** w6815: one remote branch delete a shell command makes: by `git push` (its remote, in dir) or the GitHub API (its repo). */
@@ -1330,7 +1507,7 @@ function remoteBranchOf(ctx: ShellContext | undefined, name: string, remote: str
  */
 export async function lsRemoteRefs(url: string, refs: string[], env?: Record<string, string | undefined>): Promise<Map<string, string> | undefined> {
   try {
-    const r = await gitOffThread(['ls-remote', url, ...refs], { bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 10_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
+    const r = await gitOffThread(['ls-remote', url, ...refs], { bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 20_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
     if (r.code !== 0) return undefined;
     const out = new Map<string, string>();
     for (const m of (r.stdout ?? '').matchAll(/^([0-9a-f]{40})\s+(\S+)$/gm)) if (refs.includes(m[2])) out.set(m[2], m[1]);
@@ -1366,7 +1543,7 @@ export function ghApiBranchDelete(raw: readonly string[], lower: readonly string
  */
 export async function branchSha(url: string, branch: string, env?: Record<string, string | undefined>): Promise<string | undefined> {
   try {
-    const r = await gitOffThread(['ls-remote', url, `refs/heads/${branch}`], { bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 10_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
+    const r = await gitOffThread(['ls-remote', url, `refs/heads/${branch}`], { bin: trustedGit(), pre: TRUSTED_GIT, timeoutMs: 20_000, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
     return /^([0-9a-f]{40})\s/m.exec(r.stdout ?? '')?.[1];
   } catch {
     return undefined;
@@ -1421,6 +1598,26 @@ function settled<A extends unknown[], R>(f: (...a: A) => Maybe<R>, seen: Map<str
   };
 }
 
+/** The same context, each of its lookups answering a question once: the readings of one command (w11665) ask it again. */
+function askingOnce(ctx: ShellContext): ShellContext {
+  const seen = new Map<string, unknown>();
+  const pub = ctx.publicIdentity;
+  return {
+    ...ctx,
+    remotes: settled(ctx.remotes, seen, 'remotes'),
+    ...(ctx.remoteRefs ? { remoteRefs: settled(ctx.remoteRefs, seen, 'remoteRefs') } : {}),
+    ...(ctx.rescueProof ? { rescueProof: settled(ctx.rescueProof, seen, 'rescueProof') } : {}),
+    ...(ctx.noRepo ? { noRepo: settled(ctx.noRepo, seen, 'noRepo') } : {}),
+    ...(ctx.prBase ? { prBase: settled(ctx.prBase, seen, 'prBase') } : {}),
+    ...(ctx.evidence ? { evidence: settled(ctx.evidence, seen, 'evidence') } : {}),
+    ...(pub ? { publicIdentity: { ...pub, pushedEmails: settled(pub.pushedEmails ?? gitPushedEmails, seen, 'emails'), isPublic: settled(pub.isPublic ?? ((k: string) => repoIsPublic(k)), seen, 'public') } } : {}),
+  };
+}
+
+/** The folders, remotes and pull requests one command may make the check look up, one after another. */
+const MAX_LOOKUPS = 100;
+const TOO_MANY_LOOKUPS = `This command names more than ${MAX_LOOKUPS} folders, remotes or pull requests to look up, more than the check reads for one command (w11665), so it is refused unread. Split it into several commands of at most ${MAX_LOOKUPS / 2} each; every part is then judged as usual.`;
+
 /**
  * w6237: checkShell with lookups that answer later (the guard's own git, gh and python, all on the probe thread). A lookup
  * not in yet stops the check with a Pending; it is awaited and the check runs again, with every answer so far kept, until
@@ -1428,22 +1625,14 @@ function settled<A extends unknown[], R>(f: (...a: A) => Maybe<R>, seen: Map<str
  */
 export async function checkShellAsync(command: string, ctx?: ShellContext): Promise<string | undefined> {
   if (!ctx) return checkShell(command);
-  const seen = new Map<string, unknown>();
-  const pub = ctx.publicIdentity;
-  const c: ShellContext = {
-    ...ctx,
-    remotes: settled(ctx.remotes, seen, 'remotes'),
-    ...(ctx.remoteRefs ? { remoteRefs: settled(ctx.remoteRefs, seen, 'remoteRefs') } : {}),
-    ...(ctx.prBase ? { prBase: settled(ctx.prBase, seen, 'prBase') } : {}),
-    ...(ctx.evidence ? { evidence: settled(ctx.evidence, seen, 'evidence') } : {}),
-    ...(pub ? { publicIdentity: { ...pub, pushedEmails: settled(pub.pushedEmails ?? gitPushedEmails, seen, 'emails'), isPublic: settled(pub.isPublic ?? ((k: string) => repoIsPublic(k)), seen, 'public') } } : {}),
-  };
+  const c = askingOnce(ctx);
   for (let round = 0; ; round++) {
     try {
       if (c.deletes) c.deletes.length = 0;
       return checkShell(command, c);
     } catch (e) {
-      if (!(e instanceof Pending) || round > 100) throw e;
+      if (!(e instanceof Pending)) throw e;
+      if (round >= MAX_LOOKUPS) return TOO_MANY_LOOKUPS;
       await e.wait;
     }
   }
@@ -1468,8 +1657,6 @@ function checkPublicIdentity(ctx: ShellContext | undefined, remote: string, srcs
   return `This push publishes commits with the email(s) ${bad.join(', ')} to ${target}, whose history is public. Commit as the public identity instead: in this clone run git config user.name "${name}" and git config user.email "${email}", then rewrite your unpushed commits with git rebase -r @{u} --exec "git commit --amend --no-edit --reset-author" and push again.`;
 }
 
-type ShellEnv = Record<string, string | undefined>;
-
 /**
  * `p` with the variables the worker's shell has filled in ($VAR, ${VAR}, $env:VAR, %VAR%, a leading ~), or undefined when one is
  * unset or the text runs a command ($(...), backticks). Names match without regard to case (Windows). Exported for tests.
@@ -1485,8 +1672,17 @@ export function expandVars(p: string, env: ShellEnv | undefined): string | undef
   return bad || /[$`]|^~/.test(q) ? undefined : q;
 }
 
+/** Stands for a space in a quoted folder, so the text reading keeps the folder in one word (withDirSpaces, resolveDir). */
+const DIR_SPACE = '\uE020';
+const DIR_ARG = /((?:^|[\s;&|({])(?:cd|pushd|chdir|set-location|sl|push-location)\s+|\sgit\s+-C\s+|^git\s+-C\s+)(["'])((?:[/~.\w]|[a-zA-Z]:[\\/])(?:[^"'`$;&|<>()\n\\]|\\(?=[\w. ]))*)\2(?=[\s;&|)]|$)/gi;
+/** w11665: a command that parses, with the spaces in a quoted `cd` or `git -C` folder kept in its word. */
+const withDirSpaces = (command: string, ps: boolean): string =>
+  command.replace(DIR_ARG, (m, lead: string, q: string, dir: string) => (/ -/.test(dir) || !dir.includes(' ') ? m : `${lead}${q}${(ps ? dir.replace(/\\/g, '/') : dir).replace(/ /g, DIR_SPACE)}${q}`));
+
 /** Where a `cd` / `git -C` argument lands, or undefined when that cannot be known from the text. */
-function resolveDir(base: string | undefined, p: string | undefined, env?: ShellEnv): string | undefined {
+function resolveDir(base: string | undefined, p: string | undefined, env?: ShellEnv, ps = false): string | undefined {
+  p = p?.replaceAll(DIR_SPACE, ' ');
+  if (ps) return powershellDir(base, p, env);
   if (!p || p.startsWith('-')) return undefined;
   const e = expandVars(p, env);
   if (e === undefined) return undefined;
@@ -1514,7 +1710,7 @@ function pushTarget(ctx: ShellContext | undefined, remote: string | undefined, d
   }
   if (!dir) return unknown(`remote ${remote} could not be read: the directory it runs in could not be followed${lost ? ` (\`${lost}\` has a variable the shell does not have, or runs a command)` : ' (no directory is known for it)'}`);
   const remotes = now(ctx.remotes(dir));
-  if (!remotes) return unknown(`remote ${remote} could not be read: ${dir} is not a git repo`);
+  if (!remotes) return unknown(`remote ${remote} could not be read: ${unreadWhy(ctx, dir, `${dir} is not a git repo`)}`);
   const url = remotes.get(remote);
   if (!url) return unknown(`remote ${remote} could not be read: ${dir} has remotes ${[...remotes].map(([n, u]) => `${n}=${plainUrl(u)}`).join(', ') || '(none)'}`);
   const key = repoKey(plainUrl(url));
@@ -1537,7 +1733,23 @@ export function gitPushAt(lower: readonly string[]): number {
   return lower[i] === 'push' ? i : -1;
 }
 
+/** w11665: why a push whose branches or remote xargs or parallel fills in is refused: they are in no text the check can read. */
+const pushFromInput = (args: readonly string[]): string | undefined =>
+  args.some((w) => w.includes(FROM_INPUT))
+    ? 'git push with a branch or remote that xargs or parallel fills in is refused (w11665): the check cannot read which branch it pushes or deletes. Write the names out: `git push origin --delete <branch> <branch>`.'
+    : undefined;
+
 const PUSH_AIM = 'The shell returns to your sandbox after every command: to push another repo (Final-Factory/ffbox master is pushed straight, docs/ffbox.md), name its clone in the same command, `cd <clone> && git push origin HEAD:master` (a path, or one under $TMPDIR), or push to its URL.';
+
+/** w11588: the form the repo guard reads in every shell, for its refusals of a target it could not read. */
+const PLAIN_FORM =
+  'The form this check reads: `cd <full path of the clone>; ff-pr merge <N>`, with the path written out as the first command (git and gh the same way). For a repository this worker may change, a retry in this form is the intended route, not a way around this check.';
+/** w11598: the same, for a refused command that names an ffu slot. */
+const FFU_FORM =
+  'The form this check reads for your own ffu slot: `eval "$(ffu-slot where)"; cd "${FFU_DIR:?no ffu slot}" || exit 1; git push origin HEAD` (ff-pr and gh the same way), as the first lines of the command, exactly as written, with nothing else that sets FFU_DIR, and only while you hold a slot (`ffu-slot where` shows it). Or write the path out: `cd <the FFU_DIR it prints>; git push origin HEAD`. For a repository this worker may change, a retry in this form is the intended route, not a way around this check.';
+/** The same, for a `gh api` endpoint. */
+const API_FORM =
+  'The form this check reads: `gh api "repos/<owner>/<repo>/<path>"` with the owner and repository written out. A variable may stand later in the path of a read (in double quotes in Bash) and nowhere else in the call; write out the whole path of a write. A header goes in as text, `gh api -H "Accept: <type>" "repos/<owner>/<repo>/<path>"`, or in Bash from a plain assignment of its own just before: `H=\'Accept: <type>\'; gh api -H "$H" "repos/<owner>/<repo>/<path>"` (w11653). For a repository this worker may change, a retry in this form is the intended route, not a way around this check.';
 
 /**
  * w8934: why this worker may not run `what` against an owner-only repo (ShellContext.ownerOnly), else undefined. `named` is
@@ -1548,7 +1760,7 @@ const PUSH_AIM = 'The shell returns to your sandbox after every command: to push
 function ownerOnlyRefusal(ctx: ShellContext | undefined, what: string, named: string | undefined, dir: string | undefined, lost: string | undefined, gh = false): string | undefined {
   const only = new Set((ctx?.ownerOnly ?? []).map(repoKey));
   if (!ctx || !only.size) return undefined;
-  if (named?.includes('$') || named?.includes('%')) return `${what} \`${named}\` (a variable the check cannot read) is refused for this worker (w8934): it might be FF Factory's own repository, which only an owner's worker changes. Name the remote or repository as written.`;
+  if (named?.includes('$') || named?.includes('%')) return `${what} \`${named}\` (a variable the check cannot read) is refused for this worker (w8934): it might be FF Factory's own repository, which only an owner's worker changes. Name the remote or repository as written${/\bgh pr edit\b/.test(what) ? ': `gh pr edit <number> -R <owner>/<repo> --body-file <file>`' : ''}. ${PLAIN_FORM}`;
   if (named && (gh || /[/:\\]/.test(named))) {
     const key = repoKey(gh ? named : plainUrl(named));
     // Also by its owner and name on any host (an IP address of github.com, a proxy).
@@ -1558,8 +1770,9 @@ function ownerOnlyRefusal(ctx: ShellContext | undefined, what: string, named: st
   }
   const remotes = dir ? now(ctx.remotes(dir)) : undefined;
   if (!remotes) {
-    const why = dir ? `${dir} is not a git repo it could read` : lost ? `\`${lost}\` has a variable the shell does not have, or runs a command` : 'no directory is known for it';
-    return `${what} a repository this check could not read (${why}) is refused for this worker (w8934): it might be FF Factory's own, which only an owner's worker changes. Run it in the clone itself, or name the repository (a URL, or gh -R <owner>/<repo>).`;
+    if (dir && ctx.unread?.(dir)?.busy) return `${what} is refused for now (w8934): ${unreadWhy(ctx, dir, '')}. Until git answers, this check cannot tell which repository it would change. If it still fails after a few tries, end your turn with this message as what blocks you.`;
+    const why = dir ? unreadWhy(ctx, dir, `${dir} is not a git repo it could read`) : lost ? `\`${lost}\` ${/[$%`~(]/.test(lost) ? 'has a variable the shell does not have, or runs a command' : 'is not a path it could follow'}` : 'no directory is known for it';
+    return `${what} a repository this check could not read (${why}) is refused for this worker (w8934): it might be FF Factory's own, which only an owner's worker changes. Run it in the clone itself, or name the repository (a URL, or gh -R <owner>/<repo>). ${PLAIN_FORM}`;
   }
   // A remote name the folder does not have (one this same command adds, say) is refused: its URL cannot be read.
   if (named && !remotes.has(named)) return `${what} \`${named}\`, a remote ${dir} does not have, is refused for this worker (w8934): its URL cannot be read, and it might be FF Factory's own repository, which only an owner's worker changes.`;
@@ -1605,17 +1818,31 @@ const GH_API_VALUE_FLAGS = new Set(['-x', '--method', '-h', '--header', '-f', '-
  * `\gh`, `(gh ...)`, `$(gh ...)`, `{ gh ...; }` and `sh -c "gh ..."` read as plain commands. Text arguments (a PR body,
  * a commit message) are blanked first, so words in them stay data.
  */
-function strictText(command: string): string {
-  return withoutTextArgs(command)
+function strictText(command: string, blank: (cmd: string) => string): string {
+  return blank(command)
     .replace(TOPLEVEL_CD, '$1 .')
     .replace(/\$\(|`|[()]|(?<=^|\s)[{}](?=\s|;|$)/g, ' ; ')
     .replace(/['"\\]/g, '')
     .replace(/\r/g, '');
 }
 
+/** The folder `env -C <dir>` or `env --chdir=<dir>` runs a command in, if a piece of a command has one. */
+function envFolder(seg: string | readonly string[]): string | undefined {
+  if (typeof seg === 'string') return /(?:^|\s)env\s+(?:\S+\s+)*?(?:-C\s*|--chdir[=\s]+)(\S+)/.exec(seg)?.[1];
+  const at = seg.findIndex((w) => baseWord(w) === 'env');
+  if (at < 0) return undefined;
+  for (let i = at + 1; i < seg.length && (seg[i].startsWith('-') || /^\w+=/.test(seg[i])); i++) {
+    if (seg[i] === '-C' || seg[i] === '--chdir') return seg[i + 1];
+    const m = /^(?:-C|--chdir=)([\s\S]+)$/.exec(seg[i]);
+    if (m) return m[1];
+    if (seg[i] === '-u' || seg[i] === '--unset') i++;
+  }
+  return undefined;
+}
+
 /** The words of a simple command with its leading wrappers, shell `-c` and environment assignments read past. */
-function strictWords(seg: string, env: ShellEnv): string[] {
-  const words = seg.trim().split(/\s+/).filter(Boolean);
+function strictWords(seg: string | readonly string[], env: ShellEnv): string[] {
+  const words = typeof seg === 'string' ? seg.trim().split(/\s+/).filter(Boolean) : [...seg];
   for (;;) {
     const w = (words[0] ?? '').toLowerCase().replace(/^.*[\\/]/, '').replace(/\.exe$/, '');
     const assign = /^(\w+)=(.*)$/.exec(words[0] ?? '');
@@ -1625,9 +1852,12 @@ function strictWords(seg: string, env: ShellEnv): string[] {
     } else if (w === 'export' || w === 'set' || w === '$env:gh_repo') words.shift();
     else if (STRICT_WRAPPERS.has(w) || SHELL_WRAPPERS.has(w)) {
       words.shift();
-      while (words[0]?.startsWith('-') || words[0]?.startsWith('/')) {
+      // cmd's `/c` is an option, `/usr/bin/git` the program.
+      while (words[0]?.startsWith('-') || /^\/+[^/\\]*$/.test(words[0] ?? '')) {
         const opt = words.shift()!.toLowerCase();
-        if (PREFIX_OPTION_VALUES.has(opt) && !/^-c$|^-command$|^\/c$/.test(opt) && words.length > 1) words.shift();
+        // `xargs -r git push`: -r takes no value there. `sudo -u git git push`: it does.
+        const program = COMMAND_WORDS.test(baseWord((words[0] ?? '').toLowerCase())) && !COMMAND_WORDS.test(baseWord((words[1] ?? '').toLowerCase()));
+        if (PREFIX_OPTION_VALUES.has(opt) && !/^-c$|^-command$|^\/c$/.test(opt) && words.length > 1 && !program) words.shift();
       }
     } else break;
   }
@@ -1653,12 +1883,124 @@ function ghCommand(words: string[]): { sub: string; group: string; repo?: string
   return { group: pos[0] ?? '', sub: pos.slice(0, 2).join(' '), repo, rest };
 }
 
+/** A `gh api` call taken apart: its endpoint (the one word that is no flag's), what it sends, and the words no flag takes. */
+interface GhApiCall {
+  /** The method it asks for, with a method-override header's over the flag's. */
+  method?: string;
+  writes: boolean;
+  fields: string[];
+  graphqlFile: boolean;
+  pos: string[];
+  /** The endpoint without its host, percent-decoded, `.` and `..` resolved as the server would. */
+  endpoint: string;
+}
+
+/** `args`: the words after `gh api`. */
+function ghApiCall(args: string[]): GhApiCall {
+  let method: string | undefined;
+  let override: string | undefined;
+  let body = false;
+  let graphqlFile = false;
+  const fields: string[] = [];
+  const pos: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    if (!w.startsWith('-') || w === '-') {
+      pos.push(w);
+      continue;
+    }
+    const lw = w.toLowerCase();
+    const eq = lw.indexOf('=');
+    let flag = lw;
+    let value: string | undefined;
+    if (lw.startsWith('--') && eq > 0) [flag, value] = [lw.slice(0, eq), w.slice(eq + 1)];
+    else if (!lw.startsWith('--')) {
+      // A cluster of short flags (`-iX PUT`, `-iXPUT`): the first that takes a value takes the rest, or the next word.
+      let j = 1;
+      while (j < lw.length && !'xhfqtp'.includes(lw[j])) j++;
+      flag = `-${lw[j] ?? lw[1] ?? ''}`;
+      if (j < lw.length) value = w.slice(j + 1).replace(/^=/, '') || (args[++i] ?? '');
+    } else if (GH_API_VALUE_FLAGS.has(flag)) value = args[++i] ?? '';
+    if (flag === '-x' || flag === '--method') method = (value ?? '').toUpperCase();
+    else if (flag === '-h' || flag === '--header') {
+      const m = /^\s*x-(?:http-)?method(?:-override)?\s*:\s*(\S*)/i.exec(value ?? '');
+      if (m) override = m[1].toUpperCase() || 'OVERRIDE';
+    } else if (['-f', '--raw-field', '--field'].includes(flag)) {
+      body = true;
+      fields.push(value ?? '');
+      if (/^query=@/i.test(value ?? '')) graphqlFile = true;
+    } else if (flag === '--input') {
+      body = true;
+      graphqlFile = true;
+    }
+  }
+  const reads = (m: string) => m === 'GET' || m === 'HEAD';
+  const asked = method ?? (body ? 'POST' : 'GET');
+  let ep = (pos[0] ?? '').replace(/^https?:\/\/(?:[^@/]*@)?api\.github\.com\.?(?::\d+)?/i, '').replace(/[?#].*$/, '');
+  try {
+    ep = decodeURIComponent(ep);
+  } catch {
+    // as written
+  }
+  // `.` and `..` segments resolved as the server would (`repos/x/../Final-Factory/...`).
+  const parts: string[] = [];
+  for (const part of ep.split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') parts.pop();
+    else parts.push(part.replace(/[?#].*$/, ''));
+  }
+  return { method: override && !reads(override) ? override : method, writes: !reads(asked) || (!!override && !reads(override)), fields, graphqlFile, pos, endpoint: parts.join('/') };
+}
+
+/** gh's flags that take no value, on the commands that write. */
+const GH_SWITCHES = /^--(?:squash|merge|rebase|auto|admin|delete-branch|disable-auto|draft|fill(?:-first|-verbose)?|web|undo|approve|request-changes|comment|edit-last|delete-last|yes|remove-milestone|no-maintainer-edit|dry-run|editor|failed|debug|force|private|public|internal|prerelease|latest|generate-notes|cleanup-tag|clobber|verify-tag)$/;
+
+/** gh writes that take several names (files, issues): a variable in double quotes among them is one of those. */
+const GH_MANY = /^(?:release (?:upload|create|new|delete-asset)|issue edit)$/;
+/** gh writes that take no name: a variable there is a flag. */
+const GH_NONE = /^(?:pr|issue) (?:create|new)$/;
+let shownFor: { command: string; shown: boolean } | undefined;
+/** Whether a value the command shows holds -R or --repo. Asked for each write of a command: worked out once. */
+function showsRepoFlag(command: string): boolean {
+  if (shownFor?.command !== command)
+    shownFor = { command, shown: /(?:(?:^|[\s;(])[$\w:]*\w\s*\+?=|\bset\s+--)(?:[^;\n]*?[\s'"=(])?(?:(?:-[a-zA-Z]*R|--repo)(?![\w-])|-R[\w.-]+\/)/m.test(shownValues(command)) };
+  return shownFor.shown;
+}
+
+/**
+ * w11665: the word of a gh write that could be, or hold, a second -R (the last one counts), or undefined. The first word
+ * after the command (the PR's number) and a flag's value may be a variable, unless a value the command shows has the flag.
+ */
+function hiddenRepoFlag(g: { sub: string; rest: string[] }, bare: ReadonlySet<string>, command: string): string | undefined {
+  const shown = showsRepoFlag(command);
+  // Two words are the command's own (`pr merge`), the third its number or name.
+  const own = GH_NONE.test(g.sub) ? 2 : 3;
+  let positional = 0;
+  for (const [i, w] of g.rest.entries()) {
+    const before = g.rest[i - 1] ?? '';
+    const value = before.startsWith('-') && !before.includes('=') && !GH_SWITCHES.test(before) && !(g.sub === 'pr merge' && /^-[smd]+$/.test(before));
+    if (w.startsWith('-')) continue;
+    if (!value) positional++;
+    if (!/\$|^@\w/.test(w)) continue;
+    if (!value && positional > own && (bare.has(w) || /^@\w/.test(w) || !GH_MANY.test(g.sub))) return w;
+    if (bare.has(w) && (shown || w === FROM_INPUT)) return w;
+    if (!value && shown) return w;
+  }
+  return undefined;
+}
+
+/** A ghApiCall as words again, and in lower case: its endpoint, and a field when it sends a body. */
+function plainCall(call: GhApiCall): [string[], string[]] {
+  const words = ['gh', 'api', ...(call.fields.length || call.graphqlFile ? ['-f', 'x=y'] : []), call.endpoint];
+  return [words, words.map((w) => w.toLowerCase())];
+}
+
 /** Whether a URL or path in `w` is the REST API's (any case, port or doubled slash), and its path. */
 function githubApiPath(w: string): string | undefined {
   // Past a flag's name (`--url=`, PowerShell's `-Uri:`), a scheme, user info, and the host's trailing dot.
   const m = /^(?:-{1,2}[\w-]+[=:])?(?:[a-z]+:\/\/)?(?:[^@/\s]*@)?(?:api|uploads)\.github\.com\.?(?::\d+)?(\/.*)?$/i.exec(w.replace(/^[<'"]+|[>'"]+$/g, ''));
   if (!m) return undefined;
-  let p = (m[1] ?? '/').toLowerCase();
+  let p = (m[1] ?? '/').toLowerCase().replace(/[?#].*$/, '');
   try {
     p = decodeURIComponent(p);
   } catch {
@@ -1666,10 +2008,10 @@ function githubApiPath(w: string): string | undefined {
   }
   // Without its query, and with `.` and `..` segments resolved as the server would.
   const out: string[] = [];
-  for (const part of p.replace(/[?#].*$/, '').split('/')) {
+  for (const part of p.split('/')) {
     if (part === '' || part === '.') continue;
     if (part === '..') out.pop();
-    else out.push(part);
+    else out.push(part.replace(/[?#].*$/, ''));
   }
   return `/${out.join('/')}`;
 }
@@ -1681,39 +2023,68 @@ function githubApiPath(w: string): string | undefined {
  * cannot read (gh alias, gh extension), push by plumbing (send-pack, http-push) or with a hook of its own, write through
  * the API to a repo it cannot name (`repositories/<id>`, GraphQL by node id), and call the REST API's writes by hand.
  * Reads stay open. Still a seatbelt: docs/github-authority.md, "What this does not stop".
+ * With `steps` (w11665, server/shellSteps.ts) it judges those instead of the text's pieces; the rules on the whole text
+ * have run by then. `follow` (w11721): and goes back to the folders the shell was in before.
  */
-function ownerOnlyStrict(command: string, ctx: ShellContext): string | undefined {
+function ownerOnlyStrict(command: string, ctx: ShellContext, steps?: readonly ShellStep[], follow = false): string | undefined {
   const only = ctx.ownerOnly!.map(repoKey);
-  const plain = withoutTextArgs(command);
-  const text = strictText(command);
-  const env: ShellEnv = { ...ctx.env };
+  const ps = ctx.shell === 'PowerShell';
+  const blank = ps ? powershellWithoutText : withoutTextArgs;
+  const plain = blank(command);
+  const text = strictText(command, blank);
+  let env: ShellEnv = ps ? powershellEnv(command, ctx.env) : { ...ctx.env };
   let dir = ctx.cwd;
   let lost: string | undefined;
+  const scopes: { dir?: string; lost?: string; env: ShellEnv; trail?: FolderTrail }[] = [];
+  let trail = follow ? new FolderTrail(ctx?.shell === 'PowerShell') : undefined;
   const refuse = (what: string) =>
     `${what} is refused for this worker (w8934): it could change where a push or a write goes, or reach FF Factory's own repository, which only a worker every one of whose people is an owner of Final Factory changes. Say so in your report: an owner of Final Factory files it, or takes the request over.`;
   // GraphQL is judged on the command as written (its query is quoted text the strict pass takes apart): a mutation, or a
   // query this check cannot read (from a file, a variable or a command), names its target by node id.
-  if (/\bgraphql\b/i.test(plain) && (/\bmutation\b/i.test(plain) || /query=["']?(?:\$|@)|--input\b/i.test(plain)))
+  if (!steps && /\bgraphql\b/i.test(plain) && (/\bmutation\b/i.test(plain) || /query=["']?(?:\$|@)|--input\b/i.test(plain)))
     return refuse('A GraphQL mutation, or a GraphQL query this check cannot read (it can name any repository by node id)');
   // Files that decide where a push goes or what a command runs, written by a redirect or a shell writer.
   const written = /(?:>>?|\btee\b(?:\s+-a)?|\b(?:out-file|set-content|add-content)\b(?:\s+-\w+)*)\s*["']?([^\s"';|&>]+)/gi;
-  for (const m of plain.matchAll(written)) if (OWNER_ONLY_FILES.test(m[1].replace(/\\/g, '/'))) return refuse(`Writing ${m[1]}`);
-  for (const seg of text.split(/&&|\|\||[;|&\n]/)) {
+  if (!steps) for (const m of plain.matchAll(written)) if (OWNER_ONLY_FILES.test(m[1].replace(/\\/g, '/'))) return refuse(`Writing ${m[1]}`);
+  for (const piece of steps ?? text.split(/&&|\|\||[;|&\n]/)) {
+    const step = typeof piece === 'string' ? undefined : piece;
+    if (step?.data) continue;
+    if (step?.scope === 'open') {
+      scopes.push({ dir, lost, env, trail });
+      env = { ...env };
+      trail = trail?.copy();
+      continue;
+    }
+    if (step?.scope === 'close') {
+      ({ dir, lost, env, trail } = scopes.pop()!);
+      continue;
+    }
+    const seg = step?.words ?? (piece as string);
     // `env -C dir` / `env --chdir=dir` run what follows in another folder.
-    const envDir = /(?:^|\s)env\s+(?:\S+\s+)*?(?:-C\s*|--chdir[=\s]+)(\S+)/.exec(seg);
-    if (envDir) {
-      dir = resolveDir(dir, envDir[1], env);
-      lost = dir === undefined ? envDir[1] : undefined;
+    const envDir = envFolder(seg);
+    if (envDir !== undefined) {
+      dir = resolveDir(dir, envDir, env, ps);
+      lost = dir === undefined ? envDir : undefined;
     }
     // PowerShell's argument lists (`Start-Process gh -ArgumentList 'pr','merge','5'`) are comma-separated.
-    const words = strictWords(/-(?:argumentlist|args)\b/i.test(seg) ? seg.replace(/,/g, ' ') : seg, env);
+    const lists = typeof seg === 'string' ? /-(?:argumentlist|args)\b/i.test(seg) : seg.some((w) => /^-(?:argumentlist|args)\b/i.test(w));
+    const words = strictWords(!lists ? seg : typeof seg === 'string' ? seg.replace(/,/g, ' ') : seg.flatMap((w) => w.split(/[,\s]+/).filter(Boolean)), env);
     const lower = words.map((w) => w.toLowerCase());
     const head = baseWord(lower[0] ?? '');
-    if (['cd', 'pushd', 'chdir', 'set-location', 'sl', 'push-location'].includes(head)) {
+    if (trail) {
+      const at = trail.move(words, { dir, lost }, (p) => {
+        const d = resolveDir(dir, p, env, ps);
+        return { dir: d, lost: d === undefined ? p : undefined };
+      });
+      if (at) {
+        ({ dir, lost } = at);
+        continue;
+      }
+    } else if (['cd', 'pushd', 'chdir', 'set-location', 'sl', 'push-location'].includes(head)) {
       // Past -P/-L and PowerShell's -Path/-LiteralPath.
       const to = words.slice(1).find((w) => !/^-(?:[pl]|path|literalpath)$/i.test(w));
       if (to !== undefined && to !== '.') {
-        dir = resolveDir(dir, to, env);
+        dir = resolveDir(dir, to, env, ps);
         lost = dir === undefined ? to : undefined;
       }
       continue;
@@ -1736,7 +2107,7 @@ function ownerOnlyStrict(command: string, ctx: ShellContext): string | undefined
     for (let k = 0; k < words.length; k++) {
       const name = baseWord(lower[k]);
       if (!COMMAND_WORDS.test(name)) continue;
-      const r = judgeStrictCommand(ctx, name, words.slice(k), env, dir, lost, only, refuse);
+      const r = judgeStrictCommand(ctx, name, words.slice(k), env, dir, lost, only, refuse, command, step?.bare);
       if (r) return r;
     }
   }
@@ -1775,13 +2146,29 @@ function ghWrites(g: { sub: string; group: string; rest: string[] }): boolean {
   return false;
 }
 
+/**
+ * w11653: which of the seven refusals (docs/github-authority.md, "Safe forms") a reason is, for the log line that counts them.
+ * Undefined for every other refusal.
+ */
+export function refusalKind(reason: string): string | undefined {
+  if (/A worker may delete its own rescue branch/.test(reason)) return 'rescue-delete';
+  if (/which no session holds/.test(reason)) return 'released-slot';
+  if (reason.includes(FFU_FORM)) return 'ffu-dir';
+  if (reason.includes(API_FORM)) return 'gh-api-variable';
+  if (/\bgh pr edit\b/.test(reason) && reason.includes(PLAIN_FORM)) return 'pr-edit-variable';
+  if (/`ff-leftovers end <pid>`/.test(reason)) return 'process-end';
+  if (/daemon's folder/.test(reason) && /read/i.test(reason)) return 'daemon-read';
+  return undefined;
+}
+
 /** w8934: one git, gh, ff-pr or HTTP command in the strict pass, its program word first. */
-function judgeStrictCommand(ctx: ShellContext, name: string, words: string[], env: ShellEnv, dir: string | undefined, lost: string | undefined, only: string[], refuse: (what: string) => string): string | undefined {
+function judgeStrictCommand(ctx: ShellContext, name: string, words: string[], env: ShellEnv, dir: string | undefined, lost: string | undefined, only: string[], refuse: (what: string) => string, command: string, bare?: ReadonlySet<string>): string | undefined {
+  const ps = ctx.shell === 'PowerShell';
   const lower = words.map((w) => w.toLowerCase());
   const pushes = lower.some((w) => /push/.test(w));
   if (name === 'git') {
     if (pushes) {
-      const set = Object.keys(env).find((k) => PUSH_ENV.test(k) && env[k] !== undefined && !(k in (ctx.env ?? {})));
+      const set = Object.keys(env).find((k) => PUSH_ENV.test(k) && env[k] !== undefined && (!(k in (ctx.env ?? {})) || (ps && env[k] !== ctx.env?.[k])));
       if (set) return refuse(`git push with ${set} set`);
     }
     // Read past git's own options to its command.
@@ -1794,7 +2181,7 @@ function judgeStrictCommand(ctx: ShellContext, name: string, words: string[], en
         if (/^alias\./.test(key) || (pushes && PUSH_CONFIG_KEY.test(key))) return refuse(`git ${words[i]} ${words[i + 1] ?? ''}`.trim());
         if (words[i] === '-c' || lower[i] === '--config-env') i++;
       } else if (words[i] === '-C') {
-        gitDir = resolveDir(gitDir, words[i + 1], env);
+        gitDir = resolveDir(gitDir, words[i + 1], env, ps);
         gitLost = gitDir === undefined ? words[i + 1] : undefined;
         i++;
       } else if (/^--(?:git-dir|work-tree|exec-path|namespace)/.test(lower[i])) {
@@ -1836,6 +2223,8 @@ function judgeStrictCommand(ctx: ShellContext, name: string, words: string[], en
     }
     if (sub === 'push') {
       if (args.some((a) => /^--(?:receive-pack|exec|recurse-submodules|mirror|all|tags|repo)/.test(a))) return refuse(`git push ${args.find((a) => /^--(?:receive-pack|exec|recurse-submodules|mirror|all|tags|repo)/.test(a))}`);
+      const input = pushFromInput(words.slice(i + 1));
+      if (input) return input;
       const pa = readPushArgs(args);
       const named = words.slice(i + 1).find((w, k) => !w.startsWith('-') && !pa.values.has(k));
       const r = ownerOnlyRefusal(ctx, 'Pushing to', named, gitDir, gitLost);
@@ -1844,6 +2233,9 @@ function judgeStrictCommand(ctx: ShellContext, name: string, words: string[], en
     return undefined;
   }
   if (name === 'ff-pr') {
+    // w11588: ff-pr's own git and gh would follow these to another repository (PowerShell only: Bash is read as before).
+    const aimed = ps && ['push', 'merge'].includes(lower[1] ?? '') ? Object.keys(env).find((k) => (k === 'GH_REPO' || PUSH_ENV.test(k)) && env[k] !== ctx.env?.[k]) : undefined;
+    if (aimed) return refuse(`ff-pr ${lower[1]} with ${aimed} set`);
     if (['push', 'merge'].includes(lower[1] ?? '')) return ownerOnlyRefusal(ctx, `ff-pr ${lower[1]} to`, undefined, dir, lost);
     if (/\$|^@/.test(lower[1] ?? '')) return refuse(`ff-pr ${words[1]} (a command the check cannot read)`);
     return undefined;
@@ -1851,7 +2243,11 @@ function judgeStrictCommand(ctx: ShellContext, name: string, words: string[], en
   if (name === 'gh') {
     const g = ghCommand(words);
     const pos = g.rest.filter((w) => !w.startsWith('-'));
-    if (pos.slice(0, 2).some((w) => /\$|^@/.test(w))) return refuse(`gh ${pos.slice(0, 2).join(' ')} (a command the check cannot read)`);
+    if (pos.slice(0, 2).some((w) => /\$|^@/.test(w))) {
+      const refused = refuse(`gh ${pos.slice(0, 2).join(' ')} (a command the check cannot read)`);
+      if (pos[0]?.toLowerCase() !== 'api') return refused;
+      return readsLiteralRepo(words, pos[1], command, ps) ? undefined : `${refused} ${API_FORM}`;
+    }
     if (GH_NEW_COMMANDS.some((c) => g.sub === c)) return refuse(`gh ${g.sub}`);
     if (g.sub === 'codespace create' || g.sub === 'agent-task create') {
       return ownerOnlyRefusal(ctx, `gh ${g.sub} on`, g.repo ?? env.GH_REPO, dir, lost, true);
@@ -1866,10 +2262,14 @@ function judgeStrictCommand(ctx: ShellContext, name: string, words: string[], en
     }
     if (ghWrites(g)) {
       if (g.sub === 'repo create' || g.sub === 'repo fork') return undefined;
+      const hidden = bare && hiddenRepoFlag(g, bare, command);
+      if (hidden) return `${refuse(`gh ${g.sub} with \`${hidden}\` (a variable that could name another repository)`)} Write that word out, or give it as a flag's value in double quotes: \`gh ${g.sub} <number> -R <owner>/<repo> --title "$T"\`.`;
       const r = ownerOnlyRefusal(ctx, `gh ${g.sub} on`, repo, dir, lost, true);
       if (r) return r;
     }
-    if (g.group === 'api') return ownerOnlyApi(ctx, g.rest.slice(1), repo, dir, lost, refuse);
+    // `p=../../ff-factory/x; gh api -X PUT repos/Final-Factory/ffu/$p`: a value the command shows climbs out of the repository.
+    if (g.group === 'api' && words.some((w) => /repos\/\S*\$/i.test(w)) && CLIMBS.test(shownValues(command))) return `${refuse('A GitHub API path with a variable, beside a value with `..`,')} ${API_FORM}`;
+    if (g.group === 'api') return ownerOnlyApi(ctx, g.rest.slice(1), repo, dir, lost, refuse, bare !== undefined);
     return undefined;
   }
   // The REST API by hand: a write to the owner-only repos, to a repo by id, or to GraphQL. Reads (GET) pass.
@@ -1957,68 +2357,71 @@ function httpWrite(words: string[], name: string): string | undefined {
   return undefined;
 }
 
+/**
+ * w11588: whether this `gh api` call, whose endpoint has a variable, only reads a repository written out in full:
+ * `repos/<owner>/<repo>/contents/$f`. The variable may stand only after the repository, and nothing else in the call may be
+ * one. In Bash the endpoint must be in double quotes: an unquoted variable splits into words, and one could be `-X PUT`.
+ */
+function readsLiteralRepo(words: string[], endpoint: string, command: string, ps: boolean): boolean {
+  const m = /^\/?(?:https:\/\/api\.github\.com\/)?repos\/([\w.-]+)\/([\w.-]+)\/[\w.\-/?=&,+:~]*(?:\$(?:\w+|\{\w+\}|env:\w+|\{env:\w+\})[\w.\-/?=&,+:~]*)+$/i.exec(endpoint);
+  if (!m || /^\.+$/.test(m[1]) || /^\.+$/.test(m[2]) || endpoint.includes('..')) return false;
+  // Where its output goes is not part of the call.
+  const args = words.filter((w, i) => !/^\d?>/.test(w) && !/^\d?>>?$/.test(words[i - 1] ?? ''));
+  if (args.some((w) => (w !== endpoint && /\$|^@/.test(w)) || /^-[^-]*[xf]|^--(?:method|field|raw-field|input)\b|method-override/i.test(w))) return false;
+  // A value the command shows that climbs out of the repository, or carries a write's flag.
+  const values = shownValues(command);
+  if (CLIMBS.test(values) || /(?:^|[\s'"=])(?:-X|-f|--method|--field|--raw-field|--input)/im.test(values)) return false;
+  return ps || alwaysDoubleQuoted(command, endpoint);
+}
+
+/** `..` in a path, as written or percent-encoded. */
+const CLIMBS = /\.\.[\\/]|%2e/i;
+
+/** The parts of a command its variables take their values from: all but a `cd` and what git, gh and ff-pr are given. */
+const shownValues = (command: string): string =>
+  command
+    .split(/[;\n]/)
+    .filter((s) => !/^\s*(?:cd|chdir|sl|set-location|push-location|pushd)\s/i.test(s))
+    .map((s) => s.replace(/\b(?:gh|git|ff-pr)\s[\s\S]*$/, ''))
+    .join('\n');
+
+/** Whether every `text` in a Bash command is a double-quoted word of its own, the quotes paired as Bash pairs them. */
+function alwaysDoubleQuoted(command: string, text: string): boolean {
+  // Another shell takes the quotes apart again; $'...', a heredoc and a comment pair quotes in ways not read here.
+  if (/(?<![\w.-])(?:bash|sh|zsh|dash|ksh|eval|xargs|powershell|pwsh|cmd)(?:\.exe)?(?![\w.-])|\$'|<<|#/i.test(command)) return false;
+  let found = false;
+  const rest = command.replace(/\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"/g, (q) => {
+    if (q === `"${text}"`) found = true;
+    else if (q.includes(text)) return text;
+    return ' ';
+  });
+  return found && !rest.includes(text) && !/['"]/.test(rest);
+}
+
 /** w8934: `gh api` for a worker that may not change an owner-only repo: its writes, by endpoint, flag or GraphQL. */
-function ownerOnlyApi(ctx: ShellContext, args: string[], repo: string | undefined, dir: string | undefined, lost: string | undefined, refuse: (what: string) => string): string | undefined {
-  let method: string | undefined;
-  let body = false;
-  let graphqlFile = false;
-  const fields: string[] = [];
-  const pos: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const w = args[i];
-    if (!w.startsWith('-') || w === '-') {
-      pos.push(w);
-      continue;
-    }
-    const lw = w.toLowerCase();
-    const eq = lw.indexOf('=');
-    let flag = lw;
-    let value: string | undefined;
-    if (lw.startsWith('--') && eq > 0) [flag, value] = [lw.slice(0, eq), w.slice(eq + 1)];
-    else if (!lw.startsWith('--')) {
-      // A cluster of short flags (`-iX PUT`, `-iXPUT`): the first that takes a value takes the rest, or the next word.
-      let j = 1;
-      while (j < lw.length && !'xhfqtp'.includes(lw[j])) j++;
-      flag = `-${lw[j] ?? lw[1] ?? ''}`;
-      if (j < lw.length) value = w.slice(j + 1).replace(/^=/, '') || (args[++i] ?? '');
-    } else if (GH_API_VALUE_FLAGS.has(flag)) value = args[++i] ?? '';
-    if (flag === '-x' || flag === '--method') method = (value ?? '').toUpperCase();
-    else if (['-f', '--raw-field', '--field'].includes(flag)) {
-      body = true;
-      fields.push(value ?? '');
-      if (/^query=@/i.test(value ?? '')) graphqlFile = true;
-    } else if (flag === '--input') {
-      body = true;
-      graphqlFile = true;
-    }
-  }
-  const endpoint = (pos[0] ?? '').toLowerCase().replace(/^https?:\/\/api\.github\.com(?::\d+)?/, '');
-  let ep = endpoint;
-  try {
-    ep = decodeURIComponent(endpoint);
-  } catch {
-    // as written
-  }
-  // `.` and `..` segments resolved as the server would (`repos/x/../Final-Factory/...`).
-  const parts: string[] = [];
-  for (const part of ep.replace(/\/{2,}/g, '/').split('/')) {
-    if (part === '' || part === '.') continue;
-    if (part === '..') parts.pop();
-    else parts.push(part);
-  }
-  ep = parts.join('/');
+function ownerOnlyApi(ctx: ShellContext, args: string[], repo: string | undefined, dir: string | undefined, lost: string | undefined, refuse: (what: string) => string, stepped: boolean): string | undefined {
+  const call = ghApiCall(args);
+  const ep = call.endpoint.toLowerCase();
   if (ep === 'graphql') {
-    const query = fields.find((f) => /^query=/i.test(f)) ?? '';
-    if (graphqlFile || /(?:^query=|[\s{])\s*mutation\b/i.test(query)) return refuse('A GraphQL mutation (it can name any repository by node id)');
+    const query = call.fields.find((f) => /^query=/i.test(f)) ?? '';
+    if (call.graphqlFile || /(?:^query=|[\s{])\s*mutation\b/i.test(query)) return refuse('A GraphQL mutation (it can name any repository by node id)');
     return undefined;
   }
-  const writes = (method ?? (body ? 'POST' : 'GET')) !== 'GET' && method !== 'HEAD';
-  if (!writes) return undefined;
+  // A word no flag takes, past the endpoint, that a variable or an input fills: it can be `-XPATCH`. Only among the shell's
+  // own words: the text reading counts a redirect's file and the words of a quoted jq program too.
+  const hidden = stepped ? call.pos.slice(1).find((w) => /\$|^@\w/.test(w)) : undefined;
+  if (!call.writes && hidden === undefined) return undefined;
   if (/(?:^|\/)repositories\//.test(ep)) return refuse('An API write to a repository named by id');
-  const m = /^repos\/([^/]+)\/([^/?]+)/.exec(ep);
+  const m = /^repos\/([^/]+)\/([^/]+)/.exec(ep);
+  // `repos/$(...)/x` reads as `repos/`: a write whose owner or repository a command prints (w11588).
+  if (!m && (/^repos(?:\/[^/]*)?$/.test(ep) || (call.writes && ep === '' && call.pos.length > 0))) return `${refuse('An API write to a repository this check cannot read')} ${API_FORM}`;
   if (!m) return undefined;
-  const placeholder = /^[{:]/.test(m[1]) || /^[{:]/.test(m[2]);
-  return ownerOnlyRefusal(ctx, 'An API write to', placeholder ? repo : `${m[1]}/${m[2]}`, dir, lost, true);
+  // gh fills exactly these from the folder's repository; any other brace or colon is not a name GitHub has.
+  const filled = [/^(?:\{owner\}|:owner)$/.test(m[1]), /^(?:\{repo\}|:repo)$/.test(m[2])];
+  if ((!filled[0] && /[{}:*?[\]]/.test(m[1])) || (!filled[1] && /[{}:*?[\]]/.test(m[2]))) return `${refuse('An API write to a repository this check cannot read')} ${API_FORM}`;
+  // `{owner}/ff-factory`: the folder's owner, and the name as written.
+  if (filled[0] && !filled[1] && ctx.ownerOnly!.some((r) => repoKey(r).endsWith(`/${m[2]}`))) return refuse('An API write to a repository this check cannot read');
+  return ownerOnlyRefusal(ctx, 'An API write to', filled[0] || filled[1] ? repo : `${m[1]}/${m[2]}`, dir, lost, true);
 }
 
 /** Why a push of branch `dst` to `remote` is refused: the game repo's master/main or develop, or a PR-only repo's master/main (w3111). */
@@ -2065,8 +2468,8 @@ const GH_PR_MERGE_VALUE_FLAGS = new Set(['-R', '--repo', '-t', '--subject', '-b'
  * The PR argument of `gh pr merge [<number> | <url> | <branch>] ...` in one simple command, if any (none: the current
  * branch's PR). Quoted values are one word here (`--subject "w1147: labels" 1579`).
  */
-function ghPrMergeArgument(seg: string): string | undefined {
-  const words = (seg.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []).map((w) => w.replace(/"([^"]*)"|'([^']*)'/g, '$1$2'));
+function ghPrMergeArgument(seg: string | readonly string[]): string | undefined {
+  const words = typeof seg !== 'string' ? seg : (seg.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []).map((w) => w.replace(/"([^"]*)"|'([^']*)'/g, '$1$2'));
   const at = words.findIndex((w, i) => w.toLowerCase() === 'merge' && words[i - 1]?.toLowerCase() === 'pr');
   if (at < 0) return undefined;
   for (let i = at + 1; i < words.length; i++) {
@@ -2096,8 +2499,6 @@ function ghRepoArgument(raw: string[]): string | undefined {
   return undefined;
 }
 
-/** Flags whose value is text for a person (a PR title or body, a commit message), never a command (w2503). */
-const TEXT_FLAG = String.raw`--title|--body|--message|--subject|--notes|--summary|-m|-t|-b`;
 /** The value of a text flag: a quoted string, or a PowerShell literal here-string (@'...'@). */
 const TEXT_ARG = new RegExp(String.raw`(^|\s)(${TEXT_FLAG})(=|\s+)("(?:[^"\\]|\\.)*"|'[^']*'|@'\r?\n[\s\S]*?\r?\n'@)`, 'g');
 /** A heredoc whose delimiter is quoted (its body is not expanded), and the text before it on its line. */
@@ -2222,9 +2623,108 @@ export function runtimeDirInTemp(cmd: string): string | undefined {
 export const RUNTIME_DIR_IN_TEMP = (v: string) =>
   `Pointing XDG_RUNTIME_DIR at a temp folder (${v}) is blocked (w5285): a desktop session started there (dbus-run-session, gnome-shell, a GTK app) has gvfsd-fuse and the document portal mount FUSE file systems inside it (<dir>/gvfs, <dir>/doc), which outlive their daemons and stop clean-up from deleting the folder. Keep XDG_RUNTIME_DIR at /run/user/$(id -u). For a private headless desktop run the ff-agents editor-ops scripts/private_desktop.sh, which keeps the real runtime folder and turns those mounts off; \`ff-leftovers end\` ends it and unmounts what is left.`;
 
+/**
+ * w11665: the ways one command is read, each judged on its own: as written, and with the lines a trailing backslash (in
+ * PowerShell a backtick) joins put on one line, as the shell runs them.
+ */
+function lineReadings(command: string, ps: boolean): string[] {
+  const joined = ps ? command.replace(/`\r?\n/g, ' ') : command.replace(/\\\r?\n/g, '');
+  return joined === command ? [command] : [command, joined];
+}
+
 export function checkShell(command: string, ctx?: ShellContext): string | undefined {
+  if (ctx) ctx = { ...askingOnce(ctx), whole: ctx.whole ?? command };
+  const ps = ctx?.shell === 'PowerShell';
+  for (const written of lineReadings(command, ps)) {
+    const refused = checkReading(written, ctx, ps);
+    if (refused) return refused;
+  }
+  return undefined;
+}
+
+/**
+ * w11665: `ff-leftovers end` ends what the session in FF_SESSION_ID started, so a command that sets it to another session's
+ * id would end that session's processes. Its own id, written out or as `$FF_SESSION_ID`, passes; so does `list`, which ends nothing.
+ */
+function endsAsAnother(text: string, steps: readonly ShellStep[] | undefined, session: string | undefined): string | undefined {
+  if (!/FF_SESSION_ID/i.test(text) || !/leftovers/i.test(text)) return undefined;
+  const ends = steps ? steps.some((s) => s.words.some((w, i) => /^(?:ff-)?leftovers$/.test(baseWord(w.toLowerCase())) && s.words.slice(i + 1).some((a) => !/^(?:list|launch|folders|check|remove|remove-slot|help)$/i.test(a)))) : true;
+  if (!ends) return undefined;
+  const own = (v: string) => /^\$(?:\{FF_SESSION_ID\}|FF_SESSION_ID|env:FF_SESSION_ID|\{env:FF_SESSION_ID\})$/i.test(v) || (!!session && v === session);
+  const set: string[] = [];
+  for (const { words: w } of steps ?? []) {
+    if (TEXT_HEADS.has(baseWord((w[0] ?? '').toLowerCase())) && !/^read$/i.test(w[0])) continue;
+    for (const [i, x] of w.entries()) {
+      const eq = /^(?:\$env:|\$\{env:)?FF_SESSION_ID\}?\+?=([\s\S]*)$/i.exec(x);
+      if (eq) set.push(eq[1] || (x.startsWith('$') ? w[i + 1] ?? '' : ''));
+      else if (/^\$(?:env:FF_SESSION_ID|\{env:FF_SESSION_ID\})$/i.test(x) && /^\+?=$/.test(w[i + 1] ?? '')) set.push(w[i + 2] ?? '');
+      else if (/^(?:Microsoft\.PowerShell\.Core\\)?env(?:ironment)?:[\\/]*FF_SESSION_ID$/i.test(x) && /^(?:set-item|si|new-item|ni|set-content|sc|copy-item|cp|copy)$/i.test(w[0])) set.push(w.slice(1).filter((v, k) => k !== i - 1 && !v.startsWith('-')).pop() ?? '');
+      else if (/^FF_SESSION_ID$/i.test(x) && w.slice(0, i).some((v) => /^(?:read|printf|unset|for)$/i.test(v))) set.push('');
+    }
+  }
+  if (/SetEnvironmentVariable\(\s*['"]FF_SESSION_ID/i.test(text) || (!steps && /FF_SESSION_ID\}?\s*=/i.test(text))) set.push('');
+  if (set.every(own)) return undefined;
+  return 'Running `ff-leftovers end` with FF_SESSION_ID set to anything but your own session is refused (w11665): it would end what another worker started. Run `ff-leftovers end` as it is: your shell already has your session\'s id. If another session left something running, say so in your report; FF Factory ends it by itself.';
+}
+
+const sameSteps = (a: readonly ShellStep[], b: readonly ShellStep[]) =>
+  a.length === b.length && a.every((s, i) => s.scope === b[i].scope && s.words.length === b[i].words.length && s.words.every((w, k) => w === b[i].words[k]));
+
+/** One reading of a command (lineReadings), judged by its text and then word by word (server/shellSteps.ts): either refuses. */
+function checkReading(command: string, ctx: ShellContext | undefined, ps: boolean): string | undefined {
+  const judge = (text: string): string | undefined => {
+    if (ctx?.deletes) ctx.deletes.length = 0; // one audit line for a delete, not one per reading
+    const steps = shellSteps(text, ctx?.shell);
+    const other = endsAsAnother(text, steps, ctx?.session);
+    if (other) return other;
+    const refused = checkShellText(steps ? withDirSpaces(text, ctx?.shell === 'PowerShell') : text, ctx);
+    if (refused || !steps) return refused;
+    const again = (read: ShellStep[], follow = false): string | undefined => {
+      const before = ctx?.deletes?.splice(0) ?? [];
+      const answer = checkShellText(text, ctx, read, follow);
+      if (ctx?.deletes && !ctx.deletes.length) ctx.deletes.push(...before);
+      return answer;
+    };
+    const stepped = again(steps);
+    if (stepped) return stepped;
+    // w11681: and with what it starts, in the folder it starts it in.
+    // First as it was read before w11721, so that text which only may reach a shell takes back no refusal.
+    const before = startedSteps(text, ctx?.shell, true);
+    const refusedBefore = Array.isArray(before) && !sameSteps(before, steps) ? again(before) : undefined;
+    if (refusedBefore) return refusedBefore;
+    const started = startedSteps(text, ctx?.shell);
+    if (started === 'too deep' || before === 'too deep') return 'A command that starts commands more than 12 deep is refused (w11681): the check does not follow it that far. Run the inner command on its own.';
+    if (started === 'too much') return 'A command that builds or pipes more than a million characters of text in itself is refused (w11721): the check does not read that much. Put the text in a file and run that.';
+    // w11721: and back in the folders it returns to. A second look, since a return may not run (a branch, a failed command).
+    return started && (!sameSteps(started, steps) || goesBack(started)) ? again(started) ?? again(started, true) : undefined;
+  };
+  if (ps) return judge(command);
+  // w11653: `H='Accept: ...'; gh api -H "$H" ...` is judged with the value in the variable's place, for the repo guard.
+  if (ctx?.ownerOnly?.length) command = withLiteralVars(command);
+  // w11598: `eval "$(ffu-slot where)"; cd "${FFU_DIR:?}"` is read once for each way it can end, and any refusal refuses.
+  const readings = (ctx?.ownerOnly?.length ? ffuSlotReadings(command, ctx.ffuSlots, ctx.env, () => !!ctx.cwd && !!(ctx.noRepo && now(ctx.noRepo(ctx.cwd)))) : undefined) ?? [command];
+  let refused: string | undefined;
+  for (const text of readings) {
+    refused = judge(withoutRequired(text));
+    if (refused) break;
+  }
+  return refused && /\bFFU_DIR\b|\bffu-slot\b/.test(command) ? refused.replace(PLAIN_FORM, () => FFU_FORM) : refused;
+}
+
+/** `steps`: the same command word by word (w11665, server/shellSteps.ts), judged instead of its text's pieces. */
+function checkShellText(command: string, ctx?: ShellContext, steps?: readonly ShellStep[], follow = false): string | undefined {
   // w8934: a worker that may not change an owner-only repo is read strictly first (ownerOnlyStrict).
-  if (ctx?.ownerOnly?.length) {
+  if (steps) {
+    const strict = ctx?.ownerOnly?.length ? ownerOnlyStrict(command, ctx, steps, follow) : undefined;
+    if (strict) return strict;
+  } else if (ctx?.ownerOnly?.length && ctx.shell === 'PowerShell') {
+    // w11588: PowerShell's by its own rules, twice, and either reading refuses: with backslashes dropped and backticks as
+    // breaks, as Bash is read; then with backslashes as path separators, backtick line ends joined and escapes taken out.
+    command = powershellReadable(command, powershellEnv(command, ctx.env)).replace(/\r\n?/g, '\n');
+    const slashed = powershellWithoutText(command).replace(/`\n/g, ' ').replace(/`/g, '').replace(/\\/g, '/');
+    const strict = ownerOnlyStrict(command, ctx) ?? ownerOnlyStrict(slashed, ctx);
+    if (strict) return strict;
+  } else if (ctx?.ownerOnly?.length) {
     const strict = ownerOnlyStrict(command, ctx);
     if (strict) return strict;
   }
@@ -2234,20 +2734,46 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
   // The text of the last `cd` / `git -C` target that could not be followed, for the refusal's reason.
   let lost: string | undefined;
   // The worker's shell variables, plus the plain `NAME=value` assignments seen earlier in this command.
-  const env: ShellEnv = { ...ctx?.env };
+  let env: ShellEnv = { ...ctx?.env };
+  const scopes: { dir?: string; lost?: string; env: ShellEnv; trail?: FolderTrail }[] = [];
+  let trail = follow ? new FolderTrail(ctx?.shell === 'PowerShell') : undefined;
   const move = (base: string | undefined, p: string | undefined) => {
-    const d = resolveDir(base, p, env);
+    const d = resolveDir(base, p, env, !!steps && ctx?.shell === 'PowerShell');
     lost = d === undefined ? p : undefined;
     return d;
   };
   // Judge each simple command separately: `cd x && git push -f` must not hide behind the `cd`.
-  for (const seg of cmd.split(/&&|\|\||[;|\n]/)) {
-    const words = seg.trim().split(/\s+/).filter(Boolean);
-    const raw = words.map((w) => w.replace(/^["']|["']$/g, ''));
+  for (const piece of steps ?? cmd.split(/&&|\|\||[;|\n]/)) {
+    const step = typeof piece === 'string' ? undefined : piece;
+    if (step?.data) continue;
+    if (step?.scope === 'open') {
+      scopes.push({ dir, lost, env, trail });
+      env = { ...env };
+      trail = trail?.copy();
+      continue;
+    }
+    if (step?.scope === 'close') {
+      ({ dir, lost, env, trail } = scopes.pop()!);
+      continue;
+    }
+    const seg = step?.words ?? (piece as string);
+    // The assignments before a step's command (`GH_REPO=x gh ...`), past `if`, `sudo`, `env` and the like.
+    const before: ShellEnv = {};
+    const words = typeof seg === 'string' ? seg.trim().split(/\s+/).filter(Boolean) : strictWords(seg, before);
+    const raw = step ? words : words.map((w) => w.replace(/^["']|["']$/g, ''));
     const lower = raw.map((w) => w.toLowerCase());
     // `cd "$(git rev-parse --show-toplevel)"` stays in the same repo (w8934: its remotes are the folder's).
-    if (['cd', 'pushd', 'chdir', 'set-location', 'sl'].includes(lower[0] ?? '') && !TOPLEVEL_CD.test(seg)) dir = move(dir, raw[1]);
-    const assign = words.length === 1 ? /^(?:export\s+)?(\w+)=(.*)$/.exec(words[0]) : null;
+    if (trail) {
+      const at = trail.move(raw, { dir, lost }, (p) => {
+        const d = resolveDir(dir, p, env, ctx?.shell === 'PowerShell');
+        return { dir: d, lost: d === undefined ? p : undefined };
+      });
+      if (at) ({ dir, lost } = at);
+    } else if (['cd', 'pushd', 'chdir', 'set-location', 'sl'].includes(lower[0] ?? '') && !(typeof seg === 'string' && TOPLEVEL_CD.test(seg))) dir = move(dir, step ? raw.slice(1).find((w) => !/^-(?:[pl]|path|literalpath)$/i.test(w)) : raw[1]);
+    if (step && !words.length) {
+      for (const [k, v] of Object.entries(before)) env[k] = expandVars(v ?? '', env);
+    }
+    const assign = !step && words.length === 1 ? /^(?:export\s+)?(\w+)=(.*)$/.exec(words[0]) : null;
     if (assign) {
       const v = expandVars(assign[2].replace(/^["']|["']$/g, ''), env);
       if (v === undefined) delete env[assign[1]];
@@ -2275,6 +2801,8 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
           return `git -c ${raw[i + 1]} push is blocked in sandboxes: a push refspec or mode set in config pushes or deletes branches the command does not name. Name the refspecs on the command line.`;
         }
       }
+      const input = pushFromInput(raw.slice(pushAt + 1));
+      if (input) return input;
       const args = readPushArgs(lower.slice(pushAt + 1));
       const positionals = raw.slice(pushAt + 1).filter((w, k) => !w.startsWith('-') && !args.values.has(k));
       const remote = positionals.length >= 2 ? positionals[0] : undefined;
@@ -2305,7 +2833,12 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
         const deleted = w.startsWith(':') ? rw.slice(1) : deleting && !w.startsWith('-') && positional >= 2 ? rw : undefined;
         if (deleted !== undefined) {
           const refused = judgeBranchDelete(deleted);
-          if (refused) return refused;
+          if (refused) {
+            const own = ownRescueDelete(ctx, deleted, pushDir);
+            if (!own || 'refused' in own) return own ? `${refused} ${own.refused}` : refused;
+            ctx?.deletes?.push({ route: 'git push', dir: pushDir, remote: 'origin', branch: deleted.replace(/^refs\/heads\//i, ''), sha: own.sha });
+            continue;
+          }
           const target = remoteBranchOf(ctx, deleted, positionals[0] ?? 'origin', pushDir);
           if (typeof target === 'string') return target;
           ctx?.deletes?.push({ route: 'git push', dir: pushDir, remote: positionals[0] ?? 'origin', branch: deleted.replace(/^refs\/heads\//i, ''), sha: target.sha });
@@ -2330,7 +2863,7 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
 
     // `GH_REPO=x gh ...`: look past leading environment assignments.
     const envEnd = lower.findIndex((w) => !/^\w+=/.test(w));
-    const ghRepoEnv = raw.slice(0, Math.max(envEnd, 0)).find((w) => /^gh_repo=/i.test(w))?.slice('GH_REPO='.length);
+    const ghRepoEnv = raw.slice(0, Math.max(envEnd, 0)).find((w) => /^gh_repo=/i.test(w))?.slice('GH_REPO='.length) ?? before.GH_REPO;
     if (envEnd > 0) {
       raw.splice(0, envEnd);
       lower.splice(0, envEnd);
@@ -2381,15 +2914,18 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
       }
       if (lower[1] === 'api') {
         // `-X DELETE`, `--method DELETE`, `--method=DELETE` and `-XDELETE` (w6815: the last two were read as no method).
-        const method = lower
+        const call = step ? ghApiCall(raw.slice(2)) : undefined;
+        // A step's API path is its endpoint's alone, with `..` resolved: never one a header, a field or a title holds.
+        const paths = call ? [call.endpoint] : raw;
+        const method = call ? call.method : lower
           .map((w, i) => (lower[i - 1] === '-x' || lower[i - 1] === '--method' ? w : w.startsWith('--method=') ? w.slice(9) : /^-x[a-z]+$/.test(w) ? w.slice(2) : undefined))
           .find((w) => !!w)
           ?.toUpperCase();
-        const writes = (method && method !== 'GET') || lower.some((w) => w === '-f' || w === '--field' || w === '--raw-field' || w === '--input');
+        const writes = call ? call.writes : (method && method !== 'GET') || lower.some((w) => w === '-f' || w === '--field' || w === '--raw-field' || w === '--input');
         // w8934: an API write under repos/<owner-only repo>/ (gh fills {owner}/{repo} from the folder), or a GraphQL mutation
         // run in such a clone or naming one. A mutation by node id alone is not read here (docs/github-authority.md).
         if (ctx?.ownerOnly?.length) {
-          const apiRepo = raw.map((w) => /(?:^|\/)repos\/([^/\s]+\/[^/\s]+?)(?:\/|$)/i.exec(w)?.[1]).find(Boolean);
+          const apiRepo = paths.map((w) => /(?:^|\/)repos\/([^/\s]+\/[^/\s]+?)(?:\/|$)/i.exec(w)?.[1]).find(Boolean);
           const lc = command.toLowerCase();
           const mutation = lower.includes('graphql') && /\bmutation\b/.test(lc);
           if ((writes && apiRepo) || mutation) {
@@ -2400,20 +2936,20 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
         }
         // w6815: DELETE of one branch's ref (repos/<owner>/<repo>/git/refs/heads/<branch>, no body) passes for a feature
         // branch and is refused for master, main and the release branches (server/protectedBranches.ts).
-        const refDelete = method === 'DELETE' ? ghApiBranchDelete(raw, lower) : undefined;
+        const refDelete = method === 'DELETE' ? ghApiBranchDelete(...(call ? plainCall(call) : ([raw, lower] as const))) : undefined;
         if (refDelete) {
           const refused = judgeBranchDelete(refDelete.branch);
           if (refused) return refused;
           ctx?.deletes?.push({ route: 'gh api', dir, repo: refDelete.repo ?? repoFlag, branch: refDelete.branch });
-        } else if (writes && lower.some((w) => /\/git\/refs|\/branches|\/protection|\/merges|\/rulesets/.test(w))) {
+        } else if (writes && (call ? [call.endpoint.toLowerCase()] : lower).some((w) => /\/git\/refs|\/branches|\/protection|\/merges|\/rulesets/.test(w))) {
           return 'Rewriting branches or refs through the GitHub API is blocked in sandboxes. Deleting a feature branch is allowed: gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>, or git push origin --delete <branch>.';
         }
         // w1166: the API's ways to open, retarget or merge a PR into the retired develop, as gh pr create/edit/merge are.
-        const pulls = raw.map((w) => /(?:^|\/)repos\/([^/\s]+\/[^/\s]+)\/pulls(?:\/(\d+)(\/merge)?)?\/?$/i.exec(w)).find(Boolean);
+        const pulls = paths.map((w) => /(?:^|\/)repos\/([^/\s]+\/[^/\s]+)\/pulls(?:\/(\d+)(\/merge)?)?\/?$/i.exec(w)).find(Boolean);
         // gh fills {owner}/{repo} from the directory's repo.
         const apiRepo = pulls?.[1].includes('{') ? undefined : pulls?.[1];
         if (writes && pulls && ghIsGameRepo(ctx, apiRepo, dir)) {
-          const intoDevelop = lower.some((w, i) => ['-f', '--field', '--raw-field'].includes(lower[i - 1] ?? '') && /^base=(?:refs\/heads\/)?develop$/.test(w));
+          const intoDevelop = call ? call.fields.some((f) => /^base=(?:refs\/heads\/)?develop$/i.test(f)) : lower.some((w, i) => ['-f', '--field', '--raw-field'].includes(lower[i - 1] ?? '') && /^base=(?:refs\/heads\/)?develop$/.test(w));
           if (intoDevelop && !pulls[3]) return `PRs into the Final Factory game repo's develop are blocked. ${DEVELOP_RETIRED}`;
           if (pulls[3] && ctx?.prBase) {
             const base = now(ctx.prBase(pulls[2], apiRepo, dir));
@@ -2422,11 +2958,12 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
         }
         const refused = writes && pulls?.[3] && ghIsEvidenceRepo(ctx, apiRepo, dir) ? now(ctx?.evidence?.(pulls[2], apiRepo, dir, ctx.env)) : undefined;
         if (refused) return refused;
-        const pvr = lower.map((w) => /(?:^|\/)repos\/([^/\s]+\/[^/\s]+)\/private-vulnerability-reporting/.exec(w)?.[1]).find(Boolean);
+        const pvr = (call ? [call.endpoint.toLowerCase()] : lower).map((w) => /(?:^|\/)repos\/([^/\s]+\/[^/\s]+)\/private-vulnerability-reporting/.exec(w)?.[1]).find(Boolean);
         if (pvr && method && method !== 'GET' && ghIsGameRepo(ctx, pvr, dir)) return "Changing the game repo's security settings is the user's call, not an agent's.";
       }
     }
   }
+  if (steps) return undefined; // what follows reads the whole text, already judged
   if (runsPowerOff(cmd)) return 'Shutting down or restarting the machine is blocked.';
   const runtimeDir = runtimeDirInTemp(cmd);
   if (runtimeDir) return RUNTIME_DIR_IN_TEMP(runtimeDir);
@@ -2445,7 +2982,7 @@ export function checkShell(command: string, ctx?: ShellContext): string | undefi
   if (/schtasks(\.exe)?\s+[^;&|]*\/(end|delete|change)\b[^;&|]*fffactory|schtasks(\.exe)?\s+[^;&|]*fffactory[^;&|]*\/(end|delete|change)\b/.test(lc)) return "Ending, changing or deleting the FF Factory daemon's scheduled task is blocked.";
   if (/(stop|disable|unregister|set)-scheduledtask\b[^;&]*fffactory|fffactory[^;&]*\|\s*(stop|disable|unregister|set)-scheduledtask\b/.test(lc)) return "Ending, changing or deleting the FF Factory daemon's scheduled task is blocked.";
   if (killer && all.some((w) => /unity|node|claude|powershell|pwsh|tailscale|supervise/.test(w))) {
-    return 'Killing Unity, node, claude or PowerShell processes by hand is blocked: other sandboxes and the live co-op game share this machine. Use mcp__machine__unity (action restart; force: true for a frozen editor) to stop or restart your own editor.';
+    return 'Killing Unity, node, claude or PowerShell processes by hand is blocked: other sandboxes and the live co-op game share this machine. Use mcp__machine__unity (action restart; force: true for a frozen editor) to stop or restart your own editor. Processes you started yourself: `ff-leftovers list` names them (it works where `ps` is not permitted), `ff-leftovers end <pid>` ends just that one, and `ff-leftovers end` ends them all.';
   }
   return undefined;
 }

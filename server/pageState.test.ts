@@ -88,7 +88,7 @@ test('w10772: no code the page runs reads a request field the page is not sent',
 });
 
 test('w10772: a request goes to the page without those fields, and hashes the same from the state and from a live event', () => {
-  const full = { id: 'w1', title: 't', updatedAt: '2026-11-25T12:00:00Z', humanAsked: true, brief: 'b', log: [{ at: 'x', text: 'l' }], findings: [{ text: 'long report' }], gateResumes: ['x'] } as unknown as WorkItem;
+  const full = { id: 'w1', title: 't', updatedAt: '2026-11-25T12:00:00Z', humanAsked: true, brief: 'b', log: [{ at: 'x', text: 'l' }], findings: [{ text: 'long report' }], resumesTaken: ['x'] } as unknown as WorkItem;
   const p = pageWork(full);
   for (const k of PAGE_OMITTED_WORK_FIELDS) assert.equal(k in p, false, k);
   assert.deepEqual(p, { id: 'w1', title: 't', updatedAt: '2026-11-25T12:00:00Z', brief: 'b', log: [{ at: 'x', text: 'l' }] });

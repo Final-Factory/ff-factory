@@ -1102,7 +1102,7 @@ export function realDeps(platform: UnityPlatform = 'darwin', log: (line: string)
       if (own) return own;
       const r = await ps(WIN_PROCS, 60_000);
       if (r.code !== 0) throw new Error(`listing processes failed (${r.code}): ${r.stderr.trim().slice(0, 200)}`);
-      const procs = parseWinProcs(r.stdout);
+      const procs = parseWinProcs(r.stdout, (line) => (console.warn(line), log(line)));
       // w10912: this PowerShell is always in its own listing, so an empty one is a failure, never "no processes".
       if (!procs.length) throw new Error(`listing processes failed: it named no process: ${r.stderr.trim().slice(0, 200)}`);
       return procs;

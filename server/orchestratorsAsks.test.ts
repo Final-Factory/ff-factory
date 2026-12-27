@@ -52,7 +52,7 @@ import { buildOptions } from './launch.ts';
 import { AttachmentStore } from './attachments.ts';
 import { readCrashHold, readTimedAsk, writeBenchPriorities } from '../machine/benchLock.ts';
 import { checkCrashHoldLaunch } from './guard.ts';
-import { CRASH_HOLD_WINDOW_MS, liveCrashHolds, noteBench, recentPlayers, riskyTicket, type PlayerSeen } from './crashHolds.ts';
+import { CRASH_HOLD_WINDOW_MS, liveCrashHolds, openCrashHolds, noteBench, recentPlayers, riskyTicket, type PlayerSeen } from './crashHolds.ts';
 import {
   shortSlowTurns,
   BEN,
@@ -401,7 +401,7 @@ test('w2867: a question its requester hands to another person ("Ask ben") waits 
   const reask = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', note: 'For Ben: far space pick?', questions: [{ question: 'Which far space?', options: [{ label: 'Asteroids', recommended: true }, { label: 'As is' }] }] });
   assert.equal(reask.isError, true);
   assert.match(reask.text, /question is with Ben: Lothsahn handed it on .* pass for: "Ben"/);
-  const forBen = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', for: 'ben', note: 'For Ben: a second pick?', questions: [{ question: 'Push the edge out too?', options: [{ label: 'Yes', recommended: true }, { label: 'No' }] }] });
+  const forBen = await call(dispatcher().info, 'decide_work', { id: 'w1', action: 'ask', for: 'ben', note: 'For Ben: a second pick?', questions: [...questions, { question: 'Push the edge out too?', options: [{ label: 'Yes', recommended: true }, { label: 'No' }] }] });
   assert.equal(forBen.isError, false, forBen.text);
   assert.match(forBen.text, /Ben's orchestrator has your question as \[needs you\]/);
   await until('Ben gets the second', () => heard(ben.id, '[needs you]').length === 2);
@@ -752,6 +752,43 @@ test("w5929: a disk clean-up request's worker runs machine_cleanup on its own ma
   assert.deepEqual(asked.at(-1), { id: 'pc', dryRun: true });
 });
 
+test('w11640: machine_cleanup with ffu_slots asks for those slots only, never a pass, from a clean-up worker and the dispatcher; the worker gate stays', async (t) => {
+  const { store, machines, dispatcher, chat, call, heard } = await setupOnMachine(t);
+  const ben = chat(BEN);
+  const m = store.machines.get('pc')!;
+  const passes = t.mock.method(machines, 'cleanupNow', async () => assert.fail('a whole pass was started'));
+  const asked: Record<string, unknown>[] = [];
+  t.mock.method(machines, 'clearFfuSlots', async (id: string, o: { slots: string[]; dryRun?: boolean; by: string }) => {
+    asked.push({ id, ...o });
+    return { at: new Date().toISOString(), by: o.by, dryRun: o.dryRun, rows: o.slots.map((slot) => ({ slot, path: `/ffw/ffu-sandboxes/${slot}/target`, outcome: 'would-remove' as const, bytes: 2 ** 30 })) };
+  });
+  const startOn = async (id: string) => {
+    const r = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'go', title: `${id}: job`, work_id: id, override_duplicate: 'separate test request', extra_agent: true });
+    const info = store.sessions.get(/Started agent (\w+)/.exec(r.text)![1])!;
+    return { info, tool: async (a: Record<string, unknown>) => machines.hooks!.handlersFor(info, m)!.machine_cleanup!(a) };
+  };
+  await call(ben.info, 'request_work', { title: 'Something else', brief: 'Not a clean-up.', needs: 'agent' });
+  await assert.rejects((await startOn('w1')).tool({ ffu_slots: ['slot1'] }), /machine_cleanup is for a disk clean-up request of pc/);
+  await call(ben.info, 'request_work', { title: 'pc: clean-up', brief: 'Free disk space on pc.', needs: 'agent', disk_cleanup: 'pc' });
+  const w = await startOn('w2');
+  await assert.rejects(w.tool({ ffu_slots: [] }), /at least one/);
+  await assert.rejects(w.tool({ ffu_slots: ['/ffw/ffu-sandboxes/slot1'] }), /slot names only/);
+  assert.equal(asked.length, 0);
+
+  assert.match(String(await w.tool({ ffu_slots: ['slot1', 'slot2'], dry_run: true })), /dry run of the clean-up of slot1, slot2 on pc is running/);
+  await until('the worker hears it', () => heard(w.info.id, '[clean-up]').length === 1);
+  assert.match(heard(w.info.id, '[clean-up]')[0]!.text, /slot2: would remove/);
+  assert.deepEqual({ ...asked[0], by: '' }, { id: 'pc', slots: ['slot1', 'slot2'], dryRun: true, by: '' });
+  assert.match(String(asked[0]!.by), new RegExp(`^worker ${w.info.id} on w2, for `));
+
+  const d = await call(dispatcher().info, 'machine_cleanup', { machine: 'pc', ffu_slots: ['slot1'] });
+  assert.match(d.text, /clean-up of slot1 on pc is running/);
+  assert.deepEqual(asked[1], { id: 'pc', slots: ['slot1'], dryRun: false, by: 'the dispatcher' });
+  assert.equal((await call(dispatcher().info, 'machine_cleanup', { machine: 'pc', ffu_slots: [] })).isError, true);
+  assert.equal(asked.length, 2);
+  assert.equal(passes.mock.callCount(), 0);
+});
+
 test('w3338: a worker that paused for low disk is Blocked on disk space on its machine and resumed only once that disk is back above its warning line plus the margin; blocked_on disk does the same; a clean-up request is never gated on it', async (t) => {
   const { store, agents, o, dispatcher, call, machines } = await setupOnMachine(t);
   agentsRoom(agents, ['pc']);
@@ -1061,7 +1098,7 @@ test("w11193: only an owner's own click or words answer the other owner's questi
   // Claude Code may run their click in one turn with a harness message ahead of it: that turn is the harness's (w607), and
   // the note then says what counts: the click's own words quoted.
   w().status = 'question';
-  w().question = { text: 'And the other one?', at: new Date().toISOString() };
+  w().question = { text: 'And the other one?', at: new Date(Date.now() - 5000).toISOString() };
   store.putWork(w());
   says(ownerAnswerMessage(w(), 'Close the other one', ['Ben']));
   loth.lastFrom = 'system';
@@ -1249,6 +1286,8 @@ test("w3740: a machine that drops under a worker's game player holds its request
   await until('its first turn', () => a.info.status === 'idle');
   // pc drops (unplanned) with both mid-turn; only a's game player ran there in the last half hour.
   o.workersCutOff('pc', [a.id, b.id], { [a.id]: 'its "running player pid 57328 slot 0" ticket there, last seen 21:34Z' });
+  assert.equal(liveCrashHolds(store.work.get('w1')!).length, 0, 'the link dropped, no more: nothing holds yet (w11611)');
+  assert.equal(o.settleCrashHolds('pc', new Date().toISOString(), new Set()), true, 'it booted since');
   const w1 = store.work.get('w1')!;
   assert.equal(w1.crashHolds?.length, 1);
   assert.equal(store.work.get('w2')!.crashHolds, undefined, 'no player of its own there: no hold');
@@ -1296,6 +1335,7 @@ test("w3740: a machine that drops under a worker's game player holds its request
 
   // A second drop under its player holds it again.
   o.workersCutOff('pc', [a.id], { [a.id]: 'its "probe" ticket there, last seen 22:10Z' });
+  o.settleCrashHolds('pc', new Date().toISOString(), new Set());
   assert.equal(liveCrashHolds(w1, 'pc').length, 1);
 });
 
@@ -1306,10 +1346,10 @@ test('w3740: a worker that ran on through the drop (a network blip) shows the ma
   const a = await startedFor(env, 'w1');
   await until('its first turn', () => a.info.status === 'idle');
   o.workersCutOff('pc', [a.id], { [a.id]: 'its "running player pid 1" ticket there, last seen 10:00Z' });
-  assert.equal(liveCrashHolds(store.work.get('w1')!).length, 1);
+  assert.equal(openCrashHolds(store.work.get('w1')!).length, 1);
   o.workersLived('pc', [a.id]);
   const w1 = store.work.get('w1')!;
-  assert.equal(liveCrashHolds(w1).length, 0);
+  assert.equal(openCrashHolds(w1).length, 0);
   assert.match(w1.crashHolds![0].clearedBy ?? '', /ran on through the drop/);
   assert.equal(agents.benchPriorities('pc')[a.id].crashHold, undefined);
   o.workersCutOff('pc', [a.id]);

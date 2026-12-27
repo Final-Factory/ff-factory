@@ -43,9 +43,9 @@ test('w1861: timed work never goes to a computer that takes none, even the small
   assert.match(p.why, /; never m5 \(it takes no timed runs: lothsahn: "The m5 should not be used for timing runs"\)$/);
   // Every other computer full: the general placement answers, and it never names m5 either; with only m5 open, none.
   const full = (c: Computer) => ({ ...c, freeSandboxes: 0, sandboxes: c.maxSandboxes, agentSeats: 0 });
-  const rest = pickComputer([full(beast), loth, m5], undefined, {}, 'game', false, 'timed')!;
+  const rest = pickComputer([full(beast), loth, m5], undefined, {}, 'game', 'timed')!;
   assert.equal(rest.pick.id, 'lothdesktop');
-  assert.equal(pickComputer([full(beast), full(loth), m5], undefined, {}, 'game', false, 'timed'), undefined);
+  assert.equal(pickComputer([full(beast), full(loth), m5], undefined, {}, 'game', 'timed'), undefined);
   // Builds, editors, coding and tests still go there: lothsahn, "m5 stays open for all other work".
   assert.equal(pickComputer([full(beast), full(loth), m5], undefined, {}, 'game')!.pick.id, 'm5');
   assert.equal(pickComputer([full(beast), full(loth), m5], undefined, {}, 'agent')!.pick.id, 'm5');

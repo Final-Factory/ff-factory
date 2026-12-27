@@ -27,6 +27,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   parentReport: 'keep',
   // What the other daemon on this root keeps its hands off; once it is old, that one stops judging at all (w11545).
   writeSharedRootFacts: 'keep',
+  sharedLook: 'keep',
   trayState: 'keep',
   bootAnchor: 'keep',
   offerSelfUpdate: 'keep',
@@ -44,10 +45,13 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'cleaner.tick': 'keep',
 
   // ---- Skip immediately while paused: background maintenance, disk walks, CI/runner watches ----
-  'ghLogin.tick': 'skip-when-paused',
   'steamClient.tick': 'skip-when-paused',
   resendBaseline: 'skip-when-paused',
+  recheckProjectTools: 'skip-when-paused',
   tempAudit: 'skip-when-paused',
+  ownTempRemake: 'skip-when-paused-quiet', // a worker may still run while the machine is paused
+  sandboxRootAudit: 'skip-when-paused',
+  ffuSlotsAudit: 'skip-when-paused',
   'runnerCache.tick': 'skip-when-paused',
   'compileBreaker.tick': 'skip-when-paused',
   'runnerUnits.tick': 'skip-when-paused',
@@ -77,6 +81,8 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   portalSshAudit: 'skip-when-paused',
 
   // ---- Skip once paused and drained (0 live agents and 0 running sandbox editors) ----
+  // Workers still winding down read the files it gives back (w11582).
+  readBackWatch: 'skip-when-paused-quiet',
   'pool.tick': 'skip-when-paused-quiet',
   sandboxWorkers: 'skip-when-paused-quiet',
   'ticketLook.refresh': 'skip-when-paused-quiet',
@@ -84,6 +90,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'benchTurn.tick': 'skip-when-paused-quiet',
   'benchRunners.tick': 'skip-when-paused-quiet',
   'benchQuiet.tick': 'skip-when-paused-quiet',
+  'nightlyPlayers.tick': 'skip-when-paused-quiet',
   'readLog.tick': 'skip-when-paused-quiet',
   'winCiFirst.tick': 'skip-when-paused-quiet',
   'winCiFirst.held': 'skip-when-paused-quiet',
@@ -105,6 +112,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   writeCleanupFacts: 'skip-when-paused-quiet',
   'ffuRetry.tick': 'skip-when-paused-quiet',
   'ffuFloorRetry.tick': 'skip-when-paused-quiet',
+  'steadySlotTrim.tick': 'skip-when-paused-quiet',
   'slotGrowthStop.tick': 'skip-when-paused-quiet',
   // A ci_runners change (setPlan) and the gate's changes look at the runners by themselves while this is skipped.
   'ciRunnerScale.tick': 'skip-when-paused-quiet',

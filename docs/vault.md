@@ -185,8 +185,9 @@ user id) and who may use it: `share: owner` or `share: anyone` (everyone's work)
 the portal is `anyone` unless its adder says otherwise (w10804); any other kind, and one added with `fffctl`, is `owner`.
 An `owner` entry serves work its owner asked for; a `claude` or `github` one also serves the work of a person whose pool
 setting names that owner (w1717, section 4: lothsahn's work runs on ben's pool this way), so naming a pool is not a second
-permission its owner gives. In a project's cell, an entry the hub lent there serves every member (w10805, section 17). A pool setting of `vault:<name>` reaches an `owner` entry only for its own owner. One exception
-is the portal's own setting: `orchestrator.agySignIn` (section 16) puts every coordinator on the one Google sign-in it names.
+permission its owner gives. In a project's cell, an entry the hub lent there serves every member on the portal pool (w10805, section 17); under `own-first` an `owner` one still serves only its owner (w11685). A pool setting of `vault:<name>` reaches an `owner` entry only for its own owner. One exception
+is the portal's own setting: `orchestrator.agySignIn` (section 16) puts the dispatcher, and the
+orchestrator of everyone on the portal pool, on the one Google sign-in it names.
 
 **Who changes an entry's sharing (w10948).** Only the entry's owner or the admin changes its owner, `share`, roles or machines,
 or switches it back on (`PATCH /api/vault/<name>`, `sharingChanges` in `server/vault.ts`): another portal owner gets a 403
@@ -287,12 +288,26 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   slot-taken on `one-at-a-time`); its candidate is the pool's winning token (`Vault.pools`),
   carrying its `score`, `resetsAt`, and `hasSessionLimit` (`!noSessionLimit`). A pinned dispatcher token (`claudeAccounts.dispatcher: "vault:<name>"`)
   is also checked so a refused or exhausted pin is skipped in favour of its fallback (`w9590`). A Gemini model can run when the Antigravity
-  sign-in it would use is in the vault (config `orchestrator.agySignIn` for every coordinator when set, w8996; else the
+  sign-in it would use is in the vault (config `orchestrator.agySignIn` when set, for the dispatcher and people on the portal pool, w8996, w11696; else the
   person's pool's, the system payer's for the dispatcher), the portal's agy is in place, its coordinator is not in an agy
   fall-back window, and that sign-in's last `agy usage` check (AgyAccounts, `agyGeminiQuota`) shows no Gemini window at 100%;
   its score uses both the Gemini weekly meter and the 5-hour meter (a missing or already-reset 5-hour meter counts as 0% used
   = full `1.0×` room; a 5-hour-only group with no weekly meter scores over its 5-hour window with offset 0). A skip is silent
   in the chat and shown in Settings ("X skipped: why").
+- **The pool setting comes before the list (w11696).** lothsahn, 2026-12-27: "it's about fully using all my own subs first
+  before falling back. The pool setting should have priority over the model selection." The setting (the choices table
+  below) says which accounts may be used; the list then picks a model among those. Under `own-first` the whole list,
+  Primary then Fallback, is resolved on the person's own accounts of every provider first (`Agents.resolveModels`), and on
+  the shared ones only when none of its models can run on an own account; so a later model on an own account comes before
+  the first model on a shared one. When no listed model can run on any own account the list is resolved on the shared
+  accounts: the setting never adds a model the person did not list. A stopped or idle worker on an own account follows the
+  same rule when every own account of its provider is out: it moves to another provider's own account with a hand-off
+  (`providerFallbackPlan`), except one whose model a person named; one already on a shared account stays there. A person who
+  chose a pool (own-first, a pin, another person's) has their own orchestrator on that pool too: config
+  `orchestrator.agySignIn` is the sign-in of the dispatcher and of people on the portal pool.
+  "Has room" is the pool's own rule: a worker's Claude account below its 5-hour hold, weekly retirement and caps; an
+  orchestrator's Claude account until it is used up, refused or capped; a Google account below the portal's weekly cap,
+  healthy and not used up.
 - **Where it applies.** Every worker start reads the list then (`workerForcedModel`); an Auto list that picks its first entry
   keeps the w8628 and w8703 rules (Auto, routine turns, a small start's own Sonnet). A running worker follows a list change at
   its next turn within its engine only: a Claude worker never moves to agy or back (`runsOn`) for a normal preference change,
@@ -306,7 +321,7 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   `modelSwitches` and the request's ledger log. Live idle Claude workers are left alone under a 5-hour hold so their warm
   prompt cache is not discarded; once a worker moves to a fallback provider, it stays there when the original provider frees
   up (no context-losing bounce). Requests already Blocked on a held Claude pool's usage gate also wake up once any other
-  configured provider has room (`ownerPoolServes` -> `otherProviderHasRoom`). A coordinator takes its Chat or
+  configured provider has room (`gateServes` -> `otherProviderHasRoom`). A coordinator takes its Chat or
   Dispatcher pick at its next turn (`chatForcedModel`), moves between Claude and agy between turns (`coordinatorGemini`,
   `applyAccountConfig`), and falls back to agy in `orchestratorEnv` if its Claude pool is completely exhausted/refused even on
   a Claude-only list (`w9590`). An ops job takes the Workers list's Claude pick (`opsModelFor`).
@@ -328,8 +343,8 @@ there should also be an "Auto" option that will pick the best model. That should
 should use Neon", and "The model setting should be per user, as it is today for the pool selection".
 - **The settings.** Two per person, beside the pool setting: `AppSettings.model` and `AppSettings.geminiModel`
   (`data/state.json`, by user id; `server/modelPrefs.ts`). No key is **Auto**, the default, so nobody's work changed on
-  deploy. Each person sets their own in **Settings**, **Claude pool**, under "Bill my work to": **Default model** (Auto, Fable
-  `claude-fable-5-2`, Opus `claude-opus-5-5`, Sonnet `claude-sonnet-5-5`) and **Default Gemini model** (Auto, Neon
+  deploy. Each person sets their own in **Settings**, **Claude pool**, under "Bill my work to": **Default model** (Auto, Fable,
+  Opus, Sonnet: the aliases, always the latest version of each, w11694) and **Default Gemini model** (Auto, Neon
   `gemini-4-neon`, Neon extra-high `gemini-4-neon-xhigh`, Helium `gemini-helium`, Helium extra-high `gemini-helium-xhigh`), through `POST /api/settings` `{ model: "sonnet" }` /
   `{ geminiModel: "neon" }` (`"auto"` or `null` clears it). Their orchestrator does it with `set_default_model` (`model`,
   `gemini_model`), only on their own words; an owner's may name another login with `person`. The server refuses, nothing
@@ -437,7 +452,7 @@ my default pool for another operator (ben) and then all my billing goes there, o
   | Value | Label | Whose accounts |
   |---|---|---|
   | `pool` (no key stored, the default) | Portal pool (shared accounts) | every account that serves the person: their own and the shared ones |
-  | `own-first` | Use my own accounts first | their own while one has room, then the shared ones |
+  | `own-first` | Use my own accounts first | every account of their own, whatever model it runs, until none has room; only then those shared with anyone; never another person's `owner` one, lent by the hub or not (w11685) |
   | another login | <Name>'s pool | that person's accounts, with their limits |
   | `vault:<account>` | Pin: <account> | that account only |
 
@@ -467,6 +482,23 @@ my default pool for another operator (ben) and then all my billing goes there, o
   (`mergeHubPrefs`, `server/accountBroker.ts`), so a cell's own setting outlives resends, restarts and updates until the hub's
   value for that person next changes. On the first push the hub's value wins where it has one. Each overwritten value is in
   the cell's log (`w10805: preferences from the hub: cassidy's pool: ben -> scott`).
+- **A change from the hub acts at once, as a save on the cell does (w11685).** Before, the cell only stored it: an idle
+  orchestrator stayed on its old account until the 30-second check or its next message, and Blocked requests were not
+  released for the person. Now `Agents.takeHubPrefs` runs the same steps as `Agents.setPool` (`poolSettingMoved`). The cell
+  also answers which pool settings it keeps at another value, and the hub's log says so once per change (`cell
+  final-factory: its own pool setting stays for lothsahn: own-first here, vault:vault-lothsahn-1 on the main portal`), so a
+  setting that does not reach a project can be seen.
+- **Both Settings pages say when a project keeps another pool setting (w11685).** The project's page names the main portal's
+  setting; the main portal's page names each such project (`GET /api/pool-projects`, asked of every cell the person is in),
+  and a project that could not be asked, with why. One button makes the project follow the main setting (`POST
+  /api/pool-follow` with the two values the page showed; from the main portal it travels as `followPool` in the preferences
+  push). `Agents.followMainPool` sets nothing when either value changed since, so a newer choice is never overwritten.
+- **A pool setting of the other kind moves a worker too (w11685).** A Google worker whose person now allows only Claude
+  accounts, or the other way round, starts fresh with its hand-over on what the setting allows, at its next message, live or
+  stopped. With no room there the message waits and goes on by itself; before, a Google worker stopped with an error.
+- **Under `own-first`, back to an own account (w11685).** A worker or a person's orchestrator that went to a shared account while
+  its person's own had no room goes back at its next message once one has (`Vault.ownFirstPick`, the pick a start would
+  make). Before, it stayed on the shared one until its process ended.
 - **No setting, no account of their own (w10805).** A member invited to a project works from every account lent
   to that project, `owner` ones included, and every one shared with anyone, with no `set_pool` step (`servesPerson`). The checks that restart a session on another pool
   ask whether its account may serve the person (`Vault.claudeServes`, the rule that picks a run's account), not whether they
@@ -589,7 +621,7 @@ code and covered by `server/tokenSwitch.test.ts`:
   room, and never on another pool's (lothsahn, 2026-11-26: "If it's out of quota it should pick another sub within that pool. It
   shouldn't use a different pool"); with none, it waits, and its log and alert say "every token of ben's pool ... is out, so it
   waits and never runs on another pool; the first to reset is <token>, at <time>" (`dispatcherWait`). Pinned to one token
-  (`"vault:<name>"`) it waits for that token's reset. The ops worker starts a fresh process for every job.
+  (`"vault:<name>"`) it waits for that token's reset. Before it waits it goes on to its list's Gemini model (w11700, below). The ops worker starts a fresh process for every job.
 - **A config change applies at once, between turns** (w5921, lothsahn: "Changing that config should take effect immediately.
   If it requires a restart the dispatcher should be restarted."). `Agents.applyAccountConfig` runs right after
   `set_app_config claudeAccounts.dispatcher`, at the end of `set_pool`, and every 30 s (`server/index.ts`): each live, idle
@@ -607,8 +639,9 @@ code and covered by `server/tokenSwitch.test.ts`:
   stopped`, which waits in the send queue while its process restarts on the new token. A standing agent gets a new run with
   that text; a person's orchestrator the same message.
 - **No token with room: held, as before.** A worker's open requests are **Blocked** on the out token's usage gate
-  (`Orchestrators.tokenStopBlocked`, the w1109 gate; its people are told why), and the blocker watch resumes it when a token of
-  that pool has room (`ownerPoolServes`), on that token. The ledger cleanup no longer stalls a blocked request for its worker's
+  (`Orchestrators.tokenStopBlocked`, the w1109 gate; its people are told why), and the blocker watch resumes it when an
+  account its person's work may use has room (`gateServes`, w11701, below), on that account. The row names the account, its
+  owner and why ("Claude refuses vault-ben-1 …nQAA (ben's account) and no other account lothsahn's work may use has room"). The ledger cleanup no longer stalls a blocked request for its worker's
   cut-off (`cutOffStep`): its blocker resumes it. An orchestrator stays where it is (the pool banner says why); a standing run
   waits for its pool (w1126). A worker whose process could not move (a background task kept it) and is refused again within
   two hours is not resumed at once, nor held on a gate that would clear at once: it moves at its first message once nothing
@@ -651,7 +684,7 @@ so every new job of Ben's would have gone to it and failed the same way. Such a 
   restart keeps it). Its pool state is `exhausted` with `refused` set, so every role's pick skips it (workers, the
   orchestrators' use-it-up, the ops worker, the dispatcher) and every agent on it moves at its next turn, whatever its meters
   read. It has no reset: it stays until an owner clears it (`clear_token_mark`, which lists it, or the **Refresh usage**
-  button) or the token is rotated (a new value is a new key) or removed. A token Claude still refuses is marked again at its
+  button), a re-check is answered (below), or the token is rotated (a new value is a new key) or removed. A token Claude still refuses is marked again at its
   next refusal.
 - **The turn runs again on the next token of the pool.** The agent is resumed like one a limit stopped: its process stops on
   the refused token, and a `[token refused]` message asks it to do what the message before asked, on the pool's pick, in the
@@ -661,6 +694,20 @@ so every new job of Ben's would have gone to it and failed the same way. Such a 
   list, `fffctl vault list` and system_status's pool lines, and system_status has a `Token refused (w8924): <name> …<last4>:
   Claude refuses it since ...` line with who is still on it. The vault page (in Portal settings (Settings at the end of the project tab bar) → Token vault) shows each Claude
   token's pool label and line under it, the refusal in red.
+- **Asked again every 6 hours (w11685).** `UsageTracker.recheckRefusals` sends one one-token request per refused token, so a renewed
+  plan serves again with nobody clearing the mark. An answer ends the mark, and so does a plan limit (a 429 that names the
+  limit and its reset; the token is then out until that reset). A 401, a 403, a bare 429 or no connection keeps it. A project's cell leaves the hub's tokens to the hub, whose answer comes with the account state.
+- **An ended plan counts, and a chat never stays on it (w11685).** On 2026-12-27 lothsahn's orchestrator in the Final Factory
+  project ran on Ben's ended account from 11:44Z to 11:58Z, each turn ending on "Claude Code can't use your Claude
+  subscription, usually because your plan has ended or a payment is past due" (`oauth_org_not_allowed`), wording
+  `authRefused` did not know, so nothing was marked. It is known now. An orchestrator or the dispatcher on a refused account
+  restarts before its next message even when no other account has room: no pick gives a refused one, and a dispatcher pinned
+  to one (`claudeAccounts.dispatcher`) waits too. The messages wait, the refused turn's own message among them, and
+  the chat names the account, its owner and Claude's words. No agent moves to an account outside its person's pool setting.
+- **A setting that leaves no account waits; it never borrows (w11685).** An orchestrator whose person's setting offers no
+  usable account keeps its messages, says so in the chat and runs them when one is usable. The dispatcher follows the
+  setting of the person whose accounts pay for it, on Claude and Google, and a standing agent's re-run after a refusal is
+  billed to the person who asked for that run.
 - **Its owner is told once.** The token's owner's orchestrator (the vault entry's `owner`; only one that exists) gets one
   `[token refused]` message per mark, naming the token by vault name and last four only, what refused it and what clears it.
 
@@ -750,7 +797,7 @@ used up):
 | The **ops worker** (w1112) | **Never held by the caps** (lothsahn, 2026-10-12: "The ops worker should not hold based on tokens, just like the dispatcher"): like the orchestrator below, it runs on the person's token with the most room while any is only past its caps, one at a time not binding it, but it takes the dispatcher's reserved token **last**, after every other token not used up. Once every token is used up (100%: Claude refuses them) it does not start: "<person>'s Claude token pool is used up, so the orchestration worker cannot start until a token resets (...)" with the reset (`poolRunEnv`). Its job is short and rare (a deploy, a restart, a machine update) and a person asked for it in their own words, so a cap that keeps workers from eating the person's own use has nothing to keep here |
 | A person's own **orchestrator** | **Uses the pool up**: while some token is only past its caps (held, one-at-a-time, retired) but not used up, it runs on the one with the most room (the soonest reset on a tie), and the one-at-a-time rule does not bind it. A token inside the dispatcher's reserve (next section) is used before any of those, and only when no other token passes its caps. Once every token is used up it **stops** with the reason and the next reset on the dashboard; there is no override and no fallback |
 | A token **inside the dispatcher's reserve**, when no other token of the person has room (w971) | A worker or a standing agent is **held** like at any limit (the reason names the buffer and when it lifts); the person's orchestrator runs on it, as it did before; the ops worker runs on the person's other tokens past their caps first and on it only when it is the last one not used up (w1112) |
-| The **dispatcher** | The token `claudeAccounts.dispatcher` pins (w996, "The dispatcher on a vault token" below) and is never held; unpinned, the system payer's pool like an orchestrator (w1078). A pinned token the vault cannot give stops it with the reason |
+| The **dispatcher** | The token `claudeAccounts.dispatcher` pins (w996, "The dispatcher on a vault token" below) and is never held; unpinned, the system payer's pool setting: their own tokens, the one it pins, or the person's it names, never a shared or lent one unless the payer has no enabled Claude token of their own (w1078, w11700). A pinned token the vault cannot give stops it with the reason |
 
 **What a token at the one-at-a-time limit is (w747, relabelled w979).** A token at 95% weekly is not over its cap: it still
 works, one process at a time, until 99%. Under each pooled token the portal's accounts list, `system_status` ("Claude token
@@ -857,12 +904,36 @@ and covered by `server/dispatcherStop.test.ts`:
 - **Then its requests are Blocked** on that token's limit (`Orchestrators.tokenStopBlocked`): a `usage` gate naming the token
   ("vault-lothsahn-1 …EAAA's usage limit"), set as the worker's own, once its turn has ended (asked and finished, or
   interrupted). Blocked, not Queued: a usage limit is a thing, not capacity (docs/orchestrators.md, "Waiting, Queued, Blocked";
-  w1089 keeps Queued for a free place only). The gate clears when the token's owner's pool can serve a worker again
-  (`ownerPoolServes` in `server/index.ts`: some token of that pool is the one `pickPool` would hand a new worker), which is at
-  once when another of the person's tokens has room, else at the reset that frees one. The blocker watch then resumes that worker
+  w1089 keeps Queued for a free place only). The gate clears when an account the waiting request's person may use can serve a
+  worker again (`gateServes` in `server/usageGate.ts`: some token of their pool is the one `pickPool` would hand a new worker),
+  which is at once when another of those tokens has room, else at the reset that frees one. The blocker watch then resumes that worker
   (`resumeGatedWorker`), and since its idle process still runs on the stopped token, `Agents.accountMove` stops it first and the
   message starts a new process in the same conversation on a token with room. A usage gate naming any vault token clears this
-  way (the pool's answer); a usage gate naming another account (an email) still clears when its meters are under 90%.
+  way (the pool's answer), also one rotated, disabled or removed since when the person is known (w11701); a usage gate naming another account (an email) still clears when its meters are under 90%.
+- **Whose pool a usage gate asks (w11701).** The waiting request's person's, as their pool setting picks it (`personPool`: their
+  own, with the shared accounts it offers, or the pool or account they chose), never the named token's owner's. Until w11701 it
+  asked the owner's: ann's worker, stopped on bo's shared account when Claude refused it or it was used up, waited for BO's
+  accounts while ann's own had room, and was started with none to run on when only bo's own-work-only account was free. The
+  gate's end (`until`) is the first reset among the same accounts. The person is the request's (`personForWork`: for work nobody
+  asked for by name, the person `vault.unattributed` bills), or the one the worker its end resumes runs for when that worker
+  holds two people's requests (`Orchestrators.gateWho`). An account not granted to workers, or not to that worker's computer,
+  is no room: the start would only be held again. Someone whose setting offers no
+  account waits, unless another provider has room for them. A gate with no known person asks the owner's pool, as before.
+- **A start no account may serve names the held account from fields, not from the error's text** (w11709). `PoolHeldError.hold`
+  (`PoolHold` in `server/vault.ts`) carries the person the start was for and the held account's label, owner, reason and
+  reset; `forRun` fills it from the pick (`heldReason` in `server/tokenPool.ts`): the account that frees first, one Claude
+  refuses only when there is no other. `Agents.poolBlock` blocks the worker's requests on that account: "vault-ben-1 …nQAA
+  (ben's account) is held and no other account lothsahn's work may use has room: weekly 100% ...". Until w11709 it looked
+  for the person's own pool in the error's words, so a person with only other people's shared accounts, or whose setting is
+  `own-first` or one pinned account, could stay Queued with no row. A setting that leaves no account at all (a pinned
+  account no longer in the vault, or not granted to that computer) has none to name: that message stays Queued with the reason, as does a pair run's.
+  An account not granted to the worker's computer, or that does not open with this vault key, is no room for the gate
+  (`claudePoolFor` with `on`): the start would be held again.
+- **The move to another provider counts the same accounts as the start** (w11711). `Agents.claudePool` asks `claudePoolFor`
+  with `on` for a worker, so an account not granted to workers or to its computer, or that does not open with this vault key,
+  is no room there either. Until then one that did not open still counted (the grants were read since w11696): the gate
+  cleared because another provider had room, the worker came back on Claude, was held, and its request went between Blocked and Working about once a minute. A new worker its start put on another provider
+  is not put back on a full one before its first turn, unless its own is out too.
 - **No new job on the token from the same reading.** A meter at the stop line counts as **inside the dispatcher's reserve**
   (`reserveOf`: `stopWeekly`, `stopSession`), so the token is `pool:reserved`: no worker or standing agent is handed it (they
   move to another token of the person's, or are held when none has room), and the person's own orchestrator still takes it when
@@ -885,8 +956,19 @@ config check refuses the value for the orchestrator. What it changes, each point
   `server/agents.ts`), at each process start; since w5921 a change restarts it between turns (`applyAccountConfig`, above). The entry
   needs no role or machine grant, and does not have to be the dispatcher's person's: the setting is the consent.
 - **Unpinned (w1078).** With no pin (`claudeAccounts.dispatcher` unset, or `"vault"`, which `set_app_config` stores as no key),
-  the dispatcher runs on the system payer's pool (`poolRunEnv` with `identity.systemPayer()`), picked like an orchestrator's.
+  the dispatcher runs on the system payer's pool (`poolRunEnv` with `identity.systemPayer()`).
   Before w1078 it stayed on the token file or the host token.
+- **One rule for the accounts it may use, and Gemini before it waits (w11700).** `Agents.dispatcherAccount` says which Claude
+  tokens those are: the config's pin or pool; else, by the system payer's pool setting, the token it pins, the tokens owned
+  by the person it names, or the payer's own (portal pool and own-first). A token somebody shares or lends is never one of
+  them, except for a payer with no enabled Claude token of their own (a portal on lent ones): then what is shared with them is. A pin
+  to a token no longer shared with the payer gives it none. Its model list, its start (`orchestratorEnv`) and its move and wait (`dispatcherMove`, `dispatcherWait`) all read it.
+  *Why:* on 2026-12-27 a portal's own Claude tokens were all refused while a lent one had room; the list and the start
+  counted the lent one, the move check stopped the dispatcher for it, and its Gemini fallback was never tried. With no room
+  under the rule the list goes on to its Gemini entry (a list with none: w9590's fallback), and it returns to Claude at the
+  next 30-second pass after a token has room. When Gemini cannot run either, the waiting line and alert end with "no
+  fallback was used: gemini-4-neon: <why>". A payer pinned to a Claude account has no Google account by that pin, so there the
+  fallback needs `orchestrator.agySignIn` or a `claudeAccounts.dispatcher` value.
 - **The reserve moves with it** (`reservedCredentials` in `server/secrets.ts`). The 5%-a-day weekly and 20% 5-hour buffer
   (the numbers above, `vault.pool.reservePerDayPercent` / `reserveSessionPercent`) is kept on that token from the next look,
   matched by its fingerprint. So the rule holds on the pinned token: no new worker, standing agent, ops worker or orchestrator while the
@@ -1180,8 +1262,9 @@ with a `PoolHeldError` (`machineRunEnv`, section 4 "No token, no run"); a pool a
 Claude token in the vault at all kept a transition fallback, and a machine with `machines.claudeFromVault` off was outside these
 rules; both are gone.
 A GitHub token missing for the person (`machines.githubFromVault` on) gets a host notice, once per person, machine and day
-(`VaultContext.onGithubMissing`, `hostNotice`), besides the `system_status` line; the run still uses the machine's own gh login,
-so it pushes as that login, not as the person (decision 13.3: a push is not held for a token).
+(`VaultContext.onGithubMissing`, `hostNotice`), besides the `system_status` line; the run is not held (decision 13.3). While
+`machines.githubVaultOnly` is off it still uses the machine's own gh login, so it pushes as that login; on, its gh and push fail
+with a plain message (13.9).
 
 The token person changes only which vault entries a run gets. Who a request is billed to in the ledger, who hears
 about it, and the usage attribution stay as they are.
@@ -1521,10 +1604,10 @@ reached through a GitHub App that account installs, kind `github-app`: [github-a
 |---|---|---|
 | A worker's or standing agent's `gh` and `git push` | the machine's own gh login (on m3: `bryding`) | the request person's `vault-<person>-github` as `GH_TOKEN`, plus the credential helper (section 3) |
 | The daemon's push in `switch_branch`, and its push of a released worker's saved work (w656) | the machine's own login | that worker's person's token, sent with the `switch` / `save_work` message (`githubToken`); an older daemon ignores the field and uses its login |
-| The daemon's fetch for a new sandbox, the base refresh, a branch handover's push (`placeAgain`) | the machine's own login | unchanged: no request is behind them, and the handover pushes another worker's branch |
+| The daemon's fetch for a new sandbox, the base refresh, a branch handover's push (`placeAgain`) | the machine's own login | the daemon's own vault token (w11633, 13.9): no request is behind them |
 | The portal's blocker watch: `ci:` and `pr:` gates (`gh pr view`, the Actions runs) | the portal's own gh login (D7) | on `portal`: the person of the first request waiting on that PR (its requester, or the configured person for unnamed work, section 10) |
 | The portal's ledger sweep, intake's merged-PR reads, a sandbox's PR look, FFBox's PR summary | D7 | on `portal`: the system payer's token (work no request is behind) |
-| The orchestrator-memory push and the public-repo check (`server/memoryGit.ts`, `server/publicGit.ts`) | D7 | unchanged: D7 is the one with write on `ff-orchestrator-memory`, and the public-repo check reads the portal's own account |
+| The orchestrator-memory push and the public-repo check (`server/memoryGit.ts`, `server/publicGit.ts`) | D7 | on `portal`: the system payer's token (w11633). A memory push it is refused is made again on D7 while `machines.githubVaultOnly` is off |
 | A project's cell (`cellMode`, w11565): its base clone's fetch, its memory push, every read of its own | none: a cell's account never gets a GitHub login, and its fetches failed with "could not read Username for 'https://github.com'" | always the cell's own vault, whatever `machines.githubFromVault` says: a GitHub App's token for the repository, else the system payer's `vault-<person>-github` (`server/portalGit.ts`, `GithubTokens.gitAccess`). It goes in the environment of the one git call that talks to GitHub. With no usable token the failure says so; no other login is lent |
 
 **Where a rotated GitHub token is entered (w11565).** Each portal opens its own vault and nothing copies a GitHub entry from
@@ -1643,10 +1726,10 @@ measured from `gh repo list Final-Factory` and the repositories named in this re
   person's own (`share: owner`), as for every vault entry (`eligible`).
 - **None usable** (no entry, disabled, refused, expired): the caller keeps the credential it had before (the machine's
   gh login, D7 for the portal), and `system_status` says so ("no usable vault GitHub token for a workers run on m3 for
-  sam; it uses the machine's own gh login", 24 hours). Not held, unlike a Claude pool: a GitHub token has no capacity to
+  sam", 24 hours); with `machines.githubVaultOnly` on, the call fails instead (13.9). Not held, unlike a Claude pool: a GitHub token has no capacity to
   wait for, and the fallback is what ran until now. *Decision (reasoned):* holding a person's work until a token is rotated
   would stop every push for a typo; the alert is enough while the machine logins stay.
-- **401 (bad credentials, revoked, expired):** the portal's own call that got it is made again on D7 at once; the token is
+- **401 (bad credentials, revoked, expired):** the portal's own call that got it is made again on D7 at once (13.9: only while `machines.githubVaultOnly` is off); the token is
   marked "not used" and no run, push or read gets it until it is rotated (a new fingerprint) or the next probe passes.
 - **403 "Resource not accessible by personal access token":** a permission the token lacks. The portal's read is made
   again on D7 and the token's last error names the call; the token stays in use (other calls may be allowed). A refused
@@ -1701,10 +1784,8 @@ Nothing to install. The token reaches a worker in its launch spec (`spec.env.GH_
 `switch` or `save_work` message, over the authenticated daemon link, as Claude tokens do (section 3): never on disk, never
 in chat, redacted from transcripts and logs by pattern and by value (`addSecretValues`, the daemon learns a pushed one before
 use). A daemon from before w868 ignores `githubToken` and pushes on its own login; its workers get the token anyway (the
-spec is old). Keep each machine's own gh login: the fallback, and the daemon's own fetches (13.1). Each daemon reports that
-login's account and scope names (w1463, never the token; docs/machines.md, "Work that changes `.github/workflows`"), so
-list_machines, the briefs and placement know which machines may push a workflow file; where this switch is on, a person's
-vault token counts in its place for their work.
+spec is old). The daemon's own fetches have a vault token
+too, and a machine's own gh login is only the log-only fallback of 13.9: it is neither reported nor asked for.
 
 ### 13.6 The banner, the vault page and system_status
 
@@ -1784,6 +1865,37 @@ anyone sees is the new line on the vault page.
 `set_app_config machines.githubFromVault false machine: "<id>"` (or `"portal"`, or without `machine` for all): the next
 process start, push or read uses the login it had before. Nothing else to undo: the tokens can stay in the vault, given to
 nobody. To remove one for good: delete its host file, `sudo fff-vm vault-sync`, and revoke it on github.com.
+
+### 13.9 Only the vault: `machines.githubVaultOnly` (w11633)
+
+lothsahn: "We should only use GitHub from the vault". A computer's own `gh` login is its owner's, for their own use: nothing
+signs it out, and nothing of FF Factory's needs it.
+
+- **The daemon's own git and gh** (fetches, clones, clean-up's "is it pushed?" checks, rescue pushes, the bench script, the
+  CI runner installer, the guard's pull request and public-repository checks) run on one vault token. The portal picks it per
+  computer (`GithubTokens.daemonToken`): the person `vault.unattributed.intake` names (default `lothsahn`), else the system
+  payer. It goes to the daemon as `own_github` after its hello and when it changes (looked at every minute and at each vault
+  change), is kept in memory only, and reaches git as `GH_TOKEN` plus a credential helper (`machine/vaultGithub.ts`,
+  `server/safeGit.ts` `setNetGitEnv`). It is never lent to a run. A project's child daemon gets its own project's, from that
+  project's portal.
+- **No usable vault token.** `machines.githubVaultOnly` decides, per computer or for all; its key `portal` is for the portal's
+  own calls:
+  - **off (the default): log only.** The computer's own login answers as before, and the log says once per kind of call what
+    would have been refused. Each such line ends in `(log only, w11633)`: grep the daemon logs and the portal's journal for it.
+  - **on: refused.** The call fails with "FF Factory has no usable GitHub token in its vault for this, …", its line ends in
+    `(refused, w11633)`, and gh is given a placeholder token so it never looks in the keyring. Public repositories still
+    fetch: git asks for a login only after a 401.
+- **Switching it on:** first a day with no `(log only, w11633)` line on that computer, then
+  `set_app_config machines.githubVaultOnly true machine: "<id>"`. Back: `false`; it takes effect within a minute.
+- **Limits.**
+  - A daemon that starts while its portal is down waits up to 30 s for the first token, then goes on as "log only": the switch
+    is not kept on disk.
+  - The daemon's git makes no second try on the computer's login when its vault token lacks a repository. The portal's own
+    calls do, while the switch is off.
+  - A project's child daemon with `childGithubMode` on lends no login whatever this switch says (docs/multi-project.md 3.2).
+  - The ops worker's GitHub jobs run in the portal on the job's person's vault token (`ops_github`, w11641;
+    [ops-worker.md](ops-worker.md#git-and-github-jobs-w1869)), so the switch's `portal` key covers them.
+  - The deploy and set-up scripts take the vault's token first and keep the computer's login as a logged fallback (13.10).
 
 ## Decisions
 
@@ -1944,6 +2056,63 @@ from then get it.
 
 **Cut a machine off:** `sudo fffctl machine-credential revoke <id>` (or ✕ beside it in the dialog). Its link drops
 within 20 s; its sandboxes and sessions stay for when it is enrolled again.
+
+### 13.10 The deploy and set-up scripts (w11642)
+
+The scripts that deploy the portal and set a portal or a project up run beside a portal that may be down, so they open its
+vault themselves (`server/deployToken.ts`, read-only) and take the token of the person of 13.9: the one
+`vault.unattributed.intake` names, else the system payer. Each GitHub call is one *step*: `githubStep` (`server/githubStep.ts`)
+in TypeScript, `github_step` (`deploy/vm/guest/lib.sh`) in the VM's scripts, `GitHubStep` in `scripts/update-steps.ps1`.
+
+| Script | Steps |
+|---|---|
+| `fff-update` (the VM's portal deploy) | `app: first clone`, `app: fetch into the first clone`, `app: clone again`, `app: fetch into the new clone`, `app: fetch` |
+| `fff-base-refresh`, `fffctl base-clone` | `base: fetch`, `base: first clone` |
+| `scripts/update-steps.ps1` (a portal on Windows) | `portal: look for the new name`, `portal: git fetch`, `portal: git pull` |
+| `scripts/instance/update-all.ts` | `<instance>: git fetch`, `updater: git fetch` |
+| `scripts/instance/new.ts` | `new instance: clone ff-factory`, `new instance: clone the project's base` |
+| `server/setup.ts` | `setup: clone the base`, `setup: fetch the base`, `setup: check out the base` (LFS) |
+
+**A deploy never depends on the vault.** A step runs with the vault's token first. When there is none (vault locked,
+unreadable, damaged, slow over 20 s, no token, a release too old or too broken to read it), or the command fails with it, the
+same command runs once more with the login the computer has. Both are logged, with the reason. `machines.githubVaultOnly`
+(13.9) does not apply to these scripts: with it on and the vault locked, no deploy could bring the fix.
+
+**The token is in the environment of that one git command only**: not in an argument, a file, a log line or a trace. The
+script gets it from `deployToken.ts` over file descriptor 3; run by hand, that program prints no token.
+
+**Reading a log.** Every line has `github login: <step>:` and ends in `(w11642)`:
+
+| Line says | Meaning |
+|---|---|
+| `vault token <name …last4>` | GitHub asked for a login and took the vault's token |
+| `no login asked for (a public repository); vault token … was ready` | GitHub asked for none. ff-factory is public, so `app:` steps say this |
+| `FALLBACK to this computer's own login: <why>` | the vault token was missing, refused (`GitHub refused vault token …`) or the command failed with it. The next line says what then answered |
+| `this computer's own login` | the fallback worked |
+| `failed with this computer's own login too` | the step failed; the script's own error follows |
+
+(The VM's scripts write "machine" for "computer".) In the VM: `journalctl -u fff-update -u fff-base-refresh | grep w11642`.
+With `portal_logs`, search for `w11642` in two sources: `updater` for the `app:` steps and `base_refresh` for `base: fetch`
+(`journal` does not include it).
+
+A deploy starts with the scripts the deploy before it installed, then runs the new release's own `install.sh`, which fetches
+once more with the new scripts. So the deploy that brought w11642 (2026-12-27, a3097fa) wrote one `app: fetch`: `FALLBACK …: no
+current release that can read the vault`, since the release still running was older, then `no login asked for (a public
+repository)`, so no login was used. From the next deploy on, `app:` steps can read the vault. They still prove little, as
+ff-factory is public. The proof is `base: fetch`: the game's repository is private, so `vault token …` there means GitHub took
+the vault's token. A portal with no base clone (`fffctl base-clone remove`) writes no such line.
+
+**A new portal has no vault yet.** Its first clones say `FALLBACK …: first-time set-up: …` and use the login the computer has:
+in the VM the one `fffctl gh-login` gives it (the installer asks for it, deploy/vm/RUNBOOK.md); elsewhere the person's `gh auth login`.
+A public repository needs none. Then add a GitHub token on the new portal's Token vault page: every later step takes it by
+itself. `scripts/instance/new.ts --vault-from <config.json>` takes the token of a portal already on this computer instead;
+without a login for a private base, let `new.ts` finish, add the token, then run `FFSB_CONFIG=<config.json> node server/setup.ts`.
+
+**A new use of a computer's own login fails `npm test`**: `scripts/deployLogin.test.ts` reads these scripts and lists the
+allowed exceptions, each with its reason (`fffctl gh-login`, `scripts/republish-public.ps1`, ...).
+
+**Taking the fallback out** is a later change, once a real deploy's log shows the vault token used and no `FALLBACK`. First-time
+set-up must keep a way in without a vault.
 
 ## 14. Secrets in what the portal keeps, and the scrub (w1584)
 
@@ -2184,7 +2353,8 @@ how it was read: pools (`Vault.pools`, system_status, `fffctl vault list`) liste
   pool, and system_status has one line per pool that holds one, marking the sign-in the coordinators run on. Metadata
   only: no value leaves the vault through either.
 - `orchestrator.agySignIn` takes `vault:<entry name>`, `pool:<login>` (the oldest sign-in that person owns; never someone
-  else's shared one) or the bare name. `Vault.agyForPin` reads it for every coordinator (`coordinatorAgyEnv`).
+  else's shared one) or the bare name. `Vault.agyForPin` reads it for every coordinator (`coordinatorAgyEnv`); since w11696
+  that is the dispatcher and people on the portal pool, and a person who chose a pool runs on that pool's Google account.
 - Nothing migrates: the live file needed no change, so the deploy rewrites no byte of it, and a rollback reads it as
   before (tested on a copy of the live layout, `server/vaultSubscriptions.test.ts`). The live setting stays `agy-ben`, and
   `agy-ben` keeps `share: anyone`. Routing is unchanged: every coordinator on Gemini still runs on Ben's sign-in, and a
@@ -2245,6 +2415,14 @@ removes the entry from the cell with the next push, so its members stop there: a
 person's orchestrator or worker already running on it (`Vault.gone`) is stopped between turns; a turn under way finishes. So an owner who joins another project lends
 their `owner` entries to its members by default: they switch that project off to keep them out.
 
+**A rotated entry is the same account (w11675).** A process keeps the key of the value it started with (`SessionInfo.account`),
+while the entry gets a new value by itself whenever the hub's quota check saves Google's refreshed sign-in, and a cell gets it
+with the next push. Each entry therefore keeps the fingerprints of its earlier values (`former`: hash prefixes, at most 2000,
+in no listing), and every comparison of a process with an entry goes through `Vault.currentKey`, `keyNow` or `accountEntry`,
+never through `fingerprint` alone. So a rotation restarts nobody; removing or disabling the entry, ending its lending, or a
+Google sign-in no longer shared with the person still does, between turns. A process on an earlier value restarts on the new
+one only after a turn was refused. Changing the entry's email makes it another account: its earlier values are forgotten.
+
 Three things take an entry out: its **owner's own switch** for that project (any project, one they hold no role in included), the
 **admin's limit** on the project (`ProjectRecord.pool`: `off`, or an `allowlist` of entry names), and, for a cell on another
 machine, the entry's **machines** grant. The rest of this section is how it works, and why it was built.
@@ -2258,7 +2436,7 @@ means `claude`, so an older hub's push reads as before), the cell checks the bun
 `AGY_BUNDLE_MAX`, where a Claude token keeps its 4096 limit) and keeps it as an `antigravity` entry with `fromHub`, and the
 cell's agy runs (`Vault.agyFor`, config `agentProvider`) take it like one signed in there. So Ben signs in to Google once, on
 the hub, and the project cells (Wingman) run on it. Like a Claude entry it serves every member of the
-project it is lent to (w10805); before, an `owner` sign-in served only its owner's sessions there. A cell on code older than w8912 refuses a push
+project it is lent to who is on the portal pool (w10805, w11685); before, an `owner` sign-in served only its owner's sessions there. A cell on code older than w8912 refuses a push
 carrying one (a bundle is over its 4096 limit) and keeps what it had until it updates.
 
 **What goes where** (`server/claudeLending.ts`, `Vault.lendable`, `Vault.syncFromHub`):

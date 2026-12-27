@@ -158,7 +158,7 @@ it is (below). Tests: `server/unitySlots.test.ts` (`callerGone`, a real wrapper 
 `run_in_background`), and a run's time in the slot queue counts toward it: on LothDesktop, 2026-11-17, w4488's player
 build queued 1 h 50 min and its task was killed 10 min into the build (r290). `run --detach` starts the same `run` as a
 process of its own (`detached`: its own session and process group, so a kill of the task's group misses it, and no caller
-watch), its output appended to `--log` (default `$TMPDIR/unity-slot-<id>.log`), and returns at once with the job id.
+watch: a keeper process, w11619, is its parent until it ends), its output appended to `--log` (default `$TMPDIR/unity-slot-<id>.log`), and returns at once with the job id.
 The job writes `job-<id>.json` (pid, label, log, session) and, when it ends, `job-<id>.exit.json` (the command's exit
 code) in `<TMPDIR>/unity-slot-jobs` when `TMPDIR` is the agent's own `ffa-<session>` temp folder (w5616: a folder its slot
 owns), else in `jobs/` of the slot mailbox. `unity-slot wait <id>` looks in the session's folder first, then in `jobs/`
@@ -168,6 +168,13 @@ The job keeps the worker's environment (`FF_SESSION_ID`), so `ff-leftovers end` 
 process of the worker's; a bench ticket it holds still wants the worker busy (a background `wait`, or a turn: w3715).
 Test: `server/unitySlots.test.ts` ("w4740: run --detach survives its task being killed while it queues": a real queue,
 the task's process group SIGKILLed, then `wait` returns the command's output and exit code twice).
+
+**The keeper** (w11619): `run --detach` and `acquire` start `unity-slot __keep ...`, detached, which starts the real job and
+waits for it. On Windows node ends every child it did not start `detached` when it exits (libuv's kill-on-close job object;
+`unref()` does not change that), and a `detached` child has no console, so what it starts leaks `OpenConsole.exe` (w11317).
+From w11317's fix (#2722, 2026-12-25) to w11619 each detached run on Windows died with the call that started it. The keeper
+is also the live owner the build reaper looks for. Test: `machine/w11619UnitySlotCli.test.ts`, on all three OSes.
+`--help` or `-h` anywhere before the `--`, on any subcommand, prints the usage and takes no slot.
 
 **The queue** (`assess`):
 
@@ -466,7 +473,7 @@ node cannot take the OS file locks the queue lives on):
 **The daemon and the agent host run only a trusted copy** (w5572, from w5542's audit): the tickets they take themselves
 (a timed run's exclusive ticket, an editor's boot ticket, the editor bench gate's shared ones) run the game repo's master
 `bench_queue.py`, kept in the daemon's folder at `<appDir>/trusted/bench/bench_queue.py`, which no worker can write
-(`machine/benchQueue.ts` trustedBenchTicket, refreshTrustedBench). It is fetched with `gh api` (the machine's gh login,
+(`machine/benchQueue.ts` trustedBenchTicket, refreshTrustedBench). It is fetched with `gh api` (the daemon's vault token, w11633,
 else a GitHub App token the portal gave the daemon) when missing or older than 10 minutes, a failed fetch keeping the copy
 it had, and runs under `python -s`, no `PYTHON*` setting, a PATH with no worker-root folder, its own folder as working
 directory and `core.fsmonitor=false` for the git it runs in a sandbox. Before it, they took the sandbox copy of the
@@ -607,9 +614,22 @@ w1832), the daemon:
   daemon.json `benchQuiet` "warn" only logs what it would pause (stage 1, #1862), "off" turns it off. Why: during
   w7664's turn on LothDesktop other sessions' cargo, clippy, a build.sh and a release ffu-server ran beside the timing
   (w7719); BEAST's log-only day (2026-12-03) would have paused up to 67 processes of 10 sessions in one turn.
+- **The nightly play tests' players go first** (w11662, `machine/nightlyPlayers.ts`, Windows only). While a "nightly battery"
+  ticket is held, the daemon raises the `finalfactory.exe` processes below that ticket's owner from Normal to AboveNormal,
+  looking every 5 s, and puts any that outlive the night back to Normal. It touches no other process: builds stay at
+  Normal (lothsahn, w10397), the 15-minute cap is unchanged, CI goes on. Why priority and not longer pauses, measured on
+  LothDesktop, 2026-12-27 04:34 to 07:14Z (17 ten-minute samples, 15 with a process list): CPU 86% busy on average;
+  the players 10.8% of the machine, Defender 8.0%, Unity and bcl 7.4%, dwm 4.1%, Rust build tools 4.5%, PowerShell 3.2%,
+  git 1.5%, all other named ones about 4%. The lists name the top 8 only, so about 42 points are unnamed (short-lived
+  processes, CI's among them). At least one build tool was paused for the whole 167 minutes, and four
+  sessions had one paused for 110 to 166 of them, so longer pauses would cost builds more and leave most of the load.
+  Priority does not help a player that waits for the disk. When the ticket ends, daemon.log says "nightly players:
+  <ticket>: over after N min", how many it raised, and how long each session had a build tool paused.
 - **writes down what ran beside a timed turn (w11514)**: `machine/benchOverlap.ts` keeps
   `<root>/daemon/bench.queue/<ticket>/overlap.json`: the builds that ran (past the cap, or a person's, which is never
-  paused), the CI jobs that ran, each with its times and why, and the times nobody looked (over 60 s, a daemon restart). The
+  paused), the CI jobs that ran, each with its times and why, and the times nobody looked (over 60 s, a daemon restart).
+  An installed FFU server of no session (biscuit's `ffu-world` services, `<worker root>/ffu-world[-ff1]/bin/ffu-server`) runs beside every turn alike:
+  the result names it as a standing server and does not call the turn disturbed for it (`standingServer`). The
   game repo's `bench_queue.py` prints it in the turn's result ("quiet to its end", "NOT QUIET: ...", "NOT RECORDED ..."), and
   a `timed_run` has it in its summary, `contention.txt` and `run.json` (`beside`). In a turn's last 5 minutes the daemon also
   tells the queue what the turn holds back (`bench_queue.py limits --held`, `machine/benchHeldBack.ts`), so paused builds and
@@ -821,6 +841,16 @@ gone when its pid is missing from the listing (Windows keeps a dead parent's pid
 wrapper (the daemon's `unitySlots.ts run` or the game repo's `unity_slot.py run`), the owner is the wrapper's own parent
 (w1874): a wrapper left under init with nobody makes its build an orphan.
 
+**Only time with free CPU counts** (w10397). On 2026-12-26 a healthy build on LothDesktop (pid 487108, a computer at 100%
+CPU) was ended after "no log or CPU progress for 30 min": it was starved, not hung. So every "no progress" and "log silent"
+time below adds up only the spans between two looks in which the computer had CPU to spare: at least one whole core and 10%
+of all cores idle (`FREE_CPU_SHARE`, a guess; `os.cpus()`, the same on Windows, macOS and Linux), when any process that wants
+a core gets one whatever its priority. A span whose reading is missing (the computer's, or that of any process of the build)
+counts nothing. Spans add up over busy times between them, and progress starts the count again, so a hung build still ends
+once the computer has been free for that long in all. On a computer that is never free a build whose owner is alive is not
+ended; every 10 min the log says `unity reaper: … used N core(s) with all it started over … while the computer had N of N
+cores free`, which is also the measure of what a build gets under load. The 90 min for an orphan is by the clock.
+
 | The build | Ended when |
 |---|---|
 | owner gone (seen by two looks in a row) | no progress for 10 min, or running 90 min whatever it does |
@@ -860,8 +890,8 @@ and temp folders that ended in success), the longest silence was 592 s, Bee's `G
 of the player) printing nothing between `[497/500 10s]` and `[498/500 602s]`; next 469 s (the same step) and 266 s
 (`BuildPlayerDataGenerator`). Unity's log has no clock, so Bee's own clock in its progress lines bounds each silence. 10 min
 of silent log with an idle tree is past that, and a Burst step keeps its CPU busy; 20 min (2x) covers a slower machine's Burst
-and a hang that spins. The log rule reads the log's write time, so a daemon restart does not delay it; the 10 min rule counts
-from the daemon's first sight. Windows and Mac build logs were not measured (none on biscuit).
+and a hang that spins. Both rules count from the daemon's
+first sight (w10397: what CPU the build could get before is not known). Windows and Mac build logs were not measured (none on biscuit).
 Daemons of protocol 9 and later (`BATCH_CLEAR_PROTOCOL`); the portal refuses it for an older one, which would take an unknown
 action for a start of the editor. Tests: `server/unityReaper.test.ts` (the two cases of 2026-10-09 end; an interactive editor,
 a non-sandbox project, an alive and progressing owner, a busy-but-silent build, a young build and a progressing orphan stay;

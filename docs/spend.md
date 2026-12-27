@@ -668,13 +668,23 @@ report's): one call is one assistant message id, its context is input + cache re
 
 The split above is now recorded live, so a pilot can be judged against it. Each agent's `ContextMeter` (shared/spend.ts)
 charges each model call's list-price dollars to the phase the session is in when the call runs. A tool use then moves the phase
-for the next call, in one direction only (`nextPhase`):
+for the next call, forward only up to the first push (`nextPhase`, `PhaseTracker`):
 
 - **research** until the first Edit, MultiEdit, Write, NotebookEdit or Unity script edit;
 - **implementing** until the first `git push`, `ff-pr push` or `gh pr create` (Bash or PowerShell);
-- **after the first push** from then on.
+- **after the first push** while it works on that pull request;
+- **after its merge or on another PR** (`other-pr`, w11699) once a merge of it goes through (`ff-pr merge`, `gh pr merge`, by their
+  result) or a command goes to another branch (a branch made or switched to, `ffu-slot take --branch`, `switch_branch`, a push of
+  another branch). Back on the first branch before its merge, it is after the first push again (`PhaseTracker`). The part spent on a
+  later pull request after that one's own push is also kept as `otherPushed`, which the CI scoreboard counts as that one's.
 
-The call that makes the edit or the push is charged to the phase before it. Each push is counted. A worker's turns land in its
+**w11699 changed the counting, not the work.** Before it, everything after a session's first push was "after the first push", so an
+after-push share from before the deploy (60% and 56% below) reads high and does not compare with one from after it. The portal
+keeps only the dollars by phase and day, not the commands, so stored days cannot be recounted; `scripts/worker-calls.ts` counts a
+computer's own transcripts by the new rule. Not seen: a merge FF Factory made while the session slept (until its next branch), and
+a move to a second clone that names no branch.
+
+The call that makes the edit, the push or the move is charged to the phase before it. Each push is counted. A worker's turns land in its
 session and in the requests it served (`phaseDays`, by UTC day, split like its dollars). Only workers are counted; orchestrators,
 ops and standing agents are not.
 
@@ -941,13 +951,16 @@ and S1 then passed 1/1 ($0.21) and 5/5 here.
 
 ## Transcripts: how long they are kept
 
+**With no time limit** (w11647, lothsahn: "Keep all transcript text, though"): nothing deletes a chat unless `dataGuard.deleteChats` is set
+to `true`, which is no default anywhere. The rest of this section is what that setting would do.
+
 **Seven days after the request closes**, a request that is open keeps them as long as it is open, a reopened request keeps them again.
 (Lothsahn's note said "at least 7 days"; counting from the close rather than from the last write means a long request's
 first worker is not pruned while the request still runs, and a short one is kept a week after it ended. `dataGuard.retainDays`.)
 A session that served several requests is kept until the last of them is past it. A personal orchestrator's, the dispatcher's and
 the ops worker's own conversations are never pruned (they are the chat). Before this change nothing pruned a transcript at all; only
 `delete_sandbox` and the dashboard's delete removed one with its session, and `SessionManager.remove` now leaves the
-transcript on disk while its retention runs (`keepTranscript`); the guard deletes it when it ends. The cost record never goes with a
+transcript on disk (`keepTranscript`); the guard deletes it at its first pass after its retention ended, at any disk level. The cost record never goes with a
 transcript: `data/spend.json` keeps requests (with their title, kind and close time) and sessions, 1 to 2 KB each.
 
 ## The data guard (server/dataGuard.ts)
@@ -960,6 +973,45 @@ Runs 3 minutes after the portal starts and every `dataGuard.everyMinutes` (60). 
 | from 50% | compresses (gzip -9, written beside, read back and compared, then the plain file removed; about 1 MB at a time, w11540) every transcript idle for a day (`gzipIdleHours`), biggest first | lossless; the store reads `.gz` (and search, and `agent_transcript`) and a session that is resumed gets its plain file back first. Compression is cheap, and it runs well before pressure. |
 | from 75% (`pruneAtUsedPercent`) | deletes transcripts whose retention has ended, oldest first, until the disk is 5 points below 75% | only past the 7 days; never a running session's; never one that belongs to an open request |
 | from 90% (`alertAtUsedPercent`) | if that was not enough, says so: the log and a host notice to the owner, at most once a day, with what it could free and what sits inside the window | it never deletes inside the window: a person decides (a bigger disk, a shorter `dataGuard.retainDays`) |
+
+A chat whose session was removed goes once its retention ended **at any disk level**, so raising `pruneAtUsedPercent` alone does not
+keep every chat. A chat of an open request or of a worker whose card waits for a person never goes.
+
+**Settings** (w11603). `set_app_config` sets these in the portal it is called in (each portal has its own), from the next pass on, with no
+restart; `null` is the default again. The other values are read from `config.json` at the start.
+
+| Key | Default | |
+|---|---|---|
+| `dataGuard.deleteChats` | `false` | no chat and no picture is deleted by the guard, on either path, however full the disk; it still compresses and still tells from 90%. Only `true` lets it delete. |
+| `dataGuard.retainDays` | 7 | 1 to 3650 |
+| `dataGuard.pruneAtUsedPercent` | 75 | from `gzipAtUsedPercent` to 98 |
+| `dataGuard.movePauseDays` | 14 | the pause below, 0 to 60; 0 ends it now |
+
+**While a project moves to its own portal** (server/moveHold.ts) nothing is deleted either, in both portals, from the first pass after a
+start and with no setting. On 2026-12-26 Final Factory's guard deleted 1,550 chats with their pictures the day after the split, while its
+files were still being copied. Nothing ever says a move is over (a rollback stays possible while its backup is there), so the pause runs
+`movePauseDays` from the move's last step and always ends by itself. The steps: the split (its marker in the main portal, a rollback
+removes it; the hub's word of it in the project's), a split under way, and in the project's portal the last copying of files. A step whose
+time cannot be read counts from when the portal first saw it (`data/data-guard.json`). Every pass logs the pause, its end and what would
+go without it; the owners are told once per step; the 90% notice goes on and says that deleting is paused. When the pause ends, chats past
+their retention go only where `deleteChats` is `true`, those restored from a backup too.
+
+**What it deleted.** Every pass logs one line:
+
+```
+data guard: prune at 84% used; deleted 3 chat(s) and 12 picture(s) (5.1 MB); compressed 0 transcript(s) (0 MB to 0 MB)
+```
+
+and each chat is one line of `data/data-guard-deleted.jsonl`, written just before the files go (so a line whose files are still there is a
+deletion that did not finish; it is tried again): `at` (the pass), `id` (the session), `bytes` (its transcript as stored), `pictures` (the
+file names it had under `data/uploads/<id>/`), `pictureBytes`, and `kept` (pictures that stayed). A chat may have several lines, the last
+one counts. At 5 MB the file becomes `data-guard-deleted.jsonl.1`, replacing the one before. A missing chat in neither file was not
+deleted by the guard since w11603: before it, nothing was recorded.
+
+**Pictures still named** stay when their chat goes: by an open or stalled request, a waiting card or open question, or any orchestrator's,
+standing agent's or ops worker's chat (read about 1 MB at a time, and only when a chat with pictures is due). If one of those chats cannot be
+read, chats with pictures stay until it can, and the log says which one. The rule for large files (docs/retention.md) is
+one of its own and still applies to what stayed.
 
 The percentages are guesses: nothing in the portal's data says what a good number is, and the disk is 95 GB. They rest on
 (measured) beast's own Claude Code transcripts, which are the nearest thing to the portal's on hand: **0.26 GB a day**
@@ -974,7 +1026,7 @@ node scripts/transcript-footprint.ts <data dir>
 
 prints today's size, the bytes written per UTC day (exact, by each line's own time), the mean of the last full days, the
 projection at 7 days and the gzip ratio on a sample. `spend_report footprint:true` and the Spend tab show the same, less exactly
-(file birth time). Set the three percentages in `config.json` as `dataGuard`; the defaults are 50 / 75 / 90, 7 days, 24 h, 60 min.
+(file birth time). The defaults are 50 / 75 / 90, 7 days, 24 h, 60 min.
 
 ## Backfill
 

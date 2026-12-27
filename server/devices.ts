@@ -2,13 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type http from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { checkArray, generationPath, readJsonDurable, writeJsonDurable } from './durable.ts';
+import { checkArray, generationPath, readJsonCached, readJsonDurable, writeJsonDurable } from './durable.ts';
 import { fileKey, forgetKey } from './fileStamps.ts';
 
 /**
  * Device approval (docs/identity.md, "Device approval"; owners: "Owner device approval", w5524): with config `deviceApproval` "members", a member's right password
  * on a browser an owner has not approved for them opens no session; the login waits as a request an owner approves or
- * denies in the portal. A browser is known by a random 256-bit id in its own cookie (ffsb_device); only the id's SHA-256 is
+ * denies in the portal. A browser is known by a random 256-bit id in its own cookie (ffsb_device; __Host-ffsb_device over HTTPS); only the id's SHA-256 is
  * kept (data/devices.json), per login, so one browser shared by two people is approved for each of them separately. A
  * one-time set-password link approves the browser that redeems it: the owner minted the link for that person.
  */
@@ -36,6 +36,30 @@ export function ownerDeviceApprovalAnswer(before: unknown, after: unknown, endSe
 
 export const OWNER_DEVICE_APPROVAL_DEFAULT: OwnerDeviceApproval = 'advisory';
 export const DEVICE_COOKIE = 'ffsb_device';
+/**
+ * The name a cookie goes by over HTTPS (w10947): with the __Host- prefix a browser takes it only from this exact host, over
+ * HTTPS, for "/" and with no Domain, so another name under the same tailnet domain cannot plant one here. The prefix needs
+ * Secure, so over plain HTTP (a portal on this computer, the probe) the plain name stays.
+ */
+export const hostCookie = (name: string) => `__Host-${name}`;
+
+/**
+ * A 64-hex cookie's value. Over HTTPS only the __Host- name counts: the plain one may have been planted. That name is also
+ * read when the request does not say it came over HTTPS (a proxy that left the header out): only HTTPS could have set it.
+ */
+export function readCookie(req: http.IncomingMessage, name: string, https: boolean): string | undefined {
+  return plainCookie(req, hostCookie(name)) ?? (https ? undefined : plainCookie(req, name));
+}
+
+/** A 64-hex cookie's value under exactly this name. */
+export function plainCookie(req: http.IncomingMessage, name: string): string | undefined {
+  return new RegExp(`(?:^|;\\s*)${name}=([a-f0-9]{64})(?=;|\\s|$)`).exec(req.headers.cookie ?? '')?.[1];
+}
+
+export function cookieLine(name: string, value: string, https: boolean, maxAgeS: number): string {
+  return `${https ? hostCookie(name) : name}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeS}${https ? '; Secure' : ''}`;
+}
+
 /** Browsers cap a cookie's life at 400 days. */
 const DEVICE_COOKIE_MAX_AGE_S = 400 * 24 * 3600;
 /** A request nobody answered is dropped after a week; a refusal is remembered for 30 days, then the browser may ask again. */
@@ -250,13 +274,54 @@ export class DeviceLog {
   }
 }
 
+/**
+ * The browsers each login signed in from (w10947, data/signed-in-browsers.json): the sign-in's per-username backoff does not
+ * hold them. It is no approval (devices.json is), and holds only SHA-256s. A new password, or an owner's refusal, forgets.
+ */
+type SignedInBrowser = { username: string; sha256: string; at: string };
+const BROWSERS_PER_LOGIN = 50;
+
+export class SignedInBrowsers {
+  private readonly file: string;
+
+  constructor(dataDir: string) {
+    this.file = path.join(dataDir, 'signed-in-browsers.json');
+  }
+
+  private all(now = Date.now()): SignedInBrowser[] {
+    return (readJsonCached<SignedInBrowser[]>(this.file, { check: checkArray }) ?? []).filter((b) => now - Date.parse(b.at) < DEVICE_COOKIE_MAX_AGE_S * 1000);
+  }
+
+  private latest() {
+    forgetKey(this.file);
+    return this.all();
+  }
+
+  has(username: string, sha256: string): boolean {
+    return this.all().some((b) => b.username === username && b.sha256 === sha256);
+  }
+
+  add(username: string, sha256: string) {
+    const all = this.latest();
+    const theirs = all.filter((b) => b.username === username && b.sha256 !== sha256).slice(1 - BROWSERS_PER_LOGIN);
+    writeJsonDurable(this.file, [...all.filter((b) => b.username !== username), ...theirs, { username, sha256, at: new Date().toISOString() }]);
+  }
+
+  /** Forget one browser of a login, or all of them. */
+  forget(username: string, sha256?: string) {
+    const all = this.latest();
+    const keep = all.filter((b) => b.username !== username || (sha256 !== undefined && b.sha256 !== sha256));
+    if (keep.length !== all.length) writeJsonDurable(this.file, keep);
+  }
+}
+
 /** A browser's device id from its cookie, if it sent a well-formed one. */
-export function deviceId(req: http.IncomingMessage): string | undefined {
-  return new RegExp(`(?:^|;\\s*)${DEVICE_COOKIE}=([a-f0-9]{64})`).exec(req.headers.cookie ?? '')?.[1];
+export function deviceId(req: http.IncomingMessage, https: boolean): string | undefined {
+  return readCookie(req, DEVICE_COOKIE, https);
 }
 
 export const newDeviceId = () => randomBytes(32).toString('hex');
 
 export function deviceCookie(id: string, secure: boolean) {
-  return `${DEVICE_COOKIE}=${id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${DEVICE_COOKIE_MAX_AGE_S}${secure ? '; Secure' : ''}`;
+  return cookieLine(DEVICE_COOKIE, id, secure, DEVICE_COOKIE_MAX_AGE_S);
 }

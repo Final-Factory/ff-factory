@@ -184,7 +184,7 @@ function poolSection() {
   } catch {
     // no state file
   }
-  const live = (fp: string) => liveOnAccount(sessions, `token:${fp}`);
+  const live = (fp: string) => liveOnAccount(sessions, `token:${fp}`, undefined, vault.keyNow());
   const pools = vault.pools({ usageOf: (fp) => usageFile.entries?.[`token:${fp}`]?.usage, liveOn: (fp) => live(fp), limits: () => poolLimits(cfg), reservedFor: (fp) => (reservedCredentials(cfg, { vault }).some((c) => c.key === `token:${fp}`) ? 'the dispatcher' : undefined) });
   // A Claude entry with no owner is in nobody's pool: the portal no longer hands out a shared Claude token (w739).
   const orphans = vault.list().filter((e) => e.kind === 'claude' && !e.disabled && !e.owner);

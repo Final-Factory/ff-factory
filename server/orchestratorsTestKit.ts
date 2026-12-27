@@ -1,11 +1,11 @@
 // The helpers of the orchestrator tests (w5826): server/orchestrators*.test.ts, split out of one orchestrators.test.ts of
 // 334 tests that took 481 s on a Windows runner, so node --test runs and shards them as separate files.
+import { tmpDir } from './testTmp.ts';
 import { onPage } from './prefSource.ts';
 import { z } from 'zod';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { Store } from './store.ts';
 import { promptText, reportClip, SessionManager, setQueryForTesting, type SessionHandle } from './sessions.ts';
@@ -116,10 +116,10 @@ export async function untilTurns(what: string, cond: () => boolean, turns = 500)
   }
 }
 
-export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number; autoDispatch?: 'off' | 'shadow' | 'live'; portalOnly?: boolean } = {}) {
+export function setup(t: { after: (fn: () => void | Promise<void>) => void }, opts: { legacy?: boolean; notify?: boolean; people?: UserInfo[]; hostAlpha?: boolean; gatherMs?: number; autoDispatch?: 'off' | 'shadow' | 'live'; portalOnly?: boolean; project?: string; cardReview?: 'off' | 'log' | 'on' } = {}) {
   useFakeVault();
   t.after(() => setVaultContext(undefined));
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-orch-'));
+  const dir = tmpDir('ffsb-orch-');
   const cfg = {
     dataDir: dir,
     sandboxRoot: dir,
@@ -134,7 +134,10 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
     orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: opts.notify ?? true, autoDispatch: opts.autoDispatch ?? 'shadow' },
     worker: { permissionMode: 'bypassPermissions', effort: 'low' },
     unity: {},
+    // w11569: production reviews cards; the tests about something else see them as they are raised.
+    cardReview: opts.cardReview ?? 'off',
     ...(opts.portalOnly ? { hub: { finalFactoryCell: true } } : {}),
+    ...(opts.project ? { cellMode: { project: opts.project, hubPeer: 'loopback', secretFile: path.join(dir, 'cell-secret') } } : {}),
   } as unknown as Config;
   if (opts.legacy) {
     // The one shared orchestrator from before, with a conversation and the global heartbeat.
@@ -151,6 +154,7 @@ export function setup(t: { after: (fn: () => void | Promise<void>) => void }, op
   agents.boot();
   // Notices to the dispatcher gather 1.5 s in production; 100 ms here, unless a test is about the gathering.
   (agents.orchestrators as unknown as { d: { gatherMs: number } }).d.gatherMs = opts.gatherMs ?? 100;
+  (agents.orchestrators as unknown as { d: { cardReviewGatherMs: number } }).d.cardReviewGatherMs = 30;
   /** Run first at the end (a machine's daemon goes before the portal's folder). */
   const closers: (() => Promise<void>)[] = [];
   t.after(async () => {
@@ -396,7 +400,7 @@ export function gateRefs(w: WorkItem): string[] {
 export const LOTH_TOKEN = 'vault-lothsahn-1 …EAAA';
 export const POOL_HELD_UNTIL = '2026-10-12T12:50:00.000Z';
 
-/** Lothsahn's pool as the usage gate reads it (index.ts gatePools): held until 12:50Z, or serving. */
+/** Lothsahn's pool as the usage gate reads it (index.ts gateFacts): held until 12:50Z, or serving. */
 export function lothPool() {
   const pool = { serving: false };
   const pools = (): [string, GatePoolToken[]][] => [
@@ -414,7 +418,7 @@ export function heldVault(t: { after: (fn: () => void) => void }) {
     vault: {
       forRun: ((run: { userId?: string }, o: { claude: boolean }) =>
         held.on && o.claude
-          ? { env: {}, problems: [], claudeHold: { why: 'every token is at a limit (vault-lothsahn-1: 5-hour 92% (>= 80): held until Mon 12:50Z): the first frees up Mon 12:50Z', next: POOL_HELD_UNTIL } }
+          ? { env: {}, problems: [], claudeHold: { why: 'every token is at a limit (vault-lothsahn-1: 5-hour 92% (>= 80): held until Mon 12:50Z): the first frees up Mon 12:50Z', next: POOL_HELD_UNTIL, account: { label: LOTH_TOKEN, owner: 'lothsahn', why: '5-hour 92% (>= 80): held until Mon 12:50Z', until: POOL_HELD_UNTIL } } }
           : forRun(run as never, o as never)),
     } as never,
   });

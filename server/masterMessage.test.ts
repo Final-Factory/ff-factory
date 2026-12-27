@@ -316,7 +316,7 @@ test('w10694: cellInternal serves /internal/master-outbox and /internal/master-r
     project: 'lens-scout',
     writePeople: () => ({ removed: [], changed: false }),
     closeUser: () => {},
-    applySettings: () => {},
+    applySettings: () => undefined,
     readJson: async (req) => (req as unknown as { body: unknown }).body,
     send: (_res, status, body) => {
       lastStatus = status;

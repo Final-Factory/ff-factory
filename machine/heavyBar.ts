@@ -26,7 +26,7 @@ export function writeHeavyBar(root: string, project: string, bar: HeavyBar | und
     if (was !== undefined) fs.rmSync(file, { force: true });
     return was !== undefined;
   }
-  const text = `${JSON.stringify({ why: String(bar.why), ...(bar.until ? { until: bar.until } : {}), sessions: bar.sessions.map(String) })}\n`;
+  const text = `${JSON.stringify({ why: String(bar.why), ...(bar.until ? { until: bar.until } : {}), sessions: bar.sessions.map(String), ...(bar.keeps ? { keeps: String(bar.keeps) } : {}) })}\n`;
   if (text === was) {
     fs.utimesSync(file, now / 1000, now / 1000);
     return false;
@@ -38,9 +38,15 @@ export function writeHeavyBar(root: string, project: string, bar: HeavyBar | und
   return true;
 }
 
-/** Why `session` takes no new build slot here, from one read of the files; undefined for a session no portal named. */
+/** Why `session` takes no new build slot here; undefined for a session no portal named. */
 export function heavyBarReader(root: string | undefined, now = Date.now()): (session?: string) => string | undefined {
-  const by = new Map<string, string>();
+  const by = heavyBars(root, now);
+  return (session) => (session ? by.get(session)?.why : undefined);
+}
+
+/** The sessions that take no new build slot here, from one read of the files: why, and (w11596) until when their places in the slot line are kept. */
+export function heavyBars(root: string | undefined, now = Date.now()): Map<string, { why: string; keeps?: string }> {
+  const by = new Map<string, { why: string; keeps?: string }>();
   let names: string[] = [];
   try {
     names = root ? fs.readdirSync(root).filter((n) => n.startsWith(PREFIX) && n.endsWith('.json')) : [];
@@ -53,10 +59,10 @@ export function heavyBarReader(root: string | undefined, now = Date.now()): (ses
       if (now - fs.statSync(file).mtimeMs > HEAVY_BAR_KEPT_MS) continue;
       const b = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<HeavyBar>;
       if (typeof b.why !== 'string' || !Array.isArray(b.sessions) || (b.until && Date.parse(b.until) <= now)) continue;
-      for (const s of b.sessions) by.set(String(s), b.why);
+      for (const s of b.sessions) by.set(String(s), { why: b.why, ...(typeof b.keeps === 'string' ? { keeps: b.keeps } : {}) });
     } catch {
       // unreadable: it bars nobody, and the portal still places no heavy work here
     }
   }
-  return (session) => (session ? by.get(session) : undefined);
+  return by;
 }

@@ -96,7 +96,8 @@ async function setup(t: TestContext) {
     server.closeAllConnections();
     p.store.flush();
     await p.store.saved();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    // The folder goes when this process exits (tmpDir): the portal still writes state.json or gh-app/tokens.json here for a
+    // moment, and a removal now met that write (ENOTEMPTY in CI, w11685).
   });
   /** Its process ended between turns, as a restart for new code ends it. */
   const stopped = async (info: SessionInfo = s.info) => {
@@ -194,4 +195,14 @@ for (const refused of [
   assert.notEqual(w.s.info.status, 'error', `${w.s.info.statusDetail}`);
   w.sessions.drain(Date.now() + 2 * 60_000);
   await until('the check-in reached it', () => w.users().length === 2);
+});
+
+test('w11593: a message sent again while its process has it is not handed to it twice', async (t) => {
+  const w = await setup(t);
+  w.s.send(WAKE, 'system', 'uuid-1');
+  await until('the check-in reached it', () => w.users().length === 2 && w.s.info.status === 'idle');
+  w.s.send(WAKE, 'system', 'uuid-1');
+  w.s.send('later', 'system', 'uuid-2');
+  await until('the later message reached it', () => w.users().includes('later'));
+  assert.deepEqual(w.users(), ['first', WAKE, 'later']);
 });

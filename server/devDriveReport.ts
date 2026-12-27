@@ -11,6 +11,8 @@
 //
 // Pure, no imports: the installer and the portal share it.
 
+import { withOutsideText } from '../shared/outsideText.ts';
+
 export const DEV_DRIVE_REPORT = 'Dev Drive report:';
 
 /** The drive as read on the machine: its VHDX's maximum and its volume's total and free space, in GB. */
@@ -121,6 +123,14 @@ export function withDaemonOutcome(p: ParsedDevDriveReport, ev: GrowEvent | undef
 /** The follow-up to the requester's orchestrator once the daemon grew the drive, or failed to, after the update's report (w9543). */
 export function growFollowUp(machine: string, workId: string, ev: GrowEvent): string {
   return ev.kind === 'grown'
-    ? `[machine update for ${workId}] ${machine}'s Dev Drive: grown, after its update (read on the machine): ${ev.text}. Tell the person; nothing else is left of the grow.`
-    : `[machine update for ${workId}] ${machine}'s Dev Drive grow FAILED after its update: ${ev.text}. Tell the person; the daemon tries again, and the portal sends another message when it grows.`;
+    ? withOutsideText(
+        `[machine update for ${workId}] ${machine}'s Dev Drive: grown, after its update (read on the machine). Tell the person; nothing else is left of the grow.`,
+        { kind: 'computer', id: machine },
+        ev.text,
+      )
+    : withOutsideText(
+        `[machine update for ${workId}] ${machine}'s Dev Drive grow FAILED after its update. Tell the person; the daemon tries again, and the portal sends another message when it grows.`,
+        { kind: 'computer', id: machine },
+        ev.text,
+      );
 }

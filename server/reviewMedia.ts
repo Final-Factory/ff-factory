@@ -12,6 +12,7 @@
 // bare path, folder or relative name gets its media inserted after the paragraph that names it.
 import fs from 'node:fs';
 import path from 'node:path';
+import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 
 /** The stills and clips the page shows inline. */
 export const MEDIA_FILE = /\.(?:mp4|webm|mov|png|jpe?g|gif|webp)$/i;
@@ -58,6 +59,36 @@ export function onDisk(ref: string, root: string): string | undefined {
     }
   }
   return undefined;
+}
+
+/**
+ * The PreToolUse hook that opens old review paths (w11564). A project moved to its own portal has its review files in its
+ * own folder, while its chats, requests and reports still say `/srv/fff/review/...`, which does not exist there. A Read of
+ * such a path reads the same file in this portal's review folder: the call's path is changed (`rewrite`), or, where the
+ * runtime cannot change it (agy), the call is refused with the path to read. Only for a file that is really inside that
+ * folder (links followed); every other call passes untouched, and another hook's refusal still wins.
+ */
+export function oldReviewReads(rootOf: () => string, rewrite = true): HookCallback {
+  return async (input) => {
+    if (input.hook_event_name !== 'PreToolUse' || input.tool_name !== 'Read') return {};
+    const args = (input.tool_input ?? {}) as Record<string, unknown>;
+    const asked = args.file_path;
+    if (typeof asked !== 'string') return {};
+    const root = rootOf();
+    const file = onDisk(asked, root);
+    if (!file || slash(file).toLowerCase() === slash(asked).toLowerCase()) return {};
+    try {
+      const [realRoot, real] = await Promise.all([fs.promises.realpath(root), fs.promises.realpath(file)]);
+      const rel = path.relative(realRoot, real);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.split(path.sep)[0] === '.uploads') return {};
+      if (!(await fs.promises.stat(real)).isFile()) return {};
+    } catch {
+      return {}; // not here either: Read says so itself
+    }
+    const why = `${asked} is ${file} on this portal`;
+    if (!rewrite) return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: `${why}: read that path` } };
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'allow' as const, permissionDecisionReason: why, updatedInput: { ...args, file_path: file } } };
+  };
 }
 
 /** The newest first (its mtime, then its name: v4 before v3), the files under `dir` (two levels, no dot-folders such as .preview). */

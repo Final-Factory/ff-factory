@@ -128,8 +128,28 @@ export function planFor(id: string, report: CiRunnersReport | undefined, entries
   return planRunners(id, inputs, entries);
 }
 
+/** What ciRunnersText says beside the report itself. */
+export interface CiRunnersSay {
+  /** The hold that stops these runners, or (w11510) one of agents only, which does not. */
+  stops?: string;
+  agentsOnly?: string;
+  /** w11634: the report's age when it is not the state now (MachineManager.ciReadingOld). */
+  oldMs?: number;
+  /** w11634: the main daemon runs them for the main portal; this one only shows them. */
+  elsewhere?: boolean;
+}
+
+export const RUNNERS_ELSEWHERE = "the computer's main daemon runs them for the main portal, which sets their counts and holds";
+
+const ageText = (ms: number): string => {
+  if (!Number.isFinite(ms)) return 'of unknown age';
+  const min = Math.round(ms / 60_000);
+  const [d, h, m] = [Math.floor(min / 1440), Math.floor((min % 1440) / 60), min % 60];
+  return `${d ? `${d} d ` : ''}${d || h ? `${h} h ` : ''}${m} min old`;
+};
+
 /** The read-back: each kind's count (set, default or all) and each runner's live state. */
-export function ciRunnersText(id: string, report: CiRunnersReport | undefined, entries: CiRunnerCountsRecord | undefined, gh: Pick<CiRunnersGithub, 'get' | 'readAt'>, now = Date.now(), hold?: { stops?: string; agentsOnly?: string }): string {
+export function ciRunnersText(id: string, report: CiRunnersReport | undefined, entries: CiRunnerCountsRecord | undefined, gh: Pick<CiRunnersGithub, 'get' | 'readAt'>, now = Date.now(), hold?: CiRunnersSay): string {
   const kinds = CI_RUNNER_KINDS.map((k) => {
     const e = entries?.[k];
     const c = ciRunnerCountOf(id, k, entries);
@@ -137,16 +157,22 @@ export function ciRunnersText(id: string, report: CiRunnersReport | undefined, e
     if (e) return `${k} ${n} (set by ${e.by} at ${e.at.slice(0, 16).replace('T', ' ')}Z: ${e.why})`;
     return c.source === 'default' ? `${k} ${n} (default: ${c.why})` : `${k} all`;
   });
-  const lines = [`ci runners (w9551, ci_runners): ${kinds.join('; ')}`];
+  const lines = [
+    hold?.elsewhere
+      ? `ci runners (w9551, w11634): ${RUNNERS_ELSEWHERE}${report?.planWhy ? `. Its plan: ${report.planWhy}` : ''}`
+      : `ci runners (w9551, ci_runners): ${kinds.join('; ')}`,
+  ];
   // w11510: a hold that stops these runners, or one of agents only that does not
   if (hold?.stops) lines.push(`  HELD, everything: each runner stops once its job ends (${hold.stops})`);
   else if (hold?.agentsOnly) lines.push(`  HELD for agents only: these runners go on at the counts above (${hold.agentsOnly})`);
-  if (!report) lines.push('  its daemon has not reported its runners yet (it reports within a minute of its link, from the w9551 deploy on)');
+  if (report && hold?.oldMs !== undefined) lines.push(`  OLD READING, ${ageText(hold.oldMs)}: not the state now.${hold.elsewhere ? " The main portal's ci_runners shows that." : ''}`);
+  if (!report && hold?.elsewhere) lines.push("  no reading here yet: the main portal's ci_runners shows them");
+  else if (!report) lines.push('  its daemon has not reported its runners yet (it reports within a minute of its link, from the w9551 deploy on)');
   else {
     const seen = gh.readAt();
-    lines.push(`  runners (daemon ${report.at.slice(11, 19)}Z${report.planAt ? `, plan from ${report.planAt.slice(0, 16).replace('T', ' ')}Z` : ', no plan yet: its code defaults hold'}; GitHub ${seen === undefined ? 'not read yet' : `read ${Math.round((now - seen) / 1000)} s ago`}):`);
+    lines.push(`  runners (daemon ${report.at.slice(0, 19).replace('T', ' ')}Z${report.planAt ? `, plan from ${report.planAt.slice(0, 16).replace('T', ' ')}Z` : ', no plan yet: its code defaults hold'}; GitHub ${seen === undefined ? 'not read yet' : `read ${Math.round((now - seen) / 1000)} s ago`}):`);
     if (!report.runners.length) lines.push('    none installed');
-    for (const r of report.runners) lines.push(`    ${ciRunnerStateText(r, gh.get(r.name), hold?.stops?.slice(0, 120))}`);
+    for (const r of report.runners) lines.push(`    ${ciRunnerStateText(r, gh.get(r.name), hold?.stops?.slice(0, 120), seen === undefined ? undefined : `read ${Math.max(0, Math.round((now - seen) / 1000))} s ago`)}`);
   }
   return lines.join('\n');
 }

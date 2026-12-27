@@ -12,6 +12,7 @@ const h = new TestHistory({ dataDir: '', file: (workerData as { file: string }).
 function work(m: WriterAsk): unknown {
   if (m.op === 'addRun') return h.addRun(m.run, m.tests);
   if (m.op === 'prune') return h.prune(m.keepDays);
+  if (m.op === 'backupOnce') return h.backupOnce(m.to, m.mark);
   if (m.op === 'dedupeCiFiles') return h.dedupeCiFiles();
   if (m.op === 'addCiRuns') return h.addCiRuns(m.runs);
   if (m.op === 'relabelRechecks') return h.relabelRechecks(m.repo, m.after, m.limit);
@@ -21,6 +22,7 @@ function work(m: WriterAsk): unknown {
   if (m.op === 'noteMachineKill') return h.noteMachineKill(m.repo, m.runId, m.attempt, m.reason);
   if (m.op === 'noteReruns') return h.noteReruns(m.repo, m.runId, m.attempt, m.reruns);
   if (m.op === 'noteStepTimeout') return h.noteStepTimeout(m.repo, m.runId, m.attempt, m.timeout);
+  if (m.op === 'noteEnvironment') return h.noteEnvironment(m.repo, m.runId, m.attempt, m.environment);
   // A missing or empty file records nothing, as on the loop before (ingestArtifact's `if (!xml)`).
   const xml = fs.existsSync(m.xmlFile) ? fs.readFileSync(m.xmlFile, 'utf8') : '';
   if (!xml) return { added: false, tests: 0 };

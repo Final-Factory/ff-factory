@@ -37,6 +37,13 @@ export const GITHUB_LATER = 'asked again later';
 /** How a refusal ends when something in the folder could not be checked now (a remote that did not answer): it carries no mark. */
 export const UNCHECKED = 'part of it could not be checked now; nothing was deleted';
 
+/**
+ * w11705: how the refusal of a finished worker's light folder ends when only time, or a switch, keeps it (its worker closed a moment
+ * ago, something uses it, the clean-up only lists): nothing in it needs a request, and the portal asks again soon. One that
+ * lasts for hours is told once.
+ */
+export const SWEEP_WAITS = 'it is asked about again within minutes (w11705)';
+
 export const CLEARED = 'Folder cleared:';
 
 /** The line a worker's DONE carries once nothing in the folder is needed any more: all of it saved, or shown not to be needed. */

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, tool, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { agyCleanups, AGY_NO_MODEL, agyQuery, agyArgs, bridgeMcp, emptyTurnNudge, isAgyEnv, modelOptionFor, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf, toolResultText } from './agyQuery.ts';
+import { turnTroubleOf } from './ledgerRules.ts';
 import { agentProviderFor, checkProviderConfig } from './config.ts';
 import { CATALOG } from './launch.ts';
 import { toolsOf } from './toolManifest.ts';
@@ -52,12 +53,13 @@ function inputQueue() {
   };
 }
 
-function run(opts: Partial<Options> = {}) {
+function run(opts: Partial<Options> = {}, platform?: NodeJS.Platform) {
   const dir = tmpDir('agyq-');
   const logFile = path.join(dir, 'acp.log');
   const input = inputQueue();
   const q = agyQuery({
     tmpDir: dir,
+    ...(platform ? { platform } : {}),
     spawn: (_cmd, args, o) => spawn(process.execPath, [FAKE, ...args], { cwd: o.cwd, env: { ...o.env, FAKE_ACP_LOG: logFile }, stdio: 'pipe' }),
   })({ prompt: input, options: { cwd: dir, env: { FF_AGY_BUNDLE: BUNDLE, CLAUDE_CODE_OAUTH_TOKEN: 'sk-should-not-pass', PATH: process.env.PATH ?? '' }, ...opts } as Options });
   const seen: SDKMessage[] = [];
@@ -178,6 +180,41 @@ test('w8946: agy MCP titles map to Claude Code names; permission rules match as 
   assert.equal(permissionRule('Edit', { permissionMode: 'acceptEdits' }), 'allow');
   assert.equal(permissionRule('mcp__ffsb__x', { permissionMode: 'bypassPermissions', disallowedTools: ['mcp__ffsb'] }), 'deny');
   assert.equal(permissionRule('Bash', undefined), undefined);
+});
+
+test('w11676: the guards are told that a shell call on Windows runs in PowerShell, and only there', async (t) => {
+  for (const [platform, shell] of [['win32', 'PowerShell'], ['darwin', undefined]] as const) {
+    const seen: unknown[] = [];
+    const deny = { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: 'fenced' } };
+    const r = run({ hooks: { PreToolUse: [{ hooks: [async (i) => (seen.push([(i as { tool_name?: string }).tool_name, (i as { shell?: string }).shell]), deny)] }] } }, platform);
+    t.after(() => r.q.close());
+    await r.until((m) => m.type === 'system');
+    r.input.push('tool');
+    await r.until(isResult);
+    assert.deepEqual(seen[0], ['Bash', shell]);
+  }
+});
+
+test('w11681: the guards judge every command and folder of a shell call, and one refusal refuses it', async (t) => {
+  for (const [raw, count, answer] of [
+    [{ CommandLine: 'ls', WaitMsBeforeAsync: 500 }, 1, 'ran it'],
+    [{ CommandLine: 'ls', command: 'bad' }, 2, 'not allowed'],
+    [{ CommandLine: 'ls', Cwd: 'fenced' }, 2, 'not allowed'],
+    [{ CommandLine: 'ls', Cwd: 'free' }, 2, 'ran it'],
+  ] as const) {
+    const seen: string[] = [];
+    const guard = async (i: unknown) => {
+      const { cwd, tool_input } = i as { cwd: string; tool_input: { command: string } };
+      seen.push(`${tool_input.command} in ${cwd}`);
+      return tool_input.command === 'bad' || path.basename(cwd) === 'fenced' ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: 'fenced' } } : {};
+    };
+    const r = run({ permissionMode: 'bypassPermissions', hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [guard] }] } });
+    t.after(() => r.q.close());
+    await r.until((m) => m.type === 'system');
+    r.input.push(`shell ${JSON.stringify(raw)}`);
+    assert.equal(textOf(await r.until(isResult)), answer);
+    assert.equal(seen.length, count);
+  }
 });
 
 test('a PreToolUse guard that denies stops the tool before canUseTool is asked', async () => {
@@ -569,7 +606,7 @@ test('w9509: sibling failed Read gets a clear error and a turn aborted after ref
   assert.equal(readResult.is_error, true);
   assert.match(readResult.content, /cancelled by agy after an earlier permission refusal.*Refused in the FF Factory daemon folder/);
   assert.equal(r.sent().filter((m) => m.method === 'session/prompt').length, 2, 'original prompt plus one nudge');
-  assert.ok(notes.some((n) => /nudging once \(w9509\)/.test(n)), notes.join(''));
+  assert.ok(notes.some((n) => /nudge 1 of this turn/.test(n)), notes.join(''));
   r.q.close();
 });
 
@@ -583,8 +620,8 @@ test('w9509: a turn that stays empty even after the nudge is reported as failed 
   const res = await r.until(isResult);
   assert.equal((res as { is_error: boolean }).is_error, true);
   assert.equal((res as { subtype: string }).subtype, 'error_during_execution');
-  assert.match(textOf(res) ?? '', /no final text after a nudge.*w3703 full clone refused/);
-  assert.equal(r.sent().filter((m) => m.method === 'session/prompt').length, 2);
+  assert.match(textOf(res) ?? '', /no final text after 2 nudges.*w3703 full clone refused/);
+  assert.equal(r.sent().filter((m) => m.method === 'session/prompt').length, 3);
   r.q.close();
 });
 
@@ -595,7 +632,7 @@ test('w9509: an empty turn without a permission refusal is also nudged once and 
   const res = await silent.until(isResult);
   assert.equal((res as { is_error: boolean }).is_error, true);
   assert.equal((res as { subtype: string }).subtype, 'error_during_execution');
-  assert.match(textOf(res) ?? '', /no final text after a nudge/);
+  assert.match(textOf(res) ?? '', /no final text after 2 nudges/);
   const failedRead = silent.seen
     .filter((m) => m.type === 'user')
     .flatMap((m) => (m as { message: { content: { tool_use_id: string; content: string; is_error?: boolean }[] } }).message.content)
@@ -626,10 +663,86 @@ test('w9509: an empty turn without a permission refusal is also nudged once and 
     const res3 = await narratedEmpty.until(isResult);
     assert.equal((res3 as { is_error: boolean }).is_error, true);
     assert.equal((res3 as { subtype: string }).subtype, 'error_during_execution');
-    assert.match(textOf(res3) ?? '', /no final text after a nudge.*daemon guard/);
-    assert.equal(narratedEmpty.sent().filter((m) => m.method === 'session/prompt').length, 2);
+    assert.match(textOf(res3) ?? '', /no final text after 2 nudges.*daemon guard/);
+    assert.equal(narratedEmpty.sent().filter((m) => m.method === 'session/prompt').length, 3);
   } finally {
     narratedEmpty.q.close();
+  }
+});
+
+// w11728: 1dd07484 and 07a22575 were refused twice in one turn with real work between, and the second refusal ended the turn:
+// the one nudge was spent. A guard that refuses only `forbidden…` and names the command, as FF Factory's guards do.
+const forbid = { PreToolUse: [{ matcher: 'Bash', hooks: [async (i: unknown) => {
+  const command = String((i as { tool_input?: { command?: string } }).tool_input?.command ?? '');
+  return command.startsWith('forbidden') ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: `w3784 guard refused: ${command}` } } : {};
+}] }] };
+async function scripted(steps: string) {
+  const r = run({ hooks: forbid });
+  try {
+    await r.until((m) => m.type === 'system');
+    r.input.push(`script ${steps}`);
+    const res = (await r.until(isResult)) as unknown as { is_error: boolean; subtype: string; result: string; _agyStop?: string };
+    const prompts = r.sent().filter((m) => m.method === 'session/prompt').map((m) => (m.params.prompt as { text: string }[])[0].text);
+    return { res, prompts };
+  } finally {
+    r.q.close();
+  }
+}
+
+test('w11728: a second refusal in one turn, after a tool call that succeeded, is nudged again and the turn carries on', async () => {
+  const { res, prompts } = await scripted('RGGGD');
+  assert.equal(res.is_error, false, res.result);
+  assert.equal(res.result, 'final report');
+  assert.equal(prompts.length, 5, 'the message and a nudge per refusal');
+  for (const p of prompts.slice(1)) assert.match(p, /refused by FF Factory's guard \(w3784 guard refused: forbidden\)/);
+});
+
+test('w11728: text before a refusal of other words is progress too', async () => {
+  const { res } = await scripted('NNNND');
+  assert.equal(res.is_error, false, res.result);
+});
+
+test('w11728: the same refused call repeated (narrated or not), or new ones with nothing else done, stops after 2 nudges in a row, with the reason', async () => {
+  for (const steps of ['R', 'T', 'F', 'TETETETD']) {
+    const { res, prompts } = await scripted(steps);
+    assert.equal(res.is_error, true, steps);
+    assert.equal(res.subtype, 'error_during_execution');
+    assert.match(res._agyStop ?? '', /^\(agy ended the turn with no final text after 2 nudges; last guard refusal: w3784 guard refused: forbidden(?: \d+)?\)$/);
+    assert.equal(prompts.length, 3, `${steps}: the message and 2 nudges`);
+    // What the session records of it (sessions.ts) is what the ledger reads.
+    const t = turnTroubleOf({ status: 'idle', lastActivityAt: 'x', lastResult: `stopped: ${res.subtype}: ${res._agyStop}` } as never, []);
+    assert.deepEqual(t?.kind === 'error' && [t.cause, /w3784 guard refused: forbidden/.test(t.reason)], ['error', true]);
+  }
+});
+
+test('w11728: progress between refusals does not lift the cap of 10 nudges a turn', async () => {
+  const { res, prompts } = await scripted('G');
+  assert.equal(res.is_error, true);
+  assert.equal(prompts.length, 11);
+  assert.match(res._agyStop ?? '', /after 10 nudges; last guard refusal: w3784/);
+});
+
+test('w11728: a nudge after an empty reply does not blame a refusal that was answered before', async () => {
+  const { res, prompts } = await scripted('RED');
+  assert.equal(res.is_error, false);
+  assert.match(prompts[1], /w3784 guard refused/);
+  assert.match(prompts[2], /^Your previous turn ended with no final reply\. Continue/);
+});
+
+test('w11728: an interrupt after a nudge ends the turn with no result and no further nudge; the next turn has its own nudges', async () => {
+  const r = run({ hooks: forbid });
+  try {
+    await r.until((m) => m.type === 'system');
+    r.input.push('script RS');
+    await r.until((m) => m.type === 'stream_event');
+    await r.q.interrupt();
+    r.input.push('script RRD');
+    const res = await r.until(isResult);
+    assert.equal(textOf(res), 'final report');
+    assert.equal(r.seen.filter(isResult).length, 1, 'the cancelled turn gave no result');
+    assert.equal(r.sent().filter((m) => m.method === 'session/prompt').length, 5);
+  } finally {
+    r.q.close();
   }
 });
 

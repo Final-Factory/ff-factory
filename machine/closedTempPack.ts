@@ -6,10 +6,14 @@ import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { RESCUE_BEGUN, norm, putBackInto } from '../server/cleanup.ts';
 import { type Borrowers, inside, lenders } from '../server/borrowers.ts';
+import { DAEMON_TMP_CHILD } from '../server/claudeHome.ts';
 import { clearDeadMounts } from '../server/deadMounts.ts';
+import { readPlain } from '../server/fenceGuard.ts';
 import { isLink, linkTarget } from '../server/fsLink.ts';
-import { PACK_MARK, SAVED_MARK, hasCleanSuffix, removeTree, renameAway, type Unlock } from '../server/renameAway.ts';
+import { journaled } from '../server/cleanupJournal.ts';
+import { PACK_MARK, SAVED_MARK, hasCleanSuffix, removeTree, renameAway, type Unlock, withoutCleanSuffix } from '../server/renameAway.ts';
 import { startCheck } from '../server/startChecks.ts';
+import type { ClosedPacks } from '../shared/types.ts';
 import { REFUSED_MARK } from './closedCloneRescue.ts';
 import { reason } from './pausedClones.ts';
 
@@ -28,6 +32,16 @@ import { reason } from './pausedClones.ts';
  * The way back: `tar -xzf <archive> -C <folder it was in>`, on Windows in Git Bash (Windows' own tar.exe refuses names beyond its code
  * page) with the archive's path as `/f/...`, since tar takes `F:` for another computer. Not in the archive: owners, hard links as such
  * (each name is a file of its own), and on Windows extra streams (such as the "from the internet" note of a download). Every OS.
+ *
+ * w11687: so do the folders kept when their worker was removed from the portal (machine/removedWorkers.ts says which), and on Windows
+ * those at Git Bash's spelling of the temp root: no other rule ever takes them. The same waits, limits and looks hold.
+ *
+ * w11707: what is past a limit stays for good, so each pass tells `found` those folders, their size and how full the store is
+ * (server/closedPacks.ts: the clean-up listing, and one notice to the operators).
+ *
+ * w11561: on a computer whose runs are fenced, a run can swap a file here for a link while it is read, and one run is not to see
+ * another's work. The daemon then calls this inside readFenced() (server/fenceGuard.ts): the folder is read with a run's rights
+ * and its bytes come back through a pipe, and the archives are in closedPackStore(root), which no run can read.
  */
 export type ClosedTempPackMode = 'off' | 'warn' | 'on';
 
@@ -49,13 +63,15 @@ export const PACK_IDLE_MS = 48 * 3600_000;
 export const PACK_IDLE_LOW_MS = 24 * 3600_000;
 /** The largest folder packed, before compression (level 1: git objects are compressed already, and a pass is to be light). */
 export const PACK_MAX_BYTES = 1024 * 1024 * 1024;
-const PACK_MAX_ENTRIES = 200_000;
+export const PACK_MAX_ENTRIES = 200_000;
 /** All archives together. */
 export const PACK_STORE_BYTES = 5 * 1024 * 1024 * 1024;
 /** Left free on the disk beside the archive. */
 const FREE_MARGIN = 1024 * 1024 * 1024;
 
 export const packStore = (root: string) => path.join(root, 'backups', 'closed-temp');
+/** Where a computer whose runs are fenced keeps them: no run can read this folder of the daemon's (w11561). */
+export const closedPackStore = (root: string) => path.join(root, DAEMON_TMP_CHILD, 'closed-temp');
 const PART = '.part';
 const PART_NAME = /^ffa-[\w.-]*\.tar\.gz\.part$/i;
 
@@ -86,9 +102,12 @@ const OWN_MARKS = new Set([RESCUE_BEGUN, REFUSED_MARK, SAVED_MARK]);
 /** A reason the folder stays, for the log; `shut`: something in it could not be read. */
 class Stays extends Error {
   readonly shut: boolean;
-  constructor(why: string, shut = false) {
+  /** w11707: it is past what one archive may hold. */
+  readonly over: boolean;
+  constructor(why: string, shut = false, over = false) {
     super(why);
     this.shut = shut;
+    this.over = over;
   }
 }
 
@@ -101,8 +120,8 @@ export async function listAll(dir: string, max: { bytes: number; entries: number
   const shut = (rel: string, e: unknown) => new Stays(`${rel || 'the folder'} in it could not be read (${reason(e)})`, true);
   const add = (e: Entry) => {
     out.entries.push(e);
-    if (out.entries.length > max.entries) throw new Stays(`it holds over ${max.entries} files and folders`);
-    if (out.bytes > max.bytes) throw new Stays(`what is left in it is over ${Math.round(max.bytes / 1e6)} MB`);
+    if (out.entries.length > max.entries) throw new Stays(`it holds over ${max.entries} files and folders`, false, true);
+    if (out.bytes > max.bytes) throw new Stays(`what is left in it is over ${Math.round(max.bytes / 1e6)} MB`, false, true);
   };
   const walk = async (rel: string, listedLink: boolean): Promise<void> => {
     const p = path.join(dir, rel);
@@ -354,14 +373,73 @@ export async function badArchive(file: string, top: string, l: Listing, sums: Re
  * What was last said of each folder, when it had its turn, and when it is looked at again: a folder that stays is not walked on every
  * pass. `packed`: it stayed after its archive was written, so a short disk does not ask again sooner either.
  */
-export type PackMemo = Map<string, { said: string; at: number; later: number; packed: boolean }>;
+export type PackMemo = Map<string, { said: string; at: number; later: number; packed: boolean; never?: Never }>;
 const AGAIN_MS = 6 * 3600_000;
+
+/** w11707: why a folder can never be archived, and its size. Archives are never deleted, so a full store is for good too. */
+interface Never {
+  bytes: number;
+  entries: number;
+  atLeast?: boolean;
+  why: string;
+  /** When it was measured. */
+  at: number;
+}
+/** The most entries that are measured of one folder past the limits. */
+const MEASURE_ENTRIES = 3_000_000;
+const NEVER_LISTED = 50;
+const gb = (n: number) => `${(n / 1024 ** 3).toFixed(1)} GB`;
+
+/** The size of a folder that is past a limit: the listing stopped there. Links are not followed; what cannot be read is left out, and said. */
+async function measure(dir: string): Promise<{ bytes: number; entries: number; atLeast?: boolean }> {
+  const out = { bytes: 0, entries: 1 };
+  let part = false;
+  const todo = [dir];
+  while (todo.length) {
+    const at = todo.pop()!;
+    const list = await fs.promises.readdir(at, { withFileTypes: true }).catch(() => ((part = true), []));
+    if (out.entries + list.length > MEASURE_ENTRIES) return { ...out, atLeast: true };
+    out.entries += list.length;
+    for (const e of list) if (e.isDirectory()) todo.push(path.join(at, e.name));
+    const files = list.filter((e) => e.isFile());
+    for (let i = 0; i < files.length; i += 64)
+      for (const n of await Promise.all(files.slice(i, i + 64).map((e) => fs.promises.lstat(path.join(at, e.name)).then((s) => s.size, () => ((part = true), 0))))) out.bytes += n;
+  }
+  return { ...out, ...(part ? { atLeast: true } : {}) };
+}
+
+async function overLimits(dir: string, max: { bytes: number; entries: number }, said: string, at: number): Promise<Never> {
+  const m = await measure(dir);
+  const why = [
+    ...(m.bytes > max.bytes ? [`over the ${gb(max.bytes)} one archive may hold`] : []),
+    ...(m.entries > max.entries ? [`over the ${max.entries} files and folders one archive may hold`] : []),
+  ];
+  return { ...m, why: why.join(', and ') || said, at };
+}
+
+/** What the archives in `store` take; 0 when there are none yet. */
+async function storeBytes(store: string): Promise<number> {
+  const names = await fs.promises.readdir(store).catch((e) => {
+    if (gone(e)) return [];
+    throw e;
+  });
+  let n = 0;
+  for (const x of names) n += (await fs.promises.lstat(path.join(store, x))).size;
+  return n;
+}
 
 export interface PackDeps {
   root: string;
   tempRoots: string[];
-  /** The temp folders of workers whose requests all closed, but for those that go without a question. */
+  /** The temp folders of workers whose requests all closed, but for those that go without a question; and of removed workers (w11687). */
   closed: string[];
+  /**
+   * w11687: removed workers' folders still under the name an earlier delete gave them (`ffa-<id>.ffclean-<ms>`), of this pack or of
+   * the removal. No other rule touches what an unknown worker left, so each gets its own name back here and is judged whole again.
+   */
+  cutOff?: string[];
+  /** w11687, Windows: such folders at Git Bash's spelling of the temp root, outside the install root (server/gitBashPath.ts). `top`: the first folder of that chain, which they must truly be in. */
+  strays?: { dirs: string[]; root: string; top: string };
   low: boolean;
   /** Whether that folder's worker is still closed: asked again right before the delete. */
   still: (session: string) => boolean;
@@ -370,6 +448,8 @@ export interface PackDeps {
   /** Why the clean-up may never delete a folder (cleanup.ts neverDelete), or undefined. */
   guard: (dir: string) => string | undefined;
   borrowers: Borrowers;
+  /** Where the archives go. Unset: packStore(root), which every run on this computer can read (w11561). In tmp-daemon its name is in cleanup.ts DAEMON_TEMP_KEEP. */
+  store?: string;
   /** Opens the locked folders in it for reading (Windows); false when it opened none. */
   open?: (dir: string) => Promise<boolean>;
   unlock?: Unlock;
@@ -378,6 +458,8 @@ export interface PackDeps {
   act: boolean;
   /** Kept until the daemon restarts. */
   seen?: PackMemo;
+  /** w11707: told at the end what can never be archived, and how full the store is. */
+  found?: (packs: ClosedPacks) => void;
   now?: () => number;
   /** No folder but the pass's first is begun past this time. */
   until?: number;
@@ -406,11 +488,23 @@ export async function packClosedTemp(d: PackDeps): Promise<{ dir: string; bytes:
   const now = d.now ?? Date.now;
   const seen: PackMemo = d.seen ?? new Map();
   const done: { dir: string; bytes: number; archive?: string }[] = [];
-  const store = packStore(d.root);
+  const store = d.store ?? packStore(d.root);
   // A pass cut off in the middle of an archive: the folder is still there.
   if (d.act && (await startCheck('sweep', 'trulyWithin', store, d.root).catch(() => false)))
     for (const n of await fs.promises.readdir(store).catch(() => [])) if (PART_NAME.test(n)) await fs.promises.rm(path.join(store, n), { force: true }).catch(() => {});
-  const dirs = await startCheck('sweep', 'workerFolders', d.closed, d.tempRoots, d.root);
+  const back: string[] = [];
+  if (d.act)
+    for (const copy of d.cutOff ?? []) {
+      const dir = withoutCleanSuffix(copy);
+      if (dir === copy || !d.still(dir) || !(await startCheck('sweep', 'trulyWithin', copy, d.root).catch(() => false))) continue;
+      const how = await putBackInto(dir, copy).catch(() => undefined);
+      if (how) back.push(dir);
+      d.log(`${copy}, left by a delete that was cut off: ${how ?? 'it could not be given its own name back yet'}`);
+    }
+  const dirs = await startCheck('sweep', 'workerFolders', [...new Set([...d.closed, ...back])], d.tempRoots, d.root);
+  // A chain that is a link leads to folders that have a path of their own.
+  const strays = new Set(d.strays && !isLink(d.strays.top) ? await startCheck('sweep', 'workerFolders', d.strays.dirs, [d.strays.root], d.strays.top) : []);
+  dirs.push(...strays);
   dirs.sort((a, b) => (seen.get(norm(a))?.at ?? 0) - (seen.get(norm(b))?.at ?? 0));
   let begun = 0;
   for (const dir of dirs) {
@@ -420,9 +514,32 @@ export async function packClosedTemp(d: PackDeps): Promise<{ dir: string; bytes:
     if (memo && now() < memo.later && (!d.low || memo.packed)) continue;
     begun++;
     const turn: Turn = { packed: false };
-    const said = await packOne(d, dir, now, done, turn).catch((e) => (e instanceof Stays ? e.message : reason(e)));
-    seen.set(norm(dir), { said, at: now(), later: turn.due ?? now() + AGAIN_MS, packed: turn.packed });
+    const said = await packOne(d, dir, strays.has(dir) ? d.strays!.top : d.root, now, done, turn).catch(async (e) => {
+      if (!(e instanceof Stays)) return reason(e);
+      // A low pass asks again each time: the size is measured no more often than on other passes.
+      if (e.over) turn.never = memo?.never && now() - memo.never.at < AGAIN_MS ? memo.never : await overLimits(dir, d.max ?? { bytes: PACK_MAX_BYTES, entries: PACK_MAX_ENTRIES }, e.message, now());
+      return e.message;
+    });
+    seen.set(norm(dir), { said, at: now(), later: turn.due ?? now() + AGAIN_MS, packed: turn.packed, ...(turn.never ? { never: turn.never } : {}) });
     if (said && said !== memo?.said) d.log(`the closed worker's temp folder ${dir} stays: ${said}`);
+  }
+  if (d.found) {
+    const went = new Set(done.map((x) => x.dir));
+    const left = dirs.filter((dir) => !hasCleanSuffix(dir) && !went.has(dir) && d.still(dir));
+    const never = left.flatMap((dir) => {
+      const n = seen.get(norm(dir))?.never;
+      return n ? [{ path: dir, bytes: n.bytes, entries: n.entries, ...(n.atLeast ? { atLeast: true } : {}), why: n.why }] : [];
+    });
+    never.sort((a, b) => b.bytes - a.bytes);
+    const bytes = await storeBytes(store).catch(() => undefined);
+    const unjudged = left.filter((dir) => !seen.has(norm(dir))).length;
+    d.found({
+      store: { path: store, ...(bytes === undefined ? {} : { bytes }), limitBytes: d.storeMax ?? PACK_STORE_BYTES },
+      never: never.slice(0, NEVER_LISTED),
+      neverCount: never.length,
+      neverBytes: never.reduce((n, x) => n + x.bytes, 0),
+      ...(unjudged ? { unjudged } : {}),
+    });
   }
   return done;
 }
@@ -431,16 +548,17 @@ interface Turn {
   packed: boolean;
   /** When it is due, for one that is not yet. */
   due?: number;
+  never?: Never;
 }
 
 /** Answers why the folder stays; '' when it went. */
-async function packOne(d: PackDeps, dir: string, now: () => number, done: { dir: string; bytes: number; archive?: string }[], turn: Turn): Promise<string> {
+async function packOne(d: PackDeps, dir: string, base: string, now: () => number, done: { dir: string; bytes: number; archive?: string }[], turn: Turn): Promise<string> {
   const no = d.guard(dir);
   if (no) return no;
-  if (!(await startCheck('sweep', 'trulyWithin', dir, d.root))) return 'a link is on its way';
+  if (!(await startCheck('sweep', 'trulyWithin', dir, base))) return 'a link is on its way';
   // Never archived or deleted through a mount (cleanup.ts removeRenamedNow).
   const mounted = async () => {
-    const live = d.act ? (await clearDeadMounts(dir)).live : undefined;
+    const live = d.act ? (await readPlain(() => clearDeadMounts(dir))).live : undefined;
     return live && `a live mount is in it (${live})`;
   };
   const mount = await mounted();
@@ -469,19 +587,22 @@ async function packOne(d: PackDeps, dir: string, now: () => number, done: { dir:
   if (why0) return why0;
   const mb = (n: number) => `${(n / 1e6).toFixed(1)} MB`;
   const what = `the closed worker's temp folder ${dir} (${l.entries.length} files and folders, ${mb(l.bytes)})`;
+  const store = d.store ?? packStore(d.root);
+  // The most the archive can be: what does not compress, and the headers.
+  const most = l.bytes + l.entries.length * 2048;
+  const kept = await storeBytes(store);
+  const limit = d.storeMax ?? PACK_STORE_BYTES;
+  if (kept + most > limit) {
+    turn.never = { bytes: l.bytes, entries: l.entries.length, why: `the archive store has no room for it (${gb(kept)} of ${gb(limit)} taken), and archives are never deleted`, at: now() };
+    return `the archives of such folders reached their limit (${mb(kept)} in ${store})`;
+  }
   if (!d.act) {
     d.log(`would pack and remove ${what}`);
     done.push({ dir, bytes: l.bytes });
     return '';
   }
-  const store = packStore(d.root);
   await fs.promises.mkdir(store, { recursive: true, mode: 0o700 });
   if (!(await startCheck('sweep', 'trulyWithin', store, d.root))) return `the folder for the archives is behind a link (${store})`;
-  // The most the archive can be: what does not compress, and the headers.
-  const most = l.bytes + l.entries.length * 2048;
-  let kept = 0;
-  for (const n of await fs.promises.readdir(store)) kept += (await fs.promises.lstat(path.join(store, n))).size;
-  if (kept + most > (d.storeMax ?? PACK_STORE_BYTES)) return `the archives of such folders reached their limit (${mb(kept)} in ${store})`;
   if ((await (d.free ?? freeOn)(store)) < most + FREE_MARGIN) return 'the disk has too little free space for its archive';
 
   const top = path.basename(dir);
@@ -548,7 +669,7 @@ async function packOne(d: PackDeps, dir: string, now: () => number, done: { dir:
     if (lost.length) d.log(`${lost.length} links in ${dir} lead to folders that are gone, and Windows does not say where (${lost.slice(0, 5).join(', ')}): the archive has their names only`);
     d.log(`removing ${what}; all of it is in ${archive} (${mb(size)}), checked, with no age limit; docs/self-recovery.md says how to unpack it`);
     try {
-      await removeTree(doomed, process.platform, d.unlock);
+      await journaled({ path: dir, bytes: l.bytes, rule: 'closed-temp-packed', why: `a closed worker's temp folder, packed in ${archive}` }, () => removeTree(doomed, process.platform, d.unlock));
     } catch (e) {
       return `it is saved in ${archive}, but its removal failed half way (${reason(e)}); a later pass removes the rest, ${doomed}`;
     }

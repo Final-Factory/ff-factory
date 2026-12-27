@@ -1,6 +1,7 @@
 // w8912: a fake `agy acp` for server/agyQuery.test.ts: ACP over stdio, scripted by the prompt's text.
 //   "hello"      → two message chunks, a usage update, end_turn
 //   "tool"       → a tool call that asks permission; on allow it completes, on reject it fails
+//   "shell {…}" → the same with that raw input (w11681)
 //   "slow"       → a chunk, then waits for session/cancel and answers stopReason cancelled
 //   "mcp"        → starts the session's first stdio MCP server, lists its tools, and says their names
 //   compaction (w8996): the portal's summary ask → a summary (none when its focus is "nothing"); the seed of the new
@@ -29,6 +30,8 @@ const update = (sessionId, u) => send({ method: 'session/update', params: { sess
 let cancel;
 let mcpServers = [];
 let sessions = 0;
+let script = [];
+let scripted = 0;
 
 // w9497: FAKE_ACP_NO_MODEL=<n> → the first n prompts get agy's "no model" warning as their text and end_turn, as agy did on beast
 let noModelLeft = Number(process.env.FAKE_ACP_NO_MODEL ?? 0);
@@ -47,9 +50,11 @@ async function prompt(id, p) {
     update(sid, { sessionUpdate: 'usage_update', used: 1234, size: 1000000, cost: { amount: 0, currency: 'USD' } });
     return send({ id, result: { stopReason: 'end_turn' } });
   }
-  if (text === 'tool' || text === 'mcptool') {
+  if (text === 'tool' || text === 'mcptool' || text.startsWith('shell ')) {
     // agy 1.5.23 titles an MCP tool call "Run mcp_<server>_<tool>" and adds a toolSummary to its input (w8946).
-    const call = text === 'tool'
+    const call = text.startsWith('shell ')
+      ? { toolCallId: 't1', title: 'Run it', kind: 'execute', status: 'pending', rawInput: JSON.parse(text.slice(6)) }
+      : text === 'tool'
       ? { toolCallId: 't1', title: 'git status', kind: 'execute', status: 'pending', rawInput: { command: 'git status' } }
       : { toolCallId: 't1', title: 'Run mcp_machine_read_work', kind: 'other', status: 'pending', rawInput: { id: 'w8946', toolSummary: 'Read w8946 request details' } };
     update(sid, { sessionUpdate: 'tool_call', ...call });
@@ -169,6 +174,32 @@ async function prompt(id, p) {
     const read = { toolCallId: 'r2', title: 'Read', kind: 'read', status: 'pending', rawInput: { Path: '/Users/benryding/ffw/ffu-sandboxes/slot2/ffu/CLAUDE.md' } };
     update(sid, { sessionUpdate: 'tool_call', ...read });
     update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'r2', status: 'failed' });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  // w11728: "script <steps>" plays one letter per prompt, the nudges included: R a refused call, F a refused call of new
+  // words each time, G a call that succeeds and then a refused one, T text and then a refused call, N text and then one of new words, E nothing at all,
+  // S text and then a wait for session/cancel, D the final report. The last letter repeats.
+  if (text.startsWith('script ')) script = [...text.slice(7)];
+  if (script.length) {
+    const step = script.length > 1 ? script.shift() : script[0];
+    const n = ++scripted;
+    const call = async (name, command) => {
+      const c = { toolCallId: `${name}${n}`, title: command, kind: 'execute', status: 'pending', rawInput: { command } };
+      update(sid, { sessionUpdate: 'tool_call', ...c });
+      const r = await ask('session/request_permission', { sessionId: sid, toolCall: c, options: [{ optionId: 'a', name: 'Allow', kind: 'allow_once' }, { optionId: 'r', name: 'Reject', kind: 'reject_once' }] });
+      const ok = r.outcome?.optionId === 'a';
+      update(sid, { sessionUpdate: 'tool_call_update', toolCallId: c.toolCallId, status: ok ? 'completed' : 'failed', content: [{ type: 'content', content: { type: 'text', text: ok ? 'fine' : 'user denied permission' } }] });
+    };
+    const say = (t) => update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t } });
+    if (step === 'D') { script = []; say('final report'); return send({ id, result: { stopReason: 'end_turn' } }); }
+    if (step === 'S') {
+      script = [];
+      say('working');
+      return void (cancel = () => send({ id, result: { stopReason: 'cancelled' } }));
+    }
+    if (step === 'T' || step === 'N') say('Let me try that. ');
+    if (step === 'G') await call('g', 'git status');
+    if (step !== 'E') await call('x', step === 'F' || step === 'N' ? `forbidden ${n}` : 'forbidden');
     return send({ id, result: { stopReason: 'end_turn' } });
   }
   if (text.startsWith('Your previous turn ended with no final reply')) {

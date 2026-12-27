@@ -3,7 +3,7 @@
 // request finishing or reporting, a deploy, a machine, a usage limit, a lock, a time, or CI. Pure: the blocker watch
 // (server/blockerWatch.ts) reads the verdicts and unblocks, stalls or asks; list_work, read_work and the Dispatcher page
 // name the blocker (docs/orchestrators.md, "Waiting, Queued, Blocked").
-import type { WorkBlocker, WorkBlockerKind, WorkItem, WorkPair } from './types.ts';
+import type { GateResume, SessionInfo, WorkBlocker, WorkBlockerKind, WorkItem, WorkPair } from './types.ts';
 import { capacityBlockProblem, pairDidNotRun } from './capacity.ts';
 
 const HOUR = 3_600_000;
@@ -34,6 +34,8 @@ export const BLOCKER_STUCK_MS: Record<WorkBlockerKind, number | undefined> = {
   disk: DAY,
   // w10898: a day in line for a build slot is worth a person's look at that computer.
   ffuslot: DAY,
+  // w11690: over the limit is working as asked; Orchestrators.openPrPass releases it, with no count too.
+  openprs: undefined,
 };
 
 /**
@@ -98,6 +100,27 @@ export const RAN_LONG_RE = /; CI on (\S+#\d+) may have hit its time limit/g;
  * finished, and at a worker resumed that has not taken the message.
  */
 export const RESUME_SWEEP_MS = 5 * 60_000;
+
+/**
+ * w11625: how long after its gate cleared a resume its worker has not taken still counts as on its way (the sweep sends it
+ * again), so its request is Blocked, not Stalled, and nothing waiting on it is told it may wait forever. Measured in the
+ * portal's journal on 2026-12-26: a computer's update took 16 s to 16 min 4 s, its link down for 2 s to 3 min 26 s of that.
+ * The longest update, plus the sweep's RESUME_SWEEP_MS after it and a few minutes for the watch and the wake.
+ */
+export const RESUME_LATE_MS = 25 * 60_000;
+
+/** The gate's resume of `w` still on its way to its worker `s` (w11625), or undefined: none, taken, or past RESUME_LATE_MS. */
+export function resumeComing(w: Pick<WorkItem, 'status' | 'gateResumes' | 'lostCheckIn'>, s: Pick<SessionInfo, 'id' | 'lastResultAt'>, now: number): GateResume | undefined {
+  if (w.status !== 'active' && w.status !== 'stalled') return undefined;
+  const r = w.gateResumes?.find((x) => x.session === s.id);
+  if (!r) return undefined;
+  const from = Date.parse(r.first ?? r.at);
+  // It ended a turn since: it has the message, and the sweep has not noted that yet.
+  if (Date.parse(s.lastResultAt ?? '') > from) return undefined;
+  // w6768: its wake gave up since: Stalled with that reason.
+  if (w.lostCheckIn?.worker === s.id && Date.parse(w.lostCheckIn.seen) >= from) return undefined;
+  return now - from < RESUME_LATE_MS ? r : undefined;
+}
 
 /** What a pull request says about its own head and mergeability (w907), read with the Pull requests permission only. */
 export interface PrHealth {
@@ -246,11 +269,19 @@ export function blockerName(b: Pick<WorkBlocker, 'kind' | 'ref' | 'on' | 'until'
       return `disk space on ${b.ref ?? 'its machine'}`;
     case 'ffuslot':
       return `an ffu build slot on ${b.ref ?? 'its machine'}`;
+    case 'openprs':
+      return `fewer open pull requests in ${b.ref ?? 'its repository'}`;
   }
 }
 
-/** The worker that set a gate with its blocked_on tool ("worker <id>"), or undefined (the dispatcher, the ledger cleanup). */
-export const gateSetter = (g: Pick<WorkBlocker, 'by'>): string | undefined => /^worker (\S+)$/.exec(g.by)?.[1];
+/**
+ * The worker that set a gate with its blocked_on tool ("worker <id>"), or whose own wait the blocker watch turned into this
+ * merge wait (setBy, w11607); undefined for the dispatcher's and the ledger cleanup's.
+ */
+export const gateSetter = (g: Pick<WorkBlocker, 'by' | 'setBy'>): string | undefined => /^worker (\S+)$/.exec(g.by)?.[1] ?? g.setBy;
+
+/** w11607: a merge wait the blocker watch set in place of a CI or merge wait, its pull request being another request's to act on (w5845). */
+export const isHandedGate = (g: WorkBlocker): boolean => g.kind === 'pr' && g.by === 'blocker watch' && !!gateWaitsOn(g);
 
 /**
  * The gates on `w` that another of its workers set for its own part (w2153), apart from `actor`'s: the setter is still on
@@ -382,7 +413,7 @@ export const BLOCKER_KIND_HELP: Record<WorkBlockerKind, string> = {
   deploy: "a deploy (ref: a machine id for that machine's daemon update; none for the portal): clears when a different commit runs there",
   machine: 'a machine offline or asleep (ref: its id): clears when it is online',
   usage: "a Claude account's usage limit or pool hold (ref: the vault token's name as the pool shows it, \"vault-lothsahn-1\" or \"vault-lothsahn-1 …EAAA\", or the person whose pool it is, \"lothsahn\"; another account by its email or label; until: when the hold ends, optional, the pool's first reset is filled in): clears when that pool can serve a worker again or at until, whichever comes first, and the request's worker is resumed then (w1126)",
-  lock: 'a shared lock such as the nightly lab.lock (ref: its name; holder: the request holding it, if one does; until: when to look again): clears when the holder closes or reports, the nightly lab next reports, or at until',
+  lock: 'a shared lock or named hold (ref: its name; holder: the request holding it; until: when to look again): clears when the holder closes or reports, at until, or, ref "lab.lock" only, when the nightly lab reports; else by hand',
   time: 'a time (until: ISO): clears when it passes',
   ci: 'CI or checks on a pull request (ref: "owner/repo#123"): clears when no check is still running, or the PR merged or closed',
   pr: 'a pull request MERGING (ref: "owner/repo#123"): clears when it merges; one closed without merging asks the requester. Use it for "wait for #1291 to merge"; ci clears when the checks finish, merged or not',
@@ -390,6 +421,7 @@ export const BLOCKER_KIND_HELP: Record<WorkBlockerKind, string> = {
   worker: "another worker of the same request (w2476; ref: its session id): clears when it says DONE for its part or stops with a final report (no still-open line); FF Factory sets it from a stopped worker's report that waits on it",
   disk: `free disk space (ref: a machine id; w3338): clears ${DISK_RESUME_MARGIN_GB} GB above its warning line; refused if above it`,
   ffuslot: 'an ffu build slot on its worker\'s computer (w10898; ref: the machine id): clears when one is that worker\'s to take, in line order; only the worker sets it (blocked_on ffu_slot)',
+  openprs: 'its repository having fewer open pull requests than placement.openPrLimit (w11690; ref: the repository): clears when there is room for its turn; only FF Factory sets it, on requests no worker has started',
 };
 
 export interface BlockerFacts {
@@ -398,6 +430,8 @@ export interface BlockerFacts {
   work: (id: string) => WorkItem | undefined;
   /** w11534: why a request `work` does not give may still exist (the other ledger could not be read); undefined when it does not. */
   unread?: (id: string) => string | undefined;
+  /** w11590: which portal an id belongs to, as a sentence, when this one does not hand out its number. */
+  whose?: (id: string) => string | undefined;
   /** Whether a worker on `w` finished a turn (reported) after `since` (ms); `notCheckIn` (w2446): not one that ended with a check-in pending. */
   reportedSince?: (w: WorkItem, since: number, o?: { notCheckIn?: boolean }) => boolean;
   /**
@@ -416,14 +450,14 @@ export interface BlockerFacts {
   online?: (machineId: string) => boolean | undefined;
   /** w2443: whether a machine is paused from its tray app (a pause gate waits for both online and not paused). */
   paused?: (machineId: string) => boolean;
-  /** Whether a Claude account's meters are clear; undefined when unknown. */
-  usageClear?: (account: string) => boolean | undefined;
+  /** Whether work waiting on a Claude account's limit may go on; undefined when unknown. `gate` and `waiter` (the blocked request) say whose work it is (w11701). */
+  usageClear?: (account: string, gate?: WorkBlocker, waiter?: string) => boolean | undefined;
   /** When the nightly lab last posted its results (ms), if ever. */
   nightlyAt?: number;
   /** A pull request's checks: done (none still running, or it merged or closed) and a line saying how. */
   /** w3786: `head`, the commit the gate waits on, when it names one; the reading's `head` is the commit it is of. */
   /** w10890: `queued`: FF Factory's CI queue holds its run back, so nothing runs and no time limit counts. */
-  ci?: (ref: string, head?: string) => { done: boolean; text: string; none?: boolean; head?: string; cancelled?: true; ranLong?: true; queued?: true } | undefined;
+  ci?: (ref: string, head?: string) => { done: boolean; text: string; none?: boolean; head?: string; cancelled?: true; ranLong?: true; queued?: true; said?: string } | undefined;
   /** w10890: why a worker cannot run now (its computer on hold, paused or offline), or undefined when it can. */
   workerAway?: (sessionId: string) => string | undefined;
   /**
@@ -446,7 +480,7 @@ export interface BlockerFacts {
   /** w3338: a machine's sandbox volume, its free bytes and its warning line (disk_warn_gb); undefined when unknown. */
   disk?: (machineId: string) => { freeBytes: number; warnGB: number } | undefined;
   /** w10898: whether an ffu build slot on a machine is this worker's to take now (server/ffuSlotWait.ts slotTurn). */
-  ffuSlot?: (machineId: string, session: string) => { ready: boolean; why: string };
+  ffuSlot?: (machineId: string, session: string) => { ready: boolean; why: string; paused?: string };
 }
 
 /**
@@ -530,6 +564,28 @@ export function reviewsPr(w: Pick<WorkItem, 'id' | 'title' | 'brief' | 'relatedI
 
 const firstLine = (s: string | undefined) => (s ?? '').split('\n').map((l) => l.trim()).find(Boolean)?.slice(0, 160) ?? '';
 
+/**
+ * w11654: whether a lock gate is on the nightly lab itself ("lab.lock", "the nightly lab", "nightly-report"): its whole name
+ * is made of the nightly's own words. A hold that only mentions it ("not-before-nightly-fix") is a hold of its own. On
+ * 2026-12-27 the nightly's report cleared every lock gate, among them holds that waited on lothsahn's go.
+ */
+export function onNightly(b: Pick<WorkBlocker, 'kind' | 'ref'>): boolean {
+  if (b.kind !== 'lock') return false;
+  const words = (b.ref ?? '').toLowerCase().replace(/['\u2019]s\b/g, '').split(/[^a-z0-9]+/).filter(Boolean);
+  const own = new Set(['the', 'next', 'nightly', 'lab', 'lock', 'e2e', 'run', 'report', 'results']);
+  return words.every((w) => own.has(w)) && (words.includes('nightly') || (words.includes('lab') && words.includes('lock')));
+}
+
+/**
+ * w11654: whether nothing FF Factory can check ends this gate, so the requester's orchestrator, the dispatcher or a person
+ * must: a named hold with no holder and no time, not on the nightly, or a time gate whose time cannot be read. list_work
+ * shows it as waiting on them (shared/workState.ts blockedLive).
+ */
+export function clearedByHand(b: Pick<WorkBlocker, 'kind' | 'ref' | 'holder' | 'until'>): boolean {
+  const timed = Number.isFinite(Date.parse(b.until ?? ''));
+  return b.kind === 'time' ? !timed : b.kind === 'lock' && !b.holder && !timed && !onNightly(b);
+}
+
 /** Whether a blocker has cleared, is still open, or is stuck, and why. `waiter`: the request it blocks. */
 export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string): BlockerVerdict {
   const at = Date.parse(b.at) || f.now;
@@ -604,12 +660,15 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       const setter = gateSetter(b);
       const turn = b.ref && setter ? f.ffuSlot?.(b.ref, setter) : undefined;
       if (!turn) return late(`whether an ffu build slot on ${b.ref ?? 'its machine'} is free is not known yet`);
-      return turn.ready ? { state: 'clear', why: turn.why } : late(turn.why);
+      if (turn.ready) return { state: 'clear', why: turn.why };
+      // w11596: time in a line that was kept and handed out nothing (heldUntil) is not the slot's lateness; two days in all is.
+      const waited = f.now - Math.max(at, Date.parse(b.heldUntil ?? '') || 0);
+      return waited < DAY && age < 2 * DAY ? { state: 'open', why: turn.why } : late(turn.why);
     }
     case 'usage': {
       // w1126: whichever comes first, the pool having room again (each usage poll moves it) or the hold's own end (`until`,
       // the pool's first reset when it was blocked): a reading that lags its reset does not keep the work waiting.
-      if (b.ref && f.usageClear?.(b.ref) === true) return { state: 'clear', why: `${b.ref}'s usage meters are clear` };
+      if (b.ref && f.usageClear?.(b.ref, b, waiter) === true) return { state: 'clear', why: `an account it may use has room (it waited on ${b.ref}'s usage limit)` };
       if (b.until && f.now >= Date.parse(b.until)) return { state: 'clear', why: `the hold on ${b.ref ?? 'the account'} ended at ${utc(b.until, f.now)}` };
       return late(`${b.ref ?? 'the account'} is still at its limit${b.until ? ` (until ${utc(b.until, f.now)})` : ''}`);
     }
@@ -618,13 +677,19 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       if (h && !['new', 'question', 'queued', 'blocked', 'active'].includes(h.status)) return { state: 'clear', why: `${h.id}, which held ${b.ref ?? 'it'}, is ${h.status}` };
       // w2446: a turn the holder ended with a check-in pending (its timed run still holds the lock) is no report that it let go
       if (h && f.reportedSince?.(h, at, { notCheckIn: true })) return { state: 'clear', why: `${h.id}, which held ${b.ref ?? 'it'}, reported` };
-      if (f.nightlyAt && f.nightlyAt > at) return { state: 'clear', why: `the nightly lab reported since (${new Date(f.nightlyAt).toISOString().slice(0, 16).replace('T', ' ')} UTC)` };
+      // w11654: only a wait on the nightly itself; any other lock is a hold somebody named, which its report says nothing about.
+      if (onNightly(b) && f.nightlyAt && f.nightlyAt > at) return { state: 'clear', why: `the nightly lab reported since (${new Date(f.nightlyAt).toISOString().slice(0, 16).replace('T', ' ')} UTC)` };
       if (b.until && f.now >= Date.parse(b.until)) return { state: 'clear', why: `time to look again at ${b.ref ?? 'the lock'} (${utc(b.until, f.now)})` };
+      // w11654: a hold only somebody can clear stays until they do, and one with a time ahead until that time: neither is stuck.
+      if (clearedByHand(b)) return { state: 'open', why: `${b.ref ?? 'the hold'} stays until somebody clears it` };
+      if (b.until && Number.isFinite(Date.parse(b.until))) return { state: 'open', why: `${b.ref ?? 'the lock'} is held${h ? ` by ${h.id}` : ''} until ${utc(b.until, f.now)}` };
       return late(`${b.ref ?? 'the lock'} is held${h ? ` by ${h.id}` : ''}`);
     }
     case 'time': {
       const t = Date.parse(b.until ?? '');
-      if (!Number.isFinite(t) || f.now >= t) return { state: 'clear', why: `it is past ${utc(b.until, f.now)}` };
+      // w11654: a time that cannot be read is no time that passed: it waits for somebody (clearedByHand).
+      if (!Number.isFinite(t)) return { state: 'open', why: 'it has no time that can be read, so it stays until somebody clears it' };
+      if (f.now >= t) return { state: 'clear', why: `it is past ${utc(b.until, f.now)}` };
       return { state: 'open', why: `until ${utc(b.until, f.now)}` };
     }
     case 'ci': {
@@ -651,9 +716,9 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
         if (c.cancelled && c.ranLong) return { state: 'clear', why: `${c.text} (${b.afterHold.text}). If its log says it hit its time limit, it hung, and that is yours to fix; otherwise re-run its cancelled runs once (if one still shows in progress, wait for it to end first: gh run watch <run>) and block on its CI again` };
         if (c.cancelled && after < CI_RERUN_WAIT_MS) return { state: 'open', why: `${b.afterHold.text}; waiting for ${prLabel(b.ref)}'s cancelled runs to be re-run (its worker is woken to re-run them once if none starts by ${utc(new Date((Date.parse(b.afterHold.at) || at) + CI_RERUN_WAIT_MS).toISOString(), f.now)})` };
         if (c.cancelled) return { state: 'clear', why: `${b.afterHold.text}. ${c.text}, and no run of it started in the ${CI_RERUN_WAIT_MS / 60_000} min since the hold gave this wait back: re-run its cancelled runs once (gh run list --commit <head>, then gh run rerun <run>; if one still shows in progress, wait for it to end first: gh run watch <run>), then block on its CI again. A job that hit its time limit reads cancelled too: if its log says so, it hung, and that is yours to fix first` };
-        return { state: 'clear', why: `${c.text} (${b.afterHold.text})` };
+        return { state: 'clear', why: `${c.text} (${b.afterHold.text})${c.said ?? ''}` };
       }
-      if (c?.done) return { state: 'clear', why: c.text };
+      if (c?.done) return { state: 'clear', why: `${c.text}${c.said ?? ''}` };
       // w10890: held back in FF Factory's own CI queue: no run exists to be late or missing, however long it waits there
       // (nine ffu pull requests lost their place on 2026-12-23, their 6 h spent in the queue and their workers on hold).
       if (c?.queued) return { state: 'open', why: c.text };
@@ -709,11 +774,13 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       // but its own worker: it clears, so a compound gate whose other parts cleared resumes that worker (gatesCleared).
       // w8065: leg B of a fan-out waiting on leg A's pull request is a real wait: by the setter's leg, not the request.
       const ww = waiter ? f.work(waiter) : undefined;
-      const setter = gateSetter(b);
+      const setter = b.setBy ? undefined : gateSetter(b);
       if (h?.state === 'open' && ownPrMergeBy(ww, b.ref, h, ww && b.ref ? f.prLeg?.(ww, setter, b.ref, h) : undefined))
         return { state: 'clear', why: `${b.ref} is ${waiter}'s own pull request, which nothing merges but its worker (w8060): wait on its CI (ci:${b.ref}) and merge it yourself on green` };
       return late(p?.text ?? `PR ${b.ref} is open`);
     }
+    case 'openprs':
+      return { state: 'open', why: b.what };
     case 'steam': {
       // w2459: clears once enough computers are signed in to different Steam accounts for the pair run (busy or offline
       // ones count: what is left is capacity, and the request goes back to the dispatcher to queue or start).
@@ -740,7 +807,7 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
 
 /**
  * The worker of `w` that these gates' end resumes (w1094, Orchestrators.gateOwner): the worker that set one, when it still
- * exists; else, for a CI, deploy or usage gate or one a worker set, its newest that exists, with `gone` naming the setter it
+ * exists; else, for a CI, deploy or usage gate, a merge wait that replaced one (w11607) or one a worker set, its newest that exists, with `gone` naming the setter it
  * stands in for. Undefined: the dispatcher starts the request.
  */
 export function gateOwnerOf(w: WorkItem, gates: readonly WorkBlocker[], has: (sid: string) => boolean): { sid: string; gone?: string } | undefined {
@@ -750,7 +817,7 @@ export function gateOwnerOf(w: WorkItem, gates: readonly WorkBlocker[], has: (si
   if (setter) return { sid: setter };
   // w1126: a usage hold stopped a worker that has work in hand (w1116..w1124 waited two hours for someone to message them):
   // its end resumes that worker as CI's and a deploy's do; with none, the dispatcher starts the request.
-  if (!setters.length && !gates.some((g) => g.kind === 'ci' || g.kind === 'deploy' || g.kind === 'usage')) return undefined;
+  if (!setters.length && !gates.some((g) => g.kind === 'ci' || g.kind === 'deploy' || g.kind === 'usage' || isHandedGate(g))) return undefined;
   const sid = newestFirst(w).find(exists);
   return sid ? { sid, ...(setters.length ? { gone: setters[0] } : {}) } : undefined;
 }
@@ -893,7 +960,7 @@ export function prRefOf(text: string): string | undefined {
 }
 
 /** Why a blocker cannot be set as given, or undefined (decide_work block). */
-export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | 'on' | 'holder' | 'what'>, self: string, f: Pick<BlockerFacts, 'now' | 'work' | 'unread' | 'online' | 'disk'>): string | undefined {
+export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | 'on' | 'holder' | 'what'>, self: string, f: Pick<BlockerFacts, 'now' | 'work' | 'unread' | 'whose' | 'online' | 'disk'>): string | undefined {
   if (!b.what.trim()) return 'say what it waits for (blocker.what), e.g. "w633\'s timing table"';
   // w1089: capacity is Queued, never Blocked on a time (w1084 to w1088 sat "blocked until 04:35" for a free sandbox).
   // w10898: a worker's place in the ffu slot line is the one capacity wait it declares itself.
@@ -907,7 +974,8 @@ export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | '
     const t = follow(id, f as BlockerFacts);
     // w11534: a wait on a request of a ledger that cannot be read now is taken; the blocker watch judges it once it answers.
     if (!t && unreadOf(id, f)) return undefined;
-    if (!t) return `no request "${id}"`;
+    const whose = t ? undefined : f.whose?.(id);
+    if (!t) return `no request "${id}"${whose ? `. ${whose}` : ''}`;
     if (t.id.toLowerCase() === self.toLowerCase()) return `${id} is merged into ${self}: a wait on it is a wait on ${self} itself, which never clears (w2610)`;
     // w7433: refused with how it ended, so whoever asked goes on with its result (w5616's worker waited 2 h on w7406, closed).
     if (workClosed(t)) return `${id} is ${t.status} already, nothing to wait for: ${closedOutcome(t)} (read_work ${t.id} for its whole result). Go on with that result (start this one), or say what else it waits for`;
@@ -942,6 +1010,8 @@ export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | '
       const t = f.work(self);
       return b.ref && t && onRequest(t, b.ref) ? undefined : `blocker.ref: a worker's session id on ${self} (w2476)`;
     }
+    case 'openprs':
+      return 'FF Factory alone sets an openprs gate (placement.openPrLimit, w11690)';
     case 'ffuslot':
       return b.ref ? undefined : 'blocker.ref: the machine id';
     case 'disk':

@@ -269,13 +269,13 @@ test('w8417: a night running in a worker\'s checkout: its daemon reports it, the
   const pid = hostPid(id);
   assert.equal(mm.longRunOf('mx', id), undefined, 'no night yet');
 
-  // The night: a live process, and its state file as scripts/nightly writes it (nightly.sh's builds folder in the worker's
-  // checkout, watchdog.py's float start).
+  // The night: a live process, and its state file as scripts/nightly writes it once its build step began (w11689: builds is
+  // the machine's shared player cache, outside the worker's checkout; workerSession names the worker), watchdog.py's float start.
   const night = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { env: { ...process.env, NODE_V8_COVERAGE: '' }, stdio: 'ignore' });
   t.after(() => void night.kill('SIGKILL'));
   const stateFile = path.join(nightly, 'state', '2026-12-05.json');
   const state = (status: string) =>
-    fs.writeFileSync(stateFile, JSON.stringify({ tag: '2026-12-05', status, request: 'w8398', attempt: 1, step: 'BAL-early-economy-gatling', started: Date.now() / 1000, pid: night.pid, builds: path.join(tmp, 'app', 'agents', 'sb', 'Builds', 'cache') }));
+    fs.writeFileSync(stateFile, JSON.stringify({ tag: '2026-12-05', status, request: 'w8398', attempt: 1, step: 'BAL-early-economy-gatling', started: Date.now() / 1000, pid: night.pid, builds: path.join(tmp, 'player-cache'), workerSession: id }));
   state('running');
   const reported = () => /^night 2026-12-05 \(w8398\), attempt 1, step BAL-early-economy-gatling, pid \d+$/.test(mm.longRunOf('mx', id) ?? '');
   await until('its daemon reports the night under it', reported, 40_000, logs);
@@ -312,6 +312,15 @@ test('w8417: a night running in a worker\'s checkout: its daemon reports it, the
   assert.ok(moves >= 1, 'moved once the night was over');
   assert.equal(turnEnds[2], 'Tools: list_ffbox_files, wake_me', 'the next turn runs on the new code');
   assert.notEqual(hostPid(id), pid, 'in a new host');
+
+  // w11689: a night begun during a turn is known at that turn's end, when the portal may move the worker, not 15 s later.
+  let atEnd: string | undefined;
+  sessions.events.on('turnEnd', () => (atEnd = mm.longRunOf('mx', id)));
+  await until('idle after it', () => s.info.status === 'idle' && mm.longRunOf('mx', id) === undefined);
+  state('running');
+  sessions.send(id, '#tools');
+  await until('the turn the night began in', () => turnEnds.length === 4, 60_000, logs);
+  assert.match(atEnd ?? '', /^night 2026-12-05/);
 });
 
 test("w6548: a daemon killed before its offset save landed: the next daemon reads the host's lines again from that offset, and its turn end reaches the portal once", { timeout: 180_000 }, async (t) => {
@@ -494,7 +503,9 @@ test("w1688: a worker that prints vault secrets, whatever they are called, leave
   const forms = (v: string) => [v, encodeURIComponent(v), Buffer.from(v).toString('base64').replace(/=+$/, '')];
   const leaks = (text: string) => [A, B].flatMap(forms).filter((f) => text.includes(f)).length;
   const filesIn = (dir: string): string[] => (fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.join(e.parentPath, e.name)) : []);
-  const readAll = (dir: string) => filesIn(dir).map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+  // Windows lets nobody else open the lock a running daemon holds; it has no text of a worker's in it.
+  const held = (f: string) => process.platform === 'win32' && path.basename(path.dirname(f)) === 'daemon-lock';
+  const readAll = (dir: string) => filesIn(dir).filter((f) => !held(f)).map((f) => fs.readFileSync(f, 'utf8')).join('\n');
 
   daemon();
   await until('online', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined, 60_000, logs);

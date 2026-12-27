@@ -319,12 +319,12 @@ test('w8726 warn: nothing is refused; every hand-over is one line, and the taker
   assert.match(r.log[0], /^ffu-slot w8726 admission \(warn\): would wait: needs 14\.0 GB, 20\.0 GB free \(slot1: target 0\.0 GB, its own branch; no other build writing; warning line 15\.0 GB; 5\.0 GB left for it; .*\) for aaaa1111$/);
   assert.ok(a.said.some((l) => /w8726 admission \(warn\): would wait: needs 14\.0 GB, 20\.0 GB free .*; warn mode refuses nothing, the take goes on\n$/.test(l)), a.said.join(''));
   assert.equal(a.admission!.refused, undefined);
-  // The real log is take-sweep.log, one stamped line.
+  // The real log is take-sweep.log, one stamped line, beside each take's checkout line (w11639).
   releaseSlot(a, {});
   const real = deps(root, 'bbbb2222', r, { live: ['aaaa1111', 'bbbb2222'] });
   delete real.admission!.log;
   assert.equal(takeSlot(real, { branch: 'feat', remote }), 'slot1');
-  const text = fs.readFileSync(path.join(root, 'ffu-sandboxes', 'take-sweep.log'), 'utf8');
+  const text = fs.readFileSync(path.join(root, 'ffu-sandboxes', 'take-sweep.log'), 'utf8').split('\n').filter((l) => l.includes('w8726')).map((l) => `${l}\n`).join('');
   assert.match(text, /^\d{4}-\d\d-\d\dT[\d:.]+Z ffu-slot w8726 admission \(warn\): would wait: needs 14\.0 GB, 20\.0 GB free .* for bbbb2222\n$/);
 });
 

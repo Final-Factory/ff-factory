@@ -60,6 +60,14 @@ jobs:
         run: npm run typecheck
       - name: Typecheck (web)
         run: npm --prefix web run typecheck
+      # w10397: the pull request's merge commit against its first parent, main as it is now. By hand: `npm run prepush`.
+      - name: No new synchronous call on the daemon's loop
+        if: github.event_name == 'pull_request'
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          git fetch --quiet --no-tags --depth=2 origin "$SHA"
+          node scripts/check-sync-calls.ts "$SHA^1"
       - name: Build the web UI
         if: github.event_name != 'push'
         run: npm --prefix web run build
@@ -110,6 +118,9 @@ jobs:
       - run: npm ci --no-audit --no-fund
       # A few tests load the web's code (server/swClick.test.ts, server/vault.test.ts, scripts/release.test.ts).
       - run: npm ci --prefix web --no-audit --no-fund
+      # w11658: a test file's process that crashes says nothing itself; a failed shard prints its native stack below.
+      - name: Keep a crashed process's core
+        run: bash scripts/ci-crash-stacks.sh on "$RUNNER_TEMP/cores"
       - name: Unit tests with coverage
         timeout-minutes: 11
         shell: bash
@@ -119,6 +130,7 @@ jobs:
           FF_STRIP_CACHE: ${{ runner.temp }}/strip-cache
         run: |
           set -o pipefail
+          ulimit -c unlimited
           # npm run test:coverage's command on this shard's files, plus stripCache.ts, TEST_FLAGS and the lcov report (node takes
           # options only before the files). scripts/testEnv.test.ts fails when the two differ: until w11577 this step ran without
           # testEnv.ts, the guard every other test run loads. PowerShell 7 (pwsh, on the runner) runs the scripts' tests
@@ -126,6 +138,9 @@ jobs:
           # The shard's files on a line of their own: a planner that fails must fail the step, not leave node to look for tests.
           files=$(node scripts/test-shards.ts --shard ${{ matrix.shard }}/${{ strategy.job-total }} server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts)
           node scripts/test-watchdog.ts --minutes 10 -- node --import ./scripts/testEnv.ts --import ./scripts/stripCache.ts --test $TEST_FLAGS --test-reporter=lcov --test-reporter-destination="$RUNNER_TEMP/unit.lcov" --experimental-test-coverage --test-coverage-exclude='**/*.test.ts' --test-coverage-exclude='e2e/**' --test-coverage-exclude='node_modules/**' $files 2>&1 | tee coverage.txt
+      - name: The native stack of each process that crashed
+        if: failure()
+        run: bash scripts/ci-crash-stacks.sh show "$RUNNER_TEMP/cores"
       - name: Test files' time (a file whose process outlives its tests, or one over 150 s, fails here)
         if: always()
         shell: bash
@@ -232,7 +247,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          node --import ./scripts/testEnv.ts --test --test-reporter=spec machine/fenceGuard.test.ts machine/childGit.test.ts machine/childFenceStart.test.ts 2>&1 | tee fence-tests.txt
+          node --import ./scripts/testEnv.ts --test --test-reporter=spec machine/fenceGuard.test.ts machine/childGit.test.ts machine/childFenceStart.test.ts machine/closedFenced.test.ts machine/closedFencedPush.test.ts 2>&1 | tee fence-tests.txt
           # green only when every live test ran (a skipped one passes unseen otherwise)
           grep -E '^ℹ skipped 0$' fence-tests.txt >/dev/null || { echo "::error::a live fence test was skipped on macOS"; exit 1; }
 
@@ -278,6 +293,37 @@ jobs:
           set -o pipefail
           node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/twoPortals.test.ts 2>&1 | tee two-portals.txt
           grep -E '✔ two portals on one computer' two-portals.txt >/dev/null || { echo '::error::the cases did not run'; exit 1; }
+      - name: A project's worker starts inside the main daemon's fence (w11579)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec machine/projectFence.test.ts 2>&1 | tee project-fence.txt
+          grep -E '^ℹ skipped 0$' project-fence.txt >/dev/null || { echo '::error::a live fence case was skipped'; exit 1; }
+      # Linux runs it with the whole suite, Windows in windows.yml.
+      - name: A project daemon's read fence stays on in a fresh folder (w11582)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec machine/projectReadFence.test.ts 2>&1 | tee read-fence.txt
+          grep -F "✔ a project daemon's read fence stays on" read-fence.txt >/dev/null || { echo '::error::the live read fence case did not run'; exit 1; }
+      - name: The clean-up gaps two portals on one computer had (w11576)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/w11576TwoPortalGaps.test.ts 2>&1 | tee two-portal-gaps.txt
+          grep -E '^ℹ skipped 0' two-portal-gaps.txt >/dev/null || { echo '::error::a case was skipped'; exit 1; }
+      # Not about two portals: this job is the one that runs on each OS a computer of ours has.
+      - name: A read-only diagnosis job cannot delete or write (w11622)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -y -q bubblewrap; fi
+          node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/opsReadOnly.test.ts server/opsReadOnlyRun.test.ts 2>&1 | tee read-only.txt
+          grep -E '^ℹ skipped 0' read-only.txt >/dev/null || { echo '::error::the live limit was skipped'; exit 1; }
 
   coverage:
     # The shards' coverage added up (scripts/lcov-merge.ts): the table one run of the whole suite printed before w5679.

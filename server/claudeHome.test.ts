@@ -171,6 +171,8 @@ test("a standing agent's launch (no sandbox) gets the Medium folder from buildOp
   const spec = { cwd: w.base, settingSources: ['user'], append: '', strictMcp: true, env: { CLAUDE_CODE_OAUTH_TOKEN: 'x' }, guard: { id: 'standing-a', ownPath: w.base, protectedPaths: [] } } as unknown as LaunchSpec;
   assert.equal(buildOptions(spec, {}, env as NodeJS.ProcessEnv).env?.CLAUDE_CONFIG_DIR, path.join(w.root, 'claude-medium'));
   assert.equal(buildOptions({ ...spec, sandbox: 'slot1' }, {}, env as NodeJS.ProcessEnv).env?.CLAUDE_CONFIG_DIR, w.dir);
+  // w11647: Claude Code removes its transcripts after 30 days by itself; no launch of ours lets it.
+  for (const l of [spec, { ...spec, sandbox: 'slot1' }]) assert.equal((buildOptions(l, {}, env as NodeJS.ProcessEnv).settings as { cleanupPeriodDays?: number }).cleanupPeriodDays, 3650);
 });
 
 // The real Claude Code CLI: a SessionStart hook planted in the workers' settings.json, and one in the Medium agents', each

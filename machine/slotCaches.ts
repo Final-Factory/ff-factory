@@ -12,11 +12,13 @@
  *   "on", the entries a tool names by content and never writes in place (uv's archive-v0, npm's content-v2, Playwright's
  *   browser revisions: SlotCacheTool.link) are hard-linked from the seed instead (linkedCopy), and the uv seed gets `uv
  *   cache prune` first (biscuit, 2026-12-12: 15 light folders' clones, full copies, reached 86 GB; one prune of cache/uv
- *   freed 6.10 GB each clone had copied);
+ *   freed 6.10 GB each clone had copied); w11605: under "on" there, symlinks into the seed for what a tool only reads
+ *   (SlotCacheTool.symlink), and what a tool unpacks again by itself is left out (SlotCacheTool.skip);
  * - w9062: none made or refreshed while the disk is short of space (lowDisk), and none for an idle light folder with no
  *   folder under "warn" (its agents use the seeds; ensure clones it when the portal makes it);
  * - refreshed once a day while the sandbox is idle: what is new in the clone goes back into the seed first (mergeBack), then
- *   the clone is made again from the seed, so every slot gets what any slot downloaded;
+ *   the clone is made again from the seed, so every slot gets what any slot downloaded. Idle is asked again before each
+ *   cache is swapped (w11580): a worker that started during the copy keeps the one it has;
  * - each sandbox agent's and editor's environment names its own clone (UV_CACHE_DIR, PIP_CACHE_DIR and the rest).
  * Measured on m5, 2026-11-26: an APFS clone of cache/uv (331 MB) took 1.62 s; `uv run --with pillow` ran in 0.042-0.044 s warm
  * from the clone as from the shared cache (first run 0.067 s against 0.145 s).
@@ -121,6 +123,19 @@ export interface SlotCacheTool {
    * npm links only content-v2; cargo trusts what sits in its home and is never linked).
    */
   link?: RegExp[][];
+  /**
+   * w11605: under "on", on a Linux disk with no block clone, the folders (patterns as `link`) whose files a clone names by a
+   * symlink into the seed instead of copying them. Safe where a hard link is not: a write through a symlink is a write to the
+   * seed's own path, which the lock refuses, and it opens nothing a worker cannot name already. The folders themselves are
+   * the slot's own, so a tool adds and deletes files as in a copy. Only for files the tool never opens to write: such a
+   * write would fail, where in a copy it works. A link whose seed file is gone reads as a missing file.
+   */
+  symlink?: RegExp[][];
+  /**
+   * w11605: folders (patterns as `link`) left out of a clone on a Linux disk with no block clone, because the tool makes them
+   * again from the rest of its cache, offline, when it needs them. A disk with block clones copies them: that costs nothing.
+   */
+  skip?: RegExp[][];
 }
 
 /**
@@ -156,7 +171,7 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
     bound: "entries",
   },
   // npm: an index entry whose content is gone, or content no index names, is a miss and fetched again (cacache checks integrity)
-  { dir: "npm", env: "npm_config_cache", merge: { files: [/^_cacache$/] }, bound: "entries", link: [[/^_cacache$/, /^content-v\d+$/]] },
+  { dir: "npm", env: "npm_config_cache", merge: { files: [/^_cacache$/] }, bound: "entries", link: [[/^_cacache$/, /^content-v\d+$/]], symlink: [[/^_cacache$/, /^content-v\d+$/]] },
   {
     dir: path.join("nuget", "packages"),
     env: "NUGET_PACKAGES",
@@ -174,8 +189,17 @@ export const SLOT_CACHE_TOOLS: readonly SlotCacheTool[] = [
     bound: "warn",
     // a browser revision is installed into its own folder once and only run after
     link: [[/^[^.]/]],
+    // not the files beside the browser's folder: Playwright writes DEPENDENCIES_VALIDATED there again every 30 days
+    symlink: [[/^[^.]/, /./]],
   },
-  { dir: "cargo", env: "CARGO_HOME", lateClone: true },
+  {
+    dir: "cargo",
+    env: "CARGO_HOME",
+    lateClone: true,
+    // a .crate file is written once and then only read; cargo unpacks registry/src from it, and git/checkouts from git/db
+    symlink: [[/^registry$/, /^cache$/]],
+    skip: [[/^registry$/, /^src$/], [/^git$/, /^checkouts$/]],
+  },
 ];
 
 /** The determinism audit's own folder per slot (FF_DETERMINISM_AUDIT_DIR): made empty, never cloned or merged. */
@@ -194,6 +218,8 @@ export interface SlotMarker {
    * in a folder workers write is a way in (machine/lockIn.ts).
    */
   linked?: string[];
+  /** w11605: the tools whose clone holds symlinks into the seed (SlotCacheTool.symlink): a whole clone under "on". */
+  symlinked?: string[];
 }
 
 /**
@@ -331,6 +357,7 @@ function probeBlockClone(dir: string): boolean | undefined {
  * GNU `cp -al`, a worker's rights), the rest copied as before. Folders on the way to a linked entry are made here, one
  * level at a time, from what readdir says is a folder (never a link). An entry whose link fails (another disk, the fence
  * refuses it) is copied instead and named in `fellBack`. Returns the entries linked and the ones that fell back.
+ * w11605: with `symLink` they are symlinks to the seed's files instead (GNU `cp -Rs`); a folder `skip` names is left out.
  */
 export async function linkedCopy(
   seed: string,
@@ -338,33 +365,38 @@ export async function linkedCopy(
   link: RegExp[][],
   copy: WorkerCopy,
   removeTree: (dir: string) => Promise<void>,
+  o: { symLink?: boolean; skip?: RegExp[][] } = {},
 ): Promise<{ linked: number; fellBack: string[] }> {
+  const how = o.symLink ? { symLink: true } : { hardLink: true };
   let linked = 0;
   const fellBack: string[] = [];
-  const walk = async (rel: string, pats: RegExp[][]) => {
+  const walk = async (rel: string, pats: RegExp[][], skips: RegExp[][]) => {
     fs.mkdirSync(path.join(fresh, rel));
     for (const e of fs.readdirSync(path.join(seed, rel), { withFileTypes: true })) {
       const r = path.join(rel, e.name);
       const src = path.join(seed, r);
       const dst = path.join(fresh, r);
-      const here = e.isDirectory() && !e.isSymbolicLink() ? pats.filter((p) => p[0]!.test(e.name)) : [];
+      const matching = (ps: RegExp[][]) => (e.isDirectory() && !e.isSymbolicLink() ? ps.filter((p) => p[0]!.test(e.name)) : []);
+      const here = matching(pats);
+      const out = matching(skips);
+      if (out.some((p) => p.length === 1)) continue;
       if (here.some((p) => p.length === 1)) {
         try {
-          await copy(src, dst, { links: "keep", hardLink: true });
+          await copy(src, dst, { links: "keep", ...how });
           linked++;
           continue;
         } catch (err) {
           fellBack.push(`${r} (${(err as Error).message.split("\n")[0]!.slice(0, 120)})`);
           if (fs.existsSync(dst)) await removeTree(dst);
         }
-      } else if (here.length) {
-        await walk(r, here.map((p) => p.slice(1)));
+      } else if (here.length || out.length) {
+        await walk(r, here.map((p) => p.slice(1)), out.map((p) => p.slice(1)));
         continue;
       }
       await copy(src, dst, { links: "keep" });
     }
   };
-  await walk("", link);
+  await walk("", link, o.skip ?? []);
   return { linked, fellBack };
 }
 
@@ -480,6 +512,11 @@ export interface SlotCachesDeps {
    * clone, never under "on". The daemon sets it on Linux (daemon.json slotCacheLinks "off" unsets it). Missing: never.
    */
   hardLinks?: boolean;
+  /**
+   * w11605: under "on", where the disk has no block clone, a clone may name the seed's files by symlink (SlotCacheTool.symlink)
+   * and leave out what its tool makes again (skip). The daemon sets it as hardLinks. Missing: never.
+   */
+  symLinks?: boolean;
   /** w9062: whether the disk at a slot folder makes block clones (default hasBlockClone). */
   blockClone?: (dir: string) => boolean;
   /**
@@ -1343,6 +1380,11 @@ export class SlotCaches {
     return this.ensure(sandbox, waitMs, true);
   }
 
+  /** w11605: whether clones on a disk with no block clone are made of symlinks into the seeds. */
+  private symLinking(): boolean {
+    return this.d.setting === "on" && !!this.d.symLinks;
+  }
+
   private trimMode(): IdleSlotCacheFloorMode {
     return this.d.idleFloorMode ?? "off";
   }
@@ -1353,7 +1395,7 @@ export class SlotCaches {
       const slots = slotCachesRoot(this.d.root);
       fs.mkdirSync(slots, { recursive: true });
       if (!plainDirAt(slots, this.d.root, path.relative(this.d.root, slots))) return `${slots} is no plain folder`;
-      return this.d.tooFull?.(!(this.d.blockClone ?? sharesBlocks)(slots));
+      return this.d.tooFull?.(!this.symLinking() && !(this.d.blockClone ?? sharesBlocks)(slots));
     } catch (e) {
       return (e as Error).message;
     }
@@ -1858,6 +1900,7 @@ export class SlotCaches {
    * Make a sandbox's clones (again). `refresh`: the sandbox is idle and had clones: merge what is new back into the seed
    * first, then replace each clone. A tool whose seed is missing gets an empty folder. `until` (ensure, w6393): when the
    * light folder's create answered and its worker may run; past it a cache folder that is there is never replaced.
+   * Without it (a tick's pass) the sandbox is asked for again before each cache that is there is replaced (w11580).
    */
   async make(sandbox: string, refresh: boolean, until?: number): Promise<string> {
     const dir = slotCacheDir(this.d.root, sandbox);
@@ -1873,6 +1916,14 @@ export class SlotCaches {
     /** Caches whose copy was dropped, the folder there kept (review w6394). */
     const left: string[] = [];
     const failed: string[] = [];
+    /** w11580: caches kept because a worker started in the sandbox after the pass found it idle. */
+    const startedIn: string[] = [];
+    /** Whether nothing runs in the sandbox now either: one no longer listed, or no answer, counts as a worker there. */
+    const stillIdle = () =>
+      within(Promise.resolve().then(() => this.d.sandboxes()), this.d.sandboxesMs ?? SANDBOXES_MS, "the pool's sandboxes").then(
+        (all) => all.some((s) => s.id === sandbox && s.idle),
+        () => false,
+      );
     /**
      * w8448: caches a refresh left as they were because a process holds a file in them (BEAST, 2026-12-05: agent11's cargo
      * rename failed with EPERM, logged as "tried again in 60 min"). Kept, not failed: the next daily refresh tries them again.
@@ -1887,8 +1938,11 @@ export class SlotCaches {
     /** w9062: the caches this pass hard-linked from the seed, and the entries whose link fell back to a copy. */
     const linkedNow: string[] = [];
     const fellBack: string[] = [];
+    /** w11605: the caches this pass made with symlinks into the seed. */
+    const symlinkedNow: string[] = [];
+    const symLink = this.symLinking();
     let linking: boolean | undefined;
-    const mayLink = () => (linking ??= !!this.d.hardLinks && this.d.setting !== "on" && !(this.d.blockClone ?? hasBlockClone)(dir));
+    const mayLink = () => (linking ??= (symLink || (!!this.d.hardLinks && this.d.setting !== "on")) && !(this.d.blockClone ?? hasBlockClone)(dir));
     /** The process list, read once per refresh (and again after a refused rename). */
     let places: Promise<readonly ProcPlace[] | undefined> | undefined;
     const readPlaces = (again = false) => {
@@ -1934,6 +1988,12 @@ export class SlotCaches {
       const seed = path.join(seedRoot, t.dir);
       // w9062: under "on" a clone hard-linked to the seed is replaced by a copy, as a refresh replaces it
       const replace = refresh || (this.d.setting === "on" && !!before?.linked?.includes(t.dir));
+      // w11580: a worker is there since an earlier cache of this pass: nothing more is copied only to be dropped.
+      if (replace && startedIn.length && fs.existsSync(own)) {
+        startedIn.push(t.dir);
+        tools.push(t.dir);
+        continue;
+      }
       if (replace && t.merge && fs.existsSync(own)) {
         // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
         this.step = `${sandbox}: merging its ${t.dir} back into the seed`;
@@ -1993,9 +2053,10 @@ export class SlotCaches {
             await this.d.pruneSeedUv(SEED_UV_FRESH_MS).catch(() => undefined);
           }
           this.step = `${sandbox}: copying the ${t.dir} seed`;
-          if (t.link && mayLink()) {
-            const r = await linkedCopy(seed, fresh, t.link, this.d.copy, this.d.removeTree);
-            if (r.linked) linkedNow.push(t.dir);
+          const link = symLink ? t.symlink : t.link;
+          if ((link || t.skip) && mayLink()) {
+            const r = await linkedCopy(seed, fresh, link ?? [], this.d.copy, this.d.removeTree, { symLink, skip: t.skip });
+            if (r.linked) (symLink ? symlinkedNow : linkedNow).push(t.dir);
             fellBack.push(...r.fellBack.map((f) => `${t.dir}/${f}`));
           } else await this.d.copy(seed, fresh, { links: "keep" });
         }
@@ -2006,6 +2067,15 @@ export class SlotCaches {
           this.step = `${sandbox}: dropping its fresh ${t.dir} copy (a folder is there it must keep)`;
           await this.d.removeTree(fresh);
           left.push(t.dir);
+          tools.push(t.dir);
+          continue;
+        }
+        // w11580: the copy can take minutes, and a worker that started meanwhile would lose its cache in the middle of a
+        // command. Asked last: from the answer to the renames nothing else is waited for.
+        if (until === undefined && fs.existsSync(own) && !(await stillIdle())) {
+          this.step = `${sandbox}: dropping its fresh ${t.dir} copy (a worker started there)`;
+          await this.d.removeTree(fresh);
+          startedIn.push(t.dir);
           tools.push(t.dir);
           continue;
         }
@@ -2058,12 +2128,15 @@ export class SlotCaches {
     // goes by it.
     const kept = tools.filter((x) => !madeNow.includes(x));
     const completing = !refresh && !!before;
-    const linked = tools.filter((x) => (madeNow.includes(x) ? linkedNow.includes(x) : !!before?.linked?.includes(x)));
+    const nowOrBefore = (now: string[], was?: string[]) => tools.filter((x) => (madeNow.includes(x) ? now : was)?.includes(x));
+    const linked = nowOrBefore(linkedNow, before?.linked);
+    const symlinked = nowOrBefore(symlinkedNow, before?.symlinked);
     const marker: SlotMarker = {
       v: 1,
       made: completing ? before.made : this.now(),
       tools,
       ...(linked.length ? { linked } : {}),
+      ...(symlinked.length ? { symlinked } : {}),
     };
     writeFileSafe(path.join(dir, MARKER), JSON.stringify(marker));
     if (failed.length) this.retryAt.set(sandbox, this.now() + RETRY_MS);
@@ -2074,7 +2147,7 @@ export class SlotCaches {
       : refresh && !madeNow.length
         ? `nothing made again from the shared seed (${secs} s)`
         : `${refresh ? "made again" : "made"} from the shared seed in ${secs} s (${(refresh ? madeNow : tools).join(", ")})`;
-    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${busy.length ? `; kept as it was, in use: ${busy.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${refused.length ? `; kept as it was, the OS refused to move it aside: ${refused.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${freshHeld.length ? `; kept as it was, its fresh copy could not be renamed in: ${freshHeld.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""}${linkedNow.length ? `; hard-linked the seed's content-addressed entries of ${linkedNow.join(", ")} (no block clones on this disk, w9062)` : ""}${fellBack.length ? `; copied, their link failed: ${fellBack.slice(0, 5).join("; ")}${fellBack.length > 5 ? ` and ${fellBack.length - 5} more` : ""} (w9062)` : ""} (w5615)`;
+    const line = `slot caches: ${sandbox}: ${what}${refresh ? `, ${merged} new entr${merged === 1 ? "y" : "ies"} merged back first` : ""}${busy.length ? `; kept as it was, in use: ${busy.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${refused.length ? `; kept as it was, the OS refused to move it aside: ${refused.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${freshHeld.length ? `; kept as it was, its fresh copy could not be renamed in: ${freshHeld.join("; ")}; tried again at the next daily refresh (w8448)` : ""}${left.length ? `; kept the folder a worker may be using, not replaced: ${left.join(", ")} (review w6394)` : ""}${startedIn.length ? `; kept as it was, its sandbox is no longer idle: ${startedIn.join(", ")}; tried again ${refresh ? "at the next daily refresh" : "once it is idle"} (w11580)` : ""}${failed.length ? `; failed: ${failed.join("; ")}; the missing ones are tried again in ${RETRY_MS / 60_000} min (w6284)` : ""}${linkedNow.length ? `; hard-linked the seed's content-addressed entries of ${linkedNow.join(", ")} (no block clones on this disk, w9062)` : ""}${symlinkedNow.length ? `; symlinked to the read-only seed's files of ${symlinkedNow.join(", ")} (no block clones on this disk, w11605)` : ""}${fellBack.length ? `; copied, their link failed: ${fellBack.slice(0, 5).join("; ")}${fellBack.length > 5 ? ` and ${fellBack.length - 5} more` : ""} (w9062)` : ""} (w5615)`;
     this.d.log(line);
     return line;
   }

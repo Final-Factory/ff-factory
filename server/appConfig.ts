@@ -1,4 +1,5 @@
 import { moveRescueConfigError, type MoveRescueConfig } from './moveRescue.ts';
+import { readOpenPrLimit } from './openPrLimit.ts';
 import { lightCapConfigError, type LightFolderCapConfig } from './lightCap.ts';
 import { checkoutPinConfigError, type CheckoutPinConfig } from './checkoutPin.ts';
 import { portalSshConfigError, type PortalSshConfig } from './machineSsh.ts';
@@ -12,13 +13,16 @@ import { FFBOX_HASH_FILE, ffboxTokenHash, secretsDirOf, writeFfboxTokenHash } fr
 import { parseAgyPin, vaultContext } from './vault.ts';
 import { PROVIDER_TOKEN, tokenSha256 } from './providerProtocol.ts';
 import { USER_ID } from './identity.ts';
+import { EXCEPT_MAX, isExceptId } from './machineDrain.ts';
 import { writeFileDurable } from './durable.ts';
 import { EXCLUSION_MODES, placeId, type ExclusionMode } from './placement.ts';
 import { MIN_PRIORITIES, type MinPriority } from '../shared/capacity.ts';
 import { DEV_DEFAULTS, type DevRequestsConfig } from './devRequests.ts';
 import { MAX_ATTACHMENTS_RANGE } from '../shared/attachments.ts';
+import { STOP_KINDS } from './intakeRules.ts';
 import { STALE_OUTPUT_DEFAULTS, staleOutputSettings, type StaleOutputSettings } from './staleOutput.ts';
 import { poolLimits, poolSettingProblem, weeklyCapsProblem, type PoolConfigKey } from './tokenPool.ts';
+import { dataGuardSettings } from './dataGuard.ts';
 import { AUTO_COMPACT_LIMITS, EARLY_COMPACT_MIN_TOKENS } from './autoCompact.ts';
 
 /** The efforts worker.effort takes (w2000, lothsahn's brief: "validated to low, medium, high or max"). */
@@ -45,10 +49,23 @@ export const SETTABLE_KEYS = [
   // The continuous clean-up's pace and soft threshold, on this host and on the machines (optional `machine`).
   'hostGuard.cleanup.everyMinutes',
   'hostGuard.cleanup.softFreeGB',
-  // The portal's pictures and videos of idle conversations (w2268, server/mediaRetention.ts): days, 0 never.
+  // The one rule for large files nothing uses (w11647, server/retention.ts): the days, the switch that lets it delete, its hourly batch.
+  'retention.days',
+  'retention.delete',
+  'retention.deleteOnComputers',
+  'retention.batchMB',
+  'retention.batchFiles',
+  // This portal's own days for pictures, videos and recordings: 0 never.
   'hostGuard.cleanup.mediaDays',
+  // The data guard's deleting of old chats (w11603, server/dataGuard.ts): how long they stay, from how full a disk they go, the
+  // switch that keeps them all, and the pause after a project's move.
+  'dataGuard.retainDays',
+  'dataGuard.pruneAtUsedPercent',
+  'dataGuard.deleteChats',
+  'dataGuard.movePauseDays',
   'machines.cleanup.everyMinutes',
   'machines.cleanup.softFreeGB',
+  'machines.cleanup.steadySlotTrim',
   // The stale build and run output rules (w459, server/staleOutput.ts): this host's, and every machine's.
   'hostGuard.cleanup.staleOutput',
   'machines.cleanup.staleOutput',
@@ -78,6 +95,9 @@ export const SETTABLE_KEYS = [
   // docs/machines.md): "warn" (unset: journal and report only), "on" (stop or skip them, when a started new worker holds
   // each of their requests) or "off" (no check: the recovery switch); null puts back "warn".
   'movedAwayWorkers',
+  // w11569: the orchestrator's review of each question card before its person sees it (server/cardReview.ts): "on", "log"
+  // (cards shown as before, the review only recorded) or "off" (the recovery switch); null puts back the code default.
+  'cardReview',
   // w6998: the move rescue of a worker whose request moves off its computer (server/moveRescue.ts): { default, machines }
   // of "off" (nothing: the recovery switch), "warn" (read and report only) or "on" (push and publish too), by the machine it
   // moves off; null puts back the default (lothdesktop "warn", the rest "off").
@@ -94,9 +114,13 @@ export const SETTABLE_KEYS = [
   'portalSsh',
   'tmpWriteFence',
   'ffuSlotFence',
+  // w11665: a worker's call whose guard hit an error of its own: "on" (unset: refused) or "warn" (let through: the recovery
+  // switch); null puts back "on".
+  'guardErrors',
   // w8067: a Windows worker's rm -r of a folder holding a junction: "on" (unset: refused, with the rd command) or "warn"
   // (only warned: the recovery switch); null puts back "on".
   'junctionRmFence',
+  'opsReadOnlyGuard',
   // w6768: a check-in nothing can deliver (server/agents.ts resumeLost): "on" (unset: its work resumes elsewhere with the
   // check-in's note) or "warn" (Stalled and the dispatcher told only: the recovery switch); null puts back "on".
   'lostCheckIns',
@@ -121,6 +145,7 @@ export const SETTABLE_KEYS = [
   'ciFreshRecheckMax',
   // w11479: the text check for a changed type the other side's new code uses, before an ffu merge ("on" unset; "off" disables at once).
   'ciClashCheck',
+  'ciStaleFilesCheck',
   'lightFolderCap',
   'folderSaves',
   'looseAttachments',
@@ -134,6 +159,7 @@ export const SETTABLE_KEYS = [
   // Whether a machine's runs (and, for the machine id "portal", the portal's own gh reads) use the run person's vault GitHub
   // token (docs/vault.md section 13, w868; optional `machine`). The owner's only.
   'machines.githubFromVault',
+  'machines.githubVaultOnly',
   // The activity pause on Windows machines (w1574, docs/machines.md "Pausing a machine"; optional `machine`): on or off (default
   // off), and the minutes without a key or click before work resumes (default 90).
   'machines.activityPause.enabled',
@@ -228,6 +254,9 @@ export const SETTABLE_KEYS = [
   // What the minute audit does with a machine exclusion that cites no live reason (w6754, docs/machines.md "Placing work"):
   // warn (the default: it logs), enforce (it drops it and re-queues the request) or off.
   'placement.exclusions',
+  // The open pull requests a repository may have before no new request starts there (w11690, docs/orchestrators.md "The open
+  // pull request limit"); unset: Final-Factory/ffu 25, every other repository none. "off" lifts one.
+  'placement.openPrLimit',
   // When the orchestrators compact their conversations by themselves (w535, server/autoCompact.ts): the context in
   // tokens, and a turn's cost in USD. 0 turns either trigger off.
   'orchestrator.compactAtTokens',
@@ -276,7 +305,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['cardReview', 'opsReadOnlyGuard', 'live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'machines.githubVaultOnly', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'guardErrors', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'ciStaleFilesCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -522,7 +551,17 @@ export function checkFfboxIntake(value: unknown): NonNullable<IntakeConfig['ffbo
     }
     if (out.match.high !== undefined && out.match.medium !== undefined && out.match.medium > out.match.high) throw new Error('intake.ffbox.match.medium is at most match.high');
   }
-  if (r.autoApprove !== undefined) out.autoApprove = enabledPerDay('autoApprove', r.autoApprove, '{ "enabled": false, "maxPerDay": 3 }');
+  if (r.autoApprove !== undefined) {
+    // `kinds` (w11586): which reports may start without a person; the rest of the block is checked as desync's and crash's.
+    const a = r.autoApprove;
+    const isObject = typeof a === 'object' && a !== null && !Array.isArray(a);
+    const { kinds, ...rest } = isObject ? (a as Record<string, unknown>) : {};
+    out.autoApprove = enabledPerDay('autoApprove', isObject ? rest : a, '{ "enabled": false, "maxPerDay": 3, "kinds": ["crash", "hang", "desync"] }', ', kinds');
+    if (kinds !== undefined) {
+      if (!Array.isArray(kinds) || kinds.some((k) => !STOP_KINDS.includes(k))) throw new Error(`intake.ffbox.autoApprove.kinds is a list of ${STOP_KINDS.map((k) => `"${k}"`).join(', ')} (absent: all of them; []: none)`);
+      out.autoApprove.kinds = STOP_KINDS.filter((k) => kinds.includes(k));
+    }
+  }
   // The FFBox desync PR policy (w358): on unless switched off.
   if (r.desync !== undefined) out.desync = enabledPerDay('desync', r.desync, '{ "enabled": true, "maxPerDay": 10 }');
   // The FFBox crash-fix policy (w1827): on unless switched off.
@@ -531,11 +570,11 @@ export function checkFfboxIntake(value: unknown): NonNullable<IntakeConfig['ffbo
 }
 
 /** An intake.ffbox sub-block of the form { enabled, maxPerDay } (autoApprove, desync, crash), checked. */
-function enabledPerDay(name: string, a: unknown, example: string): { enabled?: boolean; maxPerDay?: number } {
+function enabledPerDay(name: string, a: unknown, example: string, alsoKnown = ''): { enabled?: boolean; maxPerDay?: number } {
   if (typeof a !== 'object' || a === null || Array.isArray(a)) throw new Error(`intake.ffbox.${name} is an object: ${example}`);
   const aa = a as Record<string, unknown>;
   const bad = Object.keys(aa).filter((k) => k !== 'enabled' && k !== 'maxPerDay');
-  if (bad.length) throw new Error(`intake.ffbox.${name}: unknown key(s) ${bad.map((k) => JSON.stringify(k.slice(0, 40))).join(', ')}; known: enabled, maxPerDay`);
+  if (bad.length) throw new Error(`intake.ffbox.${name}: unknown key(s) ${bad.map((k) => JSON.stringify(k.slice(0, 40))).join(', ')}; known: enabled, maxPerDay${alsoKnown}`);
   const out: { enabled?: boolean; maxPerDay?: number } = {};
   if (aa.enabled !== undefined) {
     if (typeof aa.enabled !== 'boolean') throw new Error(`intake.ffbox.${name}.enabled is true or false`);
@@ -674,7 +713,12 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'machines.githubFromVault': {
       if (value === true || value === 'true') return true;
       if (value === false || value === 'false') return false;
-      throw new Error('machines.githubFromVault is true (the run person\'s vault GitHub token, docs/vault.md section 13; machine "portal" for the portal\'s own reads) or false (the gh login it had, as before)');
+      throw new Error('machines.githubFromVault is true (the run person\'s vault GitHub token, docs/vault.md section 13; machine "portal" for the portal\'s own reads) or false (no run gets a GitHub entry)');
+    }
+    case 'machines.githubVaultOnly': {
+      if (value === true || value === 'true') return true;
+      if (value === false || value === 'false') return false;
+      throw new Error('machines.githubVaultOnly is true (a GitHub call with no usable vault token is refused, docs/vault.md section 13.9) or false (the computer\'s own login answers and the log says what would have been refused)');
     }
     case 'systemPayer': {
       if (typeof value !== 'string' || !USER_ID.test(value.trim())) throw new Error('systemPayer is a user id (a login name, e.g. "ben")');
@@ -727,6 +771,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === 'on' || value === 'warn' || value === 'off') return value;
       throw new Error('movedAwayWorkers is "warn" (journal and report a worker whose work moved to another computer that its daemon still runs or a resume would wake), "on" (stop it after saving its sandbox\'s work to a side branch, or skip its resume, but only when a started new worker holds each of its requests) or "off" (no check: the recovery switch); null puts back "warn"');
     }
+    case 'cardReview': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'log' || value === 'off') return value;
+      throw new Error('cardReview is "on" (each question card waits for this project\'s orchestrator to review it before its person sees it), "log" (cards are shown as before; what the review would have done is only recorded) or "off" (no review: the recovery switch); null puts back the default');
+    }
     case 'lightSweepLeft': {
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'warn' || value === 'off') return value;
@@ -767,6 +816,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'off') return value;
       throw new Error('ciClashCheck is "on" (default: before an ffu merge, a type changed on one side and used in the other side\'s new code costs one more gate run, at most once per pull request on each merge route) or "off" (no such check, at once); null puts back "on" (w11479)');
+    }
+    case 'ciStaleFilesCheck': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'off') return value;
+      throw new Error('ciStaleFilesCheck is "on" (default: before an ffu merge, a main that took 3 or more merges since the green gate and changed 2 or more of the same source files costs one more gate run, at most once per pull request on each merge route) or "off" (no such check, at once); null puts back "on" (w11697)');
     }
     case 'folderSaves': {
       if (value === undefined || value === null) return undefined;
@@ -812,10 +866,20 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === 'on' || value === 'warn') return value;
       throw new Error('tmpWriteFence is "on" (refuse a worker shell write into /tmp or a system temp folder outside its own folders) or "warn" (only note it after it ran: the recovery switch); null puts back "on"');
     }
+    case 'guardErrors': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'warn') return value;
+      throw new Error('guardErrors is "on" (refuse a call whose guard hit an error of its own) or "warn" (let it through with a log line: the recovery switch); null puts back "on" (w11665)');
+    }
     case 'ffuSlotFence': {
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'warn') return value;
       throw new Error('ffuSlotFence is "on" (refuse a cargo build of ffu by a worker that holds no ffu slot, outside the slots: it waits for one) or "warn" (only note it after it ran: the recovery switch); null puts back "on" (w5920)');
+    }
+    case 'opsReadOnlyGuard': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'on' || value === 'off') return value;
+      throw new Error('opsReadOnlyGuard is "on" (a read-only diagnosis job of the ops worker cannot delete, write or change anything on a machine) or "off" (only its instructions say so: the recovery switch); null puts back "on" (w11622)');
     }
     case 'junctionRmFence': {
       if (value === undefined || value === null) return undefined;
@@ -1003,11 +1067,54 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'hostGuard.cleanup.staleOutput':
     case 'machines.cleanup.staleOutput':
       return checkStaleOutput(key, value);
+    case 'retention.days':
+    case 'retention.batchMB':
+    case 'retention.batchFiles': {
+      const n = Number(value);
+      const max = key === 'retention.days' ? 3650 : 10_000;
+      if (typeof value === 'boolean' || !Number.isInteger(n) || n < 1 || n > max) throw new Error(`${key} is a whole number from 1 to ${max}`);
+      return n;
+    }
+    case 'retention.delete': {
+      if (value === true || value === 'true') return true;
+      if (value === false || value === 'false') return false;
+      throw new Error(`${key} is true (large files nothing uses are deleted in small batches) or false (they are only listed)`);
+    }
+    case 'retention.deleteOnComputers': {
+      if (value === true || value === 'true') return true;
+      if (value === false || value === 'false') return false;
+      throw new Error(`${key} is true (old attachment copies and lab fixtures on the computers are deleted in small batches) or false (they are only listed)`);
+    }
     case 'hostGuard.cleanup.mediaDays': {
       const n = Number(value);
       if (!Number.isInteger(n) || n < 0 || n > 3650) throw new Error(`${key} is 0 (never) or a whole number of days from 1 to 3650`);
       return n;
     }
+    case 'dataGuard.retainDays': {
+      const n = Number(value);
+      if (typeof value === 'boolean' || !Number.isInteger(n) || n < 1 || n > 3650) throw new Error(`${key} is a whole number of days from 1 to 3650`);
+      return n;
+    }
+    case 'dataGuard.pruneAtUsedPercent': {
+      // Not below where it starts compressing: the guard would raise it to that without a word.
+      const n = Number(value);
+      const floor = Math.max(10, cfg ? dataGuardSettings(cfg).gzipAtUsedPercent : 10);
+      if (!Number.isInteger(n) || n < floor || n > 98) throw new Error(`${key} is a whole percentage of the disk from ${floor} to 98`);
+      return n;
+    }
+    case 'dataGuard.deleteChats': {
+      if (value === true || value === 'true') return true;
+      if (value === false || value === 'false') return false;
+      throw new Error(`${key} is true (chats past their retention are deleted) or false (none is)`);
+    }
+    case 'dataGuard.movePauseDays': {
+      const n = Number(value);
+      if (typeof value === 'boolean' || value === '' || !Number.isInteger(n) || n < 0 || n > 60) throw new Error(`${key} is 0 (no pause) or a whole number of days from 1 to 60`);
+      return n;
+    }
+    case 'machines.cleanup.steadySlotTrim':
+      if (value === 'on' || value === 'off') return value;
+      throw new Error(`${key} is "on" (with steady_ffu, a released FFU slot's old build output goes when the disk is low or refused a take, also with staleOutput in dry-run) or "off"`);
     case 'hostGuard.cleanup.softFreeGB':
     case 'machines.cleanup.softFreeGB': {
       // The portal's at or below its warn level is fine (w1101: its default is warnFreeGB); above its critical level.
@@ -1121,9 +1228,9 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
         const extra = obj ? Object.keys(obj).filter((x) => x !== 'why' && x !== 'except') : [];
         if (extra.length) throw new Error(`placement.hold.${id}: only "why" and "except" (unknown: ${extra.join(', ').slice(0, 60)})`);
         const ex = obj?.except === undefined ? [] : typeof obj.except === 'string' ? obj.except.split(',') : obj.except;
-        if (!Array.isArray(ex) || ex.some((x) => typeof x !== 'string' || !/^w\d{1,6}$/i.test(x.trim()))) throw new Error(`placement.hold.${id}.except: a list of request ids such as "w1785"`);
+        if (!Array.isArray(ex) || ex.some((x) => typeof x !== 'string' || !isExceptId(x.trim().toLowerCase()))) throw new Error(`placement.hold.${id}.except: a list of request ids such as "w1785", or worker ids such as "3af4662c"`);
         const except = [...new Set((ex as string[]).map((x) => x.trim().toLowerCase()))];
-        if (except.length > 12) throw new Error(`placement.hold.${id}.except names at most 12 requests`);
+        if (except.length > EXCEPT_MAX) throw new Error(`placement.hold.${id}.except names at most ${EXCEPT_MAX} requests and workers`);
         out[id] = except.length ? { why: oneLine(why), except } : oneLine(why);
       }
       if (Object.keys(out).length > 12) throw new Error('placement.hold names at most 12 computers');
@@ -1142,6 +1249,8 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (Object.keys(out).length > 12) throw new Error(`${name} names at most 12 computers`);
       return Object.keys(out).length ? out : undefined;
     }
+    case 'placement.openPrLimit':
+      return readOpenPrLimit(value, cfg?.repo.url);
     case 'placement.minPriority': {
       // w1643, lothsahn: "If normal (all work), if high, high and urgent, if urgent, urgent only". normal is the default, so
       // it is not stored: a computer left out takes all work.
@@ -1324,7 +1433,7 @@ export function readBackSetting(cfg: Config, key: SettableKey, after: unknown): 
 export function setMachineAppConfigFields(file: string, cfg: Config, id: string, key: 'personPlay' | 'activityPause' | 'cleanup', value: Record<string, unknown>): void {
   const was = (key === 'personPlay' ? machinePersonPlay(cfg, id) : key === 'activityPause' ? machineActivityPause(cfg, id) : machineCleanupSettings(cfg, id)) as unknown as Record<string, unknown>;
   for (const [field, v] of Object.entries(value)) {
-    if (key === 'cleanup' && field === 'staleOutput') continue;
+    if (key === 'cleanup' && (field === 'staleOutput' || field === 'steadySlotTrim')) continue;
     if (JSON.stringify(was[field]) === JSON.stringify(v)) continue;
     setAppConfig(file, cfg, `machines.${key}.${field}` as SettableKey, v, { machine: id });
   }
@@ -1334,8 +1443,8 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   if (!SETTABLE_KEYS.includes(key)) throw new Error(`${key} cannot be changed by an agent; allowed: ${SETTABLE_KEYS.join(', ')}`);
   // w8913 (docs/multi-project.md §3.1): a cell's publicUrl is the hub's to set, over /internal/project.
   if (cfg.cellMode && (key === 'publicUrl' || key === 'lanUrl')) throw new Error(`${key} of a project cell is set by the hub (docs/multi-project.md §3.1)`);
-  const perMachine = key === 'machines.githubFromVault' || key.startsWith('machines.activityPause.') || key.startsWith('machines.personPlay.') || (key.startsWith('machines.cleanup.') && key !== 'machines.cleanup.staleOutput');
-  if (opts.machine !== undefined && (!perMachine || !MACHINE_KEY.test(opts.machine))) throw new Error(`machine is only for machines.githubFromVault, machines.activityPause.*, machines.personPlay.* and machines.cleanup.*, and is a machine id such as "m5"`);
+  const perMachine = key === 'machines.githubFromVault' || key === 'machines.githubVaultOnly' || key.startsWith('machines.activityPause.') || key.startsWith('machines.personPlay.') || (key.startsWith('machines.cleanup.') && key !== 'machines.cleanup.staleOutput');
+  if (opts.machine !== undefined && (!perMachine || !MACHINE_KEY.test(opts.machine))) throw new Error(`machine is only for machines.githubFromVault, machines.githubVaultOnly, machines.activityPause.*, machines.personPlay.* and machines.cleanup.*, and is a machine id such as "m5"`);
   const v = normalizeSetting(key, value, cfg, opts.users);
   const text = fs.readFileSync(file, 'utf8');
   const raw = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text) as Record<string, unknown>;
@@ -1371,13 +1480,16 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'machineLinkTailnet') cfg.machineLinkTailnet = v as 'off' | 'warn' | 'enforce' | undefined;
   else if (key === 'agentAccount') cfg.agentAccount = v as 'off' | 'warn' | 'on' | undefined;
   else if (key === 'movedAwayWorkers') cfg.movedAwayWorkers = v as 'off' | 'warn' | 'on' | undefined;
+  else if (key === 'cardReview') cfg.cardReview = v as 'off' | 'log' | 'on' | undefined;
   else if (key === 'moveRescue') cfg.moveRescue = v as MoveRescueConfig | undefined;
   else if (key === 'checkoutPin') cfg.checkoutPin = v as CheckoutPinConfig | undefined;
   // w8245: GET /machine/ssh and the connect-time portal_ssh message read cfg.portalSsh, so "warn" (the way back from an
   // enforce that locks the portal out) takes effect at once, with no restart.
   else if (key === 'portalSsh') cfg.portalSsh = v as PortalSshConfig | undefined;
   else if (key === 'tmpWriteFence') cfg.tmpWriteFence = v as 'warn' | 'on' | undefined;
+  else if (key === 'guardErrors') cfg.guardErrors = v as 'warn' | 'on' | undefined;
   else if (key === 'ffuSlotFence') cfg.ffuSlotFence = v as 'warn' | 'on' | undefined;
+  else if (key === 'opsReadOnlyGuard') cfg.opsReadOnlyGuard = v as 'on' | 'off' | undefined;
   else if (key === 'junctionRmFence') cfg.junctionRmFence = v as 'warn' | 'on' | undefined;
   else if (key === 'lostCheckIns') cfg.lostCheckIns = v as 'warn' | 'on' | undefined;
   else if (key === 'lightFolderCap') cfg.lightFolderCap = v as LightFolderCapConfig | undefined;
@@ -1391,6 +1503,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'ciEarlyConflictFront') cfg.ciEarlyConflictFront = v as 'off' | 'on' | number | undefined;
   else if (key === 'ciFreshRecheckMax') cfg.ciFreshRecheckMax = v as number | undefined;
   else if (key === 'ciClashCheck') cfg.ciClashCheck = v as 'off' | 'on' | undefined;
+  else if (key === 'ciStaleFilesCheck') cfg.ciStaleFilesCheck = v as 'off' | 'on' | undefined;
   else if (key === 'privacyGuards') {
     if (v === undefined) delete cfg.privacyGuards;
     else cfg.privacyGuards = v as boolean;
@@ -1402,12 +1515,21 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
     else a[field] = v as number;
     cfg.attachments = a;
   }
+  // Live: the guard reads them at each pass (server/index.ts guardData).
+  else if (key === 'dataGuard.retainDays' || key === 'dataGuard.pruneAtUsedPercent' || key === 'dataGuard.deleteChats' || key === 'dataGuard.movePauseDays') {
+    const g: Record<string, unknown> = { ...cfg.dataGuard };
+    const field = key.slice('dataGuard.'.length);
+    if (v === undefined) delete g[field];
+    else g[field] = v;
+    cfg.dataGuard = g;
+  }
   else if (key === 'claudeAccounts.dispatcher') {
     const accounts = { ...cfg.claudeAccounts };
     if (v === undefined) delete accounts.dispatcher;
     else accounts.dispatcher = v as ClaudeAccount;
     cfg.claudeAccounts = accounts;
   } else if (key === 'machines.githubFromVault') cfg.machines = { ...cfg.machines, githubFromVault: next as boolean | Record<string, boolean> | undefined };
+  else if (key === 'machines.githubVaultOnly') cfg.machines = { ...cfg.machines, githubVaultOnly: next as boolean | Record<string, boolean> | undefined };
   else if (key.startsWith('vault.pool.')) {
     // Live: the pool picks read the limits at each process start (poolLimits).
     const pool = { ...cfg.vault?.pool } as Record<string, number | undefined>;
@@ -1477,9 +1599,9 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
     else t[field] = v as number;
     cfg.timing = Object.keys(t).length ? t : undefined;
   }
-  else if (key === 'placement.prefer' || key === 'placement.avoid' || key === 'placement.hold' || key === 'placement.live' || key === 'placement.build' || key === 'placement.minPriority' || key === 'placement.spillAtPercent' || key === 'placement.exclusions') {
+  else if (key === 'placement.prefer' || key === 'placement.avoid' || key === 'placement.hold' || key === 'placement.live' || key === 'placement.build' || key === 'placement.minPriority' || key === 'placement.spillAtPercent' || key === 'placement.exclusions' || key === 'placement.openPrLimit') {
     const p = { ...cfg.placement };
-    const field = key === 'placement.exclusions' ? 'exclusions' : key === 'placement.spillAtPercent' ? 'spillAtPercent' : key === 'placement.prefer' ? 'prefer' : key === 'placement.avoid' ? 'avoid' : key === 'placement.live' ? 'live' : key === 'placement.build' ? 'build' : key === 'placement.minPriority' ? 'minPriority' : 'hold';
+    const field = key === 'placement.openPrLimit' ? 'openPrLimit' : key === 'placement.exclusions' ? 'exclusions' : key === 'placement.spillAtPercent' ? 'spillAtPercent' : key === 'placement.prefer' ? 'prefer' : key === 'placement.avoid' ? 'avoid' : key === 'placement.live' ? 'live' : key === 'placement.build' ? 'build' : key === 'placement.minPriority' ? 'minPriority' : 'hold';
     const split = field === 'hold' ? splitHold(v) : undefined;
     if (v === undefined) delete p[field];
     else (p as Record<string, unknown>)[field] = split ? split.hold : v;
@@ -1518,8 +1640,18 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'usagePollMinutes') cfg.usagePollMinutes = (v as number | undefined) ?? DEFAULT_USAGE_POLL_MINUTES;
   else if (key === 'hostGuard.cleanup.everyMinutes') cfg.hostGuard.cleanup.everyMinutes = (v as number | undefined) ?? DEFAULT_CLEANUP.everyMinutes;
   else if (key === 'hostGuard.cleanup.softFreeGB') cfg.hostGuard.cleanup.softFreeGB = (v as number | undefined) ?? DEFAULT_CLEANUP.softFreeGB;
-  // Live: the next clean-up pass reads it (index.ts, the host's pass).
-  else if (key === 'hostGuard.cleanup.mediaDays') cfg.hostGuard.cleanup.mediaDays = (v as number | undefined) ?? DEFAULT_CLEANUP.mediaDays;
+  // Live: the large-file rule reads its settings at each pass, and `delete` before every file (server/largeFiles.ts).
+  else if (key === 'hostGuard.cleanup.mediaDays') {
+    if (v === undefined) delete cfg.hostGuard.cleanup.mediaDays;
+    else cfg.hostGuard.cleanup.mediaDays = v as number;
+  }
+  else if (key === 'retention.days' || key === 'retention.delete' || key === 'retention.deleteOnComputers' || key === 'retention.batchMB' || key === 'retention.batchFiles') {
+    const r: Record<string, unknown> = { ...cfg.retention };
+    const field = key.slice('retention.'.length);
+    if (v === undefined) delete r[field];
+    else r[field] = v;
+    cfg.retention = r;
+  }
   // Live: the host guard reads its levels at every look (server/hostHealth.ts).
   else if (key === 'hostGuard.warnFreeGB') cfg.hostGuard.warnFreeGB = (v as number | undefined) ?? HOST_GUARD_DEFAULTS.warnFreeGB;
   else if (key === 'hostGuard.criticalFreeGB') cfg.hostGuard.criticalFreeGB = (v as number | undefined) ?? HOST_GUARD_DEFAULTS.criticalFreeGB;
@@ -1535,6 +1667,9 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'machines.cleanup.everyMinutes' || key === 'machines.cleanup.softFreeGB') {
     const field = key === 'machines.cleanup.everyMinutes' ? 'everyMinutes' : 'softFreeGB';
     cfg.machines = { ...cfg.machines, cleanup: { ...cfg.machines?.cleanup, [field]: next as number | Record<string, number> | undefined } };
+  }
+  else if (key === 'machines.cleanup.steadySlotTrim') {
+    cfg.machines = { ...cfg.machines, cleanup: { ...cfg.machines?.cleanup, steadySlotTrim: next as 'on' | 'off' | Record<string, 'on' | 'off'> | undefined } };
   }
   else if (key === 'publicGitIdentity.name' || key === 'publicGitIdentity.email') {
     const field = key === 'publicGitIdentity.name' ? 'name' : 'email';

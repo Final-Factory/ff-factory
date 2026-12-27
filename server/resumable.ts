@@ -1,6 +1,6 @@
 import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
 import { isFfuCargoWork } from '../shared/capacity.ts';
-import { slotWaitsOf } from './ffuSlotWait.ts';
+import { resumeOnItsWay, slotWaitsOf } from './ffuSlotWait.ts';
 import { priorityRank, WORK_OPEN, type HeldCheckIn, type SessionStatus, type WorkItem, type WorkPriority } from '../shared/types.ts';
 
 /** A request that still waits for its workers: open, or stalled (the ledger's follow-ups resume it). Never a closed one (w3656). */
@@ -156,6 +156,7 @@ export interface SessionOwner {
   /**
    * w10337: when (ISO) it was resumed for a free slot there, for SLOT_GRANT_MS: the workers still asleep in line, before it or not,
    * wait behind it, as they cannot take the slot. Absent from an older portal: they went first, and the slot stayed empty.
+   * w10397: one older than that: its start is still refused; no slot is kept for it, and its place is.
    */
   slotGranted?: string;
 }
@@ -183,9 +184,10 @@ export function ownersOf(sessions: Iterable<{ id: string; machineSandbox?: strin
 }
 
 const slotWaitOf = (mine: readonly WorkItem[], session: string): { slotWait?: string; slotGranted?: string } => {
-  const waits = slotWaitsOf(mine, Date.now()).filter((x) => x.session === session);
+  const now = Date.now();
+  const waits = slotWaitsOf(mine, now).filter((x) => x.session === session);
   const w = waits.find((x) => x.granted) ?? waits[0];
-  return w ? { slotWait: w.since, ...(w.granted ? { slotGranted: w.grantedAt } : {}) } : {};
+  return w ? { slotWait: w.since, ...(w.granted ? { slotGranted: w.grantedAt } : {}) } : (resumeOnItsWay(mine, session, now) ?? {});
 };
 
 /** ownersOf from a read of the ledger made once for many machines (resumableIndex; w2026: the requests by session, not a scan of every request per session). */

@@ -117,8 +117,8 @@ GET /api/for-me?after=<seq>
   of the person's in that project, above the last line held when the message was posted, takes the oldest message
   waiting there. A send the project answers with a note (`/compact`) or as a repeat leaves no line to wait for, so it
   is taken off at once. The "Sent to" note under the box is for a message the router placed, with its reason, for 8 s;
-  a message the person placed needs none. The view draws its own toasts: the project's page, with the app's, is hidden
-  under it, so before this a failed send said nothing here.
+  a message the person placed needs none. Toasts are the whole page's, drawn once over
+  this view and every project (w11644, `web/src/toasts.ts`): a failed send says so here too.
 
 - **The first read is capped (w8980).** The view draws nothing of the projects ("Reading your projects…") until every
   project's first /for-me has answered, or 2 s have passed and at least one has (`FIRST_READ_CAP_MS`, `stillWaiting` in
@@ -258,8 +258,9 @@ it.
   they were.
 - **What a probe of the live portal found (w8938).** Three small things, each with one answer; `e2e/masterLiveFindings.spec.ts`
   has the tests. (1) On a phone a toast lay over the message box. Up to 899 px, the width at which this view is one
-  pane, toasts show at the top: under the tab bar, and in this view under its Chat / Waiting switch too
-  (`body:has(.master-switch) .toasts`), and a tap goes through one. A toast may lie over a page's first line for its few
+  pane, toasts show at the top, under the page's bars (the tab bar, this view's Chat / Waiting switch, a page's header with
+  its menu button, its tabs: `components/Toasts.tsx` measures where they end), and a tap goes through one, as a click
+  does on a desktop. A confirmation goes 3 s after it appears; an error stays with a Dismiss button (w11644). A toast may lie over a page's first line for its few
   seconds, never over the message box or the bars. There a stack is one note, not cards laid over the chat: the toasts
   are joined (no gap, square corners where two meet, one hairline between them); the note is `--border-2` with a
   `--grey` edge, lighter than a card and than the person's own bubble (the first try's fill was 1 apart from the
@@ -476,6 +477,19 @@ and WaitingPanel) instead of a separate top-bar `Chat | Dispatcher | Workers | C
   a message to target projects via `route_to_project` (`POST /internal/route` + `POST /internal/route-reply` on cells, or
   in-process delivery for a built-in hub project on legacy hubs), enforcing per-person grants (`projects.tabsFor`) and
   relaying each target project orchestrator's initial reply back as `[routed reply <id>]`.
+  - **One reply arrives once (w11599).** A project's orchestrator often answers several routed messages in one turn, and the
+    hub used to hand that turn back for each of them. It now reads all of a chat's open ids for one project together and
+    sends one line per turn, under the newest id, naming the others ("It also answers ..."). What was handed back is kept in
+    `project-routes.json`, so a copy found later or after a restart is skipped. Any different text still arrives.
+  - A follow-up that is empty or only a dash is not sent. A thread closes 30 minutes after its first reply, or after 5
+    follow-ups sent under its own id; one it is only named in does not count.
+  - **A late reply still arrives (w11599).** After 15 minutes without a first reply the chat is told "no reply yet", once.
+    The hub goes on looking once a minute for 12 hours (`ROUTE_LATE_MS`), across restarts, and the message no longer counts
+    toward the 6 in flight. At the limit it stops without another line.
+  - A closed thread is looked at every 5 minutes for 12 hours, the newest 20 per chat and project. It gets only a reply
+    whose own text names it and that answers no open thread, up to 20 follow-ups in all.
+  - The cell reads its orchestrator's last 600 transcript lines. When a long turn pushed the routed message out of them, it
+    looks through the last 5,000 once a turn has ended (`routeReplyRead`).
 - **A project with a cell is reached at its cell only (w11553, `server/keptSends.ts`).** The hub serves a project itself
   only when its own record says `builtIn` (a legacy hub's Final Factory). The project's id decides nothing: after Final
   Factory moved to a cell, a fallback on its id kept sending its messages to the hub's old chat.

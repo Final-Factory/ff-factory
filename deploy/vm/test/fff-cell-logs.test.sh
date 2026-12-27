@@ -86,6 +86,33 @@ refused tree -n 2001
 refused tree -n all
 echo "ok: an unknown cell and any other word never reach journalctl"
 
+# cell files (w11564) hands the counting to server/cellFilesCli.ts, as the cell's account, and nothing else to it.
+filesRefused() {
+  local rc=0
+  out=$(cell files "$@") || rc=$?
+  [ "$rc" -ne 0 ] || fail "files '$*' was not refused: $out"
+  ! grep -qF RAN <<<"$out" || fail "files '$*' reached the counting: $out"
+}
+filesRefused tree # a release without it
+echo 'console.log("RAN", ...process.argv.slice(2));' >"$tmp/root/app/current/server/cellFilesCli.ts"
+[ "$(cell files tree)" = "RAN $tmp/root/projects/tree" ] || fail "files: $(cell files tree)"
+[ "$(cell files tree --deleted)" = "RAN $tmp/root/projects/tree --deleted" ] || fail "files --deleted: $(cell files tree --deleted)"
+[ "$(cell files tree --find review/w1/a.png)" = "RAN $tmp/root/projects/tree --find review/w1/a.png" ] || fail "files --find: $(cell files tree --find review/w1/a.png)"
+filesRefused
+filesRefused nosuch
+filesRefused ../tree
+filesRefused tree extra
+filesRefused tree --find
+filesRefused tree --find data/vault.json
+filesRefused tree --find review/../data/vault.json
+filesRefused tree --deleted extra
+echo '' >"$tmp/root/app/current/server/cellFilesCli.ts"
+filesRefused tree # it ran and said nothing: never a silent success
+grep -qF 'printed nothing' <<<"$out" || fail "files: no reason for an empty answer: $out"
+echo 'process.exit(3);' >"$tmp/root/app/current/server/cellFilesCli.ts"
+filesRefused tree
+echo "ok: cell files takes a known cell, --deleted or one name under a known folder"
+
 rm "$tmp/root/app/current/server/redactLogsCli.ts"
 refused tree
 grep -qF 'nothing is printed' <<<"$out" || fail "no reason without the redactor: $out"

@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import type { AppState, PermissionMode, SessionInfo } from '../../../shared/types';
 import { ActScope } from '../../../shared/actAccess';
+import { noResumeText } from '../../../shared/noResume';
 import { api } from '../api';
 import { attempt, openSession, useStore } from '../store';
 import { agentView, fmtCost, fmtRelative, navigate, PERMISSION_MODES, useNow } from '../util';
@@ -65,6 +66,11 @@ export function SessionView({
         </>
       )}
       {session.status === 'error' && session.statusDetail && <div className="banner banner-error">{session.statusDetail}</div>}
+      {session.noResume && (
+        <div className="banner banner-warn" data-testid="no-resume">
+          Do not resume: {noResumeText(session)}.{session.queuedSend && ' Messages are kept for it.'}
+        </div>
+      )}
       <Transcript session={session} size={fullWidth ? 'large' : 'normal'} readOnlyFor={answeredBy} />
       {readOnly ? (
         <p className="orch-readonly-note" data-testid="read-only-note">

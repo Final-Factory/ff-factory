@@ -488,6 +488,7 @@ function sameAgentInFleet(a: SessionInfo, b: SessionInfo): boolean {
     a.wakeNote === b.wakeNote &&
     a.queuedSend === b.queuedSend &&
     a.queuedOn === b.queuedOn &&
+    a.noResume === b.noResume &&
     a.heldSince === b.heldSince &&
     a.placeReleased === b.placeReleased &&
     a.backgroundTasks === b.backgroundTasks &&

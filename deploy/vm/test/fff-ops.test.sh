@@ -138,6 +138,43 @@ OPSSSH
     if FFF_OPS_SSH_WRAPPER=$tmp/ops-ssh bash $G/fff-ops-scp-ssh $bad >/dev/null 2>&1; then fail "fff-ops-scp-ssh: '$bad' was taken"; fi
   done
   echo "ok: scp's ssh options, another port, a bad host and a command that is not a copy are refused before ssh"
+  # ---- a read-only diagnosis job (w11622): the same wrappers, with the portal's file saying so. The real runner, which
+  # needs a node that runs TypeScript.
+  ro_node=$(command -v node || true)
+  if [ -z "$ro_node" ] || ! "$ro_node" --no-warnings -e 'process.exit(process.features.typescript ? 0 : 1)'; then
+    [ -z "${CI:-}" ] || fail "read-only: no node that runs TypeScript on this runner"
+    echo "SKIP: read-only diagnosis jobs (no node that runs TypeScript here)"
+  else
+    ro=$tmp/ops-readonly.json
+    export FFF_OPS_READONLY_STATE=$ro FFF_OPS_NODE=$ro_node FFF_OPS_READONLY_RUN=$here/server/opsReadOnlyRun.ts
+    printf '{"readOnly":true,"machines":[{"id":"m5","target":"m5","platform":"linux"}]}\n' >"$ro"
+    : >"$tmp/machine.log"
+    echo keep >"$remote/keep.txt"
+    if "$tmp/ops-ssh" m5 'rm keep.txt' >/dev/null 2>"$tmp/err"; then fail "read-only: rm was run"; fi
+    matches -F 'rm keep.txt' "$tmp/err" || fail "read-only: the refusal does not name the line: $(cat "$tmp/err")"
+    if printf 'cd .\nrm keep.txt\n' | "$tmp/ops-ssh" m5 'bash -s' >/dev/null 2>"$tmp/err"; then fail "read-only: rm in a script on stdin was run"; fi
+    matches -F 'rm keep.txt' "$tmp/err" || fail "read-only: the refusal of a script does not name the line: $(cat "$tmp/err")"
+    [ ! -s "$tmp/machine.log" ] || fail "read-only: a refused command reached ssh: $(cat "$tmp/machine.log")"
+    [ -e "$remote/keep.txt" ] || fail "read-only: a refused command deleted the file"
+    [ "$("$tmp/ops-ssh" m5 'cat keep.txt' 2>"$tmp/err")" = keep ] || fail "read-only: a read did not come back: $(cat "$tmp/err")"
+    [ "$(printf 'cat keep.txt\n' | "$tmp/ops-ssh" m5 'bash -s' 2>"$tmp/err")" = keep ] || fail "read-only: a script that reads did not come back: $(cat "$tmp/err")"
+    rm -f "$local_/down.txt"
+    ops scp m5:down.txt ./ 2>"$tmp/err" || fail "read-only: a copy from the machine failed: $(cat "$tmp/err")"
+    [ "$(cat "$local_/down.txt" 2>/dev/null)" = down ] || fail "read-only: the file did not come back from the machine"
+    if ops scp up.txt m5:ro-up.txt >/dev/null 2>&1; then fail "read-only: scp said it copied to the machine"; fi
+    if ops scp -O up.txt m5:ro-up.txt >/dev/null 2>&1; then fail "read-only: scp -O said it copied to the machine"; fi
+    [ ! -e "$remote/ro-up.txt" ] || fail "read-only: a copy to the machine arrived"
+    # A file that cannot be read, or says neither, runs nothing it would not run in a read-only job.
+    echo 'not json' >"$ro"
+    if "$tmp/ops-ssh" m5 'cat keep.txt' >/dev/null 2>&1; then fail "read-only: a broken file was taken as a job that may change things"; fi
+    echo '{}' >"$ro"
+    if "$tmp/ops-ssh" m5 'rm keep.txt' >/dev/null 2>&1; then fail "read-only: a file without readOnly was taken as a job that may change things"; fi
+    printf '{"readOnly":false,"machines":[]}\n' >"$ro"
+    "$tmp/ops-ssh" m5 'rm keep.txt' 2>"$tmp/err" || fail "read-only: an ordinary job's command did not run: $(cat "$tmp/err")"
+    [ ! -e "$remote/keep.txt" ] || fail "read-only: an ordinary job's rm did nothing"
+    unset FFF_OPS_READONLY_STATE FFF_OPS_NODE FFF_OPS_READONLY_RUN
+    echo "ok: a read-only job reads and copies down; deletes, scripts that delete and copies up are refused; an ordinary job works as before"
+  fi
 fi
 
 # ---- fff-ops-priv refuses what is not its own (before anything else: it needs root for the rest)
@@ -274,6 +311,19 @@ EOF
     if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
   done
   echo "ok: fff-ops-priv cell logs takes an id, UTC times, a count and --oom only"
+  # cell files (w11564): a cell's id, --deleted, or one file's name under a known folder.
+  [ "$(upriv cell files tree)" = "FFFCTL [cell] [files] [tree]" ] || fail "priv: cell files: $(upriv cell files tree)"
+  [ "$(upriv cell files tree --deleted)" = "FFFCTL [cell] [files] [tree] [--deleted]" ] || fail "priv: cell files --deleted: $(upriv cell files tree --deleted)"
+  [ "$(upriv cell files tree --find review/w1-look/pair-battery.png)" = "FFFCTL [cell] [files] [tree] [--find] [review/w1-look/pair-battery.png]" ] || fail "priv: cell files --find: $(upriv cell files tree --find review/w1-look/pair-battery.png)"
+  for bad in 'cell files' 'cell files ../etc' 'cell files tree extra' 'cell files tree --find' 'cell files tree --find vault.json' 'cell files tree --find data/vault.json' \
+    'cell files tree --find review/../../data/vault.json' 'cell files tree --find uploads/.x/a' 'cell files tree --find review/a;id' 'cell files tree --deleted extra'; do
+    rc=0
+    # shellcheck disable=SC2086 # the words are the arguments
+    out=$(upriv $bad) || rc=$?
+    [ "$rc" -eq 2 ] || fail "priv: '$bad' was not refused (exit $rc): $out"
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
+  done
+  echo "ok: fff-ops-priv cell files takes an id, --deleted or one name under a known folder"
   # disk-usage (w2267): sizes and paths, read only, and no option at all.
   [ "$(upriv disk-usage)" = "FFFCTL [disk-usage]" ] || fail "priv: disk-usage: $(upriv disk-usage)"
   for bad in 'disk-usage /srv/fff/data' 'disk-usage --path /etc' 'disk-usage -- /' 'disk-usage extra' 'disk-usage;id' 'diskusage'; do
@@ -284,6 +334,21 @@ EOF
     if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
   done
   echo "ok: fff-ops-priv disk-usage reaches fffctl with no option; any other word is refused"
+  # base-clone (w11649): check alone; save and remove with a plan and a name, restore with a name; never the bare clone.
+  [ "$(upriv base-clone check)" = "FFFCTL [base-clone] [check]" ] || fail "priv: base-clone check: $(upriv base-clone check)"
+  for w in save remove; do
+    [ "$(upriv base-clone $w --plan 0123456789ab --by lothsahn)" = "FFFCTL [base-clone] [$w] [--plan] [0123456789ab] [--by] [lothsahn]" ] || fail "priv: base-clone $w: $(upriv base-clone $w --plan 0123456789ab --by lothsahn)"
+  done
+  [ "$(upriv base-clone restore --by ben)" = "FFFCTL [base-clone] [restore] [--by] [ben]" ] || fail "priv: base-clone restore: $(upriv base-clone restore --by ben)"
+  for bad in 'base-clone' 'base-clone check /srv/fff' 'base-clone remove' 'base-clone remove --by lothsahn' 'base-clone remove --plan 0123456789ab' 'base-clone remove --plan 0123456789ab --by kyle' \
+    'base-clone remove --plan ../../etc --by ben' 'base-clone remove --plan 0123456789ab --by ben /srv/fff/projects' 'base-clone remove --by ben --plan 0123456789ab' 'base-clone save --by ben' 'base-clone restore' 'base-clone restore --by' 'base-clone delete'; do
+    rc=0
+    # shellcheck disable=SC2086 # the words are the arguments
+    out=$(upriv $bad) || rc=$?
+    [ "$rc" -eq 2 ] || fail "priv: '$bad' was not refused (exit $rc): $out"
+    if printf '%s' "$out" | matches FFFCTL; then fail "priv: '$bad' reached fffctl: $out"; fi
+  done
+  echo "ok: fff-ops-priv base-clone: check alone, save and remove with check's plan and a name, restore with a name; no path"
   # agy-cap (w9491): read only; --json and --percent N (a number) only.
   [ "$(upriv agy-cap)" = "FFFCTL [agy-cap]" ] || fail "priv: agy-cap: $(upriv agy-cap)"
   [ "$(upriv agy-cap --percent 50 --json)" = "FFFCTL [agy-cap] [--percent] [50] [--json]" ] || fail "priv: agy-cap --percent 50 --json: $(upriv agy-cap --percent 50 --json)"
@@ -325,7 +390,17 @@ EOF
   [ "$(upriv vault help)" = "FFFCTL [vault] [help]" ] || fail "priv: vault help: $(upriv vault help)"
   [ "$(upriv machine-credential list)" = "FFFCTL [machine-credential] [list]" ] || fail "priv: machine-credential list: $(upriv machine-credential list)"
   [ "$(upriv migrate --help)" = "FFFCTL [migrate] [--help]" ] || fail "priv: migrate --help: $(upriv migrate --help)"
-  for bad in 'vault' 'vault list extra' 'vault list --names extra' 'vault list --file x' 'vault list --stdin' 'vault help extra' 'vault get x' 'vault show x' 'vault status' \
+  # What BEAST's move left (w11650): the comparison reads only; the removal takes a name, and the ID the comparison printed.
+  [ "$(upriv migrate --leftovers)" = "FFFCTL [migrate] [--leftovers]" ] || fail "priv: migrate --leftovers"
+  [ "$(upriv migrate --leftovers --all)" = "FFFCTL [migrate] [--leftovers] [--all]" ] || fail "priv: migrate --leftovers --all"
+  [ "$(upriv migrate --remove-leftovers --by lothsahn --seen 0123456789abcdef)" = "FFFCTL [migrate] [--remove-leftovers] [--by] [lothsahn] [--seen] [0123456789abcdef]" ] || fail "priv: migrate --remove-leftovers"
+  [ "$(upriv migrate --remove-leftovers --by ben --seen 0123456789abcdef --lose 3)" = "FFFCTL [migrate] [--remove-leftovers] [--by] [ben] [--seen] [0123456789abcdef] [--lose] [3]" ] || fail "priv: migrate --remove-leftovers --lose"
+  [ "$(upriv migrate --remove-leftovers --by ben --seen 0123456789abcdef --archive 3)" = "FFFCTL [migrate] [--remove-leftovers] [--by] [ben] [--seen] [0123456789abcdef] [--archive] [3]" ] || fail "priv: migrate --remove-leftovers --archive"
+  [ "$(upriv migrate --remove-leftovers --by lothsahn --seen 0123456789abcdef --archive 3 --unused 4)" = "FFFCTL [migrate] [--remove-leftovers] [--by] [lothsahn] [--seen] [0123456789abcdef] [--archive] [3] [--unused] [4]" ] || fail "priv: migrate --remove-leftovers --unused"
+  for bad in 'migrate --leftovers x' 'migrate --leftovers --remove' 'migrate --leftovers --all x' 'migrate --remove-leftovers' 'migrate --remove-leftovers --by lothsahn' \
+    'migrate --remove-leftovers --by kyled --seen 0123456789abcdef' 'migrate --remove-leftovers --by ben --seen ../x' 'migrate --remove-leftovers --by ben --seen 0123456789abcdef --lose' \
+    'migrate --remove-leftovers --by ben --seen 0123456789abcdef --lose x' 'migrate --remove-leftovers --by ben --seen 0123456789abcdef --archive x' 'migrate --remove-leftovers --by ben --seen 0123456789abcdef --archive 1 --lose 1' 'migrate --remove-leftovers --by ben --seen 0123456789abcdef --unused x' 'migrate --remove-leftovers --by ben --seen 0123456789abcdef --unused 1 --archive 1' 'migrate --remove-leftovers --by ben --seen 0123456789abcdef /srv/fff/data' \
+    'vault' 'vault list extra' 'vault list --names extra' 'vault list --file x' 'vault list --stdin' 'vault help extra' 'vault get x' 'vault show x' 'vault status' \
     'vault init' 'vault init --new-key' 'vault export-key --out /tmp/k' 'vault new-key /tmp/k' 'vault add --name x --kind claude --stdin' 'vault put --name x --kind claude --stdin' \
     'vault rotate x --stdin' 'vault grant x --disable' 'vault remove x' 'vault --help' 'vault -h' 'vault LIST' \
     'machine-credential' 'machine-credential list extra' 'machine-credential issue m5 --out /tmp/c' 'machine-credential revoke m5' \
@@ -568,16 +643,19 @@ EOF
   kpriv user add kyled --projects light-tree --by ben >/dev/null || fail "priv: user add without a name failed"
   kpriv user probe --like kyled --by ben >/dev/null || fail "priv: user probe --like failed"
   kpriv user probe --projects final-factory,lens-scout --browser master-view --by ben >/dev/null || fail "priv: user probe --browser failed"
+  kpriv user probe --projects final-factory --open att_oddd7gnrdon2,/srv/fff/review/w1-x/a.png --by lothsahn >/dev/null || fail "priv: user probe --open failed"
+  if kpriv user probe --projects final-factory --open '/srv/fff/review/a b' --by ben >/dev/null 2>&1; then fail "priv: user probe --open took a space"; fi
   kpriv user probe --like kyled --browser master-view --by lothsahn >/dev/null || fail "priv: user probe --like --browser failed"
   kpriv user probe --projects final-factory,wingman --owner --browser picker --by ben >/dev/null || fail "priv: user probe --owner --browser failed"
   kpriv user link kyled --by ben >/dev/null || fail "priv: user link failed"
   kpriv user link kyled --hours 48 --by ben >/dev/null || fail "priv: user link --hours failed"
-  [ "$(cat "$klib/fffctl.log")" = "$(printf 'user list\nuser delete w1021-test --by lothsahn --members-only\nuser admin ben --by ben\nuser add kyled --projects light-tree --name Kyle Daling --by ben\nuser add kyled --projects light-tree --by ben\nuser probe --like kyled --by ben\nuser probe --projects final-factory,lens-scout --browser master-view --by ben\nuser probe --like kyled --browser master-view --by lothsahn\nuser probe --projects final-factory,wingman --owner --browser picker --by ben\nuser link kyled --by ben\nuser link kyled --hours 48 --by ben')" ] || fail "priv: user list, delete, admin, add, probe, probe --browser and link: $(cat "$klib/fffctl.log")"
+  [ "$(cat "$klib/fffctl.log")" = "$(printf 'user list\nuser delete w1021-test --by lothsahn --members-only\nuser admin ben --by ben\nuser add kyled --projects light-tree --name Kyle Daling --by ben\nuser add kyled --projects light-tree --by ben\nuser probe --like kyled --by ben\nuser probe --projects final-factory,lens-scout --browser master-view --by ben\nuser probe --projects final-factory --open att_oddd7gnrdon2,/srv/fff/review/w1-x/a.png --by lothsahn\nuser probe --like kyled --browser master-view --by lothsahn\nuser probe --projects final-factory,wingman --owner --browser picker --by ben\nuser link kyled --by ben\nuser link kyled --hours 48 --by ben')" ] || fail "priv: user list, delete, admin, add, probe, probe --browser and link: $(cat "$klib/fffctl.log")"
   echo "ok: fff-ops-priv user passes list, delete only for a member login, --by ben or lothsahn, with --members-only, admin only as 'admin ben --by ben', and add, probe (with --browser) and link (--by ben, never ben's or lothsahn's login); it refuses every other word"
   # ---- migrate-h4 (w8946): dry-run, status, help; apply and rollback (--join) asynchronously (--no-wait) for Ben only.
-  for bad in 'migrate-h4' 'migrate-h4 run-request' 'migrate-h4 rehearse-rollback extra' 'migrate-h4 check-reports extra' 'migrate-h4 restore-reports' 'migrate-h4 restore-reports --by kyled' 'migrate-h4 check-files extra' 'migrate-h4 check-files --missing extra' 'migrate-h4 copy-files' 'migrate-h4 copy-files --by kyled' 'migrate-h4 undo-copy-files' 'migrate-h4 status extra' 'migrate-h4 help extra' \
+  for bad in 'migrate-h4' 'migrate-h4 run-request' 'migrate-h4 rehearse-rollback extra' 'migrate-h4 check-reports extra' 'migrate-h4 restore-reports' 'migrate-h4 restore-reports --by kyled' 'migrate-h4 check-files extra' 'migrate-h4 check-files --missing extra' 'migrate-h4 copy-files' 'migrate-h4 copy-files --by kyled' 'migrate-h4 undo-copy-files' 'migrate-h4 free-originals --apply' 'migrate-h4 free-originals --by lothsahn' 'migrate-h4 free-originals --apply --by lothsahn' 'migrate-h4 free-originals --apply --plan x --by lothsahn' 'migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by kyled' 'migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by ben' 'migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn --batches 0' 'migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn extra' 'migrate-h4 check-chats extra' 'migrate-h4 restore-chats' 'migrate-h4 restore-chats --by kyled' 'migrate-h4 undo-restore-chats' 'migrate-h4 status extra' 'migrate-h4 help extra' \
     'migrate-h4 apply' 'migrate-h4 apply --by lothsahn' 'migrate-h4 apply --port 80 --by ben' \
     'migrate-h4 apply --agy-owner other --by ben' 'migrate-h4 apply --backup-target -oProxyCommand=sh --by ben' \
+    'migrate-h4 apply --computers beast --by ben' 'migrate-h4 apply --computers beast=2/1;id --by ben' \
     'migrate-h4 apply --backup-dir ../escape --by ben' 'migrate-h4 apply --public-url https://evil --by ben' \
     'migrate-h4 dry-run --measure-minutes 31' 'migrate-h4 dry-run --measure-minutes x' 'migrate-h4 dry-run --backup-dir ../x' \
     'migrate-h4 rollback' 'migrate-h4 rollback --by lothsahn' 'migrate-h4 rollback --restore-backup /tmp/x --by ben'; do
@@ -599,9 +677,42 @@ EOF
   kpriv migrate-h4 check-files --missing >/dev/null || fail "priv: migrate-h4 check-files --missing failed"
   kpriv migrate-h4 copy-files --by lothsahn >/dev/null || fail "priv: migrate-h4 copy-files failed"
   kpriv migrate-h4 undo-copy-files --by ben >/dev/null || fail "priv: migrate-h4 undo-copy-files failed"
+  kpriv migrate-h4 free-originals >/dev/null || fail "priv: migrate-h4 free-originals failed"
+  ro=$tmp/fffroot/data/ops-readonly.json
+  for word in '' '{"readOnly":true,"freePlans":["20261227T050000Z-abc123"]}' 'torn {' '{"readOnly":false}' '{"readOnly":false,"freePlans":["20261227T050000Z-abc124"]}' '{"readOnly":false,"freePlans":"20261227T050000Z-abc123"}'; do
+    rm -f "$ro"; [ -z "$word" ] || printf '%s' "$word" >"$ro"
+    if out=$(kpriv migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn); then fail "priv: free-originals --apply ran with ops-readonly.json '$word'"; fi
+    printf '%s' "$out" | matches 'has not asked this job for it.*whole on one line' || fail "priv: free-originals --apply with ops-readonly.json '$word' said: $out"
+  done
+  printf '{"readOnly":false,"freePlans":["20261227T050000Z-abc123"]}' >"$ro"
+  kpriv migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn --batches 2 >/dev/null || fail "priv: migrate-h4 free-originals --apply failed"
+  kpriv migrate-h4 check-chats >/dev/null || fail "priv: migrate-h4 check-chats failed"
+  kpriv migrate-h4 check-chats --missing >/dev/null || fail "priv: migrate-h4 check-chats --missing failed"
+  kpriv migrate-h4 restore-chats --by lothsahn >/dev/null || fail "priv: migrate-h4 restore-chats failed"
+  kpriv migrate-h4 undo-restore-chats --by ben >/dev/null || fail "priv: migrate-h4 undo-restore-chats failed"
   kpriv migrate-h4 status >/dev/null || fail "priv: migrate-h4 status failed"
-  kpriv migrate-h4 apply --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben >/dev/null || fail "priv: migrate-h4 apply failed"
+  kpriv migrate-h4 apply --port 7411 --agy-owner hub --computers beast=12/6,lothlaptop=out --backup-target biscuit --backup-dir fff-h4-backups --by ben >/dev/null || fail "priv: migrate-h4 apply failed"
   kpriv migrate-h4 rollback --by ben >/dev/null || fail "priv: migrate-h4 rollback failed"
-  [ "$(cat "$klib/fffctl.log")" = "$(printf 'migrate-h4 dry-run\nmigrate-h4 dry-run --port 7411 --agy-owner hub\nmigrate-h4 dry-run --backup-target m3 --backup-dir fff-h4-backups --measure-minutes 20\nmigrate-h4 rehearse-rollback\nmigrate-h4 check-reports\nmigrate-h4 restore-reports --by lothsahn\nmigrate-h4 check-files\nmigrate-h4 check-files --missing\nmigrate-h4 copy-files --by lothsahn\nmigrate-h4 undo-copy-files --by ben\nmigrate-h4 status\nmigrate-h4 apply --no-wait --port 7411 --agy-owner hub --backup-target biscuit --backup-dir fff-h4-backups --by ben\nmigrate-h4 rollback --no-wait --by ben')" ] || fail "priv: migrate-h4 args: $(cat "$klib/fffctl.log")"
+  [ "$(cat "$klib/fffctl.log")" = "$(printf 'migrate-h4 dry-run\nmigrate-h4 dry-run --port 7411 --agy-owner hub\nmigrate-h4 dry-run --backup-target m3 --backup-dir fff-h4-backups --measure-minutes 20\nmigrate-h4 rehearse-rollback\nmigrate-h4 check-reports\nmigrate-h4 restore-reports --by lothsahn\nmigrate-h4 check-files\nmigrate-h4 check-files --missing\nmigrate-h4 copy-files --by lothsahn\nmigrate-h4 undo-copy-files --by ben\nmigrate-h4 free-originals\nmigrate-h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn --batches 2\nmigrate-h4 check-chats\nmigrate-h4 check-chats --missing\nmigrate-h4 restore-chats --by lothsahn\nmigrate-h4 undo-restore-chats --by ben\nmigrate-h4 status\nmigrate-h4 apply --no-wait --port 7411 --agy-owner hub --computers beast=12/6,lothlaptop=out --backup-target biscuit --backup-dir fff-h4-backups --by ben\nmigrate-h4 rollback --no-wait --by ben')" ] || fail "priv: migrate-h4 args: $(cat "$klib/fffctl.log")"
+  # w11656: in a read-only diagnosis job, or with a file that cannot be read, no changing form runs, however it was wrapped; the
+  # forms that only look do.
+  for word in '{"readOnly":true,"machines":[],"freePlans":[]}' 'torn {' '{}' '{"readOnly":false}{"readOnly":true}'; do
+    printf '%s' "$word" >"$ro"
+    for bad in 'apply --by ben' 'rollback --by ben' 'restore-reports --by ben' 'copy-files --by lothsahn' 'undo-copy-files --by ben' 'restore-chats --by ben' 'undo-restore-chats --by lothsahn' \
+      'free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn'; do
+      clear_logs
+      rc=0
+      # shellcheck disable=SC2086 # the words are the arguments
+      out=$(kpriv migrate-h4 $bad) || rc=$?
+      { [ "$rc" -eq 2 ] && [ -z "$(klogs)" ]; } || fail "priv: migrate-h4 $bad ran with ops-readonly.json '$word' (exit $rc): $out"
+      printf '%s' "$out" | matches 'read-only diagnosis job' || fail "priv: migrate-h4 $bad does not say why it refuses: $out"
+    done
+    for good in 'dry-run' 'status' 'rehearse-rollback' 'check-reports' 'check-files --missing' 'check-chats' 'free-originals'; do
+      # shellcheck disable=SC2086 # the words are the arguments
+      kpriv migrate-h4 $good >/dev/null || fail "priv: migrate-h4 $good was refused with ops-readonly.json '$word'"
+    done
+  done
+  rm -f "$ro"
+  echo "ok: fff-ops-priv refuses every changing migrate-h4 form in a read-only diagnosis job"
   echo "ok: fff-ops-priv migrate-h4 passes dry-run, status, apply --no-wait --by ben, and rollback --no-wait --by ben; refuses run-request and bad options"
 fi

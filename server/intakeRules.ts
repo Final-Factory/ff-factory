@@ -55,7 +55,8 @@ export interface IntakeSettings {
     match: { high: number; medium: number };
     sendWork: boolean;
     dailyCap: number;
-    autoApprove: { enabled: boolean; maxPerDay: number };
+    /** `kinds`: what may start without a person on FFBox's routes and the coverage check, the policies below included (w11586). */
+    autoApprove: { enabled: boolean; maxPerDay: number; kinds: readonly StopKind[] };
     /** FFBox desync PRs: approved at once under the desync PR policy (DESYNC_PR_POLICY), at most maxPerDay a day. */
     desync: { enabled: boolean; maxPerDay: number };
     /** FFBox crash and hang diagnoses and their PRs: approved at once under the crash-fix policy (CRASH_FIX_POLICY), at most maxPerDay a day. */
@@ -107,6 +108,13 @@ const int = (v: unknown, def: number, min: number, max: number) => (typeof v ===
 const list = (v: unknown, def: string[]) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim()) : def);
 
 /** config.json "intake", with every default filled in: every switch off, every number a small cap. */
+/** The kinds of player report that may start without a person (lothsahn, 2026-12-26): config intake.ffbox.autoApprove.kinds' values and its default. */
+export const STOP_KINDS = ['crash', 'hang', 'desync'] as const;
+export type StopKind = (typeof STOP_KINDS)[number];
+
+/** intake.ffbox.autoApprove.kinds as config.json has it: absent (the shape before w11586) is all three; an unknown name allows nothing. */
+const stopKinds = (v: unknown): readonly StopKind[] => (Array.isArray(v) ? STOP_KINDS.filter((k) => v.includes(k)) : STOP_KINDS);
+
 export function intakeSettings(cfg: Pick<Config, 'intake' | 'providers'>): IntakeSettings {
   const d = cfg.intake?.discord ?? {};
   const f = cfg.intake?.ffbox ?? {};
@@ -145,7 +153,7 @@ export function intakeSettings(cfg: Pick<Config, 'intake' | 'providers'>): Intak
       match: thresholdsOf(f.match),
       sendWork: cfg.providers?.ffbox?.sendWork === true,
       dailyCap: int(f.dailyCap, 10, 0, 200),
-      autoApprove: { enabled: f.autoApprove?.enabled === true, maxPerDay: int(f.autoApprove?.maxPerDay, 3, 0, 100) },
+      autoApprove: { enabled: f.autoApprove?.enabled === true, maxPerDay: int(f.autoApprove?.maxPerDay, 3, 0, 100), kinds: stopKinds(f.autoApprove?.kinds) },
       // On unless switched off: Lothsahn's standing policy, not a trial (w358).
       desync: { enabled: f.desync?.enabled !== false, maxPerDay: int(f.desync?.maxPerDay, 10, 0, 100) },
       // On unless switched off too: lothsahn's standing policy (w1827).
@@ -277,6 +285,22 @@ function attachmentsOf(m?: DiscordMessage): BugReport['attachments'] {
 
 const authorName = (a: DiscordMessage['author']) => cleanLine(a?.global_name || a?.username || '', 60);
 
+/** The in-game reporter's webhook name (DiscordBugReporter.cs `BotName`). */
+const BUG_BOT = 'Bug Bot';
+
+/**
+ * The in-game reporter's post as FFBox stores it (w11574): the embed folded into plain text, "🐛 title", the player's
+ * description, then the form's fields as "Name: value" from Game Version on. The fields (an encrypted email, the attached
+ * files' names) are not the player's words, so they are split off. A long report is cut before its fields: all text then.
+ */
+function foldedReport(starter: DiscordMessage | undefined): { text: string; version?: string; platform?: string } | undefined {
+  if (!starter?.author?.bot || starter.author.username !== BUG_BOT || !starter.content) return undefined;
+  const at = [...starter.content.matchAll(/^Game Version: /gm)].at(-1)?.index;
+  const fields = at === undefined ? '' : starter.content.slice(at);
+  const field = (name: string) => new RegExp(`^${name}: (.+)$`, 'm').exec(fields)?.[1];
+  return { text: starter.content.slice(0, at).replace(/^\s*🐛[^\n]*\n?/u, '').trim(), version: field('Game Version'), platform: field('Platform') };
+}
+
 /**
  * A new #bug-reports thread: the in-game reporter's webhook post (an embed with the description and the Game Version
  * and Platform fields, the log and save attached; docs/intake.md) or a player's own post. `starter` is the thread's
@@ -284,12 +308,13 @@ const authorName = (a: DiscordMessage['author']) => cleanLine(a?.global_name || 
  */
 export function parseBugThread(thread: DiscordThread, starter: DiscordMessage | undefined, o: { guildId?: string; channel: string }): BugReport {
   const embed = starter?.embeds?.find((e) => e.description || e.fields?.length || e.title);
-  const viaBugBot = !!starter && (!!starter.webhook_id || !!starter.author?.bot) && !!embed;
+  const folded = embed ? undefined : foldedReport(starter);
+  const viaBugBot = !!folded || (!!starter && (!!starter.webhook_id || !!starter.author?.bot) && !!embed);
   const field = (name: RegExp) => embed?.fields?.find((f) => name.test(f.name ?? ''))?.value;
-  const text = viaBugBot ? `${embed?.description ?? ''}${starter?.content ? `\n\n${starter.content}` : ''}` : (starter?.content ?? '') || embed?.description || '';
+  const text = folded ? folded.text : viaBugBot ? `${embed?.description ?? ''}${starter?.content ? `\n\n${starter.content}` : ''}` : (starter?.content ?? '') || embed?.description || '';
   const title = cleanLine((thread.name || embed?.title || 'Untitled report').replace(/^\s*🐛\s*/u, ''), 100) || 'Untitled report';
-  const version = cleanLine(field(/game\s*version/i), 40) || versionIn(`${title}\n${text}`);
-  const platform = cleanLine(field(/platform/i), 40) || undefined;
+  const version = cleanLine(folded?.version ?? field(/game\s*version/i), 40) || versionIn(`${title}\n${text}`);
+  const platform = cleanLine(folded?.platform ?? field(/platform/i), 40) || undefined;
   const reporter = viaBugBot ? cleanLine(embed?.author?.name, 60) || 'the in-game reporter' : authorName(starter?.author) || 'a player';
   return {
     threadId: thread.id,
@@ -467,21 +492,40 @@ export function stopWaits(r: Pick<BugReport, 'title' | 'text'>): boolean {
  * once under that policy and its daily cap. Undefined for every other report, and for one a person reads first (stopWaits).
  * `how`: how it came, for the reason.
  */
-export function stopPolicy(r: Pick<BugReport, 'title' | 'text'>, how: string): { policy: 'crash' | 'desync'; triage: WorkTriage } | undefined {
+export function stopPolicy(r: Pick<BugReport, 'title' | 'text'>, how: string): { policy: 'crash' | 'desync'; kind: StopKind; triage: WorkTriage } | undefined {
   const stop = stopWaits(r) ? undefined : gameStop(r);
   if (!stop) return undefined;
   const policy = stop === 'a desync' ? 'desync' : 'crash';
-  return { policy, triage: { class: `ffbox-${policy}`, reason: `${stop} a player reported in a thread, ${how}: find the cause and fix it under the ${policy === 'desync' ? 'desync PR' : 'crash-fix'} policy (lothsahn, 2026-12-26)` } };
+  return { policy, kind: STOP_KIND[stop], triage: { class: `ffbox-${policy}`, reason: `${stop} a player reported in a thread, ${how}: find the cause and fix it under the ${policy === 'desync' ? 'desync PR' : 'crash-fix'} policy (lothsahn, 2026-12-26)` } };
 }
 
 type AutoApproveRule = Parameters<typeof autoApproveProblem>[1];
 
+const STOP_KIND: Record<GameStop, StopKind> = { 'a crash': 'crash', 'a hang': 'hang', 'a desync': 'desync' };
+
 /**
- * An auto-approve rule held to the kinds a person need not see first (w11574): an ordinary bug, however obvious, waits for a
- * reviewer even while the rule is on.
+ * The one reading of what kind of report a piece of work came from (w11586): FFBox's own facts first (the report's kind,
+ * a board key, a title FFBox built), then the words, which on a player's work are the player's (gameStop). Undefined when
+ * neither tells: an ordinary bug, or one nobody can place.
  */
-export function stopsOnly(rule: AutoApproveRule, triage: WorkTriage, r: Pick<BugReport, 'title' | 'text'>): AutoApproveRule {
-  return triage.class === 'obvious-bug' && !gameStop(r) ? { ...rule, allowed: false } : rule;
+export function reportKind(x: { reportKind?: StopKind; key?: string; title: string; text?: string; opener?: string; source?: string; agentClass?: string }): StopKind | undefined {
+  if (x.reportKind) return x.reportKind;
+  if (ffboxDesyncSignal(x)) return 'desync';
+  const fact = crashFact(x)?.kind;
+  if (fact) return fact;
+  const stop = gameStop({ title: x.title, text: x.text ?? '' });
+  return stop && STOP_KIND[stop];
+}
+
+/**
+ * An auto-approve rule held to the kinds that may start without a person (w11574, w11586): any other report, and one whose
+ * kind cannot be told, waits for a reviewer even while the rule is on. What an operator asked for is not a player's
+ * report: call this only for what no operator opened.
+ */
+export function byKind(rule: AutoApproveRule, kind: StopKind | undefined, kinds: readonly StopKind[] = STOP_KINDS): AutoApproveRule {
+  if (kind && kinds.includes(kind)) return rule;
+  const only = kinds.length ? `only these start by themselves: ${kinds.join(', ')}` : 'no kind starts by itself';
+  return { ...rule, allowed: false, held: `${kind ? `a ${kind} report` : 'not known to be a crash, a hang or a desync'}, and ${only}` };
 }
 
 // ---------------------------------------------------------------- what a report becomes
@@ -642,7 +686,7 @@ export function reporterProblem(items: Iterable<WorkItem>, reporterKey: string |
 /** Why an intake item is not auto-approved (it then waits for a person), or undefined when it is. */
 export function autoApproveProblem(
   items: Iterable<WorkItem>,
-  rule: { enabled: boolean; maxPerDay: number; allowed?: boolean },
+  rule: { enabled: boolean; maxPerDay: number; allowed?: boolean; /** Why `allowed` is false, for the reviewer. */ held?: string },
   kinds: readonly WorkSourceKind[],
   now: number,
   strongInFlight?: string,
@@ -650,7 +694,7 @@ export function autoApproveProblem(
   counts: (w: WorkItem) => boolean = () => true,
 ): string | undefined {
   if (!rule.enabled) return 'auto-approve is off';
-  if (rule.allowed === false) return 'auto-approve is off for this kind';
+  if (rule.allowed === false) return rule.held ?? 'auto-approve is off for this kind';
   if (strongInFlight) return `it may repeat ${strongInFlight}, in flight`;
   const n = filedToday(items, kinds, now).filter((w) => w.approval?.by === 'auto' && counts(w)).length;
   return n >= rule.maxPerDay ? `already ${rule.maxPerDay} auto-approved in the last 24 hours` : undefined;
@@ -814,11 +858,20 @@ const CRASH_REPORT_TITLE = /^(crash|hang) report \([A-Za-z0-9][A-Za-z0-9._+-]{0,
  * could have written (a Discord conversation, a player-opened one), routes nothing, whatever it says.
  */
 export function ffboxCrashSignal(x: { reportKind?: string; key?: string; title?: string; opener?: string; source?: string; agentClass?: string }): string | undefined {
-  if (x.reportKind === 'crash' || x.reportKind === 'hang') return `its report is a ${x.reportKind} report`;
-  if (x.key && CRASH_KEY.test(x.key)) return `its board key ${cleanLine(x.key, 80)} names a ${/^hang:|Z-hang-/i.test(x.key) ? 'hang' : 'crash'}`;
+  return crashFact(x)?.why;
+}
+
+/** ffboxCrashSignal's reading, with which of the two it is. */
+function crashFact(x: Parameters<typeof ffboxCrashSignal>[0]): { kind: 'crash' | 'hang'; why: string } | undefined {
+  if (x.reportKind === 'crash' || x.reportKind === 'hang') return { kind: x.reportKind, why: `its report is a ${x.reportKind} report` };
+  if (x.key && CRASH_KEY.test(x.key)) {
+    const kind = /^hang:|Z-hang-/i.test(x.key) ? 'hang' : 'crash';
+    return { kind, why: `its board key ${cleanLine(x.key, 80)} names a ${kind}` };
+  }
   const m = x.source === 'intake' && x.agentClass === 'ffdiagnose' && x.opener !== 'player' ? CRASH_REPORT_TITLE.exec((x.title ?? '').trim()) : null;
-  if (m) return `its ffdiagnose conversation is ffintake's ${m[1].toLowerCase()} report`;
-  return undefined;
+  if (!m) return undefined;
+  const kind = m[1].toLowerCase() === 'hang' ? 'hang' : 'crash';
+  return { kind, why: `its ffdiagnose conversation is ffintake's ${kind} report` };
 }
 
 /** The triage of an FFBox crash or hang diagnosis or PR, worked under CRASH_FIX_POLICY; `f` are the diagnosis's facts when known. */
@@ -1198,7 +1251,7 @@ export function sourceTag(w: Pick<WorkItem, 'source' | 'approval' | 'triage' | '
 /**
  * Triage for what is not a Discord bug report: a person's own request, FFBox's work, the release follow-up. FFBox work
  * that came from a player's report (`report`: its words) is a player's bug report like any other, classified by the same
- * fixed rules; without its words it needs a human. An ordinary bug then waits for a reviewer whatever its class (stopsOnly).
+ * fixed rules; without its words it needs a human. An ordinary bug then waits for a reviewer whatever its class (byKind).
  */
 export function triageOf(s: WorkSource, opener?: 'operator' | 'player' | 'system', report?: { title: string; text: string; version?: string }): WorkTriage {
   if (s.kind === 'discord-request') return { class: 'person', reason: `asked for by ${s.reporter ?? 'a trusted person'} in Discord (trusted by their Discord author id)` };

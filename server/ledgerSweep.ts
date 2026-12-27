@@ -62,10 +62,12 @@ import {
   type PrRecord,
 } from './ledgerRules.ts';
 import type { LedgerCleanupState, Requester, SessionInfo, WorkErrorHandled, WorkItem, WorkPr } from '../shared/types.ts';
-import { handUpsPending, holdsOf, servedBy } from '../shared/workState.ts';
+import { agySilentEnd, handUpsPending, holdsOf, servedBy } from '../shared/workState.ts';
 import { BLOCKER_STUCK_MS, onRequest } from '../shared/blockers.ts';
 import { holdsItsPlace } from '../shared/agentState.ts';
 import { appVersion } from './version.ts';
+import { baseCloneNone } from './baseClone.ts';
+import { repoSlug } from './ciReadHealth.ts';
 
 const CHECK_EVERY_MS = 5 * 60_000;
 /** How long a full pass waits for a running pass to end before giving up this turn. */
@@ -89,6 +91,8 @@ export interface LedgerSweepDeps {
   viewPr?: (repo: string, number: number) => Promise<PrRecord | undefined>;
   /** Send a stopped worker a message, which resumes it. */
   resume?: (sessionId: string, text: string) => void;
+  /** w11668: whether a message to it waits in the send queue because its computer did not take the start yet. */
+  startWaits?: (sessionId: string) => boolean;
   /** Whether the Claude account a worker ran on has room again (no meter near its limit), or undefined when unknown. */
   limitsClear?: (s: SessionInfo) => boolean | undefined;
   /** The intake's merged-branch rule (server/intake.ts checkMerged), run in a full pass; returns the ids it closed. */
@@ -242,6 +246,7 @@ export class LedgerSweep {
         const live = this.d.store.work.get(w.id);
         if (!live || !(isOpen(live) || live.status === 'stalled')) continue;
         if (live.approval?.state === 'pending') continue;
+        if (full) this.d.orchestrators.standingStep(live);
         // w3708: a pair run's leg that goes on without DONE after the host leg's DONE is asked once, then the run closes.
         if (this.d.orchestrators.pairLegsOverdue(live.id)) continue;
         const workers = live.sessionIds.filter((id) => onRequest(live, id)).map((id) => this.d.store.sessions.get(id)).filter((s): s is SessionInfo => !!s && !replacedLeg(live, s));
@@ -280,7 +285,18 @@ export class LedgerSweep {
         }
         try {
           if (prs && (await this.prStep(live, workers, prs, acts, reporters))) continue;
-          if (!full) continue;
+          if (!full) {
+            // w11728: a worker agy left silent after its guards refused it is stopped until it is resumed: not in up to
+            // everyHours (1dd07484 sat idle until a person's hourly check), but at the first pass after ERROR_SETTLE_MS.
+            // One interrupted, cut off or crashed since keeps the full pass's timing.
+            if (agySilentEnd(this.latest(workers)?.lastResult)) {
+              const t = this.troubleOf(workers)?.t;
+              if (t?.kind === 'error' && t.silent) this.troubleStep(live, workers, acts);
+            }
+            continue;
+          }
+          // w11668: the pull request step can have sent a worker on, and its computer not have taken it yet: it waits, as above.
+          if (workers.some((s) => this.d.startWaits?.(s.id))) continue;
           // An errored or interrupted turn acted on now ends the request's pass; one handled before still lets it be asked
           // about or stall after its quiet day (it reaches its person), but never closes it.
           const trouble = this.troubleStep(live, workers, acts);
@@ -346,8 +362,13 @@ export class LedgerSweep {
     if (this.d.repos) return this.d.repos();
     if (this.repoCache) return this.repoCache;
     const given = this.settings.repos;
-    this.repoCache = given ?? [...new Set([await slugOf(this.d.cfg.repo.basePath), await this.appSlug()].filter((x): x is string => !!x))];
+    this.repoCache = given ?? [...new Set([(await slugOf(this.d.cfg.repo.basePath)) ?? this.noCloneSlug(), await this.appSlug()].filter((x): x is string => !!x))];
     return this.repoCache;
+  }
+
+  /** With no clone on purpose (w11649) the game repo's name comes from config, so its pull requests still count. */
+  private noCloneSlug(): string | undefined {
+    return baseCloneNone(this.d.cfg) ? repoSlug(this.d.cfg.repo.url) : undefined;
   }
 
   private appSlugCache?: string | null;
@@ -835,6 +856,9 @@ export class LedgerSweep {
     // What waits on a person, or a request no longer open, is held but not acted on.
     if (!isOpen(w) || w.question || w.flag) return 'held';
     const { s, t, lines } = tr;
+    // w11668: its message goes by itself once its computer takes it (a bench ticket, a full computer): nothing for a person,
+    // nor a second resume. Read now, not at the pass's start: a pull request read in between can have sent it.
+    if (this.d.startWaits?.(s.id)) return 'held';
     if (t.kind === 'error' && (t.cause === 'limit' || t.cause === 'restart') && !t.needs) {
       // A blocked request waits on its blocker (w643), a usage gate included (w1745).
       if (w.status === 'blocked') return 'held';
@@ -1061,6 +1085,8 @@ export class LedgerSweep {
     if (y) return this.stall(w, 'superseded', `probably superseded by ${y.id} "${clip(y.title, 80)}", which is done`, acts, y.id);
     // The dispatcher put it in line for a computer: it waits for capacity, however long (w11219; w527 for delegations).
     if (w.status === 'queued') return;
+    // A release under the open pull request limit leaves updatedAt alone (w11690).
+    if (this.now() - (w.gateEndedAt ?? 0) < STALL_AFTER_MS) return;
     const last = this.latest(workers);
     const days = idle >= 2 * 86_400_000 ? `${Math.floor(idle / 86_400_000)} days` : `${Math.floor(idle / 3_600_000)} hours`;
     // Its worker said what is left, in so many words (w631): that is the reason, not a guess from the report.

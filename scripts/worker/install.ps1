@@ -110,10 +110,14 @@
   signal fence on macOS and Linux (docs/worker-fence.md "Per-slot fence"); any OS writes it. warn logs each change in the root
   folders the per-slot fence would close to every sandbox worker, whoever made it, and refuses nothing; on is the enforcing fence, not built yet (the daemon runs it as
   warn); off (the default) stops the watch. Takes effect at the daemon's next start. Left out: the install keeps what it has.
+.PARAMETER ProjectRules
+  With -Update (w11556): one connected project's own rules on this computer, as ops_worker machine_update project_rules does:
+  <project>:fence=<off|warn|on>+github=<off|warn|on>, either or both, merged into daemon.json's childRuleModes
+  (docs/multi-project.md 3.2). Left out: the install keeps what it has.
 .PARAMETER OwnTemp
   With -Update (w11505): set daemon.json's ownTemp, as ops_worker machine_update own_temp does, every OS: each worker writes
   temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would
-  refuse, refusing nothing; on refuses it (on Windows the worker starts under a write-restricted token); off (the default) is
+  refuse, refusing nothing; on refuses it (on Windows the temp root takes no new file or folder from a worker); off (the default) is
   the way back. It applies to workers started after it. Left out: the install keeps what it has.
 .PARAMETER SlotClaudeHome
   With -Update (w5616): set daemon.json's slotClaudeHome, as ops_worker machine_update slot_claude_home does: each sandbox
@@ -150,6 +154,18 @@
   With -Update (w8623): set daemon.json's deadSlotCacheMode (w8594, a dead slot cache), as ops_worker machine_update dead_slot_cache does, every OS. warn (the
   daemon's default) only logs what would go, on deletes, off is the way back. Takes effect at the daemon's next start. Left
   out: the install keeps what it has.
+
+.PARAMETER SandboxRootLock
+  With -Update (w11589): set daemon.json's sandboxRootLock, as ops_worker machine_update sandbox_root_lock does: whether a
+  worker may make files and folders right in <root>\sandboxes and its agent-work. warn (the default) changes no label and
+  counts what on would refuse; on refuses it, and puts the old label back if its own check fails; off is the way back.
+  Takes effect at the daemon's next start. Left out: the install keeps what it has.
+
+.PARAMETER FfuSlotsLock
+  With -Update (w11592): set daemon.json's ffuSlotsLock, as ops_worker machine_update ffu_slots_lock does: whether a
+  worker may make files and folders right in <root>\ffu-sandboxes. warn (the default) changes no label and
+  counts what on would refuse; on (needs ffuSlotLease; warn without it) refuses it, puts the old label back if its own check fails; off is the way back.
+  Takes effect at the daemon's next start. Left out: the install keeps what it has.
 
 .PARAMETER FfuTakeAdmission
   With -Update (w8726): set daemon.json's ffuTakeAdmissionMode (ffu-slot take's admission by projected disk need, every OS), as ops_worker
@@ -217,8 +233,8 @@
   child Medium, so workers cannot write there; warn only logs it (the recovery). Left out: the install keeps what it has.
 .PARAMETER WinCiFirst
   With -Update (w6110, machine/ciFirstWin.ts): set what the daemon does about the agents' processes beside a CI job on a
-  Windows CI-first machine in daemon.json (winCiFirst), as ops_worker machine_update win_ci_first does: enforce lowers the
-  processes agents' tools start to BelowNormal while a job runs, warn (the default) only logs what they take (the
+  Windows CI-first machine in daemon.json (winCiFirst), as ops_worker machine_update win_ci_first does: enforce lowers
+  agents' FFU servers, bots and windowless runs, never a build, to BelowNormal while a job runs, warn (the default) only logs what they take (the
   recovery), off stops it. Left out: the install keeps what it has.
 .PARAMETER RunnerPriority
   With -Update (w6163, machine/runnerPriority.ts): set what the daemon does about the ffu CI runners' scheduled tasks and
@@ -301,7 +317,10 @@ param(
     [ValidateSet('off', 'warn')][string]$ReadLog,
     [ValidateSet('off', 'warn', 'on')][string]$EditorGitPackages,
     [ValidateSet('off', 'warn', 'on')][string]$SlotFence,
+    [string]$ProjectRules,
     [ValidateSet('off', 'warn', 'on')][string]$OwnTemp,
+    [ValidateSet('off', 'warn', 'on')][string]$SandboxRootLock,
+    [ValidateSet('off', 'warn', 'on')][string]$FfuSlotsLock,
     [ValidateSet('off', 'warn', 'on')][string]$SlotClaudeHome,
     [ValidateSet('off', 'on', 'start')][string]$FfuSlotLease,
     [ValidateSet('off', 'cargo', 'on')][string]$FfuCacheShare,
@@ -611,7 +630,10 @@ if ($Update) {
     if ($ReadLog) { $argv += @('--read-log', $ReadLog) }
     if ($EditorGitPackages) { $argv += @('--editor-git-packages', $EditorGitPackages) }
     if ($SlotFence) { $argv += @('--slot-fence', $SlotFence) }
+    if ($ProjectRules) { $argv += @('--project-rules', $ProjectRules) }
     if ($OwnTemp) { $argv += @('--own-temp', $OwnTemp) }
+    if ($SandboxRootLock) { $argv += @('--sandbox-root-lock', $SandboxRootLock) }
+    if ($FfuSlotsLock) { $argv += @('--ffu-slots-lock', $FfuSlotsLock) }
     if ($SlotClaudeHome) { $argv += @('--slot-claude-home', $SlotClaudeHome) }
     if ($FfuSlotLease) { $argv += @('--ffu-slot-lease', $FfuSlotLease) }
     if ($FfuCacheShare) { $argv += @('--ffu-cache-share', $FfuCacheShare) }

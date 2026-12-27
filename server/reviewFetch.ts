@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { AttachmentError, publicRef, publishableFile, type AttachmentStore } from './attachments.ts';
 import { reviewTopic } from './review.ts';
+import { onDisk } from './reviewMedia.ts';
 import type { AttachmentRef } from '../shared/types.ts';
 
 /** At most this many files in one call (publish_review's own default cap, review.maxFiles). */
@@ -41,7 +42,8 @@ export async function reviewFilesFor(root: string, a: FetchReviewArgs): Promise<
   const out: string[] = [];
   for (const raw of named) {
     // A path as publish_review answered it, with either separator, on a portal of either OS.
-    const f = await publishableFile(root, raw.replace(/[\\/]/g, path.sep), [root], `only files in the review folder (${root}) can be fetched`);
+    // w11564: or as the main portal answered it, before this project had a portal of its own.
+    const f = await publishableFile(root, onDisk(raw, root) ?? raw.replace(/[\\/]/g, path.sep), [root], `only files in the review folder (${root}) can be fetched`);
     const rel = path.relative(realRoot, f.path);
     if (rel.split(path.sep)[0] === '.uploads') throw new AttachmentError(403, `${raw}: an upload in progress, not a published review file`);
     if (!out.includes(f.path)) out.push(f.path);

@@ -7,8 +7,8 @@ import { checkArray, checkObject, isObject, readJsonCached, readJsonDurable, wri
 import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { clientAddress } from './clientAddress.ts';
 import { isProbeLogin } from './probeChat.ts';
-import { FailureTable, LoginTimer, SWEEP_MS, addressKey, addressRefused, quoteForLog, userWaitMs } from './loginThrottle.ts';
-import { DeviceLog, Devices, deviceCookie, deviceId, newDeviceId, type DeviceApproval, type DeviceLogEntry, type DeviceRecord, type DeviceView, type OwnerDeviceApproval } from './devices.ts';
+import { CheckQueue, FailureTable, LoginTimer, SWEEP_MS, addressKey, addressRefused, browserKey, pairKey, pairRefused, quoteForLog, userWaitMs } from './loginThrottle.ts';
+import { DeviceLog, Devices, SignedInBrowsers, cookieLine, deviceCookie, deviceId, newDeviceId, plainCookie, readCookie, DEVICE_COOKIE, type DeviceApproval, type DeviceLogEntry, type DeviceRecord, type DeviceView, type OwnerDeviceApproval } from './devices.ts';
 
 /**
  * Username/password login. This page can drive agents that run shell commands on the host, so it
@@ -17,11 +17,13 @@ import { DeviceLog, Devices, deviceCookie, deviceId, newDeviceId, type DeviceApp
  *   - sessions are random 256-bit ids; only their SHA-256 is kept server-side
  *     (data/auth-sessions.json), so reading that file does not yield a usable cookie; 30-day expiry,
  *     revocable by deleting the file or logging out;
- *   - cookies are HttpOnly + SameSite=Strict (+ Secure behind HTTPS);
- *   - failed logins are rate limited per attempted username (a backoff that doubles, at most a minute) and per
- *     client address (IPv4 per address, IPv6 per /64), never globally (w5521): server/loginThrottle.ts. An attempt is
- *     counted BEFORE the slow hash (so a burst of parallel guesses cannot all slip in), at most two password hashes
- *     run at once, the failure tables are capped and swept, and every login answer is held to one measured time.
+ *   - cookies are HttpOnly + SameSite=Strict (+ Secure and the __Host- prefix behind HTTPS, w10947: devices.ts hostCookie);
+ *   - failed logins are rate limited per username at one client address, per client address (IPv4 per address, IPv6 per
+ *     /64) and, as a wider backstop, per attempted username (a backoff that doubles, at most a minute), never globally
+ *     (w5521, w10947): server/loginThrottle.ts. A browser that signed in as that name before is not held by the name's
+ *     backoff, only by its own. An attempt is counted at its turn, BEFORE the slow hash (so a burst of parallel guesses
+ *     cannot all slip in), at most two password hashes run at once and the rest queue, the failure tables are capped and swept, and every
+ *     login answer is held to one measured time, plus its wait in the queue.
  *     Bad API keys are throttled per IP separately, so they cannot lock out a login; a good key is never throttled;
  *   - a one-time set-password link (w3714, `node server/user.ts <name> --link`) is a random 256-bit token whose
  *     SHA-256 alone is kept (data/password-links.json); it sets that login's password once, within its hours, and its
@@ -249,7 +251,12 @@ type LinkRecord = { sha256: string; username: string; expires: number };
 
 type ApiKeyRecord = { name: string; sha256: string; createdAt: string; user?: string; scope?: ApiKeyScope };
 
-/** The one answer to a throttled login, whichever limit (the address's or the name's) it hit. */
+const BUSY = { ok: false, status: 429, error: 'Busy, try again in a moment.' } as const;
+/** Sign-ins that wait for a password check, per line of the queue: some seconds' worth at two at a time. */
+const LOGIN_QUEUE_MAX = 32;
+/** ...and how many of them one address may have waiting, so it cannot fill the queue for everyone else. */
+const LOGIN_QUEUE_PER_ADDRESS = 8;
+/** The one answer to a throttled login, whichever limit (the address's, the pair's or the name's) it hit. */
 const THROTTLED = { ok: false, status: 429, error: 'Too many failed attempts. Try again later.' } as const;
 
 export class Auth {
@@ -270,6 +277,7 @@ export class Auth {
    * orchestrator runs it. No cookie, no socket: only a request object this process made reaches this map.
    */
   private readonly acting = new WeakMap<http.IncomingMessage, string>();
+  private readonly dataDir: string;
   private readonly usersFile: string;
   /**
    * w8913 (docs/multi-project.md §3.2, review F5): the logins with no grant to Final Factory. Code from before projects
@@ -279,22 +287,26 @@ export class Auth {
   private readonly sessionsFile: string;
   private readonly linksFile: string;
   private sessions = new Map<string, SessionRecord>();
-  /** Failed logins per client address key (addressKey) and per attempted username (w5521). */
+  /** Failed logins per client address key (addressKey), per username at one address, and per attempted username (w5521, w10947). */
   private readonly addressFailures: FailureTable;
+  private readonly pairFailures: FailureTable;
   private readonly userFailures: FailureTable;
   /** The fixed login time. */
   readonly loginTimer = new LoginTimer();
   private readonly now: () => number;
   private readonly keyFailures = new Map<string, number[]>();
-  private hashing = 0;
+  private readonly loginQueue = new CheckQueue(2, LOGIN_QUEUE_MAX, LOGIN_QUEUE_PER_ADDRESS);
+  /** Requests whose unowned key is already logged: one /mcp request is checked by server/h4Forward.ts, then by routeMcp. */
+  private readonly unownedKeyLogged = new WeakSet<http.IncomingMessage>();
   /** Set-password links waiting for a new look at the files. */
-  private linksWaiting = 0;
+  private readonly linkQueue = new CheckQueue(2, LOGIN_QUEUE_MAX);
   /** A hash to verify against when the username does not exist, so timing does not reveal valid names. */
   private readonly dummyHash: Promise<string>;
   private readonly trustProxyOpt: boolean | (() => boolean);
   private readonly deviceApproval: () => DeviceApproval;
   readonly devices: Devices;
   readonly deviceLog: DeviceLog;
+  private readonly browsers: SignedInBrowsers;
   private readonly ownerDeviceApproval: () => OwnerDeviceApproval;
   private readonly onTailnet: (req: http.IncomingMessage) => boolean;
   /** Told when a member's login from a new browser starts waiting for an owner (index.ts: a push to the owners). */
@@ -316,6 +328,7 @@ export class Auth {
     this.signedUser = opts.signedUser;
     this.isCell = !!opts.signedUser || (opts.project !== undefined && opts.project !== HUB_PROJECT);
     this.portalOnly = !this.isCell && !!opts.portalOnly;
+    this.dataDir = dataDir;
     this.usersFile = path.join(dataDir, 'users.json');
     this.peopleFile = path.join(dataDir, 'people.json');
     this.sessionsFile = path.join(dataDir, 'auth-sessions.json');
@@ -324,6 +337,7 @@ export class Auth {
     this.deviceApproval = opts.deviceApproval ?? (() => 'off');
     this.devices = new Devices(dataDir);
     this.deviceLog = new DeviceLog(dataDir);
+    this.browsers = new SignedInBrowsers(dataDir);
     this.ownerDeviceApproval = opts.ownerDeviceApproval ?? (() => 'off');
     this.onTailnet = opts.onTailnet ?? (() => false);
     const raw = readJsonDurable<Record<string, SessionRecord>>(this.sessionsFile, { check: checkObject });
@@ -335,6 +349,7 @@ export class Auth {
     this.dummyHash.then(() => this.loginTimer.observe(performance.now() - t0, false), () => {});
     this.now = opts.now ?? Date.now;
     this.addressFailures = new FailureTable({ now: this.now });
+    this.pairFailures = new FailureTable({ now: this.now });
     this.userFailures = new FailureTable({ now: this.now });
     // Expired failures go, so the tables stay small; unref so the timer never holds the process (or a test) open.
     setInterval(() => this.sweepFailures(), SWEEP_MS).unref();
@@ -343,7 +358,7 @@ export class Auth {
   /** Drop expired login and API-key failures; returns how many entries went (w5521). */
   sweepFailures(): number {
     const now = this.now();
-    let n = this.addressFailures.sweep() + this.userFailures.sweep();
+    let n = this.addressFailures.sweep() + this.pairFailures.sweep() + this.userFailures.sweep();
     for (const [ip, ts] of this.keyFailures) {
       const live = ts.filter((t) => now - t < 15 * 60_000);
       if (live.length) this.keyFailures.set(ip, live);
@@ -354,7 +369,7 @@ export class Auth {
 
   /** How many entries the failure tables hold now, for tests and the sweep. */
   failureCounts() {
-    return { addresses: this.addressFailures.size, users: this.userFailures.size, keys: this.keyFailures.size };
+    return { addresses: this.addressFailures.size, pairs: this.pairFailures.size, users: this.userFailures.size, keys: this.keyFailures.size };
   }
 
   /**
@@ -564,6 +579,7 @@ export class Auth {
     } else if (p.role && rec.projects?.[HUB_PROJECT]) rec.projects = { ...rec.projects, [HUB_PROJECT]: p.role };
     syncRole(rec);
     this.writeUsers([...all.filter((u) => u.username !== username), rec]);
+    this.browsers.forget(username);
     // A password change logs that user out everywhere.
     for (const [id, s] of this.sessions) if (s.username === username) this.dropSession(id);
     this.persistSessions();
@@ -608,6 +624,8 @@ export class Auth {
     // Its device records too, or a deleted member's pending request would stay in the owners' bar (w10).
     const devices = this.devices.removeUser(username);
     this.deviceLog.removeUser(username);
+    this.browsers.forget(username);
+    fs.rmSync(this.linkFile(username), { force: true }); // sync-ok: one step with the link's record, or a link made meanwhile would lose its file
     return { keys: theirs, sessions, devices };
   }
 
@@ -810,6 +828,7 @@ export class Auth {
         console.warn(`API key "${hit.name}" from ${ip} refused: its login "${hit.user}" no longer exists`);
         return { ok: false, status: 401 };
       }
+      if (hit.user === undefined && !hit.scope) this.logUnownedKey(req, hit.name, ip);
       return { ok: true, name: hit.name, ...(hit.user ? { user: hit.user } : {}), ...(hit.scope ? { scope: hit.scope } : {}) };
     }
     const locked = recent.length >= 10;
@@ -818,6 +837,19 @@ export class Auth {
     if (locked) return { ok: false, status: 429 };
     console.warn(`bad API key from ${ip}`);
     return { ok: false, status: 401 };
+  }
+
+  /**
+   * w11601 (audit F3): each use of a key that names no person, so an owner can find the tool that holds it before such
+   * keys are refused. By the key's name, never its value; the path goes without its query. Scoped keys (nightly, ffbox)
+   * name no person by design and are not logged.
+   */
+  private logUnownedKey(req: http.IncomingMessage, name: string, ip: string) {
+    if (this.unownedKeyLogged.has(req)) return;
+    this.unownedKeyLogged.add(req);
+    const route = quoteForLog((req.url ?? '').split('?')[0]);
+    const client = quoteForLog(String(req.headers['user-agent'] ?? ''));
+    console.warn(`API key "${name}" has no person (w11601): used from ${ip}, ${req.method ?? '?'} ${route}, client ${client}`);
   }
 
   private get trustProxy() {
@@ -861,41 +893,71 @@ export class Auth {
   private async loginUnpadded(req: http.IncomingMessage, username: string, password: string, waited: (ms: number) => void): Promise<{ result: LoginResult; hashed: boolean }> {
     const ip = this.clientIp(req);
     const addr = addressKey(ip);
+    const pair = pairKey(addr, username);
+    const browser = this.knownBrowser(req, username);
+    const backstop = browser ? browserKey(browser) : username;
     // The address first: one address or /64 trying many names is stopped here, before any name's record is touched.
-    if (this.addressThrottled(ip) || userWaitMs(this.userFailures.state(username), this.now()) > 0) return { result: THROTTLED, hashed: false };
-    if (this.hashing >= 2) return { result: { ok: false, status: 429, error: 'Busy, try again in a moment.' }, hashed: false };
-    // Count the attempt as a failure up front, for the address and the name; a success takes it back.
-    this.addressFailures.fail(addr);
-    this.userFailures.fail(username);
-    this.hashing++;
-    let user: UserRecord | undefined;
-    let valid = false;
-    try {
+    const throttled = () => this.addressThrottled(ip) || pairRefused(this.pairFailures.state(pair)) || userWaitMs(this.userFailures.state(backstop), this.now()) > 0;
+    if (throttled()) return { result: THROTTLED, hashed: false };
+    if (this.loginQueue.full(!!browser, addr)) return { result: BUSY, hashed: false };
+    const t0 = performance.now();
+    const checked = await this.loginQueue.run(async () => {
       // A login, password or device fffctl changed a moment ago counts at once.
-      const t0 = performance.now();
       await fileStamps.fresh();
       waited(performance.now() - t0);
-      user = this.users().find((u) => u.username === username);
+      // Asked again at its turn, then counted as a failure before the hash; a success takes it back. So a burst of guesses
+      // is stopped at the limit, and right passwords that wait together do not count against each other.
+      if (throttled()) return undefined;
+      this.addressFailures.fail(addr);
+      this.pairFailures.fail(pair);
+      this.userFailures.fail(backstop);
+      const user = this.users().find((u) => u.username === username);
       // Before the dummy hash is ready, wait for it: a made-up hash would answer faster (or throw).
-      valid = await verifyPassword(password, user?.hash ?? (await this.dummyHash));
-    } finally {
-      this.hashing--;
-    }
+      return { user, valid: await verifyPassword(password, user?.hash ?? (await this.dummyHash)) };
+    }, !!browser, addr);
+    if (!checked) return { result: THROTTLED, hashed: false };
+    const { user, valid } = checked;
     if (!user || !valid) {
       console.warn(`login failed for ${quoteForLog(username)} from ${quoteForLog(ip)}`);
       return { result: { ok: false, status: 401, error: 'Wrong username or password.' }, hashed: true };
     }
     this.addressFailures.clear(addr);
-    this.userFailures.clear(username);
+    this.pairFailures.clear(pair);
+    this.userFailures.clear(backstop);
     return { result: this.loginOk(req, user, ip), hashed: true };
+  }
+
+  /** The SHA-256 of `req`'s browser when it signed in as `username` before, or an owner approved it for them (w10947). */
+  private knownBrowser(req: http.IncomingMessage, username: string): string | undefined {
+    try {
+      const { device, isNew } = this.browser(req, username);
+      const key = sha(device);
+      return !isNew && (this.browsers.has(username, key) || this.devices.find(username, key)?.status === 'approved') ? key : undefined;
+    } catch (e) {
+      console.warn(`signed-in browsers could not be read; none is known: ${(e as Error)?.message ?? String(e)}`);
+      return undefined;
+    }
+  }
+
+  /**
+   * The browser making `req`, for a login as `username`: its id, a new one when it has none, and the cookie to send when it
+   * lacks today's. Over HTTPS an id under the name from before w10947 may be planted, so it is taken over only when an owner
+   * decided on it for this very login: an approved browser stays approved, and a refused one refused.
+   */
+  private browser(req: http.IncomingMessage, username: string): { device: string; isNew: boolean; setDevice?: string } {
+    const https = this.isHttps(req);
+    const given = deviceId(req, https);
+    if (given) return { device: given, isNew: false };
+    const old = https ? plainCookie(req, DEVICE_COOKIE) : undefined;
+    const status = old && this.devices.find(username, sha(old))?.status;
+    const device = old && (status === 'approved' || status === 'denied') ? old : newDeviceId();
+    return { device, isNew: device !== old, setDevice: deviceCookie(device, https) };
   }
 
   private loginOk(req: http.IncomingMessage, user: UserRecord, ip: string): LoginResult {
     const username = user.username;
     if (this.needsApproval(user)) {
-      const given = deviceId(req);
-      const dev = given ?? newDeviceId();
-      const setDevice = given ? undefined : deviceCookie(dev, this.isHttps(req));
+      const { device: dev, setDevice } = this.browser(req, username);
       const known = this.devices.find(username, sha(dev));
       if (known?.status !== 'approved') {
         if (known?.status === 'denied') {
@@ -909,7 +971,7 @@ export class Auth {
       }
       this.devices.upsert(username, sha(dev), req, ip, 'approved');
       console.log(`login ok for "${username}" from ${quoteForLog(ip)} on approved device ${known.id}`);
-      return { ok: true, cookie: this.newSession(req, username, sha(dev)) };
+      return { ok: true, cookie: this.newSession(req, username, sha(dev)), ...(setDevice ? { deviceCookie: setDevice } : {}) };
     }
     if (this.accountRole(user) === 'owner') {
       // w5524/w7465: owner device approval. A setting that cannot be read is the default ("advisory"), and a tailnet test
@@ -933,8 +995,8 @@ export class Auth {
       if (seen) return { ok: true, cookie: this.newSession(req, username, sha(seen.device)), ...(seen.deviceCookie ? { deviceCookie: seen.deviceCookie } : {}) };
     }
     console.log(`login ok for "${username}" from ${quoteForLog(ip)}`);
-    const dev = deviceId(req);
-    return { ok: true, cookie: this.newSession(req, username, dev && sha(dev)) };
+    const { device, setDevice } = this.browser(req, username);
+    return { ok: true, cookie: this.newSession(req, username, sha(device)), ...(setDevice ? { deviceCookie: setDevice } : {}) };
   }
 
   /** ownerDeviceApproval now: "off" and "enforce" as set; anything else, or a setting that throws, is the default "advisory". */
@@ -967,9 +1029,7 @@ export class Auth {
    */
   private ownerDevice(req: http.IncomingMessage, username: string, ip: string, mode: OwnerDeviceApproval, tailnet: boolean): OwnerDeviceSeen | LoginResult | undefined {
     if (mode === 'off') return undefined;
-    const given = deviceId(req);
-    const device = given ?? newDeviceId();
-    const setDevice = given ? undefined : deviceCookie(device, this.isHttps(req));
+    const { device, setDevice } = this.browser(req, username);
     const seen: OwnerDeviceSeen = { device, ...(setDevice ? { deviceCookie: setDevice } : {}) };
     const known = this.devices.find(username, sha(device));
     if (known?.status === 'approved' || tailnet) {
@@ -1016,7 +1076,7 @@ export class Auth {
     // the approved channel.
     if (this.acting.has(req)) return undefined;
     const username = this.user(req);
-    const dev = deviceId(req);
+    const dev = deviceId(req, this.isHttps(req));
     try {
       if (username && dev && this.devices.find(username, sha(dev))?.status === 'approved') return undefined;
     } catch (e) {
@@ -1055,7 +1115,7 @@ export class Auth {
   /** The device record id of the browser making `req` for its login, if it has one (the Devices list marks "this device"). */
   currentDevice(req: http.IncomingMessage): string | undefined {
     const username = this.user(req);
-    const dev = deviceId(req);
+    const dev = deviceId(req, this.isHttps(req));
     return username && dev ? this.devices.find(username, sha(dev))?.id : undefined;
   }
 
@@ -1077,6 +1137,7 @@ export class Auth {
   decideDevice(id: string, action: 'approve' | 'deny' | 'revoke', by: string): DeviceView {
     const d = this.devices.decide(id, action, by);
     if (action !== 'approve') {
+      this.browsers.forget(d.username, d.sha256);
       let n = 0;
       for (const [k, s] of this.sessions) if (s.username === d.username && s.device === d.sha256 && this.dropSession(k)) n++;
       if (n) this.persistSessions();
@@ -1119,8 +1180,14 @@ export class Auth {
     const id = randomBytes(32).toString('hex');
     this.sessions.set(sha(id), { username, expires: Date.now() + SESSION_TTL_MS, ...(device ? { device } : {}), ...(this.isTailnet(req) ? { tailnet: true as const } : {}) });
     this.persistSessions();
-    const secure = this.isHttps(req) ? '; Secure' : '';
-    return `${COOKIE}=${id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL_MS / 1000}${secure}`;
+    if (device) {
+      try {
+        this.browsers.add(username, device);
+      } catch (e) {
+        console.warn(`the browser "${username}" signed in from was not kept: ${(e as Error)?.message ?? String(e)}`);
+      }
+    }
+    return cookieLine(COOKIE, id, this.isHttps(req), SESSION_TTL_MS / 1000);
   }
 
   private links(now = Date.now()): LinkRecord[] {
@@ -1136,22 +1203,78 @@ export class Auth {
     const token = randomBytes(32).toString('base64url');
     const expires = Date.now() + ttlMs;
     writeJsonDurable(this.linksFile, [...this.links().filter((l) => l.username !== username), { sha256: sha(token), username, expires }]);
+    fs.rmSync(this.linkFile(username), { force: true }); // sync-ok: one step with the link's record, or a link made meanwhile would lose its file
     return { token, expires };
+  }
+
+  private linkFile(username: string) {
+    return path.join(this.dataDir, `password-link-${username}.txt`);
+  }
+
+  /**
+   * A one-time link for `username` kept only in a file on the portal, which Settings > Projects & People shows the admin
+   * (w10947): for whoever makes a link where its output is kept (a CLI, an orchestrator), so the link is in no transcript.
+   */
+  keepPasswordLink(username: string, publicUrl: string, ttlMs?: number): { file: string; expires: number; last4: string } {
+    const { token, expires } = this.mintPasswordLink(username, ttlMs);
+    const file = this.linkFile(username);
+    fs.writeFileSync(file, `${this.linkUrl(publicUrl, token)}\n`, { mode: 0o600, flag: 'wx' }); // sync-ok: one step with minting the link; one short line, when a person asks for a link
+    return { file, expires, last4: token.slice(-4) };
+  }
+
+  /**
+   * A new link for who asked: the admin's own page gets it. An orchestrator acting for them does not (w10947): its answer
+   * stays in a transcript, so the link waits on the portal for the admin to open on that page.
+   */
+  passwordLinkAnswer(req: http.IncomingMessage, username: string, publicUrl: string): { link: string; expires: number } | { kept: true; expires: number; note: string } {
+    if (this.isActing(req)) {
+      const { expires } = this.keepPasswordLink(username, publicUrl);
+      return { kept: true, expires, note: `the link is not shown here: the admin opens Settings > Projects & People, ${username}, "Show the waiting link", and sends it on` };
+    }
+    const { token, expires } = this.mintPasswordLink(username);
+    return { link: this.linkUrl(publicUrl, token), expires };
+  }
+
+  private linkUrl(publicUrl: string, token: string) {
+    return `${publicUrl.replace(/\/+$/, '')}/set-password#t=${token}`;
+  }
+
+  /** The kept link of a login that still opens. A file whose link was used, replaced or has run out is removed. */
+  keptPasswordLink(username: string): { link: string; expires: number } | undefined {
+    if (!this.users().some((u) => u.username === username)) return undefined;
+    const file = this.linkFile(username);
+    let link: string;
+    try {
+      link = fs.readFileSync(file, 'utf8').trim(); // sync-ok: read, checked and removed as one step; one short line, on the admin's people page only
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw e;
+    }
+    const token = /#t=([\w-]+)$/.exec(link)?.[1];
+    const live = token && this.latest().links().find((l) => l.username === username && l.sha256 === sha(token));
+    if (live) return { link, expires: live.expires };
+    fs.rmSync(file, { force: true }); // sync-ok: one step with the link's record, or a link made meanwhile would lose its file
+    return undefined;
+  }
+
+  /** Which logins have a kept link that still opens, and until when: never the link. */
+  keptPasswordLinks(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const { username } of this.links()) {
+      const kept = this.keptPasswordLink(username);
+      if (kept) out[username] = kept.expires;
+    }
+    return out;
   }
 
   /** Set the password a link names, once, and log that browser in (every other session of the login ends). */
   async usePasswordLink(req: http.IncomingMessage, token: string, password: string): Promise<{ ok: true; username: string; cookie: string; deviceCookie?: string } | { ok: false; status: number; error: string }> {
     const ip = this.clientIp(req);
     if (this.addressThrottled(ip)) return THROTTLED;
-    // As at a sign-in: at most two wait, and each counts as a failure up front, which a link that is right takes back.
-    if (this.linksWaiting >= 2) return { ok: false, status: 429, error: 'Busy, try again in a moment.' };
+    // As at a sign-in: they queue, and each counts as a failure up front, which a link that is right takes back.
+    if (this.linkQueue.full()) return BUSY;
     this.addressFailures.fail(addressKey(ip));
-    this.linksWaiting++;
-    try {
-      await fileStamps.fresh(); // the link may be a moment old
-    } finally {
-      this.linksWaiting--;
-    }
+    await this.linkQueue.run(() => fileStamps.fresh()); // the link may be a moment old
     const right = (l: LinkRecord) => l.sha256 === sha(token);
     // Only a right link is looked at once more here, before the write below.
     const all = this.links().some(right) ? this.latest().links() : [];
@@ -1163,19 +1286,21 @@ export class Auth {
     if (password.length < 12) return { ok: false, status: 400, error: 'The password must be at least 12 characters.' };
     this.addressFailures.clear(addressKey(ip));
     writeJsonDurable(this.linksFile, all.filter((l) => l !== hit));
+    fs.rmSync(this.linkFile(hit.username), { force: true }); // sync-ok: one step with the link's record, or a link made meanwhile would lose its file
     await this.setUser(hit.username, password);
     // The owner minted the link for this person: the browser that redeems it is approved for them (device approval).
-    const given = deviceId(req);
-    const dev = given ?? newDeviceId();
+    const { device: dev, setDevice } = this.browser(req, hit.username);
     const d = this.devices.upsert(hit.username, sha(dev), req, ip, 'approved', 'set-password link');
     console.log(`password set by link for "${hit.username}" from ${ip}; device ${d.id} (${d.label}) approved by the link`);
-    return { ok: true, username: hit.username, cookie: this.newSession(req, hit.username, sha(dev)), ...(given ? {} : { deviceCookie: deviceCookie(dev, this.isHttps(req)) }) };
+    return { ok: true, username: hit.username, cookie: this.newSession(req, hit.username, sha(dev)), ...(setDevice ? { deviceCookie: setDevice } : {}) };
   }
 
-  logout(req: http.IncomingMessage) {
-    const id = this.sessionId(req);
-    if (id && this.dropSession(sha(id))) this.persistSessions();
-    return `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
+  /** End the browser's session, and the one from before w10947 it may still hold under the plain name; the cookies to send. */
+  logout(req: http.IncomingMessage): string[] {
+    const https = this.isHttps(req);
+    const ids = [this.sessionId(req), plainCookie(req, COOKIE)];
+    if (ids.filter((id) => id && this.dropSession(sha(id))).length) this.persistSessions();
+    return [cookieLine(COOKIE, '', https, 0), ...(https ? [cookieLine(COOKIE, '', false, 0)] : [])];
   }
 
   /**
@@ -1205,7 +1330,7 @@ export class Auth {
   }
 
   private sessionId(req: http.IncomingMessage) {
-    return new RegExp(`(?:^|;\\s*)${COOKIE}=([a-f0-9]{64})`).exec(req.headers.cookie ?? '')?.[1];
+    return readCookie(req, COOKIE, this.isHttps(req));
   }
 
   /** w8928: `req` (built in this process by portal_action) is signed in as `username`, their own orchestrator acting. */

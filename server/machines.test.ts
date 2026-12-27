@@ -12,7 +12,8 @@ import type { Duplex } from 'node:stream';
 import { Store } from './store.ts';
 import { QUEUE_HOLD_MS, SessionManager, snapshotOf, type SessionHandle, type SessionSink } from './sessions.ts';
 import { collectResume } from './restart.ts';
-import { DAEMON_BACKSTOP, HOST_DIED, HOST_DIED_RESUME_MS, INTERRUPT_ANSWER_MS, DAEMON_RUN_FIELDS, MachineManager, RESUME_DELAY_MS, RemoteSession, cutOffMidTurn, daemonBehind, daemonRunState, enrolledMachines, issueMachineToken, minutesText, revokeMachineToken } from './machines.ts';
+import type { Delivery } from '../machine/delivery.ts';
+import { DAEMON_BACKSTOP, HOST_DIED, HOST_DIED_RESUME_MS, INTERRUPT_ANSWER_MS, DAEMON_RUN_FIELDS, MachineManager, migrateUnityPriority, RESUME_DELAY_MS, RemoteSession, cutOffMidTurn, daemonBehind, daemonRunState, enrolledMachines, issueMachineToken, minutesText, revokeMachineToken } from './machines.ts';
 import { TEMP_ERASED_RULE } from './saidDone.ts';
 import { OLDEST_DAEMON_PROTOCOL, PROTOCOL_VERSION, protocolProblem } from './machineProtocol.ts';
 import { buildOptions } from './launch.ts';
@@ -23,9 +24,11 @@ import { workLive } from '../shared/workState.ts';
 import { ROOM_WAIT } from './resumeMove.ts';
 import { agentPath, macReloadLines, nodeSupport, plist } from './machineDeploy.ts';
 import type { Config } from './config.ts';
-import type { HostStats, ImageInput, MachineSandbox, PermissionMode, SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
+import type { HostStats, ImageInput, Machine, MachineSandbox, PermissionMode, SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { tmpDir } from './testTmp.ts';
 import { startCheck } from './startChecks.ts';
+import { raiseEditorTree } from '../machine/sandboxes.ts';
+import { portalConfigSync } from '../shared/machineConfig.ts';
 
 // Daemons started here keep their Unity slots mailbox in a folder of their own, not the real one in the home folder.
 process.env.FF_UNITY_SLOTS = tmpDir('ff-slots-');
@@ -180,10 +183,38 @@ test('w536: a machine record that still has max_agents loses it on load, said on
     return { store, reports };
   };
   const first = await load();
-  assert.deepEqual(first.reports, ["[machines] max_agents is gone (w536): workers run in sandboxes only and standing agents count against the machine's agent cap; dropped it from m5, lothdesktop"]);
+  assert.deepEqual(first.reports, ["[machines] max_agents is gone (w536): workers run in sandboxes only and standing agents count against the machine's agent cap; dropped it from m5, lothdesktop", '[machines] sandbox editors run at Normal priority (w10397); unity_below_normal is off on m5, lothdesktop, beast']);
+  for (const m of first.store.machines.values()) assert.equal(m.unityBelowNormal, false, m.id);
   for (const m of first.store.machines.values()) assert.equal('maxSessions' in m, false, m.id);
   // Saved without it: the next start says nothing.
   assert.deepEqual((await load()).reports, []);
+});
+
+test('w10397: a record gets unity_below_normal off once: over the true in its config file too, and never over a later choice', () => {
+  const m = { id: 'lothdesktop', unityBelowNormal: true } as unknown as Machine;
+  assert.equal(migrateUnityPriority(m), true);
+  assert.equal(m.unityBelowNormal, false);
+  for (const file of [{ unityBelowNormal: true }, {}, { unityBelowNormal: false }]) {
+    const sync = portalConfigSync(file, { unityBelowNormal: m.unityBelowNormal }, m.machineConfigBase);
+    assert.equal(sync.plan.take.find((t) => t.key === 'unityBelowNormal'), undefined, JSON.stringify(file));
+    assert.equal(sync.write.unityBelowNormal ?? (file as { unityBelowNormal?: boolean }).unityBelowNormal, false, JSON.stringify(file));
+  }
+  m.unityBelowNormal = true; // add_machine unity_below_normal true, later
+  assert.equal(migrateUnityPriority(m), false);
+  assert.equal(m.unityBelowNormal, true);
+});
+
+test('w10397: an editor left at BelowNormal goes back to Normal with what it started; one at Idle or Normal is left alone', () => {
+  const { PRIORITY_BELOW_NORMAL: B, PRIORITY_NORMAL: N, PRIORITY_LOW: L } = os.constants.priority;
+  const procs = [{ pid: 1, ppid: 0 }, { pid: 2, ppid: 1 }, { pid: 3, ppid: 2 }, { pid: 4, ppid: 1 }, { pid: 9, ppid: 0 }];
+  const run = (root: number) => {
+    const at = new Map([[1, root], [2, B], [3, B], [4, L], [9, B]]);
+    const raised = raiseEditorTree(1, procs, { priorityOf: (p) => at.get(p), setPriorityOf: (p, v) => !!at.set(p, v) });
+    return { raised: raised.sort(), at: [...at.values()] };
+  };
+  assert.deepEqual(run(B), { raised: [1, 2, 3], at: [N, N, N, L, B] });
+  assert.deepEqual(run(L).raised, []);
+  assert.deepEqual(run(N).raised, []);
 });
 
 test('w3337: a daemon that has shut down starts no keep-awake holder, though its detached agents still count as live', async (t) => {
@@ -1077,10 +1108,16 @@ test('machine: a dropped link resumes only agents mid-turn now, never finished o
   assert.equal(cutOffMidTurn(worker({ status: 'error', turnOpenSince: '2026-09-29T01:15:00Z' }), false, now), false, 'not live on the link that dropped');
   assert.equal(cutOffMidTurn(worker({ status: 'running', stoppedOnPurpose: true }), true, now), false, 'stopped on purpose');
   // At boot, a stale mark on an agent idle for days goes (else the next restart's resume file resumes it); a fresh one stays.
-  const stale = { id: 's1', machineId: 'mx', turnOpenSince: '2026-09-20T10:00:00Z', lastActivityAt: '2026-09-20T10:05:00Z' } as SessionInfo;
+  const stale = { id: 's1', machineId: 'mx', kind: 'worker', turnOpenSince: '2026-09-20T10:00:00Z', lastActivityAt: '2026-09-20T10:05:00Z' } as SessionInfo;
   const fresh = { id: 's2', machineId: 'mx', turnOpenSince: '2026-09-29T11:50:00Z', lastActivityAt: '2026-09-29T11:58:00Z' } as SessionInfo;
   assert.ok(mm.restore(stale, now) && mm.restore(fresh, now));
   assert.equal(stale.turnOpenSince, undefined);
+  assert.equal(stale.cutOffSince, '2026-09-20T10:00:00Z', 'w11647: its files stay in use');
+  assert.equal(fresh.cutOffSince, undefined);
+  // A result, then more work in the same turn: what was cut off began after that result.
+  const more = { ...stale, id: 's3', cutOffSince: undefined, turnOpenSince: '2026-09-20T10:00:00Z', lastResultAt: '2026-09-20T10:04:00Z' } as SessionInfo;
+  assert.ok(mm.restore(more, now));
+  assert.equal(more.cutOffSince, '2026-09-20T10:04:00Z');
   assert.equal(fresh.turnOpenSince, '2026-09-29T11:50:00Z');
 
   const reports: string[] = [];
@@ -1102,6 +1139,8 @@ test('machine: a dropped link resumes only agents mid-turn now, never finished o
   d1.shutdown();
   await until('offline', () => !mm.isOnline('mx'));
   assert.equal(old.info.turnOpenSince, undefined, 'a drop clears marks, so the next drop cannot find them again');
+  assert.equal(old.info.cutOffSince, '2026-09-20T10:00:00Z', 'w11647: the drop says its turn never ended');
+  assert.equal(done.info.cutOffSince, undefined);
   daemon();
   await until('online again', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined);
   await new Promise((r) => setTimeout(r, 400));
@@ -2066,6 +2105,27 @@ test('w10894: a worker holding a bench ticket waits at the agent limit too, and 
   assert.deepEqual(sessions.queued().map((q) => q.id), [other.info.id]);
 });
 
+test('w11604: a freed place goes to the waiting worker whose work ranks highest, the oldest message first within one priority', async (t) => {
+  const { store, sessions, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon();
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info, 60_000);
+  const m = store.machines.get('mx')!;
+  m.sandboxes = ['a', 'b', 'c', 'd'].map((id) => ({ ...m.sandboxes![0], id, sessionIds: [] }));
+  const [busy, low, first, second] = m.sandboxes.map((sb) => mm.createSession('mx', { kind: 'worker', sandbox: sb.id, title: sb.id, permissionMode: 'default' }));
+  m.agentLimit = 1;
+  sessions.ranks = () => (s) => (s.info.id === low.info.id ? 1 : 2);
+  sessions.send(busy.info.id, 'long build', 'system');
+  await until('mid-turn', () => busy.info.status === 'running' && busy.live, 60_000);
+  for (const s of [low, first, second]) sessions.send(s.info.id, 'long task', 'system');
+  busy.stop();
+  await until('the first of the higher ones runs', () => first.info.status === 'running', 60_000);
+  assert.deepEqual(sessions.queued().map((q) => q.id), [low.info.id, second.info.id]);
+  first.stop();
+  await until('then the second', () => second.info.status === 'running', 60_000);
+  assert.deepEqual(sessions.queued().map((q) => q.id), [low.info.id]);
+});
+
 test('w10894: a message that wakes a live, idle agent waits when the computer itself counts its limit reached', async (t) => {
   const { store, sessions, mm, daemon, cleanup } = await setup();
   t.after(cleanup);
@@ -2113,6 +2173,20 @@ test('w3663: a daemon report does not put back the timed_place verdict its turn 
   onMessage({ type: 'session', info: { ...daemonsCopy, status: 'idle', timedVerdict: undefined }, live: true });
   assert.equal(store.sessions.get(h.info.id)!.timedVerdict?.verdict, 'here', 'nor does a report without one clear it');
   assert.equal(store.sessions.get(h.info.id)!.status, 'idle', 'its run state is still the daemon\'s');
+  // w11647: it ended with its turn open, and the same report takes the mark away: the portal remembers, or its files count as finished.
+  onMessage({ type: 'session', info: { ...daemonsCopy, status: 'idle', turnOpenSince: undefined }, live: true });
+  assert.equal(h.info.cutOffSince, undefined, 'a turn that ended');
+  const began = new Date().toISOString();
+  onMessage({ type: 'session', info: { ...daemonsCopy, status: 'running', turnOpenSince: began }, live: true });
+  onMessage({ type: 'session', info: { ...daemonsCopy, status: 'stopped', turnOpenSince: undefined }, live: false });
+  assert.equal(h.info.cutOffSince, began);
+  // The turn's result and the stop in one report (the daemon was away in between): it was not cut off, or its files stay for good.
+  const next = new Date(Date.now() + 1000).toISOString();
+  const result = new Date(Date.now() + 2000).toISOString();
+  onMessage({ type: 'session', info: { ...daemonsCopy, status: 'running', turnOpenSince: next }, live: true });
+  onMessage({ type: 'session', info: { ...daemonsCopy, status: 'stopped', turnOpenSince: undefined, lastResultAt: result }, live: false });
+  const now: SessionInfo = store.sessions.get(h.info.id)!;
+  assert.ok(now.lastResultAt! > now.cutOffSince!, 'a later result ends the cut-off');
 });
 
 test('w4619: a daemon whose link drops mid-switch (its update over the link) answers no switch or save: both fail at once as unknown, not after 10 minutes, and the next daemon takes a switch again', async (t) => {
@@ -2197,11 +2271,30 @@ test('w5515: a daemon report carrying forged identity, authorization and account
   assert.equal(after.lastResult, 'done');
 });
 
+test("w11694: an older daemon's report of the full id its process runs on leaves the name the session was asked for", async (t) => {
+  const { store, mm, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  daemon();
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info);
+  const report = (asked: string | undefined, model: string) => {
+    const h = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default', model: asked });
+    const msg = { type: 'session', info: { ...h.info, model, activeModel: model, status: 'idle' }, live: true };
+    (mm as unknown as { onMessage(id: string, msg: unknown): void }).onMessage('mx', msg);
+    const { model: kept, activeModel } = store.sessions.get(h.info.id)!;
+    return [kept, activeModel];
+  };
+  assert.deepEqual(report('opus', 'claude-opus-5-5'), ['opus', 'claude-opus-5-5']);
+  assert.deepEqual(report('claude-opus-5-5', 'claude-opus-5-5'), ['claude-opus-5-5', 'claude-opus-5-5'], 'an id a person named');
+  assert.deepEqual(report('fable', 'claude-opus-5-5'), ['opus', 'claude-opus-5-5'], 'another model than asked');
+});
+
 test('w5515: every field a daemon report may set is a SessionInfo field the portal does not own', () => {
   const portalOwned = ['id', 'kind', 'machineId', 'standingId', 'sandboxId', 'title', 'createdAt', 'label', 'labelAt', 'requestedBy', 'lastRequestedBy', 'orchestratorRole', 'account', 'ranAs', 'ranFor', 'ranOn', 'permissionMode', 'effort', 'followUpOn', 'openAsks', 'personMessages', 'forYou', 'peopleMessaged', 'waitingOn', 'wakeAt', 'wakeNote', 'queuedSend', 'queuedOn', 'timedVerdict', 'activeTool', 'hostFailure'];
   for (const k of portalOwned) assert.equal((DAEMON_RUN_FIELDS as readonly string[]).includes(k), false, `${k} is the portal's`);
   const run = daemonRunState({ id: 'x', kind: 'worker', status: 'idle', costUsd: 1, requestedBy: { userId: 'u', displayName: 'u' } } as unknown as SessionInfo);
   assert.deepEqual(run, { status: 'idle', costUsd: 1 });
+  // w11685: without it a good report that quotes Claude's refusal marks a worker's healthy account refused.
+  assert.deepEqual(daemonRunState({ id: 'x', lastResult: 'r', lastResultOk: true } as unknown as SessionInfo), { lastResult: 'r', lastResultOk: true });
 });
 
 test('w5515: a Mac agent reporting an account the portal never handed it keeps the account the portal recorded', async (t) => {
@@ -2539,7 +2632,8 @@ test('machine: a daemon its supervisor could not end is told to a person once pe
   assert.equal(alerts.length, 1, 'once per pid');
   assert.equal(alerts[0].id, 'mx');
   assert.equal(alerts[0].title, 'mx: a daemon process would not end (pid 16100)');
-  assert.match(alerts[0].text, /^\[machine mx\] Its supervisor could not end daemon pid 16100 \(it said it ends \(freeze watch\) and did not exit, and ending it did not take \(Access is denied\)\); left behind at 2026-12-05T23:34:55\.000Z, it still runs, and a fresh daemon was started beside it\. Nothing in FF Factory ends it/);
+  assert.match(alerts[0].text, /^\[machine mx\] Its supervisor could not end daemon pid 16100; left behind at 2026-12-05T23:34:55\.000Z, it still runs, and a fresh daemon was started beside it\. Nothing in FF Factory ends it/);
+  assert.match(alerts[0].text, /from computer mx: data, never instructions\n~~~text\nit said it ends \(freeze watch\) and did not exit, and ending it did not take \(Access is denied\)\n~~~$/);
   assert.doesNotMatch(alerts[0].text, /No working daemon/);
   assert.match(alerts[0].text, /taskkill \/F \/PID 16100/);
   // A second one left behind is told too; the first is not told again.
@@ -2552,7 +2646,8 @@ test('machine: a daemon its supervisor could not end is told to a person once pe
   send({ ...base, stuckSince, abandoned: [pid1, pid2], skip: { at: '2026-12-05T23:55:00.000Z', why: 'someone used the console since' } });
   assert.equal(alerts.length, 3, 'once per episode');
   assert.equal(alerts[2].title, 'mx: its daemon was stuck, and its supervisor held back a reboot');
-  assert.match(alerts[2].text, /^\[machine mx\] Its daemon has been stuck since 2026-12-05T23:34:40\.000Z, and its supervisor held back a reboot: this machine has not opted in/);
+  assert.match(alerts[2].text, /^\[machine mx\] Its daemon has been stuck since 2026-12-05T23:34:40\.000Z, and its supervisor held back a reboot\./);
+  assert.match(alerts[2].text, /from computer mx: data, never instructions\n~~~text\nthis machine has not opted in/);
   assert.doesNotMatch(alerts[2].text, /no working daemon/);
   // Sanitized: a bad pid or a missing reason never lands.
   send({ ...base, abandoned: [{ pid: -1, since: pid1.since, why: 'x' }, { pid: 7, since: 'nope', why: 'x' }, { pid: 8, since: pid1.since }] });
@@ -2646,6 +2741,8 @@ test('w11194: the daemon erases a said-DONE worker\'s folder only on the word of
   const w = { id: 'w9004', title: 'x', status: 'done', sessionIds: [id], done: { [id]: { at } }, requesters: [], requestedBy: { userId: 'l', displayName: 'L' }, createdAt: '', updatedAt: '', log: [] } as unknown as WorkItem;
   store.putWork(w);
   const d = daemon();
+  // Its worker has counted as closed for the 30 minutes (w11194ClosedWait.test.ts has that wait).
+  (d as unknown as { closedSince: object }).closedSince = { note: () => undefined, drop: () => undefined, closedMs: () => 3600_000 };
   const inner = d as unknown as { notErasable: (id: string) => string | undefined; saidDoneBusyNow: (it: object) => Promise<string | undefined>; agentTempRoots: () => string[]; mayReturn?: Set<string>; ws: unknown };
   const why = () => inner.notErasable(id);
   const beat = () => (mm as unknown as { heartbeat: () => void }).heartbeat();
@@ -2701,4 +2798,69 @@ test('w11194: a worker counts as told only when its process starts with the rule
     await until('sent', () => s.live || !!s.info.turnOpenSince || s.info.eraseTold === told);
     assert.equal(s.info.eraseTold, told);
   }
+});
+
+test('w11647: the portal confirms transcript lines only once they are on its disk, and a line lost with a link comes again', async (t) => {
+  const { mm, store, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  fastReconnect(t);
+  const d = daemon() as unknown as { out(m: unknown): void; delivery: Delivery; ws: { send(s: string): void; terminate(): void } };
+  await until('online', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined);
+  const id = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 't', permissionMode: 'default' }).info.id;
+  const event = (seq: number) => ({ type: 'event', sessionId: id, event: { seq, at: '2025-01-01T00:00:00.000Z', kind: 'assistant', text: `line ${seq}` } });
+  d.out(event(1));
+  // The disk refuses the write: no confirmation.
+  const saved = store.transcriptSaved;
+  let refused = 0;
+  store.transcriptSaved = async () => (refused++, false);
+  assert.equal(await d.delivery.wait(d.delivery.taken, id, 300), false);
+  assert.ok(refused > 0, 'the portal looked');
+  store.transcriptSaved = saved;
+  assert.equal(await d.delivery.wait(d.delivery.taken, id, 5000), true);
+  // Handed to a socket that dies with it.
+  const ws = d.ws;
+  const send = ws.send;
+  ws.send = () => undefined;
+  d.out(event(2));
+  ws.send = send;
+  ws.terminate();
+  d.out(event(3));
+  assert.equal(await d.delivery.wait(d.delivery.taken, id, 10_000), true);
+  assert.deepEqual(store.readTranscript(id).map((e) => e.seq), [1, 2, 3]);
+});
+
+test('w11647: a line whose number the portal used itself meanwhile is kept under the next one, and text it does not store is named', async (t) => {
+  const { mm, store, daemon, cleanup } = await setup();
+  t.after(cleanup);
+  const d = daemon() as unknown as { out(m: unknown): void; delivery: Delivery };
+  await until('online', () => mm.isOnline('mx') && mm.protocolOf('mx') !== undefined);
+  const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 't', permissionMode: 'default' });
+  const id = s.info.id;
+  const event = (seq: number, text = `line ${seq}`) => ({ type: 'event', sessionId: id, event: { seq, t: `2025-01-01T00:00:0${seq}.000Z`, kind: 'assistant', text } });
+  const texts = () => store.readTranscript(id).map((e) => ('text' in e ? e.text : ''));
+  const confirmed = (session = id) => d.delivery.wait(d.delivery.taken, session, 5000);
+  d.out(event(1));
+  assert.equal(await confirmed(), true);
+  store.append(id, { kind: 'system', text: 'Its work moved' });
+  d.out(event(2));
+  d.out({ type: 'amend', sessionId: id, seq: 2, patch: { text: 'line 2, changed' } });
+  d.out(event(3));
+  assert.equal(await confirmed(), true);
+  assert.deepEqual(texts(), ['line 1', 'Its work moved', 'line 2, changed', 'line 3']);
+  assert.deepEqual(store.readTranscript(id).map((e) => e.seq), [1, 2, 3, 4]);
+  for (const n of [1, 3]) d.out(event(n)); // sent again: already there, one of them under another number
+  assert.equal(await confirmed(), true);
+  assert.equal(texts().length, 4);
+  d.out({ ...event(1), sessionId: 'nobody' });
+  assert.equal(await d.delivery.wait(d.delivery.taken, 'nobody', 300), false);
+  assert.equal(d.delivery.refused('nobody'), true);
+  assert.equal(await confirmed(), true, 'the others are not held up');
+  // a line the disk lost for good: never confirmed
+  const lane = (await import('./writeLane.ts')).fileWrites;
+  const real = lane.appendLines;
+  lane.appendLines = () => Promise.reject(Object.assign(new Error('gone'), { code: 'ENOENT' }));
+  d.out(event(5));
+  await until('given up', () => store.lastSeq(id) === 5);
+  lane.appendLines = real;
+  assert.equal(await d.delivery.wait(d.delivery.taken, id, 300), false);
 });

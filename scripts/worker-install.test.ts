@@ -19,7 +19,7 @@ import { slotsPointer } from '../machine/unitySlots.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { adminFromProbe, authorizeIn, authorizedKeysFile, fetchPortalKey, inAdministrators, keyBlob, parseKeyscan, registerSsh, revokeIn, fromOf, tailnetNameOf, withAuthorizedKey, withStrictKey, withoutAuthorizedKey } from './worker/portalSsh.ts';
 import { healKeep } from '../shared/machineStandard.ts';
-import { applyRustBuildJobs, rustBuildJobsFlag, healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applyOwnTemp, ownTempFlag, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyFfuCacheShare, ffuCacheShareFlag, applySweepModes, sweepModeFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyEditorFence, applyWorkerPrefFence, editorFenceFlag, workerPrefFenceFlag, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
+import { projectRulesFlag, applyRustBuildJobs, rustBuildJobsFlag, healExplicit, applyRunnerPlace, applyWorkerIntegrityLockGameData, integrityLockGameDataFlag, applyWorkerTranscriptLabels, transcriptLabelsFlag, runnerPlaceFlag, applyDaemonTmpdirSetting, daemonTmpdirFlag, applyToolsDiskLock, toolsDiskLockFlag, applyWinCiFirst, winCiFirstFlag, applyRunnerPriority, runnerPriorityFlag, applyHostRestage, hostRestageFlag, applyRunnerEnvHeal, runnerEnvHealFlag, applyWorkerSsh, workerSshFlag, applyLongRuns, longRunsFlag, applyLiveRunGuard, liveRunGuardFlag, applyWorkerIsolation, workerIsolationFlag, applyReadLog, applySlotFence, applyOwnTemp, ownTempFlag, applySandboxRootLock, sandboxRootLockFlag, applyFfuSlotsLock, ffuSlotsLockFlag, applySlotClaudeHome, applyFfuSlotLease, ffuSlotLeaseFlag, applyFfuCacheShare, ffuCacheShareFlag, applySweepModes, sweepModeFlag, applyHelperHeal, helperHealFlag, readLogFlag, slotFenceFlag, slotClaudeHomeFlag, applyEditorGitPackages, editorGitPackagesFlag, applyEditorTmpdir, applyEditorFence, applyWorkerPrefFence, editorFenceFlag, workerPrefFenceFlag, applyMediumAgentFolders, applyPathFence, applyStoreLock, applyUpdateLock, applySharedLock, applyTranscriptLock, applyWorkerCaps, applyWorkerFence, dropStaleSlotsNote, cloneEnv, keepRepoAuth, repoIsPrivate, rootState, devDriveFailure, editorTmpdirFlag, exec, main, manifestFor, mediumAgentFoldersFlag, pathFenceFlag, runElevatedSteps, storeLockFlag, updateLockFlag, sharedLockFlag, transcriptLockFlag, workerCapsFlag, workerFenceFlag, workerFenceLine } from './worker/worker.ts';
 
 const TOKEN = `ffm_lothdesktop_${'A'.repeat(43)}`;
 const OPTS = { root: 'D:\\work\\ffw', portalUrl: 'https://portal.example', maxSandboxes: 3, maxAgentsPerSandbox: 2, maxUnity: 2 };
@@ -1556,6 +1556,54 @@ test('w11505: worker update --own-temp writes ownTemp to daemon.json on every OS
   assert.equal(ownTempFlag(undefined), undefined);
   for (const m of ['off', 'warn', 'on']) assert.equal(ownTempFlag(m), m);
   for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => ownTempFlag(bad), /--own-temp is off, warn or on/);
+});
+
+test('w11556: worker update --project-rules merges one project into childRuleModes on every OS and moves nothing else', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-pr-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { projectRules?: string }, platform: NodeJS.Platform) => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, platform), l, 'beast', undefined);
+  const had = { ...BEAST_CONFIG, childFenceMode: 'warn', childRuleModes: { demo: { childGithubMode: 'warn' }, other: { childFenceMode: 'on' } } };
+  for (const p of ['win32', 'linux', 'darwin'] as const) {
+    assert.equal('childRuleModes' in written(BEAST_CONFIG, {}, p), false, 'no key unless asked');
+    assert.deepEqual(written(had, {}, p).childRuleModes, had.childRuleModes, 'unset carries it');
+    const next = written(had, { projectRules: 'demo:fence=on' }, p);
+    assert.deepEqual(next, { ...written(had, {}, p), childRuleModes: { demo: { childGithubMode: 'warn', childFenceMode: 'on' }, other: { childFenceMode: 'on' } } }, p);
+  }
+  assert.equal(projectRulesFlag(undefined), undefined);
+  assert.equal(projectRulesFlag('demo:github=off'), 'demo:github=off');
+  for (const bad of ['', 'demo', 'demo:fence=yes']) assert.throws(() => projectRulesFlag(bad), /--project-rules is <project>:fence=/);
+});
+
+test('w11589: worker update --sandbox-root-lock writes sandboxRootLock to daemon.json; unset carries it; anything but off, warn or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-srl-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { sandboxRootLock?: 'off' | 'warn' | 'on' }) => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, 'win32'), l, 'beast', undefined);
+  assert.equal('sandboxRootLock' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: warn)');
+  for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { sandboxRootLock: m }).sandboxRootLock, m);
+  const had = { ...BEAST_CONFIG, sandboxRootLock: 'on' };
+  assert.equal(written(had, {}).sandboxRootLock, 'on', 'unset carries it');
+  assert.equal(written(had, { sandboxRootLock: 'off' }).sandboxRootLock, 'off', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applySandboxRootLock(cfg, undefined), cfg, 'unset: the very config');
+  assert.equal(sandboxRootLockFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'on']) assert.equal(sandboxRootLockFlag(m), m);
+  for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => sandboxRootLockFlag(bad), /--sandbox-root-lock is off, warn or on/);
+});
+
+test('w11592: worker update --ffu-slots-lock writes ffuSlotsLock to daemon.json; unset carries it; anything but off, warn or on is refused', () => {
+  const root = path.join(os.tmpdir(), `ffw-update-fsl-${process.pid}`);
+  const l = layoutOf(root);
+  const written = (config: Record<string, unknown>, f: { ffuSlotsLock?: 'off' | 'warn' | 'on' }) => daemonJson(planUpdate(root, BEAST_ROOT, config, BEAST_TOKEN, f, 'win32'), l, 'beast', undefined);
+  assert.equal('ffuSlotsLock' in written(BEAST_CONFIG, {}), false, 'no key unless asked (absent: warn)');
+  for (const m of ['off', 'warn', 'on'] as const) assert.equal(written(BEAST_CONFIG, { ffuSlotsLock: m }).ffuSlotsLock, m);
+  const had = { ...BEAST_CONFIG, ffuSlotsLock: 'on' };
+  assert.equal(written(had, {}).ffuSlotsLock, 'on', 'unset carries it');
+  assert.equal(written(had, { ffuSlotsLock: 'off' }).ffuSlotsLock, 'off', 'the way back replaces it');
+  const cfg = { a: 1 };
+  assert.equal(applyFfuSlotsLock(cfg, undefined), cfg, 'unset: the very config');
+  assert.equal(ffuSlotsLockFlag(undefined), undefined);
+  for (const m of ['off', 'warn', 'on']) assert.equal(ffuSlotsLockFlag(m), m);
+  for (const bad of ['yes', 'WARN', 'enforce', '']) assert.throws(() => ffuSlotsLockFlag(bad), /--ffu-slots-lock is off, warn or on/);
 });
 
 test('w5616: worker update --slot-claude-home writes slotClaudeHome to daemon.json on every OS; unset carries it; anything but off, warn or on is refused', () => {

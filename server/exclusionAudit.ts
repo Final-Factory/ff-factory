@@ -23,7 +23,7 @@ import { holdReason, placeId, type Computer, type ExclusionMode, type PlacementP
 import type { WorkItem } from '../shared/types.ts';
 import { barredWorkOf } from '../shared/capacity.ts';
 import { workBarText } from '../shared/workSettings.ts';
-import { excludedMachinesFromText, withoutSetupPhrases } from './timedLegPlace.ts';
+import { exclusionText, namesMachine, textExclusions } from './machineWords.ts';
 
 export type ExclusionReasonKind = 'crash-hold' | 'machine-hold' | 'config' | 'capability' | 'person' | 'failed-leg' | 'subject';
 
@@ -74,24 +74,7 @@ export function liveCrashHoldList(work: Iterable<Pick<WorkItem, 'id' | 'status' 
 
 const hhmm = (iso: string) => `${iso.slice(11, 16)}Z`;
 
-/** A person's words that name `machine` as one to keep the work off ("not on beast", "avoid m5", "never BEAST"). */
-function personSaysNot(text: string | undefined, machine: string): boolean {
-  if (!text) return false;
-  const m = machine.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(String.raw`\b(?:not|never|no|avoid|except|without|off)\b[^.;\n]{0,40}\b${m}\b`, 'i').test(withoutSetupPhrases(text));
-}
-
-type Subject = Pick<WorkItem, 'id' | 'constraints' | 'notes' | 'needs' | 'pair'> & Partial<Pick<WorkItem, 'title' | 'brief' | 'timedLeg' | 'timedMark' | 'machinePin'>>;
-
-const NEGATED = String.raw`\b(?:not|never|no|avoid|except|without|off)\b[^.;\n]{0,40}?`;
-
-/** True when `text` names `machine` other than as one to keep off ("checks BEAST's firewall rule", not "not on BEAST"). */
-function namesMachine(text: string | undefined, machine: string): boolean {
-  if (!text) return false;
-  const m = machine.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const rest = text.replace(new RegExp(`${NEGATED}\\b${m}\\b`, 'gi'), ' ');
-  return new RegExp(`\\b${m}\\b`, 'i').test(rest);
-}
+type Subject = Pick<WorkItem, 'id' | 'constraints' | 'notes' | 'needs' | 'pair'> & Partial<Pick<WorkItem, 'title' | 'brief' | 'timedLeg' | 'timedMark' | 'machinePin' | 'createdAt'>>;
 
 /** The pin's own why when a worker set it naming the machine (timed_place machine, same_machine, what or brief: agents.ts timedPinFor). */
 const WORKER_PIN = /^its (?:worker named \S+ \(timed_place machine\)|same_machine: |what: |brief: )/;
@@ -102,22 +85,18 @@ const WORKER_PIN = /^its (?:worker named \S+ \(timed_place machine\)|same_machin
  * and said so in words the audit cannot trust, but the request's own title or brief names the machine. A pin a worker set
  * with timed_place (b) names it too.
  */
-function pinSubject(w: Pick<WorkItem, 'id' | 'title' | 'brief'>, machine: string, why: string): string | undefined {
+function pinSubject(w: Pick<WorkItem, 'id' | 'title' | 'brief'>, machine: string, why: string, known: readonly string[]): string | undefined {
   if (WORKER_PIN.test(why)) return `its worker set the pin (${why.slice(0, 120)})`;
-  if (namesMachine(w.title, machine)) return `${w.id}'s title names ${machine} as what the work is about`;
-  if (namesMachine(w.brief, machine)) return `${w.id}'s brief names ${machine} as what the work is about`;
+  if (namesMachine(w.title, machine, known)) return `${w.id}'s title names ${machine} as what the work is about`;
+  if (namesMachine(w.brief, machine, known)) return `${w.id}'s brief names ${machine} as what the work is about`;
   return undefined;
 }
 
-/** The person's words on the request that name `machine` (its constraints, or a person's note), or undefined. */
-function personWords(w: Subject, machine: string, parent?: Subject): string | undefined {
-  for (const x of [w, parent]) {
-    if (!x) continue;
-    if (personSaysNot(x.constraints, machine)) return `${x.id}'s constraints name ${machine}`;
-    const note = (x.notes ?? []).find((n) => personSaysNot(n.text, machine));
-    if (note) return `${note.by}'s note on ${x.id} names ${machine}`;
-  }
-  return undefined;
+/** The person's words on the request that keep `machine` out (its constraints, or a person's note no later note lifts), or undefined. */
+function personWords(w: Subject, machine: string, known: readonly string[], parent?: Subject): string | undefined {
+  const e = textExclusions(w, parent, known, { briefs: false, crashHoldLines: true })[machine];
+  if (!e) return undefined;
+  return e.source === 'note' ? `${e.by}'s note on ${e.request} names ${machine}` : `${e.request}'s constraints name ${machine}`;
 }
 
 /**
@@ -164,14 +143,13 @@ export function exclusionReason(machine: string, w: Subject, facts: ExclusionFac
       return { kind: 'capability', reason: `${id} has no sandbox agent measured at Medium integrity for a pre-w5297 player (w5965)` };
   }
   if (w.needs === 'game' && c.maxEditors === 0) return { kind: 'capability', reason: `${id} runs no editor` };
-  const words = personWords(w, id, parent);
+  const known = facts.computers.map((x) => x.id);
+  const words = personWords(w, id, known, parent);
   if (words) return { kind: 'person', reason: words };
   // w9287: explicit machine exclusions in a timed leg's brief (or its parent's brief), ignoring stale crash-hold lines.
   if (w.timedLeg) {
-    const legEx = excludedMachinesFromText(w.brief, [id])[id];
-    if (legEx) return { kind: 'person', reason: `${w.id}'s ${legEx}` };
-    const parentEx = excludedMachinesFromText(parent?.brief, [id])[id];
-    if (parentEx) return { kind: 'person', reason: `${parent!.id}'s ${parentEx}` };
+    const e = textExclusions(w, parent, known)[id];
+    if (e) return { kind: 'person', reason: `${e.request}'s ${exclusionText(id, e)}` };
   }
   return undefined;
 }
@@ -198,7 +176,7 @@ export function auditExclusions(w: WorkItem, facts: ExclusionFacts, parent?: Wor
     const why = w.machinePin.why;
     const person = /^a person's words\b/.test(why) || /^its constraints\b/.test(why);
     for (const m of pinIds) {
-      const subject = person ? undefined : pinSubject(w, m, why);
+      const subject = person ? undefined : pinSubject(w, m, why, facts.computers.map((c) => c.id));
       // w9287: if every other computer has a live exclusion reason (e.g. noLoadTests, noTimedRuns), the pin has a live basis.
       const others = facts.computers.filter((c) => !pinIds.includes(placeId(c.id)));
       const unpinned = { ...w, machinePin: undefined };

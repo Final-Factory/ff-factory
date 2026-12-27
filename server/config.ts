@@ -3,6 +3,7 @@ import type { LightFolderCapConfig } from './lightCap.ts';
 import type { CheckoutPinConfig } from './checkoutPin.ts';
 import type { PortalSshConfig } from './machineSsh.ts';
 import type { AttachmentConfig } from './attachments.ts';
+import type { RetentionConfig } from './retention.ts';
 import type { ReviewConfig } from './review.ts';
 import type { DevRequestsConfig } from './devRequests.ts';
 import type { CellModeConfig } from './cellIdentity.ts';
@@ -115,7 +116,13 @@ export interface IntakeConfig {
     /** The game repo as board answers name it to FFBox ("Final-Factory/FinalFactory"); default: from repo.url. */
     repo?: string;
     dailyCap?: number;
-    autoApprove?: { enabled?: boolean; maxPerDay?: number };
+    /**
+     * `kinds`: which player reports may start without a person (lothsahn, 2026-12-26, w11586), of "crash", "hang" and
+     * "desync"; default all three, [] none. It holds for `desync` and `crash` below and the bug threads' coverage check
+     * too; every other report, and one whose kind cannot be told, waits for a reviewer. `enabled` (default false) and
+     * `maxPerDay` (3) are for those that no policy below covers.
+     */
+    autoApprove?: { enabled?: boolean; maxPerDay?: number; kinds?: ('crash' | 'hang' | 'desync')[] };
     /**
      * FFBox desync PRs (Lothsahn, 2026-10-04; docs/intake.md, "FFBox desync PRs"): a desync diagnosis or its ffbox/* PR
      * is approved at once into a review-and-merge request whose worker follows the desync PR policy, at most maxPerDay a
@@ -382,6 +389,13 @@ export interface Config {
    */
   movedAwayWorkers?: 'off' | 'warn' | 'on';
   /**
+   * w11569 (server/cardReview.ts, docs/orchestrators.md "Every card is reviewed first"): whether this project's own
+   * orchestrator reviews each question card before its person sees it. "on" holds the card until the review; "log" shows it
+   * as before and records what the review would have done; "off" reviews nothing (the recovery switch). Unset is the code
+   * default (shared/cardReview.ts CARD_REVIEW_DEFAULT), so a new project has it too. Read live.
+   */
+  cardReview?: 'off' | 'log' | 'on';
+  /**
    * w6998 (server/moveRescue.ts): the move rescue of a worker whose request moves off its computer, by that computer:
    * { default?, machines?: { <id>: mode } } of "off" (the recovery switch), "warn" (its daemon reads the worker's checkouts
    * and temp folder, and the new worker's handover says what is there) or "on" (it also pushes what is not on origin to
@@ -453,6 +467,12 @@ export interface Config {
    */
   ciClashCheck?: 'off' | 'on';
   /**
+   * w11697 (server/staleFiles.ts, machine/clashGate.ts): before an ffu merge, a trunk that took 3 or more merges since the
+   * green gate and changed 2 or more of the pull request's own source files costs one more gate run (unset = "on"; "off"
+   * turns it off at once on both routes). Read live.
+   */
+  ciStaleFilesCheck?: 'off' | 'on';
+  /**
    * w10659 (server/lightCap.ts, PlaceAgain.lightRetire): the limit on light agent folders per computer. Unset is on
    * everywhere, each computer's limit its agent limit (agentCap). `machines` gives a computer its own
    * mode or its own limit; "warn" journals what would be retired, "off" is the way back. Read live.
@@ -485,12 +505,25 @@ export interface Config {
    */
   ffuSlotFence?: 'warn' | 'on';
   /**
+   * w11665 (server/failClosed.ts): a call whose guard hit an error of its own. "on" (unset) refuses it; "warn" lets it
+   * through with a log line, the recovery switch for a broken guard. A refusal the guard gives stays one either way. Read
+   * when a worker's process starts, so a change reaches each worker at its next turn; orchestrators and the operations
+   * worker hear it at their next call (w11670).
+   */
+  guardErrors?: 'warn' | 'on';
+  /**
    * w8067 (server/junctionRmWarn.ts): a Windows worker's Bash `rm -r` of a folder that holds a junction or other link (Git Bash's
    * rm deletes through a junction into its target). "on" (unset) refuses it in the PreToolUse guard and names
    * `cmd //c rd //s //q "..."`; "warn" only warns and lets it run (the w6266 stage: the recovery switch). Read when a worker's
    * process starts, so a change reaches each worker at its next turn.
    */
   junctionRmFence?: 'warn' | 'on';
+  /**
+   * w11622 (docs/ops-worker.md "Read-only diagnosis jobs"): "on" (unset) holds a `diagnose: true` job of the ops worker to
+   * reading: its commands to machines are checked and run where deletes and writes fail. "off" leaves only its instructions.
+   * Read before each of its commands, so a change applies at the next one.
+   */
+  opsReadOnlyGuard?: 'on' | 'off';
   /**
    * The address machines (docs/machines.md) reach this portal at, e.g. the Tailscale Funnel URL
    * "https://<host>.<tailnet>.ts.net". Optional: add_machine can be given it instead.
@@ -611,6 +644,13 @@ export interface Config {
      */
     githubFromVault?: boolean | Record<string, boolean>;
     /**
+     * Only vault GitHub tokens (w11633, docs/vault.md section 13.9; default false): what happens where a GitHub call has no
+     * usable vault token. false: the computer's own gh login answers, and the log says once per use that this rule would have
+     * refused it ("log only, w11633"). true: the call is refused with a plain message. Same shape as githubFromVault, the
+     * machine id "portal" for the portal's own calls.
+     */
+    githubVaultOnly?: boolean | Record<string, boolean>;
+    /**
      * Each machine daemon's own clean-up (docs/self-recovery.md): a pass every `everyMinutes` (default 60) and
      * sooner below `softFreeGB` (default 20, w1951). A number for every machine, or per machine with "*" for the rest.
      */
@@ -619,6 +659,11 @@ export interface Config {
       softFreeGB?: number | Record<string, number>;
       /** The stale build and run output rules on every machine (server/staleOutput.ts, w459); absent: their defaults (on). */
       staleOutput?: Partial<StaleOutputSettings>;
+      /**
+       * w11648 (machine/steadySlotTrim.ts): on a computer with steady_ffu, the old build output inside a released ffu slot's
+       * target goes when the disk is low or refused a take, also with staleOutput in dry-run. "off" stops it. Absent: on.
+       */
+      steadySlotTrim?: 'on' | 'off' | Record<string, 'on' | 'off'>;
     };
     /**
      * Backlog step 2 (docs/beast-machine.md), off by default: a portal restart or update leaves the agents daemons run
@@ -765,12 +810,14 @@ export interface Config {
   /** Where state.json and transcripts live. */
   dataDir: string;
   /**
-   * The data folder's disk guard (w859, server/dataGuard.ts, docs/spend.md "Data guard"): transcripts are kept `retainDays`
-   * (default 7) after the last request they served closed; from `gzipAtUsedPercent` (50) of the disk used, idle ones are
+   * The data folder's disk guard (w859, server/dataGuard.ts, docs/spend.md "Data guard"): transcripts are kept with no time
+   * limit (w11647); with `deleteChats` true, `retainDays` (default 7) after the last request they served closed; from `gzipAtUsedPercent` (50) of the disk used, idle ones are
    * compressed, from `pruneAtUsedPercent` (75) those past their retention are deleted, and from `alertAtUsedPercent` (90)
-   * it says so when it cannot get below. `gzipIdleHours` (24), `everyMinutes` (60). Set in config.json.
+   * it says so when it cannot get below. `gzipIdleHours` (24), `everyMinutes` (60). `deleteChats` false (the default): it deletes nothing;
+   * `movePauseDays` (14, 0: no pause): nor for that long after a project's move to its own portal. set_app_config sets
+   * retainDays, pruneAtUsedPercent, deleteChats and movePauseDays from the next pass on; the others in config.json.
    */
-  dataGuard?: { retainDays?: number; gzipAtUsedPercent?: number; pruneAtUsedPercent?: number; alertAtUsedPercent?: number; gzipIdleHours?: number; everyMinutes?: number };
+  dataGuard?: { retainDays?: number; gzipAtUsedPercent?: number; pruneAtUsedPercent?: number; alertAtUsedPercent?: number; gzipIdleHours?: number; everyMinutes?: number; deleteChats?: boolean; movePauseDays?: number };
   /**
    * The portal holds no sandboxes of its own (w510): this is the folder a machine daemon on the portal's own host would keep
    * its sandboxes in (add_machine local takes it as its sandbox_root; the portal's dedicated VM has none), and the default parent of
@@ -839,10 +886,16 @@ export interface Config {
   /** Folders (relative to a sandbox or a machine's clone; `*` = any one folder) the Screenshots gallery lists. See server/images.ts. */
   screenshotDirs?: string[];
   /**
-   * Files people attach to chat messages (docs/attachments.md): the largest one in MB (default 200) and how many days
-   * one nobody sent on is kept (default 30). Settable with set_app_config.
+   * Files people attach to chat messages (docs/attachments.md): the largest one in MB (default 200) and, as this portal's own value
+   * in place of `retention.days`, how many days an unused one is kept. Settable with set_app_config.
    */
   attachments?: Partial<AttachmentConfig>;
+  /**
+   * w11647 (docs/retention.md): large files nothing uses go after `days` (30), at most `batchMB` (250) and `batchFiles` (200) an hour,
+   * oldest first. `delete` is false until a person switches it on: the rule then only lists what would go. Setting it false stops a
+   * running batch at the next file. All settable with set_app_config, live.
+   */
+  retention?: RetentionConfig;
   /**
    * Review media workers publish with publish_review (docs/review.md): `root` (default `<sandboxRoot>/_review`), and the
    * caps `maxFileMB` (200), `maxCallMB` (500), `maxFiles` (40).
@@ -860,9 +913,11 @@ export interface Config {
    * all work). Set with placement.minPriority. `spillAtPercent` (w2054): the load past which new work spills down the list
    * (placement.ts SPILL_AT_PCT, 50 when unset). Set with placement.spillAtPercent. `exclusions` (w6754): what FF Factory
    * does with a machine exclusion that cites no live reason (server/exclusionAudit.ts): warn (log it, the default), enforce
-   * (drop it and re-queue) or off. Set with placement.exclusions.
+   * (drop it and re-queue) or off. Set with placement.exclusions. `openPrLimit` (w11690): repository to the open pull requests at
+   * which no new request starts there, or "off"; unset: Final-Factory/ffu 25, every other repository none
+   * (server/openPrLimit.ts). Set with placement.openPrLimit.
    */
-  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number; exclusions?: ExclusionMode };
+  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number; exclusions?: ExclusionMode; openPrLimit?: Record<string, number | 'off'> };
   /** Paths no sandbox agent may write to or mention in a shell command (e.g. the live co-op checkout). */
   protectedPaths: string[];
   limits: {
@@ -938,7 +993,7 @@ export interface Config {
     messagesPerPerson?: number;
     /**
      * The model of the coordinators' routine turns, those no person's own message started (w1158, server/turnModel.ts,
-     * docs/orchestrators.md "Which model answers a turn"). Default claude-sonnet-5-5; "off" keeps every turn on `model`.
+     * docs/orchestrators.md "Which model answers a turn"). Default sonnet (the latest); "off" keeps every turn on `model`.
      * Workers never use it.
      */
     routineModel?: string | null;
@@ -1110,7 +1165,7 @@ const DEFAULTS: Omit<Config, 'sandboxRoot' | 'standingRoot' | 'repo' | 'unity' |
   protectedPaths: [],
   limits: { minFreeRamGB: 10 },
   hostDiskPaths: [],
-  // claude-fable-5-2 by its id for the pickers (w5, Ben: the Lens Scout weighing on Fable 5.2); start_agent also takes
+  // claude-fable-5-2 by its id (w5, Ben: the Lens Scout weighing on Fable 5.2); the pickers offer the families only (w11694); start_agent also takes
   // any full id of a listed family (server/workerModel.ts modelAllowed).
   models: [...DEFAULT_CONFIG_MODELS],
   // The portal-wide default is Auto (w8744, lothsahn, 2026-12-06: "The global default should always be auto for both Claude
@@ -1264,10 +1319,10 @@ export interface CleanupPolicy {
   /** The game's PlaytestSessions (playtest screenshots and recordings) go once untouched this many days. */
   playtestDays: number;
   /**
-   * The portal's own host only (w2268, server/mediaRetention.ts): the pictures and videos of conversations idle this many
-   * days go from data/uploads and the review folder; the transcript text stays. 0: never.
+   * This portal's own days for pictures, videos and recordings, in place of `retention.days` (w11647, server/retention.ts). 0: never.
+   * No default: a portal without it follows the one rule.
    */
-  mediaDays: number;
+  mediaDays?: number;
   /** Claude Code's task output folders (<temp>/claude/<project>/<session>) go once untouched this many days. */
   claudeTempDays: number;
   /** A GitHub Actions runner's job folders (_work in the actions-runner folders) go once untouched this many days. */
@@ -1295,7 +1350,6 @@ export const DEFAULT_CLEANUP: CleanupPolicy = {
   tempAnyOlderThanDays: 7,
   buildsOlderThanDays: 7,
   playtestDays: 14,
-  mediaDays: 14,
   claudeTempDays: 3,
   runnerWorkDays: 14,
   libraryReportDays: 30,
@@ -1348,12 +1402,14 @@ export function machinePersonPlay(cfg: Pick<Config, 'machines'>, id: string): { 
 }
 
 /** What machine `id`'s daemon runs its clean-up with (config machines.cleanup, else the defaults). */
-export function machineCleanupSettings(cfg: Pick<Config, 'machines'>, id: string): { everyMinutes: number; softFreeGB: number; staleOutput: StaleOutputSettings } {
+export function machineCleanupSettings(cfg: Pick<Config, 'machines'>, id: string): { everyMinutes: number; softFreeGB: number; staleOutput: StaleOutputSettings; steadySlotTrim: 'on' | 'off' } {
   const c = cfg.machines?.cleanup;
+  const trim = typeof c?.steadySlotTrim === 'object' && c.steadySlotTrim ? (c.steadySlotTrim[id] ?? c.steadySlotTrim['*']) : c?.steadySlotTrim;
   return {
     everyMinutes: perMachine(c?.everyMinutes, id) ?? MACHINE_CLEANUP_DEFAULTS.everyMinutes,
     softFreeGB: perMachine(c?.softFreeGB, id) ?? MACHINE_CLEANUP_DEFAULTS.softFreeGB,
     staleOutput: staleOutputSettings(c?.staleOutput),
+    steadySlotTrim: trim === undefined || trim === 'on' ? 'on' : 'off',
   };
 }
 
@@ -1596,11 +1652,13 @@ export function checkAccountConfig(cfg: Pick<Config, 'claudeAccounts' | 'machine
       if (v !== 'vault') throw new Error(`config claudeAccounts.${role} is "vault" (a person's own vault pool)${VAULT_PINNED_ROLES.includes(role) ? ', "vault:<entry name>" (one named vault token) or "pool:<login>" (one person\'s pool)' : ''}: every Claude process runs on a vault token (w1078)`);
     }
   }
-  const u: unknown = cfg.machines?.githubFromVault;
-  if (u === undefined || typeof u === 'boolean') return;
-  if (typeof u !== 'object' || u === null || Array.isArray(u)) throw new Error('config machines.githubFromVault is true, false or { "<machine id>" | "*": true | false }');
-  for (const [id, v] of Object.entries(u)) {
-    if (typeof v !== 'boolean') throw new Error(`config machines.githubFromVault.${id} is true or false`);
+  for (const key of ['githubFromVault', 'githubVaultOnly'] as const) {
+    const u: unknown = cfg.machines?.[key];
+    if (u === undefined || typeof u === 'boolean') continue;
+    if (typeof u !== 'object' || u === null || Array.isArray(u)) throw new Error(`config machines.${key} is true, false or { "<machine id>" | "*": true | false }`);
+    for (const [id, v] of Object.entries(u)) {
+      if (typeof v !== 'boolean') throw new Error(`config machines.${key}.${id} is true or false`);
+    }
   }
 }
 

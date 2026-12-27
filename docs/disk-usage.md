@@ -16,6 +16,13 @@ it with the portal's `disk_usage` tool. Workers on the machine can read the kept
 - **The size kind**: on macOS and Linux, allocated blocks as du counts them, with hard links counted once. On Windows, the files'
   lengths from the directory listing. Hard links and block clones are counted per copy there, so a cache of clones can read
   larger than the disk it takes. Free space is always the volume's own number.
+- **Shared clones** (w11626): du counts a copy-on-write clone in full for every copy. Each slot cache on macOS
+  (`cache/slots/<name>`) is a set of APFS clones of `cache/<tool>`, so its line, and every line above it, reads
+  `3.23 GB (3.23 GB of it shared clones: takes at most 0 GB)`. Deleting such a folder frees only the last figure. Measured on m5 on
+  2026-12-27: 17 slot caches read 58.7 GB and held 0.31 GB of their own.
+  - "At most", because other folders' clones (a sandbox's `Library`) are not measured and still count in full.
+  - A line without it was not measured. Windows has no cheap count of shared blocks per file, and on Linux a slot cache
+    links to the seed or is a full copy (docs/worker-root.md), so its size there is real, except on a disk with reflinks.
 - **Volumes (df)**: free and total space of each volume a root lies on.
 - **Each root as a tree**: largest folders first, three levels deep under the install folder (`cache/slots/<name>`,
   `sandboxes/<id>/<part>`). Each line gives its size in GB, files, folders and newest last-modified time (UTC).
@@ -69,6 +76,10 @@ folder of `tools-medium` and every other folder read 0 (measured, below). So a s
 3. **Merge**: results are matched to their units by the path each echoes. A unit walked now gets its counts and the time
    (`at`). A walk cut short is a floor: an earlier whole count, or a larger earlier floor, is kept over it. A unit not
    reached keeps its counts and `at` from the last kept report. A root is complete only when its shape pass finished and all its units were walked in this scan.
+
+4. **Shared clones** (macOS, `machine/slotClones.ts`): one reader (nice 19, asleep half the time, at most 20 minutes) reads
+   each file's clone id and private size in the slot caches and the seeds. A clone family counts once across them. If it
+   fails, the daemon's log says so and the sizes stay as du has them.
 
 So each scan refreshes the stalest folders first, and a few scans fill in the whole tree even on a disk too busy to walk
 it in one.

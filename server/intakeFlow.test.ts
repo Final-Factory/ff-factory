@@ -114,6 +114,8 @@ class FakeDiscord implements DiscordReader {
 function setup(t: { after: (fn: () => void | Promise<void>) => void }, intakeCfg: Config['intake'] = {}, extra: Partial<Config> = {}) {
   const dir = tmpDir('ffsb-intake-');
   const cfg = {
+    // w11569: a card reaches its person at once here; the orchestrator's review before that has its own tests (cardReview.test.ts).
+    cardReview: 'log',
     dataDir: dir,
     sandboxRoot: dir,
     standingRoot: path.join(dir, '_agents'),
@@ -363,6 +365,13 @@ test('intake: a design question goes to the reviewers, who join the request; the
   const loth = o.personalFor(LOTH);
   assert.equal(heard(loth.info.id, '[intake question]').length, 1);
   assert.match(o.intakeLine('lothsahn'), /1 design question\(s\) waiting on input from you/);
+  // w11569: his orchestrator's own note answers nothing: the question stays, and the request stays with it.
+  const own = await call(loth.info, 'update_work', { id: w.id, note: 'Probably evenly.' });
+  assert.match(own.text, /the design question stays open: a note outside Lothsahn's own turn answers nothing/);
+  assert.deepEqual([w.status, w.flag?.text], ['question', 'should splitters alternate outputs evenly?']);
+  assert.equal(heard(dispatcher().info.id, '[work update]').length, 0);
+  // The [intake question] had started a turn of the harness's; the answer comes in one of his own.
+  Object.defineProperties(loth, { turnFrom: { configurable: true, get: () => 'human' }, turnRelayed: { configurable: true, get: () => undefined } });
   const answer = await call(loth.info, 'update_work', { id: w.id, note: 'Yes, alternate evenly.' });
   assert.equal(answer.isError, false, answer.text);
   assert.deepEqual([w.status, w.flag], ['new', undefined]);
@@ -866,6 +875,77 @@ test('w11574: with ffbox.autoApprove off, a crash, a hang and a desync Max passe
   intake.onConversation(conv({ id: '9900', opener: 'player', source: 'discord', title: 'The turret panel stopped working on 0.50.0.69 today', branch: 'ffbox/turret-1' }));
   const branch = work().find((x) => x.source?.branch === 'ffbox/turret-1')!;
   assert.deepEqual([branch.triage?.class, branch.approval?.state], ['obvious-bug', 'pending']);
+});
+
+test('w11586: autoApprove.kinds holds every FFBox route to the kinds it names: a branch, a request, a diagnosis and what Max passes on', async (t) => {
+  const { intake, work, cfg } = setup(t, { ffbox: { enabled: true, escalations: true, requests: true, dailyCap: 50, autoApprove: { enabled: true, maxPerDay: 50 } } }, { workLimits: { intake: { perHour: 90, perDay: 90 } } });
+  const WORDS = {
+    crash: 'The game crashes to desktop on 0.50.0.69 every time I use it.',
+    hang: 'The game freezes on 0.50.0.69 when I use it, I had to use task manager.',
+    desync: 'Our session desynced on 0.50.0.69 after an hour with it.',
+    bug: 'The button stopped working on 0.50.0.69 after I loaded my save.',
+  };
+  // A subject of its own per filing, or the overlap check holds the second one as a possible repeat of the first.
+  const SUBJECTS = ['Docking freighters', 'Galaxy map', 'Mining lasers', 'Turret ammo', 'Research tree', 'Copper smelter', 'Drone hangar', 'Solar arrays', 'Trading post', 'Conveyor junction', 'Shield generator', 'Blueprint library', 'Asteroid scanner', 'Fuel refinery', 'Crew quarters', 'Boss arena', 'Warp beacon', 'Pipe valves', 'Hull painting', 'Achievements popup', 'Keybinding dialog', 'Audio slider', 'Tutorial arrows', 'Repair bay'];
+  type K = keyof typeof WORDS;
+  let n = 0;
+  const subject = () => SUBJECTS[n++];
+  /** approved, or held because of its kind; anything else is told as it is. */
+  const state = (id?: string) => {
+    const w = work().find((x) => x.id === id);
+    if (w?.approval?.state === 'approved') return 'approved';
+    return w?.log?.some((l) => /start by themselves|no kind starts by itself/.test(l)) ? 'held by kind' : `${w?.approval?.state}: ${w?.log?.at(-1)}`;
+  };
+  const routes: Record<string, (k: K) => string | undefined> = {
+    branch: (k) => {
+      const about = subject();
+      const title = `${about}: ${WORDS[k]}`;
+      const branch = `ffbox/${about.toLowerCase().replace(/ /g, '-')}`;
+      intake.onConversation(conv({ id: `77${n}`, opener: 'player', title, branch }));
+      return state(work().find((x) => x.source?.branch === branch)?.id);
+    },
+    request: (k) => {
+      const title = subject();
+      return state(intake.onRequest({ type: 'request', ref: `k${n}`, kind: 'dev', title, brief: `${title}. ${WORDS[k]}`, opener: 'player', conversation: `k-${n}` })?.workId);
+    },
+    escalation: (k) => {
+      const title = subject();
+      const threadId = `15548889280988${String(n).padStart(5, '0')}`;
+      return state((intake.onEscalation({ ...ESCALATION, ref: `conv-${700 + n}-turn-1`, conversation: String(700 + n), kind: 'bug', title, report: `${title}. ${WORDS[k]}`, threadId, url: `https://discord.com/channels/530867164866150410/${threadId}` }) as { workId?: string }).workId);
+    },
+  };
+  const all = (k: K) => Object.entries(routes).map(([name, file]) => `${name} ${file(k)}`);
+  const each = (s: string) => Object.keys(routes).map((r) => `${r} ${s}`);
+
+  // The old shape, no kinds: the three start, an ordinary bug waits.
+  for (const k of ['crash', 'hang', 'desync'] as const) assert.deepEqual(all(k), each('approved'), k);
+  assert.deepEqual(all('bug'), each('held by kind'));
+
+  // Narrowed: the kinds left out wait on every route, the crash and desync policies' own included.
+  cfg.intake!.ffbox!.autoApprove = { enabled: true, maxPerDay: 50, kinds: ['desync'] };
+  assert.deepEqual(all('desync'), each('approved'));
+  for (const k of ['crash', 'hang', 'bug'] as const) assert.deepEqual(all(k), each('held by kind'), k);
+
+  // An uploaded report's diagnosis reads the same setting; its kind is the report's own.
+  const diagnosed = (d: Diagnosis) => state((intake.onDiagnosis(d) as { workId?: string }).workId);
+  assert.deepEqual([diagnosed(diag(41)), diagnosed(crashDiag(42)), diagnosed(crashDiag(43, {}, 'hang'))], ['approved', 'held by kind', 'held by kind']);
+  cfg.intake!.ffbox!.autoApprove = { enabled: true, maxPerDay: 50, kinds: [] };
+  assert.deepEqual([diagnosed(diag(44)), diagnosed(crashDiag(45))], ['held by kind', 'held by kind']);
+
+  // What an operator asked for is no player's report: it goes through whatever the kinds say.
+  const op = intake.onRequest({ type: 'request', ref: 'op-1', kind: 'dev', title: 'Tidy the logs', brief: 'Please.', opener: 'operator', requestedBy: LOTH })!;
+  const w = work().find((x) => x.id === op.workId)!;
+  assert.deepEqual([w.approval?.state, (w.approval?.by as Requester).userId], ['approved', 'lothsahn']);
+});
+
+test('w11586: maxPerDay still caps what autoApprove.kinds lets through', async (t) => {
+  const { intake, work } = setup(t, { ffbox: { enabled: true, requests: true, dailyCap: 20, crash: { enabled: false }, autoApprove: { enabled: true, maxPerDay: 1, kinds: ['crash'] } } });
+  const file = (ref: string, title: string, brief: string) => {
+    const r = intake.onRequest({ type: 'request', ref, kind: 'dev', title, brief, opener: 'player', conversation: `m-${ref}` })!;
+    return work().find((x) => x.id === r.workId)!.approval?.state;
+  };
+  assert.equal(file('m1', 'Docking', 'The game crashes to desktop every time I dock a freighter on 0.50.0.69.'), 'approved');
+  assert.equal(file('m2', 'Trading', 'The game crashes when I sell copper at a trading post on 0.50.0.69.'), 'pending');
 });
 
 test('escalations from Max: a crash by FF Factory\'s rules is auto-approved; caps skip', async (t) => {

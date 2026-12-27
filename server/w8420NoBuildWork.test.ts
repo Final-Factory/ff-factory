@@ -92,7 +92,7 @@ test('w8420: FFU work never goes to LothLaptop, even with an ffu slot free and a
 test('w8420: timed work, its capacity line and timed placement never name LothLaptop', () => {
   assert.equal(pickTimed(fleet(), {}, 'timed'), undefined);
   assert.equal(pickTimed([laptop()], {}, 'timed:win32'), undefined);
-  assert.equal(pickComputer(fleet(), undefined, {}, 'game', false, 'timed'), undefined);
+  assert.equal(pickComputer(fleet(), undefined, {}, 'game', 'timed'), undefined);
   const open = [box('beast', 6, 'win32'), laptop()];
   assert.equal(pickTimed(open, {}, 'timed')?.pick.id, 'beast');
   const line = timedLine(open) ?? '';

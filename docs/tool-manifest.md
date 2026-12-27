@@ -17,7 +17,7 @@ One entry per tool (`TOOL_MANIFEST`): `group`, `kinds` (who has it) and `always`
 | `dispatcher` | the dispatcher | `beltFor('dispatcher')` (`server/belts.ts`), `Agents.orchestratorToolDefs` | `ToolSearch` on |
 | `personal` | a person's own orchestrator | `beltFor('personal')`, `Agents.orchestratorToolDefs` | `ToolSearch` on |
 | `remote` | a person's own Claude Code on `/mcp` | `beltFor('remote')` + `remoteToolSpecs` (`server/mcp.ts`) | the client's Claude Code decides; every tool is sent deferrable, with its hint |
-| `ops` | the orchestration worker | `beltFor('ops')`, `Agents.opsOptions` | no `ToolSearch`: all 8 tools in every call |
+| `ops` | the orchestration worker | `beltFor('ops')`, `Agents.opsOptions` | no `ToolSearch`: all 11 tools in every call |
 | `worker` | a worker in a machine sandbox | `Agents.workerTools` → the launch spec's `machine` server (`server/launch.ts` `CATALOG`) | Claude Code's default (`ToolSearch` on) |
 | `standing` | a standing agent with `delegate` | `StandingAgents.spec` | no `ToolSearch`: both tools in every call |
 
@@ -27,9 +27,9 @@ The groups (`TOOL_GROUPS`), picked from what the tools are used for together:
 |---|---|
 | `core` | `read_rules`, `compact_conversation`, `delete_memory`, `restore_memory`, `message_person`, `ask_person` |
 | `ledger` | `list_work`, `request_work`, `file_follow_ups`, `record_decline`, `update_work`, `decide_work`, `conditional_decisions`, `grant_bench_turn`, `clear_crash_hold`, `ci_hold`, `read_work`, `spend_export`, `work_timing`, `file_report`, `list_reports`, `read_report`, `test_history` |
-| `workers` | `start_agent`, `message_agent`, `set_agent_title`, `interrupt_agent`, `stop_agent`, `agent_transcript`, `search_transcripts` (every worker has these two with no grant since w4528, refused only on a request quoting players' text) |
+| `workers` | `start_agent`, `message_agent`, `set_agent_title`, `interrupt_agent`, `stop_agent`, `do_not_resume`, `agent_transcript`, `search_transcripts` (every worker has these two with no grant since w4528, refused only on a request quoting players' text) |
 | `sandboxes` | `list_sandboxes`, `create_sandbox`, `delete_sandbox`, `list_branches`, `switch_branch`, `unity`, `live_view` |
-| `machines` | `list_machines`, `system_status`, `clear_token_mark`, `add_machine`, `set_machine_label`, `hold_machine`, `machine_settings`, `machine_daemon`, `convert_machine`, `relocate_machines`, `machine_cleanup`, `firewall_remove_gone`, `cleanup_log`, `disk_usage`, `remove_machine`, `host_recovery`, `ops_worker`, `portal_logs`, `build_plan`, `timed_run`, `timed_place`, `stop_bench_ticket` |
+| `machines` | `list_machines`, `system_status`, `clear_token_mark`, `add_machine`, `set_machine_label`, `hold_machine`, `machine_settings`, `machine_daemon`, `convert_machine`, `relocate_machines`, `machine_cleanup`, `firewall_remove_gone`, `cleanup_log`, `disk_usage`, `remove_machine`, `host_recovery`, `ops_worker`, `ops_github`, `portal_logs`, `build_plan`, `timed_run`, `timed_place`, `stop_bench_ticket` |
 | `timers` | `wake_me`, `set_timer`, `list_timers`, `update_timer`, `cancel_timer`, `set_heartbeat`, `cancel_wake`, `blocked_on`, `waiting_on_person` |
 | `ffbox` | `ffbox_activity`, `send_to_ffbox`, `reply_to_ffbox`, `fetch_ffbox_report`, `fetch_discord_thread_files`, `fetch_ffbox_history`, `list_ffbox_files`, `fetch_ffbox_symbols` |
 | `max` | `max_activity`, `post_as_max`, `open_bug_threads`, `close_bug_threads` (a person's orchestrator only, w2670) |

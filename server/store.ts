@@ -11,6 +11,7 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import zlib from 'node:zlib';
 import { pipeline } from 'node:stream/promises';
+import { numberAfter, seqInBlock, usedBelow, type NumberRule, type RequestNumbers } from './requestNumbers.ts';
 import type { PeerLedger } from './peerLedger.ts';
 import type { AppSettings, DelegationRequest, Machine, Sandbox, ServerEvent, SessionInfo, StandingAgent, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { LEGACY_FRANTIC, WORK_OPEN } from '../shared/types.ts';
@@ -212,6 +213,48 @@ async function endOfFile(file: string, gz?: string): Promise<string | undefined>
   }
 }
 
+const HUMAN_MARK = '"from":"human"';
+/** The longest piece humanLinesBack reads at once. */
+const BACK_CHUNK = 8 * 1024 * 1024;
+
+/**
+ * The lines of a transcript that carry HUMAN_MARK, newest first, back to the first piece that starts before `since`. `read` gives
+ * the bytes from..to of its `size`. Only those lines are made into strings: the tool output that fills the file is passed as bytes.
+ */
+function* humanLinesBack(read: (from: number, to: number) => Buffer, size: number, since: number): Generator<string> {
+  let end = size;
+  let rest: Buffer[] = []; // the end of a line whose start is not read yet, in file order
+  for (let chunk = TAIL_CHUNK; end > 0; chunk = Math.min(chunk * 2, BACK_CHUNK)) {
+    const from = Math.max(0, end - chunk);
+    const piece = read(from, end);
+    end = from;
+    const nl = from > 0 ? piece.indexOf(0x0a) : -1;
+    if (from > 0 && nl < 0) {
+      rest.unshift(piece);
+      continue;
+    }
+    const buf = Buffer.concat([piece.subarray(nl + 1), ...rest]);
+    rest = [piece.subarray(0, nl + 1)];
+    for (let to = buf.length; to > 0; ) {
+      const hit = buf.lastIndexOf(HUMAN_MARK, to - 1);
+      if (hit < 0) break;
+      const start = buf.lastIndexOf(0x0a, hit) + 1;
+      const stop = buf.indexOf(0x0a, hit);
+      yield buf.toString('utf8', start, stop < 0 ? buf.length : stop);
+      to = start;
+    }
+    const oldest = firstLineTime(buf);
+    if (oldest !== undefined && oldest < since) return;
+  }
+}
+
+/** The time of the first line in `buf`, read from that line's end alone. */
+function firstLineTime(buf: Buffer): number | undefined {
+  const nl = buf.indexOf(0x0a);
+  const end = nl < 0 ? buf.length : nl;
+  return lineTime(buf.toString('utf8', Math.max(0, end - 200), end));
+}
+
 /** Non-empty lines in `buf` after its first newline: the lines a tail read holds whole. */
 function completeLines(buf: Buffer): number {
   let n = 0;
@@ -306,6 +349,9 @@ const BUF_NEXT_ARR_ITEM = Buffer.from(',\n    ', 'utf8');
 const BUF_CLOSE_ARR = Buffer.from('\n  ]', 'utf8');
 const BUF_EMPTY_ARR = Buffer.from('[]', 'utf8');
 
+/** A line of a computer kept under another number than it was sent with, `sentAs` (w11647, takeRemote). */
+type Sent = TranscriptEvent & { sentAs?: number };
+
 /**
  * The durable record: sandboxes and session metadata in one JSON file (rewritten whole), transcripts as one
  * append-only JSONL per session. No database, so no native modules to build on the Windows host. The JSON files are
@@ -360,6 +406,12 @@ export class Store {
   workRev = 0;
   /** The number of the last work item ("w12" is 12). */
   workSeq = 0;
+  /** w11590: which numbers this portal hands out (server/requestNumbers.ts); unset: every number. */
+  numberRule?: NumberRule;
+  /** w11590: for an id this portal does not hand out, whose it is, as a sentence. */
+  whose?: (id: string) => string | undefined;
+  /** w11590: for a request in this ledger, a warning that the other portal may have used its number too. */
+  usedTwice?: (id: string) => string | undefined;
   /** The dispatcher's session id (the key keeps its old name: it was the one shared orchestrator). */
   orchestratorId?: string;
   settings: AppSettings = { heartbeatMinutes: null };
@@ -565,9 +617,12 @@ export class Store {
   }
 
   removeSession(id: string) {
+    const s = this.sessions.get(id);
+    const { wakeAt, createdAt } = s ?? {};
+    const saidDone = s?.kind === 'worker' && s.eraseTold && !s.turnOpenSince ? s.saidDone : undefined;
     this.sessions.delete(id);
     this.save();
-    emit({ type: 'session_removed', id });
+    emit({ type: 'session_removed', id, ...(createdAt ? { createdAt } : {}), ...(wakeAt ? { wakeAt } : {}), ...(saidDone ? { saidDone } : {}) });
   }
 
   putStanding(a: StandingAgent) {
@@ -591,6 +646,27 @@ export class Store {
   }
 
   /** Save a work item (data/work.json, its own file: state.json is rewritten on every session update). */
+  /** The id the next request gets, not taken yet. */
+  nextWorkId(): string {
+    return `w${numberAfter(this.workSeq, this.numberRule)}`;
+  }
+
+  /** The id of a new request: the only way to a new number. */
+  takeWorkId(): string {
+    this.workSeq = numberAfter(this.workSeq, this.numberRule);
+    return `w${this.workSeq}`;
+  }
+
+  private usedBefore = 0;
+  /** w11590: this portal is a project's, and `own` are its numbers. Returns the highest number it used below them. */
+  useNumbers(own: RequestNumbers): number {
+    // from - 1 is where the migration starts the counter: no number used
+    if (this.workSeq < own.from - 1) this.usedBefore = Math.max(this.usedBefore, this.workSeq);
+    this.numberRule = { own };
+    this.workSeq = seqInBlock(this.workSeq, own, this.work.keys());
+    return Math.max(this.usedBefore, usedBelow(own, this.work.keys()));
+  }
+
   putWork(w: WorkItem) {
     if (this.portalOnly) w.ledger = 'portal';
     // w3706: every close, whatever made it, writes the request's final outcome before it is saved (server/findings.ts).
@@ -623,7 +699,17 @@ export class Store {
 
   /** Forget work items (pruning closed ones); no event: pages drop them at their next state. */
   dropWork(ids: string[]) {
-    for (const id of ids) this.work.delete(id);
+    for (const id of ids) {
+      const w = this.work.get(id);
+      // Its workers' files count their days from this (w11647, server/inUse.ts): without it they would be on no request, unknown.
+      for (const sid of w ? [...w.sessionIds, ...Object.keys(w.movedOff ?? {})] : []) {
+        const s = this.sessions.get(sid);
+        if (!s || (s.requestsClosedAt ?? '') >= w!.updatedAt) continue;
+        s.requestsClosedAt = w!.updatedAt;
+        this.putSession(s);
+      }
+      this.work.delete(id);
+    }
     if (ids.length) this.workRev++;
     if (ids.length) this.saveWork();
   }
@@ -661,6 +747,71 @@ export class Store {
     emit({ type: 'transcript', sessionId, event: e });
     this.noteActivity(sessionId, e);
     this.observe(sessionId, e);
+  }
+
+  /**
+   * w11647: an event a computer sent. One whose seq is on file is that event again (sent once more after a link died), or another one:
+   * the portal wrote a line of its own while the link was down. That one is kept under the next free seq, never dropped.
+   */
+  appendRemote(sessionId: string, e: TranscriptEvent) {
+    if (!this.again.has(sessionId) && e.seq > this.lastSeq(sessionId)) return this.appendFull(sessionId, e);
+    this.laterRemote(sessionId, { e });
+  }
+
+  /** An amend a computer sent, after the events of that session that are still being looked up. */
+  amendRemote(sessionId: string, seq: number, patch: Partial<TranscriptEvent>) {
+    if (this.again.has(sessionId)) return this.laterRemote(sessionId, { seq, patch });
+    this.amend(sessionId, seq, patch, { sent: true });
+  }
+
+  private readonly again = new Map<string, { e?: TranscriptEvent; seq?: number; patch?: Partial<TranscriptEvent> }[]>();
+  private readonly againRun = new Map<string, Promise<void>>();
+  /** Sessions that lost a line or a change to a disk that refused it: never confirmed to a computer. */
+  private readonly lostText = new Set<string>();
+
+  private laterRemote(sessionId: string, m: { e?: TranscriptEvent; seq?: number; patch?: Partial<TranscriptEvent> }) {
+    const waiting = this.again.get(sessionId);
+    if (waiting) return void waiting.push(m);
+    this.again.set(sessionId, [m]);
+    this.againRun.set(
+      sessionId,
+      // those that came with it are looked up together
+      new Promise<void>((r) => setImmediate(r))
+        .then(() => fileWrites.landed(this.transcriptPath(sessionId)))
+        .then(() => this.takeRemote(sessionId))
+        .catch((err: Error) => {
+          this.lostText.add(sessionId);
+          console.error(`store: lines of ${sessionId} sent again were not compared: ${err.message}`);
+        })
+        .finally(() => {
+          this.again.delete(sessionId);
+          this.againRun.delete(sessionId);
+        }),
+    );
+  }
+
+  /** A line kept under another number carries the computer's own (`sentAs`): that, its time and its kind say which line it is. */
+  private takeRemote(sessionId: string) {
+    const all = this.again.get(sessionId)!;
+    const first = all.reduce((n, m) => (m.e ? Math.min(n, m.e.seq) : n), Infinity);
+    const last = this.lastSeq(sessionId);
+    // A line is never kept under a lower number than it was sent with, so none before `first` can be one of these.
+    const have: Sent[] = first <= last ? this.readTranscript(sessionId, last - first + 1) : [];
+    // Its text may have been changed since (an amend, a hidden token), its time and kind never are.
+    const key = (seq: number, e: TranscriptEvent) => `${seq} ${e.t} ${e.kind}`;
+    const known = new Set(have.map((h) => key(h.sentAs ?? h.seq, h)));
+    for (const m of all) {
+      if (!m.e) {
+        this.amend(sessionId, m.seq!, m.patch!, { sent: true });
+        continue;
+      }
+      const e = m.e;
+      const k = key(e.seq, e);
+      if (known.has(k)) continue;
+      known.add(k);
+      const end = this.lastSeq(sessionId);
+      this.appendFull(sessionId, e.seq > end ? e : ({ ...e, seq: end + 1, sentAs: e.seq } as Sent));
+    }
   }
 
   /** Told of every event written to a transcript, whether the session runs here or on a machine (the spend record, w859). */
@@ -901,8 +1052,11 @@ export class Store {
     return full;
   }
 
-  /** Rewrite one already-persisted event (used to record a permission decision). */
-  amend(sessionId: string, seq: number, patch: Partial<TranscriptEvent>, again = false) {
+  /** Changes that wait for lines on their way (amend). */
+  private readonly amending = new Map<string, Promise<void>>();
+
+  /** Rewrite one already-persisted event (used to record a permission decision). `sent`: `seq` is the number its computer gave it. */
+  amend(sessionId: string, seq: number, patch: Partial<TranscriptEvent>, how: { again?: boolean; sent?: boolean } = {}) {
     const f = this.transcriptPath(sessionId);
     const p = fileWrites.pending(f);
     const disk = p?.whole === undefined ? this.textOnDisk(f) : undefined;
@@ -910,15 +1064,25 @@ export class Store {
     // w11167: this writes the file whole, so what was read must be all of it. Only lines on their way, and not the session's first:
     // what is on disk could not be read just now.
     if (p && p.whole === undefined && disk === undefined && all.length && all[0].seq !== 1) {
-      if (again) console.error(`store: a change in ${sessionId} was not saved: its transcript could not be read`);
-      else void fileWrites.landed(f).then(() => this.amend(sessionId, seq, patch, true));
+      if (how.again) {
+        this.lostText.add(sessionId);
+        console.error(`store: a change in ${sessionId} was not saved: its transcript could not be read`);
+      } else {
+        const later = fileWrites.landed(f).then(() => this.amend(sessionId, seq, patch, { ...how, again: true }));
+        this.amending.set(sessionId, later);
+        void later.finally(() => this.amending.get(sessionId) === later && this.amending.delete(sessionId));
+      }
       return;
     }
-    const i = all.findIndex((e) => e.seq === seq);
+    const moved = how.sent ? all.findLastIndex((e: Sent) => e.sentAs === seq) : -1;
+    const i = moved >= 0 ? moved : all.findIndex((e) => e.seq === seq);
     if (i < 0) return;
     all[i] = redactValue({ ...all[i], ...patch } as TranscriptEvent);
     this.transcriptRewrites++;
-    fileWrites.rewrite(f, all.map((e) => JSON.stringify(e)).join('\n') + '\n').catch((e: Error) => console.error(`store: a change in ${sessionId} was not saved: ${e.message}`));
+    fileWrites.rewrite(f, all.map((e) => JSON.stringify(e)).join('\n') + '\n').catch((e: Error) => {
+      this.lostText.add(sessionId);
+      console.error(`store: a change in ${sessionId} was not saved: ${e.message}`);
+    });
     emit({ type: 'transcript', sessionId, event: all[i] });
   }
 
@@ -1173,7 +1337,17 @@ export class Store {
    * read here adds it (fileWrites.pending).
    */
   private appendLine(sessionId: string, line: string) {
-    fileWrites.appendLines(this.transcriptPath(sessionId), line + '\n').catch((e: Error) => console.error(`store: a line of ${sessionId} was not saved: ${e.message}`));
+    fileWrites.appendLines(this.transcriptPath(sessionId), line + '\n').catch((e: Error) => {
+      this.lostText.add(sessionId);
+      console.error(`store: a line of ${sessionId} was not saved: ${e.message}`);
+    });
+  }
+
+  /** w11647: whether every line its transcript got so far is on disk: false while the disk refuses one, and once it lost one. */
+  async transcriptSaved(sessionId: string): Promise<boolean> {
+    await this.againRun.get(sessionId);
+    await this.amending.get(sessionId);
+    return (await fileWrites.saved(this.transcriptPath(sessionId))) && !this.lostText.has(sessionId);
   }
 
   deleteTranscript(sessionId: string) {
@@ -1237,6 +1411,71 @@ export class Store {
       if (!t) return [];
       const events = parseLines(t.text);
       if (t.whole || (events[0] && events[0].seq <= seq)) return events.filter((e) => e.seq >= seq);
+    }
+  }
+
+  /**
+   * w11613: the messages from 'human' in a transcript since `since` (ms), newest first, however many events lie between them. Read
+   * backwards from the end and only as far as the caller goes on: a recent message costs little, none at all costs the window.
+   */
+  *personMessagesBack(sessionId: string, since: number): Generator<Extract<TranscriptEvent, { kind: 'user' }>> {
+    const seen = new Set<number>(); // a line being appended may be both on its way and on disk
+    for (const line of this.humanLines(sessionId, since)) {
+      const e = parseLines(line).at(0);
+      if (e?.kind !== 'user' || e.from !== 'human' || !(Date.parse(e.t) >= since) || seen.has(e.seq)) continue;
+      seen.add(e.seq);
+      yield e;
+    }
+  }
+
+  private *humanLines(sessionId: string, since: number): Generator<string> {
+    const inBuffer = (buf: Buffer) => humanLinesBack((from, to) => buf.subarray(from, to), buf.length, since);
+    const f = this.transcriptPath(sessionId);
+    const p = fileWrites.pending(f);
+    if (p) yield* inBuffer(Buffer.from((p.whole ?? '') + p.landing + p.waiting));
+    if (p?.whole !== undefined) return;
+    let fd: number;
+    try {
+      fd = fs.openSync(f, 'r');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      const buf = this.compressedSince(f, since);
+      if (buf) yield* inBuffer(buf);
+      return;
+    }
+    try {
+      const read = (from: number, to: number) => {
+        const buf = Buffer.alloc(to - from);
+        let got = 0;
+        while (got < buf.length) {
+          const n = fs.readSync(fd, buf, got, buf.length - got, from + got);
+          if (n <= 0) break;
+          got += n;
+        }
+        return buf.subarray(0, got);
+      };
+      yield* humanLinesBack(read, fs.fstatSync(fd).size, since);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /** A compressed transcript back to `since` at least: its tail file when that reaches so far, else all of it. */
+  private compressedSince(f: string, since: number): Buffer | undefined {
+    try {
+      const tail = fs.readFileSync(`${f}.gz.tail`);
+      const nl = tail.indexOf(0x0a);
+      const head = JSON.parse(tail.toString('utf8', 0, nl)) as { of?: number; whole?: boolean };
+      const body = tail.subarray(nl + 1);
+      if (head.of === fs.statSync(`${f}.gz`).size && (head.whole || (firstLineTime(body) ?? Infinity) < since)) return body;
+    } catch {
+      // no tail file, or a damaged one: the transcript is unzipped
+    }
+    try {
+      return zlib.gunzipSync(fs.readFileSync(`${f}.gz`));
+    } catch {
+      const text = this.textOnDisk(f); // the write thread may just have put the plain file back
+      return text === undefined ? undefined : Buffer.from(text);
     }
   }
 

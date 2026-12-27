@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { tmpDir } from './testTmp.ts';
 import { Daemon } from '../machine/daemon.ts';
 import { BenchTurn, type BenchTurnDeps } from '../machine/benchTurn.ts';
 import { UnityReaper, type ReaperDeps } from '../machine/unityReaper.ts';
@@ -24,7 +25,7 @@ import { MachineManager } from './machines.ts';
 import { lingeringLine } from './agents.ts';
 import { readSlotsOrNone } from '../machine/ffuSlots.ts';
 import { removeTree } from './renameAway.ts';
-import type { Machine } from '../shared/types.ts';
+import { ANOTHER_PROJECT, type Machine } from '../shared/types.ts';
 
 const KNOWN = '04aee803';
 const OTHER = 'e3fcc507';
@@ -38,8 +39,7 @@ const git = (cwd: string, ...a: string[]) =>
   });
 
 function folder(t: TestContext) {
-  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'ff-gaps-'));
-  t.after(() => removeTree(root));
+  const root = fs.realpathSync.native(tmpDir('ff-gaps-', t));
   return root;
 }
 
@@ -96,8 +96,10 @@ interface Inner {
   removedHere: Set<string>;
   hostsRoot: string;
   hosted: boolean;
-  workersOf: { look(): Promise<void>; kept(id: string): string | undefined; ran(id: string, session: string, starting?: boolean): string | undefined; alone<T>(id: string, op: () => Promise<T>): Promise<T>; startRefusal(id: string, session: string): string | undefined };
+  workersOf: { look(): Promise<void>; kept(id: string): string | undefined; ran(id: string, session: string, starting?: boolean): string | undefined; alone<T>(id: string, op: () => Promise<T>): Promise<T>; startRefusal(id: string, session: string): string | undefined; made(dir: string): void; left(id: string): Promise<string[]> };
   hostStranger(id: string): string | undefined;
+  cloneStranger(clone: string): string | undefined;
+  partKnown: Set<string>;
   unknownWork(sandbox: string | undefined, session?: string): string | undefined;
   sandboxActivity(id: string): { busy: boolean };
   reportSandboxes(): void;
@@ -241,6 +243,7 @@ test('w11563 case 3: the build reaper ends no build of an unknown worker, asked 
     remove: () => undefined,
     sleep: async () => undefined,
     now: () => clock,
+    cpuIdle: () => ({ idleMs: 8 * clock, cores: 8 }),
     log: () => undefined,
     onEvent: () => undefined,
   };
@@ -273,15 +276,13 @@ test('w11563 case 3: whose a program is: by the session that started it, else by
   assert.equal(i.sandboxActivity('slot1').busy, true, 'its editor is not closed as idle');
 });
 
-test('w11563 case 4: a sandbox an unknown worker stopped in is not free while it holds an untracked, ignored or unpushed file, and nothing there is switched, saved or deleted', async (t) => {
+test('w11563 case 4: a sandbox an unknown worker stopped in is not free while it holds an untracked, hidden or unpushed file, and nothing there is switched, saved or deleted', async (t) => {
   const root = folder(t);
   const dir = checkout(root);
   const { i, did, sent, ask } = daemon(t, root, dir);
   writeWorkers(dir, [OTHER]);
   const cases: [string, () => void, RegExp][] = [
     ['untracked', () => fs.writeFileSync(path.join(dir, 'Notes.md'), 'x'), /Notes\.md/],
-    ['ignored', () => fs.writeFileSync(path.join(dir, 'notes.local'), 'x'), /notes\.local/],
-    ['an ignored folder', () => (fs.mkdirSync(path.join(dir, 'Builds')), fs.writeFileSync(path.join(dir, 'Builds', 'game.bin'), 'x')), /Builds/],
     ['edited, and hidden from git', () => (git(dir, 'update-index', '--skip-worktree', '.gitignore'), fs.appendFileSync(path.join(dir, '.gitignore'), '# mine\n')), /\.gitignore/],
     ['a commit on no branch', () => (git(dir, 'checkout', '-q', '--detach'), git(dir, 'commit', '-q', '--allow-empty', '-m', 'mine')), /on no branch/],
   ];
@@ -298,6 +299,7 @@ test('w11563 case 4: a sandbox an unknown worker stopped in is not free while it
     const kept = sent.filter((s) => s.type === 'sandboxes').at(-1)!.list!.find((s) => s.id === 'slot1')!.kept;
     assert.match(kept ?? '', names, what);
     assert.match(lingeringLine({ kept }), /not free/);
+    assert.match((await i.workersOf.left('slot1')).join(', '), names, what);
     git(dir, 'checkout', '-q', '-f', 'master');
     git(dir, 'update-index', '--no-skip-worktree', '.gitignore');
     git(dir, 'checkout', '-q', '--', '.');
@@ -314,10 +316,14 @@ test('w11563 case 4: what Unity makes again is no one\'s work; a data file saved
   fs.mkdirSync(path.join(dir, 'Library', 'Bee'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'Library', 'Bee', 'cache.json'), '{}');
   fs.writeFileSync(path.join(dir, 'Game.csproj'), 'x');
-  assert.deepEqual(await unsavedIn(dir), []);
+  git(dir, 'update-ref', 'refs/remotes/origin/master', 'HEAD');
+  assert.deepEqual(await onlyIn(dir), []);
   fs.writeFileSync(path.join(dir, 'Library', 'my-save.zip'), 'x');
-  assert.deepEqual(await unsavedIn(dir), ['Library/my-save.zip']);
-  assert.match((await unsavedIn(dir, async () => ({ code: 128, stdout: '', stderr: 'no' }))).join(), /git could not say/);
+  assert.deepEqual(await onlyIn(dir), ['Library/my-save.zip']);
+  assert.deepEqual(await unsavedIn(dir), [], 'a start leaves it where it is');
+  const broken = async () => ({ code: 128, stdout: '', stderr: 'no' });
+  assert.match((await unsavedIn(dir, broken)).join(), /git could not say/);
+  assert.match((await onlyIn(dir, broken)).join(), /ignored files git could not list/);
 });
 
 test('w11563 case 4: a delete also keeps commits on no remote and stashes; a switch does not need to', async (t) => {
@@ -492,9 +498,54 @@ test('w11563: a pause ends this portal\'s workers here, not one it does not know
 test('w11563: a git checkout inside Unity\'s own folders is someone\'s work', async (t) => {
   const dir = checkout(folder(t));
   fs.mkdirSync(path.join(dir, 'Temp', 'clone'), { recursive: true });
-  assert.deepEqual(await unsavedIn(dir), []);
+  git(dir, 'update-ref', 'refs/remotes/origin/master', 'HEAD');
+  assert.deepEqual(await onlyIn(dir), []);
   git(path.join(dir, 'Temp', 'clone'), 'init', '-q');
-  assert.deepEqual(await unsavedIn(dir), ['Temp/clone/ (a git checkout)']);
+  assert.deepEqual(await onlyIn(dir), ['Temp/clone/ (a git checkout)']);
+});
+
+test('w11545: ignored files an unknown worker left do not keep a sandbox from the next worker; they stay there, and a delete still keeps them', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i, did, sent, ask } = daemon(t, root, dir);
+  writeWorkers(dir, [OTHER]);
+  fs.utimesSync(path.join(root, 'sandboxes', '.ff-workers', 'slot1', `${OTHER}.json`), new Date(0), new Date(0));
+  fs.writeFileSync(path.join(dir, 'notes.local'), 'x');
+  fs.mkdirSync(path.join(dir, 'Builds'));
+  fs.writeFileSync(path.join(dir, 'Builds', 'game.bin'), 'x');
+  await i.workersOf.look();
+  assert.equal(i.workersOf.startRefusal('slot1', KNOWN), undefined);
+  i.reportSandboxes();
+  assert.equal(sent.filter((s) => s.type === 'sandboxes').at(-1)!.list!.find((s) => s.id === 'slot1')!.kept, undefined);
+  assert.equal((await ask({ type: 'switch', branch: 'b' })).ok, true);
+  for (const force of [false, true]) assert.match((await ask({ type: 'sandbox', op: 'delete', force })).text ?? '', new RegExp(`${OTHER}.*(notes\\.local|Builds)`));
+  assert.deepEqual(did, ['switch']);
+  assert.ok(fs.existsSync(path.join(dir, 'notes.local')) && fs.existsSync(path.join(dir, 'Builds', 'game.bin')));
+});
+
+test('w11545: a lock file a crashed editor left does not keep a sandbox; an editor that has or may have the project open does', async (t) => {
+  const root = folder(t);
+  const dir = checkout(root);
+  const { i, ask } = daemon(t, root, dir);
+  writeWorkers(dir, [OTHER]);
+  fs.mkdirSync(path.join(dir, 'Temp'));
+  fs.writeFileSync(path.join(dir, 'Temp', 'UnityLockfile'), '');
+  const unity = '/Applications/Unity/Hub/Editor/6000.3.2f1/Unity.app/Contents/MacOS/Unity';
+  const shell = { pid: 11, ppid: 1, cmd: '/bin/zsh' };
+  const kept = async (why: RegExp, what: string) => assert.match((await ask({ type: 'switch', branch: 'b' })).error ?? '', why, what);
+  await kept(/could not be read/, 'an empty list of programs says nothing');
+  i.procs = async () => [shell, { pid: 12, ppid: 1, cmd: `${unity} -projectPath ${dir}` }];
+  await kept(/pid 12/, 'an editor on this project');
+  i.procs = async () => [shell, { pid: 13, ppid: 1, cmd: unity }];
+  await kept(/names no project \(pid 13\)/, 'an editor on no named project');
+  i.procs = async () => [shell, { pid: 14, ppid: 1, cmd: '' }];
+  i.procPlaces = async () => [{ pid: 14, exe: 'C:\\Unity\\Editor\\Unity.exe' }];
+  await kept(/pid 14/, 'an editor whose command line cannot be read');
+  i.procPlaces = async () => undefined;
+  await kept(/could not be read/, 'places that cannot be read');
+  i.procPlaces = async () => [];
+  i.procs = async () => [shell, { pid: 15, ppid: 1, cmd: `${unity} -projectPath /somewhere/else` }];
+  assert.equal((await ask({ type: 'switch', branch: 'b' })).ok, true, 'only another project\'s editor runs');
 });
 
 test('w11563: a submodule with files in it, and a file git was told not to look at, count as unsaved', async (t) => {
@@ -675,6 +726,7 @@ test('w11563: ff-leftovers keeps the build output of an unknown worker: its ffu 
   const extra = path.join(slot, 'target-mine');
   for (const d of [build, incremental, extra, path.join(clone, 'Library')]) fs.mkdirSync(d, { recursive: true });
   for (const d of ['target', 'target-mine']) fs.writeFileSync(path.join(slot, d, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n');
+  fs.writeFileSync(path.join(incremental, 'query-cache.bin'), 'x'); // an empty one is no candidate (w11372)
   fs.writeFileSync(path.join(clone, '.clone'), '');
   const later = Date.now() + 60 * 86_400_000;
   const facts = { ...i.cleanupFacts(), at: new Date(later).toISOString(), connected: true, owners: {}, root };
@@ -844,4 +896,55 @@ test('w11563: a daemon tells the other one on its computer only of workers its o
   i.strangers.add(OTHER);
   i.writeSharedRootFacts();
   assert.deepEqual(readSharedRootFacts(sharedRootFactsFile(path.join(root, 'daemon')))?.known, [KNOWN]);
+});
+
+test('w11147: what git left in a light folder\'s clone is only this portal\'s to delete when it knows every worker noted there', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-clone-')));
+  t.after(() => removeTree(root));
+  const home = path.join(root, 'agent-work', 'agent5');
+  const clone = path.join(home, 'work', 'fff');
+  fs.mkdirSync(clone, { recursive: true });
+  const { i: d } = daemon(t, root, path.join(root, 'sandbox'));
+  d.light = { list: () => [{ id: 'agent5', path: home }], dir: () => path.dirname(home) };
+  const why = () => d.cloneStranger(clone) ?? 'known';
+  assert.match(why(), /nobody recorded/, 'no note at all');
+  writeWorkers(home, [KNOWN]);
+  assert.match(why(), /nobody recorded/, 'notes begun from memory may lack someone');
+  d.workersOf.made(home);
+  assert.match(why(), /nobody recorded/, 'a new folder nobody ran in');
+  assert.equal(d.workersOf.ran('agent5', KNOWN), undefined);
+  assert.equal(why(), 'known');
+  d.rootPeers = { view: () => ({ known: new Set(), partKnown: new Set(), folders: new Set(['agent5']), owners: {} }) as unknown as PeerView };
+  assert.match(why(), /another project/, 'the other daemon here holds the folder');
+  d.rootPeers = { view: () => undefined };
+  assert.match(d.cloneStranger(path.join(root, 'agent-work', 'agent6')) ?? '', /no agent folder/);
+  assert.match(d.cloneStranger(root) ?? '', /no agent folder/, 'a folder above it');
+  d.partKnown.add(KNOWN);
+  assert.match(why(), /not known/, 'a worker with requests in both portals');
+  d.partKnown.delete(KNOWN);
+  d.welcomed = false;
+  assert.match(why(), /has not said/);
+  d.welcomed = true;
+  writeWorkers(home, [OTHER], { at: 0, clean: true });
+  assert.match(why(), new RegExp(`${OTHER} is not known`), 'one that left only commits counts too');
+  // An emptied folder starts anew; one with files whose notes began from memory does not.
+  const old = path.join(root, 'agent-work', 'agent7');
+  fs.mkdirSync(old);
+  d.light = { list: () => [{ id: 'agent7', path: old }], dir: () => path.dirname(old) };
+  fs.writeFileSync(path.join(old, 'left.txt'), 'x');
+  d.workersOf.ran('agent7', KNOWN);
+  assert.match(d.cloneStranger(old) ?? '', /nobody recorded/);
+  fs.rmSync(path.join(old, 'left.txt'));
+  d.workersOf.ran('agent7', KNOWN);
+  fs.mkdirSync(path.join(old, 'r'));
+  assert.equal(d.cloneStranger(path.join(old, 'r')), undefined);
+});
+
+test("w11545: a sandbox that another project's daemon has is named as that, never as an agent host with pid 0", () => {
+  const since = '2026-12-26T00:00:00Z';
+  const mark = { sessionId: ANOTHER_PROJECT, pid: 0, since };
+  assert.equal(lingeringLine({ lingering: [mark] }), ' (not free: another project on this computer uses it, or is about to get it)');
+  assert.equal(lingeringLine({ lingering: [mark], kept: 'may hold unsaved work' }), ' (not free: another project on this computer uses it, or is about to get it; may hold unsaved work)');
+  assert.equal(lingeringLine({ lingering: [{ sessionId: 'aaaaaaaa', pid: 12, since }] }), ' (not free: the old agent host of aaaaaaaa, pid 12 still runs while its daemon stops it)');
+  assert.equal(lingeringLine({}), '');
 });

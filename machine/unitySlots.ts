@@ -16,7 +16,7 @@ import os from 'node:os';
 import { heavyBarReader } from './heavyBar.ts';
 import { HEAVY_WORK_CARRY_ON } from '../shared/workSettings.ts';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type StdioOptions } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import type { Proc, UnityPlatform } from './unity.ts';
 import { heldNotStarted, unitySlotsLine } from '../shared/fleet.ts';
@@ -369,6 +369,8 @@ export interface AssessInput {
   /** w10901: the pool's limits.minFreeRamGB, for an editor's start. */
   editorMinFreeGB?: number;
   holderWaitMs?: number;
+  /** w11584: slots the other daemon on this computer granted whose Unity has not shown yet. A process that runs is in `procs`. */
+  peerStarting?: number;
   /**
    * A waiting request's priority by its session (w4620; lothsahn: "The factory should be using strict priority queues"),
    * read live each look (readSlotPriorities). Absent: everyone counts as low, so the order stays first come first served.
@@ -390,6 +392,25 @@ export interface MemHead {
   ciHoldsIt: boolean;
 }
 
+/** Who waits at the head of the queue for memory, and what Unity here still grows into (GB). */
+export interface MemTurn {
+  head?: MemHead;
+  unityGrowGB: number;
+}
+
+/** w11584: one daemon's Unity slots as the other daemon on the same worker root counts them. */
+export interface PeerUnity extends MemTurn {
+  unstarted: number;
+}
+
+/** w11584: the computer's one turn, of this daemon's and its peers': the longest wait. Each counts every Unity here, so the growth is not added up. */
+export function sharedTurn(own: MemTurn | undefined, peers: readonly (PeerUnity & { project: string })[]): MemTurn | undefined {
+  if (!own && !peers.length) return undefined;
+  const heads = [own?.head, ...peers.map((p) => p.head && { ...p.head, id: `${p.project}/${p.head.id}`, label: `${p.head.label} (project ${p.project})` })].filter((h): h is MemHead => !!h);
+  const head = heads.sort((a, b) => a.since - b.since || a.id.localeCompare(b.id))[0];
+  return { ...(head ? { head } : {}), unityGrowGB: Math.max(own?.unityGrowGB ?? 0, ...peers.map((p) => p.unityGrowGB)) };
+}
+
 /** w5324: an idle editor of a strictly lower priority whose slot the head of the queue may take (closed cleanly first). */
 export interface Preempt {
   /** The place: "sandbox:<id>". */
@@ -405,6 +426,8 @@ export interface Assessment {
   limit?: number;
   /** Slots in use: each place, holder and outside process counted once (a reservation or its processes, the larger). */
   used: number;
+  /** w11584: slots held here with no Unity process yet, for the other daemon on this computer (`peerStarting`). */
+  unstarted: number;
   /** w1962: of `used`, the sandbox editors whose start is queued in the bench queue or booting (no Unity process yet). */
   starting: number;
   free: number;
@@ -500,6 +523,14 @@ export function heldSideKept(victim: PairRaise | undefined, waiter: PairRaise | 
   const a = Date.parse(waiter.since), b = Date.parse(victim.since);
   const older = a < b || (a === b && waiter.work.localeCompare(victim.work) < 0);
   return !older;
+}
+
+/**
+ * This computer's RAM % for the slot rules, or undefined on a Mac: os.freemem() there leaves out the file cache, so a healthy
+ * Mac reads as full and `unity-slot serve` granted nothing (w11619). On Linux it is MemAvailable, on Windows its own number.
+ */
+export function ramUsedPct(platform: NodeJS.Platform = process.platform, total = os.totalmem(), free = os.freemem()): number | undefined {
+  return platform === 'win32' || platform === 'linux' ? Math.round((100 * (total - free)) / total) : undefined;
 }
 
 /** RAM % and swap: what holds every new Unity launch, whatever it is. */
@@ -604,9 +635,11 @@ export function assess(input: AssessInput): Assessment {
   const usedOf = new Map<string, number>();
   let used = outside.length;
   let starting = 0;
+  let unstarted = 0;
   for (const [key, b] of buckets) {
     const n = Math.max(b.reserved, b.procs);
     used += n;
+    unstarted += n - b.procs;
     usedOf.set(key, n);
     if (key.startsWith('e:')) starting += n - b.procs;
     if (n) holders.set(b.holder, (holders.get(b.holder) ?? 0) + n);
@@ -616,7 +649,8 @@ export function assess(input: AssessInput): Assessment {
   const placeKeys = input.places.map((pl) => ({ holder: pl.holder, key: `e:${pathKey(pl.path, platform)}` }));
   const keptKeys = (r: SlotRequest) => [`p:${r.pid}`, ...placeKeys.filter((x) => x.holder === r.holder).map((x) => x.key)].filter((k) => (usedOf.get(k) ?? 0) > 0);
   const kept = (r: SlotRequest) => keptKeys(r).reduce((n, k) => n + (usedOf.get(k) ?? 0), 0);
-  let free = limit === undefined ? Infinity : limit - used;
+  const peerStarting = input.peerStarting ?? 0;
+  let free = limit === undefined ? Infinity : limit - used - peerStarting;
   // Only where there is a limit: a machine without max_unity (a main-clone Mac, whose unified memory often runs high) is counted, never held up.
   const allBlocked = limit !== undefined && !!ramOrSwapReason(input);
   // w10901: memory promised to Unity that has no process yet, and by this look's own grants: two starts never share it.
@@ -763,8 +797,9 @@ export function assess(input: AssessInput): Assessment {
     }
   }
   for (const u of outside) heldBy.push(`${u.kind} pid ${u.pid} outside the gate`);
+  if (peerStarting) heldBy.push(`${peerStarting} about to start in this computer's other project`);
   const preempt: Preempt[] = [];
-  if (head && limit !== undefined && !allBlocked && head.count > free) {
+  if (head && limit !== undefined && !allBlocked && head.count > free + peerStarting) {
     const want = prios.get(head.id) ?? 'low';
     const need = head.count - free;
     const headPair = input.pairOf?.(head.session);
@@ -800,7 +835,8 @@ export function assess(input: AssessInput): Assessment {
     limit,
     used: used + granted,
     starting,
-    free: limit === undefined ? Infinity : limit - used - granted,
+    unstarted: unstarted + granted,
+    free: limit === undefined ? Infinity : limit - used - granted - peerStarting,
     unity,
     interactive: unity.filter((u) => u.kind === 'interactive').length,
     batch: unity.filter((u) => u.kind === 'batch').length,
@@ -1005,6 +1041,8 @@ export interface ArbiterDeps {
   editorMinFreeGB?(): number | undefined;
   /** w10901: the count of claimed memory in the build gate (machine/memClaims.ts). Absent: nothing is claimed or read. */
   memory?: Pick<UnityMemory, 'look' | 'others' | 'claim'>;
+  /** w11584: slots the other daemon on this worker root granted whose Unity has not started. */
+  peerStarting?(): number;
   /** How long a claim stands before the others' are read again (CLAIM_SETTLE_MS); tests give 0. */
   settleMs?: number;
   /** w10901: the editor start of `holder` that waited for memory (Place.waitSince) has its turn: called with nothing awaited, so its place is editorUp at the next look. */
@@ -1043,7 +1081,7 @@ export interface ArbiterDeps {
    * A newer live daemon of the same machine answers this mailbox (w1918: three daemons answered LothLaptop's after its
    * updates): this one should end, so one stays. Without it the other is only reported.
    */
-  onNewerTwin?(pid: number): void;
+  onNewerTwin?(pid: number): boolean | void;
   /** Something the orchestrator should hear of: over the limit and back, a refusal, a crashed holder's slots freed. */
   onEvent?(text: string): void;
   log?(line: string): void;
@@ -1195,6 +1233,7 @@ export class UnitySlots {
       ...(claimed ? { claimed } : {}),
       ...(editorMinFreeGB ? { editorMinFreeGB } : {}),
       holderWaitMs: this.d.holderWaitMs,
+      peerStarting: this.d.peerStarting?.() ?? 0,
       ...this.work(),
     };
   }
@@ -1290,11 +1329,11 @@ export class UnitySlots {
       const other = !!cur?.instance && cur.instance !== this.instance && now - Date.parse(cur.at) <= ARBITER_FRESH_MS && this.d.alive(cur.pid);
       if (other && this.d.onNewerTwin && this.d.machine && cur!.machine === this.d.machine && cur!.startedAt && Date.parse(cur!.startedAt) > this.started) {
         // The same machine's newer daemon (an update started it beside this one): it keeps the mailbox, this one ends.
-        if (!this.yielded) {
+        // w11573: false: that process is no newer copy of this daemon, so both answer, and that is said below.
+        if (this.yielded || this.d.onNewerTwin(cur!.pid) !== false) {
           this.yielded = true;
-          this.d.onNewerTwin(cur!.pid);
+          return false;
         }
-        return false;
       }
       if (other && !this.foreign.has(cur!.instance!)) {
         this.foreign.add(cur!.instance!);
@@ -1515,10 +1554,16 @@ export class UnitySlots {
   }
 
   /** w11487: who waits for memory at the head of the queue, and what Unity here still grows into (GB), from the last look. */
-  memTurn(): { head?: MemHead; unityGrowGB: number } | undefined {
+  memTurn(): MemTurn | undefined {
     const l = this.last;
     if (!l || this.d.now() - l.at > MEM_TURN_FRESH_MS) return undefined;
     return { ...(l.a.memHead ? { head: l.a.memHead } : {}), unityGrowGB: l.a.unityClaimGB };
+  }
+
+  /** w11584: what the other daemon on this computer needs of this one's slots (machine/sharedRoot.ts), from the last look. */
+  forPeers(): PeerUnity | undefined {
+    const turn = this.memTurn();
+    return turn && { ...turn, unstarted: this.last!.a.unstarted };
   }
 
   /** For the portal (list_sandboxes, system_status, the dashboard), from the last look. */
@@ -1854,6 +1899,8 @@ const USAGE = `unity-slot: take Unity slots on this machine before launching Uni
       wait for N slots and hold them in the background (prints the slot id) until release or the ttl (default 120)
   unity-slot release <id>
   unity-slot status
+  unity-slot help
+      this text, as --help or -h anywhere before the -- of any subcommand; takes no slot and waits for nothing
   unity-slot serve --limit N [--dir DIR] [--for MIN]
       an arbiter for a machine whose daemon has none (tests); ends after MIN minutes when given
 
@@ -1873,6 +1920,17 @@ interface CliOpts {
   detach?: boolean;
   log?: string;
   rest: string[];
+}
+
+/**
+ * w11619: whether argv asks for help: `help` as the subcommand, or --help or -h anywhere before the command's `--` (what
+ * follows it is the command's own). `run --help` once queued for a slot. The internal subcommands (`__hold`) carry a
+ * caller's label as a plain word, so they are never read as a question.
+ */
+export function asksHelp(argv: string[]): boolean {
+  if (argv[0]?.startsWith('__')) return false;
+  const sep = argv.indexOf('--');
+  return argv[0] === 'help' || (sep < 0 ? argv : argv.slice(0, sep)).some((a) => a === '--help' || a === '-h');
 }
 
 export function parseCli(argv: string[]): { cmd: string; o: CliOpts } {
@@ -2015,6 +2073,12 @@ export function callerGone(caller: number, platform: NodeJS.Platform, readPpid: 
 const labelOf = (o: CliOpts) => o.label ?? (o.rest.map((a) => path.basename(a)).join(' ').slice(0, 80) || 'unity-slot');
 
 export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  if (argv[0] === '__keep') return keep(argv.slice(1), env);
+  // w11619: before anything is parsed, waited for or written.
+  if (asksHelp(argv)) {
+    process.stdout.write(`${USAGE}\n`);
+    return 0;
+  }
   const { cmd, o } = parseCli(argv);
   const dir = o.dir ?? slotsDir(env);
   // w5545: --dir names a mailbox folder to use as is (tests, a hand-run `serve`); otherwise an agent asks the daemon.
@@ -2132,8 +2196,8 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     for (const out of [process.stdout, process.stderr]) out.on('error', () => undefined);
     process.on('SIGTERM', () => stopRun('stopped (SIGTERM): ending the run and what it started (w1874)'));
     process.on('SIGHUP', () => stopRun('stopped (SIGHUP: its terminal or task ended): ending the run and what it started (w1874)'));
-    // A detached run (w4740) left its caller on purpose: the session's leftovers sweep and SIGTERM end it instead.
-    const caller = job ? 0 : process.ppid;
+    // A detached run (w4740) left the call that started it on purpose; its caller is its keeper (w11619), there until it ends.
+    const caller = process.ppid;
     const callerWatch = setInterval(() => {
       if (callerGone(caller, process.platform)) stopRun(`its caller (pid ${caller}) is gone, so nobody will use the result: ending the run and what it started (w1874)`);
     }, CALLER_WATCH_MS);
@@ -2179,9 +2243,8 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
   if (cmd === 'acquire') {
     // The holder is a detached process of its own (it outlives this call and the agent's shell); it writes the request.
     const id = `${Date.now().toString(36)}-h-${randomBytes(3).toString('hex')}`;
-    const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), import.meta.filename, '__hold', id, String(o.count), labelOf(o), String(o.ttlMs), ...o.projects.flatMap((p) => ['--project', p])];
-    const child = spawn(process.execPath, args, { ...detachedSpawnOpts(), stdio: 'ignore', env: { ...env, FF_UNITY_SLOTS: dir } });
-    child.unref();
+    const args = ['__hold', id, String(o.count), labelOf(o), String(o.ttlMs), ...o.projects.flatMap((p) => ['--project', p])];
+    spawnKept(args, 'ignore', { ...env, FF_UNITY_SLOTS: dir });
     const answer = path.join(dir, `hold-${id}.json`);
     for (;;) {
       const a = readJson<{ ok: boolean; text: string; id?: string }>(answer);
@@ -2254,7 +2317,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
       now: () => Date.now(),
       limit: () => limit,
       places: () => [],
-      ramPct: () => Math.round((100 * (os.totalmem() - os.freemem())) / os.totalmem()),
+      ramPct: () => ramUsedPct(),
       log: (line) => process.stdout.write(`${new Date().toISOString()} ${line}\n`),
       onEvent: (text) => process.stdout.write(`${new Date().toISOString()} EVENT ${text}\n`),
     });
@@ -2268,7 +2331,7 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     return 0;
   }
   process.stdout.write(`${USAGE}\n`);
-  return cmd === 'help' || cmd === '--help' ? 0 : 2;
+  return 2;
 }
 
 /** A detached run's job id (w4740). */
@@ -2297,15 +2360,39 @@ interface JobFile {
 }
 
 /**
- * w11317: spawn options for `unity-slot acquire` and `unity-slot run --detach`.
- * On Windows, `detached: true` makes libuv pass `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` instead of
- * `CREATE_NO_WINDOW`, stripping the child's console so every console-subsystem grandchild at Low integrity
- * allocates a new console and leaks a DCOM-activated `OpenConsole.exe -Embedding` process. Omitting `detached`
- * on Windows lets `windowsHide: true` pass `CREATE_NO_WINDOW` (giving grandchildren a hidden console to inherit),
- * while `child.unref()` still lets the spawned child outlive the short-lived `unity-slot` CLI process.
+ * How `run --detach` and `acquire` start a process that outlives this call (w11619): a keeper (`__keep`), detached, which
+ * starts the real process and stays as its parent until it ends. Both steps are needed on Windows:
+ * - KEEPER_SPAWN: node puts every child it starts without `detached` in a job object that kills them when node itself exits
+ *   (libuv's kill-on-close job; unref() does not change it), so the job died with the `unity-slot` call that started it.
+ * - KEPT_SPAWN (w11317): `detached` is DETACHED_PROCESS, a process with no console, and at Low integrity each console
+ *   program under it then leaked an `OpenConsole.exe -Embedding`. Without it windowsHide is CREATE_NO_WINDOW: a hidden
+ *   console for the job and all it starts. The keeper has none, and starts nothing but the job.
+ * The same on every OS: the keeper is also the live owner the build reaper looks for (machine/unityReaper.ts ownerOf).
  */
-export function detachedSpawnOpts(platform: NodeJS.Platform = process.platform): { detached?: true; windowsHide: true } {
-  return platform === 'win32' ? { windowsHide: true } : { detached: true, windowsHide: true };
+export const KEEPER_SPAWN = { detached: true, windowsHide: true } as const;
+export const KEPT_SPAWN = { windowsHide: true } as const;
+
+const selfArgs = (args: string[]) => [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), import.meta.filename, ...args];
+
+/** Start `unity-slot <args>` under a keeper; the keeper's pid (it ends when the kept process does). */
+function spawnKept(args: string[], stdio: StdioOptions, env: NodeJS.ProcessEnv): number | undefined {
+  const child = spawn(process.execPath, selfArgs(['__keep', ...args]), { ...KEEPER_SPAWN, stdio, env });
+  child.on('error', () => undefined); // no pid: the caller says so
+  child.unref();
+  return child.pid;
+}
+
+/** The keeper: run `unity-slot <args>`, pass a polite stop on to it, and exit with its code. */
+function keep(args: string[], env: NodeJS.ProcessEnv): Promise<number> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, selfArgs(args), { ...KEPT_SPAWN, stdio: 'inherit', env });
+    for (const sig of ['SIGTERM', 'SIGHUP', 'SIGINT'] as const) process.on(sig, () => child.kill(sig));
+    child.on('error', (e) => {
+      process.stderr.write(`unity-slot: the job did not start: ${e.message}\n`);
+      resolve(127);
+    });
+    child.on('exit', (code, sig) => resolve(code ?? (sig ? 128 : 1)));
+  });
 }
 
 /**
@@ -2327,13 +2414,7 @@ function startDetached(argv: string[], o: CliOpts, dir: string, env: NodeJS.Proc
   const fd = fs.openSync(log, 'a');
   let pid: number | undefined;
   try {
-    const child = spawn(process.execPath, [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), import.meta.filename, ...args], {
-      ...detachedSpawnOpts(),
-      stdio: ['ignore', fd, fd],
-      env: { ...env, FF_UNITY_SLOT_JOB: id, FF_UNITY_SLOTS: dir },
-    });
-    child.unref();
-    pid = child.pid;
+    pid = spawnKept(args, ['ignore', fd, fd], { ...env, FF_UNITY_SLOT_JOB: id, FF_UNITY_SLOTS: dir });
   } finally {
     fs.closeSync(fd);
   }

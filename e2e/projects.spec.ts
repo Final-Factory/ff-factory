@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { expect, isMobile, signIn, test, uniqDigits } from './fixtures.ts';
+import { expect, isMobile, openPortalSettings, signIn, test, uniqDigits } from './fixtures.ts';
 
 // Logins of e2e/server.ts (importing it would start a server).
 const OUTSIDER = 'outsider';
@@ -271,4 +271,78 @@ test('only the admin adds projects', async ({ page }) => {
   await signIn(page, OUTSIDER, OUTSIDER_PASSWORD);
   expect((await page.request.post('/api/admin/projects', { data: { id: 'sneaky', name: 'Sneaky' } })).status()).toBe(403);
   expect((await page.request.put('/api/admin/projects/wingman', { data: { archived: true } })).status()).toBe(403);
+});
+
+test.describe('w11545 Final Factory\'s computers', () => {
+  // WebKit's service worker fetches for the page, past page.route: the made-up answers would never arrive.
+  test.use({ serviceWorkers: 'block' });
+
+  /**
+   * w11545: Final Factory in its own portal. Its computers need the full profile, so Assign asks for it there and for no other
+   * project; a share that waits for its computer, or for its workers to finish, says so. The answers are made up here.
+   */
+  test('Assign asks for the full profile for Final Factory only, and a waiting or leaving computer says so', async ({ page }) => {
+    await signIn(page, ADMIN, ADMIN_PASSWORD);
+    type Share = { cap: number; reserve: number; profile?: string; pendingAssign?: boolean; leaving?: boolean };
+    const machines: Record<string, Record<string, Share>> = {
+      'final-factory': { later: { cap: 2, reserve: 1, profile: 'full', pendingAssign: true } },
+      wingman: {},
+    };
+    await page.route('**/api/admin/people', async (r) => {
+      if (r.request().method() !== 'GET') return r.continue();
+      const res = await r.fetch();
+      const view = (await res.json()) as { projects: { id: string }[] };
+      const projects = [
+        ...view.projects.filter((p) => !(p.id in machines)),
+        ...Object.entries(machines).map(([id, m]) => ({ id, name: id === 'wingman' ? 'Wingman' : 'Final Factory', cell: { port: 7412 }, machines: m })),
+      ];
+      // w11573: what the leaving one waits for, from a computer whose daemon can end it.
+      const leaving = machines['final-factory']!['den-pc']?.leaving ? { 'final-factory': { 'den-pc': { running: [{ id: 'abcd1234-5', sandbox: 'alpha', what: 'its turn' }], force: true } } } : {};
+      await r.fulfill({ response: res, json: { ...view, projects, leaving, machines: [{ id: 'den-pc' }, { id: 'studio' }, { id: 'later' }] } });
+    });
+    const sent: unknown[] = [];
+    const forced: string[] = [];
+    await page.route(/\/api\/admin\/projects\/[^/]+\/machines\/[^/]+$/, async (r) => {
+      const [, id, m] = /projects\/([^/]+)\/machines\/([^/?]+)/.exec(r.request().url())!;
+      if (r.request().method() === 'PUT') {
+        const body = r.request().postDataJSON() as Share;
+        sent.push([id, m, body]);
+        machines[id!]![m!] = body;
+        return r.fulfill({ json: { project: { id, name: id, machines: machines[id!] } } });
+      }
+      if (new URL(r.request().url()).searchParams.get('force') === '1') forced.push(m!);
+      machines[id!]![m!]!.leaving = true;
+      return r.fulfill({ json: { project: { id, name: id, machines: machines[id!] }, leaving: true } });
+    });
+    await page.goto('/');
+    await openPortalSettings(page);
+    const ff = page.getByTestId('project-machines-final-factory');
+    await ff.scrollIntoViewIfNeeded();
+    await expect(ff).toContainText('waits for the computer to come online');
+    for (const [box, m] of [[ff, 'den-pc'], [page.getByTestId('project-machines-wingman'), 'studio']] as const) {
+      await box.getByRole('combobox').selectOption(m);
+      await box.getByRole('button', { name: 'Assign', exact: true }).click();
+      await expect(box.getByRole('button', { name: 'Unassign' }).last()).toBeVisible();
+      await expect(box).toContainText(m);
+    }
+    await expect.poll(() => sent.length).toBe(2);
+    expect(sent).toEqual([
+      ['final-factory', 'den-pc', { cap: 2, reserve: 1, profile: 'full' }],
+      ['wingman', 'studio', { cap: 2, reserve: 1 }],
+    ]);
+    page.once('dialog', (d) => {
+      expect(d.message()).toContain('Its workers there finish first');
+      void d.accept();
+    });
+    await ff.locator('li', { hasText: 'den-pc' }).getByRole('button', { name: 'Unassign' }).click();
+    await expect(ff).toContainText('leaving: its workers there finish first');
+    await expect(ff.getByTestId('machine-leaving-final-factory-den-pc')).toHaveText('waits for worker abcd1234 in alpha (its turn)');
+    expect(forced).toEqual([]);
+    page.once('dialog', (d) => {
+      expect(d.message()).toContain('Files they have not saved stay in their folders');
+      void d.accept();
+    });
+    await ff.getByRole('button', { name: 'End them now' }).click();
+    await expect.poll(() => forced).toEqual(['den-pc']);
+  });
 });

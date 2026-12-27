@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { ApiError, api, type Account, type AdminProject, type CellState, type EnrolledMachine, type PeopleView } from '../api';
+import { ApiError, api, type Account, type AdminProject, type CellState, type EnrolledMachine, type PeopleView, type ProjectLeaving } from '../api';
+import { leavingText } from '../util';
 import { PAGE_PATH } from '../base';
 import { logout, switchProject, toast, toastError, useStore } from '../store';
 import { OwnerMachinesAdmin } from './OwnerMachines';
@@ -78,7 +79,7 @@ export function NewProjectForm({ onAdded, onCancel, autoFocus }: { onAdded: (p: 
     setBusy(true);
     try {
       const r = await api.addProject({ id: slug, name: name.trim(), ...(remote ? { url: url.trim(), machine: machine.trim().toLowerCase() } : {}) });
-      toast(remote ? `Added ${r.project.name}: its logins come in once it answers as this portal's${r.warning ? `. ${r.warning}` : ''}` : `Added ${r.project.name}: its server is being made`);
+      toast(remote ? `Added ${r.project.name}: its logins come in once it answers as this portal's${r.warning ? `. ${r.warning}` : ''}` : `Added ${r.project.name}: its server is being made`, r.warning ? 'warn' : 'info');
       setName('');
       setId(null);
       setUrl('');
@@ -163,18 +164,21 @@ function cellLabel(p: AdminProject, c: CellState | undefined): string {
 /**
  * w8913 S3 (docs/multi-project.md §5, §7): the machines a project's work runs on, each with its cap (its most agents at once
  * there) and reserve (the agents it is owed there when it has work waiting). Assigning one starts the project's own daemon
- * on it, beside Final Factory's; unassigning stops that daemon and leaves its folder.
+ * on it, beside Final Factory's; unassigning stops that daemon and leaves its folder. w11545: Final Factory itself needs the
+ * full profile (its game sandboxes and Unity editors); the server refuses it a light one.
  */
-function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () => Promise<void>; enrolled?: EnrolledMachine[] }) {
+function ProjectMachines({ p, reload, enrolled, leaving }: { p: AdminProject; reload: () => Promise<void>; enrolled?: EnrolledMachine[]; leaving?: Record<string, ProjectLeaving> }) {
   const [busy, setBusy] = useState(false);
   const [machine, setMachine] = useState('');
   const [cap, setCap] = useState(2);
   const [reserve, setReserve] = useState(1);
-  const act = async (what: () => Promise<{ warning?: string }>, said: string) => {
+  const full = p.id === 'final-factory';
+  const act = async <T extends { warning?: string }>(what: () => Promise<T>, saying: string | ((r: T) => string)) => {
     setBusy(true);
     try {
       const r = await what();
-      toast(r.warning ? `${said}. ${r.warning}` : said);
+      const said = typeof saying === 'string' ? saying : saying(r);
+      toast(r.warning ? `${said}. ${r.warning}` : said, r.warning ? 'warn' : 'info');
       await reload();
     } catch (e) {
       toastError(e);
@@ -200,6 +204,8 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
               )}
               <small className="dim">
                 cap {s.cap ?? 2}, reserve {s.reserve ?? 1}
+                {s.pendingAssign ? ' · waits for the computer to come online' : ''}
+                {s.leaving ? ' · leaving: its workers there finish first' : ''}
                 {s.lapsed ? ' · not connected any more: assign it again or remove it' : ''}
               </small>{' '}
               <button
@@ -207,11 +213,34 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
                 className="btn btn-xs btn-ghost danger-hover"
                 disabled={busy}
                 onClick={() => {
-                  if (confirm(`Unassign ${m} from ${p.name}? Its daemon for ${p.name} stops there; its folder stays.`)) void act(() => api.unassignMachine(p.id, m), `Unassigned ${m} from ${p.name}`);
+                  const what = s.profile === 'full' ? `Its workers there finish first, then its daemon for ${p.name} stops.` : `Its daemon for ${p.name} stops there; its folder stays.`;
+                  if (confirm(`Unassign ${m} from ${p.name}? ${what}`)) void act(() => api.unassignMachine(p.id, m), (r) => (r.leaving ? `${m} leaves ${p.name} once its workers there have finished` : `Unassigned ${m} from ${p.name}`));
                 }}
               >
                 Unassign
               </button>
+              {/* w11573: what it waits for, so a person can end that worker, and the way on when its portal is gone. */}
+              {s.leaving && leaving?.[m] && (
+                <>
+                  {leaving[m].running && (
+                    <small className="dim" data-testid={`machine-leaving-${p.id}-${m}`}>
+                      {leavingText(leaving[m].running)}
+                    </small>
+                  )}
+                  {leaving[m].force && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost danger-hover"
+                      disabled={busy}
+                      onClick={() => {
+                        if (confirm(`End ${p.name}'s workers on ${m} now? Their turns stop where they are. Files they have not saved stay in their folders on ${m}.`)) void act(() => api.unassignMachine(p.id, m, true), `${p.name}'s workers on ${m} are being ended`);
+                      }}
+                    >
+                      End them now
+                    </button>
+                  )}
+                </>
+              )}
             </li>
           ))}
         </ul>
@@ -222,7 +251,7 @@ function ProjectMachines({ p, reload, enrolled }: { p: AdminProject; reload: () 
         className="project-machine-new"
         onSubmit={(e) => {
           e.preventDefault();
-          void act(() => api.assignMachine(p.id, id, { cap, reserve }), `Assigned ${id} to ${p.name}: its daemon there starts`);
+          void act(() => api.assignMachine(p.id, id, { cap, reserve, ...(full ? { profile: 'full' as const } : {}) }), (r) => (r.pendingAssign ? `${id} joins ${p.name} when it comes online` : `Assigned ${id} to ${p.name}: its daemon there starts`));
         }}
       >
         {/* w8986: a picker of the enrolled computers (one that cannot take it says why); free text only where none is listed. */}
@@ -280,7 +309,7 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
       const said = [`${r.added.length} added${r.added.length ? ` (${r.added.join(', ')})` : ''}`];
       if (r.kept.length) said.push(`kept as they are here: ${r.kept.map((k) => k.username).join(', ')} (give them ${p.name} below if they are the same people)`);
       if (r.refused.length) said.push(`refused: ${r.refused.map((k) => `${k.username} (${k.why})`).join(', ')}`);
-      toast(`${p.name}'s logins: ${said.join('; ')}`);
+      toast(`${p.name}'s logins: ${said.join('; ')}`, r.kept.length || r.refused.length ? 'warn' : 'info');
       await reload();
     } catch (e) {
       toastError(e);
@@ -313,7 +342,7 @@ function ProjectsAdmin({ view, reload }: { view: PeopleView; reload: () => Promi
                 </button>
               )}
             </div>
-            {!p.builtIn && !p.archived && <ProjectMachines p={p} reload={reload} enrolled={view.machines} />}
+            {!p.builtIn && !p.archived && <ProjectMachines p={p} reload={reload} enrolled={view.machines} leaving={view.leaving?.[p.id]} />}
           </li>
         ))}
       </ul>
@@ -391,13 +420,16 @@ export function PeopleSettings() {
       setBusy(null);
     }
   };
-  const newLink = async (a: Account) => {
+  const showLink = async (a: Account, from: (username: string) => Promise<{ link: string; expires: number }>, waits = false) => {
     setBusy(a.userId);
     try {
-      const r = await api.personLink(a.userId);
-      setLink({ userId: a.userId, who: a.displayName, link: r.link, expires: r.expires });
+      const r = await from(a.userId);
+      setLink({ userId: a.userId, who: a.displayName, link: r.link, expires: r.expires, waits });
+      // A new link ends the one that waited.
+      if (!waits) await load();
     } catch (e) {
       toastError(e);
+      if (waits) await load();
     } finally {
       setBusy(null);
     }
@@ -425,7 +457,7 @@ export function PeopleSettings() {
                 <input type="checkbox" data-testid={`person-portal-${a.userId}`} checked={a.admin || a.portal} disabled={busy !== null || a.admin} onChange={(e) => void save(a, { portal: e.target.checked })} />
                 Portal
               </label>
-              <button type="button" className="btn btn-sm btn-outline" disabled={busy !== null} onClick={() => void newLink(a)}>
+              <button type="button" className="btn btn-sm btn-outline" disabled={busy !== null} onClick={() => void showLink(a, api.personLink)}>
                 Password link
               </button>
             </div>
@@ -436,6 +468,14 @@ export function PeopleSettings() {
                 {projects.map((p) => (
                   <RoleSelect key={p.id} project={p.name} label={`${a.displayName} in ${p.name}`} value={a.projects[p.id] ?? ''} disabled={busy !== null} onChange={(role) => setRole(a, p.id, role)} />
                 ))}
+              </div>
+            )}
+            {view.links?.[a.userId] !== undefined && link?.userId !== a.userId && (
+              <div className="people-link" data-testid={`waiting-link-${a.userId}`}>
+                <p className="small">A one-time password link made for {a.displayName} waits here until {new Date(view.links[a.userId]).toLocaleString()}.</p>
+                <button type="button" className="btn btn-sm" disabled={busy !== null} onClick={() => void showLink(a, api.waitingLink, true)}>
+                  Show the waiting link
+                </button>
               </div>
             )}
             {link?.userId === a.userId && <PasswordLink link={link} onDone={() => setLink(null)} />}
@@ -488,6 +528,8 @@ interface PersonLink {
   who: string;
   link: string;
   expires: number;
+  /** Made off the page and still kept there: it can be shown again until it is used (w10947). */
+  waits?: boolean;
 }
 
 /** A person's role in one project, named by the project: "no access", member or owner. */
@@ -518,7 +560,7 @@ function PasswordLink({ link, onDone }: { link: PersonLink; onDone: () => void }
   return (
     <div className="people-link" role="status" ref={box} data-testid="person-link">
       <p className="small">
-        Send {link.who} this one-time link to set their password (until {new Date(link.expires).toLocaleString()}). It is shown once.
+        Send {link.who} this one-time link to set their password (until {new Date(link.expires).toLocaleString()}). {link.waits ? 'It opens once.' : 'It is shown once.'}
       </p>
       <input readOnly className="input input-sm mono" aria-label={`${link.who}'s one-time link`} value={link.link} onFocus={(e) => e.target.select()} />
       <button type="button" className="btn btn-sm" onClick={() => void navigator.clipboard?.writeText(link.link).then(() => toast('Copied'))}>

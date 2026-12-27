@@ -18,7 +18,10 @@ import { clearDeadMounts } from './deadMounts.ts';
 import { isLink, removeLink } from './fsLink.ts';
 import { startCheck } from './startChecks.ts';
 import { AFTER_BORROWERS, borrowersFirst, type Borrowers } from './borrowers.ts';
+import { boundedDeletes, journaled, passJournal, type DeleteJournal, type JournalItem } from './cleanupJournal.ts';
 import { boundedSizes, guardedMediaFolder, homeWalkEntries } from './homeWalk.ts';
+import type { ClosedPacks } from '../shared/types.ts';
+import { packsLine, packsRows } from './closedPacks.ts';
 import { daemonTempDir, systemTempDir, systemTempEnv } from '../machine/daemonTemp.ts';
 
 export { DEFAULT_CLEANUP, type CleanupPolicy } from './config.ts';
@@ -121,6 +124,8 @@ export interface CleanupRule {
 
 /** What never goes: known paths (and whatever holds them), paths agents use now, and the home folder itself. */
 export interface CleanupGuard {
+  /** w11600: told of each item right before its delete; what it answers is called once the item is gone. */
+  deleting?: (it: CleanupItem) => Promise<(() => void) | undefined>;
   keep: string[];
   inUse: string[];
   home: string;
@@ -337,7 +342,7 @@ export function neverDelete(p: string, g: CleanupGuard, opts: { claudeWorktrees?
   for (const k of g.keptSandboxes ?? []) if (within(p, k.path) || within(k.path, p)) return `${k.path}: ${k.why}`;
   for (const k of g.keep) if (k && (within(p, k) || within(k, p))) return `kept (${k})`;
   for (const k of g.inUse) if (k && (within(p, k) || within(k, p))) return `in use by a running agent (${k})`;
-  for (const k of g.resumable ?? []) if (k && (within(p, k) || within(k, p))) return `a stopped session's folder that its open request will resume (${k})`;
+  for (const k of g.resumable ?? []) if (k && (within(p, k) || within(k, p))) return `a stopped session's folder that its open request will resume, or that may be started again (${k})`;
   if (within(p, `${g.home}/torque`)) return 'torque';
   const seg = protectedSegment(parts, opts.claudeWorktrees);
   if (seg) return seg;
@@ -383,8 +388,8 @@ const H = 1;
 const D = 24;
 export { LIBRARY_CACHES };
 
-/** w7241, w8348: what the daemon keeps in its own temp folder (<root>/tmp-daemon) that temp-old never ages out. */
-export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', 'abandoned-git-looks*.json', '*.migrated'];
+/** w7241, w8348, w11561 (closed-temp: the archives of closed workers' folders, each the only copy): what the daemon keeps in its own temp folder (<root>/tmp-daemon) that temp-old never ages out. */
+export const DAEMON_TEMP_KEEP = ['runner-place.json', 'runner-units.json', 'ci-load-gate.json', 'ci-first-lowered.json', 'runner-env.json', 'runner-env', 'abandoned-git-looks*.json', '*.migrated', 'closed-temp', 'sandbox-files'];
 
 /**
  * The built-in rules for a platform plus the policy's own (temp scratch, agent clones, age rules). Folders that
@@ -496,6 +501,31 @@ export async function hasLocalWork(dir: string, timeoutMs = 15_000, gone?: strin
   return (await localWorkWhy(dir, timeoutMs, 0, gone)) !== undefined;
 }
 
+/** What git leaves in its folder while a rebase, merge, cherry-pick, revert or bisect is half-way: status can read clean beside them. */
+export const UNFINISHED = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'sequencer'];
+
+/**
+ * w11706: that a git operation in one of the git folders `dirs` stopped half-way, or undefined. A halted `git rebase --autostash` keeps
+ * the edits it set aside in rebase-merge/autostash alone: no status, stash or ref names them.
+ */
+export async function unfinishedWhy(...dirs: string[]): Promise<string | undefined> {
+  for (const d of dirs) {
+    const half = (await fs.promises.readdir(d)).filter((n) => UNFINISHED.includes(n));
+    if (half.length) return `an unfinished git operation (${half.join(', ')})`;
+  }
+  return undefined;
+}
+
+/** The git folders that a clone keeps for its linked worktrees. */
+async function worktreeGitDirs(common: string): Promise<string[]> {
+  const at = path.join(common, 'worktrees');
+  const names = await fs.promises.readdir(at, { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  });
+  return names.filter((n) => n.isDirectory()).map((n) => path.join(at, n.name));
+}
+
 /**
  * What work a clone holds that exists nowhere else, in words ("3 uncommitted changes, 2 commits on no remote, 1 stash"), or
  * undefined when it holds none. Unknown counts as work. A stash counts (w1387): it is work set aside, and no remote has it.
@@ -509,7 +539,7 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0, g
   if (isBareRepo(dir)) return unpushedWorkWhy(dir, timeoutMs, depth, gone);
   try {
     const work: string[] = [];
-    const status = await git('status', '--porcelain');
+    const status = await git('status', '--porcelain', '--untracked-files=normal'); // a clone may be set to say nothing of new files (w11706)
     const changes = status ? await realChanges(dir, status.split('\n'), Math.max(timeoutMs, 60_000)) : 0;
     if (changes) work.push(n(changes, 'uncommitted change'));
     const proof = await remoteProof(dir, git, timeoutMs, gone ?? dir);
@@ -520,6 +550,8 @@ export async function localWorkWhy(dir: string, timeoutMs = 15_000, depth = 0, g
     if (ahead > 0) ahead = await aheadOfRemotesNow(dir, ahead, git, timeoutMs, proof);
     if (ahead > 0) work.push(n(ahead, 'commit', 'commits') + ' on no remote');
     const [gitDir, common] = (await git('rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir')).split('\n');
+    const half = await unfinishedWhy(gitDir!, ...(gitDir === common ? await worktreeGitDirs(gitDir!) : []));
+    if (half) work.push(half);
     if (gitDir === common) {
       const stashes = await git('stash', 'list');
       if (stashes) work.push(n(stashes.split('\n').length, 'stash', 'stashes'));
@@ -1266,6 +1298,8 @@ async function submoduleWorkWhy(dir: string, which: (d: string, timeoutMs: numbe
       // w11424: a local replace ref in a submodule git folder (including deinit'ed ones under .git/modules) is work only this clone has.
       const replaces = (await run(['--git-dir', gd], 'for-each-ref', '--format=%(refname)', 'refs/replace')).split(/\r?\n/).filter(Boolean);
       if (replaces.length) n.push(`${replaces.length} replace ref${replaces.length === 1 ? '' : 's'} (${replaces[0]}) on no remote`);
+      const half = await unfinishedWhy(gd, ...(await worktreeGitDirs(gd)));
+      if (half) n.push(half);
       if (n.length && proof.cut) n.push(GIT_NOT_RUN);
       if (n.length) work.push(`${name}: ${n.join(', ')}`);
     }, gd);
@@ -2435,8 +2469,10 @@ async function lostRepoObjects(dir: string): Promise<boolean> {
  * touchedSince with its reason: 'changed' (something changed after the cutoff), 'unreadable' (a folder in it could not be read, w10985), 'too-big' (more than
  * `budget` entries and none of those changed: unknown), or undefined (nothing changed). w1575: a stopped session's folder of
  * 12 game clones (about 630,000 entries, 139 GB on beast) answered "changed recently" this way and was kept, unlisted, for good.
+ * `anyChange` (w11679) also counts a file whose content or name changed while its modified time was set back (its ctime). Not of a
+ * folder: a rename and an opened lock change that one's, and what is made or removed in it changes its modified time.
  */
-export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000): Promise<'changed' | 'unreadable' | 'too-big' | undefined> {
+export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000, anyChange = false): Promise<'changed' | 'unreadable' | 'too-big' | undefined> {
   const stack = [p];
   let seen = 0;
   while (stack.length) {
@@ -2448,7 +2484,7 @@ export async function touchedWhy(p: string, cutoffMs: number, budget = 200_000):
       if (/^(?:ENOENT|ENOTDIR)$/.test((e as NodeJS.ErrnoException).code ?? '')) continue; // gone since it was listed
       return 'unreadable'; // w11194: a folder that may be listed and not passed through, off Windows
     }
-    if (st.mtimeMs > cutoffMs) return 'changed';
+    if (st.mtimeMs > cutoffMs || (anyChange && !st.isDirectory() && st.ctimeMs > cutoffMs)) return 'changed';
     if (++seen > budget) return 'too-big';
     if (!st.isDirectory()) continue;
     try {
@@ -2919,8 +2955,8 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
       return;
     }
     // w11194: renamed for its delete, and the pass ended before the last look: what is in it may be in no archive.
-    if (was && packUnchecked(it.path)) {
-      const back = await putBackInto(was, it.path);
+    if (packUnchecked(it.path)) {
+      const back = await putBackInto(was ?? withoutCleanSuffix(it.path), it.path);
       out.failed.push({ path: it.path, why: `kept: its last look before the delete never came (${back ?? 'it could not be put back yet'})` });
       return;
     }
@@ -2933,7 +2969,8 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
     const busy = busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined;
     if (busy === SPACE_BACK || busy === TURNED_OFF) return; // enough went, or the rule was turned off: the rest stay by design, no failure
     if (busy) {
-      out.failed.push({ path: it.path, why: `kept: ${busy}` });
+      // w11194: a worker's whole folder, cut off in its delete or not put back then: its worker finds it under its name.
+      out.failed.push({ path: it.path, why: `kept: ${busy}${was && /^ffa-/i.test(path.basename(was)) ? await putBack() : ''}` });
       return;
     }
     // Half removed already, or a cargo target's units and a scene archive: none of them lends anything, but for leftoverOf's.
@@ -2950,7 +2987,8 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busy
     }
     // w11194: asked again once it is renamed, when no new clone can borrow from it under its name any more; the size walk took time.
     const ask: BusyNow | undefined = !it.saidDone ? busyNow : async (x) => (x.movedTo ? (await guard.borrowers?.of(x.movedTo, x.path))?.why : undefined) ?? (await busyNow?.(x));
-    await removeRenamed(it, out, failedLeftovers, ask, guard.unlock);
+    const gone = await guard.deleting?.(it).catch(() => undefined);
+    if (await removeRenamed(it, out, failedLeftovers, ask, guard.unlock)) gone?.();
   });
   failedLeftovers?.save();
   return out;
@@ -2995,6 +3033,13 @@ type BusyNow = (it: CleanupItem) => Promise<string | undefined>;
 /** An item inside a slot or runner that may be busy: the check before the size walk is too old by the rename, so it is asked again (w10356, w10361), as a slot's whole target is (w10337). */
 const NESTED_RULE = 'ffu-slot-nested-target';
 const RECHECK_RULES = new Set([NESTED_RULE, 'ffu-runner-temp', 'ffu-slot-gone-target', 'old-tool-copy', 'player-cache-old', 'small-leaving', 'leftover']);
+/**
+ * w11194: in the temp folder of a worker that may come back while a pass works through its list, whatever the rule. Not what a rule
+ * takes from a running or waiting worker by design (inSession), but for the bulk of a finished one. An ffu slot lies in none: it has its own checks.
+ */
+const inWorkerTemp = (it: CleanupItem) => !it.ffuSlot && (!it.inSession || it.rule === 'finished-session-bulk') && /(^|[\\/])ffa-[^\\/]/i.test(it.path);
+/** What the clean-up says of a worker that has not counted as closed for long enough (w11194), before the minutes. */
+export const CLOSED_LATELY = 'its worker counts as closed for less than';
 const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
 
 const PUT_BACK_TRIES = 4;
@@ -3037,15 +3082,18 @@ async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow)
   const busy = await askAgain({ ...it, movedTo: doomed }, busyNow);
   if (!busy) return undefined;
   // w11194: a scanner may hold a file in it for a moment, so it is tried a few times.
-  for (let i = 0; it.saidDone && i < PUT_BACK_TRIES; i++) {
+  for (let i = 0; (it.saidDone || inWorkerTemp(it)) && i < PUT_BACK_TRIES; i++) {
     if (i) await new Promise((r) => setTimeout(r, PUT_BACK_MS));
     const back = await putBackInto(it.path, doomed);
     if (back) return `kept: ${busy} (${back})`;
   }
+  // w11679: what keeps it now (a file no repository has, an edit) is not asked of a leftover, so no later pass may take it for one.
+  if (inWorkerTemp(it)) await fs.promises.writeFile(path.join(doomed, PACK_MARK), '', { flag: 'wx' }).catch(() => {});
   // Made again in this moment: the copy may still be what the program runs from, so it stays for a later pass to judge.
   if (await fs.promises.lstat(it.path).catch(() => undefined)) return `renamed, not deleted: ${busy}, and its folder was made again`;
   try {
     await safeRename(doomed, it.path);
+    if (inWorkerTemp(it)) await fs.promises.rm(path.join(it.path, PACK_MARK), { force: true }).catch(() => {});
     return `kept: ${busy} (put back after its rename)`;
   } catch (e) {
     // Never deleted here: made again in this moment, or refused. The renamed copy goes as a leftover on a later pass.
@@ -3063,7 +3111,7 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
   }
   const bytes = await sizeOf(it.path);
   const nested = it.rule === NESTED_RULE;
-  const recheck = RECHECK_RULES.has(it.rule) || !!it.ffuSlot || !!it.saidDone;
+  const recheck = RECHECK_RULES.has(it.rule) || inWorkerTemp(it) || !!it.ffuSlot || !!it.saidDone;
   const busy = recheck ? await askAgain(it, busyNow) : undefined;
   if (busy) {
     out.failed.push({ path: it.path, why: `kept: ${busy}` });
@@ -3079,14 +3127,16 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
         out.failed.push({ path: it.path, why: 'kept: it is no link any more' });
         return false;
       }
-      if (workersReach(it.path)) await fencedFiles([{ op: 'remove', path: it.path }]);
-      else removeLink(it.path);
+      await journaled({ path: it.path, bytes: 0, rule: it.rule, why: it.why }, async () => {
+        if (workersReach(it.path)) await fencedFiles([{ op: 'remove', path: it.path }]);
+        else removeLink(it.path);
+      }, true);
       out.removed.push({ path: it.path, bytes: 0, rule: it.rule, why: it.why });
       return true;
     }
     // A scene archive is one file: unlinked where it is, so it either goes whole or stays whole, never a renamed half (w10378).
     if (it.archiveAt !== undefined) {
-      await safeUnlink(it.path);
+      await journaled({ path: it.path, bytes, rule: it.rule, why: it.why }, () => safeUnlink(it.path), true);
       out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
       out.bytes += bytes;
       return true;
@@ -3109,7 +3159,7 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
     return false;
   }
   try {
-    await removeTree(doomed, process.platform, unlock);
+    await journaled({ path: it.path, bytes, rule: it.rule, why: it.why }, () => removeTree(doomed, process.platform, unlock));
     if (nested) await noteOurDelete(it.path, times);
     await restoreFolderTimes(times);
     out.removed.push({ path: it.path, bytes, rule: it.rule, why: it.why });
@@ -3168,6 +3218,13 @@ export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: 
   const times: FolderTimes = new Map();
   let nextAsk = Date.now() + recheckMs;
   let stopped: string | undefined;
+  // One line for the lot (a target's stale units are tens of thousands), and one for each whole target nested in it.
+  const journal = passJournal();
+  let lot: number | undefined;
+  let lotSaid = Date.now();
+  const begins = async () => {
+    if (journal) lot ??= await journal.begins({ path: it.path, bytes: 0, rule: it.rule, why: `${it.why}; ${it.members!.length} entries in it` });
+  };
   for (const m of it.members ?? []) {
     if (!within(m, it.path) || norm(m) === norm(it.path)) continue;
     if (busyNow && Date.now() >= nextAsk) {
@@ -3192,9 +3249,18 @@ export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: 
           await noteOurDelete(m, times);
           throw new Error(used);
         }
-        await removeTree(doomed);
-      } else await safeUnlink(m);
+        await begins();
+        if (it.recheck?.includes(m)) await journaled({ path: m, bytes: size, rule: NESTED_RULE, why: it.why, inside: true }, () => removeTree(doomed));
+        else await removeTree(doomed);
+      } else {
+        await begins();
+        await safeUnlink(m);
+      }
       bytes += size;
+      if (lot !== undefined && Date.now() - lotSaid >= 1_000) {
+        lotSaid = Date.now();
+        journal!.ends(lot, 'part', bytes);
+      }
       await noteOurDelete(m, times);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue; // gone meanwhile (w5284)
@@ -3204,6 +3270,7 @@ export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: 
     }
   }
   await restoreFolderTimes(times);
+  if (lot !== undefined) journal!.ends(lot, bytes ? 'gone' : skipped ? 'part' : 'stayed', bytes);
   if (bytes) {
     // The plan's line names the nested targets it meant to take: say which ones stayed (w10356).
     out.removed.push({ path: it.path, bytes, rule: it.rule, why: keptNested.length ? `${it.why}; kept after all: ${keptNested.join(', ')}` : it.why });
@@ -3452,7 +3519,12 @@ export interface PassMarker {
   critical?: boolean;
   /** When the daemon's own steps, before cleanupPass's, last began (w11194). */
   ownAt?: number;
+  /** What it deleted, and what the passes it resumed did (w11635, cleanupJournal.ts); set when a start finds the pass cut off, not kept in the marker. */
+  deleted?: JournalItem[];
 }
+
+/** w11635: a cut-off pass's log entry names this many deletes, the biggest first. */
+export const CUT_OFF_NAMES = 1_000;
 
 /** w9569: a cut-off pass marker newer than this is resumed on the next pass after a daemon restart. */
 export const RESUME_MAX_AGE_MS = 2 * 60 * 60_000;
@@ -3491,9 +3563,13 @@ export function describeCutOff(m: PassMarker, now: number): string {
  * w8603: the clean-up history entry for a pass a restart cut off, for the machine's cleanup-log.jsonl and the portal's
  * (portal_logs cleanup). Before w8603 only the machine's own log had it, with removed 0 whatever the pass had removed, so
  * from the portal a machine whose passes a deploy restart cut off showed no pass at all (m5 and m3, 2026-12-06). It
- * carries the step the pass was in, how long it ran, the steps it had finished and what it had removed by then.
+ * carries the step the pass was in, how long it ran, the steps it had finished and what it had removed by then,
+ * and (w11635) names each item, at most CUT_OFF_NAMES, with `removedMore` for those it leaves out.
  */
 export function cutOffEntry(m: PassMarker, now: number): Record<string, unknown> {
+  const named = boundedDeletes(m.deleted ?? [], CUT_OFF_NAMES);
+  // Counted in the marker and in no journal (its disk took no line).
+  const more = named.more + Math.max(0, (m.soFar?.removed ?? 0) - endedOf(m.deleted ?? []).removed);
   return {
     at: new Date(now).toISOString(),
     trigger: m.trigger,
@@ -3505,8 +3581,22 @@ export function cutOffEntry(m: PassMarker, now: number): Record<string, unknown>
     ...(m.done && Object.keys(m.done).length ? { phasesMs: m.done } : {}),
     removed: m.soFar?.removed ?? 0,
     freedBytes: m.soFar?.bytes ?? 0,
+    ...(named.items.length ? { removedAll: named.items } : {}),
+    ...(more ? { removedMore: more } : {}),
     text: describeCutOff(m, now),
   };
+}
+
+/** For the log entry of a pass that resumed one: what that one had deleted (w11635). */
+function earlierDeletes(resume: PassMarker | undefined): Record<string, unknown> {
+  const { items, more } = boundedDeletes(resume?.deleted ?? [], CUT_OFF_NAMES);
+  return { ...(items.length ? { earlierAll: items } : {}), ...(more ? { earlierMore: more } : {}) };
+}
+
+/** The deletes that ended, as a pass counts them. */
+function endedOf(items: readonly JournalItem[]): PassSoFar {
+  const ended = items.filter((x) => !x.part && !x.inside);
+  return { removed: ended.length, bytes: ended.reduce((n, x) => n + x.bytes, 0) };
 }
 
 // ---------------------------------------------------------------- the runner
@@ -3648,6 +3738,8 @@ export interface CleanupRunnerDeps {
   /** One pass: plan and remove (`low`: below the soft threshold); `opts.dryRun`: plan only. */
   pass(low: boolean, opts: PassOptions): Promise<CleanupRun>;
   consumers(): Promise<{ path: string; bytes: number }[]>;
+  /** What the pass found of closed workers' folders that can never be archived (w11707). */
+  packs?(): ClosedPacks | undefined;
   /** For tests: AFTER_PASS_MS. */
   afterPassMs?: number;
   /**
@@ -3687,6 +3779,8 @@ export interface CleanupRunnerDeps {
    * not tracked.
    */
   marker?: { load(): PassMarker | undefined; save(m: PassMarker): void; clear(): void };
+  /** What the pass in flight deletes, named as it goes (w11635), so that the next start can say it of a pass cut off. Read only with `marker`. */
+  journal?: DeleteJournal;
   /** A pass starts (not a dry run): said, so a pass a restart cuts off still shows in the log (w5795). */
   started?(trigger: CleanupSummary['trigger'], low: boolean): void;
   /** The words for a pass this start found cut off (describeCutOff), said once at construction. */
@@ -3698,6 +3792,8 @@ export interface CleanupRunnerDeps {
    * and six asked passes were all dropped, while free space can swing 40 GB in minutes). `trigger` says which. Absent: none.
    */
   firstAlone?(trigger: CleanupSummary['trigger'], duringLow?: boolean, why?: string): Promise<unknown>;
+  /** w11194: the second pass after the start comes this soon at the latest, where hourly passes are on. */
+  secondPassMinutes?(): number;
 }
 
 /**
@@ -3711,6 +3807,8 @@ export function beforeOrInFirstStep(name: string): boolean {
 /** When to run a pass, and what to say about it. Shared by the host guard and the machine daemons. */
 export class CleanupRunner {
   private lastPassAt = 0;
+  /** Passes since the start (w11194: the second one may come sooner). */
+  private passes = 0;
   /** When the last pass ended (w10337, forRoom). */
   private lastEndAt = -Infinity;
   /** The stale-output rules' last turn: their first comes a full interval after start, never right at a deploy. */
@@ -3751,6 +3849,13 @@ export class CleanupRunner {
     if (kept === undefined) deps.staleAt?.save(this.lastStaleAt);
     const cut = deps.marker?.load();
     if (cut) {
+      const deleted = deps.journal?.load(cut.startedAt) ?? [];
+      if (deleted.length) {
+        // The marker's count is of the last step's start.
+        const ended = endedOf(deleted);
+        cut.deleted = deleted;
+        if (ended.removed) cut.soFar = { removed: Math.max(ended.removed, cut.soFar?.removed ?? 0), bytes: Math.max(ended.bytes, cut.soFar?.bytes ?? 0) };
+      }
       deps.cutOff?.(describeCutOff(cut, this.now()), cut);
       deps.marker?.clear();
       const age = this.now() - cut.startedAt;
@@ -3823,7 +3928,9 @@ export class CleanupRunner {
     // w10337: under the FFU line alone, a pass that freed little is not repeated every 15 min while the floor itself holds.
     const idle = this.last !== undefined && (this.last.freedBytes ?? 0) < ROOM_PASS_WORTH_BYTES && !(s.room && freeBytes !== undefined && freeBytes < s.room.floorGB * GB);
     if (freeBytes !== undefined && freeBytes < passLineBytes(s, totalBytes) && since >= (idle ? ROOM_IDLE_PASS_MINUTES : LOW_PASS_MINUTES)) return 'low-space';
-    if (s.everyMinutes > 0 && since >= s.everyMinutes) return 'hourly';
+    // w11194: a closed worker's wait starts at the daemon's start, so the first pass finds none that is over.
+    const every = this.passes === 1 ? Math.min(s.everyMinutes, this.d.secondPassMinutes?.() ?? Infinity) : s.everyMinutes;
+    if (s.everyMinutes > 0 && since >= every) return 'hourly';
     return undefined;
   }
 
@@ -3913,6 +4020,7 @@ export class CleanupRunner {
       const st = s.staleOutput;
       const withStale = !!st && st.mode !== 'off' && (dryRun || low || !!resume?.stale || staleDue(this.now(), this.lastStaleAt, st.everyHours, this.d.localHour?.(this.now())));
       if (!dryRun) {
+        this.passes++;
         this.lastPassAt = this.now();
         if (withStale) {
           this.lastStaleAt = this.now();
@@ -3924,6 +4032,7 @@ export class CleanupRunner {
       const startedAt = this.now();
       if (!dryRun) {
         this.d.started?.(trigger, low);
+        await this.d.journal?.begin(startedAt, !!resume);
         this.d.marker?.save({ startedAt, trigger });
       }
       // Each step said in the marker, with the steps done (w5795): a pass cut off mid-plan then names the step that held it.
@@ -3951,12 +4060,14 @@ export class CleanupRunner {
       const passResume: PassResume | undefined = resume ? { done: resume.done ?? {}, ...(resume.soFar ? { soFar: resume.soFar } : {}), ...(ownAt === undefined || this.now() - ownAt >= OWN_STEPS_MS ? { own: true } : {}) } : undefined;
       // No report-only quick plan first any more (w5795): on LothDesktop it took 21 min of a low pass before anything was
       // removed, and no pass that ran it ever finished to report it. Each step of the pass removes its own plan at once.
-      const r = await this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step, ownBegun: () => void (ownAt = this.now()) } : {}), ...(passResume ? { resume: passResume } : {}) });
+      const pass = () => this.d.pass(low, { stale: withStale, dryRun, ...(critical ? { critical } : {}), ...(step ? { step, ownBegun: () => void (ownAt = this.now()) } : {}), ...(passResume ? { resume: passResume } : {}) });
+      const r = await (this.d.journal && !dryRun ? this.d.journal.run(pass) : pass());
       const passMs = this.now() - t0;
       const vols = await this.volumes();
       let after = vols.free;
       const soft = softFreeBytes(s.softFreeGB, this.d.fitSoftToVolume ? vols.total : undefined);
       const belowSoft = after !== undefined && after < soft;
+      const packs = this.d.packs?.();
       const summary: CleanupSummary = {
         at: new Date(this.now()).toISOString(),
         trigger,
@@ -3975,6 +4086,7 @@ export class CleanupRunner {
         ...(r.planned?.length ? { planned: r.planned.slice(0, 200), plannedBytes: r.planned.reduce((n, x) => n + x.bytes, 0) } : {}),
         ...(r.listed?.length ? { listed: listedFirst(r.listed, this.d.root?.()).slice(0, 50) } : {}),
         ...(r.held?.length ? { held: r.held.slice(0, 50) } : {}),
+        ...(packs ? { packs } : {}),
         ...(r.media ? { media: r.media } : {}),
         ...(r.phasesMs ? { phasesMs: r.phasesMs } : {}),
         passMs,
@@ -4029,7 +4141,7 @@ export class CleanupRunner {
           notice = describeShortfall(summary);
         } else this.noticeAt = 0;
       }
-      this.d.log({ ...summary, freeBeforeBytes: before, removedAll: r.removed, failedAll: r.failed.slice(0, 50), plannedAll: r.planned, listedAll: r.listed, heldAll: r.held });
+      this.d.log({ ...summary, freeBeforeBytes: before, removedAll: r.removed, ...earlierDeletes(resume), failedAll: r.failed.slice(0, 50), plannedAll: r.planned, listedAll: r.listed, heldAll: r.held });
       this.last = summary;
       this.freeSamples = summary.freeBytes !== undefined ? [{ at: this.now(), freeBytes: summary.freeBytes }] : [];
       this.d.done(summary, notice);
@@ -4040,6 +4152,7 @@ export class CleanupRunner {
         // so a pass that ran longer than LOW_PASS_MINUTES on a low disk never triggers back-to-back passes with zero gap.
         this.lastPassAt = this.now();
         this.d.marker?.clear();
+        await this.d.journal?.end();
         this.lastEndAt = this.now();
       }
       this.running = false;
@@ -4081,7 +4194,9 @@ export class CleanupRunner {
     let answer: unknown;
     const done = (async () => {
       try {
-        answer = await this.d.firstAlone!(trigger, duringLow, why);
+        const step = () => this.d.firstAlone!(trigger, duringLow, why);
+        // Beside a pass, a cut names what it took too.
+        answer = await (this.d.journal && this.running ? this.d.journal.run(step) : step());
       } catch {
         // its own log line says it; the pass in flight goes on
       } finally {
@@ -4180,7 +4295,7 @@ export function describeCleanup(s: CleanupSummary): string {
   const listed = s.listed?.length ? ` ${s.listed.length} stale-looking item(s) it kept for a person: not attributable to a request, or outside the worker install folder.` : '';
   const held = s.held?.length ? ` Rebuildable caches it kept in worker folders: ${s.held.length} place(s), ${gb(s.held.reduce((n, h) => n + h.bytes, 0))}, each with the check that kept it.` : '';
   const alone = s.ffuFirstAlone ? `, the released ffu slots' first step alone beside a ${s.duringLow ? 'low pass' : 'pass that is not low'}` : '';
-  return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}${alone}${s.dryRun ? ', dry run' : ''}${s.stale ? ', with stale output' : ''}): ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}${s.failed ? `, ${s.failed} skipped` : ''}${free}.${temp}${planned}${listed}${held}${staleLine(s)}`;
+  return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}${alone}${s.dryRun ? ', dry run' : ''}${s.stale ? ', with stale output' : ''}): ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}${s.failed ? `, ${s.failed} skipped` : ''}${free}.${temp}${planned}${listed}${held}${packsLine(s.packs)}${staleLine(s)}`;
 }
 
 /** The newest passes of a cleanup-log.jsonl (appendCleanupLog), in full, for the cleanup_log tool. */
@@ -4214,6 +4329,7 @@ export function describeCleanupItems(s: CleanupSummary, removed: { path: string;
   if (s.planned?.length) parts.push(`${s.dryRun ? 'Would remove' : 'Would remove (warn-first or dry-run rules)'} (biggest first):`, ...s.planned.map(line));
   if (s.listed?.length) parts.push('Kept, for a person (not attributable to a request, or outside the worker install folder; look at these):', ...s.listed.map((x) => `- ${x.path}  ${gb(x.bytes)}  (${x.why})`));
   if (s.held?.length) parts.push('Kept, rebuildable caches in worker folders (with the check that kept them, w1813):', ...s.held.map((x) => `- ${x.path}  ${gb(x.bytes)}  (${x.why})`));
+  parts.push(...packsRows(s.packs));
   return parts.join('\n');
 }
 

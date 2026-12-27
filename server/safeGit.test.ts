@@ -49,7 +49,10 @@ function sources(): string[] {
  * either fences git (calls gitFence or gitFenceSync in its file, as proc.ts, worker.ts and prFlow.ts do) or joins this list.
  */
 const NOT_GIT: Record<string, string> = {
+  'server/baseCloneRemoval.ts|exe': "mkdir, tar, tee, cp, mv, rm or find as the portal's account (runuser), in the main portal's own clone and its saved copy; its git goes through gitSpawnSync (Clone.run, w11649)",
+  'machine/childRunning.ts|q.cmd': "ps, or Windows PowerShell's Get-CimInstance, by lookQuery: one process's start time and command line (w11614)",
   'server/twoPortalsRig.ts|process.execPath': "node running the two-portal test's daemons and its stand-in CI job, in the test's scratch folder (w11552; test-only)",
+  'server/opsReadOnlyRun.ts|ssh': "the ssh client deploy/vm/guest/fff-ops-ssh names: a read-only ops job's checked command, to one machine (w11622)",
   'machine/runnerConsoleHook.ts|cmd': "the .NET Framework's csc.exe building the runner console hook, and the runner's own Runner.PluginHost.exe checking that it loads, by full path (w11484)",
   'machine/shutFolders.ts|exe': 'winShutFolder.cs, built by the daemon: removes empty folders it is given on its input, or gives this account the right to read them, on Windows only (w11194)',
   'server/fencedFiles.ts|p.cmd': "node (process.execPath) inside a project's worker fence, doing the file work in a run's folder this file spells out (fencedFiles, fencedCopy, w11555)",
@@ -72,7 +75,7 @@ const NOT_GIT: Record<string, string> = {
   'server/agyAccounts.ts|cmd': "tar, `tar -xzf` of the pinned Antigravity CLI download into the portal's data folder (AgyRunner.agy, w8013)",
   'server/agyQuery.ts|agy': "the Antigravity CLI, `agy acp` (FF_AGY_PATH or agy on PATH) for a session on agy (agyQuery, w8912, w9154)",
   'server/agyAccounts.ts|c': "the portal's pinned agy, or python3 running its pty relay around it (AgyRunner.run and pty, w8013)",
-  'server/sessionGit.ts|path.join(dir': "the session Git's own cygpath.exe (usr/bin of <root>/tools/git-session/<session>), asked only `-w /tmp` (probeSessionTmp, w8269)",
+  'server/sessionGit.ts|node': "the Low node (<root>/tools/low) starting the session Git's own cygpath.exe (usr/bin of <root>/tools/git-session/<session>), asked only `-w /tmp` (probeSessionTmp, w8269, w11616)",
   'machine/diskUsage.ts|cmd': "ionice by full path (/usr/bin/ionice or /bin/ionice), `ionice -c 3 -p <pid>` on the disk breakdown's walker (realWalk, w8091)",
   'machine/compileCacheBreaker.ts|l.cmd': "the daemon's own sccache (<appDir>/tools/sccache-0.20.1), or the player fence's wrapper around it, asked only --show-stats --stats-format=json or --stop-server of a slot's own server (runDaemonSccache, w7864, w8105)",
   'machine/playersLaunch.ts|cmd': 'a players-broker player, inside the player fence (fencedPlayer: sandbox-exec or the Landlock wrapper around the slot exe, w5615)',
@@ -89,6 +92,8 @@ const NOT_GIT: Record<string, string> = {
   'server/spawnThread.ts|m.cmd': 'whatever execFileOffThread is given: its callers fence git (proc.run), and the lint checks each caller as a spawner (w6077)',
   'server/spawnThread.ts|cmd': 'the same, on the main thread when the spawn thread is off: its callers fence git (proc.run; w6077)',
   'server/spawnThread.ts|s.cmd': 'an agent host (node and its script), started detached by launchDetached for machine/agentHost.ts launchHost, never git (w6639)',
+  'server/githubStep.ts|process.execPath': 'node running server/deployToken.ts, which reads the vault and starts nothing (readToken, w11642)',
+  'server/githubStep.ts|cmd': "git, from scripts/update-steps.ps1 only: the updater's own fetch and pull in the portal's own checkout, a person's or the updater task's run, in no folder a worker writes and never in the daemon (w11642)",
   'server/rerunGuard.ts|trustedGh(': 'gh (resolved from a trusted PATH, w5542)',
   'machine/ownerSecrets.ts|cmd': 'gh auth token (trustedGh, w5548)',
   'server/workerSsh.ts|csc': 'csc.exe of .NET Framework 4 under %WINDIR%\Microsoft.NET by full path (windowsCsc), building the refusing ssh.exe on Windows (w7344)',
@@ -105,7 +110,6 @@ const NOT_GIT: Record<string, string> = {
   'machine/fenceProbe.ts|cmd': 'the fence probe (sandbox-exec, landlock)',
   'machine/maxEventsFence.ts|cmd': 'the Max events probe (/bin/sh under sandbox-exec or landlock, w5552)',
   'machine/workerCaps.ts|exe': 'the Windows job-object helper (w5554)',
-  'machine/ownTempWin.ts|exe': 'the own-temp launcher\'s check before a start (w11505): it runs cmd.exe, never git',
   'machine/csHelper.ts|csc': 'the .NET Framework\'s csc.exe building a C# helper (w7218): under %SystemRoot%, or the Windows folder System32 is in for the elevated read-log step (w7044 N4)',
   'server/transcriptLabels.ts|exe': 'the label helper setting integrity labels on slot plugins (machine/winLabel.cs, w8730)',
   'machine/readLog.ts|exe': 'the read-log ETW helper, stopping its session (machine/winReadLog.cs, w6599)',

@@ -92,6 +92,10 @@ test('workState: waiting on input, and on whom', () => {
   assert.deepEqual([asked?.state, asked?.why], ['waiting', 'a stopped asking for a decision: "Needs your decision: A or B."']);
   assert.equal(asksAPerson('Merged as #9. Should I also bump the version?'), true);
   assert.equal(asksAPerson('Done: merged as #9, nothing left.'), false);
+  // w11728: a guard's refusal quoted in agy's silent end is no question of the worker's.
+  const silent = "stopped: error_during_execution: (agy ended the turn with no final text after 2 nudges; last guard refusal: this command needs a person's approval)";
+  assert.equal(asksAPerson(silent), false);
+  assert.equal(one(item('w6', { sessionIds: ['a'] }), [session('a', { lastResult: silent })])?.state, 'stalled');
 });
 
 test('w643: Queued is capacity only: queued for capacity, or a message held for a free slot; w9482: not dispatched yet is Queued for the dispatcher', () => {
@@ -179,6 +183,13 @@ test('w643: Blocked names its blocker, for every kind; a message held for its ma
   assert.deepEqual([held?.state, held?.waitsOn], ['blocked', ['lothdesktop']]);
   // Its worker mid-turn on it wins: it is being worked.
   assert.equal(one(item('w9', { status: 'blocked', blocked: cases[0][0], sessionIds: ['a'] }), [session('a', { status: 'running' })])?.state, 'working');
+});
+
+test('w11654: a hold nothing clears by itself says who must clear it', () => {
+  const l = one(item('w9', { status: 'blocked', blocked: { kind: 'lock', ref: 'lothsahn-ffu-steam-setup-go', what: "lothsahn's go", at: ago(48), by: 'dispatcher' } }));
+  const who = item('w9', {}).requestedBy.displayName;
+  assert.deepEqual([l?.state, l?.waitsOn], ['blocked', [`${who}'s orchestrator or the dispatcher to clear lothsahn-ffu-steam-setup-go`]]);
+  assert.match(l!.why, /never clears by itself/);
 });
 
 test('workState: merged, follow-up pending, with the cleanup\'s reason', () => {
@@ -556,6 +567,9 @@ test('w1812: questionShareKey: one declaration is one key; report lines are one 
   const [a, b] = circuits({ notes: [BEN_ANSWER] }, { notes: [{ ...BEN_ANSWER, at: ago(0.5), text: 'and L on the keyboard' }] });
   assert.deepEqual(answerAfter([a, b], Date.parse(ago(6)), ['Ben']), { on: 'w1768', by: 'Ben', at: ago(0.5), note: 'and L on the keyboard' });
   assert.equal(answerAfter([a, b], Date.parse(ago(0.2)), ['Ben']), undefined);
+  // w11569: what the orchestrator answered for them is not their answer, though its name begins with theirs.
+  const [c] = circuits({ needsYou: { key: 'k', kind: 'report', at: ago(5), who: ['Ben Ryding'], to: ['ben'], question: 'Which?', previews: [], prs: [], answered: { at: ago(1), by: "Ben Ryding's orchestrator", orchestrator: true } } }, {});
+  assert.equal(answerAfter([c], Date.parse(ago(6)), ['Ben Ryding']), undefined);
 });
 
 // ---------------------------------------------------------------- w1841: Stalled is only what nothing will move

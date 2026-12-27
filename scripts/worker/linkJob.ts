@@ -28,13 +28,14 @@ import { jobName } from '../../machine/osJob.ts';
 import type { LinkUpdateFlags, LinkUpdateReport } from '../../server/machineProtocol.ts';
 import { linuxControlScript } from '../../server/machineDeployLinux.ts';
 import { macControlScript } from '../../server/machineDeploy.ts';
-import { codeState, daemonLogWatch, putOldCodeBack, restartDaemon, script, shell } from './codeHeal.ts';
+import { codeState, daemonLogWatch, oldCodeProblem, putOldCodeBack, restartDaemon, script, shell } from './codeHeal.ts';
 import { UpdateLockRefused, takeUpdateLock, updateLockModeOf } from './updateLock.ts';
 import * as win from '../../server/machineDeployWin.ts';
 import { jobSection, settingsOfLog, trimLog } from '../../server/updateLog.ts';
 import { SLEEP_DEFER_MS, asleepBeforeStart, awakeClock, powerState } from './sleepAware.ts';
 import { readJson, scrub, updateFiles, writeJson, type UpdateJob } from '../../machine/selfUpdate.ts';
 import { sameCommit, withStandardPaths, type UpdateFlags, type WhoAmI } from './worker.ts';
+import { parseProjectRules } from '../../shared/projectRules.ts';
 
 /**
  * How long the code put back gets to be seen online, and when it is restarted once meanwhile. w7646: a daemon still starting
@@ -61,6 +62,8 @@ export interface JobDeps {
   mayHeal?: boolean;
   /** app -> app.failed, app.old -> app, the daemon restarted (its agents run on). */
   swapBack: () => Promise<void>;
+  /** w11567: why app.old must not run here again (codeHeal.ts oldCodeProblem); default: it may. */
+  oldProblem?: () => Promise<string | undefined>;
   restart: () => Promise<void>;
   /**
    * w6949: the daemon.json an enforcing update replaced (from the machine config file) goes back, with machineConfig warn so
@@ -175,8 +178,17 @@ export async function putBack(job: UpdateJob, d: JobDeps): Promise<Outcome> {
   }
   const now = d.version('app');
   const old = d.version('app.old');
+  /** The code stays: waited for, and restarted once, as a put-back is. */
+  const kept = async (why: string): Promise<Outcome> => {
+    d.say(`\nNOT put back: ${why}.`);
+    const up = !!now && has('app') && (await seenOn(now, d, true));
+    d.say(up ? `The portal sees the daemon online on ${now.slice(0, 12)}.` : 'FAILED: the portal does not see the daemon online, and this job has no code it may put back: it needs an update by hand.');
+    return { ok: false, exit: 1, before: job.before, after: now, ...(up ? {} : { rollback: 'failed' as const }), note: `${up ? `the daemon came online on ${now.slice(0, 9)} later than the installer waited` : 'the new daemon did not come back'}; not put back: ${why}` };
+  };
   const has = d.hasCode ?? ((which: 'app' | 'app.old') => d.version(which) !== undefined);
   if (!has('app') && has('app.old') && old && d.mayHeal !== false) {
+    const no = await d.oldProblem?.();
+    if (no) return kept(no);
     // w7121: app holds no code (two updates overlapped: LothDesktop, 2026-11-29), app.old does: whatever commit it is, it beats none.
     d.say(`\nThe daemon's app folder holds no code (no machine/daemon.ts or VERSION) and app.old holds ${old.slice(0, 12)}: putting it back (app -> app.failed) and restarting the daemon; its agents run on (w7121)...`);
     try {
@@ -203,6 +215,8 @@ The code is ${job.commit.slice(0, 12)} before and after (a settings update): not
     return { ok: false, exit: 1, before: job.before, after: now, note: up ? `the daemon came online on ${job.commit.slice(0, 9)} later than the installer waited (a settings update: no code to put back)` : `a settings update on ${job.commit.slice(0, 9)}: its daemon did not come online within ${Math.round(PUT_BACK.busyMs / 60_000)} min (the machine's daemon log says why); no code to put back` };
   }
   if (job.commit && sameCommit(now, job.commit) && prev && sameCommit(old, prev)) {
+    const no = await d.oldProblem?.();
+    if (no) return kept(no);
     d.say(`\nPutting ${prev.slice(0, 12)} back (app.old; the new code goes to app.failed) and restarting the daemon; its agents run on...`);
     try {
       await d.swapBack();
@@ -346,7 +360,11 @@ export function updateFlagsOf(source: string, f: LinkUpdateFlags): UpdateFlags {
     ...(f.readLog === 'off' || f.readLog === 'warn' ? { readLog: f.readLog } : {}),
     ...(f.editorGitPackages === 'off' || f.editorGitPackages === 'warn' || f.editorGitPackages === 'on' ? { editorGitPackages: f.editorGitPackages } : {}),
     ...(f.slotFence === 'off' || f.slotFence === 'warn' || f.slotFence === 'on' ? { slotFence: f.slotFence } : {}),
+    // w11556: one project's rules; anything that is not exactly the form is dropped.
+    ...(parseProjectRules(f.projectRules) ? { projectRules: f.projectRules } : {}),
     ...(f.ownTemp === 'off' || f.ownTemp === 'warn' || f.ownTemp === 'on' ? { ownTemp: f.ownTemp } : {}),
+    ...(f.sandboxRootLock === 'off' || f.sandboxRootLock === 'warn' || f.sandboxRootLock === 'on' ? { sandboxRootLock: f.sandboxRootLock } : {}),
+    ...(f.ffuSlotsLock === 'off' || f.ffuSlotsLock === 'warn' || f.ffuSlotsLock === 'on' ? { ffuSlotsLock: f.ffuSlotsLock } : {}),
     ...(f.slotClaudeHome === 'off' || f.slotClaudeHome === 'warn' || f.slotClaudeHome === 'on' ? { slotClaudeHome: f.slotClaudeHome } : {}),
     ...(f.ffuSlotLease === 'off' || f.ffuSlotLease === 'on' || f.ffuSlotLease === 'start' ? { ffuSlotLease: f.ffuSlotLease } : {}),
     ...(f.ffuCacheShare === 'off' || f.ffuCacheShare === 'cargo' || f.ffuCacheShare === 'on' ? { ffuCacheShare: f.ffuCacheShare } : {}),
@@ -399,6 +417,7 @@ function realDeps(job: UpdateJob, say: (l: string) => void): JobDeps {
       const out = await putOldCodeBack(job.appDir, job.service, platform);
       if (out) say(out);
     },
+    oldProblem: () => oldCodeProblem(job.appDir),
     restart,
     restoreSettings: () => restoreDaemonJsonBefore(job.appDir),
     async view() {

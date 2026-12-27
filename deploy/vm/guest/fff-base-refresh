@@ -11,13 +11,15 @@ install -d -m 0755 /run/fff
 exec 9>"/run/fff/base-refresh.lock"
 flock -n 9 || { log "a refresh is already running"; exit 0; }
 if [ -d "$BASE_PATH/.git" ]; then
-  as_fff git -C "$BASE_PATH" fetch --prune --quiet origin
+  github_step "base: fetch" as_fff git -C "$BASE_PATH" fetch --prune --quiet origin
   if [ -n "$(as_fff git -C "$BASE_PATH" status --porcelain --untracked-files=no)" ]; then
     warn "the base clone has modified files; HEAD left where it is"
   else
     as_fff git -C "$BASE_PATH" checkout --quiet --detach "origin/$BASE_BRANCH"
     log "base clone at $(as_fff git -C "$BASE_PATH" log -1 --format='%h %cr')"
   fi
+elif [ -e "$FFF_ROOT/data/base-clone-none.json" ]; then
+  log "no hub base clone, on purpose (fffctl base-clone restore brings it back)"
 else
   log "no hub base clone at $BASE_PATH (fffctl base-clone)"
 fi

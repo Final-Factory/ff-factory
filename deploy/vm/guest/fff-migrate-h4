@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # fff-migrate-h4 (w8946, H4 PR 7; made safe to retry by w9964): root VM wrapper for the Final Factory ->
-# /p/final-factory/ cell migration. Exposed via `fffctl migrate-h4 <dry-run|status|apply|rehearse-rollback|rollback|check-reports|restore-reports|check-files|copy-files|undo-copy-files|help> [options]`.
+# /p/final-factory/ cell migration. Exposed via `fffctl migrate-h4 <dry-run|status|apply|rehearse-rollback|rollback|check-reports|restore-reports|check-files|copy-files|undo-copy-files|free-originals|check-chats|restore-chats|undo-restore-chats|help> [options]`.
 #
 #   fff-migrate-h4 dry-run [--port N] [--public-url URL] [--agy-owner hub|final-factory]
-#                          [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes M]
+#                          [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes M]
 #       Safe on a live portal (changes no live file). Runs every check the apply makes before it changes anything
 #       (the same function the apply's pre-flight runs, w9964): options, public URL, tools, `fff-cell check` (the
 #       port no other cell holds, the URL, an existing cell config's port), leftover cell data, the hub secret, the
@@ -17,7 +17,11 @@
 #       Read-only: the last result (data/migrate-h4.result.json), any pending request, fff-migrate-h4.service /
 #       fff-portal.service / fff-cell@final-factory.service states, and the watchdog pause state.
 #   fff-migrate-h4 apply [--port N] [--public-url URL] [--agy-owner hub|final-factory]
-#                        [--backup-target TARGET] [--backup-dir DIR] [--by LOGIN] [--no-wait]
+#                        [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] [--by LOGIN] [--no-wait]
+#       --computers (w11545): what happens to each computer the project had, every one named: "beast=12/6,lothlaptop=out"
+#       is at most 12 agents with 6 kept for it, and one left with the main portal; "none" leaves them all there. The dry
+#       run and the apply refuse without it and name the computers. The split queues them for the cell, and the portal
+#       connects each at its next hello. The result and status name those still missing ("complete": false until then).
 #       Without --port: the cell's recorded port, else the lowest port no cell holds (`fff-cell free-port`). A --port
 #       another cell holds is refused with the free one named.
 #       --no-wait: runs the pre-flight checks, writes data/migrate-h4.request and starts fff-migrate-h4.service (the
@@ -29,6 +33,8 @@
 #       Safe on a live portal (w11547): copies the hub's and the cell's data into a scratch folder (writes capped like the
 #       dry run's), runs the rollback's join there, verifies the joined vault, and prints the counts, the request and
 #       report ids both sides gave out with their new ids, and why it would refuse. Never contents. Removes the copies.
+#       It copies neither attachments nor report media, so it says nothing about those: after free-originals --apply only
+#       the cell has them, and the real rollback copies them back, which takes the disk space that freed.
 #   fff-migrate-h4 check-reports
 #   fff-migrate-h4 restore-reports --by LOGIN
 #       Both on a live portal (w11551, server/h4Reports.ts): the split sent the main portal's own reports to the cell.
@@ -44,13 +50,32 @@
 #       attachments in within a minute. It has the cell's running portal stop its clean-up of them first, or copies nothing.
 #       undo-copy-files takes the copies back and puts those settings back. Files from a backup go into
 #       data/h4-recovered/{uploads,attachments} first, laid out as in data/.
-#   fff-migrate-h4 rollback [--restore-backup DIR] [--by LOGIN] [--no-wait]
+#   fff-migrate-h4 free-originals
+#   fff-migrate-h4 free-originals --apply --plan ID --by LOGIN [--batches N]
+#       On a live portal (w11564, w11651, server/h4FreeOriginals.ts): the chat pictures, attachments and report media both
+#       portals have, which are on the disk twice. Alone it reads both files of each, compares their SHA-256, says how much
+#       would be freed and what stays and why, lists identical chats (never deleted), and writes only that list, a plan with an
+#       id. --apply DELETES the main portal's files of that plan, one batch (1 GB or 2,000 files) unless --batches says more,
+#       each pair read again first; it stops at the first that is not as planned. data/h4-duplicates/removed.jsonl names
+#       every one. Only the cell has them then.
+#   fff-migrate-h4 check-chats [--missing]
+#   fff-migrate-h4 restore-chats --by LOGIN
+#   fff-migrate-h4 undo-restore-chats --by LOGIN
+#       All on a live portal (w11564, server/h4Chats.ts): the chats Final Factory's own portal deleted since the split, from
+#       the split's off-VM backup, with the pictures Final Factory's data names that neither portal has any more. Only that
+#       archive's data/transcripts and data/uploads are listed, and only the files to restore are read out of it. check-chats counts them and writes nothing (--missing names them); restore-chats adds them, never over a
+#       chat or a picture that is there. It refuses while the cell's config.json does not turn its guard's deleting off
+#       (dataGuard.deleteChats false), when the archive is not the one the split made (SHA-256), and when the disk is short.
+#       undo-restore-chats takes back the ones that say what they said then (the cell's data/h4-chats-restored.json).
+#   fff-migrate-h4 rollback [--restore-backup DIR [--without-freed-files]] [--by LOGIN] [--no-wait]
 #       --no-wait: writes data/migrate-h4.request (action=rollback, using --join) and starts fff-migrate-h4.service, which
 #       runs the same join on copies first and stops nothing when that refuses.
 #       Without --no-wait: requires both fff-portal.service and fff-cell@final-factory.service stopped. Archives
 #       final-factory cell, runs h4FinalFactoryCell.ts --join, restores fff:fff ownership, verifies hub vault. After a
 #       run that was cut off it first puts back the undo snapshot that run left.
 #       --restore-backup DIR puts back DIR instead: everything BOTH sides wrote since that backup is lost.
+#       After free-originals deleted files it refuses, for it does not bring those back: a plain rollback does.
+#       --without-freed-files restores all the same; they are then only in the archived cell's folder.
 #   fff-migrate-h4 after-stop
 #       fff-migrate-h4.service's ExecStopPost (w9971): when the service ended without success and its exit trap never
 #       recorded the failure (a SIGKILL), starts fff-portal.service (or keeps it held when data/migrate-h4.mutating
@@ -116,11 +141,15 @@ REQ_ERR=""
 STAGE=idle
 PAUSED_BY_US=0
 PORTAL_STOPPED_BY_US=0
+CELL_STOPPED_BY_US=0 # a rollback request stopped a cell that ran on whole data: a failure starts it again
+CELL_ARCHIVED_BY_US=0 # the rollback archived the cell's record: a failure takes that back
 PORTAL_STOPPED_EPOCH=""
 PORTAL_BACK_EPOCH=""
 CELL_REC_NEW=0
 CELL_ROOT_NEW=0
 SPLIT_STARTED=0
+WAIT_HELD=0   # 1 while a rollback holds the portal and has changed nothing yet (w11656)
+HELD_BEFORE=0 # 1 when an earlier run left the portal held and its snapshot could not be put back: only a rollback that ends well lets it start
 UNDO_DIR=""
 WATCHING_LIVE=0 # 1 while the new cell is watched with the portal already back
 UNDO_RESULT=""
@@ -142,19 +171,29 @@ low_prio() {
 # at full speed anyway: in the 2026-12-19 and 2026-12-21 dry runs that flush filled the disk queue, the portal's own file
 # writes waited behind it (its event loop blocked 22 s, then 33 s), fff-health restarted it and the stop took two minutes
 # (w8946). So these run in a transient systemd scope whose writes to the disk of $FFF_ROOT are capped (cgroup v2 io.max,
-# which covers the kernel's writeback of the scope's dirty pages too). H4_COPY_WRITE_MBPS=0 turns the cap off.
+# which covers the kernel's writeback of the scope's dirty pages too). H4_COPY_WRITE_MBPS=0 turns that cap off.
+# The scope has a memory cap of its own too (w11564): a command the ops worker runs otherwise counts against that worker's
+# OPS_MEMORY_MAX, and on 2026-12-26 a check that outgrew it took the worker's whole process with it, twice.
 H4_COPY_WRITE_MBPS=${H4_COPY_WRITE_MBPS:-40}
 SYSTEMD_RUN=${FFF_SYSTEMD_RUN:-systemd-run}
-# capped CMD...: CMD at low_prio, its disk writes capped at H4_COPY_WRITE_MBPS MB/s when systemd runs the VM. Only the copy
-# check uses it, never a step while the portal is stopped (a cap there would only lengthen the downtime).
+# The files and reports commands: check-files took 337 MB on test data of the live size (1,200 histories, 7 GB unpacked).
+FILES_MEMORY_MAX=1G
+# The copy check's steps: the join holds both sides of one history whole.
+COPY_CHECK_MEMORY_MAX=3G
+# capped MEMORY CMD...: CMD at low_prio in a scope of its own when systemd runs the VM: at most MEMORY, and its disk writes
+# capped at H4_COPY_WRITE_MBPS MB/s. Only for work beside a running portal, never a step while the portal is stopped (a cap
+# there would only lengthen the downtime).
 capped() {
-  if [[ $H4_COPY_WRITE_MBPS =~ ^[1-9][0-9]*$ ]] && command -v "$SYSTEMD_RUN" >/dev/null 2>&1 &&
-    { [ -n "${FFF_SYSTEMD_RUN:-}" ] || [ -d /run/systemd/system ]; }; then
-    low_prio "$SYSTEMD_RUN" --scope --quiet --collect -p IOAccounting=yes -p MemoryAccounting=yes \
-      -p "IOWriteBandwidthMax=$FFF_ROOT ${H4_COPY_WRITE_MBPS}M" -- "$@"
-  else
-    low_prio "$@"
+  local mem=$1 rc=0 props=(-p IOAccounting=yes -p MemoryAccounting=yes)
+  shift
+  if command -v "$SYSTEMD_RUN" >/dev/null 2>&1 && { [ -n "${FFF_SYSTEMD_RUN:-}" ] || [ -d /run/systemd/system ]; }; then
+    props+=(-p "MemoryMax=$mem")
+    if [[ $H4_COPY_WRITE_MBPS =~ ^[1-9][0-9]*$ ]]; then props+=(-p "IOWriteBandwidthMax=$FFF_ROOT ${H4_COPY_WRITE_MBPS}M"); fi
+    low_prio "$SYSTEMD_RUN" --scope --quiet --collect "${props[@]}" -- "$@" || rc=$?
+    [ "$rc" -ne 137 ] || log "$1 was killed: most likely it needed more than its $mem of memory"
+    return "$rc"
   fi
+  low_prio "$@"
 }
 
 is_gnu_tar() { tar --version 2>/dev/null | grep -qi 'gnu tar'; }
@@ -333,13 +372,30 @@ check_fail() {
 
 # preflight_checks PORT URL TARGET DIR: every check the apply can fail on that needs no change, each logged PASS or
 # FAIL, counted in CHECK_FAILS. PORT and URL are already resolved (URL may be empty: that is a FAIL here).
+# check_computers LIST: what happens to each computer the project had; refuses a list that leaves one out (w11545).
+check_computers() { (cd "$CURRENT" && node server/h4Computers.ts check "$FFF_ROOT" "$1" 2>&1); }
+
+# computers_now: JSON of which computers given to the project have reached its portal, or null when it cannot be read.
+computers_now() {
+  local out
+  if out=$(cd "$CURRENT" && node server/h4Computers.ts now "$FFF_ROOT" "$FF_CELL_ROOT" 2>/dev/null) && jq -e . >/dev/null 2>&1 <<<"$out"; then printf '%s\n' "$out"; else echo null; fi
+}
+
+# computers_line JSON: the same in a line.
+computers_line() {
+  jq -r 'if . == null then "unknown (the records could not be read)"
+    elif .given == 0 then "none was given to the project: its agents have no computer (assign them on the Projects page)"
+    else "\(.connected | length) of \(.given) connected" + (if (.waiting | length) > 0 then "; NOT COMPLETE, waiting for " + ([.waiting[] | "\(.id) (\(.why))"] | join(", ")) else "" end) end' <<<"$1"
+}
+
 preflight_checks() {
-  local port=$1 url=$2 target=$3 dir=$4 out f sec probe free_kb need_kb parts=()
+  local port=$1 url=$2 target=$3 dir=$4 computers=$5 out f sec probe free_kb need_kb parts=()
   # Tools the apply runs.
-  for f in "$CURRENT/server/h4FinalFactoryCell.ts" "$CURRENT/server/vaultCli.ts"; do
+  for f in "$CURRENT/server/h4FinalFactoryCell.ts" "$CURRENT/server/h4Computers.ts" "$CURRENT/server/vaultCli.ts"; do
     if [ -f "$f" ]; then check_pass "release has ${f#"$CURRENT"/}"; else check_fail "release lacks $f"; fi
   done
   if command -v node >/dev/null 2>&1; then check_pass "node on PATH"; else check_fail "node is not on PATH"; fi
+  if out=$(check_computers "$computers"); then check_pass "$out"; else check_fail "computers: $out"; fi
   for f in fff-cell fff-agent-views; do
     if [ -x "$FFF_LIB/$f" ]; then check_pass "$FFF_LIB/$f"; else check_fail "$FFF_LIB/$f is missing"; fi
   done
@@ -363,6 +419,10 @@ preflight_checks() {
     check_fail "the hub already carries the H4 marker data/h4-final-factory-cell.md: the split was applied (roll back first)"
   else
     check_pass "hub not split yet"
+  fi
+  # The split copies the hub's clone of the game repo into the cell (h4FinalFactoryCell.ts); w11649 removed it on purpose.
+  if [ -e "$DATA/base-clone-none.json" ] && [ ! -e "$FFF_ROOT/base/.git" ]; then
+    check_fail "the hub has no clone of the game repo to give the cell: fffctl base-clone restore --by ben|lothsahn first"
   fi
   # The hub's secret for the cell: an earlier try's is reused (idempotent); fff-cell copy_secret refuses anything else.
   sec=$FFF_ROOT/secrets/cells/$FF_CELL_ID
@@ -430,7 +490,7 @@ snapshot_copy() {
   while IFS= read -r w; do [ -z "$w" ] || tar_warn+=("$w"); done < <(tar_gnu_warnings)
   set +o pipefail
   low_prio tar -C "$root" ${tar_warn[@]+"${tar_warn[@]}"} "${excludes[@]}" -cf - "${snap_parts[@]}" |
-    capped tar -C "$dest" -xf -
+    capped "$COPY_CHECK_MEMORY_MAX" tar -C "$dest" -xf -
   snap_rc=("${PIPESTATUS[@]}")
   set -o pipefail
   # GNU tar exits 1 when a live file changes or vanishes mid-snapshot; >= 2 or extract failure is fatal (w9538).
@@ -471,7 +531,7 @@ rollback_trial() {
   snapshot_copy "$FFF_ROOT" "$DRY_RUN_SCRATCH/hub" || return 0
   snapshot_copy "$FF_CELL_ROOT" "$DRY_RUN_SCRATCH/ff-cell" || return 0
   t0=$(now_epoch)
-  out=$(cd "$CURRENT" && capped node server/h4FinalFactoryCell.ts --join "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --on-copy 2>&1) || rc=$?
+  out=$(cd "$CURRENT" && capped "$COPY_CHECK_MEMORY_MAX" node server/h4FinalFactoryCell.ts --join "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --on-copy 2>&1) || rc=$?
   printf '%s\n' "$out"
   if [ "$rc" -ne 0 ]; then check_fail "rollback trial: the join refused or failed on the copies (exit $rc): $(printf '%s\n' "$out" | tail -n 1)"; return 0; fi
   check_pass "rollback trial: both sides join on the copies ($(($(now_epoch) - t0))s, writes capped; the real one is not)"
@@ -488,7 +548,7 @@ rollback_trial() {
 COPY_SPLIT_SEC=0
 COPY_VERIFY_SEC=0
 copy_check() {
-  local port=$1 agy_owner=$2 t0 cell_kb free_kb rc
+  local port=$1 agy_owner=$2 computers=$3 t0 cell_kb free_kb rc
   rm -rf "${FFF_H4_LEGACY_SCRATCH:-/var/tmp/fff-h4-dryrun}"
   # Scratch lives under $FFF_ROOT (main /srv disk and inside fff-ops@.service's ReadWritePaths), never /var/tmp
   # (a 16 MB tmpfs under fff-ops@.service).
@@ -499,7 +559,7 @@ copy_check() {
   snapshot_copy "$FFF_ROOT" "$DRY_RUN_SCRATCH/hub" || return 0
   t0=$(now_epoch)
   rc=0
-  (cd "$CURRENT" && capped node server/h4FinalFactoryCell.ts "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --apply --on-copy --port "$port" --agy-owner "$agy_owner") || rc=$?
+  (cd "$CURRENT" && capped "$COPY_CHECK_MEMORY_MAX" node server/h4FinalFactoryCell.ts "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --apply --on-copy --port "$port" --agy-owner "$agy_owner" --computers "$computers") || rc=$?
   COPY_SPLIT_SEC=$(($(now_epoch) - t0))
   if [ "$rc" -ne 0 ]; then check_fail "copy check: the split failed on the copy (exit $rc)"; return 0; fi
   check_pass "copy check: split on the copy (${COPY_SPLIT_SEC}s, writes capped)"
@@ -522,7 +582,7 @@ copy_check() {
     check_fail "disk: ${free_kb:-?} KB free under $FFF_ROOT; the cell takes $cell_kb KB (want twice that, $att_kb KB for attachments and 2 GB)"
   fi
   rc=0
-  (cd "$CURRENT" && capped node server/h4FinalFactoryCell.ts --join "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --on-copy) || rc=$?
+  (cd "$CURRENT" && capped "$COPY_CHECK_MEMORY_MAX" node server/h4FinalFactoryCell.ts --join "$DRY_RUN_SCRATCH/hub" "$DRY_RUN_SCRATCH/ff-cell" --on-copy) || rc=$?
   (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$DRY_RUN_SCRATCH/hub/config/config.json low_prio node server/vaultCli.ts verify --file "$DRY_RUN_SCRATCH/hub/data/vault.json") || rc=$?
   if [ "$rc" -ne 0 ]; then check_fail "copy check: the --join round trip failed"; return 0; fi
   check_pass "copy check: --join round trip"
@@ -634,8 +694,30 @@ link_copy() {
   if cp --version >/dev/null 2>&1; then cp -al -- "$1" "$2"; else cp -Rp -- "$1" "$2"; fi
 }
 
+# mv_as SRC DST: SRC becomes DST itself, never something inside a folder DST that was made meanwhile (w11656).
+mv_as() {
+  if mv --version >/dev/null 2>&1; then mv -T -- "$1" "$2"; else mv -- "$1" "$2"; fi # macOS (the unit tests) has no -T
+}
+
+# drop_undo DIR: a snapshot no longer wanted. It loses its name first, so one cut off half deleted is never put back (w11656).
+drop_undo() {
+  local gone=${1/.h4-undo./.h4-gone.}
+  [ -d "$1" ] && [ "$gone" != "$1" ] || return 0
+  mv_as "$1" "$gone" || return 1
+  rm -rf -- "$gone"
+}
+
+# undo_ok DIR: the marker is fff's to write, so what it names is a snapshot only when it is one of root's own folders right
+# in $FFF_ROOT (w11656): no "..", no link.
+undo_ok() {
+  local name=${1#"$FFF_ROOT"/.h4-undo.}
+  [ "$name" != "$1" ] && [[ $name =~ ^[A-Za-z0-9]+$ ]] && [ ! -L "$1" ] && [ -d "$1" ] || return 1
+  [ "${FFF_TEST_NOROOT:-}" = 1 ] || [ "$(stat -c %u -- "$1")" = 0 ]
+}
+
 take_undo() {
   local p
+  rm -rf -- "$FFF_ROOT"/.h4-gone.* # what a drop_undo that was cut off left
   UNDO_DIR=$(mktemp -d "$FFF_ROOT/.h4-undo.XXXXXX")
   chmod 0700 "$UNDO_DIR"
   for p in "${UNDO_PARTS[@]}"; do
@@ -644,15 +726,75 @@ take_undo() {
   log "undo: hard-link snapshot of the hub's ${UNDO_PARTS[*]} in $UNDO_DIR"
 }
 
+# undo_lock SECONDS: one process at a time moves config/ and data/ (w11656). It ends with the process that took it.
+undo_lock() {
+  command -v flock >/dev/null 2>&1 || return 0 # the unit tests on macOS
+  install -d -m 0755 "$RUN_DIR"
+  exec 8>"$RUN_DIR/migrate-h4-undo.lock"
+  flock -w "$1" 8
+}
+undo_unlock() { exec 8>&-; }
+
+# keep_freed_log: free-originals may have written its log since the snapshot was taken: put back, the hub must still know what
+# went. Before the moves, so that a cut-off leaves the log in both or in the one still to be put back; a hard link, so that a
+# full disk does not stop it.
+keep_freed_log() {
+  local freed="$DATA/h4-duplicates/removed.jsonl" dir="$UNDO_DIR/data/h4-duplicates" live p base into="" rel=""
+  [ -d "$UNDO_DIR/data" ] && [ -s "$freed" ] || return 0
+  if [ -L "$freed" ]; then warn "undo: $freed is a link, not the list free-originals writes: left with the split's data"; return 0; fi
+  if [ -L "$dir" ]; then
+    # A link made by hand (w11656): the log goes to the same real place in the snapshot, or stays where it is when that is
+    # outside what is put back. Where the snapshot has no such place, a folder takes the link's.
+    live=$(cd -P -- "$DATA/h4-duplicates" && pwd -P) || return 1
+    for p in "${UNDO_PARTS[@]}"; do
+      base=$(cd -P -- "$FFF_ROOT/$p" 2>/dev/null && pwd -P) || continue
+      case "$live" in "$base"/*) into=$UNDO_DIR/$p rel=${live#"$base"/} ;; esac
+    done
+    [ -n "$into" ] || return 0
+    if base=$(cd -P -- "$into" 2>/dev/null && pwd -P) && [ "$(cd -P -- "$into/$rel" 2>/dev/null && pwd -P)" = "$base/$rel" ]; then
+      dir=$into/$rel
+    else
+      rm -f -- "$dir" || return 1
+    fi
+  fi
+  if [ ! -d "$dir" ]; then
+    mkdir -- "$dir" && chown --reference="${freed%/*}" -- "$dir" && chmod --reference="${freed%/*}" -- "$dir" || return 1
+  fi
+  if [ -L "$dir/removed.jsonl" ] || [ ! -s "$dir/removed.jsonl" ]; then ln -f -- "$freed" "$dir/removed.jsonl" || return 1; return 0; fi
+  merge_freed_log "$freed" "$dir"
+}
+
+# merge_freed_log LOG DIR: the lines of LOG that DIR/removed.jsonl lacks are added to it, and none it has is lost (w11656): a
+# backup's older log may be the live one. Always a new file: the old one can have other hard links. Never through a link: root
+# would copy a file only it may read into one the portal's account reads.
+merge_freed_log() {
+  local log=$1 dir=$2 new rc=0
+  [ ! -L "$log" ] && [ ! -L "$dir/removed.jsonl" ] || return 1
+  new=$(mktemp "$UNDO_DIR/freed.XXXXXX") || return 1
+  LC_ALL=C grep -avxFf "$dir/removed.jsonl" -- "$log" >"$new.more" || rc=$?
+  [ "$rc" -le 1 ] || return 1
+  if [ -s "$new.more" ]; then
+    awk 1 "$dir/removed.jsonl" "$new.more" >"$new" || return 1 # awk ends a last line that was cut off
+    chown --reference="$dir/removed.jsonl" -- "$new" && chmod --reference="$dir/removed.jsonl" -- "$new" || return 1
+    mv_as "$new" "$dir/removed.jsonl" || return 1
+  fi
+  rm -f -- "$new" "$new.more"
+}
+
 # put_hub_back: the hub's config/ and data/ as they were before the split (the split's are kept in $UNDO_DIR/*.failed).
 put_hub_back() {
   local p
   [ -n "$UNDO_DIR" ] && [ -d "$UNDO_DIR" ] || return 1
+  undo_lock 60 || return 1
+  keep_freed_log || return 1
+  mark_join_undo || warn "undo: $UNDO_DIR got no marker: until this ends, only $HOLD_FILE holds the portal"
   for p in "${UNDO_PARTS[@]}"; do
     [ -e "$UNDO_DIR/$p" ] || continue
-    if [ -e "$FFF_ROOT/$p" ]; then mv -- "$FFF_ROOT/$p" "$UNDO_DIR/$p.failed" || return 1; fi
-    mv -- "$UNDO_DIR/$p" "$FFF_ROOT/$p" || return 1
+    if [ -e "$FFF_ROOT/$p" ]; then mv_as "$FFF_ROOT/$p" "$UNDO_DIR/$p.failed" || return 1; fi
+    [ "$p" != data ] || test_hang_between_moves
+    mv_as "$UNDO_DIR/$p" "$FFF_ROOT/$p" || return 1
   done
+  undo_unlock
   # The join also writes outside those two (home, agents, review, secrets): its own journal takes that back (w11547).
   if compgen -G "$FFF_ROOT/.h4-join-*" >/dev/null; then
     (cd "$CURRENT" && node server/h4FinalFactoryCell.ts --join-undo "$FFF_ROOT" --snapshot "$UNDO_DIR") || return 1
@@ -660,26 +802,137 @@ put_hub_back() {
   log "undo: the hub's ${UNDO_PARTS[*]} are back as before the split (the split's kept in $UNDO_DIR/*.failed)"
 }
 
-# hold_portal ACTION: the marker on /srv first (synced), then the hold, so a SIGKILL or a reboot leaves the portal held.
+# mark_join_undo: the snapshot has no marker, so with it back the portal could start while --join-undo still works outside
+# config/ and data/ (w11656). Then it gets one, which holds the portal until that is done too (finish_join_undo after a kill).
+# A hard link of the live marker first: a full disk does not stop it.
+mark_join_undo() {
+  if ! compgen -G "$FFF_ROOT/.h4-join-*" >/dev/null || [ ! -d "$UNDO_DIR/data" ] || [ -e "$UNDO_DIR/data/$MARK_NAME" ]; then return 0; fi
+  if [ "$(marked_undo)" = "$UNDO_DIR" ] && ln -- "$MARK_FILE" "$UNDO_DIR/data/$MARK_NAME"; then return 0; fi
+  marker_json rollback "$UNDO_DIR" >"$UNDO_DIR/marker.new" || return 1
+  chmod 0644 "$UNDO_DIR/marker.new"
+  mv_as "$UNDO_DIR/marker.new" "$UNDO_DIR/data/$MARK_NAME" && sync "$UNDO_DIR/data/$MARK_NAME"
+}
+
+# finish_join_undo: a put-back killed in --join-undo has the hub's config/ and data/ back, not yet what the join wrote
+# outside them (w11656). The join's journal names the snapshot it ran on; taking back twice does nothing the second time.
+finish_join_undo() {
+  local d snap
+  for d in "$FFF_ROOT"/.h4-join-*; do
+    [ -f "$d/journal.json" ] && [ ! -L "$d" ] && [ ! -L "$d/journal.json" ] || continue
+    snap=$(jq -r 'select(.phase != "undone") | .snapshot // ""' "$d/journal.json" 2>/dev/null) || snap=""
+    undo_ok "$snap" && [ ! -e "$snap/data" ] && [ -d "$snap/data.failed" ] || continue
+    log "rollback: a put-back was cut off before the join's files outside config/ and data/ were taken back: doing that first"
+    (cd "$CURRENT" && node server/h4FinalFactoryCell.ts --join-undo "$FFF_ROOT" --snapshot "$snap") || fail_req "could not take back what the join of $snap wrote"
+  done
+  # A put-back cut off after its last step, before the marker went: all is back, only the hold is left.
+  snap=$(marked_undo)
+  if undo_ok "$snap" && [ ! -e "$snap/data" ] && [ -d "$snap/data.failed" ] && [ -f "$DATA/vault.json" ]; then
+    release_portal
+    [ -f "$DATA/h4-final-factory-cell.md" ] || OLD_UNDO_WHOLE=1
+  fi
+}
+
+# Test hook (w11656, never set in a unit): stop between the two moves of data/, for the test's SIGKILL.
+test_hang_between_moves() {
+  [ -n "${FFF_H4_TEST_HANG_MOVES:-}" ] || return 0
+  touch "$FFF_H4_TEST_HANG_MOVES"
+  sleep 60 8>&-
+}
+
+# recover_cut_put_back: a put-back killed between its two moves of data/ leaves none (w11656): the half-changed one, marker and
+# all, is $UNDO_DIR/data.failed and the snapshot is $UNDO_DIR/data; no other moment leaves both. The first move is taken back, so the marker is live again
+# and finish_old_undo goes on as after any other cut. fff-portal.service's ExecCondition keeps the portal held meanwhile.
+recover_cut_put_back() {
+  local d found=() aside
+  [ ! -e "$DATA/vault.json" ] || return 0
+  undo_lock 5 || die "another fff-migrate-h4 is putting the hub's data back: try again when it has ended"
+  if [ ! -e "$DATA/vault.json" ]; then
+    for d in "$FFF_ROOT"/.h4-undo.*; do
+      if ! undo_ok "$d" || [ -L "$d/data" ] || [ ! -f "$d/data/vault.json" ] || [ -L "$d/data.failed" ] || [ ! -d "$d/data.failed" ]; then continue; fi
+      found+=("$d")
+    done
+    [ "${#found[@]}" -le 1 ] || die "$DATA is gone and more than one snapshot may hold it (${found[*]}): put the right data.failed back as $DATA by hand"
+    if [ "${#found[@]}" -eq 1 ]; then
+      # A message to the dispatcher may have made the folder again: kept beside, never written over.
+      if [ -e "$DATA" ] || [ -L "$DATA" ]; then
+        aside=$(mktemp -d "$FFF_ROOT/.h4-stray-data.XXXXXX")
+        mv_as "$DATA" "$aside/data"
+        log "undo: $DATA was made again without the portal's data: kept in $aside"
+      fi
+      mv_as "${found[0]}/data.failed" "$DATA"
+      install -d -m 0755 "$RUN_DIR"
+      touch "$HOLD_FILE"
+      # The marker can be missing (a full disk): without it finish_old_undo would not know the snapshot.
+      if [ "$(marked_undo)" != "${found[0]}" ]; then
+        marker_json rollback "${found[0]}" | data_write "$MARK_NAME"
+        sync "$MARK_FILE" 2>/dev/null || sync
+      fi
+      log "undo: a put-back was cut off between its two moves: ${found[0]}/data.failed is $DATA again, held, for the rollback to finish"
+    fi
+  fi
+  undo_unlock
+}
+
+# hold_portal ACTION [waiting]: the marker on /srv first (synced), then the hold, so a SIGKILL or a reboot leaves the portal held.
 # The undo snapshot is taken before, so putting the hub back removes the marker with the split's data/.
+# "waiting": nothing is changed yet and there is no snapshot (a rollback waits for a deletion), so there is nothing to put back.
+# It keeps what the next run cannot see any more: whether the cell ran, and whether the hub is whole with nothing to join.
 hold_portal() {
-  jq -n --arg action "$1" --arg by "${REQ_BY:-root}" --arg since "$(date -u +%FT%TZ)" --arg undo "$UNDO_DIR" \
-    '{action: $action, by: $by, since: $since, undo: $undo}' | data_write "$MARK_NAME"
+  marker_json "$1" "$UNDO_DIR" "${2:-}" | data_write "$MARK_NAME"
   sync "$MARK_FILE" 2>/dev/null || sync
   install -d -m 0755 "$RUN_DIR"
   touch "$HOLD_FILE"
 }
+# marker_json ACTION UNDO [waiting]: what the marker says.
+marker_json() {
+  jq -n --argjson waiting "$([ "${3:-}" = waiting ] && echo true || echo false)" --arg action "$1" --arg by "${REQ_BY:-root}" --arg since "$(date -u +%FT%TZ)" --arg undo "$2" \
+    --argjson cell "$([ "$CELL_STOPPED_BY_US" = 1 ] && echo true || echo false)" --argjson whole "$([ "$OLD_UNDO_WHOLE" = 1 ] && echo true || echo false)" \
+    '{action: $action, by: $by, since: $since, undo: $undo} + (if $waiting then {waiting: true, cellRan: $cell, whole: $whole} else {} end)'
+}
+# marked_undo: the snapshot the live marker names, or nothing.
+marked_undo() { if [ -f "$MARK_FILE" ] && [ ! -L "$MARK_FILE" ]; then jq -r '.undo // ""' "$MARK_FILE" 2>/dev/null || true; fi; }
+# waiting_says KEY: a rollback that was cut off while it waited left KEY true.
+waiting_says() { waiting_mark && jq -e --arg k "$1" '.[$k] == true' "$MARK_FILE" >/dev/null 2>&1; }
+# waiting_mark: the marker is one of a rollback that was cut off while it waited.
+waiting_mark() { [ -f "$MARK_FILE" ] && [ ! -L "$MARK_FILE" ] && jq -e '.waiting == true and .undo == ""' "$MARK_FILE" >/dev/null 2>&1; }
 release_portal() { rm -f "$HOLD_FILE" "$MARK_FILE"; }
+
+# wait_media_locks: until nothing deletes files of either portal (server/mediaLock.ts). free-originals looks for the hold
+# before each batch, so the one under way is its last.
+# pid_there: a process has that number (macOS, the unit tests, has no /proc).
+pid_there() { if [ -d /proc/self ]; then [ -d "/proc/$1" ]; else kill -0 "$1" 2>/dev/null; fi; }
+wait_media_locks() {
+  local f pid began now until=$(($(date +%s) + ${FFF_MEDIA_WAIT:-600}))
+  for f in "$DATA/media-deletion.lock" "$FF_CELL_ROOT/data/media-deletion.lock"; do
+    while [ -f "$f" ]; do
+      pid=$(jq -r '.pid // empty' "$f" 2>/dev/null) || pid=""
+      if ! [[ $pid =~ ^[0-9]+$ ]] || ! pid_there "$pid"; then break; fi
+      # Another process may have its number by now.
+      began=$(jq -r '.began // empty' "$f" 2>/dev/null) || began=""
+      now=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f20) || now=""
+      [ -z "$began" ] || [ "$began" = "$now" ] || break
+      [ "$(date +%s)" -lt "$until" ] || die "$f: $(jq -r '.who // "something"' "$f" 2>/dev/null) (pid $pid) still deletes files: roll back after it"
+      sleep "${FFF_MEDIA_POLL:-2}"
+    done
+  done
+}
+
+# refuse_freed: a backup does not bring back what free-originals deleted here.
+refuse_freed() {
+  [ ! -s "$DATA/h4-duplicates/removed.jsonl" ] ||
+    die "free-originals deleted files here that only $FF_CELL_ROOT still has (data/h4-duplicates/removed.jsonl names them), and --restore-backup does not bring them back: use a plain rollback, or add --without-freed-files and keep $FF_CELL_ROOT"
+}
 
 # ---- commands ----
 
 cmd_dry_run() {
-  local port="" url_given="" agy_owner=hub target="" dir="fff-h4-backups" measure_min=0 url t_start snar0="" w
+  local port="" url_given="" agy_owner=hub computers="" target="" dir="fff-h4-backups" measure_min=0 url t_start snar0="" w
   while [ $# -gt 0 ]; do
     case "$1" in
       --port) port=${2:-}; shift ;;
       --public-url) url_given=${2:-}; shift ;;
       --agy-owner) agy_owner=${2:-}; shift ;;
+      --computers) computers=${2:-}; shift ;;
       --backup-target) target=${2:-}; shift ;;
       --backup-dir) dir=${2:-}; shift ;;
       --measure-minutes) measure_min=${2:-}; shift ;;
@@ -710,8 +963,8 @@ cmd_dry_run() {
     low_prio tar -C "$FFF_ROOT" ${tar_warn[@]+"${tar_warn[@]}"} --listed-incremental="$snar0" "${BACKUP_EXCLUDES[@]}" -cf /dev/null ${parts[@]+"${parts[@]}"} || true
   fi
   log "dry-run: checks the apply makes before it changes anything (port $port, agy-owner $agy_owner, backup ${target:-fff-backup})"
-  preflight_checks "$port" "$url" "$target" "$dir"
-  copy_check "$port" "$agy_owner"
+  preflight_checks "$port" "$url" "$target" "$dir" "$computers"
+  copy_check "$port" "$agy_owner" "$computers"
 
   measure_downtime "$t_start" "$measure_min" "$snar0" "$target"
   if [ "$CHECK_FAILS" -gt 0 ]; then
@@ -794,12 +1047,12 @@ cmd_reports() {
   [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): finish or undo that first"
   [ "$what" = check ] || [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): restore the reports after it"
   if [ "$what" = check ]; then
-    (cd "$CURRENT" && node server/h4Reports.ts "$FFF_ROOT" "$FF_CELL_ROOT")
+    (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4Reports.ts "$FFF_ROOT" "$FF_CELL_ROOT")
     log "check-reports: nothing was written"
     return 0
   fi
   log "restore-reports: by $by"
-  (cd "$CURRENT" && node server/h4Reports.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply)
+  (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4Reports.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply)
   log "restore-reports: done; the portal shows them after its next start (every deploy starts it)"
 }
 
@@ -819,11 +1072,101 @@ cmd_files() {
   [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): finish or undo that first"
   [ "$what" = check ] || [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): run $name after it"
   [ "$what" = check ] || log "$name: by $by"
-  (cd "$CURRENT" && low_prio node server/h4CopyFiles.ts "$FFF_ROOT" "$FF_CELL_ROOT" ${flag[@]+"${flag[@]}"})
+  (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4CopyFiles.ts "$FFF_ROOT" "$FF_CELL_ROOT" ${flag[@]+"${flag[@]}"})
   case "$what" in
     check) log "check-files: nothing was written" ;;
     *) log "$name: done; Final Factory's portal takes the attachments' part in within a minute" ;;
   esac
+}
+
+# cmd_free (w11564, w11651): the files both portals have. Lists them in a plan; with --apply it deletes the main portal's of one.
+cmd_free() {
+  local plan="" by="" batches=1 usage="free-originals [--apply --plan ID --by LOGIN [--batches N]]"
+  [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): finish or undo that first"
+  if [ $# -eq 0 ]; then
+    (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4CopyFiles.ts "$FFF_ROOT" "$FF_CELL_ROOT" --originals)
+    log "free-originals: nothing was deleted; the plan's id is in the answer"
+    return 0
+  fi
+  { [ $# -eq 5 ] || [ $# -eq 7 ]; } && [ "$1" = --apply ] && [ "$2" = --plan ] && [ "$4" = --by ] || die "$usage"
+  plan=$3 by=$5
+  [[ $plan =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ && $by =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "$usage"
+  if [ $# -eq 7 ]; then
+    [ "$6" = --batches ] && [[ $7 =~ ^[1-9][0-9]{0,3}$ ]] || die "$usage"
+    batches=$7
+  fi
+  [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): run free-originals after it"
+  log "free-originals: deleting $batches batch(es) of plan $plan, by $by"
+  (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4CopyFiles.ts "$FFF_ROOT" "$FF_CELL_ROOT" --free-originals "$plan" "$by" "$batches") || die "free-originals: stopped; see above, and data/h4-duplicates/removed.jsonl for what went"
+  log "free-originals: done; the attachments' files go with the main portal's next hourly clean-up"
+}
+
+# archive_part N: the path of the split's off-VM backup part N on its machine, under the home there; checked, as it goes into
+# the command that machine's shell runs.
+archive_part() {
+  local p
+  p=$(jq -r --argjson n "$1" '.backup.parts[$n].path // empty' "$RES_FILE")
+  [[ $p == \~/* ]] || die "the split's backup part $1 has no path under the home of its machine"
+  (validate_backup_dir "${p#\~/}") >/dev/null 2>&1 || die "the split's backup part $1 has an odd path"
+  echo "$p"
+}
+
+# cmd_chats check|restore|undo (w11564): Final Factory's chats its own portal deleted, from the split's off-VM backup.
+cmd_chats() {
+  local what=$1 name=$1-chats by="" flag=() target="" count=0 i p sha got
+  shift
+  [ "$what" != undo ] || name=undo-restore-chats
+  if [ "$what" = check ]; then
+    [ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$1" = --missing ]; } || die "check-chats [--missing]"
+    flag=("$@")
+  else
+    [ $# -eq 2 ] && [ "$1" = --by ] && [[ $2 =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "$name --by LOGIN"
+    by=$2
+  fi
+  [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): finish or undo that first"
+  [ "$what" = check ] || [ ! -e "$REQ_FILE" ] || die "a migration is asked for ($REQ_FILE): run $name after it"
+  chats_js() { (cd "$CURRENT" && capped "$FILES_MEMORY_MAX" node server/h4Chats.ts "$FFF_ROOT" "$FF_CELL_ROOT" "$@"); }
+  if [ "$what" = undo ]; then
+    log "$name: by $by"
+    chats_js --undo
+    return 0
+  fi
+  if [ "$(jq -r '.backup.kind // empty' "$RES_FILE" 2>/dev/null)" = ssh-tar-incremental ]; then
+    target=$(jq -r '.backup.target // empty' "$RES_FILE")
+    count=$(jq -r '.backup.parts | length' "$RES_FILE")
+  fi
+  [ -n "$target" ] && [ "$count" -gt 0 ] || die "$RES_FILE names no off-VM backup of the split"
+  validate_backup_target "$target"
+  # Root's own, 0700, on the disk the chats go to; on_exit removes it.
+  DRY_RUN_SCRATCH=$(mktemp -d "$FFF_ROOT/.h4-dryrun.XXXXXX")
+  for ((i = 0; i < count; i++)); do
+    p=$(archive_part "$i")
+    # The names of its chats and pictures and no others leave that machine; the last line says the archive was read to its end.
+    ssh_as_fff "$target" "{ tar -tvzf $p && echo whole-archive; } | grep -e ' data/transcripts/' -e ' data/uploads/' -e '^whole-archive\$'" >"$DRY_RUN_SCRATCH/$i.list" </dev/null ||
+      die "$name: could not list $target:$p"
+    [ "$(tail -n 1 "$DRY_RUN_SCRATCH/$i.list")" = whole-archive ] || die "$name: $target:$p could not be read to its end"
+  done
+  if [ "$what" = check ]; then
+    chats_js --check "$DRY_RUN_SCRATCH" ${flag[@]+"${flag[@]}"}
+    log "check-chats: nothing was written"
+    return 0
+  fi
+  log "$name: by $by"
+  chats_js --plan "$DRY_RUN_SCRATCH"
+  for ((i = 0; i < count; i++)); do
+    [ -e "$DRY_RUN_SCRATCH/$i.names" ] || continue
+    p=$(archive_part "$i")
+    sha=$(jq -r --argjson n "$i" '.backup.parts[$n].sha256 // empty' "$RES_FILE")
+    got=$(ssh_as_fff "$target" "sha256sum $p 2>/dev/null || shasum -a 256 $p" </dev/null | awk '{print $1}') || got=""
+    [ -n "$sha" ] && [ "$got" = "$sha" ] || die "$name: $target:$p is not the archive the split made (sha256 ${got:-unread}): nothing was restored"
+    install -d -m 0700 "$DRY_RUN_SCRATCH/$i"
+    log "$name: reading $(wc -l <"$DRY_RUN_SCRATCH/$i.names" | tr -d ' ') file(s) out of $target:$p"
+    # Unpacked there into a folder of its own, removed at the end, as a Mac's tar and GNU tar both can.
+    ssh_as_fff "$target" "umask 077; d=\$(mktemp -d) || exit 1; trap 'rm -rf \"\$d\"' EXIT; trap 'exit 1' HUP INT TERM; mkdir \"\$d/o\" && cat >\"\$d/n\" && tar -xzf $p -C \"\$d/o\" -T \"\$d/n\" && tar -C \"\$d/o\" -cf - data" <"$DRY_RUN_SCRATCH/$i.names" |
+      tar -C "$DRY_RUN_SCRATCH/$i" --no-same-owner -xf - || die "$name: the files did not come out of $target:$p: nothing was restored"
+  done
+  chats_js --apply "$DRY_RUN_SCRATCH" --by "$by"
+  log "$name: done; undo-restore-chats --by LOGIN takes them back"
 }
 
 cmd_status() {
@@ -845,6 +1188,7 @@ cmd_status() {
   else
     echo "last result: none"
   fi
+  [ ! -d "$FF_CELL_ROOT/data" ] || echo "computers now: $(computers_line "$(computers_now)")"
 }
 
 # resolve_apply_port PORT: PORT, or the picked one; refuses a port another cell holds, naming the free one.
@@ -861,7 +1205,7 @@ resolve_apply_port() {
 
 # apply_core PORT URL AGY: the cut-over itself, portal stopped. Sets the trap's state as it goes.
 apply_core() {
-  local port=$1 public_url=$2 agy_owner=$3 sec mem
+  local port=$1 public_url=$2 agy_owner=$3 computers=$4 sec mem
   STAGE=provision
   rm -f "$DATA/alive.json"
   [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ] || CELL_REC_NEW=1
@@ -881,10 +1225,10 @@ apply_core() {
   "$FFF_LIB/fff-cell" create "$FF_CELL_ID" --port "$port" --name "Final Factory" --public-url "$public_url" --copy-vault-key --memory-max "$mem" --no-start
   STAGE=undo-snapshot
   take_undo
+  SPLIT_STARTED=1 # before the marker names the snapshot: a TERM in between puts it back and lets the portal go
   hold_portal apply
-  SPLIT_STARTED=1
   STAGE="split"
-  (cd "$CURRENT" && node server/h4FinalFactoryCell.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply --port "$port" --public-url "$public_url" --agy-owner "$agy_owner")
+  (cd "$CURRENT" && node server/h4FinalFactoryCell.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply --port "$port" --public-url "$public_url" --agy-owner "$agy_owner" --computers "$computers")
   STAGE=verify
   [ "${FFF_TEST_NOROOT:-}" = 1 ] || chown -R "fff-$FF_CELL_ID:fff-$FF_CELL_ID" "$FF_CELL_ROOT"
   [ "${FFF_TEST_NOROOT:-}" = 1 ] || chown -R "$FFF_USER:$FFF_USER" "$FFF_ROOT/config" "$FFF_ROOT/data"
@@ -896,12 +1240,13 @@ apply_core() {
 }
 
 cmd_apply() {
-  local port="" url_given="" public_url agy_owner=hub backup_target="" backup_dir="fff-h4-backups" by="" no_wait=0
+  local port="" url_given="" public_url agy_owner=hub computers="" out backup_target="" backup_dir="fff-h4-backups" by="" no_wait=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --port) port=${2:-}; shift ;;
       --public-url) url_given=${2:-}; shift ;;
       --agy-owner) agy_owner=${2:-}; shift ;;
+      --computers) computers=${2:-}; shift ;;
       --backup-target) backup_target=${2:-}; shift ;;
       --backup-dir) backup_dir=${2:-}; shift ;;
       --by) by=${2:-}; shift ;;
@@ -910,6 +1255,7 @@ cmd_apply() {
     esac
     shift
   done
+  [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): roll it back first (fffctl migrate-h4 rollback --by ben)"
   validate_agy_owner "$agy_owner"
   [ -z "$backup_target" ] || validate_backup_target "$backup_target"
   validate_backup_dir "$backup_dir"
@@ -920,12 +1266,12 @@ cmd_apply() {
 
   if [ "$no_wait" = 1 ]; then
     # The checks that need no copy run here too, so a bad request is refused before the service ever starts.
-    preflight_checks "$port" "$public_url" "$backup_target" "$backup_dir"
+    preflight_checks "$port" "$public_url" "$backup_target" "$backup_dir" "$computers"
     [ "$CHECK_FAILS" -eq 0 ] || die "apply refused: $CHECK_FAILS check(s) failed, the first: $CHECK_FIRST (run fffctl migrate-h4 dry-run)"
     jq -n --arg action "apply" --argjson port "$port" --arg publicUrl "$public_url" \
-      --arg agyOwner "$agy_owner" --arg backupTarget "$backup_target" --arg backupDir "$backup_dir" \
+      --arg agyOwner "$agy_owner" --arg computers "$computers" --arg backupTarget "$backup_target" --arg backupDir "$backup_dir" \
       --arg by "${by:-root}" --arg requestedAt "$(date -u +%FT%TZ)" \
-      '{action: $action, port: $port, publicUrl: $publicUrl, agyOwner: $agyOwner, backupTarget: $backupTarget, backupDir: $backupDir, by: $by, requestedAt: $requestedAt}' |
+      '{action: $action, port: $port, publicUrl: $publicUrl, agyOwner: $agyOwner, computers: $computers, backupTarget: $backupTarget, backupDir: $backupDir, by: $by, requestedAt: $requestedAt}' |
       data_write migrate-h4.request
     sc start --no-block fff-migrate-h4.service
     echo "H4 apply requested (port=$port, agy_owner=$agy_owner, backup_target=${backup_target:-fff-backup}, by=${by:-root}): fff-migrate-h4.service will re-run the checks and the split on a copy, send the first backup pass while the portal runs, then pause the watchdog, stop the portal, send the final pass, split into /p/$FF_CELL_ID, start fff-cell@$FF_CELL_ID.service and fff-portal.service, and resume the watchdog. Check progress with: fffctl migrate-h4 status"
@@ -933,11 +1279,12 @@ cmd_apply() {
   fi
 
   ! sc is-active --quiet fff-portal.service || die "stop fff-portal.service before running fff-migrate-h4 apply"
+  out=$(check_computers "$computers") || die "computers: $out"
   if [ -n "$backup_target" ]; then
     backup_first "$backup_target" "$backup_dir"
     backup_final "$backup_target" "$backup_dir"
   fi
-  apply_core "$port" "$public_url" "$agy_owner"
+  apply_core "$port" "$public_url" "$agy_owner" "$computers"
   DONE_OK=1
 }
 
@@ -952,7 +1299,7 @@ finish_old_undo() {
   [ -f "$MARK_FILE" ] && [ ! -L "$MARK_FILE" ] || return 0
   old=$(jq -r '.undo // ""' "$MARK_FILE" 2>/dev/null || true)
   action=$(jq -r '.action // ""' "$MARK_FILE" 2>/dev/null || true)
-  case "$old" in "$FFF_ROOT"/.h4-undo.*) ;; *) return 0 ;; esac
+  undo_ok "$old" || return 0
   # Both parts must still be in it: a put-back that stopped between them leaves one, and then a person decides.
   [ -d "$old/data" ] || return 0
   if [ ! -d "$old/config" ] && [ ! -d "$old/config.failed" ]; then return 0; fi
@@ -963,26 +1310,36 @@ finish_old_undo() {
   done
   # Should this put-back fail, the exit trap tries it once more and else keeps the portal held.
   UNDO_DIR=$old
+  HELD_BEFORE=0
   SPLIT_STARTED=1
   put_hub_back || fail_req "could not put back $old"
   UNDO_DIR=""
   SPLIT_STARTED=0
   OLD_UNDO_DIR=$old
-  release_portal
+  # A marker the snapshot itself had is of a run before that one: it stays.
+  older_mark "$old" || release_portal
   if [ ! -f "$DATA/h4-final-factory-cell.md" ]; then OLD_UNDO_WHOLE=1; fi
 }
 
+# older_mark UNDO: after a put-back of UNDO, the live marker is one that was there before that run.
+older_mark() { [ -e "$MARK_FILE" ] && [ "$(marked_undo)" != "$1" ]; }
+
 cmd_rollback() {
-  local backup_dir="" by="" no_wait=0
+  local backup_dir="" by="" no_wait=0 without_freed=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --restore-backup) backup_dir=${2:-}; shift ;;
+      --restore-backup) backup_dir=${2:-}; [ -n "$backup_dir" ] || die "--restore-backup needs a folder"; shift ;;
+      --without-freed-files) without_freed=1 ;;
       --by) by=${2:-}; shift ;;
       --no-wait) no_wait=1 ;;
       *) die "unknown option $1" ;;
     esac
     shift
   done
+  # Before anything is stopped, archived or written (w11656).
+  [ -z "$backup_dir" ] || [ -d "$backup_dir/data" ] || die "backup directory $backup_dir/data not found"
+  recover_cut_put_back
+  [ -d "$DATA" ] || die "$DATA is gone and no snapshot of a cut-off run holds it: put it back first"
   if [ "$no_wait" = 1 ]; then
     [ -z "$backup_dir" ] || die "--restore-backup is not allowed with --no-wait (uses --join)"
     jq -n --arg action "rollback" --arg by "${by:-root}" --arg requestedAt "$(date -u +%FT%TZ)" \
@@ -993,22 +1350,46 @@ cmd_rollback() {
     return 0
   fi
 
+  [ -z "$backup_dir" ] || [ "$without_freed" = 1 ] || refuse_freed
+  [ -z "$backup_dir" ] || [ ! -L "$DATA/h4-duplicates/removed.jsonl" ] || die "$DATA/h4-duplicates/removed.jsonl is a link, not the list free-originals writes: look at it first"
   ! sc is-active --quiet fff-portal.service || die "stop fff-portal.service before rollback"
   ! sc is-active --quiet "fff-cell@$FF_CELL_ID.service" || die "stop fff-cell@$FF_CELL_ID.service before rollback"
   rm -f "$DATA/alive.json" "$FF_CELL_ROOT/data/alive.json" # both services are stopped (checked above)
   STAGE=rollback-finish-undo
+  if [ -e "$MARK_FILE" ]; then HELD_BEFORE=1; fi # should this step fail
+  finish_join_undo
   finish_old_undo
+  # The marker is fff's to write: a hub that says it is split is never taken for whole.
+  if waiting_says whole && [ ! -e "$DATA/h4-final-factory-cell.md" ]; then OLD_UNDO_WHOLE=1; fi
+  if [ -e "$MARK_FILE" ] && ! waiting_mark; then HELD_BEFORE=1; else HELD_BEFORE=0; fi
+  # Hold, wait, then the snapshot (w11656): free-originals looks for the marker before each batch, so the one under way is its
+  # last, and nothing deletes a file while the snapshot links it. The snapshot is without our marker, as if taken before it.
+  STAGE=rollback-wait-deletion
+  WAIT_HELD=1
+  [ "$HELD_BEFORE" = 1 ] || hold_portal rollback waiting
+  wait_media_locks
+  # Again: the batch waited for may have been the first.
+  [ -z "$backup_dir" ] || [ "$without_freed" = 1 ] || refuse_freed
   STAGE=rollback-undo-snapshot
   take_undo
-  hold_portal rollback
+  [ "$HELD_BEFORE" = 1 ] || rm -f "$UNDO_DIR/data/$MARK_NAME"
+  # Before the marker names the snapshot (w11656): from then on a failure puts it back, never deletes it.
   SPLIT_STARTED=1
+  WAIT_HELD=0
+  hold_portal rollback
   STAGE=rollback
+  # Again: putting an older snapshot back above may have moved it.
+  [ -z "$backup_dir" ] || [ -d "$backup_dir/data" ] || die "backup directory $backup_dir/data not found"
   if [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ]; then
+    CELL_ARCHIVED_BY_US=1
     "$FFF_LIB/fff-cell" archive "$FF_CELL_ID"
   fi
   if [ -n "$backup_dir" ]; then
-    [ -d "$backup_dir/data" ] || die "backup directory $backup_dir/data not found"
+    # The backup's own list of what free-originals deleted is older: the live one goes on (w11656).
+    local freed=$DATA/h4-duplicates/removed.jsonl
+    [ ! -s "$freed" ] || cp -L -- "$freed" "$UNDO_DIR/freed.live"
     cp -a "$backup_dir/data/." "$FFF_ROOT/data/"
+    if [ -s "$UNDO_DIR/freed.live" ]; then merge_freed_log "$UNDO_DIR/freed.live" "$DATA/h4-duplicates"; fi
     [ ! -f "$backup_dir/config/config.json" ] || cp -a "$backup_dir/config/config.json" "$FFF_ROOT/config/config.json"
     rm -f "$FFF_ROOT/data/h4-final-factory-cell.md"
   elif [ "$OLD_UNDO_WHOLE" = 1 ]; then
@@ -1021,7 +1402,7 @@ cmd_rollback() {
   [ "${FFF_TEST_NOROOT:-}" = 1 ] || chown -R "$FFF_USER:$FFF_USER" "${owned[@]}"
   (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$FFF_ROOT/config/config.json node server/vaultCli.ts verify --file "$FFF_ROOT/data/vault.json")
   release_portal
-  [ -z "$OLD_UNDO_DIR" ] || rm -rf "$OLD_UNDO_DIR"
+  [ -z "$OLD_UNDO_DIR" ] || drop_undo "$OLD_UNDO_DIR" || warn "could not delete $OLD_UNDO_DIR"
   log "rollback: hub restored; start fff-portal.service"
   DONE_OK=1
 }
@@ -1047,7 +1428,7 @@ on_exit() {
   [ -z "$DRY_RUN_SCRATCH_SNAR" ] || rm -f "$DRY_RUN_SCRATCH_SNAR"
   [ -z "$BACKUP_WORK" ] || rm -rf "$BACKUP_WORK"
   if [ "$DONE_OK" = 1 ]; then
-    [ -z "$UNDO_DIR" ] || rm -rf "$UNDO_DIR"
+    [ -z "$UNDO_DIR" ] || drop_undo "$UNDO_DIR"
     exit "$rc"
   fi
   # The cell failed (or the watch was cut short) with the portal already back: nothing is put back, the snapshot is kept.
@@ -1060,7 +1441,7 @@ on_exit() {
     exit "$rc"
   fi
   # Nothing of the cut-over began (dry run, status, help, no request, a check refused): nothing to put back.
-  if [ -z "$REQ_ACTION" ] && [ "$SPLIT_STARTED" = 0 ] && [ "$CELL_REC_NEW" = 0 ]; then exit "$rc"; fi
+  if [ -z "$REQ_ACTION" ] && [ "$SPLIT_STARTED" = 0 ] && [ "$WAIT_HELD" = 0 ] && [ "$CELL_REC_NEW" = 0 ]; then exit "$rc"; fi
   [ "$rc" -ne 0 ] || rc=1
   log "migrate-h4: failed at stage $STAGE (exit $rc): putting things back"
   if [ "$SPLIT_STARTED" = 1 ]; then
@@ -1070,20 +1451,32 @@ on_exit() {
     if [ "$REQ_ACTION" = apply ] || [ "$CELL_REC_NEW" = 1 ]; then sc stop "fff-cell@$FF_CELL_ID.service" >/dev/null 2>&1; fi
     if put_hub_back; then
       restored=yes
-      release_portal
+      ! older_mark "$UNDO_DIR" || HELD_BEFORE=1
+      [ "$HELD_BEFORE" = 1 ] || release_portal
       UNDO_RESULT="hub config/ and data/ put back from $UNDO_DIR"
-      if [ "$REQ_ACTION" = rollback ]; then
-        # The rollback archived the cell: bring it back as it was (fff-cell create repairs and starts it).
-        local cport
-        cport=$(jq -r '.port // empty' "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" 2>/dev/null)
-        [ -z "$cport" ] || "$FFF_LIB/fff-cell" create "$FF_CELL_ID" --port "$cport" || warn "could not restart cell $FF_CELL_ID after the failed rollback"
-      fi
     else
       restored=failed
       hold_portal "$REQ_ACTION" || touch "$HOLD_FILE" # the marker too, whatever the half-done put-back moved
       UNDO_RESULT="could NOT put the hub back from ${UNDO_DIR:-no snapshot}: the portal stays held ($HOLD_FILE): roll back (fffctl migrate-h4 rollback) or put $UNDO_DIR back by hand"
       log "ERROR: $UNDO_RESULT"
     fi
+  elif [ "$WAIT_HELD" = 1 ]; then
+    # Nothing was changed yet: only the hold and a snapshot that may be half made go.
+    [ "$HELD_BEFORE" = 1 ] || release_portal
+    [ -z "$UNDO_DIR" ] || drop_undo "$UNDO_DIR"
+    UNDO_RESULT="nothing had been changed yet"
+  fi
+  if [ "$HELD_BEFORE" = 1 ]; then
+    touch "$HOLD_FILE"
+    UNDO_RESULT="$UNDO_RESULT; the portal stays held, as an earlier run left it ($MARK_FILE)"
+  fi
+  # The rollback stopped the cell and may have archived it: back as it was (fff-cell create repairs it, and starts it). One that
+  # did not run before, or that a cut-off split left half made, is not started (w11656).
+  if { [ "$CELL_STOPPED_BY_US" = 1 ] || [ "$CELL_ARCHIVED_BY_US" = 1 ]; } && [ "$restored" != failed ]; then
+    local cport nostart=()
+    [ "$CELL_STOPPED_BY_US" = 1 ] || nostart=(--no-start)
+    cport=$(jq -r '.port // empty' "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" 2>/dev/null)
+    [ -z "$cport" ] || "$FFF_LIB/fff-cell" create "$FF_CELL_ID" --port "$cport" ${nostart[@]+"${nostart[@]}"} || warn "could not bring cell $FF_CELL_ID back after the failed rollback"
   fi
   if [ "$CELL_REC_NEW" = 1 ] && [ "$REQ_ACTION" != rollback ] && [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ]; then
     "$FFF_LIB/fff-cell" archive "$FF_CELL_ID" || warn "could not archive cell $FF_CELL_ID made by this run"
@@ -1094,7 +1487,7 @@ on_exit() {
   local start_portal=0
   if [ "$PORTAL_STOPPED_BY_US" = 1 ]; then start_portal=1; fi
   # The split stopped the portal itself only in a request run; the direct apply leaves it to whoever stopped it.
-  if [ "$restored" = failed ]; then start_portal=0; fi
+  if [ "$restored" = failed ] || [ "$HELD_BEFORE" = 1 ]; then start_portal=0; fi
   if [ "$start_portal" = 1 ]; then
     log "migrate-h4: starting fff-portal.service again"
     if sc start fff-portal.service && wait_url_healthy fff-portal.service "$FFF_PORT" "${FFF_H4_HEALTH_TIMEOUT_SEC:-60}"; then
@@ -1111,7 +1504,7 @@ on_exit() {
     watchdog=resumed
     log "migrate-h4: watchdog resumed ($PAUSE_FILE removed)"
   fi
-  [ "$restored" != failed ] || portal=held
+  if [ "$restored" = failed ] || [ "$HELD_BEFORE" = 1 ]; then portal=held; fi
   if [ -n "$REQ_ACTION" ]; then
     write_result false failed "${REQ_ERR:-failed with exit $rc at stage $STAGE (see fffctl logs migrate-h4)}" \
       "$(jq -nc --arg r "$restored" --arg p "$portal" --arg w "$watchdog" --arg u "$UNDO_RESULT" \
@@ -1128,6 +1521,8 @@ on_exit() {
 cmd_after_stop() {
   local result=${SERVICE_RESULT:-success} state why
   [ "$result" != success ] || return 0
+  # In a subshell, so that a refusal ends only this step.
+  (recover_cut_put_back) || warn "after-stop: $DATA is not back"
   if [ ! -f "$RES_FILE" ] || [ -L "$RES_FILE" ]; then return 0; fi
   state=$(jq -r '.state // ""' "$RES_FILE" 2>/dev/null || true)
   if [ "$state" != running ]; then
@@ -1138,7 +1533,13 @@ cmd_after_stop() {
   if [ -e "$MARK_FILE" ]; then
     install -d -m 0755 "$RUN_DIR"
     touch "$HOLD_FILE"
-    why="$why; live data may be half changed, so the portal is HELD: roll back (fffctl migrate-h4 rollback --by ben), or put back the undo snapshot the marker names ($(jq -r '.undo // "none"' "$MARK_FILE" 2>/dev/null)), or fffctl start once the data is known to be good"
+    if waiting_mark; then
+      why="$why; it was still waiting for a deletion or taking its snapshot, so the hub's data is whole, but both portals are down and the main one is HELD: roll back again (fffctl migrate-h4 rollback --by ben)"
+      # Only a cell that ran before: one a cut-off split left half made must not start.
+      if waiting_says cellRan; then why="$why, or start fff-cell@$FF_CELL_ID.service and then fffctl start"; else why="$why; do not start fff-cell@$FF_CELL_ID.service, its data may be half made"; fi
+    else
+      why="$why; live data may be half changed, so the portal is HELD: roll back (fffctl migrate-h4 rollback --by ben)$(snap=$(marked_undo); [ -z "$snap" ] || [ ! -d "$snap/data" ] || echo ", or put back the undo snapshot the marker names ($snap)"), or fffctl start once the data is known to be good"
+    fi
   else
     log "after-stop: no split had started; starting fff-portal.service again"
     sc start --no-block fff-portal.service || warn "could not start fff-portal.service; the watchdog tries next"
@@ -1157,9 +1558,10 @@ cmd_after_stop() {
 }
 
 cmd_run_request() {
+  recover_cut_put_back
   [ ! -L "$REQ_FILE" ] || { rm -f "$REQ_FILE"; die "migrate-h4.request is a symbolic link: refused"; }
   [ -f "$REQ_FILE" ] || { log "run-request: no $REQ_FILE; nothing to do"; return 0; }
-  local req_json port public_url agy_owner backup_target backup_dir out
+  local req_json port public_url agy_owner computers backup_target backup_dir out
   req_json=$(cat "$REQ_FILE")
   rm -f "$REQ_FILE"
   REQ_STARTED=$(date -u +%FT%TZ)
@@ -1171,9 +1573,11 @@ cmd_run_request() {
 
   case "$REQ_ACTION" in
     apply)
+      [ ! -e "$MARK_FILE" ] || fail_req "a migration stopped half way ($MARK_FILE): roll it back first (fffctl migrate-h4 rollback --by ben)"
       port=$(jq -r '.port // empty' <<<"$req_json")
       public_url=$(jq -r '.publicUrl // ""' <<<"$req_json")
       agy_owner=$(jq -r '.agyOwner // "hub"' <<<"$req_json")
+      computers=$(jq -r '.computers // ""' <<<"$req_json")
       backup_target=$(jq -r '.backupTarget // ""' <<<"$req_json")
       backup_dir=$(jq -r '.backupDir // "fff-h4-backups"' <<<"$req_json")
       [ -z "$port" ] || [[ $port =~ ^[0-9]{2,5}$ ]] || fail_req "invalid port in request: $port"
@@ -1184,10 +1588,10 @@ cmd_run_request() {
       public_url=$(public_url_for "$public_url")
 
       # 1. While the portal still runs: every check, then the split on a copy (zero downtime when either fails).
-      preflight_checks "$port" "$public_url" "$backup_target" "$backup_dir"
+      preflight_checks "$port" "$public_url" "$backup_target" "$backup_dir" "$computers"
       [ "$CHECK_FAILS" -eq 0 ] || fail_req "pre-flight: $CHECK_FAILS check(s) failed, the first: $CHECK_FIRST"
       STAGE=copy-check
-      copy_check "$port" "$agy_owner"
+      copy_check "$port" "$agy_owner" "$computers"
       [ "$CHECK_FAILS" -eq 0 ] || fail_req "pre-flight: $CHECK_FIRST"
       rm -rf "$DRY_RUN_SCRATCH"
       DRY_RUN_SCRATCH=""
@@ -1216,7 +1620,7 @@ cmd_run_request() {
       STAGE="port-recheck"
       out=$("$FFF_LIB/fff-cell" check "$FF_CELL_ID" --port "$port" --public-url "$public_url" 2>&1) || fail_req "port re-check: ${out##*ERROR: }"
 
-      apply_core "$port" "$public_url" "$agy_owner"
+      apply_core "$port" "$public_url" "$agy_owner" "$computers"
 
       STAGE=start-cell
       log "run-request: enabling and starting fff-cell@$FF_CELL_ID.service"
@@ -1251,18 +1655,22 @@ cmd_run_request() {
       WATCHING_LIVE=0
       STAGE="done"
       DONE_OK=1
-      local extra
-      extra=$(jq -nc --argjson peak "$WATCH_PEAK_MB" --argjson cap "$WATCH_CAP_MB" --argjson watched "$WATCH_TOTAL" --argjson port "$port" --arg publicUrl "$public_url" --arg agyOwner "$agy_owner" \
+      # w11545: a computer can take hours (one asleep, or on a version that cannot yet), so the ones still missing are no
+      # failure, but the move is not complete without them.
+      local extra comps
+      comps=$(computers_now)
+      extra=$(jq -nc --argjson computers "$comps" --argjson peak "$WATCH_PEAK_MB" --argjson cap "$WATCH_CAP_MB" --argjson watched "$WATCH_TOTAL" --argjson port "$port" --arg publicUrl "$public_url" --arg agyOwner "$agy_owner" \
         --arg cellHealth "$cell_health" --arg hubHealth "$hub_health" \
-        '{port: $port, publicUrl: $publicUrl, agyOwner: $agyOwner, cellWatch: {seconds: $watched, peakMb: $peak, capMb: $cap, restarts: 0}, cellHealth: ($cellHealth | fromjson? // $cellHealth), hubHealth: ($hubHealth | fromjson? // $hubHealth)}')
+        '{complete: ($computers != null and ($computers.waiting | length) == 0), computers: $computers, port: $port, publicUrl: $publicUrl, agyOwner: $agyOwner, cellWatch: {seconds: $watched, peakMb: $peak, capMb: $cap, restarts: 0}, cellHealth: ($cellHealth | fromjson? // $cellHealth), hubHealth: ($hubHealth | fromjson? // $hubHealth)}')
       write_result true "done" "" "$extra"
-      log "run-request: H4 apply complete and healthy (portal down $((PORTAL_BACK_EPOCH - PORTAL_STOPPED_EPOCH))s)"
+      log "run-request: H4 apply done and healthy (portal down $((PORTAL_BACK_EPOCH - PORTAL_STOPPED_EPOCH))s); computers: $(computers_line "$comps")"
       ;;
 
     rollback)
       # The same join on copies while both portals run, so a refusal costs no downtime (w11547). Not when a cut-off run left
-      # the hub held: its live data is half changed, and the rollback puts its snapshot back first.
-      if [ ! -e "$MARK_FILE" ]; then
+      # the hub held: its live data is half changed, and the rollback puts its snapshot back first. One cut off while it only
+      # waited left the data whole: tried on copies again, unless there is nothing to join.
+      if [ ! -e "$MARK_FILE" ] || { waiting_mark && ! waiting_says whole; }; then
         STAGE=rollback-trial
         log "run-request: the join on copies first, while both portals run"
         rollback_trial
@@ -1276,6 +1684,12 @@ cmd_run_request() {
       log "run-request: stopping fff-portal.service and fff-cell@$FF_CELL_ID.service"
       PORTAL_STOPPED_BY_US=1
       PORTAL_STOPPED_EPOCH=$(now_epoch)
+      if [ -e "$MARK_FILE" ]; then
+        HELD_BEFORE=1
+        if waiting_says cellRan; then CELL_STOPPED_BY_US=1; fi
+      else
+        case "$(unit_get "fff-cell@$FF_CELL_ID.service" ActiveState)" in active | activating | reloading) CELL_STOPPED_BY_US=1 ;; esac
+      fi
       sc stop fff-portal.service || true
       sc stop "fff-cell@$FF_CELL_ID.service" || true
       ! sc is-active --quiet fff-portal.service || fail_req "fff-portal.service is still active after stop"
@@ -1342,6 +1756,10 @@ case "${1:-help}" in
   check-files) shift; cmd_files check "$@" ;;
   copy-files) shift; cmd_files copy "$@" ;;
   undo-copy-files) shift; cmd_files undo "$@" ;;
+  free-originals) shift; cmd_free "$@" ;;
+  check-chats) shift; cmd_chats check "$@" ;;
+  restore-chats) shift; cmd_chats restore "$@" ;;
+  undo-restore-chats) shift; cmd_chats undo "$@" ;;
   run-request) shift; cmd_run_request "$@" ;;
   after-stop) shift; cmd_after_stop "$@" ;;
   -h | --help | help) usage ;;

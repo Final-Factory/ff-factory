@@ -39,6 +39,7 @@
  * cargo home another slot builds with. `where` and `list` still run here (they write nothing). docs/ffu-sandboxes.md.
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { projectEnv } from '../server/projectRun.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -70,11 +71,11 @@ import type { Borrowers } from '../server/borrowers.ts';
 import { type SlotCacheEnv, type SlotServerAddr, FFU_CACHE_SHARE_VAR, compileCacheLines, ffuSharedCargoHome, ffuSharedSccacheDir, slotCacheEnv, stopSlotServer } from './compileCache.ts';
 import { slotSocketRoot } from './compileCachePorts.ts';
 import { shimNode } from '../server/agentNode.ts';
-import { heavyBarReader } from './heavyBar.ts';
-import { HEAVY_WORK_CARRY_ON } from '../shared/workSettings.ts';
+import { heavyBars } from './heavyBar.ts';
+import { HEAVY_WORK_CARRY_ON, HEAVY_WORK_WAIT } from '../shared/workSettings.ts';
 import { ADMISSION_SIZE_FRESH_MS, ADMISSION_VAR, FFU_COLD_BUILD_GB, FFU_COLD_PENDING_MS, FFU_LONG_SESSION_GB, FFU_WARM_TARGET_MIN_GB, GROWTH_BUILD_GB, GROWTH_WALK_MS, admissionLine, admissionNeedGB, growthNow, judgeAdmission, liveAdmissionMode, measuredBuildGB, pendingGB, targetSizeGB, type SlotGrowth, type AdmissionMode, type AdmissionVerdict, type TargetSize } from './ffuSlotAdmission.ts';
 import { RPC_ENV, TOKEN_ENV, RpcDropped, RpcRefused, RpcTimedOut, RpcUnavailable, rpcAvailable, rpcCallLong, type RpcHandler } from './daemonRpc.ts';
-import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, dropPlace, grantEnds, grantedSlot, keepPlace, leftSlotLine, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleepsInLine, standingRefusal, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
+import { PLACES_DIR, PLACE_STAMP_MS, REFUSAL_FRESH_MS, SLEEPERS_DIR, dropPlace, grantEnds, grantedAt, grantedSlot, keepPlace, keepSetAsides, keepSleepers, leftSlotLine, lookWithoutRun, mergePlaces, readPlace, refusalKey, sleptLately, sleepsInLine, standingRefusal, withSetAsides, unsureWaiters, type RefusedLook } from './ffuSlotPlaces.ts';
 
 export const FFU_REMOTE = 'https://github.com/Final-Factory/ffu.git';
 export const FFU_SLOTS_DIR = 'ffu-sandboxes';
@@ -161,6 +162,12 @@ export const FETCH_FRESH_MS = 2 * 60_000;
  */
 export const WAITER_ACTIVE_MS = 3 * 60_000;
 export const WAITER_KEEP_MS = 30 * 60_000;
+/**
+ * w11648 (the pool's steadyFfu): how long a slot nobody took since its release is kept for the workers asleep in line before it. Their
+ * portal resumes one within a minute or two of a release; one it did not resume by then (no agent place, no disk by its own rules, a portal
+ * that is away) holds the slot from nobody, and keeps its place. On m3 (2026-12-27 12:55Z) one asleep since 11:25Z held the only slot for 3 hours.
+ */
+export const SLEEPER_HOLD_MS = 10 * 60_000;
 
 export interface FfuSlot {
   id: string;
@@ -188,6 +195,8 @@ export interface FfuSlot {
   cargoHome?: string;
   /** w8544: the session that last took it, kept after a release or a sweep frees it, so a take knows whether it changed hands. */
   lastHolder?: string;
+  /** w11567: whose worker took it ('hub' or the project). It names the session, so that a take by older code never passes for it. */
+  label?: { session: string; scope: string };
   /** w8726: its cargo target's size as a take's admission last measured it (admit), used again for ADMISSION_SIZE_FRESH_MS. */
   sized?: { gb: number; whole: boolean; at: string; mtime?: number };
   /** w8726: what its last hand-over was judged to need (GB), and when: a warm take adds nothing to others' sums. */
@@ -259,6 +268,8 @@ export interface FfuSlotDeps {
   refusalFreshMs?: number;
   root: string;
   session: string;
+  /** w11567: FF_DAEMON_SCOPE, the daemon that started this session. */
+  scope?: string;
   max: number;
   /** The machine's CARGO_HOME inside the root (w5501, sharedCaches.ts workerCargoHome); `take` exports it. */
   cargoHome?: string;
@@ -300,7 +311,12 @@ export interface FfuSlotDeps {
   /** w10397: a take under the slots' lock leaves here the slots whose CRLF look (lfCheckout) is owed once the lock is free. */
   lfLater?: Set<string>;
   /** `env` is added to the run's own (w7089: the pin of a slot's checkout to its own work tree and git folder). */
-  git: (args: string[], cwd?: string, env?: NodeJS.ProcessEnv) => Ran;
+  /** `limitMs`: ended after this long at the latest (boundedReads). */
+  git: (args: string[], cwd?: string, env?: NodeJS.ProcessEnv, limitMs?: number) => Ran;
+  /** w10397: when a `list` stops judging and answers what it knows (boundedReads); none for a take or a sweep. */
+  judgeBy?: number;
+  /** w10397: when this take stops waiting for the slots' locks, both together. */
+  lockUntil?: number;
   freeGB: (dir: string) => number | undefined;
   write: (s: string) => void;
   say: (s: string) => void;
@@ -335,7 +351,7 @@ export interface FfuSlotDeps {
    * w8597: the command lines of the machine's running processes, or undefined when they cannot be read (slotInUse then
    * frees nothing on the shorter limits). Read at most once per call that needs it; absent (tests): not readable.
    */
-  procs?: () => string[] | undefined;
+  procs?: (limitMs?: number) => string[] | undefined;
   /** w10898: whether the daemon holds this session's build paused (quiet.json): a paused cargo may name no slot. Throws when it cannot be read; absent (tests): none. */
   pausedBuild?: (session: string) => boolean;
   /** w10898: what this session's running or queued exclusive bench ticket times here, or undefined when it has none. Absent (tests): none. */
@@ -390,6 +406,43 @@ export function liveFfuSlotMax(root: string, env: NodeJS.ProcessEnv = {}): numbe
   const max = env.FF_FFU_SLOTS_MAX?.trim() ? Number(env.FF_FFU_SLOTS_MAX) : NaN;
   return liveCountFile(root) ?? (Number.isInteger(max) && max >= 0 ? max : FFU_SLOTS_DEFAULT_MAX);
 }
+/** w11592: a line per take, release, leave or sweep a worker ran in its own process. The daemon makes the file on Windows (ffuSlotsLock.ts); nothing else does. */
+export const OWN_RUNS_LOG = 'own-runs.log';
+export const SLOTS_PROBE = '.w11592-probe-';
+
+/**
+ * w11592: whether the slots' folder refuses this process a new name (daemon.json `ffuSlotsLock` "on", ffuSlotsLock.ts). Asked
+ * of the folder, not of a setting: the daemon closes and opens it while agents run. Only a refusal counts; anything else is no.
+ */
+export function slotsFolderClosed(root: string): boolean {
+  const probe = path.join(slotsBase(root), `${SLOTS_PROBE}${process.pid}`);
+  try {
+    fs.mkdirSync(probe);
+  } catch (e) {
+    return ['EPERM', 'EACCES'].includes((e as NodeJS.ErrnoException).code ?? '');
+  }
+  try {
+    fs.rmdirSync(probe);
+  } catch {
+    // Held open for a moment (an antivirus): an empty folder stays, whose name the audit knows.
+  }
+  return false;
+}
+
+/** w11592: counts a worker's own run that writes in the slots' folder; `away`: it asked the daemon first, which "on" makes it do until the daemon is back. Never a Medium agent's, nor the daemon's. */
+export function noteOwnRun(argv: readonly string[], env: NodeJS.ProcessEnv, d: Pick<FfuSlotDeps, 'medium' | 'root' | 'session'>, away: boolean): void {
+  if (env[FFU_SLOT_LEASE_VAR] === 'run' || d.medium || !d.session || !['take', 'release', 'leave', 'sweep'].includes(argv[0] ?? '')) return;
+  try {
+    const fd = fs.openSync(path.join(slotsBase(d.root), OWN_RUNS_LOG), fs.constants.O_WRONLY | fs.constants.O_APPEND);
+    try {
+      fs.writeSync(fd, `${new Date().toISOString()} ${argv[0]} ${d.session} ${away ? 'away' : 'direct'}\n`);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    // No file (another OS, an older daemon) or a busy one: the run matters more than its count.
+  }
+}
 export const slotDir = (root: string, id: string) => path.join(slotsBase(root), id);
 export const slotCheckout = (root: string, id: string) => path.join(slotDir(root, id), 'ffu');
 export const slotTarget = (root: string, id: string) => path.join(slotDir(root, id), 'target');
@@ -433,6 +486,34 @@ export function readSlotState(root: string): FfuSlotState {
   } catch {
     return { slots: [] };
   }
+}
+
+/**
+ * What a portal says of its workers in the slot line, on file beside the slots (ffuSlotPlaces.ts): the slots it set aside (w11593)
+ * and, while its daemon is linked to it, its sleepers (w10397): a word last heard before that ages. True when a set-aside changed.
+ * Run on the daemon's file-check thread: its writes held LothDesktop's loop for 15.3 s (2026-12-27 09:36Z).
+ */
+export function keepSlotWord(root: string, by: string, owners: NonNullable<CleanupFacts['owners']>, now: number, linked: boolean): { changed: boolean; errors: string[] } {
+  const errors: string[] = [];
+  let changed = false;
+  try {
+    changed = keepSetAsides(slotsBase(root), by, owners, now);
+  } catch (e) {
+    errors.push(`could not keep the slots set aside on file: ${(e as Error).message}`);
+  }
+  if (!linked) return { changed, errors };
+  try {
+    let st: FfuSlotState | undefined;
+    const served = (session: string, since: number) => {
+      st ??= readSlotState(root);
+      const after = (iso?: string) => (Date.parse(iso ?? '') || 0) >= since;
+      return st.slots.some((s) => s.holder === session && after(s.takenAt)) || !!st.released?.some((r) => r.session === session && after(r.at));
+    };
+    keepSleepers(slotsBase(root), by, owners, now, { rank: (id) => sessionPriority({ owners } as CleanupFacts, id), served });
+  } catch (e) {
+    errors.push(`could not keep the sleeping workers' places on file: ${(e as Error).message}`);
+  }
+  return { changed, errors };
 }
 
 /** readSlotState for a caller that deletes by it (w10337): a missing, unreadable or cut-short state throws, never reads as "nobody holds a slot". */
@@ -847,7 +928,7 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T, waiting?: () => void, kind: ty
     }
   };
   stamp(true);
-  const until = d.now() + LOCK_WAIT_MS;
+  const until = Math.min(d.now() + LOCK_WAIT_MS, d.lockUntil ?? Infinity);
   let told = false;
   let held = false;
   let busyTries = 0;
@@ -917,6 +998,7 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T, waiting?: () => void, kind: ty
           // that keeps failing is a real permissions problem, said with its code (review w7568), not as a held lock.
           busyTries = fileBusy(e) ? busyTries + 1 : 0;
           if (busyTries >= LOCK_BUSY_TRIES) {
+            if (slotsFolderClosed(d.root)) throw new Error(`only the daemon may write in ${fwd(slotsBase(d.root))} (ffuSlotsLock), and this agent does not ask it for slots: its agent must start again (w11592)`);
             throw new Error(`the ffu slots' lock ${lock} could not be made: ${code} ${busyTries} times in a row (check that folder's permissions)`);
           }
           const st = fileBusy(e) ? undefined : fs.statSync(lock, { throwIfNoEntry: false });
@@ -954,6 +1036,90 @@ function withLock<T>(d: FfuSlotDeps, fn: () => T, waiting?: () => void, kind: ty
   }
 }
 
+/**
+ * w11640: why a take, a release or a sweep is under way now, or undefined: a live process holds or waits for the slots' lock or the
+ * looks' lock. `ours`: the owner text of a lock the caller holds itself. A lock or ticket of a stopped process counts only for the
+ * slots' lock, which nobody can hold until the next take clears it.
+ */
+export async function slotTakeUnderWay(root: string, o: { ours?: string; now?: () => number; runs?: (pid: number) => boolean } = {}): Promise<string | undefined> {
+  const now = o.now ?? Date.now;
+  const runs = o.runs ?? pidRuns;
+  const base = slotsBase(root);
+  for (const kind of [SLOTS_LOCK, LOOK_LOCK]) {
+    const lock = path.join(base, kind.lock);
+    const st = await fs.promises.stat(lock).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? undefined : e));
+    if (st instanceof Error) return `${kind.lock} could not be read (${(st as NodeJS.ErrnoException).code ?? st.message})`;
+    if (st) {
+      const text = await fs.promises.readFile(path.join(lock, 'owner'), 'utf8').catch(() => '');
+      const pid = /\bpid=(\d+)\b/.exec(text)?.[1];
+      const dead = now() - st.mtimeMs > LOCK_STALE_MS || (pid !== undefined && !runs(Number(pid)));
+      const who = text.trim() || 'a process not named yet';
+      if (!(o.ours && text === o.ours)) {
+        if (!dead) return `a take, a release or a sweep is under way (${kind.lock} held by ${who})`;
+        if (kind === SLOTS_LOCK) return `the slots' lock was left behind by a stopped process (${who}); the next ffu-slot take or sweep clears it`;
+      }
+    }
+    for (const t of await fs.promises.readdir(path.join(base, kind.line)).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? [] : [e]))) {
+      if (typeof t !== 'string') return `${kind.line} could not be read (${t.code ?? t.message})`;
+      const full = path.join(base, kind.line, t);
+      const seen = await fs.promises.stat(full).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? undefined : { mtimeMs: now() }));
+      const pid = /^\d+-(\d+)-/.exec(t)?.[1];
+      if (seen && pid && runs(Number(pid)) && now() - seen.mtimeMs <= TICKET_FRESH_MS) return `a take, a release or a sweep is under way (process ${Number(pid)} waits in ${kind.line})`;
+    }
+  }
+  return undefined;
+}
+
+export interface SlotsLockHold {
+  /** The owner text this hold wrote, for slotTakeUnderWay. */
+  ours: string;
+  /** Whether the lock is still this hold's. */
+  holds: () => Promise<boolean>;
+  release: () => Promise<void>;
+}
+
+/**
+ * w11640: the slots' lock held by the daemon across an async delete (withLock blocks its thread, which on the daemon's loop would
+ * stop everything). It never takes over a lock and never goes before a waiting take: it waits up to `waitMs` for all of them to be
+ * done, then says why it did not get it. The lock's time is kept fresh while it is held, so no take calls it stale.
+ */
+export async function holdSlotsLock(root: string, who: string, o: { waitMs?: number; pid?: number; runs?: (pid: number) => boolean } = {}): Promise<SlotsLockHold | { why: string }> {
+  const lock = path.join(slotsBase(root), SLOTS_LOCK.lock);
+  const ownerFile = path.join(lock, 'owner');
+  const until = Date.now() + (o.waitMs ?? 30_000);
+  for (;;) {
+    let why = await slotTakeUnderWay(root, { runs: o.runs });
+    if (!why) {
+      const ours = `${who} ${new Date().toISOString()} pid=${o.pid ?? process.pid}\n`;
+      try {
+        await fs.promises.mkdir(lock);
+        try {
+          await fs.promises.writeFile(ownerFile, ours);
+        } catch (e) {
+          await fs.promises.rm(lock, { recursive: true, force: true }).catch(() => {});
+          throw e;
+        }
+        const holds = async () => (await fs.promises.readFile(ownerFile, 'utf8').catch(() => '')) === ours;
+        const beat = setInterval(() => void holds().then((mine) => (mine ? fs.promises.utimes(lock, new Date(), new Date()) : undefined)).catch(() => {}), 60_000);
+        beat.unref();
+        return {
+          ours,
+          holds,
+          release: async () => {
+            clearInterval(beat);
+            if (await holds()) await fs.promises.rm(lock, { recursive: true, force: true, maxRetries: 5 });
+          },
+        };
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST' && !fileBusy(e)) throw e;
+        why = `the slots' lock could not be taken (${(e as NodeJS.ErrnoException).code})`;
+      }
+    }
+    if (Date.now() >= until) return { why };
+    await new Promise((r) => setTimeout(r, LOCK_POLL_MS));
+  }
+}
+
 /** Why a slot's checkout holds work no one else may take over, or undefined when it holds none. */
 export function checkoutWork(d: FfuSlotDeps, id: string): string | undefined {
   const wt = slotCheckout(d.root, id);
@@ -964,16 +1130,34 @@ export function checkoutWork(d: FfuSlotDeps, id: string): string | undefined {
   const st = d.git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'], wt, pin);
   if (st.code !== 0) return `its checkout cannot be read (git status: ${st.err.trim().slice(0, 160)})`;
   if (st.out.trim()) return `its checkout has ${st.out.trim().split('\n').length} uncommitted change(s)`;
+  return unpushed(d, id);
+}
+
+/** Why the commit a slot's checkout is on is nowhere on origin (or cannot be read); undefined when it is, or there is no checkout. */
+function unpushed(d: FfuSlotDeps, id: string): string | undefined {
+  const wt = slotCheckout(d.root, id);
+  if (!fs.existsSync(path.join(wt, '.git'))) return undefined;
+  const pin = { ...NO_GIT_REWRITES, ...readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)) };
   const ahead = d.git(['log', '--oneline', '-n', '1', 'HEAD', '--not', '--remotes'], wt, pin);
   if (ahead.code !== 0) return `its commits cannot be read (git log: ${ahead.err.trim().slice(0, 160)})`;
   if (ahead.out.trim()) return `its checkout has commits on no branch of origin (${ahead.out.trim()})`;
   return undefined;
 }
 
+/** `unpushed`, but not for a commit a rescue branch of the shared clone already has: a rescue that could not be pushed is saved all the same (w11639). */
+function unsaved(d: FfuSlotDeps, id: string): string | undefined {
+  const ahead = unpushed(d, id);
+  if (!ahead) return undefined;
+  const wt = slotCheckout(d.root, id);
+  const head = d.git(['rev-parse', 'HEAD'], wt, { ...NO_GIT_REWRITES, ...readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)) });
+  if (head.code !== 0) return ahead;
+  const kept = d.git(['rev-list', '-n', '1', head.out.trim(), '--not', '--remotes', '--glob=refs/heads/rescue/*'], repoDir(d.root));
+  return kept.code === 0 && !kept.out.trim() ? undefined : ahead;
+}
+
 /**
  * w7295: why a slot's checkout holds changes a reset or a clean would lose (uncommitted or untracked files), or why its status
- * cannot be read; undefined when it holds none (or has no checkout yet). Commits are not counted: a reset keeps them in the reflog
- * and on the branch, and rescueWork keeps a tip no branch of origin has.
+ * cannot be read; undefined when it holds none (or has no checkout yet). Commits are not counted: `unpushed` looks at those.
  */
 export function uncommitted(d: FfuSlotDeps, id: string): string | undefined {
   const wt = slotCheckout(d.root, id);
@@ -1105,7 +1289,7 @@ export function slotInUse(d: FfuSlotDeps, s: FfuSlot, procs: string[] | undefine
 /** w8597: the highest priority of the open requests a session works on, as the portal last said (cleanup facts), else normal. */
 export function sessionPriority(f: CleanupFacts | undefined, session: string): number {
   const o = f?.owners?.[session];
-  if (!o) return priorityRank('normal');
+  if (!o) return f?.asleep?.[session]?.rank ?? priorityRank('normal'); // w10397: its own portal's daemon's word on file
   // seventh review: a stalled request is open here too, as holderState counts it
   const open = o.requests.filter((r) => (WORK_OPEN as readonly string[]).includes(r.status) || r.status === 'stalled');
   const mine = open.some((r) => r.with) ? open.filter((r) => r.with) : open;
@@ -1121,6 +1305,18 @@ function holderState(f: CleanupFacts, holder: string): 'finished' | 'waiting' | 
   const mine = open.some((r) => r.with) ? open.filter((r) => r.with) : open;
   if (!mine.length) return 'finished';
   return mine.every((r) => ['question', 'queued', 'blocked', 'stalled'].includes(r.status)) ? 'waiting' : 'working';
+}
+
+/**
+ * w11639: another worker's request, still open, that a slot's build output is from (its last holder comes back to that branch),
+ * as the portal says; undefined when there is none, or nobody can say. Under the shared cache a target is thrown away anyway.
+ */
+function neededBy(d: FfuSlotDeps, s: FfuSlot): string | undefined {
+  const last = s.holder ?? s.freedFrom ?? s.lastHolder;
+  // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
+  if (d.share || !d.facts || !last || last === d.session || !['waiting', 'working'].includes(holderState(d.facts, last)) || !fs.existsSync(slotTarget(d.root, s.id))) return undefined;
+  const open = d.facts.owners![last]!.requests.filter((r) => ['new', 'question', 'queued', 'blocked', 'active', 'stalled'].includes(r.status)).map((r) => r.id);
+  return `${last}'s work on ${open.join(', ')}${s.branch ? ` (${s.branch})` : ''}`;
 }
 
 const mins = (ms: number) => `${Math.round(ms / 60_000)} min`;
@@ -1181,7 +1377,9 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   const live = f.live.includes(s.holder) || taken > Date.parse(f.at);
   // w11545: a holder this portal does not know is never judged finished, stopped or idle: it may work for a project's own portal, and a
   // take would reset its checkout. (A take newer than the facts counts as running until they are written again.)
-  if (!(taken > Date.parse(f.at)) && !knowsWorker(f, s.holder)) return { free: false, why: `held by ${s.holder}: ${unknownWorkerWhy(s.holder)}` };
+  // w11573: but one of a project disconnected here has no portal left to end its hold: free once nothing used the slot for the limit, its work saved first.
+  const gone = !!f.retired?.includes(s.holder) && !live;
+  if (!(taken > Date.parse(f.at)) && !knowsWorker(f, s.holder) && !gone) return { free: false, why: `held by ${s.holder}: ${unknownWorkerWhy(s.holder)}` };
   const said = holderState(f, s.holder);
   const state = said === 'finished' && taken > (Date.parse(f.ownersAt ?? f.at) || 0) ? 'unknown' : said;
   const idle = d.now() - slotLastUsed(d, s);
@@ -1214,6 +1412,10 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   // w8597 (second review): on the older rules a process keeps the slot while its holder runs or the slot was used within
   // FFU_SLOT_IDLE_MS; a leftover process naming a gone holder's slot unused for longer keeps it no more
   const keep = () => (live || idle < FFU_SLOT_IDLE_MS ? busy() : undefined);
+  if (gone && !knowsWorker(f, s.holder)) {
+    if (idle < FFU_SLOT_IDLE_MS) return { free: false, why: `held by ${s.holder}, whose project was disconnected from this computer, used ${mins(idle)} ago: free once unused for ${mins(FFU_SLOT_IDLE_MS)}` };
+    return busy() ?? free(`held by ${s.holder}, whose project was disconnected from this computer`);
+  }
   if (state === 'finished') return keep() ?? free(`held by ${s.holder}, which is on no open request`);
   // w10898: it waits on CI with all of it pushed: free now, before anyone asks. Never on a guess: a partial view, an unreadable
   // process list, a build that runs or stands paused, or anything not pushed leaves it to the rules below.
@@ -1249,6 +1451,37 @@ export function slotFree(d: FfuSlotDeps, s: FfuSlot, o: SlotJudging = {}): { fre
   return { free: false, why: `held by ${s.holder}, which runs, used ${mins(idle)} ago` };
 }
 
+/** w10397: how long `list` judges the slots before it answers with what it has: a worker's, and the daemon's report (killed at REPORT_KILL_MS). */
+export const LIST_JUDGE_MS = 20_000;
+const REPORT_JUDGE_MS = 35_000;
+const REPORT_KILL_MS = 60_000;
+
+/**
+ * w10397: the deps of a `list` that answers in time on a computer whose CPU is full: a list took 57 s on LothDesktop
+ * (2026-12-26), and the daemon's report ran into its 60 s limit and answered nothing at all. Each git run and the process list
+ * end by the deadline, none starts after it, and a slot not judged by then is said so (judgeSlot).
+ */
+export function boundedReads(d: FfuSlotDeps, ms: number): FfuSlotDeps {
+  const by = d.now() + ms;
+  const left = () => by - d.now();
+  return {
+    ...d,
+    judgeBy: by,
+    git: (args, cwd, env) => (left() > 0 ? d.git(args, cwd, env, left()) : { code: 124, out: '', err: 'not run: this computer is too busy' }),
+    ...(d.procs ? { procs: () => (left() > 0 ? d.procs!(left()) : undefined) } : {}),
+  };
+}
+
+const judgeLate = (d: FfuSlotDeps): boolean => d.judgeBy !== undefined && d.now() >= d.judgeBy;
+
+/** slotFree for a list: a slot whose judging the deadline cut short is never called free to take from someone. */
+function judgeSlot(d: FfuSlotDeps, s: FfuSlot, c: SlotJudging): ReturnType<typeof slotFree> {
+  const v = judgeLate(d) ? undefined : slotFree(d, s, c);
+  if (v && !judgeLate(d)) return v;
+  if (!s.holder && !s.freedContended) return { free: true, why: 'released' };
+  return { free: false, why: `${s.holder ? `held by ${s.holder}` : `freed from ${s.freedFrom}`} (not judged further: this computer is too busy now, w10397)` };
+}
+
 /**
  * Every slot as `ffu-slot list` judges it, for the daemon's status (w5912, lothsahn: "Can we show those on the portal?"):
  * the same slotFree, so the portal's free, held and stale are the shim's own. Run by `ffu-slot list --json`.
@@ -1259,7 +1492,7 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
   const st0 = readSlotLine(d.root);
   const c = contention(d, st0, false);
   noteRuns(d, st0, c);
-  const verdict = new Map(st0.slots.map((s) => [s, slotFree(d, s, c)] as const));
+  const verdict = new Map(st0.slots.map((s) => [s, judgeSlot(d, s, c)] as const));
   limitContended(d, st0, c, verdict);
   const refusedTo = freeSlotWaits(d, st0, st0.slots.filter((s) => !s.holder && verdict.get(s)!.free && !overSlotCount(s.id, d.max)));
   const slots = st0.slots.map((s): FfuSlotView => {
@@ -1284,6 +1517,7 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
       // fourth review: a slot freed on the contended limits and still unused, for the daemon's sweep to mark checked
       ...(!s.holder && s.freedContended && s.freedFrom && j.free ? { recheck: true } : {}),
       ...(held ? { waits: held.waits } : {}),
+      ...(d.facts?.steadyFfu ? sizeReported(d, s) : {}), // w11648: a project's own daemon runs no clean-up pass that measures
       why: held ? `${j.why}; ${held.why}` : j.why,
     };
   });
@@ -1305,8 +1539,10 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
     at: new Date(d.now()).toISOString(),
     max: d.max,
     slots,
+    setAside: reservedFor(d, st).map((w) => ({ session: w.session, at: new Date(grantedAt(d.facts, w.session)).toISOString() })),
     ...(pending ? { pendingGB: Math.round(pending * 10) / 10 } : {}),
     ...(measured > FFU_COLD_BUILD_GB ? { buildGB: measured } : {}),
+    ...(measured && d.facts?.steadyFfu ? { warmGB: measured } : {}), // w11648
     ...(released.length ? { released } : {}),
     ...(unpushed.length ? { unpushedRescues: unpushed.map((r) => ({ branch: r.branch, holder: r.holder, slot: r.slot, at: r.at, due: rescueDue(d, r), ...(r.refused ? { refused: true as const } : {}), ...(r.pushError ? { error: r.pushError } : {}) })) } : {}),
     ...(line.length ? { waiters: line.map((w) => ({ session: w.session, since: w.since, seen: w.seen, ...(w.branch ? { branch: w.branch } : {}), ...(w.disk ? { disk: true } : {}) })) } : {}),
@@ -1335,7 +1571,7 @@ export function rescueWork(d: FfuSlotDeps, s: FfuSlot, earlier: readonly FfuResc
   if (pin.warning) d.say(`ffu-slot: ${s.id}: ${pin.warning}\n`);
   const inWt = (args: string[]) => d.git(args, wt, pin.env);
   const from = inWt(['symbolic-ref', '--quiet', '--short', 'HEAD']).out.trim() || undefined;
-  if (inWt(['status', '--porcelain', '--untracked-files=normal']).out.trim()) {
+  if (must(inWt(['status', '--porcelain', '--untracked-files=normal']), 'git status').trim()) {
     must(inWt(['add', '-A']), 'git add');
     must(inWt([...asRescuer(d), 'commit', '--quiet', '-m', `ffu-slot rescue: what ${holder} left uncommitted in ${s.id}${from ? ` on ${from}` : ''} (w5885)`]), 'git commit');
   }
@@ -1348,6 +1584,7 @@ export function rescueWork(d: FfuSlotDeps, s: FfuSlot, earlier: readonly FfuResc
     must(inWt(['branch', '-f', branch, sha]), 'git branch');
     must(d.git(['fetch', '--quiet', '--no-tags', wt, `+refs/heads/${branch}:refs/heads/${branch}`], repo), 'git fetch (the rescue into the shared clone)');
   } else must(d.git(['branch', '-f', branch, sha], repo), 'git branch');
+  readBack(d, branch, sha);
   // The work now lives on the rescue branch only: the holder's own branch goes back to origin's (or away, if origin has
   // none), so the next worker on it starts from what was pushed, not from what another worker left.
   if (from) {
@@ -1377,6 +1614,84 @@ export function rescueWork(d: FfuSlotDeps, s: FfuSlot, earlier: readonly FfuResc
   sayPushed(d, r);
   return r;
 }
+
+/** w11639: the shared clone has the rescue branch, at that commit, before anything in the checkout is moved; throws when not. */
+function readBack(d: FfuSlotDeps, branch: string, sha: string): void {
+  const got = must(d.git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], repoDir(d.root)), `reading ${branch} back from the shared clone`).trim();
+  if (got !== sha) throw new Error(`${branch} reads back as ${got.slice(0, 8) || 'nothing'}, not ${sha.slice(0, 8)}: the work was not saved`);
+}
+
+/** Whether a ref is there: git answers 1 for one that is not. Any other failure (a timeout, a git that did not run) says nothing, so it throws (w11639). */
+function refThere(r: Ran, ref: string): boolean {
+  if (r.code === 0) return true;
+  if (r.code === 1) return false;
+  throw new Error(`whether ${ref} exists cannot be read (git rev-parse: ${r.err.trim().slice(0, 160)})`);
+}
+
+/**
+ * w11639: git status passes over a file marked assume-unchanged or skip-worktree, and the take's reset --hard writes over an edit
+ * in the first kind (measured, git 2.50). The marks on files that are there come off, so the look that follows sees their edits.
+ */
+function showMarkedFiles(d: FfuSlotDeps, id: string): void {
+  const wt = slotCheckout(d.root, id);
+  // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
+  if (!fs.existsSync(path.join(wt, '.git'))) return;
+  const env = { ...NO_GIT_REWRITES, ...readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)) };
+  const marked = must(d.git(['ls-files', '-v', '-z'], wt, env), 'git ls-files')
+    .split('\0')
+    .filter((l) => /^[a-zS] /.test(l))
+    .map((l) => l.slice(2))
+    // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
+    .filter((p) => fs.lstatSync(path.join(wt, p), { throwIfNoEntry: false }));
+  for (let i = 0; i < marked.length; i += 100) {
+    const some = marked.slice(i, i + 100);
+    // one kind a call: git takes only the last of the two for a path
+    for (const off of ['--no-assume-unchanged', '--no-skip-worktree']) must(d.git(['update-index', off, '--', ...some], wt, env), 'git update-index');
+  }
+}
+
+/** Files in a slot's checkout with no `.git` are moved here, beside it (w11639); a slot with one is never retired. */
+const KEPT_CHECKOUT = 'ffu.kept-';
+
+/**
+ * w11639: everything in a slot another worker leaves behind is safe before the take resets it: uncommitted and untracked files, and a
+ * tip origin lacks, on a rescue branch read back from the shared clone; stashes on theirs; files with no `.git` moved aside. Throws
+ * when any of it cannot be read or saved, with the checkout's files as they were. What was there and where it is, in words.
+ */
+function saveBeforeReset(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot, branch: string | undefined): string {
+  const wt = slotCheckout(d.root, s.id);
+  if (!fs.existsSync(path.join(wt, '.git'))) {
+    // a `.git.new` is a take's own, cut off: prepareCheckout finishes it or makes it again
+    // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
+    if (!fs.existsSync(wt) || fs.existsSync(path.join(wt, '.git.new')) || !fs.readdirSync(wt).length) return 'no checkout there yet';
+    const aside = path.join(slotDir(d.root, s.id), `${KEPT_CHECKOUT}${d.now()}`);
+    // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
+    fs.renameSync(wt, aside);
+    return `files and no .git, so what they are is not known; moved to ${fwd(aside)}`;
+  }
+  const found: string[] = [];
+  const by = s.holder || s.freedFrom ? s : { ...s, freedFrom: 'released' };
+  const dirty = uncommitted(d, s.id);
+  const ahead = dirty ? undefined : unsaved(d, s.id);
+  if (ahead && branch && checkoutBranch(wt) === branch) found.push(`${ahead}; kept on ${branch}, which this take is for`);
+  else if (dirty ?? ahead) found.push(`${dirty ?? ahead}; saved on ${rescueInto(d, st, by).branch}`);
+  if (!isWorktree(wt) && (s.holder ?? s.freedFrom ?? s.lastHolder) !== d.session) {
+    const env = { ...NO_GIT_REWRITES, ...readPinEnv({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root)) };
+    const tips = stashTips(d, wt, env);
+    if (tips.length) {
+      saveTips(d, st, s, tips, 'stash', wt, env);
+      found.push(`${tips.length} stash(es); left in the slot, and saved on rescue/ffu-slot/${s.id}-stash-* where origin lacks them`);
+    }
+  }
+  return found.join('; ');
+}
+
+/** w11639: one line per take on what its slot's checkout held, to the taker and in take-sweep.log. */
+function sayCheckout(d: FfuSlotDeps, line: string): void {
+  d.say(`ffu-slot: ${CHECKOUT_LOOK_TAG} ${line}\n`);
+  appendTakeSweepLog(d.root, `${new Date(d.now()).toISOString()} ffu-slot ${CHECKOUT_LOOK_TAG} ${line} (taker ${d.session || 'unknown'})`);
+}
+export const CHECKOUT_LOOK_TAG = 'checkout before the take (w11639):';
 
 /** rescueWork, its rescue listed in the state once. */
 function rescueInto(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot): FfuRescue {
@@ -1819,6 +2134,7 @@ export function refreshSlotCargoConfigs(root: string, st: FfuSlotState = readSlo
 function pinBarred(d: FfuSlotDeps, id: string): string | undefined {
   if (d.pinMode !== 'enforce') return undefined;
   const wt = slotCheckout(d.root, id);
+  // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
   if (!fs.existsSync(path.join(wt, '.git'))) return undefined;
   const { warning } = checkoutPin({ dir: wt, commonDir: repoDir(d.root) }, slotStores(d.root));
   return warning ? pinRefusal(warning, 'it was skipped, its checkout neither rescued nor reset') : undefined;
@@ -1965,10 +2281,12 @@ export function slotBranchName(b: string): boolean {
  * into place last, so a `.git` is only ever a whole clone with its files out (review of #2066, F2: a rename before the reset
  * left a `.git` with no index, every file "deleted", which the next take rescued as the holder's work). A make cut off before
  * its rename leaves a `.git.new` with no `worktree-pointer`, which the next take removes and makes again (dropHalfMade, F1).
- * The folder held no `.git`, so nothing in it is anyone's work.
+ * `halfMade`: the files there are a cut-off make's own. Any others are refused: saveBeforeReset moved a holder's aside (w11639).
  */
-function makeSlotClone(d: FfuSlotDeps, wt: string, base: string): void {
+function makeSlotClone(d: FfuSlotDeps, wt: string, base: string, halfMade: boolean): void {
   const repo = repoDir(d.root);
+  // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
+  if (!halfMade && fs.existsSync(wt) && fs.readdirSync(wt).length) throw new Error(`${fwd(wt)} has files and no .git, so what they are is not known: nothing there was changed`);
   fs.rmSync(wt, { recursive: true, force: true });
   fs.mkdirSync(wt, { recursive: true });
   const gd = path.join(wt, '.git.new');
@@ -2131,13 +2449,14 @@ function prepareCheckout(d: FfuSlotDeps, id: string, branch: string | undefined,
   else if (stale) d.say(`ffu-slot: ${stale}; rewrote it ${slotRunnerNode(d.root) ? "to the workers' node" : "without a runner until the workers' node is in place"} (w7946)\n`);
   // w5616 (lease stage 2): each slot's checkout is a clone of its own that borrows the shared clone's objects, so a worker's
   // git in its slot writes only that slot's folder (the fence's per-slot write set). A cut-off conversion is finished first.
-  if (dropHalfMade(wt)) d.say(`ffu-slot: ${id}: removed a clone a cut-off take had half made; making it again (w5616)\n`);
+  const halfMade = dropHalfMade(wt);
+  if (halfMade) d.say(`ffu-slot: ${id}: removed a clone a cut-off take had half made; making it again (w5616)\n`);
   dropLeftoverPointer(wt);
   if (finishConversion(wt)) d.say(`ffu-slot: ${id}: finished making its checkout a clone of its own (w5616)\n`);
   // True when this take wrote the slot's git folder itself (made it, or made it a clone): its config is FF Factory's already.
   let written = false;
   if (!fs.existsSync(path.join(wt, '.git'))) {
-    makeSlotClone(d, wt, base);
+    makeSlotClone(d, wt, base, halfMade);
     written = true;
   } else {
     // w7089: a reset and a clean in a work tree the checkout's config names would overwrite and delete files there.
@@ -2176,10 +2495,11 @@ function prepareCheckout(d: FfuSlotDeps, id: string, branch: string | undefined,
   // In a clone the branch is the slot's own; the git folder that holds the branches is the shared clone for a worktree.
   const at = clone ? wt : repo;
   const atEnv = clone ? pin : undefined;
-  const has = (ref: string) => d.git(['rev-parse', '--verify', '--quiet', ref], at, atEnv).code === 0;
+  // w11639: a look that failed is not "no such branch": checkout -B would then move a local branch off its unpushed commits
+  const has = (ref: string) => refThere(d.git(['rev-parse', '--verify', '--quiet', ref], at, atEnv), ref);
   let local = has(`refs/heads/${branch}`);
   const remote = has(`refs/remotes/origin/${branch}`);
-  if (clone && !local && d.git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], repo).code === 0) {
+  if (clone && !local && refThere(d.git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], repo), `refs/heads/${branch}`)) {
     // w5616: a branch the shared clone holds from the worktree layout (a stopped holder's commits) comes into the slot as it is
     must(inWt(['fetch', '--quiet', '--no-tags', repo, `refs/heads/${branch}:refs/heads/${branch}`]), 'git fetch (the branch from the shared clone)');
     if (remote) inWt(['branch', '--quiet', '--set-upstream-to', `origin/${branch}`, branch]);
@@ -2269,6 +2589,22 @@ export const FFU_FIRST_CLEANUP_RPC = 'ffu/first-cleanup';
 /** How long a refused take waits for that step before it answers without it. */
 export const ADMISSION_ASK_WAIT_MS = 90_000;
 
+const targetMtime = (root: string, id: string): number => {
+  try {
+    // sync-ok: a take, a sweep or the daemon's `list --json`, each a process of its own (readFfuSlotsReport)
+    return fs.statSync(slotTarget(root, id)).mtimeMs;
+  } catch {
+    return -1;
+  }
+};
+/** w11648: the size a report gives: the one on file while the target is the one measured, 0 once it is gone (moved aside or cleaned up). */
+function sizeReported(d: FfuSlotDeps, s: FfuSlot): { targetBytes?: number; sizedAt?: string } {
+  const mtime = targetMtime(d.root, s.id);
+  if (mtime < 0) return { targetBytes: 0, sizedAt: new Date(d.now()).toISOString() };
+  return s.sized?.mtime === mtime ? { targetBytes: Math.round(s.sized.gb * 1024 ** 3), sizedAt: s.sized.at } : {};
+}
+const sizedAs = (m: TargetSize, now: number, mtime: number) => ({ gb: Math.round((m.whole ? m.gb : Math.max(m.gb, FFU_COLD_BUILD_GB)) * 10) / 10, whole: m.whole, at: new Date(now).toISOString(), mtime });
+
 /**
  * w8726: a slot's target size, kept on the slot. A size is used again for ADMISSION_SIZE_FRESH_MS while the target folder's
  * own mtime is the same: a clean-up that removed or emptied it (the first step a refused take asks for) measures again, as
@@ -2276,21 +2612,14 @@ export const ADMISSION_ASK_WAIT_MS = 90_000;
  */
 function admissionSizer(d: FfuSlotDeps, a: FfuSlotDeps['admission']): (s: FfuSlot) => TargetSize {
   const now = d.now();
-  const mtimeOf = (dir: string) => {
-    try {
-      return fs.statSync(dir).mtimeMs;
-    } catch {
-      return -1;
-    }
-  };
   return (s) => {
     const at = Date.parse(s.sized?.at ?? '') || 0;
     const dir = slotTarget(d.root, s.id);
-    const mtime = mtimeOf(dir);
+    const mtime = targetMtime(d.root, s.id);
     if (s.sized && now >= at && now - at < ADMISSION_SIZE_FRESH_MS && s.sized.mtime === mtime) return s.sized;
+    if (judgeLate(d)) return s.sized ?? { gb: 0, whole: false }; // w10397: no walk of a target after a list's deadline
     const m = (a?.sizeOf ?? targetSizeGB)(dir);
-    s.sized = { gb: Math.round((m.whole ? m.gb : Math.max(m.gb, FFU_COLD_BUILD_GB)) * 10) / 10, whole: m.whole, at: new Date(now).toISOString(), mtime };
-    return s.sized;
+    return (s.sized = sizedAs(m, now, mtime));
   };
 }
 
@@ -2343,9 +2672,9 @@ function judgeHandOver(d: FfuSlotDeps, st: FfuSlotState, o: { slot?: FfuSlot; br
   const ownBranch = !!s && !!o.branch && s.branch === o.branch;
   const target = s ? o.size(s) : { gb: 0, whole: true };
   // No need (a warm slot of the own branch): the other holders' targets are not walked.
-  const needs = !s || admissionNeedGB({ targetGB: target.gb, ownBranch, measuredGB: o.measuredGB }) > 0;
+  const needs = !s || admissionNeedGB({ targetGB: target.gb, ownBranch, measuredGB: o.measuredGB, steady: d.facts?.steadyFfu }) > 0;
   const others = !needs ? [] : buildsPending(d, st, o.size, s);
-  return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target, ownBranch, freeGB: o.freeGB, others, warnGB: d.facts?.warnFreeGB, measuredGB: o.measuredGB });
+  return judgeAdmission({ slot: s?.id ?? 'new', fresh: !s, target, ownBranch, freeGB: o.freeGB, others, warnGB: d.facts?.warnFreeGB, measuredGB: o.measuredGB, steady: d.facts?.steadyFfu });
 }
 
 /**
@@ -2357,7 +2686,8 @@ function freeSlotWaits(d: FfuSlotDeps, st: FfuSlotState, open: readonly FfuSlot[
   const out = new Map<string, { waits: 'line' | 'disk'; why: string }>();
   const now = d.now();
   let left = [...open];
-  const line = lineOf(d, st).filter((w) => !w.disk && asksNow(d, w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
+  const passed = sleepersPassed(d, st);
+  const line = lineOf(d, st).filter((w) => !w.disk && asksNow(d, w) && !(passed && asleepInLine(d, st, w)) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER);
   const granted = (w: FfuWaiter) => grantedSlot(d.facts, st, w.session, now);
   for (const w of [...reservedFor(d, st), ...line.filter((x) => !granted(x))]) {
     const s = left[0];
@@ -2449,13 +2779,33 @@ function admit(d: FfuSlotDeps, st: FfuSlotState, o: TakeOptions, cands: FfuSlot[
 /** w11267: this computer hands this worker no new slot (noNewHeavyWork). Not a NoFreeSlot: waiting for one gets it nothing. */
 export class HeavyWorkOff extends Error {}
 
+/** w11596: the same with an end: the line is kept as it is, so waiting for one in it (asleep) is right. */
+export class SlotLineKept extends HeavyWorkOff {}
+const LINE_KEPT = 'the slot line on this computer is kept as it is';
+
 function refuseNewSlot(d: FfuSlotDeps): void {
-  const why = d.session ? heavyBarReader(d.root, d.now())(d.session) : undefined;
+  const { why, keeps } = (d.session && heavyBars(d.root, d.now()).get(d.session)) || {};
+  if (why && keeps) {
+    keepPlace(slotsBase(d.root), d.session, d.now(), WAITER_KEEP_MS);
+    throw new SlotLineKept(`no new build slot is handed out on this computer ${keeps} (${why}); ${LINE_KEPT}. ${HEAVY_WORK_WAIT}`);
+  }
   if (why) throw new HeavyWorkOff(`no new build slot on this computer: it takes no new heavy work (${why}). Do not wait for one. ${HEAVY_WORK_CARRY_ON}`);
 }
 
-/** Take a slot (or keep the one held): its id, after the checkout is ready. Throws NoFreeSlot with the reason when none can be had. */
+/**
+ * Take a slot (or keep the one held): its id, after the checkout is ready. Throws NoFreeSlot with the reason when none can be had.
+ * w10397: its waits for the look lock and the slots' lock, one after the other, share one LOCK_WAIT_MS: each had its own.
+ */
 export function takeSlot(d: FfuSlotDeps, o: TakeOptions = {}): string {
+  d.lockUntil = d.now() + LOCK_WAIT_MS;
+  try {
+    return lookAndTake(d, o);
+  } finally {
+    d.lockUntil = undefined;
+  }
+}
+
+function lookAndTake(d: FfuSlotDeps, o: TakeOptions): string {
   const remote = o.remote ?? FFU_REMOTE;
   if (!readSlotState(d.root).slots.some((s) => s.holder === d.session || s.freedFrom === d.session)) refuseNewSlot(d); // before it gets a place in line
   // w10397: the place in line is stamped before the lock and while waiting for it, so a held lock costs nobody their place.
@@ -2591,6 +2941,8 @@ function takeUnderLock(
   l: { standing: (st: FfuSlotState, inLine: boolean) => string | undefined; judged?: { why: string; key: string }; current: () => boolean; stay: () => void },
 ): string {
   return withLock(d, () => {
+    // w11648: the wait for the lock can last minutes, and the setting is off while the computer is short of memory
+    if (d.facts?.steadyFfu) d.facts = d.readFacts?.() ?? d.facts;
     // w10397: again under the lock: another look may have judged the slots meanwhile. This one then only joins the line.
     const st = readSlotLine(d.root);
     const still = l.standing(st, false);
@@ -2659,12 +3011,25 @@ function lineOf(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
     return v;
   };
   return (st.waiters ?? [])
-    .filter((w) => !leftSlotLine(d.facts, w.session, d.now()) && (d.now() - t(w.seen) < WAITER_KEEP_MS || sleepsInLine(d.facts, w.session, d.now())))
+    .filter((w) => !leftSlotLine(d.facts, w.session, d.now()) && (d.now() - t(w.seen) < WAITER_KEEP_MS || sleptLately(d.facts, w.session, d.now()) || sleepsInLine(d.facts, w.session, d.now())))
     .sort((a, b) => r(b) - r(a) || t(a.since) - t(b.since) || (a.session < b.session ? -1 : 1));
 }
 
+/** heavyBars, read at most once a second per look: a line asks it for each waiter. */
+const barsRead = new WeakMap<FfuSlotDeps, { at: number; bars: ReturnType<typeof heavyBars> }>();
+function barredNow(d: FfuSlotDeps): ReturnType<typeof heavyBars> {
+  const now = d.now();
+  const had = barsRead.get(d);
+  if (had && now >= had.at && now - had.at < 1000) return had.bars;
+  const bars = heavyBars(d.root, now);
+  barsRead.set(d, { at: now, bars });
+  return bars;
+}
+
 /** Whether a waiter in line asks for a slot now: seen lately, or asleep there until the portal resumes it (w10898); one refused for disk only while it asks. */
-const asksNow = (d: FfuSlotDeps, w: FfuWaiter): boolean => d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS || (!w.disk && sleepsInLine(d.facts, w.session, d.now()));
+// w11596: never one that gets no new slot here for now (heavyBars): it keeps its place, and holds no slot back from who may have one.
+const asksNow = (d: FfuSlotDeps, w: FfuWaiter): boolean => !barredNow(d).has(w.session) && asksAt(d, w);
+const asksAt = (d: FfuSlotDeps, w: FfuWaiter): boolean => d.now() - (Date.parse(w.seen) || 0) < WAITER_ACTIVE_MS || (!w.disk && sleepsInLine(d.facts, w.session, d.now()));
 
 /**
  * w8597: whether another worker asks for a slot now (`asking`: this take; else a waiter still asking in line), and one read of
@@ -2748,13 +3113,18 @@ function limitContended(d: FfuSlotDeps, st: FfuSlotState, c: SlotJudging, verdic
 /**
  * w11473: the workers a slot is set aside for now (resumed for one, not taken yet), in the line's order. One the line on file has
  * lost counts too: the portal's word is the reservation. One refused for disk since holds none back: it waits for room, not a slot.
+ * w11648 (the pool's steadyFfu): one refused for disk before the portal resumed it is resumed for that room, so the slot is its
+ * until it asks again or the grant ends.
  */
 function reservedFor(d: FfuSlotDeps, st: FfuSlotState): FfuWaiter[] {
   const now = d.now();
   const known = new Set((st.waiters ?? []).map((w) => w.session));
-  const lost = Object.entries(d.facts?.owners ?? {}).flatMap(([session, o]) => (o.slotGranted && o.slotWait && !known.has(session) ? [{ session, since: o.slotWait, seen: o.slotWait }] : []));
+  const word = new Map(Object.entries(d.facts?.owners ?? {}).flatMap(([session, o]) => (o.slotGranted && o.slotWait ? [[session, o.slotWait] as const] : [])));
+  for (const [session, x] of Object.entries(d.facts?.setAside ?? {})) if (!word.has(session)) word.set(session, x.since); // w11593: the other portal's
+  const lost = [...word].flatMap(([session, since]) => (known.has(session) ? [] : [{ session, since, seen: since }]));
   const all = lost.length ? { ...st, waiters: [...(st.waiters ?? []), ...lost] } : st;
-  return lineOf(d, all).filter((w) => !w.disk && grantedSlot(d.facts, st, w.session, now));
+  const refusedSince = (w: FfuWaiter) => !!w.disk && (!d.facts?.steadyFfu || (Date.parse(w.seen) || 0) >= grantedAt(d.facts, w.session));
+  return lineOf(d, all).filter((w) => !refusedSince(w) && !barredNow(d).has(w.session) && grantedSlot(d.facts, st, w.session, now));
 }
 
 const setAsideText = (d: FfuSlotDeps, w: FfuWaiter): string => `set aside for ${w.session} until ${new Date(grantEnds(d.facts, w.session)).toISOString().slice(11, 16)} UTC (resumed to take it)`;
@@ -2773,6 +3143,25 @@ function grantedMeanwhile(d: FfuSlotDeps, st: FfuSlotState, pick: FfuSlot, known
   return setAside(reserved, others, slotsToMake(st.slots, d.max)).served < reserved.length ? late : undefined;
 }
 
+/** Whether a waiter with no slot set aside for it sleeps in line: it said so after its last look, or that look is old. */
+const asleepInLine = (d: FfuSlotDeps, st: FfuSlotState, w: FfuWaiter): boolean => {
+  const now = d.now();
+  const seen = Date.parse(w.seen) || 0;
+  return !grantedSlot(d.facts, st, w.session, now) && sleepsInLine(d.facts, w.session, now) && (now - seen >= WAITER_ACTIVE_MS || Date.parse(d.facts?.owners?.[w.session]?.slotWait ?? '') >= (seen || Infinity));
+};
+
+/**
+ * w11648: whether every released slot stood untaken for SLEEPER_HOLD_MS in which the portal could have resumed a sleeper, so the workers
+ * asleep in line hold none from one that asks now. Every one: a slot nobody can use must not cost a sleeper the one released just now.
+ */
+const sleepersPassed = (d: FfuSlotDeps, st: FfuSlotState): boolean => {
+  const could = Date.parse(d.facts?.sleepersSince ?? '');
+  if (!d.facts?.steadyFfu || !could) return false;
+  const released = st.slots.filter((s) => !s.holder && !overSlotCount(s.id, d.max));
+  const since = (s: FfuSlot) => Math.max(could, Date.parse(s.usedAt ?? '') || 0, Date.parse(s.freedAt ?? '') || 0);
+  return released.length > 0 && released.every((s) => d.now() - since(s) >= SLEEPER_HOLD_MS);
+};
+
 /**
  * w7548: the waiters still asking (seen within WAITER_ACTIVE_MS) who asked before this session (all of them, if it is not in
  * line). w8726: those refused a slot, or with `disk` those refused for disk (they wait for room, not a slot: admit holds them).
@@ -2789,22 +3178,25 @@ export function waitersAhead(d: FfuSlotDeps, st: FfuSlotState, disk = false): Ff
   const rank = (session: string) => sessionPriority(d.facts, session);
   const mine = rank(d.session);
   const granted = (session: string) => grantedSlot(d.facts, st, session, now);
-  // Asleep: it said so after its last look, or that look is old.
-  const asleep = (w: FfuWaiter) => !granted(w.session) && sleepsInLine(d.facts, w.session, now) && (now - (Date.parse(w.seen) || 0) >= WAITER_ACTIVE_MS || Date.parse(d.facts?.owners?.[w.session]?.slotWait ?? '') >= (Date.parse(w.seen) || Infinity));
+  const asleep = (w: FfuWaiter) => asleepInLine(d, st, w);
   const resumed = granted(d.session);
   if (!disk) {
+    const passed = sleepersPassed(d, st);
     const reserved = reservedFor(d, st);
     const at = reserved.findIndex((w) => w.session === d.session);
     if (at >= 0) return reserved.slice(0, at);
-    const rest = me < 0 ? line.filter((w) => rank(w.session) >= mine) : line.slice(0, me);
+    const rest = (me < 0 ? line.filter((w) => rank(w.session) >= mine) : line.slice(0, me)).filter((w) => !(passed && asleep(w)));
     return [...reserved, ...rest.filter((w) => w.session !== d.session && !w.disk && !granted(w.session) && asksNow(d, w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER)];
   }
+  // w11648: on a computer with steadyFfu a sleeper holds the room from nobody, not for 3 minutes either: the portal resumes it when there is room
+  // (server/ffuSlotWait.ts slotTurn), and its place in line stays. On m3 (2026-12-27 05:14Z) one held 15 GB from a 10 GB build.
+  const passSleepers = resumed || !!d.facts?.steadyFfu;
   const firstAsleep = line.findIndex(asleep);
   const behindSleeper = (w: FfuWaiter) => resumed && firstAsleep >= 0 && line.indexOf(w) > firstAsleep && !granted(w.session) && rank(w.session) <= mine;
   // One at its own cap (FFU_SLOTS_PER_WORKER) could take none of them, so it holds none back.
   // w8597 (review): one not in line yet goes in by its priority, so only the waiters of a priority at least its own are ahead
   return (me < 0 ? line.filter((w) => rank(w.session) >= mine) : line.slice(0, me)).filter(
-    (w) => w.session !== d.session && !!w.disk && asksNow(d, w) && !(resumed && asleep(w)) && !behindSleeper(w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER,
+    (w) => w.session !== d.session && !!w.disk && asksNow(d, w) && !(passSleepers && asleep(w)) && !behindSleeper(w) && heldSlots(st, w.session).length < FFU_SLOTS_PER_WORKER,
   );
 }
 
@@ -2840,7 +3232,7 @@ function waitInLine(d: FfuSlotDeps, st: FfuSlotState, branch: string | undefined
     // w10337: the oldest of its place file, its entry kept over a lost link and the portal's word of when it went to sleep.
     const kept = unsureWaiters(d.facts, st.waiters ?? [], line, d.now()).find((w) => w.session === d.session)?.since;
     const slept = sleepsInLine(d.facts, d.session, d.now()) ? d.facts?.owners?.[d.session]?.slotWait : undefined;
-    const since = Math.min(d.now(), readPlace(slotsBase(d.root), d.session)?.since ?? Infinity, Date.parse(kept ?? '') || Infinity, Date.parse(slept ?? '') || Infinity);
+    const since = Math.min(d.now(), readPlace(slotsBase(d.root), d.session)?.since ?? Infinity, Date.parse(kept ?? '') || Infinity, Date.parse(slept ?? '') || Infinity, Date.parse(d.facts?.asleep?.[d.session]?.since ?? '') || Infinity);
     line.push({ session: d.session, since: new Date(since).toISOString(), seen: at, ...(branch ? { branch } : {}) });
   }
   st.waiters = [...line, ...unsureWaiters(d.facts, st.waiters ?? [], line, d.now())];
@@ -2848,6 +3240,16 @@ function waitInLine(d: FfuSlotDeps, st: FfuSlotState, branch: string | undefined
 
 function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurrent: () => void): string {
   if (d.admission) d.admission.judged = undefined; // w8726: only this look's judgement is written on the slot
+  let rescued = '';
+  // w11639: a slot whose work cannot be read or saved is refused, and the refusal is in the log too
+  const guarded = (s: FfuSlot, f: () => string): string => {
+    try {
+      return f();
+    } catch (e) {
+      sayCheckout(d, `${s.id}: not taken, its files left as they were: ${(e as Error).message}`);
+      throw e;
+    }
+  };
   const base = o.base ?? 'main';
   {
     tellRescues(d, st);
@@ -2931,7 +3333,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
       // and take, and only for the slots a tier looks at (the branch's first, the rest only when the branch has none).
       const dirty = new Map<string, boolean>();
       const isDirty = (s: FfuSlot) => {
-        if (!dirty.has(s.id)) dirty.set(s.id, !!uncommitted(d, s.id));
+        if (!dirty.has(s.id)) dirty.set(s.id, !!(uncommitted(d, s.id) ?? unsaved(d, s.id)));
         return dirty.get(s.id)!;
       };
       const clean = (l: FfuSlot[]) => l.filter((s) => !verdict.get(s)?.rescue && !isDirty(s));
@@ -2958,7 +3360,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
       // w8597 (second review, fifth): among slots free only on the contended limits, the order limitContended frees them in
       const cont = (s: FfuSlot) => !!verdict.get(s)?.contended;
       const corder = contendedOrder(d);
-      const sorted = pool.sort((a, b) => (cont(a) && cont(b) ? corder(a, b) : cont(a) !== cont(b) ? Number(cont(a)) - Number(cont(b)) : used(b) - used(a)));
+      // w11639: then one whose build output no other open request comes back to, before the warmest
+      const sorted = pool.sort((a, b) => (cont(a) && cont(b) ? corder(a, b) : cont(a) !== cont(b) ? Number(cont(a)) - Number(cont(b)) : Number(!!neededBy(d, a)) - Number(!!neededBy(d, b)) || used(b) - used(a)));
       // w8726: before any rescue or reset: under "on" the first of them whose build the disk can hold, else a free slot outside
       // that order: the branch's own free slots (a warm one is found even when the order above went elsewhere), then those with
       // no work to rescue (a smaller need, w10356); else the take waits.
@@ -3009,9 +3412,19 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
             throw new NoFreeSlot(`${pick.id} was free on the shorter limits, but on a second look ${again.why}. ${NO_SLOT_ADVICE}`);
           }
         }
-        if (v?.rescue) rescueInto(d, st, pick);
+        if (v?.rescue) {
+          const was = pick;
+          rescued = guarded(was, () => {
+            showMarkedFiles(d, was.id);
+            const r = rescueInto(d, st, was);
+            writeSlotState(d.root, st); // listed even when this take fails later
+            return `${v.rescue}; saved on ${r.branch}`;
+          });
+        }
         const other = pick.cargoHome && pick.cargoHome !== recordedCargoHome(d, pick.id) ? '; its target was built with another CARGO_HOME, so its dependencies rebuild once' : '';
         d.say(`ffu-slot: took ${pick.id}${pick.branch ? ` (last on ${pick.branch})` : ''}${held.length ? `, beside your ${held.map((s) => s.id).join(', ')}` : ''}: ${v?.why}${other}\n`);
+        const need = neededBy(d, pick);
+        if (need) d.say(`ffu-slot: ${pick.id}'s build output is from ${need}, still open: no other slot fitted, so that work's next build may start colder (w11639)\n`);
       }
     }
     if (!pick) {
@@ -3033,12 +3446,23 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
     let restarted = false;
     if (!yours || (o.branch && o.branch !== pick.branch) || !fs.existsSync(path.join(slotCheckout(d.root, pick.id), '.git'))) {
       if (yours) {
+        showMarkedFiles(d, pick.id);
         const work = checkoutWork(d, pick.id);
         if (work) throw new Error(`${pick.id}: ${work}: commit and push it before switching the slot to ${o.branch}`);
       }
       // w7295: changes still in another's (or a released) checkout are kept as a WIP commit on a rescue branch before the reset;
       // when that cannot be done, rescueWork throws and the take is refused with the checkout untouched.
-      if (uncommitted(d, pick.id)) rescueInto(d, st, pick.holder || pick.freedFrom ? pick : { ...pick, freedFrom: 'released' });
+      // w11639: so are commits on no branch of origin, stashes, edits in files marked assume-unchanged, and files with no .git.
+      const slot = pick;
+      const last = slot.holder ?? slot.freedFrom ?? slot.lastHolder;
+      const was = guarded(slot, () => {
+        if (!yours) showMarkedFiles(d, slot.id);
+        const n = st.rescues?.length ?? 0;
+        const found = saveBeforeReset(d, st, slot, o.branch);
+        if ((st.rescues?.length ?? 0) > n) writeSlotState(d.root, st); // listed even when this take fails later
+        return found;
+      });
+      sayCheckout(d, `${slot.id}${last ? `, last ${last}'s` : ''}${slot.branch ? ` on ${slot.branch}` : ''}: ${[rescued, was].filter(Boolean).join('; ') || 'clean, nothing to save'}`);
       // F7: a new holder is one the slot changed hands to, as w8544 reads it below (its last holder, freed or released, is another).
       prepare(d, pick.id, o.branch, base, (pick.holder ?? pick.freedFrom ?? pick.lastHolder) !== d.session);
       pick.branch = o.branch;
@@ -3050,7 +3474,7 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
         pick.usedAt = new Date(d.now()).toISOString();
         throw new NoFreeSlot(`${pick.id} is ${setAsideText(d, late)}, which came while this take set the slot up. You are in line after it (w11473). ${NO_SLOT_ADVICE}`);
       }
-    }
+    } else sayCheckout(d, `${pick.id} is yours already: left as it is, not reset`);
     const at = new Date(d.now()).toISOString();
     // w8948: a switch of a slot this session holds is dated as a take too: admission's sums count a build still writing for an
     // hour from its take (pendingGB), and a switched slot's build starts now, not at the hold's first take. Hold age in the
@@ -3066,6 +3490,8 @@ function takeLocked(d: FfuSlotDeps, o: TakeOptions, st: FfuSlotState, needCurren
     }
     pick.lastHolder = d.session;
     pick.holder = d.session;
+    if (d.scope) pick.label = { session: d.session, scope: d.scope };
+    else delete pick.label;
     delete pick.freedFrom;
     delete pick.freedAt;
     delete pick.freedContended;
@@ -3254,6 +3680,23 @@ export function sweepSlots(d: FfuSlotDeps): string[] {
   });
 }
 
+/** w11648: why a slot above the count stays while the sweep is on warn. */
+const NOT_SAVED = 'it holds work that is saved nowhere else, and ffuSlotSweep warn saves none';
+
+/**
+ * w11648: the count is a person's own choice, so it is reached with `ffuSlotSweep` on warn too: the daemon removes the released
+ * slots above a count lowered for this computer (under the default, which the portal sends to every one), and only one with nothing
+ * left to save. No holder's slot is judged or freed and no rescue is made or pushed. On 2026-12-27 m3's count went from 2 to 1 and slot2's 17.5 GB stayed.
+ */
+export function retireSavedSlots(d: FfuSlotDeps): void {
+  if (d.session || d.partialView?.() || (liveCountFile(d.root) ?? FFU_SLOTS_DEFAULT_MAX) >= FFU_SLOTS_DEFAULT_MAX) return;
+  withLock(d, () => {
+    const st = readSlotLine(d.root);
+    retireSlots(d, st, true);
+    writeSlotState(d.root, st);
+  });
+}
+
 /** w10899: where a retired slot's folder waits for its delete, out of every take's way (`<slot>-<ms>`). */
 const RETIRED_DIR = 'retired';
 /** In a retired slot's folder that was put back for a clone that borrows from it (dropRetiredSlots). */
@@ -3270,7 +3713,7 @@ const RETIRED_NAME = /^slot\d+-\d+$/;
  * git repository somebody made anywhere in the slot (w10337) keeps it: only the checkout is rescued. The clean-up, which asks git
  * about such a repository, takes cargo output with one in it; one elsewhere stays until somebody removes it.
  */
-function retireSlots(d: FfuSlotDeps, st: FfuSlotState): void {
+function retireSlots(d: FfuSlotDeps, st: FfuSlotState, savedOnly = false): void {
   st.slots.push(...lentSlots(d, st));
   for (const s of st.slots.filter((x) => !x.holder && overSlotCount(x.id, d.max))) {
     try {
@@ -3283,11 +3726,12 @@ function retireSlots(d: FfuSlotDeps, st: FfuSlotState): void {
         if (!v.free) throw new Error(v.why);
         const use = slotInUse(d, s, procs);
         if (use) throw new Error(use === 'unknown' ? 'the process list cannot be read' : use);
+        if (savedOnly) saveSlotWork(d, st, s, true); // it saves nothing, only refuses: before the walk below, which takes seconds
         // All of the slot but its checkout's own .git and what cargo and sccache keep for it (cargo's git clones are downloads).
         const inside = (at: string, not: RegExp) => (fs.existsSync(at) ? fs.readdirSync(at).filter((n) => !not.test(n)).map((n) => path.join(at, n)) : []);
         const repo = repoInside([...inside(dir, /^(ffu|cargo|sccache-tmp)$/i), ...inside(slotCheckout(d.root, s.id), /^\.git$/i)]);
         if (repo) throw new Error(`${repo}: the slot stays until that is gone (the clean-up takes cargo output with one in it once its work is saved)`);
-        saveSlotWork(d, st, s);
+        saveSlotWork(d, st, s, savedOnly);
         const gone = path.join(slotsBase(d.root), RETIRED_DIR, `${s.id}-${d.now()}`);
         fs.mkdirSync(path.dirname(gone), { recursive: true });
         stopCacheServers(d, [s.id]);
@@ -3348,15 +3792,20 @@ function repoInside(dirs: readonly string[]): string | undefined {
 }
 
 /** w10899: save all a slot's checkout holds that is nowhere else (retireSlots). Throws when any of it cannot be saved. */
-function saveSlotWork(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot): void {
+function saveSlotWork(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot, savedOnly = false): void {
   const wt = slotCheckout(d.root, s.id);
+  // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
+  const kept = fs.existsSync(slotDir(d.root, s.id)) ? fs.readdirSync(slotDir(d.root, s.id)).find((n) => n.startsWith(KEPT_CHECKOUT)) : undefined;
+  if (kept) throw new Error(`${fwd(path.join(slotDir(d.root, s.id), kept))} has files a take moved aside (w11639)`);
   if (!fs.existsSync(wt)) return;
+  // sync-ok: a take or a sweep, a process of its own (runFfuSlotBrokered, runFfuSlotSweep)
   if (!fs.existsSync(path.join(wt, '.git'))) {
     if (fs.readdirSync(wt).length) throw new Error('its checkout has files and no .git, so what they are is not known');
     return;
   }
   const repo = repoDir(d.root);
   if (checkoutWork(d, s.id)) {
+    if (savedOnly) throw new Error(NOT_SAVED);
     rescueInto(d, st, s.freedFrom ? s : { ...s, freedFrom: s.lastHolder ?? 'released' });
     writeSlotState(d.root, st);
   }
@@ -3367,16 +3816,40 @@ function saveSlotWork(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot): void {
   const lines = (args: string[], what: string) => must(d.git(args, wt, env), what).split('\n').map((l) => l.trim()).filter(Boolean);
   const replaces = lines(['for-each-ref', '--format=%(refname)', 'refs/replace'], 'git for-each-ref');
   if (replaces.length) throw new Error(`its checkout has ${replaces.length} replace ref(s) (${replaces[0]}), which slot retirement does not rescue`);
-  const tips = lines(['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads'], 'git for-each-ref').map((l) => ({ sha: l.split(' ')[0]!, from: l.slice(l.indexOf(' ') + 1) }));
-  const stashed = d.git(['rev-parse', '--verify', '--quiet', 'refs/stash'], wt, env).code === 0;
-  if (stashed) tips.push(...lines(['log', '-g', '--format=%H', 'refs/stash'], 'git stash list').map((sha) => ({ sha, from: 'a stash' })));
+  let tips = lines(['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads'], 'git for-each-ref').map((l) => ({ sha: l.split(' ')[0]!, from: l.slice(l.indexOf(' ') + 1) }));
+  if (savedOnly) {
+    // w11648: one git for all branches (a slot has over 100, and saveTips asks 0.4 s for each): a tip origin lacks is itself in this list
+    const ahead = new Set(lines(['rev-list', '--branches', '--not', '--remotes'], 'git rev-list'));
+    tips = tips.filter((x) => ahead.has(x.sha));
+  }
+  tips.push(...stashTips(d, wt, env));
+  saveTips(d, st, s, tips, 'retired', wt, env, savedOnly);
+}
+
+interface Tip {
+  sha: string;
+  from: string;
+}
+
+/** The stashes of a slot's own clone. */
+function stashTips(d: FfuSlotDeps, wt: string, env: NodeJS.ProcessEnv): Tip[] {
+  if (!refThere(d.git(['rev-parse', '--verify', '--quiet', 'refs/stash'], wt, env), 'refs/stash')) return [];
+  return must(d.git(['log', '-g', '--format=%H', 'refs/stash'], wt, env), 'git stash list').split('\n').map((l) => l.trim()).filter(Boolean).map((sha) => ({ sha, from: 'a stash' }));
+}
+
+/** Each of a slot clone's commits that neither origin nor a rescue has, on a rescue branch `<slot>-<kind>-<sha8>` of its own. */
+function saveTips(d: FfuSlotDeps, st: FfuSlotState, s: FfuSlot, tips: Tip[], kind: 'retired' | 'stash', wt: string, env: NodeJS.ProcessEnv, savedOnly = false): void {
+  const repo = repoDir(d.root);
+  const lines = (args: string[], what: string) => must(d.git(args, wt, env), what).split('\n').map((l) => l.trim()).filter(Boolean);
   for (const { sha, from } of tips) {
     if (!lines(['rev-list', '-n', '1', sha, '--not', '--remotes'], 'git rev-list').length) continue;
     const kept = d.git(['rev-list', '-n', '1', sha, '--not', '--remotes', '--glob=refs/heads/rescue/*'], repo);
     if (kept.code === 0 && !kept.out.trim()) continue;
-    const branch = `rescue/ffu-slot/${s.id}-retired-${sha.slice(0, 8)}`;
-    must(d.git(['branch', '-f', branch, sha], wt, pin.env), 'git branch');
+    if (savedOnly) throw new Error(NOT_SAVED);
+    const branch = `rescue/ffu-slot/${s.id}-${kind}-${sha.slice(0, 8)}`;
+    must(d.git(['branch', '-f', branch, sha], wt, env), 'git branch');
     must(d.git(['fetch', '--quiet', '--no-tags', wt, `+refs/heads/${branch}:refs/heads/${branch}`], repo), 'git fetch (the rescue into the shared clone)');
+    readBack(d, branch, sha);
     const r: FfuRescue = { holder: s.lastHolder ?? 'a past holder', slot: s.id, branch, sha, from, pushed: false, at: new Date(d.now()).toISOString() };
     (st.rescues ??= []).push(r);
     writeSlotState(d.root, st);
@@ -3434,13 +3907,14 @@ function setReleased(st: FfuSlotState, list: NonNullable<FfuSlotState['released'
  * walk's, unless it already grew by the most that counts; and a holder that built nothing. What the clean-up took meanwhile
  * lowers the figure, never raises it over what was written.
  */
-function growthOf(d: FfuSlotDeps, slots: FfuSlot[]): Map<string, { take: string; gb: number }> {
+function growthOf(d: FfuSlotDeps, slots: FfuSlot[], sizes?: ReadonlyMap<string, TargetSize>): Map<string, { take: string; gb: number }> {
   const out = new Map<string, { take: string; gb: number }>();
   for (const s of slots) {
     const m = s.admitted;
     if (!m || m.holder !== s.holder || !m.whole || m.targetGB === undefined || m.targetGB < FFU_WARM_TARGET_MIN_GB || !(m.gb > 0)) continue;
     const dir = slotTarget(d.root, s.id);
-    const t = d.admission?.sizeOf ? d.admission.sizeOf(dir) : targetSizeGB(dir, { budgetMs: GROWTH_WALK_MS, stopGB: m.targetGB + FFU_LONG_SESSION_GB });
+    const known = sizes?.get(s.id);
+    const t = known?.whole ? known : d.admission?.sizeOf ? d.admission.sizeOf(dir) : targetSizeGB(dir, { budgetMs: GROWTH_WALK_MS, stopGB: m.targetGB + FFU_LONG_SESSION_GB });
     const gb = Math.min(FFU_LONG_SESSION_GB, Math.round((t.gb - m.targetGB) * 10) / 10);
     if (gb >= GROWTH_BUILD_GB && (t.whole || gb >= FFU_LONG_SESSION_GB)) out.set(s.id, { take: m.at, gb });
   }
@@ -3453,7 +3927,10 @@ function growthOf(d: FfuSlotDeps, slots: FfuSlot[]): Map<string, { take: string;
  */
 export function releaseSlot(d: FfuSlotDeps, which: { branch?: string; slot?: string } = {}): string[] {
   const asked = (st: FfuSlotState) => heldSlots(st, d.session).filter((s) => (!which.slot || s.id === which.slot) && (!which.branch || s.branch === which.branch));
-  const grew = growthOf(d, asked(readSlotState(d.root))); // before the lock: a walk of a big target takes seconds
+  const giving = asked(readSlotState(d.root));
+  // w11648: what is left in it, so the portal knows a warm slot from a cold one: else a slot first built in reads as empty until the next take.
+  const sizes = new Map(d.facts?.steadyFfu ? giving.map((s) => [s.id, (d.admission?.sizeOf ?? ((x: string) => targetSizeGB(x, { budgetMs: GROWTH_WALK_MS })))(slotTarget(d.root, s.id))] as const) : []);
+  const grew = growthOf(d, giving, sizes); // before the lock: a walk of a big target takes seconds
   return withLock(d, () => {
     const st = readSlotLine(d.root);
     const mine = asked(st);
@@ -3471,6 +3948,8 @@ export function releaseSlot(d: FfuSlotDeps, which: { branch?: string; slot?: str
       delete s.holder;
       s.usedAt = new Date(d.now()).toISOString();
       out.push(s.id);
+      const size = sizes.get(s.id);
+      if (size) s.sized = sizedAs(size, d.now(), targetMtime(d.root, s.id));
       const g = grew.get(s.id);
       if (g && g.take === s.admitted?.at) st.growth = growthNow([...(st.growth ?? []), { slot: s.id, gb: g.gb, at: s.usedAt }], d.now());
       // w8814: the slot's target is throwaway under the shared caches; whoever ran the release deletes it after the lock (dropTargets)
@@ -3723,6 +4202,7 @@ export const USAGE = `usage: ffu-slot take [--branch <b>] [--base <b>] [--wait <
   leave: step out of the ffu build slot line when you no longer need a build slot
   list: every slot, its holder, branch and whether it is free
   sweep: free every slot whose holder finished or left it unused past its limit, saving its work on a rescue branch first
+    --over-count: only remove the released slots above this computer's set count whose work is saved already (the daemon's)
   --help or -h with any subcommand prints this and changes nothing; a flag a subcommand does not take changes nothing (exit 2)
 `;
 
@@ -3736,7 +4216,7 @@ const SLOT_FLAGS: Record<string, Record<string, boolean>> = {
   release: { '--branch': true, '--slot': true },
   leave: {},
   list: { '--json': false },
-  sweep: {},
+  sweep: { '--over-count': false },
 };
 const HELP_WORDS = new Set(['--help', '-h', '-?', 'help']);
 
@@ -3854,15 +4334,16 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
     if (cmd === 'list' && opts.has('--json')) {
       // w7904: the daemon's report runs on the daemon's node every few minutes, so it keeps each slot's cargo runner current.
       if (!d.session) refreshSlotCargoConfigs(d.root);
-      d.write(`${JSON.stringify(slotsReport(d))}\n`);
+      d.write(`${JSON.stringify(slotsReport(boundedReads(d, d.session ? LIST_JUDGE_MS : REPORT_JUDGE_MS)))}\n`);
       return 0;
     }
     if (cmd === 'list') {
+      d = boundedReads(d, LIST_JUDGE_MS);
       const st = readSlotLine(d.root);
       if (!st.slots.length) d.write(`no ffu slots yet in ${fwd(slotsBase(d.root))} (max ${d.max})\n`);
       // w5912: the last use slotFree and the portal's report read (slotLastUsed), not only the stamp a take wrote in slots.json.
       const c = contention(d, st, false);
-      const judged = new Map(st.slots.map((s) => [s, slotFree(d, s, c)] as const));
+      const judged = new Map(st.slots.map((s) => [s, judgeSlot(d, s, c)] as const));
       const refusedTo = freeSlotWaits(d, st, st.slots.filter((s) => !s.holder && judged.get(s)!.free && !overSlotCount(s.id, d.max)));
       for (const s of st.slots) {
         const used = slotLastUsed(d, s);
@@ -3874,6 +4355,10 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
       // w7548: the workers in line for a slot, the oldest first.
       for (const w of lineOf(d, st)) d.write(`waiting\t${w.session}\t${w.since}\tlast asked ${w.seen}${w.branch ? ` for ${w.branch}` : ''}\n`);
       for (const r of st.rescues ?? []) d.write(`rescue\t${r.branch}\t${r.at}\t${r.holder}'s work from ${r.slot}${r.pushed ? `, pushed to origin${r.pushedAs ? ` as ${r.pushedAs}` : ''}` : `, in the shared clone only${r.pushError ? ` (${r.refused ? 'refused for good, not tried again' : 'push failed'}: ${r.pushError})` : ''}`}${r.leftOut?.length ? `; left out, on the local branch only: ${leftOutText(r.leftOut)}` : ''}\n`);
+      return 0;
+    }
+    if (cmd === 'sweep' && opts.has('--over-count')) {
+      retireSavedSlots(d);
       return 0;
     }
     if (cmd === 'sweep') {
@@ -3888,7 +4373,7 @@ export function ffuSlotMain(argv: string[], d: FfuSlotDeps): number {
     d.say(`ffu-slot: ${(e as Error).message}\n`);
     // w5616 (review w7766 2): the daemon's one-try take, refused only by a busy lock, tries again within the worker's wait.
     if (e instanceof LockBusy && process.env[FFU_SLOT_LEASE_VAR] === 'run') return FFU_BROKER_LOCK_BUSY;
-    return e instanceof NoFreeSlot ? 4 : 3;
+    return e instanceof NoFreeSlot || e instanceof SlotLineKept ? 4 : 3;
   }
 }
 
@@ -3999,10 +4484,21 @@ export function liveTakeSweepMode(root: string, env: NodeJS.ProcessEnv = process
   }
 }
 
+/** w11648: whether this Mac's memory pressure reads normal now (server/system.ts parsePressure). */
+const pressureNormal = (): boolean => {
+  // sync-ok: a take, a sweep or a list, each a process of its own (runFfuSlotBrokered, readFfuSlotsReport)
+  const r = spawnSync('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'], { encoding: 'utf8', timeout: 5000 });
+  return r.status === 0 && r.stdout.trim() === '1';
+};
+
 export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDeps {
   const readFacts = () => {
     try {
-      return env.FF_CLEANUP_FACTS ? (JSON.parse(fs.readFileSync(env.FF_CLEANUP_FACTS, 'utf8')) as CleanupFacts) : undefined;
+      if (!env.FF_CLEANUP_FACTS) return undefined;
+      const f = JSON.parse(fs.readFileSync(env.FF_CLEANUP_FACTS, 'utf8')) as CleanupFacts;
+      if (f.steadyFfu && process.platform === 'darwin' && !pressureNormal()) delete f.steadyFfu; // w11648: the file is up to 30 s old
+      const at = env.FF_WORKER_ROOT || f.root;
+      return at ? withSetAsides(f, slotsBase(at), Date.now()) : f;
     } catch {
       return undefined;
     }
@@ -4013,6 +4509,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
   return {
     root,
     session: env.FF_SESSION_ID ?? '',
+    ...(env.FF_DAEMON_SCOPE ? { scope: env.FF_DAEMON_SCOPE } : {}),
     cargoHome: workerCargoHome(root, env, '').home, // the home folder only names a seed's source, which take does not need
     max: liveFfuSlotMax(root, env), // w10899: the daemon's file first, so a new count reaches a running agent
     readMax: () => liveFfuSlotMax(root, env),
@@ -4033,8 +4530,8 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     ...(['warn', 'on'].includes(env[ADMISSION_VAR]?.trim().toLowerCase() ?? '') ? { admission: { mode: () => liveAdmissionMode(root, env), canAsk: env[FFU_SLOT_LEASE_VAR] !== 'run' && rpcAvailable(env) } } : {}),
     now: () => Date.now(),
     refusalFreshMs: REFUSAL_FRESH_MS,
-    git: (args, cwd, extra) => {
-      const r = gitSpawnSync(limitDownload(args), { cwd, env: slotGitEnv(args, extra ? { ...process.env, ...extra } : process.env), encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: talksToOrigin(args) ? NET_GIT_LIMIT_MS : 20 * 60_000 });
+    git: (args, cwd, extra, limitMs) => {
+      const r = gitSpawnSync(limitDownload(args), { cwd, env: slotGitEnv(args, extra ? { ...process.env, ...extra } : process.env), encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: Math.min(limitMs ?? Infinity, talksToOrigin(args) ? NET_GIT_LIMIT_MS : 20 * 60_000) });
       return { code: r.status ?? (r.error ? 127 : 1), out: r.stdout ?? '', err: r.stderr ?? (r.error ? r.error.message : '') };
     },
     freeGB: (dir) => {
@@ -4048,7 +4545,7 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
     write: (s) => void process.stdout.write(s),
     say: (s) => void process.stderr.write(s),
     sleep: (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
-    procs: () => listCommandLinesSync(),
+    procs: (limitMs) => listCommandLinesSync(process.platform, limitMs),
     pausedBuild: (session) => !!readQuietFile(root)?.paused.some((p) => p.session === session),
     timedTicket: (session) => queueTickets(benchLockDir(root), pidAlive).find((t) => t.mode === 'exclusive' && !t.revoked && t.session === session)?.what,
     partialView: () => cmdlinePartialView(),
@@ -4060,11 +4557,12 @@ export function realFfuSlotDeps(env: NodeJS.ProcessEnv = process.env): FfuSlotDe
  * process is always in a real list). Windows: Win32_Process (a Low worker sees the other workers' builds, measured on
  * LothDesktop 2026-12-06: their rustc and sccache with the slot's target in --out-dir); macOS and Linux: ps.
  */
-export function listCommandLinesSync(platform: NodeJS.Platform = process.platform): string[] | undefined {
+export function listCommandLinesSync(platform: NodeJS.Platform = process.platform, limitMs = 20_000): string[] | undefined {
   try {
+    const timeout = Math.min(limitMs, 20_000);
     const r = platform === 'win32'
-      ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '@(Get-CimInstance Win32_Process -Property CommandLine | ForEach-Object { [string]$_.CommandLine }) -join "`n"'], { encoding: 'utf8', windowsHide: true, timeout: 20_000, maxBuffer: 64 * 1024 * 1024 })
-      : spawnSync('ps', ['-axww', '-o', 'command='], { encoding: 'utf8', timeout: 20_000, maxBuffer: 64 * 1024 * 1024 });
+      ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '@(Get-CimInstance Win32_Process -Property CommandLine | ForEach-Object { [string]$_.CommandLine }) -join "`n"'], { encoding: 'utf8', windowsHide: true, timeout, maxBuffer: 64 * 1024 * 1024 })
+      : spawnSync('ps', ['-axww', '-o', 'command='], { encoding: 'utf8', timeout, maxBuffer: 64 * 1024 * 1024 });
     if (r.status !== 0 || !r.stdout) return undefined;
     const lines = r.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     return lines.length ? lines : undefined;
@@ -4094,11 +4592,11 @@ export function installFfuSlotShim(bin: string, factsFile: string, max: number, 
  */
 export function readFfuSlotsReport(o: { root: string; factsFile: string; max: number; sizes?: ReadonlyMap<string, { bytes: number; at: string }>; log?: (s: string) => void; script?: string }): Promise<FfuSlotsReport | undefined> {
   if (!fs.existsSync(stateFile(o.root))) return Promise.resolve(undefined);
-  const env = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '' };
+  const env = { ...projectEnv(), FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '' };
   const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, 'list', '--json'];
   return new Promise((resolve) => {
     // w6639: started from the spawn thread (its start held BEAST's daemon loop 16.4 s, 2026-11-28 01:08Z).
-    execFileOffThread(process.execPath, args, { env, timeout: 60_000, windowsHide: true, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+    execFileOffThread(process.execPath, args, { env, timeout: REPORT_KILL_MS, windowsHide: true, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         o.log?.(`ffu slots: list --json failed: ${(stderr || err.message).trim().slice(0, 200)}`);
         return resolve(undefined);
@@ -4107,7 +4605,7 @@ export function readFfuSlotsReport(o: { root: string; factsFile: string; max: nu
         const r = JSON.parse(stdout) as FfuSlotsReport;
         for (const s of r.slots) {
           const z = o.sizes?.get(s.id);
-          if (z) Object.assign(s, { targetBytes: z.bytes, sizedAt: z.at });
+          if (z && !(s.sizedAt && s.sizedAt > z.at)) Object.assign(s, { targetBytes: z.bytes, sizedAt: z.at });
         }
         resolve(r);
       } catch (e) {
@@ -4129,12 +4627,12 @@ export function readFfuSlotsReport(o: { root: string; factsFile: string; max: nu
 /** No kill timer on the daemon's sweep (0: never killed), for the reason above; a test holds it so. */
 export const FFU_SLOT_SWEEP_KILL_MS = 0;
 
-export function runFfuSlotSweep(o: { root: string; factsFile: string; max: number; script?: string; timeoutMs?: number; checkoutPin?: CheckoutPinMode }): Promise<{ ok: boolean; out: string }> {
-  const env: NodeJS.ProcessEnv = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '', [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn' };
+export function runFfuSlotSweep(o: { root: string; factsFile: string; max: number; script?: string; timeoutMs?: number; checkoutPin?: CheckoutPinMode; overCount?: boolean }): Promise<{ ok: boolean; out: string }> {
+  const env: NodeJS.ProcessEnv = { ...projectEnv(), FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '', [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn' };
   // w8105: none of the compile cache's either: the sweep is the daemon's, unfenced, and its stop of a freed slot's server would run
   // FF_SCCACHE, the worker root's tools/ copy a fenced worker may swap (the take that comes next stops one it finds anyway)
   for (const k of Object.keys(env)) if (/^FF_SCCACHE|^FF_COMPILE_CACHE_/i.test(k)) delete env[k];
-  const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, 'sweep'];
+  const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, 'sweep', ...(o.overCount ? ['--over-count'] : [])];
   return new Promise((resolve) => {
     // w6639: from the spawn thread, as readFfuSlotsReport.
     execFileOffThread(process.execPath, args, { env, timeout: o.timeoutMs ?? FFU_SLOT_SWEEP_KILL_MS, windowsHide: true, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
@@ -4250,8 +4748,10 @@ export const slotOfEnvLines = (out: string) => /^export FFU_SLOT='(slot\d+)'$/m.
  * too), so no orphan writes the shared clone after the lock's dead-pid rule passes the lock on. A caller that hangs up does
  * not kill it (brokeredTake stops asking and gives back what it took).
  */
-export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; argv: string[]; checkoutPin?: CheckoutPinMode; share?: boolean; shareCargo?: boolean; script?: string; timeoutMs?: number; runLimitMs?: number; killTree?: (pid: number) => Promise<void> }): Promise<BrokeredAnswer> {
-  const env: NodeJS.ProcessEnv = { ...process.env, FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: o.session, [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn', [FFU_SLOT_LEASE_VAR]: 'run' };
+export function runFfuSlotBrokered(o: { root: string; factsFile: string; max: number; session: string; scope?: string; argv: string[]; checkoutPin?: CheckoutPinMode; share?: boolean; shareCargo?: boolean; script?: string; timeoutMs?: number; runLimitMs?: number; killTree?: (pid: number) => Promise<void> }): Promise<BrokeredAnswer> {
+  const env: NodeJS.ProcessEnv = { ...projectEnv(), FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: o.session, [CHECKOUT_PIN_VAR]: o.checkoutPin ?? 'warn', [FFU_SLOT_LEASE_VAR]: 'run' };
+  if (o.scope) env.FF_DAEMON_SCOPE = o.scope;
+  else delete env.FF_DAEMON_SCOPE;
   // Review w7796 2: the run's own limit (armRunWatchdog), a minute past the daemon's, for when the daemon is gone.
   delete env[FFU_RUN_LIMIT_VAR];
   const runLimit = o.runLimitMs ?? (o.timeoutMs ? o.timeoutMs + FFU_RUN_LIMIT_MARGIN_MS : 0);
@@ -4341,7 +4841,7 @@ export async function brokeredTake(o: { argv: string[]; waitMin: number; signal?
     // Review w7786 1: the slots the session held before this look; a take may answer one of them ("or keep the one held").
     const before = (await o.held?.()) ?? [];
     const a = await o.once(o.argv);
-    const again = (a.code === 4 || a.code === FFU_BROKER_LOCK_BUSY) && o.waitMin > 0 && !o.signal?.aborted && o.now() + WAIT_POLL_MS <= until;
+    const again = (a.code === 4 || a.code === FFU_BROKER_LOCK_BUSY) && o.waitMin > 0 && !a.say.includes(LINE_KEPT) && !o.signal?.aborted && o.now() + WAIT_POLL_MS <= until;
     const lines = a.say.split('\n');
     if (!again) {
       const rest = fresh(lines);
@@ -4427,12 +4927,29 @@ async function takeOverRestarts(body: Record<string, unknown>, d: FfuSlotDeps, c
 }
 
 /**
+ * w10397: what a take says while the daemon has not answered yet: it answers once, at the end, so a wait behind other workers'
+ * looks printed nothing for over 12 minutes on LothDesktop (2026-12-26).
+ */
+export function takeWaitLine(d: FfuSlotDeps, asked: number): string {
+  let place = '';
+  try {
+    const line = lineOf(d, readSlotState(d.root));
+    const i = line.findIndex((w) => w.session === d.session);
+    if (i >= 0) place = `; you are ${i + 1} of ${line.length} in line, since ${line[i].since}`;
+  } catch {
+    // slots.json is being replaced: said without the place
+  }
+  return `ffu-slot: still waiting for the daemon's answer after ${Math.round((d.now() - asked) / 1000)} s${place} (w10397)\n`;
+}
+
+/**
  * w5616: a worker's take, release or sweep under the lease: the daemon runs it (`ffu/slot`), and a take's lines (envLines,
  * with this worker's own pinned Rust) are written here. A daemon that cannot be reached, or one with the lease off or no
- * such call (an older one), leaves it to the local run (`local`), said once: the fence does not close the slots to workers
- * until the per-slot fence's "on". A daemon that was asked and did not answer is not asked twice, nor run here.
+ * such call (an older one), leaves it to the local run (`local`), said once. Where the slots' folder is closed to this process
+ * (w11592) a local run cannot work, so it asks again until the daemon is back, for DAEMON_BACK_MS at most. A daemon that was
+ * asked and did not answer is not asked twice, nor run here.
  */
-export async function ffuSlotBrokered(argv: string[], d: FfuSlotDeps, call: BrokerCall, local: (d: FfuSlotDeps) => number, pause: (ms: number) => Promise<void> = abortableSleep): Promise<number> {
+export async function ffuSlotBrokered(argv: string[], d: FfuSlotDeps, call: BrokerCall, local: (d: FfuSlotDeps) => number, pause: (ms: number) => Promise<void> = abortableSleep, notice = { firstMs: 10_000, everyMs: 2 * 60_000 }, closed: (root: string) => boolean = slotsFolderClosed): Promise<number> {
   const { cmd, opts } = parseSlotArgs(argv) as { cmd: string; opts: Map<string, string | true> };
   const opt = (k: string) => {
     const v = opts.get(k);
@@ -4448,17 +4965,47 @@ export async function ffuSlotBrokered(argv: string[], d: FfuSlotDeps, call: Brok
     }
     body.wait = Math.min(FFU_BROKER_MAX_WAIT_MIN, Math.ceil(Number(wait)));
   }
+  const ask = () => (cmd === 'take' ? takeOverRestarts(body, d, call, pause) : call(body, brokeredDeadlineMs()));
+  const notLeasing = (e: unknown) => e instanceof RpcUnavailable || (e instanceof RpcRefused && (e.status === 404 || e.status === 409));
   let a: BrokeredAnswer;
+  let away: number | undefined;
+  const asked = d.now();
+  const tell = () => d.say(takeWaitLine(d, asked));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (cmd === 'take') {
+    timer = setTimeout(() => {
+      tell();
+      timer = setInterval(tell, notice.everyMs);
+      timer.unref();
+    }, notice.firstMs);
+    timer.unref();
+  }
   try {
-    a = cmd === 'take' ? await takeOverRestarts(body, d, call, pause) : await call(body, brokeredDeadlineMs());
+    for (;;) {
+      try {
+        a = await ask();
+        break;
+      } catch (e) {
+        if (!notLeasing(e) || !closed(d.root)) throw e;
+        if (away === undefined) d.say(`ffu-slot: the daemon does not answer (${(e as Error).message}), and only it may write in ${fwd(slotsBase(d.root))}: asking again for up to ${DAEMON_BACK_MS / 60_000} min (w11592)\n`);
+        away ??= d.now();
+        if (d.now() - away >= DAEMON_BACK_MS) {
+          d.say(`ffu-slot: the daemon is still not leasing slots (${(e as Error).message}). Nothing was changed; run the same command again later (w11592)\n`);
+          return 3;
+        }
+        await pause(DAEMON_BACK_POLL_MS);
+      }
+    }
   } catch (e) {
-    if (e instanceof RpcUnavailable || (e instanceof RpcRefused && (e.status === 404 || e.status === 409))) {
+    if (notLeasing(e)) {
       d.say(`ffu-slot: the daemon does not lease slots here (${(e as Error).message}); running it here (w5616)\n`);
       // Review w7747 C: with the machine's CARGO_HOME, as before the lease; the slot's own home is seeded only by the daemon.
       return local({ ...d, lease: false });
     }
     d.say(`ffu-slot: ${e instanceof RpcTimedOut ? `${e.message}; it may still give you the slot: run ffu-slot where in a minute, and take again only if it says you hold none` : `the daemon refused: ${(e as Error).message}`}\n`);
     return 3;
+  } finally {
+    clearTimeout(timer);
   }
   if (a.say) d.say(a.say);
   if (a.code === 0 && cmd === 'take') {
@@ -4481,12 +5028,14 @@ export const brokeredDeadlineMs = (waitMin?: number) => (waitMin ?? 0) * 60_000 
  * hooks with their `.build-*` folders (ensureNativeSlotHooks builds inside `hooks`). A slot's own folder is its holder's
  * (slotFence.ts slotOwnedTop skips it under the lease).
  */
-export const FFU_SLOT_RPC_OWNED = ['slots.json', 'slots.json.tmp', '.lock', '.lock-line', LOOK_LOCK.lock, LOOK_LOCK.line, PLACES_DIR, 'repo', 'hooks', 'take-sweep.log', RETIRED_DIR] as const;
+export const FFU_SLOT_RPC_OWNED = ['slots.json', 'slots.json.tmp', '.lock', '.lock-line', LOOK_LOCK.lock, LOOK_LOCK.line, PLACES_DIR, SLEEPERS_DIR, 'repo', 'hooks', 'take-sweep.log', RETIRED_DIR] as const;
 /** Those entries as paths under `<root>/ffu-sandboxes`: what every ffu-slot run of the daemon's own (the brokered run, the automatic sweep) is marked with. */
 export const ffuSlotOwnedPaths = (root: string): string[] => FFU_SLOT_RPC_OWNED.map((n) => path.join(slotsBase(root), n));
 
 export interface FfuSlotRpcDeps {
   root: string;
+  /** w11567: the daemon's own scope, for the label of a slot its worker takes. */
+  scope?: string;
   /** daemon.json ffuSlotLease is "on" now (read per call, so a flip needs no restart). */
   leaseOn: () => boolean;
   /** w8814: daemon.json ffuCacheShare is "on" now (read per call): the run records the shared cargo home, and a released slot's target is deleted. */
@@ -4540,9 +5089,10 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
     const share = o.shareOn?.() === true;
     const shareCargo = !share && o.shareCargoOn?.() === true;
     const once = async (args: string[]) => {
-      const r = await o.sharedWrite(() => run({ root: o.root, factsFile: o.factsFile(), max: liveFfuSlotMax(o.root), session: c.session, argv: args, checkoutPin, timeoutMs: FFU_BROKER_SLACK_MS, ...(share ? { share } : shareCargo ? { shareCargo } : {}) }), owned);
+      const r = await o.sharedWrite(() => run({ root: o.root, factsFile: o.factsFile(), max: liveFfuSlotMax(o.root), session: c.session, ...(o.scope ? { scope: o.scope } : {}), argv: args, checkoutPin, timeoutMs: FFU_BROKER_SLACK_MS, ...(share ? { share } : shareCargo ? { shareCargo } : {}) }), owned);
       const long = r.say.split('\n').find((l) => l.includes(LOCK_LONG_TAG) || l.includes(LOOK_LOCK.tag));
       if (long) o.log(`ffu slots: ${args.join(' ')} for ${c.session}: ${long.replace(/^ffu-slot: /, '')} (w10397)`);
+      for (const l of r.say.split('\n')) if (l.includes(CHECKOUT_LOOK_TAG) && !l.includes('is yours already')) o.log(`ffu slots: take for ${c.session}: ${l.replace(/^ffu-slot: /, '')}`);
       // w8814: a released slot's target, set aside by the run, is deleted here, after the answer: the delete of some 15 GB
       // would outlast the run's time limit, and the daemon lives on. Not awaited.
       if (share && args[0] === 'release' && r.code === 0) {
@@ -4625,9 +5175,16 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
       }
       if (line) o.log(`ffu slots: ${a.slot} for ${c.session} in ${c.sandbox}: ${line}`);
     }
-    o.log(`ffu slots: ${argv.join(' ')} for ${c.session} in ${c.sandbox}: exit ${code}${a.slot ? `, ${a.slot}` : ''}${signal?.aborted ? ' (the caller hung up)' : ''}`);
+    o.log(`ffu slots: ${argv.join(' ')} for ${c.session} in ${c.sandbox}: exit ${code}${a.slot ? `, ${a.slot}` : ''}${signal?.aborted ? ' (the caller hung up)' : ''}${code !== 0 && a.say.trim() ? `: ${sayTail(a.say)}` : ''}`);
     return { code, ...(a.slot ? { slot: a.slot } : {}), say: a.say };
   };
+}
+
+/** w11648: why a command failed, for the daemon's log: the last line it told the worker, plain, and cut between words (the log redacts whole secrets only). */
+export function sayTail(say: string): string {
+  // eslint-disable-next-line no-control-regex
+  const line = (say.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim().split(/[\r\n]+/).pop() ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/^ffu-slot: /, '');
+  return line.length <= 300 ? line : `${line.slice(0, 301).replace(/\S*$/, '').trimEnd()} ...`;
 }
 
 /**
@@ -4676,8 +5233,14 @@ if (isMainModule(import.meta.filename)) {
       const d = realFfuSlotDeps();
       // Fourth review: the look again runs with the deps the first run used (a broker fallback's lease: false).
       let last = d;
-      const local = (dd: FfuSlotDeps = d) => ffuSlotMain(argv, (last = dd));
-      let code = brokerWanted(argv, process.env, d) ? await ffuSlotBrokered(argv, d, rpcBrokerCall(), local) : local();
+      const asks = brokerWanted(argv, process.env, d);
+      let noted = false;
+      const local = (dd: FfuSlotDeps = d) => {
+        if (!noted) noteOwnRun(argv, process.env, dd, asks);
+        noted = true;
+        return ffuSlotMain(argv, (last = dd));
+      };
+      let code = asks ? await ffuSlotBrokered(argv, d, rpcBrokerCall(), local) : local();
       code = await retakeAfterAsk(argv, code, d.admission, () => askFirstCleanup(process.env, d.say), () => local(last));
       const stop = failedSetupStdout(argv, code);
       if (stop) process.stdout.write(stop, () => process.exit(code));

@@ -19,6 +19,9 @@
 // <root>/secrets/machine-token (owner-only) and never printed or put on a command line.
 
 import type { ChildRecord } from '../../machine/childDaemons.ts';
+import { childrenFile, readChildren } from '../../machine/childrenList.ts';
+import { handoverProblem } from '../../machine/handoverCode.ts';
+import { PROJECT_RULES_FORM, applyProjectRules, parseProjectRules, projectRulesReadBack } from '../../shared/projectRules.ts';
 import { UNRECORDED, workersNoted } from '../../machine/sandboxWorkers.ts';
 import type { CleanupFacts } from '../../server/cleanupFolders.ts';
 import { ISOLATION_VALUES, type IsolationValue } from '../../server/workerIsolation.ts';
@@ -44,7 +47,7 @@ import { rootBackupOf } from '../../machine/selfUpdate.ts';
 import { RUST_BUILD_JOBS_MAX } from '../../machine/rustBuildJobs.ts';
 import { pinnedClaude } from '../../machine/baseline.ts';
 import { LIGHT_DIR, isLightId, scanRepos } from '../../machine/lightFolders.ts';
-import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, moveSandboxes, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
+import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, liveDumpRetireDecision, moveSandboxes, ourLiveDumpPath, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
 import { devDriveReportLines, devDriveSettingLine, type DevDriveOutcome, type DevDriveReading } from '../../server/devDriveReport.ts';
 import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJson, rebasePath, rebaseText, writeMoved } from './driveRoot.ts';
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
@@ -987,7 +990,7 @@ export async function cloneRepo(l: Pick<Layout, 'repo'>, url: string, relative =
         const tail = (r.stderr || r.stdout).trim().split('\n').slice(-2).join(' ');
         throw new Error(
           /could not read Username|Authentication failed|terminal prompts disabled|Repository not found/i.test(tail) && !env
-            ? `git clone failed (${r.code}): this computer has no GitHub login that can read ${url}, and the portal sent no GitHub token with the join (machines.githubFromVault is off for this machine, or its person has no usable vault GitHub token): ${tail}`
+            ? `git clone failed (${r.code}): the portal sent no GitHub token with the join, and ${url} is private (its person has no usable GitHub token in the vault, or machines.githubFromVault is off for this machine: add one on the Token vault page, then join again): ${tail}`
             : `git clone failed (${r.code}): ${tail}`,
         );
       }
@@ -1003,14 +1006,14 @@ export async function cloneRepo(l: Pick<Layout, 'repo'>, url: string, relative =
   // (BEAST, w596): set it here, so symlinks check out as plain files the way a person's clone has them.
   if (isWin) await must('git config', 'git', ['-C', l.repo, 'config', 'core.symlinks', 'false']);
   await must('git lfs install', 'git', ['-C', l.repo, 'lfs', 'install', '--local']);
-  // An update (w613) fetches nothing: the clone is there, and the daemon fetches with the user's own credentials when it
-  // next makes a sandbox. Over ssh a Mac's keychain is out of reach and git fetch fails there (m5, 2026-10-07).
-  if (!fetchOrigin) return void say(`Kept the root's clone of the game repo as it is (no fetch: the daemon fetches with your own credentials when it next makes a sandbox).`);
+  // An update (w613) fetches nothing: the clone is there, and the daemon fetches with the portal's vault token when it
+  // next makes a sandbox (w11633). Over ssh a Mac's keychain is out of reach and git fetch fails there (m5, 2026-10-07).
+  if (!fetchOrigin) return void say(`Kept the root's clone of the game repo as it is (no fetch: the daemon fetches with the vault's GitHub token when it next makes a sandbox).`);
   say('Fetching origin...');
   // With the join's GitHub token too (w58): a private repo's fetch fails without it, as the clone would have.
   if (!seedFrom) return void (await must('git fetch', 'git', [...lowSpeedGit, '-C', l.repo, 'fetch', '--prune', '--progress', 'origin'], { live: true, ...(cloneEnv(process.env) ? { env: cloneEnv(process.env) } : {}) }));
   const r = await exec('git', ['-c', 'credential.interactive=never', ...lowSpeedGit, '-C', l.repo, 'fetch', '--prune', 'origin'], { env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }, timeoutMs: 10 * 60_000 });
-  if (r.code !== 0) say(`(Could not fetch origin here: ${(r.stderr || r.stdout).trim().split('\n').pop()}. The seed is enough; the daemon fetches with the user's own credentials when it next makes a sandbox.)`);
+  if (r.code !== 0) say(`(Could not fetch origin here: ${(r.stderr || r.stdout).trim().split('\n').pop()}. The seed is enough; the daemon fetches with the vault's GitHub token when it next makes a sandbox.)`);
 }
 
 /**
@@ -1024,10 +1027,10 @@ export async function repoIsPrivate(url: string): Promise<boolean> {
 
 /**
  * The clone of a private repo is fetched again after the install (w58): by the daemon when it makes a sandbox
- * (machine/sandboxes.ts) and by git in the sandboxes. On a computer whose own GitHub login cannot read it (cassidy-pc), each
+ * (machine/sandboxes.ts) and by git in the sandboxes. With no login that can read it (cassidy-pc), each
  * of those failed "could not read Username", so the token the join brought (FF_INSTALL_GH_TOKEN) is kept owner-only in
  * <secrets>/github-token, and the clone's own config, which its worktrees share, names a helper that answers it for
- * github.com. A public repo keeps none: the computer's own login, as before, and an earlier helper is taken away. A
+ * github.com. A public repo keeps none (it asks for no login), and an earlier helper is taken away. A
  * session's own token (the daemon's githubNetEnv) comes after the clone's config in git's order and still wins. With no
  * token (an update) it changes nothing. Answers whether a helper is kept. Exported for tests.
  */
@@ -1799,6 +1802,40 @@ async function ensureHelperTask(task: string, what: string, host: string, ensure
 }
 
 /**
+ * w9528 (lothsahn: "Please put it back to the default folder", "Remove the daily cleanup task"): a machine w9489 set up still has
+ * the ffsb-helper-livedumps task and LiveKernelReportsPath pointing at <host>\livedumps. Both need an administrator; an elevated
+ * ensure (devdrive.ps1: Set-LiveDumpRetention, Remove-LiveDumpLeftovers) takes them away, asked for the way a missing helper is.
+ */
+async function retireLiveDumpFolder(host: string, ensureArgs: string[], personRan: boolean) {
+  const task = 'ffsb-helper-livedumps';
+  const left = async () => {
+    const t = (await exec('schtasks', ['/query', '/tn', task], { timeoutMs: 30_000 })).code === 0;
+    const q = await exec('reg', ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\CrashControl\\LiveKernelReports', '/v', 'LiveKernelReportsPath'], { timeoutMs: 30_000 });
+    const p = q.code === 0 ? ourLiveDumpPath(q.stdout, host) : '';
+    return [t ? `the task ${task}` : '', p ? `LiveKernelReportsPath ${p}` : ''].filter(Boolean);
+  };
+  let have = await left();
+  if (!have.length) return void clearHelperAsk(host, `${task} (removal)`);
+  const what = have.join(' and ');
+  // Second review: the update each computer runs by itself after a deploy (the daemon's link: not elevated, no console) only
+  // reports; it raises no administrator prompt. An elevated update (an administrator's ssh session) removed them already in
+  // its own ensure above; an update run at the PC asks once here.
+  const d = liveDumpRetireDecision({ elevated: elevated(), personRan });
+  if (d === 'report') return void say(`Dev Drive: ${what} (w9489) is still there; w9528 takes it away only in an update a person asks for: an administrator's ssh session (no prompt) or the update run at the PC (one administrator prompt). This update changes nothing.`);
+  if (d === 'prompt') {
+    say(`Dev Drive: removing ${what} (w9528, back to Windows' own live dump folder): one administrator prompt on this PC (waited for 5 minutes)...`);
+    try {
+      await devDriveEnsure(host, ensureArgs, 'ensure', 'devdrive', 5 * 60_000, true);
+    } catch (e) {
+      say(`Dev Drive: the administrator step did not finish (${(e as Error).message}).`);
+    }
+    have = await left();
+  }
+  if (!have.length) return void (clearHelperAsk(host, `${task} (removal)`), say('Dev Drive: live kernel dumps are back in Windows\' own folder and the prune task is gone (w9528).'));
+  say(`Dev Drive: ${have.join(' and ')} was not removed; the update carries on.`);
+}
+
+/**
  * w9543: the grow's outcome for the update's report. pending: the daemon grows it (its own event says when); admin: the grow
  * task is not installed, so it waits on the administrator prompt; refused: more than the host volume that holds the VHDX
  * (ffsb-helper.ps1 grow refuses it too, and would only fail every few minutes), and nothing is written.
@@ -1943,8 +1980,8 @@ async function setupDevDriveSteps(o: InstallOptions, l: Layout, f: Facts & { pro
   if (had) await ensureHelperTask('ffsb-helper-dedup', 'the weekly full dedup task', host, ensureArgs(state.maxGB), personRan);
   // The nightly dedup repair (w6597): ends a dedup service left not watching the drive after a remount, before the night's job.
   if (had) await ensureHelperTask('ffsb-helper-deduprepair', 'the nightly dedup repair task', host, ensureArgs(state.maxGB), personRan);
-  // Live kernel dumps kept (w9489): the ensure that registers the prune task also sets Windows to keep the next hang's dump.
-  if (had) await ensureHelperTask('ffsb-helper-livedumps', 'the live kernel dump retention task', host, ensureArgs(state.maxGB), personRan);
+  // w9528: w9489's live-dump folder and prune task are taken back out (lothsahn: "Please put it back to the default folder").
+  if (had) await retireLiveDumpFolder(host, ensureArgs(state.maxGB), personRan);
   say(`Dev Drive: ${state.created ? 'created' : 'reused'} ${state.vhdx} as ${state.letter}: (${state.fileSystem || 'ReFS'}${state.devDrive ? ', Dev Drive' : ', not a Dev Drive format'}, block clone ${state.blockClone ? 'yes' : 'not reported'}, up to ${state.maxGB} GB).`);
   if (state.letterChangedFrom) say(`Dev Drive: its letter was ${state.letterChangedFrom}: and is taken, so it is ${state.letter}: now.`);
   const room = { vhdx: state.vhdx || path.join(host, 'devdrive.vhdx'), maxGB: state.maxGB || had?.maxGB || 0 };
@@ -3135,8 +3172,14 @@ export interface UpdateFlags {
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616 (stage 3 of w5544): daemon.json slotFence: warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, refusing nothing; on is the enforcing fence (not built yet: the daemon runs it as warn); off (the default) stops the watch. macOS and Linux take effect, any OS writes it (docs/worker-fence.md "Per-slot fence"). */
   slotFence?: 'off' | 'warn' | 'on';
-  /** w11505: daemon.json ownTemp: each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
+  /** w11505: daemon.json ownTemp: each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the temp root takes no new file or folder from a worker, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
   ownTemp?: 'off' | 'warn' | 'on';
+  /** w11556: one project's rules, merged into daemon.json childRuleModes (shared/projectRules.ts); every OS. Unset: carried. */
+  projectRules?: string;
+  /** w11589, Windows: daemon.json sandboxRootLock: whether a worker may make files and folders right in <root>/sandboxes and its agent-work, beside the other workers' folders (machine/sandboxRootLock.ts). warn (the default) changes no label and the sandbox root audit counts what on would refuse; on labels those two folders so that only the daemon makes things in them, and puts the old label back if its own check fails; off is the way back and stops the audit. Left out: daemon.json as it is. */
+  sandboxRootLock?: 'off' | 'warn' | 'on';
+  /** w11592, Windows: daemon.json ffuSlotsLock: whether a worker may make files and folders right in <root>/ffu-sandboxes, beside the ffu slots (machine/ffuSlotsLock.ts). warn (the default) changes no label and the ffu slots audit counts what on would refuse; on (needs ffuSlotLease; warn without it) labels that folder so that only the daemon makes things in it, and puts the old label back if its own check fails; off is the way back and stops the audit. Left out: daemon.json as it is. */
+  ffuSlotsLock?: 'off' | 'warn' | 'on';
   /** w5616 (stage 3 of w5544): daemon.json slotClaudeHome: warn makes each sandbox slot's own Claude Code home and has the tools publish fill it, moving no agent; on starts each sandbox agent in its slot's home once it is ready; off (the default) keeps every agent in the shared home. Every OS (docs/worker-fence.md "Per-slot Claude Code home"). */
   slotClaudeHome?: 'off' | 'warn' | 'on';
   /** w5616 (lothsahn's answer on r406: lease one ffu slot to an FFU worker when it starts, writable by that worker only): daemon.json `ffuSlotLease`, every OS. on: ffu-slot take and release run in the daemon for the caller's session (the daemon writes the slot table, lock and shared clone), and each slot builds with its own cargo home; start: as on, and the daemon also takes an ffu slot for an ffu request's worker as its agent starts (lease stage 3); off or unset: the worker's ffu-slot writes them itself, as before. Takes effect at the daemon's next start. */
@@ -3476,6 +3519,21 @@ export function slotFenceFlag(v: string | undefined): 'off' | 'warn' | 'on' | un
   return v;
 }
 
+/** `--project-rules <project>:fence=on+github=warn` (w11556): anything else is refused, never guessed at. Exported for tests. */
+export function projectRulesFlag(v: string | undefined): string | undefined {
+  if (v !== undefined && !parseProjectRules(v)) throw new Error(`--project-rules is ${PROJECT_RULES_FORM}, not "${v}"`);
+  return v;
+}
+
+/** The projects connected to this computer, for the report; undefined when the list cannot be read. */
+function connectedProjects(daemonDir: string): string[] | undefined {
+  try {
+    return readChildren(childrenFile(daemonDir)).map((r) => r.project);
+  } catch {
+    return undefined;
+  }
+}
+
 /** `--own-temp off|warn|on` (w11505): anything else is refused, never guessed at. Exported for tests. */
 export function ownTempFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
   if (v === undefined) return undefined;
@@ -3631,6 +3689,30 @@ export function applyOwnTemp(config: Record<string, unknown>, setting: 'off' | '
   return setting ? { ...config, ownTemp: setting } : config;
 }
 
+/** `--sandbox-root-lock off|warn|on` (w11589): anything else is refused, never guessed at. Exported for tests. */
+export function sandboxRootLockFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--sandbox-root-lock is off, warn or on, not "${v}"`);
+  return v;
+}
+
+/** `--ffu-slots-lock off|warn|on` (w11592): anything else is refused, never guessed at. Exported for tests. */
+export function ffuSlotsLockFlag(v: string | undefined): 'off' | 'warn' | 'on' | undefined {
+  if (v === undefined) return undefined;
+  if (v !== 'off' && v !== 'warn' && v !== 'on') throw new Error(`--ffu-slots-lock is off, warn or on, not "${v}"`);
+  return v;
+}
+
+/** daemon.json with sandboxRootLock set (w11589); every platform. Exported for tests. */
+export function applySandboxRootLock(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
+  return setting ? { ...config, sandboxRootLock: setting } : config;
+}
+
+/** daemon.json with ffuSlotsLock set (w11592); every platform. Exported for tests. */
+export function applyFfuSlotsLock(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
+  return setting ? { ...config, ffuSlotsLock: setting } : config;
+}
+
 /** daemon.json with slotClaudeHome set (w5616); every platform. Exported for tests. */
 export function applySlotClaudeHome(config: Record<string, unknown>, setting: 'off' | 'warn' | 'on' | undefined): Record<string, unknown> {
   return setting ? { ...config, slotClaudeHome: setting } : config;
@@ -3743,7 +3825,7 @@ export function planUpdate(root: string, m: Manifest, config: Record<string, unk
     ...(f.devDriveMaxGB !== undefined ? { devDriveMaxGB: f.devDriveMaxGB } : {}),
     ...(f.devDriveSkip ? { devDriveSkip: f.devDriveSkip } : {}),
     ...(f.moveToDevDrive ? { moveToDevDrive: true, devDrive: 'on' as const } : {}),
-    carry: { ...applyRustBuildJobs(applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuCacheShare(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerListenerHeal(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applyOwnTemp(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.ownTemp), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.runnerListenerHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.ffuCacheShare), f.editorFence), f.workerPrefFence, platform), f), f.rustBuildJobs), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
+    carry: { ...applyProjectRules(applyRustBuildJobs(applySweepModes(applyWorkerPrefFence(applyEditorFence(applyFfuCacheShare(applyFfuSlotLease(applyWorkerTranscriptLabels(applyWorkerIntegrityLockGameData(applyRunnerPlace(applyWorkerSsh(applyWorkerIsolation(applyRunnerListenerHeal(applyRunnerEnvHeal(applyHelperHeal(applySlotClaudeHome(applyFfuSlotsLock(applySandboxRootLock(applyOwnTemp(applySlotFence(applyReadLog(applyEditorGitPackages(applyLiveRunGuard(applyLongRuns(applyHostRestage(applySharedLock(applyRunnerPriority(applyWinCiFirst(applyToolsDiskLock(applyDaemonTmpdirSetting(applyMediumAgentFolders(applyPathFence(applyEditorTmpdir(applyUpdateLock(applyStoreLock(applyTranscriptLock(applyWorkerCaps(applyWorkerFence(config, f.workerFence, platform), f.workerCaps), f.transcriptLock, platform), f.storeLock), f.updateLock), f.editorTmpdir, platform), f.pathFence, platform), f.mediumAgentFolders), f.daemonTmpdir), f.toolsDiskLock, platform), f.winCiFirst, platform), f.runnerPriority, platform), f.sharedLock), f.hostRestage), f.longRuns), f.liveRunGuard), f.editorGitPackages), f.readLog), f.slotFence), f.ownTemp), f.sandboxRootLock), f.ffuSlotsLock), f.slotClaudeHome), f.helperHeal), f.runnerEnvHeal), f.runnerListenerHeal), f.workerIsolation), f.workerSsh), f.runnerPlace), f.workerIntegrityLockGameData), f.workerTranscriptLabels), f.ffuSlotLease), f.ffuCacheShare), f.editorFence), f.workerPrefFence, platform), f), f.rustBuildJobs), f.projectRules), sandboxes: { ...pool, maxSandboxes, maxAgentsPerSandbox, maxUnity } },
     // A test install stays one through its updates (w1596), by root.json's marker (w7042): a `leftovers: false` the machine
     // config file put in daemon.json is that machine's choice, carried as it is, and turns no clean-up off.
     ...(testInstall ? { noCleanup: true } : {}),
@@ -3829,16 +3911,20 @@ export async function portalSha(portalUrl: string, fetcher: typeof fetch = fetch
  * The daemon code for an update, in the root's installer checkout (<root>/daemon/src): `--source`, a local checkout, as
  * it is; else ff-factory's public repo, fetched anonymously (no keychain, no credential manager, no prompt), at the
  * portal's own commit by default, so the daemon is never newer or older than its portal. Returns the checkout and its commit.
+ * w11573: refused while a full-profile project is connected here and the code is from before two portals could share a computer.
+ * Exported for tests.
  */
-async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promise<{ from: string; commit: string }> {
+export async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promise<{ from: string; commit: string }> {
   if (f.source) {
     if (!fs.existsSync(path.join(f.source, 'machine', 'daemon.ts'))) throw new Error(`--source ${f.source} is not an ff-factory checkout (no machine/daemon.ts)`);
+    const old = await handoverProblem(l.daemon, `--source ${f.source}`, (file) => fs.existsSync(path.join(f.source!, file)));
+    if (old) throw new Error(old);
     return { from: f.source, commit: (await must('git rev-parse', 'git', ['-C', f.source, 'rev-parse', 'HEAD'])).trim() };
   }
   let want = f.ref ?? 'portal';
   if (want === 'portal') {
     const sha = await portalSha(portalUrl);
-    if (!sha) throw new Error(`the portal at ${portalUrl} does not say which commit it runs (GET /api/health): pass --ref main (or a commit), or --source <checkout>`);
+    if (!sha) throw new Error(`the portal at ${portalUrl} does not say which commit it runs (GET /api/health names it to the tailnet and to signed-in people only): pass --ref main (or a commit), or --source <checkout>`);
     want = sha;
   }
   if (!fs.existsSync(path.join(l.src, '.git'))) {
@@ -3858,6 +3944,8 @@ async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promi
     const onMain = await exec('git', ['-C', l.src, 'merge-base', '--is-ancestor', commit, 'refs/remotes/github/main']);
     if (onMain.code !== 0) throw new Error(`ff-factory ${commit.slice(0, 12)} is not on ff-factory's main (fetched from ${FF_FACTORY}): refusing to install it, nothing was changed`);
   }
+  const old = await handoverProblem(l.daemon, `ff-factory ${commit.slice(0, 12)}`, async (file) => (await must('git ls-tree', 'git', ['-C', l.src, 'ls-tree', '--name-only', commit, '--', file])).trim() !== '');
+  if (old) throw new Error(old);
   await must('checking out the daemon code', 'git', ['-C', l.src, '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--force', '--detach', commit]);
   return { from: l.src, commit };
 }
@@ -4212,6 +4300,9 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
   if (f.editorGitPackages) say(`editor git packages: ${f.editorGitPackages}`);
   if (f.slotFence) say(`slot fence: ${f.slotFence}`);
   if (f.ownTemp) say(`own temp: ${f.ownTemp}`);
+  if (f.projectRules) say(`project rules: ${f.projectRules}`);
+  if (f.sandboxRootLock) say(`sandbox root lock: ${f.sandboxRootLock}`);
+  if (f.ffuSlotsLock) say(`ffu slots lock: ${f.ffuSlotsLock}`);
   if (f.slotClaudeHome) say(`slot Claude home: ${f.slotClaudeHome}`);
   if (f.ffuSlotLease) say(`ffu slot lease: ${f.ffuSlotLease}`);
   if (f.ffuCacheShare) say(`ffu cache share: ${f.ffuCacheShare}`);
@@ -4315,6 +4406,7 @@ async function updateLocked(root: string, f: UpdateFlags, mayHeal: boolean): Pro
     dropDaemonJsonBefore(configFile);
   }
   machineConfigSay(l);
+  if (ok && f.projectRules) for (const line of projectRulesReadBack(after, f.projectRules, connectedProjects(l.daemon))) say(line);
   say(`${v.line}${view.view?.agents.length ? `; ${view.view.agents.length} live agent(s)` : ''}.`);
   if (!ok) say(`Its log: ${path.join(l.logs, 'daemon.log')}`);
   process.exitCode = ok ? 0 : 1;
@@ -5736,7 +5828,7 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
             [--tools-disk-lock warn|on] (w5959, Windows: on keeps a <root>/tools child that holds a virtual disk (.vhd, .vhdx) Medium,
              so workers cannot write there; warn only logs it, the recovery; daemon.json toolsDiskLock; default: as daemon.json has it,
              warn if it has none; docs/worker-root.md)
-            [--win-ci-first off|warn|enforce] (w6110, Windows: enforce lowers the processes agents' tools start to BelowNormal while a CI
+            [--win-ci-first off|warn|enforce] (w6110, Windows: enforce lowers agents' FFU servers, bots and windowless runs, never a build, to BelowNormal while a CI
              job runs on a CI-first machine, warn only logs what they take, the recovery, off stops it; daemon.json winCiFirst;
              default: as daemon.json has it, warn if it has none)
             [--shared-lock off|warn|on] (w5615, every OS: per-slot copy-on-write tool caches, players installed and launched by the daemon;
@@ -5785,10 +5877,20 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              the default and the way back, stops the watch; daemon.json slotFence; send on only with a person's go;
              default: as daemon.json has it, off if it has none)
             [--own-temp off|warn|on] (w11505, every OS: each worker writes temp files only in its own folder <root>/tmp/ffa-<id>;
-             warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker
-             starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write
+             warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the temp root
+             takes no new file or folder from a worker, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write
              to another folder in the temp root is refused with the right folder named; off, the default, is the way back; applies to
              workers started after it; daemon.json ownTemp; default: as daemon.json has it, off if it has none)
+            [--project-rules <project>:fence=<off|warn|on>+github=<off|warn|on>] (w11556, every OS: one connected project's own rules on
+             this computer, either or both: fence, every run of it inside the worker fence or refused; github, never lend it this
+             computer's GitHub login; on enforces, warn only logs, off does neither; merged into daemon.json childRuleModes, the other
+             projects and childFenceMode and childGithubMode untouched; default: as daemon.json has it)
+            [--sandbox-root-lock off|warn|on] (w11589, acts on Windows: whether a worker may make files and folders right in <root>/sandboxes
+             and its agent-work; warn, the default, changes no label and counts what on would refuse; on refuses it; off is the way
+             back; applies at the daemon's start; daemon.json sandboxRootLock; default: as daemon.json has it, warn if it has none)
+            [--ffu-slots-lock off|warn|on] (w11592, acts on Windows: whether a worker may make files and folders right in
+             <root>/ffu-sandboxes; warn, the default, changes no label and counts what on would refuse; on (needs ffuSlotLease) refuses it; off is the way
+             back; applies at the daemon's start; daemon.json ffuSlotsLock; default: as daemon.json has it, warn if it has none)
             [--slot-claude-home off|warn|on] (w5616, every OS: warn makes each sandbox slot's own Claude
              Code home (<root>/claude/ff-slots/<slot>, its projects a link to the shared transcripts) and has the agent tools publish install the
              plugins into it, moving no agent; on starts each sandbox agent in its slot's home once that home's plugins match the shared home's,
@@ -6008,6 +6110,9 @@ export async function main(argv = process.argv.slice(2)) {
     const editorGitPackages = flags.has('editor-git-packages') ? editorGitPackagesFlag('') : editorGitPackagesFlag(opts['editor-git-packages']);
     const slotFence = flags.has('slot-fence') ? slotFenceFlag('') : slotFenceFlag(opts['slot-fence']);
     const ownTemp = flags.has('own-temp') ? ownTempFlag('') : ownTempFlag(opts['own-temp']);
+    const projectRules = flags.has('project-rules') ? projectRulesFlag('') : projectRulesFlag(opts['project-rules']);
+    const sandboxRootLock = flags.has('sandbox-root-lock') ? sandboxRootLockFlag('') : sandboxRootLockFlag(opts['sandbox-root-lock']);
+    const ffuSlotsLock = flags.has('ffu-slots-lock') ? ffuSlotsLockFlag('') : ffuSlotsLockFlag(opts['ffu-slots-lock']);
     const slotClaudeHome = flags.has('slot-claude-home') ? slotClaudeHomeFlag('') : slotClaudeHomeFlag(opts['slot-claude-home']);
     const ffuSlotLease = flags.has('ffu-slot-lease') ? ffuSlotLeaseFlag('') : ffuSlotLeaseFlag(opts['ffu-slot-lease']);
     const rustBuildJobs = flags.has('rust-build-jobs') ? rustBuildJobsFlag('') : rustBuildJobsFlag(opts['rust-build-jobs']);
@@ -6064,6 +6169,9 @@ export async function main(argv = process.argv.slice(2)) {
       ...(editorGitPackages ? { editorGitPackages } : {}),
       ...(slotFence ? { slotFence } : {}),
       ...(ownTemp ? { ownTemp } : {}),
+      ...(projectRules ? { projectRules } : {}),
+      ...(sandboxRootLock ? { sandboxRootLock } : {}),
+      ...(ffuSlotsLock ? { ffuSlotsLock } : {}),
       ...(slotClaudeHome ? { slotClaudeHome } : {}),
       ...(ffuSlotLease ? { ffuSlotLease } : {}),
       ...(ffuCacheShare ? { ffuCacheShare } : {}),

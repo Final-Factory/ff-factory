@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import type { WorkItem } from '../shared/types.ts';
 import { exclusionReason, type ExclusionFacts } from './exclusionAudit.ts';
 import { agentsRoom, putRequests, setupOnMachine, until } from './orchestratorsTestKit.ts';
-import { excludedMachinesFromText } from './timedLegPlace.ts';
+import { excludedMachinesFromText } from './machineWords.ts';
 
 type Inside = {
   startUnderWay(id: string): string | undefined;

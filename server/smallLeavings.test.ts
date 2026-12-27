@@ -281,7 +281,9 @@ test('w11175: a folder whose parent is a link out of the root is left alone', as
   age(out, 10 * 24 * HOUR);
   fs.renameSync(path.join(root, 'home'), path.join(root, 'home-was'));
   link(out, path.join(root, 'home'));
-  assert.deepEqual((await smallLeavings(ask(root))).filter((l) => l.path.includes(`${path.sep}home${path.sep}`)), []);
+  // By the root's own home and the link's target, not any "/home/" in the path: on Linux the temp folder itself may be under /home (w11366).
+  const linked = [path.join(root, 'home'), out].map((d) => d + path.sep);
+  assert.deepEqual((await smallLeavings(ask(root))).filter((l) => linked.some((d) => l.path.startsWith(d))), []);
 });
 
 test('w11175: an interrupted removal is taken up again after an hour, whoever has the name now', async (t) => {

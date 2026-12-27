@@ -12,7 +12,7 @@
 //
 // Exit codes: 0 done (pushed and landed, green, merged), 1 the worker must act (a conflict, red CI, a push that did not
 // land, no PR and no title), 2 usage, 3 CI still running (wait with blocked_on, then run it again) or, once per pull request,
-// held for one more gate run because a type it uses changed on the base (machine/clashGate.ts, w11479).
+// held for one more gate run because a type it uses, or the same source files, changed on the base (machine/clashGate.ts, w11479, w11697).
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,16 +22,19 @@ import { awayLabels, awayLabelsOf, awayNote, failedNote, mergeRunners, nextRunne
 import { MAX_FILES, noPrCi, workflowTrigger } from './ciPaths.ts';
 import { fontAtlasNoise, mayBeDynamicFont } from '../server/editorNoise.ts';
 import { pinnedClaude } from './baseline.ts';
-import { clashHolds, daemonClashPortal, type ClashPortal } from './clashGate.ts';
+import { heldBeforeMerge, daemonClashPortal, type ClashPortal } from './clashGate.ts';
 import { STALE_EVIDENCE, evidenceArgs, evidenceGated, evidencePython, evidenceRefusal, evidenceVerdict, findLocalPrEvidence, noScriptRefusal, updateEvidencePlugin } from './evidenceGate.ts';
 import { isMainModule } from './isMain.ts';
+import { isFfu } from '../server/ffuConflicts.ts';
+import { conflictedFiles, logConflict, mergeInProgress, noteScriptMerge, originRepo, remergeFiles, takeScriptMerge } from './ffuRemerge.ts';
+import { capLines, verdictLines } from '../shared/ciVerdict.ts';
 
 export interface Ran {
   code: number;
   out: string;
   err: string;
 }
-export type Runner = (cmd: string, args: string[]) => Ran;
+export type Runner = (cmd: string, args: string[], o?: { cwd?: string }) => Ran;
 export interface PrDeps {
   run: Runner;
   write: (s: string) => void;
@@ -45,7 +48,7 @@ export interface PrDeps {
    * Answers what went wrong, or undefined when it worked. None: such a refusal stands.
    */
   updatePlugin?: () => string | undefined;
-  /** w11479: asks and tells the portal about `merge`'s clash check (machine/clashGate.ts). None: no check. */
+  /** w11479: asks and tells the portal about `merge`'s clash and stale files checks (machine/clashGate.ts). None: no check. */
   clashPortal?: ClashPortal;
   /** The environment ff-pr runs in, named when gh cannot authenticate (w5430). None: nothing is named. */
   env?: NodeJS.ProcessEnv;
@@ -450,6 +453,40 @@ function defaultBase(d: PrDeps): string {
   return r.code === 0 && r.out.trim() ? r.out.trim().replace(/^origin\//, '') : 'main';
 }
 
+/**
+ * w11720: an ffu merge of the base stopped on `files`: ffu's own script goes first (machine/ffuRemerge.ts). All settled: the
+ * merge is committed and not pushed, since no one has compiled it yet; the next `ff-pr push` pushes it. Else the worker is
+ * told only the files still in conflict. Always 1: the worker must act.
+ */
+function scriptFirst(d: PrDeps, a: { repo: string; pr?: number; branch: string; base: string; files: string[] }): number {
+  const { files, base } = a;
+  const r = remergeFiles(d, base, files);
+  let merge: string | undefined;
+  if (r.settled === 'all') {
+    const c = git(d, ['commit', '--no-edit']);
+    if (c.code === 0) merge = git(d, ['rev-parse', 'HEAD']).out.trim();
+    else r.why = `git commit failed: ${(c.err || c.out).trim().split('\n').pop()}`;
+  }
+  if (merge) noteScriptMerge(d, merge);
+  logConflict(d, { repo: a.repo, ...(a.pr ? { pr: a.pr } : {}), branch: a.branch, ...r, ...(merge ? { merge } : {}) });
+  if (merge) {
+    d.write(
+      `ff-pr: merging origin/${base} conflicted in ${files.length} file(s), and tools/keep_sorted.py --remerge settled all of them; the merge is committed as ${merge.slice(0, 10)} and NOT pushed:\n${files.join('\n')}\n` +
+        'next: read git show --remerge-diff, compile and run the tests the merge touches in your ffu slot, then ff-pr push again.\n',
+    );
+    return 1;
+  }
+  const settled = files.filter((f) => !r.left.includes(f));
+  const did =
+    r.settled === 'all'
+      ? `; tools/keep_sorted.py --remerge settled every file, but ${r.why}`
+      : r.settled === 'not-run'
+        ? ` (tools/keep_sorted.py --remerge not run: ${r.why})`
+        : `${settled.length ? `; tools/keep_sorted.py --remerge settled and staged ${settled.length} of ${files.length} file(s)` : '; tools/keep_sorted.py --remerge was run on each file and settled none whole'}${r.why ? ` (${r.why})` : ''}`;
+  d.write(`ff-pr: merging origin/${base} stopped${did}${r.left.length ? `. Still in conflict in:\n${r.left.join('\n')}` : ''}\nResolve, compile and test the merge, commit, and run ff-pr push again.\n`);
+  return 1;
+}
+
 export function push(d: PrDeps, o: Opts): number {
   const branch = git(d, ['branch', '--show-current']).out.trim();
   if (!branch) {
@@ -474,6 +511,7 @@ export function push(d: PrDeps, o: Opts): number {
     d.write(`ff-pr: the base (${base}) is the branch itself\n`);
     return 1;
   }
+  const repo = pr ? repoOf(pr.url) : (originRepo(d) ?? '');
   const dirty = git(d, ['status', '--porcelain', '--untracked-files=no']).out.trim();
   if (dirty) d.write(`ff-pr: note: ${dirty.split('\n').length} changed file(s) not committed; they are not pushed\n`);
   // w7947 (lothsahn, 2026-12-03: "merge main only on conflict, no up-to-date rule, the main batch catches the rest"): a
@@ -509,7 +547,12 @@ export function push(d: PrDeps, o: Opts): number {
   }
   if (clean) d.write(`ff-pr: origin/${base} merges cleanly, so it is not merged in (w7947: the PR's CI tests the merge with ${base}; --merge-base when the branch needs its new code)\n`);
   if (o.mergeBase === 'always' || (o.mergeBase === 'conflict' && !clean)) {
+    const underway = mergeInProgress(d);
     const m = git(d, ['merge', '--no-edit', `origin/${base}`]);
+    if (m.code !== 0 && !underway && isFfu(repo)) {
+      const files = conflictedFiles(d);
+      if (files.length) return scriptFirst(d, { repo, pr: pr?.state === 'OPEN' ? pr.number : undefined, branch, base, files });
+    }
     if (m.code !== 0) {
       const conflicts = git(d, ['diff', '--name-only', '--diff-filter=U']).out.trim();
       d.write(`ff-pr: merging origin/${base} stopped${conflicts ? ` on conflicts in:\n${conflicts}\n` : `: ${(m.err || m.out).trim()}\n`}Resolve, commit, and run ff-pr push again.\n`);
@@ -561,6 +604,8 @@ export function push(d: PrDeps, o: Opts): number {
     d.write(`ff-pr: the push did not land: ${pr.url} is at ${pr.headRefOid.slice(0, 10)}, HEAD is ${sha.slice(0, 10)} (w907)\n`);
     return 1;
   }
+  const scripted = isFfu(repo) ? takeScriptMerge(d) : undefined;
+  if (scripted) logConflict(d, { repo, pr: pr.number, branch, settled: 'pushed', merge: scripted, head: sha });
   if (pr.mergeable === 'CONFLICTING') {
     d.write(`ff-pr: ${pr.url} conflicts with ${pr.baseRefName}: merge origin/${pr.baseRefName} in, resolve, and run ff-pr push again\n`);
     return 1;
@@ -676,6 +721,12 @@ function notOwnPr(d: PrDeps, o: Opts, pr: Pr): string | undefined {
   return `its head branch is ${pr.headRefName}, and this checkout is on ${mine || 'no branch'}`;
 }
 
+/** w11691: what the logs of the newest red runs say failed (shared/ciVerdict.ts), or nothing when they cannot be read. */
+function redLines(d: PrDeps, pr: Pr, v: CiVerdict): string[] {
+  const runs = v.red.flatMap((l) => /, run (\d+)\)$/.exec(l)?.[1] ?? []).slice(0, 3);
+  return capLines(runs.flatMap((id) => verdictLines(d.run('gh', ['run', 'view', id, '-R', repoOf(pr.url), '--log-failed']).out)));
+}
+
 export function merge(d: PrDeps, o: Opts): number {
   const got = prAndCi(d, o);
   if (typeof got === 'number') return got;
@@ -699,11 +750,12 @@ export function merge(d: PrDeps, o: Opts): number {
   const skip = v.state === 'none' ? prSkipsCi(d, pr) : undefined;
   if (skip?.skips) d.write(`ff-pr: ${noCiLine(pr, skip.why)}; merging on the head check\n`);
   else if (v.state !== 'green') {
-    d.write(`ff-pr: not merged: ${pr.url} ${ciLine(v)}${skip ? ` (CI is expected: ${skip.why})` : ''}\n${v.state === 'red' ? 'Read a red run with gh run view <run> --log-failed, fix, and ff-pr push.\n' : `${waitLine(pr, pr.headRefOid)}\n`}`);
+    const said = v.state === 'red' ? redLines(d, pr, v) : [];
+    d.write(`ff-pr: not merged: ${pr.url} ${ciLine(v)}${skip ? ` (CI is expected: ${skip.why})` : ''}\n${v.state === 'red' ? `${said.map((l) => `  ${l}\n`).join('')}Read a red run with gh run view <run> --log-failed, fix, and ff-pr push.\n` : `${waitLine(pr, pr.headRefOid)}\n`}`);
     return v.state === 'red' ? 1 : 3;
   }
   if (!evidencePasses(d, pr)) return 1;
-  if (v.state === 'green' && clashHolds(d, { repo: repoOf(pr.url), number: pr.number, head: pr.headRefOid, headRef: pr.headRefName, base: pr.baseRefName }, got.runs)) return 3;
+  if (v.state === 'green' && heldBeforeMerge(d, { repo: repoOf(pr.url), number: pr.number, head: pr.headRefOid, headRef: pr.headRefName, base: pr.baseRefName }, got.runs)) return 3;
   const m = d.run('gh', ['pr', 'merge', String(pr.number), '--merge', '--match-head-commit', pr.headRefOid]);
   if (m.code !== 0) {
     // w1867: a 502 from GitHub can come back on a merge it made ("Merge already in progress" on the retry, the PR page
@@ -767,7 +819,7 @@ export function prMain(argv: string[], d: PrDeps): number {
 }
 
 export const realPrDeps: PrDeps = {
-  run: (cmd, args) => {
+  run: (cmd, args, o) => {
     // gh goes through machine/ghApp.ts's gh shim on every OS (Node finds gh.exe itself on Windows, past the shim's .cmd): a
     // GitHub App's token on a repository the app is installed on (w1519), and the fleet's GitHub throttle (w9813), in the
     // merge lane for `ff-pr merge` (prMainLane).
@@ -779,7 +831,7 @@ export const realPrDeps: PrDeps = {
     const f: { args: string[]; env?: NodeJS.ProcessEnv; refused?: string; launch?: GitLaunch } = isGit(cmd) ? gitFenceSync(args, {}) : { args };
     if (f.refused !== undefined) return { code: REFUSED_EXIT, out: '', err: refusedStderr(f.refused) };
     const g = isGit(cmd) ? gitStart(f, f.args, cmd) : { cmd, args: f.args };
-    const r = spawnSync(g.cmd, g.args, { encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 10 * 60_000, ...(f.env ? { env: f.env } : {}) });
+    const r = spawnSync(g.cmd, g.args, { encoding: 'utf8', windowsHide: true, maxBuffer: 32 * 1024 * 1024, timeout: 10 * 60_000, ...(o?.cwd ? { cwd: o.cwd } : {}), ...(f.env ? { env: f.env } : {}) });
     return { code: r.status ?? (r.error ? 127 : 1), out: r.stdout ?? '', err: r.stderr ?? (r.error ? r.error.message : '') };
   },
   write: (s) => void process.stdout.write(s),

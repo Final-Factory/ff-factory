@@ -189,6 +189,8 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // workers then only warn after the run), and an older portal never sends it (launch.ts then reads it as warn).
 // w5920 (no bump): `ffuSlotFence` ('warn' | 'on') on the launch spec's guard, optional; an older daemon ignores it (its workers
 // then only get w5885's note after the run), and an older portal never sends it (launch.ts then reads it as warn).
+// w11665 (no bump): `guardErrors` ('warn' | 'on') on the launch spec's guard, optional; an older daemon ignores it (a call
+// whose guard throws goes ahead there), and an older portal never sends it (launch.ts then refuses such a call).
 // w6266 (no bump): the 'junctionRm' signal { line } (a Windows worker's junction rm warning); an older portal re-emits it with no
 // listener, and an older daemon or host never sends it.
 // w6727 (no bump): `steam_start` / `steam_start_result` and `steamStart` in the hello, optional; the portal sends steam_start only
@@ -237,6 +239,8 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // older), and an older portal never sends it.
 // w8417 (no bump): `longRuns` on `stats` (daemon to portal): the live agents a night runs under, optional; an older portal
 // drops it, and from an older daemon none comes, so the portal holds no move (as before).
+// w11689 (no bump): `long_runs` (daemon to portal, new) and `longRunsUnknown` on `stats` (optional): an older portal drops both
+// and reads `longRuns` on stats as before; from an older daemon neither comes.
 // w8518 (no bump): `remove_gone_now` (portal to daemon) and `remove_gone_result` (daemon to portal), both new; an older daemon
 // has no case for remove_gone_now and drops it (the worker's firewall_remove_gone ends at its 22-minute limit saying the
 // daemon is older), and an older portal never sends it.
@@ -321,12 +325,17 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // uncounted is only laxer than its portal, which holds the limit.
 // w10940 (no bump): `reason?: 'scan-timeout'` on `self_update_ack` (daemon to portal, optional). An older portal ignores it and
 // treats the refusal as before; an older daemon omits it, and the portal reads its old text (machineLink.ts updateRefused).
+// w11634 (no bump): `planWhy?` and `via?: 'main'` on `ci_runners`' report (daemon to portal), both optional, and a project's daemon now
+// sends the main daemon's report. An older portal drops the two fields and shows the state; an older daemon sends neither, and a
+// project's portal marks the reading it has as old.
 // w11175 (no bump): `timedSent?: string[]` on `welcome` (portal to daemon, optional). An older daemon ignores it; an older portal omits it,
 // and the daemon then keeps every old timed run (server/smallLeavings.ts).
 // w10897 (no bump): optional `looseFor` and `loose` on the light folder delete. An older daemon ignores both and refuses a folder
 // with files outside every repository, as before; an older portal sends neither, and this daemon then copies nothing.
 // w11267 (no bump): `heavyBar?` on `bench_priorities` (portal to daemon, optional): the portal's workers that take no new build slot
 // there. An older daemon ignores it and hands out slots as before; an older portal never sends it, and this daemon then bars nobody.
+// w11596 (no bump): `heavyBar.keeps?` (portal to daemon, optional): the slot line is kept, and until when. An older daemon ignores
+// it and refuses a take with exit 3, as for a bar with no end; an older portal never sends it, and this daemon then does the same.
 // w11174 (no bump): `mayReturn?` on `welcome` and `resumable` (portal to daemon, optional). An older daemon ignores it; an older
 // portal omits it, and this daemon then ends no program of a closed worker by nodePass.
 // w11336 (no bump): `gh_merge` removed (pair testing retired). An older daemon still sending `gh_merge` gets "not available to
@@ -336,10 +345,17 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // older portal ignores `looseFiles`/`onlyLoose` and never sends `savedLoose`.
 // w11479 (no bump): `pr_clash` on `rpc` (daemon to portal): ff-pr merge's clash check. An older portal answers "not available to
 // this session" and the merge goes ahead unchecked, as before; an older daemon never sends it.
+// w11697 (no bump): `pr_clash`'s `ask` also answers `stale` (the stale files check's switch), and it takes the ops `stale` and
+// `stale-open`. An older portal's answer has no `stale`, so ff-pr skips that check; an older ff-pr ignores the field.
 // w11194 (no bump): `saidDone?` on `welcome` and `resumable` (portal to daemon, optional). An older daemon ignores it; an older
 // portal omits it, and this daemon then checks every closed worker's temp folder for unsaved work, as before.
 // w11505 (no bump): `ownTemp`, optional, in the update flags (portal to daemon) and in LaunchSpec (daemon
 // to its own agent host). An older daemon ignores the setting and its workers start as before; an older portal never sends it.
+// Later (no bump): the LaunchSpec field is gone again (the temp root's label does it, machine/tempRootLock.ts). Only a daemon and its own
+// agent hosts used it; a host that still runs keeps what it started with. The update flag is unchanged.
+// w11589 (no bump): `sandboxRootLock`, optional, in the update flags (portal to daemon). An older daemon ignores it and its sandboxes
+// root stays as it is; an older portal never sends it, and the daemon keeps its own setting (warn when unset).
+// w11592 (no bump): `ffuSlotsLock`, optional, in the update flags (portal to daemon): the same for `<root>/ffu-sandboxes`.
 // w11545 (no bump): `partKnown?` on `welcome` (portal to daemon, optional): workers whose requests are partly in another portal. An
 // older daemon ignores it and judges them as before; an older portal omits it, and this daemon then takes each worker it names as known.
 // w11545 (no bump): `project_unassigned` (daemon to portal): the project is off this computer. An older portal ignores it (it forgot
@@ -356,7 +372,36 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // older portal ignores it and keeps its list; an older daemon never sends it, and nothing is then marked for another computer.
 // w11555 (no bump): `gitLaunch`, optional, in LaunchSpec (daemon to its own agent host only). A daemon refuses one a cell sends
 // (machine/childRuns.ts DAEMON_ONLY); an older agent host ignores it, and a daemon that fences its runs adopts no such host.
-const DECIDED = { protocol: 9, fingerprint: '63dcc47f584a5e8d' };
+// w11579 (no bump): `rootFence`, optional, in LaunchSpec (daemon to its own agent host only). A daemon drops one a portal sends
+// (machine/childRuns.ts DAEMON_ONLY); an older agent host ignores it, and a project's daemon then stops that host and starts it anew.
+// w11600 (no bump): `by?` on `remove` and on `sandbox` delete, and `lose?`, `githubToken?`, `holdPush?` on that delete (portal to daemon,
+// all optional). An older daemon ignores them and deletes as before, with no log line; an older portal omits them: this daemon then says
+// "the portal" asked, and saves with the computer's own git login.
+// w11617 (no bump): `noPlayers?` in `workBars` of `bench_priorities` (portal to daemon), the no-game-players hold. An older
+// daemon ignores the field (its guard then lets a player started by hand through, as before) and an older portal never sends it.
+// w11573 (no bump): `projectForce?` on hello (daemon to portal), `force?` on `project_unassign` (portal to daemon, sent only to a
+// daemon that offered it) and `project_leaving` (daemon to portal, new: what a disconnect waits for). An older portal ignores the
+// first and the last and never sends `force`; an older daemon sends neither, and the page then offers no forced disconnect there.
+// w11633 (no bump): `own_github` (portal to daemon), the vault token for the daemon's own git and gh, sent only to a daemon whose
+// hello offered `ownGithub`; an older portal ignores the offer and sends none, and the daemon then uses the computer's login and
+// says so in its log. `gh_login` (daemon to portal) is gone: this portal drops an older daemon's, an older portal misses it.
+// w11640 (no bump): `ffu_slots_clear` (portal to daemon) and its answer `ffu_slots_cleared`: machine_cleanup's ffu_slots. A new message, not
+// a field of `cleanup_now`, so that an older daemon ignores it and removes nothing (the call times out and says so) instead of running a
+// whole pass; an older portal never sends it.
+// w11647 (no bump): `mark` (daemon to portal) and `marked` (portal to daemon), and `marks?` on `welcome`: transcript lines the portal has on
+// its disk. An older portal sends no `marks`, and this daemon then sends no `mark` and counts a line as delivered once sent, as before; an
+// older daemon ignores `marks` and never sends a `mark`, so it is never answered.
+// w11680 (no bump): `computer_files_now` (portal to daemon) and `computer_files_result` (daemon to portal), both new; an older daemon
+// has no case for it and drops it (the portal's list then says that computer did not answer, and nothing is removed there), and an
+// older portal never sends it.
+// w11567 (no bump): `gone` on `project_sync`, optional: the projects the portal says this machine no longer serves. An older
+// daemon ignores it and unassigns what the list lacks, as before; an older portal never sends it, and a newer daemon then keeps
+// a child the list lacks (its credential is revoked at the portal all the same).
+// w11648 (no bump): `steadySlotTrim` on `cleanup_config`, optional. An older daemon ignores it and has no such trim; an older portal
+// never sends it, and a newer daemon then takes it as "on", which does something only with steady_ffu.
+// w11705 (no bump): `sweep` on `sandbox` delete, optional: the workers of a finished light folder. An older daemon ignores it and deletes
+// by its own checks, as before; an older portal never sends it, and a newer daemon then does the same.
+const DECIDED = { protocol: 9, fingerprint: '6822d2d7de7f5a47' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

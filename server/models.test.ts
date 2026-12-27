@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isRealModelId, modelGlance, modelName } from '../shared/models.ts';
+import { isRealModelId, modelGlance, modelName, pickerModels } from '../shared/models.ts';
+import { MODEL_CATALOG } from '../shared/modelPriority.ts';
 
 test('model ids in words (w1358)', () => {
   const names: [string, string][] = [
@@ -38,4 +39,12 @@ test('the header shows the model of the last reply, else the configured one mark
   assert.equal(isRealModelId('<synthetic>'), false);
   assert.equal(modelGlance({ activeModel: '<synthetic>' }), undefined);
   assert.equal(modelGlance({ activeModel: '<synthetic>', model: 'claude-opus-5-5' })?.configured, true);
+});
+
+test('w11694: the pickers and the model lists name a Claude family without a version; a pinned id stays visible', () => {
+  const config = ['opus', 'sonnet', 'haiku', 'fable', 'claude-fable-5-2'];
+  assert.deepEqual(pickerModels(config, 'opus').map(modelName), ['Opus', 'Sonnet', 'Haiku', 'Fable']);
+  assert.deepEqual(pickerModels(config, 'auto', undefined), ['auto', 'opus', 'sonnet', 'haiku', 'fable']);
+  assert.deepEqual(pickerModels(config, 'opus', 'claude-fable-5-2').map(modelName), ['Fable 5.2', 'Opus', 'Sonnet', 'Haiku', 'Fable'], 'a saved pin is still offered');
+  for (const m of MODEL_CATALOG.filter((x) => x.engine === 'claude')) assert.doesNotMatch(`${m.id} ${m.label}`, /\d/);
 });

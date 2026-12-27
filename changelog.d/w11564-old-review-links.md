@@ -1,0 +1,2 @@
+- Links to `/srv/fff/review/...` written before a project moved to its own portal open there again: on the page, in an orchestrator's `Read`, in `fetch_review` and in reports. Nothing in the history is rewritten (w11564).
+- `fffctl user probe --projects ID --open REFS` opens chat pictures, attachments and review files in a project as its page does, with a throwaway login, and prints their size and SHA-256 (w11564).

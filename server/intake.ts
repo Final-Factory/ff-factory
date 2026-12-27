@@ -19,7 +19,7 @@ import type { Store } from './store.ts';
 import { emit } from './store.ts';
 import type { Identity } from './identity.ts';
 import type { BoardAnswer, Orchestrators } from './orchestrators.ts';
-import { escalationBrief, escalationSource, escalationStop, escalationTitle, escalationTriage, type Escalation } from './escalationRules.ts';
+import { escalationBrief, escalationSource, escalationStop, escalationTitle, escalationTriage, escalationWords, type Escalation } from './escalationRules.ts';
 import { diagnosisBrief, diagnosisKeys, diagnosisMatch, diagnosisSource, diagnosisTitle, diagnosisTriage, fixCovers, type Diagnosis } from './diagnosisRules.ts';
 import { GAME_REPOS, handoffBrief, handoffCapProblem, handoffConstraints, handoffFixCovers, handoffKeys, handoffMatch, handoffSource, handoffTitle, handoffTriage, type Handoff } from './reportRules.ts';
 
@@ -40,25 +40,28 @@ export type EscalationAnswer =
 import type { BoardCheckMessage, ProviderRequestMessage, ResultMessage, WorkReply } from './providerProtocol.ts';
 import { run } from './proc.ts';
 import { fetchBaseClone } from './baseFetch.ts';
+import { baseCloneNone } from './baseClone.ts';
+import { repoSlug } from './ciReadHealth.ts';
 import { ghRunner } from './githubTokens.ts';
 import {
   bugBrief,
   bugSource,
   bugTitle,
   bundleVersionOf,
+  byKind,
   capProblem,
   classifyBug,
   desyncTriage,
   ffboxDesyncSignal,
   ffboxCrashSignal,
   crashTriage,
-  stopsOnly,
   triageOf,
   cleanLine,
   ffboxReviewFrom,
   intakeSettings,
   parseBugThread,
   parseDevRequest,
+  reportKind,
   quoteUntrusted,
   cleanBlock,
   releaseDraft,
@@ -475,7 +478,7 @@ export class IntakeManager {
       source: bugSource(r),
       triage,
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: stopsOnly({ ...s.discord.autoApprove, allowed: s.discord.autoApprove.bugs }, triage, r),
+      autoApprove: byKind({ ...s.discord.autoApprove, allowed: s.discord.autoApprove.bugs }, reportKind({ ...r, opener: 'player' })),
       kinds: DISCORD_KINDS,
       lookbackDays: s.lookbackDays,
       limit: () => capProblem(items(), DISCORD_KINDS, s.discord.dailyCap, now) ?? reporterProblem(items(), r.reporterKey, s.discord.perReporterPerDay, now),
@@ -537,16 +540,17 @@ export class IntakeManager {
     const draft = ffboxReviewFrom(c, s);
     if (!draft) return;
     const now = this.now();
+    const facts = { key: c.key, title: c.title, opener: c.opener, source: c.source, agentClass: c.agentClass };
     const route =
-      this.desyncRoute({ key: c.key, title: c.title, opener: c.opener, source: c.source, agentClass: c.agentClass }) ??
-      this.crashRoute({ key: c.key, title: c.title, opener: c.opener, source: c.source, agentClass: c.agentClass }, { pr: c.pr?.number, branch: c.branch, verdict: c.verdict });
+      this.desyncRoute(facts) ??
+      this.crashRoute(facts, { pr: c.pr?.number, branch: c.branch, verdict: c.verdict });
     const words = { title: c.title, text: '' };
     const triage = route?.triage ?? triageOf(draft.source, c.opener === 'fff' ? 'system' : c.opener, words);
     const res = this.d.orchestrators.fileIntake({
       ...draft,
       triage,
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: route?.autoApprove ?? stopsOnly(s.autoApprove, triage, words),
+      autoApprove: this.ffboxRule(route, facts),
       kinds: FFBOX_KINDS,
       lookbackDays: this.settings.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.dailyCap, now),
@@ -624,6 +628,16 @@ export class IntakeManager {
     return why ? { triage: crashTriage(why, facts), autoApprove: { enabled: true, maxPerDay: c.maxPerDay } } : undefined;
   }
 
+  /**
+   * The auto-approve rule of a piece of FFBox's work: its policy's (desyncRoute, crashRoute) or intake.ffbox.autoApprove,
+   * either one only for the kinds intake.ffbox.autoApprove.kinds names (w11586). An operator's own work is not held by kind.
+   */
+  private ffboxRule(route: { autoApprove: { enabled: boolean; maxPerDay: number } } | undefined, x: Parameters<typeof reportKind>[0]) {
+    const auto = this.settings.ffbox.autoApprove;
+    const rule = route?.autoApprove ?? { enabled: auto.enabled, maxPerDay: auto.maxPerDay };
+    return x.opener === 'operator' ? rule : byKind(rule, reportKind(x), auto.kinds);
+  }
+
   /** FFBox filed a request (the connector's "request" message); undefined while that is off. */
   onRequest(m: ProviderRequestMessage): { workId?: string; status: string; repeat?: boolean; why?: string } | undefined {
     const s = this.settings.ffbox;
@@ -670,7 +684,7 @@ export class IntakeManager {
       requestedBy: operator ?? this.d.identity.systemPayer(),
       // An operator's request is the approval, whatever autoApprove says (w11574): "or when an operator tells you to".
       ...(operator ? { person: true, approved: true, approvedBy: operator } : {}),
-      autoApprove: route?.autoApprove ?? stopsOnly(s.autoApprove, triage, words),
+      autoApprove: this.ffboxRule(route, { key: m.key, title: m.title, text: m.brief, opener: m.opener }),
       kinds: FFBOX_KINDS,
       lookbackDays: this.settings.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.dailyCap, now),
@@ -809,7 +823,7 @@ export class IntakeManager {
       source,
       triage: route?.triage ?? diagnosisTriage(d),
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: route?.autoApprove ?? s.ffbox.autoApprove,
+      autoApprove: this.ffboxRule(route, { reportKind: d.report.kind, title: d.title }),
       kinds: FFBOX_KINDS,
       lookbackDays: s.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.ffbox.dailyCap, now),
@@ -931,7 +945,7 @@ export class IntakeManager {
       source,
       triage,
       requestedBy: this.d.identity.systemPayer(),
-      autoApprove: policy ? { enabled: true, maxPerDay: s.ffbox[policy.policy].maxPerDay } : stopsOnly(s.ffbox.autoApprove, triage, { title: e.title, text: e.report ?? '' }),
+      autoApprove: this.ffboxRule(policy && { autoApprove: { enabled: true, maxPerDay: s.ffbox[policy.policy].maxPerDay } }, { ...escalationWords(e), opener: 'player' }),
       kinds: FFBOX_KINDS,
       lookbackDays: s.lookbackDays,
       limit: () => capProblem(this.d.store.work.values(), FFBOX_KINDS, s.ffbox.dailyCap, now),
@@ -1862,11 +1876,17 @@ export class IntakeManager {
    * (server/baseFetch.ts). A test's injected git (d.git) gets the plain fetch instead, as before.
    */
   private async fetchBase(remote: string, branches: string[]): Promise<void> {
+    if (this.noClone()) return;
     if (this.d.git) {
       await this.d.git(['fetch', '--quiet', remote, ...branches.map((b) => `+refs/heads/${b}:refs/remotes/${remote}/${b}`)]);
       return;
     }
     await fetchBaseClone({ basePath: this.d.cfg.repo.basePath, dataDir: this.d.cfg.dataDir, remote, branches, what: 'intake', timeoutMs: 5 * 60_000 });
+  }
+
+  /** This portal keeps no clone on purpose (w11649): merged pull requests are still read from GitHub, by gh. */
+  private noClone(): boolean {
+    return !this.d.git && baseCloneNone(this.d.cfg);
   }
 
   private async isAncestor(a: string, b: string): Promise<boolean> {
@@ -1911,7 +1931,8 @@ export class IntakeManager {
    */
   async checkReleases(): Promise<void> {
     const s = this.settings;
-    if (!s.release.enabled || this.checking) return;
+    // Which release carries a fix is read from the clone; without one (w11649) the game project's own portal follows it.
+    if (!s.release.enabled || this.checking || this.noClone()) return;
     const now = this.now();
     const waiting = [...this.d.store.work.values()].filter((w) => w.source?.game !== 'ffu' && w.delivery?.fixCommit && !w.delivery.releasedIn && now - Date.parse(w.updatedAt) < RELEASE_LOOKBACK_MS);
     this.checking = true;
@@ -1961,6 +1982,7 @@ export class IntakeManager {
   // ---------------------------------------------------------------- merged work
 
   private async originSlug(): Promise<string | undefined> {
+    if (this.noClone()) return repoSlug(this.d.cfg.repo.url);
     const origin = (await run('git', ['-C', this.d.cfg.repo.basePath, 'remote', 'get-url', 'origin'], { timeoutMs: 10_000 })).stdout.trim();
     return /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/.exec(origin)?.[1];
   }

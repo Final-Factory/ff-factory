@@ -13,8 +13,26 @@ portal's `ci:` gate and CI-read health read pull-request heads (`server/blockerW
 `fffctl update` by hand builds `origin/main` without asking CI (`deploy/vm/guest/fff-update`). The one reader of `main`'s
 CI is the portal's automatic deploy (w1634, [ops-worker.md](ops-worker.md) "Automatic deploys"): it deploys a commit only
 once its push runs and its pull request's runs have finished green. Still on `main`: the nightly VM
-run and the daily whole Windows suite (schedules). The whole suite on `main` by hand: `gh workflow run ci.yml --ref
+run and the daily whole Windows suite (schedules; who is told when one stays red: "A scheduled workflow that stays red" below). The whole suite on `main` by hand: `gh workflow run ci.yml --ref
 main` (likewise `vm-scripts.yml`, `windows.yml -f all=true`, `worker-update.yml`, `dev-drive.yml`).
+
+**A scheduled workflow that stays red** (w11716): a schedule's run on a trunk belongs to no pull request, so its failure
+shows nowhere (`windows.yml`'s daily suite was red from 2026-12-17 to 12-27 before a person saw it, the last run without
+running a test). The portal (`server/scheduledRuns.ts`) reads the finished scheduled runs on the trunk of ff-factory, ffu and
+FinalFactory every 15 minutes, every workflow with a `schedule:`, new ones too:
+
+- **Red twice in a row files one high priority request**, approved, in that repo, on the system payer's account; the
+  dispatcher gives it to a worker like any other. It names the workflow, the first and the newest red run, and the newest
+  one's failing jobs, steps and tests. One red run files nothing. An open request that already names one of those runs (its
+  number or link in the title, brief or log) is taken as the request, with a note, and none is filed.
+- **While it is open there is no second one.** Once it is done, two red runs started after that file another. One a person
+  declined or cancelled stays quiet until the workflow has been green again.
+- **Green again** is noted on the request and told to its worker, or to the dispatcher when none is on it. The request stays
+  open: whoever has it closes it.
+- Cancelled and skipped runs count neither way. **A green `windows.yml` run whose logs count no test is red**
+  (`RUNS_TESTS`; it reads node's `ℹ tests N` summary, so a reporter without that line needs `testsCounted` changed).
+- Not here: FinalFactory's `master-batch.yml`, whose own watch files for it (intake.md, "Master batch reds"); a schedule
+  that stops running; runs started by hand. State: `<dataDir>/scheduled-runs.json`. The portal's log says `scheduled runs:`.
 
 **CI scripts and runner tooling run on every OS** (lothsahn, 2026-11-29, w6996): a change to a workflow's scripts, a
 runner's tooling or a gate on the runners is built for the Windows, macOS and Linux runners together, an OS left out only
@@ -105,6 +123,17 @@ Known causes, so a future failure can be named at once:
   (`pointerdown`/`mousedown` on the button, `mouseup` on the block, `click` on `body`, no chooser, and Playwright says
   "click action done"), and a local stress of both files lost a click on Send the same way once in 80. The file's owner-tab
   tests run on a login of their own (`attacher`, e2e/server.ts).
+- **`scrollKeep` "the Requests list keeps its scroll position" (mobile-chrome) and `toastHides` "the menus are clear"
+  (mobile-safari)** (w11659, runs 52070257121, 52066379268, 52072316183), read from the traces in the run's
+  `playwright-report-*` artifact:
+  - `scrollKeep` read 501 for 500: a page bug. The new request's cost came just after the list was put back, its mono font
+    made the row 0.56 px taller, and Chromium's scroll anchoring moved the list by 2 device pixels (500.73). `.work-sub
+    .mono` no longer adds height. A request another file filed at that moment moved it a whole row (57 px), so the test's
+    page takes no `work` events.
+  - `toastHides`: the toast was in place. The phone's back arrow opens the owner's chat, by then 350 messages of other
+    files, and drawing it held WebKit for 3.3 s: the one check inside the 1 s limit answered "clear" too late. The test's
+    page gets the chat's last 6 events.
+  - A limit on what the page does (here 1 s) also counts what the page is busy with: keep other files' data out of it.
 - **Traps of a new e2e test** (w1831, PR #550; w6863, PR #1595):
   - `page.goto('/#/x')` on a page already at `/` only changes the hash: no load, so a speech fake or any other
     `addInitScript` added since never runs (w1831: the mic found no fake voice). `page.reload()` after it.
@@ -122,6 +151,17 @@ Known causes, so a future failure can be named at once:
   (`coordinatorContext`), a bench-queue stand-in left polling after a failed assert (the 15-minute hang of 2026-10-22), and
   w1755's C:-install rule (`installFolderFence`). A pull request runs only `.github/windows-tests.txt`; run the whole suite
   on a branch that touches shared test helpers: `gh workflow run windows.yml --ref <branch> -f all=true`.
+- **The daily whole-suite Windows run was red every day from 2026-12-17** (w11713). Until 12-24 it ran and one to a few
+  tests failed: `\` paths compared with `/`, a fake that did not know Windows' git flags, a test binary without `.exe`.
+  From 12-25 no shard started node ("Argument list too long", exit 126): the test files' names had outgrown Windows'
+  32,767 characters for one command line. The step gives node quoted patterns now (`scripts/windows-tests.test.ts`).
+  A red step may have run no test: look for the shard's `tests N` line before you read its failures.
+  Six shards then hit the 20-minute watchdog, so the whole suite has ten; a pull request's listed files keep six. To try a
+  fix on Windows in a few minutes, run only its files: `gh workflow run windows.yml --ref <branch> -f files="<file> <file>"`.
+  What had piled up: an absolute path given to `import()` or `--test-reporter` without `pathToFileURL`, and test folders
+  left in the temp folder. A test's `t.after` hooks run in the order they were added, so a daemon shut down in a later
+  hook wrote its state after the folder went; `tmpDir` (`server/testTmp.ts`) removes that at exit now. A child process must
+  have ended before its folder is removed.
 - **A Linux unit run that stalled whole** (once in 291 runs, 2026-10-22, run 39839493504 on main): the watchdog ended it
   at 10 minutes (a run takes 220 s median, 283 s at most) listing nearly every file's tests in flight since about 176 s
   in, so no single test hung; the cause is unknown (a guess: the runner itself stalled). Re-run it; if it comes back,
@@ -193,6 +233,16 @@ shellcheck or gitleaks (or bash, on Windows) skips that step with a `SKIPPED` li
 get the whole check. No git hook is installed: a sandbox is a worktree, so a hook would land in the hooks folder every
 worktree and the person's own clone share, and would run on pushes nobody asked it for. `scripts/prepush.test.ts` plants a
 shellcheck finding, a fake key and a personal email, and fails if the check misses any.
+
+### No new synchronous call on the daemon's loop (w10397)
+
+`scripts/check-sync-calls.ts` runs in CI's checks job on every pull request, and in `prepush`. It counts the `...Sync(` calls
+in the changed files that `machine/daemon.ts` loads and fails when the branch adds more than it takes away: each one stops
+the whole daemon while the disk is slow (LothDesktop: up to 62.9 s). Use `fs.promises`, or a check on a thread
+(`startCheck` in `server/startChecks.ts`, `offLoop` in `server/fsChecks.ts`) when several calls must be one step. Where a
+synchronous call is right (a thread, a helper process, start-up, a step nothing may come between), write why on its line or
+the line above, `// sync-ok: <why>`, or once for a file that never runs on the loop, `// sync-ok-file: <why>`. It compares with
+main as it is, not with a kept list, so main itself cannot fail it.
 
 ## npm audit
 

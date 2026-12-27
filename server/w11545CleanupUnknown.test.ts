@@ -6,12 +6,11 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Daemon } from '../machine/daemon.ts';
 import { slotFree, takeSlot, readSlotState, slotCheckout } from '../machine/ffuSlots.ts';
-import { closedWorkWhy, neverDelete, runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
+import { closedWorkWhy, failGitForTests, neverDelete, runCleanup, type CleanupGuard, type CleanupItem } from './cleanup.ts';
 import { judgeSession, judgeWithGit, type CleanupFacts } from './cleanupFolders.ts';
 import { at, own, world as slotWorld, NOW } from './ffuSlotsTestKit.ts';
 import { HostWatch, type HostWatchDeps } from '../machine/hostWatch.ts';
@@ -19,7 +18,7 @@ import { MachineManager } from './machines.ts';
 import type { Machine } from '../shared/types.ts';
 import { planWorktrees } from './ownLeftovers.ts';
 import { installLeftoverSettings, planInstallLeftovers } from './installLeftovers.ts';
-import { removeTree } from './renameAway.ts';
+import { tmpDir } from './testTmp.ts';
 import { PeerSplit, splitTime, splitWord, splitWorkers } from './splitWorkers.ts';
 import { H4_REPORT } from './h4FinalFactoryCell.ts';
 
@@ -33,8 +32,7 @@ const git = (cwd: string, ...a: string[]) =>
   execFileSync('git', ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', '-c', 'user.name=Dev', '-c', 'user.email=1+dev@users.noreply.github.com', ...a], { cwd, env: { ...process.env, GIT_CONFIG_GLOBAL: NO_CONFIG, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8' });
 
 function place(t: TestContext) {
-  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'ff-unknown-'));
-  t.after(() => removeTree(root));
+  const root = fs.realpathSync.native(tmpDir('ff-unknown-', t));
   const temp = path.join(root, 'tmp');
   fs.mkdirSync(temp);
   const age = (p: string, min = 45) => {
@@ -44,7 +42,8 @@ function place(t: TestContext) {
   const folder = (id: string) => {
     const dir = path.join(temp, `ffa-${id}`);
     fs.mkdirSync(dir);
-    fs.writeFileSync(path.join(dir, 'notes.txt'), 'x');
+    fs.mkdirSync(path.join(dir, 'node-compile-cache'));
+    fs.writeFileSync(path.join(dir, 'node-compile-cache', 'a'), 'x');
     age(dir);
     return dir;
   };
@@ -66,6 +65,7 @@ interface Inner {
   sayUnknownRule(): void;
   resumable: Set<string>;
   owners?: Record<string, unknown>;
+  mayReturn?: Set<string>;
   welcomed: boolean;
 }
 
@@ -78,6 +78,7 @@ function daemon(t: TestContext, root: string, known: string[], mode: string): In
   const i = d as unknown as Inner;
   i.portalSessions = new Set(known);
   i.owners = {};
+  i.mayReturn = new Set();
   i.welcomed = true;
   i.cleanupSettings = { ...i.cleanupSettings, staleOutput: { ...i.cleanupSettings.staleOutput, mode } };
   return i;
@@ -94,7 +95,7 @@ test("w11545: m5 after the move: the daemon judges only its own portal's workers
     assert.equal(d.sessionClosed(id), false, id);
     assert.match(d.sessionNotClosed(id) ?? '', /./);
     const dir = path.join(w.temp, `ffa-${id}`);
-    for (const p of [dir, path.join(dir, 'notes.txt'), `${dir}.ffclean-1766700000000`]) assert.match(neverDelete(p, guard) ?? '', /is not known to this computer's portal/, p);
+    for (const p of [dir, path.join(dir, 'node-compile-cache', 'a'), `${dir}.ffclean-1766700000000`]) assert.match(neverDelete(p, guard) ?? '', /is not known to this computer's portal/, p);
     assert.match(neverDelete(w.temp, guard) ?? '', /./, 'nor the folder that holds them');
   }
   assert.equal(neverDelete(path.join(w.temp, `ffa-${MAIN[0]}`), guard), undefined, 'the control: a known, finished worker');
@@ -148,7 +149,7 @@ test("w11545: stale output on dry-run: no pass of any rule deletes a worker's te
     const ran = await runCleanup([{ path: plain, why: 'x', rule, base: w.temp } as unknown as CleanupItem], guard);
     assert.deepEqual(ran.removed, [], rule);
   }
-  assert.ok(fs.existsSync(path.join(plain, 'notes.txt')));
+  assert.ok(fs.existsSync(path.join(plain, 'node-compile-cache', 'a')));
   // The control: the switch on "on" lets the same known, finished folder go.
   d.cleanupSettings = { ...d.cleanupSettings, staleOutput: { mode: 'on' } };
   const on = d.cleanupGuard();
@@ -207,19 +208,21 @@ function clone(w: ReturnType<typeof place>, id: string, state: 'clean' | 'edited
 test("w11545: a finished worker's clone with edited, staged or untracked files, or one git cannot read, stays and is reported; a clean one goes", async (t) => {
   const w = place(t);
   const kept = (['edited', 'untracked', 'staged', 'broken'] as const).map((s, i) => ({ s, ...clone(w, `0000bb0${i}`, s) }));
-  const gone = (['clean', 'ignored'] as const).map((s, i) => ({ s, ...clone(w, `0000cc0${i}`, s) }));
+  const gone = (['clean'] as const).map((s, i) => ({ s, ...clone(w, `0000cc0${i}`, s) }));
+  const ignored = clone(w, '0000dd00', 'ignored');
   const guard: CleanupGuard = { keep: [], inUse: [], home: path.join(w.root, 'home'), resumable: [], workerTemps: { roots: [w.temp], known: () => true } };
-  const facts = { at: new Date(Date.now() + 1000).toISOString(), connected: true, root: w.root, tempRoot: w.temp, sandboxes: [], live: [], resumable: [], owners: {}, open: [], closed: [], contextAt: new Date().toISOString(), known: [...kept, ...gone].map((x) => ids([x.dir])[0]!) } as CleanupFacts;
+  const facts = { at: new Date(Date.now() + 1000).toISOString(), connected: true, root: w.root, tempRoot: w.temp, sandboxes: [], live: [], resumable: [], owners: {}, open: [], closed: [], contextAt: new Date().toISOString(), known: [...kept, ...gone, ignored].map((x) => ids([x.dir])[0]!) } as CleanupFacts;
   const ctx = { host: 'x', alive: () => false, procs: [] as string[] };
   // ff-leftovers' rule.
   for (const k of kept) assert.equal((await judgeWithGit(k.dir, facts, Date.now(), ctx)).verdict, 'keep', k.s);
   for (const g of gone) assert.equal((await judgeWithGit(g.dir, facts, Date.now(), ctx)).verdict, 'delete', g.s);
   // The 30-minute rule of the daemon's pass (w3656). The reads above may have touched the clones.
-  for (const x of [...kept, ...gone]) w.age(x.dir);
-  const p = await planInstallLeftovers({ root: w.root, sandboxes: [], tempRoots: [w.temp], guard, procs: [], settings: installLeftoverSettings({}), self: [1], closed: [...kept, ...gone].map((x) => x.dir), scope: 'cargo-cap' });
+  for (const x of [...kept, ...gone, ignored]) w.age(x.dir);
+  const p = await planInstallLeftovers({ root: w.root, sandboxes: [], tempRoots: [w.temp], guard, procs: [], settings: installLeftoverSettings({}), self: [1], closed: [...kept, ...gone, ignored].map((x) => x.dir), scope: 'cargo-cap' });
   for (const k of kept) assert.match(p.listed.find((l) => l.path === k.clone)?.why ?? '', k.s === 'broken' ? /could not be read/ : /1 uncommitted change/, k.s);
   await runCleanup(p.items, guard);
   for (const k of kept) assert.ok(fs.existsSync(path.join(k.clone, 'a.txt')), k.s);
+  assert.ok(fs.existsSync(path.join(ignored.clone, 'out', 'x.o')), 'a file git ignores is nowhere else (w11679)');
   for (const g of gone) assert.ok(!fs.existsSync(g.dir), g.s);
 });
 
@@ -227,7 +230,10 @@ test('w11545: a git that runs out of time keeps the clone', async (t) => {
   const w = place(t);
   const c = clone(w, '0000dd01', 'clean');
   assert.equal(await closedWorkWhy(c.clone, 60_000), undefined, 'the control');
-  assert.ok(await closedWorkWhy(c.clone, 1), 'no answer in time is work');
+  // The error of a call ended at its time limit, not a limit of 1 ms: a git that is done by then has answered (w11596).
+  failGitForTests(() => Object.assign(new Error('late'), { killed: true, signal: 'SIGTERM', code: null }));
+  t.after(() => failGitForTests());
+  assert.match((await closedWorkWhy(c.clone, 60_000)) ?? '', /git did not answer in time/, 'no answer in time is work');
 });
 
 test('w11545: a worker with requests in both portals is not judged finished by either rule, also after its DONE here', (t) => {
@@ -436,9 +442,10 @@ test("w11545: removing a worker whose requests are partly in another portal keep
   const mine = w.folder('04aee803');
   const d = daemon(t, w.root, ['e3fcc507', '04aee803'], 'on');
   d.partKnown = new Set(['e3fcc507']);
+  Object.assign(d, { freshProcs: async () => [] }); // `ps` is refused in some workers' sandboxes
   (d as unknown as { ensureBashTmp(): Promise<void> }).ensureBashTmp = async () => undefined;
   for (const sessionId of ['e3fcc507', '04aee803']) (d as unknown as { onMessage(m: unknown): void }).onMessage({ type: 'remove', sessionId });
-  for (let i = 0; i < 100 && fs.existsSync(mine); i++) await new Promise((r) => setTimeout(r, 20));
+  for (let i = 0; i < 500 && fs.existsSync(mine); i++) await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual([fs.existsSync(part), fs.existsSync(mine)], [true, false]);
 });
 
@@ -475,7 +482,12 @@ test("w11194: the packer never packs the folder of a worker this portal does not
   const real = Date.now;
   t.mock.method(Date, 'now', () => real.call(Date) + 72 * 3600_000);
   const d = daemon(t, w.root, ['b27e1b00', '238732e7'], 'dry-run') as Inner & { packClosedTemp(low: boolean, dryRun?: boolean): Promise<{ path: string }[]>; folderUser: () => Promise<undefined> };
+  // Its worker has counted as closed for the 30 minutes (w11194).
+  (d as unknown as { closedSince: object }).closedSince = { note: () => undefined, drop: () => undefined, closedMs: () => 72 * 3600_000 };
   d.partKnown = new Set(['238732e7']);
+  // Its link is up (w11194: a cut one packs nothing).
+  const link = { readyState: 1, bufferedAmount: 0, send: () => undefined, close: () => undefined, terminate: () => undefined, on: () => undefined, once: () => undefined, removeAllListeners: () => undefined };
+  Object.assign(d, { ws: link, welcomedLink: link });
   d.folderUser = async () => undefined;
   const store = path.join(w.root, 'backups', 'closed-temp');
   const packed = () => (fs.existsSync(store) ? fs.readdirSync(store) : []);
@@ -484,7 +496,7 @@ test("w11194: the packer never packs the folder of a worker this portal does not
     assert.deepEqual(await d.packClosedTemp(low), [], `dry-run, low ${low}`);
     assert.deepEqual(packed(), []);
   }
-  for (const dir of dirs.values()) assert.ok(fs.existsSync(path.join(dir, 'notes.txt')), dir);
+  for (const dir of dirs.values()) assert.ok(fs.existsSync(path.join(dir, 'node-compile-cache', 'a')), dir);
   // The switch on: the control, a known and finished worker's folder, goes; the other two stay.
   d.cleanupSettings = { ...d.cleanupSettings, staleOutput: { mode: 'on' } };
   (d as unknown as { packSeen: Map<string, unknown> }).packSeen.clear();
@@ -492,7 +504,7 @@ test("w11194: the packer never packs the folder of a worker this portal does not
   assert.deepEqual(await d.packClosedTemp(true), []);
   assert.equal(packed().length, 1);
   assert.match(packed()[0]!, /^ffa-b27e1b00-/);
-  for (const id of ['a04b9811', '238732e7']) assert.ok(fs.existsSync(path.join(dirs.get(id)!, 'notes.txt')), id);
+  for (const id of ['a04b9811', '238732e7']) assert.ok(fs.existsSync(path.join(dirs.get(id)!, 'node-compile-cache', 'a')), id);
 });
 
 test('w11563: a worker both portals have on record, closed in this one, loses its folder to no clean-up pass with every switch on', async (t) => {
@@ -518,7 +530,7 @@ test('w11563: a worker both portals have on record, closed in this one, loses it
     const ran = await runCleanup([{ path: shared, why: 'x', rule, base: w.temp } as unknown as CleanupItem], guard);
     assert.deepEqual(ran.removed, [], rule);
   }
-  assert.ok(fs.existsSync(path.join(shared, 'notes.txt')));
+  assert.ok(fs.existsSync(path.join(shared, 'node-compile-cache', 'a')));
   const p = await plan(guard, { closed: d.closedSessionDirs() });
   assert.deepEqual((await runCleanup(p.items, guard)).removed.map((r) => r.path), [own], 'the control: its own finished worker');
 });

@@ -55,16 +55,22 @@ test('w10985: each check that keeps a closed worker\'s folder is named', async (
     await only({ procs: [{ pid: 41, ppid: 1, cmd: `node ${w.session}/x.ts ${'x'.repeat(Math.max(0, 140 - w.session.length))} ${'ghp_' + 'a'.repeat(36)}` }] }, w.session, /^(?!.*ghp_a)process 41 names it: node /);
     await only({ noProcs: true }, w.session, /processes could not be listed/);
     await only({ inUse: [w.session] }, w.session, /in use/);
-    await only({ now: Date.now() }, w.clone, /changed recently/);
+    await only({ now: Date.now() }, w.session, /changed recently/); // the whole folder waits (w11194)
     await only({}, w.clone, /work that may be nowhere else/);
     assert.deepEqual(await why({ closed: [] }), [], 'a worker that is not closed is not said here');
   }
 });
 
+/** What goes from any closed worker's folder: a loose file would keep it (w11679). */
+function cacheFile(dir: string): void {
+  fs.mkdirSync(path.join(dir, 'node-compile-cache'));
+  fs.writeFileSync(path.join(dir, 'node-compile-cache', 'a'), 'a');
+}
+
 test('w10985: a folder that goes is not also said to stay', async (t) => {
   const w = world(t);
   fs.rmSync(w.clone, { recursive: true, force: true });
-  fs.writeFileSync(path.join(w.session, 'a.txt'), 'a');
+  cacheFile(w.session);
   const p = await w.plan();
   assert.deepEqual(p.items.map((i) => i.path), [w.session]);
   assert.deepEqual(p.closedKept, []);
@@ -74,10 +80,10 @@ test('w10985: a folder that cannot be read says so, and what lies beside it stil
   const w = world(t);
   fs.rmSync(w.clone, { recursive: true, force: true });
   fs.mkdirSync(w.locked, { recursive: true });
-  fs.writeFileSync(path.join(w.session, 'a.txt'), 'a');
+  cacheFile(w.session);
   fs.chmodSync(w.locked, 0);
   const p = await w.plan();
-  assert.deepEqual(p.items.map((i) => i.path), [path.join(w.session, 'a.txt')]);
+  assert.deepEqual(p.items.map((i) => i.path), [path.join(w.session, 'node-compile-cache')]);
   assert.deepEqual(p.closedKept, [{ path: w.locked, why: 'a folder in it could not be read' }]);
   assert.deepEqual(p.listed.map((l) => l.path), [w.locked]);
 });
@@ -142,7 +148,7 @@ test('w10985: one line for each worker, and one that just finished never takes t
 function bareDaemon(root: string, known: string[]) {
   const lines: string[] = [];
   const d = Object.create(Daemon.prototype) as Record<string, unknown>;
-  const fields = { welcomed: true, owners: {}, resumable: new Set(), entries: new Map(), portalSessions: new Set(known), partKnown: new Set(), strangers: new Set(), removedHere: new Set(), rootPeers: { view: () => undefined }, hostSessions: new Map(), hosted: true, cfg: { root, tempDir: path.join(root, 'tmp'), appDir: path.join(root, 'daemon') }, closedKeptLog: new ClosedKeptLog((l) => lines.push(l)), mediumFolders: () => ({ lines: [] }) };
+  const fields = { welcomed: true, owners: {}, resumable: new Set(), entries: new Map(), portalSessions: new Set(known), partKnown: new Set(), strangers: new Set(), removedHere: new Set(), rootPeers: { view: () => undefined }, mayReturn: new Set(), wakes: new Map(), sending: new Map(), hostSessions: new Map(), hosted: true, cfg: { root, tempDir: path.join(root, 'tmp'), appDir: path.join(root, 'daemon') }, closedKeptLog: new ClosedKeptLog((l) => lines.push(l)), mediumFolders: () => ({ lines: [] }) };
   for (const [k, value] of Object.entries(fields)) Object.defineProperty(d, k, { value, writable: true });
   return { lines, d: d as unknown as { noteNotRemoved(i: { path: string; why: string }[]): void; noteFfuBusy(p: object): object; resumable: Set<string> } };
 }

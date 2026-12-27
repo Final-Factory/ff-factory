@@ -22,6 +22,7 @@ import { daemonGrows, growEventOf, growFollowUp, withDaemonOutcome, type GrowEve
 import { FULL_COMMIT, portalCommit } from './version.ts';
 import { PREFER_TOOLS } from './bashNudge.ts';
 import { SYSTEM_SETTINGS_HOLDS } from '../shared/machineConfig.ts';
+import { PROJECT_RULES_FORM, parseProjectRules } from '../shared/projectRules.ts';
 import { MACHINE_ID } from './machineTokens.ts';
 
 /**
@@ -119,11 +120,10 @@ export function opsAllowedOrchestrator(info: Pick<SessionInfo, 'kind' | 'orchest
 // ---------------------------------------------------------------- the guard
 
 /**
- * Where git and GitHub jobs run (w1869: w1788's branch deletes failed on "no git here" until lothsahn's orchestrator said to
- * use m3's gh login): over ssh on a machine whose gh is signed in, checked first. A non-interactive ssh shell on a Mac has
- * no Homebrew on its PATH, hence the export (the command that worked, 2026-10-23 15:16Z, the portal's journal).
+ * Where GitHub jobs run (w1869, w11641): the portal's own tool, on the vault token of the person the job is for
+ * (server/opsGithub.ts). Never a computer's own gh login (lothsahn, w11633: "We should only use GitHub from the vault").
  */
-export const OPS_GITHUB_ROUTE = `run git and gh on a machine whose gh is signed in, over ssh (m3 first, else biscuit; never a Windows PC, whose gh login an ssh key sign-in cannot read): \`ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token; gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH'\` (docs/ops-worker.md, "Git and GitHub jobs")`;
+export const OPS_GITHUB_ROUTE = 'use your tool ops_github, which runs in the portal on the vault token of the person this job is for: {action: "read", path: "repos/OWNER/REPO/pulls/N"} reads, {action: "delete_branch", repo, branch} deletes a feature branch. Never a computer\'s own gh login; a merge, a push or a clone is a sandbox worker\'s (docs/ops-worker.md, "Git and GitHub jobs")';
 
 /** Commands that fetch, install, build or change things locally, which the worker runs on the target machine instead. */
 const DENIED: Record<string, string> = Object.fromEntries([
@@ -183,7 +183,7 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   // The project cells (w8913 S2c, deploy/vm/guest/fff-cell): list and status read; making, archiving and applying the hub's
   // requests are root's through the portal's request files or a person's; agent-units writes a cell's agents' units.
   cell: {
-    allowed: ['list', 'status', 'logs', 'help', '--help'],
+    allowed: ['list', 'status', 'logs', 'files', 'help', '--help'],
     grant: "start: one existing, stopped cell, as it is recorded, with a cell start grant (w11544: ops_worker cell_start, in the person's own turn)",
     ops: ['start'],
     changes: ['start', 'create', 'archive', 'apply', 'restart-running', 'agent-units', 'check-port', 'check', 'free-port', 'memory-for', 'raise-memory'],
@@ -205,7 +205,7 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
     allowed: ['list'],
     changes: ['delete', 'admin', 'probe', 'add', 'link'],
     ops: ['delete', 'admin', 'probe', 'add', 'link'],
-    grant: "delete: member logins only, for the person whose job it is (--by ben or lothsahn): never an owner's, never ben's or lothsahn's (server/loginDelete.ts); admin: only `user admin ben --by ben` (w8913); probe: `user probe --projects IDS|none --by ben|lothsahn` or `user probe --like LOGIN --by ben|lothsahn`, the per-role check, which makes and deletes a member login of its own (w8913), with `--browser NAME` before `--by` to drive the portal as that login in headless Chromium with the release's e2e/probe/NAME.spec.ts, its stills printed as attachment ids (w8927); add: `user add ID --projects IDS [--name NAME] --by ben`, a new member login of those projects (never final-factory), its password random and kept by nobody (w8913); link: `user link ID [--hours N] --by ben`, a member login's one-time set-password link, printed for Ben, who asked for it: it goes to him in his chat, never anywhere else (w8913)",
+    grant: "delete: member logins only, for the person whose job it is (--by ben or lothsahn): never an owner's, never ben's or lothsahn's (server/loginDelete.ts); admin: only `user admin ben --by ben` (w8913); probe: `user probe --projects IDS|none --by ben|lothsahn` or `user probe --like LOGIN --by ben|lothsahn`, the per-role check, which makes and deletes a member login of its own (w8913), with `--browser NAME` before `--by` to drive the portal as that login in headless Chromium with the release's e2e/probe/NAME.spec.ts, its stills printed as attachment ids (w8927), or `--projects ID --open REFS` (w11564), which opens up to 10 files in that one project as its page does (uploads/<session>/<id>, att_<id>, /srv/fff/review/<topic>/<file>) and prints their size and SHA-256: it makes that throwaway login too, so it needs the person's OK each time; add: `user add ID --projects IDS [--name NAME] --by ben`, a new member login of those projects (never final-factory), its password random and kept by nobody (w8913); link: `user link ID [--hours N] --by ben`, a member login's one-time set-password link, never printed (w10947): it waits for the admin on Settings > Projects & People, that person's \"Show the waiting link\"; tell them so, and never read data/password-link-*.txt",
   },
   // w8913: the hub's projects; add-remote is Ben's Settings form for a portal on an enrolled machine ("Can't you just do this?").
   project: {
@@ -216,13 +216,19 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   },
   // Secrets already on disk (w1584): the dry run counts them, paths and counts only; the scrub rewrites files (a person's).
   'scrub-secrets': { allowed: ['--dry-run'], changes: [''] },
-  migrate: { allowed: ['--help'], changes: ['--key', '--dry-run-copy', '--rollback-dry-run', '--cut-over'] },
+  // w11650: --leftovers compares what BEAST's move left in migrate/stage with the portals; --remove-leftovers removes that folder.
+  migrate: {
+    allowed: ['--help', '--leftovers'],
+    changes: ['--key', '--dry-run-copy', '--rollback-dry-run', '--cut-over', '--remove-leftovers'],
+    ops: ['--remove-leftovers'],
+    grant: '--remove-leftovers --by ben|lothsahn --seen ID [--lose N | --archive N], only after that person said to remove it and saw what --leftovers prints (its ID; N files are nowhere else: --archive keeps them in /srv/fff/data/archive, --lose does not); it removes /srv/fff/migrate/stage and nothing else (w11650)',
+  },
   // w8946 H4: dry-run, status and help are read-only; apply and rollback (--join) run asynchronously via fff-migrate-h4.service (--by ben) with verified off-VM backup, watchdog pause, and portal stop/start.
   'migrate-h4': {
-    allowed: ['dry-run', 'rehearse-rollback', 'check-reports', 'check-files', 'status', 'help'],
-    changes: ['apply', 'rollback', 'restore-reports', 'copy-files', 'undo-copy-files'],
-    ops: ['apply', 'rollback', 'restore-reports', 'copy-files', 'undo-copy-files'],
-    grant: 'dry-run takes [--port N] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N] and changes nothing (w9964); rehearse-rollback tries the join of a rollback on copies and changes nothing (w11547); check-reports counts the main portal\'s reports the split left in the cell and changes nothing, restore-reports --by ben|lothsahn copies them back beside the running portals, only after that person said so (w11551); check-files [--missing] counts the chat pictures and attachments Final Factory\'s chats, requests and reports name, by which portal has them, and changes nothing, copy-files --by ben|lothsahn copies them to its portal and undo-copy-files --by ben|lothsahn takes the copies back, both beside the running portals and only after that person said so (w11564); apply [--port N, else the first free one] [--agy-owner hub|final-factory] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
+    allowed: ['dry-run', 'rehearse-rollback', 'check-reports', 'check-files', 'free-originals', 'check-chats', 'status', 'help'],
+    changes: ['apply', 'rollback', 'restore-reports', 'copy-files', 'undo-copy-files', 'free-originals --apply', 'restore-chats', 'undo-restore-chats'],
+    ops: ['apply', 'rollback', 'restore-reports', 'copy-files', 'undo-copy-files', 'free-originals --apply', 'restore-chats', 'undo-restore-chats'],
+    grant: 'dry-run takes [--port N] [--agy-owner hub|final-factory] [--computers LIST|none] [--backup-target TARGET] [--backup-dir DIR] [--measure-minutes N] and changes nothing (w9964); rehearse-rollback tries the join of a rollback on copies and changes nothing (w11547); check-reports counts the main portal\'s reports the split left in the cell and changes nothing, restore-reports --by ben|lothsahn copies them back beside the running portals, only after that person said so (w11551); check-files [--missing] counts the chat pictures and attachments Final Factory\'s chats, requests and reports name, by which portal has them, and changes nothing, copy-files --by ben|lothsahn copies them to its portal and undo-copy-files --by ben|lothsahn takes the copies back, both beside the running portals and only after that person said so (w11564); free-originals lists the pictures, attachments and report media both portals have in a plan with an id and deletes nothing, free-originals --apply --plan ID --by lothsahn [--batches N] DELETES the main portal\'s files of that plan for good, one batch of 1 GB unless told more, and stops at the first that is not as planned, only after the written go for that plan on w11651, never on your own or another worker\'s word (w11564, w11651); check-chats [--missing] counts the chats (and the pictures neither portal has any more) Final Factory\'s portal deleted since the split, by whether the split\'s off-VM backup has them, and changes nothing, restore-chats --by ben|lothsahn adds them back from it and undo-restore-chats --by ben|lothsahn takes them away again, both only after that person said so (w11564); apply [--port N, else the first free one] [--agy-owner hub|final-factory] [--computers LIST|none: what happens to every computer the project had, by the person\'s word, e.g. beast=12/6,lothlaptop=out (w11545)] [--backup-target TARGET] [--backup-dir DIR] --by ben, or rollback --by ben: runs asynchronously via fff-migrate-h4.service (verified off-VM backup, watchdog pause, portal stop/start, --join rollback)',
   },
   watchdog: { allowed: [], changes: ['run', 'pause', 'resume', 'reset'] },
   update: { allowed: [], changes: [''], grant: "only with the deploy grant of a person's own turn (ops_worker deploy)" },
@@ -232,7 +238,13 @@ export const FFFCTL_FORMS: Record<string, { allowed: string[]; changes: string[]
   start: { allowed: [], changes: [''] },
   'tailscale-join': { allowed: [], changes: [''] },
   'gh-login': { allowed: [], changes: [''] },
-  'base-clone': { allowed: [], changes: [''] },
+  // w11649: is anything in the main portal's clone of the game repo only there (check), and its removal once a person said so.
+  'base-clone': {
+    allowed: ['check'],
+    changes: ['', 'save', 'remove', 'restore'],
+    ops: ['save', 'remove', 'restore'],
+    grant: 'check reads only and prints a plan ID; save and remove take --plan ID --by ben|lothsahn, restore --by ben|lothsahn: only once that person said to, on a request',
+  },
   backup: { allowed: [], changes: [''] },
   'backup-config': { allowed: [], changes: [''] },
   // The restore drill (w5529): fetch sends a whole encrypted backup to stdout, drill unpacks one as root and writes its result.
@@ -263,7 +275,7 @@ function confSetProblem(key: string | undefined, value: string | undefined): str
 }
 
 /** The commands whose first word after them is a form: the guard checks that word (fff-ops-priv checks every word). */
-const FFFCTL_FORM_WORD = ['vault', 'machine-credential', 'migrate', 'migrate-h4', 'apikey', 'scrub-secrets', 'user', 'cell'];
+const FFFCTL_FORM_WORD = ['vault', 'machine-credential', 'migrate', 'migrate-h4', 'apikey', 'scrub-secrets', 'user', 'cell', 'base-clone'];
 
 /** scp's and sftp's options that take a value (OpenSSH's getopt strings). */
 const COPY_VALUE_OPTS = { scp: 'cDFiJloPSX', sftp: 'BbcDFiJloPRSX' };
@@ -317,7 +329,8 @@ export function opsSecretRules(): SecretRules {
 /**
  * Why a shell command is refused, or undefined. A seatbelt with reasons: the account's own fences (no sudo but the two
  * wrappers, no network but Anthropic's API and the tailnet, a 2 GiB noexec scratch) hold without it. Commands sent to a
- * machine over ssh are that machine's business and are not looked into: the reinstall work happens there.
+ * machine over ssh are that machine's business and are not looked into here: the reinstall work happens there. In a read-only
+ * diagnosis job they are, where they leave the VM, script on stdin included (fff-ops-ssh, opsReadOnlyRun.ts, w11622).
  */
 export function checkOpsShell(cmd: string, read: ReadCtx, rules = opsSecretRules(), depth = 0): string | undefined {
   if (/\/proc\/[^\s'"]*\/environ/.test(cmd)) return "a process's environment is not read (it may hold a credential)";
@@ -343,7 +356,12 @@ export function checkOpsShell(cmd: string, read: ReadCtx, rules = opsSecretRules
     const first = words[i];
     if (!first) continue;
     const name = path.posix.basename(first);
-    if (name === 'ssh') continue; // the rest runs on the machine
+    if (name === 'ssh') {
+      // The rest runs on the machine, but not on that computer's own gh login (w11641).
+      const why = remoteGhProblem(words.slice(i + 1));
+      if (why) return why;
+      continue;
+    }
     if (name === 'sudo') return 'no sudo: the wrappers on your PATH (ssh, fffctl) carry the rights you have';
     // `set -e` and `export X=1` are harmless; bare `set`, `export -p` print the environment.
     const harmless = (name === 'set' && /^[-+]/.test(words[i + 1] ?? '')) || (name === 'export' && words.slice(i + 1).length > 0 && words.slice(i + 1).every((w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)));
@@ -387,6 +405,35 @@ export function checkOpsShell(cmd: string, read: ReadCtx, rules = opsSecretRules
     }
   }
   return undefined;
+}
+
+/**
+ * Why an ssh command (the words after `ssh`) is refused: it runs gh on that machine, on the computer's own login (w11641).
+ * Asking gh which login it has, or its version, passes. A seatbelt for the plain forms, a nested `bash -lc` included; a
+ * script file's own text is not read.
+ */
+export function remoteGhProblem(words: readonly string[]): string | undefined {
+  let i = 0;
+  for (; i < words.length && words[i].startsWith('-'); i++) if (words[i].length === 2 && SSH_VALUE_OPTS.includes(words[i][1])) i++;
+  const runsGh = (text: string, depth: number): boolean => scanShell(text).commands.some((c) => {
+    let k = 0;
+    for (; k < c.length; k++) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(c[k]) || /^(?:&|then|do|else|if|while|until|!|\{|\()$/.test(c[k])) continue;
+      if (!WRAPPERS.has(path.posix.basename(c[k]))) break;
+      if (/^-[vV]$/.test(c[k + 1] ?? '')) return false; // `command -v gh` only asks where it is
+      while (/^(?:-.*|\d+[smh]?)$/.test(c[k + 1] ?? '')) k++;
+    }
+    const name = path.win32.basename(c[k] ?? '').toLowerCase().replace(/\.exe$/, '');
+    const rest = c.slice(k + 1);
+    if (name === 'gh') {
+      const asks = /^(?:--version|version)$/.test(rest[0] ?? '') || (rest[0] === 'auth' && rest[1] === 'status' && !rest.some((w) => /^(?:-[a-z]*t|--show-token)/.test(w)));
+      return !asks;
+    }
+    const flag = SHELLS.has(name) ? /^-[a-z]*c$/ : /^(?:powershell|pwsh)$/.test(name) ? /^-c(?:ommand)?$/i : name === 'cmd' ? /^\/c$/i : undefined;
+    const at = flag ? rest.findIndex((w) => flag.test(w)) : -1;
+    return at >= 0 && depth < 2 && runsGh(rest.slice(at + 1).join(' '), depth + 1);
+  });
+  return runsGh(words.slice(i + 1).join(' '), 0) ? `gh on a machine uses that computer's own login: ${OPS_GITHUB_ROUTE}` : undefined;
 }
 
 /** Whether `p` is inside its scratch folder (posix, `..` resolved). */
@@ -480,6 +527,19 @@ export function noSshTargetProblem(cmd: string, script: (abs: string) => string 
   return undefined;
 }
 
+/** Why a command of the VM's own wrappers may not run in a read-only diagnosis job (w11622): it changes the portal or a machine's record. */
+export function vmChangeProblem(cmd: string): string | undefined {
+  for (const words of scanShell(cmd).commands) {
+    const i = words.findIndex((w) => /^(fffctl|fff-machine-ssh)$/.test(path.posix.basename(w)));
+    if (i < 0) continue;
+    const [sub = 'status', form = ''] = words.slice(i + 1);
+    const forms = path.posix.basename(words[i]) === 'fffctl' ? FFFCTL_FORMS[sub] : undefined;
+    const changes = path.posix.basename(words[i]) === 'fffctl' ? (forms ? !forms.allowed.length || forms.changes.some((c) => c.split(' ').every((w, n) => (n ? words.includes(w, i + 3) : w === form))) : !/^(-h|--help)$/.test(sub)) : sub === '--pin';
+    if (changes) return `this is a read-only diagnosis job, and ${words.slice(i, i + 3).join(' ')} changes something: report what is needed; it waits for a job the person asks for`;
+  }
+  return undefined;
+}
+
 /**
  * Its PreToolUse hook: every tool call is logged (redacted) to the portal's journal, which is the audit beside its
  * transcript; Write and Edit only in its scratch; reads never of FF Factory's own files; the shell through checkOpsShell,
@@ -491,6 +551,8 @@ export function opsGuard(
   script: (abs: string) => string | undefined = scratchScript,
   /** Why the portal's ssh must not reach this target (server/machines.ts sshTargetProblem, w4674); unset: none is refused. */
   sshProblem?: (target: string) => string | undefined,
+  /** Whether the open job is a read-only diagnosis (OpsWorker.readOnlyGate, w11622): asked before every shell command. Unset: never. */
+  readOnlyGate?: () => { readOnly: boolean; problem?: string },
 ): HookCallback {
   const deny = (reason: string) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: reason } });
   const rules = opsSecretRules();
@@ -516,6 +578,9 @@ export function opsGuard(
       const cmd = String(args.command ?? '');
       const why = checkOpsShell(cmd, read, rules) ?? pollProblem(cmd, args.run_in_background === true, script) ?? (sshProblem ? noSshTargetProblem(cmd, script, sshProblem) : undefined);
       if (why) return refuse(why);
+      const gate = readOnlyGate?.();
+      const changes = gate?.problem ?? (gate?.readOnly ? vmChangeProblem(cmd) : undefined);
+      if (changes) return refuse(changes);
     }
     log(`ops-worker: ${tool}: ${redactSecrets(shown).replace(/\s+/g, ' ').slice(0, 600)}`);
     return {};
@@ -771,21 +836,23 @@ What you have:
 - \`fffctl config\` / \`--check\`: read portal config.json (no secrets); changing settings is not yours.
 - \`fffctl conf [get <KEY> | set <KEY> <VALUE>]\`: read/set /etc/fff/fff.conf (only when Lothsahn or Ben asks; credentials, repo URLs, VM layout and OPS_* fences are refused; never type secrets).
 - \`fffctl agy-cap [--percent N] [--json]\`: read-only weekly Gemini cap status per Antigravity sign-in.
+- \`fffctl base-clone check\` (w11649): read-only; does the main portal's clone of the game repo hold anything that is not on GitHub, and may it go. \`save\` and \`remove\` (\`--plan ID --by ben|lothsahn\`) and \`restore --by\` change it: only when that person said so on a request, and \`remove\` only with the plan of a check you just read.
 - \`fffctl disk-usage\` (w2267): where the VM's disk went (read-only; takes a few minutes on a full disk).
 - \`fffctl approvals --since YYYY-MM-DD --split YYYY-MM-DD\` (w1097): the permission prompts a person answered, as counts only (read-only).
-- \`fffctl status|state|units [--check]|vault list [--names]|vault help|machine-credential list|migrate --help|logs [N]|logs migrate-h4 [N]|credential list\`: read-only portal checks. \`fffctl credential issue <machine id> --to <ssh target>\`: writes a new machine credential directly to a remote file (drops running daemon within 20 s; issue only for (re)installs, then pass \`--credential-file\`/\`-CredentialFile\` and delete the file).
+- \`fffctl status|state|units [--check]|vault list [--names]|vault help|machine-credential list|migrate --help|migrate --leftovers [--all]|logs [N]|logs migrate-h4 [N]|credential list\`: read-only portal checks. \`fffctl credential issue <machine id> --to <ssh target>\`: writes a new machine credential directly to a remote file (drops running daemon within 20 s; issue only for (re)installs, then pass \`--credential-file\`/\`-CredentialFile\` and delete the file).
 - \`fffctl apikey issue <key> --user <login> [--create-member [--display-name <text>]] --machine <ssh> --path <rel-file>\`: writes a member /mcp API key directly to the remote file (0600, relative path, never unquoted \`~\`, never owner logins; never read it back). \`fffctl apikey list|revoke <key>\` to inspect/clean up.
 - \`fffctl user delete <login> --by <ben|lothsahn>\` (refuses owner logins) and \`fffctl user list\`.
 - \`fff-machine-ssh --check | --key | --pin <user>@<host> <SHA256:fp>\`: check/print portal key or pin a new host's fingerprint ONLY when a person read that fingerprint on the machine itself (never trust network-only or changed keys).
 - New machine setup (docs/ops-worker.md): after a person adds the machine record, grants tailnet access, installs the portal key and gives the fingerprint: pin it, verify \`ssh <user>@<host> whoami\`, issue credential, run installer non-interactively with all flags (\`--root --portal-url --max-sandboxes --max-agents-per-sandbox --max-unity --credential-file\`), delete credential file, verify online in \`list_machines\`.
 - \`list_machines\`, \`list_sandboxes\`, \`system_status\`, \`wake_me\`: read-only portal state and one-off wake.
+- \`portal_logs\`: redacted logs; with \`project: <cell id>\`, \`source: cell\` (its journal) or \`cell_agents\` (its agents' accounts).
 - \`set_timer\`, \`list_timers\`, \`update_timer\`, \`cancel_timer\` (lothsahn: polls use timers so they survive portal updates): use timers for every poll/wait, with standalone notes (exact command, condition, approved action, report), and cancel when done. Never background shell/sleep loops (\`&\`, \`nohup\`): refused by guard. Foreground loops of a few minutes are fine.
-- Windows over ssh: feed scripts inline via \`powershell -NoProfile -Command -\` (never write a script file to C:); run pre-installed scripts with \`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>\` (never \`&\`). Verify each install/change step before moving to the next.
-- C: on every machine is yours to read, always (lothsahn: "allow ops workers to always read. The C drive... This is just for reads"; "without approval"): listings, logs, event logs, minidumps, config, tasks, registry — never stop to ask permission. Read-only diagnosis jobs (\`[read-only diagnosis job]\`) change nothing. Never write, modify or delete on C: yourself.
-- Git and GitHub jobs (w1869: delete a remote branch, read PRs/refs) run over ssh on a machine whose gh is signed in: m3 first (its own login), else biscuit; never held machines or never a Windows PC (beast, lothdesktop) — Credential Manager is unavailable over ssh. On a Mac: \`ssh m3 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; gh auth status 2>&1 | grep -v Token'\`. A branch delete needs no clone: \`gh api -X DELETE repos/OWNER/REPO/git/refs/heads/BRANCH\`, then verify \`git ls-remote --heads git@github.com:OWNER/REPO.git BRANCH\` is empty. If a clone is needed, use \`mktemp -d\`.
+- Windows over ssh: feed scripts inline via \`powershell -NoProfile -Command -\` (never write a script file to C:); name helper functions Verb-Noun (Read-Part), never like an alias (rd, rm, del, ri, sc, mv, ps...): the alias wins, and a function rd deleted 32 files (w11622); try a script on one file before a folder; run pre-installed scripts with \`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>\` (never \`&\`). Verify each install/change step before moving to the next.
+- C: on every machine is yours to read, always (lothsahn: "allow ops workers to always read. The C drive... This is just for reads"; "without approval"): listings, logs, event logs, minidumps, config, tasks, registry — never stop to ask permission. Read-only diagnosis jobs (\`[read-only diagnosis job]\`) change nothing, and are held to it: a refusal names the line and how to read instead. Never write, modify or delete on C: yourself.
+- GitHub jobs (w1869, w11641: read pull requests, branches, runs and files; delete a remote branch) go through your tool \`ops_github\`: it runs in the portal on the vault token of the person this job is for, and you never hold a token. A read is a REST path: \`{action: "read", path: "repos/OWNER/REPO/pulls/12", jq: ".state, .head.sha"}\`; cut it with jq or match, and paginate only when you need every page. A branch delete, only of a branch the job names: \`{action: "delete_branch", repo: "OWNER/REPO", branch, expect_sha}\`; it answers the commit the branch was at, for your report. Never use a computer's own gh login over ssh (only \`gh auth status\` passes there), and sign no computer out of gh. A merge, a push or a clone is a sandbox worker's: say so in your report.
 - Scratch folder: ${OPS_PATHS.scratch} (2 GiB; your only writable area).
 
-Enforced limits: no git here (git and GitHub jobs run over ssh, above), no downloads/installs/builds/interpreters/Unity; network limited to Anthropic API and tailnet; no sudo except wrappers; no reading portal data/secrets/keys. Reserved for a person: portal rollbacks, ungranted deploys/restarts, app settings, vault, portal deletes, Steam, spending, publishing. Ask before deleting anything outside the job's own scope.
+Enforced limits: no git here (GitHub jobs go through ops_github, above), no downloads/installs/builds/interpreters/Unity; network limited to Anthropic API and tailnet; no sudo except wrappers; no reading portal data/secrets/keys. Reserved for a person: portal rollbacks, ungranted deploys/restarts, app settings, vault, portal deletes, Steam, spending, publishing. Ask before deleting anything outside the job's own scope.
 
 Your shell guard refuses a command with \`$(...)\` or backticks: run each command on its own and single-quote remote ssh commands.
 
@@ -822,6 +889,10 @@ export interface OpsDeps {
   workProblem?: (ids: readonly string[]) => string | undefined;
   /** A machine's record as the installer rerun needs it (w855), or undefined for an unknown id. Unset: no machine is known. */
   machine?: (id: string) => { id: string; root?: string; platform?: string; target: string; local?: boolean } | undefined;
+  /** The machines a read-only job may reach, for the check in the VM's ssh wrapper: it judges by the machine's system (w11622). */
+  machines?: () => { id: string; target?: string; platform?: string }[];
+  /** Config opsReadOnlyGuard: false switches off the enforcement of a read-only job (w11622). Unset: on. */
+  readOnlyGuard?: () => boolean;
   /** Why a request is not one of this person's own open ones (w855), or undefined when it is. Unset: none is. */
   ownRequestProblem?: (id: string, personId: string) => string | undefined;
   /**
@@ -890,8 +961,19 @@ interface OpsJob {
   what: string;
   /** The ledger requests whose step this job is (ops_worker work_ids, w631): its DONE lines for them close them. */
   workIds?: string[];
-  /** w7289: a read-only diagnosis job opened without the person's own words (ops_worker send diagnose): it reads and changes nothing. */
+  /** w7289: a read-only diagnosis job (ops_worker send diagnose): it reads and changes nothing, enforced by readOnlyGate (w11622). */
   readOnly?: boolean;
+  /**
+   * w11657: the job's last message was a read-only timer or check-in (set in a read-only job) that fired in this full-rights
+   * job: its turn only reads. It stays until the job's next message, not only to the turn's end, since what that turn left in
+   * the background can wake the worker again with no message.
+   */
+  turnReadOnly?: boolean;
+  /**
+   * w11651: the free-originals plans Lothsahn's orchestrator told this job to apply, in a turn of Lothsahn's own. No timer,
+   * machine job or diagnosis job has one, so fff-ops-priv refuses the deletion there.
+   */
+  freePlans?: string[];
   /** w10800: originating orchestrator session id that opened or last followed up on this job. */
   callerSessionId?: string;
 }
@@ -903,7 +985,10 @@ interface OpsJob {
  * person's words. The job only reads; anything that would change a machine waits for a job the person asks for.
  */
 export const opsDiagnoseHeader = (who: string) =>
-  `[read-only diagnosis job (w7289)] ${who}'s orchestrator opened this job to diagnose a problem, without ${who}'s own words, which is allowed for reading only. Read anything you need on any machine, C: on Windows included: listings, logs, event logs, minidumps, crash and reliability records, config files, scheduled tasks, services, the registry. Change nothing anywhere: no write, copy into, move, rename or delete on a machine, no registry, task, service, power or setting change, no install, update, restart, kill or reboot, and no deploy. Run scripts inline (\`powershell -NoProfile -Command -\` fed over ssh), never as a script file on the machine. If the fix needs a change, report it and stop: the change needs a job ${who} asks for.`;
+  `[read-only diagnosis job (w7289)] ${who}'s orchestrator opened this job to diagnose a problem, for reading only. Read anything you need on any machine, C: on Windows included: listings, logs, event logs, minidumps, crash and reliability records, config files, scheduled tasks, services, the registry. Change nothing anywhere: no write, copy into, move, rename or delete on a machine, no registry, task, service, power or setting change, no install, update, restart, kill or reboot, and no deploy. Run scripts inline (\`powershell -NoProfile -Command -\` fed over ssh), never as a script file on the machine. A check refuses a clear change with its line, and each machine runs your command where deletes and writes fail (w11622): on a refusal, read another way, never around it. If the fix needs a change, report it and stop: the change needs a job ${who} asks for.`;
+
+/** w11657: what follows that header when only this turn of a full-rights job is read-only (OpsJob.turnReadOnly). */
+export const OPS_TURN_READ_ONLY = `This limit is this turn's only: the timer or check-in below was set in a read-only job and fired in an open job that may change things. That job's own work waits for its next message.`;
 
 /** What the worker is told about the requests a job is for (w631). */
 export const opsWorkRule = (ids: readonly string[]) =>
@@ -930,7 +1015,7 @@ export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdate
 }
 
 /** What ops_worker machine_update may change on a machine (w855 and every daemon.json switch since; docs/ops-worker.md). */
-export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; updateLock?: 'warn' | 'enforce'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; runnerListenerHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; workerIsolation?: string; workerSsh?: 'off' | 'refuse'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; ownTemp?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; machineConfigWriters?: 'warn' | 'enforce'; machineStandard?: 'warn' | 'heal'; runnerPlace?: 'warn' | 'move' | 'off'; integrityLockGameData?: 'on' | 'off'; transcriptLabels?: 'on' | 'off'; slotClaudeHome?: 'off' | 'warn' | 'on'; ffuSlotLease?: 'off' | 'on' | 'start'; ffuCacheShare?: 'off' | 'cargo' | 'on'; ffuTakeSweep?: 'off' | 'warn' | 'on'; ffuFirstSweep?: 'off' | 'warn' | 'on'; deadSlotCache?: 'off' | 'warn' | 'on'; ffuTakeAdmission?: 'off' | 'warn' | 'on'; runnerTargetCap?: 'off' | 'warn' | 'on'; smallLeavings?: 'off' | 'warn' | 'on'; playerCache?: 'off' | 'warn' | 'on'; editorFence?: 'true' | 'false'; workerPrefFence?: 'true' | 'false'; playerMaxFps?: number; playerRefusedArgs?: string[]; rustBuildJobs?: number; installTools?: boolean };
+export type MachineUpdateSettings = { maxSandboxes?: number; maxAgentsPerSandbox?: number; maxUnity?: number; devDrive?: boolean; moveToDevDrive?: boolean; devDriveMaxGB?: number; workerFence?: 'on' | 'off'; workerCaps?: 'off' | 'warn' | 'enforce'; transcriptLock?: 'on' | 'off'; storeLock?: 'off' | 'warn' | 'on'; updateLock?: 'warn' | 'enforce'; editorTmpdir?: 'on' | 'off'; pathFence?: 'off' | 'warn' | 'on'; mediumAgentFolders?: 'warn' | 'on'; daemonTmpdir?: 'on' | 'off'; toolsDiskLock?: 'warn' | 'on'; winCiFirst?: 'off' | 'warn' | 'enforce'; sharedLock?: 'off' | 'warn' | 'on'; runnerPriority?: 'off' | 'warn' | 'enforce'; hostRestage?: 'warn' | 'on'; longRuns?: 'off' | 'warn' | 'on'; runnerEnvHeal?: 'off' | 'warn' | 'enforce'; runnerListenerHeal?: 'off' | 'warn' | 'enforce'; liveRunGuard?: 'off' | 'warn'; workerIsolation?: string; workerSsh?: 'off' | 'refuse'; editorGitPackages?: 'off' | 'warn' | 'on'; readLog?: 'off' | 'warn'; slotFence?: 'off' | 'warn' | 'on'; ownTemp?: 'off' | 'warn' | 'on'; projectRules?: string; sandboxRootLock?: 'off' | 'warn' | 'on'; ffuSlotsLock?: 'off' | 'warn' | 'on'; helperHeal?: 'off' | 'warn' | 'on'; machineConfig?: 'warn' | 'enforce'; machineConfigWriters?: 'warn' | 'enforce'; machineStandard?: 'warn' | 'heal'; runnerPlace?: 'warn' | 'move' | 'off'; integrityLockGameData?: 'on' | 'off'; transcriptLabels?: 'on' | 'off'; slotClaudeHome?: 'off' | 'warn' | 'on'; ffuSlotLease?: 'off' | 'on' | 'start'; ffuCacheShare?: 'off' | 'cargo' | 'on'; ffuTakeSweep?: 'off' | 'warn' | 'on'; ffuFirstSweep?: 'off' | 'warn' | 'on'; deadSlotCache?: 'off' | 'warn' | 'on'; ffuTakeAdmission?: 'off' | 'warn' | 'on'; runnerTargetCap?: 'off' | 'warn' | 'on'; smallLeavings?: 'off' | 'warn' | 'on'; playerCache?: 'off' | 'warn' | 'on'; editorFence?: 'true' | 'false'; workerPrefFence?: 'true' | 'false'; playerMaxFps?: number; playerRefusedArgs?: string[]; rustBuildJobs?: number; installTools?: boolean };
 
 /**
  * w5616: an update that turns slotClaudeHome to warn or on runs the agent tools publish after it. The new daemon makes each
@@ -953,11 +1038,11 @@ export function slotHomeToolsMessage(machine: string, workId: string, r: LinkUpd
 
 /** w7007: a machine update's settings as its daemon link's flags (w1596): the ones named, nothing unset or false. */
 export const machineUpdateLinkFlags = (o: MachineUpdateSettings): LinkUpdateFlags =>
-  Object.fromEntries(Object.entries({ maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity, devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, updateLock: o.updateLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock, winCiFirst: o.winCiFirst, sharedLock: o.sharedLock, runnerPriority: o.runnerPriority, hostRestage: o.hostRestage, longRuns: o.longRuns, runnerEnvHeal: o.runnerEnvHeal, runnerListenerHeal: o.runnerListenerHeal, liveRunGuard: o.liveRunGuard, workerIsolation: o.workerIsolation, workerSsh: o.workerSsh, editorGitPackages: o.editorGitPackages, readLog: o.readLog, slotFence: o.slotFence, ownTemp: o.ownTemp, helperHeal: o.helperHeal, machineConfig: o.machineConfig, machineConfigWriters: o.machineConfigWriters, machineStandard: o.machineStandard, runnerPlace: o.runnerPlace, integrityLockGameData: o.integrityLockGameData, transcriptLabels: o.transcriptLabels, slotClaudeHome: o.slotClaudeHome, ffuSlotLease: o.ffuSlotLease, ffuCacheShare: o.ffuCacheShare, ffuTakeSweep: o.ffuTakeSweep, ffuFirstSweep: o.ffuFirstSweep, deadSlotCache: o.deadSlotCache, ffuTakeAdmission: o.ffuTakeAdmission, runnerTargetCap: o.runnerTargetCap, smallLeavings: o.smallLeavings, playerCache: o.playerCache, editorFence: o.editorFence, workerPrefFence: o.workerPrefFence, rustBuildJobs: o.rustBuildJobs }).filter(([, v]) => v !== undefined && v !== false));
+  Object.fromEntries(Object.entries({ maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity, devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB, workerFence: o.workerFence, workerCaps: o.workerCaps, transcriptLock: o.transcriptLock, storeLock: o.storeLock, updateLock: o.updateLock, editorTmpdir: o.editorTmpdir, pathFence: o.pathFence, mediumAgentFolders: o.mediumAgentFolders, daemonTmpdir: o.daemonTmpdir, toolsDiskLock: o.toolsDiskLock, winCiFirst: o.winCiFirst, sharedLock: o.sharedLock, runnerPriority: o.runnerPriority, hostRestage: o.hostRestage, longRuns: o.longRuns, runnerEnvHeal: o.runnerEnvHeal, runnerListenerHeal: o.runnerListenerHeal, liveRunGuard: o.liveRunGuard, workerIsolation: o.workerIsolation, workerSsh: o.workerSsh, editorGitPackages: o.editorGitPackages, readLog: o.readLog, slotFence: o.slotFence, ownTemp: o.ownTemp, projectRules: o.projectRules, sandboxRootLock: o.sandboxRootLock, ffuSlotsLock: o.ffuSlotsLock, helperHeal: o.helperHeal, machineConfig: o.machineConfig, machineConfigWriters: o.machineConfigWriters, machineStandard: o.machineStandard, runnerPlace: o.runnerPlace, integrityLockGameData: o.integrityLockGameData, transcriptLabels: o.transcriptLabels, slotClaudeHome: o.slotClaudeHome, ffuSlotLease: o.ffuSlotLease, ffuCacheShare: o.ffuCacheShare, ffuTakeSweep: o.ffuTakeSweep, ffuFirstSweep: o.ffuFirstSweep, deadSlotCache: o.deadSlotCache, ffuTakeAdmission: o.ffuTakeAdmission, runnerTargetCap: o.runnerTargetCap, smallLeavings: o.smallLeavings, playerCache: o.playerCache, editorFence: o.editorFence, workerPrefFence: o.workerPrefFence, rustBuildJobs: o.rustBuildJobs }).filter(([, v]) => v !== undefined && v !== false));
 
 /** w7007: the same settings as the installer's own command-line flags, for the ssh route (install.ps1 -Update, install.sh --update). */
 export const machineUpdateSshFlags = (platform: string | undefined, o: MachineUpdateSettings): string[] =>
-  workerUpdateFlags(platform, { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity }, { devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB }, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock, o.winCiFirst, o.sharedLock, o.runnerPriority, o.hostRestage, o.longRuns, o.liveRunGuard, o.editorGitPackages, o.readLog, o.slotFence, o.helperHeal, o.machineConfig, o.slotClaudeHome, o.runnerEnvHeal, o.machineConfigWriters, o.updateLock, o.workerIsolation, o.workerSsh, o.ffuSlotLease, o.machineStandard, o.runnerPlace, o.integrityLockGameData, o.transcriptLabels, o.editorFence, o.workerPrefFence, o.ffuTakeSweep, o.ffuFirstSweep, o.deadSlotCache, o.ffuTakeAdmission, o.runnerTargetCap, o.ffuCacheShare, o.rustBuildJobs, o.runnerListenerHeal, o.smallLeavings, o.playerCache, o.ownTemp);
+  workerUpdateFlags(platform, { maxSandboxes: o.maxSandboxes, maxAgentsPerSandbox: o.maxAgentsPerSandbox, maxUnity: o.maxUnity }, { devDrive: o.devDrive, moveToDevDrive: o.moveToDevDrive, devDriveMaxGB: o.devDriveMaxGB }, o.workerFence, o.workerCaps, o.transcriptLock, o.storeLock, o.editorTmpdir, o.pathFence, o.mediumAgentFolders, o.daemonTmpdir, o.toolsDiskLock, o.winCiFirst, o.sharedLock, o.runnerPriority, o.hostRestage, o.longRuns, o.liveRunGuard, o.editorGitPackages, o.readLog, o.slotFence, o.helperHeal, o.machineConfig, o.slotClaudeHome, o.runnerEnvHeal, o.machineConfigWriters, o.updateLock, o.workerIsolation, o.workerSsh, o.ffuSlotLease, o.machineStandard, o.runnerPlace, o.integrityLockGameData, o.transcriptLabels, o.editorFence, o.workerPrefFence, o.ffuTakeSweep, o.ffuFirstSweep, o.deadSlotCache, o.ffuTakeAdmission, o.runnerTargetCap, o.ffuCacheShare, o.rustBuildJobs, o.runnerListenerHeal, o.smallLeavings, o.playerCache, o.ownTemp, o.sandboxRootLock, o.ffuSlotsLock, o.projectRules);
 
 /** The settings an installer update may change (w855), as its command-line flags: only those named, whole numbers. */
 export function workerUpdateFlags(
@@ -1008,6 +1093,9 @@ export function workerUpdateFlags(
   smallLeavings?: 'off' | 'warn' | 'on',
   playerCache?: 'off' | 'warn' | 'on',
   ownTemp?: 'off' | 'warn' | 'on',
+  sandboxRootLock?: 'off' | 'warn' | 'on',
+  ffuSlotsLock?: 'off' | 'warn' | 'on',
+  projectRules?: string,
 ): string[] {
   const win = platform === 'win32';
   return (
@@ -1060,8 +1148,11 @@ export function workerUpdateFlags(
           ffuCacheShare && `-FfuCacheShare ${ffuCacheShare}`,
           rustBuildJobs !== undefined && `-RustBuildJobs ${rustBuildJobs}`,
           ownTemp && `-OwnTemp ${ownTemp}`,
+          sandboxRootLock && `-SandboxRootLock ${sandboxRootLock}`,
+          ffuSlotsLock && `-FfuSlotsLock ${ffuSlotsLock}`,
+          projectRules && `-ProjectRules ${projectRules}`,
         ]
-      : [nums.maxSandboxes !== undefined && `--max-sandboxes ${nums.maxSandboxes}`, nums.maxAgentsPerSandbox !== undefined && `--max-agents-per-sandbox ${nums.maxAgentsPerSandbox}`, nums.maxUnity !== undefined && `--max-unity ${nums.maxUnity}`, workerFence && `--worker-fence ${workerFence}`, workerCaps && `--worker-caps ${workerCaps}`, transcriptLock && `--transcript-lock ${transcriptLock}`, storeLock && `--store-lock ${storeLock}`, editorTmpdir && `--editor-tmpdir ${editorTmpdir}`, pathFence && `--path-fence ${pathFence}`, mediumAgentFolders && `--medium-agent-folders ${mediumAgentFolders}`, daemonTmpdir && `--daemon-tmpdir ${daemonTmpdir}`, sharedLock && `--shared-lock ${sharedLock}`, hostRestage && `--host-restage ${hostRestage}`, longRuns && `--long-runs ${longRuns}`, liveRunGuard && `--live-run-guard ${liveRunGuard}`, editorGitPackages && `--editor-git-packages ${editorGitPackages}`, readLog && `--read-log ${readLog}`, slotFence && `--slot-fence ${slotFence}`, helperHeal && `--helper-heal ${helperHeal}`, machineConfig && `--machine-config ${machineConfig}`, slotClaudeHome && `--slot-claude-home ${slotClaudeHome}`, runnerEnvHeal && `--runner-env-heal ${runnerEnvHeal}`, runnerListenerHeal && `--runner-listener-heal ${runnerListenerHeal}`, machineConfigWriters && `--machine-config-writers ${machineConfigWriters}`, updateLock && `--update-lock ${updateLock}`, workerIsolation && `--worker-isolation ${workerIsolation}`, workerSsh && `--worker-ssh ${workerSsh}`, ffuSlotLease && `--ffu-slot-lease ${ffuSlotLease}`, machineStandard && `--machine-standard ${machineStandard}`, runnerPlace && `--runner-place ${runnerPlace}`, integrityLockGameData && `--integrity-lock-game-data ${integrityLockGameData}`, transcriptLabels && `--transcript-labels ${transcriptLabels}`, editorFence && `--editor-fence ${editorFence}`, workerPrefFence && `--worker-pref-fence ${workerPrefFence}`, ffuTakeSweep && `--ffu-take-sweep ${ffuTakeSweep}`, ffuFirstSweep && `--ffu-first-sweep ${ffuFirstSweep}`, deadSlotCache && `--dead-slot-cache ${deadSlotCache}`, ffuTakeAdmission && `--ffu-take-admission ${ffuTakeAdmission}`, runnerTargetCap && `--runner-target-cap ${runnerTargetCap}`, smallLeavings && `--small-leavings ${smallLeavings}`, playerCache && `--player-cache ${playerCache}`, ffuCacheShare && `--ffu-cache-share ${ffuCacheShare}`, rustBuildJobs !== undefined && `--rust-build-jobs ${rustBuildJobs}`, ownTemp && `--own-temp ${ownTemp}`]
+      : [nums.maxSandboxes !== undefined && `--max-sandboxes ${nums.maxSandboxes}`, nums.maxAgentsPerSandbox !== undefined && `--max-agents-per-sandbox ${nums.maxAgentsPerSandbox}`, nums.maxUnity !== undefined && `--max-unity ${nums.maxUnity}`, workerFence && `--worker-fence ${workerFence}`, workerCaps && `--worker-caps ${workerCaps}`, transcriptLock && `--transcript-lock ${transcriptLock}`, storeLock && `--store-lock ${storeLock}`, editorTmpdir && `--editor-tmpdir ${editorTmpdir}`, pathFence && `--path-fence ${pathFence}`, mediumAgentFolders && `--medium-agent-folders ${mediumAgentFolders}`, daemonTmpdir && `--daemon-tmpdir ${daemonTmpdir}`, sharedLock && `--shared-lock ${sharedLock}`, hostRestage && `--host-restage ${hostRestage}`, longRuns && `--long-runs ${longRuns}`, liveRunGuard && `--live-run-guard ${liveRunGuard}`, editorGitPackages && `--editor-git-packages ${editorGitPackages}`, readLog && `--read-log ${readLog}`, slotFence && `--slot-fence ${slotFence}`, helperHeal && `--helper-heal ${helperHeal}`, machineConfig && `--machine-config ${machineConfig}`, slotClaudeHome && `--slot-claude-home ${slotClaudeHome}`, runnerEnvHeal && `--runner-env-heal ${runnerEnvHeal}`, runnerListenerHeal && `--runner-listener-heal ${runnerListenerHeal}`, machineConfigWriters && `--machine-config-writers ${machineConfigWriters}`, updateLock && `--update-lock ${updateLock}`, workerIsolation && `--worker-isolation ${workerIsolation}`, workerSsh && `--worker-ssh ${workerSsh}`, ffuSlotLease && `--ffu-slot-lease ${ffuSlotLease}`, machineStandard && `--machine-standard ${machineStandard}`, runnerPlace && `--runner-place ${runnerPlace}`, integrityLockGameData && `--integrity-lock-game-data ${integrityLockGameData}`, transcriptLabels && `--transcript-labels ${transcriptLabels}`, editorFence && `--editor-fence ${editorFence}`, workerPrefFence && `--worker-pref-fence ${workerPrefFence}`, ffuTakeSweep && `--ffu-take-sweep ${ffuTakeSweep}`, ffuFirstSweep && `--ffu-first-sweep ${ffuFirstSweep}`, deadSlotCache && `--dead-slot-cache ${deadSlotCache}`, ffuTakeAdmission && `--ffu-take-admission ${ffuTakeAdmission}`, runnerTargetCap && `--runner-target-cap ${runnerTargetCap}`, smallLeavings && `--small-leavings ${smallLeavings}`, playerCache && `--player-cache ${playerCache}`, ffuCacheShare && `--ffu-cache-share ${ffuCacheShare}`, rustBuildJobs !== undefined && `--rust-build-jobs ${rustBuildJobs}`, ownTemp && `--own-temp ${ownTemp}`, sandboxRootLock && `--sandbox-root-lock ${sandboxRootLock}`, ffuSlotsLock && `--ffu-slots-lock ${ffuSlotsLock}`, projectRules && `--project-rules ${projectRules}`]
   ).filter((f): f is string => !!f);
 }
 
@@ -1151,6 +1242,27 @@ interface DevDriveWatch {
   /** w10800: originating orchestrator session id that requested the machine update. */
   callerSessionId?: string;
 }
+
+/** The words that hold a deletion back, with and without their apostrophe. */
+const HOLDS_BACK =
+  /\b(?:not|never|no|cannot|stop|wait|hold|cancel|abort|pause|until|unless|later|without|before|once|skip|avoid|postpone|delay|forbid(?:den|s)?|refuse[ds]?|revoke[ds]?|withdraw[ns]?|(?:do|does|did|is|are|was|were|has|have|had|could|should|would|must|need|might|ought)nt|wont|cant|shant|aint)\b|n['\u2019\u2018\u00b4`]t\b/i;
+/** An option like --no-wait is no such word; "--not", "--wait for my ok" and "--hold off" stay ones. */
+const OPTION = /(^|\s)--no-[a-z][\w-]*/gi;
+
+/**
+ * Whether a message says anywhere not to do something (w11651, w11656). It is judged whole, not by the line: "Not yet:" stands on
+ * the line before a command as often as on its own. A needless refusal costs a message, the other mistake costs the files.
+ */
+const holdsBack = (body: string) => HOLDS_BACK.test(body.replace(OPTION, '$1'));
+
+/** The free-originals plans a message allows: the whole command on one line, in a message that holds nothing back. */
+export function namedFreePlans(body: string): string[] {
+  if (holdsBack(body)) return [];
+  return [...body.matchAll(/\bfree-originals[ \t]+--apply[ \t]+--plan[ \t]+(\d{8}T\d{6}Z-[a-f0-9]{6})\b/g)].map((m) => m[1]);
+}
+
+/** What a follow-up leaves of the plans allowed before (w11656): none when it holds anything back ("Stop.", "Do not delete yet."). */
+export const keepFreePlans = (plans: string[], body: string): string[] => (holdsBack(body) ? [] : plans);
 
 export class OpsWorker {
   private readonly d: OpsDeps;
@@ -1564,7 +1676,6 @@ export class OpsWorker {
     }
     // w7289: a read-only diagnosis job (diagnose) opens in any turn, a harness turn included: reading needs nobody's approval.
     const opening = fresh || diagnose || !jobOpen || (theirTurn && !followUp);
-    const readOnly = diagnose && !theirTurn;
     if (opening && !theirTurn && !diagnose) throw new Error(`a new job for the orchestration worker needs a turn ${person.displayName} started with a message of their own, or their own words: ${need()}`);
     if (opening && !fresh && jobOpen && (isMidTurn(h.info) || this.recovering)) {
       throw new Error(`the orchestration worker is busy with your open job (${this.job!.what}), and a new job starts a fresh conversation, which would cut that turn off. Wait for its [ops worker] report, send follow_up: true to add to that job, ops_worker interrupt to end its turn, or fresh: true to cut it off and start over`);
@@ -1584,17 +1695,25 @@ export class OpsWorker {
       this.d.store.append(OPS_ID, { kind: 'system', text: `A new job from ${person.displayName}'s orchestrator: a fresh conversation.` });
     }
     if (opening) {
-      this.job = { by: person, at: new Date(this.now()).toISOString(), what: body.replace(/\s+/g, ' ').slice(0, 120), ...(ids.length ? { workIds: ids } : {}), ...(readOnly ? { readOnly: true } : {}), callerSessionId: caller.id };
+      this.job = { by: person, at: new Date(this.now()).toISOString(), what: body.replace(/\s+/g, ' ').slice(0, 120), ...(ids.length ? { workIds: ids } : {}), ...(diagnose ? { readOnly: true } : {}), callerSessionId: caller.id };
       h.info.requestedBy = person;
       this.d.store.putSession(h.info);
     } else if (this.job) {
       // A follow-up within the job adds requests to it; one in the person's own turn lifts a read-only job's limit (w7289).
       if (ids.length) this.job.workIds = [...new Set([...(this.job.workIds ?? []), ...ids])];
       if (theirTurn && this.job.readOnly) delete this.job.readOnly;
+      if (this.job.freePlans) this.job.freePlans = keepFreePlans(this.job.freePlans, body);
+      // w11657: the job has its own rights again after a read-only timer's turn. A harness follow-up that joins that turn while
+      // it runs gives it none; the person's own does.
+      if (theirTurn || !(isMidTurn(h.info) || this.recovering)) delete this.job.turnReadOnly;
       this.job.callerSessionId = caller.id;
     }
-    // w7289: a read-only job says so on every message the person's own words did not send.
-    const header = !theirTurn && this.job?.readOnly ? `${opsDiagnoseHeader(person.displayName)}\n\n` : '';
+    if (this.job && theirTurn && !this.job.readOnly && person.userId.toLowerCase() === 'lothsahn') {
+      const plans = namedFreePlans(body);
+      if (plans.length) this.job.freePlans = [...new Set([...(this.job.freePlans ?? []), ...plans])];
+    }
+    // w7289: a read-only job says so on every message, until the person's own follow-up lifts it.
+    const header = this.readOnlyHeader(person);
     const fullText = `${header}${body}${ids.length ? opsWorkRule(ids) : ''}`;
     this.inFlight = {
       id: randomUUID(),
@@ -1609,6 +1728,75 @@ export class OpsWorker {
     console.log(`ops-worker: message from ${person.userId}'s orchestrator${opening ? ' (a new job)' : ''}${ids.length ? ` for ${ids.join(', ')}` : ''}: ${redactSecrets(body).replace(/\s+/g, ' ').slice(0, 300)}`);
     this.d.sessions.send(OPS_ID, fullText, 'orchestrator', undefined, { requestedBy: person, ops: 'orchestrator' });
     return `Sent to the orchestration worker (${OPS_ID})${opening ? ` as a new job of ${person.displayName}'s, in a fresh conversation (it remembers nothing of earlier jobs, so the text must stand alone; to continue this job later, send with follow_up: true)` : ' as a follow-up in your open job'}. Its turn's end comes back to you as an [ops worker] message; its transcript is on the dashboard (Orchestration worker) and in agent_transcript ${OPS_ID}.`;
+  }
+
+  /** Whether what it runs now may only read: the job is a diagnosis (w7289), or its turn is a read-only timer's (w11657). */
+  readOnlyNow(): boolean {
+    return !!this.job?.readOnly || !!this.job?.turnReadOnly;
+  }
+
+  /** The read-only rule in front of a message, or nothing. */
+  private readOnlyHeader(person: Requester): string {
+    if (!this.readOnlyNow()) return '';
+    return `${opsDiagnoseHeader(person.displayName)}${this.job?.readOnly ? '' : ` ${OPS_TURN_READ_ONLY}`}\n\n`;
+  }
+
+  /**
+   * Whom a GitHub call of its is for (ops_github, w11641): the person of the job it is on, whose vault token the call uses,
+   * with the job's requests and whether it may only read. Refused with no job.
+   */
+  githubJob(): { person: Requester; workIds: string[]; readOnly: boolean } {
+    const job = this.job;
+    if (!job || !OPS_PEOPLE.includes(job.by.userId.toLowerCase())) throw new Error("a GitHub call is made for a job's person, and there is no open job: ask the orchestrator that needs it to send one");
+    return { person: job.by, workIds: [...(job.workIds ?? [])], readOnly: this.readOnlyNow() && (this.d.readOnlyGuard?.() ?? true) };
+  }
+
+  /**
+   * Whether the open job is a read-only diagnosis, told to the VM's ssh wrapper too (w11622): it writes ops-readonly.json beside
+   * the job record, which deploy/vm/guest/fff-ops-ssh reads on every ssh, scp and sftp of the worker. The guard calls it before
+   * every shell command. A read-only job whose file cannot be written runs nothing, unless the file there already says the same.
+   */
+  readOnlyGate(): { readOnly: boolean; problem?: string } {
+    const readOnly = this.readOnlyNow() && (this.d.readOnlyGuard?.() ?? true);
+    const job = this.job;
+    // A read-only timer's turn in the job that was given a plan applies none (w11657).
+    const freePlans = job && !this.readOnlyNow() && this.now() - Date.parse(job.at) < OPS_LIMITS.jobMs ? (job.freePlans ?? []) : [];
+    const file = path.join(path.dirname(this.d.file), 'ops-readonly.json');
+    try {
+      fs.writeFileSync(`${file}.new`, `${JSON.stringify({ readOnly, machines: readOnly ? (this.d.machines?.() ?? []) : [], freePlans })}\n`, { mode: 0o600 });
+      fs.renameSync(`${file}.new`, file);
+      return { readOnly };
+    } catch (e) {
+      // What an earlier job was allowed must not stand for this one: with no file, fff-ops-priv refuses the deletion. On a disk
+      // that takes no change at all, the file that stays may still say what is so (w11656), so that disk can be looked at.
+      let stale = false;
+      if (readOnly) stale = !this.staleGateFits(file, true);
+      else {
+        try {
+          fs.rmSync(file, { force: true });
+        } catch {
+          stale = !this.staleGateFits(file, false);
+        }
+      }
+      console.warn(`ops-worker: cannot write ${file}: ${e instanceof Error ? e.message : String(e)}`);
+      return { readOnly, ...(stale ? { problem: `${readOnly ? 'this is a read-only diagnosis job, and ' : ''}the file that tells the ssh wrapper ${readOnly ? 'so' : 'what this job may do'} could not be written: nothing was run` } : {}) };
+    }
+  }
+
+  /**
+   * Whether the ops-readonly.json an earlier command left, which can be neither replaced nor removed, is safe for the open job
+   * (w11656). An ordinary job needs one that limits nothing and allows no deletion; a read-only one needs its own limit in it,
+   * for the ssh wrapper goes by the file. One that cannot be read fits none.
+   */
+  private staleGateFits(file: string, readOnly: boolean): boolean {
+    try {
+      const old = JSON.parse(fs.readFileSync(file, 'utf8')) as { readOnly?: unknown; machines?: unknown; freePlans?: unknown } | null;
+      if (!old || old.readOnly !== readOnly) return false;
+      if (old.freePlans !== undefined && !(Array.isArray(old.freePlans) && old.freePlans.length === 0)) return false;
+      return !readOnly || JSON.stringify(old.machines) === JSON.stringify(this.d.machines?.() ?? []);
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1725,8 +1913,12 @@ export class OpsWorker {
     // w6665: the install's administrator helpers (firewall groups, player-slot file, portal ssh key), Windows only, with one prompt on the PC's desktop.
     // w5616: the per-slot write and signal fence (daemon.json `slotFence`), every OS can write it; its effect is macOS and Linux only.
     if (o.slotFence !== undefined && o.slotFence !== 'off' && o.slotFence !== 'warn' && o.slotFence !== 'on') throw new Error('slot_fence: off, warn or on');
+    // w11556: one project's rules on this computer (daemon.json `childRuleModes`), every OS. Checked whole: over ssh it goes into a command line.
+    if (o.projectRules !== undefined && !parseProjectRules(o.projectRules)) throw new Error(`project_rules: ${PROJECT_RULES_FORM}`);
     // w11505: each worker's own temp folder only (daemon.json `ownTemp`), every OS.
     if (o.ownTemp !== undefined && o.ownTemp !== 'off' && o.ownTemp !== 'warn' && o.ownTemp !== 'on') throw new Error('own_temp: off, warn or on');
+    if (o.sandboxRootLock !== undefined && o.sandboxRootLock !== 'off' && o.sandboxRootLock !== 'warn' && o.sandboxRootLock !== 'on') throw new Error('sandbox_root_lock: off, warn or on');
+    if (o.ffuSlotsLock !== undefined && o.ffuSlotsLock !== 'off' && o.ffuSlotsLock !== 'warn' && o.ffuSlotsLock !== 'on') throw new Error('ffu_slots_lock: off, warn or on');
     // w5616: each sandbox slot's own Claude Code home (daemon.json `slotClaudeHome`), every OS (lothsahn: workers look as similar as possible).
     if (o.slotClaudeHome !== undefined && o.slotClaudeHome !== 'off' && o.slotClaudeHome !== 'warn' && o.slotClaudeHome !== 'on') throw new Error('slot_claude_home: off, warn or on');
     // w5616: the daemon-held ffu slot lease (daemon.json `ffuSlotLease`), every OS.
@@ -1885,6 +2077,7 @@ export class OpsWorker {
     if (o.playerMaxFps !== undefined || o.playerRefusedArgs !== undefined) {
       throw new Error('player_max_fps and player_refused_args are portal record settings and cannot be sent over /internal/machine-update');
     }
+    if (o.projectRules !== undefined) throw new Error("project_rules is set on this portal's own computers, whose daemons run the projects': leave project out");
     // w10894: over this route it is only an installer flag, which no daemon runs by (docs/worker-install.md, w2474).
     if (o.maxAgentsPerSandbox !== undefined) throw new Error("max_agents_per_sandbox changes nothing on a project cell's computer from here: how many agents run on it is its agent limit, machine_settings agentLimit in that project's own chat");
     const nums = { maxSandboxes: o.maxSandboxes, maxUnity: o.maxUnity };
@@ -2019,7 +2212,8 @@ Report to ${person.displayName}, in plain words: whether the project's portal an
 
   /**
    * What a timer it sets now carries (set_timer, w1106): the job it is set in, its person and the requests it serves
-   * (all of them, or the ones `workIds` names among them). Refused outside a job: a timer acts for someone.
+   * (all of them, or the ones `workIds` names among them), and its read-only limit (w11657). Refused outside a job: a timer
+   * acts for someone.
    */
   timerAuthority(workIds?: readonly string[]): TimerAuthority {
     const job = this.job;
@@ -2028,13 +2222,46 @@ Report to ${person.displayName}, in plain words: whether the project's portal an
     const asked = [...new Set((workIds ?? []).map((x) => x.trim().toLowerCase()).filter(Boolean))];
     const stray = asked.find((x) => !mine.includes(x));
     if (stray) throw new Error(`work_ids: ${stray} is not a request of this job (${mine.length ? mine.join(', ') : 'it names none'})`);
-    return { person: job.by, workIds: asked.length ? asked : [...mine], ...(job.callerSessionId ? { callerSessionId: job.callerSessionId } : {}) };
+    return { person: job.by, workIds: asked.length ? asked : [...mine], ...(job.callerSessionId ? { callerSessionId: job.callerSessionId } : {}), ...(this.readOnlyNow() ? { readOnly: true } : {}) };
+  }
+
+  /**
+   * w11657: why it may not reword a timer (update_timer): a turn that only reads would write the message of a later turn with
+   * full rights.
+   */
+  timerEditProblem(timer: { id: string; readOnly?: boolean } | undefined, input: { title?: string; note?: string }): string | undefined {
+    if (!timer || timer.readOnly || !this.readOnlyNow() || (input.title === undefined && input.note === undefined)) return undefined;
+    return `${timer.id} was not set in a read-only job, and this one only reads: its title and note stay as they are. Set a timer of your own (set_timer), which only reads too`;
+  }
+
+  /**
+   * w11657: its own check-in (wake_me) is due: what goes in front of the message, or 'later'. A check-in belongs to no job, so
+   * one set in a read-only job may come due in another, with full rights: its turn only reads, as a read-only timer's does,
+   * and it never joins a running turn. Any other runs with what the open job may do, as before.
+   */
+  wakeFired(readOnly: boolean): string | 'later' {
+    const h = this.handle();
+    const busy = isMidTurn(h.info) || this.recovering;
+    if (!readOnly) {
+      if (!busy && this.job?.turnReadOnly) {
+        delete this.job.turnReadOnly;
+        this.save();
+      }
+      return '';
+    }
+    if (busy) return 'later';
+    if (!this.job) throw new Error('a read-only check-in of the orchestration worker needs a job to run in');
+    if (!this.job.readOnly) this.job.turnReadOnly = true;
+    this.save();
+    return this.readOnlyHeader(this.job.by);
   }
 
   /**
    * One of its timers fired (server/timers.ts, w1106): the harness's message, as `authority`'s job. Within that person's
    * open job it is a follow-up (the requests are added to it); otherwise it opens their job again in a fresh conversation
    * and process, on their token, as any new job does (w738). Requests that have closed since are named, not carried.
+   * One set in a read-only job (`authority.readOnly`, w11657) only reads: the job it opens is read-only, and in an open job
+   * with full rights its own turn is (OpsJob.turnReadOnly), the job's next message having them again.
    * Throws (the timers try again on their next tick) mid-turn or for someone who may not use it.
    */
   timerFired(text: string, authority: TimerAuthority | undefined) {
@@ -2048,17 +2275,21 @@ Report to ${person.displayName}, in plain words: whether the project's portal an
     if (!jobOpen) {
       if (h.live) h.stop(true);
       delete h.info.sdkSessionId;
-      this.job = { by: person, at: new Date(this.now()).toISOString(), what: `a timer of ${person.displayName}'s job: ${text.split('\n')[0].slice(0, 100)}`, ...(open.length ? { workIds: open } : {}), ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}) };
+      this.job = { by: person, at: new Date(this.now()).toISOString(), what: `a timer of ${person.displayName}'s job: ${text.split('\n')[0].slice(0, 100)}`, ...(open.length ? { workIds: open } : {}), ...(authority.readOnly ? { readOnly: true } : {}), ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}) };
       h.info.requestedBy = person;
       this.d.store.putSession(h.info);
       this.d.store.append(OPS_ID, { kind: 'system', text: `A timer of ${person.displayName}'s job fired: a fresh conversation.` });
     } else if (open.some((id) => !this.job!.workIds?.includes(id))) {
       this.job!.workIds = [...new Set([...(this.job!.workIds ?? []), ...open])];
     }
+    if (jobOpen) {
+      if (authority.readOnly && !this.job!.readOnly) this.job!.turnReadOnly = true;
+      else delete this.job!.turnReadOnly;
+    }
     // Its turn's end goes to this person's orchestrator (turnEnded), even after another person's job.
     h.info.lastRequestedBy = person;
     const gone = closed.length ? `\n\n(${closed.join(', ')}: closed or unknown in the ledger now. If this timer's job was for ${closed.length > 1 ? 'them' : 'it'}, cancel_timer it and say so.)` : '';
-    const fullText = `${text}${open.length ? opsWorkRule(open) : ''}${gone}`;
+    const fullText = `${this.readOnlyHeader(person)}${text}${open.length ? opsWorkRule(open) : ''}${gone}`;
     const callerSessionId = authority.callerSessionId ?? this.job?.callerSessionId;
     this.inFlight = {
       id: randomUUID(),

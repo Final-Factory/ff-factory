@@ -257,7 +257,7 @@ export const clashCheckOn = (v: unknown) => v !== 'off';
 
 export type ClashRoute = 'ff-pr-merge' | 'merge-on-green';
 
-const oneLine = (s: string, max: number) => s.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, ' ').trim().slice(0, max);
+export const oneLine = (s: string, max: number) => s.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, ' ').trim().slice(0, max);
 
 /** The one journal line of a flag (w10812 counts them: grep "clash check: flagged"). */
 export function clashFlagLine(f: { route: ClashRoute; pr: string; head: string; types: readonly string[]; request?: string; detail: string }): string {
@@ -276,17 +276,23 @@ export interface ClashRpcDeps {
   log: (line: string) => void;
 }
 
+/** The pull request a `pr_clash` call is about. */
+export function rpcPr(args: Record<string, unknown>): string {
+  const { repo, pr } = args;
+  if (typeof repo !== 'string' || !/^[\w.-]{1,60}\/[\w.-]{1,100}$/.test(repo) || !Number.isInteger(pr) || Number(pr) < 1) throw new Error('pr_clash: repo and pr are required');
+  return `${repo}#${pr}`;
+}
+
 /** `ff-pr merge` asks whether to check (`ask`), or reports a flag or a check that failed (`open`); the daemon forwards it as `pr_clash`. */
 export function clashRpc(args: Record<string, unknown>, d: ClashRpcDeps): string {
-  const { op, repo, pr } = args;
-  if (typeof repo !== 'string' || !/^[\w.-]{1,60}\/[\w.-]{1,100}$/.test(repo) || !Number.isInteger(pr) || Number(pr) < 1) throw new Error('pr_clash: repo and pr are required');
-  const ref = `${repo}#${pr}`;
+  const { op } = args;
+  const ref = rpcPr(args);
   const text = (v: unknown) => (typeof v === 'string' ? v : '');
   if (op === 'ask') {
     if (!d.on()) return JSON.stringify({ on: false, why: 'ciClashCheck is off' });
     // Not orchestrators.isTrunkFixWork: with no hold on, it still counts every request linked to a red-trunk one, which
     // turned this check off for whole groups of ordinary pull requests.
-    const why = d.paused(repo) ? 'the CI queue is paused (a CI hold is on)' : isRevertBranch(text(args.headRef)) ? 'it reverts a merge' : undefined;
+    const why = d.paused(args.repo as string) ? 'the CI queue is paused (a CI hold is on)' : isRevertBranch(text(args.headRef)) ? 'it reverts a merge' : undefined;
     return JSON.stringify(why ? { on: false, why } : { on: true });
   }
   if (op === 'flag') {

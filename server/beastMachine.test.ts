@@ -333,7 +333,6 @@ test('beast machine: add_machine local takes its settings from the config, deplo
       diskWarnGB: 80,
       diskCriticalGB: 40,
       protectedPaths: ['C:\\Users\\rydin\\nevergames\\FinalFactory', 'C:\\ff-sandboxes', dir],
-      unityBelowNormal: true,
     },
   );
   store = new Store(dir);
@@ -356,7 +355,7 @@ test('beast machine: add_machine local takes its settings from the config, deplo
   assert.equal(o.local, true);
   assert.equal(o.portalUrl, 'http://127.0.0.1:8790', "this server's loopback address: no Funnel round trip");
   assert.equal(o.repoPath, 'C:\\ffsb\\_base');
-  assert.deepEqual(o.sandboxes, { root: 'F:\\ffsb', maxSandboxes: 5, maxAgentsPerSandbox: 6, maxUnity: 3, diskWarnGB: 80, diskCriticalGB: 40, maxAgents: 6, librarySeed: 'F:\\ffsb\\_seed\\Library', librarySeedCopy: 'clone', belowNormal: true, protectedPaths: localMachineDefaults(cfg).protectedPaths });
+  assert.deepEqual(o.sandboxes, { root: 'F:\\ffsb', maxSandboxes: 5, maxAgentsPerSandbox: 6, maxUnity: 3, diskWarnGB: 80, diskCriticalGB: 40, maxAgents: 6, librarySeed: 'F:\\ffsb\\_seed\\Library', librarySeedCopy: 'clone', protectedPaths: localMachineDefaults(cfg).protectedPaths });
   assert.deepEqual(o.extra, { unityMcpServer: { command: 'uvx.exe', args: ['mcp-for-unity'] }, maxEventsFile: null, sandboxIdleStopMinutes: 120, cleanup: { everyMinutes: 0, softFreeGB: 0 } });
   assert.equal(mm.local()?.id, 'beast');
   // A redeploy (an outdated daemon) keeps the base clone as the main clone rather than re-probing for one.
@@ -368,6 +367,7 @@ test('beast machine: add_machine local takes its settings from the config, deplo
   mm.register({ id: 'm5', host: 'm5', purpose: 'unused', status: 'ready', repoPath: '/r', home: '/h', portalUrl: 'https://p' });
   assert.throws(() => mm.deployMachine({ id: 'm5', local: true }), /a machine reached over ssh; remove it first/);
   await assert.rejects(mm.cleanupNow('beast'), /cleaned by this host's guard/);
+  await assert.rejects(mm.clearFfuSlots('beast', { slots: ['slot1'], by: 'x' }), /cleaned by this host's guard/);
 
   const json = JSON.parse(daemonConfig({ portalUrl: 'http://127.0.0.1:8790', id: 'beast', token: 't', repoPath: 'C:\\ffsb\\_base', extra: o.extra }));
   assert.deepEqual([json.maxEventsFile, json.unityMcpServer.command, json.sandboxIdleStopMinutes], [null, 'uvx.exe', 120]);
@@ -598,18 +598,15 @@ test('w3626: the daemon refuses a switch while a night runs in the sandbox or a 
     inside.pool.list = () => [{ id: 'slot1', path: sbPath }];
     inside.pool.switch = async (id, branch) => (switched.push(`${id}:${branch}`), { from: 'nightly/x', to: branch, notes: [] });
     inside.slots.holds = async () => ({ reqs, unity: [] });
-    const sent: { type: string; ok?: boolean; error?: string }[] = [];
-    inside.send = (m) => sent.push(m as (typeof sent)[number]);
-    const ask = async (id: string) => {
-      inside.onMessage({ type: 'switch', id, branch: 'w3610-fix', sandbox: 'slot1', callerSessionId: 'w3610-worker' });
-      const end = Date.now() + 5_000;
-      while (Date.now() < end) {
-        const hit = sent.find((m) => (m as { id?: string }).id === id);
-        if (hit) return hit;
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      throw new Error(`switch reply ${id} did not arrive within 5 s`);
-    };
+    type Answer = { type: string; id?: string; ok?: boolean; error?: string };
+    const waiting = new Map<string, (m: Answer) => void>();
+    inside.send = (m) => waiting.get((m as Answer).id ?? '')?.(m as Answer);
+    // The answer itself is awaited: a fixed 50 ms was too short on a busy CI computer (w11565).
+    const ask = (id: string) =>
+      new Promise<Answer>((answered) => {
+        waiting.set(id, answered);
+        inside.onMessage({ type: 'switch', id, branch: 'w3610-fix', sandbox: 'slot1', callerSessionId: 'w3610-worker' });
+      });
     // The night (w3598's attempt 2) runs in slot1: its shell is this test's own process, so it is alive.
     fs.mkdirSync(path.join(dir, 'nightly-history', 'state'), { recursive: true });
     const state = path.join(dir, 'nightly-history', 'state', '2026-11-08.json');
@@ -639,7 +636,7 @@ test('w5545: the daemon arbitrates slots in its own folder, not the workers\' ma
     const appDir = path.join(dir, 'daemon');
     const mailbox = path.join(dir, 'unity-slots');
     const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'biscuit', token: 't', repoPath: path.join(dir, 'FinalFactory'), appDir, root: dir, maxEventsFile: null, unitySlotsDir: mailbox }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
-    const inside = d as unknown as { slots: { dir: string; tick(): Promise<unknown>; holds(): Promise<{ reqs: unknown[] }>; close(): void }; slotMailbox: string; rpcKey?: Buffer };
+    const inside = d as unknown as { slots: { dir: string; tick(): Promise<unknown>; holds(): Promise<{ reqs: unknown[] }>; close(): void }; slotMailbox: string; rpcKeys: import('../machine/daemonRpc.ts').RpcKeys };
     assert.equal(inside.slots.dir, path.join(appDir, 'slot-queue'));
     assert.equal(inside.slotMailbox, mailbox);
     fs.mkdirSync(mailbox, { recursive: true });
@@ -648,8 +645,7 @@ test('w5545: the daemon arbitrates slots in its own folder, not the workers\' ma
     assert.deepEqual((await inside.slots.holds()).reqs, []);
     const env = d.rpcEnv('w5545-worker', 'slot3');
     assert.equal(env.FF_DAEMON_RPC, path.join(appDir, 'rpc', 'rpc.json'));
-    const { readToken } = await import('../machine/daemonRpc.ts');
-    assert.deepEqual(readToken(inside.rpcKey!, env.FF_DAEMON_TOKEN), { session: 'w5545-worker', sandbox: 'slot3' });
+    assert.deepEqual(inside.rpcKeys.read(env.FF_DAEMON_TOKEN)?.caller, { session: 'w5545-worker', sandbox: 'slot3' });
     inside.slots.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });

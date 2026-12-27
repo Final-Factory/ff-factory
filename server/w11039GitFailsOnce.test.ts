@@ -1,4 +1,5 @@
-/** w11039: git failing any one call, once, never frees a repository with unpushed work. Beside w11039GitNotRun.test.ts, so that neither sets its shard's time (w7031). */
+/** w11039: git failing any one call, once, never frees a repository with unpushed work. Beside w11039GitNotRun.test.ts, so that neither sets its shard's time (w7031).
+ * Every second of the shapes; the others are in w11039GitFailsOnceMore.test.ts (w11727). */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -12,7 +13,7 @@ const git = (cwd: string, ...a: string[]) =>
 const { shapes } = repositories(git);
 
 test('w11039: whichever git call fails once, a repository with unpushed work stays', async (t) => {
-  await Promise.all(shapes(place(t)).map(async ([name, dir]) => {
+  await Promise.all(shapes(place(t)).filter((_, i) => i % 2 === 0).map(async ([name, dir]) => {
     for (const [fn, why] of both(name)) {
       const plain = await why(dir);
       assert.ok(plain, `${name} ${fn}: has work`);
