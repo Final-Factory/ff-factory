@@ -15,7 +15,7 @@ import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
 import { crashHoldsLine, liveCrashHoldList } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
-import { autoWorkerModel, isGeminiModel, liveDefaultNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel } from './workerModel.ts';
+import { autoWorkerModel, isGeminiModel, liveDefaultNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel, unversionSessions } from './workerModel.ts';
 import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -3711,11 +3711,25 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return JSON.stringify({ text: f.text, refs: f.records.map(publicRef) });
   }
 
+  /** w11694: the saved sessions' reported ids become aliases, once (unversionSessions). */
+  private unversionOnce() {
+    if (this.store.settings.sessionModelsUnversioned) return;
+    const { moved, kept } = unversionSessions(this.store.sessions.values(), [...this.store.work.values()].map((w) => w.log), (id) => {
+      const s = this.store.sessions.get(id);
+      if (s?.kind === 'standing') return this.store.standing.get(s.standingId ?? '')?.model;
+      return s?.kind === 'worker' ? undefined : this.cfg.orchestrator.model;
+    });
+    this.store.putSettings({ sessionModelsUnversioned: true });
+    if (moved.length) console.log(`models (w11694): ${moved.length} session(s) start on the latest version of their model from their next start: ${moved.join(', ')}`);
+    if (kept.length) console.log(`models (w11694): ${kept.length} session(s) keep the version someone named: ${kept.join(', ')}`);
+  }
+
   /**
    * Restore persisted sessions and make sure the dispatcher exists (a shared orchestrator from before becomes it,
    * docs/orchestrators.md). Returns sessions a crash cut off mid-turn.
    */
   boot(): SessionInfo[] {
+    this.unversionOnce(); // before any session is restored
     const cutOff = this.sessions.restore(
       // A worker of a host sandbox from before w510 has no process to come back to: it is not restored.
       (info) => (info.kind === 'orchestrator' ? this.orchestratorOptions : info.kind === 'ops' ? this.opsOptions : info.kind === 'standing' ? this.standing.noMachineOptions : undefined),
