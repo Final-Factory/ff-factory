@@ -4917,9 +4917,9 @@ export class Daemon {
     return this.closedSince.closedMs(id) >= mins * 60_000 ? undefined : `${CLOSED_LATELY} ${mins} min`;
   }
 
-  /** w11194: sessionClosed, and for as long as its folder must wait. */
+  /** w11194: closed at this moment, over a link that is up, and for as long as its folder must wait. */
   private closedLongEnough(id: string): boolean {
-    return this.sessionClosed(id) && !this.closedLately(id);
+    return !this.notClosedNow(id) && !this.closedLately(id);
   }
 
   /** w11194: whether something still waits for worker `id`, by the portal's last word and the other daemon's, or that word is missing. */
@@ -4939,10 +4939,12 @@ export class Daemon {
    */
   private workerBusyNow(it: CleanupItem): string | undefined {
     if (it.saidDone) return undefined; // saidDoneBusyNow's
-    const id = workerFolderOf(it.path, this.agentTempRoots())?.id;
+    const id = workerFolderOf(it.path, this.agentTempRoots())?.id.toLowerCase();
     if (!id) return undefined;
+    // One runaway output file between two turns: the disk's guard, also for a standing agent, which never counts as closed.
+    if (it.rule === 'oversize-output') return this.sessionLive(id) || this.sending.has(id) ? 'its worker runs' : undefined;
     if (it.rule === 'finished-session-bulk') {
-      if (this.ws?.readyState !== WebSocket.OPEN) return 'the portal is not connected';
+      if (this.ws?.readyState !== WebSocket.OPEN || this.welcomedLink !== this.ws) return 'the portal is not connected';
       if (!this.sessionClosed(id) && !this.finishedIds().some((x) => x.toLowerCase() === id.toLowerCase())) return 'its worker is back, or something waits for it';
       return this.doneSince.closedMs(id) >= this.closedMinutes() * 60_000 ? undefined : `${CLOSED_LATELY} ${this.closedMinutes()} min`;
     }
@@ -5028,6 +5030,7 @@ export class Daemon {
     if (this.ws?.readyState !== WebSocket.OPEN || !this.welcomed || this.welcomedLink !== this.ws) return 'the portal is not connected';
     if (!this.owners || !this.mayReturn) return 'the portal does not say which workers may come back';
     if (this.sessionLive(id)) return 'it runs';
+    if (this.sending.has(id)) return 'a message to it is on its way';
     if (!/^[\w-]+$/.test(id)) return 'its id is not a worker id';
     if (!this.portalKnows(id)) return unknownWorkerWhy(id);
     if (this.owners[id]) return 'it is on a request that is not closed';
@@ -5041,7 +5044,7 @@ export class Daemon {
 
   /** Worker `id` is known to the portal (w11545), stopped, not resumable, with no check-in, queued message or cut-off turn (w11194), and on no request that has not closed (w3656); false before the portal's welcome. */
   private sessionClosed(id: string): boolean {
-    return this.welcomed && !!this.owners && this.portalKnows(id) && !this.owners[id] && !this.resumable.has(id) && !this.wakes.has(id) && this.mayReturn?.has(id) === false && !this.sessionLive(id) && !this.heldByPeer(id) && !this.hostSessions.get(id)?.hostRunning;
+    return this.welcomed && !!this.owners && this.portalKnows(id) && !this.owners[id] && !this.resumable.has(id) && !this.wakes.has(id) && this.mayReturn?.has(id) === false && !this.sessionLive(id) && !this.sending.has(id) && !this.heldByPeer(id) && !this.hostSessions.get(id)?.hostRunning;
   }
 
   /**

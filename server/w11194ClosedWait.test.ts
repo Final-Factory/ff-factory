@@ -64,6 +64,7 @@ interface Inner {
   resumable: Set<string>;
   wakes: Map<string, number>;
   entries: Map<string, unknown>;
+  sending: Map<string, Promise<void>>;
   closedSince: ClosedSince;
   doneSince: ClosedSince;
   sweeper: SessionSweeper;
@@ -82,12 +83,14 @@ interface Inner {
 /** A real daemon over an open link, told of A and B, both stopped with their requests closed; `pass` moves its closed clock. */
 function place(t: TestContext) {
   const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'ff-wait-'));
-  t.after(() => removeTree(root));
   const temp = path.join(root, 'tmp');
   const app = path.join(root, 'daemon');
   for (const d of [temp, app]) fs.mkdirSync(d);
   const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w11194-box', token: 't', repoPath: path.join(root, 'repo'), appDir: app, root, tempDir: temp, claude: 'definitely-not-a-claude-binary', maxEventsFile: null });
-  t.after(() => d.shutdown());
+  t.after(async () => {
+    await d.shutdown();
+    removeTree(root);
+  });
   const i = d as unknown as Inner;
   i.ws = { readyState: 1, bufferedAmount: 0, send: () => undefined, close: () => undefined, terminate: () => undefined, on: () => undefined, once: () => undefined, removeAllListeners: () => undefined };
   i.welcomedLink = i.ws;
@@ -381,4 +384,43 @@ test('w11194: the second pass after a start comes once the wait can be over, the
   assert.equal(await r.tick(), undefined);
   now += MIN;
   assert.equal((await r.tick())?.trigger, 'hourly');
+});
+
+test('w11194: a worker whose message is on its way (its files are fetched, its start waits) is not closed', async (t) => {
+  const { i, folder, pass, temp } = place(t);
+  const dir = folder(A);
+  pass(31);
+  let go = () => undefined as void;
+  const gate = new Promise<void>((r) => (go = r));
+  (i as unknown as { fence: { startGate(): unknown } }).fence.startGate = () => ({ wait: gate });
+  i.onMessage({ type: 'send', info: { id: A, title: 'x', kind: 'worker', createdAt: '', updatedAt: '' }, spec: { cwd: dir }, text: 'hello', lastSeq: 0 });
+  assert.equal(i.entries.has(A), false, 'not started yet');
+  assert.equal(i.sessionClosed(A), false);
+  assert.match((await general(i, temp)).run.failed[0]?.why ?? '', /message to it is on its way/);
+  assert.ok(fs.existsSync(dir));
+  (i as unknown as { startRefusal(): string }).startRefusal = () => 'refused: nothing runs in this test';
+  go();
+  await i.sending.get(A)?.catch(() => undefined);
+});
+
+test('w11194: a runaway output file of a standing agent still goes between its turns, not while it runs', async (t) => {
+  const { i, folder } = place(t);
+  const out = path.join(folder(A), 'x.output');
+  i.mayReturn = new Set([A]);
+  const ask = i.cleanupBusyNow();
+  assert.equal(await ask(item(out, { rule: 'oversize-output' })), undefined);
+  assert.match((await ask(item(out, { rule: 'agent-temp' }))) ?? '', /may be started again/);
+  i.entries.set(A, { s: { live: true, info: { id: A }, stop: () => undefined } });
+  assert.match((await ask(item(out, { rule: 'oversize-output' }))) ?? '', /runs/);
+  i.entries.delete(A);
+});
+
+test('w11194: test repositories, packing and the rescue of clones wait for the link as well', (t) => {
+  const { i, folder, pass } = place(t);
+  folder(A);
+  pass(31);
+  const x = i as unknown as { closedLongEnough(id: string): boolean };
+  assert.equal(x.closedLongEnough(A), true);
+  i.ws = { ...(i.ws as object), readyState: 3 };
+  assert.equal(x.closedLongEnough(A), false);
 });
