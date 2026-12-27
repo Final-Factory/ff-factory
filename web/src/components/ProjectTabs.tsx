@@ -13,6 +13,7 @@ import { setAddingProject, setMasterOpen, setPortalSettingsOpen, useAddingProjec
 import { Icon } from './ui';
 import { useRoute } from '../util';
 import { scopeOf } from '../ledgerScope';
+import { allWaiting } from '../../../shared/waiting';
 
 const PortalSettingsModal = lazyPanel(() => import('./Settings').then((m) => m.PortalSettingsModal));
 
@@ -52,7 +53,8 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
   const portalOnly = tabsCurrent === 'portal' && BASE === '';
   const allViews = hasAll && portal && BASE === '' && (portalOnly || scopeOf(route) === 'portal');
   const allLit = master || allViews;
-  const waitingAll = (tabs ?? []).reduce((n, t) => n + (t.waiting ?? 0), 0);
+  const portalWaiting = useStore((s) => s.portalWaiting);
+  const { n: waitingAll, title: waitingWhere } = allWaiting(tabs, portalWaiting);
   // w8937: on a phone the strip scrolls; the Settings button at its end scrolls the current tab out of view, so bring it
   // back whenever the current tab or the Portal settings sheet changes.
   const nav = useRef<HTMLElement>(null);
@@ -163,7 +165,7 @@ export function ProjectTabs({ children }: { children: ReactNode }) {
             >
               <span className="project-tab-name">All projects</span>
               {waitingAll ? (
-                <span className="project-tab-badge" title={`${waitingAll} waiting on you`}>
+                <span className="project-tab-badge sum" title={waitingWhere} data-testid="project-tab-all-badge">
                   {waitingAll > 99 ? '99+' : waitingAll}
                 </span>
               ) : null}

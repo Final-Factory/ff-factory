@@ -91,7 +91,7 @@ function VaultBody() {
         <small>A person with no usable token waits; nothing falls back to another credential.</small>
       </p>
       <p className="small dim" data-testid="vault-github-on">
-        GitHub tokens from the vault on: {[...(view.githubPortal ? ['the portal\'s own reads'] : []), ...view.machines.filter((m) => m.githubFromVault).map((m) => m.id)].join(', ') || 'nowhere yet: every caller uses its own gh login'}{' '}
+        GitHub tokens from the vault on: {[...(view.githubPortal ? ['the portal\'s own reads'] : []), ...view.machines.filter((m) => m.githubFromVault).map((m) => m.id)].join(', ') || 'nowhere: calls use the computer\'s own gh login, which machines.githubVaultOnly refuses'}{' '}
         <small>(set_app_config machines.githubFromVault, per computer; its key "portal" for the portal's reads; docs/vault.md section 13)</small>
       </p>
       {view.github?.filter((h) => h.portal).map((h) => (
@@ -657,6 +657,7 @@ function AgySignInPanel({
                       r.health?.ok
                         ? `${r.signIn.name} signed in${r.health.model ? `; ${r.health.model} answered` : ""}`
                         : `${r.signIn.name} signed in; its check: ${r.health?.error ?? "pending"}`,
+                      r.health?.ok ? "info" : "warn",
                     );
                     setOpen(false);
                   } else

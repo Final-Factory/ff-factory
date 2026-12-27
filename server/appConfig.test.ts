@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { OWNER_ONLY_KEYS, SETTABLE_KEYS, checkReviewers, normalizeSetting, readBackSetting, setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
-import { githubFromVault } from './githubTokens.ts';
+import { githubFromVault, githubVaultOnly } from './githubTokens.ts';
 import { FFBOX_HASH_FILE, ffboxTokenHash } from './configMigration.ts';
 import { tokenSha256 } from './providerProtocol.ts';
 import { autoCompactSettings } from './autoCompact.ts';
@@ -304,6 +304,16 @@ test('set_app_config: placement.build (w1606) is a list like placement.live; nul
   assert.throws(() => setAppConfig(file, cfg, 'placement.build', 5), /placement\.build is a list of computers/);
   setAppConfig(file, cfg, 'placement.build', null);
   assert.deepEqual(cfg.placement, {});
+});
+
+test('set_app_config: machines.githubVaultOnly is off (log only) until set, for one computer or all (w11633)', (t) => {
+  const { file, cfg } = setup(t);
+  assert.equal(githubVaultOnly(cfg, 'm5'), false);
+  setAppConfig(file, cfg, 'machines.githubVaultOnly', true, { machine: 'lothlaptop' });
+  assert.deepEqual([githubVaultOnly(cfg, 'lothlaptop'), githubVaultOnly(cfg, 'm5')], [true, false]);
+  setAppConfig(file, cfg, 'machines.githubVaultOnly', true);
+  assert.equal(githubVaultOnly(cfg, 'm5'), true);
+  assert.throws(() => setAppConfig(file, cfg, 'machines.githubVaultOnly', 'maybe', { machine: 'm5' }), /machines\.githubVaultOnly is true/);
 });
 
 test('set_app_config: machines.githubFromVault switches one machine alone, true and false still set them all (w737, w1078: it was claudeFromVault, now the GitHub one)', (t) => {

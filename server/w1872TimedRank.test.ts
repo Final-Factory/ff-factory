@@ -34,7 +34,7 @@ test('w1872: m5 is never picked, not for Mac work, not when it is the only one w
   const full = (c: Computer) => ({ ...c, freeSandboxes: 0, sandboxes: c.maxSandboxes });
   const [beast, loth, m3, m5] = fleet();
   assert.equal(pickTimed([beast, loth, full(m3), m5], {}, 'timed:darwin'), undefined);
-  assert.equal(pickComputer([full(beast), full(loth), full(m3), m5], undefined, {}, 'game', false, 'timed'), undefined);
+  assert.equal(pickComputer([full(beast), full(loth), full(m3), m5], undefined, {}, 'game', 'timed'), undefined);
   assert.ok(!timedRank(fleet()).some((c) => c.id === 'm5'));
 });
 
@@ -63,7 +63,7 @@ test('w1872: "Next timed work" lists the computers smallest first, without m5', 
 test('w1872: a named computer wins over the ranking; one that takes no timed runs is refused back to the caller with the ones that do', () => {
   // Pinned to BEAST (a baseline machine for an A/B): no refusal, the start goes there; the hint only says the default.
   assert.equal(timedPinRefusal('beast', fleet(), {}, 'timed'), undefined);
-  assert.match(placementHint('beast', fleet(), undefined, {}, undefined, 'game', false, 'timed')!, /the next new timed work goes to m3 .*Unless this work needs beast/);
+  assert.match(placementHint('beast', fleet(), undefined, {}, undefined, 'game', 'timed')!, /the next new timed work goes to m3 .*Unless this work needs beast/);
   // Pinned to m5: refused, nothing started or moved, with the computers that take it and the way out.
   const no = timedPinRefusal('m5', fleet(), {}, 'timed:darwin')!;
   assert.match(no, /^m5 takes no timed or exclusive-lock work \(lothsahn, 2026-10-23: "The m5 should not be used for timing runs because Ben runs stuff on it personally"; w1861\): this timed work was not started or moved\. Pick another computer on darwin and start it there: m3 \(large, 4 agent slots, 2 editors, 1 live\) \("Next timed work" ranks them, w1872\)\. If none of them is online or has room, queue it with needs naming them: it starts by itself on the first that comes online or frees up \(w2055 order\); never ask a person for a computer \(w2147\)\.$/);

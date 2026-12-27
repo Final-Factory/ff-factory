@@ -91,6 +91,10 @@ gets no ruleset for now ("No ruleset for now."). So the credential and GitHub-si
 what to reach for if that changes. A person with no portal login (a player through FFBox, a Discord user) holds no owner
 role, so a worker they drove counts as a member's (Ben, same card: "yes. only people give logins can access this portal").
 
+**Since then (w11633, lothsahn):** "We should only use GitHub from the vault". A run uses its person's vault token; the
+machine's own login is lent only to a run with none, and only while `machines.githubVaultOnly` is off ([vault.md](vault.md)
+13.9). The command checks stand as they were.
+
 - **The credential.** A member's run holds an owner's GitHub token: the machine's gh login, or the vault token it was
   given. Code the worker runs (a node or python script, a build step, a test, a curl the guard does not recognise) can use
   that token directly. The real fix is a token that cannot write the repo: an organisation GitHub App installation token

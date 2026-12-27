@@ -371,7 +371,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // "the portal" asked, and saves with the computer's own git login.
 // w11617 (no bump): `noPlayers?` in `workBars` of `bench_priorities` (portal to daemon), the no-game-players hold. An older
 // daemon ignores the field (its guard then lets a player started by hand through, as before) and an older portal never sends it.
-const DECIDED = { protocol: 9, fingerprint: '942d5339f754f456' };
+// w11633 (no bump): `own_github` (portal to daemon), the vault token for the daemon's own git and gh, sent only to a daemon whose
+// hello offered `ownGithub`; an older portal ignores the offer and sends none, and the daemon then uses the computer's login and
+// says so in its log. `gh_login` (daemon to portal) is gone: this portal drops an older daemon's, an older portal misses it.
+const DECIDED = { protocol: 9, fingerprint: '0e60a0164792bc0d' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

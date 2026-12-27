@@ -213,14 +213,23 @@ status=$(post_join false "$WORK/join.json" 2>/dev/null || true)
 CODE=''
 [ "$status" = 200 ] || { say "The portal refused the join: $(json "$WORK/join.json" error 2>/dev/null || echo "HTTP $status")"; exit 2; }
 CRED="$WORK/machine-credential"
-# The credential goes from the answer into its own 0600 file, and the answer loses it, without passing the screen.
-"$NODE" -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));fs.writeFileSync(process.argv[2],j.credential+"\n",{mode:0o600});delete j.credential;fs.writeFileSync(process.argv[1],JSON.stringify(j))' "$WORK/join.json" "$CRED"
+GHTOK="$WORK/github-token"
+# The credential goes from the answer into its own 0600 file, and the answer loses it, without passing the screen. The same
+# for the person's vault GitHub token for the game repo's clone, when the portal sent one (w2004, w11633).
+"$NODE" -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));fs.writeFileSync(process.argv[2],j.credential+"\n",{mode:0o600});delete j.credential;if(j.githubToken)fs.writeFileSync(process.argv[3],j.githubToken,{mode:0o600});delete j.githubToken;fs.writeFileSync(process.argv[1],JSON.stringify(j))' "$WORK/join.json" "$CRED" "$GHTOK"
 say "The portal made the record for '$ID' and issued its credential (...$(json "$WORK/join.json" last4)), written to a private file for the installer."
 
 step 'Installing (install.sh)'
 args=(--root "$ROOT" --portal-url "$PORTAL" --max-sandboxes "$LS" --max-agents-per-sandbox "$LA" --max-unity "$LU" --credential-file "$CRED" ${REF_ARGS[@]+"${REF_ARGS[@]}"} ${PROJECT_ARGS[@]+"${PROJECT_ARGS[@]}"})
 rc=0
+# In the installer's environment only: never an argument, never written outside the 0700 work folder.
+if [ -s "$GHTOK" ]; then
+  FF_INSTALL_GH_TOKEN=$(cat "$GHTOK"); export FF_INSTALL_GH_TOKEN
+  say "The portal also sent a GitHub token for the repository's clone (used by the installer only, not shown)."
+fi
+rm -f "$GHTOK"
 if [ -n "$INSTALLER" ]; then bash "$INSTALLER" "${args[@]}" || rc=$?; else bash -c "$(curl -fsSL "$INSTALL_URL")" -- "${args[@]}" || rc=$?; fi
+unset FF_INSTALL_GH_TOKEN
 rm -f "$CRED"
 say "The credential file is deleted$([ -e "$CRED" ] && echo " (NOT: remove $CRED by hand)")."
 
