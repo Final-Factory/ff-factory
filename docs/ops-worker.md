@@ -488,9 +488,10 @@ A timer or a `wake_me` set in the job keeps the limit when it fires, whatever jo
 
 `fffctl migrate-h4 free-originals --apply` deletes files, so `fff-ops-priv` refuses it in every job but one whose message from
 lothsahn's orchestrator, in a turn of lothsahn's own, names that plan (`freePlans` in the same file, empty in a
-read-only turn). The whole command, `free-originals --apply --plan <id>`, stands on one line of the message. A plan is not
-given when any line that names it also says not, never, no, cannot or a word like don't. A later message to the same job that names a plan on such a line takes it back, whoever's turn it
-is; one that says it of `free-originals` without a plan takes back every plan (w11656).
+read-only turn). The whole command, `free-originals --apply --plan <id>`, stands on one line of the message. The message is
+judged whole: one that says anywhere not, no, never, don't (or dont), stop, wait, hold, until, later or the like gives no
+plan, so the go is sent in a message of its own. A later message to the same job that says such a word takes every plan back,
+whoever's turn it is, and whatever it was about: the go is then sent again (w11656). An option such as `--no-wait` is no such word.
 
 **The switch.** `opsReadOnlyGuard` in the portal's `config.json`: `on` (the default) or `off`, for an owner, applied without
 a restart. `off` leaves the header's words, as before.

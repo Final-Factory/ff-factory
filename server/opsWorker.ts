@@ -1239,31 +1239,26 @@ interface DevDriveWatch {
   callerSessionId?: string;
 }
 
-const FREE_PLAN = /\b\d{8}T\d{6}Z-[a-f0-9]{6}\b/g;
-
-/** Whether a line says not to do something (w11651). An option (--no-wait) is no such word, nor is one that only ends in "nt". */
-const forbids = (line: string) => /\b(?:not|never|no|cannot|dont|wont|cant)\b|n['\u2019]t\b/i.test(line.replace(/--\S+/g, ''));
+/** The words that hold a deletion back, with and without their apostrophe. */
+const HOLDS_BACK =
+  /\b(?:not|never|no|cannot|stop|wait|hold|cancel|abort|pause|until|unless|later|forbid(?:den|s)?|refuse[ds]?|revoke[ds]?|withdraw[ns]?|(?:do|does|did|is|are|was|were|has|have|had|could|should|would|must|need|might|ought)nt|wont|cant|shant|aint)\b|n['\u2019]t\b/i;
+/** An option (--no-wait) is no such word; "--don't" and "--not" are no options. */
+const OPTION = /(^|\s)--(?!(?:don|dont|not|no|never|stop|cancel)(?![\w-]))[a-z][\w-]*/gi;
 
 /**
- * The free-originals plans a message allows: the whole command on one line that does not say no. A needless refusal costs a
- * message, the other mistake costs the files; so a plan another line of the message forbids is not allowed either (w11656).
+ * Whether a message says anywhere not to do something (w11651, w11656). It is judged whole, not by the line: "Not yet:" stands on
+ * the line before a command as often as on its own. A needless refusal costs a message, the other mistake costs the files.
  */
+const holdsBack = (body: string) => HOLDS_BACK.test(body.replace(OPTION, '$1'));
+
+/** The free-originals plans a message allows: the whole command on one line, in a message that holds nothing back. */
 export function namedFreePlans(body: string): string[] {
-  const lines = body.split('\n');
-  const forbidden = new Set(lines.filter(forbids).flatMap((line) => line.match(FREE_PLAN) ?? []));
-  return lines
-    .filter((line) => !forbids(line))
-    .flatMap((line) => [...line.matchAll(/\bfree-originals\s+--apply\s+--plan\s+(\d{8}T\d{6}Z-[a-f0-9]{6})\b/g)].map((m) => m[1]))
-    .filter((id) => !forbidden.has(id));
+  if (holdsBack(body)) return [];
+  return [...body.matchAll(/\bfree-originals[ \t]+--apply[ \t]+--plan[ \t]+(\d{8}T\d{6}Z-[a-f0-9]{6})\b/g)].map((m) => m[1]);
 }
 
-/** What a follow-up leaves of the plans allowed before (w11656): a line that says no takes back the plans it names, or all when it speaks of free-originals and names none. */
-export function keepFreePlans(plans: string[], body: string): string[] {
-  const no = body.split('\n').filter(forbids);
-  if (no.some((line) => /\bfree-originals\b/i.test(line) && !line.match(FREE_PLAN))) return [];
-  const gone = new Set(no.flatMap((line) => line.match(FREE_PLAN) ?? []));
-  return plans.filter((id) => !gone.has(id));
-}
+/** What a follow-up leaves of the plans allowed before (w11656): none when it holds anything back ("Stop.", "Do not delete yet."). */
+export const keepFreePlans = (plans: string[], body: string): string[] => (holdsBack(body) ? [] : plans);
 
 export class OpsWorker {
   private readonly d: OpsDeps;

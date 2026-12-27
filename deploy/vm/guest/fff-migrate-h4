@@ -141,7 +141,8 @@ REQ_ERR=""
 STAGE=idle
 PAUSED_BY_US=0
 PORTAL_STOPPED_BY_US=0
-CELL_STOPPED_BY_US=0 # a rollback request stopped the cell: a failure starts it again
+CELL_STOPPED_BY_US=0 # a rollback request stopped a cell that ran on whole data: a failure starts it again
+CELL_ARCHIVED_BY_US=0 # the rollback archived the cell's record: a failure takes that back
 PORTAL_STOPPED_EPOCH=""
 PORTAL_BACK_EPOCH=""
 CELL_REC_NEW=0
@@ -693,8 +694,30 @@ link_copy() {
   if cp --version >/dev/null 2>&1; then cp -al -- "$1" "$2"; else cp -Rp -- "$1" "$2"; fi
 }
 
+# mv_as SRC DST: SRC becomes DST itself, never something inside a folder DST that was made meanwhile (w11656).
+mv_as() {
+  if mv --version >/dev/null 2>&1; then mv -T -- "$1" "$2"; else mv -- "$1" "$2"; fi # macOS (the unit tests) has no -T
+}
+
+# drop_undo DIR: a snapshot no longer wanted. It loses its name first, so one cut off half deleted is never put back (w11656).
+drop_undo() {
+  local gone=${1/.h4-undo./.h4-gone.}
+  [ -d "$1" ] && [ "$gone" != "$1" ] || return 0
+  mv_as "$1" "$gone" || return 1
+  rm -rf -- "$gone"
+}
+
+# undo_ok DIR: the marker is fff's to write, so what it names is a snapshot only when it is one of root's own folders right
+# in $FFF_ROOT (w11656): no "..", no link.
+undo_ok() {
+  local name=${1#"$FFF_ROOT"/.h4-undo.}
+  [ "$name" != "$1" ] && [[ $name =~ ^[A-Za-z0-9]+$ ]] && [ ! -L "$1" ] && [ -d "$1" ] || return 1
+  [ "${FFF_TEST_NOROOT:-}" = 1 ] || [ "$(stat -c %u -- "$1")" = 0 ]
+}
+
 take_undo() {
   local p
+  rm -rf -- "$FFF_ROOT"/.h4-gone.* # what a drop_undo that was cut off left
   UNDO_DIR=$(mktemp -d "$FFF_ROOT/.h4-undo.XXXXXX")
   chmod 0700 "$UNDO_DIR"
   for p in "${UNDO_PARTS[@]}"; do
@@ -733,11 +756,26 @@ keep_freed_log() {
       rm -f -- "$dir" || return 1
     fi
   fi
-  ! cmp -s "$freed" "$dir/removed.jsonl" || return 0
   if [ ! -d "$dir" ]; then
     mkdir -- "$dir" && chown --reference="${freed%/*}" -- "$dir" && chmod --reference="${freed%/*}" -- "$dir" || return 1
   fi
-  ln -f -- "$freed" "$dir/removed.jsonl"
+  if [ ! -s "$dir/removed.jsonl" ]; then ln -f -- "$freed" "$dir/removed.jsonl" || return 1; return 0; fi
+  merge_freed_log "$freed" "$dir"
+}
+
+# merge_freed_log LOG DIR: the lines of LOG that DIR/removed.jsonl lacks are added to it, and none it has is lost (w11656): a
+# backup's older log may be the live one. Always a new file: the old one can have other hard links.
+merge_freed_log() {
+  local log=$1 dir=$2 new rc=0
+  new=$(mktemp "$UNDO_DIR/freed.XXXXXX") || return 1
+  grep -vxFf "$dir/removed.jsonl" -- "$log" >"$new.more" || rc=$?
+  [ "$rc" -le 1 ] || return 1
+  if [ -s "$new.more" ]; then
+    awk 1 "$dir/removed.jsonl" "$new.more" >"$new" || return 1 # awk ends a last line that was cut off
+    chown --reference="$dir/removed.jsonl" -- "$new" && chmod --reference="$dir/removed.jsonl" -- "$new" || return 1
+    mv_as "$new" "$dir/removed.jsonl" || return 1
+  fi
+  rm -f -- "$new" "$new.more"
 }
 
 # put_hub_back: the hub's config/ and data/ as they were before the split (the split's are kept in $UNDO_DIR/*.failed).
@@ -746,11 +784,12 @@ put_hub_back() {
   [ -n "$UNDO_DIR" ] && [ -d "$UNDO_DIR" ] || return 1
   undo_lock 60 || return 1
   keep_freed_log || return 1
+  mark_join_undo || return 1
   for p in "${UNDO_PARTS[@]}"; do
     [ -e "$UNDO_DIR/$p" ] || continue
-    if [ -e "$FFF_ROOT/$p" ]; then mv -- "$FFF_ROOT/$p" "$UNDO_DIR/$p.failed" || return 1; fi
+    if [ -e "$FFF_ROOT/$p" ]; then mv_as "$FFF_ROOT/$p" "$UNDO_DIR/$p.failed" || return 1; fi
     [ "$p" != data ] || test_hang_between_moves
-    mv -- "$UNDO_DIR/$p" "$FFF_ROOT/$p" || return 1
+    mv_as "$UNDO_DIR/$p" "$FFF_ROOT/$p" || return 1
   done
   undo_unlock
   # The join also writes outside those two (home, agents, review, secrets): its own journal takes that back (w11547).
@@ -758,6 +797,29 @@ put_hub_back() {
     (cd "$CURRENT" && node server/h4FinalFactoryCell.ts --join-undo "$FFF_ROOT" --snapshot "$UNDO_DIR") || return 1
   fi
   log "undo: the hub's ${UNDO_PARTS[*]} are back as before the split (the split's kept in $UNDO_DIR/*.failed)"
+}
+
+# mark_join_undo: the snapshot has no marker, so with it back the portal could start while --join-undo still works outside
+# config/ and data/ (w11656). Then it gets one, which holds the portal until that is done too (finish_join_undo after a kill).
+mark_join_undo() {
+  if ! compgen -G "$FFF_ROOT/.h4-join-*" >/dev/null || [ ! -d "$UNDO_DIR/data" ] || [ -e "$UNDO_DIR/data/$MARK_NAME" ]; then return 0; fi
+  marker_json rollback "$UNDO_DIR" >"$UNDO_DIR/marker.new" || return 1
+  chmod 0644 "$UNDO_DIR/marker.new"
+  mv_as "$UNDO_DIR/marker.new" "$UNDO_DIR/data/$MARK_NAME" && sync "$UNDO_DIR/data/$MARK_NAME"
+}
+
+# finish_join_undo: a put-back killed in --join-undo has the hub's config/ and data/ back, not yet what the join wrote
+# outside them (w11656). The join's journal names the snapshot it ran on; taking back twice does nothing the second time.
+finish_join_undo() {
+  local d snap
+  for d in "$FFF_ROOT"/.h4-join-*; do
+    [ -f "$d/journal.json" ] && [ ! -L "$d" ] && [ ! -L "$d/journal.json" ] || continue
+    snap=$(jq -r 'select(.phase != "undone") | .snapshot // ""' "$d/journal.json" 2>/dev/null) || snap=""
+    undo_ok "$snap" && [ ! -e "$snap/data" ] && [ -d "$snap/data.failed" ] || continue
+    log "rollback: a put-back was cut off before the join's files outside config/ and data/ were taken back: doing that first"
+    (cd "$CURRENT" && node server/h4FinalFactoryCell.ts --join-undo "$FFF_ROOT" --snapshot "$snap") || fail_req "could not take back what the join of $snap wrote"
+    [ "$(marked_undo)" != "$snap" ] || release_portal
+  done
 }
 
 # Test hook (w11656, never set in a unit): stop between the two moves of data/, for the test's SIGKILL.
@@ -768,29 +830,33 @@ test_hang_between_moves() {
 }
 
 # recover_cut_put_back: a put-back killed between its two moves of data/ leaves none (w11656): the half-changed one, marker and
-# all, is $UNDO_DIR/data.failed and the snapshot is $UNDO_DIR/data. The first move is taken back, so the marker is live again
+# all, is $UNDO_DIR/data.failed and the snapshot is $UNDO_DIR/data; no other moment leaves both. The first move is taken back, so the marker is live again
 # and finish_old_undo goes on as after any other cut. fff-portal.service's ExecCondition keeps the portal held meanwhile.
 recover_cut_put_back() {
-  local d m found=() aside
+  local d found=() aside
   [ ! -e "$DATA/vault.json" ] || return 0
   undo_lock 5 || die "another fff-migrate-h4 is putting the hub's data back: try again when it has ended"
   if [ ! -e "$DATA/vault.json" ]; then
     for d in "$FFF_ROOT"/.h4-undo.*; do
-      m=$d/data.failed/$MARK_NAME
-      if [ -L "$d" ] || [ -L "$d/data" ] || [ ! -d "$d/data" ] || [ -L "$d/data.failed" ] || [ -L "$m" ] || [ ! -f "$m" ]; then continue; fi
-      [ "$(jq -r '.undo // ""' "$m" 2>/dev/null)" != "$d" ] || found+=("$d")
+      if ! undo_ok "$d" || [ -L "$d/data" ] || [ ! -f "$d/data/vault.json" ] || [ -L "$d/data.failed" ] || [ ! -d "$d/data.failed" ]; then continue; fi
+      found+=("$d")
     done
     [ "${#found[@]}" -le 1 ] || die "$DATA is gone and more than one snapshot may hold it (${found[*]}): put the right data.failed back as $DATA by hand"
     if [ "${#found[@]}" -eq 1 ]; then
       # A message to the dispatcher may have made the folder again: kept beside, never written over.
       if [ -e "$DATA" ] || [ -L "$DATA" ]; then
         aside=$(mktemp -d "$FFF_ROOT/.h4-stray-data.XXXXXX")
-        mv -- "$DATA" "$aside/data"
+        mv_as "$DATA" "$aside/data"
         log "undo: $DATA was made again without the portal's data: kept in $aside"
       fi
-      mv -- "${found[0]}/data.failed" "$DATA"
+      mv_as "${found[0]}/data.failed" "$DATA"
       install -d -m 0755 "$RUN_DIR"
       touch "$HOLD_FILE"
+      # The marker can be missing (a full disk): without it finish_old_undo would not know the snapshot.
+      if [ "$(marked_undo)" != "${found[0]}" ]; then
+        marker_json rollback "${found[0]}" | data_write "$MARK_NAME"
+        sync "$MARK_FILE" 2>/dev/null || sync
+      fi
       log "undo: a put-back was cut off between its two moves: ${found[0]}/data.failed is $DATA again, held, for the rollback to finish"
     fi
   fi
@@ -800,13 +866,23 @@ recover_cut_put_back() {
 # hold_portal ACTION [waiting]: the marker on /srv first (synced), then the hold, so a SIGKILL or a reboot leaves the portal held.
 # The undo snapshot is taken before, so putting the hub back removes the marker with the split's data/.
 # "waiting": nothing is changed yet and there is no snapshot (a rollback waits for a deletion), so there is nothing to put back.
+# It keeps what the next run cannot see any more: whether the cell ran, and whether the hub is whole with nothing to join.
 hold_portal() {
-  jq -n --argjson waiting "$([ "${2:-}" = waiting ] && echo true || echo false)" --arg action "$1" --arg by "${REQ_BY:-root}" --arg since "$(date -u +%FT%TZ)" --arg undo "$UNDO_DIR" \
-    '{action: $action, by: $by, since: $since, undo: $undo} + (if $waiting then {waiting: true} else {} end)' | data_write "$MARK_NAME"
+  marker_json "$1" "$UNDO_DIR" "${2:-}" | data_write "$MARK_NAME"
   sync "$MARK_FILE" 2>/dev/null || sync
   install -d -m 0755 "$RUN_DIR"
   touch "$HOLD_FILE"
 }
+# marker_json ACTION UNDO [waiting]: what the marker says.
+marker_json() {
+  jq -n --argjson waiting "$([ "${3:-}" = waiting ] && echo true || echo false)" --arg action "$1" --arg by "${REQ_BY:-root}" --arg since "$(date -u +%FT%TZ)" --arg undo "$2" \
+    --argjson cell "$([ "$CELL_STOPPED_BY_US" = 1 ] && echo true || echo false)" --argjson whole "$([ "$OLD_UNDO_WHOLE" = 1 ] && echo true || echo false)" \
+    '{action: $action, by: $by, since: $since, undo: $undo} + (if $waiting then {waiting: true, cellRan: $cell, whole: $whole} else {} end)'
+}
+# marked_undo: the snapshot the live marker names, or nothing.
+marked_undo() { if [ -f "$MARK_FILE" ] && [ ! -L "$MARK_FILE" ]; then jq -r '.undo // ""' "$MARK_FILE" 2>/dev/null || true; fi; }
+# waiting_says KEY: a rollback that was cut off while it waited left KEY true.
+waiting_says() { waiting_mark && jq -e --arg k "$1" '.[$k] == true' "$MARK_FILE" >/dev/null 2>&1; }
 # waiting_mark: the marker is one of a rollback that was cut off while it waited.
 waiting_mark() { [ -f "$MARK_FILE" ] && [ ! -L "$MARK_FILE" ] && jq -e '.waiting == true and .undo == ""' "$MARK_FILE" >/dev/null 2>&1; }
 release_portal() { rm -f "$HOLD_FILE" "$MARK_FILE"; }
@@ -1139,8 +1215,8 @@ apply_core() {
   "$FFF_LIB/fff-cell" create "$FF_CELL_ID" --port "$port" --name "Final Factory" --public-url "$public_url" --copy-vault-key --memory-max "$mem" --no-start
   STAGE=undo-snapshot
   take_undo
+  SPLIT_STARTED=1 # before the marker names the snapshot: a TERM in between puts it back and lets the portal go
   hold_portal apply
-  SPLIT_STARTED=1
   STAGE="split"
   (cd "$CURRENT" && node server/h4FinalFactoryCell.ts "$FFF_ROOT" "$FF_CELL_ROOT" --apply --port "$port" --public-url "$public_url" --agy-owner "$agy_owner" --computers "$computers")
   STAGE=verify
@@ -1169,6 +1245,7 @@ cmd_apply() {
     esac
     shift
   done
+  [ ! -e "$MARK_FILE" ] || die "a migration stopped half way ($MARK_FILE): roll it back first (fffctl migrate-h4 rollback --by ben)"
   validate_agy_owner "$agy_owner"
   [ -z "$backup_target" ] || validate_backup_target "$backup_target"
   validate_backup_dir "$backup_dir"
@@ -1212,7 +1289,7 @@ finish_old_undo() {
   [ -f "$MARK_FILE" ] && [ ! -L "$MARK_FILE" ] || return 0
   old=$(jq -r '.undo // ""' "$MARK_FILE" 2>/dev/null || true)
   action=$(jq -r '.action // ""' "$MARK_FILE" 2>/dev/null || true)
-  case "$old" in "$FFF_ROOT"/.h4-undo.*) ;; *) return 0 ;; esac
+  undo_ok "$old" || return 0
   # Both parts must still be in it: a put-back that stopped between them leaves one, and then a person decides.
   [ -d "$old/data" ] || return 0
   if [ ! -d "$old/config" ] && [ ! -d "$old/config.failed" ]; then return 0; fi
@@ -1223,14 +1300,19 @@ finish_old_undo() {
   done
   # Should this put-back fail, the exit trap tries it once more and else keeps the portal held.
   UNDO_DIR=$old
+  HELD_BEFORE=0
   SPLIT_STARTED=1
   put_hub_back || fail_req "could not put back $old"
   UNDO_DIR=""
   SPLIT_STARTED=0
   OLD_UNDO_DIR=$old
-  release_portal
+  # A marker the snapshot itself had is of a run before that one: it stays.
+  older_mark "$old" || release_portal
   if [ ! -f "$DATA/h4-final-factory-cell.md" ]; then OLD_UNDO_WHOLE=1; fi
 }
+
+# older_mark UNDO: after a put-back of UNDO, the live marker is one that was there before that run.
+older_mark() { [ -e "$MARK_FILE" ] && [ "$(marked_undo)" != "$1" ]; }
 
 cmd_rollback() {
   local backup_dir="" by="" no_wait=0 without_freed=0
@@ -1263,8 +1345,11 @@ cmd_rollback() {
   ! sc is-active --quiet "fff-cell@$FF_CELL_ID.service" || die "stop fff-cell@$FF_CELL_ID.service before rollback"
   rm -f "$DATA/alive.json" "$FF_CELL_ROOT/data/alive.json" # both services are stopped (checked above)
   STAGE=rollback-finish-undo
+  if [ -e "$MARK_FILE" ]; then HELD_BEFORE=1; fi # should this step fail
+  finish_join_undo
   finish_old_undo
-  if [ -e "$MARK_FILE" ] && ! waiting_mark; then HELD_BEFORE=1; fi
+  if waiting_says whole; then OLD_UNDO_WHOLE=1; fi
+  if [ -e "$MARK_FILE" ] && ! waiting_mark; then HELD_BEFORE=1; else HELD_BEFORE=0; fi
   # Hold, wait, then the snapshot (w11656): free-originals looks for the marker before each batch, so the one under way is its
   # last, and nothing deletes a file while the snapshot links it. The snapshot is without our marker, as if taken before it.
   STAGE=rollback-wait-deletion
@@ -1276,17 +1361,23 @@ cmd_rollback() {
   STAGE=rollback-undo-snapshot
   take_undo
   [ "$HELD_BEFORE" = 1 ] || rm -f "$UNDO_DIR/data/$MARK_NAME"
-  hold_portal rollback
+  # Before the marker names the snapshot (w11656): from then on a failure puts it back, never deletes it.
   SPLIT_STARTED=1
   WAIT_HELD=0
+  hold_portal rollback
   STAGE=rollback
   # Again: putting an older snapshot back above may have moved it.
   [ -z "$backup_dir" ] || [ -d "$backup_dir/data" ] || die "backup directory $backup_dir/data not found"
   if [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ]; then
+    CELL_ARCHIVED_BY_US=1
     "$FFF_LIB/fff-cell" archive "$FF_CELL_ID"
   fi
   if [ -n "$backup_dir" ]; then
+    # The backup's own list of what free-originals deleted is older: the live one goes on (w11656).
+    local freed=$DATA/h4-duplicates/removed.jsonl
+    [ ! -s "$freed" ] || cp -L -- "$freed" "$UNDO_DIR/freed.live"
     cp -a "$backup_dir/data/." "$FFF_ROOT/data/"
+    if [ -s "$UNDO_DIR/freed.live" ]; then merge_freed_log "$UNDO_DIR/freed.live" "$DATA/h4-duplicates"; fi
     [ ! -f "$backup_dir/config/config.json" ] || cp -a "$backup_dir/config/config.json" "$FFF_ROOT/config/config.json"
     rm -f "$FFF_ROOT/data/h4-final-factory-cell.md"
   elif [ "$OLD_UNDO_WHOLE" = 1 ]; then
@@ -1299,7 +1390,7 @@ cmd_rollback() {
   [ "${FFF_TEST_NOROOT:-}" = 1 ] || chown -R "$FFF_USER:$FFF_USER" "${owned[@]}"
   (cd "$CURRENT" && FFF_VAULT_KEY_FILE=$FFF_VAULT_KEY FFSB_CONFIG=$FFF_ROOT/config/config.json node server/vaultCli.ts verify --file "$FFF_ROOT/data/vault.json")
   release_portal
-  [ -z "$OLD_UNDO_DIR" ] || rm -rf "$OLD_UNDO_DIR"
+  [ -z "$OLD_UNDO_DIR" ] || drop_undo "$OLD_UNDO_DIR" || warn "could not delete $OLD_UNDO_DIR"
   log "rollback: hub restored; start fff-portal.service"
   DONE_OK=1
 }
@@ -1325,7 +1416,7 @@ on_exit() {
   [ -z "$DRY_RUN_SCRATCH_SNAR" ] || rm -f "$DRY_RUN_SCRATCH_SNAR"
   [ -z "$BACKUP_WORK" ] || rm -rf "$BACKUP_WORK"
   if [ "$DONE_OK" = 1 ]; then
-    [ -z "$UNDO_DIR" ] || rm -rf "$UNDO_DIR"
+    [ -z "$UNDO_DIR" ] || drop_undo "$UNDO_DIR"
     exit "$rc"
   fi
   # The cell failed (or the watch was cut short) with the portal already back: nothing is put back, the snapshot is kept.
@@ -1348,6 +1439,7 @@ on_exit() {
     if [ "$REQ_ACTION" = apply ] || [ "$CELL_REC_NEW" = 1 ]; then sc stop "fff-cell@$FF_CELL_ID.service" >/dev/null 2>&1; fi
     if put_hub_back; then
       restored=yes
+      ! older_mark "$UNDO_DIR" || HELD_BEFORE=1
       [ "$HELD_BEFORE" = 1 ] || release_portal
       UNDO_RESULT="hub config/ and data/ put back from $UNDO_DIR"
     else
@@ -1359,18 +1451,20 @@ on_exit() {
   elif [ "$WAIT_HELD" = 1 ]; then
     # Nothing was changed yet: only the hold and a snapshot that may be half made go.
     [ "$HELD_BEFORE" = 1 ] || release_portal
-    [ -z "$UNDO_DIR" ] || rm -rf "$UNDO_DIR"
+    [ -z "$UNDO_DIR" ] || drop_undo "$UNDO_DIR"
     UNDO_RESULT="nothing had been changed yet"
   fi
   if [ "$HELD_BEFORE" = 1 ]; then
     touch "$HOLD_FILE"
     UNDO_RESULT="$UNDO_RESULT; the portal stays held, as an earlier run left it ($MARK_FILE)"
   fi
-  # The rollback stopped the cell and may have archived it: back as it was (fff-cell create repairs and starts it).
-  if [ "$CELL_STOPPED_BY_US" = 1 ] && [ "$restored" != failed ]; then
-    local cport
+  # The rollback stopped the cell and may have archived it: back as it was (fff-cell create repairs it, and starts it). One that
+  # did not run before, or that a cut-off split left half made, is not started (w11656).
+  if { [ "$CELL_STOPPED_BY_US" = 1 ] || [ "$CELL_ARCHIVED_BY_US" = 1 ]; } && [ "$restored" != failed ]; then
+    local cport nostart=()
+    [ "$CELL_STOPPED_BY_US" = 1 ] || nostart=(--no-start)
     cport=$(jq -r '.port // empty' "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" 2>/dev/null)
-    [ -z "$cport" ] || "$FFF_LIB/fff-cell" create "$FF_CELL_ID" --port "$cport" || warn "could not restart cell $FF_CELL_ID after the failed rollback"
+    [ -z "$cport" ] || "$FFF_LIB/fff-cell" create "$FF_CELL_ID" --port "$cport" ${nostart[@]+"${nostart[@]}"} || warn "could not bring cell $FF_CELL_ID back after the failed rollback"
   fi
   if [ "$CELL_REC_NEW" = 1 ] && [ "$REQ_ACTION" != rollback ] && [ -f "$FFF_CELLS_ETC/$FF_CELL_ID/cell.json" ]; then
     "$FFF_LIB/fff-cell" archive "$FF_CELL_ID" || warn "could not archive cell $FF_CELL_ID made by this run"
@@ -1428,7 +1522,9 @@ cmd_after_stop() {
     install -d -m 0755 "$RUN_DIR"
     touch "$HOLD_FILE"
     if waiting_mark; then
-      why="$why; it was still waiting for a deletion and had changed nothing, but both portals are down and the main one is HELD: roll back again (fffctl migrate-h4 rollback --by ben), or start fff-cell@$FF_CELL_ID.service and then fffctl start"
+      why="$why; it was still waiting for a deletion or taking its snapshot, so the hub's data is whole, but both portals are down and the main one is HELD: roll back again (fffctl migrate-h4 rollback --by ben)"
+      # Only a cell that ran before: one a cut-off split left half made must not start.
+      if waiting_says cellRan; then why="$why, or start fff-cell@$FF_CELL_ID.service and then fffctl start"; else why="$why; do not start fff-cell@$FF_CELL_ID.service, its data may be half made"; fi
     else
       why="$why; live data may be half changed, so the portal is HELD: roll back (fffctl migrate-h4 rollback --by ben), or put back the undo snapshot the marker names ($(jq -r '.undo // "none"' "$MARK_FILE" 2>/dev/null)), or fffctl start once the data is known to be good"
     fi
@@ -1465,6 +1561,7 @@ cmd_run_request() {
 
   case "$REQ_ACTION" in
     apply)
+      [ ! -e "$MARK_FILE" ] || fail_req "a migration stopped half way ($MARK_FILE): roll it back first (fffctl migrate-h4 rollback --by ben)"
       port=$(jq -r '.port // empty' <<<"$req_json")
       public_url=$(jq -r '.publicUrl // ""' <<<"$req_json")
       agy_owner=$(jq -r '.agyOwner // "hub"' <<<"$req_json")
@@ -1559,8 +1656,9 @@ cmd_run_request() {
 
     rollback)
       # The same join on copies while both portals run, so a refusal costs no downtime (w11547). Not when a cut-off run left
-      # the hub held: its live data is half changed, and the rollback puts its snapshot back first.
-      if [ ! -e "$MARK_FILE" ]; then
+      # the hub held: its live data is half changed, and the rollback puts its snapshot back first. One cut off while it only
+      # waited left the data whole: tried on copies again, unless there is nothing to join.
+      if [ ! -e "$MARK_FILE" ] || { waiting_mark && ! waiting_says whole; }; then
         STAGE=rollback-trial
         log "run-request: the join on copies first, while both portals run"
         rollback_trial
@@ -1574,7 +1672,12 @@ cmd_run_request() {
       log "run-request: stopping fff-portal.service and fff-cell@$FF_CELL_ID.service"
       PORTAL_STOPPED_BY_US=1
       PORTAL_STOPPED_EPOCH=$(now_epoch)
-      CELL_STOPPED_BY_US=1
+      if [ -e "$MARK_FILE" ]; then
+        HELD_BEFORE=1
+        if waiting_says cellRan; then CELL_STOPPED_BY_US=1; fi
+      else
+        case "$(unit_get "fff-cell@$FF_CELL_ID.service" ActiveState)" in active | activating | reloading) CELL_STOPPED_BY_US=1 ;; esac
+      fi
       sc stop fff-portal.service || true
       sc stop "fff-cell@$FF_CELL_ID.service" || true
       ! sc is-active --quiet fff-portal.service || fail_req "fff-portal.service is still active after stop"

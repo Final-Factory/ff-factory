@@ -24,8 +24,8 @@ WorkingDirectory=/srv/fff/app/current
 # fffctl prepare-shutdown (the host's nightly restart): stay stopped until the next boot. As root ("+"), w9971: an H4
 # migration that stopped mid-split leaves data/migrate-h4.mutating on /srv, and a reboot clears /run, so the hold is put
 # back from it: the portal never starts on half-split data until a rollback or fffctl start removes the marker. w11656: a
-# put-back killed between its two moves of data/ has the marker in .h4-undo.*/data.failed and no live data/ at all.
-ExecCondition=+/bin/sh -c 'if ! test -e /srv/fff/data/vault.json; then for d in /srv/fff/.h4-undo.*; do if test -d "$$d/data" && test -e "$$d/data.failed/migrate-h4.mutating"; then install -d -m 0755 /run/fff; touch /run/fff/portal.hold; exit 1; fi; done; fi; if test -e /srv/fff/data/migrate-h4.mutating; then install -d -m 0755 /run/fff; touch /run/fff/portal.hold; exit 1; fi; ! test -e /run/fff/portal.hold'
+# put-back killed between its two moves of data/ has both data/ and data.failed/ in .h4-undo.* and no live data/.
+ExecCondition=+/bin/sh -c 'if ! test -e /srv/fff/data/vault.json; then for d in /srv/fff/.h4-undo.*; do if test -e "$$d/data/vault.json" && test -d "$$d/data.failed"; then install -d -m 0755 /run/fff; touch /run/fff/portal.hold; exit 1; fi; done; fi; if test -e /srv/fff/data/migrate-h4.mutating; then install -d -m 0755 /run/fff; touch /run/fff/portal.hold; exit 1; fi; ! test -e /run/fff/portal.hold'
 # As root ("+"): switch to the release fff-update prepared when the server left data/update.request.
 ExecStartPre=+/usr/local/lib/fff/fff-update activate
 # As root, never failing the start: the orchestration worker's Claude Code is this release's Agent SDK's (w597).

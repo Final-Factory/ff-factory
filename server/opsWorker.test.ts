@@ -730,7 +730,7 @@ test('w11651: free-originals --apply is open only to the plan lothsahn\'s orches
   await settle();
   assert.deepEqual(plans(), []);
   // A file that cannot be written leaves no earlier job's plan behind.
-  ops.send(loth, `Not the listing again.\n${go(a)}`);
+  ops.send(loth, `The listing was good.\n${go(a)}`);
   await settle();
   assert.deepEqual(plans(), [a]);
   const file = path.join(path.dirname(deps.file), 'ops-readonly.json');
@@ -745,8 +745,10 @@ test('w11651: free-originals --apply is open only to the plan lothsahn\'s orches
   st.personTurn = false;
   ops.send(loth, `Please do not run plan ${a} after all.`);
   await settle();
-  assert.deepEqual(plans(), [b]);
+  assert.deepEqual(plans(), []);
   st.personTurn = true;
+  ops.send(loth, go(b));
+  await settle();
   ops.send(loth, 'I want the current agent count.', false, [], false, true);
   await settle();
   assert.deepEqual(plans(), [b]);
@@ -756,15 +758,22 @@ test('w11651: free-originals --apply is open only to the plan lothsahn\'s orches
   ops.close();
 });
 
-test('w11656: which lines allow a free-originals plan, and which take it back', () => {
+test('w11656: which messages allow a free-originals plan, and which take it back', () => {
   const [a, b] = ['20261227T050000Z-abc123', '20261228T050000Z-def456'];
   const cmd = (id: string) => `fffctl migrate-h4 free-originals --apply --plan ${id} --by lothsahn`;
-  for (const line of ['I want this:', 'The current go:', 'As the agent said,', 'Important:', 'With --no-wait elsewhere:']) assert.deepEqual(namedFreePlans(`${line} ${cmd(a)}`), [a], line);
-  for (const line of ['do not run', 'never', 'no:', 'you cannot run', "don't run", 'don\u2019t run', 'dont run', 'wont run', 'cant run', "isn't it time for"]) assert.deepEqual(namedFreePlans(`${line} ${cmd(a)}`), [], line);
-  assert.deepEqual(namedFreePlans(`Go: ${cmd(a)}\nGo: ${cmd(b)}\nBut not ${a} today.`), [b]);
-  assert.deepEqual(keepFreePlans([a, b], 'Never mind the listing.'), [a, b]);
-  assert.deepEqual(keepFreePlans([a, b], `Plan ${b} must not run.`), [a]);
-  assert.deepEqual(keepFreePlans([a, b], 'No free-originals today.'), []);
+  for (const line of ['I want this:', 'The current go:', 'As the agent said,', 'Important:', 'With --no-wait elsewhere:']) {
+    assert.deepEqual(namedFreePlans(`${line} ${cmd(a)}`), [a], line);
+    assert.deepEqual(keepFreePlans([a, b], line), [a, b], line);
+  }
+  assert.deepEqual(namedFreePlans(`${cmd(a)}\n${cmd(b)}`), [a, b]);
+  assert.deepEqual(namedFreePlans(`free-originals --apply\n--plan ${a}`), [], 'over two lines');
+  const no = ['do not run', 'never', 'no:', 'you cannot run', "don't run", 'don\u2019t run', 'dont run', 'wont run', 'cant run', "isn't it time for", 'you shouldnt run', 'you mustnt run', 'this isnt a go for', "--don't", '--not', 'Stop.', 'Wait for me:', 'Cancel', 'Hold', 'Only later:'];
+  for (const line of no) {
+    assert.deepEqual(namedFreePlans(`${line} ${cmd(a)}`), [], line);
+    assert.deepEqual(namedFreePlans(`${line}\n${cmd(a)}`), [], `${line} (the line before)`);
+    assert.deepEqual(namedFreePlans(`${cmd(a)}\n\n${line}`), [], `${line} (a line after)`);
+    assert.deepEqual(keepFreePlans([a, b], line), [], `${line} (a follow-up)`);
+  }
 });
 
 test('w11656: on a disk that takes no change, a command runs when the file that stays is safe for the job', async () => {

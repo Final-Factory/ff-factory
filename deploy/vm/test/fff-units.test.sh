@@ -254,7 +254,7 @@ m=$out/fff-migrate-h4.service
 grep -q '^ExecCondition=+.*test -e /srv/fff/data/migrate-h4.mutating.*touch /run/fff/portal.hold; exit 1' "$p" || fail "fff-portal.service's ExecCondition does not hold the portal (as root) while data/migrate-h4.mutating exists: a reboot mid-split would start it on half-split data"
 grep -q "^ExecCondition=.*! test -e /run/fff/portal.hold'$" "$p" || fail "fff-portal.service's ExecCondition no longer honours /run/fff/portal.hold"
 # shellcheck disable=SC2016 # the unit's own text
-grep -qF 'test -d "$$d/data" && test -e "$$d/data.failed/migrate-h4.mutating"' "$p" || fail "fff-portal.service's ExecCondition does not hold the portal when a put-back was killed between its two moves of data/"
+grep -qF 'test -e "$$d/data/vault.json" && test -d "$$d/data.failed"' "$p" || fail "fff-portal.service's ExecCondition does not hold the portal when a put-back was killed between its two moves of data/"
 ok "fff-migrate-h4.service cleans up after a SIGKILL (ExecStopPost after-stop), and the portal stays held across a reboot mid-split"
 # ---------------------------------------------------------------- the project cells (w8913 S2c)
 # One portal per project, each its own account (fff-<id>), started by fff-cell create (systemctl enable --now
