@@ -6,6 +6,7 @@
 // `gh … &` in a loop, in the command itself or in the script file it runs. The refusal points at ff-runs.
 import fs from 'node:fs';
 import path from 'node:path';
+import { shellSteps } from './shellSteps.ts';
 
 /** Code that runs calls at once: threads or processes, async gathers. It counts in a script file a command runs, or in a program
  * written inline (`python -c`, `node -e`, a heredoc), never in a plain command's arguments (`grep -n Promise.all x.ts`). */
@@ -27,6 +28,32 @@ const WRAPPER = /^(?:sudo|time|nice|env|exec|npx|nohup|timeout|uv|run|xvfb-run)$
 /** A wrapper's options that take the next word. */
 const VALUED = /^(?:--(?:with|from|python|project|directory|env-file|signal|kill-after)|-[sku])$/;
 
+/** An interpreter's options whose next word is a file it loads, or that say it loads one. */
+const LOADS = /^(?:--(?:import|require|loader|experimental-loader)|-r)(?:=(.*))?$/;
+/** The program is in the command (`-c`, `-e`) or comes on standard input (`-`): the words after it are its arguments. */
+const GIVEN_HERE = /^(?:-[a-z]*c|-p?e|-p|--eval|--print|-)$/;
+
+/**
+ * The files an interpreter given `args` runs: what it loads first and its script; with `--test` every file named. The words
+ * after the script are its arguments, and nothing runs those (w11665).
+ */
+function interpreted(args: readonly string[], inline: boolean): string[] {
+  const out: string[] = [];
+  const all = args.includes('--test');
+  for (let i = 0; i < args.length; i++) {
+    const load = LOADS.exec(args[i]);
+    if (load) {
+      const f = load[1] ?? args[++i] ?? '';
+      if (SCRIPT.test(f)) out.push(f);
+    } else if (inline && GIVEN_HERE.test(args[i])) break;
+    else if (SCRIPT.test(args[i]) && !args[i].startsWith('-')) {
+      out.push(args[i]);
+      if (!all) break;
+    }
+  }
+  return out;
+}
+
 /**
  * The script files a command runs, as written (quotes off): the program of a simple command (`./a.sh`), or a script handed to
  * an interpreter (`python x.py`, `node --import ./t.ts y.ts`, `uv run --with x python3 z.py`). A script only named as an
@@ -34,8 +61,9 @@ const VALUED = /^(?:--(?:with|from|python|project|directory|env-file|signal|kill
  */
 export function scriptsOf(command: string): string[] {
   const out: string[] = [];
-  for (const seg of command.split(/&&|\|\||[;&|\n()]/)) {
-    const words = seg.trim().split(/\s+/).map((w) => w.replace(/^["']|["']$/g, '')).filter(Boolean);
+  const steps = shellSteps(command)?.filter((s) => !s.data && !s.scope).map((s) => s.words);
+  // A command that does not parse is split at its separators and spaces.
+  for (const words of steps ?? command.split(/&&|\|\||[;&|\n()]/).map((seg) => seg.trim().split(/\s+/).map((w) => w.replace(/^["']|["']$/g, '')).filter(Boolean))) {
     let i = 0;
     while (i < words.length && /^\w+=/.test(words[i])) i++;
     // Past wrappers and their options (`timeout 60`, `uv run -q --with pillow`) to the program.
@@ -49,7 +77,7 @@ export function scriptsOf(command: string): string[] {
     if (!program) continue;
     const name = program.replace(/\\/g, '/').split('/').pop()!.replace(/\.exe$/i, '');
     if (SCRIPT.test(program)) out.push(program);
-    else if (INTERPRETER.test(name)) for (const w of words.slice(i + 1)) if (SCRIPT.test(w)) out.push(w);
+    else if (INTERPRETER.test(name)) out.push(...interpreted(words.slice(i + 1), !/^(?:bash|sh|zsh)$/i.test(name)));
   }
   return [...new Set(out)];
 }

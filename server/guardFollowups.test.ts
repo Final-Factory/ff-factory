@@ -1,0 +1,135 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
+import { checkShell, checkShellAsync, type ShellContext } from './guard.ts';
+import { failClosed } from './failClosed.ts';
+import { fanOutRefusal, scriptsOf } from './ghFanOut.ts';
+import { OWNER_ONLY_REPOS } from './githubAuthority.ts';
+import { FROM_INPUT, OUTPUT, shellSteps } from './shellSteps.ts';
+
+const REPOS: Record<string, string> = {
+  'V:/w/ff': 'https://github.com/Final-Factory/ff-factory.git',
+  'V:/w/my ff': 'https://github.com/Final-Factory/ff-factory.git',
+  'V:/w/ffu': 'https://github.com/Final-Factory/ffu.git',
+  'V:/w/my ffu': 'https://github.com/Final-Factory/ffu.git',
+};
+const ctx = (o: Partial<ShellContext> = {}): ShellContext => ({
+  cwd: 'V:/w/ffu',
+  gameRepos: ['https://github.com/example-org/example-game.git'],
+  remotes: (dir) => {
+    const url = REPOS[path.posix.normalize(dir.replace(/\\/g, '/'))];
+    return url ? new Map([['origin', url]]) : undefined;
+  },
+  remoteRefs: (_u, refs) => new Map([[refs[0], 'a'.repeat(40)]]),
+  branch: () => 'feature',
+  env: { TMPDIR: 'V:/w/tmp/ffa-1' },
+  ownerOnly: OWNER_ONLY_REPOS,
+  shell: 'Bash',
+  session: '40ffdeed',
+  ...o,
+});
+const PS = { shell: 'PowerShell' } as const;
+const passes = (cmds: string[], o: Partial<ShellContext> = {}) => assert.deepEqual(cmds.map((c) => [c, checkShell(c, ctx(o))]).filter(([, r]) => r), []);
+const refuses = (cmds: string[], o: Partial<ShellContext> = {}) => assert.deepEqual(cmds.filter((c) => !checkShell(c, ctx(o))), []);
+
+test('w11665 item 1: a command over several lines is one command', () => {
+  refuses(['git push origin \\\n  --delete master', 'git push \\\n origin \\\n :main', 'gh api -X PATCH \\\n  repos/Final-Factory/ff-factory/pulls/5 -f title=x', 'gh pr merge 5 \\\n  -R Final-Factory/ff-factory --squash', 'git pu\\\nsh origin --delete master']);
+  refuses(['git push origin `\n  --delete master', 'gh api -X PATCH `\n  repos/Final-Factory/ff-factory/pulls/5 -f title=x'], PS);
+  passes(['git push \\\n  -u origin \\\n  w1-feature', 'gh pr create \\\n  --base master \\\n  --title "a b" \\\n  --body-file x.md', 'gh pr merge 5 \\\n  -R Final-Factory/ffu --squash', 'echo a \\\n  b\ngit status']);
+  passes(['git push -u origin `\n  w1-feature', 'gh pr merge 5 `\n  -R Final-Factory/ffu --squash'], PS);
+});
+
+test('w11665 item 2: a command with more lookups than the check reads is refused, not thrown', async () => {
+  const many = (n: number) => Array.from({ length: n }, (_, i) => `git -C V:/w/d${i} push origin w1-x`).join('\n');
+  for (const o of [{}, PS]) {
+    assert.match((await checkShellAsync(many(130), ctx({ ...o, remotes: async () => new Map([['origin', REPOS['V:/w/ffu']]]) }))) ?? '', /Split it into several commands/);
+    assert.equal(await checkShellAsync(many(3), ctx({ ...o, remotes: async () => new Map([['origin', REPOS['V:/w/ffu']]]) })), undefined);
+  }
+});
+
+test('w11665 item 3: a folder with a space in its name is judged by its whole path', () => {
+  refuses(['git -C "V:/w/my ffu" push origin --delete master', 'cd "V:/w/my ff" && git push origin HEAD:main', 'cd "V:/w/my ff" && gh pr merge 5 --squash', 'cd "V:/w/my ff" && ff-pr merge']);
+  refuses(['git -C "V:/w/my ffu" push origin --delete master', 'Set-Location "V:/w/my ff"; gh pr merge 5 --squash'], PS);
+  passes(['git -C "V:/w/my ffu" push origin w1-x', 'cd "V:/w/my ffu" && git push origin w1-x', 'cd "V:/w/my ffu" && gh pr merge 5 --squash', 'cd "V:/w/my ffu" && ff-pr merge', 'git -C "V:/w/my ffu" status']);
+  passes(['git -C "V:/w/my ffu" push origin w1-x', 'Set-Location "V:/w/my ffu"; gh pr merge 5 --squash'], PS);
+});
+
+test('w11665 item 4: a variable that may add a flag beside a named repository', () => {
+  refuses(['gh pr edit 5 -R Final-Factory/ffu $X --title y', 'gh pr comment 5 -R Final-Factory/ffu $X --body y', 'gh pr edit 5 -R Final-Factory/ffu "$X" --title y']);
+  refuses(['gh pr edit 5 -R Final-Factory/ffu @X --title y'], PS);
+  passes(['N=5; gh pr edit $N -R Final-Factory/ffu --title y', 'gh pr edit 5 -R Final-Factory/ffu --title "$T" --body-file "$TMPDIR/b.md"', 'gh pr merge $N -R Final-Factory/ffu --squash --match-head-commit $SHA']);
+  passes(['gh pr edit 5 -R Final-Factory/ffu --title "$T"', 'gh pr edit $n -R Final-Factory/ffu --title y'], PS);
+});
+
+test('w11665 item 5: an api call is judged by its own path and method', () => {
+  const bad = [
+    'gh api -H "X-Note: repos/Final-Factory/ffu/pulls/5" -X PATCH repos/Final-Factory/ff-factory/pulls/5 -f title=x',
+    'gh api -X PATCH repos/Final-Factory/ff-factory/pulls/5 -f title="see repos/Final-Factory/ffu/pulls/5"',
+    'gh api -H "X-HTTP-Method-Override: PATCH" repos/Final-Factory/ff-factory/pulls/5',
+    'gh api -X PATCH repos/Final-Factory/ffu/../ff-factory/pulls/5 -f title=x',
+    'gh api -X PATCH repos/Final-Factory/ffu/%2e%2e/ff-factory/pulls/5 -f title=x',
+  ];
+  refuses(bad);
+  refuses(bad, PS);
+  const good = [
+    'gh api -H "Accept: application/vnd.github.raw" repos/Final-Factory/ff-factory/contents/x',
+    'gh api -X PATCH repos/Final-Factory/ffu/pulls/5 -f title="see repos/Final-Factory/ff-factory/pulls/5"',
+    'gh api repos/Final-Factory/ff-factory/compare/main...w1-x --jq .status',
+    'gh api repos/Final-Factory/ff-factory/pulls/5 --jq .title',
+  ];
+  passes(good);
+  passes(good, PS);
+});
+
+test('w11665 item 6: a push whose branches come from its input', () => {
+  refuses(['echo rescue/x | xargs git push origin --delete', 'cat list.txt | xargs -n1 git push origin --delete', 'cat list.txt | xargs -I{} git push origin --delete {}', 'cat list.txt | parallel git push origin --delete']);
+  refuses(['Get-Content list.txt | ForEach-Object { git push origin --delete $_ }'], PS);
+  passes(['ls | xargs git add', 'git push origin --delete w1-feature', 'echo a b | xargs -n1 echo', 'git ls-files -m | xargs git diff --']);
+  passes(['git push origin --delete w1-feature', 'Get-Content list.txt | ForEach-Object { git show $_ }'], PS);
+});
+
+test('w11665 item 7: ending leftovers is for the own session', () => {
+  refuses(['FF_SESSION_ID=deadbeef ff-leftovers end', 'export FF_SESSION_ID=deadbeef; ff-leftovers end', 'env FF_SESSION_ID=deadbeef ff-leftovers end']);
+  refuses(['$env:FF_SESSION_ID = "deadbeef"; ff-leftovers end'], PS);
+  passes(['ff-leftovers end', 'ff-leftovers list && ff-leftovers end', 'FF_SESSION_ID=40ffdeed ff-leftovers end', 'FF_SESSION_ID=deadbeef ff-leftovers list']);
+  passes(['ff-leftovers end', '$env:FF_SESSION_ID = "40ffdeed"; ff-leftovers end'], PS);
+});
+
+test('w11665 item 8: a file a command only names is no script it runs', () => {
+  const read = (f: string) => (/guard\.ts$|jobs\.py$/.test(f) ? 'await Promise.all(xs.map((x) => run(["gh", "api", x])))' : undefined);
+  for (const c of ['node -e "1" server/guard.ts', 'python3 count.py server/guard.ts', 'node --check a.mjs; grep -n x server/guard.ts', 'echo "node server/guard.ts"']) {
+    assert.equal(fanOutRefusal(c, {}, '/w', read), undefined, c);
+  }
+  for (const c of ['python3 jobs.py', 'python3 -u jobs.py a.ts', 'node --import ./guard.ts x.mjs', 'bash -c "python3 jobs.py"']) assert.ok(fanOutRefusal(c, {}, '/w', read), c);
+  assert.deepEqual(scriptsOf('python3 a.py b.py && node --test c.test.ts d.test.ts'), ['a.py', 'c.test.ts', 'd.test.ts']);
+});
+
+test('w11665: shellSteps reads a command as the shell would', () => {
+  const words = (c: string, s?: 'PowerShell') => shellSteps(c, s)?.filter((x) => !x.scope).map((x) => x.words);
+  assert.deepEqual(words('cd "a b" && git  push \\\n o'), [['cd', 'a b'], ['git', 'push', 'o']]);
+  assert.deepEqual(words("cat <<'E'\ngit push\nE\necho x"), [['cat'], ['echo', 'x']]);
+  assert.deepEqual(words('echo "$(git status)"'), [['git', 'status'], ['echo', OUTPUT]]);
+  assert.ok(words('bash -c "git push o"')?.some((w) => w.join(' ') === 'git push o'));
+  assert.ok(words('ls | xargs git push')?.some((w) => w.includes(FROM_INPUT)));
+  assert.deepEqual(words("Set-Location 'a b'; git push `\n o", 'PowerShell'), [['Set-Location', 'a b'], ['git', 'push', 'o']]);
+  assert.equal(shellSteps('echo "open'), undefined);
+});
+
+test('w11665: a check that breaks refuses the call, names the way back and logs no command', async () => {
+  const lines: string[] = [];
+  const broken: HookCallback = async () => {
+    throw new Error('boom in the parser');
+  };
+  const run = (hook: HookCallback, mode?: 'warn' | 'on') =>
+    failClosed('command', hook, mode, (l) => lines.push(l))({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'echo hunter2' } } as never, 'id', { signal: new AbortController().signal });
+  const out = (await run(broken)) as { hookSpecificOutput: { permissionDecision: string; permissionDecisionReason: string } };
+  assert.equal(out.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(out.hookSpecificOutput.permissionDecisionReason, /boom in the parser.*guardErrors.*docs\/worker-fence\.md/s);
+  assert.deepEqual(await run(broken, 'warn'), {}, 'the recovery switch');
+  assert.equal(lines.length, 2);
+  assert.ok(!lines.join().includes('hunter2') && !lines.join().includes('boom'));
+  const deny = { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: 'no' } };
+  assert.equal(await run(async () => deny, 'warn'), deny, 'a refusal stays one under warn');
+  assert.deepEqual(await run(async () => ({})), {});
+});

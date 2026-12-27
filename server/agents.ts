@@ -9818,6 +9818,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         tmpWriteFence: this.cfg.tmpWriteFence ?? 'on',
         // w5920: a slotless worker's cargo build of ffu outside its slots is refused (config ffuSlotFence "warn" is the recovery switch).
         ffuSlotFence: this.cfg.ffuSlotFence ?? 'on',
+        // w11665: a call whose guard hit an error of its own is refused (config guardErrors "warn" is the recovery switch).
+        guardErrors: this.cfg.guardErrors ?? 'on',
         // w8067: a Windows worker's rm -r of a folder holding a junction is refused (config junctionRmFence "warn" is the recovery switch).
         junctionRmFence: this.cfg.junctionRmFence ?? 'on',
         // w3670: it reads the daemon's logs and other non-secret files in that protected folder (server/daemonReads.ts).

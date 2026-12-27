@@ -58,6 +58,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   portalSsh: { machines: { lothdesktop: 'enforce' } },
   tmpWriteFence: 'warn',
   ffuSlotFence: 'warn',
+  guardErrors: 'warn',
   junctionRmFence: 'warn',
   opsReadOnlyGuard: 'off',
   lostCheckIns: 'warn',

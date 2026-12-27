@@ -1249,6 +1249,28 @@ Before the switch, w6050 replayed 13 real temp writes from workers' transcripts 
 commands that read a temp folder through the parser. All 13 writes were seen and none of the 28 reads was refused
 (server/tmpWriteFence.test.ts, "real temp writes").
 
+## An error in the guard itself (w11665)
+
+Claude Code lets a tool call go ahead when its PreToolUse hook throws. So a worker's guards (the command guard, a standing
+worker's guard and the GitHub spend check) run inside `failClosed` (`server/failClosed.ts`): their own error refuses that call.
+The refusal gives the error, says to send the call again and then in a simpler form, and names the switch below. The daemon log
+gets `w11665 <check> check error on <tool> (refused): <error type> <where in the code>`, never the command or the message.
+
+**The way back, which needs nobody at the machine and no deploy:** config `guardErrors`, an owner's key (`set_app_config` or
+the portal's settings).
+
+- `"on"` (unset) refuses a call whose check broke.
+- `"warn"` lets it through with the log line. What a working check refuses stays refused.
+
+The portal sends the mode in each worker's launch spec, so a change reaches a worker at its next turn. Every tool that is not
+judged by a broken check, and every worker's plain message, still works, so a worker can end its turn and say what broke.
+
+- **Not the SDK's `onFailure: 'block'`:** it gives the worker no text, so no way back, and a Claude Code that does not know it
+  refuses to start.
+- **A hook that hangs** blocks the call at its time limit already.
+- **An error the guard handles itself** (the temp write fence above, an unreadable remote) keeps its own rule.
+- **Not covered:** the unity editor's gate and the orchestrators' and operations worker's hooks.
+
 ## Own temp folder only (w11505, every OS)
 
 lothsahn asked that a worker's temp files go in one folder, `<root>/tmp/ffa-<first 8 of its session id>`, and that a write to

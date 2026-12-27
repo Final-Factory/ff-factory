@@ -189,6 +189,8 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // workers then only warn after the run), and an older portal never sends it (launch.ts then reads it as warn).
 // w5920 (no bump): `ffuSlotFence` ('warn' | 'on') on the launch spec's guard, optional; an older daemon ignores it (its workers
 // then only get w5885's note after the run), and an older portal never sends it (launch.ts then reads it as warn).
+// w11665 (no bump): `guardErrors` ('warn' | 'on') on the launch spec's guard, optional; an older daemon ignores it (a call
+// whose guard throws goes ahead there), and an older portal never sends it (launch.ts then refuses such a call).
 // w6266 (no bump): the 'junctionRm' signal { line } (a Windows worker's junction rm warning); an older portal re-emits it with no
 // listener, and an older daemon or host never sends it.
 // w6727 (no bump): `steam_start` / `steam_start_result` and `steamStart` in the hello, optional; the portal sends steam_start only
@@ -377,7 +379,7 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w11640 (no bump): `ffu_slots_clear` (portal to daemon) and its answer `ffu_slots_cleared`: machine_cleanup's ffu_slots. A new message, not
 // a field of `cleanup_now`, so that an older daemon ignores it and removes nothing (the call times out and says so) instead of running a
 // whole pass; an older portal never sends it.
-const DECIDED = { protocol: 9, fingerprint: 'd579f2f9d59ee1bc' };
+const DECIDED = { protocol: 9, fingerprint: 'f76ced75142e2a4b' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
