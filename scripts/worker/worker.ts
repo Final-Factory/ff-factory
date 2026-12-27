@@ -3172,7 +3172,7 @@ export interface UpdateFlags {
   editorGitPackages?: 'off' | 'warn' | 'on';
   /** w5616 (stage 3 of w5544): daemon.json slotFence: warn logs each change in the root folders the per-slot fence would close to every sandbox worker, whoever made it, refusing nothing; on is the enforcing fence (not built yet: the daemon runs it as warn); off (the default) stops the watch. macOS and Linux take effect, any OS writes it (docs/worker-fence.md "Per-slot fence"). */
   slotFence?: 'off' | 'warn' | 'on';
-  /** w11505: daemon.json ownTemp: each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
+  /** w11505: daemon.json ownTemp: each worker writes temp files only in its own folder <root>/tmp/ffa-<id> (docs/worker-fence.md "Own temp folder only"). warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the temp root takes no new file or folder from a worker, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write to another folder in the temp root is refused with the right folder named; off (the default) is the way back. It applies to workers started after it. */
   ownTemp?: 'off' | 'warn' | 'on';
   /** w11556: one project's rules, merged into daemon.json childRuleModes (shared/projectRules.ts); every OS. Unset: carried. */
   projectRules?: string;
@@ -5877,8 +5877,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              the default and the way back, stops the watch; daemon.json slotFence; send on only with a person's go;
              default: as daemon.json has it, off if it has none)
             [--own-temp off|warn|on] (w11505, every OS: each worker writes temp files only in its own folder <root>/tmp/ffa-<id>;
-             warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the worker
-             starts under a write-restricted token, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write
+             warn logs what on would refuse and the hourly temp audit counts it, refusing nothing; on refuses it: on Windows the temp root
+             takes no new file or folder from a worker, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write
              to another folder in the temp root is refused with the right folder named; off, the default, is the way back; applies to
              workers started after it; daemon.json ownTemp; default: as daemon.json has it, off if it has none)
             [--project-rules <project>:fence=<off|warn|on>+github=<off|warn|on>] (w11556, every OS: one connected project's own rules on

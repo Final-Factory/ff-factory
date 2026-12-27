@@ -61,8 +61,8 @@ import { childExtraReadBack, ensureDaemonOnlyDirs, ensureReadBackDirs, judgeRead
 import { FENCE_READ_ALLOW, fenceRootReadBack } from '../server/daemonReads.ts';
 import { TRANSCRIPTS, linkTranscripts, transcriptsLinked } from './transcriptLock.ts';
 import { decideStoreLock, storeLockLine, watchStore, type StoreLockDecision } from './storeLock.ts';
-import { isOwnTempCommand, isOwnTempDir, ownTempLine, ownTempMode } from './ownTemp.ts';
-import { ownTempHelper, type OwnTempFence } from './ownTempWin.ts';
+import { isOwnTempDir, ownTempLine, ownTempMode } from './ownTemp.ts';
+import { OWN_TEMP_REMAKE_MS, TEMP_LOCK_RETRY_MS, applyTempRootLock, remakeOwnTemp, sharedTempDirs, tempRootLockMode } from './tempRootLock.ts';
 import { TEMP_AUDIT_MS, auditPlaces, tempAudit } from './tempAudit.ts';
 import { ROOT_AUDIT_MS, SandboxRootAudit, applySandboxRootLock, inMadeFolders, sandboxRootMode, type SandboxRootMode } from './sandboxRootLock.ts';
 import { installMktempShim } from './mktempShim.ts';
@@ -8745,8 +8745,8 @@ export class Daemon {
     const slotOwn = this.lockEnvFor(spec.sandbox);
     const tempEnv = this.agentTempEnv(info.id, !!spec.sandbox);
     void labelTempFolder(tempEnv.TMPDIR, info.id, scopeOf(this.cfg));
-    const ot = this.ownTempSpec(!!spec.sandbox, tempEnv.TMPDIR ?? tempEnv.TMP, fence, spec.cwd);
-    const launch: LaunchSpec = { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(ot.fence ? { fence: ot.fence } : {}), ...(ot.ownTemp ? { ownTemp: ot.ownTemp } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...tempEnv, ...ot.env, ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && (this.cfg.ffuCacheShare === 'on' || this.cfg.ffuCacheShare === 'cargo') ? { [FFU_CACHE_SHARE_VAR]: this.cfg.ffuCacheShare } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...(agyExecutable ? { [AGY_PATH_ENV]: agyExecutable } : {}), ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
+    const ot = this.ownTempSpec(!!spec.sandbox, tempEnv.TMPDIR ?? tempEnv.TMP, fence);
+    const launch: LaunchSpec = { ...spec, ...lock, stdioMcp: this.stdioMcpFor(spec), claudeExecutable, ...(ot.fence ? { fence: ot.fence } : {}), ...(low?.transcripts ? { transcriptLabels: true } : {}), env: { ...withoutMaxEvents(spec.env, !!spec.sandbox), ...ghMachine, ...uv, ...slotOwn, ...(fence ? fenceEnv(fence) : {}), ...tempEnv, ...ot.env, ...(maxFile ? { FF_MAX_EVENTS: maxFile } : {}), ...slot, ...this.rpcEnv(info.id, spec.sandbox), [DAEMON_SCOPE_ENV]: this.cfg.project ?? 'hub', FF_CLEANUP_FACTS: cleanupFactsFile(appDirOfConfig(this.cfg)), ...(spec.sandbox && ffuLeaseOn(this.cfg.ffuSlotLease) ? { [FFU_SLOT_LEASE_VAR]: 'on' } : {}), ...(spec.sandbox && (this.cfg.ffuCacheShare === 'on' || this.cfg.ffuCacheShare === 'cargo') ? { [FFU_CACHE_SHARE_VAR]: this.cfg.ffuCacheShare } : {}), [TAKE_SWEEP_VAR]: takeSweepModeOf(this.cfg), [ADMISSION_VAR]: admissionModeOf(this.cfg), ...app, ...NO_CLAUDE_UPDATES, ...(claudeExecutable ? { [AGENT_CLAUDE_ENV]: claudeExecutable } : {}), ...lowVars, ...(agyExecutable ? { [AGY_PATH_ENV]: agyExecutable } : {}), ...ghOwn, ...groups, ...history, ...workerSshSpecEnv(this.cfg.workerSsh) } };
     // w11548: the last look, after everything above that builds it: no run of a project's light child leaves without its fence.
     if (!look && fencesAll(this.cfg) && !carriesFence(launch, !!low, process.platform)) throw new Error(`agent ${info.id} was not started: a project's agents run only inside the worker fence, and this start carries none (w11548)`);
     if (!look && fencesAll(this.cfg)) {
@@ -9201,22 +9201,28 @@ export class Daemon {
   private slotNoLayerLogged = false;
   private slotNotEnforcedLogged = false;
   private slotGateMade = new Set<string>();
-  /** Only a real daemon (no test session factory, pool or run) builds the launcher and reads the machine's temp folders. */
+  /** Only a real daemon (no test session factory, pool or run) reads the machine's temp folders. */
   private realRun = false;
-  /** w11505: the Windows launcher's exe, built at the start while ownTemp is wanted; undefined until it is, or when it cannot be. */
-  private ownTempExe?: string;
   private startOwnTemp(): void {
     const mode = ownTempMode(this.cfg.ownTemp);
     const line = ownTempLine(mode);
     if (line) log(line);
     if (mode === 'off' || !this.realRun) return;
-    if (process.platform === 'win32')
-      void ownTempHelper(appDirOfConfig(this.cfg), log)
-        .then((exe) => {
-          this.ownTempExe = exe;
-          if (exe) log(`own temp: the launcher is ready (${path.basename(exe)})`);
-        })
-        .catch((e) => log(`own temp: the launcher could not be built: ${(e as Error).message}`));
+    // In a closed temp root no worker can make a folder that is gone (its own, or a shared one the clean-up took), so the daemon does.
+    if (process.platform === 'win32' && this.tempRootLock().mode === 'on') {
+      const own = () => [...this.entries].filter(([, e]) => e.s.live && e.spec?.sandbox).map(([id]) => [sessionTempDir(agentTempRoot(this.cfg.tempDir), id), id] as const);
+      const failed = new Set<string>();
+      const again = () => {
+        const ids = new Map(own());
+        const shared = this.cfg.tempDir ? sharedTempDirs(this.cfg.tempDir) : [];
+        void remakeOwnTemp([...ids.keys(), ...shared], log, async (d) => void (ids.has(d) && (await labelTempFolder(d, ids.get(d)!, scopeOf(this.cfg)))), failed);
+        if (this.tempLockFailedAt && Date.now() - this.tempLockFailedAt >= TEMP_LOCK_RETRY_MS) {
+          this.tempLockFailedAt = 0;
+          void this.lockTempRoot().catch((e: Error) => log(`own temp: WARNING: ${e.message}`));
+        }
+      };
+      this.timers.push(setInterval(this.timerFn('ownTempRemake', again), OWN_TEMP_REMAKE_MS));
+    }
     const look = () =>
       void tempAudit({
         mode,
@@ -9257,6 +9263,31 @@ export class Daemon {
       reach: async (w) => (node ? this.lowReach(node, w, 'the check of the sandboxes root') : { ok: false, why: 'no Low node copy' }),
       log,
     });
+  }
+  private tempRootLock(): ReturnType<typeof tempRootLockMode> {
+    return tempRootLockMode(this.cfg.ownTemp, { fencesAll: fencesAll(this.cfg) });
+  }
+  /** When the temp root's lock last failed to hold under "on"; 0 while it holds or a try runs. */
+  private tempLockFailedAt = 0;
+  /** w11505: the label of the worker temp root, after the same setup; it acts at once on workers that already run. */
+  private async lockTempRoot(): Promise<void> {
+    const tempRoot = this.cfg.tempDir;
+    if (!tempRoot) return;
+    const { mode, why } = this.tempRootLock();
+    if (why) log(`own temp: on is set, but ${why}, so Windows itself refuses nothing here; the guard does`);
+    if (!this.low) {
+      if (mode === 'on') log('own temp: workers do not run at Low here, so Windows itself refuses nothing; the guard does');
+      return;
+    }
+    const node = mode === 'on' ? await this.lowMakeAsync(process.execPath) : undefined;
+    const held = await applyTempRootLock({
+      mode,
+      tempRoot,
+      exec: (cmd, args, o) => run(cmd, args, { timeoutMs: o?.timeoutMs ?? 60_000 }),
+      reach: async (w) => (node ? this.lowReach(node, w, 'the check of the temp root') : { ok: false, why: 'no Low node copy' }),
+      log,
+    });
+    if (mode === 'on' && !held) this.tempLockFailedAt = Date.now();
   }
   /** w11592: the label of `<root>\ffu-sandboxes`, after the same setup. */
   private async lockFfuSlots(): Promise<void> {
@@ -9300,14 +9331,12 @@ export class Daemon {
   }
 
   /** w11505: what `ownTemp` adds to a sandbox agent's spec, given the temp folder its environment names. */
-  private ownTempSpec(sandbox: boolean, temp: string | undefined, fence: WorkerFence | undefined, cwd?: string): { env: Record<string, string>; fence?: WorkerFence; ownTemp?: OwnTempFence } {
+  private ownTempSpec(sandbox: boolean, temp: string | undefined, fence: WorkerFence | undefined): { env: Record<string, string>; fence?: WorkerFence } {
     const mode = sandbox ? ownTempMode(this.cfg.ownTemp) : 'off';
     if (mode === 'off' || !isOwnTempDir(temp, this.cfg.tempDir)) return { env: {}, ...(fence ? { fence } : {}) };
-    if (mode === 'on' && process.platform === 'win32' && !this.ownTempExe) log(`own temp: ${path.basename(temp!)} starts without the fence: the launcher is not built (yet)`);
     return {
       env: { [OWN_TEMP_VAR]: mode },
       ...(fence ? { fence: mode === 'on' && process.platform === 'darwin' ? { ...fence, darwinTempClosed: true } : fence } : {}),
-      ...(mode === 'on' && this.ownTempExe ? { ownTemp: { exe: this.ownTempExe, tempRoot: this.cfg.tempDir!, own: temp!, ...(cwd ? { sandbox: cwd } : {}), low: !!this.low } } : {}),
     };
   }
 
@@ -10051,7 +10080,9 @@ export class Daemon {
           void this.lockSandboxRoot()
             .catch((e: Error) => log(`sandbox root lock: WARNING: ${e.message}`))
             .then(() => this.lockFfuSlots())
-            .catch((e: Error) => log(`ffu slots lock: WARNING: ${e.message}`));
+            .catch((e: Error) => log(`ffu slots lock: WARNING: ${e.message}`))
+            .then(() => this.lockTempRoot())
+            .catch((e: Error) => log(`own temp: WARNING: ${e.message}`));
         }
         else if (this.fence.state.state === 'setting_up') await this.lowJoin();
       }
@@ -11270,11 +11301,7 @@ export class Daemon {
     if (!this.hosted) return undefined;
     try {
       const procs = await this.procs();
-      const below = procs.filter((p) => p.ppid === hostPid && p.pid !== hostPid).flatMap((c) => {
-        // w11505: behind the own-temp launcher the claude is the launcher's child.
-        const roots = isOwnTempCommand(c.cmd) ? procs.filter((p) => p.ppid === c.pid && p.pid !== c.pid) : [c];
-        return roots.flatMap((r) => treeOf(r.pid, procs).slice(1));
-      });
+      const below = procs.filter((p) => p.ppid === hostPid && p.pid !== hostPid).flatMap((c) => treeOf(c.pid, procs).slice(1));
       if (!below.length) return new Map();
       const facts = await inspectProcs(machinePlatformOf(process.platform), [...new Set(below)]);
       return new Map(facts.filter((f) => f.cpuMs !== undefined).map((f) => [`${f.pid}@${f.startedAt ?? ''}`, f.cpuMs!]));
