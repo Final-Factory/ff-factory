@@ -398,6 +398,15 @@ export function lowEditorFenceIn(fence: LowEditorFence, home: string): LowEditor
 /** A Seatbelt profile that refuses nothing and reports what `profile` would refuse: each `(deny <op>` becomes `(allow <op> (with report)` (w5630, warn-only). */
 export const warnOnlyProfile = (profile: string) => profile.replace(/\(deny ([a-z*-]+(?: [a-z*-]+)*)/g, '(allow $1 (with report)');
 
+/** Whether an editor of this fence getter is a Low one; one that is held (the getter throws, w11732) will be, once it starts. */
+export function lowFenceWanted(fence?: () => EditorFence | undefined): boolean {
+  try {
+    return isLowFence(fence?.());
+  } catch {
+    return true;
+  }
+}
+
 /** The fenced editor binary: `<unityDir>\<version>\Unity.exe` for an install's `<base>\<version>\Editor\Unity.exe`; undefined when `bin` is not shaped so or the junction lacks it. */
 export function fencedEditorBin(bin: string, unityDir: string, exists: (p: string) => boolean): string | undefined {
   const w = path.win32;
@@ -713,7 +722,7 @@ export class MacUnity {
 
   /** w6412: whether this editor starts at Low integrity (a Windows Low fence the daemon has now). */
   private lowFenced(): boolean {
-    return this.platform === 'win32' && isLowFence(this.fence?.());
+    return this.platform === 'win32' && lowFenceWanted(this.fence);
   }
 
   /**
@@ -860,10 +869,13 @@ export class MacUnity {
       this.fenced = { on: true, ...(fullEnv ? { fullEnv: true } : {}) };
       usedFence = fence;
       if (!fullEnv && this.d.bridgeUpSince) this.bootChecking = this.bootCheck(gen, launchedAt, minimal);
+    } else if (fence) {
+      // A fence the editor cannot use (no junction for its version, a unity_path not shaped <version>\Editor\Unity.exe). w11732:
+      // held, as agents are: the version is the project's own ProjectVersion.txt, which a worker writes.
+      const why = !fencedBin ? `no junction under ${fence.unityDir} for ${bin} (the daemon makes them when it starts)` : 'no fenced launcher here';
+      throw new Error(`${why}; sandbox editors are held, never started outside the worker fence (w11732); machine_update editor_fence false starts them outside it`);
     } else {
-      // A fence the editor cannot use (no junction for its version, a unity_path not shaped <version>\Editor\Unity.exe):
-      // it starts unfenced, as agents do when their fence cannot be set up, and says so.
-      this.fenced = fence ? { on: false, why: !fencedBin ? `no junction under ${fence.unityDir} for ${bin}` : 'no fenced launcher here' } : undefined;
+      this.fenced = undefined;
       pid = await this.d.launch(bin, args, this.repo, env);
     }
     if (!(fence && fencedBin && this.d.launchFenced)) await this.prepareGitPackages(undefined, env, false);
