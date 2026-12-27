@@ -114,6 +114,7 @@ import type { Unlock } from '../server/renameAway.ts';
 import { closedPackStore, closedTempPackMode, closedTempPackModeLine, packClosedTemp, packStore, type PackMemo } from './closedTempPack.ts';
 import { ownGit, pushesTo } from './ownPush.ts';
 import { sweepTestRepos, testReposMode, testReposModeLine, type TestRepoMemo } from './testReposAside.ts';
+import { ClosedSince } from './closedSince.ts';
 import { ClosedKeptLog, NOT_CLOSED_AFTER_MS, notClosedWhy, perWorkerFolder, workerFolderOf, type Kept } from './closedKeptLog.ts';
 import { CLONE_NOTE, pausedClonesMode, pausedClonesModeLine, restoreClones, sweepPausedClones, type CloneMemo } from './pausedClones.ts';
 import { SandboxPool, agentLimitRefusal, hasLibrary, librarySource, realPoolDeps, type PoolDeps } from './sandboxes.ts';
@@ -167,7 +168,7 @@ import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
 import { cargoFloorGB } from '../shared/capacity.ts';
-import { CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLogOffLoop, staleAtOffLoop, passMarkerOffLoop, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, within as pathIn } from '../server/cleanup.ts';
+import { CLOSED_LATELY, CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLogOffLoop, staleAtOffLoop, passMarkerOffLoop, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, within as pathIn } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { type RescueRefusals, leftOutText } from './rescueRefusal.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
@@ -1628,6 +1629,8 @@ export class Daemon {
   private mediumUvPruner?: UvCachePruner;
   /** Sweeps a stopped worker's temp folder (server/sessionSweep.ts, w913). */
   private readonly sweeper: SessionSweeper;
+  /** w11194: since when each worker counts as closed (machine/closedSince.ts). */
+  private closedSince = new ClosedSince();
   /**
    * Sessions here that a request still waits for, as the portal last said (welcome, `resumable`; server/resumable.ts, w1097):
    * their temp folders stay while they are stopped. A portal from before w1097 sends none, and the sweep works as before.
@@ -3657,12 +3660,17 @@ export class Daemon {
       mediumTempRoot: () => this.mediumFolders().tempRoot,
       // w11545: stale output on dry-run: a stopped worker's folder stays, by this sweep too.
       ready: () => this.welcomed && !this.workerTempsKept(),
-      sessions: () => [...this.entries.values()].map((e) => ({ id: e.s.info.id, live: e.s.live, resumable: this.resumable.has(e.s.info.id) })),
+      sessions: () => [...this.entries.values()].map((e) => ({ id: e.s.info.id, live: e.s.live, resumable: this.sessionWaits(e.s.info.id) })),
+      // w11194: asked again right before each delete.
+      busyNow: (id) => this.notClosedNow(id) ?? this.closedLately(id),
       dirOf: (id) => this.sessionTemp(id),
       guard: () => this.cleanupGuard(),
       procs: () => this.procs(),
       self: () => [process.pid, process.ppid],
-      settings: () => sweepSettings(cfg.sessionSweep),
+      settings: () => {
+        const s = sweepSettings(cfg.sessionSweep);
+        return { ...s, quietMin: Math.max(s.quietMin, this.closedMinutes()) }; // w11194: one wait for a closed worker's files, by every sweep
+      },
       log,
     });
     // w6314: a prune inside the shared-lock folders (the shared uv seed) is the daemon's own write for the warn watch.
@@ -3729,7 +3737,7 @@ export class Daemon {
             await this.sweepTestRepos(opts.dryRun);
             passOpts.step?.('closed workers\' temp folders to pack', kept, soFar());
             before.push(...(await this.packClosedTemp(low, opts.dryRun)));
-            if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.sessionClosed(id), log), [sessionGitParent(this.cfg.root)]);
+            if (!opts.dryRun && process.platform === 'win32' && this.cfg.root && this.welcomed && this.owners) await this.sharedWrite(() => sweepSessionGits(this.cfg.root!, (id) => this.closedLongEnough(id), log), [sessionGitParent(this.cfg.root)]);
           }
         } finally {
           this.dryPass = false;
@@ -3787,6 +3795,7 @@ export class Daemon {
                 finished: this.finishedSessionDirs(),
                 // Stopped workers whose requests all closed: their whole folder goes (w3656).
                 closed: this.closedSessionDirs(),
+                closedLately: this.closedLatelyDirs(),
                 saidDone: this.erasedSessionDirs(),
                 published: readPublished(publishedFile(appDirOfConfig(this.cfg))),
                 // The timed runner's folders stay while one of its runs is in flight (w3502).
@@ -3817,6 +3826,7 @@ export class Daemon {
                 scope: 'cargo-cap',
                 skipFfuSlots: runnerFirstSettings(this.cfg).ffuFirstSweepMode === 'on',
                 closed: this.closedSessionDirs(),
+                closedLately: this.closedLatelyDirs(),
                 saidDone: this.erasedSessionDirs(),
                 ffuSized: this.ffuSized,
                 repoCache,
@@ -4032,7 +4042,7 @@ export class Daemon {
       return v && v.free < passLineBytes({ softFreeGB: this.cleanupSettings.softFreeGB, ...this.ffuRoom() }, v.total);
     };
     const cmds = async () => (await (this.freshProcs ?? this.procs)()).map((p) => p.cmd);
-    return anyBusyNow((it) => this.saidDoneBusyNow(it), ...(shared ? [playerCache] : []), ...(this.cfg.root ? [small] : []), sceneArchiveBusyNow(short, cmds, () => workerSceneArchives(staleOutputSettings(this.cleanupSettings.staleOutput)) === 'on'), runnerBusyNow(() => (this.freshProcs ?? this.procs)().catch(() => undefined), Date.now, undefined, () => procPlaces()), runnerTargetLinksNow(this.cfg.root, { playerCache: shared }), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
+    return anyBusyNow((it) => this.saidDoneBusyNow(it), async (it) => this.workerBusyNow(it), ...(shared ? [playerCache] : []), ...(this.cfg.root ? [small] : []), sceneArchiveBusyNow(short, cmds, () => workerSceneArchives(staleOutputSettings(this.cleanupSettings.staleOutput)) === 'on'), runnerBusyNow(() => (this.freshProcs ?? this.procs)().catch(() => undefined), Date.now, undefined, () => procPlaces()), runnerTargetLinksNow(this.cfg.root, { playerCache: shared }), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
   }
 
   /** The free space of the sandbox drive, by the same volume the portal's placement judges (the pool's disk check). */
@@ -4748,12 +4758,24 @@ export class Daemon {
   /** What reads the repositories in a removed worker's temp folder; a test names another. */
   private tempGit: GitRun | undefined;
 
-  private async removeSessionTemp(id: string, temp: string, erase: boolean, by: string): Promise<void> {
+  /**
+   * w11194: what still waits for a worker the portal removes, or undefined: its files outside repositories go unlooked at, so
+   * they stay then. Not mayReturn: a standing agent, always in that list, is removed for good.
+   */
+  private removalWaits(id: string): string | undefined {
+    if (this.owners?.[id]) return 'its worker is on a request that is not closed';
+    if (this.wakes.has(id)) return 'its worker has a check-in set';
+    if (this.heldByPeer(id)) return 'the other daemon on this root holds its worker';
+    return undefined;
+  }
+
+  private async removeSessionTemp(id: string, temp: string, erase: boolean, by: string, waits?: string): Promise<void> {
     const f = { path: temp, whose: id, by };
     const kept = (why: string) => this.deleteLog.kept({ ...f, why });
     try {
       if (!fs.existsSync(temp)) return;
       if (this.workerTempsKept()) return kept('the clean-up of stale output is on dry-run, which keeps every worker\'s temp folder');
+      if (waits) return kept(waits);
       const last = await lastCommits(temp, this.tempGit);
       let checked = 'nothing: its worker said DONE itself and its requests are closed (w11194)';
       if (!erase) {
@@ -4778,6 +4800,8 @@ export class Daemon {
       // Its place is looked at again: the checks took time (w11566).
       const out = linkedProblem(temp, path.dirname(temp));
       if (out) return kept(out);
+      const back = this.sessionLive(id) ? 'its worker runs again' : this.removalWaits(id); // w11194: and so is its worker
+      if (back) return kept(back);
       await (workersReach(temp) ? removeTree(temp) : fs.promises.rm(temp, { recursive: true, force: true, maxRetries: 2 }));
       if (fs.existsSync(temp)) return kept(`its delete left part of it (${checked})`);
       this.deleteLog.deleted({ ...f, checked, last });
@@ -4826,7 +4850,7 @@ export class Daemon {
   private finishedSessionDirs(): string[] {
     if (!this.welcomed || !this.owners) return [];
     const owners = this.owners;
-    return [...this.resumableOwn].filter((id) => !owners[id] && !this.sessionLive(id) && !this.heldByPeer(id)).flatMap((id) => this.sessionTemps(id));
+    return [...this.resumableOwn].filter((id) => !owners[id] && !this.sessionLive(id) && !this.heldByPeer(id) && !this.mayStartAgain(id)).flatMap((id) => this.sessionTemps(id));
   }
 
   /**
@@ -4851,6 +4875,66 @@ export class Daemon {
     });
   }
 
+  /** w11194: those of closedSessionDirs whose worker counts as closed for less than closedSessionMinutes. */
+  private closedLatelyDirs(): string[] {
+    this.noteClosed();
+    return this.closedSessionDirs().filter((d) => this.closedLately(path.basename(d).replace(/^ffa-/i, '')));
+  }
+
+  /** w11194: tells closedSince who counts as closed now. Each half minute, at each word of the portal, and before a plan. */
+  private noteClosed(): void {
+    this.closedSince.note([...new Set([...this.portalSessions, ...this.entries.keys(), ...(this.rootPeers.view()?.known ?? [])])].filter((id) => this.sessionClosed(id)));
+  }
+
+  private closedMinutes(): number {
+    return runnerFirstSettings(this.cfg).closedSessionMinutes || 15;
+  }
+
+  /** w11194: why the wait of a closed worker's folder is not over, counted from when this daemon first saw it closed; or undefined. */
+  private closedLately(id: string): string | undefined {
+    const mins = this.closedMinutes();
+    return this.closedSince.closedMs(id) >= mins * 60_000 ? undefined : `${CLOSED_LATELY} ${mins} min`;
+  }
+
+  /** w11194: sessionClosed, and for as long as its folder must wait. */
+  private closedLongEnough(id: string): boolean {
+    return this.sessionClosed(id) && !this.closedLately(id);
+  }
+
+  /** w11194: a queued message or a cut-off turn may start `id` again. Not a standing agent, which is always in that list. */
+  private mayStartAgain(id: string): boolean {
+    return this.mayReturn?.has(id) !== false && this.entries.get(id)?.s.info.kind !== 'standing';
+  }
+
+  /** w11194: whether something still waits for worker `id`, by the portal's last word and the other daemon's, or that word is missing. */
+  private sessionWaits(id: string): boolean {
+    return this.resumable.has(id) || !this.owners || !!this.owners[id] || this.wakes.has(id) || this.mayReturn?.has(id) !== false || this.heldByPeer(id);
+  }
+
+  /** w11194: why worker `id` is not closed at this moment, over a link that is up, or undefined. Asked right before a delete. */
+  private notClosedNow(id: string): string | undefined {
+    return this.sessionNotClosed(id) ?? (this.sessionClosed(id) ? undefined : 'it may come back');
+  }
+
+  /**
+   * w11194: the last question before anything in a worker's temp folder goes, asked before its rename and again after it: a pass
+   * takes minutes to an hour, and its plan and guard are from its start. What a rule takes from a running or waiting worker by
+   * design (CleanupItem.inSession: rebuildable caches) is not asked, but for the bulk of one that was finished.
+   */
+  private workerBusyNow(it: CleanupItem): string | undefined {
+    if (it.saidDone) return undefined; // saidDoneBusyNow's
+    const id = workerFolderOf(it.path, this.agentTempRoots())?.id;
+    if (!id) return undefined;
+    if (it.rule === 'closed-session-temp') return this.notClosedNow(id) ?? this.closedLately(id);
+    if (it.rule === 'finished-session-bulk') return this.sessionClosed(id) || this.finishedSessionDirs().some((d) => path.basename(d).toLowerCase() === `ffa-${id}`.toLowerCase()) ? undefined : 'its worker is back, or something waits for it';
+    if (it.inSession) return undefined;
+    if (!this.welcomed || this.rootPeers.view()?.unknown) return 'the portal does not say which workers may come back';
+    if (!this.portalKnows(id)) return unknownWorkerWhy(id);
+    if (this.sessionLive(id)) return 'its worker runs';
+    if (this.resumable.has(id) || this.owners?.[id] || this.wakes.has(id) || this.mayStartAgain(id) || this.heldByPeer(id)) return 'its worker may come back';
+    return undefined;
+  }
+
   /** w11194: those of closedSessionDirs (so of workers this portal knows, w11545) that go with no check for unsaved work: the portal says so now, and nothing may bring the worker back. */
   private erasedSessionDirs(): string[] {
     if (!this.saidDone.size) return [];
@@ -4867,7 +4951,7 @@ export class Daemon {
     if (!it.saidDone) return undefined;
     const of = workerFolderOf(it.path, this.agentTempRoots());
     if (!of) return 'it is in no temp folder of a worker';
-    const why = this.notErasable(of.id);
+    const why = this.notErasable(of.id) ?? this.closedLately(of.id);
     if (why) return why;
     const cmds = async () => (await (this.freshProcs ?? this.procs)()).map((p) => p.cmd);
     return (it.movedTo ? await procNaming(await cmds(), it.path) : undefined) ?? (await this.folderUser(it.movedTo ?? it.path))
@@ -4940,9 +5024,9 @@ export class Daemon {
     return undefined;
   }
 
-  /** Worker `id` is known to the portal (w11545), stopped, not resumable, and on no request that has not closed (w3656); false before the portal's welcome. */
+  /** Worker `id` is known to the portal (w11545), stopped, not resumable, with no check-in, queued message or cut-off turn (w11194), and on no request that has not closed (w3656); false before the portal's welcome. */
   private sessionClosed(id: string): boolean {
-    return this.welcomed && !!this.owners && this.portalKnows(id) && !this.owners[id] && !this.resumable.has(id) && !this.sessionLive(id) && !this.heldByPeer(id) && !this.hostSessions.get(id)?.hostRunning;
+    return this.welcomed && !!this.owners && this.portalKnows(id) && !this.owners[id] && !this.resumable.has(id) && !this.wakes.has(id) && this.mayReturn?.has(id) === false && !this.sessionLive(id) && !this.heldByPeer(id) && !this.hostSessions.get(id)?.hostRunning;
   }
 
   /**
@@ -4954,7 +5038,7 @@ export class Daemon {
     if (process.platform !== 'win32' || !this.welcomed || !this.owners) return;
     const stray = gitBashStrayRoot(agentTempRoot(this.cfg.tempDir));
     if (!stray || !fs.existsSync(stray)) return;
-    const r = await sweepGitBashStray(stray, gitBashStrayTop(stray), (id) => this.sessionClosed(id), dryRun, this.borrowers).catch((e) => {
+    const r = await sweepGitBashStray(stray, gitBashStrayTop(stray), (id) => this.closedLongEnough(id), dryRun, this.borrowers).catch((e) => {
       log(`clean-up: the stray temp folder ${stray} could not be read: ${(e as Error).message}`);
       return undefined;
     });
@@ -5020,7 +5104,7 @@ export class Daemon {
       root,
       tempRoots: this.agentTempRoots(),
       closed: this.closedSessionDirs(),
-      still: (dir) => this.sessionClosed(path.basename(dir).replace(/^ffa-/i, '')),
+      still: (dir) => this.closedLongEnough(path.basename(dir).replace(/^ffa-/i, '')),
       user: (dir) => this.folderUser(dir),
       guard: (dir) => neverDelete(dir, this.cleanupGuard()),
       log: (line) => log(`clean-up: ${line} (w11265)`),
@@ -5062,7 +5146,7 @@ export class Daemon {
       tempRoots: this.agentTempRoots(),
       closed: this.closedSessionDirs().filter((d) => this.notErasable(idOf(d))),
       low,
-      still: (dir) => this.sessionClosed(idOf(dir)),
+      still: (dir) => this.closedLongEnough(idOf(dir)),
       user: (dir) => readPlain(() => this.folderUser(dir)),
       guard: (dir) => readPlain(() => neverDelete(dir, this.cleanupGuard())),
       borrowers: readsPlain(this.borrowers),
@@ -5099,7 +5183,7 @@ export class Daemon {
       // w11194: a said-DONE worker's folder is erased, so no work of its is judged or pushed first.
       closed: this.closedSessionDirs().filter((d) => this.notErasable(idOf(d))),
       low,
-      still: (dir) => this.sessionClosed(idOf(dir)),
+      still: (dir) => this.closedLongEnough(idOf(dir)),
       user: (dir) => readPlain(() => this.folderUser(dir)),
       guard: (dir) => readPlain(() => neverDelete(dir, this.cleanupGuard())),
       ...(this.unlock ? { unlock: this.unlock } : {}),
@@ -6122,7 +6206,7 @@ export class Daemon {
       this.timers.push(setTimeout(leavingsTick, LEAVINGS_FIRST_MS).unref());
       this.timers.push(setInterval(leavingsTick, LEAVINGS_MS).unref());
       // A stopped worker's temp folder (w913): swept a few minutes after its process ended, its clones after six hours.
-      this.timers.push(setInterval(this.timerFn('sweeper.tick', () => void this.sweeper.tick().catch((e) => log(`session sweep failed: ${(e as Error).message}`))), 30_000));
+      this.timers.push(setInterval(this.timerFn('sweeper.tick', () => void (this.noteClosed(), this.sweeper.tick()).catch((e) => log(`session sweep failed: ${(e as Error).message}`))), 30_000));
       // Clean-up: every minute it looks whether a pass is due (every everyMinutes, sooner below softFreeGB).
       // w1946: not while a timed run plays here (its disk work would be in the legs' numbers); the pass comes after it.
       // A timed run defers the clean-up (its legs measure the disk), but not below disk_warn_gb + 5 GB (w3700: CleanupRunnerDeps.hold).
@@ -11084,6 +11168,7 @@ export class Daemon {
       e = { s, seq: lastSeq };
       holder.e = e;
       this.entries.set(info.id, e);
+      this.closedSince.drop(info.id);
     } else if (!e.s.live) {
       // The portal owns naming, model and mode; a resume id only if this daemon has none (it restarted).
       Object.assign(e.s.info, { title: info.title, model: info.model, permissionMode: info.permissionMode, sdkSessionId: e.s.info.sdkSessionId ?? info.sdkSessionId });
@@ -11158,6 +11243,7 @@ export class Daemon {
       const e: Entry = { s, seq: 0, ...(place ? { spec: place as LaunchSpec } : {}) };
       holder.e = e;
       this.entries.set(h.sessionId, e);
+      this.closedSince.drop(h.sessionId);
       if (s.adopt()) {
         e.seq = s.seq;
         kept++;
@@ -12049,6 +12135,7 @@ export class Daemon {
           this.owners = msg.owners;
           this.ownersAt = new Date().toISOString();
         }
+        this.noteClosed();
         this.ffuQueued = msg.ffuQueued ?? [];
         this.writeSetAsides();
         this.writeSharedRootFacts();
@@ -12082,6 +12169,7 @@ export class Daemon {
         for (const id of this.strangers) if (!wereStrange.has(id)) log(`agent ${id} runs here, but this computer's portal does not list it (w11545): left running, and its folder and sandbox stay its own`);
         this.welcomed = true;
         this.welcomedLink = this.ws;
+        this.noteClosed();
         this.portalUnreachable = undefined;
         // w8913 S3: a child tells its parent it is linked to its cell, on this version (its rollout came through).
         this.reportToParent(true);
@@ -12531,6 +12619,7 @@ export class Daemon {
         if (msg.split) this.partKnown.add(msg.sessionId);
         const erase = !this.notErasable(msg.sessionId); // w11194: asked before it is let go too
         const known = this.ownPortalKnows(msg.sessionId); // w11545: asked before it is let go; what another portal's worker left stays
+        const waits = this.removalWaits(msg.sessionId); // w11194: likewise
         this.strangers.delete(msg.sessionId);
         if (!this.partKnown.has(msg.sessionId)) this.removedHere.add(msg.sessionId); // w11563: one the other portal has too stays that portal's
         e?.s.stop();
@@ -12559,7 +12648,7 @@ export class Daemon {
         const same = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
         void this.ensureBashTmp()
           .catch(() => undefined)
-          .then(() => (this.bashTmp && same(this.bashTmp, temp) ? this.deleteLog.kept({ path: temp, whose: msg.sessionId, by, why: "it is every Git Bash's /tmp here now (w603)" }) : this.removeSessionTemp(msg.sessionId, temp, erase, by)))
+          .then(() => (this.bashTmp && same(this.bashTmp, temp) ? this.deleteLog.kept({ path: temp, whose: msg.sessionId, by, why: "it is every Git Bash's /tmp here now (w603)" }) : this.removeSessionTemp(msg.sessionId, temp, erase, by, waits)))
           .catch(() => undefined);
         return;
       }

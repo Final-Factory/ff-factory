@@ -2999,6 +2999,10 @@ type BusyNow = (it: CleanupItem) => Promise<string | undefined>;
 /** An item inside a slot or runner that may be busy: the check before the size walk is too old by the rename, so it is asked again (w10356, w10361), as a slot's whole target is (w10337). */
 const NESTED_RULE = 'ffu-slot-nested-target';
 const RECHECK_RULES = new Set([NESTED_RULE, 'ffu-runner-temp', 'ffu-slot-gone-target', 'old-tool-copy', 'player-cache-old', 'small-leaving', 'leftover']);
+/** w11194: what these take is in a worker's temp folder, and its worker may come back while a pass works through its list. */
+const WORKER_TEMP_RULES = new Set(['closed-session-temp', 'stopped-session-temp', 'finished-session-bulk', 'session-end-temp', 'agent-temp']);
+/** What the clean-up says of a worker that has not counted as closed for long enough (w11194), before the minutes. */
+export const CLOSED_LATELY = 'its worker counts as closed for less than';
 const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
 
 const PUT_BACK_TRIES = 4;
@@ -3041,7 +3045,7 @@ async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow)
   const busy = await askAgain({ ...it, movedTo: doomed }, busyNow);
   if (!busy) return undefined;
   // w11194: a scanner may hold a file in it for a moment, so it is tried a few times.
-  for (let i = 0; it.saidDone && i < PUT_BACK_TRIES; i++) {
+  for (let i = 0; (it.saidDone || WORKER_TEMP_RULES.has(it.rule)) && i < PUT_BACK_TRIES; i++) {
     if (i) await new Promise((r) => setTimeout(r, PUT_BACK_MS));
     const back = await putBackInto(it.path, doomed);
     if (back) return `kept: ${busy} (${back})`;
@@ -3067,7 +3071,7 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
   }
   const bytes = await sizeOf(it.path);
   const nested = it.rule === NESTED_RULE;
-  const recheck = RECHECK_RULES.has(it.rule) || !!it.ffuSlot || !!it.saidDone;
+  const recheck = RECHECK_RULES.has(it.rule) || WORKER_TEMP_RULES.has(it.rule) || !!it.ffuSlot || !!it.saidDone;
   const busy = recheck ? await askAgain(it, busyNow) : undefined;
   if (busy) {
     out.failed.push({ path: it.path, why: `kept: ${busy}` });

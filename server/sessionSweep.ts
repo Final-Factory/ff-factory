@@ -162,8 +162,10 @@ export interface SweeperDeps {
   localWork?: (dir: string, gone: string) => Promise<boolean>;
   now?: () => number;
   log?: (line: string) => void;
+  /** w11194: why session `id` is not finished at this moment, or undefined; asked before each entry's rename and again after it. */
+  busyNow?: (id: string) => string | undefined;
   /** Runs the items (default: cleanup.ts runCleanup). */
-  run?: (items: CleanupItem[], guard: CleanupGuard) => Promise<CleanupRun>;
+  run?: (items: CleanupItem[], guard: CleanupGuard, busyNow?: (it: CleanupItem) => Promise<string | undefined>) => Promise<CleanupRun>;
 }
 
 interface Track {
@@ -208,7 +210,8 @@ export class SessionSweeper {
       for (const [id, t] of this.tracks) {
         const age = now - t.since;
         const step: 1 | 2 | undefined = t.done < 2 && age >= s.cloneKeepHours * 60 * MIN ? 2 : t.done < 1 && age >= s.graceMin * MIN ? 1 : undefined;
-        if (!step) continue;
+        const back = this.d.busyNow;
+        if (!step || back?.(id)) continue;
         const dir = this.d.dirOf(id);
         const roots = [this.d.tempRoot(), this.d.mediumTempRoot?.()].filter((t): t is string => !!t);
         if (!roots.some((t) => within(dir, t))) continue;
@@ -219,7 +222,9 @@ export class SessionSweeper {
         const plan = await planSessionSweep({ dir, step, root: this.d.root, guard: this.d.guard(), procs: await this.d.procs?.().catch(() => undefined), self: this.d.self?.(), settings: s, now, localWork: this.d.localWork });
         // A process that names the folder: look again next tick, do not count the step as done.
         if (plan.kept.some((k) => k.path === dir)) continue;
-        const run = await (this.d.run ?? runCleanup)(plan.items, this.d.guard());
+        const run = await (this.d.run ?? runCleanup)(plan.items, this.d.guard(), back && (async () => back(id)));
+        // w11194: it came back, or the portal is away: the step is not done.
+        if (back?.(id)) continue;
         t.done = step;
         // Nothing left of it: the folder itself goes (an empty ffa- folder is the session's TMPDIR, made again when it returns).
         if (!plan.kept.length && !plan.listed.length && !run.failed.length) await fs.promises.rmdir(dir).catch(() => undefined);
